@@ -91,8 +91,12 @@ impl Gate {
         }
     }
 
+    /// Hold the input if it is not held or opened yet: a replayed grant does not close it again.
     fn hold(&self) {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = Hold::Held;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if *state == Hold::Free {
+            *state = Hold::Held;
+        }
     }
 
     fn open(&self) {
@@ -677,6 +681,33 @@ pub(super) mod tests {
             kind.lock().map(|seen| *seen).ok(),
             Some(Some(io::ErrorKind::TimedOut))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_replayed_grant_does_not_hold_the_input_again() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let second = Arc::new(Mutex::new(None));
+        let (reading, spy1) = (Arc::clone(&second), ended.spy1.clone());
+        let fake = FakeExchange::running(move |input, granted| {
+            granted(GRANT);
+            assert!(input.read(&mut [0_u8; 1]).is_ok());
+            granted(GRANT);
+            let replayed = input.read(&mut [0_u8; 1]);
+            reading
+                .lock()
+                .map(|mut seen| *seen = Some(replayed.is_ok()))
+                .ok();
+            Ok(execution(&spy1))
+        })
+        .cancelled(ended.attempt, ended.digest);
+        execute_before_release_within(
+            &case.exchange(&fake),
+            &mut Cursor::new(vec![1, 2]),
+            Duration::from_secs(5),
+        )?;
+        assert_eq!(second.lock().map(|seen| *seen).ok(), Some(Some(true)));
         Ok(())
     }
 }
