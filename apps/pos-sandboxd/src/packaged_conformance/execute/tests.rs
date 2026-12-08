@@ -800,17 +800,23 @@ mod host {
     /// An export directory of `attempts` attempts whose evaluation the fake installation admits.
     fn admitted_concurrent(attempts: usize) -> TestResult<tempfile::TempDir> {
         let directory = super::concurrent_export(attempts)?;
-        let (evaluation, _) = admitted_execution().map_err(|error| error.to_string())?;
-        for number in 1..=attempts {
+        let evaluation = admitted_evaluation()?;
+        (1..=attempts).try_for_each(|number| {
             std::fs::write(
                 directory
                     .path()
                     .join(format!("attempt-{number}"))
                     .join(EVALUATION_FILE),
-                evaluation.to_canonical_cbor()?,
-            )?;
-        }
+                &evaluation,
+            )
+        })?;
         Ok(directory)
+    }
+
+    /// The canonical evaluation that the fake installation admits.
+    fn admitted_evaluation() -> TestResult<Vec<u8>> {
+        let (evaluation, _) = admitted_execution().map_err(|error| error.to_string())?;
+        Ok(evaluation.to_canonical_cbor()?)
     }
 
     #[test]

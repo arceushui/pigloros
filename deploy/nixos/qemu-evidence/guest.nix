@@ -283,7 +283,7 @@ in
   virtualisation = {
     diskImage = null;
     memorySize = 2048;
-    cores = 2;
+    cores = 4;
     graphics = false;
     qemu.networkingOptions = lib.mkForce [ ];
     # -nic none: without it QEMU adds its default user-mode NIC.

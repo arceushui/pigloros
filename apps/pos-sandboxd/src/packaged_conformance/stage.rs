@@ -70,9 +70,7 @@ const fn guest_limits(ceilings: [u64; 5], cpu_quota: u64, attempts: u8) -> Stage
     limits.launch[FILE_SIZE_LIMIT] = 16 * 1024 * 1024;
     limits.broker[TRANSFER_WINDOW_LIMIT] = GUEST_TRANSFER_WINDOW_MS;
     limits.launch[TRANSFER_WINDOW_LIMIT] = GUEST_TRANSFER_WINDOW_MS;
-    if attempts > 1 {
-        limits.watchdog_ms = StagedLimits::EXCHANGE_MS * 2;
-    }
+    limits.watchdog_ms = StagedLimits::EXCHANGE_MS * (1 + (attempts > 1) as u64);
     limits
 }
 
@@ -129,6 +127,13 @@ fn split_cpu_quota(arguments: &[OsString]) -> Result<(u64, &[OsString]), Conform
         Some((quota, rest)) => Ok((ceiling(&OsString::from(quota), 1_000_000)?, rest)),
         None => Ok((1_000_000, arguments)),
     }
+}
+
+/// The CPU quota and the number of attempts, the options before the adapter's arguments.
+fn split_run_options(arguments: &[OsString]) -> Result<(u64, u8, &[OsString]), ConformanceError> {
+    let (quota, rest) = split_cpu_quota(arguments)?;
+    let (attempts, rest) = split_concurrent(rest)?;
+    Ok((quota, attempts, rest))
 }
 
 /// The number of attempts of the run: the option `--concurrent=ATTEMPTS` before the adapter's
@@ -199,8 +204,7 @@ fn split_defect(arguments: &[OsString]) -> (DefectOption, &[OsString]) {
 fn adapter_configuration(
     arguments: &[OsString],
 ) -> Result<(u64, u8, DefectOption, Vec<String>), ConformanceError> {
-    let (quota, rest) = split_cpu_quota(arguments)?;
-    let (attempts, rest) = split_concurrent(rest)?;
+    let (quota, attempts, rest) = split_run_options(arguments)?;
     let (defect, rest) = split_defect(rest);
     let arguments = rest.iter().map(text).collect::<Result<_, _>>()?;
     Ok((quota, attempts, defect, arguments))
@@ -290,18 +294,26 @@ impl StageCase {
             key_file_name: &self.key_file_name,
         };
         let limits = guest_limits(self.ceilings, self.cpu_quota, self.attempts);
-        match self.defect.resolve()? {
-            ProviderDefect::None => StagedInstallation::stage_provider_execution_concurrent(
-                &provider,
-                &limits,
-                self.attempts,
-            ),
-            defect => StagedInstallation::stage_provider_refused(&provider, &limits, defect),
-        }
-        .map_err(|error| ConformanceError::Stage(error.to_string()))
-        .and_then(|staged| {
+        self.install(&provider, &limits).and_then(|staged| {
             export_attempts(&self.export, &Self::attempt_files(&staged)).map(|()| staged)
         })
+    }
+
+    /// Stage the installation with the case's defect, if it has one.
+    fn install(
+        &self,
+        provider: &StagedProvider<'_>,
+        limits: &StagedLimits,
+    ) -> Result<StagedInstallation, ConformanceError> {
+        match self.defect.resolve()? {
+            ProviderDefect::None => StagedInstallation::stage_provider_execution_concurrent(
+                provider,
+                limits,
+                self.attempts,
+            ),
+            defect => StagedInstallation::stage_provider_refused(provider, limits, defect),
+        }
+        .map_err(|error| ConformanceError::Stage(error.to_string()))
     }
 
     /// The request, evaluation and input of every staged attempt, the first one first.

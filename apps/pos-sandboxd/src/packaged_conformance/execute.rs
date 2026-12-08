@@ -443,14 +443,22 @@ fn run_with<Host: Environment>(
     let case = ExecuteCase::from_arguments(arguments)?;
     match case.action {
         None => run_historical(host, case, report),
-        Some(ExecuteAction::Control(control)) => run_control(host, case, control, report),
-        Some(ExecuteAction::Admission(admission)) => run_admission(host, &case, admission, report),
-        Some(ExecuteAction::Concurrent(attempts)) => {
-            run_concurrent(host, &case, attempts.get(), report)
-        }
-        Some(ExecuteAction::Qualified(action)) => {
-            run_qualified(host, qualified, case, action, report)
-        }
+        Some(action) => run_action(host, qualified, case, action, report),
+    }
+}
+
+fn run_action<Host: Environment>(
+    host: &Host,
+    qualified: bool,
+    case: ExecuteCase,
+    action: ExecuteAction,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    match action {
+        ExecuteAction::Control(control) => run_control(host, case, control, report),
+        ExecuteAction::Admission(admission) => run_admission(host, &case, admission, report),
+        ExecuteAction::Concurrent(attempts) => run_concurrent(host, &case, attempts.get(), report),
+        ExecuteAction::Qualified(action) => run_qualified(host, qualified, case, action, report),
     }
 }
 
