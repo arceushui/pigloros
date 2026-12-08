@@ -764,6 +764,22 @@ fn minting_input(
     Ok(input)
 }
 
+/// A Reserve that mints `sources`' observation, the publication of its
+/// materialization and the sources, over a freshly burned ordinal.
+pub(in crate::community) fn minting_reserve(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+) -> Fallible<(
+    CommunityReserveInputV1,
+    CommunityObservationPublicationV1,
+    CommunityObservationSourcesV1,
+)> {
+    let (sources, plan) = minting_plan(case, rows, (None, false), KeyFacts::default())?;
+    let observation = publication_of(case, &sources, plan)?;
+    let input = minting_input(case, &observation)?;
+    Ok((input, observation, sources))
+}
+
 /// A staged minting Reserve and the publication of its materialization.
 fn minted(
     case: &mut Case<'_>,

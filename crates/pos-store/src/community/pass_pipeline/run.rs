@@ -251,6 +251,8 @@ impl MemoryCommunityDomainV1 {
             quoted: &quoted,
             reserve: &reserve.input,
             requests: due.requests,
+            steps: due.plan.steps,
+            state_limit_bytes: due.plan.installation.state_limit_bytes,
             reused,
             port: self,
             scope: due.abort.scope,

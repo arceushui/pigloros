@@ -2,16 +2,22 @@
 //! initialized domain, the Reserve writer and the failure Abort.
 
 use pos_core::community_lifecycle::{
+    community_observation_materialization_id_v1, community_prepared_input_set_digest_v1,
     CommunityAbortReasonV1 as Reason, CommunityAbortV1, CommunityArtifactOperationV1,
     CommunityBudgetQuoteV1, CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
     CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1, CommunityPassKeyV1,
-    CommunityPreparedInvocationV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
-    CommunityScopeCoverageRowsV1, CommunityScopeMembersV1, CommunityTypedInputRefsV1,
+    CommunityPreparedInvocationInputV1, CommunityPreparedInvocationV1,
+    CommunityScopeBindingInputV1, CommunityScopeBindingV1, CommunityScopeCoverageRowsV1,
+    CommunityScopeMembersV1, CommunityTypedInputRefsV1,
 };
 use pos_core::AuthorityTrustRootSealV1;
+use pos_crypto::plugin_execution::DeterministicBudgetV1;
 
-use super::super::tests::{closes_at, declared, prepared, request};
-use super::super::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
+use super::super::tests::{closes_at, declared, limits, prepared};
+use super::super::{
+    CommunityFixtureFailureV1, CommunityFixtureWorkerV1, CommunityWorkerLimitsV1,
+    CommunityWorkerRequestV1,
+};
 use super::{
     CommunityPassAbortInputV1, CommunityPassAuthorityV1, CommunityPassPlanInputV1,
     CommunityPassReserveV1, CommunityPassRunOutcomeV1, CommunityPassRunV1,
@@ -26,10 +32,11 @@ use crate::community::pass_planner::{
     CommunityPassObservationUseV1, CommunityPassPlanV1, CommunityPassRequestV1,
     CommunityPassStepInputsV1, CommunityPassViewV1,
 };
+use crate::community::pass_publish::tests::materialization::minting_reserve;
 use crate::community::pass_publish::tests::{publication, reference, Case, OPERATION, SAMPLE};
 use crate::community::pass_record::CommunityPassStatusV1;
 use crate::community::pass_writer::CommunityReserveInputV1;
-use crate::community::CommunityObservationSourcesV1;
+use crate::community::{CommunityObservationPublicationV1, CommunityObservationSourcesV1};
 use crate::community_initialization_fixture::{
     hash, metadata_authority, metadata_registry, target, Fallible, Roster, GENERATION, HORIZON,
     INCARNATION,
@@ -101,6 +108,16 @@ impl ScopeBytes {
         })
     }
 
+    fn unset() -> Self {
+        Self {
+            csb1: Vec::new(),
+            cpv1: Vec::new(),
+            cbq1: Vec::new(),
+            digests: [pos_core::Hash::zero(); 3],
+            maxima: [0; 3],
+        }
+    }
+
     fn scope(&self) -> CommunityPassAbortScopeV1<'_> {
         CommunityPassAbortScopeV1 {
             csb1: &self.csb1,
@@ -115,12 +132,18 @@ impl ScopeBytes {
 struct Parts {
     progress: CommunityHostProgressV1,
     members: Vec<CommunityPassMemberViewV1>,
-    prepared: [CommunityPreparedInvocationV1<'static>; 2],
+    /// The due members' invocations the planner's steps carry, in due order.
+    prepared: Vec<CommunityPreparedInvocationV1<'static>>,
+    /// The invocations the requests carry.
+    asked: Vec<CommunityPreparedInvocationV1<'static>>,
+    /// The roster index of each request.
+    indices: Vec<usize>,
+    /// The State limit each request carries.
+    state_bytes: u64,
     bytes: ScopeBytes,
     control_ids: Vec<[u8; 16]>,
     unresolved: bool,
     steps: usize,
-    request_indices: [usize; 2],
 }
 
 fn generation(case: &Case<'_>) -> Fallible<[u8; 16]> {
@@ -153,13 +176,13 @@ fn member_views() -> Vec<CommunityPassMemberViewV1> {
         .collect()
 }
 
-fn prepared_pair() -> Fallible<[CommunityPreparedInvocationV1<'static>; 2]> {
-    Ok([prepared(MEMBERS[0])?, prepared(MEMBERS[1])?])
+fn prepared_pair() -> Fallible<Vec<CommunityPreparedInvocationV1<'static>>> {
+    Ok(vec![prepared(MEMBERS[0])?, prepared(MEMBERS[1])?])
 }
 
 /// The prepared invocations as the planner's steps, `count` of them.
 fn steps_of<'a>(
-    prepared: &'a [CommunityPreparedInvocationV1<'static>; 2],
+    prepared: &'a [CommunityPreparedInvocationV1<'static>],
     count: usize,
 ) -> Vec<CommunityPassStepInputsV1<'a>> {
     prepared
@@ -173,7 +196,7 @@ fn steps_of<'a>(
         .collect()
 }
 
-const STATE_LIMITS: [u64; 2] = [100, 100];
+const STATE_LIMITS: [u64; 2] = [64, 64];
 
 fn plan_view<'a>(
     progress: &'a CommunityHostProgressV1,
@@ -195,12 +218,13 @@ const REQUEST: CommunityPassRequestV1 = CommunityPassRequestV1 {
     reservation_sample_micros: SAMPLE,
 };
 
-/// The CBQ1 the planner quotes for the two members.
+/// The CBQ1 the planner quotes for the due members `prepared` over
+/// `observation`.
 fn planned_quote(
     case: &Case<'_>,
-    progress: &CommunityHostProgressV1,
-    members: &[CommunityPassMemberViewV1],
-    prepared: &[CommunityPreparedInvocationV1<'static>; 2],
+    (progress, members): (&CommunityHostProgressV1, &[CommunityPassMemberViewV1]),
+    prepared: &[CommunityPreparedInvocationV1<'static>],
+    observation: CommunityPassObservationUseV1<'_>,
 ) -> Fallible<CommunityBudgetQuoteV1> {
     let port = &case.domain.world.domain;
     let installation = CommunityPassInstallationV1 {
@@ -212,8 +236,7 @@ fn planned_quote(
     else {
         return Err("a due pass".into());
     };
-    let steps = steps_of(prepared, 2);
-    let observation = CommunityPassObservationUseV1::Reused(reference());
+    let steps = steps_of(prepared, prepared.len());
     Ok(due
         .quote(port, &steps, observation)?
         .quote()
@@ -223,26 +246,59 @@ fn planned_quote(
 
 impl Parts {
     fn new(case: &Case<'_>) -> Fallible<Self> {
-        let progress = progress(case)?;
-        let members = member_views();
-        let prepared = prepared_pair()?;
-        let quote = planned_quote(case, &progress, &members, &prepared)?;
-        Ok(Self {
-            progress,
-            members,
-            prepared,
-            bytes: ScopeBytes::new(&quote)?,
+        let mut parts = Self {
+            progress: progress(case)?,
+            members: member_views(),
+            prepared: prepared_pair()?,
+            asked: prepared_pair()?,
+            indices: vec![0, 1],
+            state_bytes: STATE_LIMITS[0],
+            bytes: ScopeBytes::unset(),
             control_ids: vec![[0x71; 16], [0x72; 16]],
             unresolved: false,
             steps: 2,
-            request_indices: [0, 1],
-        })
+        };
+        parts.requote(case, CommunityPassObservationUseV1::Reused(reference()))?;
+        Ok(parts)
     }
+
+    /// The scope bytes of the quote the planner gives the current members.
+    fn requote(
+        &mut self,
+        case: &Case<'_>,
+        observation: CommunityPassObservationUseV1<'_>,
+    ) -> TestResult {
+        let view = (&self.progress, self.members.as_slice());
+        let quote = planned_quote(case, view, &self.prepared, observation)?;
+        self.bytes = ScopeBytes::new(&quote)?;
+        Ok(())
+    }
+}
+
+/// The request's prepared-input-set digest over the pass facts' members.
+fn rebind_members(input: &mut CommunityReserveInputV1) -> TestResult {
+    let mut pairs: Vec<(pos_core::Hash, pos_core::Hash)> = input
+        .pass
+        .members
+        .iter()
+        .map(|member| (member.cmb1_digest, member.cin1_digest))
+        .collect();
+    pairs.sort_by_key(|pair| pair.0);
+    input.request.prepared_input_set_digest = community_prepared_input_set_digest_v1(&pairs)?;
+    Ok(())
 }
 
 /// The Reserve facts bound to the planner's quote and the scope bytes.
 fn bound_input(case: &Case<'_>, parts: &Parts) -> Fallible<CommunityReserveInputV1> {
-    let mut input = case.input(OPERATION)?;
+    bind(case.input(OPERATION)?, parts)
+}
+
+/// `input` bound to the planner's quote, the scope bytes and the requests.
+fn bind(mut input: CommunityReserveInputV1, parts: &Parts) -> Fallible<CommunityReserveInputV1> {
+    for (member, asked) in input.pass.members.iter_mut().zip(&parts.asked) {
+        member.cin1_digest = asked.digest();
+    }
+    rebind_members(&mut input)?;
     input.pass.cbq1_digest = parts.bytes.digests[0];
     input.pass.csb1_digest = parts.bytes.digests[1];
     input.pass.cpv1_digest = parts.bytes.digests[2];
@@ -269,7 +325,7 @@ fn drive_with<W: super::CommunityPassWorkerV1>(
     gate: &mut impl FnMut() -> bool,
 ) -> Result<CommunityPassRunOutcomeV1, Error> {
     let observation = CommunityPassObservationUseV1::Reused(reference());
-    run_with(case, parts, (input, observation), worker, gate)
+    run_with(case, parts, (input, observation, None), worker, gate)
 }
 
 /// A call whose plan mints the observation of `sources`.
@@ -277,16 +333,27 @@ fn drive_minted<W: super::CommunityPassWorkerV1>(
     case: &mut Case<'_>,
     parts: &Parts,
     (input, sources): (CommunityReserveInputV1, &CommunityObservationSourcesV1),
+    publication: Option<CommunityObservationPublicationV1>,
     worker: &mut W,
 ) -> Result<CommunityPassRunOutcomeV1, Error> {
     let observation = CommunityPassObservationUseV1::Minted(sources);
-    run_with(case, parts, (input, observation), worker, &mut always())
+    run_with(
+        case,
+        parts,
+        (input, observation, publication),
+        worker,
+        &mut always(),
+    )
 }
 
 fn run_with<W: super::CommunityPassWorkerV1>(
     case: &mut Case<'_>,
     parts: &Parts,
-    (input, observation): (CommunityReserveInputV1, CommunityPassObservationUseV1<'_>),
+    (input, observation, published): (
+        CommunityReserveInputV1,
+        CommunityPassObservationUseV1<'_>,
+        Option<CommunityObservationPublicationV1>,
+    ),
     worker: &mut W,
     gate: &mut impl FnMut() -> bool,
 ) -> Result<CommunityPassRunOutcomeV1, Error> {
@@ -297,11 +364,22 @@ fn run_with<W: super::CommunityPassWorkerV1>(
         ..
     } = case;
     let steps = steps_of(&parts.prepared, parts.steps);
-    let [first, second] = parts.request_indices;
-    let requests = [
-        request(first, &parts.prepared[0]),
-        request(second, &parts.prepared[1]),
-    ];
+    let requests: Vec<CommunityWorkerRequestV1<'_>> = parts
+        .indices
+        .iter()
+        .zip(&parts.asked)
+        .map(|(index, asked)| CommunityWorkerRequestV1 {
+            roster_index: *index,
+            prepared: asked,
+            limits: CommunityWorkerLimitsV1 {
+                effective: DeterministicBudgetV1 {
+                    state_bytes: parts.state_bytes,
+                    ..limits().effective
+                },
+                ..limits()
+            },
+        })
+        .collect();
     let view = plan_view(&parts.progress, &parts.members, parts.unresolved);
     let run = CommunityPassRunV1 {
         plan: CommunityPassPlanInputV1 {
@@ -317,7 +395,7 @@ fn run_with<W: super::CommunityPassWorkerV1>(
         reserve: CommunityPassReserveV1 {
             input,
             publication: publication(profile, policy),
-            observation: None,
+            observation: published,
         },
         requests: &requests,
         abort: CommunityPassAbortInputV1 {
@@ -635,10 +713,13 @@ fn the_reserve_writer_refuses_facts_it_cannot_check() -> TestResult {
 }
 
 /// One run over `case` whose Reserve input `edit` changes after it is bound.
-fn refused_with(edit: impl FnOnce(&mut CommunityReserveInputV1, &mut Parts)) -> TestResult {
+fn refused_with(
+    edit: impl FnOnce(&mut CommunityReserveInputV1, &mut Parts) -> TestResult,
+) -> TestResult {
     scene(|case, mut parts| {
         let mut input = bound_input(case, &parts)?;
-        edit(&mut input, &mut parts);
+        edit(&mut input, &mut parts)?;
+        rebind_members(&mut input)?;
         let mut worker = CommunityFixtureWorkerV1::new();
         let result = drive_with(case, &parts, input, &mut worker, &mut always());
         assert_eq!(result.err(), Some(Error::InvalidBinding));
@@ -651,27 +732,96 @@ fn refused_with(edit: impl FnOnce(&mut CommunityReserveInputV1, &mut Parts)) -> 
 
 #[test]
 fn the_reserve_must_name_the_due_members() -> TestResult {
-    refused_with(|input, _| input.pass.members[1].roster_index = 2)
+    scene(|case, mut parts| {
+        parts.members[0].last_step_simulation_time = Some(10);
+        parts.prepared.remove(0);
+        parts.asked.remove(0);
+        parts.indices = vec![1];
+        parts.steps = 1;
+        parts.requote(case, CommunityPassObservationUseV1::Reused(reference()))?;
+        let input = bound_input(case, &parts)?;
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive_with(case, &parts, input, &mut worker, &mut always());
+        assert_eq!(result.err(), Some(Error::InvalidBinding));
+        assert_eq!(status(case), None);
+        assert!(released(case));
+        Ok(())
+    })
 }
 
 #[test]
 fn the_reserve_must_name_the_members_by_the_requests_digests() -> TestResult {
-    refused_with(|input, _| input.pass.members[1].cmb1_digest = hash(0x66))
+    refused_with(|input, _| {
+        input.pass.members[1].cmb1_digest = hash(0x66);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_record_the_requests_invocations() -> TestResult {
+    refused_with(|input, _| {
+        input.pass.members[1].cin1_digest = hash(0x77);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_requests_must_run_the_planned_invocations() -> TestResult {
+    refused_with(|input, parts| {
+        let held = *parts.asked[1].as_input();
+        let changed = CommunityPreparedInvocationV1::new(CommunityPreparedInvocationInputV1 {
+            simulation_time: held.simulation_time + 1,
+            ..held
+        })?;
+        input.pass.members[1].cin1_digest = changed.digest();
+        parts.asked[1] = changed;
+        Ok(())
+    })
+}
+
+#[test]
+fn the_requests_must_carry_the_installed_state_limit() -> TestResult {
+    refused_with(|_, parts| {
+        parts.state_bytes += 1;
+        Ok(())
+    })
 }
 
 #[test]
 fn the_requests_must_be_the_due_members() -> TestResult {
-    refused_with(|_, parts| parts.request_indices = [0, 2])
+    refused_with(|_, parts| {
+        parts.indices = vec![0, 2];
+        Ok(())
+    })
 }
 
 #[test]
 fn the_reserve_must_carry_the_planned_quote_digest() -> TestResult {
-    refused_with(|input, _| input.pass.cbq1_digest = hash(0x67))
+    scene(|case, mut parts| {
+        let planned = planned_quote(
+            case,
+            (&parts.progress, &parts.members),
+            &parts.prepared,
+            CommunityPassObservationUseV1::Reused(reference()),
+        )?;
+        let mut fields = planned.as_input().clone();
+        fields.due_members[0].negotiated_tuple_digest = hash(0x55);
+        parts.bytes = ScopeBytes::new(&CommunityBudgetQuoteV1::new(fields)?)?;
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &parts, &mut worker, &mut always())?;
+        assert_eq!(result.err(), Some(Error::InvalidBinding));
+        assert_eq!(status(case), None);
+        assert!(released(case));
+        Ok(())
+    })
 }
 
 #[test]
 fn the_reserve_must_carry_the_planned_quote_maxima() -> TestResult {
-    refused_with(|input, _| input.pass.quote_maxima[2] += 1)
+    refused_with(|input, _| {
+        input.pass.quote_maxima[2] += 1;
+        Ok(())
+    })
 }
 
 #[test]
@@ -694,7 +844,12 @@ fn the_reserve_must_use_the_planned_observation() -> TestResult {
 fn the_pass_provenance_must_chain_to_its_quote_and_scope_binding() -> TestResult {
     for links in [[Some(hash(0x6a)), None], [None, Some(hash(0x6b))]] {
         scene(|case, mut parts| {
-            let quote = planned_quote(case, &parts.progress, &parts.members, &parts.prepared)?;
+            let quote = planned_quote(
+                case,
+                (&parts.progress, &parts.members),
+                &parts.prepared,
+                CommunityPassObservationUseV1::Reused(reference()),
+            )?;
             parts.bytes = ScopeBytes::linked(&quote, links)?;
             let mut worker = CommunityFixtureWorkerV1::new();
             let result = drive(case, &parts, &mut worker, &mut always())?;
@@ -709,8 +864,14 @@ fn the_pass_provenance_must_chain_to_its_quote_and_scope_binding() -> TestResult
 
 #[test]
 fn the_pass_scope_bytes_must_be_the_reserves() -> TestResult {
-    refused_with(|input, _| input.pass.csb1_digest = hash(0x68))?;
-    refused_with(|input, _| input.pass.cpv1_digest = hash(0x69))?;
+    refused_with(|input, _| {
+        input.pass.csb1_digest = hash(0x68);
+        Ok(())
+    })?;
+    refused_with(|input, _| {
+        input.pass.cpv1_digest = hash(0x69);
+        Ok(())
+    })?;
     scene(|case, mut parts| {
         parts.bytes.cbq1.clear();
         let mut worker = CommunityFixtureWorkerV1::new();
@@ -753,7 +914,7 @@ fn a_minted_observation_needs_a_control_operation() -> TestResult {
         let mut input = bound_input(case, &parts)?;
         input.reused = None;
         let mut worker = CommunityFixtureWorkerV1::new();
-        let result = drive_minted(case, &parts, (input, &sources), &mut worker);
+        let result = drive_minted(case, &parts, (input, &sources), None, &mut worker);
         assert_eq!(result.err(), Some(Error::CapacityExhausted));
         assert_eq!(status(case), None);
         assert!(released(case));
@@ -775,6 +936,68 @@ fn a_refused_launch_abort_hands_back_its_one_failure() -> TestResult {
         assert!(matches!(refusal.reason, Reason::AdmissionRefused));
         assert_eq!(refusal.failures.len(), 1);
         assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
+        Ok(())
+    })
+}
+
+/// A minting Reserve over a burned ordinal, the sources it mints and the
+/// parts whose quote is over those sources.
+fn minting_scene(
+    check: impl FnOnce(
+        &mut Case<'_>,
+        Parts,
+        (CommunityReserveInputV1, CommunityObservationPublicationV1),
+        CommunityObservationSourcesV1,
+    ) -> TestResult,
+) -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (input, observation, sources) = minting_reserve(&mut case, &rows)?;
+    let mut parts = Parts::new(&case)?;
+    parts.requote(&case, CommunityPassObservationUseV1::Minted(&sources))?;
+    check(&mut case, parts, (input, observation), sources)
+}
+
+#[test]
+fn a_minting_pass_reserves_its_materialization_and_runs_its_members() -> TestResult {
+    minting_scene(|case, parts, (input, observation), sources| {
+        let input = bind(input, &parts)?;
+        let id = community_observation_materialization_id_v1(target(), OPERATION)?;
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let outcome = drive_minted(
+            case,
+            &parts,
+            (input, &sources),
+            Some(observation),
+            &mut worker,
+        )?;
+        assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
+        assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
+        let domain = &case.domain.world.domain;
+        assert!(domain.materialization_ids.contains(&(target(), id)));
+        assert_eq!(domain.burned_materialization, None);
+        assert!(released(case));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_control_identity_cannot_be_the_passes_own_materialization() -> TestResult {
+    minting_scene(|case, mut parts, (input, observation), sources| {
+        parts.control_ids[0] = community_observation_materialization_id_v1(target(), OPERATION)?;
+        let input = bind(input, &parts)?;
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive_minted(
+            case,
+            &parts,
+            (input, &sources),
+            Some(observation),
+            &mut worker,
+        );
+        assert_eq!(result.err(), Some(Error::InvalidBinding));
+        assert_eq!(status(case), None);
+        assert!(released(case));
         Ok(())
     })
 }

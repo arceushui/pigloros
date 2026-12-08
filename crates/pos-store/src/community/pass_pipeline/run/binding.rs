@@ -4,13 +4,14 @@
 use std::collections::BTreeSet;
 
 use pos_core::community_lifecycle::{
-    CommunityBudgetQuoteV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeReferenceV1,
-    CommunityOriginalProvenanceV1, CommunityScopeBindingV1,
+    community_observation_materialization_id_v1, CommunityBudgetQuoteV1,
+    CommunityLifecycleErrorV1 as Error, CommunityNativeNodeReferenceV1,
+    CommunityOriginalProvenanceV1, CommunityPreparedInvocationInputV1, CommunityScopeBindingV1,
 };
 
 use super::super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::super::pass_abort::CommunityPassAbortScopeV1;
-use super::super::super::pass_planner::CommunityPassQuotedV1;
+use super::super::super::pass_planner::{CommunityPassQuotedV1, CommunityPassStepInputsV1};
 use super::super::super::pass_writer::CommunityReserveInputV1;
 use super::super::super::store_domain::CommunityStoreDomainV1;
 use super::super::CommunityWorkerRequestV1;
@@ -21,6 +22,8 @@ pub(super) struct BindingV1<'a> {
     pub(super) quoted: &'a CommunityPassQuotedV1,
     pub(super) reserve: &'a CommunityReserveInputV1,
     pub(super) requests: &'a [CommunityWorkerRequestV1<'a>],
+    pub(super) steps: &'a [CommunityPassStepInputsV1<'a>],
+    pub(super) state_limit_bytes: &'a [u64],
     pub(super) reused: Option<CommunityNativeNodeReferenceV1>,
     pub(super) port: &'a MemoryCommunityDomainV1,
     pub(super) scope: CommunityPassAbortScopeV1<'a>,
@@ -33,6 +36,7 @@ impl BindingV1<'_> {
     /// plan.
     pub(super) fn check(&self) -> Result<(), Error> {
         self.check_roster()?;
+        self.check_requests()?;
         self.check_quote()?;
         self.check_observation()?;
         self.check_scope()?;
@@ -57,6 +61,26 @@ impl BindingV1<'_> {
             .map(|request| request.prepared.as_input().member_binding_digest)
             .eq(facts.iter().map(|member| member.cmb1_digest));
         agree(named && asked && prepared)
+    }
+
+    /// Each request runs the invocation the planner quoted and the Reserve
+    /// records, under the State limit the installation fixes for its member.
+    /// The request's State schema digest is not bound here: the installation
+    /// carries no schema digests, so it is trusted as supplied.
+    fn check_requests(&self) -> Result<(), Error> {
+        let members = &self.reserve.pass.members;
+        let mut asked = self.requests.iter().zip(members).zip(self.steps);
+        agree(asked.all(|((request, member), step)| {
+            let held = request.prepared.as_input();
+            let planned = CommunityPreparedInvocationInputV1 {
+                provenance_root: held.provenance_root,
+                ..step.prepared_invocation
+            };
+            let limit = self.state_limit_bytes.get(request.roster_index);
+            request.prepared.digest() == member.cin1_digest
+                && *held == planned
+                && limit == Some(&request.limits.effective.state_bytes)
+        }))
     }
 
     fn check_quote(&self) -> Result<(), Error> {
@@ -95,11 +119,22 @@ impl BindingV1<'_> {
     }
 
     /// Every due member has its own nonzero control identity, none of which
-    /// the domain already uses: the refusals a failure Abort would give for
-    /// them are given before anything is reserved.
+    /// the domain already uses or the pass's own materialization takes: the
+    /// refusals a failure Abort would give for them are given before anything
+    /// is reserved.
     fn check_controls(&self) -> Result<(), Error> {
-        let ids: Option<Vec<[u8; 16]>> = self
-            .due
+        let ids = self.member_controls().ok_or(Error::InvalidBinding)?;
+        let minted = self.materialization_id()?;
+        let timeline = self.reserve.timeline;
+        let distinct = ids.iter().collect::<BTreeSet<_>>().len() == ids.len();
+        let free = ids
+            .iter()
+            .all(|id| !self.port.control_identity_used(timeline, *id) && Some(*id) != minted);
+        agree(distinct && free)
+    }
+
+    fn member_controls(&self) -> Option<Vec<[u8; 16]>> {
+        self.due
             .iter()
             .map(|index| {
                 self.control_operation_ids
@@ -107,15 +142,21 @@ impl BindingV1<'_> {
                     .copied()
                     .filter(|id| *id != [0; 16])
             })
-            .collect();
-        agree(ids.is_some_and(|ids| {
-            let distinct = ids.iter().collect::<BTreeSet<_>>().len() == ids.len();
-            let timeline = self.reserve.timeline;
-            distinct
-                && ids
-                    .iter()
-                    .all(|id| !self.port.control_identity_used(timeline, *id))
-        }))
+            .collect()
+    }
+
+    /// The identity the pass's own materialization joins the control
+    /// identities under, when it mints one.
+    fn materialization_id(&self) -> Result<Option<[u8; 16]>, Error> {
+        self.reused
+            .is_none()
+            .then(|| {
+                community_observation_materialization_id_v1(
+                    self.reserve.timeline,
+                    self.reserve.reservation_operation_id,
+                )
+            })
+            .transpose()
     }
 }
 

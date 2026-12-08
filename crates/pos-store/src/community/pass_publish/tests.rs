@@ -43,7 +43,7 @@ type TestResult = Fallible<()>;
 mod abort;
 mod adoption;
 mod commit;
-mod materialization;
+pub(in crate::community) mod materialization;
 mod transaction;
 
 /// The reservation identity of the first Reserve.
