@@ -140,7 +140,6 @@ fn evidence_syscall_set(architecture: SandboxArchitecture) -> SandboxSyscallSet 
     }
 }
 
-/// The decoded RQE1, KOE1 and TME2, and the TME2 they succeed.
 pub(super) type Records = (
     RequestedConfigurationEvidence,
     KernelObservationEvidence,

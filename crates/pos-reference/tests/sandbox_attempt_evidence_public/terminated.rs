@@ -69,7 +69,6 @@ fn sources(observed_at: u64, pids: &[u8], cpu: &[u8]) -> CgroupSources {
     }
 }
 
-/// The R10 §8.3 stdin feed of every vector but TME2-E and -F.
 const fn feed(accepted_bytes: u64, finish: u64) -> TransferRecord {
     TransferRecord {
         start: FEED_START,
@@ -81,7 +80,6 @@ const fn feed(accepted_bytes: u64, finish: u64) -> TransferRecord {
     }
 }
 
-/// The R10 §8.3 TME2-A fields: R9 §7.5 with `S` captured and the feed.
 pub(super) fn vector_a_fields() -> TestResult<TerminationEvidenceFields> {
     Ok(TerminationEvidenceFields {
         attempt_id: [0x11; 16],
@@ -376,7 +374,6 @@ fn tme2_checks_the_cbor_shape_of_runtime_timeout_literals() -> TestResult {
     Ok(())
 }
 
-/// The R9 §7.6 and §7.6a fields: TME2-A, cancelled.
 fn cancelled_fields(status: u8) -> TestResult<TerminationEvidenceFields> {
     Ok(TerminationEvidenceFields {
         service: Some(ServiceFacts {
