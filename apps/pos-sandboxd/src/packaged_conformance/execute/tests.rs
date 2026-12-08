@@ -1464,6 +1464,26 @@ pub(super) mod fake_exchange {
             }
         }
 
+        fn stop_when_armed(&self) {
+            let armed = self
+                .stops_once
+                .lock()
+                .is_ok_and(|mut armed| std::mem::take(&mut *armed));
+            let _: Option<()> =
+                armed.then(|| std::panic::resume_unwind(Box::new("the host stopped")));
+        }
+
+        fn note_control(&self, with_control: bool) {
+            self.controls
+                .lock()
+                .map(|mut seen| seen.push(with_control))
+                .ok();
+        }
+
+        fn next_exchange(&self) -> Option<FakeExchange> {
+            self.exchange.lock().ok().and_then(|mut slot| slot.pop())
+        }
+
         pub(in super::super) fn controls(&self) -> Vec<bool> {
             self.controls
                 .lock()
@@ -1495,22 +1515,9 @@ pub(super) mod fake_exchange {
             _: NonZeroU64,
             with_control: bool,
         ) -> Result<FakeExchange, ConformanceError> {
-            let stops = self
-                .stops_once
-                .lock()
-                .is_ok_and(|mut armed| std::mem::take(&mut *armed));
-            if stops {
-                std::panic::resume_unwind(Box::new("the host stopped"));
-            }
-            self.controls
-                .lock()
-                .map(|mut seen| seen.push(with_control))
-                .ok();
-            self.exchange
-                .lock()
-                .ok()
-                .and_then(|mut slot| slot.pop())
-                .ok_or_else(|| refused("no client"))
+            self.stop_when_armed();
+            self.note_control(with_control);
+            self.next_exchange().ok_or_else(|| refused("no client"))
         }
 
         fn runtime_digest(&self, _: &AdmittedSelectorProvider) -> [u8; 32] {
