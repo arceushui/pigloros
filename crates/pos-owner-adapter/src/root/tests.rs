@@ -202,12 +202,7 @@ fn closing_the_root_closes_the_store_and_releases_the_encryptor_lock() -> TestRe
     let root = OwnerRootV1::compose(&fixture.paths())?;
     assert_eq!(root.close(), Ok(()));
     assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
-    let exclusive = OwnerStoreRootGuardV1::lock_lease_free(
-        fixture.database.path(),
-        MAIN,
-        OwnerStoreModeLockKindV1::Exclusive,
-    )?;
-    drop(exclusive);
+    assert_eq!(OwnerRootV1::compose(&fixture.paths())?.close(), Ok(()));
     Ok(())
 }
 
