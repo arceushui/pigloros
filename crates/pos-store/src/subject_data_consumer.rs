@@ -192,7 +192,9 @@ impl SubjectKeyringV1 {
     }
 
     /// Hold `root`, already opened from `wrap` and checked against the
-    /// registered identity by the caller, for the wrap's epoch.
+    /// registered identity by the caller, for the wrap's epoch. The caller
+    /// must have compared the root's material digest with the registered one:
+    /// the keyring cannot tell a root that belongs to another wrap.
     ///
     /// # Errors
     /// Returns [`SubjectDataConsumerErrorV1::WrapSubjectMismatch`] for another

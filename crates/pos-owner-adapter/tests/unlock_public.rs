@@ -444,6 +444,29 @@ fn an_unlocked_entry_installs_its_root_into_a_keyring_for_its_epoch() -> TestRes
 }
 
 #[test]
+fn a_second_entry_for_an_unlocked_epoch_is_refused_and_keeps_the_first_root() -> TestResult {
+    let mut fixture = Fixture::enrolled(honest())?;
+    let mut keys = keyring(SUBJECT)?;
+    let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
+    let first = unlock(honest(), &mut adapter)??;
+    drop(adapter);
+    let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
+    let second = unlock(honest(), &mut adapter)??;
+    drop(adapter);
+    assert_eq!(first.install_into(&mut keys), Ok(keys.key_identity(1)));
+    assert_eq!(
+        second.install_into(&mut keys),
+        Err(SubjectDataConsumerErrorV1::AlreadyUnlocked)
+    );
+    assert_eq!(
+        keys.root_material_digest(1)
+            .map(|digest| *digest.as_bytes()),
+        Some(fixture.digest(1)?)
+    );
+    Ok(())
+}
+
+#[test]
 fn an_entry_is_refused_by_another_subjects_keyring_and_leaves_it_locked() -> TestResult {
     let mut fixture = Fixture::enrolled(honest())?;
     let mut keys = keyring(OTHER)?;
