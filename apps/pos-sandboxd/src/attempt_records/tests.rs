@@ -11,8 +11,8 @@ use pos_reference::sandbox_provider_protocol::{
     CancelSource, CleanupResult, Contradiction, ExecutionRelease, ExecutionReleaseFields,
     KernelObservationStatus, LaunchFailure, LauncherReady, LauncherReadyFields,
     LocalNetworkSession, LocalNetworkTermination, RequestedConfigurationStatus,
-    SandboxArchitecture, SandboxExecutionMode, SandboxLimit, SandboxTerminalOutcome,
-    StartJobResult, TerminalCode, TransferRecord, WATCHDOG_GRACE_NS,
+    SandboxExecutionMode, SandboxLimit, SandboxTerminalOutcome, StartJobResult, TerminalCode,
+    TransferRecord, WATCHDOG_GRACE_NS,
 };
 
 use super::{AttemptAdmission, AttemptRecords, EvidenceFault};
@@ -105,7 +105,7 @@ fn admission_of(
             let authority = qualified_authority(&caps);
             IssuedGrant::fixture(signed.grant.grant_digest(), caps.clone(), mode)
                 .with_bytes(&signed.bytes)
-                .with_evidence_authority(SandboxArchitecture::X86_64, authority)?
+                .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?
         }
     };
     Ok(AttemptAdmission::new(issued, input))
@@ -134,7 +134,7 @@ fn signed_grant() -> TestResult<SignedGrant> {
     let caps = limits();
     let authority = qualified_authority(&caps);
     let elm1 = IssuedGrant::fixture(AGR1, caps.clone(), SandboxExecutionMode::AirGapped)
-        .with_evidence_authority(SandboxArchitecture::X86_64, authority)?
+        .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?
         .effective_limits_digest();
     signed_grant_under(elm1)
 }
@@ -1065,7 +1065,7 @@ impl crate::RetainedResponse {
         let caps = limits();
         let authority = qualified_authority(&caps);
         let qualified = IssuedGrant::fixture(AGR1, caps.clone(), mode)
-            .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+            .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?;
         let grant = signed_grant_under(qualified.effective_limits_digest())?;
         let signed = IssuedGrant::fixture(grant.grant.grant_digest(), caps.clone(), mode)
             .with_bytes(&grant.bytes);
@@ -1093,7 +1093,8 @@ impl crate::RetainedResponse {
                 EvidenceFault::Unrepresentable
             ))
         ));
-        let verified = signed.with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+        let verified = signed
+            .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?;
         let response = end(verified).signed_response(&signer(), key, namespaces)?;
         Ok((response, namespaces, public))
     }

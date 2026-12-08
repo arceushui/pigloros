@@ -12,8 +12,8 @@ use pos_reference::sandbox_provider_protocol::{
     AttemptProgressCode, AttemptResponse, CancelSource, CleanupResult, EffectiveLimitRecord,
     EndingCode, KernelObservationEvidence, LauncherReady, MainExitCode, NamespaceIdentity,
     RequestedConfigurationEvidence, SandboxArchitecture, SandboxExecutionMode,
-    SandboxProviderProtocolError, SandboxProviderResult, ServiceResultCode, TerminalCode,
-    TerminationEvidence,
+    SandboxProviderProtocolError, SandboxProviderResult, SandboxSyscallSet, ServiceResultCode,
+    TerminalCode, TerminationEvidence,
 };
 
 use super::{refused, ConformanceError, SignedCase};
@@ -45,6 +45,7 @@ struct ProviderBasis<'a> {
     elm1_digest: [u8; 32],
     limits: EffectiveLimitRecord<'a>,
     architecture: SandboxArchitecture,
+    syscall_set: &'a SandboxSyscallSet,
     negative_probe_evidence: [u8; 32],
     public: &'a ed25519_dalek::VerifyingKey,
     namespaces: [NamespaceIdentity; 6],
@@ -62,6 +63,7 @@ impl<'a> ProviderBasis<'a> {
             elm1_digest: commitment.commitment.effective_limits_digest(),
             limits: commitment.commitment.effective_limit_record(admitted),
             architecture: admitted.host_profile().architecture,
+            syscall_set: admitted.syscall_set(),
             negative_probe_evidence: admitted.host_profile().negative_probe_evidence,
             public: admitted.runtime_attestation_key(),
             namespaces: namespace_identities(namespaces),
@@ -91,6 +93,7 @@ fn check_exchange(
         limits: basis.limits,
         mode: SandboxExecutionMode::AirGapped,
         architecture: basis.architecture,
+        syscall_set: basis.syscall_set,
         ready: ready.as_ref(),
         provider_namespaces: &basis.namespaces,
         planned_endpoints: &[],
@@ -441,12 +444,13 @@ mod tests {
 
         fn basis(&self) -> TestResult<ProviderBasis<'_>> {
             let grant = self.retained.grant();
-            let (architecture, limits) = grant.evidence_authority().ok_or("missing authority")?;
+            let authority = grant.evidence_authority().ok_or("missing authority")?;
             Ok(ProviderBasis {
                 agr1_digest: grant.digest(),
                 elm1_digest: grant.effective_limits_digest(),
-                limits,
-                architecture,
+                limits: authority.limits,
+                architecture: authority.syscall_set.architecture,
+                syscall_set: authority.syscall_set,
                 negative_probe_evidence: grant.negative_probe_evidence(),
                 public: &self.public,
                 namespaces: namespace_identities(&self.namespaces),
@@ -485,6 +489,7 @@ mod tests {
             limits: basis.limits,
             mode: SandboxExecutionMode::AirGapped,
             architecture: basis.architecture,
+            syscall_set: basis.syscall_set,
             ready,
             provider_namespaces: &basis.namespaces,
             planned_endpoints: &[],

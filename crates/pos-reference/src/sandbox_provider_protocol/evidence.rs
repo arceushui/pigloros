@@ -49,6 +49,7 @@ use super::termination::{
 use super::{
     AdmissionGrant, ExecutionRelease, LauncherReady, SandboxArchitecture, SandboxExecutionMode,
     SandboxLimit, SandboxProviderProtocolError, SandboxProviderReceipt, SandboxProviderResult,
+    SandboxSyscallSet,
 };
 
 pub use observed::{
@@ -264,6 +265,8 @@ pub struct AttemptEvidenceContext<'a> {
     /// The admitted host architecture (HCP1 and SCS1), which fixes the
     /// `/work` block size.
     pub architecture: SandboxArchitecture,
+    /// The exact selected SCS1 used to verify the `SystemCallFilter` readback.
+    pub syscall_set: &'a SandboxSyscallSet,
     /// The accepted `ReadyV1`; `None` when none was accepted.
     pub ready: Option<&'a LauncherReady>,
     /// The provider's own namespaces, retained once for the runtime.
@@ -385,7 +388,9 @@ impl AttemptEvidence {
     ) -> Result<()> {
         let limits = Limits::of(&context.limits, context.elm1_digest)?;
         consistent(
-            self.bound(context)
+            context.syscall_set.architecture == context.architecture
+                && self.requested.matches_syscall_set(context.syscall_set)
+                && self.bound(context)
                 && self.observation_bound(context, limits.work)
                 && self.termination_shaped(context.mode, limits.work)
                 && self.ledger_within(limits)

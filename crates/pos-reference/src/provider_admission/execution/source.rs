@@ -32,10 +32,10 @@ use super::super::{
 };
 use super::{
     budget::ControlSlot, AdmittedProviderExecution, Clock, ConnectionIdentity, ExecuteRefusal,
-    Execution, ExecutionSource, FailedInput, GrantEvidenceAuthority, GrantFailure,
-    GrantedExecution, GrantedFacts, IssuedGrant, OutputReservationRefused,
-    PreparedProviderExecution, ProviderExecutionPolicy, RecheckError, RefusalCause, RetainedCase,
-    StagingCharge, StagingError, StagingLedger, TransferWindow,
+    Execution, ExecutionSource, FailedInput, GrantEvidenceFacts, GrantFailure, GrantedExecution,
+    GrantedFacts, IssuedGrant, OutputReservationRefused, PreparedProviderExecution,
+    ProviderExecutionPolicy, RecheckError, RefusalCause, RetainedCase, StagingCharge, StagingError,
+    StagingLedger, TransferWindow,
 };
 
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
@@ -1058,8 +1058,8 @@ impl<C> PreparedProviderExecution<C> {
                 local,
                 provider_binary_digest: admitted.manifest().binary_digest,
                 negative_probe_evidence: admitted.host_profile().negative_probe_evidence,
-                evidence: Some(GrantEvidenceAuthority::of(
-                    admitted.host_profile().architecture,
+                evidence: Some(GrantEvidenceFacts::of(
+                    admitted.syscall_set().clone(),
                     source.policy.commitment.effective_limit_record(admitted),
                 )),
             }),
@@ -3078,6 +3078,7 @@ mod tests {
     fn an_issued_grant_reports_the_evidence_authority_it_was_given() -> TestResult {
         use crate::sandbox_provider_protocol::{
             EffectiveLimitRecord, SandboxArchitecture, SandboxExecutionMode, SandboxLimit,
+            SandboxSyscallSet,
         };
         let limits: Vec<SandboxLimit> = (0..17)
             .map(|limit_id| SandboxLimit {
@@ -3096,18 +3097,27 @@ mod tests {
         };
         let grant = IssuedGrant::fixture([1; 32], limits.clone(), SandboxExecutionMode::AirGapped);
         assert!(grant.evidence_authority().is_none());
-        let carrying = ok(grant.with_evidence_authority(SandboxArchitecture::Aarch64, record))?;
-        let (architecture, reported) = carrying
+        let syscall_set = SandboxSyscallSet {
+            architecture: SandboxArchitecture::Aarch64,
+            requested_names: vec!["read".to_owned()],
+            expected_effective_names: vec!["read".to_owned()],
+            syscall_set_digest: [0x56; 32],
+        };
+        let carrying = ok(grant.with_evidence_authority(record, syscall_set))?;
+        let reported = carrying
             .evidence_authority()
             .ok_or("the grant reports no evidence authority")?;
-        assert_eq!(architecture, SandboxArchitecture::Aarch64);
-        assert_eq!(reported.limits, limits.as_slice());
-        assert_eq!(reported.broker_caps_digest, [0x61; 32]);
-        assert_eq!(reported.apt1_digest, [0x47; 32]);
-        assert_eq!(reported.lps1_digest, [0x45; 32]);
-        assert_eq!(reported.execution_profile_digest, [0x44; 32]);
-        assert_eq!(reported.fixture_digest, [0x43; 32]);
-        assert_eq!(reported.runtime_attestation_key_id, "runtime");
+        assert_eq!(
+            reported.syscall_set.architecture,
+            SandboxArchitecture::Aarch64
+        );
+        assert_eq!(reported.limits.limits, limits.as_slice());
+        assert_eq!(reported.limits.broker_caps_digest, [0x61; 32]);
+        assert_eq!(reported.limits.apt1_digest, [0x47; 32]);
+        assert_eq!(reported.limits.lps1_digest, [0x45; 32]);
+        assert_eq!(reported.limits.execution_profile_digest, [0x44; 32]);
+        assert_eq!(reported.limits.fixture_digest, [0x43; 32]);
+        assert_eq!(reported.limits.runtime_attestation_key_id, "runtime");
         assert_eq!(carrying.effective_limits_digest(), ok(record.digest())?);
         Ok(())
     }

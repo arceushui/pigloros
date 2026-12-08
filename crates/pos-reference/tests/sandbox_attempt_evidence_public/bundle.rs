@@ -6,12 +6,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use ciborium::value::Value;
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidence, AttemptEvidenceContext, Contradiction, EffectiveLimitRecord, FdIdentity,
-    KernelObservationEvidence, LauncherReady, LauncherReadyFields, NamespaceIdentity,
+    AttemptEvidence, AttemptEvidenceContext, Contradiction, DbusValue, EffectiveLimitRecord,
+    FdIdentity, KernelObservationEvidence, LauncherReady, LauncherReadyFields, NamespaceIdentity,
     ReceiptAuthority, RequestedConfigurationEvidence, RequestedConfigurationStatus,
     SandboxArchitecture, SandboxExecutionMode, SandboxLimit,
     SandboxProviderProtocolError as ProtocolError, SandboxProviderReceipt,
-    SandboxProviderReceiptFields, TerminalCode, TerminationEvidence,
+    SandboxProviderReceiptFields, SandboxSyscallSet, TerminalCode, TerminationEvidence,
 };
 
 use super::network_readback::{list_at, vector_d_endpoints, READBACK};
@@ -132,6 +132,15 @@ fn limits(output: u64, work: u64, live: u64, incomplete: u64) -> Vec<SandboxLimi
         .collect()
 }
 
+fn evidence_syscall_set(architecture: SandboxArchitecture) -> SandboxSyscallSet {
+    SandboxSyscallSet {
+        architecture,
+        requested_names: vec!["read".to_owned()],
+        expected_effective_names: vec!["read".to_owned()],
+        syscall_set_digest: [0x56; 32],
+    }
+}
+
 /// The decoded RQE1, KOE1 and TME1, and the TME1 they succeed.
 pub(super) type Records = (
     RequestedConfigurationEvidence,
@@ -187,6 +196,7 @@ pub(super) struct Fixture {
     broker_caps: [u8; 32],
     mode: SandboxExecutionMode,
     architecture: SandboxArchitecture,
+    syscall_set: SandboxSyscallSet,
     provider: [NamespaceIdentity; 6],
     pub(super) grant: ([u8; 16], [u8; 32]),
     elm1: Option<[u8; 32]>,
@@ -211,6 +221,7 @@ impl Fixture {
             broker_caps: BROKER_CAPS,
             mode: SandboxExecutionMode::AirGapped,
             architecture: SandboxArchitecture::X86_64,
+            syscall_set: evidence_syscall_set(SandboxArchitecture::X86_64),
             provider: provider_namespaces(),
             grant: ([0x11; 16], [0x22; 32]),
             elm1: None,
@@ -339,6 +350,7 @@ impl Fixture {
             },
             mode: self.mode,
             architecture: self.architecture,
+            syscall_set: &self.syscall_set,
             ready: self.ready.as_ref(),
             provider_namespaces: &self.provider,
             planned_endpoints: &self.endpoints,
@@ -586,10 +598,12 @@ fn rule_4_work_capacity_is_exactly_the_limit_rounded_up_to_a_block() -> TestResu
     for capacity in [1_003_520, 1_015_808, 1_048_576] {
         let mut arm = work(1_000_000, capacity)?;
         arm.architecture = SandboxArchitecture::Aarch64;
+        arm.syscall_set.architecture = SandboxArchitecture::Aarch64;
         arm.accepts()?;
     }
     let mut arm = work(1_000_000, 1_007_616)?;
     arm.architecture = SandboxArchitecture::Aarch64;
+    arm.syscall_set.architecture = SandboxArchitecture::Aarch64;
     arm.rejects("a multiple of no page size's rounding")?;
     work(1_000_000, 1_000_001)?.rejects("an unaligned capacity")?;
     // The rounding of a limit near `u64::MAX` overflows and is refused.
@@ -603,6 +617,29 @@ fn rule_4_work_capacity_is_exactly_the_limit_rounded_up_to_a_block() -> TestResu
         .koe1(&[7, 11], Value::Null)?
         .tme2(&[21], Value::Null)?;
     none.accepts().map(|_| ())
+}
+
+#[test]
+fn verified_system_call_filter_matches_the_selected_scs1() -> TestResult {
+    for mutate_requested in [true, false] {
+        let mut fixture = Fixture::released(TME2_A)?;
+        let mut fields = fixture.records()?.0.fields().clone();
+        let properties = if mutate_requested {
+            fields.requested.as_mut().ok_or("requested properties")?
+        } else {
+            fields.readback.as_mut().ok_or("readback properties")?
+        };
+        let filter = properties
+            .iter_mut()
+            .find(|property| property.name == "SystemCallFilter")
+            .ok_or("system call filter")?;
+        filter.value = DbusValue::FlaggedStrings(true, vec!["unselected".to_owned()]);
+        let encoded = RequestedConfigurationEvidence::new(&fields)?;
+        fixture.rqe1 = encoded.canonical_bytes().to_vec();
+        fixture.rebind()?;
+        fixture.rejects("SystemCallFilter differs from selected SCS1")?;
+    }
+    Ok(())
 }
 
 #[test]

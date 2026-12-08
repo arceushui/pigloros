@@ -23,7 +23,7 @@ use crate::{
     evaluator::CaseAttempt,
     sandbox_provider_protocol::{
         AdmissionLedger, EffectiveLimitRecord, LaunchFailure, LocalNetworkAdmission,
-        PayloadDescriptor, SandboxArchitecture, SandboxExecutionMode, SandboxLimit,
+        PayloadDescriptor, SandboxExecutionMode, SandboxLimit, SandboxSyscallSet,
         SelectorGrantCommitment, TransferRecord,
     },
     selector::InstallationError,
@@ -266,12 +266,12 @@ struct GrantedFacts {
     local: Option<LocalNetworkAdmission>,
     provider_binary_digest: [u8; 32],
     negative_probe_evidence: [u8; 32],
-    evidence: Option<GrantEvidenceAuthority>,
+    evidence: Option<GrantEvidenceFacts>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct GrantEvidenceAuthority {
-    architecture: SandboxArchitecture,
+struct GrantEvidenceFacts {
+    syscall_set: SandboxSyscallSet,
     broker_caps_digest: [u8; 32],
     apt1_digest: [u8; 32],
     lps1_digest: [u8; 32],
@@ -280,10 +280,10 @@ struct GrantEvidenceAuthority {
     runtime_attestation_key_id: String,
 }
 
-impl GrantEvidenceAuthority {
-    fn of(architecture: SandboxArchitecture, limits: EffectiveLimitRecord<'_>) -> Self {
+impl GrantEvidenceFacts {
+    fn of(syscall_set: SandboxSyscallSet, limits: EffectiveLimitRecord<'_>) -> Self {
         Self {
-            architecture,
+            syscall_set,
             broker_caps_digest: limits.broker_caps_digest,
             apt1_digest: limits.apt1_digest,
             lps1_digest: limits.lps1_digest,
@@ -292,6 +292,15 @@ impl GrantEvidenceAuthority {
             runtime_attestation_key_id: limits.runtime_attestation_key_id.to_owned(),
         }
     }
+}
+
+/// The admitted ELM1 and SCS1 facts needed to verify terminal evidence.
+#[derive(Clone, Copy, Debug)]
+pub struct EvidenceAuthority<'a> {
+    /// The ELM1 limits and digest inputs.
+    pub limits: EffectiveLimitRecord<'a>,
+    /// The exact selected syscall policy.
+    pub syscall_set: &'a SandboxSyscallSet,
 }
 
 impl IssuedGrant {
@@ -335,10 +344,10 @@ impl IssuedGrant {
         self.admitted.limits_digest
     }
 
-    /// The admitted architecture and ELM1 inputs for verifying terminal evidence.
+    /// The admitted ELM1 and SCS1 inputs for verifying terminal evidence.
     /// Grants built solely from fixtures do not supply verification authority.
     #[must_use]
-    pub fn evidence_authority(&self) -> Option<(SandboxArchitecture, EffectiveLimitRecord<'_>)> {
+    pub fn evidence_authority(&self) -> Option<EvidenceAuthority<'_>> {
         let trusted = self.admitted.evidence.as_ref()?;
         let limits = EffectiveLimitRecord {
             limits: &self.admitted.limits,
@@ -349,7 +358,10 @@ impl IssuedGrant {
             fixture_digest: trusted.fixture_digest,
             runtime_attestation_key_id: &trusted.runtime_attestation_key_id,
         };
-        Some((trusted.architecture, limits))
+        Some(EvidenceAuthority {
+            limits,
+            syscall_set: &trusted.syscall_set,
+        })
     }
 
     /// The admitted execution mode.
@@ -453,19 +465,19 @@ impl IssuedGrant {
         }
     }
 
-    /// Supply the ELM1 context retained by a real issued grant in evidence tests.
+    /// Supply the ELM1 and SCS1 context retained by a real issued grant in evidence tests.
     ///
     /// # Errors
     /// Returns the protocol error if the limits cannot be encoded.
     pub fn with_evidence_authority(
         mut self,
-        architecture: SandboxArchitecture,
         limits: EffectiveLimitRecord<'_>,
+        syscall_set: SandboxSyscallSet,
     ) -> Result<Self, crate::sandbox_provider_protocol::SandboxProviderProtocolError> {
         let facts = Arc::make_mut(&mut self.admitted);
         facts.limits = limits.limits.to_vec();
         facts.limits_digest = limits.digest()?;
-        facts.evidence = Some(GrantEvidenceAuthority::of(architecture, limits));
+        facts.evidence = Some(GrantEvidenceFacts::of(syscall_set, limits));
         Ok(self)
     }
 

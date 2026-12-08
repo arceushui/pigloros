@@ -14,7 +14,7 @@ use crate::sandbox_provider_protocol::codec::{
     uint_value,
 };
 use crate::sandbox_provider_protocol::{
-    RequestedConfigurationStatus, SandboxProviderProtocolError, STOP_TIMEOUT_NS,
+    RequestedConfigurationStatus, SandboxProviderProtocolError, SandboxSyscallSet, STOP_TIMEOUT_NS,
 };
 
 const MAGIC: &str = "RQE1";
@@ -419,6 +419,26 @@ impl RequestedConfigurationEvidence {
                     Some(DbusValue::String(value)) if value == super::TERMINAL_HOLD_SERVICE_TYPE
                 )
             })
+    }
+
+    pub(super) fn matches_syscall_set(&self, syscall_set: &SandboxSyscallSet) -> bool {
+        let Some(requested) = self.fields.requested.as_deref() else {
+            return self.fields.status == RequestedConfigurationStatus::NotRequested;
+        };
+        let request_matches = matches!(
+            property_value(requested, "SystemCallFilter"),
+            Some(DbusValue::FlaggedStrings(true, names))
+                if names.as_slice() == syscall_set.requested_names.as_slice()
+        );
+        let readback_matches = self.fields.status != RequestedConfigurationStatus::Verified
+            || self.fields.readback.as_deref().is_some_and(|readback| {
+                matches!(
+                    property_value(readback, "SystemCallFilter"),
+                    Some(DbusValue::FlaggedStrings(true, names))
+                        if names.as_slice() == syscall_set.expected_effective_names.as_slice()
+                )
+            });
+        request_matches && readback_matches
     }
 
     /// The fields.

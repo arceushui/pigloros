@@ -743,10 +743,7 @@ async fn interrupted_after_agr1(
         pos_reference::sandbox_provider_protocol::SandboxExecutionMode::AirGapped,
     )
     .with_bytes(&grant.bytes)
-    .with_evidence_authority(
-        pos_reference::sandbox_provider_protocol::SandboxArchitecture::X86_64,
-        authority,
-    )?;
+    .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?;
     let public = signing_key().verifying_key();
     let signer = signer();
     let awaited = lifecycle

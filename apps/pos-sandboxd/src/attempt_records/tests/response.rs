@@ -6,7 +6,7 @@ use std::time::Duration;
 use pos_reference::sandbox_provider_protocol::{
     AttemptEvidence, AttemptProgressCode, CancelSource, LauncherReady, LauncherReadyFields,
     RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
-    RequestedConfigurationStatus, SandboxArchitecture, SandboxAuditRecord, SandboxExecutionMode,
+    RequestedConfigurationStatus, SandboxAuditRecord, SandboxExecutionMode,
     SandboxProviderProtocolError, SandboxProviderResult, SandboxTerminalOutcome, TerminalCode,
     TerminationEvidence, TransferRecord,
 };
@@ -364,11 +364,11 @@ fn qualified_grant(bytes: Option<&[u8]>) -> TestResult<(SignedGrant, IssuedGrant
     let authority = super::qualified_authority(&limits);
     let mode = SandboxExecutionMode::AirGapped;
     let authority_fixture = IssuedGrant::fixture(super::AGR1, limits.clone(), mode)
-        .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+        .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?;
     let signed = super::signed_grant_under(authority_fixture.effective_limits_digest())?;
     let grant = IssuedGrant::fixture(signed.grant.grant_digest(), limits.clone(), mode)
         .with_bytes(bytes.unwrap_or(&signed.bytes))
-        .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+        .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?;
     Ok((signed, grant))
 }
 

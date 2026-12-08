@@ -158,10 +158,11 @@ fn terminal_hold_resource_properties() -> Vec<DbusProperty> {
 
 fn terminal_hold_execution_properties() -> Vec<DbusProperty> {
     let launcher = "/.pigloros/release-launcher";
+    let syscall_set = evidence_syscall_set();
     vec![
         DbusProperty {
             name: "SystemCallFilter".to_owned(),
-            value: DbusValue::FlaggedStrings(true, vec!["read".to_owned()]),
+            value: DbusValue::FlaggedStrings(true, syscall_set.requested_names),
         },
         DbusProperty {
             name: "RestrictAddressFamilies".to_owned(),
@@ -209,7 +210,10 @@ fn terminal_hold_rqe1_readback(
     let mut readback = requested.to_vec();
     for property in &mut readback {
         property.value = match property.name.as_str() {
-            "ExtraFileDescriptors" => DbusValue::StringArray(vec!["release".to_owned()]),
+            "ExtraFileDescriptors" => DbusValue::StringArray(vec!["piglor-release-v1".to_owned()]),
+            "SystemCallFilter" => {
+                DbusValue::FlaggedStrings(true, evidence_syscall_set().expected_effective_names)
+            }
             "StandardInputFileDescriptor"
             | "StandardOutputFileDescriptor"
             | "StandardErrorFileDescriptor" => DbusValue::String(String::new()),
@@ -274,6 +278,16 @@ pub fn syscall_set() -> TestResult<pos_reference::sandbox_provider_protocol::San
     pos_reference::sandbox_provider_protocol::SandboxSyscallSet::from_canonical_cbor(include_bytes!(
         "../../../crates/pos-conformance/vectors/systemd-provider-v260.2/systemd-v260.2-x86_64.scs1.cbor"
     )).map_err(Into::into)
+}
+
+pub(crate) fn evidence_syscall_set() -> pos_reference::sandbox_provider_protocol::SandboxSyscallSet
+{
+    pos_reference::sandbox_provider_protocol::SandboxSyscallSet {
+        architecture: pos_reference::sandbox_provider_protocol::SandboxArchitecture::X86_64,
+        requested_names: vec!["read".to_owned()],
+        expected_effective_names: vec!["read".to_owned()],
+        syscall_set_digest: [0x56; 32],
+    }
 }
 
 #[must_use]

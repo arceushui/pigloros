@@ -60,7 +60,7 @@ impl VerifiedQualification {
         namespaces: [NamespaceIdentity; 6],
         previous: Option<&AttemptEvidence>,
     ) -> Result<(Self, AdmissionGrant), EvidenceFault> {
-        let (architecture, limits) = grant
+        let authority = grant
             .evidence_authority()
             .ok_or(EvidenceFault::Unrepresentable)?;
         let admitted = AdmissionGrant::from_canonical_cbor(grant.bytes())?;
@@ -71,9 +71,10 @@ impl VerifiedQualification {
             attempt_id: admitted.attempt_id,
             agr1_digest: grant.digest(),
             elm1_digest: grant.effective_limits_digest(),
-            limits,
+            limits: authority.limits,
             mode: grant.execution_mode(),
-            architecture,
+            architecture: authority.syscall_set.architecture,
+            syscall_set: authority.syscall_set,
             ready: ready.as_ref(),
             provider_namespaces: &namespaces,
             planned_endpoints: &planned_endpoints,
