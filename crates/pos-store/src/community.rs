@@ -131,6 +131,9 @@ pub use pass_pipeline::{
     CommunityPassWorkerV1, CommunityWorkerFailureV1, CommunityWorkerLimitsV1,
     CommunityWorkerRequestV1,
 };
+#[cfg(target_os = "linux")]
+#[cfg(any(test, feature = "test-support"))]
+pub use pass_pipeline::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
 pub use pass_planner::{
     plan_community_pass_v1, CommunityPassDueV1, CommunityPassInstallationV1,
     CommunityPassMemberViewV1, CommunityPassObservationUseV1, CommunityPassPlanV1,
