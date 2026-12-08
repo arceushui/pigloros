@@ -131,11 +131,12 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
         drift = {
             "the case table": (policy.GUEST, "guestActs = [", "guestActs = [\n    \"unrelated\""),
             "the collector": (policy.COLLECTOR, "cancel-while-running)", "cancel-while-idle)"),
+            "an admission case": (policy.COLLECTOR, "missing-host-feature)", "missing-host-feat)"),
             "the vector": (policy.VECTOR, '"act": "cancel"', '"act": "cancel-now"'),
         }
         for name, (file, old, new) in drift.items():
             with self.subTest(name=name):
-                changed = {**self.producers, file: self.producers[file].replace(old, new, 1)}
+                changed = {**self.producers, file: self.producers[file].replace(old, new)}
                 self.assertNotEqual(changed[file], self.producers[file])
                 with self.assertRaises(policy.PolicyError):
                     policy.check_guest_cases(changed)
