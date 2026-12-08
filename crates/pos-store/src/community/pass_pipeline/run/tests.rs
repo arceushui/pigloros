@@ -1160,6 +1160,7 @@ fn the_reserve_must_be_for_the_views_timeline() -> TestResult {
         let other = pos_core::TimelineId::from_ulid(ulid::Ulid::from_bytes([0x44; 16]));
         let mut input = bound_input(case, &parts)?;
         input.timeline = other;
+        input.request.timeline = other;
         input.roster_quarantine_keys =
             crate::community::community_roster_quarantine_keys_v1(&case.profile, other)?;
         assert_refused(case, &parts, input);
