@@ -70,13 +70,22 @@ fn profile() -> TestResult<GatewayModeProfileRefV1> {
     )?)
 }
 
-/// A new store at `MAIN`, optionally bound to a mode, made private.
-fn create_store(directory: &Path, bind: bool) -> TestResult {
-    let path = directory.join(MAIN);
-    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
+fn open_new(path: &Path) -> TestResult<SqliteStore> {
+    Ok(SqliteStore::open(path.to_str().ok_or("path")?)?)
+}
+
+fn bind_if(store: &mut SqliteStore, bind: bool) -> TestResult {
     if bind {
         store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile()?))?;
     }
+    Ok(())
+}
+
+/// A new store at `MAIN`, optionally bound to a mode, made private.
+fn create_store(directory: &Path, bind: bool) -> TestResult {
+    let path = directory.join(MAIN);
+    let mut store = open_new(&path)?;
+    bind_if(&mut store, bind)?;
     drop(store);
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
     Ok(())
