@@ -595,7 +595,7 @@ type AttemptRun = (Vec<String>, u128, u128);
 /// The time between the starts of two consecutive attempts of a concurrent run. The attempts of one
 /// run are long enough to overlap all the same, and their terminal captures, each of which has one
 /// second to finish, do not all fall due at the same moment.
-pub(super) const ATTEMPT_SPACING: Duration = Duration::from_millis(500);
+pub(super) const ATTEMPT_SPACING: Duration = Duration::from_secs(1);
 
 /// Run one attempt of a concurrent run once every attempt is prepared, and its `delay` after that.
 fn concurrent_attempt<Host: Environment>(
