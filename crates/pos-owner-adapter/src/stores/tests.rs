@@ -4,7 +4,7 @@ use std::path::Path;
 
 use pos_core::{
     EventStore, GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1,
-    KeyRegistryStateV1,
+    KeyRegistryStateV1, TimelineMeta,
 };
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::SqliteStore;
@@ -48,26 +48,30 @@ fn bind_mode(store: &mut SqliteStore) -> TestResult {
     Ok(())
 }
 
-fn seed_store(store: &mut SqliteStore) -> TestResult {
+fn seed_store(store: &mut SqliteStore, owners: &[EntityId]) -> TestResult {
     store.save_key_registry(&KeyRegistryStateV1::new())?;
+    for owner in owners {
+        store.create_timeline_with_meta(TimelineMeta::root_owned("subject", *owner))?;
+    }
     bind_mode(store)
 }
 
-fn create_store(path: &Path) -> TestResult {
+fn create_store(path: &Path, owners: &[EntityId]) -> TestResult {
     let mut store = open_path(path)?;
-    seed_store(&mut store)?;
+    seed_store(&mut store, owners)?;
     drop(store);
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
     Ok(())
 }
 
-/// An installed store, bound to a mode, with an empty P1 registry.
-fn installed() -> TestResult<Fixture> {
+/// An installed store, bound to a mode, with an empty P1 registry and one
+/// root Timeline for each of `owners`.
+fn installed(owners: &[EntityId]) -> TestResult<Fixture> {
     let fixture = Fixture {
         state: private_directory()?,
         database: private_directory()?,
     };
-    create_store(&fixture.database.path().join(MAIN))?;
+    create_store(&fixture.database.path().join(MAIN), owners)?;
     install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
     Ok(fixture)
 }
@@ -83,11 +87,11 @@ fn registration(subject_id: EntityId, epoch: u64) -> TestResult<SubjectKeyRegist
 
 #[test]
 fn enrollment_stages_registers_and_unlock_reads_the_registered_root() -> TestResult {
-    let fixture = installed()?;
-    let mut root = OwnerRootV1::compose(&fixture.paths())?;
     let subject = EntityId::new();
+    let fixture = installed(&[subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
     let file_id = root.seams().store.store_file_id();
-    let mut stores = QualifiedOwnerStores::new(root.seams().store, [(subject, TimelineId::new())]);
+    let mut stores = QualifiedOwnerStores::new(root.seams().store);
     let request = registration(subject, 1)?;
     let owner_id = request.owner_id.as_str();
     assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(0));
@@ -110,17 +114,16 @@ fn enrollment_stages_registers_and_unlock_reads_the_registered_root() -> TestRes
 }
 
 #[test]
-fn unlock_reads_the_registered_root_without_a_timeline_for_the_subject() -> TestResult {
-    let fixture = installed()?;
-    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+fn unlock_reads_the_registered_root_through_a_fresh_store_handle() -> TestResult {
     let subject = EntityId::new();
+    let fixture = installed(&[subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
     let request = registration(subject, 1)?;
     let owner_id = request.owner_id.as_str();
-    let mut enrolling =
-        QualifiedOwnerStores::new(root.seams().store, [(subject, TimelineId::new())]);
+    let mut enrolling = QualifiedOwnerStores::new(root.seams().store);
     assert!(enrolling.commit_staging_record(owner_id, 1).is_ok());
     assert_eq!(enrolling.register(&request), Ok(()));
-    let mut unlocking = QualifiedOwnerStores::new(root.seams().store, []);
+    let mut unlocking = QualifiedOwnerStores::new(root.seams().store);
     assert_eq!(
         unlocking.registered_root_material_digest(owner_id, subject, 1),
         Ok(DIGEST)
@@ -131,10 +134,10 @@ fn unlock_reads_the_registered_root_without_a_timeline_for_the_subject() -> Test
 
 #[test]
 fn a_deleted_staging_record_cannot_register_and_deleting_twice_succeeds() -> TestResult {
-    let fixture = installed()?;
-    let mut root = OwnerRootV1::compose(&fixture.paths())?;
     let subject = EntityId::new();
-    let mut stores = QualifiedOwnerStores::new(root.seams().store, [(subject, TimelineId::new())]);
+    let fixture = installed(&[subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let mut stores = QualifiedOwnerStores::new(root.seams().store);
     let request = registration(subject, 1)?;
     let owner_id = request.owner_id.as_str();
     assert!(stores.commit_staging_record(owner_id, 1).is_ok());
@@ -152,10 +155,10 @@ fn a_deleted_staging_record_cannot_register_and_deleting_twice_succeeds() -> Tes
 
 #[test]
 fn a_subject_without_a_timeline_refuses_enrollment() -> TestResult {
-    let fixture = installed()?;
-    let mut root = OwnerRootV1::compose(&fixture.paths())?;
     let subject = EntityId::new();
-    let mut stores = QualifiedOwnerStores::new(root.seams().store, []);
+    let fixture = installed(&[])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let mut stores = QualifiedOwnerStores::new(root.seams().store);
     let request = registration(subject, 1)?;
     let owner_id = request.owner_id.as_str();
     assert_eq!(
@@ -169,15 +172,29 @@ fn a_subject_without_a_timeline_refuses_enrollment() -> TestResult {
 }
 
 #[test]
-fn unlock_refuses_an_owner_id_that_is_not_the_subjects() -> TestResult {
-    let fixture = installed()?;
+fn a_subject_with_several_root_timelines_refuses_enrollment() -> TestResult {
+    let subject = EntityId::new();
+    let fixture = installed(&[subject, subject])?;
     let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let mut stores = QualifiedOwnerStores::new(root.seams().store);
+    let request = registration(subject, 1)?;
+    assert_eq!(
+        stores.registry_epoch_ceiling(&request.owner_id, subject),
+        Err(REGISTRY)
+    );
+    assert!(stores.commit_staging_record(&request.owner_id, 1).is_ok());
+    assert_eq!(stores.register(&request), Err(REGISTRY));
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn unlock_refuses_an_owner_id_that_is_not_the_subjects() -> TestResult {
     let subject = EntityId::new();
     let other = EntityId::new();
-    let mut stores = QualifiedOwnerStores::new(
-        root.seams().store,
-        [(subject, TimelineId::new()), (other, TimelineId::new())],
-    );
+    let fixture = installed(&[subject, other])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let mut stores = QualifiedOwnerStores::new(root.seams().store);
     let request = registration(subject, 1)?;
     assert!(stores.commit_staging_record(&request.owner_id, 1).is_ok());
     assert_eq!(stores.register(&request), Ok(()));
