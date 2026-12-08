@@ -173,10 +173,7 @@ mod host {
 
     use pos_reference::provider_admission::test_support::admitted_execution;
     use pos_reference::provider_transport::guest::{GuestExecuteError, GuestWaitError};
-    use pos_reference::sandbox_provider_protocol::{
-        AuthenticatedCancellation, SandboxCancelResponse, SandboxCancellationResult,
-        SandboxExecuteRequest, SandboxProviderResult, TerminalEvidenceCheck,
-    };
+    use pos_reference::sandbox_provider_protocol::{SandboxExecuteRequest, SandboxProviderResult};
 
     use super::super::{
         admit_case, run_with, Environment as _, ExecuteCase, Installed, SignedCase,
@@ -496,20 +493,7 @@ mod host {
                 granted(GRANT);
                 Ok(frames.execution())
             })
-            .cancelling(move |_| {
-                Ok(AuthenticatedCancellation::from_response_for_test(
-                    SandboxCancelResponse {
-                        request_id: [1; 16],
-                        attempt_id: attempt,
-                        result: SandboxCancellationResult::CancelledAndCleaned,
-                        terminal_spy1_digest: digest,
-                        runtime_attestation_key_id: String::new(),
-                        response_digest: [2; 32],
-                        signature: [3; 64],
-                    },
-                    TerminalEvidenceCheck::Unverified,
-                ))
-            });
+            .cancelled(attempt, digest);
             let mut host = FakeHost::serving(fake);
             host.runtime = (pid, [0; 32]);
             let (outcome, report) = run(
@@ -570,20 +554,7 @@ mod host {
                 granted(GRANT);
                 Ok(execution(&terminal))
             })
-            .cancelling(move |_| {
-                Ok(AuthenticatedCancellation::from_response_for_test(
-                    SandboxCancelResponse {
-                        request_id: [1; 16],
-                        attempt_id: attempt,
-                        result: SandboxCancellationResult::CancelledAndCleaned,
-                        terminal_spy1_digest: digest,
-                        runtime_attestation_key_id: String::new(),
-                        response_digest: [2; 32],
-                        signature: [3; 64],
-                    },
-                    TerminalEvidenceCheck::Unverified,
-                ))
-            }),
+            .cancelled(attempt, digest),
         );
         unreportable.runtime = (pid, [0; 32]);
         let (outcome, report) = run(&unreportable, false, &arguments);
@@ -736,11 +707,13 @@ pub(super) mod fake_exchange {
     };
     use pos_reference::sandbox_provider_protocol::{
         AdmittedSandboxProvider, AuthenticatedCancellation, SandboxCancelRequest,
-        SandboxExecuteRequest,
+        SandboxCancelResponse, SandboxCancellationResult, SandboxExecuteRequest,
+        TerminalEvidenceCheck,
     };
     use pos_reference::selector::installation::authority::AdmittedSelectorProvider;
 
     use super::super::provider_death::ManagerIdentity;
+    use super::super::released::Exchange;
     use super::super::{refused, ConformanceError, Environment, SignedCase};
     use crate::{MainProcess, TransientServiceUnitName};
 
@@ -790,6 +763,20 @@ pub(super) mod fake_exchange {
             self
         }
 
+        /// Answer every cancellation as cancelled and cleaned, bound to `digest` of `attempt`.
+        pub(in super::super) fn cancelled(self, attempt: [u8; 16], digest: [u8; 32]) -> Self {
+            self.cancelling(move |_| {
+                Ok(AuthenticatedCancellation::from_response_for_test(
+                    cancel_answer(
+                        SandboxCancellationResult::CancelledAndCleaned,
+                        digest,
+                        attempt,
+                    ),
+                    TerminalEvidenceCheck::Unverified,
+                ))
+            })
+        }
+
         pub(in super::super) fn cancelling(
             mut self,
             cancel: impl Fn(&SandboxCancelRequest) -> Result<AuthenticatedCancellation, GuestControlError>
@@ -799,6 +786,22 @@ pub(super) mod fake_exchange {
         ) -> Self {
             self.cancel = Box::new(cancel);
             self
+        }
+    }
+
+    pub(in super::super) fn cancel_answer(
+        result: SandboxCancellationResult,
+        terminal_spy1_digest: [u8; 32],
+        attempt_id: [u8; 16],
+    ) -> SandboxCancelResponse {
+        SandboxCancelResponse {
+            request_id: [1; 16],
+            attempt_id,
+            result,
+            terminal_spy1_digest,
+            runtime_attestation_key_id: String::new(),
+            response_digest: [2; 32],
+            signature: [3; 64],
         }
     }
 
@@ -862,6 +865,18 @@ pub(super) mod fake_exchange {
 
         pub(in super::super) fn provider(&self) -> &AdmittedSandboxProvider {
             self.selector.provider()
+        }
+
+        pub(in super::super) fn exchange<'a, Client>(
+            &'a self,
+            client: &'a Client,
+        ) -> Exchange<'a, Client> {
+            Exchange {
+                client,
+                admitted: self.provider(),
+                grant: &self.grant,
+                job: self.job(),
+            }
         }
     }
 

@@ -21,26 +21,29 @@ const ADAPTER_PATH: &str = "/adapter";
 const RELEASE_WINDOW: Duration = Duration::from_mins(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// One attempt's exchange with the provider: the guest client, the admitted provider, the grant
+/// commitment and the execute job.
+pub(super) struct Exchange<'a, Client> {
+    pub(super) client: &'a Client,
+    pub(super) admitted: &'a AdmittedSandboxProvider,
+    pub(super) grant: &'a GuestCommitment,
+    pub(super) job: GuestExecuteJob<'a>,
+}
+
 pub(super) fn execute<Adapter, T: Send>(
-    client: &(impl GuestExchange + Sync),
-    admitted: &AdmittedSandboxProvider,
-    grant: &GuestCommitment,
-    job: &GuestExecuteJob<'_>,
+    exchange: &Exchange<'_, impl GuestExchange + Sync>,
     input: &mut (impl Read + Seek),
     wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<Adapter, ConformanceError>
         + Send,
     effect: impl FnOnce(Adapter, [u8; 16], [u8; 32], &AtomicBool) -> Result<T, ConformanceError> + Send,
 ) -> Result<(GuestExecution, T, [u8; 16]), ConformanceError> {
-    execute_holding(client, admitted, grant, job, input, || {}, (wait, effect))
+    execute_holding(exchange, input, || {}, (wait, effect))
 }
 
 /// [`execute`], calling `on_grant` on the exchange's own thread as soon as the grant is
 /// authenticated, before the exchange sends its input.
 pub(super) fn execute_holding<Adapter, T: Send>(
-    client: &(impl GuestExchange + Sync),
-    admitted: &AdmittedSandboxProvider,
-    grant: &GuestCommitment,
-    job: &GuestExecuteJob<'_>,
+    exchange: &Exchange<'_, impl GuestExchange + Sync>,
     input: &mut (impl Read + Seek),
     mut on_grant: impl FnMut(),
     (wait, effect): (
@@ -48,6 +51,12 @@ pub(super) fn execute_holding<Adapter, T: Send>(
         impl FnOnce(Adapter, [u8; 16], [u8; 32], &AtomicBool) -> Result<T, ConformanceError> + Send,
     ),
 ) -> Result<(GuestExecution, T, [u8; 16]), ConformanceError> {
+    let Exchange {
+        client,
+        admitted,
+        grant,
+        job,
+    } = exchange;
     let (attempt_id, unit) = staged_unit(job.spx1)?;
     let (notify, authenticated_grant) = sync_channel(1);
     let exchanged = AtomicBool::new(false);
@@ -472,10 +481,7 @@ mod tests {
         let (_child, pid) = runtime_child()?;
         let units = Mutex::new(Vec::new());
         let (executed, effected, attempt) = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
+            &case.exchange(&fake),
             &mut Cursor::new(Vec::new()),
             |unit: &TransientServiceUnitName, _: &AtomicBool| {
                 units.lock().map(|mut seen| seen.push(unit.clone())).ok();
@@ -501,10 +507,10 @@ mod tests {
             spx1: b"not an spx1",
         };
         let refused_job = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &job,
+            &Exchange {
+                job,
+                ..case.exchange(&fake)
+            },
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| {
                 Err::<MainProcess, _>(refused("never waited"))
@@ -523,10 +529,7 @@ mod tests {
     fn an_adapter_that_never_appears_or_an_effect_that_fails_ends_the_run() -> TestResult {
         let (case, fake) = released_job()?;
         let missing = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
+            &case.exchange(&fake),
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| {
                 Err::<MainProcess, _>(refused("no adapter"))
@@ -539,10 +542,7 @@ mod tests {
         );
         let (_child, pid) = runtime_child()?;
         let failing = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
+            &case.exchange(&fake),
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
             |_, _, _, _| Err::<(), _>(refused("effect failed")),
@@ -559,10 +559,7 @@ mod tests {
         let (case, fake) = released_job()?;
         let (_child, pid) = runtime_child()?;
         let stopped = execute(
-            &fake,
-            case.provider(),
-            &case.grant,
-            &case.job(),
+            &case.exchange(&fake),
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
             |_, _, _, _| -> Result<(), ConformanceError> {
