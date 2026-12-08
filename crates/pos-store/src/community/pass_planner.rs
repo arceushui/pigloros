@@ -36,12 +36,13 @@ use pos_core::community_lifecycle::{
     CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeReferenceV1,
     CommunityPassDemandV1, CommunityPassDomainV1, CommunityPassGraphTermsV1,
     CommunityPassObservationV1, CommunityPassQuoteInputV1, CommunityPassQuoteMemberV1,
-    CommunityPassQuoteV1, CommunityPreparedInvocationInputV1, CommunityProtectionSizesV1,
-    CommunityQuarantineReasonV1, CommunityScopeMemberV1, CommunityScopeMembersV1,
-    CommunitySharedCountsV1, CommunityTypedInputRefV1, COMMUNITY_CONTROL_OPERATIONS_V1,
-    COMMUNITY_DECISION_DEADLINE_MICROS_V1, COMMUNITY_ERASURE_ROW_LIMIT_V1,
-    COMMUNITY_ERASURE_TARGET_LINE_V1, COMMUNITY_RETAINED_PASS_OUTCOMES_V1,
-    MAX_COMMUNITY_COVERAGE_ROWS_V1, MAX_COMMUNITY_SCOPE_MEMBERS_V1,
+    CommunityPassQuoteV1, CommunityPassTermsV1, CommunityPreparedInvocationInputV1,
+    CommunityProtectionSizesV1, CommunityQuarantineReasonV1, CommunityScopeMemberV1,
+    CommunityScopeMembersV1, CommunitySharedCountsV1, CommunityTypedInputRefV1,
+    COMMUNITY_CONTROL_OPERATIONS_V1, COMMUNITY_DECISION_DEADLINE_MICROS_V1,
+    COMMUNITY_ERASURE_ROW_LIMIT_V1, COMMUNITY_ERASURE_TARGET_LINE_V1,
+    COMMUNITY_RETAINED_PASS_OUTCOMES_V1, MAX_COMMUNITY_COVERAGE_ROWS_V1,
+    MAX_COMMUNITY_SCOPE_MEMBERS_V1,
 };
 use pos_core::{EntityId, Hash, TimelineId};
 
@@ -442,7 +443,10 @@ impl CommunityPassDueV1<'_> {
     /// errors of [`CommunityPassQuoteV1::new`], the stage-2 errors of a
     /// minted observation and the port's scope-read and budget-read errors;
     /// then `CapacityExhausted` when a State demand does not fit and
-    /// `RecordingUnavailable` when only a full demand does not.
+    /// `RecordingUnavailable` when only a full demand does not. A pass scope
+    /// with two rows that differ only in their deadline gives
+    /// `InvalidBinding`: the `ScopeSet` encoding admits one row for each
+    /// source, owner and lease.
     pub fn quote<P: CommunityPassReadPortV1>(
         &self,
         port: &P,
@@ -482,6 +486,7 @@ impl CommunityPassDueV1<'_> {
                                     demand,
                                     trace_headroom_rows,
                                     scope_set_digest,
+                                    minted: share.minted_quote(),
                                 }
                             })
                     })
@@ -528,9 +533,30 @@ pub struct CommunityPassQuotedV1 {
     demand: CommunityPassDemandV1,
     trace_headroom_rows: u64,
     scope_set_digest: Hash,
+    minted: Option<CommunityPassMintedQuoteV1>,
+}
+
+/// What the quote derives for the materialization a pass mints.
+pub struct CommunityPassMintedQuoteV1 {
+    /// The closure terms its records add, measured at the unallocated
+    /// producer ordinal.
+    pub graph: CommunityPassGraphTermsV1,
+    /// The ARD1 rows it binds to T.
+    pub rows: u64,
+    /// Its scope rows.
+    pub scope: Vec<CommunityScopeMemberV1>,
+    /// The Observation row's counts, an upper bound of the actual additions.
+    pub terms: CommunityPassTermsV1,
 }
 
 impl CommunityPassQuotedV1 {
+    /// The quote's facts for the minted materialization, `None` when the
+    /// pass reuses one.
+    #[must_use]
+    pub const fn minted(&self) -> Option<&CommunityPassMintedQuoteV1> {
+        self.minted.as_ref()
+    }
+
     /// `H("ScopeSet", rows)` of the pass scope set, the union of the due
     /// members' CIR1 scope rows: the failure cohort key's scope set.
     #[must_use]
@@ -710,6 +736,16 @@ struct Share {
 }
 
 impl Share {
+    fn minted_quote(&self) -> Option<CommunityPassMintedQuoteV1> {
+        self.observation
+            .map(|observation| CommunityPassMintedQuoteV1 {
+                graph: self.graph,
+                rows: self.rows,
+                scope: self.scope.clone(),
+                terms: observation.terms,
+            })
+    }
+
     fn minted(quote: CommunityObservationQuoteV1) -> Self {
         Self {
             observation: Some(quote.observation),

@@ -7,10 +7,11 @@ use pos_core::community_lifecycle::{
     CommunityBudgetQuoteV1, CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
     CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1, CommunityPassKeyV1,
     CommunityPreparedInvocationInputV1, CommunityPreparedInvocationV1,
-    CommunityScopeBindingInputV1, CommunityScopeBindingV1, CommunityScopeCoverageRowsV1,
-    CommunityScopeMembersV1, CommunityTypedInputRefsV1,
+    CommunityScopeBindingInputV1, CommunityScopeBindingV1, CommunityScopeCoverageRowV1,
+    CommunityScopeCoverageRowsV1, CommunityScopeMemberV1, CommunityScopeMembersV1,
+    CommunityTypedInputRefV1, CommunityTypedInputRefsV1,
 };
-use pos_core::AuthorityTrustRootSealV1;
+use pos_core::{AuthorityTrustRootSealV1, TimelineId};
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
 
 use super::super::tests::{closes_at, declared, limits, prepared};
@@ -35,7 +36,7 @@ use crate::community::pass_planner::{
 use crate::community::pass_publish::tests::materialization::{minting_burn, minting_reserve};
 use crate::community::pass_publish::tests::{publication, reference, Case, OPERATION, SAMPLE};
 use crate::community::pass_record::CommunityPassStatusV1;
-use crate::community::pass_writer::CommunityReserveInputV1;
+use crate::community::pass_writer::{CommunityMintedObservationV1, CommunityReserveInputV1};
 use crate::community::{CommunityObservationPublicationV1, CommunityObservationSourcesV1};
 use crate::community_initialization_fixture::{
     hash, metadata_authority, metadata_registry, target, Fallible, Roster, GENERATION, HORIZON,
@@ -59,6 +60,27 @@ struct ScopeBytes {
     maxima: [u64; 3],
 }
 
+/// What the CSB1 and CPV1 of a pass carry besides their digests.
+struct Shape<'a> {
+    scope_frame: (TimelineId, [u8; 16]),
+    provenance_frame: (TimelineId, [u8; 16]),
+    members: &'a [CommunityScopeMemberV1],
+    coverage: &'a [CommunityScopeCoverageRowV1],
+    refs: &'a [CommunityTypedInputRefV1<'a>],
+}
+
+impl Shape<'_> {
+    fn standard() -> Self {
+        Self {
+            scope_frame: (target(), GENERATION),
+            provenance_frame: (target(), GENERATION),
+            members: &[],
+            coverage: &[],
+            refs: &[],
+        }
+    }
+}
+
 impl ScopeBytes {
     fn new(quote: &CommunityBudgetQuoteV1) -> Fallible<Self> {
         Self::linked(quote, [None, None])
@@ -70,27 +92,39 @@ impl ScopeBytes {
         quote: &CommunityBudgetQuoteV1,
         links: [Option<pos_core::Hash>; 2],
     ) -> Fallible<Self> {
-        let operation =
-            CommunityArtifactOperationV1::Pass(CommunityPassKeyV1::new(target(), GENERATION, 7)?);
+        Self::shaped(quote, links, &Shape::standard())
+    }
+
+    /// [`Self::linked`] over the CSB1 and CPV1 contents of `shape`.
+    fn shaped(
+        quote: &CommunityBudgetQuoteV1,
+        links: [Option<pos_core::Hash>; 2],
+        shape: &Shape<'_>,
+    ) -> Fallible<Self> {
+        let key = |(timeline, generation): (TimelineId, [u8; 16])| -> Fallible<_> {
+            Ok(CommunityArtifactOperationV1::Pass(CommunityPassKeyV1::new(
+                timeline, generation, 7,
+            )?))
+        };
         let scope = CommunityScopeBindingV1::new(CommunityScopeBindingInputV1 {
             store_incarnation: INCARNATION,
-            timeline: target(),
-            generation: GENERATION,
-            operation,
+            timeline: shape.scope_frame.0,
+            generation: shape.scope_frame.1,
+            operation: key(shape.scope_frame)?,
             input_identity: hash(90),
-            coverage_rows: CommunityScopeCoverageRowsV1::from_rows(&[]),
-            scope_members: CommunityScopeMembersV1::from_members(&[]),
+            coverage_rows: CommunityScopeCoverageRowsV1::from_rows(shape.coverage),
+            scope_members: CommunityScopeMembersV1::from_members(shape.members),
             policy_revision: hash(91),
             evidence_not_after_micros: HORIZON,
         })?;
         let provenance = CommunityOriginalProvenanceV1::new(CommunityOriginalProvenanceInputV1 {
             store_incarnation: INCARNATION,
-            timeline: target(),
-            generation: GENERATION,
-            operation,
+            timeline: shape.provenance_frame.0,
+            generation: shape.provenance_frame.1,
+            operation: key(shape.provenance_frame)?,
             input_identity: hash(90),
             scope_binding_digest: links[1].unwrap_or_else(|| scope.digest()),
-            source_root_refs: CommunityTypedInputRefsV1::from_references(&[]),
+            source_root_refs: CommunityTypedInputRefsV1::from_references(shape.refs),
             rule_bundle_digest: hash(92),
             budget_identity: links[0].unwrap_or_else(|| quote.digest()),
             evidence_not_after_micros: HORIZON,
@@ -751,25 +785,6 @@ fn refused_with(
 }
 
 #[test]
-fn the_reserve_must_name_the_due_members() -> TestResult {
-    scene(|case, mut parts| {
-        parts.members[0].last_step_simulation_time = Some(10);
-        parts.prepared.remove(0);
-        parts.asked.remove(0);
-        parts.indices = vec![1];
-        parts.steps = 1;
-        parts.requote(case, CommunityPassObservationUseV1::Reused(reference()))?;
-        let input = bound_input(case, &parts)?;
-        let mut worker = CommunityFixtureWorkerV1::new();
-        let result = drive_with(case, &parts, input, &mut worker, &mut always());
-        assert_eq!(result.err(), Some(Error::InvalidBinding));
-        assert_eq!(status(case), None);
-        assert!(released(case));
-        Ok(())
-    })
-}
-
-#[test]
 fn the_reserve_must_name_the_members_by_the_requests_digests() -> TestResult {
     refused_with(|input, _| {
         input.pass.members[1].cmb1_digest = hash(0x66);
@@ -1247,4 +1262,152 @@ fn the_reserve_must_carry_the_due_roster_indices() -> TestResult {
         assert_refused(case, &parts, input);
         Ok(())
     })
+}
+
+fn other_timeline() -> TimelineId {
+    TimelineId::from_ulid(ulid::Ulid::from_bytes([0x44; 16]))
+}
+
+/// A call whose pass scope bytes have the contents of `shape`.
+fn refused_by_scope_bytes(shape: &Shape<'_>) -> TestResult {
+    scene(|case, mut parts| {
+        let (quote, _) = planned_quote(
+            case,
+            (&parts.progress, &parts.members),
+            &parts.prepared,
+            CommunityPassObservationUseV1::Reused(reference()),
+        )?;
+        parts.bytes = ScopeBytes::shaped(&quote, [None, None], shape)?;
+        let input = bound_input(case, &parts)?;
+        assert_refused(case, &parts, input);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_scope_binding_must_be_for_the_reserves_timeline() -> TestResult {
+    let mut shape = Shape::standard();
+    shape.scope_frame.0 = other_timeline();
+    refused_by_scope_bytes(&shape)
+}
+
+#[test]
+fn the_scope_binding_must_be_for_the_reserves_generation() -> TestResult {
+    let mut shape = Shape::standard();
+    shape.scope_frame.1 = [0x46; 16];
+    refused_by_scope_bytes(&shape)
+}
+
+#[test]
+fn the_provenance_must_be_for_the_reserves_timeline() -> TestResult {
+    let mut shape = Shape::standard();
+    shape.provenance_frame.0 = other_timeline();
+    refused_by_scope_bytes(&shape)
+}
+
+#[test]
+fn the_provenance_must_be_for_the_reserves_generation() -> TestResult {
+    let mut shape = Shape::standard();
+    shape.provenance_frame.1 = [0x46; 16];
+    refused_by_scope_bytes(&shape)
+}
+
+#[test]
+fn the_scope_binding_must_hold_the_quoted_scope_set() -> TestResult {
+    let members = [CommunityScopeMemberV1 {
+        scope_reference: hash(0x50),
+        source_timeline: target(),
+        owner_reference: hash(0x51),
+        retention_lease_reference: hash(0x52),
+        not_after_micros: HORIZON,
+    }];
+    let mut shape = Shape::standard();
+    shape.members = &members;
+    refused_by_scope_bytes(&shape)
+}
+
+#[test]
+fn the_scope_binding_must_cover_the_steps_refs() -> TestResult {
+    let coverage = [CommunityScopeCoverageRowV1 {
+        typed_input_ref_digest: hash(0x53),
+        scope_set_digest: hash(0x54),
+    }];
+    let mut shape = Shape::standard();
+    shape.coverage = &coverage;
+    refused_by_scope_bytes(&shape)
+}
+
+#[test]
+fn the_provenance_must_root_the_steps_refs() -> TestResult {
+    let refs = [CommunityTypedInputRefV1::Native(reference())];
+    let mut shape = Shape::standard();
+    shape.refs = &refs;
+    refused_by_scope_bytes(&shape)
+}
+
+#[test]
+fn the_reserve_must_carry_the_members_trust_policy_digest() -> TestResult {
+    refused_with(|input, _| {
+        input.pass.members[0].trust_policy_snapshot_digest = hash(0x62);
+        Ok(())
+    })
+}
+
+/// A minting call whose token `edit` changed.
+fn minted_refused(edit: impl FnOnce(&mut CommunityMintedObservationV1)) -> TestResult {
+    minting_scene(|case, parts, (input, observation), sources| {
+        let mut input = bind(input, &parts)?;
+        edit(input.minted.as_mut().ok_or("a minted token")?);
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive_minted(
+            case,
+            &parts,
+            (input, &sources),
+            Some(observation),
+            &mut worker,
+        );
+        assert_eq!(result.err(), Some(Error::InvalidBinding));
+        assert_eq!(status(case), None);
+        assert!(worker.invoked().is_empty());
+        assert!(released(case));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_minted_token_must_carry_the_quoted_graph() -> TestResult {
+    minted_refused(|token| token.graph.registrations += 1)
+}
+
+#[test]
+fn a_minted_token_must_carry_the_quoted_rows() -> TestResult {
+    minted_refused(|token| token.rows += 1)
+}
+
+#[test]
+fn a_minted_token_must_carry_the_quoted_scope() -> TestResult {
+    minted_refused(|token| {
+        token.scope.push(CommunityScopeMemberV1 {
+            scope_reference: hash(0x50),
+            source_timeline: target(),
+            owner_reference: hash(0x51),
+            retention_lease_reference: hash(0x52),
+            not_after_micros: HORIZON,
+        });
+    })
+}
+
+#[test]
+fn a_minted_token_must_read_its_scope_by_the_observation_ref() -> TestResult {
+    minted_refused(|token| token.scope_reference = hash(0x55))
+}
+
+#[test]
+fn a_minted_token_must_carry_the_quoted_additions() -> TestResult {
+    minted_refused(|token| token.additions.nodes += 1)
+}
+
+#[test]
+fn a_minted_tokens_record_bytes_must_fit_the_quoted_row() -> TestResult {
+    minted_refused(|token| token.additions.encoded_record_bytes = u64::MAX)
 }

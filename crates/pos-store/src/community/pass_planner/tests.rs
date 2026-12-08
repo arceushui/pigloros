@@ -939,6 +939,24 @@ fn the_pass_scope_records_bound_refs_rows_and_member_scopes() -> TestResult {
             expected
         );
     }
+    // Two rows that differ only in their deadline: 4.
+    let mut doubled = Port::default();
+    doubled.scopes.insert(
+        *artifact(21).digest().as_bytes(),
+        vec![
+            row(30),
+            CommunityScopeMemberV1 {
+                not_after_micros: 10,
+                ..row(30)
+            },
+        ],
+    );
+    let refs = refs();
+    assert_eq!(
+        due.quote(&doubled, &steps(&payload, &refs, false), reused)
+            .err(),
+        Some(Error::InvalidBinding)
+    );
     Ok(())
 }
 

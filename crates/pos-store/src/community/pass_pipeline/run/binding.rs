@@ -7,13 +7,18 @@ use pos_core::community_lifecycle::{
     community_observation_materialization_id_v1, CommunityBudgetQuoteV1,
     CommunityLifecycleErrorV1 as Error, CommunityNativeNodeReferenceV1,
     CommunityOriginalProvenanceV1, CommunityPreparedInvocationInputV1, CommunityScopeBindingV1,
+    CommunitySharedCountsV1, CommunityTypedInputRefV1,
 };
+use pos_core::Hash;
 
 use super::super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::super::pass_abort::CommunityPassAbortScopeV1;
 use super::super::super::pass_install::community_roster_quarantine_keys_v1;
-use super::super::super::pass_planner::{CommunityPassQuotedV1, CommunityPassStepInputsV1};
-use super::super::super::pass_writer::CommunityReserveInputV1;
+use super::super::super::pass_planner::{
+    CommunityPassMintedQuoteV1, CommunityPassQuotedV1, CommunityPassStepInputsV1,
+};
+use super::super::super::pass_writer::{CommunityMintedObservationV1, CommunityReserveInputV1};
+use super::super::super::private_hash::scope_set_digest;
 use super::super::super::store_domain::CommunityStoreDomainV1;
 use super::super::CommunityWorkerRequestV1;
 use super::CommunityPassPlanInputV1;
@@ -44,6 +49,7 @@ impl BindingV1<'_> {
         self.check_demand()?;
         self.check_frame()?;
         self.check_observation()?;
+        self.check_minted()?;
         self.check_scope()?;
         self.check_controls()
     }
@@ -70,8 +76,9 @@ impl BindingV1<'_> {
 
     /// Each request runs the invocation the planner quoted and the Reserve
     /// records, under the State limit the installation fixes for its member.
-    /// The request's State schema digest is not bound here: the installation
-    /// carries no schema digests, so it is trusted as supplied.
+    /// The request's State schema digest and its fuel, memory and host-call
+    /// limits are not bound here: the installation carries no schema digests
+    /// or negotiated limits, so they are trusted as supplied.
     fn check_requests(&self) -> Result<(), Error> {
         // `check_roster` ran first, so the requests and the Reserve's members
         // are the due members, and the quote has one step for each.
@@ -86,6 +93,8 @@ impl BindingV1<'_> {
             let limit = self.state_limit_bytes.get(request.roster_index);
             request.prepared.digest() == member.cin1_digest
                 && *held == planned
+                && member.trust_policy_snapshot_digest
+                    == Hash::from_bytes(held.trust_policy_snapshot_digest)
                 && limit == Some(&request.limits.effective.state_bytes)
         }))
     }
@@ -159,6 +168,15 @@ impl BindingV1<'_> {
         agree((self.reserve.minted.is_some(), self.reserve.reused) == (minting, self.reused))
     }
 
+    /// The minted materialization's token is the quote's: the writer keeps
+    /// its graph, scope and additions without recomputing them.
+    fn check_minted(&self) -> Result<(), Error> {
+        match (self.quoted.minted(), self.reserve.minted.as_ref()) {
+            (Some(quote), Some(token)) => agree(token_agrees(token, quote)),
+            _ => Ok(()),
+        }
+    }
+
     fn check_scope(&self) -> Result<(), Error> {
         let facts = &self.reserve.pass;
         let csb1 = CommunityScopeBindingV1::from_canonical_cbor(self.scope.csb1)
@@ -173,8 +191,78 @@ impl BindingV1<'_> {
             chained
                 && cbq1.digest() == facts.cbq1_digest
                 && csb1.digest() == facts.csb1_digest
-                && cpv1.digest() == facts.cpv1_digest,
+                && cpv1.digest() == facts.cpv1_digest
+                && self.frame_agrees(&csb1, &cpv1)
+                && self.scope_agrees(&csb1)
+                && self.refs_agree(&csb1, &cpv1),
         )
+    }
+
+    /// The CSB1 and CPV1 are for the Reserve's Timeline and generation.
+    fn frame_agrees(
+        &self,
+        csb1: &CommunityScopeBindingV1<'_>,
+        cpv1: &CommunityOriginalProvenanceV1<'_>,
+    ) -> bool {
+        let (scope, provenance) = (csb1.as_input(), cpv1.as_input());
+        let frame = (self.reserve.timeline, self.reserve.generation);
+        (scope.timeline, scope.generation) == frame
+            && (provenance.timeline, provenance.generation) == frame
+    }
+
+    /// The CSB1's scope members are the quote's pass scope.
+    fn scope_agrees(&self, csb1: &CommunityScopeBindingV1<'_>) -> bool {
+        csb1.as_input()
+            .scope_members
+            .to_canonical_cbor()
+            .is_ok_and(|rows| scope_set_digest(&rows) == self.quoted.scope_set_digest())
+    }
+
+    /// The CSB1's coverage rows and the CPV1's source roots are the refs of
+    /// the steps, and of the observation a step consumes.
+    fn refs_agree(
+        &self,
+        csb1: &CommunityScopeBindingV1<'_>,
+        cpv1: &CommunityOriginalProvenanceV1<'_>,
+    ) -> bool {
+        let expected = self.expected_refs();
+        let covered: Result<BTreeSet<Hash>, Error> = csb1
+            .as_input()
+            .coverage_rows
+            .iter()
+            .map(|row| row.map(|row| row.typed_input_ref_digest))
+            .collect();
+        let rooted: Result<BTreeSet<Hash>, Error> = cpv1
+            .as_input()
+            .source_root_refs
+            .iter()
+            .map(|reference| reference.map(CommunityTypedInputRefV1::digest))
+            .collect();
+        covered.is_ok_and(|rows| rows == expected) && rooted.is_ok_and(|rows| rows == expected)
+    }
+
+    fn expected_refs(&self) -> BTreeSet<Hash> {
+        let mut refs: BTreeSet<Hash> = self
+            .steps
+            .iter()
+            .flat_map(|step| step.step_inputs.iter().map(|input| input.digest()))
+            .collect();
+        let consumed = self
+            .steps
+            .iter()
+            .any(|step| step.consumes_minted_observation);
+        let observation = self
+            .reserve
+            .minted
+            .as_ref()
+            .map(|minted| minted.reference)
+            .or(self.reused);
+        refs.extend(
+            observation
+                .filter(|_| consumed)
+                .map(|reference| CommunityTypedInputRefV1::Native(reference).digest()),
+        );
+        refs
     }
 
     /// Every due member has its own nonzero control identity, none of which
@@ -217,6 +305,22 @@ impl BindingV1<'_> {
             })
             .transpose()
     }
+}
+
+/// Whether the token a Reserve carries is what the quote derived.
+fn token_agrees(token: &CommunityMintedObservationV1, quote: &CommunityPassMintedQuoteV1) -> bool {
+    let counted = CommunitySharedCountsV1 {
+        nodes: quote.terms.nodes,
+        edges: quote.terms.edges,
+        declared_inputs: 0,
+        encoded_record_bytes: token.additions.encoded_record_bytes,
+    };
+    token.graph == quote.graph
+        && token.rows == quote.rows
+        && token.scope == quote.scope
+        && token.scope_reference == CommunityTypedInputRefV1::Native(token.reference).digest()
+        && token.additions == counted
+        && token.additions.encoded_record_bytes <= quote.terms.bytes
 }
 
 const fn agree(holds: bool) -> Result<(), Error> {
