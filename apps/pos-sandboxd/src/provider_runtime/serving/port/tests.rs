@@ -1018,7 +1018,7 @@ mod served {
             );
             assert!(!cancelling.is_finished());
             // A signer that cannot sign under the admitted key acknowledges
-            // nothing and closes execute admission (R9 §5); the attempt
+            // nothing and closes execute admission; the attempt
             // stays cancelled and answers it with nothing as well.
             assert!(port.open());
             let foreign = KeyFileRuntimeSigner::from_signing_key(

@@ -223,7 +223,9 @@ impl ExecutePort {
     ///
     /// A cancellation that took effect on a live attempt first hands
     /// `acknowledge` the signed SCA1 that says so, before any wait. It is
-    /// not called for an attempt that already ended or for a refusal.
+    /// not called for an attempt that already ended or for a refusal. The
+    /// callee bounds the write: the serving path spends at most its response
+    /// deadline (one second) writing the SCA1, then the wait begins.
     ///
     /// # Errors
     /// `Some` SPE1 code: the lifecycle's refusal (see [`control_code`]).

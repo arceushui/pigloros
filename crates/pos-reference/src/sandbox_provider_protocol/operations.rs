@@ -944,7 +944,7 @@ signed_response_codec!(
 
 impl SandboxCancelRecorded {
     /// Validate the fields and self-digest them: the only input the
-    /// runtime-attestation signer accepts for an SCA1 (ADR-069 R9 §5).
+    /// runtime-attestation signer accepts for an SCA1.
     ///
     /// # Errors
     /// Rejects a zero identity or AGR1 digest and an invalid key ID.

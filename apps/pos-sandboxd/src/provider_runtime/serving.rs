@@ -656,7 +656,7 @@ impl<'a> Responder<'a> {
     }
 
     /// The SCY1 or SRY1 that answers `control`, or its SPE1; nothing when
-    /// the answer cannot be signed (R9 §5). A cancellation of a live attempt
+    /// the answer cannot be signed. A cancellation of a live attempt
     /// first writes its SCA1 to `stream`.
     fn control_answer(
         &self,
