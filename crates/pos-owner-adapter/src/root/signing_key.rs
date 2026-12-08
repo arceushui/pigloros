@@ -74,13 +74,14 @@ fn load_or_create(leaf: &Path, registered: bool) -> Result<SigningKeyMaterial, O
     drop(fs::remove_file(leaf.join(NEW_FILE_NAME)));
     let mut seed: Seed = Box::new(Zeroizing::new([0; 32]));
     match read_seed(&path, &mut seed) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound && registered => {
-            Err(OwnerRootErrorV1::SigningIdentityRefused)
-        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            create_seed(leaf, &path, &mut seed)
-                .ok()
-                .ok_or(OwnerRootErrorV1::InterfaceUnavailable)
+            if registered {
+                Err(OwnerRootErrorV1::SigningIdentityRefused)
+            } else {
+                create_seed(leaf, &path, &mut seed)
+                    .ok()
+                    .ok_or(OwnerRootErrorV1::InterfaceUnavailable)
+            }
         }
         other => other.ok().ok_or(OwnerRootErrorV1::InterfaceUnavailable),
     }
