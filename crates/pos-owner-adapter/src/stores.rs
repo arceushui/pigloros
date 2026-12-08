@@ -4,8 +4,11 @@
 //! [`QualifiedOwnerStores`] holds the owner root's qualified store and runs
 //! each store step as one guarded transaction. The registry keys its B6
 //! fence by Timeline while the adapter traits name the subject, so the owner
-//! supplies the Timeline of each subject when it builds the stores; a subject
-//! without one refuses. Every store failure becomes the one registry refusal,
+//! supplies the Timeline of each subject when it builds the stores; enrollment
+//! of a subject without one refuses, and unlock needs none. The store has no
+//! subject to Timeline lookup of its own: the only subject-scoped Timeline
+//! read is the erasure host's, which needs a host permit and lives outside the
+//! guarded store path. Every store failure becomes the one registry refusal,
 //! because the adapter cannot tell a definite refusal from an unknown commit.
 
 use std::collections::BTreeMap;

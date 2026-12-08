@@ -128,10 +128,6 @@ fn a_subject_without_a_timeline_refuses_enrollment() -> TestResult {
     );
     assert!(stores.commit_staging_record(owner_id, 1).is_ok());
     assert_eq!(stores.register(&request), Err(REGISTRY));
-    assert_eq!(
-        stores.registered_root_material_digest(owner_id, subject, 1),
-        Err(REGISTRY)
-    );
     root.close()?;
     Ok(())
 }
