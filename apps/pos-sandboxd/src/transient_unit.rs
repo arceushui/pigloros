@@ -700,7 +700,6 @@ fn tail_properties(
     properties
 }
 
-/// The stop-post helper command and stop timeout every transient unit submits.
 fn terminal_hold_properties() -> Vec<SystemdTransientUnitProperty> {
     vec![
         SystemdTransientUnitProperty::new(

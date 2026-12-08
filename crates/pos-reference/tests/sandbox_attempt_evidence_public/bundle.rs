@@ -28,7 +28,6 @@ use super::vectors::{
 };
 
 const WORK_LIMIT: u64 = 1_048_576;
-/// ELM1\[8\]: exactly the 70 bytes of `S` that TME1-A captures (R10 §8.3).
 const OUTPUT_LIMIT: u64 = 70;
 
 #[test]
@@ -245,7 +244,6 @@ impl Fixture {
         self.koe1(&READBACK, readback)
     }
 
-    /// RQE1-B, KOE1-B and a progress-0 TME1: nothing was started.
     pub(super) fn not_started() -> TestResult<Self> {
         Self::unstarted(at_progress(0)?)
     }
@@ -259,7 +257,6 @@ impl Fixture {
         Ok(fixture)
     }
 
-    /// KOE1 binds RQE1, and TME1 binds KOE1 and ELM1.
     fn rebind(&mut self) -> TestResult {
         self.koe1 = with(
             &self.koe1,
@@ -574,8 +571,6 @@ fn rule_4_koe1_binds_the_accepted_ready_v1() -> TestResult {
     runtime.rejects("provider namespaces of another runtime")
 }
 
-/// TME1-A with `/work` capacity `capacity` in KOE1 and `work-after`,
-/// verified against ELM1 limit 9 `limit`.
 fn work(limit: u64, capacity: u64) -> TestResult<Fixture> {
     Fixture::released(TME2_A)?
         .with_limits(limits(OUTPUT_LIMIT, limit, 1, 0))?
@@ -712,7 +707,6 @@ fn rule_9_admission_ledger_and_output_ceiling_are_within_elm1() -> TestResult {
     // Exactly ELM1[8] framed bytes, then end of stream, is Completed.
     ledger(OUTPUT_LIMIT, 1, 0)?.accepts()?;
     ledger(OUTPUT_LIMIT - 1, 1, 0)?.rejects("a capture above ELM1 8")?;
-    // TME1-D: the ceiling at ELM1[8] = 69, and the same capture over 68.
     Fixture::released(TME2_D)?
         .with_limits(limits(OUTPUT_LIMIT - 1, WORK_LIMIT, 1, 0))?
         .accepts()?;
@@ -742,7 +736,6 @@ fn rule_7_contradiction_and_terminal_code_are_recomputed() -> TestResult {
         .rejects("an omitted contradiction")
 }
 
-/// TME1-A's successor: the output transfer timed out.
 fn successor_of(previous: &[u8]) -> TestResult<Vec<u8>> {
     edit(previous, |fields| {
         fields[18] = Value::Array(vec![

@@ -558,7 +558,6 @@ fn requested_inventory_matches(requested: &[DbusProperty]) -> bool {
             .all(|name| actual.contains(name))
 }
 
-// `requested_with_hold` validates `STOP_POST` and `STOP_TIMEOUT` via `contains_terminal_hold`.
 fn requested_codes_match(requested: &[DbusProperty]) -> bool {
     requested
         .iter()

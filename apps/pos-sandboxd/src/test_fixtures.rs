@@ -49,14 +49,12 @@ pub(crate) fn checked_root(attempt: &AdmittedAttempt) -> crate::CheckedRoot {
     )
 }
 
-/// Fixture provider namespaces matching [`crate::KernelObservation::fixture`].
 pub(crate) fn provider_namespaces() -> crate::ProviderNamespaces {
     crate::ProviderNamespaces::for_test(
         *crate::KernelObservation::fixture([0x11; 16]).provider_namespaces(),
     )
 }
 
-/// Sort D-Bus properties in canonical length-then-name order.
 pub(crate) fn sort_properties(
     properties: &mut [pos_reference::sandbox_provider_protocol::DbusProperty],
 ) {
