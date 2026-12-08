@@ -451,7 +451,11 @@ fn a_second_entry_for_an_unlocked_epoch_is_refused_and_keeps_the_first_root() ->
     let first = unlock(honest(), &mut adapter)??;
     drop(adapter);
     let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
-    let second = unlock(honest(), &mut adapter)??;
+    let mut page = honest();
+    page.start_counter = 2;
+    let request = adapter.request();
+    let binding = request.binding()?;
+    let second = bridge(page)?.unlock(&binding, request.prf_input(), &mut adapter)?;
     drop(adapter);
     assert_eq!(first.install_into(&mut keys), Ok(keys.key_identity(1)));
     assert_eq!(
