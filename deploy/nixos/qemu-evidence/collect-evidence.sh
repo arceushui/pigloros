@@ -660,7 +660,7 @@ keep_diagnostics_with_first_attempt() { # DIR
 provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS ARGUMENT...
   local ceilings=("${@:2:5}") attempts="$7" arguments=("${@:8}")
   local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
-  local status=0 execute=0 start before option defect concurrent="" binary runtime_up=0 began
+  local status=0 execute=0 start before option defect concurrent="" binary runtime_up=0
   # The id names a directory, and the judge refuses any other name.
   if [[ ! $1 =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
     printf 'provider_case: %q is not a case id\n' "$1" >&2
@@ -669,7 +669,6 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   mkdir -p "${dir}"
   option="$(case_option "$1")"
   defect="$(stage_defect "$1")"
-  began="$(date +%s)"
   # A case of several attempts runs them all against one runtime: each attempt gets its own export
   # directory, and the driver runs them at once.
   if [[ ${attempts} -gt 1 ]]; then
@@ -755,12 +754,6 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   journalctl --sync || true
   { journalctl --boot --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" \
     --unit='pigloros-attempt-*' || true; } | tail -n 300 >>"${dir}/execute-stderr"
-  # A concurrent case also keeps everything the journal says since it began, as the attempts end at
-  # different times and the units' own lines do not show why one of them did not start.
-  if [[ -n ${concurrent} ]]; then
-    { journalctl --boot --since="@${began}" --no-pager --output=short-monotonic || true; } \
-      | tail -n 600 >>"${dir}/execute-stderr"
-  fi
   # The stdout and stderr of the runtime and attempt units.
   { journalctl --boot --no-pager --output=cat _TRANSPORT=stdout \
     --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \

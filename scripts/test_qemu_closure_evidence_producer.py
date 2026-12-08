@@ -854,9 +854,6 @@ class ProducerShellTests(unittest.TestCase):
                           "runtime-output"})
         self.assertEqual({path.name for path in (case / "attempt-2").iterdir()},
                          {"execute-report", "interval"})
-        # Everything the journal said since the case began is kept with the first attempt.
-        self.assertRegex((case / "attempt-1" / "execute-stderr").read_text(),
-                         r"journal line of --boot --since=@[0-9]+ --no-pager --output=short-monotonic\n")
         calls = (self.base / "calls").read_text().splitlines()
         stage = next(line for line in calls if line.startswith("pos-sandboxd-conformance stage"))
         self.assertTrue(stage.endswith(
