@@ -294,7 +294,9 @@ impl StageCase {
             key_file_name: &self.key_file_name,
         };
         let limits = guest_limits(self.ceilings, self.cpu_quota, self.attempts);
-        stage_installation(self.defect.resolve()?, &provider, &limits, self.attempts)
+        self.defect
+            .resolve()
+            .and_then(|defect| stage_installation(defect, &provider, &limits, self.attempts))
             .and_then(|staged| self.export(staged))
     }
 

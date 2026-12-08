@@ -90,7 +90,7 @@ MAX_EVIDENCE_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 # The SHA-256 of the canonical JSON (sorted keys, no spaces) of the committed
 # provider-cases-v1.json: the 19 cases this judge is written for.
-PINNED_SHA256 = "19792d77c188de6cfcdac4e1f5c6b975c09f78d9795a0d45f8b77a1cdbba8e70"
+PINNED_SHA256 = "4af06c3b30babe948c9d682eeb3220d906365fab23ec06f8fc6b5e86c5829f91"
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 HEX = re.compile(r"^[0-9a-f]+$")
 IDENTIFIER = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")

@@ -28,6 +28,13 @@ pub const TASK_CEILING: u64 = 64;
 /// slow under TCG. The selector client's whole-exchange deadline is separate
 /// and much longer.
 pub const WATCHDOG_CEILING_MS: u64 = 30_000;
+/// How long a concurrent attempt idles for each attempt of its run, in milliseconds.
+///
+/// Every attempt of the run is then in its adapter before the first one ends, however far the
+/// emulated guest spreads their starts, and their terminal captures do not fall due together.
+/// The hold of the whole run stays below [`WATCHDOG_CEILING_MS`], which still has to cover the
+/// attempt's start.
+pub const HOLD_PER_ATTEMPT_MS: u64 = 1_500;
 /// The attempt output ceiling in bytes (ELM1 limit 8).
 pub const OUTPUT_CEILING_BYTES: u64 = 1 << 20;
 /// The `/work` capacity in bytes (ELM1 limit 9).
@@ -56,6 +63,13 @@ const fn plain(mode: &'static str) -> AdapterPlan {
     AdapterPlan { mode, bound: None }
 }
 
+const fn held(mode: &'static str, attempts: usize) -> AdapterPlan {
+    AdapterPlan {
+        mode,
+        bound: Some(attempts as u64 * HOLD_PER_ATTEMPT_MS),
+    }
+}
+
 const fn past(mode: &'static str, ceiling: u64) -> AdapterPlan {
     AdapterPlan {
         mode,
@@ -66,7 +80,8 @@ const fn past(mode: &'static str, ceiling: u64) -> AdapterPlan {
 impl ProviderConformanceCase {
     /// The adapter mode and bound the case runs.
     ///
-    /// The cases that act on a running attempt (cancel, revoke, broker crash)
+    /// The concurrent case idles each attempt for [`HOLD_PER_ATTEMPT_MS`] times the attempts of its
+    /// run. The cases that act on a running attempt (cancel, revoke, broker crash)
     /// run the idle mode for twice the watchdog. The watchdog therefore fires
     /// first: the case's act must land within it, or the attempt ends with the
     /// watchdog's terminal code (6, `Watchdog` in the closed SAU1 event order of
@@ -89,10 +104,10 @@ impl ProviderConformanceCase {
             Self::CancelWhileRunning | Self::RevokedWhileRunning | Self::BrokerCrashRecovery => {
                 past("idle", WATCHDOG_CEILING_MS)
             }
-            Self::CancelBeforeRelease
-            | Self::RevokedBeforeAdmission
-            | Self::MissingHostFeature
-            | Self::ConcurrentAttempts => plain("honest"),
+            Self::ConcurrentAttempts => held("idle", self.attempts()),
+            Self::CancelBeforeRelease | Self::RevokedBeforeAdmission | Self::MissingHostFeature => {
+                plain("honest")
+            }
         }
     }
 
