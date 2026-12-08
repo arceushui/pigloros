@@ -1,10 +1,11 @@
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use pos_core::{
-    EventStore, GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1,
-    KeyRegistryStateV1, TimelineMeta,
+    ErasureContainmentGateV1, EventStore, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
+    GatewayModeProfileRefV1, KeyRegistryStateV1, TimelineMeta,
 };
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::SqliteStore;
@@ -49,6 +50,7 @@ fn bind_mode(store: &mut SqliteStore) -> TestResult {
 }
 
 fn seed_store(store: &mut SqliteStore, owners: &[EntityId]) -> TestResult {
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     store.save_key_registry(&KeyRegistryStateV1::new())?;
     for owner in owners {
         store.create_timeline_with_meta(TimelineMeta::root_owned("subject", *owner))?;
