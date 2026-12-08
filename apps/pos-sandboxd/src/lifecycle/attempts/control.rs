@@ -6,7 +6,8 @@
 //! `16`); an attempt that is unknown, only claimed, or held under another
 //! AGR1 is unknown (`15`); and a further distinct request ID once the
 //! attempt holds four entries is `ControlRequestsExhausted` (`12`). Only an
-//! SCY1 or SRY1 answer adds an entry, so no refusal can exhaust them. An
+//! SCY1 or SRY1 answer, or a cancellation that took effect on a live attempt,
+//! adds an entry, so no refusal can exhaust them. An
 //! exact repeat of a recorded request is answered from the current state.
 //!
 //! A cancellation records itself on an attempt awaiting its input, fences
@@ -216,9 +217,11 @@ impl<I> AttemptLifecycle<I> {
     /// `interval` from that end, not from `until`.
     ///
     /// `recorded` runs once, holding no lock, after the cancellation was
-    /// recorded or signalled on a live attempt and before any wait for its
+    /// recorded or signalled on a live attempt and its request entered the
+    /// ledger in the same hold of the attempts lock, before any wait for its
     /// end. It does not run for an attempt that already ended, or for a
-    /// request the ledger refuses.
+    /// request the ledger refuses, so the binding afterwards only replays
+    /// what is recorded.
     ///
     /// # Errors
     /// Those of [`Self::cancel`] and [`Self::bind_cancel`].
@@ -249,17 +252,17 @@ impl<I> AttemptLifecycle<I> {
         recorded: impl FnOnce(),
     ) -> Result<(SandboxCancellationResult, bool), AttemptLifecycleError> {
         let signalled = {
+            let identity = (request.request.request_id, request.request_digest);
             let mut attempts = lock(&self.attempts);
-            attempts
-                .control(
-                    request.attempt_id,
-                    request.agr1_digest,
-                    (request.request.request_id, request.request_digest),
-                    true,
-                )
-                .and_then(signal)
+            let signalled = attempts
+                .control(request.attempt_id, request.agr1_digest, identity, true)
+                .and_then(signal)?;
+            if !matches!(signalled, Signalled::Terminal) {
+                attempts.record_control(request.attempt_id, identity);
+            }
+            signalled
         };
-        let mut ended = match signalled? {
+        let mut ended = match signalled {
             Signalled::Terminal => return Ok((SandboxCancellationResult::AlreadyTerminal, false)),
             Signalled::Recorded => {
                 recorded();

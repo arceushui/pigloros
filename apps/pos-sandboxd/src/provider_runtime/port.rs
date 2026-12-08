@@ -164,6 +164,20 @@ impl BarrierFactory for RuntimeBarriers {
     }
 }
 
+/// The bound cancellation, or the refusal it got; a cancellation whose SCA1
+/// could not be produced is a provider fault whatever it then found, and
+/// nothing is answered.
+fn answered<T>(
+    unacknowledged: bool,
+    bound: Result<T, AttemptLifecycleError>,
+) -> Result<T, Option<SandboxProviderErrorCode>> {
+    if unacknowledged {
+        Err(None)
+    } else {
+        bound.map_err(|error| Some(control_code(&error)))
+    }
+}
+
 /// The canonical SCA1 that acknowledges the cancellation `request` made,
 /// signed under the admitted key; `None` when it cannot be built or signed.
 fn recorded_acknowledgement(
@@ -233,7 +247,8 @@ impl ExecutePort {
     /// key: a provider fault, which emits nothing and closes execute
     /// admission (R9 §5). The response it would have bound stays delivered:
     /// no re-issue replaces it. An SCA1 that cannot be built or signed is
-    /// the same fault: nothing is acknowledged, admission closes, and the
+    /// the same fault, whatever the cancellation then finds: nothing is
+    /// acknowledged and no SCY1 is built, admission closes, and the
     /// cancellation stays recorded.
     pub(super) fn cancel(
         &self,
@@ -242,18 +257,21 @@ impl ExecutePort {
         (signer, key): (&KeyFileRuntimeSigner, AdmittedRuntimeKey<'_>),
         acknowledge: impl FnOnce(Vec<u8>),
     ) -> Result<Vec<u8>, Option<SandboxProviderErrorCode>> {
-        let (result, response) = self
-            .runtime
-            .block_on(
-                self.lifecycle
-                    .cancel_and_bind(request, until.into(), interval, || {
-                        match recorded_acknowledgement(request, (signer, key)) {
-                            Some(bytes) => acknowledge(bytes),
-                            None => self.close(),
-                        }
-                    }),
-            )
-            .map_err(|error| Some(control_code(&error)))?;
+        let unacknowledged = std::cell::Cell::new(false);
+        let bound = self.runtime.block_on(self.lifecycle.cancel_and_bind(
+            request,
+            until.into(),
+            interval,
+            || {
+                if let Some(bytes) = recorded_acknowledgement(request, (signer, key)) {
+                    acknowledge(bytes);
+                } else {
+                    self.close();
+                    unacknowledged.set(true);
+                }
+            },
+        ));
+        let (result, response) = answered(unacknowledged.get(), bound)?;
         SandboxCancelResponse::self_digested(SandboxCancelResponseFields {
             request_id: request.request.request_id,
             attempt_id: request.attempt_id,
@@ -424,6 +442,21 @@ mod tests {
         let barrier = barriers.barrier(&attempt, &root, crate::AttemptCancel::new().signal())?;
         assert!(barrier.sent_release().is_none());
         Ok(())
+    }
+
+    #[test]
+    fn an_unacknowledged_cancellation_is_a_fault_whatever_it_found() {
+        use SandboxProviderErrorCode as Code;
+        assert_eq!(answered(true, Ok(1)), Err(None));
+        assert_eq!(
+            answered::<u8>(true, Err(AttemptLifecycleError::CleanupFailed)),
+            Err(None)
+        );
+        assert_eq!(answered(false, Ok(1)), Ok(1));
+        assert_eq!(
+            answered::<u8>(false, Err(AttemptLifecycleError::CleanupFailed)),
+            Err(Some(Code::CleanupFailed))
+        );
     }
 
     #[test]

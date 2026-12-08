@@ -48,7 +48,8 @@
 //! A cancel that takes effect on a live attempt is acknowledged before its
 //! answer: the SCA1 is written as its own frame as soon as the cancellation is
 //! recorded or signalled, and the SCY1 or SPE1 follows when the attempt ended.
-//! A cancel of an ended attempt, and every refusal, gets the one answer frame.
+//! A cancel of an ended attempt, and a refusal with no acknowledgement before
+//! it, gets the one answer frame; a refusal after an SCA1 follows it.
 //! The SCA1 is written inside the control place the cancel already holds, so
 //! the control pool bound is unchanged.
 //!

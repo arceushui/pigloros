@@ -3322,6 +3322,82 @@ mod cases {
             Ok(())
         }
 
+        /// Every cancellation that reports itself recorded is in the ledger
+        /// already, so the cap refuses before a report, never after one.
+        #[tokio::test(start_paused = true)]
+        async fn a_reported_cancellation_is_never_refused_by_the_request_cap() -> TestResult {
+            let runtime = Runtime::new()?;
+            runtime.lifecycle.granted_for_test([1; 16], grant(1))?;
+            let before = runtime.lifecycle.control_entries([1; 16]);
+            let calls = std::cell::Cell::new(0_u8);
+            let mut refused = None;
+            for n in 0x61..0x80 {
+                let request = cancel_with(1, n);
+                let cancelling = runtime.lifecycle.cancel_and_bind(
+                    &request,
+                    Instant::now(),
+                    Duration::from_secs(5),
+                    || calls.set(calls.get() + 1),
+                );
+                match tokio::time::timeout(Duration::from_millis(5), cancelling).await {
+                    Err(_) => {}
+                    Ok(answer) => {
+                        refused = Some(answer.map(|_| ()));
+                        break;
+                    }
+                }
+            }
+            assert!(matches!(
+                refused,
+                Some(Err(AttemptLifecycleError::ControlRequestsExhausted))
+            ));
+            assert!(calls.get() >= 1);
+            assert_eq!(
+                runtime.lifecycle.control_entries([1; 16]),
+                before + calls.get()
+            );
+            Ok(())
+        }
+
+        /// Two cancellations that share a request ID but not their bytes:
+        /// only the first reports itself recorded, the other conflicts.
+        #[tokio::test(start_paused = true)]
+        async fn a_conflicting_request_id_is_refused_before_any_report() -> TestResult {
+            let runtime = Runtime::new()?;
+            runtime.lifecycle.granted_for_test([1; 16], grant(1))?;
+            let calls = std::cell::Cell::new(0_u8);
+            let first = cancel_with(1, 0x61);
+            let mut second = cancel_with(1, 0x61);
+            second.request_digest = [0x77; 32];
+            let (first, second) = tokio::join!(
+                tokio::time::timeout(
+                    Duration::from_millis(5),
+                    runtime.lifecycle.cancel_and_bind(
+                        &first,
+                        Instant::now(),
+                        Duration::from_secs(5),
+                        || calls.set(calls.get() + 1),
+                    ),
+                ),
+                tokio::time::timeout(
+                    Duration::from_millis(5),
+                    runtime.lifecycle.cancel_and_bind(
+                        &second,
+                        Instant::now(),
+                        Duration::from_secs(5),
+                        || calls.set(calls.get() + 1),
+                    ),
+                ),
+            );
+            assert!(first.is_err());
+            assert!(matches!(
+                second,
+                Ok(Err(AttemptLifecycleError::RequestConflict))
+            ));
+            assert_eq!(calls.get(), 1);
+            Ok(())
+        }
+
         /// An attempt that already ended, an unknown one and a request the
         /// ledger refuses report nothing.
         #[tokio::test(start_paused = true)]
