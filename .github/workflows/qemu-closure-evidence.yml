@@ -174,6 +174,7 @@ jobs:
         run: >
           python scripts/check_provider_conformance.py
           --allow-not-run control,admission,concurrent
+          --require-run cancel-before-release,cancel-while-running
           crates/pos-conformance/tests/vectors/provider-cases-v1.json
           "${RUNNER_TEMP}/qemu-closure-evidence/guest/provider-cases"
       - name: Hash every evidence file
