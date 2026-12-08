@@ -20,6 +20,17 @@ use crate::{
 const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
 const TERMINAL_CAPTURE_BUDGET: Duration = Duration::from_nanos(WATCHDOG_GRACE_NS);
 
+/// The manager's stop-post state for one released invocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StopPostState {
+    /// The invocation is transitioning, or the manager still reports a control process.
+    Pending,
+    /// The unit is held in stop-post with its configured helper running.
+    Held(SystemdStopPostObservation),
+    /// The unit is inactive or failed; terminal capture must prove populated zero.
+    Ended,
+}
+
 /// The cleanup schedule starts at the first post-release stop request,
 /// enforcement expiry while awaiting the helper, or capture handoff. The
 /// lifecycle keeps it until teardown.
@@ -132,6 +143,12 @@ pub(crate) struct VerifiedTerminalHelper {
     kernel: Arc<TerminalKernel>,
 }
 
+pub(crate) enum TerminalHelperState {
+    Pending,
+    Held(VerifiedTerminalHelper),
+    Ended,
+}
+
 struct TerminalKernel {
     launcher: LauncherFacts,
     helper: MainProcess,
@@ -164,10 +181,11 @@ impl VerifiedTerminalHelper {
     async fn recheck(&self, cutoff: Instant) -> Result<(), TerminalCaptureError> {
         let observed = by(
             cutoff,
-            self.manager.read_stop_post(&self.started, self.invocation),
+            self.manager
+                .read_stop_post_state(&self.started, self.invocation),
         )
         .await??;
-        if observed == Some(self.observation) {
+        if observed == StopPostState::Held(self.observation) {
             Ok(())
         } else {
             Err(TerminalCaptureError::Changed)
@@ -216,7 +234,7 @@ impl TerminalSnapshot {
             .map(|retired_at| RetiredTerminalSnapshot {
                 terminal: self.terminal,
                 work_after: self.work_after,
-                stop_post: self.observation,
+                basis: TerminalCaptureBasis::StopPost(self.observation),
                 checked_at: self.checked_at,
                 retired_at,
             })
@@ -226,9 +244,15 @@ impl TerminalSnapshot {
 pub(crate) struct RetiredTerminalSnapshot {
     pub(crate) terminal: AttemptLimitEventSnapshot,
     pub(crate) work_after: Option<WorkUsage>,
-    pub(crate) stop_post: SystemdStopPostObservation,
+    pub(crate) basis: TerminalCaptureBasis,
     pub(crate) checked_at: NonZeroU64,
     pub(crate) retired_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TerminalCaptureBasis {
+    StopPost(SystemdStopPostObservation),
+    PopulatedZero,
 }
 
 pub(crate) async fn prove_empty(
@@ -240,6 +264,38 @@ pub(crate) async fn prove_empty(
         cutoff,
     )
     .await
+}
+
+pub(crate) async fn capture_plain_terminal(
+    cgroup: &BoundAttemptCgroup,
+    work: Option<&File>,
+    deadlines: TerminalDeadlines,
+) -> Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError> {
+    let cutoff = deadlines
+        .capture_cutoff(Instant::now())
+        .ok_or(TerminalCaptureError::Deadline)?;
+    prove_empty(cgroup, cutoff).await?;
+    let mut cgroup = cgroup.retain_for_observation()?;
+    let work = retain_work(work, File::try_clone)?;
+    let (terminal, work_after) = kernel_read(cutoff, move || {
+        cgroup.observe_empty()?;
+        let terminal = cgroup.capture_limit_events()?;
+        let work_after = work.as_ref().map(WorkUsage::observe).transpose()?;
+        cgroup.observe_empty()?;
+        Ok((terminal, work_after))
+    })
+    .await?;
+    let checked_at = checked_from(crate::launcher::clock::monotonic_ns())?;
+    Ok((
+        RetiredTerminalSnapshot {
+            terminal,
+            work_after,
+            basis: TerminalCaptureBasis::PopulatedZero,
+            checked_at,
+            retired_at: Instant::now(),
+        },
+        cutoff,
+    ))
 }
 
 async fn prove_retained_empty(
@@ -302,14 +358,16 @@ impl SystemdTransientUnitTransport {
         attempt: &AdmittedAttempt,
         release: &ReleaseOutcome,
         cutoff: Instant,
-    ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
+    ) -> Result<TerminalHelperState, TerminalCaptureError> {
         let (released, invocation) =
             verify_release(started, cgroup, attempt, cgroup.identity(), release)?;
-        let Some(observation) = self
-            .exited_stop_post(started, released, invocation, cutoff)
-            .await?
-        else {
-            return Ok(None);
+        if !released.main_has_exited()? {
+            return Ok(TerminalHelperState::Pending);
+        }
+        let observation = match by(cutoff, self.read_stop_post_state(started, invocation)).await?? {
+            StopPostState::Pending => return Ok(TerminalHelperState::Pending),
+            StopPostState::Ended => return Ok(TerminalHelperState::Ended),
+            StopPostState::Held(observation) => observation,
         };
         let kernel = open_helper_kernel(cgroup, released, attempt, observation, cutoff).await?;
         let verified = VerifiedTerminalHelper {
@@ -320,27 +378,7 @@ impl SystemdTransientUnitTransport {
             kernel,
         };
         let rechecked = verified.recheck(cutoff).await;
-        rechecked.map(|()| Some(verified))
-    }
-
-    async fn exited_stop_post(
-        &self,
-        started: &SystemdVerifiedStart,
-        released: &ObservedUnit,
-        invocation: [u8; 16],
-        cutoff: Instant,
-    ) -> Result<Option<SystemdStopPostObservation>, TerminalCaptureError> {
-        if !released.main_has_exited()? {
-            return Ok(None);
-        }
-        let stop_post = by(cutoff, self.read_stop_post(started, invocation)).await?;
-        stop_post
-            .or_else(|error| {
-                matches!(error, SystemdUnitResultError::MissingStopPostControlPid)
-                    .then_some(None)
-                    .ok_or(error)
-            })
-            .map_err(Into::into)
+        rechecked.map(|()| TerminalHelperState::Held(verified))
     }
 }
 

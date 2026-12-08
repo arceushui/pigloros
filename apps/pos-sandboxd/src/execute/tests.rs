@@ -108,8 +108,6 @@ struct FakeHost {
     released: Arc<Mutex<Vec<(String, Instant)>>>,
     /// Descriptors held as systemd holds its duplicates of the unit ends.
     systemd_held: Arc<Mutex<Vec<StdOwnedFd>>>,
-    /// A duplicate of each stdout write end a never-finishing stdio adapter
-    /// keeps open.
     adapter_stdout: Arc<Mutex<Vec<StdOwnedFd>>>,
 }
 
@@ -784,6 +782,7 @@ impl Scenario {
                 cgroup: None,
                 evidence: None,
                 started: None,
+                cleanup: ExecuteFailureCleanup::Finish,
             })?;
         let mut guard = SubmissionGuard::new();
         let report = RemovalReport::default();
@@ -1221,8 +1220,6 @@ async fn faulted(
 #[tokio::test]
 async fn a_unit_that_fails_to_start_is_killed() -> TestResult {
     let (scenario, failed) = faulted(&[Fault::Start]).await?;
-    // The requested properties and the host's observation travel with the
-    // failure (TME2 `start-job-result`, RQE1 status 3).
     let start = failed
         .error
         .unverified_start()
@@ -1246,6 +1243,7 @@ async fn a_unit_that_fails_to_start_is_killed() -> TestResult {
         None,
         crate::AttemptProgress::Failed {
             error: failed.error,
+            cleanup: failed.cleanup,
             unit: failed.unit,
             started: failed.started,
             evidence: None,
@@ -1804,6 +1802,7 @@ async fn with_removal_attaches_network_removal_to_ok_and_err_results() -> TestRe
             cgroup: None,
             evidence: None,
             started: None,
+            cleanup: ExecuteFailureCleanup::Finish,
         }),
         &report,
     )
@@ -1822,6 +1821,7 @@ fn the_failure_names_its_cause_and_the_unit_state() {
         cgroup: None,
         evidence: None,
         started: None,
+        cleanup: ExecuteFailureCleanup::Finish,
     };
     assert_eq!(
         failure.to_string(),

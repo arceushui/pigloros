@@ -640,9 +640,12 @@ fn readback_with_hold(requested: &[DbusProperty], readback: &[DbusProperty]) -> 
 
 fn readback_verified(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
     readback_codes_match(requested, readback)
-        && readback_complete(requested, readback)
-        && readback_values_match(requested, readback)
+        && readback_matches_requested(requested, readback)
         && stdio_verified(readback)
+}
+
+fn readback_matches_requested(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
+    readback_complete(requested, readback) && readback_values_match(requested, readback)
 }
 
 fn readback_values_match(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {

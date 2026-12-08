@@ -260,8 +260,27 @@ mod cases {
         Hangs,
         /// The execution fails after binding its cgroup.
         Fails,
+        PreserveForReconciliation,
+        PreserveIfCancelled,
+        WaitThenPreserveIfCancelled,
         /// The execution binds another cgroup than the one it returns.
         Substitutes,
+    }
+
+    impl Behaviour {
+        const fn failure_cleanup(self) -> ExecuteFailureCleanup {
+            match self {
+                Self::PreserveForReconciliation => ExecuteFailureCleanup::PreserveForReconciliation,
+                Self::PreserveIfCancelled | Self::WaitThenPreserveIfCancelled => {
+                    ExecuteFailureCleanup::PreserveForReconciliationIfCancelled
+                }
+                Self::Completes
+                | Self::RunsUntilCancelled
+                | Self::Hangs
+                | Self::Fails
+                | Self::Substitutes => ExecuteFailureCleanup::Finish,
+            }
+        }
     }
 
     /// The fake execution over one fake systemd manager, and the real terminal
@@ -348,6 +367,7 @@ mod cases {
                         cgroup: None,
                         evidence: None,
                         started: None,
+                        cleanup: ExecuteFailureCleanup::Finish,
                     });
                 }
                 let cgroup = lock(&self.cgroup).take().ok_or_else(|| ExecuteFailure {
@@ -357,6 +377,7 @@ mod cases {
                     cgroup: None,
                     evidence: None,
                     started: None,
+                    cleanup: ExecuteFailureCleanup::Finish,
                 })?;
                 let bound = if self.behaviour == Behaviour::Substitutes {
                     (cgroup.identity().0, cgroup.identity().1 + 1)
@@ -371,15 +392,28 @@ mod cases {
                         AttemptEnding::Cancelled { watchdog: None }
                     }
                     Behaviour::Hangs => std::future::pending().await,
-                    Behaviour::Fails => {
+                    Behaviour::Fails
+                    | Behaviour::PreserveForReconciliation
+                    | Behaviour::PreserveIfCancelled
+                    | Behaviour::WaitThenPreserveIfCancelled => {
+                        if self.behaviour == Behaviour::WaitThenPreserveIfCancelled {
+                            cancel.requested().await;
+                        }
+                        let cleanup = self.behaviour.failure_cleanup();
+                        let preserve = cleanup != ExecuteFailureCleanup::Finish;
                         return Err(ExecuteFailure {
                             network_removal: self.removal(),
                             error: ExecuteError::HostTimeout,
-                            unit: UnitState::Killed,
+                            unit: if preserve {
+                                UnitState::KillFailed
+                            } else {
+                                UnitState::Killed
+                            },
                             cgroup: Some(cgroup),
                             evidence: None,
                             started: None,
-                        })
+                            cleanup,
+                        });
                     }
                     Behaviour::Completes | Behaviour::Substitutes => AttemptEnding::CgroupEmpty,
                 };
@@ -390,6 +424,7 @@ mod cases {
                     cgroup: None,
                     evidence: None,
                     started: None,
+                    cleanup: ExecuteFailureCleanup::Finish,
                 })?;
                 Ok(AttemptExecution {
                     network_removal: self.removal(),
@@ -407,23 +442,26 @@ mod cases {
             }
         }
 
-        fn finish<'a>(
+        async fn finish<'a>(
             &'a self,
             _progress: &'a mut AttemptProgress<()>,
             directory: PreparedAttemptDirectory,
             cgroup: Option<BoundAttemptCgroup>,
             root: Option<FakeRoot>,
             deadlines: AttemptCleanupDeadlines,
-        ) -> impl Future<Output = Result<CompletedAttemptCleanup, AttemptCleanupError>> + Send + 'a
-        {
-            let cleanup = finish_with(self.transport, directory, cgroup, root, deadlines);
-            async move {
-                let cleaned = cleanup.await;
-                if let Some(after) = &self.after_cleanup {
-                    after();
+            preserve_if_cancelled: Option<CancelSignal>,
+        ) -> Result<CompletedAttemptCleanup, AttemptCleanupError> {
+            let cleaned = match preserve_if_cancelled {
+                Some(cancel) => {
+                    finish_with_cancel(self.transport, directory, cgroup, root, deadlines, cancel)
+                        .await
                 }
-                cleaned
+                None => finish_with(self.transport, directory, cgroup, root, deadlines).await,
+            };
+            if let Some(after) = &self.after_cleanup {
+                after();
             }
+            cleaned
         }
     }
 
@@ -1354,6 +1392,134 @@ mod cases {
         ));
         cleaned(&ended)?;
         assert!(runtime.admits()?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_preserved_for_reconciliation_skips_unit_teardown() -> TestResult {
+        let runtime = Runtime::new()?;
+        let fixture = manager(1).await?;
+        let calls = fixture.calls();
+        let steps = FixtureSteps::over(&fixture.transport, fixture.bound)
+            .behaving(Behaviour::PreserveForReconciliation);
+        let ended = runtime.run(FakeInput::new(1), &steps).await?;
+        assert!(matches!(
+            ended.progress(),
+            AttemptProgress::Failed {
+                cleanup: ExecuteFailureCleanup::PreserveForReconciliation,
+                unit: UnitState::KillFailed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ended.cleanup(),
+            Err(AttemptLifecycleError::Cleanup(
+                AttemptCleanupError::ReconciliationRequired
+            ))
+        ));
+        assert_eq!(calls.count()?, 0);
+        assert!(exists(&runtime.record(1)?));
+        assert!(!runtime.admits()?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conditional_preservation_runs_cleanup_without_cancellation() -> TestResult {
+        let runtime = Runtime::new()?;
+        let fixture = manager(1).await?;
+        let calls = fixture.calls();
+        let steps = FixtureSteps::over(&fixture.transport, fixture.bound)
+            .behaving(Behaviour::PreserveIfCancelled);
+        let ended = runtime.run(FakeInput::new(1), &steps).await?;
+        assert!(matches!(
+            ended.progress(),
+            AttemptProgress::Failed {
+                cleanup: ExecuteFailureCleanup::PreserveForReconciliationIfCancelled,
+                ..
+            }
+        ));
+        cleaned(&ended)?;
+        assert!(calls.count()? > 0);
+        assert!(runtime.admits()?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conditional_preservation_skips_teardown_after_cancellation() -> TestResult {
+        let runtime = Runtime::new()?;
+        let fixture = manager(1).await?;
+        let calls = fixture.calls();
+        let steps = FixtureSteps::over(&fixture.transport, fixture.bound)
+            .behaving(Behaviour::WaitThenPreserveIfCancelled);
+        let owned = runtime.lifecycle.admit_granted(FakeInput::new(1))?;
+        let run = Box::pin(owned.run_with(&steps, (), budget()?));
+        let cancel = async {
+            steps.executing().await;
+            runtime.lifecycle.cancel(&cancel_request(1, grant(1))).await
+        };
+        let (cancelled, ended) = tokio::join!(cancel, run);
+        assert!(matches!(
+            cancelled,
+            Err(AttemptLifecycleError::CleanupFailed)
+        ));
+        assert_eq!(ended.cancel_source(), Some(CancelSource::CancelRequest));
+        assert!(matches!(
+            ended.progress(),
+            AttemptProgress::Failed {
+                cleanup: ExecuteFailureCleanup::PreserveForReconciliationIfCancelled,
+                unit: UnitState::KillFailed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ended.cleanup(),
+            Err(AttemptLifecycleError::Cleanup(
+                AttemptCleanupError::ReconciliationRequired
+            ))
+        ));
+        assert_eq!(calls.count()?, 0);
+        assert!(exists(&runtime.record(1)?));
+        assert!(!runtime.admits()?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conditional_preservation_stops_escalation_when_cancelled_during_stop() -> TestResult {
+        let runtime = Runtime::new()?;
+        let fixture = TeardownFixture::new(1, TeardownStop::Hang, TeardownReset::Unload).await?;
+        let calls = fixture.calls();
+        let cgroup_kill = fixture.cgroup_directory().join("cgroup.kill");
+        let steps = FixtureSteps::over(&fixture.transport, fixture.bound)
+            .behaving(Behaviour::PreserveIfCancelled);
+        let owned = runtime.lifecycle.admit_granted(FakeInput::new(1))?;
+        let run = Box::pin(owned.run_with(&steps, (), budget()?));
+        let cancel = async {
+            while calls.count()? == 0 {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(
+                runtime
+                    .lifecycle
+                    .cancel(&cancel_request(1, grant(1)))
+                    .await?,
+            )
+        };
+        let (cancelled, ended) = tokio::join!(cancel, run);
+        assert!(cancelled.as_ref().err().is_some_and(|error| matches!(
+            error.downcast_ref::<AttemptLifecycleError>(),
+            Some(AttemptLifecycleError::CleanupFailed)
+        )));
+        assert_eq!(ended.cancel_source(), Some(CancelSource::CancelRequest));
+        assert!(matches!(
+            ended.cleanup(),
+            Err(AttemptLifecycleError::Cleanup(
+                AttemptCleanupError::ReconciliationRequired
+            ))
+        ));
+        assert_eq!(calls.count()?, 1);
+        assert_eq!(fs::read(cgroup_kill)?, b"0");
+        assert!(exists(&runtime.record(1)?));
+        assert!(!runtime.admits()?);
         Ok(())
     }
 
@@ -2411,6 +2577,66 @@ mod cases {
             assert!(refused.contains("closed: true"), "{refused}");
             Ok(())
         }
+
+        #[tokio::test(start_paused = true)]
+        async fn cancellation_during_terminal_conclusion_skips_unit_teardown() -> TestResult {
+            use crate::terminal_capture::custody_tests::{terminal_fixture, INVOCATION};
+
+            let runtime = Runtime::new()?;
+            let mut terminal = terminal_fixture(INVOCATION, false).await?;
+            terminal.processes.finish_before_helper_observation()?;
+            terminal.processes.hold_settled_result();
+            let result_gate = terminal.processes.settled_result_gate();
+            let cgroup_kill = terminal.processes.cgroup_file("cgroup.kill");
+            let intent = PlannedAttemptIntent::new([1; 16], SIM1)?;
+            let planned = runtime.lifecycle.registry.commit_planned(&intent)?;
+            let directory = planned.prepare_fixture_directory()?;
+            let execution = directory.execution_ownership();
+            execution.claim()?;
+            execution.submit()?;
+            execution.bind_cgroup(terminal.cgroup.identity());
+            let mut progress = AttemptProgress::Failed {
+                error: ExecuteError::HostTimeout,
+                cleanup: ExecuteFailureCleanup::PreserveForReconciliationIfCancelled,
+                unit: UnitState::KillFailed,
+                started: Some(terminal.started),
+                evidence: Some(ResourceEvidence::new(None, terminal.release)),
+            };
+            let (_store_root, store) = crate::test_fixtures::capture_store()?;
+            let steps = SystemdAttemptSteps::new(&terminal.manager, &FailClosedLocalNetwork, store);
+            let cancel = crate::AttemptCancel::new();
+            let deadlines = budget()?.deadlines(Instant::now());
+            let finish = Box::pin(
+                <SystemdAttemptSteps<'_, FailClosedLocalNetwork, Opening> as AttemptSteps<
+                    FakeInput,
+                >>::finish(
+                    &steps,
+                    &mut progress,
+                    directory,
+                    Some(terminal.cgroup),
+                    None,
+                    deadlines,
+                    Some(cancel.signal()),
+                ),
+            );
+            let cancel_during_conclusion = async {
+                result_gate
+                    .wait_until_entered(Duration::from_secs(5))
+                    .await?;
+                cancel.cancel(CancelSource::CancelRequest);
+                result_gate.release();
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let (cancelled, result) = tokio::join!(cancel_during_conclusion, finish);
+            cancelled?;
+            assert!(matches!(
+                result,
+                Err(AttemptCleanupError::ReconciliationRequired)
+            ));
+            assert_eq!(terminal.processes.stop_calls(), 0);
+            assert_eq!(std::fs::read(cgroup_kill)?, b"0");
+            Ok(())
+        }
     }
 
     /// An authenticated exchange whose input fails after AGR1 (ADR-069 §4).
@@ -2723,6 +2949,7 @@ mod cases {
                 } else {
                     AttemptProgress::Failed {
                         error: ExecuteError::HostTimeout,
+                        cleanup: ExecuteFailureCleanup::Finish,
                         unit: UnitState::Killed,
                         started: Some(started),
                         evidence: Some(evidence),
@@ -2756,6 +2983,7 @@ mod cases {
             let fixture = manager(1).await?;
             let mut progress = AttemptProgress::<SystemdVerifiedStart>::Failed {
                 error: ExecuteError::HostTimeout,
+                cleanup: ExecuteFailureCleanup::Finish,
                 unit: UnitState::Killed,
                 started: None,
                 evidence: Some(unreleased()),
@@ -2800,6 +3028,7 @@ mod cases {
             let release = ReleaseOutcome::new(Some([3; 32]), Some((observed, evidence)), None);
             let mut progress = AttemptProgress::Failed {
                 error: ExecuteError::HostTimeout,
+                cleanup: ExecuteFailureCleanup::Finish,
                 unit: UnitState::Killed,
                 started: Some(started),
                 evidence: Some(ResourceEvidence::new(None, release)),
@@ -2870,6 +3099,7 @@ mod cases {
             let calls = fixture.calls();
             let mut progress = AttemptProgress::<SystemdVerifiedStart>::Failed {
                 error: ExecuteError::HostTimeout,
+                cleanup: ExecuteFailureCleanup::Finish,
                 unit: UnitState::Unknown,
                 started: None,
                 evidence: Some(unreleased()),

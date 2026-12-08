@@ -1,29 +1,3 @@
-//! The signed terminal response of one ended attempt (ADR-069 §4; R9 §4.7
-//! steps 7 to 9 and §5).
-//!
-//! [`EndedAttempt::signed_response`] signs, once and only from the
-//! attempt's own records, the SAU1 chain, then SPR1, then SPY1, each through
-//! [`sign_verified`], so no signature leaves the provider before it verified
-//! under the admitted runtime key. The chain is:
-//!
-//! * `11 LauncherReady` = `[agr1, ready1, koe1]` once a `ReadyV1` was
-//!   accepted, then `12 ExecutionReleased` = `[agr1, ready1, rls1, koe1]`
-//!   if `ReleaseV1` was sent, else `13 ExecutionReleaseDenied`;
-//! * the terminal event `[agr1, elm1, tme2]`, whose code is TME2's, unless
-//!   the attempt Completed.
-//!
-//! [`RetainedResponse`] keeps the exact bytes: AGR1, the chain, SPR1, the
-//! output SBC1 records of a Completed response, SPY1 and the `ReleaseV1`
-//! sent, with the RQE1, KOE1 and TME2 they bind. The output leaves its fence
-//! only here, against the attempt's terminal evidence, and its records stay
-//! under the output reservation, so the full response can be replayed byte
-//! for byte until the attempt is reconciled (ADR-069 §4; the charge lifetime
-//! is R11 Amendment 1, item P12). When the output
-//! transfer of a Completed response times out,
-//! [`RetainedResponse::successor`] re-issues it once (R9 §4.7): a successor
-//! TME2, SAU1 event 10 appended to the chain, and a new SPR1 and SPY1. The
-//! successor is not Completed, so it carries no output.
-
 use pos_reference::sandbox_provider_protocol::{
     AdmissionGrant, AttemptResponse, ExecutionRelease, PayloadDescriptor, ReceiptAuthority,
     RuntimeSigned, SandboxAuditRecord, SandboxAuditRecordFields, SandboxProviderProtocolError,

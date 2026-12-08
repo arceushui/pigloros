@@ -1122,7 +1122,7 @@ fn random_concrete_facts_classify_as_the_oracle_and_only_by_their_class() {
 }
 
 #[test]
-fn tme1_a_is_completed() {
+fn tme2_a_is_completed() {
     let classification = completed().classify();
     check(&completed());
     assert_eq!(classification.code(), None);
@@ -1135,7 +1135,7 @@ fn tme1_a_is_completed() {
 }
 
 #[test]
-fn tme1_b_counter_decrease_forces_cleanup_failed_over_a_cancel() {
+fn tme2_b_counter_decrease_forces_cleanup_failed_over_a_cancel() {
     let mut facts = completed();
     let mut baseline = COUNTERS;
     baseline.pids_max = 3;
@@ -1165,7 +1165,7 @@ fn tme1_b_counter_decrease_forces_cleanup_failed_over_a_cancel() {
 }
 
 #[test]
-fn tme1_c_cancel_outranks_a_failed_cleanup_and_still_quarantines() {
+fn tme2_c_cancel_outranks_a_failed_cleanup_and_still_quarantines() {
     let mut facts = completed();
     facts.service = Some(service(ServiceResultCode::Signal, MainExitCode::Killed, 15));
     facts.ending = Some(EndingCode::Cancelled);

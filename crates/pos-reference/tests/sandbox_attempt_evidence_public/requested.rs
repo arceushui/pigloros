@@ -318,7 +318,6 @@ fn requested_with_hold(extra: Vec<Value>) -> TestResult<Vec<u8>> {
     requested_only(with_hold_entries(extra)?)
 }
 
-/// One property of every value code, with its R9 §4.3 and R17 §3.3 readback.
 fn every_code() -> TestResult<(Vec<Value>, Vec<Value>)> {
     let requested = required_properties();
     let readback = readback_properties(&requested);
@@ -1131,8 +1130,17 @@ fn rqe1_terminal_hold_requires_an_exact_request() -> TestResult {
                 Err(ProtocolError::InconsistentFields)
             );
         }
+        let launcher = "/.pigloros/release-launcher";
         for (name, value) in [
             ("ExecStopPost", DbusValue::Commands(Vec::new())),
+            (
+                "ExecStopPost",
+                DbusValue::Commands(vec![(
+                    launcher.to_owned(),
+                    strings(&[launcher, "terminal-hold"]),
+                    false,
+                )]),
+            ),
             ("TimeoutStopUSec", DbusValue::U64(59_999_999)),
             ("SystemCallErrorNumber", DbusValue::I32(2)),
             ("SystemCallErrorNumber", DbusValue::U64(1)),
@@ -1210,8 +1218,6 @@ fn vector_c_fields() -> RequestedConfigurationEvidenceFields {
     }
 }
 
-/// Terminal-hold RQE1-C with every entry named `name` in the list at `list`
-/// (5 requested, 6 readback) replaced by `value`, or removed when it is `None`.
 fn vector_c_with(
     status: u64,
     list: usize,

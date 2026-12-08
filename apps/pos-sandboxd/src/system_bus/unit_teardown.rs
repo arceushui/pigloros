@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     AttemptCgroupEmptyObservation, AttemptCgroupError, AttemptShutdownDeadlines,
-    AttemptShutdownError, BoundAttemptCgroup, CgroupRoot,
+    AttemptShutdownError, BoundAttemptCgroup, CancelSignal, CgroupRoot,
 };
 
 /// Fresh observations of an unloaded unit and its retained process-empty cgroup.
@@ -92,6 +92,28 @@ impl SystemdTransientUnitTransport {
         shutdown: AttemptShutdownDeadlines,
         deadline: Instant,
     ) -> Result<SystemdAttemptUnitTeardownObservation, SystemdAttemptUnitTeardownError> {
+        self.stop_attempt_unit_inner(cgroup, shutdown, deadline, None)
+            .await
+    }
+
+    pub(crate) async fn stop_attempt_unit_with_cancel(
+        &self,
+        cgroup: &mut BoundAttemptCgroup,
+        shutdown: AttemptShutdownDeadlines,
+        deadline: Instant,
+        cancel: &CancelSignal,
+    ) -> Result<SystemdAttemptUnitTeardownObservation, SystemdAttemptUnitTeardownError> {
+        self.stop_attempt_unit_inner(cgroup, shutdown, deadline, Some(cancel))
+            .await
+    }
+
+    async fn stop_attempt_unit_inner(
+        &self,
+        cgroup: &mut BoundAttemptCgroup,
+        shutdown: AttemptShutdownDeadlines,
+        deadline: Instant,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<SystemdAttemptUnitTeardownObservation, SystemdAttemptUnitTeardownError> {
         if shutdown.overall() >= deadline {
             return Err(SystemdAttemptUnitTeardownError::InvalidDeadlines);
         }
@@ -99,13 +121,27 @@ impl SystemdTransientUnitTransport {
             return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
         }
         let observed = timeout_at(deadline, async {
-            match cgroup.stop_processes(self, shutdown).await {
+            let stopped = match cancel {
+                Some(cancel) => {
+                    cgroup
+                        .stop_processes_with_cancel(self, shutdown, cancel)
+                        .await
+                }
+                None => cgroup.stop_processes(self, shutdown).await,
+            };
+            match stopped {
                 Err(error) => Err(SystemdAttemptUnitTeardownError::Shutdown(error)),
                 Ok(stopped) => {
+                    if cancel.is_some_and(CancelSignal::is_requested) {
+                        return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
+                    }
                     let name = stopped.unit_name().clone();
                     remove_with_proxy(ManagerProxy::new(&self.connection).await, name, deadline)
                         .await
                         .and_then(|unit_absence| {
+                            if cancel.is_some_and(CancelSignal::is_requested) {
+                                return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
+                            }
                             cgroup
                                 .observe_empty()
                                 .map(|cgroup_empty| SystemdAttemptUnitTeardownObservation {
@@ -120,7 +156,7 @@ impl SystemdTransientUnitTransport {
         })
         .await
         .unwrap_or(Err(SystemdAttemptUnitTeardownError::DeadlineElapsed));
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || cancel.is_some_and(CancelSignal::is_requested) {
             return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
         }
         observed

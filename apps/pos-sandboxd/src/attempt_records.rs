@@ -1,27 +1,3 @@
-//! The terminal evidence records of one ended attempt (ADR-069 R9 §4.3,
-//! §4.4 and §4.6, R10 §4.8).
-//!
-//! [`EndedAttempt::records`] assembles, only from what the lifecycle
-//! retained of the attempt, its RQE1, KOE1 and TME2:
-//!
-//! * RQE1 is the verified start's (status 0), the rejected or unobtainable
-//!   readback of a start that was not verified (2 or 3), or `NotRequested`
-//!   when no start was requested (1);
-//! * KOE1 is the observation frozen after `ReadyV1` (0), `ObservationFailed`
-//!   when `ReadyV1` was accepted and no observation made (2), or
-//!   `NotReached` (1); it binds the RQE1 digest;
-//! * TME2 records how far the attempt got, its unit, its cgroup snapshots,
-//!   its result, ending and barrier failure, its transfers and capture, the
-//!   admission ledger, `/work`, the watchdog deadline, the cancellation and
-//!   the cleanup, then the contradiction and terminal code that the shared
-//!   [`TerminationFacts::classify`] selects from exactly those records.
-//!
-//! Nothing here signs anything. A time TME2 requires that the monotonic
-//! clock could not report is a provider fault (owner reading G2, Redmine
-//! #443 journal 22723): no record is made, and the caller emits no response.
-//!
-//! [`TerminationFacts::classify`]: pos_reference::sandbox_provider_protocol::TerminationFacts::classify
-
 use pos_reference::sandbox_provider_protocol::{
     attempt_watchdog_deadline, AttemptProgressCode, BarrierFailure, CgroupSources, CleanupRecord,
     CleanupResult, EndingCode, KernelObservationEvidence, KernelObservationEvidenceFields,
@@ -230,8 +206,6 @@ fn runtime_timeout_proof(
     }
 }
 
-/// Classify the TME2 of `fields` from the records themselves, and record
-/// its contradiction and terminal code (R9 §6 rule 7).
 fn classified(
     requested: RequestedConfigurationEvidence,
     observed: KernelObservationEvidence,
@@ -294,7 +268,6 @@ enum Start<'a, S> {
     Unverified(Option<&'a UnverifiedStart>),
 }
 
-/// What one ended attempt reached, by the TME2 fields its progress decides.
 struct Reached<'a, S> {
     progress: AttemptProgressCode,
     launch_failure: Option<LaunchFailure>,
@@ -334,6 +307,7 @@ impl<'a, S> Reached<'a, S> {
                 unit,
                 started,
                 evidence,
+                ..
             } => Self::failed(error, *unit, started.as_ref(), evidence.as_ref()),
             AttemptProgress::Executed {
                 started,
@@ -581,7 +555,6 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         })
     }
 
-    /// The TME2 fields before classification.
     fn termination_fields(
         &self,
         reached: &Reached<'_, S>,

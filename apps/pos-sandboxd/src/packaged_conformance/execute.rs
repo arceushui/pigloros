@@ -72,7 +72,6 @@ struct ExecuteCase {
     evaluation: EvaluationRequest,
     input: Vec<u8>,
     main_pid: NonZeroU64,
-    /// The qualification option, if any: without one the exchange is the standard one.
     action: Option<ExecuteAction>,
 }
 

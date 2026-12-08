@@ -479,6 +479,7 @@ mod cases {
                             cgroup: None,
                             evidence: None,
                             started: None,
+                            cleanup: crate::ExecuteFailureCleanup::Finish,
                         })
                     }
                     Err(error) => {
@@ -489,6 +490,7 @@ mod cases {
                             cgroup: None,
                             evidence: None,
                             started: None,
+                            cleanup: crate::ExecuteFailureCleanup::Finish,
                         })
                     }
                 };
@@ -509,6 +511,7 @@ mod cases {
                     cgroup: None,
                     evidence: None,
                     started: None,
+                    cleanup: crate::ExecuteFailureCleanup::Finish,
                 })?;
                 Ok(AttemptExecution {
                     network_removal: None,
@@ -533,6 +536,7 @@ mod cases {
             cgroup: Option<BoundAttemptCgroup>,
             root: Option<CrashRoot>,
             deadlines: AttemptCleanupDeadlines,
+            _preserve_if_cancelled: Option<CancelSignal>,
         ) -> impl Future<Output = Result<CompletedAttemptCleanup, AttemptCleanupError>> + Send + 'a
         {
             if self.world.frozen() {

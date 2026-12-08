@@ -140,6 +140,7 @@ fn a_denied_release_is_event_13() -> TestResult {
     let run = Released::default();
     let progress = AttemptProgress::Failed {
         error: ExecuteError::ReleaseTimeout,
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started: Some(start()),
         evidence: Some(evidence(
@@ -190,6 +191,7 @@ fn a_failed_observation_is_bound_by_events_11_and_13() -> TestResult {
     })?;
     let progress = AttemptProgress::Failed {
         error: ExecuteError::ReleaseTimeout,
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started: Some(start()),
         evidence: Some(evidence(

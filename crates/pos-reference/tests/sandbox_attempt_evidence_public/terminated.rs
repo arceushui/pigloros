@@ -1,8 +1,3 @@
-//! TME2: the R10 §8.3 vectors as R14 §4.5 replaces them, the R14 §4.6
-//! vectors, the R9 §4.6.2 parser, the R9 §4.6.3 and R10 §4.8 shape tables,
-//! and R9 §6 rules 1, 2, 7 and 9 within the record, as R10 §7, R14 §3.5 and
-//! R17 extend them.
-
 use std::num::{NonZeroU32, NonZeroU64};
 
 use ciborium::value::Value;
@@ -31,9 +26,9 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(), ProtocolError> {
 }
 
 fn legacy_tme1_shape() -> TestResult<Vec<u8>> {
-    let mut fields = unsigned(&unhex(TME2_A)?)?;
-    fields.truncate(fields.len() - 1);
+    let mut fields = vec![Value::Null; 28];
     fields[0] = text("TME1");
+    fields[1] = integer(1);
     seal("TME1", fields)
 }
 
@@ -74,7 +69,7 @@ fn sources(observed_at: u64, pids: &[u8], cpu: &[u8]) -> CgroupSources {
     }
 }
 
-/// The R10 §8.3 stdin feed of every vector but TME1-E and -F.
+/// The R10 §8.3 stdin feed of every vector but TME2-E and -F.
 const fn feed(accepted_bytes: u64, finish: u64) -> TransferRecord {
     TransferRecord {
         start: FEED_START,
@@ -86,7 +81,7 @@ const fn feed(accepted_bytes: u64, finish: u64) -> TransferRecord {
     }
 }
 
-/// The R10 §8.3 TME1-A fields: R9 §7.5 with `S` captured and the feed.
+/// The R10 §8.3 TME2-A fields: R9 §7.5 with `S` captured and the feed.
 pub(super) fn vector_a_fields() -> TestResult<TerminationEvidenceFields> {
     Ok(TerminationEvidenceFields {
         attempt_id: [0x11; 16],
@@ -201,16 +196,12 @@ fn tme2_binds_the_runtime_timeout_observations_in_ordinal_28() -> TestResult {
         ]),
     ]);
     let mut wrong_magic = expected.clone();
-    wrong_magic[0] = text("TME1");
-    let wrong_magic = super::oracle::seal("TME1", wrong_magic)?;
+    wrong_magic[0] = text("BAD1");
+    let wrong_magic = super::oracle::seal("BAD1", wrong_magic)?;
     let expected = super::oracle::seal("TME2", expected)?;
     assert_eq!(record.canonical_bytes(), expected.as_slice());
     assert_eq!(record.runtime_timeout(), Some(proof));
     assert_eq!(TerminationEvidence::from_canonical_cbor(&expected)?, record);
-    assert_eq!(
-        TerminationEvidence::from_canonical_cbor(&legacy_tme1_shape()?),
-        Err(ProtocolError::InvalidEncoding)
-    );
     assert_eq!(
         TerminationEvidence::from_canonical_cbor(&wrong_magic),
         Err(ProtocolError::UnsupportedVersion)
@@ -385,7 +376,7 @@ fn tme2_checks_the_cbor_shape_of_runtime_timeout_literals() -> TestResult {
     Ok(())
 }
 
-/// The R9 §7.6 and §7.6a fields: TME1-A, cancelled.
+/// The R9 §7.6 and §7.6a fields: TME2-A, cancelled.
 fn cancelled_fields(status: u8) -> TestResult<TerminationEvidenceFields> {
     Ok(TerminationEvidenceFields {
         service: Some(ServiceFacts {
@@ -424,7 +415,6 @@ fn vector_c_fields() -> TestResult<TerminationEvidenceFields> {
     Ok(fields)
 }
 
-/// TME1-D: ELM1\[8\] is 69, so `S` stops at the ceiling; the adapter exited 1.
 fn vector_d_fields() -> TestResult<TerminationEvidenceFields> {
     Ok(TerminationEvidenceFields {
         output_capture: Some(OutputCaptureRecord {
@@ -442,7 +432,6 @@ fn vector_d_fields() -> TestResult<TerminationEvidenceFields> {
     })
 }
 
-/// TME1-E: the stdin feed stopped at `EPIPE` after 3 bytes.
 fn vector_e_fields() -> TestResult<TerminationEvidenceFields> {
     Ok(TerminationEvidenceFields {
         adapter_input: Some(feed(3, 1_000_010_200_000)),
@@ -451,8 +440,6 @@ fn vector_e_fields() -> TestResult<TerminationEvidenceFields> {
     })
 }
 
-/// TME1-F: the aggregate ledger refused the output reservation, so no unit
-/// was started.
 fn vector_f_fields() -> TestResult<TerminationEvidenceFields> {
     Ok(TerminationEvidenceFields {
         koe1_digest: unhex(KOE1_B_DIGEST)?.as_slice().try_into()?,
@@ -477,7 +464,6 @@ fn vector_f_fields() -> TestResult<TerminationEvidenceFields> {
     })
 }
 
-/// TME1-G: a Local attempt's network could not be set up (R14 §4.6).
 fn vector_g_fields() -> TestResult<TerminationEvidenceFields> {
     Ok(TerminationEvidenceFields {
         launch_failure: Some(LaunchFailure::NetworkSetupFailed),
@@ -486,7 +472,6 @@ fn vector_g_fields() -> TestResult<TerminationEvidenceFields> {
     })
 }
 
-/// TME1-H: a Replay attempt's capture was unavailable (R14 §4.6).
 fn vector_h_fields() -> TestResult<TerminationEvidenceFields> {
     Ok(TerminationEvidenceFields {
         launch_failure: Some(LaunchFailure::ReplayUnavailable),
@@ -500,13 +485,10 @@ fn transfer(values: [u64; 5], complete: bool) -> Value {
     Value::Array(entries)
 }
 
-/// A unit identity, snapshot, service, capture and `/work` reading copied
-/// from TME2-A.
 fn vector_field(index: usize) -> TestResult<Value> {
     Ok(unsigned(&unhex(TME2_A)?)?[index].clone())
 }
 
-/// A decodable TME2 at each progress, derived from TME2-A.
 pub(super) fn at_progress(progress: u64) -> TestResult<Vec<u8>> {
     let vector = unhex(TME2_A)?;
     match progress {
@@ -1118,7 +1100,6 @@ fn tme2_r10_rule_9_a_complete_frame_is_framed_and_below_the_ceiling() -> TestRes
             "{value:?}"
         );
     }
-    // TME2-D with `complete-frame` true.
     assert_eq!(
         decode(&with(&unhex(TME2_D)?, &[17, 2], Value::Bool(true))?),
         Err(ProtocolError::InconsistentFields)

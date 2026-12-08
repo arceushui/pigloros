@@ -56,7 +56,6 @@ fn framed() -> TestResult<Vec<u8>> {
         .collect()
 }
 
-/// The ELM1 limits: the watchdog and the output ceiling, zero `/work`, every other 1.
 fn limits() -> Vec<SandboxLimit> {
     limits_with_work(0)
 }
@@ -115,7 +114,6 @@ fn admission_of(
 const KEY_ID: &str = "runtime";
 
 fn signing_key() -> ed25519_dalek::SigningKey {
-    // Matches `StagedInstallation` / `provider_runtime::tests::RUNTIME_SEED`.
     ed25519_dalek::SigningKey::from_bytes(&[4; 32])
 }
 
@@ -129,7 +127,6 @@ struct SignedGrant {
     bytes: Vec<u8>,
 }
 
-/// The AGR1 of the test attempt under the test ELM1 limits, signed by the test key.
 fn signed_grant() -> TestResult<SignedGrant> {
     let caps = limits();
     let authority = qualified_authority(&caps);
@@ -207,7 +204,6 @@ fn signed_release(
     )?)
 }
 
-/// The four limit-event sources with these counters.
 fn sources(oom_kill: u64, memory: u64, swap: u64, pids: u64, throttled: u64) -> [Vec<u8>; 4] {
     [
         format!("low 0\nhigh 0\nmax {memory}\noom 0\noom_kill {oom_kill}\n").into_bytes(),
@@ -953,6 +949,7 @@ fn a_reversed_snapshot_is_code_2() -> TestResult {
     let terminal = terminal(&run)?;
     let progress = AttemptProgress::Failed {
         error: ExecuteError::ReleaseTimeout,
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started: Some(start()),
         evidence: Some(evidence(release(None)?, quiet(), terminal)?),
@@ -1194,6 +1191,7 @@ fn an_unstarted_attempt_has_progress_0() -> TestResult {
     };
     let reservation = |refused| AttemptProgress::Failed {
         error: ExecuteError::OutputReservation(refused),
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::NotStarted,
         started: None,
         evidence: None,
@@ -1271,6 +1269,7 @@ fn an_unreleased_local_attempt_records_its_proxy_and_barrier() -> TestResult {
     let terminal = terminal(&run)?;
     let progress = AttemptProgress::Failed {
         error: ExecuteError::ReleaseTimeout,
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started: Some(start()),
         evidence: Some(evidence(release(None)?, quiet(), terminal)?),
@@ -1310,6 +1309,7 @@ fn unreleased_in(
 ) -> TestResult<Result<AttemptRecords, EvidenceFault>> {
     let progress = AttemptProgress::Failed {
         error: ExecuteError::ReleaseTimeout,
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started: Some(start()),
         evidence: Some(evidence),
@@ -1414,6 +1414,7 @@ fn an_unrepresentable_unit_or_baseline_cgroup_is_a_fault() -> TestResult {
 fn a_failure_before_binding_records_no_unit() -> TestResult {
     let failed = |error, started| AttemptProgress::Failed {
         error,
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started,
         evidence: None,
@@ -1555,6 +1556,7 @@ fn an_unreadable_pre_release_time_is_a_provider_fault() -> TestResult {
             None,
             AttemptProgress::Failed {
                 error: ExecuteError::UnreadableClock,
+                cleanup: crate::ExecuteFailureCleanup::Finish,
                 unit: UnitState::Killed,
                 started: Some(start()),
                 evidence: Some(evidence),
@@ -1594,10 +1596,8 @@ fn a_failure_after_the_release_is_a_provider_fault() -> TestResult {
     Ok(())
 }
 
-/// A released attempt without recorded terminal-hold deadlines is
-/// unrepresentable under the single R17 contract.
 #[test]
-fn a_released_attempt_without_terminal_deadlines_is_unrepresentable() -> TestResult {
+fn records_refuse_released_evidence_without_capture_deadlines() -> TestResult {
     let run = Released::default();
     let adapter = adapter(&run)?;
     let evidence = evidence(
@@ -1664,6 +1664,7 @@ fn failed_after_release() -> TestResult<EndedAttempt<String>> {
     evidence.record_terminal_deadlines(budget.deadlines(tokio::time::Instant::now()));
     let progress = AttemptProgress::Failed {
         error: ExecuteError::Cgroup(Box::new(std::io::Error::other("cgroup read failed"))),
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started: Some(start()),
         evidence: Some(evidence),

@@ -207,16 +207,7 @@ fn terminal_hold_rqe1_readback(
 ) -> Vec<DbusProperty> {
     let mut readback = requested.to_vec();
     for property in &mut readback {
-        property.value = match property.name.as_str() {
-            "ExtraFileDescriptors" => DbusValue::StringArray(vec!["piglor-release-v1".to_owned()]),
-            "SystemCallFilter" => {
-                DbusValue::FlaggedStrings(true, evidence_syscall_set().expected_effective_names)
-            }
-            "StandardInputFileDescriptor"
-            | "StandardOutputFileDescriptor"
-            | "StandardErrorFileDescriptor" => DbusValue::String(String::new()),
-            _ => property.value.clone(),
-        };
+        property.value = terminal_hold_readback_value(property);
     }
     readback.push(DbusProperty {
         name: "RootImagePolicy".to_owned(),
@@ -224,6 +215,19 @@ fn terminal_hold_rqe1_readback(
     });
     sort_properties(&mut readback);
     readback
+}
+
+fn terminal_hold_readback_value(property: &DbusProperty) -> DbusValue {
+    match property.name.as_str() {
+        "ExtraFileDescriptors" => DbusValue::StringArray(vec!["piglor-release-v1".to_owned()]),
+        "SystemCallFilter" => {
+            DbusValue::FlaggedStrings(true, evidence_syscall_set().expected_effective_names)
+        }
+        "StandardInputFileDescriptor"
+        | "StandardOutputFileDescriptor"
+        | "StandardErrorFileDescriptor" => DbusValue::String(String::new()),
+        _ => property.value.clone(),
+    }
 }
 
 /// One independently measured executable fixture per test process. Reusing

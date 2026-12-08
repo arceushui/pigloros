@@ -1,4 +1,4 @@
-//! `AttemptEvidence`: R9 §6 rules 4 to 7 and 9 across RQE1, KOE1, TME1,
+//! `AttemptEvidence`: R9 §6 rules 4 to 7 and 9 across RQE1, KOE1, TME2,
 //! the grant, ELM1, `ReadyV1` and SPR1, with the R14 §3.5 additions to
 //! rules 2 and 4.
 
@@ -140,7 +140,7 @@ fn evidence_syscall_set(architecture: SandboxArchitecture) -> SandboxSyscallSet 
     }
 }
 
-/// The decoded RQE1, KOE1 and TME1, and the TME1 they succeed.
+/// The decoded RQE1, KOE1 and TME2, and the TME2 they succeed.
 pub(super) type Records = (
     RequestedConfigurationEvidence,
     KernelObservationEvidence,
@@ -447,16 +447,16 @@ fn rule_5_one_attempt_and_grant_throughout() -> TestResult {
         .rejects("KOE1 grant")?;
     Fixture::released(TME2_A)?
         .tme2(&[2], attempt)?
-        .rejects("TME1 attempt")?;
+        .rejects("TME2 attempt")?;
     Fixture::released(TME2_A)?
         .tme2(&[3], digest.clone())?
-        .rejects("TME1 grant")?;
+        .rejects("TME2 grant")?;
     Fixture::released(TME2_A)?
         .tme2(&[4], digest.clone())?
-        .rejects("TME1 ELM1")?;
+        .rejects("TME2 ELM1")?;
     Fixture::released(TME2_A)?
         .tme2(&[5], digest.clone())?
-        .rejects("TME1 KOE1")?;
+        .rejects("TME2 KOE1")?;
     let mut unbound = Fixture::released(TME2_A)?;
     unbound.koe1 = with(&unbound.koe1, &[6], digest)?;
     unbound.tme2 = with(
@@ -712,7 +712,7 @@ fn rule_9_admission_ledger_and_output_ceiling_are_within_elm1() -> TestResult {
         .accepts()?;
     Fixture::released(TME2_D)?
         .with_limits(limits(OUTPUT_LIMIT - 2, WORK_LIMIT, 1, 0))?
-        .rejects("TME1-D over ELM1 8 = 68")?;
+        .rejects("TME2-D over ELM1 8 = 68")?;
     for missing in [8, 9, 13, 14] {
         let mut remaining = limits(OUTPUT_LIMIT, WORK_LIMIT, 1, 0);
         remaining.retain(|limit| limit.limit_id != missing);
@@ -767,7 +767,7 @@ fn rule_7_a_successor_copies_its_one_predecessor() -> TestResult {
     orphan.rejects("a successor without its predecessor")?;
     let mut first_with_previous = Fixture::released(TME2_A)?;
     first_with_previous.previous = Some(first.tme2.clone());
-    first_with_previous.rejects("a first TME1 given a predecessor")?;
+    first_with_previous.rejects("a first TME2 given a predecessor")?;
     let mut wrong = successor(&|_| Ok(()))?;
     wrong.previous = Some(Fixture::released(TME2_C)?.tme2);
     wrong.rejects("another predecessor")?;

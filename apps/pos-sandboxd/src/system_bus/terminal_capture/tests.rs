@@ -22,6 +22,14 @@ pub(crate) const INVOCATION: [u8; 16] = [0x20; 16];
 pub(crate) const EXIT_CODE: u8 = 1;
 pub(crate) const SIGNALLED: u8 = 2;
 
+pub(crate) fn require_held(state: TerminalHelperState) -> TestResult<VerifiedTerminalHelper> {
+    match state {
+        TerminalHelperState::Held(helper) => Ok(helper),
+        TerminalHelperState::Pending => Err("the stop-post helper is still pending".into()),
+        TerminalHelperState::Ended => Err("the stop-post helper has ended".into()),
+    }
+}
+
 #[derive(Default)]
 struct Manager {
     escalation: Arc<Escalation>,
@@ -32,6 +40,7 @@ struct Manager {
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
     stall_main_kill: Arc<AtomicBool>,
+    stall_stop: Arc<AtomicBool>,
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
     unpin_calls: Arc<AtomicUsize>,
@@ -50,13 +59,16 @@ impl Manager {
         self.subscribed.store(true, Ordering::Release);
     }
 
-    fn stop_unit(&self, name: &str, mode: &str) -> fdo::Result<OwnedObjectPath> {
+    async fn stop_unit(&self, name: &str, mode: &str) -> fdo::Result<OwnedObjectPath> {
         require_attempt(name)?;
         if mode != "replace" {
             return Err(fdo::Error::InvalidArgs(mode.to_owned()));
         }
         self.stop_calls.fetch_add(1, Ordering::AcqRel);
         self.stopped.notify_one();
+        if self.stall_stop.load(Ordering::Acquire) {
+            std::future::pending::<()>().await;
+        }
         OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/1")
             .map_err(|error| fdo::Error::Failed(error.to_string()))
     }
@@ -241,6 +253,11 @@ impl SettledResultGate {
             .await
             .map_err(std::io::Error::other)?;
         Ok(())
+    }
+
+    pub(crate) fn release(&self) {
+        self.hold.store(false, Ordering::Release);
+        self.released.notify_one();
     }
 }
 
@@ -434,6 +451,7 @@ pub(crate) struct FixtureProcesses {
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
     stall_main_kill: Arc<AtomicBool>,
+    stall_stop: Arc<AtomicBool>,
     phase: Phase,
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
@@ -481,6 +499,7 @@ impl FixtureProcesses {
                 status.signal(),
                 Some(rustix::process::Signal::KILL.as_raw())
             );
+            self.control_pid.store(0, Ordering::Release);
             // A post-retirement read would get this changed count. Only now is
             // the cgroup empty and the same unit free to report a settled state.
             std::fs::write(self.cgroup_file("pids.events.local"), b"max 1\n")?;
@@ -505,8 +524,22 @@ impl FixtureProcesses {
         self.finish_after_retirement(false, limit).await
     }
 
+    pub(crate) async fn wait_for_stop_call(&self, limit: Duration) -> std::io::Result<()> {
+        tokio::time::timeout(limit, self.stopped.notified())
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
     pub(crate) async fn wait_for_main_kill_attempt(&self, limit: Duration) -> std::io::Result<()> {
         tokio::time::timeout(limit, self.main_kill_attempted.notified())
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    pub(crate) async fn wait_for_abort_kill(&self, limit: Duration) -> std::io::Result<()> {
+        tokio::time::timeout(limit, self.escalation.requested.notified())
             .await
             .map_err(std::io::Error::other)?;
         Ok(())
@@ -520,10 +553,6 @@ impl FixtureProcesses {
         })
         .await
         .map_err(std::io::Error::other)
-    }
-
-    pub(crate) fn helper_is_running(&mut self) -> std::io::Result<bool> {
-        self.helper.0.try_wait().map(|status| status.is_none())
     }
 
     pub(crate) fn fail_unpin(&self) {
@@ -540,6 +569,10 @@ impl FixtureProcesses {
 
     pub(crate) fn stall_main_kill(&self) {
         self.stall_main_kill.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stall_stop(&self) {
+        self.stall_stop.store(true, Ordering::Release);
     }
 
     pub(crate) fn exit_with(&self, kind: u8) {
@@ -563,7 +596,22 @@ impl FixtureProcesses {
     }
 
     pub(crate) fn settle_for_custody(&self) {
+        self.control_pid.store(0, Ordering::Release);
         self.phase.settled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn finish_before_helper_observation(&mut self) -> std::io::Result<()> {
+        self.exit_payload()?;
+        self.helper.0.kill()?;
+        assert_eq!(
+            self.helper.0.wait()?.signal(),
+            Some(rustix::process::Signal::KILL.as_raw())
+        );
+        self.control_pid.store(0, Ordering::Release);
+        self.phase.settled.store(true, Ordering::Release);
+        std::fs::write(self.cgroup_file("pids.events.local"), b"max 1\n")?;
+        std::fs::write(self.cgroup_file("cgroup.procs"), b"")?;
+        std::fs::write(self.cgroup_file("cgroup.events"), b"populated 0\n")
     }
 
     pub(crate) fn timeout_after_settle(&self) {
@@ -715,6 +763,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     let main_kill_calls = Arc::clone(&peer.main_kill_calls);
     let fail_main_kill = Arc::clone(&peer.fail_main_kill);
     let stall_main_kill = Arc::clone(&peer.stall_main_kill);
+    let stall_stop = Arc::clone(&peer.stall_stop);
     let stopped = Arc::clone(&peer.stopped);
     let stop_calls = Arc::clone(&peer.stop_calls);
     let unpin_calls = Arc::clone(&peer.unpin_calls);
@@ -786,6 +835,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
             main_kill_calls,
             fail_main_kill,
             stall_main_kill,
+            stall_stop,
             phase,
             stopped,
             stop_calls,
@@ -850,7 +900,7 @@ async fn terminal_capture_waits_for_the_control_pid_to_exec_the_admitted_launche
         }
     );
     gate_result?;
-    let helper = helper?.ok_or("the admitted helper was not observed after exec")?;
+    let helper = require_held(helper?)?;
     helper.capture(cutoff).await?.retire(cutoff).await?;
     assert_eq!(
         processes.helper.0.wait()?.signal(),
@@ -875,11 +925,16 @@ async fn a_successful_payload_with_a_helper_that_never_execs_times_out_closed() 
         .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
         .await;
     match observed {
-        Err(TerminalCaptureError::Deadline) => {
+        Err(TerminalCaptureError::Deadline) | Ok(TerminalHelperState::Pending) => {
             assert!(processes.control_pid_reads.load(Ordering::Acquire) > 0);
         }
         Err(error) => return Err(format!("unexpected helper failure: {error}").into()),
-        Ok(_) => return Err("a helper that never execs cannot be admitted for capture".into()),
+        Ok(TerminalHelperState::Held(_)) => {
+            return Err("a helper that never execs cannot be admitted for capture".into());
+        }
+        Ok(TerminalHelperState::Ended) => {
+            return Err("a live helper cannot be reported as ended".into());
+        }
     }
     Ok(())
 }
@@ -947,10 +1002,11 @@ async fn unreadable_terminal_counters_forfeit_the_capture() -> TestResult {
     } = terminal_fixture(INVOCATION, false).await?;
     processes.exit_payload()?;
     let cutoff = Instant::now() + Duration::from_secs(2);
-    let helper = manager
-        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-        .await?
-        .ok_or("the terminal helper was not observed")?;
+    let helper = require_held(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await?,
+    )?;
     std::fs::remove_file(processes.cgroup_file("pids.events.local"))?;
     assert!(matches!(
         helper.capture(cutoff).await,
@@ -1027,14 +1083,11 @@ async fn the_verified_helper_is_retired_and_emptiness_requires_another_observati
     } = terminal_fixture(INVOCATION, false).await?;
     let cutoff = Instant::now() + Duration::from_secs(10);
     let lease = || manager.terminal_helper(&started, &cgroup, &attempt, &release, cutoff);
-    assert!(
-        lease().await?.is_none(),
-        "the payload still holds its pidfd"
-    );
+    assert!(matches!(lease().await?, TerminalHelperState::Pending));
     processes.exit_payload()?;
     let pid = processes.helper.0.id();
     let membership = processes.cgroup_file("cgroup.procs");
-    let helper = lease().await?.ok_or("the helper was not observed")?;
+    let helper = require_held(lease().await?)?;
     std::fs::write(&membership, format!("{pid}\n{}\n", std::process::id()))?;
     assert!(matches!(
         helper.capture(cutoff).await,
@@ -1044,9 +1097,7 @@ async fn the_verified_helper_is_retired_and_emptiness_requires_another_observati
     ));
     assert!(processes.helper.0.try_wait()?.is_none());
     std::fs::write(membership, format!("{pid}\n"))?;
-    let helper = lease()
-        .await?
-        .ok_or("the helper was not observed after the recheck")?;
+    let helper = require_held(lease().await?)?;
     let retired = helper.capture(cutoff).await?.retire(cutoff).await?;
     assert_eq!(
         retired
@@ -1102,10 +1153,12 @@ async fn the_helper_lease_requires_the_released_invocation_cgroup_and_unit() -> 
             .await,
         Err(TerminalCaptureError::ReleasedInvocation)
     ));
-    assert!(manager
-        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-        .await?
-        .is_none());
+    assert!(matches!(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await?,
+        TerminalHelperState::Pending
+    ));
     Ok(())
 }
 
@@ -1131,10 +1184,11 @@ async fn leased_settling(settled_invocation: [u8; 16]) -> TestResult<Leased> {
     } = terminal_fixture(settled_invocation, false).await?;
     processes.exit_payload()?;
     let cutoff = Instant::now() + Duration::from_secs(10);
-    let helper = manager
-        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-        .await?
-        .ok_or("the helper was not observed")?;
+    let helper = require_held(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await?,
+    )?;
     Ok(Leased {
         helper,
         processes,
@@ -1433,10 +1487,12 @@ async fn a_unit_settled_before_the_helper_lease_has_no_helper() -> TestResult {
     processes.exit_payload()?;
     processes.settle_for_custody();
     let cutoff = Instant::now() + Duration::from_secs(2);
-    assert!(manager
-        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-        .await?
-        .is_none());
+    assert!(matches!(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await?,
+        TerminalHelperState::Ended
+    ));
     Ok(())
 }
 

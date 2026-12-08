@@ -54,7 +54,6 @@ fn launch_policy(value: Value) -> TestResult<Vec<u8>> {
 #[test]
 fn a_negative_integer_in_an_unsigned_field_is_invalid() -> TestResult {
     let minus_one = negative(-1);
-    // RQE1 `status`, KOE1 `status`, KOE1 `main-pid` and TME2 `progress`.
     assert_eq!(
         RequestedConfigurationEvidence::from_canonical_cbor(&with(
             &unhex(RQE1_A)?,

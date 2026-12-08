@@ -365,12 +365,16 @@ impl AttemptEvidence {
             termination,
         };
         evidence
-            .verify_terminal_hold()
+            .verify_terminal_hold(context)
             .and_then(|()| evidence.verify_attempt(context, previous))
             .map(|()| evidence)
     }
 
-    fn verify_terminal_hold(&self) -> Result<()> {
+    fn verify_terminal_hold(&self, context: &AttemptEvidenceContext<'_>) -> Result<()> {
+        consistent(
+            context.syscall_set.architecture == context.architecture
+                && self.requested.matches_syscall_set(context.syscall_set),
+        )?;
         consistent(
             self.termination.fields().progress != AttemptProgressCode::Released
                 || self.requested.fields().status == RequestedConfigurationStatus::Verified,
@@ -388,9 +392,7 @@ impl AttemptEvidence {
     ) -> Result<()> {
         let limits = Limits::of(&context.limits, context.elm1_digest)?;
         consistent(
-            context.syscall_set.architecture == context.architecture
-                && self.requested.matches_syscall_set(context.syscall_set)
-                && self.bound(context)
+            self.bound(context)
                 && self.observation_bound(context, limits.work)
                 && self.termination_shaped(context.mode, limits.work)
                 && self.ledger_within(limits)

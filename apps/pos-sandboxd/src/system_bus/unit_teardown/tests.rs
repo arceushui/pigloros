@@ -36,6 +36,7 @@ pub(super) mod cases {
     pub enum Stop {
         Empty,
         LeavesPopulated,
+        Hang,
     }
 
     #[derive(Clone, Copy)]
@@ -128,6 +129,9 @@ pub(super) mod cases {
                     state.activity = Some(activity);
                     state.phase = phase;
                 }
+            }
+            if matches!(self.stop, Stop::Hang) {
+                return std::future::pending::<fdo::Result<OwnedObjectPath>>().await;
             }
             if matches!(self.stop, Stop::Empty) {
                 fs::write(self.directory.join("cgroup.events"), b"populated 0\n")

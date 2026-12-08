@@ -69,19 +69,19 @@ use pos_reference::sandbox_provider_protocol::{
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{finish_with, RootRelease};
+use super::{finish_with, finish_with_cancel, RootRelease};
 use crate::attempt_records::AttemptAdmission;
 use crate::{
     AdapterIo, AdmittedAttempt, AttemptCancel, AttemptCleanupDeadlines, AttemptCleanupError,
     AttemptEnding, AttemptExecution, AttemptShutdownDeadlines, AttemptShutdownError,
     BoundAttemptCgroup, CancelSignal, CheckedRoot, CommittedPlannedAttempt,
-    CompletedAttemptCleanup, ExecuteError, ExecuteFailure, ExecuteJob, ExecutionOwnership,
-    ImageActivationError, LaunchBarrier, LocalNetworkPort, ModePlan, NetworkEvidence,
-    NetworkRemovalFailure, PlannedAttemptIntent, PreparedAttemptDirectory, ReconciledRestart,
-    RecordedRoot, RecoveredAttemptIntent, ReleaseOutcome, ResourceEvidence, StagingLedger,
-    SystemdAttemptRegistry, SystemdAttemptRegistryError, SystemdTransientUnitTransport,
-    SystemdVerifiedStart, TransientServiceUnitName, UnitState, VerifiedRootMount,
-    VerifiedStagedInput,
+    CompletedAttemptCleanup, ExecuteError, ExecuteFailure, ExecuteFailureCleanup, ExecuteJob,
+    ExecutionOwnership, ImageActivationError, LaunchBarrier, LocalNetworkPort, ModePlan,
+    NetworkEvidence, NetworkRemovalFailure, PlannedAttemptIntent, PreparedAttemptDirectory,
+    ReconciledRestart, RecordedRoot, RecoveredAttemptIntent, ReleaseOutcome, ResourceEvidence,
+    StagingLedger, SystemdAttemptRegistry, SystemdAttemptRegistryError,
+    SystemdTransientUnitTransport, SystemdVerifiedStart, TransientServiceUnitName, UnitState,
+    VerifiedRootMount, VerifiedStagedInput,
 };
 use crate::{AdmittedRuntimeKey, KeyFileRuntimeSigner, ResponseFault, RuntimeAttestationSigner};
 
@@ -205,6 +205,8 @@ pub enum AttemptProgress<S> {
     Failed {
         /// Why the execution failed.
         error: ExecuteError,
+        /// Whether normal unit teardown is safe after the failure.
+        cleanup: ExecuteFailureCleanup,
         /// What is known of the unit.
         unit: UnitState,
         /// The verified start, once the unit's start completed.
@@ -557,6 +559,7 @@ trait AttemptSteps<I: AdmittedInput>: Sync {
         cgroup: Option<Self::Cgroup>,
         root: Option<I::Root>,
         deadlines: AttemptCleanupDeadlines,
+        preserve_if_cancelled: Option<CancelSignal>,
     ) -> impl Future<Output = Result<CompletedAttemptCleanup, AttemptCleanupError>> + Send + 'a;
 }
 
@@ -674,6 +677,7 @@ where
                     cgroup: None,
                     evidence: None,
                     started: None,
+                    cleanup: ExecuteFailureCleanup::Finish,
                 }),
             }
         }
@@ -686,13 +690,27 @@ where
         cgroup: Option<crate::BoundAttemptCgroup>,
         root: Option<I::Root>,
         deadlines: AttemptCleanupDeadlines,
+        preserve_if_cancelled: Option<CancelSignal>,
     ) -> impl Future<Output = Result<CompletedAttemptCleanup, AttemptCleanupError>> + Send + 'a
     {
         let unit = directory.intent().unit_name().clone();
         let settle_by = settle_deadline(Instant::now(), deadlines.shutdown().grace());
         async move {
             conclude_attempt(self.transport, progress, &unit, cgroup.as_ref(), settle_by).await;
-            finish_with(self.transport, directory, cgroup, root, deadlines).await
+            if preserve_if_cancelled
+                .as_ref()
+                .is_some_and(CancelSignal::is_requested)
+            {
+                directory.quarantine();
+                return Err(AttemptCleanupError::ReconciliationRequired);
+            }
+            match preserve_if_cancelled {
+                Some(cancel) => {
+                    finish_with_cancel(self.transport, directory, cgroup, root, deadlines, cancel)
+                        .await
+                }
+                None => finish_with(self.transport, directory, cgroup, root, deadlines).await,
+            }
         }
     }
 }
@@ -1702,6 +1720,7 @@ async fn activate_and_execute<I: AdmittedInput, S: AttemptSteps<I>>(
             return (
                 AttemptProgress::Failed {
                     error,
+                    cleanup: ExecuteFailureCleanup::Finish,
                     unit,
                     started: None,
                     evidence,
@@ -1735,6 +1754,7 @@ async fn activate_and_execute<I: AdmittedInput, S: AttemptSteps<I>>(
         Err(failure) => (
             AttemptProgress::Failed {
                 error: failure.error,
+                cleanup: failure.cleanup,
                 unit: failure.unit,
                 started: failure.started,
                 evidence: failure.evidence,
@@ -1763,22 +1783,51 @@ async fn run_prepared<I: AdmittedInput, S: AttemptSteps<I>>(
     let (mut progress, cgroup, root, removal) = if cancel.is_requested() {
         (AttemptProgress::CancelledBeforeActivation, None, None, None)
     } else {
-        activate_and_execute(steps, launch, input, &directory, cancel, budget).await
+        activate_and_execute(steps, launch, input, &directory, cancel.clone(), budget).await
     };
     let deadlines = progress
         .reached()
         .and_then(|(_, evidence)| evidence.terminal_deadlines())
         .unwrap_or_else(|| budget.deadlines(Instant::now()));
-    let cleanup = steps
-        .finish(&mut progress, directory, cgroup, root, deadlines)
-        .await
-        // A cleanup that failed on its own is the one error reported, and the
-        // reason of a network removal failure beside it is not kept. Both
-        // leave `cleanup.result` 1 and quarantine, so the record is the same;
-        // the port quarantines the network's slot with its own reason.
-        .and_then(|completed| removal.map_or(Ok(completed), |failure| Err(failure.into())))
-        .map_err(AttemptLifecycleError::from);
+    let preserve_for_reconciliation = matches!(
+        &progress,
+        AttemptProgress::Failed {
+            cleanup: ExecuteFailureCleanup::PreserveForReconciliation,
+            ..
+        }
+    ) || (cancel.is_requested()
+        && preserve_on_cancellation(&progress));
+    let cleanup = if preserve_for_reconciliation {
+        directory.quarantine();
+        Err(AttemptLifecycleError::Cleanup(
+            AttemptCleanupError::ReconciliationRequired,
+        ))
+    } else {
+        let preserve_if_cancelled = preserve_on_cancellation(&progress).then(|| cancel.clone());
+        steps
+            .finish(
+                &mut progress,
+                directory,
+                cgroup,
+                root,
+                deadlines,
+                preserve_if_cancelled,
+            )
+            .await
+            .and_then(|completed| removal.map_or(Ok(completed), |failure| Err(failure.into())))
+            .map_err(AttemptLifecycleError::from)
+    };
     (progress, cleanup)
+}
+
+const fn preserve_on_cancellation<S>(progress: &AttemptProgress<S>) -> bool {
+    matches!(
+        progress,
+        AttemptProgress::Failed {
+            cleanup: ExecuteFailureCleanup::PreserveForReconciliationIfCancelled,
+            ..
+        }
+    )
 }
 
 mod claim;

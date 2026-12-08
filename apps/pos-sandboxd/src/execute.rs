@@ -1,52 +1,3 @@
-//! The bounded provider execute path (ADR-069 sections 4, 6 and 7, #441).
-//!
-//! `execute_terminal_hold` composes one reserved, admitted attempt from its rechecked
-//! root to its end:
-//!
-//! 1. the admitted execution mode must be the planned one; Replay resolves
-//!    every captured exchange first, and Local creates the FD 3 socket pair
-//!    and establishes its namespace;
-//! 2. the verified root is rechecked and becomes the only `RootDirectory`;
-//! 3. the attempt's one output reservation of ELM1\[8\] bytes is made and the
-//!    adapter's standard channels are created (ADR-069 R10 §4.7 and §4.1);
-//!    then the typed transient unit is started and its requested state
-//!    verified, including the exact `/work` mount, the descriptor layout and
-//!    the standard streams;
-//! 4. the unit's cgroup is bound, its activation time and the cgroup's
-//!    pre-release evidence are read, the attempt is recorded as active, and a
-//!    Local admission is bound to it;
-//! 5. the launcher barrier releases the adapter, exactly once, before the
-//!    watchdog deadline `D`: the unit's `ActiveEnterTimestampMonotonic` plus
-//!    the watchdog (ADR-069 R9 §4.6.5), unless a pre-release time the clock
-//!    could not report (the admission's TME2 `input` or the baseline
-//!    snapshot's `observed-at`) makes the attempt a provider fault that sends
-//!    no `ReleaseV1` (R9 Amendment 1 change F); from then on the verified
-//!    input is fed to the adapter's stdin and its stdout captured (R10 §4.5
-//!    and §4.6), until the attempt's ending stops both;
-//! 6. a Local proxy serves FD 3 until the channel ends or the escalation
-//!    deadline `D + G` closes it, and the terminal-hold owner waits for the
-//!    stop-post helper to capture and retire the terminal cgroup snapshot
-//!    under the attempt's `CleanupBudget`, issuing main-process SIGKILL at
-//!    `D + G` if the main process is still running (systemd's `RuntimeMaxUSec`
-//!    stops it at `D`). A proxy protocol failure kills the main process at
-//!    once so the stop-post helper captures the evidence.
-//!
-//! Cancellation ([`AttemptCancel`]) is observed from step 5 on: before the
-//! release it kills the unit and fails with [`ExecuteError::Cancelled`]; after
-//! it, a stop of the unit is requested and the attempt ends
-//! [`AttemptEnding::Cancelled`], keeping its cgroup and network evidence for
-//! the terminal cleanup's bounded grace and escalation.
-//!
-//! Any failure after the unit was started terminates it. The result carries
-//! the evidence the later signed records need: the ordered NXT1 transcript
-//! digests for SPR1 and the proxy termination for the SAU1 terminal
-//! classification (#443 signs and classifies). Stopping the unit, unmounting
-//! the root, removing the attempt directory and deleting its intent follow in
-//! [`crate::finish_attempt`], through the cgroup this call returns.
-//!
-//! The unit host, the launcher barrier and the Local network are ports, so the
-//! composition is exercised without systemd, a launcher or a namespace.
-
 use std::error::Error;
 use std::future::Future;
 use std::io;
@@ -350,6 +301,51 @@ impl CancelSignal {
         self.0.borrow().is_some()
     }
 
+    pub(crate) fn if_not_requested<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        let requested = self.0.borrow();
+        requested.is_none().then(action)
+    }
+
+    pub(crate) async fn await_unless_requested<F: Future>(
+        &self,
+        future: F,
+    ) -> Result<F::Output, ()> {
+        tokio::pin!(future);
+        let polled = std::future::poll_fn(|context| {
+            let requested = self.0.borrow();
+            if requested.is_some() {
+                return std::task::Poll::Ready(None);
+            }
+            drop(requested);
+            future.as_mut().poll(context).map(Some)
+        });
+        tokio::select! {
+            biased;
+            () = self.clone().requested() => Err(()),
+            result = polled => result.ok_or(()),
+        }
+    }
+
+    pub(crate) async fn await_unless_cancelled_before_start<F: Future>(
+        &self,
+        future: F,
+    ) -> Option<F::Output> {
+        tokio::pin!(future);
+        let first_poll = std::future::poll_fn(|context| {
+            let requested = self.0.borrow();
+            if requested.is_some() {
+                std::task::Poll::Ready(None)
+            } else {
+                std::task::Poll::Ready(Some(future.as_mut().poll(context)))
+            }
+        })
+        .await?;
+        match first_poll {
+            std::task::Poll::Ready(output) => Some(output),
+            std::task::Poll::Pending => Some(future.await),
+        }
+    }
+
     /// Finish once cancellation is requested; never, if its handle was
     /// dropped without a request.
     pub(crate) async fn requested(mut self) {
@@ -629,6 +625,21 @@ pub struct ExecuteFailure<C, E = (), S = ()> {
     /// Why the attempt's Local network could not be removed, if it could
     /// not: the attempt's `cleanup.result` is then 1 (ADR-069 R14 N7).
     pub network_removal: Option<NetworkRemovalFailure>,
+    /// How the lifecycle must handle unit cleanup after this failure.
+    pub cleanup: ExecuteFailureCleanup,
+}
+
+/// Whether normal unit teardown is safe after an execution failure.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExecuteFailureCleanup {
+    /// Finish normal terminal cleanup.
+    #[default]
+    Finish,
+    /// Leave the unit and attached resources for restart reconciliation.
+    PreserveForReconciliation,
+    /// Preserve for reconciliation if cancellation is requested during
+    /// lifecycle cleanup.
+    PreserveForReconciliationIfCancelled,
 }
 
 /// How a released attempt ended.
@@ -832,6 +843,7 @@ where
             cgroup: None,
             evidence: None,
             started: None,
+            cleanup: ExecuteFailureCleanup::Finish,
         })?;
     let Prepared {
         attempt,
@@ -1040,6 +1052,7 @@ where
             cgroup: None,
             evidence: None,
             started: None,
+            cleanup: ExecuteFailureCleanup::Finish,
         });
     }
     let unit = attempt.unit_name();
@@ -1354,6 +1367,7 @@ where
         cgroup,
         evidence: None,
         started: None,
+        cleanup: ExecuteFailureCleanup::Finish,
     }
 }
 

@@ -5,13 +5,13 @@ use pos_reference::sandbox_provider_protocol::{
 use super::super::{recheck_and_open, AttemptCancel, Bounds};
 use super::*;
 use crate::terminal_capture::custody_tests::{
-    terminal_fixture, terminal_fixture_with_delayed_helper_exec,
+    require_held, terminal_fixture, terminal_fixture_with_delayed_helper_exec,
     terminal_fixture_without_payload_pidfd, TerminalFixture, EXIT_CODE, INVOCATION, SIGNALLED,
 };
 use crate::test_fixtures::{capture_store, checked_root, TestResult, ATTEMPT, REQUEST};
 use crate::{
-    ActiveAttempt, AdmittedAttempt, AttemptCgroupError, AttemptLimitEventSource, ReleaseResources,
-    SystemdUnitResultError, TerminalServiceError,
+    ActiveAttempt, AdmittedAttempt, AttemptCgroupError, AttemptLimitEventSource,
+    ExecuteFailureCleanup, ReleaseResources, SystemdUnitResultError, TerminalServiceError,
 };
 use std::io::{Read as _, Write as _};
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
@@ -22,7 +22,6 @@ use std::sync::{
 
 const LIMIT: Duration = Duration::from_secs(10);
 const GRACE: Duration = Duration::from_secs(3);
-const READ_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 enum Finish {
@@ -30,6 +29,7 @@ enum Finish {
     Cancelled,
     Escalated,
     MissingHelper,
+    HelperEndedBeforeObservation,
     HelperStartsDuringKill,
     CancelledAfterCapture,
     HoldSettledResult,
@@ -37,6 +37,7 @@ enum Finish {
     TimeoutFirstVisibleAfterCapture,
     TimeoutWithWitness,
     TimeoutWithoutWitness,
+    RuntimeTimeoutHelperReadCrossesEnforcement,
     PayloadPidfdUnavailable,
     LocalProtocolFailure,
     LocalProtocolFailureKillFails,
@@ -46,6 +47,12 @@ enum Finish {
     WatchdogKillFails,
     WatchdogKillStalls,
     CancelledAfterFailedWatchdogKill,
+    CancelledLocalAfterFailedWatchdogKill,
+    CancelledLocalWatchdogKillDeadline,
+    CancelledLocalDuringWatchdogFallbackControlPid,
+    CancelledLocalDuringWatchdogFallbackStop,
+    LocalWatchdogKillFails,
+    CancelledDuringFinalWatchdogAbort,
     LocalServeFailure,
     AdapterReadStalls,
     NetworkJoinStalls,
@@ -109,6 +116,9 @@ enum ProcessObservation {
     FailedKillFallback,
     CancelAfterFailedKillFallback,
     CancelAfterMainKillAttempt,
+    CancelAfterMainKillAttemptOnly,
+    CancelDuringFinalWatchdogAbort,
+    CancelDuringFallbackStop,
     Untouched,
     Escalate {
         wait_for_stop: bool,
@@ -120,10 +130,15 @@ impl ProcessObservation {
     const fn expects_stop_call(self) -> bool {
         match self {
             Self::RetirePayload { await_stop } => await_stop,
-            Self::ProtocolFailureKill | Self::MainProcessKill | Self::Untouched => false,
+            Self::ProtocolFailureKill
+            | Self::MainProcessKill
+            | Self::Untouched
+            | Self::CancelAfterMainKillAttemptOnly => false,
             Self::FailedKillFallback
             | Self::CancelAfterFailedKillFallback
-            | Self::CancelAfterMainKillAttempt => true,
+            | Self::CancelDuringFallbackStop
+            | Self::CancelAfterMainKillAttempt
+            | Self::CancelDuringFinalWatchdogAbort => true,
             Self::Escalate { wait_for_stop, .. } => wait_for_stop,
         }
     }
@@ -133,7 +148,15 @@ impl ProcessObservation {
 enum CaptureObservation {
     None,
     CancelAfterControlPid,
+    ReleaseControlPidAfterEnforcement,
     HoldSettledResult,
+}
+
+#[derive(Clone, Copy)]
+enum HelperSetup {
+    Normal,
+    Hidden,
+    EndedBeforeObservation,
 }
 
 #[derive(Clone, Copy)]
@@ -151,7 +174,7 @@ struct FinishScenario {
     cancel_before_capture: bool,
     keep_adapter_stdio: bool,
     main_kill: MainKill,
-    hide_stop_post_helper: bool,
+    helper: HelperSetup,
     processes: ProcessObservation,
     capture: CaptureObservation,
     network: NetworkObservation,
@@ -165,7 +188,7 @@ impl FinishScenario {
         cancel_before_capture: false,
         keep_adapter_stdio: false,
         main_kill: MainKill::Acknowledged,
-        hide_stop_post_helper: false,
+        helper: HelperSetup::Normal,
         processes: ProcessObservation::RetirePayload { await_stop: false },
         capture: CaptureObservation::None,
         network: NetworkObservation::None,
@@ -191,6 +214,38 @@ impl FinishScenario {
             Finish::CancelledAfterFailedWatchdogKill => Self {
                 main_kill: MainKill::Fails,
                 processes: ProcessObservation::CancelAfterFailedKillFallback,
+                ..Self::STANDARD
+            },
+            Finish::CancelledLocalAfterFailedWatchdogKill
+            | Finish::CancelledLocalWatchdogKillDeadline => Self {
+                main_kill: MainKill::Stalls,
+                processes: ProcessObservation::CancelAfterMainKillAttemptOnly,
+                network: NetworkObservation::LocalIdle,
+                ..Self::STANDARD
+            },
+            Finish::CancelledLocalDuringWatchdogFallbackControlPid => Self {
+                main_kill: MainKill::Fails,
+                processes: ProcessObservation::Untouched,
+                network: NetworkObservation::LocalIdle,
+                capture: CaptureObservation::CancelAfterControlPid,
+                ..Self::STANDARD
+            },
+            Finish::CancelledLocalDuringWatchdogFallbackStop => Self {
+                main_kill: MainKill::Fails,
+                processes: ProcessObservation::CancelDuringFallbackStop,
+                network: NetworkObservation::LocalIdle,
+                ..Self::STANDARD
+            },
+            Finish::LocalWatchdogKillFails => Self {
+                main_kill: MainKill::Fails,
+                processes: ProcessObservation::Untouched,
+                network: NetworkObservation::LocalIdle,
+                ..Self::STANDARD
+            },
+            Finish::CancelledDuringFinalWatchdogAbort => Self {
+                main_kill: MainKill::Fails,
+                processes: ProcessObservation::CancelDuringFinalWatchdogAbort,
+                network: NetworkObservation::LocalIdle,
                 ..Self::STANDARD
             },
             Finish::LocalServeFailure => Self {
@@ -229,36 +284,13 @@ impl FinishScenario {
     const fn for_finish(finish: Finish) -> Self {
         match finish {
             Finish::PayloadExit => Self::STANDARD,
-            Finish::Cancelled => Self {
-                cancel_before_capture: true,
-                processes: ProcessObservation::RetirePayload { await_stop: true },
-                ..Self::STANDARD
-            },
-            Finish::Escalated => Self {
-                cancel_before_capture: true,
-                processes: ProcessObservation::Escalate {
-                    wait_for_stop: true,
-                    start_helper_during_kill: false,
-                },
-                ..Self::STANDARD
-            },
-            Finish::MissingHelper => Self {
-                cancel_before_capture: true,
-                hide_stop_post_helper: true,
-                processes: ProcessObservation::Escalate {
-                    wait_for_stop: true,
-                    start_helper_during_kill: false,
-                },
-                ..Self::STANDARD
-            },
-            Finish::HelperStartsDuringKill => Self {
-                fixture: FixtureMode::DelayedHelperExec,
-                cancel_before_capture: true,
-                hide_stop_post_helper: true,
-                processes: ProcessObservation::Escalate {
-                    wait_for_stop: true,
-                    start_helper_during_kill: true,
-                },
+            Finish::Cancelled
+            | Finish::Escalated
+            | Finish::MissingHelper
+            | Finish::HelperStartsDuringKill => Self::for_pre_capture_cancel(finish),
+            Finish::HelperEndedBeforeObservation => Self {
+                helper: HelperSetup::EndedBeforeObservation,
+                processes: ProcessObservation::Untouched,
                 ..Self::STANDARD
             },
             Finish::CancelledAfterCapture => Self {
@@ -288,6 +320,13 @@ impl FinishScenario {
             },
             Finish::TimeoutWithoutWitness => Self {
                 service: ServiceMode::RuntimeTimeoutWithoutWitness,
+                ..Self::STANDARD
+            },
+            Finish::RuntimeTimeoutHelperReadCrossesEnforcement => Self {
+                fixture: FixtureMode::DelayedHelperExec,
+                service: ServiceMode::RuntimeTimeoutWithWitness,
+                processes: ProcessObservation::MainProcessKill,
+                capture: CaptureObservation::ReleaseControlPidAfterEnforcement,
                 ..Self::STANDARD
             },
             Finish::PayloadPidfdUnavailable => Self {
@@ -322,6 +361,44 @@ impl FinishScenario {
                 ..Self::STANDARD
             },
             late => Self::for_late_finish(late),
+        }
+    }
+
+    const fn for_pre_capture_cancel(finish: Finish) -> Self {
+        match finish {
+            Finish::Cancelled => Self {
+                cancel_before_capture: true,
+                processes: ProcessObservation::RetirePayload { await_stop: true },
+                ..Self::STANDARD
+            },
+            Finish::Escalated => Self {
+                cancel_before_capture: true,
+                processes: ProcessObservation::Escalate {
+                    wait_for_stop: true,
+                    start_helper_during_kill: false,
+                },
+                ..Self::STANDARD
+            },
+            Finish::MissingHelper => Self {
+                cancel_before_capture: true,
+                helper: HelperSetup::Hidden,
+                processes: ProcessObservation::Escalate {
+                    wait_for_stop: true,
+                    start_helper_during_kill: false,
+                },
+                ..Self::STANDARD
+            },
+            Finish::HelperStartsDuringKill => Self {
+                fixture: FixtureMode::DelayedHelperExec,
+                cancel_before_capture: true,
+                helper: HelperSetup::Hidden,
+                processes: ProcessObservation::Escalate {
+                    wait_for_stop: true,
+                    start_helper_during_kill: true,
+                },
+                ..Self::STANDARD
+            },
+            _ => Self::STANDARD,
         }
     }
 }
@@ -408,19 +485,13 @@ struct SupervisorRun {
     stop_seen: Option<Instant>,
     running: Option<RunningTimeoutWitness>,
     main_kill_calls: usize,
+    enforcement: Instant,
+    capture_release_at: Option<Instant>,
 }
 
 async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestResult<SupervisorRun> {
     let scenario = FinishScenario::for_finish(finish);
-    let mut fixture = fixture_for(scenario, settled_invocation).await?;
-    match scenario.main_kill {
-        MainKill::Acknowledged => {}
-        MainKill::Fails => fixture.processes.fail_main_kill(),
-        MainKill::Stalls => fixture.processes.stall_main_kill(),
-    }
-    if !matches!(scenario.network, NetworkObservation::None) {
-        fixture.attempt = local_attempt(&fixture.attempt)?;
-    }
+    let fixture = fixture_for(scenario, settled_invocation).await?;
     let TerminalFixture {
         manager,
         started,
@@ -459,6 +530,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         processes.hold_settled_result();
     }
     let control_pid_reads = processes.control_pid_reads();
+    let control_pid_gate = processes.control_pid_gate();
     let result_gate = processes.settled_result_gate();
     let attempt_limit = attempt_limit(finish);
     let deadline = Instant::now() + attempt_limit;
@@ -479,16 +551,20 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     let seconds = Duration::from_secs;
     let cleanup = CleanupBudget::new(grace_of(finish), seconds(7), seconds(8), seconds(9), LIMIT)?;
     let started_at = Instant::now();
-    let (execution, stop_seen, observation) = tokio::join!(
-        Box::pin(manager.settle_release(Ok(released), release, cleanup)),
-        observe_processes(scenario.processes, &mut processes, &cancel),
-        observe_capture(scenario.capture, &cancel, control_pid_reads, result_gate),
+    let execution = Box::pin(manager.supervise_terminal_hold(released, release, cleanup));
+    let (execution, observations) = tokio::join!(
+        execution,
+        observe_run(
+            scenario,
+            &mut processes,
+            &cancel,
+            control_pid_reads,
+            control_pid_gate,
+            result_gate,
+            deadline,
+        ),
     );
-    observation?;
-    if scenario.processes.expects_stop_call() {
-        assert_eq!(processes.stop_calls(), 1);
-    }
-    let stop_seen = stop_seen?;
+    let (stop_seen, capture_release_at) = observations?;
     let cgroup_killed = processes.cgroup_kill_requested()?;
     let cgroup_empty = processes.cgroup_empty()?;
     let stop_calls = processes.stop_calls();
@@ -506,7 +582,35 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         stop_seen,
         running,
         main_kill_calls,
+        enforcement: deadline,
+        capture_release_at,
     })
+}
+
+async fn observe_run(
+    scenario: FinishScenario,
+    processes: &mut crate::terminal_capture::custody_tests::FixtureProcesses,
+    cancel: &AttemptCancel,
+    control_pid_reads: Arc<AtomicUsize>,
+    control_pid_gate: Arc<crate::terminal_capture::custody_tests::ControlPidGate>,
+    result_gate: Arc<crate::terminal_capture::custody_tests::SettledResultGate>,
+    deadline: Instant,
+) -> std::io::Result<(Option<Instant>, Option<Instant>)> {
+    let (stop_seen, capture_release_at) = tokio::join!(
+        observe_processes(scenario.processes, processes, cancel),
+        observe_capture(
+            scenario.capture,
+            cancel,
+            control_pid_reads,
+            control_pid_gate,
+            result_gate,
+            deadline,
+        ),
+    );
+    if scenario.processes.expects_stop_call() {
+        assert_eq!(processes.stop_calls(), 1);
+    }
+    Ok((stop_seen?, capture_release_at?))
 }
 
 fn grace_of(finish: Finish) -> Duration {
@@ -518,7 +622,10 @@ fn grace_of(finish: Finish) -> Duration {
 }
 
 fn call_limit(finish: Finish) -> Duration {
-    if matches!(finish, Finish::WatchdogKillStalls) {
+    if matches!(
+        finish,
+        Finish::WatchdogKillStalls | Finish::CancelledLocalWatchdogKillDeadline
+    ) {
         Duration::from_secs(10)
     } else {
         Duration::from_secs(1)
@@ -534,8 +641,15 @@ fn attempt_limit(finish: Finish) -> Duration {
             | Finish::WatchdogKillFails
             | Finish::WatchdogKillStalls
             | Finish::CancelledAfterFailedWatchdogKill
+            | Finish::CancelledLocalAfterFailedWatchdogKill
+            | Finish::CancelledLocalWatchdogKillDeadline
+            | Finish::CancelledLocalDuringWatchdogFallbackStop
+            | Finish::LocalWatchdogKillFails
+            | Finish::CancelledDuringFinalWatchdogAbort
     ) {
         Duration::from_millis(100)
+    } else if matches!(finish, Finish::RuntimeTimeoutHelperReadCrossesEnforcement) {
+        Duration::from_secs(1)
     } else {
         LIMIT
     }
@@ -561,13 +675,38 @@ async fn fixture_for(
             terminal_fixture_without_payload_pidfd(settled_invocation).await?
         }
     };
+    match scenario.main_kill {
+        MainKill::Acknowledged => {}
+        MainKill::Fails => fixture.processes.fail_main_kill(),
+        MainKill::Stalls => fixture.processes.stall_main_kill(),
+    }
+    if !matches!(scenario.network, NetworkObservation::None) {
+        fixture.attempt = local_attempt(&fixture.attempt)?;
+    }
     match scenario.settle {
         SettleFault::None => {}
         SettleFault::UnpinFails => fixture.processes.fail_unpin(),
         SettleFault::CgroupStaysPopulated => fixture.processes.keep_cgroup_populated(),
     }
-    if scenario.hide_stop_post_helper {
-        fixture.processes.hide_stop_post_helper();
+    match scenario.helper {
+        HelperSetup::Normal => {}
+        HelperSetup::Hidden => fixture.processes.hide_stop_post_helper(),
+        HelperSetup::EndedBeforeObservation => {
+            fixture.processes.finish_before_helper_observation()?;
+        }
+    }
+    if matches!(
+        scenario.capture,
+        CaptureObservation::CancelAfterControlPid
+            | CaptureObservation::ReleaseControlPidAfterEnforcement
+    ) {
+        fixture.processes.control_pid_gate().hold();
+    }
+    if matches!(
+        scenario.processes,
+        ProcessObservation::CancelDuringFallbackStop
+    ) {
+        fixture.processes.stall_stop();
     }
     if matches!(scenario.service, ServiceMode::TimeoutAfterCapture) {
         fixture.processes.timeout_after_settle();
@@ -592,10 +731,25 @@ async fn observe_processes(
             cancel.cancel(CancelSource::CancelRequest);
             Ok(None)
         }
+        ProcessObservation::CancelDuringFallbackStop => {
+            processes.wait_for_stop_call(LIMIT).await?;
+            cancel.cancel(CancelSource::CancelRequest);
+            Ok(None)
+        }
         ProcessObservation::CancelAfterMainKillAttempt => {
             processes.wait_for_main_kill_attempt(LIMIT).await?;
             cancel.cancel(CancelSource::CancelRequest);
             processes.finish_after_retirement(true, LIMIT).await?;
+            Ok(None)
+        }
+        ProcessObservation::CancelAfterMainKillAttemptOnly => {
+            processes.wait_for_main_kill_attempt(LIMIT).await?;
+            cancel.cancel(CancelSource::CancelRequest);
+            Ok(None)
+        }
+        ProcessObservation::CancelDuringFinalWatchdogAbort => {
+            processes.wait_for_abort_kill(LIMIT).await?;
+            cancel.cancel(CancelSource::CancelRequest);
             Ok(None)
         }
         ProcessObservation::RetirePayload { await_stop } => processes
@@ -626,10 +780,12 @@ async fn observe_capture(
     observation: CaptureObservation,
     cancel: &AttemptCancel,
     control_pid_reads: Arc<AtomicUsize>,
+    control_pid_gate: Arc<crate::terminal_capture::custody_tests::ControlPidGate>,
     result_gate: Arc<crate::terminal_capture::custody_tests::SettledResultGate>,
-) -> std::io::Result<()> {
+    enforcement: Instant,
+) -> std::io::Result<Option<Instant>> {
     match observation {
-        CaptureObservation::None => Ok(()),
+        CaptureObservation::None => Ok(None),
         CaptureObservation::CancelAfterControlPid => {
             tokio::time::timeout(LIMIT, async {
                 while control_pid_reads.load(Ordering::Acquire) == 0 {
@@ -639,9 +795,19 @@ async fn observe_capture(
             .await
             .map_err(std::io::Error::other)?;
             cancel.cancel(CancelSource::CancelRequest);
-            Ok(())
+            Ok(None)
         }
-        CaptureObservation::HoldSettledResult => result_gate.wait_until_entered(LIMIT).await,
+        CaptureObservation::ReleaseControlPidAfterEnforcement => {
+            control_pid_gate.wait_until_entered(LIMIT).await?;
+            tokio::time::sleep_until((enforcement + Duration::from_millis(25)).into()).await;
+            let released_at = Instant::now();
+            control_pid_gate.release();
+            Ok(Some(released_at))
+        }
+        CaptureObservation::HoldSettledResult => {
+            result_gate.wait_until_entered(LIMIT).await?;
+            Ok(None)
+        }
     }
 }
 
@@ -1094,76 +1260,31 @@ async fn a_settled_timeout_binds_the_original_running_witness_and_stop_post_capt
 #[tokio::test]
 async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_enforcement(
 ) -> TestResult {
-    let TerminalFixture {
-        manager,
-        started,
-        mut cgroup,
-        attempt,
-        release,
-        mut processes,
-    } = terminal_fixture_with_delayed_helper_exec(INVOCATION, true, true).await?;
-    let control_pid_gate = processes.control_pid_gate();
-    control_pid_gate.hold();
-    let running = manager
-        .read_running_timeout_witness(&started, INVOCATION)
-        .await?
-        .ok_or("the manager did not supply a running witness")?;
-    let release_witness = running;
-    let enforcement = Instant::now() + Duration::from_secs(1);
-    let cancel = AttemptCancel::new();
-    let (_proxy_failure, proxy_failed) = tokio::sync::watch::channel(false);
-    let (_kill_failure, kill_failed) = tokio::sync::watch::channel(false);
-    let owner = TerminalOwner {
-        manager: &manager,
-        started: &started,
-        cgroup: &mut cgroup,
-        attempt: &attempt,
-        release: &release,
-        cancel: cancel.signal(),
-        proxy_failed,
-        kill_failed,
-        cleanup_budget: CleanupBudget::new(
-            Duration::from_secs(4),
-            Duration::from_millis(4_250),
-            Duration::from_millis(4_500),
-            Duration::from_millis(4_750),
-            Duration::from_secs(5),
-        )?,
-        enforcement,
-        call: Duration::from_secs(1),
-        running: Some(release_witness),
-    };
-    let start_stop_post = async { processes.finish_after_main_kill(READ_LIMIT).await };
-    let release_control_pid = async {
-        control_pid_gate.wait_until_entered(READ_LIMIT).await?;
-        let entered_at = Instant::now();
-        tokio::time::sleep_until((enforcement + Duration::from_millis(25)).into()).await;
-        control_pid_gate.release();
-        Ok::<_, std::io::Error>(entered_at)
-    };
-    let (decision, start_result, release_result) =
-        tokio::join!(owner.capture(), start_stop_post, release_control_pid);
-    start_result?;
-    let entered_at = release_result?;
-    assert!(entered_at < enforcement + Duration::from_millis(25));
-    let TerminalCaptureDecision {
-        deadlines,
-        capture,
-        running,
-        watchdog_kill,
-    } = decision;
-    let (capture, capture_cutoff) = capture?;
-    assert!(watchdog_kill);
-    let running = running.ok_or("the release-time running witness was lost")?;
-    assert_eq!(running.started_at, release_witness.started_at);
-    assert_eq!(running.checked_at, release_witness.checked_at);
-    assert!(capture_cutoff > enforcement);
-    assert!(capture_cutoff <= enforcement + Duration::from_secs(1));
-    let helper_cutoff = deadlines
-        .helper_cutoff()
-        .ok_or("the runtime timeout had no helper window")?;
-    assert!(capture_cutoff <= helper_cutoff);
-    assert_eq!(capture.stop_post.result, SystemdServiceResult::Timeout);
+    let run = Box::pin(run_supervisor(
+        Finish::RuntimeTimeoutHelperReadCrossesEnforcement,
+        INVOCATION,
+    ))
+    .await?;
+    assert!(
+        run.capture_release_at
+            .ok_or("the held helper read was not released")?
+            > run.enforcement
+    );
+    let running = run
+        .running
+        .ok_or("the release-time running witness was lost")?;
+    let execution = run.execution?;
+    let terminal = execution
+        .evidence
+        .terminal()
+        .ok_or("the runtime timeout lacked terminal evidence")?;
+    let proof = terminal
+        .timeout_proof()
+        .ok_or("the runtime timeout proof was lost across enforcement")?;
+    assert_eq!(proof.running_started_at, running.started_at);
+    assert_eq!(proof.running_checked_at, running.checked_at);
+    let service = terminal.service().as_ref().map_err(ToString::to_string)?;
+    assert_eq!(service.result(), SystemdServiceResult::Timeout);
     Ok(())
 }
 
@@ -1233,6 +1354,141 @@ async fn cancellation_after_an_unacknowledged_watchdog_kill_aborts_capture() -> 
         .is_some_and(|evidence| evidence.terminal().is_none()));
     let ExecuteError::TerminalCapture(error) = failure.error else {
         return Err("the owner did not report the unacknowledged watchdog kill".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::MainKillUnacknowledged)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_cancellation_during_an_unacknowledged_watchdog_kill_has_no_follow_up_kill_or_stop(
+) -> TestResult {
+    for finish in [
+        Finish::CancelledLocalAfterFailedWatchdogKill,
+        Finish::CancelledLocalWatchdogKillDeadline,
+        Finish::CancelledLocalDuringWatchdogFallbackControlPid,
+    ] {
+        let run = Box::pin(run_supervisor(finish, INVOCATION)).await?;
+        assert_eq!(run.main_kill_calls, 1);
+        assert_eq!(run.stop_calls, 0);
+        assert!(!run.cgroup_killed);
+        assert!(!run.unpinned);
+        let Err(failure) = run.execution else {
+            return Err(
+                "a Local cancellation after an unacknowledged watchdog kill cannot capture".into(),
+            );
+        };
+        assert_eq!(failure.unit, UnitState::KillFailed);
+        assert_eq!(
+            failure.cleanup,
+            ExecuteFailureCleanup::PreserveForReconciliation
+        );
+        let ExecuteError::TerminalCapture(error) = failure.error else {
+            return Err("the owner did not preserve the uncertain unit for reconciliation".into());
+        };
+        assert!(matches!(
+            error.downcast_ref::<TerminalCaptureError>(),
+            Some(TerminalCaptureError::MainKillUnacknowledged)
+        ));
+        assert!(failure
+            .evidence
+            .ok_or("release evidence was lost")?
+            .terminal()
+            .is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_uncancelled_local_watchdog_kill_failure_runs_abort_and_defers_cleanup_decision(
+) -> TestResult {
+    let run = Box::pin(run_supervisor(Finish::LocalWatchdogKillFails, INVOCATION)).await?;
+    assert_eq!(run.main_kill_calls, 1);
+    assert_eq!(run.stop_calls, 1);
+    assert!(run.cgroup_killed);
+    assert!(!run.unpinned);
+    let Err(failure) = run.execution else {
+        return Err(
+            "an unacknowledged Local watchdog kill cannot capture terminal evidence".into(),
+        );
+    };
+    assert_eq!(
+        failure.cleanup,
+        ExecuteFailureCleanup::PreserveForReconciliationIfCancelled
+    );
+    assert_eq!(failure.unit, UnitState::KillFailed);
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not report the unacknowledged watchdog kill".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::MainKillUnacknowledged)
+    ));
+    assert!(failure
+        .evidence
+        .ok_or("release evidence was lost")?
+        .terminal()
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_during_the_final_local_watchdog_abort_skips_cgroup_kill() -> TestResult {
+    let run = Box::pin(run_supervisor(
+        Finish::CancelledDuringFinalWatchdogAbort,
+        INVOCATION,
+    ))
+    .await?;
+    assert_eq!(run.main_kill_calls, 1);
+    assert_eq!(run.stop_calls, 1);
+    assert!(!run.cgroup_killed);
+    assert!(!run.unpinned);
+    let Err(failure) = run.execution else {
+        return Err(
+            "a Local cancellation cannot capture after an unacknowledged watchdog kill".into(),
+        );
+    };
+    assert_eq!(
+        failure.cleanup,
+        ExecuteFailureCleanup::PreserveForReconciliation
+    );
+    assert_eq!(failure.unit, UnitState::KillFailed);
+    assert!(failure
+        .evidence
+        .ok_or("release evidence was lost")?
+        .terminal()
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_during_local_watchdog_fallback_stop_preserves_the_attempt() -> TestResult {
+    let run = Box::pin(run_supervisor(
+        Finish::CancelledLocalDuringWatchdogFallbackStop,
+        INVOCATION,
+    ))
+    .await?;
+    assert_eq!(run.main_kill_calls, 1);
+    assert_eq!(run.stop_calls, 1);
+    assert!(!run.cgroup_killed);
+    assert!(!run.unpinned);
+    let Err(failure) = run.execution else {
+        return Err("a cancelled fallback stop cannot produce terminal evidence".into());
+    };
+    assert_eq!(
+        failure.cleanup,
+        ExecuteFailureCleanup::PreserveForReconciliation
+    );
+    assert_eq!(failure.unit, UnitState::KillFailed);
+    assert!(failure
+        .evidence
+        .ok_or("release evidence was lost")?
+        .terminal()
+        .is_none());
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not preserve the cancelled fallback".into());
     };
     assert!(matches!(
         error.downcast_ref::<TerminalCaptureError>(),
@@ -1359,6 +1615,7 @@ fn owner_of<'a>(
         enforcement: Instant::now() + LIMIT,
         call: LIMIT,
         running: None,
+        network_is_local: false,
     })
 }
 
@@ -1512,32 +1769,6 @@ async fn a_cgroup_that_never_empties_fails_the_settlement_at_its_deadline() -> T
 }
 
 #[tokio::test]
-async fn a_helper_that_cannot_be_captured_is_not_retired_or_timed() -> TestResult {
-    let TerminalFixture {
-        manager,
-        started,
-        cgroup,
-        attempt,
-        release,
-        mut processes,
-    } = terminal_fixture(INVOCATION, false).await?;
-    processes.exit_payload()?;
-    let now = Instant::now();
-    let deadlines = TerminalDeadlines::bounded(now, budget()?, now + LIMIT);
-    let helper = manager
-        .terminal_helper(&started, &cgroup, &attempt, &release, now + LIMIT)
-        .await?
-        .ok_or("the helper was not observed")?;
-    std::fs::remove_file(processes.cgroup_file("pids.events.local"))?;
-    assert!(matches!(
-        capture_helper(helper, deadlines).await,
-        Err(TerminalCaptureError::Cgroup(_))
-    ));
-    assert!(processes.helper_is_running()?);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_settled_timeout_needs_the_stop_post_active_exit_as_well() -> TestResult {
     let TerminalFixture {
         manager,
@@ -1551,8 +1782,8 @@ async fn a_settled_timeout_needs_the_stop_post_active_exit_as_well() -> TestResu
     let cutoff = Instant::now() + LIMIT;
     let capture = manager
         .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-        .await?
-        .ok_or("the helper was not observed")?
+        .await?;
+    let capture = require_held(capture)?
         .capture(cutoff)
         .await?
         .retire(cutoff)
@@ -1576,91 +1807,24 @@ async fn a_settled_timeout_needs_the_stop_post_active_exit_as_well() -> TestResu
 }
 
 #[tokio::test]
-async fn a_helper_lookup_passes_through_everything_but_a_deadline() -> TestResult {
-    let mut fixture = terminal_fixture(INVOCATION, false).await?;
-    let cancel = AttemptCancel::new();
-    let mut owner = owner_of(&mut fixture, &cancel)?;
-    let mut wait = HelperWait::default();
-    let cutoff = Instant::now() + LIMIT;
-    assert!(matches!(
-        owner.on_helper(&mut wait, cutoff, Ok(None)).await,
-        Ok(None)
-    ));
-    assert!(matches!(
-        owner
-            .on_helper(&mut wait, cutoff, Err(TerminalCaptureError::Changed))
-            .await,
-        Err(TerminalCaptureError::Changed)
-    ));
-    assert!(matches!(
-        owner
-            .on_helper(&mut wait, cutoff, Err(TerminalCaptureError::Deadline))
-            .await,
-        Err(TerminalCaptureError::Deadline)
-    ));
+async fn an_ended_helper_uses_the_populated_zero_terminal_capture() -> TestResult {
+    let run = Box::pin(run_supervisor(
+        Finish::HelperEndedBeforeObservation,
+        INVOCATION,
+    ))
+    .await?;
+    let execution = run.execution?;
+    assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
+    let terminal = execution
+        .evidence
+        .terminal()
+        .ok_or("missing terminal evidence")?;
+    let snapshot = terminal.terminal().as_ref().map_err(ToString::to_string)?;
+    assert_eq!(
+        snapshot.raw(AttemptLimitEventSource::PidsEventsLocal),
+        b"max 1\n"
+    );
     Ok(())
-}
-
-#[tokio::test]
-async fn a_found_helper_is_handed_back_by_the_event_and_a_missing_one_is_not() -> TestResult {
-    let mut fixture = terminal_fixture(INVOCATION, false).await?;
-    fixture.processes.exit_payload()?;
-    let cancel = AttemptCancel::new();
-    let mut owner = owner_of(&mut fixture, &cancel)?;
-    let mut wait = HelperWait::default();
-    let cutoff = Instant::now() + LIMIT;
-    let HelperEvent::Helper(found) = owner.next_event(&mut wait, cutoff).await else {
-        return Err("expected a helper event".into());
-    };
-    let helper = (*found)?;
-    assert!(helper.is_some());
-    assert!(matches!(
-        owner.on_helper(&mut wait, cutoff, Ok(helper)).await,
-        Ok(Some(_))
-    ));
-    assert!(matches!(
-        owner.on_helper(&mut wait, cutoff, Ok(None)).await,
-        Ok(None)
-    ));
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_exhausted_capture_schedule_is_a_deadline_before_any_capture() -> TestResult {
-    let TerminalFixture {
-        manager,
-        started,
-        cgroup,
-        attempt,
-        release,
-        mut processes,
-    } = terminal_fixture(INVOCATION, false).await?;
-    processes.exit_payload()?;
-    let helper = manager
-        .terminal_helper(
-            &started,
-            &cgroup,
-            &attempt,
-            &release,
-            Instant::now() + LIMIT,
-        )
-        .await?
-        .ok_or("the helper was not observed")?;
-    assert!(matches!(
-        capture_helper(helper, exhausted()?).await,
-        Err(TerminalCaptureError::Deadline)
-    ));
-    Ok(())
-}
-
-#[test]
-fn only_a_protocol_failure_kill_that_was_not_acknowledged_is_unacknowledged() {
-    assert!(!MainProcessKill::NotRequested.unacknowledged());
-    assert!(!MainProcessKill::ProtocolFailure { acknowledged: true }.unacknowledged());
-    assert!(MainProcessKill::ProtocolFailure {
-        acknowledged: false
-    }
-    .unacknowledged());
 }
 
 #[tokio::test]

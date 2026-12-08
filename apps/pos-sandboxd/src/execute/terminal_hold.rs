@@ -11,14 +11,14 @@ use super::{
 };
 use crate::network_removal::RemovalReport;
 use crate::terminal_capture::{
-    by, prove_empty, RetiredTerminalSnapshot, TerminalCaptureError, TerminalDeadlines,
-    VerifiedTerminalHelper,
+    by, capture_plain_terminal, prove_empty, RetiredTerminalSnapshot, TerminalCaptureBasis,
+    TerminalCaptureError, TerminalDeadlines, TerminalHelperState, VerifiedTerminalHelper,
 };
 use crate::{
     AdapterIo, AdmittedAttempt, BoundAttemptCgroup, CheckedRoot, CleanupBudget,
     ImageActivationError, LocalNetworkPort, ReleaseOutcome, ResourceEvidence,
     RunningTimeoutWitness, SystemdServiceResult, SystemdTransientUnitTransport,
-    SystemdVerifiedStart, TerminalResources,
+    SystemdVerifiedStart, TerminalResources, UnitCgroup as _,
 };
 use pos_reference::sandbox_provider_protocol::{
     LocalNetworkTermination, NetworkEndpointConnector, RuntimeTimeoutProof, ServiceFacts,
@@ -40,6 +40,7 @@ pub(super) struct TerminalOwner<'a> {
     pub(super) enforcement: Instant,
     pub(super) call: Duration,
     pub(super) running: Option<RunningTimeoutWitness>,
+    network_is_local: bool,
 }
 
 pub(super) struct TerminalCaptureDecision {
@@ -47,6 +48,9 @@ pub(super) struct TerminalCaptureDecision {
     pub(super) capture: Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError>,
     pub(super) running: Option<RunningTimeoutWitness>,
     pub(super) watchdog_kill: bool,
+    abort_action: TerminalAbortAction,
+    local_watchdog_kill_unacknowledged: bool,
+    cancel: CancelSignal,
 }
 
 struct TerminalRunWitness {
@@ -59,10 +63,38 @@ type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Default)]
 struct HelperWait {
     schedule: Option<TerminalDeadlines>,
-    watchdog_kill: bool,
+    watchdog_kill: WatchdogKillState,
     watchdog_enforced: bool,
     stop_requested: bool,
     pending_stop: Option<Pending<'static, ()>>,
+    abort_action: TerminalAbortAction,
+}
+
+#[derive(Clone, Copy, Default)]
+enum WatchdogKillState {
+    #[default]
+    NotAttempted,
+    Acknowledged,
+    UnacknowledgedLocal,
+    UnacknowledgedNonLocal,
+}
+
+impl WatchdogKillState {
+    const fn unacknowledged(local: bool) -> Self {
+        if local {
+            Self::UnacknowledgedLocal
+        } else {
+            Self::UnacknowledgedNonLocal
+        }
+    }
+
+    const fn was_acknowledged(self) -> bool {
+        matches!(self, Self::Acknowledged)
+    }
+
+    const fn was_unacknowledged_local(self) -> bool {
+        matches!(self, Self::UnacknowledgedLocal)
+    }
 }
 
 impl HelperWait {
@@ -85,7 +117,12 @@ enum HelperEvent {
     KillFailed,
     Cancel,
     StopFinished,
-    Helper(Box<Result<Option<VerifiedTerminalHelper>, TerminalCaptureError>>),
+    Helper(Box<Result<TerminalHelperState, TerminalCaptureError>>),
+}
+
+enum CaptureSource {
+    Helper(VerifiedTerminalHelper),
+    PopulatedZero,
 }
 
 struct WorkerSignals {
@@ -106,9 +143,17 @@ struct AbortedHold {
     unit: UnitState,
 }
 
-type SystemdExecution =
+#[derive(Clone, Copy, Default)]
+enum TerminalAbortAction {
+    #[default]
+    KillAll,
+    LeaveForReconciliation,
+}
+
+pub(super) type SystemdExecution =
     AttemptExecution<SystemdVerifiedStart, BoundAttemptCgroup, ResourceEvidence>;
-type SystemdFailure = ExecuteFailure<BoundAttemptCgroup, ResourceEvidence, SystemdVerifiedStart>;
+pub(super) type SystemdFailure =
+    ExecuteFailure<BoundAttemptCgroup, ResourceEvidence, SystemdVerifiedStart>;
 type TerminalHoldOutcome = Result<SettledTerminalHold, TerminalCaptureError>;
 type FinishedHold = Result<SettledTerminalHold, AbortedHold>;
 
@@ -231,6 +276,7 @@ impl SystemdTransientUnitTransport {
                 cgroup: None,
                 evidence: None,
                 started: None,
+                cleanup: super::ExecuteFailureCleanup::Finish,
             })?;
         let mut guard = SubmissionGuard::new();
         let report = RemovalReport::default();
@@ -288,6 +334,7 @@ impl SystemdTransientUnitTransport {
             bounds,
             channels,
         } = released;
+        let network_is_local = matches!(&bound, Bound::Local(..));
         let (mut workers, proxy_failed, kill_failed) = TerminalWorkers::start(
             bound,
             store,
@@ -313,9 +360,10 @@ impl SystemdTransientUnitTransport {
             enforcement: bounds.deadline,
             call: bounds.call,
             running: evidence.runtime_timeout(),
+            network_is_local,
         };
-        let decision = owner.capture().await;
-        let (deadlines, outcome) = self
+        let decision = Box::pin(owner.capture()).await;
+        let (deadlines, outcome, abort_action, local_watchdog_kill_unacknowledged) = self
             .finish_terminal_capture(&started, &cgroup, &mut workers, decision, bounds.call)
             .await;
         let mut resources = ResourceEvidence::new(Some(evidence), release);
@@ -348,6 +396,22 @@ impl SystemdTransientUnitTransport {
                     cgroup: Some(cgroup),
                     evidence: Some(resources),
                     started: Some(started),
+                    cleanup: if local_watchdog_kill_unacknowledged {
+                        if cancel.is_requested()
+                            || matches!(abort_action, TerminalAbortAction::LeaveForReconciliation)
+                        {
+                            super::ExecuteFailureCleanup::PreserveForReconciliation
+                        } else {
+                            super::ExecuteFailureCleanup::PreserveForReconciliationIfCancelled
+                        }
+                    } else {
+                        match abort_action {
+                            TerminalAbortAction::KillAll => super::ExecuteFailureCleanup::Finish,
+                            TerminalAbortAction::LeaveForReconciliation => {
+                                super::ExecuteFailureCleanup::PreserveForReconciliation
+                            }
+                        }
+                    },
                 })
             }
         }
@@ -360,12 +424,15 @@ impl SystemdTransientUnitTransport {
         workers: &mut TerminalWorkers,
         decision: TerminalCaptureDecision,
         call: Duration,
-    ) -> (TerminalDeadlines, FinishedHold) {
+    ) -> (TerminalDeadlines, FinishedHold, TerminalAbortAction, bool) {
         let TerminalCaptureDecision {
             deadlines,
             capture,
             running,
             watchdog_kill,
+            mut abort_action,
+            local_watchdog_kill_unacknowledged,
+            cancel,
         } = decision;
         let settled = match capture {
             Ok((capture, cutoff)) => {
@@ -385,13 +452,59 @@ impl SystemdTransientUnitTransport {
             Ok(settled) => Ok(settled),
             Err(error) => {
                 workers.ended.send_replace(Some(false));
-                let unit = self
-                    .abort_terminal_hold(started, cgroup, deadlines, call)
-                    .await;
+                if local_watchdog_kill_unacknowledged && cancel.is_requested() {
+                    abort_action = TerminalAbortAction::LeaveForReconciliation;
+                }
+                let unit = match abort_action {
+                    TerminalAbortAction::KillAll if local_watchdog_kill_unacknowledged => self
+                        .abort_terminal_hold_after_local_watchdog_failure(
+                            started, cgroup, deadlines, call, &cancel,
+                        )
+                        .await
+                        .unwrap_or_else(|| {
+                            abort_action = TerminalAbortAction::LeaveForReconciliation;
+                            UnitState::KillFailed
+                        }),
+                    TerminalAbortAction::KillAll => {
+                        self.abort_terminal_hold(started, cgroup, deadlines, call)
+                            .await
+                    }
+                    TerminalAbortAction::LeaveForReconciliation => UnitState::KillFailed,
+                };
                 Err(AbortedHold { error, unit })
             }
         };
-        (deadlines, finished)
+        (
+            deadlines,
+            finished,
+            abort_action,
+            local_watchdog_kill_unacknowledged,
+        )
+    }
+
+    async fn abort_terminal_hold_after_local_watchdog_failure(
+        &self,
+        started: &SystemdVerifiedStart,
+        cgroup: &BoundAttemptCgroup,
+        deadlines: TerminalDeadlines,
+        call: Duration,
+        cancel: &CancelSignal,
+    ) -> Option<UnitState> {
+        let now = Instant::now();
+        let kill_by = deadlines.abort_cutoff(now, now + call);
+        let killed = cancel
+            .await_unless_requested(by(kill_by, self.kill(started.unit_name().clone())))
+            .await
+            .ok()?;
+        let _kill_result = cancel.if_not_requested(|| cgroup.kill_all())?;
+        if cancel.is_requested() {
+            return None;
+        }
+        Some(if matches!(killed, Ok(Ok(()))) {
+            UnitState::Killed
+        } else {
+            UnitState::KillFailed
+        })
     }
 
     async fn abort_terminal_hold(
@@ -427,7 +540,9 @@ impl SystemdTransientUnitTransport {
             watchdog_kill,
         } = captured;
         let settle_by = deadlines.handoff_cutoff(capture.retired_at, cutoff);
-        prove_empty(cgroup, settle_by).await?;
+        if matches!(capture.basis, TerminalCaptureBasis::StopPost(_)) {
+            prove_empty(cgroup, settle_by).await?;
+        }
         let network = joined_acknowledged_network(settle_by, &mut workers.network).await?;
         workers.ended.send_replace(Some(true));
         let witness = TerminalRunWitness {
@@ -460,10 +575,20 @@ impl SystemdTransientUnitTransport {
         let service = self.settled_result(unit, settle_by.into());
         let (adapter, service) = by(settle_by, async { tokio::join!(adapter, service) }).await?;
         let service = service?;
-        if (service.result(), service.main_exit())
-            != (capture.stop_post.result, capture.stop_post.main_exit)
-        {
-            return Err(TerminalCaptureError::Changed);
+        match capture.basis {
+            TerminalCaptureBasis::StopPost(observation)
+                if (service.result(), service.main_exit())
+                    != (observation.result, observation.main_exit) =>
+            {
+                return Err(TerminalCaptureError::Changed);
+            }
+            TerminalCaptureBasis::PopulatedZero
+                if !matches!(service.active_state(), "inactive" | "failed")
+                    || service.stop_post().is_some() =>
+            {
+                return Err(TerminalCaptureError::Changed);
+            }
+            _ => {}
         }
         let proof = timeout_proof(&capture, &service, witness.running_timeout)?;
         by(settle_by, self.unpin(started.unit_name()))
@@ -497,8 +622,10 @@ fn timeout_proof(
         return Ok(None);
     }
     let running = running.ok_or(TerminalCaptureError::TimeoutProof)?;
-    let active_exit = capture
-        .stop_post
+    let TerminalCaptureBasis::StopPost(stop_post) = capture.basis else {
+        return Err(TerminalCaptureError::TimeoutProof);
+    };
+    let active_exit = stop_post
         .active_exit
         .ok_or(TerminalCaptureError::TimeoutProof)?;
     Ok(Some(RuntimeTimeoutProof {
@@ -506,7 +633,7 @@ fn timeout_proof(
         running_started_at: running.started_at,
         running_checked_at: running.checked_at,
         stop_post_checked_at: capture.checked_at,
-        control_pid: capture.stop_post.control_pid,
+        control_pid: stop_post.control_pid,
         stop_post_service: ServiceFacts::from(settled),
         active_exit,
     }))
@@ -523,6 +650,7 @@ fn qualified_start_failure(
         evidence: Some(ResourceEvidence::new(failure.evidence, release)),
         started: failure.started,
         network_removal: failure.network_removal,
+        cleanup: failure.cleanup,
     }
 }
 
@@ -537,7 +665,7 @@ async fn terminal_network<C: NetworkEndpointConnector + Send + 'static>(
     signals.proxy.send_replace(result.is_err());
     let evidence = result?;
     let main_process_kill = if protocol_failure {
-        kill_for_protocol_failure(&control, end, &signals).await
+        request_protocol_failure_kill(&control, end, &signals).await
     } else {
         MainProcessKill::NotRequested
     };
@@ -566,16 +694,22 @@ async fn serve_bound<C: NetworkEndpointConnector + Send + 'static>(
     }
 }
 
-async fn kill_for_protocol_failure(
+async fn request_protocol_failure_kill(
     control: &TerminalNetworkControl,
     end: Instant,
     signals: &WorkerSignals,
 ) -> MainProcessKill {
-    if control.cancel.is_requested() {
-        return MainProcessKill::NotRequested;
-    }
     let kill_by = end.min(Instant::now() + control.call);
-    let result = by(kill_by, control.manager.kill_main(control.unit.clone())).await;
+    let Some(result) = control
+        .cancel
+        .await_unless_cancelled_before_start(by(
+            kill_by,
+            control.manager.kill_main(control.unit.clone()),
+        ))
+        .await
+    else {
+        return MainProcessKill::NotRequested;
+    };
     let acknowledged = matches!(result, Ok(Ok(())));
     signals.kill.send_replace(!acknowledged);
     MainProcessKill::ProtocolFailure { acknowledged }
@@ -584,17 +718,23 @@ async fn kill_for_protocol_failure(
 impl TerminalOwner<'_> {
     pub(super) async fn capture(mut self) -> TerminalCaptureDecision {
         let mut wait = HelperWait::default();
-        let helper = self.await_sole_helper(&mut wait).await;
+        let source = self.await_sole_helper(&mut wait).await;
         let deadlines = *wait.schedule.get_or_insert_with(|| self.anchor());
-        let capture = match helper {
-            Ok(helper) => capture_helper(helper, deadlines).await,
+        let capture = match source {
+            Ok(CaptureSource::Helper(helper)) => capture_helper(helper, deadlines).await,
+            Ok(CaptureSource::PopulatedZero) => {
+                capture_plain_terminal(self.cgroup, self.release.work(), deadlines).await
+            }
             Err(fault) => Err(fault),
         };
         TerminalCaptureDecision {
             deadlines,
             capture,
             running: self.running,
-            watchdog_kill: wait.watchdog_kill,
+            watchdog_kill: wait.watchdog_kill.was_acknowledged(),
+            abort_action: wait.abort_action,
+            local_watchdog_kill_unacknowledged: wait.watchdog_kill.was_unacknowledged_local(),
+            cancel: self.cancel,
         }
     }
 
@@ -624,7 +764,7 @@ impl TerminalOwner<'_> {
     async fn await_sole_helper(
         &mut self,
         wait: &mut HelperWait,
-    ) -> Result<VerifiedTerminalHelper, TerminalCaptureError> {
+    ) -> Result<CaptureSource, TerminalCaptureError> {
         loop {
             let cutoff = wait
                 .cutoff(self.enforcement)
@@ -670,7 +810,10 @@ impl TerminalOwner<'_> {
                         cutoff,
                     )
                     .await;
-                if helper.as_ref().is_ok_and(Option::is_none) {
+                if helper
+                    .as_ref()
+                    .is_ok_and(|state| matches!(state, TerminalHelperState::Pending))
+                {
                     tokio::time::sleep(WITNESS_POLL).await;
                 }
                 helper
@@ -682,11 +825,14 @@ impl TerminalOwner<'_> {
         &mut self,
         wait: &mut HelperWait,
         cutoff: Instant,
-        found: Result<Option<VerifiedTerminalHelper>, TerminalCaptureError>,
-    ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
+        found: Result<TerminalHelperState, TerminalCaptureError>,
+    ) -> Result<Option<CaptureSource>, TerminalCaptureError> {
         match found {
             Err(TerminalCaptureError::Deadline) => self.on_deadline(wait, cutoff).await,
-            other => other,
+            Ok(TerminalHelperState::Pending) => Ok(None),
+            Ok(TerminalHelperState::Held(helper)) => Ok(Some(CaptureSource::Helper(helper))),
+            Ok(TerminalHelperState::Ended) => Ok(Some(CaptureSource::PopulatedZero)),
+            Err(error) => Err(error),
         }
     }
 
@@ -694,7 +840,7 @@ impl TerminalOwner<'_> {
         &mut self,
         wait: &mut HelperWait,
         cutoff: Instant,
-    ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
+    ) -> Result<Option<CaptureSource>, TerminalCaptureError> {
         if wait.watchdog_enforced || cutoff != self.enforcement {
             return Err(TerminalCaptureError::Deadline);
         }
@@ -705,7 +851,7 @@ impl TerminalOwner<'_> {
     async fn on_kill_failed(
         &mut self,
         wait: &mut HelperWait,
-    ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
+    ) -> Result<Option<CaptureSource>, TerminalCaptureError> {
         let cutoff = self.anchored_cutoff(wait)?;
         self.reap_unacknowledged(wait, cutoff).await;
         Err(TerminalCaptureError::MainKillUnacknowledged)
@@ -728,21 +874,93 @@ impl TerminalOwner<'_> {
         wait: &mut HelperWait,
         cutoff: Instant,
     ) -> Result<(), TerminalCaptureError> {
-        let killed = by(
+        let kill = by(
             cutoff,
             super::sigkill_main(self.manager, self.attempt.unit_name(), self.call),
-        )
-        .await?;
+        );
+        tokio::pin!(kill);
+        let (result, cancellation_during_kill) = tokio::select! {
+            biased;
+            result = &mut kill => (result, false),
+            () = self.cancel.clone().requested() => (kill.await, true),
+        };
+        let cancelled_local =
+            self.network_is_local && (cancellation_during_kill || self.cancel.is_requested());
+        let killed = match result {
+            Ok(killed) => killed,
+            Err(TerminalCaptureError::Deadline) if cancelled_local => {
+                wait.watchdog_kill = WatchdogKillState::UnacknowledgedLocal;
+                wait.abort_action = TerminalAbortAction::LeaveForReconciliation;
+                return Err(TerminalCaptureError::MainKillUnacknowledged);
+            }
+            Err(TerminalCaptureError::Deadline) => {
+                wait.watchdog_kill = WatchdogKillState::unacknowledged(self.network_is_local);
+                return Err(TerminalCaptureError::Deadline);
+            }
+            Err(error) => return Err(error),
+        };
         if !killed {
-            self.reap_unacknowledged(wait, cutoff).await;
+            if cancelled_local {
+                wait.watchdog_kill = WatchdogKillState::UnacknowledgedLocal;
+                wait.abort_action = TerminalAbortAction::LeaveForReconciliation;
+            } else {
+                wait.watchdog_kill = WatchdogKillState::unacknowledged(self.network_is_local);
+                self.reap_unacknowledged(wait, cutoff).await;
+            }
             return Err(TerminalCaptureError::MainKillUnacknowledged);
         }
-        wait.watchdog_kill = true;
+        wait.watchdog_kill = WatchdogKillState::Acknowledged;
         Ok(())
     }
 
     async fn reap_unacknowledged(&mut self, wait: &mut HelperWait, cutoff: Instant) {
         wait.stop_requested = true;
+        if wait.watchdog_kill.was_unacknowledged_local() {
+            let held = tokio::select! {
+                biased;
+                () = self.cancel.clone().requested() => {
+                    wait.abort_action = TerminalAbortAction::LeaveForReconciliation;
+                    return;
+                }
+                held = by(
+                    cutoff,
+                    async {
+                        tokio::time::timeout(
+                            self.call,
+                            self.manager.control_pid(self.attempt.unit_name()),
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                    },
+                ) => held.ok().flatten(),
+            };
+            let cancel = self.cancel.clone();
+            if cancel
+                .if_not_requested(|| self.cgroup.kill_except(held))
+                .is_none()
+            {
+                wait.abort_action = TerminalAbortAction::LeaveForReconciliation;
+                return;
+            }
+            if self.cancel.is_requested() {
+                wait.abort_action = TerminalAbortAction::LeaveForReconciliation;
+                return;
+            }
+            if self
+                .cancel
+                .await_unless_requested(by(
+                    cutoff,
+                    super::request_stop(self.manager, self.attempt.unit_name(), self.call),
+                ))
+                .await
+                .is_err()
+                || self.cancel.is_requested()
+            {
+                wait.abort_action = TerminalAbortAction::LeaveForReconciliation;
+            }
+            return;
+        }
         by(
             cutoff,
             super::finish_unacknowledged_kill(

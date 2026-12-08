@@ -355,8 +355,8 @@ pub use attempt_records::{
 #[cfg(target_os = "linux")]
 pub use execute::{
     AttemptCancel, AttemptEnding, AttemptExecution, CancelSignal, ExecuteError, ExecuteFailure,
-    ExecuteJob, LaunchBarrier, ModePlan, NetworkEvidence, ReplayRequest, StartFailure, UnitCgroup,
-    UnitHost, UnitKiller, UnitState, UnverifiedStart,
+    ExecuteFailureCleanup, ExecuteJob, LaunchBarrier, ModePlan, NetworkEvidence, ReplayRequest,
+    StartFailure, UnitCgroup, UnitHost, UnitKiller, UnitState, UnverifiedStart,
 };
 #[cfg(target_os = "linux")]
 pub use kernel_observation::{observation_evidence, MainProcess};

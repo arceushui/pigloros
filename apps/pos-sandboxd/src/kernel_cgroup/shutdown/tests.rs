@@ -11,7 +11,7 @@ mod cases {
         sync::Mutex,
     };
 
-    use tokio::time::sleep;
+    use tokio::{sync::Notify, time::sleep};
     use zbus::OwnedObjectPath;
 
     use super::super::*;
@@ -54,6 +54,7 @@ mod cases {
                 stop,
                 kill,
                 calls: Mutex::new(Vec::new()),
+                kill_started: Notify::new(),
             }
         }
     }
@@ -84,6 +85,7 @@ mod cases {
         stop: Action,
         kill: Action,
         calls: Mutex<Vec<Call>>,
+        kill_started: Notify,
     }
 
     impl Host {
@@ -109,6 +111,9 @@ mod cases {
                     // A missing kernel file must not hide a manager attempt.
                     kernel_command: fs::read(self.directory.join("cgroup.kill")).ok(),
                 });
+            if operation == "kill" {
+                self.kill_started.notify_one();
+            }
             match action {
                 Action::Ack => Ok(()),
                 Action::Fail => Err(std::io::Error::other("injected manager failure")),
@@ -244,6 +249,34 @@ mod cases {
                 unit: fixture.unit,
                 kernel_command: Some(b"0".to_vec()),
             }]
+        );
+        assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"0");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_during_unit_kill_skips_cgroup_escalation() -> TestResult {
+        let mut fixture = Fixture::new(4)?;
+        let host = fixture.host(Action::Ack, Action::Hang);
+        let cancellation = crate::AttemptCancel::new();
+        let signal = cancellation.signal();
+        let (result, ()) = tokio::join!(
+            fixture
+                .bound
+                .stop_processes_with_cancel(&host, deadlines()?, &signal),
+            async {
+                host.kill_started.notified().await;
+                cancellation
+                    .cancel(pos_reference::sandbox_provider_protocol::CancelSource::CancelRequest);
+            },
+        );
+        assert!(matches!(result, Err(AttemptShutdownError::DeadlineElapsed)));
+        assert_eq!(
+            host.calls()?
+                .iter()
+                .map(|call| call.operation)
+                .collect::<Vec<_>>(),
+            vec!["stop", "kill"]
         );
         assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"0");
         Ok(())

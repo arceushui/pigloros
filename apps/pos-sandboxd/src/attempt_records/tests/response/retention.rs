@@ -260,7 +260,6 @@ fn an_unsignable_response_quarantines_the_lifecycle() -> TestResult {
     let ended = lifecycle.failed_granted(&failed)?;
     let public = signing_key().verifying_key();
     let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
-    // The fixture's AGR1 has no evidence authority and filler bytes that no verifier accepts.
     assert!(matches!(
         lifecycle.retain_response(ended, &signer(), admitted),
         Err(AttemptLifecycleError::Response(ResponseFault::Evidence(
