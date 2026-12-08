@@ -32,7 +32,7 @@ use crate::community::pass_planner::{
     CommunityPassObservationUseV1, CommunityPassPlanV1, CommunityPassRequestV1,
     CommunityPassStepInputsV1, CommunityPassViewV1,
 };
-use crate::community::pass_publish::tests::materialization::minting_reserve;
+use crate::community::pass_publish::tests::materialization::{minting_burn, minting_reserve};
 use crate::community::pass_publish::tests::{publication, reference, Case, OPERATION, SAMPLE};
 use crate::community::pass_record::CommunityPassStatusV1;
 use crate::community::pass_writer::CommunityReserveInputV1;
@@ -953,10 +953,12 @@ fn minting_scene(
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let (input, observation, sources) = minting_reserve(&mut case, &rows)?;
+    let (sources, plan) = minting_burn(&mut case, &rows)?;
     let mut parts = Parts::new(&case)?;
     parts.requote(&case, CommunityPassObservationUseV1::Minted(&sources))?;
-    check(&mut case, parts, (input, observation), sources)
+    let budget = parts.bytes.digests[0];
+    let minted = minting_reserve(&mut case, &sources, (plan, budget))?;
+    check(&mut case, parts, minted, sources)
 }
 
 #[test]

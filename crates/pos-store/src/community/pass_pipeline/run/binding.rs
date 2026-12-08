@@ -68,6 +68,8 @@ impl BindingV1<'_> {
     /// The request's State schema digest is not bound here: the installation
     /// carries no schema digests, so it is trusted as supplied.
     fn check_requests(&self) -> Result<(), Error> {
+        // `check_roster` ran first, so the requests and the Reserve's members
+        // are the due members, and the quote has one step for each.
         let members = &self.reserve.pass.members;
         let mut asked = self.requests.iter().zip(members).zip(self.steps);
         agree(asked.all(|((request, member), step)| {

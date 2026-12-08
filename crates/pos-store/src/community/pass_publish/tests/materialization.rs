@@ -328,13 +328,14 @@ fn evidenced(
     domain: &MemoryCommunityDomainV1,
     sources: &CommunityObservationSourcesV1,
     (ordinal, registrations): (u64, &[Hash]),
+    budget_identity: Hash,
 ) -> Fallible<Evidenced> {
     let (incarnation, rows) = (domain.store_incarnation, authority_rows());
     let evidence = sources.evidence(CommunityObservationEvidenceInputV1 {
         store_incarnation: incarnation,
         source_registrations: registrations,
         authority_rows: &rows,
-        budget_identity: CBQ1,
+        budget_identity,
     })?;
     let records = sources.finish(CommunityObservationBindingsV1 {
         store_incarnation: incarnation,
@@ -377,7 +378,7 @@ fn authority_input<'a>(
 /// ID its union key takes when given, and whether its first CES1 is one an
 /// earlier materialization already holds.
 #[derive(Clone, Copy)]
-struct Plan {
+pub(in crate::community) struct Plan {
     ordinal: u64,
     identified: Option<[u8; 16]>,
     retain_first: bool,
@@ -672,7 +673,7 @@ fn built_publication(
     sources: &CommunityObservationSourcesV1,
     plan: Plan,
 ) -> Fallible<Built> {
-    built_publication_by(case, sources, plan, sources)
+    built_publication_by(case, sources, plan, (sources, CBQ1))
 }
 
 /// T's source scope rows: its one-row scope set digest, when it has Events.
@@ -686,12 +687,12 @@ fn built_publication_by(
     case: &Case<'_>,
     sources: &CommunityObservationSourcesV1,
     plan: Plan,
-    staging: &CommunityObservationSourcesV1,
+    (staging, budget): (&CommunityObservationSourcesV1, Hash),
 ) -> Fallible<Built> {
     let domain = &case.domain.world.domain;
     let ces = ces_phase(sources, (plan.retain_first, plan.keys))?;
     let registrations = ces.held.registrations();
-    let proof = evidenced(domain, sources, (plan.ordinal, &registrations))?;
+    let proof = evidenced(domain, sources, (plan.ordinal, &registrations), budget)?;
     let mut key = bound_union_key(sources, &proof.evidence, &plan)?;
     let held = (&mut key, ces.held);
     let (authority, staged) = staged_of(domain, sources, &proof, held, (plan, staging))?;
@@ -764,20 +765,26 @@ fn minting_input(
     Ok(input)
 }
 
-/// A Reserve that mints `sources`' observation, the publication of its
-/// materialization and the sources, over a freshly burned ordinal.
-pub(in crate::community) fn minting_reserve(
+/// The observed sources of `rows` over a freshly burned ordinal, and the
+/// plan that publishes them.
+pub(in crate::community) fn minting_burn(
     case: &mut Case<'_>,
     rows: &[CommunityProfileMemberV1<'_>],
-) -> Fallible<(
-    CommunityReserveInputV1,
-    CommunityObservationPublicationV1,
-    CommunityObservationSourcesV1,
-)> {
-    let (sources, plan) = minting_plan(case, rows, (None, false), KeyFacts::default())?;
-    let observation = publication_of(case, &sources, plan)?;
+) -> Fallible<(CommunityObservationSourcesV1, Plan)> {
+    minting_plan(case, rows, (None, false), KeyFacts::default())
+}
+
+/// The Reserve that mints `sources`' observation and the publication of its
+/// materialization, whose provenance names the pass quote `budget`.
+pub(in crate::community) fn minting_reserve(
+    case: &mut Case<'_>,
+    sources: &CommunityObservationSourcesV1,
+    (plan, budget): (Plan, Hash),
+) -> Fallible<(CommunityReserveInputV1, CommunityObservationPublicationV1)> {
+    let built = built_publication_by(case, sources, plan, (sources, budget))?;
+    let observation = catalogued_and_admitted(case, built)?;
     let input = minting_input(case, &observation)?;
-    Ok((input, observation, sources))
+    Ok((input, observation))
 }
 
 /// A staged minting Reserve and the publication of its materialization.
@@ -1369,7 +1376,7 @@ fn staged_at(
 ) -> Fallible<(CommunityStagedReserveV1, CommunityObservationPublicationV1)> {
     let (sources, plan) = minting_plan(case, rows, (None, false), KeyFacts::default())?;
     let later = observed_sources_at(case, rows, (generation, OPERATION))?;
-    let (observation, _) = built_publication_by(case, &sources, plan, &later)?;
+    let (observation, _) = built_publication_by(case, &sources, plan, (&later, CBQ1))?;
     stage_built(case, observation)
 }
 
@@ -1703,7 +1710,7 @@ fn spent_attempt(
     ordinal: u64,
 ) -> Fallible<[u8; 16]> {
     let domain = &case.domain.world.domain;
-    let Evidenced { evidence, records } = evidenced(domain, sources, (ordinal, &[]))?;
+    let Evidenced { evidence, records } = evidenced(domain, sources, (ordinal, &[]), CBQ1)?;
     let kinds = [
         CommunityArtifactKindV1::PreparedInvocation,
         CommunityArtifactKindV1::ClassificationProof,
@@ -3325,7 +3332,7 @@ fn staging_outcome(
     let Evidenced {
         evidence,
         mut records,
-    } = evidenced(&case.domain.world.domain, &sources, (ordinal, &[]))?;
+    } = evidenced(&case.domain.world.domain, &sources, (ordinal, &[]), CBQ1)?;
     tamper(&mut records);
     let mut key = union_key(
         &sources,
