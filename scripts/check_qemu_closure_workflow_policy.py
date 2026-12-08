@@ -11,7 +11,9 @@ this reviewed checker.
 from __future__ import annotations
 
 import hashlib
+import json
 import pathlib
+import re
 import sys
 
 import yaml
@@ -250,6 +252,30 @@ def load_workflow(text: str) -> dict:
     return value
 
 
+VECTOR = "crates/pos-conformance/tests/vectors/provider-cases-v1.json"
+GUEST = "deploy/nixos/qemu-evidence/guest.nix"
+COLLECTOR = "deploy/nixos/qemu-evidence/collect-evidence.sh"
+# The control cases the guest drives, by case id, with the act the committed vector gives each.
+GUEST_CONTROL_CASES = {"cancel-before-release": "cancel-before-release", "cancel-while-running": "cancel"}
+
+
+def check_guest_cases(producers: dict[str, str]) -> None:
+    """The guest must still produce the control cases the judge no longer lets go unrun.
+
+    The judge allows a whole runner to stay `not run`, so a case table or collector that drifted
+    from the vector would hide a missing cancel case instead of failing it.
+    """
+    control = {case["id"]: case["act"] for case in json.loads(producers[VECTOR])["cases"]
+               if case["runner"] == "control"}
+    listed = re.search(r"guestActs = \[(.*?)\];", producers[GUEST], re.DOTALL)
+    acts = set(re.findall(r'"([^"]+)"', listed.group(1))) if listed else set()
+    if acts != set(GUEST_CONTROL_CASES.values()):
+        raise PolicyError("the guest case table does not run the cancel cases")
+    for case_id, act in GUEST_CONTROL_CASES.items():
+        if control.get(case_id) != act or f"{case_id})" not in producers[COLLECTOR]:
+            raise PolicyError(f"the guest does not run the control case {case_id}")
+
+
 def check(workflow: dict, producers: dict[str, str]) -> None:
     if not same_graph(workflow, EXPECTED):
         raise PolicyError("evidence workflow differs from the reviewed execution graph")
@@ -258,6 +284,7 @@ def check(workflow: dict, producers: dict[str, str]) -> None:
     for name, expected in PRODUCER_SHA256.items():
         if hashlib.sha256(producers[name].encode("utf-8")).hexdigest() != expected:
             raise PolicyError(f"evidence producer differs from the reviewed program: {name}")
+    check_guest_cases(producers)
 
 
 def check_repository(root: pathlib.Path = ROOT) -> None:
