@@ -49,14 +49,22 @@ fn bind_mode(store: &mut SqliteStore) -> TestResult {
     Ok(())
 }
 
-fn seed_store(store: &mut SqliteStore, owners: &[EntityId]) -> TestResult {
-    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    store.save_key_registry(&KeyRegistryStateV1::new())?;
-    bind_mode(store)?;
+fn seed_timelines(store: &mut SqliteStore, owners: &[EntityId]) -> TestResult {
     for owner in owners {
         store.create_timeline_with_meta(TimelineMeta::root_owned("subject", *owner))?;
     }
     Ok(())
+}
+
+fn prepare_store(store: &mut SqliteStore) -> TestResult {
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    store.save_key_registry(&KeyRegistryStateV1::new())?;
+    bind_mode(store)
+}
+
+fn seed_store(store: &mut SqliteStore, owners: &[EntityId]) -> TestResult {
+    prepare_store(store)?;
+    seed_timelines(store, owners)
 }
 
 fn create_store(path: &Path, owners: &[EntityId]) -> TestResult {
