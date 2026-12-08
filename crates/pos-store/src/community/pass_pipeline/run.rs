@@ -133,6 +133,13 @@ pub enum CommunityPassRunOutcomeV1 {
 }
 
 /// A failure Abort the domain refused after the Reserve.
+///
+/// A clock or authority failure (`EvidenceUnavailable`) is retryable once the
+/// clock or authority answers again. A refusal that does not depend on
+/// either, such as reason 3, reason 2 code 1 (always `EvidenceUnavailable`
+/// in V1), a stale generation or head, or a used control identity, gives the
+/// same error on every retry: the pass stays Reserved and live until the
+/// operator resolves it.
 pub struct CommunityPassAbortRefusalV1 {
     /// Why the Abort was refused.
     pub error: Error,
@@ -172,7 +179,8 @@ impl MemoryCommunityDomainV1 {
     /// planner's, the admission's, the quote's and the Reserve writer's
     /// refusals, each leaving the domain unchanged until the Reserve
     /// publishes. A failure that records nothing latches the context and
-    /// gives `ContextClosed`. A failure Abort gives its own refusals.
+    /// gives `ContextClosed`. A failure Abort the domain refuses is not an
+    /// error: it returns `AbortRefused` with the failures.
     pub fn run_pass<W: CommunityPassWorkerV1>(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,

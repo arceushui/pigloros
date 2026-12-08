@@ -762,6 +762,24 @@ fn a_minted_observation_needs_a_control_operation() -> TestResult {
 }
 
 #[test]
+fn a_refused_launch_abort_hands_back_its_one_failure() -> TestResult {
+    scene(|case, parts| {
+        let mut denied = metadata_authority(&SEAL, metadata_registry(&SEAL)?, 0)?;
+        std::mem::swap(&mut case.domain.metadata, &mut denied);
+        let mut worker =
+            CommunityFixtureWorkerV1::new().failing(0, CommunityFixtureFailureV1::Launch);
+        let outcome = drive(case, &parts, &mut worker, &mut always())??;
+        let CommunityPassRunOutcomeV1::AbortRefused(refusal) = outcome else {
+            return Err("a refused Abort".into());
+        };
+        assert!(matches!(refusal.reason, Reason::AdmissionRefused));
+        assert_eq!(refusal.failures.len(), 1);
+        assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
+        Ok(())
+    })
+}
+
+#[test]
 fn a_refused_abort_hands_back_the_failures_to_abort_again() -> TestResult {
     scene(|case, parts| {
         let mut denied = metadata_authority(&SEAL, metadata_registry(&SEAL)?, 0)?;
