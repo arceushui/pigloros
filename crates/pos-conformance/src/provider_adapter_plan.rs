@@ -30,10 +30,11 @@ pub const TASK_CEILING: u64 = 64;
 pub const WATCHDOG_CEILING_MS: u64 = 30_000;
 /// How long a concurrent attempt idles for each attempt of its run, in milliseconds.
 ///
-/// Every attempt of the run is then in its adapter before the first one ends, however far the
-/// emulated guest spreads their starts, and their terminal captures do not fall due together.
-/// The hold of the whole run stays below [`WATCHDOG_CEILING_MS`], which still has to cover the
-/// attempt's start.
+/// The attempts of a run are released one second apart, so the last one starts seven seconds
+/// after the first. Every attempt is then in its adapter before the first one ends only while
+/// the emulated guest adds less than the rest of the hold, five seconds for eight attempts, to
+/// that spread; a slower guest fails the case as serialized. The hold of the whole run stays
+/// below [`WATCHDOG_CEILING_MS`], which still has to cover the attempt's start.
 pub const HOLD_PER_ATTEMPT_MS: u64 = 1_500;
 /// The attempt output ceiling in bytes (ELM1 limit 8).
 pub const OUTPUT_CEILING_BYTES: u64 = 1 << 20;

@@ -807,6 +807,9 @@ class ProducerShellTests(unittest.TestCase):
         self.assertLess(steps.index("pos-sandboxd-conformance execute"), recover)
         self.assertEqual(steps.count("systemd-run --quiet"), 2)
         self.assertLess(recover, len(steps) - 1 - steps[::-1].index("systemd-run --quiet"))
+        # The recovery is read from the restarted runtime's own invocation, not the killed one's.
+        self.assertTrue(any("journalctl" in line and "_SYSTEMD_INVOCATION_ID=4242" in line
+                            for line in calls), calls)
         manifest = judge.load_manifest(
             ROOT / "crates/pos-conformance/tests/vectors/provider-cases-v1.json")
         case_manifest = next(item for item in manifest["cases"] if item["id"] == "broker-crash-recovery")

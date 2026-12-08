@@ -65,8 +65,16 @@ def acting_report(case: dict) -> list[str]:
     return perfect(case) + ([f"release1\t{release}"] if release else [])
 
 
+def attempt_identity(index: int) -> str:
+    return f"{index:032x}"
+
+
+def interval_row(index: int, start: int, end: int) -> str:
+    return f"interval\t{start}\t{end}\t{attempt_identity(index)}\n"
+
+
 def interval_text(index: int) -> str:
-    return f"interval\t{100 + index}\t{1000 + index}\n"
+    return interval_row(index, 100 + index, 1000 + index)
 
 
 def live_text(spans: dict[int, tuple[float, float]] | None = None) -> str:
@@ -1037,7 +1045,7 @@ class ConcurrentCaseTests(TempTestCase):
 
     def test_one_attempt_disjoint_from_the_rest_is_serialized(self) -> None:
         def later(index: int) -> str:
-            return "interval\t5000\t6000\n" if index == 8 else interval_text(index)
+            return interval_row(index, 5000, 6000) if index == 8 else interval_text(index)
 
         self.write_concurrent(intervals=later)
         verdict = self.judged()
@@ -1045,16 +1053,38 @@ class ConcurrentCaseTests(TempTestCase):
         self.assertEqual(verdict["shown"], "at most 7 of 8 exchanges overlapped")
 
     def test_attempts_run_one_after_another_are_serialized(self) -> None:
-        self.write_concurrent(intervals=lambda index: f"interval\t{index * 10}\t{index * 10 + 5}\n")
+        self.write_concurrent(intervals=lambda index: interval_row(index, index * 10, index * 10 + 5))
         verdict = self.judged()
         self.assertEqual(verdict["shown"], "at most 1 of 8 exchanges overlapped")
 
     def test_an_attempt_that_starts_when_another_ends_did_not_overlap_it(self) -> None:
         def touching(index: int) -> str:
-            return "interval\t200\t300\n" if index == 1 else "interval\t100\t200\n"
+            return interval_row(index, 200, 300) if index == 1 else interval_row(index, 100, 200)
 
         self.write_concurrent(intervals=touching)
         self.assertEqual(self.judged()["failure"], "serialized")
+
+    def test_a_live_unit_that_no_attempt_reported_is_malformed(self) -> None:
+        foreign = {index: (10.0 + index, 100.0 + index) for index in range(1, 8)}
+        foreign[99] = (10.0, 100.0)
+        self.write_concurrent(live=live_text(foreign))
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "malformed_evidence")
+        self.assertIn(f"pigloros-attempt-{attempt_identity(99)}", verdict["shown"])
+        self.assertIn("no attempt reported", verdict["shown"])
+
+    def test_a_reported_attempt_without_a_unit_is_malformed(self) -> None:
+        self.write_concurrent(live=live_text({i: (10.0 + i, 100.0 + i) for i in range(2, 9)}))
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "malformed_evidence")
+        self.assertIn(f"no unit pigloros-attempt-{attempt_identity(1)}", verdict["shown"])
+
+    def test_attempts_that_report_one_identity_are_malformed(self) -> None:
+        self.write_concurrent(intervals=lambda index: interval_row(index, 1, 9) if index != 2
+                              else interval_row(1, 1, 9))
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "malformed_evidence")
+        self.assertEqual(verdict["shown"], "the attempts share an attempt identity")
 
     def test_exchanges_that_overlap_while_the_live_attempts_do_not_are_serialized(self) -> None:
         one_after_another = {index: (index * 20.0, index * 20.0 + 15.0) for index in range(1, 9)}
@@ -1104,7 +1134,7 @@ class ConcurrentCaseTests(TempTestCase):
 
     def test_intervals_that_share_only_one_instant_overlap(self) -> None:
         def staggered(index: int) -> str:
-            return f"interval\t{index}\t{index + 8}\n"
+            return interval_row(index, index, index + 8)
 
         self.write_concurrent(intervals=staggered)
         self.assertEqual(self.judged()["status"], "passed")
@@ -1112,16 +1142,20 @@ class ConcurrentCaseTests(TempTestCase):
     def test_a_malformed_interval_or_leftovers_or_report_fails_the_case(self) -> None:
         for name, content in (
             ("interval", "interval\t1\n"),
-            ("interval", "interval\t5\t5\n"),
-            ("interval", "interval\t9\t5\n"),
-            ("interval", "interval\t08\t90\n"),
-            ("interval", "interval\t-1\t90\n"),
-            ("interval", "interval\t+1\t90\n"),
-            ("interval", "interval\t1\t" + "9" * 20 + "\n"),
-            ("interval", "interval\t\t9\n"),
-            ("interval", "interval\t\u0661\t9\n"),
-            ("interval", "peak\t1\t9\n"),
-            ("interval", "interval\t1\t9\ninterval\t1\t9\n"),
+            ("interval", f"interval\t5\t5\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t9\t5\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t08\t90\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t-1\t90\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t+1\t90\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t1\t{'9' * 20}\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t\t9\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t\u0661\t9\t{attempt_identity(1)}\n"),
+            ("interval", f"peak\t1\t9\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t1\t9\t{attempt_identity(1)}\ninterval\t1\t9\t{attempt_identity(1)}\n"),
+            ("interval", "interval\t1\t9\n"),
+            ("interval", "interval\t1\t9\tnot-an-identity\n"),
+            ("interval", f"interval\t1\t9\t{'A' * 32}\n"),
+            ("interval", f"interval\t1\t9\t{attempt_identity(1)}\textra\n"),
             ("leftovers", "dirty\n"),
             ("execute-report", "mystery\n"),
         ):
@@ -1170,7 +1204,7 @@ class ConcurrentCaseTests(TempTestCase):
 
     def test_the_widest_canonical_interval_is_accepted(self) -> None:
         def widest(index: int) -> str:
-            return "interval\t0\t" + "9" * 19 + "\n" if index == 1 else interval_text(index)
+            return interval_row(index, 0, 10**19 - 1) if index == 1 else interval_text(index)
 
         self.write_concurrent(intervals=widest)
         self.assertEqual(self.judged()["status"], "passed")

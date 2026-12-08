@@ -4,6 +4,8 @@ use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
 
+use pos_reference::sandbox_provider_protocol::SandboxExecuteRequest;
+
 use super::{
     interruption_rows, run_execute, unix_seconds, AdmissionCase, ControlCase, ExecuteAction,
     ExecuteCase, QualifiedAction, SignedCase, EVALUATION_FILE, INPUT_FILE, SPX1_FILE,
@@ -152,13 +154,20 @@ fn a_missing_file_is_an_io_error_and_a_bad_evaluation_is_refused() -> TestResult
     Ok(())
 }
 
+/// The SPX1 request of attempt `number` of a concurrent export, whose attempt identity is the
+/// number repeated.
+fn attempt_spx1(number: usize) -> TestResult<Vec<u8>> {
+    let identity = [u8::try_from(number)?; 16];
+    Ok(SandboxExecuteRequest::canonical_for_attempt_test(identity)?)
+}
+
 /// An export directory of `attempts` attempt directories, each with its own SPX1 bytes.
 fn concurrent_export(attempts: usize) -> TestResult<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
     (1..=attempts).try_for_each(|number| {
         let files = directory.path().join(format!("attempt-{number}"));
         std::fs::create_dir(&files)?;
-        write_attempt_files(&files, format!("spx1 attempt {number}").as_bytes())
+        write_attempt_files(&files, &attempt_spx1(number)?)
     })?;
     Ok(directory)
 }
@@ -175,7 +184,7 @@ fn a_concurrent_case_reads_its_first_attempt_and_keeps_the_export_directory() ->
             NonZeroUsize::new(2).ok_or("two")?
         ))
     );
-    assert_eq!(case.spx1, b"spx1 attempt 1");
+    assert_eq!(case.spx1, attempt_spx1(1)?);
     assert_eq!(case.directory, directory.path());
 
     let flat = export()?;
@@ -290,7 +299,7 @@ mod host {
     use super::fake_exchange::{
         ends, execution, runtime_child, Case, ChildGuard, FakeExchange, FakeHost, Frames,
     };
-    use super::{arguments, export_with, EVALUATION_FILE};
+    use super::{arguments, attempt_spx1, export_with, EVALUATION_FILE, SPX1_FILE};
     use crate::packaged_conformance::{report_line, ConformanceError};
     use crate::TransientServiceUnitName;
 
@@ -820,8 +829,10 @@ mod host {
             }
             let interval = lines.next().ok_or("no interval row")?;
             let fields: Vec<&str> = interval.split('\t').collect();
-            assert_eq!(fields.len(), 4, "{interval}");
+            assert_eq!(fields.len(), 5, "{interval}");
             assert_eq!(fields[..2], [number.to_string().as_str(), "interval"]);
+            let identity = crate::hex::lower_hex(&[u8::try_from(number)?; 16]);
+            assert_eq!(fields[4], identity, "{interval}");
             let (started, ended): (u128, u128) = (fields[2].parse()?, fields[3].parse()?);
             assert!(started < ended, "{interval}");
             assert!(
@@ -848,6 +859,22 @@ mod host {
         let (outcome, _) = run(&FakeHost::serving_all(Vec::new()), false, &arguments);
         assert_eq!(written(outcome), refusal("no client"));
 
+        std::fs::write(
+            directory.path().join("attempt-2").join(SPX1_FILE),
+            b"not an spx1",
+        )?;
+        let (outcome, report) = run(
+            &FakeHost::serving_all(vec![replying(&frames), replying(&frames)]),
+            false,
+            &arguments,
+        );
+        assert!(matches!(outcome, Err(ConformanceError::Execute(_))));
+        assert!(report.is_empty());
+        std::fs::write(
+            directory.path().join("attempt-2").join(SPX1_FILE),
+            attempt_spx1(2)?,
+        )?;
+
         let missing = flagged(directory.path(), "4242", "--concurrent=3");
         let host = FakeHost::serving_all(vec![replying(&frames)]);
         let (outcome, report) = run(&host, false, &missing);
@@ -864,6 +891,24 @@ mod host {
         });
         let host = FakeHost::serving_all(vec![stopping, replying(&frames)]);
         let (outcome, _) = run(&host, false, &arguments);
+        assert_eq!(
+            written(outcome),
+            "the provider exchange could not be set up: a concurrent attempt stopped unexpectedly"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_concurrent_attempt_that_stops_before_the_release_does_not_hold_the_others() -> TestResult {
+        let directory = admitted_concurrent(3)?;
+        let frames = Arc::new(Frames::new()?);
+        let host = FakeHost::serving_all((0..3).map(|_| replying(&frames)).collect());
+        *host.stops_once.lock().map_err(|error| error.to_string())? = true;
+        let (outcome, _) = run(
+            &host,
+            false,
+            &flagged(directory.path(), "4242", "--concurrent=3"),
+        );
         assert_eq!(
             written(outcome),
             "the provider exchange could not be set up: a concurrent attempt stopped unexpectedly"
@@ -1370,6 +1415,7 @@ pub(super) mod fake_exchange {
         pub(in super::super) exchange: Mutex<Vec<FakeExchange>>,
         pub(in super::super) controls: Mutex<Vec<bool>>,
         pub(in super::super) started_waits: Mutex<usize>,
+        pub(in super::super) stops_once: Mutex<bool>,
         pub(in super::super) runtime: (u32, [u8; 32]),
         pub(in super::super) verified: Result<Vec<String>, String>,
         pub(in super::super) refusal: Result<SandboxProviderErrorCode, String>,
@@ -1388,6 +1434,7 @@ pub(super) mod fake_exchange {
                 exchange: Mutex::new(exchanges),
                 controls: Mutex::new(Vec::new()),
                 started_waits: Mutex::new(0),
+                stops_once: Mutex::new(false),
                 runtime: (1, [0; 32]),
                 verified: Ok(vec!["bundle-record\tagr1\t00".to_owned()]),
                 refusal: Ok(SandboxProviderErrorCode::TrustRevoked),
@@ -1425,6 +1472,13 @@ pub(super) mod fake_exchange {
             _: NonZeroU64,
             with_control: bool,
         ) -> Result<FakeExchange, ConformanceError> {
+            let stops = self
+                .stops_once
+                .lock()
+                .is_ok_and(|mut armed| std::mem::take(&mut *armed));
+            if stops {
+                std::panic::resume_unwind(Box::new("the host stopped"));
+            }
             self.controls
                 .lock()
                 .map(|mut seen| seen.push(with_control))

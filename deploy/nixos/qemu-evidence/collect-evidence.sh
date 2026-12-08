@@ -326,15 +326,27 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
     | { grep -F 'pigloros-attempt-' || true; } >"$1/attempt-journal"
 }
 
+# The runtime unit's own journal lines from SINCE on, those of the one invocation INVOCATION when
+# it is given: every start of the runtime logs its reconciliation, so a restart must not read the
+# killed runtime's line.
+runtime_journal() { # SINCE [INVOCATION]
+  local matches=()
+  if [[ -n ${2:-} ]]; then
+    matches=("_SYSTEMD_INVOCATION_ID=$2")
+  fi
+  journalctl --boot --since="@$1" --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" \
+    "${matches[@]}" || true
+}
+
 # The restarted runtime reports READY before its reconciliation runs, so what it did to the dead
 # provider's attempt unit is observed, not assumed: wait, bounded, until its journal (from SINCE on)
 # records that reconciliation finished or ended otherwise. Everything it cleans is done by then.
 # A timeout is recorded and fails the case. Reconciliation may wait up to 70 s for a recent
 # activation, so the bound is 150 s.
-wait_for_recovery() { # SINCE
+wait_for_recovery() { # SINCE [INVOCATION]
   local attempts="${RECOVERY_WAIT_ATTEMPTS:-300}" log
   while ((attempts-- > 0)); do
-    log="$(journalctl --boot --since="@$1" --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" || true)"
+    log="$(runtime_journal "$1" "${2:-}")"
     if grep -Eq '^pos-sandboxd: restart reconciliation (finished|failed|could not start)' <<<"${log}"; then
       return 0
     fi
@@ -595,16 +607,20 @@ split_act_report() { # DIR
 # Restart the runtime that a broker-kill case killed. Its act-report gets the row `broker restarted`
 # only when the restarted runtime's reconciliation finished, not when it merely ended.
 restart_broker() { # DIR BINARY
-  local status=0 since log
+  local status=0 since invocation="" log
   pos-sandboxd-conformance recover-endpoints 2>>"$1/execute-stderr" || status=$?
-  since="$(date +%s)"
+  since="$(date +%s.%6N)"
   if [[ ${status} -eq 0 ]]; then
     start_runtime "$2" 2>>"$1/execute-stderr" || status=$?
   fi
   if [[ ${status} -eq 0 ]]; then
-    wait_for_recovery "${since}" || status=1
+    invocation="$(systemctl show --property=InvocationID --value "${RUNTIME_UNIT}.service")"
+    [[ -n ${invocation} ]] || status=1
   fi
-  log="$(journalctl --boot --since="@${since}" --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" || true)"
+  if [[ ${status} -eq 0 ]]; then
+    wait_for_recovery "${since}" "${invocation}" || status=1
+  fi
+  log="$(runtime_journal "${since}" "${invocation}")"
   if [[ ${status} -eq 0 ]] && grep -Eq '^pos-sandboxd: restart reconciliation finished' <<<"${log}"; then
     printf 'broker\trestarted\n' >>"$1/act-report"
   fi

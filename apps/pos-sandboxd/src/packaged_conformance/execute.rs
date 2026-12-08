@@ -50,6 +50,7 @@ use std::fmt::Display;
 use std::fs;
 use std::io::{Cursor, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Barrier;
@@ -594,8 +595,8 @@ fn run_admission<Host: Environment>(
 type AttemptRun = (Vec<String>, u128, u128);
 
 /// The time between the starts of two consecutive attempts of a concurrent run. The attempts of one
-/// run are long enough to overlap all the same, and their terminal captures, each of which has one
-/// second to finish, do not all fall due at the same moment.
+/// run are held long enough to overlap despite it, and their terminal captures, each of which has
+/// one second to finish, do not all fall due at the same moment.
 pub(super) const ATTEMPT_SPACING: Duration = Duration::from_secs(1);
 
 /// Run one attempt of a concurrent run once every attempt is prepared, and its `delay` after that.
@@ -604,10 +605,10 @@ fn concurrent_attempt<Host: Environment>(
     case: ExecuteCase,
     (release, origin, delay): (&Barrier, Instant, Duration),
 ) -> Result<AttemptRun, ConformanceError> {
-    let prepared = admit_case(host, &case, false);
+    let prepared = catch_unwind(AssertUnwindSafe(|| admit_case(host, &case, false)));
     release.wait();
     std::thread::sleep(delay);
-    let (admitted, grant, client) = prepared?;
+    let (admitted, grant, client) = prepared.unwrap_or_else(|stopped| resume_unwind(stopped))?;
     let started = origin.elapsed().as_nanos();
     let lines = client.execute_report(
         admitted.provider(),
@@ -659,9 +660,11 @@ fn run_attempts<Host: Environment>(
     })
 }
 
-/// The rows of attempt `number`, each led by the number, with its interval last.
+/// The rows of attempt `number`, each led by the number, with its interval and attempt identity
+/// last.
 fn attempt_rows(
     number: usize,
+    identity: &str,
     outcome: std::thread::Result<Result<AttemptRun, ConformanceError>>,
 ) -> Result<Vec<String>, ConformanceError> {
     outcome
@@ -670,7 +673,7 @@ fn attempt_rows(
         .map(|(lines, started, ended)| {
             lines
                 .into_iter()
-                .chain([format!("interval\t{started}\t{ended}")])
+                .chain([format!("interval\t{started}\t{ended}\t{identity}")])
                 .map(|line| format!("{number}\t{line}"))
                 .collect()
         })
@@ -683,12 +686,25 @@ fn run_concurrent<Host: Environment>(
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
     let cases = read_attempts(case, attempts)?;
+    let identities = cases
+        .iter()
+        .map(attempt_identity)
+        .collect::<Result<Vec<_>, _>>()?;
     (1..)
+        .zip(identities)
         .zip(run_attempts(host, cases))
-        .try_for_each(|(number, outcome)| {
-            attempt_rows(number, outcome)
+        .try_for_each(|((number, identity), outcome)| {
+            attempt_rows(number, &identity, outcome)
                 .and_then(|rows| rows.iter().try_for_each(|row| report_line(report, row)))
         })
+}
+
+/// The attempt identity of the case's SPX1 request as lower-case hex, the name of the attempt's
+/// unit after its prefix.
+fn attempt_identity(case: &ExecuteCase) -> Result<String, ConformanceError> {
+    SandboxExecuteRequest::from_canonical_cbor(&case.spx1)
+        .map(|request| lower_hex(&request.attempt_id))
+        .map_err(refused)
 }
 
 struct QualifiedExecute<'host, Host: Environment> {
