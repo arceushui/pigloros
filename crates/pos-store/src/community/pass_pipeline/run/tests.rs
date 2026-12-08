@@ -431,6 +431,8 @@ fn bound_input(case: &Case<'_>, parts: &Parts) -> Fallible<CommunityReserveInput
 fn bind(mut input: CommunityReserveInputV1, parts: &Parts) -> Fallible<CommunityReserveInputV1> {
     for (member, asked) in input.pass.members.iter_mut().zip(&parts.asked) {
         member.cin1_digest = asked.digest();
+        member.trust_policy_snapshot_digest =
+            pos_core::Hash::from_bytes(asked.as_input().trust_policy_snapshot_digest);
     }
     {
         let bytes = parts.bytes.borrow();
