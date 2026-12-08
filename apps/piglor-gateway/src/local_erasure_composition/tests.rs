@@ -665,7 +665,7 @@ async fn the_driver_task_drives_a_submitted_request_end_to_end() -> TestResult {
         started,
         request,
     } = submitted()?;
-    // A tick far beyond the deadline: only the startup run and the
+    // A tick far beyond the test: only the startup run and the
     // admission hook wake this driver.
     let mut driver =
         LocalErasureDriverTaskV1::spawn_every(&gateway, started, Duration::from_hours(1));
@@ -686,9 +686,10 @@ async fn the_driver_task_drives_a_submitted_request_end_to_end() -> TestResult {
     trigger.admitted();
     let (_, task) = driver.running.take().ok_or("a Local driver is running")?;
     let ended = tokio::time::timeout(Duration::from_mins(1), task).await;
-    ended
-        .map_err(|_| "the driver outlived its executor")?
-        .map_err(|error| format!("the driver task failed: {error}"))?;
+    assert!(
+        matches!(ended, Ok(Ok(()))),
+        "the driver did not end cleanly after its executor stopped: {ended:?}"
+    );
     driver.stop().await;
     Ok(())
 }

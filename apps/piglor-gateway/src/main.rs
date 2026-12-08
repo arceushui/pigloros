@@ -1711,16 +1711,13 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn run_main_serve_memory_shuts_down() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").test_ok()?;
-        let addr = listener.local_addr().test_ok()?;
-        drop(listener);
         run_with_args_and_shutdown(
             &[
                 String::from("piglor-gateway"),
                 String::from("serve"),
                 String::from("--profile"),
                 String::from("gateway-mode-local-v1"),
-                addr.to_string(),
+                String::from("127.0.0.1:0"),
             ],
             Box::pin(async {
                 tokio::task::yield_now().await;
