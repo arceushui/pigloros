@@ -1221,3 +1221,30 @@ fn the_reserve_must_carry_the_views_member_digests() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+fn the_requests_must_carry_the_due_roster_indices_in_due_order() -> TestResult {
+    refused_with(|_, parts| {
+        parts.indices = vec![1, 0];
+        Ok(())
+    })
+}
+
+#[test]
+fn the_reserve_must_carry_the_due_roster_indices() -> TestResult {
+    scene(|case, mut parts| {
+        parts.members[0].last_step_simulation_time = Some(10);
+        parts.prepared.remove(0);
+        parts.asked.remove(0);
+        parts.indices = vec![1];
+        parts.steps = 1;
+        parts.requote(case, CommunityPassObservationUseV1::Reused(reference()))?;
+        let mut input = bound_input(case, &parts)?;
+        input.pass.members.truncate(1);
+        input.pass.members[0].roster_index = 0;
+        input.pass.members[0].cmb1_digest = hash(MEMBERS[1]);
+        rebind_members(&mut input)?;
+        assert_refused(case, &parts, input);
+        Ok(())
+    })
+}
