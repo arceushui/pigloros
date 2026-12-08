@@ -144,11 +144,12 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
         with self.assertRaises(policy.PolicyError):
             policy.check_guest_cases(absent)
 
-    def test_the_judge_step_must_keep_requiring_the_cancel_cases(self):
+    def test_the_judge_step_must_keep_requiring_every_driven_case(self):
+        required = "cancel-before-release,cancel-while-running,revoked-while-running,revoked-before-admission,missing-host-feature"
         edits = {
-            "no requirement": (" --require-run cancel-before-release,cancel-while-running", ""),
-            "one case required": ("cancel-before-release,cancel-while-running", "cancel-while-running"),
-            "an extra allowance": ("control,admission,concurrent", "control,admission,concurrent,cancel"),
+            "no requirement": (f" --require-run {required}", ""),
+            "one case required": (required, required.split(",", 1)[1]),
+            "an extra allowance": ("control,concurrent", "control,concurrent,cancel"),
         }
         for name, (old, new) in edits.items():
             changed = copy.deepcopy(self.workflow)
