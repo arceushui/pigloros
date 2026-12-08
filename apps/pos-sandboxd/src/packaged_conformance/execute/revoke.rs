@@ -70,7 +70,11 @@ fn revoke_until(
     let deadline = Instant::now() + window;
     loop {
         match client.revoke(admitted.provider(), revocation, EXCHANGE_WINDOW) {
-            Err(GuestRevocationError::Unreachable(_)) if Instant::now() < deadline => {
+            Err(GuestRevocationError::Unreachable(_))
+                if deadline
+                    .checked_duration_since(Instant::now())
+                    .is_some_and(|left| !left.is_zero()) =>
+            {
                 std::thread::sleep(RETRY_PAUSE);
             }
             answered => return answered,
