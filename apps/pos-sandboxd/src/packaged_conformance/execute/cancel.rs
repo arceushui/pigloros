@@ -87,7 +87,7 @@ fn bound(
 /// passed and the exchange has not ended.
 fn may_retry(deadline: Instant, exchanged: &AtomicBool) -> bool {
     [
-        Instant::now() < deadline,
+        !deadline.saturating_duration_since(Instant::now()).is_zero(),
         !exchanged.load(Ordering::Acquire),
     ]
     .into_iter()
@@ -411,6 +411,9 @@ mod tests {
         Ok(())
     }
 
+    /// More repeats than any bounded retry makes: a loop that does not stop ends here, fast.
+    const RETRY_CAP: usize = 300;
+
     fn counting(
         calls: &Arc<Mutex<Vec<[u8; 16]>>>,
         unknown: usize,
@@ -428,7 +431,9 @@ mod tests {
                     seen.len()
                 })
                 .unwrap_or_default();
-            if seen <= unknown {
+            if seen > RETRY_CAP {
+                Err(GuestControlError::Refused(GuestRefusal::Other))
+            } else if seen <= unknown {
                 Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))
             } else {
                 Ok(AuthenticatedCancellation::from_response_for_test(
