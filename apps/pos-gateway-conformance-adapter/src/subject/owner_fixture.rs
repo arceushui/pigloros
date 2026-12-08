@@ -53,7 +53,7 @@ fn owner_registry(
 ) -> Option<KeyRegistryStateV1> {
     let mut registry = KeyRegistryStateV1::new();
     registry
-        .register_key(KeyRegistrationV1::new(
+        .register_key_for_fixture(KeyRegistrationV1::new(
             identity,
             material.material_digest(),
             Some(material.public_verification_key()),
