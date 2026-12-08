@@ -351,15 +351,12 @@ fn every_code_record() -> TestResult<Vec<u8>> {
     record(0, Some(requested), Some(readback))
 }
 
-/// Only the requested list, with no readback (status 3), so a list rule
-/// is tested alone.
 fn requested_only(requested: Vec<Value>) -> TestResult<Vec<u8>> {
     record(3, Some(requested), None)
 }
 
 #[test]
 fn rqe1_vectors_decode_and_encode_byte_for_byte() -> TestResult {
-    // Historical RQE1-A without terminal-hold properties is rejected under R17.
     assert_eq!(
         decode(&unhex(RQE1_A)?),
         Err(ProtocolError::InconsistentFields)

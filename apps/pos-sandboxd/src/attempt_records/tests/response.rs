@@ -542,8 +542,6 @@ fn a_timed_out_output_transfer_is_reissued_once() -> TestResult {
     assert_eq!(reissued.fields().cleanup, stored.fields().cleanup);
     assert_eq!(successor.response().audit[..2], first.response().audit[..]);
     assert_eq!(successor.response().release, first.response().release);
-    // At most one successor, only of a Completed response, only for an
-    // incomplete transfer; an unordered transfer is refused.
     let complete = TransferRecord {
         accepted_bytes: 70,
         complete: true,

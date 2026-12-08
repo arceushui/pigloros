@@ -612,9 +612,6 @@ fn readback_complete(requested: &[DbusProperty], readback: &[DbusProperty]) -> b
     expected == actual
 }
 
-/// A verified readback carries the expected value code of each property,
-/// exactly the requested names and `RootImagePolicy`, verified stdio
-/// properties, and the terminal-hold properties.
 fn readback_with_hold(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
     readback_verified(requested, readback) && contains_terminal_hold(readback)
 }

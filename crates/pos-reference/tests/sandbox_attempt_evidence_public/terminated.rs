@@ -1142,7 +1142,6 @@ fn tme2_r10_rule_9_the_feed_lies_within_the_released_run() -> TestResult {
         let changed = with(&vector, &[16, 2], integer(finish))?;
         assert_eq!(decode(&changed), expect(accepted), "input finish {finish}");
     }
-    // A feed recorded before `ReleaseV1` or without a start is rejected.
     assert_eq!(
         decode(&with(&unhex(TME2_F)?, &[27], vector_field(27)?)?),
         Err(ProtocolError::InconsistentFields)

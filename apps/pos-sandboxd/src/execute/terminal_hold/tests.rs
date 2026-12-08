@@ -2,9 +2,8 @@ use pos_reference::sandbox_provider_protocol::{
     CancelSource, LocalNetworkTermination, SandboxExecutionMode,
 };
 
-use super::super::{recheck_and_open, AttemptCancel, Bounds};
+use super::super::AttemptCancel;
 use super::*;
-use crate::network_removal::RemovalReport;
 use crate::terminal_capture::custody_tests::{
     require_held, terminal_fixture, terminal_fixture_with_delayed_helper_exec,
     terminal_fixture_without_payload_pidfd, TerminalFixture, EXIT_CODE, INVOCATION, SIGNALLED,
@@ -24,6 +23,7 @@ use std::sync::{Arc, Mutex};
 
 const LIMIT: Duration = Duration::from_secs(10);
 const GRACE: Duration = Duration::from_secs(3);
+const FIRST_WATCHDOG: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 enum SettleFault {
@@ -144,7 +144,6 @@ struct SupervisorScenario {
     settle: SettleFault,
     cleanup_grace: Duration,
     attempt_limit: Duration,
-    call_limit: Duration,
 }
 
 impl SupervisorScenario {
@@ -160,8 +159,7 @@ impl SupervisorScenario {
         network: NetworkObservation::None,
         settle: SettleFault::None,
         cleanup_grace: GRACE,
-        attempt_limit: LIMIT,
-        call_limit: Duration::from_secs(1),
+        attempt_limit: FIRST_WATCHDOG,
     };
 
     const PAYLOAD_EXIT: Self = Self::STANDARD;
@@ -286,7 +284,6 @@ impl SupervisorScenario {
         main_kill: MainKill::Stalls,
         processes: ProcessObservation::Untouched,
         attempt_limit: Duration::from_millis(100),
-        call_limit: Duration::from_secs(10),
         ..Self::STANDARD
     };
     const CANCELLED_AFTER_FAILED_WATCHDOG_KILL: Self = Self {
@@ -307,7 +304,6 @@ impl SupervisorScenario {
         processes: ProcessObservation::CancelAfterMainKillAttemptOnly,
         network: NetworkObservation::LocalIdle,
         attempt_limit: Duration::from_millis(100),
-        call_limit: Duration::from_secs(10),
         ..Self::STANDARD
     };
     const CANCELLED_LOCAL_DURING_WATCHDOG_FALLBACK_CONTROL_PID: Self = Self {
@@ -371,19 +367,23 @@ impl SupervisorScenario {
     };
 }
 
-fn local_attempt(attempt: &AdmittedAttempt) -> TestResult<AdmittedAttempt> {
-    Ok(
-        AdmittedAttempt::for_test(ATTEMPT, attempt.authority(), SandboxExecutionMode::Local)?
-            .with_launcher(attempt.launcher().clone()),
-    )
-}
-
 struct TestConnector {
     panics: bool,
     fail_removal: bool,
 }
 
-struct OwnerNetworkPort;
+struct OwnerNetworkPort {
+    panics: bool,
+    fail_removal: bool,
+}
+
+#[derive(Clone)]
+enum OwnerAdapter {
+    None,
+    Malformed,
+    Exchange(pos_reference::sandbox_provider_protocol::NetworkExchangePlan),
+    Idle,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("owner-path test network setup failed")]
@@ -411,8 +411,8 @@ impl crate::LocalNetworkPort for OwnerNetworkPort {
         Ok(crate::EstablishedNetwork::new(
             attempt_id,
             TestConnector {
-                panics: false,
-                fail_removal: true,
+                panics: self.panics,
+                fail_removal: self.fail_removal,
             },
         ))
     }
@@ -420,6 +420,7 @@ impl crate::LocalNetworkPort for OwnerNetworkPort {
 
 struct OwnerReleaseBarrier {
     evidence: Option<ReleaseOutcome>,
+    cancel_after_release: Option<Arc<AttemptCancel>>,
 }
 
 impl LaunchBarrier for OwnerReleaseBarrier {
@@ -442,6 +443,9 @@ impl LaunchBarrier for OwnerReleaseBarrier {
         _cgroup: crate::CgroupView<'_>,
         _network: Option<&(dyn crate::NetworkReadback + Sync)>,
     ) -> Result<(), Self::Error> {
+        if let Some(cancel) = &self.cancel_after_release {
+            cancel.cancel(CancelSource::CancelRequest);
+        }
         Ok(())
     }
 
@@ -457,22 +461,47 @@ struct OwnerExecutionHost {
     manager: crate::SystemdTransientUnitTransport,
     started: crate::SystemdVerifiedStart,
     cgroup: Mutex<Option<crate::BoundAttemptCgroup>>,
-    plan: pos_reference::sandbox_provider_protocol::NetworkExchangePlan,
-    exchange: Mutex<Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>>,
+    adapter: OwnerAdapter,
+    exchange: Mutex<Option<std::thread::JoinHandle<Option<Vec<u8>>>>>,
+    activation: tokio::sync::watch::Sender<Option<Instant>>,
+    running: Option<RunningTimeoutWitness>,
+    keep_adapter_stdio: bool,
+    held_stdio: Mutex<Vec<OwnedFd>>,
 }
 
 impl OwnerExecutionHost {
-    fn exchange_response(&self) -> TestResult<Vec<u8>> {
+    fn exchange_response(&self) -> TestResult<Option<Vec<u8>>> {
         let exchange = self
             .exchange
             .lock()
             .map_err(|_| std::io::Error::other("the unit exchange lock was poisoned"))?
-            .take()
-            .ok_or_else(|| std::io::Error::other("the unit did not use its host-service FD"))?;
+            .take();
         exchange
-            .join()
-            .map_err(|_| std::io::Error::other("the unit host-service thread panicked"))?
+            .map(|exchange| {
+                exchange
+                    .join()
+                    .map_err(|_| std::io::Error::other("the unit host-service thread panicked"))
+            })
+            .transpose()
+            .map(Option::flatten)
             .map_err(Into::into)
+    }
+
+    fn enforcement_deadline(&self, watchdog: Duration) -> TestResult<Instant> {
+        let activated = (*self.activation.borrow())
+            .ok_or_else(|| std::io::Error::other("the unit has no activation timestamp"))?;
+        Ok(activated
+            .checked_add(watchdog)
+            .and_then(|deadline| deadline.checked_add(GRACE))
+            .ok_or_else(|| std::io::Error::other("the unit enforcement deadline overflowed"))?)
+    }
+
+    fn release_adapter_stdio(&self) -> TestResult {
+        self.held_stdio
+            .lock()
+            .map_err(|_| std::io::Error::other("the held stdio lock was poisoned"))?
+            .clear();
+        Ok(())
     }
 }
 
@@ -498,6 +527,23 @@ impl crate::UnitHost for OwnerExecutionHost {
     ) -> Result<Self::Started, Self::Error> {
         let mut unit_end = None;
         for property in request.requested_properties() {
+            if self.keep_adapter_stdio
+                && matches!(
+                    property.name(),
+                    "StandardInputFileDescriptor"
+                        | "StandardOutputFileDescriptor"
+                        | "StandardErrorFileDescriptor"
+                )
+            {
+                if let crate::SystemdTransientUnitValue::StandardDescriptor(Some(descriptor)) =
+                    property.value()
+                {
+                    self.held_stdio
+                        .lock()
+                        .map_err(|_| std::io::Error::other("the held stdio lock was poisoned"))?
+                        .push(descriptor.as_fd().try_clone_to_owned()?);
+                }
+            }
             if property.name() == "ExtraFileDescriptors" {
                 if let crate::SystemdTransientUnitValue::ExtraFileDescriptors(descriptors) =
                     property.value()
@@ -510,34 +556,51 @@ impl crate::UnitHost for OwnerExecutionHost {
                 }
             }
         }
-        let unit_end = unit_end.ok_or_else(|| {
-            std::io::Error::other("the transient unit has no host-service descriptor")
-        })?;
-        let plan = self.plan.clone();
-        let exchange = std::thread::spawn(move || {
-            let mut stream = UnixStream::from(unit_end);
-            pos_reference::sandbox_provider_protocol::NetworkExchangeRequest::new(
-                &plan,
-                crate::test_fixtures::REQUEST,
-            )
-            .and_then(|request| request.write_to(&mut stream))
-            .map_err(std::io::Error::other)?;
-            let reply = pos_reference::sandbox_provider_protocol::NetworkExchangeReply::read_from(
-                &mut stream,
-                ATTEMPT,
-                &plan,
-            )
-            .map_err(std::io::Error::other)?;
-            reply
-                .response_bytes()
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| std::io::Error::other("the Local exchange failed"))
-        });
-        *self
-            .exchange
-            .lock()
-            .map_err(|_| std::io::Error::other("the unit exchange lock was poisoned"))? =
-            Some(exchange);
+        match (&self.adapter, unit_end) {
+            (OwnerAdapter::None, None) => {}
+            (OwnerAdapter::None, Some(_)) => {
+                return Err(std::io::Error::other(
+                    "an air-gapped unit received a host-service descriptor",
+                ));
+            }
+            (_, None) => {
+                return Err(std::io::Error::other(
+                    "the Local unit has no host-service descriptor",
+                ));
+            }
+            (adapter, Some(unit_end)) => {
+                let adapter = adapter.clone();
+                let exchange = std::thread::spawn(move || {
+                    let mut stream = UnixStream::from(unit_end);
+                    match adapter {
+                        OwnerAdapter::None => None,
+                        OwnerAdapter::Malformed => {
+                            stream.write_all(&[0, 0, 0, 0]).ok()?;
+                            None
+                        }
+                        OwnerAdapter::Exchange(plan) => {
+                            let request = pos_reference::sandbox_provider_protocol::
+                                NetworkExchangeRequest::new(&plan, REQUEST)
+                                .ok()?;
+                            request.write_to(&mut stream).ok()?;
+                            let reply = pos_reference::sandbox_provider_protocol::
+                                NetworkExchangeReply::read_from(&mut stream, ATTEMPT, &plan)
+                                .ok()?;
+                            reply.response_bytes().map(<[u8]>::to_vec)
+                        }
+                        OwnerAdapter::Idle => {
+                            stream.read_to_end(&mut Vec::new()).ok()?;
+                            None
+                        }
+                    }
+                });
+                *self
+                    .exchange
+                    .lock()
+                    .map_err(|_| std::io::Error::other("the unit exchange lock was poisoned"))? =
+                    Some(exchange);
+            }
+        }
         crate::SystemdVerifiedStart::for_test_request(unit_name, self.started.unit_path(), &request)
             .map_err(std::io::Error::other)
     }
@@ -559,6 +622,7 @@ impl crate::UnitHost for OwnerExecutionHost {
         cgroup: &Self::Cgroup,
     ) -> Result<(u64, Self::Evidence), Self::Error> {
         let activated = crate::launcher::clock::monotonic_ns()?;
+        self.activation.send_replace(Some(Instant::now()));
         let baseline = cgroup
             .capture_limit_events()
             .map_err(std::io::Error::other)?;
@@ -567,7 +631,8 @@ impl crate::UnitHost for OwnerExecutionHost {
             .map_err(std::io::Error::other)?;
         Ok((
             activated,
-            ReleaseResources::new(activated, baseline, effective, None),
+            ReleaseResources::new(activated, baseline, effective, None)
+                .with_runtime_timeout(self.running),
         ))
     }
 
@@ -604,10 +669,6 @@ impl crate::UnitHost for OwnerExecutionHost {
     }
 }
 
-struct NetworkBinding {
-    bound: Bound<crate::network_removal::OwnedConnector<TestConnector>>,
-}
-
 impl crate::NetworkReadback for TestConnector {
     fn readback(
         &self,
@@ -638,49 +699,6 @@ impl NetworkEndpointConnector for TestConnector {
             std::panic::resume_unwind(Box::new("the connector failed"));
         }
         std::net::TcpStream::connect_timeout(&endpoint, timeout)
-    }
-}
-
-fn network_bound(
-    observation: NetworkObservation,
-    report: &RemovalReport,
-) -> TestResult<NetworkBinding> {
-    let panics = matches!(observation, NetworkObservation::LocalServeFailure);
-    match observation {
-        NetworkObservation::None => Ok(NetworkBinding { bound: Bound::None }),
-        NetworkObservation::LocalProtocolFailure
-        | NetworkObservation::LocalServeFailure
-        | NetworkObservation::LocalIdle => {
-            let plan = crate::test_fixtures::plan()?;
-            let address = SocketAddr::from(([127, 0, 0, 1], 9));
-            let (adapter, binding, connector) = crate::test_fixtures::bound_proxy(
-                plan.clone(),
-                address,
-                TestConnector {
-                    panics,
-                    fail_removal: false,
-                },
-            )?;
-            let mut adapter = UnixStream::from(OwnedFd::from(adapter));
-            if panics {
-                pos_reference::sandbox_provider_protocol::NetworkExchangeRequest::new(
-                    &plan, REQUEST,
-                )?
-                .write_to(&mut adapter)?;
-                std::thread::spawn(move || adapter.read_to_end(&mut Vec::new()));
-            } else if matches!(observation, NetworkObservation::LocalIdle) {
-                std::thread::spawn(move || adapter.read_to_end(&mut Vec::new()));
-            } else {
-                adapter.write_all(&[0, 0, 0, 0])?;
-                drop(adapter);
-            }
-            Ok(NetworkBinding {
-                bound: Bound::Local(
-                    Box::new(binding),
-                    crate::network_removal::OwnedConnector::new(connector, report),
-                ),
-            })
-        }
     }
 }
 
@@ -715,6 +733,71 @@ fn local_remote() -> TestResult<(
     Ok((address, server))
 }
 
+fn owner_execution_inputs(
+    fixture_attempt: &AdmittedAttempt,
+    observation: NetworkObservation,
+    watchdog: Duration,
+) -> TestResult<(
+    AdmittedAttempt,
+    crate::ModePlan,
+    OwnerAdapter,
+    OwnerNetworkPort,
+)> {
+    let watchdog_ms = u64::try_from(watchdog.as_millis())?;
+    let limits = crate::test_fixtures::execution_limits(watchdog_ms);
+    match observation {
+        NetworkObservation::None => Ok((
+            fixture_attempt.clone().with_limits(limits),
+            crate::ModePlan::AirGapped,
+            OwnerAdapter::None,
+            OwnerNetworkPort {
+                panics: false,
+                fail_removal: false,
+            },
+        )),
+        NetworkObservation::LocalProtocolFailure
+        | NetworkObservation::LocalServeFailure
+        | NetworkObservation::LocalIdle => {
+            let endpoint = SocketAddr::from(([127, 0, 0, 1], 9));
+            let plan = crate::test_fixtures::plan()?;
+            let capability = crate::test_fixtures::capability(endpoint);
+            let admission = crate::test_fixtures::admission(
+                ATTEMPT,
+                crate::test_fixtures::grant_authority(),
+                [4, 5, 6],
+                vec![(plan.clone(), capability.clone())],
+            );
+            let attempt = AdmittedAttempt::for_test(
+                ATTEMPT,
+                fixture_attempt.authority(),
+                SandboxExecutionMode::Local,
+            )?
+            .with_launcher(fixture_attempt.launcher().clone())
+            .allowing(vec![capability])
+            .with_limits(limits);
+            let adapter = match observation {
+                NetworkObservation::LocalProtocolFailure => OwnerAdapter::Malformed,
+                NetworkObservation::LocalServeFailure => OwnerAdapter::Exchange(plan),
+                NetworkObservation::LocalIdle => OwnerAdapter::Idle,
+                NetworkObservation::None => {
+                    return Err("an air-gapped attempt has no Local adapter".into());
+                }
+            };
+            Ok((
+                attempt,
+                crate::ModePlan::Local {
+                    admission: Box::new(admission),
+                },
+                adapter,
+                OwnerNetworkPort {
+                    panics: matches!(observation, NetworkObservation::LocalServeFailure),
+                    fail_removal: false,
+                },
+            ))
+        }
+    }
+}
+
 struct SupervisorRun {
     execution: Result<SystemdExecution, SystemdFailure>,
     unpinned: bool,
@@ -743,14 +826,8 @@ async fn run_supervisor(
         release,
         mut processes,
     } = fixture;
-    let (store_root, store) = capture_store()?;
-    let report = RemovalReport::default();
-    let NetworkBinding { bound } = network_bound(scenario.network, &report)?;
-    let cancel = AttemptCancel::new();
-    let signal = cancel.signal();
-    if scenario.cancel_before_capture {
-        cancel.cancel(CancelSource::CancelRequest);
-    }
+    let (store_root, capture_store) = capture_store()?;
+    let cancel = Arc::new(AttemptCancel::new());
     let running = if scenario.service.needs_running_witness() {
         Some(
             manager
@@ -761,34 +838,35 @@ async fn run_supervisor(
     } else {
         None
     };
-    let evidence = ReleaseResources::new(
-        crate::launcher::clock::monotonic_ns()?,
-        cgroup.capture_limit_events()?,
-        cgroup.read_effective_limits()?,
-        None,
-    )
-    .with_runtime_timeout(running);
-    let (_, stdio, channels) = recheck_and_open(&attempt, || Ok(checked_root(&attempt)))?;
-    let held_stdio = scenario.keep_adapter_stdio.then_some(stdio);
     if matches!(scenario.capture, CaptureObservation::HoldSettledResult) {
         processes.hold_settled_result();
     }
     let control_pid_gate = processes.control_pid_gate();
     let result_gate = processes.settled_result_gate();
-    let deadline = Instant::now() + scenario.attempt_limit;
-    let released = ReleasedUnit {
-        active: ActiveAttempt::record(attempt, deadline, [0x62; 32]),
+    let (attempt, mode, adapter, network) =
+        owner_execution_inputs(&attempt, scenario.network, scenario.attempt_limit)?;
+    let recheck_attempt = attempt.clone();
+    let (activation, activation_rx) = tokio::sync::watch::channel(None);
+    let host = OwnerExecutionHost {
+        manager: manager.clone(),
         started,
-        cgroup,
-        evidence,
-        bound,
-        store,
-        bounds: Bounds {
-            deadline,
-            call: scenario.call_limit,
-        },
-        cancel: signal,
-        channels,
+        cgroup: Mutex::new(Some(cgroup)),
+        adapter,
+        exchange: Mutex::new(None),
+        activation,
+        running,
+        keep_adapter_stdio: scenario.keep_adapter_stdio,
+        held_stdio: Mutex::new(Vec::new()),
+    };
+    let mut barrier = OwnerReleaseBarrier {
+        evidence: Some(release),
+        cancel_after_release: scenario.cancel_before_capture.then(|| Arc::clone(&cancel)),
+    };
+    let job = ExecuteJob {
+        attempt,
+        mode,
+        capture_store,
+        cancel: cancel.signal(),
     };
     let seconds = Duration::from_secs;
     let cleanup = CleanupBudget::new(
@@ -799,7 +877,14 @@ async fn run_supervisor(
         LIMIT,
     )?;
     let started_at = Instant::now();
-    let execution = Box::pin(manager.supervise_terminal_hold(released, release, cleanup, &report));
+    let execution = manager.execute_terminal_hold(
+        &host,
+        &mut barrier,
+        &network,
+        job,
+        move || Ok(checked_root(&recheck_attempt)),
+        cleanup,
+    );
     let (execution, observations) = tokio::join!(
         execution,
         observe_run(
@@ -808,11 +893,15 @@ async fn run_supervisor(
             &cancel,
             control_pid_gate,
             result_gate,
-            deadline,
+            activation_rx,
+            scenario.attempt_limit,
         ),
     );
     let completed_at = Instant::now();
-    drop((store_root, held_stdio));
+    let enforcement = host.enforcement_deadline(scenario.attempt_limit)?;
+    let _exchange_response = host.exchange_response()?;
+    host.release_adapter_stdio()?;
+    drop(store_root);
     finish_supervisor_run(
         execution,
         observations,
@@ -820,7 +909,7 @@ async fn run_supervisor(
         started_at,
         completed_at,
         running,
-        deadline,
+        enforcement,
     )
 }
 
@@ -860,7 +949,8 @@ async fn observe_run(
     cancel: &AttemptCancel,
     control_pid_gate: Arc<crate::terminal_capture::custody_tests::ControlPidGate>,
     result_gate: Arc<crate::terminal_capture::custody_tests::SettledResultGate>,
-    deadline: Instant,
+    activation: tokio::sync::watch::Receiver<Option<Instant>>,
+    watchdog: Duration,
 ) -> std::io::Result<(Option<Instant>, Option<Instant>)> {
     let (stop_seen, capture_release_at) = tokio::join!(
         observe_processes(scenario.processes, processes, cancel),
@@ -869,7 +959,8 @@ async fn observe_run(
             cancel,
             control_pid_gate,
             result_gate,
-            deadline,
+            activation,
+            watchdog,
         ),
     );
     if scenario.processes.expects_stop_call() {
@@ -902,9 +993,6 @@ async fn fixture_for(
         MainKill::Acknowledged => {}
         MainKill::Fails => fixture.processes.fail_main_kill(),
         MainKill::Stalls => fixture.processes.stall_main_kill(),
-    }
-    if !matches!(scenario.network, NetworkObservation::None) {
-        fixture.attempt = local_attempt(&fixture.attempt)?;
     }
     match scenario.settle {
         SettleFault::None => {}
@@ -1004,7 +1092,8 @@ async fn observe_capture(
     cancel: &AttemptCancel,
     control_pid_gate: Arc<crate::terminal_capture::custody_tests::ControlPidGate>,
     result_gate: Arc<crate::terminal_capture::custody_tests::SettledResultGate>,
-    enforcement: Instant,
+    mut activation: tokio::sync::watch::Receiver<Option<Instant>>,
+    watchdog: Duration,
 ) -> std::io::Result<Option<Instant>> {
     match observation {
         CaptureObservation::None => Ok(None),
@@ -1016,7 +1105,18 @@ async fn observe_capture(
         }
         CaptureObservation::ReleaseControlPidAfterEnforcement => {
             control_pid_gate.wait_until_entered(LIMIT).await?;
-            tokio::time::sleep_until((enforcement + Duration::from_millis(25)).into()).await;
+            let activation_time = *activation
+                .wait_for(Option::is_some)
+                .await
+                .map_err(std::io::Error::other)?;
+            let activated = activation_time
+                .ok_or_else(|| std::io::Error::other("the owner did not record activation"))?;
+            let enforcement = activated
+                .checked_add(watchdog)
+                .and_then(|deadline| deadline.checked_add(GRACE))
+                .and_then(|deadline| deadline.checked_add(Duration::from_millis(100)))
+                .ok_or_else(|| std::io::Error::other("the enforcement deadline overflowed"))?;
+            tokio::time::sleep_until(enforcement.into()).await;
             let released_at = Instant::now();
             control_pid_gate.release();
             Ok(Some(released_at))
@@ -1125,17 +1225,26 @@ async fn the_execute_owner_reports_failed_removal_after_a_successful_local_excha
         capture_store,
         cancel: cancel.signal(),
     };
+    let (activation, _) = tokio::sync::watch::channel(None);
     let host = OwnerExecutionHost {
         manager: manager.clone(),
         started: started.clone(),
         cgroup: Mutex::new(Some(cgroup)),
-        plan,
+        adapter: OwnerAdapter::Exchange(plan),
         exchange: Mutex::new(None),
+        activation,
+        running: None,
+        keep_adapter_stdio: false,
+        held_stdio: Mutex::new(Vec::new()),
     };
     let mut barrier = OwnerReleaseBarrier {
         evidence: Some(release),
+        cancel_after_release: None,
     };
-    let network = OwnerNetworkPort;
+    let network = OwnerNetworkPort {
+        panics: false,
+        fail_removal: true,
+    };
     let seconds = Duration::from_secs;
     let cleanup = CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
     let execution = manager.execute_terminal_hold(
@@ -1150,7 +1259,9 @@ async fn the_execute_owner_reports_failed_removal_after_a_successful_local_excha
         tokio::join!(execution, processes.finish_after_retirement(false, LIMIT),);
     process_result?;
     let execution = execution.map_err(|failure| failure.error)?;
-    let response = host.exchange_response()?;
+    let response = host
+        .exchange_response()?
+        .ok_or("the unit did not receive a Local response")?;
     assert_eq!(response, crate::test_fixtures::RESPONSE);
     assert_eq!(
         remote

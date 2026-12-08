@@ -156,8 +156,6 @@ impl AttemptRecords {
         &self,
         transfer: Option<TransferRecord>,
     ) -> Result<TransferRecord, EvidenceFault> {
-        // The stored TME2 must be a first one (no predecessor): R9 §4.7
-        // then gives it no output transfer.
         let reissuable = self
             .termination
             .fields()
