@@ -1,10 +1,11 @@
 use ciborium::value::Value;
 use pos_conformance::{
-    AdmissionGrantV1, LaunchPolicyV1, SandboxCancelRequestV1, SandboxCancelResponseV1,
-    SandboxDescribeRequestV1, SandboxDescribeResponseV1, SandboxExecuteRequestV1,
-    SandboxLocalErrorV1, SandboxPayloadChunkV1, SandboxProviderErrorV1, SandboxProviderManifestV1,
-    SandboxProviderReceiptV1, SandboxProviderResultV1, SandboxReconcileRequestV1,
-    SandboxReconcileResponseV1, SandboxSyscallSetV1, SignedImageManifestV1,
+    AdmissionGrantV1, LaunchPolicyV1, SandboxCancelRecordedV1, SandboxCancelRequestV1,
+    SandboxCancelResponseV1, SandboxDescribeRequestV1, SandboxDescribeResponseV1,
+    SandboxExecuteRequestV1, SandboxLocalErrorV1, SandboxPayloadChunkV1, SandboxProviderErrorV1,
+    SandboxProviderManifestV1, SandboxProviderReceiptV1, SandboxProviderResultV1,
+    SandboxReconcileRequestV1, SandboxReconcileResponseV1, SandboxSyscallSetV1,
+    SignedImageManifestV1,
 };
 use pos_reference::sandbox_provider_protocol as independent;
 
@@ -20,6 +21,7 @@ enum Record {
     Sdy1,
     Scq1,
     Scy1,
+    Sca1,
     Srq1,
     Sry1,
     Sle1,
@@ -32,7 +34,7 @@ enum Record {
 }
 
 impl Record {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Spm1,
         Self::Scs1,
         Self::Lps1,
@@ -41,6 +43,7 @@ impl Record {
         Self::Sdy1,
         Self::Scq1,
         Self::Scy1,
+        Self::Sca1,
         Self::Srq1,
         Self::Sry1,
         Self::Sle1,
@@ -62,6 +65,7 @@ impl Record {
             Self::Sdy1 => "sdy1",
             Self::Scq1 => "scq1",
             Self::Scy1 => "scy1",
+            Self::Sca1 => "sca1",
             Self::Srq1 => "srq1",
             Self::Sry1 => "sry1",
             Self::Sle1 => "sle1",
@@ -88,6 +92,7 @@ impl Record {
             Self::Sdy1 => include_bytes!("../vectors/sandbox-provider-v1/sdy1.cbor"),
             Self::Scq1 => include_bytes!("../vectors/sandbox-provider-v1/scq1.cbor"),
             Self::Scy1 => include_bytes!("../vectors/sandbox-provider-v1/scy1.cbor"),
+            Self::Sca1 => include_bytes!("../vectors/sandbox-provider-v1/sca1.cbor"),
             Self::Srq1 => include_bytes!("../vectors/sandbox-provider-v1/srq1.cbor"),
             Self::Sry1 => include_bytes!("../vectors/sandbox-provider-v1/sry1.cbor"),
             Self::Sle1 => include_bytes!("../vectors/sandbox-provider-v1/sle1.cbor"),
@@ -110,6 +115,7 @@ impl Record {
             Self::Sdy1 => SandboxDescribeResponseV1::from_canonical_cbor(bytes).is_ok(),
             Self::Scq1 => SandboxCancelRequestV1::from_canonical_cbor(bytes).is_ok(),
             Self::Scy1 => SandboxCancelResponseV1::from_canonical_cbor(bytes).is_ok(),
+            Self::Sca1 => SandboxCancelRecordedV1::from_canonical_cbor(bytes).is_ok(),
             Self::Srq1 => SandboxReconcileRequestV1::from_canonical_cbor(bytes).is_ok(),
             Self::Sry1 => SandboxReconcileResponseV1::from_canonical_cbor(bytes).is_ok(),
             Self::Sle1 => SandboxLocalErrorV1::from_canonical_cbor(bytes).is_ok(),
@@ -132,6 +138,7 @@ impl Record {
             Self::Sdy1 => independent::SandboxDescribeResponse::from_canonical_cbor(bytes).is_ok(),
             Self::Scq1 => independent::SandboxCancelRequest::from_canonical_cbor(bytes).is_ok(),
             Self::Scy1 => independent::SandboxCancelResponse::from_canonical_cbor(bytes).is_ok(),
+            Self::Sca1 => independent::SandboxCancelRecorded::from_canonical_cbor(bytes).is_ok(),
             Self::Srq1 => independent::SandboxReconcileRequest::from_canonical_cbor(bytes).is_ok(),
             Self::Sry1 => independent::SandboxReconcileResponse::from_canonical_cbor(bytes).is_ok(),
             Self::Sle1 => independent::SandboxLocalError::from_canonical_cbor(bytes).is_ok(),

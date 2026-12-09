@@ -5,8 +5,8 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
 
 use super::{
-    adapter_configuration, export_files, guest_limits, run_stage, write_export, DefectOption,
-    StageCase, GUEST_BOUNDS, GUEST_LIMITS,
+    export_files, guest_limits, run_stage, write_export, DefectOption, StageCase, GUEST_BOUNDS,
+    GUEST_LIMITS,
 };
 use crate::packaged_conformance::{
     describe, release, run_mode, ConformanceError, Mode, SynchronousMode,
@@ -243,23 +243,44 @@ fn a_defect_option_stages_a_refused_installation_or_is_refused_itself() -> TestR
 }
 
 #[test]
-fn stager_options_are_read_once_in_order_and_never_forwarded() {
-    let configure = |words: &[&str]| {
-        let arguments = words.iter().map(OsString::from).collect::<Vec<_>>();
-        adapter_configuration(&arguments)
+fn stager_options_are_parsed_in_order_and_not_forwarded_to_the_adapter() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let options = ["--cpu-quota=500", "--host-feature-failed", "honest"].map(str::to_owned);
+    let case = StageCase::from_arguments(&unstageable_arguments(directory.path(), &options)?)?;
+    assert_eq!(case.cpu_quota, 500);
+    assert_eq!(case.defect, DefectOption::HostFeatureFailed);
+    assert_eq!(case.adapter_arguments, ["honest"]);
+    Ok(())
+}
+
+#[test]
+fn stager_options_are_read_once_in_order_and_never_forwarded() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let configure = |words: &[&str]| -> TestResult<Result<(), ConformanceError>> {
+        let options = words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>();
+        Ok(run_stage(
+            &unstageable_arguments(directory.path(), &options)?,
+            io::empty(),
+            &mut Vec::new(),
+        ))
     };
-    let ordered = configure(&["--cpu-quota=500", "--host-feature-failed", "honest"]);
+    let ordered = configure(&["--cpu-quota=500", "--host-feature-failed", "honest"])?;
     assert!(
-        matches!(ordered, Ok((500, 1, DefectOption::HostFeatureFailed, ref rest)) if rest == &["honest"])
+        matches!(&ordered, Err(ConformanceError::Stage(reason)) if reason.contains("GPT")),
+        "{ordered:?}"
     );
     let concurrent = configure(&[
         "--cpu-quota=500",
         "--concurrent=3",
         "--host-feature-failed",
         "honest",
-    ]);
+    ])?;
     assert!(
-        matches!(concurrent, Ok((500, 3, DefectOption::HostFeatureFailed, ref rest)) if rest == &["honest"])
+        matches!(&concurrent, Err(ConformanceError::Stage(reason)) if reason.contains("GPT")),
+        "{concurrent:?}"
     );
     for refused in [
         &["--revoked-reviewer-key=", "honest"][..],
@@ -271,11 +292,13 @@ fn stager_options_are_read_once_in_order_and_never_forwarded() {
         &["honest", "--host-feature-failed"],
         &["honest", "--revoked-reviewer-key=/k"],
     ] {
+        let outcome = configure(refused)?;
         assert!(
-            matches!(configure(refused), Err(ConformanceError::StageUsage)),
-            "{refused:?}"
+            matches!(outcome, Err(ConformanceError::StageUsage)),
+            "{refused:?}: {outcome:?}"
         );
     }
+    Ok(())
 }
 
 #[test]
