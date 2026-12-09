@@ -7,11 +7,14 @@ use std::time::Duration;
 
 use pos_core::{
     ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
-    ConsentLeaseGenerationV1,
+    ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
 };
 
 use super::{read_in_consent_snapshot, ConsentSnapshotErrorV1};
 use crate::sqlite::SqliteStore;
+
+const QUARANTINED: ConsentAuthorityStateV1 =
+    ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown);
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Refused<E> = ConsentSnapshotErrorV1<E>;
@@ -72,7 +75,7 @@ fn a_different_generation_quarantines_before_the_read() -> TestResult {
             )
         );
         assert!(store.conn.is_autocommit());
-        assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+        assert_eq!(authority.state(), QUARANTINED);
     }
     Ok(())
 }
@@ -85,7 +88,7 @@ fn a_missing_row_quarantines() -> TestResult {
         probe(&store, &authority).0,
         Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
     );
-    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    assert_eq!(authority.state(), QUARANTINED);
     Ok(())
 }
 
@@ -98,7 +101,7 @@ fn an_unreadable_generation_quarantines() -> TestResult {
         probe(&store, &authority).0,
         Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
     );
-    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    assert_eq!(authority.state(), QUARANTINED);
     Ok(())
 }
 
@@ -106,7 +109,7 @@ fn an_unreadable_generation_quarantines() -> TestResult {
 fn a_quarantined_authority_never_reaches_the_store() -> TestResult {
     let store = store_at(3)?;
     let authority = leased(3)?;
-    authority.quarantine();
+    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
     assert_eq!(
         probe(&store, &authority),
         (
@@ -327,7 +330,7 @@ fn a_transaction_already_open_quarantines_and_is_left_alone() -> TestResult {
         )
     );
     assert!(!store.conn.is_autocommit());
-    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    assert_eq!(authority.state(), QUARANTINED);
     store.conn.execute_batch("ROLLBACK")?;
     Ok(())
 }
@@ -346,7 +349,7 @@ fn a_snapshot_read_that_fails_without_contention_quarantines() -> TestResult {
         )
     );
     assert!(store.conn.is_autocommit());
-    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    assert_eq!(authority.state(), QUARANTINED);
     Ok(())
 }
 
@@ -357,7 +360,7 @@ fn a_quarantine_during_the_read_refuses_its_value() -> TestResult {
     let clone = authority.clone();
     let result: Result<u8, Refused<&str>> =
         read_in_consent_snapshot(&store, &authority, &mut no_sleep, |_| {
-            clone.quarantine();
+            clone.quarantine(ConsentQuarantineCauseV1::Unknown);
             Ok(1)
         });
     assert_eq!(
@@ -375,7 +378,7 @@ fn a_quarantine_during_a_failing_read_reports_the_quarantine() -> TestResult {
     let clone = authority.clone();
     let result: Result<u8, Refused<&str>> =
         read_in_consent_snapshot(&store, &authority, &mut no_sleep, |_| {
-            clone.quarantine();
+            clone.quarantine(ConsentQuarantineCauseV1::Unknown);
             Err("read failed")
         });
     assert_eq!(
@@ -399,7 +402,7 @@ fn a_bound_permit_refuses_an_unshared_authority() -> TestResult {
             false
         )
     );
-    assert_eq!(unshared.state(), ConsentAuthorityStateV1::Quarantined);
+    assert_eq!(unshared.state(), QUARANTINED);
     Ok(())
 }
 
@@ -417,7 +420,7 @@ fn a_bound_permit_refuses_another_leased_authority_of_the_same_generation() -> T
             false
         )
     );
-    assert_eq!(other.state(), ConsentAuthorityStateV1::Quarantined);
+    assert_eq!(other.state(), QUARANTINED);
     assert_eq!(probe(&store, &bound), (Ok(7), true, true));
     assert_eq!(bound.state(), ConsentAuthorityStateV1::Serving);
     Ok(())
@@ -488,7 +491,7 @@ fn a_rollback_that_fails_quarantines_the_authority() -> TestResult {
         result,
         Err(Refused::Authority(ConsentAuthorityErrorV1::Quarantined))
     );
-    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    assert_eq!(authority.state(), QUARANTINED);
     Ok(())
 }
 
@@ -508,7 +511,7 @@ fn a_stored_value_that_is_not_one_valid_row_fences() -> TestResult {
         probe(&store, &authority).0,
         Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
     );
-    assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+    assert_eq!(authority.state(), QUARANTINED);
     Ok(())
 }
 
@@ -527,7 +530,7 @@ fn generations_at_the_signed_boundary_compare_exactly() -> TestResult {
                 false
             )
         );
-        assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+        assert_eq!(authority.state(), QUARANTINED);
     }
     Ok(())
 }
