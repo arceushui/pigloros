@@ -4,8 +4,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt as _;
 
 use super::{
-    describe, exercise, exit_status, release, removal_line, report_line, run, runtime,
-    ConformanceCase, ConformanceError, ImageActivationError, Release, SynchronousMode,
+    concurrent_attempts, describe, exercise, exit_status, release, removal_line, report_line, run,
+    runtime, ConformanceCase, ConformanceError, ImageActivationError, Release, SynchronousMode,
     SystemdAttemptRegistryError,
 };
 
@@ -360,4 +360,14 @@ fn the_runtime_has_a_time_driver() -> TestResult {
 fn endpoint_recovery_without_arguments_asks_the_production_recovery() {
     let outcome = SynchronousMode::RecoverEndpoints.run(&[], io::empty(), &mut Vec::new());
     assert!(matches!(outcome, Err(ConformanceError::RuntimeRecovery(_))));
+}
+
+#[test]
+fn a_concurrent_count_is_a_canonical_two_to_eight() {
+    for count in ["2", "3", "8"] {
+        assert_eq!(concurrent_attempts(count), count.parse().ok(), "{count}");
+    }
+    for count in ["", "0", "1", "9", "+8", "08", "-1", "x", "256", " 2"] {
+        assert_eq!(concurrent_attempts(count), None, "{count}");
+    }
 }

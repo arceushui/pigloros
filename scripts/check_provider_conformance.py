@@ -51,17 +51,32 @@ row `act<TAB>ACT<TAB>delivered`, ACT being the manifest's act, and for the
 broker kill also the row `broker<TAB>restarted`. Without it the case fails as
 `no_evidence`; any other content is `malformed_evidence`. The execute report's
 `release1` row must say `absent` for a cancel before release and `present` for
-a cancel or a revoke while running, else the case fails as `release_state`.
+a cancel or a revoke while running, else the case fails as `release_state`. A revoke
+also adds the row `revoke<TAB>AGR1<TAB>RCU1_REQUEST<TAB>RCA1_DIGEST<TAB>cancelled`. AGR1 is
+the digest of the execute report's own `agr1` row, RCU1_REQUEST the request identity of the
+revocation (32 hex digits) and RCA1_DIGEST the BLAKE3 of the signed RCA1 frame as received, not
+the record's own self-digest (64 hex digits): the revocation, with no cancellation request
+before it, is what ended the attempt cancelled.
 
 A concurrent case holds no execute files of its own. It holds one directory
 `attempt-N` (N from 1 to the manifest's attempts) per attempt, each with the
-four execute files above and `interval`, and the case-level `timings` and
-`leftovers`. `interval` is the one row `interval<TAB>START_NS<TAB>END_NS`: the
-guest's monotonic clock when the attempt was admitted and when it ended, as
-canonical integers (digits, no leading zero, at most 19 digits) with START
-less than END. The judge sweeps the eight intervals itself and requires all of
-them to share one instant (ends before starts at an equal time), or the case
-fails as `serialized`. Every attempt is judged against the case's expectation
+four execute files above and `interval`, and the case-level `timings`,
+`leftovers` and `live`. `interval` is the one row
+`interval<TAB>START_NS<TAB>END_NS<TAB>ATTEMPT_HEX32`: the guest's monotonic
+clock when the attempt's exchange began and when it ended, as canonical
+integers (digits, no leading zero, at most 19 digits) with START less than END,
+and the attempt's identity (32 lower-case hex digits). It spans the whole
+exchange, transport included, so it does not show the attempts running at once.
+`live` is the guest manager's own journal of the attempt units (PID 1's
+`pigloros-attempt-HEX32` lines, in its monotonic clock): the unit's `Started`
+line and the first of its `Main process exited`, `Deactivated successfully` or
+`Failed with result` lines mark when an attempt was running. The judge requires
+exactly one unit, named `pigloros-attempt-` and the attempt identity, for each
+attempt the intervals report, each with a start and an end (a unit that no
+attempt reported, or an attempt without a unit, is malformed evidence), and
+sweeps both the intervals and the live spans itself: all of each must share
+one instant (ends before starts at an equal time), or the case fails as
+`serialized`. Every attempt is judged against the case's expectation
 and the attempts must name distinct identities (the AGR1 digest).
 
 A case without a directory is listed as `not run` with its reason when its
@@ -92,7 +107,7 @@ MAX_EVIDENCE_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 # The SHA-256 of the canonical JSON (sorted keys, no spaces) of the committed
 # provider-cases-v1.json: the 19 cases this judge is written for.
-PINNED_SHA256 = "ffddf44b877ddf41b0ec1dc911d907a956844c10c8e2c44653feef066ec37261"
+PINNED_SHA256 = "4af06c3b30babe948c9d682eeb3220d906365fab23ec06f8fc6b5e86c5829f91"
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 HEX = re.compile(r"^[0-9a-f]+$")
 IDENTIFIER = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -113,8 +128,8 @@ SINGLE_EXECUTE = "single-execute"
 CONCURRENT = "concurrent"
 # The runners whose cases stay `not run` until the guest records evidence for them.
 NOT_RUN_REASONS = {
-    "control": "the guest recorded no control exchange (revoke, broker crash)",
-    "admission": "the guest recorded no refusal before any attempt (revocation, feature)",
+    "control": "the guest recorded no control exchange",
+    "admission": "the guest recorded no refusal before any attempt",
     CONCURRENT: "the guest recorded no concurrent attempts",
 }
 SHOWN_LIMIT = 200
@@ -409,9 +424,21 @@ def _not_run(case: dict[str, Any]) -> dict[str, Any]:
     return {"id": case["id"], "status": "not run", "runner": case["runner"], "reason": reason}
 
 
-def _act_rows(act: str) -> list[str]:
-    rows = [f"act\t{act}\tdelivered"]
-    return rows + ["broker\trestarted"] if act == "broker-kill" else rows
+def _act_shown(act: str, agr1: str | None, rows: list[str]) -> bool:
+    """Whether `rows` show `act` delivered, and for a revoke the cancellation it caused."""
+    expected = [f"act\t{act}\tdelivered"]
+    if act == "revoke":
+        fields = rows[1].split("\t") if len(rows) == 2 else []
+        revoke = (
+            len(fields) == 5
+            and fields[0] == "revoke"
+            and fields[1] == agr1
+            and REQUEST.match(fields[2]) is not None
+            and DIGEST.match(fields[3]) is not None
+            and fields[4] == "cancelled"
+        )
+        return rows[:1] == expected and revoke
+    return rows == expected + (["broker\trestarted"] if act == "broker-kill" else [])
 
 
 def judge_case(
@@ -431,7 +458,7 @@ def judge_case(
     try:
         report = parse_report(lines)
         leaked = None if leftovers is None else parse_leftovers(leftovers)
-        if case["act"] is not None and act != _act_rows(case["act"]):
+        if case["act"] is not None and not _act_shown(case["act"], report.get("agr1"), act):
             raise EvidenceError(f"the act-report does not show {case['act']} delivered")
     except EvidenceError as error:
         return _failed(verdict, "malformed_evidence", str(error)[:SHOWN_LIMIT])
@@ -485,15 +512,52 @@ def _parse_ns(value: str) -> int:
     return int(value)
 
 
-def parse_interval(lines: list[str]) -> tuple[int, int]:
-    """The monotonic start and end of one attempt, from the one `interval` row."""
+def parse_interval(lines: list[str]) -> tuple[int, int, str]:
+    """The monotonic start and end of one attempt and its attempt identity, from the one row."""
     fields = lines[0].split("\t") if len(lines) == 1 else []
-    if len(fields) != 3 or fields[0] != "interval":
-        raise EvidenceError("interval is not the one row `interval<TAB>START_NS<TAB>END_NS`")
+    if len(fields) != 4 or fields[0] != "interval" or not REQUEST.match(fields[3]):
+        raise EvidenceError(
+            "interval is not the one row `interval<TAB>START_NS<TAB>END_NS<TAB>ATTEMPT_HEX32`"
+        )
     start, end = _parse_ns(fields[1]), _parse_ns(fields[2])
     if start >= end:
         raise EvidenceError("interval does not end after it starts")
-    return start, end
+    return start, end, fields[3]
+
+
+LIVE_MOMENT = r"^\[\s*(\d+)\.(\d{6})\] \S+ systemd\[1\]: "
+LIVE_UNIT = r"(pigloros-attempt-[0-9a-f]{32})\.service"
+LIVE_START = re.compile(LIVE_MOMENT + r"Started " + LIVE_UNIT + r"\.$")
+LIVE_END = re.compile(
+    LIVE_MOMENT + LIVE_UNIT + r": (?:Main process exited|Deactivated successfully|Failed with result)"
+)
+
+
+def parse_live(lines: list[str], identities: list[str]) -> list[tuple[int, int]]:
+    """The microsecond span in which each attempt unit ran, from the manager's journal lines.
+
+    The units must be exactly those of the attempt identities the attempts reported.
+    """
+    starts: dict[str, int] = {}
+    ends: dict[str, int] = {}
+    for line in lines:
+        for pattern, moments in ((LIVE_START, starts), (LIVE_END, ends)):
+            found = pattern.match(line)
+            if found:
+                moments.setdefault(found[3], int(found[1]) * 1_000_000 + int(found[2]))
+    if set(starts) != set(ends):
+        raise EvidenceError("live has an attempt unit without a start or an end")
+    expected = {f"pigloros-attempt-{identity}" for identity in identities}
+    if len(expected) != len(identities):
+        raise EvidenceError("the attempts share an attempt identity")
+    for unit in sorted(set(starts) - expected):
+        raise EvidenceError(f"live shows the unit {unit}, which no attempt reported")
+    for unit in sorted(expected - set(starts)):
+        raise EvidenceError(f"live shows no unit {unit} for a reported attempt")
+    spans = [(starts[unit], ends[unit]) for unit in starts]
+    if any(start >= end for start, end in spans):
+        raise EvidenceError("live has an attempt unit that does not end after it starts")
+    return spans
 
 
 def max_overlap(intervals: list[tuple[int, int]]) -> int:
@@ -509,7 +573,7 @@ def max_overlap(intervals: list[tuple[int, int]]) -> int:
 def judge_concurrent(
     case: dict[str, Any],
     attempts: list[dict[str, list[str] | None]],
-    leftovers: list[str] | None,
+    case_files: dict[str, list[str] | None],
 ) -> dict[str, Any]:
     """The verdict of a case that runs several attempts at once."""
     verdict: dict[str, Any] = {"id": case["id"]}
@@ -518,20 +582,25 @@ def judge_concurrent(
     if len(reported) != case["attempts"] or len(timed) != case["attempts"]:
         shown = f"{len(reported)} reports and {len(timed)} intervals of {case['attempts']}"
         return _failed(verdict, "no_evidence", shown)
+    if case_files["live"] is None:
+        return _failed(verdict, "no_evidence", "the guest recorded no live attempt units")
+    leftovers = case_files["leftovers"]
     try:
         reports = [parse_report(lines) for lines in reported]
         leaked = None if leftovers is None else parse_leftovers(leftovers)
         intervals = [parse_interval(lines) for lines in timed]
+        live = parse_live(case_files["live"], [identity for _, _, identity in intervals])
     except EvidenceError as error:
         return _failed(verdict, "malformed_evidence", str(error)[:SHOWN_LIMIT])
-    return _judge_concurrent(verdict, case, reports, max_overlap(intervals), leaked)
+    peaks = (max_overlap([(start, end) for start, end, _ in intervals]), max_overlap(live))
+    return _judge_concurrent(verdict, case, reports, peaks, leaked)
 
 
 def _judge_concurrent(
     verdict: dict[str, Any],
     case: dict[str, Any],
     reports: list[dict[str, Any]],
-    peak: int,
+    peaks: tuple[int, int],
     leaked: list[str] | None,
 ) -> dict[str, Any]:
     for index, report in enumerate(reports, 1):
@@ -541,9 +610,10 @@ def _judge_concurrent(
     identities = {report.get("agr1") for report in reports}
     if len(identities) != len(reports):
         return _failed(verdict, "attempt_identity", "attempts share an identity")
-    if peak != case["attempts"]:
-        shown = f"at most {peak} of {case['attempts']} attempts overlapped"
-        return _failed(verdict, "serialized", shown)
+    for peak, what in zip(peaks, ("exchanges", "live attempts")):
+        if peak != case["attempts"]:
+            shown = f"at most {peak} of {case['attempts']} {what} overlapped"
+            return _failed(verdict, "serialized", shown)
     return _cleanup_verdict(verdict, leaked, None)
 
 
@@ -630,7 +700,7 @@ def _read_attempts(case_fd: int, case: dict[str, Any]) -> list[dict[str, list[st
 
 def _read_case_files(case_fd: int, case: dict[str, Any]) -> dict[str, Any]:
     if case["runner"] == CONCURRENT:
-        names = ("timings", "leftovers")
+        names = ("timings", "leftovers", "live")
         files: dict[str, Any] = _read_files(case_fd, names, (), _attempt_names(case))
         return {**files, "attempts": _read_attempts(case_fd, case)}
     names = (EXECUTE_REPORT, "timings", "leftovers")
@@ -672,7 +742,7 @@ def _judge_files(case: dict[str, Any], files: dict[str, Any] | None) -> dict[str
     if case["runner"] != CONCURRENT and files[EXECUTE_REPORT] is None:
         return _failed({"id": case["id"]}, "no_evidence", "the guest recorded no execute-report")
     if case["runner"] == CONCURRENT:
-        return judge_concurrent(case, files["attempts"], files["leftovers"])
+        return judge_concurrent(case, files["attempts"], files)
     return judge_case(case, files[EXECUTE_REPORT], files["leftovers"], files.get("act-report"))
 
 

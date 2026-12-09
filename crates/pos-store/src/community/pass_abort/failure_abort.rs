@@ -177,7 +177,7 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// The call itself, inside the context's guard.
-    fn abort_failure_in_context(
+    pub(in crate::community) fn abort_failure_in_context(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
         context: CommunityQuarantineContextV1<'_>,
