@@ -6,6 +6,8 @@ use pos_store::sqlite::owner_store_adapters::{
     latest_subject_field_event_id, subject_root_timeline,
 };
 
+use pos_store::subject_data_consumer::PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
+
 use super::*;
 use crate::command::Command;
 use crate::test_support::{software_device, Failure, Installed, SoftEnv, TestResult};
@@ -81,6 +83,7 @@ fn append_after(
             timeline,
             epoch,
             tag: TAG,
+            selector: SubjectFieldSelectorV1::PersonaPreferenceWeights,
             plaintext,
         };
         append_owner_subject_field(
@@ -196,6 +199,7 @@ fn the_retry_identity_binds_the_subject_the_tag_the_predecessor_and_the_plaintex
         timeline: TimelineId::new(),
         epoch: 1,
         tag,
+        selector: SubjectFieldSelectorV1::PersonaPreferenceWeights,
         plaintext,
     };
     let identity = retry_identity(&target(subject, "tag", b"value"), predecessor);

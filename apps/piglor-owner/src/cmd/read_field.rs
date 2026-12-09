@@ -21,16 +21,22 @@ use crate::subject;
 /// Returns the first refusal; standard output stays empty on every failure.
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     require_redirected_stdout(env)?;
-    require_registered_tag(request)?;
+    let (_, selector) = registered_field(request.tag.as_deref())?;
     let plaintext = Session::with(env, request, |env, session| {
-        read_plaintext(env, session, request)
+        read_plaintext(env, session, request, selector)
     })?;
     write_output(env, &plaintext)
 }
 
-fn require_registered_tag(request: &Request) -> Result<(), CliError> {
-    if request.tag.as_deref() == Some(PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG) {
-        Ok(())
+/// The tag and selector of a registered field.
+pub(super) fn registered_field(
+    tag: Option<&str>,
+) -> Result<(&'static str, SubjectFieldSelectorV1), CliError> {
+    if tag == Some(PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG) {
+        Ok((
+            PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
+            SubjectFieldSelectorV1::PersonaPreferenceWeights,
+        ))
     } else {
         Err(CliError::InvalidFieldTag)
     }
@@ -40,6 +46,7 @@ fn read_plaintext<E: Env>(
     env: &mut E,
     session: &mut Session,
     request: &Request,
+    selector: SubjectFieldSelectorV1,
 ) -> Result<Zeroizing<Vec<u8>>, CliError> {
     let timeline = subject::root_timeline(session, request.subject)?;
     let (mut keys, epoch) = subject::reader(session, request.subject)?;
@@ -48,7 +55,7 @@ fn read_plaintext<E: Env>(
         .install_into(&mut keys)
         .ok()
         .ok_or(CliError::RegistryRefused)
-        .and_then(|_| read_value(seams.store, &keys, timeline, request.subject))
+        .and_then(|_| read_value(seams.store, &keys, (timeline, request.subject), selector))
 }
 
 /// The latest value of the field through the reader, which refuses every
@@ -56,14 +63,14 @@ fn read_plaintext<E: Env>(
 pub(super) fn read_value(
     store: &mut QualifiedSqliteStoreV1,
     keys: &SubjectKeyringV1,
-    timeline: TimelineId,
-    subject: EntityId,
+    (timeline, subject): (TimelineId, EntityId),
+    selector: SubjectFieldSelectorV1,
 ) -> Result<Zeroizing<Vec<u8>>, CliError> {
     let mut delivered = None;
     let finished = OwnerSubjectFieldReaderV1::new(store, keys).with_subject_field_read(
         timeline,
         subject,
-        SubjectFieldSelectorV1::PersonaPreferenceWeights,
+        selector,
         &mut |outcome| {
             delivered = Some(outcome);
             Ok(())

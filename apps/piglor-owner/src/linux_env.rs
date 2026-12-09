@@ -5,12 +5,14 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use pos_owner_bridge::encryptor_lock::state_dir::owner_state_dir;
 use pos_owner_bridge::{OsRandom, SystemClock};
 use pos_owner_ctap::hidraw::{DEV_DIR, SYSFS_HIDRAW};
 use pos_owner_ctap::{harden_process, CtapAuthenticator, HidrawTransport, TtyPrompt};
+use rustix::fs::OFlags;
 use rustix::termios::isatty;
 use zeroize::Zeroizing;
 
@@ -108,6 +110,7 @@ impl Env for LinuxEnv {
         let prompt = File::options()
             .read(true)
             .write(true)
+            .custom_flags(OFlags::NOCTTY.bits().cast_signed())
             .open(&self.tty)
             .or(Err(CliError::AuthenticatorUnavailable))
             .and_then(|file| {

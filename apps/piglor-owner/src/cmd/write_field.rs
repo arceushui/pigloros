@@ -4,6 +4,7 @@ use pos_core::{EntityId, EventId, TimelineId};
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::preference_weights::validate_preference_weights;
 use pos_crypto::subject_data::MAX_SUBJECT_DATA_BYTES;
+use pos_crypto::subject_field_read::SubjectFieldSelectorV1;
 use pos_owner_adapter::ceremony::unlock_subject;
 use pos_owner_adapter::root::OwnerRootSeamsV1;
 use pos_owner_adapter::unlock::SubjectKeyringEntry;
@@ -13,10 +14,10 @@ use pos_store::sqlite::owner_store_adapters::latest_subject_field_event_id;
 use pos_store::subject_data_consumer::owner_write::{
     append_owner_subject_field, OwnerSubjectFieldAppendV1,
 };
-use pos_store::subject_data_consumer::{SubjectKeyringV1, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG};
+use pos_store::subject_data_consumer::SubjectKeyringV1;
 use zeroize::Zeroize;
 
-use crate::cmd::read_field::read_value;
+use crate::cmd::read_field::{read_value, registered_field};
 use crate::command::Request;
 use crate::env::{read_input, Env};
 use crate::error::CliError;
@@ -30,6 +31,7 @@ struct Target<'a> {
     timeline: TimelineId,
     epoch: u64,
     tag: &'a str,
+    selector: SubjectFieldSelectorV1,
     plaintext: &'a [u8],
 }
 
@@ -48,20 +50,12 @@ struct Target<'a> {
 /// Returns the refusal of the input, the owner root, the subject lookup, the
 /// signing identity, the ceremony or the append.
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
-    let tag = require_tag(request)?;
+    let field = registered_field(request.tag.as_deref())?;
     let plaintext = read_input(env, MAX_SUBJECT_DATA_BYTES)?;
     require_document(&plaintext)?;
     Session::with(env, request, |env, session| {
-        write(env, session, request.subject, (tag, &plaintext))
+        write(env, session, request.subject, (field, &plaintext))
     })
-}
-
-fn require_tag(request: &Request) -> Result<&str, CliError> {
-    request
-        .tag
-        .as_deref()
-        .filter(|tag| *tag == PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG)
-        .ok_or(CliError::InvalidFieldTag)
 }
 
 fn require_document(plaintext: &[u8]) -> Result<(), CliError> {
@@ -74,7 +68,7 @@ fn write<E: Env>(
     env: &mut E,
     session: &mut Session,
     subject: EntityId,
-    (tag, plaintext): (&str, &[u8]),
+    ((tag, selector), plaintext): ((&str, SubjectFieldSelectorV1), &[u8]),
 ) -> Result<(), CliError> {
     let timeline = subject::root_timeline(session, subject)?;
     let Signer {
@@ -94,6 +88,7 @@ fn write<E: Env>(
         timeline,
         epoch,
         tag,
+        selector,
         plaintext,
     };
     append(&mut seams, (entry, &mut keys), &signing, &target).ok_or(CliError::WriteRefused)
@@ -148,7 +143,15 @@ fn already_current(
     predecessor: Option<EventId>,
 ) -> bool {
     predecessor
-        .and_then(|_| read_value(store, keys, target.timeline, target.subject).ok())
+        .and_then(|_| {
+            read_value(
+                store,
+                keys,
+                (target.timeline, target.subject),
+                target.selector,
+            )
+            .ok()
+        })
         .is_some_and(|stored| stored.as_slice() == target.plaintext)
 }
 
