@@ -233,6 +233,17 @@ fn a_defect_option_stages_a_refused_installation_or_is_refused_itself() -> TestR
 }
 
 #[test]
+fn stager_options_are_parsed_in_order_and_not_forwarded_to_the_adapter() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let options = ["--cpu-quota=500", "--host-feature-failed", "honest"].map(str::to_owned);
+    let case = StageCase::from_arguments(&unstageable_arguments(directory.path(), &options)?)?;
+    assert_eq!(case.cpu_quota, 500);
+    assert_eq!(case.defect, DefectOption::HostFeatureFailed);
+    assert_eq!(case.adapter_arguments, ["honest"]);
+    Ok(())
+}
+
+#[test]
 fn stager_options_are_read_once_in_order_and_never_forwarded() -> TestResult {
     let directory = tempfile::tempdir()?;
     let configure = |words: &[&str]| -> TestResult<Result<(), ConformanceError>> {
