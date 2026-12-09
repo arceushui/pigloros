@@ -1572,8 +1572,8 @@ fn the_reserve_needs_the_installed_evidence_horizons() -> TestResult {
 #[test]
 fn a_reused_observation_cannot_be_consumed_as_minted() -> TestResult {
     scene(|case, mut parts| {
-        parts.consumes = true;
         parts.requote(case, CommunityPassObservationUseV1::Reused(reference()))?;
+        parts.consumes = true;
         let input = bound_input(case, &parts)?;
         assert_refused(case, &parts, input);
         Ok(())
