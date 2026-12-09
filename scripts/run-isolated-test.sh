@@ -22,6 +22,11 @@ if [[ ! $DOCKER_SOCKET =~ ^unix:///[A-Za-z0-9._/-]+$ || $DOCKER_SOCKET == *..* ]
 fi
 
 readonly ISOLATION_IMAGE='ubuntu:24.04@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254'
+# A container that outlives its test by a minute is a Docker fault, not a slow
+# test, so Docker's create, start and remove get their own bound.
+readonly TEST_SECONDS=30s
+readonly DOCKER_SECONDS=90s
+readonly CONTAINER_NAME=pigloros-isolated-$$-$RANDOM
 readonly SCRIPT_DIRECTORY=$(realpath -- "$(dirname -- "$0")")
 readonly REPOSITORY_ROOT=$(realpath -- "$SCRIPT_DIRECTORY/..")
 readonly TEST_BINARY=$(realpath -- "$1")
@@ -37,6 +42,7 @@ esac
 
 docker_arguments=(
   --rm
+  --name "$CONTAINER_NAME"
   --network none
   --read-only
   --cap-drop ALL
@@ -77,14 +83,24 @@ if [[ -n ${LLVM_PROFILE_FILE:-} ]]; then
   )
 fi
 
+docker_diagnostics() {
+  local docker=(
+    env --ignore-environment PATH="$RUNNER_PATH" HOME=/nonexistent
+    DOCKER_HOST="$DOCKER_SOCKET" timeout 10s docker
+  )
+  {
+    echo "isolated runner: Docker outlived its ${DOCKER_SECONDS} bound ($1 to $2, epoch seconds)"
+    "${docker[@]}" ps -a
+    "${docker[@]}" inspect "$CONTAINER_NAME"
+    "${docker[@]}" events --since "$1" --until "$2"
+    "${docker[@]}" info
+    "${docker[@]}" rm -f "$CONTAINER_NAME"
+    dmesg | tail -n 50
+  } >&2 || true
+}
+
+started=$(date +%s)
 set +e
-# The 30 second budget bounds the test itself, inside the container. Docker
-# create, start, stop and remove run in the daemon under whatever load the
-# host carries, so they get their own larger bound; one test that finished in
-# 0.08 s once lost the whole 30 s to that lifecycle. --preserve-status makes a
-# test that overruns exit 143, so exit 124 below always means Docker.
-readonly TEST_SECONDS=30s
-readonly DOCKER_SECONDS=180s
 timeout --signal=TERM --kill-after=5s "$DOCKER_SECONDS" \
   env -i "PATH=$RUNNER_PATH" HOME=/nonexistent "DOCKER_HOST=$DOCKER_SOCKET" \
   docker run "${docker_arguments[@]}" "$ISOLATION_IMAGE" \
@@ -92,8 +108,13 @@ timeout --signal=TERM --kill-after=5s "$DOCKER_SECONDS" \
   "$TEST_BINARY" --exact "$TEST_NAME" --nocapture
 status=$?
 set -e
-if [[ $status -eq 124 || $status -eq 137 ]]; then
-  echo "docker run did not finish within $DOCKER_SECONDS (exit $status)" >&2
+ended=$(date +%s)
+if ((status == 124 || (status == 137 && ended - started >= ${DOCKER_SECONDS%s}))); then
+  docker_diagnostics "$started" "$ended"
+elif [[ $status -eq 143 ]]; then
+  echo "the test did not finish within $TEST_SECONDS" >&2
+elif [[ $status -eq 137 ]]; then
+  echo "the test was killed: it ignored TERM after $TEST_SECONDS, or hit the memory limit" >&2
 fi
 
 if [[ -n $profile_output ]]; then

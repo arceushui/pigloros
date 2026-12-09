@@ -371,6 +371,11 @@ def check_net_admin_runner_happy_path(root: Path, harness: Path, named: str) -> 
         {"LLVM_PROFILE_FILE": str(profiles / "x.profraw"), "ASAN_OPTIONS": "detect_leaks=1"},
     )
     expected_tail = [
+        "timeout",
+        "--preserve-status",
+        "--signal=TERM",
+        "--kill-after=5s",
+        "30s",
         "/bin/sh",
         "-c",
         'if [ -w "$1" ]; then echo "the test binary bind is writable" >&2; exit 1; fi; "$@"; '
@@ -509,6 +514,10 @@ def check_repinned_runners(temporary: Path) -> None:
         (PRIMARY_RUNNER, '"DOCKER_HOST=$DOCKER_SOCKET"', 'DOCKER_HOST="$DOCKER_HOST"'),
         (PRIMARY_RUNNER, " || $DOCKER_SOCKET == *..* ]]", " ]]"),
         (PRIMARY_RUNNER, "^unix:///[A-Za-z0-9._/-]+$", "^[a-z]+://.+$"),
+        (PRIMARY_RUNNER, "readonly TEST_SECONDS=30s", "readonly TEST_SECONDS=300s"),
+        (NET_ADMIN_RUNNER, "readonly TEST_SECONDS=30s", "readonly TEST_SECONDS=300s"),
+        (PRIMARY_RUNNER, '  timeout --preserve-status --signal=TERM --kill-after=5s "$TEST_SECONDS" \\\n', ""),
+        (NET_ADMIN_RUNNER, '  timeout --preserve-status --signal=TERM --kill-after=5s "$TEST_SECONDS" \\\n', ""),
         (PRIMARY_RUNNER, "set +e\n", 'set +e\ndocker run --rm "$ISOLATION_IMAGE" true\n'),
         (PRIMARY_RUNNER, "source=$REPOSITORY_ROOT,", "source=/,"),
         (NET_ADMIN_RUNNER, "  --cap-drop ALL\n", "  --cap-add ALL\n"),
