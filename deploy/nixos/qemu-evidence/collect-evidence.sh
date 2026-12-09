@@ -569,22 +569,41 @@ skip_provider_case() { # DIR
   printf 'leak\tmount\truntime-root-not-removed\n' >"$1/leftovers"
 }
 
-# One single-execute case of the provider conformance suite: stage the
+# The driver option of a case that acts on its attempt, nothing for any other case.
+case_option() { # ID
+  case $1 in
+    cancel-before-release) printf '%s\n' --cancel-before-release ;;
+    cancel-while-running) printf '%s\n' --cancel-running ;;
+  esac
+}
+
+# Move the act rows a control driver appended to the report into the case's own act-report, so
+# that the report keeps only the rows of the exchange. No act row leaves no act-report.
+split_act_report() { # DIR
+  awk -F '\t' '$1 == "act" || $1 == "broker"' "$1/execute-report" >"$1/act-report"
+  awk -F '\t' '$1 != "act" && $1 != "broker"' "$1/execute-report" >"$1/execute-report.rows"
+  mv -- "$1/execute-report.rows" "$1/execute-report"
+  [[ -s $1/act-report ]] || rm -- "$1/act-report"
+}
+
+# One single-execute or control case of the provider conformance suite: stage the
 # installation with the case's own ceilings as the attempt limits and its
 # arguments for the adapter, start the composed runtime as the staged binary,
 # run the selector's one `execute` exchange, then stop and unstage. Everything
 # is raw output under provider-cases/ID (execute-report, execute-stderr,
-# execute-status, timings, leftovers); the judge owns every verdict.
+# execute-status, timings, leftovers, and act-report for a control case); the judge owns
+# every verdict.
 provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT...
   local ceilings=("${@:2:5}") arguments=("${@:7}")
   local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
-  local status=0 execute=0 start before
+  local status=0 execute=0 start before option
   # The id names a directory, and the judge refuses any other name.
   if [[ ! $1 =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
     printf 'provider_case: %q is not a case id\n' "$1" >&2
     return 1
   fi
   mkdir -p "${dir}"
+  option="$(case_option "$1")"
   # provision_runtime is a plain mkdir: a root the last case left would stop the collector. Clear
   # it again first (a mount may have gone since), and skip the case only if it is still there.
   if [[ -e ${RUNTIME_ROOT} ]]; then
@@ -629,8 +648,11 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
     # The driver prints its report only after the whole exchange (execute.rs builds every line
     # first), so a driver the timeout kills leaves an empty report, which the judge fails; the
     # status explains it and is not judged.
-    timeout 900 pos-sandboxd-conformance execute "${exports}" "${main_pid}" \
+    timeout 900 pos-sandboxd-conformance execute "${exports}" "${main_pid}" ${option:+"${option}"} \
       >"${dir}/execute-report" 2>>"${dir}/execute-stderr" || execute=$?
+    if [[ -n ${option} && ${execute} -eq 0 ]]; then
+      split_act_report "${dir}"
+    fi
     awk -v start="${start}" '{ printf "execute-seconds\t%.2f\n", $1 - start }' /proc/uptime >"${dir}/timings"
     printf '%s\n' "${execute}" >"${dir}/execute-status"
     cap_evidence "${dir}/execute-report"
