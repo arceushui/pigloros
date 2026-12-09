@@ -52,6 +52,8 @@ use crate::community::{
 };
 use crate::community_initialization_fixture::hash;
 
+mod finish;
+
 static STEPS: [Hash; 1] = [hash(0x71)];
 static REVISIONS: [Hash; 1] = [hash(0x72)];
 static REQUIRED: [Hash; 1] = [hash(0x74)];
