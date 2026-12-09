@@ -117,8 +117,8 @@ pub fn write_output<E: Env>(env: &mut E, bytes: &[u8]) -> Result<(), CliError> {
 pub fn read_bounded(mut reader: impl Read, limit: usize) -> Result<Zeroizing<Vec<u8>>, CliError> {
     let mut bytes = Zeroizing::new(vec![0_u8; limit]);
     let mut filled = 0;
-    while filled < limit {
-        match reader.read(&mut bytes[filled..]) {
+    while let Some(room) = bytes.get_mut(filled..).filter(|room| !room.is_empty()) {
+        match reader.read(room) {
             Ok(0) => break,
             Ok(count) => filled += count,
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
