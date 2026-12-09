@@ -1,24 +1,28 @@
+#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 //! The exact-Timeline read of the B6 erasure fence rows for the Gateway's
 //! consent catch-up.
 //!
 //! A Timeline is frozen when a well-formed row exists for it. The table is
-//! created only in test-support builds, so any other build cannot read it and
-//! the read fails closed.
+//! created only in Linux test-support builds, so the read is compiled only
+//! there.
 
 use pos_core::{error::CoreError, ids::TimelineId};
 use rusqlite::params;
 
 use super::SqliteStore;
+use crate::sqlite::erasure_fence_rows::row_parses_sql;
 
-const FROZEN_ROWS_SQL: &str = "SELECT count(*), COALESCE(SUM(
-        typeof(erasure_request_id) = 'blob'
-        AND length(erasure_request_id) = 32
-        AND typeof(lifecycle_code) = 'integer'
-        AND lifecycle_code IN (2, 3, 4, 5, 6)), 0)
-    FROM erasure_fence_rows WHERE timeline_id = ?1";
+const FROZEN_ROWS_SQL: &str = concat!(
+    "SELECT count(*), COALESCE(SUM(",
+    row_parses_sql!(),
+    "), 0) FROM erasure_fence_rows WHERE timeline_id = ?1"
+);
 
 impl SqliteStore {
     /// Whether the exact `timeline` has a B6 fence row, that is, is frozen.
+    ///
+    /// The lookup matches the canonical upper-case Timeline id text, so a
+    /// stored id of any other form is never found and reads as not frozen.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the rows cannot be read or a row
