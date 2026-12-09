@@ -250,11 +250,23 @@ fn stager_options_are_parsed_in_order_and_not_forwarded_to_the_adapter() -> Test
     assert_eq!(case.cpu_quota, 500);
     assert_eq!(case.defect, DefectOption::HostFeatureFailed);
     assert_eq!(case.adapter_arguments, ["honest"]);
+    assert_eq!(case.attempts, 1);
+    let options = [
+        "--cpu-quota=500",
+        "--concurrent=3",
+        "--host-feature-failed",
+        "honest",
+    ]
+    .map(str::to_owned);
+    let case = StageCase::from_arguments(&unstageable_arguments(directory.path(), &options)?)?;
+    assert_eq!((case.cpu_quota, case.attempts), (500, 3));
+    assert_eq!(case.defect, DefectOption::HostFeatureFailed);
+    assert_eq!(case.adapter_arguments, ["honest"]);
     Ok(())
 }
 
 #[test]
-fn stager_options_are_read_once_in_order_and_never_forwarded() -> TestResult {
+fn stager_options_out_of_order_or_repeated_are_a_usage_error() -> TestResult {
     let directory = tempfile::tempdir()?;
     let configure = |words: &[&str]| -> TestResult<Result<(), ConformanceError>> {
         let options = words
@@ -267,21 +279,6 @@ fn stager_options_are_read_once_in_order_and_never_forwarded() -> TestResult {
             &mut Vec::new(),
         ))
     };
-    let ordered = configure(&["--cpu-quota=500", "--host-feature-failed", "honest"])?;
-    assert!(
-        matches!(&ordered, Err(ConformanceError::Stage(reason)) if reason.contains("GPT")),
-        "{ordered:?}"
-    );
-    let concurrent = configure(&[
-        "--cpu-quota=500",
-        "--concurrent=3",
-        "--host-feature-failed",
-        "honest",
-    ])?;
-    assert!(
-        matches!(&concurrent, Err(ConformanceError::Stage(reason)) if reason.contains("GPT")),
-        "{concurrent:?}"
-    );
     for refused in [
         &["--revoked-reviewer-key=", "honest"][..],
         &["--host-feature-failed", "--revoked-reviewer-key=/k"],

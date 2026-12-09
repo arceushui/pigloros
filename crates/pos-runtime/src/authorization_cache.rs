@@ -96,6 +96,24 @@ pub struct AuthorizationCacheCountsV1 {
     pub evictions: u64,
 }
 
+/// Add to the hit, miss and eviction counts of a cache.
+#[cfg(any(test, feature = "test-support"))]
+macro_rules! count {
+    ($cache:expr_2021, $hits:expr_2021, $misses:expr_2021, $evictions:expr_2021) => {{
+        $cache.counts.hits += $hits;
+        $cache.counts.misses += $misses;
+        $cache.counts.evictions += $evictions;
+    }};
+}
+
+/// The counts are read only through the `test-support` seam.
+#[cfg(not(any(test, feature = "test-support")))]
+macro_rules! count {
+    ($cache:expr_2021, $hits:expr_2021, $misses:expr_2021, $evictions:expr_2021) => {{
+        let _ = ($hits, $misses, $evictions);
+    }};
+}
+
 /// Current authorized-decision projection with explicit expiry and revocation indexes.
 ///
 /// Only active decisions are admitted. Every lookup supplies the current wall-time and
@@ -213,7 +231,7 @@ impl AuthorizationCacheV1 {
             self.evict(key);
         }
         let hit = self.entries.contains_key(key);
-        self.count(u64::from(hit), u64::from(!hit), 0);
+        count!(self, u64::from(hit), u64::from(!hit), 0);
         self.entries.get(key).map(|entry| &entry.decision)
     }
 
@@ -222,18 +240,6 @@ impl AuthorizationCacheV1 {
     pub(crate) const fn counts(&self) -> AuthorizationCacheCountsV1 {
         self.counts
     }
-
-    /// Add to the hit, miss and eviction counts.
-    #[cfg(any(test, feature = "test-support"))]
-    const fn count(&mut self, hits: u64, misses: u64, evictions: u64) {
-        self.counts.hits += hits;
-        self.counts.misses += misses;
-        self.counts.evictions += evictions;
-    }
-
-    /// The counts are read only through the `test-support` seam.
-    #[cfg(not(any(test, feature = "test-support")))]
-    const fn count(&mut self, _hits: u64, _misses: u64, _evictions: u64) {}
 
     /// Invalidate every leaf decision derived from this grant or any parent grant.
     pub(crate) fn invalidate_grant(&mut self, grant_id: Hash) -> usize {
@@ -258,7 +264,9 @@ impl AuthorizationCacheV1 {
             key.authority_timeline() != authority_timeline
                 || key.revocation_epoch() == current_epoch
         });
-        self.count_evicted(before)
+        let evicted = self.evicted_since(before);
+        count!(self, 0, 0, evicted as u64);
+        evicted
     }
 
     #[must_use]
@@ -275,7 +283,7 @@ impl AuthorizationCacheV1 {
 
     pub(crate) fn evict(&mut self, key: &AuthorizationCacheKeyV1) {
         let evicted = self.entries.remove(key).is_some();
-        self.count(0, 0, u64::from(evicted));
+        count!(self, 0, 0, u64::from(evicted));
     }
 
     fn retain_and_count_evicted(
@@ -284,14 +292,14 @@ impl AuthorizationCacheV1 {
     ) -> usize {
         let before = self.entries.len();
         self.entries.retain(|_, entry| keep(entry));
-        self.count_evicted(before)
+        let evicted = self.evicted_since(before);
+        count!(self, 0, 0, evicted as u64);
+        evicted
     }
 
-    /// Count the entries removed since the cache held `before` entries.
-    fn count_evicted(&mut self, before: usize) -> usize {
-        let evicted = before.saturating_sub(self.entries.len());
-        self.count(0, 0, evicted as u64);
-        evicted
+    /// The entries removed since the cache held `before` entries.
+    fn evicted_since(&self, before: usize) -> usize {
+        before.saturating_sub(self.entries.len())
     }
 }
 
