@@ -8,16 +8,16 @@ use crate::env::Env;
 
 /// Run one invocation of the owner and return its exit status.
 ///
+/// The process is hardened only for a command, so `--help` works wherever
+/// hardening is refused.
+///
 /// On failure standard output stays empty and standard error gets the one
 /// fixed `error:` line of the failure.
 pub fn execute<E: Env>(env: &mut E, args: impl IntoIterator<Item = OsString>) -> u8 {
-    let outcome = env
-        .harden()
-        .and_then(|()| parse(args))
-        .and_then(|invocation| match invocation {
-            Invocation::Help => env.write_stdout(HELP.as_bytes()),
-            Invocation::Run(request) => cmd::run(env, &request),
-        });
+    let outcome = parse(args).and_then(|invocation| match invocation {
+        Invocation::Help => env.write_stdout(HELP.as_bytes()),
+        Invocation::Run(request) => env.harden().and_then(|()| cmd::run(env, &request)),
+    });
     outcome.map_or_else(
         |error| {
             env.write_stderr(error.line().as_bytes());

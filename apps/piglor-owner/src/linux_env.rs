@@ -1,5 +1,5 @@
 //! The real Linux environment: the process streams, the hidraw authenticator
-//! on the controlling terminal, the OS randomness and the E16 state directory.
+//! on the controlling terminal, the OS randomness and the owner state directory.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -12,6 +12,7 @@ use pos_owner_bridge::{OsRandom, SystemClock};
 use pos_owner_ctap::hidraw::{DEV_DIR, SYSFS_HIDRAW};
 use pos_owner_ctap::{harden_process, CtapAuthenticator, HidrawTransport, TtyPrompt};
 use rustix::termios::isatty;
+use zeroize::Zeroizing;
 
 use crate::env::{read_bounded, Env};
 use crate::error::CliError;
@@ -19,7 +20,7 @@ use crate::error::CliError;
 const TTY: &str = "/dev/tty";
 
 /// The environment of the real process.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LinuxEnv {
     sysfs: PathBuf,
     dev: PathBuf,
@@ -67,7 +68,7 @@ impl Env for LinuxEnv {
     type Random = OsRandom;
 
     fn harden(&mut self) -> Result<(), CliError> {
-        harden_process().map_err(|_| CliError::HardeningFailed)
+        harden_process().or(Err(CliError::HardeningFailed))
     }
 
     fn stdin_is_terminal(&self) -> bool {
@@ -78,7 +79,7 @@ impl Env for LinuxEnv {
         isatty(io::stdout())
     }
 
-    fn read_stdin(&mut self, limit: usize) -> Result<Vec<u8>, CliError> {
+    fn read_stdin(&mut self, limit: usize) -> Result<Zeroizing<Vec<u8>>, CliError> {
         read_bounded(io::stdin().lock(), limit)
     }
 
@@ -87,7 +88,7 @@ impl Env for LinuxEnv {
         stdout
             .write_all(bytes)
             .and_then(|()| stdout.flush())
-            .map_err(|_| CliError::OutputFailed)
+            .or(Err(CliError::OutputFailed))
     }
 
     fn write_stderr(&mut self, bytes: &[u8]) {
@@ -103,14 +104,14 @@ impl Env for LinuxEnv {
 
     fn authenticator(&mut self) -> Result<Self::Port, CliError> {
         let transport = HidrawTransport::open_in(&self.sysfs, &self.dev)
-            .map_err(|_| CliError::AuthenticatorUnavailable)?;
+            .or(Err(CliError::AuthenticatorUnavailable))?;
         let prompt = File::options()
             .read(true)
             .write(true)
             .open(&self.tty)
-            .map_err(|_| CliError::AuthenticatorUnavailable)
+            .or(Err(CliError::AuthenticatorUnavailable))
             .and_then(|file| {
-                TtyPrompt::new(OwnedFd::from(file)).map_err(|_| CliError::AuthenticatorUnavailable)
+                TtyPrompt::new(OwnedFd::from(file)).or(Err(CliError::AuthenticatorUnavailable))
             })?;
         Ok(CtapAuthenticator::new(transport, prompt, OsRandom))
     }

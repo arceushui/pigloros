@@ -20,6 +20,7 @@ use pos_owner_ctap::{
 };
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::SqliteStore;
+use zeroize::Zeroizing;
 
 use crate::command::{Command, Request};
 use crate::env::{read_bounded, Env};
@@ -130,7 +131,7 @@ impl Env for SoftEnv {
         self.stdout_terminal
     }
 
-    fn read_stdin(&mut self, limit: usize) -> Result<Vec<u8>, CliError> {
+    fn read_stdin(&mut self, limit: usize) -> Result<Zeroizing<Vec<u8>>, CliError> {
         self.last_stdin_limit = limit;
         read_bounded(self.stdin.as_slice(), limit)
     }

@@ -1,7 +1,7 @@
 //! The process environment a command runs in: terminals, standard streams, the
 //! authenticator, the clock and the randomness, all injectable.
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
 
 use pos_owner_bridge::{MonotonicClock, OwnerAuthenticatorPort, SecureRandom};
@@ -34,7 +34,7 @@ pub trait Env {
     ///
     /// # Errors
     /// Returns `InputUnreadable` when the read fails.
-    fn read_stdin(&mut self, limit: usize) -> Result<Vec<u8>, CliError>;
+    fn read_stdin(&mut self, limit: usize) -> Result<Zeroizing<Vec<u8>>, CliError>;
 
     /// Write `bytes` to standard output.
     ///
@@ -45,7 +45,7 @@ pub trait Env {
     /// Write `bytes` to standard error, ignoring a failure.
     fn write_stderr(&mut self, bytes: &[u8]);
 
-    /// The directory that holds the E16 `pigloros` leaf.
+    /// The directory that holds the owner state leaf `pigloros`.
     ///
     /// # Errors
     /// Returns `StateDirectoryUnavailable` when no absolute directory resolves.
@@ -75,7 +75,7 @@ pub fn read_input<E: Env>(env: &mut E, max: usize) -> Result<Zeroizing<Vec<u8>>,
     if env.stdin_is_terminal() {
         return Err(CliError::StdinIsTerminal);
     }
-    let bytes = Zeroizing::new(env.read_stdin(max.saturating_add(1))?);
+    let bytes = env.read_stdin(max.saturating_add(1))?;
     if bytes.len() > max {
         Err(CliError::InputTooLarge)
     } else {
@@ -105,15 +105,24 @@ pub fn write_output<E: Env>(env: &mut E, bytes: &[u8]) -> Result<(), CliError> {
 
 /// Read from `reader` until its end or until `limit` bytes were read.
 ///
+/// The buffer is allocated once at `limit` bytes, so no freed copy of the
+/// input is left behind, and it is wiped on every path.
+///
 /// # Errors
 /// Returns `InputUnreadable` when the read fails.
-pub fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, CliError> {
-    let mut bytes = Vec::new();
-    reader
-        .take(u64::try_from(limit).unwrap_or(u64::MAX))
-        .read_to_end(&mut bytes)
-        .map(|_| bytes)
-        .map_err(|_| CliError::InputUnreadable)
+pub fn read_bounded(mut reader: impl Read, limit: usize) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    let mut bytes = Zeroizing::new(vec![0_u8; limit]);
+    let mut filled = 0;
+    while filled < limit {
+        match reader.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return Err(CliError::InputUnreadable),
+        }
+    }
+    bytes.truncate(filled);
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -161,10 +170,38 @@ mod tests {
         }
     }
 
+    struct Interrupted(u8);
+
+    impl Read for Interrupted {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => Err(ErrorKind::Interrupted.into()),
+                2 => {
+                    buffer[..2].copy_from_slice(b"zz");
+                    Ok(2)
+                }
+                _ => Ok(0),
+            }
+        }
+    }
+
     #[test]
     fn a_bounded_read_stops_at_the_limit_and_reports_a_failing_reader() {
-        assert_eq!(read_bounded(&b"abcdef"[..], 4), Ok(b"abcd".to_vec()));
-        assert_eq!(read_bounded(&b"ab"[..], 4), Ok(b"ab".to_vec()));
-        assert_eq!(read_bounded(Broken, 4), Err(CliError::InputUnreadable));
+        assert_eq!(
+            read_bounded(&b"abcdef"[..], 4).as_deref(),
+            Ok(&b"abcd".to_vec())
+        );
+        assert_eq!(read_bounded(&b"ab"[..], 4).as_deref(), Ok(&b"ab".to_vec()));
+        assert_eq!(read_bounded(&b""[..], 0).as_deref(), Ok(&Vec::new()));
+        assert_eq!(
+            read_bounded(Broken, 4).err(),
+            Some(CliError::InputUnreadable)
+        );
+        let mut interrupted = Interrupted(0);
+        assert_eq!(
+            read_bounded(&mut interrupted, 4).as_deref(),
+            Ok(&b"zz".to_vec())
+        );
     }
 }

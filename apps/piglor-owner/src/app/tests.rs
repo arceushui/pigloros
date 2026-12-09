@@ -22,10 +22,21 @@ fn a_usage_error_exits_two_with_one_line_and_no_output() {
 }
 
 #[test]
-fn a_failure_exits_one_with_one_line_and_no_output() {
+fn a_failed_hardening_stops_a_command_with_one_line_and_no_output() {
     let mut env = SoftEnv::new();
     env.failure = Some(Failure::Harden);
-    assert_eq!(run(&mut env, &["--help"]), 1);
+    assert_eq!(
+        run(&mut env, &["enroll", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "s.db"]),
+        1
+    );
     assert!(env.stdout.is_empty());
     assert_eq!(env.stderr, b"error: process hardening failed\n");
+}
+
+#[test]
+fn help_does_not_need_hardening() {
+    let mut env = SoftEnv::new();
+    env.failure = Some(Failure::Harden);
+    assert_eq!(run(&mut env, &["--help"]), 0);
+    assert_eq!(env.stdout, HELP.as_bytes());
 }

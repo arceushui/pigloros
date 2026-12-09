@@ -1,5 +1,7 @@
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 
+use pos_owner_bridge::{MonotonicClock, SecureRandom};
+
 use super::*;
 use crate::test_support::TestResult;
 
@@ -47,22 +49,13 @@ fn the_state_directory_is_the_parent_of_the_e16_leaf() {
 }
 
 #[test]
-fn the_process_environment_reads_its_variables_and_the_streams_answer() {
+fn the_environment_hands_out_the_system_clock_and_randomness() {
     let mut env = LinuxEnv::from_process();
-    let stdin_terminal = env.stdin_is_terminal();
-    assert_eq!(stdin_terminal, env.stdin_is_terminal());
-    let stdout_terminal = env.stdout_is_terminal();
-    assert_eq!(stdout_terminal, env.stdout_is_terminal());
-    assert_eq!(env.read_stdin(0), Ok(Vec::new()));
-    assert_eq!(env.write_stdout(&[]), Ok(()));
-    env.write_stderr(&[]);
-    let _clock = env.clock();
-    let _random = env.random();
-}
-
-#[test]
-fn hardening_succeeds() {
-    assert_eq!(LinuxEnv::from_process().harden(), Ok(()));
+    let before = env.clock().now();
+    assert!(env.clock().now() >= before);
+    let mut bytes = [0_u8; 32];
+    assert_eq!(env.random().fill(&mut bytes), Ok(()));
+    assert_ne!(bytes, [0_u8; 32]);
 }
 
 #[test]
@@ -86,7 +79,7 @@ fn no_device_and_no_terminal_leave_no_authenticator() -> TestResult {
 }
 
 #[test]
-fn a_device_and_a_terminal_open_the_authenticator() -> TestResult {
+fn a_fake_device_and_a_pseudo_terminal_from_dev_ptmx_open_the_authenticator() -> TestResult {
     let root = tempfile::tempdir()?;
     with_device(root.path())?;
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;

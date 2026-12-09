@@ -176,19 +176,71 @@ impl From<OwnerRootErrorV1> for CliError {
 mod tests {
     use super::*;
 
+    /// The position in `ALL` and the exit status of each kind. The match has
+    /// no wildcard, so a new kind must be classified here to compile.
+    const fn expected(kind: CliError) -> (usize, u8) {
+        match kind {
+            CliError::MissingCommand => (0, 2),
+            CliError::UnknownCommand => (1, 2),
+            CliError::MissingArgument => (2, 2),
+            CliError::UnexpectedArgument => (3, 2),
+            CliError::InvalidSubject => (4, 2),
+            CliError::InvalidStorePath => (5, 2),
+            CliError::InvalidFieldTag => (6, 2),
+            CliError::StdinIsTerminal => (7, 1),
+            CliError::StdoutIsTerminal => (8, 1),
+            CliError::InputTooLarge => (9, 1),
+            CliError::InputUnreadable => (10, 1),
+            CliError::OutputFailed => (11, 1),
+            CliError::StateDirectoryUnavailable => (12, 1),
+            CliError::StoreUnavailable => (13, 1),
+            CliError::InterfaceUnavailable => (14, 1),
+            CliError::SigningIdentityRefused => (15, 1),
+            CliError::AuthenticatorUnavailable => (16, 1),
+            CliError::CeremonyFailed => (17, 1),
+            CliError::RegistryRefused => (18, 1),
+            CliError::SubjectUnavailable => (19, 1),
+            CliError::InvalidDocument => (20, 1),
+            CliError::WriteRefused => (21, 1),
+            CliError::ReadRefused => (22, 1),
+            CliError::HardeningFailed => (23, 1),
+            CliError::NotImplemented => (24, 1),
+        }
+    }
+
     #[test]
-    fn every_kind_has_a_distinct_one_line_text_and_the_documented_exit_code() {
+    fn all_lists_every_kind_once_in_order() {
+        assert_eq!(CliError::ALL.len(), 25);
+        for (position, kind) in CliError::ALL.iter().enumerate() {
+            assert_eq!(expected(*kind).0, position);
+        }
+    }
+
+    #[test]
+    fn usage_kinds_exit_two_and_every_other_kind_exits_one() {
+        for kind in CliError::ALL {
+            let (_, status) = expected(kind);
+            assert_eq!(kind.exit_code(), status);
+            assert_eq!(kind.is_usage(), status == 2);
+        }
+    }
+
+    #[test]
+    fn every_kind_has_a_distinct_one_line_text() {
         let mut texts: Vec<&str> = CliError::ALL.iter().map(|kind| kind.text()).collect();
         texts.sort_unstable();
         texts.dedup();
         assert_eq!(texts.len(), CliError::ALL.len());
         for kind in CliError::ALL {
-            assert_eq!(kind.line(), format!("error: {kind}\n"));
+            assert!(!kind.text().is_empty());
             assert!(!kind.text().contains('\n'));
-            assert_eq!(kind.exit_code(), if kind.is_usage() { 2 } else { 1 });
+            assert_eq!(kind.line(), format!("error: {}\n", kind.text()));
+            assert_eq!(kind.to_string(), kind.text());
         }
-        assert_eq!(CliError::UnknownCommand.exit_code(), 2);
-        assert_eq!(CliError::StoreUnavailable.exit_code(), 1);
+        assert_eq!(
+            CliError::NotImplemented.line(),
+            "error: not implemented in this build\n"
+        );
     }
 
     #[test]

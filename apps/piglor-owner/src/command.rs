@@ -1,6 +1,8 @@
 //! Command-line parsing: `piglor-owner <command> <subject-id> <sqlite-path> [<field-tag>]`.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use pos_core::EntityId;
@@ -51,7 +53,7 @@ impl Command {
 }
 
 /// One parsed invocation of a command.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Request {
     /// The command to run.
     pub command: Command,
@@ -61,6 +63,14 @@ pub struct Request {
     pub store: PathBuf,
     /// The field tag, for the commands that take one.
     pub tag: Option<String>,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("command", &self.command)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Request {
@@ -146,10 +156,12 @@ fn parse_tag(command: Command, argument: Option<OsString>) -> Result<Option<Stri
 /// The directory and file name of the store at `store`.
 ///
 /// # Errors
-/// Returns `InvalidStorePath` when the path has no UTF-8 file name.
+/// Returns `InvalidStorePath` when the path does not end in a UTF-8 file name,
+/// as for a trailing slash.
 pub fn store_location(store: &Path) -> Result<(PathBuf, &str), CliError> {
-    let name = store
-        .file_name()
+    let name = Some(store)
+        .filter(|path| !path.as_os_str().as_bytes().ends_with(b"/"))
+        .and_then(Path::file_name)
         .and_then(OsStr::to_str)
         .ok_or(CliError::InvalidStorePath)?;
     let directory = store

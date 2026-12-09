@@ -7,7 +7,6 @@ use crate::env::Env;
 use crate::error::CliError;
 
 /// The owner root a command works on.
-#[derive(Debug)]
 pub struct Session {
     root: OwnerRootV1,
 }

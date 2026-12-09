@@ -132,8 +132,16 @@ fn the_store_location_splits_directory_and_name() {
         store_location(Path::new("s.db")),
         Ok((PathBuf::from("."), "s.db"))
     );
+    for refused in ["/", "dir/s.db/", "dir/s.db//", "dir/.."] {
+        assert_eq!(
+            store_location(Path::new(refused)),
+            Err(CliError::InvalidStorePath),
+            "{refused}"
+        );
+    }
+    let request = run(&["enroll", SUBJECT, "secret.db"]).map_err(|_| ());
     assert_eq!(
-        store_location(Path::new("/")),
-        Err(CliError::InvalidStorePath)
+        format!("{request:?}"),
+        "Ok(Request { command: Enroll, .. })"
     );
 }
