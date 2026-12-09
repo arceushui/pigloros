@@ -60,6 +60,23 @@ const EXECUTE_MODE: &str = "execute";
 /// The first argument that selects production endpoint recovery.
 const RECOVER_ENDPOINTS_MODE: &str = "recover-endpoints";
 
+/// The most attempts of one concurrent run.
+const MAX_ATTEMPTS: u8 = 8;
+
+/// Whether `text` has only ASCII digits (no sign, no space) and no leading zero, which also
+/// refuses zero itself. The empty text passes here and fails to parse.
+fn is_canonical(text: &str) -> bool {
+    text.bytes().all(|byte| byte.is_ascii_digit()) && !text.starts_with('0')
+}
+
+/// The count of a concurrent run: a canonical 2 to [`MAX_ATTEMPTS`].
+fn concurrent_attempts(count: &str) -> Option<u8> {
+    is_canonical(count)
+        .then(|| count.parse().ok())
+        .flatten()
+        .filter(|attempts| (2..=MAX_ATTEMPTS).contains(attempts))
+}
+
 /// The fixed nonzero `AttemptId` of every evidence case.
 const ATTEMPT_ID: [u8; 16] = *b"pigloros-444-evd";
 

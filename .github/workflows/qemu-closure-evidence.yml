@@ -167,13 +167,10 @@ jobs:
           --flake-lock deploy/nixos/flake.lock
           --verdict "${RUNNER_TEMP}/qemu-closure-evidence/checker-verdict.json"
           "${RUNNER_TEMP}/qemu-closure-evidence"
-      # The guest drives the cancel, revoke and admission cases, which must have run. Its broker-kill case and
-      # the concurrent runner are not built yet, so their cases may stay `not run`; a case that ran is judged
-      # without any allowance.
+      # The guest drives every case, so each must have run; a case that ran is judged without any allowance.
       - name: Judge the provider conformance cases
         run: >
           python scripts/check_provider_conformance.py
-          --allow-not-run control,concurrent
           --require-run cancel-before-release,cancel-while-running,revoked-while-running,revoked-before-admission,missing-host-feature
           crates/pos-conformance/tests/vectors/provider-cases-v1.json
           "${RUNNER_TEMP}/qemu-closure-evidence/guest/provider-cases"

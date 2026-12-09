@@ -66,8 +66,31 @@ def acting_report(case: dict) -> list[str]:
     return perfect(case) + ([f"release1\t{release}"] if release else [])
 
 
+def attempt_identity(index: int) -> str:
+    return f"{index:032x}"
+
+
+def interval_row(index: int, start: int, end: int) -> str:
+    return f"interval\t{start}\t{end}\t{attempt_identity(index)}\n"
+
+
 def interval_text(index: int) -> str:
-    return f"interval\t{100 + index}\t{1000 + index}\n"
+    return interval_row(index, 100 + index, 1000 + index)
+
+
+def live_text(spans: dict[int, tuple[float, float]] | None = None) -> str:
+    """The manager's journal of eight attempt units, each running from `start` to `end` seconds."""
+    spans = spans or {index: (10.0 + index, 100.0 + index) for index in range(1, 9)}
+    lines = []
+    for index, (start, end) in spans.items():
+        unit = f"pigloros-attempt-{index:032x}.service"
+        lines += [
+            f"[{start - 1:12.6f}] guest systemd[1]: Starting {unit}...",
+            f"[{start:12.6f}] guest systemd[1]: Started {unit}.",
+            f"[{end:12.6f}] guest systemd[1]: {unit}: Deactivated successfully.",
+            f"[{end:12.6f}] guest systemd[1]: {unit}: Consumed 1.0s CPU time.",
+        ]
+    return "\n".join(sorted(lines)) + "\n"
 
 
 def attempt_report(index: int) -> list[str]:
@@ -145,7 +168,7 @@ class TempTestCase(unittest.TestCase):
 
     def write_concurrent(self, *, count: int = 8, intervals=interval_text, **changes: str) -> None:
         directory = self.root / CONCURRENT["id"]
-        files = {"timings": "stage\t1\n", "leftovers": CLEAN_TEXT}
+        files = {"timings": "stage\t1\n", "leftovers": CLEAN_TEXT, "live": live_text()}
         self.write_files(directory, {**files, **changes})
         for index in range(1, count + 1):
             attempt = {"execute-report": text(attempt_report(index)), "interval": intervals(index)}
@@ -1044,28 +1067,96 @@ class ConcurrentCaseTests(TempTestCase):
 
     def test_one_attempt_disjoint_from_the_rest_is_serialized(self) -> None:
         def later(index: int) -> str:
-            return "interval\t5000\t6000\n" if index == 8 else interval_text(index)
+            return interval_row(index, 5000, 6000) if index == 8 else interval_text(index)
 
         self.write_concurrent(intervals=later)
         verdict = self.judged()
         self.assertEqual(verdict["failure"], "serialized")
-        self.assertEqual(verdict["shown"], "at most 7 of 8 attempts overlapped")
+        self.assertEqual(verdict["shown"], "at most 7 of 8 exchanges overlapped")
 
     def test_attempts_run_one_after_another_are_serialized(self) -> None:
-        self.write_concurrent(intervals=lambda index: f"interval\t{index * 10}\t{index * 10 + 5}\n")
+        self.write_concurrent(intervals=lambda index: interval_row(index, index * 10, index * 10 + 5))
         verdict = self.judged()
-        self.assertEqual(verdict["shown"], "at most 1 of 8 attempts overlapped")
+        self.assertEqual(verdict["shown"], "at most 1 of 8 exchanges overlapped")
 
     def test_an_attempt_that_starts_when_another_ends_did_not_overlap_it(self) -> None:
         def touching(index: int) -> str:
-            return "interval\t200\t300\n" if index == 1 else "interval\t100\t200\n"
+            return interval_row(index, 200, 300) if index == 1 else interval_row(index, 100, 200)
 
         self.write_concurrent(intervals=touching)
         self.assertEqual(self.judged()["failure"], "serialized")
 
+    def test_a_live_unit_that_no_attempt_reported_is_malformed(self) -> None:
+        foreign = {index: (10.0 + index, 100.0 + index) for index in range(1, 8)}
+        foreign[99] = (10.0, 100.0)
+        self.write_concurrent(live=live_text(foreign))
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "malformed_evidence")
+        self.assertIn(f"pigloros-attempt-{attempt_identity(99)}", verdict["shown"])
+        self.assertIn("no attempt reported", verdict["shown"])
+
+    def test_a_reported_attempt_without_a_unit_is_malformed(self) -> None:
+        self.write_concurrent(live=live_text({i: (10.0 + i, 100.0 + i) for i in range(2, 9)}))
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "malformed_evidence")
+        self.assertIn(f"no unit pigloros-attempt-{attempt_identity(1)}", verdict["shown"])
+
+    def test_attempts_that_report_one_identity_are_malformed(self) -> None:
+        self.write_concurrent(intervals=lambda index: interval_row(index, 1, 9) if index != 2
+                              else interval_row(1, 1, 9))
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "malformed_evidence")
+        self.assertEqual(verdict["shown"], "the attempts share an attempt identity")
+
+    def test_exchanges_that_overlap_while_the_live_attempts_do_not_are_serialized(self) -> None:
+        one_after_another = {index: (index * 20.0, index * 20.0 + 15.0) for index in range(1, 9)}
+        self.write_concurrent(live=live_text(one_after_another))
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "serialized")
+        self.assertEqual(verdict["shown"], "at most 1 of 8 live attempts overlapped")
+
+    def test_one_live_attempt_that_ran_alone_is_serialized(self) -> None:
+        spans = {index: (10.0 + index, 100.0 + index) for index in range(1, 9)}
+        spans[8] = (500.0, 510.0)
+        self.write_concurrent(live=live_text(spans))
+        self.assertEqual(self.judged()["shown"], "at most 7 of 8 live attempts overlapped")
+
+    def test_live_attempts_that_touch_end_to_start_did_not_overlap(self) -> None:
+        spans = {index: (10.0, 20.0) for index in range(1, 9)}
+        spans[1] = (20.0, 30.0)
+        self.write_concurrent(live=live_text(spans))
+        self.assertEqual(self.judged()["failure"], "serialized")
+
+    def test_a_concurrent_case_without_its_live_units_has_no_evidence(self) -> None:
+        self.write_concurrent()
+        (self.root / "concurrent-attempts" / "live").unlink()
+        verdict = self.judged()
+        self.assertEqual(verdict["failure"], "no_evidence")
+        self.assertEqual(verdict["shown"], "the guest recorded no live attempt units")
+
+    def test_live_units_that_are_not_exactly_the_attempts_are_malformed(self) -> None:
+        unit = "pigloros-attempt-{:032x}.service"
+        seven = live_text({index: (10.0, 100.0) for index in range(1, 8)})
+        nine = live_text({index: (10.0, 100.0) for index in range(1, 10)})
+        no_end = live_text().replace("Deactivated successfully", "Reloaded")
+        no_start = live_text().replace("Started " + unit.format(1), "Reached " + unit.format(1))
+        backwards = live_text({index: (100.0, 10.0) for index in range(1, 9)})
+        for name, content in {
+            "seven": seven, "nine": nine, "no end": no_end, "no start": no_start,
+            "backwards": backwards, "empty": "\n",
+        }.items():
+            with self.subTest(name=name):
+                self.write_concurrent(live=content)
+                self.assertEqual(self.judged()["failure"], "malformed_evidence")
+
+    def test_a_unit_counts_its_first_start_and_first_end_only(self) -> None:
+        extra = "[   500.000000] guest systemd[1]: pigloros-attempt-{:032x}.service: Failed with result 'x'.\n"
+        self.write_concurrent(live=live_text() + extra.format(1))
+        self.assertEqual(self.judged()["status"], "passed")
+
     def test_intervals_that_share_only_one_instant_overlap(self) -> None:
         def staggered(index: int) -> str:
-            return f"interval\t{index}\t{index + 8}\n"
+            return interval_row(index, index, index + 8)
 
         self.write_concurrent(intervals=staggered)
         self.assertEqual(self.judged()["status"], "passed")
@@ -1073,16 +1164,20 @@ class ConcurrentCaseTests(TempTestCase):
     def test_a_malformed_interval_or_leftovers_or_report_fails_the_case(self) -> None:
         for name, content in (
             ("interval", "interval\t1\n"),
-            ("interval", "interval\t5\t5\n"),
-            ("interval", "interval\t9\t5\n"),
-            ("interval", "interval\t08\t90\n"),
-            ("interval", "interval\t-1\t90\n"),
-            ("interval", "interval\t+1\t90\n"),
-            ("interval", "interval\t1\t" + "9" * 20 + "\n"),
-            ("interval", "interval\t\t9\n"),
-            ("interval", "interval\t\u0661\t9\n"),
-            ("interval", "peak\t1\t9\n"),
-            ("interval", "interval\t1\t9\ninterval\t1\t9\n"),
+            ("interval", f"interval\t5\t5\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t9\t5\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t08\t90\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t-1\t90\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t+1\t90\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t1\t{'9' * 20}\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t\t9\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t\u0661\t9\t{attempt_identity(1)}\n"),
+            ("interval", f"peak\t1\t9\t{attempt_identity(1)}\n"),
+            ("interval", f"interval\t1\t9\t{attempt_identity(1)}\ninterval\t1\t9\t{attempt_identity(1)}\n"),
+            ("interval", "interval\t1\t9\n"),
+            ("interval", "interval\t1\t9\tnot-an-identity\n"),
+            ("interval", f"interval\t1\t9\t{'A' * 32}\n"),
+            ("interval", f"interval\t1\t9\t{attempt_identity(1)}\textra\n"),
             ("leftovers", "dirty\n"),
             ("execute-report", "mystery\n"),
         ):
@@ -1131,7 +1226,7 @@ class ConcurrentCaseTests(TempTestCase):
 
     def test_the_widest_canonical_interval_is_accepted(self) -> None:
         def widest(index: int) -> str:
-            return "interval\t0\t" + "9" * 19 + "\n" if index == 1 else interval_text(index)
+            return interval_row(index, 0, 10**19 - 1) if index == 1 else interval_text(index)
 
         self.write_concurrent(intervals=widest)
         self.assertEqual(self.judged()["status"], "passed")

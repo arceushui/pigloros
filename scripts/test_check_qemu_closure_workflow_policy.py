@@ -149,7 +149,7 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
         edits = {
             "no requirement": (f" --require-run {required}", ""),
             "one case required": (required, required.split(",", 1)[1]),
-            "an extra allowance": ("control,concurrent", "control,concurrent,cancel"),
+            "an allowance": (f"--require-run {required}", f"--allow-not-run cancel --require-run {required}"),
         }
         for name, (old, new) in edits.items():
             changed = copy.deepcopy(self.workflow)

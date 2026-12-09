@@ -137,7 +137,7 @@ ARCHITECTURE_FLAGS = {"x86_64": {"-usb": 1}, "aarch64": {"-machine": 1}}
 MACHINES = {"x86_64": [], "aarch64": ["virt,gic-version=max"]}
 # guest.nix: memorySize, cores and the QMP socket in the run's working directory.
 PINNED_VALUES = {"-accel": "tcg", "-cpu": "max", "-name": "piglor-qemu-evidence", "-m": "2048",
-                 "-smp": "2", "-nic": "none", "-qmp": "unix:qmp.sock,server=on,wait=off"}
+                 "-smp": "4", "-nic": "none", "-qmp": "unix:qmp.sock,server=on,wait=off"}
 # Block-device file systems; the guest mounts none of them.
 BLOCK_FSTYPES = {"ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "msdos", "exfat", "ntfs", "ntfs3",
                  "f2fs", "erofs", "squashfs", "iso9660", "udf", "jfs", "reiserfs", "bcachefs"}

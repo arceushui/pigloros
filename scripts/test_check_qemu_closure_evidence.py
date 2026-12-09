@@ -121,7 +121,7 @@ def qemu_argv(architecture: str, *extra: str) -> bytes:
                                          "-device", "usb-ehci,id=usb0", "-device", "usb-kbd",
                                          "-device", "usb-tablet"]}
     argv = [f"{PATHS['qemu']}/bin/qemu-system-{architecture}", *machine[architecture],
-            "-accel", "tcg", "-cpu", "max", "-name", "piglor-qemu-evidence", "-m", "2048", "-smp", "2",
+            "-accel", "tcg", "-cpu", "max", "-name", "piglor-qemu-evidence", "-m", "2048", "-smp", "4",
             "-device", "virtio-rng-pci", "-virtfs", "local,path=/nix/store,security_model=none,mount_tag=nix-store",
             "-virtfs", "local,path=/tmp/qemu-evidence.AbCdEf0123/xchg,security_model=none,mount_tag=xchg",
             "-virtfs", "local,path=/tmp/qemu-evidence.AbCdEf0123/xchg,security_model=none,mount_tag=shared",
@@ -1248,7 +1248,7 @@ class EvidenceTests(unittest.TestCase):
             lambda f: f.update({"host/qemu-argv": qemu_argv("x86_64").replace(
                 b"unix:qmp.sock,server=on,wait=off", b"tcp:0.0.0.0:4444,server=on,wait=off")}),
             lambda f: f.update({"host/qemu-argv": qemu_argv("x86_64").replace(b"-m\x002048", b"-m\x004096")}),
-            lambda f: f.update({"host/qemu-argv": qemu_argv("x86_64").replace(b"-smp\x002", b"-smp\x008")}),
+            lambda f: f.update({"host/qemu-argv": qemu_argv("x86_64").replace(b"-smp\x004", b"-smp\x008")}),
             lambda f: f.update({"host/qemu-argv": qemu_argv("x86_64").replace(b"-nographic\x00", b"")}),
             lambda f: f.update({"host/qemu-argv": qemu_argv("x86_64").replace(
                 f"{INITRD}/initrd".encode(), f"{store('initrd-linux-6.12.117', 'd')}/initrd".encode())}),

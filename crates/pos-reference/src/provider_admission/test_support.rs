@@ -30,8 +30,8 @@ pub use crate::selector::installation::fixture::ProviderDefect;
 use crate::selector::installation::fixture::{
     admitted_state, admitted_state_with_arguments, admitted_state_with_limits, ddi_fixture,
     ddi_salt, execution_state, materialize_refused_state, materialize_state,
-    provider_executable_path, provider_revocation_update, runtime_acknowledgement, ImageSigning,
-    ProviderFixture, SyscallPolicy, DEFAULT_LIMITS, RUNTIME_KEY_SEED,
+    provider_executable_path, provider_revocation_update, runtime_acknowledgement, slot_evaluation,
+    ImageSigning, ProviderFixture, SyscallPolicy, DEFAULT_LIMITS, RUNTIME_KEY_SEED,
 };
 use crate::selector::installation::{
     InstallationObjectKind, InstalledSelectorState, SANDBOX_ARTIFACT_ROOT,
@@ -165,12 +165,24 @@ impl StagedLimits {
     }
 }
 
+/// The selector's side of one staged execute exchange.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedAttempt {
+    /// The canonical SPX1 request.
+    pub request: Vec<u8>,
+    /// The canonical EVR1 evaluation.
+    pub evaluation: Vec<u8>,
+    /// The canonical EAI1..EIE1 input.
+    pub input: Vec<u8>,
+}
+
 /// The staged fixed installation, removed again when dropped.
 #[derive(Debug)]
 pub struct StagedInstallation {
     request: Vec<u8>,
     evaluation: Vec<u8>,
     input: Vec<u8>,
+    further: Vec<StagedAttempt>,
     provider_executable: std::path::PathBuf,
     parent: (u64, u64),
 }
@@ -206,11 +218,11 @@ impl StagedInstallation {
     /// Everything [`Self::stage_provider`] refuses, and invalid fixture
     /// material.
     pub fn stage_provider_execution(provider: &StagedProvider<'_>) -> Result<Self, Box<dyn Error>> {
-        Self::stage_provider_execution_limited(provider, &StagedLimits::DEFAULT)
+        Self::stage_provider_execution_limited(provider, &StagedLimits::DEFAULT, 1)
     }
 
-    /// [`Self::stage_provider_execution_limited`], or an installation that provider admission
-    /// refuses for `defect`, staged without a provider.
+    /// [`Self::stage_provider_execution_limited`] for `attempts` attempts, or an installation
+    /// that provider admission refuses for `defect`, staged without a provider.
     ///
     /// # Errors
     /// Everything [`Self::stage_provider_execution_limited`] refuses.
@@ -218,27 +230,40 @@ impl StagedInstallation {
         provider: &StagedProvider<'_>,
         limits: &StagedLimits,
         defect: ProviderDefect,
+        attempts: u8,
     ) -> Result<Self, Box<dyn Error>> {
         if defect.profile().refused {
             Self::stage_provider_refused(provider, limits, defect)
         } else {
-            Self::stage_provider_execution_limited(provider, limits)
+            Self::stage_provider_execution_limited(provider, limits, attempts)
         }
     }
 
     /// [`Self::stage_provider_execution`] with the broker hard caps, launch
-    /// policy, watchdog and deterministic budget of `limits`.
+    /// policy, watchdog and deterministic budget of `limits`, and `attempts`
+    /// distinct attempts of the same case, each with its own request
+    /// identity, SPX1 nonce and attempt identity. The first is
+    /// [`Self::request`], [`Self::evaluation`] and [`Self::input`]; the
+    /// others are [`Self::further_attempts`]. One installation serves all of
+    /// them.
     ///
     /// # Errors
     /// Everything [`Self::stage_provider_execution`] refuses.
     pub fn stage_provider_execution_limited(
         provider: &StagedProvider<'_>,
         limits: &StagedLimits,
+        attempts: u8,
     ) -> Result<Self, Box<dyn Error>> {
         let state = provider_state(provider, limits, ProviderDefect::None)?;
         let mut staged = Self::create_parent()?;
         let corpus = limited_corpus(limits)?;
-        let admitted = staged.stage_execution_state(state, &corpus)?;
+        let (evaluation, state) = execution_state(state, &corpus)?;
+        let admitted = materialize_state(Path::new(SANDBOX_ARTIFACT_ROOT), state)?;
+        staged.record_case(&admitted, &evaluation)?;
+        for slot in 1..attempts {
+            let attempt = attempt_of(&admitted, &evaluation, slot)?;
+            staged.further.push(attempt);
+        }
         staged.install_provider_files(&admitted, provider)?;
         Ok(staged)
     }
@@ -373,25 +398,10 @@ impl StagedInstallation {
         admitted: &AdmittedSelectorProvider,
         evaluation: &EvaluationRequest,
     ) -> Result<(), Box<dyn Error>> {
-        let resolved = admitted.bootstrap().resolve_installed_case(evaluation, 0)?;
-        crate::adapter_transport::write_attempt(&mut self.input, resolved.attempt())?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"PiglorOS.SandboxInputBytes.v1\0");
-        hasher.update(&self.input);
-        let input = PayloadDescriptor {
-            byte_length: self.input.len() as u64,
-            digest: *hasher.finalize().as_bytes(),
-        };
-        let request = crate::selector_protocol::execute_request_for_case(
-            admitted,
-            evaluation,
-            &resolved,
-            input,
-            0,
-            fixture_nonce(),
-        )?;
-        self.request = request.to_canonical_cbor()?;
-        self.evaluation = evaluation.to_canonical_cbor()?;
+        let attempt = attempt_of(admitted, evaluation, 0)?;
+        self.request = attempt.request;
+        self.evaluation = attempt.evaluation;
+        self.input = attempt.input;
         Ok(())
     }
 
@@ -409,6 +419,7 @@ impl StagedInstallation {
             request: Vec::new(),
             evaluation: Vec::new(),
             input: Vec::new(),
+            further: Vec::new(),
             parent: (metadata.dev(), metadata.ino()),
         };
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
@@ -432,6 +443,12 @@ impl StagedInstallation {
     #[must_use]
     pub fn input(&self) -> &[u8] {
         &self.input
+    }
+
+    /// The attempts after the first of [`Self::stage_provider_execution_limited`].
+    #[must_use]
+    pub fn further_attempts(&self) -> &[StagedAttempt] {
+        &self.further
     }
 
     /// Encode a self-consistent but deliberately substituted SPX1 for refusal tests.
@@ -789,6 +806,42 @@ fn provider_state(
             defect,
         },
     )
+}
+
+/// The input, SPX1 request and EVR1 of case 0 as attempt `slot` of `admitted`.
+fn attempt_of(
+    admitted: &AdmittedSelectorProvider,
+    evaluation: &EvaluationRequest,
+    slot: u8,
+) -> Result<StagedAttempt, Box<dyn Error>> {
+    let evaluation = slot_evaluation(evaluation, slot)?;
+    let resolved = admitted
+        .bootstrap()
+        .resolve_installed_case(&evaluation, 0)?;
+    let mut input = Vec::new();
+    crate::adapter_transport::write_attempt(&mut input, resolved.attempt())?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"PiglorOS.SandboxInputBytes.v1\0");
+    hasher.update(&input);
+    let descriptor = PayloadDescriptor {
+        byte_length: input.len() as u64,
+        digest: *hasher.finalize().as_bytes(),
+    };
+    let mut nonce = fixture_nonce();
+    nonce[0] ^= slot;
+    let request = crate::selector_protocol::execute_request_for_case(
+        admitted,
+        &evaluation,
+        &resolved,
+        descriptor,
+        0,
+        nonce,
+    )?;
+    Ok(StagedAttempt {
+        request: request.to_canonical_cbor()?,
+        evaluation: evaluation.to_canonical_cbor()?,
+        input,
+    })
 }
 
 /// The execution fixture's corpus under the case watchdog and budget of `limits`.

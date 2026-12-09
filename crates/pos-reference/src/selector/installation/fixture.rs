@@ -1203,6 +1203,20 @@ pub(crate) fn execution_state(
     Ok((request, state))
 }
 
+/// The EVR1 of attempt `slot` of a concurrent run: the execution fixture's request under the
+/// request identity that differs from it in one byte per slot, so that every slot names its own
+/// request and attempt. Slot 0 is `request` itself.
+pub(crate) fn slot_evaluation(
+    request: &EvaluationRequest,
+    slot: u8,
+) -> TestResult<EvaluationRequest> {
+    let mut slotted = request.clone();
+    slotted.request_id[13] = slotted.request_id[13].wrapping_add(slot);
+    slotted.output_capability.capability_digest = slotted.expected_output_capability_digest()?;
+    slotted.request_digest = slotted.digest()?;
+    Ok(slotted)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
