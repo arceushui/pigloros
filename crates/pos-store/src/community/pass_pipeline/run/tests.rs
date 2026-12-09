@@ -79,8 +79,8 @@ struct Shape {
     incarnation: [u8; 16],
     ordinal: u64,
     policy: pos_core::Hash,
-    /// The Timeline and generation the CSB1 and the CPV1 carry, apart from
-    /// their operation keys.
+    /// The Timeline and generation the CSB1 and the CPV1 carry; their
+    /// operation keys are of the Timeline and the standard generation.
     scope_frame: (TimelineId, [u8; 16]),
     provenance_frame: (TimelineId, [u8; 16]),
     members: Vec<CommunityScopeMemberV1>,
@@ -134,18 +134,19 @@ impl ScopeBytes {
         links: [Option<pos_core::Hash>; 2],
         shape: &Shape,
     ) -> Fallible<Self> {
-        let key = |ordinal: u64| -> Fallible<_> {
+        let key = |timeline: TimelineId, ordinal: u64| -> Fallible<_> {
             Ok(CommunityArtifactOperationV1::Pass(CommunityPassKeyV1::new(
-                target(),
-                GENERATION,
-                ordinal,
+                timeline, GENERATION, ordinal,
             )?))
         };
         let scope = CommunityScopeBindingV1::new(CommunityScopeBindingInputV1 {
             store_incarnation: shape.pinned_incarnation[0].unwrap_or(shape.incarnation),
             timeline: shape.scope_frame.0,
             generation: shape.scope_frame.1,
-            operation: key(shape.pinned_ordinal[0].unwrap_or(shape.ordinal))?,
+            operation: key(
+                shape.scope_frame.0,
+                shape.pinned_ordinal[0].unwrap_or(shape.ordinal),
+            )?,
             input_identity: shape.pinned[0].unwrap_or(shape.identity),
             coverage_rows: CommunityScopeCoverageRowsV1::from_rows(&shape.coverage),
             scope_members: CommunityScopeMembersV1::from_members(&shape.members),
@@ -156,7 +157,10 @@ impl ScopeBytes {
             store_incarnation: shape.pinned_incarnation[1].unwrap_or(shape.incarnation),
             timeline: shape.provenance_frame.0,
             generation: shape.provenance_frame.1,
-            operation: key(shape.pinned_ordinal[1].unwrap_or(shape.ordinal))?,
+            operation: key(
+                shape.provenance_frame.0,
+                shape.pinned_ordinal[1].unwrap_or(shape.ordinal),
+            )?,
             input_identity: shape.pinned[1].unwrap_or(shape.identity),
             scope_binding_digest: links[1].unwrap_or_else(|| scope.digest()),
             source_root_refs: CommunityTypedInputRefsV1::from_references(&shape.refs),
