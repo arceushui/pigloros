@@ -47,8 +47,9 @@ use super::{
 use crate::community::{
     CommunityArtifactBatchV1, CommunityCommitAuthorityV1, CommunityCommitEffectsV1,
     CommunityCommitMetadataV1, CommunityCommitPlaintextsV1, CommunityCommitRecordNameV1,
-    CommunityPassCommitCallV1, CommunityPassCommitReceiptV1, CommunityQuarantineContextV1,
-    CommunityRecordProducerV1,
+    CommunityPassCommitCallV1, CommunityPassCommitReceiptV1, CommunityPassFinishPlaintextsV1,
+    CommunityPassFinishV1, CommunityQuarantineContextV1, CommunityRecordProducerV1,
+    CommunitySealInputV1,
 };
 use crate::community_initialization_fixture::hash;
 
@@ -160,6 +161,48 @@ impl Presented {
         self.progress.iter().map(Vec::as_slice).collect()
     }
 
+    fn authority(&self) -> CommunityCommitAuthorityV1 {
+        CommunityCommitAuthorityV1 {
+            execute_rows: vec![row(40), row(20), row(20)],
+            source_rows: vec![row(10)],
+            metadata: self.metadata,
+            recipient_identity_digest: hash(74),
+            clock_bound: CommunityClockBoundV1 {
+                reservation_id: 1,
+                reservation_sample_micros: 100,
+                decision_bound_micros: BOUND,
+            },
+        }
+    }
+
+    fn finish<'a>(
+        &'a self,
+        context: CommunityQuarantineContextV1<'a>,
+        progress: &'a [&'a [u8]],
+        seal: CommunitySealInputV1<'a>,
+    ) -> CommunityPassFinishV1<'a> {
+        CommunityPassFinishV1 {
+            seal,
+            context,
+            plaintexts: CommunityPassFinishPlaintextsV1 {
+                quote: &self.quote,
+                scope_binding: &self.scope,
+                provenance: &self.provenance,
+                graph_root: &self.root,
+                member_progress: progress,
+                host_progress: &self.host,
+                selected_head: &self.head,
+            },
+            batch: &self.batch,
+            names: &self.names,
+            view: &self.view,
+            copies: &self.copies,
+            authority: self.authority(),
+            effects: self.effects.clone(),
+            writer_time_micros: NOW,
+        }
+    }
+
     fn call<'a>(
         &'a self,
         context: CommunityQuarantineContextV1<'a>,
@@ -184,17 +227,7 @@ impl Presented {
             names: &self.names,
             view: &self.view,
             copies: &self.copies,
-            authority: CommunityCommitAuthorityV1 {
-                execute_rows: vec![row(40), row(20), row(20)],
-                source_rows: vec![row(10)],
-                metadata: self.metadata,
-                recipient_identity_digest: hash(74),
-                clock_bound: CommunityClockBoundV1 {
-                    reservation_id: 1,
-                    reservation_sample_micros: 100,
-                    decision_bound_micros: BOUND,
-                },
-            },
+            authority: self.authority(),
             effects: self.effects.clone(),
         }
     }

@@ -399,7 +399,7 @@ mod finish;
 #[cfg(any(test, feature = "test-support"))]
 mod fixture;
 mod run;
-pub use finish::CommunityPassFinishV1;
+pub use finish::{CommunityPassFinishPlaintextsV1, CommunityPassFinishV1};
 #[cfg(any(test, feature = "test-support"))]
 pub use fixture::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
 pub use run::{
