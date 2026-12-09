@@ -13,10 +13,11 @@ use ciborium::value::Value;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use pos_reference::sandbox_provider_protocol::{
     PayloadDescriptor, PayloadDirection, PayloadStreamValidator, RuntimeSigned,
-    SandboxCancelResponse, SandboxCancelResponseFields, SandboxCancellationResult,
-    SandboxDescribeResponse, SandboxDescribeResponseFields, SandboxPayloadChunk,
-    SandboxProviderError, SandboxProviderErrorCode, SandboxProviderErrorFields,
-    SandboxProviderProtocolError, Scy1, Sdy1, SelfDigested, Spe1,
+    SandboxCancelRecorded, SandboxCancelRecordedFields, SandboxCancelResponse,
+    SandboxCancelResponseFields, SandboxCancellationResult, SandboxDescribeResponse,
+    SandboxDescribeResponseFields, SandboxPayloadChunk, SandboxProviderError,
+    SandboxProviderErrorCode, SandboxProviderErrorFields, SandboxProviderProtocolError, Sca1, Scy1,
+    Sdy1, SelfDigested, Spe1,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -627,6 +628,215 @@ fn scy1_matches_the_oracle_and_the_decoder_for_both_results() -> TestResult {
         decoded.verify_signature(&signing_key().verifying_key())?;
         assert_eq!(decoded.result, result);
     }
+    Ok(())
+}
+
+fn recorded_fields() -> SandboxCancelRecordedFields {
+    SandboxCancelRecordedFields {
+        request_id: [1; 16],
+        attempt_id: [2; 16],
+        agr1_digest: [3; 32],
+        runtime_attestation_key_id: KEY_ID.to_owned(),
+    }
+}
+
+fn recorded_oracle() -> TestResult<Vec<u8>> {
+    oracle(
+        "SCA1",
+        vec![
+            Value::Text("SCA1".to_owned()),
+            int(1),
+            bytes(&[1; 16]),
+            bytes(&[2; 16]),
+            bytes(&[3; 32]),
+            Value::Text(KEY_ID.to_owned()),
+        ],
+    )
+}
+
+#[test]
+fn sca1_matches_the_oracle_and_the_decoder() -> TestResult {
+    let record: SelfDigested<Sca1> = SandboxCancelRecorded::self_digested(recorded_fields())?;
+    assert_eq!(record.key_id(), KEY_ID);
+    assert_eq!(record.body(), &recorded_fields());
+    assert!(record
+        .signature_message()
+        .starts_with(b"PiglorOS.SCA1.Signature.v1\0"));
+    let recorded = SandboxCancelRecorded::new(sign(record)?, &signing_key().verifying_key())?;
+    let encoded = recorded.to_canonical_cbor()?;
+    assert_eq!(encoded, recorded_oracle()?);
+    let decoded = SandboxCancelRecorded::from_canonical_cbor(&encoded)?;
+    assert_eq!(decoded, recorded);
+    decoded.verify_signature(&signing_key().verifying_key())?;
+    assert_eq!(decoded.agr1_digest, [3; 32]);
+    Ok(())
+}
+
+#[test]
+fn sca1_refuses_zero_identities_a_zero_agr1_and_a_foreign_key() -> TestResult {
+    for fields in [
+        SandboxCancelRecordedFields {
+            request_id: [0; 16],
+            ..recorded_fields()
+        },
+        SandboxCancelRecordedFields {
+            attempt_id: [0; 16],
+            ..recorded_fields()
+        },
+        SandboxCancelRecordedFields {
+            agr1_digest: [0; 32],
+            ..recorded_fields()
+        },
+        SandboxCancelRecordedFields {
+            runtime_attestation_key_id: String::new(),
+            ..recorded_fields()
+        },
+    ] {
+        assert_eq!(
+            SandboxCancelRecorded::self_digested(fields).err(),
+            Some(SandboxProviderProtocolError::FieldOutOfBounds)
+        );
+    }
+    let other = SigningKey::from_bytes(&[9; 32]);
+    let record = SandboxCancelRecorded::self_digested(recorded_fields())?;
+    let foreign = other.sign(&record.signature_message()).to_bytes();
+    let verified = record.verify(foreign, &other.verifying_key())?;
+    assert_eq!(
+        SandboxCancelRecorded::new(verified, &signing_key().verifying_key()).err(),
+        Some(SandboxProviderProtocolError::SignatureInvalid)
+    );
+    Ok(())
+}
+
+#[test]
+fn sca1_decoding_refuses_each_correctly_digested_invalid_field_on_its_own() -> TestResult {
+    let shapes = [
+        (
+            "zero request",
+            SandboxCancelRecordedFields {
+                request_id: [0; 16],
+                ..recorded_fields()
+            },
+        ),
+        (
+            "zero attempt",
+            SandboxCancelRecordedFields {
+                attempt_id: [0; 16],
+                ..recorded_fields()
+            },
+        ),
+        (
+            "zero AGR1",
+            SandboxCancelRecordedFields {
+                agr1_digest: [0; 32],
+                ..recorded_fields()
+            },
+        ),
+        (
+            "empty key id",
+            SandboxCancelRecordedFields {
+                runtime_attestation_key_id: String::new(),
+                ..recorded_fields()
+            },
+        ),
+    ];
+    for (label, fields) in shapes {
+        let encoded = oracle(
+            "SCA1",
+            vec![
+                Value::Text("SCA1".to_owned()),
+                int(1),
+                bytes(&fields.request_id),
+                bytes(&fields.attempt_id),
+                bytes(&fields.agr1_digest),
+                Value::Text(fields.runtime_attestation_key_id),
+            ],
+        )?;
+        assert_eq!(
+            SandboxCancelRecorded::from_canonical_cbor(&encoded).err(),
+            Some(SandboxProviderProtocolError::FieldOutOfBounds),
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sca1_verification_refuses_each_invalid_field_on_its_own() -> TestResult {
+    let good = SandboxCancelRecorded::from_canonical_cbor(&recorded_oracle()?)?;
+    let key = signing_key().verifying_key();
+    good.verify_signature(&key)?;
+    let altered = [
+        (
+            "zero request",
+            SandboxCancelRecorded {
+                request_id: [0; 16],
+                ..good.clone()
+            },
+        ),
+        (
+            "zero attempt",
+            SandboxCancelRecorded {
+                attempt_id: [0; 16],
+                ..good.clone()
+            },
+        ),
+        (
+            "zero AGR1",
+            SandboxCancelRecorded {
+                agr1_digest: [0; 32],
+                ..good.clone()
+            },
+        ),
+        (
+            "empty key id",
+            SandboxCancelRecorded {
+                runtime_attestation_key_id: String::new(),
+                ..good
+            },
+        ),
+    ];
+    for (label, record) in altered {
+        assert_eq!(
+            record.verify_signature(&key).err(),
+            Some(SandboxProviderProtocolError::FieldOutOfBounds),
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sca1_decoding_refuses_every_altered_field_and_other_record_kinds() -> TestResult {
+    let good = recorded_oracle()?;
+    SandboxCancelRecorded::from_canonical_cbor(&good)?;
+    // Any single changed byte is refused: the digest, the signature or a field.
+    for index in 0..good.len() {
+        let mut altered = good.clone();
+        altered[index] ^= 1;
+        assert!(
+            SandboxCancelRecorded::from_canonical_cbor(&altered)
+                .and_then(|record| record.verify_signature(&signing_key().verifying_key()))
+                .is_err(),
+            "byte {index}"
+        );
+    }
+    let scy1 = oracle(
+        "SCY1",
+        vec![
+            Value::Text("SCY1".to_owned()),
+            int(1),
+            bytes(&[1; 16]),
+            bytes(&[2; 16]),
+            int(1),
+            bytes(&[3; 32]),
+            Value::Text(KEY_ID.to_owned()),
+        ],
+    )?;
+    assert!(SandboxCancelRecorded::from_canonical_cbor(&scy1).is_err());
+    let mut trailing = good;
+    trailing.push(0);
+    assert!(SandboxCancelRecorded::from_canonical_cbor(&trailing).is_err());
     Ok(())
 }
 
