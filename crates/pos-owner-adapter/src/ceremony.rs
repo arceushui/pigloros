@@ -1,8 +1,9 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The owner's enrollment and unlock ceremonies over the owner root's seams.
+//! Enrollment and unlock ceremonies run over the seams of a composed owner root.
 //!
-//! The owner process calls these functions and never names the adapters, so
-//! its sources stay free of the activation surface.
+//! Each function opens the adapter, builds the ceremony bridge with a
+//! caller-supplied builder only after the adapter opened, and runs the
+//! ceremony.
 
 use pos_owner_bridge::{BridgeError, CeremonyHost, MonotonicClock, OwnerBridge, SecureRandom};
 use pos_owner_bridge_codec::SubjectId;
@@ -31,9 +32,9 @@ pub fn next_enrollment_epoch<R: SecureRandom>(
     .map(|adapter| adapter.context().epoch)
 }
 
-/// Enroll `subject` through the ceremony of the bridge that `bridge` builds.
+/// Enroll `subject` through a ceremony bridge from `bridge`.
 ///
-/// The enrollment is opened first, and the bridge is built only when it opened.
+/// The enrollment is opened first, and `bridge` runs only when it opened.
 ///
 /// # Errors
 /// Returns the refusal of opening the enrollment, of building the bridge or of
@@ -63,10 +64,10 @@ where
     owner_bridge.enroll(&context, &mut adapter).map_err(E::from)
 }
 
-/// Unlock the key of `subject` at `epoch` through the ceremony of the bridge
-/// that `bridge` builds.
+/// Unlock the key of `subject` at `epoch` through a ceremony bridge from
+/// `bridge`.
 ///
-/// The unlock is opened first, and the bridge is built only when it opened.
+/// The unlock is opened first, and `bridge` runs only when it opened.
 ///
 /// # Errors
 /// Returns the refusal of opening the unlock, of building the bridge or of the
@@ -92,3 +93,7 @@ where
         .and_then(|binding| owner_bridge.unlock(&binding, request.prf_input(), &mut adapter))
         .map_err(E::from)
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
