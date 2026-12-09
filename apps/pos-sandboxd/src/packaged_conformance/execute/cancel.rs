@@ -217,7 +217,7 @@ fn check_cancelled(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
+pub(super) mod tests {
     use std::error::Error;
 
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -231,7 +231,7 @@ mod tests {
     use pos_reference::provider_transport::guest::{GuestControlError, GuestRefusal};
     use pos_reference::sandbox_provider_protocol::TerminalEvidenceCheck;
 
-    type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+    pub(in super::super) type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
     #[test]
     fn only_the_cancellation_of_the_cancelled_attempt_is_accepted() -> TestResult {
@@ -282,15 +282,15 @@ mod tests {
 
     const GRANT: [u8; 32] = [0x5e; 32];
 
-    type Requests = Arc<Mutex<Vec<([u8; 16], [u8; 32])>>>;
+    pub(in super::super) type Requests = Arc<Mutex<Vec<([u8; 16], [u8; 32])>>>;
 
-    struct Cancelled {
-        spy1: Vec<u8>,
-        attempt: [u8; 16],
-        digest: [u8; 32],
+    pub(in super::super) struct Cancelled {
+        pub(in super::super) spy1: Vec<u8>,
+        pub(in super::super) attempt: [u8; 16],
+        pub(in super::super) digest: [u8; 32],
     }
 
-    fn cancelled() -> TestResult<Cancelled> {
+    pub(in super::super) fn cancelled() -> TestResult<Cancelled> {
         let retained = RetainedResponse::withdrawn_for_test()?;
         let spy1 = retained.response().result.to_vec();
         let result = SandboxProviderResult::from_canonical_cbor(&spy1)?;
@@ -301,14 +301,14 @@ mod tests {
         })
     }
 
-    fn granting(spy1: Vec<u8>) -> FakeExchange {
+    pub(in super::super) fn granting(spy1: Vec<u8>) -> FakeExchange {
         FakeExchange::running(move |_, granted| {
             granted(GRANT);
             Ok(execution(&spy1))
         })
     }
 
-    fn answering(
+    pub(in super::super) fn answering(
         result: SandboxCancellationResult,
         digest: [u8; 32],
         attempt: [u8; 16],
