@@ -244,7 +244,7 @@ fn stager_options_are_parsed_in_order_and_not_forwarded_to_the_adapter() -> Test
 }
 
 #[test]
-fn stager_options_are_read_once_in_order_and_never_forwarded() -> TestResult {
+fn stager_options_out_of_order_or_repeated_are_a_usage_error() -> TestResult {
     let directory = tempfile::tempdir()?;
     let configure = |words: &[&str]| -> TestResult<Result<(), ConformanceError>> {
         let options = words
@@ -257,11 +257,6 @@ fn stager_options_are_read_once_in_order_and_never_forwarded() -> TestResult {
             &mut Vec::new(),
         ))
     };
-    let ordered = configure(&["--cpu-quota=500", "--host-feature-failed", "honest"])?;
-    assert!(
-        matches!(&ordered, Err(ConformanceError::Stage(reason)) if reason.contains("GPT")),
-        "{ordered:?}"
-    );
     for refused in [
         &["--revoked-reviewer-key=", "honest"][..],
         &["--host-feature-failed", "--revoked-reviewer-key=/k"],
