@@ -452,9 +452,7 @@ fn credentialed_composition(
             .ok_or(LocalErasureLoadErrorV1::StoreUnavailable)
             .and_then(|mut store| store_with_credential(&mut store, source, credential)),
         StoreConfig::Memory | StoreConfig::SqliteInMemory => {
-            open_exact_set(source, &credential_names(credential.0, false))
-                .and_then(|credentials| read_credential(&credentials, credential))
-                .map(|bytes| (ErasureCoordinatorCompositionV1::closed(), bytes))
+            Err(LocalErasureLoadErrorV1::StoreUnavailable)
         }
     }
 }
@@ -814,10 +812,11 @@ mod tests {
         let directory = must(tempfile::tempdir());
         let trust_state = directory.path().join("absent-trust.db");
         let exact = made(directory.path(), "exact", &[BODIES]);
-        for config in [sqlite(directory.path()), StoreConfig::Memory] {
-            let from = source(Some(&exact), &trust_state);
-            assert_eq!(must(world_bodies(config, &from)), CREDENTIAL);
-        }
+        let from = source(Some(&exact), &trust_state);
+        assert_eq!(
+            must(world_bodies(sqlite(directory.path()), &from)),
+            CREDENTIAL
+        );
     }
 
     #[test]
@@ -845,16 +844,30 @@ mod tests {
     }
 
     #[test]
+    fn an_in_memory_store_is_refused_with_or_without_credentials() {
+        let directory = must(tempfile::tempdir());
+        let parent = directory.path();
+        let trust_state = parent.join("absent-trust.db");
+        let exact = made(parent, "exact", &[BODIES]);
+        for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+            for credentials in [None, Some(exact.as_path())] {
+                assert_eq!(
+                    refusal(config.clone(), credentials, &trust_state),
+                    Some(LocalErasureLoadErrorV1::StoreUnavailable)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_missing_directory_or_store_is_refused() {
         let directory = must(tempfile::tempdir());
         let parent = directory.path();
         let trust_state = parent.join("absent-trust.db");
-        for config in [sqlite(parent), StoreConfig::Memory] {
-            assert_eq!(
-                refusal(config, None, &trust_state),
-                Some(LocalErasureLoadErrorV1::CredentialsMissing)
-            );
-        }
+        assert_eq!(
+            refusal(sqlite(parent), None, &trust_state),
+            Some(LocalErasureLoadErrorV1::CredentialsMissing)
+        );
         let absent = StoreConfig::Sqlite {
             path: parent.join("absent").join("store.db").display().to_string(),
         };

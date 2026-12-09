@@ -2,16 +2,15 @@
 //!
 //! A host Timeline is a root that only the host creates, under an identity
 //! no client can claim: the Local Principal's Consent Timeline and its
-//! authority Timeline, the `decision-previews` Timeline (ADR-140 P10), the
-//! `exports` Timeline (ADR-142 P22), the `world-bodies` Timeline, and the
+//! authority Timeline, the `decision-previews` Timeline, the
+//! `exports` Timeline, the `world-bodies` Timeline, and the
 //! Erasure Host Timeline (ELHT1) once `provision-local-erasure` has recorded
 //! the store's erasure store identity. No client route reaches one: a read,
 //! a signal or action append and a Fork-admission parent naming one are
 //! answered exactly as for a Timeline the store does not hold, and none of
 //! them counts against the client root-Timeline ceiling. The
 //! `decision-previews`, `exports` and `world-bodies` identities are listed
-//! whether or not the store holds them yet; none is an ELB1 host Timeline
-//! (ADR-140 C17, ADR-142 C7).
+//! whether or not the store holds them yet; none is an ELB1 host Timeline.
 //!
 //! The set is read once, when the Gateway's executor takes ownership of the
 //! host. The erasure store identity is write-once and only

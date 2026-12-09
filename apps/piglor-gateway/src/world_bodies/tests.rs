@@ -403,7 +403,7 @@ fn an_unbound_store_or_an_invalid_document_writes_nothing() {
 }
 
 #[test]
-fn a_full_timeline_is_refused_and_nothing_is_written() {
+fn a_full_timeline_is_refused_and_appends_no_event() {
     let store = bound();
     append_raw(&store.path, 10_000, ("seed.v1", b""));
     let error = must(provision(&store.path, &document(1)).err().ok_or("accepted"));

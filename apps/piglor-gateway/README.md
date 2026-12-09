@@ -231,7 +231,8 @@ than 256 bodies is refused before anything is written. Each run appends one
 deterministic CBOR record `["WBD1", 1, [sorted ULID text, ...]]`; the latest record wins, so
 rotating the list is another run. No client route reaches that Timeline, and it counts against
 neither the client root-Timeline ceiling nor erasure. Its Event ceiling is the 10,000 Events of any
-Timeline, so after 10,000 runs the command is refused and writes nothing. `serve` reads the latest
+Timeline, so after 10,000 runs the command is refused: a refused run appends no Event but still
+invalidates outstanding cursors. `serve` reads the latest
 record at start-up, scanning at most 10,000 Events: a store with no record has no bodies, and a
 record that is not the canonical encoding of its bodies refuses start-up. The body list is part of
 the Gateway's configuration identity, so a rotation changes it.

@@ -1266,48 +1266,73 @@ mod tests {
         Ok(())
     }
 
+    fn world_bodies_failure(
+        arguments: &[&str],
+        credentials: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let args = std::iter::once("piglor-gateway")
+            .chain(arguments.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        run_with_args_and_shutdown_with_environment_and_credentials(
+            &args,
+            Box::pin(async {}),
+            LedgerEnvironment::default(),
+            credentials.map(OsString::from),
+        )
+        .test_err()
+        .map(|error| error.to_string())
+    }
+
     #[test]
-    fn world_bodies_provisioning_runs_only_under_its_systemd_unit(
+    fn world_bodies_provisioning_requires_exactly_an_sqlite_path(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let missing = world_bodies_failure(&["provision-world-bodies"], None)?;
+        assert!(missing.contains("requires an SQLite path"));
+        let extra = world_bodies_failure(&["provision-world-bodies", "gateway.db", "extra"], None)?;
+        assert!(extra.contains("exactly an SQLite path"));
+        Ok(())
+    }
+
+    #[test]
+    fn world_bodies_provisioning_refuses_to_run_outside_a_unit(
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let directory = tempfile::tempdir().test_ok()?;
-        let database = directory.path().join("gateway.db");
-        let run = |args: &[String], credentials: Option<&str>| {
-            run_with_args_and_shutdown_with_environment_and_credentials(
-                args,
-                Box::pin(async {}),
-                LedgerEnvironment::default(),
-                credentials.map(OsString::from),
-            )
-        };
-        let command = || {
-            vec![
-                "piglor-gateway".to_owned(),
-                "provision-world-bodies".to_owned(),
-            ]
-        };
-        let missing_path = run(&command(), None).test_err()?;
-        assert!(missing_path.to_string().contains("requires an SQLite path"));
+        let database = directory.path().join("gateway.db").display().to_string();
+        let direct = world_bodies_failure(&["provision-world-bodies", &database], None)?;
+        assert!(direct.contains("CREDENTIALS_DIRECTORY"));
+        assert!(!directory.path().join("gateway.db").exists());
+        Ok(())
+    }
 
-        let mut extra = command();
-        extra.extend([database.display().to_string(), "extra".to_owned()]);
-        let extra = run(&extra, None).test_err()?;
-        assert!(extra.to_string().contains("exactly an SQLite path"));
-
-        let mut args = command();
-        args.push(database.display().to_string());
-        let direct = run(&args, None).test_err()?;
-        assert!(direct.to_string().contains("CREDENTIALS_DIRECTORY"));
+    #[test]
+    fn world_bodies_provisioning_refuses_every_other_units_credentials(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let directory = tempfile::tempdir().test_ok()?;
+        let database = directory.path().join("gateway.db").display().to_string();
         for other in [
             LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY,
             PROVISION_CREDENTIAL_DIRECTORY,
             LOCAL_ERASURE_CREDENTIAL_DIRECTORY,
         ] {
-            let wrong_unit = run(&args, Some(other)).test_err()?;
-            assert!(wrong_unit.to_string().contains("does not match"));
+            let wrong_unit =
+                world_bodies_failure(&["provision-world-bodies", &database], Some(other))?;
+            assert!(wrong_unit.contains("does not match"));
         }
-        assert!(!database.exists());
-        let unavailable = run(&args, Some(WORLD_BODIES_CREDENTIAL_DIRECTORY)).test_err()?;
-        assert!(!unavailable.to_string().contains("does not match"));
+        assert!(!directory.path().join("gateway.db").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn world_bodies_provisioning_accepts_its_own_unit_directory(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let directory = tempfile::tempdir().test_ok()?;
+        let database = directory.path().join("gateway.db").display().to_string();
+        let unavailable = world_bodies_failure(
+            &["provision-world-bodies", &database],
+            Some(WORLD_BODIES_CREDENTIAL_DIRECTORY),
+        )?;
+        assert!(!unavailable.contains("does not match"));
         Ok(())
     }
 

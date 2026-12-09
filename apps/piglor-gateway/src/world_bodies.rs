@@ -43,6 +43,8 @@ use pos_store::StoreConfig;
 use serde::Deserialize;
 use thiserror::Error;
 use ulid::Ulid;
+#[cfg(target_os = "linux")]
+use zeroize::Zeroizing;
 
 use crate::{startup::erasure_host_failure, MAX_EVENTS_PER_TIMELINE};
 
@@ -149,7 +151,6 @@ pub(crate) fn encode_world_bodies(bodies: &[EntityId]) -> Vec<u8> {
 pub(crate) fn decode_world_bodies(payload: &[u8]) -> Result<Vec<EntityId>, WorldBodiesErrorV1> {
     ciborium::from_reader::<(String, u64, Vec<String>), _>(payload)
         .ok()
-        .filter(|(magic, version, _)| magic == RECORD_MAGIC && *version == RECORD_VERSION)
         .and_then(|(_, _, texts)| canonical_bodies(&texts))
         .filter(|bodies| encode_world_bodies(bodies) == payload)
         .ok_or(WorldBodiesErrorV1::Record)
@@ -251,12 +252,12 @@ pub fn provision_world_bodies_on_host(
 }
 
 /// The store `sqlite_path` opened with the credential directory the store
-/// requires, and the document its one credential holds.
+/// requires, and the bytes of the document its one credential holds.
 #[cfg(target_os = "linux")]
 fn open_with_document(
     sqlite_path: &str,
     credential_directory: &Path,
-) -> io::Result<(ErasureExecutionHostV1, String)> {
+) -> io::Result<(ErasureExecutionHostV1, Zeroizing<Vec<u8>>)> {
     LocalErasureRecoveryV1::open_host_with_credential(
         StoreConfig::Sqlite {
             path: sqlite_path.to_owned(),
@@ -266,11 +267,6 @@ fn open_with_document(
         MAX_WORLD_BODIES_CREDENTIAL_BYTES,
     )
     .map_err(io::Error::other)
-    .and_then(|(host, bytes)| {
-        std::str::from_utf8(&bytes)
-            .map(|text| (host, text.to_owned()))
-            .map_err(io::Error::other)
-    })
 }
 
 /// Record the world bodies of the systemd credential in
@@ -293,8 +289,13 @@ pub fn provision_world_bodies_from_credentials(
     crate::mode_profile::GatewayModeStoreLockV1::shared(sqlite_path)
         .map_err(io::Error::other)
         .and_then(|lock| {
-            let provisioned = open_with_document(sqlite_path, credential_directory)
-                .and_then(|(mut host, text)| provision_world_bodies_on_host(&mut host, &text));
+            let provisioned = open_with_document(sqlite_path, credential_directory).and_then(
+                |(mut host, bytes)| {
+                    std::str::from_utf8(&bytes)
+                        .map_err(io::Error::other)
+                        .and_then(|text| provision_world_bodies_on_host(&mut host, text))
+                },
+            );
             drop(lock);
             provisioned
         })
