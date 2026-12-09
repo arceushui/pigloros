@@ -41,8 +41,9 @@
 //! The option `--concurrent=N` runs the `N` attempts that the stager exported to
 //! `EXPORT_DIRECTORY/attempt-1` to `attempt-N` at once, each against the one provider, and
 //! reports every row of attempt `K` as `K<TAB>ROW`, with the row
-//! `K<TAB>interval<TAB>START_NS<TAB>END_NS` (the monotonic nanoseconds since the run began at
-//! which the attempt was released and at which it ended) after them.
+//! `K<TAB>interval<TAB>START_NS<TAB>END_NS<TAB>ATTEMPT_HEX32` (the monotonic nanoseconds since the
+//! run began at which the attempt's exchange started and at which it ended, and the attempt id)
+//! after them.
 //!
 //! A provider that does not execute is an outcome, not an error: the guest
 //! checker judges every line.

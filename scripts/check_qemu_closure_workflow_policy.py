@@ -256,12 +256,13 @@ def load_workflow(text: str) -> dict:
 VECTOR = "crates/pos-conformance/tests/vectors/provider-cases-v1.json"
 GUEST = "deploy/nixos/qemu-evidence/guest.nix"
 COLLECTOR = "deploy/nixos/qemu-evidence/collect-evidence.sh"
-# The control cases the guest does not drive yet, by case id.
-def check_guest_cases(producers: dict[str, str]) -> None:
-    """The guest must produce every driven control and admission case the judge lets go unrun.
 
-    The judge allows a whole runner to stay `not run`, so a case table or collector that drifted
-    from the vector would hide a missing case instead of failing it.
+
+def check_guest_cases(producers: dict[str, str]) -> None:
+    """The guest must produce every control and admission case.
+
+    The workflow no longer passes `--allow-not-run`, so a case table or collector that drifted
+    from the vector would leave a case unrun instead of failing it.
     """
     driven = {case["id"]: case["act"] for case in json.loads(producers[VECTOR])["cases"]
               if case["runner"] in ("control", "admission")}
