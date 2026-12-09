@@ -611,6 +611,11 @@ const fn receipted(lifecycle: Option<ErasureLifecycleV1>) -> bool {
     )
 }
 
+/// Whether the request exists and has no first receipt yet.
+const fn unreceipted(lifecycle: Option<ErasureLifecycleV1>) -> bool {
+    lifecycle.is_some() && !receipted(lifecycle)
+}
+
 /// The payload-free report names only the deferred count, and only when it
 /// differs from the previous wake's.
 #[test]
@@ -698,7 +703,7 @@ async fn the_driver_task_drives_a_submitted_request_end_to_end() -> TestResult {
 }
 
 /// The `n`th world body the provisioning tests name.
-fn body_ulid(n: u128) -> Ulid {
+const fn body_ulid(n: u128) -> Ulid {
     Ulid::from_parts(0, n)
 }
 
@@ -799,7 +804,7 @@ async fn world_bodies_re_provision_while_an_erasure_is_active_and_once_finished(
         ..
     } = submitted()?;
     let active = lifecycle(&gateway, request).await?;
-    assert!(active.is_some() && !receipted(active), "{active:?}");
+    assert!(unreceipted(active), "{active:?}");
     gateway.shutdown().await?;
     drop(gateway);
     assert_eq!(provision_bodies(&world, "bodies-active", 3)?, body_ids(3));
