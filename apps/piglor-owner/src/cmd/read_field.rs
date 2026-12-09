@@ -8,7 +8,6 @@ use pos_crypto::subject_field_read::{SubjectFieldOwnerReadPortV1, SubjectFieldSe
 use pos_owner_adapter::stores::QualifiedOwnerStores;
 use pos_owner_adapter::unlock::{OwnerUnlockAdapter, SubjectKeyringEntry};
 use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
-use pos_owner_bridge::BridgeError;
 use pos_store::owner_store_binding::QualifiedSqliteStoreV1;
 use pos_store::sqlite::owner_store_adapters::subject_root_timeline;
 use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
@@ -108,22 +107,13 @@ fn unlock<E: Env>(
     epoch: u64,
 ) -> Result<SubjectKeyringEntry, CliError> {
     let mut stores = QualifiedOwnerStores::new(store);
-    let mut adapter = OwnerUnlockAdapter::open(lock, request.subject_id(), epoch, &mut stores)
-        .map_err(unlock_refusal)?;
+    let mut adapter = OwnerUnlockAdapter::open(lock, request.subject_id(), epoch, &mut stores)?;
     let prepared = adapter.request();
     let mut owner_bridge = bridge(env)?;
     prepared
         .binding()
         .and_then(|binding| owner_bridge.unlock(&binding, prepared.prf_input(), &mut adapter))
-        .map_err(unlock_refusal)
-}
-
-const fn unlock_refusal(error: BridgeError) -> CliError {
-    if matches!(error, BridgeError::Owner(_)) {
-        REGISTRY_REFUSED
-    } else {
-        CliError::CeremonyFailed
-    }
+        .map_err(CliError::from)
 }
 
 fn read_value(

@@ -3,7 +3,6 @@
 use pos_core::EntityId;
 use pos_owner_adapter::enrollment::OwnerEnrollmentAdapter;
 use pos_owner_adapter::stores::QualifiedOwnerStores;
-use pos_owner_bridge::BridgeError;
 use pos_store::owner_store_binding::QualifiedSqliteStoreV1;
 use pos_store::sqlite::owner_store_adapters::subject_root_timeline;
 
@@ -28,11 +27,12 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
             None,
             QualifiedOwnerStores::new(seams.store),
             env.random(),
-        )
-        .map_err(refused)?;
+        )?;
         let context = adapter.context().clone();
         let mut bridge = host::bridge(env)?;
-        bridge.enroll(&context, &mut adapter).map_err(refused)
+        bridge
+            .enroll(&context, &mut adapter)
+            .map_err(CliError::from)
     })
 }
 
@@ -47,13 +47,6 @@ fn require_root_timeline(
         .is_some()
         .then_some(())
         .ok_or(CliError::SubjectUnavailable)
-}
-
-const fn refused(error: BridgeError) -> CliError {
-    match error {
-        BridgeError::Owner(_) => CliError::RegistryRefused,
-        _ => CliError::CeremonyFailed,
-    }
 }
 
 #[cfg(test)]

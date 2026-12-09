@@ -337,7 +337,7 @@ fn a_subject_without_its_wrap_cannot_be_unlocked() -> TestResult {
     }
     assert_eq!(
         world.write(&weights("alpha")),
-        Err(CliError::CeremonyFailed)
+        Err(CliError::RegistryRefused)
     );
     assert_eq!(world.latest()?, None);
     Ok(())

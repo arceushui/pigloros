@@ -3,6 +3,7 @@
 use std::fmt;
 
 use pos_owner_adapter::root::OwnerRootErrorV1;
+use pos_owner_bridge::BridgeError;
 
 /// Why a command did not complete, as the one fixed line it reports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,9 +168,20 @@ impl From<OwnerRootErrorV1> for CliError {
     }
 }
 
+impl From<BridgeError> for CliError {
+    fn from(error: BridgeError) -> Self {
+        match error {
+            BridgeError::Owner(_) => Self::RegistryRefused,
+            _ => Self::CeremonyFailed,
+        }
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use pos_owner_bridge::{OwnerError, OwnerErrorKind, UnavailableCode};
+
     use super::*;
 
     /// The position in `ALL` and the exit status of each kind. The match has
@@ -247,6 +259,20 @@ mod tests {
         assert_eq!(
             CliError::from(OwnerRootErrorV1::SigningIdentityRefused),
             CliError::SigningIdentityRefused
+        );
+    }
+
+    #[test]
+    fn owner_port_refusals_are_registry_refusals_and_every_other_failure_a_ceremony_failure() {
+        assert_eq!(
+            CliError::from(BridgeError::Owner(OwnerError::new(OwnerErrorKind::Wrap))),
+            CliError::RegistryRefused
+        );
+        assert_eq!(
+            CliError::from(BridgeError::Unavailable(
+                UnavailableCode::InterfaceUnavailable
+            )),
+            CliError::CeremonyFailed
         );
     }
 }

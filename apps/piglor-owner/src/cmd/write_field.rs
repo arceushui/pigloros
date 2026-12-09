@@ -127,7 +127,7 @@ fn unlock<E: Env>(
             .binding()
             .and_then(|binding| owner_bridge.unlock(&binding, request.prf_input(), &mut adapter))
     })
-    .map_err(|_| CliError::CeremonyFailed)
+    .map_err(CliError::from)
 }
 
 /// Install the unlocked key and append the value after the field's latest value.

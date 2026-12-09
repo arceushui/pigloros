@@ -243,13 +243,12 @@ fn unlock<E: Env>(
         request.subject_id(),
         context.epoch,
         &mut QualifiedOwnerStores::new(seams.store),
-    )
-    .map_err(|_| CliError::RegistryRefused)?;
+    )?;
     let prepared = adapter.request();
     let entry = prepared
         .binding()
         .and_then(|binding| ceremony.unlock(&binding, prepared.prf_input(), &mut adapter))
-        .map_err(|_| CliError::CeremonyFailed)?;
+        .map_err(CliError::from)?;
     entry.install_into(&mut keys).map_err(refused).map(|_| keys)
 }
 
