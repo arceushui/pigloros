@@ -168,10 +168,7 @@ pub(super) mod cases {
         ) -> Result<(), BoxDBusError> {
             let first = {
                 let mut state = self.state.lock().map_err(failed)?;
-                let first = !state
-                    .calls
-                    .iter()
-                    .any(|call| matches!(call, Call::Reset(..)));
+                let first = is_first_reset(&state);
                 state.calls.push(Call::Reset(
                     name,
                     fs::read(self.directory.join("cgroup.events")).ok(),
@@ -303,6 +300,13 @@ pub(super) mod cases {
         fn sub_state(&self) -> fdo::Result<String> {
             Ok(self.0.lock().map_err(failed)?.phase.clone())
         }
+    }
+
+    fn is_first_reset(state: &State) -> bool {
+        !state
+            .calls
+            .iter()
+            .any(|call| matches!(call, Call::Reset(..)))
     }
 
     fn failed(error: impl std::fmt::Display) -> fdo::Error {
@@ -673,6 +677,37 @@ pub(super) mod cases {
             .filter(|call| matches!(call, Call::Reset(..)))
             .count();
         assert_eq!(resets, 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_reset_is_sent_after_the_final_deadline() -> TestResult {
+        let mut fixture = Fixture::new(6, Stop::Empty, Reset::KeepLoaded).await?;
+        let now = Instant::now();
+        let shutdown = AttemptShutdownDeadlines::new(
+            now + Duration::from_millis(100),
+            now + Duration::from_millis(200),
+            now + Duration::from_millis(300),
+        )?;
+        let deadline = now + Duration::from_millis(450);
+        let result = fixture
+            .transport
+            .stop_attempt_unit(&mut fixture.bound, shutdown, deadline)
+            .await;
+        assert!(matches!(
+            result,
+            Err(SystemdAttemptUnitTeardownError::DeadlineElapsed)
+        ));
+        assert_eq!(Instant::now(), deadline);
+        let resets = fixture
+            .state
+            .lock()
+            .map_err(|_| "poisoned fixture")?
+            .calls
+            .iter()
+            .filter(|call| matches!(call, Call::Reset(..)))
+            .count();
+        assert!(resets <= 5, "{resets}");
         Ok(())
     }
 
