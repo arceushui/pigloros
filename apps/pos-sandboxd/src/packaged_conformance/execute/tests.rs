@@ -4,8 +4,8 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
 
 use super::{
-    run_execute, unix_seconds, ExecuteAction, ExecuteCase, SignedCase, EVALUATION_FILE, INPUT_FILE,
-    SPX1_FILE,
+    run_execute, unix_seconds, ControlCase, ExecuteAction, ExecuteCase, QualifiedAction,
+    SignedCase, EVALUATION_FILE, INPUT_FILE, SPX1_FILE,
 };
 use crate::packaged_conformance::ConformanceError;
 
@@ -52,13 +52,24 @@ fn the_case_reads_the_exported_files_and_the_provider_process() -> TestResult {
 fn the_case_selects_only_explicit_qualification_options() -> TestResult {
     let directory = export()?;
     for (flag, action) in [
-        ("--qualify", ExecuteAction::Signed(SignedCase::Run)),
-        ("--cancel", ExecuteAction::Signed(SignedCase::Cancel)),
-        ("--fail-input", ExecuteAction::Signed(SignedCase::FailInput)),
-        ("--provider-death", ExecuteAction::ProviderDeath),
+        ("--qualify", ExecuteAction::signed(SignedCase::Run)),
+        ("--cancel", ExecuteAction::signed(SignedCase::Cancel)),
+        ("--fail-input", ExecuteAction::signed(SignedCase::FailInput)),
+        (
+            "--provider-death",
+            ExecuteAction::Qualified(QualifiedAction::ProviderDeath),
+        ),
         (
             "--signal-adapter",
-            ExecuteAction::Signed(SignedCase::SignalAdapter),
+            ExecuteAction::signed(SignedCase::SignalAdapter),
+        ),
+        (
+            "--cancel-before-release",
+            ExecuteAction::Control(ControlCase::CancelBeforeRelease),
+        ),
+        (
+            "--cancel-running",
+            ExecuteAction::Control(ControlCase::CancelRunning),
         ),
     ] {
         let mut arguments = arguments(directory.path(), "4242");
@@ -162,7 +173,7 @@ mod host {
 
     use pos_reference::provider_admission::test_support::admitted_execution;
     use pos_reference::provider_transport::guest::{GuestExecuteError, GuestWaitError};
-    use pos_reference::sandbox_provider_protocol::SandboxExecuteRequest;
+    use pos_reference::sandbox_provider_protocol::{SandboxExecuteRequest, SandboxProviderResult};
 
     use super::super::{
         admit_case, run_with, Environment as _, ExecuteCase, Installed, SignedCase,
@@ -465,6 +476,94 @@ mod host {
     }
 
     #[test]
+    fn a_control_case_reports_the_plain_rows_and_its_act() -> TestResult {
+        let frames = Arc::new(Frames::new()?);
+        let ended = frames.execution();
+        let result = SandboxProviderResult::from_canonical_cbor(ended.spy1_bytes())?;
+        let (attempt, digest) = (result.attempt_id, result.result_digest());
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test(attempt)?;
+        let directory = admitted_export(&spx1)?;
+        let (_child, pid) = runtime_child()?;
+        for (flag, act) in [
+            ("--cancel-before-release", "cancel-before-release"),
+            ("--cancel-running", "cancel"),
+        ] {
+            let frames = Arc::clone(&frames);
+            let fake = FakeExchange::running(move |_, granted| {
+                granted(GRANT);
+                Ok(frames.execution())
+            })
+            .cancelled(attempt, digest);
+            let mut host = FakeHost::serving(fake);
+            host.runtime = (pid, [0; 32]);
+            let (outcome, report) = run(
+                &host,
+                false,
+                &flagged(directory.path(), &pid.to_string(), flag),
+            );
+            assert!(outcome.is_ok(), "{flag}: {}", written(outcome));
+            let text = String::from_utf8(report)?;
+            let lines: Vec<&str> = text.lines().collect();
+            let expected = format!("act\t{act}\tdelivered");
+            assert_eq!(lines.first(), Some(&"execute\texecuted"));
+            assert_eq!(lines.get(1), Some(&"outcome\tCancelled"));
+            assert_eq!(lines.last().copied(), Some(expected.as_str()));
+            assert_eq!(host.controls(), vec![true]);
+            let waited = host.started_waits.lock().map(|waits| *waits).ok();
+            assert_eq!(waited, Some(usize::from(flag != "--cancel-before-release")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_control_case_fails_when_the_provider_does_not_know_the_attempt() -> TestResult {
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test([0x71; 16])?;
+        let directory = admitted_export(&spx1)?;
+        let frames = Arc::new(Frames::new()?);
+        let (_child, pid) = runtime_child()?;
+        let mut host = FakeHost::serving(replying(&frames));
+        host.runtime = (pid, [0; 32]);
+        let (outcome, report) = run(
+            &host,
+            false,
+            &flagged(directory.path(), &pid.to_string(), "--cancel-running"),
+        );
+        assert!(outcome.is_err());
+        assert!(report.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_control_case_fails_when_it_cannot_be_admitted_or_reported() -> TestResult {
+        let frames = Frames::new()?;
+        let ended = frames.execution();
+        let result = SandboxProviderResult::from_canonical_cbor(ended.spy1_bytes())?;
+        let (attempt, digest) = (result.attempt_id, result.result_digest());
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test(attempt)?;
+        let directory = admitted_export(&spx1)?;
+        let (_child, pid) = runtime_child()?;
+        let arguments = flagged(directory.path(), &pid.to_string(), "--cancel-running");
+
+        let mut closed = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
+        closed.admits = false;
+        assert!(run(&closed, false, &arguments).0.is_err());
+
+        let terminal = ended.spy1_bytes().to_vec();
+        let mut unreportable = FakeHost::serving(
+            FakeExchange::running(move |_, granted| {
+                granted(GRANT);
+                Ok(execution(&terminal))
+            })
+            .cancelled(attempt, digest),
+        );
+        unreportable.runtime = (pid, [0; 32]);
+        let (outcome, report) = run(&unreportable, false, &arguments);
+        assert!(outcome.is_err());
+        assert!(report.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn the_installed_environment_hands_each_step_to_the_host() -> TestResult {
         assert!(matches!(
             Installed.admit(),
@@ -485,6 +584,9 @@ mod host {
         let unit = TransientServiceUnitName::from_attempt_id([0x71; 16])?;
         assert!(Installed
             .wait_for_adapter(&unit, &AtomicBool::new(true))
+            .is_err());
+        assert!(Installed
+            .wait_for_started_adapter(&unit, &AtomicBool::new(true))
             .is_err());
         let frames = Frames::new()?;
         assert!(Installed
@@ -605,11 +707,13 @@ pub(super) mod fake_exchange {
     };
     use pos_reference::sandbox_provider_protocol::{
         AdmittedSandboxProvider, AuthenticatedCancellation, SandboxCancelRequest,
-        SandboxExecuteRequest,
+        SandboxCancelResponse, SandboxCancellationResult, SandboxExecuteRequest,
+        TerminalEvidenceCheck,
     };
     use pos_reference::selector::installation::authority::AdmittedSelectorProvider;
 
     use super::super::provider_death::ManagerIdentity;
+    use super::super::released::Exchange;
     use super::super::{refused, ConformanceError, Environment, SignedCase};
     use crate::{MainProcess, TransientServiceUnitName};
 
@@ -629,6 +733,8 @@ pub(super) mod fake_exchange {
     pub(in super::super) struct FakeExchange {
         run: Box<Run>,
         cancel: Box<Cancel>,
+        written: Box<dyn Fn() + Send + Sync>,
+        reports_sent: bool,
     }
 
     impl FakeExchange {
@@ -645,7 +751,38 @@ pub(super) mod fake_exchange {
             Self {
                 run: Box::new(run),
                 cancel: Box::new(|_| Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))),
+                written: Box::new(|| {}),
+                reports_sent: true,
             }
+        }
+
+        /// Never report a cancellation request as sent.
+        pub(in super::super) fn unreported(mut self) -> Self {
+            self.reports_sent = false;
+            self
+        }
+
+        /// Run `written` when a cancellation request is on the wire, before it is reported sent.
+        pub(in super::super) fn writing(
+            mut self,
+            written: impl Fn() + Send + Sync + 'static,
+        ) -> Self {
+            self.written = Box::new(written);
+            self
+        }
+
+        /// Answer every cancellation as cancelled and cleaned, bound to `digest` of `attempt`.
+        pub(in super::super) fn cancelled(self, attempt: [u8; 16], digest: [u8; 32]) -> Self {
+            self.cancelling(move |_| {
+                Ok(AuthenticatedCancellation::from_response_for_test(
+                    cancel_answer(
+                        SandboxCancellationResult::CancelledAndCleaned,
+                        digest,
+                        attempt,
+                    ),
+                    TerminalEvidenceCheck::Unverified,
+                ))
+            })
         }
 
         pub(in super::super) fn cancelling(
@@ -657,6 +794,22 @@ pub(super) mod fake_exchange {
         ) -> Self {
             self.cancel = Box::new(cancel);
             self
+        }
+    }
+
+    pub(in super::super) fn cancel_answer(
+        result: SandboxCancellationResult,
+        terminal_spy1_digest: [u8; 32],
+        attempt_id: [u8; 16],
+    ) -> SandboxCancelResponse {
+        SandboxCancelResponse {
+            request_id: [1; 16],
+            attempt_id,
+            result,
+            terminal_spy1_digest,
+            runtime_attestation_key_id: String::new(),
+            response_digest: [2; 32],
+            signature: [3; 64],
         }
     }
 
@@ -680,7 +833,13 @@ pub(super) mod fake_exchange {
             _: &[u8],
             _: Option<[u8; 32]>,
             _: Duration,
+            sent: impl FnOnce(),
         ) -> Result<AuthenticatedCancellation, GuestControlError> {
+            (self.written)();
+            self.reports_sent
+                .then_some(sent)
+                .into_iter()
+                .for_each(|sent| sent());
             (self.cancel)(request)
         }
     }
@@ -717,6 +876,18 @@ pub(super) mod fake_exchange {
 
         pub(in super::super) fn provider(&self) -> &AdmittedSandboxProvider {
             self.selector.provider()
+        }
+
+        pub(in super::super) fn exchange<'a, Client>(
+            &'a self,
+            client: &'a Client,
+        ) -> Exchange<'a, Client> {
+            Exchange {
+                client,
+                admitted: self.provider(),
+                grant: &self.grant,
+                job: self.job(),
+            }
         }
     }
 
@@ -810,6 +981,7 @@ pub(super) mod fake_exchange {
         pub(in super::super) admits: bool,
         pub(in super::super) exchange: Mutex<Option<FakeExchange>>,
         pub(in super::super) controls: Mutex<Vec<bool>>,
+        pub(in super::super) started_waits: Mutex<usize>,
         pub(in super::super) runtime: (u32, [u8; 32]),
         pub(in super::super) verified: Result<Vec<String>, String>,
     }
@@ -821,6 +993,7 @@ pub(super) mod fake_exchange {
                 admits: true,
                 exchange: Mutex::new(Some(exchange)),
                 controls: Mutex::new(Vec::new()),
+                started_waits: Mutex::new(0),
                 runtime: (1, [0; 32]),
                 verified: Ok(vec!["bundle-record\tagr1\t00".to_owned()]),
             }
@@ -882,6 +1055,15 @@ pub(super) mod fake_exchange {
             _: &AtomicBool,
         ) -> Result<MainProcess, ConformanceError> {
             MainProcess::open(self.runtime.0).map_err(refused)
+        }
+
+        fn wait_for_started_adapter(
+            &self,
+            unit: &TransientServiceUnitName,
+            exchanged: &AtomicBool,
+        ) -> Result<MainProcess, ConformanceError> {
+            self.started_waits.lock().map(|mut waits| *waits += 1).ok();
+            self.wait_for_adapter(unit, exchanged)
         }
 
         fn check(

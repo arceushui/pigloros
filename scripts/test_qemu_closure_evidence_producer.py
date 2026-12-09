@@ -649,7 +649,8 @@ class ProducerShellTests(unittest.TestCase):
     def provider_case_script(self, out: pathlib.Path, *, stager: str = "staged",
                              start_fails: bool = False, timeout_exit: int | None = None,
                              case_id: str = "work-area-exhaustion", polls: int = 600,
-                             noisy: bool = False) -> str:
+                             noisy: bool = False, rows: str = "execute\\texecuted\\n",
+                             driver_exit: int = 3) -> str:
         """Stub every command provider_case runs and return the script that calls it.
 
         `stager` is how the stub stager behaves: "staged" reports and holds, "refuses" exits
@@ -668,7 +669,7 @@ class ProducerShellTests(unittest.TestCase):
         tail = {"staged": f'printf "staged\\t{installed}\\n"\ncat >/dev/null\nexit 4',
                 "refuses": "exit 4", "wedged": "exec sleep 600"}[stager]
         driver = ('head -c 200000 /dev/zero | tr "\\0" e\nhead -c 200000 /dev/zero | tr "\\0" x >&2\nexit 0'
-                  if noisy else 'printf "execute\\texecuted\\n"\nexit 3')
+                  if noisy else f'printf "{rows}"\nexit {driver_exit}')
         log("pos-sandboxd-conformance", f"if [[ $1 == execute ]]; then\n{driver}\nfi\n{tail}")
         log("systemd-run", "exit 1" if start_fails else "")
         log("journalctl", 'if [[ $1 != --sync ]]; then echo "journal line of $*"; fi')
@@ -722,6 +723,43 @@ class ProducerShellTests(unittest.TestCase):
         self.assertLess(steps.index("systemd-run --quiet"), steps.index("pos-sandboxd-conformance execute"))
         self.assertLess(steps.index("pos-sandboxd-conformance execute"), steps.index("systemctl stop"))
         self.assertFalse((self.base / "run-pigloros").exists())
+
+    def test_a_control_case_selects_its_driver_option_and_keeps_its_act_rows_apart(self):
+        import check_provider_conformance as judge
+        rows = "execute\\texecuted\\noutcome\\tCancelled\\nact\\t{act}\\tdelivered\\n"
+        for case_id, option, act in (("cancel-before-release", "--cancel-before-release",
+                                      "cancel-before-release"),
+                                     ("cancel-while-running", "--cancel-running", "cancel")):
+            with self.subTest(case_id=case_id):
+                out = self.base / case_id
+                self.shell.out(self.provider_case_script(
+                    out, case_id=case_id, rows=rows.format(act=act), driver_exit=0), COLLECTOR)
+                case = out / "provider-cases" / case_id
+                self.assertEqual({path.name for path in case.iterdir()},
+                                 {*judge.CASE_FILES, "act-report"})
+                execute = [line for line in (self.base / "calls").read_text().splitlines()
+                           if line.startswith("pos-sandboxd-conformance execute")]
+                self.assertRegex(execute[-1], rf"^pos-sandboxd-conformance execute \S+ 4242 {option}$")
+                self.assertEqual((case / "execute-report").read_text(),
+                                 "execute\texecuted\noutcome\tCancelled\n")
+                self.assertEqual((case / "act-report").read_text(), f"act\t{act}\tdelivered\n")
+                (self.base / "calls").unlink()
+
+    def test_a_control_driver_that_fails_leaves_its_report_alone_and_no_act_report(self):
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(
+            out, case_id="cancel-before-release", rows="execute\\tfailed\\tno\\n"), COLLECTOR)
+        case = out / "provider-cases" / "cancel-before-release"
+        self.assertEqual((case / "execute-report").read_text(), "execute\tfailed\tno\n")
+        self.assertFalse((case / "act-report").exists())
+
+    def test_a_control_driver_that_reports_no_act_leaves_no_act_report(self):
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(
+            out, case_id="cancel-while-running", driver_exit=0), COLLECTOR)
+        case = out / "provider-cases" / "cancel-while-running"
+        self.assertEqual((case / "execute-report").read_text(), "execute\texecuted\n")
+        self.assertFalse((case / "act-report").exists())
 
     def test_a_case_that_did_not_stage_has_no_report_and_never_starts_the_runtime(self):
         out = self.base / "out"
