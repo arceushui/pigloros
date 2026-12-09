@@ -13,7 +13,7 @@ pub mod write_field;
 ///
 /// # Errors
 /// Returns the command's failure.
-pub const fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
+pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     match request.command {
         Command::Enroll => enroll::run(env, request),
         Command::WriteField => write_field::run(env, request),

@@ -17,7 +17,7 @@
 //! it. Everything here stays test-support gated until owner activation.
 
 use pos_core::{
-    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, Hash,
+    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, Hash,
     KeyRegistrationOutcomeV1, PublicKey, WallTime,
 };
 
@@ -25,6 +25,7 @@ use super::gateway_consent_lease::{
     require_current_consent_lease_generation, GatewayConsentLeaseErrorV1,
 };
 use super::owner_store_binding::ProtectedStoreFileBindingV1;
+use super::owner_subject_field_lookup::latest_subject_field_event;
 use super::subject_append_receipts::{
     insert_subject_append_receipt, lookup_subject_append_receipt,
     purge_expired_subject_append_receipts, SubjectAppendReceiptLookupV1,
@@ -36,6 +37,7 @@ use super::subject_key_staging::{
 };
 
 const SUBJECT_TIMELINE_REFUSED: &str = "subject timeline lookup was refused";
+const SUBJECT_FIELD_REFUSED: &str = "subject field lookup was refused";
 
 /// Look up the receipt of `operation_key` against the request's digest.
 ///
@@ -109,6 +111,31 @@ pub fn subject_root_timeline(
         .and_then(|[id]| id.parse::<ulid::Ulid>().ok())
         .map(TimelineId::from_ulid)
         .ok_or_else(refused)
+}
+
+/// The Event of the latest committed value of the subject's field on `timeline`.
+///
+/// It is the lookup the owner append and the owner field read use, over the
+/// stitched Fork chain, and its result is the predecessor an owner append of
+/// the field must name. `None` means the field has no value yet.
+///
+/// # Errors
+/// Fails closed with a fixed refusal when the chain or a candidate row cannot
+/// be read, or when the newest candidate is not a parsable value, because the
+/// latest value is then unknown.
+pub fn latest_subject_field_event_id(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    timeline: TimelineId,
+    subject: EntityId,
+    field_tag: &str,
+) -> Result<Option<EventId>, CoreError> {
+    latest_subject_field_event(&binding.store().conn, (timeline, subject), field_tag)
+        .ok()
+        .and_then(|found| match found {
+            None => Some(None),
+            Some(hit) => hit.parsed.then_some(Some(hit.event.id)),
+        })
+        .ok_or_else(|| CoreError::Storage(SUBJECT_FIELD_REFUSED.to_owned()))
 }
 
 /// The highest epoch the registry holds for the subject owner, or zero.

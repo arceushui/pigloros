@@ -13,17 +13,6 @@ fn enroll_is_registered() -> TestResult {
 }
 
 #[test]
-fn write_field_is_registered() -> TestResult {
-    let fixture = Installed::new()?;
-    let request = fixture.request(Command::WriteField, Some("note"));
-    assert_eq!(
-        run(&mut fixture.env(), &request),
-        Err(CliError::NotImplemented)
-    );
-    Ok(())
-}
-
-#[test]
 fn read_field_is_registered() -> TestResult {
     let fixture = Installed::new()?;
     let request = fixture.request(Command::ReadField, Some("note"));
