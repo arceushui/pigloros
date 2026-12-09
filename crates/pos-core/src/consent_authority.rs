@@ -108,7 +108,7 @@ impl ConsentQuarantineCauseV1 {
     }
 }
 
-/// The terminal state of a [`ConsentAuthority`] (ADR-137 L8).
+/// The terminal state of a [`ConsentAuthority`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsentAuthorityStateV1 {
     /// The authority serves routes, issuance and appends.
@@ -270,6 +270,29 @@ mod tests {
             clone.state(),
             ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
         );
+    }
+
+    const CAUSE_COUNT: usize = 3;
+
+    const fn position(cause: ConsentQuarantineCauseV1) -> usize {
+        match cause {
+            ConsentQuarantineCauseV1::Unknown => 0,
+            ConsentQuarantineCauseV1::RetryExhausted => 1,
+            ConsentQuarantineCauseV1::PermanentRefusal(
+                ConsentPermanentRefusalV1::SigningIdentityUnavailable,
+            ) => 2,
+        }
+    }
+
+    #[test]
+    fn the_list_holds_every_cause_once() {
+        assert_eq!(ConsentQuarantineCauseV1::ALL.len(), CAUSE_COUNT);
+        let mut positions: Vec<usize> = ConsentQuarantineCauseV1::ALL
+            .into_iter()
+            .map(position)
+            .collect();
+        positions.sort_unstable();
+        assert_eq!(positions, (0..CAUSE_COUNT).collect::<Vec<_>>());
     }
 
     #[test]
