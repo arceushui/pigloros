@@ -194,10 +194,7 @@ fn a_pass_with_no_live_call_is_refused_before_the_seal() -> TestResult {
     case.domain
         .world
         .domain
-        .pass_records
-        .get_mut(&(target(), OPERATION))
-        .ok_or("record")?
-        .live = false;
+        .end_live_call(&SEAL, target(), OPERATION);
     assert_eq!(
         finish(&mut case, (&scene.0, &scene.1), |_| Ok(RECORDING)).err(),
         Some(Error::InvalidBinding)
