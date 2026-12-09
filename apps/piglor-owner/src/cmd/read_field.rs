@@ -2,9 +2,7 @@
 
 use pos_core::{CanonicalBytes, EntityId, FieldStateV1, TimelineId};
 use pos_crypto::subject_field_read::{SubjectFieldOwnerReadPortV1, SubjectFieldSelectorV1};
-use pos_owner_adapter::stores::QualifiedOwnerStores;
-use pos_owner_adapter::unlock::{OwnerUnlockAdapter, SubjectKeyringEntry};
-use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
+use pos_owner_adapter::ceremony::unlock_subject;
 use pos_store::owner_store_binding::QualifiedSqliteStoreV1;
 use pos_store::sqlite::owner_subject_field_read::OwnerSubjectFieldReaderV1;
 use pos_store::subject_data_consumer::{SubjectKeyringV1, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG};
@@ -45,29 +43,12 @@ fn read_plaintext<E: Env>(
 ) -> Result<Zeroizing<Vec<u8>>, CliError> {
     let timeline = subject::root_timeline(session, request.subject)?;
     let (mut keys, epoch) = subject::reader(session, request.subject)?;
-    let seams = session.root().seams();
-    unlock(env, seams.lock, seams.store, request, epoch)?
+    let mut seams = session.root().seams();
+    unlock_subject(&mut seams, request.subject_id(), epoch, || bridge(env))?
         .install_into(&mut keys)
         .ok()
         .ok_or(CliError::RegistryRefused)?;
     read_value(seams.store, &keys, timeline, request.subject)
-}
-
-fn unlock<E: Env>(
-    env: &mut E,
-    lock: &SubjectEncryptorLock,
-    store: &mut QualifiedSqliteStoreV1,
-    request: &Request,
-    epoch: u64,
-) -> Result<SubjectKeyringEntry, CliError> {
-    let mut stores = QualifiedOwnerStores::new(store);
-    let mut adapter = OwnerUnlockAdapter::open(lock, request.subject_id(), epoch, &mut stores)?;
-    let prepared = adapter.request();
-    let mut owner_bridge = bridge(env)?;
-    prepared
-        .binding()
-        .and_then(|binding| owner_bridge.unlock(&binding, prepared.prf_input(), &mut adapter))
-        .map_err(CliError::from)
 }
 
 /// The latest value of the field through the reader, which refuses every

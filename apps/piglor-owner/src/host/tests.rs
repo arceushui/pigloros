@@ -1,3 +1,5 @@
+#![cfg(any(test, feature = "test-support"))]
+#![cfg(test)]
 use pos_owner_bridge::{
     ConfirmedBinding, EnrollmentContext, EnrollmentPort, OwnerError, PrfOutput, RootFingerprint,
     SealInputs,

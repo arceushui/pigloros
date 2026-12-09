@@ -4,9 +4,9 @@ use pos_core::{EntityId, EventId, TimelineId};
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::preference_weights::validate_preference_weights;
 use pos_crypto::subject_data::MAX_SUBJECT_DATA_BYTES;
+use pos_owner_adapter::ceremony::unlock_subject;
 use pos_owner_adapter::root::OwnerRootSeamsV1;
-use pos_owner_adapter::stores::QualifiedOwnerStores;
-use pos_owner_adapter::unlock::{OwnerUnlockAdapter, SubjectKeyringEntry};
+use pos_owner_adapter::unlock::SubjectKeyringEntry;
 use pos_owner_bridge_codec::SubjectId;
 use pos_store::owner_store_binding::QualifiedSqliteStoreV1;
 use pos_store::sqlite::owner_store_adapters::latest_subject_field_event_id;
@@ -83,11 +83,11 @@ fn write<E: Env>(
         mut keys,
     } = subject::signer(session, subject)?;
     let mut seams = session.root().seams();
-    let entry = unlock(
-        env,
+    let entry = unlock_subject(
         &mut seams,
         SubjectId::from_bytes(subject.inner().to_bytes()),
         epoch,
+        || bridge(env),
     )?;
     let target = Target {
         subject,
@@ -97,28 +97,6 @@ fn write<E: Env>(
         plaintext,
     };
     append(&mut seams, (entry, &mut keys), &signing, &target).ok_or(CliError::WriteRefused)
-}
-
-fn unlock<E: Env>(
-    env: &mut E,
-    seams: &mut OwnerRootSeamsV1<'_>,
-    subject: SubjectId,
-    epoch: u64,
-) -> Result<SubjectKeyringEntry, CliError> {
-    let mut owner_bridge = bridge(env)?;
-    OwnerUnlockAdapter::open(
-        seams.lock,
-        subject,
-        epoch,
-        &mut QualifiedOwnerStores::new(&mut *seams.store),
-    )
-    .and_then(|mut adapter| {
-        let request = adapter.request();
-        request
-            .binding()
-            .and_then(|binding| owner_bridge.unlock(&binding, request.prf_input(), &mut adapter))
-    })
-    .map_err(CliError::from)
 }
 
 /// Install the unlocked key and append the value after the field's latest

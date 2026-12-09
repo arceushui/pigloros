@@ -72,7 +72,7 @@ fn append_after(
         } = subject::signer(session, fixture.subject)?;
         let mut seams = session.root().seams();
         let id = SubjectId::from_bytes(fixture.subject.inner().to_bytes());
-        unlock(env, &mut seams, id, epoch)?
+        unlock_subject(&mut seams, id, epoch, || bridge(env))?
             .install_into(&mut keys)
             .ok()
             .ok_or(CliError::RegistryRefused)?;

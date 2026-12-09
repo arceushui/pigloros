@@ -6,8 +6,7 @@ use pos_crypto::consent_grant::{
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
-use pos_owner_adapter::stores::QualifiedOwnerStores;
-use pos_owner_adapter::unlock::OwnerUnlockAdapter;
+use pos_owner_adapter::ceremony::unlock_subject;
 use pos_store::sqlite::owner_store_adapters::timeline_exists;
 use pos_store::subject_data_consumer::owner_consent_write::{
     append_owner_consent_grant, ConsentGrantTermsV1, OwnerConsentGrantAppendV1,
@@ -236,19 +235,10 @@ fn unlock<E: Env>(
     context: &Context,
 ) -> Result<SubjectKeyringV1, CliError> {
     let (mut keys, _) = subject::reader(session, request.subject)?;
-    let mut ceremony = bridge(env)?;
-    let seams = session.root().seams();
-    let mut adapter = OwnerUnlockAdapter::open(
-        seams.lock,
-        request.subject_id(),
-        context.epoch,
-        &mut QualifiedOwnerStores::new(seams.store),
-    )?;
-    let prepared = adapter.request();
-    let entry = prepared
-        .binding()
-        .and_then(|binding| ceremony.unlock(&binding, prepared.prf_input(), &mut adapter))
-        .map_err(CliError::from)?;
+    let mut seams = session.root().seams();
+    let entry = unlock_subject(&mut seams, request.subject_id(), context.epoch, || {
+        bridge(env)
+    })?;
     entry.install_into(&mut keys).map_err(refused).map(|_| keys)
 }
 

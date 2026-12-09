@@ -1,7 +1,6 @@
 //! The `enroll` command.
 
-use pos_owner_adapter::enrollment::OwnerEnrollmentAdapter;
-use pos_owner_adapter::stores::QualifiedOwnerStores;
+use pos_owner_adapter::ceremony::{enroll_subject, next_enrollment_epoch};
 use pos_store::sqlite::owner_store_adapters::owner_signing_identity_registered;
 
 use crate::command::Request;
@@ -25,19 +24,10 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     Session::with(env, request, |env, session| {
         subject::root_timeline(session, request.subject)?;
         register_signing_identity(env, session, request)?;
-        let seams = session.root().seams();
-        let mut adapter = OwnerEnrollmentAdapter::open(
-            seams.lock,
-            request.subject_id(),
-            None,
-            QualifiedOwnerStores::new(seams.store),
-            env.random(),
-        )?;
-        let context = adapter.context().clone();
-        let mut bridge = host::bridge(env)?;
-        bridge
-            .enroll(&context, &mut adapter)
-            .map_err(CliError::from)
+        let mut seams = session.root().seams();
+        enroll_subject(&mut seams, request.subject_id(), env.random(), || {
+            host::bridge(env)
+        })
     })
 }
 
@@ -60,15 +50,11 @@ fn register_signing_identity<E: Env>(
     if registered {
         subject::verify_signing_key(session)
     } else {
-        let seams = session.root().seams();
-        let epoch = OwnerEnrollmentAdapter::open(
-            seams.lock,
+        let epoch = next_enrollment_epoch(
+            &mut session.root().seams(),
             request.subject_id(),
-            None,
-            QualifiedOwnerStores::new(seams.store),
             env.random(),
-        )
-        .map(|adapter| adapter.context().epoch)?;
+        )?;
         session
             .root()
             .load_or_create_signing_identity(epoch)
