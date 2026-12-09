@@ -21,7 +21,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use pos_reference::provider_admission::test_support::{
-    StagedImage, StagedInstallation, StagedLimits, StagedProvider,
+    ProviderDefect, StagedImage, StagedInstallation, StagedLimits, StagedProvider,
 };
 
 use super::execute::{EVALUATION_FILE, INPUT_FILE, SPX1_FILE};
@@ -120,11 +120,83 @@ fn split_cpu_quota(arguments: &[OsString]) -> Result<(u64, &[OsString]), Conform
     }
 }
 
-/// Parse the staged quota and adapter arguments before reading fixture files.
-fn adapter_configuration(arguments: &[OsString]) -> Result<(u64, Vec<String>), ConformanceError> {
+/// The defect option of a staged installation that provider admission refuses.
+#[derive(Debug, Eq, PartialEq)]
+enum DefectOption {
+    None,
+    HostFeatureFailed,
+    RevokedReviewer(PathBuf),
+}
+
+impl DefectOption {
+    /// The defect, with the fixture reviewer's seed read from its key file.
+    fn resolve(&self) -> Result<ProviderDefect, ConformanceError> {
+        match self {
+            Self::None => Ok(ProviderDefect::None),
+            Self::HostFeatureFailed => Ok(ProviderDefect::HostFeatureFailed),
+            Self::RevokedReviewer(path) => fs::read_to_string(path)
+                .map_err(ConformanceError::from)
+                .and_then(|seed| {
+                    ProviderDefect::revoked_reviewer(&seed)
+                        .map_err(|error| ConformanceError::Stage(error.to_string()))
+                }),
+        }
+    }
+}
+
+/// The defect that one leading argument names, if it names one.
+fn defect_option(argument: &str) -> Result<Option<DefectOption>, ConformanceError> {
+    if argument == "--host-feature-failed" {
+        return Ok(Some(DefectOption::HostFeatureFailed));
+    }
+    match argument.strip_prefix("--revoked-reviewer-key=") {
+        Some("") => Err(ConformanceError::StageUsage),
+        Some(path) => Ok(Some(DefectOption::RevokedReviewer(PathBuf::from(path)))),
+        None => Ok(None),
+    }
+}
+
+/// The optional defect before the adapter's arguments.
+fn split_defect(arguments: &[OsString]) -> Result<(DefectOption, &[OsString]), ConformanceError> {
+    let named = match arguments.split_first() {
+        Some((first, rest)) => first
+            .to_str()
+            .map(defect_option)
+            .transpose()?
+            .flatten()
+            .map(|defect| (defect, rest)),
+        None => None,
+    };
+    Ok(named.unwrap_or((DefectOption::None, arguments)))
+}
+
+/// Whether an adapter argument is one of the stager's own options.
+fn is_stager_option(argument: &OsString) -> bool {
+    argument.to_str().is_some_and(|text| {
+        text == "--host-feature-failed"
+            || text.starts_with("--revoked-reviewer-key=")
+            || text.starts_with("--cpu-quota=")
+    })
+}
+
+/// Parse the staged quota, defect and adapter arguments before reading fixture files.
+fn adapter_configuration(
+    arguments: &[OsString],
+) -> Result<(u64, DefectOption, Vec<String>), ConformanceError> {
     let (quota, rest) = split_cpu_quota(arguments)?;
-    let arguments = rest.iter().map(text).collect::<Result<_, _>>()?;
-    Ok((quota, arguments))
+    let (defect, arguments) = defect_and_arguments(rest)?;
+    Ok((quota, defect, arguments))
+}
+
+/// The defect and the adapter's own text arguments, refusing a stager option among them.
+fn defect_and_arguments(
+    arguments: &[OsString],
+) -> Result<(DefectOption, Vec<String>), ConformanceError> {
+    let (defect, rest) = split_defect(arguments)?;
+    if rest.iter().any(is_stager_option) {
+        return Err(ConformanceError::StageUsage);
+    }
+    Ok((defect, rest.iter().map(text).collect::<Result<_, _>>()?))
 }
 
 /// One stager run's files, read from its arguments.
@@ -137,6 +209,7 @@ struct StageCase {
     adapter_arguments: Vec<String>,
     ceilings: [u64; 5],
     cpu_quota: u64,
+    defect: DefectOption,
     spi1: Vec<u8>,
     key_file_name: String,
     provider_binary: PathBuf,
@@ -146,7 +219,9 @@ struct StageCase {
 impl StageCase {
     /// Read `IMAGE CERTIFICATE_DER KEY_DESCRIPTION ADAPTER SPI1
     /// KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES TASKS
-    /// WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION] [ADAPTER_ARGUMENT...]`.
+    /// WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION]
+    /// [--host-feature-failed|--revoked-reviewer-key=FILE] [ADAPTER_ARGUMENT...]`, in that order
+    /// with each option at most once.
     ///
     /// # Errors
     /// [`ConformanceError::StageUsage`] for fewer arguments, text
@@ -165,7 +240,7 @@ impl StageCase {
         // The text arguments first: a malformed one is a usage error before any I/O.
         let key_description = text(description)?;
         let key_file_name = text(name)?;
-        let (cpu_quota, adapter_arguments) = adapter_configuration(rest)?;
+        let (cpu_quota, defect, adapter_arguments) = adapter_configuration(rest)?;
         let ceilings = ceilings(limits)?;
         let [image, certificate, adapter, spi1] = read_all([image, certificate, adapter, spi1])?;
         Ok(Self {
@@ -176,6 +251,7 @@ impl StageCase {
             adapter_arguments,
             ceilings,
             cpu_quota,
+            defect,
             spi1,
             key_file_name,
             provider_binary: PathBuf::from(binary),
@@ -192,35 +268,45 @@ impl StageCase {
     /// is refused, and [`ConformanceError::Io`] when an export file cannot be
     /// created. The installation is removed again in that case.
     fn stage(&self) -> Result<StagedInstallation, ConformanceError> {
-        StagedInstallation::stage_provider_execution_limited(
-            &StagedProvider {
-                image: StagedImage {
-                    architecture: HOST_ARCHITECTURE,
-                    image: &self.image,
-                    certificate: &self.certificate,
-                    key_description: &self.key_description,
-                    executable: &self.adapter,
-                    arguments: &self.adapter_arguments,
-                },
-                binary: &self.provider_binary,
-                installation: &self.spi1,
-                key_file_name: &self.key_file_name,
+        let provider = StagedProvider {
+            image: StagedImage {
+                architecture: HOST_ARCHITECTURE,
+                image: &self.image,
+                certificate: &self.certificate,
+                key_description: &self.key_description,
+                executable: &self.adapter,
+                arguments: &self.adapter_arguments,
             },
-            &guest_limits(self.ceilings, self.cpu_quota),
-        )
-        .map_err(|error| ConformanceError::Stage(error.to_string()))
-        .and_then(|staged| {
-            write_export(
-                &self.export,
-                &[
-                    (SPX1_FILE, staged.request()),
-                    (EVALUATION_FILE, staged.evaluation()),
-                    (INPUT_FILE, staged.input()),
-                ],
-            )
-            .map(|()| staged)
-        })
+            binary: &self.provider_binary,
+            installation: &self.spi1,
+            key_file_name: &self.key_file_name,
+        };
+        let limits = guest_limits(self.ceilings, self.cpu_quota);
+        self.defect
+            .resolve()
+            .and_then(|defect| stage_installation(defect, &provider, &limits))
+            .and_then(|staged| {
+                write_export(
+                    &self.export,
+                    &[
+                        (SPX1_FILE, staged.request()),
+                        (EVALUATION_FILE, staged.evaluation()),
+                        (INPUT_FILE, staged.input()),
+                    ],
+                )
+                .map(|()| staged)
+            })
     }
+}
+
+/// Stage the provider installation, one that provider admission refuses when `defect` is set.
+fn stage_installation(
+    defect: ProviderDefect,
+    provider: &StagedProvider<'_>,
+    limits: &StagedLimits,
+) -> Result<StagedInstallation, ConformanceError> {
+    StagedInstallation::stage_provider_with_defect(provider, limits, defect)
+        .map_err(|error| ConformanceError::Stage(error.to_string()))
 }
 
 /// Write each of `files` as a new file of `directory`, readable and writable

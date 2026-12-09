@@ -126,16 +126,17 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
             with self.subTest(mutate=mutate):
                 self.refuses(changed)
 
-    def test_the_guest_must_keep_producing_the_cancel_cases(self):
+    def test_the_guest_must_keep_producing_the_control_and_admission_cases(self):
         policy.check_guest_cases(self.producers)
         drift = {
             "the case table": (policy.GUEST, "guestActs = [", "guestActs = [\n    \"unrelated\""),
             "the collector": (policy.COLLECTOR, "cancel-while-running)", "cancel-while-idle)"),
+            "an admission case": (policy.COLLECTOR, "missing-host-feature)", "missing-host-feat)"),
             "the vector": (policy.VECTOR, '"act": "cancel"', '"act": "cancel-now"'),
         }
         for name, (file, old, new) in drift.items():
             with self.subTest(name=name):
-                changed = {**self.producers, file: self.producers[file].replace(old, new, 1)}
+                changed = {**self.producers, file: self.producers[file].replace(old, new)}
                 self.assertNotEqual(changed[file], self.producers[file])
                 with self.assertRaises(policy.PolicyError):
                     policy.check_guest_cases(changed)
@@ -143,11 +144,12 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
         with self.assertRaises(policy.PolicyError):
             policy.check_guest_cases(absent)
 
-    def test_the_judge_step_must_keep_requiring_the_cancel_cases(self):
+    def test_the_judge_step_must_keep_requiring_every_driven_case(self):
+        required = "cancel-before-release,cancel-while-running,revoked-while-running,revoked-before-admission,missing-host-feature"
         edits = {
-            "no requirement": (" --require-run cancel-before-release,cancel-while-running", ""),
-            "one case required": ("cancel-before-release,cancel-while-running", "cancel-while-running"),
-            "an extra allowance": ("control,admission,concurrent", "control,admission,concurrent,cancel"),
+            "no requirement": (f" --require-run {required}", ""),
+            "one case required": (required, required.split(",", 1)[1]),
+            "an extra allowance": ("control,concurrent", "control,concurrent,cancel"),
         }
         for name, (old, new) in edits.items():
             changed = copy.deepcopy(self.workflow)

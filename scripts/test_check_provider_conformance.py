@@ -42,12 +42,15 @@ REFUSAL_CASE = {
     "expect": {"kind": "refused", "codes": ["TrustRevoked", "AuthorityMismatch"]},
 }
 REQUEST = "cd" * 16
+RCA1 = "ef" * 32
 ACTING = [case for case in MANIFEST["cases"] if case["act"] is not None]
 CONCURRENT = CASES["concurrent-attempts"]
 
 
 def act_rows(case: dict) -> list[str]:
     rows = [f"act\t{case['act']}\tdelivered"]
+    if case["act"] == "revoke":
+        rows.append(f"revoke\t{AGR1}\t{REQUEST}\t{RCA1}\tcancelled")
     return rows + ["broker\trestarted"] if case["act"] == "broker-kill" else rows
 
 
@@ -895,6 +898,45 @@ class ActingCaseTests(TempTestCase):
             self.write_acting(CASES[case_id], **{"act-report": text(rows)})
             verdict = self.judged(CASES[case_id])
             self.assertEqual(verdict["failure"], "malformed_evidence", case_id)
+
+    def test_a_revoke_must_show_the_cancellation_it_caused_for_the_attempt_of_the_report(self) -> None:
+        case = CASES["revoked-while-running"]
+        wrong = {
+            "no revoke row": ["act\trevoke\tdelivered"],
+            "another attempt": [
+                "act\trevoke\tdelivered",
+                f"revoke\t{'cd' * 32}\t{REQUEST}\t{RCA1}\tcancelled",
+            ],
+            "not cancelled": [
+                "act\trevoke\tdelivered",
+                f"revoke\t{AGR1}\t{REQUEST}\t{RCA1}\tcompleted",
+            ],
+            "no act row": [f"revoke\t{AGR1}\t{REQUEST}\t{RCA1}\tcancelled"],
+            "no RCU1 and RCA1": ["act\trevoke\tdelivered", f"revoke\t{AGR1}\tcancelled"],
+            "no RCA1": ["act\trevoke\tdelivered", f"revoke\t{AGR1}\t{REQUEST}\tcancelled"],
+            "short RCU1 request": [
+                "act\trevoke\tdelivered",
+                f"revoke\t{AGR1}\t{'cd' * 8}\t{RCA1}\tcancelled",
+            ],
+            "short RCA1": [
+                "act\trevoke\tdelivered",
+                f"revoke\t{AGR1}\t{REQUEST}\t{'ef' * 8}\tcancelled",
+            ],
+            "extra field": [
+                "act\trevoke\tdelivered",
+                f"revoke\t{AGR1}\t{REQUEST}\t{RCA1}\tcancelled\textra",
+            ],
+            "extra row": [*act_rows(case), "act\trevoke\tdelivered"],
+        }
+        for name, rows in wrong.items():
+            self.write_acting(case, **{"act-report": text(rows)})
+            self.assertEqual(self.judged(case)["failure"], "malformed_evidence", name)
+
+    def test_a_provider_that_does_not_cancel_on_revoke_fails(self) -> None:
+        case = CASES["revoked-while-running"]
+        completed = perfect(CASES["watchdog-expiry"]) + ["release1\tpresent"]
+        self.write_acting(case, **{"execute-report": text(completed)})
+        self.assertEqual(self.judged(case)["failure"], "outcome")
 
     def test_a_cancel_that_lands_after_the_watchdog_fails_on_the_terminal_code(self) -> None:
         case = CASES["cancel-while-running"]

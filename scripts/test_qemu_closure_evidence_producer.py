@@ -683,7 +683,7 @@ class ProducerShellTests(unittest.TestCase):
         script = [
             f'images="{images}"; spi1="{self.base}/spi1"; launcher="{self.base}/launcher"',
             f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
-            f"STAGE_POLLS={polls}",
+            f"STAGE_POLLS={polls}", f'FIXTURE_REVIEWER_KEY="{self.base}/reviewer.key"',
             "devices() { :; }; DEVICE_POLLS=1",
             f'cd "{out}"; mkdir -p provider-cases',
             f"provider_case {case_id} 67108864 64 30000 1048576 16777216 work-area-exhaustion 33554432",
@@ -726,14 +726,18 @@ class ProducerShellTests(unittest.TestCase):
 
     def test_a_control_case_selects_its_driver_option_and_keeps_its_act_rows_apart(self):
         import check_provider_conformance as judge
-        rows = "execute\\texecuted\\noutcome\\tCancelled\\nact\\t{act}\\tdelivered\\n"
+        rows = "execute\\texecuted\\noutcome\\tCancelled\\nact\\t{act}\\tdelivered\\n{more}"
         for case_id, option, act in (("cancel-before-release", "--cancel-before-release",
                                       "cancel-before-release"),
-                                     ("cancel-while-running", "--cancel-running", "cancel")):
+                                     ("cancel-while-running", "--cancel-running", "cancel"),
+                                     ("revoked-while-running", "--revoke-running", "revoke")):
+            more = ("revoke\\t" + "ab" * 32 + "\\t" + "cd" * 16 + "\\t" + "ef" * 32 + "\\tcancelled\\n"
+                    if act == "revoke" else "")
             with self.subTest(case_id=case_id):
                 out = self.base / case_id
                 self.shell.out(self.provider_case_script(
-                    out, case_id=case_id, rows=rows.format(act=act), driver_exit=0), COLLECTOR)
+                    out, case_id=case_id, driver_exit=0,
+                    rows=rows.format(act=act, more=more)), COLLECTOR)
                 case = out / "provider-cases" / case_id
                 self.assertEqual({path.name for path in case.iterdir()},
                                  {*judge.CASE_FILES, "act-report"})
@@ -742,7 +746,40 @@ class ProducerShellTests(unittest.TestCase):
                 self.assertRegex(execute[-1], rf"^pos-sandboxd-conformance execute \S+ 4242 {option}$")
                 self.assertEqual((case / "execute-report").read_text(),
                                  "execute\texecuted\noutcome\tCancelled\n")
+                revoke_row = (f"revoke\t{'ab' * 32}\t{'cd' * 16}\t{'ef' * 32}\tcancelled\n"
+                              if act == "revoke" else "")
+                self.assertEqual((case / "act-report").read_text(),
+                                 f"act\t{act}\tdelivered\n{revoke_row}")
+                (self.base / "calls").unlink()
+
+    def test_an_admission_case_stages_a_refused_installation_and_runs_no_runtime(self):
+        import check_provider_conformance as judge
+        rows = "execute\\trefused\\t{code}\\nrequest\\t{request}\\nact\\t{act}\\tdelivered\\n"
+        request = "ab" * 16
+        for case_id, defect, code, act in (
+                ("revoked-before-admission", f"--revoked-reviewer-key={self.base}/reviewer.key",
+                 "TrustRevoked", "revoke-fixture"),
+                ("missing-host-feature", "--host-feature-failed",
+                 "ProviderCapabilityMissing", "missing-feature")):
+            with self.subTest(case_id=case_id):
+                out = self.base / case_id
+                self.shell.out(self.provider_case_script(
+                    out, case_id=case_id, driver_exit=0,
+                    rows=rows.format(code=code, request=request, act=act)), COLLECTOR)
+                case = out / "provider-cases" / case_id
+                self.assertEqual({path.name for path in case.iterdir()},
+                                 {*judge.CASE_FILES, "act-report"})
+                calls = (self.base / "calls").read_text().splitlines()
+                stage = next(line for line in calls if line.startswith("pos-sandboxd-conformance stage"))
+                self.assertTrue(stage.endswith(
+                    f"67108864 64 30000 1048576 16777216 {defect} work-area-exhaustion 33554432"), stage)
+                execute = [line for line in calls if line.startswith("pos-sandboxd-conformance execute")]
+                self.assertRegex(execute[-1], rf"^pos-sandboxd-conformance execute \S+ 1 "
+                                              rf"--{'revoked-admission' if code == 'TrustRevoked' else 'missing-host-feature'}$")
+                self.assertNotIn("systemd-run", "\n".join(calls))
                 self.assertEqual((case / "act-report").read_text(), f"act\t{act}\tdelivered\n")
+                self.assertEqual((case / "execute-report").read_text(),
+                                 f"execute\trefused\t{code}\nrequest\t{request}\n")
                 (self.base / "calls").unlink()
 
     def test_a_control_driver_that_fails_leaves_its_report_alone_and_no_act_report(self):

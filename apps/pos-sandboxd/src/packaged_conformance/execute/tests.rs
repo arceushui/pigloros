@@ -4,8 +4,8 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
 
 use super::{
-    run_execute, unix_seconds, ControlCase, ExecuteAction, ExecuteCase, QualifiedAction,
-    SignedCase, EVALUATION_FILE, INPUT_FILE, SPX1_FILE,
+    run_execute, unix_seconds, AdmissionCase, ControlCase, ExecuteAction, ExecuteCase,
+    QualifiedAction, SignedCase, EVALUATION_FILE, INPUT_FILE, SPX1_FILE,
 };
 use crate::packaged_conformance::ConformanceError;
 
@@ -70,6 +70,18 @@ fn the_case_selects_only_explicit_qualification_options() -> TestResult {
         (
             "--cancel-running",
             ExecuteAction::Control(ControlCase::CancelRunning),
+        ),
+        (
+            "--revoke-running",
+            ExecuteAction::Control(ControlCase::RevokeRunning),
+        ),
+        (
+            "--revoked-admission",
+            ExecuteAction::Admission(AdmissionCase::RevokedAdmission),
+        ),
+        (
+            "--missing-host-feature",
+            ExecuteAction::Admission(AdmissionCase::MissingHostFeature),
         ),
     ] {
         let mut arguments = arguments(directory.path(), "4242");
@@ -140,6 +152,13 @@ fn execute_stops_at_the_installation_that_is_not_there() -> TestResult {
         run_execute(&[], &mut report),
         Err(ConformanceError::ExecuteUsage)
     ));
+    for flag in ["--revoked-admission", "--missing-host-feature"] {
+        let mut flagged = arguments(directory.path(), "7");
+        flagged.push(flag.into());
+        let refused = run_execute(&flagged, &mut report);
+        assert!(matches!(refused, Err(ConformanceError::Admission(_))));
+        assert!(report.is_empty());
+    }
     Ok(())
 }
 
@@ -171,15 +190,20 @@ mod host {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
-    use pos_reference::provider_admission::test_support::admitted_execution;
+    use pos_reference::provider_admission::test_support::{
+        admitted_execution, bootstrap_with_defect, ProviderDefect,
+    };
     use pos_reference::provider_transport::guest::{GuestExecuteError, GuestWaitError};
-    use pos_reference::sandbox_provider_protocol::{SandboxExecuteRequest, SandboxProviderResult};
+    use pos_reference::sandbox_provider_protocol::{
+        SandboxExecuteRequest, SandboxProviderErrorCode, SandboxProviderResult,
+    };
 
     use super::super::{
         admit_case, run_with, Environment as _, ExecuteCase, Installed, SignedCase,
     };
     use super::fake_exchange::{
-        ends, execution, runtime_child, Case, ChildGuard, FakeExchange, FakeHost, Frames,
+        acknowledged, ends, execution, runtime_child, Case, ChildGuard, FakeExchange, FakeHost,
+        Frames, RCA1_DIGEST,
     };
     use super::{arguments, export_with, EVALUATION_FILE};
     use crate::packaged_conformance::{report_line, ConformanceError};
@@ -484,16 +508,28 @@ mod host {
         let spx1 = SandboxExecuteRequest::canonical_for_attempt_test(attempt)?;
         let directory = admitted_export(&spx1)?;
         let (_child, pid) = runtime_child()?;
+        let requested = Arc::new(Mutex::new(None));
         for (flag, act) in [
             ("--cancel-before-release", "cancel-before-release"),
             ("--cancel-running", "cancel"),
+            ("--revoke-running", "revoke"),
         ] {
             let frames = Arc::clone(&frames);
             let fake = FakeExchange::running(move |_, granted| {
                 granted(GRANT);
                 Ok(frames.execution())
             })
-            .cancelled(attempt, digest);
+            .cancelled(attempt, digest)
+            .revoking({
+                let requested = Arc::clone(&requested);
+                move |revocation, _| {
+                    requested
+                        .lock()
+                        .map(|mut requested| *requested = Some(revocation.request_id()))
+                        .ok();
+                    Ok(acknowledged(&[attempt]))
+                }
+            });
             let mut host = FakeHost::serving(fake);
             host.runtime = (pid, [0; 32]);
             let (outcome, report) = run(
@@ -504,14 +540,115 @@ mod host {
             assert!(outcome.is_ok(), "{flag}: {}", written(outcome));
             let text = String::from_utf8(report)?;
             let lines: Vec<&str> = text.lines().collect();
-            let expected = format!("act\t{act}\tdelivered");
+            let mut expected = vec![format!("act\t{act}\tdelivered")];
+            if flag == "--revoke-running" {
+                let request = requested.lock().map(|requested| *requested).ok().flatten();
+                expected.push(format!(
+                    "revoke\t{}\t{}\t{}\tcancelled",
+                    crate::hex::lower_hex(&GRANT),
+                    crate::hex::lower_hex(&request.unwrap_or_default()),
+                    crate::hex::lower_hex(&RCA1_DIGEST),
+                ));
+            }
             assert_eq!(lines.first(), Some(&"execute\texecuted"));
             assert_eq!(lines.get(1), Some(&"outcome\tCancelled"));
-            assert_eq!(lines.last().copied(), Some(expected.as_str()));
+            assert_eq!(lines[lines.len() - expected.len()..], expected[..]);
             assert_eq!(host.controls(), vec![true]);
             let waited = host.started_waits.lock().map(|waits| *waits).ok();
             assert_eq!(waited, Some(usize::from(flag != "--cancel-before-release")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_admission_case_reports_its_refusal_request_and_act() -> TestResult {
+        let attempt = [0x71; 16];
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test(attempt)?;
+        let request_id = SandboxExecuteRequest::from_canonical_cbor(&spx1)?
+            .request
+            .request_id;
+        let directory = admitted_export(&spx1)?;
+        for (flag, code, act) in [
+            (
+                "--revoked-admission",
+                SandboxProviderErrorCode::TrustRevoked,
+                "revoke-fixture",
+            ),
+            (
+                "--missing-host-feature",
+                SandboxProviderErrorCode::ProviderCapabilityMissing,
+                "missing-feature",
+            ),
+        ] {
+            let mut host = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
+            host.refusal = Ok(code);
+            let (outcome, report) = run(&host, false, &flagged(directory.path(), "1", flag));
+            assert!(outcome.is_ok(), "{flag}: {}", written(outcome));
+            assert_eq!(
+                report,
+                rows(&[
+                    format!("execute\trefused\t{code:?}"),
+                    format!("request\t{}", crate::hex::lower_hex(&request_id)),
+                    format!("act\t{act}\tdelivered"),
+                ])
+            );
+            assert!(host.controls().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_refusal_of_an_installation_is_the_code_of_its_defect() -> TestResult {
+        for (defect, code) in [
+            (
+                ProviderDefect::RevokedReviewer([9; 32]),
+                SandboxProviderErrorCode::TrustRevoked,
+            ),
+            (
+                ProviderDefect::HostFeatureFailed,
+                SandboxProviderErrorCode::ProviderCapabilityMissing,
+            ),
+        ] {
+            let refused = super::super::refusal_of(bootstrap_with_defect(defect)?);
+            assert_eq!(refused.ok(), Some(code));
+        }
+        let admitted = super::super::refusal_of(bootstrap_with_defect(ProviderDefect::None)?);
+        assert!(admitted.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_admission_case_reports_the_observed_refusal_and_fails_when_there_is_none() -> TestResult {
+        let spx1 = SandboxExecuteRequest::canonical_for_attempt_test([0x71; 16])?;
+        let directory = admitted_export(&spx1)?;
+        let arguments = flagged(directory.path(), "1", "--revoked-admission");
+        let mut wrong = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
+        wrong.refusal = Ok(SandboxProviderErrorCode::ProviderCapabilityMissing);
+        let (outcome, report) = run(&wrong, false, &arguments);
+        assert!(outcome.is_ok());
+        let text = String::from_utf8(report)?;
+        assert!(text.starts_with("execute\trefused\tProviderCapabilityMissing\n"));
+        let mut admitted = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
+        admitted.refusal = Err("the provider was admitted".to_owned());
+        let (outcome, _) = run(&admitted, false, &arguments);
+        assert_eq!(written(outcome), refusal("the provider was admitted"));
+        let unusable = admitted_export(b"not an spx1")?;
+        let host = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
+        let (outcome, report) = run(
+            &host,
+            false,
+            &flagged(unusable.path(), "1", "--revoked-admission"),
+        );
+        assert!(outcome.is_err());
+        assert!(report.is_empty());
+        let host = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
+        let outcome = run_with(
+            &host,
+            false,
+            &flagged(directory.path(), "1", "--revoked-admission"),
+            &mut Closed,
+        );
+        assert!(matches!(outcome, Err(ConformanceError::Io(_))));
         Ok(())
     }
 
@@ -581,6 +718,10 @@ mod host {
             case.provider().manifest().binary_digest
         );
         assert!(Installed.observe_runtime().is_err());
+        assert!(matches!(
+            Installed.admission_refusal(),
+            Err(ConformanceError::Admission(_))
+        ));
         let unit = TransientServiceUnitName::from_attempt_id([0x71; 16])?;
         assert!(Installed
             .wait_for_adapter(&unit, &AtomicBool::new(true))
@@ -701,14 +842,16 @@ pub(super) mod fake_exchange {
 
     use pos_reference::evaluator_protocol::EvaluationRequest;
     use pos_reference::provider_admission::test_support::admitted_execution;
+    use pos_reference::provider_admission::test_support::ProviderRevocation;
     use pos_reference::provider_transport::guest::{
-        GuestClock, GuestCommitment, GuestControlError, GuestExchange, GuestExecuteJob,
-        GuestExecution, GuestProviderClient, GuestRefusal, GuestWaitError,
+        GuestAcknowledgement, GuestClock, GuestCommitment, GuestControlError, GuestExchange,
+        GuestExecuteJob, GuestExecution, GuestProviderClient, GuestRefusal, GuestRevocationError,
+        GuestWaitError,
     };
     use pos_reference::sandbox_provider_protocol::{
         AdmittedSandboxProvider, AuthenticatedCancellation, SandboxCancelRequest,
         SandboxCancelResponse, SandboxCancellationResult, SandboxExecuteRequest,
-        TerminalEvidenceCheck,
+        SandboxProviderErrorCode, TerminalEvidenceCheck,
     };
     use pos_reference::selector::installation::authority::AdmittedSelectorProvider;
 
@@ -729,10 +872,23 @@ pub(super) mod fake_exchange {
     type Cancel = dyn Fn(&SandboxCancelRequest) -> Result<AuthenticatedCancellation, GuestControlError>
         + Send
         + Sync;
+    type Revoke = dyn Fn(&ProviderRevocation, Duration) -> Result<GuestAcknowledgement, GuestRevocationError>
+        + Send
+        + Sync;
+
+    pub(in super::super) fn acknowledged(attempts: &[[u8; 16]]) -> GuestAcknowledgement {
+        GuestAcknowledgement {
+            attempts: attempts.to_vec(),
+            digest: RCA1_DIGEST,
+        }
+    }
+
+    pub(in super::super) const RCA1_DIGEST: [u8; 32] = [0x3c; 32];
 
     pub(in super::super) struct FakeExchange {
         run: Box<Run>,
         cancel: Box<Cancel>,
+        revoke: Box<Revoke>,
         written: Box<dyn Fn() + Send + Sync>,
         reports_sent: bool,
     }
@@ -751,9 +907,24 @@ pub(super) mod fake_exchange {
             Self {
                 run: Box::new(run),
                 cancel: Box::new(|_| Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))),
+                revoke: Box::new(|_, _| Err(GuestRevocationError::Rejected)),
                 written: Box::new(|| {}),
                 reports_sent: true,
             }
+        }
+
+        pub(in super::super) fn revoking(
+            mut self,
+            revoke: impl Fn(
+                    &ProviderRevocation,
+                    Duration,
+                ) -> Result<GuestAcknowledgement, GuestRevocationError>
+                + Send
+                + Sync
+                + 'static,
+        ) -> Self {
+            self.revoke = Box::new(revoke);
+            self
         }
 
         /// Never report a cancellation request as sent.
@@ -841,6 +1012,15 @@ pub(super) mod fake_exchange {
                 .into_iter()
                 .for_each(|sent| sent());
             (self.cancel)(request)
+        }
+
+        fn revoke(
+            &self,
+            _: &AdmittedSandboxProvider,
+            revocation: &ProviderRevocation,
+            timeout: Duration,
+        ) -> Result<GuestAcknowledgement, GuestRevocationError> {
+            (self.revoke)(revocation, timeout)
         }
     }
 
@@ -984,6 +1164,7 @@ pub(super) mod fake_exchange {
         pub(in super::super) started_waits: Mutex<usize>,
         pub(in super::super) runtime: (u32, [u8; 32]),
         pub(in super::super) verified: Result<Vec<String>, String>,
+        pub(in super::super) refusal: Result<SandboxProviderErrorCode, String>,
     }
 
     impl FakeHost {
@@ -996,6 +1177,7 @@ pub(super) mod fake_exchange {
                 started_waits: Mutex::new(0),
                 runtime: (1, [0; 32]),
                 verified: Ok(vec!["bundle-record\tagr1\t00".to_owned()]),
+                refusal: Ok(SandboxProviderErrorCode::TrustRevoked),
             }
         }
 
@@ -1043,6 +1225,10 @@ pub(super) mod fake_exchange {
 
         fn runtime_digest(&self, _: &AdmittedSelectorProvider) -> [u8; 32] {
             self.runtime.1
+        }
+
+        fn admission_refusal(&self) -> Result<SandboxProviderErrorCode, ConformanceError> {
+            self.refusal.clone().map_err(refused)
         }
 
         fn observe_runtime(&self) -> Result<ManagerIdentity, ConformanceError> {

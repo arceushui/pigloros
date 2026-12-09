@@ -93,14 +93,15 @@ pub enum ConformanceError {
     #[error(
         "usage: pos-sandboxd-conformance stage IMAGE CERTIFICATE_DER KEY_DESCRIPTION ADAPTER \
          SPI1 KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES TASKS WATCHDOG_MS \
-         OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION] [ADAPTER_ARGUMENT...]"
+         OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION] \
+         [--host-feature-failed|--revoked-reviewer-key=FILE] [ADAPTER_ARGUMENT...]"
     )]
     StageUsage,
     /// The execute arguments do not select a valid fixture and provider process.
     #[error(
         "usage: pos-sandboxd-conformance execute EXPORT_DIRECTORY MAIN_PID \
-         [--cancel|--cancel-before-release|--cancel-running|--fail-input|--provider-death|\
-         --qualify|--signal-adapter]"
+         [--cancel|--cancel-before-release|--cancel-running|--fail-input|--missing-host-feature|\
+         --provider-death|--qualify|--revoke-running|--revoked-admission|--signal-adapter]"
     )]
     ExecuteUsage,
     /// The endpoint-recovery mode has unexpected arguments.

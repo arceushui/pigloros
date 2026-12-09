@@ -159,10 +159,13 @@ let
   providerVector = builtins.fromJSON (
     builtins.readFile (repository + "/crates/pos-conformance/tests/vectors/provider-cases-v1.json")
   );
-  # The acts of the control cases that the evidence driver delivers.
+  # The acts of the control and admission cases that the evidence driver delivers.
   guestActs = [
     "cancel-before-release"
     "cancel"
+    "revoke"
+    "revoke-fixture"
+    "missing-feature"
   ];
   providerCeilings = lib.concatMapStringsSep "\t" (name: toString providerVector.ceilings.${name}) [
     "memory_bytes"
@@ -202,6 +205,7 @@ let
     runtimeEnv.PIGLOR_EVIDENCE_SPI1 = spi1;
     runtimeEnv.PIGLOR_EVIDENCE_LAUNCHER = "${launcher}/bin/pos-sandboxd";
     runtimeEnv.PIGLOR_EVIDENCE_PROVIDER_CASES = providerCases;
+    runtimeEnv.PIGLOR_EVIDENCE_FIXTURE_REVIEWER_KEY = ../dev-trust/fixture-reviewer-dev-test.key;
     text = builtins.readFile ./collect-evidence.sh;
   };
 

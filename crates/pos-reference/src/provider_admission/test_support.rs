@@ -18,14 +18,20 @@ use base64::Engine as _;
 
 use crate::evaluator_protocol::EvaluationRequest;
 use crate::sandbox_provider_protocol::{
-    Agr1, ExecuteAuthority, PartitionDescriptor, PartitionRole, PayloadDescriptor,
-    RequestAuthority, SandboxArchitecture, SandboxExecuteRequest, SelfDigested, Verified,
+    AdmittedSandboxProvider, Agr1, ExecuteAuthority, PartitionDescriptor, PartitionRole,
+    PayloadDescriptor, RecoveryCancellationContext, RequestAuthority, RevocationAcknowledgement,
+    RevocationUpdateRequest, SandboxArchitecture, SandboxExecuteRequest,
+    SandboxRevocationUpdateError, SelfDigested, Verified,
 };
-use crate::selector::installation::authority::AdmittedSelectorProvider;
+use crate::selector::installation::authority::{
+    AdmittedSelectorProvider, AuthenticatedSelectorBootstrap,
+};
+pub use crate::selector::installation::fixture::ProviderDefect;
 use crate::selector::installation::fixture::{
     admitted_state, admitted_state_with_arguments, admitted_state_with_limits, ddi_fixture,
-    execution_state, materialize_state, provider_executable_path, ImageSigning, ProviderFixture,
-    SyscallPolicy, DEFAULT_LIMITS, RUNTIME_KEY_SEED,
+    ddi_salt, execution_state, materialize_refused_state, materialize_state,
+    provider_executable_path, provider_revocation_update, runtime_acknowledgement, ImageSigning,
+    ProviderFixture, SyscallPolicy, DEFAULT_LIMITS, RUNTIME_KEY_SEED,
 };
 use crate::selector::installation::{
     InstallationObjectKind, InstalledSelectorState, SANDBOX_ARTIFACT_ROOT,
@@ -178,7 +184,7 @@ impl StagedInstallation {
     /// empty or over-long SPI1 (its file rules allow 1 to 4096 bytes) and a
     /// key file name that is not one plain file name.
     pub fn stage_provider(provider: &StagedProvider<'_>) -> Result<Self, Box<dyn Error>> {
-        let state = provider_state(provider, &StagedLimits::DEFAULT)?;
+        let state = provider_state(provider, &StagedLimits::DEFAULT, ProviderDefect::None)?;
         let mut staged = Self::create_parent()?;
         let admitted = materialize_state(Path::new(SANDBOX_ARTIFACT_ROOT), state)?;
         staged.request = request_for(&admitted)?;
@@ -203,6 +209,23 @@ impl StagedInstallation {
         Self::stage_provider_execution_limited(provider, &StagedLimits::DEFAULT)
     }
 
+    /// [`Self::stage_provider_execution_limited`], or an installation that provider admission
+    /// refuses for `defect`, staged without a provider.
+    ///
+    /// # Errors
+    /// Everything [`Self::stage_provider_execution_limited`] refuses.
+    pub fn stage_provider_with_defect(
+        provider: &StagedProvider<'_>,
+        limits: &StagedLimits,
+        defect: ProviderDefect,
+    ) -> Result<Self, Box<dyn Error>> {
+        if defect.profile().refused {
+            Self::stage_provider_refused(provider, limits, defect)
+        } else {
+            Self::stage_provider_execution_limited(provider, limits)
+        }
+    }
+
     /// [`Self::stage_provider_execution`] with the broker hard caps, launch
     /// policy, watchdog and deterministic budget of `limits`.
     ///
@@ -212,14 +235,36 @@ impl StagedInstallation {
         provider: &StagedProvider<'_>,
         limits: &StagedLimits,
     ) -> Result<Self, Box<dyn Error>> {
-        let state = provider_state(provider, limits)?;
+        let state = provider_state(provider, limits, ProviderDefect::None)?;
         let mut staged = Self::create_parent()?;
-        let corpus = crate::selector_test_support::air_gapped_corpus_with_limits(
-            limits.watchdog_ms,
-            limits.budget,
-        )?;
+        let corpus = limited_corpus(limits)?;
         let admitted = staged.stage_execution_state(state, &corpus)?;
         staged.install_provider_files(&admitted, provider)?;
+        Ok(staged)
+    }
+
+    /// [`Self::stage_provider_execution_limited`] with the installation made unfit for
+    /// admission by `defect`: the installation holds the defect, while the SPX1 request, the
+    /// EVR1 and the input are those of the same installation without it. No provider file is
+    /// installed, as no runtime can run an installation that is refused.
+    ///
+    /// # Errors
+    /// Everything [`Self::stage_provider_execution_limited`] refuses.
+    fn stage_provider_refused(
+        provider: &StagedProvider<'_>,
+        limits: &StagedLimits,
+        defect: ProviderDefect,
+    ) -> Result<Self, Box<dyn Error>> {
+        let corpus = limited_corpus(limits)?;
+        let mut staged = Self::create_parent()?;
+        let (evaluation, fit) = execution_state(
+            provider_state(provider, limits, ProviderDefect::None)?,
+            &corpus,
+        )?;
+        let admitted = fit.authenticate_bootstrap()?.admit_provider()?;
+        staged.record_case(&admitted, &evaluation)?;
+        let (_, refused) = execution_state(provider_state(provider, limits, defect)?, &corpus)?;
+        materialize_refused_state(Path::new(SANDBOX_ARTIFACT_ROOT), refused)?;
         Ok(staged)
     }
 
@@ -318,9 +363,17 @@ impl StagedInstallation {
         let (evaluation, state) =
             crate::selector::installation::fixture::execution_state(state, corpus)?;
         let admitted = materialize_state(Path::new(SANDBOX_ARTIFACT_ROOT), state)?;
-        let resolved = admitted
-            .bootstrap()
-            .resolve_installed_case(&evaluation, 0)?;
+        self.record_case(&admitted, &evaluation)?;
+        Ok(admitted)
+    }
+
+    /// Record the canonical input, the SPX1 request and the EVR1 of case 0 of `admitted`.
+    fn record_case(
+        &mut self,
+        admitted: &AdmittedSelectorProvider,
+        evaluation: &EvaluationRequest,
+    ) -> Result<(), Box<dyn Error>> {
+        let resolved = admitted.bootstrap().resolve_installed_case(evaluation, 0)?;
         crate::adapter_transport::write_attempt(&mut self.input, resolved.attempt())?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"PiglorOS.SandboxInputBytes.v1\0");
@@ -330,8 +383,8 @@ impl StagedInstallation {
             digest: *hasher.finalize().as_bytes(),
         };
         let request = crate::selector_protocol::execute_request_for_case(
-            &admitted,
-            &evaluation,
+            admitted,
+            evaluation,
             &resolved,
             input,
             0,
@@ -339,7 +392,7 @@ impl StagedInstallation {
         )?;
         self.request = request.to_canonical_cbor()?;
         self.evaluation = evaluation.to_canonical_cbor()?;
-        Ok(admitted)
+        Ok(())
     }
 
     /// Create the fixed, private installation directories, never adopting
@@ -499,6 +552,31 @@ impl StagedInstallation {
     }
 }
 
+/// The authenticated bootstrap of an in-memory installation with `defect`, held in memory.
+///
+/// # Errors
+/// Invalid fixture material.
+pub fn bootstrap_with_defect(
+    defect: ProviderDefect,
+) -> Result<AuthenticatedSelectorBootstrap, Box<dyn Error>> {
+    let (image, partitions) = ddi_fixture("x86-64")?;
+    let state = admitted_state_with_limits(
+        &image,
+        b"adapter",
+        &partitions,
+        &ImageSigning::ddi("x86-64")?,
+        ddi_salt("x86-64")?,
+        &[],
+        ProviderFixture {
+            binary: b"provider",
+            limits: &StagedLimits::DEFAULT,
+            syscalls: SyscallPolicy::Fixture,
+            defect,
+        },
+    )?;
+    Ok(state.authenticate_bootstrap()?)
+}
+
 /// The execution fixture's EVR1 and its admitted selector provider, held in
 /// memory: nothing is staged on disk and no root is needed.
 ///
@@ -560,6 +638,115 @@ impl StagedInstallation {
     }
 }
 
+/// The revocation of the admitted provider that a selector sends while attempts run: the RCC1
+/// and the RCU1 of the next RVS1 epoch, which revokes the provider's SPM1.
+///
+/// Both are signed with the fixture's own keys and grant no authority outside a test.
+#[derive(Debug)]
+pub struct ProviderRevocation {
+    context: RecoveryCancellationContext,
+    context_bytes: Vec<u8>,
+    update: RevocationUpdateRequest,
+    update_bytes: Vec<u8>,
+}
+
+impl ProviderRevocation {
+    /// The revocation of `admitted` that names `attempts`, strictly increasing, as the live
+    /// attempts that the provider must have cancelled.
+    ///
+    /// # Errors
+    /// Invalid fixture material or an attempt set that RCC1 refuses.
+    pub fn of_provider(
+        admitted: &AdmittedSelectorProvider,
+        attempts: &[[u8; 16]],
+    ) -> Result<Self, Box<dyn Error>> {
+        let bootstrap = admitted.bootstrap();
+        let update_bytes = provider_revocation_update(admitted)?;
+        let update = RevocationUpdateRequest::authenticate(
+            &update_bytes,
+            bootstrap.trust(),
+            bootstrap.revocation(),
+        )?;
+        let derived =
+            |label: &[u8]| blake3::derive_key("PiglorOS.GuestRevocationFixture.v1", label);
+        let context = RecoveryCancellationContext::for_committed_recovery(
+            derived(b"sir1"),
+            derived(b"binding"),
+            &update,
+            attempts.to_vec(),
+            attempts.to_vec(),
+        )?;
+        let context_bytes = context.to_canonical_cbor()?;
+        Ok(Self {
+            context,
+            context_bytes,
+            update,
+            update_bytes,
+        })
+    }
+
+    /// The exact RCC1 bytes, sent first.
+    #[must_use]
+    pub fn context_bytes(&self) -> &[u8] {
+        &self.context_bytes
+    }
+
+    /// The exact RCU1 bytes, sent second.
+    #[must_use]
+    pub fn update_bytes(&self) -> &[u8] {
+        &self.update_bytes
+    }
+
+    /// The request identity of the RCU1.
+    #[must_use]
+    pub const fn request_id(&self) -> [u8; 16] {
+        self.update.request_id
+    }
+
+    /// The attempts that an acknowledgement must report cancelled.
+    #[must_use]
+    pub fn required_attempts(&self) -> &[[u8; 16]] {
+        &self.context.required_cancelled_attempt_ids
+    }
+
+    /// The RCA1 that the fixture's runtime signs for this revocation, reporting `cancelled`.
+    ///
+    /// # Errors
+    /// Invalid fixture material.
+    pub fn acknowledgement(&self, cancelled: &[[u8; 16]]) -> Result<Vec<u8>, Box<dyn Error>> {
+        runtime_acknowledgement(
+            self.update.request_id,
+            [
+                self.update.next_revocation.snapshot_digest(),
+                self.context.sir1_digest,
+                self.context.previous_provider_binding_digest,
+            ],
+            cancelled,
+        )
+    }
+
+    /// Authenticate `rca1` as the acknowledgement of this exact revocation by `provider`, and
+    /// give the attempts it reports cancelled.
+    ///
+    /// # Errors
+    /// The acknowledgement is forged, or does not bind this revocation.
+    pub fn acknowledged_attempts(
+        &self,
+        provider: &AdmittedSandboxProvider,
+        rca1: &[u8],
+    ) -> Result<Vec<[u8; 16]>, SandboxRevocationUpdateError> {
+        RevocationAcknowledgement::authenticate_for_context(
+            rca1,
+            &provider.manifest().runtime_attestation_key_id,
+            provider.runtime_attestation_key(),
+            &self.context,
+            self.update.request_id,
+            self.update.next_revocation.snapshot_digest(),
+        )
+        .map(|acknowledgement| acknowledgement.cancelled_attempt_ids().to_vec())
+    }
+}
+
 impl Drop for StagedInstallation {
     fn drop(&mut self) {
         let parent = Path::new(INSTALLATION_PARENT);
@@ -577,6 +764,7 @@ impl Drop for StagedInstallation {
 fn provider_state(
     provider: &StagedProvider<'_>,
     limits: &StagedLimits,
+    defect: ProviderDefect,
 ) -> Result<InstalledSelectorState, Box<dyn Error>> {
     let name = provider.key_file_name;
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
@@ -598,8 +786,16 @@ fn provider_state(
             binary: &binary,
             limits,
             syscalls: SyscallPolicy::Guest,
+            defect,
         },
     )
+}
+
+/// The execution fixture's corpus under the case watchdog and budget of `limits`.
+fn limited_corpus(
+    limits: &StagedLimits,
+) -> Result<crate::selector_test_support::Corpus, Box<dyn Error>> {
+    crate::selector_test_support::air_gapped_corpus_with_limits(limits.watchdog_ms, limits.budget)
 }
 
 /// Create `path` exclusively with `mode` from the start, then write `bytes`.
