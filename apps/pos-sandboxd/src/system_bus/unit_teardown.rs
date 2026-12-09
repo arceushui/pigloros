@@ -3,7 +3,7 @@
 use std::{pin::pin, time::Duration};
 
 use futures_util::future::{select, Either, OptionFuture};
-use tokio::time::{sleep, timeout_at, Instant};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use zbus::{proxy::CacheProperties, OwnedObjectPath};
 use zbus_systemd::systemd1::{ServiceProxy, UnitProxy};
@@ -425,8 +425,11 @@ async fn remove_with_proxy(
         if Instant::now() >= deadline {
             return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
         }
-        let retry = (Instant::now() + RESET_RETRY).min(deadline);
-        let waited = timeout_at(retry, wait_with_proxy(Ok(proxy.clone()), name.clone())).await;
+        let waited = timeout(
+            RESET_RETRY,
+            wait_with_proxy(Ok(proxy.clone()), name.clone()),
+        )
+        .await;
         if let Ok(observed) = waited {
             return observed.map_err(Into::into);
         }
