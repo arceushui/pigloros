@@ -23,16 +23,14 @@ use super::{
     CommunityPassAbortInputV1, CommunityPassAuthorityV1, CommunityPassPlanInputV1,
     CommunityPassReserveV1, CommunityPassRunOutcomeV1, CommunityPassRunV1,
 };
-use crate::community::pass_abort::{
-    CommunityObservedFailureV1, CommunityPassAbortFailureCallV1, CommunityPassAbortFailureInputV1,
-    CommunityPassAbortFailureV1, CommunityPassAbortScopeV1,
-};
+use crate::community::pass_abort::CommunityPassAbortScopeV1;
 use crate::community::pass_planner::tests::{metadata, minted_sources};
 use crate::community::pass_planner::{
     plan_community_pass_v1, CommunityPassInstallationV1, CommunityPassMemberViewV1,
     CommunityPassObservationUseV1, CommunityPassPlanV1, CommunityPassRequestV1,
     CommunityPassStepInputsV1, CommunityPassViewV1,
 };
+use crate::community::pass_publish::tests::abort::abort;
 use crate::community::pass_publish::tests::materialization::{
     grouped_token, minting_burn_as, minting_reserve,
 };
@@ -80,7 +78,8 @@ struct Shape {
     ordinal: u64,
     policy: pos_core::Hash,
     rule_bundle: pos_core::Hash,
-    horizon: u64,
+    /// The horizons the CSB1 and the CPV1 carry.
+    horizon: [u64; 2],
     /// The Timeline and generation the CSB1 and the CPV1 and their operation
     /// keys carry.
     scope_frame: (TimelineId, [u8; 16]),
@@ -107,7 +106,7 @@ impl Shape {
             ordinal: highest + 1,
             policy: case.profile.as_input().source_catalogue_digest,
             rule_bundle: case.profile.as_input().execution_profile_digest,
-            horizon: HORIZON,
+            horizon: [HORIZON; 2],
             scope_frame: (target(), GENERATION),
             provenance_frame: (target(), GENERATION),
             members: Vec::new(),
@@ -155,7 +154,7 @@ impl ScopeBytes {
             coverage_rows: CommunityScopeCoverageRowsV1::from_rows(&shape.coverage),
             scope_members: CommunityScopeMembersV1::from_members(&shape.members),
             policy_revision: shape.policy,
-            evidence_not_after_micros: HORIZON,
+            evidence_not_after_micros: shape.horizon[0],
         })?;
         let provenance = CommunityOriginalProvenanceV1::new(CommunityOriginalProvenanceInputV1 {
             store_incarnation: shape.pinned_incarnation[1].unwrap_or(shape.incarnation),
@@ -170,7 +169,7 @@ impl ScopeBytes {
             source_root_refs: CommunityTypedInputRefsV1::from_references(&shape.refs),
             rule_bundle_digest: shape.rule_bundle,
             budget_identity: links[0].unwrap_or_else(|| quote.digest()),
-            evidence_not_after_micros: shape.horizon,
+            evidence_not_after_micros: shape.horizon[1],
         })?;
         Ok(Self {
             csb1: scope.to_canonical_cbor().to_vec(),
@@ -1129,6 +1128,7 @@ fn a_refused_launch_abort_hands_back_its_one_failure() -> TestResult {
         assert!(matches!(refusal.reason, Reason::AdmissionRefused));
         assert_eq!(refusal.failures.len(), 1);
         assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
+        assert!(!live(case));
         Ok(())
     })
 }
@@ -1243,7 +1243,7 @@ fn a_control_identity_cannot_be_the_passes_own_materialization() -> TestResult {
 }
 
 #[test]
-fn a_refused_abort_hands_back_the_failures_to_abort_again() -> TestResult {
+fn a_refused_abort_ends_the_call_so_the_operator_can_abort_the_pass() -> TestResult {
     scene(|case, parts| {
         let mut denied = metadata_authority(&SEAL, metadata_registry(&SEAL)?, 0)?;
         std::mem::swap(&mut case.domain.metadata, &mut denied);
@@ -1255,41 +1255,11 @@ fn a_refused_abort_hands_back_the_failures_to_abort_again() -> TestResult {
             return Err("a refused Abort".into());
         };
         assert_eq!(refusal.error, Error::EvidenceUnavailable);
+        assert_eq!(refusal.failures.len(), 1);
         assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
-        assert!(live(case));
+        assert!(!live(case));
         assert!(released(case));
-        let rows: Vec<CommunityObservedFailureV1<'_>> = refusal
-            .failures
-            .iter()
-            .filter_map(|failure| failure.observed(Some(parts.control_ids[failure.roster_index()])))
-            .collect();
-        let sealed = CommunityPassAbortFailureV1::new(
-            &SEAL,
-            CommunityPassAbortFailureInputV1 {
-                timeline: target(),
-                reservation_operation_id: OPERATION,
-                reason: refusal.reason,
-                failures: &rows,
-            },
-        );
-        let bytes = parts.bytes.borrow();
-        let Case {
-            domain,
-            profile,
-            policy,
-            ..
-        } = case;
-        let world = &mut domain.world;
-        world.domain.abort_pass_failure(
-            &SEAL,
-            publication(profile, policy).context,
-            &mut world.authority,
-            &mut domain.metadata,
-            CommunityPassAbortFailureCallV1 {
-                failure: &sealed,
-                scope: bytes.scope(),
-            },
-        )?;
+        abort(case)??;
         assert_eq!(status(case), Some(CommunityPassStatusV1::Aborted));
         Ok(())
     })
@@ -1574,10 +1544,28 @@ fn the_provenance_must_name_the_installed_rule_bundle() -> TestResult {
 }
 
 #[test]
-fn the_scope_records_must_carry_the_generation_horizon() -> TestResult {
+fn the_scope_binding_must_carry_the_generation_horizon() -> TestResult {
     refused_by_scope_bytes(|case| Shape {
-        horizon: HORIZON - 1,
+        horizon: [HORIZON - 1, HORIZON],
         ..Shape::standard(case)
+    })
+}
+
+#[test]
+fn the_provenance_must_carry_the_generation_horizon() -> TestResult {
+    refused_by_scope_bytes(|case| Shape {
+        horizon: [HORIZON, HORIZON - 1],
+        ..Shape::standard(case)
+    })
+}
+
+#[test]
+fn the_reserve_needs_the_installed_evidence_horizons() -> TestResult {
+    scene(|case, parts| {
+        let input = bound_input(case, &parts)?;
+        case.domain.world.domain.pass_horizons = None;
+        assert_refused(case, &parts, input);
+        Ok(())
     })
 }
 

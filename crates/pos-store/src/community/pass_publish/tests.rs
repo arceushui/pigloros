@@ -40,7 +40,7 @@ const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition
 
 type TestResult = Fallible<()>;
 
-mod abort;
+pub(in crate::community) mod abort;
 mod adoption;
 mod commit;
 pub(in crate::community) mod materialization;

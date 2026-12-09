@@ -24,7 +24,7 @@
 //! quote's scope set and the steps' refs. The writer then checks the rest
 //! itself.
 //! The call holds the guard from entry to the end of a failure Abort, and
-//! the record stays live until the pass is resolved.
+//! the record stays live until the call ends.
 //!
 //! What the workers return decides what happens next:
 //!
@@ -32,8 +32,9 @@
 //!   pass stays Reserved;
 //! - a failed invocation or a launch refusal is a failure Abort, decided
 //!   under the guard the call already holds. When the Abort is refused after
-//!   the Reserve, the pass stays Reserved and live and the call returns the
-//!   refusal with the failures, so the caller can Abort it again;
+//!   the Reserve, the call ends, the pass stays Reserved and no longer live,
+//!   and the call returns the refusal with the failures for the operator to
+//!   Abort;
 //! - a failure that records nothing latches the context closed and gives 17.
 
 mod binding;
@@ -134,19 +135,19 @@ pub enum CommunityPassRunOutcomeV1 {
     Workers(Vec<CommunityPassWorkerOutputV1>),
     /// A member failed and the pass was Aborted.
     Aborted(CommunityPassAbortReceiptV1),
-    /// A member failed and the Abort was refused. The pass stays Reserved and
-    /// live, and the refusal carries what a new Abort needs.
+    /// A member failed and the Abort was refused. The pass stays Reserved,
+    /// its call has ended, and the refusal carries the failures.
     AbortRefused(CommunityPassAbortRefusalV1),
 }
 
 /// A failure Abort the domain refused after the Reserve.
 ///
-/// A clock or authority failure (`EvidenceUnavailable`) is retryable once the
-/// clock or authority answers again. A refusal that does not depend on
-/// either, such as reason 3, reason 2 code 1 (always `EvidenceUnavailable`
-/// in V1), a stale generation or head, or a used control identity, gives the
-/// same error on every retry: the pass stays Reserved and live until the
-/// operator resolves it.
+/// The call that reserved the pass has ended, so the pass stays Reserved but
+/// is no longer live and the operator Abort of reason 0 resolves it. A refusal
+/// can be a clock or authority failure (`EvidenceUnavailable`), or one that
+/// does not depend on either, such as reason 3, reason 2 code 1 (always
+/// `EvidenceUnavailable` in V1), a stale generation or head, or a used
+/// control identity.
 pub struct CommunityPassAbortRefusalV1 {
     /// Why the Abort was refused.
     pub error: Error,
@@ -315,13 +316,17 @@ impl MemoryCommunityDomainV1 {
         abort: AbortCallV1<'_>,
         authority: CommunityPassAuthorityV1<'_>,
     ) -> CommunityPassRunOutcomeV1 {
+        let (timeline, operation) = (abort.timeline, abort.reservation_operation_id);
         match self.abort_failures(seal, (reason, &failures), abort, authority) {
             Ok(receipt) => CommunityPassRunOutcomeV1::Aborted(receipt),
-            Err(error) => CommunityPassRunOutcomeV1::AbortRefused(CommunityPassAbortRefusalV1 {
-                error,
-                reason,
-                failures,
-            }),
+            Err(error) => {
+                self.end_live_call(seal, timeline, operation);
+                CommunityPassRunOutcomeV1::AbortRefused(CommunityPassAbortRefusalV1 {
+                    error,
+                    reason,
+                    failures,
+                })
+            }
         }
     }
 
