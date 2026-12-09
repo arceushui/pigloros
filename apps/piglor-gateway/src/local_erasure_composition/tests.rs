@@ -665,16 +665,17 @@ async fn the_driver_task_drives_a_submitted_request_end_to_end() -> TestResult {
         started,
         request,
     } = submitted()?;
-    // A tick far beyond the deadline: only the startup run and the
+    // A tick far beyond the test: only the startup run and the
     // admission hook wake this driver.
-    let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, Duration::from_hours(1));
-    let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
+    let mut driver =
+        LocalErasureDriverTaskV1::spawn_every(&gateway, started, Duration::from_hours(1));
+    let receipt_deadline = tokio::time::Instant::now() + Duration::from_mins(1);
     loop {
         let lifecycle = lifecycle(&gateway, request).await?;
         if receipted(lifecycle) {
             break;
         }
-        if tokio::time::Instant::now() > deadline {
+        if tokio::time::Instant::now() > receipt_deadline {
             return Err(format!("the driver left the request {lifecycle:?}").into());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -683,18 +684,12 @@ async fn the_driver_task_drives_a_submitted_request_end_to_end() -> TestResult {
     let trigger = driver.trigger().ok_or("a Local driver has a trigger")?;
     assert!(gateway.shutdown().await.is_ok());
     trigger.admitted();
-    let finished = || {
-        driver
-            .running
-            .as_ref()
-            .is_some_and(|(_, task)| task.is_finished())
-    };
-    while !finished() {
-        if tokio::time::Instant::now() > deadline {
-            return Err("the driver outlived its executor".into());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let (_, task) = driver.running.take().ok_or("a Local driver is running")?;
+    let ended = tokio::time::timeout(Duration::from_mins(1), task).await;
+    assert!(
+        matches!(ended, Ok(Ok(()))),
+        "the driver did not end cleanly after its executor stopped: {ended:?}"
+    );
     driver.stop().await;
     Ok(())
 }
