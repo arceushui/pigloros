@@ -75,12 +75,13 @@ pub fn read_input<E: Env>(env: &mut E, max: usize) -> Result<Zeroizing<Vec<u8>>,
     if env.stdin_is_terminal() {
         return Err(CliError::StdinIsTerminal);
     }
-    let bytes = env.read_stdin(max.saturating_add(1))?;
-    if bytes.len() > max {
-        Err(CliError::InputTooLarge)
-    } else {
-        Ok(bytes)
-    }
+    env.read_stdin(max.saturating_add(1)).and_then(|bytes| {
+        if bytes.len() > max {
+            Err(CliError::InputTooLarge)
+        } else {
+            Ok(bytes)
+        }
+    })
 }
 
 /// Refuse a terminal standard output.

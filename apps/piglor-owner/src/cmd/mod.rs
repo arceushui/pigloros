@@ -23,6 +23,7 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::test_support::{Installed, SoftEnv, TestResult};

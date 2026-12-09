@@ -81,6 +81,7 @@ struct Context {
     timeline: TimelineId,
     epoch: u64,
     signing: SigningKeyMaterial,
+    keys: SubjectKeyringV1,
 }
 
 /// Append every grant of the policy document on standard input, in order.
@@ -103,9 +104,15 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     let input = read_input(env, MAX_DOCUMENT_BYTES)?;
     let grants = parse(&input, request.subject)?;
     Session::with(env, request, |env, session| {
-        let context = resolve(session, request.subject)?;
+        let mut context = resolve(session, request.subject)?;
         grants.iter().zip(0_u32..).try_for_each(|(grant, ordinal)| {
-            grant_one(env, session, (request, &context), &input, (grant, ordinal))
+            grant_one(
+                env,
+                session,
+                (request, &mut context),
+                &input,
+                (grant, ordinal),
+            )
         })
     })
 }
@@ -178,6 +185,7 @@ fn resolve(session: &mut Session, subject: EntityId) -> Result<Context, CliError
         timeline,
         epoch: signer.epoch,
         signing: signer.signing,
+        keys: signer.keys,
     })
 }
 
@@ -200,16 +208,16 @@ fn consent_timeline(session: &mut Session) -> Result<TimelineId, CliError> {
 fn grant_one<E: Env>(
     env: &mut E,
     session: &mut Session,
-    (request, context): (&Request, &Context),
+    (request, context): (&Request, &mut Context),
     document: &[u8],
     (grant, ordinal): (&Grant, u32),
 ) -> Result<(), CliError> {
-    let mut keys = unlock(env, session, request, context)?;
+    unlock(env, session, request, context)?;
     let seams = session.root().seams();
     let mut nonces = seams.nonces;
-    append_owner_consent_grant(
+    let outcome = append_owner_consent_grant(
         seams.store,
-        &mut keys,
+        &mut context.keys,
         &mut nonces,
         seams.mac_key,
         &OwnerConsentGrantAppendV1 {
@@ -224,22 +232,27 @@ fn grant_one<E: Env>(
         },
     )
     .map(|_| ())
-    .map_err(refused)
+    .map_err(refused);
+    context.keys.lock(context.epoch);
+    outcome
 }
 
-/// A keyring that holds the subject's active root, opened through one ceremony.
+/// Hold the subject's active root in the context's keyring, opened through one
+/// ceremony.
 fn unlock<E: Env>(
     env: &mut E,
     session: &mut Session,
     request: &Request,
-    context: &Context,
-) -> Result<SubjectKeyringV1, CliError> {
-    let (mut keys, _) = subject::reader(session, request.subject)?;
+    context: &mut Context,
+) -> Result<(), CliError> {
     let mut seams = session.root().seams();
     let entry = unlock_subject(&mut seams, request.subject_id(), context.epoch, || {
         bridge(env)
     })?;
-    entry.install_into(&mut keys).map_err(refused).map(|_| keys)
+    entry
+        .install_into(&mut context.keys)
+        .map_err(refused)
+        .map(drop)
 }
 
 /// Every refusal of the keyring and of the owner write API is one refused write.

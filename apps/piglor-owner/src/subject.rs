@@ -63,17 +63,22 @@ pub fn reader(
 /// Returns `RegistryRefused` as [`reader`] does, and the refusal of the signing
 /// key custody.
 pub fn signer(session: &mut Session, subject: EntityId) -> Result<Signer, CliError> {
-    let registry = registry(session)?;
-    let (identity, key, signing) = anchored_signing(session, &registry)?;
-    let epoch = data_epoch(&registry, subject).ok_or(CliError::RegistryRefused)?;
-    SubjectKeyringV1::new(subject, identity, key)
-        .ok()
-        .ok_or(CliError::RegistryRefused)
-        .map(|keys| Signer {
-            epoch,
-            signing,
-            keys,
+    registry(session).and_then(|registry| {
+        anchored_signing(session, &registry).and_then(|(identity, key, signing)| {
+            data_epoch(&registry, subject)
+                .ok_or(CliError::RegistryRefused)
+                .and_then(|epoch| {
+                    SubjectKeyringV1::new(subject, identity, key)
+                        .ok()
+                        .ok_or(CliError::RegistryRefused)
+                        .map(|keys| Signer {
+                            epoch,
+                            signing,
+                            keys,
+                        })
+                })
         })
+    })
 }
 
 /// Whether the key file loads at the epoch of the registered signing identity.
@@ -82,8 +87,7 @@ pub fn signer(session: &mut Session, subject: EntityId) -> Result<Signer, CliErr
 /// Returns `RegistryRefused` without a registered identity and the refusal of
 /// the signing key custody.
 pub fn verify_signing_key(session: &mut Session) -> Result<(), CliError> {
-    let registry = registry(session)?;
-    anchored_signing(session, &registry).map(drop)
+    registry(session).and_then(|registry| anchored_signing(session, &registry).map(drop))
 }
 
 fn anchored_signing(

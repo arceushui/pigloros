@@ -47,8 +47,8 @@ fn read_plaintext<E: Env>(
     unlock_subject(&mut seams, request.subject_id(), epoch, || bridge(env))?
         .install_into(&mut keys)
         .ok()
-        .ok_or(CliError::RegistryRefused)?;
-    read_value(seams.store, &keys, timeline, request.subject)
+        .ok_or(CliError::RegistryRefused)
+        .and_then(|_| read_value(seams.store, &keys, timeline, request.subject))
 }
 
 /// The latest value of the field through the reader, which refuses every

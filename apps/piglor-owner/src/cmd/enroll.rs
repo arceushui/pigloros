@@ -39,28 +39,30 @@ fn register_signing_identity<E: Env>(
     session: &mut Session,
     request: &Request,
 ) -> Result<(), CliError> {
-    let registered = session
+    session
         .root()
         .seams()
         .store
         .guarded(owner_signing_identity_registered)
         .ok()
         .and_then(Result::ok)
-        .ok_or(CliError::RegistryRefused)?;
-    if registered {
-        subject::verify_signing_key(session)
-    } else {
-        let epoch = next_enrollment_epoch(
-            &mut session.root().seams(),
-            request.subject_id(),
-            env.random(),
-        )?;
-        session
-            .root()
-            .load_or_create_signing_identity(epoch)
-            .map(drop)
-            .map_err(CliError::from)
-    }
+        .ok_or(CliError::RegistryRefused)
+        .and_then(|registered| {
+            if registered {
+                subject::verify_signing_key(session)
+            } else {
+                let epoch = next_enrollment_epoch(
+                    &mut session.root().seams(),
+                    request.subject_id(),
+                    env.random(),
+                )?;
+                session
+                    .root()
+                    .load_or_create_signing_identity(epoch)
+                    .map(drop)
+                    .map_err(CliError::from)
+            }
+        })
 }
 
 #[cfg(test)]

@@ -20,7 +20,9 @@ pub mod linux_env;
 pub mod session;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject;
-#[cfg(all(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub mod test_support;
 
 #[cfg(windows)]

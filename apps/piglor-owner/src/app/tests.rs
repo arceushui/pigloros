@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{Failure, SoftEnv};
+use crate::test_support::{Failure, Installed, SoftEnv, TestResult};
 
 fn run(env: &mut SoftEnv, args: &[&str]) -> u8 {
     execute(env, args.iter().map(OsString::from))
@@ -39,4 +39,17 @@ fn help_does_not_need_hardening() {
     env.failure = Some(Failure::Harden);
     assert_eq!(run(&mut env, &["--help"]), 0);
     assert_eq!(env.stdout, HELP.as_bytes());
+}
+
+#[test]
+fn a_hardened_process_runs_the_command_and_reports_its_status() -> TestResult {
+    let fixture = Installed::new()?;
+    let subject = fixture.subject.to_string();
+    let store = fixture.store_path();
+    let store = store.to_str().ok_or("path")?;
+    let mut env = fixture.env();
+    assert_eq!(run(&mut env, &["enroll", &subject, store]), 0);
+    assert!(env.stdout.is_empty());
+    assert!(env.stderr.is_empty());
+    Ok(())
 }
