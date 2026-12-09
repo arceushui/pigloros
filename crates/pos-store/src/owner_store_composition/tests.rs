@@ -845,6 +845,18 @@ fn releasing_the_retired_roots_of_a_directory_frees_its_locks_and_places() -> Te
     SLOT.release_in(fixtures[0].path());
     drop(lock(&fixtures[0])?);
     assert_eq!(lock(&fixtures[1]).err(), Some(UNAVAILABLE));
-    release_retired_roots_in(fixtures[1].path());
+    Ok(())
+}
+
+#[test]
+fn releasing_through_the_process_slot_lets_the_directory_lock_exclusively() -> TestResult {
+    let fixture = installed()?;
+    OwnerStoreRootGuardV1::lock_lease_free(fixture.path(), MAIN, Shared)?
+        .open(fixture.context())?
+        .store
+        .close()?;
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    release_retired_roots_in(fixture.path());
+    assert_eq!(fixture.exclusive(MAIN), Ok(()));
     Ok(())
 }

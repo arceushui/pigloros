@@ -124,8 +124,10 @@ impl RetirementSlotV1 {
     }
 }
 
-/// Drop every retired guard of `directory`, releasing its locks and giving its
-/// places back, so a test process can open more roots than the slot holds.
+/// Drop the retired guards of `directory`, for test processes only.
+///
+/// Their locks and slot places are released, so a test process can open more
+/// roots than the slot holds; otherwise a retired guard lives until process exit.
 pub fn release_retired_roots_in(directory: &Path) {
     RETIREMENT_SLOT.release_in(directory);
 }
