@@ -166,9 +166,9 @@ docker_diagnostics() {
   )
   {
     echo "isolated runner: Docker outlived its ${DOCKER_SECONDS} bound ($1 to $2, epoch seconds)"
+    "${docker[@]}" inspect "$CONTAINER_NAME"
     "${docker[@]}" rm -f "$CONTAINER_NAME"
     "${docker[@]}" ps -a
-    "${docker[@]}" inspect "$CONTAINER_NAME"
     "${docker[@]}" events --since "$1" --until "$2"
     "${docker[@]}" info
     dmesg | tail -n 50
