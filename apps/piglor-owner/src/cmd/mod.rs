@@ -21,3 +21,54 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
         Command::GrantConsent => grant_consent::run(env, request),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{Installed, SoftEnv, TestResult};
+
+    const WEIGHTS: [u8; 10] = [0xa1, 0x61, b'a', 0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00];
+    const TAG: &str = pos_store::subject_data_consumer::PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
+
+    #[test]
+    fn the_registry_runs_enroll() -> TestResult {
+        let fixture = Installed::new()?;
+        let mut env = fixture.env();
+        assert_eq!(
+            run(&mut env, &fixture.request(Command::Enroll, None)),
+            Ok(())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_registry_runs_read_field() -> TestResult {
+        let fixture = Installed::enrolled()?;
+        let mut env = SoftEnv {
+            stdin: WEIGHTS.to_vec(),
+            ..fixture.env()
+        };
+        run(&mut env, &fixture.request(Command::WriteField, Some(TAG)))?;
+        let mut env = fixture.env();
+        assert_eq!(
+            run(&mut env, &fixture.request(Command::ReadField, Some(TAG))),
+            Ok(())
+        );
+        assert_eq!(env.stdout, WEIGHTS);
+        Ok(())
+    }
+
+    #[test]
+    fn the_registry_runs_grant_consent() -> TestResult {
+        let fixture = Installed::enrolled()?;
+        let mut env = SoftEnv {
+            stdin: b"not a document".to_vec(),
+            ..fixture.env()
+        };
+        assert_eq!(
+            run(&mut env, &fixture.request(Command::GrantConsent, None)),
+            Err(CliError::InvalidDocument)
+        );
+        Ok(())
+    }
+}
