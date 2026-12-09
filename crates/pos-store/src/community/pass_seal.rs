@@ -92,12 +92,13 @@ use pos_core::community_lifecycle::{
     CommunityDigestListV1, CommunityEvidenceRootsV1, CommunityFactualBindingV1,
     CommunityGraphCountsV1, CommunityGraphRootInputV1, CommunityGraphRootV1,
     CommunityLifecycleErrorV1 as Error, CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1,
-    CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityReservationV1,
-    CommunitySealedResultInputV1, CommunitySealedResultV1, CommunitySharedCountsV1,
-    CommunityStateRevisionV1, COMMUNITY_CONTROL_OPERATIONS_V1,
+    CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityReservationInputV1,
+    CommunityReservationV1, CommunitySealedResultInputV1, CommunitySealedResultV1,
+    CommunitySharedCountsV1, CommunityStateRevisionV1, COMMUNITY_CONTROL_OPERATIONS_V1,
     COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_SHARED_RECORD_LIMITS_V1,
 };
 use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
+use zeroize::Zeroizing;
 
 use super::memory_domain::MemoryCommunityDomainV1;
 use super::pass_planner::CommunityPassReadPortV1;
@@ -179,6 +180,10 @@ pub struct CommunitySealedPassV1 {
     pub result_digest: Hash,
     /// `H(CPD1)`, CPS1's `dependency_bundle_digest`.
     pub dependency_bundle_digest: Hash,
+    /// The canonical CPS1.
+    pub sealed_result: Zeroizing<Vec<u8>>,
+    /// The canonical CPD1.
+    pub dependency_bundle: Zeroizing<Vec<u8>>,
     /// `H(CAT1)`, or `None` when no item was retained.
     pub annotation_manifest_digest: Option<Hash>,
     /// The digest of the Annotation CPN1, CPD1's `PresentationTrace` root.
@@ -651,49 +656,90 @@ fn seal_pass(
         .records
         .as_ref()
         .map(CommunityAnnotationRecordsV1::manifest_digest);
+    sealed_pair(
+        &reservation,
+        candidate,
+        (
+            CommunityEvidenceRootsV1 {
+                presentation_trace: trace_root,
+                replay_recording: Some(replay_recording_digest),
+            },
+            shared_counts,
+        ),
+        (manifest_digest, replay_recording_digest),
+    )
+    .map(|(bundle, result)| CommunitySealedPassV1 {
+        result_digest: result.digest(),
+        dependency_bundle_digest: bundle.digest(),
+        sealed_result: result.to_canonical_cbor(),
+        dependency_bundle: bundle.to_canonical_cbor(),
+        annotation_manifest_digest: manifest_digest,
+        trace_root,
+        annotation: charge,
+        shared_counts,
+        omissions: plan.omissions,
+        retained: plan.retained,
+    })
+}
+
+/// The CPD1 and the CPS1 that names it.
+fn sealed_pair<'a>(
+    reservation: &CommunityReservationInputV1,
+    candidate: &CommunitySealCandidateV1<'a>,
+    bundle_parts: (CommunityEvidenceRootsV1, CommunitySharedCountsV1),
+    (manifest_digest, replay_recording_digest): (Option<Hash>, Hash),
+) -> Result<(CommunityDependencyBundleV1<'a>, CommunitySealedResultV1<'a>), Error> {
+    let bundle = dependency_bundle(reservation, candidate, bundle_parts)?;
+    let result = sealed_result(
+        reservation,
+        candidate,
+        (&bundle, manifest_digest, replay_recording_digest),
+    )?;
+    Ok((bundle, result))
+}
+
+/// The CPD1 over the candidate, the evidence roots and the shared counts.
+fn dependency_bundle<'a>(
+    reservation: &CommunityReservationInputV1,
+    candidate: &CommunitySealCandidateV1<'a>,
+    (optional_evidence_roots, shared_counts): (CommunityEvidenceRootsV1, CommunitySharedCountsV1),
+) -> Result<CommunityDependencyBundleV1<'a>, Error> {
     CommunityDependencyBundleV1::new(CommunityDependencyBundleInputV1 {
         pass_key: reservation.pass_key,
         native_producer_ordinal: reservation.native_producer_ordinal,
         graph_root_digest: candidate.graph_root_digest,
         factual_binding: candidate.factual_binding,
         required_node_digests: candidate.required_node_digests,
-        optional_evidence_roots: CommunityEvidenceRootsV1 {
-            presentation_trace: trace_root,
-            replay_recording: Some(replay_recording_digest),
-        },
+        optional_evidence_roots,
         shared_counts,
         graph_counts: candidate.graph_counts,
         evidence_not_after_micros: reservation.evidence_not_after_micros,
     })
-    .map(|bundle| bundle.digest())
-    .and_then(|dependency_bundle_digest| {
-        CommunityReservationV1::new(reservation)
-            .and_then(|reserved| {
-                CommunitySealedResultV1::new(CommunitySealedResultInputV1 {
-                    pass_key: reservation.pass_key,
-                    reservation_digest: reserved.digest(),
-                    invocation_step_digests: candidate.invocation_step_digests,
-                    event_draft_vector_digest: candidate.event_draft_vector_digest,
-                    event_draft_manifest_digest: candidate.event_draft_manifest_digest,
-                    new_revision_digests: candidate.new_revision_digests,
-                    new_member_progress_digests: candidate.new_member_progress_digests,
-                    candidate_head_digest: candidate.candidate_head_digest,
-                    dependency_bundle_digest,
-                    annotation_manifest_digest: manifest_digest,
-                    replay_recording_digest,
-                    evidence_not_after_micros: reservation.evidence_not_after_micros,
-                })
-            })
-            .map(|sealed| CommunitySealedPassV1 {
-                result_digest: sealed.digest(),
-                dependency_bundle_digest,
-                annotation_manifest_digest: manifest_digest,
-                trace_root,
-                annotation: charge,
-                shared_counts,
-                omissions: plan.omissions,
-                retained: plan.retained,
-            })
+}
+
+/// The CPS1 over the candidate and the CPD1's digest.
+fn sealed_result<'a>(
+    reservation: &CommunityReservationInputV1,
+    candidate: &CommunitySealCandidateV1<'a>,
+    (bundle, annotation_manifest_digest, replay_recording_digest): (
+        &CommunityDependencyBundleV1<'_>,
+        Option<Hash>,
+        Hash,
+    ),
+) -> Result<CommunitySealedResultV1<'a>, Error> {
+    CommunitySealedResultV1::new(CommunitySealedResultInputV1 {
+        pass_key: reservation.pass_key,
+        reservation_digest: CommunityReservationV1::new(*reservation)?.digest(),
+        invocation_step_digests: candidate.invocation_step_digests,
+        event_draft_vector_digest: candidate.event_draft_vector_digest,
+        event_draft_manifest_digest: candidate.event_draft_manifest_digest,
+        new_revision_digests: candidate.new_revision_digests,
+        new_member_progress_digests: candidate.new_member_progress_digests,
+        candidate_head_digest: candidate.candidate_head_digest,
+        dependency_bundle_digest: bundle.digest(),
+        annotation_manifest_digest,
+        replay_recording_digest,
+        evidence_not_after_micros: reservation.evidence_not_after_micros,
     })
 }
 

@@ -131,9 +131,10 @@ pub use pass_pipeline::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
 #[cfg(target_os = "linux")]
 pub use pass_pipeline::{
     CommunityPassAbortInputV1, CommunityPassAbortRefusalV1, CommunityPassAuthorityV1,
-    CommunityPassPlanInputV1, CommunityPassReserveV1, CommunityPassRunOutcomeV1,
-    CommunityPassRunV1, CommunityPassWorkFailureV1, CommunityPassWorkerV1,
-    CommunityWorkerFailureV1, CommunityWorkerLimitsV1, CommunityWorkerRequestV1,
+    CommunityPassFinishPlaintextsV1, CommunityPassFinishV1, CommunityPassPlanInputV1,
+    CommunityPassReserveV1, CommunityPassRunOutcomeV1, CommunityPassRunV1,
+    CommunityPassWorkFailureV1, CommunityPassWorkerV1, CommunityWorkerFailureV1,
+    CommunityWorkerLimitsV1, CommunityWorkerRequestV1,
 };
 pub use pass_planner::{
     plan_community_pass_v1, CommunityPassDueV1, CommunityPassInstallationV1,

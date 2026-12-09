@@ -32,6 +32,9 @@
 //!
 //! Every output is discarded when any failure is recorded.
 //!
+//! `MemoryCommunityDomainV1::seal_and_commit_pass` then seals and commits the
+//! pass `run_pass` left Reserved.
+//!
 //! `MemoryCommunityDomainV1::run_pass` composes the guard, the planner, the
 //! Reserve and this loop. The loop and [`run_member`] are crate-private:
 //! `run_pass` is the only way to run a pass.
@@ -392,9 +395,11 @@ const fn work_failure(
     }
 }
 
+mod finish;
 #[cfg(any(test, feature = "test-support"))]
 mod fixture;
 mod run;
+pub use finish::{CommunityPassFinishPlaintextsV1, CommunityPassFinishV1};
 #[cfg(any(test, feature = "test-support"))]
 pub use fixture::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
 pub use run::{
