@@ -22,8 +22,8 @@ def require(text: str, fragment: str, source: Path) -> None:
 # structural checks below still hold over the pinned text, so a pin cannot be
 # moved to a runner that drops them.
 RUNNER_DIGESTS = {
-    "run-isolated-test.sh": "af2939a6ecdf3fc38d058bea21ff9e89304634c7d1c21e7d3253fa95bbf4f33c",
-    "run-isolated-with-net-admin-test.sh": "50568c1ee22a21e0e0eaa03a39a54db2b93d9e47fce22bff8badec9c04ee733a",
+    "run-isolated-test.sh": "cba8c67aec8d9b19c0221dd53167f2b63a0e7669eac99426b2586661bb034990",
+    "run-isolated-with-net-admin-test.sh": "4b2248cca945110e896456797c238797835ef556fbab83d2f04a760f8a5160a9",
 }
 # Owner decision 2026-11-09 (#911): the one runner that may add capabilities,
 # exactly these, for the Local namespace adapter tests that own it.
@@ -172,12 +172,27 @@ HOST_BIND_SOURCES = {NET_ADMIN_RUNNER: "$TEST_BINARY"}
 WORKTREE_SOURCE = "$REPOSITORY_ROOT"
 # What every runner keeps: a bounded, networkless, read-only container that
 # drops every capability and sees the host read-only.
+# Inspect reads the container's State before it is removed; info, the likeliest
+# call to hang, comes last.
+NEW_DIAGNOSTIC_ORDER = (
+    '    "${docker[@]}" inspect "$CONTAINER_NAME"\n'
+    '    "${docker[@]}" rm -f "$CONTAINER_NAME"\n'
+    '    "${docker[@]}" ps -a\n'
+    '    "${docker[@]}" events --since "$1" --until "$2"\n'
+    '    "${docker[@]}" info\n'
+)
 RUNNER_FRAGMENTS = (
     RUNNER_ENVIRONMENT,
     RUNNER_DOCKER_SOCKET,
     RUNNER_DOCKER,
     "[[ $# -ne 2 ]]",
-    "timeout --signal=TERM --kill-after=5s 30s",
+    "readonly TEST_SECONDS=30s",
+    "readonly DOCKER_SECONDS=90s",
+    'timeout --signal=TERM --kill-after=5s "$DOCKER_SECONDS" \\\n  env -i',
+    'timeout --preserve-status --signal=TERM --kill-after=5s "$TEST_SECONDS"',
+    '--name "$CONTAINER_NAME"',
+    "timeout --kill-after=2s 10s docker",
+    NEW_DIAGNOSTIC_ORDER,
     "docker run",
     "--network none",
     "--read-only",
