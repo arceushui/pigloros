@@ -45,17 +45,28 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> TestResult<Self> {
-        let subject = EntityId::new();
-        let fixture = Self {
-            subject,
+        let fixture = Self::empty()?;
+        fixture.provision()?;
+        Ok(fixture)
+    }
+
+    fn empty() -> TestResult<Self> {
+        Ok(Self {
+            subject: EntityId::new(),
             state: private_directory()?,
             database: private_directory()?,
-        };
-        create_store(&fixture.database.path().join(MAIN), subject)?;
-        install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
-        DirBuilder::new().mode(0o700).create(fixture.leaf())?;
-        fixture.write_ledger(SubjectNonceLedgerV1::new(Vec::new())?.as_bytes())?;
-        Ok(fixture)
+        })
+    }
+
+    fn provision(&self) -> TestResult {
+        create_store(&self.database.path().join(MAIN), self.subject)?;
+        install_owner_store_namespace_v1(self.database.path(), MAIN)?;
+        DirBuilder::new().mode(0o700).create(self.leaf())?;
+        self.write_empty_ledger()
+    }
+
+    fn write_empty_ledger(&self) -> TestResult {
+        self.write_ledger(SubjectNonceLedgerV1::new(Vec::new())?.as_bytes())
     }
 
     fn paths(&self) -> OwnerRootPathsV1<'_> {
@@ -92,12 +103,22 @@ fn private_directory() -> std::io::Result<tempfile::TempDir> {
         .tempdir()
 }
 
-fn create_store(path: &Path, subject: EntityId) -> TestResult {
+fn open_new(path: &Path) -> TestResult<SqliteStore> {
     let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     store.save_key_registry(&KeyRegistryStateV1::new())?;
+    Ok(store)
+}
+
+fn bind_mode(store: &mut SqliteStore) -> TestResult {
     let profile = GatewayModeProfileRefV1::try_new("ceremony-test", [3; 32])?;
     store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
+    Ok(())
+}
+
+fn create_store(path: &Path, subject: EntityId) -> TestResult {
+    let mut store = open_new(path)?;
+    bind_mode(&mut store)?;
     store.create_timeline_with_meta(TimelineMeta::root_owned("subject", subject))?;
     drop(store);
     fs::set_permissions(path, Permissions::from_mode(0o600))?;

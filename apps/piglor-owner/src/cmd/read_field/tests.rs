@@ -1,16 +1,14 @@
 use std::fs;
-use std::sync::Arc;
 
-use pos_core::{
-    CanonicalBytes, ErasureContainmentGateV1, EventDraft, EventStore, GatewayModeBindingPortV1,
-    GatewayModeProfileRefV1, Kind, Timeline,
-};
+use pos_core::{CanonicalBytes, EventDraft, EventStore, Kind, Timeline};
 use pos_crypto::subject_data::SUBJECT_DATA_EVENT_TYPE;
 use pos_store::sqlite::SqliteStore;
 
 use super::*;
 use crate::command::Command;
-use crate::test_support::{software_device, Failure, Installed, SoftEnv, TestResult};
+use crate::test_support::{
+    open_attached, software_device, Failure, Installed, SoftEnv, TestResult,
+};
 
 const TAG: &str = PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
 const WEIGHTS: [u8; 10] = [0xa1, 0x61, b'a', 0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00];
@@ -34,18 +32,18 @@ fn seeded() -> TestResult<Installed> {
     Ok(fixture)
 }
 
-fn append_garbage(fixture: &Installed) -> TestResult {
-    let path = fixture.store_path();
-    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
-    let profile = GatewayModeProfileRefV1::try_new("owner-commands-test", [3; 32])?;
-    store.attach_mode_binding(&profile)?;
-    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    let timeline = store
+fn owned_timeline(store: &SqliteStore, subject: EntityId) -> TestResult<TimelineId> {
+    store
         .list_timelines()?
         .iter()
-        .find(|timeline| timeline.meta.owner == Some(fixture.subject))
+        .find(|timeline| timeline.meta.owner == Some(subject))
         .map(Timeline::id)
-        .ok_or("timeline")?;
+        .ok_or_else(|| "timeline".into())
+}
+
+fn append_garbage(fixture: &Installed) -> TestResult {
+    let mut store = open_attached(&fixture.store_path())?;
+    let timeline = owned_timeline(&store, fixture.subject)?;
     let payload = CanonicalBytes::from_vec(b"not an SDP1 payload".to_vec());
     let draft = EventDraft::new(fixture.subject, Kind::new(SUBJECT_DATA_EVENT_TYPE), payload);
     store.append(timeline, &[draft])?;

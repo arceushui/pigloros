@@ -1,17 +1,15 @@
 use std::fs;
-use std::sync::Arc;
 
-use pos_core::{
-    ErasureContainmentGateV1, EventStore, GatewayModeBindingPortV1, GatewayModeProfileRefV1, Seq,
-    SeqRange,
-};
+use pos_core::{EventStore, Seq, SeqRange};
 use pos_crypto::consent_grant::ConsentGrantPayloadV1;
 use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
 use pos_store::sqlite::SqliteStore;
 
 use super::*;
 use crate::command::Command;
-use crate::test_support::{software_device, Failure, Installed, SoftEnv, TestResult};
+use crate::test_support::{
+    open_attached, software_device, Failure, Installed, SoftEnv, TestResult, MAIN,
+};
 
 const GRANT: &str = concat!(
     "[[consent.grants]]\n",
@@ -58,29 +56,43 @@ fn distinct_document(fixture: &Installed, grants: u32) -> String {
 /// An ordinary handle over a copy of the store, which the protected namespace
 /// of the installed original refuses to open.
 fn inspected(fixture: &Installed) -> TestResult<(tempfile::TempDir, SqliteStore)> {
-    let source = fixture.store_path();
+    let directory = copy_store(fixture)?;
+    let store = open_attached(&directory.path().join(MAIN))?;
+    Ok((directory, store))
+}
+
+/// A new directory holding a copy of every file of the store.
+fn copy_store(fixture: &Installed) -> TestResult<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
-    let name = source.file_name().ok_or("store name")?;
-    let parent = source.parent().ok_or("store directory")?;
-    for entry in fs::read_dir(parent)? {
-        let path = entry?.path();
-        let copied = path
+    for path in store_files(fixture)? {
+        let target = directory.path().join(path.file_name().unwrap_or_default());
+        fs::copy(&path, target)?;
+    }
+    Ok(directory)
+}
+
+/// The main file of the store and the files that belong to it.
+fn store_files(fixture: &Installed) -> TestResult<Vec<std::path::PathBuf>> {
+    let parent = fixture
+        .store_path()
+        .parent()
+        .map(std::path::Path::to_path_buf);
+    let mut files = Vec::new();
+    for entry in fs::read_dir(parent.ok_or("store directory")?)? {
+        files.push(entry?.path());
+    }
+    Ok(files
+        .into_iter()
+        .filter(|path| is_store_file(path))
+        .collect())
+}
+
+fn is_store_file(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
             .file_name()
             .and_then(|file| file.to_str())
-            .is_some_and(|file| file.starts_with(&name.to_string_lossy().into_owned()));
-        if copied && path.is_file() {
-            fs::copy(
-                &path,
-                directory.path().join(path.file_name().ok_or("file")?),
-            )?;
-        }
-    }
-    let copy = directory.path().join(name);
-    let mut store = SqliteStore::open(copy.to_str().ok_or("path")?)?;
-    let profile = GatewayModeProfileRefV1::try_new("owner-commands-test", [3; 32])?;
-    store.attach_mode_binding(&profile)?;
-    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    Ok((directory, store))
+            .is_some_and(|file| file.starts_with(MAIN))
 }
 
 /// The expiry of every stored grant, in Timeline order.

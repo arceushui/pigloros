@@ -6,7 +6,7 @@
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -222,24 +222,79 @@ fn private_directory() -> std::io::Result<tempfile::TempDir> {
         .tempdir()
 }
 
-fn create_store(path: &std::path::Path, owners: &[EntityId], consent_timeline: bool) -> TestResult {
-    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
+/// The profile every fixture store is bound to.
+fn mode_profile() -> TestResult<GatewayModeProfileRefV1> {
+    Ok(GatewayModeProfileRefV1::try_new(
+        "owner-commands-test",
+        [3; 32],
+    )?)
+}
+
+fn open_plain(path: &Path) -> TestResult<SqliteStore> {
+    Ok(SqliteStore::open(path.to_str().ok_or("path")?)?)
+}
+
+fn bind_open_gate(store: &mut SqliteStore) -> TestResult {
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    Ok(())
+}
+
+/// A handle over an existing store file, attached to the fixture mode with an
+/// open gate.
+pub(crate) fn open_attached(path: &Path) -> TestResult<SqliteStore> {
+    let mut store = open_plain(path)?;
+    store.attach_mode_binding(&mode_profile()?)?;
+    bind_open_gate(&mut store)?;
+    Ok(store)
+}
+
+fn open_new(path: &Path) -> TestResult<SqliteStore> {
+    let mut store = open_plain(path)?;
+    bind_open_gate(&mut store)?;
     store.save_key_registry(&KeyRegistryStateV1::new())?;
-    let profile = GatewayModeProfileRefV1::try_new("owner-commands-test", [3; 32])?;
-    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
+    Ok(store)
+}
+
+fn bind_mode(store: &mut SqliteStore) -> TestResult {
+    let authority = GatewayModeBindingHostV1::new().authorize_bind(mode_profile()?);
+    store.bind_empty_store_mode(authority)?;
+    Ok(())
+}
+
+fn create_subject_timelines(store: &mut SqliteStore, owners: &[EntityId]) -> TestResult {
     for owner in owners {
         store.create_timeline_with_meta(TimelineMeta::root_owned("subject", *owner))?;
     }
+    Ok(())
+}
+
+fn create_consent_timeline(store: &mut SqliteStore) -> TestResult {
+    store.create_timeline_with_meta(TimelineMeta {
+        id: local_principal_consent_timeline(),
+        mode: TimelineMode::Live,
+        name: Some("pigloros.local-principal.consents".to_owned()),
+        owner: None,
+        fork_point: None,
+    })?;
+    Ok(())
+}
+
+fn seed_timelines(
+    store: &mut SqliteStore,
+    owners: &[EntityId],
+    consent_timeline: bool,
+) -> TestResult {
+    create_subject_timelines(store, owners)?;
     if consent_timeline {
-        store.create_timeline_with_meta(TimelineMeta {
-            id: local_principal_consent_timeline(),
-            mode: TimelineMode::Live,
-            name: Some("pigloros.local-principal.consents".to_owned()),
-            owner: None,
-            fork_point: None,
-        })?;
+        create_consent_timeline(store)?;
     }
+    Ok(())
+}
+
+fn create_store(path: &Path, owners: &[EntityId], consent_timeline: bool) -> TestResult {
+    let mut store = open_new(path)?;
+    bind_mode(&mut store)?;
+    seed_timelines(&mut store, owners, consent_timeline)?;
     drop(store);
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
     Ok(())
@@ -290,29 +345,41 @@ impl Installed {
     }
 
     fn build(installed: bool, roots: usize, consent_timeline: bool) -> TestResult<Self> {
-        let subject = EntityId::new();
+        let fixture = Self::empty()?;
+        fixture.provision(installed, roots, consent_timeline)?;
+        Ok(fixture)
+    }
+
+    fn empty() -> TestResult<Self> {
         let clock = FakeClock::start();
-        let fixture = Self {
-            subject,
+        Ok(Self {
+            subject: EntityId::new(),
             device: software_device(&clock),
             clock,
             state: private_directory()?,
             database: private_directory()?,
-        };
+        })
+    }
+
+    fn provision(&self, installed: bool, roots: usize, consent_timeline: bool) -> TestResult {
         create_store(
-            &fixture.store_path(),
-            &vec![subject; roots],
+            &self.store_path(),
+            &vec![self.subject; roots],
             consent_timeline,
         )?;
         if installed {
-            fixture.install()?;
+            self.install()?;
         }
-        let leaf = fixture.state.path().join("pigloros");
+        self.write_state_leaf()
+    }
+
+    fn write_state_leaf(&self) -> TestResult {
+        let leaf = self.state_leaf();
         DirBuilder::new().mode(0o700).create(&leaf)?;
         let ledger = leaf.join("subject-nonce-ledger.v1");
         fs::write(&ledger, SubjectNonceLedgerV1::new(Vec::new())?.as_bytes())?;
         fs::set_permissions(ledger, Permissions::from_mode(0o600))?;
-        Ok(fixture)
+        Ok(())
     }
 
     /// Install the owner store namespace the Gateway installs.
