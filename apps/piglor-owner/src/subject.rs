@@ -48,32 +48,46 @@ pub fn reader(
     session: &mut Session,
     subject: EntityId,
 ) -> Result<(SubjectKeyringV1, u64), CliError> {
-    let registry = registry(session)?;
-    anchored(&registry, subject)
-        .zip(data_epoch(&registry, subject))
-        .ok_or(CliError::RegistryRefused)
+    registry(session).and_then(|registry| anchored_epoch(&registry, subject))
 }
 
 /// The owner signing key registered at the subject's active data epoch, with
 /// the keyring pinned to it.
 ///
+/// The signing identity is registered at the epoch of the subject's active data
+/// key, as the owner decided. The registry is read before the registration, for
+/// the epoch, and after it, for the anchor, because the keyring must be pinned
+/// to the key the registry holds.
+///
 /// # Errors
 /// Returns `RegistryRefused` as [`reader`] does, and the refusal of the signing
 /// key custody or of its registration.
 pub fn signer(session: &mut Session, subject: EntityId) -> Result<Signer, CliError> {
-    let active = data_epoch(&registry(session)?, subject).ok_or(CliError::RegistryRefused)?;
+    let before = registry(session)?;
+    let active = data_epoch(&before, subject).ok_or(CliError::RegistryRefused)?;
     let signing = session.root().load_or_create_signing_identity(active)?;
-    reader(session, subject).map(|(keys, epoch)| Signer {
-        epoch,
-        signing,
-        keys,
-    })
+    registry(session)
+        .and_then(|after| anchored_epoch(&after, subject))
+        .map(|(keys, epoch)| Signer {
+            epoch,
+            signing,
+            keys,
+        })
 }
 
 fn registry(session: &mut Session) -> Result<KeyRegistryStateV1, CliError> {
     read_owner_key_registry(session.root().seams().store)
         .ok()
         .flatten()
+        .ok_or(CliError::RegistryRefused)
+}
+
+fn anchored_epoch(
+    registry: &KeyRegistryStateV1,
+    subject: EntityId,
+) -> Result<(SubjectKeyringV1, u64), CliError> {
+    anchored(registry, subject)
+        .zip(data_epoch(registry, subject))
         .ok_or(CliError::RegistryRefused)
 }
 

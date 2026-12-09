@@ -85,9 +85,39 @@ fn a_retry_of_the_same_plaintext_commits_nothing_more() -> TestResult {
     assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
     let first = latest(&fixture)?;
     assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
     assert_eq!(latest(&fixture)?, first);
     assert_eq!(write(&fixture, &weights("beta")), Ok(()));
     assert_ne!(latest(&fixture)?, first);
+    Ok(())
+}
+
+#[test]
+fn a_value_that_was_replaced_is_not_written_again() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    assert_eq!(write(&fixture, &weights("beta")), Ok(()));
+    let second = latest(&fixture)?;
+    assert_eq!(
+        write(&fixture, &weights("alpha")),
+        Err(CliError::WriteRefused)
+    );
+    assert_eq!(latest(&fixture)?, second);
+    assert_eq!(write(&fixture, &weights("beta")), Ok(()));
+    assert_eq!(latest(&fixture)?, second);
+    Ok(())
+}
+
+#[test]
+fn a_rerun_after_a_committed_event_commits_nothing_more() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let committed = latest(&fixture)?;
+    assert!(committed.is_some());
+    let mut rerun = with_stdin(&fixture, &weights("alpha"));
+    assert_eq!(run(&mut rerun, &request(&fixture)), Ok(()));
+    assert!(rerun.stdout.is_empty());
+    assert_eq!(latest(&fixture)?, committed);
     Ok(())
 }
 
@@ -102,7 +132,7 @@ fn the_retry_identity_binds_the_subject_the_tag_and_the_plaintext() {
     assert_ne!(identity, retry_identity(subject, "ta", b"gvalue"));
     let mut hasher = blake3::Hasher::new();
     hasher.update(&subject.inner().to_bytes());
-    hasher.update(&3_usize.to_le_bytes());
+    hasher.update(&3_u32.to_le_bytes());
     hasher.update(b"tag");
     hasher.update(b"value");
     assert_eq!(identity, *hasher.finalize().as_bytes());
@@ -115,22 +145,24 @@ fn input_that_is_not_a_document_is_refused_before_the_ceremony() -> TestResult {
     for stdin in [Vec::new(), b"not a weight set".to_vec()] {
         assert_eq!(write(&fixture, &stdin), Err(CliError::InvalidDocument));
     }
-    let other = Request {
-        tag: Some("other.field".to_owned()),
-        ..request(&fixture)
-    };
-    assert_eq!(
-        run(&mut with_stdin(&fixture, &weights("alpha")), &other),
-        Err(CliError::InvalidDocument)
-    );
-    let untagged = Request {
-        tag: None,
-        ..request(&fixture)
-    };
-    assert_eq!(
-        run(&mut with_stdin(&fixture, &weights("alpha")), &untagged),
-        Err(CliError::InvalidDocument)
-    );
+    assert_eq!(fixture.device.requests().len(), requests);
+    assert_eq!(latest(&fixture)?, None);
+    Ok(())
+}
+
+#[test]
+fn an_unregistered_tag_is_refused_before_standard_input_is_read() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let requests = fixture.device.requests().len();
+    for tag in [Some("other.field".to_owned()), None] {
+        let asked = Request {
+            tag,
+            ..request(&fixture)
+        };
+        let mut env = with_stdin(&fixture, &weights("alpha"));
+        assert_eq!(run(&mut env, &asked), Err(CliError::InvalidFieldTag));
+        assert_eq!(env.last_stdin_limit, 0);
+    }
     assert_eq!(fixture.device.requests().len(), requests);
     assert_eq!(latest(&fixture)?, None);
     Ok(())

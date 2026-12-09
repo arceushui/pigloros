@@ -71,7 +71,7 @@ pos-owner-ctap = { path = "../../crates/pos-owner-ctap", features = [
 pos-store = { path = "../../crates/pos-store", features = ["test-support"] }
 serde = { workspace = true }
 sha2 = { workspace = true }
-tempfile = "3"
+tempfile = { workspace = true }
 toml = { workspace = true }
 ulid = { workspace = true }
 zeroize = { workspace = true }

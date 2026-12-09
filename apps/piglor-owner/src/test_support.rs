@@ -97,6 +97,8 @@ pub struct SoftEnv {
     pub last_stdin_limit: usize,
     /// The step that fails, if any.
     pub failure: Option<Failure>,
+    /// How many authenticators open before every later one is unavailable.
+    pub authenticators_left: Option<usize>,
     /// The state directory, or none for an unresolvable one.
     pub state: Option<PathBuf>,
     /// The clock of the ceremonies and the software device.
@@ -118,6 +120,7 @@ impl SoftEnv {
             stderr: Vec::new(),
             last_stdin_limit: 0,
             failure: None,
+            authenticators_left: None,
             state: None,
             device: software_device(&clock),
             clock,
@@ -173,7 +176,9 @@ impl Env for SoftEnv {
     }
 
     fn authenticator(&mut self) -> Result<Self::Port, CliError> {
-        if self.failure == Some(Failure::Authenticator) {
+        let exhausted = self.authenticators_left == Some(0);
+        self.authenticators_left = self.authenticators_left.map(|left| left.saturating_sub(1));
+        if self.failure == Some(Failure::Authenticator) || exhausted {
             return Err(CliError::AuthenticatorUnavailable);
         }
         Ok(CtapAuthenticator::new(

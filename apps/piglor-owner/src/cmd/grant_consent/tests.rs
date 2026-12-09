@@ -1,6 +1,7 @@
 use std::fs;
 
 use pos_core::{EventStore, Seq, SeqRange};
+use pos_crypto::consent_grant::ConsentGrantPayloadV1;
 use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
 use pos_store::sqlite::SqliteStore;
 
@@ -37,6 +38,35 @@ fn document(fixture: &Installed, grants: usize) -> String {
         header(&fixture.subject.to_string(), &grantee()),
         GRANT.repeat(grants)
     )
+}
+
+/// A document of grants that differ only in their expiry, one to `grants`.
+fn distinct_document(fixture: &Installed, grants: u32) -> String {
+    let entries: String = (1..=grants)
+        .map(|expiry| GRANT.replace("expiry_secs = 0", &format!("expiry_secs = {expiry}")))
+        .collect();
+    format!(
+        "{}{entries}",
+        header(&fixture.subject.to_string(), &grantee())
+    )
+}
+
+/// The expiry of every stored grant, in Timeline order.
+fn expiries(fixture: &Installed) -> TestResult<Vec<u32>> {
+    let store = SqliteStore::open(fixture.store_path().to_str().ok_or("path")?)?;
+    let range = SeqRange {
+        from: Seq::ZERO,
+        to: None,
+    };
+    let events = store.read(local_principal_consent_timeline(), range)?;
+    events
+        .iter()
+        .map(|event| {
+            ConsentGrantPayloadV1::from_bytes(event.payload.as_slice())
+                .map(|grant| grant.policy().expiry_secs)
+                .map_err(Into::into)
+        })
+        .collect()
 }
 
 fn run_document(env: &mut SoftEnv, fixture: &Installed, text: &str) -> Result<(), CliError> {
@@ -76,12 +106,32 @@ fn every_grant_is_appended_in_order() -> TestResult {
     let fixture = Installed::enrolled()?;
     let mut env = fixture.env();
     assert_eq!(
-        run_document(&mut env, &fixture, &document(&fixture, 3)),
+        run_document(&mut env, &fixture, &distinct_document(&fixture, 3)),
         Ok(())
     );
     assert!(env.stdout.is_empty());
     assert!(env.stderr.is_empty());
-    assert_eq!(stored(&fixture)?, 3);
+    assert_eq!(expiries(&fixture)?, vec![1, 2, 3]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_grant_leaves_the_earlier_ones_and_a_rerun_completes_the_rest() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let text = distinct_document(&fixture, 3);
+    let mut failing = fixture.env();
+    failing.authenticators_left = Some(1);
+    assert_eq!(
+        run_document(&mut failing, &fixture, &text),
+        Err(CliError::AuthenticatorUnavailable)
+    );
+    assert_eq!(expiries(&fixture)?, vec![1]);
+    assert_closed(&fixture);
+    let mut rerun = fixture.env();
+    assert_eq!(run_document(&mut rerun, &fixture, &text), Ok(()));
+    assert_eq!(expiries(&fixture)?, vec![1, 2, 3]);
+    assert_eq!(run_document(&mut rerun, &fixture, &text), Ok(()));
+    assert_eq!(expiries(&fixture)?, vec![1, 2, 3]);
     Ok(())
 }
 

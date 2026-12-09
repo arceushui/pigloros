@@ -70,7 +70,9 @@ fn unlock<E: Env>(
         .map_err(CliError::from)
 }
 
-fn read_value(
+/// The latest value of the field through the reader, which refuses every
+/// state but a present value.
+pub(super) fn read_value(
     store: &mut QualifiedSqliteStoreV1,
     keys: &SubjectKeyringV1,
     timeline: TimelineId,

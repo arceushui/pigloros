@@ -50,7 +50,17 @@ fn enrollment_stores_the_wrap_and_binding_and_leaves_the_streams_empty() -> Test
 }
 
 #[test]
-fn the_same_authenticator_cannot_enroll_a_subject_twice() -> TestResult {
+fn the_same_device_enrolls_the_subject_again_at_the_next_epoch() -> TestResult {
+    let fixture = Installed::new()?;
+    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
+    assert_eq!(artifacts(&fixture)?.len(), 2);
+    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
+    assert_eq!(artifacts(&fixture)?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn a_device_without_the_credential_cannot_enroll_a_subject_again() -> TestResult {
     let fixture = Installed::new()?;
     assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
     let enrolled = artifacts(&fixture)?;

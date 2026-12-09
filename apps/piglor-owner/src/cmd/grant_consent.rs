@@ -13,7 +13,7 @@ use pos_store::subject_data_consumer::owner_consent_write::{
     append_owner_consent_grant, ConsentGrantTermsV1, OwnerConsentGrantAppendV1,
 };
 use pos_store::subject_data_consumer::{SubjectDataConsumerErrorV1, SubjectKeyringV1};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
@@ -46,11 +46,23 @@ struct ConsentTable {
     grants: Vec<GrantEntry>,
 }
 
+/// A purpose text, wiped when dropped.
+///
+/// The TOML parser's own buffers and the standard stream buffers of the
+/// process are outside this command and cannot be wiped.
+struct Purpose(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for Purpose {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|text| Self(Zeroizing::new(text)))
+    }
+}
+
 /// One `[[consent.grants]]` entry.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrantEntry {
-    purpose: String,
+    purpose: Purpose,
     modalities: u8,
     min_geo_resolution: u8,
     fork_permitted: bool,
@@ -85,6 +97,9 @@ struct Context {
 /// `RegistryRefused` for a subject without a key, `CeremonyFailed` and
 /// `WriteRefused` for a grant that is not written. Grants before a failed one
 /// stay written, and running the same document again skips them.
+///
+/// Each grant is a request of its own, with its own ceremony and nonce, which
+/// the policy allows; a ceremony per grant is therefore not batched.
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     let input = read_input(env, MAX_DOCUMENT_BYTES)?;
     let grants = parse(&input, request.subject)?;
@@ -133,9 +148,10 @@ fn grant(subject: EntityId, grantee: EntityId, entry: GrantEntry) -> Result<Gran
         retention_days: entry.retention_days,
         expiry_secs: entry.expiry_secs,
     };
-    let purpose = Zeroizing::new(entry.purpose);
+    let purpose = entry.purpose.0;
     consent_purpose_plaintext(&purpose)
         .ok()
+        .map(Zeroizing::new)
         .map(|plaintext| consent_purpose_digest(subject, grantee, &plaintext))
         .and_then(|purpose_digest| {
             consent_policy_public_header(&ConsentGrantPolicyV1 {

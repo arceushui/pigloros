@@ -97,6 +97,9 @@ pub fn require_redirected_stdout<E: Env>(env: &E) -> Result<(), CliError> {
 
 /// Write `bytes` to standard output, never to a terminal.
 ///
+/// A write that fails midway can leave part of `bytes` on standard output;
+/// the command then fails with `OutputFailed` and never reports success.
+///
 /// # Errors
 /// Returns `StdoutIsTerminal` for a terminal and `OutputFailed` when the write fails.
 pub fn write_output<E: Env>(env: &mut E, bytes: &[u8]) -> Result<(), CliError> {
