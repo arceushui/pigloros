@@ -99,23 +99,86 @@ pub(crate) fn held_artifact(
 /// that signs AGR1 grants and that a staged provider's key file holds.
 pub(crate) const RUNTIME_KEY_SEED: [u8; 32] = [4; 32];
 
+/// The TRS1 key identifier of the dev/test fixture reviewer whose key a revoked installation uses.
+const FIXTURE_REVIEWER_ID: &str = "fixture-reviewer";
+
+/// A way in which a staged installation is made unfit for admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderDefect {
+    /// The installation is fit for admission.
+    None,
+    /// The PCR1 is signed by the fixture reviewer with `seed`, and the RVS1 revokes that key.
+    RevokedReviewer([u8; 32]),
+    /// The HCP1 reports one required host feature as failed.
+    HostFeatureFailed,
+}
+
+/// What a [`ProviderDefect`] changes in the installation it is staged into.
+pub(crate) struct DefectProfile {
+    reviewer_id: &'static str,
+    reviewer_seed: [u8; 32],
+    revoked_keys: Vec<Value>,
+    failed_feature: Option<&'static str>,
+    pub(crate) refused: bool,
+}
+
+impl ProviderDefect {
+    pub(crate) fn profile(self) -> DefectProfile {
+        let plain = DefectProfile {
+            reviewer_id: "reviewer",
+            reviewer_seed: [5; 32],
+            revoked_keys: Vec::new(),
+            failed_feature: None,
+            refused: true,
+        };
+        match self {
+            Self::None => DefectProfile {
+                refused: false,
+                ..plain
+            },
+            Self::RevokedReviewer(seed) => DefectProfile {
+                reviewer_id: FIXTURE_REVIEWER_ID,
+                reviewer_seed: seed,
+                revoked_keys: vec![Value::Text(FIXTURE_REVIEWER_ID.to_owned())],
+                ..plain
+            },
+            Self::HostFeatureFailed => DefectProfile {
+                failed_feature: Some(crate::sandbox_provider_protocol::REQUIRED_HOST_FEATURES[0]),
+                ..plain
+            },
+        }
+    }
+
+    /// The defect of a PCR1 signed by the fixture reviewer with the seed written in `seed_hex`.
+    ///
+    /// The seed is 64 hexadecimal digits, trailing white space aside.
+    ///
+    /// # Errors
+    /// `seed_hex` is not 64 hexadecimal digits.
+    pub fn revoked_reviewer(seed_hex: &str) -> TestResult<Self> {
+        hex_digest(seed_hex.trim_end().as_bytes()).map(Self::RevokedReviewer)
+    }
+}
+
 struct ProviderAuthority {
     root: SigningKey,
     policy: SigningKey,
     release: SigningKey,
     runtime: SigningKey,
+    reviewer_id: &'static str,
     reviewer: SigningKey,
     image: SigningKey,
     operator: SigningKey,
 }
 
-fn provider_authority() -> ProviderAuthority {
+fn provider_authority(defect: &DefectProfile) -> ProviderAuthority {
     ProviderAuthority {
         root: SigningKey::from_bytes(&[1; 32]),
         policy: SigningKey::from_bytes(&[2; 32]),
         release: SigningKey::from_bytes(&[3; 32]),
         runtime: SigningKey::from_bytes(&RUNTIME_KEY_SEED),
-        reviewer: SigningKey::from_bytes(&[5; 32]),
+        reviewer_id: defect.reviewer_id,
+        reviewer: SigningKey::from_bytes(&defect.reviewer_seed),
         image: SigningKey::from_bytes(&[6; 32]),
         operator: SigningKey::from_bytes(&[12; 32]),
     }
@@ -155,7 +218,7 @@ fn provider_trust(authority: &ProviderAuthority, signing: &ImageSigning) -> Test
         trust_key("policy", 1, &authority.policy),
         trust_key("release", 2, &authority.release),
         trust_key("runtime", 3, &authority.runtime),
-        trust_key("reviewer", 4, &authority.reviewer),
+        trust_key(authority.reviewer_id, 4, &authority.reviewer),
         trust_key("image", 5, &authority.image),
         trust_key("operator", 6, &authority.operator),
     ])?;
@@ -177,9 +240,11 @@ fn provider_trust(authority: &ProviderAuthority, signing: &ImageSigning) -> Test
     )
 }
 
-fn provider_revocation(
+/// A signed RVS1 of `epoch` over `trust_digest` that revokes the given keys and SPM1 digests.
+fn revocation_record(
     authority: &ProviderAuthority,
-    trust_digest: [u8; 32],
+    (trust_digest, epoch): ([u8; 32], u64),
+    (revoked_keys, revoked_manifests): (Vec<Value>, Vec<Value>),
 ) -> TestResult<Vec<u8>> {
     sign_record(
         "RVS1",
@@ -187,14 +252,92 @@ fn provider_revocation(
             Value::Text("RVS1".to_owned()),
             integer(1),
             digest(trust_digest),
-            integer(3),
-            Value::Array(Vec::new()),
-            Value::Array(Vec::new()),
+            integer(epoch),
+            Value::Array(revoked_keys),
+            Value::Array(revoked_manifests),
             Value::Array(Vec::new()),
             Value::Text("policy".to_owned()),
         ]),
         &authority.policy,
     )
+}
+
+fn provider_revocation(
+    authority: &ProviderAuthority,
+    trust_digest: [u8; 32],
+    revoked_keys: Vec<Value>,
+) -> TestResult<Vec<u8>> {
+    revocation_record(authority, (trust_digest, 3), (revoked_keys, Vec::new()))
+}
+
+/// An RCU1 of the next RVS1 epoch that revokes the SPM1 of the admitted provider, signed by the
+/// fixture's administrator policy key.
+pub(crate) fn provider_revocation_update(
+    admitted: &AdmittedSelectorProvider,
+) -> TestResult<Vec<u8>> {
+    let authority = provider_authority(&ProviderDefect::None.profile());
+    let bootstrap = admitted.bootstrap();
+    let next = revocation_record(
+        &authority,
+        (
+            bootstrap.trust().snapshot_digest(),
+            bootstrap.revocation().revocation_epoch() + 1,
+        ),
+        (
+            Vec::new(),
+            vec![digest(admitted.provider().manifest().manifest_digest)],
+        ),
+    )?;
+    let next_digest = signed_record_digest(&next)?;
+    sign_record(
+        "RCU1",
+        Value::Array(vec![
+            Value::Text("RCU1".to_owned()),
+            integer(1),
+            Value::Bytes(revocation_fixture_id(b"request").to_vec()),
+            digest(bootstrap.revocation().snapshot_digest()),
+            Value::Bytes(next),
+            digest(next_digest),
+            Value::Bytes(revocation_fixture_id(b"nonce").to_vec()),
+            Value::Text("policy".to_owned()),
+        ]),
+        &authority.policy,
+    )
+}
+
+/// The RCA1 that the fixture's runtime-attestation key signs for the given identities.
+pub(crate) fn runtime_acknowledgement(
+    request_id: [u8; 16],
+    identities: [[u8; 32]; 3],
+    cancelled: &[[u8; 16]],
+) -> TestResult<Vec<u8>> {
+    let [revocation_digest, sir1_digest, previous_binding_digest] = identities;
+    sign_record(
+        "RCA1",
+        Value::Array(vec![
+            Value::Text("RCA1".to_owned()),
+            integer(1),
+            Value::Bytes(request_id.to_vec()),
+            digest(revocation_digest),
+            digest(sir1_digest),
+            digest(previous_binding_digest),
+            Value::Array(
+                cancelled
+                    .iter()
+                    .map(|attempt| Value::Bytes(attempt.to_vec()))
+                    .collect(),
+            ),
+            integer(0),
+            Value::Text("runtime".to_owned()),
+        ]),
+        &SigningKey::from_bytes(&RUNTIME_KEY_SEED),
+    )
+}
+
+/// A 16 byte identity derived from `label`, so that no literal reaches a request.
+fn revocation_fixture_id(label: &[u8]) -> [u8; 16] {
+    let derived = blake3::derive_key("PiglorOS.GuestRevocationFixture.v1", label);
+    std::array::from_fn(|index| derived[index])
 }
 
 fn feature_digest(features: &[String]) -> TestResult<[u8; 32]> {
@@ -367,6 +510,7 @@ fn syscall_record(architecture: SandboxArchitecture, policy: SyscallPolicy) -> T
 fn host_profile(
     authority: &ProviderAuthority,
     architecture: SandboxArchitecture,
+    failed_feature: Option<&str>,
 ) -> TestResult<Vec<u8>> {
     let proofs = ordered(
         crate::sandbox_provider_protocol::REQUIRED_HOST_FEATURES
@@ -374,7 +518,7 @@ fn host_profile(
             .map(|feature| {
                 Value::Array(vec![
                     Value::Text((*feature).to_owned()),
-                    integer(1),
+                    integer(u64::from(failed_feature != Some(*feature))),
                     digest([18; 32]),
                 ])
             })
@@ -425,7 +569,7 @@ fn conformance_report(
             integer(architecture_code(architecture)),
             digest(host_profile_digest),
             integer(0),
-            Value::Text("reviewer".to_owned()),
+            Value::Text(authority.reviewer_id.to_owned()),
         ]),
         &authority.reviewer,
     )
@@ -712,6 +856,7 @@ pub(crate) fn admitted_state_with_provider_binary(
             binary: provider_binary,
             limits: &StagedLimits::DEFAULT,
             syscalls: SyscallPolicy::Fixture,
+            defect: ProviderDefect::None,
         },
     )
 }
@@ -723,6 +868,7 @@ pub(crate) struct ProviderFixture<'a> {
     pub(crate) binary: &'a [u8],
     pub(crate) limits: &'a StagedLimits,
     pub(crate) syscalls: SyscallPolicy,
+    pub(crate) defect: ProviderDefect,
 }
 
 /// [`admitted_state_with_provider_binary`] with the broker hard caps and the
@@ -738,11 +884,12 @@ pub(crate) fn admitted_state_with_limits(
     provider: ProviderFixture<'_>,
 ) -> TestResult<InstalledSelectorState> {
     let (provider_binary, limits) = (provider.binary, provider.limits);
-    let authority = provider_authority();
+    let defect = provider.defect.profile();
+    let authority = provider_authority(&defect);
     let architecture = signing.architecture;
     let trust = provider_trust(&authority, signing)?;
     let trust_digest = signed_record_digest(&trust)?;
-    let revocation = provider_revocation(&authority, trust_digest)?;
+    let revocation = provider_revocation(&authority, trust_digest, defect.revoked_keys)?;
     let revocation_digest = signed_record_digest(&revocation)?;
     let features = crate::sandbox_provider_protocol::REQUIRED_HOST_FEATURES
         .map(str::to_owned)
@@ -760,7 +907,7 @@ pub(crate) fn admitted_state_with_limits(
     let manifest_digest = signed_record_digest(&manifest)?;
     let syscall = syscall_record(architecture, provider.syscalls)?;
     let syscall_digest = signed_record_digest(&syscall)?;
-    let host = host_profile(&authority, architecture)?;
+    let host = host_profile(&authority, architecture, defect.failed_feature)?;
     let host_digest = signed_record_digest(&host)?;
     let report = conformance_report(
         &authority,
@@ -890,7 +1037,17 @@ pub(crate) fn materialize_state(
     state: InstalledSelectorState,
 ) -> TestResult<AdmittedSelectorProvider> {
     let admitted = state.authenticate_bootstrap()?.admit_provider()?;
-    let installed = admitted.bootstrap().installed();
+    write_installation(root, admitted.bootstrap().installed())?;
+    Ok(admitted)
+}
+
+/// Write the installation of `state` below `root` although provider admission may refuse it.
+pub(crate) fn materialize_refused_state(root: &Path, state: InstalledSelectorState) -> TestResult {
+    let bootstrap = state.authenticate_bootstrap()?;
+    write_installation(root, bootstrap.installed())
+}
+
+fn write_installation(root: &Path, installed: &InstalledSelectorState) -> TestResult {
     for directory in ["authority", "providers", "images"] {
         let path = root.join(directory);
         fs::create_dir(&path)?;
@@ -948,7 +1105,7 @@ pub(crate) fn materialize_state(
     let manifest_path = root.join(MANIFEST_NAME);
     fs::write(&manifest_path, manifest_bytes)?;
     fs::set_permissions(manifest_path, fs::Permissions::from_mode(0o400))?;
-    Ok(admitted)
+    Ok(())
 }
 
 /// Where `materialize_state` wrote the installed provider executable below
@@ -1044,6 +1201,20 @@ pub(crate) fn execution_state(
         &corpus.trust_policy,
     )?;
     Ok((request, state))
+}
+
+/// The EVR1 of attempt `slot` of a concurrent run: the execution fixture's request under the
+/// request identity that differs from it in one byte per slot, so that every slot names its own
+/// request and attempt. Slot 0 is `request` itself.
+pub(crate) fn slot_evaluation(
+    request: &EvaluationRequest,
+    slot: u8,
+) -> TestResult<EvaluationRequest> {
+    let mut slotted = request.clone();
+    slotted.request_id[13] = slotted.request_id[13].wrapping_add(slot);
+    slotted.output_capability.capability_digest = slotted.expected_output_capability_digest()?;
+    slotted.request_digest = slotted.digest()?;
+    Ok(slotted)
 }
 
 #[cfg(test)]

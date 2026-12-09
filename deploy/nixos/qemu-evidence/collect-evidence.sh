@@ -326,15 +326,27 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
     | { grep -F 'pigloros-attempt-' || true; } >"$1/attempt-journal"
 }
 
+# The runtime unit's own journal lines from SINCE on, those of the one invocation INVOCATION when
+# it is given: every start of the runtime logs its reconciliation, so a restart must not read the
+# killed runtime's line.
+runtime_journal() { # SINCE [INVOCATION]
+  local matches=()
+  if [[ -n ${2:-} ]]; then
+    matches=("_SYSTEMD_INVOCATION_ID=$2")
+  fi
+  journalctl --boot --since="@$1" --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" \
+    "${matches[@]}" || true
+}
+
 # The restarted runtime reports READY before its reconciliation runs, so what it did to the dead
 # provider's attempt unit is observed, not assumed: wait, bounded, until its journal (from SINCE on)
 # records that reconciliation finished or ended otherwise. Everything it cleans is done by then.
 # A timeout is recorded and fails the case. Reconciliation may wait up to 70 s for a recent
 # activation, so the bound is 150 s.
-wait_for_recovery() { # SINCE
+wait_for_recovery() { # SINCE [INVOCATION]
   local attempts="${RECOVERY_WAIT_ATTEMPTS:-300}" log
   while ((attempts-- > 0)); do
-    log="$(journalctl --boot --since="@$1" --no-pager --output=cat --unit="${RUNTIME_UNIT}.service" || true)"
+    log="$(runtime_journal "$1" "${2:-}")"
     if grep -Eq '^pos-sandboxd: restart reconciliation (finished|failed|could not start)' <<<"${log}"; then
       return 0
     fi
@@ -556,8 +568,8 @@ record_leftovers() { # FILE DEVICES_BEFORE
 # Keep at most EVIDENCE_LIMIT bytes of FILE. The judge reads execute-report whole, so it must fit;
 # it only checks that execute-stderr is a plain file, and that one exceeds the limit by the
 # stager's status line, which is appended after the cut.
-cap_evidence() { # FILE
-  head -c "${EVIDENCE_LIMIT}" "$1" >"$1.cap"
+cap_evidence() { # FILE [LIMIT]
+  head -c "${2:-${EVIDENCE_LIMIT}}" "$1" >"$1.cap"
   mv -- "$1.cap" "$1"
 }
 
@@ -569,41 +581,125 @@ skip_provider_case() { # DIR
   printf 'leak\tmount\truntime-root-not-removed\n' >"$1/leftovers"
 }
 
-# The driver option of a case that acts on its attempt, nothing for any other case.
-case_option() { # ID
+# The driver option of a case that delivers an act, then the stager option that gives it a refused
+# installation when its provider admission is refused before any provider starts (a case that
+# runs no runtime). Nothing for any other case.
+case_options() { # ID
   case $1 in
     cancel-before-release) printf '%s\n' --cancel-before-release ;;
     cancel-while-running) printf '%s\n' --cancel-running ;;
+    revoked-while-running) printf '%s\n' --revoke-running ;;
+    broker-crash-recovery) printf '%s\n' --broker-kill ;;
+    revoked-before-admission) printf '%s\t%s\n' --revoked-admission "--revoked-reviewer-key=${FIXTURE_REVIEWER_KEY}" ;;
+    missing-host-feature) printf '%s\t%s\n' --missing-host-feature --host-feature-failed ;;
   esac
 }
 
-# Move the act rows a control driver appended to the report into the case's own act-report, so
-# that the report keeps only the rows of the exchange. No act row leaves no act-report.
+# Move the act rows a driver appended to the report into the case's own act-report, so that the
+# report keeps only the rows of the exchange. No act row leaves no act-report.
 split_act_report() { # DIR
-  awk -F '\t' '$1 == "act" || $1 == "broker"' "$1/execute-report" >"$1/act-report"
-  awk -F '\t' '$1 != "act" && $1 != "broker"' "$1/execute-report" >"$1/execute-report.rows"
+  awk -F '\t' '$1 == "act" || $1 == "broker" || $1 == "revoke"' "$1/execute-report" >"$1/act-report"
+  awk -F '\t' '$1 != "act" && $1 != "broker" && $1 != "revoke"' "$1/execute-report" >"$1/execute-report.rows"
   mv -- "$1/execute-report.rows" "$1/execute-report"
   [[ -s $1/act-report ]] || rm -- "$1/act-report"
 }
 
-# One single-execute or control case of the provider conformance suite: stage the
-# installation with the case's own ceilings as the attempt limits and its
-# arguments for the adapter, start the composed runtime as the staged binary,
-# run the selector's one `execute` exchange, then stop and unstage. Everything
-# is raw output under provider-cases/ID (execute-report, execute-stderr,
-# execute-status, timings, leftovers, and act-report for a control case); the judge owns
-# every verdict.
-provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT...
-  local ceilings=("${@:2:5}") arguments=("${@:7}")
+# Restart the runtime that a broker-kill case killed. Its act-report gets the row `broker restarted`
+# only when the restarted runtime's reconciliation finished, not when it merely ended.
+restart_broker() { # DIR BINARY
+  local status=0 since invocation="" log
+  pos-sandboxd-conformance recover-endpoints 2>>"$1/execute-stderr" || status=$?
+  since="$(date +%s.%6N)"
+  if [[ ${status} -eq 0 ]]; then
+    start_runtime "$2" 2>>"$1/execute-stderr" || status=$?
+  fi
+  if [[ ${status} -eq 0 ]]; then
+    invocation="$(systemctl show --property=InvocationID --value "${RUNTIME_UNIT}.service")"
+    [[ -n ${invocation} ]] || status=1
+  fi
+  if [[ ${status} -eq 0 ]]; then
+    wait_for_recovery "${since}" "${invocation}" || status=1
+  fi
+  log="$(runtime_journal "${since}" "${invocation}")"
+  if [[ ${status} -eq 0 ]] && grep -Eq '^pos-sandboxd: restart reconciliation finished' <<<"${log}"; then
+    printf 'broker\trestarted\n' >>"$1/act-report"
+  fi
+}
+
+# Split the rows of a concurrent run into the evidence of each attempt. A row of attempt N is led by
+# N: its `interval` row goes to attempt-N/interval and every other row to attempt-N/execute-report.
+# The judge's limit applies to each file, so the combined report is only bounded to ATTEMPTS limits
+# before awk reads it, and each split file is then capped on its own. A row that no attempt owns, or
+# a driver that failed, leaves the attempts without evidence, which the judge fails.
+split_attempts() { # DIR ATTEMPTS DRIVER_STATUS
+  local number file
+  cap_evidence "$1/execute-report" $((EVIDENCE_LIMIT * $2))
+  for number in $(seq "$2"); do
+    mkdir -p "$1/attempt-${number}"
+  done
+  if [[ $3 -eq 0 ]]; then
+    awk -F '\t' -v dir="$1" -v count="$2" '
+      $1 ~ /^[1-9][0-9]*$/ && $1 + 0 <= count {
+        row = $0
+        sub(/^[0-9]+\t/, "", row)
+        print row >>(dir "/attempt-" $1 "/" ($2 == "interval" ? "interval" : "execute-report"))
+        next
+      }
+      { stray = 1 }
+      END { exit stray }
+    ' "$1/execute-report" || rm -f -- "$1"/attempt-*/execute-report "$1"/attempt-*/interval
+    for file in "$1"/attempt-*/execute-report "$1"/attempt-*/interval; do
+      [[ ! -e ${file} ]] || cap_evidence "${file}"
+    done
+  fi
+  rm -- "$1/execute-report"
+}
+
+# The manager's own journal of the attempt units from SINCE on, which the judge sweeps to see the
+# attempts running at once: the client's intervals span each exchange, transport included.
+record_live_attempts() { # DIR SINCE
+  journalctl --sync || true
+  { journalctl --boot --since="@$2" --no-pager --output=short-monotonic _PID=1 \
+    | { grep -F 'pigloros-attempt-' || true; } >"$1/live"; } 2>>"$1/execute-stderr" || true
+  cap_evidence "$1/live"
+}
+
+# The judge reads no diagnostic file beside the attempts of a concurrent case: the guest's own
+# diagnostics of the whole case are kept with the first attempt.
+keep_diagnostics_with_first_attempt() { # DIR
+  local name
+  mkdir -p "$1/attempt-1"
+  for name in execute-stderr execute-status runtime-output; do
+    if [[ -e $1/${name} ]]; then
+      mv -- "$1/${name}" "$1/attempt-1/${name}"
+    fi
+  done
+}
+
+# One single-execute, control or admission case of the provider conformance suite: stage the
+# installation with the case's own ceilings as the attempt limits and its arguments for the
+# adapter, start the composed runtime as the staged binary, run the selector's one `execute`
+# exchange, then stop and unstage. A case whose admission is refused stages a refused installation
+# and starts no runtime. Everything is raw output under provider-cases/ID (execute-report,
+# execute-stderr, execute-status, timings, leftovers, and act-report for a control or admission
+# case); the judge owns every verdict.
+provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS ARGUMENT...
+  local ceilings=("${@:2:5}") attempts="$7" arguments=("${@:8}")
   local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
-  local status=0 execute=0 start before option
+  local status=0 execute=0 start since before option defect concurrent="" binary driver_runs=0
   # The id names a directory, and the judge refuses any other name.
   if [[ ! $1 =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
     printf 'provider_case: %q is not a case id\n' "$1" >&2
     return 1
   fi
   mkdir -p "${dir}"
-  option="$(case_option "$1")"
+  IFS=$'\t' read -r option defect < <(case_options "$1") || true
+  # A case of several attempts runs them all against one runtime: each attempt gets its own export
+  # directory, and the driver runs them at once.
+  if [[ ${attempts} -gt 1 ]]; then
+    concurrent="--concurrent=${attempts}"
+    option="${concurrent}"
+  fi
   # provision_runtime is a plain mkdir: a root the last case left would stop the collector. Clear
   # it again first (a mount may have gone since), and skip the case only if it is still there.
   if [[ -e ${RUNTIME_ROOT} ]]; then
@@ -626,7 +722,8 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   report="$(mktemp)"
   pos-sandboxd-conformance stage "${images}/positive.raw" "${images}/positive.der" \
     "$(cat "${images}/positive.description")" "${images}/adapter" "${spi1}" "${RUNTIME_KEY_FILE}" \
-    "${launcher}" "${exports}" "${ceilings[@]}" "${arguments[@]}" <"${fifo}" >"${report}" \
+    "${launcher}" "${exports}" "${ceilings[@]}" ${concurrent:+"${concurrent}"} ${defect:+"${defect}"} \
+    "${arguments[@]}" <"${fifo}" >"${report}" \
     2>"${dir}/execute-stderr" &
   pid=$!
   exec {control}>"${fifo}"
@@ -641,21 +738,39 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
     kill -KILL "${pid}" 2>/dev/null || true
   fi
   line="$(head -n 1 "${report}")"
-  if [[ ${line} == staged$'\t'* ]] && start_runtime "${line#*$'\t'}" 2>>"${dir}/execute-stderr"; then
-    main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
+  main_pid=1
+  if [[ ${line} == staged$'\t'* ]]; then
+    binary="${line#*$'\t'}"
+    if [[ -n ${defect} ]]; then
+      driver_runs=1
+    elif start_runtime "${binary}" 2>>"${dir}/execute-stderr"; then
+      driver_runs=1
+      main_pid="$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
+    fi
+  fi
+  if [[ ${driver_runs} -eq 1 ]]; then
     start="$(cut -d ' ' -f 1 /proc/uptime)"
+    since="$(date +%s.%6N)"
     # The exchange's own deadline bounds it; this only keeps a hung driver from hanging the guest.
     # The driver prints its report only after the whole exchange (execute.rs builds every line
     # first), so a driver the timeout kills leaves an empty report, which the judge fails; the
     # status explains it and is not judged.
     timeout 900 pos-sandboxd-conformance execute "${exports}" "${main_pid}" ${option:+"${option}"} \
       >"${dir}/execute-report" 2>>"${dir}/execute-stderr" || execute=$?
-    if [[ -n ${option} && ${execute} -eq 0 ]]; then
-      split_act_report "${dir}"
-    fi
     awk -v start="${start}" '{ printf "execute-seconds\t%.2f\n", $1 - start }' /proc/uptime >"${dir}/timings"
     printf '%s\n' "${execute}" >"${dir}/execute-status"
-    cap_evidence "${dir}/execute-report"
+    if [[ -n ${concurrent} ]]; then
+      split_attempts "${dir}" "${attempts}" "${execute}"
+      record_live_attempts "${dir}" "${since}"
+    else
+      cap_evidence "${dir}/execute-report"
+      if [[ -n ${option} && ${execute} -eq 0 ]]; then
+        split_act_report "${dir}"
+      fi
+      if [[ ${option} == --broker-kill && -e ${dir}/act-report ]]; then
+        restart_broker "${dir}" "${binary}"
+      fi
+    fi
   fi
   # A stop that fails leaves its trace in the unit's own state, which the leftovers read.
   systemctl stop "${RUNTIME_UNIT}.service" 2>>"${dir}/execute-stderr" || true
@@ -675,6 +790,9 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
   cap_evidence "${dir}/execute-stderr"
   printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
   rm -- "${fifo}"
+  if [[ -n ${concurrent} ]]; then
+    keep_diagnostics_with_first_attempt "${dir}"
+  fi
   record_leftovers "${dir}/leftovers" "${before}"
   rm -rf -- "${exports}" "${report}" "${before}"
   clear_runtime_root
@@ -867,8 +985,10 @@ spi1="${PIGLOR_EVIDENCE_SPI1:?}"
 # The provider executable: the static pos-sandboxd the stager installs.
 launcher="${PIGLOR_EVIDENCE_LAUNCHER:?}"
 # One row per single-execute provider conformance case, written from the committed vector:
-# ID, the five ceilings (memory, tasks, watchdog ms, output, work) and the adapter arguments.
+# ID, the five ceilings (memory, tasks, watchdog ms, output, work), the attempts and the adapter
+# arguments.
 provider_cases="${PIGLOR_EVIDENCE_PROVIDER_CASES:?}"
+FIXTURE_REVIEWER_KEY="${PIGLOR_EVIDENCE_FIXTURE_REVIEWER_KEY:?}"
 mkdir cases
 # The raw call runs first. Its first MountImage also loads what mountfsd's
 # probing needs, which under aarch64 TCG took longer than the provider's 60 s
@@ -936,9 +1056,9 @@ rm -rf -- /run/piglor-i13.* || true
 
 # The provider conformance cases, each on its own staged installation.
 mkdir provider-cases
-while IFS=$'\t' read -r -u 3 id memory tasks watchdog output work arguments; do
+while IFS=$'\t' read -r -u 3 id memory tasks watchdog output work attempts arguments; do
   read -r -a case_arguments <<<"${arguments}"
-  provider_case "${id}" "${memory}" "${tasks}" "${watchdog}" "${output}" "${work}" "${case_arguments[@]}"
+  provider_case "${id}" "${memory}" "${tasks}" "${watchdog}" "${output}" "${work}" "${attempts}" "${case_arguments[@]}"
 done 3<"${provider_cases}"
 
 # ADR-069 R14: the init namespace and its fallback tunnel devices, then the

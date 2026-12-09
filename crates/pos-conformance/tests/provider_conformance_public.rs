@@ -40,7 +40,7 @@ fn faithful_attempt(case: ProviderConformanceCase, index: usize) -> ObservedAtte
         Case::WatchdogExpiry => terminal(Outcome::UnavailableAfterAdmission, Some(6)),
         Case::AdapterCrash => terminal(Outcome::UnavailableAfterAdmission, Some(8)),
         Case::MalformedOutput => terminal(Outcome::UnavailableAfterAdmission, Some(10)),
-        Case::BrokerCrashRecovery => terminal(Outcome::UnavailableAfterAdmission, Some(2)),
+        Case::BrokerCrashRecovery => terminal(Outcome::UnavailableAfterAdmission, None),
         Case::CancelBeforeRelease | Case::CancelWhileRunning | Case::RevokedWhileRunning => {
             terminal(Outcome::Cancelled, Some(1))
         }
@@ -181,7 +181,7 @@ fn the_expected_outcomes_follow_the_adr_069_precedence_table() {
     );
     assert_eq!(
         terminal(Case::BrokerCrashRecovery),
-        Some((unavailable, &[2, 3, 4, 5, 6, 7, 8, 9, 10][..]))
+        Some((unavailable, &[][..]))
     );
     for case in [
         Case::CancelBeforeRelease,

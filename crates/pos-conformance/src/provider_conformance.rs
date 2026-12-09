@@ -54,8 +54,6 @@ const MISSING_FEATURE_REFUSALS: [SandboxProviderErrorCodeV1; 2] = [
     SandboxProviderErrorCodeV1::SandboxUnavailable,
     SandboxProviderErrorCodeV1::ProviderCapabilityMissing,
 ];
-/// Every terminal code an `UnavailableAfterAdmission` result may end with.
-const UNAVAILABLE_CODES: [u8; 9] = [2, 3, 4, 5, 6, 7, 8, 9, 10];
 
 /// One conformance case. Its [`id`](Self::id) is the stable report name.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -226,10 +224,10 @@ impl ProviderConformanceCase {
             Self::CancelBeforeRelease | Self::CancelWhileRunning | Self::RevokedWhileRunning => {
                 cancelled()
             }
-            // The restarted broker proves cleanup of the interrupted attempt
-            // and reports it unavailable; which terminal code the kernel
-            // evidence selects after the crash is not fixed.
-            Self::BrokerCrashRecovery => unavailable(&UNAVAILABLE_CODES),
+            // The killed broker leaves no terminal record: the selector learns
+            // only that the authorized exchange became unavailable, so no
+            // terminal event code is observed or expected.
+            Self::BrokerCrashRecovery => unavailable(&[]),
             Self::RevokedBeforeAdmission => ExpectedPublicOutcome::Refused(&REVOKED_REFUSALS),
             Self::MissingHostFeature => ExpectedPublicOutcome::Refused(&MISSING_FEATURE_REFUSALS),
         }
