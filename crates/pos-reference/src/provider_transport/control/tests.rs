@@ -79,6 +79,23 @@ fn scy1(fixture: &TransportAdmissionFixture) -> TestResult<Vec<u8>> {
     )
 }
 
+fn sca1(
+    fixture: &TransportAdmissionFixture,
+    (attempt_id, agr1): ([u8; 16], [u8; 32]),
+) -> TestResult<Vec<u8>> {
+    fixture.sign_runtime_record(
+        "SCA1",
+        Value::Array(vec![
+            Value::Text("SCA1".to_owned()),
+            uint(1),
+            Value::Bytes(REQUEST_ID.to_vec()),
+            Value::Bytes(attempt_id.to_vec()),
+            Value::Bytes(agr1.to_vec()),
+            key(fixture),
+        ]),
+    )
+}
+
 /// An SPE1 for `operation` bound to the request, with `code`.
 fn spe1(
     fixture: &TransportAdmissionFixture,
@@ -129,6 +146,16 @@ struct Provider {
 
 /// A provider that reads one request frame, then answers `answer` (if any).
 fn provider(answer: Option<Vec<u8>>) -> TestResult<Provider> {
+    provider_frames(answer.into_iter().collect(), None)
+}
+
+/// A provider that reads one request frame, then writes each of `answers` as
+/// one frame. With a `gate`, it writes the first frame, waits for the gate to
+/// open (or its sender to drop), and writes the rest.
+fn provider_frames(
+    answers: Vec<Vec<u8>>,
+    gate: Option<std::sync::mpsc::Receiver<()>>,
+) -> TestResult<Provider> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("execute.sock");
     let listener = UnixListener::bind(&path)?;
@@ -142,10 +169,16 @@ fn provider(answer: Option<Vec<u8>>) -> TestResult<Provider> {
         stream.read_exact(&mut request)?;
         let mut trailing = Vec::new();
         stream.read_to_end(&mut trailing)?;
-        if let Some(answer) = answer {
+        for (index, answer) in answers.iter().enumerate() {
+            if index == 1 {
+                if let Some(gate) = &gate {
+                    gate.recv_timeout(Duration::from_secs(10))
+                        .map_err(std::io::Error::other)?;
+                }
+            }
             let length = u32::try_from(answer.len()).map_err(std::io::Error::other)?;
             stream.write_all(&length.to_be_bytes())?;
-            stream.write_all(&answer)?;
+            stream.write_all(answer)?;
         }
         stream.shutdown(std::net::Shutdown::Write)?;
         Ok(request)
@@ -226,6 +259,25 @@ fn cancel_sends_the_exact_scq1_and_authenticates_the_scy1() -> TestResult {
 }
 
 #[test]
+fn a_plain_cancel_accepts_an_acknowledgement_before_the_scy1() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let (request, bytes) = fixture
+        .provider
+        .cancel_request(REQUEST_ID, nonce(), ATTEMPT, AGR1)?;
+    let server = provider_frames(
+        vec![sca1(&fixture, (ATTEMPT, AGR1))?, scy1(&fixture)?],
+        None,
+    )?;
+    let verified =
+        server
+            .transport
+            .cancel(&fixture.provider, &request, &bytes, Some(SPY1), TIMEOUT)?;
+    assert_eq!(verified.check(), TerminalEvidenceCheck::Compared);
+    join(server)?;
+    Ok(())
+}
+
+#[test]
 fn a_cancel_reports_its_request_sent_once_and_only_when_it_was_written() -> TestResult {
     let fixture = authenticated_transport_fixture()?;
     let (request, bytes) = fixture
@@ -233,22 +285,22 @@ fn a_cancel_reports_its_request_sent_once_and_only_when_it_was_written() -> Test
         .cancel_request(REQUEST_ID, nonce(), ATTEMPT, AGR1)?;
     let server = provider(Some(scy1(&fixture)?))?;
     let sent = std::cell::Cell::new(0_u32);
-    server.transport.cancel_observing_send(
+    server.transport.cancel_observing(
         &fixture.provider,
         &request,
         (&bytes, Some(SPY1)),
         TIMEOUT,
-        || sent.set(sent.get() + 1),
+        (|| sent.set(sent.get() + 1), || {}),
     )?;
     assert_eq!(sent.get(), 1);
     join(server)?;
     let foreign = provider(None)?;
-    let refused = foreign.transport.expecting(1, 1).cancel_observing_send(
+    let refused = foreign.transport.expecting(1, 1).cancel_observing(
         &fixture.provider,
         &request,
         (&bytes, None),
         TIMEOUT,
-        || sent.set(sent.get() + 1),
+        (|| sent.set(sent.get() + 1), || {}),
     );
     assert!(refused.is_err());
     assert_eq!(sent.get(), 1);
@@ -394,6 +446,164 @@ fn a_cancel_refusal_is_bound_to_operation_two() -> TestResult {
             ProviderControlRefusal::Busy12
         ))
     );
+    join(server)?;
+    Ok(())
+}
+
+fn observed_cancel(
+    fixture: &TransportAdmissionFixture,
+    server: &Provider,
+    recorded: impl FnOnce(),
+) -> Result<crate::sandbox_provider_protocol::AuthenticatedCancellation, ProviderControlError> {
+    let (request, bytes) = fixture
+        .provider
+        .cancel_request(REQUEST_ID, nonce(), ATTEMPT, AGR1)
+        .map_err(|error| ProviderControlError::Evidence(SandboxAdmissionError::Protocol(error)))?;
+    server.transport.cancel_observing(
+        &fixture.provider,
+        &request,
+        (&bytes, None),
+        TIMEOUT,
+        (|| {}, recorded),
+    )
+}
+
+fn inconsistent() -> ProviderControlError {
+    ProviderControlError::Evidence(SandboxAdmissionError::Protocol(
+        crate::sandbox_provider_protocol::SandboxProviderProtocolError::InconsistentFields,
+    ))
+}
+
+#[test]
+fn a_cancel_reports_the_recorded_cancellation_before_it_reads_the_scy1() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let (opens, gate) = std::sync::mpsc::channel();
+    let server = provider_frames(
+        vec![sca1(&fixture, (ATTEMPT, AGR1))?, scy1(&fixture)?],
+        Some(gate),
+    )?;
+    let calls = std::cell::Cell::new(0_u32);
+    // The provider holds the SCY1 until the hook ran, so a hook that ran
+    // after the SCY1 was read would never run.
+    let verified = observed_cancel(&fixture, &server, || {
+        calls.set(calls.get() + 1);
+        opens.send(()).ok();
+    })?;
+    assert_eq!(calls.get(), 1);
+    assert_eq!(verified.response().request_id, REQUEST_ID);
+    join(server)?;
+    Ok(())
+}
+
+#[test]
+fn a_cancel_answered_without_an_acknowledgement_does_not_report_one() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let server = provider(Some(scy1(&fixture)?))?;
+    let calls = std::cell::Cell::new(0_u32);
+    observed_cancel(&fixture, &server, || calls.set(calls.get() + 1))?;
+    assert_eq!(calls.get(), 0);
+    join(server)?;
+    Ok(())
+}
+
+#[test]
+fn an_acknowledgement_is_followed_by_a_refusal_when_the_provider_refuses_after_it() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let (request, _) = fixture
+        .provider
+        .cancel_request(REQUEST_ID, nonce(), ATTEMPT, AGR1)?;
+    let refusal = spe1(&fixture, 2, REQUEST_ID, request.request_digest, 14)?;
+    let server = provider_frames(vec![sca1(&fixture, (ATTEMPT, AGR1))?, refusal], None)?;
+    let calls = std::cell::Cell::new(0_u32);
+    let result = observed_cancel(&fixture, &server, || calls.set(calls.get() + 1));
+    assert_eq!(
+        result.err(),
+        Some(ProviderControlError::Refused(
+            ProviderControlRefusal::CleanupFailed14
+        ))
+    );
+    assert_eq!(calls.get(), 1);
+    join(server)?;
+    Ok(())
+}
+
+#[test]
+fn a_second_acknowledgement_is_refused() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let ack = sca1(&fixture, (ATTEMPT, AGR1))?;
+    let server = provider_frames(vec![ack.clone(), ack, scy1(&fixture)?], None)?;
+    let calls = std::cell::Cell::new(0_u32);
+    let result = observed_cancel(&fixture, &server, || calls.set(calls.get() + 1));
+    assert_eq!(result.err(), Some(inconsistent()));
+    assert_eq!(calls.get(), 1);
+    // The provider's write may fail once the client closed.
+    server.thread.join().map_err(|_| "provider panicked")?.ok();
+    Ok(())
+}
+
+#[test]
+fn an_acknowledgement_of_another_attempt_or_grant_is_refused_without_a_report() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    for foreign in [([99; 16], AGR1), (ATTEMPT, [99; 32])] {
+        let server = provider_frames(vec![sca1(&fixture, foreign)?, scy1(&fixture)?], None)?;
+        let calls = std::cell::Cell::new(0_u32);
+        let result = observed_cancel(&fixture, &server, || calls.set(calls.get() + 1));
+        assert_eq!(result.err(), Some(inconsistent()));
+        assert_eq!(calls.get(), 0);
+        server.thread.join().map_err(|_| "provider panicked")?.ok();
+    }
+    Ok(())
+}
+
+#[test]
+fn an_acknowledgement_after_the_answer_is_refused() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let server = provider_frames(
+        vec![scy1(&fixture)?, sca1(&fixture, (ATTEMPT, AGR1))?],
+        None,
+    )?;
+    let calls = std::cell::Cell::new(0_u32);
+    let result = observed_cancel(&fixture, &server, || calls.set(calls.get() + 1));
+    assert_eq!(
+        result.err(),
+        Some(ProviderControlError::Boundary(
+            SelectorBoundaryError::SelectorUnavailable
+        ))
+    );
+    assert_eq!(calls.get(), 0);
+    server.thread.join().map_err(|_| "provider panicked")?.ok();
+    Ok(())
+}
+
+#[test]
+fn a_reconcile_does_not_accept_an_acknowledgement_as_its_answer() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let (request, bytes) =
+        fixture
+            .provider
+            .reconcile_request(REQUEST_ID, nonce(), ATTEMPT, AGR1)?;
+    let server = provider(Some(sca1(&fixture, (ATTEMPT, AGR1))?))?;
+    let result = server
+        .transport
+        .reconcile(&fixture.provider, &request, &bytes, None, TIMEOUT);
+    assert!(matches!(result, Err(ProviderControlError::Evidence(_))));
+    join(server)?;
+    Ok(())
+}
+
+#[test]
+fn an_acknowledgement_only_answer_is_a_missing_answer() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let server = provider(Some(sca1(&fixture, (ATTEMPT, AGR1))?))?;
+    let calls = std::cell::Cell::new(0_u32);
+    let result = observed_cancel(&fixture, &server, || calls.set(calls.get() + 1));
+    assert_eq!(
+        result.err(),
+        Some(ProviderControlError::Boundary(
+            SelectorBoundaryError::SelectorUnavailable
+        ))
+    );
+    assert_eq!(calls.get(), 1);
     join(server)?;
     Ok(())
 }

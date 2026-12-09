@@ -351,12 +351,12 @@ impl GuestExchange for GuestProviderClient {
         sent: impl FnOnce(),
     ) -> Result<AuthenticatedCancellation, GuestControlError> {
         self.0
-            .cancel_observing_send(
+            .cancel_observing(
                 admitted,
                 request,
                 (bytes, accepted_spy1_digest),
                 timeout,
-                sent,
+                (sent, || {}),
             )
             .map_err(GuestControlError::from)
     }
