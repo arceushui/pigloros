@@ -1,15 +1,11 @@
 use std::fs;
-use std::path::PathBuf;
 
-use pos_core::{EventStore, Seq, SeqRange};
-use pos_owner_adapter::enrollment::OwnerEnrollmentAdapter;
-use pos_owner_bridge::fake::clock::{FakeClock, FakeRandom};
-use pos_owner_ctap::{CtapAuthenticator, Drbg, MemoryHid, SoftAuthenticator};
+use pos_core::{EventStore, Seq, SeqRange, Timeline};
 use pos_store::sqlite::SqliteStore;
 
 use super::*;
 use crate::command::Command;
-use crate::test_support::{Failure, Installed, NoPin, SoftEnv, SoftPort, TestResult};
+use crate::test_support::{software_device, Failure, Installed, SoftEnv, TestResult};
 
 const GRANT: &str = concat!(
     "[[consent.grants]]\n",
@@ -22,114 +18,8 @@ const GRANT: &str = concat!(
     "expiry_secs = 0\n",
 );
 
-/// An environment whose software authenticator keeps its credentials from one
-/// ceremony to the next.
-struct Persistent {
-    env: SoftEnv,
-    hid: MemoryHid,
-}
-
-impl Persistent {
-    fn new(fixture: &Installed) -> Self {
-        let env = fixture.env();
-        let hid = device(&env.clock);
-        Self { env, hid }
-    }
-}
-
-fn device(clock: &FakeClock) -> MemoryHid {
-    MemoryHid::new(
-        SoftAuthenticator::new("owner-soft", b"2468", true),
-        clock.clone(),
-    )
-}
-
-impl Env for Persistent {
-    type Port = SoftPort;
-    type Clock = FakeClock;
-    type Random = FakeRandom;
-
-    fn harden(&mut self) -> Result<(), CliError> {
-        self.env.harden()
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        self.env.stdin_is_terminal()
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        self.env.stdout_is_terminal()
-    }
-
-    fn read_stdin(&mut self, limit: usize) -> Result<zeroize::Zeroizing<Vec<u8>>, CliError> {
-        self.env.read_stdin(limit)
-    }
-
-    fn write_stdout(&mut self, bytes: &[u8]) -> Result<(), CliError> {
-        self.env.write_stdout(bytes)
-    }
-
-    fn write_stderr(&mut self, bytes: &[u8]) {
-        self.env.write_stderr(bytes);
-    }
-
-    fn state_directory(&self) -> Result<PathBuf, CliError> {
-        self.env.state_directory()
-    }
-
-    fn authenticator(&mut self) -> Result<SoftPort, CliError> {
-        if self.env.failure == Some(Failure::Authenticator) {
-            Err(CliError::AuthenticatorUnavailable)
-        } else {
-            Ok(CtapAuthenticator::new(
-                self.hid.clone(),
-                NoPin,
-                Drbg::new("owner-client"),
-            ))
-        }
-    }
-
-    fn clock(&self) -> FakeClock {
-        self.env.clock()
-    }
-
-    fn random(&mut self) -> FakeRandom {
-        self.env.random()
-    }
-}
-
 fn request(fixture: &Installed) -> Request {
     fixture.request(Command::GrantConsent, None)
-}
-
-/// An installed store whose subject is enrolled and has a signing identity.
-fn enrolled() -> TestResult<(Installed, Persistent)> {
-    let fixture = Installed::new()?;
-    let mut env = Persistent::new(&fixture);
-    Session::with(&mut env, &request(&fixture), |env, session| {
-        let request = request(&fixture);
-        let mut ceremony = bridge(env)?;
-        let seams = session.root().seams();
-        let mut adapter = OwnerEnrollmentAdapter::open(
-            seams.lock,
-            request.subject_id(),
-            None,
-            QualifiedOwnerStores::new(seams.store),
-            env.random(),
-        )
-        .map_err(|_| CliError::RegistryRefused)?;
-        let context = adapter.context().clone();
-        ceremony
-            .enroll(&context, &mut adapter)
-            .map_err(|_| CliError::CeremonyFailed)?;
-        drop(adapter);
-        session
-            .root()
-            .load_or_create_signing_identity(OWNER_SIGNING_EPOCH)
-            .map(|_| ())
-            .map_err(CliError::from)
-    })?;
-    Ok((fixture, env))
 }
 
 fn header(subject: &str, grantee: &str) -> String {
@@ -148,17 +38,19 @@ fn document(fixture: &Installed, grants: usize) -> String {
     )
 }
 
-fn run_document(env: &mut Persistent, fixture: &Installed, text: &str) -> Result<(), CliError> {
-    env.env.stdin = text.as_bytes().to_vec();
+fn run_document(env: &mut SoftEnv, fixture: &Installed, text: &str) -> Result<(), CliError> {
+    env.stdin = text.as_bytes().to_vec();
     run(env, &request(fixture))
 }
 
 /// How many Events the subject's root Timeline holds.
-fn stored(fixture: &Installed, env: &mut Persistent) -> TestResult<usize> {
-    let timeline = Session::with(env, &request(fixture), |_, session| {
-        resolve(session, fixture.subject).map(|context| context.timeline)
-    })?;
+fn stored(fixture: &Installed) -> TestResult<usize> {
     let store = SqliteStore::open(fixture.store_path().to_str().ok_or("path")?)?;
+    let timeline = store
+        .list_timelines()?
+        .first()
+        .map(Timeline::id)
+        .ok_or("timeline")?;
     let range = SeqRange {
         from: Seq::ZERO,
         to: None,
@@ -176,43 +68,46 @@ fn assert_closed(fixture: &Installed) {
     );
 }
 
-fn assert_refused(env: &mut Persistent, fixture: &Installed, text: &str, expected: CliError) {
+fn assert_refused(env: &mut SoftEnv, fixture: &Installed, text: &str, expected: CliError) {
     assert_eq!(run_document(env, fixture, text), Err(expected));
-    assert!(env.env.stdout.is_empty());
+    assert!(env.stdout.is_empty());
     assert_closed(fixture);
 }
 
 #[test]
 fn every_grant_is_appended_in_order() -> TestResult {
-    let (fixture, mut env) = enrolled()?;
+    let fixture = Installed::enrolled()?;
+    let mut env = fixture.env();
     assert_eq!(
         run_document(&mut env, &fixture, &document(&fixture, 3)),
         Ok(())
     );
-    assert!(env.env.stdout.is_empty());
-    assert!(env.env.stderr.is_empty());
-    assert_eq!(stored(&fixture, &mut env)?, 3);
+    assert!(env.stdout.is_empty());
+    assert!(env.stderr.is_empty());
+    assert_eq!(stored(&fixture)?, 3);
     Ok(())
 }
 
 #[test]
 fn running_the_same_document_again_appends_nothing() -> TestResult {
-    let (fixture, mut env) = enrolled()?;
+    let fixture = Installed::enrolled()?;
+    let mut env = fixture.env();
     let text = document(&fixture, 2);
     assert_eq!(run_document(&mut env, &fixture, &text), Ok(()));
     assert_eq!(run_document(&mut env, &fixture, &text), Ok(()));
-    assert_eq!(stored(&fixture, &mut env)?, 2);
+    assert_eq!(stored(&fixture)?, 2);
     Ok(())
 }
 
 #[test]
 fn a_changed_document_is_a_new_request() -> TestResult {
-    let (fixture, mut env) = enrolled()?;
+    let fixture = Installed::enrolled()?;
+    let mut env = fixture.env();
     let text = document(&fixture, 1);
     assert_eq!(run_document(&mut env, &fixture, &text), Ok(()));
     let changed = text.replace("operation", "action");
     assert_eq!(run_document(&mut env, &fixture, &changed), Ok(()));
-    assert_eq!(stored(&fixture, &mut env)?, 2);
+    assert_eq!(stored(&fixture)?, 2);
     Ok(())
 }
 
@@ -322,7 +217,7 @@ fn a_subject_without_a_root_timeline_is_unavailable() -> TestResult {
 #[test]
 fn a_subject_without_a_key_is_refused() -> TestResult {
     let fixture = Installed::new()?;
-    let mut env = Persistent::new(&fixture);
+    let mut env = fixture.env();
     let text = document(&fixture, 1);
     assert_refused(&mut env, &fixture, &text, CliError::RegistryRefused);
     Ok(())
@@ -330,8 +225,9 @@ fn a_subject_without_a_key_is_refused() -> TestResult {
 
 #[test]
 fn an_unavailable_authenticator_is_refused() -> TestResult {
-    let (fixture, mut env) = enrolled()?;
-    env.env.failure = Some(Failure::Authenticator);
+    let fixture = Installed::enrolled()?;
+    let mut env = fixture.env();
+    env.failure = Some(Failure::Authenticator);
     let text = document(&fixture, 1);
     assert_refused(
         &mut env,
@@ -339,28 +235,26 @@ fn an_unavailable_authenticator_is_refused() -> TestResult {
         &text,
         CliError::AuthenticatorUnavailable,
     );
-    assert_eq!(stored(&fixture, &mut env)?, 0);
+    assert_eq!(stored(&fixture)?, 0);
     Ok(())
 }
 
 #[test]
 fn an_authenticator_without_the_credential_fails_the_ceremony() -> TestResult {
-    let (fixture, mut env) = enrolled()?;
-    env.hid = MemoryHid::new(
-        SoftAuthenticator::new("another", b"2468", true),
-        env.env.clock.clone(),
-    );
+    let fixture = Installed::enrolled()?;
+    let mut env = fixture.env();
+    env.device = software_device(&fixture.clock);
     let text = document(&fixture, 1);
     assert_refused(&mut env, &fixture, &text, CliError::CeremonyFailed);
-    assert_eq!(stored(&fixture, &mut env)?, 0);
+    assert_eq!(stored(&fixture)?, 0);
     Ok(())
 }
 
 #[test]
 fn a_missing_binding_refuses_the_unlock() -> TestResult {
-    let (fixture, mut env) = enrolled()?;
-    let leaf = env.env.state.clone().ok_or("state")?.join("pigloros");
-    for entry in fs::read_dir(leaf)? {
+    let fixture = Installed::enrolled()?;
+    let mut env = fixture.env();
+    for entry in fs::read_dir(fixture.state_leaf().join("subject-keys.v1"))? {
         let path = entry?.path();
         if path
             .file_name()
@@ -372,23 +266,20 @@ fn a_missing_binding_refuses_the_unlock() -> TestResult {
     }
     let text = document(&fixture, 1);
     assert_refused(&mut env, &fixture, &text, CliError::RegistryRefused);
-    assert_eq!(stored(&fixture, &mut env)?, 0);
+    assert_eq!(stored(&fixture)?, 0);
     Ok(())
 }
 
 #[test]
 fn a_refused_write_is_reported_and_writes_nothing() -> TestResult {
-    let (fixture, mut env) = enrolled()?;
-    let ledger = env
-        .env
-        .state
-        .clone()
-        .ok_or("state")?
-        .join("pigloros")
-        .join("subject-nonce-ledger.v1");
-    fs::write(ledger, b"garbage")?;
+    let fixture = Installed::enrolled()?;
+    let mut env = fixture.env();
+    fs::write(
+        fixture.state_leaf().join("subject-nonce-ledger.v1"),
+        b"garbage",
+    )?;
     let text = document(&fixture, 2);
     assert_refused(&mut env, &fixture, &text, CliError::WriteRefused);
-    assert_eq!(stored(&fixture, &mut env)?, 0);
+    assert_eq!(stored(&fixture)?, 0);
     Ok(())
 }

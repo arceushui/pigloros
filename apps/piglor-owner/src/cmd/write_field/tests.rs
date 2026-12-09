@@ -1,85 +1,16 @@
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 
 use pos_core::{EntityId, EventId};
-use pos_owner_adapter::enrollment::OwnerEnrollmentAdapter;
-use pos_owner_bridge::fake::clock::{FakeClock, FakeRandom};
-use pos_owner_ctap::{CtapAuthenticator, Drbg, MemoryHid, SoftAuthenticator};
+use pos_store::sqlite::owner_store_adapters::{
+    latest_subject_field_event_id, subject_root_timeline,
+};
 
 use super::*;
 use crate::command::Command;
-use crate::test_support::{Failure, Installed, NoPin, SoftEnv, SoftPort, TestResult};
+use crate::test_support::{software_device, Failure, Installed, SoftEnv, TestResult};
 
 const TAG: &str = PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
-
-/// An environment whose authenticator is one shared device, so a credential
-/// enrolled by one command is known to the next.
-struct DeviceEnv {
-    inner: SoftEnv,
-    device: MemoryHid,
-}
-
-impl Env for DeviceEnv {
-    type Port = SoftPort;
-    type Clock = FakeClock;
-    type Random = FakeRandom;
-
-    fn harden(&mut self) -> Result<(), CliError> {
-        self.inner.harden()
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        self.inner.stdin_is_terminal()
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        self.inner.stdout_is_terminal()
-    }
-
-    fn read_stdin(&mut self, limit: usize) -> Result<zeroize::Zeroizing<Vec<u8>>, CliError> {
-        self.inner.read_stdin(limit)
-    }
-
-    fn write_stdout(&mut self, bytes: &[u8]) -> Result<(), CliError> {
-        self.inner.write_stdout(bytes)
-    }
-
-    fn write_stderr(&mut self, bytes: &[u8]) {
-        self.inner.write_stderr(bytes);
-    }
-
-    fn state_directory(&self) -> Result<PathBuf, CliError> {
-        self.inner.state_directory()
-    }
-
-    fn authenticator(&mut self) -> Result<SoftPort, CliError> {
-        if self.inner.failure == Some(Failure::Authenticator) {
-            Err(CliError::AuthenticatorUnavailable)
-        } else {
-            Ok(CtapAuthenticator::new(
-                self.device.clone(),
-                NoPin,
-                Drbg::new("owner-client"),
-            ))
-        }
-    }
-
-    fn clock(&self) -> FakeClock {
-        self.inner.clock()
-    }
-
-    fn random(&mut self) -> FakeRandom {
-        self.inner.random()
-    }
-}
-
-fn device(clock: &FakeClock) -> MemoryHid {
-    MemoryHid::new(
-        SoftAuthenticator::new("owner-soft", b"2468", true),
-        clock.clone(),
-    )
-}
 
 /// The accepted weight set `{name: [0.5, 1.0]}` for a short name.
 fn weights(name: &str) -> Vec<u8> {
@@ -89,117 +20,60 @@ fn weights(name: &str) -> Vec<u8> {
     bytes
 }
 
-struct World {
-    fixture: Installed,
-    device: MemoryHid,
-    clock: FakeClock,
+fn with_stdin(fixture: &Installed, stdin: &[u8]) -> SoftEnv {
+    SoftEnv {
+        stdin: stdin.to_vec(),
+        ..fixture.env()
+    }
 }
 
-impl World {
-    fn unenrolled() -> TestResult<Self> {
-        let clock = FakeClock::start();
-        Ok(Self {
-            fixture: Installed::new()?,
-            device: device(&clock),
-            clock,
-        })
-    }
+fn request(fixture: &Installed) -> Request {
+    fixture.request(Command::WriteField, Some(TAG))
+}
 
-    fn enrolled() -> TestResult<Self> {
-        let world = Self::unenrolled()?;
-        world.enroll()?;
-        Ok(world)
-    }
+fn write(fixture: &Installed, plaintext: &[u8]) -> Result<(), CliError> {
+    run(&mut with_stdin(fixture, plaintext), &request(fixture))
+}
 
-    fn env(&self, stdin: &[u8]) -> DeviceEnv {
-        DeviceEnv {
-            inner: SoftEnv {
-                stdin: stdin.to_vec(),
-                clock: self.clock.clone(),
-                ..self.fixture.env()
-            },
-            device: self.device.clone(),
-        }
-    }
-
-    fn request(&self) -> Request {
-        self.fixture.request(Command::WriteField, Some(TAG))
-    }
-
-    fn write(&self, plaintext: &[u8]) -> Result<(), CliError> {
-        run(&mut self.env(plaintext), &self.request())
-    }
-
-    fn leaf(&self) -> PathBuf {
-        self.fixture
-            .env()
-            .state
-            .unwrap_or_default()
-            .join("pigloros")
-    }
-
-    fn enroll(&self) -> TestResult {
-        let mut env = self.env(&[]);
-        let request = self.fixture.request(Command::Enroll, None);
-        Session::with(&mut env, &request, |env, session| {
-            let seams = session.root().seams();
-            let mut adapter = OwnerEnrollmentAdapter::open(
-                seams.lock,
-                request.subject_id(),
-                None,
-                QualifiedOwnerStores::new(seams.store),
-                env.random(),
-            )
-            .map_err(|_| CliError::CeremonyFailed)?;
-            let context = adapter.context().clone();
-            let mut owner_bridge = bridge(env)?;
-            owner_bridge
-                .enroll(&context, &mut adapter)
-                .map_err(|_| CliError::CeremonyFailed)
-        })?;
-        Ok(())
-    }
-
-    fn latest(&self) -> TestResult<Option<EventId>> {
-        let mut env = self.env(&[]);
-        let request = self.request();
-        let subject = request.subject;
-        Ok(Session::with(&mut env, &request, |_, session| {
-            session
-                .root()
-                .seams()
-                .store
-                .guarded(|binding| {
-                    subject_root_timeline(binding, subject).and_then(|timeline| {
-                        latest_subject_field_event_id(binding, timeline, subject, TAG)
-                    })
+fn latest(fixture: &Installed) -> TestResult<Option<EventId>> {
+    let subject = fixture.subject;
+    let asked = request(fixture);
+    let found = Session::with(&mut fixture.env(), &asked, |_, session| {
+        session
+            .root()
+            .seams()
+            .store
+            .guarded(|binding| {
+                subject_root_timeline(binding, subject).and_then(|timeline| {
+                    latest_subject_field_event_id(binding, timeline, subject, TAG)
                 })
-                .ok()
-                .and_then(Result::ok)
-                .ok_or(CliError::ReadRefused)
-        })?)
-    }
+            })
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(CliError::ReadRefused)
+    });
+    Ok(found?)
 }
 
 #[test]
 fn a_first_value_is_written_with_nothing_on_standard_output() -> TestResult {
-    let world = World::enrolled()?;
-    assert_eq!(world.latest()?, None);
-    let mut env = world.env(&weights("alpha"));
-    assert_eq!(run(&mut env, &world.request()), Ok(()));
-    assert!(env.inner.stdout.is_empty());
-    assert_eq!(env.inner.last_stdin_limit, MAX_SUBJECT_DATA_BYTES + 1);
-    assert!(world.latest()?.is_some());
+    let fixture = Installed::enrolled()?;
+    assert_eq!(latest(&fixture)?, None);
+    let mut env = with_stdin(&fixture, &weights("alpha"));
+    assert_eq!(run(&mut env, &request(&fixture)), Ok(()));
+    assert!(env.stdout.is_empty());
+    assert_eq!(env.last_stdin_limit, MAX_SUBJECT_DATA_BYTES + 1);
+    assert!(latest(&fixture)?.is_some());
     Ok(())
 }
 
 #[test]
 fn a_second_value_replaces_the_first_through_its_predecessor() -> TestResult {
-    let world = World::enrolled()?;
-    assert_eq!(world.write(&weights("alpha")), Ok(()));
-    let first = world.latest()?;
-    assert_eq!(world.write(&weights("beta")), Ok(()));
-    let second = world.latest()?;
+    let fixture = Installed::enrolled()?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let first = latest(&fixture)?;
+    assert_eq!(write(&fixture, &weights("beta")), Ok(()));
+    let second = latest(&fixture)?;
     assert!(first.is_some() && second.is_some());
     assert_ne!(first, second);
     Ok(())
@@ -207,13 +81,13 @@ fn a_second_value_replaces_the_first_through_its_predecessor() -> TestResult {
 
 #[test]
 fn a_retry_of_the_same_plaintext_commits_nothing_more() -> TestResult {
-    let world = World::enrolled()?;
-    assert_eq!(world.write(&weights("alpha")), Ok(()));
-    let first = world.latest()?;
-    assert_eq!(world.write(&weights("alpha")), Ok(()));
-    assert_eq!(world.latest()?, first);
-    assert_eq!(world.write(&weights("beta")), Ok(()));
-    assert_ne!(world.latest()?, first);
+    let fixture = Installed::enrolled()?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let first = latest(&fixture)?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    assert_eq!(latest(&fixture)?, first);
+    assert_eq!(write(&fixture, &weights("beta")), Ok(()));
+    assert_ne!(latest(&fixture)?, first);
     Ok(())
 }
 
@@ -236,65 +110,65 @@ fn the_retry_identity_binds_the_subject_the_tag_and_the_plaintext() {
 
 #[test]
 fn input_that_is_not_a_document_is_refused_before_the_ceremony() -> TestResult {
-    let world = World::enrolled()?;
-    let requests = world.device.requests().len();
+    let fixture = Installed::enrolled()?;
+    let requests = fixture.device.requests().len();
     for stdin in [Vec::new(), b"not a weight set".to_vec()] {
-        assert_eq!(world.write(&stdin), Err(CliError::InvalidDocument));
+        assert_eq!(write(&fixture, &stdin), Err(CliError::InvalidDocument));
     }
     let other = Request {
         tag: Some("other.field".to_owned()),
-        ..world.request()
+        ..request(&fixture)
     };
     assert_eq!(
-        run(&mut world.env(&weights("alpha")), &other),
+        run(&mut with_stdin(&fixture, &weights("alpha")), &other),
         Err(CliError::InvalidDocument)
     );
     let untagged = Request {
         tag: None,
-        ..world.request()
+        ..request(&fixture)
     };
     assert_eq!(
-        run(&mut world.env(&weights("alpha")), &untagged),
+        run(&mut with_stdin(&fixture, &weights("alpha")), &untagged),
         Err(CliError::InvalidDocument)
     );
-    assert_eq!(world.device.requests().len(), requests);
-    assert_eq!(world.latest()?, None);
+    assert_eq!(fixture.device.requests().len(), requests);
+    assert_eq!(latest(&fixture)?, None);
     Ok(())
 }
 
 #[test]
 fn oversize_input_and_a_terminal_are_refused() -> TestResult {
-    let world = World::enrolled()?;
-    let mut env = world.env(&vec![0; MAX_SUBJECT_DATA_BYTES + 1]);
+    let fixture = Installed::enrolled()?;
+    let mut env = with_stdin(&fixture, &vec![0; MAX_SUBJECT_DATA_BYTES + 1]);
     assert_eq!(
-        run(&mut env, &world.request()),
+        run(&mut env, &request(&fixture)),
         Err(CliError::InputTooLarge)
     );
-    assert_eq!(env.inner.last_stdin_limit, MAX_SUBJECT_DATA_BYTES + 1);
-    let mut terminal = world.env(&weights("alpha"));
-    terminal.inner.stdin_terminal = true;
+    assert_eq!(env.last_stdin_limit, MAX_SUBJECT_DATA_BYTES + 1);
+    let mut terminal = with_stdin(&fixture, &weights("alpha"));
+    terminal.stdin_terminal = true;
     assert_eq!(
-        run(&mut terminal, &world.request()),
+        run(&mut terminal, &request(&fixture)),
         Err(CliError::StdinIsTerminal)
     );
-    assert_eq!(world.latest()?, None);
+    assert_eq!(latest(&fixture)?, None);
     Ok(())
 }
 
 #[test]
 fn an_unknown_or_unenrolled_subject_is_unavailable() -> TestResult {
-    let world = World::enrolled()?;
+    let fixture = Installed::enrolled()?;
     let stranger = Request {
         subject: EntityId::new(),
-        ..world.request()
+        ..request(&fixture)
     };
     assert_eq!(
-        run(&mut world.env(&weights("alpha")), &stranger),
+        run(&mut with_stdin(&fixture, &weights("alpha")), &stranger),
         Err(CliError::SubjectUnavailable)
     );
-    let unenrolled = World::unenrolled()?;
+    let unenrolled = Installed::new()?;
     assert_eq!(
-        unenrolled.write(&weights("alpha")),
+        write(&unenrolled, &weights("alpha")),
         Err(CliError::SubjectUnavailable)
     );
     Ok(())
@@ -302,29 +176,29 @@ fn an_unknown_or_unenrolled_subject_is_unavailable() -> TestResult {
 
 #[test]
 fn a_ceremony_that_fails_leaves_the_root_closed_and_the_next_write_succeeds() -> TestResult {
-    let world = World::enrolled()?;
-    let mut stranger_device = world.env(&weights("alpha"));
-    stranger_device.device = device(&world.clock);
+    let fixture = Installed::enrolled()?;
+    let mut stranger_device = with_stdin(&fixture, &weights("alpha"));
+    stranger_device.device = software_device(&fixture.clock);
     assert_eq!(
-        run(&mut stranger_device, &world.request()),
+        run(&mut stranger_device, &request(&fixture)),
         Err(CliError::CeremonyFailed)
     );
-    let mut missing = world.env(&weights("alpha"));
-    missing.inner.failure = Some(Failure::Authenticator);
+    let mut missing = with_stdin(&fixture, &weights("alpha"));
+    missing.failure = Some(Failure::Authenticator);
     assert_eq!(
-        run(&mut missing, &world.request()),
+        run(&mut missing, &request(&fixture)),
         Err(CliError::AuthenticatorUnavailable)
     );
-    assert!(stranger_device.inner.stdout.is_empty());
-    assert_eq!(world.latest()?, None);
-    assert_eq!(world.write(&weights("alpha")), Ok(()));
+    assert!(stranger_device.stdout.is_empty());
+    assert_eq!(latest(&fixture)?, None);
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
     Ok(())
 }
 
 #[test]
 fn a_subject_without_its_wrap_cannot_be_unlocked() -> TestResult {
-    let world = World::enrolled()?;
-    let keys = world.leaf().join("subject-keys.v1");
+    let fixture = Installed::enrolled()?;
+    let keys = fixture.state_leaf().join("subject-keys.v1");
     for entry in fs::read_dir(&keys)? {
         let path = entry?.path();
         if path
@@ -336,44 +210,53 @@ fn a_subject_without_its_wrap_cannot_be_unlocked() -> TestResult {
         }
     }
     assert_eq!(
-        world.write(&weights("alpha")),
+        write(&fixture, &weights("alpha")),
         Err(CliError::RegistryRefused)
     );
-    assert_eq!(world.latest()?, None);
+    assert_eq!(latest(&fixture)?, None);
     Ok(())
 }
 
 #[test]
 fn an_unusable_signing_key_file_refuses_before_the_ceremony() -> TestResult {
-    let world = World::enrolled()?;
-    let path = world.leaf().join("owner-signing-key.v1");
+    let fixture = Installed::enrolled()?;
+    let path = fixture.state_leaf().join("owner-signing-key.v1");
     fs::write(&path, b"short")?;
     fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-    let requests = world.device.requests().len();
+    let requests = fixture.device.requests().len();
     assert_eq!(
-        world.write(&weights("alpha")),
+        write(&fixture, &weights("alpha")),
         Err(CliError::InterfaceUnavailable)
     );
-    assert_eq!(world.device.requests().len(), requests);
+    assert_eq!(fixture.device.requests().len(), requests);
     Ok(())
 }
 
 #[test]
 fn a_refused_append_is_a_write_refusal_and_leaves_no_value() -> TestResult {
-    let world = World::enrolled()?;
-    fs::write(world.leaf().join("subject-nonce-ledger.v1"), b"garbage")?;
-    assert_eq!(world.write(&weights("alpha")), Err(CliError::WriteRefused));
-    assert_eq!(world.latest()?, None);
+    let fixture = Installed::enrolled()?;
+    fs::write(
+        fixture.state_leaf().join("subject-nonce-ledger.v1"),
+        b"garbage",
+    )?;
+    assert_eq!(
+        write(&fixture, &weights("alpha")),
+        Err(CliError::WriteRefused)
+    );
+    assert_eq!(latest(&fixture)?, None);
     Ok(())
 }
 
 #[test]
 fn the_registry_runs_the_command() -> TestResult {
-    let world = World::enrolled()?;
+    let fixture = Installed::enrolled()?;
     assert_eq!(
-        crate::cmd::run(&mut world.env(&weights("alpha")), &world.request()),
+        crate::cmd::run(
+            &mut with_stdin(&fixture, &weights("alpha")),
+            &request(&fixture)
+        ),
         Ok(())
     );
-    assert!(world.latest()?.is_some());
+    assert!(latest(&fixture)?.is_some());
     Ok(())
 }

@@ -1,6 +1,8 @@
-//! Fixtures for the command tests: an installed qualified store with a
-//! Gateway-style root Timeline for one subject, and an in-process environment
-//! with a software authenticator.
+//! Fixtures for the command tests: an installed store and a persistent device.
+//!
+//! The store has a Gateway-style root Timeline for one subject. The in-process
+//! environment's software authenticator keeps its credentials from one
+//! ceremony to the next.
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -25,6 +27,7 @@ use zeroize::Zeroizing;
 use crate::command::{Command, Request};
 use crate::env::{read_bounded, Env};
 use crate::error::CliError;
+use crate::session::Session;
 
 /// The result type of the command tests.
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -54,6 +57,17 @@ impl PinPrompt for NoPin {
 /// The software authenticator client of the fixture environment.
 pub type SoftPort = CtapAuthenticator<MemoryHid, NoPin, Drbg>;
 
+/// A new software device with built-in user verification, on `clock`.
+///
+/// Two devices made this way know none of each other's credentials.
+#[must_use]
+pub fn software_device(clock: &FakeClock) -> MemoryHid {
+    MemoryHid::new(
+        SoftAuthenticator::new("owner-soft", b"2468", true),
+        clock.clone(),
+    )
+}
+
 /// A step of the fixture environment that can be made to fail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
@@ -64,7 +78,8 @@ pub enum Failure {
 }
 
 /// An in-process environment: scripted standard streams and a software
-/// authenticator with built-in user verification.
+/// authenticator with built-in user verification. Every authenticator it opens
+/// is a client of the same device.
 pub struct SoftEnv {
     /// The bytes standard input holds.
     pub stdin: Vec<u8>,
@@ -84,12 +99,15 @@ pub struct SoftEnv {
     pub state: Option<PathBuf>,
     /// The clock of the ceremonies and the software device.
     pub clock: FakeClock,
+    /// The device every authenticator of the environment talks to.
+    pub device: MemoryHid,
 }
 
 impl SoftEnv {
     /// An environment with empty redirected streams and no state directory.
     #[must_use]
     pub fn new() -> Self {
+        let clock = FakeClock::start();
         Self {
             stdin: Vec::new(),
             stdin_terminal: false,
@@ -99,7 +117,8 @@ impl SoftEnv {
             last_stdin_limit: 0,
             failure: None,
             state: None,
-            clock: FakeClock::start(),
+            device: software_device(&clock),
+            clock,
         }
     }
 }
@@ -155,12 +174,8 @@ impl Env for SoftEnv {
         if self.failure == Some(Failure::Authenticator) {
             return Err(CliError::AuthenticatorUnavailable);
         }
-        let device = MemoryHid::new(
-            SoftAuthenticator::new("owner-soft", b"2468", true),
-            self.clock.clone(),
-        );
         Ok(CtapAuthenticator::new(
-            device,
+            self.device.clone(),
             NoPin,
             Drbg::new("owner-client"),
         ))
@@ -179,6 +194,10 @@ impl Env for SoftEnv {
 pub struct Installed {
     /// The subject whose root Timeline the store holds.
     pub subject: EntityId,
+    /// The clock of every environment of the fixture.
+    pub clock: FakeClock,
+    /// The device every environment of the fixture talks to.
+    pub device: MemoryHid,
     state: tempfile::TempDir,
     database: tempfile::TempDir,
 }
@@ -209,7 +228,26 @@ impl Installed {
     /// # Errors
     /// Returns the failure of creating the directories or the store.
     pub fn new() -> TestResult<Self> {
-        Self::build(true)
+        Self::build(true, 1)
+    }
+
+    /// An installed store where the subject owns `roots` root Timelines.
+    ///
+    /// # Errors
+    /// Returns the failure of creating the directories or the store.
+    pub fn with_roots(roots: usize) -> TestResult<Self> {
+        Self::build(true, roots)
+    }
+
+    /// An installed store whose subject is enrolled and has an owner signing
+    /// identity, through the real commands and adapters.
+    ///
+    /// # Errors
+    /// Returns the failure of the fixture, the enrollment or the registration.
+    pub fn enrolled() -> TestResult<Self> {
+        let fixture = Self::new()?;
+        fixture.enroll()?;
+        Ok(fixture)
     }
 
     /// The same store without the namespace installation the Gateway performs.
@@ -217,19 +255,22 @@ impl Installed {
     /// # Errors
     /// Returns the failure of creating the directories or the store.
     pub fn uninstalled() -> TestResult<Self> {
-        Self::build(false)
+        Self::build(false, 1)
     }
 
-    fn build(installed: bool) -> TestResult<Self> {
+    fn build(installed: bool, roots: usize) -> TestResult<Self> {
         let subject = EntityId::new();
+        let clock = FakeClock::start();
         let fixture = Self {
             subject,
+            device: software_device(&clock),
+            clock,
             state: private_directory()?,
             database: private_directory()?,
         };
-        create_store(&fixture.store_path(), &[subject])?;
+        create_store(&fixture.store_path(), &vec![subject; roots])?;
         if installed {
-            install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
+            fixture.install()?;
         }
         let leaf = fixture.state.path().join("pigloros");
         DirBuilder::new().mode(0o700).create(&leaf)?;
@@ -239,17 +280,52 @@ impl Installed {
         Ok(fixture)
     }
 
+    /// Install the owner store namespace the Gateway installs.
+    ///
+    /// # Errors
+    /// Returns the failure of the installation.
+    pub fn install(&self) -> TestResult {
+        install_owner_store_namespace_v1(self.database.path(), MAIN)?;
+        Ok(())
+    }
+
+    /// Enroll the subject through the enroll command and register the owner
+    /// signing identity.
+    ///
+    /// # Errors
+    /// Returns the failure of the enrollment or of the registration.
+    pub fn enroll(&self) -> TestResult {
+        let request = self.request(Command::Enroll, None);
+        crate::cmd::enroll::run(&mut self.env(), &request)?;
+        Session::with(&mut self.env(), &request, |_, session| {
+            session
+                .root()
+                .load_or_create_signing_identity(1)
+                .map(drop)
+                .map_err(CliError::from)
+        })?;
+        Ok(())
+    }
+
     /// The path of the store's main file.
     #[must_use]
     pub fn store_path(&self) -> PathBuf {
         self.database.path().join(MAIN)
     }
 
-    /// An environment whose state directory is this fixture's.
+    /// The directory that holds the owner state of this fixture.
+    #[must_use]
+    pub fn state_leaf(&self) -> PathBuf {
+        self.state.path().join("pigloros")
+    }
+
+    /// An environment whose state directory, clock and device are this fixture's.
     #[must_use]
     pub fn env(&self) -> SoftEnv {
         SoftEnv {
             state: Some(self.state.path().to_path_buf()),
+            clock: self.clock.clone(),
+            device: self.device.clone(),
             ..SoftEnv::new()
         }
     }
