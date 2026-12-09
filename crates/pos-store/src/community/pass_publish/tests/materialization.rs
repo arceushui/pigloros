@@ -786,20 +786,32 @@ pub(in crate::community) fn minting_burn(
     minting_plan(case, rows, (None, false), KeyFacts::default())
 }
 
-/// [`minting_burn`] over two Events, whose observation retains its first CES1.
-pub(in crate::community) fn minting_burn_retaining(
+/// [`minting_burn`], or over two Events whose first CES1 the closure holds
+/// and the observation retains when `retained`.
+pub(in crate::community) fn minting_burn_as(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+    retained: bool,
+) -> Fallible<(CommunityObservationSourcesV1, Plan)> {
+    if retained {
+        minting_burn_holding(case, rows)
+    } else {
+        minting_burn(case, rows)
+    }
+}
+
+fn minting_burn_holding(
     case: &mut Case<'_>,
     rows: &[CommunityProfileMemberV1<'_>],
 ) -> Fallible<(CommunityObservationSourcesV1, Plan)> {
     append_events(case, 2)?;
-    minting_plan(case, rows, (None, true), KeyFacts::default())
+    let (sources, plan) = minting_plan(case, rows, (None, true), KeyFacts::default())?;
+    hold_first_source(case, &sources)?;
+    Ok((sources, plan))
 }
 
 /// The selected closure of T holds the first CES1 of `sources`.
-pub(in crate::community) fn hold_first_source(
-    case: &mut Case<'_>,
-    sources: &CommunityObservationSourcesV1,
-) -> Fallible<()> {
+fn hold_first_source(case: &mut Case<'_>, sources: &CommunityObservationSourcesV1) -> Fallible<()> {
     let bytes = sources.event_sources().next().ok_or("a source")?;
     let digest = CommunityEventSourceV1::from_canonical_cbor(bytes)?.digest();
     case.domain
@@ -821,17 +833,37 @@ pub(in crate::community) fn minting_reserve(
     (plan, budget): (Plan, Hash),
 ) -> Fallible<(CommunityReserveInputV1, CommunityObservationPublicationV1)> {
     let (built, records) = built_with_records(case, sources, plan, (sources, budget))?;
-    let sizes = CommunityProtectionSizesV1::new(target(), GENERATION)?;
-    let quoted = sources.minted(&sizes, &built.0.retained_sources, &records)?;
+    let quoted = real_token(sources, &built.0.retained_sources, &records)?;
     let observation = catalogued_and_admitted(case, built)?;
-    let mut input = minting_input(case, &observation)?;
+    let input = quoted_input(case, &observation, quoted)?;
+    Ok((input, observation))
+}
+
+/// The token the real `records` give, over the CES1s the closure holds.
+fn real_token(
+    sources: &CommunityObservationSourcesV1,
+    retained: &[CommunityRetainedSourceV1],
+    records: &CommunityObservationRecordsV1,
+) -> Fallible<CommunityMintedObservationV1> {
+    let sizes = CommunityProtectionSizesV1::new(target(), GENERATION)?;
+    Ok(sources.minted(&sizes, retained, records)?)
+}
+
+/// The minting Reserve of `observation` whose token has the counts and scope
+/// of `quoted`.
+fn quoted_input(
+    case: &Case<'_>,
+    observation: &CommunityObservationPublicationV1,
+    quoted: CommunityMintedObservationV1,
+) -> Fallible<CommunityReserveInputV1> {
+    let mut input = minting_input(case, observation)?;
     let token = input.minted.as_mut().ok_or("a minted token")?;
     token.graph = quoted.graph;
     token.rows = quoted.rows;
     token.scope = quoted.scope;
     token.scope_reference = quoted.scope_reference;
     token.additions = quoted.additions;
-    Ok((input, observation))
+    Ok(input)
 }
 
 /// The token and the quote of a cut that needs grouped inputs, over the real records at `ordinal`.
@@ -841,24 +873,48 @@ pub(in crate::community) fn grouped_token(
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    append_events(&mut case, MAX_COMMUNITY_DIRECT_INPUTS_V1 + 1)?;
-    let sources = observed_sources(&case, &rows)?;
-    let registrations: Vec<Hash> = (1..=sources.event_sources().count())
-        .map(|index| {
-            let mut bytes = [0; 32];
-            bytes[..4].copy_from_slice(&u32::try_from(index).unwrap_or(u32::MAX).to_be_bytes());
-            Hash::from_bytes(bytes)
-        })
-        .collect();
+    let (sources, records) = grouped_records(&mut case, &rows, ordinal)?;
+    grouped_quote(&sources, &records)
+}
+
+/// The sources of more events than one node reads, and their records at
+/// `ordinal`.
+fn grouped_records(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+    ordinal: u64,
+) -> Fallible<(CommunityObservationSourcesV1, CommunityObservationRecordsV1)> {
+    append_events(case, MAX_COMMUNITY_DIRECT_INPUTS_V1 + 1)?;
+    let sources = observed_sources(case, rows)?;
+    let registrations = distinct_registrations(sources.event_sources().count());
     let proof = evidenced(
         &case.domain.world.domain,
         &sources,
         (ordinal, &registrations),
         CBQ1,
     )?;
+    Ok((sources, proof.records))
+}
+
+/// `count` distinct non-zero registration addresses.
+fn distinct_registrations(count: usize) -> Vec<Hash> {
+    (1..=count)
+        .map(|index| {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&u32::try_from(index).unwrap_or(u32::MAX).to_be_bytes());
+            Hash::from_bytes(bytes)
+        })
+        .collect()
+}
+
+/// The token of `records` and the quote of `sources`, holding no CES1.
+fn grouped_quote(
+    sources: &CommunityObservationSourcesV1,
+    records: &CommunityObservationRecordsV1,
+) -> Fallible<(CommunityMintedObservationV1, CommunityPassMintedQuoteV1)> {
     let sizes = CommunityProtectionSizesV1::new(target(), GENERATION)?;
     let quote = sources.quote_terms(&sizes, |_| false)?;
-    let token = sources.minted(&sizes, &[], &proof.records)?;
+    let token = sources.minted(&sizes, &[], records)?;
     let quoted = CommunityPassMintedQuoteV1 {
         graph: quote.graph,
         rows: quote.erasure_rows,

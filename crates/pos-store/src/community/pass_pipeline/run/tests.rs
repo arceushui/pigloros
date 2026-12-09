@@ -6,7 +6,7 @@ use pos_core::community_lifecycle::{
     CommunityAbortReasonV1 as Reason, CommunityAbortV1, CommunityArtifactOperationV1,
     CommunityBudgetQuoteV1, CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
     CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1, CommunityPassKeyV1,
-    CommunityPreparedInvocationInputV1, CommunityPreparedInvocationV1,
+    CommunityPreparedInvocationInputV1, CommunityPreparedInvocationV1, CommunityProfileMemberV1,
     CommunityScopeBindingInputV1, CommunityScopeBindingV1, CommunityScopeCoverageRowV1,
     CommunityScopeCoverageRowsV1, CommunityScopeMemberV1, CommunityScopeMembersV1,
     CommunityTypedInputRefV1, CommunityTypedInputRefsV1,
@@ -34,7 +34,7 @@ use crate::community::pass_planner::{
     CommunityPassStepInputsV1, CommunityPassViewV1,
 };
 use crate::community::pass_publish::tests::materialization::{
-    grouped_token, hold_first_source, minting_burn, minting_burn_retaining, minting_reserve,
+    grouped_token, minting_burn_as, minting_reserve,
 };
 use crate::community::pass_publish::tests::{publication, reference, Case, OPERATION, SAMPLE};
 use crate::community::pass_record::CommunityPassStatusV1;
@@ -79,6 +79,8 @@ struct Shape {
     incarnation: [u8; 16],
     ordinal: u64,
     policy: pos_core::Hash,
+    /// The Timeline and generation the CSB1 and the CPV1 carry, apart from
+    /// their operation keys.
     scope_frame: (TimelineId, [u8; 16]),
     provenance_frame: (TimelineId, [u8; 16]),
     members: Vec<CommunityScopeMemberV1>,
@@ -132,19 +134,18 @@ impl ScopeBytes {
         links: [Option<pos_core::Hash>; 2],
         shape: &Shape,
     ) -> Fallible<Self> {
-        let key = |(timeline, generation): (TimelineId, [u8; 16]), ordinal: u64| -> Fallible<_> {
+        let key = |ordinal: u64| -> Fallible<_> {
             Ok(CommunityArtifactOperationV1::Pass(CommunityPassKeyV1::new(
-                timeline, generation, ordinal,
+                target(),
+                GENERATION,
+                ordinal,
             )?))
         };
         let scope = CommunityScopeBindingV1::new(CommunityScopeBindingInputV1 {
             store_incarnation: shape.pinned_incarnation[0].unwrap_or(shape.incarnation),
             timeline: shape.scope_frame.0,
             generation: shape.scope_frame.1,
-            operation: key(
-                shape.scope_frame,
-                shape.pinned_ordinal[0].unwrap_or(shape.ordinal),
-            )?,
+            operation: key(shape.pinned_ordinal[0].unwrap_or(shape.ordinal))?,
             input_identity: shape.pinned[0].unwrap_or(shape.identity),
             coverage_rows: CommunityScopeCoverageRowsV1::from_rows(&shape.coverage),
             scope_members: CommunityScopeMembersV1::from_members(&shape.members),
@@ -155,10 +156,7 @@ impl ScopeBytes {
             store_incarnation: shape.pinned_incarnation[1].unwrap_or(shape.incarnation),
             timeline: shape.provenance_frame.0,
             generation: shape.provenance_frame.1,
-            operation: key(
-                shape.provenance_frame,
-                shape.pinned_ordinal[1].unwrap_or(shape.ordinal),
-            )?,
+            operation: key(shape.pinned_ordinal[1].unwrap_or(shape.ordinal))?,
             input_identity: shape.pinned[1].unwrap_or(shape.identity),
             scope_binding_digest: links[1].unwrap_or_else(|| scope.digest()),
             source_root_refs: CommunityTypedInputRefsV1::from_references(&shape.refs),
@@ -1125,21 +1123,29 @@ fn minting_scene_with(
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    let (sources, plan) = if retained {
-        minting_burn_retaining(&mut case, &rows)?
-    } else {
-        minting_burn(&mut case, &rows)?
-    };
-    if retained {
-        hold_first_source(&mut case, &sources)?;
-    }
-    let mut parts = Parts::new(&case)?;
+    let (parts, minted, sources) = staged_scene(&mut case, &rows, (refs, consumes, retained))?;
+    check(&mut case, parts, minted, sources)
+}
+
+/// The parts, the minting Reserve and the sources of a minting scene over
+/// `case`.
+fn staged_scene(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+    (refs, consumes, retained): (Vec<CommunityTypedInputRefV1<'static>>, bool, bool),
+) -> Fallible<(
+    Parts,
+    (CommunityReserveInputV1, CommunityObservationPublicationV1),
+    CommunityObservationSourcesV1,
+)> {
+    let (sources, plan) = minting_burn_as(case, rows, retained)?;
+    let mut parts = Parts::new(case)?;
     parts.refs = refs;
     parts.consumes = consumes;
-    parts.requote(&case, CommunityPassObservationUseV1::Minted(&sources))?;
+    parts.requote(case, CommunityPassObservationUseV1::Minted(&sources))?;
     let budget = parts.bytes.borrow().digests[0];
-    let minted = minting_reserve(&mut case, &sources, (plan, budget))?;
-    check(&mut case, parts, minted, sources)
+    let minted = minting_reserve(case, &sources, (plan, budget))?;
+    Ok((parts, minted, sources))
 }
 
 #[test]
