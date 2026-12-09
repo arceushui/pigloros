@@ -184,12 +184,19 @@ fn adapter_configuration(
     arguments: &[OsString],
 ) -> Result<(u64, DefectOption, Vec<String>), ConformanceError> {
     let (quota, rest) = split_cpu_quota(arguments)?;
-    let (defect, rest) = split_defect(rest)?;
+    let (defect, arguments) = defect_and_arguments(rest)?;
+    Ok((quota, defect, arguments))
+}
+
+/// The defect and the adapter's own text arguments, refusing a stager option among them.
+fn defect_and_arguments(
+    arguments: &[OsString],
+) -> Result<(DefectOption, Vec<String>), ConformanceError> {
+    let (defect, rest) = split_defect(arguments)?;
     if rest.iter().any(is_stager_option) {
         return Err(ConformanceError::StageUsage);
     }
-    let arguments = rest.iter().map(text).collect::<Result<_, _>>()?;
-    Ok((quota, defect, arguments))
+    Ok((defect, rest.iter().map(text).collect::<Result<_, _>>()?))
 }
 
 /// One stager run's files, read from its arguments.

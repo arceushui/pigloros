@@ -383,11 +383,21 @@ fn run_with<Host: Environment>(
     let case = ExecuteCase::from_arguments(arguments)?;
     match case.action {
         None => run_historical(host, case, report),
-        Some(ExecuteAction::Control(control)) => run_control(host, case, control, report),
-        Some(ExecuteAction::Admission(admission)) => run_admission(host, &case, admission, report),
-        Some(ExecuteAction::Qualified(action)) => {
-            run_qualified(host, qualified, case, action, report)
-        }
+        Some(action) => run_action(host, qualified, case, action, report),
+    }
+}
+
+fn run_action<Host: Environment>(
+    host: &Host,
+    qualified: bool,
+    case: ExecuteCase,
+    action: ExecuteAction,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    match action {
+        ExecuteAction::Control(control) => run_control(host, case, control, report),
+        ExecuteAction::Admission(admission) => run_admission(host, &case, admission, report),
+        ExecuteAction::Qualified(action) => run_qualified(host, qualified, case, action, report),
     }
 }
 
@@ -470,28 +480,8 @@ fn run_control<Host: Environment>(
         },
     };
     let mut input = Cursor::new(case.input);
-    let (act, outcome) = match control {
-        ControlCase::CancelBeforeRelease => (
-            "cancel-before-release",
-            cancel::execute_before_release(&exchange, &mut input)
-                .map(|execution| (execution, Vec::new())),
-        ),
-        ControlCase::CancelRunning => (
-            "cancel",
-            cancel::execute(&exchange, &mut input, |unit, exchanged| {
-                host.wait_for_started_adapter(unit, exchanged)
-            })
-            .map(|execution| (execution, Vec::new())),
-        ),
-        ControlCase::RevokeRunning => (
-            "revoke",
-            revoke::execute(&exchange, &admitted, &mut input, |unit, exchanged| {
-                host.wait_for_started_adapter(unit, exchanged)
-            })
-            .map(|(execution, revoked)| (execution, vec![revoked.row()])),
-        ),
-    };
-    let (mut execution, rows) = outcome?;
+    let (act, mut execution, rows) =
+        control_execution(host, &exchange, &admitted, control, &mut input)?;
     execution
         .report()
         .map_err(refused)?
@@ -499,6 +489,26 @@ fn run_control<Host: Environment>(
         .chain([format!("act\t{act}\tdelivered")])
         .chain(rows)
         .try_for_each(|line| report_line(report, &line))
+}
+
+fn control_execution<Host: Environment>(
+    host: &Host,
+    exchange: &Exchange<'_, Host::Client>,
+    admitted: &AdmittedSelectorProvider,
+    control: ControlCase,
+    input: &mut Cursor<Vec<u8>>,
+) -> Result<(&'static str, GuestExecution, Vec<String>), ConformanceError> {
+    let wait = |unit: &TransientServiceUnitName, exchanged: &AtomicBool| {
+        host.wait_for_started_adapter(unit, exchanged)
+    };
+    match control {
+        ControlCase::CancelBeforeRelease => cancel::execute_before_release(exchange, input)
+            .map(|execution| ("cancel-before-release", execution, Vec::new())),
+        ControlCase::CancelRunning => cancel::execute(exchange, input, wait)
+            .map(|execution| ("cancel", execution, Vec::new())),
+        ControlCase::RevokeRunning => revoke::execute(exchange, admitted, input, wait)
+            .map(|(execution, revoked)| ("revoke", execution, vec![revoked.row()])),
+    }
 }
 
 fn run_admission<Host: Environment>(
