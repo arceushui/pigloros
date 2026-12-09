@@ -5659,6 +5659,7 @@ dependencies = [
 name = "piglor-owner"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "pos-core",
  "pos-crypto",
  "pos-owner-adapter",

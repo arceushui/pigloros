@@ -24,15 +24,20 @@ test-support = [
   "dep:ulid",
   "dep:zeroize",
   "dep:rustix",
+  "dep:blake3",
+  "dep:pos-store",
+  "pos-store/test-support",
 ]
 
 [dependencies]
+blake3 = { workspace = true, optional = true }
 pos-core = { path = "../../crates/pos-core", optional = true }
 pos-crypto = { path = "../../crates/pos-crypto", optional = true }
 pos-owner-adapter = { path = "../../crates/pos-owner-adapter", optional = true }
 pos-owner-bridge = { path = "../../crates/pos-owner-bridge" }
 pos-owner-bridge-codec = { path = "../../crates/pos-owner-bridge-codec", optional = true }
 pos-owner-ctap = { path = "../../crates/pos-owner-ctap", optional = true }
+pos-store = { path = "../../crates/pos-store", optional = true }
 ulid = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
@@ -43,6 +48,7 @@ rustix = { workspace = true, optional = true, features = ["termios"] }
 pos-owner-bridge-windows = { path = "../../crates/pos-owner-bridge-windows" }
 
 [dev-dependencies]
+blake3 = { workspace = true }
 pos-core = { path = "../../crates/pos-core" }
 pos-crypto = { path = "../../crates/pos-crypto" }
 pos-owner-adapter = { path = "../../crates/pos-owner-adapter", features = [
