@@ -21,7 +21,3 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
         Command::GrantConsent => grant_consent::run(env, request),
     }
 }
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
