@@ -1944,7 +1944,7 @@ mod tests {
         let mut fixture = fixture(JournalFault::Passthrough)?;
         assert_eq!(response_code(&fixture.submit(bind_request(80), 80)?), 0);
         let host_timelines = [
-            crate::local_principal::local_principal_consent_timeline(),
+            pos_local_erasure_loader::local_principal::local_principal_consent_timeline(),
             pos_local_erasure_loader::local_principal::local_principal_authority_timeline(),
             test_erasure_host(),
         ];

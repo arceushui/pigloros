@@ -5662,6 +5662,7 @@ dependencies = [
  "blake3",
  "pos-core",
  "pos-crypto",
+ "pos-local-erasure-loader",
  "pos-owner-adapter",
  "pos-owner-bridge",
  "pos-owner-bridge-codec",

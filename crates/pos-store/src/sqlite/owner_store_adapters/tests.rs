@@ -718,6 +718,20 @@ fn the_subject_root_timeline_is_read_inside_the_guarded_transaction() -> TestRes
 }
 
 #[test]
+fn a_timeline_exists_when_the_store_holds_it() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let root = TimelineId::new();
+    store.guarded(|binding| {
+        let owner = EntityId::new().to_string();
+        seed_owned_timeline(binding, &root.to_string(), None, &owner)?;
+        assert!(timeline_exists(binding, root)?);
+        assert!(!timeline_exists(binding, TimelineId::new())?);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
+
+#[test]
 fn a_subject_owning_a_second_imported_style_root_is_refused() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let subject = EntityId::new();

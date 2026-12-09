@@ -46,7 +46,7 @@ pub enum CliError {
     CeremonyFailed,
     /// The registry or the key store refused the operation.
     RegistryRefused,
-    /// The subject has no single root Timeline to act on.
+    /// The subject's single root or the consent Timeline does not exist.
     SubjectUnavailable,
     /// The input document is not valid.
     InvalidDocument,

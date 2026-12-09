@@ -13,8 +13,10 @@ use std::time::Instant;
 use pos_core::{
     EntityId, ErasureContainmentGateV1, EventStore, GatewayModeBindingHostV1,
     GatewayModeBindingPortV1, GatewayModeProfileRefV1, KeyRegistryStateV1, TimelineMeta,
+    TimelineMode,
 };
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
+use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
 use pos_owner_bridge::fake::clock::{FakeClock, FakeRandom};
 use pos_owner_bridge::{BridgeError, MonotonicClock, UnavailableCode};
 use pos_owner_ctap::{
@@ -208,7 +210,7 @@ fn private_directory() -> std::io::Result<tempfile::TempDir> {
         .tempdir()
 }
 
-fn create_store(path: &std::path::Path, owners: &[EntityId]) -> TestResult {
+fn create_store(path: &std::path::Path, owners: &[EntityId], consent_timeline: bool) -> TestResult {
     let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     store.save_key_registry(&KeyRegistryStateV1::new())?;
@@ -216,6 +218,15 @@ fn create_store(path: &std::path::Path, owners: &[EntityId]) -> TestResult {
     store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
     for owner in owners {
         store.create_timeline_with_meta(TimelineMeta::root_owned("subject", *owner))?;
+    }
+    if consent_timeline {
+        store.create_timeline_with_meta(TimelineMeta {
+            id: local_principal_consent_timeline(),
+            mode: TimelineMode::Live,
+            name: Some("pigloros.local-principal.consents".to_owned()),
+            owner: None,
+            fork_point: None,
+        })?;
     }
     drop(store);
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
@@ -228,7 +239,15 @@ impl Installed {
     /// # Errors
     /// Returns the failure of creating the directories or the store.
     pub fn new() -> TestResult<Self> {
-        Self::build(true, 1)
+        Self::build(true, 1, true)
+    }
+
+    /// The same store without the consent Timeline the Gateway creates.
+    ///
+    /// # Errors
+    /// Returns the failure of creating the directories or the store.
+    pub fn without_consent_timeline() -> TestResult<Self> {
+        Self::build(true, 1, false)
     }
 
     /// An installed store where the subject owns `roots` root Timelines.
@@ -236,7 +255,7 @@ impl Installed {
     /// # Errors
     /// Returns the failure of creating the directories or the store.
     pub fn with_roots(roots: usize) -> TestResult<Self> {
-        Self::build(true, roots)
+        Self::build(true, roots, true)
     }
 
     /// An installed store whose subject is enrolled and has an owner signing
@@ -255,10 +274,10 @@ impl Installed {
     /// # Errors
     /// Returns the failure of creating the directories or the store.
     pub fn uninstalled() -> TestResult<Self> {
-        Self::build(false, 1)
+        Self::build(false, 1, true)
     }
 
-    fn build(installed: bool, roots: usize) -> TestResult<Self> {
+    fn build(installed: bool, roots: usize, consent_timeline: bool) -> TestResult<Self> {
         let subject = EntityId::new();
         let clock = FakeClock::start();
         let fixture = Self {
@@ -268,7 +287,11 @@ impl Installed {
             state: private_directory()?,
             database: private_directory()?,
         };
-        create_store(&fixture.store_path(), &vec![subject; roots])?;
+        create_store(
+            &fixture.store_path(),
+            &vec![subject; roots],
+            consent_timeline,
+        )?;
         if installed {
             fixture.install()?;
         }

@@ -20,6 +20,7 @@ test-support = [
   "pos-owner-ctap/test-support",
   "dep:pos-core",
   "dep:pos-crypto",
+  "dep:pos-local-erasure-loader",
   "dep:pos-owner-bridge-codec",
   "dep:serde",
   "dep:toml",
@@ -35,6 +36,7 @@ test-support = [
 blake3 = { workspace = true, optional = true }
 pos-core = { path = "../../crates/pos-core", optional = true }
 pos-crypto = { path = "../../crates/pos-crypto", optional = true }
+pos-local-erasure-loader = { path = "../../crates/pos-local-erasure-loader", optional = true }
 pos-owner-adapter = { path = "../../crates/pos-owner-adapter", optional = true }
 pos-owner-bridge = { path = "../../crates/pos-owner-bridge" }
 pos-owner-bridge-codec = { path = "../../crates/pos-owner-bridge-codec", optional = true }
@@ -55,6 +57,7 @@ pos-owner-bridge-windows = { path = "../../crates/pos-owner-bridge-windows" }
 blake3 = { workspace = true }
 pos-core = { path = "../../crates/pos-core" }
 pos-crypto = { path = "../../crates/pos-crypto" }
+pos-local-erasure-loader = { path = "../../crates/pos-local-erasure-loader" }
 pos-owner-adapter = { path = "../../crates/pos-owner-adapter", features = [
   "test-support",
 ] }

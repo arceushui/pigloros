@@ -42,7 +42,8 @@ fn append_garbage(fixture: &Installed) -> TestResult {
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     let timeline = store
         .list_timelines()?
-        .first()
+        .iter()
+        .find(|timeline| timeline.meta.owner == Some(fixture.subject))
         .map(Timeline::id)
         .ok_or("timeline")?;
     let payload = CanonicalBytes::from_vec(b"not an SDP1 payload".to_vec());

@@ -1,6 +1,7 @@
 use std::fs;
 
-use pos_core::{EventStore, Seq, SeqRange, Timeline};
+use pos_core::{EventStore, Seq, SeqRange};
+use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
 use pos_store::sqlite::SqliteStore;
 
 use super::*;
@@ -43,14 +44,10 @@ fn run_document(env: &mut SoftEnv, fixture: &Installed, text: &str) -> Result<()
     run(env, &request(fixture))
 }
 
-/// How many Events the subject's root Timeline holds.
+/// How many Events the consent Timeline holds.
 fn stored(fixture: &Installed) -> TestResult<usize> {
     let store = SqliteStore::open(fixture.store_path().to_str().ok_or("path")?)?;
-    let timeline = store
-        .list_timelines()?
-        .first()
-        .map(Timeline::id)
-        .ok_or("timeline")?;
+    let timeline = local_principal_consent_timeline();
     let range = SeqRange {
         from: Seq::ZERO,
         to: None,
@@ -201,16 +198,14 @@ fn the_maximum_number_of_grants_is_accepted_by_the_parser() -> TestResult {
 }
 
 #[test]
-fn a_subject_without_a_root_timeline_is_unavailable() -> TestResult {
-    let fixture = Installed::new()?;
-    let stranger = EntityId::new();
+fn an_absent_consent_timeline_is_unavailable_before_any_ceremony() -> TestResult {
+    let fixture = Installed::without_consent_timeline()?;
+    fixture.enroll()?;
+    let before = fixture.device.requests().len();
     let mut env = fixture.env();
-    env.stdin = format!("{}{GRANT}", header(&stranger.to_string(), &grantee())).into_bytes();
-    let mut asked = request(&fixture);
-    asked.subject = stranger;
-    assert_eq!(run(&mut env, &asked), Err(CliError::SubjectUnavailable));
-    assert!(env.stdout.is_empty());
-    assert_closed(&fixture);
+    let text = document(&fixture, 1);
+    assert_refused(&mut env, &fixture, &text, CliError::SubjectUnavailable);
+    assert_eq!(fixture.device.requests().len(), before);
     Ok(())
 }
 

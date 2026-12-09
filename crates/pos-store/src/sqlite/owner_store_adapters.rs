@@ -17,8 +17,8 @@
 //! it. Everything here stays test-support gated until owner activation.
 
 use pos_core::{
-    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, Hash,
-    KeyRegistrationOutcomeV1, PublicKey, WallTime,
+    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, EventStore,
+    Hash, KeyRegistrationOutcomeV1, PublicKey, WallTime,
 };
 
 use super::gateway_consent_lease::{
@@ -111,6 +111,20 @@ pub fn subject_root_timeline(
         .and_then(|[id]| id.parse::<ulid::Ulid>().ok())
         .map(TimelineId::from_ulid)
         .ok_or_else(refused)
+}
+
+/// Whether the store holds `timeline`.
+///
+/// # Errors
+/// Fails closed with the Timeline read refusal when the lookup fails.
+pub fn timeline_exists(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    timeline: TimelineId,
+) -> Result<bool, CoreError> {
+    binding
+        .store()
+        .get_timeline(timeline)
+        .map(|found| found.is_some())
 }
 
 /// The Event of the latest committed value of the subject's field on `timeline`.

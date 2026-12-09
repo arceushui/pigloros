@@ -5,8 +5,10 @@ use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
+use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
 use pos_owner_adapter::stores::QualifiedOwnerStores;
 use pos_owner_adapter::unlock::OwnerUnlockAdapter;
+use pos_store::sqlite::owner_store_adapters::timeline_exists;
 use pos_store::subject_data_consumer::owner_consent_write::{
     append_owner_consent_grant, ConsentGrantTermsV1, OwnerConsentGrantAppendV1,
 };
@@ -72,10 +74,14 @@ struct Context {
 
 /// Append every grant of the policy document on standard input, in order.
 ///
+/// The grants go to the Local Principal's consent Timeline under its
+/// well-known identity, which the Gateway creates when it provisions the
+/// Principal; the command never creates it.
+///
 /// # Errors
 /// Returns `StdinIsTerminal`, `InputTooLarge` or `InputUnreadable` for the
 /// input, `InvalidDocument` for a document that is not valid, the session's
-/// refusals, `SubjectUnavailable` for a subject without one root Timeline,
+/// refusals, `SubjectUnavailable` when the consent Timeline does not exist,
 /// `RegistryRefused` for a subject without a key, `CeremonyFailed` and
 /// `WriteRefused` for a grant that is not written. Grants before a failed one
 /// stay written, and running the same document again skips them.
@@ -150,14 +156,29 @@ fn grant(subject: EntityId, grantee: EntityId, entry: GrantEntry) -> Result<Gran
         .ok_or(CliError::InvalidDocument)
 }
 
-/// The subject's root Timeline, the epoch of its active key and the owner's signing key.
+/// The consent Timeline, the epoch of the subject's active key and the owner's signing key.
 fn resolve(session: &mut Session, subject: EntityId) -> Result<Context, CliError> {
-    let timeline = subject::root_timeline(session, subject)?;
+    let timeline = consent_timeline(session)?;
     subject::signer(session, subject).map(|signer| Context {
         timeline,
         epoch: signer.epoch,
         signing: signer.signing,
     })
+}
+
+/// The Local Principal's consent Timeline, which must already exist.
+fn consent_timeline(session: &mut Session) -> Result<TimelineId, CliError> {
+    let timeline = local_principal_consent_timeline();
+    session
+        .root()
+        .seams()
+        .store
+        .guarded(|binding| timeline_exists(binding, timeline))
+        .ok()
+        .and_then(Result::ok)
+        .filter(|exists| *exists)
+        .map(|_| timeline)
+        .ok_or(CliError::SubjectUnavailable)
 }
 
 /// Unlock through one ceremony and append one grant.
