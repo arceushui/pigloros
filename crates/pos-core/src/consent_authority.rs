@@ -148,6 +148,15 @@ impl std::error::Error for ConsentAuthorityErrorV1 {}
 #[derive(Clone, Debug, Default)]
 pub(crate) struct QuarantineLatch(Arc<AtomicU8>);
 
+fn decode_state(code: u8) -> ConsentAuthorityStateV1 {
+    if code == 0 {
+        return ConsentAuthorityStateV1::Serving;
+    }
+    ConsentAuthorityStateV1::Quarantined(
+        ConsentQuarantineCauseV1::from_code(code).unwrap_or(ConsentQuarantineCauseV1::Unknown),
+    )
+}
+
 impl ConsentAppendPermit {
     /// The origin of the authority that minted this permit.
     #[must_use]
@@ -166,13 +175,7 @@ impl ConsentAuthority {
     /// The authority's state, shared by every clone.
     #[must_use]
     pub fn state(&self) -> ConsentAuthorityStateV1 {
-        match self.quarantine.0.load(Ordering::SeqCst) {
-            0 => ConsentAuthorityStateV1::Serving,
-            code => ConsentAuthorityStateV1::Quarantined(
-                ConsentQuarantineCauseV1::from_code(code)
-                    .unwrap_or(ConsentQuarantineCauseV1::Unknown),
-            ),
-        }
+        decode_state(self.quarantine.0.load(Ordering::SeqCst))
     }
 
     /// Move the authority, and every clone, to the terminal quarantined state.
