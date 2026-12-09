@@ -382,7 +382,14 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(sysctl.read_text(), "0\n")
         # The main body restores right after the last case and before `complete`.
         body = COLLECTOR.read_text().split("for value in 0 1 2; do", 1)[1]
-        self.assertRegex(body, r"done\nrestore_fb_tunnels\n\nprintf 'complete")
+        self.assertRegex(body, r"done\nrestore_fb_tunnels\nproc_directory_probe proc-directory\n\nprintf 'complete")
+
+    def test_the_proc_directory_probe_reads_a_live_task_and_then_a_reaped_one(self):
+        probe = self.base / "probe"
+        self.shell.out(f'proc_directory_probe "{probe}"', COLLECTOR)
+        live, reaped = probe.read_text().splitlines()
+        self.assertRegex(live, r"^live\t0\t[a-z]+$")
+        self.assertRegex(reaped, r"^reaped\t[1-9][0-9]*\tcat: /proc/self/fd/[0-9]+/comm: No such (process|file or directory)$")
 
     def test_a_missing_sysctl_file_stops_the_daemon_case_and_the_boot_record(self):
         missing = self.base / "no-such-sysctl"

@@ -172,7 +172,7 @@ GUEST_FILES = {
     "mountfsd-service-properties", "mountfsd-socket-properties", "manager-environment",
     "pid1-namespaces", "cases", "network", "daemon",
     "terminal-i13", "terminal-i13-stderr", "terminal-i13-status",
-    "provider-cases",
+    "proc-directory", "provider-cases",
 }
 DRIVER_CASES = ("positive", "tampered", "wrong-key", "verity-d")
 MOUNTED_CASES = ("positive", "tampered")
@@ -1849,6 +1849,24 @@ def check_terminal_i13(evidence: Evidence) -> dict:
             "stdout_read": "eagain"}
 
 
+PROC_GONE = re.compile(r"cat: /proc/self/fd/[0-9]+/comm: No such (?:process|file or directory)")
+
+
+def check_proc_directory(evidence: Evidence) -> dict:
+    """ADR-069 R9 O10: a /proc/PID directory descriptor stops resolving once its task is reaped."""
+    rows = evidence.text("guest/proc-directory").splitlines()
+    if len(rows) != 2:
+        raise EvidenceError(f"the /proc directory probe must hold a live and a reaped row: {rows!r}")
+    live, reaped = rows
+    live_row, reaped_row = live.split("\t"), reaped.split("\t")
+    if live_row[0] != "live" or len(live_row) != 3 or live_row[1] != "0" or not live_row[2]:
+        raise EvidenceError(f"the /proc directory descriptor did not resolve a live task: {live!r}")
+    if reaped_row[0] != "reaped" or len(reaped_row) != 3 or reaped_row[1] == "0" \
+            or not PROC_GONE.fullmatch(reaped_row[2]):
+        raise EvidenceError(f"the /proc directory descriptor still resolves a reaped task: {reaped!r}")
+    return {"kernel_series": KERNEL_SERIES, "live": live_row[2], "reaped_status": int(reaped_row[1])}
+
+
 def check_network(evidence: Evidence) -> dict:
     """ADR-069 R14: the unit holds only lo whenever the sysctl is at least 1."""
     # The packaged value: the production sysctl.d drop-in sets 1 (the kernel's own default, 0, is
@@ -1935,6 +1953,7 @@ def check(root: pathlib.Path, architecture: str, certificate: str, lock: dict,
         "private_network": check_network(evidence),
         "provider_runtime": check_daemon(evidence),
         "terminal_i13": check_terminal_i13(evidence),
+        "proc_directory": check_proc_directory(evidence),
     }
 
 

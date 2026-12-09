@@ -159,6 +159,8 @@ def valid_files(architecture: str) -> dict[str, bytes | str]:
                                "stderr\t/dev/null\nstdout-queue\t0\teagain\n"),
         "guest/terminal-i13-stderr": "",
         "guest/terminal-i13-status": "0\n",
+        "guest/proc-directory": ("live\t0\tsleep\n"
+                                 "reaped\t1\tcat: /proc/self/fd/10/comm: No such process\n"),
         "guest/collector": f"{PATHS['collector']}/bin/piglor-qemu-evidence\n",
         "guest/uname-machine": f"{architecture}\n",
         "guest/uname-release": "6.12.117\n",
@@ -1723,6 +1725,28 @@ class EvidenceTests(unittest.TestCase):
                 self.verdict(change=change)
         with self.assertRaisesRegex(checker.EvidenceError, "terminal I13"):
             self.verdict(change=lambda files: files.update({"guest/terminal-i13-status": "124\n"}))
+
+    def test_a_proc_directory_descriptor_must_resolve_a_live_task_and_refuse_a_reaped_one(self):
+        self.assertEqual(self.verdict()["proc_directory"],
+                         {"kernel_series": "6.12", "live": "sleep", "reaped_status": 1})
+        enoent = "reaped\t1\tcat: /proc/self/fd/7/comm: No such file or directory\n"
+        self.assertEqual(self.verdict(change=lambda files: files.update({"guest/proc-directory": (
+            "live\t0\tsleep\n" + enoent)}))["proc_directory"]["reaped_status"], 1)
+        for content in (
+            "live\t0\tsleep\n",
+            "reaped\t1\tcat: /proc/self/fd/10/comm: No such process\nlive\t0\tsleep\n",
+            "live\t1\tcat: /proc/self/fd/10/comm: No such process\n"
+            "reaped\t1\tcat: /proc/self/fd/10/comm: No such process\n",
+            "live\t0\t\nreaped\t1\tcat: /proc/self/fd/10/comm: No such process\n",
+            "live\t0\tsleep\treaped\n" "reaped\t1\tcat: /proc/self/fd/10/comm: No such process\n",
+            "live\t0\tsleep\nreaped\t0\tsleep\n",
+            "live\t0\tsleep\nreaped\t1\tcat: /proc/self/fd/10/comm: Permission denied\n",
+            "live\t0\tsleep\nreaped\t1\tcat: /proc/self/fd/10/comm: No such process\textra\n",
+        ):
+            with self.subTest(content=content), self.assertRaisesRegex(
+                checker.EvidenceError, "/proc directory"
+            ):
+                self.verdict(change=lambda files, text=content: files.update({"guest/proc-directory": text}))
 
     def test_the_provider_runtime_is_the_staged_binary_started_as_the_selector_would(self):
         daemon = self.verdict()["provider_runtime"]["start"]
