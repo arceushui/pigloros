@@ -100,6 +100,14 @@ impl<I> Table<I> {
     }
 }
 
+/// `value` unless `recorded` broke.
+fn proceed<B, T>(recorded: ControlFlow<B>, value: T) -> ControlFlow<B, T> {
+    match recorded {
+        ControlFlow::Break(stop) => ControlFlow::Break(stop),
+        ControlFlow::Continue(()) => ControlFlow::Continue(value),
+    }
+}
+
 /// What a cancellation found.
 enum Signalled {
     /// The attempt had already ended, clean.
@@ -211,11 +219,12 @@ impl<I> AttemptLifecycle<I> {
         &self,
         request: &SandboxCancelRequest,
     ) -> Result<SandboxCancellationResult, AttemptLifecycleError> {
-        let flow = self
-            .cancelled(request, || ControlFlow::<Infallible>::Continue(()))
-            .await?;
-        let ControlFlow::Continue((result, _)) = flow;
-        Ok(result)
+        self.cancelled(request, || ControlFlow::<Infallible>::Continue(()))
+            .await
+            .map(|flow| {
+                let ControlFlow::Continue((result, _)) = flow;
+                result
+            })
     }
 
     /// [`Self::cancel`], then [`Self::bind_cancel`]: the SCY1 result and the
@@ -272,17 +281,26 @@ impl<I> AttemptLifecycle<I> {
                 SandboxCancellationResult::AlreadyTerminal,
                 false,
             ))),
-            Signalled::Recorded => Ok(match recorded() {
-                ControlFlow::Break(stop) => ControlFlow::Break(stop),
-                ControlFlow::Continue(()) => ControlFlow::Continue((cancelled, false)),
-            }),
-            Signalled::Running(ended) => match recorded() {
-                ControlFlow::Break(stop) => Ok(ControlFlow::Break(stop)),
-                ControlFlow::Continue(()) => self
-                    .await_clean_end(request.attempt_id, ended)
+            Signalled::Recorded => Ok(proceed(recorded(), (cancelled, false))),
+            Signalled::Running(ended) => {
+                self.ended_after(request.attempt_id, ended, recorded())
                     .await
-                    .map(|()| ControlFlow::Continue((cancelled, true))),
-            },
+            }
+        }
+    }
+
+    /// Wait for the run to end clean unless `recorded` broke.
+    async fn ended_after<B>(
+        &self,
+        attempt_id: [u8; 16],
+        ended: watch::Receiver<bool>,
+        recorded: ControlFlow<B>,
+    ) -> Result<ControlFlow<B, (SandboxCancellationResult, bool)>, AttemptLifecycleError> {
+        match recorded {
+            ControlFlow::Break(stop) => Ok(ControlFlow::Break(stop)),
+            ControlFlow::Continue(()) => self.await_clean_end(attempt_id, ended).await.map(|()| {
+                ControlFlow::Continue((SandboxCancellationResult::CancelledAndCleaned, true))
+            }),
         }
     }
 
