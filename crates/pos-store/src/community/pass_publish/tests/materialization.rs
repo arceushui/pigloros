@@ -786,11 +786,12 @@ pub(in crate::community) fn minting_burn(
     minting_plan(case, rows, (None, false), KeyFacts::default())
 }
 
-/// [`minting_burn`] whose observation retains its first CES1.
+/// [`minting_burn`] over two Events, whose observation retains its first CES1.
 pub(in crate::community) fn minting_burn_retaining(
     case: &mut Case<'_>,
     rows: &[CommunityProfileMemberV1<'_>],
 ) -> Fallible<(CommunityObservationSourcesV1, Plan)> {
+    append_events(case, 2)?;
     minting_plan(case, rows, (None, true), KeyFacts::default())
 }
 
