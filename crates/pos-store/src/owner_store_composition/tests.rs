@@ -843,8 +843,9 @@ fn releasing_the_retired_roots_of_a_directory_frees_its_locks_and_places() -> Te
     }
     assert_eq!(lock(&fixtures[0]).err(), Some(UNAVAILABLE));
     SLOT.release_in(fixtures[0].path());
-    drop(lock(&fixtures[0])?);
+    let again = lock(&fixtures[0])?;
     assert_eq!(lock(&fixtures[1]).err(), Some(UNAVAILABLE));
+    drop(again);
     Ok(())
 }
 
