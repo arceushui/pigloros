@@ -9,7 +9,7 @@ use pos_core::community_lifecycle::{
     CommunityPreparedInvocationInputV1, CommunityPreparedInvocationV1, CommunityProfileMemberV1,
     CommunityScopeBindingInputV1, CommunityScopeBindingV1, CommunityScopeCoverageRowV1,
     CommunityScopeCoverageRowsV1, CommunityScopeMemberV1, CommunityScopeMembersV1,
-    CommunityTypedInputRefV1, CommunityTypedInputRefsV1,
+    CommunityTypedInputRefV1, CommunityTypedInputRefsV1, TimelinePositionV1,
 };
 use pos_core::{AuthorityTrustRootSealV1, TimelineId};
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
@@ -79,6 +79,8 @@ struct Shape {
     incarnation: [u8; 16],
     ordinal: u64,
     policy: pos_core::Hash,
+    rule_bundle: pos_core::Hash,
+    horizon: u64,
     /// The Timeline and generation the CSB1 and the CPV1 and their operation
     /// keys carry.
     scope_frame: (TimelineId, [u8; 16]),
@@ -104,6 +106,8 @@ impl Shape {
             incarnation: domain.store_incarnation(),
             ordinal: highest + 1,
             policy: case.profile.as_input().source_catalogue_digest,
+            rule_bundle: case.profile.as_input().execution_profile_digest,
+            horizon: HORIZON,
             scope_frame: (target(), GENERATION),
             provenance_frame: (target(), GENERATION),
             members: Vec::new(),
@@ -164,9 +168,9 @@ impl ScopeBytes {
             input_identity: shape.pinned[1].unwrap_or(shape.identity),
             scope_binding_digest: links[1].unwrap_or_else(|| scope.digest()),
             source_root_refs: CommunityTypedInputRefsV1::from_references(&shape.refs),
-            rule_bundle_digest: hash(92),
+            rule_bundle_digest: shape.rule_bundle,
             budget_identity: links[0].unwrap_or_else(|| quote.digest()),
-            evidence_not_after_micros: HORIZON,
+            evidence_not_after_micros: shape.horizon,
         })?;
         Ok(Self {
             csb1: scope.to_canonical_cbor().to_vec(),
@@ -272,8 +276,24 @@ fn member_views() -> Vec<CommunityPassMemberViewV1> {
         .collect()
 }
 
+/// The invocation of `member` at the request's simulation time, on the
+/// pass's Timeline.
+fn framed(member: u8) -> Fallible<CommunityPreparedInvocationV1<'static>> {
+    let held = *prepared(member)?.as_input();
+    Ok(CommunityPreparedInvocationV1::new(
+        CommunityPreparedInvocationInputV1 {
+            simulation_time: REQUEST.simulation_time,
+            timeline_position: TimelinePositionV1 {
+                timeline_id: target().inner().to_bytes(),
+                ..held.timeline_position
+            },
+            ..held
+        },
+    )?)
+}
+
 fn prepared_pair() -> Fallible<Vec<CommunityPreparedInvocationV1<'static>>> {
-    Ok(vec![prepared(MEMBERS[0])?, prepared(MEMBERS[1])?])
+    Ok(vec![framed(MEMBERS[0])?, framed(MEMBERS[1])?])
 }
 
 /// The prepared invocations as the planner's steps, `count` of them.
@@ -888,6 +908,33 @@ fn the_reserve_must_record_the_requests_invocations() -> TestResult {
     refused_with(|input, _| {
         input.pass.members[1].cin1_digest = hash(0x77);
         Ok(())
+    })
+}
+
+/// A call whose second member's quoted and requested invocation is `edit`ed.
+fn refused_by_invocation(
+    edit: impl FnOnce(&mut CommunityPreparedInvocationInputV1<'static>),
+) -> TestResult {
+    refused_with(|input, parts| {
+        let mut held = *parts.asked[1].as_input();
+        edit(&mut held);
+        let changed = CommunityPreparedInvocationV1::new(held)?;
+        input.pass.members[1].cin1_digest = changed.digest();
+        parts.prepared[1] = CommunityPreparedInvocationV1::new(held)?;
+        parts.asked[1] = changed;
+        Ok(())
+    })
+}
+
+#[test]
+fn the_requests_must_carry_the_requests_simulation_time() -> TestResult {
+    refused_by_invocation(|held| held.simulation_time += 1)
+}
+
+#[test]
+fn the_requests_must_carry_the_reserves_timeline() -> TestResult {
+    refused_by_invocation(|held| {
+        held.timeline_position.timeline_id = other_timeline().inner().to_bytes();
     })
 }
 
@@ -1515,6 +1562,33 @@ fn the_scope_binding_must_pin_the_installed_source_policy() -> TestResult {
     refused_by_scope_bytes(|case| Shape {
         policy: hash(0x5c),
         ..Shape::standard(case)
+    })
+}
+
+#[test]
+fn the_provenance_must_name_the_installed_rule_bundle() -> TestResult {
+    refused_by_scope_bytes(|case| Shape {
+        rule_bundle: hash(0x5d),
+        ..Shape::standard(case)
+    })
+}
+
+#[test]
+fn the_scope_records_must_carry_the_generation_horizon() -> TestResult {
+    refused_by_scope_bytes(|case| Shape {
+        horizon: HORIZON - 1,
+        ..Shape::standard(case)
+    })
+}
+
+#[test]
+fn a_reused_observation_cannot_be_consumed_as_minted() -> TestResult {
+    scene(|case, mut parts| {
+        parts.consumes = true;
+        parts.requote(case, CommunityPassObservationUseV1::Reused(reference()))?;
+        let input = bound_input(case, &parts)?;
+        assert_refused(case, &parts, input);
+        Ok(())
     })
 }
 

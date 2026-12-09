@@ -13,7 +13,9 @@ use pos_core::Hash;
 
 use super::super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::super::pass_abort::CommunityPassAbortScopeV1;
-use super::super::super::pass_install::community_roster_quarantine_keys_v1;
+use super::super::super::pass_install::{
+    community_roster_quarantine_keys_v1, reservation_horizons,
+};
 use super::super::super::pass_planner::{
     CommunityPassMintedQuoteV1, CommunityPassQuotedV1, CommunityPassStepInputsV1,
 };
@@ -85,18 +87,35 @@ impl BindingV1<'_> {
         let members = &self.reserve.pass.members;
         let mut asked = self.requests.iter().zip(members).zip(self.steps);
         agree(asked.all(|((request, member), step)| {
-            let held = request.prepared.as_input();
-            let planned = CommunityPreparedInvocationInputV1 {
-                provenance_root: held.provenance_root,
-                ..step.prepared_invocation
-            };
-            let limit = self.state_limit_bytes.get(request.roster_index);
-            request.prepared.digest() == member.cin1_digest
-                && *held == planned
-                && member.trust_policy_snapshot_digest
-                    == Hash::from_bytes(held.trust_policy_snapshot_digest)
-                && limit == Some(&request.limits.effective.state_bytes)
+            self.invocation_agrees(request, member.cin1_digest, step)
+                && self.limits_agree(request, member.trust_policy_snapshot_digest)
         }))
+    }
+
+    /// The request holds the quoted invocation, of the pass's Timeline and
+    /// simulation time.
+    fn invocation_agrees(
+        &self,
+        request: &CommunityWorkerRequestV1<'_>,
+        cin1_digest: Hash,
+        step: &CommunityPassStepInputsV1<'_>,
+    ) -> bool {
+        let held = request.prepared.as_input();
+        let planned = CommunityPreparedInvocationInputV1 {
+            provenance_root: held.provenance_root,
+            ..step.prepared_invocation
+        };
+        request.prepared.digest() == cin1_digest
+            && *held == planned
+            && held.simulation_time == self.plan.request.simulation_time
+            && held.timeline_position.timeline_id == self.reserve.timeline.inner().to_bytes()
+    }
+
+    fn limits_agree(&self, request: &CommunityWorkerRequestV1<'_>, trust: Hash) -> bool {
+        let held = request.prepared.as_input();
+        let limit = self.state_limit_bytes.get(request.roster_index);
+        trust == Hash::from_bytes(held.trust_policy_snapshot_digest)
+            && limit == Some(&request.limits.effective.state_bytes)
     }
 
     fn check_quote(&self) -> Result<(), Error> {
@@ -165,7 +184,14 @@ impl BindingV1<'_> {
 
     fn check_observation(&self) -> Result<(), Error> {
         let minting = self.reused.is_none();
-        agree((self.reserve.minted.is_some(), self.reserve.reused) == (minting, self.reused))
+        let consumes = self
+            .steps
+            .iter()
+            .any(|step| step.consumes_minted_observation);
+        agree(
+            (self.reserve.minted.is_some(), self.reserve.reused) == (minting, self.reused)
+                && (minting || !consumes),
+        )
     }
 
     /// The minted materialization's token is the quote's. The writer keeps
@@ -194,6 +220,7 @@ impl BindingV1<'_> {
                 && csb1.digest() == facts.csb1_digest
                 && cpv1.digest() == facts.cpv1_digest
                 && self.identity_agrees(&csb1, &cpv1)
+                && self.evidence_agrees(&csb1, &cpv1)
                 && self.scope_agrees(&csb1)
                 && self.refs_agree(&csb1, &cpv1),
         )
@@ -225,6 +252,24 @@ impl BindingV1<'_> {
             && scope.policy_revision == policy
             && scope.input_identity == identity
             && provenance.input_identity == identity
+    }
+
+    /// The CPV1 names the installed execution profile as its rule bundle, and
+    /// both records carry the generation horizon the Reserve will compute.
+    fn evidence_agrees(
+        &self,
+        csb1: &CommunityScopeBindingV1<'_>,
+        cpv1: &CommunityOriginalProvenanceV1<'_>,
+    ) -> bool {
+        let installed = self.plan.installation.profile.as_input();
+        let horizon = self.port.pass_horizons.map(|policy| {
+            reservation_horizons(policy.retention, policy.owners, 0).generation_micros
+        });
+        cpv1.as_input().rule_bundle_digest == installed.execution_profile_digest
+            && horizon.is_some_and(|horizon| {
+                csb1.as_input().evidence_not_after_micros == horizon
+                    && cpv1.as_input().evidence_not_after_micros == horizon
+            })
     }
 
     /// The operation of the pass the Reserve allocates: the next pass
@@ -278,12 +323,7 @@ impl BindingV1<'_> {
             .steps
             .iter()
             .any(|step| step.consumes_minted_observation);
-        let observation = self
-            .reserve
-            .minted
-            .as_ref()
-            .map(|minted| minted.reference)
-            .or(self.reused);
+        let observation = self.reserve.minted.as_ref().map(|minted| minted.reference);
         refs.extend(
             observation
                 .filter(|_| consumed)

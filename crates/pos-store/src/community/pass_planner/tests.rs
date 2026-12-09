@@ -939,7 +939,7 @@ fn the_pass_scope_records_bound_refs_rows_and_member_scopes() -> TestResult {
             expected
         );
     }
-    // Two rows that differ only in their deadline: 4.
+    // Two rows that differ only in their deadline: 3.
     let mut doubled = Port::default();
     doubled.scopes.insert(
         *artifact(21).digest().as_bytes(),
