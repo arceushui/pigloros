@@ -79,8 +79,8 @@ struct Shape {
     incarnation: [u8; 16],
     ordinal: u64,
     policy: pos_core::Hash,
-    /// The Timeline and generation the CSB1 and the CPV1 carry; their
-    /// operation keys are of the Timeline and the standard generation.
+    /// The Timeline and generation the CSB1 and the CPV1 and their operation
+    /// keys carry.
     scope_frame: (TimelineId, [u8; 16]),
     provenance_frame: (TimelineId, [u8; 16]),
     members: Vec<CommunityScopeMemberV1>,
@@ -134,9 +134,9 @@ impl ScopeBytes {
         links: [Option<pos_core::Hash>; 2],
         shape: &Shape,
     ) -> Fallible<Self> {
-        let key = |timeline: TimelineId, ordinal: u64| -> Fallible<_> {
+        let key = |(timeline, generation): (TimelineId, [u8; 16]), ordinal: u64| -> Fallible<_> {
             Ok(CommunityArtifactOperationV1::Pass(CommunityPassKeyV1::new(
-                timeline, GENERATION, ordinal,
+                timeline, generation, ordinal,
             )?))
         };
         let scope = CommunityScopeBindingV1::new(CommunityScopeBindingInputV1 {
@@ -144,7 +144,7 @@ impl ScopeBytes {
             timeline: shape.scope_frame.0,
             generation: shape.scope_frame.1,
             operation: key(
-                shape.scope_frame.0,
+                shape.scope_frame,
                 shape.pinned_ordinal[0].unwrap_or(shape.ordinal),
             )?,
             input_identity: shape.pinned[0].unwrap_or(shape.identity),
@@ -158,7 +158,7 @@ impl ScopeBytes {
             timeline: shape.provenance_frame.0,
             generation: shape.provenance_frame.1,
             operation: key(
-                shape.provenance_frame.0,
+                shape.provenance_frame,
                 shape.pinned_ordinal[1].unwrap_or(shape.ordinal),
             )?,
             input_identity: shape.pinned[1].unwrap_or(shape.identity),

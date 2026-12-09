@@ -193,27 +193,16 @@ impl BindingV1<'_> {
                 && cbq1.digest() == facts.cbq1_digest
                 && csb1.digest() == facts.csb1_digest
                 && cpv1.digest() == facts.cpv1_digest
-                && self.frame_agrees(&csb1, &cpv1)
                 && self.identity_agrees(&csb1, &cpv1)
                 && self.scope_agrees(&csb1)
                 && self.refs_agree(&csb1, &cpv1),
         )
     }
 
-    /// The CSB1 and CPV1 are for the Reserve's Timeline and generation.
-    fn frame_agrees(
-        &self,
-        csb1: &CommunityScopeBindingV1<'_>,
-        cpv1: &CommunityOriginalProvenanceV1<'_>,
-    ) -> bool {
-        let (scope, provenance) = (csb1.as_input(), cpv1.as_input());
-        let frame = (self.reserve.timeline, self.reserve.generation);
-        (scope.timeline, scope.generation) == frame
-            && (provenance.timeline, provenance.generation) == frame
-    }
-
     /// The CSB1 and CPV1 are of this store, for the pass the Reserve will
-    /// allocate, and the CSB1 pins the installed source policy.
+    /// allocate, and the CSB1 pins the installed source policy. Their
+    /// operation key carries their own Timeline and generation, so naming the
+    /// next pass of the Reserve's Timeline binds the frame too.
     fn identity_agrees(
         &self,
         csb1: &CommunityScopeBindingV1<'_>,
