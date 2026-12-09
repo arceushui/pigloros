@@ -183,14 +183,9 @@ impl BindingV1<'_> {
     }
 
     fn check_observation(&self) -> Result<(), Error> {
-        let minting = self.reused.is_none();
-        let consumes = self
-            .steps
-            .iter()
-            .any(|step| step.consumes_minted_observation);
         agree(
-            (self.reserve.minted.is_some(), self.reserve.reused) == (minting, self.reused)
-                && (minting || !consumes),
+            (self.reserve.minted.is_some(), self.reserve.reused)
+                == (self.reused.is_none(), self.reused),
         )
     }
 
