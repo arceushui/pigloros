@@ -78,12 +78,23 @@ if [[ -n ${LLVM_PROFILE_FILE:-} ]]; then
 fi
 
 set +e
-timeout --signal=TERM --kill-after=5s 30s \
+# The 30 second budget bounds the test itself, inside the container. Docker
+# create, start, stop and remove run in the daemon under whatever load the
+# host carries, so they get their own larger bound; one test that finished in
+# 0.08 s once lost the whole 30 s to that lifecycle. --preserve-status makes a
+# test that overruns exit 143, so exit 124 below always means Docker.
+readonly TEST_SECONDS=30s
+readonly DOCKER_SECONDS=180s
+timeout --signal=TERM --kill-after=5s "$DOCKER_SECONDS" \
   env -i "PATH=$RUNNER_PATH" HOME=/nonexistent "DOCKER_HOST=$DOCKER_SOCKET" \
   docker run "${docker_arguments[@]}" "$ISOLATION_IMAGE" \
+  timeout --preserve-status --signal=TERM --kill-after=5s "$TEST_SECONDS" \
   "$TEST_BINARY" --exact "$TEST_NAME" --nocapture
 status=$?
 set -e
+if [[ $status -eq 124 || $status -eq 137 ]]; then
+  echo "docker run did not finish within $DOCKER_SECONDS (exit $status)" >&2
+fi
 
 if [[ -n $profile_output ]]; then
   chmod 0600 "$profile_output"
