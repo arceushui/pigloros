@@ -4,8 +4,8 @@
 
 use super::{AdmittedSandboxProvider, SandboxAdmissionError};
 use crate::sandbox_provider_protocol::{
-    ReconciliationEvidence, ReconciliationEvidenceFields, RequestAuthority, SandboxCancelRequest,
-    SandboxCancelResponse, SandboxProviderError, SandboxProviderErrorCode,
+    ReconciliationEvidence, ReconciliationEvidenceFields, RequestAuthority, SandboxCancelRecorded,
+    SandboxCancelRequest, SandboxCancelResponse, SandboxProviderError, SandboxProviderErrorCode,
     SandboxProviderOperation, SandboxProviderProtocolError, SandboxReconcileRequest,
     SandboxReconcileResponse,
 };
@@ -170,6 +170,27 @@ impl AdmittedSandboxProvider {
                     .ok_or_else(contradiction)
             })
             .map(|check| AuthenticatedCancellation { response, check })
+    }
+
+    /// Authenticate one SCA1 against the SCQ1 whose cancellation it
+    /// acknowledges.
+    ///
+    /// The key ID is compared with the admitted manifest first, then the
+    /// signature is verified under the admitted runtime key, then the
+    /// request, attempt and AGR1 identities are checked.
+    ///
+    /// # Errors
+    /// Rejects a malformed, foreign-keyed, forged or unbound record.
+    pub fn authenticate_cancel_recorded(
+        &self,
+        bytes: &[u8],
+        request: &SandboxCancelRequest,
+    ) -> Result<SandboxCancelRecorded, SandboxAdmissionError> {
+        let recorded = SandboxCancelRecorded::from_canonical_cbor(bytes)?;
+        self.require_runtime_key_id(&recorded.runtime_attestation_key_id)?;
+        recorded.verify_signature(&self.runtime_key)?;
+        recorded.validate_for_request(request)?;
+        Ok(recorded)
     }
 
     /// Authenticate one SRY1 against the SRQ1 it answers (R15 §3.5, N8).
