@@ -9,8 +9,6 @@ use super::*;
 use crate::command::Command;
 use crate::test_support::{software_device, Failure, Installed, SoftEnv, TestResult};
 
-const WEIGHTS: [u8; 10] = [0xa1, 0x61, b'a', 0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00];
-
 fn artifacts(fixture: &Installed) -> TestResult<Vec<String>> {
     let mut names = match fs::read_dir(fixture.state_leaf().join("subject-keys.v1")) {
         Ok(entries) => entries
@@ -65,6 +63,16 @@ fn the_same_device_enrolls_the_subject_again_at_the_next_epoch() -> TestResult {
             .map(|signer| (signer.epoch, signer.keys.timeline_signing_anchor().0.epoch))
     });
     assert_eq!(anchored, Ok((2, 1)));
+    Ok(())
+}
+
+const WEIGHTS: [u8; 10] = [0xa1, 0x61, b'a', 0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00];
+
+#[test]
+fn a_second_epoch_keeps_write_and_read_working_under_the_first_signing_anchor() -> TestResult {
+    let fixture = Installed::new()?;
+    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
+    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
     let tag = pos_store::subject_data_consumer::PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
     let write = fixture.request(Command::WriteField, Some(tag));
     let read = fixture.request(Command::ReadField, Some(tag));
@@ -78,17 +86,19 @@ fn the_same_device_enrolls_the_subject_again_at_the_next_epoch() -> TestResult {
 }
 
 #[test]
-fn a_second_enrollment_reads_the_ledger_after_the_signing_key_is_verified() -> TestResult {
+fn a_corrupt_ledger_on_a_second_enrollment_refuses_the_registry() -> TestResult {
     let fixture = Installed::enrolled()?;
     fs::write(
         fixture.state_leaf().join("subject-nonce-ledger.v1"),
         b"not a ledger",
     )?;
+    let requests = fixture.device.requests().len();
     assert_eq!(
         enroll(&fixture, &mut fixture.env()),
         Err(CliError::RegistryRefused)
     );
     assert_eq!(artifacts(&fixture)?.len(), 2);
+    assert_eq!(fixture.device.requests().len(), requests);
     Ok(())
 }
 
