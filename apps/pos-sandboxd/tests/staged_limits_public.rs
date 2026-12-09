@@ -26,6 +26,7 @@ use pos_conformance::{
     ProviderConformanceCase, MEMORY_CEILING_BYTES, OUTPUT_CEILING_BYTES, TASK_CEILING,
     WATCHDOG_CEILING_MS, WORK_CEILING_BYTES,
 };
+use pos_reference::evaluator_protocol::EvaluationRequest;
 use pos_reference::provider_admission::test_support::{
     StagedImage, StagedInstallation, StagedLimits, StagedProvider,
 };
@@ -70,6 +71,32 @@ fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Each further attempt of `staged` is the first attempt's evaluation under a request identity of
+/// its own: one byte of it moves by the slot, and the digests that bind it follow.
+fn assert_slotted_attempts(staged: &StagedInstallation) -> TestResult {
+    let first = EvaluationRequest::from_canonical_cbor(staged.evaluation())?;
+    let further = staged.further_attempts();
+    assert_eq!(further.len(), 2);
+    let mut requests = vec![staged.request().to_vec()];
+    for (slot, attempt) in (1_u8..).zip(further) {
+        let evaluation = EvaluationRequest::from_canonical_cbor(&attempt.evaluation)?;
+        assert_eq!(evaluation.request_id[13], first.request_id[13] + slot);
+        assert_eq!(evaluation.request_id[..13], first.request_id[..13]);
+        assert_eq!(evaluation.request_id[14..], first.request_id[14..]);
+        assert_eq!(evaluation.request_digest, evaluation.digest()?);
+        assert_ne!(evaluation.request_digest, first.request_digest);
+        assert_eq!(
+            evaluation.fixture_bundle_digest,
+            first.fixture_bundle_digest
+        );
+        requests.push(attempt.request.clone());
+    }
+    requests.sort();
+    requests.dedup();
+    assert_eq!(requests.len(), 3);
+    Ok(())
+}
+
 /// The effective ELM1 limits of the case that `limits` stages, read from the
 /// production execute path, and the staged SPX1 request.
 fn staged_effective_limits(
@@ -105,8 +132,9 @@ fn staged_effective_limits(
         installation: &spi1,
         key_file_name: KEY_FILE,
     };
-    let staged = StagedInstallation::stage_provider_execution_limited(&provider, limits)
+    let staged = StagedInstallation::stage_provider_execution_limited(&provider, limits, 3)
         .map_err(|error| error.to_string())?;
+    assert_slotted_attempts(&staged)?;
     let ledger = StagingLedger::new(StagingLimits {
         aggregate_bytes: 512 * 1024 * 1024,
     });

@@ -21,9 +21,29 @@
 //! - `execute<TAB>unreportable`, an execution whose signed records cannot be
 //!   reported.
 //!
-//! The control options `--cancel-before-release` and `--cancel-running` cancel the
-//! attempt and report the plain rows above followed by the row
-//! `act<TAB>ACT<TAB>delivered`, which the guest collector moves to its own file.
+//! The control options `--cancel-before-release` and `--cancel-running` send a cancellation
+//! request, and `--revoke-running` revokes the provider and sends none. Each reports the plain
+//! rows above followed by the row `act<TAB>ACT<TAB>delivered`, which the guest collector moves
+//! to its own file. `--revoke-running` adds the row
+//! `revoke<TAB>AGR1<TAB>RCU1_REQUEST<TAB>RCA1_DIGEST<TAB>cancelled`, which binds the
+//! cancellation to the revocation request and its authenticated acknowledgement.
+//!
+//! The admission options `--revoked-admission` and `--missing-host-feature` run no exchange.
+//! They report that the staged installation's provider admission is refused, as the rows
+//! `execute<TAB>refused<TAB>CODE`, `request<TAB>REQUEST_ID` (the staged request's identity)
+//! and the act row.
+//!
+//! The option `--broker-kill` kills the running provider once the adapter runs. The selector then
+//! has no SPY1, only the provider's closed terminal, so it reports `execute<TAB>executed`, the
+//! outcome `UnavailableAfterAdmission`, no events, the attempt's AGR1 and the act row. It needs
+//! the qualified evidence profile.
+//!
+//! The option `--concurrent=N` runs the `N` attempts that the stager exported to
+//! `EXPORT_DIRECTORY/attempt-1` to `attempt-N` at once, each against the one provider, and
+//! reports every row of attempt `K` as `K<TAB>ROW`, with the row
+//! `K<TAB>interval<TAB>START_NS<TAB>END_NS<TAB>ATTEMPT_HEX32` (the monotonic nanoseconds since the
+//! run began at which the attempt's exchange started and at which it ended, and the attempt id)
+//! after them.
 //!
 //! A provider that does not execute is an outcome, not an error: the guest
 //! checker judges every line.
@@ -32,22 +52,26 @@ use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs;
 use std::io::{Cursor, Write};
-use std::num::NonZeroU64;
-use std::path::Path;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Barrier;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pos_reference::evaluator_protocol::EvaluationRequest;
 use pos_reference::provider_transport::guest::{
-    GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution, GuestInstantClock,
-    GuestProviderClient,
+    admission_refusal, GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution,
+    GuestInstantClock, GuestProviderClient,
 };
+use pos_reference::sandbox_provider_protocol::{SandboxExecuteRequest, SandboxProviderErrorCode};
 use pos_reference::selector::installation::authority::{
     AdmittedSelectorProvider, AuthenticatedSelectorBootstrap,
 };
 use pos_reference::selector::installation::InstalledSelectorState;
 
-use super::{report_line, ConformanceError};
+use super::{concurrent_attempts, report_line, ConformanceError};
+use crate::hex::lower_hex;
 use crate::{MainProcess, TransientServiceUnitName};
 
 mod cancel;
@@ -55,6 +79,7 @@ mod input_failure;
 mod provider_death;
 mod qualified;
 mod released;
+mod revoke;
 
 use self::released::Exchange;
 
@@ -64,6 +89,8 @@ pub(super) const SPX1_FILE: &str = "spx1";
 pub(super) const EVALUATION_FILE: &str = "evaluation";
 /// The file of the EAI1 input.
 pub(super) const INPUT_FILE: &str = "input";
+/// The prefix of the directory of each attempt of a concurrent run, followed by its number from 1.
+pub(super) const ATTEMPT_DIRECTORY: &str = "attempt-";
 
 /// The staged execution is the installation's case 0.
 const CASE_ORDINAL: u16 = 0;
@@ -74,6 +101,7 @@ const EXECUTE_WINDOW: Duration = Duration::from_mins(2);
 /// One execute run's files and provider process, read from its arguments.
 #[derive(Debug)]
 struct ExecuteCase {
+    directory: PathBuf,
     spx1: Vec<u8>,
     evaluation: EvaluationRequest,
     input: Vec<u8>,
@@ -86,12 +114,15 @@ struct ExecuteCase {
 enum ExecuteAction {
     Qualified(QualifiedAction),
     Control(ControlCase),
+    Admission(AdmissionCase),
+    Concurrent(NonZeroUsize),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QualifiedAction {
     Signed(SignedCase),
     ProviderDeath,
+    BrokerKill,
 }
 
 /// A conformance case that acts on the attempt and reports the plain exchange rows.
@@ -99,6 +130,24 @@ enum QualifiedAction {
 enum ControlCase {
     CancelBeforeRelease,
     CancelRunning,
+    RevokeRunning,
+}
+
+/// A conformance case whose provider admission is refused before any attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdmissionCase {
+    RevokedAdmission,
+    MissingHostFeature,
+}
+
+impl AdmissionCase {
+    /// The act the case delivers.
+    const fn act(self) -> &'static str {
+        match self {
+            Self::RevokedAdmission => "revoke-fixture",
+            Self::MissingHostFeature => "missing-feature",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,15 +168,34 @@ impl ExecuteCase {
     /// evaluation does not decode.
     fn from_arguments(arguments: &[OsString]) -> Result<Self, ConformanceError> {
         let (directory, main_pid, action) = parse_arguments(arguments)?;
-        let evaluation = fs::read(directory.join(EVALUATION_FILE))?;
+        let first = match action {
+            Some(ExecuteAction::Concurrent(_)) => directory.join(attempt_directory(1)),
+            _ => directory.to_path_buf(),
+        };
+        Self::read(&first, directory, main_pid, action)
+    }
+
+    /// The files of one attempt in `files`, of the run whose export directory is `directory`.
+    fn read(
+        files: &Path,
+        directory: &Path,
+        main_pid: NonZeroU64,
+        action: Option<ExecuteAction>,
+    ) -> Result<Self, ConformanceError> {
+        let evaluation = fs::read(files.join(EVALUATION_FILE))?;
         Ok(Self {
-            spx1: fs::read(directory.join(SPX1_FILE))?,
+            directory: directory.to_path_buf(),
+            spx1: fs::read(files.join(SPX1_FILE))?,
             evaluation: EvaluationRequest::from_canonical_cbor(&evaluation).map_err(refused)?,
-            input: fs::read(directory.join(INPUT_FILE))?,
+            input: fs::read(files.join(INPUT_FILE))?,
             main_pid,
             action,
         })
     }
+}
+
+fn attempt_directory(number: usize) -> String {
+    format!("{ATTEMPT_DIRECTORY}{number}")
 }
 
 fn parse_arguments(
@@ -160,6 +228,15 @@ impl ExecuteAction {
     }
 
     fn from_flag(flag: &OsString) -> Option<Self> {
+        let attempts = flag
+            .to_str()
+            .and_then(|text| text.strip_prefix("--concurrent="))
+            .and_then(concurrent_attempts)
+            .and_then(|count| NonZeroUsize::new(usize::from(count)));
+        attempts.map(Self::Concurrent).or_else(|| Self::named(flag))
+    }
+
+    fn named(flag: &OsString) -> Option<Self> {
         [
             ("--qualify", Self::signed(SignedCase::Run)),
             ("--cancel", Self::signed(SignedCase::Cancel)),
@@ -167,6 +244,10 @@ impl ExecuteAction {
             (
                 "--provider-death",
                 Self::Qualified(QualifiedAction::ProviderDeath),
+            ),
+            (
+                "--broker-kill",
+                Self::Qualified(QualifiedAction::BrokerKill),
             ),
             ("--signal-adapter", Self::signed(SignedCase::SignalAdapter)),
             (
@@ -176,6 +257,18 @@ impl ExecuteAction {
             (
                 "--cancel-running",
                 Self::Control(ControlCase::CancelRunning),
+            ),
+            (
+                "--revoke-running",
+                Self::Control(ControlCase::RevokeRunning),
+            ),
+            (
+                "--revoked-admission",
+                Self::Admission(AdmissionCase::RevokedAdmission),
+            ),
+            (
+                "--missing-host-feature",
+                Self::Admission(AdmissionCase::MissingHostFeature),
             ),
         ]
         .into_iter()
@@ -214,6 +307,9 @@ trait Environment: Sync {
     ) -> Result<Self::Client, ConformanceError>;
 
     fn runtime_digest(&self, admitted: &AdmittedSelectorProvider) -> [u8; 32];
+
+    /// The SPE1 code that matches why the installed provider's admission is refused.
+    fn admission_refusal(&self) -> Result<SandboxProviderErrorCode, ConformanceError>;
 
     fn observe_runtime(&self) -> Result<provider_death::ManagerIdentity, ConformanceError>;
 
@@ -269,6 +365,13 @@ impl Environment for Installed {
 
     fn runtime_digest(&self, admitted: &AdmittedSelectorProvider) -> [u8; 32] {
         admitted.provider().manifest().binary_digest
+    }
+
+    fn admission_refusal(&self) -> Result<SandboxProviderErrorCode, ConformanceError> {
+        InstalledSelectorState::open()
+            .and_then(InstalledSelectorState::authenticate_bootstrap)
+            .map_err(ConformanceError::from)
+            .and_then(refusal_of)
     }
 
     fn observe_runtime(&self) -> Result<provider_death::ManagerIdentity, ConformanceError> {
@@ -331,10 +434,22 @@ fn run_with<Host: Environment>(
     let case = ExecuteCase::from_arguments(arguments)?;
     match case.action {
         None => run_historical(host, case, report),
-        Some(ExecuteAction::Control(control)) => run_control(host, case, control, report),
-        Some(ExecuteAction::Qualified(action)) => {
-            run_qualified(host, qualified, case, action, report)
-        }
+        Some(action) => run_action(host, qualified, case, action, report),
+    }
+}
+
+fn run_action<Host: Environment>(
+    host: &Host,
+    qualified: bool,
+    case: ExecuteCase,
+    action: ExecuteAction,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    match action {
+        ExecuteAction::Control(control) => run_control(host, case, control, report),
+        ExecuteAction::Admission(admission) => run_admission(host, &case, admission, report),
+        ExecuteAction::Concurrent(attempts) => run_concurrent(host, &case, attempts.get(), report),
+        ExecuteAction::Qualified(action) => run_qualified(host, qualified, case, action, report),
     }
 }
 
@@ -351,6 +466,12 @@ fn run_qualified<Host: Environment>(
         ));
     }
     QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
+}
+
+fn refusal_of(
+    bootstrap: AuthenticatedSelectorBootstrap,
+) -> Result<SandboxProviderErrorCode, ConformanceError> {
+    admission_refusal(bootstrap).map_err(refused)
 }
 
 fn admit_provider() -> Result<AdmittedSelectorProvider, ConformanceError> {
@@ -411,25 +532,170 @@ fn run_control<Host: Environment>(
         },
     };
     let mut input = Cursor::new(case.input);
-    let (act, execution) = match control {
-        ControlCase::CancelBeforeRelease => (
-            "cancel-before-release",
-            cancel::execute_before_release(&exchange, &mut input),
-        ),
-        ControlCase::CancelRunning => (
-            "cancel",
-            cancel::execute(&exchange, &mut input, |unit, exchanged| {
-                host.wait_for_started_adapter(unit, exchanged)
-            }),
-        ),
-    };
-    let mut execution = execution?;
+    let (act, mut execution, rows) =
+        control_execution(host, &exchange, &admitted, control, &mut input)?;
     execution
         .report()
         .map_err(refused)?
         .into_iter()
         .chain([format!("act\t{act}\tdelivered")])
+        .chain(rows)
         .try_for_each(|line| report_line(report, &line))
+}
+
+fn control_execution<Host: Environment>(
+    host: &Host,
+    exchange: &Exchange<'_, Host::Client>,
+    admitted: &AdmittedSelectorProvider,
+    control: ControlCase,
+    input: &mut Cursor<Vec<u8>>,
+) -> Result<(&'static str, GuestExecution, Vec<String>), ConformanceError> {
+    let wait = |unit: &TransientServiceUnitName, exchanged: &AtomicBool| {
+        host.wait_for_started_adapter(unit, exchanged)
+    };
+    match control {
+        ControlCase::CancelBeforeRelease => cancel::execute_before_release(exchange, input)
+            .map(|execution| ("cancel-before-release", execution, Vec::new())),
+        ControlCase::CancelRunning => cancel::execute(exchange, input, wait)
+            .map(|execution| ("cancel", execution, Vec::new())),
+        ControlCase::RevokeRunning => revoke::execute(exchange, admitted, input, wait)
+            .map(|(execution, revoked)| ("revoke", execution, vec![revoked.row()])),
+    }
+}
+
+fn run_admission<Host: Environment>(
+    host: &Host,
+    case: &ExecuteCase,
+    admission: AdmissionCase,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    let act = admission.act();
+    let code = host.admission_refusal()?;
+    let request = SandboxExecuteRequest::from_canonical_cbor(&case.spx1).map_err(refused)?;
+    [
+        format!("execute\trefused\t{code:?}"),
+        format!("request\t{}", lower_hex(&request.request.request_id)),
+        format!("act\t{act}\tdelivered"),
+    ]
+    .iter()
+    .try_for_each(|line| report_line(report, line))
+}
+
+/// One attempt's report rows and the monotonic nanoseconds, since the run began, at which it was
+/// released and at which it ended.
+type AttemptRun = (Vec<String>, u128, u128);
+
+/// The time between the starts of two consecutive attempts of a concurrent run. The attempts of one
+/// run are held long enough to overlap despite it, and their terminal captures, each of which has
+/// one second to finish, do not all fall due at the same moment.
+pub(super) const ATTEMPT_SPACING: Duration = Duration::from_secs(1);
+
+/// Run one attempt of a concurrent run once every attempt is prepared, and its `delay` after that.
+fn concurrent_attempt<Host: Environment>(
+    host: &Host,
+    case: ExecuteCase,
+    (release, origin, delay): (&Barrier, Instant, Duration),
+) -> Result<AttemptRun, ConformanceError> {
+    let prepared = catch_unwind(AssertUnwindSafe(|| admit_case(host, &case, false)));
+    release.wait();
+    std::thread::sleep(delay);
+    let (admitted, grant, client) = prepared.unwrap_or_else(|stopped| resume_unwind(stopped))?;
+    let started = origin.elapsed().as_nanos();
+    let lines = client.execute_report(
+        admitted.provider(),
+        &grant,
+        &GuestExecuteJob {
+            evaluation: &case.evaluation,
+            spx1: &case.spx1,
+        },
+        &mut Cursor::new(case.input),
+        &GuestInstantClock::start(),
+        EXECUTE_WINDOW,
+    );
+    Ok((lines, started, origin.elapsed().as_nanos()))
+}
+
+fn read_attempts(
+    case: &ExecuteCase,
+    attempts: usize,
+) -> Result<Vec<ExecuteCase>, ConformanceError> {
+    (1..=attempts)
+        .map(|number| {
+            let files = case.directory.join(attempt_directory(number));
+            ExecuteCase::read(&files, &case.directory, case.main_pid, case.action)
+        })
+        .collect()
+}
+
+/// Run every attempt at once on its own thread, and give what each of them returned.
+fn run_attempts<Host: Environment>(
+    host: &Host,
+    cases: Vec<ExecuteCase>,
+) -> Vec<std::thread::Result<Result<AttemptRun, ConformanceError>>> {
+    let release = Barrier::new(cases.len());
+    let origin = Instant::now();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = cases
+            .into_iter()
+            .zip(0_u32..)
+            .map(|(attempt, index)| {
+                let release = &release;
+                let delay = ATTEMPT_SPACING.saturating_mul(index);
+                scope.spawn(move || concurrent_attempt(host, attempt, (release, origin, delay)))
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(std::thread::ScopedJoinHandle::join)
+            .collect()
+    })
+}
+
+/// The rows of attempt `number`, each led by the number, with its interval and attempt identity
+/// last.
+fn attempt_rows(
+    number: usize,
+    identity: &str,
+    outcome: std::thread::Result<Result<AttemptRun, ConformanceError>>,
+) -> Result<Vec<String>, ConformanceError> {
+    outcome
+        .map_err(|_| refused("a concurrent attempt stopped unexpectedly"))
+        .and_then(std::convert::identity)
+        .map(|(lines, started, ended)| {
+            lines
+                .into_iter()
+                .chain([format!("interval\t{started}\t{ended}\t{identity}")])
+                .map(|line| format!("{number}\t{line}"))
+                .collect()
+        })
+}
+
+fn run_concurrent<Host: Environment>(
+    host: &Host,
+    case: &ExecuteCase,
+    attempts: usize,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    let cases = read_attempts(case, attempts)?;
+    let identities = cases
+        .iter()
+        .map(attempt_identity)
+        .collect::<Result<Vec<_>, _>>()?;
+    (1..)
+        .zip(identities)
+        .zip(run_attempts(host, cases))
+        .try_for_each(|((number, identity), outcome)| {
+            attempt_rows(number, &identity, outcome)
+                .and_then(|rows| rows.iter().try_for_each(|row| report_line(report, row)))
+        })
+}
+
+/// The attempt identity of the case's SPX1 request as lower-case hex, the name of the attempt's
+/// unit after its prefix.
+fn attempt_identity(case: &ExecuteCase) -> Result<String, ConformanceError> {
+    SandboxExecuteRequest::from_canonical_cbor(&case.spx1)
+        .map(|request| lower_hex(&request.attempt_id))
+        .map_err(refused)
 }
 
 struct QualifiedExecute<'host, Host: Environment> {
@@ -471,8 +737,8 @@ impl<'host, Host: Environment> QualifiedExecute<'host, Host> {
         };
         let input = Cursor::new(case.input);
         match action {
-            QualifiedAction::ProviderDeath => self.write_interruption(&job, input, pid, report),
             QualifiedAction::Signed(action) => self.write_signed(&job, input, pid, action, report),
+            interruption => self.write_interruption(&job, input, pid, interruption, report),
         }
     }
 
@@ -481,6 +747,7 @@ impl<'host, Host: Environment> QualifiedExecute<'host, Host> {
         job: &GuestExecuteJob<'_>,
         mut input: Cursor<Vec<u8>>,
         pid: u32,
+        action: QualifiedAction,
         report: &mut impl Write,
     ) -> Result<(), ConformanceError> {
         let lines = provider_death::execute(
@@ -491,9 +758,17 @@ impl<'host, Host: Environment> QualifiedExecute<'host, Host> {
             &mut input,
             (pid, self.host.runtime_digest(&self.admitted)),
             || self.host.observe_runtime(),
-            |unit, exchanged| self.host.wait_for_adapter(unit, exchanged),
+            |unit, exchanged| {
+                if action == QualifiedAction::BrokerKill {
+                    self.host.wait_for_started_adapter(unit, exchanged)
+                } else {
+                    self.host.wait_for_adapter(unit, exchanged)
+                }
+            },
         )?;
-        lines.iter().try_for_each(|line| report_line(report, line))
+        interruption_rows(action, lines)
+            .iter()
+            .try_for_each(|line| report_line(report, line))
     }
 
     fn write_signed(
@@ -517,6 +792,24 @@ impl<'host, Host: Environment> QualifiedExecute<'host, Host> {
             .host
             .check(&self.admitted, &self.grant, &execution, pid, action)?;
         write_verified_report(&mut execution, verified, action, report)
+    }
+}
+
+/// The report of an interrupted exchange: its own rows, or for a broker kill the rows of a result
+/// that the selector could not read, with the act.
+fn interruption_rows(action: QualifiedAction, lines: [String; 3]) -> Vec<String> {
+    match action {
+        QualifiedAction::BrokerKill => {
+            let [_, _, agr1] = lines;
+            vec![
+                "execute\texecuted".to_owned(),
+                "outcome\tUnavailableAfterAdmission".to_owned(),
+                "events\t".to_owned(),
+                agr1,
+                "act\tbroker-kill\tdelivered".to_owned(),
+            ]
+        }
+        _ => lines.into(),
     }
 }
 

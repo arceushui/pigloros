@@ -60,6 +60,23 @@ const EXECUTE_MODE: &str = "execute";
 /// The first argument that selects production endpoint recovery.
 const RECOVER_ENDPOINTS_MODE: &str = "recover-endpoints";
 
+/// The most attempts of one concurrent run.
+const MAX_ATTEMPTS: u8 = 8;
+
+/// Whether `text` has only ASCII digits (no sign, no space) and no leading zero, which also
+/// refuses zero itself. The empty text passes here and fails to parse.
+fn is_canonical(text: &str) -> bool {
+    text.bytes().all(|byte| byte.is_ascii_digit()) && !text.starts_with('0')
+}
+
+/// The count of a concurrent run: a canonical 2 to [`MAX_ATTEMPTS`].
+fn concurrent_attempts(count: &str) -> Option<u8> {
+    is_canonical(count)
+        .then(|| count.parse().ok())
+        .flatten()
+        .filter(|attempts| (2..=MAX_ATTEMPTS).contains(attempts))
+}
+
 /// The fixed nonzero `AttemptId` of every evidence case.
 const ATTEMPT_ID: [u8; 16] = *b"pigloros-444-evd";
 
@@ -93,14 +110,15 @@ pub enum ConformanceError {
     #[error(
         "usage: pos-sandboxd-conformance stage IMAGE CERTIFICATE_DER KEY_DESCRIPTION ADAPTER \
          SPI1 KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES TASKS WATCHDOG_MS \
-         OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION] [ADAPTER_ARGUMENT...]"
+         OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION] \
+         [--host-feature-failed|--revoked-reviewer-key=FILE] [ADAPTER_ARGUMENT...]"
     )]
     StageUsage,
     /// The execute arguments do not select a valid fixture and provider process.
     #[error(
         "usage: pos-sandboxd-conformance execute EXPORT_DIRECTORY MAIN_PID \
-         [--cancel|--cancel-before-release|--cancel-running|--fail-input|--provider-death|\
-         --qualify|--signal-adapter]"
+         [--cancel|--cancel-before-release|--cancel-running|--fail-input|--missing-host-feature|\
+         --provider-death|--qualify|--revoke-running|--revoked-admission|--signal-adapter]"
     )]
     ExecuteUsage,
     /// The endpoint-recovery mode has unexpected arguments.
