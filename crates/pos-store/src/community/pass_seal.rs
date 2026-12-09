@@ -656,15 +656,17 @@ fn seal_pass(
         .records
         .as_ref()
         .map(CommunityAnnotationRecordsV1::manifest_digest);
-    let roots = CommunityEvidenceRootsV1 {
-        presentation_trace: trace_root,
-        replay_recording: Some(replay_recording_digest),
-    };
-    let bundle = dependency_bundle(&reservation, candidate, (roots, shared_counts))?;
-    let result = sealed_result(
+    let (bundle, result) = sealed_pair(
         &reservation,
         candidate,
-        (&bundle, manifest_digest, replay_recording_digest),
+        (
+            CommunityEvidenceRootsV1 {
+                presentation_trace: trace_root,
+                replay_recording: Some(replay_recording_digest),
+            },
+            shared_counts,
+        ),
+        (manifest_digest, replay_recording_digest),
     )?;
     Ok(CommunitySealedPassV1 {
         result_digest: result.digest(),
@@ -678,6 +680,22 @@ fn seal_pass(
         omissions: plan.omissions,
         retained: plan.retained,
     })
+}
+
+/// The CPD1 and the CPS1 that names it.
+fn sealed_pair<'a>(
+    reservation: &CommunityReservationInputV1,
+    candidate: &CommunitySealCandidateV1<'a>,
+    bundle_parts: (CommunityEvidenceRootsV1, CommunitySharedCountsV1),
+    (manifest_digest, replay_recording_digest): (Option<Hash>, Hash),
+) -> Result<(CommunityDependencyBundleV1<'a>, CommunitySealedResultV1<'a>), Error> {
+    let bundle = dependency_bundle(reservation, candidate, bundle_parts)?;
+    let result = sealed_result(
+        reservation,
+        candidate,
+        (&bundle, manifest_digest, replay_recording_digest),
+    )?;
+    Ok((bundle, result))
 }
 
 /// The CPD1 over the candidate, the evidence roots and the shared counts.
