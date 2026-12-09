@@ -92,9 +92,9 @@ use pos_core::community_lifecycle::{
     CommunityDigestListV1, CommunityEvidenceRootsV1, CommunityFactualBindingV1,
     CommunityGraphCountsV1, CommunityGraphRootInputV1, CommunityGraphRootV1,
     CommunityLifecycleErrorV1 as Error, CommunityNativeNodeKindV1, CommunityNativeNodeReferenceV1,
-    CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityReservationV1,
-    CommunitySealedResultInputV1, CommunitySealedResultV1, CommunitySharedCountsV1,
-    CommunityStateRevisionV1, COMMUNITY_CONTROL_OPERATIONS_V1,
+    CommunityNativeNodeReferencesV1, CommunityNativeNodeV1, CommunityReservationInputV1,
+    CommunityReservationV1, CommunitySealedResultInputV1, CommunitySealedResultV1,
+    CommunitySharedCountsV1, CommunityStateRevisionV1, COMMUNITY_CONTROL_OPERATIONS_V1,
     COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_SHARED_RECORD_LIMITS_V1,
 };
 use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
@@ -656,34 +656,16 @@ fn seal_pass(
         .records
         .as_ref()
         .map(CommunityAnnotationRecordsV1::manifest_digest);
-    let bundle = CommunityDependencyBundleV1::new(CommunityDependencyBundleInputV1 {
-        pass_key: reservation.pass_key,
-        native_producer_ordinal: reservation.native_producer_ordinal,
-        graph_root_digest: candidate.graph_root_digest,
-        factual_binding: candidate.factual_binding,
-        required_node_digests: candidate.required_node_digests,
-        optional_evidence_roots: CommunityEvidenceRootsV1 {
-            presentation_trace: trace_root,
-            replay_recording: Some(replay_recording_digest),
-        },
-        shared_counts,
-        graph_counts: candidate.graph_counts,
-        evidence_not_after_micros: reservation.evidence_not_after_micros,
-    })?;
-    let result = CommunitySealedResultV1::new(CommunitySealedResultInputV1 {
-        pass_key: reservation.pass_key,
-        reservation_digest: CommunityReservationV1::new(reservation)?.digest(),
-        invocation_step_digests: candidate.invocation_step_digests,
-        event_draft_vector_digest: candidate.event_draft_vector_digest,
-        event_draft_manifest_digest: candidate.event_draft_manifest_digest,
-        new_revision_digests: candidate.new_revision_digests,
-        new_member_progress_digests: candidate.new_member_progress_digests,
-        candidate_head_digest: candidate.candidate_head_digest,
-        dependency_bundle_digest: bundle.digest(),
-        annotation_manifest_digest: manifest_digest,
-        replay_recording_digest,
-        evidence_not_after_micros: reservation.evidence_not_after_micros,
-    })?;
+    let roots = CommunityEvidenceRootsV1 {
+        presentation_trace: trace_root,
+        replay_recording: Some(replay_recording_digest),
+    };
+    let bundle = dependency_bundle(&reservation, candidate, (roots, shared_counts))?;
+    let result = sealed_result(
+        &reservation,
+        candidate,
+        (&bundle, manifest_digest, replay_recording_digest),
+    )?;
     Ok(CommunitySealedPassV1 {
         result_digest: result.digest(),
         dependency_bundle_digest: bundle.digest(),
@@ -695,6 +677,51 @@ fn seal_pass(
         shared_counts,
         omissions: plan.omissions,
         retained: plan.retained,
+    })
+}
+
+/// The CPD1 over the candidate, the evidence roots and the shared counts.
+fn dependency_bundle<'a>(
+    reservation: &CommunityReservationInputV1,
+    candidate: &CommunitySealCandidateV1<'a>,
+    (optional_evidence_roots, shared_counts): (CommunityEvidenceRootsV1, CommunitySharedCountsV1),
+) -> Result<CommunityDependencyBundleV1<'a>, Error> {
+    CommunityDependencyBundleV1::new(CommunityDependencyBundleInputV1 {
+        pass_key: reservation.pass_key,
+        native_producer_ordinal: reservation.native_producer_ordinal,
+        graph_root_digest: candidate.graph_root_digest,
+        factual_binding: candidate.factual_binding,
+        required_node_digests: candidate.required_node_digests,
+        optional_evidence_roots,
+        shared_counts,
+        graph_counts: candidate.graph_counts,
+        evidence_not_after_micros: reservation.evidence_not_after_micros,
+    })
+}
+
+/// The CPS1 over the candidate and the CPD1's digest.
+fn sealed_result<'a>(
+    reservation: &CommunityReservationInputV1,
+    candidate: &CommunitySealCandidateV1<'a>,
+    (bundle, annotation_manifest_digest, replay_recording_digest): (
+        &CommunityDependencyBundleV1<'_>,
+        Option<Hash>,
+        Hash,
+    ),
+) -> Result<CommunitySealedResultV1<'a>, Error> {
+    CommunitySealedResultV1::new(CommunitySealedResultInputV1 {
+        pass_key: reservation.pass_key,
+        reservation_digest: CommunityReservationV1::new(*reservation)?.digest(),
+        invocation_step_digests: candidate.invocation_step_digests,
+        event_draft_vector_digest: candidate.event_draft_vector_digest,
+        event_draft_manifest_digest: candidate.event_draft_manifest_digest,
+        new_revision_digests: candidate.new_revision_digests,
+        new_member_progress_digests: candidate.new_member_progress_digests,
+        candidate_head_digest: candidate.candidate_head_digest,
+        dependency_bundle_digest: bundle.digest(),
+        annotation_manifest_digest,
+        replay_recording_digest,
+        evidence_not_after_micros: reservation.evidence_not_after_micros,
     })
 }
 
