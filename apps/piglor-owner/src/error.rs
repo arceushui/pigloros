@@ -55,13 +55,11 @@ pub enum CliError {
     ReadRefused,
     /// The process could not be hardened.
     HardeningFailed,
-    /// The command is not built into this executable yet.
-    NotImplemented,
 }
 
 impl CliError {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 24] = [
         Self::MissingCommand,
         Self::UnknownCommand,
         Self::MissingArgument,
@@ -86,7 +84,6 @@ impl CliError {
         Self::WriteRefused,
         Self::ReadRefused,
         Self::HardeningFailed,
-        Self::NotImplemented,
     ];
 
     /// The fixed text after `error: `.
@@ -117,7 +114,6 @@ impl CliError {
             Self::WriteRefused => "write refused",
             Self::ReadRefused => "read refused",
             Self::HardeningFailed => "process hardening failed",
-            Self::NotImplemented => "not implemented in this build",
         }
     }
 
@@ -204,13 +200,12 @@ mod tests {
             CliError::WriteRefused => (21, 1),
             CliError::ReadRefused => (22, 1),
             CliError::HardeningFailed => (23, 1),
-            CliError::NotImplemented => (24, 1),
         }
     }
 
     #[test]
     fn all_lists_every_kind_once_in_order() {
-        assert_eq!(CliError::ALL.len(), 25);
+        assert_eq!(CliError::ALL.len(), 24);
         for (position, kind) in CliError::ALL.iter().enumerate() {
             assert_eq!(expected(*kind).0, position);
         }
@@ -237,10 +232,6 @@ mod tests {
             assert_eq!(kind.line(), format!("error: {}\n", kind.text()));
             assert_eq!(kind.to_string(), kind.text());
         }
-        assert_eq!(
-            CliError::NotImplemented.line(),
-            "error: not implemented in this build\n"
-        );
     }
 
     #[test]
