@@ -166,10 +166,15 @@ mod tests {
         assert_eq!(env.stdout, b"ab");
     }
 
-    struct Broken;
+    struct Broken(bool);
 
     impl Read for Broken {
-        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 {
+                buffer[..2].copy_from_slice(b"zz");
+                return Ok(2);
+            }
+            self.0 = true;
             Err(std::io::Error::other("broken"))
         }
     }
@@ -199,7 +204,7 @@ mod tests {
         assert_eq!(read_bounded(&b"ab"[..], 4).as_deref(), Ok(&b"ab".to_vec()));
         assert_eq!(read_bounded(&b""[..], 0).as_deref(), Ok(&Vec::new()));
         assert_eq!(
-            read_bounded(Broken, 4).err(),
+            read_bounded(Broken(false), 4).err(),
             Some(CliError::InputUnreadable)
         );
         let mut interrupted = Interrupted(0);
