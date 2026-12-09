@@ -103,6 +103,15 @@ fn host(path: &str) -> ErasureExecutionHostV1 {
     ))
 }
 
+/// A host that writes as the offline writer of the store's binding.
+fn writer(path: &str) -> ErasureExecutionHostV1 {
+    let mut host = host(path);
+    must(crate::mode_profile::attach_offline_writer_v1(
+        host.gateway_mode_binding(),
+    ));
+    host
+}
+
 fn provision(path: &str, text: &str) -> io::Result<()> {
     provision_world_bodies_on_host(&mut host(path), text)
 }
@@ -128,7 +137,7 @@ fn events(path: &str) -> Vec<Event> {
 
 /// Open the Timeline by its identity, as the command does.
 fn open_timeline(path: &str) {
-    drop(must(host(path).command_sender().and_then(
+    drop(must(writer(path).command_sender().and_then(
         |mut commands| {
             commands.open_root_timeline(world_bodies_timeline(), WORLD_BODIES_TIMELINE_NAME)
         },
@@ -146,7 +155,7 @@ fn append_raw(path: &str, count: usize, (event_type, payload): (&str, &[u8])) {
         CanonicalBytes::from_vec(payload.to_vec()),
     );
     let drafts = vec![draft; count];
-    drop(must(host(path).command_sender().and_then(
+    drop(must(writer(path).command_sender().and_then(
         |mut commands| commands.append_bounded(timeline, &drafts, u64::MAX),
     )));
 }
@@ -204,7 +213,7 @@ fn a_document_lists_distinct_bodies_in_any_order() {
 #[test]
 fn a_document_names_canonical_upper_case_ulids() {
     for text in [
-        body(1).to_lowercase(),
+        body(10).to_lowercase(),
         "not-a-ulid".to_owned(),
         String::new(),
         body(1)[1..].to_owned(),
@@ -303,7 +312,7 @@ fn a_record_that_is_not_canonical_is_refused() {
     for payload in [
         raw("WBD1", 1, &[body(2), body(1)]),
         raw("WBD1", 1, &[body(1), body(1)]),
-        raw("WBD1", 1, &[body(1).to_lowercase()]),
+        raw("WBD1", 1, &[body(10).to_lowercase()]),
         raw("WBD1", 1, &[]),
         raw("WBD1", 1, &many),
         raw("WBD2", 1, &one),
