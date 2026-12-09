@@ -21,6 +21,10 @@
 //! - `execute<TAB>unreportable`, an execution whose signed records cannot be
 //!   reported.
 //!
+//! The control options `--cancel-before-release` and `--cancel-running` cancel the
+//! attempt and report the plain rows above followed by the row
+//! `act<TAB>ACT<TAB>delivered`, which the guest collector moves to its own file.
+//!
 //! A provider that does not execute is an outcome, not an error: the guest
 //! checker judges every line.
 
@@ -52,6 +56,8 @@ mod provider_death;
 mod qualified;
 mod released;
 
+use self::released::Exchange;
+
 /// The file the stager writes the SPX1 request to, and this mode reads.
 pub(super) const SPX1_FILE: &str = "spx1";
 /// The file of the EVR1 evaluation.
@@ -72,14 +78,27 @@ struct ExecuteCase {
     evaluation: EvaluationRequest,
     input: Vec<u8>,
     main_pid: NonZeroU64,
-    /// The qualification option, if any: without one the exchange is the plain historical one.
+    /// The case option, if any: without one the exchange is the plain historical one.
     action: Option<ExecuteAction>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ExecuteAction {
+    Qualified(QualifiedAction),
+    Control(ControlCase),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QualifiedAction {
     Signed(SignedCase),
     ProviderDeath,
+}
+
+/// A conformance case that acts on the attempt and reports the plain exchange rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ControlCase {
+    CancelBeforeRelease,
+    CancelRunning,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,13 +155,28 @@ impl ExecuteAction {
         }
     }
 
+    const fn signed(case: SignedCase) -> Self {
+        Self::Qualified(QualifiedAction::Signed(case))
+    }
+
     fn from_flag(flag: &OsString) -> Option<Self> {
         [
-            ("--qualify", Self::Signed(SignedCase::Run)),
-            ("--cancel", Self::Signed(SignedCase::Cancel)),
-            ("--fail-input", Self::Signed(SignedCase::FailInput)),
-            ("--provider-death", Self::ProviderDeath),
-            ("--signal-adapter", Self::Signed(SignedCase::SignalAdapter)),
+            ("--qualify", Self::signed(SignedCase::Run)),
+            ("--cancel", Self::signed(SignedCase::Cancel)),
+            ("--fail-input", Self::signed(SignedCase::FailInput)),
+            (
+                "--provider-death",
+                Self::Qualified(QualifiedAction::ProviderDeath),
+            ),
+            ("--signal-adapter", Self::signed(SignedCase::SignalAdapter)),
+            (
+                "--cancel-before-release",
+                Self::Control(ControlCase::CancelBeforeRelease),
+            ),
+            (
+                "--cancel-running",
+                Self::Control(ControlCase::CancelRunning),
+            ),
         ]
         .into_iter()
         .find_map(|(name, action)| (flag == name).then_some(action))
@@ -184,6 +218,12 @@ trait Environment: Sync {
     fn observe_runtime(&self) -> Result<provider_death::ManagerIdentity, ConformanceError>;
 
     fn wait_for_adapter(
+        &self,
+        unit: &TransientServiceUnitName,
+        exchanged: &AtomicBool,
+    ) -> Result<MainProcess, ConformanceError>;
+
+    fn wait_for_started_adapter(
         &self,
         unit: &TransientServiceUnitName,
         exchanged: &AtomicBool,
@@ -243,6 +283,14 @@ impl Environment for Installed {
         released::wait_for_adapter(unit, exchanged)
     }
 
+    fn wait_for_started_adapter(
+        &self,
+        unit: &TransientServiceUnitName,
+        exchanged: &AtomicBool,
+    ) -> Result<MainProcess, ConformanceError> {
+        released::wait_for_started_adapter(unit, exchanged)
+    }
+
     fn check(
         &self,
         admitted: &AdmittedSelectorProvider,
@@ -283,13 +331,26 @@ fn run_with<Host: Environment>(
     let case = ExecuteCase::from_arguments(arguments)?;
     match case.action {
         None => run_historical(host, case, report),
-        Some(action) if qualified => {
-            QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
+        Some(ExecuteAction::Control(control)) => run_control(host, case, control, report),
+        Some(ExecuteAction::Qualified(action)) => {
+            run_qualified(host, qualified, case, action, report)
         }
-        Some(_) => Err(refused(
-            "the selected case requires the qualified evidence profile",
-        )),
     }
+}
+
+fn run_qualified<Host: Environment>(
+    host: &Host,
+    qualified: bool,
+    case: ExecuteCase,
+    action: QualifiedAction,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    if !qualified {
+        return Err(refused(
+            "the selected case requires the qualified evidence profile",
+        ));
+    }
+    QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
 }
 
 fn admit_provider() -> Result<AdmittedSelectorProvider, ConformanceError> {
@@ -333,6 +394,44 @@ fn run_historical<Host: Environment>(
         .try_for_each(|line| report_line(report, line))
 }
 
+fn run_control<Host: Environment>(
+    host: &Host,
+    case: ExecuteCase,
+    control: ControlCase,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    let (admitted, grant, client) = admit_case(host, &case, true)?;
+    let exchange = Exchange {
+        client: &client,
+        admitted: admitted.provider(),
+        grant: &grant,
+        job: GuestExecuteJob {
+            evaluation: &case.evaluation,
+            spx1: &case.spx1,
+        },
+    };
+    let mut input = Cursor::new(case.input);
+    let (act, execution) = match control {
+        ControlCase::CancelBeforeRelease => (
+            "cancel-before-release",
+            cancel::execute_before_release(&exchange, &mut input),
+        ),
+        ControlCase::CancelRunning => (
+            "cancel",
+            cancel::execute(&exchange, &mut input, |unit, exchanged| {
+                host.wait_for_started_adapter(unit, exchanged)
+            }),
+        ),
+    };
+    let mut execution = execution?;
+    execution
+        .report()
+        .map_err(refused)?
+        .into_iter()
+        .chain([format!("act\t{act}\tdelivered")])
+        .try_for_each(|line| report_line(report, &line))
+}
+
 struct QualifiedExecute<'host, Host: Environment> {
     host: &'host Host,
     admitted: AdmittedSelectorProvider,
@@ -344,12 +443,12 @@ impl<'host, Host: Environment> QualifiedExecute<'host, Host> {
     fn admit(
         host: &'host Host,
         case: &ExecuteCase,
-        action: ExecuteAction,
+        action: QualifiedAction,
     ) -> Result<Self, ConformanceError> {
         admit_case(
             host,
             case,
-            action == ExecuteAction::Signed(SignedCase::Cancel),
+            action == QualifiedAction::Signed(SignedCase::Cancel),
         )
         .map(|(admitted, grant, client)| Self {
             host,
@@ -362,7 +461,7 @@ impl<'host, Host: Environment> QualifiedExecute<'host, Host> {
     fn write_report(
         self,
         case: ExecuteCase,
-        action: ExecuteAction,
+        action: QualifiedAction,
         report: &mut impl Write,
     ) -> Result<(), ConformanceError> {
         let pid = u32::try_from(case.main_pid.get()).map_err(refused)?;
@@ -372,8 +471,8 @@ impl<'host, Host: Environment> QualifiedExecute<'host, Host> {
         };
         let input = Cursor::new(case.input);
         match action {
-            ExecuteAction::ProviderDeath => self.write_interruption(&job, input, pid, report),
-            ExecuteAction::Signed(action) => self.write_signed(&job, input, pid, action, report),
+            QualifiedAction::ProviderDeath => self.write_interruption(&job, input, pid, report),
+            QualifiedAction::Signed(action) => self.write_signed(&job, input, pid, action, report),
         }
     }
 
@@ -431,19 +530,21 @@ fn run_signed(
     wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
         + Send,
 ) -> Result<GuestExecution, ConformanceError> {
+    let exchange = Exchange {
+        client,
+        admitted,
+        grant,
+        job: *job,
+    };
     match action {
-        SignedCase::Cancel => cancel::execute(client, admitted, grant, job, &mut input, wait),
+        SignedCase::Cancel => cancel::execute(&exchange, &mut input, wait),
         SignedCase::FailInput => input_failure::execute(client, admitted, grant, job, input),
-        SignedCase::SignalAdapter => released::execute(
-            client,
-            admitted,
-            grant,
-            job,
-            &mut input,
-            wait,
-            |process, _, _| process.signal_qualification_kill().map_err(refused),
-        )
-        .map(|(execution, (), _)| execution),
+        SignedCase::SignalAdapter => {
+            released::execute(&exchange, &mut input, wait, |process, _, _, _| {
+                process.signal_qualification_kill().map_err(refused)
+            })
+            .map(|(execution, (), _)| execution)
+        }
         SignedCase::Run => client
             .execute_when_open(
                 admitted,

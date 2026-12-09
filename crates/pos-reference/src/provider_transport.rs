@@ -752,7 +752,7 @@ impl ProviderTransport {
                 Deadline::new(timeout).map(|deadline| (request, bytes, deadline))
             })
             .and_then(|(request, bytes, deadline)| {
-                self.exchange_on_execute_socket(&bytes, &deadline, |_| Ok(()))
+                self.exchange_on_execute_socket(&bytes, &deadline, |_| Ok(()), || {})
                     .map(|exchanged| (request, exchanged))
             })
             .and_then(|(request, (response, process))| {
@@ -766,12 +766,14 @@ impl ProviderTransport {
 
     /// One request frame, write EOF, one response frame and read EOF on the
     /// execute socket. `check` sees the connected provider process before any
-    /// byte is written.
+    /// byte is written, and `sent` runs once the request frame is written and
+    /// the write side is closed, before the answer is read.
     fn exchange_on_execute_socket(
         &self,
         request: &[u8],
         deadline: &Deadline,
         check: impl FnOnce(ProviderProcessIdentity) -> Result<(), SelectorBoundaryError>,
+        sent: impl FnOnce(),
     ) -> Result<(Vec<u8>, ProviderProcessIdentity), SelectorBoundaryError> {
         connect_before_deadline(&self.execute_endpoint, deadline)
             .and_then(|connected| check(connected.process).map(|()| connected))
@@ -785,7 +787,10 @@ impl ProviderTransport {
                     .stream
                     .shutdown(std::net::Shutdown::Write)
                     .map_err(selector_unavailable)
-                    .map(|()| connected)
+                    .map(|()| {
+                        sent();
+                        connected
+                    })
             })
             .and_then(|mut connected| {
                 read_frame(&mut connected.stream, deadline)
