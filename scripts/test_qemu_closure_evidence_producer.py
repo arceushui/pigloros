@@ -897,15 +897,17 @@ class ProducerShellTests(unittest.TestCase):
                     self.assertFalse(names & {"execute-report", "interval"}, names)
                 shutil.rmtree(out)
 
-    def test_each_attempt_of_a_concurrent_case_is_capped_on_its_own(self):
-        rows = "".join(f"{n}\\toutcome\\t{'x' * 40000}\\n" for n in (1, 2))
+    def test_each_attempt_file_of_a_concurrent_case_is_capped_on_its_own(self):
+        rows = (f"1\\toutcome\\t{'x' * 70000}\\n1\\tinterval\\t{'7' * 70000}\\n"
+                "2\\toutcome\\tsmall\\n2\\tinterval\\t1\\t2\\n")
         out = self.base / "out"
         self.shell.out(self.provider_case_script(
-            out, case_id="concurrent-attempts", attempts=2, rows=rows, driver_exit=0), COLLECTOR)
+            out, case_id="concurrent-attempts", attempts=3, rows=rows, driver_exit=0), COLLECTOR)
         case = out / "provider-cases" / "concurrent-attempts"
-        for n in (1, 2):
-            self.assertEqual(
-                len((case / f"attempt-{n}" / "execute-report").read_bytes()), 40000 + 9)
+        for name in ("execute-report", "interval"):
+            self.assertEqual(len((case / "attempt-1" / name).read_bytes()), 65536, name)
+        self.assertEqual((case / "attempt-2" / "execute-report").read_text(), "outcome\tsmall\n")
+        self.assertEqual((case / "attempt-2" / "interval").read_text(), "interval\t1\t2\n")
 
     def test_a_concurrent_driver_that_fails_leaves_every_attempt_without_evidence(self):
         out = self.base / "out"
