@@ -9,6 +9,8 @@ use super::*;
 use crate::command::Command;
 use crate::test_support::{software_device, Failure, Installed, SoftEnv, TestResult};
 
+const WEIGHTS: [u8; 10] = [0xa1, 0x61, b'a', 0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00];
+
 fn artifacts(fixture: &Installed) -> TestResult<Vec<String>> {
     let mut names = match fs::read_dir(fixture.state_leaf().join("subject-keys.v1")) {
         Ok(entries) => entries
@@ -57,6 +59,50 @@ fn the_same_device_enrolls_the_subject_again_at_the_next_epoch() -> TestResult {
     assert_eq!(artifacts(&fixture)?.len(), 2);
     assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
     assert_eq!(artifacts(&fixture)?.len(), 4);
+    let request = fixture.request(Command::Enroll, None);
+    let anchored = Session::with(&mut fixture.env(), &request, |_, session| {
+        crate::subject::signer(session, fixture.subject)
+            .map(|signer| (signer.epoch, signer.keys.timeline_signing_anchor().0.epoch))
+    });
+    assert_eq!(anchored, Ok((2, 1)));
+    let tag = pos_store::subject_data_consumer::PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
+    let write = fixture.request(Command::WriteField, Some(tag));
+    let read = fixture.request(Command::ReadField, Some(tag));
+    let mut writing = fixture.env();
+    writing.stdin = WEIGHTS.to_vec();
+    assert_eq!(crate::cmd::write_field::run(&mut writing, &write), Ok(()));
+    let mut reading = fixture.env();
+    assert_eq!(crate::cmd::read_field::run(&mut reading, &read), Ok(()));
+    assert_eq!(reading.stdout, WEIGHTS);
+    Ok(())
+}
+
+#[test]
+fn a_second_enrollment_reads_the_ledger_after_the_signing_key_is_verified() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    fs::write(
+        fixture.state_leaf().join("subject-nonce-ledger.v1"),
+        b"not a ledger",
+    )?;
+    assert_eq!(
+        enroll(&fixture, &mut fixture.env()),
+        Err(CliError::RegistryRefused)
+    );
+    assert_eq!(artifacts(&fixture)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_lost_signing_key_file_refuses_a_further_enrollment() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    fs::remove_file(fixture.state_leaf().join("owner-signing-key.v1"))?;
+    let requests = fixture.device.requests().len();
+    assert_eq!(
+        enroll(&fixture, &mut fixture.env()),
+        Err(CliError::SigningIdentityRefused)
+    );
+    assert_eq!(artifacts(&fixture)?.len(), 2);
+    assert_eq!(fixture.device.requests().len(), requests);
     Ok(())
 }
 

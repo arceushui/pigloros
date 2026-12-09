@@ -159,6 +159,10 @@ fn append(
 }
 
 /// Whether the field's latest value, when there is one, is the plaintext.
+///
+/// A failed read counts as not current, which is deliberate: the append is
+/// bound to the correct predecessor, so the worst case is one more identical
+/// Event after a transient read failure.
 fn already_current(
     store: &mut QualifiedSqliteStoreV1,
     keys: &SubjectKeyringV1,

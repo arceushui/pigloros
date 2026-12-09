@@ -54,27 +54,48 @@ pub fn reader(
 /// The owner signing key registered with the subject's enrollment, with the
 /// keyring pinned to it, and the epoch of the subject's active data key.
 ///
-/// The registry is read once, and the key file is loaded at the epoch of the
-/// registered identity; nothing is registered here.
+/// The registry is read once. The key file is loaded at the epoch of the
+/// registered identity, which can be below the data epoch; loading registers
+/// that same identity again at the same epoch, which the registry accepts
+/// idempotently, and creates nothing.
 ///
 /// # Errors
 /// Returns `RegistryRefused` as [`reader`] does, and the refusal of the signing
 /// key custody.
 pub fn signer(session: &mut Session, subject: EntityId) -> Result<Signer, CliError> {
     let registry = registry(session)?;
-    let (identity, key) = anchor(&registry).ok_or(CliError::RegistryRefused)?;
+    let (identity, key, signing) = anchored_signing(session, &registry)?;
     let epoch = data_epoch(&registry, subject).ok_or(CliError::RegistryRefused)?;
-    let keys = SubjectKeyringV1::new(subject, identity, key)
+    SubjectKeyringV1::new(subject, identity, key)
         .ok()
-        .ok_or(CliError::RegistryRefused)?;
-    let signing = session
+        .ok_or(CliError::RegistryRefused)
+        .map(|keys| Signer {
+            epoch,
+            signing,
+            keys,
+        })
+}
+
+/// Whether the key file loads at the epoch of the registered signing identity.
+///
+/// # Errors
+/// Returns `RegistryRefused` without a registered identity and the refusal of
+/// the signing key custody.
+pub fn verify_signing_key(session: &mut Session) -> Result<(), CliError> {
+    let registry = registry(session)?;
+    anchored_signing(session, &registry).map(drop)
+}
+
+fn anchored_signing(
+    session: &mut Session,
+    registry: &KeyRegistryStateV1,
+) -> Result<(KeyIdentityV1, PublicKey, SigningKeyMaterial), CliError> {
+    let (identity, key) = anchor(registry).ok_or(CliError::RegistryRefused)?;
+    session
         .root()
-        .load_or_create_signing_identity(identity.epoch)?;
-    Ok(Signer {
-        epoch,
-        signing,
-        keys,
-    })
+        .load_or_create_signing_identity(identity.epoch)
+        .map(|signing| (identity, key, signing))
+        .map_err(CliError::from)
 }
 
 fn registry(session: &mut Session) -> Result<KeyRegistryStateV1, CliError> {

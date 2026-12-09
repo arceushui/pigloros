@@ -42,7 +42,8 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
 }
 
 /// Register the owner signing identity at the epoch this enrollment takes,
-/// unless the registry already holds it.
+/// unless the registry already holds it, in which case its key file must load at
+/// the registered epoch.
 fn register_signing_identity<E: Env>(
     env: &mut E,
     session: &mut Session,
@@ -57,7 +58,7 @@ fn register_signing_identity<E: Env>(
         .and_then(Result::ok)
         .ok_or(CliError::RegistryRefused)?;
     if registered {
-        Ok(())
+        subject::verify_signing_key(session)
     } else {
         let seams = session.root().seams();
         let epoch = OwnerEnrollmentAdapter::open(
