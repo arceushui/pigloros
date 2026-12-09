@@ -89,6 +89,12 @@ pub enum ConsentPermanentRefusalV1 {
 }
 
 impl ConsentQuarantineCauseV1 {
+    const ALL: [Self; 3] = [
+        Self::Unknown,
+        Self::RetryExhausted,
+        Self::PermanentRefusal(ConsentPermanentRefusalV1::SigningIdentityUnavailable),
+    ];
+
     const fn code(self) -> u8 {
         match self {
             Self::Unknown => 1,
@@ -97,15 +103,8 @@ impl ConsentQuarantineCauseV1 {
         }
     }
 
-    const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            0 => None,
-            1 => Some(Self::Unknown),
-            2 => Some(Self::RetryExhausted),
-            _ => Some(Self::PermanentRefusal(
-                ConsentPermanentRefusalV1::SigningIdentityUnavailable,
-            )),
-        }
+    fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|cause| cause.code() == code)
     }
 }
 
@@ -177,10 +176,10 @@ impl ConsentAuthority {
     ///
     /// The first cause is kept; later calls change nothing.
     pub fn quarantine(&self, cause: ConsentQuarantineCauseV1) {
-        let _first_cause_wins =
-            self.quarantine
-                .0
-                .compare_exchange(0, cause.code(), Ordering::SeqCst, Ordering::SeqCst);
+        self.quarantine
+            .0
+            .compare_exchange(0, cause.code(), Ordering::SeqCst, Ordering::SeqCst)
+            .ok();
     }
 
     /// Require that the authority is still serving.
@@ -274,14 +273,20 @@ mod tests {
     }
 
     #[test]
+    fn every_cause_round_trips_through_its_code() {
+        for cause in ConsentQuarantineCauseV1::ALL {
+            assert_eq!(
+                ConsentQuarantineCauseV1::from_code(cause.code()),
+                Some(cause)
+            );
+        }
+        assert_eq!(ConsentQuarantineCauseV1::from_code(0), None);
+        assert_eq!(ConsentQuarantineCauseV1::from_code(4), None);
+    }
+
+    #[test]
     fn every_cause_is_kept_and_reported() {
-        for cause in [
-            ConsentQuarantineCauseV1::Unknown,
-            ConsentQuarantineCauseV1::RetryExhausted,
-            ConsentQuarantineCauseV1::PermanentRefusal(
-                ConsentPermanentRefusalV1::SigningIdentityUnavailable,
-            ),
-        ] {
+        for cause in ConsentQuarantineCauseV1::ALL {
             let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
             authority.quarantine(cause);
             assert_eq!(
