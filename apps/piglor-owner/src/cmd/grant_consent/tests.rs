@@ -1,6 +1,10 @@
 use std::fs;
+use std::sync::Arc;
 
-use pos_core::{EventStore, Seq, SeqRange};
+use pos_core::{
+    ErasureContainmentGateV1, EventStore, GatewayModeBindingPortV1, GatewayModeProfileRefV1, Seq,
+    SeqRange,
+};
 use pos_crypto::consent_grant::ConsentGrantPayloadV1;
 use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
 use pos_store::sqlite::SqliteStore;
@@ -51,9 +55,37 @@ fn distinct_document(fixture: &Installed, grants: u32) -> String {
     )
 }
 
+/// An ordinary handle over a copy of the store, which the protected namespace
+/// of the installed original refuses to open.
+fn inspected(fixture: &Installed) -> TestResult<(tempfile::TempDir, SqliteStore)> {
+    let source = fixture.store_path();
+    let directory = tempfile::tempdir()?;
+    let name = source.file_name().ok_or("store name")?;
+    let parent = source.parent().ok_or("store directory")?;
+    for entry in fs::read_dir(parent)? {
+        let path = entry?.path();
+        let copied = path
+            .file_name()
+            .and_then(|file| file.to_str())
+            .is_some_and(|file| file.starts_with(&name.to_string_lossy().into_owned()));
+        if copied && path.is_file() {
+            fs::copy(
+                &path,
+                directory.path().join(path.file_name().ok_or("file")?),
+            )?;
+        }
+    }
+    let copy = directory.path().join(name);
+    let mut store = SqliteStore::open(copy.to_str().ok_or("path")?)?;
+    let profile = GatewayModeProfileRefV1::try_new("owner-commands-test", [3; 32])?;
+    store.attach_mode_binding(&profile)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    Ok((directory, store))
+}
+
 /// The expiry of every stored grant, in Timeline order.
 fn expiries(fixture: &Installed) -> TestResult<Vec<u32>> {
-    let store = SqliteStore::open(fixture.store_path().to_str().ok_or("path")?)?;
+    let (_copy, store) = inspected(fixture)?;
     let range = SeqRange {
         from: Seq::ZERO,
         to: None,
@@ -76,7 +108,7 @@ fn run_document(env: &mut SoftEnv, fixture: &Installed, text: &str) -> Result<()
 
 /// How many Events the consent Timeline holds.
 fn stored(fixture: &Installed) -> TestResult<usize> {
-    let store = SqliteStore::open(fixture.store_path().to_str().ok_or("path")?)?;
+    let (_copy, store) = inspected(fixture)?;
     let timeline = local_principal_consent_timeline();
     let range = SeqRange {
         from: Seq::ZERO,
