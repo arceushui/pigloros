@@ -17,6 +17,9 @@ use crate::subject;
 
 /// Run the command.
 ///
+/// Only the subject's active data epoch is unlocked, so a value written under
+/// an earlier epoch and not rewritten since a later enrollment is refused.
+///
 /// # Errors
 /// Returns the first refusal; standard output stays empty on every failure.
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
