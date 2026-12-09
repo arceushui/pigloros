@@ -12,6 +12,7 @@ use super::super::readback::{
     assemble, base, changed, egress_failure, identity, netlink_failure, rule,
 };
 use super::*;
+use crate::namespace_network::FirewallRule;
 use crate::{KernelObservation, NetworkReadback, ReadbackError};
 
 type Connector = NamespaceConnector<FakeControl, FakeEgress>;
@@ -216,6 +217,36 @@ fn a_namespace_that_verifies_differently_reads_back_as_changed() -> TestResult {
         assert_eq!(read.map(|record| record.firewall_generation), expected);
         drop(connector);
     }
+    Ok(())
+}
+
+fn with_an_added_rule(observed: &mut ObservedNamespace) {
+    for table in &mut observed.tables {
+        for chain in &mut table.chains {
+            chain.rules.push(FirewallRule::AcceptEstablished);
+        }
+    }
+}
+
+#[test]
+fn a_rule_added_to_the_attempt_namespace_after_the_first_readback_reads_back_as_changed(
+) -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let control = FakeControl {
+        tamper: Some(with_an_added_rule),
+        ..pinned(directory.path())
+    };
+    let armed = Arc::clone(&control.armed);
+    let connector = established(directory.path(), control, &FakeEgress::default())?;
+    assert!(connector.readback(in_a_minute()).is_ok());
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        connector.readback(in_a_minute()),
+        Err(ReadbackError::Changed)
+    );
+    armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(connector.readback(in_a_minute()).is_ok());
+    drop(connector);
     Ok(())
 }
 
