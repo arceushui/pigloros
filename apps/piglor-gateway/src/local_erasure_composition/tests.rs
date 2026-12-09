@@ -697,17 +697,22 @@ async fn the_driver_task_drives_a_submitted_request_end_to_end() -> TestResult {
     Ok(())
 }
 
+/// The `n`th world body the provisioning tests name.
+fn body_ulid(n: u128) -> Ulid {
+    Ulid::from_parts(0, n)
+}
+
 /// The `count` world bodies the provisioning tests name.
 fn body_ids(count: u128) -> Vec<EntityId> {
     (1..=count)
-        .map(|n| EntityId::from_ulid(Ulid::from_parts(0, n)))
+        .map(|n| EntityId::from_ulid(body_ulid(n)))
         .collect()
 }
 
 /// The world bodies document naming [`body_ids`] of `count`.
 fn bodies_document(count: u128) -> String {
     let list = (1..=count)
-        .map(|n| format!("\"{}\"", Ulid::from_parts(0, n)))
+        .map(|n| format!("\"{}\"", body_ulid(n)))
         .collect::<Vec<_>>()
         .join(", ");
     format!("schema_version = 1\nbodies = [{list}]\n")
@@ -755,8 +760,11 @@ fn provision_bodies(world: &World, name: &str, count: u128) -> TestResult<Vec<En
 }
 
 /// Serve `world` again, drive its requests to their first receipt and stop,
-/// and report whether `request` has its first receipt.
-async fn finish_requests(world: &World, request: ErasureReferenceV1) -> TestResult<bool> {
+/// and return the lifecycle of `request` at the end.
+async fn finish_requests(
+    world: &World,
+    request: ErasureReferenceV1,
+) -> TestResult<Option<ErasureLifecycleV1>> {
     let credentials = world.credentials("serve-again", &SIGNER_SEED, &[])?;
     let erasure = LocalErasureServeV1::for_serve(Some(world.inputs(&credentials)))?;
     let mut host = world.host(erasure.composition())?;
@@ -764,7 +772,7 @@ async fn finish_requests(world: &World, request: ErasureReferenceV1) -> TestResu
     let gateway = Gateway::new_with_erasure_host(host, None)?;
     let (driver, _) = started.started.ok_or("a Local start has a driver")?;
     assert_eq!(wake_once(&gateway.store, &Arc::new(driver), 0).await, 0);
-    let finished = receipted(lifecycle(&gateway, request).await?);
+    let finished = lifecycle(&gateway, request).await?;
     gateway.shutdown().await?;
     drop(gateway);
     Ok(finished)
@@ -790,10 +798,13 @@ async fn world_bodies_re_provision_while_an_erasure_is_active_and_once_finished(
         request,
         ..
     } = submitted()?;
+    let active = lifecycle(&gateway, request).await?;
+    assert!(active.is_some() && !receipted(active), "{active:?}");
     gateway.shutdown().await?;
     drop(gateway);
     assert_eq!(provision_bodies(&world, "bodies-active", 3)?, body_ids(3));
-    assert!(finish_requests(&world, request).await?);
+    let finished = finish_requests(&world, request).await?;
+    assert!(receipted(finished), "{finished:?}");
     assert_eq!(provision_bodies(&world, "bodies-finished", 2)?, body_ids(2));
     Ok(())
 }
