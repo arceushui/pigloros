@@ -756,6 +756,7 @@ impl ProviderTransport {
                     &bytes,
                     &deadline,
                     |_| Ok(()),
+                    || {},
                     |_| Ok::<_, SelectorBoundaryError>(false),
                 )
                 .map(|exchanged| (request, exchanged))
@@ -771,14 +772,16 @@ impl ProviderTransport {
 
     /// One request frame, write EOF, the answer frames and read EOF on the
     /// execute socket. `check` sees the connected provider process before any
-    /// byte is written. Each frame read is first shown to `interim`: one it
-    /// consumes is an interim record and the next frame is read; the first
-    /// one it declines is the answer.
+    /// byte is written, and `sent` runs once the request frame is written and
+    /// the write side is closed, before the answer is read. Each frame read is
+    /// first shown to `interim`: one it consumes is an interim record and the
+    /// next frame is read; the first one it declines is the answer.
     fn exchange_on_execute_socket<E: From<SelectorBoundaryError>>(
         &self,
         request: &[u8],
         deadline: &Deadline,
         check: impl FnOnce(ProviderProcessIdentity) -> Result<(), SelectorBoundaryError>,
+        sent: impl FnOnce(),
         mut interim: impl FnMut(&[u8]) -> Result<bool, E>,
     ) -> Result<(Vec<u8>, ProviderProcessIdentity), E> {
         connect_before_deadline(&self.execute_endpoint, deadline)
@@ -793,7 +796,10 @@ impl ProviderTransport {
                     .stream
                     .shutdown(std::net::Shutdown::Write)
                     .map_err(selector_unavailable)
-                    .map(|()| connected)
+                    .map(|()| {
+                        sent();
+                        connected
+                    })
             })
             .map_err(E::from)
             .and_then(|mut connected| {

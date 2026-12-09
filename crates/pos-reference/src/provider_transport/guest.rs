@@ -295,7 +295,9 @@ pub trait GuestExchange {
         }
     }
 
-    /// Send one SCQ1 and authenticate its SCY1.
+    /// Send one SCQ1 and authenticate its SCY1, calling `sent` once the SCQ1 is written and its
+    /// write side closed, before the SCY1 is read. `sent` is not called when the SCQ1 is not
+    /// written.
     ///
     /// # Errors
     /// [`GuestControlError`] for an unreachable provider, a refusal, or an
@@ -307,6 +309,7 @@ pub trait GuestExchange {
         bytes: &[u8],
         accepted_spy1_digest: Option<[u8; 32]>,
         timeout: Duration,
+        sent: impl FnOnce(),
     ) -> Result<AuthenticatedCancellation, GuestControlError>;
 }
 
@@ -345,9 +348,16 @@ impl GuestExchange for GuestProviderClient {
         bytes: &[u8],
         accepted_spy1_digest: Option<[u8; 32]>,
         timeout: Duration,
+        sent: impl FnOnce(),
     ) -> Result<AuthenticatedCancellation, GuestControlError> {
         self.0
-            .cancel(admitted, request, bytes, accepted_spy1_digest, timeout)
+            .cancel_observing(
+                admitted,
+                request,
+                (bytes, accepted_spy1_digest),
+                timeout,
+                (sent, || {}),
+            )
             .map_err(GuestControlError::from)
     }
 }
