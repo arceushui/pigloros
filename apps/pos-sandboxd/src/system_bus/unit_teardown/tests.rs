@@ -44,6 +44,8 @@ pub(super) mod cases {
         Unload,
         Missing,
         KeepLoaded,
+        /// The unit enters `failed` after the first reset, so only a repeat unloads it.
+        FailsAfterFirst,
         Denied,
         NearMatch,
         Hang,
@@ -164,15 +166,20 @@ pub(super) mod cases {
             name: String,
             #[zbus(header)] header: Header<'_>,
         ) -> Result<(), BoxDBusError> {
-            {
+            let first = {
                 let mut state = self.state.lock().map_err(failed)?;
+                let first = !state
+                    .calls
+                    .iter()
+                    .any(|call| matches!(call, Call::Reset(..)));
                 state.calls.push(Call::Reset(
                     name,
                     fs::read(self.directory.join("cgroup.events")).ok(),
                 ));
                 state.reset_serial = Some(header.primary().serial_num());
                 drop(state);
-            }
+                first
+            };
             let misleading = "org.freedesktop.systemd1.NoSuchUnit".to_owned();
             match self.reset {
                 Reset::Missing => return Err(Box::new(ManagerError::NoSuchUnit(misleading))),
@@ -181,9 +188,10 @@ pub(super) mod cases {
                     return Err(Box::new(ManagerError::NoSuchUnitExtra(misleading)));
                 }
                 Reset::KeepLoaded => return Ok(()),
+                Reset::FailsAfterFirst if first => return Ok(()),
                 Reset::Hang => return std::future::pending().await,
                 Reset::Delayed(delay) => sleep(delay).await,
-                Reset::Unload => {}
+                Reset::Unload | Reset::FailsAfterFirst => {}
             }
             self.state.lock().map_err(failed)?.loaded = false;
             Ok(())
@@ -643,6 +651,28 @@ pub(super) mod cases {
             ));
             assert_eq!(Instant::now(), deadline);
         }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_unit_that_fails_after_the_reset_is_reset_again_until_unloaded() -> TestResult {
+        let mut fixture = Fixture::new(6, Stop::Empty, Reset::FailsAfterFirst).await?;
+        let (shutdown, deadline) = budgets()?;
+        let observed = fixture
+            .transport
+            .stop_attempt_unit(&mut fixture.bound, shutdown, deadline)
+            .await?;
+        assert_eq!(observed.unit_absence().unit_name(), &fixture.unit);
+        assert!(Instant::now() < deadline);
+        let resets = fixture
+            .state
+            .lock()
+            .map_err(|_| "poisoned fixture")?
+            .calls
+            .iter()
+            .filter(|call| matches!(call, Call::Reset(..)))
+            .count();
+        assert_eq!(resets, 2);
         Ok(())
     }
 
