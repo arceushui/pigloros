@@ -22,6 +22,13 @@ if [[ ! $DOCKER_SOCKET =~ ^unix:///[A-Za-z0-9._/-]+$ || $DOCKER_SOCKET == *..* ]
 fi
 
 readonly ISOLATION_IMAGE='ubuntu:24.04@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254'
+# A container that outlives its test by a minute is a Docker fault, not a slow
+# test, so Docker's create, start and remove get their own bound. The inner
+# timeout keeps the test's own status so that 124 means the outer bound; a test
+# that traps TERM and exits 0 after the limit therefore still passes.
+readonly TEST_SECONDS=30s
+readonly DOCKER_SECONDS=90s
+readonly CONTAINER_NAME=pigloros-isolated-$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$RANDOM-$RANDOM")
 readonly SCRIPT_DIRECTORY=$(realpath -- "$(dirname -- "$0")")
 readonly REPOSITORY_ROOT=$(realpath -- "$SCRIPT_DIRECTORY/..")
 readonly TEST_BINARY=$(realpath -- "$1")
@@ -37,6 +44,7 @@ esac
 
 docker_arguments=(
   --rm
+  --name "$CONTAINER_NAME"
   --network none
   --read-only
   --cap-drop ALL
@@ -77,13 +85,41 @@ if [[ -n ${LLVM_PROFILE_FILE:-} ]]; then
   )
 fi
 
+docker_diagnostics() {
+  local docker=(
+    env --ignore-environment PATH="$RUNNER_PATH" HOME=/nonexistent
+    DOCKER_HOST="$DOCKER_SOCKET" timeout --kill-after=2s 10s docker
+  )
+  {
+    echo "isolated runner: Docker outlived its ${DOCKER_SECONDS} bound ($1 to $2, epoch seconds)"
+    "${docker[@]}" inspect "$CONTAINER_NAME"
+    "${docker[@]}" rm -f "$CONTAINER_NAME"
+    "${docker[@]}" ps -a
+    "${docker[@]}" events --since "$1" --until "$2"
+    "${docker[@]}" info
+    dmesg | tail -n 50
+  } >&2 || true
+}
+
+started=$(date +%s)
+started_seconds=$SECONDS
 set +e
-timeout --signal=TERM --kill-after=5s 30s \
+timeout --signal=TERM --kill-after=5s "$DOCKER_SECONDS" \
   env -i "PATH=$RUNNER_PATH" HOME=/nonexistent "DOCKER_HOST=$DOCKER_SOCKET" \
   docker run "${docker_arguments[@]}" "$ISOLATION_IMAGE" \
+  timeout --preserve-status --signal=TERM --kill-after=5s "$TEST_SECONDS" \
   "$TEST_BINARY" --exact "$TEST_NAME" --nocapture
 status=$?
 set -e
+ended=$(date +%s)
+elapsed=$((SECONDS - started_seconds))
+if ((status == 124 || (status == 137 && elapsed >= ${DOCKER_SECONDS%s}))); then
+  docker_diagnostics "$started" "$ended"
+elif [[ $status -eq 143 ]]; then
+  echo "the test did not finish within $TEST_SECONDS" >&2
+elif [[ $status -eq 137 ]]; then
+  echo "the test was killed: it ignored TERM after $TEST_SECONDS, or hit the memory limit" >&2
+fi
 
 if [[ -n $profile_output ]]; then
   chmod 0600 "$profile_output"
