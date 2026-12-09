@@ -75,7 +75,8 @@ composition-verified: they are not installed EPF1 profiles and claim no reproduc
   omits the capability.
 
 - **One lock per store.** `serve` and the offline writers (`owntracks pair|rotate|revoke`,
-  `provision-local-fork-authority`, `provision-local-principal`, `provision-local-erasure`) hold a
+  `provision-local-fork-authority`, `provision-local-principal`, `provision-world-bodies`,
+  `provision-local-erasure`) hold a
   shared non-blocking lock on
   `<sqlite-path>.gateway-mode.lock`; `migrate-mode` and `erasure-admissions close|open` hold it
   exclusively. Offline writers need a
@@ -202,6 +203,63 @@ erasure workflow drives) deletes the row under `secure_delete`, checkpoints the 
 log, rewrites the request digest of the idempotency record to a constant and keeps a payload-free
 tombstone, so the subject then reads `410 deleted`, its retries under the key answer `410` and
 every other caller gets `404` (or `409` for a retry under the same key). The contract README states the digests.
+
+### World bodies
+
+The bodies a World action may act on come from an operator-configured list, not from the Local
+Principal document. `provision-world-bodies` records it once or again, offline, under its own
+[systemd unit](../../deploy/systemd/piglor-gateway-world-bodies-provision.service) while the
+Gateway is stopped. Its one credential, `pigloros.world-bodies` (at most 16 KiB), is a closed TOML
+document of 1 to 256 distinct canonical upper-case ULIDs:
+
+```toml
+schema_version = 1
+bodies = ["01JC0GATEWAYQ0CA1B0DY00001", "01JC0GATEWAYQ0CA1B0DY00002"]
+```
+
+```bash
+systemd-creds encrypt --name=pigloros.world-bodies \
+  --with-key=host+tpm2 world-bodies.toml pigloros.world-bodies.cred
+install -o root -g root -m 0600 pigloros.world-bodies.cred \
+  /etc/credstore.encrypted/pigloros.world-bodies.cred
+systemctl start piglor-gateway-world-bodies-provision.service
+```
+
+Any other schema version, member, duplicate, lower-case or malformed ULID, or a list of 0 or more
+than 256 bodies is refused before anything is written. Each run appends one
+`gateway.world-bodies.v1` Event to the host Timeline `world-bodies`, whose payload is the
+deterministic CBOR record `["WBD1", 1, [sorted ULID text, ...]]`; the latest record wins, so
+rotating the list is another run. No client route reaches that Timeline, and it counts against
+neither the client root-Timeline ceiling nor erasure. Its Event ceiling is the 10,000 Events of any
+Timeline, so after 10,000 runs the command is refused and writes nothing. `serve` reads the latest
+record at start-up, scanning at most 10,000 Events: a store with no record has no bodies, and a
+record that is not the canonical encoding of its bodies refuses start-up. The body list is part of
+the Gateway's configuration identity, so a rotation changes it.
+
+**Credentials.** Unlike `provision-local-principal`, the command opens the store as the key-less
+roots do: under the shared mode lock and through the Local erasure recovery, so it also works on a
+store that holds active or finished erasure requests. The credential directory
+`/run/credentials/piglor-gateway-world-bodies-provision.service` must hold exactly the credentials
+the store requires, and the shipped unit loads only `pigloros.world-bodies`, which is what a store
+without an erasure store identity needs. Once `provision-local-erasure` has recorded the identity,
+add a drop-in, `piglor-gateway-world-bodies-provision.service.d/local-erasure.conf`, that loads the
+three trust credentials as well; the trust state store `/var/lib/pigloros/trust-state.db` lies
+under the unit's `ReadWritePaths=/var/lib/pigloros`:
+
+```ini
+[Service]
+LoadCredentialEncrypted=pigloros.local-erasure-bundle:/etc/credstore.encrypted/pigloros.local-erasure-bundle.cred
+LoadCredentialEncrypted=pigloros.local-erasure-bundle-signature:/etc/credstore.encrypted/pigloros.local-erasure-bundle-signature.cred
+LoadCredentialEncrypted=pigloros.release-trust:/etc/credstore.encrypted/pigloros.release-trust.cred
+```
+
+A set that does not match the store, trust credentials without an erasure identity or missing
+with one, is refused with the payload-free credentials error, and nothing is written.
+
+**Cursors.** Opening the `world-bodies` Timeline publishes a new inventory generation even when
+it already exists. Every run therefore invalidates every outstanding Event cursor, including a
+receipt's `next_cursor`, which then answers `409 append-conflict`; restart such a read from a fresh
+`from_seq`.
 
 ### Session
 

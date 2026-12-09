@@ -38,6 +38,8 @@ use pos_core::{
 use pos_runtime::LocalErasureCompositionErrorV1;
 use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1};
 use pos_store::{sqlite::SqliteStore, StoreConfig};
+#[cfg(target_os = "linux")]
+use zeroize::Zeroizing;
 
 #[cfg(target_os = "linux")]
 pub mod composition;
@@ -56,6 +58,12 @@ pub const LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME: &str =
 /// The largest bundle or bundle-signature credential accepted: the ELB1
 /// record bound, 64 KiB.
 pub const MAX_LOCAL_ERASURE_BUNDLE_CREDENTIAL_BYTES: usize = 65_536;
+
+/// The systemd credential holding the world-bodies document.
+pub const WORLD_BODIES_CREDENTIAL_NAME: &str = "pigloros.world-bodies";
+
+/// The largest world-bodies credential accepted: 16 KiB.
+pub const MAX_WORLD_BODIES_CREDENTIAL_BYTES: usize = 16 * 1_024;
 
 /// The three credentials a key-less root's credential directory holds,
 /// sorted.
@@ -276,6 +284,38 @@ impl LocalErasureRecoveryV1 {
             })
     }
 
+    /// Open the store `config` names as [`Self::open_host`] does, and read the
+    /// credential `name`, at most `maximum` bytes, from the same credential
+    /// directory.
+    ///
+    /// The directory is opened once and must hold exactly `name` when the
+    /// store records no erasure store identity, and `name` plus the three
+    /// key-less trust credentials ([`KEYLESS_CREDENTIAL_NAMES`]) when it does.
+    ///
+    /// # Errors
+    /// Returns [`LocalErasureOpenErrorV1::Load`] for a missing or mismatched
+    /// credential set, an unreadable credential or a refused composition, and
+    /// [`LocalErasureOpenErrorV1::Host`] when the host refuses the store.
+    #[cfg(target_os = "linux")]
+    pub fn open_host_with_credential(
+        config: StoreConfig,
+        source: &LocalErasureTrustSourceV1,
+        name: &str,
+        maximum: usize,
+    ) -> Result<(ErasureExecutionHostV1, Zeroizing<Vec<u8>>), LocalErasureOpenErrorV1> {
+        credentialed_composition(&config, source, (name, maximum))
+            .map_err(LocalErasureOpenErrorV1::Load)
+            .and_then(|(composition, credential)| {
+                ErasureExecutionHostV1::open_with_authority(
+                    config,
+                    &composition,
+                    ErasureRecoveryLimitsV1::compiled_maximum(),
+                )
+                .map(|host| (host, credential))
+                .map_err(LocalErasureOpenErrorV1::Host)
+            })
+    }
+
     /// [`Self::open_host`] over the `SQLite` file `path`, read-only: the
     /// composition reads a read-only handle ([`Self::for_read_only`]).
     ///
@@ -313,37 +353,162 @@ where
 {
     #[cfg(target_os = "linux")]
     {
-        source
-            .credential_directory
-            .as_deref()
-            .ok_or(LocalErasureLoadErrorV1::CredentialsMissing)
-            .and_then(|directory| {
-                credentials::open_exact_credentials(
-                    directory,
-                    &KEYLESS_CREDENTIAL_NAMES,
-                    rustix::process::geteuid().as_raw(),
-                )
-                .ok()
-                .ok_or(LocalErasureLoadErrorV1::Credentials)
-            })
-            .and_then(|credentials| composition::LocalErasureTrustCredentialsV1::read(&credentials))
-            .and_then(|trust| {
-                composition::compose_local_erasure(
-                    store,
-                    &composition::LocalErasureLoadInputsV1 {
-                        bundle: &trust.bundle,
-                        bundle_signature: &trust.bundle_signature,
-                        trust_state: &source.trust_state,
-                        execution_binding: None,
-                    },
-                    trust.release,
-                )
-            })
+        open_exact_set(source, &KEYLESS_CREDENTIAL_NAMES)
+            .and_then(|credentials| recovered_from(store, source, &credentials))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (store, source);
         Err(LocalErasureLoadErrorV1::PlatformUnsupported)
+    }
+}
+
+/// The credential directory of `source`, opened once for exactly `names`,
+/// sorted.
+#[cfg(target_os = "linux")]
+fn open_exact_set(
+    source: &LocalErasureTrustSourceV1,
+    names: &[&str],
+) -> Result<credentials::ExactCredentialsV1, LocalErasureLoadErrorV1> {
+    source
+        .credential_directory
+        .as_deref()
+        .ok_or(LocalErasureLoadErrorV1::CredentialsMissing)
+        .and_then(|directory| {
+            credentials::open_exact_credentials(
+                directory,
+                names,
+                rustix::process::geteuid().as_raw(),
+            )
+            .ok()
+            .ok_or(LocalErasureLoadErrorV1::Credentials)
+        })
+}
+
+/// The Local erasure authority of `store` over the already opened trust
+/// `credentials`, with no executor.
+#[cfg(target_os = "linux")]
+fn recovered_from<S>(
+    store: &mut S,
+    source: &LocalErasureTrustSourceV1,
+    credentials: &credentials::ExactCredentialsV1,
+) -> Result<ErasureCoordinatorCompositionV1, LocalErasureLoadErrorV1>
+where
+    S: ErasureInventoryPersistencePortV1
+        + ErasurePersistencePortV1
+        + EventStore
+        + AuthorityPersistencePortV1
+        + ?Sized,
+{
+    composition::LocalErasureTrustCredentialsV1::read(credentials).and_then(|trust| {
+        composition::compose_local_erasure(
+            store,
+            &composition::LocalErasureLoadInputsV1 {
+                bundle: &trust.bundle,
+                bundle_signature: &trust.bundle_signature,
+                trust_state: &source.trust_state,
+                execution_binding: None,
+            },
+            trust.release,
+        )
+    })
+}
+
+/// The credential names the directory of a consumer of `name` holds, sorted:
+/// `name`, and the trust credentials when the store records an identity.
+#[cfg(target_os = "linux")]
+fn credential_names(name: &str, identified: bool) -> Vec<&str> {
+    let mut names = vec![name];
+    if identified {
+        names.extend(KEYLESS_CREDENTIAL_NAMES);
+    }
+    names.sort_unstable();
+    names
+}
+
+/// The credential `name` of `credentials`, within `maximum` bytes.
+#[cfg(target_os = "linux")]
+fn read_credential(
+    credentials: &credentials::ExactCredentialsV1,
+    (name, maximum): (&str, usize),
+) -> Result<Zeroizing<Vec<u8>>, LocalErasureLoadErrorV1> {
+    credentials
+        .read(name, maximum)
+        .ok()
+        .ok_or(LocalErasureLoadErrorV1::Credentials)
+}
+
+/// The authority a store `config` opens with and the credential `name`
+/// from the one credential directory the store requires.
+#[cfg(target_os = "linux")]
+fn credentialed_composition(
+    config: &StoreConfig,
+    source: &LocalErasureTrustSourceV1,
+    credential: (&str, usize),
+) -> Result<(ErasureCoordinatorCompositionV1, Zeroizing<Vec<u8>>), LocalErasureLoadErrorV1> {
+    match config {
+        StoreConfig::Sqlite { path } => SqliteStore::open(path)
+            .ok()
+            .ok_or(LocalErasureLoadErrorV1::StoreUnavailable)
+            .and_then(|mut store| store_with_credential(&mut store, source, credential)),
+        StoreConfig::Memory | StoreConfig::SqliteInMemory => {
+            open_exact_set(source, &credential_names(credential.0, false))
+                .and_then(|credentials| read_credential(&credentials, credential))
+                .map(|bytes| (ErasureCoordinatorCompositionV1::closed(), bytes))
+        }
+    }
+}
+
+/// [`credentialed_composition`] over an opened `store`.
+#[cfg(target_os = "linux")]
+fn store_with_credential<S>(
+    store: &mut S,
+    source: &LocalErasureTrustSourceV1,
+    credential: (&str, usize),
+) -> Result<(ErasureCoordinatorCompositionV1, Zeroizing<Vec<u8>>), LocalErasureLoadErrorV1>
+where
+    S: ErasureInventoryPersistencePortV1
+        + ErasurePersistencePortV1
+        + EventStore
+        + AuthorityPersistencePortV1
+        + ?Sized,
+{
+    store
+        .erasure_store_identity()
+        .ok()
+        .ok_or(LocalErasureLoadErrorV1::StoreUnavailable)
+        .and_then(|identity| {
+            let identified = identity.is_some();
+            open_exact_set(source, &credential_names(credential.0, identified)).and_then(
+                |credentials| {
+                    read_credential(&credentials, credential).and_then(|bytes| {
+                        store_authority(store, source, (&credentials, identified))
+                            .map(|composition| (composition, bytes))
+                    })
+                },
+            )
+        })
+}
+
+/// The authority of `store`: the Local erasure authority when it records an
+/// erasure store identity, else the closed composition.
+#[cfg(target_os = "linux")]
+fn store_authority<S>(
+    store: &mut S,
+    source: &LocalErasureTrustSourceV1,
+    (credentials, identified): (&credentials::ExactCredentialsV1, bool),
+) -> Result<ErasureCoordinatorCompositionV1, LocalErasureLoadErrorV1>
+where
+    S: ErasureInventoryPersistencePortV1
+        + ErasurePersistencePortV1
+        + EventStore
+        + AuthorityPersistencePortV1
+        + ?Sized,
+{
+    if identified {
+        recovered_from(store, source, credentials)
+    } else {
+        Ok(ErasureCoordinatorCompositionV1::closed())
     }
 }
 
@@ -573,6 +738,184 @@ mod tests {
             ))
         );
         Ok(())
+    }
+
+    /// A world-bodies credential whose length is its bound in these tests.
+    const CREDENTIAL: &[u8] = b"schema_version = 1";
+    /// One byte over [`CREDENTIAL`]'s length.
+    const OVER_BOUND: &[u8] = b"schema_version = 12";
+    const ELB1: (&str, &[u8]) = (LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME, b"elb1");
+    const ELB1S: (&str, &[u8]) = (LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME, b"elb1s");
+    const BODIES: (&str, &[u8]) = (WORLD_BODIES_CREDENTIAL_NAME, CREDENTIAL);
+
+    fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+        result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+    }
+
+    /// The credential directory `name` under `parent`, holding `files`.
+    fn made(parent: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        must(credential_directory(&parent.join(name), files))
+    }
+
+    fn sqlite(parent: &Path) -> StoreConfig {
+        StoreConfig::Sqlite {
+            path: parent.join("store.db").display().to_string(),
+        }
+    }
+
+    fn world_bodies(
+        config: StoreConfig,
+        source: &LocalErasureTrustSourceV1,
+    ) -> Result<Vec<u8>, LocalErasureOpenErrorV1> {
+        LocalErasureRecoveryV1::open_host_with_credential(
+            config,
+            source,
+            WORLD_BODIES_CREDENTIAL_NAME,
+            CREDENTIAL.len(),
+        )
+        .map(|(_host, bytes)| bytes.to_vec())
+    }
+
+    /// The load refusal of opening `config` from `directory`.
+    fn refusal(
+        config: StoreConfig,
+        directory: Option<&Path>,
+        trust_state: &Path,
+    ) -> Option<LocalErasureLoadErrorV1> {
+        match world_bodies(config, &source(directory, trust_state)) {
+            Err(LocalErasureOpenErrorV1::Load(error)) => Some(error),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_credential_names_are_pinned() {
+        assert_eq!(WORLD_BODIES_CREDENTIAL_NAME, "pigloros.world-bodies");
+        assert_eq!(MAX_WORLD_BODIES_CREDENTIAL_BYTES, 16_384);
+        assert_eq!(
+            credential_names(WORLD_BODIES_CREDENTIAL_NAME, false),
+            [WORLD_BODIES_CREDENTIAL_NAME]
+        );
+        assert_eq!(
+            credential_names(WORLD_BODIES_CREDENTIAL_NAME, true),
+            [
+                LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME,
+                LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME,
+                RELEASE_TRUST_CREDENTIAL_NAME,
+                WORLD_BODIES_CREDENTIAL_NAME,
+            ]
+        );
+    }
+
+    /// A store without an erasure store identity opens with a directory that
+    /// holds exactly the credential, and returns its bytes.
+    #[test]
+    fn a_store_without_an_identity_opens_with_exactly_its_credential() {
+        let directory = must(tempfile::tempdir());
+        let trust_state = directory.path().join("absent-trust.db");
+        let exact = made(directory.path(), "exact", &[BODIES]);
+        for config in [sqlite(directory.path()), StoreConfig::Memory] {
+            let from = source(Some(&exact), &trust_state);
+            assert_eq!(must(world_bodies(config, &from)), CREDENTIAL);
+        }
+    }
+
+    #[test]
+    fn a_store_without_an_identity_refuses_any_other_credential_set() {
+        let directory = must(tempfile::tempdir());
+        let parent = directory.path();
+        let trust_state = parent.join("absent-trust.db");
+        let release: (&str, &[u8]) = (RELEASE_TRUST_CREDENTIAL_NAME, b"x");
+        let cases = [
+            made(parent, "extra", &[BODIES, release]),
+            made(parent, "other", &[release]),
+            made(
+                parent,
+                "over",
+                &[(WORLD_BODIES_CREDENTIAL_NAME, OVER_BOUND)],
+            ),
+        ];
+        for credentials in cases {
+            assert_eq!(
+                refusal(sqlite(parent), Some(&credentials), &trust_state),
+                Some(LocalErasureLoadErrorV1::Credentials),
+                "{credentials:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_directory_or_store_is_refused() {
+        let directory = must(tempfile::tempdir());
+        let parent = directory.path();
+        let trust_state = parent.join("absent-trust.db");
+        for config in [sqlite(parent), StoreConfig::Memory] {
+            assert_eq!(
+                refusal(config, None, &trust_state),
+                Some(LocalErasureLoadErrorV1::CredentialsMissing)
+            );
+        }
+        let absent = StoreConfig::Sqlite {
+            path: parent.join("absent").join("store.db").display().to_string(),
+        };
+        let exact = made(parent, "exact", &[BODIES]);
+        assert_eq!(
+            refusal(absent, Some(&exact), &trust_state),
+            Some(LocalErasureLoadErrorV1::StoreUnavailable)
+        );
+    }
+
+    /// A store that records an erasure store identity needs the credential
+    /// and the three trust credentials, and no other set opens it.
+    #[test]
+    fn an_identified_store_refuses_a_set_without_the_trust_credentials() {
+        let directory = must(tempfile::tempdir());
+        let parent = directory.path();
+        let deployment = must(Deployment::new(&[]));
+        drop(must(identified(&store_path(parent).unwrap_or_default())));
+        let release: (&str, &[u8]) = (RELEASE_TRUST_CREDENTIAL_NAME, deployment.release.as_bytes());
+        let cases = [
+            made(parent, "only", &[BODIES]),
+            made(parent, "trust-only", &[ELB1, ELB1S, release]),
+        ];
+        for credentials in cases {
+            assert_eq!(
+                refusal(sqlite(parent), Some(&credentials), &deployment.state),
+                Some(LocalErasureLoadErrorV1::Credentials),
+                "{credentials:?}"
+            );
+        }
+    }
+
+    /// The full set reaches the Local Principal check, and its credential
+    /// is read within its bound first.
+    #[test]
+    fn an_identified_store_with_every_credential_reaches_the_principal() {
+        let directory = must(tempfile::tempdir());
+        let parent = directory.path();
+        let deployment = must(Deployment::new(&[]));
+        drop(must(identified(&store_path(parent).unwrap_or_default())));
+        let release: (&str, &[u8]) = (RELEASE_TRUST_CREDENTIAL_NAME, deployment.release.as_bytes());
+        let full = made(parent, "full", &[BODIES, ELB1, ELB1S, release]);
+        let over = made(
+            parent,
+            "over",
+            &[
+                (WORLD_BODIES_CREDENTIAL_NAME, OVER_BOUND),
+                ELB1,
+                ELB1S,
+                release,
+            ],
+        );
+        for (credentials, expected) in [
+            (full, LocalErasureLoadErrorV1::PrincipalMissing),
+            (over, LocalErasureLoadErrorV1::Credentials),
+        ] {
+            assert_eq!(
+                refusal(sqlite(parent), Some(&credentials), &deployment.state),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

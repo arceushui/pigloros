@@ -45,6 +45,8 @@ use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
     stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
 };
+#[cfg(target_os = "linux")]
+use piglor_gateway::world_bodies::provision_world_bodies_from_credentials;
 use piglor_gateway::{
     erasure_admissions, owntracks, router_for_addr, AppState, Gateway, LedgerConfig,
     LedgerWriteMode, OwnTracksOwnerKey,
@@ -71,7 +73,11 @@ const LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-local-principal-provision.service";
 const LOCAL_ERASURE_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-local-erasure-provision.service";
+const WORLD_BODIES_CREDENTIAL_DIRECTORY: &str =
+    "/run/credentials/piglor-gateway-world-bodies-provision.service";
 const FORK_ADMISSION_SOCKET: &str = "/run/pigloros/fork-admission.sock";
+const USAGE_SYNOPSIS: &str =
+    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|migrate-mode <sqlite-path> --from <profile> --to <profile>|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|version>";
 const MIGRATE_MODE_USAGE: &str =
     "Usage: piglor-gateway migrate-mode <sqlite-path> --from <profile> --to <profile>";
 
@@ -173,6 +179,9 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
         Some(command @ ("provision-local-fork-authority" | "provision-local-principal")) => {
             provision_command(command, args, credential_directory)
         }
+        Some("provision-world-bodies") => {
+            provision_command("provision-world-bodies", args, credential_directory)
+        }
         Some("provision-local-erasure") => {
             provision_local_erasure_command(&args[2..], credential_directory)
         }
@@ -205,7 +214,7 @@ fn usage(command: Option<&str>) -> Result<(), RunError> {
                 .into(),
         );
     }
-    output_stderr!("Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|migrate-mode <sqlite-path> --from <profile> --to <profile>|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|version>");
+    output_stderr!("{USAGE_SYNOPSIS}");
     output_stderr!("  profiles: gateway-mode-local-v1, gateway-mode-air-gapped-v1");
     output_stderr!("  owntracks pair <sqlite-path> <owner-key-path> --consent-policy <path> <timeline-id> <entity-id>");
     output_stderr!("  owntracks status <sqlite-path>");
@@ -222,6 +231,7 @@ fn usage(command: Option<&str>) -> Result<(), RunError> {
         "  provision-local-fork-authority is available only to its installed systemd unit"
     );
     output_stderr!("  provision-local-principal is available only to its installed systemd unit");
+    output_stderr!("  provision-world-bodies is available only to its installed systemd unit");
     output_stderr!("  provision-local-erasure is available only to its installed systemd unit");
     Ok(())
 }
@@ -271,8 +281,9 @@ fn migrate_mode(args: &[String]) -> Result<(), RunError> {
     }
 }
 
-/// `provision-local-fork-authority <sqlite-path>` and `provision-local-principal
-/// <sqlite-path>`: one-shot provisioning, only under each command's systemd unit.
+/// `provision-local-fork-authority <sqlite-path>`, `provision-local-principal
+/// <sqlite-path>` and `provision-world-bodies <sqlite-path>`: one-shot
+/// provisioning, only under each command's systemd unit.
 fn provision_command(
     command: &str,
     args: &[String],
@@ -286,27 +297,46 @@ fn provision_command(
         if args.len() != 3 {
             return Err(format!("{command} accepts exactly an SQLite path").into());
         }
-        let provisioned = if command == "provision-local-principal" {
-            provision_local_principal_from_credentials(
-                sqlite_path,
-                &credential_directory_from(
-                    credential_directory,
-                    LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY,
-                )?,
-            )
-        } else {
-            provision_local_fork_admission_authority(
-                sqlite_path,
-                &credential_directory_from(credential_directory, PROVISION_CREDENTIAL_DIRECTORY)?,
-            )
-        };
-        provisioned.map_err(Into::into)
+        provision_store(command, sqlite_path, credential_directory)
     }
     #[cfg(not(target_os = "linux"))]
     {
         drop((args, credential_directory));
         Err(format!("{command} requires Linux systemd credentials").into())
     }
+}
+
+/// The credential directory of the systemd unit of the provisioning
+/// `command`.
+#[cfg(target_os = "linux")]
+fn unit_credential_directory(command: &str) -> &'static str {
+    match command {
+        "provision-local-principal" => LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY,
+        "provision-world-bodies" => WORLD_BODIES_CREDENTIAL_DIRECTORY,
+        _ => PROVISION_CREDENTIAL_DIRECTORY,
+    }
+}
+
+/// Run the provisioning `command` against the store at `sqlite_path` with the
+/// credentials of its own systemd unit.
+#[cfg(target_os = "linux")]
+fn provision_store(
+    command: &str,
+    sqlite_path: &str,
+    credential_directory: Option<OsString>,
+) -> Result<(), RunError> {
+    let directory =
+        credential_directory_from(credential_directory, unit_credential_directory(command))?;
+    let provisioned = match command {
+        "provision-local-principal" => {
+            provision_local_principal_from_credentials(sqlite_path, &directory)
+        }
+        "provision-world-bodies" => {
+            provision_world_bodies_from_credentials(sqlite_path, &directory)
+        }
+        _ => provision_local_fork_admission_authority(sqlite_path, &directory),
+    };
+    provisioned.map_err(Into::into)
 }
 
 #[derive(Debug)]
@@ -1234,6 +1264,84 @@ mod tests {
         assert!(!unavailable.to_string().is_empty());
         assert!(!database.exists());
         Ok(())
+    }
+
+    #[test]
+    fn world_bodies_provisioning_runs_only_under_its_systemd_unit(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let directory = tempfile::tempdir().test_ok()?;
+        let database = directory.path().join("gateway.db");
+        let run = |args: &[String], credentials: Option<&str>| {
+            run_with_args_and_shutdown_with_environment_and_credentials(
+                args,
+                Box::pin(async {}),
+                LedgerEnvironment::default(),
+                credentials.map(OsString::from),
+            )
+        };
+        let command = || {
+            vec![
+                "piglor-gateway".to_owned(),
+                "provision-world-bodies".to_owned(),
+            ]
+        };
+        let missing_path = run(&command(), None).test_err()?;
+        assert!(missing_path.to_string().contains("requires an SQLite path"));
+
+        let mut extra = command();
+        extra.extend([database.display().to_string(), "extra".to_owned()]);
+        let extra = run(&extra, None).test_err()?;
+        assert!(extra.to_string().contains("exactly an SQLite path"));
+
+        let mut args = command();
+        args.push(database.display().to_string());
+        let direct = run(&args, None).test_err()?;
+        assert!(direct.to_string().contains("CREDENTIALS_DIRECTORY"));
+        for other in [
+            LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY,
+            PROVISION_CREDENTIAL_DIRECTORY,
+            LOCAL_ERASURE_CREDENTIAL_DIRECTORY,
+        ] {
+            let wrong_unit = run(&args, Some(other)).test_err()?;
+            assert!(wrong_unit.to_string().contains("does not match"));
+        }
+        assert!(!database.exists());
+        let unavailable = run(&args, Some(WORLD_BODIES_CREDENTIAL_DIRECTORY)).test_err()?;
+        assert!(!unavailable.to_string().contains("does not match"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_provisioning_command_reads_only_its_own_unit_directory() {
+        for (command, directory) in [
+            (
+                "provision-local-principal",
+                "/run/credentials/piglor-gateway-local-principal-provision.service",
+            ),
+            (
+                "provision-world-bodies",
+                "/run/credentials/piglor-gateway-world-bodies-provision.service",
+            ),
+            (
+                "provision-local-fork-authority",
+                "/run/credentials/piglor-gateway-fork-admission-provision.service",
+            ),
+        ] {
+            assert_eq!(unit_credential_directory(command), directory);
+        }
+    }
+
+    #[test]
+    fn the_usage_names_every_provisioning_command() {
+        for command in [
+            "provision-local-fork-authority <sqlite-path>",
+            "provision-local-principal <sqlite-path>",
+            "provision-world-bodies <sqlite-path>",
+            "provision-local-erasure <sqlite-path>",
+        ] {
+            assert!(USAGE_SYNOPSIS.contains(command), "{command}");
+        }
     }
 
     #[test]
