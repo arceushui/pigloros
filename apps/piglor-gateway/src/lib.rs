@@ -13,6 +13,9 @@ mod action_admission_tests;
 pub mod authorization;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_frozen_tests;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod consent_quarantine_tests;
 pub mod consent_read;
 // Public so its crate-only items satisfy `unreachable_pub` and
@@ -2443,14 +2446,16 @@ impl Gateway {
         &self,
         timeline: TimelineId,
     ) -> Result<(), GatewayError> {
-        let items = self.read_serving_consent_history(timeline).await?;
-        self.restore_history_items(timeline, &items)
+        let catch_up = self.read_serving_consent_history(timeline).await?;
+        catch_up
+            .history()
+            .map_or(Ok(()), |items| self.restore_history_items(timeline, items))
     }
 
     async fn read_serving_consent_history(
         &self,
         timeline: TimelineId,
-    ) -> Result<Vec<consent_read::ConsentHistoryItem>, GatewayError> {
+    ) -> Result<executor::consent_history::ConsentCatchUp, GatewayError> {
         self.consent_authority.require_serving()?;
         let bounds = EventReadBounds::new(
             MAX_EVENT_PAYLOAD_BYTES,
@@ -2458,7 +2463,17 @@ impl Gateway {
             MAX_FORK_DEPTH,
             usize::try_from(MAX_EVENTS_PER_TIMELINE).unwrap_or(usize::MAX),
         );
-        Ok(self.store.read_consent_history(timeline, bounds).await?)
+        let read = self.store.read_consent_catch_up(timeline, bounds).await;
+        if matches!(
+            read,
+            Err(executor::StoreExecutorError::Store(
+                CoreError::ErasureAccessFrozen
+            ))
+        ) {
+            self.consent_authority
+                .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
+        }
+        Ok(read?)
     }
 
     fn restore_history_items(

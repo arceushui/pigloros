@@ -57,10 +57,10 @@ use std::{
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 mod action_admission;
-mod consent_history;
+pub mod consent_history;
 
 use action_admission::GatewayActionAdmission;
-use consent_history::ConsentHistoryCommand;
+use consent_history::{ConsentCatchUp, ConsentHistoryCommand};
 
 /// The verified history of the consent Timeline `timeline` as read through
 /// `host`.
@@ -1821,11 +1821,11 @@ impl StoreExecutor {
             reply,
         })
     }
-    pub(crate) async fn read_consent_history(
+    pub(crate) async fn read_consent_catch_up(
         &self,
         timeline: TimelineId,
         bounds: EventReadBounds,
-    ) -> Result<Vec<ConsentHistoryItem>, StoreExecutorError> {
+    ) -> Result<ConsentCatchUp, StoreExecutorError> {
         submit!(self, |reply| Command::Action(Box::new(
             ConsentHistoryCommand {
                 timeline,
@@ -1833,6 +1833,15 @@ impl StoreExecutor {
                 reply
             }
         )))
+    }
+    pub(crate) async fn read_consent_history(
+        &self,
+        timeline: TimelineId,
+        bounds: EventReadBounds,
+    ) -> Result<Vec<ConsentHistoryItem>, StoreExecutorError> {
+        self.read_consent_catch_up(timeline, bounds)
+            .await
+            .and_then(|read| read.into_history().map_err(StoreExecutorError::Store))
     }
     pub(crate) async fn append(
         &self,
