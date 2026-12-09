@@ -226,6 +226,41 @@ fn cancel_sends_the_exact_scq1_and_authenticates_the_scy1() -> TestResult {
 }
 
 #[test]
+fn a_cancel_reports_its_request_sent_once_and_only_when_it_was_written() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let (request, bytes) = fixture
+        .provider
+        .cancel_request(REQUEST_ID, nonce(), ATTEMPT, AGR1)?;
+    let server = provider(Some(scy1(&fixture)?))?;
+    let sent = std::cell::Cell::new(0_u32);
+    server.transport.cancel_observing_send(
+        &fixture.provider,
+        &request,
+        (&bytes, Some(SPY1)),
+        TIMEOUT,
+        || sent.set(sent.get() + 1),
+    )?;
+    assert_eq!(sent.get(), 1);
+    join(server)?;
+    let foreign = provider(None)?;
+    let refused = foreign.transport.expecting(1, 1).cancel_observing_send(
+        &fixture.provider,
+        &request,
+        (&bytes, None),
+        TIMEOUT,
+        || sent.set(sent.get() + 1),
+    );
+    assert!(refused.is_err());
+    assert_eq!(sent.get(), 1);
+    assert!(foreign
+        .thread
+        .join()
+        .map_err(|_| "provider panicked")?
+        .is_err());
+    Ok(())
+}
+
+#[test]
 fn each_authenticated_spe1_code_maps_to_its_refusal() -> TestResult {
     let fixture = authenticated_transport_fixture()?;
     let (request, bytes) =
