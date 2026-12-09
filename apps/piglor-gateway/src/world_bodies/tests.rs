@@ -26,7 +26,14 @@ use crate::{
 };
 
 fn must<T, E: Debug>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+    result.unwrap_or_else(|error| {
+        use std::io::Write as _;
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "fixture failure: {error:?}"
+        ));
+        std::panic::resume_unwind(Box::new(format!("{error:?}")))
+    })
 }
 
 /// The canonical text of the `n`th test body.
