@@ -1,9 +1,9 @@
 #![cfg(any(test, feature = "test-support"))]
 //! Enrollment and unlock ceremonies run over the seams of a composed owner root.
 //!
-//! Each function opens the adapter, builds the ceremony bridge with a
-//! caller-supplied builder only after the adapter opened, and runs the
-//! ceremony.
+//! The ceremony functions open the adapter, build the ceremony bridge with a
+//! caller-supplied builder only after the adapter opened, and run the
+//! ceremony. The epoch function opens an enrollment and builds no bridge.
 
 use pos_owner_bridge::{BridgeError, CeremonyHost, MonotonicClock, OwnerBridge, SecureRandom};
 use pos_owner_bridge_codec::SubjectId;

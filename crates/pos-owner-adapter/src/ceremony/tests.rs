@@ -143,133 +143,151 @@ fn keyring(subject: EntityId) -> TestResult<SubjectKeyringV1> {
     )?)
 }
 
+/// Run `body` over the seams of a composed root, then close the root whatever
+/// the outcome of `body` was.
+fn with_root(
+    fixture: &Fixture,
+    body: impl FnOnce(&mut OwnerRootSeamsV1<'_>) -> TestResult,
+) -> TestResult {
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let outcome = body(&mut root.seams());
+    root.close()?;
+    outcome
+}
+
 #[test]
 fn an_enrollment_takes_the_next_epoch_and_stores_its_artifacts() -> TestResult {
     let fixture = Fixture::new()?;
     let subject = fixture.subject_id();
-    let mut root = OwnerRootV1::compose(&fixture.paths())?;
-    let mut seams = root.seams();
-    assert_eq!(
-        next_enrollment_epoch(&mut seams, subject, FakeRandom::seeded(5)),
-        Ok(1)
-    );
-    assert_eq!(fixture.artifacts(), 0);
-    assert_eq!(enroll(&mut seams, subject, &FIRST), Ok(()));
-    assert_eq!(fixture.artifacts(), 2);
-    assert_eq!(
-        next_enrollment_epoch(&mut seams, subject, FakeRandom::seeded(5)),
-        Ok(2)
-    );
-    assert_eq!(enroll(&mut seams, subject, &SECOND), Ok(()));
-    assert_eq!(fixture.artifacts(), 4);
-    assert_eq!(
-        next_enrollment_epoch(&mut seams, subject, FakeRandom::seeded(5)),
-        Ok(3)
-    );
-    root.close()?;
-    Ok(())
+    with_root(&fixture, |seams| {
+        let next = |seams: &mut OwnerRootSeamsV1<'_>| {
+            next_enrollment_epoch(seams, subject, FakeRandom::seeded(5))
+        };
+        assert_eq!(next(seams), Ok(1));
+        assert_eq!(fixture.artifacts(), 0);
+        assert_eq!(enroll(seams, subject, &FIRST), Ok(()));
+        assert_eq!(fixture.artifacts(), 2);
+        assert_eq!(next(seams), Ok(2));
+        assert_eq!(enroll(seams, subject, &SECOND), Ok(()));
+        assert_eq!(fixture.artifacts(), 4);
+        assert_eq!(next(seams), Ok(3));
+        Ok(())
+    })
 }
 
 #[test]
 fn a_failing_bridge_builder_enrolls_nothing() -> TestResult {
     let fixture = Fixture::new()?;
     let subject = fixture.subject_id();
-    let mut root = OwnerRootV1::compose(&fixture.paths())?;
-    let mut seams = root.seams();
-    let calls = Cell::new(0);
-    let refused = enroll_subject(&mut seams, subject, FakeRandom::seeded(5), || {
-        calls.set(calls.get() + 1);
-        Err::<Bridge, _>(WRAP)
-    });
-    assert_eq!(refused, Err(WRAP));
-    assert_eq!(calls.get(), 1);
-    assert_eq!(fixture.artifacts(), 0);
-    assert_eq!(
-        next_enrollment_epoch(&mut seams, subject, FakeRandom::seeded(5)),
-        Ok(1)
-    );
-    root.close()?;
-    Ok(())
+    with_root(&fixture, |seams| {
+        let calls = Cell::new(0);
+        let refused = enroll_subject(seams, subject, FakeRandom::seeded(5), || {
+            calls.set(calls.get() + 1);
+            Err::<Bridge, _>(WRAP)
+        });
+        assert_eq!(refused, Err(WRAP));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(fixture.artifacts(), 0);
+        assert_eq!(
+            next_enrollment_epoch(seams, subject, FakeRandom::seeded(5)),
+            Ok(1)
+        );
+        Ok(())
+    })
 }
 
 #[test]
 fn the_bridge_is_not_built_when_an_enrollment_does_not_open() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write_ledger(b"not a ledger")?;
-    let mut root = OwnerRootV1::compose(&fixture.paths())?;
-    let mut seams = root.seams();
-    let calls = Cell::new(0);
-    let refused = enroll_subject(
-        &mut seams,
-        fixture.subject_id(),
-        FakeRandom::seeded(5),
-        || {
+    let subject = fixture.subject_id();
+    with_root(&fixture, |seams| {
+        let calls = Cell::new(0);
+        let refused = enroll_subject(seams, subject, FakeRandom::seeded(5), || {
             calls.set(calls.get() + 1);
             built(&FIRST, 0)
-        },
-    );
-    assert_eq!(refused, Err(REGISTRY));
-    assert_eq!(calls.get(), 0);
-    assert_eq!(
-        next_enrollment_epoch(&mut seams, fixture.subject_id(), FakeRandom::seeded(5)),
-        Err(REGISTRY)
-    );
-    root.close()?;
-    Ok(())
+        });
+        assert_eq!(refused, Err(REGISTRY));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            next_enrollment_epoch(seams, subject, FakeRandom::seeded(5)),
+            Err(REGISTRY)
+        );
+        Ok(())
+    })
 }
 
 #[test]
 fn an_unlock_returns_the_enrolled_root_for_its_epoch() -> TestResult {
     let fixture = Fixture::new()?;
     let subject = fixture.subject_id();
-    let mut root = OwnerRootV1::compose(&fixture.paths())?;
-    let mut seams = root.seams();
-    assert_eq!(enroll(&mut seams, subject, &FIRST), Ok(()));
-    let entry = unlock_subject(&mut seams, subject, 1, || built(&FIRST, 1))?;
-    assert_eq!(entry.wrap().params().epoch, 1);
-    let mut keys = keyring(fixture.subject)?;
-    assert_eq!(entry.install_into(&mut keys), Ok(keys.key_identity(1)));
-    root.close()?;
-    Ok(())
+    with_root(&fixture, |seams| {
+        assert_eq!(enroll(seams, subject, &FIRST), Ok(()));
+        let entry = unlock_subject(seams, subject, 1, || built(&FIRST, 1))?;
+        assert_eq!(entry.wrap().params().epoch, 1);
+        let mut keys = keyring(fixture.subject)?;
+        assert_eq!(entry.install_into(&mut keys), Ok(keys.key_identity(1)));
+        Ok(())
+    })
 }
 
 #[test]
 fn an_unlock_refuses_an_epoch_that_was_not_enrolled_without_building_the_bridge() -> TestResult {
     let fixture = Fixture::new()?;
     let subject = fixture.subject_id();
-    let mut root = OwnerRootV1::compose(&fixture.paths())?;
-    let mut seams = root.seams();
-    let calls = Cell::new(0);
-    let before = unlock_subject(&mut seams, subject, 1, || {
-        calls.set(calls.get() + 1);
-        built(&FIRST, 1)
-    });
-    assert_eq!(before.err(), Some(REGISTRY));
-    assert_eq!(enroll(&mut seams, subject, &FIRST), Ok(()));
-    let wrong = unlock_subject(&mut seams, subject, 2, || {
-        calls.set(calls.get() + 1);
-        built(&FIRST, 1)
-    });
-    assert_eq!(wrong.err(), Some(REGISTRY));
-    assert_eq!(calls.get(), 0);
-    root.close()?;
-    Ok(())
+    with_root(&fixture, |seams| {
+        let calls = Cell::new(0);
+        let build = || {
+            calls.set(calls.get() + 1);
+            built(&FIRST, 1)
+        };
+        assert_eq!(
+            unlock_subject(seams, subject, 1, build).err(),
+            Some(REGISTRY)
+        );
+        assert_eq!(enroll(seams, subject, &FIRST), Ok(()));
+        assert_eq!(
+            unlock_subject(seams, subject, 2, build).err(),
+            Some(REGISTRY)
+        );
+        assert_eq!(calls.get(), 0);
+        Ok(())
+    })
 }
 
 #[test]
 fn an_unlock_with_a_failing_bridge_builder_returns_no_root() -> TestResult {
     let fixture = Fixture::new()?;
     let subject = fixture.subject_id();
-    let mut root = OwnerRootV1::compose(&fixture.paths())?;
-    let mut seams = root.seams();
-    assert_eq!(enroll(&mut seams, subject, &FIRST), Ok(()));
-    let calls = Cell::new(0);
-    let refused = unlock_subject(&mut seams, subject, 1, || {
-        calls.set(calls.get() + 1);
-        Err::<Bridge, _>(WRAP)
-    });
-    assert_eq!(refused.err(), Some(WRAP));
-    assert_eq!(calls.get(), 1);
-    root.close()?;
-    Ok(())
+    with_root(&fixture, |seams| {
+        assert_eq!(enroll(seams, subject, &FIRST), Ok(()));
+        let calls = Cell::new(0);
+        let refused = unlock_subject(seams, subject, 1, || {
+            calls.set(calls.get() + 1);
+            Err::<Bridge, _>(WRAP)
+        });
+        assert_eq!(refused.err(), Some(WRAP));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(fixture.artifacts(), 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_unlock_whose_authenticator_counter_does_not_advance_returns_no_root() -> TestResult {
+    let fixture = Fixture::new()?;
+    let subject = fixture.subject_id();
+    with_root(&fixture, |seams| {
+        assert_eq!(enroll(seams, subject, &FIRST), Ok(()));
+        let calls = Cell::new(0);
+        let stale = unlock_subject(seams, subject, 1, || {
+            calls.set(calls.get() + 1);
+            built(&FIRST, 0)
+        });
+        assert!(stale.is_err());
+        assert_eq!(calls.get(), 1);
+        let current = unlock_subject(seams, subject, 1, || built(&FIRST, 1));
+        assert!(current.is_ok());
+        Ok(())
+    })
 }
