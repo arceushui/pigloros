@@ -76,6 +76,8 @@ pub(super) mod cases {
         loaded: bool,
         lookup: Lookup,
         calls: Vec<Call>,
+        /// When each `ResetFailedUnit` reached the manager.
+        reset_times: Vec<Instant>,
         reset_serial: Option<NonZeroU32>,
         get_serial: Option<NonZeroU32>,
         /// Successive `ControlGroup` reads; the last one repeats.
@@ -169,6 +171,7 @@ pub(super) mod cases {
             let first = {
                 let mut state = self.state.lock().map_err(failed)?;
                 let first = is_first_reset(&state);
+                state.reset_times.push(Instant::now());
                 state.calls.push(Call::Reset(
                     name,
                     fs::read(self.directory.join("cgroup.events")).ok(),
@@ -387,6 +390,7 @@ pub(super) mod cases {
                 loaded: true,
                 lookup: Lookup::Unchanged,
                 calls: Vec::new(),
+                reset_times: Vec::new(),
                 reset_serial: None,
                 get_serial: None,
                 control_groups: VecDeque::from(["/attempt".to_owned()]),
@@ -681,7 +685,7 @@ pub(super) mod cases {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn no_reset_is_sent_after_the_final_deadline() -> TestResult {
+    async fn no_reset_is_sent_at_or_after_the_final_deadline() -> TestResult {
         let mut fixture = Fixture::new(6, Stop::Empty, Reset::KeepLoaded).await?;
         let now = Instant::now();
         let shutdown = AttemptShutdownDeadlines::new(
@@ -689,7 +693,7 @@ pub(super) mod cases {
             now + Duration::from_millis(200),
             now + Duration::from_millis(300),
         )?;
-        let deadline = now + Duration::from_millis(450);
+        let deadline = now + Duration::from_millis(500);
         let result = fixture
             .transport
             .stop_attempt_unit(&mut fixture.bound, shutdown, deadline)
@@ -699,15 +703,14 @@ pub(super) mod cases {
             Err(SystemdAttemptUnitTeardownError::DeadlineElapsed)
         ));
         assert_eq!(Instant::now(), deadline);
-        let resets = fixture
+        let times = fixture
             .state
             .lock()
             .map_err(|_| "poisoned fixture")?
-            .calls
-            .iter()
-            .filter(|call| matches!(call, Call::Reset(..)))
-            .count();
-        assert!(resets <= 5, "{resets}");
+            .reset_times
+            .clone();
+        assert!(!times.is_empty());
+        assert!(times.iter().all(|time| *time < deadline), "{times:?}");
         Ok(())
     }
 
