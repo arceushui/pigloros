@@ -82,14 +82,14 @@ fn host_catch_up(
         .map_err(host_error_to_core)
         .and_then(
             |mut sender| match sender_history(&mut sender, timeline, bounds) {
-                #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                #[cfg(all(target_os = "linux", test))]
                 Err(CoreError::ErasureAccessFrozen) => frozen_catch_up(&mut sender, timeline),
                 history => history.map(Some),
             },
         )
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(all(target_os = "linux", test))]
 fn frozen_catch_up(
     sender: &mut ErasureReadSenderV1<'_>,
     timeline: TimelineId,
