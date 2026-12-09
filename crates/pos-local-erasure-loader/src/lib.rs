@@ -339,7 +339,8 @@ impl LocalErasureRecoveryV1 {
 }
 
 /// The Local erasure authority of a store that records an erasure store
-/// identity, with no executor; off Linux, the refusal.
+/// identity, with no executor.
+#[cfg(target_os = "linux")]
 fn recovered<S>(
     store: &mut S,
     source: &LocalErasureTrustSourceV1,
@@ -351,16 +352,25 @@ where
         + AuthorityPersistencePortV1
         + ?Sized,
 {
-    #[cfg(target_os = "linux")]
-    {
-        open_exact_set(source, &KEYLESS_CREDENTIAL_NAMES)
-            .and_then(|credentials| recovered_from(store, source, &credentials))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (store, source);
-        Err(LocalErasureLoadErrorV1::PlatformUnsupported)
-    }
+    open_exact_set(source, &KEYLESS_CREDENTIAL_NAMES)
+        .and_then(|credentials| recovered_from(store, source, &credentials))
+}
+
+/// The refusal: off Linux there is no authority to recover.
+#[cfg(not(target_os = "linux"))]
+const fn recovered<S>(
+    store: &mut S,
+    source: &LocalErasureTrustSourceV1,
+) -> Result<ErasureCoordinatorCompositionV1, LocalErasureLoadErrorV1>
+where
+    S: ErasureInventoryPersistencePortV1
+        + ErasurePersistencePortV1
+        + EventStore
+        + AuthorityPersistencePortV1
+        + ?Sized,
+{
+    let _ = (store, source);
+    Err(LocalErasureLoadErrorV1::PlatformUnsupported)
 }
 
 /// The credential directory of `source`, opened once for exactly `names`,

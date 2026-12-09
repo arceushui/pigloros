@@ -20,3 +20,12 @@ exclude_globs = [
   # the Linux mutation gate does not build it.
   "apps/piglor-gateway/src/local_erasure_composition_closed.rs",
 ]
+
+# These `const fn` stubs are `cfg(not(target_os = "linux"))`, so the Linux
+# mutation gate never builds them. Each entry names the one stub by file,
+# function and line; a Linux function of the same name stays mutated.
+exclude_re = [
+  'crates/pos-local-erasure-loader/src/lib\.rs:356:\d+: replace recovered -> ',
+  'crates/pos-runtime/src/measured_process_image\.rs:65:\d+: replace MeasuredProcessImageV1::capture -> ',
+  'crates/pos-runtime/src/output_admission\.rs:1383:\d+: replace validate_optional_execution_profile_artifact_v1 -> ',
+]

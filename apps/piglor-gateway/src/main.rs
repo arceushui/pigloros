@@ -305,14 +305,27 @@ fn provision_command(
     }
 }
 
-/// The credential directory of the systemd unit of the provisioning
-/// `command`.
+/// Provisions the store at a `SQLite` path from a credential directory.
 #[cfg(target_os = "linux")]
-fn unit_credential_directory(command: &str) -> &'static str {
+type StoreProvisioner = fn(&str, &Path) -> std::io::Result<()>;
+
+/// The credential directory of the systemd unit of the provisioning
+/// `command`, and the function that provisions a store from it.
+#[cfg(target_os = "linux")]
+fn unit_provisioner(command: &str) -> (&'static str, StoreProvisioner) {
     match command {
-        "provision-local-principal" => LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY,
-        "provision-world-bodies" => WORLD_BODIES_CREDENTIAL_DIRECTORY,
-        _ => PROVISION_CREDENTIAL_DIRECTORY,
+        "provision-local-principal" => (
+            LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY,
+            provision_local_principal_from_credentials,
+        ),
+        "provision-world-bodies" => (
+            WORLD_BODIES_CREDENTIAL_DIRECTORY,
+            provision_world_bodies_from_credentials,
+        ),
+        _ => (
+            PROVISION_CREDENTIAL_DIRECTORY,
+            provision_local_fork_admission_authority,
+        ),
     }
 }
 
@@ -324,18 +337,9 @@ fn provision_store(
     sqlite_path: &str,
     credential_directory: Option<OsString>,
 ) -> Result<(), RunError> {
-    let directory =
-        credential_directory_from(credential_directory, unit_credential_directory(command))?;
-    let provisioned = match command {
-        "provision-local-principal" => {
-            provision_local_principal_from_credentials(sqlite_path, &directory)
-        }
-        "provision-world-bodies" => {
-            provision_world_bodies_from_credentials(sqlite_path, &directory)
-        }
-        _ => provision_local_fork_admission_authority(sqlite_path, &directory),
-    };
-    provisioned.map_err(Into::into)
+    let (unit_directory, provision) = unit_provisioner(command);
+    credential_directory_from(credential_directory, unit_directory)
+        .and_then(|directory| provision(sqlite_path, &directory).map_err(Into::into))
 }
 
 #[derive(Debug)]
@@ -1352,7 +1356,7 @@ mod tests {
                 "/run/credentials/piglor-gateway-fork-admission-provision.service",
             ),
         ] {
-            assert_eq!(unit_credential_directory(command), directory);
+            assert_eq!(unit_provisioner(command).0, directory);
         }
     }
 

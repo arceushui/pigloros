@@ -49,18 +49,29 @@ impl SqliteStore {
     /// # Errors
     /// Returns [`ErasureFenceNotReadyV1`] when a writable handle's
     /// reconciliation refuses for any reason.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
     pub fn reconcile_erasure_fence_rows_for_ready(
         &mut self,
         inventory: &ErasureVerifiedInventoryV1,
     ) -> Result<ErasureFenceReadyV1, ErasureFenceNotReadyV1> {
-        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-        if !matches!(self.conn.is_readonly("main"), Ok(true)) {
-            return self
-                .reconcile_erasure_fence_rows(inventory)
+        if matches!(self.conn.is_readonly("main"), Ok(true)) {
+            Ok(ErasureFenceReadyV1::Skipped)
+        } else {
+            self.reconcile_erasure_fence_rows(inventory)
                 .map(|()| ErasureFenceReadyV1::Reconciled)
-                .map_err(|_| ErasureFenceNotReadyV1);
+                .map_err(|_| ErasureFenceNotReadyV1)
         }
-        let _ = inventory;
+    }
+
+    /// Report `Skipped`: this build has no fence table to reconcile.
+    ///
+    /// # Errors
+    /// Never fails in this build.
+    #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+    pub const fn reconcile_erasure_fence_rows_for_ready(
+        &mut self,
+        _inventory: &ErasureVerifiedInventoryV1,
+    ) -> Result<ErasureFenceReadyV1, ErasureFenceNotReadyV1> {
         Ok(ErasureFenceReadyV1::Skipped)
     }
 }
@@ -85,7 +96,18 @@ mod tests {
             (
                 "erasure_fence_ready.rs",
                 include_str!("erasure_fence_ready.rs"),
-                gate!("#[cfg(", ")]\n        if !matches!(self.conn.is_readonly"),
+                gate!(
+                    "#[cfg(",
+                    ")]\n    pub fn reconcile_erasure_fence_rows_for_ready("
+                ),
+            ),
+            (
+                "erasure_fence_ready.rs (complement)",
+                include_str!("erasure_fence_ready.rs"),
+                gate!(
+                    "#[cfg(not(",
+                    "))]\n    pub const fn reconcile_erasure_fence_rows_for_ready("
+                ),
             ),
             (
                 "erasure_fence_reconcile.rs",

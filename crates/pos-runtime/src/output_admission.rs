@@ -1364,20 +1364,25 @@ const fn validate_leaf_lengths(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn validate_optional_execution_profile_artifact_v1(
     bytes: &[u8],
 ) -> Result<(), OutputAdmissionErrorV1> {
     if bytes.is_empty() {
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
-    {
-        pos_conformance::ExecutionProfileV1::from_canonical_cbor(bytes)
-            .map(|_| ())
-            .map_err(|_| OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
+    pos_conformance::ExecutionProfileV1::from_canonical_cbor(bytes)
+        .map(|_| ())
+        .map_err(|_| OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn validate_optional_execution_profile_artifact_v1(
+    bytes: &[u8],
+) -> Result<(), OutputAdmissionErrorV1> {
+    if bytes.is_empty() {
+        Ok(())
+    } else {
         Err(OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
     }
 }

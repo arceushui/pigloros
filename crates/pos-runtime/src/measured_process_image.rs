@@ -51,15 +51,18 @@ impl MeasuredProcessImageV1 {
     ///
     /// # Errors
     /// Fails closed when the host cannot read a stable, nonempty process image.
+    #[cfg(target_os = "linux")]
     pub fn capture() -> Result<Self, WorldInstallationErrorV1> {
-        #[cfg(target_os = "linux")]
-        {
-            Self::capture_linux()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(WorldInstallationErrorV1::UnsupportedPlatform)
-        }
+        Self::capture_linux()
+    }
+
+    /// Fail closed: only Linux has a process image to measure.
+    ///
+    /// # Errors
+    /// Always returns [`WorldInstallationErrorV1::UnsupportedPlatform`].
+    #[cfg(not(target_os = "linux"))]
+    pub const fn capture() -> Result<Self, WorldInstallationErrorV1> {
+        Err(WorldInstallationErrorV1::UnsupportedPlatform)
     }
 
     /// The BLAKE3-256 digest of the measured executable bytes.
