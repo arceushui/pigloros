@@ -118,18 +118,18 @@ pub use launch::{
     FdLayoutEntry, FdRole, LaunchParameters, LauncherReady, LauncherReadyFields,
 };
 pub use operations::{
-    RequestAuthority, SandboxCancelRequest, SandboxCancelResponse, SandboxCancelResponseFields,
-    SandboxCancellationResult, SandboxDescribeRequest, SandboxDescribeResponse,
-    SandboxDescribeResponseFields, SandboxLocalError, SandboxLocalErrorCode,
-    SandboxLocalErrorPhase, SandboxProviderOperation, SandboxReconcileRequest,
-    SandboxReconcileResponse, SandboxReconcileResponseFields,
+    RequestAuthority, SandboxCancelRecorded, SandboxCancelRecordedFields, SandboxCancelRequest,
+    SandboxCancelResponse, SandboxCancelResponseFields, SandboxCancellationResult,
+    SandboxDescribeRequest, SandboxDescribeResponse, SandboxDescribeResponseFields,
+    SandboxLocalError, SandboxLocalErrorCode, SandboxLocalErrorPhase, SandboxProviderOperation,
+    SandboxReconcileRequest, SandboxReconcileResponse, SandboxReconcileResponseFields,
 };
 pub use reconciliation::{
     ReconciliationEvidence, ReconciliationEvidenceFields, RECONCILIATION_EVIDENCE_V1_BYTES,
     RECONCILIATION_EVIDENCE_V1_DOMAIN,
 };
 pub use signing::{
-    Agr1, Rca1, Rls1, RuntimeSigned, Sau1, Scy1, Sdy1, SelfDigested, Spe1, Spr1, Spy1, Sry1,
+    Agr1, Rca1, Rls1, RuntimeSigned, Sau1, Sca1, Scy1, Sdy1, SelfDigested, Spe1, Spr1, Spy1, Sry1,
     Verified,
 };
 pub use termination::{

@@ -17,6 +17,7 @@ use super::{
 const SDQ1: &str = "SDQ1";
 const SDY1: &str = "SDY1";
 const SCQ1: &str = "SCQ1";
+const SCA1: &str = "SCA1";
 const SCY1: &str = "SCY1";
 const SRQ1: &str = "SRQ1";
 const SRY1: &str = "SRY1";
@@ -135,6 +136,23 @@ pub struct SandboxCancelResponseV1 {
     /// Runtime-attestation signing-key identifier.
     pub runtime_attestation_key_id: String,
     /// Self-digest of the exact SCY1-U array.
+    pub response_digest: [u8; 32],
+    /// Runtime-attestation Ed25519 signature.
+    pub signature: [u8; 64],
+}
+
+/// Exact runtime-key-signed SCA1 record that a cancellation was recorded.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxCancelRecordedV1 {
+    /// Identity of the SCQ1 request whose cancellation was recorded.
+    pub request_id: [u8; 16],
+    /// Exact attempt identity from SCQ1.
+    pub attempt_id: [u8; 16],
+    /// Exact admission-grant digest from SCQ1.
+    pub agr1_digest: [u8; 32],
+    /// Runtime-attestation signing-key identifier.
+    pub runtime_attestation_key_id: String,
+    /// Self-digest of the exact SCA1-U array.
     pub response_digest: [u8; 32],
     /// Runtime-attestation Ed25519 signature.
     pub signature: [u8; 64],
@@ -633,6 +651,17 @@ impl_signed_response!(SandboxCancelResponseV1, SCY1, 7, |unsigned, fields| {
     }
 });
 
+impl_signed_response!(SandboxCancelRecordedV1, SCA1, 6, |unsigned, fields| {
+    SandboxCancelRecordedV1 {
+        request_id: fixed(&unsigned[2])?,
+        attempt_id: fixed(&unsigned[3])?,
+        agr1_digest: fixed(&unsigned[4])?,
+        runtime_attestation_key_id: text(&unsigned[5])?.to_owned(),
+        response_digest: fixed(&fields[1])?,
+        signature: fixed(&fields[2])?,
+    }
+});
+
 impl_signed_response!(SandboxReconcileResponseV1, SRY1, 7, |unsigned, fields| {
     SandboxReconcileResponseV1 {
         request_id: fixed(&unsigned[2])?,
@@ -734,6 +763,56 @@ impl SandboxCancelResponseV1 {
             &request.authority,
             request.attempt_id,
         )
+    }
+}
+
+impl SandboxCancelRecordedV1 {
+    fn validate_unsigned(&self) -> Result<(), SandboxContractErrorV1> {
+        validate_response_fields(
+            self.request_id,
+            &[self.agr1_digest],
+            &self.runtime_attestation_key_id,
+        )?;
+        if self.attempt_id == [0; 16] {
+            Err(SandboxContractErrorV1::FieldOutOfBounds)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn unsigned_value(&self) -> Value {
+        Value::Array(vec![
+            value_text(SCA1),
+            value_uint(1),
+            value_bytes(&self.request_id),
+            value_bytes(&self.attempt_id),
+            value_bytes(&self.agr1_digest),
+            value_text(&self.runtime_attestation_key_id),
+        ])
+    }
+
+    /// Validate the exact request, attempt and AGR1 identity this record
+    /// acknowledges.
+    ///
+    /// # Errors
+    /// Returns an identity error when request, attempt or AGR1 identity differs.
+    pub fn validate_for_request(
+        &self,
+        request: &SandboxCancelRequestV1,
+    ) -> Result<(), SandboxContractErrorV1> {
+        request.validate()?;
+        self.validate()?;
+        validate_response_identity(
+            self.request_id,
+            self.attempt_id,
+            &request.authority,
+            request.attempt_id,
+        )?;
+        if self.agr1_digest == request.agr1_digest {
+            Ok(())
+        } else {
+            Err(SandboxContractErrorV1::InconsistentFields)
+        }
     }
 }
 
