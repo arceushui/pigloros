@@ -21,32 +21,10 @@ use pos_store::verify_signed_timeline_range_v1;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
 
-/// What the consent catch-up read of one Timeline found.
-pub(crate) enum ConsentCatchUp {
-    /// The verified history.
-    History(Vec<ConsentHistoryItem>),
-    /// The Timeline is frozen by a verified fence row, so it is not read and no
-    /// consent state is restored from it.
-    Frozen,
-}
-
-impl ConsentCatchUp {
-    /// The history, or `None` for a frozen Timeline.
-    pub(crate) fn history(&self) -> Option<&[ConsentHistoryItem]> {
-        match self {
-            Self::History(items) => Some(items),
-            Self::Frozen => None,
-        }
-    }
-
-    /// The history, or the frozen refusal for a caller that cannot skip.
-    pub(crate) fn into_history(self) -> Result<Vec<ConsentHistoryItem>, CoreError> {
-        match self {
-            Self::History(items) => Ok(items),
-            Self::Frozen => Err(CoreError::ErasureAccessFrozen),
-        }
-    }
-}
+/// What the consent catch-up read of one Timeline found: the verified history,
+/// or `None` when a verified fence row freezes the Timeline, so it is not read
+/// and no consent state is restored from it.
+pub(crate) type ConsentCatchUp = Option<Vec<ConsentHistoryItem>>;
 
 pub(super) struct ConsentHistoryCommand {
     pub(super) timeline: TimelineId,
@@ -65,11 +43,11 @@ impl WorkerCommandV1 for ConsentHistoryCommand {
             ExecutorStore::Host(host, _) => host_catch_up(host, timeline, bounds),
             #[cfg(test)]
             ExecutorStore::Generic(store) => {
-                store_history(store.as_mut(), timeline, bounds).map(ConsentCatchUp::History)
+                store_history(store.as_mut(), timeline, bounds).map(Some)
             }
             #[cfg(test)]
             ExecutorStore::Gateway(store) => {
-                store_history(store.event_store(), timeline, bounds).map(ConsentCatchUp::History)
+                store_history(store.event_store(), timeline, bounds).map(Some)
             }
         };
         send_store_result(reply, history);
@@ -87,12 +65,14 @@ pub(super) fn host_history(
     timeline: TimelineId,
     bounds: EventReadBounds,
 ) -> Result<Vec<ConsentHistoryItem>, CoreError> {
-    host_catch_up(host, timeline, bounds).and_then(ConsentCatchUp::into_history)
+    host_catch_up(host, timeline, bounds)
+        .and_then(|read| read.ok_or(CoreError::ErasureAccessFrozen))
 }
 
-/// The history of `timeline`, or `Frozen` when a verified fence row freezes it.
+/// The history of `timeline`, or `None` when a verified fence row freezes it.
 ///
-/// A frozen refusal without such a row stays a refusal.
+/// A frozen refusal without such a row stays a refusal, and so does every
+/// frozen refusal in a build that cannot read the rows.
 fn host_catch_up(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
@@ -102,12 +82,14 @@ fn host_catch_up(
         .map_err(host_error_to_core)
         .and_then(
             |mut sender| match sender_history(&mut sender, timeline, bounds) {
+                #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
                 Err(CoreError::ErasureAccessFrozen) => frozen_catch_up(&mut sender, timeline),
-                history => history.map(ConsentCatchUp::History),
+                history => history.map(Some),
             },
         )
 }
 
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 fn frozen_catch_up(
     sender: &mut ErasureReadSenderV1<'_>,
     timeline: TimelineId,
@@ -117,7 +99,7 @@ fn frozen_catch_up(
         .map_err(host_error_to_core)
         .and_then(|frozen| {
             if frozen {
-                Ok(ConsentCatchUp::Frozen)
+                Ok(None)
             } else {
                 Err(CoreError::ErasureAccessFrozen)
             }

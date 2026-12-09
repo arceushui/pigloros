@@ -57,6 +57,8 @@ use std::{
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 mod action_admission;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` in lib.rs.
 pub mod consent_history;
 
 use action_admission::GatewayActionAdmission;
@@ -1841,7 +1843,7 @@ impl StoreExecutor {
     ) -> Result<Vec<ConsentHistoryItem>, StoreExecutorError> {
         self.read_consent_catch_up(timeline, bounds)
             .await
-            .and_then(|read| read.into_history().map_err(StoreExecutorError::Store))
+            .and_then(|read| read.ok_or(StoreExecutorError::Store(CoreError::ErasureAccessFrozen)))
     }
     pub(crate) async fn append(
         &self,

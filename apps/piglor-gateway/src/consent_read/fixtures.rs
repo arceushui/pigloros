@@ -219,3 +219,26 @@ pub(crate) fn grant_payload(policy: ConsentGrantPolicyV1) -> TestResult<Vec<u8>>
     let grant = ConsentGrantPayloadV1::new(policy, ciphertext)?;
     Ok(grant.as_bytes().to_vec())
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) const FROZEN_ROW: Option<i64> = Some(2);
+#[cfg(target_os = "linux")]
+pub(crate) const UNREADABLE_ROW: Option<i64> = Some(9);
+
+#[cfg(target_os = "linux")]
+/// Plant one B6 fence row for `timeline` in the store file at `path`.
+pub(crate) fn plant_fence_row(
+    path: &str,
+    timeline: TimelineId,
+    lifecycle: Option<i64>,
+) -> TestResult {
+    let Some(lifecycle) = lifecycle else {
+        return Ok(());
+    };
+    rusqlite::Connection::open(path)?.execute_batch(&format!(
+        "PRAGMA ignore_check_constraints = ON;
+         INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
+         VALUES ('{timeline}', zeroblob(32), {lifecycle});"
+    ))?;
+    Ok(())
+}

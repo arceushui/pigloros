@@ -10,6 +10,10 @@ use pos_store::{
     consent_seed::ConsentSeedingStoreV1, memory::MemoryStore, sqlite::SqliteStore, StoreConfig,
 };
 
+#[cfg(target_os = "linux")]
+#[path = "frozen_tests.rs"]
+mod frozen_tests;
+
 type Read = Result<Vec<ConsentHistoryItem>, StoreExecutorError>;
 
 fn bounds() -> EventReadBounds {
@@ -171,86 +175,13 @@ fn an_expired_consent_history_read_reports_the_deadline() {
     ));
 }
 
-const FROZEN: Option<i64> = Some(2);
-const UNREADABLE: Option<i64> = Some(9);
-
-fn plant_fence_row(path: &str, timeline: TimelineId, lifecycle: Option<i64>) -> TestResult {
-    let Some(lifecycle) = lifecycle else {
-        return Ok(());
-    };
-    rusqlite::Connection::open(path)?.execute_batch(&format!(
-        "PRAGMA ignore_check_constraints = ON;
-         INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
-         VALUES ('{timeline}', zeroblob(32), {lifecycle});"
-    ))?;
-    Ok(())
-}
-
-fn frozen_executor(
-    lifecycle: Option<i64>,
-) -> TestResult<(StoreExecutor, TimelineId, tempfile::TempDir)> {
-    let (directory, path) = sqlite_target()?;
-    let timeline = sqlite_timeline(&path, OWNER)?;
-    let limits = ErasureRecoveryLimitsV1::compiled_maximum();
-    let host = ErasureExecutionHostV1::open_verified_empty(
-        StoreConfig::Sqlite { path: path.clone() },
-        limits,
-    )?;
-    host.freeze_timeline_for_test(timeline);
-    plant_fence_row(&path, timeline, lifecycle)?;
-    let permit = ConsentAuthority::new_with_permit().1;
-    Ok((
-        StoreExecutor::new_with_erasure_host(host, permit)?,
-        timeline,
-        directory,
-    ))
-}
-
-const fn is_access_frozen<T>(result: &Result<T, StoreExecutorError>) -> bool {
-    matches!(
-        result,
-        Err(StoreExecutorError::Store(CoreError::ErasureAccessFrozen))
-    )
-}
-
-#[tokio::test]
-async fn a_frozen_timeline_with_a_fence_row_is_skipped_by_the_catch_up() -> TestResult {
-    let (executor, timeline, _directory) = frozen_executor(FROZEN)?;
-    let catch_up = executor.read_consent_catch_up(timeline, bounds()).await;
-    assert!(matches!(catch_up, Ok(ConsentCatchUp::Frozen)));
-    assert!(catch_up.is_ok_and(|read| read.history().is_none()));
-    let history = executor.read_consent_history(timeline, bounds()).await;
-    assert!(is_access_frozen(&history));
-    assert!(executor.shutdown().await.is_ok());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_frozen_refusal_without_a_fence_row_stays_a_refusal() -> TestResult {
-    let (executor, timeline, _directory) = frozen_executor(None)?;
-    let catch_up = executor.read_consent_catch_up(timeline, bounds()).await;
-    assert!(is_access_frozen(&catch_up));
-    assert!(executor.shutdown().await.is_ok());
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_unreadable_fence_row_stays_a_refusal() -> TestResult {
-    let (executor, timeline, _directory) = frozen_executor(UNREADABLE)?;
-    let catch_up = executor.read_consent_catch_up(timeline, bounds()).await;
-    assert!(catch_up.is_err());
-    assert!(!is_access_frozen(&catch_up));
-    assert!(executor.shutdown().await.is_ok());
-    Ok(())
-}
-
 #[tokio::test]
 async fn an_unfrozen_catch_up_reports_the_history() -> TestResult {
     let ledger = memory_grant_ledger()?;
     let timeline = ledger.timeline;
     let executor = variant_executor(false, ledger.store);
     let catch_up = executor.read_consent_catch_up(timeline, bounds()).await;
-    assert!(catch_up.is_ok_and(|read| read.history().is_some_and(|items| grant_count(items) == 1)));
+    assert!(catch_up.is_ok_and(|read| read.is_some_and(|items| grant_count(&items) == 1)));
     drop(executor);
     Ok(())
 }

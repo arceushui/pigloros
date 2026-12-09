@@ -2,35 +2,23 @@
 //! fails closed on a frozen refusal without one.
 
 use pos_core::{
-    ConsentAuthorityStateV1, ConsentGate, ConsentQuarantineCauseV1, CoreError, EntityId,
-    ErasureRecoveryLimitsV1, Kind, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    ConsentAuthorityStateV1, ConsentGate, ConsentQuarantineCauseV1, ConsentRevokedV1, CoreError,
+    EntityId, ErasureRecoveryLimitsV1, Kind, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_runtime::ErasureExecutionHostV1;
 use pos_store::{sqlite::SqliteStore, StoreConfig};
 
-use crate::consent_read::fixtures::{grant_payload, new_ledger, policy, signer, TestResult, OWNER};
+use crate::consent_read::fixtures::{
+    grant_payload, new_ledger, plant_fence_row, policy, signer, TestResult, FROZEN_ROW, OWNER,
+    UNREADABLE_ROW,
+};
 use crate::{Gateway, GatewayError};
-
-const FROZEN: Option<i64> = Some(2);
-const UNREADABLE: Option<i64> = Some(9);
 
 struct Frozen {
     gateway: Gateway,
     timeline: TimelineId,
     subject: EntityId,
     _directory: tempfile::TempDir,
-}
-
-fn plant_fence_row(path: &str, timeline: TimelineId, lifecycle: Option<i64>) -> TestResult {
-    let Some(lifecycle) = lifecycle else {
-        return Ok(());
-    };
-    rusqlite::Connection::open(path)?.execute_batch(&format!(
-        "PRAGMA ignore_check_constraints = ON;
-         INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
-         VALUES ('{timeline}', zeroblob(32), {lifecycle});"
-    ))?;
-    Ok(())
 }
 
 fn frozen_gateway(lifecycle: Option<i64>) -> TestResult<Frozen> {
@@ -76,7 +64,7 @@ fn grant_is_active(frozen: &Frozen) -> bool {
 
 #[tokio::test]
 async fn a_timeline_frozen_by_a_fence_row_restores_no_grant() -> TestResult {
-    let frozen = frozen_gateway(FROZEN)?;
+    let frozen = frozen_gateway(FROZEN_ROW)?;
     frozen
         .gateway
         .restore_consent_history_locked(frozen.timeline)
@@ -111,12 +99,48 @@ async fn a_frozen_refusal_without_a_fence_row_quarantines_the_authority() -> Tes
 
 #[tokio::test]
 async fn an_unreadable_fence_row_is_not_a_frozen_timeline() -> TestResult {
-    let frozen = frozen_gateway(UNREADABLE)?;
+    let frozen = frozen_gateway(UNREADABLE_ROW)?;
     let refused = frozen
         .gateway
         .restore_consent_history_locked(frozen.timeline)
         .await;
     assert!(refused.is_err());
+    assert!(!grant_is_active(&frozen));
+    drop(frozen);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_revocation_on_a_frozen_timeline_reports_the_freeze() -> TestResult {
+    let frozen = frozen_gateway(FROZEN_ROW)?;
+    let revocation = ConsentRevokedV1 {
+        subject_id: frozen.subject,
+        grantee_id: EntityId::new(),
+        grant_seq: 1,
+        fence_seq: 2,
+    };
+    let refused = frozen
+        .gateway
+        .issue_consent_revocation(&frozen.timeline.to_string(), revocation)
+        .await;
+    assert!(matches!(
+        refused,
+        Err(GatewayError::Store(CoreError::ErasureAccessFrozen))
+    ));
+    drop(frozen);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_grant_held_in_memory_is_fenced_when_its_timeline_is_found_frozen() -> TestResult {
+    let frozen = frozen_gateway(FROZEN_ROW)?;
+    let held = policy(frozen.subject, EntityId::new(), 1);
+    let _token = frozen.gateway.record_grant_for_test(frozen.timeline, &held);
+    assert!(grant_is_active(&frozen));
+    frozen
+        .gateway
+        .restore_consent_history_locked(frozen.timeline)
+        .await?;
     assert!(!grant_is_active(&frozen));
     drop(frozen);
     Ok(())
