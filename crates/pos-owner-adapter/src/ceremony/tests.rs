@@ -130,9 +130,12 @@ fn enroll(
     subject: SubjectId,
     credential: &[u8],
 ) -> Result<(), BridgeError> {
-    enroll_subject(seams, subject, FakeRandom::seeded(5), || {
-        built(credential, 0)
-    })
+    enroll_subject(
+        seams,
+        subject,
+        FakeRandom::seeded(u64::from(credential[0])),
+        || built(credential, 0),
+    )
 }
 
 fn keyring(subject: EntityId) -> TestResult<SubjectKeyringV1> {

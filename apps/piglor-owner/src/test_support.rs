@@ -7,6 +7,7 @@
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -35,6 +36,10 @@ pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// The basename of the fixture store.
 pub const MAIN: &str = "store.db";
+
+/// The next seed of an environment's randomness, so that two enrollments never
+/// draw the same root.
+static NEXT_SEED: AtomicU64 = AtomicU64::new(11);
 
 /// A PIN prompt of a machine without a terminal.
 pub struct NoPin;
@@ -104,6 +109,8 @@ pub struct SoftEnv {
     pub clock: FakeClock,
     /// The device every authenticator of the environment talks to.
     pub device: MemoryHid,
+    /// The seed of the randomness the environment hands out.
+    pub seed: u64,
 }
 
 impl SoftEnv {
@@ -123,6 +130,7 @@ impl SoftEnv {
             state: None,
             device: software_device(&clock),
             clock,
+            seed: NEXT_SEED.fetch_add(1, Ordering::Relaxed),
         }
     }
 }
@@ -192,7 +200,7 @@ impl Env for SoftEnv {
     }
 
     fn random(&mut self) -> Self::Random {
-        FakeRandom::seeded(11)
+        FakeRandom::seeded(self.seed)
     }
 }
 

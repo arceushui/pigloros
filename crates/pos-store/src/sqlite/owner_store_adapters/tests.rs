@@ -732,6 +732,20 @@ fn a_timeline_exists_when_the_store_holds_it() -> TestResult {
 }
 
 #[test]
+fn an_unreadable_timeline_table_refuses_the_existence_lookup() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    store.guarded(|binding| {
+        binding.store().conn.execute_batch("DROP TABLE timelines")?;
+        assert!(matches!(
+            timeline_exists(binding, TimelineId::new()),
+            Err(CoreError::Storage(text)) if text == "timeline lookup was refused"
+        ));
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
+
+#[test]
 fn a_subject_owning_a_second_imported_style_root_is_refused() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let subject = EntityId::new();

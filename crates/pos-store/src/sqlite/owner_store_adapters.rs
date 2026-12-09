@@ -17,8 +17,8 @@
 //! it. Everything here stays test-support gated until owner activation.
 
 use pos_core::{
-    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, EventStore,
-    Hash, KeyRegistrationOutcomeV1, PublicKey, WallTime,
+    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, Hash,
+    KeyRegistrationOutcomeV1, PublicKey, WallTime,
 };
 
 use super::gateway_consent_lease::{
@@ -38,6 +38,7 @@ use super::subject_key_staging::{
 
 const SUBJECT_TIMELINE_REFUSED: &str = "subject timeline lookup was refused";
 const SUBJECT_FIELD_REFUSED: &str = "subject field lookup was refused";
+const TIMELINE_READ_REFUSED: &str = "timeline lookup was refused";
 
 /// Look up the receipt of `operation_key` against the request's digest.
 ///
@@ -115,6 +116,9 @@ pub fn subject_root_timeline(
 
 /// Whether the store holds `timeline`.
 ///
+/// The owner store has no erasure gate, so the read is a plain row lookup
+/// that needs no host permit and changes nothing.
+///
 /// # Errors
 /// Fails closed with the Timeline read refusal when the lookup fails.
 pub fn timeline_exists(
@@ -123,8 +127,13 @@ pub fn timeline_exists(
 ) -> Result<bool, CoreError> {
     binding
         .store()
-        .get_timeline(timeline)
-        .map(|found| found.is_some())
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM timelines WHERE id = ?1)",
+            [timeline.to_string()],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|_| CoreError::Storage(TIMELINE_READ_REFUSED.to_owned()))
 }
 
 /// The Event of the latest committed value of the subject's field on `timeline`.
