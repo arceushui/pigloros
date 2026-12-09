@@ -19,7 +19,7 @@
 //! publishes a new inventory generation even when it exists, so every run
 //! invalidates the outstanding Event cursors.
 //!
-//! `serve` reads the latest record at start-up ([`recorded_world_bodies`]): a
+//! `serve` reads the latest record at start-up (`recorded_world_bodies`): a
 //! store with no record has no bodies, and a record that does not decode to
 //! its own canonical bytes refuses start-up.
 

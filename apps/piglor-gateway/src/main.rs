@@ -176,12 +176,11 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
                 environment,
             ))
         }
-        Some(command @ ("provision-local-fork-authority" | "provision-local-principal")) => {
-            provision_command(command, args, credential_directory)
-        }
-        Some("provision-world-bodies") => {
-            provision_command("provision-world-bodies", args, credential_directory)
-        }
+        Some(
+            command @ ("provision-local-fork-authority"
+            | "provision-local-principal"
+            | "provision-world-bodies"),
+        ) => provision_command(command, args, credential_directory),
         Some("provision-local-erasure") => {
             provision_local_erasure_command(&args[2..], credential_directory)
         }
