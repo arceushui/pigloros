@@ -220,6 +220,8 @@ impl SubjectKeyringV1 {
 
     fn hold(&mut self, wrap: SubjectKeyWrapV1, root: SubjectRootKeyV1) -> KeyIdentityV1 {
         let epoch = wrap.params().epoch;
+        #[cfg(not(all(feature = "sqlite", target_os = "linux")))]
+        drop(wrap);
         let unlocked = UnlockedEpoch {
             #[cfg(all(feature = "sqlite", target_os = "linux"))]
             wrap,

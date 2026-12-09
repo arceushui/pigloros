@@ -299,7 +299,8 @@ impl LocalErasureRecoveryV1 {
 }
 
 /// The Local erasure authority of a store that records an erasure store
-/// identity, with no executor; off Linux, the refusal.
+/// identity, with no executor.
+#[cfg(target_os = "linux")]
 fn recovered<S>(
     store: &mut S,
     source: &LocalErasureTrustSourceV1,
@@ -311,40 +312,49 @@ where
         + AuthorityPersistencePortV1
         + ?Sized,
 {
-    #[cfg(target_os = "linux")]
-    {
-        source
-            .credential_directory
-            .as_deref()
-            .ok_or(LocalErasureLoadErrorV1::CredentialsMissing)
-            .and_then(|directory| {
-                credentials::open_exact_credentials(
-                    directory,
-                    &KEYLESS_CREDENTIAL_NAMES,
-                    rustix::process::geteuid().as_raw(),
-                )
-                .ok()
-                .ok_or(LocalErasureLoadErrorV1::Credentials)
-            })
-            .and_then(|credentials| composition::LocalErasureTrustCredentialsV1::read(&credentials))
-            .and_then(|trust| {
-                composition::compose_local_erasure(
-                    store,
-                    &composition::LocalErasureLoadInputsV1 {
-                        bundle: &trust.bundle,
-                        bundle_signature: &trust.bundle_signature,
-                        trust_state: &source.trust_state,
-                        execution_binding: None,
-                    },
-                    trust.release,
-                )
-            })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (store, source);
-        Err(LocalErasureLoadErrorV1::PlatformUnsupported)
-    }
+    source
+        .credential_directory
+        .as_deref()
+        .ok_or(LocalErasureLoadErrorV1::CredentialsMissing)
+        .and_then(|directory| {
+            credentials::open_exact_credentials(
+                directory,
+                &KEYLESS_CREDENTIAL_NAMES,
+                rustix::process::geteuid().as_raw(),
+            )
+            .ok()
+            .ok_or(LocalErasureLoadErrorV1::Credentials)
+        })
+        .and_then(|credentials| composition::LocalErasureTrustCredentialsV1::read(&credentials))
+        .and_then(|trust| {
+            composition::compose_local_erasure(
+                store,
+                &composition::LocalErasureLoadInputsV1 {
+                    bundle: &trust.bundle,
+                    bundle_signature: &trust.bundle_signature,
+                    trust_state: &source.trust_state,
+                    execution_binding: None,
+                },
+                trust.release,
+            )
+        })
+}
+
+/// The refusal: off Linux there is no authority to recover.
+#[cfg(not(target_os = "linux"))]
+const fn recovered<S>(
+    store: &mut S,
+    source: &LocalErasureTrustSourceV1,
+) -> Result<ErasureCoordinatorCompositionV1, LocalErasureLoadErrorV1>
+where
+    S: ErasureInventoryPersistencePortV1
+        + ErasurePersistencePortV1
+        + EventStore
+        + AuthorityPersistencePortV1
+        + ?Sized,
+{
+    let _ = (store, source);
+    Err(LocalErasureLoadErrorV1::PlatformUnsupported)
 }
 
 /// The current Unix second (UTC); a clock before the epoch reads as the
