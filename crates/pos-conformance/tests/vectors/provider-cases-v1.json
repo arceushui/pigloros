@@ -227,17 +227,7 @@
       ],
       "attempts": 1,
       "expect": {
-        "codes": [
-          2,
-          3,
-          4,
-          5,
-          6,
-          7,
-          8,
-          9,
-          10
-        ],
+        "codes": [],
         "kind": "terminal",
         "outcome": "UnavailableAfterAdmission"
       },
@@ -296,7 +286,8 @@
     {
       "act": null,
       "arguments": [
-        "honest"
+        "idle",
+        "12000"
       ],
       "attempts": 8,
       "expect": {

@@ -126,18 +126,21 @@ pub use pass_install::{
     CommunityOwnerHorizonsV1, CommunityReservationHorizonsV1,
 };
 #[cfg(target_os = "linux")]
-pub use pass_pipeline::{
-    run_member, run_pass_workers, CommunityPassWorkFailureV1, CommunityPassWorkStopV1,
-    CommunityPassWorkerV1, CommunityWorkerFailureV1, CommunityWorkerLimitsV1,
-    CommunityWorkerRequestV1,
-};
-#[cfg(target_os = "linux")]
 #[cfg(any(test, feature = "test-support"))]
 pub use pass_pipeline::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
+#[cfg(target_os = "linux")]
+pub use pass_pipeline::{
+    CommunityPassAbortInputV1, CommunityPassAbortRefusalV1, CommunityPassAuthorityV1,
+    CommunityPassFinishPlaintextsV1, CommunityPassFinishV1, CommunityPassPlanInputV1,
+    CommunityPassReserveV1, CommunityPassRunOutcomeV1, CommunityPassRunV1,
+    CommunityPassWorkFailureV1, CommunityPassWorkerV1, CommunityWorkerFailureV1,
+    CommunityWorkerLimitsV1, CommunityWorkerRequestV1,
+};
 pub use pass_planner::{
     plan_community_pass_v1, CommunityPassDueV1, CommunityPassInstallationV1,
-    CommunityPassMemberViewV1, CommunityPassObservationUseV1, CommunityPassPlanV1,
-    CommunityPassQuotedV1, CommunityPassRequestV1, CommunityPassStepInputsV1, CommunityPassViewV1,
+    CommunityPassMemberViewV1, CommunityPassMintedQuoteV1, CommunityPassObservationUseV1,
+    CommunityPassPlanV1, CommunityPassQuotedV1, CommunityPassRequestV1, CommunityPassStepInputsV1,
+    CommunityPassViewV1,
 };
 #[cfg(target_os = "linux")]
 pub use pass_publish::{

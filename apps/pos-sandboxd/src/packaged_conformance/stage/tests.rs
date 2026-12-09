@@ -2,9 +2,11 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::OsStringExt as _;
+use std::path::Path;
 
 use super::{
-    export_files, guest_limits, run_stage, write_export, StageCase, GUEST_BOUNDS, GUEST_LIMITS,
+    export_files, guest_limits, run_stage, write_export, DefectOption, StageCase, GUEST_BOUNDS,
+    GUEST_LIMITS,
 };
 use crate::packaged_conformance::{
     describe, release, run_mode, ConformanceError, Mode, SynchronousMode,
@@ -14,6 +16,29 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn arguments(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
+}
+
+/// The arguments of a stage run over the four `files` (image, certificate, adapter, SPI1), with
+/// `extra` after the five ceilings.
+fn stage_arguments(files: [OsString; 4], extra: &[&str]) -> Vec<OsString> {
+    let [image, certificate, adapter, spi1] = files;
+    let mut values = vec![
+        image,
+        certificate,
+        "CN: 01".into(),
+        adapter,
+        spi1,
+        "runtime.key".into(),
+        "/provider/binary".into(),
+        "/export/directory".into(),
+    ];
+    values.extend(
+        ["67108864", "64", "30000", "1048576", "16777216"]
+            .iter()
+            .chain(extra)
+            .map(OsString::from),
+    );
+    values
 }
 
 #[test]
@@ -35,23 +60,10 @@ fn the_stager_reads_its_files_and_adapter_arguments() -> TestResult {
     };
     let provider = "/provider/binary";
     let full = |extra: &[&str]| {
-        let mut values = vec![
-            image.as_str(),
-            certificate.as_str(),
-            "CN: 01",
-            adapter.as_str(),
-            spi1.as_str(),
-            "runtime.key",
-            provider,
-            "/export/directory",
-            "67108864",
-            "64",
-            "30000",
-            "1048576",
-            "16777216",
-        ];
-        values.extend_from_slice(extra);
-        arguments(&values)
+        stage_arguments(
+            [image, certificate, adapter, spi1].map(OsString::from),
+            extra,
+        )
     };
 
     let case = StageCase::from_arguments(&full(&[]))?;
@@ -140,41 +152,35 @@ async fn the_stage_argument_selects_the_stager() {
     assert!(matches!(outcome, Err(ConformanceError::StageUsage)));
 }
 
+/// The arguments of a stager run whose image is not a disk image, with `options` before the
+/// adapter's arguments, over files written into `directory`.
+fn unstageable_arguments(directory: &Path, options: &[String]) -> TestResult<Vec<OsString>> {
+    let file = |name: &str, bytes: &str| -> TestResult<OsString> {
+        let path = directory.join(name);
+        std::fs::write(&path, bytes)?;
+        Ok(path.into_os_string())
+    };
+    let mut values = vec![
+        file("image", "not a disk image")?,
+        file("certificate", "")?,
+        "CN: 01".into(),
+        file("adapter", "adapter")?,
+        file("spi1", "s")?,
+        "runtime.key".into(),
+        file("provider", "provider")?,
+        directory.into(),
+    ];
+    values.extend(["134217728", "256", "57999", "1048576", "16777216"].map(OsString::from));
+    values.extend(options.iter().map(OsString::from));
+    Ok(values)
+}
+
 #[test]
 fn the_stager_reports_nothing_when_staging_is_refused() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let mut paths = Vec::new();
-    for (name, bytes) in [
-        ("image", "not a disk image"),
-        ("certificate", ""),
-        ("adapter", "adapter"),
-        ("spi1", "s"),
-        ("provider", "provider"),
-    ] {
-        let path = directory.path().join(name);
-        std::fs::write(&path, bytes)?;
-        paths.push(path.into_os_string());
-    }
-    let [image, certificate, adapter, spi1, provider] = &paths[..] else {
-        return Err("five paths".into());
-    };
     let mut report = Vec::new();
     let refused = run_stage(
-        &[
-            image.clone(),
-            certificate.clone(),
-            "CN: 01".into(),
-            adapter.clone(),
-            spi1.clone(),
-            "runtime.key".into(),
-            provider.clone(),
-            directory.path().into(),
-            "134217728".into(),
-            "256".into(),
-            "57999".into(),
-            "1048576".into(),
-            "16777216".into(),
-        ],
+        &unstageable_arguments(directory.path(), &["honest".to_owned()])?,
         io::empty(),
         &mut report,
     );
@@ -183,6 +189,112 @@ fn the_stager_reports_nothing_when_staging_is_refused() -> TestResult {
         "{refused:?}"
     );
     assert!(report.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_defect_option_stages_a_refused_installation_or_is_refused_itself() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let seed = directory.path().join("reviewer.key");
+    std::fs::write(&seed, format!("{}\n", "09".repeat(32)))?;
+    let bad_seed = directory.path().join("bad.key");
+    std::fs::write(&bad_seed, "not a seed")?;
+    let key = |path: &Path| format!("--revoked-reviewer-key={}", path.display());
+    let words = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    for (options, io_error) in [
+        (words(&["--host-feature-failed", "honest"]), false),
+        (
+            words(&["--cpu-quota=500000", "--host-feature-failed", "honest"]),
+            false,
+        ),
+        ([key(&seed), "honest".to_owned()].to_vec(), false),
+        ([key(&bad_seed), "honest".to_owned()].to_vec(), false),
+        (
+            [key(&directory.path().join("missing")), "honest".to_owned()].to_vec(),
+            true,
+        ),
+    ] {
+        let refused = run_stage(
+            &unstageable_arguments(directory.path(), &options)?,
+            io::empty(),
+            &mut Vec::new(),
+        );
+        assert!(
+            if io_error {
+                matches!(refused, Err(ConformanceError::Io(_)))
+            } else {
+                matches!(refused, Err(ConformanceError::Stage(_)))
+            },
+            "{options:?}: {refused:?}"
+        );
+    }
+    let mut not_text =
+        unstageable_arguments(directory.path(), &["--host-feature-failed".to_owned()])?;
+    let option = not_text.len() - 1;
+    not_text[option] = OsString::from_vec(vec![0xff]);
+    let refused = run_stage(&not_text, io::empty(), &mut Vec::new());
+    assert!(matches!(refused, Err(ConformanceError::StageUsage)));
+    Ok(())
+}
+
+#[test]
+fn stager_options_are_parsed_in_order_and_not_forwarded_to_the_adapter() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let options = ["--cpu-quota=500", "--host-feature-failed", "honest"].map(str::to_owned);
+    let case = StageCase::from_arguments(&unstageable_arguments(directory.path(), &options)?)?;
+    assert_eq!(case.cpu_quota, 500);
+    assert_eq!(case.defect, DefectOption::HostFeatureFailed);
+    assert_eq!(case.adapter_arguments, ["honest"]);
+    assert_eq!(case.attempts, 1);
+    let options = [
+        "--cpu-quota=500",
+        "--concurrent=3",
+        "--host-feature-failed",
+        "honest",
+    ]
+    .map(str::to_owned);
+    let case = StageCase::from_arguments(&unstageable_arguments(directory.path(), &options)?)?;
+    assert_eq!((case.cpu_quota, case.attempts), (500, 3));
+    assert_eq!(case.defect, DefectOption::HostFeatureFailed);
+    assert_eq!(case.adapter_arguments, ["honest"]);
+    Ok(())
+}
+
+#[test]
+fn stager_options_out_of_order_or_repeated_are_a_usage_error() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let configure = |words: &[&str]| -> TestResult<Result<(), ConformanceError>> {
+        let options = words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>();
+        Ok(run_stage(
+            &unstageable_arguments(directory.path(), &options)?,
+            io::empty(),
+            &mut Vec::new(),
+        ))
+    };
+    for refused in [
+        &["--revoked-reviewer-key=", "honest"][..],
+        &["--host-feature-failed", "--revoked-reviewer-key=/k"],
+        &["--host-feature-failed", "--host-feature-failed"],
+        &["--revoked-reviewer-key=/k", "--host-feature-failed"],
+        &["--host-feature-failed", "--cpu-quota=500", "honest"],
+        &["--cpu-quota=500", "--cpu-quota=600"],
+        &["honest", "--host-feature-failed"],
+        &["honest", "--revoked-reviewer-key=/k"],
+    ] {
+        let outcome = configure(refused)?;
+        assert!(
+            matches!(outcome, Err(ConformanceError::StageUsage)),
+            "{refused:?}: {outcome:?}"
+        );
+    }
     Ok(())
 }
 
@@ -203,6 +315,8 @@ fn an_image_that_is_not_a_ddi_is_refused_before_anything_is_staged() -> TestResu
         provider_binary: binary,
         export: directory.path().to_owned(),
         cpu_quota: 1_000_000,
+        attempts: 1,
+        defect: DefectOption::None,
     };
     let refused = case.stage();
     assert!(
@@ -505,7 +619,7 @@ fn a_case_can_set_cpu_quota_without_passing_it_to_the_adapter() -> TestResult {
     );
     let staged = StageCase::from_arguments(&arguments)?;
     assert_eq!(staged.adapter_arguments, ["cpu-burn"]);
-    let limits = guest_limits(staged.ceilings, staged.cpu_quota);
+    let limits = guest_limits(staged.ceilings, staged.cpu_quota, staged.attempts);
     assert_eq!(limits.broker[3], 750_000);
     assert_eq!(limits.launch[3], 750_000);
     for invalid in ["--cpu-quota=0", "--cpu-quota=1000001", "--cpu-quota="] {
@@ -532,7 +646,11 @@ fn a_ceiling_that_is_not_text_is_a_usage_error() {
 
 #[test]
 fn the_staged_limits_are_the_ceilings_with_the_fixed_cpu_and_file_limits() {
-    let limits = guest_limits([67_108_864, 64, 30_000, 1_048_576, 16_777_216], 1_000_000);
+    let limits = guest_limits(
+        [67_108_864, 64, 30_000, 1_048_576, 16_777_216],
+        1_000_000,
+        1,
+    );
     for each in [limits.broker, limits.launch] {
         assert_eq!(each[0], 67_108_864, "memory");
         assert_eq!(each[2], 64, "tasks");
@@ -584,6 +702,72 @@ fn the_guest_bounds_are_these_literal_numbers() -> TestResult {
         assert!(
             matches!(with(index, bound + 1), Err(ConformanceError::StageUsage)),
             "ceiling {index}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_concurrent_run_has_a_longer_exchange_deadline_and_the_same_attempt_limits() {
+    let ceilings = [67_108_864, 64, 30_000, 1_048_576, 16_777_216];
+    let single = guest_limits(ceilings, 1_000_000, 1);
+    let several = guest_limits(ceilings, 1_000_000, 8);
+    assert_eq!(single.watchdog_ms, 300_000);
+    assert_eq!(several.watchdog_ms, 600_000);
+    assert_eq!(
+        (several.broker, several.launch, several.budget),
+        (single.broker, single.launch, single.budget)
+    );
+    assert_eq!(guest_limits(ceilings, 1_000_000, 2).watchdog_ms, 600_000);
+}
+
+#[test]
+fn a_case_selects_its_attempt_count_after_the_cpu_quota() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("file");
+    std::fs::write(&file, "bytes")?;
+    let case = |extra: &[&str]| {
+        StageCase::from_arguments(&stage_arguments(
+            std::array::from_fn(|_| file.clone().into_os_string()),
+            extra,
+        ))
+    };
+    assert_eq!(case(&["honest"])?.attempts, 1);
+    let several = case(&["--cpu-quota=500000", "--concurrent=8", "honest"])?;
+    assert_eq!((several.attempts, several.cpu_quota), (8, 500_000));
+    assert_eq!(several.adapter_arguments, ["honest"]);
+    assert_eq!(
+        case(&["--concurrent=2", "--host-feature-failed", "honest"])?.defect,
+        DefectOption::HostFeatureFailed
+    );
+    for invalid in [
+        "--concurrent=0",
+        "--concurrent=1",
+        "--concurrent=+8",
+        "--concurrent=9",
+        "--concurrent=",
+        "--concurrent=02",
+        "--concurrent=256",
+        "--concurrent=x",
+        "--concurrent=-1",
+    ] {
+        assert!(
+            matches!(
+                case(&[invalid, "honest"]),
+                Err(ConformanceError::StageUsage)
+            ),
+            "{invalid}"
+        );
+    }
+    for misordered in [
+        &["--host-feature-failed", "--concurrent=2", "honest"][..],
+        &["--concurrent=2", "--cpu-quota=500000", "honest"],
+        &["--concurrent=2", "--concurrent=3", "honest"],
+        &["--concurrent=2", "honest", "--concurrent=3"],
+    ] {
+        assert!(
+            matches!(case(misordered), Err(ConformanceError::StageUsage)),
+            "{misordered:?}"
         );
     }
     Ok(())
