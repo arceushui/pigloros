@@ -421,13 +421,12 @@ async fn remove_with_proxy(
         }
     };
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        reset_failed(&proxy, &name, deadline).await?;
+        let Some(left) = remaining(deadline) else {
             return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
-        }
-        reset_failed(&proxy, &name).await?;
+        };
         let waited = timeout(
-            RESET_RETRY.min(remaining),
+            RESET_RETRY.min(left),
             wait_with_proxy(Ok(proxy.clone()), name.clone()),
         )
         .await;
@@ -437,11 +436,21 @@ async fn remove_with_proxy(
     }
 }
 
-/// Send `ResetFailedUnit`; the exact missing-unit error is accepted.
+/// The time left before `deadline`, or `None` once it has been reached.
+fn remaining(deadline: Instant) -> Option<Duration> {
+    Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero())
+}
+
+/// Send `ResetFailedUnit` unless `deadline` has passed; the exact
+/// missing-unit error is accepted.
 async fn reset_failed(
     proxy: &ManagerProxy<'_>,
     name: &TransientServiceUnitName,
+    deadline: Instant,
 ) -> Result<(), SystemdAttemptUnitTeardownError> {
+    if remaining(deadline).is_none() {
+        return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
+    }
     match proxy.reset_failed_unit(name.as_str().to_owned()).await {
         Err(zbus::Error::MethodError(error, _, _)) if error.as_str() == NO_SUCH_UNIT => Ok(()),
         result => result.map_err(SystemdAttemptUnitTeardownError::ResetFailed),
