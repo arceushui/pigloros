@@ -226,6 +226,8 @@ pub struct CommunityObservationQuoteV1 {
     pub erasure_rows: u64,
     /// Its Observation CPN1's scope rows (R11.4(2)).
     pub scope: Vec<CommunityScopeMemberV1>,
+    /// The bytes of the CES1s the closure already holds.
+    pub retained_bytes: u64,
 }
 
 /// Stage-2 inputs from the Reserve pipeline (A4c).
@@ -930,6 +932,12 @@ impl CommunityObservationSourcesV1 {
                 keys: Self::cohort_keys(&fresh),
                 erasure_rows: graph.registrations + 1,
                 scope: self.scope_rows(),
+                retained_bytes: self
+                    .sources
+                    .iter()
+                    .filter(|source| retained(source.digest))
+                    .map(|source| source.bytes.len() as u64)
+                    .sum(),
             }
         })
     }

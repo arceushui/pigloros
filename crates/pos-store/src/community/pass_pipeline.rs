@@ -30,8 +30,11 @@
 //!   recorded failures to be reported;
 //! - a context-closing failure stops the loop and drops everything recorded.
 //!
-//! Every output is discarded when any failure is recorded. Everything but the
-//! port side is crate-private once the pipeline function uses it.
+//! Every output is discarded when any failure is recorded.
+//!
+//! `MemoryCommunityDomainV1::run_pass` composes the guard, the planner, the
+//! Reserve and this loop. The loop and [`run_member`] are crate-private:
+//! `run_pass` is the only way to run a pass.
 
 use pos_core::community_lifecycle::{
     CommunityGuestErrorV1, CommunityPluginHostErrorV1 as HostError, CommunityPreparedInvocationV1,
@@ -216,7 +219,7 @@ impl CommunityPassWorkFailureV1 {
 
 /// Why a pass has no outputs.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CommunityPassWorkStopV1 {
+pub(in crate::community) enum CommunityPassWorkStopV1 {
     /// The failed invocations, in the order the members ran.
     Failed(Vec<CommunityPassWorkFailureV1>),
     /// The one launch refusal.
@@ -230,7 +233,7 @@ pub enum CommunityPassWorkStopV1 {
 /// # Errors
 /// The worker's failure, or the invalid output as the failure of the
 /// invocation.
-pub fn run_member<W: CommunityPassWorkerV1>(
+pub(in crate::community) fn run_member<W: CommunityPassWorkerV1>(
     worker: &mut W,
     request: &CommunityWorkerRequestV1<'_>,
 ) -> Result<CommunityPassWorkerOutputV1, Box<CommunityPassWorkFailureV1>> {
@@ -247,7 +250,7 @@ pub fn run_member<W: CommunityPassWorkerV1>(
 ///
 /// # Errors
 /// The failures that keep the pass from having outputs.
-pub fn run_pass_workers<W: CommunityPassWorkerV1>(
+pub(in crate::community) fn run_pass_workers<W: CommunityPassWorkerV1>(
     worker: &mut W,
     requests: &[CommunityWorkerRequestV1<'_>],
     gate: &mut impl FnMut() -> bool,
@@ -391,8 +394,14 @@ const fn work_failure(
 
 #[cfg(any(test, feature = "test-support"))]
 mod fixture;
+mod run;
 #[cfg(any(test, feature = "test-support"))]
 pub use fixture::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
+pub use run::{
+    CommunityPassAbortInputV1, CommunityPassAbortRefusalV1, CommunityPassAuthorityV1,
+    CommunityPassPlanInputV1, CommunityPassReserveV1, CommunityPassRunOutcomeV1,
+    CommunityPassRunV1,
+};
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
