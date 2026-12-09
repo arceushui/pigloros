@@ -19,7 +19,7 @@ use pos_core::community_lifecycle::{
     CommunityScopeBindingV1, CommunityScopeCoverageRowV1, CommunityScopeCoverageRowsV1,
     CommunityScopeMemberV1, CommunityScopeMembersV1, CommunitySharedCountsV1,
     CommunitySourceCatalogueV1, CommunitySourceSchemaRuleV1, CommunityTypedInputRefV1,
-    CommunityTypedInputRefsV1,
+    CommunityTypedInputRefsV1, MAX_COMMUNITY_DIRECT_INPUTS_V1,
 };
 use pos_core::store::{EventStore, SeqRange};
 use pos_core::{
@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 
 use super::super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::super::observation::{scope_digest, CommunityObservationCutV1};
+use super::super::super::pass_planner::CommunityPassMintedQuoteV1;
 use super::super::super::pass_writer::{
     CommunityMintedObservationV1, CommunityReserveInputV1, CommunityStagedReserveV1,
 };
@@ -328,13 +329,14 @@ fn evidenced(
     domain: &MemoryCommunityDomainV1,
     sources: &CommunityObservationSourcesV1,
     (ordinal, registrations): (u64, &[Hash]),
+    budget_identity: Hash,
 ) -> Fallible<Evidenced> {
     let (incarnation, rows) = (domain.store_incarnation, authority_rows());
     let evidence = sources.evidence(CommunityObservationEvidenceInputV1 {
         store_incarnation: incarnation,
         source_registrations: registrations,
         authority_rows: &rows,
-        budget_identity: CBQ1,
+        budget_identity,
     })?;
     let records = sources.finish(CommunityObservationBindingsV1 {
         store_incarnation: incarnation,
@@ -377,7 +379,7 @@ fn authority_input<'a>(
 /// ID its union key takes when given, and whether its first CES1 is one an
 /// earlier materialization already holds.
 #[derive(Clone, Copy)]
-struct Plan {
+pub(in crate::community) struct Plan {
     ordinal: u64,
     identified: Option<[u8; 16]>,
     retain_first: bool,
@@ -672,7 +674,7 @@ fn built_publication(
     sources: &CommunityObservationSourcesV1,
     plan: Plan,
 ) -> Fallible<Built> {
-    built_publication_by(case, sources, plan, sources)
+    built_publication_by(case, sources, plan, (sources, CBQ1))
 }
 
 /// T's source scope rows: its one-row scope set digest, when it has Events.
@@ -686,12 +688,23 @@ fn built_publication_by(
     case: &Case<'_>,
     sources: &CommunityObservationSourcesV1,
     plan: Plan,
-    staging: &CommunityObservationSourcesV1,
+    (staging, budget): (&CommunityObservationSourcesV1, Hash),
 ) -> Fallible<Built> {
+    built_with_records(case, sources, plan, (staging, budget)).map(|(built, _)| built)
+}
+
+/// [`built_publication_by`] and the stage-2 records its publication was
+/// built from.
+fn built_with_records(
+    case: &Case<'_>,
+    sources: &CommunityObservationSourcesV1,
+    plan: Plan,
+    (staging, budget): (&CommunityObservationSourcesV1, Hash),
+) -> Fallible<(Built, CommunityObservationRecordsV1)> {
     let domain = &case.domain.world.domain;
     let ces = ces_phase(sources, (plan.retain_first, plan.keys))?;
     let registrations = ces.held.registrations();
-    let proof = evidenced(domain, sources, (plan.ordinal, &registrations))?;
+    let proof = evidenced(domain, sources, (plan.ordinal, &registrations), budget)?;
     let mut key = bound_union_key(sources, &proof.evidence, &plan)?;
     let held = (&mut key, ces.held);
     let (authority, staged) = staged_of(domain, sources, &proof, held, (plan, staging))?;
@@ -707,7 +720,7 @@ fn built_publication_by(
         retained_sources: ces.retained,
         keys: ces.key.into_iter().chain([key]).collect(),
     };
-    Ok((publication, ces.catalogued))
+    Ok(((publication, ces.catalogued), proof.records))
 }
 
 /// The `ScopeSet` digest of the materialization's CSB1 scope members, the union key's
@@ -762,6 +775,154 @@ fn minting_input(
         },
     });
     Ok(input)
+}
+
+/// The observed sources of `rows` over a freshly burned ordinal, and the
+/// plan that publishes them.
+pub(in crate::community) fn minting_burn(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+) -> Fallible<(CommunityObservationSourcesV1, Plan)> {
+    minting_plan(case, rows, (None, false), KeyFacts::default())
+}
+
+/// [`minting_burn`], or over two Events whose first CES1 the closure holds
+/// and the observation retains when `retained`.
+pub(in crate::community) fn minting_burn_as(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+    retained: bool,
+) -> Fallible<(CommunityObservationSourcesV1, Plan)> {
+    if retained {
+        minting_burn_holding(case, rows)
+    } else {
+        minting_burn(case, rows)
+    }
+}
+
+fn minting_burn_holding(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+) -> Fallible<(CommunityObservationSourcesV1, Plan)> {
+    append_events(case, 2)?;
+    let (sources, plan) = minting_plan(case, rows, (None, true), KeyFacts::default())?;
+    hold_first_source(case, &sources)?;
+    Ok((sources, plan))
+}
+
+/// The selected closure of T holds the first CES1 of `sources`.
+fn hold_first_source(case: &mut Case<'_>, sources: &CommunityObservationSourcesV1) -> Fallible<()> {
+    let bytes = sources.event_sources().next().ok_or("a source")?;
+    let digest = CommunityEventSourceV1::from_canonical_cbor(bytes)?.digest();
+    case.domain
+        .world
+        .domain
+        .pass_states
+        .get_mut(&target())
+        .ok_or("state")?
+        .closure
+        .insert(digest);
+    Ok(())
+}
+
+/// The Reserve that mints `sources`' observation and the publication of its
+/// materialization, whose provenance names the pass quote `budget`.
+pub(in crate::community) fn minting_reserve(
+    case: &mut Case<'_>,
+    sources: &CommunityObservationSourcesV1,
+    (plan, budget): (Plan, Hash),
+) -> Fallible<(CommunityReserveInputV1, CommunityObservationPublicationV1)> {
+    let (built, records) = built_with_records(case, sources, plan, (sources, budget))?;
+    let quoted = real_token(sources, &built.0.retained_sources, &records)?;
+    let observation = catalogued_and_admitted(case, built)?;
+    let input = quoted_input(case, &observation, quoted)?;
+    Ok((input, observation))
+}
+
+/// The token the real `records` give, over the CES1s the closure holds.
+fn real_token(
+    sources: &CommunityObservationSourcesV1,
+    retained: &[CommunityRetainedSourceV1],
+    records: &CommunityObservationRecordsV1,
+) -> Fallible<CommunityMintedObservationV1> {
+    let sizes = CommunityProtectionSizesV1::new(target(), GENERATION)?;
+    Ok(sources.minted(&sizes, retained, records)?)
+}
+
+/// The minting Reserve of `observation` whose token has the counts and scope
+/// of `quoted`.
+fn quoted_input(
+    case: &Case<'_>,
+    observation: &CommunityObservationPublicationV1,
+    quoted: CommunityMintedObservationV1,
+) -> Fallible<CommunityReserveInputV1> {
+    let mut input = minting_input(case, observation)?;
+    let token = input.minted.as_mut().ok_or("a minted token")?;
+    token.graph = quoted.graph;
+    token.rows = quoted.rows;
+    token.scope = quoted.scope;
+    token.scope_reference = quoted.scope_reference;
+    token.additions = quoted.additions;
+    Ok(input)
+}
+
+/// The token and the quote of a cut that needs grouped inputs, over the real records at `ordinal`.
+pub(in crate::community) fn grouped_token(
+    ordinal: u64,
+) -> Fallible<(CommunityMintedObservationV1, CommunityPassMintedQuoteV1)> {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    let (sources, records) = grouped_records(&mut case, &rows, ordinal)?;
+    grouped_quote(&sources, &records)
+}
+
+/// The sources of more events than one node reads, and their records at
+/// `ordinal`.
+fn grouped_records(
+    case: &mut Case<'_>,
+    rows: &[CommunityProfileMemberV1<'_>],
+    ordinal: u64,
+) -> Fallible<(CommunityObservationSourcesV1, CommunityObservationRecordsV1)> {
+    append_events(case, MAX_COMMUNITY_DIRECT_INPUTS_V1 + 1)?;
+    let sources = observed_sources(case, rows)?;
+    let registrations = distinct_registrations(sources.event_sources().count());
+    let proof = evidenced(
+        &case.domain.world.domain,
+        &sources,
+        (ordinal, &registrations),
+        CBQ1,
+    )?;
+    Ok((sources, proof.records))
+}
+
+/// `count` distinct non-zero registration addresses.
+fn distinct_registrations(count: usize) -> Vec<Hash> {
+    (1..=count)
+        .map(|index| {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&u32::try_from(index).unwrap_or(u32::MAX).to_be_bytes());
+            Hash::from_bytes(bytes)
+        })
+        .collect()
+}
+
+/// The token of `records` and the quote of `sources`, holding no CES1.
+fn grouped_quote(
+    sources: &CommunityObservationSourcesV1,
+    records: &CommunityObservationRecordsV1,
+) -> Fallible<(CommunityMintedObservationV1, CommunityPassMintedQuoteV1)> {
+    let sizes = CommunityProtectionSizesV1::new(target(), GENERATION)?;
+    let quote = sources.quote_terms(&sizes, |_| false)?;
+    let token = sources.minted(&sizes, &[], records)?;
+    let quoted = CommunityPassMintedQuoteV1 {
+        graph: quote.graph,
+        rows: quote.erasure_rows,
+        scope: quote.scope,
+        terms: quote.observation.terms,
+        retained_bytes: quote.retained_bytes,
+    };
+    Ok((token, quoted))
 }
 
 /// A staged minting Reserve and the publication of its materialization.
@@ -1353,7 +1514,7 @@ fn staged_at(
 ) -> Fallible<(CommunityStagedReserveV1, CommunityObservationPublicationV1)> {
     let (sources, plan) = minting_plan(case, rows, (None, false), KeyFacts::default())?;
     let later = observed_sources_at(case, rows, (generation, OPERATION))?;
-    let (observation, _) = built_publication_by(case, &sources, plan, &later)?;
+    let (observation, _) = built_publication_by(case, &sources, plan, (&later, CBQ1))?;
     stage_built(case, observation)
 }
 
@@ -1687,7 +1848,7 @@ fn spent_attempt(
     ordinal: u64,
 ) -> Fallible<[u8; 16]> {
     let domain = &case.domain.world.domain;
-    let Evidenced { evidence, records } = evidenced(domain, sources, (ordinal, &[]))?;
+    let Evidenced { evidence, records } = evidenced(domain, sources, (ordinal, &[]), CBQ1)?;
     let kinds = [
         CommunityArtifactKindV1::PreparedInvocation,
         CommunityArtifactKindV1::ClassificationProof,
@@ -3309,7 +3470,7 @@ fn staging_outcome(
     let Evidenced {
         evidence,
         mut records,
-    } = evidenced(&case.domain.world.domain, &sources, (ordinal, &[]))?;
+    } = evidenced(&case.domain.world.domain, &sources, (ordinal, &[]), CBQ1)?;
     tamper(&mut records);
     let mut key = union_key(
         &sources,

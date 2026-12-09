@@ -642,7 +642,7 @@ fn refs() -> Vec<CommunityTypedInputRefV1<'static>> {
     vec![artifact(21)]
 }
 
-fn metadata(slot: u16) -> CommunityTypedInputRefV1<'static> {
+pub(in crate::community) fn metadata(slot: u16) -> CommunityTypedInputRefV1<'static> {
     CommunityTypedInputRefV1::Metadata {
         schema: CommunityMetadataSchemaV1::Cmb1,
         locator: CommunityMetadataLocatorV1 {
@@ -727,6 +727,7 @@ fn the_quote_names_the_due_rows_limits_and_guarded_counts() -> TestResult {
     let refs = refs();
     let steps = steps(&payload, &refs, false);
     let reused = CommunityPassObservationUseV1::Reused(REUSED);
+    assert!(reused.reused() == Some(REUSED));
     let quoted = due.quote(&port, &steps, reused)?;
     let quote = quoted.quote();
     // No actor bounds T's budget in the fake.
@@ -921,9 +922,13 @@ fn the_pass_scope_records_bound_refs_rows_and_member_scopes() -> TestResult {
         broad.scopes.insert(
             *artifact(21).digest().as_bytes(),
             (0..rows)
-                .map(|index| CommunityScopeMemberV1 {
-                    not_after_micros: u64::from(index),
-                    ..row(30)
+                .map(|index| {
+                    let mut reference = [1_u8; 32];
+                    reference[..2].copy_from_slice(&index.to_be_bytes());
+                    CommunityScopeMemberV1 {
+                        scope_reference: pos_core::Hash::from_bytes(reference),
+                        ..row(30)
+                    }
                 })
                 .collect(),
         );
@@ -934,6 +939,24 @@ fn the_pass_scope_records_bound_refs_rows_and_member_scopes() -> TestResult {
             expected
         );
     }
+    // Two rows that differ only in their deadline: 3.
+    let mut doubled = Port::default();
+    doubled.scopes.insert(
+        *artifact(21).digest().as_bytes(),
+        vec![
+            row(30),
+            CommunityScopeMemberV1 {
+                not_after_micros: 10,
+                ..row(30)
+            },
+        ],
+    );
+    let refs = refs();
+    assert_eq!(
+        due.quote(&doubled, &steps(&payload, &refs, false), reused)
+            .err(),
+        Some(Error::InvalidBinding)
+    );
     Ok(())
 }
 
@@ -952,6 +975,7 @@ fn a_minted_observation_shares_its_rows_terms_and_keys() -> TestResult {
     let none: [CommunityTypedInputRefV1<'_>; 0] = [];
     let steps = steps(&payload, &none, true);
     let minted = CommunityPassObservationUseV1::Minted(&sources);
+    assert!(minted.reused().is_none());
     let quoted = due.quote(&port, &steps, minted)?;
     let quote = quoted.quote();
     let sizes = CommunityProtectionSizesV1::new(timeline(), G)?;
@@ -1117,7 +1141,9 @@ fn with_minted_profile<T>(
 
 /// The stage-1 sources of a root Timeline with `events` Events, prepared
 /// over a real Memory domain.
-fn minted_sources(events: usize) -> Fallible<CommunityObservationSourcesV1> {
+pub(in crate::community) fn minted_sources(
+    events: usize,
+) -> Fallible<CommunityObservationSourcesV1> {
     static SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition_root();
     let catalogue = source_catalogue()?;
     let (domain, root, stored) = history(events)?;

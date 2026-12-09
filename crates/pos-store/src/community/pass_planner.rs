@@ -36,12 +36,13 @@ use pos_core::community_lifecycle::{
     CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error, CommunityNativeNodeReferenceV1,
     CommunityPassDemandV1, CommunityPassDomainV1, CommunityPassGraphTermsV1,
     CommunityPassObservationV1, CommunityPassQuoteInputV1, CommunityPassQuoteMemberV1,
-    CommunityPassQuoteV1, CommunityPreparedInvocationInputV1, CommunityProtectionSizesV1,
-    CommunityQuarantineReasonV1, CommunityScopeMemberV1, CommunitySharedCountsV1,
-    CommunityTypedInputRefV1, COMMUNITY_CONTROL_OPERATIONS_V1,
-    COMMUNITY_DECISION_DEADLINE_MICROS_V1, COMMUNITY_ERASURE_ROW_LIMIT_V1,
-    COMMUNITY_ERASURE_TARGET_LINE_V1, COMMUNITY_RETAINED_PASS_OUTCOMES_V1,
-    MAX_COMMUNITY_COVERAGE_ROWS_V1, MAX_COMMUNITY_SCOPE_MEMBERS_V1,
+    CommunityPassQuoteV1, CommunityPassTermsV1, CommunityPreparedInvocationInputV1,
+    CommunityProtectionSizesV1, CommunityQuarantineReasonV1, CommunityScopeMemberV1,
+    CommunityScopeMembersV1, CommunitySharedCountsV1, CommunityTypedInputRefV1,
+    COMMUNITY_CONTROL_OPERATIONS_V1, COMMUNITY_DECISION_DEADLINE_MICROS_V1,
+    COMMUNITY_ERASURE_ROW_LIMIT_V1, COMMUNITY_ERASURE_TARGET_LINE_V1,
+    COMMUNITY_RETAINED_PASS_OUTCOMES_V1, MAX_COMMUNITY_COVERAGE_ROWS_V1,
+    MAX_COMMUNITY_SCOPE_MEMBERS_V1,
 };
 use pos_core::{EntityId, Hash, TimelineId};
 
@@ -53,6 +54,7 @@ use super::erasure_budget::{
 use super::memory_domain::MemoryCommunityDomainV1;
 use super::observation::{CommunityObservationQuoteV1, CommunityObservationSourcesV1};
 use super::pass_install::roster_quarantine_keys;
+use super::private_hash::scope_set_digest;
 
 /// The domain's quarantine index read (R10.6(2)).
 ///
@@ -441,7 +443,10 @@ impl CommunityPassDueV1<'_> {
     /// errors of [`CommunityPassQuoteV1::new`], the stage-2 errors of a
     /// minted observation and the port's scope-read and budget-read errors;
     /// then `CapacityExhausted` when a State demand does not fit and
-    /// `RecordingUnavailable` when only a full demand does not.
+    /// `RecordingUnavailable` when only a full demand does not. A pass scope
+    /// with two rows that differ only in their deadline gives
+    /// `InvalidBinding`: the `ScopeSet` encoding admits one row for each
+    /// source, owner and lease.
     pub fn quote<P: CommunityPassReadPortV1>(
         &self,
         port: &P,
@@ -466,15 +471,23 @@ impl CommunityPassDueV1<'_> {
                                     .and_then(|()| demand.require_graph())
                                     .and_then(|()| erasure_budget(port, timeline, &demand))
                                     .and_then(|trace_headroom_rows| {
-                                        scope_bounds(port, timeline, steps, &share.scope)
-                                            .and_then(|()| demand.require_objects())
-                                            .map(|()| (demand, trace_headroom_rows))
+                                        scope_bounds(port, timeline, steps, &share.scope).and_then(
+                                            |scope_set_digest| {
+                                                demand.require_objects().map(|()| {
+                                                    (demand, trace_headroom_rows, scope_set_digest)
+                                                })
+                                            },
+                                        )
                                     })
                             })
-                            .map(|(demand, trace_headroom_rows)| CommunityPassQuotedV1 {
-                                quote,
-                                demand,
-                                trace_headroom_rows,
+                            .map(|(demand, trace_headroom_rows, scope_set_digest)| {
+                                CommunityPassQuotedV1 {
+                                    quote,
+                                    demand,
+                                    trace_headroom_rows,
+                                    scope_set_digest,
+                                    minted: share.minted_quote(),
+                                }
                             })
                     })
             })
@@ -519,9 +532,41 @@ pub struct CommunityPassQuotedV1 {
     quote: CommunityPassQuoteV1,
     demand: CommunityPassDemandV1,
     trace_headroom_rows: u64,
+    scope_set_digest: Hash,
+    minted: Option<CommunityPassMintedQuoteV1>,
+}
+
+/// What the quote derives for the materialization a pass mints.
+pub struct CommunityPassMintedQuoteV1 {
+    /// The closure terms its records add, measured at the unallocated
+    /// producer ordinal.
+    pub graph: CommunityPassGraphTermsV1,
+    /// The ARD1 rows it binds to T.
+    pub rows: u64,
+    /// Its scope rows.
+    pub scope: Vec<CommunityScopeMemberV1>,
+    /// The Observation row's counts, at the widest producer ordinal.
+    pub terms: CommunityPassTermsV1,
+    /// The bytes of the CES1s the closure already holds, which the row counts
+    /// and the additions do not.
+    pub retained_bytes: u64,
 }
 
 impl CommunityPassQuotedV1 {
+    /// The quote's facts for the minted materialization, `None` when the
+    /// pass reuses one.
+    #[must_use]
+    pub const fn minted(&self) -> Option<&CommunityPassMintedQuoteV1> {
+        self.minted.as_ref()
+    }
+
+    /// `H("ScopeSet", rows)` of the pass scope set, the union of the due
+    /// members' CIR1 scope rows: the failure cohort key's scope set.
+    #[must_use]
+    pub const fn scope_set_digest(&self) -> Hash {
+        self.scope_set_digest
+    }
+
     /// The pass CBQ1 quote.
     #[must_use]
     pub const fn quote(&self) -> &CommunityPassQuoteV1 {
@@ -648,6 +693,17 @@ pub enum CommunityPassObservationUseV1<'a> {
     Reused(CommunityNativeNodeReferenceV1),
 }
 
+impl CommunityPassObservationUseV1<'_> {
+    /// The Observation CPN1 this call reuses, or `None` when it mints one.
+    #[must_use]
+    pub const fn reused(self) -> Option<CommunityNativeNodeReferenceV1> {
+        match self {
+            Self::Minted(_) => None,
+            Self::Reused(reference) => Some(reference),
+        }
+    }
+}
+
 /// The observation's share of the quote: its CBQ1 row when minted, its
 /// closure additions, its store keys and, when minted, its scope rows.
 fn share<P: CommunityPassReadPortV1>(
@@ -668,6 +724,7 @@ fn share<P: CommunityPassReadPortV1>(
             keys: 0,
             rows: 0,
             scope: Vec::new(),
+            retained_bytes: 0,
         }),
     }
 }
@@ -680,9 +737,21 @@ struct Share {
     /// one's are bound already, even after an Abort (R13.1(4)).
     rows: u64,
     scope: Vec<CommunityScopeMemberV1>,
+    retained_bytes: u64,
 }
 
 impl Share {
+    fn minted_quote(&self) -> Option<CommunityPassMintedQuoteV1> {
+        self.observation
+            .map(|observation| CommunityPassMintedQuoteV1 {
+                graph: self.graph,
+                rows: self.rows,
+                scope: self.scope.clone(),
+                terms: observation.terms,
+                retained_bytes: self.retained_bytes,
+            })
+    }
+
     fn minted(quote: CommunityObservationQuoteV1) -> Self {
         Self {
             observation: Some(quote.observation),
@@ -690,6 +759,7 @@ impl Share {
             keys: quote.keys,
             rows: quote.erasure_rows,
             scope: quote.scope,
+            retained_bytes: quote.retained_bytes,
         }
     }
 
@@ -731,7 +801,7 @@ fn scope_bounds<P: CommunityPassReadPortV1>(
     timeline: TimelineId,
     steps: &[CommunityPassStepInputsV1<'_>],
     minted: &[CommunityScopeMemberV1],
-) -> Result<(), Error> {
+) -> Result<Hash, Error> {
     let mut refs = BTreeSet::new();
     let mut minting = false;
     for step in steps {
@@ -757,9 +827,26 @@ fn scope_bounds<P: CommunityPassReadPortV1>(
             } else if pass.len() > MAX_COMMUNITY_SCOPE_MEMBERS_V1 {
                 Err(Error::CapacityExhausted)
             } else {
-                Ok(())
+                pass_scope_digest(&pass)
             }
         })
+}
+
+/// The `ScopeSet` digest of the pass scope rows.
+fn pass_scope_digest(pass: &BTreeSet<RowKey>) -> Result<Hash, Error> {
+    let members: Vec<CommunityScopeMemberV1> = pass
+        .iter()
+        .map(|row| CommunityScopeMemberV1 {
+            scope_reference: Hash::from_bytes(row.0),
+            source_timeline: TimelineId::from_ulid(ulid::Ulid::from_bytes(row.1)),
+            owner_reference: Hash::from_bytes(row.2),
+            retention_lease_reference: Hash::from_bytes(row.3),
+            not_after_micros: row.4,
+        })
+        .collect();
+    CommunityScopeMembersV1::from_members(&members)
+        .to_canonical_cbor()
+        .map(|rows| scope_set_digest(&rows))
 }
 
 /// `S_m`: the union of the scope rows of a member's CIR1 refs (R11.4(3)),
@@ -810,4 +897,4 @@ fn input_rows<P: CommunityPassReadPortV1>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
