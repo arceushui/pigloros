@@ -656,7 +656,7 @@ fn seal_pass(
         .records
         .as_ref()
         .map(CommunityAnnotationRecordsV1::manifest_digest);
-    let (bundle, result) = sealed_pair(
+    sealed_pair(
         &reservation,
         candidate,
         (
@@ -667,8 +667,8 @@ fn seal_pass(
             shared_counts,
         ),
         (manifest_digest, replay_recording_digest),
-    )?;
-    Ok(CommunitySealedPassV1 {
+    )
+    .map(|(bundle, result)| CommunitySealedPassV1 {
         result_digest: result.digest(),
         dependency_bundle_digest: bundle.digest(),
         sealed_result: result.to_canonical_cbor(),
