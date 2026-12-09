@@ -11,7 +11,7 @@
 //! selector's side of the staged execution into the existing
 //! `EXPORT_DIRECTORY`, one new
 //! private file each: the SPX1 request, the EVR1 evaluation and the EAI1
-//! input, which the `execute` mode reads. With `--concurrent=ATTEMPTS` the one installation
+//! input, which the `execute` mode reads. With `--concurrent=ATTEMPTS` (2 to 8) the one installation
 //! serves that many distinct attempts, and each attempt's three files are written to its own
 //! directory `attempt-1` to `attempt-ATTEMPTS` of the export directory instead; the exchange
 //! deadline is then twice the single attempt's, because every attempt mounts its image at once.
@@ -30,7 +30,9 @@ use pos_reference::provider_admission::test_support::{
 };
 
 use super::execute::{ATTEMPT_DIRECTORY, EVALUATION_FILE, INPUT_FILE, SPX1_FILE};
-use super::{hold, report_line, ConformanceError, HOST_ARCHITECTURE};
+use super::{
+    concurrent_attempts, hold, is_canonical, report_line, ConformanceError, HOST_ARCHITECTURE,
+};
 
 /// ELM1 limit 3, `CpuQuotaPerMillion`: one whole CPU. The default fixture's 2000 (0.2 %) throttles
 /// the unit's own namespace and mount setup so far under TCG that systemd's start timeout expires.
@@ -53,9 +55,6 @@ const GUEST_BOUNDS: [u64; 5] = [
     1024 * 1024,
     16 * 1024 * 1024,
 ];
-
-/// The most attempts of one concurrent run.
-const MAX_ATTEMPTS: u8 = 8;
 
 /// The limits of the attempt that the guest runs for the five `ceilings` (memory, tasks, attempt
 /// watchdog in ms, output, work area), with the given CPU quota and 16 MiB files, and the case's exchange
@@ -94,12 +93,6 @@ fn read_all<const N: usize>(paths: [&OsString; N]) -> io::Result<[Vec<u8>; N]> {
         *file = fs::read(path)?;
     }
     Ok(files)
-}
-
-/// Whether `text` has only ASCII digits (no sign, no space) and no leading zero, which also
-/// refuses zero itself. The empty text passes here and fails to parse.
-fn is_canonical(text: &str) -> bool {
-    text.bytes().all(|byte| byte.is_ascii_digit()) && !text.starts_with('0')
 }
 
 /// One ceiling argument: a canonical positive integer of at most `bound`.
@@ -146,21 +139,12 @@ fn split_concurrent(arguments: &[OsString]) -> Result<(u8, &[OsString]), Conform
             .map(|count| (count, rest))
     });
     match option {
-        Some((count, rest)) => Ok((attempts(count)?, rest)),
+        Some((count, rest)) => Ok((
+            concurrent_attempts(count).ok_or(ConformanceError::StageUsage)?,
+            rest,
+        )),
         None => Ok((1, arguments)),
     }
-}
-
-/// A canonical count of 1 to [`MAX_ATTEMPTS`].
-fn attempts(count: &str) -> Result<u8, ConformanceError> {
-    if !is_canonical(count) {
-        return Err(ConformanceError::StageUsage);
-    }
-    count
-        .parse()
-        .ok()
-        .filter(|attempts| (1..=MAX_ATTEMPTS).contains(attempts))
-        .ok_or(ConformanceError::StageUsage)
 }
 
 /// The defect option of a staged installation that provider admission refuses.

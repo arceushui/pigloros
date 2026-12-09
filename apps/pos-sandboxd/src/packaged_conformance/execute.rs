@@ -70,7 +70,7 @@ use pos_reference::selector::installation::authority::{
 };
 use pos_reference::selector::installation::InstalledSelectorState;
 
-use super::{report_line, ConformanceError};
+use super::{concurrent_attempts, report_line, ConformanceError};
 use crate::hex::lower_hex;
 use crate::{MainProcess, TransientServiceUnitName};
 
@@ -231,7 +231,8 @@ impl ExecuteAction {
         let attempts = flag
             .to_str()
             .and_then(|text| text.strip_prefix("--concurrent="))
-            .and_then(|count| count.parse().ok());
+            .and_then(concurrent_attempts)
+            .and_then(|count| NonZeroUsize::new(usize::from(count)));
         attempts.map(Self::Concurrent).or_else(|| Self::named(flag))
     }
 

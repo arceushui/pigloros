@@ -568,8 +568,8 @@ record_leftovers() { # FILE DEVICES_BEFORE
 # Keep at most EVIDENCE_LIMIT bytes of FILE. The judge reads execute-report whole, so it must fit;
 # it only checks that execute-stderr is a plain file, and that one exceeds the limit by the
 # stager's status line, which is appended after the cut.
-cap_evidence() { # FILE
-  head -c "${EVIDENCE_LIMIT}" "$1" >"$1.cap"
+cap_evidence() { # FILE [LIMIT]
+  head -c "${2:-${EVIDENCE_LIMIT}}" "$1" >"$1.cap"
   mv -- "$1.cap" "$1"
 }
 
@@ -628,10 +628,12 @@ restart_broker() { # DIR BINARY
 
 # Split the rows of a concurrent run into the evidence of each attempt. A row of attempt N is led by
 # N: its `interval` row goes to attempt-N/interval and every other row to attempt-N/execute-report.
-# A driver that failed leaves its attempts without evidence, which the judge fails.
+# The judge's limit applies to each file, so the combined report is only bounded to ATTEMPTS limits
+# before awk reads it, and each split file is then capped on its own. A row that no attempt owns, or
+# a driver that failed, leaves the attempts without evidence, which the judge fails.
 split_attempts() { # DIR ATTEMPTS DRIVER_STATUS
-  local number
-  cap_evidence "$1/execute-report"
+  local number file
+  cap_evidence "$1/execute-report" $((EVIDENCE_LIMIT * $2))
   for number in $(seq "$2"); do
     mkdir -p "$1/attempt-${number}"
   done
@@ -641,8 +643,14 @@ split_attempts() { # DIR ATTEMPTS DRIVER_STATUS
         row = $0
         sub(/^[0-9]+\t/, "", row)
         print row >>(dir "/attempt-" $1 "/" ($2 == "interval" ? "interval" : "execute-report"))
+        next
       }
-    ' "$1/execute-report"
+      { stray = 1 }
+      END { exit stray }
+    ' "$1/execute-report" || rm -f -- "$1"/attempt-*/execute-report "$1"/attempt-*/interval
+    for file in "$1"/attempt-*/execute-report "$1"/attempt-*/interval; do
+      [[ ! -e ${file} ]] || cap_evidence "${file}"
+    done
   fi
   rm -- "$1/execute-report"
 }

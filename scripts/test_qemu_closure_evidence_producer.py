@@ -859,7 +859,7 @@ class ProducerShellTests(unittest.TestCase):
     def test_a_concurrent_case_stages_every_attempt_and_splits_the_rows_of_each(self):
         rows = "".join(
             f"{n}\\texecute\\texecuted\\n{n}\\toutcome\\tCompleted\\n{n}\\tinterval\\t{n}\\t{n + 9}\\n"
-            for n in (1, 2, 3)) + "9\\texecute\\texecuted\\nx\\tinterval\\t1\\t2\\n"
+            for n in (1, 2, 3))
         out = self.base / "out"
         self.shell.out(self.provider_case_script(
             out, case_id="concurrent-attempts", attempts=3, rows=rows, driver_exit=0), COLLECTOR)
@@ -883,6 +883,29 @@ class ProducerShellTests(unittest.TestCase):
             "67108864 64 30000 1048576 16777216 --concurrent=3 work-area-exhaustion 33554432"), stage)
         execute = next(line for line in calls if line.startswith("pos-sandboxd-conformance execute"))
         self.assertRegex(execute, r"^pos-sandboxd-conformance execute \S+ 4242 --concurrent=3$")
+
+    def test_a_row_that_no_attempt_owns_leaves_every_attempt_without_evidence(self):
+        for stray in ("9\\texecute\\texecuted\\n", "x\\tinterval\\t1\\t2\\n"):
+            with self.subTest(stray=stray):
+                out = self.base / "out"
+                self.shell.out(self.provider_case_script(
+                    out, case_id="concurrent-attempts", attempts=2, driver_exit=0,
+                    rows="1\\texecute\\texecuted\\n2\\texecute\\texecuted\\n" + stray), COLLECTOR)
+                case = out / "provider-cases" / "concurrent-attempts"
+                for n in (1, 2):
+                    names = {path.name for path in (case / f"attempt-{n}").iterdir()}
+                    self.assertFalse(names & {"execute-report", "interval"}, names)
+                shutil.rmtree(out)
+
+    def test_each_attempt_of_a_concurrent_case_is_capped_on_its_own(self):
+        rows = "".join(f"{n}\\toutcome\\t{'x' * 40000}\\n" for n in (1, 2))
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(
+            out, case_id="concurrent-attempts", attempts=2, rows=rows, driver_exit=0), COLLECTOR)
+        case = out / "provider-cases" / "concurrent-attempts"
+        for n in (1, 2):
+            self.assertEqual(
+                len((case / f"attempt-{n}" / "execute-report").read_bytes()), 40000 + 9)
 
     def test_a_concurrent_driver_that_fails_leaves_every_attempt_without_evidence(self):
         out = self.base / "out"

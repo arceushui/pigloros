@@ -680,13 +680,14 @@ fn a_case_selects_its_attempt_count_after_the_cpu_quota() -> TestResult {
     let several = case(&["--cpu-quota=500000", "--concurrent=8", "honest"])?;
     assert_eq!((several.attempts, several.cpu_quota), (8, 500_000));
     assert_eq!(several.adapter_arguments, ["honest"]);
-    assert_eq!(case(&["--concurrent=1", "honest"])?.attempts, 1);
     assert_eq!(
         case(&["--concurrent=2", "--host-feature-failed", "honest"])?.defect,
         DefectOption::HostFeatureFailed
     );
     for invalid in [
         "--concurrent=0",
+        "--concurrent=1",
+        "--concurrent=+8",
         "--concurrent=9",
         "--concurrent=",
         "--concurrent=02",

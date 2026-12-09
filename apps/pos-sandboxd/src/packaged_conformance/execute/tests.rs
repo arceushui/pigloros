@@ -196,6 +196,10 @@ fn a_concurrent_case_reads_its_first_attempt_and_keeps_the_export_directory() ->
     ));
     for invalid in [
         "--concurrent=0",
+        "--concurrent=1",
+        "--concurrent=+8",
+        "--concurrent=08",
+        "--concurrent=9",
         "--concurrent=x",
         "--concurrent=",
         "--concurrent=-1",
