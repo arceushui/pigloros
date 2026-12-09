@@ -1,13 +1,263 @@
 //! The `grant-consent` command.
 
-use crate::command::Request;
-use crate::env::Env;
-use crate::error::CliError;
+use pos_core::{
+    ConsentGrantPolicyV1, EntityId, KeyIdentityV1, KeyRoleV1, OwnerIdV1, TimelineId,
+    RESERVED_OWNER_PROCESS_OWNER_ID,
+};
+use pos_crypto::consent_grant::{
+    consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
+};
+use pos_crypto::key_roles::SigningKeyMaterial;
+use pos_crypto::subject_key::subject_owner_id;
+use pos_owner_adapter::stores::QualifiedOwnerStores;
+use pos_owner_adapter::unlock::OwnerUnlockAdapter;
+use pos_store::sqlite::owner_store_adapters::{staging_epoch_ceiling, subject_root_timeline};
+use pos_store::subject_data_consumer::owner_consent_write::{
+    append_owner_consent_grant, ConsentGrantTermsV1, OwnerConsentGrantAppendV1,
+};
+use pos_store::subject_data_consumer::{SubjectDataConsumerErrorV1, SubjectKeyringV1};
+use serde::Deserialize;
+use ulid::Ulid;
+use zeroize::Zeroizing;
 
-/// Run the command.
+use crate::command::Request;
+use crate::env::{read_input, Env};
+use crate::error::CliError;
+use crate::host::bridge;
+use crate::session::Session;
+
+/// The most bytes of policy document the command reads.
+const MAX_DOCUMENT_BYTES: usize = 65_536;
+
+/// The most grants one document may hold.
+const MAX_GRANTS: usize = 16;
+
+/// The epoch of the owner's own signing identity.
+const OWNER_SIGNING_EPOCH: u64 = 1;
+
+/// The document: one `[consent]` table.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    consent: ConsentTable,
+}
+
+/// The `[consent]` table: who consents, to whom, and the grants in order.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsentTable {
+    subject: String,
+    grantee: String,
+    grants: Vec<GrantEntry>,
+}
+
+/// One `[[consent.grants]]` entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantEntry {
+    purpose: String,
+    modalities: u8,
+    min_geo_resolution: u8,
+    fork_permitted: bool,
+    export_permitted: bool,
+    retention_days: u16,
+    expiry_secs: u32,
+}
+
+/// One validated grant: its clear terms and its secret purpose.
+struct Grant {
+    terms: ConsentGrantTermsV1,
+    purpose: Zeroizing<String>,
+}
+
+/// What every grant of one run shares.
+struct Context {
+    timeline: TimelineId,
+    epoch: u64,
+    signing: SigningKeyMaterial,
+}
+
+/// Append every grant of the policy document on standard input, in order.
 ///
 /// # Errors
-/// Returns `NotImplemented` until the command is built.
-pub const fn run<E: Env>(_env: &mut E, _request: &Request) -> Result<(), CliError> {
-    Err(CliError::NotImplemented)
+/// Returns `StdinIsTerminal`, `InputTooLarge` or `InputUnreadable` for the
+/// input, `InvalidDocument` for a document that is not valid, the session's
+/// refusals, `SubjectUnavailable` for a subject without one root Timeline,
+/// `RegistryRefused` for a subject without a key, `CeremonyFailed` and
+/// `WriteRefused` for a grant that is not written. Grants before a failed one
+/// stay written, and running the same document again skips them.
+pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
+    let input = read_input(env, MAX_DOCUMENT_BYTES)?;
+    let grants = parse(&input, request.subject)?;
+    Session::with(env, request, |env, session| {
+        let context = resolve(session, request.subject)?;
+        grants.iter().zip(0_u32..).try_for_each(|(grant, ordinal)| {
+            grant_one(env, session, (request, &context), &input, (grant, ordinal))
+        })
+    })
 }
+
+fn parse(bytes: &[u8], subject: EntityId) -> Result<Vec<Grant>, CliError> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| toml::from_str::<Document>(text).ok())
+        .map(|document| document.consent)
+        .filter(|table| (1..=MAX_GRANTS).contains(&table.grants.len()))
+        .and_then(|table| {
+            entity(&table.subject)
+                .filter(|named| *named == subject)
+                .and_then(|_| entity(&table.grantee))
+                .map(|grantee| (grantee, table.grants))
+        })
+        .ok_or(CliError::InvalidDocument)
+        .and_then(|(grantee, entries)| {
+            entries
+                .into_iter()
+                .map(|entry| grant(subject, grantee, entry))
+                .collect()
+        })
+}
+
+fn entity(text: &str) -> Option<EntityId> {
+    Ulid::from_string(text).ok().map(EntityId::from_ulid)
+}
+
+/// Validate one entry as the owner write API will, so that no grant of a
+/// document that cannot be written completely is written.
+fn grant(subject: EntityId, grantee: EntityId, entry: GrantEntry) -> Result<Grant, CliError> {
+    let terms = ConsentGrantTermsV1 {
+        grantee_id: grantee,
+        modalities: entry.modalities,
+        min_geo_resolution: entry.min_geo_resolution,
+        fork_permitted: entry.fork_permitted,
+        export_permitted: entry.export_permitted,
+        retention_days: entry.retention_days,
+        expiry_secs: entry.expiry_secs,
+    };
+    let purpose = Zeroizing::new(entry.purpose);
+    consent_purpose_plaintext(&purpose)
+        .ok()
+        .map(|plaintext| consent_purpose_digest(subject, grantee, &plaintext))
+        .and_then(|purpose_digest| {
+            consent_policy_public_header(&ConsentGrantPolicyV1 {
+                subject_id: subject,
+                grantee_id: grantee,
+                purpose_digest,
+                modalities: terms.modalities,
+                min_geo_resolution: terms.min_geo_resolution,
+                fork_permitted: terms.fork_permitted,
+                export_permitted: terms.export_permitted,
+                retention_days: terms.retention_days,
+                expiry_secs: terms.expiry_secs,
+                grant_seq: 1,
+            })
+            .ok()
+        })
+        .map(|_| Grant { terms, purpose })
+        .ok_or(CliError::InvalidDocument)
+}
+
+/// The subject's root Timeline, its newest key epoch and the owner's signing key.
+fn resolve(session: &mut Session, subject: EntityId) -> Result<Context, CliError> {
+    let root = session.root();
+    let (timeline, epoch) = subject_owner_id(subject)
+        .ok()
+        .and_then(|owner| {
+            root.seams()
+                .store
+                .guarded(|binding| {
+                    subject_root_timeline(binding, subject).and_then(|timeline| {
+                        staging_epoch_ceiling(binding, &owner, timeline)
+                            .map(|epoch| (timeline, epoch))
+                    })
+                })
+                .ok()
+                .and_then(Result::ok)
+        })
+        .ok_or(CliError::SubjectUnavailable)?;
+    if epoch == 0 {
+        return Err(CliError::RegistryRefused);
+    }
+    root.load_or_create_signing_identity(OWNER_SIGNING_EPOCH)
+        .map_err(CliError::from)
+        .map(|signing| Context {
+            timeline,
+            epoch,
+            signing,
+        })
+}
+
+/// Unlock through one ceremony and append one grant.
+fn grant_one<E: Env>(
+    env: &mut E,
+    session: &mut Session,
+    (request, context): (&Request, &Context),
+    document: &[u8],
+    (grant, ordinal): (&Grant, u32),
+) -> Result<(), CliError> {
+    let mut keys = unlock(env, session, request, context)?;
+    let seams = session.root().seams();
+    let mut nonces = seams.nonces;
+    append_owner_consent_grant(
+        seams.store,
+        &mut keys,
+        &mut nonces,
+        seams.mac_key,
+        &OwnerConsentGrantAppendV1 {
+            timeline_id: context.timeline,
+            epoch: context.epoch,
+            terms: grant.terms,
+            purpose: grant.purpose.as_str(),
+            grant_ordinal: ordinal,
+            document,
+            permit: seams.permit,
+            signing: &context.signing,
+        },
+    )
+    .map(|_| ())
+    .map_err(refused)
+}
+
+/// A keyring that holds the subject's newest root, opened through one ceremony.
+fn unlock<E: Env>(
+    env: &mut E,
+    session: &mut Session,
+    request: &Request,
+    context: &Context,
+) -> Result<SubjectKeyringV1, CliError> {
+    let anchor = KeyIdentityV1::new(
+        OwnerIdV1::from_static(RESERVED_OWNER_PROCESS_OWNER_ID),
+        KeyRoleV1::TimelineIntegritySigning,
+        OWNER_SIGNING_EPOCH,
+    );
+    let mut keys = SubjectKeyringV1::new(
+        request.subject,
+        anchor,
+        context.signing.public_verification_key(),
+    )
+    .map_err(refused)?;
+    let mut ceremony = bridge(env)?;
+    let seams = session.root().seams();
+    let mut adapter = OwnerUnlockAdapter::open(
+        seams.lock,
+        request.subject_id(),
+        context.epoch,
+        &mut QualifiedOwnerStores::new(seams.store),
+    )
+    .map_err(|_| CliError::RegistryRefused)?;
+    let prepared = adapter.request();
+    let entry = prepared
+        .binding()
+        .and_then(|binding| ceremony.unlock(&binding, prepared.prf_input(), &mut adapter))
+        .map_err(|_| CliError::CeremonyFailed)?;
+    entry.install_into(&mut keys).map_err(refused).map(|_| keys)
+}
+
+/// Every refusal of the keyring and of the owner write API is one refused write.
+const fn refused(_: SubjectDataConsumerErrorV1) -> CliError {
+    CliError::WriteRefused
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

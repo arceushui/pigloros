@@ -24,6 +24,8 @@ test-support = [
   "dep:pos-crypto",
   "dep:pos-owner-bridge-codec",
   "dep:blake3",
+  "dep:serde",
+  "dep:toml",
   "dep:ulid",
   "dep:zeroize",
   "dep:rustix",
@@ -38,6 +40,8 @@ pos-owner-bridge = { path = "../../crates/pos-owner-bridge" }
 pos-owner-bridge-codec = { path = "../../crates/pos-owner-bridge-codec", optional = true }
 pos-owner-ctap = { path = "../../crates/pos-owner-ctap", optional = true }
 pos-store = { path = "../../crates/pos-store", optional = true }
+serde = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
 ulid = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
@@ -62,8 +66,10 @@ pos-owner-ctap = { path = "../../crates/pos-owner-ctap", features = [
   "test-support",
 ] }
 pos-store = { path = "../../crates/pos-store", features = ["test-support"] }
+serde = { workspace = true }
 sha2 = { workspace = true }
 tempfile = "3"
+toml = { workspace = true }
 ulid = { workspace = true }
 zeroize = { workspace = true }
 

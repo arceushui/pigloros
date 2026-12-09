@@ -33,14 +33,3 @@ fn read_field_is_registered() -> TestResult {
     );
     Ok(())
 }
-
-#[test]
-fn grant_consent_is_registered() -> TestResult {
-    let fixture = Installed::new()?;
-    let request = fixture.request(Command::GrantConsent, None);
-    assert_eq!(
-        run(&mut fixture.env(), &request),
-        Err(CliError::NotImplemented)
-    );
-    Ok(())
-}
