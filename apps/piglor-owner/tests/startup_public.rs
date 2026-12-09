@@ -1,4 +1,5 @@
 //! The minimal executable applies the owner platform gate before any ceremony.
+#![cfg(not(all(target_os = "linux", feature = "test-support")))]
 
 #[cfg(not(windows))]
 use pos_owner_bridge::{BridgeError, UnavailableCode};

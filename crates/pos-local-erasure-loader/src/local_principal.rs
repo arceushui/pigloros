@@ -1,8 +1,8 @@
 //! The store-recorded identity of the Local Principal (#1361) that every
 //! Local erasure root binds.
 //!
-//! It holds the well-known grant and authority Timeline derivations, and the
-//! authority registry digest of the root grant a store records.
+//! It holds the well-known grant, authority and consent Timeline derivations,
+//! and the authority registry digest of the root grant a store records.
 //!
 //! The Gateway provisions the Principal; every root that composes the Local
 //! erasure authority reads it through this module, so the derivation
@@ -55,6 +55,13 @@ pub fn local_principal_grant_id() -> Hash {
 #[must_use]
 pub fn local_principal_authority_timeline() -> TimelineId {
     derived_timeline("pigloros gateway local principal authority timeline v1")
+}
+
+/// The one consent Timeline of a store's Local Principal: a root Timeline
+/// under this well-known identity, which no client can create.
+#[must_use]
+pub fn local_principal_consent_timeline() -> TimelineId {
+    derived_timeline("pigloros gateway local principal consent timeline v1")
 }
 
 /// The authority registry digest of the Local Principal root grant `store`
@@ -173,6 +180,17 @@ mod tests {
         assert_eq!(
             local_principal_authority_timeline(),
             TimelineId::from_ulid(Ulid::from_bytes(prefix))
+        );
+        let consents =
+            blake3::derive_key("pigloros gateway local principal consent timeline v1", &[]);
+        prefix.copy_from_slice(&consents[..16]);
+        assert_eq!(
+            local_principal_consent_timeline(),
+            TimelineId::from_ulid(Ulid::from_bytes(prefix))
+        );
+        assert_ne!(
+            local_principal_consent_timeline(),
+            local_principal_authority_timeline()
         );
         assert_ne!(derived_hash("a"), derived_hash("b"));
         assert_ne!(derived_timeline("a"), derived_timeline("b"));

@@ -2459,9 +2459,9 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "combine"
-version = "4.6.9"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
+checksum = "4975c25ba6a0c525b83d1595ce81a38c8fdfe494c9d54a16d4b5509c57f8dc22"
 dependencies = [
  "bytes",
  "memchr",
@@ -5659,8 +5659,23 @@ dependencies = [
 name = "piglor-owner"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "pos-core",
+ "pos-crypto",
+ "pos-local-erasure-loader",
+ "pos-owner-adapter",
  "pos-owner-bridge",
+ "pos-owner-bridge-codec",
  "pos-owner-bridge-windows",
+ "pos-owner-ctap",
+ "pos-store",
+ "rustix 1.1.6",
+ "serde",
+ "sha2 0.11.3",
+ "tempfile",
+ "toml",
+ "ulid",
+ "zeroize",
 ]
 
 [[package]]
@@ -7890,9 +7905,9 @@ dependencies = [
 
 [[package]]
 name = "unicode-segmentation"
-version = "1.13.3"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicode-width"
