@@ -89,9 +89,7 @@ pub(super) fn execute_holding<Adapter, T: Send>(
     })
 }
 
-pub(super) fn staged_unit(
-    spx1: &[u8],
-) -> Result<([u8; 16], TransientServiceUnitName), ConformanceError> {
+fn staged_unit(spx1: &[u8]) -> Result<([u8; 16], TransientServiceUnitName), ConformanceError> {
     SandboxExecuteRequest::from_canonical_cbor(spx1)
         .map_err(refused)
         .and_then(|staged| {

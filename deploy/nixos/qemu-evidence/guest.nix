@@ -159,7 +159,7 @@ let
   providerVector = builtins.fromJSON (
     builtins.readFile (repository + "/crates/pos-conformance/tests/vectors/provider-cases-v1.json")
   );
-  # The acts of the control cases that the evidence driver delivers.
+  # The acts of the control and admission cases that the evidence driver delivers.
   guestActs = [
     "cancel-before-release"
     "cancel"
