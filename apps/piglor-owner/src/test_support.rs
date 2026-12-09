@@ -216,6 +216,12 @@ pub struct Installed {
     database: tempfile::TempDir,
 }
 
+impl Drop for Installed {
+    fn drop(&mut self) {
+        pos_store::owner_store_composition::release_retired_roots_in(self.database.path());
+    }
+}
+
 fn private_directory() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))

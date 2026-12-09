@@ -110,6 +110,24 @@ impl RetirementSlotV1 {
             .unwrap_or_else(PoisonError::into_inner)
             .push(guard);
     }
+
+    fn release_in(&self, directory: &Path) {
+        let released = {
+            let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+            let (released, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|guard| guard.directory == directory);
+            *retired = kept;
+            released
+        };
+        drop(released);
+    }
+}
+
+/// Drop every retired guard of `directory`, releasing its locks and giving its
+/// places back, so a test process can open more roots than the slot holds.
+pub fn release_retired_roots_in(directory: &Path) {
+    RETIREMENT_SLOT.release_in(directory);
 }
 
 /// One admitted place in the retirement slot, given back when the guard drops.
