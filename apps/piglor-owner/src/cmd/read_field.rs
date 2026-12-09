@@ -1,16 +1,11 @@
 //! The `read-field` command.
 
-use pos_core::{
-    CanonicalBytes, EntityId, FieldStateV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, TimelineId,
-    RESERVED_OWNER_PROCESS_OWNER_ID,
-};
+use pos_core::{CanonicalBytes, EntityId, FieldStateV1, TimelineId};
 use pos_crypto::subject_field_read::{SubjectFieldOwnerReadPortV1, SubjectFieldSelectorV1};
 use pos_owner_adapter::stores::QualifiedOwnerStores;
 use pos_owner_adapter::unlock::{OwnerUnlockAdapter, SubjectKeyringEntry};
 use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
 use pos_store::owner_store_binding::QualifiedSqliteStoreV1;
-use pos_store::sqlite::owner_store_adapters::subject_root_timeline;
-use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 use pos_store::sqlite::owner_subject_field_read::OwnerSubjectFieldReaderV1;
 use pos_store::subject_data_consumer::{SubjectKeyringV1, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG};
 use zeroize::Zeroizing;
@@ -20,8 +15,7 @@ use crate::env::{require_redirected_stdout, write_output, Env};
 use crate::error::CliError;
 use crate::host::bridge;
 use crate::session::Session;
-
-const REGISTRY_REFUSED: CliError = CliError::RegistryRefused;
+use crate::subject;
 
 /// Run the command.
 ///
@@ -49,54 +43,14 @@ fn read_plaintext<E: Env>(
     session: &mut Session,
     request: &Request,
 ) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    let timeline = subject::root_timeline(session, request.subject)?;
+    let (mut keys, epoch) = subject::reader(session, request.subject)?;
     let seams = session.root().seams();
-    let timeline = subject_timeline(seams.store, request.subject)?;
-    let keys = unlocked_keyring(env, seams.lock, seams.store, request)?;
-    read_value(seams.store, &keys, timeline, request.subject)
-}
-
-fn subject_timeline(
-    store: &mut QualifiedSqliteStoreV1,
-    subject: EntityId,
-) -> Result<TimelineId, CliError> {
-    store
-        .guarded(|binding| subject_root_timeline(binding, subject))
+    unlock(env, seams.lock, seams.store, request, epoch)?
+        .install_into(&mut keys)
         .ok()
-        .and_then(Result::ok)
-        .ok_or(CliError::SubjectUnavailable)
-}
-
-fn unlocked_keyring<E: Env>(
-    env: &mut E,
-    lock: &SubjectEncryptorLock,
-    store: &mut QualifiedSqliteStoreV1,
-    request: &Request,
-) -> Result<SubjectKeyringV1, CliError> {
-    let registry = read_owner_key_registry(store).ok().flatten();
-    let (mut keys, epoch) = registry
-        .and_then(|registry| keyring(&registry, request.subject))
-        .ok_or(REGISTRY_REFUSED)?;
-    unlock(env, lock, store, request, epoch)
-        .and_then(|entry| entry.install_into(&mut keys).ok().ok_or(REGISTRY_REFUSED))
-        .map(|_identity| keys)
-}
-
-fn keyring(registry: &KeyRegistryStateV1, subject: EntityId) -> Option<(SubjectKeyringV1, u64)> {
-    let signing_owner = OwnerIdV1::from_static(RESERVED_OWNER_PROCESS_OWNER_ID);
-    registry
-        .active_key(&signing_owner, KeyRoleV1::TimelineIntegritySigning)
-        .and_then(|record| {
-            record
-                .public_verification_key
-                .map(|key| (record.identity, key))
-        })
-        .and_then(|(identity, key)| SubjectKeyringV1::new(subject, identity, key).ok())
-        .and_then(|keys| {
-            let owner = keys.key_identity(0).owner_id;
-            registry
-                .active_key(&owner, KeyRoleV1::SubjectDataEncryption)
-                .map(|record| (keys, record.identity.epoch))
-        })
+        .ok_or(CliError::RegistryRefused)?;
+    read_value(seams.store, &keys, timeline, request.subject)
 }
 
 fn unlock<E: Env>(

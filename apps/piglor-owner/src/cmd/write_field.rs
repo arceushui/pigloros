@@ -1,22 +1,15 @@
 //! The `write-field` command.
 
-use pos_core::{
-    EntityId, EventId, KeyIdentityV1, KeyRoleV1, OwnerIdV1, TimelineId,
-    RESERVED_OWNER_PROCESS_OWNER_ID,
-};
+use pos_core::{EntityId, EventId, TimelineId};
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::preference_weights::validate_preference_weights;
 use pos_crypto::subject_data::MAX_SUBJECT_DATA_BYTES;
-use pos_crypto::subject_key::subject_owner_id;
 use pos_owner_adapter::root::OwnerRootSeamsV1;
 use pos_owner_adapter::stores::QualifiedOwnerStores;
 use pos_owner_adapter::unlock::{OwnerUnlockAdapter, SubjectKeyringEntry};
 use pos_owner_bridge_codec::SubjectId;
 use pos_store::owner_store_binding::QualifiedSqliteStoreV1;
-use pos_store::sqlite::owner_store_adapters::{
-    latest_subject_field_event_id, subject_root_timeline,
-};
-use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
+use pos_store::sqlite::owner_store_adapters::latest_subject_field_event_id;
 use pos_store::subject_data_consumer::owner_write::{
     append_owner_subject_field, OwnerSubjectFieldAppendV1,
 };
@@ -27,6 +20,7 @@ use crate::env::{read_input, Env};
 use crate::error::CliError;
 use crate::host::bridge;
 use crate::session::Session;
+use crate::subject::{self, Signer};
 
 /// The subject, Timeline, epoch and value of one field write.
 struct Target<'a> {
@@ -68,11 +62,13 @@ fn write<E: Env>(
     subject: EntityId,
     (tag, plaintext): (&str, &[u8]),
 ) -> Result<(), CliError> {
-    let root = session.root();
-    let (timeline, epoch) =
-        locate(root.seams().store, subject).ok_or(CliError::SubjectUnavailable)?;
-    let signing = root.load_or_create_signing_identity(epoch)?;
-    let mut seams = root.seams();
+    let timeline = subject::root_timeline(session, subject)?;
+    let Signer {
+        epoch,
+        signing,
+        mut keys,
+    } = subject::signer(session, subject)?;
+    let mut seams = session.root().seams();
     let entry = unlock(
         env,
         &mut seams,
@@ -86,26 +82,7 @@ fn write<E: Env>(
         tag,
         plaintext,
     };
-    append(&mut seams, entry, &signing, &target).ok_or(CliError::WriteRefused)
-}
-
-/// The subject's root Timeline and the epoch of its active data key.
-fn locate(store: &mut QualifiedSqliteStoreV1, subject: EntityId) -> Option<(TimelineId, u64)> {
-    let timeline = store
-        .guarded(|binding| subject_root_timeline(binding, subject))
-        .ok()
-        .and_then(Result::ok);
-    let epoch = read_owner_key_registry(store)
-        .ok()
-        .flatten()
-        .zip(
-            subject_owner_id(subject)
-                .ok()
-                .and_then(|owner| OwnerIdV1::new(owner).ok()),
-        )
-        .and_then(|(registry, owner)| registry.active_key(&owner, KeyRoleV1::SubjectDataEncryption))
-        .map(|record| record.identity.epoch);
-    timeline.zip(epoch)
+    append(&mut seams, (entry, &mut keys), &signing, &target).ok_or(CliError::WriteRefused)
 }
 
 fn unlock<E: Env>(
@@ -133,41 +110,31 @@ fn unlock<E: Env>(
 /// Install the unlocked key and append the value after the field's latest value.
 fn append(
     seams: &mut OwnerRootSeamsV1<'_>,
-    entry: SubjectKeyringEntry,
+    (entry, keys): (SubjectKeyringEntry, &mut SubjectKeyringV1),
     signing: &SigningKeyMaterial,
     target: &Target<'_>,
 ) -> Option<()> {
-    let anchor = KeyIdentityV1::from_parts(
-        OwnerIdV1::from_static(RESERVED_OWNER_PROCESS_OWNER_ID),
-        KeyRoleV1::TimelineIntegritySigning,
-        target.epoch,
-    );
-    SubjectKeyringV1::new(target.subject, anchor, signing.public_verification_key())
+    entry
+        .install_into(keys)
         .ok()
-        .and_then(|mut keys| entry.install_into(&mut keys).ok().map(|_| keys))
-        .and_then(|mut keys| {
-            latest(seams.store, target).ok().and_then(|predecessor| {
-                append_owner_subject_field(
-                    seams.store,
-                    &mut keys,
-                    &mut seams.nonces,
-                    seams.mac_key,
-                    &OwnerSubjectFieldAppendV1 {
-                        timeline_id: target.timeline,
-                        epoch: target.epoch,
-                        field_tag: target.tag,
-                        plaintext: target.plaintext,
-                        retry_identity: &retry_identity(
-                            target.subject,
-                            target.tag,
-                            target.plaintext,
-                        ),
-                        expected_predecessor: predecessor,
-                        signing,
-                    },
-                )
-                .ok()
-            })
+        .and_then(|_| latest(seams.store, target).ok())
+        .and_then(|predecessor| {
+            append_owner_subject_field(
+                seams.store,
+                keys,
+                &mut seams.nonces,
+                seams.mac_key,
+                &OwnerSubjectFieldAppendV1 {
+                    timeline_id: target.timeline,
+                    epoch: target.epoch,
+                    field_tag: target.tag,
+                    plaintext: target.plaintext,
+                    retry_identity: &retry_identity(target.subject, target.tag, target.plaintext),
+                    expected_predecessor: predecessor,
+                    signing,
+                },
+            )
+            .ok()
         })
         .map(drop)
 }

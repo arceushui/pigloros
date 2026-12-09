@@ -1,17 +1,12 @@
 //! The `grant-consent` command.
 
-use pos_core::{
-    ConsentGrantPolicyV1, EntityId, KeyIdentityV1, KeyRoleV1, OwnerIdV1, TimelineId,
-    RESERVED_OWNER_PROCESS_OWNER_ID,
-};
+use pos_core::{ConsentGrantPolicyV1, EntityId, TimelineId};
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
-use pos_crypto::subject_key::subject_owner_id;
 use pos_owner_adapter::stores::QualifiedOwnerStores;
 use pos_owner_adapter::unlock::OwnerUnlockAdapter;
-use pos_store::sqlite::owner_store_adapters::{staging_epoch_ceiling, subject_root_timeline};
 use pos_store::subject_data_consumer::owner_consent_write::{
     append_owner_consent_grant, ConsentGrantTermsV1, OwnerConsentGrantAppendV1,
 };
@@ -25,15 +20,13 @@ use crate::env::{read_input, Env};
 use crate::error::CliError;
 use crate::host::bridge;
 use crate::session::Session;
+use crate::subject;
 
 /// The most bytes of policy document the command reads.
 const MAX_DOCUMENT_BYTES: usize = 65_536;
 
 /// The most grants one document may hold.
 const MAX_GRANTS: usize = 16;
-
-/// The epoch of the owner's own signing identity.
-const OWNER_SIGNING_EPOCH: u64 = 1;
 
 /// The document: one `[consent]` table.
 #[derive(Deserialize)]
@@ -157,34 +150,14 @@ fn grant(subject: EntityId, grantee: EntityId, entry: GrantEntry) -> Result<Gran
         .ok_or(CliError::InvalidDocument)
 }
 
-/// The subject's root Timeline, its newest key epoch and the owner's signing key.
+/// The subject's root Timeline, the epoch of its active key and the owner's signing key.
 fn resolve(session: &mut Session, subject: EntityId) -> Result<Context, CliError> {
-    let root = session.root();
-    let (timeline, epoch) = subject_owner_id(subject)
-        .ok()
-        .and_then(|owner| {
-            root.seams()
-                .store
-                .guarded(|binding| {
-                    subject_root_timeline(binding, subject).and_then(|timeline| {
-                        staging_epoch_ceiling(binding, &owner, timeline)
-                            .map(|epoch| (timeline, epoch))
-                    })
-                })
-                .ok()
-                .and_then(Result::ok)
-        })
-        .ok_or(CliError::SubjectUnavailable)?;
-    if epoch == 0 {
-        return Err(CliError::RegistryRefused);
-    }
-    root.load_or_create_signing_identity(OWNER_SIGNING_EPOCH)
-        .map_err(CliError::from)
-        .map(|signing| Context {
-            timeline,
-            epoch,
-            signing,
-        })
+    let timeline = subject::root_timeline(session, subject)?;
+    subject::signer(session, subject).map(|signer| Context {
+        timeline,
+        epoch: signer.epoch,
+        signing: signer.signing,
+    })
 }
 
 /// Unlock through one ceremony and append one grant.
@@ -218,24 +191,14 @@ fn grant_one<E: Env>(
     .map_err(refused)
 }
 
-/// A keyring that holds the subject's newest root, opened through one ceremony.
+/// A keyring that holds the subject's active root, opened through one ceremony.
 fn unlock<E: Env>(
     env: &mut E,
     session: &mut Session,
     request: &Request,
     context: &Context,
 ) -> Result<SubjectKeyringV1, CliError> {
-    let anchor = KeyIdentityV1::new(
-        OwnerIdV1::from_static(RESERVED_OWNER_PROCESS_OWNER_ID),
-        KeyRoleV1::TimelineIntegritySigning,
-        OWNER_SIGNING_EPOCH,
-    );
-    let mut keys = SubjectKeyringV1::new(
-        request.subject,
-        anchor,
-        context.signing.public_verification_key(),
-    )
-    .map_err(refused)?;
+    let (mut keys, _) = subject::reader(session, request.subject)?;
     let mut ceremony = bridge(env)?;
     let seams = session.root().seams();
     let mut adapter = OwnerUnlockAdapter::open(

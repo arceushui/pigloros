@@ -18,6 +18,8 @@ pub mod host;
 pub mod linux_env;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod session;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod subject;
 #[cfg(all(target_os = "linux", test))]
 pub mod test_support;
 

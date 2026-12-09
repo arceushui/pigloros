@@ -1,16 +1,14 @@
 //! The `enroll` command.
 
-use pos_core::EntityId;
 use pos_owner_adapter::enrollment::OwnerEnrollmentAdapter;
 use pos_owner_adapter::stores::QualifiedOwnerStores;
-use pos_store::owner_store_binding::QualifiedSqliteStoreV1;
-use pos_store::sqlite::owner_store_adapters::subject_root_timeline;
 
 use crate::command::Request;
 use crate::env::Env;
 use crate::error::CliError;
 use crate::host;
 use crate::session::Session;
+use crate::subject;
 
 /// Enroll the subject's key through the authenticator ceremony.
 ///
@@ -19,8 +17,8 @@ use crate::session::Session;
 /// ceremony; nothing is enrolled then.
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     Session::with(env, request, |env, session| {
+        subject::root_timeline(session, request.subject)?;
         let seams = session.root().seams();
-        require_root_timeline(seams.store, request.subject)?;
         let mut adapter = OwnerEnrollmentAdapter::open(
             seams.lock,
             request.subject_id(),
@@ -34,19 +32,6 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
             .enroll(&context, &mut adapter)
             .map_err(CliError::from)
     })
-}
-
-fn require_root_timeline(
-    store: &mut QualifiedSqliteStoreV1,
-    subject: EntityId,
-) -> Result<(), CliError> {
-    store
-        .guarded(|binding| subject_root_timeline(binding, subject))
-        .ok()
-        .and_then(Result::ok)
-        .is_some()
-        .then_some(())
-        .ok_or(CliError::SubjectUnavailable)
 }
 
 #[cfg(test)]

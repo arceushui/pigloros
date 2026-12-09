@@ -156,7 +156,7 @@ fn oversize_input_and_a_terminal_are_refused() -> TestResult {
 }
 
 #[test]
-fn an_unknown_or_unenrolled_subject_is_unavailable() -> TestResult {
+fn an_unknown_subject_is_unavailable_and_an_unenrolled_one_is_refused() -> TestResult {
     let fixture = Installed::enrolled()?;
     let stranger = Request {
         subject: EntityId::new(),
@@ -169,7 +169,7 @@ fn an_unknown_or_unenrolled_subject_is_unavailable() -> TestResult {
     let unenrolled = Installed::new()?;
     assert_eq!(
         write(&unenrolled, &weights("alpha")),
-        Err(CliError::SubjectUnavailable)
+        Err(CliError::RegistryRefused)
     );
     Ok(())
 }
