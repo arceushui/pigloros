@@ -41,9 +41,8 @@ struct Target<'a> {
 ///
 /// A write whose value already is the field's latest value succeeds without
 /// appending, so a retry, or a rerun after a crash that left the Event
-/// committed, is idempotent. The retry identity covers the subject, the tag and
-/// the plaintext only, so a value that was written once and then replaced is
-/// never written again: its receipt exists and the append is refused.
+/// committed, is idempotent. The retry identity covers the predecessor too, so
+/// a value that was replaced can be written again after its replacement.
 ///
 /// # Errors
 /// Returns the refusal of the input, the owner root, the subject lookup, the
@@ -148,11 +147,7 @@ fn append(
                         epoch: target.epoch,
                         field_tag: target.tag,
                         plaintext: target.plaintext,
-                        retry_identity: &retry_identity(
-                            target.subject,
-                            target.tag,
-                            target.plaintext,
-                        ),
+                        retry_identity: &retry_identity(target, predecessor),
                         expected_predecessor: predecessor,
                         signing,
                     },
@@ -191,17 +186,29 @@ fn latest(
 
 /// The identity under which a retry of the same write is recognized.
 ///
+/// It covers the subject, the tag, the predecessor (a marker when there is
+/// none) and the plaintext, each of variable length behind a fixed-width length.
 /// The plaintext passes through the hasher, which is wiped before it drops; the
 /// stack copies the compiler may make of it cannot be wiped.
-fn retry_identity(subject: EntityId, tag: &str, plaintext: &[u8]) -> [u8; 32] {
+fn retry_identity(target: &Target<'_>, predecessor: Option<EventId>) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&subject.inner().to_bytes());
-    hasher.update(&u32::try_from(tag.len()).unwrap_or(u32::MAX).to_le_bytes());
-    hasher.update(tag.as_bytes());
-    hasher.update(plaintext);
+    hasher.update(&target.subject.inner().to_bytes());
+    hasher.update(&length(target.tag.len()));
+    hasher.update(target.tag.as_bytes());
+    hasher.update(&predecessor.map_or([0; 17], |event| {
+        let mut marked = [1; 17];
+        marked[1..].copy_from_slice(&event.inner().to_bytes());
+        marked
+    }));
+    hasher.update(&length(target.plaintext.len()));
+    hasher.update(target.plaintext);
     let identity = *hasher.finalize().as_bytes();
     hasher.zeroize();
     identity
+}
+
+fn length(bytes: usize) -> [u8; 4] {
+    u32::try_from(bytes).unwrap_or(u32::MAX).to_le_bytes()
 }
 
 #[cfg(test)]

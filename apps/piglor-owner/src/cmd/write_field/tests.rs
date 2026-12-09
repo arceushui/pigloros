@@ -1,7 +1,7 @@
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 
-use pos_core::{EntityId, EventId};
+use pos_core::{EntityId, EventId, TimelineId};
 use pos_store::sqlite::owner_store_adapters::{
     latest_subject_field_event_id, subject_root_timeline,
 };
@@ -55,6 +55,54 @@ fn latest(fixture: &Installed) -> TestResult<Option<EventId>> {
     Ok(found?)
 }
 
+/// Append `plaintext` after `predecessor` as the command does, with the
+/// predecessor given instead of read.
+fn append_after(
+    fixture: &Installed,
+    plaintext: &[u8],
+    predecessor: Option<EventId>,
+) -> Result<(), CliError> {
+    let asked = request(fixture);
+    Session::with(&mut fixture.env(), &asked, |env, session| {
+        let timeline = subject::root_timeline(session, fixture.subject)?;
+        let Signer {
+            epoch,
+            signing,
+            mut keys,
+        } = subject::signer(session, fixture.subject)?;
+        let mut seams = session.root().seams();
+        let id = SubjectId::from_bytes(fixture.subject.inner().to_bytes());
+        unlock(env, &mut seams, id, epoch)?
+            .install_into(&mut keys)
+            .ok()
+            .ok_or(CliError::RegistryRefused)?;
+        let target = Target {
+            subject: fixture.subject,
+            timeline,
+            epoch,
+            tag: TAG,
+            plaintext,
+        };
+        append_owner_subject_field(
+            seams.store,
+            &mut keys,
+            &mut seams.nonces,
+            seams.mac_key,
+            &OwnerSubjectFieldAppendV1 {
+                timeline_id: timeline,
+                epoch,
+                field_tag: TAG,
+                plaintext,
+                retry_identity: &retry_identity(&target, predecessor),
+                expected_predecessor: predecessor,
+                signing: &signing,
+            },
+        )
+        .map(drop)
+        .map_err(|_| CliError::WriteRefused)
+    })
+}
+
 #[test]
 fn a_first_value_is_written_with_nothing_on_standard_output() -> TestResult {
     let fixture = Installed::enrolled()?;
@@ -93,18 +141,36 @@ fn a_retry_of_the_same_plaintext_commits_nothing_more() -> TestResult {
 }
 
 #[test]
-fn a_value_that_was_replaced_is_not_written_again() -> TestResult {
+fn a_value_that_was_replaced_can_be_written_again() -> TestResult {
     let fixture = Installed::enrolled()?;
     assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let first = latest(&fixture)?;
     assert_eq!(write(&fixture, &weights("beta")), Ok(()));
     let second = latest(&fixture)?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let third = latest(&fixture)?;
+    assert!(third.is_some());
+    assert_ne!(third, first);
+    assert_ne!(third, second);
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    assert_eq!(latest(&fixture)?, third);
+    Ok(())
+}
+
+#[test]
+fn an_append_after_a_stale_predecessor_fails_closed() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let stale = latest(&fixture)?;
+    assert_eq!(write(&fixture, &weights("beta")), Ok(()));
+    let current = latest(&fixture)?;
     assert_eq!(
-        write(&fixture, &weights("alpha")),
+        append_after(&fixture, &weights("gamma"), stale),
         Err(CliError::WriteRefused)
     );
-    assert_eq!(latest(&fixture)?, second);
-    assert_eq!(write(&fixture, &weights("beta")), Ok(()));
-    assert_eq!(latest(&fixture)?, second);
+    assert_eq!(latest(&fixture)?, current);
+    assert_eq!(append_after(&fixture, &weights("gamma"), current), Ok(()));
+    assert_ne!(latest(&fixture)?, current);
     Ok(())
 }
 
@@ -122,20 +188,55 @@ fn a_rerun_after_a_committed_event_commits_nothing_more() -> TestResult {
 }
 
 #[test]
-fn the_retry_identity_binds_the_subject_the_tag_and_the_plaintext() {
+fn the_retry_identity_binds_the_subject_the_tag_the_predecessor_and_the_plaintext() {
     let subject = EntityId::new();
-    let identity = retry_identity(subject, "tag", b"value");
-    assert_eq!(identity, retry_identity(subject, "tag", b"value"));
-    assert_ne!(identity, retry_identity(EntityId::new(), "tag", b"value"));
-    assert_ne!(identity, retry_identity(subject, "tag2", b"value"));
-    assert_ne!(identity, retry_identity(subject, "tag", b"value2"));
-    assert_ne!(identity, retry_identity(subject, "ta", b"gvalue"));
+    let predecessor = Some(EventId::new());
+    let target = |subject, tag, plaintext| Target {
+        subject,
+        timeline: TimelineId::new(),
+        epoch: 1,
+        tag,
+        plaintext,
+    };
+    let identity = retry_identity(&target(subject, "tag", b"value"), predecessor);
+    assert_eq!(
+        identity,
+        retry_identity(&target(subject, "tag", b"value"), predecessor)
+    );
+    for other in [
+        retry_identity(&target(EntityId::new(), "tag", b"value"), predecessor),
+        retry_identity(&target(subject, "tag2", b"value"), predecessor),
+        retry_identity(&target(subject, "tag", b"value2"), predecessor),
+        retry_identity(&target(subject, "ta", b"gvalue"), predecessor),
+        retry_identity(&target(subject, "tag", b"value"), Some(EventId::new())),
+        retry_identity(&target(subject, "tag", b"value"), None),
+    ] {
+        assert_ne!(identity, other);
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update(&subject.inner().to_bytes());
     hasher.update(&3_u32.to_le_bytes());
     hasher.update(b"tag");
+    hasher.update(&[1]);
+    hasher.update(
+        &predecessor
+            .map(|event| event.inner().to_bytes())
+            .unwrap_or_default(),
+    );
+    hasher.update(&5_u32.to_le_bytes());
     hasher.update(b"value");
     assert_eq!(identity, *hasher.finalize().as_bytes());
+    let mut none = blake3::Hasher::new();
+    none.update(&subject.inner().to_bytes());
+    none.update(&3_u32.to_le_bytes());
+    none.update(b"tag");
+    none.update(&[0; 17]);
+    none.update(&5_u32.to_le_bytes());
+    none.update(b"value");
+    assert_eq!(
+        retry_identity(&target(subject, "tag", b"value"), None),
+        *none.finalize().as_bytes()
+    );
 }
 
 #[test]

@@ -37,22 +37,17 @@ fn a_subject_without_a_data_key_has_no_reader_and_no_signer() -> TestResult {
 }
 
 #[test]
-fn a_reader_needs_the_registered_signing_key_and_a_signer_registers_it() -> TestResult {
-    let fixture = Installed::new()?;
+fn enrollment_registers_the_signing_key_for_the_reader_and_the_signer() -> TestResult {
+    let fixture = Installed::enrolled()?;
     let request = fixture.request(Command::Enroll, None);
-    crate::cmd::enroll::run(&mut fixture.env(), &request)?;
     let mut env = fixture.env();
-    let unsigned = Session::with(&mut env, &request, |_, session| {
-        reader(session, fixture.subject).map(|(_, epoch)| epoch)
-    });
-    assert_eq!(unsigned, Err(CliError::RegistryRefused));
-    let signing = Session::with(&mut env, &request, |_, session| {
-        signer(session, fixture.subject).map(|signer| signer.epoch)
-    });
-    assert_eq!(signing, Ok(1));
     let reading = Session::with(&mut env, &request, |_, session| {
         reader(session, fixture.subject).map(|(_, epoch)| epoch)
     });
     assert_eq!(reading, Ok(1));
+    let signing = Session::with(&mut env, &request, |_, session| {
+        signer(session, fixture.subject).map(|signer| signer.epoch)
+    });
+    assert_eq!(signing, Ok(1));
     Ok(())
 }

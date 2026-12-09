@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 use pos_core::EntityId;
 use pos_crypto::subject_key::subject_owner_id;
@@ -116,6 +117,41 @@ fn an_unreadable_nonce_ledger_is_a_registry_refusal() -> TestResult {
     )?;
     assert_eq!(enroll(&fixture, &mut env), Err(CliError::RegistryRefused));
     assert!(artifacts(&fixture)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn enrollment_registers_the_signing_key_so_that_a_read_finds_no_value() -> TestResult {
+    let fixture = Installed::new()?;
+    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
+    let mut env = fixture.env();
+    assert_eq!(
+        crate::cmd::read_field::run(
+            &mut env,
+            &fixture.request(
+                Command::ReadField,
+                Some(pos_store::subject_data_consumer::PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG)
+            )
+        ),
+        Err(CliError::ReadRefused)
+    );
+    assert!(fixture.state_leaf().join("owner-signing-key.v1").is_file());
+    Ok(())
+}
+
+#[test]
+fn an_unusable_signing_key_file_enrolls_nothing() -> TestResult {
+    let fixture = Installed::new()?;
+    let path = fixture.state_leaf().join("owner-signing-key.v1");
+    fs::write(&path, b"short")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let requests = fixture.device.requests().len();
+    assert_eq!(
+        enroll(&fixture, &mut fixture.env()),
+        Err(CliError::InterfaceUnavailable)
+    );
+    assert!(artifacts(&fixture)?.is_empty());
+    assert_eq!(fixture.device.requests().len(), requests);
     Ok(())
 }
 

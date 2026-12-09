@@ -1,7 +1,8 @@
 //! What the field and consent commands resolve from one open session, the same way.
 
 use pos_core::{
-    EntityId, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, TimelineId, RESERVED_OWNER_PROCESS_OWNER_ID,
+    EntityId, KeyIdentityV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, PublicKey, TimelineId,
+    RESERVED_OWNER_PROCESS_OWNER_ID,
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::subject_key::subject_owner_id;
@@ -12,8 +13,7 @@ use pos_store::subject_data_consumer::SubjectKeyringV1;
 use crate::error::CliError;
 use crate::session::Session;
 
-/// The owner signing key registered at the subject's data epoch, the keyring
-/// anchored at it and the epoch.
+/// The owner signing key, the keyring anchored at it and the data epoch.
 pub struct Signer {
     /// The epoch of the subject's active data key.
     pub epoch: u64,
@@ -51,28 +51,30 @@ pub fn reader(
     registry(session).and_then(|registry| anchored_epoch(&registry, subject))
 }
 
-/// The owner signing key registered at the subject's active data epoch, with
-/// the keyring pinned to it.
+/// The owner signing key registered with the subject's enrollment, with the
+/// keyring pinned to it, and the epoch of the subject's active data key.
 ///
-/// The signing identity is registered at the epoch of the subject's active data
-/// key, as the owner decided. The registry is read before the registration, for
-/// the epoch, and after it, for the anchor, because the keyring must be pinned
-/// to the key the registry holds.
+/// The registry is read once, and the key file is loaded at the epoch of the
+/// registered identity; nothing is registered here.
 ///
 /// # Errors
 /// Returns `RegistryRefused` as [`reader`] does, and the refusal of the signing
-/// key custody or of its registration.
+/// key custody.
 pub fn signer(session: &mut Session, subject: EntityId) -> Result<Signer, CliError> {
-    let before = registry(session)?;
-    let active = data_epoch(&before, subject).ok_or(CliError::RegistryRefused)?;
-    let signing = session.root().load_or_create_signing_identity(active)?;
-    registry(session)
-        .and_then(|after| anchored_epoch(&after, subject))
-        .map(|(keys, epoch)| Signer {
-            epoch,
-            signing,
-            keys,
-        })
+    let registry = registry(session)?;
+    let (identity, key) = anchor(&registry).ok_or(CliError::RegistryRefused)?;
+    let epoch = data_epoch(&registry, subject).ok_or(CliError::RegistryRefused)?;
+    let keys = SubjectKeyringV1::new(subject, identity, key)
+        .ok()
+        .ok_or(CliError::RegistryRefused)?;
+    let signing = session
+        .root()
+        .load_or_create_signing_identity(identity.epoch)?;
+    Ok(Signer {
+        epoch,
+        signing,
+        keys,
+    })
 }
 
 fn registry(session: &mut Session) -> Result<KeyRegistryStateV1, CliError> {
@@ -99,7 +101,7 @@ fn data_epoch(registry: &KeyRegistryStateV1, subject: EntityId) -> Option<u64> {
         .map(|record| record.identity.epoch)
 }
 
-fn anchored(registry: &KeyRegistryStateV1, subject: EntityId) -> Option<SubjectKeyringV1> {
+fn anchor(registry: &KeyRegistryStateV1) -> Option<(KeyIdentityV1, PublicKey)> {
     let owner = OwnerIdV1::from_static(RESERVED_OWNER_PROCESS_OWNER_ID);
     registry
         .active_key(&owner, KeyRoleV1::TimelineIntegritySigning)
@@ -108,7 +110,10 @@ fn anchored(registry: &KeyRegistryStateV1, subject: EntityId) -> Option<SubjectK
                 .public_verification_key
                 .map(|key| (record.identity, key))
         })
-        .and_then(|(identity, key)| SubjectKeyringV1::new(subject, identity, key).ok())
+}
+
+fn anchored(registry: &KeyRegistryStateV1, subject: EntityId) -> Option<SubjectKeyringV1> {
+    anchor(registry).and_then(|(identity, key)| SubjectKeyringV1::new(subject, identity, key).ok())
 }
 
 #[cfg(test)]

@@ -29,7 +29,6 @@ use zeroize::Zeroizing;
 use crate::command::{Command, Request};
 use crate::env::{read_bounded, Env};
 use crate::error::CliError;
-use crate::session::Session;
 
 /// The result type of the command tests.
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -267,7 +266,7 @@ impl Installed {
     /// identity, through the real commands and adapters.
     ///
     /// # Errors
-    /// Returns the failure of the fixture, the enrollment or the registration.
+    /// Returns the failure of the fixture or of the enrollment.
     pub fn enrolled() -> TestResult<Self> {
         let fixture = Self::new()?;
         fixture.enroll()?;
@@ -317,21 +316,12 @@ impl Installed {
         Ok(())
     }
 
-    /// Enroll the subject through the enroll command and register the owner
-    /// signing identity.
+    /// Enroll the subject through the enroll command.
     ///
     /// # Errors
-    /// Returns the failure of the enrollment or of the registration.
+    /// Returns the failure of the enrollment.
     pub fn enroll(&self) -> TestResult {
-        let request = self.request(Command::Enroll, None);
-        crate::cmd::enroll::run(&mut self.env(), &request)?;
-        Session::with(&mut self.env(), &request, |_, session| {
-            session
-                .root()
-                .load_or_create_signing_identity(1)
-                .map(drop)
-                .map_err(CliError::from)
-        })?;
+        crate::cmd::enroll::run(&mut self.env(), &self.request(Command::Enroll, None))?;
         Ok(())
     }
 
