@@ -26,7 +26,8 @@ impl SqliteStore {
     pub fn timeline_has_erasure_fence_rows(&self, timeline: TimelineId) -> Result<bool, CoreError> {
         self.conn
             .query_row(FROZEN_ROWS_SQL, params![timeline.to_string()], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                row.get::<_, i64>(0)
+                    .and_then(|rows| row.get::<_, i64>(1).map(|well_formed| (rows, well_formed)))
             })
             .map_err(|_| CoreError::Storage("erasure fence rows are unreadable".to_owned()))
             .and_then(|(rows, well_formed)| {
