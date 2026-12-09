@@ -11,7 +11,9 @@ this reviewed checker.
 from __future__ import annotations
 
 import hashlib
+import json
 import pathlib
+import re
 import sys
 
 import yaml
@@ -44,14 +46,14 @@ PRODUCER_SHA256 = {
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
     "scripts/qemu-closure-evidence.sh": "5aa839fe04154b73c710a1e50b43826521daff9b39d95611dcbf66976c10b566",
-    "scripts/check_provider_conformance.py": "70be7cc5c707dee7dca65e5e0b6642c2068a5b15a0601c11773d9acc231f5440",
+    "scripts/check_provider_conformance.py": "e06f86a26371437f971a580d81eb7cbf4d3bdecb95c4d8bd5ed03c337fd9aae4",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "6140980899b2e9f1c4e5878ab1dd0fa0b841756817db7ce1a823e820febb467d",
     "scripts/check_qemu_closure_evidence.py": "921ccec29cc904eff1346c417f1efb7cd2cc43e7bcbeb9ff1b218c6f7ebc1e6f",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
-    "deploy/nixos/qemu-evidence/guest.nix": "097d26ffdd08b5aaa6afb87c9d259c4f4c3d2a18b732bc60a14890c216b740c7",
-    "deploy/nixos/qemu-evidence/collect-evidence.sh": "650c1d3f824a17dddf9c38bd9b1981ab61359ae914b963494476f5044f177a1b",
+    "deploy/nixos/qemu-evidence/guest.nix": "1ffba8feb1fc7964b1634b8c5519af78bae3094b334e62f26e5501e511fb7365",
+    "deploy/nixos/qemu-evidence/collect-evidence.sh": "8ba3c1954624d2b75ed9863f87bccc3189f10162a816f2462f76b72bc6df7e78",
     "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",
@@ -168,6 +170,7 @@ EXPECTED = {
                 {"name": "Judge the provider conformance cases",
                  "run": "python scripts/check_provider_conformance.py"
                         " --allow-not-run control,admission,concurrent"
+                        " --require-run cancel-before-release,cancel-while-running"
                         " crates/pos-conformance/tests/vectors/provider-cases-v1.json"
                         ' "${RUNNER_TEMP}/qemu-closure-evidence/guest/provider-cases"\n'},
                 {"name": "Hash every evidence file",
@@ -250,6 +253,30 @@ def load_workflow(text: str) -> dict:
     return value
 
 
+VECTOR = "crates/pos-conformance/tests/vectors/provider-cases-v1.json"
+GUEST = "deploy/nixos/qemu-evidence/guest.nix"
+COLLECTOR = "deploy/nixos/qemu-evidence/collect-evidence.sh"
+# The control cases the guest drives, by case id, with the act the committed vector gives each.
+GUEST_CONTROL_CASES = {"cancel-before-release": "cancel-before-release", "cancel-while-running": "cancel"}
+
+
+def check_guest_cases(producers: dict[str, str]) -> None:
+    """The guest must still produce the control cases the judge no longer lets go unrun.
+
+    The judge allows a whole runner to stay `not run`, so a case table or collector that drifted
+    from the vector would hide a missing cancel case instead of failing it.
+    """
+    control = {case["id"]: case["act"] for case in json.loads(producers[VECTOR])["cases"]
+               if case["runner"] == "control"}
+    listed = re.search(r"guestActs = \[(.*?)\];", producers[GUEST], re.DOTALL)
+    acts = set(re.findall(r'"([^"]+)"', listed.group(1))) if listed else set()
+    if acts != set(GUEST_CONTROL_CASES.values()):
+        raise PolicyError("the guest case table does not run the cancel cases")
+    for case_id, act in GUEST_CONTROL_CASES.items():
+        if control.get(case_id) != act or f"{case_id})" not in producers[COLLECTOR]:
+            raise PolicyError(f"the guest does not run the control case {case_id}")
+
+
 def check(workflow: dict, producers: dict[str, str]) -> None:
     if not same_graph(workflow, EXPECTED):
         raise PolicyError("evidence workflow differs from the reviewed execution graph")
@@ -258,6 +285,7 @@ def check(workflow: dict, producers: dict[str, str]) -> None:
     for name, expected in PRODUCER_SHA256.items():
         if hashlib.sha256(producers[name].encode("utf-8")).hexdigest() != expected:
             raise PolicyError(f"evidence producer differs from the reviewed program: {name}")
+    check_guest_cases(producers)
 
 
 def check_repository(root: pathlib.Path = ROOT) -> None:
