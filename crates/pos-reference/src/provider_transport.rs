@@ -912,14 +912,17 @@ impl ProviderTransport {
         update_bytes: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>, SelectorBoundaryError> {
-        let mut connected = self.control_endpoint.connect(timeout)?;
-        self.require_admitted_process(connected.process)?;
         let deadline = Deadline::new(timeout)?;
+        let mut connected = connect_before_deadline(&self.control_endpoint, &deadline)?;
+        self.require_admitted_process(connected.process)?;
         write_frame(&mut connected.stream, context_bytes, &deadline)
             .map_err(selector_unavailable)?;
         write_frame(&mut connected.stream, update_bytes, &deadline)
             .map_err(selector_unavailable)?;
-        connected.stream.shutdown(std::net::Shutdown::Write).ok();
+        connected
+            .stream
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(selector_unavailable)?;
         let response = read_frame(&mut connected.stream, &deadline)
             .map_err(selector_unavailable)?
             .ok_or(SelectorBoundaryError::SelectorUnavailable)?;
@@ -2030,6 +2033,24 @@ mod tests {
         assert!(absent
             .exchange_revocation(b"rcc1", b"rcu1", Duration::from_millis(100))
             .is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_revocation_exchange_stays_within_its_one_timeout() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("control.sock");
+        let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let transport = ProviderTransport::from_path_for_test(&path)?;
+        let started = Instant::now();
+        let silent = transport.exchange_revocation(b"rcc1", b"rcu1", Duration::from_millis(300));
+        assert_eq!(silent, Err(SelectorBoundaryError::SelectorUnavailable));
+        assert!(started.elapsed() < Duration::from_millis(900));
+        let expired = transport.exchange_revocation(b"rcc1", b"rcu1", Duration::ZERO);
+        assert_eq!(expired, Err(SelectorBoundaryError::SelectorUnavailable));
+        drop(listener);
         Ok(())
     }
 

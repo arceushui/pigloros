@@ -10,6 +10,7 @@ use pos_reference::provider_transport::guest::{
 };
 use pos_reference::sandbox_provider_protocol::{SandboxProviderResult, SandboxTerminalOutcome};
 use pos_reference::selector::installation::authority::AdmittedSelectorProvider;
+use pos_reference::selector::SelectorBoundaryError;
 
 use super::released::Exchange;
 use super::{refused, released, ConformanceError};
@@ -85,8 +86,9 @@ fn revoke_provider(
 /// Send the one revocation until the provider acknowledges it or `window` passes.
 ///
 /// The provider bounds a control exchange, and a live attempt takes longer than that to cancel
-/// and clean up. The identical revocation is resent while the exchange is unreachable, until it is
-/// answered or the window passes.
+/// and clean up. The identical revocation is resent while the selector is unavailable, until it
+/// is answered or the window passes. Every other failure is final, and no exchange or pause
+/// outlasts the window.
 fn revoke_until(
     client: &impl GuestExchange,
     (admitted, revocation): (&AdmittedSelectorProvider, &ProviderRevocation),
@@ -94,17 +96,29 @@ fn revoke_until(
 ) -> Result<GuestAcknowledgement, GuestRevocationError> {
     let deadline = Instant::now() + window;
     loop {
-        match client.revoke(admitted.provider(), revocation, EXCHANGE_WINDOW) {
-            Err(GuestRevocationError::Unreachable(_))
-                if deadline
-                    .checked_duration_since(Instant::now())
-                    .is_some_and(|left| !left.is_zero()) =>
-            {
-                std::thread::sleep(RETRY_PAUSE);
-            }
-            answered => return answered,
+        let timeout = remaining(deadline).min(EXCHANGE_WINDOW);
+        let outcome = client.revoke(admitted.provider(), revocation, timeout);
+        let pause = remaining(deadline).min(RETRY_PAUSE);
+        if !selector_unavailable(&outcome) || pause.is_zero() {
+            return outcome;
         }
+        std::thread::sleep(pause);
     }
+}
+
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+const fn selector_unavailable(
+    outcome: &Result<GuestAcknowledgement, GuestRevocationError>,
+) -> bool {
+    matches!(
+        outcome,
+        Err(GuestRevocationError::Unreachable(
+            SelectorBoundaryError::SelectorUnavailable
+        ))
+    )
 }
 
 fn bound(execution: &GuestExecution, attempt_id: [u8; 16]) -> Result<(), ConformanceError> {
@@ -149,7 +163,7 @@ mod tests {
                 ended.attempt,
                 cancels,
             ))
-            .revoking(move |revocation| {
+            .revoking(move |revocation, _| {
                 seen.lock()
                     .map(|mut seen| seen.push(revocation.required_attempts().to_vec()))
                     .ok();
@@ -228,41 +242,97 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn an_unanswered_revocation_is_resent_until_it_is_acknowledged_or_the_window_passes(
-    ) -> TestResult {
-        let ended = cancelled()?;
-        let case = Case::new(ended.attempt)?;
-        let unreachable = GuestRevocationError::Unreachable(
-            pos_reference::selector::SelectorBoundaryError::SelectorUnavailable,
-        );
-        let revocation = ProviderRevocation::of_provider(&case.selector, &[ended.attempt])
-            .map_err(|error| error.to_string())?;
-        let sent = Arc::new(Mutex::new(0_usize));
-        let counting = |answers: Vec<Result<GuestAcknowledgement, GuestRevocationError>>| {
-            let (sent, answers) = (Arc::clone(&sent), Mutex::new(answers));
-            FakeExchange::running(|_, _| Err(GuestWaitError::Refused(None))).revoking(move |_| {
-                sent.lock().map(|mut sent| *sent += 1).ok();
+    fn counting(
+        sent: &Arc<Mutex<Vec<Duration>>>,
+        answers: Vec<Result<GuestAcknowledgement, GuestRevocationError>>,
+    ) -> FakeExchange {
+        let (sent, answers) = (Arc::clone(sent), Mutex::new(answers));
+        FakeExchange::running(|_, _| Err(GuestWaitError::Refused(None))).revoking(
+            move |_, timeout| {
+                sent.lock().map(|mut sent| sent.push(timeout)).ok();
                 answers
                     .lock()
                     .map_or(Err(GuestRevocationError::Rejected), |mut answers| {
                         answers.remove(0)
                     })
-            })
-        };
-        let pair = (&case.selector, &revocation);
-        let fake = counting(vec![
-            Err(unreachable.clone()),
-            Ok(acknowledged(&[ended.attempt])),
-        ]);
-        let answered = revoke_until(&fake, pair, Duration::from_secs(5));
+            },
+        )
+    }
+
+    fn unavailable() -> GuestRevocationError {
+        GuestRevocationError::Unreachable(SelectorBoundaryError::SelectorUnavailable)
+    }
+
+    #[test]
+    fn an_unavailable_selector_is_resent_until_acknowledged() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let revocation = ProviderRevocation::of_provider(&case.selector, &[ended.attempt])
+            .map_err(|error| error.to_string())?;
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let fake = counting(
+            &sent,
+            vec![
+                Err(unavailable()),
+                Err(unavailable()),
+                Ok(acknowledged(&[ended.attempt])),
+            ],
+        );
+        let answered = revoke_until(&fake, (&case.selector, &revocation), Duration::from_mins(1));
         assert_eq!(answered, Ok(acknowledged(&[ended.attempt])));
-        assert_eq!(sent.lock().map(|sent| *sent).ok(), Some(2));
-        let fake = counting(vec![Err(unreachable.clone())]);
-        assert_eq!(revoke_until(&fake, pair, Duration::ZERO), Err(unreachable));
-        let fake = counting(vec![Err(GuestRevocationError::Rejected)]);
-        let rejected = revoke_until(&fake, pair, Duration::from_secs(5));
-        assert_eq!(rejected, Err(GuestRevocationError::Rejected));
+        assert_eq!(sent.lock().map(|sent| sent.len()).ok(), Some(3));
+        let timeouts = sent.lock().map(|sent| sent.clone()).unwrap_or_default();
+        assert!(timeouts.iter().all(|timeout| *timeout == EXCHANGE_WINDOW));
+        Ok(())
+    }
+
+    #[test]
+    fn the_window_bounds_the_resends() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let revocation = ProviderRevocation::of_provider(&case.selector, &[ended.attempt])
+            .map_err(|error| error.to_string())?;
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let fake = counting(&sent, vec![Err(unavailable()); 1000]);
+        let started = Instant::now();
+        let answered = revoke_until(
+            &fake,
+            (&case.selector, &revocation),
+            Duration::from_millis(250),
+        );
+        assert_eq!(answered, Err(unavailable()));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let timeouts = sent.lock().map(|sent| sent.clone()).unwrap_or_default();
+        assert!(timeouts.len() > 1);
+        assert!(timeouts
+            .iter()
+            .all(|timeout| *timeout <= Duration::from_millis(250)));
+        let fake = counting(&sent, vec![Err(unavailable())]);
+        assert_eq!(
+            revoke_until(&fake, (&case.selector, &revocation), Duration::ZERO),
+            Err(unavailable())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn every_other_failure_is_final_with_no_resend() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let revocation = ProviderRevocation::of_provider(&case.selector, &[ended.attempt])
+            .map_err(|error| error.to_string())?;
+        for failure in [
+            GuestRevocationError::Rejected,
+            GuestRevocationError::Unreachable(SelectorBoundaryError::ArtifactInvalid),
+            GuestRevocationError::Unreachable(SelectorBoundaryError::Io),
+        ] {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let fake = counting(&sent, vec![Err(failure.clone())]);
+            let answered =
+                revoke_until(&fake, (&case.selector, &revocation), Duration::from_secs(5));
+            assert_eq!(answered, Err(failure));
+            assert_eq!(sent.lock().map(|sent| sent.len()).ok(), Some(1));
+        }
         Ok(())
     }
 

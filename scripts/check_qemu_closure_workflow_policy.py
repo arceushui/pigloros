@@ -46,14 +46,14 @@ PRODUCER_SHA256 = {
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
     "scripts/qemu-closure-evidence.sh": "64ad9106023f2229f807b854e36c32ea43682a8f01cc5f455345f0e004019fd2",
-    "scripts/check_provider_conformance.py": "45f2816c91153c2b5b06cb51d8600b8b90e5d766f30d8b8a621da4c18b189546",
+    "scripts/check_provider_conformance.py": "c3d19c335c02d15b2346ff1af13df2ac117934456d4ba1cbabf5bc5c847faa2a",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "6140980899b2e9f1c4e5878ab1dd0fa0b841756817db7ce1a823e820febb467d",
     "scripts/check_qemu_closure_evidence.py": "b0b6fdf3821947feebba9bafb84d4be6b3d323dd99d67cb75739121370622e72",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
     "deploy/nixos/qemu-evidence/guest.nix": "06ab252bb16c8797a6b96d05bbd3731a2aeb2f85e71a7f0a1af266dc92fc5a34",
-    "deploy/nixos/qemu-evidence/collect-evidence.sh": "b4d0b5ce2dfeed70e56eb871c3f6eea4021da915fb419f97f614f23d0f16b7e3",
+    "deploy/nixos/qemu-evidence/collect-evidence.sh": "fc97b988a25fb0c7b5e5c1943e57bfb0002f0bc31b5f3cf1befff4159ec367b9",
     "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",
@@ -262,10 +262,10 @@ GUEST_UNDRIVEN_CASES = frozenset({"broker-crash-recovery"})
 
 
 def check_guest_cases(producers: dict[str, str]) -> None:
-    """The guest must produce every driven control and admission case the judge lets go unrun.
+    """The guest must produce every driven control and admission case.
 
-    The judge allows a whole runner to stay `not run`, so a case table or collector that drifted
-    from the vector would hide a missing case instead of failing it.
+    A case table or collector that drifted from the vector then fails the judge instead of
+    leaving the case unrun.
     """
     driven = {case["id"]: case["act"] for case in json.loads(producers[VECTOR])["cases"]
               if case["runner"] in ("control", "admission")

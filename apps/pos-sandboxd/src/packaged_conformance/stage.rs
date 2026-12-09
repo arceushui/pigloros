@@ -144,17 +144,39 @@ impl DefectOption {
     }
 }
 
+/// The defect that one leading argument names, if it names one.
+fn defect_option(argument: &str) -> Result<Option<DefectOption>, ConformanceError> {
+    if argument == "--host-feature-failed" {
+        return Ok(Some(DefectOption::HostFeatureFailed));
+    }
+    match argument.strip_prefix("--revoked-reviewer-key=") {
+        Some("") => Err(ConformanceError::StageUsage),
+        Some(path) => Ok(Some(DefectOption::RevokedReviewer(PathBuf::from(path)))),
+        None => Ok(None),
+    }
+}
+
 /// The optional defect before the adapter's arguments.
-fn split_defect(arguments: &[OsString]) -> (DefectOption, &[OsString]) {
-    let option = arguments.split_first().and_then(|(first, rest)| {
-        let text = first.to_str()?;
-        if text == "--host-feature-failed" {
-            return Some((DefectOption::HostFeatureFailed, rest));
-        }
-        text.strip_prefix("--revoked-reviewer-key=")
-            .map(|path| (DefectOption::RevokedReviewer(PathBuf::from(path)), rest))
-    });
-    option.unwrap_or((DefectOption::None, arguments))
+fn split_defect(arguments: &[OsString]) -> Result<(DefectOption, &[OsString]), ConformanceError> {
+    let named = match arguments.split_first() {
+        Some((first, rest)) => first
+            .to_str()
+            .map(defect_option)
+            .transpose()?
+            .flatten()
+            .map(|defect| (defect, rest)),
+        None => None,
+    };
+    Ok(named.unwrap_or((DefectOption::None, arguments)))
+}
+
+/// Whether an adapter argument is one of the stager's own options.
+fn is_stager_option(argument: &OsString) -> bool {
+    argument.to_str().is_some_and(|text| {
+        text == "--host-feature-failed"
+            || text.starts_with("--revoked-reviewer-key=")
+            || text.starts_with("--cpu-quota=")
+    })
 }
 
 /// Parse the staged quota, defect and adapter arguments before reading fixture files.
@@ -162,7 +184,10 @@ fn adapter_configuration(
     arguments: &[OsString],
 ) -> Result<(u64, DefectOption, Vec<String>), ConformanceError> {
     let (quota, rest) = split_cpu_quota(arguments)?;
-    let (defect, rest) = split_defect(rest);
+    let (defect, rest) = split_defect(rest)?;
+    if rest.iter().any(is_stager_option) {
+        return Err(ConformanceError::StageUsage);
+    }
     let arguments = rest.iter().map(text).collect::<Result<_, _>>()?;
     Ok((quota, defect, arguments))
 }
@@ -188,7 +213,8 @@ impl StageCase {
     /// Read `IMAGE CERTIFICATE_DER KEY_DESCRIPTION ADAPTER SPI1
     /// KEY_FILE_NAME PROVIDER_BINARY EXPORT_DIRECTORY MEMORY_BYTES TASKS
     /// WATCHDOG_MS OUTPUT_BYTES WORK_BYTES [--cpu-quota=PER_MILLION]
-    /// [--host-feature-failed|--revoked-reviewer-key=FILE] [ADAPTER_ARGUMENT...]`.
+    /// [--host-feature-failed|--revoked-reviewer-key=FILE] [ADAPTER_ARGUMENT...]`, in that order
+    /// with each option at most once.
     ///
     /// # Errors
     /// [`ConformanceError::StageUsage`] for fewer arguments, text

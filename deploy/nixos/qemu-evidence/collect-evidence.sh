@@ -577,8 +577,8 @@ case_options() { # ID
     cancel-before-release) printf '%s\n' --cancel-before-release ;;
     cancel-while-running) printf '%s\n' --cancel-running ;;
     revoked-while-running) printf '%s\n' --revoke-running ;;
-    revoked-before-admission) printf '%s %s\n' --revoked-admission "--revoked-reviewer-key=${FIXTURE_REVIEWER_KEY}" ;;
-    missing-host-feature) printf '%s %s\n' --missing-host-feature --host-feature-failed ;;
+    revoked-before-admission) printf '%s\t%s\n' --revoked-admission "--revoked-reviewer-key=${FIXTURE_REVIEWER_KEY}" ;;
+    missing-host-feature) printf '%s\t%s\n' --missing-host-feature --host-feature-failed ;;
   esac
 }
 
@@ -608,7 +608,7 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ARGUMENT
     return 1
   fi
   mkdir -p "${dir}"
-  read -r option defect < <(case_options "$1") || true
+  IFS=$'\t' read -r option defect < <(case_options "$1") || true
   # provision_runtime is a plain mkdir: a root the last case left would stop the collector. Clear
   # it again first (a mount may have gone since), and skip the case only if it is still there.
   if [[ -e ${RUNTIME_ROOT} ]]; then

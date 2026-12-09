@@ -5,8 +5,8 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
 
 use super::{
-    export_files, guest_limits, run_stage, write_export, DefectOption, StageCase, GUEST_BOUNDS,
-    GUEST_LIMITS,
+    adapter_configuration, export_files, guest_limits, run_stage, write_export, DefectOption,
+    StageCase, GUEST_BOUNDS, GUEST_LIMITS,
 };
 use crate::packaged_conformance::{
     describe, release, run_mode, ConformanceError, Mode, SynchronousMode,
@@ -230,6 +230,33 @@ fn a_defect_option_stages_a_refused_installation_or_is_refused_itself() -> TestR
     let refused = run_stage(&not_text, io::empty(), &mut Vec::new());
     assert!(matches!(refused, Err(ConformanceError::StageUsage)));
     Ok(())
+}
+
+#[test]
+fn stager_options_are_read_once_in_order_and_never_forwarded() {
+    let configure = |words: &[&str]| {
+        let arguments = words.iter().map(OsString::from).collect::<Vec<_>>();
+        adapter_configuration(&arguments)
+    };
+    let ordered = configure(&["--cpu-quota=500", "--host-feature-failed", "honest"]);
+    assert!(
+        matches!(ordered, Ok((500, DefectOption::HostFeatureFailed, ref rest)) if rest == &["honest"])
+    );
+    for refused in [
+        &["--revoked-reviewer-key=", "honest"][..],
+        &["--host-feature-failed", "--revoked-reviewer-key=/k"],
+        &["--host-feature-failed", "--host-feature-failed"],
+        &["--revoked-reviewer-key=/k", "--host-feature-failed"],
+        &["--host-feature-failed", "--cpu-quota=500", "honest"],
+        &["--cpu-quota=500", "--cpu-quota=600"],
+        &["honest", "--host-feature-failed"],
+        &["honest", "--revoked-reviewer-key=/k"],
+    ] {
+        assert!(
+            matches!(configure(refused), Err(ConformanceError::StageUsage)),
+            "{refused:?}"
+        );
+    }
 }
 
 #[test]

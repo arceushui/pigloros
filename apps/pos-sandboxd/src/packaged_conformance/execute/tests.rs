@@ -522,7 +522,7 @@ mod host {
             .cancelled(attempt, digest)
             .revoking({
                 let requested = Arc::clone(&requested);
-                move |revocation| {
+                move |revocation, _| {
                     requested
                         .lock()
                         .map(|mut requested| *requested = Some(revocation.request_id()))
@@ -872,7 +872,7 @@ pub(super) mod fake_exchange {
     type Cancel = dyn Fn(&SandboxCancelRequest) -> Result<AuthenticatedCancellation, GuestControlError>
         + Send
         + Sync;
-    type Revoke = dyn Fn(&ProviderRevocation) -> Result<GuestAcknowledgement, GuestRevocationError>
+    type Revoke = dyn Fn(&ProviderRevocation, Duration) -> Result<GuestAcknowledgement, GuestRevocationError>
         + Send
         + Sync;
 
@@ -907,7 +907,7 @@ pub(super) mod fake_exchange {
             Self {
                 run: Box::new(run),
                 cancel: Box::new(|_| Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))),
-                revoke: Box::new(|_| Err(GuestRevocationError::Rejected)),
+                revoke: Box::new(|_, _| Err(GuestRevocationError::Rejected)),
                 written: Box::new(|| {}),
                 reports_sent: true,
             }
@@ -915,7 +915,10 @@ pub(super) mod fake_exchange {
 
         pub(in super::super) fn revoking(
             mut self,
-            revoke: impl Fn(&ProviderRevocation) -> Result<GuestAcknowledgement, GuestRevocationError>
+            revoke: impl Fn(
+                    &ProviderRevocation,
+                    Duration,
+                ) -> Result<GuestAcknowledgement, GuestRevocationError>
                 + Send
                 + Sync
                 + 'static,
@@ -1015,9 +1018,9 @@ pub(super) mod fake_exchange {
             &self,
             _: &AdmittedSandboxProvider,
             revocation: &ProviderRevocation,
-            _: Duration,
+            timeout: Duration,
         ) -> Result<GuestAcknowledgement, GuestRevocationError> {
-            (self.revoke)(revocation)
+            (self.revoke)(revocation, timeout)
         }
     }
 
