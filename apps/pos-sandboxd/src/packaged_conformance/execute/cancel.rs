@@ -189,7 +189,7 @@ fn fixture_ids(attempt_id: [u8; 16]) -> ([u8; 16], [u8; 16]) {
     )
 }
 
-pub(super) fn check_cancelled(
+fn check_cancelled(
     spy1: &[u8],
     cancelled: &SandboxCancelResponse,
     attempt_id: [u8; 16],
