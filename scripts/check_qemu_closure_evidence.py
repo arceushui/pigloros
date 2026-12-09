@@ -1861,8 +1861,8 @@ def check_proc_directory(evidence: Evidence) -> dict:
     live_row, reaped_row = live.split("\t"), reaped.split("\t")
     if live_row[0] != "live" or len(live_row) != 3 or live_row[1] != "0" or not live_row[2]:
         raise EvidenceError(f"the /proc directory descriptor did not resolve a live task: {live!r}")
-    if reaped_row[0] != "reaped" or len(reaped_row) != 3 or reaped_row[1] == "0" \
-            or not PROC_GONE.fullmatch(reaped_row[2]):
+    if reaped_row[0] != "reaped" or len(reaped_row) != 3 \
+            or not re.fullmatch(r"[1-9][0-9]*", reaped_row[1]) or not PROC_GONE.fullmatch(reaped_row[2]):
         raise EvidenceError(f"the /proc directory descriptor still resolves a reaped task: {reaped!r}")
     return {"kernel_series": KERNEL_SERIES, "live": live_row[2], "reaped_status": int(reaped_row[1])}
 

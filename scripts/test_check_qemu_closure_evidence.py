@@ -1740,6 +1740,9 @@ class EvidenceTests(unittest.TestCase):
             "live\t0\t\nreaped\t1\tcat: /proc/self/fd/10/comm: No such process\n",
             "live\t0\tsleep\treaped\n" "reaped\t1\tcat: /proc/self/fd/10/comm: No such process\n",
             "live\t0\tsleep\nreaped\t0\tsleep\n",
+            "live\t0\tsleep\nreaped\tx\tcat: /proc/self/fd/10/comm: No such process\n",
+            "live\t0\tsleep\nreaped\t-1\tcat: /proc/self/fd/10/comm: No such process\n",
+            "live\t0\tsleep\nreaped\t01\tcat: /proc/self/fd/10/comm: No such process\n",
             "live\t0\tsleep\nreaped\t1\tcat: /proc/self/fd/10/comm: Permission denied\n",
             "live\t0\tsleep\nreaped\t1\tcat: /proc/self/fd/10/comm: No such process\textra\n",
         ):
