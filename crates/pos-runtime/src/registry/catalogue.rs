@@ -157,14 +157,8 @@ impl CatalogueEvidenceV1 {
         self,
         pin: crate::composition::PluginPinV1,
     ) -> Option<PluginRegistrationV1> {
-        match self {
-            Self::Installed => Some(PluginRegistrationV1::new(
-                pin,
-                PluginAvailabilityV1::Available,
-            )),
-            #[cfg(any(test, feature = "test-support"))]
-            Self::Generated => None,
-        }
+        matches!(self, Self::Installed)
+            .then(|| PluginRegistrationV1::new(pin, PluginAvailabilityV1::Available))
     }
 }
 

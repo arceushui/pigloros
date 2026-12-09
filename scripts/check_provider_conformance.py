@@ -29,6 +29,7 @@ at least one single-execute case. Changing the vector means changing the pin.
 
 Usage: check_provider_conformance.py MANIFEST CASES_DIRECTORY
            [--allow-not-run RUNNER,...]   (once)
+           [--require-run CASE,...]       (once)
 
 CASES_DIRECTORY must exist and holds one plain directory per case that ran,
 named by its id, with only these plain files:
@@ -68,7 +69,8 @@ runner is not single-execute, and a `not run` case fails the exit status
 unless its runner is named by --allow-not-run. A directory that exists is
 always judged, one without its execute report (or, for a concurrent case,
 without every attempt's report and interval row) fails as `no_evidence`, so an
-allowance never hides a failing case. Exit status: 0 all
+allowance never hides a failing case. --require-run names cases that must have run whatever
+their runner allows: one that is `not run` fails the exit status. Exit status: 0 all
 passed, 1 a case failed, is unproven or is not run, 2 the input is unusable.
 """
 
@@ -111,7 +113,7 @@ SINGLE_EXECUTE = "single-execute"
 CONCURRENT = "concurrent"
 # The runners whose cases stay `not run` until the guest records evidence for them.
 NOT_RUN_REASONS = {
-    "control": "the guest recorded no control exchange (cancel, revoke, broker crash)",
+    "control": "the guest recorded no control exchange (revoke, broker crash)",
     "admission": "the guest recorded no refusal before any attempt (revocation, feature)",
     CONCURRENT: "the guest recorded no concurrent attempts",
 }
@@ -703,11 +705,15 @@ def render(verdicts: list[dict[str, Any]]) -> str:
     return "\n".join(rows)
 
 
-def exit_status(verdicts: list[dict[str, Any]], allow_not_run: frozenset[str]) -> int:
+def exit_status(
+    verdicts: list[dict[str, Any]], allow_not_run: frozenset[str], required: frozenset[str]
+) -> int:
     for verdict in verdicts:
         if verdict["status"] in ("failed", "unproven"):
             return 1
-        if verdict["status"] == "not run" and verdict["runner"] not in allow_not_run:
+        if verdict["status"] == "not run" and (
+            verdict["runner"] not in allow_not_run or verdict["id"] in required
+        ):
             return 1
     return 0
 
@@ -719,6 +725,10 @@ def _runners(value: str) -> frozenset[str]:
         allowed = ", ".join(sorted(NOT_RUN_REASONS))
         raise argparse.ArgumentTypeError(f"cannot allow {unknown[0]!r}; use {allowed}")
     return frozenset(runners)
+
+
+def _case_ids(value: str) -> frozenset[str]:
+    return frozenset(value.split(","))
 
 
 class _Once(argparse.Action):
@@ -752,6 +762,14 @@ def _parser() -> argparse.ArgumentParser:
         metavar="RUNNER,...",
         help="runners whose cases may stay `not run` without failing the exit status",
     )
+    parser.add_argument(
+        "--require-run",
+        type=_case_ids,
+        action=_Once,
+        default=None,
+        metavar="CASE,...",
+        help="cases that must have run, whatever --allow-not-run says",
+    )
     return parser
 
 
@@ -766,8 +784,13 @@ def main(arguments: list[str]) -> int:
     except ConformanceError as error:
         print(f"check_provider_conformance: {error}", file=sys.stderr)
         return 2
+    required = options.require_run or frozenset()
+    unknown = sorted(required - {case["id"] for case in manifest["cases"]})
+    if unknown:
+        print(f"check_provider_conformance: {unknown[0]!r} is not a case id", file=sys.stderr)
+        return 2
     print(render(verdicts))
-    return exit_status(verdicts, options.allow_not_run or frozenset())
+    return exit_status(verdicts, options.allow_not_run or frozenset(), required)
 
 
 if __name__ == "__main__":

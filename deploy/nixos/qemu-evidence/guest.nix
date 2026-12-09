@@ -150,13 +150,18 @@ let
         } "$out"
       '';
 
-  # The single-execute provider conformance cases, one row each: the id, the five
+  # The provider conformance cases that the guest runs, one row each: the id, the five
   # ceilings that the committed vector gives all cases (memory, tasks, watchdog ms, output,
   # work area) and the adapter arguments. The vector is the one place the ceilings are written;
   # scripts/check_provider_conformance.py judges the same file.
   providerVector = builtins.fromJSON (
     builtins.readFile (repository + "/crates/pos-conformance/tests/vectors/provider-cases-v1.json")
   );
+  # The acts of the control cases that the evidence driver delivers.
+  guestActs = [
+    "cancel-before-release"
+    "cancel"
+  ];
   providerCeilings = lib.concatMapStringsSep "\t" (name: toString providerVector.ceilings.${name}) [
     "memory_bytes"
     "tasks"
@@ -167,7 +172,7 @@ let
   providerCases = pkgs.writeText "piglor-qemu-evidence-provider-cases" (
     lib.concatMapStrings (
       case:
-      lib.optionalString (case.runner == "single-execute") (
+      lib.optionalString (case.runner == "single-execute" || builtins.elem case.act guestActs) (
         assert lib.assertMsg (builtins.all (
           argument: builtins.match "[^[:space:]]+" argument != null
         ) case.arguments) "provider case ${case.id}: an argument holds white space or is empty";

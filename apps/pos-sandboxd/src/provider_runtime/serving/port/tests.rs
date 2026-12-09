@@ -213,6 +213,7 @@ fn an_output_transfer_to_a_closed_peer_is_broken() -> TestResult {
 /// container, over socket pairs instead of the bound endpoints.
 mod served {
     use std::io::{Read, Write};
+    use std::ops::ControlFlow;
     use std::os::unix::net::UnixStream;
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
@@ -220,10 +221,10 @@ mod served {
     use pos_reference::provider_admission::execution::{ExecutePeer, ExecuteSource};
     use pos_reference::provider_admission::test_support::StagedInstallation;
     use pos_reference::sandbox_provider_protocol::{
-        AdmissionGrant, RequestAuthority, SandboxCancelRequest, SandboxCancelResponse,
-        SandboxCancellationResult, SandboxDescribeResponse, SandboxExecuteRequest,
-        SandboxProviderError, SandboxProviderErrorCode as Code, SandboxProviderResult,
-        SandboxReconcileRequest,
+        AdmissionGrant, RequestAuthority, SandboxCancelRecorded, SandboxCancelRequest,
+        SandboxCancelResponse, SandboxCancellationResult, SandboxDescribeResponse,
+        SandboxExecuteRequest, SandboxProviderError, SandboxProviderErrorCode as Code,
+        SandboxProviderResult, SandboxReconcileRequest,
     };
 
     use super::super::{transfer_output, Transfer};
@@ -957,6 +958,18 @@ mod served {
         Ok(())
     }
 
+    /// The acknowledgement sink of a cancellation that must not report: the
+    /// attempt it names ended, or the request is refused. Any call breaks the
+    /// exchange, so the cancellation no longer answers as expected.
+    fn no_acknowledgement(_: Vec<u8>) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    #[test]
+    fn the_silent_sink_ends_the_exchange_on_any_acknowledgement() {
+        assert_eq!(no_acknowledgement(Vec::new()), ControlFlow::Break(()));
+    }
+
     /// A cancellation of an admitted attempt that awaits its input is
     /// recorded for its ending and waits, holding no lock, for the signed
     /// response that ending gets (ADR-069 R15 §3.6 item 2(a)): its SCY1 `1`
@@ -979,10 +992,68 @@ mod served {
             peer.read_exact(&mut bytes)?;
             let grant = AdmissionGrant::from_canonical_cbor(&bytes)?;
             let request = cancel_request(grant.attempt_id, grant.grant_digest(), 6);
+            let (acknowledged, acknowledgement) = std::sync::mpsc::channel();
+            let identity = (
+                request.request.request_id,
+                request.attempt_id,
+                request.agr1_digest,
+            );
             let cancelling = scope.spawn(move || {
-                port.cancel(&request, (Instant::now() + TIMEOUT, TIMEOUT), (signer, key))
+                port.cancel(
+                    &request,
+                    (Instant::now() + TIMEOUT, TIMEOUT),
+                    (signer, key),
+                    move |bytes| {
+                        acknowledged.send(bytes).ok();
+                        ControlFlow::Continue(())
+                    },
+                )
             });
-            // The cancellation waits while the attempt awaits its input.
+            // The cancellation is acknowledged while the attempt still
+            // awaits its input, before any answer exists.
+            let recorded = SandboxCancelRecorded::from_canonical_cbor(
+                &acknowledgement.recv_timeout(TIMEOUT)?,
+            )?;
+            recorded.verify_signature(key.key())?;
+            assert_eq!(
+                (
+                    recorded.request_id,
+                    recorded.attempt_id,
+                    recorded.agr1_digest
+                ),
+                identity
+            );
+            assert!(!cancelling.is_finished());
+            // A signer that cannot sign under the admitted key acknowledges
+            // nothing and closes execute admission; the attempt
+            // stays cancelled and answers it with nothing as well.
+            assert!(port.open());
+            let foreign = KeyFileRuntimeSigner::from_signing_key(
+                ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+                "foreign".to_owned(),
+            );
+            let faulting_request = cancel_request(grant.attempt_id, grant.grant_digest(), 7);
+            let (silent, silence) = std::sync::mpsc::channel::<Vec<u8>>();
+            let faulting = scope.spawn(move || {
+                port.cancel(
+                    &faulting_request,
+                    (Instant::now() + TIMEOUT, TIMEOUT),
+                    (&foreign, key),
+                    move |bytes| {
+                        silent.send(bytes).ok();
+                        ControlFlow::Continue(())
+                    },
+                )
+            });
+            let closing = Instant::now() + TIMEOUT;
+            while port.open() {
+                assert!(Instant::now() < closing, "admission stayed open");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // The faulted exchange ends at once, with nothing to emit.
+            assert_eq!(faulting.join().map_err(|_| "cancel panicked")?, Err(None));
+            assert!(silence.try_recv().is_err());
+            // The other cancellation waits while the attempt awaits its input.
             std::thread::sleep(Duration::from_millis(100));
             assert!(!cancelling.is_finished());
             peer.shutdown(std::net::Shutdown::Write)?;
@@ -1004,6 +1075,39 @@ mod served {
         })
     }
 
+    /// An acknowledgement that breaks ends the exchange at once: nothing is
+    /// emitted, the attempt is not waited for, admission stays open and the
+    /// ledger entry stands.
+    fn a_broken_acknowledgement_ends_the_exchange(
+        (signer, key): (&KeyFileRuntimeSigner, crate::AdmittedRuntimeKey<'_>),
+    ) -> TestResult {
+        let (_tree, port) = test_port(StagingLimits {
+            aggregate_bytes: 512 * 1024 * 1024,
+        })?;
+        port.lifecycle
+            .granted_for_test([1; 16], [2; 32])
+            .map_err(|error| error.to_string())?;
+        let started = Instant::now();
+        let acknowledged = std::cell::Cell::new(false);
+        assert_eq!(
+            port.cancel(
+                &cancel_request([1; 16], [2; 32], 10),
+                (Instant::now() + TIMEOUT, TIMEOUT),
+                (signer, key),
+                |bytes| {
+                    acknowledged.set(!bytes.is_empty());
+                    ControlFlow::Break(())
+                },
+            ),
+            Err(None)
+        );
+        assert!(acknowledged.get());
+        assert!(started.elapsed() < TIMEOUT / 2);
+        assert!(port.open());
+        assert_eq!(port.lifecycle.control_entries([1; 16]), 1);
+        Ok(())
+    }
+
     /// A cancellation waits for a response still being signed, and gets
     /// `11` once its deadline passes with none.
     fn cancel_waits_for_a_pending_response(
@@ -1022,6 +1126,7 @@ mod served {
                 &cancel_request(pending.attempt_id, pending.agr1_digest, 8),
                 (Instant::now() + Duration::from_millis(50), TIMEOUT),
                 (signer, key),
+                no_acknowledgement,
             ),
             Err(Some(Code::SandboxUnavailable))
         );
@@ -1032,6 +1137,7 @@ mod served {
                 &cancel_request(pending.attempt_id, pending.agr1_digest, 8),
                 (Instant::now() + Duration::from_millis(50), TIMEOUT),
                 (signer, key),
+                no_acknowledgement,
             ),
             Err(Some(Code::CleanupFailed))
         );
@@ -1048,6 +1154,7 @@ mod served {
                     &cancel_request(attempt, digest, 9),
                     (Instant::now() + TIMEOUT, TIMEOUT),
                     (signer, key),
+                    no_acknowledgement,
                 )
             });
             // Retained before or during the wait, the cancellation binds it.
@@ -1098,7 +1205,7 @@ mod served {
         let attempt = identity.attempt_id.ok_or("no attempt")?;
         let request = cancel_request(attempt, stored.agr1_digest(), 3);
         let answered = port
-            .cancel(&request, soon(), (&*signer, key))
+            .cancel(&request, soon(), (&*signer, key), no_acknowledgement)
             .map_err(|code| format!("{code:?}"))?;
         let scy1 = SandboxCancelResponse::from_canonical_cbor(&answered)?;
         scy1.verify_signature(key.key())?;
@@ -1108,7 +1215,7 @@ mod served {
         // An exact repeat gets the same bytes; the SCY1 delivered the
         // response, so a later output timeout keeps it.
         assert_eq!(
-            port.cancel(&request, soon(), (&*signer, key))
+            port.cancel(&request, soon(), (&*signer, key), no_acknowledgement)
                 .map_err(|code| format!("{code:?}"))?,
             answered
         );
@@ -1127,7 +1234,7 @@ mod served {
             request_digest: [5; 32],
         })?;
         assert_eq!(
-            port.cancel(&request, soon(), (&*signer, key)),
+            port.cancel(&request, soon(), (&*signer, key), no_acknowledgement),
             Err(Some(Code::UnknownAttempt))
         );
         // An unknown attempt, and one under another AGR1.
@@ -1135,28 +1242,15 @@ mod served {
             port.cancel(
                 &cancel_request([0x33; 16], [0x34; 32], 4),
                 soon(),
-                (&*signer, key)
+                (&*signer, key),
+                no_acknowledgement
             ),
             Err(Some(Code::UnknownAttempt))
         );
         cancel_waits_for_a_pending_response((&signer, key))?;
+        a_broken_acknowledgement_ends_the_exchange((&signer, key))?;
         let grant =
             cancels_an_attempt_awaiting_its_input(&responder, port, &staged, (&signer, key))?;
-        // A signer that cannot sign under the admitted key emits nothing and
-        // closes execute admission (R9 §5); the response stays delivered.
-        let foreign = KeyFileRuntimeSigner::from_signing_key(
-            ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
-            "foreign".to_owned(),
-        );
-        assert!(port.open());
-        assert_eq!(
-            port.cancel(
-                &cancel_request(grant.attempt_id, grant.grant_digest(), 7),
-                soon(),
-                (&foreign, key)
-            ),
-            Err(None)
-        );
         assert!(!port.open());
         assert!(port
             .lifecycle
@@ -1503,6 +1597,15 @@ mod served {
         Ok(())
     }
 
+    /// The next frame `peer` receives.
+    fn read_one_frame(peer: &mut UnixStream) -> TestResult<Vec<u8>> {
+        let mut prefix = [0; 4];
+        peer.read_exact(&mut prefix)?;
+        let mut frame = vec![0; usize::try_from(u32::from_be_bytes(prefix))?];
+        peer.read_exact(&mut frame)?;
+        Ok(frame)
+    }
+
     /// Spin, within [`TIMEOUT`], until `attempt_id` has a subscribed wait.
     fn await_waiter(port: &ExecutePort, attempt_id: [u8; 16]) -> TestResult {
         let deadline = Instant::now() + TIMEOUT;
@@ -1543,24 +1646,35 @@ mod served {
         let (attempt, grant) = ([0x77; 16], [0x78; 32]);
         port.lifecycle.granted_for_test(attempt, grant)?;
         let cancel = control_record("SCQ1", authority, [0x79; 16], (attempt, grant))?;
-        let (answered, retained) = std::thread::scope(|scope| -> TestResult<_> {
-            let serving = scope.spawn(|| {
-                asked(&cancel, |stream| {
-                    responder.answer(stream, Admission::Answered, None);
-                })
-                .map_err(|error| error.to_string())
-            });
-            // The cancellation waits on the granted attempt, then on its
-            // pending response once it ended.
+        let (server, mut peer) = sent(&framed(&[&cancel])?)?;
+        let (acknowledged, answered, retained) = std::thread::scope(|scope| -> TestResult<_> {
+            let serving = scope.spawn(|| responder.answer(server, Admission::Answered, None));
+            // The cancellation is acknowledged on the connection while the
+            // attempt still awaits its input.
+            let acknowledged = read_one_frame(&mut peer)?;
+            assert!(!serving.is_finished());
+            // Then it waits on the granted attempt, and on its pending
+            // response once it ended.
             await_waiter(port, attempt)?;
             port.lifecycle.end_granted_for_test(attempt, grant)?;
             await_waiter(port, attempt)?;
             let retained = port.lifecycle.sign_for_test(attempt)?;
-            let answered = serving.join().map_err(|_| "serving panicked")??;
-            Ok((answered, retained))
+            let answered = read_frames(&mut peer)?;
+            serving.join().map_err(|_| "serving panicked")?;
+            Ok((acknowledged, answered, retained))
         })?;
+        let recorded = SandboxCancelRecorded::from_canonical_cbor(&acknowledged)?;
+        recorded.verify_signature(responder.key().key())?;
+        assert_eq!(
+            (
+                recorded.request_id,
+                recorded.attempt_id,
+                recorded.agr1_digest
+            ),
+            ([0x79; 16], attempt, grant)
+        );
         let [record] = &answered[..] else {
-            return Err("one SCY1".into());
+            return Err("one SCY1 after the SCA1".into());
         };
         let scy1 = SandboxCancelResponse::from_canonical_cbor(record)?;
         assert_eq!(scy1.result, SandboxCancellationResult::CancelledAndCleaned);

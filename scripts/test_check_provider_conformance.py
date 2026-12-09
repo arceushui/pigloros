@@ -671,6 +671,20 @@ class CommandLineTests(TempTestCase):
         self.assertEqual(self.run_cli("--allow-not-run", "control,admission")[0], 1)
         self.assertEqual(self.run_cli("--allow-not-run", "concurrent,control,admission")[0], 0)
 
+    def test_a_required_case_that_did_not_run_fails_whatever_its_runner_allows(self) -> None:
+        self.passing_directory()
+        status, out, _ = self.run_cli("--allow-not-run", self.ALL, "--require-run", "cancel-before-release")
+        self.assertEqual(status, 1)
+        self.assertIn("not run   cancel-before-release", out)
+        status, _, _ = self.run_cli("--allow-not-run", self.ALL, "--require-run", "filesystem-escape")
+        self.assertEqual(status, 0)
+        status, _, err = self.run_cli("--allow-not-run", self.ALL, "--require-run", "mystery")
+        self.assertEqual(status, 2)
+        self.assertIn("'mystery' is not a case id", err)
+        status, _, err = self.run_cli("--require-run", "filesystem-escape", "--require-run", "x")
+        self.assertEqual(status, 2)
+        self.assertIn("only once", err)
+
     def test_a_leak_fails_the_exit(self) -> None:
         self.passing_directory()
         self.write_case(CASE, leftovers="leak\tunit\tpos-case.service\n")

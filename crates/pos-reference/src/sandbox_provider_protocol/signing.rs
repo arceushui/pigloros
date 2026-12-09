@@ -8,7 +8,7 @@
 //! signing oracle.
 //!
 //! [`RuntimeSigned`] is sealed. Its kinds are a subset of the R9 §5 set, and
-//! a kind joins only when its encoder does: AGR1, RLS1, SDY1, SCY1, SRY1,
+//! a kind joins only when its encoder does: AGR1, RLS1, SDY1, SCA1, SCY1, SRY1,
 //! SPE1, RCA1, SAU1, SPR1 and SPY1 now. RQE1, KOE1, TME1 and RDY1 never do.
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -105,6 +105,21 @@ impl runtime_signed_sealed::Sealed for Scy1 {}
 impl RuntimeSigned for Scy1 {
     const MAGIC: &'static str = "SCY1";
     type Body = super::SandboxCancelResponseFields;
+
+    fn key_id(body: &Self::Body) -> &str {
+        &body.runtime_attestation_key_id
+    }
+}
+
+/// SCA1, the signed record that a cancellation was recorded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Sca1 {}
+
+impl runtime_signed_sealed::Sealed for Sca1 {}
+
+impl RuntimeSigned for Sca1 {
+    const MAGIC: &'static str = "SCA1";
+    type Body = super::SandboxCancelRecordedFields;
 
     fn key_id(body: &Self::Body) -> &str {
         &body.runtime_attestation_key_id

@@ -6,6 +6,7 @@
 mod cases {
 
     use std::fs::{self, File};
+    use std::ops::ControlFlow;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3377,6 +3378,365 @@ mod cases {
             Ok(())
         }
 
+        /// A cancellation that takes effect on an attempt awaiting its input
+        /// reports it, holding no lock, before it waits for the attempt's
+        /// ending; an exact repeat reports it again.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancellation_reports_itself_recorded_before_it_waits_for_the_input() -> TestResult
+        {
+            let runtime = Runtime::new()?;
+            runtime.lifecycle.granted_for_test([1; 16], grant(1))?;
+            let calls = std::cell::Cell::new(0_u32);
+            let awaiting = std::cell::Cell::new(false);
+            let cancel = cancel_with(1, 0x61);
+            let report = || {
+                calls.set(calls.get() + 1);
+                awaiting.set(matches!(
+                    lock(&runtime.lifecycle.attempts).get(&[1; 16]),
+                    Some(Slot::Granted {
+                        cancel: Some(CancelSource::CancelRequest),
+                        ..
+                    })
+                ));
+                ControlFlow::Continue(())
+            };
+            let bound = runtime.lifecycle.cancel_and_bind(
+                &cancel,
+                Instant::now() + Duration::from_millis(10),
+                Duration::from_secs(5),
+                report,
+            );
+            let settle = async {
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(calls.get(), 1);
+                assert!(awaiting.get());
+                let repeated = tokio::time::timeout(
+                    Duration::from_millis(5),
+                    runtime.lifecycle.cancel_and_bind(
+                        &cancel,
+                        Instant::now(),
+                        Duration::from_secs(5),
+                        || {
+                            calls.set(calls.get() + 1);
+                            ControlFlow::Continue(())
+                        },
+                    ),
+                )
+                .await;
+                assert!(repeated.is_err());
+                assert_eq!(calls.get(), 2);
+                let ended: EndedAttempt<()> = runtime.lifecycle.record_failed(&FakeFailed(1))?;
+                assert_eq!(ended.cancel_source(), Some(CancelSource::CancelRequest));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                runtime.lifecycle.sign_for_test([1; 16])
+            };
+            let (bound, signed) = tokio::join!(bound, settle);
+            let (result, response) = bound?.ok_or("the exchange ended")?;
+            assert_eq!(result, SandboxCancellationResult::CancelledAndCleaned);
+            assert!(Arc::ptr_eq(&response, &signed?));
+            Ok(())
+        }
+
+        /// A cancellation that signals a running attempt reports itself
+        /// before it waits for the run to end, holding no lock.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancellation_reports_itself_signalled_before_it_waits_for_a_run() -> TestResult {
+            let runtime = Runtime::new()?;
+            let fixture =
+                TeardownFixture::new(1, TeardownStop::Empty, TeardownReset::Unload).await?;
+            let steps = FixtureSteps::over(&fixture.transport, fixture.bound)
+                .behaving(Behaviour::RunsUntilCancelled);
+            let owned = runtime.lifecycle.admit_granted(FakeInput::new(1))?;
+            let calls = std::cell::Cell::new(0_u32);
+            let running = std::cell::Cell::new(false);
+            let request = cancel_with(1, 0x61);
+            let cancel = async {
+                steps.executing().await;
+                runtime
+                    .lifecycle
+                    .cancel_and_bind(
+                        &request,
+                        Instant::now() + Duration::from_mins(1),
+                        Duration::from_secs(5),
+                        || {
+                            calls.set(calls.get() + 1);
+                            running.set(matches!(
+                                lock(&runtime.lifecycle.attempts).get(&[1; 16]),
+                                Some(Slot::Running { started: true, .. })
+                            ));
+                            ControlFlow::Continue(())
+                        },
+                    )
+                    .await
+            };
+            let run = async {
+                let ended = Box::pin(owned.run_with(&steps, (), budget()?)).await;
+                let signed = runtime.lifecycle.sign_for_test([1; 16])?;
+                TestResult::Ok((ended, signed))
+            };
+            let (bound, ran) = tokio::join!(cancel, run);
+            ran?;
+            bound?;
+            assert_eq!(calls.get(), 1);
+            assert!(running.get());
+            Ok(())
+        }
+
+        /// Every cancellation that reports itself recorded is in the ledger
+        /// already, so the cap refuses before a report, never after one.
+        #[tokio::test(start_paused = true)]
+        async fn a_reported_cancellation_is_never_refused_by_the_request_cap() -> TestResult {
+            let runtime = Runtime::new()?;
+            runtime.lifecycle.granted_for_test([1; 16], grant(1))?;
+            let before = runtime.lifecycle.control_entries([1; 16]);
+            let calls = std::cell::Cell::new(0_u8);
+            let mut refused = None;
+            for n in 0x61..0x80 {
+                let request = cancel_with(1, n);
+                let cancelling = runtime.lifecycle.cancel_and_bind(
+                    &request,
+                    Instant::now(),
+                    Duration::from_secs(5),
+                    || {
+                        calls.set(calls.get() + 1);
+                        ControlFlow::Continue(())
+                    },
+                );
+                match tokio::time::timeout(Duration::from_millis(5), cancelling).await {
+                    Err(_) => {}
+                    Ok(answer) => {
+                        refused = Some(answer.map(|_| ()));
+                        break;
+                    }
+                }
+            }
+            assert!(matches!(
+                refused,
+                Some(Err(AttemptLifecycleError::ControlRequestsExhausted))
+            ));
+            assert!(calls.get() >= 1);
+            assert_eq!(
+                runtime.lifecycle.control_entries([1; 16]),
+                before + calls.get()
+            );
+            Ok(())
+        }
+
+        /// A cancellation that took effect keeps its ledger entry when its
+        /// answer is refused afterwards, and an exact repeat is answered by
+        /// the same refusal, never as exhausted or conflicting.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancellation_refused_at_bind_keeps_its_entry() -> TestResult {
+            let runtime = Runtime::new()?;
+            runtime.lifecycle.granted_for_test([1; 16], grant(1))?;
+            let before = runtime.lifecycle.control_entries([1; 16]);
+            let cancel = cancel_with(1, 0x61);
+            let cancelling = runtime.lifecycle.cancel_and_bind(
+                &cancel,
+                Instant::now() + Duration::from_millis(50),
+                Duration::from_secs(5),
+                || ControlFlow::Continue(()),
+            );
+            let settle = async {
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                runtime
+                    .lifecycle
+                    .record_failed(&FakeFailed(1))
+                    .map(|_: EndedAttempt<()>| ())
+            };
+            let (bound, ended) = tokio::join!(cancelling, settle);
+            ended?;
+            assert!(matches!(bound, Err(AttemptLifecycleError::ResponsePending)));
+            assert_eq!(runtime.lifecycle.control_entries([1; 16]), before + 1);
+            let repeated = runtime
+                .lifecycle
+                .cancel_and_bind(&cancel, Instant::now(), Duration::ZERO, || {
+                    ControlFlow::Continue(())
+                })
+                .await;
+            assert!(matches!(
+                repeated,
+                Err(AttemptLifecycleError::ResponsePending)
+            ));
+            assert_eq!(runtime.lifecycle.control_entries([1; 16]), before + 1);
+            Ok(())
+        }
+
+        /// Two cancellations that share a request ID but not their bytes:
+        /// only the first reports itself recorded, the other conflicts.
+        #[tokio::test(start_paused = true)]
+        async fn a_conflicting_request_id_is_refused_before_any_report() -> TestResult {
+            let runtime = Runtime::new()?;
+            runtime.lifecycle.granted_for_test([1; 16], grant(1))?;
+            let calls = std::cell::Cell::new(0_u8);
+            let first = cancel_with(1, 0x61);
+            let mut second = cancel_with(1, 0x61);
+            second.request_digest = [0x77; 32];
+            let (first, second) = tokio::join!(
+                tokio::time::timeout(
+                    Duration::from_millis(5),
+                    runtime.lifecycle.cancel_and_bind(
+                        &first,
+                        Instant::now(),
+                        Duration::from_secs(5),
+                        || {
+                            calls.set(calls.get() + 1);
+                            ControlFlow::Continue(())
+                        },
+                    ),
+                ),
+                tokio::time::timeout(
+                    Duration::from_millis(5),
+                    runtime.lifecycle.cancel_and_bind(
+                        &second,
+                        Instant::now(),
+                        Duration::from_secs(5),
+                        || {
+                            calls.set(calls.get() + 1);
+                            ControlFlow::Continue(())
+                        },
+                    ),
+                ),
+            );
+            assert!(first.is_err());
+            assert!(matches!(
+                second,
+                Ok(Err(AttemptLifecycleError::RequestConflict))
+            ));
+            assert_eq!(calls.get(), 1);
+            Ok(())
+        }
+
+        /// An attempt that already ended, an unknown one and a request the
+        /// ledger refuses report nothing.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancellation_that_changes_nothing_reports_nothing() -> TestResult {
+            let runtime = ended_pending(1)?;
+            runtime.lifecycle.sign_for_test([1; 16])?;
+            let calls = std::cell::Cell::new(0_u32);
+            let report = || {
+                calls.set(calls.get() + 1);
+                ControlFlow::Continue(())
+            };
+            let soon = || Instant::now() + Duration::from_millis(10);
+            let interval = Duration::from_secs(5);
+            let (result, _) = runtime
+                .lifecycle
+                .cancel_and_bind(&cancel_with(1, 0x61), soon(), interval, report)
+                .await?
+                .ok_or("the exchange ended")?;
+            assert_eq!(result, SandboxCancellationResult::AlreadyTerminal);
+            assert!(matches!(
+                runtime
+                    .lifecycle
+                    .cancel_and_bind(&cancel_with(9, 0x62), soon(), interval, report)
+                    .await,
+                Err(AttemptLifecycleError::UnknownAttempt)
+            ));
+            let mut conflicting = cancel_with(1, 0x61);
+            conflicting.request_digest = [0x77; 32];
+            assert!(matches!(
+                runtime
+                    .lifecycle
+                    .cancel_and_bind(&conflicting, soon(), interval, report)
+                    .await,
+                Err(AttemptLifecycleError::RequestConflict)
+            ));
+            assert_eq!(calls.get(), 0);
+            Ok(())
+        }
+
+        /// A report that breaks ends the exchange on an attempt awaiting its
+        /// input: nothing is waited for, the ledger entry stands, and an exact
+        /// repeat reports again without a second entry.
+        #[tokio::test(start_paused = true)]
+        async fn a_broken_report_ends_the_exchange_and_the_entry_stands() -> TestResult {
+            let runtime = Runtime::new()?;
+            runtime.lifecycle.granted_for_test([1; 16], grant(1))?;
+            let before = runtime.lifecycle.control_entries([1; 16]);
+            let cancel = cancel_with(1, 0x61);
+            let counted = std::cell::Cell::new(0_u32);
+            let calls = &counted;
+            let report = |flow: ControlFlow<()>| {
+                move || {
+                    calls.set(calls.get() + 1);
+                    flow
+                }
+            };
+            let ended = runtime
+                .lifecycle
+                .cancel_and_bind(
+                    &cancel,
+                    Instant::now() + Duration::from_mins(1),
+                    Duration::from_secs(5),
+                    report(ControlFlow::Break(())),
+                )
+                .await?;
+            assert!(ended.is_none());
+            assert_eq!(calls.get(), 1);
+            assert_eq!(runtime.lifecycle.control_entries([1; 16]), before + 1);
+            let repeated = tokio::time::timeout(
+                Duration::from_millis(5),
+                runtime.lifecycle.cancel_and_bind(
+                    &cancel,
+                    Instant::now() + Duration::from_mins(1),
+                    Duration::from_secs(5),
+                    report(ControlFlow::Continue(())),
+                ),
+            )
+            .await;
+            assert!(repeated.is_err());
+            assert_eq!(calls.get(), 2);
+            assert_eq!(runtime.lifecycle.control_entries([1; 16]), before + 1);
+            Ok(())
+        }
+
+        /// A report that breaks on a running attempt does not wait for the run
+        /// to end, and leaves its response undelivered.
+        #[tokio::test(start_paused = true)]
+        async fn a_broken_report_does_not_wait_for_a_run_or_deliver_its_response() -> TestResult {
+            let runtime = Runtime::new()?;
+            let fixture =
+                TeardownFixture::new(1, TeardownStop::Empty, TeardownReset::Unload).await?;
+            let steps = FixtureSteps::over(&fixture.transport, fixture.bound)
+                .behaving(Behaviour::RunsUntilCancelled);
+            let owned = runtime.lifecycle.admit_granted(FakeInput::new(1))?;
+            let request = cancel_with(1, 0x61);
+            let cancel = async {
+                steps.executing().await;
+                let ended = runtime
+                    .lifecycle
+                    .cancel_and_bind(
+                        &request,
+                        Instant::now() + Duration::from_mins(1),
+                        Duration::from_secs(5),
+                        || ControlFlow::Break(()),
+                    )
+                    .await;
+                let running = matches!(
+                    lock(&runtime.lifecycle.attempts).get(&[1; 16]),
+                    Some(Slot::Running { .. })
+                );
+                (ended.map(|ended| ended.is_none()), running)
+            };
+            let run = async {
+                let ended = Box::pin(owned.run_with(&steps, (), budget()?)).await;
+                let signed = runtime.lifecycle.sign_for_test([1; 16])?;
+                TestResult::Ok((ended, signed))
+            };
+            let (cancelled, ran) = tokio::join!(cancel, run);
+            let (_, signed) = ran?;
+            assert!(cancelled.0.is_ok_and(|ended| ended));
+            assert!(cancelled.1);
+            assert!(!signed.delivered());
+            assert_eq!(runtime.lifecycle.control_entries([1; 16]), 1);
+            Ok(())
+        }
+
         /// Invariant 10: an unproved attempt and a reconciled one are
         /// refused by the binding as well.
         #[tokio::test(start_paused = true)]
@@ -3572,7 +3932,9 @@ mod cases {
                 steps.executing().await;
                 runtime
                     .lifecycle
-                    .cancel_and_bind(&request, until, Duration::from_secs(5))
+                    .cancel_and_bind(&request, until, Duration::from_secs(5), || {
+                        ControlFlow::Continue(())
+                    })
                     .await
             };
             let run = async {
@@ -3586,7 +3948,7 @@ mod cases {
             let (bound, ran) = tokio::join!(cancel, run);
             let (ended, signed) = ran?;
             cleaned(&ended)?;
-            let (result, response) = bound?;
+            let (result, response) = bound?.ok_or("the exchange ended")?;
             assert_eq!(result, SandboxCancellationResult::CancelledAndCleaned);
             assert!(Arc::ptr_eq(&response, &signed));
             assert!(signed.delivered());
