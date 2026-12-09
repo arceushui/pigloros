@@ -213,6 +213,7 @@ fn an_output_transfer_to_a_closed_peer_is_broken() -> TestResult {
 /// container, over socket pairs instead of the bound endpoints.
 mod served {
     use std::io::{Read, Write};
+    use std::ops::ControlFlow;
     use std::os::unix::net::UnixStream;
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
@@ -958,10 +959,15 @@ mod served {
     }
 
     /// The acknowledgement sink of a cancellation that must not report: the
-    /// attempt it names ended, or the request is refused.
-    fn no_acknowledgement(bytes: Vec<u8>) {
-        assert!(bytes.is_empty(), "unexpected acknowledgement");
-        drop(bytes);
+    /// attempt it names ended, or the request is refused. Any call breaks the
+    /// exchange, so the cancellation no longer answers as expected.
+    fn no_acknowledgement(_: Vec<u8>) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    #[test]
+    fn the_silent_sink_ends_the_exchange_on_any_acknowledgement() {
+        assert_eq!(no_acknowledgement(Vec::new()), ControlFlow::Break(()));
     }
 
     /// A cancellation of an admitted attempt that awaits its input is
@@ -999,6 +1005,7 @@ mod served {
                     (signer, key),
                     move |bytes| {
                         acknowledged.send(bytes).ok();
+                        ControlFlow::Continue(())
                     },
                 )
             });
@@ -1034,6 +1041,7 @@ mod served {
                     (&foreign, key),
                     move |bytes| {
                         silent.send(bytes).ok();
+                        ControlFlow::Continue(())
                     },
                 )
             });
@@ -1042,17 +1050,17 @@ mod served {
                 assert!(Instant::now() < closing, "admission stayed open");
                 std::thread::sleep(Duration::from_millis(10));
             }
+            // The faulted exchange ends at once, with nothing to emit.
+            assert_eq!(faulting.join().map_err(|_| "cancel panicked")?, Err(None));
             assert!(silence.try_recv().is_err());
-            // The cancellation waits while the attempt awaits its input.
+            // The other cancellation waits while the attempt awaits its input.
             std::thread::sleep(Duration::from_millis(100));
             assert!(!cancelling.is_finished());
-            assert!(!faulting.is_finished());
             peer.shutdown(std::net::Shutdown::Write)?;
             let mut rest = Vec::new();
             peer.read_to_end(&mut rest)?;
             assert!(!rest.is_empty());
             serving.join().map_err(|_| "serving panicked")?;
-            assert_eq!(faulting.join().map_err(|_| "cancel panicked")?, Err(None));
             let answered = cancelling
                 .join()
                 .map_err(|_| "cancel panicked")?
@@ -1065,6 +1073,39 @@ mod served {
             assert_eq!(scy1.terminal_spy1_digest, stored.terminal_digests().0);
             Ok(grant)
         })
+    }
+
+    /// An acknowledgement that breaks ends the exchange at once: nothing is
+    /// emitted, the attempt is not waited for, admission stays open and the
+    /// ledger entry stands.
+    fn a_broken_acknowledgement_ends_the_exchange(
+        (signer, key): (&KeyFileRuntimeSigner, crate::AdmittedRuntimeKey<'_>),
+    ) -> TestResult {
+        let (_tree, port) = test_port(StagingLimits {
+            aggregate_bytes: 512 * 1024 * 1024,
+        })?;
+        port.lifecycle
+            .granted_for_test([1; 16], [2; 32])
+            .map_err(|error| error.to_string())?;
+        let started = Instant::now();
+        let acknowledged = std::cell::Cell::new(false);
+        assert_eq!(
+            port.cancel(
+                &cancel_request([1; 16], [2; 32], 10),
+                (Instant::now() + TIMEOUT, TIMEOUT),
+                (signer, key),
+                |bytes| {
+                    acknowledged.set(!bytes.is_empty());
+                    ControlFlow::Break(())
+                },
+            ),
+            Err(None)
+        );
+        assert!(acknowledged.get());
+        assert!(started.elapsed() < TIMEOUT / 2);
+        assert!(port.open());
+        assert_eq!(port.lifecycle.control_entries([1; 16]), 1);
+        Ok(())
     }
 
     /// A cancellation waits for a response still being signed, and gets
@@ -1207,6 +1248,7 @@ mod served {
             Err(Some(Code::UnknownAttempt))
         );
         cancel_waits_for_a_pending_response((&signer, key))?;
+        a_broken_acknowledgement_ends_the_exchange((&signer, key))?;
         let grant =
             cancels_an_attempt_awaiting_its_input(&responder, port, &staged, (&signer, key))?;
         assert!(!port.open());

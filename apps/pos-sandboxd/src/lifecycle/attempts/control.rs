@@ -17,7 +17,9 @@
 //! the slot, holding no lock: while the attempt is active, until it ended
 //! (within the run's own deadlines), then for its signed response within
 //! one control interval. The SCY1 binds the retained signed response, which
-//! the binding marks delivered under the attempts lock.
+//! the binding marks delivered under the attempts lock. A cancellation whose
+//! acknowledgement ends the exchange waits for nothing and binds nothing: its
+//! ledger entry stands and its response stays undelivered.
 //!
 //! A reconcile succeeds only for an attempt that ended with its cleanup
 //! proved, or with nothing committed, and whose signed terminal response is
@@ -28,6 +30,7 @@
 //! successor and no further SPY1 write can follow. A later reconcile replays
 //! the same bytes.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -207,9 +210,13 @@ impl<I> AttemptLifecycle<I> {
         &self,
         request: &SandboxCancelRequest,
     ) -> Result<SandboxCancellationResult, AttemptLifecycleError> {
-        self.cancelled(request, || {})
+        self.cancelled(request, || ControlFlow::Continue(()))
             .await
-            .map(|(result, _)| result)
+            .map(|cancelled| {
+                cancelled.map_or(SandboxCancellationResult::AlreadyTerminal, |(result, _)| {
+                    result
+                })
+            })
     }
 
     /// [`Self::cancel`], then [`Self::bind_cancel`]: the SCY1 result and the
@@ -222,7 +229,10 @@ impl<I> AttemptLifecycle<I> {
     /// ledger in the same hold of the attempts lock, before any wait for its
     /// end. It does not run for an attempt that already ended, or for a
     /// request the ledger refuses, so the binding afterwards only replays
-    /// what is recorded.
+    /// what is recorded. When it breaks, the exchange is over: the
+    /// cancellation and its ledger entry stand, nothing is waited for or
+    /// bound, no response is marked delivered and `None` is returned. An
+    /// exact repeat is then answered from the current state.
     ///
     /// # Errors
     /// Those of [`Self::cancel`] and [`Self::bind_cancel`].
@@ -231,9 +241,12 @@ impl<I> AttemptLifecycle<I> {
         request: &SandboxCancelRequest,
         until: Instant,
         interval: Duration,
-        recorded: impl FnOnce(),
-    ) -> Result<(SandboxCancellationResult, Arc<RetainedResponse>), AttemptLifecycleError> {
-        let (result, waited) = self.cancelled(request, recorded).await?;
+        recorded: impl FnOnce() -> ControlFlow<()>,
+    ) -> Result<Option<(SandboxCancellationResult, Arc<RetainedResponse>)>, AttemptLifecycleError>
+    {
+        let Some((result, waited)) = self.cancelled(request, recorded).await? else {
+            return Ok(None);
+        };
         let until = if waited {
             Instant::now() + interval
         } else {
@@ -241,29 +254,29 @@ impl<I> AttemptLifecycle<I> {
         };
         self.bind_cancel(request, until, interval)
             .await
-            .map(|response| (result, response))
+            .map(|response| Some((result, response)))
     }
 
     /// The cancellation of `request`, and whether it waited for a started
-    /// run to end. `recorded` runs once for a live attempt, after the
-    /// cancellation took effect under the attempts lock and before the wait.
+    /// run to end; `None` when `recorded` broke. `recorded` runs once for a
+    /// live attempt, after the cancellation took effect under the attempts
+    /// lock and before the wait.
     async fn cancelled(
         &self,
         request: &SandboxCancelRequest,
-        recorded: impl FnOnce(),
-    ) -> Result<(SandboxCancellationResult, bool), AttemptLifecycleError> {
+        recorded: impl FnOnce() -> ControlFlow<()>,
+    ) -> Result<Option<(SandboxCancellationResult, bool)>, AttemptLifecycleError> {
+        let cancelled = SandboxCancellationResult::CancelledAndCleaned;
         match self.signal_and_record(request)? {
-            Signalled::Terminal => Ok((SandboxCancellationResult::AlreadyTerminal, false)),
-            Signalled::Recorded => {
-                recorded();
-                Ok((SandboxCancellationResult::CancelledAndCleaned, false))
-            }
-            Signalled::Running(ended) => {
-                recorded();
-                self.await_clean_end(request.attempt_id, ended)
+            Signalled::Terminal => Ok(Some((SandboxCancellationResult::AlreadyTerminal, false))),
+            Signalled::Recorded => Ok(recorded().is_continue().then_some((cancelled, false))),
+            Signalled::Running(ended) => match recorded() {
+                ControlFlow::Break(()) => Ok(None),
+                ControlFlow::Continue(()) => self
+                    .await_clean_end(request.attempt_id, ended)
                     .await
-                    .map(|()| (SandboxCancellationResult::CancelledAndCleaned, true))
-            }
+                    .map(|()| Some((cancelled, true))),
+            },
         }
     }
 

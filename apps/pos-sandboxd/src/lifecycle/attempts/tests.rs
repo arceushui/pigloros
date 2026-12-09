@@ -6,6 +6,7 @@
 mod cases {
 
     use std::fs::{self, File};
+    use std::ops::ControlFlow;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3241,6 +3242,7 @@ mod cases {
                         ..
                     })
                 ));
+                ControlFlow::Continue(())
             };
             let bound = runtime.lifecycle.cancel_and_bind(
                 &cancel,
@@ -3260,7 +3262,10 @@ mod cases {
                         &cancel,
                         Instant::now(),
                         Duration::from_secs(5),
-                        || calls.set(calls.get() + 1),
+                        || {
+                            calls.set(calls.get() + 1);
+                            ControlFlow::Continue(())
+                        },
                     ),
                 )
                 .await;
@@ -3272,7 +3277,7 @@ mod cases {
                 runtime.lifecycle.sign_for_test([1; 16])
             };
             let (bound, signed) = tokio::join!(bound, settle);
-            let (result, response) = bound?;
+            let (result, response) = bound?.ok_or("the exchange ended")?;
             assert_eq!(result, SandboxCancellationResult::CancelledAndCleaned);
             assert!(Arc::ptr_eq(&response, &signed?));
             Ok(())
@@ -3305,6 +3310,7 @@ mod cases {
                                 lock(&runtime.lifecycle.attempts).get(&[1; 16]),
                                 Some(Slot::Running { started: true, .. })
                             ));
+                            ControlFlow::Continue(())
                         },
                     )
                     .await
@@ -3337,7 +3343,10 @@ mod cases {
                     &request,
                     Instant::now(),
                     Duration::from_secs(5),
-                    || calls.set(calls.get() + 1),
+                    || {
+                        calls.set(calls.get() + 1);
+                        ControlFlow::Continue(())
+                    },
                 );
                 match tokio::time::timeout(Duration::from_millis(5), cancelling).await {
                     Err(_) => {}
@@ -3372,7 +3381,7 @@ mod cases {
                 &cancel,
                 Instant::now() + Duration::from_millis(50),
                 Duration::from_secs(5),
-                || {},
+                || ControlFlow::Continue(()),
             );
             let settle = async {
                 for _ in 0..4 {
@@ -3389,7 +3398,9 @@ mod cases {
             assert_eq!(runtime.lifecycle.control_entries([1; 16]), before + 1);
             let repeated = runtime
                 .lifecycle
-                .cancel_and_bind(&cancel, Instant::now(), Duration::ZERO, || {})
+                .cancel_and_bind(&cancel, Instant::now(), Duration::ZERO, || {
+                    ControlFlow::Continue(())
+                })
                 .await;
             assert!(matches!(
                 repeated,
@@ -3416,7 +3427,10 @@ mod cases {
                         &first,
                         Instant::now(),
                         Duration::from_secs(5),
-                        || calls.set(calls.get() + 1),
+                        || {
+                            calls.set(calls.get() + 1);
+                            ControlFlow::Continue(())
+                        },
                     ),
                 ),
                 tokio::time::timeout(
@@ -3425,7 +3439,10 @@ mod cases {
                         &second,
                         Instant::now(),
                         Duration::from_secs(5),
-                        || calls.set(calls.get() + 1),
+                        || {
+                            calls.set(calls.get() + 1);
+                            ControlFlow::Continue(())
+                        },
                     ),
                 ),
             );
@@ -3445,13 +3462,17 @@ mod cases {
             let runtime = ended_pending(1)?;
             runtime.lifecycle.sign_for_test([1; 16])?;
             let calls = std::cell::Cell::new(0_u32);
-            let report = || calls.set(calls.get() + 1);
+            let report = || {
+                calls.set(calls.get() + 1);
+                ControlFlow::Continue(())
+            };
             let soon = || Instant::now() + Duration::from_millis(10);
             let interval = Duration::from_secs(5);
             let (result, _) = runtime
                 .lifecycle
                 .cancel_and_bind(&cancel_with(1, 0x61), soon(), interval, report)
-                .await?;
+                .await?
+                .ok_or("the exchange ended")?;
             assert_eq!(result, SandboxCancellationResult::AlreadyTerminal);
             assert!(matches!(
                 runtime
@@ -3470,6 +3491,93 @@ mod cases {
                 Err(AttemptLifecycleError::RequestConflict)
             ));
             assert_eq!(calls.get(), 0);
+            Ok(())
+        }
+
+        /// A report that breaks ends the exchange on an attempt awaiting its
+        /// input: nothing is waited for, the ledger entry stands, and an exact
+        /// repeat reports again without a second entry.
+        #[tokio::test(start_paused = true)]
+        async fn a_broken_report_ends_the_exchange_and_the_entry_stands() -> TestResult {
+            let runtime = Runtime::new()?;
+            runtime.lifecycle.granted_for_test([1; 16], grant(1))?;
+            let before = runtime.lifecycle.control_entries([1; 16]);
+            let cancel = cancel_with(1, 0x61);
+            let counted = std::cell::Cell::new(0_u32);
+            let calls = &counted;
+            let report = |flow: ControlFlow<()>| {
+                move || {
+                    calls.set(calls.get() + 1);
+                    flow
+                }
+            };
+            let ended = runtime
+                .lifecycle
+                .cancel_and_bind(
+                    &cancel,
+                    Instant::now() + Duration::from_mins(1),
+                    Duration::from_secs(5),
+                    report(ControlFlow::Break(())),
+                )
+                .await?;
+            assert!(ended.is_none());
+            assert_eq!(calls.get(), 1);
+            assert_eq!(runtime.lifecycle.control_entries([1; 16]), before + 1);
+            let repeated = tokio::time::timeout(
+                Duration::from_millis(5),
+                runtime.lifecycle.cancel_and_bind(
+                    &cancel,
+                    Instant::now() + Duration::from_mins(1),
+                    Duration::from_secs(5),
+                    report(ControlFlow::Continue(())),
+                ),
+            )
+            .await;
+            assert!(repeated.is_err());
+            assert_eq!(calls.get(), 2);
+            assert_eq!(runtime.lifecycle.control_entries([1; 16]), before + 1);
+            Ok(())
+        }
+
+        /// A report that breaks on a running attempt does not wait for the run
+        /// to end, and leaves its response undelivered.
+        #[tokio::test(start_paused = true)]
+        async fn a_broken_report_does_not_wait_for_a_run_or_deliver_its_response() -> TestResult {
+            let runtime = Runtime::new()?;
+            let fixture =
+                TeardownFixture::new(1, TeardownStop::Empty, TeardownReset::Unload).await?;
+            let steps = FixtureSteps::over(&fixture.transport, fixture.bound)
+                .behaving(Behaviour::RunsUntilCancelled);
+            let owned = runtime.lifecycle.admit_granted(FakeInput::new(1))?;
+            let request = cancel_with(1, 0x61);
+            let cancel = async {
+                steps.executing().await;
+                let ended = runtime
+                    .lifecycle
+                    .cancel_and_bind(
+                        &request,
+                        Instant::now() + Duration::from_mins(1),
+                        Duration::from_secs(5),
+                        || ControlFlow::Break(()),
+                    )
+                    .await;
+                let running = matches!(
+                    lock(&runtime.lifecycle.attempts).get(&[1; 16]),
+                    Some(Slot::Running { .. })
+                );
+                (ended.map(|ended| ended.is_none()), running)
+            };
+            let run = async {
+                let ended = Box::pin(owned.run_with(&steps, (), budget()?)).await;
+                let signed = runtime.lifecycle.sign_for_test([1; 16])?;
+                TestResult::Ok((ended, signed))
+            };
+            let (cancelled, ran) = tokio::join!(cancel, run);
+            let (_, signed) = ran?;
+            assert!(cancelled.0.is_ok_and(|ended| ended));
+            assert!(cancelled.1);
+            assert!(!signed.delivered());
+            assert_eq!(runtime.lifecycle.control_entries([1; 16]), 1);
             Ok(())
         }
 
@@ -3668,7 +3776,9 @@ mod cases {
                 steps.executing().await;
                 runtime
                     .lifecycle
-                    .cancel_and_bind(&request, until, Duration::from_secs(5), || {})
+                    .cancel_and_bind(&request, until, Duration::from_secs(5), || {
+                        ControlFlow::Continue(())
+                    })
                     .await
             };
             let run = async {
@@ -3682,7 +3792,7 @@ mod cases {
             let (bound, ran) = tokio::join!(cancel, run);
             let (ended, signed) = ran?;
             cleaned(&ended)?;
-            let (result, response) = bound?;
+            let (result, response) = bound?.ok_or("the exchange ended")?;
             assert_eq!(result, SandboxCancellationResult::CancelledAndCleaned);
             assert!(Arc::ptr_eq(&response, &signed));
             assert!(signed.delivered());

@@ -51,7 +51,9 @@
 //! A cancel of an ended attempt, and a refusal with no acknowledgement before
 //! it, gets the one answer frame; a refusal after an SCA1 follows it.
 //! The SCA1 is written inside the control place the cancel already holds, so
-//! the control pool bound is unchanged.
+//! the control pool bound is unchanged. An SCA1 that cannot be signed or
+//! written ends the exchange at once, releasing the place without waiting for
+//! the attempt; the cancellation stays recorded.
 //!
 //! A root control connection is answered by the one
 //! [`super::RevocationUpdateResponder`] (R11 §8), on the acceptor itself:
@@ -70,6 +72,7 @@
 //! remove their own leaves when serving ends on a listener-invariant failure.
 
 use std::io::{self, Read, Write};
+use std::ops::ControlFlow;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -750,12 +753,17 @@ impl<'a> Responder<'a> {
 
     /// Write the interim record `bytes` as one frame under its own deadline,
     /// leaving the exchange open for the answer. A frame that cannot be
-    /// written closes the exchange, so no later frame follows a broken one.
-    fn write_interim(stream: &UnixStream, bytes: &[u8]) {
+    /// written closes the exchange and breaks, so no later frame follows a
+    /// broken one.
+    fn write_interim(stream: &UnixStream, bytes: &[u8]) -> ControlFlow<()> {
         let mut writing = Deadlined::new(stream, RESPONSE_DEADLINE);
-        if control_framing::write_frame(&mut writing, bytes, FRAME_LIMIT).is_err() {
-            stream.shutdown(std::net::Shutdown::Both).ok();
-        }
+        control_framing::write_frame(&mut writing, bytes, FRAME_LIMIT).map_or_else(
+            |_| {
+                stream.shutdown(std::net::Shutdown::Both).ok();
+                ControlFlow::Break(())
+            },
+            |()| ControlFlow::Continue(()),
+        )
     }
 
     /// Write `response`, if any, under its own deadline, then send server

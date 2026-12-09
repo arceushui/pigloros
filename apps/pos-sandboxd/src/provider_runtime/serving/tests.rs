@@ -5,6 +5,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
+use std::ops::ControlFlow;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
@@ -1028,7 +1029,10 @@ fn an_interim_frame_is_written_and_leaves_the_exchange_open() -> TestResult {
     let (local, mut peer) = UnixStream::pair()?;
     peer.set_read_timeout(Some(Duration::from_secs(5)))?;
     peer.shutdown(std::net::Shutdown::Write)?;
-    Responder::write_interim(&local, b"interim");
+    assert_eq!(
+        Responder::write_interim(&local, b"interim"),
+        ControlFlow::Continue(())
+    );
     Responder::conclude(&local, Some(b"answer".to_vec()));
     let mut received = Vec::new();
     peer.read_to_end(&mut received)?;
@@ -1049,12 +1053,26 @@ fn an_interim_frame_that_cannot_be_written_closes_the_exchange() -> TestResult {
     let mut sender = &local;
     while sender.write(&[0; 4096]).is_ok() {}
     local.set_nonblocking(false)?;
-    Responder::write_interim(&local, &[1; 190]);
+    assert_eq!(
+        Responder::write_interim(&local, &[1; 190]),
+        ControlFlow::Break(())
+    );
     // Whatever the peer drains, nothing more can follow a lost frame.
     peer.set_nonblocking(true)?;
     let mut sink = vec![0_u8; 65536];
     while peer.read(&mut sink).is_ok_and(|read| read > 0) {}
     assert!(sender.write_all(b"x").is_err());
+    Ok(())
+}
+
+#[test]
+fn an_interim_frame_to_a_vanished_peer_breaks_the_exchange() -> TestResult {
+    let (local, peer) = UnixStream::pair()?;
+    drop(peer);
+    assert_eq!(
+        Responder::write_interim(&local, &[1; 190]),
+        ControlFlow::Break(())
+    );
     Ok(())
 }
 

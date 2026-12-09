@@ -20,6 +20,7 @@
 //! identity and the kernel readback, with the attempt's own cancellation in
 //! its `AuthorityCheck`.
 
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -164,20 +165,6 @@ impl BarrierFactory for RuntimeBarriers {
     }
 }
 
-/// The bound cancellation, or the refusal it got; a cancellation whose SCA1
-/// could not be produced is a provider fault whatever it then found, and
-/// nothing is answered.
-fn answered<T>(
-    unacknowledged: bool,
-    bound: Result<T, AttemptLifecycleError>,
-) -> Result<T, Option<SandboxProviderErrorCode>> {
-    if unacknowledged {
-        Err(None)
-    } else {
-        bound.map_err(|error| Some(control_code(&error)))
-    }
-}
-
 /// The canonical SCA1 that acknowledges the cancellation `request` made,
 /// signed under the admitted key; `None` when it cannot be built or signed.
 fn recorded_acknowledgement(
@@ -226,6 +213,23 @@ impl ExecutePort {
         })
     }
 
+    /// Hand `acknowledge` the SCA1 of `request`; breaks when it cannot be
+    /// signed, closing execute admission, or when `acknowledge` breaks.
+    fn acknowledged(
+        &self,
+        request: &SandboxCancelRequest,
+        signing: (&KeyFileRuntimeSigner, AdmittedRuntimeKey<'_>),
+        acknowledge: impl FnOnce(Vec<u8>) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        recorded_acknowledgement(request, signing).map_or_else(
+            || {
+                self.close();
+                ControlFlow::Break(())
+            },
+            acknowledge,
+        )
+    }
+
     /// Answer the authenticated SCQ1 `request` (base §4, §10; ADR-069 R15
     /// §3.6 item 2(a)): cancel the attempt, wait for its signed terminal
     /// response, holding no lock, and sign an SCY1 that binds its SPY1
@@ -239,7 +243,10 @@ impl ExecutePort {
     /// `acknowledge` the signed SCA1 that says so, before any wait. It is
     /// not called for an attempt that already ended or for a refusal. The
     /// callee bounds the write: the serving path spends at most its response
-    /// deadline (one second) writing the SCA1, then the wait begins.
+    /// deadline (one second) writing the SCA1. When `acknowledge` breaks,
+    /// the exchange is over: nothing is waited for, bound or answered, the
+    /// cancellation and its ledger entry stand, and the retained response
+    /// stays undelivered.
     ///
     /// # Errors
     /// `Some` SPE1 code: the lifecycle's refusal (see [`control_code`]).
@@ -247,31 +254,25 @@ impl ExecutePort {
     /// key: a provider fault, which emits nothing and closes execute
     /// admission (R9 §5). The response it would have bound stays delivered:
     /// no re-issue replaces it. An SCA1 that cannot be built or signed is
-    /// the same fault, whatever the cancellation then finds: nothing is
-    /// acknowledged and no SCY1 is built, admission closes, and the
-    /// cancellation stays recorded.
+    /// the same fault. One that `acknowledge` could not write also emits
+    /// nothing more and builds no SCY1, but is no provider fault and leaves
+    /// admission open. Both leave the cancellation recorded.
     pub(super) fn cancel(
         &self,
         request: &SandboxCancelRequest,
         (until, interval): (Instant, Duration),
         (signer, key): (&KeyFileRuntimeSigner, AdmittedRuntimeKey<'_>),
-        acknowledge: impl FnOnce(Vec<u8>),
+        acknowledge: impl FnOnce(Vec<u8>) -> ControlFlow<()>,
     ) -> Result<Vec<u8>, Option<SandboxProviderErrorCode>> {
-        let unacknowledged = std::cell::Cell::new(false);
         let bound = self.runtime.block_on(self.lifecycle.cancel_and_bind(
             request,
             until.into(),
             interval,
-            || {
-                if let Some(bytes) = recorded_acknowledgement(request, (signer, key)) {
-                    acknowledge(bytes);
-                } else {
-                    self.close();
-                    unacknowledged.set(true);
-                }
-            },
+            || self.acknowledged(request, (signer, key), acknowledge),
         ));
-        let (result, response) = answered(unacknowledged.get(), bound)?;
+        let Some((result, response)) = bound.map_err(|error| Some(control_code(&error)))? else {
+            return Err(None);
+        };
         SandboxCancelResponse::self_digested(SandboxCancelResponseFields {
             request_id: request.request.request_id,
             attempt_id: request.attempt_id,
@@ -442,21 +443,6 @@ mod tests {
         let barrier = barriers.barrier(&attempt, &root, crate::AttemptCancel::new().signal())?;
         assert!(barrier.sent_release().is_none());
         Ok(())
-    }
-
-    #[test]
-    fn an_unacknowledged_cancellation_is_a_fault_whatever_it_found() {
-        use SandboxProviderErrorCode as Code;
-        assert_eq!(answered(true, Ok(1)), Err(None));
-        assert_eq!(
-            answered::<u8>(true, Err(AttemptLifecycleError::CleanupFailed)),
-            Err(None)
-        );
-        assert_eq!(answered(false, Ok(1)), Ok(1));
-        assert_eq!(
-            answered::<u8>(false, Err(AttemptLifecycleError::CleanupFailed)),
-            Err(Some(Code::CleanupFailed))
-        );
     }
 
     #[test]
