@@ -143,11 +143,11 @@ pub enum CommunityPassRunOutcomeV1 {
 /// A failure Abort the domain refused after the Reserve.
 ///
 /// The call that reserved the pass has ended, so the pass stays Reserved but
-/// is no longer live and the operator Abort of reason 0 resolves it. A refusal
-/// can be a clock or authority failure (`EvidenceUnavailable`), or one that
-/// does not depend on either, such as reason 3, reason 2 code 1 (always
-/// `EvidenceUnavailable` in V1), a stale generation or head, or a used
-/// control identity.
+/// is no longer live and the operator Abort of reason 0 can resolve it, unless
+/// it meets the same refusal. A refusal can be a clock or authority failure
+/// (`EvidenceUnavailable`), or one that does not depend on either, such as
+/// reason 3, reason 2 code 1 (always `EvidenceUnavailable` in V1), a stale
+/// generation or head, or a used control identity.
 pub struct CommunityPassAbortRefusalV1 {
     /// Why the Abort was refused.
     pub error: Error,
