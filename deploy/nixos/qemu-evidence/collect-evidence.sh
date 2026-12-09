@@ -590,8 +590,8 @@ case_options() { # ID
     cancel-while-running) printf '%s\n' --cancel-running ;;
     revoked-while-running) printf '%s\n' --revoke-running ;;
     broker-crash-recovery) printf '%s\n' --broker-kill ;;
-    revoked-before-admission) printf '%s %s\n' --revoked-admission "--revoked-reviewer-key=${FIXTURE_REVIEWER_KEY}" ;;
-    missing-host-feature) printf '%s %s\n' --missing-host-feature --host-feature-failed ;;
+    revoked-before-admission) printf '%s\t%s\n' --revoked-admission "--revoked-reviewer-key=${FIXTURE_REVIEWER_KEY}" ;;
+    missing-host-feature) printf '%s\t%s\n' --missing-host-feature --host-feature-failed ;;
   esac
 }
 
@@ -693,7 +693,7 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
     return 1
   fi
   mkdir -p "${dir}"
-  read -r option defect < <(case_options "$1") || true
+  IFS=$'\t' read -r option defect < <(case_options "$1") || true
   # A case of several attempts runs them all against one runtime: each attempt gets its own export
   # directory, and the driver runs them at once.
   if [[ ${attempts} -gt 1 ]]; then

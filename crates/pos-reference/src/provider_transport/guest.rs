@@ -867,7 +867,7 @@ pub enum GuestControlError {
 pub struct GuestAcknowledgement {
     /// The attempts that the provider reports cancelled.
     pub attempts: Vec<[u8; 16]>,
-    /// The BLAKE3 digest of the RCA1 that was authenticated.
+    /// The BLAKE3 digest of the signed RCA1 frame as received, not the record's own self-digest.
     pub digest: [u8; 32],
 }
 

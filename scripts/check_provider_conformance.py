@@ -54,9 +54,9 @@ broker kill also the row `broker<TAB>restarted`. Without it the case fails as
 a cancel or a revoke while running, else the case fails as `release_state`. A revoke
 also adds the row `revoke<TAB>AGR1<TAB>RCU1_REQUEST<TAB>RCA1_DIGEST<TAB>cancelled`. AGR1 is
 the digest of the execute report's own `agr1` row, RCU1_REQUEST the request identity of the
-revocation (32 hex digits) and RCA1_DIGEST the digest of the authenticated acknowledgement
-(64 hex digits): the revocation, with no cancellation request before it, is what ended the
-attempt cancelled.
+revocation (32 hex digits) and RCA1_DIGEST the BLAKE3 of the signed RCA1 frame as received, not
+the record's own self-digest (64 hex digits): the revocation, with no cancellation request
+before it, is what ended the attempt cancelled.
 
 A concurrent case holds no execute files of its own. It holds one directory
 `attempt-N` (N from 1 to the manifest's attempts) per attempt, each with the
