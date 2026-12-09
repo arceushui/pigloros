@@ -1,5 +1,6 @@
 //! Single-owner execution boundary for erasure-protected store operations.
 
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod fence_frozen;
 mod fence_ready;
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
@@ -215,7 +216,6 @@ trait ErasureHostStore:
     + pos_core::LocalReplicaResidualPortV1
     + pos_core::ErasureAdmissionsPortV1
     + fence_ready::ErasureFenceReadyPortV1
-    + fence_frozen::ErasureFenceFrozenPortV1
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -241,8 +241,7 @@ where
         + ForkReplayAuthorityReadPortV1
         + pos_core::LocalReplicaResidualPortV1
         + pos_core::ErasureAdmissionsPortV1
-        + fence_ready::ErasureFenceReadyPortV1
-        + fence_frozen::ErasureFenceFrozenPortV1,
+        + fence_ready::ErasureFenceReadyPortV1,
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -7787,9 +7786,8 @@ mod tests {
         > {
             Ok(pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1::NoFenceTable)
         }
-    }
 
-    impl super::fence_frozen::ErasureFenceFrozenPortV1 for FaultStoreV1 {
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
         fn timeline_has_fence_rows(&self, _timeline: TimelineId) -> Result<bool, CoreError> {
             Ok(false)
         }

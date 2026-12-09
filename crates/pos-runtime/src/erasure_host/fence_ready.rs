@@ -11,6 +11,13 @@ pub(super) trait ErasureFenceReadyPortV1 {
         &mut self,
         inventory: &ErasureVerifiedInventoryV1,
     ) -> Result<ErasureFenceReadyV1, ErasureFenceNotReadyV1>;
+
+    /// Whether the exact Timeline has a verified fence row.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    fn timeline_has_fence_rows(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<bool, pos_core::CoreError>;
 }
 
 impl ErasureFenceReadyPortV1 for pos_store::sqlite::SqliteStore {
@@ -19,6 +26,14 @@ impl ErasureFenceReadyPortV1 for pos_store::sqlite::SqliteStore {
         inventory: &ErasureVerifiedInventoryV1,
     ) -> Result<ErasureFenceReadyV1, ErasureFenceNotReadyV1> {
         self.reconcile_erasure_fence_rows_for_ready(inventory)
+    }
+
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    fn timeline_has_fence_rows(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<bool, pos_core::CoreError> {
+        self.timeline_has_erasure_fence_rows(timeline)
     }
 }
 
@@ -29,6 +44,14 @@ impl ErasureFenceReadyPortV1 for pos_store::memory::MemoryStore {
         _inventory: &ErasureVerifiedInventoryV1,
     ) -> Result<ErasureFenceReadyV1, ErasureFenceNotReadyV1> {
         Ok(ErasureFenceReadyV1::NoFenceTable)
+    }
+
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    fn timeline_has_fence_rows(
+        &self,
+        _timeline: pos_core::TimelineId,
+    ) -> Result<bool, pos_core::CoreError> {
+        Ok(false)
     }
 }
 

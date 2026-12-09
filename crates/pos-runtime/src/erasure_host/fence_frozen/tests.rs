@@ -1,6 +1,5 @@
-use super::super::ErasureExecutionHostV1;
-use super::*;
-use pos_core::ErasureReferenceV1;
+use super::super::{ErasureExecutionHostV1, ErasureHostErrorV1};
+use pos_core::{ErasureReferenceV1, TimelineId};
 use pos_store::memory::MemoryStore;
 
 fn memory_host() -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {

@@ -108,7 +108,7 @@ impl ConsentQuarantineCauseV1 {
     }
 }
 
-/// The terminal state of a [`ConsentAuthority`] (ADR-137 L8).
+/// The terminal state of a [`ConsentAuthority`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsentAuthorityStateV1 {
     /// The authority serves routes, issuance and appends.
@@ -166,10 +166,13 @@ impl ConsentAuthority {
     /// The authority's state, shared by every clone.
     #[must_use]
     pub fn state(&self) -> ConsentAuthorityStateV1 {
-        ConsentQuarantineCauseV1::from_code(self.quarantine.0.load(Ordering::SeqCst)).map_or(
-            ConsentAuthorityStateV1::Serving,
-            ConsentAuthorityStateV1::Quarantined,
-        )
+        match self.quarantine.0.load(Ordering::SeqCst) {
+            0 => ConsentAuthorityStateV1::Serving,
+            code => ConsentAuthorityStateV1::Quarantined(
+                ConsentQuarantineCauseV1::from_code(code)
+                    .unwrap_or(ConsentQuarantineCauseV1::Unknown),
+            ),
+        }
     }
 
     /// Move the authority, and every clone, to the terminal quarantined state.
@@ -272,6 +275,29 @@ mod tests {
         );
     }
 
+    const CAUSE_COUNT: usize = 3;
+
+    const fn position(cause: ConsentQuarantineCauseV1) -> usize {
+        match cause {
+            ConsentQuarantineCauseV1::Unknown => 0,
+            ConsentQuarantineCauseV1::RetryExhausted => 1,
+            ConsentQuarantineCauseV1::PermanentRefusal(
+                ConsentPermanentRefusalV1::SigningIdentityUnavailable,
+            ) => 2,
+        }
+    }
+
+    #[test]
+    fn the_list_holds_every_cause_once() {
+        assert_eq!(ConsentQuarantineCauseV1::ALL.len(), CAUSE_COUNT);
+        let mut positions: Vec<usize> = ConsentQuarantineCauseV1::ALL
+            .into_iter()
+            .map(position)
+            .collect();
+        positions.sort_unstable();
+        assert_eq!(positions, (0..CAUSE_COUNT).collect::<Vec<_>>());
+    }
+
     #[test]
     fn every_cause_round_trips_through_its_code() {
         for cause in ConsentQuarantineCauseV1::ALL {
@@ -282,6 +308,17 @@ mod tests {
         }
         assert_eq!(ConsentQuarantineCauseV1::from_code(0), None);
         assert_eq!(ConsentQuarantineCauseV1::from_code(4), None);
+    }
+
+    #[test]
+    fn an_undecodable_code_is_quarantined_as_unknown() {
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+        authority.quarantine.0.store(99, Ordering::SeqCst);
+        assert_eq!(
+            authority.state(),
+            ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+        );
+        assert!(authority.require_serving().is_err());
     }
 
     #[test]
