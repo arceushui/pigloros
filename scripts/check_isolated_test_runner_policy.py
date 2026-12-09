@@ -22,8 +22,8 @@ def require(text: str, fragment: str, source: Path) -> None:
 # structural checks below still hold over the pinned text, so a pin cannot be
 # moved to a runner that drops them.
 RUNNER_DIGESTS = {
-    "run-isolated-test.sh": "774330d28923232db43f425ad1b8f7d29fbcf8daf798d0091e50bbc6d9f075df",
-    "run-isolated-with-net-admin-test.sh": "d5286075aede3f88f6c217012543a65e7ac7ebc12a6cb75caa83c265e28c0335",
+    "run-isolated-test.sh": "725c356c6cedc4fe18c13f2140be53dc09e1291f4b5a8b9d51f7567eeb187e73",
+    "run-isolated-with-net-admin-test.sh": "655778e8f6f4078d0f69a10c048cc949dcc6e11513547911ba2845456b8094fa",
 }
 # Owner decision 2026-11-09 (#911): the one runner that may add capabilities,
 # exactly these, for the Local namespace adapter tests that own it.
