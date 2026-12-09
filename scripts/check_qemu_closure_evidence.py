@@ -1853,7 +1853,7 @@ PROC_GONE = re.compile(r"cat: /proc/self/fd/[0-9]+/comm: No such (?:process|file
 
 
 def check_proc_directory(evidence: Evidence) -> dict:
-    """ADR-069 R9 O10: a /proc/PID directory descriptor stops resolving once its task is reaped."""
+    """A /proc/PID directory descriptor stops resolving once its task is reaped."""
     rows = evidence.text("guest/proc-directory").splitlines()
     if len(rows) != 2:
         raise EvidenceError(f"the /proc directory probe must hold a live and a reaped row: {rows!r}")

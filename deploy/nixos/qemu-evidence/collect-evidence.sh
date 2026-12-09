@@ -769,7 +769,7 @@ proc_directory_probe() { # FILE
   pid=$!
   exec {fd}<"/proc/${pid}"
   live="$(cat "/proc/self/fd/${fd}/comm" 2>&1)" || live_status=$?
-  kill -KILL "${pid}"
+  kill -KILL "${pid}" 2>/dev/null || true
   { wait "${pid}" || true; } 2>/dev/null
   reaped="$(cat "/proc/self/fd/${fd}/comm" 2>&1)" || reaped_status=$?
   exec {fd}<&-
