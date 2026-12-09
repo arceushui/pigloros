@@ -610,7 +610,15 @@ async fn kill_for_protocol_failure(
 impl TerminalOwner<'_> {
     pub(super) async fn capture(mut self) -> TerminalCaptureDecision {
         let mut wait = HelperWait::default();
+        #[cfg(feature = "test-support")]
+        let waiting = Instant::now();
         let helper = self.await_sole_helper(&mut wait).await;
+        #[cfg(feature = "test-support")]
+        crate::report(&format!(
+            "terminal-capture timing: helper wait {:?} ok={}",
+            waiting.elapsed(),
+            helper.is_ok()
+        ));
         let deadlines = *wait.schedule.get_or_insert_with(|| self.anchor());
         let capture = match helper {
             Ok(helper) => capture_helper(helper, deadlines).await,
@@ -798,11 +806,26 @@ async fn capture_helper(
     let cutoff = deadlines
         .capture_cutoff(Instant::now())
         .ok_or(TerminalCaptureError::Deadline)?;
+    #[cfg(feature = "test-support")]
+    let began = Instant::now();
     let captured = helper.capture(cutoff).await;
+    #[cfg(feature = "test-support")]
+    crate::report(&format!(
+        "terminal-capture timing: capture {:?} of {:?} ok={}",
+        began.elapsed(),
+        cutoff.saturating_duration_since(began),
+        captured.is_ok()
+    ));
     let retired = match captured {
         Ok(snapshot) => snapshot.retire(cutoff).await,
         Err(error) => Err(error),
     };
+    #[cfg(feature = "test-support")]
+    crate::report(&format!(
+        "terminal-capture timing: capture and retire {:?} ok={}",
+        began.elapsed(),
+        retired.is_ok()
+    ));
     retired.map(|capture| (capture, cutoff))
 }
 
