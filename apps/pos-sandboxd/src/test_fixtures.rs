@@ -741,3 +741,32 @@ impl PendingCompleted {
         lifecycle.retain_pending_for_test(self)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_terminal_hold_readback_reports_the_effective_syscall_filter() {
+        let (requested, readback) =
+            terminal_hold_rqe1_properties("/root".to_owned(), "policy".to_owned());
+        let filter = |properties: &[DbusProperty]| {
+            properties
+                .iter()
+                .find(|property| property.name == "SystemCallFilter")
+                .map(|property| property.value.clone())
+        };
+        let set = evidence_syscall_set();
+        assert_eq!(
+            filter(&requested),
+            Some(DbusValue::FlaggedStrings(true, set.requested_names))
+        );
+        assert_eq!(
+            filter(&readback),
+            Some(DbusValue::FlaggedStrings(
+                true,
+                set.expected_effective_names
+            ))
+        );
+    }
+}
