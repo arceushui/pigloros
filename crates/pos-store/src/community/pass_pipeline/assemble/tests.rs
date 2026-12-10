@@ -504,8 +504,16 @@ fn a_timeline_that_exhausted_its_pass_ordinals_cannot_be_read() -> TestResult {
 #[test]
 fn a_timeline_whose_metadata_key_is_gone_cannot_be_read() -> TestResult {
     scene(|case| {
-        case.domain.world.domain.keys.remove(&[0x61; 16]);
-        let read = case.domain.world.domain.pass_read(target());
+        let domain = &mut case.domain.world.domain;
+        let keys: Vec<_> = domain
+            .initializations
+            .values()
+            .map(|committed| committed.metadata_key)
+            .collect();
+        for key in keys {
+            domain.keys.remove(&key);
+        }
+        let read = domain.pass_read(target());
         assert_eq!(read.err(), Some(Error::EvidenceUnavailable));
         Ok(())
     })

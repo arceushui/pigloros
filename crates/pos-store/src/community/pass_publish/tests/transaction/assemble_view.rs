@@ -18,6 +18,14 @@ fn committed(case: &mut Case<'_>) -> TestResult {
     let digests = member_digests(&case.domain.world.domain)?;
     let mut input = case.input(OPERATION)?;
     input.request.requested_evidence_horizon = HORIZON;
+    case.domain
+        .world
+        .domain
+        .pass_horizons
+        .as_mut()
+        .ok_or("horizons")?
+        .retention
+        .recovery_window_micros = 30_000_000;
     for (member, digest) in input.pass.members.iter_mut().zip(&digests) {
         member.cmb1_digest = *digest;
     }
