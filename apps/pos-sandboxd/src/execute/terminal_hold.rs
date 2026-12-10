@@ -613,6 +613,7 @@ impl TerminalOwner<'_> {
         #[cfg(feature = "test-support")]
         let waiting = Instant::now();
         let helper = self.await_sole_helper(&mut wait).await;
+        let deadlines = *wait.schedule.get_or_insert_with(|| self.anchor());
         #[cfg(feature = "test-support")]
         crate::report(&format!(
             "terminal-capture timing: unit {} helper wait {:?} ok={}",
@@ -620,7 +621,6 @@ impl TerminalOwner<'_> {
             waiting.elapsed(),
             helper.is_ok()
         ));
-        let deadlines = *wait.schedule.get_or_insert_with(|| self.anchor());
         let capture = match helper {
             Ok(helper) => {
                 capture_helper(helper, deadlines, self.attempt.unit_name().as_str()).await
@@ -818,25 +818,25 @@ async fn capture_helper(
     };
     let captured = helper.capture(cutoff).await;
     #[cfg(feature = "test-support")]
-    crate::report(&format!(
-        "terminal-capture timing: unit {unit} capture {:?} of {:?} ok={}",
-        began.elapsed(),
-        cutoff.saturating_duration_since(began),
-        captured.is_ok()
-    ));
+    let (capture_took, capture_ok) = (began.elapsed(), captured.is_ok());
     let retired = match captured {
-        Ok(snapshot) => {
-            let retired = snapshot.retire(cutoff).await;
-            #[cfg(feature = "test-support")]
-            crate::report(&format!(
-                "terminal-capture timing: unit {unit} capture and retire {:?} ok={}",
-                began.elapsed(),
-                retired.is_ok()
-            ));
-            retired
-        }
+        Ok(snapshot) => snapshot.retire(cutoff).await,
         Err(error) => Err(error),
     };
+    #[cfg(feature = "test-support")]
+    {
+        let total = began.elapsed();
+        crate::report(&format!(
+            "terminal-capture timing: unit {unit} capture {capture_took:?} of {:?} ok={capture_ok}",
+            cutoff.saturating_duration_since(began)
+        ));
+        if capture_ok {
+            crate::report(&format!(
+                "terminal-capture timing: unit {unit} capture and retire {total:?} ok={}",
+                retired.is_ok()
+            ));
+        }
+    }
     retired.map(|capture| (capture, cutoff))
 }
 
