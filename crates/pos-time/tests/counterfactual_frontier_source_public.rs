@@ -1414,6 +1414,7 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
             drafts: tick_drafts(tick),
             nodes,
             edges,
+            steps: Vec::new(),
         })
     }
 }

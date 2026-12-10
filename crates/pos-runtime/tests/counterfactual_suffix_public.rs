@@ -1240,6 +1240,7 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
             drafts,
             nodes: declaration.0,
             edges: declaration.1,
+            steps: Vec::new(),
         })
     }
 }
@@ -1715,10 +1716,11 @@ fn assert_run_failed_at<B: Backend>(
     tick: u64,
 ) -> TestResult {
     let checkpoints = expected_checkpoints(&setup.fixture, tick - 1)?;
+    let code = failure.code();
     assert_eq!(run.failure, Some(failure));
     assert_eq!(decoded_checkpoints(run)?, checkpoints);
     let terminal = CounterfactualTerminalErrorV1 {
-        code: failure.code(),
+        code,
         tick,
         scheduler_position: 0,
         safe_digest: None,

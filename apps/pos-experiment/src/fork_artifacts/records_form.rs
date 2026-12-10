@@ -394,6 +394,7 @@ impl CounterfactualDeclaringTickStagerV1 for RecordsFormStagerV1 {
             drafts: staged_drafts(tick, &self.lanes),
             nodes: declaration.nodes,
             edges: declaration.edges,
+            steps: Vec::new(),
         })
     }
 }

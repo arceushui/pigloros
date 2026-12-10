@@ -40,8 +40,8 @@ use pos_core::{
     DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1,
     DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1, EntityId,
     ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    Event, EventDraft, EventStore, FactualCutV1, FactualHeadV1, FactualOwnerIdV1,
-    FactualPrefixReadPortV1, ForkAppendSourceIdentityV1, ForkGenerationV1, Hash,
+    Event, EventDraft, EventStore, FactualCutV1, FactualDependencyErrorV1, FactualHeadV1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAppendSourceIdentityV1, ForkGenerationV1, Hash,
     InvalidationConflictV1, Kind, PipelineContractErrorV1, PipelineDraftBatchV1,
     RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
     ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1,
@@ -1115,6 +1115,7 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
             drafts,
             nodes: declaration.0,
             edges: declaration.1,
+            steps: Vec::new(),
         })
     }
 }
@@ -3376,6 +3377,7 @@ fn every_error_has_a_distinct_safe_message() {
         AdmissionError::StagedTickRejected(PipelineContractErrorV1::EmptyBatch),
         AdmissionError::ReservedEventType,
         AdmissionError::DependencyDeclarationRejected(DependencyError::BindingMismatch),
+        AdmissionError::DriverDeclarationRejected(FactualDependencyErrorV1::UnresolvedInput),
         AdmissionError::InvalidationConflict(InvalidationConflictV1::LogicalHead),
         AdmissionError::Store(CounterfactualStoreErrorV1::StorageFailure),
         AdmissionError::CommitOutcomeUnknown(CounterfactualPendingCommitV1 {
@@ -3390,7 +3392,7 @@ fn every_error_has_a_distinct_safe_message() {
         errors.iter().map(ToString::to_string).collect();
     assert_eq!(messages.len(), errors.len());
     assert!(messages.iter().all(|message| !message.is_empty()));
-    let with_source = [0, 1, 16, 19, 21, 23, 25];
+    let with_source = [0, 1, 16, 19, 21, 23, 24, 26];
     for (position, error) in errors.iter().enumerate() {
         assert_eq!(error.source().is_some(), with_source.contains(&position));
     }
