@@ -7180,6 +7180,7 @@ mod tests {
         ExportScanRow,
         RedactionGeneration,
         ConsentSnapshotBusy,
+        ConsentSnapshotSkipsRead,
         Passthrough,
     }
 
@@ -7825,6 +7826,8 @@ mod tests {
         ) -> Result<(), pos_core::ConsentAuthorityErrorV1> {
             if self.fault == FaultModeV1::ConsentSnapshotBusy {
                 Err(pos_core::ConsentAuthorityErrorV1::Busy)
+            } else if self.fault == FaultModeV1::ConsentSnapshotSkipsRead {
+                Ok(())
             } else {
                 super::consent_snapshot::ConsentSnapshotPortV1::in_consent_snapshot(
                     &self.inner,
@@ -10588,7 +10591,7 @@ mod tests {
     mod registry_delegation;
 
     #[test]
-    fn a_busy_consent_snapshot_refuses_without_reading_and_passes_through_otherwise(
+    fn a_refused_or_skipped_consent_snapshot_never_yields_a_value_and_passthrough_reads(
     ) -> Result<(), ErasureHostErrorV1> {
         let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         for (fault, expected) in [
@@ -10596,6 +10599,12 @@ mod tests {
                 FaultModeV1::ConsentSnapshotBusy,
                 Err(ConsentSnapshotReadErrorV1::Authority(
                     pos_core::ConsentAuthorityErrorV1::Busy,
+                )),
+            ),
+            (
+                FaultModeV1::ConsentSnapshotSkipsRead,
+                Err(ConsentSnapshotReadErrorV1::Authority(
+                    pos_core::ConsentAuthorityErrorV1::Quarantined,
                 )),
             ),
             (FaultModeV1::Passthrough, Ok(true)),

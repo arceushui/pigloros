@@ -14,6 +14,9 @@ use pos_store::verify_signed_timeline_range_v1;
 use tokio::sync::oneshot;
 
 #[cfg(test)]
+use std::convert::identity;
+
+#[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
 
@@ -43,11 +46,11 @@ impl WorkerCommandV1 for ConsentHistoryCommand {
             }
             #[cfg(test)]
             ExecutorStore::Generic(store) => {
-                store_history(store.as_mut(), timeline, bounds).map(Some)
+                store_history(store.as_mut(), timeline, bounds, identity).map(Some)
             }
             #[cfg(test)]
             ExecutorStore::Gateway(store) => {
-                store_history(store.event_store(), timeline, bounds).map(Some)
+                store_history(store.event_store(), timeline, bounds, identity).map(Some)
             }
         };
         send_store_result(reply, history);
@@ -120,6 +123,9 @@ fn catch_up_history(
     }
 }
 
+/// Runs the history read inside the authority's fenced snapshot. A contended
+/// snapshot sleeps on the worker thread for up to about 1.3 s in total before
+/// it reports `Busy`, which can outlast the command deadline.
 fn snapshot_history(
     sender: &mut ErasureReadSenderV1<'_>,
     authority: &ConsentAuthority,
@@ -128,7 +134,7 @@ fn snapshot_history(
 ) -> Result<Vec<ConsentHistoryItem>, CoreError> {
     sender
         .read_in_consent_snapshot(authority, &mut std::thread::sleep, |store| {
-            store_history(store, timeline, bounds).map_err(|error| contained(&error))
+            store_history(store, timeline, bounds, |error| contained(&error))
         })
         .map_err(snapshot_error_to_core)
 }
@@ -170,13 +176,16 @@ fn store_history(
     store: &dyn EventStore,
     timeline: TimelineId,
     bounds: EventReadBounds,
+    map: impl Fn(CoreError) -> CoreError + Copy,
 ) -> Result<Vec<ConsentHistoryItem>, CoreError> {
     store
         .read_bounded(timeline, HISTORY_RANGE, bounds)
         .and_then(|events| store.load_key_registry().map(|registry| (events, registry)))
+        .map_err(map)
         .and_then(|(events, registry)| {
             verified_history(events, registry.as_ref(), |range, events, anchors| {
                 verify_signed_timeline_range_v1(store, timeline, range, events, anchors, None)
+                    .map_err(map)
             })
         })
 }
