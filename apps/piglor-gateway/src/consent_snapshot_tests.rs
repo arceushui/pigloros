@@ -163,3 +163,34 @@ async fn a_busy_snapshot_is_a_consent_authority_refusal_that_keeps_serving() -> 
     drop(leased);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_failing_range_verification_is_contained_in_the_fenced_catch_up() -> TestResult {
+    let (_directory, path) = temp_store_path()?;
+    let (mut ledger, writer) = seeded_ledger(&path)?;
+    append_grant(&mut ledger, &writer)?;
+    ledger
+        .store
+        .plant_unreadable_timeline_name_for_test(ledger.timeline)?;
+    let timeline = ledger.timeline;
+    drop(ledger);
+    let host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Sqlite { path },
+        pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let executor =
+        executor::StoreExecutor::new_with_erasure_host(host, authority.serving_append_permit()?)?;
+    let bounds = pos_core::store::EventReadBounds::new(4096, 128, 64, 16);
+    let read = executor
+        .read_fenced_consent_catch_up(timeline, bounds, authority)
+        .await;
+    assert!(matches!(
+        read,
+        Err(StoreExecutorError::Store(CoreError::Storage(message)))
+            if message == "erasure host command rejected"
+    ));
+    assert!(executor.shutdown().await.is_ok());
+    drop(executor);
+    Ok(())
+}

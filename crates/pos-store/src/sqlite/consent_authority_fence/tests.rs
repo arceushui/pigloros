@@ -547,3 +547,14 @@ fn a_planted_lease_generation_fences_a_snapshot_and_plants_once() -> TestResult 
     );
     Ok(())
 }
+
+#[test]
+fn an_unreadable_timeline_name_fails_the_timeline_metadata_read_only() -> TestResult {
+    use pos_core::store::EventStore;
+    let mut store = SqliteStore::open_in_memory()?.without_erasure_gate();
+    let timeline = store.create_timeline("named")?.id();
+    assert!(store.get_timeline(timeline).is_ok());
+    store.plant_unreadable_timeline_name_for_test(timeline)?;
+    assert!(store.get_timeline(timeline).is_err());
+    Ok(())
+}
