@@ -56,7 +56,9 @@ own account, so they add no collaborator or bot. The AI Review Verdict
 workflow turns the `ai-approved` or `ai-changes-requested` label, set by the
 review automation after it posts its review comment, into a GitHub review. That
 review is advisory input to the independent review: it never adds
-`ready-to-merge`, and the ruleset requires no approvals. The queue entry point
+`ready-to-merge`, and the ruleset requires no approvals. The approve path
+needs the repository setting "Allow GitHub Actions to create and approve pull
+requests" turned on. The queue entry point
 is restricted instead:
 
 - **Trunk GitHub commands are disabled**, so a `/trunk merge` comment from
