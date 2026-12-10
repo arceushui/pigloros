@@ -160,6 +160,15 @@ fn is_fenced(world: &World, authority: &ConsentAuthority) -> bool {
     )
 }
 
+fn fence_is(world: &World, authority: &ConsentAuthority, fence: u64) -> bool {
+    let lower =
+        authority.begin_revocation_on_timeline(world.timeline, &world.revocation(fence - 1));
+    let below = lower.is_ok();
+    drop(lower);
+    let at = authority.begin_revocation_on_timeline(world.timeline, &world.revocation(fence));
+    below && matches!(at, Err(ConsentError::Revoked))
+}
+
 fn storage_message(result: &Revoked) -> &str {
     match result {
         Err(StoreExecutorError::Store(CoreError::Storage(message))) => message,
@@ -176,15 +185,13 @@ const fn is_quarantined(result: &Revoked) -> bool {
     )
 }
 
-async fn reserve_and_append(
+async fn send(
     executor: &StoreExecutor,
     world: &World,
     authority: &ConsentAuthority,
-    (permit, fence): (ConsentAppendPermit, u64),
+    permit: ConsentAppendPermit,
+    (revocation, reservation): (ConsentRevokedV1, ConsentRevocationReservation),
 ) -> Revoked {
-    let _token = authority.record_grant_on_timeline(world.timeline, &grant_policy(world));
-    let revocation = world.revocation(fence);
-    let reservation = ok(authority.begin_revocation_on_timeline(world.timeline, &revocation));
     executor
         .append_consent_revocation(
             world.timeline,
@@ -196,6 +203,25 @@ async fn reserve_and_append(
             authority.clone(),
         )
         .await
+}
+
+async fn reserve_and_append(
+    executor: &StoreExecutor,
+    world: &World,
+    authority: &ConsentAuthority,
+    (permit, fence): (ConsentAppendPermit, u64),
+) -> Revoked {
+    let _token = authority.record_grant_on_timeline(world.timeline, &grant_policy(world));
+    let revocation = world.revocation(fence);
+    let reservation = ok(authority.begin_revocation_on_timeline(world.timeline, &revocation));
+    send(
+        executor,
+        world,
+        authority,
+        permit,
+        (revocation, reservation),
+    )
+    .await
 }
 
 fn authority_of(setup: Setup) -> ConsentAuthority {
@@ -352,6 +378,7 @@ fn frozen_run(world: &World) -> (Result<Option<Vec<Event>>, CoreError>, ConsentA
     let host = world.bound_host(permit);
     host.freeze_timeline_for_test(world.timeline);
     let mut store = ExecutorStore::Host(Box::new(host), None);
+    let reservation = reserved_session(world, &authority);
     let revocation = world.revocation(2);
     let result = journaled_revocation(
         &mut store,
@@ -366,19 +393,21 @@ fn frozen_run(world: &World) -> (Result<Option<Vec<Event>>, CoreError>, ConsentA
             authority: &authority,
         },
     );
+    assert!(reservation.abort_durable());
     drop(store);
     (result, authority)
 }
 
 #[test]
-fn a_failed_readback_after_the_commit_quarantines_the_authority() {
+fn a_commit_on_a_timeline_frozen_afterwards_fences_without_quarantine() {
     let world = world();
     let (result, authority) = frozen_run(&world);
-    assert!(matches!(result, Err(CoreError::ErasureAccessFrozen)));
-    assert_eq!(
-        authority.state(),
-        ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
-    );
+    assert!(matches!(
+        result,
+        Err(CoreError::Storage(message)) if message == COMMITTED_ON_FROZEN
+    ));
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    assert!(is_fenced(&world, &authority));
     assert_eq!(world.journal_rows(2), 1);
     assert_eq!(world.revoked_events(), 1);
 }
@@ -398,6 +427,31 @@ async fn a_timeline_frozen_before_the_command_releases_the_reservation() {
         .begin_revocation_on_timeline(world.timeline, &world.revocation(2))
         .is_ok());
     assert_eq!(world.journal_rows(1) + world.revoked_events(), 0);
+    drop(executor);
+}
+
+#[tokio::test]
+async fn a_reservation_lost_before_the_command_still_fences_the_committed_event() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let executor = ok(StoreExecutor::new_with_erasure_host(
+        world.host(true),
+        permit,
+    ));
+    let reservation = reserved_session(&world, &authority);
+    ok(authority.restore_from_history_entries(world.timeline, &[]));
+    let _token = authority.record_grant_on_timeline(world.timeline, &grant_policy(&world));
+    let result = send(
+        &executor,
+        &world,
+        &authority,
+        permit,
+        (world.revocation(2), reservation),
+    )
+    .await;
+    assert!(result.is_ok());
+    assert!(fence_is(&world, &authority, 2));
     drop(executor);
 }
 
@@ -515,6 +569,9 @@ fn a_moved_coordinate_catches_up_and_commits_the_successor() {
     let next = moved(&mut port, &pending);
     assert_eq!(next.requested_fence, pending.requested_fence + 1);
     assert_eq!(port.catch_up(&next), Ok(()));
+    let window = authority
+        .begin_revocation_on_timeline(world.timeline, &world.revocation(next.requested_fence));
+    assert_eq!(window.err(), Some(ConsentError::Revoked));
     let receipt = port.append(&next);
     assert!(matches!(receipt, Ok(ConsentRevocationAppendV1::Receipt(_))));
     let revocation = world.revocation(2);
@@ -533,7 +590,7 @@ fn a_reservation_lost_to_the_catch_up_still_fences_the_committed_revocation() {
     let revocation = world.revocation(2);
     let lost = publish_revocation(reservation, &authority, world.timeline, &revocation, 3);
     assert_eq!(lost, Ok(()));
-    assert!(is_fenced(&world, &authority));
+    assert!(fence_is(&world, &authority, 3));
 }
 
 #[test]
@@ -658,9 +715,8 @@ fn a_frozen_catch_up_fences_the_held_grant() {
     assert!(is_fenced(&world, &authority));
 }
 
-#[test]
-fn refusals_map_to_core_errors() {
-    for (store, core) in [
+fn authority_pairs() -> [(StoreAuthorityError, ConsentAuthorityErrorV1); 3] {
+    [
         (
             StoreAuthorityError::LeaseFenced,
             ConsentAuthorityErrorV1::LeaseFenced,
@@ -670,16 +726,33 @@ fn refusals_map_to_core_errors() {
             StoreAuthorityError::Quarantined,
             ConsentAuthorityErrorV1::Quarantined,
         ),
-    ] {
-        assert!(matches!(
-            refusal_to_core(Refusal::Authority(store)),
-            CoreError::ConsentAuthority(found) if found == core
-        ));
-    }
+    ]
+}
+
+fn maps_to(store: StoreAuthorityError, core: ConsentAuthorityErrorV1) -> bool {
+    matches!(
+        refusal_to_core(Refusal::Authority(store)),
+        CoreError::ConsentAuthority(found) if found == core
+    )
+}
+
+#[test]
+fn refusals_map_to_core_errors() {
+    assert!(authority_pairs()
+        .into_iter()
+        .all(|(store, core)| maps_to(store, core)));
     assert!(matches!(
         refusal_to_core(Refusal::NoConsent),
         CoreError::Storage(_)
     ));
+}
+
+#[test]
+fn a_containment_refusal_of_the_catch_up_passes_through() {
+    assert_eq!(
+        Refusal::from(CoreError::ErasureContainmentUnavailable),
+        Refusal::ContainmentUnavailable
+    );
 }
 
 fn recover(world: &World, authority: &ConsentAuthority, pending: bool) -> StoreExecutor {
