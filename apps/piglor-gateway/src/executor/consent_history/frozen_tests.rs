@@ -70,3 +70,19 @@ async fn an_unreadable_fence_row_stays_a_refusal() -> TestResult {
     assert!(executor.shutdown().await.is_ok());
     Ok(())
 }
+
+#[test]
+fn the_host_reads_the_planted_row() -> TestResult {
+    let (_directory, path) = sqlite_target()?;
+    let timeline = sqlite_timeline(&path, OWNER)?;
+    let limits = ErasureRecoveryLimitsV1::compiled_maximum();
+    let mut host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Sqlite { path: path.clone() },
+        limits,
+    )?;
+    plant_fence_row(&path, timeline, FROZEN_ROW)?;
+    let mut sender = host.read_sender()?;
+    let found = sender.timeline_has_fence_rows(timeline);
+    assert_eq!(found, Ok(true), "{found:?}");
+    Ok(())
+}
