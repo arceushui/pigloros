@@ -902,15 +902,25 @@ async fn a_foreign_control_pid_cannot_name_a_process_outside_the_original_cgroup
         .control_pid
         .store(foreign.0.id(), Ordering::Release);
     processes.exit_payload()?;
-    let cutoff = Instant::now() + Duration::from_secs(2);
-    assert!(matches!(
-        manager
-            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-            .await,
-        Err(TerminalCaptureError::Cgroup(
-            crate::AttemptCgroupError::ControlProcessNotAlone
-        ))
-    ));
+    let began = Instant::now();
+    let cutoff = began + Duration::from_secs(2);
+    let observed = manager
+        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+        .await;
+    assert!(
+        matches!(
+            observed,
+            Err(TerminalCaptureError::Cgroup(
+                crate::AttemptCgroupError::ControlProcessNotAlone
+            ))
+        ),
+        "after {:?}: {:?}",
+        began.elapsed(),
+        observed
+            .as_ref()
+            .map(Option::is_some)
+            .map_err(ToString::to_string)
+    );
     Ok(())
 }
 
