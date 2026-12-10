@@ -13,13 +13,13 @@
 
 use pos_core::Hash;
 use pos_runtime::community_plugin_host::{
-    negotiate_community_plugin_v1, CommunityMemberInvokerV1, CommunityPassAuthorizationV1,
-    CommunityPluginExecutionProfileV1, CommunityPluginHostAbiV1, CommunityPluginHostErrorV1,
-    GatedCommunityReleaseV1, InvocationOptionsV1, InvocationReportV1, NegotiatedCommunityPluginV1,
-    PluginInvocationV1, PluginOutputV1,
+    CommunityMemberInvokerV1, CommunityPassAuthorizationV1, CommunityPluginExecutionProfileV1,
+    CommunityPluginHostAbiV1, CommunityPluginHostErrorV1, GatedCommunityReleaseV1,
+    InvocationOptionsV1, InvocationReportV1, NegotiatedCommunityPluginV1, PluginInvocationV1,
+    PluginOutputV1,
 };
 
-use crate::supervisor::{CommunityPluginSupervisorV1, NOT_ACTIVE};
+use crate::supervisor::{negotiate_expected, CommunityPluginSupervisorV1};
 
 type Error = CommunityPluginHostErrorV1;
 
@@ -47,10 +47,7 @@ impl CommunityDurableMemberV1 {
         expected_plugin_id: &str,
         binding_digest: Hash,
     ) -> Result<Self, Error> {
-        if gated.plugin_id() != expected_plugin_id {
-            return Err(NOT_ACTIVE);
-        }
-        let negotiated = negotiate_community_plugin_v1(&gated, host_abi, profile)?;
+        let negotiated = negotiate_expected(&gated, host_abi, profile, expected_plugin_id)?;
         Ok(Self {
             binding_digest,
             negotiated,

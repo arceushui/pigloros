@@ -188,3 +188,11 @@ fn a_member_whose_release_fails_negotiation_is_refused() {
     );
     assert_eq!(err(refused), Error::CapabilityDenied { index: 0 });
 }
+
+#[test]
+fn the_worker_is_called_through_drive_with_the_options_host_inputs() {
+    let (mut invoker, _worker) = single(b"echo-call");
+    offer(&mut invoker, 0, b"echo-call");
+    let output = ok(ok(invoke(&mut invoker, 0, 1)).result);
+    assert_eq!(output.next_state_bytes, b"drive:7");
+}
