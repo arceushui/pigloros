@@ -160,13 +160,29 @@ fn is_fenced(world: &World, authority: &ConsentAuthority) -> bool {
     )
 }
 
-fn fence_is(world: &World, authority: &ConsentAuthority, fence: u64) -> bool {
-    let lower =
-        authority.begin_revocation_on_timeline(world.timeline, &world.revocation(fence - 1));
+fn fence_is_at(
+    authority: &ConsentAuthority,
+    timeline: TimelineId,
+    template: &ConsentRevokedV1,
+    fence: u64,
+) -> bool {
+    let at = |fence_seq| {
+        authority.begin_revocation_on_timeline(
+            timeline,
+            &ConsentRevokedV1 {
+                fence_seq,
+                ..template.clone()
+            },
+        )
+    };
+    let lower = at(fence - 1);
     let below = lower.is_ok();
     drop(lower);
-    let at = authority.begin_revocation_on_timeline(world.timeline, &world.revocation(fence));
-    below && matches!(at, Err(ConsentError::Revoked))
+    below && matches!(at(fence), Err(ConsentError::Revoked))
+}
+
+fn fence_is(world: &World, authority: &ConsentAuthority, fence: u64) -> bool {
+    fence_is_at(authority, world.timeline, &world.revocation(0), fence)
 }
 
 fn storage_message(result: &Revoked) -> &str {
@@ -259,7 +275,7 @@ async fn a_leased_host_commits_one_signed_revocation_through_the_journal() {
     assert_eq!(event.seq.as_u64(), 2);
     assert!(event.correlation_id.is_some());
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
-    assert!(is_fenced(&world, &authority));
+    assert!(fence_is(&world, &authority, 2));
     assert_eq!(world.journal_rows(2), 1);
     assert_eq!(world.revoked_events(), 1);
     assert_eq!(
@@ -282,7 +298,7 @@ async fn an_unshared_authority_on_a_sqlite_host_keeps_the_unjournaled_append() {
     let (result, authority) = revoke(&world, setup).await;
     let event = ok(result);
     assert_eq!(event.event_type, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1));
-    assert!(is_fenced(&world, &authority));
+    assert!(fence_is(&world, &authority, 2));
     assert_eq!(world.revoked_events(), 1);
     assert_eq!(
         world.count("SELECT count(*) FROM consent_revocation_journal"),
@@ -468,7 +484,7 @@ async fn a_revocation_the_store_already_holds_resyncs_the_authority() {
     ));
     let second = reserve_and_append(&executor, &world, &stale, (permit, 3)).await;
     assert_eq!(storage_message(&second), ALREADY_RECORDED);
-    assert!(is_fenced(&world, &stale));
+    assert!(fence_is(&world, &stale, 2));
     assert_eq!(stale.state(), ConsentAuthorityStateV1::Serving);
     assert_eq!(world.revoked_events(), 1);
     drop(executor);
@@ -577,7 +593,24 @@ fn a_moved_coordinate_catches_up_and_commits_the_successor() {
     let revocation = world.revocation(2);
     let published = publish_revocation(reservation, &authority, world.timeline, &revocation, 3);
     assert_eq!(published, Ok(()));
-    assert!(is_fenced(&world, &authority));
+    assert!(fence_is(&world, &authority, 2));
+}
+
+#[test]
+fn consecutive_successors_each_carry_the_latest_reservation_fence() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let _reservation = reserved_session(&world, &authority);
+    let mut host = world.bound_host(permit);
+    let mut port = host_port(&mut host, &authority, generation(), (permit, None));
+    let pending = recorded(&mut port, &world.request());
+    let first = moved(&mut port, &pending);
+    assert_eq!(port.catch_up(&first), Ok(()));
+    assert!(fence_is(&world, &authority, first.requested_fence - 1));
+    let second = moved(&mut port, &first);
+    assert_eq!(port.catch_up(&second), Ok(()));
+    assert!(fence_is(&world, &authority, second.requested_fence - 1));
 }
 
 #[test]
@@ -711,7 +744,10 @@ fn a_frozen_catch_up_fences_the_held_grant() {
     let world = world();
     let authority = leased();
     let _token = authority.record_grant_on_timeline(world.timeline, &grant_policy(&world));
-    assert_eq!(restore_catch_up(&authority, world.timeline, None), Ok(()));
+    assert_eq!(
+        restore_catch_up(&authority, world.timeline, None, None),
+        Ok(())
+    );
     assert!(is_fenced(&world, &authority));
 }
 
@@ -878,16 +914,7 @@ async fn memory_observation() -> (Kind, u64, bool) {
         )
         .await;
     let event = ok(result);
-    let later = ConsentRevokedV1 {
-        fence_seq: 3,
-        ..memory.revocation
-    };
-    let fenced = matches!(
-        memory
-            .authority
-            .begin_revocation_on_timeline(memory.timeline, &later),
-        Err(ConsentError::Revoked)
-    );
+    let fenced = fence_is_at(&memory.authority, memory.timeline, &memory.revocation, 2);
     drop(memory);
     (event.event_type, event.seq.as_u64(), fenced)
 }
@@ -900,7 +927,7 @@ async fn the_memory_and_sqlite_hosts_revoke_alike() {
     let sqlite = (
         event.event_type,
         event.seq.as_u64(),
-        is_fenced(&world, &authority),
+        fence_is(&world, &authority, 2),
     );
     assert_eq!(memory_observation().await, sqlite);
 }
