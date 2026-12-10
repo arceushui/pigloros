@@ -260,7 +260,15 @@ fn attempt_writer_rejects_invalid_public_values() {
 }
 
 #[test]
-fn attempt_writer_reports_capability_and_artifact_frame_failures() {
+fn attempt_writer_reports_header_capability_and_artifact_frame_failures() {
+    let header_writer = FailAfterWrites {
+        successful_writes_remaining: 0,
+    };
+    assert_eq!(
+        write_attempt(header_writer, &attempt()),
+        Err(TransportError::InvalidEncoding)
+    );
+
     let capability_writer = FailAfterWrites {
         successful_writes_remaining: 2,
     };
