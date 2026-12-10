@@ -3,12 +3,14 @@
 
 use std::collections::VecDeque;
 
-use pos_core::{EntityId, EventId, TimelineId};
+use pos_core::{
+    ConsentPermanentRefusalV1, ConsentQuarantineCauseV1 as Cause, EntityId, EventId, TimelineId,
+};
 
 use super::{
-    recover_consent_revocation, run_consent_revocation, ConsentPermanentRefusalV1,
-    ConsentQuarantineCauseV1 as Cause, ConsentReservationV1 as Settle, ConsentRevocationPortV1,
-    ConsentRevocationResolutionV1 as Resolution, PendingConsentRevocationV1 as Pending, K_REDRIVE,
+    recover_consent_revocation, run_consent_revocation, ConsentReservationV1 as Settle,
+    ConsentRevocationPortV1, ConsentRevocationResolutionV1 as Resolution,
+    PendingConsentRevocationV1 as Pending, K_REDRIVE,
 };
 use crate::sqlite::consent_revocation_types::{
     ConsentAuthorityErrorV1, ConsentRevocationAbortV1, ConsentRevocationAppendV1 as Append,

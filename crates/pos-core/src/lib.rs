@@ -412,7 +412,7 @@ pub use consent::{
 };
 pub use consent_authority::{
     ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
-    ConsentLeaseGenerationV1,
+    ConsentLeaseGenerationV1, ConsentPermanentRefusalV1, ConsentQuarantineCauseV1,
 };
 pub use consent_policy::ConsentGrantPolicyV1;
 pub use counterfactual_dependency::{
