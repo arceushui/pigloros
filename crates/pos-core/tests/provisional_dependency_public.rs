@@ -307,6 +307,10 @@ fn run() -> Vec<Record> {
     records
 }
 
+fn ticks() -> Vec<u64> {
+    (FIRST_TICK..=LAST_TICK).collect()
+}
+
 fn edges_from(records: &[Record], source: Hash) -> Vec<Option<Hash>> {
     let edges = records.iter().flat_map(Record::edges);
     edges
@@ -318,7 +322,7 @@ fn edges_from(records: &[Record], source: Hash) -> Vec<Option<Hash>> {
 #[test]
 fn edges_out_of_a_root_carry_the_plan_authorization_of_that_root() {
     let records = run();
-    assert_eq!(records.len(), 3);
+    assert_eq!(records.len(), ticks().len());
     assert_eq!(edges_from(&records, ROOT_DIGEST), vec![Some(CONSENT)]);
 }
 
@@ -326,7 +330,8 @@ fn edges_out_of_a_root_carry_the_plan_authorization_of_that_root() {
 fn every_other_edge_carries_the_plan_digest_and_none_the_factual_grant() {
     let records = run();
     let edges: Vec<_> = records.iter().flat_map(Record::edges).collect();
-    assert_eq!(edges.len(), 25);
+    let expected: usize = reference_graph().values().map(BTreeSet::len).sum();
+    assert_eq!(edges.len(), expected);
     let carried: BTreeSet<Option<Hash>> = edges
         .iter()
         .map(|edge| edge.authorization_digest())
@@ -343,7 +348,8 @@ fn no_output_node_of_the_steps_graph_is_input_free() {
         .iter()
         .filter(|node| node.coordinate().output_ordinal() > 0)
         .collect();
-    assert_eq!(outputs.len(), 6);
+    let drivers_times_ticks = LANES.len() * ticks().len();
+    assert_eq!(outputs.len(), drivers_times_ticks);
     assert!(outputs.iter().all(|node| !node.input_digests().is_empty()));
     let steps: Vec<_> = nodes
         .iter()
@@ -352,7 +358,7 @@ fn no_output_node_of_the_steps_graph_is_input_free() {
             coordinate.output_ordinal() == 0 && coordinate.scheduler_position() > 0
         })
         .collect();
-    assert_eq!(steps.len(), 6);
+    assert_eq!(steps.len(), drivers_times_ticks);
     assert!(steps.iter().all(|node| !node.input_digests().is_empty()));
 }
 
@@ -508,8 +514,8 @@ fn every_record_orders_its_nodes_canonically() {
     };
     let records = run();
     assert!(records.iter().all(ordered));
-    assert_eq!(records[0].nodes().len(), 5);
-    assert_eq!(records[1].nodes().len(), 4);
+    assert_eq!(records[0].nodes().len(), 2 * LANES.len() + 1);
+    assert_eq!(records[1].nodes().len(), 2 * LANES.len());
 }
 
 #[test]
@@ -537,7 +543,7 @@ fn a_provisional_record_holds_no_host_node() {
         host_owners.contains(&coordinate.owner_id())
             || host_schemas.contains(&coordinate.schema_id())
     };
-    assert_eq!(nodes.len(), 5 + 4 + 4);
+    assert_eq!(nodes.len(), reference_graph().len());
     assert_eq!(nodes.iter().copied().filter(hosted).count(), 0);
     let at_zero = nodes
         .iter()
@@ -552,9 +558,9 @@ fn every_node_and_the_record_carry_the_provisional_origin() {
     assert!(records.iter().all(|record| record.origin() == provisional));
     let nodes = records.iter().flat_map(Record::nodes);
     assert!(nodes.clone().all(|node| node.origin() == provisional));
-    assert_eq!(nodes.count(), 13);
+    assert_eq!(nodes.count(), reference_graph().len());
     let ticks: Vec<u64> = records.iter().map(Record::tick).collect();
-    assert_eq!(ticks, vec![FIRST_TICK, FIRST_TICK + 1, LAST_TICK]);
+    assert_eq!(ticks, self::ticks());
 }
 
 #[test]
@@ -814,4 +820,42 @@ fn equal_inputs_collapse_into_one_edge_and_assembly_is_deterministic() {
     let record = ok(assemble(FIRST_TICK, &shape));
     assert_eq!(record.edges().len(), 1);
     assert_eq!(record, ok(assemble(FIRST_TICK, &shape)));
+}
+
+#[test]
+fn duplicate_root_authorizations_are_refused_even_when_equal() {
+    let entry = |authorization_digest| ProvisionalRootAuthorizationV1 {
+        root: ROOT_DIGEST,
+        authorization_digest,
+    };
+    let shape = ProvisionalTickShapeV1 {
+        roots: vec![root()],
+        drivers: Vec::new(),
+    };
+    let conflicting = vec![entry(CONSENT), entry(hash(0x64))];
+    let identical = vec![entry(CONSENT), entry(CONSENT)];
+    for entries in [conflicting, identical] {
+        let duplicated = ProvisionalTickContextV1 {
+            root_authorizations: entries,
+            ..context(FIRST_TICK)
+        };
+        let refused = err(assemble_provisional_tick(&duplicated, &shape));
+        assert_eq!(
+            refused,
+            FactualError::Record(CounterfactualDependencyErrorV1::DuplicateIdentity)
+        );
+    }
+}
+
+#[test]
+fn an_empty_shape_yields_an_empty_record_at_the_context_tick() {
+    let empty = ProvisionalTickShapeV1 {
+        roots: Vec::new(),
+        drivers: Vec::new(),
+    };
+    let record = ok(assemble(FIRST_TICK, &empty));
+    assert_eq!(record.tick(), FIRST_TICK);
+    assert_eq!(record.origin(), RecordedNodeOriginV1::Provisional);
+    assert!(record.nodes().is_empty());
+    assert!(record.edges().is_empty());
 }

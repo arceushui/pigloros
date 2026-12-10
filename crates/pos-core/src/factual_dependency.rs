@@ -2067,7 +2067,7 @@ pub struct ProvisionalDriverStepV1 {
 }
 
 /// The shape of a provisional Tick.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProvisionalTickShapeV1 {
     /// The root nodes that ride this record.
     pub roots: Vec<ProvisionalRootV1>,
@@ -2114,13 +2114,13 @@ impl SpecBasis for ProvisionalAssembly<'_> {
 }
 
 impl<'a> ProvisionalAssembly<'a> {
-    fn new(context: &'a ProvisionalTickContextV1) -> Self {
-        Self {
+    fn new(context: &'a ProvisionalTickContextV1) -> Result<Self, FactualDependencyErrorV1> {
+        Ok(Self {
             context,
-            authorizations: root_authorizations(context),
+            authorizations: root_authorizations(context)?,
             roots: Vec::new(),
             specs: Vec::new(),
-        }
+        })
     }
 
     fn push(&mut self, spec: FactualNodeSpec) -> usize {
@@ -2282,12 +2282,19 @@ impl<'a> ProvisionalAssembly<'a> {
     }
 }
 
-fn root_authorizations(context: &ProvisionalTickContextV1) -> BTreeMap<Hash, Hash> {
+fn root_authorizations(
+    context: &ProvisionalTickContextV1,
+) -> Result<BTreeMap<Hash, Hash>, FactualDependencyErrorV1> {
     let entries = &context.root_authorizations;
-    entries
+    let map: BTreeMap<Hash, Hash> = entries
         .iter()
         .map(|entry| (entry.root, entry.authorization_digest))
-        .collect()
+        .collect();
+    if map.len() == entries.len() {
+        Ok(map)
+    } else {
+        Err(CounterfactualDependencyErrorV1::DuplicateIdentity.into())
+    }
 }
 
 /// Assemble the record of one provisional Tick of a Fork from resolved
@@ -2309,13 +2316,14 @@ fn root_authorizations(context: &ProvisionalTickContextV1) -> BTreeMap<Hash, Has
 /// not at a strictly lower Tick, and a root without an authorization digest
 /// in the context; `ClassRuleViolation` for a root of a non-root class and
 /// for a presentation-only input of a node of another class; and
-/// `Record(..)` for a scheduler position of zero and for any fault of the
-/// record contract, including a root after the record's Tick.
+/// `Record(DuplicateIdentity)` for two authorization entries of one root,
+/// equal or not; and `Record(..)` for a scheduler position of zero and for
+/// any fault of the record contract, including a root after the record's Tick.
 pub fn assemble_provisional_tick(
     context: &ProvisionalTickContextV1,
     shape: &ProvisionalTickShapeV1,
 ) -> Result<TickDependencyRecordV1, FactualDependencyErrorV1> {
-    let mut assembly = ProvisionalAssembly::new(context);
+    let mut assembly = ProvisionalAssembly::new(context)?;
     let roots = assembly.root_records(&shape.roots)?;
     assembly.drivers(&shape.drivers)?;
     assembly.build(roots)
