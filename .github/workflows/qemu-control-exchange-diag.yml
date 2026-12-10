@@ -1,4 +1,4 @@
-# #444 diagnostics, not evidence: boot the pinned guest repeatedly on x86_64
+# Diagnostics, not evidence: boot the pinned guest repeatedly on x86_64
 # so the provider's control-exchange timing lines of every provider case
 # (revoked-while-running, concurrent-attempts) are kept for each boot.
 name: qemu-control-exchange-diag
@@ -7,10 +7,15 @@ on:
   pull_request:
     paths:
       - .github/workflows/qemu-control-exchange-diag.yml
+  # Dispatch only works once this file exists on the default branch.
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: qemu-control-exchange-diag-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   boot:
@@ -23,7 +28,7 @@ jobs:
     timeout-minutes: 345
     env:
       EVIDENCE_ARCHITECTURE: x86_64
-      EVIDENCE_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      EVIDENCE_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
