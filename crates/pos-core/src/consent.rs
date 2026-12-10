@@ -1094,7 +1094,7 @@ impl ConsentAuthority {
             apply_restored(&mut restored, (self.authority_id, timeline_id), event)?;
         }
         if let Some(reserved) = reserved {
-            fence_if_present(&mut restored, timeline_id, reserved)?;
+            fence_if_present(&mut restored, timeline_id, reserved);
         }
         *sessions = restored;
         drop(sessions);
@@ -1106,11 +1106,8 @@ fn fence_if_present(
     restored: &mut ActiveConsentSessions,
     timeline_id: TimelineId,
     reserved: &ConsentRevokedV1,
-) -> Result<(), ConsentCodecError> {
-    match fence_session(restored, timeline_id, reserved) {
-        Err(ConsentCodecError::UnmatchedRevocation) => Ok(()),
-        other => other,
-    }
+) -> bool {
+    fence_session(restored, timeline_id, reserved).is_ok()
 }
 
 fn apply_restored(
