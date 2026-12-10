@@ -2317,6 +2317,56 @@ async fn an_exhausted_capture_schedule_is_a_deadline_before_any_capture() -> Tes
 }
 
 #[tokio::test]
+async fn a_helper_lookup_passes_through_everything_but_a_deadline() -> TestResult {
+    let mut fixture = terminal_fixture(INVOCATION, false).await?;
+    let cancel = AttemptCancel::new();
+    let mut owner = owner_of(&mut fixture, &cancel)?;
+    let mut wait = HelperWait::default();
+    let cutoff = Instant::now() + LIMIT;
+    assert!(matches!(
+        owner.on_helper(&mut wait, cutoff, Ok(None)).await,
+        Ok(None)
+    ));
+    assert!(matches!(
+        owner
+            .on_helper(&mut wait, cutoff, Err(TerminalCaptureError::Changed))
+            .await,
+        Err(TerminalCaptureError::Changed)
+    ));
+    assert!(matches!(
+        owner
+            .on_helper(&mut wait, cutoff, Err(TerminalCaptureError::Deadline))
+            .await,
+        Err(TerminalCaptureError::Deadline)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_found_helper_is_handed_back_by_the_event_and_a_missing_one_is_not() -> TestResult {
+    let mut fixture = terminal_fixture(INVOCATION, false).await?;
+    fixture.processes.exit_payload()?;
+    let cancel = AttemptCancel::new();
+    let mut owner = owner_of(&mut fixture, &cancel)?;
+    let mut wait = HelperWait::default();
+    let cutoff = Instant::now() + LIMIT;
+    let HelperEvent::Helper(found) = owner.next_event(&mut wait, cutoff).await else {
+        return Err("expected a helper event".into());
+    };
+    let helper = (*found)?;
+    assert!(helper.is_some());
+    assert!(matches!(
+        owner.on_helper(&mut wait, cutoff, Ok(helper)).await,
+        Ok(Some(_))
+    ));
+    assert!(matches!(
+        owner.on_helper(&mut wait, cutoff, Ok(None)).await,
+        Ok(None)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_settled_timeout_needs_the_stop_post_active_exit_as_well() -> TestResult {
     let TerminalFixture {
         manager,
