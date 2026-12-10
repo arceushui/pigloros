@@ -718,6 +718,34 @@ fn the_subject_root_timeline_is_read_inside_the_guarded_transaction() -> TestRes
 }
 
 #[test]
+fn a_timeline_exists_when_the_store_holds_it() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let root = TimelineId::new();
+    store.guarded(|binding| {
+        let owner = EntityId::new().to_string();
+        seed_owned_timeline(binding, &root.to_string(), None, &owner)?;
+        assert!(timeline_exists(binding, root)?);
+        assert!(!timeline_exists(binding, TimelineId::new())?);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_timeline_table_refuses_the_existence_lookup() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    store.guarded(|binding| {
+        binding.store().conn.execute_batch("DROP TABLE timelines")?;
+        assert!(matches!(
+            timeline_exists(binding, TimelineId::new()),
+            Err(CoreError::Storage(text)) if text == "timeline lookup was refused"
+        ));
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
+
+#[test]
 fn a_subject_owning_a_second_imported_style_root_is_refused() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let subject = EntityId::new();

@@ -10,7 +10,8 @@ use pos_core::{
 };
 use pos_local_erasure_loader::deployment_trust::RELEASE_TRUST_CREDENTIAL_NAME;
 use pos_local_erasure_loader::local_principal::{
-    local_principal_authority_timeline, local_principal_grant_id, recorded_registry_digest,
+    local_principal_authority_timeline, local_principal_consent_timeline, local_principal_grant_id,
+    recorded_registry_digest,
 };
 use pos_runtime::{
     local_erasure_execution_binding_v1, ErasureCoordinatorCompositionV1,
@@ -29,9 +30,7 @@ use crate::local_erasure_signing_fixture::{
     bundle_root, credential_directory, operator, signer, Deployment, TestResult, BUNDLE_ROOT,
     ROTATED_SEED, SIGNER_OWNER, SIGNER_SEED, UNPREFIXED_ROOT,
 };
-use crate::local_principal::{
-    local_principal_consent_timeline, provision_on_host, LocalPrincipalProvisionV1,
-};
+use crate::local_principal::{provision_on_host, LocalPrincipalProvisionV1};
 use crate::mode_profile::{
     bind_test_store, GatewayModeErrorV1, GatewayModeProfileIdV1, GatewayModeStoreLockV1,
 };

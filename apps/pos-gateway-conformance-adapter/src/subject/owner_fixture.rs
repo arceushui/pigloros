@@ -8,9 +8,7 @@
 
 use std::sync::Arc;
 
-use piglor_gateway::local_principal::{
-    local_principal_consent_timeline, LocalConsentDraftV1, LocalConsentGrantDraftV1,
-};
+use piglor_gateway::local_principal::{LocalConsentDraftV1, LocalConsentGrantDraftV1};
 use piglor_gateway::mode_profile::attach_offline_writer_v1;
 use pos_core::{
     store::EventStore as _, CanonicalBytes, ConsentGrantPolicyV1, CoreError,
@@ -28,6 +26,7 @@ use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
 use pos_crypto::subject_key::{
     SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1, SubjectRootKeyV1,
 };
+use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
 use pos_store::consent_seed::ConsentSeedingStoreV1;
 use pos_store::sqlite::SqliteStore;
 
