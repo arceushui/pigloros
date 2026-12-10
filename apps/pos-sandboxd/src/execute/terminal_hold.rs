@@ -623,7 +623,13 @@ impl TerminalOwner<'_> {
         ));
         let capture = match helper {
             Ok(helper) => {
-                capture_helper(helper, deadlines, self.attempt.unit_name().as_str()).await
+                capture_helper(
+                    helper,
+                    deadlines,
+                    #[cfg(feature = "test-support")]
+                    self.attempt.unit_name().as_str(),
+                )
+                .await
             }
             Err(fault) => Err(fault),
         };
@@ -802,11 +808,10 @@ impl TerminalOwner<'_> {
     }
 }
 
-#[cfg_attr(not(feature = "test-support"), allow(unused_variables))]
 async fn capture_helper(
     helper: VerifiedTerminalHelper,
     deadlines: TerminalDeadlines,
-    unit: &str,
+    #[cfg(feature = "test-support")] unit: &str,
 ) -> Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError> {
     let began = Instant::now();
     let Some(cutoff) = deadlines.capture_cutoff(began) else {
