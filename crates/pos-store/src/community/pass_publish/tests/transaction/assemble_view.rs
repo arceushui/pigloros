@@ -6,18 +6,17 @@ use pos_core::community_lifecycle::{
 use pos_core::Hash;
 
 use super::{
-    build, commit_at, publication, Case, Roster, Spec, TestResult, HORIZON, NOW, OPERATION, SEAL,
+    build, commit_at, publication, Case, Fallible, Roster, Spec, TestResult, HORIZON, NOW,
+    OPERATION, SEAL,
 };
 use crate::community::pass_pipeline::assemble::tests::{assembled, member_digests, Scene, REQUEST};
 use crate::community::pass_planner::CommunityPassRequestV1;
 use crate::community::pass_publish::tests::{reference, target};
-use crate::community::CommunityPassObservationSuppliedV1;
+use crate::community::{CommunityPassObservationSuppliedV1, CommunityReserveInputV1};
 
-/// Commit a pass of the real roster members, which last stepped at 40.
-fn committed(case: &mut Case<'_>) -> TestResult {
-    let digests = member_digests(&case.domain.world.domain)?;
-    let mut input = case.input(OPERATION)?;
-    input.request.requested_evidence_horizon = HORIZON;
+/// The Reserve horizon is the sample plus the recovery window: widen it so
+/// the committed root outlasts the decision bound.
+fn widen(case: &mut Case<'_>) -> TestResult {
     case.domain
         .world
         .domain
@@ -26,9 +25,11 @@ fn committed(case: &mut Case<'_>) -> TestResult {
         .ok_or("horizons")?
         .retention
         .recovery_window_micros = 30_000_000;
-    for (member, digest) in input.pass.members.iter_mut().zip(&digests) {
-        member.cmb1_digest = *digest;
-    }
+    Ok(())
+}
+
+/// The identity of the `[cmb1, cin1]` pairs of the Reserve input.
+fn input_set(input: &CommunityReserveInputV1) -> Fallible<Hash> {
     let mut pairs: Vec<(Hash, Hash)> = input
         .pass
         .members
@@ -36,13 +37,37 @@ fn committed(case: &mut Case<'_>) -> TestResult {
         .map(|member| (member.cmb1_digest, member.cin1_digest))
         .collect();
     pairs.sort_by_key(|pair| pair.0);
-    input.request.prepared_input_set_digest = community_prepared_input_set_digest_v1(&pairs)?;
+    Ok(community_prepared_input_set_digest_v1(&pairs)?)
+}
+
+/// The Reserve input of the real roster members.
+fn real_members(case: &Case<'_>) -> Fallible<CommunityReserveInputV1> {
+    let digests = member_digests(&case.domain.world.domain)?;
+    let mut input = case.input(OPERATION)?;
+    input.request.requested_evidence_horizon = HORIZON;
+    for (member, digest) in input.pass.members.iter_mut().zip(&digests) {
+        member.cmb1_digest = *digest;
+    }
+    input.request.prepared_input_set_digest = input_set(&input)?;
+    Ok(input)
+}
+
+/// Publish a Reserve of the real roster members.
+fn reserved(case: &mut Case<'_>) -> TestResult {
+    widen(case)?;
+    let input = real_members(case)?;
     let staged = case.domain.world.domain.stage_reserve(input)?;
     let publication = publication(&case.profile, &case.policy);
     case.domain
         .world
         .domain
         .publish_reserved_pass(&SEAL, staged, publication, None)?;
+    Ok(())
+}
+
+/// Commit a pass of the real roster members, which last stepped at 40.
+fn committed(case: &mut Case<'_>) -> TestResult {
+    reserved(case)?;
     let presented = build(case, &Spec::standard())?;
     commit_at(case, &presented, NOW)??;
     Ok(())
