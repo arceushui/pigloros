@@ -747,7 +747,7 @@ class ProducerShellTests(unittest.TestCase):
                                      ("cancel-while-running", "--cancel-running", "cancel"),
                                      ("revoked-while-running", "--revoke-running", "revoke")):
             more = ("revoke\\t" + "ab" * 32 + "\\t" + "cd" * 16 + "\\t" + "ef" * 32 + "\\tcancelled\\n"
-                    if act == "revoke" else "")
+                    if act == "revoke" else "sca1\\trecorded\\n")
             with self.subTest(case_id=case_id):
                 out = self.base / case_id
                 self.shell.out(self.provider_case_script(
@@ -762,7 +762,7 @@ class ProducerShellTests(unittest.TestCase):
                 self.assertEqual((case / "execute-report").read_text(),
                                  "execute\texecuted\noutcome\tCancelled\n")
                 revoke_row = (f"revoke\t{'ab' * 32}\t{'cd' * 16}\t{'ef' * 32}\tcancelled\n"
-                              if act == "revoke" else "")
+                              if act == "revoke" else "sca1\trecorded\n")
                 self.assertEqual((case / "act-report").read_text(),
                                  f"act\t{act}\tdelivered\n{revoke_row}")
                 (self.base / "calls").unlink()
@@ -1010,12 +1010,34 @@ class ProducerShellTests(unittest.TestCase):
         case = out / "provider-cases" / "work-area-exhaustion"
         # A driver that writes far more than the bound is cut to it, and no temporary file stays.
         self.assertEqual((case / "execute-report").stat().st_size, judge.MAX_EVIDENCE_BYTES)
-        # The status line is appended after the cut, so a noisy stderr cannot lose it.
+        # The noise is cut to leave room for the journal's newest lines and the status line.
         status_line = "stager exit status 4\n"
         stderr = (case / "execute-stderr").read_text()
-        self.assertEqual(len(stderr), judge.MAX_EVIDENCE_BYTES + len(status_line))
+        noise = "x" * (judge.MAX_EVIDENCE_BYTES - 16384)
+        self.assertTrue(stderr.startswith(noise))
+        self.assertFalse(stderr.startswith(noise + "x"))
+        self.assertIn("journal line of", stderr)
         self.assertTrue(stderr.endswith(status_line))
         self.assertEqual({path.name for path in case.iterdir()}, set(judge.CASE_FILES))
+
+    def test_a_flood_of_journal_lines_keeps_the_newest_within_the_judges_bound(self):
+        import check_provider_conformance as judge
+        out = self.base / "out"
+        script = self.provider_case_script(out)
+        padding = "y" * 100
+        self.shell.stub(
+            "journalctl",
+            f'if [[ $1 != --sync ]]; then seq 1 3000 | awk \'{{ printf "line %d {padding}\\n", $1 }}\'; fi')
+        self.shell.out(script, COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        stderr = (case / "execute-stderr").read_text()
+        self.assertLessEqual(len(stderr), judge.MAX_EVIDENCE_BYTES)
+        self.assertIn("line 3000 ", stderr)
+        self.assertNotIn("line 2000 ", stderr)
+        output = (case / "runtime-output").read_text()
+        self.assertEqual(len(output), judge.MAX_EVIDENCE_BYTES)
+        self.assertTrue(output.endswith(f"line 3000 {padding}\n"))
+        self.assertNotIn("line 1 ", output)
 
     def test_the_leftovers_name_every_leaked_resource_in_the_judges_format(self):
         import check_provider_conformance as judge

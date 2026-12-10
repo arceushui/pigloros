@@ -1,7 +1,7 @@
 //! Cancel the exact running adapter witnessed by the guest selector.
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -23,12 +23,19 @@ pub(super) fn execute(
     input: &mut Cursor<Vec<u8>>,
     wait: impl FnOnce(&TransientServiceUnitName, &AtomicBool) -> Result<MainProcess, ConformanceError>
         + Send,
-) -> Result<GuestExecution, ConformanceError> {
+) -> Result<(GuestExecution, bool), ConformanceError> {
     let (client, admitted) = (exchange.client, exchange.admitted);
+    let recorded = AtomicBool::new(false);
     released::execute(exchange, input, wait, |_, attempt_id, agr1_digest, _| {
-        cancel_once(client, admitted, (attempt_id, agr1_digest), || {})
+        cancel_once(
+            client,
+            admitted,
+            (attempt_id, agr1_digest),
+            (|| {}, || recorded.store(true, Ordering::SeqCst)),
+        )
     })
     .and_then(ensure_cancelled)
+    .map(|execution| (execution, recorded.load(Ordering::SeqCst)))
 }
 
 /// Cancel the granted attempt before it can have released the adapter.
@@ -41,7 +48,7 @@ pub(super) fn execute(
 pub(super) fn execute_before_release(
     exchange: &Exchange<'_, impl GuestExchange + Sync>,
     input: &mut Cursor<Vec<u8>>,
-) -> Result<GuestExecution, ConformanceError> {
+) -> Result<(GuestExecution, bool), ConformanceError> {
     execute_before_release_within(exchange, input, KNOWN_WINDOW)
 }
 
@@ -50,9 +57,10 @@ fn execute_before_release_within(
     exchange: &Exchange<'_, impl GuestExchange + Sync>,
     input: &mut Cursor<Vec<u8>>,
     window: Duration,
-) -> Result<GuestExecution, ConformanceError> {
+) -> Result<(GuestExecution, bool), ConformanceError> {
     let (client, admitted) = (exchange.client, exchange.admitted);
     let gate = Gate::new(window);
+    let recorded = AtomicBool::new(false);
     released::execute_holding(
         exchange,
         &mut HeldInput { input, gate: &gate },
@@ -61,11 +69,17 @@ fn execute_before_release_within(
             |_: &_, _: &_| Ok(()),
             |(), attempt_id, agr1_digest, _: &AtomicBool| {
                 let _opens = Opens(&gate);
-                cancel_once(client, admitted, (attempt_id, agr1_digest), || gate.open())
+                cancel_once(
+                    client,
+                    admitted,
+                    (attempt_id, agr1_digest),
+                    (|| gate.open(), || recorded.store(true, Ordering::SeqCst)),
+                )
             },
         ),
     )
     .and_then(ensure_cancelled)
+    .map(|execution| (execution, recorded.load(Ordering::SeqCst)))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -156,16 +170,18 @@ fn ensure_cancelled(
     check_cancelled(execution.spy1_bytes(), cancellation.response(), attempt_id).map(|()| execution)
 }
 
-/// Send the cancellation once. `sent` runs when the request is written, before its answer is read.
+/// Send the cancellation once. `sent` runs when the request is written, before its answer is read,
+/// and `recorded` when the provider's acknowledgement that it recorded the cancellation is
+/// authenticated.
 fn cancel_once(
     client: &impl GuestExchange,
     admitted: &AdmittedSandboxProvider,
     (attempt_id, agr1_digest): ([u8; 16], [u8; 32]),
-    sent: impl FnOnce(),
+    observers: (impl FnOnce(), impl FnOnce()),
 ) -> Result<AuthenticatedCancellation, ConformanceError> {
     cancel_request(admitted, attempt_id, agr1_digest).and_then(|(request, bytes)| {
         client
-            .cancel(admitted, &request, &bytes, None, CONTROL_WINDOW, sent)
+            .cancel(admitted, &request, &bytes, None, CONTROL_WINDOW, observers)
             .map_err(refused)
     })
 }
@@ -281,6 +297,7 @@ pub(super) mod tests {
     }
 
     const GRANT: [u8; 32] = [0x5e; 32];
+    const NONE: (fn(), fn()) = (|| {}, || {});
 
     pub(in super::super) type Requests = Arc<Mutex<Vec<([u8; 16], [u8; 32])>>>;
 
@@ -342,12 +359,13 @@ pub(super) mod tests {
             ended.attempt,
             &requests,
         ));
-        let execution = execute(
+        let (execution, recorded) = execute(
             &case.exchange(&fake),
             &mut Cursor::new(Vec::new()),
             |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused),
         )?;
         assert_eq!(execution.spy1_bytes(), ended.spy1);
+        assert!(!recorded);
         assert_eq!(
             requests.lock().map(|seen| seen.clone()).ok(),
             Some(vec![(ended.attempt, GRANT)])
@@ -453,17 +471,25 @@ pub(super) mod tests {
             ),
         ));
         let sent = AtomicUsize::new(0);
-        let answered = cancel_once(&fake, case.provider(), (ended.attempt, GRANT), || {
-            sent.fetch_add(1, Ordering::SeqCst);
-        })?;
+        let answered = cancel_once(
+            &fake,
+            case.provider(),
+            (ended.attempt, GRANT),
+            (
+                || {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                },
+                || {},
+            ),
+        )?;
         assert_eq!(
             answered.response().result,
             SandboxCancellationResult::CancelledAndCleaned
         );
         assert_eq!(sent.load(Ordering::SeqCst), 1);
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(1));
-        cancel_once(&fake, case.provider(), (ended.attempt, GRANT), || {})?;
-        cancel_once(&fake, case.provider(), ([8; 16], GRANT), || {})?;
+        cancel_once(&fake, case.provider(), (ended.attempt, GRANT), NONE)?;
+        cancel_once(&fake, case.provider(), ([8; 16], GRANT), NONE)?;
         let identities = calls.lock().map(|seen| seen.clone()).unwrap_or_default();
         assert_eq!(identities.len(), 3);
         assert!(identities[0] == identities[1] && identities[1] != identities[2]);
@@ -476,7 +502,7 @@ pub(super) mod tests {
                 .ok();
             Err(GuestControlError::Refused(GuestRefusal::Other))
         });
-        assert!(cancel_once(&recording, case.provider(), (ended.attempt, GRANT), || {}).is_err());
+        assert!(cancel_once(&recording, case.provider(), (ended.attempt, GRANT), NONE).is_err());
         let derived = blake3::derive_key("PiglorOS.GuestCancellationFixture.v1", &ended.attempt);
         let identity = seen.lock().map(|seen| seen.clone()).unwrap_or_default();
         assert_eq!(identity.len(), 1);
@@ -488,7 +514,7 @@ pub(super) mod tests {
             &refused_by_the_provider,
             case.provider(),
             (ended.attempt, GRANT),
-            || {}
+            NONE
         )
         .is_err());
         Ok(())
@@ -508,9 +534,17 @@ pub(super) mod tests {
             ),
         ));
         let sent = AtomicUsize::new(0);
-        let failed = cancel_once(&fake, case.provider(), (ended.attempt, [0; 32]), || {
-            sent.fetch_add(1, Ordering::SeqCst);
-        });
+        let failed = cancel_once(
+            &fake,
+            case.provider(),
+            (ended.attempt, [0; 32]),
+            (
+                || {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                },
+                || {},
+            ),
+        );
         assert!(failed.is_err());
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(0));
         assert_eq!(sent.load(Ordering::SeqCst), 0);
@@ -530,10 +564,29 @@ pub(super) mod tests {
                 ended.attempt,
             ),
         ));
-        let execution =
+        let (execution, recorded) =
             execute_before_release(&case.exchange(&fake), &mut Cursor::new(Vec::new()))?;
         assert_eq!(execution.spy1_bytes(), ended.spy1);
+        assert!(!recorded);
         assert_eq!(calls.lock().map(|seen| seen.len()).ok(), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn an_acknowledged_cancellation_is_reported_recorded() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let (_child, pid) = runtime_child()?;
+        let fake = granting(ended.spy1.clone())
+            .cancelled(ended.attempt, ended.digest)
+            .acknowledging();
+        let wait =
+            |_: &TransientServiceUnitName, _: &AtomicBool| MainProcess::open(pid).map_err(refused);
+        let (_, recorded) = execute(&case.exchange(&fake), &mut Cursor::new(Vec::new()), wait)?;
+        assert!(recorded);
+        let (_, recorded) =
+            execute_before_release(&case.exchange(&fake), &mut Cursor::new(Vec::new()))?;
+        assert!(recorded);
         Ok(())
     }
 
