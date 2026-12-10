@@ -71,6 +71,8 @@ impl ErasureFenceReadyPortV1 for pos_store::memory::MemoryStore {
         Ok(false)
     }
 
+    /// A no-op: the memory adapter has no fence table, and
+    /// `timeline_has_fence_rows` is always `Ok(false)` there.
     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
     fn plant_fence_row_for_test(
         &self,

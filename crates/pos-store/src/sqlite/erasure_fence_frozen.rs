@@ -47,6 +47,8 @@ impl SqliteStore {
 
     /// Plant one fence row of the exact `timeline` on this store's own
     /// connection, so the store's inventory data version stays unchanged.
+    /// Check constraints are relaxed only for a lifecycle code outside the
+    /// valid range, and always restored.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the row cannot be written.
@@ -55,15 +57,18 @@ impl SqliteStore {
         timeline: TimelineId,
         lifecycle_code: i64,
     ) -> Result<(), CoreError> {
-        self.conn
-            .execute_batch(&format!(
-                "PRAGMA ignore_check_constraints = ON;
-                 INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
-                 VALUES ('{timeline}', x'{request}', {lifecycle_code});
-                 PRAGMA ignore_check_constraints = OFF;",
-                request = "07".repeat(32)
-            ))
-            .map_err(Self::into_storage_error)
+        let relaxed = !(2..=6).contains(&lifecycle_code);
+        let planted = self.conn.execute_batch(&format!(
+            "PRAGMA ignore_check_constraints = {relaxed};
+             INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
+             VALUES ('{timeline}', x'{request}', {lifecycle_code});",
+            relaxed = i32::from(relaxed),
+            request = "07".repeat(32)
+        ));
+        let reset = self
+            .conn
+            .execute_batch("PRAGMA ignore_check_constraints = OFF;");
+        planted.and(reset).map_err(Self::into_storage_error)
     }
 }
 

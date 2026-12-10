@@ -71,3 +71,13 @@ fn a_planted_row_freezes_and_a_planted_malformed_row_fails_closed() -> TestResul
     assert!(store.timeline_has_erasure_fence_rows(malformed).is_err());
     Ok(())
 }
+
+#[test]
+fn a_failed_plant_restores_the_check_constraints() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    let timeline = TimelineId::new();
+    store.plant_erasure_fence_row_for_test(timeline, 2)?;
+    assert!(store.plant_erasure_fence_row_for_test(timeline, 9).is_err());
+    assert!(insert(&store.conn, TimelineId::new(), 9).is_err());
+    Ok(())
+}
