@@ -4037,6 +4037,8 @@ struct RevocationAppend<'a> {
     maximum: u64,
     cleanup_scope: AppendDedupScope,
     authority: &'a ConsentAuthority,
+    #[cfg(all(target_os = "linux", test))]
+    reservation: &'a std::cell::RefCell<Option<ConsentRevocationReservation>>,
 }
 
 fn append_consent_revocation_events(
@@ -4109,6 +4111,7 @@ fn execute_append_consent_revocation_command(
     (reservation, authority): (ConsentRevocationReservation, &ConsentAuthority),
     reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
 ) {
+    let reservation = std::cell::RefCell::new(Some(reservation));
     let head = state.store.protected_logical_head(timeline);
     let result = head
         .and_then(|head| {
@@ -4141,6 +4144,8 @@ fn execute_append_consent_revocation_command(
                     maximum,
                     cleanup_scope,
                     authority,
+                    #[cfg(all(target_os = "linux", test))]
+                    reservation: &reservation,
                 },
             )
         })
@@ -4148,21 +4153,26 @@ fn execute_append_consent_revocation_command(
             events.ok_or_else(|| CoreError::Storage("event limit reached".to_owned()))
         })
         .map(|mut events| events.remove(0));
+    let reservation = reservation.into_inner();
     match result {
-        Ok(event) => match publish_revocation(
-            reservation,
-            authority,
-            timeline,
-            revocation,
-            event.seq.as_u64(),
-        ) {
+        Ok(event) => match reservation
+            .ok_or(pos_core::ConsentError::NoConsent)
+            .and_then(|reservation| {
+                publish_revocation(
+                    reservation,
+                    authority,
+                    timeline,
+                    revocation,
+                    event.seq.as_u64(),
+                )
+            }) {
             Ok(()) => drop(reply.send(Ok(event))),
             Err(_) => drop(reply.send(Err(StoreExecutorError::Store(CoreError::Storage(
                 "consent revocation session disappeared after append".to_owned(),
             ))))),
         },
         Err(error) => {
-            let _was_pending = reservation.abort_durable();
+            reservation.map(ConsentRevocationReservation::abort_durable);
             drop(reply.send(Err(StoreExecutorError::Store(error))));
         }
     }

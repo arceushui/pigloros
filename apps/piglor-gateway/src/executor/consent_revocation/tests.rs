@@ -7,6 +7,7 @@ use pos_core::{
     EntityId, ErasureRecoveryLimitsV1, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
+use std::cell::RefCell;
 
 const GATEWAY: &str = "gateway-signer";
 const LEASE: u32 = 3;
@@ -363,6 +364,7 @@ fn dispatch(
             maximum: 10,
             cleanup_scope: scope(),
             authority,
+            reservation: &RefCell::new(None),
         },
     )
 }
@@ -394,7 +396,7 @@ fn frozen_run(world: &World) -> (Result<Option<Vec<Event>>, CoreError>, ConsentA
     let host = world.bound_host(permit);
     host.freeze_timeline_for_test(world.timeline);
     let mut store = ExecutorStore::Host(Box::new(host), None);
-    let reservation = reserved_session(world, &authority);
+    let reservation = RefCell::new(Some(reserved_session(world, &authority)));
     let revocation = world.revocation(2);
     let result = journaled_revocation(
         &mut store,
@@ -407,9 +409,10 @@ fn frozen_run(world: &World) -> (Result<Option<Vec<Event>>, CoreError>, ConsentA
             maximum: 10,
             cleanup_scope: scope(),
             authority: &authority,
+            reservation: &reservation,
         },
     );
-    assert!(reservation.abort_durable());
+    assert!(some(reservation.into_inner()).abort_durable());
     drop(store);
     (result, authority)
 }
@@ -638,7 +641,7 @@ fn a_session_that_is_gone_cannot_be_fenced_after_the_commit() {
 }
 
 #[test]
-fn a_catch_up_that_cannot_read_the_timeline_is_indeterminate() {
+fn a_catch_up_of_a_timeline_without_containment_state_is_refused_unchanged() {
     let world = world();
     let authority = leased();
     let permit = ok(authority.serving_append_permit());
@@ -652,7 +655,10 @@ fn a_catch_up_that_cannot_read_the_timeline_is_indeterminate() {
         },
         ..pending
     };
-    assert_eq!(port.catch_up(&unknown), Err(Refusal::Indeterminate));
+    assert_eq!(
+        port.catch_up(&unknown),
+        Err(Refusal::ContainmentUnavailable)
+    );
     assert_eq!(port.catch_up(&pending), Ok(()));
 }
 
@@ -788,6 +794,10 @@ fn a_containment_refusal_of_the_catch_up_passes_through() {
     assert_eq!(
         Refusal::from(CoreError::ErasureContainmentUnavailable),
         Refusal::ContainmentUnavailable
+    );
+    assert_eq!(
+        Refusal::from(CoreError::Storage("other".to_owned())),
+        Refusal::Indeterminate
     );
 }
 
