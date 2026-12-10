@@ -877,6 +877,24 @@ restore_fb_tunnels() {
   cat network/boot-sysctl >"${FB_TUNNELS_SYSCTL}"
 }
 
+# A directory descriptor of a task's /proc entry must stop resolving names once the task is
+# reaped. FILE gets one row per read through the descriptor, `live` while the task runs and
+# `reaped` after it was killed and waited for: the read's exit status, then its output or the
+# error it printed, tabs and newlines flattened.
+proc_directory_probe() { # FILE
+  local pid fd live reaped live_status=0 reaped_status=0
+  sleep 600 &
+  pid=$!
+  exec {fd}<"/proc/${pid}"
+  live="$(cat "/proc/self/fd/${fd}/comm" 2>&1)" || live_status=$?
+  kill -KILL "${pid}" 2>/dev/null || true
+  { wait "${pid}" || true; } 2>/dev/null
+  reaped="$(cat "/proc/self/fd/${fd}/comm" 2>&1)" || reaped_status=$?
+  exec {fd}<&-
+  printf 'live\t%s\t%s\nreaped\t%s\t%s\n' "${live_status}" "${live//[$'\t\n']/ }" \
+    "${reaped_status}" "${reaped//[$'\t\n']/ }" >"$1"
+}
+
 # scripts/test_qemu_closure_evidence_producer.py sources the functions above.
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
   return 0
@@ -1069,5 +1087,6 @@ for value in 0 1 2; do
   network_case "fb-${value}" "${value}"
 done
 restore_fb_tunnels
+proc_directory_probe proc-directory
 
 printf 'complete\n' >status
