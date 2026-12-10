@@ -753,13 +753,14 @@ fn a_missing_committed_event_quarantines_the_authority() {
 }
 
 #[test]
-fn a_resync_that_cannot_read_the_timeline_quarantines_the_authority() {
+fn a_resync_that_cannot_read_the_timeline_quarantines_and_keeps_the_reservation() {
     let world = world();
     let authority = leased();
     let permit = ok(authority.serving_append_permit());
+    let held = RefCell::new(reserved_session(&world, &authority));
     let mut host = world.bound_host(permit);
     let mut port = host_port(&mut host, &authority, generation(), (permit, None));
-    let error = port.resynced(TimelineId::new(), "unread");
+    let error = port.resynced(TimelineId::new(), "unread", &held);
     assert!(matches!(
         error,
         CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Quarantined)
@@ -768,6 +769,7 @@ fn a_resync_that_cannot_read_the_timeline_quarantines_the_authority() {
         authority.state(),
         ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
     );
+    assert!(held.into_inner().abort_durable());
 }
 
 #[test]

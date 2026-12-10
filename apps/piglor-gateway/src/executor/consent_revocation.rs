@@ -43,7 +43,6 @@ struct HostPort<'a> {
     correlation: Option<CorrelationId>,
     reserved: Option<u64>,
     settled: Option<ConsentReservationV1>,
-    reservation: Option<&'a RefCell<ConsentRevocationReservation>>,
 }
 
 const ALREADY_RECORDED: &str = "consent revocation already recorded";
@@ -188,15 +187,14 @@ impl HostPort<'_> {
         self.quarantined()
     }
 
-    fn release_reservation(&self) {
-        if let Some(held) = self.reservation {
-            held.borrow_mut().release_resynced();
-        }
-    }
-
-    fn resynced(&mut self, timeline: TimelineId, message: &str) -> CoreError {
+    fn resynced(
+        &mut self,
+        timeline: TimelineId,
+        message: &str,
+        held: &RefCell<ConsentRevocationReservation>,
+    ) -> CoreError {
         if self.catch_up_timeline(timeline, None).is_ok() {
-            self.release_reservation();
+            held.borrow_mut().release_resynced();
             return CoreError::Storage(message.to_owned());
         }
         self.quarantined()
@@ -206,15 +204,16 @@ impl HostPort<'_> {
         &mut self,
         timeline: TimelineId,
         outcome: Result<ConsentRevocationResolutionV1, Refusal>,
+        held: &RefCell<ConsentRevocationReservation>,
     ) -> Result<Event, CoreError> {
         match outcome {
             Ok(ConsentRevocationResolutionV1::Committed { event_id }) => {
                 self.read_back(timeline, event_id)
             }
             Ok(ConsentRevocationResolutionV1::SessionResolved) => {
-                Err(self.resynced(timeline, ALREADY_RECORDED))
+                Err(self.resynced(timeline, ALREADY_RECORDED, held))
             }
-            Err(Refusal::NoConsent) => Err(self.resynced(timeline, NO_ACTIVE_GRANT)),
+            Err(Refusal::NoConsent) => Err(self.resynced(timeline, NO_ACTIVE_GRANT, held)),
             Err(refusal) => Err(refusal_to_core(refusal)),
         }
     }
@@ -320,7 +319,6 @@ const fn host_port<'a>(
         correlation,
         reserved: None,
         settled: None,
-        reservation: None,
     }
 }
 
@@ -335,7 +333,6 @@ fn run_on_host(
         generation,
         (append.permit, append.correlation),
     );
-    port.reservation = Some(append.reservation);
     let request = ConsentRevocationRequestV1 {
         timeline: append.timeline,
         subject_id: append.revocation.subject_id,
@@ -347,7 +344,7 @@ fn run_on_host(
         &request,
         ConsentRevocationPublishedStateV1::Active,
     );
-    port.reply(append.timeline, outcome)
+    port.reply(append.timeline, outcome, append.reservation)
         .map(|event| Some(vec![event]))
 }
 
