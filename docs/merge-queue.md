@@ -58,8 +58,8 @@ review automation after it posts its review comment, into a GitHub review. That
 review is advisory input to the independent review: it never adds
 `ready-to-merge`, and the ruleset requires no approvals. The approve path
 needs the repository setting "Allow GitHub Actions to create and approve pull
-requests" turned on. The queue entry point
-is restricted instead:
+requests" turned on. The review is attached to the commit that was current
+when the label was added. The queue entry point is restricted as follows:
 
 - **Trunk GitHub commands are disabled**, so a `/trunk merge` comment from
   anyone does nothing.

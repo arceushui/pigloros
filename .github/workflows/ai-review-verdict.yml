@@ -28,6 +28,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           LABEL_NAME: ${{ github.event.label.name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           # Dismiss this bot's earlier verdict so a stale review cannot block or approve.
@@ -38,13 +39,13 @@ jobs:
                 -f message="Superseded by a newer AI review verdict."
             done
           if [ "${LABEL_NAME}" = "ai-approved" ]; then
-            gh pr review "${PR_NUMBER}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --approve \
-              --body "Approved via ai-approved label."
+            review_event=APPROVE
+            review_body="Approved via ai-approved label."
           else
-            gh pr review "${PR_NUMBER}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --request-changes \
-              --body "Changes requested via ai-changes-requested label."
+            review_event=REQUEST_CHANGES
+            review_body="Changes requested via ai-changes-requested label."
           fi
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" \
+            -f event="${review_event}" \
+            -f body="${review_body}" \
+            -f commit_id="${HEAD_SHA}"
