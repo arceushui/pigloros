@@ -90,8 +90,13 @@ fn cpv1_over(
 /// shares the one-ref CPV1's bytes before and after the refs array.
 fn ordering_bytes<'b>(one: &'b [u8], empty: &[u8]) -> &'b [u8] {
     let before = empty.iter().zip(one).take_while(|(a, b)| a == b).count();
-    let after = empty.len() - before - 1;
-    &one[before + 2..one.len() - after]
+    let (prefix, rest) = empty.split_at(before);
+    let suffix = rest.get(1..).unwrap_or_default();
+    one.strip_prefix(prefix)
+        .and_then(<[u8]>::split_first)
+        .and_then(|(_, tail)| tail.strip_suffix(suffix))
+        .and_then(<[u8]>::split_first)
+        .map_or(&[], |(_, bytes)| bytes)
 }
 
 impl<'a> ScopedRefsV1<'a> {
