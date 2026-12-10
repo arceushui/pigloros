@@ -817,21 +817,22 @@ fn kill_and_wait(pid: u32) -> TestResult {
     Ok(())
 }
 
-/// The command line of `pid`, read once the kernel has published it. `spawn`
-/// returns when the child's exec-error pipe closes, which happens before the
-/// new image's argument area is set, so a read right after it can be empty.
+/// Wait until the command line of `pid` is `wanted`. `spawn` returns when the
+/// child's exec-error pipe closes, before the new image is running, so until
+/// then the child still shows the forked copy of this process's own command
+/// line (or an empty one), which is not the orphan's.
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn cmdline_after_exec(pid: u32) -> TestResult<Vec<u8>> {
+fn wait_for_cmdline(pid: u32, wanted: &[u8]) -> TestResult {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         // A process that vanishes mid-poll fails the test, which is right.
         let cmdline = fs::read(format!("/proc/{pid}/cmdline"))?;
-        if !cmdline.is_empty() {
-            return Ok(cmdline);
+        if cmdline == wanted {
+            return Ok(());
         }
         assert!(
             Instant::now() < deadline,
-            "cmdline still empty after 10 s: {pid}"
+            "cmdline of {pid} is still {cmdline:?} after 10 s, wanted {wanted:?}"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -871,10 +872,7 @@ fn the_orphan_outlives_the_adapter_that_left_it() -> TestResult {
     let direct = leave_orphan(Path::new(BINARY), &attempt()?).ok_or("no orphan")?;
     let mut guard = Orphan::of(direct)?;
     wait_until_running_or_idle(direct)?;
-    assert_eq!(
-        cmdline_after_exec(direct)?,
-        format!("{BINARY}\0idle\0600000\0").into_bytes()
-    );
+    wait_for_cmdline(direct, format!("{BINARY}\0idle\0600000\0").as_bytes())?;
     guard.kill_and_reap()?;
     // An executable that exits without reading its attempt is not fed (the
     // attempt is larger than a pipe's buffer, so the write fails): nothing is

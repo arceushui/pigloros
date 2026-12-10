@@ -1,0 +1,399 @@
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+
+use pos_core::{EntityId, EventId, TimelineId};
+use pos_store::sqlite::owner_store_adapters::{
+    latest_subject_field_event_id, subject_root_timeline,
+};
+
+use pos_store::subject_data_consumer::PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
+
+use super::*;
+use crate::command::Command;
+use crate::test_support::{software_device, Failure, Installed, SoftEnv, TestResult};
+
+const TAG: &str = PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
+
+/// The accepted weight set `{name: [0.5, 1.0]}` for a short name.
+fn weights(name: &str) -> Vec<u8> {
+    let mut bytes = vec![0xa1, 0x60 + u8::try_from(name.len()).unwrap_or(u8::MAX)];
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.extend_from_slice(&[0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00]);
+    bytes
+}
+
+fn with_stdin(fixture: &Installed, stdin: &[u8]) -> SoftEnv {
+    SoftEnv {
+        stdin: stdin.to_vec(),
+        ..fixture.env()
+    }
+}
+
+fn request(fixture: &Installed) -> Request {
+    fixture.request(Command::WriteField, Some(TAG))
+}
+
+fn write(fixture: &Installed, plaintext: &[u8]) -> Result<(), CliError> {
+    run(&mut with_stdin(fixture, plaintext), &request(fixture))
+}
+
+fn latest(fixture: &Installed) -> TestResult<Option<EventId>> {
+    let subject = fixture.subject;
+    let asked = request(fixture);
+    let found = Session::with(&mut fixture.env(), &asked, |_, session| {
+        session
+            .root()
+            .seams()
+            .store
+            .guarded(|binding| {
+                subject_root_timeline(binding, subject).and_then(|timeline| {
+                    latest_subject_field_event_id(binding, timeline, subject, TAG)
+                })
+            })
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(CliError::ReadRefused)
+    });
+    Ok(found?)
+}
+
+/// Append `plaintext` after `predecessor` as the command does, with the
+/// predecessor given instead of read.
+fn append_after(
+    fixture: &Installed,
+    plaintext: &[u8],
+    predecessor: Option<EventId>,
+) -> Result<(), CliError> {
+    let asked = request(fixture);
+    Session::with(&mut fixture.env(), &asked, |env, session| {
+        let timeline = subject::root_timeline(session, fixture.subject)?;
+        let Signer {
+            epoch,
+            signing,
+            mut keys,
+        } = subject::signer(session, fixture.subject)?;
+        let mut seams = session.root().seams();
+        let id = SubjectId::from_bytes(fixture.subject.inner().to_bytes());
+        unlock_subject(&mut seams, id, epoch, || bridge(env))?
+            .install_into(&mut keys)
+            .ok()
+            .ok_or(CliError::RegistryRefused)?;
+        let target = Target {
+            subject: fixture.subject,
+            timeline,
+            epoch,
+            tag: TAG,
+            selector: SubjectFieldSelectorV1::PersonaPreferenceWeights,
+            plaintext,
+        };
+        append_owner_subject_field(
+            seams.store,
+            &mut keys,
+            &mut seams.nonces,
+            seams.mac_key,
+            &OwnerSubjectFieldAppendV1 {
+                timeline_id: timeline,
+                epoch,
+                field_tag: TAG,
+                plaintext,
+                retry_identity: &retry_identity(&target, predecessor),
+                expected_predecessor: predecessor,
+                signing: &signing,
+            },
+        )
+        .map(drop)
+        .map_err(|_| CliError::WriteRefused)
+    })
+}
+
+#[test]
+fn a_first_value_is_written_with_nothing_on_standard_output() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(latest(&fixture)?, None);
+    let mut env = with_stdin(&fixture, &weights("alpha"));
+    assert_eq!(run(&mut env, &request(&fixture)), Ok(()));
+    assert!(env.stdout.is_empty());
+    assert_eq!(env.last_stdin_limit, MAX_SUBJECT_DATA_BYTES + 1);
+    assert!(latest(&fixture)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_second_value_replaces_the_first_through_its_predecessor() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let first = latest(&fixture)?;
+    assert_eq!(write(&fixture, &weights("beta")), Ok(()));
+    let second = latest(&fixture)?;
+    assert!(first.is_some() && second.is_some());
+    assert_ne!(first, second);
+    Ok(())
+}
+
+#[test]
+fn a_retry_of_the_same_plaintext_commits_nothing_more() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let first = latest(&fixture)?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    assert_eq!(latest(&fixture)?, first);
+    assert_eq!(write(&fixture, &weights("beta")), Ok(()));
+    assert_ne!(latest(&fixture)?, first);
+    Ok(())
+}
+
+#[test]
+fn a_value_that_was_replaced_can_be_written_again() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let first = latest(&fixture)?;
+    assert_eq!(write(&fixture, &weights("beta")), Ok(()));
+    let second = latest(&fixture)?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let third = latest(&fixture)?;
+    assert!(third.is_some());
+    assert_ne!(third, first);
+    assert_ne!(third, second);
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    assert_eq!(latest(&fixture)?, third);
+    Ok(())
+}
+
+#[test]
+fn an_append_after_a_stale_predecessor_fails_closed() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let stale = latest(&fixture)?;
+    assert_eq!(write(&fixture, &weights("beta")), Ok(()));
+    let current = latest(&fixture)?;
+    assert_eq!(
+        append_after(&fixture, &weights("gamma"), stale),
+        Err(CliError::WriteRefused)
+    );
+    assert_eq!(latest(&fixture)?, current);
+    assert_eq!(append_after(&fixture, &weights("gamma"), current), Ok(()));
+    assert_ne!(latest(&fixture)?, current);
+    Ok(())
+}
+
+#[test]
+fn a_rerun_after_a_committed_event_commits_nothing_more() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    let committed = latest(&fixture)?;
+    assert!(committed.is_some());
+    let mut rerun = with_stdin(&fixture, &weights("alpha"));
+    assert_eq!(run(&mut rerun, &request(&fixture)), Ok(()));
+    assert!(rerun.stdout.is_empty());
+    assert_eq!(latest(&fixture)?, committed);
+    Ok(())
+}
+
+#[test]
+fn the_retry_identity_binds_the_subject_the_tag_the_predecessor_and_the_plaintext() {
+    let subject = EntityId::new();
+    let predecessor = Some(EventId::new());
+    let target = |subject, tag, plaintext| Target {
+        subject,
+        timeline: TimelineId::new(),
+        epoch: 1,
+        tag,
+        selector: SubjectFieldSelectorV1::PersonaPreferenceWeights,
+        plaintext,
+    };
+    let identity = retry_identity(&target(subject, "tag", b"value"), predecessor);
+    assert_eq!(
+        identity,
+        retry_identity(&target(subject, "tag", b"value"), predecessor)
+    );
+    for other in [
+        retry_identity(&target(EntityId::new(), "tag", b"value"), predecessor),
+        retry_identity(&target(subject, "tag2", b"value"), predecessor),
+        retry_identity(&target(subject, "tag", b"value2"), predecessor),
+        retry_identity(&target(subject, "ta", b"gvalue"), predecessor),
+        retry_identity(&target(subject, "tag", b"value"), Some(EventId::new())),
+        retry_identity(&target(subject, "tag", b"value"), None),
+    ] {
+        assert_ne!(identity, other);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&subject.inner().to_bytes());
+    hasher.update(&3_u32.to_le_bytes());
+    hasher.update(b"tag");
+    hasher.update(&[1]);
+    hasher.update(
+        &predecessor
+            .map(|event| event.inner().to_bytes())
+            .unwrap_or_default(),
+    );
+    hasher.update(&5_u32.to_le_bytes());
+    hasher.update(b"value");
+    assert_eq!(identity, *hasher.finalize().as_bytes());
+    let mut none = blake3::Hasher::new();
+    none.update(&subject.inner().to_bytes());
+    none.update(&3_u32.to_le_bytes());
+    none.update(b"tag");
+    none.update(&[0; 17]);
+    none.update(&5_u32.to_le_bytes());
+    none.update(b"value");
+    assert_eq!(
+        retry_identity(&target(subject, "tag", b"value"), None),
+        *none.finalize().as_bytes()
+    );
+}
+
+#[test]
+fn input_that_is_not_a_document_is_refused_before_the_ceremony() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let requests = fixture.device.requests().len();
+    for stdin in [Vec::new(), b"not a weight set".to_vec()] {
+        assert_eq!(write(&fixture, &stdin), Err(CliError::InvalidDocument));
+    }
+    assert_eq!(fixture.device.requests().len(), requests);
+    assert_eq!(latest(&fixture)?, None);
+    Ok(())
+}
+
+#[test]
+fn an_unregistered_tag_is_refused_before_standard_input_is_read() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let requests = fixture.device.requests().len();
+    for tag in [Some("other.field".to_owned()), None] {
+        let asked = Request {
+            tag,
+            ..request(&fixture)
+        };
+        let mut env = with_stdin(&fixture, &weights("alpha"));
+        assert_eq!(run(&mut env, &asked), Err(CliError::InvalidFieldTag));
+        assert_eq!(env.last_stdin_limit, 0);
+    }
+    assert_eq!(fixture.device.requests().len(), requests);
+    assert_eq!(latest(&fixture)?, None);
+    Ok(())
+}
+
+#[test]
+fn oversize_input_and_a_terminal_are_refused() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let mut env = with_stdin(&fixture, &vec![0; MAX_SUBJECT_DATA_BYTES + 1]);
+    assert_eq!(
+        run(&mut env, &request(&fixture)),
+        Err(CliError::InputTooLarge)
+    );
+    assert_eq!(env.last_stdin_limit, MAX_SUBJECT_DATA_BYTES + 1);
+    let mut terminal = with_stdin(&fixture, &weights("alpha"));
+    terminal.stdin_terminal = true;
+    assert_eq!(
+        run(&mut terminal, &request(&fixture)),
+        Err(CliError::StdinIsTerminal)
+    );
+    assert_eq!(latest(&fixture)?, None);
+    Ok(())
+}
+
+#[test]
+fn an_unknown_subject_is_unavailable_and_an_unenrolled_one_is_refused() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let stranger = Request {
+        subject: EntityId::new(),
+        ..request(&fixture)
+    };
+    assert_eq!(
+        run(&mut with_stdin(&fixture, &weights("alpha")), &stranger),
+        Err(CliError::SubjectUnavailable)
+    );
+    let unenrolled = Installed::new()?;
+    assert_eq!(
+        write(&unenrolled, &weights("alpha")),
+        Err(CliError::RegistryRefused)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_ceremony_that_fails_leaves_the_root_closed_and_the_next_write_succeeds() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let mut stranger_device = with_stdin(&fixture, &weights("alpha"));
+    stranger_device.device = software_device(&fixture.clock);
+    assert_eq!(
+        run(&mut stranger_device, &request(&fixture)),
+        Err(CliError::CeremonyFailed)
+    );
+    let mut missing = with_stdin(&fixture, &weights("alpha"));
+    missing.failure = Some(Failure::Authenticator);
+    assert_eq!(
+        run(&mut missing, &request(&fixture)),
+        Err(CliError::AuthenticatorUnavailable)
+    );
+    assert!(stranger_device.stdout.is_empty());
+    assert_eq!(latest(&fixture)?, None);
+    assert_eq!(write(&fixture, &weights("alpha")), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_subject_without_its_wrap_cannot_be_unlocked() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let keys = fixture.state_leaf().join("subject-keys.v1");
+    for entry in fs::read_dir(&keys)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("wrap."))
+        {
+            fs::remove_file(path)?;
+        }
+    }
+    assert_eq!(
+        write(&fixture, &weights("alpha")),
+        Err(CliError::RegistryRefused)
+    );
+    assert_eq!(latest(&fixture)?, None);
+    Ok(())
+}
+
+#[test]
+fn an_unusable_signing_key_file_refuses_before_the_ceremony() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let path = fixture.state_leaf().join("owner-signing-key.v1");
+    fs::write(&path, b"short")?;
+    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    let requests = fixture.device.requests().len();
+    assert_eq!(
+        write(&fixture, &weights("alpha")),
+        Err(CliError::InterfaceUnavailable)
+    );
+    assert_eq!(fixture.device.requests().len(), requests);
+    Ok(())
+}
+
+#[test]
+fn a_refused_append_is_a_write_refusal_and_leaves_no_value() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    fs::write(
+        fixture.state_leaf().join("subject-nonce-ledger.v1"),
+        b"garbage",
+    )?;
+    assert_eq!(
+        write(&fixture, &weights("alpha")),
+        Err(CliError::WriteRefused)
+    );
+    assert_eq!(latest(&fixture)?, None);
+    Ok(())
+}
+
+#[test]
+fn the_registry_runs_the_command() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(
+        crate::cmd::run(
+            &mut with_stdin(&fixture, &weights("alpha")),
+            &request(&fixture)
+        ),
+        Ok(())
+    );
+    assert!(latest(&fixture)?.is_some());
+    Ok(())
+}

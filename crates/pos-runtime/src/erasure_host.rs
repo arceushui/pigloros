@@ -1,5 +1,7 @@
 //! Single-owner execution boundary for erasure-protected store operations.
 
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+mod fence_frozen;
 mod fence_ready;
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
 #[cfg(target_os = "linux")]
@@ -7783,6 +7785,11 @@ mod tests {
             pos_store::sqlite::erasure_fence_ready::ErasureFenceNotReadyV1,
         > {
             Ok(pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1::NoFenceTable)
+        }
+
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        fn timeline_has_fence_rows(&self, _timeline: TimelineId) -> Result<bool, CoreError> {
+            Ok(false)
         }
     }
 

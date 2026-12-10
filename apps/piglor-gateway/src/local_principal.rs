@@ -82,7 +82,8 @@ use pos_core::{
 };
 use pos_crypto::consent_grant::{consent_purpose_digest, consent_purpose_plaintext};
 use pos_local_erasure_loader::local_principal::{
-    derived_hash, derived_timeline, local_principal_authority_timeline, local_principal_grant_id,
+    derived_hash, derived_timeline, local_principal_authority_timeline,
+    local_principal_consent_timeline, local_principal_grant_id,
 };
 use pos_runtime::ErasureExecutionHostV1;
 use serde::Deserialize;
@@ -1669,13 +1670,6 @@ fn framed_consent(hasher: &mut blake3::Hasher, consent: Option<&LocalConsentDraf
 fn framed(hasher: &mut blake3::Hasher, value: &[u8]) {
     hasher.update(&(value.len() as u64).to_be_bytes());
     hasher.update(value);
-}
-
-/// The one consent Timeline of a store's Local Principal (#309): a root
-/// Timeline under this well-known identity, which no client can create.
-#[must_use]
-pub fn local_principal_consent_timeline() -> TimelineId {
-    derived_timeline("pigloros gateway local principal consent timeline v1")
 }
 
 /// The bounds of one complete consent Timeline read.

@@ -18,12 +18,13 @@
 //! so the set cannot change while the Gateway serves.
 
 use pos_core::{ErasureHostErrorV1, TimelineId};
-use pos_local_erasure_loader::local_principal::local_principal_authority_timeline;
+use pos_local_erasure_loader::local_principal::{
+    local_principal_authority_timeline, local_principal_consent_timeline,
+};
 use pos_runtime::ErasureExecutionHostV1;
 
 use crate::{
-    decision_preview::decision_previews_timeline,
-    local_principal::local_principal_consent_timeline, subject_export::subject_exports_timeline,
+    decision_preview::decision_previews_timeline, subject_export::subject_exports_timeline,
     world_bodies::world_bodies_timeline,
 };
 

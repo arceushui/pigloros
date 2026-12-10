@@ -165,6 +165,8 @@ pub mod consent_revocation_writers;
 mod consent_write_fence;
 mod counterfactual_store;
 mod erasure_admissions;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+mod erasure_fence_frozen;
 pub mod erasure_fence_ready;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod erasure_fence_reconcile;
