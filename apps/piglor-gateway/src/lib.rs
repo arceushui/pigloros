@@ -1076,7 +1076,9 @@ mod coverage_tests {
             .await
             .test_ok()
             .is_accepted());
-        gateway.consent_authority.quarantine();
+        gateway
+            .consent_authority
+            .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
         let refused = gateway
             .admit_geo_location_with_consent(request(), &token, 0)
             .await
@@ -1117,7 +1119,9 @@ mod coverage_tests {
             .await
             .test_ok()
             .is_rate_limited());
-        gateway.consent_authority.quarantine();
+        gateway
+            .consent_authority
+            .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
         let refused = gateway
             .admit_owntracks_ingress(HANDLE, SECRET, payload())
             .await
@@ -1140,7 +1144,9 @@ mod coverage_tests {
             .restore_consent_history_locked(timeline.id())
             .await
             .test_ok();
-        gateway.consent_authority.quarantine();
+        gateway
+            .consent_authority
+            .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
         let refused = gateway
             .restore_consent_history_locked(timeline.id())
             .await
@@ -2428,7 +2434,8 @@ impl Gateway {
             error,
             GatewayError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::LeaseFenced)
         ) {
-            self.consent_authority.quarantine();
+            self.consent_authority
+                .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
         }
         error
     }
@@ -6817,7 +6824,9 @@ mod tests {
         ));
         assert_eq!(
             gateway.consent_authority.state(),
-            pos_core::ConsentAuthorityStateV1::Quarantined
+            pos_core::ConsentAuthorityStateV1::Quarantined(
+                pos_core::ConsentQuarantineCauseV1::Unknown
+            )
         );
         drop(gateway);
     }
@@ -6857,7 +6866,9 @@ mod tests {
         ));
         assert_eq!(
             gateway.consent_authority.state(),
-            pos_core::ConsentAuthorityStateV1::Quarantined
+            pos_core::ConsentAuthorityStateV1::Quarantined(
+                pos_core::ConsentQuarantineCauseV1::Unknown
+            )
         );
         drop(gateway);
     }
