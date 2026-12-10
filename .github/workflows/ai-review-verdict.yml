@@ -79,9 +79,10 @@ jobs:
             -f commit_id="${HEAD_SHA}" \
             --jq '.id')
 
-          # Dismiss this bot's earlier verdicts only after the new one is posted.
-          dismiss_bot_reviews "${new_review_id}"
-
           remove_label "${opposite_label}"
           # Let the next review round start with a fresh ready for review event.
           remove_label "ready%20for%20review"
+
+          # Dismiss this bot's earlier verdicts last, after the new one is posted and the
+          # labels are cleaned up, so a dismissal failure cannot leave a round stuck.
+          dismiss_bot_reviews "${new_review_id}"
