@@ -730,9 +730,10 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual((case / "leftovers").read_text(), "clean\n")
         self.assertIn("stager exit status 4\n", (case / "execute-stderr").read_text())
         # The units' journal is kept beside the driver's own stderr, for a case that never ran.
-        self.assertIn("journal line of --boot --no-pager --output=short-monotonic --unit="
-                      "piglor-sandbox-runtime.service --unit=pigloros-attempt-*",
-                      (case / "execute-stderr").read_text())
+        self.assertRegex((case / "execute-stderr").read_text(),
+                         r"journal line of --boot --since=@[0-9]+\.[0-9]{6} --no-pager "
+                         r"--output=short-monotonic --unit=piglor-sandbox-runtime\.service "
+                         r"--unit=pigloros-attempt-\*")
         # The unit is stopped after the exchange and the runtime root is removed again.
         steps = [line.split()[0] + " " + " ".join(line.split()[1:2]) for line in calls]
         self.assertLess(steps.index("systemd-run --quiet"), steps.index("pos-sandboxd-conformance execute"))
@@ -747,7 +748,7 @@ class ProducerShellTests(unittest.TestCase):
                                      ("cancel-while-running", "--cancel-running", "cancel"),
                                      ("revoked-while-running", "--revoke-running", "revoke")):
             more = ("revoke\\t" + "ab" * 32 + "\\t" + "cd" * 16 + "\\t" + "ef" * 32 + "\\tcancelled\\n"
-                    if act == "revoke" else "")
+                    if act == "revoke" else "sca1\\trecorded\\n")
             with self.subTest(case_id=case_id):
                 out = self.base / case_id
                 self.shell.out(self.provider_case_script(
@@ -762,7 +763,7 @@ class ProducerShellTests(unittest.TestCase):
                 self.assertEqual((case / "execute-report").read_text(),
                                  "execute\texecuted\noutcome\tCancelled\n")
                 revoke_row = (f"revoke\t{'ab' * 32}\t{'cd' * 16}\t{'ef' * 32}\tcancelled\n"
-                              if act == "revoke" else "")
+                              if act == "revoke" else "sca1\trecorded\n")
                 self.assertEqual((case / "act-report").read_text(),
                                  f"act\t{act}\tdelivered\n{revoke_row}")
                 (self.base / "calls").unlink()
@@ -1010,12 +1011,65 @@ class ProducerShellTests(unittest.TestCase):
         case = out / "provider-cases" / "work-area-exhaustion"
         # A driver that writes far more than the bound is cut to it, and no temporary file stays.
         self.assertEqual((case / "execute-report").stat().st_size, judge.MAX_EVIDENCE_BYTES)
-        # The status line is appended after the cut, so a noisy stderr cannot lose it.
+        # The noise is cut to leave room for the journal's newest lines and the status line.
         status_line = "stager exit status 4\n"
         stderr = (case / "execute-stderr").read_text()
-        self.assertEqual(len(stderr), judge.MAX_EVIDENCE_BYTES + len(status_line))
+        noise = "x" * (judge.MAX_EVIDENCE_BYTES - 16384 - 32)
+        self.assertTrue(stderr.startswith(noise))
+        self.assertFalse(stderr.startswith(noise + "x"))
+        self.assertIn("journal line of", stderr)
         self.assertTrue(stderr.endswith(status_line))
         self.assertEqual({path.name for path in case.iterdir()}, set(judge.CASE_FILES))
+
+    def test_a_flood_of_journal_lines_and_noise_keeps_the_newest_within_the_judges_bound(self):
+        import check_provider_conformance as judge
+        out = self.base / "out"
+        script = self.provider_case_script(out, noisy=True)
+        padding = "y" * 100
+        self.shell.stub(
+            "journalctl",
+            f'if [[ $1 != --sync ]]; then seq 1 3000 | awk \'{{ printf "line %d {padding}\\n", $1 }}\'; fi')
+        self.shell.out(script, COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        stderr = (case / "execute-stderr").read_text()
+        status_line = "stager exit status 4\n"
+        noise = judge.MAX_EVIDENCE_BYTES - 16384 - 32
+        self.assertEqual(len(stderr), noise + 16384 + len(status_line))
+        self.assertLessEqual(len(stderr), judge.MAX_EVIDENCE_BYTES)
+        self.assertTrue(stderr.startswith("x" * noise))
+        self.assertFalse(stderr.startswith("x" * (noise + 1)))
+        self.assertIn("line 3000 ", stderr)
+        self.assertNotIn("line 2000 ", stderr)
+        output = (case / "runtime-output").read_text()
+        self.assertEqual(len(output), judge.MAX_EVIDENCE_BYTES)
+        self.assertTrue(output.endswith(f"line 3000 {padding}\n"))
+        self.assertNotIn("line 1 ", output)
+
+    def test_the_captured_journal_starts_at_the_case_and_asks_for_a_form_journalctl_accepts(self):
+        out = self.base / "out"
+        script = self.provider_case_script(out)
+        # One line older than the case and one later; a since that is not `@SECONDS.MICROSECONDS`
+        # (the form the collector's other journal reads use) is an error, not an empty journal.
+        self.shell.stub("journalctl", r'''
+if [[ $1 == --sync ]]; then exit 0; fi
+since=""
+for argument in "$@"; do
+  case "${argument}" in --since=*) since="${argument#--since=}" ;; esac
+done
+[[ ${since} =~ ^@[0-9]+\.[0-9]{6}$ ]] || { echo "bad since: ${since}" >&2; exit 1; }
+epoch="${since#@}"
+epoch="${epoch%.*}"
+now="$(date +%s)"
+if (( now - 3600 >= epoch )); then echo "line before the case"; fi
+if (( now + 3600 >= epoch )); then echo "line after the case start"; fi
+''')
+        self.shell.out(script, COLLECTOR)
+        case = out / "provider-cases" / "work-area-exhaustion"
+        for name in ("execute-stderr", "runtime-output"):
+            text = (case / name).read_text()
+            self.assertIn("line after the case start", text, name)
+            self.assertNotIn("line before the case", text, name)
+            self.assertNotIn("bad since", text, name)
 
     def test_the_leftovers_name_every_leaked_resource_in_the_judges_format(self):
         import check_provider_conformance as judge
