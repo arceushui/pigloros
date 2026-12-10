@@ -52,9 +52,15 @@ Do **not**:
 Merging is a maintainer decision, not a CI check. Agents add the label only when
 a direct request or explicit standing authorization covers the PR, independent
 review is clean, and required CI is green. They act through the maintainer's
-own account, so they add no collaborator or bot. Nothing in the repository's
-workflows approves or blocks a pull request for its author; the queue entry
-point is restricted instead:
+own account, so agents add no collaborator or bot. The AI Review Verdict
+workflow turns the `ai-approved` or `ai-changes-requested` label, set by the
+review automation after it posts its review comment, into a GitHub review. That
+review is advisory input to the independent review: it never adds
+`ready-to-merge`, and the ruleset requires no approvals. The approve path
+needs the repository setting "Allow GitHub Actions to create and approve pull
+requests" turned on. The review is attached to the commit that was current
+when the label was added. If a verdict is lost or the job fails, remove and re-add
+`ready for review` (or re-run the failed job) to start a new round. The queue entry point is restricted as follows:
 
 - **Trunk GitHub commands are disabled**, so a `/trunk merge` comment from
   anyone does nothing.
