@@ -99,6 +99,8 @@ macro_rules! submit {
     }};
 }
 
+#[cfg(all(target_os = "linux", test))]
+pub mod consent_revocation;
 pub mod decision_preview;
 pub mod erasure;
 pub mod projection;
@@ -505,6 +507,7 @@ enum Command {
         permit: ConsentAppendPermit,
         maximum: u64,
         reservation: ConsentRevocationReservation,
+        authority: ConsentAuthority,
         reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
     },
     #[cfg(test)]
@@ -1914,6 +1917,7 @@ impl StoreExecutor {
         permit: ConsentAppendPermit,
         maximum: u64,
         reservation: ConsentRevocationReservation,
+        authority: ConsentAuthority,
     ) -> Result<Event, StoreExecutorError> {
         submit!(self, |reply| Command::AppendConsentRevocation {
             timeline,
@@ -1922,6 +1926,7 @@ impl StoreExecutor {
             permit,
             maximum,
             reservation,
+            authority,
             reply,
         })
     }
@@ -4004,6 +4009,7 @@ fn execute_append_consent_revocation_command_from_command(
         permit,
         maximum,
         reservation,
+        authority,
         reply,
     } = command
     {
@@ -4014,10 +4020,64 @@ fn execute_append_consent_revocation_command_from_command(
             cleanup_scope,
             permit,
             maximum,
-            reservation,
+            (reservation, &authority),
             reply,
         );
     }
+}
+
+struct RevocationAppend<'a> {
+    timeline: TimelineId,
+    #[cfg(all(target_os = "linux", test))]
+    revocation: &'a ConsentRevokedV1,
+    #[cfg(all(target_os = "linux", test))]
+    correlation: Option<CorrelationId>,
+    drafts: &'a [EventDraft],
+    permit: ConsentAppendPermit,
+    maximum: u64,
+    cleanup_scope: AppendDedupScope,
+    #[cfg(all(target_os = "linux", test))]
+    authority: &'a ConsentAuthority,
+}
+
+fn append_consent_revocation_events(
+    store: &mut ExecutorStore,
+    append: &RevocationAppend<'_>,
+) -> Result<Option<Vec<Event>>, CoreError> {
+    #[cfg(all(target_os = "linux", test))]
+    if let Some(journaled) = consent_revocation::journaled_revocation(store, append) {
+        return journaled;
+    }
+    let RevocationAppend {
+        timeline,
+        drafts,
+        permit,
+        maximum,
+        cleanup_scope,
+        ..
+    } = *append;
+    store.execute(
+        |host| {
+            host.command_sender().and_then(|mut sender| {
+                sender.append_consent_revocation_bounded(
+                    timeline,
+                    drafts,
+                    permit,
+                    maximum,
+                    cleanup_scope,
+                )
+            })
+        },
+        |store| {
+            store.append_consent_revocation_bounded(
+                timeline,
+                drafts,
+                permit,
+                maximum,
+                cleanup_scope,
+            )
+        },
+    )
 }
 
 fn execute_append_consent_revocation_command(
@@ -4027,9 +4087,11 @@ fn execute_append_consent_revocation_command(
     cleanup_scope: AppendDedupScope,
     permit: ConsentAppendPermit,
     maximum: u64,
-    reservation: ConsentRevocationReservation,
+    (reservation, authority): (ConsentRevocationReservation, &ConsentAuthority),
     reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
 ) {
+    #[cfg(not(all(target_os = "linux", test)))]
+    let _ = authority;
     let head = state.store.protected_logical_head(timeline);
     let result = head
         .and_then(|head| {
@@ -4049,27 +4111,20 @@ fn execute_append_consent_revocation_command(
                 payload,
             );
             draft.correlation_id = *correlation;
-            let drafts = [draft];
-            state.store.execute(
-                |host| {
-                    host.command_sender().and_then(|mut sender| {
-                        sender.append_consent_revocation_bounded(
-                            timeline,
-                            &drafts,
-                            permit,
-                            maximum,
-                            cleanup_scope,
-                        )
-                    })
-                },
-                |store| {
-                    store.append_consent_revocation_bounded(
-                        timeline,
-                        &drafts,
-                        permit,
-                        maximum,
-                        cleanup_scope,
-                    )
+            append_consent_revocation_events(
+                &mut state.store,
+                &RevocationAppend {
+                    timeline,
+                    #[cfg(all(target_os = "linux", test))]
+                    revocation,
+                    #[cfg(all(target_os = "linux", test))]
+                    correlation: *correlation,
+                    drafts: &[draft],
+                    permit,
+                    maximum,
+                    cleanup_scope,
+                    #[cfg(all(target_os = "linux", test))]
+                    authority,
                 },
             )
         })
@@ -4570,7 +4625,7 @@ mod tests {
             AppendDedupScope::from_keyed_hash([0; 32]),
             crate::serving_permit(&authority),
             10,
-            reservation,
+            (reservation, &authority),
             reply,
         );
         assert!(matches!(
@@ -5405,6 +5460,7 @@ mod tests {
                 permit: crate::serving_permit(&authority),
                 maximum: 1,
                 reservation,
+                authority: authority.clone(),
                 reply,
             },
             receiver,
@@ -5456,18 +5512,18 @@ mod tests {
             .test_ok()
             .test_value();
         let permit = crate::serving_permit(&authority);
-        let cleanup_scope = AppendDedupScope::from_keyed_hash([0; 32]);
         let task = tokio::spawn({
-            let executor = executor.clone();
+            let (executor, authority) = (executor.clone(), authority.clone());
             async move {
                 executor
                     .append_consent_revocation(
                         timeline,
                         (revocation, None),
-                        cleanup_scope,
+                        AppendDedupScope::from_keyed_hash([0; 32]),
                         permit,
                         10,
                         reservation,
+                        authority,
                     )
                     .await
             }

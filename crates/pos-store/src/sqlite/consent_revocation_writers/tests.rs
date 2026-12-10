@@ -1604,4 +1604,5 @@ fn a_default_store_returns_busy_at_once_and_keeps_its_timeout() -> TestResult {
 }
 
 mod inventory;
+mod pending;
 mod signing;

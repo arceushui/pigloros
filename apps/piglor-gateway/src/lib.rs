@@ -3256,6 +3256,7 @@ impl Gateway {
                 permit,
                 self.limits.max_events_per_timeline,
                 reservation,
+                self.consent_authority.clone(),
             )
             .await
         {
