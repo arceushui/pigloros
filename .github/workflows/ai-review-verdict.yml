@@ -6,12 +6,17 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: ai-review-verdict-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
   verdict:
     name: Submit AI review verdict
     if: >-
-      github.event.label.name == 'ai-approved' ||
-      github.event.label.name == 'ai-changes-requested'
+      github.event.pull_request.state == 'open' &&
+      (github.event.label.name == 'ai-approved' ||
+      github.event.label.name == 'ai-changes-requested')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -25,12 +30,20 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           LABEL_NAME: ${{ github.event.label.name }}
         run: |
+          set -euo pipefail
+          # Dismiss this bot's earlier verdict so a stale review cannot block or approve.
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.state == "APPROVED" or .state == "CHANGES_REQUESTED")) | .id' |
+            while read -r review_id; do
+              gh api -X PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews/${review_id}/dismissals" \
+                -f message="Superseded by a newer AI review verdict."
+            done
           if [ "${LABEL_NAME}" = "ai-approved" ]; then
             gh pr review "${PR_NUMBER}" \
               --repo "${GITHUB_REPOSITORY}" \
               --approve \
               --body "Approved via ai-approved label."
-          elif [ "${LABEL_NAME}" = "ai-changes-requested" ]; then
+          else
             gh pr review "${PR_NUMBER}" \
               --repo "${GITHUB_REPOSITORY}" \
               --request-changes \

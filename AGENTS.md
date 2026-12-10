@@ -99,4 +99,5 @@ when it can be, and drop a rule once its mistake can no longer happen.
 When opening a pull request:
 
 - Include the Redmine ticket ID (for example, `[#1234]`) in the PR title or description. For community PRs tied to a GitHub-only issue with no Redmine ticket, reference the GitHub issue instead (see `.agents/issue-tracker.md`).
-- Assign `arceushui` when you have triage/push access (`piglor-review-bot[bot]` is not currently an eligible repository assignee on GitHub); for community PRs from external contributors without assignment permissions, a maintainer handles assignment.
+- Assign `arceushui` when you have triage/push access; for community PRs from external contributors without assignment permissions, a maintainer handles assignment.
+- Once the PR's own review is clean and CI is green, request the AI review. The review automation posts its review as a PR comment and sets exactly one of `ai-approved` or `ai-changes-requested`; the AI Review Verdict workflow then records that label as a GitHub review. Fix every finding and push; the automation reviews again. These labels record the automated review; they never replace the independent review or the owner's `ready-to-merge` decision, and the automation never adds `ready-to-merge`.
