@@ -30,6 +30,7 @@ impl ErasureExecutionHostV1 {
     ///
     /// # Errors
     /// Returns a payload-free error when the row cannot be written.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn plant_fence_row_for_test(
         &mut self,
         timeline: TimelineId,
@@ -45,6 +46,7 @@ impl ErasureExecutionHostV1 {
     ///
     /// # Errors
     /// Returns a payload-free error when the row cannot be written.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn plant_malformed_fence_row_for_test(
         &mut self,
         timeline: TimelineId,

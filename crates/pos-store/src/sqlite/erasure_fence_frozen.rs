@@ -18,13 +18,9 @@ const FROZEN_ROWS_SQL: &str = concat!(
     "), 0) FROM erasure_fence_rows WHERE timeline_id = ?1"
 );
 
-fn insert_row_sql(timeline: TimelineId, lifecycle_code: i64) -> String {
-    format!(
-        "INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
-         VALUES ('{timeline}', x'{request}', {lifecycle_code});",
-        request = "07".repeat(32)
-    )
-}
+#[cfg(any(test, feature = "test-support"))]
+const INSERT_ROW_SQL: &str = "INSERT INTO erasure_fence_rows \
+    (timeline_id, erasure_request_id, lifecycle_code) VALUES (?1, ?2, ?3)";
 
 impl SqliteStore {
     /// Whether the exact `timeline` has a B6 fence row, that is, is frozen.
@@ -59,13 +55,18 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the row cannot be written.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn plant_erasure_fence_row_for_test(
         &self,
         timeline: TimelineId,
         lifecycle_code: i64,
     ) -> Result<(), CoreError> {
         self.conn
-            .execute_batch(&insert_row_sql(timeline, lifecycle_code))
+            .execute(
+                INSERT_ROW_SQL,
+                params![timeline.to_string(), [7_u8; 32].as_slice(), lifecycle_code],
+            )
+            .map(drop)
             .map_err(Self::into_storage_error)
     }
 
@@ -74,15 +75,23 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the row cannot be written.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn plant_malformed_erasure_fence_row_for_test(
         &self,
         timeline: TimelineId,
         lifecycle_code: i64,
     ) -> Result<(), CoreError> {
-        let planted = self.conn.execute_batch(&format!(
-            "PRAGMA ignore_check_constraints = ON; {}",
-            insert_row_sql(timeline, lifecycle_code)
-        ));
+        let relaxed = self
+            .conn
+            .execute_batch("PRAGMA ignore_check_constraints = ON;");
+        let planted = relaxed.and_then(|()| {
+            self.conn
+                .execute(
+                    INSERT_ROW_SQL,
+                    params![timeline.to_string(), [7_u8; 32].as_slice(), lifecycle_code],
+                )
+                .map(drop)
+        });
         let reset = self
             .conn
             .execute_batch("PRAGMA ignore_check_constraints = OFF;");

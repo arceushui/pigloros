@@ -122,7 +122,7 @@ async fn a_frozen_refusal_without_a_fence_row_quarantines_the_authority() -> Tes
 }
 
 #[tokio::test]
-async fn an_unreadable_fence_row_is_not_a_frozen_timeline() -> TestResult {
+async fn an_unreadable_fence_row_quarantines_the_authority() -> TestResult {
     let frozen = frozen_gateway(UNREADABLE_ROW)?;
     let refused = frozen
         .gateway
@@ -130,6 +130,10 @@ async fn an_unreadable_fence_row_is_not_a_frozen_timeline() -> TestResult {
         .await;
     assert!(refused.is_err());
     assert!(!grant_is_active(&frozen));
+    assert_eq!(
+        frozen.gateway.consent_authority.state(),
+        ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+    );
     drop(frozen);
     Ok(())
 }

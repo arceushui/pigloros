@@ -62,11 +62,10 @@ async fn a_frozen_refusal_without_a_fence_row_stays_a_refusal() -> TestResult {
 }
 
 #[tokio::test]
-async fn an_unreadable_fence_row_stays_a_refusal() -> TestResult {
+async fn an_unreadable_fence_row_stays_a_frozen_refusal() -> TestResult {
     let (executor, timeline, _directory) = frozen_executor(UNREADABLE_ROW)?;
     let catch_up = executor.read_consent_catch_up(timeline, bounds()).await;
-    assert!(catch_up.is_err());
-    assert!(!is_access_frozen(&catch_up));
+    assert!(is_access_frozen(&catch_up));
     assert!(executor.shutdown().await.is_ok());
     Ok(())
 }

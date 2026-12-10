@@ -71,8 +71,9 @@ pub(super) fn host_history(
 
 /// The history of `timeline`, or `None` when a verified fence row freezes it.
 ///
-/// A frozen refusal without such a row stays a refusal, and so does every
-/// frozen refusal in a build that cannot read the rows.
+/// A frozen refusal without such a row stays a refusal, and so does a row
+/// that cannot be read and every frozen refusal in a build that cannot read
+/// the rows.
 fn host_catch_up(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
@@ -96,7 +97,7 @@ fn frozen_catch_up(
 ) -> Result<ConsentCatchUp, CoreError> {
     sender
         .timeline_has_fence_rows(timeline)
-        .map_err(host_error_to_core)
+        .map_err(|_| CoreError::ErasureAccessFrozen)
         .and_then(|frozen| {
             if frozen {
                 Ok(None)
