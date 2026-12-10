@@ -252,3 +252,12 @@ async fn a_failing_range_verification_is_contained_in_the_fenced_catch_up() -> T
     assert!(is_contained_rejection(&read));
     Ok(())
 }
+
+#[test]
+fn only_the_contained_rejection_is_a_contained_rejection() {
+    let raw = Err(StoreExecutorError::Store(CoreError::Storage(
+        "raw storage failure".to_owned(),
+    )));
+    assert!(!is_contained_rejection(&raw));
+    assert!(!is_contained_rejection(&Ok(None)));
+}
