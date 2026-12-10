@@ -422,6 +422,9 @@ async fn remove_with_proxy(
     };
     loop {
         reset_failed(&proxy, &name, deadline).await?;
+        if Instant::now() >= deadline {
+            return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
+        }
         let waited = timeout(
             RESET_RETRY,
             wait_with_proxy(Ok(proxy.clone()), name.clone()),
