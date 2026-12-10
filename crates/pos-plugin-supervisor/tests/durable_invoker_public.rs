@@ -174,3 +174,17 @@ fn a_member_cannot_be_built_from_another_plugins_release() {
     );
     assert_eq!(err(refused), NOT_ACTIVE);
 }
+
+#[test]
+fn a_member_whose_release_fails_negotiation_is_refused() {
+    let mut required = test_support::optional_capability();
+    required.required = true;
+    let refused = CommunityDurableMemberV1::from_gated(
+        gated_with(PLUGIN, SMALL_BUDGET, vec![required], Vec::new()),
+        &CommunityPluginHostAbiV1::v1(),
+        &fixture_profile(),
+        PLUGIN,
+        digest(1),
+    );
+    assert_eq!(err(refused), Error::CapabilityDenied { index: 0 });
+}
