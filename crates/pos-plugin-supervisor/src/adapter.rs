@@ -74,10 +74,9 @@ use std::time::Duration;
 use pos_core::{Plugin, PluginId, TimelineId};
 use pos_plugin_release::ContentValidationV1;
 use pos_runtime::community_plugin_host::{
-    negotiate_community_plugin_v1, CommunityPluginExecutionProfileV1, CommunityPluginHostAbiV1,
-    CommunityPluginHostErrorV1, GatedCommunityReleaseV1, GuestPluginErrorV1, HostInputs,
-    InvocationReportV1, MeteringV1, NegotiatedCommunityPluginV1, PluginInvocationV1,
-    PluginOutputV1,
+    CommunityPluginExecutionProfileV1, CommunityPluginHostAbiV1, CommunityPluginHostErrorV1,
+    GatedCommunityReleaseV1, GuestPluginErrorV1, HostInputs, InvocationReportV1, MeteringV1,
+    NegotiatedCommunityPluginV1, PluginInvocationV1, PluginOutputV1,
 };
 use pos_runtime::{
     DomainImplementationKindV1, Driver, ObservationView, PluginAvailabilityV1,
@@ -93,7 +92,7 @@ pub use self::state::{
     CommunityInvocationReceiptV1, CommunityPluginHandleV1, CommunityStateV1, OutputUsageV1,
     ReceiptDispositionV1, MAX_RETAINED_RECEIPTS_V1,
 };
-use crate::supervisor::{CommunityPluginSupervisorV1, NOT_ACTIVE, UNAVAILABLE};
+use crate::supervisor::{negotiate_expected, CommunityPluginSupervisorV1, UNAVAILABLE};
 
 type Error = CommunityPluginHostErrorV1;
 
@@ -232,10 +231,7 @@ impl CommunityDriverConfigV1 {
         expected_plugin_id: &str,
         settings: CommunityDriverSettingsV1,
     ) -> Result<Self, Error> {
-        if gated.plugin_id() != expected_plugin_id {
-            return Err(NOT_ACTIVE);
-        }
-        let negotiated = negotiate_community_plugin_v1(&gated, host_abi, profile)?;
+        let negotiated = negotiate_expected(&gated, host_abi, profile, expected_plugin_id)?;
         Ok(Self {
             settings,
             negotiated,
