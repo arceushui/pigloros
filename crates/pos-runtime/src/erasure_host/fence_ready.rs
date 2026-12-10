@@ -18,6 +18,22 @@ pub(super) trait ErasureFenceReadyPortV1 {
         &self,
         timeline: pos_core::TimelineId,
     ) -> Result<bool, pos_core::CoreError>;
+
+    /// Plant one valid fence row of the exact Timeline for a test.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    fn plant_fence_row_for_test(
+        &self,
+        timeline: pos_core::TimelineId,
+        lifecycle_code: i64,
+    ) -> Result<(), pos_core::CoreError>;
+
+    /// Plant one malformed fence row of the exact Timeline for a test.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    fn plant_malformed_fence_row_for_test(
+        &self,
+        timeline: pos_core::TimelineId,
+        lifecycle_code: i64,
+    ) -> Result<(), pos_core::CoreError>;
 }
 
 impl ErasureFenceReadyPortV1 for pos_store::sqlite::SqliteStore {
@@ -34,6 +50,24 @@ impl ErasureFenceReadyPortV1 for pos_store::sqlite::SqliteStore {
         timeline: pos_core::TimelineId,
     ) -> Result<bool, pos_core::CoreError> {
         self.timeline_has_erasure_fence_rows(timeline)
+    }
+
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    fn plant_fence_row_for_test(
+        &self,
+        timeline: pos_core::TimelineId,
+        lifecycle_code: i64,
+    ) -> Result<(), pos_core::CoreError> {
+        self.plant_erasure_fence_row_for_test(timeline, lifecycle_code)
+    }
+
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    fn plant_malformed_fence_row_for_test(
+        &self,
+        timeline: pos_core::TimelineId,
+        lifecycle_code: i64,
+    ) -> Result<(), pos_core::CoreError> {
+        self.plant_malformed_erasure_fence_row_for_test(timeline, lifecycle_code)
     }
 }
 
@@ -52,6 +86,27 @@ impl ErasureFenceReadyPortV1 for pos_store::memory::MemoryStore {
         _timeline: pos_core::TimelineId,
     ) -> Result<bool, pos_core::CoreError> {
         Ok(false)
+    }
+
+    /// A no-op: the memory adapter has no fence table, and
+    /// `timeline_has_fence_rows` is always `Ok(false)` there.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    fn plant_fence_row_for_test(
+        &self,
+        _timeline: pos_core::TimelineId,
+        _lifecycle_code: i64,
+    ) -> Result<(), pos_core::CoreError> {
+        Ok(())
+    }
+
+    /// A no-op for the same reason.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    fn plant_malformed_fence_row_for_test(
+        &self,
+        _timeline: pos_core::TimelineId,
+        _lifecycle_code: i64,
+    ) -> Result<(), pos_core::CoreError> {
+        Ok(())
     }
 }
 

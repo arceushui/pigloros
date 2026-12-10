@@ -7791,6 +7791,24 @@ mod tests {
         fn timeline_has_fence_rows(&self, _timeline: TimelineId) -> Result<bool, CoreError> {
             Ok(false)
         }
+
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        fn plant_fence_row_for_test(
+            &self,
+            _timeline: TimelineId,
+            _lifecycle_code: i64,
+        ) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        fn plant_malformed_fence_row_for_test(
+            &self,
+            _timeline: TimelineId,
+            _lifecycle_code: i64,
+        ) -> Result<(), CoreError> {
+            Ok(())
+        }
     }
 
     impl pos_core::ErasureInventoryPersistencePortV1 for FaultStoreV1 {

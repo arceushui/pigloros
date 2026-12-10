@@ -219,3 +219,46 @@ pub(crate) fn grant_payload(policy: ConsentGrantPolicyV1) -> TestResult<Vec<u8>>
     let grant = ConsentGrantPayloadV1::new(policy, ciphertext)?;
     Ok(grant.as_bytes().to_vec())
 }
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) enum FenceRow {
+    Frozen,
+    Malformed,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const FROZEN_ROW: Option<FenceRow> = Some(FenceRow::Frozen);
+#[cfg(target_os = "linux")]
+pub(crate) const UNREADABLE_ROW: Option<FenceRow> = Some(FenceRow::Malformed);
+
+#[cfg(target_os = "linux")]
+/// Plant one B6 fence row for `timeline` on the host's own store connection.
+pub(crate) fn plant_fence_row(
+    host: &mut pos_runtime::ErasureExecutionHostV1,
+    timeline: TimelineId,
+    row: Option<FenceRow>,
+) -> TestResult {
+    let planted = match row {
+        Some(FenceRow::Frozen) => host.plant_fence_row_for_test(timeline, 2),
+        Some(FenceRow::Malformed) => host.plant_malformed_fence_row_for_test(timeline, 9),
+        None => Ok(()),
+    };
+    planted.map_err(Into::into)
+}
+
+#[cfg(target_os = "linux")]
+/// Open the host over the store at `path`, freeze `timeline` and plant `row`.
+pub(crate) fn open_frozen_host(
+    path: String,
+    timeline: TimelineId,
+    row: Option<FenceRow>,
+) -> TestResult<pos_runtime::ErasureExecutionHostV1> {
+    let mut host = pos_runtime::ErasureExecutionHostV1::open_verified_empty(
+        pos_store::StoreConfig::Sqlite { path },
+        pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    host.freeze_timeline_for_test(timeline);
+    plant_fence_row(&mut host, timeline, row)?;
+    Ok(host)
+}
