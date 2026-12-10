@@ -7,11 +7,12 @@ use std::{os::unix::fs::PermissionsExt, sync::Arc};
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
     ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
-    ConsentGate, ConsentGrantPolicyV1, CoreError, EntityId, ErasureArtifactClassV1,
-    ErasureContainmentGateV1, ErasureErrorV1, ErasureInventoryPersistencePortV1,
-    ErasureReferenceV1, ErasureReplayClaimV1, EventDraft, EventStore, Hash,
-    KeyDestructionRequestV1, KeyRegistryErrorV1, Kind, OwnerIdV1, RecipientExportPublicationRowV1,
-    RegisteredArtifactV1, ReplayClaimEvaluatorV1, TimelineId, TimelineMeta,
+    ConsentGate, ConsentGrantPolicyV1, ConsentQuarantineCauseV1, CoreError, EntityId,
+    ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureErrorV1,
+    ErasureInventoryPersistencePortV1, ErasureReferenceV1, ErasureReplayClaimV1, EventDraft,
+    EventStore, Hash, KeyDestructionRequestV1, KeyRegistryErrorV1, Kind, OwnerIdV1,
+    RecipientExportPublicationRowV1, RegisteredArtifactV1, ReplayClaimEvaluatorV1, TimelineId,
+    TimelineMeta,
 };
 use pos_store::sqlite::{
     RecipientExportPublicationErrorV1, RecipientExportRequestV1, RecipientKeyOwnerV1, SqliteStore,
@@ -224,7 +225,9 @@ fn publication_rejects_a_quarantined_authority() -> TestResult {
         &fixture.evaluation,
         &fixture.token,
     );
-    fixture.authority.quarantine();
+    fixture
+        .authority
+        .quarantine(ConsentQuarantineCauseV1::Unknown);
 
     assert!(matches!(
         fixture

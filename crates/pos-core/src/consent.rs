@@ -713,7 +713,7 @@ impl ConsentAuthority {
     }
 
     fn admit_restore(&self, count: usize) -> Result<(), ConsentCodecError> {
-        if self.state() == ConsentAuthorityStateV1::Quarantined {
+        if matches!(self.state(), ConsentAuthorityStateV1::Quarantined(_)) {
             return Err(ConsentCodecError::Quarantined);
         }
         if count > MAX_CONSENT_HISTORY_EVENTS {
@@ -725,7 +725,7 @@ impl ConsentAuthority {
     fn serving<T>(&self, outcome: Result<T, ConsentError>) -> Result<T, ConsentError> {
         match self.state() {
             ConsentAuthorityStateV1::Serving => outcome,
-            ConsentAuthorityStateV1::Quarantined => Err(ConsentError::Quarantined),
+            ConsentAuthorityStateV1::Quarantined(_) => Err(ConsentError::Quarantined),
         }
     }
 
@@ -1690,7 +1690,7 @@ mod tests {
     #[test]
     fn a_quarantined_authority_refuses_validation() {
         let (authority, grant, timeline, token) = quarantine_fixture();
-        authority.quarantine();
+        authority.quarantine(crate::ConsentQuarantineCauseV1::Unknown);
         assert_eq!(
             authority.validate_on_timeline(timeline, &token, 0, 0),
             Err(ConsentError::Quarantined)
@@ -1708,7 +1708,7 @@ mod tests {
     #[test]
     fn a_quarantined_authority_refuses_reservation_and_restore() {
         let (authority, grant, timeline, _) = quarantine_fixture();
-        authority.quarantine();
+        authority.quarantine(crate::ConsentQuarantineCauseV1::Unknown);
         assert_eq!(
             authority
                 .begin_revocation_on_timeline(timeline, &sample_revoked(&grant))
