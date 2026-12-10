@@ -4890,7 +4890,7 @@ mod tests {
     async fn an_action_append_never_reaches_a_host_timeline() {
         let gateway = memory_gw();
         for host_timeline in [
-            local_principal::local_principal_consent_timeline(),
+            pos_local_erasure_loader::local_principal::local_principal_consent_timeline(),
             pos_local_erasure_loader::local_principal::local_principal_authority_timeline(),
         ] {
             assert!(matches!(

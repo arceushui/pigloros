@@ -117,6 +117,8 @@ pub struct OwnerRootSeamsV1<'root> {
     pub permit: OwnerConsentPermitV1,
     /// The durable nonce reservation, bound to the proven store identity.
     pub nonces: DurableSubjectNonceReservationV1<OwnerNonceLedgerV1<'root>>,
+    /// The held E16 encryptor lock, borrowed beside the store.
+    pub lock: &'root SubjectEncryptorLock,
 }
 
 /// The composed owner process: its encryptor lock, qualified store, append-MAC
@@ -177,6 +179,7 @@ impl OwnerRootV1 {
             mac_key: &self.mac_key,
             permit: self.permit,
             nonces,
+            lock: &self.lock,
         }
     }
 
