@@ -337,6 +337,8 @@ fn restore_reserving_fences_the_restored_session_at_the_reserved_fence() -> Test
         authority.validate_on_timeline(timeline, &token, 6, 0),
         Err(ConsentError::Revoked)
     );
+    let lower = authority.begin_revocation_on_timeline(timeline, &reserved_at(&policy, 5))?;
+    assert!(lower.abort_durable());
     Ok(())
 }
 
