@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble the unsigned PCR1 subject (PCR1-U) of the provider conformance report.
-
-The host checker builds one PCR1-U per architecture from the digests the guest
-captured at the provider's first describe and from the PCF1 digest of the
-committed case manifest. The offline reviewer signs the self-digest. Encoding
-and digest rules are those of the Rust record codec: a definite, shortest-form
-CBOR array whose digest is BLAKE3 over `PiglorOS.PCR1.v1\\0` and the encoding.
+"""Assemble the unsigned PCR1 subject for each architecture.
 
 Usage:
     python3 scripts/provider_conformance_report.py          # rewrite the vectors
@@ -31,7 +25,7 @@ VECTORS = ROOT / "crates/pos-conformance/tests/vectors"
 CASES_VECTOR = VECTORS / "provider-cases-v1.json"
 PCF1_DIGEST_VECTOR = VECTORS / "pcf1-digest-v1.hex"
 PCR1_VECTOR = VECTORS / "pcr1-unsigned-v1.json"
-PCF1_DOMAIN = b"PiglorOS.PCF1.v1\0"
+PCF1_DOMAIN = b"PiglorOS.PCF1.Manifest.v1\0"
 PCR1_DOMAIN = b"PiglorOS.PCR1.v1\0"
 ARCHITECTURE_CODES = {"x86_64": 0, "aarch64": 1}
 MAX_KEY_ID_BYTES = 128
@@ -76,7 +70,11 @@ def require_digest(name: str, value: object) -> bytes:
 
 
 def require_key_id(key_id: str) -> str:
-    if not 0 < len(key_id.encode("utf-8")) <= MAX_KEY_ID_BYTES:
+    try:
+        length = len(key_id.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise ReportError("the reviewer key id is not valid text") from error
+    if not 0 < length <= MAX_KEY_ID_BYTES:
         raise ReportError("the reviewer key id is empty or too long")
     return key_id
 
@@ -152,6 +150,21 @@ def render_vector(pcf1: bytes) -> str:
     return json.dumps(document, indent=2, sort_keys=True) + "\n"
 
 
+def stale_outputs(outputs: list[tuple[pathlib.Path, str]]) -> list[pathlib.Path]:
+    return [path for path, text in outputs if not path.exists() or path.read_text() != text]
+
+
+def report_stale(stale: list[pathlib.Path]) -> int:
+    for path in stale:
+        print(f"{path} is stale; rerun {pathlib.Path(__file__).name}", file=sys.stderr)
+    return 1 if stale else 0
+
+
+def write_outputs(outputs: list[tuple[pathlib.Path, str]]) -> None:
+    for path, text in outputs:
+        path.write_text(text, encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true", help="verify the committed vectors")
@@ -159,13 +172,9 @@ def main(argv: list[str] | None = None) -> int:
     golden.self_test()
     pcf1 = pcf1_digest(CASES_VECTOR.read_bytes())
     outputs = [(PCF1_DIGEST_VECTOR, pcf1.hex() + "\n"), (PCR1_VECTOR, render_vector(pcf1))]
-    stale = [path for path, text in outputs if not path.exists() or path.read_text() != text]
     if arguments.check:
-        for path in stale:
-            print(f"{path} is stale; rerun {pathlib.Path(__file__).name}", file=sys.stderr)
-        return 1 if stale else 0
-    for path, text in outputs:
-        path.write_text(text, encoding="utf-8")
+        return report_stale(stale_outputs(outputs))
+    write_outputs(outputs)
     return 0
 
 

@@ -24,7 +24,7 @@ use crate::{
 const VERSION: u64 = 1;
 
 /// The BLAKE3 domain of the PCF1 digest.
-const PCF1_DOMAIN: &[u8] = b"PiglorOS.PCF1.v1\0";
+const PCF1_DOMAIN: &[u8] = b"PiglorOS.PCF1.Manifest.v1\0";
 
 /// The PCF1 digest of the committed manifest text: `BLAKE3(domain || text)`.
 /// The conformance report names the suite by this digest.

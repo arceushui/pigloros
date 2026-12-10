@@ -13,10 +13,13 @@ const VECTOR: &str = include_str!("vectors/pcr1-unsigned-v1.json");
 const CASES: &[u8] = include_bytes!("vectors/provider-cases-v1.json");
 const PCF1_DIGEST: &str = include_str!("vectors/pcf1-digest-v1.hex");
 
-fn unhex(text: &str) -> Result<Vec<u8>, std::num::ParseIntError> {
-    (0..text.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&text[index..index + 2], 16))
+fn unhex(text: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    if !text.is_ascii() || !text.len().is_multiple_of(2) {
+        return Err("hex text must be ASCII of even length".into());
+    }
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
         .collect()
 }
 
@@ -37,7 +40,7 @@ fn signed_wrapper(encoding: &[u8], report_digest: [u8; 32]) -> Vec<u8> {
 
 #[test]
 fn the_committed_pcf1_digest_is_the_domain_digest_of_the_committed_cases() {
-    let mut preimage = b"PiglorOS.PCF1.v1\0".to_vec();
+    let mut preimage = b"PiglorOS.PCF1.Manifest.v1\0".to_vec();
     preimage.extend_from_slice(CASES);
     let expected = *blake3::hash(&preimage).as_bytes();
     assert_eq!(pcf1_digest_v1(CASES), expected);

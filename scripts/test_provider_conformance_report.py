@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the PCR1-U assembly (#216)."""
+"""Tests for the PCR1-U assembly."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ KEY_ID = report.VECTOR_KEY_ID
 
 class DigestTests(unittest.TestCase):
     def test_the_pcf1_digest_is_domain_separated(self) -> None:
-        self.assertEqual(report.pcf1_digest(b"x"), report.golden.blake3(b"PiglorOS.PCF1.v1\0x"))
+        self.assertEqual(report.pcf1_digest(b"x"), report.golden.blake3(b"PiglorOS.PCF1.Manifest.v1\0x"))
         self.assertNotEqual(report.pcf1_digest(b"x"), report.golden.blake3(b"x"))
 
     def test_the_committed_digest_copy_equals_the_manifest_digest(self) -> None:
@@ -86,7 +86,7 @@ class BuilderTests(unittest.TestCase):
                 self.build(pcf1=bad)
 
     def test_the_reviewer_key_id_is_bounded(self) -> None:
-        for bad in ("", "k" * 129, "é" * 65):
+        for bad in ("", "k" * 129, "é" * 65, "\ud800"):
             with self.assertRaisesRegex(report.ReportError, "key id"):
                 self.build(key_id=bad)
         self.build(key_id="k" * 128)
