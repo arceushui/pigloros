@@ -108,11 +108,9 @@ use pos_local_erasure_loader::deployment_trust::{
     RELEASE_TRUST_CREDENTIAL_NAME,
 };
 use pos_local_erasure_loader::local_principal::{
-    local_principal_authority_timeline, recorded_registry_digest,
+    local_principal_authority_timeline, local_principal_consent_timeline, recorded_registry_digest,
 };
 use pos_local_erasure_loader::unix_now;
-
-use crate::local_principal::local_principal_consent_timeline;
 
 /// The systemd credential holding the role-2 erasure signer's Ed25519 seed.
 pub const LOCAL_ERASURE_SIGNER_CREDENTIAL_NAME: &str = "pigloros.local-erasure-signer";

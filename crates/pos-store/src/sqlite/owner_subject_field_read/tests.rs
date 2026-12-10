@@ -39,6 +39,7 @@ use crate::owner_store_composition::OwnerStoreRootGuardV1;
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
 use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1;
+use crate::sqlite::owner_store_adapters::latest_subject_field_event_id;
 use crate::sqlite::owner_subject_append::{
     append_owner_subject_data, read_owner_key_registry, OwnerAppendAuthorityV1,
     OwnerAppendCallbacksV1, OwnerSubjectAppendRequestV1,
@@ -1405,4 +1406,105 @@ fn a_foreign_ciphertext_under_an_own_event_meets_integrity_before_key_state() ->
     assert_eq!(world.read(&mut store, child), integrity());
     assert_eq!(read_as(&mut store, &locked, child, SUBJECT), integrity());
     Ok(())
+}
+
+const FIELD_REFUSED: &str = "storage error: subject field lookup was refused";
+
+fn latest_id(
+    store: &mut QualifiedSqliteStoreV1,
+    timeline: TimelineId,
+    (subject, tag): (EntityId, &str),
+) -> TestResult<Result<Option<EventId>, String>> {
+    let found =
+        store.guarded(|binding| latest_subject_field_event_id(binding, timeline, subject, tag))?;
+    Ok(found.map_err(|error| error.to_string()))
+}
+
+fn refused_field() -> Result<Option<EventId>, String> {
+    Err(FIELD_REFUSED.to_owned())
+}
+
+#[test]
+fn the_latest_event_id_follows_no_value_one_value_and_a_replacing_value() -> TestResult {
+    let seed = seed()?;
+    let timeline = seed.timeline;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(latest_id(&mut store, timeline, (SUBJECT, TAG))?, Ok(None));
+    closed(store)?;
+
+    let mut seed = self::seed()?;
+    let timeline = seed.timeline;
+    let first = seed.append(timeline, "first")?.id;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(
+        latest_id(&mut store, timeline, (SUBJECT, TAG))?,
+        Ok(Some(first))
+    );
+    closed(store)?;
+
+    let mut seed = self::seed()?;
+    let timeline = seed.timeline;
+    let first = seed.append(timeline, "first")?.id;
+    seed.append_noise(timeline)?;
+    let second = seed.append(timeline, "second")?.id;
+    assert_ne!(first, second);
+    let child = seed.fork(timeline, 4, "child")?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(
+        latest_id(&mut store, timeline, (SUBJECT, TAG))?,
+        Ok(Some(second))
+    );
+    assert_eq!(
+        latest_id(&mut store, child, (SUBJECT, TAG))?,
+        Ok(Some(second))
+    );
+    closed(store)
+}
+
+#[test]
+fn the_latest_event_id_is_that_of_the_asked_field_and_subject_only() -> TestResult {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    let first = seed.append(timeline, "first")?.id;
+    seed.append_other_field(timeline)?;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(
+        latest_id(&mut store, timeline, (SUBJECT, TAG))?,
+        Ok(Some(first))
+    );
+    assert_eq!(latest_id(&mut store, timeline, (OTHER, TAG))?, Ok(None));
+    assert!(matches!(
+        latest_id(&mut store, timeline, (SUBJECT, "other.field"))?,
+        Ok(Some(_))
+    ));
+    closed(store)
+}
+
+#[test]
+fn an_unparsable_or_unreadable_latest_value_refuses_the_event_id() -> TestResult {
+    let world = seed_with_other_subject_row()?.install()?;
+    let mut store = world.open()?;
+    assert_eq!(
+        latest_id(&mut store, world.timeline, (OTHER, TAG))?,
+        refused_field()
+    );
+    corrupt_event(&mut store, world.timeline, 1)?;
+    assert_eq!(
+        latest_id(&mut store, world.timeline, (SUBJECT, TAG))?,
+        refused_field()
+    );
+    closed(store)?;
+
+    let world = seed_with_first()?.install()?;
+    let mut store = world.open()?;
+    exec(&mut store, "DROP INDEX idx_events_entity_type")?;
+    assert_eq!(
+        latest_id(&mut store, world.timeline, (SUBJECT, TAG))?,
+        refused_field()
+    );
+    closed(store)
 }
