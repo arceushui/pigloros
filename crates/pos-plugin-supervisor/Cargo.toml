@@ -82,6 +82,10 @@ name = "supervisor_public"
 required-features = ["test-support"]
 
 [[test]]
+name = "durable_invoker_public"
+required-features = ["test-support"]
+
+[[test]]
 name = "community_pass"
 required-features = ["test-support"]
 
