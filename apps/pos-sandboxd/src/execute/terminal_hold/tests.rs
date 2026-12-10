@@ -498,8 +498,9 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
     })
 }
 
-// The helper must be captured within half the grace after the failed kill is seen; the
-// failed-kill scenario gets a window a loaded runner cannot exhaust.
+// The failed-kill scenario waits for the helper until the attempt deadline, past which the
+// owner kills the main process again. The phases shift with the grace because the unit-kill
+// phase must exceed it.
 fn cleanup_budget(finish: Finish) -> TestResult<CleanupBudget> {
     let seconds = Duration::from_secs;
     let (grace, offset) = if matches!(finish, Finish::LocalProtocolFailureKillFails) {
