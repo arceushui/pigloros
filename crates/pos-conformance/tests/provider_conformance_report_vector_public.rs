@@ -23,8 +23,12 @@ fn unhex(text: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         .collect()
 }
 
+fn text(value: &Value) -> Result<&str, Box<dyn std::error::Error>> {
+    value.as_str().ok_or_else(|| "value is not text".into())
+}
+
 fn digest(value: &Value) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-    let bytes = unhex(value.as_str().ok_or("digest is not text")?)?;
+    let bytes = unhex(text(value)?)?;
     Ok(bytes.try_into().map_err(|_| "digest is not 32 bytes")?)
 }
 
@@ -53,13 +57,16 @@ fn the_committed_pcf1_digest_is_the_domain_digest_of_the_committed_cases() {
 #[test]
 fn the_python_pcr1_unsigned_vector_decodes_to_its_subject() -> TestResult {
     let vector: Value = serde_json::from_str(VECTOR)?;
-    let reports = vector["reports"].as_array().ok_or("no reports")?;
+    let reports = vector["reports"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     assert_eq!(reports.len(), 2);
     for (report, architecture) in reports
         .iter()
         .zip([SandboxArchitecture::X86_64, SandboxArchitecture::Aarch64])
     {
-        let encoding = unhex(report["encoding"].as_str().ok_or("no encoding")?)?;
+        let encoding = unhex(text(&report["encoding"])?)?;
         let decoded = ProviderConformanceReport::from_canonical_cbor(&signed_wrapper(
             &encoding,
             digest(&report["report_digest"])?,
@@ -90,8 +97,20 @@ fn the_python_pcr1_unsigned_vector_decodes_to_its_subject() -> TestResult {
         );
         assert_eq!(
             decoded.conformance_reviewer_key_id,
-            vector["reviewer_key_id"].as_str().ok_or("no key id")?
+            text(&vector["reviewer_key_id"])?
         );
     }
     Ok(())
+}
+
+#[test]
+fn malformed_hex_and_digests_are_errors() {
+    for bad in ["abc", "é", "zz"] {
+        assert!(unhex(bad).is_err(), "{bad}");
+    }
+    assert_eq!(unhex("0aff").ok(), Some(vec![0x0a, 0xff]));
+    assert!(text(&Value::Null).is_err());
+    assert!(digest(&Value::Null).is_err());
+    assert!(digest(&Value::from("0a")).is_err());
+    assert!(digest(&Value::from("ab".repeat(32))).is_ok());
 }
