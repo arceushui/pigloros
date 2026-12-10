@@ -405,7 +405,7 @@ impl SystemdTransientUnitTransport {
         cutoff: Instant,
     ) -> Result<TerminalHelperState, TerminalCaptureError> {
         match self
-            .exited_stop_post(started, cgroup, attempt, release, cutoff)
+            .observe_exited_stop_post(started, cgroup, attempt, release, cutoff)
             .await?
         {
             Ok(found) => {
@@ -416,7 +416,7 @@ impl SystemdTransientUnitTransport {
         }
     }
 
-    async fn exited_stop_post<'a>(
+    async fn observe_exited_stop_post<'a>(
         &self,
         started: &SystemdVerifiedStart,
         cgroup: &BoundAttemptCgroup,

@@ -934,8 +934,7 @@ impl TerminalOwner<'_> {
     ) -> Result<Option<CaptureSource>, TerminalCaptureError> {
         match found {
             Err(TerminalCaptureError::Deadline) => self.on_deadline(wait, cutoff).await,
-            Ok(state) => Ok(capture_source(state)),
-            Err(error) => Err(error),
+            other => other.map(capture_source),
         }
     }
 
