@@ -703,6 +703,9 @@ pub(super) mod cases {
             Err(SystemdAttemptUnitTeardownError::DeadlineElapsed)
         ));
         assert_eq!(Instant::now(), deadline);
+        for _ in 0..3 {
+            advance(Duration::from_millis(1)).await;
+        }
         let times = fixture
             .state
             .lock()
