@@ -1489,7 +1489,13 @@ async fn a_helper_that_cannot_be_captured_is_not_retired_or_timed() -> TestResul
         .ok_or("the helper was not observed")?;
     std::fs::remove_file(processes.cgroup_file("pids.events.local"))?;
     assert!(matches!(
-        capture_helper(helper, deadlines).await,
+        capture_helper(
+            helper,
+            deadlines,
+            #[cfg(feature = "test-support")]
+            "attempt.service",
+        )
+        .await,
         Err(TerminalCaptureError::Cgroup(_))
     ));
     assert!(processes.helper_is_running()?);
@@ -1606,7 +1612,13 @@ async fn an_exhausted_capture_schedule_is_a_deadline_before_any_capture() -> Tes
         .await?
         .ok_or("the helper was not observed")?;
     assert!(matches!(
-        capture_helper(helper, exhausted()?).await,
+        capture_helper(
+            helper,
+            exhausted()?,
+            #[cfg(feature = "test-support")]
+            "attempt.service",
+        )
+        .await,
         Err(TerminalCaptureError::Deadline)
     ));
     Ok(())
