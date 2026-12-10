@@ -43,6 +43,11 @@ fn serve(request: &WorkerRequestV1) -> ExitCode {
     match request.component.as_slice() {
         b"report" => reply(&Ok(produced(request, report().as_bytes(), false))),
         b"output" => reply(&Ok(produced(request, b"next", false))),
+        b"echo-call" => reply(&Ok(produced(
+            request,
+            echoed_call(request).as_bytes(),
+            false,
+        ))),
         b"bad-digest" => reply(&Ok(produced(request, b"next", true))),
         b"describe" => reply(&Ok(described(request, false))),
         b"foreign-descriptor" => reply(&Ok(described(request, true))),
@@ -172,6 +177,16 @@ const fn guest_error() -> WorkerReturnV1 {
         metering: METERING,
         operational_log: Vec::new(),
     })
+}
+
+/// The export the request calls and the simulation time it carries, as `export:time`.
+fn echoed_call(request: &WorkerRequestV1) -> String {
+    let export = match &request.call {
+        WorkerCallV1::Reduce(_) => "reduce",
+        WorkerCallV1::Drive(_) => "drive",
+        WorkerCallV1::Describe => "describe",
+    };
+    format!("{export}:{}", request.host_inputs.simulation_time)
 }
 
 /// A `reduce` or `drive` return carrying `state`, whatever the call was.
