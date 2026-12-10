@@ -660,6 +660,16 @@ impl ConsentRevocationReservation {
         Ok(())
     }
 
+    /// Finish the reservation without rolling its fence back.
+    ///
+    /// For a reservation whose session was replaced by a restore that already
+    /// holds the fence the history requires: a later abort or drop must not
+    /// touch the replacement, which a rollback would do whenever the restored
+    /// fence equals the reserved one.
+    pub const fn release_resynced(&mut self) {
+        self.completed = true;
+    }
+
     /// Abort a durable revocation that was not appended.
     #[must_use]
     pub fn abort_durable(mut self) -> bool {

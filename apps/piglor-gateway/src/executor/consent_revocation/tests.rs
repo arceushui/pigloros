@@ -347,16 +347,21 @@ fn dispatch(
     store: &mut ExecutorStore,
     authority: &ConsentAuthority,
 ) -> Result<Option<Vec<Event>>, CoreError> {
+    let (subject, grantee, timeline) = (EntityId::new(), EntityId::new(), TimelineId::new());
+    let _token = authority.record_grant_on_timeline(timeline, &policy(subject, grantee, 1));
     let revocation = ConsentRevokedV1 {
-        subject_id: EntityId::new(),
-        grantee_id: EntityId::new(),
+        subject_id: subject,
+        grantee_id: grantee,
         grant_seq: 1,
         fence_seq: 2,
     };
+    let reservation = RefCell::new(ok(
+        authority.begin_revocation_on_timeline(timeline, &revocation)
+    ));
     append_consent_revocation_events(
         store,
         &RevocationAppend {
-            timeline: TimelineId::new(),
+            timeline,
             revocation: &revocation,
             correlation: None,
             drafts: &[],
@@ -364,7 +369,7 @@ fn dispatch(
             maximum: 10,
             cleanup_scope: scope(),
             authority,
-            reservation: &RefCell::new(None),
+            reservation: &reservation,
         },
     )
 }
@@ -396,7 +401,7 @@ fn frozen_run(world: &World) -> (Result<Option<Vec<Event>>, CoreError>, ConsentA
     let host = world.bound_host(permit);
     host.freeze_timeline_for_test(world.timeline);
     let mut store = ExecutorStore::Host(Box::new(host), None);
-    let reservation = RefCell::new(Some(reserved_session(world, &authority)));
+    let reservation = RefCell::new(reserved_session(world, &authority));
     let revocation = world.revocation(2);
     let result = journaled_revocation(
         &mut store,
@@ -412,7 +417,7 @@ fn frozen_run(world: &World) -> (Result<Option<Vec<Event>>, CoreError>, ConsentA
             reservation: &reservation,
         },
     );
-    assert!(some(reservation.into_inner()).abort_durable());
+    assert!(reservation.into_inner().abort_durable());
     drop(store);
     (result, authority)
 }
@@ -471,6 +476,26 @@ async fn a_reservation_lost_before_the_command_still_fences_the_committed_event(
     .await;
     assert!(result.is_ok());
     assert!(fence_is(&world, &authority, 2));
+    drop(executor);
+}
+
+#[tokio::test]
+async fn a_failure_before_the_append_aborts_the_reservation() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let executor = ok(StoreExecutor::new_with_erasure_host(
+        world.host(true),
+        permit,
+    ));
+    let result = reserve_and_append(&executor, &world, &authority, (permit, 5)).await;
+    assert_eq!(
+        storage_message(&result),
+        "consent revocation fence mismatch"
+    );
+    let again = authority.begin_revocation_on_timeline(world.timeline, &world.revocation(5));
+    assert!(again.is_ok());
+    drop(again);
     drop(executor);
 }
 
