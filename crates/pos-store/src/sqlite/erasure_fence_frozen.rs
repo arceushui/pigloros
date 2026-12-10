@@ -1,0 +1,51 @@
+#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+//! The exact-Timeline read of the B6 erasure fence rows for the Gateway's
+//! consent catch-up.
+//!
+//! A Timeline is frozen when a well-formed row exists for it. The table is
+//! created only in Linux test-support builds, so the read is compiled only
+//! there.
+
+use pos_core::{error::CoreError, ids::TimelineId};
+use rusqlite::params;
+
+use super::SqliteStore;
+use crate::sqlite::erasure_fence_rows::row_parses_sql;
+
+const FROZEN_ROWS_SQL: &str = concat!(
+    "SELECT count(*), COALESCE(SUM(",
+    row_parses_sql!(),
+    "), 0) FROM erasure_fence_rows WHERE timeline_id = ?1"
+);
+
+impl SqliteStore {
+    /// Whether the exact `timeline` has a B6 fence row, that is, is frozen.
+    ///
+    /// The lookup matches the canonical upper-case Timeline id text, so a
+    /// stored id of any other form is never found and reads as not frozen.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when the rows cannot be read or a row
+    /// of the Timeline does not parse.
+    pub fn timeline_has_erasure_fence_rows(&self, timeline: TimelineId) -> Result<bool, CoreError> {
+        self.conn
+            .query_row(FROZEN_ROWS_SQL, params![timeline.to_string()], |row| {
+                row.get::<_, i64>(0)
+                    .and_then(|rows| row.get::<_, i64>(1).map(|well_formed| (rows, well_formed)))
+            })
+            .map_err(|_| CoreError::Storage("erasure fence rows are unreadable".to_owned()))
+            .and_then(|(rows, well_formed)| {
+                if rows == well_formed {
+                    Ok(rows > 0)
+                } else {
+                    Err(CoreError::Storage(
+                        "erasure fence row is malformed".to_owned(),
+                    ))
+                }
+            })
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
