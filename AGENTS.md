@@ -93,3 +93,10 @@ when it can be, and drop a rule once its mistake can no longer happen.
 | Comment audits inspect the full contents of every in-scope file, verify behavior claims against current source and tests, and list unverified external claims separately | `no-comments`, `rust-quality-gates` (`references/code-edits.md`), and `code-review` skills; reviewer judgment |
 | No legacy or compatibility shims; replace directly | Judgment call — review finding |
 | A slow CI lane rebuilds only what its inputs changed: key a cached build by its input hash (signed when it enters a trust chain), store multi-GB results where they are not evicted (release assets, not the 10 GB Actions cache), and never cache by disabling a check | Per-lane workflow policy oracles pin the cache steps, for example `scripts/check_qemu_closure_workflow_policy.py` for the QEMU kernel cache; when to add a cache is a judgment call |
+
+### Pull Request Workflow
+
+When opening a pull request:
+
+- Include the Redmine ticket ID (for example, `[#1234]`) in the PR title or description.
+- Assign `piglor-review-bot[bot]` to the pull request.
