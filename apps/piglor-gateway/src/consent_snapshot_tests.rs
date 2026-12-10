@@ -1,9 +1,9 @@
 //! The consent catch-up reads inside the authority's fenced snapshot.
 
 use pos_core::{
-    ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
-    ConsentGate, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, CoreError, EntityId, Kind,
-    TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    store::EventReadBounds, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
+    ConsentAuthorityStateV1, ConsentGate, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
+    CoreError, EntityId, ErasureRecoveryLimitsV1, Kind, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_runtime::ErasureExecutionHostV1;
 use pos_store::{sqlite::SqliteStore, StoreConfig};
@@ -70,7 +70,7 @@ fn leased_gateway(stored: u32, authority: ConsentAuthority) -> TestResult<Leased
     drop(ledger);
     let host = ErasureExecutionHostV1::open_verified_empty(
         StoreConfig::Sqlite { path },
-        pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
     let gate = host.containment_gate();
     let permit = authority.serving_append_permit()?;
@@ -176,12 +176,12 @@ async fn a_failing_range_verification_is_contained_in_the_fenced_catch_up() -> T
     drop(ledger);
     let host = ErasureExecutionHostV1::open_verified_empty(
         StoreConfig::Sqlite { path },
-        pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let executor =
         executor::StoreExecutor::new_with_erasure_host(host, authority.serving_append_permit()?)?;
-    let bounds = pos_core::store::EventReadBounds::new(4096, 128, 64, 16);
+    let bounds = EventReadBounds::new(4096, 128, 64, 16);
     let read = executor
         .read_fenced_consent_catch_up(timeline, bounds, authority)
         .await;
