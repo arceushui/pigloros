@@ -4036,7 +4036,6 @@ struct RevocationAppend<'a> {
     permit: ConsentAppendPermit,
     maximum: u64,
     cleanup_scope: AppendDedupScope,
-    #[cfg(all(target_os = "linux", test))]
     authority: &'a ConsentAuthority,
 }
 
@@ -4044,9 +4043,13 @@ fn append_consent_revocation_events(
     store: &mut ExecutorStore,
     append: &RevocationAppend<'_>,
 ) -> Result<Option<Vec<Event>>, CoreError> {
-    #[cfg(all(target_os = "linux", test))]
-    if let Some(journaled) = consent_revocation::journaled_revocation(store, append) {
-        return journaled;
+    if append.authority.origin().generation().is_some() {
+        #[cfg(all(target_os = "linux", test))]
+        return consent_revocation::journaled_revocation(store, append);
+        #[cfg(not(all(target_os = "linux", test)))]
+        return Err(CoreError::Storage(
+            "a leased consent authority has no journaled revocation path in this build".to_owned(),
+        ));
     }
     let RevocationAppend {
         timeline,
@@ -4080,6 +4083,22 @@ fn append_consent_revocation_events(
     )
 }
 
+fn publish_revocation(
+    reservation: ConsentRevocationReservation,
+    authority: &ConsentAuthority,
+    timeline: TimelineId,
+    revocation: &ConsentRevokedV1,
+    event_seq: u64,
+) -> Result<(), pos_core::ConsentError> {
+    reservation.commit_durable().or_else(|_| {
+        let committed = ConsentRevokedV1 {
+            fence_seq: event_seq,
+            ..*revocation
+        };
+        authority.record_revocation_on_timeline(timeline, &committed)
+    })
+}
+
 fn execute_append_consent_revocation_command(
     state: &mut ExecutorState,
     timeline: TimelineId,
@@ -4090,8 +4109,6 @@ fn execute_append_consent_revocation_command(
     (reservation, authority): (ConsentRevocationReservation, &ConsentAuthority),
     reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
 ) {
-    #[cfg(not(all(target_os = "linux", test)))]
-    let _ = authority;
     let head = state.store.protected_logical_head(timeline);
     let result = head
         .and_then(|head| {
@@ -4123,7 +4140,6 @@ fn execute_append_consent_revocation_command(
                     permit,
                     maximum,
                     cleanup_scope,
-                    #[cfg(all(target_os = "linux", test))]
                     authority,
                 },
             )
@@ -4133,7 +4149,13 @@ fn execute_append_consent_revocation_command(
         })
         .map(|mut events| events.remove(0));
     match result {
-        Ok(event) => match reservation.commit_durable() {
+        Ok(event) => match publish_revocation(
+            reservation,
+            authority,
+            timeline,
+            revocation,
+            event.seq.as_u64(),
+        ) {
             Ok(()) => drop(reply.send(Ok(event))),
             Err(_) => drop(reply.send(Err(StoreExecutorError::Store(CoreError::Storage(
                 "consent revocation session disappeared after append".to_owned(),
@@ -4608,7 +4630,9 @@ mod tests {
             .begin_revocation_on_timeline(timeline, &revocation)
             .test_ok()
             .test_value();
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        authority
+            .restore_from_history_entries(timeline, &[])
+            .test_ok()?;
         store.bind_consent_authority(crate::serving_permit(&authority))?;
         let mut state = ExecutorState {
             store: ExecutorStore::Generic(Box::new(store)),

@@ -42,8 +42,10 @@ struct HostPort<'a> {
     correlation: Option<CorrelationId>,
     reserved: Option<u64>,
     settled: Option<ConsentReservationV1>,
-    appended: Option<TimelineId>,
 }
+
+const ALREADY_RECORDED: &str = "consent revocation already recorded";
+const NO_ACTIVE_GRANT: &str = "consent revocation did not name an active grant";
 
 fn journal_of(
     host: &mut ErasureExecutionHostV1,
@@ -135,9 +137,12 @@ impl HostPort<'_> {
         })
     }
 
-    fn committed_event(&mut self, event_id: EventId) -> Result<Event, CoreError> {
+    fn committed_event(
+        &mut self,
+        timeline: TimelineId,
+        event_id: EventId,
+    ) -> Result<Event, CoreError> {
         let missing = || CoreError::Storage("consent revocation event is missing".to_owned());
-        let timeline = self.appended.ok_or_else(missing)?;
         self.host
             .read_sender()
             .and_then(|mut sender| sender.event_by_id(timeline, event_id))
@@ -145,12 +150,42 @@ impl HostPort<'_> {
             .and_then(|event| event.ok_or_else(missing))
     }
 
-    fn event_of(&mut self, resolution: ConsentRevocationResolutionV1) -> Result<Event, CoreError> {
-        match resolution {
-            ConsentRevocationResolutionV1::Committed { event_id } => self.committed_event(event_id),
-            ConsentRevocationResolutionV1::SessionResolved => Err(CoreError::Storage(
-                "consent revocation resolved without an event".to_owned(),
-            )),
+    fn read_back(&mut self, timeline: TimelineId, event_id: EventId) -> Result<Event, CoreError> {
+        let read = self.committed_event(timeline, event_id);
+        if read.is_err() {
+            self.authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+        }
+        read
+    }
+
+    fn catch_up_timeline(&mut self, timeline: TimelineId) -> Result<(), Refusal> {
+        host_catch_up(self.host, Some(self.authority), timeline, catch_up_bounds())
+            .map_err(|_| Refusal::Indeterminate)
+            .and_then(|read| restore_catch_up(self.authority, timeline, read))
+    }
+
+    fn resynced(&mut self, timeline: TimelineId, message: &str) -> CoreError {
+        if self.catch_up_timeline(timeline).is_ok() {
+            return CoreError::Storage(message.to_owned());
+        }
+        self.authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+        CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Quarantined)
+    }
+
+    fn reply(
+        &mut self,
+        timeline: TimelineId,
+        outcome: Result<ConsentRevocationResolutionV1, Refusal>,
+    ) -> Result<Event, CoreError> {
+        match outcome {
+            Ok(ConsentRevocationResolutionV1::Committed { event_id }) => {
+                self.read_back(timeline, event_id)
+            }
+            Ok(ConsentRevocationResolutionV1::SessionResolved) => {
+                Err(self.resynced(timeline, ALREADY_RECORDED))
+            }
+            Err(Refusal::NoConsent) => Err(self.resynced(timeline, NO_ACTIVE_GRANT)),
+            Err(refusal) => Err(refusal_to_core(refusal)),
         }
     }
 }
@@ -170,7 +205,6 @@ impl ConsentRevocationPortV1 for HostPort<'_> {
         &mut self,
         pending: &PendingConsentRevocationV1,
     ) -> Result<ConsentRevocationAppendV1, Refusal> {
-        self.appended = Some(pending.request.timeline);
         let request = self.append_request(pending)?;
         self.with_journal(|journal, generation| {
             journal.append(&request, generation, &mut std::thread::sleep)
@@ -178,10 +212,7 @@ impl ConsentRevocationPortV1 for HostPort<'_> {
     }
 
     fn catch_up(&mut self, successor: &PendingConsentRevocationV1) -> Result<(), Refusal> {
-        let timeline = successor.request.timeline;
-        host_catch_up(self.host, Some(self.authority), timeline, catch_up_bounds())
-            .map_err(|_| Refusal::Indeterminate)
-            .and_then(|read| restore_catch_up(self.authority, timeline, read))
+        self.catch_up_timeline(successor.request.timeline)
     }
 
     fn install_reservation(&mut self, requested_fence: u64) {
@@ -252,7 +283,6 @@ const fn host_port<'a>(
         correlation,
         reserved: None,
         settled: None,
-        appended: None,
     }
 }
 
@@ -273,28 +303,39 @@ fn run_on_host(
         grantee_id: append.revocation.grantee_id,
         grant_seq: append.revocation.grant_seq,
     };
-    run_consent_revocation(
+    let outcome = run_consent_revocation(
         &mut port,
         &request,
         ConsentRevocationPublishedStateV1::Active,
-    )
-    .map_err(refusal_to_core)
-    .and_then(|resolution| port.event_of(resolution))
-    .map(|event| Some(vec![event]))
+    );
+    port.reply(append.timeline, outcome)
+        .map(|event| Some(vec![event]))
 }
 
-/// Run the revocation through the journal when the host has one and the
-/// authority holds a lease generation, and `None` when it has not.
+fn unjournaled() -> CoreError {
+    CoreError::Storage(
+        "a leased consent authority needs a host with a revocation journal".to_owned(),
+    )
+}
+
+/// Run the revocation of a leased authority through the host's journal.
+///
+/// A host without a journal, or one that cannot open it, is refused and never
+/// handed to the unjournaled append.
 pub(super) fn journaled_revocation(
     store: &mut ExecutorStore,
     append: &RevocationAppend<'_>,
-) -> Option<Result<Option<Vec<Event>>, CoreError>> {
-    let generation = append.authority.origin().generation()?;
+) -> Result<Option<Vec<Event>>, CoreError> {
+    let generation = append
+        .authority
+        .origin()
+        .generation()
+        .ok_or_else(unjournaled)?;
     let ExecutorStore::Host(host, _) = store else {
-        return None;
+        return Err(unjournaled());
     };
-    let has_journal = journal_of(host).is_ok();
-    has_journal.then(|| run_on_host(host, append, generation))
+    journal_of(host).map_err(|_| unjournaled())?;
+    run_on_host(host, append, generation)
 }
 
 fn recover(
