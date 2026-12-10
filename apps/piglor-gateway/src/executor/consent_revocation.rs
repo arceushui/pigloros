@@ -9,8 +9,9 @@ use super::{
 use crate::consent_read::history_entries;
 use pos_core::{
     store::EventReadBounds, ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1,
-    ConsentGate, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, ConsentRevokedV1, CoreError,
-    CorrelationId, Event, EventDraft, EventId, Kind, TimelineId, EVENT_TYPE_CONSENT_REVOKED_V1,
+    ConsentGate, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, ConsentRevocationReservation,
+    ConsentRevokedV1, CoreError, CorrelationId, Event, EventDraft, EventId, Kind, TimelineId,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_runtime::{ConsentRevocationJournalV1, ErasureCommandSenderV1, ErasureExecutionHostV1};
 use pos_store::sqlite::consent_revocation_coordinator::{
@@ -23,7 +24,7 @@ use pos_store::sqlite::consent_revocation_types::{
     ConsentRevocationPublishedStateV1, ConsentRevocationRequestV1,
 };
 use pos_store::sqlite::consent_revocation_writers::ConsentRevocationAppendRequestV1;
-use std::{sync::Arc, time::Instant};
+use std::{cell::RefCell, sync::Arc, time::Instant};
 use tokio::sync::oneshot;
 
 #[cfg(test)]
@@ -42,6 +43,7 @@ struct HostPort<'a> {
     correlation: Option<CorrelationId>,
     reserved: Option<u64>,
     settled: Option<ConsentReservationV1>,
+    reservation: Option<&'a RefCell<Option<ConsentRevocationReservation>>>,
 }
 
 const ALREADY_RECORDED: &str = "consent revocation already recorded";
@@ -186,7 +188,14 @@ impl HostPort<'_> {
         self.quarantined()
     }
 
+    fn release_reservation(&self) {
+        self.reservation
+            .and_then(|held| held.borrow_mut().take())
+            .map(ConsentRevocationReservation::abort_durable);
+    }
+
     fn resynced(&mut self, timeline: TimelineId, message: &str) -> CoreError {
+        self.release_reservation();
         if self.catch_up_timeline(timeline, None).is_ok() {
             return CoreError::Storage(message.to_owned());
         }
@@ -311,6 +320,7 @@ const fn host_port<'a>(
         correlation,
         reserved: None,
         settled: None,
+        reservation: None,
     }
 }
 
@@ -325,6 +335,7 @@ fn run_on_host(
         generation,
         (append.permit, append.correlation),
     );
+    port.reservation = Some(append.reservation);
     let request = ConsentRevocationRequestV1 {
         timeline: append.timeline,
         subject_id: append.revocation.subject_id,
