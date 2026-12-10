@@ -2487,6 +2487,14 @@ impl Gateway {
             usize::try_from(MAX_EVENTS_PER_TIMELINE).unwrap_or(usize::MAX),
         );
         let read = self.store.read_consent_catch_up(timeline, bounds).await;
+        self.quarantine_on_frozen_refusal(&read);
+        Ok(read?)
+    }
+
+    fn quarantine_on_frozen_refusal(
+        &self,
+        read: &Result<executor::consent_history::ConsentCatchUp, executor::StoreExecutorError>,
+    ) {
         if matches!(
             read,
             Err(executor::StoreExecutorError::Store(
@@ -2496,7 +2504,6 @@ impl Gateway {
             self.consent_authority
                 .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
         }
-        Ok(read?)
     }
 
     fn restore_history_items(

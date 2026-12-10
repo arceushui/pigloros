@@ -239,10 +239,26 @@ pub(crate) fn plant_fence_row(
     timeline: TimelineId,
     row: Option<FenceRow>,
 ) -> TestResult {
-    match row {
-        Some(FenceRow::Frozen) => host.plant_fence_row_for_test(timeline, 2)?,
-        Some(FenceRow::Malformed) => host.plant_malformed_fence_row_for_test(timeline, 9)?,
-        None => {}
-    }
-    Ok(())
+    let planted = match row {
+        Some(FenceRow::Frozen) => host.plant_fence_row_for_test(timeline, 2),
+        Some(FenceRow::Malformed) => host.plant_malformed_fence_row_for_test(timeline, 9),
+        None => Ok(()),
+    };
+    planted.map_err(Into::into)
+}
+
+#[cfg(target_os = "linux")]
+/// Open the host over the store at `path`, freeze `timeline` and plant `row`.
+pub(crate) fn open_frozen_host(
+    path: String,
+    timeline: TimelineId,
+    row: Option<FenceRow>,
+) -> TestResult<pos_runtime::ErasureExecutionHostV1> {
+    let mut host = pos_runtime::ErasureExecutionHostV1::open_verified_empty(
+        pos_store::StoreConfig::Sqlite { path },
+        pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    host.freeze_timeline_for_test(timeline);
+    plant_fence_row(&mut host, timeline, row)?;
+    Ok(host)
 }

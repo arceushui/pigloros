@@ -1,10 +1,18 @@
 use super::*;
 use crate::consent_read::fixtures::{
-    plant_fence_row, FenceRow, TestResult, FROZEN_ROW, OWNER, UNREADABLE_ROW,
+    open_frozen_host, FenceRow, TestResult, FROZEN_ROW, OWNER, UNREADABLE_ROW,
 };
 use crate::executor::StoreExecutor;
-use pos_core::{ConsentAuthority, ErasureRecoveryLimitsV1};
-use pos_store::StoreConfig;
+use pos_core::ConsentAuthority;
+
+fn frozen_executor_host(
+    row: Option<FenceRow>,
+) -> TestResult<(ErasureExecutionHostV1, TimelineId, tempfile::TempDir)> {
+    let (directory, path) = sqlite_target()?;
+    let timeline = sqlite_timeline(&path, OWNER)?;
+    let host = open_frozen_host(path, timeline, row)?;
+    Ok((host, timeline, directory))
+}
 
 fn frozen_executor(
     row: Option<FenceRow>,
@@ -13,13 +21,7 @@ fn frozen_executor(
     TimelineId,
     (ConsentAuthority, tempfile::TempDir),
 )> {
-    let (directory, path) = sqlite_target()?;
-    let timeline = sqlite_timeline(&path, OWNER)?;
-    let limits = ErasureRecoveryLimitsV1::compiled_maximum();
-    let mut host =
-        ErasureExecutionHostV1::open_verified_empty(StoreConfig::Sqlite { path }, limits)?;
-    host.freeze_timeline_for_test(timeline);
-    plant_fence_row(&mut host, timeline, row)?;
+    let (host, timeline, directory) = frozen_executor_host(row)?;
     let (authority, permit) = ConsentAuthority::new_with_permit();
     Ok((
         StoreExecutor::new_with_erasure_host(host, permit)?,

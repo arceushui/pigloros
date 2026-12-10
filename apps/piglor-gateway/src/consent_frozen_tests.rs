@@ -3,14 +3,14 @@
 
 use pos_core::{
     ConsentAuthorityStateV1, ConsentGate, ConsentQuarantineCauseV1, ConsentRevokedV1, CoreError,
-    EntityId, ErasureRecoveryLimitsV1, Kind, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EntityId, Kind, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_runtime::ErasureExecutionHostV1;
-use pos_store::{sqlite::SqliteStore, StoreConfig};
+use pos_store::sqlite::SqliteStore;
 
 use crate::consent_read::fixtures::{
-    grant_payload, new_ledger, plant_fence_row, policy, signer, FenceRow, TestResult, FROZEN_ROW,
-    OWNER, UNREADABLE_ROW,
+    grant_payload, new_ledger, open_frozen_host, policy, signer, FenceRow, Ledger, Signer,
+    TestResult, FROZEN_ROW, OWNER, UNREADABLE_ROW,
 };
 use crate::{Gateway, GatewayError};
 
@@ -21,25 +21,51 @@ struct Frozen {
     _directory: tempfile::TempDir,
 }
 
-fn frozen_gateway(row: Option<FenceRow>) -> TestResult<Frozen> {
+fn temp_store_path() -> TestResult<(tempfile::TempDir, String)> {
     let directory = tempfile::tempdir()?;
     let file = directory.path().join("consent.sqlite");
     let path = file
         .to_str()
         .ok_or("temporary path is not UTF-8")?
         .to_owned();
+    Ok((directory, path))
+}
+
+fn seeded_ledger(path: &str) -> TestResult<(Ledger<SqliteStore>, Signer)> {
     let writer = signer(OWNER, 1);
-    let mut ledger = new_ledger(SqliteStore::open(&path)?, &[&writer])?;
+    let ledger = new_ledger(SqliteStore::open(path)?, &[&writer])?;
+    Ok((ledger, writer))
+}
+
+fn append_grant(ledger: &mut Ledger<SqliteStore>, writer: &Signer) -> TestResult<EntityId> {
     let subject = EntityId::new();
     let payload = grant_payload(policy(subject, EntityId::new(), 1))?;
-    ledger.append(&writer, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
-    let timeline = ledger.timeline;
-    drop(ledger);
-    let limits = ErasureRecoveryLimitsV1::compiled_maximum();
-    let mut host =
-        ErasureExecutionHostV1::open_verified_empty(StoreConfig::Sqlite { path }, limits)?;
-    host.freeze_timeline_for_test(timeline);
-    plant_fence_row(&mut host, timeline, row)?;
+    ledger.append(writer, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
+    Ok(subject)
+}
+
+fn seed_grant(path: &str) -> TestResult<(TimelineId, EntityId)> {
+    let (mut ledger, writer) = seeded_ledger(path)?;
+    let subject = append_grant(&mut ledger, &writer)?;
+    Ok((ledger.timeline, subject))
+}
+
+fn frozen_host(
+    row: Option<FenceRow>,
+) -> TestResult<(
+    ErasureExecutionHostV1,
+    TimelineId,
+    EntityId,
+    tempfile::TempDir,
+)> {
+    let (directory, path) = temp_store_path()?;
+    let (timeline, subject) = seed_grant(&path)?;
+    let host = open_frozen_host(path, timeline, row)?;
+    Ok((host, timeline, subject, directory))
+}
+
+fn frozen_gateway(row: Option<FenceRow>) -> TestResult<Frozen> {
+    let (host, timeline, subject, directory) = frozen_host(row)?;
     Ok(Frozen {
         gateway: Gateway::unprotected_for_harness(host)?,
         timeline,
