@@ -736,6 +736,33 @@ pub(super) mod cases {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_cancellation_during_the_unit_removal_is_not_a_removal() -> TestResult {
+        let mut fixture =
+            Fixture::new(6, Stop::Empty, Reset::Delayed(Duration::from_millis(100))).await?;
+        let (shutdown, deadline) = budgets()?;
+        let cancellation = crate::AttemptCancel::new();
+        let signal = cancellation.signal();
+        let (observed, ()) = tokio::join!(
+            fixture.transport.stop_attempt_unit_with_cancel(
+                &mut fixture.bound,
+                shutdown,
+                deadline,
+                &signal
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancellation
+                    .cancel(pos_reference::sandbox_provider_protocol::CancelSource::CancelRequest);
+            },
+        );
+        assert!(matches!(
+            observed,
+            Err(SystemdAttemptUnitTeardownError::DeadlineElapsed)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn manager_absence_cannot_replace_the_final_kernel_identity_and_empty_check() -> TestResult
     {
         for lookup in [Lookup::Repopulate, Lookup::Replace] {

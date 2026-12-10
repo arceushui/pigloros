@@ -452,13 +452,15 @@ mod cases {
             deadlines: AttemptCleanupDeadlines,
             preserve_if_cancelled: Option<CancelSignal>,
         ) -> Result<CompletedAttemptCleanup, AttemptCleanupError> {
-            let cleaned = match preserve_if_cancelled {
-                Some(cancel) => {
-                    finish_with_cancel(self.transport, directory, cgroup, root, deadlines, cancel)
-                        .await
-                }
-                None => finish_with(self.transport, directory, cgroup, root, deadlines).await,
-            };
+            let cleaned = finish_with_cancel_option(
+                self.transport,
+                directory,
+                cgroup,
+                root,
+                deadlines,
+                preserve_if_cancelled,
+            )
+            .await;
             if let Some(after) = &self.after_cleanup {
                 after();
             }

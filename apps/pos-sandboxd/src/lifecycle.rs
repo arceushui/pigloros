@@ -189,17 +189,6 @@ async fn finish_with<R: RootRelease>(
     finish_with_cancel_option(transport, directory, cgroup, root, deadlines, None).await
 }
 
-async fn finish_with_cancel<R: RootRelease>(
-    transport: &SystemdTransientUnitTransport,
-    directory: PreparedAttemptDirectory,
-    cgroup: Option<BoundAttemptCgroup>,
-    root: Option<R>,
-    deadlines: AttemptCleanupDeadlines,
-    cancel: CancelSignal,
-) -> Result<CompletedAttemptCleanup, AttemptCleanupError> {
-    finish_with_cancel_option(transport, directory, cgroup, root, deadlines, Some(cancel)).await
-}
-
 async fn finish_with_cancel_option<R: RootRelease>(
     transport: &SystemdTransientUnitTransport,
     directory: PreparedAttemptDirectory,

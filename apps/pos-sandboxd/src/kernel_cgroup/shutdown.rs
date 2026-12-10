@@ -3,7 +3,7 @@
 use std::{future::Future, time::Duration};
 
 use rustix::io::Errno;
-use tokio::time::{sleep, timeout, timeout_at, Instant};
+use tokio::time::{sleep, timeout_at, Instant};
 
 use super::{
     AttemptCgroupEmptyBasis, AttemptCgroupEmptyObservation, AttemptCgroupError, BoundAttemptCgroup,
@@ -136,8 +136,7 @@ impl BoundAttemptCgroup {
                 // stopped for its failed state to be reset and its absence proved. No kill is
                 // addressed to the deleted cgroup.
                 let stop = host.stop(self.identity.unit_name.clone());
-                drop(await_unless_cancelled(cancel, timeout_at(deadlines.grace, stop)).await?);
-                ensure_not_cancelled(cancel)?;
+                host_call(cancel, deadlines.grace, stop).await?;
                 return Ok(empty);
             }
             Ok(_) | Err(AttemptShutdownError::Cgroup(AttemptCgroupError::StillPopulated)) => {}
@@ -146,8 +145,7 @@ impl BoundAttemptCgroup {
 
         let unit_name = self.identity.unit_name.clone();
         let stop = host.stop(unit_name.clone());
-        drop(await_unless_cancelled(cancel, timeout_at(deadlines.grace, stop)).await?);
-        ensure_not_cancelled(cancel)?;
+        host_call(cancel, deadlines.grace, stop).await?;
         match self.wait_empty_before(deadlines.grace, cancel).await {
             Err(AttemptShutdownError::DeadlineElapsed) => {}
             result => return result,
@@ -156,10 +154,10 @@ impl BoundAttemptCgroup {
         let unit_kill_started = Instant::now() < deadlines.unit_kill;
         if unit_kill_started {
             let kill = host.kill(unit_name.clone());
-            drop(await_unless_cancelled(cancel, timeout_at(deadlines.unit_kill, kill)).await?);
-            ensure_not_cancelled(cancel)?;
+            host_call(cancel, deadlines.unit_kill, kill).await?;
         }
-        let killed = start_unless_cancelled(cancel, || self.kill_all())?;
+        ensure_not_cancelled(cancel)?;
+        let killed = self.kill_all();
         if !unit_kill_started {
             return Err(AttemptShutdownError::DeadlineElapsed);
         }
@@ -224,9 +222,8 @@ impl BoundAttemptCgroup {
                 result => return result,
             }
             let kill = host.kill(unit_name.clone());
-            drop(await_unless_cancelled(cancel, timeout(EMPTY_POLL, kill)).await?);
-            ensure_not_cancelled(cancel)?;
-            let _rekilled = start_unless_cancelled(cancel, || self.kill_all())?;
+            host_call(cancel, Instant::now() + EMPTY_POLL, kill).await?;
+            let _rekilled = self.kill_all();
             let _wake = timeout_at(deadline, sleep(EMPTY_POLL)).await;
         }
     }
@@ -249,16 +246,13 @@ impl BoundAttemptCgroup {
     }
 }
 
-fn start_unless_cancelled<T>(
+async fn host_call<F: Future>(
     cancel: Option<&CancelSignal>,
-    action: impl FnOnce() -> T,
-) -> Result<T, AttemptShutdownError> {
-    match cancel {
-        Some(cancel) => cancel
-            .if_not_requested(action)
-            .ok_or(AttemptShutdownError::DeadlineElapsed),
-        None => Ok(action()),
-    }
+    deadline: Instant,
+    call: F,
+) -> Result<(), AttemptShutdownError> {
+    drop(await_unless_cancelled(cancel, timeout_at(deadline, call)).await?);
+    ensure_not_cancelled(cancel)
 }
 
 async fn await_unless_cancelled<F: Future>(

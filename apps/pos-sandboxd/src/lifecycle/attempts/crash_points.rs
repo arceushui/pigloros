@@ -70,6 +70,7 @@ mod cases {
     };
 
     use super::super::*;
+    use crate::lifecycle::finish_with;
     use crate::test_fixtures::{
         authority, checked_root, crash_io_now, fake_root_release, in_lock_test_process, io_count,
         io_crashed, recorded_identity, release_fake_root, restart_after_crash, with_io_crash,

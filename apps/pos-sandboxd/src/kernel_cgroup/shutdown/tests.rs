@@ -64,6 +64,7 @@ mod cases {
         Ack,
         Fail,
         Hang,
+        AckThenHang,
         Empty,
         Replace,
         Malformed,
@@ -118,6 +119,20 @@ mod cases {
                 Action::Ack => Ok(()),
                 Action::Fail => Err(std::io::Error::other("injected manager failure")),
                 Action::Hang => std::future::pending().await,
+                Action::AckThenHang => {
+                    let earlier = self
+                        .calls
+                        .lock()
+                        .map_err(|_| std::io::Error::other("poisoned test call log"))?
+                        .iter()
+                        .filter(|call| call.operation == operation)
+                        .count();
+                    if earlier > 1 {
+                        std::future::pending().await
+                    } else {
+                        Ok(())
+                    }
+                }
                 Action::Empty => fs::write(self.directory.join("cgroup.events"), b"populated 0\n"),
                 Action::Replace => {
                     fs::rename(&self.directory, self.directory.with_file_name("original"))?;
@@ -279,6 +294,155 @@ mod cases {
             vec!["stop", "kill"]
         );
         assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"0");
+        Ok(())
+    }
+
+    async fn cancelled_run(
+        fixture: &mut Fixture,
+        host: &Host,
+        limits: AttemptShutdownDeadlines,
+        cancel_when: impl std::future::Future<Output = ()>,
+        cancellation: &crate::AttemptCancel,
+    ) -> Result<AttemptCgroupEmptyObservation, AttemptShutdownError> {
+        let signal = cancellation.signal();
+        let (result, ()) = tokio::join!(
+            fixture
+                .bound
+                .stop_processes_with_cancel(host, limits, &signal),
+            async {
+                cancel_when.await;
+                cancellation
+                    .cancel(pos_reference::sandbox_provider_protocol::CancelSource::CancelRequest);
+            },
+        );
+        result
+    }
+
+    fn operations(host: &Host) -> Result<Vec<&'static str>, std::io::Error> {
+        Ok(host.calls()?.iter().map(|call| call.operation).collect())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_during_the_stop_of_a_deleted_cgroup_ends_the_shutdown() -> TestResult {
+        let mut fixture = Fixture::new(5)?;
+        fs::remove_dir_all(&fixture.directory)?;
+        let host = fixture.host(Action::Hang, Action::Fail);
+        let cancellation = crate::AttemptCancel::new();
+        let result = cancelled_run(
+            &mut fixture,
+            &host,
+            deadlines()?,
+            sleep(Duration::from_millis(10)),
+            &cancellation,
+        )
+        .await;
+        assert!(matches!(result, Err(AttemptShutdownError::DeadlineElapsed)));
+        assert_eq!(operations(&host)?, vec!["stop"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_during_the_stop_ends_the_shutdown_before_any_kill() -> TestResult {
+        let mut fixture = Fixture::new(6)?;
+        let host = fixture.host(Action::Hang, Action::Fail);
+        let cancellation = crate::AttemptCancel::new();
+        let result = cancelled_run(
+            &mut fixture,
+            &host,
+            deadlines()?,
+            sleep(Duration::from_millis(10)),
+            &cancellation,
+        )
+        .await;
+        assert!(matches!(result, Err(AttemptShutdownError::DeadlineElapsed)));
+        assert_eq!(operations(&host)?, vec!["stop"]);
+        assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"0");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_while_waiting_for_the_grace_skips_the_unit_kill() -> TestResult {
+        let mut fixture = Fixture::new(7)?;
+        let host = fixture.host(Action::Ack, Action::Fail);
+        let cancellation = crate::AttemptCancel::new();
+        let result = cancelled_run(
+            &mut fixture,
+            &host,
+            deadlines()?,
+            sleep(Duration::from_millis(15)),
+            &cancellation,
+        )
+        .await;
+        assert!(matches!(result, Err(AttemptShutdownError::DeadlineElapsed)));
+        assert_eq!(operations(&host)?, vec!["stop"]);
+        assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"0");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_after_the_unit_kill_window_closed_skips_the_cgroup_kill() -> TestResult {
+        let mut fixture = Fixture::new(9)?;
+        let host = fixture.host(Action::Ack, Action::Fail);
+        let cancellation = crate::AttemptCancel::new();
+        let result = cancelled_run(
+            &mut fixture,
+            &host,
+            deadlines()?,
+            async {
+                sleep(Duration::from_millis(5)).await;
+                cancellation
+                    .cancel(pos_reference::sandbox_provider_protocol::CancelSource::CancelRequest);
+                tokio::time::advance(Duration::from_millis(300)).await;
+            },
+            &cancellation,
+        )
+        .await;
+        assert!(matches!(result, Err(AttemptShutdownError::DeadlineElapsed)));
+        assert_eq!(operations(&host)?, vec!["stop"]);
+        assert_eq!(fs::read(fixture.directory.join("cgroup.kill"))?, b"0");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_between_repeated_kills_stops_the_escalation() -> TestResult {
+        let mut fixture = Fixture::new(10)?;
+        let host = fixture.host(Action::Ack, Action::Ack);
+        let cancellation = crate::AttemptCancel::new();
+        let result = cancelled_run(
+            &mut fixture,
+            &host,
+            deadlines()?,
+            sleep(Duration::from_millis(125)),
+            &cancellation,
+        )
+        .await;
+        assert!(matches!(result, Err(AttemptShutdownError::DeadlineElapsed)));
+        let kills = operations(&host)?
+            .iter()
+            .filter(|operation| **operation == "kill")
+            .count();
+        assert!(kills >= 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_during_a_repeated_kill_ends_the_escalation() -> TestResult {
+        let mut fixture = Fixture::new(11)?;
+        let host = fixture.host(Action::Ack, Action::AckThenHang);
+        let cancellation = crate::AttemptCancel::new();
+        let result = cancelled_run(
+            &mut fixture,
+            &host,
+            deadlines()?,
+            async {
+                host.kill_started.notified().await;
+                host.kill_started.notified().await;
+            },
+            &cancellation,
+        )
+        .await;
+        assert!(matches!(result, Err(AttemptShutdownError::DeadlineElapsed)));
+        assert_eq!(operations(&host)?, vec!["stop", "kill", "kill"]);
         Ok(())
     }
 

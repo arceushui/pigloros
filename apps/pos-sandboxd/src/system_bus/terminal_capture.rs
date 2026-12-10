@@ -6,6 +6,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::ready;
+use futures_util::TryFutureExt as _;
 use pos_reference::sandbox_provider_protocol::WATCHDOG_GRACE_NS;
 use tokio::time::timeout_at;
 
@@ -251,6 +253,15 @@ pub(crate) enum TerminalCaptureBasis {
     PopulatedZero,
 }
 
+impl TerminalCaptureBasis {
+    pub(crate) const fn stop_post(self) -> Option<SystemdStopPostObservation> {
+        match self {
+            Self::StopPost(observation) => Some(observation),
+            Self::PopulatedZero => None,
+        }
+    }
+}
+
 pub(crate) async fn prove_empty(
     original: &BoundAttemptCgroup,
     cutoff: Instant,
@@ -269,29 +280,67 @@ pub(crate) async fn capture_plain_terminal(
 ) -> Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError> {
     let cutoff = deadlines
         .capture_cutoff(Instant::now())
-        .ok_or(TerminalCaptureError::Deadline)?;
-    prove_empty(cgroup, cutoff).await?;
-    let mut cgroup = cgroup.retain_for_observation()?;
-    let work = retain_work(work, File::try_clone)?;
-    let (terminal, work_after) = kernel_read(cutoff, move || {
-        cgroup.observe_empty()?;
-        let terminal = cgroup.capture_limit_events()?;
-        let work_after = work.as_ref().map(WorkUsage::observe).transpose()?;
-        cgroup.observe_empty()?;
-        Ok((terminal, work_after))
-    })
-    .await?;
-    let checked_at = checked_from(crate::launcher::clock::monotonic_ns())?;
-    Ok((
-        RetiredTerminalSnapshot {
-            terminal,
-            work_after,
-            basis: TerminalCaptureBasis::PopulatedZero,
-            checked_at,
-            retired_at: Instant::now(),
-        },
-        cutoff,
-    ))
+        .ok_or(TerminalCaptureError::Deadline);
+    ready(cutoff)
+        .and_then(|cutoff| observe_plain_terminal(cgroup, work, cutoff))
+        .await
+}
+
+async fn observe_plain_terminal(
+    cgroup: &BoundAttemptCgroup,
+    work: Option<&File>,
+    cutoff: Instant,
+) -> Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError> {
+    let prepared = cgroup
+        .retain_for_observation()
+        .map_err(TerminalCaptureError::from)
+        .and_then(|retained| retain_work(work, File::try_clone).map(|work| (retained, work)));
+    prove_empty(cgroup, cutoff)
+        .and_then(|()| ready(prepared))
+        .and_then(|(retained, work)| {
+            kernel_read(cutoff, move || observe_plain(retained, work.as_ref()))
+        })
+        .await
+        .and_then(|(terminal, work_after)| {
+            checked_from(crate::launcher::clock::monotonic_ns()).map(|checked_at| {
+                (
+                    RetiredTerminalSnapshot {
+                        terminal,
+                        work_after,
+                        basis: TerminalCaptureBasis::PopulatedZero,
+                        checked_at,
+                        retired_at: Instant::now(),
+                    },
+                    cutoff,
+                )
+            })
+        })
+}
+
+fn observe_plain(
+    mut cgroup: BoundAttemptCgroup,
+    work: Option<&File>,
+) -> Result<(AttemptLimitEventSnapshot, Option<WorkUsage>), TerminalCaptureError> {
+    cgroup
+        .observe_empty()
+        .map_err(TerminalCaptureError::from)
+        .and_then(|_| {
+            cgroup
+                .capture_limit_events()
+                .map_err(TerminalCaptureError::from)
+        })
+        .and_then(|terminal| {
+            work.map(WorkUsage::observe)
+                .transpose()
+                .map_err(TerminalCaptureError::from)
+                .map(|work_after| (terminal, work_after))
+        })
+        .and_then(|observed| {
+            cgroup
+                .observe_empty()
+                .map_err(TerminalCaptureError::from)
+                .map(|_| observed)
+        })
 }
 
 async fn prove_retained_empty(

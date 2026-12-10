@@ -11,8 +11,8 @@ use super::{
 };
 use crate::network_removal::RemovalReport;
 use crate::terminal_capture::{
-    by, capture_plain_terminal, prove_empty, RetiredTerminalSnapshot, TerminalCaptureBasis,
-    TerminalCaptureError, TerminalDeadlines, TerminalHelperState, VerifiedTerminalHelper,
+    by, capture_plain_terminal, prove_empty, RetiredTerminalSnapshot, TerminalCaptureError,
+    TerminalDeadlines, TerminalHelperState, VerifiedTerminalHelper,
 };
 use crate::{
     AdapterIo, AdmittedAttempt, BoundAttemptCgroup, CheckedRoot, CleanupBudget,
@@ -423,12 +423,7 @@ impl SystemdTransientUnitTransport {
                             super::ExecuteFailureCleanup::PreserveForReconciliationIfCancelled
                         }
                     } else {
-                        match abort_action {
-                            TerminalAbortAction::KillAll => super::ExecuteFailureCleanup::Finish,
-                            TerminalAbortAction::LeaveForReconciliation => {
-                                super::ExecuteFailureCleanup::PreserveForReconciliation
-                            }
-                        }
+                        super::ExecuteFailureCleanup::Finish
                     },
                 })
             }
@@ -514,15 +509,8 @@ impl SystemdTransientUnitTransport {
             .await_unless_requested(by(kill_by, self.kill(started.unit_name().clone())))
             .await
             .ok()?;
-        let _kill_result = cancel.if_not_requested(|| cgroup.kill_all())?;
-        if cancel.is_requested() {
-            return None;
-        }
-        Some(if matches!(killed, Ok(Ok(()))) {
-            UnitState::Killed
-        } else {
-            UnitState::KillFailed
-        })
+        let _kill_result = cgroup.kill_all();
+        Some(unit_state_after_kill(&killed))
     }
 
     async fn abort_terminal_hold(
@@ -536,11 +524,7 @@ impl SystemdTransientUnitTransport {
         let kill_by = deadlines.abort_cutoff(now, now + call);
         let killed = by(kill_by, self.kill(started.unit_name().clone())).await;
         cgroup.kill_all().ok();
-        if matches!(killed, Ok(Ok(()))) {
-            UnitState::Killed
-        } else {
-            UnitState::KillFailed
-        }
+        unit_state_after_kill(&killed)
     }
 
     async fn settle_capture(
@@ -558,7 +542,7 @@ impl SystemdTransientUnitTransport {
             watchdog_kill,
         } = captured;
         let settle_by = deadlines.handoff_cutoff(capture.retired_at, cutoff);
-        if matches!(capture.basis, TerminalCaptureBasis::StopPost(_)) {
+        if capture.basis.stop_post().is_some() {
             prove_empty(cgroup, settle_by).await?;
         }
         let network = joined_acknowledged_network(settle_by, &mut workers.network).await?;
@@ -593,20 +577,18 @@ impl SystemdTransientUnitTransport {
         let service = self.settled_result(unit, settle_by.into());
         let (adapter, service) = by(settle_by, async { tokio::join!(adapter, service) }).await?;
         let service = service?;
-        match capture.basis {
-            TerminalCaptureBasis::StopPost(observation)
-                if (service.result(), service.main_exit())
-                    != (observation.result, observation.main_exit) =>
-            {
-                return Err(TerminalCaptureError::Changed);
-            }
-            TerminalCaptureBasis::PopulatedZero
-                if !matches!(service.active_state(), "inactive" | "failed")
-                    || service.stop_post().is_some() =>
-            {
-                return Err(TerminalCaptureError::Changed);
-            }
-            _ => {}
+        let consistent = capture.basis.stop_post().map_or_else(
+            || {
+                ["inactive", "failed"].contains(&service.active_state())
+                    && service.stop_post().is_none()
+            },
+            |observation| {
+                (service.result(), service.main_exit())
+                    == (observation.result, observation.main_exit)
+            },
+        );
+        if !consistent {
+            return Err(TerminalCaptureError::Changed);
         }
         let proof = timeout_proof(&capture, &service, witness.running_timeout)?;
         by(settle_by, self.unpin(started.unit_name()))
@@ -631,6 +613,14 @@ impl SystemdTransientUnitTransport {
     }
 }
 
+const fn unit_state_after_kill<E, F>(killed: &Result<Result<(), E>, F>) -> UnitState {
+    if matches!(killed, Ok(Ok(()))) {
+        UnitState::Killed
+    } else {
+        UnitState::KillFailed
+    }
+}
+
 fn timeout_proof(
     capture: &RetiredTerminalSnapshot,
     settled: &crate::SystemdUnitResultObservation,
@@ -639,22 +629,25 @@ fn timeout_proof(
     if settled.result() != SystemdServiceResult::Timeout {
         return Ok(None);
     }
-    let running = running.ok_or(TerminalCaptureError::TimeoutProof)?;
-    let TerminalCaptureBasis::StopPost(stop_post) = capture.basis else {
-        return Err(TerminalCaptureError::TimeoutProof);
-    };
-    let active_exit = stop_post
-        .active_exit
-        .ok_or(TerminalCaptureError::TimeoutProof)?;
-    Ok(Some(RuntimeTimeoutProof {
-        invocation_id: settled.invocation_id(),
-        running_started_at: running.started_at,
-        running_checked_at: running.checked_at,
-        stop_post_checked_at: capture.checked_at,
-        control_pid: stop_post.control_pid,
-        stop_post_service: ServiceFacts::from(settled),
-        active_exit,
-    }))
+    running
+        .zip(
+            capture
+                .basis
+                .stop_post()
+                .and_then(|stop_post| stop_post.active_exit.map(|exit| (stop_post, exit))),
+        )
+        .map(|(running, (stop_post, active_exit))| {
+            Some(RuntimeTimeoutProof {
+                invocation_id: settled.invocation_id(),
+                running_started_at: running.started_at,
+                running_checked_at: running.checked_at,
+                stop_post_checked_at: capture.checked_at,
+                control_pid: stop_post.control_pid,
+                stop_post_service: ServiceFacts::from(settled),
+                active_exit,
+            })
+        })
+        .ok_or(TerminalCaptureError::TimeoutProof)
 }
 
 fn qualified_start_failure<H>(failure: Failure<H>, release: ReleaseOutcome) -> SystemdFailure
@@ -927,25 +920,19 @@ impl TerminalOwner<'_> {
             self.network_is_local && (cancellation_during_kill || self.cancel.is_requested());
         let killed = match result {
             Ok(killed) => killed,
-            Err(TerminalCaptureError::Deadline) if cancelled_local => {
+            Err(_) if cancelled_local => {
                 wait.watchdog_kill = WatchdogKillState::UnacknowledgedLocal;
                 wait.abort_action = TerminalAbortAction::LeaveForReconciliation;
                 return Err(TerminalCaptureError::MainKillUnacknowledged);
             }
-            Err(TerminalCaptureError::Deadline) => {
+            Err(error) => {
                 wait.watchdog_kill = WatchdogKillState::unacknowledged(self.network_is_local);
-                return Err(TerminalCaptureError::Deadline);
+                return Err(error);
             }
-            Err(error) => return Err(error),
         };
         if !killed {
-            if cancelled_local {
-                wait.watchdog_kill = WatchdogKillState::UnacknowledgedLocal;
-                wait.abort_action = TerminalAbortAction::LeaveForReconciliation;
-            } else {
-                wait.watchdog_kill = WatchdogKillState::unacknowledged(self.network_is_local);
-                self.reap_unacknowledged(wait, cutoff).await;
-            }
+            wait.watchdog_kill = WatchdogKillState::unacknowledged(self.network_is_local);
+            self.reap_unacknowledged(wait, cutoff).await;
             return Err(TerminalCaptureError::MainKillUnacknowledged);
         }
         wait.watchdog_kill = WatchdogKillState::Acknowledged;
@@ -974,18 +961,7 @@ impl TerminalOwner<'_> {
                     },
                 ) => held.ok().flatten(),
             };
-            let cancel = self.cancel.clone();
-            if cancel
-                .if_not_requested(|| self.cgroup.kill_except(held))
-                .is_none()
-            {
-                wait.abort_action = TerminalAbortAction::LeaveForReconciliation;
-                return;
-            }
-            if self.cancel.is_requested() {
-                wait.abort_action = TerminalAbortAction::LeaveForReconciliation;
-                return;
-            }
+            let _kill_result = self.cgroup.kill_except(held);
             if self
                 .cancel
                 .await_unless_requested(by(

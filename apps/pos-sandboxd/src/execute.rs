@@ -301,28 +301,14 @@ impl CancelSignal {
         self.0.borrow().is_some()
     }
 
-    pub(crate) fn if_not_requested<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
-        let requested = self.0.borrow();
-        requested.is_none().then(action)
-    }
-
     pub(crate) async fn await_unless_requested<F: Future>(
         &self,
         future: F,
     ) -> Result<F::Output, ()> {
-        tokio::pin!(future);
-        let polled = std::future::poll_fn(|context| {
-            let requested = self.0.borrow();
-            if requested.is_some() {
-                return std::task::Poll::Ready(None);
-            }
-            drop(requested);
-            future.as_mut().poll(context).map(Some)
-        });
         tokio::select! {
             biased;
             () = self.clone().requested() => Err(()),
-            result = polled => result.ok_or(()),
+            result = future => Ok(result),
         }
     }
 

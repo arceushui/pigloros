@@ -69,7 +69,7 @@ use pos_reference::sandbox_provider_protocol::{
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{finish_with, finish_with_cancel, RootRelease};
+use super::{finish_with_cancel_option, RootRelease};
 use crate::attempt_records::AttemptAdmission;
 use crate::{
     AdapterIo, AdmittedAttempt, AttemptCancel, AttemptCleanupDeadlines, AttemptCleanupError,
@@ -711,13 +711,15 @@ where
                 directory.quarantine();
                 return Err(AttemptCleanupError::ReconciliationRequired);
             }
-            match preserve_if_cancelled {
-                Some(cancel) => {
-                    finish_with_cancel(self.transport, directory, cgroup, root, deadlines, cancel)
-                        .await
-                }
-                None => finish_with(self.transport, directory, cgroup, root, deadlines).await,
-            }
+            finish_with_cancel_option(
+                self.transport,
+                directory,
+                cgroup,
+                root,
+                deadlines,
+                preserve_if_cancelled,
+            )
+            .await
         }
     }
 }

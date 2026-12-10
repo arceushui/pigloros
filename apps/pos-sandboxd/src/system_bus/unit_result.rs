@@ -593,11 +593,13 @@ async fn read_ended_stop_post_state(
     properties: &PropertiesProxy<'_>,
     before: UnitState,
 ) -> Result<StopPostState, SystemdUnitResultError> {
-    let after = read_unit_state(properties).await?;
-    if !before.same_run(&after) {
-        return Err(SystemdUnitResultError::StateChanged);
-    }
-    Ok(StopPostState::Ended)
+    read_unit_state(properties).await.and_then(|after| {
+        if before.same_run(&after) {
+            Ok(StopPostState::Ended)
+        } else {
+            Err(SystemdUnitResultError::StateChanged)
+        }
+    })
 }
 
 fn stop_post_observation(

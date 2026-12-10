@@ -170,6 +170,80 @@ mod cases {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_cancelled_attempt_without_a_unit_start_keeps_its_root_and_intent() -> TestResult {
+        let attempt = Attempt::new()?;
+        let fixture = TeardownFixture::new(1, TeardownStop::Empty, TeardownReset::Unload).await?;
+        attempt.directory.execution_ownership().claim()?;
+        let record = attempt.record();
+        let cancellation = crate::AttemptCancel::new();
+        cancellation.cancel(pos_reference::sandbox_provider_protocol::CancelSource::CancelRequest);
+        let result = finish_with_cancel_option(
+            &fixture.transport,
+            attempt.directory,
+            None,
+            None::<FakeRootRelease>,
+            deadlines()?,
+            Some(cancellation.signal()),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(AttemptCleanupError::ReconciliationRequired)
+        ));
+        assert!(record.exists());
+        Ok(())
+    }
+
+    /// A root release that requests cancellation as it starts.
+    struct CancellingRelease {
+        inner: FakeRootRelease,
+        cancellation: crate::AttemptCancel,
+    }
+
+    impl RootRelease for CancellingRelease {
+        fn release(
+            self,
+            directory: &PreparedAttemptDirectory,
+            deadline: Instant,
+        ) -> impl Future<Output = Result<ReleasedAttemptRoot, ImageActivationError>> + Send + '_
+        {
+            self.cancellation
+                .cancel(pos_reference::sandbox_provider_protocol::CancelSource::CancelRequest);
+            self.inner.release(directory, deadline)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancellation_during_the_root_release_keeps_the_intent_for_reconciliation(
+    ) -> TestResult {
+        let attempt = Attempt::new()?;
+        let fixture = TeardownFixture::new(1, TeardownStop::Empty, TeardownReset::Unload).await?;
+        attempt.submitted(&fixture.bound)?;
+        let cancellation = crate::AttemptCancel::new();
+        let signal = cancellation.signal();
+        let root = CancellingRelease {
+            inner: fake_root_release(&attempt.directory, true)?,
+            cancellation,
+        };
+        let record = attempt.record();
+        let result = finish_with_cancel_option(
+            &fixture.transport,
+            attempt.directory,
+            Some(fixture.bound),
+            Some(root),
+            deadlines()?,
+            Some(signal),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(AttemptCleanupError::ReconciliationRequired)
+        ));
+        assert!(record.exists());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn unmatched_or_missing_stop_evidence_touches_nothing_and_quarantines() -> TestResult {
         // A cancelled execution lost its cgroup after requesting the unit start;
         // a cgroup this execution never bound is never stopped.

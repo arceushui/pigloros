@@ -49,6 +49,33 @@ mod cases {
     }
 
     #[tokio::test]
+    async fn a_future_is_awaited_unless_cancellation_was_already_requested() {
+        use pos_reference::sandbox_provider_protocol::CancelSource;
+        let cancel = AttemptCancel::new();
+        let signal = cancel.signal();
+        assert_eq!(signal.await_unless_requested(async { 7 }).await, Ok(7));
+        assert_eq!(
+            signal
+                .await_unless_cancelled_before_start(async { 8 })
+                .await,
+            Some(8)
+        );
+        let pending = signal.await_unless_cancelled_before_start(async {
+            tokio::task::yield_now().await;
+            10
+        });
+        assert_eq!(pending.await, Some(10));
+        cancel.cancel(CancelSource::CancelRequest);
+        assert_eq!(signal.await_unless_requested(async { 7 }).await, Err(()));
+        assert_eq!(
+            signal
+                .await_unless_cancelled_before_start(async { 8 })
+                .await,
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn a_cancellation_before_the_release_kills_the_unit_and_keeps_its_cgroup() -> TestResult {
         let mut scenario = Scenario::new()?;
         scenario

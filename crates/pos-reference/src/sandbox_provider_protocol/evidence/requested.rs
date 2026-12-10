@@ -661,7 +661,7 @@ fn readback_property_matches(
             ReadbackMatchMode::CodesOnly => actual.value.code() == 1,
             ReadbackMatchMode::VerifiedValues => {
                 actual.value.code() == 1
-                    && matches!(expected, Some(DbusValue::Descriptor))
+                    && expected.is_some_and(|value| *value == DbusValue::Descriptor)
                     && actual.value == DbusValue::String(String::new())
             }
         },

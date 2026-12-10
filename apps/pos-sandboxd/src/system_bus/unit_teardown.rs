@@ -134,9 +134,6 @@ impl SystemdTransientUnitTransport {
             match stopped {
                 Err(error) => Err(SystemdAttemptUnitTeardownError::Shutdown(error)),
                 Ok(stopped) => {
-                    if cancel.is_some_and(CancelSignal::is_requested) {
-                        return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
-                    }
                     let name = stopped.unit_name().clone();
                     remove_with_proxy(ManagerProxy::new(&self.connection).await, name, deadline)
                         .await
