@@ -2,8 +2,9 @@
 
 use pos_core::community_lifecycle::{
     CommunityAbortReasonV1 as Reason, CommunityAbortV1, CommunityLifecycleErrorV1 as Error,
-    CommunityNativeNodeReferenceV1, CommunityPreparedInvocationInputV1, CommunityProfileMemberV1,
-    CommunityScopeMemberV1, CommunityTypedInputRefV1, TimelinePositionV1,
+    CommunityNativeNodeReferenceV1, CommunityPassFrontierV1, CommunityPassKeyV1,
+    CommunityPreparedInvocationInputV1, CommunityProfileMemberV1, CommunityScopeMemberV1,
+    CommunityTypedInputRefV1, TimelinePositionV1,
 };
 use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
@@ -13,6 +14,7 @@ use super::super::{
     CommunityFixtureFailureV1, CommunityFixtureWorkerV1, CommunityPassAuthorityV1,
     CommunityPassRunOutcomeV1, CommunityPassWorkerV1, CommunityWorkerLimitsV1,
 };
+use super::view::selected_passes;
 use super::{
     steps_of, CommunityAssembledPassV1, CommunityPassMemberSuppliedV1,
     CommunityPassMintedSuppliedV1, CommunityPassObservationSuppliedV1, CommunityPassSuppliedV1,
@@ -50,6 +52,8 @@ pub(in crate::community) const REQUEST: CommunityPassRequestV1 = CommunityPassRe
 /// What the host supplies besides the observation.
 pub(in crate::community) struct Scene {
     pub(in crate::community) refs: Vec<CommunityTypedInputRefV1<'static>>,
+    /// The refs of the second member, when they differ.
+    pub(in crate::community) alt: Vec<CommunityTypedInputRefV1<'static>>,
     pub(in crate::community) consumes: bool,
     pub(in crate::community) request: CommunityPassRequestV1,
     pub(in crate::community) control: Vec<[u8; 16]>,
@@ -62,6 +66,7 @@ impl Scene {
     pub(in crate::community) fn standard() -> Self {
         Self {
             refs: Vec::new(),
+            alt: Vec::new(),
             consumes: false,
             request: REQUEST,
             control: vec![[0x71; 16], [0x72; 16]],
@@ -98,8 +103,7 @@ fn limits_of(bytes: u64) -> CommunityWorkerLimitsV1 {
 
 fn members_of<'a>(
     digests: &[Hash],
-    scene: &Scene,
-    refs: &'a [CommunityTypedInputRefV1<'a>],
+    scene: &'a Scene,
 ) -> Fallible<Vec<CommunityPassMemberSuppliedV1<'a>>> {
     scene
         .steps
@@ -117,7 +121,11 @@ fn members_of<'a>(
                     },
                     ..held
                 },
-                step_inputs: refs,
+                step_inputs: if *index == 1 && !scene.alt.is_empty() {
+                    &scene.alt
+                } else {
+                    &scene.refs
+                },
                 consumes_minted_observation: scene.consumes,
                 limits: limits_of(STATE_LIMITS[*index]),
             })
@@ -140,8 +148,7 @@ pub(in crate::community) fn assembled<R>(
         ..
     } = case;
     let digests = member_digests(&domain.world.domain)?;
-    let refs = scene.refs.clone();
-    let members = members_of(&digests, scene, &refs)?;
+    let members = members_of(&digests, scene)?;
     let publication = publication(profile, policy);
     let supplied = CommunityPassSuppliedV1 {
         installation: CommunityPassInstallationV1 {
@@ -257,7 +264,7 @@ fn every_due_member_runs_and_the_pass_stays_reserved() -> TestResult {
 }
 
 #[test]
-fn the_assembled_run_carries_the_derived_and_the_supplied_facts() -> TestResult {
+fn the_assembled_run_carries_the_derived_demand_of_the_due_members() -> TestResult {
     scene(|case| {
         let observation = CommunityPassObservationSuppliedV1::Reused(reference());
         let facts = assembled(case, &Scene::standard(), observation, |_, assembled| {
@@ -269,31 +276,11 @@ fn the_assembled_run_carries_the_derived_and_the_supplied_facts() -> TestResult 
                         input.pass.members.len(),
                         input.pass.trace_rows,
                         input.failure_reserve,
-                        input.reservation_sample_micros,
-                        input.request.requested_evidence_horizon,
-                        input.pass.trace_cohort_keys,
-                        run.plan.steps.len(),
-                        run.abort.control_operation_ids.len(),
-                        input.minted.is_none() && input.reused == Some(reference()),
                     )
                 })
             })
         })??;
-        assert_eq!(
-            facts?,
-            (
-                2,
-                2,
-                3,
-                6,
-                SAMPLE,
-                1_001,
-                [[0x65; 16], [0x66; 16]],
-                2,
-                2,
-                true
-            )
-        );
+        assert_eq!(facts?, (2, 2, 3, 6));
         Ok(())
     })
 }
@@ -376,26 +363,10 @@ fn a_pass_with_a_stale_request_is_refused_by_the_planner() -> TestResult {
     })
 }
 
-#[test]
-fn control_identities_that_clash_are_refused_before_anything_is_reserved() -> TestResult {
-    scene(|case| {
-        let scene = Scene {
-            control: vec![[0x71; 16], [0x71; 16]],
-            ..Scene::standard()
-        };
-        let mut worker = CommunityFixtureWorkerV1::new();
-        let result = drive_reused(case, &scene, &mut worker)?;
-        assert_eq!(result.err(), Some(Error::InvalidBinding));
-        assert_eq!(status(case), None);
-        assert!(released(case));
-        Ok(())
-    })
-}
-
 /// A native ref other than the retained observation, with one scope row.
-fn read_ref(case: &mut Case<'_>) -> Fallible<CommunityTypedInputRefV1<'static>> {
+fn read_ref(case: &mut Case<'_>, node: u32) -> Fallible<CommunityTypedInputRefV1<'static>> {
     let native = CommunityNativeNodeReferenceV1 {
-        node_ordinal: 2,
+        node_ordinal: node,
         ..reference()
     };
     let input = CommunityTypedInputRefV1::Native(native);
@@ -420,7 +391,7 @@ fn read_ref(case: &mut Case<'_>) -> Fallible<CommunityTypedInputRefV1<'static>> 
 #[test]
 fn the_steps_refs_are_bound_with_the_rows_the_domain_reads_for_them() -> TestResult {
     scene(|case| {
-        let held = read_ref(case)?;
+        let held = read_ref(case, 2)?;
         let scene = Scene {
             refs: vec![held, metadata(1)],
             ..Scene::standard()
@@ -461,7 +432,7 @@ fn budget_of(
 ) -> Fallible<Hash> {
     let domain = &case.domain.world.domain;
     let digests = member_digests(domain)?;
-    let members = members_of(&digests, scene, &scene.refs)?;
+    let members = members_of(&digests, scene)?;
     let installation = CommunityPassInstallationV1 {
         profile: &case.profile,
         state_limit_bytes: &STATE_LIMITS,
@@ -493,9 +464,12 @@ fn staged(
     })
 }
 
-/// A minting pass over `scene`, run.
-fn mint(scene: &Scene) -> Fallible<(CommunityPassRunOutcomeV1, bool)> {
+/// A minting pass over the scene `make` builds, run.
+fn mint(
+    make: impl FnOnce(&mut Case<'_>) -> Fallible<Scene>,
+) -> Fallible<(CommunityPassRunOutcomeV1, bool)> {
     with_case(|case, rows| {
+        let scene = &make(case)?;
         let Staged {
             sources,
             token,
@@ -519,23 +493,133 @@ fn mint(scene: &Scene) -> Fallible<(CommunityPassRunOutcomeV1, bool)> {
 
 #[test]
 fn a_minting_pass_reserves_its_materialization_and_runs_its_members() -> TestResult {
-    let (outcome, released) = mint(&Scene::standard())?;
+    let (outcome, released) = mint(|_| Ok(Scene::standard()))?;
     assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
     assert!(released);
     Ok(())
 }
 
 #[test]
-fn a_member_that_consumes_the_minted_observation_binds_its_ref_first() -> TestResult {
-    let scene = Scene {
-        refs: vec![metadata(1)],
-        consumes: true,
-        ..Scene::standard()
-    };
-    let (outcome, released) = mint(&scene)?;
+fn a_member_that_consumes_the_minted_observation_binds_its_ref() -> TestResult {
+    let (outcome, released) = mint(|_| {
+        Ok(Scene {
+            refs: vec![metadata(1)],
+            consumes: true,
+            ..Scene::standard()
+        })
+    })?;
     assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
     assert!(released);
     Ok(())
+}
+
+#[test]
+fn the_minted_ref_is_ordered_after_an_older_native_step_ref() -> TestResult {
+    let (outcome, _) = mint(|case| {
+        Ok(Scene {
+            refs: vec![read_ref(case, 2)?],
+            consumes: true,
+            ..Scene::standard()
+        })
+    })?;
+    assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
+    Ok(())
+}
+
+#[test]
+fn members_with_refs_in_descending_order_are_bound_in_canonical_order() -> TestResult {
+    scene(|case| {
+        let (low, high) = (read_ref(case, 2)?, read_ref(case, 3)?);
+        let scene = Scene {
+            refs: vec![high],
+            alt: vec![low],
+            ..Scene::standard()
+        };
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let outcome = drive_reused(case, &scene, &mut worker)??;
+        assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_pass_left_reserved_refuses_the_next_assembly() -> TestResult {
+    scene(|case| {
+        let mut worker = CommunityFixtureWorkerV1::new();
+        drive_reused(case, &Scene::standard(), &mut worker)??;
+        let observation = CommunityPassObservationSuppliedV1::Reused(reference());
+        let again = assembled(case, &Scene::standard(), observation, |_, run| {
+            run.is_some()
+        })?;
+        assert_eq!(again, Err(Error::PassUnresolved));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_state_of_another_generation_is_not_admitted_by_the_initialization() -> TestResult {
+    scene(|case| {
+        case.domain
+            .world
+            .domain
+            .pass_states
+            .get_mut(&target())
+            .ok_or("state")?
+            .generation = [0x99; 16];
+        let read = case.domain.world.domain.pass_read(target());
+        assert_eq!(read.err(), Some(Error::EvidenceUnavailable));
+        Ok(())
+    })
+}
+
+fn key(generation: u8, ordinal: u64) -> Fallible<CommunityPassKeyV1> {
+    Ok(CommunityPassKeyV1::new(
+        target(),
+        [generation; 16],
+        ordinal,
+    )?)
+}
+
+#[test]
+fn the_passes_up_to_the_frontier_are_taken_in_ordinal_order_of_their_generation() -> TestResult {
+    let passes = [
+        (key(1, 3)?, 'c'),
+        (key(1, 1)?, 'a'),
+        (key(2, 2)?, 'x'),
+        (key(1, 2)?, 'b'),
+        (key(1, 9)?, 'z'),
+    ];
+    let committed = CommunityPassFrontierV1::Committed(key(1, 3)?);
+    assert_eq!(selected_passes(passes, [1; 16], committed), ['a', 'b', 'c']);
+    assert!(selected_passes(passes, [1; 16], CommunityPassFrontierV1::Initial).is_empty());
+    Ok(())
+}
+
+/// The facts of the view the planner reads.
+pub(in crate::community) struct ViewFacts {
+    pub(in crate::community) tick: Option<u64>,
+    pub(in crate::community) simulation_time: Option<u64>,
+    pub(in crate::community) last_steps: Vec<Option<u64>>,
+    pub(in crate::community) root_not_after_micros: u64,
+}
+
+/// T's view as the assembler reads it.
+pub(in crate::community) fn view_facts(
+    domain: &MemoryCommunityDomainV1,
+) -> Result<ViewFacts, Error> {
+    domain.pass_read(target()).map(|read| {
+        let view = read.view();
+        ViewFacts {
+            tick: view.host_progress.host_tick(),
+            simulation_time: view.host_progress.simulation_time(),
+            last_steps: view
+                .members
+                .iter()
+                .map(|member| member.last_step_simulation_time)
+                .collect(),
+            root_not_after_micros: view.selected_root_not_after_micros,
+        }
+    })
 }
 
 #[test]

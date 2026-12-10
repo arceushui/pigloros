@@ -6,7 +6,7 @@ use pos_core::community_lifecycle::{
     CommunityGenerationAdmissionV1, CommunityGraphRootV1, CommunityHostProgressV1,
     CommunityInitializationRequestV1, CommunityLifecycleErrorV1 as Error,
     CommunityMemberProgressV1, CommunityMetadataEnvelopeV1, CommunityMetadataSchemaV1 as Schema,
-    CommunityPassFrontierV1, CommunitySharedCountsV1,
+    CommunityPassFrontierV1, CommunityPassKeyV1, CommunitySharedCountsV1,
 };
 use pos_core::{Hash, TimelineId};
 use zeroize::Zeroizing;
@@ -20,7 +20,7 @@ use super::super::super::sealer::SealedMetadataV1;
 type Opened = (Schema, Zeroizing<Vec<u8>>);
 
 /// T's selected state as the planner reads it.
-pub(in crate::community) struct PassReadV1 {
+pub(super) struct PassReadV1 {
     pub(super) generation: [u8; 16],
     pub(super) head: Hash,
     pub(super) counters: CommunitySharedCountsV1,
@@ -34,7 +34,7 @@ pub(in crate::community) struct PassReadV1 {
 impl PassReadV1 {
     /// The planner's view. No other operation is active under the guard the
     /// call takes.
-    pub(in crate::community) fn view(&self) -> CommunityPassViewV1<'_> {
+    pub(super) fn view(&self) -> CommunityPassViewV1<'_> {
         CommunityPassViewV1 {
             host_progress: &self.progress,
             members: &self.members,
@@ -51,10 +51,7 @@ impl MemoryCommunityDomainV1 {
     /// # Errors
     /// `EvidenceUnavailable` for a Timeline with no initialized, agreed
     /// selected head and for a record that cannot be opened or decoded.
-    pub(in crate::community) fn pass_read(
-        &self,
-        timeline: TimelineId,
-    ) -> Result<PassReadV1, Error> {
+    pub(super) fn pass_read(&self, timeline: TimelineId) -> Result<PassReadV1, Error> {
         let frontier = self.agreed_view(timeline).map(|selected| selected.frontier);
         let (state, frontier) = self
             .pass_states
@@ -65,34 +62,41 @@ impl MemoryCommunityDomainV1 {
             .highest_pass_ordinal
             .checked_add(1)
             .ok_or(Error::CapacityExhausted)?;
-        self.chain(timeline, state.generation).and_then(|chain| {
-            all3(
-                host_progress(&chain),
-                member_views(&chain),
-                root_horizon(&chain, frontier),
-            )
-            .map(|(progress, members, root_not_after_micros)| PassReadV1 {
-                generation: state.generation,
-                head: state.head,
-                counters: state.counters,
-                next_ordinal,
-                progress,
-                members,
-                unresolved_pass: self.unresolved_pass(timeline).is_some(),
-                root_not_after_micros,
+        self.chain(timeline, state.generation, frontier)
+            .and_then(|chain| {
+                all3(
+                    host_progress(&chain),
+                    member_views(&chain),
+                    root_horizon(&chain, frontier),
+                )
+                .map(|(progress, members, root_not_after_micros)| PassReadV1 {
+                    generation: state.generation,
+                    head: state.head,
+                    counters: state.counters,
+                    next_ordinal,
+                    progress,
+                    members,
+                    unresolved_pass: self.unresolved_pass(timeline).is_some(),
+                    root_not_after_micros,
+                })
             })
-        })
     }
 
     /// The initialization that admitted `generation`, then the Committed
-    /// passes of it in ordinal order, as the records the view reads.
-    fn chain(&self, timeline: TimelineId, generation: [u8; 16]) -> Result<Vec<Opened>, Error> {
+    /// passes of it up to the selected frontier in ordinal order, as the
+    /// records the view reads.
+    fn chain(
+        &self,
+        timeline: TimelineId,
+        generation: [u8; 16],
+        frontier: CommunityPassFrontierV1,
+    ) -> Result<Vec<Opened>, Error> {
         let initial = self
             .admitting_initialization(timeline, generation)
             .map(|(committed, key)| (key, committed.records.iter().collect::<Vec<_>>()));
         std::iter::once(initial)
             .chain(
-                self.committed_passes(timeline, generation)
+                self.committed_passes(timeline, generation, frontier)
                     .into_iter()
                     .map(Ok),
             )
@@ -124,35 +128,32 @@ impl MemoryCommunityDomainV1 {
             .is_some_and(|admission| admission.as_input().generation == generation)
     }
 
-    /// The sealed records of each Committed pass of `(T, G)`, in ordinal
-    /// order, with the key that sealed them.
+    /// The sealed records of each Committed pass of `(T, G)` up to the
+    /// frontier, in ordinal order, with the key that sealed them.
     fn committed_passes(
         &self,
         timeline: TimelineId,
         generation: [u8; 16],
+        frontier: CommunityPassFrontierV1,
     ) -> Vec<([u8; 16], Vec<&SealedMetadataV1>)> {
-        let mut passes: Vec<(u64, [u8; 16], Vec<&SealedMetadataV1>)> = self
+        let passes = self
             .pass_commits
             .range((timeline, [0; 16])..=(timeline, [0xff; 16]))
             .filter_map(|(key, commit)| {
                 self.pass_records
                     .get(key)
                     .map(|record| record.reserved.reservation.pass_key)
-                    .filter(|pass| pass.generation() == generation)
                     .map(|pass| {
                         (
-                            pass.ordinal(),
-                            commit.metadata_key,
-                            commit.records.iter().map(|(_, sealed)| sealed).collect(),
+                            pass,
+                            (
+                                commit.metadata_key,
+                                commit.records.iter().map(|(_, sealed)| sealed).collect(),
+                            ),
                         )
                     })
-            })
-            .collect();
-        passes.sort_by_key(|pass| pass.0);
-        passes
-            .into_iter()
-            .map(|(_, key, records)| (key, records))
-            .collect()
+            });
+        selected_passes(passes, generation, frontier)
     }
 
     fn open_sealed(&self, key: [u8; 16], sealed: &SealedMetadataV1) -> Result<Opened, Error> {
@@ -197,6 +198,24 @@ fn all3<A, B, C>(
     c: Result<C, Error>,
 ) -> Result<(A, B, C), Error> {
     a.and_then(|a| b.and_then(|b| c.map(|c| (a, b, c))))
+}
+
+/// The passes of `generation` up to the frontier's, in ordinal order. An
+/// Initial frontier has none.
+pub(super) fn selected_passes<T>(
+    passes: impl IntoIterator<Item = (CommunityPassKeyV1, T)>,
+    generation: [u8; 16],
+    frontier: CommunityPassFrontierV1,
+) -> Vec<T> {
+    let CommunityPassFrontierV1::Committed(last) = frontier else {
+        return Vec::new();
+    };
+    let mut kept: Vec<_> = passes
+        .into_iter()
+        .filter(|(pass, _)| pass.generation() == generation && pass.ordinal() <= last.ordinal())
+        .collect();
+    kept.sort_by_key(|(pass, _)| pass.ordinal());
+    kept.into_iter().map(|(_, value)| value).collect()
 }
 
 /// The schemas the view reads.

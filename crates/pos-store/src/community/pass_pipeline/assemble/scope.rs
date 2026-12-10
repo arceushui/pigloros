@@ -15,9 +15,9 @@ use pos_core::{Hash, TimelineId};
 
 use super::super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::super::pass_planner::{
-    CommunityPassMintedQuoteV1, CommunityPassReadPortV1, CommunityPassStepInputsV1,
+    input_rows, pass_scope_digest, row_key, CommunityPassMintedQuoteV1, CommunityPassStepInputsV1,
+    RowKey,
 };
-use super::super::super::private_hash::scope_set_digest;
 
 /// What the CSB1 and the CPV1 carry besides the quote and the refs.
 pub(super) struct ScopeFrameV1 {
@@ -30,8 +30,8 @@ pub(super) struct ScopeFrameV1 {
 }
 
 /// The pass's distinct refs, each with the scope rows it reads: the minted
-/// observation's ref first, which sorts before every other ref, then the
-/// steps' in first-appearance order.
+/// observation's ref first, then the steps' in first-appearance order. The
+/// CPV1 lists them in canonical order.
 pub(super) struct ScopedRefsV1<'a> {
     pub(super) refs: Vec<CommunityTypedInputRefV1<'a>>,
     rows: Vec<Vec<CommunityScopeMemberV1>>,
@@ -45,18 +45,6 @@ pub(super) struct ScopeBytesV1 {
     pub(super) digests: [Hash; 3],
 }
 
-type RowKey = ([u8; 32], [u8; 16], [u8; 32], [u8; 32], u64);
-
-const fn row_key(row: &CommunityScopeMemberV1) -> RowKey {
-    (
-        *row.scope_reference.as_bytes(),
-        row.source_timeline.inner().to_bytes(),
-        *row.owner_reference.as_bytes(),
-        *row.retention_lease_reference.as_bytes(),
-        row.not_after_micros,
-    )
-}
-
 /// The rows once each, in the row order the records require.
 fn ordered(rows: impl IntoIterator<Item = CommunityScopeMemberV1>) -> Vec<CommunityScopeMemberV1> {
     let keyed: BTreeMap<RowKey, CommunityScopeMemberV1> =
@@ -64,24 +52,35 @@ fn ordered(rows: impl IntoIterator<Item = CommunityScopeMemberV1>) -> Vec<Commun
     keyed.into_values().collect()
 }
 
-fn rows_digest(rows: &[CommunityScopeMemberV1]) -> Result<Hash, Error> {
-    CommunityScopeMembersV1::from_members(rows)
-        .to_canonical_cbor()
-        .map(|bytes| scope_set_digest(&bytes))
+const fn provenance_input<'r>(
+    frame: &ScopeFrameV1,
+    (scope_binding_digest, budget_identity): (Hash, Hash),
+    refs: &'r [CommunityTypedInputRefV1<'r>],
+) -> CommunityOriginalProvenanceInputV1<'r> {
+    CommunityOriginalProvenanceInputV1 {
+        store_incarnation: frame.store_incarnation,
+        timeline: frame.pass.timeline(),
+        generation: frame.pass.generation(),
+        operation: CommunityArtifactOperationV1::Pass(frame.pass),
+        input_identity: frame.identity,
+        scope_binding_digest,
+        source_root_refs: CommunityTypedInputRefsV1::from_references(refs),
+        rule_bundle_digest: frame.rule_bundle,
+        budget_identity,
+        evidence_not_after_micros: frame.horizon,
+    }
 }
 
-/// A ref's scope rows: a Metadata or `SourceGenesis` ref has none, the others
-/// are read from the domain.
-fn input_rows(
-    domain: &MemoryCommunityDomainV1,
-    timeline: TimelineId,
-    input: CommunityTypedInputRefV1<'_>,
-) -> Result<Vec<CommunityScopeMemberV1>, Error> {
-    match input {
-        CommunityTypedInputRefV1::Metadata { .. }
-        | CommunityTypedInputRefV1::SourceGenesis { .. } => Ok(Vec::new()),
-        _ => domain.scope_rows(timeline, input),
-    }
+/// The canonical encoding of a CPV1 over `input` alone, which orders refs as
+/// the CPV1 does.
+fn sort_key(frame: &ScopeFrameV1, input: CommunityTypedInputRefV1<'_>) -> Result<Vec<u8>, Error> {
+    let single = [input];
+    CommunityOriginalProvenanceV1::new(provenance_input(
+        frame,
+        (frame.identity, frame.identity),
+        &single,
+    ))
+    .map(|provenance| provenance.to_canonical_cbor().to_vec())
 }
 
 impl<'a> ScopedRefsV1<'a> {
@@ -124,7 +123,7 @@ impl<'a> ScopedRefsV1<'a> {
             .iter()
             .zip(&self.rows)
             .map(|(input, rows)| {
-                rows_digest(&ordered(rows.iter().copied())).map(|scope| {
+                pass_scope_digest(&rows.iter().map(row_key).collect()).map(|scope| {
                     CommunityScopeCoverageRowV1 {
                         typed_input_ref_digest: input.digest(),
                         scope_set_digest: scope,
@@ -138,10 +137,25 @@ impl<'a> ScopedRefsV1<'a> {
             })
     }
 
+    /// The refs in the canonical order the CPV1 requires.
+    fn canonical_refs(
+        &self,
+        frame: &ScopeFrameV1,
+    ) -> Result<Vec<CommunityTypedInputRefV1<'a>>, Error> {
+        self.refs
+            .iter()
+            .map(|input| sort_key(frame, *input).map(|key| (key, *input)))
+            .collect::<Result<Vec<_>, Error>>()
+            .map(|mut keyed| {
+                keyed.sort_by(|left, right| left.0.cmp(&right.0));
+                keyed.into_iter().map(|(_, input)| input).collect()
+            })
+    }
+
     /// The canonical CBQ1, CSB1 and CPV1 of the pass.
     ///
     /// # Errors
-    /// The record refusals, which include a ref order the CPV1 cannot hold.
+    /// The record refusals, which include two refs to one native coordinate.
     pub(super) fn bytes(
         &self,
         frame: &ScopeFrameV1,
@@ -162,23 +176,18 @@ impl<'a> ScopedRefsV1<'a> {
                 evidence_not_after_micros: frame.horizon,
             })
             .and_then(|scope| {
-                CommunityOriginalProvenanceV1::new(CommunityOriginalProvenanceInputV1 {
-                    store_incarnation: frame.store_incarnation,
-                    timeline: frame.pass.timeline(),
-                    generation: frame.pass.generation(),
-                    operation,
-                    input_identity: frame.identity,
-                    scope_binding_digest: scope.digest(),
-                    source_root_refs: CommunityTypedInputRefsV1::from_references(&self.refs),
-                    rule_bundle_digest: frame.rule_bundle,
-                    budget_identity: quote.digest(),
-                    evidence_not_after_micros: frame.horizon,
-                })
-                .map(|provenance| ScopeBytesV1 {
-                    csb1: scope.to_canonical_cbor().to_vec(),
-                    cpv1: provenance.to_canonical_cbor().to_vec(),
-                    cbq1: quote.to_canonical_cbor().to_vec(),
-                    digests: [quote.digest(), scope.digest(), provenance.digest()],
+                self.canonical_refs(frame).and_then(|refs| {
+                    CommunityOriginalProvenanceV1::new(provenance_input(
+                        frame,
+                        (scope.digest(), quote.digest()),
+                        &refs,
+                    ))
+                    .map(|provenance| ScopeBytesV1 {
+                        csb1: scope.to_canonical_cbor().to_vec(),
+                        cpv1: provenance.to_canonical_cbor().to_vec(),
+                        cbq1: quote.to_canonical_cbor().to_vec(),
+                        digests: [quote.digest(), scope.digest(), provenance.digest()],
+                    })
                 })
             })
         })
