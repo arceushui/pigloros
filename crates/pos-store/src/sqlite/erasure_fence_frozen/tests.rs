@@ -73,11 +73,14 @@ fn a_planted_row_freezes_and_a_planted_malformed_row_fails_closed() -> TestResul
 }
 
 #[test]
-fn a_valid_plant_keeps_the_check_constraints() {
-    let store = SqliteStore::open_in_memory();
-    assert!(store.is_ok_and(|store| store
-        .plant_erasure_fence_row_for_test(TimelineId::new(), 9)
-        .is_err()));
+fn a_valid_plant_keeps_the_check_constraints() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    let refused = store.plant_erasure_fence_row_for_test(TimelineId::new(), 9);
+    assert!(matches!(
+        refused,
+        Err(CoreError::Storage(message)) if message.contains("CHECK")
+    ));
+    Ok(())
 }
 
 #[test]
