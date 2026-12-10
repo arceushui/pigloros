@@ -484,3 +484,29 @@ fn a_member_that_consumes_the_minted_observation_binds_its_ref_first() -> TestRe
     assert!(released);
     Ok(())
 }
+
+#[test]
+fn a_timeline_that_exhausted_its_pass_ordinals_cannot_be_read() -> TestResult {
+    scene(|case| {
+        case.domain
+            .world
+            .domain
+            .pass_states
+            .get_mut(&target())
+            .ok_or("state")?
+            .highest_pass_ordinal = u64::MAX;
+        let read = case.domain.world.domain.pass_read(target());
+        assert_eq!(read.err(), Some(Error::CapacityExhausted));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_timeline_whose_metadata_key_is_gone_cannot_be_read() -> TestResult {
+    scene(|case| {
+        case.domain.world.domain.keys.remove(&[0x61; 16]);
+        let read = case.domain.world.domain.pass_read(target());
+        assert_eq!(read.err(), Some(Error::EvidenceUnavailable));
+        Ok(())
+    })
+}

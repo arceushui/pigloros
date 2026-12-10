@@ -328,43 +328,40 @@ impl MemoryCommunityDomainV1 {
         ),
     ) -> Result<CommunityAssembledPassV1<'a>, Error> {
         let steps = steps_of(&members);
-        let prepared = prepared_of(&members)?;
-        let digests = member_digests(&members, &prepared);
-        let identity = input_set_digest(&digests)?;
-        let observation = chosen.usage();
-        let (minted, reused, published) = chosen.split();
-        let bytes = self.scope_bytes(
-            &read,
-            (
-                &steps,
-                &quoted,
-                minted.as_ref().map(|token| token.reference),
-            ),
-            (&supplied, identity),
-        )?;
-        let input = reserve_input(
-            &read,
-            &supplied,
-            (&quoted, &bytes),
-            (digests, identity, (minted, reused)),
-        )?;
-        Ok(CommunityAssembledPassV1 {
-            installation: supplied.installation,
-            read,
-            request: supplied.request,
-            steps,
-            observation,
-            input,
-            publication: CommunityReservePublicationV1 {
-                context: supplied.context,
-                metadata_request_digest: supplied.metadata_request_digest,
-            },
-            published,
-            prepared,
-            indices: members.iter().map(|member| member.roster_index).collect(),
-            limits: members.iter().map(|member| member.limits).collect(),
-            bytes,
-            control_operation_ids: supplied.control_operation_ids,
+        prepared_of(&members).and_then(|prepared| {
+            let digests = member_digests(&members, &prepared);
+            input_set_digest(&digests).and_then(|identity| {
+                let observation = chosen.usage();
+                let (minted, reused, published) = chosen.split();
+                let reference = minted.as_ref().map(|token| token.reference);
+                self.scope_bytes(&read, (&steps, &quoted, reference), (&supplied, identity))
+                    .and_then(|bytes| {
+                        reserve_input(
+                            &read,
+                            &supplied,
+                            (&quoted, &bytes),
+                            (digests, identity, (minted, reused)),
+                        )
+                        .map(|input| CommunityAssembledPassV1 {
+                            installation: supplied.installation,
+                            request: supplied.request,
+                            observation,
+                            input,
+                            publication: CommunityReservePublicationV1 {
+                                context: supplied.context,
+                                metadata_request_digest: supplied.metadata_request_digest,
+                            },
+                            published,
+                            indices: members.iter().map(|member| member.roster_index).collect(),
+                            limits: members.iter().map(|member| member.limits).collect(),
+                            control_operation_ids: supplied.control_operation_ids,
+                            read,
+                            steps,
+                            prepared,
+                            bytes,
+                        })
+                    })
+            })
         })
     }
 
@@ -380,23 +377,28 @@ impl MemoryCommunityDomainV1 {
         (supplied, identity): (&CommunityPassSuppliedV1<'_>, Hash),
     ) -> Result<ScopeBytesV1, Error> {
         let profile = supplied.installation.profile.as_input();
-        let horizon = self
-            .pass_horizons
+        let minted = minted.zip(quoted.minted());
+        self.pass_horizons
             .map(|policy| {
                 reservation_horizons(policy.retention, policy.owners, 0).generation_micros
             })
-            .ok_or(Error::EvidenceUnavailable)?;
-        let frame = ScopeFrameV1 {
-            store_incarnation: self.store_incarnation(),
-            pass: CommunityPassKeyV1::new(supplied.timeline, read.generation, read.next_ordinal)?,
-            identity,
-            policy: profile.source_catalogue_digest,
-            rule_bundle: profile.execution_profile_digest,
-            horizon,
-        };
-        let minted = minted.zip(quoted.minted());
-        ScopedRefsV1::read(self, supplied.timeline, steps, minted)
-            .and_then(|scoped| scoped.bytes(&frame, quoted.quote().quote()))
+            .ok_or(Error::EvidenceUnavailable)
+            .and_then(|horizon| {
+                CommunityPassKeyV1::new(supplied.timeline, read.generation, read.next_ordinal).map(
+                    |pass| ScopeFrameV1 {
+                        store_incarnation: self.store_incarnation(),
+                        pass,
+                        identity,
+                        policy: profile.source_catalogue_digest,
+                        rule_bundle: profile.execution_profile_digest,
+                        horizon,
+                    },
+                )
+            })
+            .and_then(|frame| {
+                ScopedRefsV1::read(self, supplied.timeline, steps, minted)
+                    .and_then(|scoped| scoped.bytes(&frame, quoted.quote().quote()))
+            })
     }
 }
 
@@ -416,51 +418,50 @@ fn reserve_input(
 ) -> Result<CommunityReserveInputV1, Error> {
     let quote = quoted.quote().quote().as_input();
     let trace_rows = members.len() as u64 + 1;
-    Ok(CommunityReserveInputV1 {
-        timeline: supplied.timeline,
-        generation: read.generation,
-        reservation_operation_id: supplied.reservation_operation_id,
-        selected_head: read.head,
-        prior_shared_counts: read.counters,
-        roster_quarantine_keys: community_roster_quarantine_keys_v1(
-            supplied.installation.profile,
-            supplied.timeline,
-        )?,
-        reservation_sample_micros: supplied.request.reservation_sample_micros,
-        pass_rows: quoted.demand().erasure_rows()[1],
-        failure_reserve: 2 * trace_rows,
-        minted,
-        reused,
-        request: CommunityReservationRequestInputV1 {
+    community_roster_quarantine_keys_v1(supplied.installation.profile, supplied.timeline).map(
+        |roster_quarantine_keys| CommunityReserveInputV1 {
             timeline: supplied.timeline,
             generation: read.generation,
             reservation_operation_id: supplied.reservation_operation_id,
-            expected_head_digest: read.head,
-            prepared_input_set_digest: identity,
-            roster_digest: supplied.roster_digest,
-            profile_digest: supplied.installation.profile.digest(),
-            authority_request_digest: supplied.authority_request_digest,
-            source_closure_digest: supplied.source_closure_digest,
-            requested_evidence_horizon: supplied.requested_evidence_horizon,
+            selected_head: read.head,
+            prior_shared_counts: read.counters,
+            roster_quarantine_keys,
+            reservation_sample_micros: supplied.request.reservation_sample_micros,
+            pass_rows: quoted.demand().erasure_rows()[1],
+            failure_reserve: 2 * trace_rows,
+            minted,
+            reused,
+            request: CommunityReservationRequestInputV1 {
+                timeline: supplied.timeline,
+                generation: read.generation,
+                reservation_operation_id: supplied.reservation_operation_id,
+                expected_head_digest: read.head,
+                prepared_input_set_digest: identity,
+                roster_digest: supplied.roster_digest,
+                profile_digest: supplied.installation.profile.digest(),
+                authority_request_digest: supplied.authority_request_digest,
+                source_closure_digest: supplied.source_closure_digest,
+                requested_evidence_horizon: supplied.requested_evidence_horizon,
+            },
+            pass: CommunityReservePassFactsV1 {
+                cbq1_digest: bytes.digests[0],
+                csb1_digest: bytes.digests[1],
+                cpv1_digest: bytes.digests[2],
+                quote_maxima: [
+                    quote.maximum_required_nodes,
+                    quote.maximum_required_edges,
+                    quote.maximum_required_bytes,
+                ],
+                trace_rows,
+                members,
+                metadata_key: supplied.metadata_key,
+                failure_cohort_key: supplied.failure_cohort_key,
+                trace_cohort_keys: supplied.trace_cohort_keys,
+                own_keys: quoted.demand().own_keys(),
+                scope_set_digest: quoted.scope_set_digest(),
+            },
         },
-        pass: CommunityReservePassFactsV1 {
-            cbq1_digest: bytes.digests[0],
-            csb1_digest: bytes.digests[1],
-            cpv1_digest: bytes.digests[2],
-            quote_maxima: [
-                quote.maximum_required_nodes,
-                quote.maximum_required_edges,
-                quote.maximum_required_bytes,
-            ],
-            trace_rows,
-            members,
-            metadata_key: supplied.metadata_key,
-            failure_cohort_key: supplied.failure_cohort_key,
-            trace_cohort_keys: supplied.trace_cohort_keys,
-            own_keys: quoted.demand().own_keys(),
-            scope_set_digest: quoted.scope_set_digest(),
-        },
-    })
+    )
 }
 
 #[cfg(test)]

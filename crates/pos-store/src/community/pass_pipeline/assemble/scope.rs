@@ -93,24 +93,26 @@ impl<'a> ScopedRefsV1<'a> {
         steps: &[CommunityPassStepInputsV1<'a>],
         minted: Option<(CommunityNativeNodeReferenceV1, &CommunityPassMintedQuoteV1)>,
     ) -> Result<Self, Error> {
+        let minted = minted.filter(|_| consumes(steps));
         let mut seen = BTreeSet::new();
-        let mut scoped = Self {
-            refs: Vec::new(),
-            rows: Vec::new(),
-        };
-        if let Some((reference, quote)) = minted.filter(|_| consumes(steps)) {
-            let input = CommunityTypedInputRefV1::Native(reference);
-            seen.insert(*input.digest().as_bytes());
-            scoped.refs.push(input);
-            scoped.rows.push(quote.scope.clone());
-        }
-        for input in steps.iter().flat_map(|step| step.step_inputs.iter()) {
-            if seen.insert(*input.digest().as_bytes()) {
-                scoped.refs.push(*input);
-                scoped.rows.push(input_rows(domain, timeline, *input)?);
-            }
-        }
-        Ok(scoped)
+        let refs: Vec<CommunityTypedInputRefV1<'a>> = minted
+            .map(|(reference, _)| CommunityTypedInputRefV1::Native(reference))
+            .into_iter()
+            .chain(
+                steps
+                    .iter()
+                    .flat_map(|step| step.step_inputs.iter().copied()),
+            )
+            .filter(|input| seen.insert(*input.digest().as_bytes()))
+            .collect();
+        refs.iter()
+            .enumerate()
+            .map(|(index, input)| match minted {
+                Some((_, quote)) if index == 0 => Ok(quote.scope.clone()),
+                _ => input_rows(domain, timeline, *input),
+            })
+            .collect::<Result<Vec<_>, Error>>()
+            .map(|rows| Self { refs, rows })
     }
 
     fn members(&self) -> Vec<CommunityScopeMemberV1> {
@@ -118,8 +120,7 @@ impl<'a> ScopedRefsV1<'a> {
     }
 
     fn coverage(&self) -> Result<Vec<CommunityScopeCoverageRowV1>, Error> {
-        let mut rows = self
-            .refs
+        self.refs
             .iter()
             .zip(&self.rows)
             .map(|(input, rows)| {
@@ -130,9 +131,11 @@ impl<'a> ScopedRefsV1<'a> {
                     }
                 })
             })
-            .collect::<Result<Vec<_>, Error>>()?;
-        rows.sort_by_key(|row| row.typed_input_ref_digest);
-        Ok(rows)
+            .collect::<Result<Vec<_>, Error>>()
+            .map(|mut rows| {
+                rows.sort_by_key(|row| row.typed_input_ref_digest);
+                rows
+            })
     }
 
     /// The canonical CBQ1, CSB1 and CPV1 of the pass.
@@ -144,37 +147,40 @@ impl<'a> ScopedRefsV1<'a> {
         frame: &ScopeFrameV1,
         quote: &CommunityBudgetQuoteV1,
     ) -> Result<ScopeBytesV1, Error> {
-        let coverage = self.coverage()?;
         let members = self.members();
         let operation = CommunityArtifactOperationV1::Pass(frame.pass);
-        let scope = CommunityScopeBindingV1::new(CommunityScopeBindingInputV1 {
-            store_incarnation: frame.store_incarnation,
-            timeline: frame.pass.timeline(),
-            generation: frame.pass.generation(),
-            operation,
-            input_identity: frame.identity,
-            coverage_rows: CommunityScopeCoverageRowsV1::from_rows(&coverage),
-            scope_members: CommunityScopeMembersV1::from_members(&members),
-            policy_revision: frame.policy,
-            evidence_not_after_micros: frame.horizon,
-        })?;
-        let provenance = CommunityOriginalProvenanceV1::new(CommunityOriginalProvenanceInputV1 {
-            store_incarnation: frame.store_incarnation,
-            timeline: frame.pass.timeline(),
-            generation: frame.pass.generation(),
-            operation,
-            input_identity: frame.identity,
-            scope_binding_digest: scope.digest(),
-            source_root_refs: CommunityTypedInputRefsV1::from_references(&self.refs),
-            rule_bundle_digest: frame.rule_bundle,
-            budget_identity: quote.digest(),
-            evidence_not_after_micros: frame.horizon,
-        })?;
-        Ok(ScopeBytesV1 {
-            csb1: scope.to_canonical_cbor().to_vec(),
-            cpv1: provenance.to_canonical_cbor().to_vec(),
-            cbq1: quote.to_canonical_cbor().to_vec(),
-            digests: [quote.digest(), scope.digest(), provenance.digest()],
+        self.coverage().and_then(|coverage| {
+            CommunityScopeBindingV1::new(CommunityScopeBindingInputV1 {
+                store_incarnation: frame.store_incarnation,
+                timeline: frame.pass.timeline(),
+                generation: frame.pass.generation(),
+                operation,
+                input_identity: frame.identity,
+                coverage_rows: CommunityScopeCoverageRowsV1::from_rows(&coverage),
+                scope_members: CommunityScopeMembersV1::from_members(&members),
+                policy_revision: frame.policy,
+                evidence_not_after_micros: frame.horizon,
+            })
+            .and_then(|scope| {
+                CommunityOriginalProvenanceV1::new(CommunityOriginalProvenanceInputV1 {
+                    store_incarnation: frame.store_incarnation,
+                    timeline: frame.pass.timeline(),
+                    generation: frame.pass.generation(),
+                    operation,
+                    input_identity: frame.identity,
+                    scope_binding_digest: scope.digest(),
+                    source_root_refs: CommunityTypedInputRefsV1::from_references(&self.refs),
+                    rule_bundle_digest: frame.rule_bundle,
+                    budget_identity: quote.digest(),
+                    evidence_not_after_micros: frame.horizon,
+                })
+                .map(|provenance| ScopeBytesV1 {
+                    csb1: scope.to_canonical_cbor().to_vec(),
+                    cpv1: provenance.to_canonical_cbor().to_vec(),
+                    cbq1: quote.to_canonical_cbor().to_vec(),
+                    digests: [quote.digest(), scope.digest(), provenance.digest()],
+                })
+            })
         })
     }
 }

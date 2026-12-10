@@ -55,27 +55,31 @@ impl MemoryCommunityDomainV1 {
         &self,
         timeline: TimelineId,
     ) -> Result<PassReadV1, Error> {
-        let state = self
+        let frontier = self.agreed_view(timeline).map(|selected| selected.frontier);
+        let (state, frontier) = self
             .pass_states
             .get(&timeline)
+            .zip(frontier)
             .ok_or(Error::EvidenceUnavailable)?;
-        let frontier = self
-            .agreed_view(timeline)
-            .map(|selected| selected.frontier)
-            .ok_or(Error::EvidenceUnavailable)?;
+        let next_ordinal = state
+            .highest_pass_ordinal
+            .checked_add(1)
+            .ok_or(Error::CapacityExhausted)?;
         self.chain(timeline, state.generation).and_then(|chain| {
-            Ok(PassReadV1 {
+            all3(
+                host_progress(&chain),
+                member_views(&chain),
+                root_horizon(&chain, frontier),
+            )
+            .map(|(progress, members, root_not_after_micros)| PassReadV1 {
                 generation: state.generation,
                 head: state.head,
                 counters: state.counters,
-                next_ordinal: state
-                    .highest_pass_ordinal
-                    .checked_add(1)
-                    .ok_or(Error::CapacityExhausted)?,
-                progress: host_progress(&chain)?,
-                members: member_views(&chain)?,
+                next_ordinal,
+                progress,
+                members,
                 unresolved_pass: self.unresolved_pass(timeline).is_some(),
-                root_not_after_micros: root_horizon(&chain, frontier)?,
+                root_not_after_micros,
             })
         })
     }
@@ -83,12 +87,18 @@ impl MemoryCommunityDomainV1 {
     /// The initialization that admitted `generation`, then the Committed
     /// passes of it in ordinal order, as the records the view reads.
     fn chain(&self, timeline: TimelineId, generation: [u8; 16]) -> Result<Vec<Opened>, Error> {
-        let (committed, key) = self.admitting_initialization(timeline, generation)?;
-        let mut chain = self.open_wanted(key, committed.records.iter())?;
-        for commit in self.committed_passes(timeline, generation) {
-            chain.extend(self.open_wanted(commit.0, commit.1.iter().copied())?);
-        }
-        Ok(chain)
+        let initial = self
+            .admitting_initialization(timeline, generation)
+            .map(|(committed, key)| (key, committed.records.iter().collect::<Vec<_>>()));
+        std::iter::once(initial)
+            .chain(
+                self.committed_passes(timeline, generation)
+                    .into_iter()
+                    .map(Ok),
+            )
+            .map(|group| group.and_then(|(key, records)| self.open_wanted(key, &records)))
+            .collect::<Result<Vec<_>, Error>>()
+            .map(|groups| groups.into_iter().flatten().collect())
     }
 
     fn admitting_initialization(
@@ -125,14 +135,17 @@ impl MemoryCommunityDomainV1 {
             .pass_commits
             .range((timeline, [0; 16])..=(timeline, [0xff; 16]))
             .filter_map(|(key, commit)| {
-                let pass = self.pass_records.get(key)?.reserved.reservation.pass_key;
-                (pass.generation() == generation).then(|| {
-                    (
-                        pass.ordinal(),
-                        commit.metadata_key,
-                        commit.records.iter().map(|(_, sealed)| sealed).collect(),
-                    )
-                })
+                self.pass_records
+                    .get(key)
+                    .map(|record| record.reserved.reservation.pass_key)
+                    .filter(|pass| pass.generation() == generation)
+                    .map(|pass| {
+                        (
+                            pass.ordinal(),
+                            commit.metadata_key,
+                            commit.records.iter().map(|(_, sealed)| sealed).collect(),
+                        )
+                    })
             })
             .collect();
         passes.sort_by_key(|pass| pass.0);
@@ -143,31 +156,47 @@ impl MemoryCommunityDomainV1 {
     }
 
     fn open_sealed(&self, key: [u8; 16], sealed: &SealedMetadataV1) -> Result<Opened, Error> {
-        let schema = CommunityMetadataEnvelopeV1::from_canonical_cbor(&sealed.envelope)
-            .map(|framed| framed.schema())?;
-        self.keys
-            .get(&key)
-            .ok_or(Error::EvidenceUnavailable)
-            .and_then(|vault| vault.open(sealed))
-            .map(|plaintext| (schema, plaintext))
+        schema_of(sealed).and_then(|schema| {
+            self.keys
+                .get(&key)
+                .ok_or(Error::EvidenceUnavailable)
+                .and_then(|vault| vault.open(sealed))
+                .map(|plaintext| (schema, plaintext))
+        })
     }
 
     /// The records of `sealed` whose schemas the view reads, opened.
-    fn open_wanted<'s>(
+    fn open_wanted(
         &self,
         key: [u8; 16],
-        sealed: impl Iterator<Item = &'s SealedMetadataV1>,
+        sealed: &[&SealedMetadataV1],
     ) -> Result<Vec<Opened>, Error> {
-        let mut opened = Vec::new();
-        for record in sealed {
-            let schema = CommunityMetadataEnvelopeV1::from_canonical_cbor(&record.envelope)
-                .map(|framed| framed.schema())?;
-            if WANTED.contains(&schema) {
-                opened.push(self.open_sealed(key, record)?);
-            }
-        }
-        Ok(opened)
+        sealed
+            .iter()
+            .map(|record| {
+                schema_of(record).and_then(|schema| {
+                    if WANTED.contains(&schema) {
+                        self.open_sealed(key, record).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()
+            .map(|opened| opened.into_iter().flatten().collect())
     }
+}
+
+fn schema_of(sealed: &SealedMetadataV1) -> Result<Schema, Error> {
+    CommunityMetadataEnvelopeV1::from_canonical_cbor(&sealed.envelope).map(|framed| framed.schema())
+}
+
+fn all3<A, B, C>(
+    a: Result<A, Error>,
+    b: Result<B, Error>,
+    c: Result<C, Error>,
+) -> Result<(A, B, C), Error> {
+    a.and_then(|a| b.and_then(|b| c.map(|c| (a, b, c))))
 }
 
 /// The schemas the view reads.
@@ -207,22 +236,26 @@ fn member_views(chain: &[Opened]) -> Result<Vec<CommunityPassMemberViewV1>, Erro
                 )
             })
         })
-        .collect::<Result<Vec<_>, Error>>()?;
-    let request = last_of(chain, Schema::Cgi1)
-        .and_then(CommunityInitializationRequestV1::from_canonical_cbor)?;
-    Ok(request
-        .as_input()
-        .member_binding_digests
-        .iter()
-        .map(|digest| CommunityPassMemberViewV1 {
-            member_binding_digest: digest,
-            last_step_simulation_time: progress
-                .iter()
-                .rev()
-                .find(|(member, _)| *member == digest)
-                .and_then(|(_, time)| *time),
-        })
-        .collect())
+        .collect::<Result<Vec<_>, Error>>();
+    progress.and_then(|progress| {
+        last_of(chain, Schema::Cgi1)
+            .and_then(CommunityInitializationRequestV1::from_canonical_cbor)
+            .map(|request| {
+                request
+                    .as_input()
+                    .member_binding_digests
+                    .iter()
+                    .map(|digest| CommunityPassMemberViewV1 {
+                        member_binding_digest: digest,
+                        last_step_simulation_time: progress
+                            .iter()
+                            .rev()
+                            .find(|(member, _)| *member == digest)
+                            .and_then(|(_, time)| *time),
+                    })
+                    .collect()
+            })
+    })
 }
 
 /// The selected root's `evidence_not_after`: the CGA1's for the Initial

@@ -1,11 +1,13 @@
 //! The assembler's reads of a Committed frontier.
 
 use pos_core::community_lifecycle::{
-    community_prepared_input_set_digest_v1, CommunityLifecycleErrorV1 as Error,
+    community_prepared_input_set_digest_v1, CommunityProfileMemberV1,
 };
 use pos_core::Hash;
 
-use super::{build, commit_at, publication, Case, Roster, Spec, TestResult, NOW, OPERATION, SEAL};
+use super::{
+    build, commit_at, publication, Case, Roster, Spec, TestResult, HORIZON, NOW, OPERATION, SEAL,
+};
 use crate::community::pass_pipeline::assemble::tests::{assembled, member_digests, Scene, REQUEST};
 use crate::community::pass_planner::CommunityPassRequestV1;
 use crate::community::pass_publish::tests::{reference, target};
@@ -15,6 +17,7 @@ use crate::community::CommunityPassObservationSuppliedV1;
 fn committed(case: &mut Case<'_>) -> TestResult {
     let digests = member_digests(&case.domain.world.domain)?;
     let mut input = case.input(OPERATION)?;
+    input.request.requested_evidence_horizon = HORIZON;
     for (member, digest) in input.pass.members.iter_mut().zip(&digests) {
         member.cmb1_digest = *digest;
     }
@@ -70,15 +73,39 @@ fn a_committed_frontier_gives_the_progress_its_pass_committed() -> TestResult {
 }
 
 #[test]
-fn a_committed_root_that_cannot_outlast_the_decision_bound_is_expired() -> TestResult {
+fn members_that_stepped_at_the_request_time_leave_nothing_due() -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
     committed(&mut case)?;
     let observation = CommunityPassObservationSuppliedV1::Reused(reference());
-    let result = assembled(&mut case, &scene_at(1_000_000), observation, |_, run| {
+    let due = assembled(&mut case, &scene_at(40), observation, |_, run| {
         run.is_some()
     })?;
-    assert_eq!(result, Err(Error::EvidenceExpired));
+    assert_eq!(due, Ok(false));
+    Ok(())
+}
+
+#[test]
+fn members_are_due_again_once_their_cadence_has_passed() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    committed(&mut case)?;
+    let cadence = rows
+        .iter()
+        .map(CommunityProfileMemberV1::cadence_interval_ns)
+        .max()
+        .ok_or("a roster")?;
+    let observation = CommunityPassObservationSuppliedV1::Reused(reference());
+    let seen = assembled(&mut case, &scene_at(40 + cadence), observation, |_, run| {
+        run.map(|run| {
+            run.with_run(|run| {
+                let progress = run.plan.view.host_progress;
+                (progress.host_tick(), progress.simulation_time())
+            })
+        })
+    })?;
+    assert_eq!(seen, Ok(Some((Some(4), Some(40)))));
     Ok(())
 }
