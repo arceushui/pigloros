@@ -235,10 +235,11 @@ pub(crate) fn plant_fence_row(
     let Some(lifecycle) = lifecycle else {
         return Ok(());
     };
+    let request = "07".repeat(32);
     rusqlite::Connection::open(path)?.execute_batch(&format!(
         "PRAGMA ignore_check_constraints = ON;
          INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
-         VALUES ('{timeline}', zeroblob(32), {lifecycle});"
+         VALUES ('{timeline}', x'{request}', {lifecycle});"
     ))?;
     Ok(())
 }

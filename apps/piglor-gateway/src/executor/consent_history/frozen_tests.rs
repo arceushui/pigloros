@@ -37,7 +37,11 @@ const fn is_access_frozen<T>(result: &Result<T, StoreExecutorError>) -> bool {
 async fn a_frozen_timeline_with_a_fence_row_is_skipped_by_the_catch_up() -> TestResult {
     let (executor, timeline, _directory) = frozen_executor(FROZEN_ROW)?;
     let catch_up = executor.read_consent_catch_up(timeline, bounds()).await;
-    assert!(matches!(catch_up, Ok(None)));
+    assert!(
+        matches!(catch_up, Ok(None)),
+        "{:?}",
+        catch_up.as_ref().map(Option::is_some)
+    );
     let history = executor.read_consent_history(timeline, bounds()).await;
     assert!(is_access_frozen(&history));
     assert!(executor.shutdown().await.is_ok());
