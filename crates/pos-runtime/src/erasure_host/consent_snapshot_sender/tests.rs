@@ -48,8 +48,12 @@ fn prepared_path(
 ) -> Result<(tempfile::TempDir, String), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = store_path(&directory)?;
-    SqliteStore::open(&path)?.plant_consent_lease_generation_for_test(generation)?;
+    plant_generation(&path, generation)?;
     Ok((directory, path))
+}
+
+fn plant_generation(path: &str, generation: u32) -> Result<(), Box<dyn std::error::Error>> {
+    Ok(SqliteStore::open(path)?.plant_consent_lease_generation_for_test(generation)?)
 }
 
 fn open_host_at(path: String) -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error>> {

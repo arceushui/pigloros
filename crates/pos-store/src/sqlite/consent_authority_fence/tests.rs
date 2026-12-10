@@ -6,8 +6,8 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::Duration;
 
 use pos_core::{
-    ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
-    ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
+    ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
+    ConsentAuthorityStateV1, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
 };
 
 use super::{
@@ -614,9 +614,12 @@ fn store_bound_to_a_leased_authority(
     generation: i64,
 ) -> Result<SqliteStore, Box<dyn std::error::Error>> {
     let mut store = store_at(generation)?;
-    let permit = leased(u64::try_from(generation)?)?.serving_append_permit()?;
-    store.bind_leased_consent_authority(permit)?;
+    store.bind_leased_consent_authority(bound_permit(generation)?)?;
     Ok(store)
+}
+
+fn bound_permit(generation: i64) -> Result<ConsentAppendPermit, Box<dyn std::error::Error>> {
+    Ok(leased(u64::try_from(generation)?)?.serving_append_permit()?)
 }
 
 #[test]
