@@ -408,16 +408,28 @@ fn fence_if_present_reports_whether_the_grant_was_fenced() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_resynced_reservation_never_rolls_back_the_replaced_session() -> TestResult {
+fn replaced_under_reservation() -> Result<
+    (
+        ConsentAuthority,
+        TimelineId,
+        ConsentGrantPolicyV1,
+        ConsentRevocationReservation,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let policy = policy();
     restore_grant(&authority, timeline, policy)?;
-    let mut reservation =
-        authority.begin_revocation_on_timeline(timeline, &reserved_at(&policy, 7))?;
+    let reservation = authority.begin_revocation_on_timeline(timeline, &reserved_at(&policy, 7))?;
     let entries = [ConsentHistoryEntry::Grant(policy)];
     authority.restore_reserving(timeline, &entries, Some(&reserved_at(&policy, 6)))?;
+    Ok((authority, timeline, policy, reservation))
+}
+
+#[test]
+fn a_resynced_reservation_never_rolls_back_the_replaced_session() -> TestResult {
+    let (authority, timeline, policy, mut reservation) = replaced_under_reservation()?;
     reservation.release_resynced();
     assert!(!reservation.abort_durable());
     let token = session_token(&authority, timeline, policy.subject_id)?;
@@ -434,13 +446,7 @@ fn a_resynced_reservation_never_rolls_back_the_replaced_session() -> TestResult 
 
 #[test]
 fn an_unreleased_reservation_rolls_back_the_replaced_session_with_an_equal_fence() -> TestResult {
-    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
-    let timeline = TimelineId::new();
-    let policy = policy();
-    restore_grant(&authority, timeline, policy)?;
-    let reservation = authority.begin_revocation_on_timeline(timeline, &reserved_at(&policy, 7))?;
-    let entries = [ConsentHistoryEntry::Grant(policy)];
-    authority.restore_reserving(timeline, &entries, Some(&reserved_at(&policy, 6)))?;
+    let (authority, timeline, policy, reservation) = replaced_under_reservation()?;
     assert!(reservation.abort_durable());
     let token = session_token(&authority, timeline, policy.subject_id)?;
     assert_eq!(
