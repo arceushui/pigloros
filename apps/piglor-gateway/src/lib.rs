@@ -11,6 +11,9 @@
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod action_admission_tests;
 pub mod authorization;
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_frozen_tests;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod consent_quarantine_tests;
@@ -2439,18 +2442,43 @@ impl Gateway {
         error
     }
 
+    #[cfg(test)]
     async fn restore_consent_history_locked(
         &self,
         timeline: TimelineId,
     ) -> Result<(), GatewayError> {
-        let items = self.read_serving_consent_history(timeline).await?;
-        self.restore_history_items(timeline, &items)
+        self.restore_catch_up(timeline).await.map(|_| ())
+    }
+
+    async fn restore_consent_history_for_revocation(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<(), GatewayError> {
+        self.restore_catch_up(timeline)
+            .await?
+            .ok_or(GatewayError::Store(CoreError::ErasureAccessFrozen))
+    }
+
+    /// Restore the history of `timeline`, or `None` when it is frozen and
+    /// nothing is restored.
+    async fn restore_catch_up(&self, timeline: TimelineId) -> Result<Option<()>, GatewayError> {
+        let catch_up = self.read_serving_consent_history(timeline).await?;
+        catch_up.map_or_else(
+            || self.fence_frozen_timeline(timeline).map(|()| None),
+            |items| self.restore_history_items(timeline, &items).map(Some),
+        )
+    }
+
+    /// Fence every grant held in memory for a Timeline found frozen.
+    fn fence_frozen_timeline(&self, timeline: TimelineId) -> Result<(), GatewayError> {
+        pos_core::ConsentGate::fence_timeline_at(&self.consent_authority, timeline, 0)
+            .map_err(GatewayError::from)
     }
 
     async fn read_serving_consent_history(
         &self,
         timeline: TimelineId,
-    ) -> Result<Vec<consent_read::ConsentHistoryItem>, GatewayError> {
+    ) -> Result<executor::consent_history::ConsentCatchUp, GatewayError> {
         self.consent_authority.require_serving()?;
         let bounds = EventReadBounds::new(
             MAX_EVENT_PAYLOAD_BYTES,
@@ -2458,7 +2486,24 @@ impl Gateway {
             MAX_FORK_DEPTH,
             usize::try_from(MAX_EVENTS_PER_TIMELINE).unwrap_or(usize::MAX),
         );
-        Ok(self.store.read_consent_history(timeline, bounds).await?)
+        let read = self.store.read_consent_catch_up(timeline, bounds).await;
+        self.quarantine_on_frozen_refusal(&read);
+        Ok(read?)
+    }
+
+    fn quarantine_on_frozen_refusal(
+        &self,
+        read: &Result<executor::consent_history::ConsentCatchUp, executor::StoreExecutorError>,
+    ) {
+        if matches!(
+            read,
+            Err(executor::StoreExecutorError::Store(
+                CoreError::ErasureAccessFrozen
+            ))
+        ) {
+            self.consent_authority
+                .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
+        }
     }
 
     fn restore_history_items(
@@ -3183,7 +3228,8 @@ impl Gateway {
         {
             Ok(reservation) => reservation,
             Err(pos_core::ConsentError::NoConsent) => {
-                self.restore_consent_history_locked(timeline).await?;
+                self.restore_consent_history_for_revocation(timeline)
+                    .await?;
                 self.consent_authority
                     .begin_revocation_on_timeline(timeline, &revocation)
                     .map_err(|_| {
