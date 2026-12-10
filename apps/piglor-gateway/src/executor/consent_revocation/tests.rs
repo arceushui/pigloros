@@ -1,19 +1,27 @@
 use super::*;
-use crate::consent_read::fixtures::{
-    grant_payload, new_ledger, policy, signer, Signer, TestResult, OWNER,
-};
+use crate::consent_read::fixtures::{grant_payload, new_ledger, policy, signer, Signer, OWNER};
+use crate::executor::{append_consent_revocation_events, publish_revocation};
 use pos_core::{
     AppendDedupScope, CanonicalBytes, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
-    ConsentError, ConsentGrantPolicyV1, ConsentPermanentRefusalV1, EntityId,
-    ErasureRecoveryLimitsV1, EVENT_TYPE_CONSENT_GRANTED_V1,
+    ConsentError, ConsentGrantPolicyV1, ConsentPermanentRefusalV1, ConsentRevocationReservation,
+    EntityId, ErasureRecoveryLimitsV1, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
 
 const GATEWAY: &str = "gateway-signer";
-const LEASE: u64 = 3;
+const LEASE: u32 = 3;
 const SCOPE: [u8; 32] = [7; 32];
 
 type Request = ConsentRevocationRequestV1;
+type Revoked = Result<Event, StoreExecutorError>;
+
+fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+}
+
+fn some<T>(value: Option<T>) -> T {
+    value.unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing value")))
+}
 
 struct World {
     path: String,
@@ -26,45 +34,61 @@ struct World {
 
 #[derive(Clone, Copy)]
 struct Setup {
+    leased: bool,
     signer: bool,
     foreign_permit: bool,
 }
 
 const SIGNED: Setup = Setup {
+    leased: true,
     signer: true,
     foreign_permit: false,
 };
 
-fn generation() -> TestResult<ConsentLeaseGenerationV1> {
-    Ok(ConsentLeaseGenerationV1::new(LEASE).ok_or("zero generation")?)
+fn generation() -> ConsentLeaseGenerationV1 {
+    some(ConsentLeaseGenerationV1::new(u64::from(LEASE)))
 }
 
-fn leased() -> TestResult<ConsentAuthority> {
-    Ok(ConsentAuthority::new(ConsentAuthorityOriginV1::Leased(
-        generation()?,
-    )))
+fn leased() -> ConsentAuthority {
+    ConsentAuthority::new(ConsentAuthorityOriginV1::Leased(generation()))
 }
 
-fn world() -> TestResult<World> {
-    let directory = tempfile::tempdir()?;
-    let file = directory.path().join("revocation.sqlite");
-    let path = file.to_str().ok_or("non-UTF-8 path")?.to_owned();
-    let owner = signer(OWNER, 1);
-    let gateway = signer(GATEWAY, 1);
-    let store = SqliteStore::open(&path)?;
-    store.plant_consent_lease_generation_for_test(u32::try_from(LEASE)?)?;
-    let mut ledger = new_ledger(store, &[&owner, &gateway])?;
+fn unshared() -> ConsentAuthority {
+    ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+}
+
+fn path_in(directory: &tempfile::TempDir) -> String {
+    some(
+        directory
+            .path()
+            .join("revocation.sqlite")
+            .to_str()
+            .map(str::to_owned),
+    )
+}
+
+fn planted_store(path: &str) -> SqliteStore {
+    let store = ok(SqliteStore::open(path));
+    ok(store.plant_consent_lease_generation_for_test(LEASE));
+    store
+}
+
+fn world() -> World {
+    let directory = ok(tempfile::tempdir());
+    let path = path_in(&directory);
+    let (owner, gateway) = (signer(OWNER, 1), signer(GATEWAY, 1));
+    let mut ledger = ok(new_ledger(planted_store(&path), &[&owner, &gateway]));
     let (subject, grantee) = (EntityId::new(), EntityId::new());
-    let payload = grant_payload(policy(subject, grantee, 1))?;
-    ledger.append(&owner, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
-    Ok(World {
+    let payload = ok(grant_payload(policy(subject, grantee, 1)));
+    ok(ledger.append(&owner, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload));
+    World {
         path,
         _directory: directory,
         timeline: ledger.timeline,
         subject,
         grantee,
         gateway,
-    })
+    }
 }
 
 const fn grant_policy(world: &World) -> ConsentGrantPolicyV1 {
@@ -72,17 +96,17 @@ const fn grant_policy(world: &World) -> ConsentGrantPolicyV1 {
 }
 
 impl World {
-    fn host(&self, signer: bool) -> TestResult<ErasureExecutionHostV1> {
-        let mut host = ErasureExecutionHostV1::open_verified_empty(
+    fn host(&self, signer: bool) -> ErasureExecutionHostV1 {
+        let mut host = ok(ErasureExecutionHostV1::open_verified_empty(
             StoreConfig::Sqlite {
                 path: self.path.clone(),
             },
             ErasureRecoveryLimitsV1::compiled_maximum(),
-        )?;
+        ));
         if signer {
             host.install_consent_revocation_signer(self.gateway.revocation_signer());
         }
-        Ok(host)
+        host
     }
 
     const fn request(&self) -> Request {
@@ -103,19 +127,25 @@ impl World {
         }
     }
 
-    fn count(&self, sql: &str) -> TestResult<i64> {
-        let connection = rusqlite::Connection::open(&self.path)?;
-        Ok(connection.query_row(sql, [], |row| row.get(0))?)
+    fn count(&self, sql: &str) -> i64 {
+        let connection = ok(rusqlite::Connection::open(&self.path));
+        ok(connection.query_row(sql, [], |row| row.get(0)))
     }
 
-    fn revoked_events(&self) -> TestResult<i64> {
+    fn revoked_events(&self) -> i64 {
         self.count("SELECT count(*) FROM events WHERE event_type = 'consent.revoked.v1'")
     }
 
-    fn journal_rows(&self, state: u8) -> TestResult<i64> {
+    fn journal_rows(&self, state: u8) -> i64 {
         self.count(&format!(
             "SELECT count(*) FROM consent_revocation_journal WHERE state = {state}"
         ))
+    }
+
+    fn bound_host(&self, permit: ConsentAppendPermit) -> ErasureExecutionHostV1 {
+        let mut host = self.host(true);
+        ok(host.bind_consent_authority(permit));
+        host
     }
 }
 
@@ -130,61 +160,14 @@ fn is_fenced(world: &World, authority: &ConsentAuthority) -> bool {
     )
 }
 
-async fn revoke(
-    world: &World,
-    setup: Setup,
-) -> TestResult<(Result<Event, StoreExecutorError>, ConsentAuthority)> {
-    let authority = leased()?;
-    let permit = authority.serving_append_permit()?;
-    let command_permit = if setup.foreign_permit {
-        leased()?.serving_append_permit()?
-    } else {
-        permit
-    };
-    let executor = StoreExecutor::new_with_erasure_host(world.host(setup.signer)?, permit)?;
-    let _token = authority.record_grant_on_timeline(world.timeline, &grant_policy(world));
-    let revocation = world.revocation(2);
-    let reservation = authority.begin_revocation_on_timeline(world.timeline, &revocation)?;
-    let result = executor
-        .append_consent_revocation(
-            world.timeline,
-            (revocation, Some(CorrelationId::new())),
-            scope(),
-            command_permit,
-            10,
-            reservation,
-            authority.clone(),
-        )
-        .await;
-    assert!(executor.shutdown().await.is_ok());
-    drop(executor);
-    Ok((result, authority))
+fn storage_message(result: &Revoked) -> &str {
+    match result {
+        Err(StoreExecutorError::Store(CoreError::Storage(message))) => message,
+        _ => "",
+    }
 }
 
-#[tokio::test]
-async fn a_leased_host_commits_one_signed_revocation_through_the_journal() -> TestResult {
-    let world = world()?;
-    let (result, authority) = revoke(&world, SIGNED).await?;
-    let event = result.map_err(|error| format!("{error:?}"))?;
-    assert_eq!(event.event_type, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1));
-    assert_eq!(event.seq.as_u64(), 2);
-    assert!(event.correlation_id.is_some());
-    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
-    assert!(is_fenced(&world, &authority));
-    assert_eq!(world.journal_rows(2)?, 1);
-    assert_eq!(world.revoked_events()?, 1);
-    assert_eq!(
-        world.count("SELECT count(*) FROM events WHERE signature IS NOT NULL AND event_type = 'consent.revoked.v1'")?,
-        1
-    );
-    assert_eq!(
-        world.count("SELECT count(*) FROM pending_append_identity_cleanup")?,
-        1
-    );
-    Ok(())
-}
-
-const fn is_quarantined(result: &Result<Event, StoreExecutorError>) -> bool {
+const fn is_quarantined(result: &Revoked) -> bool {
     matches!(
         result,
         Err(StoreExecutorError::Store(CoreError::ConsentAuthority(
@@ -193,14 +176,102 @@ const fn is_quarantined(result: &Result<Event, StoreExecutorError>) -> bool {
     )
 }
 
+async fn reserve_and_append(
+    executor: &StoreExecutor,
+    world: &World,
+    authority: &ConsentAuthority,
+    (permit, fence): (ConsentAppendPermit, u64),
+) -> Revoked {
+    let _token = authority.record_grant_on_timeline(world.timeline, &grant_policy(world));
+    let revocation = world.revocation(fence);
+    let reservation = ok(authority.begin_revocation_on_timeline(world.timeline, &revocation));
+    executor
+        .append_consent_revocation(
+            world.timeline,
+            (revocation, Some(CorrelationId::new())),
+            scope(),
+            permit,
+            10,
+            reservation,
+            authority.clone(),
+        )
+        .await
+}
+
+fn authority_of(setup: Setup) -> ConsentAuthority {
+    if setup.leased {
+        leased()
+    } else {
+        unshared()
+    }
+}
+
+async fn revoke(world: &World, setup: Setup) -> (Revoked, ConsentAuthority) {
+    let authority = authority_of(setup);
+    let permit = ok(authority.serving_append_permit());
+    let command_permit = if setup.foreign_permit {
+        ok(leased().serving_append_permit())
+    } else {
+        permit
+    };
+    let executor = ok(StoreExecutor::new_with_erasure_host(
+        world.host(setup.signer),
+        permit,
+    ));
+    let result = reserve_and_append(&executor, world, &authority, (command_permit, 2)).await;
+    assert!(executor.shutdown().await.is_ok());
+    drop(executor);
+    (result, authority)
+}
+
 #[tokio::test]
-async fn a_host_without_the_signer_quarantines_with_the_permanent_cause() -> TestResult {
-    let world = world()?;
+async fn a_leased_host_commits_one_signed_revocation_through_the_journal() {
+    let world = world();
+    let (result, authority) = revoke(&world, SIGNED).await;
+    let event = ok(result);
+    assert_eq!(event.event_type, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1));
+    assert_eq!(event.seq.as_u64(), 2);
+    assert!(event.correlation_id.is_some());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    assert!(is_fenced(&world, &authority));
+    assert_eq!(world.journal_rows(2), 1);
+    assert_eq!(world.revoked_events(), 1);
+    assert_eq!(
+        world.count("SELECT count(*) FROM events WHERE signature IS NOT NULL AND event_type = 'consent.revoked.v1'"),
+        1
+    );
+    assert_eq!(
+        world.count("SELECT count(*) FROM pending_append_identity_cleanup"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_unshared_authority_on_a_sqlite_host_keeps_the_unjournaled_append() {
+    let world = world();
+    let setup = Setup {
+        leased: false,
+        ..SIGNED
+    };
+    let (result, authority) = revoke(&world, setup).await;
+    let event = ok(result);
+    assert_eq!(event.event_type, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1));
+    assert!(is_fenced(&world, &authority));
+    assert_eq!(world.revoked_events(), 1);
+    assert_eq!(
+        world.count("SELECT count(*) FROM consent_revocation_journal"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_host_without_the_signer_quarantines_with_the_permanent_cause() {
+    let world = world();
     let setup = Setup {
         signer: false,
         ..SIGNED
     };
-    let (result, authority) = revoke(&world, setup).await?;
+    let (result, authority) = revoke(&world, setup).await;
     assert!(is_quarantined(&result));
     assert_eq!(
         authority.state(),
@@ -208,96 +279,182 @@ async fn a_host_without_the_signer_quarantines_with_the_permanent_cause() -> Tes
             ConsentPermanentRefusalV1::SigningIdentityUnavailable
         ))
     );
-    assert_eq!(world.journal_rows(1)?, 1);
-    assert_eq!(world.revoked_events()?, 0);
-    Ok(())
+    assert_eq!(world.journal_rows(1), 1);
+    assert_eq!(world.revoked_events(), 0);
 }
 
 #[tokio::test]
-async fn a_foreign_permit_is_fenced_and_leaves_the_row_pending() -> TestResult {
-    let world = world()?;
+async fn a_foreign_permit_is_fenced_and_leaves_the_row_pending() {
+    let world = world();
     let setup = Setup {
         foreign_permit: true,
         ..SIGNED
     };
-    let (result, authority) = revoke(&world, setup).await?;
+    let (result, authority) = revoke(&world, setup).await;
     assert!(is_quarantined(&result));
     assert_eq!(
         authority.state(),
         ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
     );
-    assert_eq!(world.journal_rows(1)?, 1);
-    assert_eq!(world.revoked_events()?, 0);
-    Ok(())
+    assert_eq!(world.journal_rows(1), 1);
+    assert_eq!(world.revoked_events(), 0);
 }
 
-fn probe(store: &mut ExecutorStore, authority: &ConsentAuthority) -> TestResult<bool> {
-    let permit = authority.serving_append_permit()?;
+fn dispatch(
+    store: &mut ExecutorStore,
+    authority: &ConsentAuthority,
+) -> Result<Option<Vec<Event>>, CoreError> {
     let revocation = ConsentRevokedV1 {
         subject_id: EntityId::new(),
         grantee_id: EntityId::new(),
         grant_seq: 1,
         fence_seq: 2,
     };
-    let append = RevocationAppend {
-        timeline: TimelineId::new(),
-        revocation: &revocation,
-        correlation: None,
-        drafts: &[],
-        permit,
-        maximum: 10,
-        cleanup_scope: scope(),
-        authority,
-    };
-    Ok(journaled_revocation(store, &append).is_some())
+    append_consent_revocation_events(
+        store,
+        &RevocationAppend {
+            timeline: TimelineId::new(),
+            revocation: &revocation,
+            correlation: None,
+            drafts: &[],
+            permit: ok(authority.serving_append_permit()),
+            maximum: 10,
+            cleanup_scope: scope(),
+            authority,
+        },
+    )
 }
 
-fn memory_host() -> TestResult<ErasureExecutionHostV1> {
-    Ok(ErasureExecutionHostV1::open_verified_empty(
+fn memory_host() -> ErasureExecutionHostV1 {
+    ok(ErasureExecutionHostV1::open_verified_empty(
         StoreConfig::Memory,
         ErasureRecoveryLimitsV1::compiled_maximum(),
-    )?)
+    ))
 }
 
 #[test]
-fn only_a_leased_authority_on_a_journal_host_is_journaled() -> TestResult {
-    let world = world()?;
-    let mut journal = ExecutorStore::Host(Box::new(world.host(true)?), None);
-    let unshared = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
-    assert!(!probe(&mut journal, &unshared)?);
-    let mut memory = ExecutorStore::Host(Box::new(memory_host()?), None);
-    assert!(!probe(&mut memory, &leased()?)?);
-    let mut generic = ExecutorStore::Generic(Box::new(MemoryStore::new()));
-    assert!(!probe(&mut generic, &leased()?)?);
-    Ok(())
+fn a_leased_authority_on_a_memory_host_is_refused_not_downgraded() {
+    let mut store = ExecutorStore::Host(Box::new(memory_host()), None);
+    let refused = dispatch(&mut store, &leased());
+    assert!(matches!(refused, Err(CoreError::Storage(_))));
 }
 
 #[test]
-fn a_frozen_timeline_commits_the_revocation_but_cannot_read_it_back() -> TestResult {
-    let world = world()?;
-    let authority = leased()?;
-    let permit = authority.serving_append_permit()?;
-    let mut host = world.host(true)?;
-    host.bind_consent_authority(permit)?;
+fn a_leased_authority_on_a_generic_store_is_refused_not_downgraded() {
+    let mut store = ExecutorStore::Generic(Box::new(MemoryStore::new()));
+    let refused = dispatch(&mut store, &leased());
+    assert!(matches!(refused, Err(CoreError::Storage(_))));
+}
+
+fn frozen_run(world: &World) -> (Result<Option<Vec<Event>>, CoreError>, ConsentAuthority) {
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let host = world.bound_host(permit);
     host.freeze_timeline_for_test(world.timeline);
     let mut store = ExecutorStore::Host(Box::new(host), None);
     let revocation = world.revocation(2);
-    let append = RevocationAppend {
-        timeline: world.timeline,
-        revocation: &revocation,
-        correlation: None,
-        drafts: &[],
-        permit,
-        maximum: 10,
-        cleanup_scope: scope(),
-        authority: &authority,
-    };
-    let outcome = journaled_revocation(&mut store, &append);
-    assert!(matches!(outcome, Some(Err(CoreError::ErasureAccessFrozen))));
+    let result = journaled_revocation(
+        &mut store,
+        &RevocationAppend {
+            timeline: world.timeline,
+            revocation: &revocation,
+            correlation: None,
+            drafts: &[],
+            permit,
+            maximum: 10,
+            cleanup_scope: scope(),
+            authority: &authority,
+        },
+    );
     drop(store);
-    assert_eq!(world.journal_rows(2)?, 1);
-    assert_eq!(world.revoked_events()?, 1);
-    Ok(())
+    (result, authority)
+}
+
+#[test]
+fn a_failed_readback_after_the_commit_quarantines_the_authority() {
+    let world = world();
+    let (result, authority) = frozen_run(&world);
+    assert!(matches!(result, Err(CoreError::ErasureAccessFrozen)));
+    assert_eq!(
+        authority.state(),
+        ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+    );
+    assert_eq!(world.journal_rows(2), 1);
+    assert_eq!(world.revoked_events(), 1);
+}
+
+#[tokio::test]
+async fn a_timeline_frozen_before_the_command_releases_the_reservation() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let host = world.bound_host(permit);
+    host.freeze_timeline_for_test(world.timeline);
+    let executor = ok(StoreExecutor::new_with_erasure_host(host, permit));
+    let result = reserve_and_append(&executor, &world, &authority, (permit, 2)).await;
+    assert!(result.is_err());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    assert!(authority
+        .begin_revocation_on_timeline(world.timeline, &world.revocation(2))
+        .is_ok());
+    assert_eq!(world.journal_rows(1) + world.revoked_events(), 0);
+    drop(executor);
+}
+
+#[tokio::test]
+async fn a_revocation_the_store_already_holds_resyncs_the_authority() {
+    let world = world();
+    let (first, _) = revoke(&world, SIGNED).await;
+    assert!(first.is_ok());
+    let stale = leased();
+    let permit = ok(stale.serving_append_permit());
+    let executor = ok(StoreExecutor::new_with_erasure_host(
+        world.host(true),
+        permit,
+    ));
+    let second = reserve_and_append(&executor, &world, &stale, (permit, 3)).await;
+    assert_eq!(storage_message(&second), ALREADY_RECORDED);
+    assert!(is_fenced(&world, &stale));
+    assert_eq!(stale.state(), ConsentAuthorityStateV1::Serving);
+    assert_eq!(world.revoked_events(), 1);
+    drop(executor);
+}
+
+#[tokio::test]
+async fn a_grant_the_store_does_not_hold_is_dropped_from_the_authority() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let phantom = policy(world.subject, world.grantee, 2);
+    let _token = authority.record_grant_on_timeline(world.timeline, &phantom);
+    let revocation = ConsentRevokedV1 {
+        grant_seq: 2,
+        ..world.revocation(2)
+    };
+    let reservation = ok(authority.begin_revocation_on_timeline(world.timeline, &revocation));
+    let executor = ok(StoreExecutor::new_with_erasure_host(
+        world.host(true),
+        permit,
+    ));
+    let result = executor
+        .append_consent_revocation(
+            world.timeline,
+            (revocation.clone(), None),
+            scope(),
+            permit,
+            10,
+            reservation,
+            authority.clone(),
+        )
+        .await;
+    assert_eq!(storage_message(&result), NO_ACTIVE_GRANT);
+    assert_eq!(
+        authority
+            .begin_revocation_on_timeline(world.timeline, &revocation)
+            .err(),
+        Some(ConsentError::NoConsent)
+    );
+    drop(executor);
 }
 
 fn note() -> EventDraft {
@@ -308,73 +465,96 @@ fn note() -> EventDraft {
     )
 }
 
-fn bound_host(world: &World, permit: ConsentAppendPermit) -> TestResult<ErasureExecutionHostV1> {
-    let mut host = world.host(true)?;
-    host.bind_consent_authority(permit)?;
-    Ok(host)
-}
-
-fn recorded(port: &mut HostPort<'_>, request: &Request) -> TestResult<PendingConsentRevocationV1> {
+fn recorded(port: &mut HostPort<'_>, request: &Request) -> PendingConsentRevocationV1 {
     match port.begin_intent(request, ConsentRevocationPublishedStateV1::Active) {
         Ok(ConsentRevocationIntentV1::Recorded {
             operation_id,
             requested_fence,
-        }) => Ok(PendingConsentRevocationV1 {
+        }) => PendingConsentRevocationV1 {
             operation_id,
             request: *request,
             requested_fence,
-        }),
-        other => Err(format!("{other:?}").into()),
+        },
+        other => std::panic::resume_unwind(Box::new(format!("{other:?}"))),
     }
 }
 
-#[test]
-fn a_moved_coordinate_catches_up_and_commits_the_successor() -> TestResult {
-    let world = world()?;
-    let authority = leased()?;
-    let permit = authority.serving_append_permit()?;
-    let mut host = bound_host(&world, permit)?;
-    let mut port = host_port(&mut host, &authority, generation()?, (permit, None));
-    let pending = recorded(&mut port, &world.request())?;
-    port.host
-        .command_sender()?
-        .append_bounded(world.timeline, &[note()], 100)?;
-    let Ok(ConsentRevocationAppendV1::CoordinateChanged {
-        successor,
-        requested_fence,
-    }) = port.append(&pending)
-    else {
-        return Err("the coordinate did not move".into());
-    };
-    assert_eq!(requested_fence, pending.requested_fence + 1);
-    let next = PendingConsentRevocationV1 {
-        operation_id: successor,
-        requested_fence,
-        ..pending
-    };
-    assert!(authority
-        .validate_revocation_on_timeline(world.timeline, &world.revocation(requested_fence))
-        .is_err());
-    assert_eq!(port.catch_up(&next), Ok(()));
-    assert!(authority
-        .validate_revocation_on_timeline(world.timeline, &world.revocation(requested_fence))
-        .is_ok());
-    assert!(matches!(
-        port.append(&next),
-        Ok(ConsentRevocationAppendV1::Receipt(_))
-    ));
-    assert_eq!(port.appended, Some(world.timeline));
-    Ok(())
+fn moved(
+    port: &mut HostPort<'_>,
+    pending: &PendingConsentRevocationV1,
+) -> PendingConsentRevocationV1 {
+    let timeline = pending.request.timeline;
+    ok(ok(port.host.command_sender()).append_bounded(timeline, &[note()], 100));
+    match port.append(pending) {
+        Ok(ConsentRevocationAppendV1::CoordinateChanged {
+            successor,
+            requested_fence,
+        }) => PendingConsentRevocationV1 {
+            operation_id: successor,
+            requested_fence,
+            ..*pending
+        },
+        other => std::panic::resume_unwind(Box::new(format!("{other:?}"))),
+    }
+}
+
+fn reserved_session(world: &World, authority: &ConsentAuthority) -> ConsentRevocationReservation {
+    let _token = authority.record_grant_on_timeline(world.timeline, &grant_policy(world));
+    ok(authority.begin_revocation_on_timeline(world.timeline, &world.revocation(2)))
 }
 
 #[test]
-fn a_catch_up_that_cannot_read_the_timeline_is_indeterminate() -> TestResult {
-    let world = world()?;
-    let authority = leased()?;
-    let permit = authority.serving_append_permit()?;
-    let mut host = bound_host(&world, permit)?;
-    let mut port = host_port(&mut host, &authority, generation()?, (permit, None));
-    let pending = recorded(&mut port, &world.request())?;
+fn a_moved_coordinate_catches_up_and_commits_the_successor() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let reservation = reserved_session(&world, &authority);
+    let mut host = world.bound_host(permit);
+    let mut port = host_port(&mut host, &authority, generation(), (permit, None));
+    let pending = recorded(&mut port, &world.request());
+    let next = moved(&mut port, &pending);
+    assert_eq!(next.requested_fence, pending.requested_fence + 1);
+    assert_eq!(port.catch_up(&next), Ok(()));
+    let receipt = port.append(&next);
+    assert!(matches!(receipt, Ok(ConsentRevocationAppendV1::Receipt(_))));
+    let revocation = world.revocation(2);
+    let published = publish_revocation(reservation, &authority, world.timeline, &revocation, 3);
+    assert_eq!(published, Ok(()));
+    assert!(is_fenced(&world, &authority));
+}
+
+#[test]
+fn a_reservation_lost_to_the_catch_up_still_fences_the_committed_revocation() {
+    let world = world();
+    let authority = leased();
+    let reservation = reserved_session(&world, &authority);
+    ok(authority.restore_from_history_entries(world.timeline, &[]));
+    let _token = authority.record_grant_on_timeline(world.timeline, &grant_policy(&world));
+    let revocation = world.revocation(2);
+    let lost = publish_revocation(reservation, &authority, world.timeline, &revocation, 3);
+    assert_eq!(lost, Ok(()));
+    assert!(is_fenced(&world, &authority));
+}
+
+#[test]
+fn a_session_that_is_gone_cannot_be_fenced_after_the_commit() {
+    let world = world();
+    let authority = leased();
+    let reservation = reserved_session(&world, &authority);
+    ok(authority.restore_from_history_entries(world.timeline, &[]));
+    let revocation = world.revocation(2);
+    let gone = publish_revocation(reservation, &authority, world.timeline, &revocation, 3);
+    assert_eq!(gone, Err(ConsentError::NoConsent));
+}
+
+#[test]
+fn a_catch_up_that_cannot_read_the_timeline_is_indeterminate() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let mut host = world.bound_host(permit);
+    let mut port = host_port(&mut host, &authority, generation(), (permit, None));
+    let pending = recorded(&mut port, &world.request());
     let unknown = PendingConsentRevocationV1 {
         request: Request {
             timeline: TimelineId::new(),
@@ -384,47 +564,43 @@ fn a_catch_up_that_cannot_read_the_timeline_is_indeterminate() -> TestResult {
     };
     assert_eq!(port.catch_up(&unknown), Err(Refusal::Indeterminate));
     assert_eq!(port.catch_up(&pending), Ok(()));
-    Ok(())
 }
 
 #[test]
-fn a_port_over_a_host_without_a_journal_is_indeterminate() -> TestResult {
-    let authority = leased()?;
-    let permit = authority.serving_append_permit()?;
-    let mut host = memory_host()?;
-    let mut port = host_port(&mut host, &authority, generation()?, (permit, None));
-    let request = world()?.request();
+fn a_port_over_a_host_without_a_journal_is_indeterminate() {
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let mut host = memory_host();
+    let mut port = host_port(&mut host, &authority, generation(), (permit, None));
+    let request = world().request();
     assert_eq!(
         port.begin_intent(&request, ConsentRevocationPublishedStateV1::Active),
         Err(Refusal::Indeterminate)
     );
     assert_eq!(port.verify_journal(), Err(Refusal::Indeterminate));
-    Ok(())
 }
 
+const FENCED: Refusal = Refusal::Authority(StoreAuthorityError::LeaseFenced);
+
 #[test]
-fn a_stale_lease_generation_fences_the_readback() -> TestResult {
-    let world = world()?;
-    let authority = leased()?;
-    let permit = authority.serving_append_permit()?;
-    let mut host = world.host(true)?;
-    let stale = ConsentLeaseGenerationV1::new(LEASE + 1).ok_or("zero generation")?;
+fn a_stale_lease_generation_fences_the_readback() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let mut host = world.host(true);
+    let stale = some(ConsentLeaseGenerationV1::new(u64::from(LEASE) + 1));
     let mut port = host_port(&mut host, &authority, stale, (permit, None));
-    assert_eq!(
-        port.verify_journal(),
-        Err(Refusal::Authority(StoreAuthorityError::LeaseFenced))
-    );
-    assert_eq!(port.restamp_pending().err(), port.verify_journal().err());
-    Ok(())
+    assert_eq!(port.verify_journal(), Err(FENCED));
+    assert_eq!(port.restamp_pending().err(), Some(FENCED));
 }
 
 #[test]
-fn the_port_records_the_reservation_and_quarantines_the_authority() -> TestResult {
-    let world = world()?;
-    let authority = leased()?;
-    let permit = authority.serving_append_permit()?;
-    let mut host = world.host(true)?;
-    let mut port = host_port(&mut host, &authority, generation()?, (permit, None));
+fn the_port_records_the_reservation_and_quarantines_the_authority() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let mut host = world.host(true);
+    let mut port = host_port(&mut host, &authority, generation(), (permit, None));
     assert_eq!((port.reserved, port.settled), (None, None));
     port.install_reservation(5);
     port.settle_reservation(ConsentReservationV1::Release);
@@ -437,31 +613,35 @@ fn the_port_records_the_reservation_and_quarantines_the_authority() -> TestResul
         authority.state(),
         ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::RetryExhausted)
     );
-    Ok(())
 }
 
 #[test]
-fn a_resolved_session_has_no_event_to_reply_with() -> TestResult {
-    let authority = leased()?;
-    let permit = authority.serving_append_permit()?;
-    let mut host = memory_host()?;
-    let mut port = host_port(&mut host, &authority, generation()?, (permit, None));
-    let resolved = port.event_of(ConsentRevocationResolutionV1::SessionResolved);
-    assert!(matches!(resolved, Err(CoreError::Storage(_))));
-    let missing = port.event_of(ConsentRevocationResolutionV1::Committed {
-        event_id: EventId::new(),
-    });
-    assert!(matches!(missing, Err(CoreError::Storage(_))));
-    Ok(())
+fn a_missing_committed_event_quarantines_the_authority() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let mut host = world.bound_host(permit);
+    let mut port = host_port(&mut host, &authority, generation(), (permit, None));
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    let missing = port.read_back(world.timeline, EventId::new());
+    assert!(missing.is_err());
+    assert_eq!(
+        authority.state(),
+        ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+    );
 }
 
 #[test]
-fn a_frozen_catch_up_fences_the_held_grant_and_refusals_map_to_core_errors() -> TestResult {
-    let world = world()?;
-    let authority = leased()?;
+fn a_frozen_catch_up_fences_the_held_grant() {
+    let world = world();
+    let authority = leased();
     let _token = authority.record_grant_on_timeline(world.timeline, &grant_policy(&world));
     assert_eq!(restore_catch_up(&authority, world.timeline, None), Ok(()));
     assert!(is_fenced(&world, &authority));
+}
+
+#[test]
+fn refusals_map_to_core_errors() {
     for (store, core) in [
         (
             StoreAuthorityError::LeaseFenced,
@@ -482,28 +662,23 @@ fn a_frozen_catch_up_fences_the_held_grant_and_refusals_map_to_core_errors() -> 
         refusal_to_core(Refusal::NoConsent),
         CoreError::Storage(_)
     ));
-    Ok(())
 }
 
-fn recover(
-    world: &World,
-    authority: &ConsentAuthority,
-    pending: bool,
-) -> TestResult<(StoreExecutor, ConsentAppendPermit)> {
-    let permit = authority.serving_append_permit()?;
-    let mut host = world.host(true)?;
+fn recover(world: &World, authority: &ConsentAuthority, pending: bool) -> StoreExecutor {
+    let permit = ok(authority.serving_append_permit());
+    let mut host = world.host(true);
     if pending {
-        let mut port = host_port(&mut host, authority, generation()?, (permit, None));
-        recorded(&mut port, &world.request())?;
+        let mut port = host_port(&mut host, authority, generation(), (permit, None));
+        recorded(&mut port, &world.request());
     }
-    Ok((StoreExecutor::new_with_erasure_host(host, permit)?, permit))
+    ok(StoreExecutor::new_with_erasure_host(host, permit))
 }
 
 #[tokio::test]
-async fn recovery_redrives_the_pending_row_once() -> TestResult {
-    let world = world()?;
-    let authority = leased()?;
-    let (executor, _) = recover(&world, &authority, true)?;
+async fn recovery_redrives_the_pending_row_once() {
+    let world = world();
+    let authority = leased();
+    let executor = recover(&world, &authority, true);
     let first = executor.recover_consent_revocation(authority.clone()).await;
     assert!(matches!(
         first,
@@ -513,22 +688,20 @@ async fn recovery_redrives_the_pending_row_once() -> TestResult {
     assert!(matches!(second, Ok(None)));
     assert!(executor.shutdown().await.is_ok());
     drop(executor);
-    assert_eq!(world.revoked_events()?, 1);
-    assert_eq!(world.journal_rows(2)?, 1);
-    Ok(())
+    assert_eq!(world.revoked_events(), 1);
+    assert_eq!(world.journal_rows(2), 1);
 }
 
 #[tokio::test]
-async fn recovery_needs_a_serving_leased_authority_on_a_host() -> TestResult {
-    let world = world()?;
-    let (executor, _) = recover(&world, &leased()?, false)?;
-    let unshared = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
-    let leaseless = executor.recover_consent_revocation(unshared).await;
+async fn recovery_needs_a_serving_leased_authority() {
+    let world = world();
+    let executor = recover(&world, &leased(), false);
+    let leaseless = executor.recover_consent_revocation(unshared()).await;
     assert!(matches!(
         leaseless,
         Err(StoreExecutorError::Store(CoreError::Storage(_)))
     ));
-    let quarantined = leased()?;
+    let quarantined = leased();
     quarantined.quarantine(ConsentQuarantineCauseV1::Unknown);
     let refused = executor.recover_consent_revocation(quarantined).await;
     assert!(matches!(
@@ -539,21 +712,24 @@ async fn recovery_needs_a_serving_leased_authority_on_a_host() -> TestResult {
     ));
     assert!(executor.shutdown().await.is_ok());
     drop(executor);
+}
+
+#[tokio::test]
+async fn recovery_is_rejected_by_a_generic_store() {
     let generic = StoreExecutor::new(Box::new(MemoryStore::new()));
-    let rejected = generic.recover_consent_revocation(leased()?).await;
+    let rejected = generic.recover_consent_revocation(leased()).await;
     drop(generic);
     assert!(matches!(
         rejected,
         Err(StoreExecutorError::Store(CoreError::Storage(_)))
     ));
-    Ok(())
 }
 
 #[test]
 fn an_expired_recovery_reports_the_deadline() {
     let (reply, result) = oneshot::channel();
     Box::new(RecoverConsentRevocationCommand {
-        authority: ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared),
+        authority: unshared(),
         reply,
     })
     .expire_unrun();
@@ -563,60 +739,77 @@ fn an_expired_recovery_reports_the_deadline() {
     ));
 }
 
-async fn memory_observation() -> TestResult<(Kind, u64, bool)> {
-    let mut host = memory_host()?;
-    let timeline = {
-        let mut sender = host.command_sender()?;
-        let timeline = sender.create_timeline("memory")?.id();
-        sender.append_bounded(timeline, &[note()], 10)?;
-        timeline
-    };
+struct Memory {
+    executor: StoreExecutor,
+    authority: ConsentAuthority,
+    permit: ConsentAppendPermit,
+    timeline: TimelineId,
+    revocation: ConsentRevokedV1,
+}
+
+fn memory_world() -> Memory {
+    let mut host = memory_host();
+    let timeline = ok(ok(host.command_sender()).create_timeline("memory")).id();
+    ok(ok(host.command_sender()).append_bounded(timeline, &[note()], 10));
     let (subject, grantee) = (EntityId::new(), EntityId::new());
-    let authority = leased()?;
-    let permit = authority.serving_append_permit()?;
-    let executor = StoreExecutor::new_with_erasure_host(host, permit)?;
+    let authority = unshared();
+    let permit = ok(authority.serving_append_permit());
     let _token = authority.record_grant_on_timeline(timeline, &policy(subject, grantee, 1));
-    let revocation = ConsentRevokedV1 {
-        subject_id: subject,
-        grantee_id: grantee,
-        grant_seq: 1,
-        fence_seq: 2,
-    };
-    let reservation = authority.begin_revocation_on_timeline(timeline, &revocation)?;
-    let event = executor
+    Memory {
+        executor: ok(StoreExecutor::new_with_erasure_host(host, permit)),
+        authority,
+        permit,
+        timeline,
+        revocation: ConsentRevokedV1 {
+            subject_id: subject,
+            grantee_id: grantee,
+            grant_seq: 1,
+            fence_seq: 2,
+        },
+    }
+}
+
+async fn memory_observation() -> (Kind, u64, bool) {
+    let memory = memory_world();
+    let reservation = ok(memory
+        .authority
+        .begin_revocation_on_timeline(memory.timeline, &memory.revocation));
+    let result = memory
+        .executor
         .append_consent_revocation(
-            timeline,
-            (revocation.clone(), None),
+            memory.timeline,
+            (memory.revocation.clone(), None),
             scope(),
-            permit,
+            memory.permit,
             10,
             reservation,
-            authority.clone(),
+            memory.authority.clone(),
         )
-        .await
-        .map_err(|error| format!("{error:?}"))?;
+        .await;
+    let event = ok(result);
     let later = ConsentRevokedV1 {
         fence_seq: 3,
-        ..revocation
+        ..memory.revocation
     };
     let fenced = matches!(
-        authority.begin_revocation_on_timeline(timeline, &later),
+        memory
+            .authority
+            .begin_revocation_on_timeline(memory.timeline, &later),
         Err(ConsentError::Revoked)
     );
-    drop(executor);
-    Ok((event.event_type, event.seq.as_u64(), fenced))
+    drop(memory);
+    (event.event_type, event.seq.as_u64(), fenced)
 }
 
 #[tokio::test]
-async fn the_memory_and_sqlite_hosts_revoke_alike() -> TestResult {
-    let world = world()?;
-    let (result, authority) = revoke(&world, SIGNED).await?;
-    let event = result.map_err(|error| format!("{error:?}"))?;
+async fn the_memory_and_sqlite_hosts_revoke_alike() {
+    let world = world();
+    let (result, authority) = revoke(&world, SIGNED).await;
+    let event = ok(result);
     let sqlite = (
         event.event_type,
         event.seq.as_u64(),
         is_fenced(&world, &authority),
     );
-    assert_eq!(memory_observation().await?, sqlite);
-    Ok(())
+    assert_eq!(memory_observation().await, sqlite);
 }

@@ -30,6 +30,7 @@ pub(crate) const OWNER: &str = "piglor-owner";
 pub(crate) struct Signer {
     pub(crate) identity: KeyIdentityV1,
     material: SigningKeyMaterial,
+    #[cfg(target_os = "linux")]
     seed: [u8; 32],
 }
 
@@ -46,6 +47,7 @@ pub(crate) fn signer_with_role(owner: &'static str, role: KeyRoleV1, epoch: u64)
     Signer {
         identity: KeyIdentityV1::new(owner, role, epoch),
         material: SigningKeyMaterial::new(ed25519_dalek::SigningKey::from_bytes(&seed)),
+        #[cfg(target_os = "linux")]
         seed,
     }
 }
