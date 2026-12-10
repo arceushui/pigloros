@@ -1,0 +1,486 @@
+//! The assembler over a real initialized domain, fed through `run_pass`.
+
+use pos_core::community_lifecycle::{
+    CommunityAbortReasonV1 as Reason, CommunityAbortV1, CommunityLifecycleErrorV1 as Error,
+    CommunityNativeNodeReferenceV1, CommunityPreparedInvocationInputV1, CommunityScopeMemberV1,
+    CommunityTypedInputRefV1, TimelinePositionV1,
+};
+use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
+use pos_crypto::plugin_execution::DeterministicBudgetV1;
+
+use super::super::tests::{limits, prepared};
+use super::super::{
+    CommunityFixtureFailureV1, CommunityFixtureWorkerV1, CommunityPassAuthorityV1,
+    CommunityPassRunOutcomeV1, CommunityPassWorkerV1, CommunityWorkerLimitsV1,
+};
+use super::{
+    steps_of, CommunityAssembledPassV1, CommunityPassMemberSuppliedV1,
+    CommunityPassMintedSuppliedV1, CommunityPassObservationSuppliedV1, CommunityPassSuppliedV1,
+};
+use crate::community::pass_planner::tests::metadata;
+use crate::community::pass_planner::{
+    plan_community_pass_v1, CommunityPassInstallationV1, CommunityPassObservationUseV1,
+    CommunityPassPlanV1, CommunityPassRequestV1,
+};
+use crate::community::pass_publish::tests::materialization::{minting_burn_as, minting_reserve};
+use crate::community::pass_publish::tests::{publication, reference, Case, OPERATION, SAMPLE};
+use crate::community::pass_record::CommunityPassStatusV1;
+use crate::community::{CommunityObservationSourcesV1, MemoryCommunityDomainV1};
+use crate::community_initialization_fixture::{
+    hash, other_timeline, target, Bootstrapped, Fallible, Roster, HORIZON,
+};
+
+/// The trust-root seal of the test composition.
+const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition_root();
+
+type TestResult = Fallible<()>;
+
+const STATE_LIMITS: [u64; 2] = [64, 64];
+
+/// The request of a first pass: nothing has stepped yet.
+pub(in crate::community) const REQUEST: CommunityPassRequestV1 = CommunityPassRequestV1 {
+    tick: 1,
+    simulation_time: 10,
+    reservation_sample_micros: SAMPLE,
+};
+
+/// What the host supplies besides the observation.
+pub(in crate::community) struct Scene {
+    pub(in crate::community) refs: Vec<CommunityTypedInputRefV1<'static>>,
+    pub(in crate::community) consumes: bool,
+    pub(in crate::community) request: CommunityPassRequestV1,
+    pub(in crate::community) control: Vec<[u8; 16]>,
+    pub(in crate::community) timeline: TimelineId,
+    /// The roster indices the host supplies a step for.
+    pub(in crate::community) steps: Vec<usize>,
+}
+
+impl Scene {
+    pub(in crate::community) fn standard() -> Self {
+        Self {
+            refs: Vec::new(),
+            consumes: false,
+            request: REQUEST,
+            control: vec![[0x71; 16], [0x72; 16]],
+            timeline: target(),
+            steps: vec![0, 1],
+        }
+    }
+}
+
+/// The CMB1 digests of the roster, which the view reads from the CGI1.
+pub(in crate::community) fn member_digests(
+    domain: &MemoryCommunityDomainV1,
+) -> Fallible<Vec<Hash>> {
+    let read = domain.pass_read(target())?;
+    let digests = read
+        .view()
+        .members
+        .iter()
+        .map(|member| member.member_binding_digest)
+        .collect();
+    Ok(digests)
+}
+
+fn limits_of(bytes: u64) -> CommunityWorkerLimitsV1 {
+    let base = limits();
+    CommunityWorkerLimitsV1 {
+        effective: DeterministicBudgetV1 {
+            state_bytes: bytes,
+            ..base.effective
+        },
+        ..base
+    }
+}
+
+fn members_of<'a>(
+    digests: &[Hash],
+    scene: &Scene,
+    refs: &'a [CommunityTypedInputRefV1<'a>],
+) -> Fallible<Vec<CommunityPassMemberSuppliedV1<'a>>> {
+    scene
+        .steps
+        .iter()
+        .map(|index| {
+            let held = *prepared(100 + u8::try_from(*index)?)?.as_input();
+            Ok(CommunityPassMemberSuppliedV1 {
+                roster_index: *index,
+                prepared: CommunityPreparedInvocationInputV1 {
+                    member_binding_digest: *digests.get(*index).ok_or("a member")?,
+                    simulation_time: scene.request.simulation_time,
+                    timeline_position: TimelinePositionV1 {
+                        timeline_id: scene.timeline.inner().to_bytes(),
+                        ..held.timeline_position
+                    },
+                    ..held
+                },
+                step_inputs: refs,
+                consumes_minted_observation: scene.consumes,
+                limits: limits_of(STATE_LIMITS[*index]),
+            })
+        })
+        .collect()
+}
+
+/// The pass `case` assembles over `scene` and `observation`, handed to
+/// `check` with the domain.
+pub(in crate::community) fn assembled<R>(
+    case: &mut Case<'_>,
+    scene: &Scene,
+    observation: CommunityPassObservationSuppliedV1<'_>,
+    check: impl FnOnce(&mut Bootstrapped, Option<CommunityAssembledPassV1<'_>>) -> R,
+) -> Fallible<Result<R, Error>> {
+    let Case {
+        domain,
+        profile,
+        policy,
+        ..
+    } = case;
+    let digests = member_digests(&domain.world.domain)?;
+    let refs = scene.refs.clone();
+    let members = members_of(&digests, scene, &refs)?;
+    let publication = publication(profile, policy);
+    let supplied = CommunityPassSuppliedV1 {
+        installation: CommunityPassInstallationV1 {
+            profile,
+            state_limit_bytes: &STATE_LIMITS,
+        },
+        context: publication.context,
+        timeline: scene.timeline,
+        request: scene.request,
+        reservation_operation_id: OPERATION,
+        metadata_request_digest: publication.metadata_request_digest,
+        roster_digest: hash(81),
+        authority_request_digest: hash(88),
+        source_closure_digest: hash(89),
+        requested_evidence_horizon: 1_001,
+        metadata_key: [0x61; 16],
+        failure_cohort_key: [0x62; 16],
+        trace_cohort_keys: [[0x65; 16], [0x66; 16]],
+        members: &members,
+        control_operation_ids: &scene.control,
+    };
+    let assembled = domain.world.domain.assemble_pass(supplied, observation);
+    Ok(assembled.map(|assembled| check(domain, assembled)))
+}
+
+/// `assembled` through `run_pass` over `domain`.
+fn run_assembled<W: CommunityPassWorkerV1>(
+    domain: &mut Bootstrapped,
+    assembled: CommunityAssembledPassV1<'_>,
+    worker: &mut W,
+) -> Result<CommunityPassRunOutcomeV1, Error> {
+    assembled.with_run(|run| {
+        let world = &mut domain.world;
+        world.domain.run_pass(
+            &SEAL,
+            run,
+            CommunityPassAuthorityV1 {
+                lifecycle: &mut world.authority,
+                metadata: &mut domain.metadata,
+            },
+            worker,
+            &mut || true,
+        )
+    })
+}
+
+/// One call: assemble over `scene` reusing the retained observation, then
+/// run.
+fn drive<W: CommunityPassWorkerV1>(
+    case: &mut Case<'_>,
+    scene: &Scene,
+    worker: &mut W,
+) -> Fallible<Result<CommunityPassRunOutcomeV1, Error>> {
+    let observation = CommunityPassObservationSuppliedV1::Reused(reference());
+    let ran = assembled(case, scene, observation, |domain, assembled| {
+        assembled.map(|assembled| run_assembled(domain, assembled, worker))
+    })?;
+    match ran {
+        Ok(Some(outcome)) => Ok(outcome),
+        Ok(None) => Err("a due pass".into()),
+        Err(error) => Ok(Err(error)),
+    }
+}
+
+fn status(case: &Case<'_>) -> Option<CommunityPassStatusV1> {
+    case.domain.world.domain.pass_status(target(), OPERATION)
+}
+
+fn released(case: &Case<'_>) -> bool {
+    case.domain.world.domain.enter_context().is_ok()
+}
+
+/// Run `check` over a fresh case.
+fn scene(check: impl FnOnce(&mut Case<'_>) -> TestResult) -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    case.install(HORIZON, HORIZON);
+    check(&mut case)
+}
+
+#[test]
+fn every_due_member_runs_and_the_pass_stays_reserved() -> TestResult {
+    scene(|case| {
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let outcome = drive(case, &Scene::standard(), &mut worker)??;
+        let CommunityPassRunOutcomeV1::Workers(outputs) = outcome else {
+            return Err("workers".into());
+        };
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(worker.invoked(), [0, 1]);
+        assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
+        assert!(case.domain.world.domain.pass_is_live(target(), OPERATION));
+        assert!(released(case));
+        Ok(())
+    })
+}
+
+#[test]
+fn the_assembled_run_carries_the_derived_and_the_supplied_facts() -> TestResult {
+    scene(|case| {
+        let observation = CommunityPassObservationSuppliedV1::Reused(reference());
+        let facts = assembled(case, &Scene::standard(), observation, |_, assembled| {
+            assembled.ok_or("a due pass").map(|assembled| {
+                assembled.with_run(|run| {
+                    let input = &run.reserve.input;
+                    (
+                        run.requests.len(),
+                        input.pass.members.len(),
+                        input.pass.trace_rows,
+                        input.failure_reserve,
+                        input.reservation_sample_micros,
+                        input.request.requested_evidence_horizon,
+                        input.pass.trace_cohort_keys,
+                        run.plan.steps.len(),
+                        run.abort.control_operation_ids.len(),
+                        input.minted.is_none() && input.reused == Some(reference()),
+                    )
+                })
+            })
+        })??;
+        assert_eq!(
+            facts?,
+            (
+                2,
+                2,
+                3,
+                6,
+                SAMPLE,
+                1_001,
+                [[0x65; 16], [0x66; 16]],
+                2,
+                2,
+                true
+            )
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_failed_invocation_aborts_the_pass_under_the_assembled_scope() -> TestResult {
+    scene(|case| {
+        let mut worker =
+            CommunityFixtureWorkerV1::new().failing(0, CommunityFixtureFailureV1::Invocation);
+        let outcome = drive(case, &Scene::standard(), &mut worker)??;
+        let CommunityPassRunOutcomeV1::Aborted(receipt) = outcome else {
+            return Err("an Abort".into());
+        };
+        let abort = CommunityAbortV1::from_canonical_cbor(receipt.abort())?;
+        assert!(matches!(
+            abort.as_input().reason,
+            Reason::ValidatedInvocationFailure
+        ));
+        assert_eq!(status(case), Some(CommunityPassStatusV1::Aborted));
+        assert!(released(case));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_due_member_without_a_supplied_step_is_refused() -> TestResult {
+    scene(|case| {
+        let scene = Scene {
+            steps: vec![0],
+            ..Scene::standard()
+        };
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &scene, &mut worker)?;
+        assert_eq!(result.err(), Some(Error::InvalidBinding));
+        assert_eq!(status(case), None);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_timeline_with_no_selected_state_is_unavailable() -> TestResult {
+    scene(|case| {
+        let scene = Scene {
+            timeline: other_timeline(),
+            ..Scene::standard()
+        };
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &scene, &mut worker)?;
+        assert_eq!(result.err(), Some(Error::EvidenceUnavailable));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_domain_without_installed_horizons_is_unavailable() -> TestResult {
+    scene(|case| {
+        case.domain.world.domain.pass_horizons = None;
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &Scene::standard(), &mut worker)?;
+        assert_eq!(result.err(), Some(Error::EvidenceUnavailable));
+        assert_eq!(status(case), None);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_pass_with_a_stale_request_is_refused_by_the_planner() -> TestResult {
+    scene(|case| {
+        let scene = Scene {
+            request: CommunityPassRequestV1 {
+                reservation_sample_micros: HORIZON,
+                ..REQUEST
+            },
+            ..Scene::standard()
+        };
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &scene, &mut worker)?;
+        assert_eq!(result.err(), Some(Error::EvidenceExpired));
+        Ok(())
+    })
+}
+
+#[test]
+fn control_identities_that_clash_are_refused_before_anything_is_reserved() -> TestResult {
+    scene(|case| {
+        let scene = Scene {
+            control: vec![[0x71; 16], [0x71; 16]],
+            ..Scene::standard()
+        };
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &scene, &mut worker)?;
+        assert_eq!(result.err(), Some(Error::InvalidBinding));
+        assert_eq!(status(case), None);
+        assert!(released(case));
+        Ok(())
+    })
+}
+
+/// A native ref other than the retained observation, with one scope row.
+fn read_ref(case: &mut Case<'_>) -> Fallible<CommunityTypedInputRefV1<'static>> {
+    let native = CommunityNativeNodeReferenceV1 {
+        node_ordinal: 2,
+        ..reference()
+    };
+    let input = CommunityTypedInputRefV1::Native(native);
+    let row = CommunityScopeMemberV1 {
+        scope_reference: hash(0x44),
+        source_timeline: target(),
+        owner_reference: hash(0x45),
+        retention_lease_reference: hash(0x46),
+        not_after_micros: HORIZON,
+    };
+    case.domain
+        .world
+        .domain
+        .pass_states
+        .get_mut(&target())
+        .ok_or("state")?
+        .scope_rows
+        .insert(input.digest(), vec![row]);
+    Ok(input)
+}
+
+#[test]
+fn the_steps_refs_are_bound_with_the_rows_the_domain_reads_for_them() -> TestResult {
+    scene(|case| {
+        let held = read_ref(case)?;
+        let scene = Scene {
+            refs: vec![held, metadata(1)],
+            ..Scene::standard()
+        };
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let outcome = drive(case, &scene, &mut worker)??;
+        assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
+        Ok(())
+    })
+}
+
+/// The quote digest the planner gives the members over `sources`.
+fn budget_of(
+    case: &Case<'_>,
+    scene: &Scene,
+    sources: &CommunityObservationSourcesV1,
+) -> Fallible<Hash> {
+    let domain = &case.domain.world.domain;
+    let digests = member_digests(domain)?;
+    let members = members_of(&digests, scene, &scene.refs)?;
+    let read = domain.pass_read(target())?;
+    let installation = CommunityPassInstallationV1 {
+        profile: &case.profile,
+        state_limit_bytes: &STATE_LIMITS,
+    };
+    let CommunityPassPlanV1::Due(due) =
+        plan_community_pass_v1(domain, installation, read.view(), scene.request)?
+    else {
+        return Err("a due pass".into());
+    };
+    let quoted = due.quote(
+        domain,
+        &steps_of(&members),
+        CommunityPassObservationUseV1::Minted(sources),
+    )?;
+    Ok(quoted.quote().quote().digest())
+}
+
+/// A minting pass over `scene`, run with `worker`.
+fn mint(scene: &Scene) -> Fallible<(CommunityPassRunOutcomeV1, bool)> {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    case.install(HORIZON, HORIZON);
+    let (sources, plan) = minting_burn_as(&mut case, &rows, false)?;
+    let budget = budget_of(&case, scene, &sources)?;
+    let (input, publication) = minting_reserve(&mut case, &sources, (plan, budget))?;
+    let token = input.minted.ok_or("a token")?;
+    let observation =
+        CommunityPassObservationSuppliedV1::Minted(Box::new(CommunityPassMintedSuppliedV1 {
+            sources: &sources,
+            token,
+            publication,
+        }));
+    let mut worker = CommunityFixtureWorkerV1::new();
+    let outcome = assembled(&mut case, scene, observation, |domain, assembled| {
+        assembled.map(|assembled| run_assembled(domain, assembled, &mut worker))
+    })??
+    .ok_or("a due pass")??;
+    Ok((outcome, released(&case)))
+}
+
+#[test]
+fn a_minting_pass_reserves_its_materialization_and_runs_its_members() -> TestResult {
+    let (outcome, released) = mint(&Scene::standard())?;
+    assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
+    assert!(released);
+    Ok(())
+}
+
+#[test]
+fn a_member_that_consumes_the_minted_observation_binds_its_ref_first() -> TestResult {
+    let scene = Scene {
+        refs: vec![metadata(1)],
+        consumes: true,
+        ..Scene::standard()
+    };
+    let (outcome, released) = mint(&scene)?;
+    assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
+    assert!(released);
+    Ok(())
+}
