@@ -14,8 +14,10 @@ use pos_local_erasure_loader::deployment_trust::{
     DeploymentTrustErrorV1, RELEASE_TRUST_CREDENTIAL_NAME,
 };
 use pos_local_erasure_loader::{
-    LocalErasureLoadErrorV1, LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME,
-    LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME, MAX_LOCAL_ERASURE_BUNDLE_CREDENTIAL_BYTES,
+    LocalErasureLoadErrorV1, LocalErasureRecoveryV1, LocalErasureTrustSourceV1,
+    LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME, LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME,
+    MAX_LOCAL_ERASURE_BUNDLE_CREDENTIAL_BYTES, MAX_WORLD_BODIES_CREDENTIAL_BYTES,
+    WORLD_BODIES_CREDENTIAL_NAME,
 };
 use pos_runtime::{
     ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, LocalErasureCompositionErrorV1,
@@ -44,6 +46,7 @@ use crate::local_principal::{
 };
 use crate::mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1};
 use crate::startup::{open_recovered_erasure_host, GatewayHostStoreV1};
+use crate::world_bodies::{provision_world_bodies_on_host, recorded_world_bodies};
 use crate::Gateway;
 
 const PRINCIPAL_ID: &str = "01JC0GATEWAYQ0CA1PR1NC1PA1";
@@ -608,6 +611,11 @@ const fn receipted(lifecycle: Option<ErasureLifecycleV1>) -> bool {
     )
 }
 
+/// Whether the request exists and has no first receipt yet.
+const fn unreceipted(lifecycle: Option<ErasureLifecycleV1>) -> bool {
+    lifecycle.is_some() && !receipted(lifecycle)
+}
+
 /// The payload-free report names only the deferred count, and only when it
 /// differs from the previous wake's.
 #[test]
@@ -691,5 +699,117 @@ async fn the_driver_task_drives_a_submitted_request_end_to_end() -> TestResult {
         "the driver did not end cleanly after its executor stopped: {ended:?}"
     );
     driver.stop().await;
+    Ok(())
+}
+
+/// The `n`th world body the provisioning tests name.
+const fn body_ulid(n: u128) -> Ulid {
+    Ulid::from_parts(0, n)
+}
+
+/// The `count` world bodies the provisioning tests name.
+fn body_ids(count: u128) -> Vec<EntityId> {
+    (1..=count)
+        .map(|n| EntityId::from_ulid(body_ulid(n)))
+        .collect()
+}
+
+/// The world bodies document naming [`body_ids`] of `count`.
+fn bodies_document(count: u128) -> String {
+    let list = (1..=count)
+        .map(|n| format!("\"{}\"", body_ulid(n)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("schema_version = 1\nbodies = [{list}]\n")
+}
+
+/// Provision the `count` bodies of `world`'s identified store as the
+/// command does, from the credential directory `name` holding the world
+/// bodies credential and the three key-less trust credentials, and return
+/// the bodies recorded afterwards.
+fn provision_bodies(world: &World, name: &str, count: u128) -> TestResult<Vec<EntityId>> {
+    let text = bodies_document(count);
+    let directory = world.fixture.credentials(
+        name,
+        &[
+            (
+                LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME,
+                world.bundle.as_slice(),
+            ),
+            (
+                LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME,
+                world.signature.as_slice(),
+            ),
+            (
+                RELEASE_TRUST_CREDENTIAL_NAME,
+                world.deployment.release.as_bytes(),
+            ),
+            (WORLD_BODIES_CREDENTIAL_NAME, text.as_bytes()),
+        ],
+    )?;
+    let source = LocalErasureTrustSourceV1 {
+        credential_directory: Some(directory),
+        trust_state: world.deployment.state.clone(),
+    };
+    let (mut host, bytes) = LocalErasureRecoveryV1::open_host_with_credential(
+        StoreConfig::Sqlite {
+            path: world.fixture.path.clone(),
+        },
+        &source,
+        WORLD_BODIES_CREDENTIAL_NAME,
+        MAX_WORLD_BODIES_CREDENTIAL_BYTES,
+    )?;
+    assert_eq!(bytes.as_slice(), text.as_bytes());
+    provision_world_bodies_on_host(&mut host, std::str::from_utf8(&bytes)?)?;
+    Ok(recorded_world_bodies(&mut host)?)
+}
+
+/// Serve `world` again, drive its requests to their first receipt and stop,
+/// and return the lifecycle of `request` at the end.
+async fn finish_requests(
+    world: &World,
+    request: ErasureReferenceV1,
+) -> TestResult<Option<ErasureLifecycleV1>> {
+    let credentials = world.credentials("serve-again", &SIGNER_SEED, &[])?;
+    let erasure = LocalErasureServeV1::for_serve(Some(world.inputs(&credentials)))?;
+    let mut host = world.host(erasure.composition())?;
+    let started = erasure.start(&mut host);
+    let gateway = Gateway::new_with_erasure_host(host, None)?;
+    let (driver, _) = started.started.ok_or("a Local start has a driver")?;
+    assert_eq!(wake_once(&gateway.store, &Arc::new(driver), 0).await, 0);
+    let finished = lifecycle(&gateway, request).await?;
+    gateway.shutdown().await?;
+    drop(gateway);
+    Ok(finished)
+}
+
+/// An identified store provisions its world bodies from the full credential
+/// set.
+#[test]
+fn an_identified_store_provisions_world_bodies_with_every_credential() -> TestResult {
+    let world = erasure_world()?;
+    assert_eq!(provision_bodies(&world, "bodies-first", 2)?, body_ids(2));
+    assert_eq!(provision_bodies(&world, "bodies-second", 3)?, body_ids(3));
+    Ok(())
+}
+
+/// World bodies re-provision while an erasure request is active, and again
+/// once it has its first receipt; the latest record wins each time.
+#[tokio::test]
+async fn world_bodies_re_provision_while_an_erasure_is_active_and_once_finished() -> TestResult {
+    let Submitted {
+        _world: world,
+        gateway,
+        request,
+        ..
+    } = submitted()?;
+    let active = lifecycle(&gateway, request).await?;
+    assert!(unreceipted(active), "{active:?}");
+    gateway.shutdown().await?;
+    drop(gateway);
+    assert_eq!(provision_bodies(&world, "bodies-active", 3)?, body_ids(3));
+    let finished = finish_requests(&world, request).await?;
+    assert!(receipted(finished), "{finished:?}");
+    assert_eq!(provision_bodies(&world, "bodies-finished", 2)?, body_ids(2));
     Ok(())
 }
