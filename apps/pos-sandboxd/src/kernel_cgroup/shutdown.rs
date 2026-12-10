@@ -216,16 +216,46 @@ impl BoundAttemptCgroup {
         cancel: Option<&CancelSignal>,
     ) -> Result<AttemptCgroupEmptyObservation, AttemptShutdownError> {
         loop {
-            ensure_not_cancelled(cancel)?;
-            match self.observe_before(deadline) {
+            match self.killing_step(host, unit_name, deadline, cancel).await {
                 Err(AttemptShutdownError::Cgroup(AttemptCgroupError::StillPopulated)) => {}
                 result => return result,
             }
-            let kill = host.kill(unit_name.clone());
-            host_call(cancel, Instant::now() + EMPTY_POLL, kill).await?;
-            let _rekilled = self.kill_all();
             let _wake = timeout_at(deadline, sleep(EMPTY_POLL)).await;
         }
+    }
+
+    /// One observation; while the cgroup is populated, kill again and report
+    /// it still populated.
+    async fn killing_step<H: UnitHost + Sync>(
+        &mut self,
+        host: &H,
+        unit_name: &TransientServiceUnitName,
+        deadline: Instant,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<AttemptCgroupEmptyObservation, AttemptShutdownError> {
+        match self.observe_unless_cancelled(deadline, cancel) {
+            Err(AttemptShutdownError::Cgroup(AttemptCgroupError::StillPopulated)) => host_call(
+                cancel,
+                Instant::now() + EMPTY_POLL,
+                host.kill(unit_name.clone()),
+            )
+            .await
+            .and_then(|()| {
+                let _rekilled = self.kill_all();
+                Err(AttemptShutdownError::Cgroup(
+                    AttemptCgroupError::StillPopulated,
+                ))
+            }),
+            result => result,
+        }
+    }
+
+    fn observe_unless_cancelled(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<AttemptCgroupEmptyObservation, AttemptShutdownError> {
+        ensure_not_cancelled(cancel).and_then(|()| self.observe_before(deadline))
     }
 
     async fn wait_empty_before(
@@ -234,8 +264,7 @@ impl BoundAttemptCgroup {
         cancel: Option<&CancelSignal>,
     ) -> Result<AttemptCgroupEmptyObservation, AttemptShutdownError> {
         loop {
-            ensure_not_cancelled(cancel)?;
-            match self.observe_before(deadline) {
+            match self.observe_unless_cancelled(deadline, cancel) {
                 Err(AttemptShutdownError::Cgroup(AttemptCgroupError::StillPopulated)) => {}
                 result => return result,
             }

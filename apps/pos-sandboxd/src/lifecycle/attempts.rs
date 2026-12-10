@@ -704,14 +704,7 @@ where
         let settle_by = settle_deadline(Instant::now(), deadlines.shutdown().grace());
         async move {
             conclude_attempt(self.transport, progress, &unit, cgroup.as_ref(), settle_by).await;
-            if preserve_if_cancelled
-                .as_ref()
-                .is_some_and(CancelSignal::is_requested)
-            {
-                directory.quarantine();
-                return Err(AttemptCleanupError::ReconciliationRequired);
-            }
-            finish_with_cancel_option(
+            finish_unless_cancelled(
                 self.transport,
                 directory,
                 cgroup,
@@ -722,6 +715,33 @@ where
             .await
         }
     }
+}
+
+/// Clean up, unless cancellation that must preserve the attempt was requested.
+async fn finish_unless_cancelled<R: RootRelease>(
+    transport: &SystemdTransientUnitTransport,
+    directory: PreparedAttemptDirectory,
+    cgroup: Option<crate::BoundAttemptCgroup>,
+    root: Option<R>,
+    deadlines: AttemptCleanupDeadlines,
+    preserve_if_cancelled: Option<CancelSignal>,
+) -> Result<CompletedAttemptCleanup, AttemptCleanupError> {
+    if preserve_if_cancelled
+        .as_ref()
+        .is_some_and(CancelSignal::is_requested)
+    {
+        directory.quarantine();
+        return Err(AttemptCleanupError::ReconciliationRequired);
+    }
+    finish_with_cancel_option(
+        transport,
+        directory,
+        cgroup,
+        root,
+        deadlines,
+        preserve_if_cancelled,
+    )
+    .await
 }
 
 /// How long an unsettled unit's result may be read again before teardown.
@@ -1798,24 +1818,51 @@ async fn run_prepared<I: AdmittedInput, S: AttemptSteps<I>>(
         .reached()
         .and_then(|(_, evidence)| evidence.terminal_deadlines())
         .unwrap_or_else(|| budget.deadlines(Instant::now()));
+    let cleanup = clean_up(
+        steps,
+        &mut progress,
+        directory,
+        (cgroup, root, removal),
+        deadlines,
+        &cancel,
+    )
+    .await;
+    (progress, cleanup)
+}
+
+type Held<I, S> = (
+    Option<<S as AttemptSteps<I>>::Cgroup>,
+    Option<<I as AdmittedInput>::Root>,
+    Option<NetworkRemovalFailure>,
+);
+
+/// End an attempt: preserve it for reconciliation, or finish its cleanup.
+async fn clean_up<I: AdmittedInput, S: AttemptSteps<I>>(
+    steps: &S,
+    progress: &mut AttemptProgress<S::Started>,
+    directory: PreparedAttemptDirectory,
+    (cgroup, root, removal): Held<I, S>,
+    deadlines: AttemptCleanupDeadlines,
+    cancel: &CancelSignal,
+) -> Result<CompletedAttemptCleanup, AttemptLifecycleError> {
     let preserve_for_reconciliation = matches!(
-        &progress,
+        &*progress,
         AttemptProgress::Failed {
             cleanup: ExecuteFailureCleanup::PreserveForReconciliation,
             ..
         }
     ) || (cancel.is_requested()
-        && preserve_on_cancellation(&progress));
-    let cleanup = if preserve_for_reconciliation {
+        && preserve_on_cancellation(progress));
+    if preserve_for_reconciliation {
         directory.quarantine();
         Err(AttemptLifecycleError::Cleanup(
             AttemptCleanupError::ReconciliationRequired,
         ))
     } else {
-        let preserve_if_cancelled = preserve_on_cancellation(&progress).then(|| cancel.clone());
+        let preserve_if_cancelled = preserve_on_cancellation(progress).then(|| cancel.clone());
         steps
             .finish(
-                &mut progress,
+                progress,
                 directory,
                 cgroup,
                 root,
@@ -1825,8 +1872,7 @@ async fn run_prepared<I: AdmittedInput, S: AttemptSteps<I>>(
             .await
             .and_then(|completed| removal.map_or(Ok(completed), |failure| Err(failure.into())))
             .map_err(AttemptLifecycleError::from)
-    };
-    (progress, cleanup)
+    }
 }
 
 const fn preserve_on_cancellation<S>(progress: &AttemptProgress<S>) -> bool {

@@ -236,12 +236,7 @@ async fn gather<R: RootRelease>(
     };
     let stopped = stop_unit(transport, directory, cgroup, deadlines, cancel).await;
     let evidence = match stopped {
-        Ok(_) if cancel.is_some_and(CancelSignal::is_requested) => {
-            Err(AttemptCleanupError::ReconciliationRequired)
-        }
-        Ok(stopped) => release_root(directory, root, deadlines.released)
-            .await
-            .map(|released| (stopped, released)),
+        Ok(stopped) => release_after_stop(stopped, directory, root, deadlines, cancel).await,
         Err(error) => Err(error),
     };
     unfinished.finished = evidence.is_ok();
@@ -263,11 +258,24 @@ async fn stop_unit(
     if !directory.bound_cgroup_is(cgroup.identity()) {
         return Err(refused);
     }
-    let stopped = match cancel {
+    let stopped = teardown(transport, &mut cgroup, deadlines, cancel)
+        .await
+        .map(Some)
+        .map_err(|error| cleanup_failure(error, cancel));
+    stopped
+}
+
+async fn teardown(
+    transport: &SystemdTransientUnitTransport,
+    cgroup: &mut BoundAttemptCgroup,
+    deadlines: AttemptCleanupDeadlines,
+    cancel: Option<&CancelSignal>,
+) -> Result<SystemdAttemptUnitTeardownObservation, SystemdAttemptUnitTeardownError> {
+    match cancel {
         Some(cancel) => {
             transport
                 .stop_attempt_unit_with_cancel(
-                    &mut cgroup,
+                    cgroup,
                     deadlines.shutdown,
                     deadlines.unit_absent,
                     cancel,
@@ -276,19 +284,36 @@ async fn stop_unit(
         }
         None => {
             transport
-                .stop_attempt_unit(&mut cgroup, deadlines.shutdown, deadlines.unit_absent)
+                .stop_attempt_unit(cgroup, deadlines.shutdown, deadlines.unit_absent)
                 .await
         }
     }
-    .map(Some)
-    .map_err(|error| {
-        if cancel.is_some_and(CancelSignal::is_requested) {
-            AttemptCleanupError::ReconciliationRequired
-        } else {
-            AttemptCleanupError::from(error)
-        }
-    });
-    stopped
+}
+
+fn cleanup_failure(
+    error: SystemdAttemptUnitTeardownError,
+    cancel: Option<&CancelSignal>,
+) -> AttemptCleanupError {
+    if cancel.is_some_and(CancelSignal::is_requested) {
+        AttemptCleanupError::ReconciliationRequired
+    } else {
+        AttemptCleanupError::from(error)
+    }
+}
+
+async fn release_after_stop<R: RootRelease>(
+    stopped: Option<SystemdAttemptUnitTeardownObservation>,
+    directory: &PreparedAttemptDirectory,
+    root: Option<R>,
+    deadlines: AttemptCleanupDeadlines,
+    cancel: Option<&CancelSignal>,
+) -> Result<Evidence, AttemptCleanupError> {
+    if cancel.is_some_and(CancelSignal::is_requested) {
+        return Err(AttemptCleanupError::ReconciliationRequired);
+    }
+    release_root(directory, root, deadlines.released)
+        .await
+        .map(|released| (stopped, released))
 }
 
 async fn release_root<R: RootRelease>(

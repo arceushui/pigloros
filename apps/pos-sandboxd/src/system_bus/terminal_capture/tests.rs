@@ -571,6 +571,10 @@ impl FixtureProcesses {
         .map_err(std::io::Error::other)
     }
 
+    pub(crate) fn helper_is_running(&mut self) -> std::io::Result<bool> {
+        self.helper.0.try_wait().map(|status| status.is_none())
+    }
+
     pub(crate) fn fail_unpin(&self) {
         self.fail_unpin.store(true, Ordering::Release);
     }

@@ -404,16 +404,47 @@ impl SystemdTransientUnitTransport {
         release: &ReleaseOutcome,
         cutoff: Instant,
     ) -> Result<TerminalHelperState, TerminalCaptureError> {
+        match self
+            .exited_stop_post(started, cgroup, attempt, release, cutoff)
+            .await?
+        {
+            Ok(found) => {
+                self.hold_helper(started, cgroup, attempt, found, cutoff)
+                    .await
+            }
+            Err(state) => Ok(state),
+        }
+    }
+
+    async fn exited_stop_post<'a>(
+        &self,
+        started: &SystemdVerifiedStart,
+        cgroup: &BoundAttemptCgroup,
+        attempt: &AdmittedAttempt,
+        release: &'a ReleaseOutcome,
+        cutoff: Instant,
+    ) -> Result<Result<ExitedStopPost<'a>, TerminalHelperState>, TerminalCaptureError> {
         let (released, invocation) =
             verify_release(started, cgroup, attempt, cgroup.identity(), release)?;
         if !released.main_has_exited()? {
-            return Ok(TerminalHelperState::Pending);
+            return Ok(Err(TerminalHelperState::Pending));
         }
-        let observation = match by(cutoff, self.read_stop_post_state(started, invocation)).await?? {
-            StopPostState::Pending => return Ok(TerminalHelperState::Pending),
-            StopPostState::Ended => return Ok(TerminalHelperState::Ended),
-            StopPostState::Observed(observation) => observation,
-        };
+        let observed = by(cutoff, self.read_stop_post_state(started, invocation)).await??;
+        Ok(match observed {
+            StopPostState::Pending => Err(TerminalHelperState::Pending),
+            StopPostState::Ended => Err(TerminalHelperState::Ended),
+            StopPostState::Observed(observation) => Ok((released, invocation, observation)),
+        })
+    }
+
+    async fn hold_helper(
+        &self,
+        started: &SystemdVerifiedStart,
+        cgroup: &BoundAttemptCgroup,
+        attempt: &AdmittedAttempt,
+        (released, invocation, observation): ExitedStopPost<'_>,
+        cutoff: Instant,
+    ) -> Result<TerminalHelperState, TerminalCaptureError> {
         let kernel = open_helper_kernel(cgroup, released, attempt, observation, cutoff).await?;
         let verified = VerifiedTerminalHelper {
             manager: self.clone(),
@@ -426,6 +457,8 @@ impl SystemdTransientUnitTransport {
         rechecked.map(|()| TerminalHelperState::Held(verified))
     }
 }
+
+type ExitedStopPost<'a> = (&'a ObservedUnit, [u8; 16], SystemdStopPostObservation);
 
 fn verify_release<'a>(
     started: &SystemdVerifiedStart,

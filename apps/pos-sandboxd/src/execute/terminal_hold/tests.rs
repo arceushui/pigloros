@@ -2249,6 +2249,74 @@ async fn a_cgroup_that_never_empties_fails_the_settlement_at_its_deadline() -> T
 }
 
 #[tokio::test]
+async fn a_helper_that_cannot_be_captured_is_not_retired_or_timed() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    processes.exit_payload()?;
+    let now = Instant::now();
+    let deadlines = TerminalDeadlines::bounded(now, budget()?, now + LIMIT);
+    let helper = require_held(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, now + LIMIT)
+            .await?,
+    )?;
+    std::fs::remove_file(processes.cgroup_file("pids.events.local"))?;
+    assert!(matches!(
+        capture_helper(
+            helper,
+            deadlines,
+            #[cfg(feature = "test-support")]
+            "attempt.service",
+        )
+        .await,
+        Err(TerminalCaptureError::Cgroup(_))
+    ));
+    assert!(processes.helper_is_running()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exhausted_capture_schedule_is_a_deadline_before_any_capture() -> TestResult {
+    let TerminalFixture {
+        manager,
+        started,
+        cgroup,
+        attempt,
+        release,
+        mut processes,
+    } = terminal_fixture(INVOCATION, false).await?;
+    processes.exit_payload()?;
+    let helper = require_held(
+        manager
+            .terminal_helper(
+                &started,
+                &cgroup,
+                &attempt,
+                &release,
+                Instant::now() + LIMIT,
+            )
+            .await?,
+    )?;
+    assert!(matches!(
+        capture_helper(
+            helper,
+            exhausted()?,
+            #[cfg(feature = "test-support")]
+            "attempt.service",
+        )
+        .await,
+        Err(TerminalCaptureError::Deadline)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_settled_timeout_needs_the_stop_post_active_exit_as_well() -> TestResult {
     let TerminalFixture {
         manager,

@@ -1129,6 +1129,7 @@ fn rqe1_terminal_hold_requires_an_exact_request() -> TestResult {
         }
         let launcher = "/.pigloros/release-launcher";
         for (name, value) in [
+            ("ExecStopPost", DbusValue::U64(1)),
             ("ExecStopPost", DbusValue::Commands(Vec::new())),
             (
                 "ExecStopPost",
