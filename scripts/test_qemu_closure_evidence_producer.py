@@ -730,9 +730,10 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual((case / "leftovers").read_text(), "clean\n")
         self.assertIn("stager exit status 4\n", (case / "execute-stderr").read_text())
         # The units' journal is kept beside the driver's own stderr, for a case that never ran.
-        self.assertIn("journal line of --boot --no-pager --output=short-monotonic --unit="
-                      "piglor-sandbox-runtime.service --unit=pigloros-attempt-*",
-                      (case / "execute-stderr").read_text())
+        self.assertRegex((case / "execute-stderr").read_text(),
+                         r"journal line of --boot --since=@[0-9]+\.[0-9]{6} --no-pager "
+                         r"--output=short-monotonic --unit=piglor-sandbox-runtime\.service "
+                         r"--unit=pigloros-attempt-\*")
         # The unit is stopped after the exchange and the runtime root is removed again.
         steps = [line.split()[0] + " " + " ".join(line.split()[1:2]) for line in calls]
         self.assertLess(steps.index("systemd-run --quiet"), steps.index("pos-sandboxd-conformance execute"))

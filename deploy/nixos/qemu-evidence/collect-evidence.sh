@@ -154,8 +154,8 @@ DEVICE_POLLS=60
 # file that the judge reads (scripts/check_provider_conformance.py MAX_EVIDENCE_BYTES).
 STAGE_POLLS=1200
 EVIDENCE_LIMIT=65536
-# The most bytes of the runtime and attempt units' journal that execute-stderr keeps: the newest
-# lines, which show the path that failed.
+# The most bytes of the case's runtime and attempt unit journal that execute-stderr keeps: the
+# newest lines, which show the path that failed.
 JOURNAL_LIMIT=16384
 
 # The provider's empty private runtime directories, as its startup leaves them.
@@ -689,13 +689,14 @@ keep_diagnostics_with_first_attempt() { # DIR
 provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS ARGUMENT...
   local ceilings=("${@:2:5}") attempts="$7" arguments=("${@:8}")
   local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
-  local status=0 execute=0 start since before option defect concurrent="" binary driver_runs=0
+  local status=0 execute=0 start since before began option defect concurrent="" binary driver_runs=0
   # The id names a directory, and the judge refuses any other name.
   if [[ ! $1 =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
     printf 'provider_case: %q is not a case id\n' "$1" >&2
     return 1
   fi
   mkdir -p "${dir}"
+  began="$(date +%s.%6N)"
   IFS=$'\t' read -r option defect < <(case_options "$1") || true
   # A case of several attempts runs them all against one runtime: each attempt gets its own export
   # directory, and the driver runs them at once.
@@ -784,10 +785,11 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   # journal lines or the stager's status line.
   cap_evidence "${dir}/execute-stderr" $((EVIDENCE_LIMIT - JOURNAL_LIMIT))
   journalctl --sync || true
-  { journalctl --boot --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" \
-    --unit='pigloros-attempt-*' || true; } | tail -n 300 | tail -c "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
+  { journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
+    --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
+    | tail -n 300 | tail -c "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
   # The newest stdout and stderr of the runtime and attempt units.
-  { journalctl --boot --no-pager --output=cat _TRANSPORT=stdout \
+  { journalctl --boot --since="@${began}" --no-pager --output=cat _TRANSPORT=stdout \
     --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
     | tail -n 2000 | tail -c "${EVIDENCE_LIMIT}" >"${dir}/runtime-output"
   printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
