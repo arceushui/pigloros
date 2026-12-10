@@ -287,17 +287,6 @@ fn attempt_writer_reports_header_capability_and_artifact_frame_failures() {
 }
 
 #[test]
-fn attempt_writer_reports_header_frame_failure() {
-    let writer = FailAfterWrites {
-        successful_writes_remaining: 0,
-    };
-    assert_eq!(
-        write_attempt(writer, &attempt()),
-        Err(TransportError::InvalidEncoding)
-    );
-}
-
-#[test]
 fn attempt_writer_reports_artifact_frame_failures() {
     let writer = FailAfterWrites {
         successful_writes_remaining: 6,
