@@ -2,16 +2,15 @@
 //!
 //! A host Timeline is a root that only the host creates, under an identity
 //! no client can claim: the Local Principal's Consent Timeline and its
-//! authority Timeline, the `decision-previews` Timeline (ADR-140 P10), the
-//! `exports` Timeline (ADR-142 P22), and the Erasure Host Timeline (ELHT1)
-//! once `provision-local-erasure` has recorded the store's erasure store
-//! identity. No client route reaches one: a read, a signal or action
-//! append and a Fork-admission parent naming one are answered exactly as
-//! for a Timeline the store does not hold, and none of them counts against
-//! the client root-Timeline ceiling. The
-//! `decision-previews` and `exports` identities are listed whether or not
-//! the store holds them yet; neither is an ELB1 host Timeline (ADR-140 C17,
-//! ADR-142 C7).
+//! authority Timeline, the `decision-previews` Timeline, the
+//! `exports` Timeline, the `world-bodies` Timeline, and the
+//! Erasure Host Timeline (ELHT1) once `provision-local-erasure` has recorded
+//! the store's erasure store identity. No client route reaches one: a read,
+//! a signal or action append and a Fork-admission parent naming one are
+//! answered exactly as for a Timeline the store does not hold, and none of
+//! them counts against the client root-Timeline ceiling. The
+//! `decision-previews`, `exports` and `world-bodies` identities are listed
+//! whether or not the store holds them yet; none is an ELB1 host Timeline.
 //!
 //! The set is read once, when the Gateway's executor takes ownership of the
 //! host. The erasure store identity is write-once and only
@@ -26,6 +25,7 @@ use pos_runtime::ErasureExecutionHostV1;
 
 use crate::{
     decision_preview::decision_previews_timeline, subject_export::subject_exports_timeline,
+    world_bodies::world_bodies_timeline,
 };
 
 /// The host Timelines of one store.
@@ -60,6 +60,7 @@ impl HostTimelinesV1 {
             local_principal_authority_timeline(),
             decision_previews_timeline(),
             subject_exports_timeline(),
+            world_bodies_timeline(),
         ]
         .into_iter()
         .chain(self.erasure_host)
@@ -84,8 +85,8 @@ mod tests {
     fn contains_exactly_the_listed_roots() {
         let erasure_host = TimelineId::new();
         for (host_timelines, count) in [
-            (HostTimelinesV1::new(None), 4),
-            (HostTimelinesV1::new(Some(erasure_host)), 5),
+            (HostTimelinesV1::new(None), 5),
+            (HostTimelinesV1::new(Some(erasure_host)), 6),
         ] {
             let roots = host_timelines.roots();
             assert_eq!(roots.len(), count);
