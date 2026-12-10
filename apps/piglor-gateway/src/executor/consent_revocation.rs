@@ -95,6 +95,7 @@ fn restore_catch_up(
     authority: &ConsentAuthority,
     timeline: TimelineId,
     read: ConsentCatchUp,
+    reserved: Option<&ConsentRevokedV1>,
 ) -> Result<(), Refusal> {
     read.map_or_else(
         || {
@@ -107,7 +108,7 @@ fn restore_catch_up(
                 .map_err(|_| Refusal::Indeterminate)
                 .and_then(|entries| {
                     authority
-                        .restore_from_history_entries(timeline, &entries)
+                        .restore_reserving(timeline, &entries, reserved)
                         .map_err(|_| Refusal::Indeterminate)
                 })
         },
@@ -163,24 +164,14 @@ impl HostPort<'_> {
         }
     }
 
-    fn catch_up_timeline(&mut self, timeline: TimelineId) -> Result<(), Refusal> {
+    fn catch_up_timeline(
+        &mut self,
+        timeline: TimelineId,
+        reserved: Option<&ConsentRevokedV1>,
+    ) -> Result<(), Refusal> {
         host_catch_up(self.host, Some(self.authority), timeline, catch_up_bounds())
             .map_err(Refusal::from)
-            .and_then(|read| restore_catch_up(self.authority, timeline, read))
-    }
-
-    fn reserve_again(&self, successor: &PendingConsentRevocationV1) {
-        let request = successor.request;
-        let reserved = ConsentRevokedV1 {
-            subject_id: request.subject_id,
-            grantee_id: request.grantee_id,
-            grant_seq: request.grant_seq,
-            fence_seq: successor.requested_fence.saturating_sub(1),
-        };
-        drop(
-            self.authority
-                .record_revocation_on_timeline(request.timeline, &reserved),
-        );
+            .and_then(|read| restore_catch_up(self.authority, timeline, read, reserved))
     }
 
     fn quarantined(&self) -> CoreError {
@@ -189,14 +180,14 @@ impl HostPort<'_> {
     }
 
     fn frozen_commit(&self, timeline: TimelineId) -> CoreError {
-        if restore_catch_up(self.authority, timeline, None).is_ok() {
+        if restore_catch_up(self.authority, timeline, None, None).is_ok() {
             return CoreError::Storage(COMMITTED_ON_FROZEN.to_owned());
         }
         self.quarantined()
     }
 
     fn resynced(&mut self, timeline: TimelineId, message: &str) -> CoreError {
-        if self.catch_up_timeline(timeline).is_ok() {
+        if self.catch_up_timeline(timeline, None).is_ok() {
             return CoreError::Storage(message.to_owned());
         }
         self.quarantined()
@@ -242,8 +233,14 @@ impl ConsentRevocationPortV1 for HostPort<'_> {
     }
 
     fn catch_up(&mut self, successor: &PendingConsentRevocationV1) -> Result<(), Refusal> {
-        self.catch_up_timeline(successor.request.timeline)
-            .map(|()| self.reserve_again(successor))
+        let request = successor.request;
+        let reserved = ConsentRevokedV1 {
+            subject_id: request.subject_id,
+            grantee_id: request.grantee_id,
+            grant_seq: request.grant_seq,
+            fence_seq: successor.requested_fence.saturating_sub(1),
+        };
+        self.catch_up_timeline(request.timeline, Some(&reserved))
     }
 
     fn install_reservation(&mut self, requested_fence: u64) {
