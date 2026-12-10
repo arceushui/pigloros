@@ -44,6 +44,27 @@ impl SqliteStore {
                 }
             })
     }
+
+    /// Plant one fence row of the exact `timeline` on this store's own
+    /// connection, so the store's inventory data version stays unchanged.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when the row cannot be written.
+    pub fn plant_erasure_fence_row_for_test(
+        &self,
+        timeline: TimelineId,
+        lifecycle_code: i64,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
+                 VALUES ('{timeline}', x'{request}', {lifecycle_code});
+                 PRAGMA ignore_check_constraints = OFF;",
+                request = "07".repeat(32)
+            ))
+            .map_err(Self::into_storage_error)
+    }
 }
 
 #[cfg(test)]

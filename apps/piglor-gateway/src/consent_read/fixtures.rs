@@ -226,20 +226,14 @@ pub(crate) const FROZEN_ROW: Option<i64> = Some(2);
 pub(crate) const UNREADABLE_ROW: Option<i64> = Some(9);
 
 #[cfg(target_os = "linux")]
-/// Plant one B6 fence row for `timeline` in the store file at `path`.
+/// Plant one B6 fence row for `timeline` on the host's own store connection.
 pub(crate) fn plant_fence_row(
-    path: &str,
+    host: &mut pos_runtime::ErasureExecutionHostV1,
     timeline: TimelineId,
     lifecycle: Option<i64>,
 ) -> TestResult {
-    let Some(lifecycle) = lifecycle else {
-        return Ok(());
-    };
-    let request = "07".repeat(32);
-    rusqlite::Connection::open(path)?.execute_batch(&format!(
-        "PRAGMA ignore_check_constraints = ON;
-         INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
-         VALUES ('{timeline}', x'{request}', {lifecycle});"
-    ))?;
+    if let Some(lifecycle) = lifecycle {
+        host.plant_fence_row_for_test(timeline, lifecycle)?;
+    }
     Ok(())
 }

@@ -36,12 +36,10 @@ fn frozen_gateway(lifecycle: Option<i64>) -> TestResult<Frozen> {
     let timeline = ledger.timeline;
     drop(ledger);
     let limits = ErasureRecoveryLimitsV1::compiled_maximum();
-    let host = ErasureExecutionHostV1::open_verified_empty(
-        StoreConfig::Sqlite { path: path.clone() },
-        limits,
-    )?;
+    let mut host =
+        ErasureExecutionHostV1::open_verified_empty(StoreConfig::Sqlite { path }, limits)?;
     host.freeze_timeline_for_test(timeline);
-    plant_fence_row(&path, timeline, lifecycle)?;
+    plant_fence_row(&mut host, timeline, lifecycle)?;
     Ok(Frozen {
         gateway: Gateway::unprotected_for_harness(host)?,
         timeline,

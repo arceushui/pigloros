@@ -16,12 +16,10 @@ fn frozen_executor(
     let (directory, path) = sqlite_target()?;
     let timeline = sqlite_timeline(&path, OWNER)?;
     let limits = ErasureRecoveryLimitsV1::compiled_maximum();
-    let host = ErasureExecutionHostV1::open_verified_empty(
-        StoreConfig::Sqlite { path: path.clone() },
-        limits,
-    )?;
+    let mut host =
+        ErasureExecutionHostV1::open_verified_empty(StoreConfig::Sqlite { path }, limits)?;
     host.freeze_timeline_for_test(timeline);
-    plant_fence_row(&path, timeline, lifecycle)?;
+    plant_fence_row(&mut host, timeline, lifecycle)?;
     let (authority, permit) = ConsentAuthority::new_with_permit();
     Ok((
         StoreExecutor::new_with_erasure_host(host, permit)?,
@@ -68,21 +66,5 @@ async fn an_unreadable_fence_row_stays_a_refusal() -> TestResult {
     assert!(catch_up.is_err());
     assert!(!is_access_frozen(&catch_up));
     assert!(executor.shutdown().await.is_ok());
-    Ok(())
-}
-
-#[test]
-fn the_host_reads_the_planted_row() -> TestResult {
-    let (_directory, path) = sqlite_target()?;
-    let timeline = sqlite_timeline(&path, OWNER)?;
-    let limits = ErasureRecoveryLimitsV1::compiled_maximum();
-    let mut host = ErasureExecutionHostV1::open_verified_empty(
-        StoreConfig::Sqlite { path: path.clone() },
-        limits,
-    )?;
-    plant_fence_row(&path, timeline, FROZEN_ROW)?;
-    let mut sender = host.read_sender()?;
-    let found = sender.timeline_has_fence_rows(timeline);
-    assert_eq!(found, Ok(true), "{found:?}");
     Ok(())
 }

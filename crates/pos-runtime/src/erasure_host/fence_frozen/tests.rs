@@ -28,3 +28,9 @@ fn a_stale_sender_is_refused() -> Result<(), ErasureHostErrorV1> {
     );
     Ok(())
 }
+
+#[test]
+fn planting_a_row_in_a_memory_store_is_accepted() -> Result<(), ErasureHostErrorV1> {
+    let mut host = memory_host()?;
+    host.plant_fence_row_for_test(TimelineId::new(), 2)
+}
