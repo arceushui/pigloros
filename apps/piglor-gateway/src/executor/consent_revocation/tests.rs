@@ -632,6 +632,24 @@ fn a_missing_committed_event_quarantines_the_authority() {
 }
 
 #[test]
+fn a_resync_that_cannot_read_the_timeline_quarantines_the_authority() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let mut host = world.bound_host(permit);
+    let mut port = host_port(&mut host, &authority, generation(), (permit, None));
+    let error = port.resynced(TimelineId::new(), "unread");
+    assert!(matches!(
+        error,
+        CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Quarantined)
+    ));
+    assert_eq!(
+        authority.state(),
+        ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+    );
+}
+
+#[test]
 fn a_frozen_catch_up_fences_the_held_grant() {
     let world = world();
     let authority = leased();
