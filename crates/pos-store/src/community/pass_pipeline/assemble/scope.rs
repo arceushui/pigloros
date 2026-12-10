@@ -12,6 +12,7 @@ use pos_core::community_lifecycle::{
     CommunityTypedInputRefsV1,
 };
 use pos_core::{Hash, TimelineId};
+use zeroize::Zeroizing;
 
 use super::super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::super::pass_planner::{
@@ -71,16 +72,26 @@ const fn provenance_input<'r>(
     }
 }
 
-/// The canonical encoding of a CPV1 over `input` alone, which orders refs as
-/// the CPV1 does.
-fn sort_key(frame: &ScopeFrameV1, input: CommunityTypedInputRefV1<'_>) -> Result<Vec<u8>, Error> {
-    let single = [input];
+/// The canonical CPV1 over `refs` alone.
+fn cpv1_over(
+    frame: &ScopeFrameV1,
+    refs: &[CommunityTypedInputRefV1<'_>],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     CommunityOriginalProvenanceV1::new(provenance_input(
         frame,
         (frame.identity, frame.identity),
-        &single,
+        refs,
     ))
-    .map(|provenance| provenance.to_canonical_cbor().to_vec())
+    .map(|provenance| provenance.to_canonical_cbor())
+}
+
+/// The ref's own encoding inside a one-ref CPV1, less its array head: the
+/// bytes the CPV1 orders refs by. `empty` is the CPV1 over no refs, which
+/// shares the one-ref CPV1's bytes before and after the refs array.
+fn ordering_bytes<'b>(one: &'b [u8], empty: &[u8]) -> &'b [u8] {
+    let before = empty.iter().zip(one).take_while(|(a, b)| a == b).count();
+    let after = empty.len() - before - 1;
+    &one[before + 2..one.len() - after]
 }
 
 impl<'a> ScopedRefsV1<'a> {
@@ -142,14 +153,19 @@ impl<'a> ScopedRefsV1<'a> {
         &self,
         frame: &ScopeFrameV1,
     ) -> Result<Vec<CommunityTypedInputRefV1<'a>>, Error> {
-        self.refs
+        let keyed = self
+            .refs
             .iter()
-            .map(|input| sort_key(frame, *input).map(|key| (key, *input)))
-            .collect::<Result<Vec<_>, Error>>()
-            .map(|mut keyed| {
-                keyed.sort_by(|left, right| left.0.cmp(&right.0));
+            .map(|input| cpv1_over(frame, &[*input]).map(|one| (one, *input)))
+            .collect::<Result<Vec<_>, Error>>();
+        cpv1_over(frame, &[]).and_then(|empty| {
+            keyed.map(|mut keyed| {
+                keyed.sort_by(|left, right| {
+                    ordering_bytes(&left.0, &empty).cmp(ordering_bytes(&right.0, &empty))
+                });
                 keyed.into_iter().map(|(_, input)| input).collect()
             })
+        })
     }
 
     /// The canonical CBQ1, CSB1 and CPV1 of the pass.

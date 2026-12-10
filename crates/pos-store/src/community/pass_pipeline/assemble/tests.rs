@@ -6,7 +6,7 @@ use pos_core::community_lifecycle::{
     CommunityPreparedInvocationInputV1, CommunityProfileMemberV1, CommunityScopeMemberV1,
     CommunityTypedInputRefV1, TimelinePositionV1,
 };
-use pos_core::{AuthorityTrustRootSealV1, Hash, TimelineId};
+use pos_core::{AuthorityTrustRootSealV1, ErasureArtifactClassV1, Hash, TimelineId};
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
 
 use super::super::tests::{limits, prepared};
@@ -369,7 +369,14 @@ fn read_ref(case: &mut Case<'_>, node: u32) -> Fallible<CommunityTypedInputRefV1
         node_ordinal: node,
         ..reference()
     };
-    let input = CommunityTypedInputRefV1::Native(native);
+    register(case, CommunityTypedInputRefV1::Native(native))
+}
+
+/// `input` with one scope row the domain reads for it.
+fn register(
+    case: &mut Case<'_>,
+    input: CommunityTypedInputRefV1<'static>,
+) -> Fallible<CommunityTypedInputRefV1<'static>> {
     let row = CommunityScopeMemberV1 {
         scope_reference: hash(0x44),
         source_timeline: target(),
@@ -533,6 +540,34 @@ fn members_with_refs_in_descending_order_are_bound_in_canonical_order() -> TestR
         let scene = Scene {
             refs: vec![high],
             alt: vec![low],
+            ..Scene::standard()
+        };
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let outcome = drive_reused(case, &scene, &mut worker)??;
+        assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
+        Ok(())
+    })
+}
+
+#[test]
+fn refs_of_every_kind_are_bound_in_the_order_the_cpv1_requires() -> TestResult {
+    scene(|case| {
+        let artifact = register(
+            case,
+            CommunityTypedInputRefV1::Artifact {
+                owner_reference: hash(20),
+                artifact_class: ErasureArtifactClassV1::TimelineReplay,
+                artifact_digest: hash(21),
+                registration_address: hash(22),
+                source_scope_binding_digest: hash(23),
+            },
+        )?;
+        let genesis = CommunityTypedInputRefV1::SourceGenesis {
+            timeline: target(),
+            genesis_chain_hash: hash(30),
+        };
+        let scene = Scene {
+            refs: vec![genesis, metadata(1), artifact],
             ..Scene::standard()
         };
         let mut worker = CommunityFixtureWorkerV1::new();
