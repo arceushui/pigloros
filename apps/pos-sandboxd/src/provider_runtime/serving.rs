@@ -525,9 +525,16 @@ impl<'a> Responder<'a> {
     fn respond(&self, stream: &UnixStream, accepted: Instant) -> bool {
         self.revocation.observer().advance(EXECUTE_CLOSED);
         let deadline = exchange_deadline(accepted);
+        let outcome = self
+            .revocation
+            .respond(&mut Deadlined::until(stream, deadline), deadline);
+        #[cfg(feature = "test-support")]
+        crate::report(&format!(
+            "control-exchange timing: {outcome:?} since accept {:?}",
+            accepted.elapsed()
+        ));
         matches!(
-            self.revocation
-                .respond(&mut Deadlined::until(stream, deadline), deadline),
+            outcome,
             ExchangeOutcome::Acknowledged | ExchangeOutcome::Resent
         )
     }
