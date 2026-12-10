@@ -8,7 +8,11 @@ use pos_store::StoreConfig;
 
 fn frozen_executor(
     lifecycle: Option<i64>,
-) -> TestResult<(StoreExecutor, TimelineId, tempfile::TempDir)> {
+) -> TestResult<(
+    StoreExecutor,
+    TimelineId,
+    (ConsentAuthority, tempfile::TempDir),
+)> {
     let (directory, path) = sqlite_target()?;
     let timeline = sqlite_timeline(&path, OWNER)?;
     let limits = ErasureRecoveryLimitsV1::compiled_maximum();
@@ -18,11 +22,11 @@ fn frozen_executor(
     )?;
     host.freeze_timeline_for_test(timeline);
     plant_fence_row(&path, timeline, lifecycle)?;
-    let permit = ConsentAuthority::new_with_permit().1;
+    let (authority, permit) = ConsentAuthority::new_with_permit();
     Ok((
         StoreExecutor::new_with_erasure_host(host, permit)?,
         timeline,
-        directory,
+        (authority, directory),
     ))
 }
 

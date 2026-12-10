@@ -123,10 +123,14 @@ async fn a_revocation_on_a_frozen_timeline_reports_the_freeze() -> TestResult {
         .gateway
         .issue_consent_revocation(&frozen.timeline.to_string(), revocation)
         .await;
-    assert!(matches!(
-        refused,
-        Err(GatewayError::Store(CoreError::ErasureAccessFrozen))
-    ));
+    assert!(
+        matches!(
+            refused,
+            Err(GatewayError::Store(CoreError::ErasureAccessFrozen))
+        ),
+        "{:?}",
+        refused.as_ref().map(|_| ())
+    );
     drop(frozen);
     Ok(())
 }
