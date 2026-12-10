@@ -572,6 +572,32 @@ fn a_state_of_another_generation_is_not_admitted_by_the_initialization() -> Test
     })
 }
 
+#[test]
+fn an_initialization_is_admitted_for_its_own_timeline_only() -> TestResult {
+    scene(|case| {
+        let domain = &mut case.domain.world.domain;
+        let generation = domain.pass_states.get(&target()).ok_or("state")?.generation;
+        let key = *domain
+            .initializations
+            .keys()
+            .next()
+            .ok_or("an initialization")?;
+        let moved = domain
+            .initializations
+            .remove(&key)
+            .ok_or("an initialization")?;
+        domain
+            .initializations
+            .insert((other_timeline(), key.1), moved);
+        let own = domain.admitting_initialization(target(), generation);
+        assert_eq!(own.err(), Some(Error::EvidenceUnavailable));
+        assert!(domain
+            .admitting_initialization(other_timeline(), generation)
+            .is_ok());
+        Ok(())
+    })
+}
+
 fn key(generation: u8, ordinal: u64) -> Fallible<CommunityPassKeyV1> {
     Ok(CommunityPassKeyV1::new(
         target(),

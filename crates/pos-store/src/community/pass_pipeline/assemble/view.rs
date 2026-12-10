@@ -105,7 +105,7 @@ impl MemoryCommunityDomainV1 {
             .map(|groups| groups.into_iter().flatten().collect())
     }
 
-    fn admitting_initialization(
+    pub(super) fn admitting_initialization(
         &self,
         timeline: TimelineId,
         generation: [u8; 16],
