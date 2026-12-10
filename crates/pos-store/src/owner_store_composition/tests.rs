@@ -18,8 +18,9 @@ use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rusqlite::Connection;
 
 use super::{
-    dispose, DispositionV1, OwnerStoreCompositionErrorV1, OwnerStoreOpenRefusalV1,
-    OwnerStoreRootGuardV1, OwnerStoreUnstartedV1, PendingV1, RetirementSlotV1, RETIREMENT_SLOT,
+    dispose, release_retired_roots_in, DispositionV1, OwnerStoreCompositionErrorV1,
+    OwnerStoreOpenRefusalV1, OwnerStoreRootGuardV1, OwnerStoreUnstartedV1, PendingV1,
+    RetirementSlotV1, RETIREMENT_SLOT,
 };
 use crate::owner_store_admission::OwnerStoreAdmissionV1;
 use crate::owner_store_binding::{
@@ -828,5 +829,35 @@ fn a_retired_guard_keeps_its_place_in_the_slot() -> TestResult {
     let composed = lock()?.open(fixture.context())?;
     composed.store.close()?;
     assert_eq!(lock().err(), Some(UNAVAILABLE));
+    Ok(())
+}
+
+#[test]
+fn releasing_the_retired_roots_of_a_directory_frees_its_locks_and_places() -> TestResult {
+    static SLOT: RetirementSlotV1 = RetirementSlotV1::new(2);
+    let fixtures = [installed()?, installed()?];
+    let lock =
+        |fixture: &Fixture| OwnerStoreRootGuardV1::lock(&SLOT, fixture.path(), MAIN, Shared, false);
+    for fixture in &fixtures {
+        lock(fixture)?.open(fixture.context())?.store.close()?;
+    }
+    assert_eq!(lock(&fixtures[0]).err(), Some(UNAVAILABLE));
+    SLOT.release_in(fixtures[0].path());
+    let again = lock(&fixtures[0])?;
+    assert_eq!(lock(&fixtures[1]).err(), Some(UNAVAILABLE));
+    drop(again);
+    Ok(())
+}
+
+#[test]
+fn releasing_through_the_process_slot_lets_the_directory_lock_exclusively() -> TestResult {
+    let fixture = installed()?;
+    OwnerStoreRootGuardV1::lock_lease_free(fixture.path(), MAIN, Shared)?
+        .open(fixture.context())?
+        .store
+        .close()?;
+    assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
+    release_retired_roots_in(fixture.path());
+    assert_eq!(fixture.exclusive(MAIN), Ok(()));
     Ok(())
 }

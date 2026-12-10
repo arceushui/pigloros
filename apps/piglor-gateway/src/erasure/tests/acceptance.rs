@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use pos_core::store::{import_timeline_with_id, TimelineExport};
 use pos_core::{ErasureContainmentGateV1, EventStore as _, TimelineId, TimelineMeta};
-use pos_local_erasure_loader::local_principal::local_principal_authority_timeline;
+use pos_local_erasure_loader::local_principal::{
+    local_principal_authority_timeline, local_principal_consent_timeline,
+};
 use pos_store::memory::MemoryStore;
 
 use super::*;
@@ -240,7 +242,7 @@ impl Served {
     /// Whether the Gateway's store holds, unfrozen, the Consent Timeline
     /// and the Erasure Host Timeline.
     async fn holds_the_consent_and_erasure_host_timelines(&self) -> TestResult<bool> {
-        let consents = crate::local_principal::local_principal_consent_timeline();
+        let consents = local_principal_consent_timeline();
         let roots = self.gateway.host_timelines().roots();
         assert_eq!(roots.len(), 5, "the Erasure Host Timeline is recorded");
         let erasure_host = roots
