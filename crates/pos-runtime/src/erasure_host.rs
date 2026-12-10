@@ -1,9 +1,12 @@
 //! Single-owner execution boundary for erasure-protected store operations.
 
+mod consent_revocation;
 mod consent_snapshot;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod fence_frozen;
 mod fence_ready;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub use consent_revocation::{ConsentRevocationJournalV1, GatewayRevocationSignerV1};
 pub use consent_snapshot::ConsentSnapshotReadErrorV1;
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
 #[cfg(target_os = "linux")]
@@ -219,6 +222,7 @@ trait ErasureHostStore:
     + pos_core::ErasureAdmissionsPortV1
     + fence_ready::ErasureFenceReadyPortV1
     + consent_snapshot::ConsentSnapshotPortV1
+    + consent_revocation::ConsentRevocationJournalPortV1
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -245,7 +249,8 @@ where
         + pos_core::LocalReplicaResidualPortV1
         + pos_core::ErasureAdmissionsPortV1
         + fence_ready::ErasureFenceReadyPortV1
-        + consent_snapshot::ConsentSnapshotPortV1,
+        + consent_snapshot::ConsentSnapshotPortV1
+        + consent_revocation::ConsentRevocationJournalPortV1,
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -2086,6 +2091,8 @@ pub struct ErasureExecutionHostV1 {
     recovery_limits: ErasureRecoveryLimitsV1,
     state: HostStateV1,
     fence_readiness: Option<pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1>,
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    consent_revocation_signer: Option<GatewayRevocationSignerV1>,
     #[cfg(test)]
     fail_inventory_publication: bool,
 }
@@ -2171,6 +2178,8 @@ impl ErasureExecutionHostV1 {
             recovery_limits: ErasureRecoveryLimitsV1::compiled_maximum(),
             state: HostStateV1::Closed,
             fence_readiness: None,
+            #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+            consent_revocation_signer: None,
             #[cfg(test)]
             fail_inventory_publication: false,
         })
@@ -7814,6 +7823,13 @@ mod tests {
             _lifecycle_code: i64,
         ) -> Result<(), CoreError> {
             Ok(())
+        }
+    }
+
+    impl super::consent_revocation::ConsentRevocationJournalPortV1 for FaultStoreV1 {
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        fn consent_journal_store(&self) -> Option<&pos_store::sqlite::SqliteStore> {
+            None
         }
     }
 

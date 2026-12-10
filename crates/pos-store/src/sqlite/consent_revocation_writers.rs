@@ -940,6 +940,7 @@ impl SqliteStore {
 }
 
 mod inventory;
+mod pending;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

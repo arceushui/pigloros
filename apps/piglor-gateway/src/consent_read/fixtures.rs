@@ -30,6 +30,7 @@ pub(crate) const OWNER: &str = "piglor-owner";
 pub(crate) struct Signer {
     pub(crate) identity: KeyIdentityV1,
     material: SigningKeyMaterial,
+    seed: [u8; 32],
 }
 
 pub(crate) fn signer(owner: &'static str, epoch: u64) -> Signer {
@@ -45,10 +46,28 @@ pub(crate) fn signer_with_role(owner: &'static str, role: KeyRoleV1, epoch: u64)
     Signer {
         identity: KeyIdentityV1::new(owner, role, epoch),
         material: SigningKeyMaterial::new(ed25519_dalek::SigningKey::from_bytes(&seed)),
+        seed,
     }
 }
 
 impl Signer {
+    #[cfg(target_os = "linux")]
+    /// The Gateway revocation signer of this identity.
+    pub(crate) fn revocation_signer(&self) -> pos_runtime::GatewayRevocationSignerV1 {
+        let seed = self.seed;
+        pos_runtime::GatewayRevocationSignerV1::new(
+            self.identity,
+            self.material.material_digest(),
+            self.public_key(),
+            move |registry, envelope, payload| {
+                let material =
+                    SigningKeyMaterial::new(ed25519_dalek::SigningKey::from_bytes(&seed));
+                sign_timeline_event_for_registered_role(registry, &material, envelope, payload)
+                    .map_err(|error| CoreError::Storage(error.to_string()))
+            },
+        )
+    }
+
     pub(crate) const fn public_key(&self) -> PublicKey {
         self.material.public_verification_key()
     }
