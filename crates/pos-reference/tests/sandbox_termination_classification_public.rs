@@ -1354,6 +1354,23 @@ fn work_free_space_is_never_compared() {
 }
 
 #[test]
+fn a_recheck_that_found_the_network_changed_is_code_2_with_quarantine() {
+    let facts = TerminationFacts {
+        progress: AttemptProgressCode::StartedNotReleased,
+        barrier_failure: Some(BarrierFailure::RecheckObservationChanged),
+        ..completed()
+    };
+    check(&facts);
+    let classification = facts.classify();
+    assert_eq!(
+        classification.contradiction(),
+        Some(Contradiction::IdentityChanged)
+    );
+    assert_eq!(classification.code(), Some(TerminalCode::CleanupFailed));
+    assert!(classification.quarantined());
+}
+
+#[test]
 fn a_sigxfsz_crash_is_a_file_limit_and_cpu_throttling_is_never_terminal() {
     let facts = TerminationFacts {
         service: Some(service(

@@ -45,20 +45,21 @@ PRODUCER_SHA256 = {
     "scripts/install-pinned-nix.sh": "f8935b411c586d0fdebf1c24aca650459bd166593ab3025ed0df05e4e2012a72",
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
-    "scripts/qemu-closure-evidence.sh": "5aa839fe04154b73c710a1e50b43826521daff9b39d95611dcbf66976c10b566",
-    "scripts/check_provider_conformance.py": "4b6e5f16a4d0a702b968b78f587804abeed0be3094f8b0710397667da954b157",
-    "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "6140980899b2e9f1c4e5878ab1dd0fa0b841756817db7ce1a823e820febb467d",
-    "scripts/check_qemu_closure_evidence.py": "921ccec29cc904eff1346c417f1efb7cd2cc43e7bcbeb9ff1b218c6f7ebc1e6f",
+    "scripts/qemu-closure-evidence.sh": "64ad9106023f2229f807b854e36c32ea43682a8f01cc5f455345f0e004019fd2",
+    "scripts/check_provider_conformance.py": "3920eb7f948e21c7d47468157bd5d121cc3e3240b784d0ccd4b44f8d838225c1",
+    "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "954d3e30e87faba855862b2553551b212de04c9fa8e37f568ad883c77a08c5fb",
+    "scripts/check_qemu_closure_evidence.py": "a16d57534cdcb6b8086d99621e1eadda3a6795a4c1e5d49ce0d1f2ee1f65c61f",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
-    "deploy/nixos/qemu-evidence/guest.nix": "c8c9e8633a00d10b02a06f19b904016f8fe823b4587b00a55976f5bb8226f46e",
-    "deploy/nixos/qemu-evidence/collect-evidence.sh": "8ba3c1954624d2b75ed9863f87bccc3189f10162a816f2462f76b72bc6df7e78",
+    "deploy/nixos/qemu-evidence/guest.nix": "403e1d3e16680afd235ffa0417a21472d4d5e2bfaf84995e299daec1d8e513b0",
+    "deploy/nixos/qemu-evidence/collect-evidence.sh": "0a7de8d33de9f90c529cd331158ba7314bc549ae2e5fdb929dfbd37e9bc795d8",
     "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt": "baf9bb141cf6c289964a6bf0e07cb5490be7ecc78bba27cdca484c3a73ba547d",
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.key": "c1dd51e8357097ba31db0a1cc8c125cc3c7b95235c23ae49b82f74a76db61271",
+    "deploy/nixos/dev-trust/fixture-reviewer-dev-test.key": "13e304be3dcd95deabdec86d509f289e06aadbc60a033f6db33917632250f0de",
     "deploy/sysctl.d/60-piglor-sandbox.conf": "b0c1bded474cb544f26bd1126c4b4397c6c776e8b9cc3b09be2708152295b026",
 }
 CHECKOUT_STEP = {"uses": CHECKOUT, "with": {"persist-credentials": False}}
@@ -169,8 +170,7 @@ EXPECTED = {
                         f" {EVIDENCE}\n"},
                 {"name": "Judge the provider conformance cases",
                  "run": "python scripts/check_provider_conformance.py"
-                        " --allow-not-run control,admission,concurrent"
-                        " --require-run cancel-before-release,cancel-while-running"
+                        " --require-run cancel-before-release,cancel-while-running,revoked-while-running,revoked-before-admission,missing-host-feature"
                         " crates/pos-conformance/tests/vectors/provider-cases-v1.json"
                         ' "${RUNNER_TEMP}/qemu-closure-evidence/guest/provider-cases"\n'},
                 {"name": "Hash every evidence file",
@@ -256,25 +256,23 @@ def load_workflow(text: str) -> dict:
 VECTOR = "crates/pos-conformance/tests/vectors/provider-cases-v1.json"
 GUEST = "deploy/nixos/qemu-evidence/guest.nix"
 COLLECTOR = "deploy/nixos/qemu-evidence/collect-evidence.sh"
-# The control cases the guest drives, by case id, with the act the committed vector gives each.
-GUEST_CONTROL_CASES = {"cancel-before-release": "cancel-before-release", "cancel-while-running": "cancel"}
 
 
 def check_guest_cases(producers: dict[str, str]) -> None:
-    """The guest must still produce the control cases the judge no longer lets go unrun.
+    """The guest must produce every driven control and admission case.
 
-    The judge allows a whole runner to stay `not run`, so a case table or collector that drifted
-    from the vector would hide a missing cancel case instead of failing it.
+    A case table or collector that drifted from the vector then fails the judge instead of
+    leaving the case unrun.
     """
-    control = {case["id"]: case["act"] for case in json.loads(producers[VECTOR])["cases"]
-               if case["runner"] == "control"}
+    driven = {case["id"]: case["act"] for case in json.loads(producers[VECTOR])["cases"]
+              if case["runner"] in ("control", "admission")}
     listed = re.search(r"guestActs = \[(.*?)\];", producers[GUEST], re.DOTALL)
     acts = set(re.findall(r'"([^"]+)"', listed.group(1))) if listed else set()
-    if acts != set(GUEST_CONTROL_CASES.values()):
-        raise PolicyError("the guest case table does not run the cancel cases")
-    for case_id, act in GUEST_CONTROL_CASES.items():
-        if control.get(case_id) != act or f"{case_id})" not in producers[COLLECTOR]:
-            raise PolicyError(f"the guest does not run the control case {case_id}")
+    if acts != set(driven.values()):
+        raise PolicyError("the guest case table does not run the control and admission cases")
+    for case_id in driven:
+        if f"{case_id})" not in producers[COLLECTOR]:
+            raise PolicyError(f"the guest does not run the case {case_id}")
 
 
 def check(workflow: dict, producers: dict[str, str]) -> None:

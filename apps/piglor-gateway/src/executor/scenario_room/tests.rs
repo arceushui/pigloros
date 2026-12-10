@@ -418,7 +418,7 @@ fn host_timelines_are_outside_the_room_root_ceiling() -> TestResult {
     {
         let mut commands = host.command_sender()?;
         commands.open_root_timeline(
-            crate::local_principal::local_principal_consent_timeline(),
+            pos_local_erasure_loader::local_principal::local_principal_consent_timeline(),
             "consent",
         )?;
         commands.open_root_timeline(erasure_host, "erasure host")?;

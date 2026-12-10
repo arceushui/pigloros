@@ -22,7 +22,9 @@ use crate::community_initialization_fixture::DATA_LEAF;
 
 /// The authenticated Abort of reason 0 on the pass `OPERATION`, over the
 /// CDP1 and policy the Reserve was published under.
-pub(super) fn abort(case: &mut Case<'_>) -> Fallible<Result<CommunityPassAbortReceiptV1, Error>> {
+pub(in crate::community) fn abort(
+    case: &mut Case<'_>,
+) -> Fallible<Result<CommunityPassAbortReceiptV1, Error>> {
     let request =
         CommunityAdministrativeRequestV1::derive(&CommunityAdministrativeOperationV1::PassAbort {
             timeline: target(),

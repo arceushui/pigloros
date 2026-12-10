@@ -120,6 +120,16 @@ mod tests {
                 gate!("#![cfg(", ")]\n//! ADR-097 B6 durable"),
             ),
             (
+                "erasure_fence_frozen.rs",
+                include_str!("erasure_fence_frozen.rs"),
+                gate!("#![cfg(", ")]\n//! The exact-Timeline read"),
+            ),
+            (
+                "sqlite.rs (frozen mod)",
+                include_str!("../sqlite.rs"),
+                gate!("#[cfg(", ")]\nmod erasure_fence_frozen;"),
+            ),
+            (
                 "mirror.rs",
                 include_str!("erasure_fence_writers/mirror.rs"),
                 gate!("#![cfg(", ")]\n//! ADR-097 B6 writers"),

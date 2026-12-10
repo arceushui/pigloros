@@ -740,10 +740,27 @@ async fn request_protocol_failure_kill(
 impl TerminalOwner<'_> {
     pub(super) async fn capture(mut self) -> TerminalCaptureDecision {
         let mut wait = HelperWait::default();
+        #[cfg(feature = "test-support")]
+        let waiting = Instant::now();
         let source = self.await_sole_helper(&mut wait).await;
         let deadlines = *wait.schedule.get_or_insert_with(|| self.anchor());
+        #[cfg(feature = "test-support")]
+        crate::report(&format!(
+            "terminal-capture timing: unit {} helper wait {:?} ok={}",
+            self.attempt.unit_name().as_str(),
+            waiting.elapsed(),
+            source.is_ok()
+        ));
         let capture = match source {
-            Ok(CaptureSource::Helper(helper)) => capture_helper(helper, deadlines).await,
+            Ok(CaptureSource::Helper(helper)) => {
+                capture_helper(
+                    helper,
+                    deadlines,
+                    #[cfg(feature = "test-support")]
+                    self.attempt.unit_name().as_str(),
+                )
+                .await
+            }
             Ok(CaptureSource::PopulatedZero) => {
                 capture_plain_terminal(self.cgroup, self.release.work(), deadlines).await
             }
@@ -1015,15 +1032,37 @@ impl TerminalOwner<'_> {
 async fn capture_helper(
     helper: VerifiedTerminalHelper,
     deadlines: TerminalDeadlines,
+    #[cfg(feature = "test-support")] unit: &str,
 ) -> Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError> {
-    let cutoff = deadlines
-        .capture_cutoff(Instant::now())
-        .ok_or(TerminalCaptureError::Deadline)?;
+    let began = Instant::now();
+    let Some(cutoff) = deadlines.capture_cutoff(began) else {
+        #[cfg(feature = "test-support")]
+        crate::report(&format!(
+            "terminal-capture timing: unit {unit} capture cutoff already exhausted"
+        ));
+        return Err(TerminalCaptureError::Deadline);
+    };
     let captured = helper.capture(cutoff).await;
+    #[cfg(feature = "test-support")]
+    let (capture_took, capture_ok) = (began.elapsed(), captured.is_ok());
     let retired = match captured {
         Ok(snapshot) => snapshot.retire(cutoff).await,
         Err(error) => Err(error),
     };
+    #[cfg(feature = "test-support")]
+    {
+        let total = began.elapsed();
+        crate::report(&format!(
+            "terminal-capture timing: unit {unit} capture {capture_took:?} of {:?} ok={capture_ok}",
+            cutoff.saturating_duration_since(began)
+        ));
+        if capture_ok {
+            crate::report(&format!(
+                "terminal-capture timing: unit {unit} capture and retire {total:?} ok={}",
+                retired.is_ok()
+            ));
+        }
+    }
     retired.map(|capture| (capture, cutoff))
 }
 

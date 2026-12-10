@@ -382,7 +382,14 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(sysctl.read_text(), "0\n")
         # The main body restores right after the last case and before `complete`.
         body = COLLECTOR.read_text().split("for value in 0 1 2; do", 1)[1]
-        self.assertRegex(body, r"done\nrestore_fb_tunnels\n\nprintf 'complete")
+        self.assertRegex(body, r"done\nrestore_fb_tunnels\nproc_directory_probe proc-directory\n\nprintf 'complete")
+
+    def test_the_proc_directory_probe_reads_a_live_task_and_then_a_reaped_one(self):
+        probe = self.base / "probe"
+        self.shell.out(f'proc_directory_probe "{probe}"', COLLECTOR)
+        live, reaped = probe.read_text().splitlines()
+        self.assertRegex(live, r"^live\t0\t[a-z]+$")
+        self.assertRegex(reaped, r"^reaped\t[1-9][0-9]*\tcat: /proc/self/fd/[0-9]+/comm: No such (process|file or directory)$")
 
     def test_a_missing_sysctl_file_stops_the_daemon_case_and_the_boot_record(self):
         missing = self.base / "no-such-sysctl"
@@ -650,7 +657,9 @@ class ProducerShellTests(unittest.TestCase):
                              start_fails: bool = False, timeout_exit: int | None = None,
                              case_id: str = "work-area-exhaustion", polls: int = 600,
                              noisy: bool = False, rows: str = "execute\\texecuted\\n",
-                             driver_exit: int = 3) -> str:
+                             driver_exit: int = 3, attempts: int = 1,
+                             reconciled: bool = False, recover_exit: int = 0,
+                             invocation: str = "4242") -> str:
         """Stub every command provider_case runs and return the script that calls it.
 
         `stager` is how the stub stager behaves: "staged" reports and holds, "refuses" exits
@@ -670,10 +679,14 @@ class ProducerShellTests(unittest.TestCase):
                 "refuses": "exit 4", "wedged": "exec sleep 600"}[stager]
         driver = ('head -c 200000 /dev/zero | tr "\\0" e\nhead -c 200000 /dev/zero | tr "\\0" x >&2\nexit 0'
                   if noisy else f'printf "{rows}"\nexit {driver_exit}')
-        log("pos-sandboxd-conformance", f"if [[ $1 == execute ]]; then\n{driver}\nfi\n{tail}")
+        log("pos-sandboxd-conformance",
+            f"if [[ $1 == execute ]]; then\n{driver}\nfi\n"
+            f"if [[ $1 == recover-endpoints ]]; then exit {recover_exit}; fi\n{tail}")
         log("systemd-run", "exit 1" if start_fails else "")
-        log("journalctl", 'if [[ $1 != --sync ]]; then echo "journal line of $*"; fi')
-        log("systemctl", 'if [[ $1 == show ]]; then echo 4242; fi')
+        finished = "echo 'pos-sandboxd: restart reconciliation finished'; " if reconciled else ""
+        log("journalctl", f'if [[ $1 != --sync ]]; then {finished}echo "journal line of $*"; fi')
+        log("systemctl", 'if [[ $1 == show ]]; then '
+            f'if [[ $* == *InvocationID* ]]; then echo "{invocation}"; else echo 4242; fi; fi')
         if timeout_exit is not None:
             # The real `timeout` kills a hung driver and exits 124; the stub is that outcome.
             log("timeout", f'printf "partial" >&2\nexit {timeout_exit}')
@@ -683,10 +696,12 @@ class ProducerShellTests(unittest.TestCase):
         script = [
             f'images="{images}"; spi1="{self.base}/spi1"; launcher="{self.base}/launcher"',
             f'RUNTIME_ROOT="{self.base}/run-pigloros"; STAGE_FIFO="{self.base}/stage-fifo"',
-            f"STAGE_POLLS={polls}",
+            f"STAGE_POLLS={polls}", f'FIXTURE_REVIEWER_KEY="{self.base}/reviewer.key"',
+            "RECOVERY_WAIT_ATTEMPTS=2; RECOVERY_WAIT_STEP=0.01",
             "devices() { :; }; DEVICE_POLLS=1",
             f'cd "{out}"; mkdir -p provider-cases',
-            f"provider_case {case_id} 67108864 64 30000 1048576 16777216 work-area-exhaustion 33554432",
+            f"provider_case {case_id} 67108864 64 30000 1048576 16777216 {attempts} "
+            "work-area-exhaustion 33554432",
         ]
         return "\n".join(script)
 
@@ -726,14 +741,18 @@ class ProducerShellTests(unittest.TestCase):
 
     def test_a_control_case_selects_its_driver_option_and_keeps_its_act_rows_apart(self):
         import check_provider_conformance as judge
-        rows = "execute\\texecuted\\noutcome\\tCancelled\\nact\\t{act}\\tdelivered\\n"
+        rows = "execute\\texecuted\\noutcome\\tCancelled\\nact\\t{act}\\tdelivered\\n{more}"
         for case_id, option, act in (("cancel-before-release", "--cancel-before-release",
                                       "cancel-before-release"),
-                                     ("cancel-while-running", "--cancel-running", "cancel")):
+                                     ("cancel-while-running", "--cancel-running", "cancel"),
+                                     ("revoked-while-running", "--revoke-running", "revoke")):
+            more = ("revoke\\t" + "ab" * 32 + "\\t" + "cd" * 16 + "\\t" + "ef" * 32 + "\\tcancelled\\n"
+                    if act == "revoke" else "")
             with self.subTest(case_id=case_id):
                 out = self.base / case_id
                 self.shell.out(self.provider_case_script(
-                    out, case_id=case_id, rows=rows.format(act=act), driver_exit=0), COLLECTOR)
+                    out, case_id=case_id, driver_exit=0,
+                    rows=rows.format(act=act, more=more)), COLLECTOR)
                 case = out / "provider-cases" / case_id
                 self.assertEqual({path.name for path in case.iterdir()},
                                  {*judge.CASE_FILES, "act-report"})
@@ -742,8 +761,172 @@ class ProducerShellTests(unittest.TestCase):
                 self.assertRegex(execute[-1], rf"^pos-sandboxd-conformance execute \S+ 4242 {option}$")
                 self.assertEqual((case / "execute-report").read_text(),
                                  "execute\texecuted\noutcome\tCancelled\n")
-                self.assertEqual((case / "act-report").read_text(), f"act\t{act}\tdelivered\n")
+                revoke_row = (f"revoke\t{'ab' * 32}\t{'cd' * 16}\t{'ef' * 32}\tcancelled\n"
+                              if act == "revoke" else "")
+                self.assertEqual((case / "act-report").read_text(),
+                                 f"act\t{act}\tdelivered\n{revoke_row}")
                 (self.base / "calls").unlink()
+
+    def test_an_admission_case_stages_a_refused_installation_and_runs_no_runtime(self):
+        import check_provider_conformance as judge
+        rows = "execute\\trefused\\t{code}\\nrequest\\t{request}\\nact\\t{act}\\tdelivered\\n"
+        request = "ab" * 16
+        for case_id, defect, code, act in (
+                ("revoked-before-admission", f"--revoked-reviewer-key={self.base}/reviewer.key",
+                 "TrustRevoked", "revoke-fixture"),
+                ("missing-host-feature", "--host-feature-failed",
+                 "ProviderCapabilityMissing", "missing-feature")):
+            with self.subTest(case_id=case_id):
+                out = self.base / case_id
+                self.shell.out(self.provider_case_script(
+                    out, case_id=case_id, driver_exit=0,
+                    rows=rows.format(code=code, request=request, act=act)), COLLECTOR)
+                case = out / "provider-cases" / case_id
+                self.assertEqual({path.name for path in case.iterdir()},
+                                 {*judge.CASE_FILES, "act-report"})
+                calls = (self.base / "calls").read_text().splitlines()
+                stage = next(line for line in calls if line.startswith("pos-sandboxd-conformance stage"))
+                self.assertTrue(stage.endswith(
+                    f"67108864 64 30000 1048576 16777216 {defect} work-area-exhaustion 33554432"), stage)
+                execute = [line for line in calls if line.startswith("pos-sandboxd-conformance execute")]
+                self.assertRegex(execute[-1], rf"^pos-sandboxd-conformance execute \S+ 1 "
+                                              rf"--{'revoked-admission' if code == 'TrustRevoked' else 'missing-host-feature'}$")
+                self.assertNotIn("systemd-run", "\n".join(calls))
+                self.assertEqual((case / "act-report").read_text(), f"act\t{act}\tdelivered\n")
+                self.assertEqual((case / "execute-report").read_text(),
+                                 f"execute\trefused\t{code}\nrequest\t{request}\n")
+                (self.base / "calls").unlink()
+
+    def test_a_broker_kill_restarts_the_runtime_and_records_the_restart_in_the_act_report(self):
+        import check_provider_conformance as judge
+        agr1 = "ab" * 32
+        rows = (f"execute\\texecuted\\noutcome\\tUnavailableAfterAdmission\\nevents\\t\\nagr1\\t{agr1}\\n"
+                "act\\tbroker-kill\\tdelivered\\n")
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(
+            out, case_id="broker-crash-recovery", rows=rows, driver_exit=0, reconciled=True), COLLECTOR)
+        case = out / "provider-cases" / "broker-crash-recovery"
+        self.assertEqual({path.name for path in case.iterdir()}, {*judge.CASE_FILES, "act-report"})
+        self.assertEqual((case / "act-report").read_text(),
+                         "act\tbroker-kill\tdelivered\nbroker\trestarted\n")
+        calls = (self.base / "calls").read_text().splitlines()
+        execute = next(line for line in calls if line.startswith("pos-sandboxd-conformance execute"))
+        self.assertRegex(execute, r"^pos-sandboxd-conformance execute \S+ 4242 --broker-kill$")
+        steps = [" ".join(line.split()[:2]) for line in calls]
+        # The endpoints are cleaned after the exchange and before the runtime is started again.
+        recover = steps.index("pos-sandboxd-conformance recover-endpoints")
+        self.assertLess(steps.index("pos-sandboxd-conformance execute"), recover)
+        self.assertEqual(steps.count("systemd-run --quiet"), 2)
+        self.assertLess(recover, len(steps) - 1 - steps[::-1].index("systemd-run --quiet"))
+        # The recovery is read from the restarted runtime's own invocation, not the killed one's.
+        self.assertTrue(any("journalctl" in line and "_SYSTEMD_INVOCATION_ID=4242" in line
+                            for line in calls), calls)
+        manifest = judge.load_manifest(
+            ROOT / "crates/pos-conformance/tests/vectors/provider-cases-v1.json")
+        case_manifest = next(item for item in manifest["cases"] if item["id"] == "broker-crash-recovery")
+        verdict = judge.judge_case(
+            case_manifest, (case / "execute-report").read_text().splitlines(),
+            ["clean"], (case / "act-report").read_text().splitlines())
+        self.assertEqual(verdict["status"], "passed", verdict)
+
+    def test_a_broker_that_did_not_finish_reconciling_is_not_recorded_as_restarted(self):
+        rows = "execute\\texecuted\\nact\\tbroker-kill\\tdelivered\\n"
+        for label, options in (("unreconciled", {}), ("endpoints refused", {"recover_exit": 1, "reconciled": True})):
+            with self.subTest(label):
+                out = self.base / label.replace(" ", "-")
+                self.shell.out(self.provider_case_script(
+                    out, case_id="broker-crash-recovery", rows=rows, driver_exit=0, **options), COLLECTOR)
+                case = out / "provider-cases" / "broker-crash-recovery"
+                self.assertEqual((case / "act-report").read_text(), "act\tbroker-kill\tdelivered\n")
+                if options:
+                    calls = (self.base / "calls").read_text()
+                    self.assertEqual(calls.count("systemd-run --quiet"), 1)
+                (self.base / "calls").unlink()
+
+    def test_a_restarted_runtime_without_an_invocation_is_not_recorded_as_restarted(self):
+        rows = "execute\\texecuted\\nact\\tbroker-kill\\tdelivered\\n"
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(
+            out, case_id="broker-crash-recovery", rows=rows, driver_exit=0, reconciled=True,
+            invocation=""), COLLECTOR)
+        case = out / "provider-cases" / "broker-crash-recovery"
+        self.assertEqual((case / "act-report").read_text(), "act\tbroker-kill\tdelivered\n")
+        calls = (self.base / "calls").read_text()
+        self.assertEqual(calls.count("systemd-run --quiet"), 2)
+        self.assertNotIn("_SYSTEMD_INVOCATION_ID", calls)
+
+    def test_a_broker_kill_driver_that_fails_restarts_nothing(self):
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(
+            out, case_id="broker-crash-recovery", reconciled=True), COLLECTOR)
+        case = out / "provider-cases" / "broker-crash-recovery"
+        self.assertFalse((case / "act-report").exists())
+        self.assertNotIn("recover-endpoints", (self.base / "calls").read_text())
+
+    def test_a_concurrent_case_stages_every_attempt_and_splits_the_rows_of_each(self):
+        rows = "".join(
+            f"{n}\\texecute\\texecuted\\n{n}\\toutcome\\tCompleted\\n{n}\\tinterval\\t{n}\\t{n + 9}\\n"
+            for n in (1, 2, 3))
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(
+            out, case_id="concurrent-attempts", attempts=3, rows=rows, driver_exit=0), COLLECTOR)
+        case = out / "provider-cases" / "concurrent-attempts"
+        self.assertEqual({path.name for path in case.iterdir()},
+                         {"attempt-1", "attempt-2", "attempt-3", "timings", "leftovers", "live"})
+        for n in (1, 2, 3):
+            attempt = case / f"attempt-{n}"
+            self.assertEqual((attempt / "execute-report").read_text(),
+                             "execute\texecuted\noutcome\tCompleted\n")
+            self.assertEqual((attempt / "interval").read_text(), f"interval\t{n}\t{n + 9}\n")
+        # The guest's diagnostics of the whole case are kept with the first attempt.
+        self.assertEqual({path.name for path in (case / "attempt-1").iterdir()},
+                         {"execute-report", "interval", "execute-stderr", "execute-status",
+                          "runtime-output"})
+        self.assertEqual({path.name for path in (case / "attempt-2").iterdir()},
+                         {"execute-report", "interval"})
+        calls = (self.base / "calls").read_text().splitlines()
+        stage = next(line for line in calls if line.startswith("pos-sandboxd-conformance stage"))
+        self.assertTrue(stage.endswith(
+            "67108864 64 30000 1048576 16777216 --concurrent=3 work-area-exhaustion 33554432"), stage)
+        execute = next(line for line in calls if line.startswith("pos-sandboxd-conformance execute"))
+        self.assertRegex(execute, r"^pos-sandboxd-conformance execute \S+ 4242 --concurrent=3$")
+
+    def test_a_row_that_no_attempt_owns_leaves_every_attempt_without_evidence(self):
+        for stray in ("9\\texecute\\texecuted\\n", "x\\tinterval\\t1\\t2\\n"):
+            with self.subTest(stray=stray):
+                out = self.base / "out"
+                self.shell.out(self.provider_case_script(
+                    out, case_id="concurrent-attempts", attempts=2, driver_exit=0,
+                    rows="1\\texecute\\texecuted\\n2\\texecute\\texecuted\\n" + stray), COLLECTOR)
+                case = out / "provider-cases" / "concurrent-attempts"
+                for n in (1, 2):
+                    names = {path.name for path in (case / f"attempt-{n}").iterdir()}
+                    self.assertFalse(names & {"execute-report", "interval"}, names)
+                shutil.rmtree(out)
+
+    def test_each_attempt_file_of_a_concurrent_case_is_capped_on_its_own(self):
+        rows = (f"1\\toutcome\\t{'x' * 70000}\\n1\\tinterval\\t{'7' * 70000}\\n"
+                "2\\toutcome\\tsmall\\n2\\tinterval\\t1\\t2\\n")
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(
+            out, case_id="concurrent-attempts", attempts=3, rows=rows, driver_exit=0), COLLECTOR)
+        case = out / "provider-cases" / "concurrent-attempts"
+        for name in ("execute-report", "interval"):
+            self.assertEqual(len((case / "attempt-1" / name).read_bytes()), 65536, name)
+        self.assertEqual((case / "attempt-2" / "execute-report").read_text(), "outcome\tsmall\n")
+        self.assertEqual((case / "attempt-2" / "interval").read_text(), "interval\t1\t2\n")
+
+    def test_a_concurrent_driver_that_fails_leaves_every_attempt_without_evidence(self):
+        out = self.base / "out"
+        self.shell.out(self.provider_case_script(
+            out, case_id="concurrent-attempts", attempts=2,
+            rows="1\\texecute\\texecuted\\n1\\tinterval\\t1\\t2\\n"), COLLECTOR)
+        case = out / "provider-cases" / "concurrent-attempts"
+        self.assertEqual({path.name for path in case.iterdir()},
+                         {"attempt-1", "attempt-2", "timings", "leftovers", "live"})
+        self.assertEqual({path.name for path in (case / "attempt-1").iterdir()},
+                         {"execute-stderr", "execute-status", "runtime-output"})
+        self.assertEqual(list((case / "attempt-2").iterdir()), [])
 
     def test_a_control_driver_that_fails_leaves_its_report_alone_and_no_act_report(self):
         out = self.base / "out"
@@ -945,7 +1128,7 @@ class ProducerShellTests(unittest.TestCase):
                   'exec /bin/rm "$@"')
         script = self.provider_case_script(out).replace(
             "\nprovider_case ", f'\nMOUNTINFO="{self.base}/mountinfo"\nprovider_case ', 1)
-        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 1 honest\necho reached"
         self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
         # Deepest first, lazily, and never the sibling that only shares the prefix.
         first = detached.read_text().splitlines()[:2]
@@ -1001,7 +1184,7 @@ class ProducerShellTests(unittest.TestCase):
             "rm", f'if [[ " $* " == *" --one-file-system "* && ! -e "{attempts}" ]]; then\n'
                   f'  : >"{attempts}"; exit 1\nfi\nexec /bin/rm "$@"')
         script = self.provider_case_script(out)
-        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 1 honest\necho reached"
         self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
         second = out / "provider-cases" / "second"
         self.assertIn("execute-report", {path.name for path in second.iterdir()})
@@ -1023,7 +1206,7 @@ class ProducerShellTests(unittest.TestCase):
         out = self.base / "out"
         self.shell.stub("rm", 'for a in "$@"; do [[ $a == --one-file-system ]] && exit 1; done\nexec /bin/rm "$@"')
         script = self.provider_case_script(out)
-        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 1 honest\necho reached"
         self.assertEqual(self.shell.out(script, COLLECTOR), "reached\n")
         skipped = out / "provider-cases" / "second"
         # No report, so the judge fails the case as no evidence; the leak row says why.
@@ -1041,7 +1224,7 @@ class ProducerShellTests(unittest.TestCase):
         devfile = self.base / "devfile"
         script = self.provider_case_script(out)
         script = script.replace("devices() { :; }", f'devices() {{ cat "{devfile}" 2>/dev/null || true; }}')
-        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 honest\necho reached"
+        script += "\nprovider_case second 67108864 64 30000 1048576 16777216 1 honest\necho reached"
         # The first case's execute leaks a loop device, which then stays for the rest of the run.
         self.shell.stub(
             "pos-sandboxd-conformance",
@@ -1080,20 +1263,26 @@ class ProducerShellTests(unittest.TestCase):
         vector = json.loads((ROOT / "crates/pos-conformance/tests/vectors/provider-cases-v1.json").read_text())
         nix = (ROOT / "deploy/nixos/qemu-evidence/guest.nix").read_text()
         collector = COLLECTOR.read_text()
-        # The columns guest.nix writes: the id, the ceilings in this order, the arguments.
+        # The columns guest.nix writes: the id, the ceilings in this order, the attempts, the arguments.
         names = re.findall(r'"(\w+)"', re.search(r"providerCeilings = .*?\];", nix, re.S).group(0))
         self.assertEqual(names, ["memory_bytes", "tasks", "watchdog_ms", "output_bytes", "work_bytes"])
-        self.assertIn('"${case.id}\\t${providerCeilings}\\t${lib.concatStringsSep " " case.arguments}\\n"', nix)
+        self.assertIn('"${case.id}\\t${providerCeilings}\\t${toString case.attempts}\\t'
+                      '${lib.concatStringsSep " " case.arguments}\\n"', nix)
         self.assertIn('lib.concatMapStringsSep "\\t"', nix)
-        self.assertIn('case.runner == "single-execute"', nix)
+        self.assertIn('builtins.elem case.runner [\n            "single-execute"\n            "concurrent"\n          ]', nix)
+        acts = set(re.findall(r'"([\w-]+)"', re.search(r"guestActs = \[(.*?)\];", nix, re.S).group(1)))
         # A white space argument would split into two at the loop, so the build refuses it.
         self.assertIn('builtins.match "[^[:space:]]+" argument != null', nix)
         self.assertIn("lib.assertMsg", nix)
         # The same rows, in Python, fed to the collector's own loop with provider_case stubbed.
+        run = [case for case in vector["cases"]
+               if case["runner"] in ("single-execute", "concurrent") or case["act"] in acts]
+        # Every case of the vector is run by the guest.
+        self.assertEqual([case["id"] for case in run], [case["id"] for case in vector["cases"]])
         rows = "".join(
             "\t".join([case["id"], *(str(vector["ceilings"][name]) for name in names),
-                       " ".join(case["arguments"])]) + "\n"
-            for case in vector["cases"] if case["runner"] == "single-execute")
+                       str(case["attempts"]), " ".join(case["arguments"])]) + "\n"
+            for case in run)
         loop = re.search(r"^while IFS=.*?^done 3<\"\$\{provider_cases\}\"$", collector, re.S | re.M).group(0)
         rows_file = self.base / "rows"
         rows_file.write_text(rows)
@@ -1104,8 +1293,8 @@ class ProducerShellTests(unittest.TestCase):
         expected = [
             " ".join([case["id"], str(ceilings["memory_bytes"]), str(ceilings["tasks"]),
                       str(ceilings["watchdog_ms"]), str(ceilings["output_bytes"]),
-                      str(ceilings["work_bytes"]), *case["arguments"]])
-            for case in vector["cases"] if case["runner"] == "single-execute"]
+                      str(ceilings["work_bytes"]), str(case["attempts"]), *case["arguments"]])
+            for case in run]
         self.assertEqual(seen, expected)
         self.assertEqual(len(set(ceilings.values())), len(ceilings), "distinct values catch a swap")
 

@@ -10,6 +10,10 @@ use pos_store::{
     consent_seed::ConsentSeedingStoreV1, memory::MemoryStore, sqlite::SqliteStore, StoreConfig,
 };
 
+#[cfg(target_os = "linux")]
+#[path = "frozen_tests.rs"]
+mod frozen_tests;
+
 type Read = Result<Vec<ConsentHistoryItem>, StoreExecutorError>;
 
 fn bounds() -> EventReadBounds {
@@ -169,4 +173,15 @@ fn an_expired_consent_history_read_reports_the_deadline() {
         result.blocking_recv(),
         Ok(Err(StoreExecutorError::DeadlineExceeded))
     ));
+}
+
+#[tokio::test]
+async fn an_unfrozen_catch_up_reports_the_history() -> TestResult {
+    let ledger = memory_grant_ledger()?;
+    let timeline = ledger.timeline;
+    let executor = variant_executor(false, ledger.store);
+    let catch_up = executor.read_consent_catch_up(timeline, bounds()).await;
+    assert!(catch_up.is_ok_and(|read| read.is_some_and(|items| grant_count(&items) == 1)));
+    drop(executor);
+    Ok(())
 }

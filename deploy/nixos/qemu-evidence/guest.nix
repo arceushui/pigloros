@@ -152,15 +152,19 @@ let
 
   # The provider conformance cases that the guest runs, one row each: the id, the five
   # ceilings that the committed vector gives all cases (memory, tasks, watchdog ms, output,
-  # work area) and the adapter arguments. The vector is the one place the ceilings are written;
+  # work area), the attempts the case runs at once and the adapter arguments. The vector is the one place the ceilings are written;
   # scripts/check_provider_conformance.py judges the same file.
   providerVector = builtins.fromJSON (
     builtins.readFile (repository + "/crates/pos-conformance/tests/vectors/provider-cases-v1.json")
   );
-  # The acts of the control cases that the evidence driver delivers.
+  # The acts of the control and admission cases that the evidence driver delivers.
   guestActs = [
     "cancel-before-release"
     "cancel"
+    "revoke"
+    "broker-kill"
+    "revoke-fixture"
+    "missing-feature"
   ];
   providerCeilings = lib.concatMapStringsSep "\t" (name: toString providerVector.ceilings.${name}) [
     "memory_bytes"
@@ -172,12 +176,20 @@ let
   providerCases = pkgs.writeText "piglor-qemu-evidence-provider-cases" (
     lib.concatMapStrings (
       case:
-      lib.optionalString (case.runner == "single-execute" || builtins.elem case.act guestActs) (
-        assert lib.assertMsg (builtins.all (
-          argument: builtins.match "[^[:space:]]+" argument != null
-        ) case.arguments) "provider case ${case.id}: an argument holds white space or is empty";
-        "${case.id}\t${providerCeilings}\t${lib.concatStringsSep " " case.arguments}\n"
-      )
+      lib.optionalString
+        (
+          builtins.elem case.runner [
+            "single-execute"
+            "concurrent"
+          ]
+          || builtins.elem case.act guestActs
+        )
+        (
+          assert lib.assertMsg (builtins.all (
+            argument: builtins.match "[^[:space:]]+" argument != null
+          ) case.arguments) "provider case ${case.id}: an argument holds white space or is empty";
+          "${case.id}\t${providerCeilings}\t${toString case.attempts}\t${lib.concatStringsSep " " case.arguments}\n"
+        )
     ) providerVector.cases
   );
 
@@ -200,6 +212,7 @@ let
     runtimeEnv.PIGLOR_EVIDENCE_SPI1 = spi1;
     runtimeEnv.PIGLOR_EVIDENCE_LAUNCHER = "${launcher}/bin/pos-sandboxd";
     runtimeEnv.PIGLOR_EVIDENCE_PROVIDER_CASES = providerCases;
+    runtimeEnv.PIGLOR_EVIDENCE_FIXTURE_REVIEWER_KEY = ../dev-trust/fixture-reviewer-dev-test.key;
     text = builtins.readFile ./collect-evidence.sh;
   };
 
@@ -268,7 +281,7 @@ in
   virtualisation = {
     diskImage = null;
     memorySize = 2048;
-    cores = 2;
+    cores = 4;
     graphics = false;
     qemu.networkingOptions = lib.mkForce [ ];
     # -nic none: without it QEMU adds its default user-mode NIC.

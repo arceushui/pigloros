@@ -21,28 +21,10 @@ use super::consent_revocation_types::{
     ConsentRevocationOperationIdV1, ConsentRevocationPublishedStateV1, ConsentRevocationReceiptV1,
     ConsentRevocationRequestV1,
 };
-use pos_core::EventId;
+use pos_core::{ConsentPermanentRefusalV1, ConsentQuarantineCauseV1, EventId};
 
 /// How many successors one revocation request may chain after a moved coordinate.
 pub const K_REDRIVE: u32 = 8;
-
-/// Why the authority was quarantined.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConsentQuarantineCauseV1 {
-    /// The outcome of a journal write is unknown or its closure is unproved.
-    Unknown,
-    /// A retry bound ran out while a `Pending` row existed.
-    RetryExhausted,
-    /// A definite refusal that recurs until an operator acts.
-    PermanentRefusal(ConsentPermanentRefusalV1),
-}
-
-/// The closed list of permanent refusals.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConsentPermanentRefusalV1 {
-    /// The Gateway's signing identity is absent, inactive, destroyed or pending destruction.
-    SigningIdentityUnavailable,
-}
 
 /// A `Pending` row and what the append needs to complete it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

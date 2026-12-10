@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use pos_core::{
     ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
-    CoreError,
+    ConsentQuarantineCauseV1, CoreError,
 };
 use rusqlite::{Connection, ErrorCode};
 
@@ -114,7 +114,7 @@ fn require_bound_permit(
         .gateway()
         .filter(|bound| *bound != permit)
         .map_or(Ok(()), |_| {
-            authority.quarantine();
+            authority.quarantine(ConsentQuarantineCauseV1::Unknown);
             Err(ConsentAuthorityErrorV1::LeaseFenced)
         })
 }
@@ -158,7 +158,7 @@ fn begin_snapshot<'a>(
     conn.execute_batch("BEGIN").map_err(|_| {
         // A transaction already open on the connection is a programming error:
         // fail closed. The caller's transaction is left untouched.
-        authority.quarantine();
+        authority.quarantine(ConsentQuarantineCauseV1::Unknown);
         ConsentAuthorityErrorV1::Quarantined
     })?;
     let snapshot = SnapshotGuard { conn, authority };
@@ -180,7 +180,7 @@ fn start_snapshot(
             if held_by_another_connection(&error) {
                 ConsentAuthorityErrorV1::Busy
             } else {
-                authority.quarantine();
+                authority.quarantine(ConsentQuarantineCauseV1::Unknown);
                 ConsentAuthorityErrorV1::Quarantined
             }
         })
@@ -205,7 +205,7 @@ struct SnapshotGuard<'a> {
 impl Drop for SnapshotGuard<'_> {
     fn drop(&mut self) {
         if self.conn.execute_batch("ROLLBACK").is_err() {
-            self.authority.quarantine();
+            self.authority.quarantine(ConsentQuarantineCauseV1::Unknown);
         }
     }
 }
@@ -217,7 +217,7 @@ fn fence(conn: &Connection, authority: &ConsentAuthority) -> Result<(), ConsentA
         .generation()
         .map_or(Ok(()), |generation| {
             require_current_consent_lease_generation(conn, generation).map_err(|_| {
-                authority.quarantine();
+                authority.quarantine(ConsentQuarantineCauseV1::Unknown);
                 ConsentAuthorityErrorV1::LeaseFenced
             })
         })

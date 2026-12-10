@@ -8,8 +8,9 @@
 //! dropping the domain, no durable record changes, and a durable Commit
 //! stands.
 //!
-//! `run_pass`, the Commit pipeline and `install_pass_horizons` do not enter
-//! the guard yet.
+//! `run_pass` holds the guard from entry to the end of a failure Abort, and
+//! `seal_and_commit_pass` holds it from entry to the end of the Commit.
+//! `install_pass_horizons` does not enter it yet.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
