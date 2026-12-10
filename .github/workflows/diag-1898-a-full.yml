@@ -1,0 +1,88 @@
+name: diag-a-full
+
+on:
+  push:
+    branches: [diag/1898-startup]
+
+permissions: {}
+
+jobs:
+  verdict:
+    name: Submit AI review verdict
+    if: >-
+      github.event.pull_request.state == 'open' &&
+      (github.event.label.name == 'ready for review' ||
+      github.event.label.name == 'ai-approved' ||
+      github.event.label.name == 'ai-changes-requested')
+    concurrency:
+      group: ai-review-verdict-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    # Runs in the base-repo context so fork and Dependabot PRs get a write token.
+    # Never check out or execute PR code in this job.
+    steps:
+      - name: Handle label
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LABEL_NAME: ${{ github.event.label.name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          # Remove a label; a label that is already gone is fine, any other error fails the job.
+          remove_label() {
+            local out
+            if ! out=$(gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/$1" 2>&1); then
+              case "${out}" in
+                *"Label does not exist"*) ;;
+                *) echo "${out}" >&2; return 1 ;;
+              esac
+            fi
+          }
+
+          # Dismiss this bot's APPROVED or CHANGES_REQUESTED reviews, keeping review id $1 if given.
+          dismiss_bot_reviews() {
+            gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" --paginate \
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\") and .id != ${1:-0}) | .id" |
+              while read -r review_id; do
+                gh api -X PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews/${review_id}/dismissals" \
+                  -f message="Superseded by a newer AI review round."
+              done
+          }
+
+          # A new review round starts: clear the previous verdict labels so the next
+          # verdict label always fires a fresh labeled event.
+          if [ "${LABEL_NAME}" = "ready for review" ]; then
+            remove_label ai-approved
+            remove_label ai-changes-requested
+            dismiss_bot_reviews
+            exit 0
+          fi
+
+          if [ "${LABEL_NAME}" = "ai-approved" ]; then
+            review_event=APPROVE
+            review_body="Approved via ai-approved label (commit ${HEAD_SHA:0:12})."
+            opposite_label=ai-changes-requested
+          else
+            review_event=REQUEST_CHANGES
+            review_body="Changes requested via ai-changes-requested label (commit ${HEAD_SHA:0:12})."
+            opposite_label=ai-approved
+          fi
+
+          new_review_id=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" \
+            -f event="${review_event}" \
+            -f body="${review_body}" \
+            -f commit_id="${HEAD_SHA}" \
+            --jq '.id')
+
+          remove_label "${opposite_label}"
+          # Let the next review round start with a fresh ready for review event.
+          remove_label "ready%20for%20review"
+
+          # Dismiss this bot's earlier verdicts last, after the new one is posted and the
+          # labels are cleaned up, so a dismissal failure cannot leave a round stuck.
+          dismiss_bot_reviews "${new_review_id}"
