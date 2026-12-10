@@ -466,8 +466,7 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         cancel: signal,
         channels,
     };
-    let seconds = Duration::from_secs;
-    let cleanup = CleanupBudget::new(grace_of(finish), seconds(7), seconds(8), seconds(9), LIMIT)?;
+    let cleanup = cleanup_budget(finish)?;
     let started_at = Instant::now();
     let (execution, stop_seen, observation) = tokio::join!(
         Box::pin(manager.settle_release(Ok(released), release, cleanup)),
@@ -497,6 +496,25 @@ async fn run_supervisor(finish: Finish, settled_invocation: [u8; 16]) -> TestRes
         running,
         main_kill_calls,
     })
+}
+
+// The failed-kill scenario waits for the helper until the attempt deadline, past which the
+// owner kills the main process again. The phases shift with the grace because the unit-kill
+// phase must exceed it.
+fn cleanup_budget(finish: Finish) -> TestResult<CleanupBudget> {
+    let seconds = Duration::from_secs;
+    let (grace, offset) = if matches!(finish, Finish::LocalProtocolFailureKillFails) {
+        (seconds(30), seconds(30))
+    } else {
+        (grace_of(finish), Duration::ZERO)
+    };
+    Ok(CleanupBudget::new(
+        grace,
+        offset + seconds(7),
+        offset + seconds(8),
+        offset + seconds(9),
+        offset + LIMIT,
+    )?)
 }
 
 fn grace_of(finish: Finish) -> Duration {

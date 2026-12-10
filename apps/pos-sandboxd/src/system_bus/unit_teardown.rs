@@ -3,7 +3,7 @@
 use std::{pin::pin, time::Duration};
 
 use futures_util::future::{select, Either, OptionFuture};
-use tokio::time::{sleep, timeout_at, Instant};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use zbus::{proxy::CacheProperties, OwnedObjectPath};
 use zbus_systemd::systemd1::{ServiceProxy, UnitProxy};
@@ -73,7 +73,9 @@ impl SystemdTransientUnitTransport {
     /// Only after process emptiness does the operation send `ResetFailedUnit` to
     /// that name, allowing a failed transient service to be garbage collected.
     /// A successful reset or its exact `NoSuchUnit` error is only a command
-    /// observation: a fresh `GetUnit` must independently prove absence. Finally,
+    /// observation: a fresh `GetUnit` must independently prove absence, and the
+    /// reset is repeated while the unit stays loaded, since a unit can enter
+    /// `failed` just after the first reset. Finally,
     /// the retained cgroup identity and emptiness are checked again.
     ///
     /// The controller must retain exclusive attempt ownership and capture all
@@ -397,6 +399,14 @@ impl SystemdTransientUnitTransport {
     }
 }
 
+/// How long the unit may stay loaded before its failed state is reset again.
+const RESET_RETRY: Duration = Duration::from_millis(100);
+
+/// Reset the exact unit's failed state, then wait for it to be unloaded.
+///
+/// The unit can enter `failed` after a reset, when the manager had not yet
+/// processed the exit of its last process, so the reset is repeated until
+/// the unit is observed absent or `deadline` passes.
 async fn remove_with_proxy(
     proxy: Result<ManagerProxy<'_>, zbus::Error>,
     name: TransientServiceUnitName,
@@ -410,18 +420,36 @@ async fn remove_with_proxy(
             ));
         }
     };
-    let reset = match proxy.reset_failed_unit(name.as_str().to_owned()).await {
-        Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == NO_SUCH_UNIT => Ok(()),
-        result => result,
-    };
-    if let Err(error) = reset {
-        return Err(SystemdAttemptUnitTeardownError::ResetFailed(error));
+    loop {
+        reset_failed(&proxy, &name, deadline).await?;
+        if Instant::now() >= deadline {
+            return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
+        }
+        let waited = timeout(
+            RESET_RETRY,
+            wait_with_proxy(Ok(proxy.clone()), name.clone()),
+        )
+        .await;
+        if let Ok(observed) = waited {
+            return observed.map_err(Into::into);
+        }
     }
+}
+
+/// Send `ResetFailedUnit` unless `deadline` has passed; the exact
+/// missing-unit error is accepted.
+async fn reset_failed(
+    proxy: &ManagerProxy<'_>,
+    name: &TransientServiceUnitName,
+    deadline: Instant,
+) -> Result<(), SystemdAttemptUnitTeardownError> {
     if Instant::now() >= deadline {
         return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
     }
-    let observed = wait_with_proxy(Ok(proxy), name).await.map_err(Into::into);
-    observed
+    match proxy.reset_failed_unit(name.as_str().to_owned()).await {
+        Err(zbus::Error::MethodError(error, _, _)) if error.as_str() == NO_SUCH_UNIT => Ok(()),
+        result => result.map_err(SystemdAttemptUnitTeardownError::ResetFailed),
+    }
 }
 
 #[cfg(test)]
