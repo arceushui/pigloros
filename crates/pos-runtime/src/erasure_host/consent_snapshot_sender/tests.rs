@@ -38,22 +38,67 @@ fn memory_host() -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {
     )
 }
 
+fn store_path(directory: &tempfile::TempDir) -> Result<String, Box<dyn std::error::Error>> {
+    let path = directory.path().join("sender.sqlite");
+    Ok(path.to_str().ok_or("non-UTF-8 path")?.to_owned())
+}
+
+fn prepared_path(
+    generation: u32,
+) -> Result<(tempfile::TempDir, String), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
+    SqliteStore::open(&path)?.plant_consent_lease_generation_for_test(generation)?;
+    Ok((directory, path))
+}
+
+fn open_host_at(path: String) -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error>> {
+    Ok(ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?)
+}
+
 fn sqlite_host(
     generation: u32,
 ) -> Result<(ErasureExecutionHostV1, tempfile::TempDir), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let path = directory
-        .path()
-        .join("sender.sqlite")
-        .to_str()
-        .ok_or("non-UTF-8 path")?
-        .to_owned();
-    SqliteStore::open(&path)?.plant_consent_lease_generation_for_test(generation)?;
-    let host = ErasureExecutionHostV1::open_verified_empty(
-        StoreConfig::Sqlite { path },
-        ErasureRecoveryLimitsV1::compiled_maximum(),
-    )?;
-    Ok((host, directory))
+    let (directory, path) = prepared_path(generation)?;
+    Ok((open_host_at(path)?, directory))
+}
+
+fn nested_read(
+    sender: &mut ErasureReadSenderV1<'_>,
+    outer: &ConsentAuthority,
+    inner: &ConsentAuthority,
+) -> Result<Read, Refused<&'static str>> {
+    sender.with_consent_snapshot(outer, &mut no_sleep, |sender| {
+        Ok(generation_in(sender, inner, &Cell::new(false)))
+    })
+}
+
+fn quarantining_read(sender: &mut ErasureReadSenderV1<'_>, authority: &ConsentAuthority) -> Read {
+    sender.with_consent_snapshot(authority, &mut no_sleep, |_| {
+        authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+        Ok(1)
+    })
+}
+
+fn failing_read(sender: &mut ErasureReadSenderV1<'_>, authority: &ConsentAuthority) -> Read {
+    sender.with_consent_snapshot(authority, &mut no_sleep, |_| Err("read failed"))
+}
+
+fn panicking_read_unwinds(
+    sender: &mut ErasureReadSenderV1<'_>,
+    authority: &ConsentAuthority,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        sender
+            .with_consent_snapshot::<u64, &str>(authority, &mut no_sleep, |_| {
+                resume_unwind(Box::new("read panicked"))
+            })
+            .is_ok()
+    }))
+    .is_err()
 }
 
 fn generation_in(
@@ -155,16 +200,13 @@ fn a_current_generation_reads_inside_the_sqlite_snapshot() -> TestResult {
 fn the_sqlite_read_runs_inside_an_open_snapshot_that_is_closed_afterwards() -> TestResult {
     let (mut host, _directory) = sqlite_host(3)?;
     let mut sender = host.read_sender()?;
-    let inner = unshared();
-    let nested: Result<Read, _> = sender.with_consent_snapshot(&leased(3)?, &mut no_sleep, |s| {
-        Ok::<_, &str>(s.with_consent_snapshot(&inner, &mut no_sleep, |_| Ok::<u64, &str>(1)))
-    });
-    assert_eq!(nested, Ok(refused(ConsentAuthorityErrorV1::Quarantined)));
-    assert_eq!(inner.state(), QUARANTINED);
+    let (outer, inner) = (leased(3)?, unshared());
     assert_eq!(
-        generation_in(&mut sender, &leased(3)?, &Cell::new(false)),
-        Ok(0)
+        nested_read(&mut sender, &outer, &inner),
+        Ok(refused(ConsentAuthorityErrorV1::Quarantined))
     );
+    assert_eq!(inner.state(), QUARANTINED);
+    assert_eq!(generation_in(&mut sender, &outer, &Cell::new(false)), Ok(0));
     Ok(())
 }
 
@@ -201,11 +243,10 @@ fn a_quarantine_during_the_sqlite_read_refuses_its_value() -> TestResult {
     let (mut host, _directory) = sqlite_host(3)?;
     let authority = leased(3)?;
     let mut sender = host.read_sender()?;
-    let result: Read = sender.with_consent_snapshot(&authority, &mut no_sleep, |_| {
-        authority.quarantine(ConsentQuarantineCauseV1::Unknown);
-        Ok(1)
-    });
-    assert_eq!(result, refused(ConsentAuthorityErrorV1::Quarantined));
+    assert_eq!(
+        quarantining_read(&mut sender, &authority),
+        refused(ConsentAuthorityErrorV1::Quarantined)
+    );
     Ok(())
 }
 
@@ -214,9 +255,10 @@ fn a_failing_sqlite_read_closes_the_snapshot() -> TestResult {
     let (mut host, _directory) = sqlite_host(3)?;
     let authority = leased(3)?;
     let mut sender = host.read_sender()?;
-    let failed: Read =
-        sender.with_consent_snapshot(&authority, &mut no_sleep, |_| Err("read failed"));
-    assert_eq!(failed, Err(Refused::Read("read failed")));
+    assert_eq!(
+        failing_read(&mut sender, &authority),
+        Err(Refused::Read("read failed"))
+    );
     assert_eq!(
         generation_in(&mut sender, &authority, &Cell::new(false)),
         Ok(0)
@@ -229,14 +271,7 @@ fn a_panicking_sqlite_read_still_closes_the_snapshot() -> TestResult {
     let (mut host, _directory) = sqlite_host(3)?;
     let authority = leased(3)?;
     let mut sender = host.read_sender()?;
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        sender
-            .with_consent_snapshot::<u64, &str>(&authority, &mut no_sleep, |_| {
-                resume_unwind(Box::new("read panicked"))
-            })
-            .is_ok()
-    }));
-    assert!(outcome.is_err());
+    assert!(panicking_read_unwinds(&mut sender, &authority));
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
     assert_eq!(
         generation_in(&mut sender, &authority, &Cell::new(false)),

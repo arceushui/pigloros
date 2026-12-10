@@ -610,10 +610,18 @@ fn an_opened_snapshot_is_refused_for_a_quarantined_authority() -> TestResult {
     Ok(())
 }
 
+fn store_bound_to_a_leased_authority(
+    generation: i64,
+) -> Result<SqliteStore, Box<dyn std::error::Error>> {
+    let mut store = store_at(generation)?;
+    let permit = leased(u64::try_from(generation)?)?.serving_append_permit()?;
+    store.bind_leased_consent_authority(permit)?;
+    Ok(store)
+}
+
 #[test]
 fn an_opened_snapshot_is_refused_for_a_permit_other_than_the_bound_one() -> TestResult {
-    let mut store = store_at(3)?;
-    store.bind_leased_consent_authority(leased(3)?.serving_append_permit()?)?;
+    let store = store_bound_to_a_leased_authority(3)?;
     let other = leased(3)?;
     assert_eq!(
         begin(&store, &other),

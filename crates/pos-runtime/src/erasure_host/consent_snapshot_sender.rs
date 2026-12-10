@@ -10,8 +10,7 @@ use std::time::Duration;
 mod tests;
 
 impl ErasureReadSenderV1<'_> {
-    /// Run `read` with this sender inside the consent authority's fenced read
-    /// snapshot, under the current inventory generation.
+    /// Run `read` with this sender inside the fenced consent snapshot.
     ///
     /// The snapshot is open for the whole of `read`, so every sender read in it
     /// sees the store as the fence checked it. It is closed again when `read`
