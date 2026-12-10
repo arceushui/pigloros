@@ -117,7 +117,7 @@ enum HelperEvent {
     KillFailed,
     Cancel,
     StopFinished,
-    Helper(Box<Result<TerminalHelperState, TerminalCaptureError>>),
+    Helper(Box<Result<Option<CaptureSource>, TerminalCaptureError>>),
 }
 
 enum CaptureSource {
@@ -921,7 +921,7 @@ impl TerminalOwner<'_> {
                 {
                     tokio::time::sleep(WITNESS_POLL).await;
                 }
-                helper
+                helper.map(capture_source)
             } => HelperEvent::Helper(Box::new(helper)),
         }
     }
@@ -930,11 +930,11 @@ impl TerminalOwner<'_> {
         &mut self,
         wait: &mut HelperWait,
         cutoff: Instant,
-        found: Result<TerminalHelperState, TerminalCaptureError>,
+        found: Result<Option<CaptureSource>, TerminalCaptureError>,
     ) -> Result<Option<CaptureSource>, TerminalCaptureError> {
         match found {
             Err(TerminalCaptureError::Deadline) => self.on_deadline(wait, cutoff).await,
-            other => other.map(capture_source),
+            other => other,
         }
     }
 
