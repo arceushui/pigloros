@@ -103,6 +103,7 @@ const FOLD_HISTORY_DOMAIN: &[u8] = b"PiglorOS.FactualFoldHistory.v1";
 const BUNDLE_DOMAIN: &[u8] = b"PiglorOS.DependencyClassificationBundle.v1";
 const TICK_DEPENDENCIES_DOMAIN: &[u8] = b"PiglorOS.FactualTickDependencies.v1";
 const RECORD_DOMAIN: &[u8] = b"PiglorOS.FactualTickRecord.v1";
+const PROVISIONAL_PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.ProvisionalNodeProvenance.v1";
 const SLOTTED_OWNER_TAG: u8 = 1;
 const SLOTLESS_OWNER_TAG: u8 = 2;
 const CBOR_UNSIGNED: u8 = 0;
@@ -1681,118 +1682,9 @@ impl<'a> FactualAssembly<'a> {
         Ok(())
     }
 
-    fn coordinates(&self) -> Result<Vec<DependencyNodeCoordinateV1>, FactualDependencyErrorV1> {
-        self.specs
-            .iter()
-            .map(|spec| {
-                let key = FactualNodeKeyV1 {
-                    tick: self.context.tick,
-                    scheduler_position: spec.scheduler_position,
-                    owner: spec.owner.as_str(),
-                    output_ordinal: spec.output_ordinal,
-                    schema_id: spec.schema_id,
-                };
-                let digest = factual_artifact_digest(self.context.timeline_id, key, spec.content);
-                DependencyNodeCoordinateV1::try_new(
-                    key.tick,
-                    key.scheduler_position,
-                    spec.owner.clone(),
-                    key.output_ordinal,
-                    key.schema_id,
-                    digest,
-                )
-                .map_err(FactualDependencyErrorV1::from)
-            })
-            .collect()
-    }
-
-    fn resolved(
-        &self,
-        coordinates: &[DependencyNodeCoordinateV1],
-        source: &FactualSource,
-    ) -> FactualResolved {
-        match source {
-            FactualSource::Node(index) => FactualResolved {
-                coordinate: coordinates[*index].clone(),
-                class: self.specs[*index].rule.class(),
-            },
-            FactualSource::Prior(prior) => FactualResolved {
-                coordinate: prior.coordinate.clone(),
-                class: prior.class,
-            },
-        }
-    }
-
-    fn row(
-        &self,
-        coordinates: &[DependencyNodeCoordinateV1],
-        index: usize,
-    ) -> Result<FactualRow, FactualDependencyErrorV1> {
-        let spec = &self.specs[index];
-        let consumer = &coordinates[index];
-        let class = spec.rule.class();
-        let sources: BTreeMap<Hash, FactualResolved> = spec
-            .sources
-            .iter()
-            .map(|input| self.resolved(coordinates, input))
-            .map(|resolved| (resolved.coordinate.artifact_digest(), resolved))
-            .collect();
-        if sources
-            .values()
-            .any(|resolved| breaks_class_rule(resolved.class, class))
-        {
-            return Err(FactualDependencyErrorV1::ClassRuleViolation);
-        }
-        let provenance = factual_provenance_digest(
-            self.context,
-            self.ingress,
-            &spec.owner,
-            spec.policy_identity,
-            spec.rule,
-        );
-        let edges = sources
-            .values()
-            .map(|input| {
-                let parts = EdgeParts {
-                    consumer,
-                    source: input,
-                    authorization: self.context.authority_grant,
-                    rule: spec.rule,
-                    provenance,
-                };
-                DependencyEdgeRecordV1::try_from_canonical(
-                    edge_bytes(&parts),
-                    consumer.clone(),
-                    input.coordinate.artifact_digest(),
-                )
-            })
-            .collect::<Result<Vec<_>, CounterfactualDependencyErrorV1>>()?;
-        let node = DependencyNodeRecordV1::try_new(
-            consumer.clone(),
-            class,
-            RecordedNodeOriginV1::Committed,
-            sources.keys().copied().collect(),
-            provenance,
-        )?;
-        Ok(FactualRow { node, edges })
-    }
-
     fn build(&self) -> Result<FactualTickDependenciesV1, FactualDependencyErrorV1> {
-        let coordinates = self.coordinates()?;
-        let mut order: Vec<usize> = (0..self.specs.len()).collect();
-        order.sort_by(|left, right| {
-            coordinates[*left]
-                .position_key()
-                .cmp(&coordinates[*right].position_key())
-        });
-        let mut rank = vec![0_u32; order.len()];
-        for (position, spec_index) in (0_u32..).zip(&order) {
-            rank[*spec_index] = position;
-        }
-        let built = order
-            .iter()
-            .map(|index| self.row(&coordinates, *index))
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = canonical_rows(self, &self.specs)?;
+        let rank = &rows.rank;
         let output_bindings: Vec<OutputNodeBindingV1> = (0_u32..)
             .zip(&self.output_specs)
             .map(|(draft_index, spec_index)| OutputNodeBindingV1 {
@@ -1808,15 +1700,13 @@ impl<'a> FactualAssembly<'a> {
                 node_index: rank[*spec_index],
             })
             .collect();
-        let fold = self.fold_binding(&rank);
+        let fold = self.fold_binding(rank);
         let tick = self.context.tick;
-        let (nodes, edge_groups): (Vec<_>, Vec<Vec<_>>) =
-            built.into_iter().map(|row| (row.node, row.edges)).unzip();
         TickDependencyRecordV1::try_new(
             tick,
             RecordedNodeOriginV1::Committed,
-            nodes,
-            edge_groups.into_iter().flatten().collect(),
+            rows.nodes,
+            rows.edges,
         )
         .map_err(FactualDependencyErrorV1::from)
         .map(|record| {
@@ -1835,6 +1725,178 @@ impl<'a> FactualAssembly<'a> {
                 .collect(),
         }
     }
+}
+
+/// What an assembly takes from the context it builds for.
+trait SpecBasis {
+    fn timeline_id(&self) -> TimelineId;
+    fn tick(&self) -> u64;
+    fn origin(&self) -> RecordedNodeOriginV1;
+    fn provenance(&self, spec: &FactualNodeSpec) -> Hash;
+    fn authorization(&self, source: &FactualResolved) -> Hash;
+}
+
+impl SpecBasis for FactualAssembly<'_> {
+    fn timeline_id(&self) -> TimelineId {
+        self.context.timeline_id
+    }
+
+    fn tick(&self) -> u64 {
+        self.context.tick
+    }
+
+    fn origin(&self) -> RecordedNodeOriginV1 {
+        RecordedNodeOriginV1::Committed
+    }
+
+    fn provenance(&self, spec: &FactualNodeSpec) -> Hash {
+        factual_provenance_digest(
+            self.context,
+            self.ingress,
+            &spec.owner,
+            spec.policy_identity,
+            spec.rule,
+        )
+    }
+
+    fn authorization(&self, _source: &FactualResolved) -> Hash {
+        self.context.authority_grant
+    }
+}
+
+/// The rows of an assembly in canonical order, and the record index of each
+/// spec.
+struct CanonicalRows {
+    rank: Vec<u32>,
+    nodes: Vec<DependencyNodeRecordV1>,
+    edges: Vec<DependencyEdgeRecordV1>,
+}
+
+fn node_coordinates<B: SpecBasis>(
+    basis: &B,
+    specs: &[FactualNodeSpec],
+) -> Result<Vec<DependencyNodeCoordinateV1>, FactualDependencyErrorV1> {
+    specs
+        .iter()
+        .map(|spec| {
+            let key = FactualNodeKeyV1 {
+                tick: basis.tick(),
+                scheduler_position: spec.scheduler_position,
+                owner: spec.owner.as_str(),
+                output_ordinal: spec.output_ordinal,
+                schema_id: spec.schema_id,
+            };
+            let digest = factual_artifact_digest(basis.timeline_id(), key, spec.content);
+            DependencyNodeCoordinateV1::try_new(
+                key.tick,
+                key.scheduler_position,
+                spec.owner.clone(),
+                key.output_ordinal,
+                key.schema_id,
+                digest,
+            )
+            .map_err(FactualDependencyErrorV1::from)
+        })
+        .collect()
+}
+
+fn resolved_source(
+    specs: &[FactualNodeSpec],
+    coordinates: &[DependencyNodeCoordinateV1],
+    source: &FactualSource,
+) -> FactualResolved {
+    match source {
+        FactualSource::Node(index) => FactualResolved {
+            coordinate: coordinates[*index].clone(),
+            class: specs[*index].rule.class(),
+        },
+        FactualSource::Prior(prior) => FactualResolved {
+            coordinate: prior.coordinate.clone(),
+            class: prior.class,
+        },
+    }
+}
+
+fn spec_row<B: SpecBasis>(
+    basis: &B,
+    specs: &[FactualNodeSpec],
+    coordinates: &[DependencyNodeCoordinateV1],
+    index: usize,
+) -> Result<FactualRow, FactualDependencyErrorV1> {
+    let spec = &specs[index];
+    let consumer = &coordinates[index];
+    let class = spec.rule.class();
+    let sources: BTreeMap<Hash, FactualResolved> = spec
+        .sources
+        .iter()
+        .map(|input| resolved_source(specs, coordinates, input))
+        .map(|resolved| (resolved.coordinate.artifact_digest(), resolved))
+        .collect();
+    if sources
+        .values()
+        .any(|resolved| breaks_class_rule(resolved.class, class))
+    {
+        return Err(FactualDependencyErrorV1::ClassRuleViolation);
+    }
+    let provenance = basis.provenance(spec);
+    let edges = sources
+        .values()
+        .map(|input| {
+            let parts = EdgeParts {
+                consumer,
+                source: input,
+                authorization: basis.authorization(input),
+                rule: spec.rule,
+                provenance,
+            };
+            DependencyEdgeRecordV1::try_from_canonical(
+                edge_bytes(&parts),
+                consumer.clone(),
+                input.coordinate.artifact_digest(),
+            )
+        })
+        .collect::<Result<Vec<_>, CounterfactualDependencyErrorV1>>()?;
+    let node = DependencyNodeRecordV1::try_new(
+        consumer.clone(),
+        class,
+        basis.origin(),
+        sources.keys().copied().collect(),
+        provenance,
+    )?;
+    Ok(FactualRow { node, edges })
+}
+
+fn canonical_order(coordinates: &[DependencyNodeCoordinateV1]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..coordinates.len()).collect();
+    order.sort_by(|left, right| {
+        coordinates[*left]
+            .position_key()
+            .cmp(&coordinates[*right].position_key())
+    });
+    order
+}
+
+fn canonical_rows<B: SpecBasis>(
+    basis: &B,
+    specs: &[FactualNodeSpec],
+) -> Result<CanonicalRows, FactualDependencyErrorV1> {
+    let coordinates = node_coordinates(basis, specs)?;
+    let order = canonical_order(&coordinates);
+    let mut rank = vec![0_u32; order.len()];
+    for (position, spec_index) in (0_u32..).zip(&order) {
+        rank[*spec_index] = position;
+    }
+    let built = order
+        .iter()
+        .map(|index| spec_row(basis, specs, &coordinates, *index))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (nodes, edge_groups): (Vec<_>, Vec<Vec<_>>) =
+        built.into_iter().map(|row| (row.node, row.edges)).unzip();
+    Ok(CanonicalRows {
+        rank,
+        nodes,
+        edges: edge_groups.into_iter().flatten().collect(),
+    })
 }
 
 /// Whether an edge from `source` into `consumer` breaks the class rule: a
@@ -1933,6 +1995,330 @@ pub fn assemble_factual_tick(
             assembly.build()
         }
     }
+}
+
+/// One authorization digest a plan binds to a root node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProvisionalRootAuthorizationV1 {
+    /// The artifact digest of the root node.
+    pub root: Hash,
+    /// The descriptor's authorization or the Intervention's consent decision.
+    pub authorization_digest: Hash,
+}
+
+/// The identity a provisional Tick's nodes share: the Fork, the Tick, and the
+/// plan that authorizes them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProvisionalTickContextV1 {
+    /// The Fork recording the Tick.
+    pub fork_id: TimelineId,
+    /// The provisional Tick.
+    pub tick: u64,
+    /// The digest of the plan.
+    pub plan_digest: Hash,
+    /// The plan's authorization digest of each root.
+    pub root_authorizations: Vec<ProvisionalRootAuthorizationV1>,
+}
+
+/// A root node of the plan that rides a provisional Tick record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProvisionalRootV1 {
+    /// The root's coordinate, at its effective Tick.
+    pub coordinate: DependencyNodeCoordinateV1,
+    /// The root's class: any class but endogenous or presentation-only.
+    pub class: RecordedDependencyClassV1,
+    /// The provenance digest the plan binds to the root.
+    pub provenance_digest: Hash,
+}
+
+/// One direct input of a provisional step or output node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProvisionalInputV1 {
+    /// The root at this index of the shape.
+    Root(u32),
+    /// A node recorded by an earlier Tick, committed or provisional.
+    Prior(FactualPriorNodeV1),
+}
+
+/// One output draft of a provisional Driver with its draft-specific inputs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProvisionalOutputV1 {
+    /// The staged draft.
+    pub draft: EventDraft,
+    /// The authority of the output declaration of the draft's Event type.
+    pub authority: OutputAuthorityV1,
+    /// The inputs of the output node besides its step node.
+    pub direct_inputs: Vec<ProvisionalInputV1>,
+}
+
+/// One stepped Driver of a provisional Tick.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProvisionalDriverStepV1 {
+    /// The Driver's owner ID.
+    pub owner: FactualOwnerIdV1,
+    /// The Driver's scheduler position, at least one.
+    pub scheduler_position: u32,
+    /// The closure's replay identity, or zero for a closureless entry.
+    pub policy_identity: Hash,
+    /// The inputs of the step node.
+    pub step_inputs: Vec<ProvisionalInputV1>,
+    /// The Driver's outputs, in vector order.
+    pub outputs: Vec<ProvisionalOutputV1>,
+}
+
+/// The shape of a provisional Tick.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProvisionalTickShapeV1 {
+    /// The root nodes that ride this record.
+    pub roots: Vec<ProvisionalRootV1>,
+    /// The stepped Drivers.
+    pub drivers: Vec<ProvisionalDriverStepV1>,
+}
+
+struct ProvisionalAssembly<'a> {
+    context: &'a ProvisionalTickContextV1,
+    authorizations: BTreeMap<Hash, Hash>,
+    roots: Vec<FactualPriorNodeV1>,
+    specs: Vec<FactualNodeSpec>,
+}
+
+impl SpecBasis for ProvisionalAssembly<'_> {
+    fn timeline_id(&self) -> TimelineId {
+        self.context.fork_id
+    }
+
+    fn tick(&self) -> u64 {
+        self.context.tick
+    }
+
+    fn origin(&self) -> RecordedNodeOriginV1 {
+        RecordedNodeOriginV1::Provisional
+    }
+
+    fn provenance(&self, spec: &FactualNodeSpec) -> Hash {
+        let mut hasher = domain_hasher(PROVISIONAL_PROVENANCE_DOMAIN);
+        hasher.update(&self.context.fork_id.inner().to_bytes());
+        hasher.update(self.context.plan_digest.as_bytes());
+        update_prefixed(&mut hasher, spec.owner.as_bytes());
+        hasher.update(spec.policy_identity.as_bytes());
+        update_prefixed(&mut hasher, spec.rule.rule_id().as_bytes());
+        hasher.update(&FactualRuleV1::VERSION.to_be_bytes());
+        finish(&hasher)
+    }
+
+    fn authorization(&self, source: &FactualResolved) -> Hash {
+        let digest = source.coordinate.artifact_digest();
+        let found = self.authorizations.get(&digest);
+        found.copied().unwrap_or(self.context.plan_digest)
+    }
+}
+
+impl<'a> ProvisionalAssembly<'a> {
+    fn new(context: &'a ProvisionalTickContextV1) -> Self {
+        Self {
+            context,
+            authorizations: root_authorizations(context),
+            roots: Vec::new(),
+            specs: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, spec: FactualNodeSpec) -> usize {
+        let index = self.specs.len();
+        self.specs.push(spec);
+        index
+    }
+
+    fn root_record(
+        &mut self,
+        root: &ProvisionalRootV1,
+    ) -> Result<DependencyNodeRecordV1, FactualDependencyErrorV1> {
+        if !root.class.is_root() {
+            return Err(FactualDependencyErrorV1::ClassRuleViolation);
+        }
+        let digest = root.coordinate.artifact_digest();
+        if !self.authorizations.contains_key(&digest) {
+            return Err(FactualDependencyErrorV1::UnresolvedInput);
+        }
+        let node = FactualPriorNodeV1::new(root.coordinate.clone(), root.class);
+        self.roots.push(node);
+        DependencyNodeRecordV1::try_new(
+            root.coordinate.clone(),
+            root.class,
+            RecordedNodeOriginV1::Provisional,
+            Vec::new(),
+            root.provenance_digest,
+        )
+        .map_err(FactualDependencyErrorV1::from)
+    }
+
+    fn root_records(
+        &mut self,
+        roots: &[ProvisionalRootV1],
+    ) -> Result<Vec<DependencyNodeRecordV1>, FactualDependencyErrorV1> {
+        roots.iter().map(|root| self.root_record(root)).collect()
+    }
+
+    fn resolve(
+        &self,
+        input: &ProvisionalInputV1,
+    ) -> Result<FactualSource, FactualDependencyErrorV1> {
+        match input {
+            ProvisionalInputV1::Root(index) => self.root(*index),
+            ProvisionalInputV1::Prior(prior) => self.resolve_prior(prior),
+        }
+    }
+
+    fn root(&self, index: u32) -> Result<FactualSource, FactualDependencyErrorV1> {
+        let found = self.roots.get(index as usize);
+        found
+            .map(|root| FactualSource::Prior(root.clone()))
+            .ok_or(FactualDependencyErrorV1::UnresolvedInput)
+    }
+
+    /// A prior node must lie at a strictly lower Tick, and a root among them
+    /// needs its authorization in the context.
+    fn resolve_prior(
+        &self,
+        prior: &FactualPriorNodeV1,
+    ) -> Result<FactualSource, FactualDependencyErrorV1> {
+        let earlier = prior.coordinate.tick() < self.context.tick;
+        let digest = prior.coordinate.artifact_digest();
+        let authorized = !prior.class.is_root() || self.authorizations.contains_key(&digest);
+        if earlier && authorized {
+            Ok(FactualSource::Prior(prior.clone()))
+        } else {
+            Err(FactualDependencyErrorV1::UnresolvedInput)
+        }
+    }
+
+    fn resolve_all(
+        &self,
+        inputs: &[ProvisionalInputV1],
+    ) -> Result<Vec<FactualSource>, FactualDependencyErrorV1> {
+        inputs
+            .iter()
+            .map(|input| self.resolve(input))
+            .collect::<Result<Vec<_>, _>>()
+    }
+
+    fn drivers(
+        &mut self,
+        drivers: &[ProvisionalDriverStepV1],
+    ) -> Result<(), FactualDependencyErrorV1> {
+        drivers.iter().try_for_each(|driver| self.driver(driver))
+    }
+
+    fn driver(&mut self, driver: &ProvisionalDriverStepV1) -> Result<(), FactualDependencyErrorV1> {
+        if driver.scheduler_position == 0 {
+            return Err(CounterfactualDependencyErrorV1::FieldOutOfBounds.into());
+        }
+        let step = self.push_step(driver)?;
+        for (ordinal, output) in (1_u32..).zip(&driver.outputs) {
+            self.push_output(driver, step, ordinal, output)?;
+        }
+        Ok(())
+    }
+
+    fn push_step(
+        &mut self,
+        driver: &ProvisionalDriverStepV1,
+    ) -> Result<usize, FactualDependencyErrorV1> {
+        let drafts: Vec<EventDraft> = driver
+            .outputs
+            .iter()
+            .map(|output| output.draft.clone())
+            .collect();
+        let sources = self.resolve_all(&driver.step_inputs)?;
+        Ok(self.push(FactualNodeSpec {
+            scheduler_position: driver.scheduler_position,
+            owner: driver.owner.as_str().to_owned(),
+            output_ordinal: 0,
+            schema_id: FACTUAL_STEP_SCHEMA_ID_V1,
+            content: factual_step_content_digest(driver.policy_identity, &drafts),
+            rule: FactualRuleV1::DriverStep,
+            policy_identity: driver.policy_identity,
+            sources,
+        }))
+    }
+
+    fn push_output(
+        &mut self,
+        driver: &ProvisionalDriverStepV1,
+        step: usize,
+        ordinal: u32,
+        output: &ProvisionalOutputV1,
+    ) -> Result<(), FactualDependencyErrorV1> {
+        let mut sources = vec![FactualSource::Node(step)];
+        sources.extend(self.resolve_all(&output.direct_inputs)?);
+        self.push(FactualNodeSpec {
+            scheduler_position: driver.scheduler_position,
+            owner: driver.owner.as_str().to_owned(),
+            output_ordinal: ordinal,
+            schema_id: factual_event_schema_id(output.draft.event_type.as_str()),
+            content: factual_output_content_digest(&output.draft),
+            rule: FactualRuleV1::for_authority(output.authority),
+            policy_identity: driver.policy_identity,
+            sources,
+        });
+        Ok(())
+    }
+
+    fn build(
+        &self,
+        roots: Vec<DependencyNodeRecordV1>,
+    ) -> Result<TickDependencyRecordV1, FactualDependencyErrorV1> {
+        let rows = canonical_rows(self, &self.specs)?;
+        let mut nodes = rows.nodes;
+        nodes.extend(roots);
+        nodes.sort_by(|left, right| {
+            left.coordinate()
+                .position_key()
+                .cmp(&right.coordinate().position_key())
+        });
+        let tick = self.context.tick;
+        TickDependencyRecordV1::try_new(tick, RecordedNodeOriginV1::Provisional, nodes, rows.edges)
+            .map_err(FactualDependencyErrorV1::from)
+    }
+}
+
+fn root_authorizations(context: &ProvisionalTickContextV1) -> BTreeMap<Hash, Hash> {
+    let entries = &context.root_authorizations;
+    entries
+        .iter()
+        .map(|entry| (entry.root, entry.authorization_digest))
+        .collect()
+}
+
+/// Assemble the record of one provisional Tick of a Fork from resolved
+/// inputs.
+///
+/// The assembly is pure and distinct from the factual one: it records only
+/// the Drivers' own nodes and the plan's root nodes that ride this record. A
+/// stepped Driver holds one step node at `(tick, position, owner, 0)` with
+/// the step schema and one output node per draft at ordinals `1..=k`; there
+/// is no snapshot, verified-prefix, history, fold, or ingress node. Every
+/// node and the record carry the provisional origin. An edge out of a root
+/// carries the plan's authorization digest for that root; every other edge
+/// carries the plan digest. A step node holds exactly the inputs the shape
+/// declares for it, so a Driver with none yields an input-free step node,
+/// which the caller decides to refuse.
+///
+/// # Errors
+/// Returns `UnresolvedInput` for a root index outside the shape, a prior node
+/// not at a strictly lower Tick, and a root without an authorization digest
+/// in the context; `ClassRuleViolation` for a root of a non-root class and
+/// for a presentation-only input of a node of another class; and
+/// `Record(..)` for a scheduler position of zero and for any fault of the
+/// record contract, including a root after the record's Tick.
+pub fn assemble_provisional_tick(
+    context: &ProvisionalTickContextV1,
+    shape: &ProvisionalTickShapeV1,
+) -> Result<TickDependencyRecordV1, FactualDependencyErrorV1> {
+    let mut assembly = ProvisionalAssembly::new(context);
+    let roots = assembly.root_records(&shape.roots)?;
+    assembly.drivers(&shape.drivers)?;
+    assembly.build(roots)
 }
 
 /// The head of a Timeline's factual history.
