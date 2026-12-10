@@ -709,7 +709,7 @@ pub(super) mod cases {
             .map_err(|_| "poisoned fixture")?
             .reset_times
             .clone();
-        assert!(!times.is_empty());
+        assert!(times.len() > 1, "{times:?}");
         assert!(times.iter().all(|time| *time < deadline), "{times:?}");
         Ok(())
     }

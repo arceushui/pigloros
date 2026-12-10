@@ -422,7 +422,7 @@ async fn remove_with_proxy(
     };
     loop {
         reset_failed(&proxy, &name, deadline).await?;
-        if remaining(deadline).is_none() {
+        if Instant::now() >= deadline {
             return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
         }
         let waited = timeout(
@@ -436,11 +436,6 @@ async fn remove_with_proxy(
     }
 }
 
-/// The time left before `deadline`, or `None` once it has been reached.
-fn remaining(deadline: Instant) -> Option<Duration> {
-    Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero())
-}
-
 /// Send `ResetFailedUnit` unless `deadline` has passed; the exact
 /// missing-unit error is accepted.
 async fn reset_failed(
@@ -448,7 +443,7 @@ async fn reset_failed(
     name: &TransientServiceUnitName,
     deadline: Instant,
 ) -> Result<(), SystemdAttemptUnitTeardownError> {
-    if remaining(deadline).is_none() {
+    if Instant::now() >= deadline {
         return Err(SystemdAttemptUnitTeardownError::DeadlineElapsed);
     }
     match proxy.reset_failed_unit(name.as_str().to_owned()).await {
