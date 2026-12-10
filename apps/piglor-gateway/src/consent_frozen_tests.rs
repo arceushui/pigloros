@@ -9,8 +9,8 @@ use pos_runtime::ErasureExecutionHostV1;
 use pos_store::{sqlite::SqliteStore, StoreConfig};
 
 use crate::consent_read::fixtures::{
-    grant_payload, new_ledger, plant_fence_row, policy, signer, TestResult, FROZEN_ROW, OWNER,
-    UNREADABLE_ROW,
+    grant_payload, new_ledger, plant_fence_row, policy, signer, FenceRow, TestResult, FROZEN_ROW,
+    OWNER, UNREADABLE_ROW,
 };
 use crate::{Gateway, GatewayError};
 
@@ -21,7 +21,7 @@ struct Frozen {
     _directory: tempfile::TempDir,
 }
 
-fn frozen_gateway(lifecycle: Option<i64>) -> TestResult<Frozen> {
+fn frozen_gateway(row: Option<FenceRow>) -> TestResult<Frozen> {
     let directory = tempfile::tempdir()?;
     let file = directory.path().join("consent.sqlite");
     let path = file
@@ -39,7 +39,7 @@ fn frozen_gateway(lifecycle: Option<i64>) -> TestResult<Frozen> {
     let mut host =
         ErasureExecutionHostV1::open_verified_empty(StoreConfig::Sqlite { path }, limits)?;
     host.freeze_timeline_for_test(timeline);
-    plant_fence_row(&mut host, timeline, lifecycle)?;
+    plant_fence_row(&mut host, timeline, row)?;
     Ok(Frozen {
         gateway: Gateway::unprotected_for_harness(host)?,
         timeline,

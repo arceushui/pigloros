@@ -18,6 +18,14 @@ const FROZEN_ROWS_SQL: &str = concat!(
     "), 0) FROM erasure_fence_rows WHERE timeline_id = ?1"
 );
 
+fn insert_row_sql(timeline: TimelineId, lifecycle_code: i64) -> String {
+    format!(
+        "INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
+         VALUES ('{timeline}', x'{request}', {lifecycle_code});",
+        request = "07".repeat(32)
+    )
+}
+
 impl SqliteStore {
     /// Whether the exact `timeline` has a B6 fence row, that is, is frozen.
     ///
@@ -45,10 +53,9 @@ impl SqliteStore {
             })
     }
 
-    /// Plant one fence row of the exact `timeline` on this store's own
+    /// Plant one valid fence row of the exact `timeline` on this store's own
     /// connection, so the store's inventory data version stays unchanged.
-    /// Check constraints are relaxed only for a lifecycle code outside the
-    /// valid range, and always restored.
+    /// The table's check constraints apply.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the row cannot be written.
@@ -57,13 +64,24 @@ impl SqliteStore {
         timeline: TimelineId,
         lifecycle_code: i64,
     ) -> Result<(), CoreError> {
-        let relaxed = !(2..=6).contains(&lifecycle_code);
+        self.conn
+            .execute_batch(&insert_row_sql(timeline, lifecycle_code))
+            .map_err(Self::into_storage_error)
+    }
+
+    /// Plant one malformed fence row of the exact `timeline`: the check
+    /// constraints are relaxed for the insert and always restored.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when the row cannot be written.
+    pub fn plant_malformed_erasure_fence_row_for_test(
+        &self,
+        timeline: TimelineId,
+        lifecycle_code: i64,
+    ) -> Result<(), CoreError> {
         let planted = self.conn.execute_batch(&format!(
-            "PRAGMA ignore_check_constraints = {relaxed};
-             INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
-             VALUES ('{timeline}', x'{request}', {lifecycle_code});",
-            relaxed = i32::from(relaxed),
-            request = "07".repeat(32)
+            "PRAGMA ignore_check_constraints = ON; {}",
+            insert_row_sql(timeline, lifecycle_code)
         ));
         let reset = self
             .conn

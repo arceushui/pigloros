@@ -1,13 +1,13 @@
 use super::*;
 use crate::consent_read::fixtures::{
-    plant_fence_row, TestResult, FROZEN_ROW, OWNER, UNREADABLE_ROW,
+    plant_fence_row, FenceRow, TestResult, FROZEN_ROW, OWNER, UNREADABLE_ROW,
 };
 use crate::executor::StoreExecutor;
 use pos_core::{ConsentAuthority, ErasureRecoveryLimitsV1};
 use pos_store::StoreConfig;
 
 fn frozen_executor(
-    lifecycle: Option<i64>,
+    row: Option<FenceRow>,
 ) -> TestResult<(
     StoreExecutor,
     TimelineId,
@@ -19,7 +19,7 @@ fn frozen_executor(
     let mut host =
         ErasureExecutionHostV1::open_verified_empty(StoreConfig::Sqlite { path }, limits)?;
     host.freeze_timeline_for_test(timeline);
-    plant_fence_row(&mut host, timeline, lifecycle)?;
+    plant_fence_row(&mut host, timeline, row)?;
     let (authority, permit) = ConsentAuthority::new_with_permit();
     Ok((
         StoreExecutor::new_with_erasure_host(host, permit)?,

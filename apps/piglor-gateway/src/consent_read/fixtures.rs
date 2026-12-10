@@ -221,19 +221,28 @@ pub(crate) fn grant_payload(policy: ConsentGrantPolicyV1) -> TestResult<Vec<u8>>
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) const FROZEN_ROW: Option<i64> = Some(2);
+#[derive(Clone, Copy)]
+pub(crate) enum FenceRow {
+    Frozen,
+    Malformed,
+}
+
 #[cfg(target_os = "linux")]
-pub(crate) const UNREADABLE_ROW: Option<i64> = Some(9);
+pub(crate) const FROZEN_ROW: Option<FenceRow> = Some(FenceRow::Frozen);
+#[cfg(target_os = "linux")]
+pub(crate) const UNREADABLE_ROW: Option<FenceRow> = Some(FenceRow::Malformed);
 
 #[cfg(target_os = "linux")]
 /// Plant one B6 fence row for `timeline` on the host's own store connection.
 pub(crate) fn plant_fence_row(
     host: &mut pos_runtime::ErasureExecutionHostV1,
     timeline: TimelineId,
-    lifecycle: Option<i64>,
+    row: Option<FenceRow>,
 ) -> TestResult {
-    if let Some(lifecycle) = lifecycle {
-        host.plant_fence_row_for_test(timeline, lifecycle)?;
+    match row {
+        Some(FenceRow::Frozen) => host.plant_fence_row_for_test(timeline, 2)?,
+        Some(FenceRow::Malformed) => host.plant_malformed_fence_row_for_test(timeline, 9)?,
+        None => {}
     }
     Ok(())
 }

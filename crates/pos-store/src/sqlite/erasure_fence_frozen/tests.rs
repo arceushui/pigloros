@@ -67,17 +67,29 @@ fn a_planted_row_freezes_and_a_planted_malformed_row_fails_closed() -> TestResul
     store.plant_erasure_fence_row_for_test(frozen, 2)?;
     assert!(store.timeline_has_erasure_fence_rows(frozen)?);
     let malformed = TimelineId::new();
-    store.plant_erasure_fence_row_for_test(malformed, 9)?;
+    store.plant_malformed_erasure_fence_row_for_test(malformed, 9)?;
     assert!(store.timeline_has_erasure_fence_rows(malformed).is_err());
     Ok(())
 }
 
 #[test]
-fn a_failed_plant_restores_the_check_constraints() -> TestResult {
+fn a_valid_plant_keeps_the_check_constraints() {
+    let store = SqliteStore::open_in_memory();
+    assert!(store.is_ok_and(|store| store
+        .plant_erasure_fence_row_for_test(TimelineId::new(), 9)
+        .is_err()));
+}
+
+#[test]
+fn a_failed_malformed_plant_restores_the_check_constraints() -> TestResult {
     let store = SqliteStore::open_in_memory()?;
     let timeline = TimelineId::new();
-    store.plant_erasure_fence_row_for_test(timeline, 2)?;
-    assert!(store.plant_erasure_fence_row_for_test(timeline, 9).is_err());
+    store.plant_malformed_erasure_fence_row_for_test(timeline, 9)?;
+    let duplicate = store.plant_malformed_erasure_fence_row_for_test(timeline, 9);
+    assert!(matches!(
+        duplicate,
+        Err(CoreError::Storage(message)) if message.contains("UNIQUE")
+    ));
     assert!(insert(&store.conn, TimelineId::new(), 9).is_err());
     Ok(())
 }
