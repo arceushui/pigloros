@@ -1,0 +1,14 @@
+name: diag-p-minimal
+
+on:
+  pull_request_target:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  noop:
+    if: github.event.label.name == 'never-matches'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo hi

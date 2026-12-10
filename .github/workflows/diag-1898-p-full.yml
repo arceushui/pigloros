@@ -1,8 +1,8 @@
-name: diag-c-nostate
+name: diag-p-full
 
 on:
-  push:
-    branches: [diag/1898-startup]
+  pull_request_target:
+    types: [labeled]
 
 permissions: {}
 
@@ -10,9 +10,10 @@ jobs:
   verdict:
     name: Submit AI review verdict
     if: >-
-      github.event.label.name == 'ready for review' ||
+      github.event.pull_request.state == 'open' &&
+      (github.event.label.name == 'ready for review' ||
       github.event.label.name == 'ai-approved' ||
-      github.event.label.name == 'ai-changes-requested'
+      github.event.label.name == 'ai-changes-requested')
     concurrency:
       group: ai-review-verdict-${{ github.event.pull_request.number }}
       cancel-in-progress: false
