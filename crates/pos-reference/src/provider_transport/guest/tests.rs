@@ -2,6 +2,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread::JoinHandle;
 
+use ciborium::value::Value;
+
 use super::super::{read_frame, write_frame, Deadline};
 use super::*;
 use crate::provider_admission::test_support::{
@@ -252,6 +254,68 @@ fn a_request_that_is_not_an_spx1_never_reaches_the_provider() -> TestResult {
         Duration::from_secs(5),
     );
     assert_eq!(result.err(), Some(GuestExecuteError::BeforeAdmission));
+    join(served)
+}
+
+/// A runtime-signed SCA1 or SCY1 for the cancellation of attempt `[7; 16]` by request `[5; 16]`.
+fn signed_answer(
+    fixture: &TransportAdmissionFixture,
+    magic: &str,
+    fields: Vec<Value>,
+) -> TestResult<Vec<u8>> {
+    let key = Value::Text(
+        fixture
+            .provider
+            .manifest()
+            .runtime_attestation_key_id
+            .clone(),
+    );
+    let record = [Value::Text(magic.to_owned()), Value::Integer(1_u64.into())]
+        .into_iter()
+        .chain([
+            Value::Bytes([5; 16].to_vec()),
+            Value::Bytes([7; 16].to_vec()),
+        ])
+        .chain(fields)
+        .chain([key])
+        .collect();
+    fixture.sign_runtime_record(magic, Value::Array(record))
+}
+
+#[test]
+fn a_cancel_reports_its_request_written_and_its_acknowledgement_recorded() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let (request, bytes) =
+        fixture
+            .provider
+            .cancel_request([5; 16], derived_nonce("guest tests"), [7; 16], [8; 32])?;
+    let recorded_ack = signed_answer(&fixture, "SCA1", vec![Value::Bytes([8; 32].to_vec())])?;
+    let cancel_answer = signed_answer(
+        &fixture,
+        "SCY1",
+        vec![Value::Integer(0_u64.into()), Value::Bytes([9; 32].to_vec())],
+    )?;
+    let served = serve(move |listener| {
+        let deadline = deadline()?;
+        let mut stream = accept(&listener)?;
+        read_frame(&mut stream, &deadline)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("request frame missing")?;
+        drain(&mut stream, &deadline)?;
+        send(&mut stream, &recorded_ack, &deadline)?;
+        send(&mut stream, &cancel_answer, &deadline)?;
+        finish(&stream)
+    })?;
+    let (mut sent, mut recorded) = (0_u32, 0_u32);
+    served.client.cancel(
+        &fixture.provider,
+        &request,
+        &bytes,
+        Some([9; 32]),
+        Duration::from_secs(5),
+        (|| sent += 1, || recorded += 1),
+    )?;
+    assert_eq!((sent, recorded), (1, 1));
     join(served)
 }
 

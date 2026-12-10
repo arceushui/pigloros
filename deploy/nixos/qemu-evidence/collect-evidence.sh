@@ -157,6 +157,8 @@ EVIDENCE_LIMIT=65536
 # The most bytes of the case's runtime and attempt unit journal that execute-stderr keeps: the
 # newest lines, which show the path that failed.
 JOURNAL_LIMIT=16384
+# The room that execute-stderr keeps for the stager's status line.
+STATUS_LINE_LIMIT=32
 
 # The provider's empty private runtime directories, as its startup leaves them.
 provision_runtime() {
@@ -783,7 +785,7 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   # What the runtime and attempt units said, to read a case that ended before it ran (the judge
   # reads none of this file). A noisy stderr is cut first, so that it cannot push out the newest
   # journal lines or the stager's status line.
-  cap_evidence "${dir}/execute-stderr" $((EVIDENCE_LIMIT - JOURNAL_LIMIT))
+  cap_evidence "${dir}/execute-stderr" $((EVIDENCE_LIMIT - JOURNAL_LIMIT - STATUS_LINE_LIMIT))
   journalctl --sync || true
   { journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
     --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
