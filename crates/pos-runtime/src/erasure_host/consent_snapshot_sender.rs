@@ -1,6 +1,8 @@
 //! A host read sender's reads inside the Gateway's fenced consent snapshot.
 
-use super::{ConsentSnapshotReadErrorV1, ErasureReadSenderV1};
+use super::{
+    ConsentSnapshotReadErrorV1, ErasureExecutionHostV1, ErasureHostErrorV1, ErasureReadSenderV1,
+};
 use pos_core::ConsentAuthority;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::Duration;
@@ -8,6 +10,35 @@ use std::time::Duration;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
+
+impl ErasureExecutionHostV1 {
+    /// Fence every [`Self::read_fenced`] with `authority`'s consent snapshot.
+    pub fn bind_consent_read_authority(&mut self, authority: ConsentAuthority) {
+        self.consent_read_authority = Some(authority);
+    }
+
+    /// Run `read` with a fresh sender, inside the bound authority's fenced
+    /// consent snapshot when one is bound.
+    ///
+    /// # Errors
+    /// The refusals of [`ErasureReadSenderV1::with_consent_snapshot`]; with
+    /// no authority bound, a stale host or the failure of `read`.
+    pub fn read_fenced<T>(
+        &mut self,
+        read: impl FnOnce(&mut ErasureReadSenderV1<'_>) -> Result<T, ErasureHostErrorV1>,
+    ) -> Result<T, ConsentSnapshotReadErrorV1<ErasureHostErrorV1>> {
+        let authority = self.consent_read_authority.clone();
+        let mut sender = self
+            .read_sender()
+            .map_err(ConsentSnapshotReadErrorV1::Host)?;
+        match authority {
+            Some(authority) => {
+                sender.with_consent_snapshot(&authority, &mut std::thread::sleep, read)
+            }
+            None => read(&mut sender).map_err(ConsentSnapshotReadErrorV1::Read),
+        }
+    }
+}
 
 impl ErasureReadSenderV1<'_> {
     /// Run `read` with this sender inside the fenced consent snapshot.

@@ -16,6 +16,7 @@ use pos_store::StoreConfig;
 use serde::Serialize;
 
 use super::*;
+use crate::executor::consent_read::fixtures as consent_fixtures;
 use crate::{
     executor::scenario_room::{
         run_room_operation, RoomAdmissionV1, RoomClaimV1, RoomOperationV1, RoomOutcomeV1,
@@ -1523,5 +1524,25 @@ fn the_golden_examples_carry_the_derived_provenance_digest() -> TestResult {
             "{name}"
         );
     }
+    Ok(())
+}
+
+fn open_previews(host: &mut ErasureExecutionHostV1) -> TestResult {
+    host.command_sender()?
+        .open_root_timeline(decision_previews_timeline(), "previews")?;
+    Ok(())
+}
+
+fn scan_text(host: &mut ErasureExecutionHostV1) -> String {
+    consent_fixtures::error_text(scan(host))
+}
+
+#[test]
+fn the_preview_scan_reads_inside_the_consent_snapshot() -> TestResult {
+    assert_eq!(
+        consent_fixtures::sqlite_outcomes(&open_previews, &scan_text)?,
+        [true; 3]
+    );
+    assert!(consent_fixtures::memory_serves(&open_previews, &scan_text)?);
     Ok(())
 }

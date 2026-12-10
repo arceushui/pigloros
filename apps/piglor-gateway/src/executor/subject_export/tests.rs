@@ -20,6 +20,7 @@ use serde::Serialize;
 use ulid::Ulid;
 
 use super::*;
+use crate::executor::consent_read::fixtures as consent_fixtures;
 use crate::{
     executor::decision_preview::tests::{erase, raw_revision},
     host_timelines::HostTimelinesV1,
@@ -2707,4 +2708,44 @@ fn an_append_without_an_event_is_the_internal_failure_arm() {
         refusal_text(first_appended_export_event(Vec::new())),
         "Internal"
     );
+}
+
+fn scan_is_fenced_text(host: &mut ErasureExecutionHostV1) -> String {
+    consent_fixtures::error_text(export_scan_events(host, true))
+}
+
+fn cut_timeline_is_fenced_text(host: &mut ErasureExecutionHostV1) -> String {
+    let row = HostTimelineScopeRowV1 {
+        id: TimelineId::new(),
+        owner: None,
+        fork_point: None,
+        frozen: false,
+        withheld: false,
+    };
+    consent_fixtures::error_text(export_cut_timeline(host, &row))
+}
+
+#[test]
+fn the_export_scan_reads_inside_the_consent_snapshot() -> consent_fixtures::TestResult {
+    let none = &consent_fixtures::no_prepare;
+    assert_eq!(
+        consent_fixtures::sqlite_outcomes(none, &scan_is_fenced_text)?,
+        [true; 3]
+    );
+    assert!(consent_fixtures::memory_serves(none, &scan_is_fenced_text)?);
+    Ok(())
+}
+
+#[test]
+fn an_export_cut_timeline_reads_inside_the_consent_snapshot() -> consent_fixtures::TestResult {
+    let none = &consent_fixtures::no_prepare;
+    assert_eq!(
+        consent_fixtures::sqlite_outcomes(none, &cut_timeline_is_fenced_text)?,
+        [true; 3]
+    );
+    assert!(consent_fixtures::memory_serves(
+        none,
+        &cut_timeline_is_fenced_text
+    )?);
+    Ok(())
 }

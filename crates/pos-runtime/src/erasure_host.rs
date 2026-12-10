@@ -42,8 +42,9 @@ use pos_core::{
         PurgeOutcome, SeqRange,
     },
     AuthorityEvaluatorV1, AuthorityRegistrySnapshotV1, AuthorizationDecisionV1,
-    AuthorizationRequestV1, ConsentAppendPermit, CoreError, ErasureAcknowledgementProvenanceV1,
-    ErasureAcknowledgementV1, ErasureAdministrativeResolutionV1, ErasureAtomicFreezeResultV1,
+    AuthorizationRequestV1, ConsentAppendPermit, ConsentAuthority, CoreError,
+    ErasureAcknowledgementProvenanceV1, ErasureAcknowledgementV1,
+    ErasureAdministrativeResolutionV1, ErasureAtomicFreezeResultV1,
     ErasureAttemptQuotaReservationV1, ErasureAuthorizationDecisionV1, ErasureCasEffectV1,
     ErasureCasOutcomeV1, ErasureContainmentGateV1, ErasureCoordinatorPortV1,
     ErasureCoordinatorStateMachineV1, ErasureCorrectionProvenanceV1, ErasureDestructionCommandV1,
@@ -2092,6 +2093,7 @@ pub struct ErasureExecutionHostV1 {
     recovery_limits: ErasureRecoveryLimitsV1,
     state: HostStateV1,
     fence_readiness: Option<pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1>,
+    consent_read_authority: Option<ConsentAuthority>,
     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
     consent_revocation_signer: Option<GatewayRevocationSignerV1>,
     #[cfg(test)]
@@ -2180,6 +2182,7 @@ impl ErasureExecutionHostV1 {
             state: HostStateV1::Closed,
             fence_readiness: None,
             #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+            consent_read_authority: None,
             consent_revocation_signer: None,
             #[cfg(test)]
             fail_inventory_publication: false,
@@ -10687,6 +10690,22 @@ mod tests {
     #[test]
     fn a_passthrough_consent_snapshot_reads() -> Result<(), ErasureHostErrorV1> {
         assert_eq!(store_snapshot_read(FaultModeV1::Passthrough)?, Ok(true));
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_consent_snapshot_refuses_a_fenced_host_read() -> Result<(), ErasureHostErrorV1> {
+        let mut host = ErasureExecutionHostV1::recover_verified_empty(
+            Box::new(fault_store(FaultModeV1::ConsentSnapshotBusy)),
+            4,
+        )?;
+        host.bind_consent_read_authority(serving_authority());
+        assert_eq!(
+            host.read_fenced(|_| Ok(true)),
+            Err(ConsentSnapshotReadErrorV1::Authority(
+                pos_core::ConsentAuthorityErrorV1::Busy
+            ))
+        );
         Ok(())
     }
 

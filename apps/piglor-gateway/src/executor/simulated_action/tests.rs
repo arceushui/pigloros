@@ -11,6 +11,7 @@ use pos_core::{
 use pos_store::StoreConfig;
 
 use super::*;
+use crate::executor::consent_read::fixtures as consent_fixtures;
 use crate::mode_profile::{test_bound_host, GatewayModeProfileIdV1};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -265,11 +266,15 @@ fn only_the_created_shape_is_a_factual_timeline() {
 fn only_a_frozen_read_is_withheld() {
     assert!(matches!(unfrozen(Ok(3)), Ok(Some(3))));
     assert!(matches!(
-        unfrozen::<()>(Err(ErasureHostErrorV1::AccessFrozen)),
+        unfrozen::<()>(Err(pos_runtime::ConsentSnapshotReadErrorV1::Read(
+            ErasureHostErrorV1::AccessFrozen
+        ))),
         Ok(None)
     ));
     assert!(matches!(
-        unfrozen::<()>(Err(ErasureHostErrorV1::AdapterFailure)),
+        unfrozen::<()>(Err(pos_runtime::ConsentSnapshotReadErrorV1::Read(
+            ErasureHostErrorV1::AdapterFailure
+        ))),
         Err(DecisionPreviewErrorV1::Store(_))
     ));
 }
@@ -433,4 +438,32 @@ fn an_unreadable_committed_event_is_unavailable() -> TestResult {
         assert!(read.err().is_some_and(|error| is_unavailable(&error)));
     }
     Ok(())
+}
+
+fn shaped_factual_text(host: &mut ErasureExecutionHostV1) -> String {
+    consent_fixtures::error_text(shaped_factual(host, TimelineId::new(), EntityId::new()))
+}
+
+fn last_action_text(host: &mut ErasureExecutionHostV1) -> String {
+    let read = last_simulated_action(host, TimelineId::new(), EntityId::new(), &mut || {
+        Duration::ZERO
+    });
+    consent_fixtures::error_text(read)
+}
+
+fn assert_fenced_read(call: consent_fixtures::CallV1<'_>) -> TestResult {
+    let none = &consent_fixtures::no_prepare;
+    assert_eq!(consent_fixtures::sqlite_outcomes(none, call)?, [true; 3]);
+    assert!(consent_fixtures::memory_serves(none, call)?);
+    Ok(())
+}
+
+#[test]
+fn the_factual_shape_is_read_inside_the_consent_snapshot() -> TestResult {
+    assert_fenced_read(&shaped_factual_text)
+}
+
+#[test]
+fn the_last_action_is_read_inside_the_consent_snapshot() -> TestResult {
+    assert_fenced_read(&last_action_text)
 }

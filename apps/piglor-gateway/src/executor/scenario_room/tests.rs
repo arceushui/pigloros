@@ -5,6 +5,7 @@ use pos_runtime::{RoomParticipantKindV1, RoomParticipantV1, RoomPluginRefV1, Roo
 use pos_store::StoreConfig;
 
 use super::*;
+use crate::executor::consent_read::fixtures as consent_fixtures;
 use crate::mode_profile::test_bound_host;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -569,4 +570,38 @@ fn an_expired_room_command_replies() -> TestResult {
         Err(StoreExecutorError::DeadlineExceeded)
     ));
     Ok(())
+}
+
+fn host_timelines_text(host: &mut ErasureExecutionHostV1) -> String {
+    consent_fixtures::error_text(host_timelines(host))
+}
+
+fn read_all_text(host: &mut ErasureExecutionHostV1) -> String {
+    consent_fixtures::error_text(read_all(host, TimelineId::new()))
+}
+
+fn read_events_text(host: &mut ErasureExecutionHostV1) -> String {
+    consent_fixtures::error_text(read_events(host, TimelineId::new(), "any", 64))
+}
+
+fn assert_fenced_read(call: consent_fixtures::CallV1<'_>) -> TestResult {
+    let none = &consent_fixtures::no_prepare;
+    assert_eq!(consent_fixtures::sqlite_outcomes(none, call)?, [true; 3]);
+    assert!(consent_fixtures::memory_serves(none, call)?);
+    Ok(())
+}
+
+#[test]
+fn the_host_timelines_are_read_inside_the_consent_snapshot() -> TestResult {
+    assert_fenced_read(&host_timelines_text)
+}
+
+#[test]
+fn a_room_timeline_is_read_inside_the_consent_snapshot() -> TestResult {
+    assert_fenced_read(&read_all_text)
+}
+
+#[test]
+fn room_events_are_read_inside_the_consent_snapshot() -> TestResult {
+    assert_fenced_read(&read_events_text)
 }

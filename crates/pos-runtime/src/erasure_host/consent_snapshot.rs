@@ -9,7 +9,7 @@ use std::time::Duration;
 mod tests;
 
 /// Why a read inside the consent snapshot did not produce its value.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsentSnapshotReadErrorV1<E> {
     /// The sender is stale.
     Host(ErasureHostErrorV1),

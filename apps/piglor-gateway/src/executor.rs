@@ -60,6 +60,7 @@ mod action_admission;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` in lib.rs.
 pub mod consent_history;
+mod consent_read;
 
 use action_admission::GatewayActionAdmission;
 use consent_history::{ConsentCatchUp, ConsentHistoryCommand};

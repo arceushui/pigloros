@@ -35,6 +35,7 @@ use tokio::sync::oneshot;
 
 use crate::mode_profile::GatewayModeProfileIdV1;
 
+use super::consent_read::{core_error, FencedReadErrorV1};
 use super::{
     await_command_result, host_error_to_core, CommandLifecycle, ExecutorState, ExecutorStore,
     StoreExecutor, StoreExecutorError, WorkerCommandV1,
@@ -136,6 +137,12 @@ pub(crate) enum RoomStoreErrorV1 {
     ModeUnavailable,
     /// The store refused or failed the operation.
     Store(CoreError),
+}
+
+impl From<FencedReadErrorV1> for RoomStoreErrorV1 {
+    fn from(error: FencedReadErrorV1) -> Self {
+        Self::Store(core_error(error))
+    }
 }
 
 impl From<ErasureHostErrorV1> for RoomStoreErrorV1 {
@@ -570,8 +577,7 @@ fn read_events(
     payload_bytes: usize,
 ) -> RoomResult<Vec<Event>> {
     let bounds = EventReadBounds::new(payload_bytes, event_type.len(), 0, usize::MAX);
-    host.read_sender()
-        .and_then(|mut sender| sender.read_bounded(timeline, SeqRange::all(), bounds))
+    host.read_fenced(|sender| sender.read_bounded(timeline, SeqRange::all(), bounds))
         .map(|events| {
             events
                 .into_iter()
@@ -589,8 +595,7 @@ fn read_all(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> RoomResu
         0,
         usize::MAX,
     );
-    host.read_sender()
-        .and_then(|mut sender| sender.read_bounded(timeline, SeqRange::all(), bounds))
+    host.read_fenced(|sender| sender.read_bounded(timeline, SeqRange::all(), bounds))
         .map_err(RoomStoreErrorV1::from)
 }
 
@@ -625,8 +630,7 @@ fn stored(
         1,
     );
     let generation = host
-        .read_sender()
-        .and_then(|mut sender| sender.read_bounded_at_generation(timeline, range, bounds, None))
+        .read_fenced(|sender| sender.read_bounded_at_generation(timeline, range, bounds, None))
         .map(|(_, generation)| generation)
         .map_err(RoomStoreErrorV1::from);
     let binding = host.gateway_mode_binding();
@@ -667,9 +671,9 @@ fn stored(
         })
 }
 
+#[allow(clippy::redundant_closure_for_method_calls)]
 fn host_timelines(host: &mut ErasureExecutionHostV1) -> RoomResult<Vec<Timeline>> {
-    host.read_sender()
-        .and_then(|mut sender| sender.timelines())
+    host.read_fenced(|sender| sender.timelines())
         .map_err(RoomStoreErrorV1::from)
 }
 
@@ -686,14 +690,13 @@ fn find_root(host: &mut ErasureExecutionHostV1, name: &str) -> RoomResult<Option
 /// The client root Timelines of the host, at most one past its ceiling; the
 /// host Timelines are not counted.
 fn root_count(host: &mut ErasureExecutionHostV1, admission: &RoomAdmissionV1) -> RoomResult<usize> {
-    host.read_sender()
-        .and_then(|mut sender| {
-            sender.client_root_timeline_count_bounded(
-                admission.max_timelines,
-                &admission.host_timelines.roots(),
-            )
-        })
-        .map_err(RoomStoreErrorV1::from)
+    host.read_fenced(|sender| {
+        sender.client_root_timeline_count_bounded(
+            admission.max_timelines,
+            &admission.host_timelines.roots(),
+        )
+    })
+    .map_err(RoomStoreErrorV1::from)
 }
 
 fn create_root(

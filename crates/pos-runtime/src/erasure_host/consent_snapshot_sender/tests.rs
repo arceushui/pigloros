@@ -283,3 +283,75 @@ fn a_panicking_sqlite_read_still_closes_the_snapshot() -> TestResult {
     );
     Ok(())
 }
+
+type Fenced = Result<u64, Refused<ErasureHostErrorV1>>;
+#[allow(clippy::redundant_closure_for_method_calls)]
+fn fenced_generation(
+    host: &mut ErasureExecutionHostV1,
+    authority: Option<ConsentAuthority>,
+) -> Fenced {
+    if let Some(authority) = authority {
+        host.bind_consent_read_authority(authority);
+    }
+    host.read_fenced(|sender| sender.export_redaction_generation())
+}
+
+fn fenced_refusal(error: ConsentAuthorityErrorV1) -> Fenced {
+    Err(Refused::Authority(error))
+}
+
+#[test]
+fn an_unbound_host_reads_without_a_snapshot() -> TestResult {
+    let mut host = memory_host()?;
+    assert_eq!(fenced_generation(&mut host, None), Ok(0));
+    Ok(())
+}
+
+#[test]
+fn a_bound_memory_host_reads_for_a_serving_authority_and_refuses_a_quarantined_one() -> TestResult {
+    let mut host = memory_host()?;
+    let authority = unshared();
+    assert_eq!(fenced_generation(&mut host, Some(authority.clone())), Ok(0));
+    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    assert_eq!(
+        fenced_generation(&mut host, None),
+        fenced_refusal(ConsentAuthorityErrorV1::Quarantined)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_bound_sqlite_host_reads_at_the_stored_generation() -> TestResult {
+    let (mut host, _directory) = sqlite_host(3)?;
+    let authority = leased(3)?;
+    assert_eq!(fenced_generation(&mut host, Some(authority.clone())), Ok(0));
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    Ok(())
+}
+
+#[test]
+fn a_bound_sqlite_host_refuses_another_generation_and_quarantines_the_authority() -> TestResult {
+    let (mut host, _directory) = sqlite_host(3)?;
+    let authority = leased(4)?;
+    assert_eq!(
+        fenced_generation(&mut host, Some(authority.clone())),
+        fenced_refusal(ConsentAuthorityErrorV1::LeaseFenced)
+    );
+    assert_eq!(authority.state(), QUARANTINED);
+    assert_eq!(
+        fenced_generation(&mut host, None),
+        fenced_refusal(ConsentAuthorityErrorV1::Quarantined)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_poisoned_host_refuses_a_fenced_read_as_a_host_error() -> TestResult {
+    let mut host = memory_host()?;
+    host.poison();
+    assert!(matches!(
+        fenced_generation(&mut host, Some(unshared())),
+        Err(Refused::Host(_))
+    ));
+    Ok(())
+}
