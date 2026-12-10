@@ -48,6 +48,31 @@ use crate::{sign_verified, AdmittedRuntimeKey, RuntimeAttestationSigner};
 /// The framing bound of every provider record (ADR-069 §4).
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 
+/// Reports one exchange step with the time left to the deadline, and hands
+/// `value` back unchanged. Production carries nothing.
+macro_rules! traced {
+    ($step:expr_2021, $deadline:expr_2021, $value:expr_2021) => {{
+        #[cfg(feature = "test-support")]
+        {
+            trace_step($step, $deadline, $value)
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            $value
+        }
+    }};
+}
+
+#[cfg(feature = "test-support")]
+fn trace_step<T>(step: &str, deadline: Instant, value: Option<T>) -> Option<T> {
+    crate::report(&format!(
+        "control-exchange timing: {step} ok={} remaining {:?}",
+        value.is_some(),
+        deadline.saturating_duration_since(Instant::now())
+    ));
+    value
+}
+
 /// One attempt of a fenced view, as the responder reads it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AttemptCleanupState {
@@ -204,8 +229,11 @@ where
             return ExchangeOutcome::Refused { fenced: false };
         };
         self.observer.fencing();
-        self.fenced_view(deadline)
-            .filter(|view| {
+        let view = traced!("fenced_view", deadline, self.fenced_view(deadline));
+        traced!(
+            "view_filter",
+            deadline,
+            view.filter(|view| {
                 view.iter().all(|attempt| {
                     attempt.cleanup_proved
                         && context
@@ -213,7 +241,11 @@ where
                             .contains(&attempt.attempt_id)
                 })
             })
-            .and_then(|_| {
+        )
+        .and_then(|_| {
+            traced!(
+                "sign",
+                deadline,
                 self.sign(RevocationAcknowledgementFields {
                     request_id: request.request_id,
                     revocation_digest: request.next_revocation.snapshot_digest(),
@@ -222,28 +254,33 @@ where
                     cancelled_attempt_ids: context.required_cancelled_attempt_ids.clone(),
                     runtime_attestation_key_id: self.signer.runtime_attestation_key_id().to_owned(),
                 })
-            })
-            .and_then(|acknowledgement_bytes| {
-                self.observer
-                    .acknowledging(authority.trust(), &request.next_revocation);
+            )
+        })
+        .and_then(|acknowledgement_bytes| {
+            self.observer
+                .acknowledging(authority.trust(), &request.next_revocation);
+            traced!(
+                "write",
+                deadline,
                 write_record(stream, &acknowledgement_bytes)
                     .ok()
                     .map(|()| acknowledgement_bytes)
-            })
-            .map_or(
-                ExchangeOutcome::Refused { fenced: true },
-                |acknowledgement_bytes| {
-                    *self
-                        .acknowledged
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Acknowledged {
-                        rcc1: context_bytes,
-                        rcu1: update_bytes,
-                        rca1: acknowledgement_bytes,
-                    }));
-                    ExchangeOutcome::Acknowledged
-                },
             )
+        })
+        .map_or(
+            ExchangeOutcome::Refused { fenced: true },
+            |acknowledgement_bytes| {
+                *self
+                    .acknowledged
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Acknowledged {
+                    rcc1: context_bytes,
+                    rcu1: update_bytes,
+                    rca1: acknowledgement_bytes,
+                }));
+                ExchangeOutcome::Acknowledged
+            },
+        )
     }
 
     /// Step 4: the view of the attempt state source, if it is taken by
@@ -257,12 +294,10 @@ where
             .build()
             .ok()
             .and_then(|runtime| {
-                runtime
-                    .block_on(async {
-                        tokio::time::timeout(remaining, self.source.attempt_states()).await
-                    })
-                    .ok()
-                    .flatten()
+                let timed = runtime.block_on(async {
+                    tokio::time::timeout(remaining, self.source.attempt_states()).await
+                });
+                traced!("fenced_view_timeout", deadline, timed.ok()).flatten()
             })
     }
 
