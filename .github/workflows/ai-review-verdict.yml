@@ -1,7 +1,7 @@
 name: AI Review Verdict
 
 on:
-  pull_request:
+  pull_request_target:
     types: [labeled]
 
 permissions: {}
@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       pull-requests: write
+    # Runs in the base-repo context so fork and Dependabot PRs get a write token.
+    # Never check out or execute PR code in this job.
     steps:
       - name: Submit PR review
         env:
