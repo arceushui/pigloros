@@ -2315,7 +2315,7 @@ fn root_authorizations(
 /// Returns `UnresolvedInput` for a root index outside the shape, a prior node
 /// not at a strictly lower Tick, and a root without an authorization digest
 /// in the context; `ClassRuleViolation` for a root of a non-root class and
-/// for a presentation-only input of a node of another class; and
+/// for a presentation-only input of a node of another class;
 /// `Record(DuplicateIdentity)` for two authorization entries of one root,
 /// equal or not; and `Record(..)` for a scheduler position of zero and for
 /// any fault of the record contract, including a root after the record's Tick.
