@@ -59,23 +59,76 @@ fn authority_at(generation: u64) -> TestResult<ConsentAuthority> {
     )))
 }
 
-fn leased_gateway(stored: u32, authority: ConsentAuthority) -> TestResult<Leased> {
+struct Seeded {
+    directory: tempfile::TempDir,
+    path: String,
+    ledger: Ledger<SqliteStore>,
+    subject: EntityId,
+}
+
+struct Opened {
+    host: ErasureExecutionHostV1,
+    timeline: TimelineId,
+    subject: EntityId,
+    directory: tempfile::TempDir,
+}
+
+fn seeded_store() -> TestResult<Seeded> {
     let (directory, path) = temp_store_path()?;
     let (mut ledger, writer) = seeded_ledger(&path)?;
     let subject = append_grant(&mut ledger, &writer)?;
-    ledger
+    Ok(Seeded {
+        directory,
+        path,
+        ledger,
+        subject,
+    })
+}
+
+fn seeded_with_lease(stored: u32) -> TestResult<Seeded> {
+    let seeded = seeded_store()?;
+    seeded
+        .ledger
         .store
         .plant_consent_lease_generation_for_test(stored)?;
+    Ok(seeded)
+}
+
+fn seeded_with_unreadable_name() -> TestResult<Seeded> {
+    let seeded = seeded_store()?;
+    seeded
+        .ledger
+        .store
+        .plant_unreadable_timeline_name_for_test(seeded.ledger.timeline)?;
+    Ok(seeded)
+}
+
+fn open_host(seeded: Seeded) -> TestResult<Opened> {
+    let Seeded {
+        directory,
+        path,
+        ledger,
+        subject,
+    } = seeded;
     let timeline = ledger.timeline;
     drop(ledger);
     let host = ErasureExecutionHostV1::open_verified_empty(
         StoreConfig::Sqlite { path },
         ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
+    Ok(Opened {
+        host,
+        timeline,
+        subject,
+        directory,
+    })
+}
+
+fn gateway_over(host: ErasureExecutionHostV1, authority: ConsentAuthority) -> TestResult<Gateway> {
     let gate = host.containment_gate();
     let permit = authority.serving_append_permit()?;
     let store = executor::StoreExecutor::new_with_erasure_host(host, permit)?;
-    let gateway = Gateway::from_host_components(
+    Ok(Gateway::from_host_components(
         store,
         broadcast::channel(EVENT_BUS_CAPACITY).0,
         GatewayLimits::LOCAL_DEFAULT,
@@ -83,12 +136,17 @@ fn leased_gateway(stored: u32, authority: ConsentAuthority) -> TestResult<Leased
         Ok(gateway_empty_action_registry(authority.clone(), gate)),
         authority,
         GatewayProtection::Unprotected,
-    )?;
+    )?)
+}
+
+fn leased_gateway(stored: u32, authority: ConsentAuthority) -> TestResult<Leased> {
+    let opened = open_host(seeded_with_lease(stored)?)?;
+    let gateway = gateway_over(opened.host, authority)?;
     Ok(Leased {
         gateway,
-        timeline,
-        subject,
-        _directory: directory,
+        timeline: opened.timeline,
+        subject: opened.subject,
+        _directory: opened.directory,
     })
 }
 
@@ -164,33 +222,33 @@ async fn a_busy_snapshot_is_a_consent_authority_refusal_that_keeps_serving() -> 
     Ok(())
 }
 
-#[tokio::test]
-async fn a_failing_range_verification_is_contained_in_the_fenced_catch_up() -> TestResult {
-    let (_directory, path) = temp_store_path()?;
-    let (mut ledger, writer) = seeded_ledger(&path)?;
-    append_grant(&mut ledger, &writer)?;
-    ledger
-        .store
-        .plant_unreadable_timeline_name_for_test(ledger.timeline)?;
-    let timeline = ledger.timeline;
-    drop(ledger);
-    let host = ErasureExecutionHostV1::open_verified_empty(
-        StoreConfig::Sqlite { path },
-        ErasureRecoveryLimitsV1::compiled_maximum(),
-    )?;
-    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
-    let executor =
-        executor::StoreExecutor::new_with_erasure_host(host, authority.serving_append_permit()?)?;
+type Fenced = Result<executor::consent_history::ConsentCatchUp, StoreExecutorError>;
+
+async fn fenced_read(opened: Opened, authority: ConsentAuthority) -> TestResult<Fenced> {
+    let permit = authority.serving_append_permit()?;
+    let executor = executor::StoreExecutor::new_with_erasure_host(opened.host, permit)?;
     let bounds = EventReadBounds::new(4096, 128, 64, 16);
     let read = executor
-        .read_fenced_consent_catch_up(timeline, bounds, authority)
+        .read_fenced_consent_catch_up(opened.timeline, bounds, authority)
         .await;
-    assert!(matches!(
+    assert!(executor.shutdown().await.is_ok());
+    drop(executor);
+    Ok(read)
+}
+
+fn is_contained_rejection(read: &Fenced) -> bool {
+    matches!(
         read,
         Err(StoreExecutorError::Store(CoreError::Storage(message)))
             if message == "erasure host command rejected"
-    ));
-    assert!(executor.shutdown().await.is_ok());
-    drop(executor);
+    )
+}
+
+#[tokio::test]
+async fn a_failing_range_verification_is_contained_in_the_fenced_catch_up() -> TestResult {
+    let opened = open_host(seeded_with_unreadable_name()?)?;
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let read = fenced_read(opened, authority).await?;
+    assert!(is_contained_rejection(&read));
     Ok(())
 }

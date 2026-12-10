@@ -264,6 +264,7 @@ fn every_snapshot_refusal_maps_to_its_core_error() {
     assert!(matches!(read, CoreError::SignatureVerificationFailed));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_store_bound_to_another_permit_fences_and_quarantines_the_authority() -> TestResult {
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);

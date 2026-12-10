@@ -36,22 +36,32 @@ fn memory_host() -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {
     )
 }
 
+fn store_path(directory: &tempfile::TempDir) -> Result<String, Box<dyn std::error::Error>> {
+    let path = directory.path().join("snapshot.sqlite");
+    Ok(path.to_str().ok_or("non-UTF-8 path")?.to_owned())
+}
+
+fn prepared_path(
+    generation: u32,
+) -> Result<(tempfile::TempDir, String), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
+    SqliteStore::open(&path)?.plant_consent_lease_generation_for_test(generation)?;
+    Ok((directory, path))
+}
+
+fn open_host_at(path: String) -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error>> {
+    Ok(ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?)
+}
+
 fn sqlite_host(
     generation: u32,
 ) -> Result<(ErasureExecutionHostV1, tempfile::TempDir), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let path = directory
-        .path()
-        .join("snapshot.sqlite")
-        .to_str()
-        .ok_or("non-UTF-8 path")?
-        .to_owned();
-    SqliteStore::open(&path)?.plant_consent_lease_generation_for_test(generation)?;
-    let host = ErasureExecutionHostV1::open_verified_empty(
-        StoreConfig::Sqlite { path },
-        ErasureRecoveryLimitsV1::compiled_maximum(),
-    )?;
-    Ok((host, directory))
+    let (directory, path) = prepared_path(generation)?;
+    Ok((open_host_at(path)?, directory))
 }
 
 fn probe(
