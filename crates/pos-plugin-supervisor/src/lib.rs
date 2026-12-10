@@ -37,6 +37,9 @@
 //! `Driver` trait, so a community Plugin's output commits atomically through
 //! the scheduled-pass pipeline.
 //!
+//! The [`CommunitySupervisedInvokerV1`] runs the durable community pass's invocations in
+//! supervised workers.
+//!
 //! The [`CommunityMemberV1`] wraps a Driver's handle for pos-runtime's `CommunityPluginHostV1`,
 //! which sequences each host pass.
 //!
@@ -60,6 +63,7 @@
 // Public modules keep crate-only items compatible with both `unreachable_pub`
 // and Clippy's `redundant_pub_crate`.
 pub mod adapter;
+mod durable_invoker;
 pub mod fallback;
 pub mod frame;
 pub mod host_composition;
@@ -89,6 +93,7 @@ pub use adapter::{
     InvocationBindingV1, InvocationContextSourceV1, InvocationContextV1, OutputUsageV1,
     ReceiptDispositionV1, MAX_RETAINED_RECEIPTS_V1,
 };
+pub use durable_invoker::{CommunityDurableMemberV1, CommunitySupervisedInvokerV1};
 pub use fallback::{
     compose_restart_v1, effective_composition_v1, fallback_tenures_v1, fallback_trigger_cause_v1,
     CompositionBoundaryV1, FallbackBoundaryContextV1, FallbackBoundaryErrorV1,
