@@ -665,8 +665,9 @@ impl ConsentRevocationReservation {
     /// For a reservation whose session was replaced by a restore that already
     /// holds the fence the history requires: a later abort or drop must not
     /// touch the replacement, which a rollback would do whenever the restored
-    /// fence equals the reserved one. Committing the reservation after the
-    /// release is not guarded and applies to whatever session now holds the key.
+    /// fence equals the reserved one. Committing after the release is not
+    /// guarded: it still publishes the fence if the replacement session holds
+    /// the reserved pending fence.
     pub const fn release_resynced(&mut self) {
         self.completed = true;
     }
