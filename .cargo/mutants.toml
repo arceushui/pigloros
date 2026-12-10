@@ -28,4 +28,9 @@ exclude_re = [
   'crates/pos-local-erasure-loader/src/lib\.rs:356:\d+: replace recovered -> ',
   'crates/pos-runtime/src/measured_process_image\.rs:65:\d+: replace MeasuredProcessImageV1::capture -> ',
   'crates/pos-runtime/src/output_admission\.rs:1383:\d+: replace validate_optional_execution_profile_artifact_v1 -> ',
+  # Each body below already is the type's default, so the replacement with
+  # `Default::default()` is the same program and no test can tell them apart.
+  'apps/piglor-owner/src/host\.rs:34:\d+: replace <impl CeremonyHost for DirectHost<P, C>>::poll_quarantine -> ',
+  'apps/piglor-owner/src/linux_env\.rs:123:\d+: replace <impl Env for LinuxEnv>::clock -> ',
+  'apps/piglor-owner/src/linux_env\.rs:127:\d+: replace <impl Env for LinuxEnv>::random -> ',
 ]
