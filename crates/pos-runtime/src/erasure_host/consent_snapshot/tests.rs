@@ -175,3 +175,31 @@ fn a_quarantined_authority_never_reaches_the_sqlite_store() -> TestResult {
     );
     Ok(())
 }
+
+/// The fenced branch and its unfenced complement must change together with
+/// the store fence gate, so dropping one alone fails here.
+#[test]
+fn the_snapshot_gates_of_the_runtime_and_the_store_change_together() {
+    let runtime = include_str!("../consent_snapshot.rs");
+    let store = include_str!("../../../../pos-store/src/sqlite/consent_authority_fence.rs");
+    let gates = [
+        (
+            "runtime fenced gate",
+            runtime,
+            "#[cfg(all(target_os = \"linux\", any(test, feature = \"test-support\")))]\n        {\n            use pos_store::sqlite::consent_authority_fence::",
+        ),
+        (
+            "runtime unfenced complement",
+            runtime,
+            "#[cfg(not(all(target_os = \"linux\", any(test, feature = \"test-support\"))))]\n        {\n            let _ = sleep;",
+        ),
+        (
+            "store fence gate",
+            store,
+            "#![cfg(any(test, feature = \"test-support\"))]",
+        ),
+    ];
+    for (label, source, needle) in gates {
+        assert!(source.contains(needle), "{label} changed alone");
+    }
+}
