@@ -43,7 +43,7 @@ struct HostPort<'a> {
     correlation: Option<CorrelationId>,
     reserved: Option<u64>,
     settled: Option<ConsentReservationV1>,
-    reservation: Option<&'a RefCell<Option<ConsentRevocationReservation>>>,
+    reservation: Option<&'a RefCell<ConsentRevocationReservation>>,
 }
 
 const ALREADY_RECORDED: &str = "consent revocation already recorded";
@@ -189,14 +189,14 @@ impl HostPort<'_> {
     }
 
     fn release_reservation(&self) {
-        self.reservation
-            .and_then(|held| held.borrow_mut().take())
-            .map(ConsentRevocationReservation::abort_durable);
+        if let Some(held) = self.reservation {
+            held.borrow_mut().release_resynced();
+        }
     }
 
     fn resynced(&mut self, timeline: TimelineId, message: &str) -> CoreError {
-        self.release_reservation();
         if self.catch_up_timeline(timeline, None).is_ok() {
+            self.release_reservation();
             return CoreError::Storage(message.to_owned());
         }
         self.quarantined()
