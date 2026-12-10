@@ -1094,7 +1094,7 @@ impl ConsentAuthority {
             apply_restored(&mut restored, (self.authority_id, timeline_id), event)?;
         }
         if let Some(reserved) = reserved {
-            fence_if_present(&mut restored, timeline_id, reserved);
+            fence_if_present(&mut restored, timeline_id, reserved)?;
         }
         *sessions = restored;
         drop(sessions);
@@ -1106,8 +1106,11 @@ fn fence_if_present(
     restored: &mut ActiveConsentSessions,
     timeline_id: TimelineId,
     reserved: &ConsentRevokedV1,
-) {
-    fence_session(restored, timeline_id, reserved).ok();
+) -> Result<(), ConsentCodecError> {
+    match fence_session(restored, timeline_id, reserved) {
+        Err(ConsentCodecError::UnmatchedRevocation) => Ok(()),
+        other => other,
+    }
 }
 
 fn apply_restored(
@@ -2774,48 +2777,6 @@ mod tests {
             .restore_from_history_entries(timeline, &[])
             .test_ok();
         assert_eq!(reservation.commit_durable(), Err(ConsentError::NoConsent));
-    }
-
-    #[test]
-    fn restore_reserving_fences_the_restored_session_in_the_same_restore() {
-        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
-        let timeline = TimelineId::new();
-        let grant = sample_granted();
-        let entries = [ConsentHistoryEntry::Grant(grant)];
-        let reserved = ConsentRevokedV1 {
-            fence_seq: 6,
-            ..sample_revoked(&grant)
-        };
-        authority
-            .restore_reserving(timeline, &entries, Some(&reserved))
-            .test_ok();
-        let later = ConsentRevokedV1 {
-            fence_seq: 7,
-            ..reserved
-        };
-        assert_eq!(
-            authority
-                .begin_revocation_on_timeline(timeline, &later)
-                .err(),
-            Some(ConsentError::Revoked)
-        );
-        let lower = ConsentRevokedV1 {
-            fence_seq: 5,
-            ..reserved
-        };
-        assert!(authority
-            .begin_revocation_on_timeline(timeline, &lower)
-            .is_ok());
-        let unmatched = ConsentRevokedV1 {
-            grant_seq: 9,
-            ..reserved
-        };
-        authority
-            .restore_reserving(timeline, &entries, Some(&unmatched))
-            .test_ok();
-        assert!(authority
-            .begin_revocation_on_timeline(timeline, &later)
-            .is_ok());
     }
 
     #[test]
