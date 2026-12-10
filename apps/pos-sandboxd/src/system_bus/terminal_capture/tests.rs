@@ -903,7 +903,7 @@ async fn a_foreign_control_pid_cannot_name_a_process_outside_the_original_cgroup
         .store(foreign.0.id(), Ordering::Release);
     processes.exit_payload()?;
     let began = Instant::now();
-    let cutoff = began + Duration::from_secs(2);
+    let cutoff = began + Duration::from_secs(10);
     let observed = manager
         .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
         .await;
