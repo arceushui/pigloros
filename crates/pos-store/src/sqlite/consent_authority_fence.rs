@@ -251,6 +251,8 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the row cannot be written.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn plant_unreadable_timeline_name_for_test(
         &self,
         timeline: pos_core::TimelineId,
@@ -269,6 +271,8 @@ impl SqliteStore {
     /// # Errors
     /// Returns [`CoreError::Storage`] when the row cannot be written, such as
     /// when one is already planted.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn plant_consent_lease_generation_for_test(
         &self,
         generation: u32,
