@@ -98,5 +98,5 @@ when it can be, and drop a rule once its mistake can no longer happen.
 
 When opening a pull request:
 
-- Include the Redmine ticket ID (for example, `[#1234]`) in the PR title or description.
-- Assign `piglor-review-bot[bot]` to the pull request.
+- Include the Redmine ticket ID (for example, `[#1234]`) in the PR title or description. For community PRs tied to a GitHub-only issue with no Redmine ticket, reference the GitHub issue instead (see `.agents/issue-tracker.md`).
+- Assign `arceushui` when you have triage/push access (`piglor-review-bot[bot]` is not currently an eligible repository assignee on GitHub); for community PRs from external contributors without assignment permissions, a maintainer handles assignment.
