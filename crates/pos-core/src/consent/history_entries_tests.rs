@@ -381,3 +381,27 @@ fn restore_reserving_ignores_a_reservation_for_an_absent_grant() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn fence_if_present_reports_whether_the_grant_was_fenced() -> TestResult {
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let timeline = TimelineId::new();
+    let policy = policy();
+    restore_grant(&authority, timeline, policy)?;
+    let mut sessions = authority.active.lock().map_err(|_| "poisoned")?.clone();
+    let stranger = ConsentGrantPolicyV1 {
+        grant_seq: 8,
+        ..policy
+    };
+    assert!(fence_if_present(
+        &mut sessions,
+        timeline,
+        &reserved_at(&policy, 6)
+    ));
+    assert!(!fence_if_present(
+        &mut sessions,
+        timeline,
+        &reserved_at(&stranger, 6)
+    ));
+    Ok(())
+}
