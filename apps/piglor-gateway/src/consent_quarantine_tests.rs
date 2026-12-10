@@ -67,7 +67,9 @@ async fn a_serving_authority_issues_a_revocation() -> Check {
 async fn a_quarantined_authority_refuses_a_consent_revocation() -> Check {
     let gateway = gateway()?;
     let (timeline, revocation) = granted(&gateway).await?;
-    gateway.consent_authority.quarantine();
+    gateway
+        .consent_authority
+        .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
     let refused = gateway
         .issue_consent_revocation(&timeline, revocation)
         .await
@@ -110,7 +112,9 @@ async fn a_serving_authority_reports_an_invalid_revocation_as_a_codec_error() ->
 async fn a_quarantined_authority_refuses_an_invalid_revocation_as_quarantined() -> Check {
     let gateway = gateway()?;
     let (timeline, revocation) = granted(&gateway).await?;
-    gateway.consent_authority.quarantine();
+    gateway
+        .consent_authority
+        .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
     let refused = gateway
         .issue_consent_revocation(&timeline, invalid_revocation(&revocation))
         .await

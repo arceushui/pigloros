@@ -10,7 +10,7 @@
 
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::consent::{ConsentAppendPermit, ConsentAuthority};
@@ -70,13 +70,51 @@ impl ConsentAuthorityOriginV1 {
     }
 }
 
-/// The terminal state of a [`ConsentAuthority`] (ADR-137 L8).
+/// Why the authority was quarantined.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsentQuarantineCauseV1 {
+    /// The outcome of a journal write is unknown or its closure is unproved.
+    Unknown,
+    /// A retry bound ran out while a `Pending` row existed.
+    RetryExhausted,
+    /// A definite refusal that recurs until an operator acts.
+    PermanentRefusal(ConsentPermanentRefusalV1),
+}
+
+/// The closed list of permanent refusals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsentPermanentRefusalV1 {
+    /// The Gateway's signing identity is absent, inactive, destroyed or pending destruction.
+    SigningIdentityUnavailable,
+}
+
+impl ConsentQuarantineCauseV1 {
+    const ALL: [Self; 3] = [
+        Self::Unknown,
+        Self::RetryExhausted,
+        Self::PermanentRefusal(ConsentPermanentRefusalV1::SigningIdentityUnavailable),
+    ];
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Unknown => 1,
+            Self::RetryExhausted => 2,
+            Self::PermanentRefusal(ConsentPermanentRefusalV1::SigningIdentityUnavailable) => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|cause| cause.code() == code)
+    }
+}
+
+/// The terminal state of a [`ConsentAuthority`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsentAuthorityStateV1 {
     /// The authority serves routes, issuance and appends.
     Serving,
-    /// The authority refuses everything. It has no reset.
-    Quarantined,
+    /// The authority refuses everything, for the first cause it was given. It has no reset.
+    Quarantined(ConsentQuarantineCauseV1),
 }
 
 /// Why the consent authority refused (ADR-137 L6, L9).
@@ -104,11 +142,20 @@ impl fmt::Display for ConsentAuthorityErrorV1 {
 
 impl std::error::Error for ConsentAuthorityErrorV1 {}
 
-/// The shared one-way flag behind [`ConsentAuthorityStateV1::Quarantined`].
+/// The shared one-way cell behind [`ConsentAuthorityStateV1::Quarantined`].
 ///
-/// Clones of an authority share it, and nothing clears it.
+/// Clones of an authority share it, nothing clears it, and the first cause stays.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct QuarantineLatch(Arc<AtomicBool>);
+pub(crate) struct QuarantineLatch(Arc<AtomicU8>);
+
+fn decode_state(code: u8) -> ConsentAuthorityStateV1 {
+    if code == 0 {
+        return ConsentAuthorityStateV1::Serving;
+    }
+    ConsentAuthorityStateV1::Quarantined(
+        ConsentQuarantineCauseV1::from_code(code).unwrap_or(ConsentQuarantineCauseV1::Unknown),
+    )
+}
 
 impl ConsentAppendPermit {
     /// The origin of the authority that minted this permit.
@@ -128,16 +175,17 @@ impl ConsentAuthority {
     /// The authority's state, shared by every clone.
     #[must_use]
     pub fn state(&self) -> ConsentAuthorityStateV1 {
-        if self.quarantine.0.load(Ordering::SeqCst) {
-            ConsentAuthorityStateV1::Quarantined
-        } else {
-            ConsentAuthorityStateV1::Serving
-        }
+        decode_state(self.quarantine.0.load(Ordering::SeqCst))
     }
 
     /// Move the authority, and every clone, to the terminal quarantined state.
-    pub fn quarantine(&self) {
-        self.quarantine.0.store(true, Ordering::SeqCst);
+    ///
+    /// The first cause is kept; later calls change nothing.
+    pub fn quarantine(&self, cause: ConsentQuarantineCauseV1) {
+        self.quarantine
+            .0
+            .compare_exchange(0, cause.code(), Ordering::SeqCst, Ordering::SeqCst)
+            .ok();
     }
 
     /// Require that the authority is still serving.
@@ -147,7 +195,7 @@ impl ConsentAuthority {
     pub fn require_serving(&self) -> Result<(), ConsentAuthorityErrorV1> {
         match self.state() {
             ConsentAuthorityStateV1::Serving => Ok(()),
-            ConsentAuthorityStateV1::Quarantined => Err(ConsentAuthorityErrorV1::Quarantined),
+            ConsentAuthorityStateV1::Quarantined(_) => Err(ConsentAuthorityErrorV1::Quarantined),
         }
     }
 
@@ -214,21 +262,85 @@ mod tests {
         let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let clone = authority.clone();
         assert!(authority.serving_append_permit().is_ok());
-        clone.quarantine();
-        assert_eq!(authority.state(), ConsentAuthorityStateV1::Quarantined);
+        clone.quarantine(ConsentQuarantineCauseV1::Unknown);
+        assert_eq!(
+            authority.state(),
+            ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+        );
         assert_eq!(
             authority.serving_append_permit(),
             Err(ConsentAuthorityErrorV1::Quarantined)
         );
-        authority.quarantine();
-        assert_eq!(clone.state(), ConsentAuthorityStateV1::Quarantined);
+        authority.quarantine(ConsentQuarantineCauseV1::RetryExhausted);
+        assert_eq!(
+            clone.state(),
+            ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+        );
+    }
+
+    const CAUSE_COUNT: usize = 3;
+
+    const fn position(cause: ConsentQuarantineCauseV1) -> usize {
+        match cause {
+            ConsentQuarantineCauseV1::Unknown => 0,
+            ConsentQuarantineCauseV1::RetryExhausted => 1,
+            ConsentQuarantineCauseV1::PermanentRefusal(
+                ConsentPermanentRefusalV1::SigningIdentityUnavailable,
+            ) => 2,
+        }
+    }
+
+    #[test]
+    fn the_list_holds_every_cause_once() {
+        assert_eq!(ConsentQuarantineCauseV1::ALL.len(), CAUSE_COUNT);
+        let mut positions: Vec<usize> = ConsentQuarantineCauseV1::ALL
+            .into_iter()
+            .map(position)
+            .collect();
+        positions.sort_unstable();
+        assert_eq!(positions, (0..CAUSE_COUNT).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn every_cause_round_trips_through_its_code() {
+        for cause in ConsentQuarantineCauseV1::ALL {
+            assert_eq!(
+                ConsentQuarantineCauseV1::from_code(cause.code()),
+                Some(cause)
+            );
+        }
+        assert_eq!(ConsentQuarantineCauseV1::from_code(0), None);
+        assert_eq!(ConsentQuarantineCauseV1::from_code(4), None);
+    }
+
+    #[test]
+    fn an_undecodable_code_is_quarantined_as_unknown() {
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+        authority.quarantine.0.store(99, Ordering::SeqCst);
+        assert_eq!(
+            authority.state(),
+            ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+        );
+        assert!(authority.require_serving().is_err());
+    }
+
+    #[test]
+    fn every_cause_is_kept_and_reported() {
+        for cause in ConsentQuarantineCauseV1::ALL {
+            let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+            authority.quarantine(cause);
+            assert_eq!(
+                authority.state(),
+                ConsentAuthorityStateV1::Quarantined(cause)
+            );
+        }
     }
 
     #[test]
     fn a_separate_authority_is_not_quarantined_with_another() {
         let first = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
         let second = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
-        first.quarantine();
+        first.quarantine(ConsentQuarantineCauseV1::Unknown);
         assert_eq!(second.state(), ConsentAuthorityStateV1::Serving);
     }
 
