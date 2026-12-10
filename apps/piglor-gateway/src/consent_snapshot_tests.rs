@@ -1,0 +1,165 @@
+//! The consent catch-up reads inside the authority's fenced snapshot.
+
+use pos_core::{
+    ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
+    ConsentGate, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, CoreError, EntityId, Kind,
+    TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+};
+use pos_runtime::ErasureExecutionHostV1;
+use pos_store::{sqlite::SqliteStore, StoreConfig};
+use tokio::sync::broadcast;
+
+use crate::consent_read::fixtures::{
+    grant_payload, new_ledger, policy, signer, Ledger, Signer, TestResult, OWNER,
+};
+use crate::executor::{self, StoreExecutorError};
+use crate::{
+    gateway_empty_action_registry, Gateway, GatewayError, GatewayLimits, GatewayProtection,
+    EVENT_BUS_CAPACITY,
+};
+
+const QUARANTINED: ConsentAuthorityStateV1 =
+    ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown);
+
+struct Leased {
+    gateway: Gateway,
+    timeline: TimelineId,
+    subject: EntityId,
+    _directory: tempfile::TempDir,
+}
+
+fn temp_store_path() -> TestResult<(tempfile::TempDir, String)> {
+    let directory = tempfile::tempdir()?;
+    let path = directory
+        .path()
+        .join("consent.sqlite")
+        .to_str()
+        .ok_or("temporary path is not UTF-8")?
+        .to_owned();
+    Ok((directory, path))
+}
+
+fn seeded_ledger(path: &str) -> TestResult<(Ledger<SqliteStore>, Signer)> {
+    let writer = signer(OWNER, 1);
+    let ledger = new_ledger(SqliteStore::open(path)?, &[&writer])?;
+    Ok((ledger, writer))
+}
+
+fn append_grant(ledger: &mut Ledger<SqliteStore>, writer: &Signer) -> TestResult<EntityId> {
+    let subject = EntityId::new();
+    let payload = grant_payload(policy(subject, EntityId::new(), 1))?;
+    ledger.append(writer, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
+    Ok(subject)
+}
+
+fn authority_at(generation: u64) -> TestResult<ConsentAuthority> {
+    let generation = ConsentLeaseGenerationV1::new(generation).ok_or("zero generation")?;
+    Ok(ConsentAuthority::new(ConsentAuthorityOriginV1::Leased(
+        generation,
+    )))
+}
+
+fn leased_gateway(stored: u32, authority: ConsentAuthority) -> TestResult<Leased> {
+    let (directory, path) = temp_store_path()?;
+    let (mut ledger, writer) = seeded_ledger(&path)?;
+    let subject = append_grant(&mut ledger, &writer)?;
+    ledger
+        .store
+        .plant_consent_lease_generation_for_test(stored)?;
+    let timeline = ledger.timeline;
+    drop(ledger);
+    let host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Sqlite { path },
+        pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    let gate = host.containment_gate();
+    let permit = authority.serving_append_permit()?;
+    let store = executor::StoreExecutor::new_with_erasure_host(host, permit)?;
+    let gateway = Gateway::from_host_components(
+        store,
+        broadcast::channel(EVENT_BUS_CAPACITY).0,
+        GatewayLimits::LOCAL_DEFAULT,
+        false,
+        Ok(gateway_empty_action_registry(authority.clone(), gate)),
+        authority,
+        GatewayProtection::Unprotected,
+    )?;
+    Ok(Leased {
+        gateway,
+        timeline,
+        subject,
+        _directory: directory,
+    })
+}
+
+fn grant_is_active(leased: &Leased) -> bool {
+    let kind = Kind::new("world.observation.v1");
+    leased
+        .gateway
+        .consent_authority
+        .check_consent(leased.timeline, leased.subject, &kind, 0, 0)
+        .is_ok()
+}
+
+#[tokio::test]
+async fn a_current_generation_restores_the_grant_inside_the_snapshot() -> TestResult {
+    let leased = leased_gateway(3, authority_at(3)?)?;
+    leased
+        .gateway
+        .restore_consent_history_locked(leased.timeline)
+        .await?;
+    assert!(grant_is_active(&leased));
+    assert_eq!(
+        leased.gateway.consent_authority.state(),
+        ConsentAuthorityStateV1::Serving
+    );
+    drop(leased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_generation_quarantines_the_authority_and_restores_nothing() -> TestResult {
+    let leased = leased_gateway(3, authority_at(4)?)?;
+    let refused = leased
+        .gateway
+        .restore_consent_history_locked(leased.timeline)
+        .await;
+    assert!(matches!(
+        refused,
+        Err(GatewayError::ConsentAuthority(
+            ConsentAuthorityErrorV1::LeaseFenced
+        ))
+    ));
+    assert!(!grant_is_active(&leased));
+    assert_eq!(leased.gateway.consent_authority.state(), QUARANTINED);
+    let again = leased
+        .gateway
+        .restore_consent_history_locked(leased.timeline)
+        .await;
+    assert!(matches!(
+        again,
+        Err(GatewayError::ConsentAuthority(
+            ConsentAuthorityErrorV1::Quarantined
+        ))
+    ));
+    drop(leased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_busy_snapshot_is_a_consent_authority_refusal_that_keeps_serving() -> TestResult {
+    let leased = leased_gateway(3, authority_at(3)?)?;
+    let busy =
+        StoreExecutorError::Store(CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Busy));
+    let mapped = leased.gateway.fence_consent_append_failure(busy);
+    assert!(matches!(
+        mapped,
+        GatewayError::ConsentAuthority(ConsentAuthorityErrorV1::Busy)
+    ));
+    assert_eq!(
+        leased.gateway.consent_authority.state(),
+        ConsentAuthorityStateV1::Serving
+    );
+    drop(leased);
+    Ok(())
+}

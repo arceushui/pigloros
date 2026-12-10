@@ -534,3 +534,16 @@ fn generations_at_the_signed_boundary_compare_exactly() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_planted_lease_generation_fences_a_snapshot_and_plants_once() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    store.plant_consent_lease_generation_for_test(3)?;
+    assert!(store.plant_consent_lease_generation_for_test(3).is_err());
+    assert_eq!(probe(&store, &leased(3)?).0, Ok(7));
+    assert_eq!(
+        probe(&store, &leased(4)?).0,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
+    );
+    Ok(())
+}

@@ -245,6 +245,25 @@ impl SqliteStore {
             ConsentAuthorityOriginV1::Leased(_) => self.consent_permits.bind_gateway(permit),
         }
     }
+
+    /// Plant the lease generation row on the store's own connection, for tests.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when the row cannot be written, such as
+    /// when one is already planted.
+    pub fn plant_consent_lease_generation_for_test(
+        &self,
+        generation: u32,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
+                 VALUES (1, 1, ?1)",
+                [i64::from(generation)],
+            )
+            .map(drop)
+            .map_err(Self::into_storage_error)
+    }
 }
 
 #[cfg(test)]
