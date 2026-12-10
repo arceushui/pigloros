@@ -41,10 +41,9 @@ pub(super) fn execute(
 /// Cancel the granted attempt before it can have released the adapter.
 ///
 /// The exchange holds its input back once the grant is authenticated and reads it only after the
-/// cancellation request is written to the provider. The provider records a cancellation of an
-/// attempt that awaits its input or has not started its run, and ends it without a release.
-/// Provider-side handling of the cancellation and the input is still concurrent; the judge's
-/// `release1` absence check reports a lost race.
+/// provider's authenticated acknowledgement that it recorded the cancellation, or once the
+/// cancellation exchange has ended without one. The provider ends an attempt whose cancellation
+/// is recorded before its input is admitted without a release.
 pub(super) fn execute_before_release(
     exchange: &Exchange<'_, impl GuestExchange + Sync>,
     input: &mut Cursor<Vec<u8>>,
@@ -73,7 +72,13 @@ fn execute_before_release_within(
                     client,
                     admitted,
                     (attempt_id, agr1_digest),
-                    (|| gate.open(), || recorded.store(true, Ordering::SeqCst)),
+                    (
+                        || {},
+                        || {
+                            recorded.store(true, Ordering::SeqCst);
+                            gate.open();
+                        },
+                    ),
                 )
             },
         ),
@@ -89,7 +94,7 @@ enum Hold {
     Open,
 }
 
-/// Holds back the reads of an input from the grant until the cancellation request is written.
+/// Holds back the reads of an input from the grant until the cancellation is acknowledged.
 struct Gate {
     state: Mutex<Hold>,
     changed: Condvar,
@@ -591,7 +596,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_input_opens_at_the_write_of_the_cancellation_not_at_its_answer() -> TestResult {
+    fn the_input_opens_at_the_acknowledgement_not_at_the_answer() -> TestResult {
         let ended = cancelled()?;
         let case = Case::new(ended.attempt)?;
         let read = Arc::new(AtomicBool::new(false));
@@ -626,14 +631,56 @@ pub(super) mod tests {
                 ),
                 TerminalEvidenceCheck::Unverified,
             ))
-        });
+        })
+        .acknowledging();
         execute_before_release(&case.exchange(&fake), &mut Cursor::new(vec![1]))?;
         assert!(read_before_answer.load(Ordering::SeqCst));
         Ok(())
     }
 
     #[test]
-    fn the_input_is_read_only_after_the_cancellation_request_is_written() -> TestResult {
+    fn the_input_stays_held_when_the_request_is_written_but_not_acknowledged() -> TestResult {
+        let ended = cancelled()?;
+        let case = Case::new(ended.attempt)?;
+        let read = Arc::new(AtomicBool::new(false));
+        let read_early = Arc::new(AtomicBool::new(true));
+        let (reading, watching, early) = (
+            Arc::clone(&read),
+            Arc::clone(&read),
+            Arc::clone(&read_early),
+        );
+        let spy1 = ended.spy1.clone();
+        let (digest, attempt) = (ended.digest, ended.attempt);
+        let fake = FakeExchange::running(move |input, granted| {
+            granted(GRANT);
+            assert!(input.read(&mut [0_u8; 1]).is_ok());
+            reading.store(true, Ordering::SeqCst);
+            Ok(execution(&spy1))
+        })
+        .cancelling(move |_| {
+            std::thread::sleep(Duration::from_millis(300));
+            early.store(watching.load(Ordering::SeqCst), Ordering::SeqCst);
+            Ok(AuthenticatedCancellation::from_response_for_test(
+                cancel_answer(
+                    SandboxCancellationResult::CancelledAndCleaned,
+                    digest,
+                    attempt,
+                ),
+                TerminalEvidenceCheck::Unverified,
+            ))
+        });
+        execute_before_release_within(
+            &case.exchange(&fake),
+            &mut Cursor::new(vec![1]),
+            Duration::from_secs(5),
+        )?;
+        assert!(!read_early.load(Ordering::SeqCst));
+        assert!(read.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[test]
+    fn the_input_is_read_only_after_the_cancellation_is_acknowledged() -> TestResult {
         let ended = cancelled()?;
         let case = Case::new(ended.attempt)?;
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -660,7 +707,8 @@ pub(super) mod tests {
                 ended.digest,
                 ended.attempt,
             ),
-        ));
+        ))
+        .acknowledging();
         execute_before_release(&case.exchange(&fake), &mut Cursor::new(vec![1, 2]))?;
         assert_eq!(
             log.lock().map(|seen| seen.clone()).ok(),
