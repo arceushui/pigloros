@@ -2,6 +2,7 @@
 
 mod consent_revocation;
 mod consent_snapshot;
+mod consent_snapshot_sender;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod fence_frozen;
 mod fence_ready;
@@ -7853,6 +7854,32 @@ mod tests {
                 )
             }
         }
+
+        fn begin_consent_snapshot(
+            &self,
+            authority: &ConsentAuthority,
+            sleep: &mut dyn FnMut(Duration),
+        ) -> Result<(), pos_core::ConsentAuthorityErrorV1> {
+            if self.fault == FaultModeV1::ConsentSnapshotBusy {
+                Err(pos_core::ConsentAuthorityErrorV1::Busy)
+            } else {
+                super::consent_snapshot::ConsentSnapshotPortV1::begin_consent_snapshot(
+                    &self.inner,
+                    authority,
+                    sleep,
+                )
+            }
+        }
+
+        fn end_consent_snapshot(
+            &self,
+            authority: &ConsentAuthority,
+        ) -> Result<(), pos_core::ConsentAuthorityErrorV1> {
+            super::consent_snapshot::ConsentSnapshotPortV1::end_consent_snapshot(
+                &self.inner,
+                authority,
+            )
+        }
     }
 
     impl pos_core::ErasureInventoryPersistencePortV1 for FaultStoreV1 {
@@ -10631,6 +10658,35 @@ mod tests {
             let read: Result<bool, ConsentSnapshotReadErrorV1<()>> =
                 sender.read_in_consent_snapshot(&authority, &mut |_| (), |_| Ok(true));
             assert_eq!(read, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_consent_snapshot_never_runs_the_sender_read_and_passthrough_reads(
+    ) -> Result<(), ErasureHostErrorV1> {
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+        for (fault, expected, ran) in [
+            (
+                FaultModeV1::ConsentSnapshotBusy,
+                Err(ConsentSnapshotReadErrorV1::Authority(
+                    pos_core::ConsentAuthorityErrorV1::Busy,
+                )),
+                false,
+            ),
+            (FaultModeV1::Passthrough, Ok(true), true),
+        ] {
+            let mut host =
+                ErasureExecutionHostV1::recover_verified_empty(Box::new(fault_store(fault)), 4)?;
+            let mut sender = host.read_sender()?;
+            let mut read_ran = false;
+            let read: Result<bool, ConsentSnapshotReadErrorV1<()>> =
+                sender.with_consent_snapshot(&authority, &mut |_| (), |_| {
+                    read_ran = true;
+                    Ok(true)
+                });
+            assert_eq!(read, expected);
+            assert_eq!(read_ran, ran);
         }
         Ok(())
     }

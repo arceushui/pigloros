@@ -82,6 +82,44 @@ pub fn read_in_consent_snapshot<T, E>(
     recheck_serving(authority, result)
 }
 
+/// Open the fenced consent snapshot of `store` and leave it open.
+///
+/// The checks and the backoff are those of [`read_in_consent_snapshot`]. The
+/// caller reads on the store's connection, then closes the snapshot with
+/// [`end_consent_snapshot`]; the open snapshot holds no borrow of the store.
+/// A read that never reaches [`end_consent_snapshot`] leaves the transaction
+/// open, and the next snapshot on the connection quarantines the authority.
+///
+/// # Errors
+/// The refusals of [`read_in_consent_snapshot`] before its read runs.
+pub fn begin_consent_snapshot(
+    store: &SqliteStore,
+    authority: &ConsentAuthority,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<(), ConsentAuthorityErrorV1> {
+    authority
+        .serving_append_permit()
+        .and_then(|permit| require_bound_permit(store, authority, permit))
+        .and_then(|()| open_snapshot(&store.conn, authority, sleep))
+        .and_then(|snapshot| fence(&store.conn, authority).map(|()| snapshot.keep_open()))
+}
+
+/// Close the snapshot opened by [`begin_consent_snapshot`] by rolling it back.
+///
+/// # Errors
+/// [`ConsentAuthorityErrorV1::Quarantined`] when the authority was quarantined
+/// during the read or by the closing rollback.
+pub fn end_consent_snapshot(
+    store: &SqliteStore,
+    authority: &ConsentAuthority,
+) -> Result<(), ConsentAuthorityErrorV1> {
+    drop(SnapshotGuard {
+        conn: &store.conn,
+        authority,
+    });
+    authority.require_serving()
+}
+
 /// L8: an authority quarantined during the read, or by a failed rollback,
 /// never hands out the value, and a failed read reports the quarantine too.
 /// A refusal that already came from the authority is returned unchanged.
@@ -200,6 +238,13 @@ fn held_by_another_connection(error: &rusqlite::Error) -> bool {
 struct SnapshotGuard<'a> {
     conn: &'a Connection,
     authority: &'a ConsentAuthority,
+}
+
+impl SnapshotGuard<'_> {
+    /// Leave the transaction open: the caller closes it later.
+    const fn keep_open(self) {
+        let _kept = std::mem::ManuallyDrop::new(self);
+    }
 }
 
 impl Drop for SnapshotGuard<'_> {
