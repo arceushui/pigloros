@@ -20,7 +20,7 @@ use super::super::super::sealer::SealedMetadataV1;
 type Opened = (Schema, Zeroizing<Vec<u8>>);
 
 /// T's selected state as the planner reads it.
-pub(super) struct PassReadV1 {
+pub(in crate::community) struct PassReadV1 {
     pub(super) generation: [u8; 16],
     pub(super) head: Hash,
     pub(super) counters: CommunitySharedCountsV1,
@@ -34,7 +34,7 @@ pub(super) struct PassReadV1 {
 impl PassReadV1 {
     /// The planner's view. No other operation is active under the guard the
     /// call takes.
-    pub(super) fn view(&self) -> CommunityPassViewV1<'_> {
+    pub(in crate::community) fn view(&self) -> CommunityPassViewV1<'_> {
         CommunityPassViewV1 {
             host_progress: &self.progress,
             members: &self.members,
@@ -51,7 +51,10 @@ impl MemoryCommunityDomainV1 {
     /// # Errors
     /// `EvidenceUnavailable` for a Timeline with no initialized, agreed
     /// selected head and for a record that cannot be opened or decoded.
-    pub(super) fn pass_read(&self, timeline: TimelineId) -> Result<PassReadV1, Error> {
+    pub(in crate::community) fn pass_read(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<PassReadV1, Error> {
         let state = self
             .pass_states
             .get(&timeline)
