@@ -51,7 +51,7 @@ def act_rows(case: dict) -> list[str]:
     rows = [f"act\t{case['act']}\tdelivered"]
     if case["act"] == "revoke":
         rows.append(f"revoke\t{AGR1}\t{REQUEST}\t{RCA1}\tcancelled")
-    return rows + ["broker\trestarted"] if case["act"] == "broker-kill" else rows
+    return rows + CHECKER.ACT_CONFIRMATION.get(case["act"], [])
 
 
 def refusal(case: dict, request: str | None = REQUEST) -> list[str]:
@@ -921,6 +921,21 @@ class ActingCaseTests(TempTestCase):
             self.write_acting(CASES[case_id], **{"act-report": text(rows)})
             verdict = self.judged(CASES[case_id])
             self.assertEqual(verdict["failure"], "malformed_evidence", case_id)
+
+    def test_a_cancel_must_show_the_recorded_acknowledgement_before_its_answer(self) -> None:
+        for case_id in ("cancel-before-release", "cancel-while-running"):
+            case = CASES[case_id]
+            delivered = f"act\t{case['act']}\tdelivered"
+            for name, rows in {
+                "no acknowledgement": [delivered],
+                "another row": [delivered, "sca1\tmissing"],
+                "acknowledgement first": ["sca1\trecorded", delivered],
+                "twice": [delivered, "sca1\trecorded", "sca1\trecorded"],
+            }.items():
+                self.write_acting(case, **{"act-report": text(rows)})
+                self.assertEqual(self.judged(case)["failure"], "malformed_evidence", f"{case_id} {name}")
+            self.write_acting(case)
+            self.assertEqual(self.judged(case)["status"], "passed", case_id)
 
     def test_a_revoke_must_show_the_cancellation_it_caused_for_the_attempt_of_the_report(self) -> None:
         case = CASES["revoked-while-running"]
