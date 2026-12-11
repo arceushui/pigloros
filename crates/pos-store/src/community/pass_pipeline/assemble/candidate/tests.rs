@@ -11,6 +11,7 @@ use pos_core::community_lifecycle::{
     CommunityTypedInputRefV1, CommunityTypedInputRefsV1, MeteringV1,
 };
 use pos_core::{ErasureArtifactClassV1, Hash, ImplementationKeyV1, RecordedDependencyClassV1, Seq};
+use std::fmt::Write as _;
 use zeroize::Zeroizing;
 
 use super::super::tests::{drive_reused, member_digests, members_of, Scene, REQUEST};
@@ -867,5 +868,140 @@ fn a_second_step_for_one_due_member_is_refused() -> TestResult {
             Some(Error::InvalidBinding)
         );
         Ok(())
+    })
+}
+
+fn put(out: &mut String, args: std::fmt::Arguments<'_>) {
+    out.write_fmt(args).unwrap_or_default();
+}
+
+#[test]
+fn diag_seal_acceptance() -> TestResult {
+    finishing(|case, parts, steps| {
+        let members = parts.members(steps);
+        let domain = &mut case.domain.world.domain;
+        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        let input = finish.seal_input();
+        let record = domain.pass_record(target(), OPERATION).ok_or("a record")?;
+        let reserved = &record.reserved;
+        let mut sorted: Vec<Hash> = reserved.members.iter().map(|m| m.cmb1_digest).collect();
+        sorted.sort_unstable();
+        let steps_list: Vec<Hash> = input.candidate.invocation_step_digests.iter().collect();
+        let mut out = format!(
+            "quote={:?} adds=({},{},{}) mat={:?} trace_h={:?} outcome_h={} gen_h={}",
+            reserved.quote_maxima,
+            input.candidate.additions.nodes,
+            input.candidate.additions.edges,
+            input.candidate.additions.encoded_record_bytes,
+            record
+                .materialization
+                .map(|m| (m.nodes, m.edges, m.encoded_record_bytes)),
+            reserved.trace_cohorts.map(|t| t.horizon_micros),
+            reserved.outcome_horizon_micros,
+            reserved.generation_horizon_micros,
+        );
+        for (at, invocation) in input.invocations.iter().enumerate() {
+            let c = &invocation.context;
+            let position = sorted.iter().position(|d| *d == c.member_binding_digest);
+            put(
+                &mut out,
+                format_args!(
+                    " | inv{at}: pass={} prod={} h={} inc={} sprod={} pos={:?} named={}",
+                    c.pass_key == reserved.reservation.pass_key,
+                    c.producer_ordinal == reserved.reservation.native_producer_ordinal,
+                    c.evidence_not_after_micros,
+                    c.step.store_incarnation == domain.store_incarnation(),
+                    c.step.producer_ordinal == reserved.reservation.native_producer_ordinal,
+                    position,
+                    position
+                        .and_then(|p| steps_list.get(p))
+                        .is_some_and(|s| *s == c.invocation_step_digest),
+                ),
+            );
+        }
+        put(
+            &mut out,
+            format_args!(
+                " | roots={} members={}",
+                input.graph_roots.len(),
+                reserved.members.len()
+            ),
+        );
+        let mut empty = finish.seal_input();
+        empty.invocations.clear();
+        put(
+            &mut out,
+            format_args!(
+                " | empty_plan_ok={}",
+                domain.plan_annotations(&empty).is_ok()
+            ),
+        );
+        let plan = domain.plan_annotations(&input);
+        put(&mut out, format_args!(" | plan_ok={}", plan.is_ok()));
+        if let Ok(plan) = plan {
+            put(
+                &mut out,
+                format_args!(
+                    " | stage={:?}",
+                    domain.stage_seal(&input, hash(0x63), &plan).err()
+                ),
+            );
+        }
+        Err(out.into())
+    })
+}
+
+static ONE: [u64; 1] = [1];
+
+#[test]
+fn diag_assemble_variants() -> TestResult {
+    finishing(|case, parts, steps| {
+        let domain = &case.domain.world.domain;
+        let base = parts.members(steps);
+        let run = |members: &[CommunityFinishMemberSuppliedV1<'_>],
+                   edit: &dyn Fn(&mut CommunityFinishSuppliedV1<'_>)| {
+            let mut sup = supplied(parts, members, &[]);
+            edit(&mut sup);
+            format!("{:?}", domain.assemble_finish(&sup).err())
+        };
+        let mut out = String::new();
+        put(&mut out, format_args!("A={}", run(&base, &|_| {})));
+        put(
+            &mut out,
+            format_args!(
+                " B={}",
+                run(&base, &|s| s.host.event_logical_head = Seq::from_u64(100))
+            ),
+        );
+        put(
+            &mut out,
+            format_args!(" C={}", run(&base, &|s| s.new_keys = 0)),
+        );
+        let mut ones = parts.members(steps);
+        for member in &mut ones {
+            member.input_heights = &ONE;
+        }
+        put(&mut out, format_args!(" D={}", run(&ones, &|_| {})));
+        let mut preds = parts.members(steps);
+        for member in &mut preds {
+            member.predecessor_revision_height = 10;
+        }
+        put(&mut out, format_args!(" E={}", run(&preds, &|_| {})));
+        let mut traced = parts.members(steps);
+        for member in &mut traced {
+            member.trace_horizon_micros -= 1;
+        }
+        put(&mut out, format_args!(" F={}", run(&traced, &|_| {})));
+        put(
+            &mut out,
+            format_args!(
+                " G={}",
+                run(&ones, &|s| {
+                    s.host.event_logical_head = Seq::from_u64(100);
+                    s.new_keys = 0;
+                })
+            ),
+        );
+        Err(out.into())
     })
 }
