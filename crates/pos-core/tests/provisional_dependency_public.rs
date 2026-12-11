@@ -803,6 +803,26 @@ fn a_prior_root_class_node_carries_its_authorization_or_else_the_plan_digest() {
 }
 
 #[test]
+fn a_plan_bound_prior_without_an_authorization_entry_is_refused() {
+    for class in [INTERVENTION, FIXED_POLICY] {
+        let bound = committed(FIRST_TICK - 1, 0, "bound", 0, class);
+        let digest = bound.coordinate().artifact_digest();
+        let shape = single(driver(ALPHA, 1, vec![prior_input(bound)], Vec::new()));
+        let refused = err(assemble(FIRST_TICK, &shape));
+        assert_eq!(refused, FactualError::UnresolvedInput);
+        let listed = ProvisionalTickContextV1 {
+            root_authorizations: vec![ProvisionalRootAuthorizationV1 {
+                root: digest,
+                authorization_digest: hash(0x63),
+            }],
+            ..context(FIRST_TICK)
+        };
+        let record = ok(assemble_provisional_tick(&listed, &shape));
+        assert_eq!(edges_from(&[record], digest), vec![Some(hash(0x63))]);
+    }
+}
+
+#[test]
 fn a_presentation_only_input_may_only_feed_a_presentation_only_node() {
     let ephemeral = committed(FIRST_TICK - 1, 1, BETA, 1, PRESENTATION);
     let into_step = single(driver(

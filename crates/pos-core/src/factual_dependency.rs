@@ -2176,13 +2176,23 @@ impl<'a> ProvisionalAssembly<'a> {
             .ok_or(FactualDependencyErrorV1::UnresolvedInput)
     }
 
-    /// A prior node must lie at a strictly lower Tick. A committed root-class
-    /// node of the parent prefix needs no plan authorization.
+    /// A prior node must lie at a strictly lower Tick. An `InterventionAssigned`
+    /// or `FixedPolicy` prior is plan-bound and needs its authorization entry;
+    /// an `ExogenousFrozen` prior without one is taken as a committed node of
+    /// the parent prefix.
     fn resolve_prior(
         &self,
         prior: &FactualPriorNodeV1,
     ) -> Result<FactualSource, FactualDependencyErrorV1> {
-        if prior.coordinate.tick() < self.context.tick {
+        let earlier = prior.coordinate.tick() < self.context.tick;
+        let bound = matches!(
+            prior.class,
+            RecordedDependencyClassV1::InterventionAssigned
+                | RecordedDependencyClassV1::FixedPolicy
+        );
+        let digest = prior.coordinate.artifact_digest();
+        let listed = !bound || self.authorizations.contains_key(&digest);
+        if earlier && listed {
             Ok(FactualSource::Prior(prior.clone()))
         } else {
             Err(FactualDependencyErrorV1::UnresolvedInput)
@@ -2304,15 +2314,19 @@ fn root_authorizations(
 /// is no snapshot, verified-prefix, history, fold, or ingress node. Every
 /// node and the record carry the provisional origin. An edge out of a root
 /// carries the plan's authorization digest for that root; every other edge
-/// carries the plan digest, a committed root-class prior node without an
-/// entry included. A step node holds exactly the inputs the shape declares
-/// for it, so a Driver with none yields an input-free step node, which the
-/// caller decides to refuse.
+/// carries the plan digest, an `ExogenousFrozen` prior without an entry
+/// included. A prior `InterventionAssigned` or `FixedPolicy` node needs an
+/// entry. A plan-bound `ExogenousFrozen` descriptor root recorded
+/// provisionally and left unlisted also gets the plan digest, because a prior
+/// node carries no origin; graph validation catches it at derivation. A step
+/// node holds exactly the inputs the shape declares for it, so a Driver with
+/// none yields an input-free step node, which the caller decides to refuse.
 ///
 /// # Errors
 /// Returns `UnresolvedInput` for a root index outside the shape, a prior node
-/// not at a strictly lower Tick, and a root of the shape without an
-/// authorization digest in the context; `ClassRuleViolation` for a root of a
+/// not at a strictly lower Tick, an `InterventionAssigned` or `FixedPolicy`
+/// prior and a root of the shape without an authorization digest in the
+/// context; `ClassRuleViolation` for a root of a
 /// non-root class and for a presentation-only input of a node of another
 /// class; `Record(DuplicateIdentity)` for two authorization entries of one
 /// root, equal or not; and `Record(..)` for a scheduler position of zero and
