@@ -4888,6 +4888,40 @@ mod tests {
         );
     }
 
+    fn shown<T, E: std::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
+        result.map_err(|error| format!("{error:?}"))
+    }
+
+    #[tokio::test]
+    async fn the_authorized_gateway_reads_inside_the_consent_snapshot() -> Result<(), String> {
+        let mut host = shown(ErasureExecutionHostV1::open_gateway_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        ))?;
+        let mode = crate::mode_profile::GatewayModeProfileIdV1::Local;
+        shown(crate::mode_profile::bind_test_store(
+            host.gateway_mode_binding(),
+            mode,
+        ))?;
+        let binding = crate::mode_profile::test_binding(mode, []);
+        let timeline = pos_core::TimelineId::new();
+        shown(
+            host.command_sender()
+                .and_then(|mut commands| commands.open_root_timeline(timeline, "probe")),
+        )?;
+        let gateway = shown(Gateway::new_with_erasure_host_and_authorization(
+            host,
+            [EntityId::new()],
+            crate::authorization::test_sourced_authorization_for(EntityId::new()),
+            &binding,
+        ))?;
+        assert_eq!(
+            snapshot_read_outcomes(&gateway, timeline).await,
+            (true, true)
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn the_owntracks_gateway_reads_inside_the_consent_snapshot() {
         let mut host = ErasureExecutionHostV1::open_gateway_verified_empty(
