@@ -5,8 +5,10 @@
 //! and its shape against a hand-built reference graph.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
+use std::io::Write as _;
 
-use pos_core::counterfactual_store::test_fixtures::{err, hash, ok};
+use pos_core::counterfactual_store::test_fixtures::{err, hash};
 use pos_core::output_policy::OutputAuthorityV1;
 use pos_core::{
     assemble_provisional_tick, factual_artifact_digest, factual_event_schema_id,
@@ -74,6 +76,18 @@ const LANES: [Lane; 2] = [
 struct Carry {
     steps: Vec<FactualPriorNodeV1>,
     outputs: Vec<FactualPriorNodeV1>,
+}
+
+/// Unwrap `result`, writing the error to stderr first so a failure is
+/// diagnosable from a log.
+fn ok<T, E: Debug>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|error| {
+        drop(writeln!(
+            std::io::stderr(),
+            "unexpected test error: {error:?}"
+        ));
+        std::panic::resume_unwind(Box::new(format!("unexpected test error: {error:?}")))
+    })
 }
 
 fn fork() -> TimelineId {
@@ -766,7 +780,7 @@ fn a_root_rides_a_record_at_or_after_its_own_tick_only() {
 }
 
 #[test]
-fn a_root_of_an_earlier_record_needs_and_carries_its_authorization() {
+fn a_prior_root_class_node_carries_its_authorization_or_else_the_plan_digest() {
     let frozen = committed(FIRST_TICK - 1, 0, "frozen", 0, EXOGENOUS);
     let shape = single(driver(
         ALPHA,
@@ -774,9 +788,9 @@ fn a_root_of_an_earlier_record_needs_and_carries_its_authorization() {
         vec![prior_input(frozen.clone())],
         Vec::new(),
     ));
-    let refused = err(assemble(FIRST_TICK, &shape));
-    assert_eq!(refused, FactualError::UnresolvedInput);
     let digest = frozen.coordinate().artifact_digest();
+    let unlisted = ok(assemble(FIRST_TICK, &shape));
+    assert_eq!(edges_from(&[unlisted], digest), vec![Some(PLAN)]);
     let authorized = ProvisionalTickContextV1 {
         root_authorizations: vec![ProvisionalRootAuthorizationV1 {
             root: digest,
