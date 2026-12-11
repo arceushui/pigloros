@@ -7,8 +7,8 @@ use pos_core::community_lifecycle::{
     CommunityMaterializationReferenceV1, CommunityMemberBindingV1, CommunityMemberProgressV1,
     CommunityNativeNodeInputV1, CommunityNativeNodeKindV1, CommunityNativeNodeV1,
     CommunityPassKeyV1, CommunityPreparedInvocationV1, CommunityProgressReferenceV1,
-    CommunitySourceClosureInputV1, CommunitySourceClosureV1, CommunityTypedInputRefV1,
-    CommunityTypedInputRefsV1, MeteringV1,
+    CommunitySourceClosureInputV1, CommunitySourceClosureV1, CommunityStateContentV1,
+    CommunityTypedInputRefV1, CommunityTypedInputRefsV1, MeteringV1,
 };
 use pos_core::{ErasureArtifactClassV1, Hash, ImplementationKeyV1, RecordedDependencyClassV1, Seq};
 use zeroize::Zeroizing;
@@ -22,6 +22,7 @@ use super::{
 use crate::community::pass_candidate::{CommunityCandidateRecordV1, CommunityRecordKeyV1};
 use crate::community::pass_publish::tests::{Case, OPERATION};
 use crate::community::pass_record::CommunityPassStatusV1;
+use crate::community::private_hash::private_digest;
 use crate::community::{
     CommunityFixtureWorkerV1, CommunityPassHostV1, CommunityPassMemberSuppliedV1,
     CommunityPassProgressV1, CommunityPassRunOutcomeV1, CommunityPassWorkerOutputV1,
@@ -138,6 +139,14 @@ fn output(at: u8) -> CommunityPassWorkerOutputV1 {
         },
         validated_annotation_count: 0,
     }
+}
+
+/// The CSC1 digest of the state `output(at)` carries.
+fn state_digest_of(at: usize) -> Fallible<Hash> {
+    let out = output(u8::try_from(at)?);
+    let content = CommunityStateContentV1::new(out.state_schema_digest, out.state.as_slice())?
+        .to_canonical_cbor();
+    Ok(private_digest(b"PiglorOS.Community.CSC1.v1", &[&content]))
 }
 
 /// The CMB1 plaintexts of the initialization that admitted `generation`.
@@ -291,11 +300,19 @@ fn node(ordinal: u32) -> Fallible<CommunityNativeNodeV1<'static>> {
 }
 
 fn node_of(store_incarnation: [u8; 16], ordinal: u32) -> Fallible<CommunityNativeNodeV1<'static>> {
+    node_by(store_incarnation, 9, ordinal)
+}
+
+fn node_by(
+    store_incarnation: [u8; 16],
+    producer_ordinal: u64,
+    ordinal: u32,
+) -> Fallible<CommunityNativeNodeV1<'static>> {
     Ok(CommunityNativeNodeV1::new(CommunityNativeNodeInputV1 {
         store_incarnation,
         timeline: target(),
         generation: [2; 16],
-        producer_ordinal: 9,
+        producer_ordinal,
         node_ordinal: ordinal,
         kind: CommunityNativeNodeKindV1::StateRevision,
         content: CommunityContentReferenceV1 {
@@ -644,6 +661,12 @@ fn members_in_due_order_are_ranked_by_binding_digest() -> TestResult {
                     logical_digest: hash([0x50, 0x51][at]),
                 }
             ));
+            assert!(revision_record(&finish, revision)?.children().contains(
+                &CommunityRecordKeyV1 {
+                    magic: *b"CSC1",
+                    logical_digest: state_digest_of(at)?,
+                }
+            ));
             assert!(input.invocations[rank].omissions == omissions_at(at));
             let items = &input.invocations[rank].items;
             assert_eq!(items.len(), 1);
@@ -713,7 +736,7 @@ fn a_retained_member_is_a_graph_root_and_passes_through_the_seal_input() -> Test
             .into_iter()
             .filter(|member| member.roster_index != at)
             .collect();
-        let node = node_of(domain.store_incarnation(), 49)?;
+        let node = node_by(domain.store_incarnation(), 1, 0)?;
         let retained = [CommunitySealRetainedV1 {
             member_binding_digest: kept,
             revision_node: &node,
@@ -727,8 +750,6 @@ fn a_retained_member_is_a_graph_root_and_passes_through_the_seal_input() -> Test
         let finish = domain.assemble_finish(&sup)?;
         let roots = finish.candidate().graph_roots();
         assert_eq!(roots.len(), 2);
-        assert!(roots.contains(&node.reference()));
-        assert!(roots[0] < roots[1]);
         let rows = progress_rows(&finish)?;
         assert_eq!(rows.len(), 1);
         let new_revision = match revision_record(&finish, rows[0].1)?.producer() {
@@ -736,7 +757,8 @@ fn a_retained_member_is_a_graph_root_and_passes_through_the_seal_input() -> Test
             CommunityRecordProducerV1::Request => return Err("a node producer".into()),
         };
         assert_eq!(rows[0].0, ranked[0]);
-        assert!(roots.contains(&new_revision));
+        assert!(node.reference() < new_revision);
+        assert!(roots == [node.reference(), new_revision]);
         let input = finish.seal_input();
         assert_eq!(input.retained.len(), 1);
         assert_eq!(input.retained[0].member_binding_digest, kept);
