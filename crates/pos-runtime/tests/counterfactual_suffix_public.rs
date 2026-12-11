@@ -341,6 +341,20 @@ enum StoreFault {
     Dropped(u64),
     /// Every Event read alters the payload of the Event at this `Seq`.
     Altered(u64),
+    /// Every read of an owner's latest step node fails.
+    StepNodeRead,
+    /// Every read of the nodes of committed Events fails.
+    EventNodesRead,
+    /// Every read of nodes by digest fails.
+    DigestNodesRead,
+    /// Every page read of dependency nodes fails.
+    DependencyNodesRead,
+    /// Every page read of dependency edges fails.
+    DependencyEdgesRead,
+}
+
+fn injected_read_failure() -> CoreError {
+    CoreError::Storage("injected read failure".to_owned())
 }
 
 /// What a [`Faulty`] store does right before its `n`th later Tick append.
@@ -510,14 +524,20 @@ impl<B: RecordingBackend> CounterfactualDependencyReadPortV1 for Faulty<B> {
         &self,
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyNodeRecordV1>, CounterfactualStoreErrorV1> {
-        self.inner.read_dependency_nodes(request)
+        match self.fault {
+            StoreFault::DependencyNodesRead => Err(CounterfactualStoreErrorV1::StorageFailure),
+            _ => self.inner.read_dependency_nodes(request),
+        }
     }
 
     fn read_dependency_edges(
         &self,
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
-        self.inner.read_dependency_edges(request)
+        match self.fault {
+            StoreFault::DependencyEdgesRead => Err(CounterfactualStoreErrorV1::StorageFailure),
+            _ => self.inner.read_dependency_edges(request),
+        }
     }
 }
 
@@ -531,7 +551,7 @@ impl<B: RecordingBackend> FactualPrefixReadPortV1 for Faulty<B> {
 
     fn cut_tick_at(&self, timeline: TimelineId, seq: Seq) -> Result<FactualCutV1, CoreError> {
         match self.fault {
-            StoreFault::PrefixRead => Err(CoreError::Storage("injected read failure".to_owned())),
+            StoreFault::PrefixRead => Err(injected_read_failure()),
             StoreFault::Cut(cut) if (timeline, seq) == (root_id(), Seq::from_u64(CUT_SEQ)) => {
                 Ok(cut)
             }
@@ -545,7 +565,10 @@ impl<B: RecordingBackend> FactualPrefixReadPortV1 for Faulty<B> {
         timeline: TimelineId,
         seqs: &[Seq],
     ) -> Result<Vec<Option<DependencyNodeRecordV1>>, CoreError> {
-        self.inner.nodes_for_committed_events(timeline, seqs)
+        match self.fault {
+            StoreFault::EventNodesRead => Err(injected_read_failure()),
+            _ => self.inner.nodes_for_committed_events(timeline, seqs),
+        }
     }
 
     fn nodes_by_digest(
@@ -553,7 +576,10 @@ impl<B: RecordingBackend> FactualPrefixReadPortV1 for Faulty<B> {
         timeline: TimelineId,
         digests: &[Hash],
     ) -> Result<Vec<Option<BoundFactualNodeV1>>, CoreError> {
-        self.inner.nodes_by_digest(timeline, digests)
+        match self.fault {
+            StoreFault::DigestNodesRead => Err(injected_read_failure()),
+            _ => self.inner.nodes_by_digest(timeline, digests),
+        }
     }
 
     fn last_step_node(
@@ -561,7 +587,10 @@ impl<B: RecordingBackend> FactualPrefixReadPortV1 for Faulty<B> {
         timeline: TimelineId,
         owner: &FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
-        self.inner.last_step_node(timeline, owner)
+        match self.fault {
+            StoreFault::StepNodeRead => Err(injected_read_failure()),
+            _ => self.inner.last_step_node(timeline, owner),
+        }
     }
 
     fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
@@ -3957,15 +3986,14 @@ fn a_node_digest_resolves_through_the_rebuilt_carry<B: RecordingBackend>() -> Te
 }
 both_backends!(a_node_digest_resolves_through_the_rebuilt_carry);
 
-/// [`chained_steps`] at every Tick, preceded on Tick 11 by `WIDE` further
+/// [`chained_steps`] at every Tick, followed on Tick 11 by `WIDE` further
 /// Drivers that each read the Intervention.
 fn wide_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
     let mut steps = chained_steps(tick);
     if tick == 11 {
         let root = root_input(11, INTERVENTION_A_ID);
         steps.extend(
-            (0..WIDE)
-                .map(|index| declared_step(&format!("p{index:05}"), 3, vec![root], Vec::new())),
+            (0..WIDE).map(|index| declared_step(&tail_owner(index), 3, vec![root], Vec::new())),
         );
     }
     steps
@@ -3974,17 +4002,95 @@ fn wide_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
 /// More step nodes than one page of dependency rows holds.
 const WIDE: usize = MAX_DEPENDENCY_PAGE_ROWS_V1 + 6;
 
+fn tail_owner(index: usize) -> String {
+    format!("p{index:05}")
+}
+
+/// [`chained_steps`], and on Tick 12 the last Driver of [`wide_steps`] stepping
+/// again with no declared input: under `Reject` it is only accepted when its
+/// previous step node is found.
+fn tail_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
+    let mut steps = chained_steps(tick);
+    if tick == 12 {
+        steps.push(declared_step(
+            &tail_owner(WIDE - 1),
+            3,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+    steps
+}
+
 fn a_generation_wider_than_a_page_is_rebuilt<B: RecordingBackend>() -> TestResult {
     let reference = reference()?;
     let mut setup = prepare_steps::<B>(Box::new(wide_steps))?;
-    let run = run_steps(&mut setup, Box::new(chained_steps))?;
+    let run = run_steps(&mut setup, Box::new(tail_steps))?;
     assert_eq!(run.failure, None);
     assert_eq!(run, reference);
     let (nodes, _) = recorded(&setup)?;
     assert!(nodes.len() > MAX_DEPENDENCY_PAGE_ROWS_V1);
+
+    // The tail Driver's step node of Tick 11 lies on the second page.
+    let owner = tail_owner(WIDE - 1);
+    let before = artifact(&recorded_node(&nodes, (11, &owner, 0))?);
+    let step = recorded_node(&nodes, (12, &owner, 0))?;
+    assert_eq!(step.input_digests(), [before]);
     Ok(())
 }
 both_backends!(a_generation_wider_than_a_page_is_rebuilt);
+
+/// [`chained_steps`], and on Tick 12 a new Driver that reads `input`.
+fn reading_steps(input: DirectInputRefV1) -> Shape {
+    Box::new(move |tick| {
+        let mut steps = chained_steps(tick);
+        if tick == 12 {
+            steps.push(declared_step("fresh", 3, vec![input], Vec::new()));
+        }
+        steps
+    })
+}
+
+fn assert_nothing_committed<B: Backend>(setup: &Setup<B>) -> TestResult {
+    assert_eq!(head(setup)?, FIRST_TICK_HEAD);
+    Ok(())
+}
+
+fn a_failed_staging_read_is_a_store_error_and_commits_nothing<B: RecordingBackend>() -> TestResult {
+    let unknown = DirectInputRefV1::NodeDigest {
+        digest: Hash::from_bytes([0xee; 32]),
+    };
+    let cases = [
+        (StoreFault::StepNodeRead, unknown),
+        (StoreFault::EventNodesRead, event_input(1)),
+        (StoreFault::DigestNodesRead, unknown),
+    ];
+    for (fault, input) in cases {
+        let setup = prepare_steps::<Faulty<B>>(reading_steps(input))?;
+        let mut setup = configure(setup, fault, Interference::None)?;
+        let run = run_steps(&mut setup, reading_steps(input));
+        assert_eq!(run, Err(STORAGE), "{fault:?}");
+        assert_nothing_committed(&setup)?;
+    }
+    Ok(())
+}
+both_backends!(a_failed_staging_read_is_a_store_error_and_commits_nothing);
+
+fn a_failed_carry_rebuild_is_a_store_error_and_commits_nothing<B: RecordingBackend>() -> TestResult
+{
+    for fault in [
+        StoreFault::DependencyNodesRead,
+        StoreFault::DependencyEdgesRead,
+    ] {
+        let setup = prepare_steps::<Faulty<B>>(Box::new(chained_steps))?;
+        let mut setup = configure(setup, fault, Interference::None)?;
+        let run = run_steps(&mut setup, Box::new(chained_steps));
+        assert_eq!(run, Err(STORAGE), "{fault:?}");
+        assert_nothing_committed(&setup)?;
+    }
+    Ok(())
+}
+both_backends!(a_failed_carry_rebuild_is_a_store_error_and_commits_nothing);
 
 fn policy_shape(policy: [u8; 32]) -> Shape {
     Box::new(move |tick| {

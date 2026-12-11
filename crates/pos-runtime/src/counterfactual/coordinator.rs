@@ -101,15 +101,14 @@ use pos_core::{
     CounterfactualGenerationReceiptV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationInputV1, CounterfactualInvalidationOutcomeV1,
     CounterfactualStoreErrorV1, CounterfactualStorePortV1, CounterfactualTickOutcomeV1,
-    DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1, EventDraft,
-    EventStore, FactualCutV1, FactualDependencyErrorV1, FactualOwnerIdV1, FactualPrefixReadPortV1,
-    FactualPriorNodeV1, ForkGenerationV1, Hash, InvalidationConflictV1, PipelineContractErrorV1,
-    PipelineDraftBatchV1, ProvisionalDriverStepV1, ProvisionalInputV1, ProvisionalOutputV1,
-    ProvisionalRootAuthorizationV1, ProvisionalRootV1, ProvisionalTickContextV1,
-    ProvisionalTickShapeV1, RecomputationFrontierBytesV1, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, ReplayClaimEvaluationV1, Seq, SuffixInvalidationBytesV1,
-    TickDependencyRecordV1, TimelineId, MAX_FORK_EVENT_TYPE_BYTES_V1, MAX_OUTPUT_DIRECT_INPUTS_V1,
-    MAX_STEP_INPUTS_PER_DRIVER_V1,
+    DependencyEdgeRecordV1, DependencyNodeRecordV1, EventDraft, EventStore, FactualCutV1,
+    FactualDependencyErrorV1, FactualOwnerIdV1, FactualPrefixReadPortV1, FactualPriorNodeV1,
+    ForkGenerationV1, Hash, InvalidationConflictV1, PipelineContractErrorV1, PipelineDraftBatchV1,
+    ProvisionalDriverStepV1, ProvisionalInputV1, ProvisionalOutputV1,
+    ProvisionalRootAuthorizationV1, ProvisionalTickContextV1, ProvisionalTickShapeV1,
+    RecomputationFrontierBytesV1, RecordedNodeOriginV1, ReplayClaimEvaluationV1, Seq,
+    SuffixInvalidationBytesV1, TickDependencyRecordV1, TimelineId, MAX_FORK_EVENT_TYPE_BYTES_V1,
+    MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
 };
 use pos_store::{
     ClassifiedCounterfactualErrorV1, ClassifiedCounterfactualStorePortV1,
@@ -119,7 +118,7 @@ use ulid::Ulid;
 
 use crate::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
 
-use super::carry::ProvisionalCarryV1;
+use super::carry::{PlanRootV1, ProvisionalCarryV1};
 
 /// `SIV1` artifact class of every invalidated endogenous output.
 pub const ENDOGENOUS_ARTIFACT_CLASS_V1: &str = "EndogenousRecomputed";
@@ -596,7 +595,9 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
     /// recomputation Tick, and that Tick's declared dependency record as one
     /// store transaction.
     ///
-    /// See the module documentation for the validation order.
+    /// See the module documentation for the validation order. The Tick is
+    /// the first of a new generation, so a steps-form declaration resolves
+    /// against the Fork's inherited prefix alone: its carry starts empty.
     ///
     /// # Errors
     /// Returns the first closed safe error, including
@@ -697,7 +698,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
             generation,
             tick,
             plan.parent_cut_tick,
-            &ProvisionalCarryV1::default(),
+            &ProvisionalCarryV1::new(&plan.interventions),
         )?;
         // Both records were validated above, so only the command's own
         // bindings can fail here; every store error maps once.
@@ -1261,7 +1262,7 @@ pub(crate) trait TickSeamV1<S> {
     /// Stage `tick` of `plan` under `generation` through the shared staging
     /// seam, reading the Fork's inherited prefix through `store`; a declared
     /// node must lie strictly after `after_tick`, and `carry` holds what the
-    /// operation's earlier Ticks recorded.
+    /// generation's earlier Ticks recorded.
     fn stage(
         &mut self,
         store: &S,
@@ -1582,76 +1583,22 @@ const fn driver_rejection(error: FactualDependencyErrorV1) -> CounterfactualAdmi
     }
 }
 
-/// Owner ID of the node an Intervention records.
-const INTERVENTION_ROOT_OWNER: &str = "intervention";
-
-/// An Intervention root of the plan at the staged Tick.
-struct PlanRootV1 {
-    digest: Hash,
-    authorization: Hash,
-    root: ProvisionalRootV1,
-}
-
-impl PlanRootV1 {
-    /// The root of `intervention`, at the ordinal the plan gives it among the
-    /// Interventions of its Tick.
-    fn of(intervention: &InterventionV1) -> Result<Self, CounterfactualAdmissionErrorV1> {
-        let digest = intervention
-            .digest()
-            .or(Err(CounterfactualAdmissionErrorV1::DependencyGraphInvalid))?;
-        let digest = Hash::from_bytes(digest);
-        let coordinate = DependencyNodeCoordinateV1::try_new(
-            intervention.effective_tick,
-            0,
-            INTERVENTION_ROOT_OWNER.to_owned(),
-            intervention.ordinal,
-            intervention.target_schema_id,
-            digest,
-        )
-        .or(Err(CounterfactualAdmissionErrorV1::DependencyGraphInvalid))?;
-        Ok(Self {
-            digest,
-            authorization: Hash::from_bytes(intervention.consent_decision_digest),
-            root: ProvisionalRootV1 {
-                coordinate,
-                class: RecordedDependencyClassV1::InterventionAssigned,
-                provenance_digest: Hash::from_bytes(intervention.provenance_digest),
-            },
-        })
-    }
-
-    /// The root as the input of a node of a later record.
-    fn prior(&self) -> ProvisionalInputV1 {
-        ProvisionalInputV1::Prior(FactualPriorNodeV1::new(
-            self.root.coordinate.clone(),
-            self.root.class,
-        ))
-    }
-}
-
 /// The plan's Intervention roots effective at the staged Tick: those riding
 /// this record, and those that rode an earlier one.
-struct PlanRootsV1 {
-    riding: Vec<PlanRootV1>,
-    earlier: Vec<PlanRootV1>,
+struct PlanRootsV1<'a> {
+    riding: Vec<&'a PlanRootV1>,
+    earlier: Vec<&'a PlanRootV1>,
 }
 
-impl PlanRootsV1 {
-    /// The roots of the `interventions` effective at or before `tick`; one
-    /// riding the record is effective after `after_tick`.
-    fn at(
-        interventions: &[InterventionV1],
-        tick: u64,
-        after_tick: u64,
-    ) -> Result<Self, CounterfactualAdmissionErrorV1> {
-        let (riding, earlier) = interventions
+impl<'a> PlanRootsV1<'a> {
+    /// The `roots` effective at or before `tick`; one riding the record is
+    /// effective after `after_tick`.
+    fn at(roots: &'a [PlanRootV1], tick: u64, after_tick: u64) -> Self {
+        let (riding, earlier) = roots
             .iter()
-            .filter(|intervention| intervention.effective_tick <= tick)
-            .map(PlanRootV1::of)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
+            .filter(|root| root.root.coordinate.tick() <= tick)
             .partition(|root| root.root.coordinate.tick() > after_tick);
-        Ok(Self { riding, earlier })
+        Self { riding, earlier }
     }
 
     /// The input a declared digest names, when it is one of these roots.
@@ -1659,8 +1606,10 @@ impl PlanRootsV1 {
         let riding = self.riding.iter().position(|root| root.digest == digest);
         let riding = riding.and_then(|index| u32::try_from(index).ok());
         riding.map(ProvisionalInputV1::Root).or_else(|| {
-            let earlier = self.earlier.iter().find(|root| root.digest == digest);
-            earlier.map(PlanRootV1::prior)
+            let mut earlier = self.earlier.iter().copied();
+            earlier
+                .find(|root| root.digest == digest)
+                .map(PlanRootV1::prior)
         })
     }
 
@@ -1701,7 +1650,7 @@ impl<S: FactualPrefixReadPortV1> StepTickV1<'_, S> {
         ensure_ordered(&steps)?;
         ensure_authorities(&steps)?;
         self.carry.ensure_headroom().map_err(driver_rejection)?;
-        let roots = PlanRootsV1::at(&self.plan.interventions, self.tick, self.after_tick)?;
+        let roots = PlanRootsV1::at(self.carry.roots(), self.tick, self.after_tick);
         let record = self.assembled(steps, &roots)?;
         self.refuse_gaps(&record, &roots)?;
         Ok(record)
@@ -1711,7 +1660,7 @@ impl<S: FactualPrefixReadPortV1> StepTickV1<'_, S> {
     fn assembled(
         &self,
         steps: Vec<CounterfactualDeclaredStepV1>,
-        roots: &PlanRootsV1,
+        roots: &PlanRootsV1<'_>,
     ) -> Result<TickDependencyRecordV1, CounterfactualAdmissionErrorV1> {
         ensure_declared_caps(&steps)?;
         let drivers = steps
@@ -1727,7 +1676,7 @@ impl<S: FactualPrefixReadPortV1> StepTickV1<'_, S> {
 
     /// The identity the Tick's nodes share and the plan's authorization of
     /// every Intervention root effective at it.
-    fn context(&self, roots: &PlanRootsV1) -> ProvisionalTickContextV1 {
+    fn context(&self, roots: &PlanRootsV1<'_>) -> ProvisionalTickContextV1 {
         let effective = roots.riding.iter().chain(&roots.earlier);
         ProvisionalTickContextV1 {
             fork_id: self.fork,
@@ -1747,7 +1696,7 @@ impl<S: FactualPrefixReadPortV1> StepTickV1<'_, S> {
     fn driver(
         &self,
         step: CounterfactualDeclaredStepV1,
-        roots: &PlanRootsV1,
+        roots: &PlanRootsV1<'_>,
     ) -> Result<ProvisionalDriverStepV1, CounterfactualAdmissionErrorV1> {
         let previous = self.previous_step(&step.owner)?;
         let authorities = step.output_authorities;
@@ -1777,7 +1726,7 @@ impl<S: FactualPrefixReadPortV1> StepTickV1<'_, S> {
         &self,
         declared: DeclaredOutputV1,
         authority: OutputAuthorityV1,
-        roots: &PlanRootsV1,
+        roots: &PlanRootsV1<'_>,
     ) -> Result<ProvisionalOutputV1, CounterfactualAdmissionErrorV1> {
         Ok(ProvisionalOutputV1 {
             direct_inputs: self.resolve_all(&declared.direct_inputs, roots)?,
@@ -1806,7 +1755,7 @@ impl<S: FactualPrefixReadPortV1> StepTickV1<'_, S> {
     fn resolve_all(
         &self,
         inputs: &[DirectInputRefV1],
-        roots: &PlanRootsV1,
+        roots: &PlanRootsV1<'_>,
     ) -> Result<Vec<ProvisionalInputV1>, CounterfactualAdmissionErrorV1> {
         inputs
             .iter()
@@ -1844,7 +1793,7 @@ impl<S: FactualPrefixReadPortV1> StepTickV1<'_, S> {
     fn digest(
         &self,
         digest: Hash,
-        roots: &PlanRootsV1,
+        roots: &PlanRootsV1<'_>,
     ) -> Result<ProvisionalInputV1, CounterfactualAdmissionErrorV1> {
         let known = roots.input(digest).or_else(|| {
             let carried = self.carry.digest(digest);
@@ -1874,7 +1823,7 @@ impl<S: FactualPrefixReadPortV1> StepTickV1<'_, S> {
     fn refuse_gaps(
         &self,
         record: &TickDependencyRecordV1,
-        roots: &PlanRootsV1,
+        roots: &PlanRootsV1<'_>,
     ) -> Result<(), CounterfactualAdmissionErrorV1> {
         let rejecting = matches!(self.plan.unknown_edge_policy, UnknownEdgePolicyV1::Reject);
         let gap = rejecting.then(|| input_free_step(record)).flatten();
@@ -1978,19 +1927,22 @@ fn ensure_authorities(
 fn ensure_declared_caps(
     steps: &[CounterfactualDeclaredStepV1],
 ) -> Result<(), CounterfactualAdmissionErrorV1> {
-    let too_many = steps.iter().any(|step| {
-        let output = &step.output;
-        output.step_inputs.len() > MAX_STEP_INPUTS_PER_DRIVER_V1
-            || output
-                .outputs
-                .iter()
-                .any(|declared| declared.direct_inputs.len() > MAX_OUTPUT_DIRECT_INPUTS_V1)
-    });
-    if too_many {
-        Err(rejected(CounterfactualDependencyErrorV1::FieldOutOfBounds))
-    } else {
+    if steps.iter().all(within_declared_caps) {
         Ok(())
+    } else {
+        Err(rejected(CounterfactualDependencyErrorV1::FieldOutOfBounds))
     }
+}
+
+/// Whether `step` declares no more inputs than its step node and output
+/// nodes may hold.
+fn within_declared_caps(step: &CounterfactualDeclaredStepV1) -> bool {
+    let output = &step.output;
+    let direct = output
+        .outputs
+        .iter()
+        .all(|declared| declared.direct_inputs.len() <= MAX_OUTPUT_DIRECT_INPUTS_V1);
+    output.step_inputs.len() <= MAX_STEP_INPUTS_PER_DRIVER_V1 && direct
 }
 
 /// Validate one declaration as the provisional record of `tick` whose nodes
@@ -2074,6 +2026,15 @@ fn is_reserved_draft(draft: &EventDraft) -> bool {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::cell::Cell;
+
+    use pos_core::factual_dependency::BoundFactualNodeV1;
+    use pos_core::{
+        CanonicalBytes, CoreError, EntityId, FactualFoldCursorV1, FactualFoldWindowV1,
+        FactualHeadV1, Kind, RecordedSetCountsV1, MAX_RECORDED_DEPENDENCY_NODES_V1,
+        MAX_TICK_DEPENDENCY_NODES_V1,
+    };
+
     use super::*;
 
     const PLAN: Hash = Hash::from_bytes([7; 32]);
@@ -2148,7 +2109,7 @@ mod tests {
         ]
     }
 
-    fn keys(roots: &[PlanRootV1]) -> Vec<(u64, u32, u32)> {
+    fn keys(roots: &[&PlanRootV1]) -> Vec<(u64, u32, u32)> {
         roots
             .iter()
             .map(|root| {
@@ -2158,28 +2119,41 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn two_interventions_of_one_tick_ride_with_distinct_ordinals() -> TestResult {
-        let roots = PlanRootsV1::at(&interventions(), 11, 9)?;
-        assert_eq!(keys(&roots.riding), vec![(11, 0, 0), (11, 0, 1)]);
-        assert!(roots.earlier.is_empty());
-        assert_ne!(roots.riding[0].digest, roots.riding[1].digest);
-        Ok(())
+    fn carry() -> ProvisionalCarryV1 {
+        ProvisionalCarryV1::new(&interventions())
     }
 
     #[test]
-    fn roots_after_the_staged_tick_are_left_out_and_earlier_roots_are_priors() -> TestResult {
-        let roots = PlanRootsV1::at(&interventions(), 13, 11)?;
+    fn two_interventions_of_one_tick_ride_with_distinct_ordinals() {
+        let carry = carry();
+        let roots = PlanRootsV1::at(carry.roots(), 11, 9);
+        assert_eq!(keys(&roots.riding), vec![(11, 0, 0), (11, 0, 1)]);
+        assert!(roots.earlier.is_empty());
+        assert_ne!(roots.riding[0].digest, roots.riding[1].digest);
+    }
+
+    #[test]
+    fn roots_after_the_staged_tick_are_left_out_and_earlier_roots_are_priors() {
+        let carry = carry();
+        let roots = PlanRootsV1::at(carry.roots(), 13, 11);
         assert_eq!(keys(&roots.riding), vec![(13, 0, 0)]);
         assert_eq!(keys(&roots.earlier), vec![(11, 0, 0), (11, 0, 1)]);
-        let none = PlanRootsV1::at(&interventions(), 10, 9)?;
+        let none = PlanRootsV1::at(carry.roots(), 10, 9);
         assert!(none.riding.is_empty() && none.earlier.is_empty());
-        Ok(())
+    }
+
+    #[test]
+    fn an_intervention_that_is_not_valid_has_no_root() {
+        let mut invalid = intervention(12, 0, 4);
+        invalid.target_schema_id = 0;
+        let carry = ProvisionalCarryV1::new(&[intervention(11, 0, 1), invalid]);
+        assert_eq!(carry.roots().len(), 1);
     }
 
     #[test]
     fn a_declared_digest_names_a_riding_or_an_earlier_root() -> TestResult {
-        let roots = PlanRootsV1::at(&interventions(), 13, 11)?;
+        let carry = carry();
+        let roots = PlanRootsV1::at(carry.roots(), 13, 11);
         let riding = roots.riding[0].digest;
         let earlier = roots.earlier[1].digest;
         assert!(matches!(
@@ -2196,8 +2170,9 @@ mod tests {
     }
 
     #[test]
-    fn every_riding_root_must_be_consumed() -> TestResult {
-        let roots = PlanRootsV1::at(&interventions(), 11, 9)?;
+    fn every_riding_root_must_be_consumed() {
+        let carry = carry();
+        let roots = PlanRootsV1::at(carry.roots(), 11, 9);
         let first = roots.riding[0].digest;
         let second = roots.riding[1].digest;
         let cases = [
@@ -2210,8 +2185,211 @@ mod tests {
             let consumed: BTreeSet<Hash> = consumed.into_iter().collect();
             assert_eq!(roots.leaves_unconsumed(&consumed), unconsumed);
         }
-        let none = PlanRootsV1::at(&interventions(), 12, 11)?;
+        let none = PlanRootsV1::at(carry.roots(), 12, 11);
         assert!(!none.leaves_unconsumed(&BTreeSet::new()));
+    }
+
+    /// A prefix store that finds nothing and counts the reads it answers.
+    #[derive(Default)]
+    struct Counting {
+        reads: Cell<usize>,
+    }
+
+    impl Counting {
+        fn answered<T>(&self, value: T) -> T {
+            self.reads.set(self.reads.get() + 1);
+            value
+        }
+
+        fn unused<T>() -> Result<T, CoreError> {
+            Err(CoreError::Storage("unused read".to_owned()))
+        }
+    }
+
+    impl FactualPrefixReadPortV1 for Counting {
+        fn last_committed_factual_tick(&self, _: TimelineId) -> Result<FactualHeadV1, CoreError> {
+            Self::unused()
+        }
+
+        fn cut_tick_at(&self, _: TimelineId, _: Seq) -> Result<FactualCutV1, CoreError> {
+            Self::unused()
+        }
+
+        fn nodes_for_committed_events(
+            &self,
+            _: TimelineId,
+            seqs: &[Seq],
+        ) -> Result<Vec<Option<DependencyNodeRecordV1>>, CoreError> {
+            Ok(self.answered(vec![None; seqs.len()]))
+        }
+
+        fn nodes_by_digest(
+            &self,
+            _: TimelineId,
+            digests: &[Hash],
+        ) -> Result<Vec<Option<BoundFactualNodeV1>>, CoreError> {
+            Ok(self.answered(vec![None; digests.len()]))
+        }
+
+        fn last_step_node(
+            &self,
+            _: TimelineId,
+            _: &FactualOwnerIdV1,
+        ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
+            Ok(self.answered(None))
+        }
+
+        fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
+            Self::unused()
+        }
+
+        fn fold_cursor(&self, _: TimelineId) -> Result<Option<FactualFoldCursorV1>, CoreError> {
+            Self::unused()
+        }
+
+        fn fold_window(
+            &self,
+            _: TimelineId,
+            _: Seq,
+            _: Seq,
+        ) -> Result<FactualFoldWindowV1, CoreError> {
+            Self::unused()
+        }
+    }
+
+    fn plan() -> CounterfactualPlanV1 {
+        CounterfactualPlanV1 {
+            plan_id: [1; 16],
+            room_id: String::new(),
+            room_digest: [0; 32],
+            parent_timeline_id: [0; 16],
+            parent_cut_seq: 50,
+            parent_cut_tick: 10,
+            parent_cut_digest: [0; 32],
+            first_tick: 11,
+            horizon_tick: 20,
+            interventions: vec![intervention(11, 0, 1)],
+            exogenous_descriptors: Vec::new(),
+            fixed_policy_descriptors: Vec::new(),
+            classification_bundle_digest: [0; 32],
+            unknown_edge_policy: UnknownEdgePolicyV1::Reject,
+            execution_profile: PlanExecutionProfileRefV1 {
+                profile_id: String::new(),
+                semantic_version: String::new(),
+                profile_digest: [0; 32],
+            },
+            trust_policy: PlanTrustPolicyRefV1 {
+                policy_id: String::new(),
+                epoch: 1,
+                snapshot_digest: [0; 32],
+            },
+            plugin_composition_digest: [0; 32],
+            scheduler_digest: [0; 32],
+            numeric_profile_digest: [0; 32],
+            budget_digest: [0; 32],
+            failure_policy_digest: [0; 32],
+            replay_claim: ReplayClaimV1::Exact,
+            previous_plan_digest: None,
+            plan_digest: [7; 32],
+        }
+    }
+
+    /// A step at position one that reads `input` as a step input.
+    fn step_reading(input: Hash) -> CounterfactualDeclaredStepV1 {
+        let draft = EventDraft::new(
+            EntityId::from_ulid(Ulid::from(9_u128)),
+            Kind::new("tick.event"),
+            CanonicalBytes::from_vec(vec![1]),
+        );
+        CounterfactualDeclaredStepV1 {
+            owner: FactualOwnerIdV1::new("a".to_owned()),
+            scheduler_position: 1,
+            policy_identity: Hash::from_bytes([3; 32]),
+            output: StepOutput {
+                step_inputs: vec![DirectInputRefV1::NodeDigest { digest: input }],
+                outputs: vec![DeclaredOutputV1 {
+                    draft,
+                    direct_inputs: Vec::new(),
+                }],
+            },
+            output_authorities: vec![OutputAuthorityV1::Authoritative],
+        }
+    }
+
+    /// A carry of the plan's one Intervention whose set holds `extra` nodes
+    /// more than leave room for one worst-case Tick.
+    fn carry_with_nodes(extra: usize) -> ProvisionalCarryV1 {
+        let counts = RecordedSetCountsV1 {
+            nodes: MAX_RECORDED_DEPENDENCY_NODES_V1 - MAX_TICK_DEPENDENCY_NODES_V1 + extra,
+            edges: 0,
+            inputs: 0,
+        };
+        ProvisionalCarryV1::with_counts(&[intervention(11, 0, 1)], counts)
+    }
+
+    /// Stage `step` at Tick 11 over `carry` and `store`.
+    fn staged(
+        carry: &ProvisionalCarryV1,
+        store: &Counting,
+        step: CounterfactualDeclaredStepV1,
+    ) -> Result<TickDependencyRecordV1, CounterfactualAdmissionErrorV1> {
+        let plan = plan();
+        StepTickV1 {
+            store,
+            plan: &plan,
+            fork: TimelineId::from_ulid(Ulid::from(1_u128)),
+            tick: 11,
+            after_tick: 10,
+            carry,
+        }
+        .record(vec![step])
+    }
+
+    const EXHAUSTED: CounterfactualAdmissionErrorV1 =
+        CounterfactualAdmissionErrorV1::DriverDeclarationRejected(
+            FactualDependencyErrorV1::SetExhausted,
+        );
+
+    #[test]
+    fn a_full_generation_set_refuses_the_step_before_any_store_call() {
+        let carry = carry_with_nodes(1);
+        let store = Counting::default();
+        let root = carry.roots()[0].digest;
+        let result = staged(&carry, &store, step_reading(root));
+        assert_eq!(result.err(), Some(EXHAUSTED));
+        assert_eq!(store.reads.get(), 0);
+    }
+
+    #[test]
+    fn the_set_preflight_precedes_resolution() {
+        let carry = carry_with_nodes(1);
+        let store = Counting::default();
+        let result = staged(&carry, &store, step_reading(Hash::from_bytes([0xee; 32])));
+        assert_eq!(result.err(), Some(EXHAUSTED));
+        assert_eq!(store.reads.get(), 0);
+    }
+
+    #[test]
+    fn a_set_with_room_for_one_more_tick_resolves_the_step() {
+        let carry = carry_with_nodes(0);
+        let store = Counting::default();
+        let unresolved = staged(&carry, &store, step_reading(Hash::from_bytes([0xee; 32])));
+        assert_eq!(unresolved.err(), Some(UNRESOLVED_INPUT));
+        assert_eq!(
+            store.reads.get(),
+            2,
+            "the owner's step node, then the digest"
+        );
+    }
+
+    #[test]
+    fn a_set_with_room_for_one_more_tick_records_the_step() -> TestResult {
+        let carry = carry_with_nodes(0);
+        let store = Counting::default();
+        let root = carry.roots()[0].digest;
+        let record = staged(&carry, &store, step_reading(root))?;
+        assert_eq!(record.nodes().len(), 3);
+        assert_eq!(store.reads.get(), 1);
         Ok(())
     }
 }

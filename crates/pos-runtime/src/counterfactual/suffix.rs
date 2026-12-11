@@ -81,11 +81,13 @@
 //! without a `CFR1`. On a classified Fork, a resolver failure or a provenance
 //! rejection by the store commits nothing of the Tick and is
 //! [`CounterfactualSuffixErrorV1::ClassifiedProvenance`], without a `CFR1`;
-//! calling again with a fresh session and resolver resumes the suffix. Those
-//! three errors may follow Ticks this call already committed, which stay
-//! committed and are recovered by the next call; every other
-//! [`CounterfactualSuffixErrorV1`] is detected before any Tick is staged and
-//! commits nothing.
+//! calling again with a fresh session and resolver resumes the suffix. A failed
+//! read of the Fork's stored rows while a later Tick is staged is
+//! [`CounterfactualSuffixErrorV1::Store`], not a failure of that Tick's
+//! declaration. Those four errors may follow Ticks this call already
+//! committed, which stay committed and are recovered by the next call; every
+//! other [`CounterfactualSuffixErrorV1`] is detected before any Tick is
+//! staged and commits nothing.
 //!
 //! # Generation fencing and checkpoint records
 //!
@@ -169,7 +171,12 @@
 //!   chain links it, so that link binds the first Tick's content and the
 //!   receipt's first-Tick head. The final chained state, which becomes
 //!   the `CFR1` suffix digest, is the verified one, and recovery resumes from
-//!   the last checkpoint.
+//!   the last checkpoint. After the walk, recovery rebuilds the carry of the
+//!   generation's recorded Driver nodes from the generation's stored
+//!   dependency rows, paged through [`CounterfactualDependencyReadPortV1`],
+//!   with each Tick's first `Seq` taken from the walk; a failed read is
+//!   [`CounterfactualSuffixErrorV1::Store`], and an output node of a Tick the
+//!   walk did not see is `CorruptState`.
 //! - **`CFR1` content.** The first Tick is the receipt's first recomputation
 //!   Tick; the suffix digest is the final chained state digest; the
 //!   dependency root is the committed `RCF1` frontier digest, which binds the
@@ -354,9 +361,10 @@ impl CounterfactualSuffixFailureV1 {
 /// Closed safe errors of one suffix recomputation call.
 ///
 /// Every error except [`Self::TickOutcomeUnknown`],
-/// [`Self::CommittedHeadMismatch`], and [`Self::ClassifiedProvenance`] is
-/// detected before any Tick is staged and commits nothing; those three may
-/// follow Ticks the call already committed.
+/// [`Self::CommittedHeadMismatch`], [`Self::ClassifiedProvenance`] and a
+/// [`Self::Store`] fault of a later Tick's staging reads is detected before
+/// any Tick is staged and commits nothing; those may follow Ticks the call
+/// already committed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum CounterfactualSuffixErrorV1 {
     /// The CFP1 plan is invalid.
@@ -391,7 +399,8 @@ pub enum CounterfactualSuffixErrorV1 {
     /// committed would stay committed and the next call would recover them.
     #[error("counterfactual suffix artifact could not be encoded")]
     ArtifactEncoding,
-    /// The counterfactual store rejected or failed a read.
+    /// The counterfactual store rejected or failed a read, including a read of
+    /// the Fork's stored rows while the carry is rebuilt or a Tick is staged.
     #[error("counterfactual store operation failed")]
     Store(#[source] CounterfactualStoreErrorV1),
     /// A Tick append's outcome is unknown and the persisted basis no longer
@@ -554,10 +563,12 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
     /// # Errors
     /// Returns the first closed safe error. Every error except
     /// [`CounterfactualSuffixErrorV1::TickOutcomeUnknown`],
-    /// [`CounterfactualSuffixErrorV1::CommittedHeadMismatch`], and
-    /// [`CounterfactualSuffixErrorV1::ClassifiedProvenance`] is detected
-    /// before any Tick is staged and commits nothing; after those three, call
-    /// again to recover what committed. On a classified Fork, a `resolver`
+    /// [`CounterfactualSuffixErrorV1::CommittedHeadMismatch`],
+    /// [`CounterfactualSuffixErrorV1::ClassifiedProvenance`], and a
+    /// [`CounterfactualSuffixErrorV1::Store`] fault while a later Tick is
+    /// staged, is detected before any Tick is staged and commits nothing;
+    /// after those four, call again to recover what committed. On a
+    /// classified Fork, a `resolver`
     /// failure or a provenance rejection by the store is
     /// [`CounterfactualSuffixErrorV1::ClassifiedProvenance`]; a Generic Fork
     /// never calls `resolver`. A mid-Tick cut or a `parent_cut_tick`
@@ -751,9 +762,13 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
         if progress.head != head {
             return Err(CounterfactualSuffixErrorV1::RecoveryMismatch);
         }
-        progress.carry =
-            ProvisionalCarryV1::rebuild(&self.store, context.receipt.generation(), &starts)
-                .map_err(CounterfactualSuffixErrorV1::Store)?;
+        progress.carry = ProvisionalCarryV1::rebuild(
+            &self.store,
+            context.receipt.generation(),
+            &starts,
+            &context.plan.interventions,
+        )
+        .map_err(CounterfactualSuffixErrorV1::Store)?;
         Ok(progress)
     }
 
@@ -840,7 +855,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
         );
         let (batch, record) = match staged {
             Ok(staged) => staged,
-            Err(error) => return Ok(Some(staging_failure(error))),
+            Err(error) => return staging_failure(error),
         };
         let drafts = batch.drafts();
         let bodies: Vec<EventDraft> = drafts.iter().map(content_draft).collect();
@@ -964,14 +979,25 @@ const fn parent_cut_error(error: &CounterfactualAdmissionErrorV1) -> Counterfact
     }
 }
 
-/// Map a staging error of the shared stager seam to its Tick failure.
+/// Map a staging error of the shared stager seam to its Tick step.
 ///
-/// The seam returns only `PluginFailure`, `StagedTickRejected`,
+/// A failed read of the Fork's stored rows is an operational error, as it is
+/// when the carry is rebuilt, not a failure of the Tick's declaration. The
+/// seam otherwise returns only `PluginFailure`, `StagedTickRejected`,
 /// `ReservedEventType`, `DependencyDeclarationRejected`,
 /// `DriverDeclarationRejected`, `FrontierBindingMismatch`, and
-/// `DependencyGraphIncomplete`;
-/// [`declaration_failure`] tells the last three from `PluginFailure`.
-fn staging_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualSuffixFailureV1 {
+/// `DependencyGraphIncomplete`.
+fn staging_failure(error: CounterfactualAdmissionErrorV1) -> TickStepV1 {
+    match error {
+        CounterfactualAdmissionErrorV1::Store(store) => {
+            Err(CounterfactualSuffixErrorV1::Store(store))
+        }
+        other => Ok(Some(tick_failure(other))),
+    }
+}
+
+/// Map a staging error that is not a store fault to its Tick failure.
+fn tick_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualSuffixFailureV1 {
     match error {
         CounterfactualAdmissionErrorV1::StagedTickRejected(rejection) => {
             CounterfactualSuffixFailureV1::StagedTickRejected(rejection)
@@ -983,8 +1009,7 @@ fn staging_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualSuffi
     }
 }
 
-/// Map a rejected declaration to its Tick failure, and any other staging
-/// error (the stager's own `PluginFailure`) to `PluginFailure`.
+/// Map a rejected declaration to its Tick failure.
 fn declaration_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualSuffixFailureV1 {
     match error {
         CounterfactualAdmissionErrorV1::DependencyDeclarationRejected(rejection) => {
@@ -993,6 +1018,14 @@ fn declaration_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualS
         CounterfactualAdmissionErrorV1::DriverDeclarationRejected(rejection) => {
             CounterfactualSuffixFailureV1::DriverDeclarationRejected(rejection)
         }
+        other => graph_failure(other),
+    }
+}
+
+/// Map a refused graph to its Tick failure, and any other staging error (the
+/// stager's own `PluginFailure`) to `PluginFailure`.
+fn graph_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualSuffixFailureV1 {
+    match error {
         CounterfactualAdmissionErrorV1::DependencyGraphIncomplete(coordinate) => {
             CounterfactualSuffixFailureV1::DependencyGraphIncomplete(coordinate)
         }
