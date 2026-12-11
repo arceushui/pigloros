@@ -780,9 +780,9 @@ impl Share {
 }
 
 /// One scope row's identity: its five fields.
-type RowKey = ([u8; 32], [u8; 16], [u8; 32], [u8; 32], u64);
+pub(super) type RowKey = ([u8; 32], [u8; 16], [u8; 32], [u8; 32], u64);
 
-const fn row_key(row: &CommunityScopeMemberV1) -> RowKey {
+pub(super) const fn row_key(row: &CommunityScopeMemberV1) -> RowKey {
     (
         *row.scope_reference.as_bytes(),
         row.source_timeline.inner().to_bytes(),
@@ -833,7 +833,7 @@ fn scope_bounds<P: CommunityPassReadPortV1>(
 }
 
 /// The `ScopeSet` digest of the pass scope rows.
-fn pass_scope_digest(pass: &BTreeSet<RowKey>) -> Result<Hash, Error> {
+pub(super) fn pass_scope_digest(pass: &BTreeSet<RowKey>) -> Result<Hash, Error> {
     let members: Vec<CommunityScopeMemberV1> = pass
         .iter()
         .map(|row| CommunityScopeMemberV1 {
@@ -884,7 +884,7 @@ fn member_scope<P: CommunityPassReadPortV1>(
 
 /// A ref's scope rows (R11.4(3)): modes 3 and 4 have none; the others are
 /// read from the domain.
-fn input_rows<P: CommunityPassReadPortV1>(
+pub(super) fn input_rows<P: CommunityPassReadPortV1>(
     port: &P,
     timeline: TimelineId,
     input: CommunityTypedInputRefV1<'_>,

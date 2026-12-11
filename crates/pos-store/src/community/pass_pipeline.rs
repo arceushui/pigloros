@@ -395,10 +395,15 @@ const fn work_failure(
     }
 }
 
+pub(in crate::community) mod assemble;
 mod finish;
 #[cfg(any(test, feature = "test-support"))]
 mod fixture;
 mod run;
+pub use assemble::{
+    CommunityAssembledPassV1, CommunityPassMemberSuppliedV1, CommunityPassMintedSuppliedV1,
+    CommunityPassObservationSuppliedV1, CommunityPassSuppliedV1,
+};
 pub use finish::{CommunityPassFinishPlaintextsV1, CommunityPassFinishV1};
 #[cfg(any(test, feature = "test-support"))]
 pub use fixture::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
