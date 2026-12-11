@@ -26,12 +26,11 @@ impl PluginRegistry {
     /// `observed_through` and return each Driver's declared step.
     ///
     /// The Driver at position `i` (0-based among the stepped Drivers) holds
-    /// scheduler position `i + 1`. Each step
-    /// carries the Driver's owner ID, its replay identity, its own output, and
-    /// the replay obligation its output policy declares for every output.
-    /// `committed_events` is the host-filtered Event prefix of the Fork
-    /// through `observed_through`. The staged Driver state is aborted before
-    /// the call returns.
+    /// scheduler position `i + 1`. Each step carries the Driver's owner ID, its
+    /// replay identity, its own output, and the replay obligation its output
+    /// policy declares for every output. `committed_events` is the
+    /// host-filtered Event prefix of the Fork through `observed_through`. The
+    /// staged Driver state is aborted before the call returns.
     ///
     /// # Errors
     /// Returns the fence, profile, Driver or draft validation error of the
