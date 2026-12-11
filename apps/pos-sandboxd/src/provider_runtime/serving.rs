@@ -527,7 +527,7 @@ impl<'a> Responder<'a> {
         let deadline = exchange_deadline(accepted);
         let outcome = self
             .revocation
-            .respond(&mut Deadlined::answering(stream, deadline), deadline);
+            .respond(&mut Deadlined::until(stream, deadline), deadline);
         #[cfg(feature = "test-support")]
         crate::report(&format!(
             "control-exchange timing: {outcome:?} since accept {:?}",
@@ -1119,72 +1119,40 @@ fn record_operation(bytes: &[u8]) -> Option<u8> {
         })
 }
 
-/// A stream whose every read ends at `until`, and whose every write ends there too unless
-/// it is an answer, which gets its own window from its first write.
+/// A stream whose every read and write ends at `until`.
 pub(super) struct Deadlined<'a> {
     stream: &'a UnixStream,
     until: Instant,
-    answer: Option<Answer>,
-}
-
-/// The window an answer is written in, once the first byte of it is written.
-struct Answer {
-    window: Duration,
-    ends: Option<Instant>,
 }
 
 impl<'a> Deadlined<'a> {
     /// `stream`, ending at `until`.
     pub(super) const fn until(stream: &'a UnixStream, until: Instant) -> Self {
-        Self {
-            stream,
-            until,
-            answer: None,
-        }
-    }
-
-    /// `stream`, whose reads end at `until` and whose answer is written within
-    /// [`RESPONSE_DEADLINE`] of its first write, so that an exchange that used up its
-    /// deadline on its fence still delivers what the fence made unrepeatable.
-    pub(super) const fn answering(stream: &'a UnixStream, until: Instant) -> Self {
-        Self {
-            stream,
-            until,
-            answer: Some(Answer {
-                window: RESPONSE_DEADLINE,
-                ends: None,
-            }),
-        }
+        Self { stream, until }
     }
 
     /// `stream`, ending `duration` from now. A duration too long for the
     /// clock ends at once.
     fn new(stream: &'a UnixStream, duration: Duration) -> Self {
         let now = Instant::now();
-        Self::until(stream, now.checked_add(duration).unwrap_or(now))
+        Self {
+            stream,
+            until: now.checked_add(duration).unwrap_or(now),
+        }
     }
 
-    fn write_until(&mut self) -> Instant {
-        self.answer.as_mut().map_or(self.until, |answer| {
-            *answer.ends.get_or_insert_with(|| {
-                let now = Instant::now();
-                now.checked_add(answer.window).unwrap_or(now)
-            })
-        })
+    fn remaining(&self) -> io::Result<Duration> {
+        self.until
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
     }
-}
-
-fn remaining(until: Instant) -> io::Result<Duration> {
-    until
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
 }
 
 impl Read for Deadlined<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        remaining(self.until)
-            .and_then(|left| self.stream.set_read_timeout(Some(left)))
+        self.remaining()
+            .and_then(|remaining| self.stream.set_read_timeout(Some(remaining)))
             .and_then(|()| {
                 let mut stream = self.stream;
                 stream.read(buffer)
@@ -1194,8 +1162,8 @@ impl Read for Deadlined<'_> {
 
 impl Write for Deadlined<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        remaining(self.write_until())
-            .and_then(|left| self.stream.set_write_timeout(Some(left)))
+        self.remaining()
+            .and_then(|remaining| self.stream.set_write_timeout(Some(remaining)))
             .and_then(|()| {
                 let mut stream = self.stream;
                 stream.write(bytes)
