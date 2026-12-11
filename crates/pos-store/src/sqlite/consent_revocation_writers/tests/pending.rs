@@ -1,25 +1,12 @@
-use super::{bump_lease, no_sleep, Failure, Refusal, TestResult, World, LEASED};
-use crate::sqlite::consent_revocation_coordinator::PendingConsentRevocationV1 as Pending;
-
-fn restamped_row(world: &World) -> Result<Option<Pending>, Refusal> {
-    world
-        .store
-        .restamp_pending_consent_revocation_row(world.g2, &mut no_sleep)
-}
+use super::super::RestampedPendingV1 as Pending;
+use super::{bump_lease, restamped_row, Failure, TestResult, World, LEASED};
 
 fn pending_world() -> Result<(World, Pending), Failure> {
     let mut world = World::new()?;
     let grant_seq = world.grant()?;
     let request = world.request(grant_seq);
     let (operation_id, requested_fence) = world.intent(&request)?;
-    Ok((
-        world,
-        Pending {
-            operation_id,
-            request,
-            requested_fence,
-        },
-    ))
+    Ok((world, (operation_id, request, requested_fence)))
 }
 
 #[test]
