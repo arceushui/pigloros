@@ -37,7 +37,7 @@ type Schema = pos_core::community_lifecycle::CommunityMetadataSchemaV1;
 /// What the borrowed supplied members point into.
 struct Parts<'a> {
     bindings: Vec<CommunityMemberBindingV1<'a>>,
-    closures: Vec<CommunitySourceClosureV1<'static>>,
+    closures: Vec<CommunitySourceClosureV1<'a>>,
     outputs: Vec<CommunityPassWorkerOutputV1>,
     heights: Vec<[u64; 1]>,
     outcome_horizon: u64,
@@ -118,20 +118,18 @@ const NEW_KEYS: u64 = 3;
 const INPUT_HEIGHTS: [u64; 2] = [5, 7];
 
 /// The closure of each member, over the one step input its Reserve bound.
-fn closures_of(
+fn closures_of<'r>(
     generation: [u8; 16],
-    refs: &[CommunityTypedInputRefV1<'static>],
-) -> Fallible<Vec<CommunitySourceClosureV1<'static>>> {
+    refs: &'r [CommunityTypedInputRefV1<'static>],
+) -> Fallible<Vec<CommunitySourceClosureV1<'r>>> {
     (0_u8..2)
         .zip(refs)
         .map(|(at, input)| {
-            let inputs: &'static [CommunityTypedInputRefV1<'static>] =
-                Box::leak(Box::new([*input]));
             Ok(CommunitySourceClosureV1::new(
                 CommunitySourceClosureInputV1 {
                     timeline: target(),
                     generation,
-                    inputs: CommunityTypedInputRefsV1::from_references(inputs),
+                    inputs: CommunityTypedInputRefsV1::from_references(std::slice::from_ref(input)),
                     source_scope_union_digest: hash(0x36 + at),
                 },
             )?)
@@ -287,7 +285,7 @@ fn registered_refs(case: &mut Case<'_>) -> Fallible<Vec<CommunityTypedInputRefV1
 
 fn scene_over(
     refs: &[CommunityTypedInputRefV1<'static>],
-    closures: &[CommunitySourceClosureV1<'static>],
+    closures: &[CommunitySourceClosureV1<'_>],
 ) -> Scene {
     Scene {
         refs: vec![refs[0]],
@@ -307,24 +305,11 @@ fn run_scene(case: &mut Case<'_>, scene: &Scene) -> TestResult {
     Ok(())
 }
 
-/// The generation, the member closures and the scene of the Reserved pass.
-fn reserved_scene(
-    case: &mut Case<'_>,
-) -> Fallible<([u8; 16], Vec<CommunitySourceClosureV1<'static>>, Scene)> {
-    case.install(HORIZON, HORIZON);
-    let generation = case.domain.world.domain.pass_read(target())?.generation;
-    let refs = registered_refs(case)?;
-    let closures = closures_of(generation, &refs)?;
-    let scene = scene_over(&refs, &closures);
-    run_scene(case, &scene)?;
-    Ok((generation, closures, scene))
-}
-
 fn parts_of<'a>(
     domain: &MemoryCommunityDomainV1,
     roster: &'a Roster,
     (bytes, digests): (&'a [Zeroizing<Vec<u8>>], &[Hash]),
-    closures: Vec<CommunitySourceClosureV1<'static>>,
+    closures: Vec<CommunitySourceClosureV1<'a>>,
 ) -> Fallible<Parts<'a>> {
     Ok(Parts {
         bindings: bindings_of(bytes, &roster.implementation, digests)?,
@@ -343,7 +328,21 @@ fn reserved(
     case: &mut Case<'_>,
     check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
 ) -> TestResult {
-    let (generation, closures, scene) = reserved_scene(case)?;
+    case.install(HORIZON, HORIZON);
+    let generation = case.domain.world.domain.pass_read(target())?.generation;
+    let refs = registered_refs(case)?;
+    let closures = closures_of(generation, &refs)?;
+    let scene = scene_over(&refs, &closures);
+    run_scene(case, &scene)?;
+    finished(roster, case, (generation, closures, scene), check)
+}
+
+fn finished<'a>(
+    roster: &'a Roster,
+    case: &mut Case<'_>,
+    (generation, closures, scene): ([u8; 16], Vec<CommunitySourceClosureV1<'a>>, Scene),
+    check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
+) -> TestResult {
     let domain = &case.domain.world.domain;
     let digests = member_digests(domain)?;
     let bytes = binding_bytes(domain, generation)?;
