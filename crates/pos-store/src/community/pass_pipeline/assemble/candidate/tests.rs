@@ -1,13 +1,14 @@
 //! The Finish-side assembler over a real Reserved pass.
 
 use pos_core::community_lifecycle::{
-    CommunityAnnotationOmissionV1, CommunityAnnotationOmissionsV1, CommunityCarriedEventsV1,
-    CommunityContentReferenceV1, CommunityGraphCountsV1, CommunityGraphRootV1,
-    CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityMaterializationReferenceV1,
-    CommunityMemberBindingV1, CommunityMemberProgressV1, CommunityNativeNodeInputV1,
-    CommunityNativeNodeKindV1, CommunityNativeNodeV1, CommunityPassKeyV1,
-    CommunityPreparedInvocationV1, CommunityProgressReferenceV1, CommunitySourceClosureInputV1,
-    CommunitySourceClosureV1, CommunityTypedInputRefV1, CommunityTypedInputRefsV1, MeteringV1,
+    CommunityAnnotationCandidateV1, CommunityAnnotationOmissionV1, CommunityAnnotationOmissionsV1,
+    CommunityCarriedEventsV1, CommunityContentReferenceV1, CommunityGraphCountsV1,
+    CommunityGraphRootV1, CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error,
+    CommunityMaterializationReferenceV1, CommunityMemberBindingV1, CommunityMemberProgressV1,
+    CommunityNativeNodeInputV1, CommunityNativeNodeKindV1, CommunityNativeNodeV1,
+    CommunityPassKeyV1, CommunityPreparedInvocationV1, CommunityProgressReferenceV1,
+    CommunitySourceClosureInputV1, CommunitySourceClosureV1, CommunityTypedInputRefV1,
+    CommunityTypedInputRefsV1, MeteringV1,
 };
 use pos_core::{ErasureArtifactClassV1, Hash, ImplementationKeyV1, RecordedDependencyClassV1, Seq};
 use zeroize::Zeroizing;
@@ -36,6 +37,7 @@ struct Parts<'a> {
     bindings: Vec<CommunityMemberBindingV1<'a>>,
     closures: Vec<CommunitySourceClosureV1<'static>>,
     outputs: Vec<CommunityPassWorkerOutputV1>,
+    heights: Vec<[u64; 1]>,
     outcome_horizon: u64,
 }
 
@@ -94,15 +96,28 @@ fn revision_record<'f>(
         .ok_or("a revision record")?)
 }
 
-fn closures_of(generation: [u8; 16]) -> Fallible<Vec<CommunitySourceClosureV1<'static>>> {
-    let none: &'static [CommunityTypedInputRefV1<'static>] = &[];
+/// The input each closure names and the registration height the host
+/// supplies for it.
+/// The keys the host reports the pass adds.
+const NEW_KEYS: u64 = 3;
+
+const INPUT_HEIGHTS: [u64; 2] = [5, 7];
+
+fn closures_of(
+    generation: [u8; 16],
+    incarnation: [u8; 16],
+) -> Fallible<Vec<CommunitySourceClosureV1<'static>>> {
     (0_u8..2)
         .map(|at| {
+            let inputs: &'static [CommunityTypedInputRefV1<'static>] =
+                Box::leak(Box::new([CommunityTypedInputRefV1::Native(
+                    node_of(incarnation, 60 + u32::from(at))?.reference(),
+                )]));
             Ok(CommunitySourceClosureV1::new(
                 CommunitySourceClosureInputV1 {
                     timeline: target(),
                     generation,
-                    inputs: CommunityTypedInputRefsV1::from_references(none),
+                    inputs: CommunityTypedInputRefsV1::from_references(inputs),
                     source_scope_union_digest: hash(0x36 + at),
                 },
             )?)
@@ -110,13 +125,13 @@ fn closures_of(generation: [u8; 16]) -> Fallible<Vec<CommunitySourceClosureV1<'s
         .collect()
 }
 
-fn output() -> CommunityPassWorkerOutputV1 {
+fn output(at: u8) -> CommunityPassWorkerOutputV1 {
     CommunityPassWorkerOutputV1 {
         state_schema_digest: SCHEMA,
-        state: Zeroizing::new(vec![7; 8]),
-        validated_output_digest: hash(41),
+        state: Zeroizing::new(vec![7 + at; 8 + usize::from(at)]),
+        validated_output_digest: hash(41 + at),
         metering: MeteringV1 {
-            startup_fuel: 1,
+            startup_fuel: 1 + u64::from(at),
             call_fuel: 2,
             memory_bytes: 3,
             host_calls: 4,
@@ -178,7 +193,7 @@ impl<'a> Parts<'a> {
                 binding: &self.bindings[step.roster_index],
                 prepared: step.prepared,
                 closure: &self.closures[step.roster_index],
-                input_heights: &[],
+                input_heights: &self.heights[step.roster_index],
                 predecessor_revision_digest: hash([0x50, 0x51][step.roster_index]),
                 predecessor_revision_height: [1, 2][step.roster_index],
                 output: &self.outputs[step.roster_index],
@@ -219,7 +234,7 @@ fn supplied<'a>(
             simulation_time: REQUEST.simulation_time,
             event_logical_head: Seq::from_u64(1),
         },
-        new_keys: 0,
+        new_keys: NEW_KEYS,
         required_nodes: &[],
         event_draft_materialization: materialization(),
     }
@@ -243,7 +258,7 @@ fn reserved(
 ) -> TestResult {
     case.install(HORIZON, HORIZON);
     let generation = case.domain.world.domain.pass_read(target())?.generation;
-    let closures = closures_of(generation)?;
+    let closures = closures_of(generation, case.domain.world.domain.store_incarnation())?;
     let scene = Scene {
         roots: closures
             .iter()
@@ -260,7 +275,8 @@ fn reserved(
     let parts = Parts {
         bindings: bindings_of(&bytes, &roster.implementation, &digests)?,
         closures,
-        outputs: vec![output(), output()],
+        outputs: vec![output(0), output(1)],
+        heights: INPUT_HEIGHTS.iter().map(|height| [*height]).collect(),
         outcome_horizon: domain
             .pass_reservation(target(), OPERATION)
             .ok_or("a reservation")?
@@ -315,9 +331,22 @@ fn the_candidate_and_the_seal_input_are_derived_from_the_reserved_pass() -> Test
             input.candidate.graph_counts.registrations,
             finish.candidate().graph_counts().registrations
         );
-        assert_eq!(input.candidate.graph_counts.keys, prior.keys);
-        assert!(input.candidate.graph_counts.registrations > prior.registrations);
-        assert!(input.candidate.graph_counts.edges >= prior.edges);
+        let closure: Vec<&CommunityCandidateRecordV1> = finish
+            .candidate()
+            .records()
+            .filter(|record| record.in_graph())
+            .collect();
+        let counts = input.candidate.graph_counts;
+        assert_eq!(counts.keys, prior.keys + NEW_KEYS);
+        assert_eq!(
+            counts.registrations,
+            prior.registrations + closure.len() as u64 + 2 * members.len() as u64
+        );
+        let children: usize = closure.iter().map(|record| record.children().len()).sum();
+        assert_eq!(
+            counts.edges,
+            prior.edges + children as u64 + members.len() as u64
+        );
         Ok(())
     })
 }
@@ -546,12 +575,26 @@ fn the_candidate_builders_refusals_are_returned() -> TestResult {
     })
 }
 
+static ITEMS: [[CommunityAnnotationCandidateV1<'static>; 1]; 2] = [
+    [CommunityAnnotationCandidateV1 {
+        guest_index: 0,
+        claim_bytes: b"first",
+        inputs: &[],
+    }],
+    [CommunityAnnotationCandidateV1 {
+        guest_index: 3,
+        claim_bytes: b"second claim",
+        inputs: &[],
+    }],
+];
+
 #[test]
 fn members_in_due_order_are_ranked_by_binding_digest() -> TestResult {
     finishing(|case, parts, steps| {
         let mut members = parts.members(steps);
         for member in &mut members {
             member.omissions = omissions_at(member.roster_index);
+            member.annotations = &ITEMS[member.roster_index];
         }
         let domain = &case.domain.world.domain;
         let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
@@ -602,6 +645,26 @@ fn members_in_due_order_are_ranked_by_binding_digest() -> TestResult {
                 }
             ));
             assert!(input.invocations[rank].omissions == omissions_at(at));
+            let items = &input.invocations[rank].items;
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].guest_index, ITEMS[at][0].guest_index);
+            assert_eq!(items[0].claim_bytes, ITEMS[at][0].claim_bytes);
+            let step = input.invocations[rank].context.step;
+            let node = finish
+                .candidate()
+                .records()
+                .find(|record| {
+                    record.magic() == *b"CPN1" && record.logical_digest() == step.node_digest
+                })
+                .ok_or("a step node")?;
+            assert_eq!(node.height(), INPUT_HEIGHTS[at] + 1);
+            let named = node_of(domain.store_incarnation(), 60 + u32::try_from(at)?)?
+                .reference()
+                .node_digest;
+            assert!(node.children().contains(&CommunityRecordKeyV1 {
+                magic: *b"CPN1",
+                logical_digest: named,
+            }));
         }
         Ok(())
     })
@@ -665,6 +728,15 @@ fn a_retained_member_is_a_graph_root_and_passes_through_the_seal_input() -> Test
         let roots = finish.candidate().graph_roots();
         assert_eq!(roots.len(), 2);
         assert!(roots.contains(&node.reference()));
+        assert!(roots[0] < roots[1]);
+        let rows = progress_rows(&finish)?;
+        assert_eq!(rows.len(), 1);
+        let new_revision = match revision_record(&finish, rows[0].1)?.producer() {
+            CommunityRecordProducerV1::Node(revision) => revision,
+            CommunityRecordProducerV1::Request => return Err("a node producer".into()),
+        };
+        assert_eq!(rows[0].0, ranked[0]);
+        assert!(roots.contains(&new_revision));
         let input = finish.seal_input();
         assert_eq!(input.retained.len(), 1);
         assert_eq!(input.retained[0].member_binding_digest, kept);
@@ -721,6 +793,40 @@ fn a_due_member_that_is_not_in_the_selected_head_is_refused() -> TestResult {
             .reserved
             .members[0]
             .cmb1_digest = hash(0xcc);
+        assert_eq!(
+            domain
+                .assemble_finish(&supplied(parts, &members, &[]))
+                .err(),
+            Some(Error::InvalidBinding)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_step_for_no_due_member_is_refused() -> TestResult {
+    finishing(|case, parts, steps| {
+        let mut members = parts.members(steps);
+        let mut extra = members[0];
+        extra.roster_index = 7;
+        members.push(extra);
+        let domain = &case.domain.world.domain;
+        assert_eq!(
+            domain
+                .assemble_finish(&supplied(parts, &members, &[]))
+                .err(),
+            Some(Error::InvalidBinding)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_second_step_for_one_due_member_is_refused() -> TestResult {
+    finishing(|case, parts, steps| {
+        let mut members = parts.members(steps);
+        members.push(members[0]);
+        let domain = &case.domain.world.domain;
         assert_eq!(
             domain
                 .assemble_finish(&supplied(parts, &members, &[]))

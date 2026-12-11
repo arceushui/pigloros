@@ -40,7 +40,8 @@ use super::view::PassReadV1;
 /// One invoked member's host-supplied facts.
 #[derive(Clone, Copy)]
 pub struct CommunityFinishMemberSuppliedV1<'a> {
-    /// The member's rank in the roster's binding order.
+    /// The member's position in the roster the Reserve was planned over: the
+    /// `roster_index` of its due-member row, not its rank by binding digest.
     pub roster_index: usize,
     /// The member's binding.
     pub binding: &'a CommunityMemberBindingV1<'a>,
@@ -130,8 +131,10 @@ struct DueMemberV1<'r, 'a> {
     due: &'r CommunityPassMemberDigestsV1,
 }
 
-/// The due members in ascending rank, each with the step the host supplied
-/// for its roster index.
+/// The due members in ascending binding-digest rank, each with the step the
+/// host supplied for its due row's roster index. Exactly one step per due
+/// member is required: a step that names no due member or a second step for
+/// one is refused.
 fn chosen<'r, 'a>(
     read: &PassReadV1,
     reserved: &'r CommunityReservedPassV1,
@@ -154,6 +157,9 @@ fn chosen<'r, 'a>(
                 .ok_or(Error::InvalidBinding)
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    if members.len() != supplied.len() {
+        return Err(Error::InvalidBinding);
+    }
     members.sort_by_key(|member| member.rank);
     Ok(members)
 }
@@ -277,7 +283,8 @@ impl MemoryCommunityDomainV1 {
     ///
     /// # Errors
     /// `InvalidBinding` for a pass that is not Reserved, a due member the
-    /// host supplied no step for, a prepared invocation that is not the one
+    /// host supplied no step for, a step for no due member or a second step
+    /// for one, a prepared invocation that is not the one
     /// the Reserve bound and a retained member that is not in the selected
     /// head. `EvidenceUnavailable` for a Timeline whose selected state cannot
     /// be read. `StaleGeneration` and `StaleFrontier` for a selected state
