@@ -23,6 +23,19 @@ use crate::{
 /// The manifest's version.
 const VERSION: u64 = 1;
 
+/// The BLAKE3 domain of the PCF1 digest.
+const PCF1_DOMAIN: &[u8] = b"PiglorOS.PCF1.Manifest.v1\0";
+
+/// The PCF1 digest of the committed manifest text: `BLAKE3(domain || text)`.
+/// The conformance report names the suite by this digest.
+#[must_use]
+pub fn pcf1_digest_v1(manifest_text: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PCF1_DOMAIN);
+    hasher.update(manifest_text);
+    *hasher.finalize().as_bytes()
+}
+
 /// What the guest needs of a case besides its adapter. Every case is named,
 /// so a new case forces a decision here.
 const fn runner(case: ProviderConformanceCase) -> &'static str {
