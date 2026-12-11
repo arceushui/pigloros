@@ -155,7 +155,8 @@ DEVICE_POLLS=60
 STAGE_POLLS=1200
 EVIDENCE_LIMIT=65536
 # The most bytes of the case's runtime and attempt unit journal that execute-stderr keeps: the
-# newest lines, which show the path that failed.
+# first quarter, which shows how the exchange began, and the newest lines, which show the path
+# that failed.
 JOURNAL_LIMIT=16384
 # The room that execute-stderr keeps for the stager's status line.
 STATUS_LINE_LIMIT=32
@@ -570,6 +571,21 @@ record_leftovers() { # FILE DEVICES_BEFORE
   rm -- "${devices}" "${found}" "${walk}"
 }
 
+# Copy stdin, at most LIMIT bytes: all of it when it fits, else its first quarter and the newest
+# bytes after that. A repeated line cannot push out the start of the stream.
+first_and_newest() { # LIMIT
+  local file first=$(($1 / 4))
+  file="$(mktemp)"
+  cat >"${file}"
+  if [[ $(stat -c %s "${file}") -le $1 ]]; then
+    cat "${file}"
+  else
+    head -c "${first}" "${file}"
+    tail -c $(($1 - first)) "${file}"
+  fi
+  rm -- "${file}"
+}
+
 # Keep at most EVIDENCE_LIMIT bytes of FILE. The judge reads execute-report whole, so it must fit;
 # it only checks that execute-stderr is a plain file, and that one exceeds the limit by the
 # stager's status line, which is appended after the cut.
@@ -789,11 +805,11 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   journalctl --sync || true
   { journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
     --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
-    | tail -n 300 | tail -c "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
+    | first_and_newest "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
   # The newest stdout and stderr of the runtime and attempt units.
   { journalctl --boot --since="@${began}" --no-pager --output=cat _TRANSPORT=stdout \
     --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
-    | tail -n 2000 | tail -c "${EVIDENCE_LIMIT}" >"${dir}/runtime-output"
+    | first_and_newest "${EVIDENCE_LIMIT}" >"${dir}/runtime-output"
   printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
   rm -- "${fifo}"
   if [[ -n ${concurrent} ]]; then

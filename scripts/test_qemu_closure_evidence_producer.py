@@ -1039,11 +1039,13 @@ class ProducerShellTests(unittest.TestCase):
         self.assertTrue(stderr.startswith("x" * noise))
         self.assertFalse(stderr.startswith("x" * (noise + 1)))
         self.assertIn("line 3000 ", stderr)
+        self.assertIn("line 1 ", stderr)
         self.assertNotIn("line 2000 ", stderr)
         output = (case / "runtime-output").read_text()
         self.assertEqual(len(output), judge.MAX_EVIDENCE_BYTES)
         self.assertTrue(output.endswith(f"line 3000 {padding}\n"))
-        self.assertNotIn("line 1 ", output)
+        self.assertTrue(output.startswith("line 1 "))
+        self.assertNotIn("line 1500 ", output)
 
     def test_the_captured_journal_starts_at_the_case_and_asks_for_a_form_journalctl_accepts(self):
         out = self.base / "out"
