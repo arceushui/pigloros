@@ -1938,7 +1938,6 @@ async fn a_failed_cgroup_kill_while_reaping_a_local_watchdog_failure_preserves_t
         INVOCATION,
     ))
     .await?;
-    assert!(!run.cgroup_killed);
     let Err(failure) = run.execution else {
         return Err("an unreaped Local watchdog failure cannot capture terminal evidence".into());
     };

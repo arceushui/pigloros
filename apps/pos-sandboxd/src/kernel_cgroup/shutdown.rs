@@ -240,11 +240,13 @@ impl BoundAttemptCgroup {
                 timeout(EMPTY_POLL, host.kill(unit_name.clone())),
             )
             .await
-            .and_then(|()| {
-                self.kill_all().map_err(AttemptShutdownError::Cgroup)?;
-                Err(AttemptShutdownError::Cgroup(
+            .and_then(|()| match self.kill_all() {
+                Err(error) if !kill_target_vanished(&error) => {
+                    Err(AttemptShutdownError::Cgroup(error))
+                }
+                _ => Err(AttemptShutdownError::Cgroup(
                     AttemptCgroupError::StillPopulated,
-                ))
+                )),
             }),
             result => result,
         }
@@ -273,6 +275,13 @@ impl BoundAttemptCgroup {
             let _wake = timeout_at(deadline, sleep(EMPTY_POLL)).await;
         }
     }
+}
+
+const fn kill_target_vanished(error: &AttemptCgroupError) -> bool {
+    matches!(
+        error,
+        AttemptCgroupError::KillTargetMissing | AttemptCgroupError::KillOpen(Errno::NOENT)
+    )
 }
 
 async fn host_call<F: Future>(

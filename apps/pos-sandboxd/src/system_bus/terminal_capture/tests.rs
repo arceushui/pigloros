@@ -41,7 +41,7 @@ struct Manager {
     main_kill_failed: Arc<Notify>,
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
-    lose_cgroup_kill_control: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    lose_cgroup_kill_control: Arc<std::sync::Mutex<Option<CgroupKillLoss>>>,
     stall_main_kill: Arc<AtomicBool>,
     stall_stop: Arc<AtomicBool>,
     stopped: Arc<Notify>,
@@ -113,13 +113,14 @@ impl Manager {
                     std::future::pending::<()>().await;
                 }
                 if self.fail_main_kill.load(Ordering::Acquire) {
-                    if let Some(control) = self
+                    if let Some(loss) = self
                         .lose_cgroup_kill_control
                         .lock()
                         .ok()
-                        .and_then(|mut control| control.take())
+                        .and_then(|mut loss| loss.take())
                     {
-                        std::fs::remove_file(control)
+                        loss.control_pid.store(0, Ordering::Release);
+                        std::fs::remove_file(loss.control)
                             .map_err(|error| fdo::Error::Failed(error.to_string()))?;
                     }
                     self.main_kill_failed.notify_one();
@@ -286,6 +287,13 @@ impl SettledResultGate {
         self.hold.store(false, Ordering::Release);
         self.released.notify_one();
     }
+}
+
+/// On the injected main-kill failure the cgroup loses its kill control and no
+/// process is held, so the next cgroup kill is a whole-cgroup kill that fails.
+struct CgroupKillLoss {
+    control: std::path::PathBuf,
+    control_pid: Arc<AtomicU32>,
 }
 
 struct TimeoutSettings {
@@ -485,7 +493,7 @@ pub(crate) struct FixtureProcesses {
     main_kill_failed: Arc<Notify>,
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
-    lose_cgroup_kill_control: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    lose_cgroup_kill_control: Arc<std::sync::Mutex<Option<CgroupKillLoss>>>,
     stall_main_kill: Arc<AtomicBool>,
     stall_stop: Arc<AtomicBool>,
     phase: Phase,
@@ -605,7 +613,10 @@ impl FixtureProcesses {
 
     pub(crate) fn lose_cgroup_kill_control_when_main_kill_fails(&self) {
         if let Ok(mut control) = self.lose_cgroup_kill_control.lock() {
-            *control = Some(self.cgroup_file("cgroup.kill"));
+            *control = Some(CgroupKillLoss {
+                control: self.cgroup_file("cgroup.kill"),
+                control_pid: Arc::clone(&self.control_pid),
+            });
         }
     }
 

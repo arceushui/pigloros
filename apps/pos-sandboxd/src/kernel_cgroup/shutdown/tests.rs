@@ -69,7 +69,8 @@ mod cases {
         Replace,
         Malformed,
         RemoveKill,
-        RemoveKillOnRepeat,
+        BreakKillOnRepeat,
+        DeleteOnRepeat,
         LateEmpty(Duration),
         Delete,
         Move,
@@ -144,7 +145,7 @@ mod cases {
                     fs::write(self.directory.join("cgroup.events"), b"populated 2\n")
                 }
                 Action::RemoveKill => fs::remove_file(self.directory.join("cgroup.kill")),
-                Action::RemoveKillOnRepeat => {
+                Action::BreakKillOnRepeat | Action::DeleteOnRepeat => {
                     let earlier = self
                         .calls
                         .lock()
@@ -152,10 +153,14 @@ mod cases {
                         .iter()
                         .filter(|call| call.operation == operation)
                         .count();
-                    if earlier > 1 {
-                        fs::remove_file(self.directory.join("cgroup.kill"))
-                    } else {
+                    if earlier <= 1 {
                         Ok(())
+                    } else if matches!(action, Action::DeleteOnRepeat) {
+                        fs::remove_dir_all(&self.directory)
+                    } else {
+                        let control = self.directory.join("cgroup.kill");
+                        fs::remove_file(&control)?;
+                        fs::create_dir(control)
                     }
                 }
                 Action::Delete => fs::remove_dir_all(&self.directory),
@@ -746,7 +751,7 @@ mod cases {
     #[tokio::test(start_paused = true)]
     async fn a_failed_repeated_cgroup_kill_ends_the_escalation_with_its_error() -> TestResult {
         let mut fixture = Fixture::new(17)?;
-        let host = fixture.host(Action::Ack, Action::RemoveKillOnRepeat);
+        let host = fixture.host(Action::Ack, Action::BreakKillOnRepeat);
         let error = fixture
             .bound
             .stop_processes(&host, deadlines()?)
@@ -754,6 +759,17 @@ mod cases {
             .err()
             .ok_or("a failed repeated cgroup kill was ignored")?;
         assert!(error.to_string().contains("cgroup.kill"));
+        assert_eq!(host.calls()?.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_cgroup_kill_after_the_manager_deleted_the_cgroup_still_succeeds(
+    ) -> TestResult {
+        let mut fixture = Fixture::new(17)?;
+        let host = fixture.host(Action::Ack, Action::DeleteOnRepeat);
+        let empty = fixture.bound.stop_processes(&host, deadlines()?).await?;
+        assert_eq!(empty.basis(), AttemptCgroupEmptyBasis::Deleted);
         assert_eq!(host.calls()?.len(), 3);
         Ok(())
     }
