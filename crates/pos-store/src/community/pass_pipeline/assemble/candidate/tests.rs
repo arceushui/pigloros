@@ -531,3 +531,39 @@ fn a_due_member_that_is_not_in_the_selected_head_is_refused() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+fn diagnose_the_candidate_stages() -> TestResult {
+    finishing(|case, parts, steps| {
+        let fm = parts.members(steps);
+        let sup = supplied(parts, &fm, &[]);
+        let domain = &case.domain.world.domain;
+        let record = domain
+            .pass_record(sup.timeline, sup.reservation_operation_id)
+            .ok_or("record")?;
+        let read = domain.pass_read(sup.timeline)?;
+        let reserved = &record.reserved;
+        let members =
+            super::chosen(&read, reserved, sup.members).map_err(|e| format!("chosen {e:?}"))?;
+        let prepared = super::prepared_of(&members).map_err(|e| format!("prepared {e:?}"))?;
+        let _ =
+            super::evidence_of(reserved, &sup, &prepared).map_err(|e| format!("evidence {e:?}"))?;
+        let evidence = super::evidence_of(reserved, &sup, &prepared)?;
+        let inputs = super::member_inputs(&members, &prepared);
+        let r = pos_core::community_lifecycle::CommunityLifecycleErrorV1::InvalidBinding;
+        let _ = r;
+        Err(format!(
+            "stages ok; ranks {:?} heads {} horizons gen {} outcome {} rec {} sim {} trace {} state {:?} members {}",
+            members.iter().map(|m| m.rank).collect::<Vec<_>>(),
+            read.heads.len(),
+            reserved.generation_horizon_micros,
+            reserved.reservation.evidence_not_after_micros,
+            evidence.recording_horizon_micros,
+            sup.host.simulation_time,
+            inputs[0].trace_horizon_micros,
+            inputs[0].output.state_schema_digest == inputs[0].binding.as_input().state_schema_digest,
+            inputs.len(),
+        )
+        .into())
+    })
+}
