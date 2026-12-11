@@ -417,6 +417,10 @@ capture_describe() { # DIRECTORY EXPORTS MAIN_PID
   if [[ ${status} -eq 0 ]]; then
     cp -- "$2/sdy1" "$2/spm1" "$1/" || true
   fi
+  local file
+  for file in sdy1 spm1 describe-report describe-stderr; do
+    cap_evidence "$1/${file}"
+  done
 }
 
 daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...

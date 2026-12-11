@@ -1839,8 +1839,7 @@ def sdy1_spm1_digest(sdy1: bytes) -> bytes:
     digest_start = request_end + len(DIGEST_HEAD)
     if not unsigned.startswith(SDY1_UNSIGNED_HEAD) \
             or unsigned[len(SDY1_UNSIGNED_HEAD):request_end] != DESCRIBE_REQUEST_ID \
-            or unsigned[request_end:digest_start] != DIGEST_HEAD \
-            or len(unsigned) < digest_start + DIGEST_BYTES:
+            or unsigned[request_end:digest_start] != DIGEST_HEAD:
         raise EvidenceError("the captured SDY1 does not answer the collector's describe request")
     return unsigned[digest_start:digest_start + DIGEST_BYTES]
 

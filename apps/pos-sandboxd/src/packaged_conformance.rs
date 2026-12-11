@@ -338,13 +338,15 @@ where
     report_line(report, &removal_line(&directory.remove_unmounted()))
 }
 
-/// Run the stager when `arguments` start with `stage`, the execute mode
-/// when they start with `execute`, the describe mode when they start with `describe`, and one case (see [`run`]) otherwise.
+/// Run the stager when `arguments` start with `stage`, the execute mode when
+/// they start with `execute`, the describe mode with `describe`, and one case
+/// (see [`run`]) otherwise.
 ///
 /// The stager (the `stage` module) stages the installation for a composed
 /// provider runtime and holds it until `control` ends. The execute mode (the
 /// `execute` module) is the selector's side of one exchange with that
-/// runtime.
+/// runtime. The describe mode (the `execute::describe` module) asks that
+/// runtime for its first describe and writes the SDY1 and SPM1 bytes.
 ///
 /// # Errors
 /// As [`run`], or the selected mode's.
