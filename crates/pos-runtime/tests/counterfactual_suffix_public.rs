@@ -7,6 +7,7 @@ pub mod classified;
 
 use std::collections::BTreeMap;
 use std::error::Error as _;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use pos_conformance::counterfactual::checkpoint::{
@@ -82,11 +83,12 @@ use pos_store::{
 };
 use pos_time::counterfactual::dependency_graph::{
     validate_dependency_graph_v1, DependencyGraphBoundsV1, DependencyGraphNodeOriginV1 as Origin,
-    DependencyGraphNodeV1 as Node,
+    DependencyGraphNodeV1 as Node, ValidatedDependencyGraphV1,
 };
 use pos_time::counterfactual::frontier::{
     dependency_graph_digest_v1, derive_recomputation_frontier_v1,
 };
+use pos_time::counterfactual::frontier_source::RecordedFrontierSourceV1;
 use ulid::Ulid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -3149,6 +3151,31 @@ struct ClassifiedSetup<B> {
 /// `ClassifiedAdmission`; or, with `generic_fork`, on an ordinary Fork at the
 /// same cut, declared `Generic`.
 fn setup_classified<B: ClassifiedBackend>(generic_fork: bool) -> TestResult<ClassifiedSetup<B>> {
+    let (mut world, stager) =
+        setup_classified_with::<B, _, _>(generic_fork, NO_EDIT, declaring_stager)?;
+    world.setup.declared = stager.declarations;
+    Ok(world)
+}
+
+/// A plan edit that changes nothing.
+const NO_EDIT: fn(&mut CounterfactualPlanV1) = |_| {};
+
+fn declaring_stager(source: &Source) -> TestResult<DeclaringStager> {
+    DeclaringStager::new(source, Stager::default())
+}
+
+/// [`setup_classified`] under the plan `edit` changes, admitting the first
+/// Tick with the stager `stager_for` builds; the stager is returned.
+fn setup_classified_with<B, S, F>(
+    generic_fork: bool,
+    edit: fn(&mut CounterfactualPlanV1),
+    stager_for: F,
+) -> TestResult<(ClassifiedSetup<B>, S)>
+where
+    B: ClassifiedBackend,
+    S: CounterfactualDeclaringTickStagerV1,
+    F: FnOnce(&Source) -> TestResult<S>,
+{
     let mut store = B::open()?;
     let mut authority = classified::Authority::open(store.host())?;
     let classified_fork = authority.admit(store.host(), 0xb1)?;
@@ -3174,8 +3201,8 @@ fn setup_classified<B: ClassifiedBackend>(generic_fork: bool) -> TestResult<Clas
         claim,
         facts,
         mut source,
-    } = seed_fork(&mut store, |_| {}, root, fork)?;
-    let mut stager = DeclaringStager::new(&source, Stager::default())?;
+    } = seed_fork(&mut store, edit, root, fork)?;
+    let mut stager = stager_for(&source)?;
     let mut coordinator = CounterfactualCoordinatorV1::new(store);
     let receipt = {
         let mut lender = Lender::new(&authority, &permit);
@@ -3205,15 +3232,16 @@ fn setup_classified<B: ClassifiedBackend>(generic_fork: bool) -> TestResult<Clas
             facts,
             receipt,
         },
-        declared: stager.declarations,
+        declared: BTreeMap::new(),
     };
-    Ok(ClassifiedSetup {
+    let world = ClassifiedSetup {
         setup,
         authority,
         permit,
         external,
         fork,
-    })
+    };
+    Ok((world, stager))
 }
 
 /// Recompute the suffix declared `ClassifiedAdmission` with `stager`, each
@@ -4228,11 +4256,13 @@ fn a_refused_declaration_fails_the_tick_as_a_plugin_failure<B: RecordingBackend>
 }
 both_backends!(a_refused_declaration_fails_the_tick_as_a_plugin_failure);
 
-fn reject_fails_an_input_free_step_and_the_fallback_records_it<B: RecordingBackend>() -> TestResult
-{
-    let mut setup = prepare::<B>()?;
-    let run = run_steps(&mut setup, Box::new(orphan_steps))?;
-    let Some(Failure::DependencyGraphIncomplete(edge)) = run.failure.clone() else {
+/// The failure of a run that was refused at the input-free step of
+/// [`orphan_steps`].
+fn input_free_failure(run: &CounterfactualSuffixRunV1) -> TestResult<Failure> {
+    let Some(failure) = run.failure.clone() else {
+        return Err("the run did not fail".into());
+    };
+    let Failure::DependencyGraphIncomplete(edge) = &failure else {
         return Err("expected an incomplete dependency graph".into());
     };
     assert_eq!(edge.missing_source_digest, None);
@@ -4246,10 +4276,18 @@ fn reject_fails_an_input_free_step_and_the_fallback_records_it<B: RecordingBacke
         ),
         (12, 2, "orphan", 0)
     );
+    Ok(failure)
+}
+
+fn reject_fails_an_input_free_step_and_the_fallback_records_it<B: RecordingBackend>() -> TestResult
+{
+    let mut setup = prepare::<B>()?;
+    let run = run_steps(&mut setup, Box::new(orphan_steps))?;
+    let failure = input_free_failure(&run)?;
     assert_failed_at(
         &setup,
         &run,
-        Failure::DependencyGraphIncomplete(edge),
+        failure,
         CounterfactualTerminalErrorCodeV1::DependencyGraphIncomplete,
         12,
     )?;
@@ -4284,3 +4322,449 @@ fn declared_steps_recompute_a_classified_suffix<B: ClassifiedBackend>() -> TestR
     Ok(())
 }
 both_backends!(declared_steps_recompute_a_classified_suffix);
+
+/// Run `$scenario` on both stores, each with a Generic Fork and a classified
+/// Fork; the scenario takes whether its Fork is Generic.
+macro_rules! every_route {
+    ($scenario:ident) => {
+        mod $scenario {
+            #[test]
+            fn memory_generic() -> super::TestResult {
+                super::$scenario::<pos_store::memory::MemoryStore>(true)
+            }
+
+            #[test]
+            fn memory_classified() -> super::TestResult {
+                super::$scenario::<pos_store::memory::MemoryStore>(false)
+            }
+
+            #[test]
+            fn sqlite_generic() -> super::TestResult {
+                super::$scenario::<pos_store::sqlite::SqliteStore>(true)
+            }
+
+            #[test]
+            fn sqlite_classified() -> super::TestResult {
+                super::$scenario::<pos_store::sqlite::SqliteStore>(false)
+            }
+        }
+    };
+}
+
+const fn append_authority(generic: bool) -> CounterfactualForkAppendAuthorityV1 {
+    if generic {
+        CounterfactualForkAppendAuthorityV1::Generic
+    } else {
+        CounterfactualForkAppendAuthorityV1::ClassifiedAdmission
+    }
+}
+
+/// A world whose first Tick was admitted as the declared steps `shape` gives
+/// it, under the plan `edit` changes.
+fn steps_world_with<B: ClassifiedBackend>(
+    generic: bool,
+    edit: fn(&mut CounterfactualPlanV1),
+    shape: Shape,
+) -> TestResult<ClassifiedSetup<B>> {
+    let (world, _) = setup_classified_with::<B, _, _>(generic, edit, |_| {
+        Ok(StepsStager {
+            inner: Stager::default(),
+            shape,
+        })
+    })?;
+    Ok(world)
+}
+
+fn steps_world<B: ClassifiedBackend>(
+    generic: bool,
+    shape: Shape,
+) -> TestResult<ClassifiedSetup<B>> {
+    steps_world_with(generic, NO_EDIT, shape)
+}
+
+/// Recompute the suffix of the world's Fork as `shape` declares each Tick.
+fn run_steps_in<B: ClassifiedBackend>(
+    world: &mut ClassifiedSetup<B>,
+    generic: bool,
+    inner: Stager,
+    shape: Shape,
+) -> Suffix {
+    let mut lender = Lender::new(&world.authority, &world.permit);
+    let request = CounterfactualSuffixRequestV1 {
+        fork_append_authority: append_authority(generic),
+        ..suffix_request(&world.setup.fixture)
+    };
+    let mut stager = StepsStager { inner, shape };
+    world
+        .setup
+        .coordinator
+        .recompute_suffix(&request, &mut stager, &mut lender)
+}
+
+/// A new coordinator over the world's store.
+fn restart<B: Backend>(world: ClassifiedSetup<B>) -> TestResult<ClassifiedSetup<B>> {
+    Ok(ClassifiedSetup {
+        setup: reopen(world.setup, |_| Ok(()))?,
+        ..world
+    })
+}
+
+fn configure_world<B: Backend>(
+    world: ClassifiedSetup<Faulty<B>>,
+    fault: StoreFault,
+    interference: Interference,
+) -> TestResult<ClassifiedSetup<Faulty<B>>> {
+    Ok(ClassifiedSetup {
+        setup: configure(world.setup, fault, interference)?,
+        ..world
+    })
+}
+
+fn faulty_world<B: ClassifiedBackend>(
+    generic: bool,
+    interference: Interference,
+) -> TestResult<ClassifiedSetup<Faulty<B>>> {
+    let world = steps_world::<Faulty<B>>(generic, Box::new(chained_steps))?;
+    configure_world(world, StoreFault::None, interference)
+}
+
+/// Assert `run` stopped with `failure` at `tick` after the Ticks before it,
+/// and that the Fork holds nothing of it.
+fn assert_stopped_at<B: ClassifiedBackend>(
+    world: &ClassifiedSetup<B>,
+    run: &CounterfactualSuffixRunV1,
+    failure: Failure,
+    tick: u64,
+) -> TestResult {
+    let checkpoints = expected_checkpoints(&world.setup.fixture, tick - 1)?;
+    assert_eq!(run.failure, Some(failure));
+    assert_eq!(decoded_checkpoints(run)?, checkpoints);
+    assert_eq!(classified_head(world)?, committed_head(tick - 1));
+    Ok(())
+}
+
+/// Assert the generation records Ticks through `tick` and the Fork holds the
+/// Events of exactly those Ticks.
+fn assert_atomic_through<B: ClassifiedBackend>(
+    world: &ClassifiedSetup<B>,
+    tick: u64,
+) -> TestResult {
+    let (nodes, _) = recorded(&world.setup)?;
+    let newest = nodes.iter().map(|node| node.coordinate().tick()).max();
+    assert_eq!(newest, Some(tick));
+    assert_eq!(classified_head(world)?, committed_head(tick));
+    Ok(())
+}
+
+/// A world admitted and recomputed to the horizon in one run.
+fn whole_world<B: ClassifiedBackend>(generic: bool) -> TestResult<ClassifiedSetup<B>> {
+    let mut world = steps_world::<B>(generic, Box::new(chained_steps))?;
+    let run = run_steps_in(
+        &mut world,
+        generic,
+        Stager::default(),
+        Box::new(chained_steps),
+    )?;
+    assert_eq!(run.failure, None);
+    Ok(world)
+}
+
+/// A world admitted, recomputed until Tick 15 fails to stage, and finished by
+/// a new coordinator.
+fn resumed_world<B: ClassifiedBackend>(generic: bool) -> TestResult<ClassifiedSetup<B>> {
+    let mut world = steps_world::<B>(generic, Box::new(chained_steps))?;
+    let crashing = Stager::failing(15, Fault::Error);
+    let stopped = run_steps_in(&mut world, generic, crashing, Box::new(chained_steps))?;
+    assert_eq!(stopped.failure, Some(Failure::PluginFailure));
+    let mut world = restart(world)?;
+    let run = run_steps_in(
+        &mut world,
+        generic,
+        Stager::default(),
+        Box::new(chained_steps),
+    )?;
+    assert_eq!(run.failure, None);
+    Ok(world)
+}
+
+/// The frontier and the validated graph `pos-time` derives from the recorded
+/// generation alone.
+fn derive_recorded<B: RecordingBackend>(
+    setup: Setup<B>,
+) -> TestResult<(
+    CounterfactualFrontierDerivationV1,
+    ValidatedDependencyGraphV1,
+)> {
+    let Setup {
+        coordinator,
+        fixture,
+        ..
+    } = setup;
+    let generation = fixture.receipt.generation();
+    let mut source = RecordedFrontierSourceV1::new(coordinator.into_store(), generation, BOUNDS);
+    let graph = source.recorded_graph(&fixture.plan)?;
+    let derived = source.derive_frontier(&fixture.plan, FRONTIER_ID, PROVENANCE)?;
+    Ok((derived, graph))
+}
+
+fn an_input_free_step_is_refused_under_reject_on_every_route<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let mut world = steps_world::<B>(generic, Box::new(plain_steps))?;
+    let run = run_steps_in(
+        &mut world,
+        generic,
+        Stager::default(),
+        Box::new(orphan_steps),
+    )?;
+    let failure = input_free_failure(&run)?;
+    assert_stopped_at(&world, &run, failure, 12)
+}
+every_route!(an_input_free_step_is_refused_under_reject_on_every_route);
+
+const FALLBACK_PLAN: fn(&mut CounterfactualPlanV1) =
+    |plan| plan.unknown_edge_policy = UnknownEdgePolicyV1::FullSuffixFromCut;
+
+fn an_input_free_step_is_recorded_under_the_fallback_on_every_route<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let mut world = steps_world_with::<B>(generic, FALLBACK_PLAN, Box::new(plain_steps))?;
+    let run = run_steps_in(
+        &mut world,
+        generic,
+        Stager::default(),
+        Box::new(orphan_steps),
+    )?;
+    assert_eq!(run.failure, None);
+    assert_eq!(classified_head(&world)?, committed_head(HORIZON_TICK) + 1);
+    let (derived, _) = derive_recorded(world.setup)?;
+    assert_eq!(derived.frontier.global_frontier_tick, FIRST_TICK);
+    Ok(())
+}
+every_route!(an_input_free_step_is_recorded_under_the_fallback_on_every_route);
+
+/// Whether an edge links the step node of the owner at the Tick to `source`.
+fn chained(edges: &[DependencyEdgeRecordV1], key: (u64, &str), source: Hash) -> bool {
+    edges.iter().any(|edge| {
+        let consumer = edge.consumer();
+        (
+            consumer.tick(),
+            consumer.owner_id(),
+            consumer.output_ordinal(),
+        ) == (key.0, key.1, 0)
+            && edge.source_digest() == source
+    })
+}
+
+/// Assert each step node of the owner over `ticks` inputs, and has an edge
+/// from, the owner's step node of the Tick before.
+fn assert_chain(rows: &Declaration, owner: &str, ticks: RangeInclusive<u64>) -> TestResult {
+    let (nodes, edges) = rows;
+    for tick in ticks {
+        let before = artifact(&recorded_node(nodes, (tick - 1, owner, 0))?);
+        let step = recorded_node(nodes, (tick, owner, 0))?;
+        assert!(step.input_digests().contains(&before), "{owner} {tick}");
+        assert!(chained(edges, (tick, owner), before), "{owner} {tick}");
+    }
+    Ok(())
+}
+
+/// Assert the first step of the owner with an inherited step node links to it.
+fn assert_inherited_step(rows: &Declaration) -> TestResult {
+    let (nodes, edges) = rows;
+    let inherited = Hash::from_bytes([u8::try_from(PARENT_CUT_TICK)?; 32]);
+    let step = recorded_node(nodes, (FRONTIER_TICK, STEP_OWNER, 0))?;
+    assert!(step.input_digests().contains(&inherited));
+    assert!(chained(edges, (FRONTIER_TICK, STEP_OWNER), inherited));
+    Ok(())
+}
+
+/// Assert every step node chains to the owner's step node before it, from the
+/// first Tick, which `admit` committed, through the horizon.
+fn assert_step_chains(rows: &Declaration) -> TestResult {
+    assert_chain(rows, STEP_OWNER, FRONTIER_TICK + 1..=HORIZON_TICK)?;
+    assert_chain(rows, LATE_OWNER, 12..=12)?;
+    assert_inherited_step(rows)
+}
+
+/// Assert an edge out of a root carries the Intervention's consent decision,
+/// every other edge carries the plan digest, and there are four root edges.
+fn assert_plan_authorizations(graph: &ValidatedDependencyGraphV1, plan: &CounterfactualPlanV1) {
+    let mut from_roots = 0;
+    for edge in graph.edges() {
+        let from_root = edge.dependency_class == DependencyClassV1::InterventionAssigned;
+        let expected = if from_root {
+            CONSENT_DECISION
+        } else {
+            plan.plan_digest
+        };
+        assert_eq!(edge.authorization_digest, expected, "{:?}", edge.consumer);
+        from_roots += usize::from(from_root);
+    }
+    assert_eq!(from_roots, 4);
+    assert!(graph.unknown_edge_coordinates().is_empty());
+}
+
+fn the_reject_frontier_accepts_the_recorded_steps_graph<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let world = resumed_world::<B>(generic)?;
+    assert_step_chains(&recorded(&world.setup)?)?;
+    let plan = world.setup.fixture.plan.clone();
+    let (derived, graph) = derive_recorded(world.setup)?;
+    assert_eq!(derived.frontier.global_frontier_tick, FRONTIER_TICK);
+    assert_plan_authorizations(&graph, &plan);
+    Ok(())
+}
+every_route!(the_reject_frontier_accepts_the_recorded_steps_graph);
+
+type NodeKey = (u64, u32, String, u32);
+/// An input a record names: the node of the generation it is, or the digest of
+/// a node outside the generation.
+type Cause = Result<NodeKey, [u8; 32]>;
+type Structure = (Vec<(NodeKey, Vec<Cause>)>, Vec<(NodeKey, Cause)>);
+
+fn node_key(coordinate: &DependencyNodeCoordinateV1) -> NodeKey {
+    (
+        coordinate.tick(),
+        coordinate.scheduler_position(),
+        coordinate.owner_id().to_owned(),
+        coordinate.output_ordinal(),
+    )
+}
+
+/// What a generation records, with every digest of its own nodes replaced by
+/// the position of the node: worlds with other Fork identities share it.
+fn structure(rows: &Declaration) -> Structure {
+    let (nodes, edges) = rows;
+    let keys: BTreeMap<[u8; 32], NodeKey> = nodes
+        .iter()
+        .map(|node| {
+            let at = node.coordinate();
+            (*at.artifact_digest().as_bytes(), node_key(at))
+        })
+        .collect();
+    let recorded_nodes: Vec<(NodeKey, Vec<Cause>)> = nodes
+        .iter()
+        .map(|node| {
+            let inputs = node.input_digests().iter();
+            let causes = inputs.map(|digest| cause(&keys, *digest)).collect();
+            (node_key(node.coordinate()), causes)
+        })
+        .collect();
+    let recorded_edges: Vec<(NodeKey, Cause)> = edges
+        .iter()
+        .map(|edge| {
+            (
+                node_key(edge.consumer()),
+                cause(&keys, edge.source_digest()),
+            )
+        })
+        .collect();
+    (recorded_nodes, recorded_edges)
+}
+
+fn cause(by_digest: &BTreeMap<[u8; 32], NodeKey>, digest: Hash) -> Cause {
+    by_digest
+        .get(digest.as_bytes())
+        .cloned()
+        .ok_or(*digest.as_bytes())
+}
+
+fn structure_of<B: ClassifiedBackend>(world: &ClassifiedSetup<B>) -> TestResult<Structure> {
+    Ok(structure(&recorded(&world.setup)?))
+}
+
+fn the_carry_across_operations_records_what_an_uninterrupted_run_records<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let whole = whole_world::<B>(generic)?;
+    let resumed = resumed_world::<B>(generic)?;
+    assert_eq!(structure_of(&resumed)?, structure_of(&whole)?);
+    Ok(())
+}
+every_route!(the_carry_across_operations_records_what_an_uninterrupted_run_records);
+
+/// The artifact digests of the first and the last output of the Tick `admit`
+/// committed.
+fn admitted_outputs<B: ClassifiedBackend>(world: &ClassifiedSetup<B>) -> TestResult<(Hash, Hash)> {
+    let (nodes, _) = recorded(&world.setup)?;
+    let output = |ordinal| recorded_node(&nodes, (FRONTIER_TICK, STEP_OWNER, ordinal));
+    Ok((artifact(&output(1)?), artifact(&output(2)?)))
+}
+
+/// [`chained_steps`], and on the Tick after the first one the step of the
+/// first Driver also reads the first output by digest and the last by `Seq`.
+fn reading_admitted_outputs(first: Hash) -> Shape {
+    Box::new(move |tick| {
+        let mut steps = chained_steps(tick);
+        if tick == FRONTIER_TICK + 1 {
+            steps[0].output.step_inputs = vec![
+                DirectInputRefV1::NodeDigest { digest: first },
+                event_input(tick_seq(FRONTIER_TICK)),
+            ];
+        }
+        steps
+    })
+}
+
+fn step_inputs_at<B: ClassifiedBackend>(
+    world: &ClassifiedSetup<B>,
+    tick: u64,
+) -> TestResult<Vec<Hash>> {
+    let (nodes, _) = recorded(&world.setup)?;
+    let step = recorded_node(&nodes, (tick, STEP_OWNER, 0))?;
+    Ok(step.input_digests().to_vec())
+}
+
+fn the_first_suffix_step_resolves_the_outputs_admit_committed<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let mut world = steps_world::<B>(generic, Box::new(chained_steps))?;
+    let (first, last) = admitted_outputs(&world)?;
+    let shape = reading_admitted_outputs(first);
+    let run = run_steps_in(&mut world, generic, Stager::default(), shape)?;
+    assert_eq!(run.failure, None);
+    let inputs = step_inputs_at(&world, FRONTIER_TICK + 1)?;
+    assert!(inputs.contains(&first) && inputs.contains(&last));
+    Ok(())
+}
+every_route!(the_first_suffix_step_resolves_the_outputs_admit_committed);
+
+fn a_failed_tick_call_commits_neither_events_nor_record<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let mut world = faulty_world::<B>(generic, Interference::LostUnknown(2))?;
+    assert_atomic_through(&world, FRONTIER_TICK)?;
+    let run = run_steps_in(
+        &mut world,
+        generic,
+        Stager::default(),
+        Box::new(chained_steps),
+    )?;
+    assert_eq!(run.failure, Some(Failure::AtomicCommitFailed));
+    assert_atomic_through(&world, FRONTIER_TICK + 1)
+}
+every_route!(a_failed_tick_call_commits_neither_events_nor_record);
+
+fn a_retried_tick_call_commits_events_and_record_together<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let mut world = faulty_world::<B>(generic, Interference::LostUnknown(2))?;
+    let failed = run_steps_in(
+        &mut world,
+        generic,
+        Stager::default(),
+        Box::new(chained_steps),
+    )?;
+    assert_eq!(failed.failure, Some(Failure::AtomicCommitFailed));
+    let run = run_steps_in(
+        &mut world,
+        generic,
+        Stager::default(),
+        Box::new(chained_steps),
+    )?;
+    assert_eq!(run.failure, None);
+    assert_atomic_through(&world, HORIZON_TICK)
+}
+every_route!(a_retried_tick_call_commits_events_and_record_together);
