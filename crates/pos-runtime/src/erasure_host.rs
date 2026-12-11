@@ -2903,12 +2903,11 @@ impl ErasureExecutionHostV1 {
         permit: ConsentAppendPermit,
     ) -> Result<(), ErasureHostErrorV1> {
         self.ready_generation()?;
+        self.consent_read_required = is_leased(&permit);
         self.store
             .host_store()
             .bind_consent_authority(permit)
-            .map_store_error()?;
-        self.consent_read_required = is_leased(&permit);
-        Ok(())
+            .map_store_error()
     }
 
     /// Install one complete inventory before any protected sender is granted.
