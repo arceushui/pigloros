@@ -11,7 +11,7 @@ base64 = { workspace = true, features = ["alloc"] }
 # HTTPS release sources (ADR-061 amendment revision 1): exact pins with the
 # accepted features only. The ring provider is set on each transport's own TLS
 # configuration, never as a process-wide default.
-rustls = { version = "=0.23.46", default-features = false, features = [
+rustls = { version = "=0.23.48", default-features = false, features = [
   "ring",
   "std",
   "tls12",
@@ -19,7 +19,13 @@ rustls = { version = "=0.23.46", default-features = false, features = [
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+# ureq 3.6 moved its `rustls` feature to the aws-lc-rs provider. Take the
+# provider-free transport and the webpki roots it used to bring, so ring stays
+# the only provider.
+ureq = { version = "=3.6.0", default-features = false, features = [
+  "rustls-no-provider",
+  "rustls-webpki-roots",
+] }
 url = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

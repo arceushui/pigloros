@@ -95,10 +95,14 @@ impl Engine {
     pub(super) fn new(config: RemoteTransportConfigV1) -> Self {
         // The ring provider is set on this transport's own TLS configuration,
         // so a process-wide default provider is neither used nor installed.
+        // rustls 0.23.48 deprecates it for lacking post-quantum key exchange;
+        // ADR-061 still accepts ring as this transport's only provider.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
             .root_certs(config.roots().clone())
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .unversioned_rustls_crypto_provider(Arc::new(provider))
             .build();
         let agent_config = Agent::config_builder()
             .http_status_as_error(false)
