@@ -1046,6 +1046,7 @@ impl CounterfactualDeclaringTickStagerV1 for ProvisionalTickStager {
             drafts,
             nodes,
             edges,
+            steps: Vec::new(),
         })
     }
 }
