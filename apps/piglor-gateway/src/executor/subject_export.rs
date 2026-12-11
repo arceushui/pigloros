@@ -839,19 +839,26 @@ fn build_timeline_member(
     budget: &mut ExportReadBudgetV1,
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
-    // The member read owns a protected effect interval, which needs the
-    // connection outside an open snapshot.
+    fence_export_member(host)?;
     let read = host
         .read_sender()
         .map_err(ExportReadErrorV1::Host)
         .and_then(|mut reads| reads.read_export_timeline_member(meta, local_head, budget));
-    match read {
+    let member = match read {
         Ok(read) => export_events_member(meta, actor, local_head, &read, limits),
         Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen)) => {
             Ok(frozen_export_member(meta.id))
         }
         Err(error) => Err(subject_export_read_error(error, limits)),
-    }
+    };
+    member.and_then(|member| fence_export_member(host).map(|()| member))
+}
+
+/// An empty fenced snapshot: the member read owns a protected effect interval
+/// that cannot run inside one, so the fence is checked before and after it.
+fn fence_export_member(host: &mut ErasureExecutionHostV1) -> BuildResult<()> {
+    host.read_fenced(|_| Ok(()))
+        .map_err(export_build_read_error)
 }
 
 /// A read error of the build: a host error stays one, a store with fewer
@@ -1224,19 +1231,23 @@ fn export_member_count(claim: &ExportClaimV1) -> u64 {
 
 /// The claim of a page read, the store's redaction generation and the
 /// first index of the page (P34 steps 5 and 6, P36).
-#[allow(clippy::redundant_closure_for_method_calls)]
 fn export_page_origin(
     host: &mut ErasureExecutionHostV1,
     read: &ExportPageReadV1,
 ) -> ExportResult<(StoredExportV1, u64, u64)> {
     let stored = stored_subject_export(host, read.export_id, read.principal_id, read.actor)?;
     let member_count = export_member_count(&stored.claim);
+    export_generation(host).and_then(|generation| {
+        export_page_start(read.cursor, generation, member_count)
+            .map(|start| (stored, generation, start))
+    })
+}
+
+/// The store's redaction generation.
+#[allow(clippy::redundant_closure_for_method_calls)]
+fn export_generation(host: &mut ErasureExecutionHostV1) -> ExportResult<u64> {
     host.read_fenced(|reads| reads.export_redaction_generation())
         .map_err(SubjectExportFailureV1::from)
-        .and_then(|generation| {
-            export_page_start(read.cursor, generation, member_count)
-                .map(|start| (stored, generation, start))
-        })
 }
 
 /// The first index of a page: 0 without a cursor; a cursor of another
@@ -1658,3 +1669,7 @@ fn export_page(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_tests;

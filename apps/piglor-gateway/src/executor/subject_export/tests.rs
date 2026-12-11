@@ -20,7 +20,6 @@ use serde::Serialize;
 use ulid::Ulid;
 
 use super::*;
-use crate::executor::consent_read::fixtures as consent_fixtures;
 use crate::{
     executor::decision_preview::tests::{erase, raw_revision},
     host_timelines::HostTimelinesV1,
@@ -2710,42 +2709,34 @@ fn an_append_without_an_event_is_the_internal_failure_arm() {
     );
 }
 
-fn scan_is_fenced_text(host: &mut ErasureExecutionHostV1) -> String {
-    consent_fixtures::error_text(export_scan_events(host, true))
-}
-
-fn cut_timeline_is_fenced_text(host: &mut ErasureExecutionHostV1) -> String {
-    let row = HostTimelineScopeRowV1 {
-        id: TimelineId::new(),
-        owner: None,
-        fork_point: None,
-        frozen: false,
-        withheld: false,
-    };
-    consent_fixtures::error_text(export_cut_timeline(host, &row))
+#[test]
+fn a_fenced_read_error_is_a_build_error_of_its_kind() {
+    let busy = ConsentAuthorityErrorV1::Busy;
+    let frozen = ErasureHostErrorV1::AccessFrozen;
+    assert!(matches!(
+        export_build_read_error(FencedReadErrorV1::Authority(busy)),
+        ExportBuildErrorV1::Consent(ConsentAuthorityErrorV1::Busy)
+    ));
+    assert!(matches!(
+        export_build_read_error(FencedReadErrorV1::Read(frozen)),
+        ExportBuildErrorV1::Host(ErasureHostErrorV1::AccessFrozen)
+    ));
+    assert!(matches!(
+        export_build_read_error(FencedReadErrorV1::Host(frozen)),
+        ExportBuildErrorV1::Host(ErasureHostErrorV1::AccessFrozen)
+    ));
 }
 
 #[test]
-fn the_export_scan_reads_inside_the_consent_snapshot() -> consent_fixtures::TestResult {
-    let none = &consent_fixtures::no_prepare;
-    assert_eq!(
-        consent_fixtures::sqlite_outcomes(none, &scan_is_fenced_text)?,
-        [true; 3]
+fn a_consent_build_error_is_a_store_failure_of_the_refusal() {
+    let failure = export_admission_failure(
+        ExportBuildErrorV1::Consent(ConsentAuthorityErrorV1::LeaseFenced),
+        &ExportLimitsV1::SERVED,
     );
-    assert!(consent_fixtures::memory_serves(none, &scan_is_fenced_text)?);
-    Ok(())
-}
-
-#[test]
-fn an_export_cut_timeline_reads_inside_the_consent_snapshot() -> consent_fixtures::TestResult {
-    let none = &consent_fixtures::no_prepare;
-    assert_eq!(
-        consent_fixtures::sqlite_outcomes(none, &cut_timeline_is_fenced_text)?,
-        [true; 3]
-    );
-    assert!(consent_fixtures::memory_serves(
-        none,
-        &cut_timeline_is_fenced_text
-    )?);
-    Ok(())
+    assert!(matches!(
+        failure,
+        SubjectExportFailureV1::Store(CoreError::ConsentAuthority(
+            ConsentAuthorityErrorV1::LeaseFenced
+        ))
+    ));
 }

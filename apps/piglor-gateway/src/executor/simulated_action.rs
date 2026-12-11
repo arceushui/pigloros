@@ -280,14 +280,15 @@ fn shaped_factual(
         })
 }
 
-/// A host refusal on the factual Timeline, answered as the #319 admission
-/// answers it (a frozen Timeline is `403 deleted`).
+/// A fenced read refusal on the factual Timeline.
 fn commit_read_error(error: FencedReadErrorV1) -> SimulatedCommitErrorV1 {
     SimulatedCommitErrorV1::Action(ActionCommandError::Executor(StoreExecutorError::Store(
         core_error(error),
     )))
 }
 
+/// A host refusal on the factual Timeline, answered as the admission answers
+/// it (a frozen Timeline is `403 deleted`).
 fn commit_host_error(error: ErasureHostErrorV1) -> SimulatedCommitErrorV1 {
     SimulatedCommitErrorV1::Action(host_action_error(error))
 }
@@ -726,3 +727,7 @@ pub(crate) const fn last_action_bounds() -> EventReadBounds {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_tests;

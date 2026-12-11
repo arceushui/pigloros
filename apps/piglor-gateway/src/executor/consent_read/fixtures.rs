@@ -3,8 +3,9 @@
 use std::fmt::Debug;
 
 use pos_core::{
-    ConsentAuthority, ConsentAuthorityOriginV1, ConsentAuthorityStateV1, ConsentLeaseGenerationV1,
-    ConsentQuarantineCauseV1, ErasureRecoveryLimitsV1,
+    CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
+    ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, EntityId, ErasureRecoveryLimitsV1,
+    EventDraft, Kind, TimelineId,
 };
 use pos_runtime::ErasureExecutionHostV1;
 use pos_store::{sqlite::SqliteStore, StoreConfig};
@@ -12,6 +13,18 @@ use pos_store::{sqlite::SqliteStore, StoreConfig};
 pub(in crate::executor) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 pub(in crate::executor) type CallV1<'a> = &'a dyn Fn(&mut ErasureExecutionHostV1) -> String;
 pub(in crate::executor) type PrepareV1<'a> = &'a dyn Fn(&mut ErasureExecutionHostV1) -> TestResult;
+
+pub(in crate::executor) type Outcome = (&'static str, bool);
+
+/// What [`sqlite_outcomes`] answers for a read the fence serves and refuses.
+pub(in crate::executor) const SQLITE_OUTCOMES: [Outcome; 3] = [
+    ("served", false),
+    ("LeaseFenced", true),
+    ("Quarantined", true),
+];
+
+/// What [`memory_outcomes`] answers for a read the fence serves and refuses.
+pub(in crate::executor) const MEMORY_OUTCOMES: [&str; 2] = ["served", "Quarantined"];
 
 const REFUSAL: &str = "ConsentAuthority(";
 
@@ -77,51 +90,95 @@ fn bound_run(
     Ok(call(&mut host))
 }
 
-fn served(prepare: PrepareV1<'_>, call: CallV1<'_>) -> TestResult<bool> {
-    let authority = leased(3)?;
-    let text = bound_run(&authority, prepare, call)?;
-    Ok(!text.contains(REFUSAL) && authority.state() == ConsentAuthorityStateV1::Serving)
-}
-
-fn fenced(prepare: PrepareV1<'_>, call: CallV1<'_>) -> TestResult<bool> {
-    let authority = leased(4)?;
-    let text = bound_run(&authority, prepare, call)?;
-    Ok(text.contains("LeaseFenced") && quarantined(&authority))
-}
-
 fn quarantined(authority: &ConsentAuthority) -> bool {
     authority.state() == ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
 }
 
-fn refused_when_quarantined(prepare: PrepareV1<'_>, call: CallV1<'_>) -> TestResult<bool> {
-    let authority = leased(3)?;
-    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
-    Ok(bound_run(&authority, prepare, call)?.contains("Quarantined"))
+fn served_or_other(text: &str) -> &'static str {
+    if text.contains(REFUSAL) {
+        "other"
+    } else {
+        "served"
+    }
 }
 
-/// Whether a read is served at the stored generation, refused and
-/// quarantined at another, and refused for a quarantined authority.
-pub(in crate::executor) fn sqlite_outcomes(
-    prepare: PrepareV1<'_>,
-    call: CallV1<'_>,
-) -> TestResult<[bool; 3]> {
-    Ok([
-        served(prepare, call)?,
-        fenced(prepare, call)?,
-        refused_when_quarantined(prepare, call)?,
-    ])
+fn classify(text: &str) -> &'static str {
+    ["LeaseFenced", "Quarantined"]
+        .into_iter()
+        .find(|name| text.contains(name))
+        .unwrap_or_else(|| served_or_other(text))
 }
 
-/// Whether a read is served by an in-memory host under a serving authority.
-pub(in crate::executor) fn memory_serves(
+fn sqlite_outcome(
+    generation: u64,
+    quarantine: bool,
     prepare: PrepareV1<'_>,
     call: CallV1<'_>,
-) -> TestResult<bool> {
+) -> TestResult<Outcome> {
+    let authority = leased(generation)?;
+    if quarantine {
+        authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    }
+    let text = bound_run(&authority, prepare, call)?;
+    Ok((classify(&text), quarantined(&authority)))
+}
+
+fn memory_outcome(
+    quarantine: bool,
+    prepare: PrepareV1<'_>,
+    call: CallV1<'_>,
+) -> TestResult<&'static str> {
     let mut host = ErasureExecutionHostV1::open_verified_empty(
         StoreConfig::Memory,
         ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
     prepare(&mut host)?;
-    host.bind_consent_read_authority(ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared));
-    Ok(!call(&mut host).contains(REFUSAL))
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    if quarantine {
+        authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    }
+    host.bind_consent_read_authority(authority);
+    Ok(classify(&call(&mut host)))
+}
+
+/// The classification of a read and whether its authority ended quarantined:
+/// at the stored generation, at another generation, and for an authority
+/// quarantined before the read.
+pub(in crate::executor) fn sqlite_outcomes(
+    prepare: PrepareV1<'_>,
+    call: CallV1<'_>,
+) -> TestResult<[Outcome; 3]> {
+    Ok([
+        sqlite_outcome(3, false, prepare, call)?,
+        sqlite_outcome(4, false, prepare, call)?,
+        sqlite_outcome(3, true, prepare, call)?,
+    ])
+}
+
+/// The classification of a read by an in-memory host under a serving
+/// authority and under a quarantined one.
+pub(in crate::executor) fn memory_outcomes(
+    prepare: PrepareV1<'_>,
+    call: CallV1<'_>,
+) -> TestResult<[&'static str; 2]> {
+    Ok([
+        memory_outcome(false, prepare, call)?,
+        memory_outcome(true, prepare, call)?,
+    ])
+}
+
+/// Open the root `timeline` and append one Event to it.
+pub(in crate::executor) fn seed_root(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+) -> TestResult {
+    let mut commands = host.command_sender()?;
+    commands.open_root_timeline(timeline, "seeded")?;
+    let draft = EventDraft::new(
+        EntityId::new(),
+        Kind::new("seed"),
+        CanonicalBytes::from_vec(vec![1]),
+    );
+    commands.append(timeline, &[draft])?;
+    Ok(())
 }

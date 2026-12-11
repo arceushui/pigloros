@@ -1541,6 +1541,16 @@ fn gateway_action_registry_with(
     Ok(registry)
 }
 
+/// A new Gateway consent authority with its append permit, also bound to
+/// `host` so every protected read of the host runs in its consent snapshot.
+fn fenced_consent_authority(
+    host: &mut ErasureExecutionHostV1,
+) -> (ConsentAuthority, pos_core::ConsentAppendPermit) {
+    let (authority, permit) = ConsentAuthority::new_with_permit();
+    host.bind_consent_read_authority(authority.clone());
+    (authority, permit)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn serving_permit(authority: &ConsentAuthority) -> pos_core::ConsentAppendPermit {
@@ -1611,8 +1621,7 @@ pub(crate) fn gateway_with_erasure_host_and_authorization(
     authorization: GatewayAuthorization,
 ) -> Result<Gateway, GatewayError> {
     let gate = host.containment_gate();
-    let (consent_authority, permit) = ConsentAuthority::new_with_permit();
-    host.bind_consent_read_authority(consent_authority.clone());
+    let (consent_authority, permit) = fenced_consent_authority(&mut host);
     let store = executor::StoreExecutor::new_with_erasure_host(host, permit)?;
     let action_registry = fixture_action_registry_builder(bodies, Some(consent_authority.clone()))
         .map(|mut registry| {
@@ -2654,8 +2663,7 @@ impl Gateway {
         protection: GatewayProtection,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
-        host.bind_consent_read_authority(consent_authority.clone());
+        let (consent_authority, permit) = fenced_consent_authority(&mut host);
         let store = executor::StoreExecutor::new_with_erasure_host(host, permit)?;
         Self::from_host_components(
             store,
@@ -2693,8 +2701,7 @@ impl Gateway {
         mode: &mode_profile::GatewayModeBindingV1,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
-        host.bind_consent_read_authority(consent_authority.clone());
+        let (consent_authority, permit) = fenced_consent_authority(&mut host);
         let (store, authorization) = mode
             .bind_host_authorization(&mut host, authorization)
             .and_then(|authorization| {
@@ -2726,8 +2733,7 @@ impl Gateway {
         authorization: Option<GatewayAuthorization>,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
-        host.bind_consent_read_authority(consent_authority.clone());
+        let (consent_authority, permit) = fenced_consent_authority(&mut host);
         let store =
             executor::StoreExecutor::new_with_owntracks_erasure_host(host, owner_key.0, permit)?;
         Self::from_host_components(
@@ -2745,13 +2751,13 @@ impl Gateway {
     }
 
     pub(crate) fn new_with_fork_admission_erasure_host(
-        host: ErasureExecutionHostV1,
+        mut host: ErasureExecutionHostV1,
         owntracks_owner_key: Option<&OwnTracksOwnerKey>,
         slot: executor::ForkAdmissionSlotV1,
         authorization: Option<GatewayAuthorization>,
     ) -> Result<(Self, executor::ForkAdmissionSubmitterV1), GatewayError> {
         let gate = host.containment_gate();
-        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
+        let (consent_authority, permit) = fenced_consent_authority(&mut host);
         let (store, submitter) = executor::StoreExecutor::new_with_fork_admission_host(
             host,
             owntracks_owner_key.map(|key| key.0),
@@ -4836,6 +4842,71 @@ mod tests {
             }],
         )
         .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+    }
+
+    async fn reads_inside_the_consent_snapshot(gateway: &Gateway) -> bool {
+        let served = gateway
+            .store
+            .projection_head(pos_core::TimelineId::new())
+            .await
+            .is_ok();
+        gateway
+            .consent_authority
+            .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
+        let refused = matches!(
+            gateway
+                .store
+                .projection_head(pos_core::TimelineId::new())
+                .await,
+            Err(executor::StoreExecutorError::Store(
+                CoreError::ConsentAuthority(_)
+            ))
+        );
+        served && refused
+    }
+
+    fn memory_host() -> ErasureExecutionHostV1 {
+        ErasureExecutionHostV1::open_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+        .test_ok()
+    }
+
+    #[tokio::test]
+    async fn the_harness_gateway_reads_inside_the_consent_snapshot() {
+        let gateway = Gateway::unprotected_for_harness(memory_host()).test_ok();
+        assert!(reads_inside_the_consent_snapshot(&gateway).await);
+    }
+
+    #[tokio::test]
+    async fn the_authorized_gateway_reads_inside_the_consent_snapshot() {
+        let mut host = memory_host();
+        let binding = crate::mode_profile::test_bound_host(
+            &mut host,
+            crate::mode_profile::GatewayModeProfileIdV1::Local,
+        );
+        let gateway = Gateway::new_with_erasure_host_and_authorization(
+            host,
+            std::iter::empty(),
+            crate::authorization::test_authorization_for(EntityId::new()),
+            &binding,
+        )
+        .test_ok();
+        assert!(reads_inside_the_consent_snapshot(&gateway).await);
+    }
+
+    #[tokio::test]
+    async fn the_owntracks_gateway_reads_inside_the_consent_snapshot() {
+        let host = ErasureExecutionHostV1::open_gateway_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+        .test_ok();
+        let gateway =
+            Gateway::new_with_owntracks_erasure_host(host, &OwnTracksOwnerKey([0; 32]), None)
+                .test_ok();
+        assert!(reads_inside_the_consent_snapshot(&gateway).await);
     }
 
     trait TestValueExt<T> {

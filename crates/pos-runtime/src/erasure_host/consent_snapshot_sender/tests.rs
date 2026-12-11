@@ -355,3 +355,29 @@ fn a_poisoned_host_refuses_a_fenced_read_as_a_host_error() -> TestResult {
     ));
     Ok(())
 }
+
+fn host_bound_to(
+    authority: &ConsentAuthority,
+) -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error>> {
+    let mut host = memory_host()?;
+    host.bind_consent_authority(authority.serving_append_permit()?)?;
+    Ok(host)
+}
+
+#[test]
+fn a_host_bound_to_a_leased_permit_refuses_reads_until_a_read_authority_is_bound() -> TestResult {
+    let mut host = host_bound_to(&leased(3)?)?;
+    assert_eq!(
+        fenced_generation(&mut host, None),
+        fenced_refusal(ConsentAuthorityErrorV1::Quarantined)
+    );
+    assert_eq!(fenced_generation(&mut host, Some(unshared())), Ok(0));
+    Ok(())
+}
+
+#[test]
+fn a_host_bound_to_an_unshared_permit_reads_without_a_read_authority() -> TestResult {
+    let mut host = host_bound_to(&unshared())?;
+    assert_eq!(fenced_generation(&mut host, None), Ok(0));
+    Ok(())
+}

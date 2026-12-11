@@ -611,6 +611,27 @@ pub(super) fn descriptor_of(event: &Event) -> RoomResult<ScenarioRoomDescriptorV
     ScenarioRoomDescriptorV1::from_payload(event.payload.as_slice()).map_err(RoomStoreErrorV1::from)
 }
 
+/// The erasure generation the Event at `seq` of `timeline` reads under.
+fn event_generation(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+    seq: Seq,
+) -> RoomResult<ErasureReferenceV1> {
+    let range = SeqRange {
+        from: seq,
+        to: Some(seq),
+    };
+    let bounds = EventReadBounds::new(
+        MAX_ROOM_DESCRIPTOR_BYTES_V1,
+        ROOM_REVISION_EVENT_TYPE.len(),
+        0,
+        1,
+    );
+    host.read_fenced(|sender| sender.read_bounded_at_generation(timeline, range, bounds, None))
+        .map(|(_, generation)| generation)
+        .map_err(RoomStoreErrorV1::from)
+}
+
 /// A revision Event with its commit's cursor generation and the mode
 /// binding it was produced under: the profile the binding history names for
 /// the epoch the commit recorded.
@@ -619,20 +640,7 @@ fn stored(
     timeline: TimelineId,
     event: &Event,
 ) -> RoomResult<StoredRoomRevisionV1> {
-    let range = SeqRange {
-        from: event.seq,
-        to: Some(event.seq),
-    };
-    let bounds = EventReadBounds::new(
-        MAX_ROOM_DESCRIPTOR_BYTES_V1,
-        ROOM_REVISION_EVENT_TYPE.len(),
-        0,
-        1,
-    );
-    let generation = host
-        .read_fenced(|sender| sender.read_bounded_at_generation(timeline, range, bounds, None))
-        .map(|(_, generation)| generation)
-        .map_err(RoomStoreErrorV1::from);
+    let generation = event_generation(host, timeline, event.seq);
     let binding = host.gateway_mode_binding();
     let produced_under = binding
         .load_commit_epoch(timeline, event.seq)
@@ -718,3 +726,7 @@ fn create_root(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_tests;

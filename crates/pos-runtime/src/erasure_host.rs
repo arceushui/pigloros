@@ -2094,6 +2094,7 @@ pub struct ErasureExecutionHostV1 {
     state: HostStateV1,
     fence_readiness: Option<pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1>,
     consent_read_authority: Option<ConsentAuthority>,
+    consent_read_required: bool,
     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
     consent_revocation_signer: Option<GatewayRevocationSignerV1>,
     #[cfg(test)]
@@ -2181,8 +2182,9 @@ impl ErasureExecutionHostV1 {
             recovery_limits: ErasureRecoveryLimitsV1::compiled_maximum(),
             state: HostStateV1::Closed,
             fence_readiness: None,
-            #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
             consent_read_authority: None,
+            consent_read_required: false,
+            #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
             consent_revocation_signer: None,
             #[cfg(test)]
             fail_inventory_publication: false,
@@ -2897,7 +2899,12 @@ impl ErasureExecutionHostV1 {
         self.store
             .host_store()
             .bind_consent_authority(permit)
-            .map_store_error()
+            .map_store_error()?;
+        self.consent_read_required = matches!(
+            permit.origin(),
+            pos_core::ConsentAuthorityOriginV1::Leased(_)
+        );
+        Ok(())
     }
 
     /// Install one complete inventory before any protected sender is granted.

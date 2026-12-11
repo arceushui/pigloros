@@ -3,7 +3,7 @@
 use super::{
     ConsentSnapshotReadErrorV1, ErasureExecutionHostV1, ErasureHostErrorV1, ErasureReadSenderV1,
 };
-use pos_core::ConsentAuthority;
+use pos_core::{ConsentAuthority, ConsentAuthorityErrorV1};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::Duration;
 
@@ -22,12 +22,15 @@ impl ErasureExecutionHostV1 {
     ///
     /// # Errors
     /// The refusals of [`ErasureReadSenderV1::with_consent_snapshot`]; with
-    /// no authority bound, a stale host or the failure of `read`.
+    /// no authority bound, a stale host or the failure of `read`. A host bound
+    /// to a leased consent permit with no read authority refuses every read as
+    /// quarantined.
     pub fn read_fenced<T>(
         &mut self,
         read: impl FnOnce(&mut ErasureReadSenderV1<'_>) -> Result<T, ErasureHostErrorV1>,
     ) -> Result<T, ConsentSnapshotReadErrorV1<ErasureHostErrorV1>> {
         let authority = self.consent_read_authority.clone();
+        let required = self.consent_read_required;
         let mut sender = self
             .read_sender()
             .map_err(ConsentSnapshotReadErrorV1::Host)?;
@@ -35,6 +38,9 @@ impl ErasureExecutionHostV1 {
             Some(authority) => {
                 sender.with_consent_snapshot(&authority, &mut std::thread::sleep, read)
             }
+            None if required => Err(ConsentSnapshotReadErrorV1::Authority(
+                ConsentAuthorityErrorV1::Quarantined,
+            )),
             None => read(&mut sender).map_err(ConsentSnapshotReadErrorV1::Read),
         }
     }

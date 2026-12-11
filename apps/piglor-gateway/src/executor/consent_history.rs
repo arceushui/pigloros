@@ -1,5 +1,6 @@
 //! The worker side of the verified consent history read.
 
+use super::consent_read::snapshot_core_error;
 use super::{
     host_error_to_core, send_store_result, ExecutorState, ExecutorStore, StoreExecutorError,
     WorkerCommandV1,
@@ -144,11 +145,7 @@ fn contained(error: &CoreError) -> CoreError {
 }
 
 fn snapshot_error_to_core(error: ConsentSnapshotReadErrorV1<CoreError>) -> CoreError {
-    match error {
-        ConsentSnapshotReadErrorV1::Host(error) => host_error_to_core(error),
-        ConsentSnapshotReadErrorV1::Authority(refusal) => CoreError::ConsentAuthority(refusal),
-        ConsentSnapshotReadErrorV1::Read(error) => error,
-    }
+    snapshot_core_error(error, std::convert::identity)
 }
 
 fn sender_history(

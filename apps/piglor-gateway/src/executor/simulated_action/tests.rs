@@ -11,7 +11,6 @@ use pos_core::{
 use pos_store::StoreConfig;
 
 use super::*;
-use crate::executor::consent_read::fixtures as consent_fixtures;
 use crate::mode_profile::{test_bound_host, GatewayModeProfileIdV1};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -440,30 +439,13 @@ fn an_unreadable_committed_event_is_unavailable() -> TestResult {
     Ok(())
 }
 
-fn shaped_factual_text(host: &mut ErasureExecutionHostV1) -> String {
-    consent_fixtures::error_text(shaped_factual(host, TimelineId::new(), EntityId::new()))
-}
-
-fn last_action_text(host: &mut ErasureExecutionHostV1) -> String {
-    let read = last_simulated_action(host, TimelineId::new(), EntityId::new(), &mut || {
-        Duration::ZERO
-    });
-    consent_fixtures::error_text(read)
-}
-
-fn assert_fenced_read(call: consent_fixtures::CallV1<'_>) -> TestResult {
-    let none = &consent_fixtures::no_prepare;
-    assert_eq!(consent_fixtures::sqlite_outcomes(none, call)?, [true; 3]);
-    assert!(consent_fixtures::memory_serves(none, call)?);
-    Ok(())
-}
-
 #[test]
-fn the_factual_shape_is_read_inside_the_consent_snapshot() -> TestResult {
-    assert_fenced_read(&shaped_factual_text)
-}
-
-#[test]
-fn the_last_action_is_read_inside_the_consent_snapshot() -> TestResult {
-    assert_fenced_read(&last_action_text)
+fn a_fenced_read_refusal_keeps_its_kind_in_the_commit_error() {
+    let refusal = FencedReadErrorV1::Authority(pos_core::ConsentAuthorityErrorV1::Busy);
+    assert!(matches!(
+        commit_read_error(refusal),
+        SimulatedCommitErrorV1::Action(ActionCommandError::Executor(StoreExecutorError::Store(
+            pos_core::CoreError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::Busy)
+        )))
+    ));
 }
