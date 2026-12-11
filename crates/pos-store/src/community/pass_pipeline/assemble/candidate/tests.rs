@@ -23,6 +23,7 @@ use crate::community::pass_candidate::{CommunityCandidateRecordV1, CommunityReco
 use crate::community::pass_publish::tests::{Case, OPERATION};
 use crate::community::pass_record::CommunityPassStatusV1;
 use crate::community::private_hash::private_digest;
+use crate::community::sealer::SealedMetadataV1;
 use crate::community::{
     CommunityFixtureWorkerV1, CommunityPassHostV1, CommunityPassMemberSuppliedV1,
     CommunityPassProgressV1, CommunityPassRunOutcomeV1, CommunityPassWorkerOutputV1,
@@ -36,22 +37,34 @@ type Schema = pos_core::community_lifecycle::CommunityMetadataSchemaV1;
 /// What the borrowed supplied members point into.
 pub(in crate::community) struct Parts<'a> {
     bindings: Vec<CommunityMemberBindingV1<'a>>,
-    closures: Vec<CommunitySourceClosureV1<'static>>,
+    closures: Vec<CommunitySourceClosureV1<'a>>,
     outputs: Vec<CommunityPassWorkerOutputV1>,
     heights: Vec<[u64; 1]>,
     outcome_horizon: u64,
 }
 
-/// The graph counts of the initialization's own CGR1.
-fn initial_graph_counts(domain: &MemoryCommunityDomainV1) -> Fallible<CommunityGraphCountsV1> {
-    let generation = domain.pass_read(target())?.generation;
+fn is_graph_root(sealed: &SealedMetadataV1) -> bool {
+    schema_of(sealed).is_ok_and(|schema| schema == Schema::Cgr1)
+}
+
+/// The plaintext of the initialization's own CGR1.
+fn initial_graph_root(
+    domain: &MemoryCommunityDomainV1,
+    generation: [u8; 16],
+) -> Fallible<Zeroizing<Vec<u8>>> {
     let (committed, key) = domain.admitting_initialization(target(), generation)?;
     let sealed = committed
         .records
         .iter()
-        .find(|sealed| schema_of(sealed).is_ok_and(|schema| schema == Schema::Cgr1))
+        .find(|sealed| is_graph_root(sealed))
         .ok_or("a graph root")?;
-    let bytes = domain.open_sealed(key, sealed)?.1;
+    Ok(domain.open_sealed(key, sealed)?.1)
+}
+
+/// The graph counts of the initialization's own CGR1.
+fn initial_graph_counts(domain: &MemoryCommunityDomainV1) -> Fallible<CommunityGraphCountsV1> {
+    let generation = domain.pass_read(target())?.generation;
+    let bytes = initial_graph_root(domain, generation)?;
     Ok(CommunityGraphRootV1::from_canonical_cbor(&bytes)?
         .as_input()
         .graph_counts)
@@ -105,20 +118,18 @@ const NEW_KEYS: u64 = 3;
 const INPUT_HEIGHTS: [u64; 2] = [5, 7];
 
 /// The closure of each member, over the one step input its Reserve bound.
-fn closures_of(
+fn closures_of<'r>(
     generation: [u8; 16],
-    refs: &[CommunityTypedInputRefV1<'static>],
-) -> Fallible<Vec<CommunitySourceClosureV1<'static>>> {
+    refs: &'r [CommunityTypedInputRefV1<'static>],
+) -> Fallible<Vec<CommunitySourceClosureV1<'r>>> {
     (0_u8..2)
         .zip(refs)
         .map(|(at, input)| {
-            let inputs: &'static [CommunityTypedInputRefV1<'static>] =
-                Box::leak(Box::new([*input]));
             Ok(CommunitySourceClosureV1::new(
                 CommunitySourceClosureInputV1 {
                     timeline: target(),
                     generation,
-                    inputs: CommunityTypedInputRefsV1::from_references(inputs),
+                    inputs: CommunityTypedInputRefsV1::from_references(std::slice::from_ref(input)),
                     source_scope_union_digest: hash(0x36 + at),
                 },
             )?)
@@ -260,24 +271,23 @@ pub(in crate::community) fn finishing(
     reserved(&roster, &mut case, check)
 }
 
-fn reserved(
-    roster: &Roster,
-    case: &mut Case<'_>,
-    check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
-) -> TestResult {
-    case.install(HORIZON, HORIZON);
-    let generation = case.domain.world.domain.pass_read(target())?.generation;
+/// One registered native input per member, which the Reserve binds and the
+/// member's closure names.
+fn registered_refs(case: &mut Case<'_>) -> Fallible<Vec<CommunityTypedInputRefV1<'static>>> {
     let incarnation = case.domain.world.domain.store_incarnation();
-    let refs = (0_u32..2)
+    (0_u32..2)
         .map(|at| {
-            register(
-                case,
-                CommunityTypedInputRefV1::Native(node_of(incarnation, 60 + at)?.reference()),
-            )
+            let node = node_of(incarnation, 60 + at)?;
+            register(case, CommunityTypedInputRefV1::Native(node.reference()))
         })
-        .collect::<Fallible<Vec<_>>>()?;
-    let closures = closures_of(generation, &refs)?;
-    let scene = Scene {
+        .collect()
+}
+
+fn scene_over(
+    refs: &[CommunityTypedInputRefV1<'static>],
+    closures: &[CommunitySourceClosureV1<'_>],
+) -> Scene {
+    Scene {
         refs: vec![refs[0]],
         alt: vec![refs[1]],
         roots: closures
@@ -285,15 +295,24 @@ fn reserved(
             .map(|closure| *closure.digest().as_bytes())
             .collect(),
         ..Scene::standard()
-    };
+    }
+}
+
+fn run_scene(case: &mut Case<'_>, scene: &Scene) -> TestResult {
     let mut worker = CommunityFixtureWorkerV1::new();
-    let outcome = drive_reused(case, &scene, &mut worker)??;
+    let outcome = drive_reused(case, scene, &mut worker)??;
     assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
-    let domain = &case.domain.world.domain;
-    let digests = member_digests(domain)?;
-    let bytes = binding_bytes(domain, generation)?;
-    let parts = Parts {
-        bindings: bindings_of(&bytes, &roster.implementation, &digests)?,
+    Ok(())
+}
+
+fn parts_of<'a>(
+    domain: &MemoryCommunityDomainV1,
+    roster: &'a Roster,
+    (bytes, digests): (&'a [Zeroizing<Vec<u8>>], &[Hash]),
+    closures: Vec<CommunitySourceClosureV1<'a>>,
+) -> Fallible<Parts<'a>> {
+    Ok(Parts {
+        bindings: bindings_of(bytes, &roster.implementation, digests)?,
         closures,
         outputs: vec![output(0), output(1)],
         heights: INPUT_HEIGHTS.iter().map(|height| [*height]).collect(),
@@ -301,7 +320,38 @@ fn reserved(
             .pass_reservation(target(), OPERATION)
             .ok_or("a reservation")?
             .evidence_not_after_micros,
-    };
+    })
+}
+
+fn reserved(
+    roster: &Roster,
+    case: &mut Case<'_>,
+    check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
+) -> TestResult {
+    case.install(HORIZON, HORIZON);
+    let generation = case.domain.world.domain.pass_read(target())?.generation;
+    let refs = registered_refs(case)?;
+    let closures = closures_of(generation, &refs)?;
+    let scene = scene_over(&refs, &closures);
+    run_scene(case, &scene)?;
+    finished(roster, case, (generation, closures, scene), check)
+}
+
+fn finished<'a>(
+    roster: &'a Roster,
+    case: &mut Case<'_>,
+    (generation, closures, scene): ([u8; 16], Vec<CommunitySourceClosureV1<'a>>, Scene),
+    check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
+) -> TestResult {
+    let domain = &case.domain.world.domain;
+    let digests = member_digests(domain)?;
+    let bytes = binding_bytes(domain, generation)?;
+    let parts = parts_of(
+        domain,
+        roster,
+        (bytes.as_slice(), digests.as_slice()),
+        closures,
+    )?;
     let steps = members_of(&digests, &scene)?;
     check(case, &parts, &steps)
 }
