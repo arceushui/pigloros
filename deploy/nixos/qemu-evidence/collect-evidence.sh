@@ -154,6 +154,11 @@ DEVICE_POLLS=60
 # file that the judge reads (scripts/check_provider_conformance.py MAX_EVIDENCE_BYTES).
 STAGE_POLLS=1200
 EVIDENCE_LIMIT=65536
+# The most bytes of the case's runtime and attempt unit journal that execute-stderr keeps: the
+# newest lines, which show the path that failed.
+JOURNAL_LIMIT=16384
+# The room that execute-stderr keeps for the stager's status line.
+STATUS_LINE_LIMIT=32
 
 # The provider's empty private runtime directories, as its startup leaves them.
 provision_runtime() {
@@ -598,8 +603,8 @@ case_options() { # ID
 # Move the act rows a driver appended to the report into the case's own act-report, so that the
 # report keeps only the rows of the exchange. No act row leaves no act-report.
 split_act_report() { # DIR
-  awk -F '\t' '$1 == "act" || $1 == "broker" || $1 == "revoke"' "$1/execute-report" >"$1/act-report"
-  awk -F '\t' '$1 != "act" && $1 != "broker" && $1 != "revoke"' "$1/execute-report" >"$1/execute-report.rows"
+  awk -F '\t' '$1 == "act" || $1 == "sca1" || $1 == "broker" || $1 == "revoke"' "$1/execute-report" >"$1/act-report"
+  awk -F '\t' '$1 != "act" && $1 != "sca1" && $1 != "broker" && $1 != "revoke"' "$1/execute-report" >"$1/execute-report.rows"
   mv -- "$1/execute-report.rows" "$1/execute-report"
   [[ -s $1/act-report ]] || rm -- "$1/act-report"
 }
@@ -686,13 +691,14 @@ keep_diagnostics_with_first_attempt() { # DIR
 provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS ARGUMENT...
   local ceilings=("${@:2:5}") attempts="$7" arguments=("${@:8}")
   local dir="provider-cases/$1" fifo="${STAGE_FIFO}" report exports control line pid main_pid
-  local status=0 execute=0 start since before option defect concurrent="" binary driver_runs=0
+  local status=0 execute=0 start since before began option defect concurrent="" binary driver_runs=0
   # The id names a directory, and the judge refuses any other name.
   if [[ ! $1 =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
     printf 'provider_case: %q is not a case id\n' "$1" >&2
     return 1
   fi
   mkdir -p "${dir}"
+  began="$(date +%s.%6N)"
   IFS=$'\t' read -r option defect < <(case_options "$1") || true
   # A case of several attempts runs them all against one runtime: each attempt gets its own export
   # directory, and the driver runs them at once.
@@ -777,17 +783,17 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   exec {control}>&-
   wait "${pid}" || status=$?
   # What the runtime and attempt units said, to read a case that ended before it ran (the judge
-  # reads none of this file); the last 300 lines of them are enough.
+  # reads none of this file). A noisy stderr is cut first, so that it cannot push out the newest
+  # journal lines or the stager's status line.
+  cap_evidence "${dir}/execute-stderr" $((EVIDENCE_LIMIT - JOURNAL_LIMIT - STATUS_LINE_LIMIT))
   journalctl --sync || true
-  { journalctl --boot --no-pager --output=short-monotonic --unit="${RUNTIME_UNIT}.service" \
-    --unit='pigloros-attempt-*' || true; } | tail -n 300 >>"${dir}/execute-stderr"
-  # The stdout and stderr of the runtime and attempt units.
-  { journalctl --boot --no-pager --output=cat _TRANSPORT=stdout \
+  { journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
     --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
-    | tail -n 2000 >"${dir}/runtime-output"
-  cap_evidence "${dir}/runtime-output"
-  # Cut first, so that a noisy stderr cannot lose the stager's status line.
-  cap_evidence "${dir}/execute-stderr"
+    | tail -n 300 | tail -c "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
+  # The newest stdout and stderr of the runtime and attempt units.
+  { journalctl --boot --since="@${began}" --no-pager --output=cat _TRANSPORT=stdout \
+    --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
+    | tail -n 2000 | tail -c "${EVIDENCE_LIMIT}" >"${dir}/runtime-output"
   printf 'stager exit status %s\n' "${status}" >>"${dir}/execute-stderr"
   rm -- "${fifo}"
   if [[ -n ${concurrent} ]]; then

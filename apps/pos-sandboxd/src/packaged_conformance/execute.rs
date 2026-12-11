@@ -24,7 +24,8 @@
 //! The control options `--cancel-before-release` and `--cancel-running` send a cancellation
 //! request, and `--revoke-running` revokes the provider and sends none. Each reports the plain
 //! rows above followed by the row `act<TAB>ACT<TAB>delivered`, which the guest collector moves
-//! to its own file. `--revoke-running` adds the row
+//! to its own file. A cancellation adds the row `sca1<TAB>recorded` when the provider's
+//! authenticated SCA1 arrived before its answer. `--revoke-running` adds the row
 //! `revoke<TAB>AGR1<TAB>RCU1_REQUEST<TAB>RCA1_DIGEST<TAB>cancelled`, which binds the
 //! cancellation to the revocation request and its authenticated acknowledgement.
 //!
@@ -554,13 +555,24 @@ fn control_execution<Host: Environment>(
         host.wait_for_started_adapter(unit, exchanged)
     };
     match control {
-        ControlCase::CancelBeforeRelease => cancel::execute_before_release(exchange, input)
-            .map(|execution| ("cancel-before-release", execution, Vec::new())),
+        ControlCase::CancelBeforeRelease => {
+            cancel::execute_before_release(exchange, input).map(|(execution, recorded)| {
+                ("cancel-before-release", execution, recorded_rows(recorded))
+            })
+        }
         ControlCase::CancelRunning => cancel::execute(exchange, input, wait)
-            .map(|execution| ("cancel", execution, Vec::new())),
+            .map(|(execution, recorded)| ("cancel", execution, recorded_rows(recorded))),
         ControlCase::RevokeRunning => revoke::execute(exchange, admitted, input, wait)
             .map(|(execution, revoked)| ("revoke", execution, vec![revoked.row()])),
     }
+}
+
+/// The row that shows the provider acknowledged the recorded cancellation before it answered.
+fn recorded_rows(recorded: bool) -> Vec<String> {
+    recorded
+        .then(|| "sca1\trecorded".to_owned())
+        .into_iter()
+        .collect()
 }
 
 fn run_admission<Host: Environment>(
@@ -830,7 +842,9 @@ fn run_signed(
         job: *job,
     };
     match action {
-        SignedCase::Cancel => cancel::execute(&exchange, &mut input, wait),
+        SignedCase::Cancel => {
+            cancel::execute(&exchange, &mut input, wait).map(|(execution, _)| execution)
+        }
         SignedCase::FailInput => input_failure::execute(client, admitted, grant, job, input),
         SignedCase::SignalAdapter => {
             released::execute(&exchange, &mut input, wait, |process, _, _, _| {
