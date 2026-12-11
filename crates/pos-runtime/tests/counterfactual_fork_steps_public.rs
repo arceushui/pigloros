@@ -128,6 +128,19 @@ impl Driver for FixtureDriver {
     }
 }
 
+/// A Driver registered without an output policy, which stages nothing.
+struct SilentDriver;
+
+impl Driver for SilentDriver {
+    fn name(&self) -> &'static str {
+        "silent"
+    }
+
+    fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
+        Ok(StepOutput::empty())
+    }
+}
+
 /// A registry restored over a root and handed the Fork cut at its head.
 struct World {
     registry: PluginRegistry,
@@ -194,6 +207,12 @@ fn register(registry: &mut PluginRegistry, id: u128, driver: FixtureDriver) -> T
 }
 
 fn world() -> TestResult<World> {
+    world_with(false)
+}
+
+/// A world whose registry also holds the Driver without an output policy
+/// when `silent` is set.
+fn world_with(silent: bool) -> TestResult<World> {
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     let mut store = MemoryStore::new();
     store.bind_erasure_gate(Arc::clone(&gate))?;
@@ -205,6 +224,9 @@ fn world() -> TestResult<World> {
     let mut registry = PluginRegistry::new().with_erasure_gate(gate);
     register(&mut registry, 0x7101, lead_driver(&fail, &fault, &lead))?;
     register(&mut registry, 0x7102, tail_driver(&tail))?;
+    if silent {
+        registry.register_driver(Box::new(SilentDriver))?;
+    }
     registry.compose_non_participant_drivers()?;
     let cut = store.logical_head(root)?;
     let events = store.read(root, SeqRange::bounded(Seq::from_u64(1), cut))?;
@@ -338,5 +360,18 @@ fn an_abort_that_panics_fails_the_call_and_poisons_the_registry() -> TestResult 
     assert!(matches!(error, RuntimeError::DriverAbortPanicked { ref name } if name == "lead"));
     let next = world.step().err().ok_or("the registry is poisoned")?;
     assert!(matches!(next, RuntimeError::DriverCommitPanicked { ref name } if name == "lead"));
+    Ok(())
+}
+
+#[test]
+fn a_driver_without_an_output_policy_declares_a_zero_identity_and_no_authority() -> TestResult {
+    let mut world = world_with(true)?;
+    let steps = world.step()?;
+    assert_eq!(steps.len(), 3);
+    let silent = &steps[2];
+    assert_eq!(silent.scheduler_position, 3);
+    assert_eq!(silent.policy_identity, Hash::zero());
+    assert_eq!(silent.output_authorities, Vec::new());
+    assert_eq!(silent.output, StepOutput::empty());
     Ok(())
 }

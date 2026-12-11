@@ -13,6 +13,7 @@ use pos_core::ids::{EntityId, EventId};
 use pos_core::output_policy::{
     OutputAuthorityV1, OutputDeclarationV1, OutputFidelityV1, OutputPolicyInputV1, OutputPolicyV1,
 };
+use pos_core::EventDraft;
 use pos_core::{
     factual_history_content_digest, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1,
     FactualEventRefV1, FidelityBudgetV1, PluginCpuReservationV1, WorkloadProfileV1,
@@ -20,7 +21,7 @@ use pos_core::{
 
 use super::test_ext::TestValueExt;
 use super::*;
-use crate::driver::ObservationView;
+use crate::driver::{DeclaredOutputV1, ObservationView};
 
 pub(super) type Seen = Arc<Mutex<Vec<u64>>>;
 
@@ -416,6 +417,58 @@ pub(super) fn ephemeral_policy(plugin_id: PluginId) -> (OutputPolicyV1, Executab
     })
     .test_ok();
     (policy, budget)
+}
+
+/// A Driver that emits one draft of the Ephemeral-declared type.
+struct EphemeralEmitter;
+
+impl Driver for EphemeralEmitter {
+    fn name(&self) -> &'static str {
+        "emitter"
+    }
+
+    fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
+        let draft = EventDraft::new(
+            EntityId::new(),
+            Kind::new(EPHEMERAL),
+            CanonicalBytes::from_static(b"payload"),
+        );
+        let output = DeclaredOutputV1 {
+            draft,
+            direct_inputs: Vec::new(),
+        };
+        Ok(StepOutput::declared(Vec::new(), vec![output]))
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_step_declares_an_ephemeral_output_as_ephemeral() {
+    let mut registry = gated_registry();
+    let plugin_id = PluginId::new();
+    let (policy, budget) = ephemeral_policy(plugin_id);
+    registry
+        .register_test_driver_with_output_policy(
+            plugin_id,
+            "test",
+            policy,
+            budget,
+            Box::new(EphemeralEmitter),
+        )
+        .test_ok();
+    registry.compose_non_participant_drivers().test_ok();
+    let timeline = TimelineId::new();
+    let events = plain_events(1, 1);
+    let ancestry = root_ancestry(timeline);
+    let steps = registry
+        .step_fork_drivers(timeline, &ancestry, Seq::from_u64(1), &events)
+        .test_ok();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].output.outputs.len(), 1);
+    assert_eq!(
+        steps[0].output_authorities,
+        vec![OutputAuthorityV1::Ephemeral]
+    );
 }
 
 /// Register an Ephemeral-declared producer of `EPHEMERAL` events.
