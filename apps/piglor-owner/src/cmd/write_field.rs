@@ -184,25 +184,36 @@ fn latest(
 fn retry_identity(target: &Target<'_>, predecessor: Option<EventId>) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key(RETRY_IDENTITY_CONTEXT);
     hasher.update(&target.subject.inner().to_bytes());
-    hasher.update(&[u8::try_from(target.tag.len()).unwrap_or(u8::MAX)]);
+    hasher.update(&[low_byte(target.tag.len())]);
     hasher.update(target.tag.as_bytes());
     hasher.update(&predecessor.map_or([0; 17], |event| {
         let mut marked = [1; 17];
         marked[1..].copy_from_slice(&event.inner().to_bytes());
         marked
     }));
-    hasher.update(
-        &u32::try_from(target.plaintext.len())
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
+    hasher.update(&low_u32_be(target.plaintext.len()));
     hasher.update(target.plaintext);
     let identity = *hasher.finalize().as_bytes();
     hasher.zeroize();
     identity
 }
 
+/// The low byte of a length; the registered tags are far shorter than 256.
+const fn low_byte(length: usize) -> u8 {
+    let [.., low] = length.to_be_bytes();
+    low
+}
+
+/// The low four big-endian bytes of a length; the input limit keeps plaintext
+/// lengths far below 2^32.
+const fn low_u32_be(length: usize) -> [u8; 4] {
+    let [.., one, two, three, four] = length.to_be_bytes();
+    [one, two, three, four]
+}
+
 /// Whether two byte strings are equal, without an early exit on the content.
+///
+/// Only the content comparison is constant-time; the length is not hidden.
 fn same_bytes(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len()
         && left
