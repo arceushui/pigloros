@@ -25,6 +25,8 @@ use crate::host::bridge;
 use crate::session::Session;
 use crate::subject::{self, Signer};
 
+const RETRY_IDENTITY_CONTEXT: &str = "pigloros/owner-write-field-retry/v1";
+
 /// The subject, Timeline, epoch and value of one field write.
 struct Target<'a> {
     subject: EntityId,
@@ -133,6 +135,9 @@ fn append(
 
 /// Whether the field's latest value, when there is one, is the plaintext.
 ///
+/// The decrypted value is compared in constant time and wiped when the
+/// comparison ends.
+///
 /// A failed read counts as not current, which is deliberate: the append is
 /// bound to the correct predecessor, so the worst case is one more identical
 /// Event after a transient read failure.
@@ -152,7 +157,7 @@ fn already_current(
             )
             .ok()
         })
-        .is_some_and(|stored| stored.as_slice() == target.plaintext)
+        .is_some_and(|stored| same_bytes(&stored, target.plaintext))
 }
 
 /// The latest value of the field, which is `None` before the first one.
@@ -171,29 +176,40 @@ fn latest(
 
 /// The identity under which a retry of the same write is recognized.
 ///
-/// It covers the subject, the tag, the predecessor (a marker when there is
-/// none) and the plaintext, each of variable length behind a fixed-width length.
-/// The plaintext passes through the hasher, which is wiped before it drops; the
-/// stack copies the compiler may make of it cannot be wiped.
+/// It is a domain-separated keyed derivation over the subject, the tag, the
+/// predecessor (a marker when there is none) and the plaintext, each of variable
+/// length behind a fixed-width big-endian length. The plaintext passes through
+/// the hasher, which is wiped before it drops; the stack copies the compiler may
+/// make of it cannot be wiped.
 fn retry_identity(target: &Target<'_>, predecessor: Option<EventId>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = blake3::Hasher::new_derive_key(RETRY_IDENTITY_CONTEXT);
     hasher.update(&target.subject.inner().to_bytes());
-    hasher.update(&length(target.tag.len()));
+    hasher.update(&[u8::try_from(target.tag.len()).unwrap_or(u8::MAX)]);
     hasher.update(target.tag.as_bytes());
     hasher.update(&predecessor.map_or([0; 17], |event| {
         let mut marked = [1; 17];
         marked[1..].copy_from_slice(&event.inner().to_bytes());
         marked
     }));
-    hasher.update(&length(target.plaintext.len()));
+    hasher.update(
+        &u32::try_from(target.plaintext.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
     hasher.update(target.plaintext);
     let identity = *hasher.finalize().as_bytes();
     hasher.zeroize();
     identity
 }
 
-fn length(bytes: usize) -> [u8; 4] {
-    u32::try_from(bytes).unwrap_or(u32::MAX).to_le_bytes()
+/// Whether two byte strings are equal, without an early exit on the content.
+fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0_u8, |difference, (one, other)| difference | (one ^ other))
+            == 0
 }
 
 #[cfg(test)]
