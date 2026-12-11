@@ -27,10 +27,20 @@ jobs:
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov
+      # The runner's Git-bash has no unzip, which install-action needs for the
+      # covgate zip, so download the pinned release and verify its digest here.
       - name: Install coverage gate
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: covgate@0.2.0
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'covgate.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'covgate'
+          Invoke-WebRequest -Uri 'https://github.com/jesse-black/covgate/releases/download/v0.2.0/covgate-v0.2.0-x86_64-pc-windows-msvc.zip' -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($hash -ne '29d2049edbdb78e67895ab8bc13d8400dec4bd7d9de075e73f7c62466ce5a6e9') { throw "covgate checksum mismatch: $hash" }
+          Expand-Archive -Path $zip -DestinationPath $dir
+          $exe = Get-ChildItem -Path $dir -Recurse -Filter covgate.exe | Select-Object -First 1
+          if (-not $exe) { throw 'covgate.exe not found in archive' }
+          $exe.DirectoryName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       - name: Enforce the Windows unsafe inventory
         run: python scripts/check_owner_bridge_unsafe_policy.py
       - name: Lint native adapter and portable bridge
