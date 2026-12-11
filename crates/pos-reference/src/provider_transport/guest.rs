@@ -298,9 +298,10 @@ pub trait GuestExchange {
         }
     }
 
-    /// Send one SCQ1 and authenticate its SCY1, calling `sent` once the SCQ1 is written and its
-    /// write side closed, before the SCY1 is read. `sent` is not called when the SCQ1 is not
-    /// written.
+    /// Send one SCQ1 and authenticate its SCY1. `observers` are `(sent, recorded)`: `sent` is
+    /// called once the SCQ1 is written and its write side closed, before the SCY1 is read, and
+    /// not when the SCQ1 is not written; `recorded` is called once when the provider's SCA1 has
+    /// been authenticated, and not when the provider sent none.
     ///
     /// # Errors
     /// [`GuestControlError`] for an unreachable provider, a refusal, or an
@@ -312,7 +313,7 @@ pub trait GuestExchange {
         bytes: &[u8],
         accepted_spy1_digest: Option<[u8; 32]>,
         timeout: Duration,
-        sent: impl FnOnce(),
+        observers: (impl FnOnce(), impl FnOnce()),
     ) -> Result<AuthenticatedCancellation, GuestControlError>;
 
     /// Send one RCC1 and RCU1 on the control socket and authenticate the RCA1 that answers
@@ -365,7 +366,7 @@ impl GuestExchange for GuestProviderClient {
         bytes: &[u8],
         accepted_spy1_digest: Option<[u8; 32]>,
         timeout: Duration,
-        sent: impl FnOnce(),
+        observers: (impl FnOnce(), impl FnOnce()),
     ) -> Result<AuthenticatedCancellation, GuestControlError> {
         self.0
             .cancel_observing(
@@ -373,7 +374,7 @@ impl GuestExchange for GuestProviderClient {
                 request,
                 (bytes, accepted_spy1_digest),
                 timeout,
-                (sent, || {}),
+                observers,
             )
             .map_err(GuestControlError::from)
     }

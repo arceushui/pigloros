@@ -47,8 +47,10 @@ named by its id, with only these plain files:
   malformed. The part-2b collector writes it; absent means `unproven`.
 
 A control or admission case (its manifest `act` is set) adds `act-report`: the
-row `act<TAB>ACT<TAB>delivered`, ACT being the manifest's act, and for the
-broker kill also the row `broker<TAB>restarted`. Without it the case fails as
+row `act<TAB>ACT<TAB>delivered`, ACT being the manifest's act, for a cancel
+also the row `sca1<TAB>recorded` (the provider's authenticated SCA1, which
+acknowledges the recorded cancellation, arrived before its answer), and for
+the broker kill also the row `broker<TAB>restarted`. Without it the case fails as
 `no_evidence`; any other content is `malformed_evidence`. The execute report's
 `release1` row must say `absent` for a cancel before release and `present` for
 a cancel or a revoke while running, else the case fails as `release_state`. A revoke
@@ -122,6 +124,13 @@ ATTEMPT_PREFIX = "attempt-"
 
 # The release1 row an acting case's report must show, by manifest act.
 RELEASE_BY_ACT = {"cancel-before-release": "absent", "cancel": "present", "revoke": "present"}
+# The rows that follow the act row of a cancel (the provider's SCA1 arrived before its answer)
+# and of a broker kill (the restarted provider's reconciliation finished).
+ACT_CONFIRMATION = {
+    "cancel-before-release": ["sca1\trecorded"],
+    "cancel": ["sca1\trecorded"],
+    "broker-kill": ["broker\trestarted"],
+}
 MAX_NS_DIGITS = 19
 
 SINGLE_EXECUTE = "single-execute"
@@ -425,7 +434,7 @@ def _not_run(case: dict[str, Any]) -> dict[str, Any]:
 
 
 def _act_shown(act: str, agr1: str | None, rows: list[str]) -> bool:
-    """Whether `rows` show `act` delivered, and for a revoke the cancellation it caused."""
+    """Whether `rows` show `act` delivered with the confirmation its kind needs."""
     expected = [f"act\t{act}\tdelivered"]
     if act == "revoke":
         fields = rows[1].split("\t") if len(rows) == 2 else []
@@ -438,7 +447,7 @@ def _act_shown(act: str, agr1: str | None, rows: list[str]) -> bool:
             and fields[4] == "cancelled"
         )
         return rows[:1] == expected and revoke
-    return rows == expected + (["broker\trestarted"] if act == "broker-kill" else [])
+    return rows == expected + ACT_CONFIRMATION.get(act, [])
 
 
 def judge_case(
