@@ -748,6 +748,20 @@ mod cases {
         Ok(())
     }
 
+    #[test]
+    fn only_a_missing_kill_target_counts_as_vanished() {
+        assert!(kill_target_vanished(&AttemptCgroupError::KillTargetMissing));
+        assert!(kill_target_vanished(&AttemptCgroupError::KillOpen(
+            Errno::NOENT
+        )));
+        assert!(!kill_target_vanished(&AttemptCgroupError::KillOpen(
+            Errno::ACCESS
+        )));
+        assert!(!kill_target_vanished(&AttemptCgroupError::KillWrite(
+            std::io::Error::other("rejected")
+        )));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_failed_repeated_cgroup_kill_ends_the_escalation_with_its_error() -> TestResult {
         let mut fixture = Fixture::new(17)?;
