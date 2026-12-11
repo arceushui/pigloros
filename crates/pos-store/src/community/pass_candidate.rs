@@ -1586,7 +1586,6 @@ fn graph_root(
 }
 
 /// The graph the pass selects: its counts and its CGR1 roots.
-#[derive(Clone, Copy)]
 struct Graph<'r> {
     counts: CommunityGraphCountsV1,
     roots: &'r [CommunityNativeNodeReferenceV1],
