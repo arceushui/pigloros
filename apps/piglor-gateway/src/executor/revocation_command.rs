@@ -74,6 +74,12 @@ pub(super) fn revocation_draft(
     })
 }
 
+pub(super) fn unjournaled() -> CoreError {
+    CoreError::Storage(
+        "a leased consent authority needs a host with a revocation journal".to_owned(),
+    )
+}
+
 pub(super) const fn authority_error(error: StoreAuthorityError) -> ConsentAuthorityErrorV1 {
     match error {
         StoreAuthorityError::LeaseFenced => ConsentAuthorityErrorV1::LeaseFenced,
@@ -135,6 +141,20 @@ impl UnsharedPort<'_> {
             })
     }
 
+    fn append_draft(&mut self, draft: EventDraft) -> Result<ConsentRevocationAppendV1, Refusal> {
+        let result = self.append_event(draft);
+        let step = result
+            .as_ref()
+            .map(|event| {
+                ConsentRevocationAppendV1::Receipt(ConsentRevocationReceiptV1::Committed {
+                    event_id: event.id,
+                })
+            })
+            .map_err(|_| Refusal::Indeterminate);
+        self.outcome = Some(result);
+        step
+    }
+
     fn reply(
         self,
         outcome: Result<ConsentRevocationResolutionV1, Refusal>,
@@ -161,18 +181,8 @@ impl ConsentRevocationPortV1 for UnsharedPort<'_> {
         &mut self,
         pending: &PendingConsentRevocationV1,
     ) -> Result<ConsentRevocationAppendV1, Refusal> {
-        let draft = revocation_draft(pending, self.append.correlation)?;
-        let result = self.append_event(draft);
-        let step = result
-            .as_ref()
-            .map(|event| {
-                ConsentRevocationAppendV1::Receipt(ConsentRevocationReceiptV1::Committed {
-                    event_id: event.id,
-                })
-            })
-            .map_err(|_| Refusal::Indeterminate);
-        self.outcome = Some(result);
-        step
+        revocation_draft(pending, self.append.correlation)
+            .and_then(|draft| self.append_draft(draft))
     }
 
     fn catch_up(&mut self, _successor: &PendingConsentRevocationV1) -> Result<(), Refusal> {
@@ -221,9 +231,7 @@ pub(super) fn revoke_on_store(
         #[cfg(all(target_os = "linux", test))]
         return super::consent_revocation::journaled_revocation(store, append);
         #[cfg(not(all(target_os = "linux", test)))]
-        return Err(CoreError::Storage(
-            "a leased consent authority has no journaled revocation path in this build".to_owned(),
-        ));
+        return Err(unjournaled());
     }
     unshared_revocation(store, append)
 }

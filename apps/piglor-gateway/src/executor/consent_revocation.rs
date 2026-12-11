@@ -1,7 +1,9 @@
 //! The Gateway's consent revocation port over the host's journal.
 
 use super::consent_history::{host_catch_up, ConsentCatchUp};
-use super::revocation_command::{refusal_to_core, request_of, revocation_draft, RevocationAppend};
+use super::revocation_command::{
+    refusal_to_core, request_of, revocation_draft, unjournaled, RevocationAppend,
+};
 use super::{
     await_command_result, host_command_rejected, host_error_to_core, send_store_result,
     CommandLifecycle, ExecutorState, ExecutorStore, StoreExecutor, StoreExecutorError,
@@ -309,12 +311,6 @@ fn run_on_host(
         ConsentRevocationPublishedStateV1::Active,
     );
     port.reply(append.timeline, outcome, append.reservation)
-}
-
-fn unjournaled() -> CoreError {
-    CoreError::Storage(
-        "a leased consent authority needs a host with a revocation journal".to_owned(),
-    )
 }
 
 /// Run the revocation of a leased authority through the host's journal.
