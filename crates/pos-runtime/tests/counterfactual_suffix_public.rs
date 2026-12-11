@@ -4661,8 +4661,8 @@ fn structure(rows: &Declaration) -> Structure {
         .iter()
         .map(|node| {
             let inputs = node.input_digests().iter();
-            let causes = inputs.map(|digest| cause(&keys, *digest)).collect();
-            (node_key(node.coordinate()), causes)
+            let causes: Vec<Cause> = inputs.map(|digest| cause(&keys, *digest)).collect();
+            (node_key(node.coordinate()), sorted(causes))
         })
         .collect();
     let recorded_edges: Vec<(NodeKey, Cause)> = edges
@@ -4674,7 +4674,13 @@ fn structure(rows: &Declaration) -> Structure {
             )
         })
         .collect();
-    (recorded_nodes, recorded_edges)
+    (sorted(recorded_nodes), sorted(recorded_edges))
+}
+
+/// `rows` in a canonical order: digest order differs between worlds.
+fn sorted<T: Ord>(mut rows: Vec<T>) -> Vec<T> {
+    rows.sort();
+    rows
 }
 
 fn cause(by_digest: &BTreeMap<[u8; 32], NodeKey>, digest: Hash) -> Cause {
