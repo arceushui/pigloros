@@ -102,7 +102,9 @@ type FactsChange = fn(&mut CounterfactualFactsV1);
 /// A published-facts change with the conflict it reports.
 type FactCase = (FactsChange, InvalidationConflictV1);
 
+/// The change that advances the erasure epoch of the Fork's facts.
 const ERASURE_CHANGE: FactsChange = |facts| facts.erasure_epoch += 1;
+
 /// The committed `(entity, type, payload)` of one Event.
 type CommittedEvent = (EntityId, Kind, Vec<u8>);
 
