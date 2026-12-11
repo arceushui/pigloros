@@ -2434,6 +2434,29 @@ impl Gateway {
         }
     }
 
+    fn revocation_append_failure(&self, error: executor::StoreExecutorError) -> GatewayError {
+        match error {
+            executor::StoreExecutorError::Store(CoreError::Storage(message))
+                if message == "consent revocation fence mismatch" =>
+            {
+                GatewayError::ConsentRevocationFenceMismatch
+            }
+            executor::StoreExecutorError::Store(CoreError::Storage(message))
+                if message == executor::CONSENT_REVOCATION_ALREADY_RECORDED =>
+            {
+                GatewayError::ConsentRevocationAlreadyRecorded
+            }
+            executor::StoreExecutorError::Store(CoreError::Storage(message))
+                if message == "event limit reached" =>
+            {
+                GatewayError::EventLimitReached {
+                    maximum: self.limits.max_events_per_timeline,
+                }
+            }
+            other => self.fence_consent_append_failure(other),
+        }
+    }
+
     /// Map a failed consent append, quarantining the authority when the
     /// store's lease fence refused it.
     fn fence_consent_append_failure(&self, error: executor::StoreExecutorError) -> GatewayError {
@@ -3263,25 +3286,8 @@ impl Gateway {
             )
             .await
         {
-            Err(executor::StoreExecutorError::Store(CoreError::Storage(message)))
-                if message == "consent revocation fence mismatch" =>
-            {
-                return Err(GatewayError::ConsentRevocationFenceMismatch)
-            }
-            Err(executor::StoreExecutorError::Store(CoreError::Storage(message)))
-                if message == executor::CONSENT_REVOCATION_ALREADY_RECORDED =>
-            {
-                return Err(GatewayError::ConsentRevocationAlreadyRecorded)
-            }
-            Err(executor::StoreExecutorError::Store(CoreError::Storage(message)))
-                if message == "event limit reached" =>
-            {
-                return Err(GatewayError::EventLimitReached {
-                    maximum: self.limits.max_events_per_timeline,
-                })
-            }
             Ok(event) => event,
-            Err(error) => return Err(self.fence_consent_append_failure(error)),
+            Err(error) => return Err(self.revocation_append_failure(error)),
         };
         self.enqueue_consent_cleanup(scope).await;
         #[cfg(not(test))]
