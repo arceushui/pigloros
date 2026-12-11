@@ -2,6 +2,8 @@
 //! over: the generation, the selected head, the counters and the progress
 //! records the sealed initialization and the Committed passes hold.
 
+use std::collections::BTreeMap;
+
 use pos_core::community_lifecycle::{
     CommunityGenerationAdmissionV1, CommunityGraphRootV1, CommunityHostProgressV1,
     CommunityInitializationRequestV1, CommunityLifecycleErrorV1 as Error,
@@ -250,12 +252,12 @@ fn member_views(chain: &[Opened]) -> Result<Vec<CommunityPassMemberViewV1>, Erro
             CommunityMemberProgressV1::from_canonical_cbor(bytes).map(|record| {
                 let fields = record.as_input();
                 (
-                    fields.member_binding_digest,
+                    *fields.member_binding_digest.as_bytes(),
                     fields.last_step_simulation_time,
                 )
             })
         })
-        .collect::<Result<Vec<_>, Error>>();
+        .collect::<Result<BTreeMap<_, _>, Error>>();
     progress.and_then(|progress| {
         last_of(chain, Schema::Cgi1)
             .and_then(CommunityInitializationRequestV1::from_canonical_cbor)
@@ -267,10 +269,9 @@ fn member_views(chain: &[Opened]) -> Result<Vec<CommunityPassMemberViewV1>, Erro
                     .map(|digest| CommunityPassMemberViewV1 {
                         member_binding_digest: digest,
                         last_step_simulation_time: progress
-                            .iter()
-                            .rev()
-                            .find(|(member, _)| *member == digest)
-                            .and_then(|(_, time)| *time),
+                            .get(digest.as_bytes())
+                            .copied()
+                            .flatten(),
                     })
                     .collect()
             })
