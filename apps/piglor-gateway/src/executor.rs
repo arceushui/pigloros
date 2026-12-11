@@ -35,8 +35,8 @@ use pos_core::{
     OwnTracksIngressStore,
 };
 use pos_runtime::{
-    ErasureExecutionHostV1, ErasureHostStatusV1, HumanActionAdmissionErrorV1, HumanActionReceiptV1,
-    PluginRegistry,
+    ErasureExecutionHostV1, ErasureHostStatusV1, ErasureReadSenderV1, HumanActionAdmissionErrorV1,
+    HumanActionReceiptV1, PluginRegistry,
 };
 use pos_store::{
     ForkAdmissionAuthoritySessionV1, ForkDeliveryClaimOutcomeV1, ForkDeliveryClaimV1,
@@ -3796,7 +3796,12 @@ fn open_action_fence(
 /// inventory is consulted only on this failure path. The caller is already
 /// authorized for this Timeline, so the distinction enumerates nothing an
 /// unauthorized caller could observe.
-#[allow(clippy::redundant_closure_for_method_calls)]
+fn known_timelines(
+    sender: &mut ErasureReadSenderV1<'_>,
+) -> Result<Vec<Timeline>, ErasureHostErrorV1> {
+    sender.timelines()
+}
+
 fn refused_action_fence(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
@@ -3805,7 +3810,7 @@ fn refused_action_fence(
     let not_found = ActionCommandError::Executor(StoreExecutorError::Store(
         CoreError::TimelineNotFound(timeline),
     ));
-    host.read_fenced(|sender| sender.timelines())
+    host.read_fenced(known_timelines)
         .map_err(fenced_action_error)
         .map(|timelines| {
             timelines

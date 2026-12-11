@@ -286,7 +286,10 @@ fn a_panicking_sqlite_read_still_closes_the_snapshot() -> TestResult {
 }
 
 type Fenced = Result<u64, Refused<ErasureHostErrorV1>>;
-#[allow(clippy::redundant_closure_for_method_calls)]
+fn sender_generation(sender: &mut ErasureReadSenderV1<'_>) -> Result<u64, ErasureHostErrorV1> {
+    sender.export_redaction_generation()
+}
+
 fn fenced_generation(
     host: &mut ErasureExecutionHostV1,
     authority: Option<ConsentAuthority>,
@@ -294,7 +297,7 @@ fn fenced_generation(
     if let Some(authority) = authority {
         host.bind_consent_read_authority(authority);
     }
-    host.read_fenced(|sender| sender.export_redaction_generation())
+    host.read_fenced(sender_generation)
 }
 
 fn fenced_refusal(error: ConsentAuthorityErrorV1) -> Fenced {

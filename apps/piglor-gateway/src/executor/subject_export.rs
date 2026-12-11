@@ -48,13 +48,14 @@ use pos_runtime::{
     export_claim_entity_v1, export_event_rows_v1, export_lifecycle_v1, export_manifest_digest_v1,
     export_manifest_ref_v1, export_member_digest_v1, export_member_ref_v1,
     subject_export_provenance_digest_v1, subject_export_request_digest_v1, ErasureExecutionHostV1,
-    ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV1, ExportDataSourceV1,
-    ExportEvaluationV1, ExportEventRowV1, ExportEventsMemberV1, ExportForkPointV1, ExportIncludeV1,
-    ExportManifestRowV1, ExportManifestV1, ExportMemberContentV1, ExportProvenanceInputV1,
-    ExportReadBudgetV1, ExportReadErrorV1, ExportRevisionMemberV1, ExportTimelineReadV1,
-    SubjectExportClassV1, SubjectExportMemberFactV1, EXPORT_READ_EVENT_OVERHEAD_V1,
-    MAX_EXPORT_BYTES_V1, MAX_EXPORT_CLAIM_BYTES_V1, MAX_EXPORT_DATA_MEMBERS_V1,
-    MAX_EXPORT_MODE_PROFILES_V1, MAX_EXPORT_READ_BYTES_V1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    ErasureReadSenderV1, ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV1,
+    ExportDataSourceV1, ExportEvaluationV1, ExportEventRowV1, ExportEventsMemberV1,
+    ExportForkPointV1, ExportIncludeV1, ExportManifestRowV1, ExportManifestV1,
+    ExportMemberContentV1, ExportProvenanceInputV1, ExportReadBudgetV1, ExportReadErrorV1,
+    ExportRevisionMemberV1, ExportTimelineReadV1, SubjectExportClassV1, SubjectExportMemberFactV1,
+    EXPORT_READ_EVENT_OVERHEAD_V1, MAX_EXPORT_BYTES_V1, MAX_EXPORT_CLAIM_BYTES_V1,
+    MAX_EXPORT_DATA_MEMBERS_V1, MAX_EXPORT_MODE_PROFILES_V1, MAX_EXPORT_READ_BYTES_V1,
+    SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 use tokio::sync::oneshot;
 
@@ -1245,9 +1246,12 @@ fn export_page_origin(
 }
 
 /// The store's redaction generation.
-#[allow(clippy::redundant_closure_for_method_calls)]
+fn sender_generation(reads: &mut ErasureReadSenderV1<'_>) -> Result<u64, ErasureHostErrorV1> {
+    reads.export_redaction_generation()
+}
+
 fn export_generation(host: &mut ErasureExecutionHostV1) -> ExportResult<u64> {
-    host.read_fenced(|reads| reads.export_redaction_generation())
+    host.read_fenced(sender_generation)
         .map_err(SubjectExportFailureV1::from)
 }
 

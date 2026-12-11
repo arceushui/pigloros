@@ -28,8 +28,9 @@ use pos_core::{
     EventId, Kind, Seq, Timeline, TimelineId,
 };
 use pos_runtime::{
-    ErasureExecutionHostV1, RoomCorrelationIdV1, ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1,
-    ScenarioRoomErrorV1, ScenarioRoomInputV1, MAX_ROOM_DESCRIPTOR_BYTES_V1,
+    ErasureExecutionHostV1, ErasureReadSenderV1, RoomCorrelationIdV1, ScenarioRoomCatalogueV1,
+    ScenarioRoomDescriptorV1, ScenarioRoomErrorV1, ScenarioRoomInputV1,
+    MAX_ROOM_DESCRIPTOR_BYTES_V1,
 };
 use tokio::sync::oneshot;
 
@@ -679,9 +680,14 @@ fn stored(
         })
 }
 
-#[allow(clippy::redundant_closure_for_method_calls)]
+fn sender_timelines(
+    sender: &mut ErasureReadSenderV1<'_>,
+) -> Result<Vec<Timeline>, ErasureHostErrorV1> {
+    sender.timelines()
+}
+
 fn host_timelines(host: &mut ErasureExecutionHostV1) -> RoomResult<Vec<Timeline>> {
-    host.read_fenced(|sender| sender.timelines())
+    host.read_fenced(sender_timelines)
         .map_err(RoomStoreErrorV1::from)
 }
 

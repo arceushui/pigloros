@@ -46,8 +46,8 @@ pub(in crate::executor) fn refusal_text<T, E: Debug>(result: Result<T, E>) -> St
         .map_or_else(String::new, |_| text)
 }
 
-#[allow(clippy::unnecessary_wraps)]
-pub(in crate::executor) fn no_prepare(_: &mut ErasureExecutionHostV1) -> TestResult {
+pub(in crate::executor) fn no_prepare(host: &mut ErasureExecutionHostV1) -> TestResult {
+    let _sender = host.read_sender()?;
     Ok(())
 }
 
