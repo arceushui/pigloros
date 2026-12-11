@@ -428,15 +428,17 @@ impl SynchronousMode {
             Self::Stage => stage::run_stage(arguments, control, report),
             Self::Execute => execute::run_execute(arguments, report),
             Self::Describe => execute::run_describe(arguments, report),
-            Self::RecoverEndpoints => {
-                if arguments.is_empty() {
-                    pos_reference::root_selector::test_support::remove_stale_provider_endpoints()
-                        .map_err(ConformanceError::from)
-                } else {
-                    Err(ConformanceError::RecoverEndpointsUsage)
-                }
-            }
+            Self::RecoverEndpoints => recover_endpoints(arguments),
         }
+    }
+}
+
+fn recover_endpoints(arguments: &[OsString]) -> Result<(), ConformanceError> {
+    if arguments.is_empty() {
+        pos_reference::root_selector::test_support::remove_stale_provider_endpoints()
+            .map_err(ConformanceError::from)
+    } else {
+        Err(ConformanceError::RecoverEndpointsUsage)
     }
 }
 
