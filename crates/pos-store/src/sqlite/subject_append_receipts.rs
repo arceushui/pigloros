@@ -66,8 +66,7 @@ const KEY_FILE_MODE: u32 = 0o100_600;
 /// `subject_owner_id` is exactly `subject:` followed by 32 lowercase hex
 /// digits (ADR-091), `request_digest` is the A2 request digest and `event_id`
 /// is the canonical upper-case ULID text of the committed Event. Receipts are
-/// never deleted. The `CHECK` constraints stand in for
-/// `STRICT`.
+/// never deleted. The `CHECK` constraints stand in for `STRICT`.
 const SUBJECT_APPEND_RECEIPTS_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSchemaTable {
     name: "subject_data_append_receipts",
     columns_query: "PRAGMA table_info(subject_data_append_receipts)",

@@ -603,41 +603,70 @@ fn the_same_request_twice_is_a_duplicate_and_spends_a_counter() -> TestResult {
     closed(store)
 }
 
-#[test]
-fn a_rerun_of_the_same_grants_after_more_than_seven_days_is_a_duplicate_for_every_grant(
-) -> TestResult {
-    const EIGHT_DAYS_MICROS: u64 = 8 * 24 * 60 * 60 * 1_000_000;
-    let mut world = world()?;
-    let mut store = world.open()?;
+fn three_grants() -> [Grant<'static>; 3] {
     let mut other_grantee = terms();
     other_grantee.grantee_id = OTHER;
-    let grants = [
+    [
         grant(0),
         grant(1),
         Grant {
             terms: other_grantee,
             ..grant(0)
         },
-    ];
-    let mut committed_ids = Vec::new();
-    for request in &grants {
-        committed_ids.push(committed(append(&mut world, &mut store, request))?.id);
-    }
-    let receipts = count(&mut store, RECEIPTS)?;
-    assert_eq!(receipts, 3);
-    assert_eq!(count(&mut store, RECEIPT_COLUMNS)?, 4);
-    assert_eq!(count(&mut store, RECEIPT_EXPIRY_COLUMNS)?, 0);
+    ]
+}
 
-    let later = WallTime::from_micros(WallTime::now().as_micros() + EIGHT_DAYS_MICROS);
+fn assert_receipt_schema(store: &mut QualifiedSqliteStoreV1) -> TestResult {
+    assert_eq!(count(store, RECEIPT_COLUMNS)?, 4);
+    assert_eq!(count(store, RECEIPT_EXPIRY_COLUMNS)?, 0);
+    Ok(())
+}
+
+fn commit_each(
+    world: &mut World,
+    store: &mut QualifiedSqliteStoreV1,
+    grants: &[Grant<'_>],
+) -> TestResult<Vec<EventId>> {
+    let mut ids = Vec::new();
+    for request in grants {
+        ids.push(committed(append(world, store, request))?.id);
+    }
+    Ok(ids)
+}
+
+fn advance_clock(store: &mut QualifiedSqliteStoreV1, micros: u64) -> TestResult {
+    let later = WallTime::from_micros(WallTime::now().as_micros() + micros);
     store.guarded(|binding| {
         binding.store().clock = Box::new(FixedAdmissionClock(later));
         Ok::<(), std::convert::Infallible>(())
     })??;
-    for (request, id) in grants.iter().zip(&committed_ids) {
+    Ok(())
+}
+
+#[test]
+fn the_receipt_table_has_no_expiry_column() -> TestResult {
+    let mut world = world()?;
+    let mut store = world.open()?;
+    commit_each(&mut world, &mut store, &three_grants())?;
+    assert_eq!(count(&mut store, RECEIPTS)?, 3);
+    assert_receipt_schema(&mut store)?;
+    closed(store)
+}
+
+#[test]
+fn a_rerun_of_the_same_grants_after_more_than_seven_days_is_a_duplicate_for_every_grant(
+) -> TestResult {
+    const EIGHT_DAYS_MICROS: u64 = 8 * 24 * 60 * 60 * 1_000_000;
+    let mut world = world()?;
+    let mut store = world.open()?;
+    let grants = three_grants();
+    let ids = commit_each(&mut world, &mut store, &grants)?;
+    advance_clock(&mut store, EIGHT_DAYS_MICROS)?;
+    for (request, id) in grants.iter().zip(&ids) {
         assert_eq!(duplicate(append(&mut world, &mut store, request))?.id, *id);
     }
     assert_eq!(count(&mut store, GRANT_EVENTS)?, 3);
-    assert_eq!(count(&mut store, RECEIPTS)?, receipts);
+    assert_eq!(count(&mut store, RECEIPTS)?, 3);
     closed(store)
 }
 
