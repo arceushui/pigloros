@@ -244,7 +244,7 @@ impl Served {
     async fn holds_the_consent_and_erasure_host_timelines(&self) -> TestResult<bool> {
         let consents = local_principal_consent_timeline();
         let roots = self.gateway.host_timelines().roots();
-        assert_eq!(roots.len(), 5, "the Erasure Host Timeline is recorded");
+        assert_eq!(roots.len(), 6, "the Erasure Host Timeline is recorded");
         let erasure_host = roots
             .iter()
             .copied()
@@ -254,6 +254,7 @@ impl Served {
                     local_principal_authority_timeline(),
                     crate::decision_preview::decision_previews_timeline(),
                     crate::subject_export::subject_exports_timeline(),
+                    crate::world_bodies::world_bodies_timeline(),
                 ]
                 .contains(root)
             })
