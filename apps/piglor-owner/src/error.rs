@@ -165,19 +165,18 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
-impl CliError {
-    /// The kind of each owner root refusal, in declaration order.
-    const ROOT_KINDS: [Self; 4] = [
-        Self::StoreUnavailable,
-        Self::ErasureFenceUnreadable,
-        Self::InterfaceUnavailable,
-        Self::SigningIdentityRefused,
-    ];
+const fn root_refusal(error: OwnerRootErrorV1) -> CliError {
+    match error {
+        OwnerRootErrorV1::StoreLockUnavailable => CliError::StoreUnavailable,
+        OwnerRootErrorV1::ErasureFenceUnreadable => CliError::ErasureFenceUnreadable,
+        OwnerRootErrorV1::InterfaceUnavailable => CliError::InterfaceUnavailable,
+        OwnerRootErrorV1::SigningIdentityRefused => CliError::SigningIdentityRefused,
+    }
 }
 
 impl From<OwnerRootErrorV1> for CliError {
     fn from(error: OwnerRootErrorV1) -> Self {
-        Self::ROOT_KINDS[error as usize]
+        root_refusal(error)
     }
 }
 
