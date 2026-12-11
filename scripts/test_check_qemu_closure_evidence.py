@@ -1863,6 +1863,15 @@ class EvidenceTests(unittest.TestCase):
             checker.check(self.evidence(), "x86_64", CERTIFICATE, FLAKE_LOCK,
                           untrusted_certificate=UNTRUSTED, reviewer_key_id="")
 
+    def test_a_zero_digest_is_reported_in_the_subject_until_a_reviewer_key_id_asks_for_the_pcr1(self):
+        def zero_digest(files):
+            zero = spm1_bytes(contract=bytes(32))
+            files.update({"guest/daemon/start/sdy1": sdy1_bytes(zero), "guest/daemon/start/spm1": zero})
+
+        verdict = checker.check(self.evidence(change=zero_digest), "x86_64", CERTIFICATE, FLAKE_LOCK,
+                                untrusted_certificate=UNTRUSTED)
+        self.assertEqual(verdict["provider_conformance"]["subject"]["public_contract_digest"], "00" * 32)
+
     def test_the_execute_evidence_is_the_selectors_own_observation(self):
         execution = self.verdict()["provider_runtime"]["start"]["execution"]
         self.assertEqual(execution, {"outcome": "Completed", "events": "11,12"})

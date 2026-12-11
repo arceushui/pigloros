@@ -4,9 +4,10 @@
 The SDY1 the provider signed at its first describe and the SPM1 it was admitted from are the
 two inputs. This module only reads them: the record layout, the self-digests and the SDY1's
 binding to the SPM1 are authenticated by `check_provider_describe`, which runs first, and no
-signature is verified here. A digest field may be zero for the same reason: PCR1 refuses a zero
-digest when the report is built. The decoder reads only the definite-length unsigned integers, byte strings, text
-strings and arrays that those records hold, and only in their shortest deterministic form.
+signature is verified here. A digest field may be zero here: PCR1 refuses a zero digest only when
+it is built, which the checker does when a reviewer key id is given. The decoder reads only the
+definite-length unsigned integers, byte strings, text strings and arrays that those records hold,
+and only in their shortest deterministic form.
 """
 
 from __future__ import annotations
@@ -90,8 +91,8 @@ def digest_field(value: object) -> bytes:
     return value
 
 
-def unsigned_fields(record: bytes, magic: str, count: int) -> tuple[list, bytes]:
-    """The unsigned array and the self-digest of a signed `[unsigned, digest, signature]` record."""
+def unsigned_fields(record: bytes, magic: str, count: int) -> list:
+    """The unsigned array of a signed `[unsigned, digest, signature]` record."""
     signed = decode(record)
     if not isinstance(signed, list) or len(signed) != 3 or not isinstance(signed[0], list):
         raise RecordError(f"{magic} is not a three element record")
@@ -101,7 +102,7 @@ def unsigned_fields(record: bytes, magic: str, count: int) -> tuple[list, bytes]
         raise RecordError(f"{magic} has no 64-byte signature")
     if len(fields) != count or fields[:2] != [magic, 1]:
         raise RecordError(f"{magic} is not a version 1 record of {count} fields")
-    return fields, signed[1]
+    return fields
 
 
 def is_capability(value: object) -> bool:
@@ -119,8 +120,8 @@ def capability_set_digest(capabilities: object) -> bytes:
 
 def conformance_subject(sdy1: bytes, spm1: bytes) -> ConformanceSubject:
     """The tested provider's digests, from its first describe and the SPM1 it names."""
-    response, _ = unsigned_fields(sdy1, "SDY1", SDY1_FIELDS)
-    manifest, _ = unsigned_fields(spm1, "SPM1", SPM1_FIELDS)
+    response = unsigned_fields(sdy1, "SDY1", SDY1_FIELDS)
+    manifest = unsigned_fields(spm1, "SPM1", SPM1_FIELDS)
     binary = digest_field(response[4])
     if digest_field(manifest[5]) != binary:
         raise RecordError("the SDY1 and the SPM1 do not name the same provider")
