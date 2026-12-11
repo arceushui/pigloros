@@ -31,6 +31,9 @@ pub(super) trait ConsentSnapshotPortV1 {
     ) -> Result<(), ConsentAuthorityErrorV1>;
 }
 
+#[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+const fn unused_backoff(_: &mut dyn FnMut(Duration)) {}
+
 impl ConsentSnapshotPortV1 for pos_store::sqlite::SqliteStore {
     fn in_consent_snapshot(
         &self,
@@ -54,7 +57,7 @@ impl ConsentSnapshotPortV1 for pos_store::sqlite::SqliteStore {
         }
         #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
         {
-            let _unused_backoff = sleep;
+            unused_backoff(sleep);
             authority.require_serving().map(|()| read(self))
         }
     }

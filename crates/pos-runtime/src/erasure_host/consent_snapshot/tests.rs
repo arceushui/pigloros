@@ -191,7 +191,7 @@ fn the_snapshot_gates_of_the_runtime_and_the_store_change_together() {
         (
             "runtime unfenced complement",
             runtime,
-            "#[cfg(not(all(target_os = \"linux\", any(test, feature = \"test-support\"))))]\n        {\n            let _unused_backoff = sleep;",
+            "#[cfg(not(all(target_os = \"linux\", any(test, feature = \"test-support\"))))]\n        {\n            unused_backoff(sleep);",
         ),
         (
             "store fence gate",
