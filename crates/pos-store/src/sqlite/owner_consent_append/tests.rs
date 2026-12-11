@@ -61,6 +61,10 @@ const OTHER: EntityId = EntityId::from_ulid(Ulid::from_bytes([0x44; 16]));
 const DOCUMENT: &[u8] = b"grants = []\n";
 const GRANT_EVENTS: &str = "SELECT count(*) FROM events WHERE event_type = 'consent.granted.v1'";
 const RECEIPTS: &str = "SELECT count(*) FROM subject_data_append_receipts";
+const RECEIPT_COLUMNS: &str =
+    "SELECT count(*) FROM pragma_table_info('subject_data_append_receipts')";
+const RECEIPT_EXPIRY_COLUMNS: &str = "SELECT count(*) \
+     FROM pragma_table_info('subject_data_append_receipts') WHERE name = 'expires_at'";
 const BOOTSTRAP_START: u64 = 5;
 const REQUEST_MAC: [u8; 32] = [
     0xd6, 0x06, 0xc7, 0x8e, 0x08, 0xc5, 0xe9, 0xc9, 0xc6, 0xdc, 0xa0, 0xca, 0xcc, 0x15, 0xaa, 0xa1,
@@ -621,6 +625,8 @@ fn a_rerun_of_the_same_grants_after_more_than_seven_days_is_a_duplicate_for_ever
     }
     let receipts = count(&mut store, RECEIPTS)?;
     assert_eq!(receipts, 3);
+    assert_eq!(count(&mut store, RECEIPT_COLUMNS)?, 4);
+    assert_eq!(count(&mut store, RECEIPT_EXPIRY_COLUMNS)?, 0);
 
     let later = WallTime::from_micros(WallTime::now().as_micros() + EIGHT_DAYS_MICROS);
     store.guarded(|binding| {
