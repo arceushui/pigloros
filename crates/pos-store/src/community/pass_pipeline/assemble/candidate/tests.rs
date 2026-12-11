@@ -548,21 +548,33 @@ fn diagnose_the_candidate_stages() -> TestResult {
         let prepared = super::prepared_of(&members).map_err(|e| format!("prepared {e:?}"))?;
         let _ =
             super::evidence_of(reserved, &sup, &prepared).map_err(|e| format!("evidence {e:?}"))?;
-        let evidence = super::evidence_of(reserved, &sup, &prepared)?;
+        let _evidence = super::evidence_of(reserved, &sup, &prepared)?;
         let inputs = super::member_inputs(&members, &prepared);
         let r = pos_core::community_lifecycle::CommunityLifecycleErrorV1::InvalidBinding;
         let _ = r;
+        let key = reserved.reservation.pass_key;
+        let facts: Vec<(bool, bool, bool, bool, bool, u64)> = inputs
+            .iter()
+            .map(|m| {
+                let c = m.closure.as_input();
+                let p = m.prepared.as_input();
+                let below = inputs
+                    .iter()
+                    .filter(|o| o.binding.digest() < m.binding.digest())
+                    .count();
+                (
+                    c.timeline == key.timeline() && c.generation == key.generation(),
+                    Hash::from_bytes(p.provenance_root) == m.closure.digest(),
+                    p.simulation_time == sup.host.simulation_time,
+                    below == m.roster_index,
+                    c.inputs.len() == m.input_heights.len(),
+                    m.predecessor_revision_height,
+                )
+            })
+            .collect();
         Err(format!(
-            "stages ok; ranks {:?} heads {} horizons gen {} outcome {} rec {} sim {} trace {} state {:?} members {}",
-            members.iter().map(|m| m.rank).collect::<Vec<_>>(),
-            read.heads.len(),
-            reserved.generation_horizon_micros,
-            reserved.reservation.evidence_not_after_micros,
-            evidence.recording_horizon_micros,
-            sup.host.simulation_time,
-            inputs[0].trace_horizon_micros,
-            inputs[0].output.state_schema_digest == inputs[0].binding.as_input().state_schema_digest,
-            inputs.len(),
+            "facts {facts:?} counts {:?}",
+            read.graph_counts.registrations
         )
         .into())
     })
