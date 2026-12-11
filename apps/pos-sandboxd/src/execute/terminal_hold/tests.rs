@@ -2504,3 +2504,32 @@ fn a_failure_preserves_its_custody_only_after_an_unacknowledged_local_kill() {
         Cleanup::PreserveForReconciliationIfCancelled
     ));
 }
+
+#[test]
+fn an_attempt_ending_ranks_cancellation_then_protocol_failure_then_watchdog() {
+    use AttemptEnding::{Cancelled, CgroupEmpty, ProtocolFailureKilled, WatchdogKilled};
+    for (cancelled, protocol, watchdog, ending) in [
+        (true, true, true, Cancelled { watchdog: true }),
+        (true, false, false, Cancelled { watchdog: false }),
+        (false, true, true, ProtocolFailureKilled),
+        (false, false, true, WatchdogKilled),
+        (false, false, false, CgroupEmpty),
+    ] {
+        assert_eq!(attempt_ending(cancelled, protocol, watchdog), ending);
+    }
+}
+
+#[test]
+fn a_failed_cgroup_kill_leaves_the_unit_kill_failed() {
+    let acknowledged: Result<Result<(), ()>, ()> = Ok(Ok(()));
+    let refused: Result<Result<(), ()>, ()> = Ok(Err(()));
+    assert_eq!(
+        unit_state_after_kill(&acknowledged, true),
+        UnitState::Killed
+    );
+    assert_eq!(
+        unit_state_after_kill(&acknowledged, false),
+        UnitState::KillFailed
+    );
+    assert_eq!(unit_state_after_kill(&refused, true), UnitState::KillFailed);
+}

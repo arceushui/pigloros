@@ -1,7 +1,7 @@
 //! The provider's evidence in the closed codes of the ADR-069 R9 classifier.
 //!
 //! The terminal classifier is [`TerminationFacts::classify`] in
-//! `pos-reference`, shared with every verifier that recomputes a TME1. These
+//! `pos-reference`, shared with every verifier that recomputes a TME2. These
 //! conversions give it the codes of the evidence the provider already holds:
 //! how a released attempt ended, and the unit's `Result` and main exit code.
 //! A refused output reservation converts to its `launch-failure` in
@@ -49,7 +49,7 @@ impl From<SystemdServiceResult> for ServiceResultCode {
     }
 }
 
-/// TME1 `service.exec-main-code`; `exec-main-status` is the exit status or
+/// TME2 `service.exec-main-code`; `exec-main-status` is the exit status or
 /// signal number the variant carries.
 impl From<SystemdMainExit> for MainExitCode {
     fn from(main: SystemdMainExit) -> Self {
@@ -62,7 +62,7 @@ impl From<SystemdMainExit> for MainExitCode {
     }
 }
 
-/// TME1 `service`: the unit's `Result`, `ExecMainCode` and
+/// TME2 `service`: the unit's `Result`, `ExecMainCode` and
 /// `ExecMainStatus`, which is the exit status or the signal number.
 impl From<&SystemdUnitResultObservation> for ServiceFacts {
     fn from(observation: &SystemdUnitResultObservation) -> Self {
@@ -80,7 +80,7 @@ impl From<&SystemdUnitResultObservation> for ServiceFacts {
     }
 }
 
-/// TME1 `cleanup.empty-basis`.
+/// TME2 `cleanup.empty-basis`.
 impl From<AttemptCgroupEmptyBasis> for CgroupEmptyBasis {
     fn from(basis: AttemptCgroupEmptyBasis) -> Self {
         match basis {

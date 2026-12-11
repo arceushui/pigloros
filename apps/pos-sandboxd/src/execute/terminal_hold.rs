@@ -172,7 +172,7 @@ struct SettledTerminalHold {
     terminal: TerminalResources,
     network: NetworkEvidence,
     adapter: AdapterIo,
-    main_process_kill: MainProcessKill,
+    protocol_failure_killed: bool,
     watchdog_kill: bool,
 }
 
@@ -194,18 +194,23 @@ impl MainProcessKill {
     const fn unacknowledged(self) -> bool {
         matches!(self, Self::KillUnacknowledged)
     }
+}
 
-    const fn ending(self, cancelled: bool, watchdog_kill: bool) -> AttemptEnding {
-        if cancelled {
-            return AttemptEnding::Cancelled {
-                watchdog: watchdog_kill,
-            };
+const fn attempt_ending(
+    cancelled: bool,
+    protocol_failure_killed: bool,
+    watchdog_kill: bool,
+) -> AttemptEnding {
+    if cancelled {
+        AttemptEnding::Cancelled {
+            watchdog: watchdog_kill,
         }
-        match self {
-            Self::NotRequested if watchdog_kill => AttemptEnding::WatchdogKilled,
-            Self::NotRequested => AttemptEnding::CgroupEmpty,
-            Self::Killed | Self::KillUnacknowledged => AttemptEnding::ProtocolFailureKilled,
-        }
+    } else if protocol_failure_killed {
+        AttemptEnding::ProtocolFailureKilled
+    } else if watchdog_kill {
+        AttemptEnding::WatchdogKilled
+    } else {
+        AttemptEnding::CgroupEmpty
     }
 }
 
@@ -391,9 +396,11 @@ impl SystemdTransientUnitTransport {
                     attempt_id: active.attempt_id(),
                     started,
                     cgroup,
-                    ending: settled
-                        .main_process_kill
-                        .ending(cancel.is_requested(), settled.watchdog_kill),
+                    ending: attempt_ending(
+                        cancel.is_requested(),
+                        settled.protocol_failure_killed,
+                        settled.watchdog_kill,
+                    ),
                     network: settled.network,
                     evidence: resources,
                     adapter: settled.adapter,
@@ -488,8 +495,7 @@ impl SystemdTransientUnitTransport {
             .await_unless_requested(by(kill_by, self.kill(started.unit_name().clone())))
             .await
             .ok()?;
-        let _kill_result = cgroup.kill_all();
-        Some(unit_state_after_kill(&killed))
+        Some(unit_state_after_kill(&killed, cgroup.kill_all().is_ok()))
     }
 
     async fn abort_hold(
@@ -545,8 +551,7 @@ impl SystemdTransientUnitTransport {
         let now = Instant::now();
         let kill_by = deadlines.abort_cutoff(now, now + call);
         let killed = by(kill_by, self.kill(started.unit_name().clone())).await;
-        cgroup.kill_all().ok();
-        unit_state_after_kill(&killed)
+        unit_state_after_kill(&killed, cgroup.kill_all().is_ok())
     }
 
     async fn settle_capture(
@@ -624,7 +629,10 @@ impl SystemdTransientUnitTransport {
                 terminal: resources,
                 network: network.evidence,
                 adapter,
-                main_process_kill: network.main_process_kill,
+                protocol_failure_killed: matches!(
+                    network.main_process_kill,
+                    MainProcessKill::Killed
+                ),
                 watchdog_kill,
             })
     }
@@ -675,8 +683,11 @@ const fn failure_cleanup(
     }
 }
 
-const fn unit_state_after_kill<E, F>(killed: &Result<Result<(), E>, F>) -> UnitState {
-    if matches!(killed, Ok(Ok(()))) {
+const fn unit_state_after_kill<E, F>(
+    killed: &Result<Result<(), E>, F>,
+    cgroup_killed: bool,
+) -> UnitState {
+    if cgroup_killed && matches!(killed, Ok(Ok(()))) {
         UnitState::Killed
     } else {
         UnitState::KillFailed
