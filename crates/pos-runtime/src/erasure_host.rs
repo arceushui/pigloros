@@ -1,8 +1,10 @@
 //! Single-owner execution boundary for erasure-protected store operations.
 
+mod consent_snapshot;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod fence_frozen;
 mod fence_ready;
+pub use consent_snapshot::ConsentSnapshotReadErrorV1;
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
 #[cfg(target_os = "linux")]
 mod local_lifecycle;
@@ -216,6 +218,7 @@ trait ErasureHostStore:
     + pos_core::LocalReplicaResidualPortV1
     + pos_core::ErasureAdmissionsPortV1
     + fence_ready::ErasureFenceReadyPortV1
+    + consent_snapshot::ConsentSnapshotPortV1
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -241,7 +244,8 @@ where
         + ForkReplayAuthorityReadPortV1
         + pos_core::LocalReplicaResidualPortV1
         + pos_core::ErasureAdmissionsPortV1
-        + fence_ready::ErasureFenceReadyPortV1,
+        + fence_ready::ErasureFenceReadyPortV1
+        + consent_snapshot::ConsentSnapshotPortV1,
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -7175,6 +7179,8 @@ mod tests {
         ExportScanFailure,
         ExportScanRow,
         RedactionGeneration,
+        ConsentSnapshotBusy,
+        ConsentSnapshotSkipsRead,
         Passthrough,
     }
 
@@ -7808,6 +7814,28 @@ mod tests {
             _lifecycle_code: i64,
         ) -> Result<(), CoreError> {
             Ok(())
+        }
+    }
+
+    impl super::consent_snapshot::ConsentSnapshotPortV1 for FaultStoreV1 {
+        fn in_consent_snapshot(
+            &self,
+            authority: &ConsentAuthority,
+            sleep: &mut dyn FnMut(Duration),
+            read: &mut dyn FnMut(&dyn EventStore),
+        ) -> Result<(), pos_core::ConsentAuthorityErrorV1> {
+            if self.fault == FaultModeV1::ConsentSnapshotBusy {
+                Err(pos_core::ConsentAuthorityErrorV1::Busy)
+            } else if self.fault == FaultModeV1::ConsentSnapshotSkipsRead {
+                Ok(())
+            } else {
+                super::consent_snapshot::ConsentSnapshotPortV1::in_consent_snapshot(
+                    &self.inner,
+                    authority,
+                    sleep,
+                    read,
+                )
+            }
         }
     }
 
@@ -10561,6 +10589,35 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     mod registry_delegation;
+
+    #[test]
+    fn a_refused_or_skipped_consent_snapshot_never_yields_a_value_and_passthrough_reads(
+    ) -> Result<(), ErasureHostErrorV1> {
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+        for (fault, expected) in [
+            (
+                FaultModeV1::ConsentSnapshotBusy,
+                Err(ConsentSnapshotReadErrorV1::Authority(
+                    pos_core::ConsentAuthorityErrorV1::Busy,
+                )),
+            ),
+            (
+                FaultModeV1::ConsentSnapshotSkipsRead,
+                Err(ConsentSnapshotReadErrorV1::Authority(
+                    pos_core::ConsentAuthorityErrorV1::Quarantined,
+                )),
+            ),
+            (FaultModeV1::Passthrough, Ok(true)),
+        ] {
+            let mut host =
+                ErasureExecutionHostV1::recover_verified_empty(Box::new(fault_store(fault)), 4)?;
+            let mut sender = host.read_sender()?;
+            let read: Result<bool, ConsentSnapshotReadErrorV1<()>> =
+                sender.read_in_consent_snapshot(&authority, &mut |_| (), |_| Ok(true));
+            assert_eq!(read, expected);
+        }
+        Ok(())
+    }
 
     fn fault_store_with_control(fault: FaultModeV1) -> (FaultStoreV1, Arc<ResolveStateControlV1>) {
         let resolve_control = ResolveStateControlV1::new();
