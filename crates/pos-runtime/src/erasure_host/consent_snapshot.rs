@@ -94,7 +94,7 @@ impl ConsentSnapshotPortV1 for pos_store::sqlite::SqliteStore {
         }
         #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
         {
-            let _unused_backoff = sleep;
+            unused_backoff(sleep);
             authority.require_serving()
         }
     }
