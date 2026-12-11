@@ -355,13 +355,21 @@ fn composing_provisions_the_canonical_empty_ledger_and_reserves_nothing() -> Tes
     Ok(())
 }
 
-/// Compose once, replace the ledger with `bytes`, close, compose again, and
-/// return what the second compose left in the ledger.
-fn ledger_after_recompose(fixture: &Fixture, bytes: &[u8]) -> TestResult<Vec<u8>> {
+fn recompose(fixture: &Fixture) -> TestResult {
     OwnerRootV1::compose(&fixture.paths())?.close()?;
+    Ok(())
+}
+
+fn replace_ledger(fixture: &Fixture, bytes: &[u8]) -> TestResult {
     fs::write(fixture.leaf().join(LEDGER), bytes)?;
-    OwnerRootV1::compose(&fixture.paths())?.close()?;
-    Ok(fs::read(fixture.leaf().join(LEDGER))?)
+    Ok(())
+}
+
+/// Compose, replace the ledger with `bytes`, then compose again.
+fn recompose_over(fixture: &Fixture, bytes: &[u8]) -> TestResult {
+    recompose(fixture)?;
+    replace_ledger(fixture, bytes)?;
+    recompose(fixture)
 }
 
 #[test]
@@ -379,31 +387,34 @@ fn composing_never_touches_a_present_valid_ledger() -> TestResult {
         bootstrap_next: 3,
     };
     let valid = SubjectNonceLedgerV1::new([row])?.as_bytes().to_vec();
-    assert_eq!(ledger_after_recompose(&fixture, &valid)?, valid);
+    recompose_over(&fixture, &valid)?;
+    assert_eq!(fs::read(fixture.leaf().join(LEDGER))?, valid);
     Ok(())
 }
 
 #[test]
 fn composing_never_touches_a_present_corrupt_ledger() -> TestResult {
     let fixture = installed(true)?;
-    assert_eq!(
-        ledger_after_recompose(&fixture, b"not a ledger")?,
-        b"not a ledger"
-    );
+    recompose_over(&fixture, b"not a ledger")?;
+    assert_eq!(fs::read(fixture.leaf().join(LEDGER))?, b"not a ledger");
     Ok(())
 }
 
 const FENCE_INSERT: &str = "INSERT INTO erasure_fence_rows \
     (timeline_id, erasure_request_id, lifecycle_code) VALUES";
 
-/// An installed store whose fence table received `statements` before the
-/// namespace install.
-fn installed_with_fence_rows(statements: &str) -> TestResult<Fixture> {
-    let fixture = fixture_without_store()?;
-    create_store(fixture.database.path(), true)?;
+fn seed_fence_rows(fixture: &Fixture, statements: &str) -> TestResult {
     let path = fixture.database.path().join(MAIN);
     rusqlite::Connection::open(&path)?.execute_batch(statements)?;
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// An installed store whose fence table received `statements` before the
+/// namespace install.
+fn installed_with_fence_rows(statements: &str) -> TestResult<Fixture> {
+    let fixture = uninstalled(true)?;
+    seed_fence_rows(&fixture, statements)?;
     install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
     Ok(fixture)
 }
