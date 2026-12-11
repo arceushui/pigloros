@@ -4902,8 +4902,8 @@ mod tests {
         let timeline = seed_root(&mut host);
         let gateway = Gateway::new_with_erasure_host_and_authorization(
             host,
-            std::iter::empty(),
-            crate::authorization::test_authorization_for(EntityId::new()),
+            [EntityId::new()],
+            crate::authorization::test_sourced_authorization_for(EntityId::new()),
             &binding,
         )
         .test_ok();
