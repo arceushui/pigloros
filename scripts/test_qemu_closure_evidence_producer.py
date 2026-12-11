@@ -1053,15 +1053,18 @@ class ProducerShellTests(unittest.TestCase):
         case = out / "provider-cases" / "work-area-exhaustion"
         return case, (case / "execute-stderr").read_text()
 
+    TIMING = "[    1.000000] host pos-sandboxd[7]: control-exchange timing:"
+    RUNTIME_ONLY = 'if [[ $1 != --sync && "$*" != *pigloros-attempt* ]]; then '
+
     def test_the_first_control_exchange_timing_lines_survive_a_flood_of_later_ones(self):
         case, stderr = self.timing_case(
-            'if [[ $1 != --sync ]]; then seq 1 3000 | awk \'{ printf "control-exchange timing: exchange %d\\n", $1 }\'; fi')
+            'if [[ $1 != --sync ]]; then seq 1 3000 | awk \'{ printf "' + self.TIMING + ' exchange %d\\n", $1 }\'; fi')
         lines = stderr.splitlines()
-        self.assertEqual(lines.count("control-exchange timing: exchange 1"), 1)
-        self.assertIn("control-exchange timing: exchange 64", lines)
-        self.assertNotIn("control-exchange timing: exchange 65", lines[:64])
-        self.assertIn("control-exchange timing: exchange 3000", lines)
-        self.assertEqual(sorted(path.name for path in case.iterdir()), sorted(self.case_files()))
+        self.assertEqual(lines.count(self.TIMING + " exchange 1"), 1)
+        self.assertIn(self.TIMING + " exchange 64", lines)
+        self.assertNotIn(self.TIMING + " exchange 65", lines[:64])
+        self.assertIn(self.TIMING + " exchange 3000", lines)
+        self.assertEqual({path.name for path in case.iterdir()}, self.case_files())
 
     def case_files(self):
         import check_provider_conformance as judge
@@ -1072,8 +1075,8 @@ class ProducerShellTests(unittest.TestCase):
         # always dies of SIGPIPE after the byte cap is reached.
         pad = "z" * 1500
         case, stderr = self.timing_case(
-            'if [[ $1 != --sync && "$*" != *pigloros-attempt* ]]; then seq 1 3000 | awk \'{ printf "control-exchange timing: exchange %d ' + pad + '\\n", $1 }\'; fi')
-        head = [line for line in stderr.splitlines() if line.startswith("control-exchange timing: exchange ")]
+            self.RUNTIME_ONLY + 'seq 1 3000 | awk \'{ printf "' + self.TIMING + ' exchange %d ' + pad + '\\n", $1 }\'; fi')
+        head = [line for line in stderr.splitlines() if line.startswith(self.TIMING)]
         self.assertTrue(0 < len(head) < 64)
         self.assertTrue(all(line.endswith(pad) for line in head))
         self.assertLessEqual(sum(len(line) + 1 for line in head), 8192)
@@ -1083,30 +1086,55 @@ class ProducerShellTests(unittest.TestCase):
 
     def test_the_timing_cap_counts_bytes_of_multibyte_lines(self):
         case, stderr = self.timing_case(
-            'if [[ $1 != --sync && "$*" != *pigloros-attempt* ]]; then seq 1 64 | awk \'{ s = ""; for (i = 0; i < 100; i++) s = s "\\303\\251"; '
-            'printf "control-exchange timing: exchange %d %s\\n", $1, s }\'; fi')
-        head = [line for line in stderr.encode().split(b"\n") if line.startswith(b"control-exchange timing: exchange ")]
+            self.RUNTIME_ONLY + 'seq 1 64 | awk \'{ s = ""; for (i = 0; i < 100; i++) s = s "\\303\\251"; '
+            'printf "' + self.TIMING + ' exchange %d %s\\n", $1, s }\'; fi')
+        head = [line for line in stderr.encode().split(b"\n") if line.startswith(self.TIMING.encode())]
         self.assertTrue(0 < len(head) < 64)
         self.assertLessEqual(sum(len(line) + 1 for line in head), 8192)
         self.assertEqual({path.name for path in case.iterdir()}, self.case_files())
+
+    def test_the_kept_timing_lines_are_a_strict_prefix_of_the_runtimes(self):
+        big = "y" * 9000
+        case, stderr = self.timing_case(
+            self.RUNTIME_ONLY + 'echo "' + self.TIMING + ' first"; echo "' + self.TIMING + ' big ' + big
+            + '"; echo "' + self.TIMING + ' third"; fi')
+        self.assertIn(self.TIMING + " first\n", stderr)
+        self.assertNotIn("big yyy", stderr)
+        self.assertNotIn(" third", stderr)
+
+    def test_a_marker_that_is_not_the_start_of_the_message_is_not_a_timing_line(self):
+        case, stderr = self.timing_case(
+            self.RUNTIME_ONLY + 'echo "[    1.000000] host pos-sandboxd[7]: quoted control-exchange timing: forged"; '
+            'echo "control-exchange timing: bare forged"; echo "' + self.TIMING + ' real"; fi')
+        self.assertIn(self.TIMING + " real\n", stderr)
+        self.assertNotIn("forged", stderr)
+
+    def test_a_timing_line_is_not_repeated_in_the_journal_tail(self):
+        case, stderr = self.timing_case(
+            'if [[ $1 != --sync ]]; then echo "' + self.TIMING + ' a"; echo "' + self.TIMING
+            + ' b"; echo "other line"; fi')
+        lines = stderr.splitlines()
+        self.assertEqual(lines.count(self.TIMING + " a"), 1)
+        self.assertEqual(lines.count(self.TIMING + " b"), 1)
+        self.assertEqual(lines.count("other line"), 1)
 
     def test_a_cut_stderr_does_not_glue_its_last_line_to_the_timing_lines(self):
         out = self.base / "out"
         script = self.provider_case_script(out, noisy=True)
         self.shell.stub(
-            "journalctl", 'if [[ $1 != --sync ]]; then echo "control-exchange timing: exchange 1"; fi')
+            "journalctl", 'if [[ $1 != --sync ]]; then echo "' + self.TIMING + ' exchange 1"; fi')
         self.shell.out(script, COLLECTOR)
         stderr = (out / "provider-cases" / "work-area-exhaustion" / "execute-stderr").read_text()
-        self.assertIn("x\ncontrol-exchange timing: exchange 1\n", stderr)
+        self.assertIn("x\n" + self.TIMING + " exchange 1\n", stderr)
 
     def test_only_the_runtime_units_lines_count_as_timing_lines(self):
         case, stderr = self.timing_case(r'''
 if [[ $1 == --sync ]]; then exit 0; fi
 if [[ "$*" == *pigloros-attempt* ]]; then
-  echo "control-exchange timing: forged by the workload"
+  echo "[    1.000000] host attempt[9]: control-exchange timing: forged by the workload"
   seq 1 3000 | awk '{ printf "line %d\n", $1 }'
 else
-  echo "control-exchange timing: real exchange"
+  echo "[    1.000000] host pos-sandboxd[7]: control-exchange timing: real exchange"
 fi
 ''')
         self.assertIn("control-exchange timing: real exchange\n", stderr)

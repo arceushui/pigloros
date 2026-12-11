@@ -799,13 +799,18 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   # and keeps whole lines only.
   timing="$({ journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
     --unit="${RUNTIME_UNIT}.service" || true; } \
-    | LC_ALL=C awk -v limit="${TIMING_LIMIT}" 'index($0, "control-exchange timing:") && count < 64 && bytes + length($0) + 1 <= limit { print; count++; bytes += length($0) + 1 }')"
+    | LC_ALL=C awk -v limit="${TIMING_LIMIT}" '
+      /^\[ *[0-9]+\.[0-9]+\] [^ ]+ [^ :]+(\[[0-9]+\])?: control-exchange timing:/ && !full {
+        if (count < 64 && bytes + length($0) + 1 <= limit) { print; count++; bytes += length($0) + 1 } else { full = 1 }
+      }')"
   if [[ -n ${timing} ]]; then
     printf '%s\n' "${timing}" >>"${dir}/execute-stderr"
   fi
+  # The tail leaves out the lines the timing block already holds.
   { journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
     --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
-    | tail -n 300 | tail -c "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
+    | tail -n 300 | { grep -vxFf <(printf '%s\n' "${timing}") || true; } \
+    | tail -c "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
   # The newest stdout and stderr of the runtime and attempt units.
   { journalctl --boot --since="@${began}" --no-pager --output=cat _TRANSPORT=stdout \
     --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
