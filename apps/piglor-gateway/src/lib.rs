@@ -2695,10 +2695,25 @@ impl Gateway {
     /// refuses `authorization`, or a store or action-registry error if the
     /// recovered host or its declared output policy cannot be bound.
     pub fn new_with_erasure_host_and_authorization(
-        mut host: ErasureExecutionHostV1,
+        host: ErasureExecutionHostV1,
         bodies: impl IntoIterator<Item = EntityId>,
         authorization: GatewayAuthorization,
         mode: &mode_profile::GatewayModeBindingV1,
+    ) -> Result<Self, GatewayError> {
+        Self::authorized_with_registry(host, authorization, mode, |consent_authority| {
+            gateway_action_registry_builder(
+                bodies,
+                Some(consent_authority),
+                mode.registration_profile_id(),
+            )
+        })
+    }
+
+    fn authorized_with_registry(
+        mut host: ErasureExecutionHostV1,
+        authorization: GatewayAuthorization,
+        mode: &mode_profile::GatewayModeBindingV1,
+        registry: impl FnOnce(ConsentAuthority) -> Result<PluginRegistry, pos_runtime::RuntimeError>,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
         let (consent_authority, permit) = fenced_consent_authority(&mut host);
@@ -2714,14 +2729,7 @@ impl Gateway {
             broadcast::channel(EVENT_BUS_CAPACITY).0,
             GatewayLimits::LOCAL_DEFAULT,
             false,
-            bind_action_registry_erasure_gate(
-                gateway_action_registry_builder(
-                    bodies,
-                    Some(consent_authority.clone()),
-                    mode.registration_profile_id(),
-                ),
-                gate,
-            ),
+            bind_action_registry_erasure_gate(registry(consent_authority.clone()), gate),
             consent_authority,
             GatewayProtection::Required(Some(Arc::new(authorization))),
         )
@@ -4909,11 +4917,17 @@ mod tests {
             host.command_sender()
                 .and_then(|mut commands| commands.open_root_timeline(timeline, "probe")),
         )?;
-        let gateway = shown(Gateway::new_with_erasure_host_and_authorization(
+        let gateway = shown(Gateway::authorized_with_registry(
             host,
-            [EntityId::new()],
             crate::authorization::test_sourced_authorization_for(EntityId::new()),
             &binding,
+            |authority| {
+                super::fixture_action_registry_for_profile(
+                    [EntityId::new()],
+                    Some(authority),
+                    binding.registration_profile_id(),
+                )
+            },
         ))?;
         assert_eq!(
             snapshot_read_outcomes(&gateway, timeline).await,
