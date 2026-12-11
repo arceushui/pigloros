@@ -1025,6 +1025,30 @@ fn a_deadlined_stream_has_nothing_to_flush() -> TestResult {
 }
 
 #[test]
+fn an_answer_is_written_after_the_exchange_deadline_but_a_plain_write_is_not() -> TestResult {
+    let (local, mut peer) = UnixStream::pair()?;
+    let passed = Instant::now();
+    std::thread::sleep(Duration::from_millis(5));
+    let late = Deadlined::until(&local, passed).write(b"x");
+    assert_eq!(
+        late.map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::TimedOut)
+    );
+    let mut answering = Deadlined::answering(&local, passed);
+    assert_eq!(
+        answering.read(&mut [0; 1]).map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::TimedOut)
+    );
+    answering.write_all(b"ab")?;
+    answering.write_all(b"cd")?;
+    drop(local);
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received)?;
+    assert_eq!(received, b"abcd");
+    Ok(())
+}
+
+#[test]
 fn an_interim_frame_is_written_and_leaves_the_exchange_open() -> TestResult {
     let (local, mut peer) = UnixStream::pair()?;
     peer.set_read_timeout(Some(Duration::from_secs(5)))?;

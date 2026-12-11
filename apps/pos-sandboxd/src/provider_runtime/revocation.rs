@@ -170,8 +170,9 @@ where
         &self.observer
     }
 
-    /// Answer the exchange on `stream`, whose reads and writes end at
-    /// `deadline`, as `deadline` also bounds the fence. The caller sends
+    /// Answer the exchange on `stream`, whose reads end at `deadline`, as
+    /// `deadline` also bounds the fence. The stream decides how long the
+    /// answer may take to write. The caller sends
     /// server write EOF after an RCA1.
     ///
     /// Once an exchange was acknowledged, only a byte-identical RCC1 and
