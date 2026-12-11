@@ -171,7 +171,7 @@ impl HostPort<'_> {
         reserved: Option<&ConsentRevokedV1>,
     ) -> Result<(), Refusal> {
         host_catch_up(self.host, Some(self.authority), timeline, catch_up_bounds())
-            .map_err(Refusal::from)
+            .map_err(catch_up_refusal)
             .and_then(|read| restore_catch_up(self.authority, timeline, read, reserved))
     }
 
@@ -180,8 +180,17 @@ impl HostPort<'_> {
         CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Quarantined)
     }
 
-    fn frozen_commit(&self, timeline: TimelineId) -> CoreError {
-        if restore_catch_up(self.authority, timeline, None, None).is_ok() {
+    fn fence_row_verified(&mut self, timeline: TimelineId) -> bool {
+        self.host
+            .read_sender()
+            .and_then(|mut sender| sender.timeline_has_fence_rows(timeline))
+            .unwrap_or(false)
+    }
+
+    fn frozen_commit(&mut self, timeline: TimelineId) -> CoreError {
+        if self.fence_row_verified(timeline)
+            && restore_catch_up(self.authority, timeline, None, None).is_ok()
+        {
             return CoreError::Storage(COMMITTED_ON_FROZEN.to_owned());
         }
         self.quarantined()
@@ -265,21 +274,7 @@ impl ConsentRevocationPortV1 for HostPort<'_> {
 
     fn restamp_pending(&mut self) -> Result<Option<PendingConsentRevocationV1>, Refusal> {
         self.with_journal(|journal, generation| {
-            journal
-                .restamp_pending(generation, &mut std::thread::sleep)
-                .and_then(|restamped| {
-                    restamped
-                        .map(|operation_id| {
-                            journal
-                                .pending_row(operation_id)
-                                .map(|(request, requested_fence)| PendingConsentRevocationV1 {
-                                    operation_id,
-                                    request,
-                                    requested_fence,
-                                })
-                        })
-                        .transpose()
-                })
+            journal.restamp_pending(generation, &mut std::thread::sleep)
         })
     }
 
@@ -290,11 +285,26 @@ impl ConsentRevocationPortV1 for HostPort<'_> {
     }
 }
 
+fn catch_up_refusal(error: CoreError) -> Refusal {
+    match error {
+        CoreError::ConsentAuthority(error) => Refusal::Authority(store_authority_error(error)),
+        error => Refusal::from(error),
+    }
+}
+
 const fn authority_error(error: StoreAuthorityError) -> ConsentAuthorityErrorV1 {
     match error {
         StoreAuthorityError::LeaseFenced => ConsentAuthorityErrorV1::LeaseFenced,
         StoreAuthorityError::Busy => ConsentAuthorityErrorV1::Busy,
         StoreAuthorityError::Quarantined => ConsentAuthorityErrorV1::Quarantined,
+    }
+}
+
+const fn store_authority_error(error: ConsentAuthorityErrorV1) -> StoreAuthorityError {
+    match error {
+        ConsentAuthorityErrorV1::LeaseFenced => StoreAuthorityError::LeaseFenced,
+        ConsentAuthorityErrorV1::Busy => StoreAuthorityError::Busy,
+        ConsentAuthorityErrorV1::Quarantined => StoreAuthorityError::Quarantined,
     }
 }
 

@@ -1,5 +1,8 @@
 use super::*;
-use crate::consent_read::fixtures::{grant_payload, new_ledger, policy, signer, Signer, OWNER};
+use crate::consent_read::fixtures::{
+    grant_payload, new_ledger, plant_fence_row, policy, signer, FenceRow, Signer, FROZEN_ROW,
+    OWNER, UNREADABLE_ROW,
+};
 use crate::executor::{append_consent_revocation_events, publish_revocation};
 use pos_core::{
     AppendDedupScope, CanonicalBytes, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
@@ -395,11 +398,15 @@ fn a_leased_authority_on_a_generic_store_is_refused_not_downgraded() {
     assert!(matches!(refused, Err(CoreError::Storage(_))));
 }
 
-fn frozen_run(world: &World) -> (Result<Option<Vec<Event>>, CoreError>, ConsentAuthority) {
+fn frozen_run(
+    world: &World,
+    row: Option<FenceRow>,
+) -> (Result<Option<Vec<Event>>, CoreError>, ConsentAuthority) {
     let authority = leased();
     let permit = ok(authority.serving_append_permit());
-    let host = world.bound_host(permit);
+    let mut host = world.bound_host(permit);
     host.freeze_timeline_for_test(world.timeline);
+    ok(plant_fence_row(&mut host, world.timeline, row));
     let mut store = ExecutorStore::Host(Box::new(host), None);
     let reservation = RefCell::new(reserved_session(world, &authority));
     let revocation = world.revocation(2);
@@ -425,7 +432,7 @@ fn frozen_run(world: &World) -> (Result<Option<Vec<Event>>, CoreError>, ConsentA
 #[test]
 fn a_commit_on_a_timeline_frozen_afterwards_fences_without_quarantine() {
     let world = world();
-    let (result, authority) = frozen_run(&world);
+    let (result, authority) = frozen_run(&world, FROZEN_ROW);
     assert!(matches!(
         result,
         Err(CoreError::Storage(message)) if message == COMMITTED_ON_FROZEN
@@ -434,6 +441,31 @@ fn a_commit_on_a_timeline_frozen_afterwards_fences_without_quarantine() {
     assert!(is_fenced(&world, &authority));
     assert_eq!(world.journal_rows(2), 1);
     assert_eq!(world.revoked_events(), 1);
+}
+
+fn unverified_freeze_quarantines(row: Option<FenceRow>) {
+    let world = world();
+    let (result, authority) = frozen_run(&world, row);
+    assert!(matches!(
+        result,
+        Err(CoreError::ConsentAuthority(
+            ConsentAuthorityErrorV1::Quarantined
+        ))
+    ));
+    assert_eq!(
+        authority.state(),
+        ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+    );
+}
+
+#[test]
+fn a_frozen_read_back_without_a_fence_row_quarantines() {
+    unverified_freeze_quarantines(None);
+}
+
+#[test]
+fn a_frozen_read_back_with_an_unreadable_fence_row_quarantines() {
+    unverified_freeze_quarantines(UNREADABLE_ROW);
 }
 
 #[tokio::test]
@@ -826,6 +858,26 @@ fn a_containment_refusal_of_the_catch_up_passes_through() {
         Refusal::from(CoreError::Storage("other".to_owned())),
         Refusal::Indeterminate
     );
+}
+
+#[test]
+fn a_catch_up_authority_refusal_keeps_its_variant() {
+    for (core, store) in [
+        (ConsentAuthorityErrorV1::Busy, StoreAuthorityError::Busy),
+        (
+            ConsentAuthorityErrorV1::LeaseFenced,
+            StoreAuthorityError::LeaseFenced,
+        ),
+        (
+            ConsentAuthorityErrorV1::Quarantined,
+            StoreAuthorityError::Quarantined,
+        ),
+    ] {
+        assert_eq!(
+            catch_up_refusal(CoreError::ConsentAuthority(core)),
+            Refusal::Authority(store)
+        );
+    }
 }
 
 fn recover(world: &World, authority: &ConsentAuthority, pending: bool) -> StoreExecutor {

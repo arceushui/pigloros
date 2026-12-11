@@ -5,6 +5,7 @@ use pos_core::{
     ConsentLeaseGenerationV1, CoreError, EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1,
     ErasureReferenceV1, EventDraft, Hash, KeyIdentityV1, KeyRoleV1, Kind, PublicKey, TimelineId,
 };
+use pos_store::sqlite::consent_revocation_coordinator::PendingConsentRevocationV1;
 use pos_store::sqlite::consent_revocation_types::{
     ConsentAuthorityErrorV1, ConsentRevocationJournalErrorV1 as Refusal,
     ConsentRevocationOperationIdV1, ConsentRevocationPublishedStateV1, ConsentRevocationRequestV1,
@@ -162,14 +163,18 @@ fn restamping_returns_the_planted_pending_operation_and_fences_the_generation() 
     let mut host = sqlite_host(path);
     let journal = journal_of(&mut host);
     let operation = ConsentRevocationOperationIdV1::from_bytes(PLANTED);
-    assert_eq!(journal.pending_row(operation), Ok((planted, 2)));
     assert_eq!(
         journal.restamp_pending(generation(4), &mut no_sleep),
         Err(FENCED)
     );
+    let restamped = journal.restamp_pending(generation(3), &mut no_sleep);
     assert_eq!(
-        journal.restamp_pending(generation(3), &mut no_sleep),
-        Ok(Some(operation))
+        restamped,
+        Ok(Some(PendingConsentRevocationV1 {
+            operation_id: operation,
+            request: planted,
+            requested_fence: 2,
+        }))
     );
 }
 

@@ -6,11 +6,12 @@ use pos_core::{
     CanonicalBytes, ConsentLeaseGenerationV1, CoreError, Hash, KeyIdentityV1, KeyRegistryStateV1,
     PublicKey, Signature, TimelineEventEnvelopeV1,
 };
+use pos_store::sqlite::consent_revocation_coordinator::PendingConsentRevocationV1;
 use pos_store::sqlite::consent_revocation_signing::ConsentRevocationSigningV1;
 use pos_store::sqlite::consent_revocation_types::{
     ConsentRevocationAppendV1, ConsentRevocationIntentV1,
-    ConsentRevocationJournalErrorV1 as Refusal, ConsentRevocationOperationIdV1,
-    ConsentRevocationPublishedStateV1, ConsentRevocationRequestV1,
+    ConsentRevocationJournalErrorV1 as Refusal, ConsentRevocationPublishedStateV1,
+    ConsentRevocationRequestV1,
 };
 use pos_store::sqlite::consent_revocation_writers::ConsentRevocationAppendRequestV1;
 use pos_store::sqlite::SqliteStore;
@@ -111,7 +112,7 @@ impl ConsentRevocationJournalV1<'_> {
             })
     }
 
-    /// Re-stamp the `Pending` row to `generation`.
+    /// Re-stamp the `Pending` row to `generation` and return it.
     ///
     /// # Errors
     /// Returns the journal refusal of the write.
@@ -119,20 +120,9 @@ impl ConsentRevocationJournalV1<'_> {
         &self,
         generation: ConsentLeaseGenerationV1,
         sleep: &mut dyn FnMut(Duration),
-    ) -> Result<Option<ConsentRevocationOperationIdV1>, Refusal> {
+    ) -> Result<Option<PendingConsentRevocationV1>, Refusal> {
         self.store
-            .restamp_pending_consent_revocation(generation, sleep)
-    }
-
-    /// The session and requested fence of the `Pending` row `operation_id`.
-    ///
-    /// # Errors
-    /// Returns `UnknownOperation` when no `Pending` row carries the identity.
-    pub fn pending_row(
-        &self,
-        operation_id: ConsentRevocationOperationIdV1,
-    ) -> Result<(ConsentRevocationRequestV1, u64), Refusal> {
-        self.store.pending_consent_revocation(operation_id)
+            .restamp_pending_consent_revocation_row(generation, sleep)
     }
 
     /// Verify every `Committed` row and reject extra rows.
@@ -172,6 +162,7 @@ impl<'host> ErasureCommandSenderV1<'host> {
 
 impl ErasureExecutionHostV1 {
     /// Install the Gateway signer the revocation append uses, for tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn install_consent_revocation_signer(&mut self, signer: GatewayRevocationSignerV1) {
         self.consent_revocation_signer = Some(signer);
