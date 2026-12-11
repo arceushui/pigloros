@@ -1,26 +1,30 @@
 //! The Finish-side assembler over a real Reserved pass.
 
 use pos_core::community_lifecycle::{
-    CommunityAnnotationOmissionsV1, CommunityCarriedEventsV1, CommunityContentReferenceV1,
+    CommunityAnnotationOmissionV1, CommunityAnnotationOmissionsV1, CommunityCarriedEventsV1,
+    CommunityContentReferenceV1, CommunityGraphCountsV1, CommunityGraphRootV1,
     CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityMaterializationReferenceV1,
-    CommunityMemberBindingV1, CommunityNativeNodeInputV1, CommunityNativeNodeKindV1,
-    CommunityNativeNodeV1, CommunityPassKeyV1, CommunityPreparedInvocationV1,
-    CommunityProgressReferenceV1, CommunitySourceClosureInputV1, CommunitySourceClosureV1,
-    CommunityTypedInputRefV1, CommunityTypedInputRefsV1, MeteringV1,
+    CommunityMemberBindingV1, CommunityMemberProgressV1, CommunityNativeNodeInputV1,
+    CommunityNativeNodeKindV1, CommunityNativeNodeV1, CommunityPassKeyV1,
+    CommunityPreparedInvocationV1, CommunityProgressReferenceV1, CommunitySourceClosureInputV1,
+    CommunitySourceClosureV1, CommunityTypedInputRefV1, CommunityTypedInputRefsV1, MeteringV1,
 };
 use pos_core::{ErasureArtifactClassV1, Hash, ImplementationKeyV1, RecordedDependencyClassV1, Seq};
 use zeroize::Zeroizing;
 
 use super::super::tests::{drive_reused, member_digests, members_of, Scene, REQUEST};
 use super::super::view::schema_of;
-use super::{evidence_of, retained_of, CommunityFinishMemberSuppliedV1, CommunityFinishSuppliedV1};
-use crate::community::pass_candidate::CommunityCandidateRecordV1;
+use super::{
+    evidence_of, retained_of, CommunityFinishCandidateV1, CommunityFinishMemberSuppliedV1,
+    CommunityFinishSuppliedV1,
+};
+use crate::community::pass_candidate::{CommunityCandidateRecordV1, CommunityRecordKeyV1};
 use crate::community::pass_publish::tests::{Case, OPERATION};
 use crate::community::pass_record::CommunityPassStatusV1;
 use crate::community::{
     CommunityFixtureWorkerV1, CommunityPassHostV1, CommunityPassMemberSuppliedV1,
     CommunityPassProgressV1, CommunityPassRunOutcomeV1, CommunityPassWorkerOutputV1,
-    CommunitySealRetainedV1, MemoryCommunityDomainV1,
+    CommunityRecordProducerV1, CommunitySealRetainedV1, MemoryCommunityDomainV1,
 };
 use crate::community_initialization_fixture::{hash, target, Fallible, Roster, HORIZON, SCHEMA};
 
@@ -33,6 +37,61 @@ struct Parts<'a> {
     closures: Vec<CommunitySourceClosureV1<'static>>,
     outputs: Vec<CommunityPassWorkerOutputV1>,
     outcome_horizon: u64,
+}
+
+/// The graph counts of the initialization's own CGR1.
+fn initial_graph_counts(domain: &MemoryCommunityDomainV1) -> Fallible<CommunityGraphCountsV1> {
+    let generation = domain.pass_read(target())?.generation;
+    let (committed, key) = domain.admitting_initialization(target(), generation)?;
+    let sealed = committed
+        .records
+        .iter()
+        .find(|sealed| schema_of(sealed).is_ok_and(|schema| schema == Schema::Cgr1))
+        .ok_or("a graph root")?;
+    let bytes = domain.open_sealed(key, sealed)?.1;
+    Ok(CommunityGraphRootV1::from_canonical_cbor(&bytes)?
+        .as_input()
+        .graph_counts)
+}
+
+/// Each invoked member's binding, state revision and cursor from its CMS1,
+/// in candidate order.
+fn progress_rows(finish: &CommunityFinishCandidateV1<'_>) -> Fallible<Vec<(Hash, Hash, u64)>> {
+    finish
+        .candidate()
+        .member_progress()
+        .map(|(_, bytes)| {
+            let record = CommunityMemberProgressV1::from_canonical_cbor(bytes)?;
+            let fields = record.as_input();
+            Ok((
+                fields.member_binding_digest,
+                fields.state_revision_digest,
+                fields.forwarded_cursor.as_u64(),
+            ))
+        })
+        .collect()
+}
+
+/// The omissions the test gives the member at roster position `at`.
+fn omissions_at(at: usize) -> CommunityAnnotationOmissionsV1 {
+    CommunityAnnotationOmissionsV1::none().with_reason(
+        [
+            CommunityAnnotationOmissionV1::InvalidClaim,
+            CommunityAnnotationOmissionV1::AnnotationPolicy,
+        ][at],
+    )
+}
+
+/// The CSR1 the CMS1's state revision digest names.
+fn revision_record<'f>(
+    finish: &'f CommunityFinishCandidateV1<'_>,
+    digest: Hash,
+) -> Fallible<&'f CommunityCandidateRecordV1> {
+    Ok(finish
+        .candidate()
+        .records()
+        .find(|record| record.magic() == *b"CSR1" && record.logical_digest() == digest)
+        .ok_or("a revision record")?)
 }
 
 fn closures_of(generation: [u8; 16]) -> Fallible<Vec<CommunitySourceClosureV1<'static>>> {
@@ -98,9 +157,9 @@ fn bindings_of<'a>(
     Ok(all)
 }
 
-const fn progress() -> CommunityPassProgressV1<'static> {
+fn progress(at: usize) -> CommunityPassProgressV1<'static> {
     CommunityPassProgressV1 {
-        forwarded_cursor: Seq::from_u64(5),
+        forwarded_cursor: Seq::from_u64([5, 6][at]),
         carried_events: CommunityCarriedEventsV1::from_events(&[]),
         step_chain: CommunityProgressReferenceV1::None,
         history_input: CommunityProgressReferenceV1::None,
@@ -120,10 +179,10 @@ impl<'a> Parts<'a> {
                 prepared: step.prepared,
                 closure: &self.closures[step.roster_index],
                 input_heights: &[],
-                predecessor_revision_digest: hash(0x50),
-                predecessor_revision_height: 1,
+                predecessor_revision_digest: hash([0x50, 0x51][step.roster_index]),
+                predecessor_revision_height: [1, 2][step.roster_index],
                 output: &self.outputs[step.roster_index],
-                progress: progress(),
+                progress: progress(step.roster_index),
                 trace_horizon_micros: self.outcome_horizon,
                 omissions: CommunityAnnotationOmissionsV1::none(),
                 annotations: &[],
@@ -173,7 +232,18 @@ fn finishing(
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    reserved(&roster, &mut case, check)
+    reserved(&roster, &mut case, true, check)
+}
+
+/// [`finishing`] with the record's members left in the due order, which is
+/// the profile roster's.
+fn finishing_in_due_order(
+    check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
+) -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    reserved(&roster, &mut case, false, check)
 }
 
 /// The fixture roster is in stable-entry order, which is not the digest
@@ -195,6 +265,7 @@ fn due_in_digest_order(case: &mut Case<'_>) -> TestResult {
 fn reserved(
     roster: &Roster,
     case: &mut Case<'_>,
+    digest_order: bool,
     check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
 ) -> TestResult {
     case.install(HORIZON, HORIZON);
@@ -210,7 +281,9 @@ fn reserved(
     let mut worker = CommunityFixtureWorkerV1::new();
     let outcome = drive_reused(case, &scene, &mut worker)??;
     assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
-    due_in_digest_order(case)?;
+    if digest_order {
+        due_in_digest_order(case)?;
+    }
     let domain = &case.domain.world.domain;
     let digests = member_digests(domain)?;
     let bytes = binding_bytes(domain, generation)?;
@@ -228,8 +301,12 @@ fn reserved(
 }
 
 fn node(ordinal: u32) -> Fallible<CommunityNativeNodeV1<'static>> {
+    node_of([0x5a; 16], ordinal)
+}
+
+fn node_of(store_incarnation: [u8; 16], ordinal: u32) -> Fallible<CommunityNativeNodeV1<'static>> {
     Ok(CommunityNativeNodeV1::new(CommunityNativeNodeInputV1 {
-        store_incarnation: [0x5a; 16],
+        store_incarnation,
         timeline: target(),
         generation: [2; 16],
         producer_ordinal: 9,
@@ -253,7 +330,7 @@ fn the_candidate_and_the_seal_input_are_derived_from_the_reserved_pass() -> Test
     finishing(|case, parts, steps| {
         let members = parts.members(steps);
         let domain = &case.domain.world.domain;
-        let prior = domain.pass_read(target())?.graph_counts;
+        let prior = initial_graph_counts(domain)?;
         let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
         let input = finish.seal_input();
         assert_eq!(
@@ -270,6 +347,7 @@ fn the_candidate_and_the_seal_input_are_derived_from_the_reserved_pass() -> Test
         );
         assert_eq!(input.candidate.graph_counts.keys, prior.keys);
         assert!(input.candidate.graph_counts.registrations > prior.registrations);
+        assert!(input.candidate.graph_counts.edges >= prior.edges);
         Ok(())
     })
 }
@@ -499,15 +577,27 @@ fn the_candidate_builders_refusals_are_returned() -> TestResult {
 }
 
 #[test]
-fn members_are_ranked_by_binding_digest_not_by_roster_position() -> TestResult {
-    finishing(|case, parts, steps| {
-        let members = parts.members(steps);
+fn members_in_due_order_are_ranked_by_binding_digest() -> TestResult {
+    finishing_in_due_order(|case, parts, steps| {
+        let mut members = parts.members(steps);
+        for member in &mut members {
+            member.omissions = omissions_at(member.roster_index);
+        }
         let domain = &case.domain.world.domain;
         let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
         let digests = member_digests(domain)?;
         let mut ranked = digests.clone();
         ranked.sort();
         assert_ne!(digests, ranked);
+        let held: Vec<Hash> = domain
+            .pass_record(target(), OPERATION)
+            .ok_or("a record")?
+            .reserved
+            .members
+            .iter()
+            .map(|member| member.cmb1_digest)
+            .collect();
+        assert_eq!(held, digests);
         let contexts: Vec<Hash> = finish
             .candidate()
             .annotation_contexts()
@@ -515,8 +605,8 @@ fn members_are_ranked_by_binding_digest_not_by_roster_position() -> TestResult {
             .map(|context| context.member_binding_digest)
             .collect();
         assert_eq!(contexts, ranked);
-        let invoked: Vec<Hash> = finish
-            .seal_input()
+        let input = finish.seal_input();
+        let invoked: Vec<Hash> = input
             .invocations
             .iter()
             .map(|invocation| invocation.context.member_binding_digest)
@@ -528,6 +618,21 @@ fn members_are_ranked_by_binding_digest_not_by_roster_position() -> TestResult {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(indices, vec![0, 1]);
+        for (rank, (digest, revision, cursor)) in progress_rows(&finish)?.into_iter().enumerate() {
+            let at = digests
+                .iter()
+                .position(|held| *held == digest)
+                .ok_or("a member")?;
+            assert_eq!(digest, ranked[rank]);
+            assert_eq!(cursor, [5, 6][at]);
+            assert!(revision_record(&finish, revision)?.children().contains(
+                &CommunityRecordKeyV1 {
+                    magic: *b"CSR1",
+                    logical_digest: hash([0x50, 0x51][at]),
+                }
+            ));
+            assert!(input.invocations[rank].omissions == omissions_at(at));
+        }
         Ok(())
     })
 }
@@ -538,16 +643,63 @@ fn the_graph_roots_are_the_sorted_new_revisions() -> TestResult {
         let members = parts.members(steps);
         let domain = &case.domain.world.domain;
         let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
-        let roots = finish.candidate().graph_roots();
-        let nodes: Vec<Hash> = finish
-            .candidate()
-            .records()
-            .filter(|record| record.magic() == *b"CPN1")
-            .map(CommunityCandidateRecordV1::logical_digest)
+        let mut expected = Vec::new();
+        for (_, revision, _) in progress_rows(&finish)? {
+            match revision_record(&finish, revision)?.producer() {
+                CommunityRecordProducerV1::Node(node) => expected.push(node),
+                CommunityRecordProducerV1::Request => return Err("a node producer".into()),
+            }
+        }
+        expected.sort_unstable();
+        assert!(finish.candidate().graph_roots() == expected);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_retained_member_is_a_graph_root_and_passes_through_the_seal_input() -> TestResult {
+    finishing(|case, parts, steps| {
+        let domain = &mut case.domain.world.domain;
+        let digests = member_digests(domain)?;
+        let mut ranked = digests.clone();
+        ranked.sort();
+        let kept = ranked[1];
+        domain
+            .pass_records
+            .get_mut(&(target(), OPERATION))
+            .ok_or("a record")?
+            .reserved
+            .members
+            .retain(|member| member.cmb1_digest != kept);
+        let at = digests
+            .iter()
+            .position(|digest| *digest == kept)
+            .ok_or("a member")?;
+        let all = parts.members(steps);
+        let members: Vec<_> = all
+            .into_iter()
+            .filter(|member| member.roster_index != at)
             .collect();
+        let node = node_of(domain.store_incarnation(), 49)?;
+        let retained = [CommunitySealRetainedV1 {
+            member_binding_digest: kept,
+            revision_node: &node,
+            revision: &[],
+        }];
+        let required = [node.reference()];
+        let sup = CommunityFinishSuppliedV1 {
+            required_nodes: &required,
+            ..supplied(parts, &members, &retained)
+        };
+        let finish = domain.assemble_finish(&sup)?;
+        let roots = finish.candidate().graph_roots();
         assert_eq!(roots.len(), 2);
-        assert!(roots[0] < roots[1]);
-        assert!(roots.iter().all(|root| nodes.contains(&root.node_digest)));
+        assert!(roots.contains(&node.reference()));
+        let input = finish.seal_input();
+        assert_eq!(input.retained.len(), 1);
+        assert_eq!(input.retained[0].member_binding_digest, kept);
+        assert!(input.retained[0].revision_node.reference() == node.reference());
+        assert_eq!(input.invocations.len(), 1);
         Ok(())
     })
 }
