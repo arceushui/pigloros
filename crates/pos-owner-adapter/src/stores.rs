@@ -58,7 +58,7 @@ impl<'store> QualifiedOwnerStores<'store> {
 
 /// `registry_epoch_ceiling` also records the root Timeline it resolved (or
 /// forgets it when the lookup or the read refuses); `register` requires that
-/// same root. Every call, including the P5 deletion's, replaces the record.
+/// same root. Every call, including the discard of a failed attempt, replaces the record.
 impl EnrollmentStore for QualifiedOwnerStores<'_> {
     fn registry_epoch_ceiling(
         &mut self,
