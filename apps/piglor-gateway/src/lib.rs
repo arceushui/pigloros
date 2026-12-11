@@ -4844,7 +4844,7 @@ mod tests {
         .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
     }
 
-    async fn reads_inside_the_consent_snapshot(gateway: &Gateway) -> bool {
+    async fn snapshot_read_outcomes(gateway: &Gateway) -> (bool, bool) {
         let served = gateway
             .store
             .projection_head(pos_core::TimelineId::new())
@@ -4862,7 +4862,7 @@ mod tests {
                 CoreError::ConsentAuthority(_)
             ))
         );
-        served && refused
+        (served, refused)
     }
 
     fn memory_host() -> ErasureExecutionHostV1 {
@@ -4876,7 +4876,7 @@ mod tests {
     #[tokio::test]
     async fn the_harness_gateway_reads_inside_the_consent_snapshot() {
         let gateway = Gateway::unprotected_for_harness(memory_host()).test_ok();
-        assert!(reads_inside_the_consent_snapshot(&gateway).await);
+        assert_eq!(snapshot_read_outcomes(&gateway).await, (true, true));
     }
 
     #[tokio::test]
@@ -4893,7 +4893,7 @@ mod tests {
             &binding,
         )
         .test_ok();
-        assert!(reads_inside_the_consent_snapshot(&gateway).await);
+        assert_eq!(snapshot_read_outcomes(&gateway).await, (true, true));
     }
 
     #[tokio::test]
@@ -4906,7 +4906,7 @@ mod tests {
         let gateway =
             Gateway::new_with_owntracks_erasure_host(host, &OwnTracksOwnerKey([0; 32]), None)
                 .test_ok();
-        assert!(reads_inside_the_consent_snapshot(&gateway).await);
+        assert_eq!(snapshot_read_outcomes(&gateway).await, (true, true));
     }
 
     trait TestValueExt<T> {

@@ -26,8 +26,6 @@ pub(in crate::executor) const SQLITE_OUTCOMES: [Outcome; 3] = [
 /// What [`memory_outcomes`] answers for a read the fence serves and refuses.
 pub(in crate::executor) const MEMORY_OUTCOMES: [&str; 2] = ["served", "Quarantined"];
 
-const REFUSAL: &str = "ConsentAuthority(";
-
 /// The outcome of a read as text, empty on success.
 pub(in crate::executor) fn error_text<T, E: Debug>(result: Result<T, E>) -> String {
     result
@@ -94,19 +92,11 @@ fn quarantined(authority: &ConsentAuthority) -> bool {
     authority.state() == ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
 }
 
-fn served_or_other(text: &str) -> &'static str {
-    if text.contains(REFUSAL) {
-        "other"
-    } else {
-        "served"
-    }
-}
-
 fn classify(text: &str) -> &'static str {
     ["LeaseFenced", "Quarantined"]
         .into_iter()
         .find(|name| text.contains(name))
-        .unwrap_or_else(|| served_or_other(text))
+        .unwrap_or("served")
 }
 
 fn sqlite_outcome(

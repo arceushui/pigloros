@@ -839,23 +839,43 @@ fn build_timeline_member(
     budget: &mut ExportReadBudgetV1,
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
-    fence_export_member(host)?;
-    let read = host
-        .read_sender()
-        .map_err(ExportReadErrorV1::Host)
-        .and_then(|mut reads| reads.read_export_timeline_member(meta, local_head, budget));
-    let member = match read {
+    fenced_member_read(host, |host| {
+        let read = host
+            .read_sender()
+            .map_err(ExportReadErrorV1::Host)
+            .and_then(|mut reads| reads.read_export_timeline_member(meta, local_head, budget));
+        export_member_of_read(read, (meta, actor, local_head), limits)
+    })
+}
+
+/// The member of `meta` from its read: a frozen fence is `evidence-missing`.
+fn export_member_of_read(
+    read: Result<ExportTimelineReadV1, ExportReadErrorV1>,
+    (meta, actor, local_head): (&TimelineMeta, EntityId, u64),
+    limits: &ExportLimitsV1,
+) -> BuildResult<BuiltExportMemberV1> {
+    match read {
         Ok(read) => export_events_member(meta, actor, local_head, &read, limits),
         Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen)) => {
             Ok(frozen_export_member(meta.id))
         }
         Err(error) => Err(subject_export_read_error(error, limits)),
-    };
-    member.and_then(|member| fence_export_member(host).map(|()| member))
+    }
 }
 
-/// An empty fenced snapshot: the member read owns a protected effect interval
-/// that cannot run inside one, so the fence is checked before and after it.
+/// Run `read`, which owns a protected effect interval that cannot run inside
+/// a snapshot, between two empty fenced snapshots: a refusal of either
+/// withholds what `read` returned.
+fn fenced_member_read<T>(
+    host: &mut ErasureExecutionHostV1,
+    read: impl FnOnce(&mut ErasureExecutionHostV1) -> BuildResult<T>,
+) -> BuildResult<T> {
+    fence_export_member(host)
+        .and_then(|()| read(host))
+        .and_then(|member| fence_export_member(host).map(|()| member))
+}
+
+/// An empty fenced snapshot.
 fn fence_export_member(host: &mut ErasureExecutionHostV1) -> BuildResult<()> {
     host.read_fenced(|_| Ok(()))
         .map_err(export_build_read_error)

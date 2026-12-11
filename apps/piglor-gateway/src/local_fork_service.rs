@@ -2348,7 +2348,7 @@ pub mod tests {
         Ok(started.0)
     }
 
-    async fn fork_gateway_reads_fenced(gateway: &Gateway) -> bool {
+    async fn fork_gateway_read_outcomes(gateway: &Gateway) -> (bool, bool) {
         let served = gateway
             .store
             .projection_head(TimelineId::new())
@@ -2363,14 +2363,14 @@ pub mod tests {
                 pos_core::CoreError::ConsentAuthority(_)
             ))
         );
-        served && refused
+        (served, refused)
     }
 
     #[tokio::test]
     async fn the_fork_admission_gateway_reads_inside_the_consent_snapshot() -> TestResult {
         let (world, _) = provisioned_world(&[])?;
         let gateway = fork_gateway_of(&world)?;
-        assert!(fork_gateway_reads_fenced(&gateway).await);
+        assert_eq!(fork_gateway_read_outcomes(&gateway).await, (true, true));
         Ok(())
     }
 

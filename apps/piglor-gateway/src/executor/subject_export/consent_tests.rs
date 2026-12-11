@@ -1,5 +1,12 @@
 //! The export reads run inside the fenced consent snapshot.
 
+use std::cell::Cell;
+
+use pos_core::{
+    ConsentAuthority, ConsentAuthorityOriginV1, ConsentQuarantineCauseV1, ErasureRecoveryLimitsV1,
+};
+use pos_store::StoreConfig;
+
 use super::tests::{fresh_export_commit, EVENTS, PRINCIPAL};
 use super::*;
 use crate::executor::consent_read::fixtures::{
@@ -136,7 +143,7 @@ fn member_text(host: &mut ErasureExecutionHostV1) -> String {
 }
 
 #[test]
-fn a_member_read_is_fenced_before_and_after_it() -> TestResult {
+fn a_member_read_is_fenced_in_every_store() -> TestResult {
     assert_eq!(sqlite_outcomes(&no_prepare, &member_text)?, SQLITE_OUTCOMES);
     assert_eq!(memory_outcomes(&no_prepare, &member_text)?, MEMORY_OUTCOMES);
     Ok(())
@@ -150,5 +157,57 @@ fn fence_text(host: &mut ErasureExecutionHostV1) -> String {
 fn the_member_fence_is_an_empty_snapshot() -> TestResult {
     assert_eq!(sqlite_outcomes(&no_prepare, &fence_text)?, SQLITE_OUTCOMES);
     assert_eq!(memory_outcomes(&no_prepare, &fence_text)?, MEMORY_OUTCOMES);
+    Ok(())
+}
+
+fn serving_memory_host() -> TestResult<(ErasureExecutionHostV1, ConsentAuthority)> {
+    let mut host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    host.bind_consent_read_authority(authority.clone());
+    Ok((host, authority))
+}
+
+#[test]
+fn a_member_read_inside_a_serving_authority_is_returned() -> TestResult {
+    let (mut host, _authority) = serving_memory_host()?;
+    assert_eq!(fenced_member_read(&mut host, |_| Ok(7_u8)), Ok(7));
+    Ok(())
+}
+
+#[test]
+fn a_member_read_is_not_run_for_a_quarantined_authority() -> TestResult {
+    let (mut host, authority) = serving_memory_host()?;
+    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    let ran = Cell::new(false);
+    let read = fenced_member_read(&mut host, |_| {
+        ran.set(true);
+        Ok(7_u8)
+    });
+    assert_eq!(
+        read,
+        Err(ExportBuildErrorV1::Consent(
+            ConsentAuthorityErrorV1::Quarantined
+        ))
+    );
+    assert!(!ran.get());
+    Ok(())
+}
+
+#[test]
+fn a_member_read_that_ends_quarantined_withholds_its_bytes() -> TestResult {
+    let (mut host, authority) = serving_memory_host()?;
+    let read = fenced_member_read(&mut host, |_| {
+        authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+        Ok(7_u8)
+    });
+    assert_eq!(
+        read,
+        Err(ExportBuildErrorV1::Consent(
+            ConsentAuthorityErrorV1::Quarantined
+        ))
+    );
     Ok(())
 }
