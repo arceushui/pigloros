@@ -294,12 +294,12 @@ impl MemoryCommunityDomainV1 {
     /// # Errors
     /// `InvalidBinding` for a pass that is not Reserved, a due member the
     /// host supplied no step for, a step for no due member or a second step
-    /// for one, a prepared invocation that is not the one
-    /// the Reserve bound and a retained member that is not in the selected
-    /// head. `EvidenceUnavailable` for a Timeline whose selected state cannot
-    /// be read. `StaleGeneration` and `StaleFrontier` for a selected state
-    /// other than the one the pass was reserved over. After those, the
-    /// candidate builder's refusals.
+    /// for one, a prepared invocation that is not the one the Reserve bound
+    /// and a retained member that is not in the selected head.
+    /// `EvidenceUnavailable` for a Timeline whose selected state cannot be
+    /// read. `StaleGeneration` and `StaleFrontier` for a selected state other
+    /// than the one the pass was reserved over. After those, the candidate
+    /// builder's refusals.
     pub fn assemble_finish<'a>(
         &self,
         supplied: &CommunityFinishSuppliedV1<'a>,
