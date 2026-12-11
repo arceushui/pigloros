@@ -5,7 +5,11 @@
 //! no Driver state: each call aborts what it staged, so the same registry
 //! stages the same steps for every Tick and for a resumed run.
 
-use pos_core::{ids::TimelineId, output_policy::OutputAuthorityV1, Event, Seq, TimelineMeta};
+use pos_core::{
+    ids::{PluginId, TimelineId},
+    output_policy::OutputAuthorityV1,
+    Event, Seq, TimelineMeta,
+};
 
 use super::{
     factual_dependencies::output_authorities, owner_id::entry_identity, AnchoredSelection,
@@ -21,7 +25,7 @@ impl PluginRegistry {
     /// Step every registered Driver against the Fork's prefix through
     /// `observed_through` and return each Driver's declared step.
     ///
-    /// The Driver at index `i` holds scheduler position `i + 1`. Each step
+    /// The i-th stepped Driver holds scheduler position `i + 1`. Each step
     /// carries the Driver's owner ID, its replay identity, its own output, and
     /// the replay obligation its output policy declares for every output.
     /// `committed_events` is the host-filtered Event prefix of the Fork
@@ -47,12 +51,15 @@ impl PluginRegistry {
             committed_events,
             &OperationContext::Public,
         )?;
-        let (steps, staged) = self
-            .pending_step
-            .take()
-            .map_or_else(Default::default, |pending| {
-                (self.declared_steps(&pending), pending.driver_ids)
-            });
+        let pending: Vec<PendingStep> = self.pending_step.take().into_iter().collect();
+        let steps: Vec<CounterfactualDeclaredStepV1> = pending
+            .iter()
+            .flat_map(|staged| self.declared_steps(staged))
+            .collect();
+        let staged: Vec<PluginId> = pending
+            .into_iter()
+            .flat_map(|staged| staged.driver_ids)
+            .collect();
         self.abort_drivers(&staged).map_or(Ok(steps), Err)
     }
 

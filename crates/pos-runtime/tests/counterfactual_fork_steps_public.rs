@@ -75,6 +75,7 @@ struct FixtureDriver {
     step_inputs: Vec<DirectInputRefV1>,
     direct_inputs: Vec<DirectInputRefV1>,
     fail: Arc<AtomicBool>,
+    fault: Arc<AtomicBool>,
     probe: Shared,
 }
 
@@ -121,6 +122,9 @@ impl Driver for FixtureDriver {
 
     fn abort_step(&mut self) {
         self.probe.lock().aborts += 1;
+        if self.fault.load(Ordering::SeqCst) {
+            std::panic::resume_unwind(Box::new("abort fault"));
+        }
     }
 }
 
@@ -132,6 +136,7 @@ struct World {
     cut: Seq,
     events: Vec<Event>,
     fail: Arc<AtomicBool>,
+    fault: Arc<AtomicBool>,
     lead: Shared,
     tail: Shared,
 }
@@ -150,7 +155,7 @@ const fn node_digest(byte: u8) -> DirectInputRefV1 {
     }
 }
 
-fn lead_driver(fail: &Arc<AtomicBool>, probe: &Shared) -> FixtureDriver {
+fn lead_driver(fail: &Arc<AtomicBool>, fault: &Arc<AtomicBool>, probe: &Shared) -> FixtureDriver {
     FixtureDriver {
         name: "lead",
         event_type: LEAD_EVENT,
@@ -160,6 +165,7 @@ fn lead_driver(fail: &Arc<AtomicBool>, probe: &Shared) -> FixtureDriver {
         }],
         direct_inputs: vec![node_digest(0x31)],
         fail: Arc::clone(fail),
+        fault: Arc::clone(fault),
         probe: probe.clone(),
     }
 }
@@ -172,6 +178,7 @@ fn tail_driver(probe: &Shared) -> FixtureDriver {
         step_inputs: Vec::new(),
         direct_inputs: Vec::new(),
         fail: Arc::new(AtomicBool::new(false)),
+        fault: Arc::new(AtomicBool::new(false)),
         probe: probe.clone(),
     }
 }
@@ -193,9 +200,10 @@ fn world() -> TestResult<World> {
     let root = store.create_timeline("root")?.id();
     store.append(root, &[input_draft(), input_draft()])?;
     let fail = Arc::new(AtomicBool::new(false));
+    let fault = Arc::new(AtomicBool::new(false));
     let (lead, tail) = (Shared::default(), Shared::default());
     let mut registry = PluginRegistry::new().with_erasure_gate(gate);
-    register(&mut registry, 0x7101, lead_driver(&fail, &lead))?;
+    register(&mut registry, 0x7101, lead_driver(&fail, &fault, &lead))?;
     register(&mut registry, 0x7102, tail_driver(&tail))?;
     registry.compose_non_participant_drivers()?;
     let cut = store.logical_head(root)?;
@@ -212,6 +220,7 @@ fn world() -> TestResult<World> {
         cut,
         events,
         fail,
+        fault,
         lead,
         tail,
     })
@@ -249,7 +258,7 @@ fn expected_step(
 fn expected_steps(world: &World) -> TestResult<Vec<CounterfactualDeclaredStepV1>> {
     let (lead, tail) = (&world.lead, &world.tail);
     let steps = vec![
-        expected_step(world, 0, &lead_driver(&world.fail, lead))?,
+        expected_step(world, 0, &lead_driver(&world.fail, &world.fault, lead))?,
         expected_step(world, 1, &tail_driver(tail))?,
     ];
     Ok(steps)
@@ -318,5 +327,16 @@ fn a_failing_driver_fails_the_call_and_the_next_call_succeeds() -> TestResult {
     assert_eq!(world.tail.lock().anchors, Vec::new());
     world.fail.store(false, Ordering::SeqCst);
     assert_eq!(world.step()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn an_abort_that_panics_fails_the_call_and_poisons_the_registry() -> TestResult {
+    let mut world = world()?;
+    world.fault.store(true, Ordering::SeqCst);
+    let error = world.step().err().ok_or("the call must fail")?;
+    assert!(matches!(error, RuntimeError::DriverAbortPanicked { ref name } if name == "lead"));
+    let next = world.step().err().ok_or("the registry is poisoned")?;
+    assert!(matches!(next, RuntimeError::DriverCommitPanicked { ref name } if name == "lead"));
     Ok(())
 }
