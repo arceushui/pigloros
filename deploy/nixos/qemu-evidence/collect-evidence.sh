@@ -788,7 +788,8 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   # What the runtime and attempt units said, to read a case that ended before it ran (the judge
   # reads none of this file). A noisy stderr is cut first, so that it cannot push out the newest
   # journal lines or the stager's status line.
-  cap_evidence "${dir}/execute-stderr" $((EVIDENCE_LIMIT - TIMING_LIMIT - JOURNAL_LIMIT - STATUS_LINE_LIMIT))
+  # The extra 1 is the newline that ends a cut last line.
+  cap_evidence "${dir}/execute-stderr" $((EVIDENCE_LIMIT - TIMING_LIMIT - JOURNAL_LIMIT - STATUS_LINE_LIMIT - 1))
   journalctl --sync || true
   # A cut noisy stderr may end mid-line: start the next block on a line of its own.
   if [[ -n $(tail -c 1 "${dir}/execute-stderr") ]]; then
@@ -809,7 +810,8 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   # The tail leaves out the lines the timing block already holds.
   { journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
     --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
-    | tail -n 300 | { grep -vxFf <(printf '%s\n' "${timing}") || true; } \
+    | tail -n 300 \
+    | { if [[ -n ${timing} ]]; then grep -vxFf <(printf '%s\n' "${timing}") || true; else cat; fi; } \
     | tail -c "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
   # The newest stdout and stderr of the runtime and attempt units.
   { journalctl --boot --since="@${began}" --no-pager --output=cat _TRANSPORT=stdout \

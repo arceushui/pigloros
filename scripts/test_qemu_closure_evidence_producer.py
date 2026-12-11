@@ -1014,7 +1014,7 @@ class ProducerShellTests(unittest.TestCase):
         # The noise is cut to leave room for the journal's newest lines and the status line.
         status_line = "stager exit status 4\n"
         stderr = (case / "execute-stderr").read_text()
-        noise = "x" * (judge.MAX_EVIDENCE_BYTES - 8192 - 16384 - 32)
+        noise = "x" * (judge.MAX_EVIDENCE_BYTES - 8192 - 16384 - 32 - 1)
         self.assertTrue(stderr.startswith(noise))
         self.assertFalse(stderr.startswith(noise + "x"))
         self.assertIn("journal line of", stderr)
@@ -1033,7 +1033,7 @@ class ProducerShellTests(unittest.TestCase):
         case = out / "provider-cases" / "work-area-exhaustion"
         stderr = (case / "execute-stderr").read_text()
         status_line = "stager exit status 4\n"
-        noise = judge.MAX_EVIDENCE_BYTES - 8192 - 16384 - 32
+        noise = judge.MAX_EVIDENCE_BYTES - 8192 - 16384 - 32 - 1
         self.assertEqual(len(stderr), noise + 1 + 16384 + len(status_line))
         self.assertLessEqual(len(stderr), judge.MAX_EVIDENCE_BYTES)
         self.assertTrue(stderr.startswith("x" * noise))
@@ -1062,7 +1062,7 @@ class ProducerShellTests(unittest.TestCase):
         lines = stderr.splitlines()
         self.assertEqual(lines.count(self.TIMING + " exchange 1"), 1)
         self.assertIn(self.TIMING + " exchange 64", lines)
-        self.assertNotIn(self.TIMING + " exchange 65", lines[:64])
+        self.assertNotIn(self.TIMING + " exchange 65", lines)
         self.assertIn(self.TIMING + " exchange 3000", lines)
         self.assertEqual({path.name for path in case.iterdir()}, self.case_files())
 
@@ -1117,6 +1117,26 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(lines.count(self.TIMING + " a"), 1)
         self.assertEqual(lines.count(self.TIMING + " b"), 1)
         self.assertEqual(lines.count("other line"), 1)
+
+    def test_a_full_timing_block_and_a_flooded_tail_keep_a_cut_stderr_within_the_judges_bound(self):
+        import check_provider_conformance as judge
+        pad = "p" * (127 - len(self.TIMING) - 1)
+        out = self.base / "out"
+        script = self.provider_case_script(out, noisy=True)
+        self.shell.stub(
+            "journalctl",
+            'if [[ $1 == --sync ]]; then exit 0; fi\n' + self.RUNTIME_ONLY
+            + 'seq 1 64 | awk \'{ printf "' + self.TIMING + ' %s\\n", "' + pad + '" }\'; else '
+            'seq 1 3000 | awk \'{ printf "line %d ' + "y" * 100 + '\\n", $1 }\'; fi')
+        self.shell.out(script, COLLECTOR)
+        stderr = (out / "provider-cases" / "work-area-exhaustion" / "execute-stderr").read_bytes()
+        self.assertEqual(stderr.count((self.TIMING + " " + pad + "\n").encode()), 64)
+        self.assertLessEqual(len(stderr), judge.MAX_EVIDENCE_BYTES)
+
+    def test_empty_journal_lines_stay_in_the_tail_when_there_are_no_timing_lines(self):
+        case, stderr = self.timing_case(
+            'if [[ $1 != --sync ]]; then printf "first\\n\\nsecond\\n"; fi')
+        self.assertIn("first\n\nsecond\n", stderr)
 
     def test_a_cut_stderr_does_not_glue_its_last_line_to_the_timing_lines(self):
         out = self.base / "out"
