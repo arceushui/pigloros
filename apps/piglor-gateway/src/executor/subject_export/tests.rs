@@ -2309,7 +2309,7 @@ fn every_build_error_maps_to_its_answer() {
     ];
     for (error, admitted, read) in cases {
         assert_eq!(
-            format!("{:?}", admission_failure_of_build(error, &limits)),
+            format!("{:?}", export_admission_failure(error, &limits)),
             admitted
         );
         assert_eq!(
@@ -2334,7 +2334,7 @@ fn every_build_error_maps_to_its_answer() {
     ];
     for (error, expected) in reads {
         assert_eq!(
-            export_read_build_error(error, &ExportLimitsV1::SERVED),
+            subject_export_read_error(error, &ExportLimitsV1::SERVED),
             expected
         );
     }
@@ -2729,7 +2729,7 @@ fn a_fenced_read_error_is_a_build_error_of_its_kind() {
 
 #[test]
 fn a_consent_build_error_is_a_store_failure_of_the_refusal() {
-    let failure = admission_failure_of_build(
+    let failure = export_admission_failure(
         ExportBuildErrorV1::Consent(ConsentAuthorityErrorV1::LeaseFenced),
         &ExportLimitsV1::SERVED,
     );
@@ -2745,7 +2745,7 @@ fn a_consent_build_error_is_a_store_failure_of_the_refusal() {
 fn a_consent_read_error_is_the_consent_build_error() {
     let refusal = ConsentAuthorityErrorV1::LeaseFenced;
     assert_eq!(
-        export_read_build_error(ExportReadErrorV1::Consent(refusal), &ExportLimitsV1::SERVED),
+        subject_export_read_error(ExportReadErrorV1::Consent(refusal), &ExportLimitsV1::SERVED),
         ExportBuildErrorV1::Consent(refusal)
     );
 }

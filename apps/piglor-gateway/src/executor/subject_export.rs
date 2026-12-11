@@ -567,7 +567,7 @@ fn build_export_claim(
             export_produced_under_epochs(host, &cut, &built, &budget, limits)
                 .map(|epochs| (built, epochs))
         })
-        .map_err(|error| admission_failure_of_build(error, limits));
+        .map_err(|error| export_admission_failure(error, limits));
     let (built, produced_under_epochs) = admitted?;
     export_binding_digest(host.gateway_mode_binding()).map(|mode_profile_digest| ExportClaimV1 {
         principal_id: commit.principal_id,
@@ -660,7 +660,7 @@ fn export_revision_pins(
             })
         })
         .map_err(SubjectExportFailureV1::from)
-        .and_then(|pinned| pinned.map_err(|error| admission_failure_of_build(error, limits)))
+        .and_then(|pinned| pinned.map_err(|error| export_admission_failure(error, limits)))
 }
 
 /// Every revision of `actor`, erased ones included, in key order; more than
@@ -858,13 +858,13 @@ fn export_member_of_read(
         Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen)) => {
             Ok(frozen_export_member(meta.id))
         }
-        Err(error) => Err(export_read_build_error(error, limits)),
+        Err(error) => Err(subject_export_read_error(error, limits)),
     }
 }
 
 /// A read error of the build: a host error stays one, a store with fewer
 /// Events than the pinned head is the internal-failure arm.
-const fn export_read_build_error(
+const fn subject_export_read_error(
     error: ExportReadErrorV1,
     limits: &ExportLimitsV1,
 ) -> ExportBuildErrorV1 {
@@ -872,10 +872,20 @@ const fn export_read_build_error(
         ExportReadErrorV1::Host(error) => ExportBuildErrorV1::Host(error),
         ExportReadErrorV1::Consent(refusal) => ExportBuildErrorV1::Consent(refusal),
         ExportReadErrorV1::Incomplete => ExportBuildErrorV1::Internal,
+        bound => bounded_read_error(bound, limits),
+    }
+}
+
+/// A read refusal by a bound: a size, or the passed deadline otherwise.
+const fn bounded_read_error(
+    error: ExportReadErrorV1,
+    limits: &ExportLimitsV1,
+) -> ExportBuildErrorV1 {
+    match error {
         ExportReadErrorV1::ReadBytesExceeded => ExportBuildErrorV1::TooLarge {
             maximum: limits.read_bytes,
         },
-        ExportReadErrorV1::DeadlineExceeded => ExportBuildErrorV1::DeadlineExceeded,
+        _ => ExportBuildErrorV1::DeadlineExceeded,
     }
 }
 
@@ -1089,7 +1099,7 @@ const fn export_build_read_error(error: FencedReadErrorV1) -> ExportBuildErrorV1
 
 /// A build refusal at admission (P30): a size is the permanent `409`
 /// variant, a passed deadline the retryable time-bound answer.
-fn admission_failure_of_build(
+fn export_admission_failure(
     error: ExportBuildErrorV1,
     limits: &ExportLimitsV1,
 ) -> SubjectExportFailureV1 {
@@ -1099,10 +1109,18 @@ fn admission_failure_of_build(
             SubjectExportFailureV1::Store(CoreError::ConsentAuthority(refusal))
         }
         ExportBuildErrorV1::Internal => SubjectExportFailureV1::Internal,
+        shaped => export_shaped_failure(shaped, limits),
+    }
+}
+
+/// A build refusal by the export's binding or by a bound.
+fn export_shaped_failure(
+    error: ExportBuildErrorV1,
+    limits: &ExportLimitsV1,
+) -> SubjectExportFailureV1 {
+    match error {
         ExportBuildErrorV1::Binding(error) => export_binding_failure(error),
-        ExportBuildErrorV1::TooLarge { .. } | ExportBuildErrorV1::DeadlineExceeded => {
-            export_bound_failure(error, limits)
-        }
+        _ => export_bound_failure(error, limits),
     }
 }
 
@@ -1128,7 +1146,7 @@ fn export_rebuild_failure(
     if matches!(error, ExportBuildErrorV1::TooLarge { .. }) {
         SubjectExportFailureV1::Internal
     } else {
-        admission_failure_of_build(error, limits)
+        export_admission_failure(error, limits)
     }
 }
 
