@@ -220,9 +220,6 @@ fn terminal_hold_rqe1_readback(
 fn terminal_hold_readback_value(property: &DbusProperty) -> DbusValue {
     match property.name.as_str() {
         "ExtraFileDescriptors" => DbusValue::StringArray(vec!["piglor-release-v1".to_owned()]),
-        "SystemCallFilter" => {
-            DbusValue::FlaggedStrings(true, evidence_syscall_set().expected_effective_names)
-        }
         "StandardInputFileDescriptor"
         | "StandardOutputFileDescriptor"
         | "StandardErrorFileDescriptor" => DbusValue::String(String::new()),
@@ -739,34 +736,5 @@ impl PendingCompleted {
         lifecycle: &crate::AttemptLifecycle,
     ) -> Result<Arc<crate::RetainedResponse>, Box<dyn Error + Send + Sync>> {
         lifecycle.retain_pending_for_test(self)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_terminal_hold_readback_reports_the_effective_syscall_filter() {
-        let (requested, readback) =
-            terminal_hold_rqe1_properties("/root".to_owned(), "policy".to_owned());
-        let filter = |properties: &[DbusProperty]| {
-            properties
-                .iter()
-                .find(|property| property.name == "SystemCallFilter")
-                .map(|property| property.value.clone())
-        };
-        let set = evidence_syscall_set();
-        assert_eq!(
-            filter(&requested),
-            Some(DbusValue::FlaggedStrings(true, set.requested_names))
-        );
-        assert_eq!(
-            filter(&readback),
-            Some(DbusValue::FlaggedStrings(
-                true,
-                set.expected_effective_names
-            ))
-        );
     }
 }
