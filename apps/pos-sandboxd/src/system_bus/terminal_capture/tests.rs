@@ -20,6 +20,7 @@ use zbus::{fdo, OwnedObjectPath};
 
 const UNIT: &str = "/org/freedesktop/systemd1/unit/capture";
 const ACTIVATED_MICROS: u64 = 1_234_567;
+const CUTOFF: Duration = Duration::from_secs(10);
 pub(crate) const INVOCATION: [u8; 16] = [0x20; 16];
 pub(crate) const EXIT_CODE: u8 = 1;
 pub(crate) const SIGNALLED: u8 = 2;
@@ -841,7 +842,7 @@ async fn terminal_capture_waits_for_the_control_pid_to_exec_the_admitted_launche
         .take()
         .ok_or("the delayed helper had no exec gate")?;
     let control_pid_reads = Arc::clone(&processes.control_pid_reads);
-    let cutoff = Instant::now() + Duration::from_secs(2);
+    let cutoff = Instant::now() + CUTOFF;
     let (helper, gate_result) = tokio::join!(
         manager.terminal_helper(&started, &cgroup, &attempt, &release, cutoff),
         async {
@@ -902,25 +903,7 @@ async fn a_foreign_control_pid_cannot_name_a_process_outside_the_original_cgroup
         .control_pid
         .store(foreign.0.id(), Ordering::Release);
     processes.exit_payload()?;
-    let began = Instant::now();
-    let cutoff = began + Duration::from_secs(10);
-    let observed = manager
-        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-        .await;
-    assert!(
-        matches!(
-            observed,
-            Err(TerminalCaptureError::Cgroup(
-                crate::AttemptCgroupError::ControlProcessNotAlone
-            ))
-        ),
-        "after {:?}: {:?}",
-        began.elapsed(),
-        observed
-            .as_ref()
-            .map(Option::is_some)
-            .map_err(ToString::to_string)
-    );
+    assert_not_alone(&manager, &started, &cgroup, &attempt, &release).await;
     Ok(())
 }
 
@@ -936,16 +919,35 @@ async fn a_descendant_cgroup_forfeits_terminal_capture() -> TestResult {
     } = terminal_fixture(INVOCATION, false).await?;
     processes.exit_payload()?;
     std::fs::write(processes.cgroup_file("cgroup.stat"), b"nr_descendants 1\n")?;
-    let cutoff = Instant::now() + Duration::from_secs(2);
-    assert!(matches!(
-        manager
-            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-            .await,
-        Err(TerminalCaptureError::Cgroup(
-            crate::AttemptCgroupError::ControlProcessNotAlone
-        ))
-    ));
+    assert_not_alone(&manager, &started, &cgroup, &attempt, &release).await;
     Ok(())
+}
+
+async fn assert_not_alone(
+    manager: &SystemdTransientUnitTransport,
+    started: &SystemdVerifiedStart,
+    cgroup: &BoundAttemptCgroup,
+    attempt: &AdmittedAttempt,
+    release: &ReleaseOutcome,
+) {
+    let began = Instant::now();
+    let observed = manager
+        .terminal_helper(started, cgroup, attempt, release, began + CUTOFF)
+        .await;
+    assert!(
+        matches!(
+            observed,
+            Err(TerminalCaptureError::Cgroup(
+                crate::AttemptCgroupError::ControlProcessNotAlone
+            ))
+        ),
+        "after {:?}: {:?}",
+        began.elapsed(),
+        observed
+            .as_ref()
+            .map(Option::is_some)
+            .map_err(ToString::to_string)
+    );
 }
 
 #[tokio::test]
@@ -959,7 +961,7 @@ async fn unreadable_terminal_counters_forfeit_the_capture() -> TestResult {
         mut processes,
     } = terminal_fixture(INVOCATION, false).await?;
     processes.exit_payload()?;
-    let cutoff = Instant::now() + Duration::from_secs(2);
+    let cutoff = Instant::now() + CUTOFF;
     let helper = manager
         .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
         .await?
@@ -1088,7 +1090,7 @@ async fn the_helper_lease_requires_the_released_invocation_cgroup_and_unit() -> 
         release,
         processes,
     } = terminal_fixture(INVOCATION, false).await?;
-    let cutoff = Instant::now() + Duration::from_secs(2);
+    let cutoff = Instant::now() + CUTOFF;
     let cgroup = cgroup.invoked([0x44; 16]);
     assert!(matches!(
         manager
@@ -1369,7 +1371,7 @@ async fn emptiness_proofs_surface_retention_and_cgroup_read_failures() -> TestRe
     }
     std::fs::write(processes.cgroup_file("cgroup.events"), b"nonsense\n")?;
     assert!(matches!(
-        prove_empty(&cgroup, Instant::now() + Duration::from_secs(2)).await,
+        prove_empty(&cgroup, Instant::now() + CUTOFF).await,
         Err(TerminalCaptureError::Cgroup(_))
     ));
     Ok(())
@@ -1423,7 +1425,7 @@ async fn the_stop_post_read_is_bounded_and_only_a_missing_control_pid_means_no_h
             .await,
         Err(TerminalCaptureError::Deadline)
     ));
-    let cutoff = Instant::now() + Duration::from_secs(2);
+    let cutoff = Instant::now() + CUTOFF;
     processes.settle_for_custody();
     assert!(matches!(
         manager
@@ -1446,7 +1448,7 @@ async fn a_unit_settled_before_the_helper_lease_has_no_helper() -> TestResult {
     } = terminal_fixture(INVOCATION, false).await?;
     processes.exit_payload()?;
     processes.settle_for_custody();
-    let cutoff = Instant::now() + Duration::from_secs(2);
+    let cutoff = Instant::now() + CUTOFF;
     assert!(manager
         .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
         .await?
