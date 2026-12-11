@@ -68,14 +68,26 @@ fn identity(byte: u8, epoch: u64) -> TestResult<KeyIdentityV1> {
     ))
 }
 
-fn register(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
-    let mut registry = store.load_key_registry()?.ok_or("no registry")?;
-    registry.register_key(KeyRegistrationV1::new(
+fn registry_of(store: &SqliteStore) -> TestResult<KeyRegistryStateV1> {
+    Ok(store.load_key_registry()?.ok_or("no registry")?)
+}
+
+fn registration(byte: u8, epoch: u64) -> TestResult<KeyRegistrationV1> {
+    Ok(KeyRegistrationV1::new(
         identity(byte, epoch)?,
         digest(byte),
         None,
-    ))?;
-    store.save_key_registry(&registry)?;
+    ))
+}
+
+fn registered(store: &SqliteStore, byte: u8, epoch: u64) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = registry_of(store)?;
+    registry.register_key(registration(byte, epoch)?)?;
+    Ok(registry)
+}
+
+fn register(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
+    store.save_key_registry(&registered(store, byte, epoch)?)?;
     Ok(())
 }
 
@@ -118,31 +130,58 @@ fn private_directory() -> std::io::Result<tempfile::TempDir> {
         .tempdir()
 }
 
+fn open_raw(path: &Path) -> TestResult<SqliteStore> {
+    Ok(SqliteStore::open(path.to_str().ok_or("path")?)?)
+}
+
+fn prepare(store: &mut SqliteStore, registry: bool) -> TestResult {
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    if registry {
+        store.save_key_registry(&KeyRegistryStateV1::new())?;
+    }
+    Ok(())
+}
+
+fn bind_mode_and_root(store: &mut SqliteStore) -> TestResult {
+    let profile = GatewayModeProfileRefV1::try_new("orphan-recovery-test", [3; 32])?;
+    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
+    store.create_timeline_with_meta(TimelineMeta::root_owned("subject", subject(1)))?;
+    Ok(())
+}
+
+fn fresh(path: &Path, registry: bool) -> TestResult<SqliteStore> {
+    let mut store = open_raw(path)?;
+    prepare(&mut store, registry)?;
+    bind_mode_and_root(&mut store)?;
+    Ok(store)
+}
+
 fn create_store(
     path: &Path,
     registry: bool,
     seed: impl FnOnce(&mut SqliteStore) -> TestResult,
 ) -> TestResult {
-    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
-    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    if registry {
-        store.save_key_registry(&KeyRegistryStateV1::new())?;
-    }
-    let profile = GatewayModeProfileRefV1::try_new("orphan-recovery-test", [3; 32])?;
-    store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
-    store.create_timeline_with_meta(TimelineMeta::root_owned("subject", subject(1)))?;
+    let mut store = fresh(path, registry)?;
     seed(&mut store)?;
     drop(store);
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
     Ok(())
 }
 
+fn database(
+    registry: bool,
+    seed: impl FnOnce(&mut SqliteStore) -> TestResult,
+) -> TestResult<tempfile::TempDir> {
+    let directory = private_directory()?;
+    create_store(&directory.path().join(MAIN), registry, seed)?;
+    install_owner_store_namespace_v1(directory.path(), MAIN)?;
+    Ok(directory)
+}
+
 impl World {
     fn open(registry: bool, seed: impl FnOnce(&mut SqliteStore) -> TestResult) -> TestResult<Self> {
         let state = private_directory()?;
-        let database = private_directory()?;
-        create_store(&database.path().join(MAIN), registry, seed)?;
-        install_owner_store_namespace_v1(database.path(), MAIN)?;
+        let database = database(registry, seed)?;
         let root = OwnerRootV1::compose(&OwnerRootPathsV1 {
             state_directory: state.path(),
             database_directory: database.path(),
