@@ -438,7 +438,7 @@ fn a_stale_or_unattached_handle_commits_no_fac1() -> Fallible<()> {
         Some(ForkAdmissionErrorV1::ModeBindingStale)
     );
     assert_eq!(
-        authority.fork(&mut store, parent, 0xc2)?.err(),
+        authority.fork(&mut store, parent, PARENT_CUT, 0xc2)?.err(),
         Some(ForkAdmissionErrorV1::ModeBindingStale)
     );
     assert_eq!(database_rows_at(&path)?, before);
@@ -451,14 +451,14 @@ fn a_stale_or_unattached_handle_commits_no_fac1() -> Fallible<()> {
         Some(ForkAdmissionErrorV1::ModeBindingStale)
     );
     assert_eq!(
-        fresh.fork(&mut unattached, parent, 0xc2)?.err(),
+        fresh.fork(&mut unattached, parent, PARENT_CUT, 0xc2)?.err(),
         Some(ForkAdmissionErrorV1::ModeBindingStale)
     );
     assert_eq!(database_rows_at(&path)?, reopened);
 
     unattached.attach_mode_binding(&local(2)?)?;
     assert!(matches!(
-        fresh.fork(&mut unattached, parent, 0xc2)?,
+        fresh.fork(&mut unattached, parent, PARENT_CUT, 0xc2)?,
         Ok(ForkAdmissionOperationResultV1::Fork(_))
     ));
     Ok(())
