@@ -119,9 +119,33 @@ fn foreign_record(store: &SqliteStore, byte: u8, epoch: u64) -> TestResult {
 }
 
 struct World {
+    root: ClosingRoot,
     state: tempfile::TempDir,
     _database: tempfile::TempDir,
-    root: OwnerRootV1,
+}
+
+struct ClosingRoot(Vec<OwnerRootV1>);
+
+impl std::ops::Deref for ClosingRoot {
+    type Target = OwnerRootV1;
+
+    fn deref(&self) -> &OwnerRootV1 {
+        &self.0[0]
+    }
+}
+
+impl std::ops::DerefMut for ClosingRoot {
+    fn deref_mut(&mut self) -> &mut OwnerRootV1 {
+        &mut self.0[0]
+    }
+}
+
+impl Drop for ClosingRoot {
+    fn drop(&mut self) {
+        for root in std::mem::take(&mut self.0) {
+            root.close().ok();
+        }
+    }
 }
 
 fn private_directory() -> std::io::Result<tempfile::TempDir> {
@@ -190,7 +214,7 @@ impl World {
         Ok(Self {
             state,
             _database: database,
-            root,
+            root: ClosingRoot(vec![root]),
         })
     }
 
@@ -361,6 +385,20 @@ fn an_orphan_with_another_stores_row_keeps_its_files_and_the_row() -> TestResult
     world.own_record(2, 1)?;
     assert_eq!(world.recover(), Ok(retained(1)));
     assert_eq!(world.files()?, [format!("wrap.{}.1.skw1", hex(2)?)]);
+    assert_eq!(world.ledger_epochs()?, [1]);
+    assert_eq!(world.records()?, []);
+    Ok(())
+}
+
+#[test]
+fn another_epochs_foreign_row_does_not_shield_this_orphan() -> TestResult {
+    let mut world = World::new(|_| Ok(()))?;
+    let own = world.file_id();
+    world.set_ledger(vec![row(2, 1, OTHER_STORE)?, row(2, 2, own)?])?;
+    world.stage_garbage(2, 2)?;
+    world.own_record(2, 2)?;
+    assert_eq!(world.recover(), Ok(retained(1)));
+    assert_eq!(world.files()?, Vec::<String>::new());
     assert_eq!(world.ledger_epochs()?, [1]);
     assert_eq!(world.records()?, []);
     Ok(())
