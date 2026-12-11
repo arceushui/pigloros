@@ -1628,7 +1628,8 @@ fn assert_rejected<B: RecordingBackend>(setup: &mut Setup<B>, error: SuffixError
 }
 
 fn head<B: Backend>(setup: &Setup<B>) -> TestResult<u64> {
-    Ok(setup.coordinator.store().logical_head(fork_id())?.as_u64())
+    let fork = setup.fixture.receipt.generation().fork;
+    Ok(setup.coordinator.store().logical_head(fork)?.as_u64())
 }
 
 /// The uninterrupted run every retry and recovery must reproduce.
@@ -1720,7 +1721,7 @@ fn expected_result(
     let mut result = CounterfactualResultV1 {
         result_id: RESULT_ID,
         plan_digest: fixture.plan.plan_digest,
-        fork_id: fork_id().inner().to_bytes(),
+        fork_id: fixture.receipt.generation().fork.inner().to_bytes(),
         fork_generation: 1,
         first_tick: FRONTIER_TICK,
         horizon_tick: HORIZON_TICK,
@@ -4428,21 +4429,6 @@ fn faulty_world<B: ClassifiedBackend>(
     configure_world(world, StoreFault::None, interference)
 }
 
-/// Assert `run` stopped with `failure` at `tick` after the Ticks before it,
-/// and that the Fork holds nothing of it.
-fn assert_stopped_at<B: ClassifiedBackend>(
-    world: &ClassifiedSetup<B>,
-    run: &CounterfactualSuffixRunV1,
-    failure: Failure,
-    tick: u64,
-) -> TestResult {
-    let checkpoints = expected_checkpoints(&world.setup.fixture, tick - 1)?;
-    assert_eq!(run.failure, Some(failure));
-    assert_eq!(decoded_checkpoints(run)?, checkpoints);
-    assert_eq!(classified_head(world)?, committed_head(tick - 1));
-    Ok(())
-}
-
 /// Assert the generation records Ticks through `tick` and the Fork holds the
 /// Events of exactly those Ticks.
 fn assert_atomic_through<B: ClassifiedBackend>(
@@ -4469,14 +4455,18 @@ fn whole_world<B: ClassifiedBackend>(generic: bool) -> TestResult<ClassifiedSetu
     Ok(world)
 }
 
-/// A world admitted, recomputed until Tick 15 fails to stage, and finished by
-/// a new coordinator.
-fn resumed_world<B: ClassifiedBackend>(generic: bool) -> TestResult<ClassifiedSetup<B>> {
+/// A world admitted and recomputed until Tick 15 fails to stage.
+fn crashed_world<B: ClassifiedBackend>(generic: bool) -> TestResult<ClassifiedSetup<B>> {
     let mut world = steps_world::<B>(generic, Box::new(chained_steps))?;
     let crashing = Stager::failing(15, Fault::Error);
     let stopped = run_steps_in(&mut world, generic, crashing, Box::new(chained_steps))?;
     assert_eq!(stopped.failure, Some(Failure::PluginFailure));
-    let mut world = restart(world)?;
+    Ok(world)
+}
+
+/// A crashed world finished by a new coordinator.
+fn resumed_world<B: ClassifiedBackend>(generic: bool) -> TestResult<ClassifiedSetup<B>> {
+    let mut world = restart(crashed_world::<B>(generic)?)?;
     let run = run_steps_in(
         &mut world,
         generic,
@@ -4518,7 +4508,10 @@ fn an_input_free_step_is_refused_under_reject_on_every_route<B: ClassifiedBacken
         Box::new(orphan_steps),
     )?;
     let failure = input_free_failure(&run)?;
-    assert_stopped_at(&world, &run, failure, 12)
+    let code = CounterfactualTerminalErrorCodeV1::DependencyGraphIncomplete;
+    assert_failed_at(&world.setup, &run, failure, code, 12)?;
+    assert_eq!(classified_head(&world)?, committed_head(11));
+    Ok(())
 }
 every_route!(an_input_free_step_is_refused_under_reject_on_every_route);
 
@@ -4536,12 +4529,29 @@ fn an_input_free_step_is_recorded_under_the_fallback_on_every_route<B: Classifie
         Box::new(orphan_steps),
     )?;
     assert_eq!(run.failure, None);
-    assert_eq!(classified_head(&world)?, committed_head(HORIZON_TICK) + 1);
-    let (derived, _) = derive_recorded(world.setup)?;
-    assert_eq!(derived.frontier.global_frontier_tick, FIRST_TICK);
-    Ok(())
+    assert_fallback_recorded(world)
 }
 every_route!(an_input_free_step_is_recorded_under_the_fallback_on_every_route);
+
+/// Assert the orphan step was recorded with the Tick's Events, and that the
+/// recorded graph falls back to the full suffix from the cut with that step
+/// node as its only unknown edge.
+fn assert_fallback_recorded<B: ClassifiedBackend>(world: ClassifiedSetup<B>) -> TestResult {
+    assert_eq!(classified_head(&world)?, committed_head(HORIZON_TICK) + 1);
+    let (derived, graph) = derive_recorded(world.setup)?;
+    assert_eq!(derived.frontier.global_frontier_tick, FIRST_TICK);
+    let unknown: Vec<_> = graph
+        .unknown_edge_coordinates()
+        .iter()
+        .map(|edge| {
+            let node = &edge.consumer;
+            let key = (node.tick, node.scheduler_position, node.owner_id.as_str());
+            (key, node.output_ordinal, edge.missing_source_digest)
+        })
+        .collect();
+    assert_eq!(unknown, [((12, 2, "orphan"), 0, None)]);
+    Ok(())
+}
 
 /// Whether an edge links the step node of the owner at the Tick to `source`.
 fn chained(edges: &[DependencyEdgeRecordV1], key: (u64, &str), source: Hash) -> bool {
@@ -4717,21 +4727,34 @@ fn step_inputs_at<B: ClassifiedBackend>(
     Ok(step.input_digests().to_vec())
 }
 
+/// Recompute with the first step reading `first` and the last output of the
+/// admitted Tick, and return the inputs of the step node that reads them.
+fn read_admitted_outputs<B: ClassifiedBackend>(
+    world: &mut ClassifiedSetup<B>,
+    generic: bool,
+    first: Hash,
+) -> TestResult<Vec<Hash>> {
+    let shape = reading_admitted_outputs(first);
+    let run = run_steps_in(world, generic, Stager::default(), shape)?;
+    assert_eq!(run.failure, None);
+    step_inputs_at(world, FRONTIER_TICK + 1)
+}
+
 fn the_first_suffix_step_resolves_the_outputs_admit_committed<B: ClassifiedBackend>(
     generic: bool,
 ) -> TestResult {
     let mut world = steps_world::<B>(generic, Box::new(chained_steps))?;
     let (first, last) = admitted_outputs(&world)?;
-    let shape = reading_admitted_outputs(first);
-    let run = run_steps_in(&mut world, generic, Stager::default(), shape)?;
-    assert_eq!(run.failure, None);
-    let inputs = step_inputs_at(&world, FRONTIER_TICK + 1)?;
-    assert!(inputs.contains(&first) && inputs.contains(&last));
+    let inputs = read_admitted_outputs(&mut world, generic, first)?;
+    assert!(inputs.contains(&first));
+    assert!(inputs.contains(&last));
     Ok(())
 }
 every_route!(the_first_suffix_step_resolves_the_outputs_admit_committed);
 
-fn a_failed_tick_call_commits_neither_events_nor_record<B: ClassifiedBackend>(
+/// A lost call writes nothing: the store never sees it, and the Tick is
+/// retried from the basis. The store's own refusal is proven below.
+fn a_lost_tick_call_leaves_the_generation_unchanged<B: ClassifiedBackend>(
     generic: bool,
 ) -> TestResult {
     let mut world = faulty_world::<B>(generic, Interference::LostUnknown(2))?;
@@ -4745,11 +4768,32 @@ fn a_failed_tick_call_commits_neither_events_nor_record<B: ClassifiedBackend>(
     assert_eq!(run.failure, Some(Failure::AtomicCommitFailed));
     assert_atomic_through(&world, FRONTIER_TICK + 1)
 }
-every_route!(a_failed_tick_call_commits_neither_events_nor_record);
+every_route!(a_lost_tick_call_leaves_the_generation_unchanged);
 
-fn a_retried_tick_call_commits_events_and_record_together<B: ClassifiedBackend>(
+const FACTS_CHANGE: FactsChange = |facts| facts.erasure_epoch += 1;
+
+/// The store receives the Tick's one commit call and refuses it, because the
+/// Fork's facts changed since the basis was read: neither the Events nor the
+/// record are written.
+fn a_store_refused_tick_call_commits_neither_events_nor_record<B: ClassifiedBackend>(
     generic: bool,
 ) -> TestResult {
+    let interference = Interference::Republish(2, FACTS_CHANGE);
+    let mut world = faulty_world::<B>(generic, interference)?;
+    let run = run_steps_in(
+        &mut world,
+        generic,
+        Stager::default(),
+        Box::new(chained_steps),
+    )?;
+    let conflict = InvalidationConflictV1::ErasureEpoch;
+    assert_eq!(run.failure, Some(Failure::InvalidationConflict(conflict)));
+    assert_atomic_through(&world, FRONTIER_TICK + 1)
+}
+every_route!(a_store_refused_tick_call_commits_neither_events_nor_record);
+
+/// A world whose second Tick call was lost and retried.
+fn retried_world<B: ClassifiedBackend>(generic: bool) -> TestResult<ClassifiedSetup<Faulty<B>>> {
     let mut world = faulty_world::<B>(generic, Interference::LostUnknown(2))?;
     let failed = run_steps_in(
         &mut world,
@@ -4765,6 +4809,24 @@ fn a_retried_tick_call_commits_events_and_record_together<B: ClassifiedBackend>(
         Box::new(chained_steps),
     )?;
     assert_eq!(run.failure, None);
-    assert_atomic_through(&world, HORIZON_TICK)
+    Ok(world)
+}
+
+fn assert_same_structure<B, C>(left: &ClassifiedSetup<B>, right: &ClassifiedSetup<C>) -> TestResult
+where
+    B: ClassifiedBackend,
+    C: ClassifiedBackend,
+{
+    assert_eq!(structure_of(left)?, structure_of(right)?);
+    Ok(())
+}
+
+fn a_retried_tick_call_commits_events_and_record_together<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let world = retried_world::<B>(generic)?;
+    assert_atomic_through(&world, HORIZON_TICK)?;
+    let whole = whole_world::<B>(generic)?;
+    assert_same_structure(&world, &whole)
 }
 every_route!(a_retried_tick_call_commits_events_and_record_together);

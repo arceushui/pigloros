@@ -1496,12 +1496,8 @@ struct ClassifiedSetup<B> {
 /// A store with a live Fork admission authority and one classified Fork,
 /// admitted at the cut of a parent whose recorded prefix ends Tick
 /// `PARENT_CUT_TICK` there. The setup's Fork is that classified Fork, or,
-/// with `generic_fork`, an ordinary Fork at the same cut.
-fn setup_classified<B: ClassifiedBackend>(generic_fork: bool) -> TestResult<ClassifiedSetup<B>> {
-    route_world(generic_fork, &BASE)
-}
-
-/// [`setup_classified`] under the plan of `spec`.
+/// with `generic_fork`, an ordinary Fork at the same cut, under the plan of
+/// `spec`.
 fn route_world<B: ClassifiedBackend>(
     generic_fork: bool,
     spec: &Spec,
@@ -1509,8 +1505,7 @@ fn route_world<B: ClassifiedBackend>(
     setup_classified_over(generic_fork, spec, &default_prefix()?)
 }
 
-/// [`setup_classified`] under the plan of `spec` over a parent whose recorded
-/// prefix is `prefix`.
+/// [`route_world`] over a parent whose recorded prefix is `prefix`.
 fn setup_classified_over<B: ClassifiedBackend>(
     generic_fork: bool,
     spec: &Spec,
@@ -1892,7 +1887,7 @@ fn every_check_precedes_the_classified_resolver<B: RecordingBackend>() -> TestRe
 both_backends!(every_check_precedes_the_classified_resolver);
 
 fn classified_first_tick_commits_with_provenance<B: ClassifiedBackend>() -> TestResult {
-    let mut world = setup_classified::<B>(false)?;
+    let mut world = route_world::<B>(false, &BASE)?;
     let mut lender = Lender::new(&world.authority, &world.permit);
     let (result, stager) = admit_classified(&mut world.setup, &mut lender);
     let receipt = result?;
@@ -1921,12 +1916,12 @@ both_backends!(classified_first_tick_commits_with_provenance);
 
 fn a_wrongly_declared_append_authority_fails_closed<B: ClassifiedBackend>() -> TestResult {
     // Generic declared on a classified Fork: the store's reservation guard.
-    let mut world = setup_classified::<B>(false)?;
+    let mut world = route_world::<B>(false, &BASE)?;
     let outcome = admit(&mut world.setup);
     assert_rejected(&world.setup, &outcome, &STORAGE_FAILURE, 1)?;
 
     // Classified declared on a Generic Fork, with a live session and permit.
-    let mut world = setup_classified::<B>(true)?;
+    let mut world = route_world::<B>(true, &BASE)?;
     let mut lender = Lender::new(&world.authority, &world.permit);
     let outcome = admit_classified(&mut world.setup, &mut lender);
     assert_rejected(
@@ -1944,7 +1939,7 @@ both_backends!(a_wrongly_declared_append_authority_fails_closed);
 fn unknown_classified_commit_outcomes_are_resolved_by_the_recovery_read() -> TestResult {
     // The classified commit landed: its receipt is returned as if it had
     // been reported, with the Events' provenance.
-    let mut landed = setup_classified::<Rigged<LANDED_UNKNOWN>>(false)?;
+    let mut landed = route_world::<Rigged<LANDED_UNKNOWN>>(false, &BASE)?;
     let mut lender = Lender::new(&landed.authority, &landed.permit);
     let receipt = admit_classified(&mut landed.setup, &mut lender).0?;
     let generation = receipt.generation();
@@ -1956,7 +1951,7 @@ fn unknown_classified_commit_outcomes_are_resolved_by_the_recovery_read() -> Tes
     assert_classified_provenance(&store.store, generation.fork, &expected)?;
 
     // The classified commit was lost: nothing committed.
-    let mut lost = setup_classified::<Rigged<LOST_UNKNOWN>>(false)?;
+    let mut lost = route_world::<Rigged<LOST_UNKNOWN>>(false, &BASE)?;
     let mut lender = Lender::new(&lost.authority, &lost.permit);
     let outcome = admit_classified(&mut lost.setup, &mut lender);
     assert_rejected(&lost.setup, &outcome, &STORAGE_FAILURE, 1)?;
@@ -3669,7 +3664,7 @@ fn declared_steps_commit_one_record_with_their_events<B: RecordingBackend>() -> 
         staged: steps_tick(vec![step]),
     };
     let receipt = admit_recording!(setup, &mut stager)?;
-    assert_declared_commit(setup.coordinator.store(), fork, &receipt)
+    assert_declared_commit(setup.coordinator.store(), fork, &receipt, DRIVER)
 }
 both_backends!(declared_steps_commit_one_record_with_their_events);
 
@@ -3678,6 +3673,7 @@ fn assert_declared_commit<B: RecordingBackend>(
     store: &B,
     fork: TimelineId,
     receipt: &CounterfactualGenerationReceiptV1,
+    owner: &str,
 ) -> TestResult {
     assert_eq!(receipt.first_tick(), FIRST_RECORD_TICK);
     assert_eq!(receipt.first_tick_head(), Seq::from_u64(CUT_SEQ + 1));
@@ -3695,8 +3691,8 @@ fn assert_declared_commit<B: RecordingBackend>(
                 0,
                 RecordedDependencyClassV1::InterventionAssigned
             ),
-            coordinate_of(1, DRIVER, 0, endogenous),
-            coordinate_of(1, DRIVER, 1, endogenous),
+            coordinate_of(1, owner, 0, endogenous),
+            coordinate_of(1, owner, 1, endogenous),
         ]
     );
     assert!(!edges.is_empty());
@@ -4014,13 +4010,9 @@ fn an_input_free_first_step_is_recorded_under_the_fallback<B: ClassifiedBackend>
     let mut world = route_world::<B>(generic, &FALLBACK)?;
     let (result, lends) = admit_steps(&mut world, generic, orphan_staged()?);
     let receipt = result?;
-    assert_eq!(receipt.first_tick(), FIRST_RECORD_TICK);
     assert_eq!(lends, usize::from(!generic));
-    let (nodes, _) = recorded(world.setup.coordinator.store(), receipt.generation())?;
-    let endogenous = RecordedDependencyClassV1::EndogenousRecomputed;
-    let orphan = coordinate_of(1, "orphan", 0, endogenous);
-    assert!(coordinates(&nodes).contains(&orphan));
-    Ok(())
+    let fork = world.setup.fixture.fork;
+    assert_declared_commit(world.setup.coordinator.store(), fork, &receipt, "orphan")
 }
 every_route!(an_input_free_first_step_is_recorded_under_the_fallback);
 
@@ -4033,7 +4025,7 @@ fn a_declared_tick_commits_with_its_record_on_every_route<B: ClassifiedBackend>(
     let receipt = result?;
     assert_eq!(lends, usize::from(!generic));
     let fork = world.setup.fixture.fork;
-    assert_declared_commit(world.setup.coordinator.store(), fork, &receipt)
+    assert_declared_commit(world.setup.coordinator.store(), fork, &receipt, DRIVER)
 }
 every_route!(a_declared_tick_commits_with_its_record_on_every_route);
 
@@ -4059,11 +4051,11 @@ fn assert_resolution<B: ClassifiedBackend>(
     let (result, world, lends) = outcome;
     assert_eq!(result.as_ref().err(), expected);
     assert_eq!(*lends, usize::from(expected.is_none() && !generic));
-    if expected.is_some() {
-        assert_unchanged(&world.setup)
-    } else {
-        Ok(())
-    }
+    let Ok(receipt) = result else {
+        return assert_unchanged(&world.setup);
+    };
+    let fork = world.setup.fixture.fork;
+    assert_declared_commit(world.setup.coordinator.store(), fork, receipt, DRIVER)
 }
 
 fn resolution_is_against_the_inherited_prefix_on_every_route<B: ClassifiedBackend>(
