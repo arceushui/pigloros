@@ -13,7 +13,7 @@ use pos_core::community_lifecycle::{
 use pos_core::{ErasureArtifactClassV1, Hash, ImplementationKeyV1, RecordedDependencyClassV1, Seq};
 use zeroize::Zeroizing;
 
-use super::super::tests::{drive_reused, member_digests, members_of, Scene, REQUEST};
+use super::super::tests::{drive_reused, member_digests, members_of, register, Scene, REQUEST};
 use super::super::view::schema_of;
 use super::{
     evidence_of, retained_of, CommunityFinishCandidateV1, CommunityFinishMemberSuppliedV1,
@@ -97,23 +97,23 @@ fn revision_record<'f>(
         .ok_or("a revision record")?)
 }
 
-/// The input each closure names and the registration height the host
-/// supplies for it.
 /// The keys the host reports the pass adds.
 const NEW_KEYS: u64 = 3;
 
+/// The registration height the host supplies for the input each closure
+/// names.
 const INPUT_HEIGHTS: [u64; 2] = [5, 7];
 
+/// The closure of each member, over the one step input its Reserve bound.
 fn closures_of(
     generation: [u8; 16],
-    incarnation: [u8; 16],
+    refs: &[CommunityTypedInputRefV1<'static>],
 ) -> Fallible<Vec<CommunitySourceClosureV1<'static>>> {
     (0_u8..2)
-        .map(|at| {
+        .zip(refs)
+        .map(|(at, input)| {
             let inputs: &'static [CommunityTypedInputRefV1<'static>] =
-                Box::leak(Box::new([CommunityTypedInputRefV1::Native(
-                    node_of(incarnation, 60 + u32::from(at))?.reference(),
-                )]));
+                Box::leak(Box::new([*input]));
             Ok(CommunitySourceClosureV1::new(
                 CommunitySourceClosureInputV1 {
                     timeline: target(),
@@ -267,8 +267,19 @@ fn reserved(
 ) -> TestResult {
     case.install(HORIZON, HORIZON);
     let generation = case.domain.world.domain.pass_read(target())?.generation;
-    let closures = closures_of(generation, case.domain.world.domain.store_incarnation())?;
+    let incarnation = case.domain.world.domain.store_incarnation();
+    let refs = (0_u32..2)
+        .map(|at| {
+            register(
+                case,
+                CommunityTypedInputRefV1::Native(node_of(incarnation, 60 + at)?.reference()),
+            )
+        })
+        .collect::<Fallible<Vec<_>>>()?;
+    let closures = closures_of(generation, &refs)?;
     let scene = Scene {
+        refs: vec![refs[0]],
+        alt: vec![refs[1]],
         roots: closures
             .iter()
             .map(|closure| *closure.digest().as_bytes())
@@ -618,7 +629,10 @@ fn members_in_due_order_are_ranked_by_binding_digest() -> TestResult {
         let digests = member_digests(domain)?;
         let mut ranked = digests.clone();
         ranked.sort();
-        assert_ne!(digests, ranked);
+        assert_ne!(
+            digests, ranked,
+            "the fixture roster must hold the due order apart from the digest order"
+        );
         let held: Vec<Hash> = domain
             .pass_record(target(), OPERATION)
             .ok_or("a record")?
