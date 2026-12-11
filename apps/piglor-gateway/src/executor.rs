@@ -804,9 +804,8 @@ impl ExecutorStore {
     fn protected_logical_head(&mut self, timeline: TimelineId) -> Result<Seq, CoreError> {
         match self {
             Self::Host(host, _) => host
-                .read_sender()
-                .and_then(|mut sender| sender.protected_logical_head(timeline))
-                .map_err(host_error_to_core),
+                .read_fenced(|sender| sender.protected_logical_head(timeline))
+                .map_err(consent_read::core_error),
             #[cfg(test)]
             Self::Generic(store) => store.logical_head(timeline),
             #[cfg(test)]

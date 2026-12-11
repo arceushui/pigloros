@@ -129,3 +129,42 @@ fn a_refused_action_fence_keeps_its_refusal_for_a_recorded_timeline_only() -> Te
     assert!(unknown.contains("TimelineNotFound"), "{unknown}");
     Ok(())
 }
+
+fn head_text(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> String {
+    run_in_state(host, |state| {
+        error_text(state.store.protected_logical_head(timeline))
+    })
+}
+
+#[test]
+fn the_protected_logical_head_runs_inside_the_snapshot() -> TestResult {
+    let timeline = TimelineId::new();
+    let seed = |host: &mut ErasureExecutionHostV1| seed_root(host, timeline);
+    let text = |host: &mut ErasureExecutionHostV1| head_text(host, timeline);
+    assert_eq!(sqlite_outcomes(&seed, &text)?, SQLITE_OUTCOMES);
+    assert_eq!(memory_outcomes(&seed, &text)?, MEMORY_OUTCOMES);
+    Ok(())
+}
+
+#[test]
+fn an_unfenced_host_still_answers_the_protected_logical_head() -> TestResult {
+    let mut host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    let timeline = TimelineId::new();
+    seed_root(&mut host, timeline)?;
+    let expected = host
+        .read_sender()?
+        .protected_logical_head(timeline)?
+        .as_u64()
+        .to_string();
+    let head = run_in_state(&mut host, |state| {
+        state.store.protected_logical_head(timeline).map_or_else(
+            |error| format!("{error:?}"),
+            |head| head.as_u64().to_string(),
+        )
+    });
+    assert_eq!(head, expected);
+    Ok(())
+}
