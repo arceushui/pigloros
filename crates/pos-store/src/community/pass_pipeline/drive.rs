@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::pass_record::CommunityPassMemberDigestsV1;
+use super::assemble::ScopeBytesV1;
 use super::{
     CommunityAssembledPassV1, CommunityPassAuthorityV1, CommunityPassObservationSuppliedV1,
     CommunityPassRunOutcomeV1, CommunityPassRunV1, CommunityPassSuppliedV1, CommunityPassWorkerV1,
@@ -51,19 +52,37 @@ pub struct CommunityDrivenPassV1 {
     pub outcome: CommunityPassRunOutcomeV1,
 }
 
-impl CommunityPassRunFactsV1 {
+/// What the run itself fixes of the facts, read before the run consumes it.
+struct PassIdentityV1 {
+    timeline: TimelineId,
+    reservation_operation_id: [u8; 16],
+    generation: [u8; 16],
+    selected_head: Hash,
+    members: Vec<CommunityPassMemberDigestsV1>,
+}
+
+impl PassIdentityV1 {
     fn of(run: &CommunityPassRunV1<'_>) -> Self {
         let input = &run.reserve.input;
-        let scope = run.abort.scope;
         Self {
             timeline: input.timeline,
             reservation_operation_id: input.reservation_operation_id,
             generation: input.generation,
             selected_head: input.selected_head,
-            quote: Zeroizing::new(scope.cbq1.to_vec()),
-            scope_binding: Zeroizing::new(scope.csb1.to_vec()),
-            provenance: Zeroizing::new(scope.cpv1.to_vec()),
             members: input.pass.members.clone(),
+        }
+    }
+
+    fn with_bytes(self, bytes: ScopeBytesV1) -> CommunityPassRunFactsV1 {
+        CommunityPassRunFactsV1 {
+            timeline: self.timeline,
+            reservation_operation_id: self.reservation_operation_id,
+            generation: self.generation,
+            selected_head: self.selected_head,
+            quote: bytes.cbq1,
+            scope_binding: bytes.csb1,
+            provenance: bytes.cpv1,
+            members: self.members,
         }
     }
 }
@@ -115,10 +134,14 @@ impl MemoryCommunityDomainV1 {
     ) -> Result<Option<CommunityDrivenPassV1>, Error> {
         assembled
             .map(|assembled| {
-                assembled.with_run(|run| {
-                    let facts = CommunityPassRunFactsV1::of(&run);
+                let (ran, bytes) = assembled.with_run_keeping_scope(|run| {
+                    let identity = PassIdentityV1::of(&run);
                     self.run_pass(seal, run, authority, worker, gate)
-                        .map(|outcome| CommunityDrivenPassV1 { facts, outcome })
+                        .map(|outcome| (identity, outcome))
+                });
+                ran.map(|(identity, outcome)| CommunityDrivenPassV1 {
+                    facts: identity.with_bytes(bytes),
+                    outcome,
                 })
             })
             .transpose()

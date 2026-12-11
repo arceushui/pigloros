@@ -13,6 +13,7 @@ use super::super::{
 };
 use super::CommunityDrivenPassV1;
 use crate::community::pass_planner::{CommunityPassInstallationV1, CommunityPassRequestV1};
+use crate::community::pass_publish::tests::transaction::assemble_view::committed_wide;
 use crate::community::pass_publish::tests::{publication, reference, Case, OPERATION};
 use crate::community::pass_record::CommunityPassStatusV1;
 use crate::community_initialization_fixture::{
@@ -268,6 +269,30 @@ fn a_latched_context_wins_over_an_active_call() -> TestResult {
         drop(held);
         Ok(())
     })
+}
+
+#[test]
+fn members_that_stepped_at_the_request_time_leave_nothing_to_drive() -> TestResult {
+    let roster = Roster::release_one()?;
+    let rows = roster.rows()?;
+    let mut case = Case::new(&roster, &rows)?;
+    committed_wide(&mut case)?;
+    let passes = case.domain.world.domain.pass_records.len();
+    let standard = Scene::standard();
+    let scene = Scene {
+        request: CommunityPassRequestV1 {
+            tick: 4,
+            simulation_time: 40,
+            ..standard.request
+        },
+        ..standard
+    };
+    let mut worker = CommunityFixtureWorkerV1::new();
+    let result = drive(&mut case, &scene, &mut worker, &mut || true)?;
+    assert!(matches!(result, Ok(None)));
+    assert!(worker.invoked().is_empty());
+    assert_eq!(case.domain.world.domain.pass_records.len(), passes);
+    Ok(())
 }
 
 #[test]
