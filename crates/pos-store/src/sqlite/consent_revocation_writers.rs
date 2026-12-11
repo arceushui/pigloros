@@ -633,8 +633,8 @@ impl SqliteStore {
     /// generation, refuses a journal of more than two rows or with a row of a
     /// later generation as `Corrupt`, and returns the `Pending` row, if any,
     /// read in the same transaction. Terminal rows keep their generation. The
-    /// Event readback of `Committed` rows (I5 step 3) and the publication of
-    /// the authority are the Gateway's, so they are not part of this writer.
+    /// Event readback of `Committed` rows and the publication of the
+    /// authority are the Gateway's, so they are not part of this writer.
     ///
     /// # Errors
     /// Returns `Authority(LeaseFenced)` when the lease generation differs,

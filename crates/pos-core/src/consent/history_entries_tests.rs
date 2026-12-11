@@ -384,8 +384,12 @@ fn restore_reserving_ignores_a_reservation_for_an_absent_grant() -> TestResult {
     Ok(())
 }
 
+fn lowest_fence(sessions: &ActiveConsentSessions) -> Option<u64> {
+    sessions.values().map(|active| active.token.fence_seq).min()
+}
+
 #[test]
-fn fence_if_present_reports_whether_the_grant_was_fenced() -> TestResult {
+fn fence_if_present_fences_only_the_named_grant() -> TestResult {
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let timeline = TimelineId::new();
     let policy = policy();
@@ -395,16 +399,10 @@ fn fence_if_present_reports_whether_the_grant_was_fenced() -> TestResult {
         grant_seq: 8,
         ..policy
     };
-    assert!(fence_if_present(
-        &mut sessions,
-        timeline,
-        &reserved_at(&policy, 6)
-    ));
-    assert!(!fence_if_present(
-        &mut sessions,
-        timeline,
-        &reserved_at(&stranger, 6)
-    ));
+    fence_if_present(&mut sessions, timeline, &reserved_at(&stranger, 3));
+    assert_eq!(lowest_fence(&sessions), Some(u64::MAX));
+    fence_if_present(&mut sessions, timeline, &reserved_at(&policy, 6));
+    assert_eq!(lowest_fence(&sessions), Some(6));
     Ok(())
 }
 
