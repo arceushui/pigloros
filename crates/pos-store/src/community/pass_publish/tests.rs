@@ -44,7 +44,7 @@ pub(in crate::community) mod abort;
 mod adoption;
 mod commit;
 pub(in crate::community) mod materialization;
-mod transaction;
+pub(in crate::community) mod transaction;
 
 /// The reservation identity of the first Reserve.
 pub(in crate::community) const OPERATION: [u8; 16] = [0x30; 16];

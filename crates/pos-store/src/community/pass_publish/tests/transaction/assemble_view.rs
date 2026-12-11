@@ -76,7 +76,7 @@ fn committed(case: &mut Case<'_>) -> TestResult {
 }
 
 /// [`committed`] at a Reserve horizon that outlasts the decision bound.
-fn committed_wide(case: &mut Case<'_>) -> TestResult {
+pub(in crate::community) fn committed_wide(case: &mut Case<'_>) -> TestResult {
     widen(case)?;
     committed(case)
 }
