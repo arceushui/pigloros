@@ -6,11 +6,13 @@
 //! fence by Timeline while the adapter traits name the subject, so enrollment
 //! reads the subject's root Timeline from the owner rows of the same guarded
 //! transaction; a subject without exactly one root Timeline refuses, including
-//! a subject that also owns an imported root, and unlock needs none.
+//! a subject that also owns an imported root, and unlock needs none. The root
+//! that the epoch step resolved is held until registration, which resolves it
+//! again and refuses unless it is the same Timeline.
 //! Every store failure becomes the one registry refusal, because the adapter
 //! cannot tell a definite refusal from an unknown commit.
 
-use pos_core::{error::CoreError, EntityId, Hash};
+use pos_core::{error::CoreError, EntityId, Hash, TimelineId};
 use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use pos_owner_bridge::{OwnerError, OwnerErrorKind};
@@ -24,17 +26,22 @@ use crate::enrollment::{EnrollmentStore, SubjectKeyRegistration};
 use crate::unlock::UnlockStore;
 
 const REGISTRY: OwnerError = OwnerError::new(OwnerErrorKind::Registry);
+const ROOT_CHANGED: &str = "subject timeline changed during enrollment";
 
 /// The [`EnrollmentStore`] and [`UnlockStore`] of the qualified owner store.
 #[derive(Debug)]
 pub struct QualifiedOwnerStores<'store> {
     store: &'store mut QualifiedSqliteStoreV1,
+    enrolling_root: Option<TimelineId>,
 }
 
 impl<'store> QualifiedOwnerStores<'store> {
     /// The stores over `store`.
     pub const fn new(store: &'store mut QualifiedSqliteStoreV1) -> Self {
-        Self { store }
+        Self {
+            store,
+            enrolling_root: None,
+        }
     }
 
     fn run<T>(
@@ -55,10 +62,14 @@ impl EnrollmentStore for QualifiedOwnerStores<'_> {
         owner_id: &str,
         subject_id: EntityId,
     ) -> Result<u64, OwnerError> {
-        self.run(|binding| {
-            subject_root_timeline(binding, subject_id)
-                .and_then(|timeline| staging_epoch_ceiling(binding, owner_id, timeline))
-        })
+        let resolved = self.run(|binding| {
+            subject_root_timeline(binding, subject_id).and_then(|timeline| {
+                staging_epoch_ceiling(binding, owner_id, timeline)
+                    .map(|ceiling| (timeline, ceiling))
+            })
+        });
+        self.enrolling_root = resolved.as_ref().ok().map(|(timeline, _)| *timeline);
+        resolved.map(|(_, ceiling)| ceiling)
     }
 
     fn commit_staging_record(
@@ -72,8 +83,10 @@ impl EnrollmentStore for QualifiedOwnerStores<'_> {
     }
 
     fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), OwnerError> {
+        let expected = self.enrolling_root;
         self.run(|binding| {
             subject_root_timeline(binding, registration.subject_id).and_then(|timeline| {
+                same_root(expected, timeline)?;
                 register_staged_key(
                     binding,
                     &registration.owner_id,
@@ -88,6 +101,12 @@ impl EnrollmentStore for QualifiedOwnerStores<'_> {
     fn delete_staging_record(&mut self, owner_id: &str, epoch: u64) -> Result<(), OwnerError> {
         self.run(|binding| delete_key_staging_record(binding, owner_id, epoch))
     }
+}
+
+fn same_root(expected: Option<TimelineId>, found: TimelineId) -> Result<(), CoreError> {
+    (expected == Some(found))
+        .then_some(())
+        .ok_or_else(|| CoreError::Storage(ROOT_CHANGED.to_owned()))
 }
 
 impl UnlockStore for QualifiedOwnerStores<'_> {

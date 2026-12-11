@@ -93,7 +93,8 @@ struct Context {
 /// # Errors
 /// Returns `StdinIsTerminal`, `InputTooLarge` or `InputUnreadable` for the
 /// input, `InvalidDocument` for a document that is not valid, the session's
-/// refusals, `SubjectUnavailable` when the consent Timeline does not exist,
+/// refusals, `SubjectUnavailable` when the subject does not own exactly one root Timeline
+/// or the consent Timeline does not exist,
 /// `RegistryRefused` for a subject without a key, `CeremonyFailed` and
 /// `WriteRefused` for a grant that is not written. Grants before a failed one
 /// stay written, and running the same document again skips them.
@@ -179,7 +180,10 @@ fn grant(subject: EntityId, grantee: EntityId, entry: GrantEntry) -> Result<Gran
 }
 
 /// The consent Timeline, the epoch of the subject's active key and the owner's signing key.
+///
+/// The subject must own exactly one root Timeline; the grant does not go to it.
 fn resolve(session: &mut Session, subject: EntityId) -> Result<Context, CliError> {
+    subject::root_timeline(session, subject)?;
     let timeline = consent_timeline(session)?;
     subject::signer(session, subject).map(|signer| Context {
         timeline,
