@@ -1118,8 +1118,8 @@ fn fence_if_present(
     restored: &mut ActiveConsentSessions,
     timeline_id: TimelineId,
     reserved: &ConsentRevokedV1,
-) -> bool {
-    fence_session(restored, timeline_id, reserved).is_ok()
+) {
+    fence_session(restored, timeline_id, reserved).ok();
 }
 
 fn apply_restored(
