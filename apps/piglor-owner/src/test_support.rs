@@ -406,6 +406,21 @@ impl Installed {
         Ok(())
     }
 
+    /// A second subject with a root Timeline in the same store, and a request
+    /// of `command` for it.
+    ///
+    /// # Errors
+    /// Returns the failure of opening the store or creating the Timeline.
+    pub fn second_subject_request(&self, command: Command) -> TestResult<Request> {
+        let subject = EntityId::new();
+        let mut store = open_attached(&self.store_path())?;
+        create_subject_timelines(&mut store, &[subject])?;
+        Ok(Request {
+            subject,
+            ..self.request(command, None)
+        })
+    }
+
     /// The path of the store's main file.
     #[must_use]
     pub fn store_path(&self) -> PathBuf {

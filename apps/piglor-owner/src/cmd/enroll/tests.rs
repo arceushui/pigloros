@@ -226,3 +226,27 @@ fn a_missing_authenticator_enrolls_nothing_and_releases_the_root() -> TestResult
     assert_eq!(enroll(&fixture, &mut env), Ok(()));
     Ok(())
 }
+
+fn signing_anchor_epoch(fixture: &Installed, request: &Request) -> Result<u64, CliError> {
+    Session::with(&mut fixture.env(), request, |_, session| {
+        crate::subject::signer(session, request.subject)
+            .map(|signer| signer.keys.timeline_signing_anchor().0.epoch)
+    })
+}
+
+#[test]
+fn a_second_subject_reuses_the_signing_identity_at_epoch_one() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let key = fs::read(fixture.state_leaf().join("owner-signing-key.v1"))?;
+    let second = fixture.second_subject_request(Command::Enroll)?;
+    assert_eq!(run(&mut fixture.env(), &second), Ok(()));
+    assert_eq!(run(&mut fixture.env(), &second), Ok(()));
+    assert_eq!(signing_anchor_epoch(&fixture, &second), Ok(1));
+    let first = fixture.request(Command::Enroll, None);
+    assert_eq!(signing_anchor_epoch(&fixture, &first), Ok(1));
+    assert_eq!(
+        fs::read(fixture.state_leaf().join("owner-signing-key.v1"))?,
+        key
+    );
+    Ok(())
+}
