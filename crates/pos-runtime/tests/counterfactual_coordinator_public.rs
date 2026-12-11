@@ -1496,8 +1496,21 @@ struct ClassifiedSetup<B> {
 /// A store with a live Fork admission authority and one classified Fork,
 /// admitted at the cut of a parent whose recorded prefix ends Tick
 /// `PARENT_CUT_TICK` there. The setup's Fork is that classified Fork, or,
-/// with `generic_fork`, an ordinary Fork at the same cut.
-fn setup_classified<B: ClassifiedBackend>(generic_fork: bool) -> TestResult<ClassifiedSetup<B>> {
+/// with `generic_fork`, an ordinary Fork at the same cut, under the plan of
+/// `spec`.
+fn route_world<B: ClassifiedBackend>(
+    generic_fork: bool,
+    spec: &Spec,
+) -> TestResult<ClassifiedSetup<B>> {
+    setup_classified_over(generic_fork, spec, &default_prefix()?)
+}
+
+/// [`route_world`] over a parent whose recorded prefix is `prefix`.
+fn setup_classified_over<B: ClassifiedBackend>(
+    generic_fork: bool,
+    spec: &Spec,
+    prefix: &[SeededFactualTickV1],
+) -> TestResult<ClassifiedSetup<B>> {
     let mut store = B::open()?;
     let authority = classified::Authority::open(store.host())?;
     let classified_fork = authority.admit(store.host(), 0xb1)?;
@@ -1506,14 +1519,14 @@ fn setup_classified<B: ClassifiedBackend>(generic_fork: bool) -> TestResult<Clas
         .and_then(|timeline| timeline.meta.fork_point)
         .ok_or("an admitted Fork has a parent cut")?;
     assert_eq!(cut, Seq::from_u64(CUT_SEQ), "cut where the plan cuts");
-    store.seed_prefix(root, &[seeded_tick(PARENT_CUT_TICK, CUT_SEQ, CUT_SEQ)?])?;
+    store.seed_prefix(root, prefix)?;
     let permit = authority.host_permit(store.host(), classified_fork)?;
     let fork = if generic_fork {
         store.fork(root, cut, "generic")?.id()
     } else {
         classified_fork
     };
-    let setup = setup_fork(store, &BASE, root, fork)?;
+    let setup = setup_fork(store, spec, root, fork)?;
     Ok(ClassifiedSetup {
         setup,
         authority,
@@ -1874,7 +1887,7 @@ fn every_check_precedes_the_classified_resolver<B: RecordingBackend>() -> TestRe
 both_backends!(every_check_precedes_the_classified_resolver);
 
 fn classified_first_tick_commits_with_provenance<B: ClassifiedBackend>() -> TestResult {
-    let mut world = setup_classified::<B>(false)?;
+    let mut world = route_world::<B>(false, &BASE)?;
     let mut lender = Lender::new(&world.authority, &world.permit);
     let (result, stager) = admit_classified(&mut world.setup, &mut lender);
     let receipt = result?;
@@ -1903,12 +1916,12 @@ both_backends!(classified_first_tick_commits_with_provenance);
 
 fn a_wrongly_declared_append_authority_fails_closed<B: ClassifiedBackend>() -> TestResult {
     // Generic declared on a classified Fork: the store's reservation guard.
-    let mut world = setup_classified::<B>(false)?;
+    let mut world = route_world::<B>(false, &BASE)?;
     let outcome = admit(&mut world.setup);
     assert_rejected(&world.setup, &outcome, &STORAGE_FAILURE, 1)?;
 
     // Classified declared on a Generic Fork, with a live session and permit.
-    let mut world = setup_classified::<B>(true)?;
+    let mut world = route_world::<B>(true, &BASE)?;
     let mut lender = Lender::new(&world.authority, &world.permit);
     let outcome = admit_classified(&mut world.setup, &mut lender);
     assert_rejected(
@@ -1926,7 +1939,7 @@ both_backends!(a_wrongly_declared_append_authority_fails_closed);
 fn unknown_classified_commit_outcomes_are_resolved_by_the_recovery_read() -> TestResult {
     // The classified commit landed: its receipt is returned as if it had
     // been reported, with the Events' provenance.
-    let mut landed = setup_classified::<Rigged<LANDED_UNKNOWN>>(false)?;
+    let mut landed = route_world::<Rigged<LANDED_UNKNOWN>>(false, &BASE)?;
     let mut lender = Lender::new(&landed.authority, &landed.permit);
     let receipt = admit_classified(&mut landed.setup, &mut lender).0?;
     let generation = receipt.generation();
@@ -1938,7 +1951,7 @@ fn unknown_classified_commit_outcomes_are_resolved_by_the_recovery_read() -> Tes
     assert_classified_provenance(&store.store, generation.fork, &expected)?;
 
     // The classified commit was lost: nothing committed.
-    let mut lost = setup_classified::<Rigged<LOST_UNKNOWN>>(false)?;
+    let mut lost = route_world::<Rigged<LOST_UNKNOWN>>(false, &BASE)?;
     let mut lender = Lender::new(&lost.authority, &lost.permit);
     let outcome = admit_classified(&mut lost.setup, &mut lender);
     assert_rejected(&lost.setup, &outcome, &STORAGE_FAILURE, 1)?;
@@ -3582,7 +3595,18 @@ fn assert_input_free_refusal<const MODE: u8>(
     owner: &str,
     position: u32,
 ) -> TestResult {
-    let Some(AdmissionError::DependencyGraphIncomplete(edge)) = outcome.0.as_ref().err() else {
+    assert_input_free_edge(outcome.0.as_ref().err(), owner, position)?;
+    assert!(outcome.1.coordinator.store().commands.is_empty());
+    assert_unchanged(&outcome.1)
+}
+
+/// Assert `error` is an incomplete graph at the step node of the owner.
+fn assert_input_free_edge(
+    error: Option<&AdmissionError>,
+    owner: &str,
+    position: u32,
+) -> TestResult {
+    let Some(AdmissionError::DependencyGraphIncomplete(edge)) = error else {
         return Err("expected an incomplete dependency graph".into());
     };
     assert_eq!(edge.missing_source_digest, None);
@@ -3596,8 +3620,7 @@ fn assert_input_free_refusal<const MODE: u8>(
         ),
         (FIRST_RECORD_TICK, position, owner, 0)
     );
-    assert!(outcome.1.coordinator.store().commands.is_empty());
-    assert_unchanged(&outcome.1)
+    Ok(())
 }
 
 type Coordinate = (u64, u32, String, u32, RecordedDependencyClassV1);
@@ -3641,9 +3664,19 @@ fn declared_steps_commit_one_record_with_their_events<B: RecordingBackend>() -> 
         staged: steps_tick(vec![step]),
     };
     let receipt = admit_recording!(setup, &mut stager)?;
+    assert_declared_commit(setup.coordinator.store(), fork, &receipt, DRIVER)
+}
+both_backends!(declared_steps_commit_one_record_with_their_events);
+
+/// Assert the first Tick of `receipt` committed one Event with its record.
+fn assert_declared_commit<B: RecordingBackend>(
+    store: &B,
+    fork: TimelineId,
+    receipt: &CounterfactualGenerationReceiptV1,
+    owner: &str,
+) -> TestResult {
     assert_eq!(receipt.first_tick(), FIRST_RECORD_TICK);
     assert_eq!(receipt.first_tick_head(), Seq::from_u64(CUT_SEQ + 1));
-    let store = setup.coordinator.store();
     assert_eq!(store.logical_head(fork)?, Seq::from_u64(CUT_SEQ + 1));
     let events = store.read(fork, SeqRange::from_seq(Seq::from_u64(CUT_SEQ + 1)))?;
     assert_eq!(events.len(), 1);
@@ -3658,14 +3691,13 @@ fn declared_steps_commit_one_record_with_their_events<B: RecordingBackend>() -> 
                 0,
                 RecordedDependencyClassV1::InterventionAssigned
             ),
-            coordinate_of(1, DRIVER, 0, endogenous),
-            coordinate_of(1, DRIVER, 1, endogenous),
+            coordinate_of(1, owner, 0, endogenous),
+            coordinate_of(1, owner, 1, endogenous),
         ]
     );
     assert!(!edges.is_empty());
     Ok(())
 }
-both_backends!(declared_steps_commit_one_record_with_their_events);
 
 fn declared_authorities_decide_the_recorded_class<B: RecordingBackend>() -> TestResult {
     let mut setup = setup::<B>(&BASE)?;
@@ -3893,3 +3925,146 @@ fn the_records_and_steps_forms_are_exclusive() -> TestResult {
     }
     Ok(())
 }
+
+/// Run `$scenario` on both stores, each with a Generic Fork and a classified
+/// Fork; the scenario takes whether its Fork is Generic.
+macro_rules! every_route {
+    ($scenario:ident) => {
+        mod $scenario {
+            #[test]
+            fn memory_generic() -> super::TestResult {
+                super::$scenario::<pos_store::memory::MemoryStore>(true)
+            }
+
+            #[test]
+            fn memory_classified() -> super::TestResult {
+                super::$scenario::<pos_store::memory::MemoryStore>(false)
+            }
+
+            #[test]
+            fn sqlite_generic() -> super::TestResult {
+                super::$scenario::<pos_store::sqlite::SqliteStore>(true)
+            }
+
+            #[test]
+            fn sqlite_classified() -> super::TestResult {
+                super::$scenario::<pos_store::sqlite::SqliteStore>(false)
+            }
+        }
+    };
+}
+
+const fn route_authority(generic: bool) -> CounterfactualForkAppendAuthorityV1 {
+    if generic {
+        CounterfactualForkAppendAuthorityV1::Generic
+    } else {
+        CounterfactualForkAppendAuthorityV1::ClassifiedAdmission
+    }
+}
+
+/// Admit `declaration` as the first Tick of the world's Fork, and count how often
+/// the commit asked for the classified authority.
+fn admit_steps<B: ClassifiedBackend>(
+    world: &mut ClassifiedSetup<B>,
+    generic: bool,
+    declaration: CounterfactualStagedTickV1,
+) -> (Admission, usize) {
+    let mut lender = Lender::new(&world.authority, &world.permit);
+    let setup = &mut world.setup;
+    let mut stager = StepStager {
+        staged: declaration,
+    };
+    let result = setup.coordinator.admit(
+        &CounterfactualAdmissionRequestV1 {
+            fork_append_authority: route_authority(generic),
+            ..request(&setup.fixture)
+        },
+        &Authority::default(),
+        &mut setup.source,
+        &mut stager,
+        &mut lender,
+    );
+    (result, lender.calls.len())
+}
+
+/// One Driver with no prior step node that reads the riding root.
+fn orphan_staged() -> TestResult<CounterfactualStagedTickV1> {
+    let step = step_at("orphan", 1, Vec::new(), vec![root_input()?]);
+    Ok(steps_tick(vec![step]))
+}
+
+fn an_input_free_first_step_is_refused_before_any_store_call<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let mut world = route_world::<B>(generic, &BASE)?;
+    let (result, lends) = admit_steps(&mut world, generic, orphan_staged()?);
+    assert_input_free_edge(result.as_ref().err(), "orphan", 1)?;
+    assert_eq!(lends, 0);
+    assert_unchanged(&world.setup)
+}
+every_route!(an_input_free_first_step_is_refused_before_any_store_call);
+
+fn an_input_free_first_step_is_recorded_under_the_fallback<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let mut world = route_world::<B>(generic, &FALLBACK)?;
+    let (result, lends) = admit_steps(&mut world, generic, orphan_staged()?);
+    let receipt = result?;
+    assert_eq!(lends, usize::from(!generic));
+    let fork = world.setup.fixture.fork;
+    assert_declared_commit(world.setup.coordinator.store(), fork, &receipt, "orphan")
+}
+every_route!(an_input_free_first_step_is_recorded_under_the_fallback);
+
+fn a_declared_tick_commits_with_its_record_on_every_route<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let mut world = route_world::<B>(generic, &BASE)?;
+    let step = step_at(DRIVER, 1, Vec::new(), vec![root_input()?]);
+    let (result, lends) = admit_steps(&mut world, generic, steps_tick(vec![step]));
+    let receipt = result?;
+    assert_eq!(lends, usize::from(!generic));
+    let fork = world.setup.fixture.fork;
+    assert_declared_commit(world.setup.coordinator.store(), fork, &receipt, DRIVER)
+}
+every_route!(a_declared_tick_commits_with_its_record_on_every_route);
+
+type Resolved<B> = (Admission, ClassifiedSetup<B>, usize);
+
+/// Admit a step that reads `input` and the riding root over `prefix`.
+fn resolve_on_route<B: ClassifiedBackend>(
+    generic: bool,
+    prefix: PrefixCase,
+    input: DirectInputRefV1,
+) -> TestResult<Resolved<B>> {
+    let mut world = setup_classified_over::<B>(generic, &BASE, &prefix()?)?;
+    let step = step_at(DRIVER, 1, Vec::new(), vec![input, root_input()?]);
+    let (result, lends) = admit_steps(&mut world, generic, steps_tick(vec![step]));
+    Ok((result, world, lends))
+}
+
+fn assert_resolution<B: ClassifiedBackend>(
+    outcome: &Resolved<B>,
+    generic: bool,
+    expected: Option<&AdmissionError>,
+) -> TestResult {
+    let (result, world, lends) = outcome;
+    assert_eq!(result.as_ref().err(), expected);
+    assert_eq!(*lends, usize::from(expected.is_none() && !generic));
+    let Ok(receipt) = result else {
+        return assert_unchanged(&world.setup);
+    };
+    let fork = world.setup.fixture.fork;
+    assert_declared_commit(world.setup.coordinator.store(), fork, receipt, DRIVER)
+}
+
+fn resolution_is_against_the_inherited_prefix_on_every_route<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    for (prefix, input, expected) in resolve_cases() {
+        let outcome = resolve_on_route::<B>(generic, prefix, input)?;
+        assert_resolution(&outcome, generic, expected.as_ref())?;
+    }
+    Ok(())
+}
+every_route!(resolution_is_against_the_inherited_prefix_on_every_route);
