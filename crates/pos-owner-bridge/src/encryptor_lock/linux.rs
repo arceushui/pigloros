@@ -71,6 +71,11 @@ impl SubjectEncryptorLock {
     /// leaf are each opened with `O_NOFOLLOW`, one component at a time, and a
     /// missing component is created with mode 0700. A symlink at any of the
     /// three is refused. The leaf and lock checks of [`Self::acquire`] apply.
+    /// The parents `.local` and `state` are only checked not to be symlinks
+    /// and to be directories; their owner and mode are not validated, only the
+    /// leaf's. Creation honours the process umask, so a mask that clears any
+    /// owner bit makes the created leaf fail the exact-0700 check and the
+    /// call fails closed.
     ///
     /// # Errors
     /// Returns the closed `Unavailable(InterfaceUnavailable)` on the failures
