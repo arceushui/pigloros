@@ -625,6 +625,14 @@ fn the_fence_table_probe_runs_in_the_guarded_transaction() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let ready = store.guarded(require_erasure_fence_table_ready)?;
     assert_eq!(ready, Ok(()));
+    let unreadable = store.guarded(|binding| {
+        binding
+            .store()
+            .conn
+            .execute_batch("DROP TABLE erasure_fence_rows")?;
+        Ok::<_, rusqlite::Error>(require_erasure_fence_table_ready(binding))
+    })??;
+    assert_eq!(unreadable, Err(ErasureFenceRefusalV1::Unreadable));
     closed(store)
 }
 

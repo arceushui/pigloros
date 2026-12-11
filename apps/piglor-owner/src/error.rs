@@ -165,14 +165,19 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+impl CliError {
+    /// The kind of each owner root refusal, in declaration order.
+    const ROOT_KINDS: [Self; 4] = [
+        Self::StoreUnavailable,
+        Self::ErasureFenceUnreadable,
+        Self::InterfaceUnavailable,
+        Self::SigningIdentityRefused,
+    ];
+}
+
 impl From<OwnerRootErrorV1> for CliError {
     fn from(error: OwnerRootErrorV1) -> Self {
-        match error {
-            OwnerRootErrorV1::StoreLockUnavailable => Self::StoreUnavailable,
-            OwnerRootErrorV1::ErasureFenceUnreadable => Self::ErasureFenceUnreadable,
-            OwnerRootErrorV1::InterfaceUnavailable => Self::InterfaceUnavailable,
-            OwnerRootErrorV1::SigningIdentityRefused => Self::SigningIdentityRefused,
-        }
+        Self::ROOT_KINDS[error as usize]
     }
 }
 
@@ -221,6 +226,31 @@ mod tests {
             CliError::WriteRefused => (22, 1),
             CliError::ReadRefused => (23, 1),
             CliError::HardeningFailed => (24, 1),
+        }
+    }
+
+    #[test]
+    fn each_owner_root_refusal_maps_to_its_kind() {
+        let cases = [
+            (
+                OwnerRootErrorV1::StoreLockUnavailable,
+                CliError::StoreUnavailable,
+            ),
+            (
+                OwnerRootErrorV1::ErasureFenceUnreadable,
+                CliError::ErasureFenceUnreadable,
+            ),
+            (
+                OwnerRootErrorV1::InterfaceUnavailable,
+                CliError::InterfaceUnavailable,
+            ),
+            (
+                OwnerRootErrorV1::SigningIdentityRefused,
+                CliError::SigningIdentityRefused,
+            ),
+        ];
+        for (error, kind) in cases {
+            assert_eq!(CliError::from(error), kind);
         }
     }
 
