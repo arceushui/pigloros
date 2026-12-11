@@ -48,14 +48,16 @@ use pos_core::{
     EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
     ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore, FactualCutV1,
     FactualDependencyErrorV1, FactualHeadV1, FactualHostOwnerV1, FactualNodeKeyV1,
-    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind, PipelineDraftBatchV1,
-    Plugin, PluginId, RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1,
-    RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange,
-    TickDependencyRecordV1, Timeline, TimelineId, TimelineMeta, FACTUAL_HISTORY_SCHEMA_ID_V1,
-    FACTUAL_PREFIX_SCHEMA_ID_V1, FACTUAL_STEP_SCHEMA_ID_V1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAdmissionOperationResultV1, ForkGenerationV1,
+    Hash, Kind, PipelineDraftBatchV1, Plugin, PluginId, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
+    ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1, Timeline, TimelineId,
+    TimelineMeta, FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1,
+    FACTUAL_STEP_SCHEMA_ID_V1,
 };
 use pos_runtime::counterfactual::coordinator::{
-    CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
+    CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1,
+    CounterfactualClassifiedSourceResolverV1, CounterfactualCoordinatorV1,
     CounterfactualDeclaringTickStagerV1, CounterfactualForkAppendAuthorityV1,
     CounterfactualFrontierDerivationV1, CounterfactualFrontierSourceV1,
     CounterfactualFrozenArtifactsV1, CounterfactualHostPreflightV1,
@@ -72,7 +74,8 @@ use pos_runtime::{
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
 use pos_store::{
-    ClassifiedCounterfactualErrorV1, ClassifiedCounterfactualStorePortV1, ClassifiedTickAuthorityV1,
+    ClassifiedCounterfactualErrorV1, ClassifiedCounterfactualStorePortV1,
+    ClassifiedProvenanceErrorV1, ClassifiedTickAuthorityV1, ForkAppendSourcePermitV1,
 };
 use pos_time::counterfactual::dependency_graph::{
     DependencyGraphBoundsV1 as Bounds, DependencyGraphNodeOriginV1 as Origin,
@@ -81,6 +84,9 @@ use pos_time::counterfactual::dependency_graph::{
 use pos_time::counterfactual::frontier_source::RecordedFrontierSourceV1;
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
 use ulid::Ulid;
+
+#[path = "../../../crates/pos-store/tests/support/classified_fork_fixture.rs"]
+pub mod classified;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Declaration = (Vec<DependencyNodeRecordV1>, Vec<DependencyEdgeRecordV1>);
@@ -113,6 +119,8 @@ const ENDOGENOUS_AUTHORIZATION: [u8; 32] = [0x72; 32];
 const NODE_PROVENANCE: [u8; 32] = [0x71; 32];
 const EDGE_PROVENANCE: [u8; 32] = [0x73; 32];
 const NODE_CONTENT: Hash = Hash::from_bytes([0x5a; 32]);
+/// The operation seed of the classified Fork's admission.
+const CLASSIFIED_SEED: u8 = 0x31;
 const REVOCATION_EPOCH: u64 = 7;
 const ERASURE_EPOCH: u64 = 8;
 const FRONTIER_ID: [u8; 16] = [0x81; 16];
@@ -356,17 +364,28 @@ impl Setup {
     }
 }
 
-struct Shared<B>(Arc<Mutex<B>>, Arc<AtomicUsize>);
+/// How a Fork of the store is made: the hook replaces the store's own `fork`.
+type ForkHook<B> =
+    Arc<dyn Fn(&mut B, TimelineId, Seq) -> Result<Timeline, CoreError> + Send + Sync>;
+
+struct Shared<B>(Arc<Mutex<B>>, Arc<AtomicUsize>, Option<ForkHook<B>>);
 
 impl<B> Clone for Shared<B> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0), Arc::clone(&self.1))
+        Self(Arc::clone(&self.0), Arc::clone(&self.1), self.2.clone())
     }
 }
 
 impl<B> Shared<B> {
     fn new(store: B) -> Self {
-        Self(Arc::new(Mutex::new(store)), Arc::new(AtomicUsize::new(0)))
+        let commits = Arc::new(AtomicUsize::new(0));
+        Self(Arc::new(Mutex::new(store)), commits, None)
+    }
+
+    /// The same store, whose Forks are made by `hook`.
+    fn forking(mut self, hook: ForkHook<B>) -> Self {
+        self.2 = Some(hook);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, B> {
@@ -417,7 +436,10 @@ impl<B: EventStore> EventStore for Shared<B> {
     }
 
     fn fork(&mut self, parent: TimelineId, at_seq: Seq, name: &str) -> Result<Timeline, CoreError> {
-        self.lock().fork(parent, at_seq, name)
+        self.2.as_ref().map_or_else(
+            || self.lock().fork(parent, at_seq, name),
+            |hook| hook(&mut self.lock(), parent, at_seq),
+        )
     }
 
     fn list_timelines(&self) -> Result<Vec<Timeline>, CoreError> {
@@ -620,6 +642,7 @@ trait Backend:
     + ClassifiedCounterfactualStorePortV1
     + CounterfactualDependencyReadPortV1
     + FactualPrefixReadPortV1
+    + classified::Host
     + Sized
 {
     fn open(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<Self>;
@@ -754,8 +777,8 @@ struct ForkRuntime {
     registry: PluginRegistry,
 }
 
-fn fork_runtime<B: Backend>(
-    store: &mut B,
+fn fork_runtime<S: EventStore + FactualPrefixReadPortV1>(
+    store: &mut S,
     setup: &Setup,
     history: &History,
     cut: FactualHeadV1,
@@ -1329,6 +1352,7 @@ struct Prepared<B> {
     cut: FactualHeadV1,
     registry: PluginRegistry,
     setup: Setup,
+    authority: Option<Arc<classified::Authority>>,
 }
 
 /// Run the factual history, cut it, restore the Fork runtime, and build the
@@ -1339,7 +1363,53 @@ fn prepare<B: Backend>(choice: CutChoice) -> TestResult<Prepared<B>> {
     let history = factual_history(&mut store, &setup)?;
     let cut = history.cut(choice);
     let runtime = fork_runtime(&mut store, &setup, &history, cut)?;
-    let store = Shared::new(store);
+    assemble(Shared::new(store), (setup, history, cut), runtime, None)
+}
+
+/// The same, with a Fork admitted as a classified Fork at the head of the
+/// factual history.
+fn prepare_classified<B: Backend>() -> TestResult<Prepared<B>> {
+    let setup = Setup::new();
+    let mut store = B::open(&setup.gate)?;
+    let history = factual_history(&mut store, &setup)?;
+    let cut = history.cut(CutChoice::Head);
+    let authority = Arc::new(classified::Authority::open(&mut store)?);
+    let hook: ForkHook<B> = {
+        let authority = Arc::clone(&authority);
+        Arc::new(move |store, parent, at| classified_fork(&authority, store, parent, at))
+    };
+    let mut store = Shared::new(store).forking(hook);
+    let runtime = fork_runtime(&mut store, &setup, &history, cut)?;
+    assemble(store, (setup, history, cut), runtime, Some(authority))
+}
+
+/// Admit the Fork of `parent` at `at` through the Fork admission authority.
+fn classified_fork<B: Backend>(
+    authority: &classified::Authority,
+    store: &mut B,
+    parent: TimelineId,
+    at: Seq,
+) -> Result<Timeline, CoreError> {
+    let storage = |error: Box<dyn std::error::Error>| CoreError::Storage(error.to_string());
+    let admitted = authority
+        .fork(store, parent, at.as_u64(), CLASSIFIED_SEED)
+        .map_err(storage)?;
+    let Ok(ForkAdmissionOperationResultV1::Fork(receipt)) = admitted else {
+        return Err(CoreError::Storage("the Fork was not admitted".to_owned()));
+    };
+    let child = receipt.child_id;
+    store
+        .get_timeline(child)?
+        .ok_or(CoreError::TimelineNotFound(child))
+}
+
+/// What the Fork reads of the prefix, and the plan and graph built from it.
+fn assemble<B: Backend>(
+    store: Shared<B>,
+    (setup, history, cut): (Setup, History, FactualHeadV1),
+    runtime: ForkRuntime,
+    authority: Option<Arc<classified::Authority>>,
+) -> TestResult<Prepared<B>> {
     let prefix = resolve_prefix(&store, &runtime, cut)?;
     let host = plan_for_cut(history.root, cut)?;
     let lanes = build_lanes(&runtime, &prefix);
@@ -1354,6 +1424,7 @@ fn prepare<B: Backend>(choice: CutChoice) -> TestResult<Prepared<B>> {
         cut,
         registry: runtime.registry,
         setup,
+        authority,
     })
 }
 
@@ -1640,7 +1711,12 @@ fn root_input(plan: &CounterfactualPlanV1) -> TestResult<DirectInputRefV1> {
 /// A prepared world whose declaring Driver names the Intervention root, and
 /// the registry the Fork runtime holds.
 fn ready<B: Backend>(choice: CutChoice) -> TestResult<(Prepared<B>, PluginRegistry)> {
-    let mut prepared = prepare::<B>(choice)?;
+    hand_over(prepare::<B>(choice)?)
+}
+
+/// Take the registry the Fork runtime holds, and have the declaring Driver
+/// name the Intervention root.
+fn hand_over<B: Backend>(mut prepared: Prepared<B>) -> TestResult<(Prepared<B>, PluginRegistry)> {
     let registry = std::mem::take(&mut prepared.registry);
     prepared
         .setup
@@ -1740,6 +1816,10 @@ fn try_admit<B: Backend>(
     registry: &mut PluginRegistry,
     reference: &Graph,
     coordinator: &mut CounterfactualCoordinatorV1<Shared<B>>,
+    (append, resolver): (
+        CounterfactualForkAppendAuthorityV1,
+        &mut impl CounterfactualClassifiedSourceResolverV1,
+    ),
 ) -> TestResult<Admission> {
     let plan = &prepared.host.plan;
     let mut source = prepared.reference_source(reference);
@@ -1753,14 +1833,11 @@ fn try_admit<B: Backend>(
     let mut publisher = prepared.store.clone();
     publisher.publish_counterfactual_facts(prepared.fork, facts)?;
     let mut stager = registry_stager(prepared, registry)?;
-    let request = admission_request(&prepared.host, prepared.fork);
-    Ok(coordinator.admit(
-        &request,
-        &Authority,
-        &mut source,
-        &mut stager,
-        &mut GenericForksOnlyV1,
-    ))
+    let request = CounterfactualAdmissionRequestV1 {
+        fork_append_authority: append,
+        ..admission_request(&prepared.host, prepared.fork)
+    };
+    Ok(coordinator.admit(&request, &Authority, &mut source, &mut stager, resolver))
 }
 
 /// Admit generation 1 over the graph the Drivers declare.
@@ -1770,7 +1847,11 @@ fn admit_fresh<B: Backend>(
 ) -> TestResult<Admission> {
     let reference = prepared.declared_graph()?;
     let mut coordinator = CounterfactualCoordinatorV1::new(prepared.store.clone());
-    try_admit(prepared, registry, &reference, &mut coordinator)
+    let route = (
+        CounterfactualForkAppendAuthorityV1::Generic,
+        &mut GenericForksOnlyV1,
+    );
+    try_admit(prepared, registry, &reference, &mut coordinator, route)
 }
 
 /// Record the suffix of `receipt` with the registry-backed stager.
@@ -1779,10 +1860,17 @@ fn run_suffix<B: Backend>(
     registry: &mut PluginRegistry,
     coordinator: &mut CounterfactualCoordinatorV1<Shared<B>>,
     receipt: CounterfactualGenerationReceiptV1,
+    (append, resolver): (
+        CounterfactualForkAppendAuthorityV1,
+        &mut impl CounterfactualClassifiedSourceResolverV1,
+    ),
 ) -> TestResult {
     let mut stager = registry_stager(prepared, registry)?;
-    let request = suffix_request(&prepared.host.plan, receipt);
-    let run = coordinator.recompute_suffix(&request, &mut stager, &mut GenericForksOnlyV1)?;
+    let request = CounterfactualSuffixRequestV1 {
+        fork_append_authority: append,
+        ..suffix_request(&prepared.host.plan, receipt)
+    };
+    let run = coordinator.recompute_suffix(&request, &mut stager, resolver)?;
     assert_eq!(run.failure, None);
     Ok(())
 }
@@ -1794,9 +1882,60 @@ fn record_declared<B: Backend>(
     reference: &Graph,
 ) -> TestResult {
     let mut coordinator = CounterfactualCoordinatorV1::new(prepared.store.clone());
-    let receipt = try_admit(prepared, registry, reference, &mut coordinator)??;
+    let generic = CounterfactualForkAppendAuthorityV1::Generic;
+    let route = (generic, &mut GenericForksOnlyV1);
+    let receipt = try_admit(prepared, registry, reference, &mut coordinator, route)??;
     assert_eq!(receipt.generation(), generation(prepared.fork, 1));
-    run_suffix(prepared, registry, &mut coordinator, receipt)
+    run_suffix(
+        prepared,
+        registry,
+        &mut coordinator,
+        receipt,
+        (generic, &mut GenericForksOnlyV1),
+    )
+}
+
+/// Lends the live Fork admission session and one append permit.
+struct Lender<'a> {
+    authority: &'a classified::Authority,
+    permit: &'a ForkAppendSourcePermitV1,
+}
+
+impl CounterfactualClassifiedSourceResolverV1 for Lender<'_> {
+    fn authority_for(
+        &mut self,
+        _fork: TimelineId,
+        _generation: ForkGenerationV1,
+    ) -> Result<ClassifiedTickAuthorityV1<'_>, ClassifiedProvenanceErrorV1> {
+        Ok(self.authority.lend(self.permit))
+    }
+}
+
+/// Admit and record the suffix on a classified Fork over the factual history.
+fn classified_end_to_end<B: Backend>() -> TestResult {
+    let (prepared, mut registry) = hand_over(prepare_classified::<B>()?)?;
+    let authority = prepared.authority.clone().ok_or("no authority")?;
+    authority.register(&mut *prepared.store.lock(), prepared.fork, CLASSIFIED_SEED)?;
+    let permit = authority.host_permit(&*prepared.store.lock(), prepared.fork)?;
+    let mut lender = Lender {
+        authority: &authority,
+        permit: &permit,
+    };
+    let reference = prepared.declared_graph()?;
+    let mut coordinator = CounterfactualCoordinatorV1::new(prepared.store.clone());
+    let classified = CounterfactualForkAppendAuthorityV1::ClassifiedAdmission;
+    let route = (classified, &mut lender);
+    let receipt = try_admit(
+        &prepared,
+        &mut registry,
+        &reference,
+        &mut coordinator,
+        route,
+    )??;
+    assert_eq!(receipt.generation(), generation(prepared.fork, 1));
+    let route = (classified, &mut lender);
+    run_suffix(&prepared, &mut registry, &mut coordinator, receipt, route)?;
+    assert_declared(&prepared, &reference)
 }
 
 /// A node by `(tick, scheduler position, owner, output ordinal)`.
@@ -2133,6 +2272,16 @@ fn memory_refuses_a_parent_node_after_the_cut() -> TestResult {
 #[test]
 fn sqlite_refuses_a_parent_node_after_the_cut() -> TestResult {
     a_parent_node_after_the_cut_is_unresolved::<SqliteStore>()
+}
+
+#[test]
+fn memory_records_declared_steps_on_a_classified_fork() -> TestResult {
+    classified_end_to_end::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_records_declared_steps_on_a_classified_fork() -> TestResult {
+    classified_end_to_end::<SqliteStore>()
 }
 
 #[test]
