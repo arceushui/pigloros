@@ -1,23 +1,23 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-137 P5 orphan recovery at owner start.
+//! Orphan recovery at owner start.
 //!
-//! [`recover_orphans`] runs under the held E16 lifetime lock, after SNL1
-//! admission and before the destruction recovery. It is driven by this
+//! [`recover_orphans`] runs under the held owner lifetime lock, after nonce
+//! ledger admission and before the destruction recovery. It is driven by this
 //! store's `subject_key_staging` rows. The store deletes a foreign record, and
-//! an own record whose identity the registry holds, and returns the orphans of
-//! this store. For each orphan the wrap and binding files (canonical and
-//! `.tmp`) are deleted unless an SNL1 row for `(owner, epoch)` names another
-//! store, then the row is deleted when it names this store, and the record is
-//! deleted last. A failure stops before the next step, so the record survives
-//! every incomplete deletion for the next start.
+//! an own record whose identity the key registry holds, and returns the
+//! orphans of this store. For each orphan the wrap and binding files
+//! (canonical and `.tmp`) are deleted unless a nonce ledger row for
+//! `(owner, epoch)` names another store, then the row is deleted when it names
+//! this store, and the record is deleted last. A failure stops before the next
+//! step, so the record survives every incomplete deletion for the next start.
 //!
-//! The `subject-keys.v1` inventory and the SNL1 rows are then checked against
-//! the registry. An identity the registry holds live or `DestructionPending`
-//! is left alone. A `Destroyed` tombstone with any artifact or row refuses
-//! with [`OrphanRecoveryErrorV1::ArtifactInventoryUnrecognized`]. An identity
-//! the registry does not hold, with no staging record, is retained untouched
-//! and counted: it may belong to another store that shares the per-user
-//! directory.
+//! The `subject-keys.v1` inventory and the nonce ledger rows are then checked
+//! against the key registry. An identity the registry holds live or
+//! `DestructionPending` is left alone. A `Destroyed` tombstone with any
+//! artifact or row refuses with
+//! [`OrphanRecoveryErrorV1::ArtifactInventoryUnrecognized`]. An identity the
+//! registry does not hold, with no staging record, is retained untouched and
+//! counted: it may belong to another store that shares the per-user directory.
 
 use std::collections::BTreeSet;
 
@@ -41,14 +41,14 @@ use crate::inventory::Inventory;
 const REGISTRY: OwnerError = OwnerError::new(OwnerErrorKind::Registry);
 const DURABLE_WRITE: OwnerError = OwnerError::new(OwnerErrorKind::DurableWrite);
 
-/// Why P5 refuses owner readiness.
+/// Why orphan recovery refuses owner readiness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum OrphanRecoveryErrorV1 {
-    /// P1, the ledger, the inventory or a deletion refused. Nothing after the
+    /// The key registry, the ledger, the inventory or a deletion refused. Nothing after the
     /// failing step ran.
     #[error("orphan recovery refused")]
     Refused(OwnerError),
-    /// A `Destroyed` tombstone has a file or an SNL1 row again, so something
+    /// A `Destroyed` tombstone has a file or a nonce ledger row again, so something
     /// recreated key material after destruction. An operator must act.
     #[error("artifact inventory unrecognized")]
     ArtifactInventoryUnrecognized,
@@ -60,18 +60,19 @@ impl From<OwnerError> for OrphanRecoveryErrorV1 {
     }
 }
 
-/// What P5 left in place.
+/// What orphan recovery left in place.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OrphanRecoveryReportV1 {
-    /// How many `(owner, epoch)` identities have a file or an SNL1 row but no
+    /// How many `(owner, epoch)` identities have a file or a nonce ledger row but no
     /// registry record and no staging record. They are retained untouched.
     pub retained_unregistered: usize,
 }
 
-/// Run ADR-137 P5 over the bound `store` and the held `lock`.
+/// Recover orphans over the bound `store` and the held `lock`.
 ///
 /// # Errors
-/// Returns `Refused` when P1 cannot be read, the SNL1 ledger does not decode,
+/// Returns `Refused` when the key registry cannot be read, the nonce ledger
+/// is absent or does not decode,
 /// the artifact inventory is unreadable or has an unrecognized entry, or a
 /// deletion fails, and `ArtifactInventoryUnrecognized` when a tombstoned
 /// identity has an artifact or row. Everything deleted before the refusal
@@ -104,7 +105,7 @@ fn run<T>(
         .ok_or(REGISTRY)
 }
 
-/// One own-store orphan, with the locks and the ledger it deletes under.
+/// One own-store orphan, with the lock and the ledger it deletes under.
 struct Discard<'a> {
     lock: &'a SubjectEncryptorLock,
     file_id: SubjectStoreFileIdV1,
@@ -120,16 +121,19 @@ fn discard(
     file_id: SubjectStoreFileIdV1,
     record: &SubjectKeyStagingRecordV1,
 ) -> Result<(), OwnerError> {
-    Discard::open(lock, file_id, record).and_then(|orphan| {
-        orphan
-            .delete_files()
-            .and_then(|()| orphan.delete_row())
-            .and_then(|()| {
-                run(store, |binding| {
-                    delete_key_staging_record(binding, &record.owner_id, record.epoch)
-                })
-            })
-    })
+    Discard::open(lock, file_id, record)?.finish(store)
+}
+
+fn artifact_names(
+    record: &SubjectKeyStagingRecordV1,
+) -> Result<[SubjectKeyArtifactName; 2], OwnerError> {
+    let [wrap, binding] = [
+        SubjectKeyArtifactKind::Wrap,
+        SubjectKeyArtifactKind::Binding,
+    ]
+    .map(|kind| SubjectKeyArtifactName::new(kind, &record.owner_id, record.epoch));
+    // Unreachable error: the store admits only valid owners and epochs.
+    wrap.zip(binding).map(<[_; 2]>::from).ok_or(REGISTRY)
 }
 
 impl<'a> Discard<'a> {
@@ -138,13 +142,7 @@ impl<'a> Discard<'a> {
         file_id: SubjectStoreFileIdV1,
         record: &'a SubjectKeyStagingRecordV1,
     ) -> Result<Self, OwnerError> {
-        let [wrap, binding] = [
-            SubjectKeyArtifactKind::Wrap,
-            SubjectKeyArtifactKind::Binding,
-        ]
-        .map(|kind| SubjectKeyArtifactName::new(kind, &record.owner_id, record.epoch));
-        // Unreachable error: the store admits only valid owners and epochs.
-        let names = wrap.zip(binding).map(<[_; 2]>::from).ok_or(REGISTRY)?;
+        let names = artifact_names(record)?;
         let owner = lock
             .try_lock_subject_owner_exclusive(&record.owner_id)
             .or(Err(REGISTRY))?;
@@ -160,13 +158,21 @@ impl<'a> Discard<'a> {
             .ok_or(REGISTRY)
     }
 
+    fn finish(&self, store: &mut QualifiedSqliteStoreV1) -> Result<(), OwnerError> {
+        self.delete_files()?;
+        self.delete_row()?;
+        run(store, |binding| {
+            delete_key_staging_record(binding, &self.record.owner_id, self.record.epoch)
+        })
+    }
+
     fn row(&self) -> Option<&SubjectNonceLedgerRowV1> {
         self.ledger
             .rows()
             .find(|row| row.owner_id == self.record.owner_id && row.epoch == self.record.epoch)
     }
 
-    /// The files may serve another store when an SNL1 row names it.
+    /// The files may serve another store when a nonce ledger row names it.
     fn delete_files(&self) -> Result<(), OwnerError> {
         if self
             .row()
@@ -183,33 +189,42 @@ impl<'a> Discard<'a> {
     fn delete_row(&self) -> Result<(), OwnerError> {
         self.row()
             .filter(|row| row.store_file_id == self.file_id)
-            .map_or(Ok(()), |row| {
-                SubjectNonceLedgerV1::new(self.ledger.rows().filter(|other| *other != row).cloned())
-                    // Unreachable error: dropping one row of a valid SNL1
-                    // leaves a smaller ledger with unique identities in order.
-                    .or(Err(DURABLE_WRITE))
-                    .and_then(|smaller| write_ledger(self.lock, &smaller))
-            })
+            .map_or(Ok(()), |row| self.write_without(row))
+    }
+
+    fn write_without(&self, row: &SubjectNonceLedgerRowV1) -> Result<(), OwnerError> {
+        // Unreachable error: dropping one row of a valid nonce ledger leaves a
+        // smaller ledger with unique identities in order.
+        let smaller =
+            SubjectNonceLedgerV1::new(self.ledger.rows().filter(|other| *other != row).cloned())
+                .or(Err(DURABLE_WRITE))?;
+        write_ledger(self.lock, &smaller)
     }
 }
 
-/// Check every identity that a file or an SNL1 row names against P1.
+/// Check every identity that a file or a nonce ledger row names against the
+/// key registry.
 fn classify(
     lock: &SubjectEncryptorLock,
     store: &mut QualifiedSqliteStoreV1,
 ) -> Result<OrphanRecoveryReportV1, OrphanRecoveryErrorV1> {
-    identities(lock)
-        .map_err(OrphanRecoveryErrorV1::from)
-        .and_then(|named| {
-            named.iter().try_fold(0, |retained, (owner_id, epoch)| {
-                run(store, |binding| key_lifecycle(binding, owner_id, *epoch))
-                    .map_err(OrphanRecoveryErrorV1::from)
-                    .and_then(|lifecycle| tally(retained, lifecycle))
-            })
-        })
-        .map(|retained_unregistered| OrphanRecoveryReportV1 {
-            retained_unregistered,
-        })
+    let named = identities(lock)?;
+    let retained_unregistered = named.iter().try_fold(0, |retained, (owner_id, epoch)| {
+        retain(store, retained, owner_id, *epoch)
+    })?;
+    Ok(OrphanRecoveryReportV1 {
+        retained_unregistered,
+    })
+}
+
+fn retain(
+    store: &mut QualifiedSqliteStoreV1,
+    retained: usize,
+    owner_id: &str,
+    epoch: u64,
+) -> Result<usize, OrphanRecoveryErrorV1> {
+    let lifecycle = run(store, |binding| key_lifecycle(binding, owner_id, epoch))?;
+    tally(retained, lifecycle)
 }
 
 fn identities(lock: &SubjectEncryptorLock) -> Result<BTreeSet<(String, u64)>, OwnerError> {

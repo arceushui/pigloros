@@ -126,16 +126,10 @@ struct World {
 
 struct ClosingRoot(Vec<OwnerRootV1>);
 
-impl std::ops::Deref for ClosingRoot {
-    type Target = OwnerRootV1;
-
-    fn deref(&self) -> &OwnerRootV1 {
-        &self.0[0]
-    }
-}
-
-impl std::ops::DerefMut for ClosingRoot {
-    fn deref_mut(&mut self) -> &mut OwnerRootV1 {
+impl ClosingRoot {
+    /// The single composed root, held in a vector so that `Drop` can move it
+    /// into `close`.
+    fn root(&mut self) -> &mut OwnerRootV1 {
         &mut self.0[0]
     }
 }
@@ -218,21 +212,17 @@ impl World {
         })
     }
 
-    fn new(seed: impl FnOnce(&mut SqliteStore) -> TestResult) -> TestResult<Self> {
-        Self::open(true, seed)
-    }
-
     fn leaf(&self) -> PathBuf {
         self.state.path().join("pigloros")
     }
 
     fn recover(&mut self) -> Result<OrphanRecoveryReportV1, OrphanRecoveryErrorV1> {
-        let seams = self.root.seams();
+        let seams = self.root.root().seams();
         recover_orphans(seams.lock, seams.store)
     }
 
     fn file_id(&mut self) -> SubjectStoreFileIdV1 {
-        self.root.seams().store.store_file_id()
+        self.root.root().seams().store.store_file_id()
     }
 
     fn set_ledger(&self, rows: Vec<SubjectNonceLedgerRowV1>) -> TestResult {
@@ -254,8 +244,9 @@ impl World {
         epoch: u64,
         bytes: &[u8],
     ) -> TestResult {
-        let name = SubjectKeyArtifactName::new(kind, &owner(byte)?, epoch).ok_or("name")?;
+        let name = artifact_name(kind, byte, epoch)?;
         self.root
+            .root()
             .seams()
             .lock
             .stage_subject_key_artifact(&name, bytes)
@@ -282,32 +273,180 @@ impl World {
         )
     }
 
+    fn wrap_path(&self, byte: u8, epoch: u64, suffix: &str) -> TestResult<PathBuf> {
+        Ok(self
+            .leaf()
+            .join(KEYS)
+            .join(format!("wrap.{}.{epoch}.skw1{suffix}", hex(byte)?)))
+    }
+
+    fn stage_tmp(&self, byte: u8, epoch: u64) -> TestResult {
+        let path = self.wrap_path(byte, epoch, ".tmp")?;
+        fs::write(&path, b"x")?;
+        fs::set_permissions(path, Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    fn loosen(&self, byte: u8, epoch: u64) -> TestResult {
+        fs::set_permissions(
+            self.wrap_path(byte, epoch, "")?,
+            Permissions::from_mode(0o644),
+        )?;
+        Ok(())
+    }
+
     fn files(&self) -> TestResult<Vec<String>> {
         let mut names = fs::read_dir(self.leaf().join(KEYS))?
-            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .map(file_name)
             .collect::<Result<Vec<_>, _>>()?;
         names.sort();
         Ok(names)
     }
 
-    fn records(&mut self) -> TestResult<Vec<(String, u64)>> {
-        let records = self
+    fn staging_rows(&mut self) -> TestResult<Vec<SubjectKeyStagingRecordV1>> {
+        Ok(self
             .root
+            .root()
             .seams()
             .store
             .guarded(read_key_staging_records)
-            .map_err(|_| "guard")??;
-        Ok(records
-            .into_iter()
-            .map(|record| (record.owner_id, record.epoch))
-            .collect())
+            .map_err(|_| "guard")??)
+    }
+
+    fn record_count(&mut self) -> TestResult<usize> {
+        Ok(self.staging_rows()?.len())
     }
 
     fn own_record(&mut self, byte: u8, epoch: u64) -> TestResult {
-        QualifiedOwnerStores::new(self.root.seams().store)
+        QualifiedOwnerStores::new(self.root.root().seams().store)
             .commit_staging_record(&owner(byte)?, epoch)
             .map_err(|_| "record")?;
         Ok(())
+    }
+
+    fn expect_counts(&mut self, files: usize, records: usize) -> TestResult {
+        assert_eq!(self.files()?.len(), files);
+        assert_eq!(self.record_count()?, records);
+        Ok(())
+    }
+
+    fn expect_state(&mut self, files: usize, records: usize, epochs: &[u64]) -> TestResult {
+        self.expect_counts(files, records)?;
+        assert_eq!(self.ledger_epochs()?, epochs);
+        Ok(())
+    }
+
+    fn recover_while_locked(&mut self, byte: u8) -> TestResult<RecoveryResult> {
+        let seams = self.root.root().seams();
+        let guard = seams
+            .lock
+            .try_lock_subject_owner_exclusive(&owner(byte)?)
+            .map_err(|_| "lock")?;
+        let result = recover_orphans(seams.lock, seams.store);
+        drop(guard);
+        Ok(result)
+    }
+
+    fn ledger_rows(&mut self, spec: &[LedgerSpec]) -> TestResult<Vec<SubjectNonceLedgerRowV1>> {
+        let own = self.file_id();
+        spec.iter()
+            .map(|&(byte, epoch, ours)| row(byte, epoch, if ours { own } else { OTHER_STORE }))
+            .collect()
+    }
+
+    fn with_ledger(mut self, spec: Option<&[LedgerSpec]>) -> TestResult<Self> {
+        if let Some(spec) = spec {
+            let rows = self.ledger_rows(spec)?;
+            self.set_ledger(rows)?;
+        }
+        Ok(self)
+    }
+
+    fn with_wraps(mut self, wraps: &[Identity]) -> TestResult<Self> {
+        wraps
+            .iter()
+            .try_for_each(|&(byte, epoch)| self.stage_wrap(byte, epoch))?;
+        Ok(self)
+    }
+
+    fn with_garbage(mut self, garbage: &[Identity]) -> TestResult<Self> {
+        garbage
+            .iter()
+            .try_for_each(|&(byte, epoch)| self.stage_garbage(byte, epoch))?;
+        Ok(self)
+    }
+
+    fn with_tmp(self, tmp: &[Identity]) -> TestResult<Self> {
+        tmp.iter()
+            .try_for_each(|&(byte, epoch)| self.stage_tmp(byte, epoch))?;
+        Ok(self)
+    }
+
+    fn with_records(mut self, records: &[Identity]) -> TestResult<Self> {
+        records
+            .iter()
+            .try_for_each(|&(byte, epoch)| self.own_record(byte, epoch))?;
+        Ok(self)
+    }
+}
+
+type Identity = (u8, u64);
+type LedgerSpec = (u8, u64, bool);
+type RecoveryResult = Result<OrphanRecoveryReportV1, OrphanRecoveryErrorV1>;
+
+const OWN: bool = true;
+const FOREIGN: bool = false;
+
+fn artifact_name(
+    kind: SubjectKeyArtifactKind,
+    byte: u8,
+    epoch: u64,
+) -> TestResult<SubjectKeyArtifactName> {
+    SubjectKeyArtifactName::new(kind, &owner(byte)?, epoch).ok_or_else(|| "name".into())
+}
+
+fn file_name(entry: std::io::Result<fs::DirEntry>) -> std::io::Result<String> {
+    entry.map(|entry| entry.file_name().to_string_lossy().into_owned())
+}
+
+struct Scene {
+    seed: Option<fn(&mut SqliteStore) -> TestResult>,
+    registry: bool,
+    rows: Option<&'static [LedgerSpec]>,
+    wraps: &'static [Identity],
+    garbage: &'static [Identity],
+    tmp: &'static [Identity],
+    records: &'static [Identity],
+}
+
+impl Scene {
+    const EMPTY: Self = Self {
+        seed: None,
+        registry: true,
+        rows: None,
+        wraps: &[],
+        garbage: &[],
+        tmp: &[],
+        records: &[],
+    };
+
+    fn base(&self) -> TestResult<World> {
+        World::open(self.registry, |store| {
+            self.seed.map_or(Ok(()), |seed| seed(store))
+        })?
+        .with_ledger(self.rows)
+    }
+
+    fn staged(&self) -> TestResult<World> {
+        self.base()?
+            .with_wraps(self.wraps)?
+            .with_garbage(self.garbage)
+    }
+
+    fn build(&self) -> TestResult<World> {
+        self.staged()?
+            .with_tmp(self.tmp)?
+            .with_records(self.records)
     }
 }
 
@@ -350,106 +489,99 @@ fn retained(count: usize) -> OrphanRecoveryReportV1 {
 
 #[test]
 fn an_orphan_of_this_store_loses_its_files_row_and_record() -> TestResult {
-    let mut world = World::new(|_| Ok(()))?;
-    let own = world.file_id();
-    world.set_ledger(vec![row(2, 1, own)?, row(2, 2, own)?])?;
-    world.stage_garbage(2, 1)?;
-    fs::write(
-        world
-            .leaf()
-            .join(KEYS)
-            .join(format!("wrap.{}.1.skw1.tmp", hex(2)?)),
-        b"x",
-    )?;
-    fs::set_permissions(
-        world
-            .leaf()
-            .join(KEYS)
-            .join(format!("wrap.{}.1.skw1.tmp", hex(2)?)),
-        Permissions::from_mode(0o600),
-    )?;
-    world.own_record(2, 1)?;
+    let mut world = Scene {
+        rows: Some(&[(2, 1, OWN), (2, 2, OWN)]),
+        garbage: &[(2, 1)],
+        tmp: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(world.recover(), Ok(retained(1)));
-    assert_eq!(world.files()?, Vec::<String>::new());
-    assert_eq!(world.ledger_epochs()?, [2]);
-    assert_eq!(world.records()?, []);
+    world.expect_state(0, 0, &[2])?;
     assert_eq!(world.recover(), Ok(retained(1)));
     Ok(())
 }
 
 #[test]
 fn an_orphan_with_another_stores_row_keeps_its_files_and_the_row() -> TestResult {
-    let mut world = World::new(|_| Ok(()))?;
-    world.set_ledger(vec![row(2, 1, OTHER_STORE)?])?;
-    world.stage_wrap(2, 1)?;
-    world.own_record(2, 1)?;
+    let mut world = Scene {
+        rows: Some(&[(2, 1, FOREIGN)]),
+        wraps: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(world.recover(), Ok(retained(1)));
-    assert_eq!(world.files()?, [format!("wrap.{}.1.skw1", hex(2)?)]);
-    assert_eq!(world.ledger_epochs()?, [1]);
-    assert_eq!(world.records()?, []);
-    Ok(())
+    world.expect_state(1, 0, &[1])
 }
 
 #[test]
 fn another_epochs_foreign_row_does_not_shield_this_orphan() -> TestResult {
-    let mut world = World::new(|_| Ok(()))?;
-    let own = world.file_id();
-    world.set_ledger(vec![row(2, 1, OTHER_STORE)?, row(2, 2, own)?])?;
-    world.stage_garbage(2, 2)?;
-    world.own_record(2, 2)?;
+    let mut world = Scene {
+        rows: Some(&[(2, 1, FOREIGN), (2, 2, OWN)]),
+        garbage: &[(2, 2)],
+        records: &[(2, 2)],
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(world.recover(), Ok(retained(1)));
-    assert_eq!(world.files()?, Vec::<String>::new());
-    assert_eq!(world.ledger_epochs()?, [1]);
-    assert_eq!(world.records()?, []);
-    Ok(())
+    world.expect_state(0, 0, &[1])
 }
 
 #[test]
 fn a_foreign_record_is_deleted_and_nothing_else_is() -> TestResult {
-    let mut world = World::new(|store| foreign_record(store, 2, 1))?;
-    world.set_ledger(vec![row(2, 1, OTHER_STORE)?])?;
-    world.stage_wrap(2, 1)?;
-    assert_eq!(world.records()?.len(), 1);
+    let mut world = Scene {
+        seed: Some(|store| foreign_record(store, 2, 1)),
+        rows: Some(&[(2, 1, FOREIGN)]),
+        wraps: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
+    assert_eq!(world.record_count()?, 1);
     assert_eq!(world.recover(), Ok(retained(1)));
-    assert_eq!(world.records()?, []);
-    assert_eq!(world.files()?, [format!("wrap.{}.1.skw1", hex(2)?)]);
-    assert_eq!(world.ledger_epochs()?, [1]);
-    Ok(())
+    world.expect_state(1, 0, &[1])
+}
+
+fn seed_live_and_pending(store: &mut SqliteStore) -> TestResult {
+    register(store, 2, 1)?;
+    begin_destruction(store, 3, 1).map(drop)
 }
 
 #[test]
 fn live_and_pending_identities_keep_their_artifacts_and_are_not_counted() -> TestResult {
-    let mut world = World::new(|store| {
-        register(store, 2, 1)?;
-        begin_destruction(store, 3, 1).map(drop)
-    })?;
-    let own = world.file_id();
-    world.set_ledger(vec![row(2, 1, own)?, row(3, 1, own)?])?;
-    world.stage_wrap(2, 1)?;
-    world.stage_wrap(3, 1)?;
+    let mut world = Scene {
+        seed: Some(seed_live_and_pending),
+        rows: Some(&[(2, 1, OWN), (3, 1, OWN)]),
+        wraps: &[(2, 1), (3, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(world.recover(), Ok(retained(0)));
-    assert_eq!(world.files()?.len(), 2);
-    assert_eq!(world.ledger_epochs()?, [1, 1]);
-    Ok(())
+    world.expect_state(2, 0, &[1, 1])
 }
 
 #[test]
 fn an_unregistered_identity_without_a_record_is_retained_and_counted() -> TestResult {
-    let mut world = World::new(|_| Ok(()))?;
-    let own = world.file_id();
-    world.set_ledger(vec![row(2, 1, own)?])?;
-    world.stage_wrap(3, 1)?;
+    let mut world = Scene {
+        rows: Some(&[(2, 1, OWN)]),
+        wraps: &[(3, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(world.recover(), Ok(retained(2)));
-    assert_eq!(world.files()?.len(), 1);
-    assert_eq!(world.ledger_epochs()?, [1]);
-    Ok(())
+    world.expect_state(1, 0, &[1])
 }
 
 #[test]
 fn a_resurrected_artifact_of_a_tombstone_fails_closed() -> TestResult {
-    let mut world = World::new(|store| destroy(store, 2, 1))?;
-    world.set_ledger(vec![])?;
-    world.stage_wrap(2, 1)?;
+    let mut world = Scene {
+        seed: Some(|store| destroy(store, 2, 1)),
+        rows: Some(&[]),
+        wraps: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(
         world.recover(),
         Err(OrphanRecoveryErrorV1::ArtifactInventoryUnrecognized)
@@ -459,9 +591,12 @@ fn a_resurrected_artifact_of_a_tombstone_fails_closed() -> TestResult {
 
 #[test]
 fn a_resurrected_row_of_a_tombstone_fails_closed() -> TestResult {
-    let mut world = World::new(|store| destroy(store, 2, 1))?;
-    let own = world.file_id();
-    world.set_ledger(vec![row(2, 1, own)?])?;
+    let mut world = Scene {
+        seed: Some(|store| destroy(store, 2, 1)),
+        rows: Some(&[(2, 1, OWN)]),
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(
         world.recover(),
         Err(OrphanRecoveryErrorV1::ArtifactInventoryUnrecognized)
@@ -471,44 +606,54 @@ fn a_resurrected_row_of_a_tombstone_fails_closed() -> TestResult {
 
 #[test]
 fn an_empty_world_recovers_to_nothing() -> TestResult {
-    let mut world = World::new(|_| Ok(()))?;
-    world.set_ledger(vec![])?;
+    let mut world = Scene {
+        rows: Some(&[]),
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(world.recover(), Ok(retained(0)));
     Ok(())
 }
 
 #[test]
 fn an_unreadable_ledger_refuses_and_deletes_nothing() -> TestResult {
-    let mut world = World::new(|_| Ok(()))?;
-    world.stage_garbage(2, 1)?;
-    world.own_record(2, 1)?;
+    let mut world = Scene {
+        garbage: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(
         world.recover(),
         Err(OrphanRecoveryErrorV1::Refused(REGISTRY))
     );
-    assert_eq!(world.files()?.len(), 2);
-    assert_eq!(world.records()?.len(), 1);
-    Ok(())
+    world.expect_counts(2, 1)
 }
 
 #[test]
 fn an_unreadable_registry_refuses_and_deletes_nothing() -> TestResult {
-    let mut world = World::open(false, |_| Ok(()))?;
-    world.set_ledger(vec![])?;
-    world.stage_garbage(2, 1)?;
+    let mut world = Scene {
+        registry: false,
+        rows: Some(&[]),
+        garbage: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(
         world.recover(),
         Err(OrphanRecoveryErrorV1::Refused(REGISTRY))
     );
-    assert_eq!(world.files()?.len(), 2);
-    Ok(())
+    world.expect_counts(2, 0)
 }
 
 #[test]
 fn an_unrecognized_reserved_file_refuses_readiness() -> TestResult {
-    let mut world = World::new(|_| Ok(()))?;
-    world.set_ledger(vec![])?;
-    world.stage_garbage(2, 1)?;
+    let mut world = Scene {
+        rows: Some(&[]),
+        garbage: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(
         world.recover(),
         Err(OrphanRecoveryErrorV1::Refused(REGISTRY))
@@ -518,48 +663,37 @@ fn an_unrecognized_reserved_file_refuses_readiness() -> TestResult {
 
 #[test]
 fn a_held_owner_lock_refuses_before_any_deletion() -> TestResult {
-    let mut world = World::new(|_| Ok(()))?;
-    let own = world.file_id();
-    world.set_ledger(vec![row(2, 1, own)?])?;
-    world.stage_garbage(2, 1)?;
-    world.own_record(2, 1)?;
-    let seams = world.root.seams();
-    let guard = seams
-        .lock
-        .try_lock_subject_owner_exclusive(&owner(2)?)
-        .map_err(|_| "lock")?;
+    let mut world = Scene {
+        rows: Some(&[(2, 1, OWN)]),
+        garbage: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(
-        recover_orphans(seams.lock, seams.store),
+        world.recover_while_locked(2)?,
         Err(OrphanRecoveryErrorV1::Refused(REGISTRY))
     );
-    drop(guard);
-    assert_eq!(world.files()?.len(), 2);
-    assert_eq!(world.records()?.len(), 1);
+    world.expect_counts(2, 1)?;
     assert_eq!(world.recover(), Ok(retained(0)));
     Ok(())
 }
 
 #[test]
 fn a_failed_file_deletion_keeps_the_row_and_the_record() -> TestResult {
-    let mut world = World::new(|_| Ok(()))?;
-    let own = world.file_id();
-    world.set_ledger(vec![row(2, 1, own)?])?;
-    world.stage_garbage(2, 1)?;
-    world.own_record(2, 1)?;
-    fs::set_permissions(
-        world
-            .leaf()
-            .join(KEYS)
-            .join(format!("wrap.{}.1.skw1", hex(2)?)),
-        Permissions::from_mode(0o644),
-    )?;
+    let mut world = Scene {
+        rows: Some(&[(2, 1, OWN)]),
+        garbage: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
+    world.loosen(2, 1)?;
     assert_eq!(
         world.recover(),
         Err(OrphanRecoveryErrorV1::Refused(DURABLE_WRITE))
     );
-    assert_eq!(world.ledger_epochs()?, [1]);
-    assert_eq!(world.records()?.len(), 1);
-    Ok(())
+    world.expect_state(2, 1, &[1])
 }
 
 #[test]
