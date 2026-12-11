@@ -87,9 +87,9 @@ pub use erasure_authority_view::{
     ErasureAuthorityReadViewV1, ErasureRecordedScopeV1, ErasureViewListErrorV1,
 };
 pub use erasure_host::{
-    ClosedErasureCoordinatorAuthorityV1, ErasureCommandSenderV1, ErasureCoordinatorAuthorityV1,
-    ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, ErasureFenceReadyV1,
-    ErasureHostStatusV1, ErasureReadSenderV1, LocalErasureAdmittedV1,
+    ClosedErasureCoordinatorAuthorityV1, ConsentSnapshotReadErrorV1, ErasureCommandSenderV1,
+    ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1, ErasureExecutionHostV1,
+    ErasureFenceReadyV1, ErasureHostStatusV1, ErasureReadSenderV1, LocalErasureAdmittedV1,
     LocalErasureSubmissionBindingV1, LocalErasureSubmissionV1, LocalErasureSubmitErrorV1,
     LocalFreezePreparationV1,
 };
