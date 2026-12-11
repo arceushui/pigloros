@@ -581,11 +581,18 @@ fn journal_rows(conn: &Connection, filter: &str, bound: &[i64]) -> Result<i64, R
     .map_err(Refusal::from)
 }
 
+/// The re-stamped `Pending` row: its identity, session and requested fence.
+pub type RestampedPendingV1 = (
+    ConsentRevocationOperationIdV1,
+    ConsentRevocationRequestV1,
+    u64,
+);
+
 /// I5 steps 4 and 5: refuse a journal that is too big or from a later generation, then re-stamp.
 fn restamp_pending(
     conn: &Connection,
     generation: ConsentLeaseGenerationV1,
-) -> Result<Option<ConsentRevocationOperationIdV1>, Refusal> {
+) -> Result<Option<RestampedPendingV1>, Refusal> {
     fence(conn, generation)
         .and_then(|()| {
             journal_rows(
@@ -606,18 +613,15 @@ fn restamp_pending(
         })
         .and_then(|_| {
             conn.query_row(
-                "SELECT operation_id FROM consent_revocation_journal WHERE state = 1",
+                &format!("SELECT {ROW_COLUMNS} FROM consent_revocation_journal WHERE state = 1"),
                 [],
-                |row| row.get::<_, Vec<u8>>(0),
+                read_raw,
             )
             .optional()
             .map_err(Refusal::from)
         })
-        .and_then(|stored| {
-            stored
-                .map(|bytes| exact(&bytes).map(ConsentRevocationOperationIdV1::from_bytes))
-                .transpose()
-        })
+        .and_then(|raw| raw.map(JournalRow::decode).transpose())
+        .map(|row| row.map(|row| (row.operation_id, row.request, row.requested_fence)))
 }
 
 impl SqliteStore {
@@ -627,8 +631,8 @@ impl SqliteStore {
     /// on the returned operation, so a row left by an earlier lease holder
     /// passes I3's generation check. The transaction fences the lease
     /// generation, refuses a journal of more than two rows or with a row of a
-    /// later generation as `Corrupt`, and returns the `Pending` operation, if
-    /// any. Terminal rows keep their generation. The Event readback of
+    /// later generation as `Corrupt`, and returns the `Pending` row, if any,
+    /// read in the same transaction. Terminal rows keep their generation. The Event readback of
     /// `Committed` rows (I5 step 3) and the publication of the authority are
     /// the Gateway's, so they are not part of this writer.
     ///
@@ -639,7 +643,7 @@ impl SqliteStore {
         &self,
         generation: ConsentLeaseGenerationV1,
         sleep: &mut dyn FnMut(Duration),
-    ) -> Result<Option<ConsentRevocationOperationIdV1>, Refusal> {
+    ) -> Result<Option<RestampedPendingV1>, Refusal> {
         with_begin_retry(sleep, || {
             run_transaction(&self.conn, |conn| restamp_pending(conn, generation))
         })
@@ -940,7 +944,6 @@ impl SqliteStore {
 }
 
 mod inventory;
-mod pending;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

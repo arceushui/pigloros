@@ -122,7 +122,16 @@ impl ConsentRevocationJournalV1<'_> {
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<Option<PendingConsentRevocationV1>, Refusal> {
         self.store
-            .restamp_pending_consent_revocation_row(generation, sleep)
+            .restamp_pending_consent_revocation(generation, sleep)
+            .map(|row| {
+                row.map(
+                    |(operation_id, request, requested_fence)| PendingConsentRevocationV1 {
+                        operation_id,
+                        request,
+                        requested_fence,
+                    },
+                )
+            })
     }
 
     /// Verify every `Committed` row and reject extra rows.
