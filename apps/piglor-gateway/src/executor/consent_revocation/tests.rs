@@ -6,8 +6,8 @@ use crate::consent_read::fixtures::{
 use crate::executor::{append_consent_revocation_events, publish_revocation};
 use pos_core::{
     AppendDedupScope, CanonicalBytes, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
-    ConsentError, ConsentGrantPolicyV1, ConsentPermanentRefusalV1, ConsentRevocationReservation,
-    EntityId, ErasureRecoveryLimitsV1, EVENT_TYPE_CONSENT_GRANTED_V1,
+    ConsentCapabilityToken, ConsentError, ConsentGrantPolicyV1, ConsentPermanentRefusalV1,
+    ConsentRevocationReservation, EntityId, ErasureRecoveryLimitsV1, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
 use std::cell::RefCell;
@@ -225,23 +225,56 @@ async fn send(
         .await
 }
 
-async fn reserve_and_append(
+fn grant_valid(
+    world: &World,
+    authority: &ConsentAuthority,
+    token: &ConsentCapabilityToken,
+    head: u64,
+) -> bool {
+    authority
+        .validate_on_timeline(world.timeline, token, head, 0)
+        .is_ok()
+}
+
+fn early_fence(
+    world: &World,
+    authority: &ConsentAuthority,
+    fence: u64,
+) -> (ConsentCapabilityToken, ConsentRevocationReservation) {
+    let token = authority.record_grant_on_timeline(world.timeline, &grant_policy(world));
+    let reservation =
+        ok(authority.begin_revocation_on_timeline(world.timeline, &world.revocation(fence)));
+    assert!(!grant_valid(world, authority, &token, fence - 1));
+    (token, reservation)
+}
+
+async fn reserve_and_append_with(
     executor: &StoreExecutor,
     world: &World,
     authority: &ConsentAuthority,
     (permit, fence): (ConsentAppendPermit, u64),
-) -> Revoked {
-    let _token = authority.record_grant_on_timeline(world.timeline, &grant_policy(world));
-    let revocation = world.revocation(fence);
-    let reservation = ok(authority.begin_revocation_on_timeline(world.timeline, &revocation));
-    send(
+) -> (Revoked, ConsentCapabilityToken) {
+    let (token, reservation) = early_fence(world, authority, fence);
+    let result = send(
         executor,
         world,
         authority,
         permit,
-        (revocation, reservation),
+        (world.revocation(fence), reservation),
     )
-    .await
+    .await;
+    (result, token)
+}
+
+async fn reserve_and_append(
+    executor: &StoreExecutor,
+    world: &World,
+    authority: &ConsentAuthority,
+    permit_and_fence: (ConsentAppendPermit, u64),
+) -> Revoked {
+    reserve_and_append_with(executor, world, authority, permit_and_fence)
+        .await
+        .0
 }
 
 fn authority_of(setup: Setup) -> ConsentAuthority {
@@ -476,9 +509,10 @@ async fn a_timeline_frozen_before_the_command_releases_the_reservation() {
     let host = world.bound_host(permit);
     host.freeze_timeline_for_test(world.timeline);
     let executor = ok(StoreExecutor::new_with_erasure_host(host, permit));
-    let result = reserve_and_append(&executor, &world, &authority, (permit, 2)).await;
+    let (result, token) = reserve_and_append_with(&executor, &world, &authority, (permit, 2)).await;
     assert!(result.is_err());
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    assert!(grant_valid(&world, &authority, &token, 1));
     assert!(authority
         .begin_revocation_on_timeline(world.timeline, &world.revocation(2))
         .is_ok());
@@ -520,11 +554,12 @@ async fn a_failure_before_the_append_aborts_the_reservation() {
         world.host(true),
         permit,
     ));
-    let result = reserve_and_append(&executor, &world, &authority, (permit, 5)).await;
+    let (result, token) = reserve_and_append_with(&executor, &world, &authority, (permit, 5)).await;
     assert_eq!(
         storage_message(&result),
         "consent revocation fence mismatch"
     );
+    assert!(grant_valid(&world, &authority, &token, 4));
     let again = authority.begin_revocation_on_timeline(world.timeline, &world.revocation(5));
     assert!(again.is_ok());
     drop(again);
@@ -1020,3 +1055,5 @@ async fn the_memory_and_sqlite_hosts_revoke_alike() {
     );
     assert_eq!(memory_observation().await, sqlite);
 }
+
+mod early_fence;
