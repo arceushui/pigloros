@@ -30,6 +30,7 @@ enum SettleFault {
     None,
     UnpinFails,
     CgroupStaysPopulated,
+    CgroupKillControlLost,
 }
 
 #[derive(Clone, Copy)]
@@ -365,6 +366,10 @@ impl SupervisorScenario {
     const UNPIN_FAILS: Self = Self {
         settle: SettleFault::UnpinFails,
         ..Self::STANDARD
+    };
+    const LOCAL_WATCHDOG_KILL_FAILS_WITHOUT_CGROUP_KILL: Self = Self {
+        settle: SettleFault::CgroupKillControlLost,
+        ..Self::LOCAL_WATCHDOG_KILL_FAILS
     };
     const CGROUP_STAYS_POPULATED: Self = Self {
         settle: SettleFault::CgroupStaysPopulated,
@@ -1003,6 +1008,9 @@ async fn fixture_for(
         SettleFault::None => {}
         SettleFault::UnpinFails => fixture.processes.fail_unpin(),
         SettleFault::CgroupStaysPopulated => fixture.processes.keep_cgroup_populated(),
+        SettleFault::CgroupKillControlLost => fixture
+            .processes
+            .lose_cgroup_kill_control_when_main_kill_fails(),
     }
     match scenario.helper {
         HelperSetup::Normal => {}
@@ -1923,6 +1931,26 @@ async fn an_uncancelled_local_watchdog_kill_failure_runs_abort_and_defers_cleanu
 }
 
 #[tokio::test]
+async fn a_failed_cgroup_kill_while_reaping_a_local_watchdog_failure_preserves_the_attempt(
+) -> TestResult {
+    let run = Box::pin(run_supervisor(
+        SupervisorScenario::LOCAL_WATCHDOG_KILL_FAILS_WITHOUT_CGROUP_KILL,
+        INVOCATION,
+    ))
+    .await?;
+    assert!(!run.cgroup_killed);
+    let Err(failure) = run.execution else {
+        return Err("an unreaped Local watchdog failure cannot capture terminal evidence".into());
+    };
+    assert_eq!(
+        failure.cleanup,
+        ExecuteFailureCleanup::PreserveForReconciliation
+    );
+    assert_eq!(failure.unit, UnitState::KillFailed);
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancellation_during_the_final_local_watchdog_abort_skips_cgroup_kill() -> TestResult {
     let run = Box::pin(run_supervisor(
         SupervisorScenario::CANCELLED_DURING_FINAL_WATCHDOG_ABORT,
@@ -2488,19 +2516,35 @@ fn a_settled_service_without_a_helper_has_ended_with_no_stop_post() {
 fn a_failure_preserves_its_custody_only_after_an_unacknowledged_local_kill() {
     use super::super::ExecuteFailureCleanup as Cleanup;
     assert!(matches!(
-        failure_cleanup(false, true, TerminalAbortAction::LeaveForReconciliation),
+        failure_cleanup(FailureCleanupFacts {
+            local_watchdog_kill_unacknowledged: false,
+            cancelled: true,
+            abort_action: TerminalAbortAction::LeaveForReconciliation,
+        }),
         Cleanup::Finish
     ));
     assert!(matches!(
-        failure_cleanup(true, true, TerminalAbortAction::KillAll),
+        failure_cleanup(FailureCleanupFacts {
+            local_watchdog_kill_unacknowledged: true,
+            cancelled: true,
+            abort_action: TerminalAbortAction::KillAll,
+        }),
         Cleanup::PreserveForReconciliation
     ));
     assert!(matches!(
-        failure_cleanup(true, false, TerminalAbortAction::LeaveForReconciliation),
+        failure_cleanup(FailureCleanupFacts {
+            local_watchdog_kill_unacknowledged: true,
+            cancelled: false,
+            abort_action: TerminalAbortAction::LeaveForReconciliation,
+        }),
         Cleanup::PreserveForReconciliation
     ));
     assert!(matches!(
-        failure_cleanup(true, false, TerminalAbortAction::KillAll),
+        failure_cleanup(FailureCleanupFacts {
+            local_watchdog_kill_unacknowledged: true,
+            cancelled: false,
+            abort_action: TerminalAbortAction::KillAll,
+        }),
         Cleanup::PreserveForReconciliationIfCancelled
     ));
 }

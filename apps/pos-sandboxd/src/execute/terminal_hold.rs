@@ -417,11 +417,11 @@ impl SystemdTransientUnitTransport {
                     cgroup: Some(cgroup),
                     evidence: Some(resources),
                     started: Some(started),
-                    cleanup: failure_cleanup(
+                    cleanup: failure_cleanup(FailureCleanupFacts {
                         local_watchdog_kill_unacknowledged,
-                        cancel.is_requested(),
+                        cancelled: cancel.is_requested(),
                         abort_action,
-                    ),
+                    }),
                 })
             }
         }
@@ -669,14 +669,22 @@ fn settled_without_stop_post(active_state: &str, has_stop_post: bool) -> bool {
     ["inactive", "failed"].contains(&active_state) && !has_stop_post
 }
 
-const fn failure_cleanup(
+#[derive(Clone, Copy)]
+struct FailureCleanupFacts {
     local_watchdog_kill_unacknowledged: bool,
     cancelled: bool,
     abort_action: TerminalAbortAction,
-) -> super::ExecuteFailureCleanup {
-    if !local_watchdog_kill_unacknowledged {
+}
+
+const fn failure_cleanup(facts: FailureCleanupFacts) -> super::ExecuteFailureCleanup {
+    if !facts.local_watchdog_kill_unacknowledged {
         super::ExecuteFailureCleanup::Finish
-    } else if cancelled || matches!(abort_action, TerminalAbortAction::LeaveForReconciliation) {
+    } else if facts.cancelled
+        || matches!(
+            facts.abort_action,
+            TerminalAbortAction::LeaveForReconciliation
+        )
+    {
         super::ExecuteFailureCleanup::PreserveForReconciliation
     } else {
         super::ExecuteFailureCleanup::PreserveForReconciliationIfCancelled
@@ -1044,7 +1052,9 @@ impl TerminalOwner<'_> {
                 },
             ) => held.ok().flatten(),
         };
-        let _kill_result = self.cgroup.kill_except(held);
+        if self.cgroup.kill_except(held).is_err() {
+            wait.abort_action = TerminalAbortAction::LeaveForReconciliation;
+        }
         if self
             .cancel
             .await_unless_requested(by(

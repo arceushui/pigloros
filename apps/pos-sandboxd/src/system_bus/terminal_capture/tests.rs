@@ -41,6 +41,7 @@ struct Manager {
     main_kill_failed: Arc<Notify>,
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
+    lose_cgroup_kill_control: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     stall_main_kill: Arc<AtomicBool>,
     stall_stop: Arc<AtomicBool>,
     stopped: Arc<Notify>,
@@ -112,6 +113,15 @@ impl Manager {
                     std::future::pending::<()>().await;
                 }
                 if self.fail_main_kill.load(Ordering::Acquire) {
+                    if let Some(control) = self
+                        .lose_cgroup_kill_control
+                        .lock()
+                        .ok()
+                        .and_then(|mut control| control.take())
+                    {
+                        std::fs::remove_file(control)
+                            .map_err(|error| fdo::Error::Failed(error.to_string()))?;
+                    }
                     self.main_kill_failed.notify_one();
                     Err(fdo::Error::Failed("injected main kill failure".to_owned()))
                 } else {
@@ -280,6 +290,14 @@ impl SettledResultGate {
 
 struct TimeoutSettings {
     stop_usec: u64,
+}
+
+impl TimeoutSettings {
+    const fn default_stop() -> Self {
+        Self {
+            stop_usec: 60_000_000,
+        }
+    }
 }
 
 impl Service {
@@ -467,6 +485,7 @@ pub(crate) struct FixtureProcesses {
     main_kill_failed: Arc<Notify>,
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
+    lose_cgroup_kill_control: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     stall_main_kill: Arc<AtomicBool>,
     stall_stop: Arc<AtomicBool>,
     phase: Phase,
@@ -584,6 +603,12 @@ impl FixtureProcesses {
         self.keep_populated = true;
     }
 
+    pub(crate) fn lose_cgroup_kill_control_when_main_kill_fails(&self) {
+        if let Ok(mut control) = self.lose_cgroup_kill_control.lock() {
+            *control = Some(self.cgroup_file("cgroup.kill"));
+        }
+    }
+
     pub(crate) fn fail_main_kill(&self) {
         self.fail_main_kill.store(true, Ordering::Release);
     }
@@ -658,7 +683,10 @@ impl FixtureProcesses {
     }
 
     pub(crate) fn cgroup_kill_requested(&self) -> std::io::Result<bool> {
-        std::fs::read(self.cgroup_file("cgroup.kill")).map(|bytes| bytes == b"1")
+        match std::fs::read(self.cgroup_file("cgroup.kill")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            read => read.map(|bytes| bytes == b"1"),
+        }
     }
 
     pub(crate) fn cgroup_empty(&self) -> std::io::Result<bool> {
@@ -779,6 +807,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     let main_kill_failed = Arc::clone(&peer.main_kill_failed);
     let main_kill_calls = Arc::clone(&peer.main_kill_calls);
     let fail_main_kill = Arc::clone(&peer.fail_main_kill);
+    let lose_cgroup_kill_control = Arc::clone(&peer.lose_cgroup_kill_control);
     let stall_main_kill = Arc::clone(&peer.stall_main_kill);
     let stall_stop = Arc::clone(&peer.stall_stop);
     let stopped = Arc::clone(&peer.stopped);
@@ -797,9 +826,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
         control_pid_gate: Arc::clone(&control_pid_gate),
         result_gate: Arc::clone(&result_gate),
         phase: phase.clone(),
-        settings: TimeoutSettings {
-            stop_usec: 60_000_000,
-        },
+        settings: TimeoutSettings::default_stop(),
     };
     let (server, connection) = peer_connections(|server| {
         server
@@ -851,6 +878,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
             main_kill_failed,
             main_kill_calls,
             fail_main_kill,
+            lose_cgroup_kill_control,
             stall_main_kill,
             stall_stop,
             phase,

@@ -69,6 +69,7 @@ mod cases {
         Replace,
         Malformed,
         RemoveKill,
+        RemoveKillOnRepeat,
         LateEmpty(Duration),
         Delete,
         Move,
@@ -143,6 +144,20 @@ mod cases {
                     fs::write(self.directory.join("cgroup.events"), b"populated 2\n")
                 }
                 Action::RemoveKill => fs::remove_file(self.directory.join("cgroup.kill")),
+                Action::RemoveKillOnRepeat => {
+                    let earlier = self
+                        .calls
+                        .lock()
+                        .map_err(|_| std::io::Error::other("poisoned test call log"))?
+                        .iter()
+                        .filter(|call| call.operation == operation)
+                        .count();
+                    if earlier > 1 {
+                        fs::remove_file(self.directory.join("cgroup.kill"))
+                    } else {
+                        Ok(())
+                    }
+                }
                 Action::Delete => fs::remove_dir_all(&self.directory),
                 Action::Move => {
                     fs::rename(&self.directory, self.directory.with_file_name("original"))
@@ -725,6 +740,21 @@ mod cases {
             )?,
             b"0"
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_repeated_cgroup_kill_ends_the_escalation_with_its_error() -> TestResult {
+        let mut fixture = Fixture::new(17)?;
+        let host = fixture.host(Action::Ack, Action::RemoveKillOnRepeat);
+        let error = fixture
+            .bound
+            .stop_processes(&host, deadlines()?)
+            .await
+            .err()
+            .ok_or("a failed repeated cgroup kill was ignored")?;
+        assert!(error.to_string().contains("cgroup.kill"));
+        assert_eq!(host.calls()?.len(), 3);
         Ok(())
     }
 

@@ -241,7 +241,7 @@ impl BoundAttemptCgroup {
             )
             .await
             .and_then(|()| {
-                let _rekilled = self.kill_all();
+                self.kill_all().map_err(AttemptShutdownError::Cgroup)?;
                 Err(AttemptShutdownError::Cgroup(
                     AttemptCgroupError::StillPopulated,
                 ))
