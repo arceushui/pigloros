@@ -36,6 +36,8 @@ pub enum CliError {
     StateDirectoryUnavailable,
     /// The store is not installed, is locked or is not the qualified store.
     StoreUnavailable,
+    /// The erasure fence table of the store cannot be read.
+    ErasureFenceUnreadable,
     /// The owner interface is unavailable.
     InterfaceUnavailable,
     /// The registry refused the owner signing identity.
@@ -60,7 +62,7 @@ pub enum CliError {
 
 impl CliError {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::MissingCommand,
         Self::UnknownCommand,
         Self::MissingArgument,
@@ -75,6 +77,7 @@ impl CliError {
         Self::OutputFailed,
         Self::StateDirectoryUnavailable,
         Self::StoreUnavailable,
+        Self::ErasureFenceUnreadable,
         Self::InterfaceUnavailable,
         Self::SigningIdentityRefused,
         Self::AuthenticatorUnavailable,
@@ -105,6 +108,7 @@ impl CliError {
             Self::OutputFailed => "cannot write standard output",
             Self::StateDirectoryUnavailable => "state directory unavailable",
             Self::StoreUnavailable => "store unavailable",
+            Self::ErasureFenceUnreadable => "erasure fence unreadable",
             Self::InterfaceUnavailable => "owner interface unavailable",
             Self::SigningIdentityRefused => "owner signing identity refused",
             Self::AuthenticatorUnavailable => "authenticator unavailable",
@@ -162,6 +166,7 @@ impl From<OwnerRootErrorV1> for CliError {
     fn from(error: OwnerRootErrorV1) -> Self {
         match error {
             OwnerRootErrorV1::StoreLockUnavailable => Self::StoreUnavailable,
+            OwnerRootErrorV1::ErasureFenceUnreadable => Self::ErasureFenceUnreadable,
             OwnerRootErrorV1::InterfaceUnavailable => Self::InterfaceUnavailable,
             OwnerRootErrorV1::SigningIdentityRefused => Self::SigningIdentityRefused,
         }
@@ -202,22 +207,23 @@ mod tests {
             CliError::OutputFailed => (11, 1),
             CliError::StateDirectoryUnavailable => (12, 1),
             CliError::StoreUnavailable => (13, 1),
-            CliError::InterfaceUnavailable => (14, 1),
-            CliError::SigningIdentityRefused => (15, 1),
-            CliError::AuthenticatorUnavailable => (16, 1),
-            CliError::CeremonyFailed => (17, 1),
-            CliError::RegistryRefused => (18, 1),
-            CliError::SubjectUnavailable => (19, 1),
-            CliError::InvalidDocument => (20, 1),
-            CliError::WriteRefused => (21, 1),
-            CliError::ReadRefused => (22, 1),
-            CliError::HardeningFailed => (23, 1),
+            CliError::ErasureFenceUnreadable => (14, 1),
+            CliError::InterfaceUnavailable => (15, 1),
+            CliError::SigningIdentityRefused => (16, 1),
+            CliError::AuthenticatorUnavailable => (17, 1),
+            CliError::CeremonyFailed => (18, 1),
+            CliError::RegistryRefused => (19, 1),
+            CliError::SubjectUnavailable => (20, 1),
+            CliError::InvalidDocument => (21, 1),
+            CliError::WriteRefused => (22, 1),
+            CliError::ReadRefused => (23, 1),
+            CliError::HardeningFailed => (24, 1),
         }
     }
 
     #[test]
     fn all_lists_every_kind_once_in_order() {
-        assert_eq!(CliError::ALL.len(), 24);
+        assert_eq!(CliError::ALL.len(), 25);
         for (position, kind) in CliError::ALL.iter().enumerate() {
             assert_eq!(expected(*kind).0, position);
         }
@@ -251,6 +257,15 @@ mod tests {
         assert_eq!(
             CliError::from(OwnerRootErrorV1::StoreLockUnavailable),
             CliError::StoreUnavailable
+        );
+        assert_eq!(
+            CliError::from(OwnerRootErrorV1::ErasureFenceUnreadable),
+            CliError::ErasureFenceUnreadable
+        );
+        assert_eq!(CliError::ErasureFenceUnreadable.exit_code(), 1);
+        assert_eq!(
+            CliError::ErasureFenceUnreadable.line(),
+            "error: erasure fence unreadable\n"
         );
         assert_eq!(
             CliError::from(OwnerRootErrorV1::InterfaceUnavailable),

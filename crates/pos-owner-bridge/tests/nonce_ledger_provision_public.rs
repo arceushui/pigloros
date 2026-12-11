@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::os::unix::fs::{symlink, MetadataExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
 use pos_crypto::subject_nonce_ledger::{SubjectNonceLedgerV1, MAX_SUBJECT_NONCE_LEDGER_BYTES};
 use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
@@ -33,6 +33,7 @@ fn an_absent_ledger_is_created_exactly_once_with_the_private_file_checks() -> Te
     assert_eq!(metadata.mode() & 0o7777, 0o600);
     assert_eq!(metadata.uid(), rustix::process::geteuid().as_raw());
     assert_eq!(metadata.nlink(), 1);
+    assert_eq!(fs::metadata(&leaf)?.mode() & 0o7777, 0o700);
     assert!(!leaf.join(TEMPORARY).exists());
     assert_eq!(guard.provision_nonce_ledger_if_absent(&image), Ok(false));
     assert_eq!(guard.read_nonce_ledger_bytes()?, image);
@@ -98,5 +99,37 @@ fn a_blocked_temporary_slot_refuses_and_creates_no_ledger() -> TestResult {
         Err(UNAVAILABLE)
     );
     assert!(!leaf.join(LEDGER).exists());
+    Ok(())
+}
+
+#[test]
+fn a_temporary_left_by_a_killed_process_is_removed_and_creation_succeeds() -> TestResult {
+    let root = Sandbox::new()?;
+    let leaf = root.0.join("pigloros");
+    drop(SubjectEncryptorLock::acquire(&root.0)?);
+    write_private(&leaf.join(TEMPORARY), b"half written")?;
+    let guard = SubjectEncryptorLock::acquire(&root.0)?;
+    assert!(!leaf.join(TEMPORARY).exists());
+    let image = empty_image()?;
+    assert_eq!(guard.provision_nonce_ledger_if_absent(&image), Ok(true));
+    assert_eq!(guard.read_nonce_ledger_bytes()?, image);
+    assert!(!leaf.join(TEMPORARY).exists());
+    Ok(())
+}
+
+#[test]
+fn a_lookup_failure_other_than_absence_is_an_error_and_creates_nothing() -> TestResult {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let root = Sandbox::new()?;
+    let guard = SubjectEncryptorLock::acquire(&root.0)?;
+    let leaf = root.0.join("pigloros");
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o600))?;
+    let outcome = guard.provision_nonce_ledger_if_absent(&empty_image()?);
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700))?;
+    assert_eq!(outcome, Err(UNAVAILABLE));
+    assert!(!leaf.join(LEDGER).exists());
+    assert!(!leaf.join(TEMPORARY).exists());
     Ok(())
 }

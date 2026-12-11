@@ -342,6 +342,10 @@ fn composing_provisions_the_canonical_empty_ledger_and_reserves_nothing() -> Tes
     let image = empty_ledger_image()?;
     assert_eq!(fs::read(&path)?, image);
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(
+        fs::metadata(fixture.leaf())?.permissions().mode() & 0o7777,
+        0o700
+    );
     let digest = Hash::from_bytes(derived("owner root subject root"));
     let identity = encryption_identity()?;
     let mut ledger = OwnerNonceLedgerV1 { lock: &root.lock };
@@ -431,26 +435,46 @@ fn a_valid_fence_row_never_blocks_readiness_at_any_lifecycle_code() -> TestResul
     Ok(())
 }
 
+fn assert_refused_before_any_ledger(fixture: &Fixture, label: &str) {
+    assert_eq!(
+        refusal(fixture),
+        Some(OwnerRootErrorV1::ErasureFenceUnreadable),
+        "{label}"
+    );
+    assert!(!fixture.leaf().join(LEDGER).exists(), "{label}");
+    assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
+}
+
 #[test]
-fn a_malformed_fence_row_refuses_readiness_before_any_ledger_is_created() -> TestResult {
-    let shapes = [
-        "('01ARZ3NDEKTSV4RRFFQ69G5FAV', zeroblob(32), 0)",
-        "('01ARZ3NDEKTSV4RRFFQ69G5FAV', zeroblob(32), 'frozen')",
-        "('01ARZ3NDEKTSV4RRFFQ69G5FAV', zeroblob(31), 2)",
-        "('01arz3ndektsv4rrffq69g5fav', zeroblob(32), 2)",
+fn an_unreadable_fence_table_refuses_before_any_ledger_is_created() -> TestResult {
+    let statements = [
+        ("missing", "DROP TABLE erasure_fence_rows"),
+        (
+            "wrong columns",
+            "DROP TABLE erasure_fence_rows; CREATE TABLE erasure_fence_rows (timeline_id TEXT)",
+        ),
     ];
-    for shape in shapes {
-        let fixture = installed_with_fence_rows(&format!(
-            "PRAGMA ignore_check_constraints = ON; {FENCE_INSERT} {shape};"
-        ))?;
-        assert_eq!(
-            refusal(&fixture),
-            Some(OwnerRootErrorV1::StoreLockUnavailable),
-            "{shape}"
-        );
-        assert!(!fixture.leaf().join(LEDGER).exists(), "{shape}");
-        assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
+    for (label, statement) in statements {
+        let fixture = installed(true)?;
+        seed_fence_rows(&fixture, statement)?;
+        assert_refused_before_any_ledger(&fixture, label);
     }
+    Ok(())
+}
+
+#[test]
+fn a_malformed_row_of_another_timeline_does_not_refuse_compose() -> TestResult {
+    let fixture = uninstalled(true)?;
+    seed_fence_rows(
+        &fixture,
+        &format!(
+            "PRAGMA ignore_check_constraints = ON; \
+             {FENCE_INSERT} ('01arz3ndektsv4rrffq69g5fav', zeroblob(31), 0);"
+        ),
+    )?;
+    install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
+    OwnerRootV1::compose(&fixture.paths())?.close()?;
+    assert!(fixture.leaf().join(LEDGER).exists());
     Ok(())
 }
 
