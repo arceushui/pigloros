@@ -1,0 +1,316 @@
+//! The Finish-side assembler up to the Seal: the pass candidate and the
+//! Seal's input.
+//!
+//! [`MemoryCommunityDomainV1::assemble_finish`] reads the Reserved pass and
+//! the Timeline's selected state and builds the candidate of the pass. It
+//! derives only what the records determine:
+//!
+//! - from the pass record: the CPR1 fields, the scope binding and provenance
+//!   commitments, the generation horizon, the due members and their CIN1
+//!   digests;
+//! - from the selected state: the roster, the member heads of the members
+//!   the pass did not invoke and the graph counts the pass extends;
+//! - from the retained members' revision nodes: their roots;
+//! - from the candidate: the Seal's candidate and the graph roots.
+//!
+//! Every other value is carried verbatim from the host.
+
+use pos_core::community_lifecycle::{
+    CommunityAnnotationCandidateV1, CommunityAnnotationContextV1, CommunityAnnotationOmissionsV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMaterializationReferenceV1,
+    CommunityMemberBindingV1, CommunityNativeNodeReferenceV1, CommunityPreparedInvocationInputV1,
+    CommunityPreparedInvocationV1, CommunitySourceClosureV1,
+};
+use pos_core::{Hash, TimelineId};
+
+use super::super::super::memory_domain::MemoryCommunityDomainV1;
+use super::super::super::pass_candidate::{
+    CommunityPassCandidateInputV1, CommunityPassCandidateV1, CommunityPassEvidenceV1,
+    CommunityPassHostV1, CommunityPassMemberInputV1, CommunityPassPriorV1, CommunityPassProgressV1,
+    CommunityPassWorkerOutputV1, CommunityRetainedMemberV1,
+};
+use super::super::super::pass_record::{CommunityPassStatusV1, CommunityReservedPassV1};
+use super::super::super::pass_seal::{
+    CommunitySealInputV1, CommunitySealInvocationV1, CommunitySealRetainedV1,
+};
+use super::view::PassReadV1;
+
+/// One invoked member's host-supplied facts.
+#[derive(Clone, Copy)]
+pub struct CommunityFinishMemberSuppliedV1<'a> {
+    /// The member's rank in the roster's binding order.
+    pub roster_index: usize,
+    /// The member's binding.
+    pub binding: &'a CommunityMemberBindingV1<'a>,
+    /// The member's exact CIN1 fields.
+    pub prepared: CommunityPreparedInvocationInputV1<'a>,
+    /// The source closure the prepared invocation names.
+    pub closure: &'a CommunitySourceClosureV1<'a>,
+    /// The ARD1 height of each closure input, in closure order.
+    pub input_heights: &'a [u64],
+    /// The CSR1 the new revision follows.
+    pub predecessor_revision_digest: Hash,
+    /// The ARD1 height of that predecessor.
+    pub predecessor_revision_height: u64,
+    /// The validated worker output.
+    pub output: &'a CommunityPassWorkerOutputV1,
+    /// The successor progress.
+    pub progress: CommunityPassProgressV1<'a>,
+    /// The trace horizon of the member's annotation records.
+    pub trace_horizon_micros: u64,
+    /// The omission reasons the earlier validation of the member recorded.
+    pub omissions: CommunityAnnotationOmissionsV1,
+    /// The member's validated annotation items, in the guest's order.
+    pub annotations: &'a [CommunityAnnotationCandidateV1<'a>],
+}
+
+/// Everything the host supplies to assemble the candidate of one pass.
+pub struct CommunityFinishSuppliedV1<'a> {
+    /// T.
+    pub timeline: TimelineId,
+    /// The call's `reservation_operation_id`.
+    pub reservation_operation_id: [u8; 16],
+    /// The steps of the due members, by roster index.
+    pub members: &'a [CommunityFinishMemberSuppliedV1<'a>],
+    /// The members the pass did not invoke, with their selected revision
+    /// nodes and CSR1s.
+    pub retained: &'a [CommunitySealRetainedV1<'a>],
+    /// The authorization commitment of the pass's nodes.
+    pub authorization_digest: Hash,
+    /// The horizon of the recording records.
+    pub recording_horizon_micros: u64,
+    /// The committed host progress.
+    pub host: CommunityPassHostV1,
+    /// The keys the pass's closure records add.
+    pub new_keys: u64,
+    /// The native nodes of the selected closure.
+    pub required_nodes: &'a [CommunityNativeNodeReferenceV1],
+    /// The registered CEB1 that the CED1 names.
+    pub event_draft_materialization: CommunityMaterializationReferenceV1,
+}
+
+/// The candidate of a Reserved pass and the Seal's input over it.
+pub struct CommunityFinishCandidateV1<'a> {
+    timeline: TimelineId,
+    reservation_operation_id: [u8; 16],
+    candidate: CommunityPassCandidateV1,
+    invocations: Vec<CommunitySealInvocationV1<'a>>,
+    retained: &'a [CommunitySealRetainedV1<'a>],
+}
+
+impl CommunityFinishCandidateV1<'_> {
+    /// The candidate the Seal and the Commit derive from.
+    #[must_use]
+    pub const fn candidate(&self) -> &CommunityPassCandidateV1 {
+        &self.candidate
+    }
+
+    /// The Seal's input over the candidate.
+    #[must_use]
+    pub fn seal_input(&self) -> CommunitySealInputV1<'_> {
+        CommunitySealInputV1 {
+            timeline: self.timeline,
+            reservation_operation_id: self.reservation_operation_id,
+            candidate: self.candidate.seal_candidate(),
+            invocations: self.invocations.clone(),
+            retained: self.retained,
+            graph_roots: self.candidate.graph_roots(),
+        }
+    }
+}
+
+/// The supplied steps of the due members, in the pass's due order.
+fn chosen<'a>(
+    reserved: &CommunityReservedPassV1,
+    supplied: &[CommunityFinishMemberSuppliedV1<'a>],
+) -> Result<Vec<CommunityFinishMemberSuppliedV1<'a>>, Error> {
+    reserved
+        .members
+        .iter()
+        .map(|due| {
+            supplied
+                .iter()
+                .find(|member| member.roster_index == due.roster_index)
+                .copied()
+                .ok_or(Error::InvalidBinding)
+        })
+        .collect()
+}
+
+/// The Seal's invocations: each due member's annotation context from the
+/// candidate and the items the host validated, in roster order.
+fn invocations_of<'a>(
+    contexts: Vec<CommunityAnnotationContextV1>,
+    members: &[CommunityFinishMemberSuppliedV1<'a>],
+) -> Vec<CommunitySealInvocationV1<'a>> {
+    contexts
+        .into_iter()
+        .zip(members)
+        .map(|(context, member)| CommunitySealInvocationV1 {
+            context,
+            omissions: member.omissions,
+            items: member.annotations.to_vec(),
+        })
+        .collect()
+}
+
+/// The prepared invocations, each the one the Reserve bound.
+fn prepared_of<'a>(
+    reserved: &CommunityReservedPassV1,
+    members: &[CommunityFinishMemberSuppliedV1<'a>],
+) -> Result<Vec<CommunityPreparedInvocationV1<'a>>, Error> {
+    members
+        .iter()
+        .zip(&reserved.members)
+        .map(|(member, due)| {
+            CommunityPreparedInvocationV1::new(member.prepared).and_then(|prepared| {
+                if prepared.digest() == due.cin1_digest {
+                    Ok(prepared)
+                } else {
+                    Err(Error::InvalidBinding)
+                }
+            })
+        })
+        .collect()
+}
+
+fn member_inputs<'p>(
+    members: &'p [CommunityFinishMemberSuppliedV1<'p>],
+    prepared: &'p [CommunityPreparedInvocationV1<'p>],
+) -> Vec<CommunityPassMemberInputV1<'p>> {
+    members
+        .iter()
+        .zip(prepared)
+        .map(|(member, prepared)| CommunityPassMemberInputV1 {
+            roster_index: member.roster_index,
+            binding: member.binding,
+            prepared,
+            closure: member.closure,
+            input_heights: member.input_heights,
+            predecessor_revision_digest: member.predecessor_revision_digest,
+            predecessor_revision_height: member.predecessor_revision_height,
+            output: member.output,
+            progress: member.progress,
+            trace_horizon_micros: member.trace_horizon_micros,
+        })
+        .collect()
+}
+
+/// The members the pass did not invoke, ranked in the selected head.
+fn retained_of(
+    read: &PassReadV1,
+    retained: &[CommunitySealRetainedV1<'_>],
+) -> Result<Vec<CommunityRetainedMemberV1>, Error> {
+    retained
+        .iter()
+        .map(|member| {
+            read.heads
+                .iter()
+                .enumerate()
+                .find(|(_, head)| head.member_binding_digest == member.member_binding_digest)
+                .map(|(roster_index, head)| CommunityRetainedMemberV1 {
+                    roster_index,
+                    head: *head,
+                    root: member.revision_node.reference(),
+                })
+                .ok_or(Error::InvalidBinding)
+        })
+        .collect()
+}
+
+/// The commitments every record of the pass carries. The rule bundle is the
+/// first due member's execution profile.
+fn evidence_of(
+    reserved: &CommunityReservedPassV1,
+    supplied: &CommunityFinishSuppliedV1<'_>,
+    prepared: &[CommunityPreparedInvocationV1<'_>],
+) -> Result<CommunityPassEvidenceV1, Error> {
+    prepared
+        .first()
+        .map(|first| CommunityPassEvidenceV1 {
+            scope_binding_digest: reserved.csb1_digest,
+            authorization_digest: supplied.authorization_digest,
+            provenance_digest: reserved.cpv1_digest,
+            rule_bundle_digest: Hash::from_bytes(first.as_input().execution_profile_digest),
+            execution_horizon_micros: reserved.generation_horizon_micros,
+            recording_horizon_micros: supplied.recording_horizon_micros,
+        })
+        .ok_or(Error::InvalidBinding)
+}
+
+/// The selected state is the one the pass was reserved over.
+fn check_selected(read: &PassReadV1, reserved: &CommunityReservedPassV1) -> Result<(), Error> {
+    let reservation = &reserved.reservation;
+    if read.generation != reservation.pass_key.generation() {
+        Err(Error::StaleGeneration)
+    } else if read.head != reservation.predecessor_head_digest {
+        Err(Error::StaleFrontier)
+    } else {
+        Ok(())
+    }
+}
+
+impl MemoryCommunityDomainV1 {
+    /// Assemble the candidate of the Reserved pass and the Seal's input.
+    ///
+    /// The domain is only read.
+    ///
+    /// # Errors
+    /// `InvalidBinding` for a pass that is not Reserved, a due member the
+    /// host supplied no step for, a prepared invocation that is not the one
+    /// the Reserve bound and a retained member that is not in the selected
+    /// head. `EvidenceUnavailable` for a Timeline whose selected state cannot
+    /// be read. `StaleGeneration` and `StaleFrontier` for a selected state
+    /// other than the one the pass was reserved over. After those, the
+    /// candidate builder's refusals.
+    pub fn assemble_finish<'a>(
+        &self,
+        supplied: &CommunityFinishSuppliedV1<'a>,
+    ) -> Result<CommunityFinishCandidateV1<'a>, Error> {
+        let record = self
+            .pass_record(supplied.timeline, supplied.reservation_operation_id)
+            .filter(|record| record.status == CommunityPassStatusV1::Reserved)
+            .ok_or(Error::InvalidBinding)?;
+        let read = self.pass_read(supplied.timeline)?;
+        check_selected(&read, &record.reserved)?;
+        self.build_candidate(&read, &record.reserved, supplied)
+    }
+
+    fn build_candidate<'a>(
+        &self,
+        read: &PassReadV1,
+        reserved: &CommunityReservedPassV1,
+        supplied: &CommunityFinishSuppliedV1<'a>,
+    ) -> Result<CommunityFinishCandidateV1<'a>, Error> {
+        let members = chosen(reserved, supplied.members)?;
+        let prepared = prepared_of(reserved, &members)?;
+        let retained = retained_of(read, supplied.retained)?;
+        let evidence = evidence_of(reserved, supplied, &prepared)?;
+        CommunityPassCandidateV1::build(&CommunityPassCandidateInputV1 {
+            store_incarnation: self.store_incarnation(),
+            reservation: reserved.reservation,
+            roster_size: read.heads.len(),
+            members: &member_inputs(&members, &prepared),
+            retained: &retained,
+            evidence,
+            host: supplied.host,
+            prior: CommunityPassPriorV1 {
+                graph_counts: read.graph_counts,
+                new_keys: supplied.new_keys,
+                required_nodes: supplied.required_nodes,
+            },
+            event_draft_materialization: supplied.event_draft_materialization,
+        })
+        .map(|candidate| CommunityFinishCandidateV1 {
+            timeline: supplied.timeline,
+            reservation_operation_id: supplied.reservation_operation_id,
+            invocations: invocations_of(candidate.annotation_contexts(), &members),
+            candidate,
+            retained: supplied.retained,
+        })
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

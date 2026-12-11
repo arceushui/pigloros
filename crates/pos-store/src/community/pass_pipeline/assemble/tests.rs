@@ -60,6 +60,9 @@ pub(in crate::community) struct Scene {
     pub(in crate::community) timeline: TimelineId,
     /// The roster indices the host supplies a step for.
     pub(in crate::community) steps: Vec<usize>,
+    /// The `provenance_root` of each member's CIN1, by roster index, when
+    /// the host names one.
+    pub(in crate::community) roots: Vec<[u8; 32]>,
 }
 
 impl Scene {
@@ -72,6 +75,7 @@ impl Scene {
             control: vec![[0x71; 16], [0x72; 16]],
             timeline: target(),
             steps: vec![0, 1],
+            roots: Vec::new(),
         }
     }
 }
@@ -101,7 +105,7 @@ fn limits_of(bytes: u64) -> CommunityWorkerLimitsV1 {
     }
 }
 
-fn members_of<'a>(
+pub(in crate::community) fn members_of<'a>(
     digests: &[Hash],
     scene: &'a Scene,
 ) -> Fallible<Vec<CommunityPassMemberSuppliedV1<'a>>> {
@@ -115,6 +119,11 @@ fn members_of<'a>(
                 prepared: CommunityPreparedInvocationInputV1 {
                     member_binding_digest: *digests.get(*index).ok_or("a member")?,
                     simulation_time: scene.request.simulation_time,
+                    provenance_root: scene
+                        .roots
+                        .get(*index)
+                        .copied()
+                        .unwrap_or(held.provenance_root),
                     timeline_position: TimelinePositionV1 {
                         timeline_id: scene.timeline.inner().to_bytes(),
                         ..held.timeline_position
@@ -213,7 +222,7 @@ fn drive<W: CommunityPassWorkerV1>(
 }
 
 /// [`drive`] reusing the retained observation.
-fn drive_reused<W: CommunityPassWorkerV1>(
+pub(in crate::community) fn drive_reused<W: CommunityPassWorkerV1>(
     case: &mut Case<'_>,
     scene: &Scene,
     worker: &mut W,

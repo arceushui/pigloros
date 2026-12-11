@@ -387,6 +387,7 @@ pub struct CommunityPassCandidateV1 {
     selected_head: Zeroizing<Vec<u8>>,
     graph_root: Zeroizing<Vec<u8>>,
     graph_root_digest: Hash,
+    graph_roots: Vec<CommunityNativeNodeReferenceV1>,
     head_digest: Hash,
     draft_vector_digest: Hash,
     manifest_digest: Hash,
@@ -1688,6 +1689,7 @@ impl CommunityPassCandidateV1 {
             selected_head: head.selected,
             graph_root: head.root,
             graph_root_digest: head.root_digest,
+            graph_roots: graph_roots(input, &members),
             head_digest: head.selected_digest,
             draft_vector_digest: vector_digest,
             manifest_digest: drafts[1].logical_digest,
@@ -1757,6 +1759,13 @@ impl CommunityPassCandidateV1 {
     #[must_use]
     pub fn graph_root(&self) -> &[u8] {
         &self.graph_root
+    }
+
+    /// The CGR1 roots in native order: the new revision of each invoked
+    /// member and the selected one of the others.
+    #[must_use]
+    pub fn graph_roots(&self) -> &[CommunityNativeNodeReferenceV1] {
+        &self.graph_roots
     }
 
     /// The CGR1 and CPD1 graph counts.
