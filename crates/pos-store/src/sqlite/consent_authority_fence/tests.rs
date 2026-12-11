@@ -534,3 +534,34 @@ fn generations_at_the_signed_boundary_compare_exactly() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_planted_lease_generation_fences_a_snapshot_and_plants_once() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    store.plant_consent_lease_generation_for_test(3)?;
+    assert!(store.plant_consent_lease_generation_for_test(3).is_err());
+    assert_eq!(probe(&store, &leased(3)?).0, Ok(7));
+    assert_eq!(
+        probe(&store, &leased(4)?).0,
+        Err(Refused::Authority(ConsentAuthorityErrorV1::LeaseFenced))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_timeline_name_fails_the_timeline_metadata_read_only() -> TestResult {
+    use pos_core::store::EventStore;
+    use pos_core::{CoreError, ErasureContainmentGateV1};
+    let mut store = SqliteStore::open_in_memory()?;
+    store.bind_erasure_gate(std::sync::Arc::new(
+        ErasureContainmentGateV1::new_test_open(),
+    ))?;
+    let timeline = store.create_timeline("named")?.id();
+    assert!(store.get_timeline(timeline)?.is_some());
+    store.plant_unreadable_timeline_name_for_test(timeline)?;
+    let failed = store.get_timeline(timeline);
+    assert!(
+        matches!(failed, Err(CoreError::Storage(message)) if message.contains("Invalid column type"))
+    );
+    Ok(())
+}

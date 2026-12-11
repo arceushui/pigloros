@@ -31,6 +31,7 @@ use pos_conformance::{
 };
 use pos_core::counterfactual_store::test_fixtures::SeededFactualTickV1;
 use pos_core::factual_dependency::BoundFactualNodeV1;
+use pos_core::output_policy::OutputAuthorityV1;
 use pos_core::{
     pipeline_draft_vector_digest_v1, ArtifactClaimInputV1, ArtifactDataClassV1,
     ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, CanonicalBytes, CoreError,
@@ -40,16 +41,17 @@ use pos_core::{
     CounterfactualGenerationReceiptV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     CounterfactualTickOutcomeV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,
-    DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1,
-    EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
-    ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore, FactualCutV1,
-    FactualHeadV1, FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAppendSourceIdentityV1,
-    ForkEventClassificationV1, ForkEventOriginKindV1, ForkGenerationV1, ForkReproManifestInputV1,
-    Hash, InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1,
-    Kind, PipelineContractErrorV1, PipelineDraftBatchV1, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
-    ReplayClaimEvaluatorV1, Seq, SeqRange, SignedForkReproManifestV1, TickDependencyRecordV1,
-    Timeline, TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
+    DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1,
+    DependencyReadScopeV1, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
+    ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore,
+    FactualCutV1, FactualDependencyErrorV1, FactualHeadV1, FactualOwnerIdV1,
+    FactualPrefixReadPortV1, ForkAppendSourceIdentityV1, ForkEventClassificationV1,
+    ForkEventOriginKindV1, ForkGenerationV1, ForkReproManifestInputV1, Hash,
+    InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind,
+    PipelineContractErrorV1, PipelineDraftBatchV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
+    RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1,
+    Seq, SeqRange, SignedForkReproManifestV1, TickDependencyRecordV1, Timeline, TimelineId,
+    TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
     MAX_PIPELINE_DRAFTS_PER_BATCH, MAX_PIPELINE_DRAFT_BATCH_BYTES,
 };
 use pos_crypto::key_roles::{sign_for_registered_role, SigningKeyMaterial};
@@ -57,9 +59,9 @@ use pos_crypto::signing::generate_keypair;
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1 as AdmissionError, CounterfactualAdmissionRequestV1,
     CounterfactualClassifiedSourceResolverV1, CounterfactualCoordinatorV1,
-    CounterfactualDeclaringTickStagerV1, CounterfactualForkAppendAuthorityV1,
-    CounterfactualFrontierDerivationV1, CounterfactualFrontierSourceV1,
-    CounterfactualFrozenArtifactsV1, CounterfactualHostPreflightV1,
+    CounterfactualDeclaredStepV1, CounterfactualDeclaringTickStagerV1,
+    CounterfactualForkAppendAuthorityV1, CounterfactualFrontierDerivationV1,
+    CounterfactualFrontierSourceV1, CounterfactualFrozenArtifactsV1, CounterfactualHostPreflightV1,
     CounterfactualInterventionAuthorityV1, CounterfactualProvisionalOutputV1,
     CounterfactualStagedTickV1, CounterfactualTickFailureV1, CounterfactualTickInputsV1,
     FrozenArtifactAvailabilityV1, GenericForksOnlyV1, InterventionDecisionV1,
@@ -69,6 +71,7 @@ use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixErrorV1 as SuffixError, CounterfactualSuffixFailureV1 as Failure,
     CounterfactualSuffixRequestV1, CounterfactualSuffixRunV1, SUFFIX_STATE_OWNER_V1,
 };
+use pos_runtime::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
 use pos_store::{
@@ -339,6 +342,20 @@ enum StoreFault {
     Dropped(u64),
     /// Every Event read alters the payload of the Event at this `Seq`.
     Altered(u64),
+    /// Every read of an owner's latest step node fails.
+    StepNodeRead,
+    /// Every read of the nodes of committed Events fails.
+    EventNodesRead,
+    /// Every read of nodes by digest fails.
+    DigestNodesRead,
+    /// Every page read of dependency nodes fails.
+    DependencyNodesRead,
+    /// Every page read of dependency edges fails.
+    DependencyEdgesRead,
+}
+
+fn injected_read_failure() -> CoreError {
+    CoreError::Storage("injected read failure".to_owned())
 }
 
 /// What a [`Faulty`] store does right before its `n`th later Tick append.
@@ -508,14 +525,20 @@ impl<B: RecordingBackend> CounterfactualDependencyReadPortV1 for Faulty<B> {
         &self,
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyNodeRecordV1>, CounterfactualStoreErrorV1> {
-        self.inner.read_dependency_nodes(request)
+        match self.fault {
+            StoreFault::DependencyNodesRead => Err(CounterfactualStoreErrorV1::StorageFailure),
+            _ => self.inner.read_dependency_nodes(request),
+        }
     }
 
     fn read_dependency_edges(
         &self,
         request: &DependencyPageRequestV1,
     ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
-        self.inner.read_dependency_edges(request)
+        match self.fault {
+            StoreFault::DependencyEdgesRead => Err(CounterfactualStoreErrorV1::StorageFailure),
+            _ => self.inner.read_dependency_edges(request),
+        }
     }
 }
 
@@ -529,7 +552,7 @@ impl<B: RecordingBackend> FactualPrefixReadPortV1 for Faulty<B> {
 
     fn cut_tick_at(&self, timeline: TimelineId, seq: Seq) -> Result<FactualCutV1, CoreError> {
         match self.fault {
-            StoreFault::PrefixRead => Err(CoreError::Storage("injected read failure".to_owned())),
+            StoreFault::PrefixRead => Err(injected_read_failure()),
             StoreFault::Cut(cut) if (timeline, seq) == (root_id(), Seq::from_u64(CUT_SEQ)) => {
                 Ok(cut)
             }
@@ -543,7 +566,10 @@ impl<B: RecordingBackend> FactualPrefixReadPortV1 for Faulty<B> {
         timeline: TimelineId,
         seqs: &[Seq],
     ) -> Result<Vec<Option<DependencyNodeRecordV1>>, CoreError> {
-        self.inner.nodes_for_committed_events(timeline, seqs)
+        match self.fault {
+            StoreFault::EventNodesRead => Err(injected_read_failure()),
+            _ => self.inner.nodes_for_committed_events(timeline, seqs),
+        }
     }
 
     fn nodes_by_digest(
@@ -551,7 +577,10 @@ impl<B: RecordingBackend> FactualPrefixReadPortV1 for Faulty<B> {
         timeline: TimelineId,
         digests: &[Hash],
     ) -> Result<Vec<Option<BoundFactualNodeV1>>, CoreError> {
-        self.inner.nodes_by_digest(timeline, digests)
+        match self.fault {
+            StoreFault::DigestNodesRead => Err(injected_read_failure()),
+            _ => self.inner.nodes_by_digest(timeline, digests),
+        }
     }
 
     fn last_step_node(
@@ -559,7 +588,10 @@ impl<B: RecordingBackend> FactualPrefixReadPortV1 for Faulty<B> {
         timeline: TimelineId,
         owner: &FactualOwnerIdV1,
     ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
-        self.inner.last_step_node(timeline, owner)
+        match self.fault {
+            StoreFault::StepNodeRead => Err(injected_read_failure()),
+            _ => self.inner.last_step_node(timeline, owner),
+        }
     }
 
     fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
@@ -1240,23 +1272,37 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
             drafts,
             nodes: declaration.0,
             edges: declaration.1,
+            steps: Vec::new(),
         })
     }
 }
 
+/// Every row of one kind of the admitted generation, page by page.
+fn all_rows<T: DependencyPagedRowV1 + Clone>(
+    scope: DependencyReadScopeV1,
+    read: impl Fn(&DependencyPageRequestV1) -> Result<DependencyPageV1<T>, CounterfactualStoreErrorV1>,
+) -> TestResult<Vec<T>> {
+    let mut rows = Vec::new();
+    let mut after = None;
+    loop {
+        let request = DependencyPageRequestV1::try_new(scope, after, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+        let page = read(&request)?;
+        rows.extend_from_slice(page.items());
+        match page.next() {
+            Some(cursor) => after = Some(cursor.clone()),
+            None => return Ok(rows),
+        }
+    }
+}
+
 /// Every recorded node and edge of the admitted generation, in canonical
-/// order; the fixtures stay far below one page.
+/// order.
 fn recorded<B: RecordingBackend>(setup: &Setup<B>) -> TestResult<Declaration> {
-    let request = DependencyPageRequestV1::try_new(
-        DependencyReadScopeV1::ForkGeneration(setup.fixture.receipt.generation()),
-        None,
-        MAX_DEPENDENCY_PAGE_ROWS_V1,
-    )?;
+    let scope = DependencyReadScopeV1::ForkGeneration(setup.fixture.receipt.generation());
     let store = setup.coordinator.store();
-    let nodes = store.read_dependency_nodes(&request)?;
-    let edges = store.read_dependency_edges(&request)?;
-    assert!(nodes.next().is_none() && edges.next().is_none());
-    Ok((nodes.items().to_vec(), edges.items().to_vec()))
+    let nodes = all_rows(scope, |request| store.read_dependency_nodes(request))?;
+    let edges = all_rows(scope, |request| store.read_dependency_edges(request))?;
+    Ok((nodes, edges))
 }
 
 /// The host reports every frozen artifact as available.
@@ -1707,6 +1753,18 @@ fn decoded_checkpoints(run: &CounterfactualSuffixRunV1) -> TestResult<Vec<Recomp
         .collect()
 }
 
+/// The node a failure names in the terminal error: the input-free step of an
+/// incomplete graph, otherwise none.
+const fn terminal_node(failure: &Failure) -> (u32, Option<[u8; 32]>) {
+    match failure {
+        Failure::DependencyGraphIncomplete(edge) => (
+            edge.consumer.scheduler_position,
+            Some(edge.consumer.artifact_digest),
+        ),
+        _ => (0, None),
+    }
+}
+
 /// Assert `run` failed with `failure` at `tick` after the Ticks before it.
 fn assert_run_failed_at<B: Backend>(
     setup: &Setup<B>,
@@ -1715,13 +1773,15 @@ fn assert_run_failed_at<B: Backend>(
     tick: u64,
 ) -> TestResult {
     let checkpoints = expected_checkpoints(&setup.fixture, tick - 1)?;
+    let code = failure.code();
+    let (scheduler_position, safe_digest) = terminal_node(&failure);
     assert_eq!(run.failure, Some(failure));
     assert_eq!(decoded_checkpoints(run)?, checkpoints);
     let terminal = CounterfactualTerminalErrorV1 {
-        code: failure.code(),
+        code,
         tick,
-        scheduler_position: 0,
-        safe_digest: None,
+        scheduler_position,
+        safe_digest,
     };
     assert_eq!(
         CounterfactualResultV1::from_canonical_cbor(&run.result)?,
@@ -3672,3 +3732,555 @@ fn every_error_has_a_distinct_safe_message() {
         assert_eq!(error.source().is_some(), with_source.contains(&position));
     }
 }
+
+const STEP_OWNER: &str = "factual";
+const LATE_OWNER: &str = "late";
+const POLICY_IDENTITY: [u8; 32] = [0x44; 32];
+
+/// The declared steps of one Tick.
+type Shape = Box<dyn Fn(u64) -> Vec<CounterfactualDeclaredStepV1>>;
+
+/// Stages the declared steps `shape` gives for each Tick, and records what the
+/// base [`Stager`] would have seen.
+struct StepsStager {
+    inner: Stager,
+    shape: Shape,
+}
+
+impl CounterfactualDeclaringTickStagerV1 for StepsStager {
+    fn stage_tick_with_dependencies(
+        &mut self,
+        inputs: &CounterfactualTickInputsV1<'_>,
+    ) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
+        self.inner.stage_tick(inputs)?;
+        Ok(CounterfactualStagedTickV1 {
+            drafts: Vec::new(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            steps: (self.shape)(inputs.tick()),
+        })
+    }
+}
+
+/// A seeded store whose first Tick is declared as `shape` gives it.
+fn prepare_steps<B: RecordingBackend>(shape: Shape) -> TestResult<Setup<B>> {
+    let mut store = B::open()?;
+    let Seeded {
+        plan,
+        profile,
+        snapshot,
+        claim,
+        facts,
+        mut source,
+    } = seed(&mut store, |_| {}, &boundary_prefix()?, CUT_SEQ)?;
+    let mut coordinator = CounterfactualCoordinatorV1::new(store);
+    let mut stager = StepsStager {
+        inner: Stager::default(),
+        shape,
+    };
+    let receipt = coordinator.admit(
+        &admission_request(&plan, &profile, &snapshot, &claim),
+        &Authority,
+        &mut source,
+        &mut stager,
+        &mut GenericForksOnlyV1,
+    )?;
+    Ok(Setup {
+        coordinator,
+        source,
+        fixture: Fixture {
+            plan,
+            profile,
+            snapshot,
+            claim,
+            facts,
+            receipt,
+        },
+        declared: BTreeMap::new(),
+    })
+}
+
+fn run_steps_with<B: RecordingBackend>(
+    setup: &mut Setup<B>,
+    inner: Stager,
+    shape: Shape,
+) -> Suffix {
+    let mut stager = StepsStager { inner, shape };
+    setup.coordinator.recompute_suffix(
+        &suffix_request(&setup.fixture),
+        &mut stager,
+        &mut GenericForksOnlyV1,
+    )
+}
+
+fn run_steps<B: RecordingBackend>(setup: &mut Setup<B>, shape: Shape) -> Suffix {
+    run_steps_with(setup, Stager::default(), shape)
+}
+
+const fn event_input(seq: u64) -> DirectInputRefV1 {
+    DirectInputRefV1::CommittedEvent {
+        seq: Seq::from_u64(seq),
+    }
+}
+
+fn root_input(effective_tick: u64, id: [u8; 16]) -> DirectInputRefV1 {
+    let digest = intervention(effective_tick, id)
+        .digest()
+        .unwrap_or_default();
+    DirectInputRefV1::NodeDigest {
+        digest: Hash::from_bytes(digest),
+    }
+}
+
+/// The Tick's two Events as outputs, the first one declaring `first_inputs`.
+fn tick_outputs(tick: u64, first_inputs: &[DirectInputRefV1]) -> Vec<DeclaredOutputV1> {
+    tick_drafts(tick)
+        .into_iter()
+        .enumerate()
+        .map(|(index, draft)| DeclaredOutputV1 {
+            draft,
+            direct_inputs: if index == 0 {
+                first_inputs.to_vec()
+            } else {
+                Vec::new()
+            },
+        })
+        .collect()
+}
+
+fn declared_step(
+    owner: &str,
+    position: u32,
+    step_inputs: Vec<DirectInputRefV1>,
+    outputs: Vec<DeclaredOutputV1>,
+) -> CounterfactualDeclaredStepV1 {
+    CounterfactualDeclaredStepV1 {
+        owner: FactualOwnerIdV1::new(owner.to_owned()),
+        scheduler_position: position,
+        policy_identity: Hash::from_bytes(POLICY_IDENTITY),
+        output_authorities: vec![OutputAuthorityV1::Authoritative; outputs.len()],
+        output: StepOutput {
+            step_inputs,
+            outputs,
+        },
+    }
+}
+
+/// The Interventions a Tick records: Tick 11's and Tick 13's ride their own
+/// Tick, and Tick 14 also reads Tick 13's, which then rode an earlier record.
+fn roots_at(tick: u64) -> Vec<DirectInputRefV1> {
+    let first = root_input(11, INTERVENTION_A_ID);
+    let second = root_input(13, INTERVENTION_B_ID);
+    match tick {
+        11 => vec![first],
+        13 | 14 => vec![second],
+        _ => Vec::new(),
+    }
+}
+
+/// One step per Tick that reads the last Event of the Tick before it.
+fn plain_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
+    let previous = if tick >= 13 {
+        vec![event_input(tick_seq(tick - 1))]
+    } else {
+        Vec::new()
+    };
+    vec![declared_step(
+        STEP_OWNER,
+        1,
+        previous,
+        tick_outputs(tick, &roots_at(tick)),
+    )]
+}
+
+/// [`plain_steps`], and on Ticks 11 and 12 a second Driver that has no
+/// inherited step node and records no output.
+fn chained_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
+    let mut steps = plain_steps(tick);
+    if (11..=12).contains(&tick) {
+        let inputs = if tick == 11 {
+            vec![root_input(11, INTERVENTION_A_ID)]
+        } else {
+            Vec::new()
+        };
+        steps.push(declared_step(LATE_OWNER, 2, inputs, Vec::new()));
+    }
+    steps
+}
+
+/// A node of the recorded generation by its coordinate.
+fn recorded_node(
+    nodes: &[DependencyNodeRecordV1],
+    key: (u64, &str, u32),
+) -> TestResult<DependencyNodeRecordV1> {
+    nodes
+        .iter()
+        .find(|node| {
+            let at = node.coordinate();
+            (at.tick(), at.owner_id(), at.output_ordinal()) == key
+        })
+        .cloned()
+        .ok_or_else(|| "the node is not recorded".into())
+}
+
+const fn artifact(node: &DependencyNodeRecordV1) -> Hash {
+    node.coordinate().artifact_digest()
+}
+
+fn declared_steps_recompute_the_suffix_through_the_carry<B: RecordingBackend>() -> TestResult {
+    let reference = reference()?;
+    let mut setup = prepare_steps::<B>(Box::new(chained_steps))?;
+    let run = run_steps(&mut setup, Box::new(chained_steps))?;
+    assert_eq!(run.failure, None);
+    assert_eq!(run, reference);
+    assert_eq!(head(&setup)?, committed_head(HORIZON_TICK));
+
+    // Each owner's step of Tick 12 reads its step of Tick 11, which the
+    // first call committed; the second Driver has no inherited step node.
+    let (nodes, edges) = recorded(&setup)?;
+    for owner in [STEP_OWNER, LATE_OWNER] {
+        let before = artifact(&recorded_node(&nodes, (11, owner, 0))?);
+        let step = recorded_node(&nodes, (12, owner, 0))?;
+        assert!(step.input_digests().contains(&before), "{owner}");
+        let linked = edges.iter().any(|edge| {
+            edge.consumer().tick() == 12
+                && edge.consumer().owner_id() == owner
+                && edge.source_digest() == before
+        });
+        assert!(linked, "{owner}");
+    }
+    Ok(())
+}
+both_backends!(declared_steps_recompute_the_suffix_through_the_carry);
+
+fn a_resumed_run_records_what_an_uninterrupted_run_records<B: RecordingBackend>() -> TestResult {
+    let mut whole = prepare_steps::<B>(Box::new(chained_steps))?;
+    let finished = run_steps(&mut whole, Box::new(chained_steps))?;
+    let expected = recorded(&whole)?;
+
+    let mut crashed = prepare_steps::<B>(Box::new(chained_steps))?;
+    let stopped = run_steps_with(
+        &mut crashed,
+        Stager::failing(15, Fault::Error),
+        Box::new(chained_steps),
+    )?;
+    assert_eq!(stopped.failure, Some(Failure::PluginFailure));
+    let mut restarted = reopen(crashed, |_| Ok(()))?;
+    let resumed = run_steps(&mut restarted, Box::new(chained_steps))?;
+    assert_eq!(resumed, finished);
+    assert_eq!(recorded(&restarted)?, expected);
+    Ok(())
+}
+both_backends!(a_resumed_run_records_what_an_uninterrupted_run_records);
+
+fn a_node_digest_resolves_through_the_rebuilt_carry<B: RecordingBackend>() -> TestResult {
+    let mut setup = prepare_steps::<B>(Box::new(chained_steps))?;
+    let stopped = run_steps_with(
+        &mut setup,
+        Stager::failing(15, Fault::Error),
+        Box::new(chained_steps),
+    )?;
+    assert_eq!(stopped.failure, Some(Failure::PluginFailure));
+    let (nodes, _) = recorded(&setup)?;
+    let earlier = artifact(&recorded_node(&nodes, (14, STEP_OWNER, 1))?);
+    let reading: Shape = Box::new(move |tick| {
+        let mut steps = chained_steps(tick);
+        if tick == 15 {
+            let first = &mut steps[0].output.outputs[0];
+            first.direct_inputs = vec![DirectInputRefV1::NodeDigest { digest: earlier }];
+        }
+        steps
+    });
+    let run = run_steps(&mut setup, reading)?;
+    assert_eq!(run.failure, None);
+    let (nodes, _) = recorded(&setup)?;
+    let output = recorded_node(&nodes, (15, STEP_OWNER, 1))?;
+    assert!(output.input_digests().contains(&earlier));
+    Ok(())
+}
+both_backends!(a_node_digest_resolves_through_the_rebuilt_carry);
+
+/// [`chained_steps`] at every Tick, followed on Tick 11 by `WIDE` further
+/// Drivers that each read the Intervention.
+fn wide_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
+    let mut steps = chained_steps(tick);
+    if tick == 11 {
+        let root = root_input(11, INTERVENTION_A_ID);
+        steps.extend(
+            (0..WIDE).map(|index| declared_step(&tail_owner(index), 3, vec![root], Vec::new())),
+        );
+    }
+    steps
+}
+
+/// More step nodes than one page of dependency rows holds.
+const WIDE: usize = MAX_DEPENDENCY_PAGE_ROWS_V1 + 6;
+
+fn tail_owner(index: usize) -> String {
+    format!("p{index:05}")
+}
+
+/// [`chained_steps`], and on Tick 12 the last Driver of [`wide_steps`] stepping
+/// again with no declared input: under `Reject` it is only accepted when its
+/// previous step node is found.
+fn tail_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
+    let mut steps = chained_steps(tick);
+    if tick == 12 {
+        steps.push(declared_step(
+            &tail_owner(WIDE - 1),
+            3,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+    steps
+}
+
+fn a_generation_wider_than_a_page_is_rebuilt<B: RecordingBackend>() -> TestResult {
+    let reference = reference()?;
+    let mut setup = prepare_steps::<B>(Box::new(wide_steps))?;
+    let run = run_steps(&mut setup, Box::new(tail_steps))?;
+    assert_eq!(run.failure, None);
+    assert_eq!(run, reference);
+    let (nodes, _) = recorded(&setup)?;
+    assert!(
+        nodes.len() > MAX_DEPENDENCY_PAGE_ROWS_V1,
+        "{} nodes",
+        nodes.len()
+    );
+
+    // The tail Driver's step node of Tick 11 lies on the second page.
+    let owner = tail_owner(WIDE - 1);
+    let before = artifact(&recorded_node(&nodes, (11, &owner, 0))?);
+    let step = recorded_node(&nodes, (12, &owner, 0))?;
+    assert_eq!(step.input_digests(), [before]);
+    Ok(())
+}
+both_backends!(a_generation_wider_than_a_page_is_rebuilt);
+
+/// [`chained_steps`], and on Tick 12 a new Driver that reads `input`.
+fn reading_steps(input: DirectInputRefV1) -> Shape {
+    Box::new(move |tick| {
+        let mut steps = chained_steps(tick);
+        if tick == 12 {
+            steps.push(declared_step("fresh", 3, vec![input], Vec::new()));
+        }
+        steps
+    })
+}
+
+fn assert_nothing_committed<B: Backend>(setup: &Setup<B>) -> TestResult {
+    assert_eq!(head(setup)?, FIRST_TICK_HEAD);
+    Ok(())
+}
+
+fn a_failed_staging_read_is_a_store_error_and_commits_nothing<B: RecordingBackend>() -> TestResult {
+    let unknown = DirectInputRefV1::NodeDigest {
+        digest: Hash::from_bytes([0xee; 32]),
+    };
+    let cases = [
+        (StoreFault::StepNodeRead, unknown),
+        (StoreFault::EventNodesRead, event_input(1)),
+        (StoreFault::DigestNodesRead, unknown),
+    ];
+    for (fault, input) in cases {
+        let setup = prepare_steps::<Faulty<B>>(reading_steps(input))?;
+        let mut setup = configure(setup, fault, Interference::None)?;
+        let run = run_steps(&mut setup, reading_steps(input));
+        assert_eq!(run, Err(STORAGE), "{fault:?}");
+        assert_nothing_committed(&setup)?;
+    }
+    Ok(())
+}
+both_backends!(a_failed_staging_read_is_a_store_error_and_commits_nothing);
+
+fn a_failed_carry_rebuild_is_a_store_error_and_commits_nothing<B: RecordingBackend>() -> TestResult
+{
+    for fault in [
+        StoreFault::DependencyNodesRead,
+        StoreFault::DependencyEdgesRead,
+    ] {
+        let setup = prepare_steps::<Faulty<B>>(Box::new(chained_steps))?;
+        let mut setup = configure(setup, fault, Interference::None)?;
+        let run = run_steps(&mut setup, Box::new(chained_steps));
+        assert_eq!(run, Err(STORAGE), "{fault:?}");
+        assert_nothing_committed(&setup)?;
+    }
+    Ok(())
+}
+both_backends!(a_failed_carry_rebuild_is_a_store_error_and_commits_nothing);
+
+fn policy_shape(policy: [u8; 32]) -> Shape {
+    Box::new(move |tick| {
+        let mut steps = chained_steps(tick);
+        for step in &mut steps {
+            step.policy_identity = Hash::from_bytes(policy);
+        }
+        steps
+    })
+}
+
+fn a_step_node_binds_the_declared_policy_identity<B: RecordingBackend>() -> TestResult {
+    let mut digests = Vec::new();
+    for policy in [POLICY_IDENTITY, [0x45; 32], POLICY_IDENTITY] {
+        let setup = prepare_steps::<B>(policy_shape(policy))?;
+        let (nodes, _) = recorded(&setup)?;
+        digests.push(artifact(&recorded_node(&nodes, (11, STEP_OWNER, 0))?));
+    }
+    assert_eq!(digests[0], digests[2]);
+    assert_ne!(digests[0], digests[1]);
+    Ok(())
+}
+both_backends!(a_step_node_binds_the_declared_policy_identity);
+
+/// [`plain_steps`], except that Tick 12 reads an Event that does not exist.
+fn undeclarable_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
+    if tick == 12 {
+        vec![declared_step(
+            STEP_OWNER,
+            1,
+            vec![event_input(1_000)],
+            tick_outputs(tick, &[]),
+        )]
+    } else {
+        plain_steps(tick)
+    }
+}
+
+/// [`plain_steps`], plus a second Driver on Tick 12 that declares no input.
+fn orphan_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
+    let mut steps = plain_steps(tick);
+    if tick == 12 {
+        let output = DeclaredOutputV1 {
+            draft: event_draft("counterfactual.world", vec![9]),
+            direct_inputs: Vec::new(),
+        };
+        steps.push(declared_step("orphan", 2, Vec::new(), vec![output]));
+    }
+    steps
+}
+
+/// [`orphan_steps`] whose first Driver also reads an Event that does not
+/// exist.
+fn orphan_and_undeclarable_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
+    let mut steps = orphan_steps(tick);
+    if tick == 12 {
+        steps[0].output.step_inputs = vec![event_input(1_000)];
+    }
+    steps
+}
+
+/// [`plain_steps`], except that Tick 13 does not read the Intervention that
+/// rides it.
+fn unconsumed_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
+    if tick == 13 {
+        vec![declared_step(
+            STEP_OWNER,
+            1,
+            vec![event_input(tick_seq(12))],
+            tick_outputs(tick, &[]),
+        )]
+    } else {
+        plain_steps(tick)
+    }
+}
+
+/// [`plain_steps`], except that Tick 12 declares its step at position zero.
+fn misplaced_steps(tick: u64) -> Vec<CounterfactualDeclaredStepV1> {
+    let mut steps = plain_steps(tick);
+    if tick == 12 {
+        steps[0].scheduler_position = 0;
+    }
+    steps
+}
+
+type FailureCase = (fn(u64) -> Vec<CounterfactualDeclaredStepV1>, Failure, u64);
+
+fn failure_cases() -> [FailureCase; 4] {
+    [
+        (
+            undeclarable_steps,
+            Failure::DriverDeclarationRejected(FactualDependencyErrorV1::UndeclarableInput),
+            12,
+        ),
+        (
+            orphan_and_undeclarable_steps,
+            Failure::DriverDeclarationRejected(FactualDependencyErrorV1::UndeclarableInput),
+            12,
+        ),
+        (unconsumed_steps, Failure::FrontierBindingMismatch, 13),
+        (
+            misplaced_steps,
+            Failure::DependencyDeclarationRejected(DependencyError::FieldOutOfBounds),
+            12,
+        ),
+    ]
+}
+
+fn a_refused_declaration_fails_the_tick_as_a_plugin_failure<B: RecordingBackend>() -> TestResult {
+    for (shape, failure, tick) in failure_cases() {
+        let mut setup = prepare::<B>()?;
+        let run = run_steps(&mut setup, Box::new(shape))?;
+        let code = CounterfactualTerminalErrorCodeV1::PluginFailure;
+        assert_failed_at(&setup, &run, failure, code, tick)?;
+    }
+    Ok(())
+}
+both_backends!(a_refused_declaration_fails_the_tick_as_a_plugin_failure);
+
+fn reject_fails_an_input_free_step_and_the_fallback_records_it<B: RecordingBackend>() -> TestResult
+{
+    let mut setup = prepare::<B>()?;
+    let run = run_steps(&mut setup, Box::new(orphan_steps))?;
+    let Some(Failure::DependencyGraphIncomplete(edge)) = run.failure.clone() else {
+        return Err("expected an incomplete dependency graph".into());
+    };
+    assert_eq!(edge.missing_source_digest, None);
+    let consumer = &edge.consumer;
+    assert_eq!(
+        (
+            consumer.tick,
+            consumer.scheduler_position,
+            consumer.owner_id.as_str(),
+            consumer.output_ordinal
+        ),
+        (12, 2, "orphan", 0)
+    );
+    assert_failed_at(
+        &setup,
+        &run,
+        Failure::DependencyGraphIncomplete(edge),
+        CounterfactualTerminalErrorCodeV1::DependencyGraphIncomplete,
+        12,
+    )?;
+
+    let mut fallback = setup_in(B::open()?, |plan| {
+        plan.unknown_edge_policy = UnknownEdgePolicyV1::FullSuffixFromCut;
+    })?;
+    let run = run_steps(&mut fallback, Box::new(orphan_steps))?;
+    assert_eq!(run.failure, None);
+    assert_eq!(head(&fallback)?, committed_head(HORIZON_TICK) + 1);
+    Ok(())
+}
+both_backends!(reject_fails_an_input_free_step_and_the_fallback_records_it);
+
+fn declared_steps_recompute_a_classified_suffix<B: ClassifiedBackend>() -> TestResult {
+    let mut world = setup_classified::<B>(false)?;
+    let mut lender = Lender::new(&world.authority, &world.permit);
+    let request = CounterfactualSuffixRequestV1 {
+        fork_append_authority: CounterfactualForkAppendAuthorityV1::ClassifiedAdmission,
+        ..suffix_request(&world.setup.fixture)
+    };
+    let mut stager = StepsStager {
+        inner: Stager::default(),
+        shape: Box::new(plain_steps),
+    };
+    let run = world
+        .setup
+        .coordinator
+        .recompute_suffix(&request, &mut stager, &mut lender)?;
+    assert_eq!(run.failure, None);
+    assert_eq!(classified_head(&world)?, committed_head(HORIZON_TICK));
+    Ok(())
+}
+both_backends!(declared_steps_recompute_a_classified_suffix);
