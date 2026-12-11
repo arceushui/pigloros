@@ -178,7 +178,7 @@ fn restored_authority(world: &World) -> ConsentAuthority {
 }
 
 fn location_valid(world: &World, authority: &ConsentAuthority) -> Result<(), ConsentError> {
-    authority.validate_location_subject_on_timeline(world.timeline, world.subject, 1, 0)
+    authority.validate_location_subject_on_timeline(world.timeline, world.subject, 2, 0)
 }
 
 fn revocable(world: &World, authority: &ConsentAuthority) -> bool {
