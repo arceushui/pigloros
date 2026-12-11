@@ -292,3 +292,87 @@ fn unsafe_leaf_permissions_and_creation_umask_fail_closed() -> TestResult {
     run(command)?;
     Ok(())
 }
+
+const UNAVAILABLE: BridgeError = BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable);
+
+fn home_fallback(home: &Path) -> PathBuf {
+    home.join(".local").join("state").join("pigloros")
+}
+
+#[test]
+fn home_fallback_creates_every_missing_component_at_mode_0700() -> TestResult {
+    let root = Sandbox::new()?;
+    let guard = SubjectEncryptorLock::acquire_under_home(&root.0)?;
+    assert!(home_fallback(&root.0).join(LOCK).is_file());
+    for path in [
+        root.0.join(".local"),
+        root.0.join(".local/state"),
+        home_fallback(&root.0),
+    ] {
+        assert!(fs::symlink_metadata(&path)?.is_dir());
+        assert_eq!(fs::metadata(path)?.mode() & 0o7777, 0o700);
+    }
+    assert!(!format!("{guard:?}").is_empty());
+    Ok(())
+}
+
+#[test]
+fn home_fallback_reuses_existing_components_and_follows_a_home_symlink() -> TestResult {
+    let root = Sandbox::new()?;
+    let real = root.0.join("real");
+    private_directory(&real)?;
+    fs::create_dir(real.join(".local"))?;
+    fs::set_permissions(real.join(".local"), Permissions::from_mode(0o755))?;
+    let alias = root.0.join("alias");
+    symlink(&real, &alias)?;
+    drop(SubjectEncryptorLock::acquire_under_home(&alias)?);
+    assert!(home_fallback(&real).join(LOCK).is_file());
+    assert_eq!(fs::metadata(real.join(".local"))?.mode() & 0o7777, 0o755);
+    drop(SubjectEncryptorLock::acquire_under_home(&alias)?);
+    Ok(())
+}
+
+#[test]
+fn home_fallback_refuses_a_symlink_at_each_component() -> TestResult {
+    for depth in 0..3 {
+        let root = Sandbox::new()?;
+        let elsewhere = root.0.join("elsewhere");
+        private_directory(&elsewhere)?;
+        let mut parent = root.0.clone();
+        for name in [".local", "state", "pigloros"].iter().take(depth) {
+            parent = parent.join(name);
+            private_directory(&parent)?;
+        }
+        let name = [".local", "state", "pigloros"][depth];
+        symlink(&elsewhere, parent.join(name))?;
+        assert_eq!(
+            SubjectEncryptorLock::acquire_under_home(&root.0).err(),
+            Some(UNAVAILABLE)
+        );
+        assert!(fs::symlink_metadata(parent.join(name))?
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_dir(&elsewhere)?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn home_fallback_refuses_a_file_component_and_a_relative_home() -> TestResult {
+    let root = Sandbox::new()?;
+    fs::write(root.0.join(".local"), b"untouched")?;
+    assert_eq!(
+        SubjectEncryptorLock::acquire_under_home(&root.0).err(),
+        Some(UNAVAILABLE)
+    );
+    assert_eq!(fs::read(root.0.join(".local"))?, b"untouched");
+    assert_eq!(
+        SubjectEncryptorLock::acquire_under_home(Path::new("relative")).err(),
+        Some(UNAVAILABLE)
+    );
+    assert_eq!(
+        SubjectEncryptorLock::acquire_under_home(&root.0.join("missing")).err(),
+        Some(UNAVAILABLE)
+    );
+    Ok(())
+}
