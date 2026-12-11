@@ -966,6 +966,7 @@ impl TerminalOwner<'_> {
         if wait.watchdog_enforced || cutoff != self.enforcement {
             return Err(TerminalCaptureError::Deadline);
         }
+        wait.watchdog_enforced = true;
         self.enforce_watchdog(wait).await?;
         Ok(None)
     }
@@ -983,7 +984,6 @@ impl TerminalOwner<'_> {
         &mut self,
         wait: &mut HelperWait,
     ) -> Result<(), TerminalCaptureError> {
-        wait.watchdog_enforced = true;
         let cutoff = self.anchored_cutoff(wait)?;
         if !self.main_running()? {
             return Ok(());
