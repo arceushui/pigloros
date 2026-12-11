@@ -72,7 +72,7 @@ fn register(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
     let mut registry = store.load_key_registry()?.ok_or("no registry")?;
     registry.register_key(KeyRegistrationV1::new(
         identity(byte, epoch)?,
-        digest(7),
+        digest(byte),
         None,
     ))?;
     store.save_key_registry(&registry)?;
@@ -85,7 +85,7 @@ fn begin_destruction(
     epoch: u64,
 ) -> TestResult<KeyDestructionRequestV1> {
     register(store, byte, epoch)?;
-    let request = KeyDestructionRequestV1::new(identity(byte, epoch)?, digest(7), digest(200));
+    let request = KeyDestructionRequestV1::new(identity(byte, epoch)?, digest(byte), digest(200));
     store.begin_key_registry_destruction(request)?;
     Ok(request)
 }
