@@ -2348,17 +2348,13 @@ pub mod tests {
         Ok(started.0)
     }
 
-    async fn fork_gateway_read_outcomes(gateway: &Gateway) -> (bool, bool) {
-        let served = gateway
-            .store
-            .projection_head(TimelineId::new())
-            .await
-            .is_ok();
+    async fn fork_gateway_read_outcomes(gateway: &Gateway, timeline: TimelineId) -> (bool, bool) {
+        let served = gateway.store.projection_head(timeline).await.is_ok();
         gateway
             .consent_authority
             .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
         let refused = matches!(
-            gateway.store.projection_head(TimelineId::new()).await,
+            gateway.store.projection_head(timeline).await,
             Err(crate::executor::StoreExecutorError::Store(
                 pos_core::CoreError::ConsentAuthority(_)
             ))
@@ -2368,9 +2364,13 @@ pub mod tests {
 
     #[tokio::test]
     async fn the_fork_admission_gateway_reads_inside_the_consent_snapshot() -> TestResult {
-        let (world, _) = provisioned_world(&[])?;
+        let (world, timelines) = provisioned_world(&["parent"])?;
         let gateway = fork_gateway_of(&world)?;
-        assert_eq!(fork_gateway_read_outcomes(&gateway).await, (true, true));
+        let timeline = *timelines.first().ok_or("no timeline")?;
+        assert_eq!(
+            fork_gateway_read_outcomes(&gateway, timeline).await,
+            (true, true)
+        );
         Ok(())
     }
 

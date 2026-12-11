@@ -4881,7 +4881,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_authorized_gateway_reads_inside_the_consent_snapshot() {
-        let mut host = memory_host();
+        let mut host = ErasureExecutionHostV1::open_gateway_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+        .test_ok();
         let binding = crate::mode_profile::test_bound_host(
             &mut host,
             crate::mode_profile::GatewayModeProfileIdV1::Local,
