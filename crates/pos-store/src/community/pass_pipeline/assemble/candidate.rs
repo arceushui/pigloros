@@ -19,7 +19,7 @@ use pos_core::community_lifecycle::{
     CommunityAnnotationCandidateV1, CommunityAnnotationContextV1, CommunityAnnotationOmissionsV1,
     CommunityLifecycleErrorV1 as Error, CommunityMaterializationReferenceV1,
     CommunityMemberBindingV1, CommunityNativeNodeReferenceV1, CommunityPreparedInvocationInputV1,
-    CommunityPreparedInvocationV1, CommunitySourceClosureV1,
+    CommunityPreparedInvocationV1, CommunityReservationInputV1, CommunitySourceClosureV1,
 };
 use pos_core::{Hash, TimelineId};
 
@@ -89,8 +89,18 @@ pub struct CommunityFinishSuppliedV1<'a> {
     pub event_draft_materialization: CommunityMaterializationReferenceV1,
 }
 
+/// What the pass record and the host fixed for every record of the pass.
+#[derive(Clone, Copy)]
+pub(super) struct FinishFactsV1 {
+    pub(super) reservation: CommunityReservationInputV1,
+    pub(super) scope_binding_digest: Hash,
+    pub(super) provenance_digest: Hash,
+    pub(super) authorization_digest: Hash,
+}
+
 /// The candidate of a Reserved pass and the Seal's input over it.
 pub struct CommunityFinishCandidateV1<'a> {
+    pub(super) facts: FinishFactsV1,
     timeline: TimelineId,
     reservation_operation_id: [u8; 16],
     candidate: CommunityPassCandidateV1,
@@ -302,6 +312,12 @@ impl MemoryCommunityDomainV1 {
             event_draft_materialization: supplied.event_draft_materialization,
         })
         .map(|candidate| CommunityFinishCandidateV1 {
+            facts: FinishFactsV1 {
+                reservation: reserved.reservation,
+                scope_binding_digest: reserved.csb1_digest,
+                provenance_digest: reserved.cpv1_digest,
+                authorization_digest: supplied.authorization_digest,
+            },
             timeline: supplied.timeline,
             reservation_operation_id: supplied.reservation_operation_id,
             invocations: invocations_of(candidate.annotation_contexts(), &members),
@@ -313,4 +329,4 @@ impl MemoryCommunityDomainV1 {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub(super) mod tests;
