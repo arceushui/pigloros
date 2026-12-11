@@ -169,7 +169,8 @@ fn chosen<'r, 'a>(
 }
 
 /// The Seal's invocations: each due member's annotation context from the
-/// candidate and the items the host validated, in candidate order.
+/// candidate, which holds exactly one per member in member order, and the
+/// items the host validated.
 fn invocations_of<'a>(
     contexts: Vec<CommunityAnnotationContextV1>,
     members: &[DueMemberV1<'_, 'a>],

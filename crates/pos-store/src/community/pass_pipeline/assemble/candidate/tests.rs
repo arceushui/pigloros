@@ -4,16 +4,17 @@ use pos_core::community_lifecycle::{
     CommunityAnnotationOmissionsV1, CommunityCarriedEventsV1, CommunityContentReferenceV1,
     CommunityInputIndexV1, CommunityLifecycleErrorV1 as Error, CommunityMaterializationReferenceV1,
     CommunityMemberBindingV1, CommunityNativeNodeInputV1, CommunityNativeNodeKindV1,
-    CommunityNativeNodeV1, CommunityPassKeyV1, CommunityProgressReferenceV1,
-    CommunitySourceClosureInputV1, CommunitySourceClosureV1, CommunityTypedInputRefV1,
-    CommunityTypedInputRefsV1, MeteringV1,
+    CommunityNativeNodeV1, CommunityPassKeyV1, CommunityPreparedInvocationV1,
+    CommunityProgressReferenceV1, CommunitySourceClosureInputV1, CommunitySourceClosureV1,
+    CommunityTypedInputRefV1, CommunityTypedInputRefsV1, MeteringV1,
 };
 use pos_core::{ErasureArtifactClassV1, Hash, ImplementationKeyV1, RecordedDependencyClassV1, Seq};
 use zeroize::Zeroizing;
 
 use super::super::tests::{drive_reused, member_digests, members_of, Scene, REQUEST};
 use super::super::view::schema_of;
-use super::{retained_of, CommunityFinishMemberSuppliedV1, CommunityFinishSuppliedV1};
+use super::{evidence_of, retained_of, CommunityFinishMemberSuppliedV1, CommunityFinishSuppliedV1};
+use crate::community::pass_candidate::CommunityCandidateRecordV1;
 use crate::community::pass_publish::tests::{Case, OPERATION};
 use crate::community::pass_record::CommunityPassStatusV1;
 use crate::community::{
@@ -120,7 +121,7 @@ impl<'a> Parts<'a> {
                 closure: &self.closures[step.roster_index],
                 input_heights: &[],
                 predecessor_revision_digest: hash(0x50),
-                predecessor_revision_height: 4,
+                predecessor_revision_height: 1,
                 output: &self.outputs[step.roster_index],
                 progress: progress(),
                 trace_horizon_micros: self.outcome_horizon,
@@ -465,16 +466,18 @@ fn a_retained_member_is_ranked_and_rooted_from_the_selected_head() -> TestResult
     finishing(|case, _, _| {
         let read = case.domain.world.domain.pass_read(target())?;
         let node = node(49)?;
-        let retained = [CommunitySealRetainedV1 {
-            member_binding_digest: read.heads[1].member_binding_digest,
-            revision_node: &node,
-            revision: &[],
-        }];
-        let members = retained_of(&read, &retained)?;
-        assert_eq!(members.len(), 1);
-        assert_eq!(members[0].roster_index, 1);
-        assert!(members[0].head == read.heads[1]);
-        assert!(members[0].root == node.reference());
+        for rank in 0..2 {
+            let retained = [CommunitySealRetainedV1 {
+                member_binding_digest: read.heads[rank].member_binding_digest,
+                revision_node: &node,
+                revision: &[],
+            }];
+            let members = retained_of(&read, &retained)?;
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].roster_index, rank);
+            assert!(members[0].head == read.heads[rank]);
+            assert!(members[0].root == node.reference());
+        }
         Ok(())
     })
 }
@@ -505,7 +508,81 @@ fn members_are_ranked_by_binding_digest_not_by_roster_position() -> TestResult {
         let mut ranked = digests.clone();
         ranked.sort();
         assert_ne!(digests, ranked);
-        assert_eq!(finish.seal_input().invocations.len(), 2);
+        let contexts: Vec<Hash> = finish
+            .candidate()
+            .annotation_contexts()
+            .iter()
+            .map(|context| context.member_binding_digest)
+            .collect();
+        assert_eq!(contexts, ranked);
+        let invoked: Vec<Hash> = finish
+            .seal_input()
+            .invocations
+            .iter()
+            .map(|invocation| invocation.context.member_binding_digest)
+            .collect();
+        assert_eq!(invoked, ranked);
+        let indices: Vec<usize> = finish
+            .candidate()
+            .member_progress()
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(indices, vec![0, 1]);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_graph_roots_are_the_sorted_new_revisions() -> TestResult {
+    finishing(|case, parts, steps| {
+        let members = parts.members(steps);
+        let domain = &case.domain.world.domain;
+        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        let roots = finish.candidate().graph_roots();
+        let nodes: Vec<Hash> = finish
+            .candidate()
+            .records()
+            .filter(|record| record.magic() == *b"CPN1")
+            .map(CommunityCandidateRecordV1::logical_digest)
+            .collect();
+        assert_eq!(roots.len(), 2);
+        assert!(roots[0] < roots[1]);
+        assert!(roots.iter().all(|root| nodes.contains(&root.node_digest)));
+        Ok(())
+    })
+}
+
+#[test]
+fn the_evidence_is_the_reserves_with_the_first_due_members_rule_bundle() -> TestResult {
+    finishing(|case, parts, steps| {
+        let members = parts.members(steps);
+        let sup = supplied(parts, &members, &[]);
+        let domain = &case.domain.world.domain;
+        let record = domain
+            .pass_record(sup.timeline, sup.reservation_operation_id)
+            .ok_or("a record")?;
+        let reserved = &record.reserved;
+        let mut other = members[1].prepared;
+        other.execution_profile_digest = [0x99; 32];
+        let first = CommunityPreparedInvocationV1::new(members[0].prepared)?;
+        let second = CommunityPreparedInvocationV1::new(other)?;
+        let evidence = evidence_of(reserved, &sup, &[first, second])?;
+        assert_eq!(evidence.scope_binding_digest, reserved.csb1_digest);
+        assert_eq!(evidence.provenance_digest, reserved.cpv1_digest);
+        assert_eq!(evidence.authorization_digest, sup.authorization_digest);
+        assert_eq!(
+            evidence.rule_bundle_digest,
+            Hash::from_bytes(members[0].prepared.execution_profile_digest)
+        );
+        assert_ne!(evidence.rule_bundle_digest, Hash::from_bytes([0x99; 32]));
+        assert_eq!(
+            evidence.execution_horizon_micros,
+            reserved.generation_horizon_micros
+        );
+        assert_eq!(
+            evidence.recording_horizon_micros,
+            sup.recording_horizon_micros
+        );
         Ok(())
     })
 }
@@ -529,53 +606,5 @@ fn a_due_member_that_is_not_in_the_selected_head_is_refused() -> TestResult {
             Some(Error::InvalidBinding)
         );
         Ok(())
-    })
-}
-
-#[test]
-fn diagnose_the_candidate_stages() -> TestResult {
-    finishing(|case, parts, steps| {
-        let fm = parts.members(steps);
-        let sup = supplied(parts, &fm, &[]);
-        let domain = &case.domain.world.domain;
-        let record = domain
-            .pass_record(sup.timeline, sup.reservation_operation_id)
-            .ok_or("record")?;
-        let read = domain.pass_read(sup.timeline)?;
-        let reserved = &record.reserved;
-        let members =
-            super::chosen(&read, reserved, sup.members).map_err(|e| format!("chosen {e:?}"))?;
-        let prepared = super::prepared_of(&members).map_err(|e| format!("prepared {e:?}"))?;
-        let _ =
-            super::evidence_of(reserved, &sup, &prepared).map_err(|e| format!("evidence {e:?}"))?;
-        let _evidence = super::evidence_of(reserved, &sup, &prepared)?;
-        let inputs = super::member_inputs(&members, &prepared);
-        let r = pos_core::community_lifecycle::CommunityLifecycleErrorV1::InvalidBinding;
-        let _ = r;
-        let key = reserved.reservation.pass_key;
-        let facts: Vec<(bool, bool, bool, bool, bool, u64)> = inputs
-            .iter()
-            .map(|m| {
-                let c = m.closure.as_input();
-                let p = m.prepared.as_input();
-                let below = inputs
-                    .iter()
-                    .filter(|o| o.binding.digest() < m.binding.digest())
-                    .count();
-                (
-                    c.timeline == key.timeline() && c.generation == key.generation(),
-                    Hash::from_bytes(p.provenance_root) == m.closure.digest(),
-                    p.simulation_time == sup.host.simulation_time,
-                    below == m.roster_index,
-                    c.inputs.len() == m.input_heights.len(),
-                    m.predecessor_revision_height,
-                )
-            })
-            .collect();
-        Err(format!(
-            "facts {facts:?} counts {:?}",
-            read.graph_counts.registrations
-        )
-        .into())
     })
 }
