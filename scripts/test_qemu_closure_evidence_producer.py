@@ -1034,7 +1034,7 @@ class ProducerShellTests(unittest.TestCase):
         stderr = (case / "execute-stderr").read_text()
         status_line = "stager exit status 4\n"
         noise = judge.MAX_EVIDENCE_BYTES - 8192 - 16384 - 32
-        self.assertEqual(len(stderr), noise + 16384 + len(status_line))
+        self.assertEqual(len(stderr), noise + 1 + 16384 + len(status_line))
         self.assertLessEqual(len(stderr), judge.MAX_EVIDENCE_BYTES)
         self.assertTrue(stderr.startswith("x" * noise))
         self.assertFalse(stderr.startswith("x" * (noise + 1)))
@@ -1067,17 +1067,37 @@ class ProducerShellTests(unittest.TestCase):
         import check_provider_conformance as judge
         return set(judge.CASE_FILES)
 
-    def test_the_timing_head_keeps_whole_lines_within_its_byte_cap_and_the_case_still_succeeds(self):
-        pad = "z" * 250
+    def test_a_journal_far_larger_than_the_pipe_buffer_still_ends_the_case_and_leaves_no_file(self):
+        # 64 lines of 1500 bytes exceed the 64 KiB pipe buffer, so a `head -n 64 | head -c` chain
+        # always dies of SIGPIPE after the byte cap is reached.
+        pad = "z" * 1500
         case, stderr = self.timing_case(
-            'if [[ $1 != --sync ]]; then seq 1 64 | awk \'{ printf "control-exchange timing: exchange %d ' + pad + '\\n", $1 }\'; fi')
+            'if [[ $1 != --sync && "$*" != *pigloros-attempt* ]]; then seq 1 3000 | awk \'{ printf "control-exchange timing: exchange %d ' + pad + '\\n", $1 }\'; fi')
         head = [line for line in stderr.splitlines() if line.startswith("control-exchange timing: exchange ")]
-        self.assertGreater(len(head), 0)
+        self.assertTrue(0 < len(head) < 64)
         self.assertTrue(all(line.endswith(pad) for line in head))
-        self.assertLess(len(head), 64 * 2)
+        self.assertLessEqual(sum(len(line) + 1 for line in head), 8192)
         self.assertEqual(stderr.splitlines().count(head[0]), 1)
-        self.assertIn("stager exit status", stderr)
+        self.assertTrue(stderr.endswith("stager exit status 4\n"))
         self.assertEqual({path.name for path in case.iterdir()}, self.case_files())
+
+    def test_the_timing_cap_counts_bytes_of_multibyte_lines(self):
+        case, stderr = self.timing_case(
+            'if [[ $1 != --sync && "$*" != *pigloros-attempt* ]]; then seq 1 64 | awk \'{ s = ""; for (i = 0; i < 100; i++) s = s "\\303\\251"; '
+            'printf "control-exchange timing: exchange %d %s\\n", $1, s }\'; fi')
+        head = [line for line in stderr.encode().split(b"\n") if line.startswith(b"control-exchange timing: exchange ")]
+        self.assertTrue(0 < len(head) < 64)
+        self.assertLessEqual(sum(len(line) + 1 for line in head), 8192)
+        self.assertEqual({path.name for path in case.iterdir()}, self.case_files())
+
+    def test_a_cut_stderr_does_not_glue_its_last_line_to_the_timing_lines(self):
+        out = self.base / "out"
+        script = self.provider_case_script(out, noisy=True)
+        self.shell.stub(
+            "journalctl", 'if [[ $1 != --sync ]]; then echo "control-exchange timing: exchange 1"; fi')
+        self.shell.out(script, COLLECTOR)
+        stderr = (out / "provider-cases" / "work-area-exhaustion" / "execute-stderr").read_text()
+        self.assertIn("x\ncontrol-exchange timing: exchange 1\n", stderr)
 
     def test_only_the_runtime_units_lines_count_as_timing_lines(self):
         case, stderr = self.timing_case(r'''
@@ -1093,7 +1113,10 @@ fi
         self.assertNotIn("forged by the workload", stderr)
 
     def test_a_failing_journal_read_leaves_no_file_behind_and_the_case_still_ends(self):
-        case, stderr = self.timing_case('if [[ $1 != --sync ]]; then exit 1; fi')
+        case, stderr = self.timing_case(
+            'if [[ $1 == --sync ]]; then exit 0; fi\n'
+            'if [[ "$*" == *pigloros-attempt* ]]; then echo "journal tail line"; else exit 1; fi')
+        self.assertIn("journal tail line\n", stderr)
         self.assertTrue(stderr.endswith("stager exit status 4\n"))
         self.assertEqual({path.name for path in case.iterdir()}, self.case_files())
 

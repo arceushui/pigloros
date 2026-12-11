@@ -790,11 +790,16 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   # journal lines or the stager's status line.
   cap_evidence "${dir}/execute-stderr" $((EVIDENCE_LIMIT - TIMING_LIMIT - JOURNAL_LIMIT - STATUS_LINE_LIMIT))
   journalctl --sync || true
-  # Only the runtime unit's own lines count as timing lines: a workload cannot forge them. awk reads
-  # the whole journal, so no upstream stage dies of a closed pipe, and keeps whole lines only.
+  # A cut noisy stderr may end mid-line: start the next block on a line of its own.
+  if [[ -n $(tail -c 1 "${dir}/execute-stderr") ]]; then
+    printf '\n' >>"${dir}/execute-stderr"
+  fi
+  # Only the runtime unit's own lines count as timing lines: another unit cannot forge them. awk
+  # reads the whole journal, so no upstream stage dies of a closed pipe, counts bytes (LC_ALL=C)
+  # and keeps whole lines only.
   timing="$({ journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
     --unit="${RUNTIME_UNIT}.service" || true; } \
-    | awk -v limit="${TIMING_LIMIT}" 'index($0, "control-exchange timing:") && count < 64 && bytes + length($0) + 1 <= limit { print; count++; bytes += length($0) + 1 }')"
+    | LC_ALL=C awk -v limit="${TIMING_LIMIT}" 'index($0, "control-exchange timing:") && count < 64 && bytes + length($0) + 1 <= limit { print; count++; bytes += length($0) + 1 }')"
   if [[ -n ${timing} ]]; then
     printf '%s\n' "${timing}" >>"${dir}/execute-stderr"
   fi
