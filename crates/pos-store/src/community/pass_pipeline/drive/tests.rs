@@ -1,7 +1,8 @@
 //! The Run-half driver over a real initialized domain.
 
 use pos_core::community_lifecycle::{
-    CommunityAbortReasonV1 as Reason, CommunityAbortV1, CommunityLifecycleErrorV1 as Error,
+    CommunityAbortReasonV1 as Reason, CommunityAbortV1, CommunityBudgetQuoteV1,
+    CommunityLifecycleErrorV1 as Error, CommunityOriginalProvenanceV1, CommunityScopeBindingV1,
 };
 use pos_core::AuthorityTrustRootSealV1;
 
@@ -14,7 +15,9 @@ use super::CommunityDrivenPassV1;
 use crate::community::pass_planner::{CommunityPassInstallationV1, CommunityPassRequestV1};
 use crate::community::pass_publish::tests::{publication, reference, Case, OPERATION};
 use crate::community::pass_record::CommunityPassStatusV1;
-use crate::community_initialization_fixture::{hash, target, Fallible, Roster, HORIZON};
+use crate::community_initialization_fixture::{
+    hash, metadata_authority, metadata_registry, other_timeline, target, Fallible, Roster, HORIZON,
+};
 
 const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition_root();
 
@@ -82,16 +85,23 @@ fn status(case: &Case<'_>) -> Option<CommunityPassStatusV1> {
     case.domain.world.domain.pass_status(target(), OPERATION)
 }
 
+fn live(case: &Case<'_>) -> bool {
+    case.domain.world.domain.pass_is_live(target(), OPERATION)
+}
+
 fn driven(result: Driven) -> Fallible<CommunityDrivenPassV1> {
     result?.ok_or_else(|| "a due pass".into())
 }
 
+fn run(case: &mut Case<'_>, worker: &mut CommunityFixtureWorkerV1) -> Fallible<Driven> {
+    drive(case, &Scene::standard(), worker, &mut || true)
+}
+
 #[test]
-fn a_due_pass_runs_every_member_and_hands_the_finish_side_its_facts() -> TestResult {
+fn a_due_pass_runs_every_member_and_the_facts_are_the_reserved_records() -> TestResult {
     scene(|case| {
         let mut worker = CommunityFixtureWorkerV1::new();
-        let result = drive(case, &Scene::standard(), &mut worker, &mut || true)?;
-        let pass = driven(result)?;
+        let pass = driven(run(case, &mut worker)?)?;
         let CommunityPassRunOutcomeV1::Workers(outputs) = pass.outcome else {
             return Err("workers".into());
         };
@@ -99,13 +109,30 @@ fn a_due_pass_runs_every_member_and_hands_the_finish_side_its_facts() -> TestRes
         let facts = pass.facts;
         assert_eq!(facts.timeline, target());
         assert_eq!(facts.reservation_operation_id, OPERATION);
+        let domain = &case.domain.world.domain;
+        let record = domain.pass_record(target(), OPERATION).ok_or("a record")?;
+        let reserved = &record.reserved;
+        assert_eq!(
+            CommunityBudgetQuoteV1::from_canonical_cbor(&facts.quote)?.digest(),
+            reserved.cbq1_digest
+        );
+        assert_eq!(
+            CommunityScopeBindingV1::from_canonical_cbor(&facts.scope_binding)?.digest(),
+            reserved.csb1_digest
+        );
+        assert_eq!(
+            CommunityOriginalProvenanceV1::from_canonical_cbor(&facts.provenance)?.digest(),
+            reserved.cpv1_digest
+        );
+        assert_eq!(facts.generation, reserved.reservation.pass_key.generation());
+        let state = domain.pass_states.get(&target()).ok_or("a state")?;
+        assert_eq!(facts.generation, state.generation);
+        assert_eq!(facts.selected_head, state.head);
+        assert!(facts.members == reserved.members);
         let indices: Vec<usize> = facts.members.iter().map(|m| m.roster_index).collect();
         assert_eq!(indices, [0, 1]);
-        assert!(!facts.quote.is_empty());
-        assert!(!facts.scope_binding.is_empty());
-        assert!(!facts.provenance.is_empty());
         assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
-        assert!(case.domain.world.domain.pass_is_live(target(), OPERATION));
+        assert!(live(case));
         Ok(())
     })
 }
@@ -115,7 +142,7 @@ fn a_failed_invocation_aborts_the_pass_and_the_facts_still_come_back() -> TestRe
     scene(|case| {
         let mut worker =
             CommunityFixtureWorkerV1::new().failing(0, CommunityFixtureFailureV1::Invocation);
-        let pass = driven(drive(case, &Scene::standard(), &mut worker, &mut || true)?)?;
+        let pass = driven(run(case, &mut worker)?)?;
         let CommunityPassRunOutcomeV1::Aborted(receipt) = pass.outcome else {
             return Err("an Abort".into());
         };
@@ -135,7 +162,7 @@ fn a_launch_refusal_aborts_the_pass_with_its_own_reason() -> TestResult {
     scene(|case| {
         let mut worker =
             CommunityFixtureWorkerV1::new().failing(0, CommunityFixtureFailureV1::Launch);
-        let pass = driven(drive(case, &Scene::standard(), &mut worker, &mut || true)?)?;
+        let pass = driven(run(case, &mut worker)?)?;
         let CommunityPassRunOutcomeV1::Aborted(receipt) = pass.outcome else {
             return Err("an Abort".into());
         };
@@ -146,12 +173,39 @@ fn a_launch_refusal_aborts_the_pass_with_its_own_reason() -> TestResult {
 }
 
 #[test]
-fn a_context_closing_failure_latches_the_context() -> TestResult {
+fn a_refused_abort_hands_back_the_facts_and_the_failures_and_ends_the_call() -> TestResult {
+    scene(|case| {
+        let mut denied = metadata_authority(&SEAL, metadata_registry(&SEAL)?, 0)?;
+        std::mem::swap(&mut case.domain.metadata, &mut denied);
+        let mut worker =
+            CommunityFixtureWorkerV1::new().failing(0, CommunityFixtureFailureV1::Invocation);
+        let pass = driven(run(case, &mut worker)?)?;
+        let CommunityPassRunOutcomeV1::AbortRefused(refusal) = pass.outcome else {
+            return Err("a refused Abort".into());
+        };
+        assert_eq!(refusal.error, Error::EvidenceUnavailable);
+        assert_eq!(refusal.failures.len(), 1);
+        assert_eq!(pass.facts.members.len(), 2);
+        assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
+        assert!(!live(case));
+        assert!(case.domain.world.domain.enter_context().is_ok());
+        Ok(())
+    })
+}
+
+#[test]
+fn a_context_closing_failure_latches_the_context_and_leaves_the_pass_live() -> TestResult {
     scene(|case| {
         let mut worker =
             CommunityFixtureWorkerV1::new().failing(1, CommunityFixtureFailureV1::ContextClosing);
-        let result = drive(case, &Scene::standard(), &mut worker, &mut || true)?;
+        let result = run(case, &mut worker)?;
         assert_eq!(result.err(), Some(Error::ContextClosed));
+        assert_eq!(status(case), Some(CommunityPassStatusV1::Reserved));
+        assert!(live(case));
+        let domain = &mut case.domain.world.domain;
+        domain.end_live_call(&SEAL, target(), OPERATION);
+        assert!(!domain.pass_is_live(target(), OPERATION));
+        assert_eq!(domain.enter_context().err(), Some(Error::ContextClosed));
         Ok(())
     })
 }
@@ -163,6 +217,90 @@ fn a_gate_that_is_lost_closes_the_context_before_any_member_runs() -> TestResult
         let result = drive(case, &Scene::standard(), &mut worker, &mut || false)?;
         assert_eq!(result.err(), Some(Error::ContextClosed));
         assert!(worker.invoked().is_empty());
+        assert_eq!(status(case), None);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_latched_context_refuses_before_anything_is_read() -> TestResult {
+    scene(|case| {
+        case.domain.world.domain.enter_context()?.latch();
+        let scene = Scene {
+            timeline: other_timeline(),
+            ..Scene::standard()
+        };
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &scene, &mut worker, &mut || true)?;
+        assert_eq!(result.err(), Some(Error::ContextClosed));
+        assert!(worker.invoked().is_empty());
+        assert_eq!(status(case), None);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_active_call_refuses_before_anything_is_read() -> TestResult {
+    scene(|case| {
+        let held = case.domain.world.domain.enter_context()?;
+        let scene = Scene {
+            timeline: other_timeline(),
+            ..Scene::standard()
+        };
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &scene, &mut worker, &mut || true)?;
+        assert_eq!(result.err(), Some(Error::OperationActive));
+        drop(held);
+        assert!(worker.invoked().is_empty());
+        assert_eq!(status(case), None);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_latched_context_wins_over_an_active_call() -> TestResult {
+    scene(|case| {
+        let held = case.domain.world.domain.enter_context()?;
+        held.latch();
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = run(case, &mut worker)?;
+        assert_eq!(result.err(), Some(Error::ContextClosed));
+        drop(held);
+        Ok(())
+    })
+}
+
+#[test]
+fn nothing_assembled_reserves_nothing_and_runs_no_member() -> TestResult {
+    scene(|case| {
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let world = &mut case.domain.world;
+        let result = world.domain.run_assembled(
+            &SEAL,
+            None,
+            CommunityPassAuthorityV1 {
+                lifecycle: &mut world.authority,
+                metadata: &mut case.domain.metadata,
+            },
+            (&mut worker, &mut || true),
+        );
+        assert!(matches!(result, Ok(None)));
+        assert!(worker.invoked().is_empty());
+        assert_eq!(status(case), None);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_timeline_with_no_selected_state_is_unavailable() -> TestResult {
+    scene(|case| {
+        let scene = Scene {
+            timeline: other_timeline(),
+            ..Scene::standard()
+        };
+        let mut worker = CommunityFixtureWorkerV1::new();
+        let result = drive(case, &scene, &mut worker, &mut || true)?;
+        assert_eq!(result.err(), Some(Error::EvidenceUnavailable));
         assert_eq!(status(case), None);
         Ok(())
     })
@@ -205,8 +343,8 @@ fn a_stale_request_is_refused_by_the_planner() -> TestResult {
 fn a_pass_left_reserved_refuses_the_next_call() -> TestResult {
     scene(|case| {
         let mut worker = CommunityFixtureWorkerV1::new();
-        driven(drive(case, &Scene::standard(), &mut worker, &mut || true)?)?;
-        let again = drive(case, &Scene::standard(), &mut worker, &mut || true)?;
+        driven(run(case, &mut worker)?)?;
+        let again = run(case, &mut worker)?;
         assert_eq!(again.err(), Some(Error::PassUnresolved));
         Ok(())
     })
