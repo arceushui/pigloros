@@ -20,13 +20,13 @@ use pos_core::{
     store::{AppendDedupScope, EventReadBounds, EventStore, PurgeOutcome, SeqRange},
     timeline::Timeline,
     AuthorityErrorV1, AuthorityPersistenceErrorV1, AuthorizationOutcomeV1, ConsentAppendPermit,
-    ConsentRevocationReservation, ConsentRevokedV1, CoreError, CorrelationId, ErasureHostErrorV1,
-    ErasureProtectedOperationV1, ErasureReferenceV1, ForkAdmissionHostCommandV1,
-    ForkAdmissionOperationResultV1, ForkAdmissionRecoveryProofV1, ForkAuthenticationPolicyV1,
-    ForkClassifierSourceV1, GatewayRevisionErrorV1, GatewayRevisionPortV1, Hash,
-    OwnTracksIngressInputV1, OwnTracksIngressRateKeyV1, PersistedAuthorityV1,
-    PipelineCommitReceiptV1, PipelineOutcomeV1, PreparedOwnTracksIngressV1, ProposedAction, Seq,
-    EVENT_TYPE_CONSENT_REVOKED_V1,
+    ConsentAuthority, ConsentRevocationReservation, ConsentRevokedV1, CoreError, CorrelationId,
+    ErasureHostErrorV1, ErasureProtectedOperationV1, ErasureReferenceV1,
+    ForkAdmissionHostCommandV1, ForkAdmissionOperationResultV1, ForkAdmissionRecoveryProofV1,
+    ForkAuthenticationPolicyV1, ForkClassifierSourceV1, GatewayRevisionErrorV1,
+    GatewayRevisionPortV1, Hash, OwnTracksIngressInputV1, OwnTracksIngressRateKeyV1,
+    PersistedAuthorityV1, PipelineCommitReceiptV1, PipelineOutcomeV1, PreparedOwnTracksIngressV1,
+    ProposedAction, Seq, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 #[cfg(test)]
 use pos_core::{
@@ -1828,10 +1828,28 @@ impl StoreExecutor {
         timeline: TimelineId,
         bounds: EventReadBounds,
     ) -> Result<ConsentCatchUp, StoreExecutorError> {
+        self.consent_catch_up(timeline, bounds, None).await
+    }
+    pub(crate) async fn read_fenced_consent_catch_up(
+        &self,
+        timeline: TimelineId,
+        bounds: EventReadBounds,
+        authority: ConsentAuthority,
+    ) -> Result<ConsentCatchUp, StoreExecutorError> {
+        self.consent_catch_up(timeline, bounds, Some(authority))
+            .await
+    }
+    async fn consent_catch_up(
+        &self,
+        timeline: TimelineId,
+        bounds: EventReadBounds,
+        authority: Option<ConsentAuthority>,
+    ) -> Result<ConsentCatchUp, StoreExecutorError> {
         submit!(self, |reply| Command::Action(Box::new(
             ConsentHistoryCommand {
                 timeline,
                 bounds,
+                authority,
                 reply
             }
         )))
@@ -3530,7 +3548,7 @@ fn execute_read_page_command(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod read_page_coverage_tests {
     use super::*;
-    use pos_core::{ConsentAuthority, ConsentAuthorityOriginV1, ErasureContainmentGateV1};
+    use pos_core::{ConsentAuthorityOriginV1, ErasureContainmentGateV1};
     use pos_store::memory::MemoryStore;
 
     fn page_range() -> SeqRange {

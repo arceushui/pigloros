@@ -245,6 +245,47 @@ impl SqliteStore {
             ConsentAuthorityOriginV1::Leased(_) => self.consent_permits.bind_gateway(permit),
         }
     }
+
+    /// Make the name of `timeline` unreadable as text on the store's own
+    /// connection, so a Timeline metadata read fails, for tests.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when the row cannot be written.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn plant_unreadable_timeline_name_for_test(
+        &self,
+        timeline: pos_core::TimelineId,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "UPDATE timelines SET name = X'FF' WHERE id = ?1",
+                [timeline.to_string()],
+            )
+            .map(drop)
+            .map_err(Self::into_storage_error)
+    }
+
+    /// Plant the lease generation row on the store's own connection, for tests.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when the row cannot be written, such as
+    /// when one is already planted.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn plant_consent_lease_generation_for_test(
+        &self,
+        generation: u32,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
+                 VALUES (1, 1, ?1)",
+                [i64::from(generation)],
+            )
+            .map(drop)
+            .map_err(Self::into_storage_error)
+    }
 }
 
 #[cfg(test)]
