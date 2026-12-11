@@ -234,20 +234,44 @@ fn signing_anchor_epoch(fixture: &Installed, request: &Request) -> Result<u64, C
     })
 }
 
+fn signing_key(fixture: &Installed) -> TestResult<Vec<u8>> {
+    Ok(fs::read(fixture.state_leaf().join("owner-signing-key.v1"))?)
+}
+
+fn enroll_without_signing(env: &mut SoftEnv, request: &Request) -> Result<(), CliError> {
+    Session::with(env, request, |env, session| {
+        let mut seams = session.root().seams();
+        enroll_subject(&mut seams, request.subject_id(), env.random(), || {
+            host::bridge(env)
+        })
+    })
+}
+
 #[test]
 fn a_second_subject_reuses_the_signing_identity_at_epoch_one() -> TestResult {
     let (fixture, subject) = Installed::with_second_subject()?;
     fixture.enroll()?;
-    let key = fs::read(fixture.state_leaf().join("owner-signing-key.v1"))?;
+    let key = signing_key(&fixture)?;
     let second = fixture.request_for(subject, Command::Enroll);
     assert_eq!(run(&mut fixture.env(), &second), Ok(()));
     assert_eq!(run(&mut fixture.env(), &second), Ok(()));
     assert_eq!(signing_anchor_epoch(&fixture, &second), Ok(1));
     let first = fixture.request(Command::Enroll, None);
     assert_eq!(signing_anchor_epoch(&fixture, &first), Ok(1));
-    assert_eq!(
-        fs::read(fixture.state_leaf().join("owner-signing-key.v1"))?,
-        key
-    );
+    assert_eq!(signing_key(&fixture).ok(), Some(key));
+    Ok(())
+}
+
+#[test]
+fn signing_is_anchored_at_epoch_one_after_the_first_data_epoch() -> TestResult {
+    let fixture = Installed::new()?;
+    let request = fixture.request(Command::Enroll, None);
+    assert_eq!(enroll_without_signing(&mut fixture.env(), &request), Ok(()));
+    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
+    assert_eq!(ledger_epochs(&fixture)?, vec![1, 2]);
+    assert_eq!(signing_anchor_epoch(&fixture, &request), Ok(1));
+    let key = signing_key(&fixture)?;
+    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
+    assert_eq!(signing_key(&fixture).ok(), Some(key));
     Ok(())
 }

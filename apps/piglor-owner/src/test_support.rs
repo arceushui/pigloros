@@ -350,9 +350,7 @@ impl Installed {
     pub fn with_second_subject() -> TestResult<(Self, EntityId)> {
         let fixture = Self::empty()?;
         let second = EntityId::new();
-        create_store(&fixture.store_path(), &[fixture.subject, second], true)?;
-        fixture.install()?;
-        fixture.write_state_leaf()?;
+        fixture.provision_owners(&[fixture.subject, second])?;
         Ok((fixture, second))
     }
 
@@ -390,6 +388,12 @@ impl Installed {
         if installed {
             self.install()?;
         }
+        self.write_state_leaf()
+    }
+
+    fn provision_owners(&self, owners: &[EntityId]) -> TestResult {
+        create_store(&self.store_path(), owners, true)?;
+        self.install()?;
         self.write_state_leaf()
     }
 

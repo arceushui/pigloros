@@ -16,9 +16,9 @@ const SIGNING_EPOCH: u64 = 1;
 /// Enroll the subject's key through the authenticator ceremony.
 ///
 /// The first enrollment of a store also registers the owner's signing
-/// identity at the store's signing epoch, `1`, before the ceremony, so that a refusal to
-/// register it enrolls nothing; a ceremony that then fails leaves only the
-/// registered identity, which a retry finds again.
+/// identity at the store's signing epoch, `1`, before the ceremony, so that a
+/// refusal to register it enrolls nothing; a ceremony that then fails leaves
+/// only the registered identity, which a retry finds again.
 ///
 /// # Errors
 /// Returns the refusal of the store, the subject lookup, the signing identity,
