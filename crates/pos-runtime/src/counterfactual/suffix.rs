@@ -337,14 +337,25 @@ impl CounterfactualSuffixFailureV1 {
         }
     }
 
-    /// The terminal code of a failure of the Tick's staging: the incomplete
-    /// graph, or else a `PluginFailure`.
+    /// The terminal code of a failure other than the two [`Self::code`]
+    /// answers itself: the incomplete graph, or else a `PluginFailure`.
+    ///
+    /// `code` handles `InvalidationConflict` and `AtomicCommitFailed` before it
+    /// delegates, so those two are listed here only to keep the match
+    /// exhaustive and are unreachable by construction.
     const fn staging_code(&self) -> CounterfactualTerminalErrorCodeV1 {
         match self {
             Self::DependencyGraphIncomplete(_) => {
                 CounterfactualTerminalErrorCodeV1::DependencyGraphIncomplete
             }
-            _ => CounterfactualTerminalErrorCodeV1::PluginFailure,
+            Self::PluginFailure
+            | Self::StagedTickRejected(_)
+            | Self::ReservedEventType
+            | Self::DependencyDeclarationRejected(_)
+            | Self::DriverDeclarationRejected(_)
+            | Self::FrontierBindingMismatch
+            | Self::InvalidationConflict(_)
+            | Self::AtomicCommitFailed => CounterfactualTerminalErrorCodeV1::PluginFailure,
         }
     }
 
