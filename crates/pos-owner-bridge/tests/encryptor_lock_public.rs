@@ -21,6 +21,8 @@ const LOCK: &str = "pigloros.subject-encryptor.v1.lock";
 const CASE: &str = "PIGLOROS_ENCRYPTOR_LOCK_PROBE";
 const DIRECTORY: &str = "PIGLOROS_ENCRYPTOR_LOCK_TEST_DIRECTORY";
 const MARKER: &str = "ENCRYPTOR_LOCK_PROBE_EXECUTED";
+const UNAVAILABLE: BridgeError = BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable);
+const COMPONENTS: [&str; 3] = [".local", "state", "pigloros"];
 
 fn probe(case: &str) -> TestResult<Command> {
     let mut command = Command::new(std::env::current_exe()?);
@@ -293,13 +295,9 @@ fn unsafe_leaf_permissions_and_creation_umask_fail_closed() -> TestResult {
     Ok(())
 }
 
-const UNAVAILABLE: BridgeError = BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable);
-
 fn home_fallback(home: &Path) -> PathBuf {
     home.join(".local").join("state").join("pigloros")
 }
-
-const COMPONENTS: [&str; 3] = [".local", "state", "pigloros"];
 
 fn acquire_home(home: &Path) -> TestResult {
     drop(SubjectEncryptorLock::acquire_under_home(home)?);

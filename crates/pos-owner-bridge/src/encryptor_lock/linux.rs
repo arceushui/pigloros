@@ -64,7 +64,7 @@ impl SubjectEncryptorLock {
         Self::acquire_beneath(test_directory, &[])
     }
 
-    /// Acquire the lock in the E16 fallback directory `<home>/.local/state/pigloros`.
+    /// Acquire the lock in the XDG fallback directory `<home>/.local/state/pigloros`.
     ///
     /// `home` must be an existing absolute directory; its own symlinks are
     /// followed as same-user authority. `.local`, `state` and the `pigloros`
