@@ -646,22 +646,18 @@ fn readback_property_matches(
         ROOT_IMAGE_POLICY => actual.value.code() == 1,
         EXTRA_FILE_DESCRIPTORS => match mode {
             ReadbackMatchMode::CodesOnly => actual.value.code() == 4,
-            ReadbackMatchMode::VerifiedValues => {
-                actual.value.code() == 4
-                    && matches!(
-                    (expected, &actual.value),
-                    (
-                        Some(DbusValue::DescriptorNames(expected)),
-                        DbusValue::StringArray(actual)
-                    ) if expected == actual
-                    )
-            }
+            ReadbackMatchMode::VerifiedValues => matches!(
+                (expected, &actual.value),
+                (
+                    Some(DbusValue::DescriptorNames(expected)),
+                    DbusValue::StringArray(actual)
+                ) if expected == actual
+            ),
         },
         name if STDIO_DESCRIPTORS.contains(&name) => match mode {
             ReadbackMatchMode::CodesOnly => actual.value.code() == 1,
             ReadbackMatchMode::VerifiedValues => {
-                actual.value.code() == 1
-                    && expected.is_some_and(|value| *value == DbusValue::Descriptor)
+                expected.is_some_and(|value| *value == DbusValue::Descriptor)
                     && actual.value == DbusValue::String(String::new())
             }
         },
