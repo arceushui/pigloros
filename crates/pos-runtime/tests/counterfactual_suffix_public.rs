@@ -4677,7 +4677,8 @@ fn structure(rows: &Declaration) -> Structure {
     (sorted(recorded_nodes), sorted(recorded_edges))
 }
 
-/// `rows` in a canonical order: digest order differs between worlds.
+/// `rows` sorted, so lists compare equal across worlds whose digests order
+/// differently.
 fn sorted<T: Ord>(mut rows: Vec<T>) -> Vec<T> {
     rows.sort();
     rows
