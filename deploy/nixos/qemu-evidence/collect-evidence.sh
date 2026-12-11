@@ -571,19 +571,31 @@ record_leftovers() { # FILE DEVICES_BEFORE
   rm -- "${devices}" "${found}" "${walk}"
 }
 
-# Copy stdin, at most LIMIT bytes: all of it when it fits, else its first quarter and the newest
-# bytes after that. A repeated line cannot push out the start of the stream.
-first_and_newest() { # LIMIT
-  local file first=$(($1 / 4))
-  file="$(mktemp)"
-  cat >"${file}"
-  if [[ $(stat -c %s "${file}") -le $1 ]]; then
-    cat "${file}"
+# The line between the kept start and the kept newest bytes of a stream that did not fit.
+CUT_MARKER=$'\n-- cut --\n'
+
+# Write FILE, at most LIMIT bytes: all of it when it fits, else its first quarter, CUT_MARKER and
+# the newest bytes after that, LIMIT bytes in all.
+write_first_and_newest() { # FILE LIMIT
+  local first=$(($2 / 4))
+  if [[ $(stat -c %s "$1") -le $2 ]]; then
+    cat "$1"
   else
-    head -c "${first}" "${file}"
-    tail -c $(($1 - first)) "${file}"
+    head -c "${first}" "$1"
+    printf '%s' "${CUT_MARKER}"
+    tail -c $(($2 - first - ${#CUT_MARKER})) "$1"
   fi
-  rm -- "${file}"
+}
+
+# Copy stdin, at most LIMIT bytes, so that a repeated line cannot push out the start of the stream.
+# The head and the newest bytes both need the whole stream, so it is buffered whole; the buffer is
+# removed whatever happens.
+first_and_newest() { # LIMIT
+  local file status=0
+  file="$(mktemp)" || return
+  { cat >"${file}" && write_first_and_newest "${file}" "$1"; } || status=$?
+  rm -f -- "${file}"
+  return "${status}"
 }
 
 # Keep at most EVIDENCE_LIMIT bytes of FILE. The judge reads execute-report whole, so it must fit;
