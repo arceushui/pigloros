@@ -20,7 +20,16 @@ from contextlib import redirect_stderr
 
 import check_qemu_closure_evidence as checker
 import provider_conformance_report as pcr1
-from test_provider_records import BINARY, CONTRACT, FEATURES, HCP1, expected_capability_digest, sdy1_bytes, signed, spm1_bytes
+from test_provider_records import (
+    BINARY,
+    CONTRACT,
+    FEATURES,
+    HCP1,
+    expected_capability_digest,
+    sdy1_bytes,
+    signed,
+    spm1_bytes,
+)
 from test_qemu_timeout_proof import record as encode_tme2
 
 

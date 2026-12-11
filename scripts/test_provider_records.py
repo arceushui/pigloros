@@ -43,6 +43,10 @@ def spm1_digest(spm1: bytes) -> bytes:
     return records.decode(spm1)[1]
 
 
+def sdy1_fields_of(sdy1: bytes) -> list:
+    return records.decode(sdy1)[0]
+
+
 def sdy1_bytes(spm1: bytes, binary: bytes = BINARY, request_id: bytes = REQUEST_ID) -> bytes:
     return signed("SDY1", ["SDY1", 1, request_id, spm1_digest(spm1), binary, HCP1, b"\x55" * 32, "runtime-key"])
 
@@ -75,11 +79,15 @@ class DecoderTests(unittest.TestCase):
             "trailing byte": b"\x01\x00",
             "text that is not UTF-8": b"\x61\xff",
             "array longer than the rest": b"\x83\x01",
-            "array deeper than the records": b"\x81" * (records.MAX_DEPTH + 2) + b"\x01",
+            "array deeper than the records": b"\x81" * (records.MAX_DEPTH + 1) + b"\x01",
         }
         for name, encoding in cases.items():
             with self.subTest(name), self.assertRaises(records.RecordError):
                 records.decode(encoding)
+
+    def test_nesting_to_the_depth_limit_is_accepted(self) -> None:
+        nested = b"\x81" * records.MAX_DEPTH + b"\x01"
+        self.assertEqual(records.decode(nested), [[[[1]]]])
 
 
 class SubjectTests(unittest.TestCase):
@@ -113,6 +121,7 @@ class SubjectTests(unittest.TestCase):
         self.refused(sdy1, sdy1)
         self.refused(spm1, spm1)
         self.refused(other([1, 2]), spm1)
+        self.refused(other([sdy1_fields_of(sdy1), b"\x00" * 32, b"\x00" * 64, b""]), spm1)
         self.refused(other([1, b"\x00" * 32, b"\x00" * 64]), spm1)
         self.refused(other([["SDY1", 1], b"\x00" * 31, b"\x00" * 64]), spm1)
         self.refused(other([["SDY1", 1], b"\x00" * 32, b"\x00" * 63]), spm1)
