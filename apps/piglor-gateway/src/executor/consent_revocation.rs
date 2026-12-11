@@ -1,17 +1,17 @@
 //! The Gateway's consent revocation port over the host's journal.
 
 use super::consent_history::{host_catch_up, ConsentCatchUp};
+use super::revocation_command::{refusal_to_core, request_of, revocation_draft, RevocationAppend};
 use super::{
     await_command_result, host_command_rejected, host_error_to_core, send_store_result,
-    CommandLifecycle, ExecutorState, ExecutorStore, RevocationAppend, StoreExecutor,
-    StoreExecutorError, WorkerCommandV1,
+    CommandLifecycle, ExecutorState, ExecutorStore, StoreExecutor, StoreExecutorError,
+    WorkerCommandV1, CONSENT_REVOCATION_ALREADY_RECORDED as ALREADY_RECORDED,
 };
 use crate::consent_read::history_entries;
 use pos_core::{
     store::EventReadBounds, ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1,
     ConsentGate, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, ConsentRevocationReservation,
-    ConsentRevokedV1, CoreError, CorrelationId, Event, EventDraft, EventId, Kind, TimelineId,
-    EVENT_TYPE_CONSENT_REVOKED_V1,
+    ConsentRevokedV1, CoreError, CorrelationId, Event, EventId, TimelineId,
 };
 use pos_runtime::{ConsentRevocationJournalV1, ErasureCommandSenderV1, ErasureExecutionHostV1};
 use pos_store::sqlite::consent_revocation_coordinator::{
@@ -45,7 +45,6 @@ struct HostPort<'a> {
     settled: Option<ConsentReservationV1>,
 }
 
-const ALREADY_RECORDED: &str = "consent revocation already recorded";
 const COMMITTED_ON_FROZEN: &str =
     "consent revocation committed but its event is unreadable on a frozen timeline";
 const NO_ACTIVE_GRANT: &str = "consent revocation did not name an active grant";
@@ -57,30 +56,6 @@ fn journal_of(
         .and_then(ErasureCommandSenderV1::consent_revocation_journal)
         .map_err(|_| Refusal::Indeterminate)
         .and_then(|journal| journal.ok_or(Refusal::Indeterminate))
-}
-
-fn revocation_draft(
-    pending: &PendingConsentRevocationV1,
-    correlation: Option<CorrelationId>,
-) -> Result<EventDraft, Refusal> {
-    let request = pending.request;
-    ConsentRevokedV1 {
-        subject_id: request.subject_id,
-        grantee_id: request.grantee_id,
-        grant_seq: request.grant_seq,
-        fence_seq: pending.requested_fence,
-    }
-    .encode()
-    .map_err(|_| Refusal::Corrupt)
-    .map(|payload| {
-        let mut draft = EventDraft::new(
-            request.subject_id,
-            Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1),
-            payload,
-        );
-        draft.correlation_id = correlation;
-        draft
-    })
 }
 
 fn catch_up_bounds() -> EventReadBounds {
@@ -292,26 +267,11 @@ fn catch_up_refusal(error: CoreError) -> Refusal {
     }
 }
 
-const fn authority_error(error: StoreAuthorityError) -> ConsentAuthorityErrorV1 {
-    match error {
-        StoreAuthorityError::LeaseFenced => ConsentAuthorityErrorV1::LeaseFenced,
-        StoreAuthorityError::Busy => ConsentAuthorityErrorV1::Busy,
-        StoreAuthorityError::Quarantined => ConsentAuthorityErrorV1::Quarantined,
-    }
-}
-
 const fn store_authority_error(error: ConsentAuthorityErrorV1) -> StoreAuthorityError {
     match error {
         ConsentAuthorityErrorV1::LeaseFenced => StoreAuthorityError::LeaseFenced,
         ConsentAuthorityErrorV1::Busy => StoreAuthorityError::Busy,
         ConsentAuthorityErrorV1::Quarantined => StoreAuthorityError::Quarantined,
-    }
-}
-
-fn refusal_to_core(refusal: Refusal) -> CoreError {
-    match refusal {
-        Refusal::Authority(error) => CoreError::ConsentAuthority(authority_error(error)),
-        other => CoreError::Storage(other.to_string()),
     }
 }
 
@@ -336,26 +296,19 @@ fn run_on_host(
     host: &mut ErasureExecutionHostV1,
     append: &RevocationAppend<'_>,
     generation: ConsentLeaseGenerationV1,
-) -> Result<Option<Vec<Event>>, CoreError> {
+) -> Result<Event, CoreError> {
     let mut port = host_port(
         host,
         append.authority,
         generation,
         (append.permit, append.correlation),
     );
-    let request = ConsentRevocationRequestV1 {
-        timeline: append.timeline,
-        subject_id: append.revocation.subject_id,
-        grantee_id: append.revocation.grantee_id,
-        grant_seq: append.revocation.grant_seq,
-    };
     let outcome = run_consent_revocation(
         &mut port,
-        &request,
+        &request_of(append),
         ConsentRevocationPublishedStateV1::Active,
     );
     port.reply(append.timeline, outcome, append.reservation)
-        .map(|event| Some(vec![event]))
 }
 
 fn unjournaled() -> CoreError {
@@ -371,7 +324,7 @@ fn unjournaled() -> CoreError {
 pub(super) fn journaled_revocation(
     store: &mut ExecutorStore,
     append: &RevocationAppend<'_>,
-) -> Result<Option<Vec<Event>>, CoreError> {
+) -> Result<Event, CoreError> {
     let generation = append
         .authority
         .origin()

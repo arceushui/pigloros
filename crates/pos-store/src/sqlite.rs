@@ -153,11 +153,9 @@ mod composition_fallback_registry_schema;
 pub mod consent_authority_fence;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod consent_revocation_checks;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_revocation_coordinator;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod consent_revocation_journal;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_revocation_types;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_revocation_writers;
@@ -6531,7 +6529,7 @@ impl EventStore for SqliteStore {
         })
     }
 
-    fn append_consent_revocation_bounded(
+    fn append_unshared_consent_revocation_bounded(
         &mut self,
         timeline: TimelineId,
         drafts: &[EventDraft],
@@ -27175,7 +27173,7 @@ mod coverage_entrypoints {
         let timeline = ok(append_store.create_timeline("owner-append"));
         let scope = AppendDedupScope::from_keyed_hash([121; 32]);
         let first_revocation = revocation_draft(subject, grantee, 1);
-        let committed = ok(append_store.append_consent_revocation_bounded(
+        let committed = ok(append_store.append_unshared_consent_revocation_bounded(
             timeline.id(),
             std::slice::from_ref(&first_revocation),
             permit,
@@ -27198,7 +27196,7 @@ mod coverage_entrypoints {
         ok(existing_owner.bind_consent_authority(permit));
         let existing_timeline = ok(existing_owner.create_timeline("existing-owner"));
         for fence_seq in [1, 2] {
-            ok(existing_owner.append_consent_revocation_bounded(
+            ok(existing_owner.append_unshared_consent_revocation_bounded(
                 existing_timeline.id(),
                 std::slice::from_ref(&revocation_draft(subject, grantee, fence_seq)),
                 permit,
@@ -27229,7 +27227,7 @@ mod coverage_entrypoints {
         ok(owner_tx_error
             .conn
             .execute_batch("DROP TABLE timeline_owners"));
-        expect_err(owner_tx_error.append_consent_revocation_bounded(
+        expect_err(owner_tx_error.append_unshared_consent_revocation_bounded(
             owner_tx_timeline.id(),
             std::slice::from_ref(&revocation),
             permit,
@@ -27244,13 +27242,15 @@ mod coverage_entrypoints {
             "CREATE TRIGGER deny_timeline_owner BEFORE INSERT ON timeline_owners
              BEGIN SELECT RAISE(ABORT, 'owner write denied'); END",
         ));
-        expect_err(owner_write_error.append_consent_revocation_bounded(
-            owner_write_timeline.id(),
-            std::slice::from_ref(&revocation),
-            permit,
-            1,
-            scope,
-        ));
+        expect_err(
+            owner_write_error.append_unshared_consent_revocation_bounded(
+                owner_write_timeline.id(),
+                std::slice::from_ref(&revocation),
+                permit,
+                1,
+                scope,
+            ),
+        );
     }
 
     #[test]
@@ -27429,13 +27429,15 @@ mod coverage_entrypoints {
         ok(cleanup_write_error
             .conn
             .execute_batch("DROP TABLE pending_append_identity_cleanup"));
-        expect_err(cleanup_write_error.append_consent_revocation_bounded(
-            cleanup_timeline.id(),
-            std::slice::from_ref(&revocation),
-            permit,
-            1,
-            AppendDedupScope::from_keyed_hash([122; 32]),
-        ));
+        expect_err(
+            cleanup_write_error.append_unshared_consent_revocation_bounded(
+                cleanup_timeline.id(),
+                std::slice::from_ref(&revocation),
+                permit,
+                1,
+                AppendDedupScope::from_keyed_hash([122; 32]),
+            ),
+        );
 
         let scope = AppendDedupScope::from_keyed_hash([123; 32]);
         let mut remove_error = tests::new_store();
@@ -27532,7 +27534,7 @@ mod coverage_entrypoints {
             pos_core::timeline::TimelineMeta::root_owned("pre-owned-consent", subject),
         ));
         ok(owned.bind_consent_authority(permit));
-        ok(owned.append_consent_revocation_bounded(
+        ok(owned.append_unshared_consent_revocation_bounded(
             timeline.id(),
             std::slice::from_ref(&revocation_draft(subject, EntityId::new(), 1)),
             permit,

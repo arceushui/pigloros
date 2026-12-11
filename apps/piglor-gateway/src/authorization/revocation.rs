@@ -127,6 +127,31 @@ impl ConsentRevocationV1 {
     }
 }
 
+/// The consent `consent_ref` of `actor`, unless `revocation_key` already
+/// revoked another consent.
+fn keyed_consent(
+    consents: &GatewayConsentsV1,
+    (actor, consent_ref): (EntityId, EventId),
+    revocation_key: CorrelationId,
+) -> Result<GatewayConsentV1, GatewayError> {
+    let keyed = consents.disclosed().iter().find(|consent| {
+        consent
+            .revocation()
+            .is_some_and(|revocation| revocation.key() == Some(revocation_key))
+    });
+    // A key that revoked another consent, and a consent the acting
+    // entity is not a party to, are refused before anything is recorded.
+    keyed
+        .is_none_or(|keyed| keyed.consent_ref() == consent_ref)
+        .then_some(())
+        .ok_or(GatewayError::IngressConflict)
+        .and_then(|()| {
+            consents
+                .named_for(actor, consent_ref)
+                .ok_or(GatewayError::ResourceUnavailable)
+        })
+}
+
 impl Gateway {
     /// The consent `consent_ref` of the acting Principal as the decision of
     /// `permit` pinned it, when the decision's actor is its subject or
@@ -215,22 +240,7 @@ impl Gateway {
         let _fence = authorization.exclusive_fence().await;
         let (consents, principal) = self.current_consents(&authorization).await?;
         let revocation_key = revocation_key(principal, actor, key);
-        let keyed = consents.disclosed().iter().find(|consent| {
-            consent
-                .revocation()
-                .is_some_and(|revocation| revocation.key() == Some(revocation_key))
-        });
-        // A key that revoked another consent, and a consent the acting
-        // entity is not a party to, are refused before anything is recorded.
-        let consent = keyed
-            .is_none_or(|keyed| keyed.consent_ref() == consent_ref)
-            .then_some(())
-            .ok_or(GatewayError::IngressConflict)
-            .and_then(|()| {
-                consents
-                    .named_for(actor, consent_ref)
-                    .ok_or(GatewayError::ResourceUnavailable)
-            })?;
+        let consent = keyed_consent(&consents, (actor, consent_ref), revocation_key)?;
         if let Some(revocation) = consent.revocation() {
             return self
                 .revocation_json(consents.timeline(), principal, consent_ref, revocation)
@@ -242,7 +252,7 @@ impl Gateway {
         if !matches!(self.store.produced_under(None).await, Ok(Some(_))) {
             return Err(GatewayError::AuthorizationEvidenceUnavailable);
         }
-        let event = self
+        let issued = self
             .issue_keyed_consent_revocation(
                 &consents.timeline().to_string(),
                 pos_core::ConsentRevokedV1 {
@@ -253,7 +263,15 @@ impl Gateway {
                 },
                 Some(revocation_key),
             )
-            .await?;
+            .await;
+        let event = match issued {
+            Err(GatewayError::ConsentRevocationAlreadyRecorded) => {
+                return self
+                    .original_revocation(&authorization, (actor, consent_ref))
+                    .await;
+            }
+            other => other?,
+        };
         // The pinned consents are recomposed before the fence is released.
         // The consent was unrevoked under the fence, so the appended Event is
         // its revocation, at the Event's sequence.
@@ -269,6 +287,23 @@ impl Gateway {
         refreshed
             .and(recorded)
             .map(ConsentRevocationOutcomeV1::Recorded)
+    }
+
+    /// The original revocation of the consent `consent_ref` of `actor`, which
+    /// a concurrent revocation recorded before this request's own could.
+    async fn original_revocation(
+        &self,
+        authorization: &GatewayAuthorization,
+        (actor, consent_ref): (EntityId, EventId),
+    ) -> Result<ConsentRevocationOutcomeV1, GatewayError> {
+        let (consents, principal) = self.current_consents(authorization).await?;
+        let revocation = consents
+            .named_for(actor, consent_ref)
+            .and_then(|consent| consent.revocation())
+            .ok_or(GatewayError::AuthorizationEvidenceUnavailable)?;
+        self.revocation_json(consents.timeline(), principal, consent_ref, revocation)
+            .await
+            .map(ConsentRevocationOutcomeV1::Original)
     }
 
     /// The `ConsentRevocation` of the consent `consent_ref` of `principal`,

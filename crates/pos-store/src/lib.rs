@@ -1812,7 +1812,7 @@ mod tests {
         let permit = authority.serving_append_permit().test_ok();
         let scope = AppendDedupScope::from_keyed_hash([2; 32]);
         let missing = store
-            .append_consent_revocation_bounded(timeline.id(), &[draft], permit, 1, scope)
+            .append_unshared_consent_revocation_bounded(timeline.id(), &[draft], permit, 1, scope)
             .test_err();
         assert!(missing.to_string().contains("not bound"));
 

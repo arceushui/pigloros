@@ -3088,7 +3088,7 @@ fn append_consent(store: &mut dyn Harness, timeline: TimelineId, first_seq: u64)
     let scope = AppendDedupScope::from_keyed_hash([52; 32]);
     let permit = ok(authority.serving_append_permit());
     let appended =
-        ok(store.append_consent_revocation_bounded(timeline, &consent, permit, 10, scope));
+        ok(store.append_unshared_consent_revocation_bounded(timeline, &consent, permit, 10, scope));
     assert_eq!(appended.as_ref().map(Vec::len), Some(1));
 }
 

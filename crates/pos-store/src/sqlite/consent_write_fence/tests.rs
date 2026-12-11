@@ -75,7 +75,7 @@ fn append(
 ) -> Result<Option<Vec<pos_core::Event>>, CoreError> {
     let draft = revocation_draft().map_err(|error| CoreError::Storage(error.to_string()))?;
     let scope = AppendDedupScope::from_keyed_hash([7; 32]);
-    store.append_consent_revocation_bounded(timeline, &[draft], permit, 10, scope)
+    store.append_unshared_consent_revocation_bounded(timeline, &[draft], permit, 10, scope)
 }
 
 fn is_fenced(result: &Result<Option<Vec<pos_core::Event>>, CoreError>) -> bool {

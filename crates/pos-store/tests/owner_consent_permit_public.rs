@@ -120,7 +120,7 @@ fn an_owner_bound_store_refuses_gateway_consent_appends() -> TestResult {
             revocation.encode()?,
         );
         let refusal = store
-            .append_consent_revocation_bounded(
+            .append_unshared_consent_revocation_bounded(
                 timeline.id(),
                 std::slice::from_ref(&draft),
                 ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)

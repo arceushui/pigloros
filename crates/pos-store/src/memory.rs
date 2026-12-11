@@ -6099,7 +6099,7 @@ impl EventStore for MemoryStore {
         })
     }
 
-    fn append_consent_revocation_bounded(
+    fn append_unshared_consent_revocation_bounded(
         &mut self,
         timeline: TimelineId,
         drafts: &[EventDraft],
@@ -14944,7 +14944,7 @@ mod coverage_entrypoints {
         let permit = ok(authority.serving_append_permit());
         ok(store.bind_consent_authority(permit));
         let consent_scope = AppendDedupScope::from_keyed_hash([101; 32]);
-        let appended = ok(store.append_consent_revocation_bounded(
+        let appended = ok(store.append_unshared_consent_revocation_bounded(
             timeline.id(),
             std::slice::from_ref(&draft),
             permit,

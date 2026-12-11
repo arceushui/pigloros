@@ -3,11 +3,12 @@ use crate::consent_read::fixtures::{
     grant_payload, new_ledger, plant_fence_row, policy, signer, FenceRow, Signer, FROZEN_ROW,
     OWNER, UNREADABLE_ROW,
 };
-use crate::executor::{append_consent_revocation_events, publish_revocation};
+use crate::executor::revocation_command::{publish_revocation, revoke_on_store};
 use pos_core::{
     AppendDedupScope, CanonicalBytes, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
     ConsentError, ConsentGrantPolicyV1, ConsentPermanentRefusalV1, ConsentRevocationReservation,
-    EntityId, ErasureRecoveryLimitsV1, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EntityId, ErasureRecoveryLimitsV1, EventDraft, Kind, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
 use std::cell::RefCell;
@@ -213,7 +214,7 @@ async fn send(
     (revocation, reservation): (ConsentRevokedV1, ConsentRevocationReservation),
 ) -> Revoked {
     executor
-        .append_consent_revocation(
+        .revoke_consent(
             world.timeline,
             (revocation, Some(CorrelationId::new())),
             scope(),
@@ -346,10 +347,7 @@ async fn a_foreign_permit_is_fenced_and_leaves_the_row_pending() {
     assert_eq!(world.revoked_events(), 0);
 }
 
-fn dispatch(
-    store: &mut ExecutorStore,
-    authority: &ConsentAuthority,
-) -> Result<Option<Vec<Event>>, CoreError> {
+fn dispatch(store: &mut ExecutorStore, authority: &ConsentAuthority) -> Result<Event, CoreError> {
     let (subject, grantee, timeline) = (EntityId::new(), EntityId::new(), TimelineId::new());
     let _token = authority.record_grant_on_timeline(timeline, &policy(subject, grantee, 1));
     let revocation = ConsentRevokedV1 {
@@ -361,13 +359,12 @@ fn dispatch(
     let reservation = RefCell::new(ok(
         authority.begin_revocation_on_timeline(timeline, &revocation)
     ));
-    append_consent_revocation_events(
+    revoke_on_store(
         store,
         &RevocationAppend {
             timeline,
             revocation: &revocation,
             correlation: None,
-            drafts: &[],
             permit: ok(authority.serving_append_permit()),
             maximum: 10,
             cleanup_scope: scope(),
@@ -401,7 +398,7 @@ fn a_leased_authority_on_a_generic_store_is_refused_not_downgraded() {
 fn frozen_run(
     world: &World,
     row: Option<FenceRow>,
-) -> (Result<Option<Vec<Event>>, CoreError>, ConsentAuthority) {
+) -> (Result<Event, CoreError>, ConsentAuthority) {
     let authority = leased();
     let permit = ok(authority.serving_append_permit());
     let mut host = world.bound_host(permit);
@@ -416,7 +413,6 @@ fn frozen_run(
             timeline: world.timeline,
             revocation: &revocation,
             correlation: None,
-            drafts: &[],
             permit,
             maximum: 10,
             cleanup_scope: scope(),
@@ -567,7 +563,7 @@ async fn a_grant_the_store_does_not_hold_is_dropped_from_the_authority() {
         permit,
     ));
     let result = executor
-        .append_consent_revocation(
+        .revoke_consent(
             world.timeline,
             (revocation.clone(), None),
             scope(),
@@ -992,7 +988,7 @@ async fn memory_observation() -> (Kind, u64, bool) {
         .begin_revocation_on_timeline(memory.timeline, &memory.revocation));
     let result = memory
         .executor
-        .append_consent_revocation(
+        .revoke_consent(
             memory.timeline,
             (memory.revocation.clone(), None),
             scope(),

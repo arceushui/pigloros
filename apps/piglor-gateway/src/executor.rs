@@ -14,7 +14,7 @@ use crate::{
 };
 use pos_core::{
     clock::WallTime,
-    event::{Event, EventDraft, Kind},
+    event::{Event, EventDraft},
     geo_admission::{GeoLocationAdmissionOutcome, GeoLocationAdmissionRequestV1},
     ids::{EntityId, EventId, TimelineId},
     store::{AppendDedupScope, EventReadBounds, EventStore, PurgeOutcome, SeqRange},
@@ -26,7 +26,7 @@ use pos_core::{
     ForkAuthenticationPolicyV1, ForkClassifierSourceV1, GatewayRevisionErrorV1,
     GatewayRevisionPortV1, Hash, OwnTracksIngressInputV1, OwnTracksIngressRateKeyV1,
     PersistedAuthorityV1, PipelineCommitReceiptV1, PipelineOutcomeV1, PreparedOwnTracksIngressV1,
-    ProposedAction, Seq, EVENT_TYPE_CONSENT_REVOKED_V1,
+    ProposedAction, Seq,
 };
 #[cfg(test)]
 use pos_core::{
@@ -63,6 +63,7 @@ pub mod consent_history;
 
 use action_admission::GatewayActionAdmission;
 use consent_history::{ConsentCatchUp, ConsentHistoryCommand};
+use revocation_command::RevokeConsentCommand;
 
 /// The verified history of the consent Timeline `timeline` as read through
 /// `host`.
@@ -76,6 +77,9 @@ pub(crate) fn host_consent_history(
 ) -> Result<Vec<crate::consent_read::ConsentHistoryItem>, CoreError> {
     consent_history::host_history(host, timeline, bounds)
 }
+
+/// The refusal of a revocation whose grant another revocation already recorded.
+pub(crate) const CONSENT_REVOCATION_ALREADY_RECORDED: &str = "consent revocation already recorded";
 
 pub(crate) const QUEUE_CAPACITY: usize = 64;
 pub(crate) const RESERVED_WRITE_CAPACITY: usize = 8;
@@ -104,6 +108,7 @@ pub mod consent_revocation;
 pub mod decision_preview;
 pub mod erasure;
 pub mod projection;
+mod revocation_command;
 pub mod scenario_room;
 pub mod simulated_action;
 pub mod subject_export;
@@ -500,16 +505,6 @@ enum Command {
     },
     /// A boxed Write-class command that owns its execution and expiry.
     Action(Box<dyn WorkerCommandV1>),
-    AppendConsentRevocation {
-        timeline: TimelineId,
-        revocation: (ConsentRevokedV1, Option<CorrelationId>),
-        cleanup_scope: AppendDedupScope,
-        permit: ConsentAppendPermit,
-        maximum: u64,
-        reservation: ConsentRevocationReservation,
-        authority: ConsentAuthority,
-        reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
-    },
     #[cfg(test)]
     AppendIdentified {
         timeline: TimelineId,
@@ -1909,7 +1904,7 @@ impl StoreExecutor {
         }
         await_command_result(self, result, lifecycle, deadline).await
     }
-    pub(crate) async fn append_consent_revocation(
+    pub(crate) async fn revoke_consent(
         &self,
         timeline: TimelineId,
         revocation: (ConsentRevokedV1, Option<CorrelationId>),
@@ -1919,16 +1914,18 @@ impl StoreExecutor {
         reservation: ConsentRevocationReservation,
         authority: ConsentAuthority,
     ) -> Result<Event, StoreExecutorError> {
-        submit!(self, |reply| Command::AppendConsentRevocation {
-            timeline,
-            revocation,
-            cleanup_scope,
-            permit,
-            maximum,
-            reservation,
-            authority,
-            reply,
-        })
+        submit!(self, |reply| Command::Action(Box::new(
+            RevokeConsentCommand {
+                timeline,
+                revocation,
+                cleanup_scope,
+                permit,
+                maximum,
+                reservation,
+                authority,
+                reply,
+            }
+        )))
     }
     #[cfg(test)]
     pub(crate) async fn timeline(
@@ -3185,12 +3182,6 @@ fn expire_command_impl(command: Command) {
             drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
         }
         Command::Action(command) => command.expire_unrun(),
-        Command::AppendConsentRevocation {
-            reservation, reply, ..
-        } => {
-            let _was_pending = reservation.abort_durable();
-            drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
-        }
         #[cfg(test)]
         Command::AppendIdentified { reply, .. } => {
             drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
@@ -3361,9 +3352,6 @@ fn execute_command_impl(state: &mut ExecutorState, command: Command) -> CommandE
             reply,
         } => execute_append_command(state, timeline, &drafts, maximum, reply),
         Command::Action(command) => command.run_on_worker(state),
-        command @ Command::AppendConsentRevocation { .. } => {
-            execute_append_consent_revocation_command_from_command(state, command);
-        }
         #[cfg(test)]
         Command::AppendIdentified {
             timeline,
@@ -3998,195 +3986,6 @@ fn host_action_error(error: ErasureHostErrorV1) -> ActionCommandError {
     ActionCommandError::Executor(StoreExecutorError::Store(host_error_to_core(error)))
 }
 
-fn execute_append_consent_revocation_command_from_command(
-    state: &mut ExecutorState,
-    command: Command,
-) {
-    if let Command::AppendConsentRevocation {
-        timeline,
-        revocation,
-        cleanup_scope,
-        permit,
-        maximum,
-        reservation,
-        authority,
-        reply,
-    } = command
-    {
-        execute_append_consent_revocation_command(
-            state,
-            timeline,
-            &revocation,
-            cleanup_scope,
-            permit,
-            maximum,
-            (reservation, &authority),
-            reply,
-        );
-    }
-}
-
-struct RevocationAppend<'a> {
-    timeline: TimelineId,
-    #[cfg(all(target_os = "linux", test))]
-    revocation: &'a ConsentRevokedV1,
-    #[cfg(all(target_os = "linux", test))]
-    correlation: Option<CorrelationId>,
-    drafts: &'a [EventDraft],
-    permit: ConsentAppendPermit,
-    maximum: u64,
-    cleanup_scope: AppendDedupScope,
-    authority: &'a ConsentAuthority,
-    #[cfg(all(target_os = "linux", test))]
-    reservation: &'a std::cell::RefCell<ConsentRevocationReservation>,
-}
-
-fn append_consent_revocation_events(
-    store: &mut ExecutorStore,
-    append: &RevocationAppend<'_>,
-) -> Result<Option<Vec<Event>>, CoreError> {
-    if append.authority.origin().generation().is_some() {
-        #[cfg(all(target_os = "linux", test))]
-        return consent_revocation::journaled_revocation(store, append);
-        #[cfg(not(all(target_os = "linux", test)))]
-        return Err(CoreError::Storage(
-            "a leased consent authority has no journaled revocation path in this build".to_owned(),
-        ));
-    }
-    let RevocationAppend {
-        timeline,
-        drafts,
-        permit,
-        maximum,
-        cleanup_scope,
-        ..
-    } = *append;
-    store.execute(
-        |host| {
-            host.command_sender().and_then(|mut sender| {
-                sender.append_consent_revocation_bounded(
-                    timeline,
-                    drafts,
-                    permit,
-                    maximum,
-                    cleanup_scope,
-                )
-            })
-        },
-        |store| {
-            store.append_consent_revocation_bounded(
-                timeline,
-                drafts,
-                permit,
-                maximum,
-                cleanup_scope,
-            )
-        },
-    )
-}
-
-fn publish_revocation(
-    reservation: ConsentRevocationReservation,
-    authority: &ConsentAuthority,
-    timeline: TimelineId,
-    revocation: &ConsentRevokedV1,
-    event_seq: u64,
-) -> Result<(), pos_core::ConsentError> {
-    reservation.commit_durable().or_else(|_| {
-        let committed = ConsentRevokedV1 {
-            fence_seq: event_seq,
-            ..*revocation
-        };
-        authority.record_revocation_on_timeline(timeline, &committed)
-    })
-}
-
-fn execute_append_consent_revocation_command(
-    state: &mut ExecutorState,
-    timeline: TimelineId,
-    (revocation, correlation): &(ConsentRevokedV1, Option<CorrelationId>),
-    cleanup_scope: AppendDedupScope,
-    permit: ConsentAppendPermit,
-    maximum: u64,
-    (reservation, authority): (ConsentRevocationReservation, &ConsentAuthority),
-    reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
-) {
-    let reservation = std::cell::RefCell::new(reservation);
-    let head = state.store.protected_logical_head(timeline);
-    let result = head
-        .and_then(|head| {
-            if revocation.fence_seq != head.as_u64().saturating_add(1) {
-                return Err(CoreError::Storage(
-                    "consent revocation fence mismatch".to_owned(),
-                ));
-            }
-            revocation
-                .encode()
-                .map_err(|error| CoreError::Storage(error.to_string()))
-        })
-        .and_then(|payload| {
-            let mut draft = EventDraft::new(
-                revocation.subject_id,
-                Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1),
-                payload,
-            );
-            draft.correlation_id = *correlation;
-            append_consent_revocation_events(
-                &mut state.store,
-                &RevocationAppend {
-                    timeline,
-                    #[cfg(all(target_os = "linux", test))]
-                    revocation,
-                    #[cfg(all(target_os = "linux", test))]
-                    correlation: *correlation,
-                    drafts: &[draft],
-                    permit,
-                    maximum,
-                    cleanup_scope,
-                    authority,
-                    #[cfg(all(target_os = "linux", test))]
-                    reservation: &reservation,
-                },
-            )
-        })
-        .and_then(|events| {
-            events.ok_or_else(|| CoreError::Storage("event limit reached".to_owned()))
-        })
-        .map(|mut events| events.remove(0));
-    settle_revocation(
-        result,
-        reservation.into_inner(),
-        (authority, timeline, revocation),
-        reply,
-    );
-}
-
-fn settle_revocation(
-    result: Result<Event, CoreError>,
-    reservation: ConsentRevocationReservation,
-    (authority, timeline, revocation): (&ConsentAuthority, TimelineId, &ConsentRevokedV1),
-    reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
-) {
-    match result {
-        Ok(event) => match publish_revocation(
-            reservation,
-            authority,
-            timeline,
-            revocation,
-            event.seq.as_u64(),
-        ) {
-            Ok(()) => drop(reply.send(Ok(event))),
-            Err(_) => drop(reply.send(Err(StoreExecutorError::Store(CoreError::Storage(
-                "consent revocation session disappeared after append".to_owned(),
-            ))))),
-        },
-        Err(error) => {
-            let _was_pending = reservation.abort_durable();
-            drop(reply.send(Err(StoreExecutorError::Store(error))));
-        }
-    }
-}
-
 #[cfg(test)]
 fn execute_append_identified_command(
     state: &mut ExecutorState,
@@ -4289,10 +4088,10 @@ mod tests {
 
     use super::ActionAttemptRequest;
     use super::{
-        execute_admit_action_command, execute_append_command,
-        execute_append_consent_revocation_command, prepare_owntracks_ingress, ActionCommand,
-        ActionCommandContext, ActionCommandError, AuthorizedActionContext, Command, ExecutorState,
-        ExecutorStore, GatewayExecutorStore, OwnTracksRateLimiter,
+        execute_admit_action_command, execute_append_command, prepare_owntracks_ingress,
+        ActionCommand, ActionCommandContext, ActionCommandError, AuthorizedActionContext, Command,
+        ExecutorState, ExecutorStore, GatewayExecutorStore, OwnTracksRateLimiter,
+        RevokeConsentCommand, WorkerCommandV1,
     };
     use crate::authorization::{
         test_authorization_for, GatewayAuthorizationDecision, GatewayAuthorizationRequest,
@@ -4661,16 +4460,17 @@ mod tests {
             },
         };
         let (reply, result) = tokio::sync::oneshot::channel();
-        execute_append_consent_revocation_command(
-            &mut state,
+        Box::new(RevokeConsentCommand {
             timeline,
-            &(revocation, None),
-            AppendDedupScope::from_keyed_hash([0; 32]),
-            crate::serving_permit(&authority),
-            10,
-            (reservation, &authority),
+            revocation: (revocation, None),
+            cleanup_scope: AppendDedupScope::from_keyed_hash([0; 32]),
+            permit: crate::serving_permit(&authority),
+            maximum: 10,
+            reservation,
+            authority: authority.clone(),
             reply,
-        );
+        })
+        .run_on_worker(&mut state);
         assert!(matches!(
             result.blocking_recv().test_ok()?,
             Err(super::StoreExecutorError::Store(CoreError::Storage(message)))
@@ -5496,7 +5296,7 @@ mod tests {
             .test_ok()
             .test_value();
         assert_expired(
-            Command::AppendConsentRevocation {
+            Command::Action(Box::new(RevokeConsentCommand {
                 timeline,
                 revocation: (revocation, None),
                 cleanup_scope: AppendDedupScope::from_keyed_hash([0; 32]),
@@ -5505,7 +5305,7 @@ mod tests {
                 reservation,
                 authority: authority.clone(),
                 reply,
-            },
+            })),
             receiver,
         );
     }
@@ -5559,7 +5359,7 @@ mod tests {
             let (executor, authority) = (executor.clone(), authority.clone());
             async move {
                 executor
-                    .append_consent_revocation(
+                    .revoke_consent(
                         timeline,
                         (revocation, None),
                         AppendDedupScope::from_keyed_hash([0; 32]),

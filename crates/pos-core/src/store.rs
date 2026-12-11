@@ -543,7 +543,7 @@ pub trait EventStore: Send {
     /// Concrete adapters should reject a second, different binding and reject
     /// consent appends until one is installed.  The default keeps third-party
     /// adapters source-compatible; such adapters must still enforce their own
-    /// host boundary before overriding [`Self::append_consent_revocation_bounded`].
+    /// host boundary before overriding [`Self::append_unshared_consent_revocation_bounded`].
     ///
     /// # Errors
     /// Returns a binding error when the adapter rejects the supplied authority.
@@ -634,10 +634,14 @@ pub trait EventStore: Send {
     ///
     /// A committed revocation is always restart-visible to cleanup recovery.
     ///
+    /// This is the append of the unshared, in-memory revocation port only. It
+    /// keeps no journal and takes no lease generation; a leased authority
+    /// revokes through the host's journal instead.
+    ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the backend does not implement the
     /// atomic revocation-and-marker boundary.
-    fn append_consent_revocation_bounded(
+    fn append_unshared_consent_revocation_bounded(
         &mut self,
         _timeline: TimelineId,
         _drafts: &[EventDraft],
@@ -2686,7 +2690,7 @@ mod tests {
             .to_string()
             .contains("atomic bounded append"));
         let err = store
-            .append_consent_revocation_bounded(
+            .append_unshared_consent_revocation_bounded(
                 id,
                 &[],
                 ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
