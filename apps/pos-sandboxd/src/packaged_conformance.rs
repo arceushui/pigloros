@@ -57,6 +57,8 @@ const STAGE_MODE: &str = "stage";
 
 /// The first argument that selects the execute mode (see `execute`).
 const EXECUTE_MODE: &str = "execute";
+/// The first argument that selects the describe mode (see `describe`).
+const DESCRIBE_MODE: &str = "describe";
 /// The first argument that selects production endpoint recovery.
 const RECOVER_ENDPOINTS_MODE: &str = "recover-endpoints";
 
@@ -121,6 +123,9 @@ pub enum ConformanceError {
          --provider-death|--qualify|--revoke-running|--revoked-admission|--signal-adapter]"
     )]
     ExecuteUsage,
+    /// The describe arguments are not an export directory and a provider process.
+    #[error("usage: pos-sandboxd-conformance describe EXPORT_DIRECTORY MAIN_PID")]
+    DescribeUsage,
     /// The endpoint-recovery mode has unexpected arguments.
     #[error("usage: pos-sandboxd-conformance recover-endpoints")]
     RecoverEndpointsUsage,
@@ -334,7 +339,7 @@ where
 }
 
 /// Run the stager when `arguments` start with `stage`, the execute mode
-/// when they start with `execute`, and one case (see [`run`]) otherwise.
+/// when they start with `execute`, the describe mode when they start with `describe`, and one case (see [`run`]) otherwise.
 ///
 /// The stager (the `stage` module) stages the installation for a composed
 /// provider runtime and holds it until `control` ends. The execute mode (the
@@ -376,6 +381,7 @@ enum Mode {
 enum SynchronousMode {
     Stage,
     Execute,
+    Describe,
     RecoverEndpoints,
 }
 
@@ -386,6 +392,7 @@ impl Mode {
         [
             (STAGE_MODE, Self::Synchronous(SynchronousMode::Stage)),
             (EXECUTE_MODE, Self::Synchronous(SynchronousMode::Execute)),
+            (DESCRIBE_MODE, Self::Synchronous(SynchronousMode::Describe)),
             (
                 RECOVER_ENDPOINTS_MODE,
                 Self::Synchronous(SynchronousMode::RecoverEndpoints),
@@ -420,6 +427,7 @@ impl SynchronousMode {
         match self {
             Self::Stage => stage::run_stage(arguments, control, report),
             Self::Execute => execute::run_execute(arguments, report),
+            Self::Describe => execute::run_describe(arguments, report),
             Self::RecoverEndpoints => {
                 if arguments.is_empty() {
                     pos_reference::root_selector::test_support::remove_stale_provider_endpoints()
