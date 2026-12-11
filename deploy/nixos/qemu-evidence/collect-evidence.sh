@@ -157,6 +157,9 @@ EVIDENCE_LIMIT=65536
 # The most bytes of the case's runtime and attempt unit journal that execute-stderr keeps: the
 # newest lines, which show the path that failed.
 JOURNAL_LIMIT=16384
+# The most bytes of the case's earliest control-exchange timing lines that execute-stderr keeps
+# before the journal's newest lines: a flood of later exchanges cannot push out the first one.
+TIMING_LIMIT=8192
 # The room that execute-stderr keeps for the stager's status line.
 STATUS_LINE_LIMIT=32
 
@@ -785,11 +788,14 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   # What the runtime and attempt units said, to read a case that ended before it ran (the judge
   # reads none of this file). A noisy stderr is cut first, so that it cannot push out the newest
   # journal lines or the stager's status line.
-  cap_evidence "${dir}/execute-stderr" $((EVIDENCE_LIMIT - JOURNAL_LIMIT - STATUS_LINE_LIMIT))
+  cap_evidence "${dir}/execute-stderr" $((EVIDENCE_LIMIT - TIMING_LIMIT - JOURNAL_LIMIT - STATUS_LINE_LIMIT))
   journalctl --sync || true
   { journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
-    --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
-    | tail -n 300 | tail -c "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
+    --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } >"${dir}/journal.tmp"
+  { grep -F 'control-exchange timing:' "${dir}/journal.tmp" || true; } \
+    | head -n 64 | head -c "${TIMING_LIMIT}" >>"${dir}/execute-stderr"
+  tail -n 300 "${dir}/journal.tmp" | tail -c "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
+  rm -- "${dir}/journal.tmp"
   # The newest stdout and stderr of the runtime and attempt units.
   { journalctl --boot --since="@${began}" --no-pager --output=cat _TRANSPORT=stdout \
     --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \

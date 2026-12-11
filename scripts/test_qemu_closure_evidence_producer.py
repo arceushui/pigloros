@@ -1014,7 +1014,7 @@ class ProducerShellTests(unittest.TestCase):
         # The noise is cut to leave room for the journal's newest lines and the status line.
         status_line = "stager exit status 4\n"
         stderr = (case / "execute-stderr").read_text()
-        noise = "x" * (judge.MAX_EVIDENCE_BYTES - 16384 - 32)
+        noise = "x" * (judge.MAX_EVIDENCE_BYTES - 8192 - 16384 - 32)
         self.assertTrue(stderr.startswith(noise))
         self.assertFalse(stderr.startswith(noise + "x"))
         self.assertIn("journal line of", stderr)
@@ -1033,7 +1033,7 @@ class ProducerShellTests(unittest.TestCase):
         case = out / "provider-cases" / "work-area-exhaustion"
         stderr = (case / "execute-stderr").read_text()
         status_line = "stager exit status 4\n"
-        noise = judge.MAX_EVIDENCE_BYTES - 16384 - 32
+        noise = judge.MAX_EVIDENCE_BYTES - 8192 - 16384 - 32
         self.assertEqual(len(stderr), noise + 16384 + len(status_line))
         self.assertLessEqual(len(stderr), judge.MAX_EVIDENCE_BYTES)
         self.assertTrue(stderr.startswith("x" * noise))
@@ -1044,6 +1044,21 @@ class ProducerShellTests(unittest.TestCase):
         self.assertEqual(len(output), judge.MAX_EVIDENCE_BYTES)
         self.assertTrue(output.endswith(f"line 3000 {padding}\n"))
         self.assertNotIn("line 1 ", output)
+
+    def test_the_first_control_exchange_timing_lines_survive_a_flood_of_later_ones(self):
+        out = self.base / "out"
+        script = self.provider_case_script(out)
+        self.shell.stub(
+            "journalctl",
+            'if [[ $1 != --sync ]]; then seq 1 3000 | awk \'{ printf "control-exchange timing: exchange %d\\n", $1 }\'; fi')
+        self.shell.out(script, COLLECTOR)
+        stderr = (out / "provider-cases" / "work-area-exhaustion" / "execute-stderr").read_text()
+        lines = stderr.splitlines()
+        self.assertEqual(lines.count("control-exchange timing: exchange 1"), 1)
+        self.assertIn("control-exchange timing: exchange 64", lines)
+        self.assertNotIn("control-exchange timing: exchange 65", lines[:64])
+        self.assertIn("control-exchange timing: exchange 3000", lines)
+        self.assertFalse((out / "provider-cases" / "work-area-exhaustion" / "journal.tmp").exists())
 
     def test_the_captured_journal_starts_at_the_case_and_asks_for_a_form_journalctl_accepts(self):
         out = self.base / "out"
