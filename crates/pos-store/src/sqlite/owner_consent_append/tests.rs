@@ -10,9 +10,10 @@ use std::sync::Arc;
 use pos_core::owner_consent_permit::mint_owner_consent_permit;
 use pos_core::{
     ConsentAuthority, ConsentAuthorityOriginV1, ConsentGrantPolicyV1, ErasureContainmentGateV1,
-    EventId, GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1,
-    KeyIdentityV1, KeyRegistrationV1, KeyRoleV1, OwnerIdV1, PreparedSubjectAppendAuthorizationV1,
-    Seq, Signature, TimelineEventEnvelopeV1, TimelineId,
+    EventId, FixedAdmissionClock, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
+    GatewayModeProfileRefV1, KeyIdentityV1, KeyRegistrationV1, KeyRoleV1, OwnerIdV1,
+    PreparedSubjectAppendAuthorizationV1, Seq, Signature, TimelineEventEnvelopeV1, TimelineId,
+    WallTime,
 };
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
@@ -595,6 +596,42 @@ fn the_same_request_twice_is_a_duplicate_and_spends_a_counter() -> TestResult {
     assert_eq!((again.id, again.payload), (event.id, event.payload));
     assert_eq!(world.bootstrap_next(), BOOTSTRAP_START + 2);
     assert_eq!(count(&mut store, GRANT_EVENTS)?, 1);
+    closed(store)
+}
+
+#[test]
+fn a_rerun_of_the_same_grants_after_more_than_seven_days_is_a_duplicate_for_every_grant(
+) -> TestResult {
+    const EIGHT_DAYS_MICROS: u64 = 8 * 24 * 60 * 60 * 1_000_000;
+    let mut world = world()?;
+    let mut store = world.open()?;
+    let mut other_grantee = terms();
+    other_grantee.grantee_id = OTHER;
+    let grants = [
+        grant(0),
+        grant(1),
+        Grant {
+            terms: other_grantee,
+            ..grant(0)
+        },
+    ];
+    let mut committed_ids = Vec::new();
+    for request in &grants {
+        committed_ids.push(committed(append(&mut world, &mut store, request))?.id);
+    }
+    let receipts = count(&mut store, RECEIPTS)?;
+    assert_eq!(receipts, 3);
+
+    let later = WallTime::from_micros(WallTime::now().as_micros() + EIGHT_DAYS_MICROS);
+    store.guarded(|binding| {
+        binding.store().clock = Box::new(FixedAdmissionClock(later));
+        Ok::<(), std::convert::Infallible>(())
+    })??;
+    for (request, id) in grants.iter().zip(&committed_ids) {
+        assert_eq!(duplicate(append(&mut world, &mut store, request))?.id, *id);
+    }
+    assert_eq!(count(&mut store, GRANT_EVENTS)?, 3);
+    assert_eq!(count(&mut store, RECEIPTS)?, receipts);
     closed(store)
 }
 
