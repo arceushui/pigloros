@@ -106,3 +106,26 @@ fn a_refused_action_fence_reads_its_timelines_inside_the_snapshot() -> TestResul
     assert_eq!(memory_outcomes(&seed, &text)?, MEMORY_OUTCOMES);
     Ok(())
 }
+
+fn fence_answer(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> String {
+    error_text(refused_action_fence(
+        host,
+        timeline,
+        ActionCommandError::unavailable(),
+    ))
+}
+
+#[test]
+fn a_refused_action_fence_keeps_its_refusal_for_a_recorded_timeline_only() -> TestResult {
+    let mut host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    let recorded = TimelineId::new();
+    seed_root(&mut host, recorded)?;
+    let kept = fence_answer(&mut host, recorded);
+    assert!(kept.contains("HostContract"), "{kept}");
+    let unknown = fence_answer(&mut host, TimelineId::new());
+    assert!(unknown.contains("TimelineNotFound"), "{unknown}");
+    Ok(())
+}
