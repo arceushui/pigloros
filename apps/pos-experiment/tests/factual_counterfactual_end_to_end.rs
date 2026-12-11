@@ -17,7 +17,7 @@
 
 use std::cmp::Ordering as Order;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pos_conformance::counterfactual::dependency::{
@@ -356,21 +356,32 @@ impl Setup {
     }
 }
 
-struct Shared<B>(Arc<Mutex<B>>);
+struct Shared<B>(Arc<Mutex<B>>, Arc<AtomicUsize>);
 
 impl<B> Clone for Shared<B> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(Arc::clone(&self.0), Arc::clone(&self.1))
     }
 }
 
 impl<B> Shared<B> {
     fn new(store: B) -> Self {
-        Self(Arc::new(Mutex::new(store)))
+        Self(Arc::new(Mutex::new(store)), Arc::new(AtomicUsize::new(0)))
     }
 
     fn lock(&self) -> MutexGuard<'_, B> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lock the store for a call that commits, and count the call.
+    fn lock_for_commit(&self) -> MutexGuard<'_, B> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.lock()
+    }
+
+    /// The commit calls the store has received.
+    fn commits(&self) -> usize {
+        self.1.load(Ordering::SeqCst)
     }
 }
 
@@ -435,7 +446,8 @@ impl<B: CounterfactualStorePortV1> CounterfactualStorePortV1 for Shared<B> {
         &mut self,
         command: &CounterfactualInvalidationCommandV1,
     ) -> Result<CounterfactualInvalidationOutcomeV1, StoreError> {
-        self.lock().commit_counterfactual_invalidation(command)
+        self.lock_for_commit()
+            .commit_counterfactual_invalidation(command)
     }
 
     fn append_counterfactual_tick(
@@ -444,7 +456,7 @@ impl<B: CounterfactualStorePortV1> CounterfactualStorePortV1 for Shared<B> {
         expected: &CounterfactualBasisV1,
         drafts: &PipelineDraftBatchV1,
     ) -> Result<CounterfactualTickOutcomeV1, StoreError> {
-        self.lock()
+        self.lock_for_commit()
             .append_counterfactual_tick(fork, expected, drafts)
     }
 
@@ -483,7 +495,7 @@ impl<B: CounterfactualDependencyRecordingPortV1> CounterfactualDependencyRecordi
         command: &CounterfactualInvalidationCommandV1,
         record: &TickDependencyRecordV1,
     ) -> Result<CounterfactualInvalidationOutcomeV1, StoreError> {
-        self.lock()
+        self.lock_for_commit()
             .commit_counterfactual_invalidation_with_dependencies(command, record)
     }
 
@@ -494,7 +506,7 @@ impl<B: CounterfactualDependencyRecordingPortV1> CounterfactualDependencyRecordi
         drafts: &PipelineDraftBatchV1,
         record: &TickDependencyRecordV1,
     ) -> Result<CounterfactualTickOutcomeV1, StoreError> {
-        self.lock()
+        self.lock_for_commit()
             .append_counterfactual_tick_with_dependencies(fork, expected, drafts, record)
     }
 }
@@ -507,7 +519,7 @@ impl<B: ClassifiedCounterfactualStorePortV1> ClassifiedCounterfactualStorePortV1
         authority: &ClassifiedTickAuthorityV1<'_>,
         base: Hash,
     ) -> Result<CounterfactualInvalidationOutcomeV1, ClassifiedCounterfactualErrorV1> {
-        self.lock()
+        self.lock_for_commit()
             .commit_classified_counterfactual_invalidation(command, record, authority, base)
     }
 
@@ -520,7 +532,7 @@ impl<B: ClassifiedCounterfactualStorePortV1> ClassifiedCounterfactualStorePortV1
         authority: &ClassifiedTickAuthorityV1<'_>,
         base: Hash,
     ) -> Result<CounterfactualTickOutcomeV1, ClassifiedCounterfactualErrorV1> {
-        self.lock()
+        self.lock_for_commit()
             .append_classified_counterfactual_tick(fork, expected, drafts, record, authority, base)
     }
 }
@@ -1908,15 +1920,22 @@ fn gap_of(admission: Admission) -> TestResult<UnknownEdgeCoordinateV1> {
     }
 }
 
-/// Admit with the Drivers as they are, and take the refusal; the Fork's head
-/// shows that nothing was committed.
+/// What the store holds of the Fork: its Logical Head, and how many commit
+/// calls the store has received.
+fn committed<B: Backend>(prepared: &Prepared<B>) -> TestResult<(Seq, usize)> {
+    let head = prepared.store.logical_head(prepared.fork)?;
+    Ok((head, prepared.store.commits()))
+}
+
+/// Admit with the Drivers as they are, and take the refusal; neither the
+/// Fork's head moves and the store receives no commit call.
 fn refused_gap<B: Backend>(
     prepared: &Prepared<B>,
     registry: &mut PluginRegistry,
 ) -> TestResult<UnknownEdgeCoordinateV1> {
-    let head = prepared.store.logical_head(prepared.fork)?;
+    let before = committed(prepared)?;
     let refused = admit_fresh(prepared, registry)?;
-    assert_eq!(prepared.store.logical_head(prepared.fork)?, head);
+    assert_eq!(committed(prepared)?, before);
     gap_of(refused)
 }
 
@@ -1979,33 +1998,39 @@ fn an_input_free_driver_is_recorded_under_the_fallback<B: Backend>() -> TestResu
     assert_fallback_recorded(&prepared, &delta)
 }
 
-/// The inputs the declaring Driver names: the Intervention root and the first
-/// Driver's latest step node on the parent Timeline or on the Fork.
-fn reading_inputs<B: Backend>(
+/// The first Driver's latest step node on `timeline`, as a declared input.
+fn step_input<B: Backend>(
     prepared: &Prepared<B>,
-    from_parent: bool,
-) -> TestResult<Vec<DirectInputRefV1>> {
-    let timeline = if from_parent {
-        prepared.history.root
-    } else {
-        prepared.fork
-    };
+    timeline: TimelineId,
+) -> TestResult<DirectInputRefV1> {
     let owner = FactualOwnerIdV1::new(prepared.lanes[0].owner.clone());
     let step = prepared.store.last_step_node(timeline, &owner)?;
     let step = step.ok_or("the first Driver has no step node")?;
     let digest = Hash::from_bytes(*step.coordinate().artifact_digest().as_bytes());
-    Ok(vec![
-        root_input(&prepared.host.plan)?,
-        DirectInputRefV1::NodeDigest { digest },
-    ])
+    Ok(DirectInputRefV1::NodeDigest { digest })
 }
 
-/// Admit with a Driver that also names its own latest step node as read on
-/// the parent Timeline, or on the Fork, for a Fork cut before the parent's
-/// last Tick.
-fn admit_reading<B: Backend>(from_parent: bool) -> TestResult<Admission> {
+fn parent_step_input<B: Backend>(prepared: &Prepared<B>) -> TestResult<DirectInputRefV1> {
+    step_input(prepared, prepared.history.root)
+}
+
+fn fork_step_input<B: Backend>(prepared: &Prepared<B>) -> TestResult<DirectInputRefV1> {
+    step_input(prepared, prepared.fork)
+}
+
+/// The Event just above the cut, which the Fork never inherits.
+const fn event_above_cut<B: Backend>(prepared: &Prepared<B>) -> DirectInputRefV1 {
+    let seq = Seq::from_u64(prepared.cut.last_seq.as_u64() + 1);
+    DirectInputRefV1::CommittedEvent { seq }
+}
+
+/// Admit with a declaring Driver that names the Intervention root and also
+/// the input `extra` gives, for a Fork cut before the parent's last Tick.
+fn admit_reading<B: Backend>(
+    extra: fn(&Prepared<B>) -> TestResult<DirectInputRefV1>,
+) -> TestResult<Admission> {
     let (prepared, mut registry) = ready::<B>(CutChoice::Boundary)?;
-    let inputs = reading_inputs(&prepared, from_parent)?;
+    let inputs = vec![root_input(&prepared.host.plan)?, extra(&prepared)?];
     prepared.setup.declare(inputs);
     admit_fresh(&prepared, &mut registry)
 }
@@ -2014,13 +2039,37 @@ fn admit_reading<B: Backend>(from_parent: bool) -> TestResult<Admission> {
 fn a_parent_node_after_the_cut_is_unresolved<B: Backend>() -> TestResult {
     let unresolved = FactualDependencyErrorV1::UnresolvedInput;
     let expected = CounterfactualAdmissionErrorV1::DriverDeclarationRejected(unresolved);
-    assert_eq!(admit_reading::<B>(true)?.err(), Some(expected));
+    assert_eq!(admit_reading::<B>(parent_step_input)?.err(), Some(expected));
+    Ok(())
+}
+
+/// An Event above the cut cannot have been read by a Driver of the Fork.
+fn an_event_above_the_cut_is_undeclarable<B: Backend>() -> TestResult {
+    let undeclarable = FactualDependencyErrorV1::UndeclarableInput;
+    let expected = CounterfactualAdmissionErrorV1::DriverDeclarationRejected(undeclarable);
+    assert_eq!(
+        admit_reading::<B>(|prepared| Ok(event_above_cut(prepared)))?.err(),
+        Some(expected)
+    );
+    Ok(())
+}
+
+/// An Intervention that rides a record no Driver consumes is refused, and
+/// nothing is committed.
+fn an_unconsumed_root_is_refused<B: Backend>() -> TestResult {
+    let mut prepared = prepare::<B>(CutChoice::Head)?;
+    let mut registry = std::mem::take(&mut prepared.registry);
+    let before = committed(&prepared)?;
+    let admission = admit_fresh(&prepared, &mut registry)?;
+    let expected = CounterfactualAdmissionErrorV1::FrontierBindingMismatch;
+    assert_eq!(admission.err(), Some(expected));
+    assert_eq!(committed(&prepared)?, before);
     Ok(())
 }
 
 /// A node at the cut resolves.
 fn a_node_at_the_cut_resolves<B: Backend>() -> TestResult {
-    assert_eq!(admit_reading::<B>(false)?.err(), None);
+    assert_eq!(admit_reading::<B>(fork_step_input)?.err(), None);
     Ok(())
 }
 
@@ -2084,6 +2133,26 @@ fn memory_refuses_a_parent_node_after_the_cut() -> TestResult {
 #[test]
 fn sqlite_refuses_a_parent_node_after_the_cut() -> TestResult {
     a_parent_node_after_the_cut_is_unresolved::<SqliteStore>()
+}
+
+#[test]
+fn memory_refuses_an_event_above_the_cut() -> TestResult {
+    an_event_above_the_cut_is_undeclarable::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_refuses_an_event_above_the_cut() -> TestResult {
+    an_event_above_the_cut_is_undeclarable::<SqliteStore>()
+}
+
+#[test]
+fn memory_refuses_a_root_no_driver_consumes() -> TestResult {
+    an_unconsumed_root_is_refused::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_refuses_a_root_no_driver_consumes() -> TestResult {
+    an_unconsumed_root_is_refused::<SqliteStore>()
 }
 
 #[test]
