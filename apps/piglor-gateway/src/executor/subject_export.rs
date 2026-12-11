@@ -1245,11 +1245,12 @@ fn export_page_origin(
     })
 }
 
-/// The store's redaction generation.
+/// The redaction generation of the read sender's store.
 fn sender_generation(reads: &mut ErasureReadSenderV1<'_>) -> Result<u64, ErasureHostErrorV1> {
     reads.export_redaction_generation()
 }
 
+/// The store's redaction generation.
 fn export_generation(host: &mut ErasureExecutionHostV1) -> ExportResult<u64> {
     host.read_fenced(sender_generation)
         .map_err(SubjectExportFailureV1::from)

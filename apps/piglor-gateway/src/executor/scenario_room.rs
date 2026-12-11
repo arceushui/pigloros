@@ -680,6 +680,7 @@ fn stored(
         })
 }
 
+/// The Timelines the host records.
 fn sender_timelines(
     sender: &mut ErasureReadSenderV1<'_>,
 ) -> Result<Vec<Timeline>, ErasureHostErrorV1> {

@@ -3789,6 +3789,13 @@ fn open_action_fence(
         .or_else(|error| refused_action_fence(host, timeline, error))
 }
 
+/// The Timelines the host records.
+fn sender_timelines(
+    sender: &mut ErasureReadSenderV1<'_>,
+) -> Result<Vec<Timeline>, ErasureHostErrorV1> {
+    sender.timelines()
+}
+
 /// Type a refused fence for a Timeline outside the classified inventory as
 /// its stable not-found error; any other refusal keeps its own error.
 ///
@@ -3796,12 +3803,6 @@ fn open_action_fence(
 /// inventory is consulted only on this failure path. The caller is already
 /// authorized for this Timeline, so the distinction enumerates nothing an
 /// unauthorized caller could observe.
-fn known_timelines(
-    sender: &mut ErasureReadSenderV1<'_>,
-) -> Result<Vec<Timeline>, ErasureHostErrorV1> {
-    sender.timelines()
-}
-
 fn refused_action_fence(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
@@ -3810,7 +3811,7 @@ fn refused_action_fence(
     let not_found = ActionCommandError::Executor(StoreExecutorError::Store(
         CoreError::TimelineNotFound(timeline),
     ));
-    host.read_fenced(known_timelines)
+    host.read_fenced(sender_timelines)
         .map_err(fenced_action_error)
         .map(|timelines| {
             timelines
