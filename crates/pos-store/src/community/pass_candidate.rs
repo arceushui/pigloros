@@ -1761,8 +1761,8 @@ impl CommunityPassCandidateV1 {
         &self.graph_root
     }
 
-    /// The CGR1 roots in native order: the new revision of each invoked
-    /// member and the selected one of the others.
+    /// The CGR1 roots, sorted: the new revision of each invoked member and
+    /// the selected one of the others.
     #[must_use]
     pub fn graph_roots(&self) -> &[CommunityNativeNodeReferenceV1] {
         &self.graph_roots
