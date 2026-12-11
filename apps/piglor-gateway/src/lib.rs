@@ -18,6 +18,9 @@ mod consent_frozen_tests;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod consent_quarantine_tests;
 pub mod consent_read;
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_snapshot_tests;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` below.
 pub mod decision_preview;
@@ -76,6 +79,7 @@ pub mod store_installation;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` above.
 pub mod subject_export;
+pub mod world_bodies;
 
 pub use authorization::{
     AirGappedAuthenticationAdapter, DenialEvidenceBatch, DenialEvidenceReceipt,
@@ -2486,9 +2490,12 @@ impl Gateway {
             MAX_FORK_DEPTH,
             usize::try_from(MAX_EVENTS_PER_TIMELINE).unwrap_or(usize::MAX),
         );
-        let read = self.store.read_consent_catch_up(timeline, bounds).await;
+        let read = self
+            .store
+            .read_fenced_consent_catch_up(timeline, bounds, self.consent_authority.clone())
+            .await;
         self.quarantine_on_frozen_refusal(&read);
-        Ok(read?)
+        read.map_err(|error| self.fence_consent_append_failure(error))
     }
 
     fn quarantine_on_frozen_refusal(
