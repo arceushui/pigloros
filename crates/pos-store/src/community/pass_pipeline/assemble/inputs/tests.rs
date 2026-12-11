@@ -2,22 +2,42 @@
 //! real Reserved pass.
 
 use pos_core::community_lifecycle::{CommunityArtifactKindV1, CommunityLifecycleErrorV1 as Error};
+use pos_core::{ArtifactChildEdgeV1, ErasureArtifactClassV1, Hash};
 
 use super::super::candidate::tests::{finishing, supplied};
 use super::CommunityFinishBatchSuppliedV1;
+use crate::community::extractor::CommunityRetainedRecordV1;
+use crate::community::pass_candidate::CommunityCandidateRecordV1;
 use crate::community::pass_publish::tests::OPERATION;
 use crate::community::{CommunityCommitRecordNameV1, CommunityRecordProducerV1};
 use crate::community_initialization_fixture::{hash, target, Fallible};
 
 type TestResult = Fallible<()>;
 
-fn batch<'a>() -> CommunityFinishBatchSuppliedV1<'a> {
+fn batch<'a>(
+    retained: &'a [CommunityRetainedRecordV1],
+    closure_index: &'a [Hash],
+    reserve_registered: &'a [Hash],
+) -> CommunityFinishBatchSuppliedV1<'a> {
     CommunityFinishBatchSuppliedV1 {
         owner_binding_digest: hash(0x21),
         records: &[],
-        retained: &[],
-        closure_index: &[],
-        reserve_registered: &[],
+        retained,
+        closure_index,
+        reserve_registered,
+    }
+}
+
+fn kept() -> CommunityRetainedRecordV1 {
+    CommunityRetainedRecordV1 {
+        magic: *b"CSR1",
+        digest: hash(0x41),
+        edge: ArtifactChildEdgeV1 {
+            artifact_class: ErasureArtifactClassV1::TimelineReplay,
+            artifact_digest: hash(0x41),
+            registration_address: hash(0x42),
+            required: true,
+        },
     }
 }
 
@@ -49,14 +69,29 @@ fn every_record_has_a_name_in_batch_order_and_the_recording_is_last() -> TestRes
             .pass_reservation(target(), OPERATION)
             .ok_or("a reservation")?
             .request_digest;
-        let last = CommunityCommitRecordNameV1::new(
-            *b"CRR1",
-            recording.logical_digest(),
-            recording.bytes().len() as u64,
-            (CommunityRecordProducerV1::Request, request),
-        );
-        assert_eq!(names.len(), finish.candidate().records().count() + 1);
-        assert!(names.last() == Some(&last));
+        let other = hash(0xee);
+        let records: Vec<&CommunityCandidateRecordV1> =
+            finish.candidate().records().chain([&recording]).collect();
+        assert_eq!(names.len(), records.len());
+        for (name, record) in names.iter().zip(&records) {
+            let length = record.bytes().len() as u64;
+            let rebuilt = |length, producer, request| {
+                CommunityCommitRecordNameV1::new(
+                    record.magic(),
+                    record.logical_digest(),
+                    length,
+                    (producer, request),
+                )
+            };
+            assert!(*name == rebuilt(length, record.producer(), request));
+            assert!(*name != rebuilt(length + 1, record.producer(), request));
+            let rebound = *name == rebuilt(length, record.producer(), other);
+            assert_eq!(
+                rebound,
+                record.producer() != CommunityRecordProducerV1::Request
+            );
+        }
+        assert_eq!(records.last().map(|record| record.magic()), Some(*b"CRR1"));
         assert!(names
             .iter()
             .enumerate()
@@ -80,7 +115,12 @@ fn the_extractor_input_carries_the_reserve_and_the_candidate() -> TestResult {
             .pass_reservation(target(), OPERATION)
             .ok_or("a reservation")?;
         let held = domain.pass_record(target(), OPERATION).ok_or("a record")?;
-        let input = domain.finish_batch_input(&finish, &batch())?;
+        let (kept, closure, registered) = ([kept()], [hash(0x31), hash(0x32)], [hash(0x33)]);
+        let input = domain.finish_batch_input(&finish, &batch(&kept, &closure, &registered))?;
+        assert_eq!(input.retained.len(), 1);
+        assert_eq!(input.retained[0].digest, hash(0x41));
+        assert_eq!(input.closure_index, [hash(0x31), hash(0x32)]);
+        assert_eq!(input.reserve_registered, [hash(0x33)]);
         assert_eq!(input.store_incarnation, domain.store_incarnation());
         assert!(input.pass_key == record.pass_key);
         assert_eq!(input.producer_ordinal, record.native_producer_ordinal);
@@ -106,7 +146,9 @@ fn a_timeline_with_no_selected_head_has_no_extractor_input() -> TestResult {
         let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
         domain.selected_views.remove(&target());
         assert_eq!(
-            domain.finish_batch_input(&finish, &batch()).err(),
+            domain
+                .finish_batch_input(&finish, &batch(&[], &[], &[]))
+                .err(),
             Some(Error::EvidenceUnavailable)
         );
         Ok(())

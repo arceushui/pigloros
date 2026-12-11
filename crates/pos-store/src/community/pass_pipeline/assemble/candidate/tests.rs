@@ -225,47 +225,20 @@ pub(in crate::community) fn supplied<'a>(
     }
 }
 
-/// Reserve a pass of both members and hand its supplied facts to `check`.
+/// Reserve a pass of both members, whose record holds them in the profile
+/// roster's order, and hand its supplied facts to `check`.
 pub(in crate::community) fn finishing(
     check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
 ) -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
     let mut case = Case::new(&roster, &rows)?;
-    reserved(&roster, &mut case, true, check)
-}
-
-/// [`finishing`] with the record's members left in the due order, which is
-/// the profile roster's.
-fn finishing_in_due_order(
-    check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
-) -> TestResult {
-    let roster = Roster::release_one()?;
-    let rows = roster.rows()?;
-    let mut case = Case::new(&roster, &rows)?;
-    reserved(&roster, &mut case, false, check)
-}
-
-/// The fixture roster is in stable-entry order, which is not the digest
-/// order the Seal expects the due members in: put the record's members in
-/// digest order.
-fn due_in_digest_order(case: &mut Case<'_>) -> TestResult {
-    case.domain
-        .world
-        .domain
-        .pass_records
-        .get_mut(&(target(), OPERATION))
-        .ok_or("a record")?
-        .reserved
-        .members
-        .sort_by_key(|member| member.cmb1_digest);
-    Ok(())
+    reserved(&roster, &mut case, check)
 }
 
 fn reserved(
     roster: &Roster,
     case: &mut Case<'_>,
-    digest_order: bool,
     check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
 ) -> TestResult {
     case.install(HORIZON, HORIZON);
@@ -281,9 +254,6 @@ fn reserved(
     let mut worker = CommunityFixtureWorkerV1::new();
     let outcome = drive_reused(case, &scene, &mut worker)??;
     assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
-    if digest_order {
-        due_in_digest_order(case)?;
-    }
     let domain = &case.domain.world.domain;
     let digests = member_digests(domain)?;
     let bytes = binding_bytes(domain, generation)?;
@@ -578,7 +548,7 @@ fn the_candidate_builders_refusals_are_returned() -> TestResult {
 
 #[test]
 fn members_in_due_order_are_ranked_by_binding_digest() -> TestResult {
-    finishing_in_due_order(|case, parts, steps| {
+    finishing(|case, parts, steps| {
         let mut members = parts.members(steps);
         for member in &mut members {
             member.omissions = omissions_at(member.roster_index);
