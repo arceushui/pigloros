@@ -1,33 +1,48 @@
-use super::{Operation, Refusal, TestResult, World};
+use super::{bump_lease, no_sleep, Failure, Refusal, TestResult, World, LEASED};
+use crate::sqlite::consent_revocation_coordinator::PendingConsentRevocationV1 as Pending;
 
-#[test]
-fn the_pending_row_reports_its_session_and_fence() -> TestResult {
+fn restamped_row(world: &World) -> Result<Option<Pending>, Refusal> {
+    world
+        .store
+        .restamp_pending_consent_revocation_row(world.g2, &mut no_sleep)
+}
+
+fn pending_world() -> Result<(World, Pending), Failure> {
     let mut world = World::new()?;
     let grant_seq = world.grant()?;
     let request = world.request(grant_seq);
-    let (operation_id, fence) = world.intent(&request)?;
-    assert_eq!(
-        world.store.pending_consent_revocation(operation_id),
-        Ok((request, fence))
-    );
+    let (operation_id, requested_fence) = world.intent(&request)?;
+    Ok((
+        world,
+        Pending {
+            operation_id,
+            request,
+            requested_fence,
+        },
+    ))
+}
+
+#[test]
+fn a_restart_gets_the_restamped_row_with_its_session_and_fence() -> TestResult {
+    let (world, pending) = pending_world()?;
+    bump_lease(&world)?;
+    assert_eq!(restamped_row(&world), Ok(Some(pending)));
     Ok(())
 }
 
 #[test]
-fn an_unknown_or_finished_row_is_not_pending() -> TestResult {
+fn a_journal_without_a_pending_row_gives_none() -> TestResult {
     let mut world = World::new()?;
-    let append = world.pending_append()?;
-    let operation_id = append.operation_id;
-    assert!(World::committed(&world.append_as(&append, world.g1)));
-    assert_eq!(
-        world.store.pending_consent_revocation(operation_id),
-        Err(Refusal::UnknownOperation)
-    );
-    assert_eq!(
-        world
-            .store
-            .pending_consent_revocation(Operation::from_bytes([9; 16])),
-        Err(Refusal::UnknownOperation)
-    );
+    let grant_seq = world.grant()?;
+    assert!(World::committed(&world.revoke(&world.request(grant_seq))?));
+    bump_lease(&world)?;
+    assert_eq!(restamped_row(&world), Ok(None));
+    Ok(())
+}
+
+#[test]
+fn the_row_is_fenced_by_the_lease_generation() -> TestResult {
+    let (world, _) = pending_world()?;
+    assert_eq!(restamped_row(&world), Err(LEASED));
     Ok(())
 }
