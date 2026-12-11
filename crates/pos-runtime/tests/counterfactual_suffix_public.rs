@@ -41,17 +41,18 @@ use pos_core::{
     CounterfactualGenerationReceiptV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     CounterfactualTickOutcomeV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,
-    DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1,
-    EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
-    ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore, FactualCutV1,
-    FactualDependencyErrorV1, FactualHeadV1, FactualOwnerIdV1, FactualPrefixReadPortV1,
-    ForkAppendSourceIdentityV1, ForkEventClassificationV1, ForkEventOriginKindV1, ForkGenerationV1,
-    ForkReproManifestInputV1, Hash, InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1,
-    KeyRegistryStateV1, KeyRoleV1, Kind, PipelineContractErrorV1, PipelineDraftBatchV1,
-    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
-    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, SignedForkReproManifestV1,
-    TickDependencyRecordV1, Timeline, TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1,
-    MAX_FORK_EVENT_TYPE_BYTES_V1, MAX_PIPELINE_DRAFTS_PER_BATCH, MAX_PIPELINE_DRAFT_BATCH_BYTES,
+    DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1,
+    DependencyReadScopeV1, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
+    ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore,
+    FactualCutV1, FactualDependencyErrorV1, FactualHeadV1, FactualOwnerIdV1,
+    FactualPrefixReadPortV1, ForkAppendSourceIdentityV1, ForkEventClassificationV1,
+    ForkEventOriginKindV1, ForkGenerationV1, ForkReproManifestInputV1, Hash,
+    InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind,
+    PipelineContractErrorV1, PipelineDraftBatchV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
+    RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1,
+    Seq, SeqRange, SignedForkReproManifestV1, TickDependencyRecordV1, Timeline, TimelineId,
+    TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
+    MAX_PIPELINE_DRAFTS_PER_BATCH, MAX_PIPELINE_DRAFT_BATCH_BYTES,
 };
 use pos_crypto::key_roles::{sign_for_registered_role, SigningKeyMaterial};
 use pos_crypto::signing::generate_keypair;
@@ -1276,19 +1277,32 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
     }
 }
 
+/// Every row of one kind of the admitted generation, page by page.
+fn all_rows<T: DependencyPagedRowV1 + Clone>(
+    scope: DependencyReadScopeV1,
+    read: impl Fn(&DependencyPageRequestV1) -> Result<DependencyPageV1<T>, CounterfactualStoreErrorV1>,
+) -> TestResult<Vec<T>> {
+    let mut rows = Vec::new();
+    let mut after = None;
+    loop {
+        let request = DependencyPageRequestV1::try_new(scope, after, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+        let page = read(&request)?;
+        rows.extend_from_slice(page.items());
+        match page.next() {
+            Some(cursor) => after = Some(cursor.clone()),
+            None => return Ok(rows),
+        }
+    }
+}
+
 /// Every recorded node and edge of the admitted generation, in canonical
-/// order; the fixtures stay far below one page.
+/// order.
 fn recorded<B: RecordingBackend>(setup: &Setup<B>) -> TestResult<Declaration> {
-    let request = DependencyPageRequestV1::try_new(
-        DependencyReadScopeV1::ForkGeneration(setup.fixture.receipt.generation()),
-        None,
-        MAX_DEPENDENCY_PAGE_ROWS_V1,
-    )?;
+    let scope = DependencyReadScopeV1::ForkGeneration(setup.fixture.receipt.generation());
     let store = setup.coordinator.store();
-    let nodes = store.read_dependency_nodes(&request)?;
-    let edges = store.read_dependency_edges(&request)?;
-    assert!(nodes.next().is_none() && edges.next().is_none());
-    Ok((nodes.items().to_vec(), edges.items().to_vec()))
+    let nodes = all_rows(scope, |request| store.read_dependency_nodes(request))?;
+    let edges = all_rows(scope, |request| store.read_dependency_edges(request))?;
+    Ok((nodes, edges))
 }
 
 /// The host reports every frozen artifact as available.
@@ -4029,7 +4043,11 @@ fn a_generation_wider_than_a_page_is_rebuilt<B: RecordingBackend>() -> TestResul
     assert_eq!(run.failure, None);
     assert_eq!(run, reference);
     let (nodes, _) = recorded(&setup)?;
-    assert!(nodes.len() > MAX_DEPENDENCY_PAGE_ROWS_V1);
+    assert!(
+        nodes.len() > MAX_DEPENDENCY_PAGE_ROWS_V1,
+        "{} nodes",
+        nodes.len()
+    );
 
     // The tail Driver's step node of Tick 11 lies on the second page.
     let owner = tail_owner(WIDE - 1);

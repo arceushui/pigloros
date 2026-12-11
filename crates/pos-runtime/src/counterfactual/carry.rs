@@ -242,15 +242,25 @@ fn drain<T: DependencyPagedRowV1>(
 ) -> Result<(), CounterfactualStoreErrorV1> {
     let mut after: Option<DependencyPageCursorV1> = None;
     loop {
-        let request =
-            DependencyPageRequestV1::try_new(scope, after.take(), MAX_DEPENDENCY_PAGE_ROWS_V1)?;
-        let page = read(&request)?;
+        let page = next_page(scope, after.take(), &mut read)?;
         page.items().iter().try_for_each(&mut each)?;
         match page.next() {
             Some(cursor) => after = Some(cursor.clone()),
             None => return Ok(()),
         }
     }
+}
+
+/// Read the page of `scope` after `after`.
+fn next_page<T: DependencyPagedRowV1>(
+    scope: DependencyReadScopeV1,
+    after: Option<DependencyPageCursorV1>,
+    read: &mut impl FnMut(
+        &DependencyPageRequestV1,
+    ) -> Result<DependencyPageV1<T>, CounterfactualStoreErrorV1>,
+) -> Result<DependencyPageV1<T>, CounterfactualStoreErrorV1> {
+    let request = DependencyPageRequestV1::try_new(scope, after, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+    read(&request)
 }
 
 #[cfg(test)]

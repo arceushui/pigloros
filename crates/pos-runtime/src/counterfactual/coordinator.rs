@@ -2351,22 +2351,16 @@ mod tests {
         );
 
     #[test]
-    fn a_full_generation_set_refuses_the_step_before_any_store_call() {
+    fn a_full_generation_set_refuses_every_step_before_any_store_call() {
         let carry = carry_with_nodes(1);
-        let store = Counting::default();
         let root = carry.roots()[0].digest;
-        let result = staged(&carry, &store, step_reading(root));
-        assert_eq!(result.err(), Some(EXHAUSTED));
-        assert_eq!(store.reads.get(), 0);
-    }
-
-    #[test]
-    fn the_set_preflight_precedes_resolution() {
-        let carry = carry_with_nodes(1);
-        let store = Counting::default();
-        let result = staged(&carry, &store, step_reading(Hash::from_bytes([0xee; 32])));
-        assert_eq!(result.err(), Some(EXHAUSTED));
-        assert_eq!(store.reads.get(), 0);
+        let unknown = Hash::from_bytes([0xee; 32]);
+        for input in [root, unknown] {
+            let store = Counting::default();
+            let result = staged(&carry, &store, step_reading(input));
+            assert_eq!(result.err(), Some(EXHAUSTED));
+            assert_eq!(store.reads.get(), 0);
+        }
     }
 
     #[test]
