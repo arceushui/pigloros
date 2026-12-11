@@ -25,7 +25,8 @@ impl PluginRegistry {
     /// Step every registered Driver against the Fork's prefix through
     /// `observed_through` and return each Driver's declared step.
     ///
-    /// The i-th stepped Driver holds scheduler position `i + 1`. Each step
+    /// The Driver at position `i` (0-based among the stepped Drivers) holds
+    /// scheduler position `i + 1`. Each step
     /// carries the Driver's owner ID, its replay identity, its own output, and
     /// the replay obligation its output policy declares for every output.
     /// `committed_events` is the host-filtered Event prefix of the Fork

@@ -41,7 +41,7 @@ use ulid::Ulid;
 
 pub type Fallible<T> = Result<T, Box<dyn Error>>;
 
-/// The parent cut of every fixture Fork: its parent's two factual Events.
+/// The parent cut of the fixture's own parent Timeline: its two factual Events.
 pub const PARENT_CUT: u64 = 2;
 /// The Tick of the invalidation every fixture commits.
 pub const FIRST_TICK: u64 = 17;
@@ -342,7 +342,7 @@ impl Authority {
     }
 
     /// Execute a fresh FCC1 of `parent`, a factual Timeline whose head is
-    /// `cut`, at its head under operation `[seed; 32]`. The outer error is a fixture
+    /// `cut`, under operation `[seed; 32]`. The outer error is a fixture
     /// failure; the inner result is the store's.
     ///
     /// # Errors

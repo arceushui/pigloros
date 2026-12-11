@@ -368,39 +368,51 @@ impl Setup {
 type ForkHook<B> =
     Arc<dyn Fn(&mut B, TimelineId, Seq) -> Result<Timeline, CoreError> + Send + Sync>;
 
-struct Shared<B>(Arc<Mutex<B>>, Arc<AtomicUsize>, Option<ForkHook<B>>);
+struct Shared<B> {
+    store: Arc<Mutex<B>>,
+    commits: Arc<AtomicUsize>,
+    fork_hook: Option<ForkHook<B>>,
+}
 
 impl<B> Clone for Shared<B> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0), Arc::clone(&self.1), self.2.clone())
+        Self {
+            store: Arc::clone(&self.store),
+            commits: Arc::clone(&self.commits),
+            fork_hook: self.fork_hook.clone(),
+        }
     }
 }
 
 impl<B> Shared<B> {
     fn new(store: B) -> Self {
         let commits = Arc::new(AtomicUsize::new(0));
-        Self(Arc::new(Mutex::new(store)), commits, None)
+        Self {
+            store: Arc::new(Mutex::new(store)),
+            commits,
+            fork_hook: None,
+        }
     }
 
     /// The same store, whose Forks are made by `hook`.
     fn forking(mut self, hook: ForkHook<B>) -> Self {
-        self.2 = Some(hook);
+        self.fork_hook = Some(hook);
         self
     }
 
     fn lock(&self) -> MutexGuard<'_, B> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Lock the store for a call that commits, and count the call.
     fn lock_for_commit(&self) -> MutexGuard<'_, B> {
-        self.1.fetch_add(1, Ordering::SeqCst);
+        self.commits.fetch_add(1, Ordering::SeqCst);
         self.lock()
     }
 
     /// The commit calls the store has received.
     fn commits(&self) -> usize {
-        self.1.load(Ordering::SeqCst)
+        self.commits.load(Ordering::SeqCst)
     }
 }
 
@@ -436,7 +448,7 @@ impl<B: EventStore> EventStore for Shared<B> {
     }
 
     fn fork(&mut self, parent: TimelineId, at_seq: Seq, name: &str) -> Result<Timeline, CoreError> {
-        self.2.as_ref().map_or_else(
+        self.fork_hook.as_ref().map_or_else(
             || self.lock().fork(parent, at_seq, name),
             |hook| hook(&mut self.lock(), parent, at_seq),
         )
