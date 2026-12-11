@@ -201,7 +201,9 @@ impl ConsentRevocationPortV1 for UnsharedPort<'_> {
 
     fn publish(&mut self) {}
 
-    fn quarantine(&mut self, _cause: ConsentQuarantineCauseV1) {}
+    fn quarantine(&mut self, cause: ConsentQuarantineCauseV1) {
+        self.append.authority.quarantine(cause);
+    }
 }
 
 fn unshared_revocation(

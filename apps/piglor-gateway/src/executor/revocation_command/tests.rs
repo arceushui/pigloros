@@ -2,8 +2,8 @@ use super::*;
 use crate::executor::OwnTracksRateLimiter;
 use pos_core::{
     store::{EventStore, SeqRange},
-    ConsentAuthorityOriginV1, ConsentError, ConsentGrantPolicyV1, EntityId,
-    ErasureContainmentGateV1, Seq, Timeline,
+    ConsentAuthorityOriginV1, ConsentAuthorityStateV1, ConsentError, ConsentGrantPolicyV1,
+    EntityId, ErasureContainmentGateV1, Seq, Timeline,
 };
 use pos_store::memory::MemoryStore;
 use std::{collections::HashMap, sync::Arc};
@@ -234,20 +234,31 @@ fn a_fence_that_does_not_follow_the_head_rolls_the_early_fence_back() -> TestRes
 }
 
 #[test]
-fn a_store_failure_rolls_the_early_fence_back() -> TestResult {
+fn a_store_failure_quarantines_the_authority_with_an_unknown_cause() -> TestResult {
     let mut rig = rig(Fault::Error)?;
     let result = rig.run(1)?;
-    assert_eq!(message(&result), "injected failure");
-    assert!(rig.is_valid());
+    assert!(matches!(
+        result,
+        Err(StoreExecutorError::Store(CoreError::Storage(_)))
+    ));
+    assert_eq!(
+        rig.authority.state(),
+        ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+    );
+    assert!(!rig.is_valid());
     Ok(())
 }
 
 #[test]
-fn an_append_without_an_event_rolls_the_early_fence_back() -> TestResult {
+fn an_append_without_an_event_quarantines_the_authority() -> TestResult {
     let mut rig = rig(Fault::Empty)?;
     let result = rig.run(1)?;
     assert_eq!(message(&result), NO_EVENT);
-    assert!(rig.is_valid());
+    assert_eq!(
+        rig.authority.state(),
+        ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+    );
+    assert!(!rig.is_valid());
     Ok(())
 }
 

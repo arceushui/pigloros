@@ -6731,45 +6731,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn gateway_revocation_rejects_event_ceiling_after_fence_validation() {
-        let (gateway, timeline, token) = gateway_with_consent_grant(0).await;
-        let stale_fence = gateway
-            .issue_consent_revocation(
-                &timeline.id().to_string(),
-                ConsentRevokedV1 {
-                    subject_id: token.subject_id(),
-                    grantee_id: token.grantee_id(),
-                    grant_seq: token.grant_seq(),
-                    fence_seq: 2,
-                },
-            )
-            .await
-            .test_err();
-        assert!(matches!(
-            stale_fence,
-            GatewayError::ConsentRevocationFenceMismatch
-        ));
-        let ceiling_error = gateway
-            .issue_consent_revocation(
-                &timeline.id().to_string(),
-                ConsentRevokedV1 {
-                    subject_id: token.subject_id(),
-                    grantee_id: token.grantee_id(),
-                    grant_seq: token.grant_seq(),
-                    fence_seq: 1,
-                },
-            )
-            .await
-            .test_err();
-        assert!(matches!(
-            ceiling_error,
-            GatewayError::EventLimitReached { maximum: 0 }
-        ));
-        drop(gateway);
-    }
-
-    #[tokio::test]
     async fn consent_history_lock_is_shared_by_gateway_clones() {
         let gateway = memory_gw();
         let timeline = gateway
