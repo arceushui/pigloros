@@ -3,7 +3,7 @@
 use std::{future::Future, time::Duration};
 
 use rustix::io::Errno;
-use tokio::time::{sleep, timeout_at, Instant};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use super::{
     AttemptCgroupEmptyBasis, AttemptCgroupEmptyObservation, AttemptCgroupError, BoundAttemptCgroup,
@@ -236,8 +236,8 @@ impl BoundAttemptCgroup {
         match self.observe_unless_cancelled(deadline, cancel) {
             Err(AttemptShutdownError::Cgroup(AttemptCgroupError::StillPopulated)) => host_call(
                 cancel,
-                Instant::now() + EMPTY_POLL,
-                host.kill(unit_name.clone()),
+                deadline,
+                timeout(EMPTY_POLL, host.kill(unit_name.clone())),
             )
             .await
             .and_then(|()| {
