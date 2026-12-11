@@ -332,16 +332,19 @@ impl CounterfactualSuffixFailureV1 {
             Self::InvalidationConflict(_) => {
                 CounterfactualTerminalErrorCodeV1::InvalidationConflict
             }
-            Self::PluginFailure
-            | Self::StagedTickRejected(_)
-            | Self::ReservedEventType
-            | Self::DependencyDeclarationRejected(_)
-            | Self::DriverDeclarationRejected(_)
-            | Self::FrontierBindingMismatch => CounterfactualTerminalErrorCodeV1::PluginFailure,
+            Self::AtomicCommitFailed => CounterfactualTerminalErrorCodeV1::AtomicCommitFailed,
+            other => other.staging_code(),
+        }
+    }
+
+    /// The terminal code of a failure of the Tick's staging: the incomplete
+    /// graph, or else a `PluginFailure`.
+    const fn staging_code(&self) -> CounterfactualTerminalErrorCodeV1 {
+        match self {
             Self::DependencyGraphIncomplete(_) => {
                 CounterfactualTerminalErrorCodeV1::DependencyGraphIncomplete
             }
-            Self::AtomicCommitFailed => CounterfactualTerminalErrorCodeV1::AtomicCommitFailed,
+            _ => CounterfactualTerminalErrorCodeV1::PluginFailure,
         }
     }
 
@@ -742,20 +745,12 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
             let to = head.min(next.saturating_add(PAGE_EVENTS - 1));
             let page = self.read_page(context.fork(), next, to)?;
             let count = page.len() as u64;
-            for (seq, event) in (next..).zip(page) {
-                if event.event_type.as_str() == COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1 {
-                    let tick = progress.next_tick();
-                    let drafts = tick_events.take();
-                    let payload = event.payload.as_slice();
-                    let checkpoint =
-                        verified_checkpoint(context, &progress, tick, seq, payload, &drafts)?;
-                    starts.insert(tick, progress.head.saturating_add(1));
-                    progress.advance(tick, seq, checkpoint);
-                } else if tick_events.exceeds_batch_after_push(event) {
-                    // No honest Tick has more Events or bytes than one batch.
-                    return Err(CounterfactualSuffixErrorV1::RecoveryMismatch);
-                }
-            }
+            let mut walk = RecoveryWalkV1 {
+                progress: &mut progress,
+                tick_events: &mut tick_events,
+                starts: &mut starts,
+            };
+            walk.page(context, next, page)?;
             next = next.saturating_add(count);
         }
         // Every Event after the first Tick belongs to a checkpointed Tick.
@@ -979,6 +974,42 @@ const fn parent_cut_error(error: &CounterfactualAdmissionErrorV1) -> Counterfact
     }
 }
 
+/// The state a recovery walk carries from one page of Events to the next.
+struct RecoveryWalkV1<'a> {
+    progress: &'a mut ProgressV1,
+    tick_events: &'a mut TickEventsV1,
+    starts: &'a mut BTreeMap<u64, u64>,
+}
+
+impl RecoveryWalkV1<'_> {
+    /// Walk the Events of one page, whose first Event is at `first_seq`:
+    /// verify every checkpoint Event against the Tick before it, and buffer
+    /// the recomputed Events between checkpoints.
+    fn page(
+        &mut self,
+        context: &SuffixContextV1<'_>,
+        first_seq: u64,
+        page: Vec<Event>,
+    ) -> Result<(), CounterfactualSuffixErrorV1> {
+        for (seq, event) in (first_seq..).zip(page) {
+            if event.event_type.as_str() == COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1 {
+                let tick = self.progress.next_tick();
+                let drafts = self.tick_events.take();
+                let payload = event.payload.as_slice();
+                let checkpoint =
+                    verified_checkpoint(context, self.progress, tick, seq, payload, &drafts)?;
+                self.starts
+                    .insert(tick, self.progress.head.saturating_add(1));
+                self.progress.advance(tick, seq, checkpoint);
+            } else if self.tick_events.exceeds_batch_after_push(event) {
+                // No honest Tick has more Events or bytes than one batch.
+                return Err(CounterfactualSuffixErrorV1::RecoveryMismatch);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Map a staging error of the shared stager seam to its Tick step.
 ///
 /// A failed read of the Fork's stored rows is an operational error, as it is
@@ -1015,6 +1046,13 @@ fn declaration_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualS
         CounterfactualAdmissionErrorV1::DependencyDeclarationRejected(rejection) => {
             CounterfactualSuffixFailureV1::DependencyDeclarationRejected(rejection)
         }
+        other => driver_failure(other),
+    }
+}
+
+/// Map a rejected Driver declaration to its Tick failure.
+fn driver_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualSuffixFailureV1 {
+    match error {
         CounterfactualAdmissionErrorV1::DriverDeclarationRejected(rejection) => {
             CounterfactualSuffixFailureV1::DriverDeclarationRejected(rejection)
         }

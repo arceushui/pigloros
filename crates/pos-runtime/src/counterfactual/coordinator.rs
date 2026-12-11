@@ -1524,6 +1524,25 @@ fn stage_declared_tick<S: FactualPrefixReadPortV1>(
     let declaration = stager
         .stage_tick_with_dependencies(&tick_inputs(plan, generation, tick))
         .or(Err(CounterfactualAdmissionErrorV1::PluginFailure))?;
+    stage_declaration(
+        store,
+        plan,
+        generation,
+        (tick, after_tick),
+        carry,
+        declaration,
+    )
+}
+
+/// Stage `declaration` in the form it is in.
+fn stage_declaration<S: FactualPrefixReadPortV1>(
+    store: &S,
+    plan: &CounterfactualPlanV1,
+    generation: ForkGenerationV1,
+    (tick, after_tick): (u64, u64),
+    carry: &ProvisionalCarryV1,
+    declaration: CounterfactualStagedTickV1,
+) -> Result<(PipelineDraftBatchV1, TickDependencyRecordV1), CounterfactualAdmissionErrorV1> {
     if declaration.mixes_forms() {
         return Err(BINDING_MISMATCH);
     }
