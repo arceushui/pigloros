@@ -351,7 +351,7 @@ fn retained_tick(entry: &PluginEntry) -> u64 {
 /// draft of an entry has an entry here. A registration without an admission is
 /// only the test-support `register_driver` Driver, which owns no Event type and
 /// stages no draft.
-fn output_authorities(entry: &PluginEntry) -> BTreeMap<&str, OutputAuthorityV1> {
+pub(super) fn output_authorities(entry: &PluginEntry) -> BTreeMap<&str, OutputAuthorityV1> {
     let declarations = entry
         .output_admission
         .iter()
