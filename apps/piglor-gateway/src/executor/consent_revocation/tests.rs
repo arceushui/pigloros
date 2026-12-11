@@ -219,7 +219,6 @@ async fn send(
             (revocation, Some(CorrelationId::new())),
             scope(),
             permit,
-            10,
             reservation,
             authority.clone(),
         )
@@ -399,7 +398,6 @@ fn dispatch(store: &mut ExecutorStore, authority: &ConsentAuthority) -> Result<E
             revocation: &revocation,
             correlation: None,
             permit: ok(authority.serving_append_permit()),
-            maximum: 10,
             cleanup_scope: scope(),
             authority,
             reservation: &reservation,
@@ -447,7 +445,6 @@ fn frozen_run(
             revocation: &revocation,
             correlation: None,
             permit,
-            maximum: 10,
             cleanup_scope: scope(),
             authority: &authority,
             reservation: &reservation,
@@ -603,7 +600,6 @@ async fn a_grant_the_store_does_not_hold_is_dropped_from_the_authority() {
             (revocation.clone(), None),
             scope(),
             permit,
-            10,
             reservation,
             authority.clone(),
         )
@@ -1028,7 +1024,6 @@ async fn memory_observation() -> (Kind, u64, bool) {
             (memory.revocation.clone(), None),
             scope(),
             memory.permit,
-            10,
             reservation,
             memory.authority.clone(),
         )

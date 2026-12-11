@@ -6099,24 +6099,25 @@ impl EventStore for MemoryStore {
         })
     }
 
-    fn append_unshared_consent_revocation_bounded(
+    fn append_unshared_consent_revocation(
         &mut self,
         timeline: TimelineId,
         drafts: &[EventDraft],
         permit: ConsentAppendPermit,
-        max_owned_events: u64,
         cleanup_scope: AppendDedupScope,
-    ) -> Result<Option<Vec<Event>>, CoreError> {
+    ) -> Result<Vec<Event>, CoreError> {
         self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, |store| {
             crate::ensure_gateway_consent_revocation(drafts, timeline).and_then(|()| {
-                store.append_bounded_with_boundary(
-                    timeline,
-                    drafts,
-                    max_owned_events,
-                    true,
-                    Some(permit),
-                    Some(cleanup_scope),
-                )
+                store
+                    .append_bounded_with_boundary(
+                        timeline,
+                        drafts,
+                        u64::MAX,
+                        true,
+                        Some(permit),
+                        Some(cleanup_scope),
+                    )
+                    .and_then(crate::unbounded_append_events)
             })
         })
     }
@@ -14944,14 +14945,13 @@ mod coverage_entrypoints {
         let permit = ok(authority.serving_append_permit());
         ok(store.bind_consent_authority(permit));
         let consent_scope = AppendDedupScope::from_keyed_hash([101; 32]);
-        let appended = ok(store.append_unshared_consent_revocation_bounded(
+        let appended = ok(store.append_unshared_consent_revocation(
             timeline.id(),
             std::slice::from_ref(&draft),
             permit,
-            1,
             consent_scope,
         ));
-        assert_eq!(appended.as_ref().map(Vec::len), Some(1));
+        assert_eq!(appended.len(), 1);
         assert_eq!(
             ok(store.pending_append_identity_cleanup()),
             Some(consent_scope)

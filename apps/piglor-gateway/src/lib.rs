@@ -2446,13 +2446,6 @@ impl Gateway {
             {
                 GatewayError::ConsentRevocationAlreadyRecorded
             }
-            executor::StoreExecutorError::Store(CoreError::Storage(message))
-                if message == "event limit reached" =>
-            {
-                GatewayError::EventLimitReached {
-                    maximum: self.limits.max_events_per_timeline,
-                }
-            }
             other => self.fence_consent_append_failure(other),
         }
     }
@@ -3280,7 +3273,6 @@ impl Gateway {
                 (revocation.clone(), key),
                 scope,
                 permit,
-                self.limits.max_events_per_timeline,
                 reservation,
                 self.consent_authority.clone(),
             )
@@ -6088,14 +6080,13 @@ mod tests {
             self.append(timeline, drafts).map(Some)
         }
 
-        fn append_unshared_consent_revocation_bounded(
+        fn append_unshared_consent_revocation(
             &mut self,
             timeline: TimelineId,
             drafts: &[EventDraft],
             _permit: pos_core::ConsentAppendPermit,
-            max_owned_events: u64,
             _cleanup_scope: AppendDedupScope,
-        ) -> Result<Option<Vec<Event>>, CoreError> {
+        ) -> Result<Vec<Event>, CoreError> {
             if matches!(self.mode, ScriptMode::FenceConsentRevocationAppend) {
                 return Err(CoreError::ConsentAuthority(
                     pos_core::ConsentAuthorityErrorV1::LeaseFenced,
@@ -6106,7 +6097,7 @@ mod tests {
                     executor::CONSENT_REVOCATION_ALREADY_RECORDED.to_owned(),
                 ));
             }
-            self.append_bounded(timeline, drafts, max_owned_events)
+            self.append(timeline, drafts)
         }
 
         fn read(&self, timeline: TimelineId, _range: SeqRange) -> Result<Vec<Event>, CoreError> {

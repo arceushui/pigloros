@@ -32,7 +32,6 @@ pub(super) struct RevocationAppend<'a> {
     pub(super) revocation: &'a ConsentRevokedV1,
     pub(super) correlation: Option<CorrelationId>,
     pub(super) permit: ConsentAppendPermit,
-    pub(super) maximum: u64,
     pub(super) cleanup_scope: AppendDedupScope,
     pub(super) authority: &'a ConsentAuthority,
     #[cfg(all(target_os = "linux", test))]
@@ -115,29 +114,28 @@ impl UnsharedPort<'_> {
             .execute(
                 |host| {
                     host.command_sender().and_then(|mut sender| {
-                        sender.append_unshared_consent_revocation_bounded(
+                        sender.append_unshared_consent_revocation(
                             append.timeline,
                             &drafts,
                             append.permit,
-                            append.maximum,
                             append.cleanup_scope,
                         )
                     })
                 },
                 |store| {
-                    store.append_unshared_consent_revocation_bounded(
+                    store.append_unshared_consent_revocation(
                         append.timeline,
                         &drafts,
                         append.permit,
-                        append.maximum,
                         append.cleanup_scope,
                     )
                 },
             )
             .and_then(|events| {
                 events
-                    .and_then(|events| events.into_iter().next())
-                    .ok_or_else(|| CoreError::Storage("event limit reached".to_owned()))
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| CoreError::Storage(NO_EVENT.to_owned()))
             })
     }
 
@@ -296,7 +294,6 @@ pub(super) struct RevokeConsentCommand {
     pub(super) revocation: (ConsentRevokedV1, Option<CorrelationId>),
     pub(super) cleanup_scope: AppendDedupScope,
     pub(super) permit: ConsentAppendPermit,
-    pub(super) maximum: u64,
     pub(super) reservation: ConsentRevocationReservation,
     pub(super) authority: ConsentAuthority,
     pub(super) reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
@@ -309,7 +306,6 @@ impl WorkerCommandV1 for RevokeConsentCommand {
             revocation: (revocation, correlation),
             cleanup_scope,
             permit,
-            maximum,
             reservation,
             authority,
             reply,
@@ -322,7 +318,6 @@ impl WorkerCommandV1 for RevokeConsentCommand {
                 revocation: &revocation,
                 correlation,
                 permit,
-                maximum,
                 cleanup_scope,
                 authority: &authority,
                 #[cfg(all(target_os = "linux", test))]

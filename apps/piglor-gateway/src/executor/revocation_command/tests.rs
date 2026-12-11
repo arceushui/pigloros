@@ -49,24 +49,22 @@ impl EventStore for FaultStore {
         self.inner.append(timeline, drafts)
     }
 
-    fn append_unshared_consent_revocation_bounded(
+    fn append_unshared_consent_revocation(
         &mut self,
         timeline: TimelineId,
         drafts: &[EventDraft],
         permit: ConsentAppendPermit,
-        maximum: u64,
         cleanup_scope: AppendDedupScope,
-    ) -> Result<Option<Vec<Event>>, CoreError> {
+    ) -> Result<Vec<Event>, CoreError> {
         match self.fault {
-            Fault::Absent => self.inner.append_unshared_consent_revocation_bounded(
+            Fault::Absent => self.inner.append_unshared_consent_revocation(
                 timeline,
                 drafts,
                 permit,
-                maximum,
                 cleanup_scope,
             ),
             Fault::Error => Err(CoreError::Storage("injected failure".to_owned())),
-            Fault::Empty => Ok(None),
+            Fault::Empty => Ok(Vec::new()),
             Fault::Panic => std::panic::resume_unwind(Box::new("injected panic")),
         }
     }
@@ -172,7 +170,6 @@ impl Rig {
             revocation: (revoked(&self.grant, fence_seq), None),
             cleanup_scope: AppendDedupScope::from_keyed_hash([1; 32]),
             permit: crate::serving_permit(&self.authority),
-            maximum: 10,
             reservation,
             authority: self.authority.clone(),
             reply,
@@ -246,10 +243,10 @@ fn a_store_failure_rolls_the_early_fence_back() -> TestResult {
 }
 
 #[test]
-fn an_event_limit_refusal_rolls_the_early_fence_back() -> TestResult {
+fn an_append_without_an_event_rolls_the_early_fence_back() -> TestResult {
     let mut rig = rig(Fault::Empty)?;
     let result = rig.run(1)?;
-    assert_eq!(message(&result), "event limit reached");
+    assert_eq!(message(&result), NO_EVENT);
     assert!(rig.is_valid());
     Ok(())
 }
@@ -358,7 +355,6 @@ mod seam {
             revocation,
             correlation: None,
             permit: crate::serving_permit(authority),
-            maximum: 10,
             cleanup_scope: AppendDedupScope::from_keyed_hash([1; 32]),
             authority,
             reservation: held,

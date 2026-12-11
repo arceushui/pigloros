@@ -111,7 +111,6 @@ fn a_panic_while_the_command_runs_rolls_the_early_fence_back() {
             revocation: (world.revocation(2), None),
             cleanup_scope: scope(),
             permit,
-            maximum: 10,
             reservation,
             authority: authority.clone(),
             reply,
@@ -134,7 +133,6 @@ async fn a_request_dropped_before_it_is_sent_rolls_the_early_fence_back() {
         (world.revocation(2), None),
         scope(),
         permit,
-        10,
         reservation,
         authority.clone(),
     );
@@ -155,7 +153,6 @@ fn a_queued_command_dropped_before_it_runs_rolls_the_early_fence_back() {
         revocation: (world.revocation(2), None),
         cleanup_scope: scope(),
         permit,
-        maximum: 10,
         reservation,
         authority: authority.clone(),
         reply,

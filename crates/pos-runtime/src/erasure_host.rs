@@ -5456,25 +5456,18 @@ impl ErasureCommandSenderV1<'_> {
     ///
     /// # Errors
     /// Returns only payload-free host errors.
-    pub fn append_unshared_consent_revocation_bounded(
+    pub fn append_unshared_consent_revocation(
         &mut self,
         timeline: TimelineId,
         drafts: &[EventDraft],
         permit: ConsentAppendPermit,
-        maximum: u64,
         cleanup_scope: AppendDedupScope,
-    ) -> Result<Option<Vec<Event>>, ErasureHostErrorV1> {
+    ) -> Result<Vec<Event>, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation)?;
         self.host
             .store
             .host_store()
-            .append_unshared_consent_revocation_bounded(
-                timeline,
-                drafts,
-                permit,
-                maximum,
-                cleanup_scope,
-            )
+            .append_unshared_consent_revocation(timeline, drafts, permit, cleanup_scope)
             .map_store_error()
     }
 
@@ -12183,15 +12176,12 @@ mod tests {
         let cleanup_scope = AppendDedupScope::from_keyed_hash([4; 32]);
         assert!(host
             .command_sender()
-            .and_then(
-                |mut sender| sender.append_unshared_consent_revocation_bounded(
-                    timeline,
-                    &[revocation_draft],
-                    serving_permit(authority),
-                    8,
-                    cleanup_scope,
-                )
-            )
+            .and_then(|mut sender| sender.append_unshared_consent_revocation(
+                timeline,
+                &[revocation_draft],
+                serving_permit(authority),
+                cleanup_scope,
+            ))
             .is_ok());
         cleanup_scope
     }
@@ -12673,11 +12663,10 @@ mod tests {
                 Err(ErasureHostErrorV1::StaleGeneration)
             );
             assert_eq!(
-                sender.append_unshared_consent_revocation_bounded(
+                sender.append_unshared_consent_revocation(
                     root.id(),
                     &[],
                     serving_permit(&authority),
-                    1,
                     cleanup_scope,
                 ),
                 Err(ErasureHostErrorV1::StaleGeneration)

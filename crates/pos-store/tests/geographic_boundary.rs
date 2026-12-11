@@ -179,7 +179,7 @@ fn assert_generic_consent_admission_is_closed(store: &mut dyn EventStore) {
         .is_err());
 
     assert!(store
-        .append_unshared_consent_revocation_bounded(
+        .append_unshared_consent_revocation(
             timeline.id(),
             &[EventDraft::new(
                 entity,
@@ -189,7 +189,6 @@ fn assert_generic_consent_admission_is_closed(store: &mut dyn EventStore) {
             ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
                 .serving_append_permit()
                 .test_ok(),
-            10,
             AppendDedupScope::from_keyed_hash([5; 32]),
         )
         .is_err());
@@ -228,24 +227,17 @@ fn assert_consent_coordinate_mismatch_is_closed<S: EventStore + GeoLocationAdmis
         .serving_append_permit()
         .test_ok();
     assert!(store
-        .append_unshared_consent_revocation_bounded(
+        .append_unshared_consent_revocation(
             timeline.id(),
             std::slice::from_ref(&revocation_draft),
             foreign_permit,
-            10,
             scope,
         )
         .test_err()
         .to_string()
         .contains("does not match the bound authority"));
     assert!(store
-        .append_unshared_consent_revocation_bounded(
-            timeline.id(),
-            &[revocation_draft],
-            permit,
-            10,
-            scope
-        )
+        .append_unshared_consent_revocation(timeline.id(), &[revocation_draft], permit, scope)
         .test_err()
         .to_string()
         .contains("coordinate mismatch"));

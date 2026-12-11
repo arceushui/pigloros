@@ -956,6 +956,13 @@ pub(crate) fn unbounded_append_outcome(
     })
 }
 
+/// Convert the optional result of a bounded append helper that had no ceiling.
+pub(crate) fn unbounded_append_events(events: Option<Vec<Event>>) -> Result<Vec<Event>, CoreError> {
+    events.ok_or_else(|| {
+        CoreError::Storage("unbounded append unexpectedly hit an event limit".to_owned())
+    })
+}
+
 // ADR-021 admission comparison shared by every store adapter. Adapters call
 // these helpers inside their final commit serialization point, so
 // `MemoryStore` and `SqliteStore` apply one comparison order and one set of
@@ -1812,7 +1819,7 @@ mod tests {
         let permit = authority.serving_append_permit().test_ok();
         let scope = AppendDedupScope::from_keyed_hash([2; 32]);
         let missing = store
-            .append_unshared_consent_revocation_bounded(timeline.id(), &[draft], permit, 1, scope)
+            .append_unshared_consent_revocation(timeline.id(), &[draft], permit, scope)
             .test_err();
         assert!(missing.to_string().contains("not bound"));
 
@@ -1856,6 +1863,12 @@ mod tests {
             Ok(AppendOrDuplicateOutcome::Conflict)
         ));
         assert!(unbounded_append_outcome(None).is_err());
+    }
+
+    #[test]
+    fn unbounded_append_events_maps_both_optional_states() {
+        assert!(unbounded_append_events(Some(Vec::new())).is_ok());
+        assert!(unbounded_append_events(None).is_err());
     }
 
     #[cfg(feature = "sqlite")]
