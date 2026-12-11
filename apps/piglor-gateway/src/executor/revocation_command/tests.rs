@@ -19,6 +19,7 @@ fn failed(error: impl std::fmt::Debug) -> String {
 enum Fault {
     Absent,
     Error,
+    Frozen,
     Empty,
     Panic,
 }
@@ -64,6 +65,7 @@ impl EventStore for FaultStore {
                 cleanup_scope,
             ),
             Fault::Error => Err(CoreError::Storage("injected failure".to_owned())),
+            Fault::Frozen => Err(CoreError::ErasureAccessFrozen),
             Fault::Empty => Ok(Vec::new()),
             Fault::Panic => std::panic::resume_unwind(Box::new("injected panic")),
         }
@@ -245,8 +247,45 @@ fn a_store_failure_quarantines_the_authority_with_an_unknown_cause() -> TestResu
         rig.authority.state(),
         ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
     );
-    assert!(!rig.is_valid());
+    assert_eq!(rig.reserve(1).err(), Some(ConsentError::Quarantined));
+    assert_eq!(rig.head()?, 0);
     Ok(())
+}
+
+#[test]
+fn a_refusal_before_any_write_keeps_the_authority_serving_and_releases_the_fence() -> TestResult {
+    let mut rig = rig(Fault::Frozen)?;
+    let result = rig.run(1)?;
+    assert!(matches!(
+        result,
+        Err(StoreExecutorError::Store(CoreError::ErasureAccessFrozen))
+    ));
+    assert_eq!(rig.authority.state(), ConsentAuthorityStateV1::Serving);
+    assert!(rig.is_valid());
+    assert_eq!(rig.head()?, 0);
+    Ok(())
+}
+
+#[test]
+fn only_a_refusal_that_wrote_nothing_is_definite() {
+    for definite in [
+        CoreError::TimelineNotFound(TimelineId::new()),
+        CoreError::ErasureAccessFrozen,
+        CoreError::ErasureContainmentUnavailable,
+        CoreError::ModeBindingStale,
+        CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Busy),
+        CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Quarantined),
+    ] {
+        assert!(refused_without_write(&definite), "{definite:?}");
+    }
+    for unknown in [
+        CoreError::Storage("commit failed".to_owned()),
+        CoreError::StorageOutcomeUnknown("commit".to_owned()),
+        CoreError::ConsentAuthority(ConsentAuthorityErrorV1::LeaseFenced),
+        CoreError::ArtifactUnavailable,
+    ] {
+        assert!(!refused_without_write(&unknown), "{unknown:?}");
+    }
 }
 
 #[test]
@@ -258,7 +297,8 @@ fn an_append_without_an_event_quarantines_the_authority() -> TestResult {
         rig.authority.state(),
         ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
     );
-    assert!(!rig.is_valid());
+    assert_eq!(rig.reserve(1).err(), Some(ConsentError::Quarantined));
+    assert_eq!(rig.head()?, 0);
     Ok(())
 }
 

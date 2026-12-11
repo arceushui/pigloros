@@ -6003,7 +6003,6 @@ mod tests {
         FailAppend,
         FailConsentRevocationAppend,
         FenceConsentRevocationAppend,
-        RecordedConsentRevocationAppend,
         FailRead,
         ReadPayloadTooLarge,
         ReadMetadataTooLarge,
@@ -6090,11 +6089,6 @@ mod tests {
             if matches!(self.mode, ScriptMode::FenceConsentRevocationAppend) {
                 return Err(CoreError::ConsentAuthority(
                     pos_core::ConsentAuthorityErrorV1::LeaseFenced,
-                ));
-            }
-            if matches!(self.mode, ScriptMode::RecordedConsentRevocationAppend) {
-                return Err(CoreError::Storage(
-                    executor::CONSENT_REVOCATION_ALREADY_RECORDED.to_owned(),
                 ));
             }
             self.append(timeline, drafts)
@@ -6762,7 +6756,7 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn gateway_revocation_preserves_unclassified_append_errors() {
+    async fn gateway_revocation_preserves_unclassified_append_errors_and_quarantines() {
         let gateway = Gateway::new(Box::new(ScriptedStore {
             mode: ScriptMode::FailConsentRevocationAppend,
         }));
@@ -6791,7 +6785,9 @@ mod tests {
         ));
         assert_eq!(
             gateway.consent_authority.state(),
-            pos_core::ConsentAuthorityStateV1::Serving
+            pos_core::ConsentAuthorityStateV1::Quarantined(
+                pos_core::ConsentQuarantineCauseV1::Unknown
+            )
         );
         drop(gateway);
     }
@@ -6813,27 +6809,10 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn a_revocation_another_path_recorded_is_a_typed_refusal() {
-        let gateway = Gateway::new(Box::new(ScriptedStore {
-            mode: ScriptMode::RecordedConsentRevocationAppend,
-        }));
-        let timeline = gateway
-            .create_timeline("consent-revocation-recorded", None)
-            .await
-            .test_ok();
-        let token =
-            gateway.record_grant_for_test(timeline.id(), &consent_grant(EntityId::new(), 1));
-        let error = gateway
-            .issue_consent_revocation(
-                &timeline.id().to_string(),
-                ConsentRevokedV1 {
-                    subject_id: token.subject_id(),
-                    grantee_id: token.grantee_id(),
-                    grant_seq: token.grant_seq(),
-                    fence_seq: Seq::ZERO.as_u64().saturating_add(1),
-                },
-            )
-            .await
-            .test_err();
+        let gateway = memory_gw();
+        let error = gateway.revocation_append_failure(executor::StoreExecutorError::Store(
+            CoreError::Storage(executor::CONSENT_REVOCATION_ALREADY_RECORDED.to_owned()),
+        ));
         assert!(matches!(
             error,
             GatewayError::ConsentRevocationAlreadyRecorded

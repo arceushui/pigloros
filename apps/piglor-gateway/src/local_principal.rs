@@ -1876,6 +1876,7 @@ mod tests {
     use pos_core::{
         AuthorityViewV1, CapabilityRevocationDraftV1, CapabilityRevocationV1,
         ErasureRecoveryLimitsV1, Event, Kind, SeqRange, EVENT_TYPE_CONSENT_GRANTED_V1,
+        EVENT_TYPE_CONSENT_REVOKED_V1,
     };
     use pos_runtime::ErasureCoordinatorCompositionV1;
     use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
@@ -3792,6 +3793,36 @@ mod tests {
 
         a_restart_and_a_migration_keep_the_revocation(&path, actor, &refs, &revoked, revocation)
             .await?;
+        Ok(())
+    }
+
+    /// A store failure while a revocation is appended answers the opaque
+    /// failure once, then the quarantined authority refuses every later
+    /// revocation as unavailable.
+    #[tokio::test]
+    async fn a_failed_revocation_append_quarantines_the_served_authority() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = sqlite_path(&directory)?;
+        bind_local(&path)?;
+        let actor = actor()?;
+        let (gateway, app) = consented_gateway(&path, &consented_provision()?)?;
+        let granted = session_of(&app, actor).await?;
+        let refs = (0..2)
+            .map(|index| granted["consents"][index]["consent_ref"].clone())
+            .collect::<Vec<_>>();
+        rusqlite::Connection::open(&path)?.execute_batch(&format!(
+            "CREATE TRIGGER refuse_revocation BEFORE INSERT ON events \
+             WHEN NEW.event_type = '{EVENT_TYPE_CONSENT_REVOKED_V1}' \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ))?;
+
+        let (failed, _) = revoke_with(&app, actor, &refs[0], "revoke-first").await?;
+        assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
+        let (later, _) = revoke_with(&app, actor, &refs[1], "revoke-second").await?;
+        assert_eq!(later, StatusCode::SERVICE_UNAVAILABLE);
+        gateway.shutdown().await?;
+        drop(gateway);
+        drop(app);
         Ok(())
     }
 

@@ -11,10 +11,10 @@ use pos_store::sqlite::consent_revocation_coordinator::{
     ConsentRevocationResolutionV1, PendingConsentRevocationV1,
 };
 use pos_store::sqlite::consent_revocation_types::{
-    ConsentAuthorityErrorV1 as StoreAuthorityError, ConsentRevocationAppendV1,
-    ConsentRevocationIntentV1, ConsentRevocationJournalErrorV1 as Refusal,
-    ConsentRevocationOperationIdV1, ConsentRevocationPublishedStateV1, ConsentRevocationReceiptV1,
-    ConsentRevocationRequestV1,
+    ConsentAuthorityErrorV1 as StoreAuthorityError, ConsentRevocationAbortV1,
+    ConsentRevocationAppendV1, ConsentRevocationIntentV1,
+    ConsentRevocationJournalErrorV1 as Refusal, ConsentRevocationOperationIdV1,
+    ConsentRevocationPublishedStateV1, ConsentRevocationReceiptV1, ConsentRevocationRequestV1,
 };
 use std::cell::RefCell;
 use tokio::sync::oneshot;
@@ -94,6 +94,27 @@ pub(super) fn refusal_to_core(refusal: Refusal) -> CoreError {
     }
 }
 
+const NOTHING_WRITTEN: ConsentRevocationAppendV1 = ConsentRevocationAppendV1::Receipt(
+    ConsentRevocationReceiptV1::Aborted(ConsentRevocationAbortV1::SessionResolved),
+);
+
+/// Whether the store refused the append before it wrote anything.
+///
+/// Only a refusal that provably committed nothing leaves the authority
+/// serving; any other failure may have left the revocation durable.
+const fn refused_without_write(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::TimelineNotFound(_)
+            | CoreError::ErasureAccessFrozen
+            | CoreError::ErasureContainmentUnavailable
+            | CoreError::ModeBindingStale
+            | CoreError::ConsentAuthority(
+                ConsentAuthorityErrorV1::Busy | ConsentAuthorityErrorV1::Quarantined
+            )
+    )
+}
+
 /// The revocation port of an authority without a lease.
 ///
 /// The intent and the reservation live in process memory only: no journal row
@@ -148,7 +169,11 @@ impl UnsharedPort<'_> {
                     event_id: event.id,
                 })
             })
-            .map_err(|_| Refusal::Indeterminate);
+            .or_else(|error| {
+                refused_without_write(error)
+                    .then_some(NOTHING_WRITTEN)
+                    .ok_or(Refusal::Indeterminate)
+            });
         self.outcome = Some(result);
         step
     }
