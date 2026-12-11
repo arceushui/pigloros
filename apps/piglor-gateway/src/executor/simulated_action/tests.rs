@@ -408,6 +408,22 @@ fn a_failed_committed_read_is_indeterminate_unless_the_binding_is_stale() {
     }
 }
 
+/// A host refusal on the factual Timeline keeps the admission's answer: a
+/// frozen Timeline is the deleted answer, any other refusal a store failure.
+#[test]
+fn a_host_refusal_on_the_factual_timeline_keeps_the_admission_answer() {
+    assert!(matches!(
+        commit_host_error(ErasureHostErrorV1::AccessFrozen),
+        SimulatedCommitErrorV1::Action(ActionCommandError::Executor(StoreExecutorError::Store(
+            pos_core::CoreError::ErasureAccessFrozen
+        )))
+    ));
+    assert!(matches!(
+        commit_host_error(ErasureHostErrorV1::AdapterFailure),
+        SimulatedCommitErrorV1::Action(ActionCommandError::Executor(StoreExecutorError::Store(_)))
+    ));
+}
+
 /// Whether `error` is the unavailable action path.
 fn is_unavailable(error: &ActionCommandError) -> bool {
     matches!(

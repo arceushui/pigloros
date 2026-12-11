@@ -2053,6 +2053,13 @@ fn open_host_store(config: StoreConfig) -> Result<Box<HostStoreObjectV1>, CoreEr
 }
 
 /// The child of a committed FCC1 delivery, or `None` for every other outcome.
+const fn is_leased(permit: &ConsentAppendPermit) -> bool {
+    matches!(
+        permit.origin(),
+        pos_core::ConsentAuthorityOriginV1::Leased(_)
+    )
+}
+
 fn committed_fork_child(execution: &ForkDeliveryExecutionV1) -> Option<TimelineId> {
     match execution {
         ForkDeliveryExecutionV1::Committed(result) => match result.as_ref() {
@@ -2900,10 +2907,7 @@ impl ErasureExecutionHostV1 {
             .host_store()
             .bind_consent_authority(permit)
             .map_store_error()?;
-        self.consent_read_required = matches!(
-            permit.origin(),
-            pos_core::ConsentAuthorityOriginV1::Leased(_)
-        );
+        self.consent_read_required = is_leased(&permit);
         Ok(())
     }
 
