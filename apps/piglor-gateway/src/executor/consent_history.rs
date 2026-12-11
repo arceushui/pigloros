@@ -6,16 +6,15 @@ use super::{
 };
 use crate::consent_read::{verified_history, ConsentHistoryItem};
 use pos_core::{
-    store::{EventReadBounds, SeqRange},
-    CoreError, Seq, TimelineId,
+    store::{EventReadBounds, EventStore, SeqRange},
+    ConsentAuthority, CoreError, ErasureHostErrorV1, Seq, TimelineId,
 };
-use pos_runtime::{ErasureExecutionHostV1, ErasureReadSenderV1};
+use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1, ErasureReadSenderV1};
+use pos_store::verify_signed_timeline_range_v1;
 use tokio::sync::oneshot;
 
 #[cfg(test)]
-use pos_core::store::EventStore;
-#[cfg(test)]
-use pos_store::verify_signed_timeline_range_v1;
+use std::convert::identity;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -29,6 +28,7 @@ pub(crate) type ConsentCatchUp = Option<Vec<ConsentHistoryItem>>;
 pub(super) struct ConsentHistoryCommand {
     pub(super) timeline: TimelineId,
     pub(super) bounds: EventReadBounds,
+    pub(super) authority: Option<ConsentAuthority>,
     pub(super) reply: oneshot::Sender<Result<ConsentCatchUp, StoreExecutorError>>,
 }
 
@@ -37,17 +37,20 @@ impl WorkerCommandV1 for ConsentHistoryCommand {
         let Self {
             timeline,
             bounds,
+            authority,
             reply,
         } = *self;
         let history = match &mut state.store {
-            ExecutorStore::Host(host, _) => host_catch_up(host, timeline, bounds),
+            ExecutorStore::Host(host, _) => {
+                host_catch_up(host, authority.as_ref(), timeline, bounds)
+            }
             #[cfg(test)]
             ExecutorStore::Generic(store) => {
-                store_history(store.as_mut(), timeline, bounds).map(Some)
+                store_history(store.as_mut(), timeline, bounds, identity).map(Some)
             }
             #[cfg(test)]
             ExecutorStore::Gateway(store) => {
-                store_history(store.event_store(), timeline, bounds).map(Some)
+                store_history(store.event_store(), timeline, bounds, identity).map(Some)
             }
         };
         send_store_result(reply, history);
@@ -65,24 +68,25 @@ pub(super) fn host_history(
     timeline: TimelineId,
     bounds: EventReadBounds,
 ) -> Result<Vec<ConsentHistoryItem>, CoreError> {
-    host_catch_up(host, timeline, bounds)
+    host_catch_up(host, None, timeline, bounds)
         .and_then(|read| read.ok_or(CoreError::ErasureAccessFrozen))
 }
 
 /// The history of `timeline`, or `None` when a verified fence row freezes it.
 ///
-/// A frozen refusal without such a row stays a refusal, and so does a row
-/// that cannot be read and every frozen refusal in a build that cannot read
-/// the rows.
+/// With an `authority` the read runs inside its fenced snapshot. A frozen
+/// refusal without a fence row stays a refusal, and so does a row that cannot
+/// be read and every frozen refusal in a build that cannot read the rows.
 fn host_catch_up(
     host: &mut ErasureExecutionHostV1,
+    authority: Option<&ConsentAuthority>,
     timeline: TimelineId,
     bounds: EventReadBounds,
 ) -> Result<ConsentCatchUp, CoreError> {
     host.read_sender()
         .map_err(host_error_to_core)
         .and_then(
-            |mut sender| match sender_history(&mut sender, timeline, bounds) {
+            |mut sender| match catch_up_history(&mut sender, authority, timeline, bounds) {
                 #[cfg(all(target_os = "linux", test))]
                 Err(CoreError::ErasureAccessFrozen) => frozen_catch_up(&mut sender, timeline),
                 history => history.map(Some),
@@ -107,6 +111,46 @@ fn frozen_catch_up(
         })
 }
 
+fn catch_up_history(
+    sender: &mut ErasureReadSenderV1<'_>,
+    authority: Option<&ConsentAuthority>,
+    timeline: TimelineId,
+    bounds: EventReadBounds,
+) -> Result<Vec<ConsentHistoryItem>, CoreError> {
+    match authority {
+        Some(authority) => snapshot_history(sender, authority, timeline, bounds),
+        None => sender_history(sender, timeline, bounds),
+    }
+}
+
+/// Runs the history read inside the authority's fenced snapshot. A contended
+/// snapshot sleeps on the worker thread for up to about 1.3 s in total before
+/// it reports `Busy`, which can outlast the command deadline.
+fn snapshot_history(
+    sender: &mut ErasureReadSenderV1<'_>,
+    authority: &ConsentAuthority,
+    timeline: TimelineId,
+    bounds: EventReadBounds,
+) -> Result<Vec<ConsentHistoryItem>, CoreError> {
+    sender
+        .read_in_consent_snapshot(authority, &mut std::thread::sleep, |store| {
+            store_history(store, timeline, bounds, |error| contained(&error))
+        })
+        .map_err(snapshot_error_to_core)
+}
+
+fn contained(error: &CoreError) -> CoreError {
+    host_error_to_core(ErasureHostErrorV1::from(error))
+}
+
+fn snapshot_error_to_core(error: ConsentSnapshotReadErrorV1<CoreError>) -> CoreError {
+    match error {
+        ConsentSnapshotReadErrorV1::Host(error) => host_error_to_core(error),
+        ConsentSnapshotReadErrorV1::Authority(refusal) => CoreError::ConsentAuthority(refusal),
+        ConsentSnapshotReadErrorV1::Read(error) => error,
+    }
+}
+
 fn sender_history(
     sender: &mut ErasureReadSenderV1<'_>,
     timeline: TimelineId,
@@ -128,18 +172,20 @@ fn sender_history(
         })
 }
 
-#[cfg(test)]
 fn store_history(
     store: &dyn EventStore,
     timeline: TimelineId,
     bounds: EventReadBounds,
+    map: impl Fn(CoreError) -> CoreError + Copy,
 ) -> Result<Vec<ConsentHistoryItem>, CoreError> {
     store
         .read_bounded(timeline, HISTORY_RANGE, bounds)
         .and_then(|events| store.load_key_registry().map(|registry| (events, registry)))
+        .map_err(map)
         .and_then(|(events, registry)| {
             verified_history(events, registry.as_ref(), |range, events, anchors| {
                 verify_signed_timeline_range_v1(store, timeline, range, events, anchors, None)
+                    .map_err(map)
             })
         })
 }
