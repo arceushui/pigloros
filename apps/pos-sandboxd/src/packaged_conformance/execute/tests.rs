@@ -619,6 +619,7 @@ mod host {
                 Ok(frames.execution())
             })
             .cancelled(attempt, digest)
+            .acknowledging()
             .revoking({
                 let requested = Arc::clone(&requested);
                 move |revocation, _| {
@@ -648,6 +649,8 @@ mod host {
                     crate::hex::lower_hex(&request.unwrap_or_default()),
                     crate::hex::lower_hex(&RCA1_DIGEST),
                 ));
+            } else {
+                expected.push("sca1\trecorded".to_owned());
             }
             assert_eq!(lines.first(), Some(&"execute\texecuted"));
             assert_eq!(lines.get(1), Some(&"outcome\tCancelled"));
@@ -1174,6 +1177,7 @@ pub(super) mod fake_exchange {
         revoke: Box<Revoke>,
         written: Box<dyn Fn() + Send + Sync>,
         reports_sent: bool,
+        acknowledges: bool,
     }
 
     impl FakeExchange {
@@ -1193,6 +1197,7 @@ pub(super) mod fake_exchange {
                 revoke: Box::new(|_, _| Err(GuestRevocationError::Rejected)),
                 written: Box::new(|| {}),
                 reports_sent: true,
+                acknowledges: false,
             }
         }
 
@@ -1213,6 +1218,12 @@ pub(super) mod fake_exchange {
         /// Never report a cancellation request as sent.
         pub(in super::super) fn unreported(mut self) -> Self {
             self.reports_sent = false;
+            self
+        }
+
+        /// Report every cancellation as recorded before its answer.
+        pub(in super::super) fn acknowledging(mut self) -> Self {
+            self.acknowledges = true;
             self
         }
 
@@ -1287,13 +1298,17 @@ pub(super) mod fake_exchange {
             _: &[u8],
             _: Option<[u8; 32]>,
             _: Duration,
-            sent: impl FnOnce(),
+            (sent, recorded): (impl FnOnce(), impl FnOnce()),
         ) -> Result<AuthenticatedCancellation, GuestControlError> {
             (self.written)();
             self.reports_sent
                 .then_some(sent)
                 .into_iter()
                 .for_each(|sent| sent());
+            self.acknowledges
+                .then_some(recorded)
+                .into_iter()
+                .for_each(|recorded| recorded());
             (self.cancel)(request)
         }
 

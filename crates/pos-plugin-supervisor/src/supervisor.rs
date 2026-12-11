@@ -47,9 +47,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use pos_runtime::community_plugin_host::{
-    CommunityPassAuthorizationV1, CommunityPluginHostErrorV1, HostInputs, InvocationReportV1,
-    NegotiatedCommunityPluginV1, PluginDescriptorV1, PluginInvocationV1, PluginOutputV1,
-    TrustDenialBasisV1,
+    negotiate_community_plugin_v1, CommunityPassAuthorizationV1, CommunityPluginExecutionProfileV1,
+    CommunityPluginHostAbiV1, CommunityPluginHostErrorV1, GatedCommunityReleaseV1, HostInputs,
+    InvocationReportV1, NegotiatedCommunityPluginV1, PluginDescriptorV1, PluginInvocationV1,
+    PluginOutputV1, TrustDenialBasisV1,
 };
 
 use self::authorize::{check_describe, check_invocation};
@@ -81,6 +82,23 @@ pub const UNAVAILABLE: Error = Error::ArtifactTrustDenied {
 pub const NOT_ACTIVE: Error = Error::ArtifactTrustDenied {
     basis: TrustDenialBasisV1::NotActive,
 };
+
+/// Negotiate `gated` after checking that it is the release of `expected_plugin_id`.
+///
+/// # Errors
+/// Returns `ArtifactTrustDenied{NotActive}` for another Plugin ID, then the negotiation
+/// refusals.
+pub(crate) fn negotiate_expected(
+    gated: &GatedCommunityReleaseV1,
+    host_abi: &CommunityPluginHostAbiV1,
+    profile: &CommunityPluginExecutionProfileV1,
+    expected_plugin_id: &str,
+) -> Result<NegotiatedCommunityPluginV1, Error> {
+    if gated.plugin_id() != expected_plugin_id {
+        return Err(NOT_ACTIVE);
+    }
+    negotiate_community_plugin_v1(gated, host_abi, profile)
+}
 
 /// Launches one fresh worker per invocation under a wall-time watchdog.
 ///
