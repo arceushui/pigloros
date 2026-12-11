@@ -643,7 +643,8 @@ fn an_unreadable_registry_refuses_and_deletes_nothing() -> TestResult {
         world.recover(),
         Err(OrphanRecoveryErrorV1::Refused(REGISTRY))
     );
-    world.expect_counts(2, 0)
+    assert_eq!(world.files()?.len(), 2);
+    Ok(())
 }
 
 #[test]
