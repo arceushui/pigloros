@@ -839,13 +839,11 @@ fn build_timeline_member(
     budget: &mut ExportReadBudgetV1,
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
-    fenced_member_read(host, |host| {
-        let read = host
-            .read_sender()
-            .map_err(ExportReadErrorV1::Host)
-            .and_then(|mut reads| reads.read_export_timeline_member(meta, local_head, budget));
-        export_member_of_read(read, (meta, actor, local_head), limits)
-    })
+    let read = host
+        .read_sender()
+        .map_err(ExportReadErrorV1::Host)
+        .and_then(|mut reads| reads.read_export_timeline_member(meta, local_head, budget));
+    export_member_of_read(read, (meta, actor, local_head), limits)
 }
 
 /// The member of `meta` from its read: a frozen fence is `evidence-missing`.
@@ -863,24 +861,6 @@ fn export_member_of_read(
     }
 }
 
-/// Run `read`, which owns a protected effect interval that cannot run inside
-/// a snapshot, between two empty fenced snapshots: a refusal of either
-/// withholds what `read` returned.
-fn fenced_member_read<T>(
-    host: &mut ErasureExecutionHostV1,
-    read: impl FnOnce(&mut ErasureExecutionHostV1) -> BuildResult<T>,
-) -> BuildResult<T> {
-    fence_export_member(host)
-        .and_then(|()| read(host))
-        .and_then(|member| fence_export_member(host).map(|()| member))
-}
-
-/// An empty fenced snapshot.
-fn fence_export_member(host: &mut ErasureExecutionHostV1) -> BuildResult<()> {
-    host.read_fenced(|_| Ok(()))
-        .map_err(export_build_read_error)
-}
-
 /// A read error of the build: a host error stays one, a store with fewer
 /// Events than the pinned head is the internal-failure arm.
 const fn subject_export_read_error(
@@ -889,6 +869,7 @@ const fn subject_export_read_error(
 ) -> ExportBuildErrorV1 {
     match error {
         ExportReadErrorV1::Host(error) => ExportBuildErrorV1::Host(error),
+        ExportReadErrorV1::Consent(refusal) => ExportBuildErrorV1::Consent(refusal),
         ExportReadErrorV1::Incomplete => ExportBuildErrorV1::Internal,
         ExportReadErrorV1::ReadBytesExceeded => ExportBuildErrorV1::TooLarge {
             maximum: limits.read_bytes,

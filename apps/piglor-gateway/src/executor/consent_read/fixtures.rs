@@ -16,6 +16,9 @@ pub(in crate::executor) type PrepareV1<'a> = &'a dyn Fn(&mut ErasureExecutionHos
 
 pub(in crate::executor) type Outcome = (&'static str, bool);
 
+/// The names of the authority refusals a read text can carry.
+const AUTHORITY_REFUSALS: [&str; 2] = ["LeaseFenced", "Quarantined"];
+
 /// What [`sqlite_outcomes`] answers for a read the fence serves and refuses.
 pub(in crate::executor) const SQLITE_OUTCOMES: [Outcome; 3] = [
     ("served", false),
@@ -37,7 +40,7 @@ pub(in crate::executor) fn error_text<T, E: Debug>(result: Result<T, E>) -> Stri
 /// authority: only an authority refusal is reported.
 pub(in crate::executor) fn refusal_text<T, E: Debug>(result: Result<T, E>) -> String {
     let text = error_text(result);
-    ["LeaseFenced", "Quarantined"]
+    AUTHORITY_REFUSALS
         .into_iter()
         .find(|name| text.contains(name))
         .map_or_else(String::new, |_| text)
@@ -106,7 +109,7 @@ fn classify(text: &str) -> &'static str {
     if text.is_empty() {
         return "served";
     }
-    ["LeaseFenced", "Quarantined"]
+    AUTHORITY_REFUSALS
         .into_iter()
         .find(|name| text.contains(name))
         .unwrap_or("failed")

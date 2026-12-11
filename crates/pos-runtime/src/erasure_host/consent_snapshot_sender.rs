@@ -47,6 +47,27 @@ impl ErasureExecutionHostV1 {
 }
 
 impl ErasureReadSenderV1<'_> {
+    /// Fence the bound consent read authority on the read transaction a
+    /// protected effect interval holds, before any data is read in it.
+    ///
+    /// # Errors
+    /// The authority's refusal; a host bound to a leased consent permit with
+    /// no read authority is refused as quarantined.
+    pub(super) fn require_consent_in_interval(&self) -> Result<(), ConsentAuthorityErrorV1> {
+        match (
+            &self.host.consent_read_authority,
+            self.host.consent_read_required,
+        ) {
+            (Some(authority), _) => self
+                .host
+                .store
+                .host_store_ref()
+                .require_consent_in_open_transaction(authority),
+            (None, true) => Err(ConsentAuthorityErrorV1::Quarantined),
+            (None, false) => Ok(()),
+        }
+    }
+
     /// Run `read` with this sender inside the fenced consent snapshot.
     ///
     /// The snapshot is open for the whole of `read`, so every sender read in it

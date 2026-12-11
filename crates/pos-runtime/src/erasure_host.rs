@@ -7890,6 +7890,16 @@ mod tests {
                 authority,
             )
         }
+
+        fn require_consent_in_open_transaction(
+            &self,
+            authority: &ConsentAuthority,
+        ) -> Result<(), pos_core::ConsentAuthorityErrorV1> {
+            super::consent_snapshot::ConsentSnapshotPortV1::require_consent_in_open_transaction(
+                &self.inner,
+                authority,
+            )
+        }
     }
 
     impl pos_core::ErasureInventoryPersistencePortV1 for FaultStoreV1 {

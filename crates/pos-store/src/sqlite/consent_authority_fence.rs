@@ -120,6 +120,27 @@ pub fn end_consent_snapshot(
     authority.require_serving()
 }
 
+/// Fence `authority` inside a read transaction the caller already holds on the
+/// store's connection, such as a protected effect interval.
+///
+/// The checks are those of [`read_in_consent_snapshot`] without opening or
+/// closing a transaction: the generation row is read on the open transaction,
+/// so it shares its snapshot with the data read after it.
+///
+/// # Errors
+/// The refusals of [`read_in_consent_snapshot`] except `Busy`; a connection
+/// in autocommit mode is a refusal as `LeaseFenced` for a leased authority.
+pub fn require_consent_in_open_transaction(
+    store: &SqliteStore,
+    authority: &ConsentAuthority,
+) -> Result<(), ConsentAuthorityErrorV1> {
+    authority
+        .serving_append_permit()
+        .and_then(|permit| require_bound_permit(store, authority, permit))
+        .and_then(|()| fence(&store.conn, authority))
+        .and_then(|()| authority.require_serving())
+}
+
 /// L8: an authority quarantined during the read, or by a failed rollback,
 /// never hands out the value, and a failed read reports the quarantine too.
 /// A refusal that already came from the authority is returned unchanged.

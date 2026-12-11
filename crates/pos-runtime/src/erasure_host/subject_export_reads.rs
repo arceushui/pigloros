@@ -165,7 +165,12 @@ impl ErasureReadSenderV1<'_> {
         let fenced = self.with_protected_ancestry_fence(
             meta.id,
             ErasureProtectedOperationV1::Export,
-            &mut |sender| read = sender.export_member_events(meta, local_head, budget),
+            &mut |sender| {
+                read = sender
+                    .require_consent_in_interval()
+                    .map_err(ExportReadErrorV1::Consent)
+                    .and_then(|()| sender.export_member_events(meta, local_head, budget));
+            },
         );
         fenced.map_err(ExportReadErrorV1::Host).and(read)
     }

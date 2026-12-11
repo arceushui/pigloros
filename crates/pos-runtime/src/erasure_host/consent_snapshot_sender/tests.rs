@@ -2,15 +2,16 @@
 use super::super::ErasureExecutionHostV1;
 use super::ConsentSnapshotReadErrorV1 as Refused;
 use super::ErasureReadSenderV1;
+use crate::subject_export::{ExportReadBudgetV1, ExportReadErrorV1, ExportTimelineReadV1};
 use pos_core::{
     ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
     ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, ErasureHostErrorV1,
-    ErasureRecoveryLimitsV1, ErasureReferenceV1,
+    ErasureRecoveryLimitsV1, ErasureReferenceV1, TimelineId, TimelineMeta,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
 use std::cell::Cell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Read = Result<u64, Refused<&'static str>>;
@@ -379,5 +380,94 @@ fn a_host_bound_to_a_leased_permit_refuses_reads_until_a_read_authority_is_bound
 fn a_host_bound_to_an_unshared_permit_reads_without_a_read_authority() -> TestResult {
     let mut host = host_bound_to(&unshared())?;
     assert_eq!(fenced_generation(&mut host, None), Ok(0));
+    Ok(())
+}
+
+type Member = Result<ExportTimelineReadV1, ExportReadErrorV1>;
+
+fn open_member(
+    host: &mut ErasureExecutionHostV1,
+) -> Result<TimelineMeta, Box<dyn std::error::Error>> {
+    let id = TimelineId::new();
+    host.command_sender()?.open_root_timeline(id, "member")?;
+    member_meta(host, id)
+}
+
+fn member_meta(
+    host: &mut ErasureExecutionHostV1,
+    id: TimelineId,
+) -> Result<TimelineMeta, Box<dyn std::error::Error>> {
+    let recorded = host.read_sender()?.timeline(id)?;
+    Ok(recorded.ok_or("not recorded")?.meta)
+}
+
+fn member_read(host: &mut ErasureExecutionHostV1, meta: &TimelineMeta) -> Member {
+    let mut budget = ExportReadBudgetV1 {
+        deadline: Instant::now() + Duration::from_mins(1),
+        remaining_read_bytes: 1 << 20,
+    };
+    host.read_sender()
+        .map_err(ExportReadErrorV1::Host)
+        .and_then(|mut sender| sender.read_export_timeline_member(meta, 0, &mut budget))
+}
+
+fn member_refusal(error: ConsentAuthorityErrorV1) -> Member {
+    Err(ExportReadErrorV1::Consent(error))
+}
+
+#[test]
+fn a_memory_member_read_is_served_for_a_serving_authority_and_withheld_otherwise() -> TestResult {
+    let mut host = memory_host()?;
+    let authority = unshared();
+    host.bind_consent_read_authority(authority.clone());
+    let meta = open_member(&mut host)?;
+    assert!(member_read(&mut host, &meta).is_ok());
+    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    assert_eq!(
+        member_read(&mut host, &meta),
+        member_refusal(ConsentAuthorityErrorV1::Quarantined)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_sqlite_member_read_is_served_at_the_stored_generation() -> TestResult {
+    let (mut host, _directory) = sqlite_host(3)?;
+    let authority = leased(3)?;
+    host.bind_consent_read_authority(authority.clone());
+    let meta = open_member(&mut host)?;
+    assert!(member_read(&mut host, &meta).is_ok());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    Ok(())
+}
+
+#[test]
+fn a_sqlite_member_read_at_another_generation_is_withheld_and_quarantines() -> TestResult {
+    let (mut host, _directory) = sqlite_host(3)?;
+    let authority = leased(4)?;
+    host.bind_consent_read_authority(authority.clone());
+    let meta = open_member(&mut host)?;
+    assert_eq!(
+        member_read(&mut host, &meta),
+        member_refusal(ConsentAuthorityErrorV1::LeaseFenced)
+    );
+    assert_eq!(authority.state(), QUARANTINED);
+    Ok(())
+}
+
+#[test]
+fn a_generation_handoff_between_member_reads_is_seen_inside_the_interval() -> TestResult {
+    let (_directory, path) = prepared_path(3)?;
+    let mut host = open_host_at(path.clone())?;
+    let authority = leased(3)?;
+    host.bind_consent_read_authority(authority.clone());
+    let meta = open_member(&mut host)?;
+    assert!(member_read(&mut host, &meta).is_ok());
+    plant_generation(&path, 4)?;
+    assert_eq!(
+        member_read(&mut host, &meta),
+        member_refusal(ConsentAuthorityErrorV1::LeaseFenced)
+    );
+    assert_eq!(authority.state(), QUARANTINED);
     Ok(())
 }

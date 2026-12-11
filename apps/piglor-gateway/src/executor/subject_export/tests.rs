@@ -2740,3 +2740,12 @@ fn a_consent_build_error_is_a_store_failure_of_the_refusal() {
         ))
     ));
 }
+
+#[test]
+fn a_consent_read_error_is_the_consent_build_error() {
+    let refusal = ConsentAuthorityErrorV1::LeaseFenced;
+    assert_eq!(
+        subject_export_read_error(ExportReadErrorV1::Consent(refusal), &ExportLimitsV1::SERVED),
+        ExportBuildErrorV1::Consent(refusal)
+    );
+}
