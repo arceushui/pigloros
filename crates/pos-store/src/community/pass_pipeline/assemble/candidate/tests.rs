@@ -313,11 +313,17 @@ fn a_timeline_with_no_selected_state_is_unavailable() -> TestResult {
 }
 
 #[test]
-fn a_selected_head_that_moved_is_stale() -> TestResult {
+fn a_pass_reserved_over_another_head_is_stale() -> TestResult {
     finishing(|case, parts, steps| {
         let members = parts.members(steps);
         let domain = &mut case.domain.world.domain;
-        domain.pass_states.get_mut(&target()).ok_or("a state")?.head = hash(0xee);
+        domain
+            .pass_records
+            .get_mut(&(target(), OPERATION))
+            .ok_or("a record")?
+            .reserved
+            .reservation
+            .predecessor_head_digest = hash(0xee);
         assert_eq!(
             domain
                 .assemble_finish(&supplied(parts, &members, &[]))
