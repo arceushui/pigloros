@@ -28,9 +28,8 @@ use pos_core::{
     EventId, Kind, Seq, Timeline, TimelineId,
 };
 use pos_runtime::{
-    ErasureExecutionHostV1, ErasureReadSenderV1, RoomCorrelationIdV1, ScenarioRoomCatalogueV1,
-    ScenarioRoomDescriptorV1, ScenarioRoomErrorV1, ScenarioRoomInputV1,
-    MAX_ROOM_DESCRIPTOR_BYTES_V1,
+    ErasureExecutionHostV1, RoomCorrelationIdV1, ScenarioRoomCatalogueV1, ScenarioRoomDescriptorV1,
+    ScenarioRoomErrorV1, ScenarioRoomInputV1, MAX_ROOM_DESCRIPTOR_BYTES_V1,
 };
 use tokio::sync::oneshot;
 
@@ -38,8 +37,8 @@ use crate::mode_profile::GatewayModeProfileIdV1;
 
 use super::consent_read::{core_error, FencedReadErrorV1};
 use super::{
-    await_command_result, host_error_to_core, CommandLifecycle, ExecutorState, ExecutorStore,
-    StoreExecutor, StoreExecutorError, WorkerCommandV1,
+    await_command_result, host_error_to_core, sender_timelines, CommandLifecycle, ExecutorState,
+    ExecutorStore, StoreExecutor, StoreExecutorError, WorkerCommandV1,
 };
 
 /// The event type of one Scenario Room revision (ADR-041 section 1).
@@ -678,13 +677,6 @@ fn stored(
                 produced_under,
             })
         })
-}
-
-/// The Timelines the host records.
-fn sender_timelines(
-    sender: &mut ErasureReadSenderV1<'_>,
-) -> Result<Vec<Timeline>, ErasureHostErrorV1> {
-    sender.timelines()
 }
 
 fn host_timelines(host: &mut ErasureExecutionHostV1) -> RoomResult<Vec<Timeline>> {

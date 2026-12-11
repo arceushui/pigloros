@@ -2052,7 +2052,6 @@ fn open_host_store(config: StoreConfig) -> Result<Box<HostStoreObjectV1>, CoreEr
     }
 }
 
-/// The child of a committed FCC1 delivery, or `None` for every other outcome.
 const fn is_leased(permit: &ConsentAppendPermit) -> bool {
     matches!(
         permit.origin(),
@@ -2060,6 +2059,7 @@ const fn is_leased(permit: &ConsentAppendPermit) -> bool {
     )
 }
 
+/// The child of a committed FCC1 delivery, or `None` for every other outcome.
 fn committed_fork_child(execution: &ForkDeliveryExecutionV1) -> Option<TimelineId> {
     match execution {
         ForkDeliveryExecutionV1::Committed(result) => match result.as_ref() {

@@ -3790,7 +3790,7 @@ fn open_action_fence(
 }
 
 /// The Timelines the host records.
-fn sender_timelines(
+pub(super) fn sender_timelines(
     sender: &mut ErasureReadSenderV1<'_>,
 ) -> Result<Vec<Timeline>, ErasureHostErrorV1> {
     sender.timelines()
