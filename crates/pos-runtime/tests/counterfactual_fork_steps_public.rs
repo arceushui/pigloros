@@ -393,16 +393,13 @@ impl World {
     }
 }
 
-fn stage(
-    stager: &mut RegistryBackedStagerV1<'_>,
-    fork: TimelineId,
-) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
+fn stage(world: &mut World) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
     let generation = ForkGenerationV1 {
-        fork,
+        fork: world.fork,
         generation: 1,
     };
     let inputs = CounterfactualTickInputsV1::for_test(generation, 5, &[], &[], &[]);
-    stager.stage_tick_with_dependencies(&inputs)
+    world.stager().stage_tick_with_dependencies(&inputs)
 }
 
 #[test]
@@ -412,10 +409,8 @@ fn the_stager_stages_the_declared_steps_and_no_records() -> TestResult {
         steps: expected_steps(&world)?,
         ..CounterfactualStagedTickV1::default()
     };
-    let fork = world.fork;
-    let mut stager = world.stager();
-    assert_eq!(stage(&mut stager, fork), Ok(expected.clone()));
-    assert_eq!(stage(&mut stager, fork), Ok(expected));
+    assert_eq!(stage(&mut world), Ok(expected.clone()));
+    assert_eq!(stage(&mut world), Ok(expected));
     Ok(())
 }
 
@@ -423,11 +418,7 @@ fn the_stager_stages_the_declared_steps_and_no_records() -> TestResult {
 fn the_stager_reports_a_failing_driver_as_the_opaque_failure() -> TestResult {
     let mut world = world()?;
     world.fail.store(true, Ordering::SeqCst);
-    let fork = world.fork;
-    assert_eq!(
-        stage(&mut world.stager(), fork),
-        Err(CounterfactualTickFailureV1)
-    );
+    assert_eq!(stage(&mut world), Err(CounterfactualTickFailureV1));
     assert_eq!(world.lead.lock().aborts, 1);
     assert_eq!(world.tail.lock().anchors, Vec::new());
     Ok(())
