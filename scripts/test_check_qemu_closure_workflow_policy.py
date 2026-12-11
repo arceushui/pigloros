@@ -145,7 +145,7 @@ class QemuClosureWorkflowPolicyTests(unittest.TestCase):
             policy.check_guest_cases(absent)
 
     def test_the_judge_step_must_keep_requiring_every_driven_case(self):
-        required = "cancel-before-release,cancel-while-running,revoked-while-running,revoked-before-admission,missing-host-feature"
+        required = "cancel-before-release,cancel-while-running,revoked-while-running,revoked-before-admission,missing-host-feature,concurrent-attempts,broker-crash-recovery"
         edits = {
             "no requirement": (f" --require-run {required}", ""),
             "one case required": (required, required.split(",", 1)[1]),
