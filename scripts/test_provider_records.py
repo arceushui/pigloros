@@ -112,7 +112,6 @@ class SubjectTests(unittest.TestCase):
     def test_records_that_do_not_name_one_provider_are_refused(self) -> None:
         spm1 = spm1_bytes()
         self.refused(sdy1_bytes(spm1, binary=b"\x66" * 32), spm1)
-        self.refused(sdy1_bytes(spm1_bytes(binary=b"\x66" * 32)), spm1)
 
     def test_records_of_the_wrong_shape_are_refused(self) -> None:
         spm1 = spm1_bytes()

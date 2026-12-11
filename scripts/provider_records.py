@@ -2,7 +2,10 @@
 """Read the provider's describe records into the digests that PCR1 names.
 
 The SDY1 the provider signed at its first describe and the SPM1 it was admitted from are the
-two inputs. The decoder reads only the definite-length unsigned integers, byte strings, text
+two inputs. This module only reads them: the record layout, the self-digests and the SDY1's
+binding to the SPM1 are authenticated by `check_provider_describe`, which runs first, and no
+signature is verified here. A digest field may be zero for the same reason: PCR1 refuses a zero
+digest when the report is built. The decoder reads only the definite-length unsigned integers, byte strings, text
 strings and arrays that those records hold, and only in their shortest deterministic form.
 """
 
@@ -117,9 +120,9 @@ def capability_set_digest(capabilities: object) -> bytes:
 def conformance_subject(sdy1: bytes, spm1: bytes) -> ConformanceSubject:
     """The tested provider's digests, from its first describe and the SPM1 it names."""
     response, _ = unsigned_fields(sdy1, "SDY1", SDY1_FIELDS)
-    manifest, manifest_digest = unsigned_fields(spm1, "SPM1", SPM1_FIELDS)
+    manifest, _ = unsigned_fields(spm1, "SPM1", SPM1_FIELDS)
     binary = digest_field(response[4])
-    if digest_field(response[3]) != manifest_digest or digest_field(manifest[5]) != binary:
+    if digest_field(manifest[5]) != binary:
         raise RecordError("the SDY1 and the SPM1 do not name the same provider")
     return ConformanceSubject(
         provider_binary_digest=binary,

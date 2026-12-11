@@ -47,7 +47,7 @@ PRODUCER_SHA256 = {
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
     "scripts/qemu-closure-evidence.sh": "63d8cba11552c56bf73800ed043140259a6a0cd922bf3070c83052b0c851598e",
     "scripts/provider_conformance_report.py": "6a5854b39c984667dfa4c449d85d5ca7c1c1537c2e550a81273d4e03e3c47dec",
-    "scripts/provider_records.py": "a5c49ca06a40943d612c8cdbd8076eadcb84b0a8ff524210f299fc53b3905d0c",
+    "scripts/provider_records.py": "6be8cacd93ab37103d219e7942fd9d9802bada9d919a4e96e12391e3c19173b9",
     "scripts/generate_pmf1_golden_vectors.py": "9db51b0b079ee38715ea536dc589cd55cd06254e997c419321529c98f77ecf3e",
     "scripts/check_provider_conformance.py": "84a40ffded225190446ed84f60c40b0c64ad26822168edf38d60c2b67d249ce2",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "954d3e30e87faba855862b2553551b212de04c9fa8e37f568ad883c77a08c5fb",
