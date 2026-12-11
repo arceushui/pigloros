@@ -614,7 +614,9 @@ fn members_in_due_order_are_ranked_by_binding_digest() -> TestResult {
             member.annotations = &ITEMS[member.roster_index];
         }
         let domain = &case.domain.world.domain;
-        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        let finish = domain
+            .assemble_finish(&supplied(parts, &members, &[]))
+            .map_err(|e| format!("DIAG assemble: {e:?}"))?;
         let digests = member_digests(domain)?;
         let mut ranked = digests.clone();
         ranked.sort();
@@ -648,7 +650,11 @@ fn members_in_due_order_are_ranked_by_binding_digest() -> TestResult {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(indices, vec![0, 1]);
-        for (rank, (digest, revision, cursor)) in progress_rows(&finish)?.into_iter().enumerate() {
+        for (rank, (digest, revision, cursor)) in progress_rows(&finish)
+            .map_err(|e| format!("DIAG rows: {e:?}"))?
+            .into_iter()
+            .enumerate()
+        {
             let at = digests
                 .iter()
                 .position(|held| *held == digest)
@@ -664,7 +670,8 @@ fn members_in_due_order_are_ranked_by_binding_digest() -> TestResult {
             assert!(revision_record(&finish, revision)?.children().contains(
                 &CommunityRecordKeyV1 {
                     magic: *b"CSC1",
-                    logical_digest: state_digest_of(at)?,
+                    logical_digest: state_digest_of(at)
+                        .map_err(|e| format!("DIAG state_digest: {e:?}"))?,
                 }
             ));
             assert!(input.invocations[rank].omissions == omissions_at(at));
@@ -681,7 +688,8 @@ fn members_in_due_order_are_ranked_by_binding_digest() -> TestResult {
                 })
                 .ok_or("a step node")?;
             assert_eq!(node.height(), INPUT_HEIGHTS[at] + 1);
-            let named = node_of(domain.store_incarnation(), 60 + u32::try_from(at)?)?
+            let named = node_of(domain.store_incarnation(), 60 + u32::try_from(at)?)
+                .map_err(|e| format!("DIAG named: {e:?}"))?
                 .reference()
                 .node_digest;
             assert!(node.children().contains(&CommunityRecordKeyV1 {
@@ -736,7 +744,8 @@ fn a_retained_member_is_a_graph_root_and_passes_through_the_seal_input() -> Test
             .into_iter()
             .filter(|member| member.roster_index != at)
             .collect();
-        let node = node_by(domain.store_incarnation(), 1, 0)?;
+        let node =
+            node_by(domain.store_incarnation(), 1, 0).map_err(|e| format!("DIAG node: {e:?}"))?;
         let retained = [CommunitySealRetainedV1 {
             member_binding_digest: kept,
             revision_node: &node,
@@ -747,10 +756,12 @@ fn a_retained_member_is_a_graph_root_and_passes_through_the_seal_input() -> Test
             required_nodes: &required,
             ..supplied(parts, &members, &retained)
         };
-        let finish = domain.assemble_finish(&sup)?;
+        let finish = domain
+            .assemble_finish(&sup)
+            .map_err(|e| format!("DIAG assemble: {e:?}"))?;
         let roots = finish.candidate().graph_roots();
         assert_eq!(roots.len(), 2);
-        let rows = progress_rows(&finish)?;
+        let rows = progress_rows(&finish).map_err(|e| format!("DIAG rows: {e:?}"))?;
         assert_eq!(rows.len(), 1);
         let new_revision = match revision_record(&finish, rows[0].1)?.producer() {
             CommunityRecordProducerV1::Node(revision) => revision,
