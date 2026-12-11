@@ -1114,12 +1114,29 @@ pub fn local_gateway(
     owntracks_owner_key: Option<&OwnTracksOwnerKey>,
     mode: &crate::mode_profile::GatewayModeBindingV1,
 ) -> io::Result<Gateway> {
-    local_gateway_with_catalogue(
+    local_gateway_serving(
         host,
         owntracks_owner_key,
         mode,
-        (&crate::simulated_action::NoInstalledActionCatalogueV1, &[]),
+        &crate::simulated_action::NoInstalledActionCatalogueV1,
     )
+}
+
+/// [`local_gateway`] with the World action registry `catalogue` answers for
+/// `mode`, configured with the world bodies the host's store records.
+///
+/// # Errors
+/// The errors of [`local_gateway`], and a recorded world-bodies record that
+/// is not canonical.
+pub(crate) fn local_gateway_serving(
+    mut host: ErasureExecutionHostV1,
+    owntracks_owner_key: Option<&OwnTracksOwnerKey>,
+    mode: &crate::mode_profile::GatewayModeBindingV1,
+    catalogue: &dyn crate::simulated_action::InstalledActionCatalogueV1,
+) -> io::Result<Gateway> {
+    crate::world_bodies::recorded_world_bodies(&mut host).and_then(|bodies| {
+        local_gateway_with_catalogue(host, owntracks_owner_key, mode, (catalogue, &bodies))
+    })
 }
 
 /// [`local_gateway`] with the World action registry `catalogue` answers
