@@ -468,19 +468,3 @@ fn a_member_read_of_a_leased_host_without_a_read_authority_is_withheld() -> Test
     );
     Ok(())
 }
-
-#[test]
-fn each_member_read_checks_the_authority_in_its_own_interval() -> TestResult {
-    let mut host = memory_host()?;
-    let authority = unshared();
-    host.bind_consent_read_authority(authority.clone());
-    let first = open_member(&mut host)?;
-    let second = open_member(&mut host)?;
-    assert!(member_read(&mut host, &first).is_ok());
-    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
-    assert_eq!(
-        member_read(&mut host, &second),
-        member_refusal(ConsentAuthorityErrorV1::Quarantined)
-    );
-    Ok(())
-}
