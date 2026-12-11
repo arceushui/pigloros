@@ -1045,20 +1045,57 @@ class ProducerShellTests(unittest.TestCase):
         self.assertTrue(output.endswith(f"line 3000 {padding}\n"))
         self.assertNotIn("line 1 ", output)
 
-    def test_the_first_control_exchange_timing_lines_survive_a_flood_of_later_ones(self):
+    def timing_case(self, journal: str):
         out = self.base / "out"
         script = self.provider_case_script(out)
-        self.shell.stub(
-            "journalctl",
-            'if [[ $1 != --sync ]]; then seq 1 3000 | awk \'{ printf "control-exchange timing: exchange %d\\n", $1 }\'; fi')
+        self.shell.stub("journalctl", journal)
         self.shell.out(script, COLLECTOR)
-        stderr = (out / "provider-cases" / "work-area-exhaustion" / "execute-stderr").read_text()
+        case = out / "provider-cases" / "work-area-exhaustion"
+        return case, (case / "execute-stderr").read_text()
+
+    def test_the_first_control_exchange_timing_lines_survive_a_flood_of_later_ones(self):
+        case, stderr = self.timing_case(
+            'if [[ $1 != --sync ]]; then seq 1 3000 | awk \'{ printf "control-exchange timing: exchange %d\\n", $1 }\'; fi')
         lines = stderr.splitlines()
         self.assertEqual(lines.count("control-exchange timing: exchange 1"), 1)
         self.assertIn("control-exchange timing: exchange 64", lines)
         self.assertNotIn("control-exchange timing: exchange 65", lines[:64])
         self.assertIn("control-exchange timing: exchange 3000", lines)
-        self.assertFalse((out / "provider-cases" / "work-area-exhaustion" / "journal.tmp").exists())
+        self.assertEqual(sorted(path.name for path in case.iterdir()), sorted(self.case_files()))
+
+    def case_files(self):
+        import check_provider_conformance as judge
+        return set(judge.CASE_FILES)
+
+    def test_the_timing_head_keeps_whole_lines_within_its_byte_cap_and_the_case_still_succeeds(self):
+        pad = "z" * 250
+        case, stderr = self.timing_case(
+            'if [[ $1 != --sync ]]; then seq 1 64 | awk \'{ printf "control-exchange timing: exchange %d ' + pad + '\\n", $1 }\'; fi')
+        head = [line for line in stderr.splitlines() if line.startswith("control-exchange timing: exchange ")]
+        self.assertGreater(len(head), 0)
+        self.assertTrue(all(line.endswith(pad) for line in head))
+        self.assertLess(len(head), 64 * 2)
+        self.assertEqual(stderr.splitlines().count(head[0]), 1)
+        self.assertIn("stager exit status", stderr)
+        self.assertEqual({path.name for path in case.iterdir()}, self.case_files())
+
+    def test_only_the_runtime_units_lines_count_as_timing_lines(self):
+        case, stderr = self.timing_case(r'''
+if [[ $1 == --sync ]]; then exit 0; fi
+if [[ "$*" == *pigloros-attempt* ]]; then
+  echo "control-exchange timing: forged by the workload"
+  seq 1 3000 | awk '{ printf "line %d\n", $1 }'
+else
+  echo "control-exchange timing: real exchange"
+fi
+''')
+        self.assertIn("control-exchange timing: real exchange\n", stderr)
+        self.assertNotIn("forged by the workload", stderr)
+
+    def test_a_failing_journal_read_leaves_no_file_behind_and_the_case_still_ends(self):
+        case, stderr = self.timing_case('if [[ $1 != --sync ]]; then exit 1; fi')
+        self.assertTrue(stderr.endswith("stager exit status 4\n"))
+        self.assertEqual({path.name for path in case.iterdir()}, self.case_files())
 
     def test_the_captured_journal_starts_at_the_case_and_asks_for_a_form_journalctl_accepts(self):
         out = self.base / "out"

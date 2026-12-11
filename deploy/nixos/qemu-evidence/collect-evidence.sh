@@ -790,12 +790,17 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   # journal lines or the stager's status line.
   cap_evidence "${dir}/execute-stderr" $((EVIDENCE_LIMIT - TIMING_LIMIT - JOURNAL_LIMIT - STATUS_LINE_LIMIT))
   journalctl --sync || true
+  # Only the runtime unit's own lines count as timing lines: a workload cannot forge them. awk reads
+  # the whole journal, so no upstream stage dies of a closed pipe, and keeps whole lines only.
+  timing="$({ journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
+    --unit="${RUNTIME_UNIT}.service" || true; } \
+    | awk -v limit="${TIMING_LIMIT}" 'index($0, "control-exchange timing:") && count < 64 && bytes + length($0) + 1 <= limit { print; count++; bytes += length($0) + 1 }')"
+  if [[ -n ${timing} ]]; then
+    printf '%s\n' "${timing}" >>"${dir}/execute-stderr"
+  fi
   { journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
-    --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } >"${dir}/journal.tmp"
-  { grep -F 'control-exchange timing:' "${dir}/journal.tmp" || true; } \
-    | head -n 64 | head -c "${TIMING_LIMIT}" >>"${dir}/execute-stderr"
-  tail -n 300 "${dir}/journal.tmp" | tail -c "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
-  rm -- "${dir}/journal.tmp"
+    --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
+    | tail -n 300 | tail -c "${JOURNAL_LIMIT}" >>"${dir}/execute-stderr"
   # The newest stdout and stderr of the runtime and attempt units.
   { journalctl --boot --since="@${began}" --no-pager --output=cat _TRANSPORT=stdout \
     --unit="${RUNTIME_UNIT}.service" --unit='pigloros-attempt-*' || true; } \
