@@ -236,9 +236,10 @@ fn signing_anchor_epoch(fixture: &Installed, request: &Request) -> Result<u64, C
 
 #[test]
 fn a_second_subject_reuses_the_signing_identity_at_epoch_one() -> TestResult {
-    let fixture = Installed::enrolled()?;
+    let (fixture, subject) = Installed::with_second_subject()?;
+    fixture.enroll()?;
     let key = fs::read(fixture.state_leaf().join("owner-signing-key.v1"))?;
-    let second = fixture.second_subject_request(Command::Enroll)?;
+    let second = fixture.request_for(subject, Command::Enroll);
     assert_eq!(run(&mut fixture.env(), &second), Ok(()));
     assert_eq!(run(&mut fixture.env(), &second), Ok(()));
     assert_eq!(signing_anchor_epoch(&fixture, &second), Ok(1));

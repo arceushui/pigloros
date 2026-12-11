@@ -342,6 +342,20 @@ impl Installed {
         Ok(fixture)
     }
 
+    /// An installed store with a root Timeline for the fixture subject and one
+    /// for the returned second subject.
+    ///
+    /// # Errors
+    /// Returns the failure of creating the directories or the store.
+    pub fn with_second_subject() -> TestResult<(Self, EntityId)> {
+        let fixture = Self::empty()?;
+        let second = EntityId::new();
+        create_store(&fixture.store_path(), &[fixture.subject, second], true)?;
+        fixture.install()?;
+        fixture.write_state_leaf()?;
+        Ok((fixture, second))
+    }
+
     /// The same store without the namespace installation the Gateway performs.
     ///
     /// # Errors
@@ -406,19 +420,14 @@ impl Installed {
         Ok(())
     }
 
-    /// A second subject with a root Timeline in the same store, and a request
-    /// of `command` for it.
-    ///
-    /// # Errors
-    /// Returns the failure of opening the store or creating the Timeline.
-    pub fn second_subject_request(&self, command: Command) -> TestResult<Request> {
-        let subject = EntityId::new();
-        let mut store = open_attached(&self.store_path())?;
-        create_subject_timelines(&mut store, &[subject])?;
-        Ok(Request {
+    /// The request of `command` for `subject`, which owns a root Timeline of
+    /// this fixture's store.
+    #[must_use]
+    pub fn request_for(&self, subject: EntityId, command: Command) -> Request {
+        Request {
             subject,
             ..self.request(command, None)
-        })
+        }
     }
 
     /// The path of the store's main file.
