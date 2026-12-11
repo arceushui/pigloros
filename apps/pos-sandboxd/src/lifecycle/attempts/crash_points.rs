@@ -498,9 +498,7 @@ mod cases {
                 let ending = if cancelled {
                     // Running until cancelled, then stopped and killed.
                     cancel.requested().await;
-                    AttemptEnding::Cancelled {
-                        watchdog: Some(true),
-                    }
+                    AttemptEnding::Cancelled { watchdog: true }
                 } else {
                     AttemptEnding::CgroupEmpty
                 };

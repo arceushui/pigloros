@@ -24,16 +24,9 @@ impl From<AttemptEnding> for EndingCode {
         match ending {
             AttemptEnding::CgroupEmpty => Self::CgroupEmpty,
             AttemptEnding::WatchdogKilled => Self::WatchdogKilled,
-            AttemptEnding::WatchdogKillFailed => Self::WatchdogKillFailed,
             AttemptEnding::ProtocolFailureKilled => Self::ProtocolFailureKilled,
-            AttemptEnding::ProtocolFailureKillFailed => Self::ProtocolFailureKillFailed,
-            AttemptEnding::Cancelled { watchdog: None } => Self::Cancelled,
-            AttemptEnding::Cancelled {
-                watchdog: Some(true),
-            } => Self::CancelledWatchdogKilled,
-            AttemptEnding::Cancelled {
-                watchdog: Some(false),
-            } => Self::CancelledWatchdogKillFailed,
+            AttemptEnding::Cancelled { watchdog: false } => Self::Cancelled,
+            AttemptEnding::Cancelled { watchdog: true } => Self::CancelledWatchdogKilled,
         }
     }
 }

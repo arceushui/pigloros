@@ -270,7 +270,7 @@ impl CleanupRecord {
     }
 }
 
-/// The unsigned fields of one TME2, in R9 order (before ordinal 28).
+/// The unsigned fields of one TME2, in record order (before ordinal 28).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminationEvidenceFields {
     /// 2: the attempt.
@@ -545,7 +545,7 @@ impl TerminationEvidence {
     ///
     /// # Errors
     /// Rejects other record formats, invalid fields, cgroup sources that fail
-    /// the R9 §4.6.2 parser, and any inconsistent timeout proof.
+    /// the cgroup-source parser, and any inconsistent timeout proof.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
         open(bytes, MAGIC, MAX_RECORD_BYTES, decode_termination).map(
             |((fields, snapshots, runtime_timeout), digest)| Self {

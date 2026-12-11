@@ -227,7 +227,7 @@ pub enum OutputReservationRefused {
     AdmissionClosed,
 }
 
-/// TME2 `launch-failure` of a refused output reservation (ADR-069 R10 §4.7):
+/// TME2 `launch-failure` of a refused output reservation:
 /// a full aggregate ledger is 3, a ledger closed after a cleanup failure 5.
 impl From<OutputReservationRefused> for LaunchFailure {
     fn from(refused: OutputReservationRefused) -> Self {

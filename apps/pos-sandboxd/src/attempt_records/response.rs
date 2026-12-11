@@ -126,7 +126,7 @@ impl RetainedResponse {
     }
 
     /// Re-issue this Completed response once its output transfer timed out
-    /// (R9 §4.7): the successor TME2 records `transfer`, which is
+    /// the successor TME2 records `transfer`, which is
     /// incomplete, and SAU1 event 10, SPR1 and SPY1 follow it. The earlier
     /// records stay in the chain. `transfer` is `None` when a time of the
     /// output transfer could not be read.

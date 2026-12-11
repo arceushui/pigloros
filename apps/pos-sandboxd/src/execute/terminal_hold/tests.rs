@@ -292,6 +292,12 @@ impl SupervisorScenario {
         attempt_limit: Duration::from_millis(100),
         ..Self::STANDARD
     };
+    const CANCELLED_WATCHDOG_KILL_DEADLINE: Self = Self {
+        main_kill: MainKill::Stalls,
+        processes: ProcessObservation::CancelAfterMainKillAttemptOnly,
+        attempt_limit: Duration::from_millis(100),
+        ..Self::STANDARD
+    };
     const CANCELLED_LOCAL_AFTER_FAILED_WATCHDOG_KILL: Self = Self {
         main_kill: MainKill::Stalls,
         processes: ProcessObservation::CancelAfterMainKillAttemptOnly,
@@ -1399,7 +1405,7 @@ async fn cancellation_before_local_protocol_failure_uses_stop_without_a_main_kil
     let execution = run.execution?;
     assert_eq!(
         execution.ending,
-        AttemptEnding::Cancelled { watchdog: None }
+        AttemptEnding::Cancelled { watchdog: false }
     );
     assert_eq!(
         execution.network.termination(),
@@ -1418,7 +1424,10 @@ async fn cancellation_before_local_protocol_failure_uses_stop_without_a_main_kil
 async fn cancellation_requests_stop_and_keeps_the_same_terminal_custody_order() -> TestResult {
     let run = Box::pin(run_supervisor(SupervisorScenario::CANCELLED, INVOCATION)).await?;
     assert!(run.cgroup_empty);
-    assert_settled_execution(&run.execution?, AttemptEnding::Cancelled { watchdog: None })?;
+    assert_settled_execution(
+        &run.execution?,
+        AttemptEnding::Cancelled { watchdog: false },
+    )?;
     assert!(run.unpinned);
     Ok(())
 }
@@ -1611,7 +1620,10 @@ async fn cancellation_after_capture_entry_keeps_terminal_custody() -> TestResult
     assert!(run.cgroup_empty);
     assert_eq!(run.stop_calls, 0);
     assert!(run.unpinned);
-    assert_settled_execution(&run.execution?, AttemptEnding::Cancelled { watchdog: None })?;
+    assert_settled_execution(
+        &run.execution?,
+        AttemptEnding::Cancelled { watchdog: false },
+    )?;
     Ok(())
 }
 
@@ -1855,6 +1867,21 @@ async fn local_cancellation_during_an_unacknowledged_watchdog_kill_has_no_follow
             .terminal()
             .is_none());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cancelled_watchdog_kill_deadline_without_a_local_network_is_not_preserved() -> TestResult
+{
+    let run = Box::pin(run_supervisor(
+        SupervisorScenario::CANCELLED_WATCHDOG_KILL_DEADLINE,
+        INVOCATION,
+    ))
+    .await?;
+    let Err(failure) = run.execution else {
+        return Err("a stalled watchdog kill cannot produce terminal evidence".into());
+    };
+    assert_eq!(failure.cleanup, ExecuteFailureCleanup::Finish);
     Ok(())
 }
 

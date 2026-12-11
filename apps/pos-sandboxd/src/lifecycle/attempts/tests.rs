@@ -390,7 +390,7 @@ mod cases {
                 let ending = match self.behaviour {
                     Behaviour::RunsUntilCancelled => {
                         cancel.requested().await;
-                        AttemptEnding::Cancelled { watchdog: None }
+                        AttemptEnding::Cancelled { watchdog: false }
                     }
                     Behaviour::Hangs => std::future::pending().await,
                     Behaviour::Fails
@@ -946,7 +946,7 @@ mod cases {
             assert!(matches!(
                 ended.progress(),
                 AttemptProgress::Executed {
-                    ending: AttemptEnding::Cancelled { watchdog: None },
+                    ending: AttemptEnding::Cancelled { watchdog: false },
                     ..
                 }
             ));

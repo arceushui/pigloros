@@ -312,7 +312,7 @@ impl EffectiveLimitRecord<'_> {
     }
 }
 
-/// The RQE1, KOE1 and TME2 of one attempt, verified together (R9 §6).
+/// The RQE1, KOE1 and TME2 of one attempt, verified together.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttemptEvidence {
     requested: RequestedConfigurationEvidence,
@@ -342,7 +342,7 @@ impl AttemptEvidence {
 impl AttemptEvidence {
     /// Verify the three records of one attempt against what the verifier
     /// holds. `previous` is the verified evidence whose termination the new
-    /// record succeeds, if it is a successor (R9 §4.7).
+    /// record succeeds, if it is a successor.
     ///
     /// The rules check the KOE1 bindings to RQE1, `ReadyV1` and the runtime;
     /// every attempt and grant binding; the nullability that follows the mode
@@ -476,7 +476,7 @@ impl AttemptEvidence {
     /// Rule 8: SPY1's outcome is the one TME2's code selects, and its last
     /// event is that code; `Completed` has no terminal event, and code 0
     /// never occurs. A `Completed` output descriptor is exactly as long as
-    /// the captured output TME2 records (R10 I6).
+    /// the captured output TME2 records.
     fn reported(&self, result: &SandboxProviderResult) -> bool {
         let termination = self.termination.fields();
         let code = termination.terminal_code;

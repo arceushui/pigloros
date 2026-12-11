@@ -25,7 +25,7 @@ const WATCHDOG_LIMIT: u8 = 4;
 
 const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
 
-/// The four limit-event sources in TME2 order (R9 §4.6.2).
+/// The four limit-event sources in TME2 order.
 const SOURCES: [AttemptLimitEventSource; 4] = [
     AttemptLimitEventSource::MemoryEventsLocal,
     AttemptLimitEventSource::MemorySwapEvents,
@@ -366,7 +366,7 @@ impl<'a, S> Reached<'a, S> {
         }
     }
 
-    /// TME2 `barrier-failure`, recorded only before a release (R9 §4.6.3):
+    /// TME2 `barrier-failure`, recorded only before a release:
     /// the barrier's own refusal, or a release that did not arrive before
     /// the deadline, which is `ReadyUnavailable` before any `ReadyV1` was
     /// accepted and `RecheckExpired` after (R9 §11 O15).
@@ -520,8 +520,7 @@ fn work_after(evidence: Option<&ResourceEvidence>) -> Option<WorkStatfsFacts> {
 }
 
 impl<S: RequestedConfiguration> EndedAttempt<S> {
-    /// Assemble this attempt's RQE1, KOE1 and TME2 and classify it (ADR-069
-    /// R9 §4.3 to §4.6).
+    /// Assemble this attempt's RQE1, KOE1 and TME2 and classify it.
     ///
     /// The TME2 contradiction and terminal code are the ones the shared
     /// classifier derives from the records themselves, so a verifier
@@ -607,7 +606,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         })
     }
 
-    /// TME2 `watchdog-deadline` `D` (R9 §4.6.3 and §4.6.5): the unit's
+    /// TME2 `watchdog-deadline` `D`: the unit's
     /// activation plus ELM1 limit 4 once the unit started, its AGR1-time
     /// value before; zero when it is unreadable.
     fn watchdog_deadline(&self, reached: &Reached<'_, S>) -> u64 {
@@ -628,7 +627,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
             .map_or(0, std::num::NonZeroU64::get)
     }
 
-    /// TME2 `cleanup` (R9 §4.6.1). The empty basis is recorded only for a
+    /// TME2 `cleanup`. The empty basis is recorded only for a
     /// `bound` unit: a cleanup that proved the cgroup of a unit whose binding
     /// failed has no TME2 `unit` to name.
     fn cleanup_record(&self, bound: bool) -> Result<CleanupRecord, EvidenceFault> {
@@ -682,7 +681,7 @@ fn failed_progress(
     }
 }
 
-/// TME2 `local-network` (R9 §4.6.3): a Local attempt's proxy session once
+/// TME2 `local-network`: a Local attempt's proxy session once
 /// released; before the release, a bound proxy that never served, which is a
 /// clean close.
 fn local_network<S>(

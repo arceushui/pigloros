@@ -886,7 +886,7 @@ fn each_contradiction_is_code_2() -> TestResult {
         Released {
             terminal_cgroup: (26, 9999),
             cancel: Some(CancelSource::CancelRequest),
-            ending: AttemptEnding::Cancelled { watchdog: None },
+            ending: AttemptEnding::Cancelled { watchdog: false },
             ..Released::default()
         },
         // KOE1 recorded one `/work` capacity, `work-after` another.
@@ -1017,7 +1017,7 @@ fn missing_evidence_and_failed_cleanup_are_code_2() -> TestResult {
     let cancelled = Released {
         proved: false,
         cancel: Some(CancelSource::Revocation),
-        ending: AttemptEnding::Cancelled { watchdog: None },
+        ending: AttemptEnding::Cancelled { watchdog: false },
         ..Released::default()
     }
     .records()?;
@@ -1100,7 +1100,7 @@ impl AttemptRecords {
     pub(crate) fn released_cancelled_for_qualification_test() -> TestResult<Self> {
         Released {
             cancel: Some(CancelSource::CancelRequest),
-            ending: AttemptEnding::Cancelled { watchdog: None },
+            ending: AttemptEnding::Cancelled { watchdog: false },
             ..Released::default()
         }
         .records()

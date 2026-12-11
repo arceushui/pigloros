@@ -407,11 +407,11 @@ pub enum ExecuteError {
     #[error("the attempt's output was already reserved")]
     OutputAlreadyReserved,
     /// The staging ledger refused the attempt's output reservation, so the
-    /// unit was not started (TME2 `launch-failure` 3 or 5, R10 §4.7).
+    /// unit was not started (TME2 `launch-failure` 3 or 5).
     #[error("the attempt's output reservation was refused")]
     OutputReservation(#[source] OutputReservationRefused),
     /// The adapter's standard channels could not be created, so the unit
-    /// was not started (TME2 `launch-failure` 4, R10 §4.1).
+    /// was not started (TME2 `launch-failure` 4).
     #[error("the adapter's standard channels could not be created")]
     StdioChannel(#[source] StdioChannelError),
     /// The authenticated limits cannot be enforced exactly on systemd.
@@ -635,23 +635,17 @@ pub enum AttemptEnding {
     CgroupEmpty,
     /// The watchdog expired; the unit was killed (acknowledged, not proven).
     WatchdogKilled,
-    /// The watchdog expired and the kill could not be issued.
-    WatchdogKillFailed,
     /// The Local proxy session ended in a protocol failure; the unit was
     /// killed (acknowledged, not proven) and the evidence kept for the
     /// classifier (#443).
     ProtocolFailureKilled,
-    /// The proxy session ended in a protocol failure and the kill could not be
-    /// issued.
-    ProtocolFailureKillFailed,
     /// Cancellation was requested after the release. A stop of the unit was
     /// requested (not proven): the terminal cleanup's bounded grace,
     /// escalation and emptiness proof follow through the retained cgroup.
     /// Cancellation outranks every other ending (ADR-069 §8).
     Cancelled {
-        /// `Some` when the watchdog also expired and issued a SIGKILL:
-        /// whether that kill was acknowledged.
-        watchdog: Option<bool>,
+        /// Whether the watchdog also expired and its SIGKILL was acknowledged.
+        watchdog: bool,
     },
 }
 
@@ -867,8 +861,7 @@ where
 }
 
 /// Whether the clock reported every time a pre-release record holds: the
-/// admission's TME2 `input` and the baseline snapshot's `observed-at` (R9
-/// Amendment 1 change F).
+/// admission's TME2 `input` and the baseline snapshot's `observed-at`.
 fn pre_release_timed<H: UnitHost>(attempt: &AdmittedAttempt, evidence: &H::Evidence) -> bool {
     attempt.input_recorded() && H::evidence_timed(evidence)
 }

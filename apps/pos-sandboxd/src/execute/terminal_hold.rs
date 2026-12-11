@@ -186,29 +186,25 @@ struct TerminalNetworkControl {
 #[derive(Clone, Copy)]
 enum MainProcessKill {
     NotRequested,
-    ProtocolFailure { acknowledged: bool },
+    Killed,
+    KillUnacknowledged,
 }
 
 impl MainProcessKill {
     const fn unacknowledged(self) -> bool {
-        matches!(
-            self,
-            Self::ProtocolFailure {
-                acknowledged: false
-            }
-        )
+        matches!(self, Self::KillUnacknowledged)
     }
 
-    fn ending(self, cancelled: bool, watchdog_kill: bool) -> AttemptEnding {
+    const fn ending(self, cancelled: bool, watchdog_kill: bool) -> AttemptEnding {
         if cancelled {
             return AttemptEnding::Cancelled {
-                watchdog: watchdog_kill.then_some(true),
+                watchdog: watchdog_kill,
             };
         }
         match self {
             Self::NotRequested if watchdog_kill => AttemptEnding::WatchdogKilled,
             Self::NotRequested => AttemptEnding::CgroupEmpty,
-            Self::ProtocolFailure { .. } => AttemptEnding::ProtocolFailureKilled,
+            Self::Killed | Self::KillUnacknowledged => AttemptEnding::ProtocolFailureKilled,
         }
     }
 }
@@ -793,7 +789,11 @@ async fn request_protocol_failure_kill(
     };
     let acknowledged = matches!(result, Ok(Ok(())));
     signals.kill.send_replace(!acknowledged);
-    MainProcessKill::ProtocolFailure { acknowledged }
+    if acknowledged {
+        MainProcessKill::Killed
+    } else {
+        MainProcessKill::KillUnacknowledged
+    }
 }
 
 impl TerminalOwner<'_> {
@@ -977,20 +977,12 @@ impl TerminalOwner<'_> {
         wait: &mut HelperWait,
         cutoff: Instant,
     ) -> Result<(), TerminalCaptureError> {
-        let kill = by(
+        let result = by(
             cutoff,
             super::sigkill_main(self.manager, self.attempt.unit_name(), self.call),
-        );
-        tokio::pin!(kill);
-        let result = tokio::select! {
-            biased;
-            result = &mut kill => result,
-            () = self.cancel.clone().requested() => kill.await,
-        };
-        let cancelled_local = matches!(
-            (self.network_is_local, self.cancel.is_requested()),
-            (true, true)
-        );
+        )
+        .await;
+        let cancelled_local = self.network_is_local && self.cancel.is_requested();
         let killed = match result {
             Ok(killed) => killed,
             Err(_) if cancelled_local => {

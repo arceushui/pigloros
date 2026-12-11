@@ -153,7 +153,7 @@ pub enum SystemdJobFailure {
 }
 
 impl SystemdJobFailure {
-    /// TME2 `start-job-result`; `None` for a result R9 does not name.
+    /// TME2 `start-job-result`; `None` for a result the record does not name.
     const fn start_job_result(&self) -> Option<StartJobResult> {
         match self {
             Self::Canceled => Some(StartJobResult::Canceled),
@@ -509,8 +509,7 @@ impl SystemdTransientUnitTransportError {
         }
     }
 
-    /// TME2 `launch-failure` 2 when systemd refused the unit's pin (ADR-069
-    /// R9 §4.6.7).
+    /// TME2 `launch-failure` 2 when systemd refused the unit's pin.
     pub(crate) const fn unit_ref_failure(&self) -> Option<LaunchFailure> {
         match self {
             Self::UnitRef(_) => Some(LaunchFailure::UnitRefFailed),
@@ -685,7 +684,7 @@ impl SystemdTransientUnitTransport {
     }
 
     /// Bind the verified unit's cgroup and name the invocation it was bound
-    /// for: TME2 `unit` (ADR-069 R9 §4.6.3), whether or not a kernel
+    /// for: TME2 `unit`, whether or not a kernel
     /// observation follows.
     async fn bind_invoked_cgroup(
         &self,

@@ -30,32 +30,16 @@ fn every_attempt_ending_keeps_its_tme2_code() {
         (AttemptEnding::CgroupEmpty, EndingCode::CgroupEmpty),
         (AttemptEnding::WatchdogKilled, EndingCode::WatchdogKilled),
         (
-            AttemptEnding::WatchdogKillFailed,
-            EndingCode::WatchdogKillFailed,
-        ),
-        (
             AttemptEnding::ProtocolFailureKilled,
             EndingCode::ProtocolFailureKilled,
         ),
         (
-            AttemptEnding::ProtocolFailureKillFailed,
-            EndingCode::ProtocolFailureKillFailed,
-        ),
-        (
-            AttemptEnding::Cancelled { watchdog: None },
+            AttemptEnding::Cancelled { watchdog: false },
             EndingCode::Cancelled,
         ),
         (
-            AttemptEnding::Cancelled {
-                watchdog: Some(true),
-            },
+            AttemptEnding::Cancelled { watchdog: true },
             EndingCode::CancelledWatchdogKilled,
-        ),
-        (
-            AttemptEnding::Cancelled {
-                watchdog: Some(false),
-            },
-            EndingCode::CancelledWatchdogKillFailed,
         ),
     ];
     for (ending, code) in pairs {
