@@ -81,6 +81,20 @@ fn open_host_at(path: String) -> TestResult<ErasureExecutionHostV1> {
     )?)
 }
 
+/// A `SQLite` host whose store holds the redaction generation `generation`.
+pub(in crate::executor) fn host_at_redaction_generation(
+    generation: i64,
+) -> TestResult<(ErasureExecutionHostV1, tempfile::TempDir)> {
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
+    drop(SqliteStore::open(&path)?);
+    rusqlite::Connection::open(&path)?.execute(
+        "INSERT INTO erasure_redaction_generation (singleton, generation) VALUES (1, ?1)",
+        [generation],
+    )?;
+    Ok((open_host_at(path)?, directory))
+}
+
 fn sqlite_host(
     stored: u32,
     prepare: PrepareV1<'_>,

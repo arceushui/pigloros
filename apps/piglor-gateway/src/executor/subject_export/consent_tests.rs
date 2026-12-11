@@ -3,8 +3,8 @@
 use super::tests::{fresh_export_commit, EVENTS, PRINCIPAL};
 use super::*;
 use crate::executor::consent_read::fixtures::{
-    error_text, memory_outcomes, no_prepare, refusal_text, seed_root, sqlite_outcomes, TestResult,
-    MEMORY_OUTCOMES, SQLITE_OUTCOMES,
+    error_text, host_at_redaction_generation, memory_outcomes, no_prepare, refusal_text, seed_root,
+    sqlite_outcomes, TestResult, MEMORY_OUTCOMES, SQLITE_OUTCOMES,
 };
 
 fn seed_exports(host: &mut ErasureExecutionHostV1) -> TestResult {
@@ -91,6 +91,13 @@ fn the_redaction_generation_is_read_inside_the_snapshot() -> TestResult {
         memory_outcomes(&no_prepare, &generation_text)?,
         MEMORY_OUTCOMES
     );
+    Ok(())
+}
+
+#[test]
+fn the_redaction_generation_is_the_stored_one() -> TestResult {
+    let (mut host, _directory) = host_at_redaction_generation(5)?;
+    assert_eq!(export_generation(&mut host).ok(), Some(5));
     Ok(())
 }
 
