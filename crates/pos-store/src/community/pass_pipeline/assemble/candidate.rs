@@ -29,7 +29,9 @@ use super::super::super::pass_candidate::{
     CommunityPassHostV1, CommunityPassMemberInputV1, CommunityPassPriorV1, CommunityPassProgressV1,
     CommunityPassWorkerOutputV1, CommunityRetainedMemberV1,
 };
-use super::super::super::pass_record::{CommunityPassStatusV1, CommunityReservedPassV1};
+use super::super::super::pass_record::{
+    CommunityPassMemberDigestsV1, CommunityPassStatusV1, CommunityReservedPassV1,
+};
 use super::super::super::pass_seal::{
     CommunitySealInputV1, CommunitySealInvocationV1, CommunitySealRetainedV1,
 };
@@ -129,52 +131,69 @@ impl CommunityFinishCandidateV1<'_> {
     }
 }
 
-/// The supplied steps of the due members, in the pass's due order.
-fn chosen<'a>(
-    reserved: &CommunityReservedPassV1,
+/// One due member: its rank in the selected head, which is the roster index
+/// the candidate and the node layout use, the host's step and the Reserve's
+/// digests.
+struct DueMemberV1<'r, 'a> {
+    rank: usize,
+    step: CommunityFinishMemberSuppliedV1<'a>,
+    due: &'r CommunityPassMemberDigestsV1,
+}
+
+/// The due members in ascending rank, each with the step the host supplied
+/// for its roster index.
+fn chosen<'r, 'a>(
+    read: &PassReadV1,
+    reserved: &'r CommunityReservedPassV1,
     supplied: &[CommunityFinishMemberSuppliedV1<'a>],
-) -> Result<Vec<CommunityFinishMemberSuppliedV1<'a>>, Error> {
-    reserved
+) -> Result<Vec<DueMemberV1<'r, 'a>>, Error> {
+    let mut members = reserved
         .members
         .iter()
         .map(|due| {
-            supplied
+            read.heads
                 .iter()
-                .find(|member| member.roster_index == due.roster_index)
-                .copied()
+                .position(|head| head.member_binding_digest == due.cmb1_digest)
+                .zip(
+                    supplied
+                        .iter()
+                        .find(|member| member.roster_index == due.roster_index)
+                        .copied(),
+                )
+                .map(|(rank, step)| DueMemberV1 { rank, step, due })
                 .ok_or(Error::InvalidBinding)
         })
-        .collect()
+        .collect::<Result<Vec<_>, Error>>()?;
+    members.sort_by_key(|member| member.rank);
+    Ok(members)
 }
 
 /// The Seal's invocations: each due member's annotation context from the
-/// candidate and the items the host validated, in roster order.
+/// candidate and the items the host validated, in candidate order.
 fn invocations_of<'a>(
     contexts: Vec<CommunityAnnotationContextV1>,
-    members: &[CommunityFinishMemberSuppliedV1<'a>],
+    members: &[DueMemberV1<'_, 'a>],
 ) -> Vec<CommunitySealInvocationV1<'a>> {
     contexts
         .into_iter()
         .zip(members)
         .map(|(context, member)| CommunitySealInvocationV1 {
             context,
-            omissions: member.omissions,
-            items: member.annotations.to_vec(),
+            omissions: member.step.omissions,
+            items: member.step.annotations.to_vec(),
         })
         .collect()
 }
 
 /// The prepared invocations, each the one the Reserve bound.
 fn prepared_of<'a>(
-    reserved: &CommunityReservedPassV1,
-    members: &[CommunityFinishMemberSuppliedV1<'a>],
+    members: &[DueMemberV1<'_, 'a>],
 ) -> Result<Vec<CommunityPreparedInvocationV1<'a>>, Error> {
     members
         .iter()
-        .zip(&reserved.members)
-        .map(|(member, due)| {
-            CommunityPreparedInvocationV1::new(member.prepared).and_then(|prepared| {
-                if prepared.digest() == due.cin1_digest {
+        .map(|member| {
+            CommunityPreparedInvocationV1::new(member.step.prepared).and_then(|prepared| {
+                if prepared.digest() == member.due.cin1_digest {
                     Ok(prepared)
                 } else {
                     Err(Error::InvalidBinding)
@@ -185,23 +204,23 @@ fn prepared_of<'a>(
 }
 
 fn member_inputs<'p>(
-    members: &'p [CommunityFinishMemberSuppliedV1<'p>],
+    members: &'p [DueMemberV1<'_, 'p>],
     prepared: &'p [CommunityPreparedInvocationV1<'p>],
 ) -> Vec<CommunityPassMemberInputV1<'p>> {
     members
         .iter()
         .zip(prepared)
         .map(|(member, prepared)| CommunityPassMemberInputV1 {
-            roster_index: member.roster_index,
-            binding: member.binding,
+            roster_index: member.rank,
+            binding: member.step.binding,
             prepared,
-            closure: member.closure,
-            input_heights: member.input_heights,
-            predecessor_revision_digest: member.predecessor_revision_digest,
-            predecessor_revision_height: member.predecessor_revision_height,
-            output: member.output,
-            progress: member.progress,
-            trace_horizon_micros: member.trace_horizon_micros,
+            closure: member.step.closure,
+            input_heights: member.step.input_heights,
+            predecessor_revision_digest: member.step.predecessor_revision_digest,
+            predecessor_revision_height: member.step.predecessor_revision_height,
+            output: member.step.output,
+            progress: member.step.progress,
+            trace_horizon_micros: member.step.trace_horizon_micros,
         })
         .collect()
 }
@@ -292,8 +311,8 @@ impl MemoryCommunityDomainV1 {
         reserved: &CommunityReservedPassV1,
         supplied: &CommunityFinishSuppliedV1<'a>,
     ) -> Result<CommunityFinishCandidateV1<'a>, Error> {
-        let members = chosen(reserved, supplied.members)?;
-        let prepared = prepared_of(reserved, &members)?;
+        let members = chosen(read, reserved, supplied.members)?;
+        let prepared = prepared_of(&members)?;
         let retained = retained_of(read, supplied.retained)?;
         let evidence = evidence_of(reserved, supplied, &prepared)?;
         CommunityPassCandidateV1::build(&CommunityPassCandidateInputV1 {
