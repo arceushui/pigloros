@@ -52,7 +52,8 @@ pub fn reader(
 }
 
 /// The owner signing key the store's first enrollment registered at epoch 1,
-/// not tied to a subject, with the keyring pinned to it, and the epoch of the subject's active data key.
+/// not tied to a subject, with the keyring pinned to it, and the epoch of the
+/// subject's active data key.
 ///
 /// The registry is read once. The key file is loaded at the epoch of the
 /// registered identity, which can be below the data epoch; loading registers
