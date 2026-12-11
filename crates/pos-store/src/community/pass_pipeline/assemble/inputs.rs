@@ -71,7 +71,8 @@ impl MemoryCommunityDomainV1 {
     /// records.
     ///
     /// # Errors
-    /// `EvidenceUnavailable` for a Timeline with no selected head.
+    /// `EvidenceUnavailable` for a Timeline with no agreed head: no selected
+    /// view, or one whose head the pass state does not hold.
     pub fn finish_batch_input<'a>(
         &self,
         finish: &'a CommunityFinishCandidateV1<'_>,

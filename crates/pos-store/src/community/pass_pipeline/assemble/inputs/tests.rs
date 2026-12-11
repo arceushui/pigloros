@@ -76,6 +76,51 @@ fn the_recording_is_the_crr1_over_the_admitted_annotation_plan() -> TestResult {
     })
 }
 
+fn name_of(
+    record: &CommunityCandidateRecordV1,
+    length: u64,
+    (producer, request): (CommunityRecordProducerV1, Hash),
+) -> CommunityCommitRecordNameV1 {
+    CommunityCommitRecordNameV1::new(
+        record.magic(),
+        record.logical_digest(),
+        length,
+        (producer, request),
+    )
+}
+
+fn assert_named(
+    name: &CommunityCommitRecordNameV1,
+    record: &CommunityCandidateRecordV1,
+    request: Hash,
+) {
+    let length = record.bytes().len() as u64;
+    let producer = record.producer();
+    assert!(*name == name_of(record, length, (producer, request)));
+    assert!(*name != name_of(record, length + 1, (producer, request)));
+    let rebound = *name == name_of(record, length, (producer, hash(0xee)));
+    assert_eq!(rebound, producer != CommunityRecordProducerV1::Request);
+}
+
+fn all_distinct(names: &[CommunityCommitRecordNameV1]) -> bool {
+    names
+        .iter()
+        .enumerate()
+        .all(|(at, name)| names.iter().skip(at + 1).all(|later| later != name))
+}
+
+fn assert_all_named(
+    names: &[CommunityCommitRecordNameV1],
+    records: &[&CommunityCandidateRecordV1],
+    request: Hash,
+) {
+    assert_eq!(names.len(), records.len());
+    for (name, record) in names.iter().zip(records) {
+        assert_named(name, record, request);
+    }
+    assert!(all_distinct(names));
+}
+
 #[test]
 fn every_record_has_a_name_in_batch_order_and_the_recording_is_last() -> TestResult {
     finishing(|case, parts, steps| {
@@ -88,33 +133,10 @@ fn every_record_has_a_name_in_batch_order_and_the_recording_is_last() -> TestRes
             .pass_reservation(target(), OPERATION)
             .ok_or("a reservation")?
             .request_digest;
-        let other = hash(0xee);
         let records: Vec<&CommunityCandidateRecordV1> =
             finish.candidate().records().chain([&recording]).collect();
-        assert_eq!(names.len(), records.len());
-        for (name, record) in names.iter().zip(&records) {
-            let length = record.bytes().len() as u64;
-            let rebuilt = |length, producer, request| {
-                CommunityCommitRecordNameV1::new(
-                    record.magic(),
-                    record.logical_digest(),
-                    length,
-                    (producer, request),
-                )
-            };
-            assert!(*name == rebuilt(length, record.producer(), request));
-            assert!(*name != rebuilt(length + 1, record.producer(), request));
-            let rebound = *name == rebuilt(length, record.producer(), other);
-            assert_eq!(
-                rebound,
-                record.producer() != CommunityRecordProducerV1::Request
-            );
-        }
+        assert_all_named(&names, &records, request);
         assert_eq!(records.last().map(|record| record.magic()), Some(*b"CRR1"));
-        assert!(names
-            .iter()
-            .enumerate()
-            .all(|(at, name)| names.iter().skip(at + 1).all(|other| other != name)));
         Ok(())
     })
 }
@@ -124,7 +146,8 @@ fn the_extractor_input_carries_the_reserve_and_the_candidate() -> TestResult {
     finishing(|case, parts, steps| {
         let members = parts.members(steps);
         let domain = &mut case.domain.world.domain;
-        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        let sup = supplied(parts, &members, &[]);
+        let finish = domain.assemble_finish(&sup)?;
         domain
             .selected_views
             .get_mut(&target())
@@ -169,7 +192,7 @@ fn the_extractor_input_carries_the_reserve_and_the_candidate() -> TestResult {
         assert_eq!(input.owner_binding_digest, hash(0x21));
         assert_eq!(input.scope_cover_digest, held.reserved.csb1_digest);
         assert_eq!(input.provenance_digest, held.reserved.cpv1_digest);
-        assert_eq!(input.authorization_digest, hash(71));
+        assert_eq!(input.authorization_digest, sup.authorization_digest);
         assert_eq!(input.graph_root, finish.candidate().graph_root());
         assert_eq!(input.selected_head, finish.candidate().selected_head());
         assert_eq!(input.current_head, hash(0x77));
@@ -186,6 +209,27 @@ fn a_timeline_with_no_selected_head_has_no_extractor_input() -> TestResult {
         let domain = &mut case.domain.world.domain;
         let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
         domain.selected_views.remove(&target());
+        assert_eq!(
+            domain
+                .finish_batch_input(&finish, &batch(&[], &[], &[], &[]))
+                .err(),
+            Some(Error::EvidenceUnavailable)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_selected_view_the_pass_state_does_not_hold_has_no_extractor_input() -> TestResult {
+    finishing(|case, parts, steps| {
+        let members = parts.members(steps);
+        let domain = &mut case.domain.world.domain;
+        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        domain
+            .pass_states
+            .get_mut(&target())
+            .ok_or("a pass state")?
+            .head = hash(0x78);
         assert_eq!(
             domain
                 .finish_batch_input(&finish, &batch(&[], &[], &[], &[]))
