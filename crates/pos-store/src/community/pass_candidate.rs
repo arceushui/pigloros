@@ -1585,11 +1585,18 @@ fn graph_root(
     .map(|root| (root.to_canonical_cbor(), root.digest()))
 }
 
+/// The graph the pass selects: its counts and its CGR1 roots.
+#[derive(Clone, Copy)]
+struct Graph<'r> {
+    counts: CommunityGraphCountsV1,
+    roots: &'r [CommunityNativeNodeReferenceV1],
+}
+
 fn build_head(
     frame: &Frame,
     input: &CommunityPassCandidateInputV1<'_>,
     members: &[MemberBuild],
-    chosen: (CommunityGraphCountsV1, &[CommunityNativeNodeReferenceV1]),
+    graph: Graph<'_>,
 ) -> Result<Head, Error> {
     CommunityHostProgressV1::new(
         frame.timeline,
@@ -1597,27 +1604,26 @@ fn build_head(
         Some(input.host.tick),
         Some(input.host.simulation_time),
     )
-    .and_then(|host| head_over(frame, input, members, (chosen, &host)))
+    .and_then(|host| head_over(frame, input, members, (graph, &host)))
 }
 
 fn head_over(
     frame: &Frame,
     input: &CommunityPassCandidateInputV1<'_>,
     members: &[MemberBuild],
-    chosen: (
-        (CommunityGraphCountsV1, &[CommunityNativeNodeReferenceV1]),
-        &CommunityHostProgressV1,
-    ),
+    chosen: (Graph<'_>, &CommunityHostProgressV1),
 ) -> Result<Head, Error> {
-    let ((counts, roots), host) = chosen;
+    let (graph, host) = chosen;
     selected_head(frame, input, members, host).and_then(|(selected, selected_digest)| {
-        graph_root(frame, input, roots, (counts, selected_digest)).map(|(root, root_digest)| Head {
-            host: host.to_canonical_cbor(),
-            selected,
-            selected_digest,
-            root,
-            root_digest,
-        })
+        graph_root(frame, input, graph.roots, (graph.counts, selected_digest)).map(
+            |(root, root_digest)| Head {
+                host: host.to_canonical_cbor(),
+                selected,
+                selected_digest,
+                root,
+                root_digest,
+            },
+        )
     })
 }
 
@@ -1676,7 +1682,15 @@ impl CommunityPassCandidateV1 {
         let (drafts, vector_digest) = empty_drafts(input)?;
         let counts = graph_counts(frame, &input.prior, &members);
         let roots = graph_roots(input, &members);
-        let head = build_head(frame, input, &members, (counts, &roots))?;
+        let head = build_head(
+            frame,
+            input,
+            &members,
+            Graph {
+                counts,
+                roots: &roots,
+            },
+        )?;
         Ok(Self {
             pass_key: frame.pass_key,
             recording_horizon: frame.evidence.recording_horizon_micros,

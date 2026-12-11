@@ -383,7 +383,7 @@ fn read_ref(case: &mut Case<'_>, node: u32) -> Fallible<CommunityTypedInputRefV1
 }
 
 /// `input` with one scope row the domain reads for it.
-fn register(
+pub(in crate::community) fn register(
     case: &mut Case<'_>,
     input: CommunityTypedInputRefV1<'static>,
 ) -> Fallible<CommunityTypedInputRefV1<'static>> {
