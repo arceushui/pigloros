@@ -29,6 +29,7 @@ use pos_conformance::{
 };
 use pos_core::counterfactual_store::test_fixtures::SeededFactualTickV1;
 use pos_core::factual_dependency::BoundFactualNodeV1;
+use pos_core::output_policy::OutputAuthorityV1;
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
     ArtifactTransitionRuleV1, CanonicalBytes, CoreError, CounterfactualAdapterSealV1,
@@ -46,8 +47,7 @@ use pos_core::{
     RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
     ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1,
     Timeline, TimelineId, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
-    MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_RECORDED_DEPENDENCY_NODES_V1, MAX_STEP_INPUTS_PER_DRIVER_V1,
-    MAX_TICK_DEPENDENCY_NODES_V1,
+    MAX_OUTPUT_DIRECT_INPUTS_V1, MAX_STEP_INPUTS_PER_DRIVER_V1, MAX_TICK_DEPENDENCY_NODES_V1,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1 as AdmissionError, CounterfactualAdmissionRequestV1,
@@ -288,11 +288,6 @@ const OTHER_RECEIPT: u8 = 7;
 const DELEGATES: u8 = 8;
 /// [`Rigged`] mode: the factual prefix read fails.
 const PREFIX_READ_FAILS: u8 = 9;
-/// [`Rigged`] mode: the Fork's recorded set is one node past the headroom a
-/// worst-case Tick needs.
-const SET_EXHAUSTED: u8 = 10;
-/// [`Rigged`] mode: the Fork's recorded set is exactly at that headroom.
-const SET_AT_HEADROOM: u8 = 11;
 
 /// A `MemoryStore` with one rigged operation, chosen by `MODE`; every other
 /// call is delegated. It records every command it is asked to commit and
@@ -551,17 +546,7 @@ impl<const MODE: u8> FactualPrefixReadPortV1 for Rigged<MODE> {
     }
 
     fn factual_set_counts(&self, timeline: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
-        let headroom = MAX_RECORDED_DEPENDENCY_NODES_V1 - MAX_TICK_DEPENDENCY_NODES_V1;
-        let nodes = match MODE {
-            SET_EXHAUSTED => headroom + 1,
-            SET_AT_HEADROOM => headroom,
-            _ => return self.store.factual_set_counts(timeline),
-        };
-        Ok(RecordedSetCountsV1 {
-            nodes,
-            edges: 0,
-            inputs: 0,
-        })
+        self.store.factual_set_counts(timeline)
     }
 
     fn fold_cursor(
@@ -3417,6 +3402,7 @@ fn every_error_has_a_distinct_safe_message() {
 }
 
 const DRIVER: &str = "factual";
+const POLICY_IDENTITY: [u8; 32] = [0x44; 32];
 const BOUND_DIGEST: [u8; 32] = [0xd1; 32];
 const LATER_DIGEST: [u8; 32] = [0xd2; 32];
 const FALLBACK: Spec = Spec {
@@ -3427,6 +3413,10 @@ const BINDING: AdmissionError =
     AdmissionError::DependencyDeclarationRejected(DependencyError::BindingMismatch);
 const OUT_OF_BOUNDS: AdmissionError =
     AdmissionError::DependencyDeclarationRejected(DependencyError::FieldOutOfBounds);
+const NON_CANONICAL: AdmissionError =
+    AdmissionError::DependencyDeclarationRejected(DependencyError::NonCanonicalOrder);
+const DUPLICATE: AdmissionError =
+    AdmissionError::DependencyDeclarationRejected(DependencyError::DuplicateIdentity);
 const UNRESOLVED: AdmissionError =
     AdmissionError::DriverDeclarationRejected(FactualDependencyErrorV1::UnresolvedInput);
 const UNDECLARABLE: AdmissionError =
@@ -3449,6 +3439,7 @@ fn root_input() -> TestResult<DirectInputRefV1> {
     Ok(node_input(intervention(11, INTERVENTION_A_ID).digest()?))
 }
 
+/// A step with one authoritative output.
 fn step_at(
     name: &str,
     position: u32,
@@ -3458,6 +3449,7 @@ fn step_at(
     CounterfactualDeclaredStepV1 {
         owner: FactualOwnerIdV1::new(name.to_owned()),
         scheduler_position: position,
+        policy_identity: Hash::from_bytes(POLICY_IDENTITY),
         output: StepOutput {
             step_inputs,
             outputs: vec![DeclaredOutputV1 {
@@ -3465,6 +3457,7 @@ fn step_at(
                 direct_inputs,
             }],
         },
+        output_authorities: vec![OutputAuthorityV1::Authoritative],
     }
 }
 
@@ -3491,7 +3484,19 @@ impl CounterfactualDeclaringTickStagerV1 for StepStager {
     }
 }
 
-/// A prefix whose Tick 9 binds `digest`'s output node to Event `seq`.
+/// A stager that fails to stage.
+struct FailingStager;
+
+impl CounterfactualDeclaringTickStagerV1 for FailingStager {
+    fn stage_tick_with_dependencies(
+        &mut self,
+        _inputs: &CounterfactualTickInputsV1<'_>,
+    ) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
+        Err(CounterfactualTickFailureV1)
+    }
+}
+
+/// A prefix Tick that binds `digest`'s output node to Event `seq`.
 fn bound_tick(tick: u64, seq: u64, digest: [u8; 32]) -> TestResult<SeededFactualTickV1> {
     let mut seeded = seeded_tick(tick, seq, seq)?;
     let output = DependencyNodeRecordV1::try_new(
@@ -3533,7 +3538,7 @@ fn later_prefix() -> TestResult<Vec<SeededFactualTickV1>> {
     ])
 }
 
-/// Admit the first Tick as `staged` over a Fork of `MODE` with `prefix`.
+/// Admit the first Tick as `declaration` over a Fork of `MODE` with `prefix`.
 fn staged_on<const MODE: u8>(
     spec: &Spec,
     prefix: &[SeededFactualTickV1],
@@ -3545,6 +3550,13 @@ fn staged_on<const MODE: u8>(
     };
     let result = admit_recording!(setup, &mut stager);
     Ok((result, setup))
+}
+
+/// Admit `steps` over the default prefix and the base spec.
+fn steps_on<const MODE: u8>(
+    steps: Vec<CounterfactualDeclaredStepV1>,
+) -> TestResult<(Admission, Setup<Rigged<MODE>>)> {
+    staged_on::<MODE>(&BASE, &default_prefix()?, steps_tick(steps))
 }
 
 /// Assert the admission failed with `expected` and committed nothing.
@@ -3588,7 +3600,9 @@ fn assert_input_free_refusal<const MODE: u8>(
     assert_unchanged(&outcome.1)
 }
 
-fn coordinates(nodes: &[DependencyNodeRecordV1]) -> Vec<(u64, u32, String, u32)> {
+type Coordinate = (u64, u32, String, u32, RecordedDependencyClassV1);
+
+fn coordinates(nodes: &[DependencyNodeRecordV1]) -> Vec<Coordinate> {
     nodes
         .iter()
         .map(|node| {
@@ -3598,9 +3612,25 @@ fn coordinates(nodes: &[DependencyNodeRecordV1]) -> Vec<(u64, u32, String, u32)>
                 at.scheduler_position(),
                 at.owner_id().to_owned(),
                 at.output_ordinal(),
+                node.class(),
             )
         })
         .collect()
+}
+
+fn coordinate_of(
+    position: u32,
+    owner: &str,
+    ordinal: u32,
+    class: RecordedDependencyClassV1,
+) -> Coordinate {
+    (
+        FIRST_RECORD_TICK,
+        position,
+        owner.to_owned(),
+        ordinal,
+        class,
+    )
 }
 
 fn declared_steps_commit_one_record_with_their_events<B: RecordingBackend>() -> TestResult {
@@ -3618,14 +3648,18 @@ fn declared_steps_commit_one_record_with_their_events<B: RecordingBackend>() -> 
     let events = store.read(fork, SeqRange::from_seq(Seq::from_u64(CUT_SEQ + 1)))?;
     assert_eq!(events.len(), 1);
     let (nodes, edges) = recorded(store, receipt.generation())?;
-    let intervention = "intervention".to_owned();
-    let driver = DRIVER.to_owned();
+    let endogenous = RecordedDependencyClassV1::EndogenousRecomputed;
     assert_eq!(
         coordinates(&nodes),
         vec![
-            (FIRST_RECORD_TICK, 0, intervention, 0),
-            (FIRST_RECORD_TICK, 1, driver.clone(), 0),
-            (FIRST_RECORD_TICK, 1, driver, 1),
+            coordinate_of(
+                0,
+                "intervention",
+                0,
+                RecordedDependencyClassV1::InterventionAssigned
+            ),
+            coordinate_of(1, DRIVER, 0, endogenous),
+            coordinate_of(1, DRIVER, 1, endogenous),
         ]
     );
     assert!(!edges.is_empty());
@@ -3633,14 +3667,94 @@ fn declared_steps_commit_one_record_with_their_events<B: RecordingBackend>() -> 
 }
 both_backends!(declared_steps_commit_one_record_with_their_events);
 
+fn declared_authorities_decide_the_recorded_class<B: RecordingBackend>() -> TestResult {
+    let mut setup = setup::<B>(&BASE)?;
+    let mut step = step_at(DRIVER, 1, Vec::new(), vec![root_input()?]);
+    let output = step.output.outputs[0].clone();
+    step.output.outputs.extend([output.clone(), output]);
+    step.output_authorities = vec![
+        OutputAuthorityV1::Authoritative,
+        OutputAuthorityV1::ReproducibleDerived,
+        OutputAuthorityV1::Ephemeral,
+    ];
+    let mut stager = StepStager {
+        staged: steps_tick(vec![step]),
+    };
+    let receipt = admit_recording!(setup, &mut stager)?;
+    let (nodes, _) = recorded(setup.coordinator.store(), receipt.generation())?;
+    let endogenous = RecordedDependencyClassV1::EndogenousRecomputed;
+    let classes: Vec<_> = coordinates(&nodes).into_iter().map(|node| node.4).collect();
+    assert_eq!(
+        classes,
+        vec![
+            RecordedDependencyClassV1::InterventionAssigned,
+            endogenous,
+            endogenous,
+            endogenous,
+            RecordedDependencyClassV1::PresentationOnly,
+        ]
+    );
+    Ok(())
+}
+both_backends!(declared_authorities_decide_the_recorded_class);
+
+#[test]
+fn every_output_needs_exactly_one_authority() -> TestResult {
+    let root = root_input()?;
+    for authorities in [Vec::new(), vec![OutputAuthorityV1::Authoritative; 2]] {
+        let mut step = step_at(DRIVER, 1, Vec::new(), vec![root]);
+        step.output_authorities = authorities;
+        let outcome = steps_on::<DELEGATES>(vec![step])?;
+        assert_refused(&outcome, &BINDING)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_commit_leaves_no_record() -> TestResult {
+    let step = step_at(DRIVER, 1, Vec::new(), vec![root_input()?]);
+    let outcome = steps_on::<COMMIT_FAILS>(vec![step])?;
+    let failed = AdmissionError::Store(CounterfactualStoreErrorV1::StorageFailure);
+    assert_eq!(outcome.0.as_ref().err(), Some(&failed));
+    assert_eq!(outcome.1.coordinator.store().commands.len(), 1);
+    assert_unchanged(&outcome.1)
+}
+
+#[test]
+fn a_failing_stager_is_the_first_refusal() -> TestResult {
+    let mut setup = setup_seeded::<Rigged<DELEGATES>>(&BASE, &default_prefix()?)?;
+    let result = admit_recording!(setup, &mut FailingStager);
+    assert_eq!(result.err(), Some(AdmissionError::PluginFailure));
+    assert!(setup.coordinator.store().commands.is_empty());
+    assert_unchanged(&setup)
+}
+
+#[test]
+fn an_oversized_record_is_refused_before_any_store_call() -> TestResult {
+    let root = root_input()?;
+    let steps = (0..MAX_TICK_DEPENDENCY_NODES_V1)
+        .map(|index| {
+            let direct = if index == 0 { vec![root] } else { Vec::new() };
+            let mut step = step_at(&format!("o{index:05}"), 1, Vec::new(), direct);
+            if index > 0 {
+                step.output.outputs.clear();
+                step.output_authorities.clear();
+            }
+            step
+        })
+        .collect();
+    let outcome = steps_on::<DELEGATES>(steps)?;
+    assert_refused(&outcome, &OUT_OF_BOUNDS)
+}
+
 #[test]
 fn an_unconsumed_intervention_root_is_refused_before_any_store_call() -> TestResult {
     let step = step_at(DRIVER, 1, Vec::new(), Vec::new());
-    let outcome = staged_on::<DELEGATES>(&BASE, &default_prefix()?, steps_tick(vec![step]))?;
-    assert_refused(&outcome, &BINDING)?;
+    let outcome = steps_on::<DELEGATES>(vec![step])?;
+    assert_refused(&outcome, &AdmissionError::FrontierBindingMismatch)?;
 
     let consuming = step_at(DRIVER, 1, vec![root_input()?], Vec::new());
-    let outcome = staged_on::<DELEGATES>(&BASE, &default_prefix()?, steps_tick(vec![consuming]))?;
+    let outcome = steps_on::<DELEGATES>(vec![consuming])?;
     assert_committed_once(&outcome);
     Ok(())
 }
@@ -3649,7 +3763,7 @@ fn an_unconsumed_intervention_root_is_refused_before_any_store_call() -> TestRes
 fn reject_refuses_an_input_free_step_and_the_fallback_records_it() -> TestResult {
     for direct in [vec![root_input()?], Vec::new()] {
         let step = step_at("orphan", 1, Vec::new(), direct);
-        let outcome = staged_on::<DELEGATES>(&BASE, &default_prefix()?, steps_tick(vec![step]))?;
+        let outcome = steps_on::<DELEGATES>(vec![step])?;
         assert_input_free_refusal(&outcome, "orphan", 1)?;
     }
     let step = step_at("orphan", 1, Vec::new(), vec![root_input()?]);
@@ -3702,7 +3816,7 @@ fn declared_input_counts_are_bounded_before_any_store_call() -> TestResult {
     for (step_inputs, direct_inputs, expected) in cases {
         let mut step = step_at(DRIVER, 1, repeated(root, step_inputs), Vec::new());
         step.output.outputs[0].direct_inputs = repeated(root, direct_inputs);
-        let outcome = staged_on::<DELEGATES>(&BASE, &default_prefix()?, steps_tick(vec![step]))?;
+        let outcome = steps_on::<DELEGATES>(vec![step])?;
         match expected {
             Some(error) => assert_refused(&outcome, &error)?,
             None => assert_committed_once(&outcome),
@@ -3712,24 +3826,11 @@ fn declared_input_counts_are_bounded_before_any_store_call() -> TestResult {
 }
 
 #[test]
-fn an_exhausted_set_is_refused_before_resolution_and_before_any_store_call() -> TestResult {
-    let step = step_at(DRIVER, 1, Vec::new(), vec![node_input([0xee; 32])]);
-    let outcome = staged_on::<SET_EXHAUSTED>(&BASE, &default_prefix()?, steps_tick(vec![step]))?;
-    let exhausted =
-        AdmissionError::DriverDeclarationRejected(FactualDependencyErrorV1::SetExhausted);
-    assert_refused(&outcome, &exhausted)?;
-
-    let step = step_at(DRIVER, 1, Vec::new(), vec![root_input()?]);
-    let outcome = staged_on::<SET_AT_HEADROOM>(&BASE, &default_prefix()?, steps_tick(vec![step]))?;
-    assert_committed_once(&outcome);
-    Ok(())
-}
-
-#[test]
-fn draft_bounds_precede_the_set_preflight() -> TestResult {
-    let mut step = step_at(DRIVER, 1, Vec::new(), Vec::new());
+fn draft_bounds_precede_the_step_order() -> TestResult {
+    let mut step = step_at(DRIVER, 0, Vec::new(), Vec::new());
     step.output.outputs.clear();
-    let outcome = staged_on::<SET_EXHAUSTED>(&BASE, &default_prefix()?, steps_tick(vec![step]))?;
+    step.output_authorities.clear();
+    let outcome = steps_on::<DELEGATES>(vec![step])?;
     let empty = AdmissionError::StagedTickRejected(PipelineContractErrorV1::EmptyBatch);
     assert_refused(&outcome, &empty)
 }
@@ -3737,21 +3838,21 @@ fn draft_bounds_precede_the_set_preflight() -> TestResult {
 #[test]
 fn resolution_precedes_the_input_free_refusal_and_the_root_check() -> TestResult {
     let step = step_at("orphan", 1, Vec::new(), vec![node_input([0xee; 32])]);
-    let outcome = staged_on::<DELEGATES>(&BASE, &default_prefix()?, steps_tick(vec![step]))?;
+    let outcome = steps_on::<DELEGATES>(vec![step])?;
     assert_refused(&outcome, &UNRESOLVED)
 }
 
-type OrderCase = (&'static [(&'static str, u32)], bool);
+type OrderCase = (&'static [(&'static str, u32)], Option<AdmissionError>);
 
 const ORDER_CASES: [OrderCase; 8] = [
-    (&[("a", 1), ("b", 1)], true),
-    (&[("a", 1), ("a", 2)], true),
-    (&[("b", 1), ("a", 2)], true),
-    (&[("b", 1), ("a", 1)], false),
-    (&[("a", 2), ("a", 1)], false),
-    (&[("a", 1), ("a", 1)], false),
-    (&[("a", 0)], false),
-    (&[("a", 0), ("b", 1)], false),
+    (&[("a", 1), ("b", 1)], None),
+    (&[("a", 1), ("a", 2)], None),
+    (&[("b", 1), ("a", 2)], None),
+    (&[("b", 1), ("a", 1)], Some(NON_CANONICAL)),
+    (&[("a", 2), ("a", 1)], Some(NON_CANONICAL)),
+    (&[("a", 1), ("a", 1)], Some(DUPLICATE)),
+    (&[("a", 0)], Some(OUT_OF_BOUNDS)),
+    (&[("a", 0), ("b", 1)], Some(OUT_OF_BOUNDS)),
 ];
 
 fn ordered_steps(keys: &[(&str, u32)]) -> TestResult<Vec<CounterfactualDeclaredStepV1>> {
@@ -3768,13 +3869,12 @@ fn ordered_steps(keys: &[(&str, u32)]) -> TestResult<Vec<CounterfactualDeclaredS
 
 #[test]
 fn steps_must_ascend_by_position_then_owner_from_one() -> TestResult {
-    for (keys, accepted) in ORDER_CASES {
+    for (keys, expected) in ORDER_CASES {
         let staged = steps_tick(ordered_steps(keys)?);
         let outcome = staged_on::<DELEGATES>(&FALLBACK, &default_prefix()?, staged)?;
-        if accepted {
-            assert_committed_once(&outcome);
-        } else {
-            assert_refused(&outcome, &BINDING)?;
+        match expected {
+            Some(error) => assert_refused(&outcome, &error)?,
+            None => assert_committed_once(&outcome),
         }
     }
     Ok(())

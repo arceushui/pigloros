@@ -28,8 +28,9 @@
 //!    effective at that Tick), validates its declaration as the Tick's
 //!    dependency record before any store call (every declared node strictly
 //!    after the last committed Tick; a steps-form declaration is resolved
-//!    against the Fork's inherited prefix and the records this call already
-//!    committed, never against a prior call's), and appends the Tick's Events
+//!    against the Fork's inherited prefix and the generation's recorded
+//!    Driver nodes, which the call rebuilds from the generation's stored rows
+//!    after recovery), and appends the Tick's Events
 //!    together with its checkpoint Event as one batch through
 //!    [`pos_core::CounterfactualDependencyRecordingPortV1::append_counterfactual_tick_with_dependencies`],
 //!    or on a classified Fork through
@@ -42,11 +43,15 @@
 //! and `CFR1` depend only on the committed Events. A rejected declaration is
 //! [`CounterfactualSuffixFailureV1::DependencyDeclarationRejected`] (or
 //! [`CounterfactualSuffixFailureV1::DriverDeclarationRejected`] for a declared
-//! step input that does not resolve), a `PluginFailure` terminal code like
-//! every other staging rejection, and a retry re-stages the same Tick from the
-//! same inputs. Under the `Reject` policy a staged step node that declares no
-//! input is [`CounterfactualSuffixFailureV1::DependencyGraphIncomplete`],
-//! whose terminal code is `DependencyGraphIncomplete`.
+//! step input that does not resolve, or a generation whose recorded set is
+//! full), a `PluginFailure` terminal code like every other staging rejection,
+//! and a retry re-stages the same Tick from the same inputs. A steps-form
+//! Intervention that no declared node consumes is
+//! [`CounterfactualSuffixFailureV1::FrontierBindingMismatch`], also a
+//! `PluginFailure`. Under the `Reject` policy a staged step node that declares
+//! no input is [`CounterfactualSuffixFailureV1::DependencyGraphIncomplete`],
+//! whose terminal code is `DependencyGraphIncomplete`; its failing coordinate
+//! is that node's scheduler position and artifact digest.
 //!
 //! A call on an already complete generation stages and commits nothing, but
 //! still compares the receipt's Tick basis with the persisted basis once: a
@@ -186,8 +191,10 @@
 //!   or fails (`ForkNotFound`, `CorruptState`, `StorageFailure`, or a
 //!   dependency record the store rejects, such as a `DuplicateIdentity`
 //!   across records), or whose unknown outcome the persisted basis proves
-//!   uncommitted, is `AtomicCommitFailed`. The failing coordinate is the first uncommitted
-//!   Tick at scheduler position `0`, without a safe digest.
+//!   uncommitted, is `AtomicCommitFailed`. The failing coordinate is the
+//!   first uncommitted Tick at scheduler position `0`, without a safe digest,
+//!   except for `DependencyGraphIncomplete`, which names the input-free step
+//!   node by its scheduler position and artifact digest.
 //!
 //! # Deferred
 //!
@@ -208,6 +215,8 @@
 //!   recovery walk, but only against the chain, never against an independent
 //!   record of what each Tick staged.
 
+use std::collections::BTreeMap;
+
 use pos_conformance::counterfactual::checkpoint::{
     CheckpointDigestEntryV1, ExogenousCursorV1, RecomputeCheckpointV1,
 };
@@ -223,23 +232,25 @@ use pos_conformance::counterfactual::result::{
 use pos_conformance::{ReplayClaimV1, SuffixInvalidationV1};
 use pos_core::{
     pipeline_draft_vector_digest_v1, CanonicalBytes, CoreError, CounterfactualBasisV1,
-    CounterfactualDependencyErrorV1, CounterfactualFactsV1, CounterfactualGenerationReceiptV1,
-    CounterfactualStoreErrorV1, CounterfactualStorePortV1, CounterfactualTickOutcomeV1, EntityId,
-    Event, EventDraft, EventReadBounds, EventStore, FactualDependencyErrorV1,
-    FactualPrefixReadPortV1, Hash, InvalidationConflictV1, Kind, PipelineContractErrorV1,
-    PipelineDraftBatchV1, Seq, SeqRange, TickDependencyRecordV1, TimelineId,
-    MAX_FORK_EVENT_TYPE_BYTES_V1, MAX_PIPELINE_DRAFTS_PER_BATCH, MAX_PIPELINE_DRAFT_BATCH_BYTES,
+    CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1, CounterfactualFactsV1,
+    CounterfactualGenerationReceiptV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
+    CounterfactualTickOutcomeV1, EntityId, Event, EventDraft, EventReadBounds, EventStore,
+    FactualDependencyErrorV1, FactualPrefixReadPortV1, Hash, InvalidationConflictV1, Kind,
+    PipelineContractErrorV1, PipelineDraftBatchV1, Seq, SeqRange, TickDependencyRecordV1,
+    TimelineId, MAX_FORK_EVENT_TYPE_BYTES_V1, MAX_PIPELINE_DRAFTS_PER_BATCH,
+    MAX_PIPELINE_DRAFT_BATCH_BYTES,
 };
 use pos_store::{
     ClassifiedCounterfactualErrorV1, ClassifiedCounterfactualStorePortV1,
     ClassifiedProvenanceErrorV1,
 };
 
+use super::carry::ProvisionalCarryV1;
 use super::coordinator::{
     ClassifiedSeamV1, CounterfactualAdmissionErrorV1, CounterfactualClassifiedSourceResolverV1,
     CounterfactualCoordinatorV1, CounterfactualDeclaringTickStagerV1,
-    CounterfactualForkAppendAuthorityV1, ProvisionalCarryV1, RecordingSeamV1, TickSeamV1,
-    COMMIT_OUTCOME_UNKNOWN, COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
+    CounterfactualForkAppendAuthorityV1, RecordingSeamV1, TickSeamV1, COMMIT_OUTCOME_UNKNOWN,
+    COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
 };
 
 /// `RCP1` owner of the chained suffix state digest.
@@ -295,6 +306,10 @@ pub enum CounterfactualSuffixFailureV1 {
     /// set cannot take another Tick; see
     /// [`CounterfactualAdmissionErrorV1::DriverDeclarationRejected`].
     DriverDeclarationRejected(FactualDependencyErrorV1),
+    /// A staged steps-form Tick records an Intervention that none of its
+    /// nodes consumes; see
+    /// [`CounterfactualAdmissionErrorV1::FrontierBindingMismatch`].
+    FrontierBindingMismatch,
     /// Under the `Reject` policy a staged step node declares no input; see
     /// [`CounterfactualAdmissionErrorV1::DependencyGraphIncomplete`].
     DependencyGraphIncomplete(UnknownEdgeCoordinateV1),
@@ -314,13 +329,24 @@ impl CounterfactualSuffixFailureV1 {
             | Self::StagedTickRejected(_)
             | Self::ReservedEventType
             | Self::DependencyDeclarationRejected(_)
-            | Self::DriverDeclarationRejected(_) => {
-                CounterfactualTerminalErrorCodeV1::PluginFailure
-            }
+            | Self::DriverDeclarationRejected(_)
+            | Self::FrontierBindingMismatch => CounterfactualTerminalErrorCodeV1::PluginFailure,
             Self::DependencyGraphIncomplete(_) => {
                 CounterfactualTerminalErrorCodeV1::DependencyGraphIncomplete
             }
             Self::AtomicCommitFailed => CounterfactualTerminalErrorCodeV1::AtomicCommitFailed,
+        }
+    }
+
+    /// The scheduler position and artifact digest of the node the failure
+    /// names, if it names one.
+    const fn node(&self) -> (u32, Option<[u8; 32]>) {
+        match self {
+            Self::DependencyGraphIncomplete(edge) => (
+                edge.consumer.scheduler_position,
+                Some(edge.consumer.artifact_digest),
+            ),
+            _ => (0, None),
         }
     }
 }
@@ -547,7 +573,9 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
         resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
     ) -> Result<CounterfactualSuffixRunV1, CounterfactualSuffixErrorV1>
     where
-        S: ClassifiedCounterfactualStorePortV1 + FactualPrefixReadPortV1,
+        S: ClassifiedCounterfactualStorePortV1
+            + FactualPrefixReadPortV1
+            + CounterfactualDependencyReadPortV1,
     {
         self.recompute_dispatch(request, stager, resolver)
     }
@@ -561,7 +589,9 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
         resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
     ) -> Result<CounterfactualSuffixRunV1, CounterfactualSuffixErrorV1>
     where
-        S: ClassifiedCounterfactualStorePortV1 + FactualPrefixReadPortV1,
+        S: ClassifiedCounterfactualStorePortV1
+            + FactualPrefixReadPortV1
+            + CounterfactualDependencyReadPortV1,
     {
         match request.fork_append_authority {
             CounterfactualForkAppendAuthorityV1::Generic => {
@@ -580,7 +610,10 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
         &mut self,
         request: &CounterfactualSuffixRequestV1<'_>,
         seam: &mut M,
-    ) -> Result<CounterfactualSuffixRunV1, CounterfactualSuffixErrorV1> {
+    ) -> Result<CounterfactualSuffixRunV1, CounterfactualSuffixErrorV1>
+    where
+        S: CounterfactualDependencyReadPortV1,
+    {
         let plan = request.plan;
         plan.validate().map_err(CounterfactualSuffixErrorV1::Plan)?;
         if plan
@@ -674,7 +707,10 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
         context: &SuffixContextV1<'_>,
         commit_seq: u64,
         head: u64,
-    ) -> Result<ProgressV1, CounterfactualSuffixErrorV1> {
+    ) -> Result<ProgressV1, CounterfactualSuffixErrorV1>
+    where
+        S: CounterfactualDependencyReadPortV1,
+    {
         let first_tick = context.receipt.first_tick();
         let first_head = context.receipt.first_tick_head().as_u64();
         let mut progress = ProgressV1 {
@@ -687,6 +723,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
             carry: ProvisionalCarryV1::default(),
         };
         let first = self.first_checkpoint(context, &progress)?;
+        let mut starts = BTreeMap::from([(first_tick, commit_seq.saturating_add(1))]);
         progress.advance(first_tick, first_head, first);
         let mut next = first_head.saturating_add(1);
         let mut tick_events = TickEventsV1::default();
@@ -701,6 +738,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
                     let payload = event.payload.as_slice();
                     let checkpoint =
                         verified_checkpoint(context, &progress, tick, seq, payload, &drafts)?;
+                    starts.insert(tick, progress.head.saturating_add(1));
                     progress.advance(tick, seq, checkpoint);
                 } else if tick_events.exceeds_batch_after_push(event) {
                     // No honest Tick has more Events or bytes than one batch.
@@ -710,11 +748,13 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
             next = next.saturating_add(count);
         }
         // Every Event after the first Tick belongs to a checkpointed Tick.
-        if progress.head == head {
-            Ok(progress)
-        } else {
-            Err(CounterfactualSuffixErrorV1::RecoveryMismatch)
+        if progress.head != head {
+            return Err(CounterfactualSuffixErrorV1::RecoveryMismatch);
         }
+        progress.carry =
+            ProvisionalCarryV1::rebuild(&self.store, context.receipt.generation(), &starts)
+                .map_err(CounterfactualSuffixErrorV1::Store)?;
+        Ok(progress)
     }
 
     /// Read exactly the non-empty Fork range `from..=to` in one read.
@@ -928,7 +968,8 @@ const fn parent_cut_error(error: &CounterfactualAdmissionErrorV1) -> Counterfact
 ///
 /// The seam returns only `PluginFailure`, `StagedTickRejected`,
 /// `ReservedEventType`, `DependencyDeclarationRejected`,
-/// `DriverDeclarationRejected`, and `DependencyGraphIncomplete`;
+/// `DriverDeclarationRejected`, `FrontierBindingMismatch`, and
+/// `DependencyGraphIncomplete`;
 /// [`declaration_failure`] tells the last three from `PluginFailure`.
 fn staging_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualSuffixFailureV1 {
     match error {
@@ -954,6 +995,9 @@ fn declaration_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualS
         }
         CounterfactualAdmissionErrorV1::DependencyGraphIncomplete(coordinate) => {
             CounterfactualSuffixFailureV1::DependencyGraphIncomplete(coordinate)
+        }
+        CounterfactualAdmissionErrorV1::FrontierBindingMismatch => {
+            CounterfactualSuffixFailureV1::FrontierBindingMismatch
         }
         _ => CounterfactualSuffixFailureV1::PluginFailure,
     }
@@ -1172,13 +1216,14 @@ fn finish(
             plan.replay_claim,
         ),
         |failure| {
+            let (scheduler_position, safe_digest) = failure.node();
             (
                 CounterfactualTerminalStateV1::Failed,
                 Some(CounterfactualTerminalErrorV1 {
                     code: failure.code(),
                     tick: progress.next_tick(),
-                    scheduler_position: 0,
-                    safe_digest: None,
+                    scheduler_position,
+                    safe_digest,
                 }),
                 incomplete_claim(plan.replay_claim),
             )
