@@ -169,7 +169,7 @@ fn process_loss_before_the_intent_leaves_no_journal_row_and_a_valid_grant_after_
     let world = world();
     let lost = leased();
     let (_token, reservation) = early_fence(&world, &lost, 2);
-    let _lost = std::mem::ManuallyDrop::new(reservation);
+    let held = std::mem::ManuallyDrop::new(reservation);
     drop(lost);
     assert_eq!(
         world.count("SELECT COUNT(*) FROM consent_revocation_journal"),
@@ -191,4 +191,5 @@ fn process_loss_before_the_intent_leaves_no_journal_row_and_a_valid_grant_after_
         world.timeline,
         &world.revocation(2),
     )));
+    drop(std::mem::ManuallyDrop::into_inner(held));
 }
