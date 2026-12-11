@@ -199,7 +199,7 @@ pub struct DeclaredOutputV1 {
 }
 
 /// The output of a single driver step.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StepOutput {
     /// Step-level inputs, resolved against the step node.
     pub step_inputs: Vec<DirectInputRefV1>,
