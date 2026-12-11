@@ -130,6 +130,11 @@ fn the_extractor_input_carries_the_reserve_and_the_candidate() -> TestResult {
             .get_mut(&target())
             .ok_or("a selected view")?
             .head_digest = hash(0x77);
+        domain
+            .pass_states
+            .get_mut(&target())
+            .ok_or("a pass state")?
+            .head = hash(0x77);
         let record = domain
             .pass_reservation(target(), OPERATION)
             .ok_or("a reservation")?;
