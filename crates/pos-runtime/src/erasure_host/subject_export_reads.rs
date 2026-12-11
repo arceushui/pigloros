@@ -151,6 +151,8 @@ impl ErasureReadSenderV1<'_> {
     /// # Errors
     /// [`ExportReadErrorV1::Host`] when the fence or a store read refuses,
     /// [`ErasureHostErrorV1::AccessFrozen`] for a frozen member or ancestor;
+    /// [`ExportReadErrorV1::Consent`] when the consent authority refuses
+    /// inside the fence's interval, before any Event is read;
     /// [`ExportReadErrorV1::Incomplete`] when a chunk holds fewer Events than
     /// it spans; [`ExportReadErrorV1::ReadBytesExceeded`] when the chunk's
     /// read bytes pass the budget; [`ExportReadErrorV1::DeadlineExceeded`]

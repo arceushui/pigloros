@@ -47,8 +47,7 @@ impl ErasureExecutionHostV1 {
 }
 
 impl ErasureReadSenderV1<'_> {
-    /// Fence the bound consent read authority on the read transaction a
-    /// protected effect interval holds, before any data is read in it.
+    /// Fence the bound consent read authority inside a protected effect interval.
     ///
     /// # Errors
     /// The authority's refusal; a host bound to a leased consent permit with

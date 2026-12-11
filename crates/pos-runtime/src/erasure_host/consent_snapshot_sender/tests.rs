@@ -456,18 +456,12 @@ fn a_sqlite_member_read_at_another_generation_is_withheld_and_quarantines() -> T
 }
 
 #[test]
-fn a_generation_handoff_between_member_reads_is_seen_inside_the_interval() -> TestResult {
-    let (_directory, path) = prepared_path(3)?;
-    let mut host = open_host_at(path.clone())?;
-    let authority = leased(3)?;
-    host.bind_consent_read_authority(authority.clone());
+fn a_member_read_of_a_leased_host_without_a_read_authority_is_withheld() -> TestResult {
+    let mut host = host_bound_to(&leased(3)?)?;
     let meta = open_member(&mut host)?;
-    assert!(member_read(&mut host, &meta).is_ok());
-    plant_generation(&path, 4)?;
     assert_eq!(
         member_read(&mut host, &meta),
-        member_refusal(ConsentAuthorityErrorV1::LeaseFenced)
+        member_refusal(ConsentAuthorityErrorV1::Quarantined)
     );
-    assert_eq!(authority.state(), QUARANTINED);
     Ok(())
 }

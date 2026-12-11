@@ -138,7 +138,6 @@ pub fn require_consent_in_open_transaction(
         .serving_append_permit()
         .and_then(|permit| require_bound_permit(store, authority, permit))
         .and_then(|()| fence(&store.conn, authority))
-        .and_then(|()| authority.require_serving())
 }
 
 /// L8: an authority quarantined during the read, or by a failed rollback,

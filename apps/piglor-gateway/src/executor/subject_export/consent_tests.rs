@@ -132,7 +132,7 @@ fn member_text(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> Strin
     recorded_meta(host, timeline).map_or_else(
         || "unrecorded".to_owned(),
         |meta| {
-            refusal_text(build_timeline_member(
+            error_text(build_timeline_member(
                 host,
                 EntityId::new(),
                 &meta,
