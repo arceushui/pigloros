@@ -93,11 +93,11 @@ struct Context {
 /// # Errors
 /// Returns `StdinIsTerminal`, `InputTooLarge` or `InputUnreadable` for the
 /// input, `InvalidDocument` for a document that is not valid, the session's
-/// refusals, `SubjectUnavailable` when the subject does not own exactly one root Timeline
-/// or the consent Timeline does not exist,
-/// `RegistryRefused` for a subject without a key, `CeremonyFailed` and
-/// `WriteRefused` for a grant that is not written. Grants before a failed one
-/// stay written, and running the same document again skips them.
+/// refusals, `SubjectUnavailable` when the subject does not own exactly one
+/// root Timeline or the consent Timeline does not exist, `RegistryRefused` for
+/// a subject without a key, `CeremonyFailed` and `WriteRefused` for a grant
+/// that is not written. Grants before a failed one stay written, and running
+/// the same document again skips them.
 ///
 /// Each grant is a request of its own, with its own ceremony and nonce, which
 /// the policy allows; a ceremony per grant is therefore not batched.
