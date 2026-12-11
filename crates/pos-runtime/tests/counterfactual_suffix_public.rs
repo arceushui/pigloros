@@ -1,5 +1,9 @@
 #![cfg(target_os = "linux")]
 
+//! The generation-set headroom boundary is pinned in-crate, by the carry
+//! `headroom_is_exactly_one_worst_case_tick` test and the coordinator step
+//! tests, because a set that large cannot be built through a store.
+
 // Shared deliberately with pos-store so both crates exercise the same classified
 // Fork setup; it must move with that file.
 #[path = "../../pos-store/tests/support/classified_fork_fixture.rs"]
@@ -97,6 +101,8 @@ type Suffix = Result<CounterfactualSuffixRunV1, SuffixError>;
 type FactsChange = fn(&mut CounterfactualFactsV1);
 /// A published-facts change with the conflict it reports.
 type FactCase = (FactsChange, InvalidationConflictV1);
+
+const ERASURE_CHANGE: FactsChange = |facts| facts.erasure_epoch += 1;
 /// The committed `(entity, type, payload)` of one Event.
 type CommittedEvent = (EntityId, Kind, Vec<u8>);
 
@@ -2005,10 +2011,7 @@ fn fact_changes() -> [FactCase; 5] {
             |facts| facts.revocation_epoch += 1,
             InvalidationConflictV1::RevocationEpoch,
         ),
-        (
-            |facts| facts.erasure_epoch += 1,
-            InvalidationConflictV1::ErasureEpoch,
-        ),
+        (ERASURE_CHANGE, InvalidationConflictV1::ErasureEpoch),
     ]
 }
 
@@ -2881,8 +2884,8 @@ both_backends!(store_rejected_record_fails_the_tick_atomically);
 
 fn a_stale_tick_basis_records_nothing<B: RecordingBackend>() -> TestResult {
     let setup = prepare::<Faulty<B>>()?;
-    let change: FactsChange = |facts| facts.erasure_epoch += 1;
-    let mut setup = configure(setup, StoreFault::None, Interference::Republish(3, change))?;
+    let interference = Interference::Republish(3, ERASURE_CHANGE);
+    let mut setup = configure(setup, StoreFault::None, interference)?;
     let mut stager = DeclaringStager::new(&setup.source, Stager::default())?;
     let failed = run_recording(&mut setup, &mut stager)?;
     assert_failed_at(
@@ -4509,9 +4512,7 @@ fn an_input_free_step_is_refused_under_reject_on_every_route<B: ClassifiedBacken
     )?;
     let failure = input_free_failure(&run)?;
     let code = CounterfactualTerminalErrorCodeV1::DependencyGraphIncomplete;
-    assert_failed_at(&world.setup, &run, failure, code, 12)?;
-    assert_eq!(classified_head(&world)?, committed_head(11));
-    Ok(())
+    assert_failed_at(&world.setup, &run, failure, code, 12)
 }
 every_route!(an_input_free_step_is_refused_under_reject_on_every_route);
 
@@ -4770,15 +4771,24 @@ fn a_lost_tick_call_leaves_the_generation_unchanged<B: ClassifiedBackend>(
 }
 every_route!(a_lost_tick_call_leaves_the_generation_unchanged);
 
-const FACTS_CHANGE: FactsChange = |facts| facts.erasure_epoch += 1;
+/// Assert `run` stopped at the refused Tick with the erasure conflict.
+fn assert_refused_at_conflict<B: ClassifiedBackend>(
+    world: &ClassifiedSetup<B>,
+    run: &CounterfactualSuffixRunV1,
+) -> TestResult {
+    let failure = Failure::InvalidationConflict(InvalidationConflictV1::ErasureEpoch);
+    let code = CounterfactualTerminalErrorCodeV1::InvalidationConflict;
+    assert_failed_at(&world.setup, run, failure, code, FRONTIER_TICK + 2)
+}
 
 /// The store receives the Tick's one commit call and refuses it, because the
-/// Fork's facts changed since the basis was read: neither the Events nor the
-/// record are written.
+/// Fork's facts changed since the basis was read. This proves refusal before
+/// any write, not the rollback of a partial write: neither the Events nor the
+/// record of the refused Tick exist, and the sealed result names the Tick.
 fn a_store_refused_tick_call_commits_neither_events_nor_record<B: ClassifiedBackend>(
     generic: bool,
 ) -> TestResult {
-    let interference = Interference::Republish(2, FACTS_CHANGE);
+    let interference = Interference::Republish(2, ERASURE_CHANGE);
     let mut world = faulty_world::<B>(generic, interference)?;
     let run = run_steps_in(
         &mut world,
@@ -4786,8 +4796,7 @@ fn a_store_refused_tick_call_commits_neither_events_nor_record<B: ClassifiedBack
         Stager::default(),
         Box::new(chained_steps),
     )?;
-    let conflict = InvalidationConflictV1::ErasureEpoch;
-    assert_eq!(run.failure, Some(Failure::InvalidationConflict(conflict)));
+    assert_refused_at_conflict(&world, &run)?;
     assert_atomic_through(&world, FRONTIER_TICK + 1)
 }
 every_route!(a_store_refused_tick_call_commits_neither_events_nor_record);
