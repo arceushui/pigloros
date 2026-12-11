@@ -25,7 +25,7 @@ exclude_globs = [
 # mutation gate never builds them. Each entry names the one stub by file,
 # function and line; a Linux function of the same name stays mutated.
 exclude_re = [
-  'crates/pos-local-erasure-loader/src/lib\.rs:356:\d+: replace recovered -> ',
+  'crates/pos-local-erasure-loader/src/lib\.rs:372:\d+: replace recovered -> ',
   'crates/pos-runtime/src/measured_process_image\.rs:65:\d+: replace MeasuredProcessImageV1::capture -> ',
   'crates/pos-runtime/src/output_admission\.rs:1383:\d+: replace validate_optional_execution_profile_artifact_v1 -> ',
   # Each body below already is the type's default, so the replacement with
