@@ -126,6 +126,11 @@ pub use pass_install::{
     CommunityOwnerHorizonsV1, CommunityReservationHorizonsV1,
 };
 #[cfg(target_os = "linux")]
+pub use pass_pipeline::{
+    CommunityAssembledPassV1, CommunityPassMemberSuppliedV1, CommunityPassMintedSuppliedV1,
+    CommunityPassObservationSuppliedV1, CommunityPassSuppliedV1,
+};
+#[cfg(target_os = "linux")]
 #[cfg(any(test, feature = "test-support"))]
 pub use pass_pipeline::{CommunityFixtureFailureV1, CommunityFixtureWorkerV1};
 #[cfg(target_os = "linux")]
