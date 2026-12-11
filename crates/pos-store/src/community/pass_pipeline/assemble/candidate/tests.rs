@@ -531,3 +531,51 @@ fn a_due_member_that_is_not_in_the_selected_head_is_refused() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+fn diagnose_the_candidate_stages() -> TestResult {
+    finishing(|case, parts, steps| {
+        let fm = parts.members(steps);
+        let sup = supplied(parts, &fm, &[]);
+        let domain = &case.domain.world.domain;
+        let record = domain
+            .pass_record(sup.timeline, sup.reservation_operation_id)
+            .ok_or("record")?;
+        let read = domain.pass_read(sup.timeline)?;
+        let reserved = &record.reserved;
+        let members =
+            super::chosen(&read, reserved, sup.members).map_err(|e| format!("chosen {e:?}"))?;
+        let prepared = super::prepared_of(&members).map_err(|e| format!("prepared {e:?}"))?;
+        let _ =
+            super::evidence_of(reserved, &sup, &prepared).map_err(|e| format!("evidence {e:?}"))?;
+        let _evidence = super::evidence_of(reserved, &sup, &prepared)?;
+        let inputs = super::member_inputs(&members, &prepared);
+        let r = pos_core::community_lifecycle::CommunityLifecycleErrorV1::InvalidBinding;
+        let _ = r;
+        let key = reserved.reservation.pass_key;
+        let facts: Vec<(bool, bool, bool, bool, bool, u64)> = inputs
+            .iter()
+            .map(|m| {
+                let c = m.closure.as_input();
+                let p = m.prepared.as_input();
+                let below = inputs
+                    .iter()
+                    .filter(|o| o.binding.digest() < m.binding.digest())
+                    .count();
+                (
+                    c.timeline == key.timeline() && c.generation == key.generation(),
+                    Hash::from_bytes(p.provenance_root) == m.closure.digest(),
+                    p.simulation_time == sup.host.simulation_time,
+                    below == m.roster_index,
+                    c.inputs.len() == m.input_heights.len(),
+                    m.predecessor_revision_height,
+                )
+            })
+            .collect();
+        Err(format!(
+            "facts {facts:?} counts {:?}",
+            read.graph_counts.registrations
+        )
+        .into())
+    })
+}
