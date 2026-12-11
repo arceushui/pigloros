@@ -32,7 +32,7 @@ use crate::community::{
     MemoryCommunityDomainV1,
 };
 use crate::community_initialization_fixture::{
-    hash, other_timeline, target, Bootstrapped, Fallible, Roster, HORIZON,
+    hash, other_timeline, target, Bootstrapped, Fallible, Roster, HORIZON, SCHEMA,
 };
 
 /// The trust-root seal of the test composition.
@@ -128,6 +128,7 @@ pub(in crate::community) fn members_of<'a>(
                         timeline_id: scene.timeline.inner().to_bytes(),
                         ..held.timeline_position
                     },
+                    prior_state_schema_digest: *SCHEMA.as_bytes(),
                     ..held
                 },
                 step_inputs: if *index == 1 && !scene.alt.is_empty() {
