@@ -987,7 +987,10 @@ impl TerminalOwner<'_> {
             result = &mut kill => result,
             () = self.cancel.clone().requested() => kill.await,
         };
-        let cancelled_local = self.network_is_local && self.cancel.is_requested();
+        let cancelled_local = matches!(
+            (self.network_is_local, self.cancel.is_requested()),
+            (true, true)
+        );
         let killed = match result {
             Ok(killed) => killed,
             Err(_) if cancelled_local => {
