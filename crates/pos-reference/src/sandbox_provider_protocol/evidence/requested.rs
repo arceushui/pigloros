@@ -555,10 +555,9 @@ fn requested_inventory_matches(requested: &[DbusProperty]) -> bool {
         .iter()
         .map(|property| property.name.as_str())
         .collect::<BTreeSet<_>>();
-    actual.len() == TERMINAL_HOLD_REQUESTED_PROPERTIES.len()
-        && TERMINAL_HOLD_REQUESTED_PROPERTIES
-            .iter()
-            .all(|name| actual.contains(name))
+    TERMINAL_HOLD_REQUESTED_PROPERTIES
+        .iter()
+        .all(|name| actual.contains(name))
 }
 
 fn requested_codes_match(requested: &[DbusProperty]) -> bool {
