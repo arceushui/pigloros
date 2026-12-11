@@ -2,12 +2,12 @@
 
 use super::*;
 use crate::executor::consent_read::fixtures::{
-    error_text, memory_outcomes, no_prepare, seed_root, sqlite_outcomes, TestResult,
+    error_text, memory_outcomes, no_prepare, refusal_text, seed_root, sqlite_outcomes, TestResult,
     MEMORY_OUTCOMES, SQLITE_OUTCOMES,
 };
 
 fn shaped_text(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> String {
-    error_text(shaped_factual(host, timeline, EntityId::new()))
+    refusal_text(shaped_factual(host, timeline, EntityId::new()))
 }
 
 #[test]
@@ -22,7 +22,7 @@ fn the_factual_shape_is_read_inside_the_snapshot() -> TestResult {
 
 fn last_action_text(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> String {
     let read = last_simulated_action(host, timeline, EntityId::new(), &mut || Duration::ZERO);
-    error_text(read)
+    refusal_text(read)
 }
 
 #[test]

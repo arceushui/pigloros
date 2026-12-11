@@ -10,7 +10,7 @@ use pos_store::StoreConfig;
 use super::tests::{fresh_export_commit, EVENTS, PRINCIPAL};
 use super::*;
 use crate::executor::consent_read::fixtures::{
-    error_text, memory_outcomes, no_prepare, seed_root, sqlite_outcomes, TestResult,
+    error_text, memory_outcomes, no_prepare, refusal_text, seed_root, sqlite_outcomes, TestResult,
     MEMORY_OUTCOMES, SQLITE_OUTCOMES,
 };
 
@@ -63,7 +63,7 @@ fn an_export_cut_timeline_reads_inside_the_snapshot() -> TestResult {
 }
 
 fn stored_text(host: &mut ErasureExecutionHostV1) -> String {
-    error_text(stored_subject_export(
+    refusal_text(stored_subject_export(
         host,
         EventId::new(),
         PRINCIPAL,
@@ -109,7 +109,7 @@ fn pinned_text(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> Strin
     };
     let limits = ExportLimitsV1::SERVED;
     let mut budget = export_budget(&limits, Instant::now());
-    error_text(pinned_timeline_member(
+    refusal_text(pinned_timeline_member(
         host,
         EntityId::new(),
         &pinned,
@@ -132,7 +132,7 @@ fn member_text(host: &mut ErasureExecutionHostV1) -> String {
     let limits = ExportLimitsV1::SERVED;
     let mut budget = export_budget(&limits, Instant::now());
     let meta = TimelineMeta::root("member");
-    error_text(build_timeline_member(
+    refusal_text(build_timeline_member(
         host,
         EntityId::new(),
         &meta,

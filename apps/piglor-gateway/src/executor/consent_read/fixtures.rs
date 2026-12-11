@@ -33,6 +33,16 @@ pub(in crate::executor) fn error_text<T, E: Debug>(result: Result<T, E>) -> Stri
         .map_or_else(String::new, |error| format!("{error:?}"))
 }
 
+/// [`error_text`] for a read that may fail for a reason other than the
+/// authority: only an authority refusal is reported.
+pub(in crate::executor) fn refusal_text<T, E: Debug>(result: Result<T, E>) -> String {
+    let text = error_text(result);
+    ["LeaseFenced", "Quarantined"]
+        .into_iter()
+        .find(|name| text.contains(name))
+        .map_or_else(String::new, |_| text)
+}
+
 #[allow(clippy::unnecessary_wraps)]
 pub(in crate::executor) fn no_prepare(_: &mut ErasureExecutionHostV1) -> TestResult {
     Ok(())
@@ -93,10 +103,13 @@ fn quarantined(authority: &ConsentAuthority) -> bool {
 }
 
 fn classify(text: &str) -> &'static str {
+    if text.is_empty() {
+        return "served";
+    }
     ["LeaseFenced", "Quarantined"]
         .into_iter()
         .find(|name| text.contains(name))
-        .unwrap_or("served")
+        .unwrap_or("failed")
 }
 
 fn sqlite_outcome(
@@ -171,4 +184,22 @@ pub(in crate::executor) fn seed_root(
     );
     commands.append(timeline, &[draft])?;
     Ok(())
+}
+
+#[test]
+fn a_read_is_classified_by_its_authority_refusal() {
+    assert_eq!(classify(""), "served");
+    assert_eq!(classify("Consent(LeaseFenced)"), "LeaseFenced");
+    assert_eq!(classify("Authority(Quarantined)"), "Quarantined");
+    assert_eq!(classify("TimelineNotFound"), "failed");
+}
+
+#[test]
+fn only_an_authority_refusal_is_a_refusal_text() {
+    assert_eq!(refusal_text(Err::<(), _>("TimelineNotFound")), "");
+    assert_eq!(refusal_text(Ok::<(), &str>(())), "");
+    assert_eq!(
+        refusal_text(Err::<(), _>("Consent(LeaseFenced)")),
+        "\"Consent(LeaseFenced)\""
+    );
 }

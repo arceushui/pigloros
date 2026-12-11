@@ -11,8 +11,8 @@ use pos_store::StoreConfig;
 use tokio::sync::oneshot;
 
 use super::fixtures::{
-    error_text, memory_outcomes, seed_root, sqlite_outcomes, TestResult, MEMORY_OUTCOMES,
-    SQLITE_OUTCOMES,
+    error_text, memory_outcomes, refusal_text, seed_root, sqlite_outcomes, TestResult,
+    MEMORY_OUTCOMES, SQLITE_OUTCOMES,
 };
 use crate::executor::{
     execute_read_page_command, execute_root_count_command, refused_action_fence,
@@ -90,7 +90,7 @@ fn the_root_count_command_runs_inside_the_snapshot() -> TestResult {
 }
 
 fn fence_text(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> String {
-    error_text(refused_action_fence(
+    refusal_text(refused_action_fence(
         host,
         timeline,
         ActionCommandError::unavailable(),
