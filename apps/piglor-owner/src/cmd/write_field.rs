@@ -109,7 +109,7 @@ fn append(
         .ok()
         .and_then(|_| latest(seams.store, target).ok())
         .and_then(|predecessor| {
-            if already_current(seams.store, keys, target, predecessor) {
+            if already_current(seams.store, keys, target) {
                 Some(())
             } else {
                 append_owner_subject_field(
@@ -145,19 +145,15 @@ fn already_current(
     store: &mut QualifiedSqliteStoreV1,
     keys: &SubjectKeyringV1,
     target: &Target<'_>,
-    predecessor: Option<EventId>,
 ) -> bool {
-    predecessor
-        .and_then(|_| {
-            read_value(
-                store,
-                keys,
-                (target.timeline, target.subject),
-                target.selector,
-            )
-            .ok()
-        })
-        .is_some_and(|stored| same_bytes(&stored, target.plaintext))
+    read_value(
+        store,
+        keys,
+        (target.timeline, target.subject),
+        target.selector,
+    )
+    .ok()
+    .is_some_and(|stored| same_bytes(&stored, target.plaintext))
 }
 
 /// The latest value of the field, which is `None` before the first one.
@@ -176,7 +172,7 @@ fn latest(
 
 /// The identity under which a retry of the same write is recognized.
 ///
-/// It is a domain-separated keyed derivation over the subject, the tag, the
+/// It is a domain-separated derivation over the subject, the tag, the
 /// predecessor (a marker when there is none) and the plaintext, each of variable
 /// length behind a fixed-width big-endian length. The plaintext passes through
 /// the hasher, which is wiped before it drops; the stack copies the compiler may
