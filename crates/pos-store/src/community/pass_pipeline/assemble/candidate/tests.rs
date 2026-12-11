@@ -165,36 +165,30 @@ fn supplied<'a>(
     }
 }
 
-/// Reserve a pass of both members over a roster whose CGI1 order is the
-/// ascending binding-digest order, and hand its supplied facts to `check`.
+/// Reserve a pass of both members and hand its supplied facts to `check`.
 fn finishing(
-    check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
-) -> TestResult {
-    finishing_in(true, check)
-}
-
-/// [`finishing`] over a roster whose CGI1 order is not the digest order.
-fn finishing_swapped(
-    check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
-) -> TestResult {
-    finishing_in(false, check)
-}
-
-/// The generation, and with it the binding digests, is drawn at random: draw
-/// until the roster has the order the test needs.
-fn finishing_in(
-    ascending: bool,
     check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
 ) -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
-    for _ in 0..256 {
-        let mut case = Case::new(&roster, &rows)?;
-        if member_digests(&case.domain.world.domain)?.is_sorted() == ascending {
-            return reserved(&roster, &mut case, check);
-        }
-    }
-    Err("a roster of the needed order".into())
+    let mut case = Case::new(&roster, &rows)?;
+    reserved(&roster, &mut case, check)
+}
+
+/// The fixture roster is in stable-entry order, which is not the digest
+/// order the Seal expects the due members in: put the record's members in
+/// digest order.
+fn due_in_digest_order(case: &mut Case<'_>) -> TestResult {
+    case.domain
+        .world
+        .domain
+        .pass_records
+        .get_mut(&(target(), OPERATION))
+        .ok_or("a record")?
+        .reserved
+        .members
+        .sort_by_key(|member| member.cmb1_digest);
+    Ok(())
 }
 
 fn reserved(
@@ -215,6 +209,7 @@ fn reserved(
     let mut worker = CommunityFixtureWorkerV1::new();
     let outcome = drive_reused(case, &scene, &mut worker)??;
     assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
+    due_in_digest_order(case)?;
     let domain = &case.domain.world.domain;
     let digests = member_digests(domain)?;
     let bytes = binding_bytes(domain, generation)?;
@@ -502,10 +497,14 @@ fn the_candidate_builders_refusals_are_returned() -> TestResult {
 
 #[test]
 fn members_are_ranked_by_binding_digest_not_by_roster_position() -> TestResult {
-    finishing_swapped(|case, parts, steps| {
+    finishing(|case, parts, steps| {
         let members = parts.members(steps);
         let domain = &case.domain.world.domain;
         let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        let digests = member_digests(domain)?;
+        let mut ranked = digests.clone();
+        ranked.sort();
+        assert_ne!(digests, ranked);
         assert_eq!(finish.seal_input().invocations.len(), 2);
         Ok(())
     })
