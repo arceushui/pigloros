@@ -330,27 +330,129 @@ fn the_nonce_seam_reserves_through_the_held_ledger_for_the_proven_store() -> Tes
     Ok(())
 }
 
+fn empty_ledger_image() -> TestResult<Vec<u8>> {
+    Ok(SubjectNonceLedgerV1::new(Vec::new())?.as_bytes().to_vec())
+}
+
 #[test]
-fn the_nonce_seam_refuses_without_a_ledger_and_creates_none() -> TestResult {
+fn composing_provisions_the_canonical_empty_ledger_and_reserves_nothing() -> TestResult {
     let fixture = installed(true)?;
     let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let path = fixture.leaf().join(LEDGER);
+    let image = empty_ledger_image()?;
+    assert_eq!(fs::read(&path)?, image);
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o600);
     let digest = Hash::from_bytes(derived("owner root subject root"));
     let identity = encryption_identity()?;
     let mut ledger = OwnerNonceLedgerV1 { lock: &root.lock };
-    assert_eq!(
-        ledger.read_ledger_bytes(),
-        Err(SubjectNonceLedgerStorageErrorV1)
-    );
-    assert_eq!(
-        ledger.replace_ledger_bytes(b"replacement"),
-        Err(SubjectNonceLedgerStorageErrorV1)
-    );
+    assert_eq!(ledger.read_ledger_bytes(), Ok(image.clone()));
     assert_eq!(
         root.seams().nonces.reserve_data_counter(identity, digest),
         Err(SubjectDataConsumerErrorV1::NonceReservationRefused)
     );
-    assert!(!fixture.leaf().join(LEDGER).exists());
+    assert_eq!(fs::read(&path)?, image);
     root.close()?;
+    Ok(())
+}
+
+/// Compose once, replace the ledger with `bytes`, close, compose again, and
+/// return what the second compose left in the ledger.
+fn ledger_after_recompose(fixture: &Fixture, bytes: &[u8]) -> TestResult<Vec<u8>> {
+    OwnerRootV1::compose(&fixture.paths())?.close()?;
+    fs::write(fixture.leaf().join(LEDGER), bytes)?;
+    OwnerRootV1::compose(&fixture.paths())?.close()?;
+    Ok(fs::read(fixture.leaf().join(LEDGER))?)
+}
+
+#[test]
+fn composing_never_touches_a_present_valid_ledger() -> TestResult {
+    let fixture = installed(true)?;
+    let row = SubjectNonceLedgerRowV1 {
+        owner_id: subject_owner_id(subject())?,
+        epoch: 1,
+        root_material_digest: derived("owner root subject root"),
+        store_file_id: pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1::Linux {
+            device: 7,
+            inode: 11,
+        },
+        data_next: 12,
+        bootstrap_next: 3,
+    };
+    let valid = SubjectNonceLedgerV1::new([row])?.as_bytes().to_vec();
+    assert_eq!(ledger_after_recompose(&fixture, &valid)?, valid);
+    Ok(())
+}
+
+#[test]
+fn composing_never_touches_a_present_corrupt_ledger() -> TestResult {
+    let fixture = installed(true)?;
+    assert_eq!(
+        ledger_after_recompose(&fixture, b"not a ledger")?,
+        b"not a ledger"
+    );
+    Ok(())
+}
+
+const FENCE_INSERT: &str = "INSERT INTO erasure_fence_rows \
+    (timeline_id, erasure_request_id, lifecycle_code) VALUES";
+
+/// An installed store whose fence table received `statements` before the
+/// namespace install.
+fn installed_with_fence_rows(statements: &str) -> TestResult<Fixture> {
+    let fixture = fixture_without_store()?;
+    create_store(fixture.database.path(), true)?;
+    let path = fixture.database.path().join(MAIN);
+    rusqlite::Connection::open(&path)?.execute_batch(statements)?;
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
+    Ok(fixture)
+}
+
+#[test]
+fn a_valid_fence_row_never_blocks_readiness_at_any_lifecycle_code() -> TestResult {
+    let rows = (2..=6)
+        .map(|code| format!("('01ARZ3NDEKTSV4RRFFQ69G5FA{code}', zeroblob(32), {code})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let fixture = installed_with_fence_rows(&format!("{FENCE_INSERT} {rows};"))?;
+    OwnerRootV1::compose(&fixture.paths())?.close()?;
+    assert!(fixture.leaf().join(LEDGER).exists());
+    Ok(())
+}
+
+#[test]
+fn a_malformed_fence_row_refuses_readiness_before_any_ledger_is_created() -> TestResult {
+    let shapes = [
+        "('01ARZ3NDEKTSV4RRFFQ69G5FAV', zeroblob(32), 0)",
+        "('01ARZ3NDEKTSV4RRFFQ69G5FAV', zeroblob(32), 'frozen')",
+        "('01ARZ3NDEKTSV4RRFFQ69G5FAV', zeroblob(31), 2)",
+        "('01arz3ndektsv4rrffq69g5fav', zeroblob(32), 2)",
+    ];
+    for shape in shapes {
+        let fixture = installed_with_fence_rows(&format!(
+            "PRAGMA ignore_check_constraints = ON; {FENCE_INSERT} {shape};"
+        ))?;
+        assert_eq!(
+            refusal(&fixture),
+            Some(OwnerRootErrorV1::StoreLockUnavailable),
+            "{shape}"
+        );
+        assert!(!fixture.leaf().join(LEDGER).exists(), "{shape}");
+        assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_blocked_ledger_creation_is_reported_as_interface_unavailable() -> TestResult {
+    let fixture = installed(true)?;
+    let lock = SubjectEncryptorLock::acquire(fixture.state.path())?;
+    fs::create_dir(fixture.leaf().join("subject-nonce-ledger.v1.tmp"))?;
+    assert_eq!(
+        provision_ledger(&lock),
+        Err(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    assert!(!fixture.leaf().join(LEDGER).exists());
     Ok(())
 }
 

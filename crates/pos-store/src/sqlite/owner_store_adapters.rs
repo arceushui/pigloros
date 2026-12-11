@@ -21,6 +21,7 @@ use pos_core::{
     KeyRegistrationOutcomeV1, PublicKey, WallTime,
 };
 
+use super::erasure_fence_rows::{require_erasure_fence_rows_well_formed, ErasureFenceRefusalV1};
 use super::gateway_consent_lease::{
     require_current_consent_lease_generation, GatewayConsentLeaseErrorV1,
 };
@@ -333,6 +334,19 @@ pub fn owner_signing_identity_registered(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
 ) -> Result<bool, CoreError> {
     binding.store().owner_signing_identity_registered()
+}
+
+/// Require that every B6 erasure fence row of the store is readable and well
+/// formed. A valid row passes at any lifecycle code; the owner never writes or
+/// reconciles fence rows.
+///
+/// # Errors
+/// Returns `Unreadable` when the rows cannot be read and `Malformed` when a
+/// row does not parse.
+pub fn require_erasure_fence_rows_ready(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+) -> Result<(), ErasureFenceRefusalV1> {
+    require_erasure_fence_rows_well_formed(&binding.store().conn)
 }
 
 /// Require that the store still holds the lease generation `expected`.

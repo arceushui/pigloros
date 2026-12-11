@@ -5,7 +5,9 @@ use pos_core::ids::TimelineId;
 use rusqlite::{params, types::Value, Connection, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
-use super::{require_no_erasure_fence_rows, ErasureFenceRefusalV1};
+use super::{
+    require_erasure_fence_rows_well_formed, require_no_erasure_fence_rows, ErasureFenceRefusalV1,
+};
 use crate::sqlite::SqliteStore;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -388,5 +390,93 @@ fn the_check_reads_the_enclosing_transaction() -> TestResult {
     store.conn.execute_batch("ROLLBACK")?;
 
     assert_eq!(check(&store.conn, timeline)?, Ok(()), "the row rolled back");
+    Ok(())
+}
+
+#[test]
+fn the_readiness_read_passes_valid_rows_at_every_lifecycle_code() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    assert_eq!(require_erasure_fence_rows_well_formed(&store.conn), Ok(()));
+    for lifecycle in 2..=6 {
+        row(
+            &store.conn,
+            TimelineId::new(),
+            &format!("ready-{lifecycle}"),
+            lifecycle,
+        )?;
+    }
+    assert_eq!(require_erasure_fence_rows_well_formed(&store.conn), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn the_readiness_read_refuses_every_malformed_shape() -> TestResult {
+    let timeline = Value::Text(TimelineId::new().to_string());
+    let cases = [
+        (
+            timeline.clone(),
+            Value::Blob(request("shape")),
+            Value::Integer(0),
+        ),
+        (
+            timeline.clone(),
+            Value::Blob(request("shape")),
+            Value::Integer(7),
+        ),
+        (
+            timeline.clone(),
+            Value::Blob(request("shape")),
+            Value::Text("frozen".to_owned()),
+        ),
+        (
+            timeline.clone(),
+            Value::Blob(request("shape")[1..].to_vec()),
+            Value::Integer(2),
+        ),
+        (timeline, Value::Text("r".repeat(32)), Value::Integer(2)),
+        (
+            Value::Text(TimelineId::new().to_string().to_lowercase()),
+            Value::Blob(request("shape")),
+            Value::Integer(2),
+        ),
+        (
+            Value::Text("SHORT".to_owned()),
+            Value::Blob(request("shape")),
+            Value::Integer(2),
+        ),
+        (
+            Value::Blob(timeline_bytes()),
+            Value::Blob(request("shape")),
+            Value::Integer(2),
+        ),
+    ];
+    for (timeline, reference, lifecycle) in &cases {
+        let store = SqliteStore::open_in_memory()?;
+        row(&store.conn, TimelineId::new(), "valid", 2)?;
+        store
+            .conn
+            .execute_batch("PRAGMA ignore_check_constraints = ON")?;
+        insert(&store.conn, timeline, reference, lifecycle)?;
+        assert_eq!(
+            require_erasure_fence_rows_well_formed(&store.conn),
+            Err(ErasureFenceRefusalV1::Malformed),
+            "{timeline:?} {reference:?} {lifecycle:?}"
+        );
+    }
+    Ok(())
+}
+
+fn timeline_bytes() -> Vec<u8> {
+    TimelineId::new().to_string().into_bytes()
+}
+
+#[test]
+fn the_readiness_read_refuses_a_missing_table() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    store.conn.execute_batch("DROP TABLE erasure_fence_rows")?;
+    assert_eq!(
+        require_erasure_fence_rows_well_formed(&store.conn),
+        Err(ErasureFenceRefusalV1::Unreadable)
+    );
     Ok(())
 }

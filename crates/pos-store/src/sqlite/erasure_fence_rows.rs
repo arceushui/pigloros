@@ -100,6 +100,18 @@ const EXACT_TIMELINE_ROW_SQL: &str = concat!(
      LIMIT 1"
 );
 
+/// Asks whether any row of the table fails the stored B6 shape. `IS NOT 1`
+/// also finds a row whose predicate is null.
+const MALFORMED_ROW_EXISTS_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM erasure_fence_rows
+     WHERE (typeof(timeline_id) = 'text'
+            AND length(timeline_id) = 26
+            AND timeline_id = upper(timeline_id)
+            AND ",
+    row_parses_sql!(),
+    ") IS NOT 1)"
+);
+
 /// Why the exact-Timeline check refused. Every variant fails closed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErasureFenceRefusalV1 {
@@ -169,6 +181,28 @@ pub fn require_no_erasure_fence_rows(
     .optional()
     .map_err(|_| ErasureFenceRefusalV1::Unreadable)
     .and_then(refusal_of)
+}
+
+/// Require that every B6 row of the store is readable and well formed.
+///
+/// Valid rows pass at every lifecycle code: this is a readiness read of the
+/// table, not a fence check, and it never refuses a Timeline for being
+/// fenced. It reads only and needs no transaction of its own.
+///
+/// # Errors
+/// Returns [`ErasureFenceRefusalV1::Unreadable`] when the rows cannot be read
+/// (for example, the table is missing) and
+/// [`ErasureFenceRefusalV1::Malformed`] when any row does not parse.
+pub fn require_erasure_fence_rows_well_formed(
+    conn: &Connection,
+) -> Result<(), ErasureFenceRefusalV1> {
+    conn.query_row(MALFORMED_ROW_EXISTS_SQL, [], |row| row.get::<_, bool>(0))
+        .map_err(|_| ErasureFenceRefusalV1::Unreadable)
+        .and_then(|malformed| {
+            (!malformed)
+                .then_some(())
+                .ok_or(ErasureFenceRefusalV1::Malformed)
+        })
 }
 
 /// Map the parsed first row of the Timeline, if any, to the check's answer.

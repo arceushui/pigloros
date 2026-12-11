@@ -621,6 +621,36 @@ fn the_lease_fence_holds_exactly_the_stored_generation() -> TestResult {
 }
 
 #[test]
+fn the_fence_rows_readiness_read_runs_in_the_guarded_transaction() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let ready = store.guarded(require_erasure_fence_rows_ready)?;
+    assert_eq!(ready, Ok(()));
+    let fenced = store.guarded(|binding| {
+        binding.store().conn.execute(
+            "INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
+             VALUES (?1, ?2, 4)",
+            rusqlite::params![TimelineId::new().to_string(), vec![5_u8; 32]],
+        )?;
+        Ok::<_, rusqlite::Error>(require_erasure_fence_rows_ready(binding))
+    })??;
+    assert_eq!(fenced, Ok(()));
+    let malformed = store.guarded(|binding| {
+        binding
+            .store()
+            .conn
+            .execute_batch("PRAGMA ignore_check_constraints = ON")?;
+        binding.store().conn.execute(
+            "INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
+             VALUES (?1, ?2, 0)",
+            rusqlite::params![TimelineId::new().to_string(), vec![6_u8; 32]],
+        )?;
+        Ok::<_, rusqlite::Error>(require_erasure_fence_rows_ready(binding))
+    })??;
+    assert_eq!(malformed, Err(ErasureFenceRefusalV1::Malformed));
+    closed(store)
+}
+
+#[test]
 fn the_qualified_open_validates_the_receipt_and_staging_tables() -> TestResult {
     for repair in [
         "DROP TABLE subject_data_append_receipts",
