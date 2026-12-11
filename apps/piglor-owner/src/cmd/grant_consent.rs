@@ -180,17 +180,21 @@ fn grant(subject: EntityId, grantee: EntityId, entry: GrantEntry) -> Result<Gran
 }
 
 /// The consent Timeline, the epoch of the subject's active key and the owner's signing key.
-///
-/// The subject must own exactly one root Timeline; the grant does not go to it.
 fn resolve(session: &mut Session, subject: EntityId) -> Result<Context, CliError> {
-    subject::root_timeline(session, subject)?;
-    let timeline = consent_timeline(session)?;
+    let timeline = grant_target(session, subject)?;
     subject::signer(session, subject).map(|signer| Context {
         timeline,
         epoch: signer.epoch,
         signing: signer.signing,
         keys: signer.keys,
     })
+}
+
+/// The consent Timeline, once the subject is known to own exactly one root.
+///
+/// The grant does not go to that root; the lookup is a precondition only.
+fn grant_target(session: &mut Session, subject: EntityId) -> Result<TimelineId, CliError> {
+    subject::root_timeline(session, subject).and_then(|_| consent_timeline(session))
 }
 
 /// The Local Principal's consent Timeline, which must already exist.
