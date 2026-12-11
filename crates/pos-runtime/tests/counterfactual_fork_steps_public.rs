@@ -8,9 +8,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use pos_core::output_policy::OutputAuthorityV1;
 use pos_core::{
     fork_ancestry, CanonicalBytes, Capability, EntityId, ErasureContainmentGateV1, Event,
-    EventDraft, EventStore, Hash, Kind, Plugin, PluginId, Seq, SeqRange, TimelineId, TimelineMeta,
+    EventDraft, EventStore, ForkGenerationV1, Hash, Kind, Plugin, PluginId, Seq, SeqRange,
+    TimelineId, TimelineMeta,
 };
-use pos_runtime::counterfactual::coordinator::CounterfactualDeclaredStepV1;
+use pos_runtime::counterfactual::coordinator::{
+    CounterfactualDeclaredStepV1, CounterfactualDeclaringTickStagerV1, CounterfactualStagedTickV1,
+    CounterfactualTickFailureV1, CounterfactualTickInputsV1,
+};
+use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::{
     DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, PluginRegistry, RuntimeError,
     SnapshotAnchor, StepOutput, TimelineHistorySegment,
@@ -373,5 +378,57 @@ fn a_driver_without_an_output_policy_declares_a_zero_identity_and_no_authority()
     assert_eq!(silent.policy_identity, Hash::zero());
     assert_eq!(silent.output_authorities, Vec::new());
     assert_eq!(silent.output, StepOutput::empty());
+    Ok(())
+}
+
+impl World {
+    fn stager(&mut self) -> RegistryBackedStagerV1<'_> {
+        RegistryBackedStagerV1::new(
+            &mut self.registry,
+            self.fork,
+            self.ancestry.clone(),
+            self.cut,
+            self.events.clone(),
+        )
+    }
+}
+
+fn stage(
+    stager: &mut RegistryBackedStagerV1<'_>,
+    fork: TimelineId,
+) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
+    let generation = ForkGenerationV1 {
+        fork,
+        generation: 1,
+    };
+    let inputs = CounterfactualTickInputsV1::for_test(generation, 5, &[], &[], &[]);
+    stager.stage_tick_with_dependencies(&inputs)
+}
+
+#[test]
+fn the_stager_stages_the_declared_steps_and_no_records() -> TestResult {
+    let mut world = world()?;
+    let expected = CounterfactualStagedTickV1 {
+        steps: expected_steps(&world)?,
+        ..CounterfactualStagedTickV1::default()
+    };
+    let fork = world.fork;
+    let mut stager = world.stager();
+    assert_eq!(stage(&mut stager, fork), Ok(expected.clone()));
+    assert_eq!(stage(&mut stager, fork), Ok(expected));
+    Ok(())
+}
+
+#[test]
+fn the_stager_reports_a_failing_driver_as_the_opaque_failure() -> TestResult {
+    let mut world = world()?;
+    world.fail.store(true, Ordering::SeqCst);
+    let fork = world.fork;
+    assert_eq!(
+        stage(&mut world.stager(), fork),
+        Err(CounterfactualTickFailureV1)
+    );
+    assert_eq!(world.lead.lock().aborts, 1);
+    assert_eq!(world.tail.lock().anchors, Vec::new());
     Ok(())
 }

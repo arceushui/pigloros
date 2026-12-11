@@ -399,6 +399,27 @@ impl<'a> CounterfactualTickInputsV1<'a> {
     pub const fn fixed_policy_descriptors(&self) -> &'a [FrozenArtifactDescriptorV1] {
         self.fixed_policy_descriptors
     }
+
+    /// Build the inputs of one Tick directly, for a stager test that has no
+    /// plan to stage from.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn for_test(
+        generation: ForkGenerationV1,
+        tick: u64,
+        interventions: &'a [InterventionV1],
+        exogenous_descriptors: &'a [FrozenArtifactDescriptorV1],
+        fixed_policy_descriptors: &'a [FrozenArtifactDescriptorV1],
+    ) -> Self {
+        Self {
+            generation,
+            tick,
+            interventions,
+            exogenous_descriptors,
+            fixed_policy_descriptors,
+        }
+    }
 }
 
 /// One Driver's declared step of a provisional Tick.
