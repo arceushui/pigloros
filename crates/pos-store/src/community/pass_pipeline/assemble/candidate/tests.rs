@@ -8,7 +8,7 @@ use pos_core::community_lifecycle::{
     CommunitySourceClosureInputV1, CommunitySourceClosureV1, CommunityTypedInputRefV1,
     CommunityTypedInputRefsV1, MeteringV1,
 };
-use pos_core::{ErasureArtifactClassV1, ImplementationKeyV1, RecordedDependencyClassV1, Seq};
+use pos_core::{ErasureArtifactClassV1, Hash, ImplementationKeyV1, RecordedDependencyClassV1, Seq};
 use zeroize::Zeroizing;
 
 use super::super::tests::{drive_reused, member_digests, members_of, Scene, REQUEST};
@@ -79,16 +79,21 @@ fn binding_bytes(
         .collect()
 }
 
-/// The bindings in roster order, which is ascending digest order.
+/// The bindings in the roster's order, which is the CGI1's.
 fn bindings_of<'a>(
     bytes: &'a [Zeroizing<Vec<u8>>],
     implementation: &'a ImplementationKeyV1,
+    digests: &[Hash],
 ) -> Fallible<Vec<CommunityMemberBindingV1<'a>>> {
     let mut all = bytes
         .iter()
         .map(|bytes| CommunityMemberBindingV1::from_canonical_cbor(bytes, implementation))
         .collect::<Result<Vec<_>, _>>()?;
-    all.sort_by_key(CommunityMemberBindingV1::digest);
+    all.sort_by_key(|binding| {
+        digests
+            .iter()
+            .position(|digest| *digest == binding.digest())
+    });
     Ok(all)
 }
 
@@ -160,13 +165,43 @@ fn supplied<'a>(
     }
 }
 
-/// Reserve a pass of both members and hand its supplied facts to `check`.
+/// Reserve a pass of both members over a roster whose CGI1 order is the
+/// ascending binding-digest order, and hand its supplied facts to `check`.
 fn finishing(
+    check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
+) -> TestResult {
+    finishing_in(true, check)
+}
+
+/// [`finishing`] over a roster whose CGI1 order is not the digest order.
+fn finishing_swapped(
+    check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
+) -> TestResult {
+    finishing_in(false, check)
+}
+
+/// The generation, and with it the binding digests, is drawn at random: draw
+/// until the roster has the order the test needs.
+fn finishing_in(
+    ascending: bool,
     check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
 ) -> TestResult {
     let roster = Roster::release_one()?;
     let rows = roster.rows()?;
-    let mut case = Case::new(&roster, &rows)?;
+    for _ in 0..256 {
+        let mut case = Case::new(&roster, &rows)?;
+        if member_digests(&case.domain.world.domain)?.is_sorted() == ascending {
+            return reserved(&roster, &mut case, check);
+        }
+    }
+    Err("a roster of the needed order".into())
+}
+
+fn reserved(
+    roster: &Roster,
+    case: &mut Case<'_>,
+    check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
+) -> TestResult {
     case.install(HORIZON, HORIZON);
     let generation = case.domain.world.domain.pass_read(target())?.generation;
     let closures = closures_of(generation)?;
@@ -178,13 +213,13 @@ fn finishing(
         ..Scene::standard()
     };
     let mut worker = CommunityFixtureWorkerV1::new();
-    let outcome = drive_reused(&mut case, &scene, &mut worker)??;
+    let outcome = drive_reused(case, &scene, &mut worker)??;
     assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
     let domain = &case.domain.world.domain;
     let digests = member_digests(domain)?;
     let bytes = binding_bytes(domain, generation)?;
     let parts = Parts {
-        bindings: bindings_of(&bytes, &roster.implementation)?,
+        bindings: bindings_of(&bytes, &roster.implementation, &digests)?,
         closures,
         outputs: vec![output(), output()],
         outcome_horizon: domain
@@ -193,7 +228,7 @@ fn finishing(
             .evidence_not_after_micros,
     };
     let steps = members_of(&digests, &scene)?;
-    check(&mut case, &parts, &steps)
+    check(case, &parts, &steps)
 }
 
 fn node(ordinal: u32) -> Fallible<CommunityNativeNodeV1<'static>> {
@@ -455,6 +490,39 @@ fn the_candidate_builders_refusals_are_returned() -> TestResult {
         let mut members = parts.members(steps);
         members[0].trace_horizon_micros = 0;
         let domain = &case.domain.world.domain;
+        assert_eq!(
+            domain
+                .assemble_finish(&supplied(parts, &members, &[]))
+                .err(),
+            Some(Error::InvalidBinding)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn members_are_ranked_by_binding_digest_not_by_roster_position() -> TestResult {
+    finishing_swapped(|case, parts, steps| {
+        let members = parts.members(steps);
+        let domain = &case.domain.world.domain;
+        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        assert_eq!(finish.seal_input().invocations.len(), 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_due_member_that_is_not_in_the_selected_head_is_refused() -> TestResult {
+    finishing(|case, parts, steps| {
+        let members = parts.members(steps);
+        let domain = &mut case.domain.world.domain;
+        domain
+            .pass_records
+            .get_mut(&(target(), OPERATION))
+            .ok_or("a record")?
+            .reserved
+            .members[0]
+            .cmb1_digest = hash(0xcc);
         assert_eq!(
             domain
                 .assemble_finish(&supplied(parts, &members, &[]))
