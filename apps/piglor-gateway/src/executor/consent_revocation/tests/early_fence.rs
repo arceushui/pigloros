@@ -163,32 +163,48 @@ fn a_queued_command_dropped_before_it_runs_rolls_the_early_fence_back() {
     assert!(grant_valid(&world, &authority, &token, 1));
 }
 
+fn restored_authority(world: &World) -> ConsentAuthority {
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let mut host = world.bound_host(permit);
+    let read = ok(host_catch_up(
+        &mut host,
+        Some(&authority),
+        world.timeline,
+        catch_up_bounds(),
+    ));
+    ok(restore_catch_up(&authority, world.timeline, read, None));
+    authority
+}
+
+fn location_valid(world: &World, authority: &ConsentAuthority) -> Result<(), ConsentError> {
+    authority.validate_location_subject_on_timeline(world.timeline, world.subject, 1, 0)
+}
+
+fn revocable(world: &World, authority: &ConsentAuthority) -> bool {
+    authority
+        .begin_revocation_on_timeline(world.timeline, &world.revocation(2))
+        .is_ok()
+}
+
 #[test]
 fn process_loss_before_the_intent_leaves_no_journal_row_and_a_valid_grant_after_restart() {
     let world = world();
     let lost = leased();
-    let (_token, reservation) = early_fence(&world, &lost, 2);
-    let held = std::mem::ManuallyDrop::new(reservation);
+    let (_token, _held) = early_fence(&world, &lost, 2);
     drop(lost);
     assert_eq!(
         world.count("SELECT COUNT(*) FROM consent_revocation_journal"),
         0
     );
     assert_eq!(world.revoked_events(), 0);
-    let restarted = leased();
-    let permit = ok(restarted.serving_append_permit());
-    let mut host = world.bound_host(permit);
-    let read = ok(host_catch_up(
-        &mut host,
-        Some(&restarted),
-        world.timeline,
-        catch_up_bounds(),
-    ));
-    ok(restore_catch_up(&restarted, world.timeline, read, None));
-    assert!(!is_fenced(&world, &restarted));
-    drop(ok(restarted.begin_revocation_on_timeline(
-        world.timeline,
-        &world.revocation(2),
-    )));
-    drop(std::mem::ManuallyDrop::into_inner(held));
+    let restarted = restored_authority(&world);
+    let untouched = restored_authority(&world);
+    assert_eq!(location_valid(&world, &restarted), Ok(()));
+    assert_eq!(
+        location_valid(&world, &restarted),
+        location_valid(&world, &untouched)
+    );
+    assert!(revocable(&world, &restarted));
+    assert_eq!(revocable(&world, &restarted), revocable(&world, &untouched));
 }
