@@ -656,10 +656,7 @@ fn readback_property_matches(
         },
         name if STDIO_DESCRIPTORS.contains(&name) => match mode {
             ReadbackMatchMode::CodesOnly => actual.value.code() == 1,
-            ReadbackMatchMode::VerifiedValues => {
-                expected.is_some_and(|value| *value == DbusValue::Descriptor)
-                    && actual.value == DbusValue::String(String::new())
-            }
+            ReadbackMatchMode::VerifiedValues => actual.value == DbusValue::String(String::new()),
         },
         "SystemCallFilter" => expected.is_some_and(|value| value.code() == actual.value.code()),
         _ => expected.is_some_and(|value| match mode {
