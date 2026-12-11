@@ -1041,7 +1041,7 @@ async fn the_verified_helper_is_retired_and_emptiness_requires_another_observati
         release,
         mut processes,
     } = terminal_fixture(INVOCATION, false).await?;
-    let cutoff = Instant::now() + Duration::from_secs(10);
+    let cutoff = Instant::now() + CUTOFF;
     let lease = || manager.terminal_helper(&started, &cgroup, &attempt, &release, cutoff);
     assert!(
         lease().await?.is_none(),
@@ -1146,7 +1146,7 @@ async fn leased_settling(settled_invocation: [u8; 16]) -> TestResult<Leased> {
         mut processes,
     } = terminal_fixture(settled_invocation, false).await?;
     processes.exit_payload()?;
-    let cutoff = Instant::now() + Duration::from_secs(10);
+    let cutoff = Instant::now() + CUTOFF;
     let helper = manager
         .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
         .await?
@@ -1168,7 +1168,7 @@ fn same_owner_as_init() -> bool {
 
 #[tokio::test]
 async fn kernel_reads_report_a_panicking_reader_and_a_passed_deadline() {
-    let later = Instant::now() + Duration::from_secs(10);
+    let later = Instant::now() + CUTOFF;
     assert!(matches!(
         kernel_read(later, || -> Result<(), TerminalCaptureError> {
             assert!(std::hint::black_box(false), "injected reader panic");
