@@ -90,36 +90,39 @@ impl CliError {
         Self::HardeningFailed,
     ];
 
+    /// The fixed text of each kind, in declaration order.
+    const TEXTS: [&str; 25] = [
+        "missing command",
+        "unknown command",
+        "missing argument",
+        "unexpected argument",
+        "invalid subject id",
+        "invalid store path",
+        "invalid field tag",
+        "standard input is a terminal",
+        "standard output is a terminal",
+        "input too large",
+        "cannot read standard input",
+        "cannot write standard output",
+        "state directory unavailable",
+        "store unavailable",
+        "erasure fence unreadable",
+        "owner interface unavailable",
+        "owner signing identity refused",
+        "authenticator unavailable",
+        "ceremony failed",
+        "registry refused",
+        "subject unavailable",
+        "invalid input document",
+        "write refused",
+        "read refused",
+        "process hardening failed",
+    ];
+
     /// The fixed text after `error: `.
     #[must_use]
     pub const fn text(self) -> &'static str {
-        match self {
-            Self::MissingCommand => "missing command",
-            Self::UnknownCommand => "unknown command",
-            Self::MissingArgument => "missing argument",
-            Self::UnexpectedArgument => "unexpected argument",
-            Self::InvalidSubject => "invalid subject id",
-            Self::InvalidStorePath => "invalid store path",
-            Self::InvalidFieldTag => "invalid field tag",
-            Self::StdinIsTerminal => "standard input is a terminal",
-            Self::StdoutIsTerminal => "standard output is a terminal",
-            Self::InputTooLarge => "input too large",
-            Self::InputUnreadable => "cannot read standard input",
-            Self::OutputFailed => "cannot write standard output",
-            Self::StateDirectoryUnavailable => "state directory unavailable",
-            Self::StoreUnavailable => "store unavailable",
-            Self::ErasureFenceUnreadable => "erasure fence unreadable",
-            Self::InterfaceUnavailable => "owner interface unavailable",
-            Self::SigningIdentityRefused => "owner signing identity refused",
-            Self::AuthenticatorUnavailable => "authenticator unavailable",
-            Self::CeremonyFailed => "ceremony failed",
-            Self::RegistryRefused => "registry refused",
-            Self::SubjectUnavailable => "subject unavailable",
-            Self::InvalidDocument => "invalid input document",
-            Self::WriteRefused => "write refused",
-            Self::ReadRefused => "read refused",
-            Self::HardeningFailed => "process hardening failed",
-        }
+        Self::TEXTS[self as usize]
     }
 
     /// Whether the invocation, not the operation, was wrong.
@@ -222,10 +225,45 @@ mod tests {
     }
 
     #[test]
+    fn each_kind_reports_its_fixed_text() {
+        let expected_texts = [
+            "missing command",
+            "unknown command",
+            "missing argument",
+            "unexpected argument",
+            "invalid subject id",
+            "invalid store path",
+            "invalid field tag",
+            "standard input is a terminal",
+            "standard output is a terminal",
+            "input too large",
+            "cannot read standard input",
+            "cannot write standard output",
+            "state directory unavailable",
+            "store unavailable",
+            "erasure fence unreadable",
+            "owner interface unavailable",
+            "owner signing identity refused",
+            "authenticator unavailable",
+            "ceremony failed",
+            "registry refused",
+            "subject unavailable",
+            "invalid input document",
+            "write refused",
+            "read refused",
+            "process hardening failed",
+        ];
+        for (kind, text) in CliError::ALL.iter().zip(expected_texts) {
+            assert_eq!(kind.text(), text);
+        }
+    }
+
+    #[test]
     fn all_lists_every_kind_once_in_order() {
         assert_eq!(CliError::ALL.len(), 25);
         for (position, kind) in CliError::ALL.iter().enumerate() {
             assert_eq!(expected(*kind).0, position);
+            assert_eq!(*kind as usize, position);
         }
     }
 
