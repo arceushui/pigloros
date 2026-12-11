@@ -100,8 +100,10 @@ const NOTHING_WRITTEN: ConsentRevocationAppendV1 = ConsentRevocationAppendV1::Re
 
 /// Whether the store refused the append before it wrote anything.
 ///
-/// Only a refusal that provably committed nothing leaves the authority
-/// serving; any other failure may have left the revocation durable.
+/// Each listed refusal is raised by the fence or the adapter before the
+/// effect, or after a rollback; the unshared append reports a committed write
+/// through its events, so any other failure may have left the revocation
+/// durable.
 const fn refused_without_write(error: &CoreError) -> bool {
     matches!(
         error,
@@ -109,9 +111,7 @@ const fn refused_without_write(error: &CoreError) -> bool {
             | CoreError::ErasureAccessFrozen
             | CoreError::ErasureContainmentUnavailable
             | CoreError::ModeBindingStale
-            | CoreError::ConsentAuthority(
-                ConsentAuthorityErrorV1::Busy | ConsentAuthorityErrorV1::Quarantined
-            )
+            | CoreError::ConsentAppendRefused(_)
     )
 }
 

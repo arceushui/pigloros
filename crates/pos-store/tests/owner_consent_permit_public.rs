@@ -131,7 +131,7 @@ fn an_owner_bound_store_refuses_gateway_consent_appends() -> TestResult {
             .map_err(|error| error.to_string());
         assert_eq!(
             refusal,
-            Err("storage error: Gateway consent authority is not bound".to_owned())
+            Err("Gateway consent authority is not bound".to_owned())
         );
     }
     Ok(())

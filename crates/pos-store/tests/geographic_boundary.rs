@@ -1,8 +1,8 @@
 use pos_core::geo_admission::GeoLocationAdmissionStore;
 use pos_core::{
-    CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, ConsentRevokedV1, CoreError,
-    EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId, Kind, SchemaVersion, Seq,
-    SeqRange, Timeline, TimelineMeta, WallTime,
+    CanonicalBytes, ConsentAppendRefusalV1, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentRevokedV1, CoreError, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId,
+    Kind, SchemaVersion, Seq, SeqRange, Timeline, TimelineMeta, WallTime,
 };
 use pos_store::{
     import_timeline, import_timeline_with_id, memory::MemoryStore, AppendDedupKey,
@@ -226,16 +226,18 @@ fn assert_consent_coordinate_mismatch_is_closed<S: EventStore + GeoLocationAdmis
     let foreign_permit = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
         .serving_append_permit()
         .test_ok();
-    assert!(store
+    let mismatch = store
         .append_unshared_consent_revocation(
             timeline.id(),
             std::slice::from_ref(&revocation_draft),
             foreign_permit,
             scope,
         )
-        .test_err()
-        .to_string()
-        .contains("does not match the bound authority"));
+        .test_err();
+    assert!(matches!(
+        mismatch,
+        CoreError::ConsentAppendRefused(ConsentAppendRefusalV1::PermitMismatch)
+    ));
     assert!(store
         .append_unshared_consent_revocation(timeline.id(), &[revocation_draft], permit, scope)
         .test_err()

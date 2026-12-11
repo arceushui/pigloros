@@ -2,8 +2,8 @@ use super::*;
 use crate::executor::OwnTracksRateLimiter;
 use pos_core::{
     store::{EventStore, SeqRange},
-    ConsentAuthorityOriginV1, ConsentAuthorityStateV1, ConsentError, ConsentGrantPolicyV1,
-    EntityId, ErasureContainmentGateV1, Seq, Timeline,
+    ConsentAppendRefusalV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1, ConsentError,
+    ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1, Seq, Timeline,
 };
 use pos_store::memory::MemoryStore;
 use std::{collections::HashMap, sync::Arc};
@@ -273,8 +273,10 @@ fn only_a_refusal_that_wrote_nothing_is_definite() {
         CoreError::ErasureAccessFrozen,
         CoreError::ErasureContainmentUnavailable,
         CoreError::ModeBindingStale,
-        CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Busy),
-        CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Quarantined),
+        CoreError::ConsentAppendRefused(ConsentAppendRefusalV1::AuthorityUnbound),
+        CoreError::ConsentAppendRefused(ConsentAppendRefusalV1::PermitMissing),
+        CoreError::ConsentAppendRefused(ConsentAppendRefusalV1::PermitMismatch),
+        CoreError::ConsentAppendRefused(ConsentAppendRefusalV1::CommitRolledBack),
     ] {
         assert!(refused_without_write(&definite), "{definite:?}");
     }

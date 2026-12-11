@@ -4437,17 +4437,7 @@ impl SqliteStore {
         cleanup_scope: Option<AppendDedupScope>,
     ) -> Result<Option<Vec<Event>>, CoreError> {
         if gateway_consent {
-            let bound_permit = self.consent_permits.gateway().ok_or_else(|| {
-                CoreError::Storage("Gateway consent authority is not bound".to_owned())
-            })?;
-            let permit = permit.ok_or_else(|| {
-                CoreError::Storage("Gateway consent append permit is missing".to_owned())
-            })?;
-            if permit != bound_permit {
-                return Err(CoreError::Storage(
-                    "Gateway consent append permit does not match the bound authority".to_owned(),
-                ));
-            }
+            crate::ensure_gateway_consent_permit(self.consent_permits.gateway(), permit)?;
         }
         let scope = begin_immediate_scope(&self.conn)?;
         let result = self.validate_erasure_inventory_data_version().and_then(|()| {
@@ -4508,7 +4498,7 @@ impl SqliteStore {
                 ))
             })()
         });
-        finish_immediate_scope(&self.conn, scope, result)
+        finish_bounded_append_scope(&self.conn, scope, result, gateway_consent)
     }
 
     fn logical_prefix(&self, timeline: TimelineId) -> Result<u64, CoreError> {
@@ -11774,13 +11764,30 @@ fn begin_immediate_scope(connection: &Connection) -> Result<SqliteImmediateScope
     }
 }
 
+fn commit_rolled_back_storage(commit_error: &rusqlite::Error) -> CoreError {
+    CoreError::Storage(format!("transaction commit failed: {commit_error}"))
+}
+
 fn finish_immediate_scope<T>(
     connection: &Connection,
     scope: SqliteImmediateScopeV1,
     result: Result<T, CoreError>,
 ) -> Result<T, CoreError> {
+    finish_immediate_scope_with(connection, scope, result, commit_rolled_back_storage)
+}
+
+/// Finish an immediate scope; `rolled_back` names a failed commit whose
+/// rollback succeeded, which wrote nothing.
+fn finish_immediate_scope_with<T>(
+    connection: &Connection,
+    scope: SqliteImmediateScopeV1,
+    result: Result<T, CoreError>,
+    rolled_back: impl FnOnce(&rusqlite::Error) -> CoreError,
+) -> Result<T, CoreError> {
     match scope {
-        SqliteImmediateScopeV1::Transaction => finish_immediate_transaction(connection, result),
+        SqliteImmediateScopeV1::Transaction => {
+            finish_immediate_transaction_with(connection, result, rolled_back)
+        }
         SqliteImmediateScopeV1::Savepoint => match result {
             Ok(value) => connection
                 .execute_batch("RELEASE SAVEPOINT pigloros_protected_effect")
@@ -11806,16 +11813,41 @@ fn finish_immediate_scope<T>(
     }
 }
 
+/// Finish a bounded append; only a Gateway consent append reports a
+/// rolled-back commit as a typed refusal.
+fn finish_bounded_append_scope<T>(
+    connection: &Connection,
+    scope: SqliteImmediateScopeV1,
+    result: Result<T, CoreError>,
+    gateway_consent: bool,
+) -> Result<T, CoreError> {
+    if gateway_consent {
+        finish_immediate_scope_with(connection, scope, result, |_| {
+            CoreError::ConsentAppendRefused(pos_core::ConsentAppendRefusalV1::CommitRolledBack)
+        })
+    } else {
+        finish_immediate_scope(connection, scope, result)
+    }
+}
+
 fn finish_immediate_transaction<T>(
     conn: &Connection,
     result: Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    finish_immediate_transaction_with(conn, result, commit_rolled_back_storage)
+}
+
+fn finish_immediate_transaction_with<T>(
+    conn: &Connection,
+    result: Result<T, CoreError>,
+    rolled_back: impl FnOnce(&rusqlite::Error) -> CoreError,
 ) -> Result<T, CoreError> {
     finish_transaction(
         conn,
         result,
         |commit_error, rollback_error| {
             rollback_error.map_or_else(
-                || CoreError::Storage(format!("transaction commit failed: {commit_error}")),
+                || rolled_back(&commit_error),
                 |rollback_error| {
                     CoreError::StorageOutcomeUnknown(format!(
                         "transaction commit failed: {commit_error}; rollback failed: {rollback_error}"
@@ -27202,6 +27234,43 @@ mod coverage_entrypoints {
                 scope,
             ));
         }
+    }
+
+    #[test]
+    fn a_rolled_back_consent_commit_is_a_typed_refusal_that_wrote_nothing() {
+        let permit =
+            ok(ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit());
+        let mut store = tests::new_store();
+        ok(store.bind_consent_authority(permit));
+        let timeline = ok(store.create_timeline("rolled-back-commit"));
+        let revocation = revocation_draft(EntityId::new(), EntityId::new(), 1);
+        let scope = AppendDedupScope::from_keyed_hash([123; 32]);
+        ok(store.conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE commit_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE commit_child(
+                 parent_id INTEGER REFERENCES commit_parent(id)
+                     DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_commit AFTER INSERT ON pending_append_identity_cleanup
+             BEGIN INSERT INTO commit_child(parent_id) VALUES (1); END",
+        ));
+        let refused = store
+            .append_unshared_consent_revocation(
+                timeline.id(),
+                std::slice::from_ref(&revocation),
+                permit,
+                scope,
+            )
+            .err();
+        assert!(matches!(
+            refused,
+            Some(CoreError::ConsentAppendRefused(
+                pos_core::ConsentAppendRefusalV1::CommitRolledBack
+            ))
+        ));
+        assert_eq!(ok(store.logical_head(timeline.id())), Seq::ZERO);
+        assert_eq!(ok(store.pending_append_identity_cleanup()), None);
     }
 
     #[test]

@@ -3810,11 +3810,15 @@ mod tests {
         let refs = (0..2)
             .map(|index| granted["consents"][index]["consent_ref"].clone())
             .collect::<Vec<_>>();
+        gateway.shutdown().await?;
+        drop(gateway);
+        drop(app);
         rusqlite::Connection::open(&path)?.execute_batch(&format!(
             "CREATE TRIGGER refuse_revocation BEFORE INSERT ON events \
              WHEN NEW.event_type = '{EVENT_TYPE_CONSENT_REVOKED_V1}' \
              BEGIN SELECT RAISE(ABORT, 'refused'); END;"
         ))?;
+        let (gateway, app) = served_consented(&path)?;
 
         let (failed, _) = revoke_with(&app, actor, &refs[0], "revoke-first").await?;
         assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);

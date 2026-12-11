@@ -641,7 +641,9 @@ pub trait EventStore: Send {
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the backend does not implement the
-    /// atomic revocation-and-marker boundary.
+    /// atomic revocation-and-marker boundary, and
+    /// [`CoreError::ConsentAppendRefused`] when the adapter refused the append
+    /// before writing anything.
     fn append_unshared_consent_revocation(
         &mut self,
         _timeline: TimelineId,

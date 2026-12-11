@@ -3,6 +3,19 @@ use thiserror::Error;
 use crate::consent_authority::ConsentAuthorityErrorV1;
 use crate::ids::TimelineId;
 
+/// Why an adapter refused a Gateway consent append before it wrote anything.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum ConsentAppendRefusalV1 {
+    #[error("Gateway consent authority is not bound")]
+    AuthorityUnbound,
+    #[error("Gateway consent append permit is missing")]
+    PermitMissing,
+    #[error("Gateway consent append permit does not match the bound authority")]
+    PermitMismatch,
+    #[error("Gateway consent append commit failed and was rolled back")]
+    CommitRolledBack,
+}
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("timeline not found: {0}")]
@@ -85,6 +98,10 @@ pub enum CoreError {
 
     #[error("plaintext Persona Preferences are unavailable for this subject")]
     SubjectPlaintextPreferenceRefused,
+
+    /// The adapter refused a Gateway consent append before writing anything.
+    #[error(transparent)]
+    ConsentAppendRefused(#[from] ConsentAppendRefusalV1),
 
     /// The consent authority's lease fence refused the write. Nothing was committed.
     #[error(transparent)]

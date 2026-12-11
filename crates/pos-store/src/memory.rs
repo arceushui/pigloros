@@ -1420,17 +1420,7 @@ impl MemoryStore {
         cleanup_scope: Option<AppendDedupScope>,
     ) -> Result<Option<Vec<Event>>, CoreError> {
         if gateway_consent {
-            let bound_permit = self.consent_permits.gateway().ok_or_else(|| {
-                CoreError::Storage("Gateway consent authority is not bound".to_owned())
-            })?;
-            let permit = permit.ok_or_else(|| {
-                CoreError::Storage("Gateway consent append permit is missing".to_owned())
-            })?;
-            if permit != bound_permit {
-                return Err(CoreError::Storage(
-                    "Gateway consent append permit does not match the bound authority".to_owned(),
-                ));
-            }
+            crate::ensure_gateway_consent_permit(self.consent_permits.gateway(), permit)?;
         }
         let validate = if gateway_consent {
             crate::ensure_gateway_consent_types
