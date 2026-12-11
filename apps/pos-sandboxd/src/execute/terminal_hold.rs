@@ -602,10 +602,7 @@ impl SystemdTransientUnitTransport {
         let (adapter, service) = by(settle_by, async { tokio::join!(adapter, service) }).await?;
         let service = service?;
         let consistent = capture.basis.stop_post().map_or_else(
-            || {
-                ["inactive", "failed"].contains(&service.active_state())
-                    && service.stop_post().is_none()
-            },
+            || settled_without_stop_post(service.active_state(), service.stop_post().is_some()),
             |observation| {
                 (service.result(), service.main_exit())
                     == (observation.result, observation.main_exit)
@@ -662,6 +659,10 @@ struct AbortPlan<'a> {
     call: Duration,
     cancel: &'a CancelSignal,
     local_unacknowledged: bool,
+}
+
+fn settled_without_stop_post(active_state: &str, has_stop_post: bool) -> bool {
+    ["inactive", "failed"].contains(&active_state) && !has_stop_post
 }
 
 const fn failure_cleanup(
@@ -981,13 +982,12 @@ impl TerminalOwner<'_> {
             super::sigkill_main(self.manager, self.attempt.unit_name(), self.call),
         );
         tokio::pin!(kill);
-        let (result, cancellation_during_kill) = tokio::select! {
+        let result = tokio::select! {
             biased;
-            result = &mut kill => (result, false),
-            () = self.cancel.clone().requested() => (kill.await, true),
+            result = &mut kill => result,
+            () = self.cancel.clone().requested() => kill.await,
         };
-        let cancelled_local =
-            self.network_is_local && (cancellation_during_kill || self.cancel.is_requested());
+        let cancelled_local = self.network_is_local && self.cancel.is_requested();
         let killed = match result {
             Ok(killed) => killed,
             Err(_) if cancelled_local => {

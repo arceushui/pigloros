@@ -2448,3 +2448,32 @@ async fn dropping_the_workers_reports_an_unclean_end_and_stops_both_tasks() -> T
     assert!(tokio::time::timeout(LIMIT, adapter_dropped).await?.is_err());
     Ok(())
 }
+
+#[test]
+fn a_settled_service_without_a_helper_has_ended_with_no_stop_post() {
+    assert!(settled_without_stop_post("inactive", false));
+    assert!(settled_without_stop_post("failed", false));
+    assert!(!settled_without_stop_post("active", false));
+    assert!(!settled_without_stop_post("inactive", true));
+}
+
+#[test]
+fn a_failure_preserves_its_custody_only_after_an_unacknowledged_local_kill() {
+    use super::super::ExecuteFailureCleanup as Cleanup;
+    assert!(matches!(
+        failure_cleanup(false, true, TerminalAbortAction::LeaveForReconciliation),
+        Cleanup::Finish
+    ));
+    assert!(matches!(
+        failure_cleanup(true, true, TerminalAbortAction::KillAll),
+        Cleanup::PreserveForReconciliation
+    ));
+    assert!(matches!(
+        failure_cleanup(true, false, TerminalAbortAction::LeaveForReconciliation),
+        Cleanup::PreserveForReconciliation
+    ));
+    assert!(matches!(
+        failure_cleanup(true, false, TerminalAbortAction::KillAll),
+        Cleanup::PreserveForReconciliationIfCancelled
+    ));
+}
