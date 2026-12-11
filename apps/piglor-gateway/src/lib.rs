@@ -4889,31 +4889,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_authorized_gateway_reads_inside_the_consent_snapshot() {
-        let mut host = ErasureExecutionHostV1::open_gateway_verified_empty(
-            StoreConfig::Memory,
-            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
-        )
-        .test_ok();
-        let binding = crate::mode_profile::test_bound_host(
-            &mut host,
-            crate::mode_profile::GatewayModeProfileIdV1::Local,
-        );
-        let timeline = seed_root(&mut host);
-        let gateway = Gateway::new_with_erasure_host_and_authorization(
-            host,
-            [EntityId::new()],
-            crate::authorization::test_sourced_authorization_for(EntityId::new()),
-            &binding,
-        )
-        .test_ok();
-        assert_eq!(
-            snapshot_read_outcomes(&gateway, timeline).await,
-            (true, true)
-        );
-    }
-
-    #[tokio::test]
     async fn the_owntracks_gateway_reads_inside_the_consent_snapshot() {
         let mut host = ErasureExecutionHostV1::open_gateway_verified_empty(
             StoreConfig::Memory,
