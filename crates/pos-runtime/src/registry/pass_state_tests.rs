@@ -13,7 +13,6 @@ use pos_core::ids::{EntityId, EventId};
 use pos_core::output_policy::{
     OutputAuthorityV1, OutputDeclarationV1, OutputFidelityV1, OutputPolicyInputV1, OutputPolicyV1,
 };
-use pos_core::EventDraft;
 use pos_core::{
     factual_history_content_digest, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1,
     FactualEventRefV1, FidelityBudgetV1, PluginCpuReservationV1, WorkloadProfileV1,
@@ -21,7 +20,9 @@ use pos_core::{
 
 use super::test_ext::TestValueExt;
 use super::*;
-use crate::driver::{DeclaredOutputV1, ObservationView};
+#[cfg(target_os = "linux")]
+use crate::driver::DeclaredOutputV1;
+use crate::driver::ObservationView;
 
 pub(super) type Seen = Arc<Mutex<Vec<u64>>>;
 
@@ -420,8 +421,10 @@ pub(super) fn ephemeral_policy(plugin_id: PluginId) -> (OutputPolicyV1, Executab
 }
 
 /// A Driver that emits one draft of the Ephemeral-declared type.
+#[cfg(target_os = "linux")]
 struct EphemeralEmitter;
 
+#[cfg(target_os = "linux")]
 impl Driver for EphemeralEmitter {
     fn name(&self) -> &'static str {
         "emitter"
