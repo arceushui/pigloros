@@ -300,7 +300,7 @@ fn node(ordinal: u32) -> Fallible<CommunityNativeNodeV1<'static>> {
 }
 
 fn node_of(store_incarnation: [u8; 16], ordinal: u32) -> Fallible<CommunityNativeNodeV1<'static>> {
-    node_by(store_incarnation, 9, ordinal)
+    node_by(store_incarnation, 1, ordinal)
 }
 
 fn node_by(
