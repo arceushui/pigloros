@@ -4844,20 +4844,24 @@ mod tests {
         .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
     }
 
-    async fn snapshot_read_outcomes(gateway: &Gateway) -> (bool, bool) {
-        let served = gateway
-            .store
-            .projection_head(pos_core::TimelineId::new())
-            .await
-            .is_ok();
+    fn seed_root(host: &mut ErasureExecutionHostV1) -> pos_core::TimelineId {
+        let timeline = pos_core::TimelineId::new();
+        host.command_sender()
+            .and_then(|mut commands| commands.open_root_timeline(timeline, "probe"))
+            .test_ok();
+        timeline
+    }
+
+    async fn snapshot_read_outcomes(
+        gateway: &Gateway,
+        timeline: pos_core::TimelineId,
+    ) -> (bool, bool) {
+        let served = gateway.store.projection_head(timeline).await.is_ok();
         gateway
             .consent_authority
             .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
         let refused = matches!(
-            gateway
-                .store
-                .projection_head(pos_core::TimelineId::new())
-                .await,
+            gateway.store.projection_head(timeline).await,
             Err(executor::StoreExecutorError::Store(
                 CoreError::ConsentAuthority(_)
             ))
@@ -4875,8 +4879,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_harness_gateway_reads_inside_the_consent_snapshot() {
-        let gateway = Gateway::unprotected_for_harness(memory_host()).test_ok();
-        assert_eq!(snapshot_read_outcomes(&gateway).await, (true, true));
+        let mut host = memory_host();
+        let timeline = seed_root(&mut host);
+        let gateway = Gateway::unprotected_for_harness(host).test_ok();
+        assert_eq!(
+            snapshot_read_outcomes(&gateway, timeline).await,
+            (true, true)
+        );
     }
 
     #[tokio::test]
@@ -4890,6 +4899,7 @@ mod tests {
             &mut host,
             crate::mode_profile::GatewayModeProfileIdV1::Local,
         );
+        let timeline = seed_root(&mut host);
         let gateway = Gateway::new_with_erasure_host_and_authorization(
             host,
             std::iter::empty(),
@@ -4897,20 +4907,27 @@ mod tests {
             &binding,
         )
         .test_ok();
-        assert_eq!(snapshot_read_outcomes(&gateway).await, (true, true));
+        assert_eq!(
+            snapshot_read_outcomes(&gateway, timeline).await,
+            (true, true)
+        );
     }
 
     #[tokio::test]
     async fn the_owntracks_gateway_reads_inside_the_consent_snapshot() {
-        let host = ErasureExecutionHostV1::open_gateway_verified_empty(
+        let mut host = ErasureExecutionHostV1::open_gateway_verified_empty(
             StoreConfig::Memory,
             pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
         )
         .test_ok();
+        let timeline = seed_root(&mut host);
         let gateway =
             Gateway::new_with_owntracks_erasure_host(host, &OwnTracksOwnerKey([0; 32]), None)
                 .test_ok();
-        assert_eq!(snapshot_read_outcomes(&gateway).await, (true, true));
+        assert_eq!(
+            snapshot_read_outcomes(&gateway, timeline).await,
+            (true, true)
+        );
     }
 
     trait TestValueExt<T> {

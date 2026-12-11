@@ -2366,7 +2366,7 @@ pub mod tests {
     async fn the_fork_admission_gateway_reads_inside_the_consent_snapshot() -> TestResult {
         let (world, timelines) = provisioned_world(&["parent"])?;
         let gateway = fork_gateway_of(&world)?;
-        let timeline = *timelines.first().ok_or("no timeline")?;
+        let timeline = timelines[0];
         assert_eq!(
             fork_gateway_read_outcomes(&gateway, timeline).await,
             (true, true)
