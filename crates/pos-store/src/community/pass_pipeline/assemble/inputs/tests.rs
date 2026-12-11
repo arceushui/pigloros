@@ -151,6 +151,10 @@ fn the_extractor_input_carries_the_reserve_and_the_candidate() -> TestResult {
         assert_eq!(input.retained[0].edge.artifact_digest, hash(0x41));
         assert_eq!(input.retained[0].edge.registration_address, hash(0x42));
         assert!(input.retained[0].edge.required);
+        assert_eq!(
+            input.retained[0].edge.artifact_class,
+            ErasureArtifactClassV1::TimelineReplay
+        );
         assert_eq!(input.closure_index, [hash(0x31), hash(0x32)]);
         assert_eq!(input.reserve_registered, [hash(0x33)]);
         assert_eq!(input.store_incarnation, domain.store_incarnation());
