@@ -11813,8 +11813,9 @@ fn finish_immediate_scope_with<T>(
     }
 }
 
-/// Finish a bounded append; only a Gateway consent append reports a
-/// rolled-back commit as a typed refusal.
+/// Finish a bounded append; only a Gateway consent append classifies a
+/// failed commit, and only in a transaction scope: a failed `RELEASE` of a
+/// savepoint stays `StorageOutcomeUnknown` whatever the flag.
 fn finish_bounded_append_scope<T>(
     connection: &Connection,
     scope: SqliteImmediateScopeV1,
@@ -11822,11 +11823,21 @@ fn finish_bounded_append_scope<T>(
     gateway_consent: bool,
 ) -> Result<T, CoreError> {
     if gateway_consent {
-        finish_immediate_scope_with(connection, scope, result, |_| {
-            CoreError::ConsentAppendRefused(pos_core::ConsentAppendRefusalV1::CommitRolledBack)
-        })
+        finish_immediate_scope_with(connection, scope, result, consent_commit_failure)
     } else {
         finish_immediate_scope(connection, scope, result)
+    }
+}
+
+/// The error of a Gateway consent commit that failed and rolled back.
+///
+/// Only a constraint violation proves nothing was written; an I/O, disk-full
+/// or any other commit failure may leave the commit durable.
+fn consent_commit_failure(commit_error: &rusqlite::Error) -> CoreError {
+    if commit_error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+        CoreError::ConsentAppendRefused(pos_core::ConsentAppendRefusalV1::CommitRolledBack)
+    } else {
+        commit_rolled_back_storage(commit_error)
     }
 }
 
@@ -27232,6 +27243,30 @@ mod coverage_entrypoints {
                 std::slice::from_ref(&revocation_draft(subject, grantee, fence_seq)),
                 permit,
                 scope,
+            ));
+        }
+    }
+
+    #[test]
+    fn only_a_constraint_commit_failure_is_a_definite_consent_refusal() {
+        let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        for constraint in [
+            rusqlite::ffi::SQLITE_CONSTRAINT,
+            rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
+        ] {
+            assert!(matches!(
+                consent_commit_failure(&failure(constraint)),
+                CoreError::ConsentAppendRefused(pos_core::ConsentAppendRefusalV1::CommitRolledBack)
+            ));
+        }
+        for other in [
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_BUSY,
+        ] {
+            assert!(matches!(
+                consent_commit_failure(&failure(other)),
+                CoreError::Storage(_)
             ));
         }
     }

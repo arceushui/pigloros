@@ -127,6 +127,31 @@ mod tests {
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_consent_append_refusal_keeps_its_text() {
+        for (refusal, text) in [
+            (
+                ConsentAppendRefusalV1::AuthorityUnbound,
+                "Gateway consent authority is not bound",
+            ),
+            (
+                ConsentAppendRefusalV1::PermitMissing,
+                "Gateway consent append permit is missing",
+            ),
+            (
+                ConsentAppendRefusalV1::PermitMismatch,
+                "Gateway consent append permit does not match the bound authority",
+            ),
+            (
+                ConsentAppendRefusalV1::CommitRolledBack,
+                "Gateway consent append commit failed and was rolled back",
+            ),
+        ] {
+            assert_eq!(CoreError::from(refusal).to_string(), text);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn timeline_not_found_displays() {
         let id = TimelineId::new();
         let e = CoreError::TimelineNotFound(id);
