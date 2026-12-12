@@ -138,6 +138,77 @@ fn is_replay_evidence(magic: [u8; 4]) -> bool {
     [*b"CIV1", *b"CRR1"].contains(&magic)
 }
 
+type Protectors = (CommunityArtifactProtectorV1, CommunityArtifactProtectorV1);
+
+/// The state protector and the replay evidence protector over `named`.
+fn protectors_for(
+    pass_key: CommunityPassKeyV1,
+    named: &[([u8; 4], CommunityArtifactKindV1)],
+) -> Fallible<Protectors> {
+    let kinds_of = |replay: bool| -> Vec<CommunityArtifactKindV1> {
+        named
+            .iter()
+            .filter(|(magic, _)| is_replay_evidence(*magic) == replay)
+            .map(|(_, kind)| *kind)
+            .collect()
+    };
+    Ok((
+        protector_for(
+            pass_key,
+            CommunityArtifactPurposeV1::ExecutionState,
+            &kinds_of(false),
+        )?,
+        protector_for(
+            pass_key,
+            CommunityArtifactPurposeV1::ReplayEvidence,
+            &kinds_of(true),
+        )?,
+    ))
+}
+
+/// The record of `kind` and `magic` under the protector its purpose needs.
+fn protect_one(
+    (state, replay): &mut Protectors,
+    (magic, kind): ([u8; 4], CommunityArtifactKindV1),
+    at: u8,
+) -> Result<CommunityProtectedRecordV1, Error> {
+    let protector = if is_replay_evidence(magic) {
+        replay
+    } else {
+        state
+    };
+    protector.protect(
+        kind,
+        &[at],
+        CommunityRecordEvidenceV1 {
+            owner_binding_digest: hash(43),
+            host_provenance_digest: hash(44),
+            children: &[],
+        },
+    )
+}
+
+fn protected(
+    pass_key: CommunityPassKeyV1,
+    named: &[([u8; 4], CommunityArtifactKindV1)],
+) -> Fallible<Vec<CommunityProtectedRecordV1>> {
+    let mut set = protectors_for(pass_key, named)?;
+    Ok(named
+        .iter()
+        .zip(0_u8..)
+        .map(|(entry, at)| protect_one(&mut set, *entry, at))
+        .collect::<Result<Vec<_>, Error>>()?)
+}
+
+fn pass_key_of(domain: &MemoryCommunityDomainV1) -> Fallible<CommunityPassKeyV1> {
+    Ok(domain
+        .pass_record(target(), OPERATION)
+        .ok_or("a record")?
+        .reserved
+        .reservation
+        .pass_key)
+}
+
 /// One protected record per candidate record and one for the recording, of
 /// the kinds the candidate gives them. The replay evidence has its own
 /// protector.
@@ -152,49 +223,10 @@ pub(in crate::community) fn batch_of(
         .chain([&recording])
         .map(|record| (record.magic(), record.kind()))
         .collect();
-    let pass_key = domain
-        .pass_record(target(), OPERATION)
-        .ok_or("a record")?
-        .reserved
-        .reservation
-        .pass_key;
-    let kinds_of = |replay: bool| -> Vec<CommunityArtifactKindV1> {
-        named
-            .iter()
-            .filter(|(magic, _)| is_replay_evidence(*magic) == replay)
-            .map(|(_, kind)| *kind)
-            .collect()
-    };
-    let mut state = protector_for(
-        pass_key,
-        CommunityArtifactPurposeV1::ExecutionState,
-        &kinds_of(false),
-    )?;
-    let mut replay = protector_for(
-        pass_key,
-        CommunityArtifactPurposeV1::ReplayEvidence,
-        &kinds_of(true),
-    )?;
-    let evidence = CommunityRecordEvidenceV1 {
-        owner_binding_digest: hash(43),
-        host_provenance_digest: hash(44),
-        children: &[],
-    };
-    let records = named
-        .iter()
-        .zip(0_u8..)
-        .map(|((magic, kind), at)| {
-            let protector = if is_replay_evidence(*magic) {
-                &mut replay
-            } else {
-                &mut state
-            };
-            protector.protect(*kind, &[at], evidence)
-        })
-        .collect::<Result<Vec<CommunityProtectedRecordV1>, _>>()?;
+    let pass_key = pass_key_of(domain)?;
     Ok(CommunityArtifactBatchV1::assembled_for_test(
         (target(), pass_key.generation()),
-        records,
+        protected(pass_key, &named)?,
         Some(CommunityGraphRootV1::from_canonical_cbor(finish.candidate().graph_root())?.digest()),
         Vec::new(),
     ))
