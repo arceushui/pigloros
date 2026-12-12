@@ -1,11 +1,3 @@
-//! [`TomlLedgerStore`] — curated-tier adapter (ADR-017 Decision 1).
-//!
-//! Layout: `<dir>/predictions/<prediction_id>.toml` (immutable after
-//! registration) and `<dir>/resolutions/<prediction_id>.toml` (added at
-//! resolution) — append-only file pairs folded at load, the event-sourcing
-//! shape without a database. Tamper anchors are git history, OSF
-//! registration, and per-file BLAKE3 hashes (`b3sum`-verifiable).
-
 use std::path::{Path, PathBuf};
 
 use serde::{de::DeserializeOwned, Serialize};
@@ -35,9 +27,6 @@ impl TomlLedgerStore {
         self.dir.join("resolutions")
     }
 
-    /// Read every `*.toml` file in `dir` as `(filename_stem, value)`,
-    /// sorted by filename for determinism. A missing directory is an empty
-    /// source, not an error (ADR-017 Decision 6: empty ledger, still 200).
     fn read_dir_toml<T: DeserializeOwned>(dir: &Path) -> Result<Vec<(String, T)>, LedgerError> {
         let rd = match std::fs::read_dir(dir) {
             Ok(rd) => rd,

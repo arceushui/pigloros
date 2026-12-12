@@ -209,6 +209,35 @@ fn pass_key_of(domain: &MemoryCommunityDomainV1) -> Fallible<CommunityPassKeyV1>
         .pass_key)
 }
 
+/// The magic and kind of each candidate record and of the recording.
+fn named_of(
+    domain: &MemoryCommunityDomainV1,
+    finish: &CommunityFinishCandidateV1<'_>,
+) -> Fallible<Vec<([u8; 4], CommunityArtifactKindV1)>> {
+    let recording = finish.recording(domain)?;
+    Ok(finish
+        .candidate()
+        .records()
+        .chain([&recording])
+        .map(|record| (record.magic(), record.kind()))
+        .collect())
+}
+
+/// A batch of one protected record per entry of `named`.
+fn batch_over(
+    domain: &MemoryCommunityDomainV1,
+    named: &[([u8; 4], CommunityArtifactKindV1)],
+    graph_root: Option<Hash>,
+) -> Fallible<CommunityArtifactBatchV1> {
+    let pass_key = pass_key_of(domain)?;
+    Ok(CommunityArtifactBatchV1::assembled_for_test(
+        (target(), pass_key.generation()),
+        protected(pass_key, named)?,
+        graph_root,
+        Vec::new(),
+    ))
+}
+
 /// One protected record per candidate record and one for the recording, of
 /// the kinds the candidate gives them. The replay evidence has its own
 /// protector.
@@ -216,20 +245,8 @@ pub(in crate::community) fn batch_of(
     domain: &MemoryCommunityDomainV1,
     finish: &CommunityFinishCandidateV1<'_>,
 ) -> Fallible<CommunityArtifactBatchV1> {
-    let recording = finish.recording(domain)?;
-    let named: Vec<([u8; 4], CommunityArtifactKindV1)> = finish
-        .candidate()
-        .records()
-        .chain([&recording])
-        .map(|record| (record.magic(), record.kind()))
-        .collect();
-    let pass_key = pass_key_of(domain)?;
-    Ok(CommunityArtifactBatchV1::assembled_for_test(
-        (target(), pass_key.generation()),
-        protected(pass_key, &named)?,
-        Some(CommunityGraphRootV1::from_canonical_cbor(finish.candidate().graph_root())?.digest()),
-        Vec::new(),
-    ))
+    let root = CommunityGraphRootV1::from_canonical_cbor(finish.candidate().graph_root())?.digest();
+    batch_over(domain, &named_of(domain, finish)?, Some(root))
 }
 
 /// The state revision the first roster member's CMS1 names.
@@ -539,6 +556,64 @@ fn a_pass_that_is_gone_has_no_head_ref() -> TestResult {
         assert!(head_ref(domain)? == commit.effects().head_ref);
         domain.pass_records.remove(&(target(), OPERATION));
         assert_eq!(head_ref(domain).err(), Some(Error::InvalidBinding));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_pass_that_is_gone_is_unavailable_to_the_commit() -> TestResult {
+    finishing(|case, parts, steps| {
+        let members = parts.members(steps);
+        let context = publication(&case.profile, &case.policy).context;
+        let domain = &case.domain.world.domain;
+        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        let host = prepared(domain, &finish)?;
+        let domain = &mut case.domain.world.domain;
+        domain.pass_records.remove(&(target(), OPERATION));
+        let refused = assemble_over(domain, &finish, (&host, context, true));
+        assert_eq!(refused.err(), Some(Error::EvidenceUnavailable));
+        Ok(())
+    })
+}
+
+#[test]
+fn annotations_beyond_what_the_member_validated_are_refused() -> TestResult {
+    finishing(|case, parts, steps| {
+        let mut members = parts.members(steps);
+        for member in &mut members {
+            member.omissions = omissions_at(member.roster_index);
+            member.annotations = &ITEMS[member.roster_index];
+        }
+        let context = publication(&case.profile, &case.policy).context;
+        let domain = &case.domain.world.domain;
+        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        let host = Prepared {
+            batch: batch_over(domain, &[], None)?,
+            run: run_facts(),
+            view: view_of(domain)?,
+        };
+        let refused = assemble_over(domain, &finish, (&host, context, true));
+        assert_eq!(refused.err(), Some(Error::InvalidBinding));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_batch_that_does_not_match_the_names_is_refused() -> TestResult {
+    finishing(|case, parts, steps| {
+        let members = parts.members(steps);
+        let context = publication(&case.profile, &case.policy).context;
+        let domain = &case.domain.world.domain;
+        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        let mut named = named_of(domain, &finish)?;
+        named.pop();
+        let host = Prepared {
+            batch: batch_over(domain, &named, None)?,
+            run: run_facts(),
+            view: view_of(domain)?,
+        };
+        let refused = assemble_over(domain, &finish, (&host, context, true));
+        assert_eq!(refused.err(), Some(Error::InvalidBinding));
         Ok(())
     })
 }

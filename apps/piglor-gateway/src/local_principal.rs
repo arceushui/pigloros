@@ -1876,6 +1876,7 @@ mod tests {
     use pos_core::{
         AuthorityViewV1, CapabilityRevocationDraftV1, CapabilityRevocationV1,
         ErasureRecoveryLimitsV1, Event, Kind, SeqRange, EVENT_TYPE_CONSENT_GRANTED_V1,
+        EVENT_TYPE_CONSENT_REVOKED_V1,
     };
     use pos_runtime::ErasureCoordinatorCompositionV1;
     use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
@@ -3795,6 +3796,40 @@ mod tests {
         Ok(())
     }
 
+    /// A store failure while a revocation is appended answers the opaque
+    /// failure once, then the quarantined authority refuses every later
+    /// revocation as unavailable.
+    #[tokio::test]
+    async fn a_failed_revocation_append_quarantines_the_served_authority() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = sqlite_path(&directory)?;
+        bind_local(&path)?;
+        let actor = actor()?;
+        let (gateway, app) = consented_gateway(&path, &consented_provision()?)?;
+        let granted = session_of(&app, actor).await?;
+        let refs = (0..2)
+            .map(|index| granted["consents"][index]["consent_ref"].clone())
+            .collect::<Vec<_>>();
+        gateway.shutdown().await?;
+        drop(gateway);
+        drop(app);
+        rusqlite::Connection::open(&path)?.execute_batch(&format!(
+            "CREATE TRIGGER refuse_revocation BEFORE INSERT ON events \
+             WHEN NEW.event_type = '{EVENT_TYPE_CONSENT_REVOKED_V1}' \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ))?;
+        let (gateway, app) = served_consented(&path)?;
+
+        let (failed, _) = revoke_with(&app, actor, &refs[0], "revoke-first").await?;
+        assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
+        let (later, _) = revoke_with(&app, actor, &refs[1], "revoke-second").await?;
+        assert_eq!(later, StatusCode::SERVICE_UNAVAILABLE);
+        gateway.shutdown().await?;
+        drop(gateway);
+        drop(app);
+        Ok(())
+    }
+
     /// The tail of `a_revoked_consent_stops_only_the_operations_it_governs`:
     /// the store at `path` after the revocations `revoked` shows, the first
     /// of which answered `revocation`.
@@ -5176,51 +5211,6 @@ mod tests {
             authorization.authorize(request(GatewayOperationV1::CREATE_TIMELINE)),
             Err(crate::GatewayAuthorizationError::Denied(_))
         ));
-        Ok(())
-    }
-
-    /// A revocation the store refuses to append records nothing: the
-    /// request answers the append's failure and the consent stays granted.
-    #[tokio::test]
-    async fn a_refused_revocation_append_records_nothing() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let path = sqlite_path(&directory)?;
-        bind_local(&path)?;
-        let actor = actor()?;
-        let (mut gateway, app) = consented_gateway(&path, &consented_provision()?)?;
-        drop(app);
-        let ceiling = gateway.limits.max_events_per_timeline;
-        // The consent Timeline holds its three grants: a revocation exceeds it.
-        gateway.limits.max_events_per_timeline = 3;
-        let app = app_of(gateway.clone());
-        let consent = session_of(&app, actor).await?["consents"][0]["consent_ref"].clone();
-        let (status, problem) = revoke_with(&app, actor, &consent, "over-the-ceiling").await?;
-        assert_eq!(
-            (status, problem["code"].clone()),
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                json!("resource-limit-exceeded")
-            )
-        );
-        assert_eq!(
-            session_of(&app, actor).await?["consents"][0]["state"],
-            "granted"
-        );
-        // The refused append released its fence reservation: once the
-        // ceiling allows it, the same request records the revocation.
-        let mut raised = gateway.clone();
-        raised.limits.max_events_per_timeline = ceiling;
-        let raised_app = app_of(raised.clone());
-        let (status, revocation) =
-            revoke_with(&raised_app, actor, &consent, "over-the-ceiling").await?;
-        assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(revocation["consent_ref"], consent);
-        assert_eq!(revocation["generation"], 4);
-        gateway.shutdown().await?;
-        drop(raised_app);
-        drop(raised);
-        drop(gateway);
-        drop(app);
         Ok(())
     }
 

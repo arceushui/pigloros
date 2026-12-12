@@ -1113,6 +1113,7 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         | GatewayError::LedgerUnavailable
         | GatewayError::OwnTracksOwnerKeyUnavailable
         | GatewayError::ConsentAuthority(_)
+        | GatewayError::ConsentRevocationAlreadyRecorded
         | GatewayError::ActionAdmissionUnavailable
         | GatewayError::AuthorizationEvidenceUnavailable => UNAVAILABLE,
         GatewayError::Consent(_) => (Code::ConsentInvalid, StatusCode::FORBIDDEN, false),
@@ -2392,7 +2393,7 @@ osf_link = \"https://osf.io/example\"\n";
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn problem_cases() -> [(GatewayError, &'static str, bool); 17] {
+    fn problem_cases() -> [(GatewayError, &'static str, bool); 18] {
         [
             (
                 GatewayError::DependencySetExhausted,
@@ -2418,6 +2419,11 @@ osf_link = \"https://osf.io/example\"\n";
                 GatewayError::ConsentRevocationFenceMismatch,
                 "consent-invalid",
                 false,
+            ),
+            (
+                GatewayError::ConsentRevocationAlreadyRecorded,
+                "temporarily-unavailable",
+                true,
             ),
             (GatewayError::LedgerWriteDisabled, "unauthorized", false),
             (
