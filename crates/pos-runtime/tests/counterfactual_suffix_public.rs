@@ -1060,7 +1060,7 @@ impl Stager {
             generation: inputs.generation(),
             tick,
             interventions: inputs
-                .interventions()
+                .effective_interventions()
                 .iter()
                 .map(|intervention| intervention.intervention_id)
                 .collect(),
@@ -1856,15 +1856,15 @@ fn recomputes_every_tick_through_the_horizon<B: RecordingBackend>() -> TestResul
     assert_eq!(run.failure, None);
     let generation = setup.fixture.receipt.generation();
     // Canonical Tick order under the one admitted generation, with the exact
-    // frozen descriptors and only the Interventions effective at each Tick.
+    // frozen descriptors and every Intervention effective at or before each Tick.
     let expected_seen: Vec<Seen> = (FRONTIER_TICK + 1..=HORIZON_TICK)
         .map(|tick| Seen {
             generation,
             tick,
-            interventions: if tick == 13 {
-                vec![INTERVENTION_B_ID]
+            interventions: if tick >= 13 {
+                vec![INTERVENTION_A_ID, INTERVENTION_B_ID]
             } else {
-                Vec::new()
+                vec![INTERVENTION_A_ID]
             },
             exogenous: setup.fixture.plan.exogenous_descriptors.clone(),
             fixed_policy: setup.fixture.plan.fixed_policy_descriptors.clone(),
