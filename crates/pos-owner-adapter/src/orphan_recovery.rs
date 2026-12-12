@@ -124,16 +124,14 @@ fn discard(
     Discard::open(lock, file_id, record)?.finish(store)
 }
 
-fn artifact_names(
-    record: &SubjectKeyStagingRecordV1,
-) -> Result<[SubjectKeyArtifactName; 2], OwnerError> {
+fn artifact_names(record: &SubjectKeyStagingRecordV1) -> Option<[SubjectKeyArtifactName; 2]> {
     let [wrap, binding] = [
         SubjectKeyArtifactKind::Wrap,
         SubjectKeyArtifactKind::Binding,
     ]
     .map(|kind| SubjectKeyArtifactName::new(kind, &record.owner_id, record.epoch));
     // Unreachable error: the store admits only valid owners and epochs.
-    wrap.zip(binding).map(<[_; 2]>::from).ok_or(REGISTRY)
+    wrap.zip(binding).map(<[_; 2]>::from)
 }
 
 impl<'a> Discard<'a> {
@@ -142,12 +140,10 @@ impl<'a> Discard<'a> {
         file_id: SubjectStoreFileIdV1,
         record: &'a SubjectKeyStagingRecordV1,
     ) -> Result<Self, OwnerError> {
-        let names = artifact_names(record)?;
-        let owner = lock
-            .try_lock_subject_owner_exclusive(&record.owner_id)
-            .or(Err(REGISTRY))?;
-        read_ledger(lock)
-            .map(|ledger| Self {
+        artifact_names(record)
+            .zip(lock.try_lock_subject_owner_exclusive(&record.owner_id).ok())
+            .zip(read_ledger(lock))
+            .map(|((names, owner), ledger)| Self {
                 lock,
                 file_id,
                 record,
@@ -159,8 +155,12 @@ impl<'a> Discard<'a> {
     }
 
     fn finish(&self, store: &mut QualifiedSqliteStoreV1) -> Result<(), OwnerError> {
-        self.delete_files()?;
-        self.delete_row()?;
+        self.delete_files()
+            .and_then(|()| self.delete_row())
+            .and_then(|()| self.delete_record(store))
+    }
+
+    fn delete_record(&self, store: &mut QualifiedSqliteStoreV1) -> Result<(), OwnerError> {
         run(store, |binding| {
             delete_key_staging_record(binding, &self.record.owner_id, self.record.epoch)
         })
@@ -195,10 +195,9 @@ impl<'a> Discard<'a> {
     fn write_without(&self, row: &SubjectNonceLedgerRowV1) -> Result<(), OwnerError> {
         // Unreachable error: dropping one row of a valid nonce ledger leaves a
         // smaller ledger with unique identities in order.
-        let smaller =
-            SubjectNonceLedgerV1::new(self.ledger.rows().filter(|other| *other != row).cloned())
-                .or(Err(DURABLE_WRITE))?;
-        write_ledger(self.lock, &smaller)
+        SubjectNonceLedgerV1::new(self.ledger.rows().filter(|other| *other != row).cloned())
+            .or(Err(DURABLE_WRITE))
+            .and_then(|smaller| write_ledger(self.lock, &smaller))
     }
 }
 
@@ -223,17 +222,19 @@ fn retain(
     owner_id: &str,
     epoch: u64,
 ) -> Result<usize, OrphanRecoveryErrorV1> {
-    let lifecycle = run(store, |binding| key_lifecycle(binding, owner_id, epoch))?;
-    tally(retained, lifecycle)
+    run(store, |binding| key_lifecycle(binding, owner_id, epoch))
+        .map_err(OrphanRecoveryErrorV1::from)
+        .and_then(|lifecycle| tally(retained, lifecycle))
 }
 
 fn identities(lock: &SubjectEncryptorLock) -> Result<BTreeSet<(String, u64)>, OwnerError> {
-    let ledger = read_ledger(lock).ok_or(REGISTRY)?;
-    Inventory::read(lock).map(|inventory| {
-        inventory
-            .identities()
-            .chain(ledger.rows().map(|row| (row.owner_id.clone(), row.epoch)))
-            .collect()
+    read_ledger(lock).ok_or(REGISTRY).and_then(|ledger| {
+        Inventory::read(lock).map(|inventory| {
+            inventory
+                .identities()
+                .chain(ledger.rows().map(|row| (row.owner_id.clone(), row.epoch)))
+                .collect()
+        })
     })
 }
 
