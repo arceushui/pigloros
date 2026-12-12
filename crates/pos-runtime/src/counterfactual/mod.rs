@@ -6,5 +6,7 @@
 //! `CounterfactualCoordinator` that drives them. Each coordinator slice owns
 //! one submodule.
 
+pub mod carry;
 pub mod coordinator;
+pub mod registry_stager;
 pub mod suffix;

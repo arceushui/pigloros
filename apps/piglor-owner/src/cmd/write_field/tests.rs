@@ -190,57 +190,80 @@ fn a_rerun_after_a_committed_event_commits_nothing_more() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn the_retry_identity_binds_the_subject_the_tag_the_predecessor_and_the_plaintext() {
-    let subject = EntityId::new();
-    let predecessor = Some(EventId::new());
-    let target = |subject, tag, plaintext| Target {
+fn retry_target(subject: EntityId, tag: &'static str, plaintext: &'static [u8]) -> Target<'static> {
+    Target {
         subject,
         timeline: TimelineId::new(),
         epoch: 1,
         tag,
         selector: SubjectFieldSelectorV1::PersonaPreferenceWeights,
         plaintext,
-    };
-    let identity = retry_identity(&target(subject, "tag", b"value"), predecessor);
+    }
+}
+
+fn counted_subject() -> EntityId {
+    EntityId::from_ulid(ulid::Ulid::from_bytes(std::array::from_fn(|index| {
+        u8::try_from(index).unwrap_or_default()
+    })))
+}
+
+fn counted_event() -> EventId {
+    EventId::from_ulid(ulid::Ulid::from_bytes(std::array::from_fn(|index| {
+        0x20 + u8::try_from(index).unwrap_or_default()
+    })))
+}
+
+fn golden(hex: &str) -> blake3::Hash {
+    blake3::Hash::from_hex(hex).unwrap_or_else(|_| blake3::Hash::from_bytes([0; 32]))
+}
+
+#[test]
+fn the_retry_identity_binds_the_subject_the_tag_the_predecessor_and_the_plaintext() {
+    let subject = EntityId::new();
+    let predecessor = Some(EventId::new());
+    let identity = retry_identity(&retry_target(subject, "tag", b"value"), predecessor);
     assert_eq!(
         identity,
-        retry_identity(&target(subject, "tag", b"value"), predecessor)
+        retry_identity(&retry_target(subject, "tag", b"value"), predecessor)
     );
     for other in [
-        retry_identity(&target(EntityId::new(), "tag", b"value"), predecessor),
-        retry_identity(&target(subject, "tag2", b"value"), predecessor),
-        retry_identity(&target(subject, "tag", b"value2"), predecessor),
-        retry_identity(&target(subject, "ta", b"gvalue"), predecessor),
-        retry_identity(&target(subject, "tag", b"value"), Some(EventId::new())),
-        retry_identity(&target(subject, "tag", b"value"), None),
+        retry_identity(&retry_target(EntityId::new(), "tag", b"value"), predecessor),
+        retry_identity(&retry_target(subject, "tag2", b"value"), predecessor),
+        retry_identity(&retry_target(subject, "tag", b"value2"), predecessor),
+        retry_identity(&retry_target(subject, "ta", b"gvalue"), predecessor),
+        retry_identity(
+            &retry_target(subject, "tag", b"value"),
+            Some(EventId::new()),
+        ),
+        retry_identity(&retry_target(subject, "tag", b"value"), None),
     ] {
         assert_ne!(identity, other);
     }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&subject.inner().to_bytes());
-    hasher.update(&3_u32.to_le_bytes());
-    hasher.update(b"tag");
-    hasher.update(&[1]);
-    hasher.update(
-        &predecessor
-            .map(|event| event.inner().to_bytes())
-            .unwrap_or_default(),
-    );
-    hasher.update(&5_u32.to_le_bytes());
-    hasher.update(b"value");
-    assert_eq!(identity, *hasher.finalize().as_bytes());
-    let mut none = blake3::Hasher::new();
-    none.update(&subject.inner().to_bytes());
-    none.update(&3_u32.to_le_bytes());
-    none.update(b"tag");
-    none.update(&[0; 17]);
-    none.update(&5_u32.to_le_bytes());
-    none.update(b"value");
+}
+
+#[test]
+fn the_retry_identity_matches_its_golden_vectors() {
+    let target = retry_target(counted_subject(), "tag", b"value");
     assert_eq!(
-        retry_identity(&target(subject, "tag", b"value"), None),
-        *none.finalize().as_bytes()
+        blake3::Hash::from_bytes(retry_identity(&target, None)),
+        golden("5bc10a36c279702ec84f941c2b4e89e5d32abcc9af40721dad7357535485fe16")
     );
+    assert_eq!(
+        blake3::Hash::from_bytes(retry_identity(&target, Some(counted_event()))),
+        golden("751519b9c08bb2613b7aa2fe31f39248dbb9b18665b4f620fc200cba79edfb7d")
+    );
+}
+
+#[test]
+fn the_byte_comparison_sees_every_difference() {
+    assert!(same_bytes(b"", b""));
+    assert!(same_bytes(&[1, 2, 255], &[1, 2, 255]));
+    assert!(!same_bytes(&[1, 2], &[1, 2, 0]));
+    assert!(!same_bytes(&[1, 2, 0], &[1, 2]));
+    assert!(!same_bytes(&[1], &[2]));
+    assert!(!same_bytes(&[1, 1], &[0, 0]));
+    assert!(!same_bytes(&[1, 2, 3], &[1, 2, 4]));
+    assert!(!same_bytes(&[0, 9], &[0, 8]));
 }
 
 #[test]
