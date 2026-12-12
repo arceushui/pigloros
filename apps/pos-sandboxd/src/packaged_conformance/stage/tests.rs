@@ -357,6 +357,19 @@ fn the_export_writes_each_file_new_and_private() -> TestResult {
 }
 
 #[test]
+fn a_file_that_exists_removes_the_ones_created_before_it() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("second"), b"kept")?;
+    assert!(matches!(
+        write_export(directory.path(), &[("first", b"a"), ("second", b"b")]),
+        Err(ConformanceError::Io(_))
+    ));
+    assert!(!directory.path().join("first").exists());
+    assert_eq!(std::fs::read(directory.path().join("second"))?, b"kept");
+    Ok(())
+}
+
+#[test]
 fn the_first_argument_selects_the_mode() {
     for (first, mode) in [
         ("stage", Some(Mode::Synchronous(SynchronousMode::Stage))),
