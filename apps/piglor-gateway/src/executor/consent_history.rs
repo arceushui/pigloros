@@ -77,7 +77,7 @@ pub(super) fn host_history(
 /// With an `authority` the read runs inside its fenced snapshot. A frozen
 /// refusal without a fence row stays a refusal, and so does a row that cannot
 /// be read and every frozen refusal in a build that cannot read the rows.
-fn host_catch_up(
+pub(super) fn host_catch_up(
     host: &mut ErasureExecutionHostV1,
     authority: Option<&ConsentAuthority>,
     timeline: TimelineId,
