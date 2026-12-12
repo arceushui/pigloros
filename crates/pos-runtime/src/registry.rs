@@ -49,8 +49,10 @@ use crate::{
         ResolvedPluginV1,
     },
     driver::{
-        CommittedForkHandoff, Driver, DriverRecoveryEvidence, ObservationSnapshot, ProjectionKey,
-        SnapshotAnchor, StepOutput, TimelineHistorySegment,
+        CommittedForkHandoff, Driver, DriverRecoveryEvidence, InterventionInputV1,
+        InterventionTargetV1, ObservationSnapshot, ProjectionKey, SnapshotAnchor, StepOutput,
+        TimelineHistorySegment, MAX_INTERVENTION_TARGETS_V1,
+        MAX_INTERVENTION_TARGET_FIELD_BYTES_V1,
     },
     error::{ActionRejectionOriginV1, ActionSubmissionError, RuntimeError},
     output_admission::{OutputAdmissionV1, OutputPolicyBindingV1, OutputPolicyClosureV1},
@@ -1315,6 +1317,25 @@ enum StepChainV1 {
 struct DriverEvents<'a> {
     committed: &'a [Event],
     forwarded: &'a [ForwardedPair],
+    interventions: &'a [InterventionInputV1],
+}
+
+/// The committed prefix of an anchored pass and the Interventions delivered
+/// to its Drivers.
+#[derive(Clone, Copy)]
+struct PassInputs<'a> {
+    events: &'a [Event],
+    interventions: &'a [InterventionInputV1],
+}
+
+impl<'a> PassInputs<'a> {
+    /// A pass over `events` that delivers no Intervention.
+    const fn committed(events: &'a [Event]) -> Self {
+        Self {
+            events,
+            interventions: &[],
+        }
+    }
 }
 
 /// What the registry retains of one Driver between factual passes.
@@ -1353,6 +1374,7 @@ impl PassState {
 struct DriverEventObservation {
     event_subscriptions: Vec<Kind>,
     verified_prefix_required: bool,
+    intervention_targets: Vec<InterventionTargetV1>,
 }
 
 impl DriverEventObservation {
@@ -1370,10 +1392,25 @@ impl DriverEventObservation {
         let observation = Self {
             event_subscriptions: driver.event_subscriptions().to_vec(),
             verified_prefix_required: driver.requires_verified_event_prefix(),
+            intervention_targets: driver.intervention_targets(),
         };
         observation
             .cursor_subscription_to_consent_sensitive_type()
+            .or_else(|| invalid_intervention_targets(&observation.intervention_targets))
             .map_or_else(|| Ok(observation), Err)
+    }
+
+    /// The `interventions` this Driver declared a target for, in plan order.
+    fn delivered(&self, interventions: &[InterventionInputV1]) -> Vec<InterventionInputV1> {
+        interventions
+            .iter()
+            .filter(|intervention| {
+                self.intervention_targets
+                    .iter()
+                    .any(|target| target.matches(intervention))
+            })
+            .cloned()
+            .collect()
     }
 
     /// The first consent-sensitive subscription of a cursor-based Driver.
@@ -1384,6 +1421,26 @@ impl DriverEventObservation {
             .find(|event_type| cursor && pos_core::is_consent_sensitive_event_type(event_type))
             .map(cursor_subscription_error)
     }
+}
+
+/// The closed composition error for `targets` over the count or field bound,
+/// or holding a duplicate.
+fn invalid_intervention_targets(
+    targets: &[InterventionTargetV1],
+) -> Option<PluginCompositionErrorV1> {
+    let invalid = targets.len() > MAX_INTERVENTION_TARGETS_V1
+        || targets
+            .iter()
+            .any(|target| target.target_field.len() > MAX_INTERVENTION_TARGET_FIELD_BYTES_V1)
+        || has_duplicate_target(targets);
+    invalid.then_some(PluginCompositionErrorV1::InvalidInterventionTargets)
+}
+
+fn has_duplicate_target(targets: &[InterventionTargetV1]) -> bool {
+    targets
+        .iter()
+        .enumerate()
+        .any(|(index, target)| targets[..index].contains(target))
 }
 
 /// The closed composition error for a consent-sensitive cursor subscription.
@@ -2781,7 +2838,7 @@ impl PluginRegistry {
         id: PluginId,
         timeline: pos_core::ids::TimelineId,
         snapshot: &ObservationSnapshot,
-        committed_events: &[Event],
+        inputs: PassInputs<'_>,
         forwarded: &[ForwardedPair],
         operation: &OperationContext,
     ) -> Result<StepOutput, RuntimeError> {
@@ -2795,8 +2852,9 @@ impl PluginRegistry {
             timeline,
             snapshot,
             DriverEvents {
-                committed: committed_events,
+                committed: inputs.events,
                 forwarded,
+                interventions: inputs.interventions,
             },
             operation,
         )
@@ -2815,6 +2873,7 @@ impl PluginRegistry {
         let DriverEvents {
             committed: committed_events,
             forwarded,
+            interventions,
         } = events;
         let Some(driver) = entry.driver.as_mut() else {
             return Err(RuntimeError::NoDriver {
@@ -2854,6 +2913,7 @@ impl PluginRegistry {
         } else {
             observations
         };
+        let observations = observations.with_interventions(observation.delivered(interventions));
         invoke_driver(driver.as_mut(), timeline, observations)
             .and_then(|output| validate_driver_output(entry, &output).map(|()| output))
     }
@@ -2912,7 +2972,7 @@ impl PluginRegistry {
         ancestry: &[TimelineMeta],
         observed_through: Seq,
         selection: AnchoredSelection,
-        committed_events: &[Event],
+        inputs: PassInputs<'_>,
         operation: &OperationContext,
     ) -> Result<Vec<pos_core::event::EventDraft>, RuntimeError> {
         self.ensure_live_execution()
@@ -2925,7 +2985,7 @@ impl PluginRegistry {
                     ancestry,
                     observed_through,
                     selection,
-                    committed_events,
+                    inputs,
                     operation,
                 )
             })
@@ -2937,7 +2997,7 @@ impl PluginRegistry {
         ancestry: &[TimelineMeta],
         observed_through: Seq,
         selection: AnchoredSelection,
-        committed_events: &[Event],
+        inputs: PassInputs<'_>,
         operation: &OperationContext,
     ) -> Result<Vec<pos_core::event::EventDraft>, RuntimeError> {
         self.with_erasure_mut_fence(
@@ -2949,7 +3009,7 @@ impl PluginRegistry {
                     timeline,
                     observed_through,
                     selection,
-                    committed_events,
+                    inputs,
                     operation.clone(),
                 )
             },
@@ -2961,9 +3021,10 @@ impl PluginRegistry {
         timeline: pos_core::ids::TimelineId,
         observed_through: Seq,
         selection: AnchoredSelection,
-        committed_events: &[Event],
+        inputs: PassInputs<'_>,
         operation: OperationContext,
     ) -> Result<Vec<pos_core::event::EventDraft>, RuntimeError> {
+        let committed_events = inputs.events;
         self.ensure_no_pending_step()?;
         self.restored_binding = None;
         self.validate_operation(timeline, &operation, observed_through, None)?;
@@ -2997,7 +3058,7 @@ impl PluginRegistry {
                 id,
                 timeline,
                 &snapshot,
-                committed_events,
+                inputs,
                 &plan.forwarded,
                 &operation,
             );
@@ -4542,7 +4603,7 @@ impl PluginRegistry {
             ancestry,
             observed_through,
             AnchoredSelection::Cadenced { now_ns },
-            &[],
+            PassInputs::committed(&[]),
             &OperationContext::Public,
         )
     }
@@ -4565,7 +4626,7 @@ impl PluginRegistry {
             ancestry,
             observed_through,
             AnchoredSelection::Cadenced { now_ns },
-            committed_events,
+            PassInputs::committed(committed_events),
             &OperationContext::Public,
         )
     }
@@ -4590,7 +4651,7 @@ impl PluginRegistry {
             ancestry,
             observed_through,
             AnchoredSelection::Cadenced { now_ns },
-            committed_events,
+            PassInputs::committed(committed_events),
             &OperationContext::Protected { token, now_secs },
         )
     }
@@ -4714,7 +4775,7 @@ impl PluginRegistry {
             ancestry,
             observed_through,
             AnchoredSelection::All,
-            &[],
+            PassInputs::committed(&[]),
             &OperationContext::Public,
         )
     }
@@ -4735,7 +4796,7 @@ impl PluginRegistry {
             ancestry,
             observed_through,
             AnchoredSelection::All,
-            committed_events,
+            PassInputs::committed(committed_events),
             &OperationContext::Public,
         )
     }
@@ -4759,7 +4820,7 @@ impl PluginRegistry {
             ancestry,
             observed_through,
             AnchoredSelection::All,
-            committed_events,
+            PassInputs::committed(committed_events),
             &OperationContext::Protected { token, now_secs },
         )
     }
@@ -7928,7 +7989,7 @@ mod tests {
                 PluginId::new(),
                 TimelineId::new(),
                 &snapshot,
-                &[],
+                PassInputs::committed(&[]),
                 &[],
                 &OperationContext::Public,
             )
@@ -7943,7 +8004,7 @@ mod tests {
                 plugin_id,
                 TimelineId::new(),
                 &snapshot,
-                &[],
+                PassInputs::committed(&[]),
                 &[],
                 &OperationContext::Public,
             )
@@ -7983,7 +8044,7 @@ mod tests {
                 id,
                 timeline.id(),
                 &ObservationSnapshot::default(),
-                &[],
+                PassInputs::committed(&[]),
                 &[],
                 &OperationContext::Public,
             ),
@@ -8010,7 +8071,7 @@ mod tests {
                 id,
                 timeline.id(),
                 &snapshot,
-                &committed,
+                PassInputs::committed(&committed),
                 &[],
                 &OperationContext::Public,
             ),
@@ -8082,6 +8143,7 @@ mod tests {
                 event_observation: DriverEventObservation {
                     event_subscriptions: subscriptions,
                     verified_prefix_required: false,
+                    intervention_targets: Vec::new(),
                 },
                 pass_state: PassState::new(owner_id),
                 chain: StepChainV1::Lookup,
@@ -8115,7 +8177,7 @@ mod tests {
                 plugin_id,
                 TimelineId::new(),
                 &ObservationSnapshot::default(),
-                &[ordinary, consent, location, cell],
+                PassInputs::committed(&[ordinary, consent, location, cell]),
                 &[(Seq::from_u64(1), Hash::from_bytes([0; 32]))],
                 &OperationContext::Public,
             )

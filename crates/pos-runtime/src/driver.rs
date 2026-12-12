@@ -189,6 +189,79 @@ pub enum DirectInputRefV1 {
     },
 }
 
+/// The most Intervention targets one Driver may declare.
+pub const MAX_INTERVENTION_TARGETS_V1: usize = 64;
+
+/// The most bytes in the field of one Intervention target.
+pub const MAX_INTERVENTION_TARGET_FIELD_BYTES_V1: usize = 128;
+
+/// A schema and field whose Interventions a Driver asks to see.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InterventionTargetV1 {
+    /// Schema ID of the intervened target.
+    pub target_schema_id: u32,
+    /// Field of the target entity assigned by the Intervention.
+    pub target_field: String,
+}
+
+impl InterventionTargetV1 {
+    pub(crate) fn matches(&self, intervention: &InterventionInputV1) -> bool {
+        self.target_schema_id == intervention.target_schema_id
+            && self.target_field == intervention.target_field
+    }
+}
+
+/// An Intervention as a Driver sees it: its target, effective Tick and value
+/// digest, and the root digest that names it as an input.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InterventionInputV1 {
+    pub(crate) root: Hash,
+    pub(crate) target_schema_id: u32,
+    pub(crate) target_entity_id: String,
+    pub(crate) target_field: String,
+    pub(crate) value_digest: Hash,
+    pub(crate) effective_tick: u64,
+}
+
+impl InterventionInputV1 {
+    /// The digest that names this Intervention in
+    /// [`DirectInputRefV1::NodeDigest`].
+    #[must_use]
+    pub const fn root(&self) -> Hash {
+        self.root
+    }
+
+    /// Schema ID of the intervened target.
+    #[must_use]
+    pub const fn target_schema_id(&self) -> u32 {
+        self.target_schema_id
+    }
+
+    /// Entity ID of the intervened target.
+    #[must_use]
+    pub fn target_entity_id(&self) -> &str {
+        &self.target_entity_id
+    }
+
+    /// Field of the target entity the Intervention assigns.
+    #[must_use]
+    pub fn target_field(&self) -> &str {
+        &self.target_field
+    }
+
+    /// Digest of the assigned value or artifact.
+    #[must_use]
+    pub const fn value_digest(&self) -> Hash {
+        self.value_digest
+    }
+
+    /// Tick from which the assignment is effective.
+    #[must_use]
+    pub const fn effective_tick(&self) -> u64 {
+        self.effective_tick
+    }
+}
+
 /// One draft a Driver emits, with the inputs it declares for that draft.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeclaredOutputV1 {
@@ -382,6 +455,7 @@ impl ObservationSnapshot {
                 )
             },
             verified_prefix_events: None,
+            interventions: Vec::new(),
         }
     }
 }
@@ -451,6 +525,7 @@ pub struct ObservationView<'a> {
     scope: Vec<ProjectionKey>,
     events: Cow<'a, [Event]>,
     verified_prefix_events: Option<Vec<Event>>,
+    interventions: Vec<InterventionInputV1>,
 }
 
 impl ObservationView<'_> {
@@ -465,6 +540,7 @@ impl ObservationView<'_> {
             scope: Vec::new(),
             events: Cow::Borrowed(&[]),
             verified_prefix_events: None,
+            interventions: Vec::new(),
         }
     }
 
@@ -483,6 +559,7 @@ impl ObservationView<'_> {
             scope: Vec::new(),
             events: Cow::Borrowed(&[]),
             verified_prefix_events: None,
+            interventions: Vec::new(),
         }
     }
 
@@ -529,7 +606,11 @@ impl ObservationView<'_> {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len == 0 && self.has_no_events()
+        self.len == 0 && self.has_no_inputs()
+    }
+
+    fn has_no_inputs(&self) -> bool {
+        self.interventions.is_empty() && self.has_no_events()
     }
 
     fn has_no_events(&self) -> bool {
@@ -557,6 +638,22 @@ impl ObservationView<'_> {
         self.verified_prefix_events = Some(events);
         self
     }
+
+    /// The Interventions effective at or before this step that target a field
+    /// this Driver declared, in plan order.
+    ///
+    /// Only the target, the effective Tick and the value digest are visible. A
+    /// Driver that reads one names it with [`DirectInputRefV1::NodeDigest`]
+    /// over [`InterventionInputV1::root`].
+    #[must_use]
+    pub fn interventions(&self) -> &[InterventionInputV1] {
+        &self.interventions
+    }
+
+    pub(crate) fn with_interventions(mut self, interventions: Vec<InterventionInputV1>) -> Self {
+        self.interventions = interventions;
+        self
+    }
 }
 
 impl<'a> ObservationView<'a> {
@@ -574,6 +671,7 @@ impl<'a> ObservationView<'a> {
             scope: Vec::new(),
             events: Cow::Borrowed(events),
             verified_prefix_events: None,
+            interventions: Vec::new(),
         }
     }
     #[must_use]
@@ -593,6 +691,7 @@ impl<'a> ObservationView<'a> {
             scope: Vec::new(),
             events: Cow::Borrowed(&[]),
             verified_prefix_events: None,
+            interventions: Vec::new(),
         }
     }
 }
@@ -686,6 +785,18 @@ pub trait Driver: Send + Sync {
     /// (ADR-021 Revision 4 Decision 1).
     fn event_subscriptions(&self) -> &[Kind] {
         &[]
+    }
+
+    /// Intervention targets this Driver asks to see (default empty).
+    ///
+    /// The host reads this answer once, at registration, and uses only that
+    /// snapshot afterwards. A Driver sees only the Interventions whose schema
+    /// and field it declares. Registration rejects more than
+    /// [`MAX_INTERVENTION_TARGETS_V1`] targets, a field over
+    /// [`MAX_INTERVENTION_TARGET_FIELD_BYTES_V1`] bytes and a duplicate with
+    /// [`crate::PluginCompositionErrorV1::InvalidInterventionTargets`].
+    fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        vec![]
     }
 
     /// Projection states this driver observes (default empty).

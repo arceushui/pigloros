@@ -67,6 +67,7 @@ use pos_runtime::counterfactual::coordinator::{
 };
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::counterfactual::suffix::CounterfactualSuffixRequestV1;
+use pos_runtime::driver::InterventionTargetV1;
 use pos_runtime::{
     DeclaredOutputV1, DirectInputRefV1, Driver, LocalScheduledAdmissionHostV1, ObservationView,
     PluginRegistry, RuntimeError, ScheduledAdmissionStoreV1, StepOutput, TimelineHistorySegment,
@@ -216,15 +217,21 @@ impl Plugin for E2ePlugin {
     }
 }
 
-/// The inputs the declaring Driver names on every draft it emits.
-type Declared = Arc<Mutex<Vec<DirectInputRefV1>>>;
+/// The inputs besides the delivered Interventions that the declaring Driver
+/// names on every draft it emits.
+type Extra = Arc<Mutex<Vec<DirectInputRefV1>>>;
 
-fn locked(declared: &Declared) -> MutexGuard<'_, Vec<DirectInputRefV1>> {
-    declared.lock().unwrap_or_else(PoisonError::into_inner)
+fn locked(extra: &Extra) -> MutexGuard<'_, Vec<DirectInputRefV1>> {
+    extra.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A Driver that emits one draft of its Event type while `emit` is set, and
-/// names the `declared` inputs on the draft when it `declares`.
+/// The field of the Intervention the declaring Driver targets.
+const TARGET_FIELD: &str = "velocity";
+
+/// A Driver that emits one draft of its Event type while `emit` is set. When
+/// it `declares`, it targets the Intervention field, and names every
+/// Intervention it is delivered, while `names` is set, and the `extra` inputs
+/// on the draft.
 struct E2eDriver {
     name: &'static str,
     event_type: &'static str,
@@ -232,23 +239,31 @@ struct E2eDriver {
     verified_prefix: bool,
     emit: Arc<AtomicBool>,
     declares: bool,
-    declared: Declared,
+    names: Arc<AtomicBool>,
+    extra: Extra,
+    targets: Vec<InterventionTargetV1>,
 }
 
 impl E2eDriver {
-    fn declared_inputs(&self) -> Vec<DirectInputRefV1> {
-        if self.declares {
-            locked(&self.declared).clone()
-        } else {
-            Vec::new()
+    fn declared_inputs(&self, observations: &ObservationView<'_>) -> Vec<DirectInputRefV1> {
+        if !self.declares {
+            return Vec::new();
         }
+        let named = self.names.load(Ordering::SeqCst);
+        let roots = observations
+            .interventions()
+            .iter()
+            .filter(|_| named)
+            .map(|input| DirectInputRefV1::NodeDigest {
+                digest: input.root(),
+            });
+        roots.chain(locked(&self.extra).clone()).collect()
     }
 
-    fn declare(&self, drafts: Vec<EventDraft>) -> Vec<DeclaredOutputV1> {
-        let inputs = self.declared_inputs();
+    fn declare(drafts: Vec<EventDraft>, inputs: &[DirectInputRefV1]) -> Vec<DeclaredOutputV1> {
         let declare = |draft| DeclaredOutputV1 {
             draft,
-            direct_inputs: inputs.clone(),
+            direct_inputs: inputs.to_vec(),
         };
         drafts.into_iter().map(declare).collect()
     }
@@ -263,11 +278,19 @@ impl Driver for E2eDriver {
         &self.subscriptions
     }
 
+    fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        self.targets.clone()
+    }
+
     fn requires_verified_event_prefix(&self) -> bool {
         self.verified_prefix
     }
 
-    fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
+    fn step(
+        &mut self,
+        _: TimelineId,
+        observations: ObservationView<'_>,
+    ) -> Result<StepOutput, RuntimeError> {
         let drafts = if self.emit.load(Ordering::SeqCst) {
             vec![EventDraft::new(
                 EntityId::from_ulid(Ulid::from(7_u128)),
@@ -277,7 +300,11 @@ impl Driver for E2eDriver {
         } else {
             Vec::new()
         };
-        Ok(StepOutput::declared(Vec::new(), self.declare(drafts)))
+        let inputs = self.declared_inputs(&observations);
+        Ok(StepOutput::declared(
+            Vec::new(),
+            Self::declare(drafts, &inputs),
+        ))
     }
 }
 
@@ -296,12 +323,14 @@ impl Driver for FaultyDriver {
     }
 }
 
-/// The shared erasure gate, the switch that makes the Drivers emit, and the
-/// inputs the declaring Driver names.
+/// The shared erasure gate, the switch that makes the Drivers emit, the switch
+/// that makes the declaring Driver name the Interventions it is delivered, and
+/// the other inputs it names.
 struct Setup {
     gate: Arc<ErasureContainmentGateV1>,
     emit: Arc<AtomicBool>,
-    declared: Declared,
+    names: Arc<AtomicBool>,
+    extra: Extra,
 }
 
 impl Setup {
@@ -309,7 +338,8 @@ impl Setup {
         Self {
             gate: Arc::new(ErasureContainmentGateV1::new_test_open()),
             emit: Arc::new(AtomicBool::new(true)),
-            declared: Arc::new(Mutex::new(Vec::new())),
+            names: Arc::new(AtomicBool::new(true)),
+            extra: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -321,7 +351,16 @@ impl Setup {
             verified_prefix: spec.verified_prefix,
             emit: Arc::clone(&self.emit),
             declares: spec.declares,
-            declared: Arc::clone(&self.declared),
+            names: Arc::clone(&self.names),
+            extra: Arc::clone(&self.extra),
+            targets: if spec.declares {
+                vec![InterventionTargetV1 {
+                    target_schema_id: factual_event_schema_id(spec.event_type),
+                    target_field: TARGET_FIELD.to_owned(),
+                }]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -358,9 +397,10 @@ impl Setup {
         Ok(owner.clone())
     }
 
-    /// Name `inputs` on every draft the declaring Driver emits from now on.
-    fn declare(&self, inputs: Vec<DirectInputRefV1>) {
-        *locked(&self.declared) = inputs;
+    /// Name `inputs` besides the delivered Interventions on every draft the
+    /// declaring Driver emits from now on.
+    fn name_also(&self, inputs: Vec<DirectInputRefV1>) {
+        *locked(&self.extra) = inputs;
     }
 }
 
@@ -1212,7 +1252,7 @@ fn intervention(tick: u64) -> InterventionV1 {
         intervention_id: [1; 16],
         target_schema_id: factual_event_schema_id(ALPHA_EVENT),
         target_entity_id: "body".to_owned(),
-        target_field: "velocity".to_owned(),
+        target_field: TARGET_FIELD.to_owned(),
         operation: InterventionOperationV1::AssignValue,
         value_digest: [2; 32],
         effective_tick: tick,
@@ -1712,28 +1752,15 @@ fn sqlite_runs_a_history_cut_at_a_tick_boundary_into_a_counterfactual() -> TestR
     end_to_end::<SqliteStore>(CutChoice::Boundary)
 }
 
-/// The Intervention root the declaring Driver names on its drafts.
-fn root_input(plan: &CounterfactualPlanV1) -> TestResult<DirectInputRefV1> {
-    let digest = plan.interventions[0].digest()?;
-    Ok(DirectInputRefV1::NodeDigest {
-        digest: Hash::from_bytes(digest),
-    })
-}
-
-/// A prepared world whose declaring Driver names the Intervention root, and
-/// the registry the Fork runtime holds.
+/// A prepared world and the registry the Fork runtime holds.
 fn ready<B: Backend>(choice: CutChoice) -> TestResult<(Prepared<B>, PluginRegistry)> {
-    hand_over(prepare::<B>(choice)?)
+    Ok(hand_over(prepare::<B>(choice)?))
 }
 
-/// Take the registry the Fork runtime holds, and have the declaring Driver
-/// name the Intervention root.
-fn hand_over<B: Backend>(mut prepared: Prepared<B>) -> TestResult<(Prepared<B>, PluginRegistry)> {
+/// Take the registry the Fork runtime holds.
+fn hand_over<B: Backend>(mut prepared: Prepared<B>) -> (Prepared<B>, PluginRegistry) {
     let registry = std::mem::take(&mut prepared.registry);
-    prepared
-        .setup
-        .declare(vec![root_input(&prepared.host.plan)?]);
-    Ok((prepared, registry))
+    (prepared, registry)
 }
 
 /// Register the Driver whose step always fails.
@@ -1925,7 +1952,7 @@ impl CounterfactualClassifiedSourceResolverV1 for Lender<'_> {
 
 /// Admit and record the suffix on a classified Fork over the factual history.
 fn classified_end_to_end<B: Backend>() -> TestResult {
-    let (prepared, mut registry) = hand_over(prepare_classified::<B>()?)?;
+    let (prepared, mut registry) = hand_over(prepare_classified::<B>()?);
     let authority = prepared.authority.clone().ok_or("no authority")?;
     authority.register(&mut *prepared.store.lock(), prepared.fork, CLASSIFIED_SEED)?;
     let permit = authority.host_permit(&*prepared.store.lock(), prepared.fork)?;
@@ -2175,14 +2202,13 @@ const fn event_above_cut<B: Backend>(prepared: &Prepared<B>) -> DirectInputRefV1
     DirectInputRefV1::CommittedEvent { seq }
 }
 
-/// Admit with a declaring Driver that names the Intervention root and also
-/// the input `extra` gives, for a Fork cut before the parent's last Tick.
+/// Admit with a declaring Driver that names the delivered Intervention and
+/// also the input `extra` gives, for a Fork cut before the parent's last Tick.
 fn admit_reading<B: Backend>(
     extra: fn(&Prepared<B>) -> TestResult<DirectInputRefV1>,
 ) -> TestResult<Admission> {
     let (prepared, mut registry) = ready::<B>(CutChoice::Boundary)?;
-    let inputs = vec![root_input(&prepared.host.plan)?, extra(&prepared)?];
-    prepared.setup.declare(inputs);
+    prepared.setup.name_also(vec![extra(&prepared)?]);
     admit_fresh(&prepared, &mut registry)
 }
 
@@ -2205,17 +2231,34 @@ fn an_event_above_the_cut_is_undeclarable<B: Backend>() -> TestResult {
     Ok(())
 }
 
-/// An Intervention that rides a record no Driver consumes is refused, and
-/// nothing is committed.
-fn an_unconsumed_root_is_refused<B: Backend>() -> TestResult {
-    let mut prepared = prepare::<B>(CutChoice::Head)?;
-    let mut registry = std::mem::take(&mut prepared.registry);
-    let before = committed(&prepared)?;
-    let admission = admit_fresh(&prepared, &mut registry)?;
+/// Admit and take the refusal of an Intervention no Driver consumes, with
+/// nothing committed.
+fn assert_unconsumed_refused<B: Backend>(
+    prepared: &Prepared<B>,
+    registry: &mut PluginRegistry,
+) -> TestResult {
+    let before = committed(prepared)?;
+    let admission = admit_fresh(prepared, registry)?;
     let expected = CounterfactualAdmissionErrorV1::FrontierBindingMismatch;
     assert_eq!(admission.err(), Some(expected));
-    assert_eq!(committed(&prepared)?, before);
+    assert_eq!(committed(prepared)?, before);
     Ok(())
+}
+
+/// An Intervention no Driver targets is refused, and nothing is committed.
+fn an_untargeted_intervention_is_refused<B: Backend>() -> TestResult {
+    let (mut prepared, mut registry) = ready::<B>(CutChoice::Head)?;
+    "heading".clone_into(&mut prepared.host.plan.interventions[0].target_field);
+    prepared.host.plan.plan_digest = prepared.host.plan.digest()?;
+    assert_unconsumed_refused(&prepared, &mut registry)
+}
+
+/// An Intervention a Driver is delivered and does not name is refused, and
+/// nothing is committed.
+fn an_unnamed_intervention_is_refused<B: Backend>() -> TestResult {
+    let (prepared, mut registry) = ready::<B>(CutChoice::Head)?;
+    prepared.setup.names.store(false, Ordering::SeqCst);
+    assert_unconsumed_refused(&prepared, &mut registry)
 }
 
 /// A node at the cut resolves.
@@ -2307,13 +2350,23 @@ fn sqlite_refuses_an_event_above_the_cut() -> TestResult {
 }
 
 #[test]
-fn memory_refuses_a_root_no_driver_consumes() -> TestResult {
-    an_unconsumed_root_is_refused::<MemoryStore>()
+fn memory_refuses_an_intervention_no_driver_targets() -> TestResult {
+    an_untargeted_intervention_is_refused::<MemoryStore>()
 }
 
 #[test]
-fn sqlite_refuses_a_root_no_driver_consumes() -> TestResult {
-    an_unconsumed_root_is_refused::<SqliteStore>()
+fn sqlite_refuses_an_intervention_no_driver_targets() -> TestResult {
+    an_untargeted_intervention_is_refused::<SqliteStore>()
+}
+
+#[test]
+fn memory_refuses_an_intervention_a_driver_does_not_name() -> TestResult {
+    an_unnamed_intervention_is_refused::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_refuses_an_intervention_a_driver_does_not_name() -> TestResult {
+    an_unnamed_intervention_is_refused::<SqliteStore>()
 }
 
 #[test]
