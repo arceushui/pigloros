@@ -32,6 +32,8 @@ provenance_files=(
   deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt
   deploy/nixos/dev-trust/root-hash-untrusted-dev-test.key
   deploy/nixos/dev-trust/fixture-reviewer-dev-test.key
+  deploy/nixos/dev-trust/evidence-reviewer-dev-test.id
+  deploy/nixos/dev-trust/evidence-reviewer-dev-test.pub
   deploy/sysctl.d/60-piglor-sandbox.conf
   crates/pos-conformance/tests/vectors/provider-cases-v1.json
 )
