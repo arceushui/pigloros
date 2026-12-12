@@ -1062,7 +1062,7 @@ mod tests {
                 })
         })
         .await?;
-        let transport = SystemdTransientUnitTransport { connection: client };
+        let transport = SystemdTransientUnitTransport::over(client);
         let started = started()?;
         let observed = transport.read_unit_result(&started, INVOCATION).await;
         Ok(observed)
@@ -1088,7 +1088,7 @@ mod tests {
                 })
         })
         .await?;
-        let transport = SystemdTransientUnitTransport { connection: client };
+        let transport = SystemdTransientUnitTransport::over(client);
         let started = started()?;
         let observed = transport.read_stop_post(&started, INVOCATION).await;
         Ok(observed)
@@ -1269,7 +1269,7 @@ mod tests {
                 .serve_at(UNIT_PATH, service)
         })
         .await?;
-        let transport = SystemdTransientUnitTransport { connection: client };
+        let transport = SystemdTransientUnitTransport::over(client);
         let observed = transport.read_stop_post(&started()?, INVOCATION).await;
         assert!(matches!(
             observed,
@@ -1281,11 +1281,32 @@ mod tests {
         Ok(())
     }
 
+    /// Attempts that end together take their terminal captures one at a
+    /// time over the runtime's connection, so none spends its 1 s budget
+    /// contending with another (the QEMU `concurrent-attempts` flake).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn clones_of_a_transport_share_one_terminal_capture_turn() -> TestResult {
+        let (_server, client) = peer_connections(|server| server).await?;
+        let transport = SystemdTransientUnitTransport::over(client);
+        let other = transport.clone();
+        let held = transport.capture_turn().await;
+        assert!(held.is_some());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), other.capture_turn())
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert!(other.capture_turn().await.is_some());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_stop_post_read_needs_the_service_interface_after_the_unit_state() -> TestResult {
         let (_server, client) =
             peer_connections(|server| server.serve_at(UNIT_PATH, stopping())).await?;
-        let transport = SystemdTransientUnitTransport { connection: client };
+        let transport = SystemdTransientUnitTransport::over(client);
         assert!(transport
             .read_stop_post(&started()?, INVOCATION)
             .await
@@ -1298,7 +1319,7 @@ mod tests {
         unit: UnitFixture,
     ) -> TestResult<Result<Option<crate::RunningTimeoutWitness>, SystemdUnitResultError>> {
         let (_server, client) = peer_connections(|server| server.serve_at(UNIT_PATH, unit)).await?;
-        let transport = SystemdTransientUnitTransport { connection: client };
+        let transport = SystemdTransientUnitTransport::over(client);
         let started = started()?;
         let witness = transport
             .read_running_timeout_witness(&started, INVOCATION)
@@ -1367,7 +1388,7 @@ mod tests {
         clock: impl Fn() -> std::io::Result<u64>,
     ) -> TestResult<Result<Option<crate::RunningTimeoutWitness>, SystemdUnitResultError>> {
         let (_server, client) = peer_connections(|server| server.serve_at(UNIT_PATH, unit)).await?;
-        let transport = SystemdTransientUnitTransport { connection: client };
+        let transport = SystemdTransientUnitTransport::over(client);
         let properties = transport.attempt_properties(&started()?).await;
         let witness = runtime_timeout::running_witness(properties, INVOCATION, clock).await;
         Ok(witness)
@@ -1865,7 +1886,7 @@ mod tests {
                 .serve_at(UNIT_PATH, ServiceFixture::new("success", CLD_EXITED, 0))
         })
         .await?;
-        let transport = SystemdTransientUnitTransport { connection: client };
+        let transport = SystemdTransientUnitTransport::over(client);
         let mut other = started()?;
         other.unit_path = OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/other")?;
         assert_property(

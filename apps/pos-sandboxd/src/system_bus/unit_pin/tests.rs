@@ -287,7 +287,7 @@ impl Fixture {
         Ok(Self {
             bus,
             _server: server,
-            transport: SystemdTransientUnitTransport { connection: client },
+            transport: SystemdTransientUnitTransport::over(client),
             started: verified_start()?,
             cgroup,
             directory,
@@ -774,7 +774,7 @@ async fn an_unreadable_control_process_is_none() -> TestResult {
 async fn a_silent_manager_leaves_the_control_process_unreadable() -> TestResult {
     let unit = TransientServiceUnitName::from_attempt_id([1; 16])?;
     let (_server, client) = peer_connections(|server| server).await?;
-    let unserved = SystemdTransientUnitTransport { connection: client };
+    let unserved = SystemdTransientUnitTransport::over(client);
     let started = Instant::now();
     let read = tokio::time::timeout(
         Duration::from_secs(5),
@@ -791,7 +791,7 @@ async fn a_silent_manager_leaves_the_control_process_unreadable() -> TestResult 
 async fn a_silent_manager_fails_the_release_of_the_pin() -> TestResult {
     let unit = TransientServiceUnitName::from_attempt_id([1; 16])?;
     let (_server, client) = peer_connections(|server| server).await?;
-    let unserved = SystemdTransientUnitTransport { connection: client };
+    let unserved = SystemdTransientUnitTransport::over(client);
     let started = Instant::now();
     let released = tokio::time::timeout(
         Duration::from_secs(5),

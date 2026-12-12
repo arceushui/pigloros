@@ -1113,11 +1113,14 @@ async fn runtime_timeout_keeps_the_release_witness_when_a_helper_read_crosses_en
     let entered_at = release_result?;
     assert!(entered_at < enforcement + Duration::from_millis(25));
     let TerminalCaptureDecision {
+        turn,
         deadlines,
         capture,
         running,
         watchdog_kill,
     } = decision;
+    assert!(turn.is_some());
+    drop(turn);
     let (capture, capture_cutoff) = capture?;
     assert_eq!(watchdog_kill, Some(true));
     let running = running.ok_or("the release-time running witness was lost")?;
