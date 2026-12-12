@@ -9,15 +9,21 @@
 //! generation 2 is admitted through `RecordedFrontierSourceV1`, which must
 //! derive the same graph digest from the store alone. The frontier is derived
 //! by `pos-time`; this file builds no `OwnerFrontierV1`.
+//!
+//! A second set of tests replaces the test-only stager with the registry-backed
+//! one: the registered Drivers, restored on the Fork, step against the prefix
+//! the Fork inherits and declare their own steps and inputs, and the seam
+//! records the graph.
 
 use std::cmp::Ordering as Order;
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pos_conformance::counterfactual::dependency::{
     DependencyClassificationRuleV1, DependencyTickRangeV1, InputDependencyV1,
 };
+use pos_conformance::counterfactual::frontier_artifacts::UnknownEdgeCoordinateV1;
 use pos_conformance::counterfactual::plan::{
     CounterfactualPlanV1, FrozenArtifactDescriptorV1, PlanExecutionProfileRefV1,
     PlanTrustPolicyRefV1,
@@ -41,15 +47,17 @@ use pos_core::{
     DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1,
     EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
     ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore, FactualCutV1,
-    FactualHeadV1, FactualHostOwnerV1, FactualNodeKeyV1, FactualOwnerIdV1, FactualPrefixReadPortV1,
-    ForkGenerationV1, Hash, Kind, PipelineDraftBatchV1, Plugin, PluginId,
-    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
-    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1,
-    Timeline, TimelineId, TimelineMeta, FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1,
+    FactualDependencyErrorV1, FactualHeadV1, FactualHostOwnerV1, FactualNodeKeyV1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAdmissionOperationResultV1, ForkGenerationV1,
+    Hash, Kind, PipelineDraftBatchV1, Plugin, PluginId, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
+    ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1, Timeline, TimelineId,
+    TimelineMeta, FACTUAL_HISTORY_SCHEMA_ID_V1, FACTUAL_PREFIX_SCHEMA_ID_V1,
     FACTUAL_STEP_SCHEMA_ID_V1,
 };
 use pos_runtime::counterfactual::coordinator::{
-    CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
+    CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1,
+    CounterfactualClassifiedSourceResolverV1, CounterfactualCoordinatorV1,
     CounterfactualDeclaringTickStagerV1, CounterfactualForkAppendAuthorityV1,
     CounterfactualFrontierDerivationV1, CounterfactualFrontierSourceV1,
     CounterfactualFrozenArtifactsV1, CounterfactualHostPreflightV1,
@@ -57,15 +65,17 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualTickInputsV1, FrozenArtifactAvailabilityV1, GenericForksOnlyV1,
     InterventionDecisionV1,
 };
+use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::counterfactual::suffix::CounterfactualSuffixRequestV1;
 use pos_runtime::{
-    Driver, LocalScheduledAdmissionHostV1, ObservationView, PluginRegistry, RuntimeError,
-    ScheduledAdmissionStoreV1, StepOutput, TimelineHistorySegment,
+    DeclaredOutputV1, DirectInputRefV1, Driver, LocalScheduledAdmissionHostV1, ObservationView,
+    PluginRegistry, RuntimeError, ScheduledAdmissionStoreV1, StepOutput, TimelineHistorySegment,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
 use pos_store::{
-    ClassifiedCounterfactualErrorV1, ClassifiedCounterfactualStorePortV1, ClassifiedTickAuthorityV1,
+    ClassifiedCounterfactualErrorV1, ClassifiedCounterfactualStorePortV1,
+    ClassifiedProvenanceErrorV1, ClassifiedTickAuthorityV1, ForkAppendSourcePermitV1,
 };
 use pos_time::counterfactual::dependency_graph::{
     DependencyGraphBoundsV1 as Bounds, DependencyGraphNodeOriginV1 as Origin,
@@ -74,6 +84,9 @@ use pos_time::counterfactual::dependency_graph::{
 use pos_time::counterfactual::frontier_source::RecordedFrontierSourceV1;
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
 use ulid::Ulid;
+
+#[path = "../../../crates/pos-store/tests/support/classified_fork_fixture.rs"]
+pub mod classified;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Declaration = (Vec<DependencyNodeRecordV1>, Vec<DependencyEdgeRecordV1>);
@@ -84,6 +97,8 @@ type OwnerFrontiers = BTreeMap<String, (u64, u32, u32, Vec<[u8; 32]>)>;
 const ALPHA_EVENT: &str = "agent.e2e.alpha";
 const BETA_EVENT: &str = "agent.e2e.beta";
 const GAMMA_EVENT: &str = "agent.e2e.gamma";
+const DELTA_EVENT: &str = "agent.e2e.delta";
+const FAULTY_EVENT: &str = "agent.e2e.faulty";
 const INPUT_EVENT: &str = "agent.e2e.input";
 const INTERVENTION_OWNER: &str = "intervention";
 const HISTORY_OWNER: &str = FactualHostOwnerV1::History.as_str();
@@ -104,6 +119,8 @@ const ENDOGENOUS_AUTHORIZATION: [u8; 32] = [0x72; 32];
 const NODE_PROVENANCE: [u8; 32] = [0x71; 32];
 const EDGE_PROVENANCE: [u8; 32] = [0x73; 32];
 const NODE_CONTENT: Hash = Hash::from_bytes([0x5a; 32]);
+/// The operation seed of the classified Fork's admission.
+const CLASSIFIED_SEED: u8 = 0x31;
 const REVOCATION_EPOCH: u64 = 7;
 const ERASURE_EPOCH: u64 = 8;
 const FRONTIER_ID: [u8; 16] = [0x81; 16];
@@ -121,6 +138,7 @@ struct Spec {
     event_type: &'static str,
     subscriptions: &'static [&'static str],
     verified_prefix: bool,
+    declares: bool,
 }
 
 /// The Drivers in schedule order: `alpha` reads the external input, `beta`
@@ -133,6 +151,7 @@ const SPECS: [Spec; 3] = [
         event_type: ALPHA_EVENT,
         subscriptions: &[INPUT_EVENT],
         verified_prefix: false,
+        declares: true,
     },
     Spec {
         plugin: 0x6102,
@@ -140,6 +159,7 @@ const SPECS: [Spec; 3] = [
         event_type: BETA_EVENT,
         subscriptions: &[ALPHA_EVENT],
         verified_prefix: false,
+        declares: false,
     },
     Spec {
         plugin: 0x6103,
@@ -147,8 +167,29 @@ const SPECS: [Spec; 3] = [
         event_type: GAMMA_EVENT,
         subscriptions: &[],
         verified_prefix: true,
+        declares: false,
     },
 ];
+
+/// A Driver registered on the Fork runtime only: it has no recorded step node.
+const DELTA: Spec = Spec {
+    plugin: 0x6104,
+    name: "delta",
+    event_type: DELTA_EVENT,
+    subscriptions: &[],
+    verified_prefix: false,
+    declares: false,
+};
+
+/// A Driver registered on the Fork runtime only: its step always fails.
+const FAULTY: Spec = Spec {
+    plugin: 0x6105,
+    name: "faulty",
+    event_type: FAULTY_EVENT,
+    subscriptions: &[],
+    verified_prefix: false,
+    declares: false,
+};
 
 struct E2ePlugin {
     id: PluginId,
@@ -175,13 +216,42 @@ impl Plugin for E2ePlugin {
     }
 }
 
-/// A Driver that emits one draft of its Event type while `emit` is set.
+/// The inputs the declaring Driver names on every draft it emits.
+type Declared = Arc<Mutex<Vec<DirectInputRefV1>>>;
+
+fn locked(declared: &Declared) -> MutexGuard<'_, Vec<DirectInputRefV1>> {
+    declared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A Driver that emits one draft of its Event type while `emit` is set, and
+/// names the `declared` inputs on the draft when it `declares`.
 struct E2eDriver {
     name: &'static str,
     event_type: &'static str,
     subscriptions: Vec<Kind>,
     verified_prefix: bool,
     emit: Arc<AtomicBool>,
+    declares: bool,
+    declared: Declared,
+}
+
+impl E2eDriver {
+    fn declared_inputs(&self) -> Vec<DirectInputRefV1> {
+        if self.declares {
+            locked(&self.declared).clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn declare(&self, drafts: Vec<EventDraft>) -> Vec<DeclaredOutputV1> {
+        let inputs = self.declared_inputs();
+        let declare = |draft| DeclaredOutputV1 {
+            draft,
+            direct_inputs: inputs.clone(),
+        };
+        drafts.into_iter().map(declare).collect()
+    }
 }
 
 impl Driver for E2eDriver {
@@ -207,14 +277,31 @@ impl Driver for E2eDriver {
         } else {
             Vec::new()
         };
-        Ok(StepOutput::new(drafts))
+        Ok(StepOutput::declared(Vec::new(), self.declare(drafts)))
     }
 }
 
-/// The shared erasure gate and the switch that makes the Drivers emit.
+/// A Driver whose step always fails.
+struct FaultyDriver;
+
+impl Driver for FaultyDriver {
+    fn name(&self) -> &'static str {
+        FAULTY.name
+    }
+
+    fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
+        Err(RuntimeError::NoDriver {
+            name: FAULTY.name.to_owned(),
+        })
+    }
+}
+
+/// The shared erasure gate, the switch that makes the Drivers emit, and the
+/// inputs the declaring Driver names.
 struct Setup {
     gate: Arc<ErasureContainmentGateV1>,
     emit: Arc<AtomicBool>,
+    declared: Declared,
 }
 
 impl Setup {
@@ -222,7 +309,31 @@ impl Setup {
         Self {
             gate: Arc::new(ErasureContainmentGateV1::new_test_open()),
             emit: Arc::new(AtomicBool::new(true)),
+            declared: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn driver(&self, spec: &Spec) -> E2eDriver {
+        E2eDriver {
+            name: spec.name,
+            event_type: spec.event_type,
+            subscriptions: spec.subscriptions.iter().copied().map(Kind::new).collect(),
+            verified_prefix: spec.verified_prefix,
+            emit: Arc::clone(&self.emit),
+            declares: spec.declares,
+            declared: Arc::clone(&self.declared),
+        }
+    }
+
+    /// Register `driver` under the Plugin `spec` names.
+    fn register(registry: &mut PluginRegistry, spec: &Spec, driver: Box<dyn Driver>) -> TestResult {
+        let plugin = E2ePlugin {
+            id: PluginId::from_ulid(Ulid::from(spec.plugin)),
+            name: spec.name,
+            event_type: spec.event_type,
+        };
+        registry.register_generated(&plugin, None, Some(driver))?;
+        Ok(())
     }
 
     /// A registry of the same Drivers under the same Plugin IDs, so every
@@ -231,40 +342,77 @@ impl Setup {
         let gate: Arc<ErasureContainmentGateV1> = Arc::clone(&self.gate);
         let mut registry = PluginRegistry::new().with_erasure_gate(gate);
         for spec in &SPECS {
-            let plugin = E2ePlugin {
-                id: PluginId::from_ulid(Ulid::from(spec.plugin)),
-                name: spec.name,
-                event_type: spec.event_type,
-            };
-            let driver = E2eDriver {
-                name: spec.name,
-                event_type: spec.event_type,
-                subscriptions: spec.subscriptions.iter().copied().map(Kind::new).collect(),
-                verified_prefix: spec.verified_prefix,
-                emit: Arc::clone(&self.emit),
-            };
-            registry.register_generated(&plugin, None, Some(Box::new(driver)))?;
+            Self::register(&mut registry, spec, Box::new(self.driver(spec)))?;
         }
         registry.compose_non_participant_drivers()?;
         Ok(registry)
     }
+
+    /// Register the Driver `spec` names after the registry was restored, and
+    /// return its owner ID.
+    fn add(&self, registry: &mut PluginRegistry, spec: &Spec) -> TestResult<FactualOwnerIdV1> {
+        Self::register(registry, spec, Box::new(self.driver(spec)))?;
+        registry.compose_non_participant_drivers()?;
+        let owners = registry.factual_owner_ids();
+        let (_, owner) = owners.last().ok_or("the Driver has no owner")?;
+        Ok(owner.clone())
+    }
+
+    /// Name `inputs` on every draft the declaring Driver emits from now on.
+    fn declare(&self, inputs: Vec<DirectInputRefV1>) {
+        *locked(&self.declared) = inputs;
+    }
 }
 
-struct Shared<B>(Arc<Mutex<B>>);
+/// How a Fork of the store is made: the hook replaces the store's own `fork`.
+type ForkHook<B> =
+    Arc<dyn Fn(&mut B, TimelineId, Seq) -> Result<Timeline, CoreError> + Send + Sync>;
+
+struct Shared<B> {
+    store: Arc<Mutex<B>>,
+    commits: Arc<AtomicUsize>,
+    fork_hook: Option<ForkHook<B>>,
+}
 
 impl<B> Clone for Shared<B> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self {
+            store: Arc::clone(&self.store),
+            commits: Arc::clone(&self.commits),
+            fork_hook: self.fork_hook.clone(),
+        }
     }
 }
 
 impl<B> Shared<B> {
     fn new(store: B) -> Self {
-        Self(Arc::new(Mutex::new(store)))
+        let commits = Arc::new(AtomicUsize::new(0));
+        Self {
+            store: Arc::new(Mutex::new(store)),
+            commits,
+            fork_hook: None,
+        }
+    }
+
+    /// The same store, whose Forks are made by `hook`.
+    fn forking(mut self, hook: ForkHook<B>) -> Self {
+        self.fork_hook = Some(hook);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, B> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lock the store for a call that commits, and count the call.
+    fn lock_for_commit(&self) -> MutexGuard<'_, B> {
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        self.lock()
+    }
+
+    /// The commit calls the store has received.
+    fn commits(&self) -> usize {
+        self.commits.load(Ordering::SeqCst)
     }
 }
 
@@ -300,7 +448,10 @@ impl<B: EventStore> EventStore for Shared<B> {
     }
 
     fn fork(&mut self, parent: TimelineId, at_seq: Seq, name: &str) -> Result<Timeline, CoreError> {
-        self.lock().fork(parent, at_seq, name)
+        self.fork_hook.as_ref().map_or_else(
+            || self.lock().fork(parent, at_seq, name),
+            |hook| hook(&mut self.lock(), parent, at_seq),
+        )
     }
 
     fn list_timelines(&self) -> Result<Vec<Timeline>, CoreError> {
@@ -329,7 +480,8 @@ impl<B: CounterfactualStorePortV1> CounterfactualStorePortV1 for Shared<B> {
         &mut self,
         command: &CounterfactualInvalidationCommandV1,
     ) -> Result<CounterfactualInvalidationOutcomeV1, StoreError> {
-        self.lock().commit_counterfactual_invalidation(command)
+        self.lock_for_commit()
+            .commit_counterfactual_invalidation(command)
     }
 
     fn append_counterfactual_tick(
@@ -338,7 +490,7 @@ impl<B: CounterfactualStorePortV1> CounterfactualStorePortV1 for Shared<B> {
         expected: &CounterfactualBasisV1,
         drafts: &PipelineDraftBatchV1,
     ) -> Result<CounterfactualTickOutcomeV1, StoreError> {
-        self.lock()
+        self.lock_for_commit()
             .append_counterfactual_tick(fork, expected, drafts)
     }
 
@@ -377,7 +529,7 @@ impl<B: CounterfactualDependencyRecordingPortV1> CounterfactualDependencyRecordi
         command: &CounterfactualInvalidationCommandV1,
         record: &TickDependencyRecordV1,
     ) -> Result<CounterfactualInvalidationOutcomeV1, StoreError> {
-        self.lock()
+        self.lock_for_commit()
             .commit_counterfactual_invalidation_with_dependencies(command, record)
     }
 
@@ -388,7 +540,7 @@ impl<B: CounterfactualDependencyRecordingPortV1> CounterfactualDependencyRecordi
         drafts: &PipelineDraftBatchV1,
         record: &TickDependencyRecordV1,
     ) -> Result<CounterfactualTickOutcomeV1, StoreError> {
-        self.lock()
+        self.lock_for_commit()
             .append_counterfactual_tick_with_dependencies(fork, expected, drafts, record)
     }
 }
@@ -401,7 +553,7 @@ impl<B: ClassifiedCounterfactualStorePortV1> ClassifiedCounterfactualStorePortV1
         authority: &ClassifiedTickAuthorityV1<'_>,
         base: Hash,
     ) -> Result<CounterfactualInvalidationOutcomeV1, ClassifiedCounterfactualErrorV1> {
-        self.lock()
+        self.lock_for_commit()
             .commit_classified_counterfactual_invalidation(command, record, authority, base)
     }
 
@@ -414,7 +566,7 @@ impl<B: ClassifiedCounterfactualStorePortV1> ClassifiedCounterfactualStorePortV1
         authority: &ClassifiedTickAuthorityV1<'_>,
         base: Hash,
     ) -> Result<CounterfactualTickOutcomeV1, ClassifiedCounterfactualErrorV1> {
-        self.lock()
+        self.lock_for_commit()
             .append_classified_counterfactual_tick(fork, expected, drafts, record, authority, base)
     }
 }
@@ -502,6 +654,7 @@ trait Backend:
     + ClassifiedCounterfactualStorePortV1
     + CounterfactualDependencyReadPortV1
     + FactualPrefixReadPortV1
+    + classified::Host
     + Sized
 {
     fn open(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<Self>;
@@ -633,10 +786,11 @@ fn factual_history<B: Backend>(store: &mut B, setup: &Setup) -> TestResult<Histo
 struct ForkRuntime {
     fork: TimelineId,
     owners: Vec<FactualOwnerIdV1>,
+    registry: PluginRegistry,
 }
 
-fn fork_runtime<B: Backend>(
-    store: &mut B,
+fn fork_runtime<S: EventStore + FactualPrefixReadPortV1>(
+    store: &mut S,
     setup: &Setup,
     history: &History,
     cut: FactualHeadV1,
@@ -654,6 +808,7 @@ fn fork_runtime<B: Backend>(
     Ok(ForkRuntime {
         fork: fork.id(),
         owners,
+        registry: runtime,
     })
 }
 
@@ -1046,6 +1201,7 @@ impl CounterfactualDeclaringTickStagerV1 for ProvisionalTickStager {
             drafts,
             nodes,
             edges,
+            steps: Vec::new(),
         })
     }
 }
@@ -1206,6 +1362,9 @@ struct Prepared<B> {
     lanes: Vec<Lane>,
     history: History,
     cut: FactualHeadV1,
+    registry: PluginRegistry,
+    setup: Setup,
+    authority: Option<Arc<classified::Authority>>,
 }
 
 /// Run the factual history, cut it, restore the Fork runtime, and build the
@@ -1216,7 +1375,53 @@ fn prepare<B: Backend>(choice: CutChoice) -> TestResult<Prepared<B>> {
     let history = factual_history(&mut store, &setup)?;
     let cut = history.cut(choice);
     let runtime = fork_runtime(&mut store, &setup, &history, cut)?;
-    let store = Shared::new(store);
+    assemble(Shared::new(store), (setup, history, cut), runtime, None)
+}
+
+/// The same, with a Fork admitted as a classified Fork at the head of the
+/// factual history.
+fn prepare_classified<B: Backend>() -> TestResult<Prepared<B>> {
+    let setup = Setup::new();
+    let mut store = B::open(&setup.gate)?;
+    let history = factual_history(&mut store, &setup)?;
+    let cut = history.cut(CutChoice::Head);
+    let authority = Arc::new(classified::Authority::open(&mut store)?);
+    let hook: ForkHook<B> = {
+        let authority = Arc::clone(&authority);
+        Arc::new(move |store, parent, at| classified_fork(&authority, store, parent, at))
+    };
+    let mut store = Shared::new(store).forking(hook);
+    let runtime = fork_runtime(&mut store, &setup, &history, cut)?;
+    assemble(store, (setup, history, cut), runtime, Some(authority))
+}
+
+/// Admit the Fork of `parent` at `at` through the Fork admission authority.
+fn classified_fork<B: Backend>(
+    authority: &classified::Authority,
+    store: &mut B,
+    parent: TimelineId,
+    at: Seq,
+) -> Result<Timeline, CoreError> {
+    let storage = |error: Box<dyn std::error::Error>| CoreError::Storage(error.to_string());
+    let admitted = authority
+        .fork(store, parent, at.as_u64(), CLASSIFIED_SEED)
+        .map_err(storage)?;
+    let Ok(ForkAdmissionOperationResultV1::Fork(receipt)) = admitted else {
+        return Err(CoreError::Storage("the Fork was not admitted".to_owned()));
+    };
+    let child = receipt.child_id;
+    store
+        .get_timeline(child)?
+        .ok_or(CoreError::TimelineNotFound(child))
+}
+
+/// What the Fork reads of the prefix, and the plan and graph built from it.
+fn assemble<B: Backend>(
+    store: Shared<B>,
+    (setup, history, cut): (Setup, History, FactualHeadV1),
+    runtime: ForkRuntime,
+    authority: Option<Arc<classified::Authority>>,
+) -> TestResult<Prepared<B>> {
     let prefix = resolve_prefix(&store, &runtime, cut)?;
     let host = plan_for_cut(history.root, cut)?;
     let lanes = build_lanes(&runtime, &prefix);
@@ -1229,6 +1434,9 @@ fn prepare<B: Backend>(choice: CutChoice) -> TestResult<Prepared<B>> {
         lanes,
         history,
         cut,
+        registry: runtime.registry,
+        setup,
+        authority,
     })
 }
 
@@ -1502,4 +1710,628 @@ fn sqlite_runs_a_history_cut_at_the_head_into_a_counterfactual() -> TestResult {
 #[test]
 fn sqlite_runs_a_history_cut_at_a_tick_boundary_into_a_counterfactual() -> TestResult {
     end_to_end::<SqliteStore>(CutChoice::Boundary)
+}
+
+/// The Intervention root the declaring Driver names on its drafts.
+fn root_input(plan: &CounterfactualPlanV1) -> TestResult<DirectInputRefV1> {
+    let digest = plan.interventions[0].digest()?;
+    Ok(DirectInputRefV1::NodeDigest {
+        digest: Hash::from_bytes(digest),
+    })
+}
+
+/// A prepared world whose declaring Driver names the Intervention root, and
+/// the registry the Fork runtime holds.
+fn ready<B: Backend>(choice: CutChoice) -> TestResult<(Prepared<B>, PluginRegistry)> {
+    hand_over(prepare::<B>(choice)?)
+}
+
+/// Take the registry the Fork runtime holds, and have the declaring Driver
+/// name the Intervention root.
+fn hand_over<B: Backend>(mut prepared: Prepared<B>) -> TestResult<(Prepared<B>, PluginRegistry)> {
+    let registry = std::mem::take(&mut prepared.registry);
+    prepared
+        .setup
+        .declare(vec![root_input(&prepared.host.plan)?]);
+    Ok((prepared, registry))
+}
+
+/// Register the Driver whose step always fails.
+fn add_faulty(registry: &mut PluginRegistry) -> TestResult {
+    Setup::register(registry, &FAULTY, Box::new(FaultyDriver))?;
+    registry.compose_non_participant_drivers()?;
+    Ok(())
+}
+
+/// The plan with the unknown-edge fallback requested.
+fn use_fallback(host: &mut Host) -> TestResult {
+    host.plan.unknown_edge_policy = UnknownEdgePolicyV1::FullSuffixFromCut;
+    host.plan.plan_digest = host.plan.digest()?;
+    Ok(())
+}
+
+/// The nodes the Drivers declare when each Driver names only the Intervention
+/// root, and consumes its own previous step node.
+fn driver_declared_graph(
+    fork: TimelineId,
+    lanes: &[Lane],
+    steps: Vec<Source>,
+    plan: &CounterfactualPlanV1,
+) -> TestResult<Graph> {
+    let mut graph = Graph::default();
+    let seed = vec![graph.intervention(&plan.interventions[0])?];
+    let mut carry = Carry {
+        steps,
+        outputs: Vec::new(),
+    };
+    for tick in plan.first_tick..=plan.horizon_tick {
+        let given = TickInputs {
+            tick,
+            forwarded: &[],
+            seed: &seed,
+        };
+        carry = Carry {
+            outputs: Vec::new(),
+            ..provisional_tick(&mut graph, fork, lanes, &carry, &given)
+        };
+    }
+    Ok(graph.canonical())
+}
+
+impl<B: Backend> Prepared<B> {
+    /// The graph the Drivers declare, from the step nodes the Fork inherits.
+    fn declared_graph(&self) -> TestResult<Graph> {
+        let mut steps = Vec::new();
+        for lane in &self.lanes {
+            let owner = FactualOwnerIdV1::new(lane.owner.clone());
+            let step = self.store.last_step_node(self.fork, &owner)?;
+            steps.push(committed_source(&step.ok_or("an owner has no step node")?));
+        }
+        driver_declared_graph(self.fork, &self.lanes, steps, &self.host.plan)
+    }
+
+    /// The composite source over the recorded prefix and `graph`.
+    fn reference_source(&self, graph: &Graph) -> PrefixSeededFrontierSourceV1<Shared<B>> {
+        PrefixSeededFrontierSourceV1::new(
+            self.store.clone(),
+            graph.nodes.clone(),
+            graph.edges.clone(),
+            BOUNDS,
+        )
+    }
+}
+
+/// A stager over the Fork runtime's registry and the prefix the Fork reads.
+fn registry_stager<'r, B: Backend>(
+    prepared: &Prepared<B>,
+    registry: &'r mut PluginRegistry,
+) -> TestResult<RegistryBackedStagerV1<'r>> {
+    let ancestry = fork_ancestry(&prepared.store, prepared.fork)?;
+    let through = prepared.cut.last_seq;
+    let range = SeqRange::bounded(Seq::from_u64(1), through);
+    let events = prepared.store.read(prepared.history.root, range)?;
+    Ok(RegistryBackedStagerV1::new(
+        registry,
+        prepared.fork,
+        ancestry,
+        through,
+        events,
+    ))
+}
+
+type Admission = Result<CounterfactualGenerationReceiptV1, CounterfactualAdmissionErrorV1>;
+
+/// Publish the facts of the graph `reference` and admit generation 1 with the
+/// registry-backed stager.
+fn try_admit<B: Backend>(
+    prepared: &Prepared<B>,
+    registry: &mut PluginRegistry,
+    reference: &Graph,
+    coordinator: &mut CounterfactualCoordinatorV1<Shared<B>>,
+    (append, resolver): (
+        CounterfactualForkAppendAuthorityV1,
+        &mut impl CounterfactualClassifiedSourceResolverV1,
+    ),
+) -> TestResult<Admission> {
+    let plan = &prepared.host.plan;
+    let mut source = prepared.reference_source(reference);
+    let facts = CounterfactualFactsV1 {
+        plan_digest: Hash::from_bytes(plan.plan_digest),
+        dependency_graph_digest: Hash::from_bytes(source.recorded_graph_digest(plan)?),
+        trust_epoch: prepared.host.snapshot.epoch,
+        revocation_epoch: REVOCATION_EPOCH,
+        erasure_epoch: ERASURE_EPOCH,
+    };
+    let mut publisher = prepared.store.clone();
+    publisher.publish_counterfactual_facts(prepared.fork, facts)?;
+    let mut stager = registry_stager(prepared, registry)?;
+    let request = CounterfactualAdmissionRequestV1 {
+        fork_append_authority: append,
+        ..admission_request(&prepared.host, prepared.fork)
+    };
+    Ok(coordinator.admit(&request, &Authority, &mut source, &mut stager, resolver))
+}
+
+/// Admit generation 1 over the graph the Drivers declare.
+fn admit_fresh<B: Backend>(
+    prepared: &Prepared<B>,
+    registry: &mut PluginRegistry,
+) -> TestResult<Admission> {
+    let reference = prepared.declared_graph()?;
+    let mut coordinator = CounterfactualCoordinatorV1::new(prepared.store.clone());
+    let route = (
+        CounterfactualForkAppendAuthorityV1::Generic,
+        &mut GenericForksOnlyV1,
+    );
+    try_admit(prepared, registry, &reference, &mut coordinator, route)
+}
+
+/// Record the suffix of `receipt` with the registry-backed stager.
+fn run_suffix<B: Backend>(
+    prepared: &Prepared<B>,
+    registry: &mut PluginRegistry,
+    coordinator: &mut CounterfactualCoordinatorV1<Shared<B>>,
+    receipt: CounterfactualGenerationReceiptV1,
+    (append, resolver): (
+        CounterfactualForkAppendAuthorityV1,
+        &mut impl CounterfactualClassifiedSourceResolverV1,
+    ),
+) -> TestResult {
+    let mut stager = registry_stager(prepared, registry)?;
+    let request = CounterfactualSuffixRequestV1 {
+        fork_append_authority: append,
+        ..suffix_request(&prepared.host.plan, receipt)
+    };
+    let run = coordinator.recompute_suffix(&request, &mut stager, resolver)?;
+    assert_eq!(run.failure, None);
+    Ok(())
+}
+
+/// Admit generation 1 and record the suffix with the registry-backed stager.
+fn record_declared<B: Backend>(
+    prepared: &Prepared<B>,
+    registry: &mut PluginRegistry,
+    reference: &Graph,
+) -> TestResult {
+    let mut coordinator = CounterfactualCoordinatorV1::new(prepared.store.clone());
+    let generic = CounterfactualForkAppendAuthorityV1::Generic;
+    let route = (generic, &mut GenericForksOnlyV1);
+    let receipt = try_admit(prepared, registry, reference, &mut coordinator, route)??;
+    assert_eq!(receipt.generation(), generation(prepared.fork, 1));
+    run_suffix(
+        prepared,
+        registry,
+        &mut coordinator,
+        receipt,
+        (generic, &mut GenericForksOnlyV1),
+    )
+}
+
+/// Lends the live Fork admission session and one append permit.
+struct Lender<'a> {
+    authority: &'a classified::Authority,
+    permit: &'a ForkAppendSourcePermitV1,
+}
+
+impl CounterfactualClassifiedSourceResolverV1 for Lender<'_> {
+    fn authority_for(
+        &mut self,
+        _fork: TimelineId,
+        _generation: ForkGenerationV1,
+    ) -> Result<ClassifiedTickAuthorityV1<'_>, ClassifiedProvenanceErrorV1> {
+        Ok(self.authority.lend(self.permit))
+    }
+}
+
+/// Admit and record the suffix on a classified Fork over the factual history.
+fn classified_end_to_end<B: Backend>() -> TestResult {
+    let (prepared, mut registry) = hand_over(prepare_classified::<B>()?)?;
+    let authority = prepared.authority.clone().ok_or("no authority")?;
+    authority.register(&mut *prepared.store.lock(), prepared.fork, CLASSIFIED_SEED)?;
+    let permit = authority.host_permit(&*prepared.store.lock(), prepared.fork)?;
+    let mut lender = Lender {
+        authority: &authority,
+        permit: &permit,
+    };
+    let reference = prepared.declared_graph()?;
+    let mut coordinator = CounterfactualCoordinatorV1::new(prepared.store.clone());
+    let classified = CounterfactualForkAppendAuthorityV1::ClassifiedAdmission;
+    let route = (classified, &mut lender);
+    let receipt = try_admit(
+        &prepared,
+        &mut registry,
+        &reference,
+        &mut coordinator,
+        route,
+    )??;
+    assert_eq!(receipt.generation(), generation(prepared.fork, 1));
+    let route = (classified, &mut lender);
+    run_suffix(&prepared, &mut registry, &mut coordinator, receipt, route)?;
+    assert_declared(&prepared, &reference)
+}
+
+/// A node by `(tick, scheduler position, owner, output ordinal)`.
+type NodeKey = (u64, u32, String, u32);
+/// Per node: its class and the nodes it consumes.
+type GraphShape = BTreeMap<NodeKey, (String, BTreeSet<NodeKey>)>;
+/// The global frontier, the seed count, and each owner's earliest node.
+type FrontierShape = (u64, u32, usize, BTreeMap<String, (u64, u32, u32)>);
+
+fn node_key(node: &Node) -> NodeKey {
+    let coordinate = &node.node;
+    let owner = coordinate.owner_id.clone();
+    let position = coordinate.scheduler_position;
+    (coordinate.tick, position, owner, coordinate.output_ordinal)
+}
+
+/// The structure of `graph`, without the digests of its nodes.
+fn graph_shape(graph: &ValidatedDependencyGraphV1) -> GraphShape {
+    let entry = |node: &Node| {
+        let inputs = node
+            .input_digests
+            .iter()
+            .filter_map(|digest| graph.node(digest))
+            .map(node_key)
+            .collect();
+        (node_key(node), (format!("{:?}", node.class), inputs))
+    };
+    graph.nodes().iter().map(entry).collect()
+}
+
+fn frontier_shape(derivation: &CounterfactualFrontierDerivationV1) -> FrontierShape {
+    let frontier = &derivation.frontier;
+    let owners = frontier
+        .owner_frontiers
+        .iter()
+        .map(|owner| {
+            let earliest = (
+                owner.earliest_tick,
+                owner.earliest_scheduler_position,
+                owner.earliest_output_ordinal,
+            );
+            (owner.owner_id.clone(), earliest)
+        })
+        .collect();
+    (
+        frontier.global_frontier_tick,
+        frontier.global_frontier_scheduler_position,
+        frontier.intervention_seed_nodes.len(),
+        owners,
+    )
+}
+
+/// The recorded graph has the structure the reference graph has.
+fn assert_shape<B: Backend>(
+    prepared: &Prepared<B>,
+    reference: &Graph,
+) -> TestResult<ValidatedDependencyGraphV1> {
+    let plan = &prepared.host.plan;
+    let recorded = prepared.recorded()?.recorded_graph(plan)?;
+    let wanted = prepared.reference_source(reference).recorded_graph(plan)?;
+    assert_eq!(graph_shape(&recorded), graph_shape(&wanted));
+    Ok(recorded)
+}
+
+/// `Reject` derives the frontier of the recorded graph, with the structure of
+/// the reference graph's frontier.
+fn assert_frontier<B: Backend>(prepared: &Prepared<B>, reference: &Graph) -> TestResult {
+    let plan = &prepared.host.plan;
+    let derived = prepared
+        .recorded()?
+        .derive_frontier(plan, FRONTIER_ID, PROVENANCE)?;
+    let wanted =
+        prepared
+            .reference_source(reference)
+            .derive_frontier(plan, FRONTIER_ID, PROVENANCE)?;
+    assert_eq!(frontier_shape(&derived), frontier_shape(&wanted));
+    Ok(())
+}
+
+/// The step chain of every owner runs from the horizon through the first
+/// provisional Tick and every recorded factual Tick, across the resume.
+fn assert_declared_chains<B>(
+    prepared: &Prepared<B>,
+    graph: &ValidatedDependencyGraphV1,
+) -> TestResult {
+    let plan = &prepared.host.plan;
+    let provisional = (plan.first_tick..=plan.horizon_tick).rev();
+    let expected: Vec<u64> = provisional.chain((1..=prepared.cut.tick).rev()).collect();
+    for lane in &prepared.lanes {
+        let nodes = owned_by(graph, &lane.owner);
+        let last = nodes
+            .iter()
+            .find(|node| is_step_at(node, plan.horizon_tick))
+            .ok_or("no step node at the horizon")?;
+        assert_eq!(step_chain(graph, last.node.artifact_digest), expected);
+    }
+    Ok(())
+}
+
+fn assert_declared<B: Backend>(prepared: &Prepared<B>, reference: &Graph) -> TestResult {
+    let graph = assert_shape(prepared, reference)?;
+    assert_frontier(prepared, reference)?;
+    assert_declared_chains(prepared, &graph)
+}
+
+/// The Drivers' declared steps are recorded with the structure the reference
+/// graph has, `Reject` derives their frontier, and the step chains span the
+/// admission, the suffix and the recorded factual Ticks.
+fn declared_end_to_end<B: Backend>(choice: CutChoice) -> TestResult {
+    let (prepared, mut registry) = ready::<B>(choice)?;
+    let reference = prepared.declared_graph()?;
+    record_declared(&prepared, &mut registry, &reference)?;
+    assert_declared(&prepared, &reference)
+}
+
+/// The coordinate `admission` refuses with.
+fn gap_of(admission: Admission) -> TestResult<UnknownEdgeCoordinateV1> {
+    match admission {
+        Err(CounterfactualAdmissionErrorV1::DependencyGraphIncomplete(gap)) => Ok(gap),
+        other => Err(format!("unexpected admission outcome: {other:?}").into()),
+    }
+}
+
+/// What the store holds of the Fork: its Logical Head, and how many commit
+/// calls the store has received.
+fn committed<B: Backend>(prepared: &Prepared<B>) -> TestResult<(Seq, usize)> {
+    let head = prepared.store.logical_head(prepared.fork)?;
+    Ok((head, prepared.store.commits()))
+}
+
+/// Admit with the Drivers as they are, and take the refusal; neither the
+/// Fork's head moves and the store receives no commit call.
+fn refused_gap<B: Backend>(
+    prepared: &Prepared<B>,
+    registry: &mut PluginRegistry,
+) -> TestResult<UnknownEdgeCoordinateV1> {
+    let before = committed(prepared)?;
+    let refused = admit_fresh(prepared, registry)?;
+    assert_eq!(committed(prepared)?, before);
+    gap_of(refused)
+}
+
+/// A Driver with no prior step node, no carry and no declared input is
+/// refused under `Reject` before any store call.
+fn an_input_free_driver_is_refused<B: Backend>() -> TestResult {
+    let (prepared, mut registry) = ready::<B>(CutChoice::Head)?;
+    let delta = prepared.setup.add(&mut registry, &DELTA)?;
+    let gap = refused_gap(&prepared, &mut registry)?;
+    let consumer = gap.consumer;
+    assert_eq!(consumer.owner_id, delta.as_str());
+    let first = prepared.host.plan.first_tick;
+    let position = (consumer.tick, consumer.scheduler_position);
+    assert_eq!(position, (first, 4));
+    assert_eq!(consumer.output_ordinal, 0);
+    assert_eq!(consumer.schema_id, FACTUAL_STEP_SCHEMA_ID_V1);
+    assert_eq!(gap.missing_source_digest, None);
+    Ok(())
+}
+
+/// The world in which the unknown-edge fallback is requested and a Driver has
+/// no prior step node.
+fn fallback_world<B: Backend>() -> TestResult<(Prepared<B>, PluginRegistry, FactualOwnerIdV1)> {
+    let (mut prepared, mut registry) = ready::<B>(CutChoice::Head)?;
+    let delta = prepared.setup.add(&mut registry, &DELTA)?;
+    use_fallback(&mut prepared.host)?;
+    Ok((prepared, registry, delta))
+}
+
+/// The recorded graph falls back to the full suffix from the cut, with the
+/// input-free step node as its only unknown edge.
+fn assert_fallback_recorded<B: Backend>(
+    prepared: &Prepared<B>,
+    delta: &FactualOwnerIdV1,
+) -> TestResult {
+    let plan = &prepared.host.plan;
+    let derived = prepared
+        .recorded()?
+        .derive_frontier(plan, FRONTIER_ID, PROVENANCE)?;
+    assert_eq!(derived.frontier.global_frontier_tick, plan.first_tick);
+    let graph = prepared.recorded()?.recorded_graph(plan)?;
+    let unknown: Vec<_> = graph
+        .unknown_edge_coordinates()
+        .iter()
+        .map(|edge| {
+            let node = &edge.consumer;
+            let key = (node.owner_id.as_str(), node.tick, node.scheduler_position);
+            (key, edge.missing_source_digest)
+        })
+        .collect();
+    assert_eq!(unknown, [((delta.as_str(), plan.first_tick, 4), None)]);
+    Ok(())
+}
+
+/// Under `FullSuffixFromCut` the same Tick is recorded.
+fn an_input_free_driver_is_recorded_under_the_fallback<B: Backend>() -> TestResult {
+    let (prepared, mut registry, delta) = fallback_world::<B>()?;
+    let reference = prepared.declared_graph()?;
+    record_declared(&prepared, &mut registry, &reference)?;
+    assert_fallback_recorded(&prepared, &delta)
+}
+
+/// The first Driver's latest step node on `timeline`, as a declared input.
+fn step_input<B: Backend>(
+    prepared: &Prepared<B>,
+    timeline: TimelineId,
+) -> TestResult<DirectInputRefV1> {
+    let owner = FactualOwnerIdV1::new(prepared.lanes[0].owner.clone());
+    let step = prepared.store.last_step_node(timeline, &owner)?;
+    let step = step.ok_or("the first Driver has no step node")?;
+    let digest = Hash::from_bytes(*step.coordinate().artifact_digest().as_bytes());
+    Ok(DirectInputRefV1::NodeDigest { digest })
+}
+
+fn parent_step_input<B: Backend>(prepared: &Prepared<B>) -> TestResult<DirectInputRefV1> {
+    step_input(prepared, prepared.history.root)
+}
+
+fn fork_step_input<B: Backend>(prepared: &Prepared<B>) -> TestResult<DirectInputRefV1> {
+    step_input(prepared, prepared.fork)
+}
+
+/// The Event just above the cut, which the Fork never inherits.
+const fn event_above_cut<B: Backend>(prepared: &Prepared<B>) -> DirectInputRefV1 {
+    let seq = Seq::from_u64(prepared.cut.last_seq.as_u64() + 1);
+    DirectInputRefV1::CommittedEvent { seq }
+}
+
+/// Admit with a declaring Driver that names the Intervention root and also
+/// the input `extra` gives, for a Fork cut before the parent's last Tick.
+fn admit_reading<B: Backend>(
+    extra: fn(&Prepared<B>) -> TestResult<DirectInputRefV1>,
+) -> TestResult<Admission> {
+    let (prepared, mut registry) = ready::<B>(CutChoice::Boundary)?;
+    let inputs = vec![root_input(&prepared.host.plan)?, extra(&prepared)?];
+    prepared.setup.declare(inputs);
+    admit_fresh(&prepared, &mut registry)
+}
+
+/// A parent node after the cut does not resolve.
+fn a_parent_node_after_the_cut_is_unresolved<B: Backend>() -> TestResult {
+    let unresolved = FactualDependencyErrorV1::UnresolvedInput;
+    let expected = CounterfactualAdmissionErrorV1::DriverDeclarationRejected(unresolved);
+    assert_eq!(admit_reading::<B>(parent_step_input)?.err(), Some(expected));
+    Ok(())
+}
+
+/// An Event above the cut cannot have been read by a Driver of the Fork.
+fn an_event_above_the_cut_is_undeclarable<B: Backend>() -> TestResult {
+    let undeclarable = FactualDependencyErrorV1::UndeclarableInput;
+    let expected = CounterfactualAdmissionErrorV1::DriverDeclarationRejected(undeclarable);
+    assert_eq!(
+        admit_reading::<B>(|prepared| Ok(event_above_cut(prepared)))?.err(),
+        Some(expected)
+    );
+    Ok(())
+}
+
+/// An Intervention that rides a record no Driver consumes is refused, and
+/// nothing is committed.
+fn an_unconsumed_root_is_refused<B: Backend>() -> TestResult {
+    let mut prepared = prepare::<B>(CutChoice::Head)?;
+    let mut registry = std::mem::take(&mut prepared.registry);
+    let before = committed(&prepared)?;
+    let admission = admit_fresh(&prepared, &mut registry)?;
+    let expected = CounterfactualAdmissionErrorV1::FrontierBindingMismatch;
+    assert_eq!(admission.err(), Some(expected));
+    assert_eq!(committed(&prepared)?, before);
+    Ok(())
+}
+
+/// A node at the cut resolves.
+fn a_node_at_the_cut_resolves<B: Backend>() -> TestResult {
+    assert_eq!(admit_reading::<B>(fork_step_input)?.err(), None);
+    Ok(())
+}
+
+/// A Driver that fails its step fails the first Tick as a Plugin failure.
+fn a_failing_driver_fails_the_admission<B: Backend>() -> TestResult {
+    let (prepared, mut registry) = ready::<B>(CutChoice::Head)?;
+    add_faulty(&mut registry)?;
+    let admission = admit_fresh(&prepared, &mut registry)?;
+    assert_eq!(
+        admission.err(),
+        Some(CounterfactualAdmissionErrorV1::PluginFailure)
+    );
+    Ok(())
+}
+
+#[test]
+fn memory_declares_a_graph_from_the_registered_drivers_at_the_head() -> TestResult {
+    declared_end_to_end::<MemoryStore>(CutChoice::Head)
+}
+
+#[test]
+fn memory_declares_a_graph_from_the_registered_drivers_at_a_tick_boundary() -> TestResult {
+    declared_end_to_end::<MemoryStore>(CutChoice::Boundary)
+}
+
+#[test]
+fn sqlite_declares_a_graph_from_the_registered_drivers_at_the_head() -> TestResult {
+    declared_end_to_end::<SqliteStore>(CutChoice::Head)
+}
+
+#[test]
+fn sqlite_declares_a_graph_from_the_registered_drivers_at_a_tick_boundary() -> TestResult {
+    declared_end_to_end::<SqliteStore>(CutChoice::Boundary)
+}
+
+#[test]
+fn memory_refuses_an_input_free_driver_under_reject() -> TestResult {
+    an_input_free_driver_is_refused::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_refuses_an_input_free_driver_under_reject() -> TestResult {
+    an_input_free_driver_is_refused::<SqliteStore>()
+}
+
+#[test]
+fn memory_records_an_input_free_driver_under_the_fallback() -> TestResult {
+    an_input_free_driver_is_recorded_under_the_fallback::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_records_an_input_free_driver_under_the_fallback() -> TestResult {
+    an_input_free_driver_is_recorded_under_the_fallback::<SqliteStore>()
+}
+
+#[test]
+fn memory_refuses_a_parent_node_after_the_cut() -> TestResult {
+    a_parent_node_after_the_cut_is_unresolved::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_refuses_a_parent_node_after_the_cut() -> TestResult {
+    a_parent_node_after_the_cut_is_unresolved::<SqliteStore>()
+}
+
+#[test]
+fn memory_records_declared_steps_on_a_classified_fork() -> TestResult {
+    classified_end_to_end::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_records_declared_steps_on_a_classified_fork() -> TestResult {
+    classified_end_to_end::<SqliteStore>()
+}
+
+#[test]
+fn memory_refuses_an_event_above_the_cut() -> TestResult {
+    an_event_above_the_cut_is_undeclarable::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_refuses_an_event_above_the_cut() -> TestResult {
+    an_event_above_the_cut_is_undeclarable::<SqliteStore>()
+}
+
+#[test]
+fn memory_refuses_a_root_no_driver_consumes() -> TestResult {
+    an_unconsumed_root_is_refused::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_refuses_a_root_no_driver_consumes() -> TestResult {
+    an_unconsumed_root_is_refused::<SqliteStore>()
+}
+
+#[test]
+fn memory_resolves_a_node_at_the_cut() -> TestResult {
+    a_node_at_the_cut_resolves::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_resolves_a_node_at_the_cut() -> TestResult {
+    a_node_at_the_cut_resolves::<SqliteStore>()
+}
+
+#[test]
+fn memory_fails_the_admission_of_a_failing_driver() -> TestResult {
+    a_failing_driver_fails_the_admission::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_fails_the_admission_of_a_failing_driver() -> TestResult {
+    a_failing_driver_fails_the_admission::<SqliteStore>()
 }

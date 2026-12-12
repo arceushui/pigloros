@@ -86,7 +86,7 @@ pub fn append_owner_consent_data(
 
 /// Gates 1 to 7 inside the guarded transaction.
 fn run_gates(
-    store: &mut SqliteStore,
+    store: &SqliteStore,
     request: &OwnerSubjectAppendRequestV1<'_>,
     gate: &OwnerConsentGateV1,
     authority: &OwnerAppendAuthorityV1,
@@ -107,18 +107,24 @@ fn run_gates(
         .and_then(|()| require_subject_encryption(request.subject, authority))
         .and_then(|()| reread_registry(&store.conn, &authority.registry))
         .and_then(|registry| {
-            receipt_gate(&store.conn, request).and_then(|duplicate| match duplicate {
-                Some(event_id) => receipt_event(&store.conn, request.timeline, event_id)
-                    .and_then(|event| require_stored_grantee(event, gate.grantee))
-                    .map(SubjectDataAppendOutcomeV1::Duplicate),
-                None => commit_grant(
-                    store,
-                    request,
-                    registry,
-                    (gate.grantee, authority),
-                    callbacks,
+            receipt_gate(&store.conn, request).and_then(|duplicate| {
+                duplicate.map_or_else(
+                    || {
+                        commit_grant(
+                            store,
+                            request,
+                            registry,
+                            (gate.grantee, authority),
+                            callbacks,
+                        )
+                        .map(SubjectDataAppendOutcomeV1::Committed)
+                    },
+                    |event_id| {
+                        receipt_event(&store.conn, request.timeline, event_id)
+                            .and_then(|event| require_stored_grantee(event, gate.grantee))
+                            .map(SubjectDataAppendOutcomeV1::Duplicate)
+                    },
                 )
-                .map(SubjectDataAppendOutcomeV1::Committed),
             })
         })
 }
@@ -176,7 +182,7 @@ fn require_subject_encryption(
 
 /// Gate 7: authorize, finalize, prepare the payload, sign, verify, append and insert the receipt.
 fn commit_grant(
-    store: &mut SqliteStore,
+    store: &SqliteStore,
     request: &OwnerSubjectAppendRequestV1<'_>,
     mut registry: KeyRegistryStateV1,
     (grantee, authority): (EntityId, &OwnerAppendAuthorityV1),
