@@ -1257,6 +1257,8 @@ impl<I> AttemptLifecycle<I> {
     /// Close admission until restart reconciliation: no new intent can be
     /// committed and no new grant issued.
     fn quarantine(&self) {
+        #[cfg(feature = "test-support")]
+        crate::report("lifecycle quarantine: admission closed");
         self.registry.quarantine();
         self.ledger.close_for_reconciliation();
     }

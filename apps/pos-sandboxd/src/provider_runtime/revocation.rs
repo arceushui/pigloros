@@ -300,7 +300,15 @@ where
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
-            .ok()?;
+            .ok();
+        runtime.and_then(|runtime| self.view_before_cutoff(&runtime, deadline))
+    }
+
+    fn view_before_cutoff(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        deadline: Instant,
+    ) -> Option<Vec<AttemptCleanupState>> {
         let cutoff = fence_cutoff(deadline, Instant::now())?;
         let timed = runtime.block_on(async {
             tokio::time::timeout_at(

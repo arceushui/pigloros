@@ -801,7 +801,7 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   timing="$({ journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
     --unit="${RUNTIME_UNIT}.service" || true; } \
     | LC_ALL=C awk -v limit="${TIMING_LIMIT}" '
-      /^\[ *[0-9]+\.[0-9]+\] [^ ]+ [^ :]+(\[[0-9]+\])?: (control-exchange timing|lifecycle quarantine|provider terminal withheld):/ && !full {
+      /^\[ *[0-9]+\.[0-9]+\] [^ ]+ [^ :]+(\[[0-9]+\])?: (control-exchange timing|lifecycle quarantine):/ && !full {
         if (count < 64 && bytes + length($0) + 1 <= limit) { print; count++; bytes += length($0) + 1 } else { full = 1 }
       }')"
   if [[ -n ${timing} ]]; then

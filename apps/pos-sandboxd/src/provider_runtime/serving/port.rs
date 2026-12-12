@@ -372,13 +372,6 @@ impl Responder<'_> {
                 .record_failed_input(&failed)
                 .and_then(|ended| port.lifecycle.retain_response(ended, &**self.signer, key)),
         };
-        #[cfg(feature = "test-support")]
-        let response = response.inspect_err(|error| {
-            crate::report(&format!(
-                "provider terminal withheld after admission: attempt {} cause {error:?}",
-                crate::hex::lower_hex(&identity.attempt_id.unwrap_or_default())
-            ));
-        });
         // After AGR1 every refusal is a provider fault, never a silent
         // request failure (R11 §7.5): `admit` and `record_failed_input`
         // refuse only an input of another attempt or AGR1, which ends the
