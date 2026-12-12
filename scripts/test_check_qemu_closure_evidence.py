@@ -19,6 +19,7 @@ import io
 from contextlib import redirect_stderr
 
 import check_qemu_closure_evidence as checker
+import generate_pmf1_golden_vectors as golden
 from test_qemu_timeout_proof import record as encode_tme2
 
 
@@ -606,6 +607,31 @@ ATTEMPT_JOURNAL = (
 )
 
 
+def signed(magic: str, unsigned: bytes) -> bytes:
+    """A signed three element record whose digest covers its unsigned array."""
+    digest = golden.blake3(f"PiglorOS.{magic}.v1\0".encode() + unsigned)
+    return b"\x83" + unsigned + b"\x58\x20" + digest + b"\x58\x40" + b"\x09" * 64
+
+
+def spm1_bytes() -> bytes:
+    return signed("SPM1", golden.cbor(["SPM1", 1, "provider", b"\x07" * 32]))
+
+
+def sdy1_bytes(spm1_digest: bytes, request_id: bytes = checker.DESCRIBE_REQUEST_ID) -> bytes:
+    return signed("SDY1", golden.cbor(
+        ["SDY1", 1, request_id, spm1_digest, b"\x01" * 32, b"\x02" * 32, b"\x03" * 32, "key"]))
+
+
+def describe_files(base: str) -> dict[str, bytes | str]:
+    spm1 = spm1_bytes()
+    digest = spm1[-98:-66]
+    return {
+        f"{base}/sdy1": sdy1_bytes(digest), f"{base}/spm1": spm1,
+        f"{base}/describe-report": "describe\tcaptured\n", f"{base}/describe-stderr": "",
+        f"{base}/describe-status": "0\n",
+    }
+
+
 def daemon_files(case: str) -> dict[str, bytes | str]:
     base = f"guest/daemon/{case}"
     raw = {name: name.encode() for name in
@@ -676,6 +702,8 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
         recovery = {f"{base}/cpu-max": f"pigloros-attempt-{EXECUTE_ATTEMPT}.service\t23\t75000 100000\n"}
     if case == "straggler":
         recovery = {f"{base}/straggler-processes": ""}
+    if case == checker.DESCRIBE_CASE:
+        recovery = describe_files(base)
     return {
         f"{base}/stage-report": f"staged\t{PROVIDER_BINARY}\nunstaged\n", f"{base}/stage-stderr": "",
         f"{base}/stage-status": "0\n", f"{base}/start-status": "0\n", f"{base}/stop-status": "0\n",
@@ -1756,6 +1784,44 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(daemon["binary"], PROVIDER_BINARY)
         self.assertEqual(daemon["properties"]["Type"], "notify")
         self.assertEqual(sorted(daemon["endpoints"]), ["provider-control.sock", "provider-execute.sock"])
+
+    def test_the_first_describe_is_captured_as_raw_records_that_name_each_other(self):
+        described = self.verdict()["provider_describe"]
+        spm1 = spm1_bytes()
+        self.assertEqual(described, {
+            "sdy1_bytes": len(sdy1_bytes(spm1[-98:-66])), "spm1_bytes": len(spm1),
+            "spm1_digest": spm1[-98:-66].hex(),
+        })
+
+    def test_a_describe_that_was_not_captured_or_does_not_bind_is_refused(self):
+        base = "guest/daemon/start"
+        spm1 = spm1_bytes()
+        digest = spm1[-98:-66]
+        tampered = bytearray(spm1)
+        tampered[5] ^= 1
+        shape = "not a signed three element record"
+        oversized_sdy1 = signed("SDY1", golden.cbor(["SDY1", 1, "k" * checker.SDY1_MAX_BYTES]))
+        oversized_spm1 = signed("SPM1", golden.cbor(["x" * checker.SPM1_MAX_BYTES]))
+        another_shape = signed("SDY1", golden.cbor(["SDY1", 2, b"x" * 16, digest]))
+        cases = [
+            ({f"{base}/describe-status": "1\n"}, "describe was not captured"),
+            ({f"{base}/describe-report": "describe\trefused\n"}, "describe was not captured"),
+            ({f"{base}/sdy1": b""}, shape),
+            ({f"{base}/sdy1": sdy1_bytes(digest)[:-1]}, shape),
+            ({f"{base}/sdy1": oversized_sdy1}, shape),
+            ({f"{base}/sdy1": sdy1_bytes(digest, b"x" * 16)}, "does not answer"),
+            ({f"{base}/sdy1": another_shape}, "does not answer"),
+            ({f"{base}/sdy1": sdy1_bytes(b"\x66" * 32)}, "names a different SPM1"),
+            ({f"{base}/spm1": b""}, shape),
+            ({f"{base}/spm1": b"\x84" + spm1[1:]}, shape),
+            ({f"{base}/spm1": spm1[:-1]}, shape),
+            ({f"{base}/spm1": oversized_spm1}, shape),
+            ({f"{base}/spm1": bytes(tampered)}, "does not carry its own digest"),
+        ]
+        for change, message in cases:
+            with self.subTest(message=message, change=sorted(change)), \
+                    self.assertRaisesRegex(checker.EvidenceError, message):
+                self.verdict(change=lambda files, change=change: files.update(change))
 
     def test_the_execute_evidence_is_the_selectors_own_observation(self):
         execution = self.verdict()["provider_runtime"]["start"]["execution"]

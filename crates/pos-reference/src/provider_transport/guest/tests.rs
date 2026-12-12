@@ -1134,12 +1134,13 @@ fn describe_proves_the_active_policy_through_the_one_transport() -> TestResult {
         send(&mut stream, &answer, &deadline)?;
         finish(&stream)
     })?;
-    served.client.describe(
+    let described = served.client.describe(
         &fixture.provider,
         fixture.describe_request_id,
         fixture.describe_nonce,
         Duration::from_secs(30),
     )?;
+    assert_eq!(described, fixture.sdy1);
     join(served)
 }
 

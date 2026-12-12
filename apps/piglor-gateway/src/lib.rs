@@ -2002,6 +2002,9 @@ pub enum GatewayError {
     /// A host revocation must bind the sequence it is about to commit.
     #[error("consent revocation fence does not match the current Timeline position")]
     ConsentRevocationFenceMismatch,
+    /// Another revocation of the same consent is already recorded.
+    #[error("consent revocation already recorded")]
+    ConsentRevocationAlreadyRecorded,
     /// The production action registry could not be bound to its declared policy.
     #[error("action registry initialization failed: {0}")]
     ActionRegistry(#[from] pos_runtime::RuntimeError),
@@ -2435,11 +2438,26 @@ impl Gateway {
     }
 
     fn revocation_reservation_refusal(error: &pos_core::ConsentError) -> GatewayError {
-        let message = match error {
-            pos_core::ConsentError::Revoked => "consent revocation was already fenced".to_owned(),
-            other => other.to_string(),
-        };
-        GatewayError::Store(CoreError::Storage(message))
+        match error {
+            pos_core::ConsentError::Revoked => GatewayError::ConsentRevocationAlreadyRecorded,
+            other => GatewayError::Store(CoreError::Storage(other.to_string())),
+        }
+    }
+
+    fn revocation_append_failure(&self, error: executor::StoreExecutorError) -> GatewayError {
+        match error {
+            executor::StoreExecutorError::Store(CoreError::Storage(message))
+                if message == "consent revocation fence mismatch" =>
+            {
+                GatewayError::ConsentRevocationFenceMismatch
+            }
+            executor::StoreExecutorError::Store(CoreError::Storage(message))
+                if message == executor::CONSENT_REVOCATION_ALREADY_RECORDED =>
+            {
+                GatewayError::ConsentRevocationAlreadyRecorded
+            }
+            other => self.fence_consent_append_failure(other),
+        }
     }
 
     /// Map a failed consent append, quarantining the authority when the
@@ -3268,31 +3286,18 @@ impl Gateway {
         let scope = ingress_dedup_scope(revocation.subject_id);
         let event = match self
             .store
-            .append_consent_revocation(
+            .revoke_consent(
                 timeline,
                 (revocation.clone(), key),
                 scope,
                 permit,
-                self.limits.max_events_per_timeline,
                 reservation,
                 self.consent_authority.clone(),
             )
             .await
         {
-            Err(executor::StoreExecutorError::Store(CoreError::Storage(message)))
-                if message == "consent revocation fence mismatch" =>
-            {
-                return Err(GatewayError::ConsentRevocationFenceMismatch)
-            }
-            Err(executor::StoreExecutorError::Store(CoreError::Storage(message)))
-                if message == "event limit reached" =>
-            {
-                return Err(GatewayError::EventLimitReached {
-                    maximum: self.limits.max_events_per_timeline,
-                })
-            }
             Ok(event) => event,
-            Err(error) => return Err(self.fence_consent_append_failure(error)),
+            Err(error) => return Err(self.revocation_append_failure(error)),
         };
         self.enqueue_consent_cleanup(scope).await;
         #[cfg(not(test))]
@@ -6193,20 +6198,19 @@ mod tests {
             self.append(timeline, drafts).map(Some)
         }
 
-        fn append_consent_revocation_bounded(
+        fn append_unshared_consent_revocation(
             &mut self,
             timeline: TimelineId,
             drafts: &[EventDraft],
             _permit: pos_core::ConsentAppendPermit,
-            max_owned_events: u64,
             _cleanup_scope: AppendDedupScope,
-        ) -> Result<Option<Vec<Event>>, CoreError> {
+        ) -> Result<Vec<Event>, CoreError> {
             if matches!(self.mode, ScriptMode::FenceConsentRevocationAppend) {
                 return Err(CoreError::ConsentAuthority(
                     pos_core::ConsentAuthorityErrorV1::LeaseFenced,
                 ));
             }
-            self.append_bounded(timeline, drafts, max_owned_events)
+            self.append(timeline, drafts)
         }
 
         fn read(&self, timeline: TimelineId, _range: SeqRange) -> Result<Vec<Event>, CoreError> {
@@ -6566,8 +6570,7 @@ mod tests {
             .test_err();
         assert!(matches!(
             already_fenced,
-            GatewayError::Store(CoreError::Storage(message))
-                if message == "consent revocation was already fenced"
+            GatewayError::ConsentRevocationAlreadyRecorded
         ));
         drop(gateway);
     }
@@ -6841,45 +6844,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn gateway_revocation_rejects_event_ceiling_after_fence_validation() {
-        let (gateway, timeline, token) = gateway_with_consent_grant(0).await;
-        let stale_fence = gateway
-            .issue_consent_revocation(
-                &timeline.id().to_string(),
-                ConsentRevokedV1 {
-                    subject_id: token.subject_id(),
-                    grantee_id: token.grantee_id(),
-                    grant_seq: token.grant_seq(),
-                    fence_seq: 2,
-                },
-            )
-            .await
-            .test_err();
-        assert!(matches!(
-            stale_fence,
-            GatewayError::ConsentRevocationFenceMismatch
-        ));
-        let ceiling_error = gateway
-            .issue_consent_revocation(
-                &timeline.id().to_string(),
-                ConsentRevokedV1 {
-                    subject_id: token.subject_id(),
-                    grantee_id: token.grantee_id(),
-                    grant_seq: token.grant_seq(),
-                    fence_seq: 1,
-                },
-            )
-            .await
-            .test_err();
-        assert!(matches!(
-            ceiling_error,
-            GatewayError::EventLimitReached { maximum: 0 }
-        ));
-        drop(gateway);
-    }
-
-    #[tokio::test]
     async fn consent_history_lock_is_shared_by_gateway_clones() {
         let gateway = memory_gw();
         let timeline = gateway
@@ -6911,7 +6875,7 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn gateway_revocation_preserves_unclassified_append_errors() {
+    async fn gateway_revocation_preserves_unclassified_append_errors_and_quarantines() {
         let gateway = Gateway::new(Box::new(ScriptedStore {
             mode: ScriptMode::FailConsentRevocationAppend,
         }));
@@ -6940,7 +6904,9 @@ mod tests {
         ));
         assert_eq!(
             gateway.consent_authority.state(),
-            pos_core::ConsentAuthorityStateV1::Serving
+            pos_core::ConsentAuthorityStateV1::Quarantined(
+                pos_core::ConsentQuarantineCauseV1::Unknown
+            )
         );
         drop(gateway);
     }
@@ -6948,18 +6914,33 @@ mod tests {
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_revocation_reservation_refusal_names_its_cause() {
-        let refusal = |error| match Gateway::revocation_reservation_refusal(&error) {
-            GatewayError::Store(CoreError::Storage(message)) => message,
-            other => std::panic::resume_unwind(Box::new(format!("{other:?}"))),
-        };
+        assert!(matches!(
+            Gateway::revocation_reservation_refusal(&pos_core::ConsentError::Revoked),
+            GatewayError::ConsentRevocationAlreadyRecorded
+        ));
+        let quarantined = pos_core::ConsentError::Quarantined;
+        assert!(matches!(
+            Gateway::revocation_reservation_refusal(&quarantined),
+            GatewayError::Store(CoreError::Storage(message)) if message == quarantined.to_string()
+        ));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn a_revocation_another_path_recorded_is_a_typed_refusal() {
+        let gateway = memory_gw();
+        let error = gateway.revocation_append_failure(executor::StoreExecutorError::Store(
+            CoreError::Storage(executor::CONSENT_REVOCATION_ALREADY_RECORDED.to_owned()),
+        ));
+        assert!(matches!(
+            error,
+            GatewayError::ConsentRevocationAlreadyRecorded
+        ));
         assert_eq!(
-            refusal(pos_core::ConsentError::Revoked),
-            "consent revocation was already fenced"
+            gateway.consent_authority.state(),
+            pos_core::ConsentAuthorityStateV1::Serving
         );
-        assert_eq!(
-            refusal(pos_core::ConsentError::Quarantined),
-            pos_core::ConsentError::Quarantined.to_string()
-        );
+        drop(gateway);
     }
 
     #[tokio::test]
