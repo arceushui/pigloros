@@ -1287,7 +1287,12 @@ impl<I> AttemptLifecycle<I> {
         if self.snapshot_taken.load(Ordering::Acquire) {
             return Err(AttemptLifecycleError::Fenced);
         }
-        self.fence_and_settle().await;
+        let running = self.fence();
+        self.quarantine();
+        for mut ended in running {
+            // A dropped run ends the wait too.
+            ended.wait_for(|ended| *ended).await.ok();
+        }
         // Every run has ended and nothing is admitted any more, so only
         // ended and reconciled slots remain; the records are read back once
         // the attempts lock is released.
@@ -1318,26 +1323,6 @@ impl<I> AttemptLifecycle<I> {
             return Err(AttemptLifecycleError::Fenced);
         }
         Ok(LiveAttemptSnapshot { attempts })
-    }
-
-    /// Close admission and cancel every attempt as
-    /// [`Self::fence_and_snapshot`] does, and wait until every started run
-    /// ended. No snapshot is handed out.
-    ///
-    /// Returns whether no run was still running when admission closed, so a
-    /// caller bound by a deadline can tell a fence that spent its time
-    /// waiting for runs to end from one whose snapshot is taken at once. A
-    /// run's slot leaves `Running` under the attempts lock before its end is
-    /// signalled, so every run the fence returns had not ended yet.
-    pub(crate) async fn fence_and_settle(&self) -> bool {
-        let running = self.fence();
-        self.quarantine();
-        let settled = running.is_empty();
-        for mut ended in running {
-            // A dropped run ends the wait too.
-            ended.wait_for(|ended| *ended).await.ok();
-        }
-        settled
     }
 
     /// Close admission under the attempts lock, void every claim, cancel

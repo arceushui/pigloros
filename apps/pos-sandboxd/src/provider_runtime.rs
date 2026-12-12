@@ -164,21 +164,9 @@ impl AttemptStateSource for LiveAttempts<'_> {
 /// Fence `lifecycle` for good and read each live attempt of its one
 /// snapshot as the responder does; `None` once it was fenced before or a
 /// live attempt's record is unreadable.
-///
-/// A fence that had to wait for a cancelled run to end takes no snapshot
-/// and yields `None`: that wait can use up the exchange deadline, and a
-/// snapshot taken just before the deadline leaves no time to sign and write
-/// RCA1, which fences the runtime for good with no acknowledgement. The
-/// client resends the identical exchange, whose fence finds every run ended
-/// and takes the one snapshot with the whole deadline left.
 pub(crate) async fn fenced_attempt_states<I>(
     lifecycle: &AttemptLifecycle<I>,
 ) -> Option<Vec<AttemptCleanupState>> {
-    if !lifecycle.fence_and_settle().await {
-        #[cfg(feature = "test-support")]
-        crate::report("control-exchange timing: fence waited for running attempts, no view taken");
-        return None;
-    }
     let fenced = lifecycle.fence_and_snapshot().await;
     #[cfg(feature = "test-support")]
     crate::report(&fence_diagnostic(&fenced));

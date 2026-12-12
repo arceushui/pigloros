@@ -201,10 +201,11 @@ where
 
     /// Steps 2 to 6 for an exchange that is not a resend.
     ///
-    /// An RCA1 that was signed but could not be written is not retained, so
-    /// a retry cannot get it: the fence is permanent and the live runtime
-    /// yields no second view. Recovery follows, as for every other outcome
-    /// that writes no RCA1 (R11 §8.4).
+    /// A signed RCA1 is retained before it is written, as the observer
+    /// already counts it acknowledged. If the write fails, for example past
+    /// the deadline because the fence waited for a running attempt to end,
+    /// the byte-identical resend gets the same bytes (R11 §8.4) instead of a
+    /// permanent fence with no acknowledgement. Nothing is signed twice.
     fn acknowledge(
         &self,
         stream: &mut impl Write,
@@ -259,28 +260,20 @@ where
         .and_then(|acknowledgement_bytes| {
             self.observer
                 .acknowledging(authority.trust(), &request.next_revocation);
-            traced!(
-                "write",
-                deadline,
-                write_record(stream, &acknowledgement_bytes)
-                    .ok()
-                    .map(|()| acknowledgement_bytes)
-            )
+            let retained = Arc::new(Acknowledged {
+                rcc1: context_bytes,
+                rcu1: update_bytes,
+                rca1: acknowledgement_bytes,
+            });
+            *self
+                .acknowledged
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&retained));
+            traced!("write", deadline, write_record(stream, &retained.rca1).ok())
         })
-        .map_or(
-            ExchangeOutcome::Refused { fenced: true },
-            |acknowledgement_bytes| {
-                *self
-                    .acknowledged
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Acknowledged {
-                    rcc1: context_bytes,
-                    rcu1: update_bytes,
-                    rca1: acknowledgement_bytes,
-                }));
-                ExchangeOutcome::Acknowledged
-            },
-        )
+        .map_or(ExchangeOutcome::Refused { fenced: true }, |()| {
+            ExchangeOutcome::Acknowledged
+        })
     }
 
     /// Step 4: the view of the attempt state source, if it is taken by

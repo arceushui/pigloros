@@ -248,15 +248,17 @@ fn refuses_unclean_views(
     Ok(())
 }
 
-/// An RCA1 that cannot be written is not retained, and the fence yields no
-/// second view: the retry gets zero bytes, and recovery follows.
-fn an_unwritten_acknowledgement_is_lost(
+/// An RCA1 that was signed but could not be written, as when the fence
+/// waited for a running attempt until the deadline, is retained: the
+/// byte-identical resend gets it, with no second view and nothing signed
+/// again.
+fn an_unwritten_acknowledgement_is_resent(
     admitted: &AdmittedSelectorProvider,
     signer: &KeyFileRuntimeSigner,
 ) -> TestResult {
-    let (update, _) = revocation_update(admitted, &[], 4)?;
-    let context_bytes =
-        cancellation_context(admitted, &update, Vec::new(), Vec::new())?.to_canonical_cbor()?;
+    let (update, next) = revocation_update(admitted, &[], 4)?;
+    let context = cancellation_context(admitted, &update, Vec::new(), Vec::new())?;
+    let context_bytes = context.to_canonical_cbor()?;
     let pair = [context_bytes.as_slice(), update.as_slice()];
     let responder = responder(admitted, signer, Once(AtomicBool::new(false)), Quiet);
     // The client is gone before the answer: the write fails.
@@ -268,8 +270,15 @@ fn an_unwritten_acknowledgement_is_lost(
         ExchangeOutcome::Refused { fenced: true }
     );
     let (outcome, read) = exchange(&responder, &pair, true)?;
-    assert_eq!(outcome, ExchangeOutcome::Refused { fenced: true });
-    assert!(read.is_empty());
+    assert_eq!(outcome, ExchangeOutcome::Resent);
+    RevocationAcknowledgement::authenticate_for_context(
+        unframe(&read)?,
+        "runtime",
+        admitted.provider().runtime_attestation_key(),
+        &context,
+        [70; 16],
+        next,
+    )?;
     Ok(())
 }
 
@@ -407,7 +416,7 @@ fn the_responder_acknowledges_only_clean_fenced_updates() -> TestResult {
     let (admitted, _, signer) = bind_as_provider()??;
     acknowledges_once_and_resends(&admitted, &signer)?;
     refuses_unclean_views(&admitted, &signer)?;
-    an_unwritten_acknowledgement_is_lost(&admitted, &signer)?;
+    an_unwritten_acknowledgement_is_resent(&admitted, &signer)?;
     reads_a_frame_above_one_mebibyte(&admitted, &signer)?;
     observes_each_step_before_it_happens(&admitted, &signer)?;
     the_live_view_is_the_fenced_lifecycle()?;

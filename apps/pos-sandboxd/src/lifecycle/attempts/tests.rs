@@ -1664,44 +1664,6 @@ mod cases {
         Ok(())
     }
 
-    /// The QEMU `revoked-while-running` flake: the exchange whose fence waited
-    /// for the cancelled run took the one snapshot with about 2 ms of its
-    /// deadline left, so RCA1 could not be written and every resend was
-    /// refused. That exchange now takes no snapshot; the resend does.
-    #[tokio::test(start_paused = true)]
-    async fn a_responder_fence_that_waited_for_a_run_leaves_the_view_to_the_resend() -> TestResult {
-        use crate::provider_runtime::{fenced_attempt_states, AttemptCleanupState};
-        let runtime = Runtime::new()?;
-        let fixture = manager(1).await?;
-        let steps = FixtureSteps::over(&fixture.transport, fixture.bound)
-            .behaving(Behaviour::RunsUntilCancelled);
-        let owned = runtime.lifecycle.admit_granted(FakeInput::new(1))?;
-        let run = Box::pin(owned.run_with(&steps, (), budget()?));
-        let waited = async {
-            steps.executing().await;
-            fenced_attempt_states(&runtime.lifecycle).await
-        };
-        let (ended, waited) = tokio::join!(run, waited);
-        assert_eq!(ended.cancel_source(), Some(CancelSource::Revocation));
-        cleaned(&ended)?;
-        assert_eq!(waited, None);
-        // Admission stayed closed while no snapshot was handed out.
-        assert!(matches!(
-            runtime.lifecycle.admit_granted(FakeInput::new(2)),
-            Err(AttemptLifecycleError::Fenced)
-        ));
-        assert_eq!(
-            fenced_attempt_states(&runtime.lifecycle).await,
-            Some(vec![AttemptCleanupState {
-                attempt_id: [1; 16],
-                cleanup_proved: true,
-            }])
-        );
-        // The fence is permanent: no second view.
-        assert_eq!(fenced_attempt_states(&runtime.lifecycle).await, None);
-        Ok(())
-    }
-
     #[tokio::test(start_paused = true)]
     async fn concurrent_recovery_fences_hand_out_one_snapshot() -> TestResult {
         let runtime = Runtime::new()?;
