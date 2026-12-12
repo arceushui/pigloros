@@ -5,6 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use pos_conformance::counterfactual::{InterventionOperationV1, InterventionV1};
 use pos_core::output_policy::OutputAuthorityV1;
 use pos_core::{
     fork_ancestry, CanonicalBytes, Capability, EntityId, ErasureContainmentGateV1, Event,
@@ -16,9 +17,13 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualTickFailureV1, CounterfactualTickInputsV1,
 };
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
+use pos_runtime::driver::{
+    InterventionInputV1, InterventionTargetV1, MAX_INTERVENTION_TARGETS_V1,
+    MAX_INTERVENTION_TARGET_FIELD_BYTES_V1,
+};
 use pos_runtime::{
-    DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, PluginRegistry, RuntimeError,
-    SnapshotAnchor, StepOutput, TimelineHistorySegment,
+    DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, PluginCompositionErrorV1,
+    PluginRegistry, RuntimeError, SnapshotAnchor, StepOutput, TimelineHistorySegment,
 };
 use pos_store::memory::MemoryStore;
 use ulid::Ulid;
@@ -33,6 +38,7 @@ const INPUT_EVENT: &str = "agent.stager.input";
 #[derive(Default)]
 struct Probe {
     anchors: Vec<Option<SnapshotAnchor>>,
+    delivered: Vec<Vec<InterventionInputV1>>,
     commits: usize,
     aborts: usize,
 }
@@ -79,6 +85,7 @@ struct FixtureDriver {
     drafts: usize,
     step_inputs: Vec<DirectInputRefV1>,
     direct_inputs: Vec<DirectInputRefV1>,
+    targets: Vec<InterventionTargetV1>,
     fail: Arc<AtomicBool>,
     fault: Arc<AtomicBool>,
     probe: Shared,
@@ -112,6 +119,10 @@ impl Driver for FixtureDriver {
         view: ObservationView<'_>,
     ) -> Result<StepOutput, RuntimeError> {
         self.probe.lock().anchors.push(view.anchor());
+        self.probe
+            .lock()
+            .delivered
+            .push(view.interventions().to_vec());
         if self.fail.load(Ordering::SeqCst) {
             return Err(RuntimeError::NoDriver {
                 name: self.name.to_owned(),
@@ -119,6 +130,10 @@ impl Driver for FixtureDriver {
         }
         let outputs = (0..self.drafts).map(|index| self.output(index)).collect();
         Ok(StepOutput::declared(self.step_inputs.clone(), outputs))
+    }
+
+    fn intervention_targets(&self) -> &[InterventionTargetV1] {
+        &self.targets
     }
 
     fn commit_step(&mut self) {
@@ -182,6 +197,7 @@ fn lead_driver(fail: &Arc<AtomicBool>, fault: &Arc<AtomicBool>, probe: &Shared) 
             seq: Seq::from_u64(1),
         }],
         direct_inputs: vec![node_digest(0x31)],
+        targets: Vec::new(),
         fail: Arc::clone(fail),
         fault: Arc::clone(fault),
         probe: probe.clone(),
@@ -195,6 +211,7 @@ fn tail_driver(probe: &Shared) -> FixtureDriver {
         drafts: 1,
         step_inputs: Vec::new(),
         direct_inputs: Vec::new(),
+        targets: Vec::new(),
         fail: Arc::new(AtomicBool::new(false)),
         fault: Arc::new(AtomicBool::new(false)),
         probe: probe.clone(),
@@ -218,6 +235,22 @@ fn world() -> TestResult<World> {
 /// A world whose registry also holds the Driver without an output policy
 /// when `silent` is set.
 fn world_with(silent: bool) -> TestResult<World> {
+    build(silent, Vec::new(), Vec::new())
+}
+
+/// A world whose lead and tail Drivers declare the given Intervention targets.
+fn world_targeting(
+    lead: Vec<InterventionTargetV1>,
+    tail: Vec<InterventionTargetV1>,
+) -> TestResult<World> {
+    build(false, lead, tail)
+}
+
+fn build(
+    silent: bool,
+    lead_targets: Vec<InterventionTargetV1>,
+    tail_targets: Vec<InterventionTargetV1>,
+) -> TestResult<World> {
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     let mut store = MemoryStore::new();
     store.bind_erasure_gate(Arc::clone(&gate))?;
@@ -227,8 +260,16 @@ fn world_with(silent: bool) -> TestResult<World> {
     let fault = Arc::new(AtomicBool::new(false));
     let (lead, tail) = (Shared::default(), Shared::default());
     let mut registry = PluginRegistry::new().with_erasure_gate(gate);
-    register(&mut registry, 0x7101, lead_driver(&fail, &fault, &lead))?;
-    register(&mut registry, 0x7102, tail_driver(&tail))?;
+    let lead_driver = FixtureDriver {
+        targets: lead_targets,
+        ..lead_driver(&fail, &fault, &lead)
+    };
+    let tail_driver = FixtureDriver {
+        targets: tail_targets,
+        ..tail_driver(&tail)
+    };
+    register(&mut registry, 0x7101, lead_driver)?;
+    register(&mut registry, 0x7102, tail_driver)?;
     if silent {
         registry.register_driver(Box::new(SilentDriver))?;
     }
@@ -255,8 +296,20 @@ fn world_with(silent: bool) -> TestResult<World> {
 
 impl World {
     fn step(&mut self) -> Result<Vec<CounterfactualDeclaredStepV1>, RuntimeError> {
-        self.registry
-            .step_fork_drivers(self.fork, &self.ancestry, self.cut, &self.events)
+        self.step_with(&[])
+    }
+
+    fn step_with(
+        &mut self,
+        interventions: &[InterventionV1],
+    ) -> Result<Vec<CounterfactualDeclaredStepV1>, RuntimeError> {
+        self.registry.step_fork_drivers(
+            self.fork,
+            &self.ancestry,
+            self.cut,
+            &self.events,
+            interventions,
+        )
     }
 }
 
@@ -394,11 +447,18 @@ impl World {
 }
 
 fn stage(world: &mut World) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
+    stage_with(world, &[])
+}
+
+fn stage_with(
+    world: &mut World,
+    interventions: &[InterventionV1],
+) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
     let generation = ForkGenerationV1 {
         fork: world.fork,
         generation: 1,
     };
-    let inputs = CounterfactualTickInputsV1::for_test(generation, 5, &[], &[], &[]);
+    let inputs = CounterfactualTickInputsV1::for_test(generation, 5, interventions, &[], &[]);
     world.stager().stage_tick_with_dependencies(&inputs)
 }
 
@@ -421,5 +481,210 @@ fn the_stager_reports_a_failing_driver_as_the_opaque_failure() -> TestResult {
     assert_eq!(stage(&mut world), Err(CounterfactualTickFailureV1));
     assert_eq!(world.lead.lock().aborts, 1);
     assert_eq!(world.tail.lock().anchors, Vec::new());
+    Ok(())
+}
+
+const VELOCITY: &str = "velocity";
+const MASS: &str = "mass";
+
+fn target(target_schema_id: u32, field: &str) -> InterventionTargetV1 {
+    InterventionTargetV1 {
+        target_schema_id,
+        target_field: field.to_owned(),
+    }
+}
+
+fn intervention(target_schema_id: u32, field: &str, effective_tick: u64, id: u8) -> InterventionV1 {
+    InterventionV1 {
+        intervention_id: [id; 16],
+        target_schema_id,
+        target_entity_id: format!("body-{id}"),
+        target_field: field.to_owned(),
+        operation: InterventionOperationV1::AssignValue,
+        value_digest: [id.wrapping_add(100); 32],
+        effective_tick,
+        ordinal: 0,
+        principal_id: "principal:operator".to_owned(),
+        capability: "intervene".to_owned(),
+        consent_epoch: 3,
+        consent_decision_digest: [4; 32],
+        rationale: "what if".to_owned(),
+        provenance_digest: [6; 32],
+    }
+}
+
+/// Everything a Driver can read of one delivered Intervention.
+type Delivered = (Hash, u32, String, String, Hash, u64);
+
+fn visible(delivered: &[InterventionInputV1]) -> Vec<Delivered> {
+    delivered
+        .iter()
+        .map(|input| {
+            (
+                input.root(),
+                input.target_schema_id(),
+                input.target_entity_id().to_owned(),
+                input.target_field().to_owned(),
+                input.value_digest(),
+                input.effective_tick(),
+            )
+        })
+        .collect()
+}
+
+fn expected(intervention: &InterventionV1) -> TestResult<Delivered> {
+    Ok((
+        Hash::from_bytes(intervention.digest()?),
+        intervention.target_schema_id,
+        intervention.target_entity_id.clone(),
+        intervention.target_field.clone(),
+        Hash::from_bytes(intervention.value_digest),
+        intervention.effective_tick,
+    ))
+}
+
+fn last_delivered(probe: &Shared) -> Vec<Delivered> {
+    probe
+        .lock()
+        .delivered
+        .last()
+        .map(|delivered| visible(delivered))
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_driver_sees_only_the_interventions_that_match_its_declared_targets() -> TestResult {
+    let mut world = world_targeting(vec![target(7, VELOCITY)], vec![target(7, MASS)])?;
+    let velocity = intervention(7, VELOCITY, 3, 1);
+    let mass = intervention(7, MASS, 4, 2);
+    let other_schema = intervention(9, VELOCITY, 4, 3);
+    let other_field = intervention(7, "heading", 4, 4);
+    world.step_with(&[velocity.clone(), mass.clone(), other_schema, other_field])?;
+    assert_eq!(last_delivered(&world.lead), vec![expected(&velocity)?]);
+    assert_eq!(last_delivered(&world.tail), vec![expected(&mass)?]);
+    Ok(())
+}
+
+#[test]
+fn a_driver_that_declares_no_target_sees_no_intervention() -> TestResult {
+    let mut world = world_targeting(vec![target(7, VELOCITY)], Vec::new())?;
+    world.step_with(&[intervention(7, VELOCITY, 3, 1)])?;
+    assert_eq!(world.tail.lock().delivered, vec![Vec::new()]);
+    Ok(())
+}
+
+#[test]
+fn two_drivers_on_one_target_both_see_it_in_plan_order() -> TestResult {
+    let mut world = world_targeting(vec![target(7, VELOCITY)], vec![target(7, VELOCITY)])?;
+    let first = intervention(7, VELOCITY, 3, 1);
+    let second = intervention(7, VELOCITY, 5, 2);
+    world.step_with(&[first.clone(), second.clone()])?;
+    let both = vec![expected(&first)?, expected(&second)?];
+    assert_eq!(last_delivered(&world.lead), both);
+    assert_eq!(last_delivered(&world.tail), both);
+    Ok(())
+}
+
+#[test]
+fn an_intervention_without_a_valid_digest_is_not_delivered() -> TestResult {
+    let mut world = world_targeting(vec![target(7, VELOCITY)], Vec::new())?;
+    let mut invalid = intervention(7, VELOCITY, 3, 1);
+    invalid.rationale = "x".repeat(5_000);
+    let valid = intervention(7, VELOCITY, 4, 2);
+    world.step_with(&[invalid, valid.clone()])?;
+    assert_eq!(last_delivered(&world.lead), vec![expected(&valid)?]);
+    Ok(())
+}
+
+#[test]
+fn the_stager_delivers_every_effective_intervention_on_a_later_tick() -> TestResult {
+    let mut world = world_targeting(vec![target(7, VELOCITY)], Vec::new())?;
+    let earlier = intervention(7, VELOCITY, 3, 1);
+    let riding = intervention(7, VELOCITY, 5, 2);
+    stage_with(&mut world, &[earlier.clone(), riding.clone()])
+        .map_err(|_| "the stager must stage the Tick")?;
+    assert_eq!(
+        last_delivered(&world.lead),
+        vec![expected(&earlier)?, expected(&riding)?]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_delivered_view_holds_nothing_personal() -> TestResult {
+    let mut world = world_targeting(vec![target(7, VELOCITY)], Vec::new())?;
+    world.step_with(&[intervention(7, VELOCITY, 3, 1)])?;
+    let shown = format!("{:?}", world.lead.lock().delivered);
+    for personal in ["principal:operator", "what if", "intervene"] {
+        assert!(
+            !shown.contains(personal),
+            "{personal} must not be delivered"
+        );
+    }
+    Ok(())
+}
+
+fn registration_error(
+    lead: Vec<InterventionTargetV1>,
+) -> TestResult<Option<PluginCompositionErrorV1>> {
+    let Err(error) = world_targeting(lead, Vec::new()) else {
+        return Ok(None);
+    };
+    match error.downcast::<RuntimeError>().map(|error| *error)? {
+        RuntimeError::Composition(composition) => Ok(Some(composition)),
+        other => Err(Box::new(other)),
+    }
+}
+
+fn distinct_targets(count: usize) -> TestResult<Vec<InterventionTargetV1>> {
+    (0..count)
+        .map(|index| Ok(target(u32::try_from(index)?, VELOCITY)))
+        .collect()
+}
+
+#[test]
+fn a_duplicate_target_is_refused_at_registration() -> TestResult {
+    let duplicated = vec![
+        target(7, VELOCITY),
+        target(8, VELOCITY),
+        target(7, VELOCITY),
+    ];
+    assert_eq!(
+        registration_error(duplicated)?,
+        Some(PluginCompositionErrorV1::InvalidInterventionTargets)
+    );
+    let same_schema_other_field = vec![target(7, VELOCITY), target(7, MASS)];
+    assert_eq!(registration_error(same_schema_other_field)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_field_over_the_byte_bound_is_refused_at_registration() -> TestResult {
+    let at_bound = vec![target(
+        7,
+        &"f".repeat(MAX_INTERVENTION_TARGET_FIELD_BYTES_V1),
+    )];
+    assert_eq!(registration_error(at_bound)?, None);
+    let over = vec![target(
+        7,
+        &"f".repeat(MAX_INTERVENTION_TARGET_FIELD_BYTES_V1 + 1),
+    )];
+    assert_eq!(
+        registration_error(over)?,
+        Some(PluginCompositionErrorV1::InvalidInterventionTargets)
+    );
+    Ok(())
+}
+
+#[test]
+fn more_targets_than_the_count_bound_are_refused_at_registration() -> TestResult {
+    assert_eq!(
+        registration_error(distinct_targets(MAX_INTERVENTION_TARGETS_V1)?)?,
+        None
+    );
+    assert_eq!(
+        registration_error(distinct_targets(MAX_INTERVENTION_TARGETS_V1 + 1)?)?,
+        Some(PluginCompositionErrorV1::InvalidInterventionTargets)
+    );
     Ok(())
 }

@@ -5,7 +5,8 @@
 //! takes its policy identity and one output authority per output from the
 //! registry entry, so a Driver cannot declare an authority its output policy
 //! does not bind. The stager never receives a store: the host supplies the
-//! Fork's ancestry and its committed Event prefix once.
+//! Fork's ancestry and its committed Event prefix once. Each Tick delivers the
+//! Interventions effective at it to the Drivers that declared their target.
 
 use pos_core::{ids::TimelineId, Event, Seq, TimelineMeta};
 
@@ -52,7 +53,7 @@ impl<'a> RegistryBackedStagerV1<'a> {
 impl CounterfactualDeclaringTickStagerV1 for RegistryBackedStagerV1<'_> {
     fn stage_tick_with_dependencies(
         &mut self,
-        _inputs: &CounterfactualTickInputsV1<'_>,
+        inputs: &CounterfactualTickInputsV1<'_>,
     ) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
         let steps = self
             .registry
@@ -61,6 +62,7 @@ impl CounterfactualDeclaringTickStagerV1 for RegistryBackedStagerV1<'_> {
                 &self.ancestry,
                 self.observed_through,
                 &self.committed_events,
+                inputs.effective_interventions(),
             )
             .map_err(|_| CounterfactualTickFailureV1)?;
         Ok(CounterfactualStagedTickV1 {
