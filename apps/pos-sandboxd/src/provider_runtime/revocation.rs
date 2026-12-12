@@ -17,10 +17,11 @@
 //! 6. build RCA1 (`remaining-matching-attempts = 0`), sign it through the
 //!    one runtime-attestation signer, verify it, and write it.
 //!
-//! Every other outcome writes zero bytes. The acknowledged exchange is
-//! retained: a byte-identical RCC1 and RCU1 get the retained RCA1 bytes
-//! again, with no new signature and without repeating steps 3 to 5, and
-//! every other exchange afterwards gets zero bytes. The
+//! Every other outcome writes no RCA1. A signed RCA1 is retained with its
+//! RCC1 and RCU1 before it is written, so a write that fails, for example
+//! past the deadline, loses nothing: a byte-identical RCC1 and RCU1 get the
+//! retained RCA1 bytes, with no new signature and without repeating steps 3
+//! to 5, and every other exchange afterwards gets zero bytes. The
 //! [`ExchangeObserver`] learns of the fence before the source is awaited,
 //! and of the acknowledgement before its bytes are written.
 //!
@@ -110,15 +111,16 @@ pub enum ExchangeOutcome {
     Acknowledged,
     /// The retained RCA1 was written again.
     Resent,
-    /// Zero bytes were written; `fenced` once the attempt state source was
-    /// reached, whatever it returned.
+    /// No RCA1 was written whole; `fenced` once the attempt state source was
+    /// reached, whatever it returned. An RCA1 signed in this exchange is
+    /// retained for the resend even when its write failed.
     Refused {
         /// Whether the exchange reached the fence.
         fenced: bool,
     },
 }
 
-/// The last acknowledged exchange.
+/// The last signed exchange, retained before its RCA1 is written.
 #[derive(Debug)]
 struct Acknowledged {
     rcc1: Vec<u8>,

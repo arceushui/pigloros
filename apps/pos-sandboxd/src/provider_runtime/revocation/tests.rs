@@ -70,6 +70,19 @@ impl AttemptStateSource for Once {
     }
 }
 
+/// An observer that counts acknowledgements: each RCA1 is reported just
+/// after it is signed, so the count is the number of signatures.
+#[derive(Default)]
+struct Counted(AtomicUsize);
+
+impl ExchangeObserver for &Counted {
+    fn fencing(&self) {}
+
+    fn acknowledging(&self, _: &SandboxTrustSnapshot, _: &SandboxRevocationSnapshot) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// An observer with nothing to advance.
 struct Quiet;
 
@@ -248,10 +261,9 @@ fn refuses_unclean_views(
     Ok(())
 }
 
-/// An RCA1 that was signed but could not be written, as when the fence
-/// waited for a running attempt until the deadline, is retained: the
-/// byte-identical resend gets it, with no second view and nothing signed
-/// again.
+/// An RCA1 that was signed but could not be written is retained: the
+/// byte-identical resend gets it, with no second view and no second
+/// signature. The failed write stands in for one past the deadline.
 fn an_unwritten_acknowledgement_is_resent(
     admitted: &AdmittedSelectorProvider,
     signer: &KeyFileRuntimeSigner,
@@ -260,7 +272,13 @@ fn an_unwritten_acknowledgement_is_resent(
     let context = cancellation_context(admitted, &update, Vec::new(), Vec::new())?;
     let context_bytes = context.to_canonical_cbor()?;
     let pair = [context_bytes.as_slice(), update.as_slice()];
-    let responder = responder(admitted, signer, Once(AtomicBool::new(false)), Quiet);
+    let acknowledged = Counted::default();
+    let responder = responder(
+        admitted,
+        signer,
+        Once(AtomicBool::new(false)),
+        &acknowledged,
+    );
     // The client is gone before the answer: the write fails.
     let (mut client, server) = UnixStream::pair()?;
     send(&mut client, &pair, true)?;
@@ -279,6 +297,8 @@ fn an_unwritten_acknowledgement_is_resent(
         [70; 16],
         next,
     )?;
+    // The resend signed nothing.
+    assert_eq!(acknowledged.0.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
