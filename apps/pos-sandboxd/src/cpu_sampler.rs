@@ -28,14 +28,18 @@ struct System {
     blocked: u64,
 }
 
+/// Ticks summed by key, each with the label it is reported under.
+type Groups = HashMap<String, (String, u64)>;
+
 /// One reading of `/proc`.
 #[derive(Debug, Default)]
 pub(crate) struct Sample {
     system: System,
     /// This process's thread ticks, summed by thread name.
-    threads: HashMap<String, u64>,
-    /// Every process's ticks, by `name:pid`.
-    processes: HashMap<String, u64>,
+    threads: Groups,
+    /// Every process's ticks by PID, labelled `name:pid`. A kernel worker
+    /// renames itself, so the name is not part of the key.
+    processes: Groups,
 }
 
 impl Sample {
@@ -44,8 +48,10 @@ impl Sample {
         let stat = std::fs::read_to_string(proc.join("stat")).unwrap_or_default();
         Self {
             system: system(&stat),
-            threads: grouped(&proc.join("self/task"), |name, _| name.to_owned()),
-            processes: grouped(proc, |name, pid| format!("{name}:{pid}")),
+            threads: grouped(&proc.join("self/task"), |name, _| {
+                (name.to_owned(), name.to_owned())
+            }),
+            processes: grouped(proc, |name, pid| (pid.to_owned(), format!("{name}:{pid}"))),
         }
     }
 
@@ -100,10 +106,10 @@ fn ticks(stat: &str) -> Option<(&str, u64)> {
     Some((name, user + system))
 }
 
-/// The ticks of every numbered entry of `directory`, summed by `key` of the
-/// entry's name and number.
-fn grouped(directory: &Path, key: impl Fn(&str, &str) -> String) -> HashMap<String, u64> {
-    let mut grouped = HashMap::new();
+/// The ticks of every numbered entry of `directory`, summed by the key that
+/// `key` gives the entry's name and number, with the label it gives.
+fn grouped(directory: &Path, key: impl Fn(&str, &str) -> (String, String)) -> Groups {
+    let mut grouped = Groups::new();
     for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
         let number = entry.file_name().to_string_lossy().into_owned();
         if !number.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -111,20 +117,22 @@ fn grouped(directory: &Path, key: impl Fn(&str, &str) -> String) -> HashMap<Stri
         }
         let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
         if let Some((name, spent)) = ticks(&stat) {
-            *grouped.entry(key(name, &number)).or_default() += spent;
+            let (key, label) = key(name, &number);
+            let group = grouped.entry(key).or_insert((label, 0));
+            group.1 += spent;
         }
     }
     grouped
 }
 
-/// The `most` entries of `after` that spent ticks since `before`, most first,
-/// as `key=ticks`.
-fn spent(before: &HashMap<String, u64>, after: &HashMap<String, u64>, most: usize) -> String {
+/// The `most` groups of `after` that spent ticks since `before`, most first,
+/// as `label=ticks`.
+fn spent(before: &Groups, after: &Groups, most: usize) -> String {
     let mut spent: Vec<(&str, u64)> = after
         .iter()
-        .map(|(key, ticks)| {
-            let earlier = before.get(key).copied().unwrap_or_default();
-            (key.as_str(), ticks.saturating_sub(earlier))
+        .map(|(key, (label, ticks))| {
+            let earlier = before.get(key).map_or(0, |(_, ticks)| *ticks);
+            (label.as_str(), ticks.saturating_sub(earlier))
         })
         .filter(|(_, ticks)| *ticks > 0)
         .collect();

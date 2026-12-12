@@ -76,7 +76,8 @@ fn a_sample_reports_what_each_group_spent_since_the_last() -> TestResult {
     let before = Sample::read(root);
 
     fs::write(root.join("stat"), proc_stat(250, 1100, 15, 5))?;
-    write_stat(&root.join("10"), &task_stat(10, "mountfsd", 30, 10))?;
+    // A kernel worker that renamed itself keeps its PID's ticks.
+    write_stat(&root.join("10"), &task_stat(10, "mountfsd-renamed", 30, 10))?;
     write_stat(&root.join("14"), &task_stat(14, "adapter", 4, 0))?;
     write_stat(&task.join("20"), &task_stat(20, "tokio-runtime-w", 2, 0))?;
     write_stat(&task.join("22"), &task_stat(22, "cpu-sampler", 1, 0))?;
@@ -86,7 +87,7 @@ fn a_sample_reports_what_each_group_spent_since_the_last() -> TestResult {
     assert_eq!(
         before.line(&after, "5.000001"),
         "cpu sample at 5.000001: busy 150 idle 100 iowait 5 running 5 blocked 1 \
-         | threads cpu-sampler=1 | top mountfsd:10=30 adapter:14=4"
+         | threads cpu-sampler=1 | top mountfsd-renamed:10=30 adapter:14=4"
     );
     Ok(())
 }
