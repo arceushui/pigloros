@@ -47,12 +47,13 @@ use crate::{
     AdmittedAction, GatewayError, EVENT_TYPE_ACTION, MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TYPE_BYTES,
 };
 
+use super::consent_read::{core_error, is_frozen, FencedReadErrorV1, FencedReadV1};
 use super::{
     action_admission::{action_attempt_id, action_attempt_key},
     admit_host_action, committed_receipt_action,
     decision_preview::{is_claim, owned_claim, preview_is_committed, scan, PreviewQuotaV1},
     host_action_error, reauthorize_action, with_host_action_fence, ActionAttemptRequest,
-    ActionCommandContext, ActionCommandError, AuthorizedActionContext,
+    ActionCommandContext, ActionCommandError, AuthorizedActionContext, StoreExecutorError,
 };
 
 /// The most Events one backwards chunk of the last-action scan reads.
@@ -270,9 +271,8 @@ fn shaped_factual(
     factual: TimelineId,
     actor: EntityId,
 ) -> CommitResult<bool> {
-    host.read_sender()
-        .and_then(|mut reads| reads.timeline(factual))
-        .map_err(commit_host_error)
+    host.read_fenced(|reads| reads.timeline(factual))
+        .map_err(commit_read_error)
         .and_then(|timeline| {
             factual_shape(timeline.as_ref(), actor)
                 .map(|_| true)
@@ -280,8 +280,15 @@ fn shaped_factual(
         })
 }
 
-/// A host refusal on the factual Timeline, answered as the #319 admission
-/// answers it (a frozen Timeline is `403 deleted`).
+/// A fenced read refusal on the factual Timeline.
+fn commit_read_error(error: FencedReadErrorV1) -> SimulatedCommitErrorV1 {
+    SimulatedCommitErrorV1::Action(ActionCommandError::Executor(StoreExecutorError::Store(
+        core_error(error),
+    )))
+}
+
+/// A host refusal on the factual Timeline, answered as the admission answers
+/// it (a frozen Timeline is `403 deleted`).
 fn commit_host_error(error: ErasureHostErrorV1) -> SimulatedCommitErrorV1 {
     SimulatedCommitErrorV1::Action(host_action_error(error))
 }
@@ -505,12 +512,11 @@ fn require_factual_root_headroom(
     host: &mut ErasureExecutionHostV1,
     limits: &SimulatedLimitsV1,
 ) -> CommitResult<()> {
-    host.read_sender()
-        .and_then(|mut reads| {
-            reads.client_root_timeline_count_bounded(limits.max_roots, &limits.host_roots)
-        })
-        .map_err(commit_host_error)
-        .and_then(|roots| root_headroom(roots, limits.max_roots))
+    host.read_fenced(|reads| {
+        reads.client_root_timeline_count_bounded(limits.max_roots, &limits.host_roots)
+    })
+    .map_err(commit_read_error)
+    .and_then(|roots| root_headroom(roots, limits.max_roots))
 }
 
 /// Room for one more root when `roots` client roots are held under the
@@ -594,9 +600,7 @@ fn last_simulated_action(
     actor: EntityId,
     elapsed: &mut dyn FnMut() -> Duration,
 ) -> PreviewResult<LastSimulatedActionV1> {
-    let read = host
-        .read_sender()
-        .and_then(|mut reads| reads.timeline(factual));
+    let read = host.read_fenced(|reads| reads.timeline(factual));
     unfrozen(read).and_then(|timeline| {
         timeline.map_or(Ok(LastSimulatedActionV1::Deleted), |timeline| {
             let shaped = factual_shape(timeline.as_ref(), actor);
@@ -628,12 +632,11 @@ fn scan_backwards(
 }
 
 /// `result`, with a frozen Timeline as `None`.
-fn unfrozen<T>(result: Result<T, ErasureHostErrorV1>) -> PreviewResult<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(ErasureHostErrorV1::AccessFrozen) => Ok(None),
-        Err(error) => Err(error.into()),
+fn unfrozen<T>(result: FencedReadV1<T>) -> PreviewResult<Option<T>> {
+    if is_frozen(&result) {
+        return Ok(None);
     }
+    result.map(Some).map_err(DecisionPreviewErrorV1::from)
 }
 
 /// One backwards last-action scan of a factual Timeline.
@@ -661,9 +664,8 @@ impl ActionScanV1 {
             from: Seq::from_u64(from),
             to: Some(Seq::from_u64(self.end)),
         };
-        let read = host
-            .read_sender()
-            .and_then(|mut reads| reads.read_bounded(self.factual, range, last_action_bounds()));
+        let read =
+            host.read_fenced(|reads| reads.read_bounded(self.factual, range, last_action_bounds()));
         unfrozen(read).map(|chunk| {
             chunk.map_or(Some(LastSimulatedActionV1::Deleted), |events| {
                 self.end = from - 1;
@@ -725,3 +727,7 @@ pub(crate) const fn last_action_bounds() -> EventReadBounds {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_tests;

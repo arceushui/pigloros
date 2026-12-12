@@ -547,6 +547,22 @@ fn the_lease_fence_holds_exactly_the_stored_generation() -> TestResult {
 }
 
 #[test]
+fn the_fence_table_probe_runs_in_the_guarded_transaction() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let ready = store.guarded(require_erasure_fence_table_ready)?;
+    assert_eq!(ready, Ok(()));
+    let unreadable = store.guarded(|binding| {
+        binding
+            .store()
+            .conn
+            .execute_batch("DROP TABLE erasure_fence_rows")?;
+        Ok::<_, rusqlite::Error>(require_erasure_fence_table_ready(binding))
+    })??;
+    assert_eq!(unreadable, Err(ErasureFenceRefusalV1::Unreadable));
+    closed(store)
+}
+
+#[test]
 fn the_qualified_open_validates_the_receipt_and_staging_tables() -> TestResult {
     for repair in [
         "DROP TABLE subject_data_append_receipts",

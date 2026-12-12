@@ -150,7 +150,7 @@ impl Server {
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(SERVER_KEY.to_vec()));
         let config = Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
@@ -436,7 +436,7 @@ fn reads_the_same_verified_bundle_as_every_other_source() -> TestResult {
     server.publish(&bundle);
 
     assert_eq!(read(&server, &bundle)??, bundle);
-    // The ring provider was set on the transport only, never process-wide.
+    // The aws-lc-rs provider was set on the transport only, never process-wide.
     assert!(rustls::crypto::CryptoProvider::get_default().is_none());
 
     // The manifest first, then every blob in digest order, all anonymous and

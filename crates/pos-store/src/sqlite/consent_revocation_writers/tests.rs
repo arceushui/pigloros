@@ -1374,6 +1374,10 @@ fn an_undecodable_stored_revocation_is_corrupt() -> TestResult {
 }
 
 fn restamped(world: &World) -> Result<Option<Operation>, Refusal> {
+    restamped_row(world).map(|row| row.map(|(operation_id, _, _)| operation_id))
+}
+
+fn restamped_row(world: &World) -> Result<Option<super::RestampedPendingV1>, Refusal> {
     world
         .store
         .restamp_pending_consent_revocation(world.g2, &mut no_sleep)
@@ -1604,4 +1608,5 @@ fn a_default_store_returns_busy_at_once_and_keeps_its_timeout() -> TestResult {
 }
 
 mod inventory;
+mod pending;
 mod signing;

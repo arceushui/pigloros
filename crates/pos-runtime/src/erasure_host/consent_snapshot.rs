@@ -9,7 +9,7 @@ use std::time::Duration;
 mod tests;
 
 /// Why a read inside the consent snapshot did not produce its value.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsentSnapshotReadErrorV1<E> {
     /// The sender is stale.
     Host(ErasureHostErrorV1),
@@ -28,6 +28,25 @@ pub(super) trait ConsentSnapshotPortV1 {
         authority: &ConsentAuthority,
         sleep: &mut dyn FnMut(Duration),
         read: &mut dyn FnMut(&dyn EventStore),
+    ) -> Result<(), ConsentAuthorityErrorV1>;
+
+    /// Open the fenced snapshot and leave it open, or refuse without opening it.
+    fn begin_consent_snapshot(
+        &self,
+        authority: &ConsentAuthority,
+        sleep: &mut dyn FnMut(Duration),
+    ) -> Result<(), ConsentAuthorityErrorV1>;
+
+    /// Close the snapshot opened by [`Self::begin_consent_snapshot`].
+    fn end_consent_snapshot(
+        &self,
+        authority: &ConsentAuthority,
+    ) -> Result<(), ConsentAuthorityErrorV1>;
+
+    /// Fence the authority on a read transaction already open on the store.
+    fn require_consent_in_open_transaction(
+        &self,
+        authority: &ConsentAuthority,
     ) -> Result<(), ConsentAuthorityErrorV1>;
 }
 
@@ -61,6 +80,54 @@ impl ConsentSnapshotPortV1 for pos_store::sqlite::SqliteStore {
             authority.require_serving().map(|()| read(self))
         }
     }
+
+    fn begin_consent_snapshot(
+        &self,
+        authority: &ConsentAuthority,
+        sleep: &mut dyn FnMut(Duration),
+    ) -> Result<(), ConsentAuthorityErrorV1> {
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        {
+            pos_store::sqlite::consent_authority_fence::begin_consent_snapshot(
+                self, authority, sleep,
+            )
+        }
+        #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+        {
+            unused_backoff(sleep);
+            authority.require_serving()
+        }
+    }
+
+    fn end_consent_snapshot(
+        &self,
+        authority: &ConsentAuthority,
+    ) -> Result<(), ConsentAuthorityErrorV1> {
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        {
+            pos_store::sqlite::consent_authority_fence::end_consent_snapshot(self, authority)
+        }
+        #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+        {
+            authority.require_serving()
+        }
+    }
+
+    fn require_consent_in_open_transaction(
+        &self,
+        authority: &ConsentAuthority,
+    ) -> Result<(), ConsentAuthorityErrorV1> {
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        {
+            pos_store::sqlite::consent_authority_fence::require_consent_in_open_transaction(
+                self, authority,
+            )
+        }
+        #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+        {
+            authority.require_serving()
+        }
+    }
 }
 
 /// The memory adapter has no lease row, so only the authority's own state fences it.
@@ -72,6 +139,28 @@ impl ConsentSnapshotPortV1 for pos_store::memory::MemoryStore {
         read: &mut dyn FnMut(&dyn EventStore),
     ) -> Result<(), ConsentAuthorityErrorV1> {
         authority.require_serving().map(|()| read(self))
+    }
+
+    fn begin_consent_snapshot(
+        &self,
+        authority: &ConsentAuthority,
+        _sleep: &mut dyn FnMut(Duration),
+    ) -> Result<(), ConsentAuthorityErrorV1> {
+        authority.require_serving()
+    }
+
+    fn end_consent_snapshot(
+        &self,
+        authority: &ConsentAuthority,
+    ) -> Result<(), ConsentAuthorityErrorV1> {
+        authority.require_serving()
+    }
+
+    fn require_consent_in_open_transaction(
+        &self,
+        authority: &ConsentAuthority,
+    ) -> Result<(), ConsentAuthorityErrorV1> {
+        authority.require_serving()
     }
 }
 

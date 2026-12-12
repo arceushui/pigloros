@@ -387,6 +387,7 @@ pub struct CommunityPassCandidateV1 {
     selected_head: Zeroizing<Vec<u8>>,
     graph_root: Zeroizing<Vec<u8>>,
     graph_root_digest: Hash,
+    graph_roots: Vec<CommunityNativeNodeReferenceV1>,
     head_digest: Hash,
     draft_vector_digest: Hash,
     manifest_digest: Hash,
@@ -1568,28 +1569,33 @@ fn selected_head(
 fn graph_root(
     frame: &Frame,
     input: &CommunityPassCandidateInputV1<'_>,
-    members: &[MemberBuild],
+    roots: &[CommunityNativeNodeReferenceV1],
     chosen: (CommunityGraphCountsV1, Hash),
 ) -> Result<(Zeroizing<Vec<u8>>, Hash), Error> {
-    let roots = graph_roots(input, members);
     CommunityGraphRootV1::new(CommunityGraphRootInputV1 {
         store_incarnation: frame.store_incarnation,
         timeline: frame.timeline,
         generation: frame.generation,
         profile_digest: input.reservation.profile_digest,
         selected_head_digest: chosen.1,
-        roots: CommunityNativeNodeReferencesV1::from_references(&roots),
+        roots: CommunityNativeNodeReferencesV1::from_references(roots),
         graph_counts: chosen.0,
         evidence_not_after_micros: frame.evidence.execution_horizon_micros,
     })
     .map(|root| (root.to_canonical_cbor(), root.digest()))
 }
 
+/// The graph the pass selects: its counts and its CGR1 roots.
+struct Graph<'r> {
+    counts: CommunityGraphCountsV1,
+    roots: &'r [CommunityNativeNodeReferenceV1],
+}
+
 fn build_head(
     frame: &Frame,
     input: &CommunityPassCandidateInputV1<'_>,
     members: &[MemberBuild],
-    counts: CommunityGraphCountsV1,
+    graph: Graph<'_>,
 ) -> Result<Head, Error> {
     CommunityHostProgressV1::new(
         frame.timeline,
@@ -1597,26 +1603,26 @@ fn build_head(
         Some(input.host.tick),
         Some(input.host.simulation_time),
     )
-    .and_then(|host| head_over(frame, input, members, (counts, &host)))
+    .and_then(|host| head_over(frame, input, members, (graph, &host)))
 }
 
 fn head_over(
     frame: &Frame,
     input: &CommunityPassCandidateInputV1<'_>,
     members: &[MemberBuild],
-    chosen: (CommunityGraphCountsV1, &CommunityHostProgressV1),
+    chosen: (Graph<'_>, &CommunityHostProgressV1),
 ) -> Result<Head, Error> {
-    let (counts, host) = chosen;
+    let (graph, host) = chosen;
     selected_head(frame, input, members, host).and_then(|(selected, selected_digest)| {
-        graph_root(frame, input, members, (counts, selected_digest)).map(|(root, root_digest)| {
-            Head {
+        graph_root(frame, input, graph.roots, (graph.counts, selected_digest)).map(
+            |(root, root_digest)| Head {
                 host: host.to_canonical_cbor(),
                 selected,
                 selected_digest,
                 root,
                 root_digest,
-            }
-        })
+            },
+        )
     })
 }
 
@@ -1674,7 +1680,16 @@ impl CommunityPassCandidateV1 {
         let members = build_members(frame, input)?;
         let (drafts, vector_digest) = empty_drafts(input)?;
         let counts = graph_counts(frame, &input.prior, &members);
-        let head = build_head(frame, input, &members, counts)?;
+        let roots = graph_roots(input, &members);
+        let head = build_head(
+            frame,
+            input,
+            &members,
+            Graph {
+                counts,
+                roots: &roots,
+            },
+        )?;
         Ok(Self {
             pass_key: frame.pass_key,
             recording_horizon: frame.evidence.recording_horizon_micros,
@@ -1688,6 +1703,7 @@ impl CommunityPassCandidateV1 {
             selected_head: head.selected,
             graph_root: head.root,
             graph_root_digest: head.root_digest,
+            graph_roots: roots,
             head_digest: head.selected_digest,
             draft_vector_digest: vector_digest,
             manifest_digest: drafts[1].logical_digest,
@@ -1757,6 +1773,13 @@ impl CommunityPassCandidateV1 {
     #[must_use]
     pub fn graph_root(&self) -> &[u8] {
         &self.graph_root
+    }
+
+    /// The CGR1 roots, sorted: the new revision of each invoked member and
+    /// the selected one of the others.
+    #[must_use]
+    pub fn graph_roots(&self) -> &[CommunityNativeNodeReferenceV1] {
+        &self.graph_roots
     }
 
     /// The CGR1 and CPD1 graph counts.

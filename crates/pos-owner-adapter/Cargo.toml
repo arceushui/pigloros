@@ -50,6 +50,8 @@ rand = { workspace = true }
 rustix = { workspace = true, features = ["process"] }
 # The acceptance matrix runs over the durable subject key staging store.
 pos-store = { path = "../pos-store", features = ["test-support"] }
+# Root tests seed B6 fence rows, including malformed ones, in the store file.
+rusqlite = { workspace = true }
 tempfile = "3"
 
 [lints]

@@ -276,6 +276,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_agent_command_guard.py",
         },
         {
+            "name": "Test agent edit guard",
+            "run": "python scripts/test_agent_edit_guard.py",
+        },
+        {
             "name": "Test provider conformance judge",
             "run": "python scripts/test_check_provider_conformance.py",
         },
@@ -4079,6 +4083,7 @@ STATIC_LAUNCHER_JOB_SET = ['asan',
  'coverage',
  'depgraph',
  'docker-build',
+ 'dynamic-ci',
  'feature-matrix',
  'fmt',
  'ledger-windows',

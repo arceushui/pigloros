@@ -330,27 +330,164 @@ fn the_nonce_seam_reserves_through_the_held_ledger_for_the_proven_store() -> Tes
     Ok(())
 }
 
+fn empty_ledger_image() -> TestResult<Vec<u8>> {
+    Ok(SubjectNonceLedgerV1::new(Vec::new())?.as_bytes().to_vec())
+}
+
 #[test]
-fn the_nonce_seam_refuses_without_a_ledger_and_creates_none() -> TestResult {
+fn composing_provisions_the_canonical_empty_ledger_and_reserves_nothing() -> TestResult {
     let fixture = installed(true)?;
     let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let path = fixture.leaf().join(LEDGER);
+    let image = empty_ledger_image()?;
+    assert_eq!(fs::read(&path)?, image);
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(
+        fs::metadata(fixture.leaf())?.permissions().mode() & 0o7777,
+        0o700
+    );
     let digest = Hash::from_bytes(derived("owner root subject root"));
     let identity = encryption_identity()?;
     let mut ledger = OwnerNonceLedgerV1 { lock: &root.lock };
-    assert_eq!(
-        ledger.read_ledger_bytes(),
-        Err(SubjectNonceLedgerStorageErrorV1)
-    );
-    assert_eq!(
-        ledger.replace_ledger_bytes(b"replacement"),
-        Err(SubjectNonceLedgerStorageErrorV1)
-    );
+    assert_eq!(ledger.read_ledger_bytes(), Ok(image.clone()));
     assert_eq!(
         root.seams().nonces.reserve_data_counter(identity, digest),
         Err(SubjectDataConsumerErrorV1::NonceReservationRefused)
     );
-    assert!(!fixture.leaf().join(LEDGER).exists());
+    assert_eq!(fs::read(&path)?, image);
     root.close()?;
+    Ok(())
+}
+
+fn recompose(fixture: &Fixture) -> TestResult {
+    OwnerRootV1::compose(&fixture.paths())?.close()?;
+    Ok(())
+}
+
+fn replace_ledger(fixture: &Fixture, bytes: &[u8]) -> TestResult {
+    fs::write(fixture.leaf().join(LEDGER), bytes)?;
+    Ok(())
+}
+
+/// Compose, replace the ledger with `bytes`, then compose again.
+fn recompose_over(fixture: &Fixture, bytes: &[u8]) -> TestResult {
+    recompose(fixture)?;
+    replace_ledger(fixture, bytes)?;
+    recompose(fixture)
+}
+
+#[test]
+fn composing_never_touches_a_present_valid_ledger() -> TestResult {
+    let fixture = installed(true)?;
+    let row = SubjectNonceLedgerRowV1 {
+        owner_id: subject_owner_id(subject())?,
+        epoch: 1,
+        root_material_digest: derived("owner root subject root"),
+        store_file_id: pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1::Linux {
+            device: 7,
+            inode: 11,
+        },
+        data_next: 12,
+        bootstrap_next: 3,
+    };
+    let valid = SubjectNonceLedgerV1::new([row])?.as_bytes().to_vec();
+    recompose_over(&fixture, &valid)?;
+    assert_eq!(fs::read(fixture.leaf().join(LEDGER))?, valid);
+    Ok(())
+}
+
+#[test]
+fn composing_never_touches_a_present_corrupt_ledger() -> TestResult {
+    let fixture = installed(true)?;
+    recompose_over(&fixture, b"not a ledger")?;
+    assert_eq!(fs::read(fixture.leaf().join(LEDGER))?, b"not a ledger");
+    Ok(())
+}
+
+const FENCE_INSERT: &str = "INSERT INTO erasure_fence_rows \
+    (timeline_id, erasure_request_id, lifecycle_code) VALUES";
+
+fn seed_fence_rows(fixture: &Fixture, statements: &str) -> TestResult {
+    let path = fixture.database.path().join(MAIN);
+    rusqlite::Connection::open(&path)?.execute_batch(statements)?;
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// An installed store whose fence table received `statements` before the
+/// namespace install.
+fn installed_with_fence_rows(statements: &str) -> TestResult<Fixture> {
+    let fixture = uninstalled(true)?;
+    seed_fence_rows(&fixture, statements)?;
+    install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
+    Ok(fixture)
+}
+
+#[test]
+fn a_valid_fence_row_never_blocks_readiness_at_any_lifecycle_code() -> TestResult {
+    let rows = (2..=6)
+        .map(|code| format!("('01ARZ3NDEKTSV4RRFFQ69G5FA{code}', zeroblob(32), {code})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let fixture = installed_with_fence_rows(&format!("{FENCE_INSERT} {rows};"))?;
+    OwnerRootV1::compose(&fixture.paths())?.close()?;
+    assert!(fixture.leaf().join(LEDGER).exists());
+    Ok(())
+}
+
+fn assert_refused_before_any_ledger(fixture: &Fixture, label: &str) {
+    assert_eq!(
+        refusal(fixture),
+        Some(OwnerRootErrorV1::ErasureFenceUnreadable),
+        "{label}"
+    );
+    assert!(!fixture.leaf().join(LEDGER).exists(), "{label}");
+    assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
+}
+
+#[test]
+fn an_unreadable_fence_table_refuses_before_any_ledger_is_created() -> TestResult {
+    let statements = [
+        ("missing", "DROP TABLE erasure_fence_rows"),
+        (
+            "wrong columns",
+            "DROP TABLE erasure_fence_rows; CREATE TABLE erasure_fence_rows (timeline_id TEXT)",
+        ),
+    ];
+    for (label, statement) in statements {
+        let fixture = installed(true)?;
+        seed_fence_rows(&fixture, statement)?;
+        assert_refused_before_any_ledger(&fixture, label);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_malformed_row_of_another_timeline_does_not_refuse_compose() -> TestResult {
+    let fixture = uninstalled(true)?;
+    seed_fence_rows(
+        &fixture,
+        &format!(
+            "PRAGMA ignore_check_constraints = ON; \
+             {FENCE_INSERT} ('01arz3ndektsv4rrffq69g5fav', zeroblob(31), 0);"
+        ),
+    )?;
+    install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
+    OwnerRootV1::compose(&fixture.paths())?.close()?;
+    assert!(fixture.leaf().join(LEDGER).exists());
+    Ok(())
+}
+
+#[test]
+fn a_blocked_ledger_creation_is_reported_as_interface_unavailable() -> TestResult {
+    let fixture = installed(true)?;
+    let lock = SubjectEncryptorLock::acquire(fixture.state.path())?;
+    fs::create_dir(fixture.leaf().join("subject-nonce-ledger.v1.tmp"))?;
+    assert_eq!(
+        provision_ledger(&lock),
+        Err(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    assert!(!fixture.leaf().join(LEDGER).exists());
     Ok(())
 }
 

@@ -5,7 +5,9 @@ use pos_core::ids::TimelineId;
 use rusqlite::{params, types::Value, Connection, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
-use super::{require_no_erasure_fence_rows, ErasureFenceRefusalV1};
+use super::{
+    require_erasure_fence_table_readable, require_no_erasure_fence_rows, ErasureFenceRefusalV1,
+};
 use crate::sqlite::SqliteStore;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -388,5 +390,49 @@ fn the_check_reads_the_enclosing_transaction() -> TestResult {
     store.conn.execute_batch("ROLLBACK")?;
 
     assert_eq!(check(&store.conn, timeline)?, Ok(()), "the row rolled back");
+    Ok(())
+}
+
+#[test]
+fn the_table_probe_passes_with_no_rows_valid_rows_and_malformed_rows() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    assert_eq!(require_erasure_fence_table_readable(&store.conn), Ok(()));
+    for lifecycle in 2..=6 {
+        row(
+            &store.conn,
+            TimelineId::new(),
+            &format!("ready-{lifecycle}"),
+            lifecycle,
+        )?;
+    }
+    assert_eq!(require_erasure_fence_table_readable(&store.conn), Ok(()));
+    store
+        .conn
+        .execute_batch("PRAGMA ignore_check_constraints = ON")?;
+    insert(
+        &store.conn,
+        &Value::Text("SHORT".to_owned()),
+        &Value::Blob(request("shape")),
+        &Value::Integer(0),
+    )?;
+    assert_eq!(require_erasure_fence_table_readable(&store.conn), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn the_table_probe_refuses_a_missing_table_and_wrong_columns() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    store.conn.execute_batch("DROP TABLE erasure_fence_rows")?;
+    assert_eq!(
+        require_erasure_fence_table_readable(&store.conn),
+        Err(ErasureFenceRefusalV1::Unreadable)
+    );
+    store
+        .conn
+        .execute_batch("CREATE TABLE erasure_fence_rows (timeline_id TEXT)")?;
+    assert_eq!(
+        require_erasure_fence_table_readable(&store.conn),
+        Err(ErasureFenceRefusalV1::Unreadable)
+    );
     Ok(())
 }

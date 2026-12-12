@@ -1063,7 +1063,9 @@ const fn store_problem(error: &CoreError) -> Option<ProblemShape> {
             StatusCode::NOT_FOUND,
             false,
         )),
-        CoreError::ErasureContainmentUnavailable | CoreError::ModeBindingStale => Some(UNAVAILABLE),
+        CoreError::ErasureContainmentUnavailable
+        | CoreError::ModeBindingStale
+        | CoreError::ConsentAuthority(_) => Some(UNAVAILABLE),
         _ => None,
     }
 }
@@ -1111,6 +1113,7 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         | GatewayError::LedgerUnavailable
         | GatewayError::OwnTracksOwnerKeyUnavailable
         | GatewayError::ConsentAuthority(_)
+        | GatewayError::ConsentRevocationAlreadyRecorded
         | GatewayError::ActionAdmissionUnavailable
         | GatewayError::AuthorizationEvidenceUnavailable => UNAVAILABLE,
         GatewayError::Consent(_) => (Code::ConsentInvalid, StatusCode::FORBIDDEN, false),
@@ -2390,7 +2393,7 @@ osf_link = \"https://osf.io/example\"\n";
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn problem_cases() -> [(GatewayError, &'static str, bool); 17] {
+    fn problem_cases() -> [(GatewayError, &'static str, bool); 18] {
         [
             (
                 GatewayError::DependencySetExhausted,
@@ -2416,6 +2419,11 @@ osf_link = \"https://osf.io/example\"\n";
                 GatewayError::ConsentRevocationFenceMismatch,
                 "consent-invalid",
                 false,
+            ),
+            (
+                GatewayError::ConsentRevocationAlreadyRecorded,
+                "temporarily-unavailable",
+                true,
             ),
             (GatewayError::LedgerWriteDisabled, "unauthorized", false),
             (
@@ -3377,6 +3385,14 @@ osf_link = \"https://osf.io/example\"\n";
         ))
         .into_response();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn a_refused_consent_authority_is_unavailable_as_a_store_error() {
+        use axum::response::IntoResponse;
+        let refusal = CoreError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::LeaseFenced);
+        let response = GatewayError::Store(refusal).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

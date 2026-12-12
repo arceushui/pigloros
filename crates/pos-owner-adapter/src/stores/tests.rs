@@ -132,6 +132,7 @@ fn unlock_reads_the_registered_root_through_a_fresh_store_handle() -> TestResult
     let request = registration(subject, 1)?;
     let owner_id = request.owner_id.as_str();
     let mut enrolling = QualifiedOwnerStores::new(root.seams().store);
+    assert_eq!(enrolling.registry_epoch_ceiling(owner_id, subject), Ok(0));
     assert!(enrolling.commit_staging_record(owner_id, 1).is_ok());
     assert_eq!(enrolling.register(&request), Ok(()));
     let mut unlocking = QualifiedOwnerStores::new(root.seams().store);
@@ -151,6 +152,7 @@ fn a_deleted_staging_record_cannot_register_and_deleting_twice_succeeds() -> Tes
     let mut stores = QualifiedOwnerStores::new(root.seams().store);
     let request = registration(subject, 1)?;
     let owner_id = request.owner_id.as_str();
+    assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(0));
     assert!(stores.commit_staging_record(owner_id, 1).is_ok());
     assert_eq!(stores.delete_staging_record(owner_id, 1), Ok(()));
     assert_eq!(stores.delete_staging_record(owner_id, 1), Ok(()));
@@ -200,6 +202,49 @@ fn a_subject_owning_a_second_imported_style_root_refuses_enrollment() -> TestRes
 }
 
 #[test]
+fn registration_needs_the_root_that_the_epoch_step_resolved() -> TestResult {
+    let subject = EntityId::new();
+    let fixture = installed(&[subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let mut stores = QualifiedOwnerStores::new(root.seams().store);
+    let request = registration(subject, 1)?;
+    let owner_id = request.owner_id.as_str();
+    assert!(stores.commit_staging_record(owner_id, 1).is_ok());
+    assert_eq!(stores.register(&request), Err(REGISTRY));
+    assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(0));
+    assert_eq!(stores.register(&request), Ok(()));
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_refused_epoch_step_forgets_the_root_it_resolved_before() -> TestResult {
+    let subject = EntityId::new();
+    let fixture = installed(&[subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let mut stores = QualifiedOwnerStores::new(root.seams().store);
+    let request = registration(subject, 1)?;
+    let owner_id = request.owner_id.as_str();
+    assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(0));
+    assert!(stores.commit_staging_record(owner_id, 1).is_ok());
+    assert_eq!(
+        stores.registry_epoch_ceiling(owner_id, EntityId::new()),
+        Err(REGISTRY)
+    );
+    assert_eq!(stores.register(&request), Err(REGISTRY));
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn registration_refuses_a_root_other_than_the_one_resolved_first() {
+    let first = TimelineId::new();
+    assert!(same_root(Some(first), first).is_ok());
+    assert!(same_root(Some(first), TimelineId::new()).is_err());
+    assert!(same_root(None, first).is_err());
+}
+
+#[test]
 fn unlock_refuses_an_owner_id_that_is_not_the_subjects() -> TestResult {
     let subject = EntityId::new();
     let other = EntityId::new();
@@ -207,6 +252,10 @@ fn unlock_refuses_an_owner_id_that_is_not_the_subjects() -> TestResult {
     let mut root = OwnerRootV1::compose(&fixture.paths())?;
     let mut stores = QualifiedOwnerStores::new(root.seams().store);
     let request = registration(subject, 1)?;
+    assert_eq!(
+        stores.registry_epoch_ceiling(&request.owner_id, subject),
+        Ok(0)
+    );
     assert!(stores.commit_staging_record(&request.owner_id, 1).is_ok());
     assert_eq!(stores.register(&request), Ok(()));
     assert_eq!(

@@ -57,6 +57,7 @@ use crate::{
     scenario_room::revision_provenance_digest_v1,
 };
 
+use super::consent_read::{core_error, FencedReadErrorV1};
 use super::{
     await_command_result, host_error_to_core,
     scenario_room::{descriptor_of, revision_at, room_revisions, RoomStoreErrorV1},
@@ -81,6 +82,12 @@ const CBOR_ARRAY: u8 = 4;
 const CBOR_NULL: u8 = 0xf6;
 
 type PreviewResult<T> = Result<T, DecisionPreviewErrorV1>;
+
+impl From<FencedReadErrorV1> for DecisionPreviewErrorV1 {
+    fn from(error: FencedReadErrorV1) -> Self {
+        Self::Store(core_error(error))
+    }
+}
 
 impl From<ErasureHostErrorV1> for DecisionPreviewErrorV1 {
     fn from(error: ErasureHostErrorV1) -> Self {
@@ -420,8 +427,7 @@ pub(super) fn scan(host: &mut ErasureExecutionHostV1) -> PreviewResult<PreviewSc
         .command_sender()
         .and_then(|mut commands| commands.records_timeline(timeline))?;
     let events = if recorded {
-        host.read_sender()
-            .and_then(|mut reads| reads.read_bounded(timeline, SeqRange::all(), read_bounds()))?
+        host.read_fenced(|reads| reads.read_bounded(timeline, SeqRange::all(), read_bounds()))?
     } else {
         Vec::new()
     };
@@ -1003,3 +1009,7 @@ fn hex(digest: [u8; 32]) -> String {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_tests;

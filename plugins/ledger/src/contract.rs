@@ -1,6 +1,3 @@
-//! Port contract test suite (ADR-017 Decision 1: one interface, every adapter
-//! must pass the same tests).
-
 use crate::{
     store::{LedgerStore, NewPrediction},
     LedgerOutcome,

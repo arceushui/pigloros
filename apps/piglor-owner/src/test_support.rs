@@ -342,6 +342,18 @@ impl Installed {
         Ok(fixture)
     }
 
+    /// An installed store with a root Timeline for the fixture subject and one
+    /// for the returned second subject.
+    ///
+    /// # Errors
+    /// Returns the failure of creating the directories or the store.
+    pub fn with_second_subject() -> TestResult<(Self, EntityId)> {
+        let fixture = Self::empty()?;
+        let second = EntityId::new();
+        fixture.provision_owners(&[fixture.subject, second])?;
+        Ok((fixture, second))
+    }
+
     /// The same store without the namespace installation the Gateway performs.
     ///
     /// # Errors
@@ -379,6 +391,12 @@ impl Installed {
         self.write_state_leaf()
     }
 
+    fn provision_owners(&self, owners: &[EntityId]) -> TestResult {
+        create_store(&self.store_path(), owners, true)?;
+        self.install()?;
+        self.write_state_leaf()
+    }
+
     fn write_state_leaf(&self) -> TestResult {
         let leaf = self.state_leaf();
         DirBuilder::new().mode(0o700).create(&leaf)?;
@@ -404,6 +422,16 @@ impl Installed {
     pub fn enroll(&self) -> TestResult {
         crate::cmd::enroll::run(&mut self.env(), &self.request(Command::Enroll, None))?;
         Ok(())
+    }
+
+    /// The request of `command` for `subject`, which owns a root Timeline of
+    /// this fixture's store.
+    #[must_use]
+    pub fn request_for(&self, subject: EntityId, command: Command) -> Request {
+        Request {
+            subject,
+            ..self.request(command, None)
+        }
     }
 
     /// The path of the store's main file.

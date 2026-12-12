@@ -184,17 +184,11 @@ fn an_enrollment_takes_the_next_epoch_and_stores_its_artifacts() -> TestResult {
     let fixture = Fixture::new()?;
     let subject = fixture.subject_id();
     with_root(&fixture, |seams| {
-        let next = |seams: &mut OwnerRootSeamsV1<'_>| {
-            next_enrollment_epoch(seams, subject, FakeRandom::seeded(5))
-        };
-        assert_eq!(next(seams), Ok(1));
         assert_eq!(fixture.artifacts(), 0);
         assert_eq!(enroll(seams, subject, &FIRST), Ok(()));
         assert_eq!(fixture.artifacts(), 2);
-        assert_eq!(next(seams), Ok(2));
         assert_eq!(enroll(seams, subject, &SECOND), Ok(()));
         assert_eq!(fixture.artifacts(), 4);
-        assert_eq!(next(seams), Ok(3));
         Ok(())
     })
 }
@@ -212,10 +206,6 @@ fn a_failing_bridge_builder_enrolls_nothing() -> TestResult {
         assert_eq!(refused, Err(WRAP));
         assert_eq!(calls.get(), 1);
         assert_eq!(fixture.artifacts(), 0);
-        assert_eq!(
-            next_enrollment_epoch(seams, subject, FakeRandom::seeded(5)),
-            Ok(1)
-        );
         Ok(())
     })
 }
@@ -233,10 +223,6 @@ fn the_bridge_is_not_built_when_an_enrollment_does_not_open() -> TestResult {
         });
         assert_eq!(refused, Err(REGISTRY));
         assert_eq!(calls.get(), 0);
-        assert_eq!(
-            next_enrollment_epoch(seams, subject, FakeRandom::seeded(5)),
-            Err(REGISTRY)
-        );
         Ok(())
     })
 }

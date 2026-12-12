@@ -311,3 +311,145 @@ fn events_outside_the_consent_namespace_are_ignored() -> TestResult {
     assert_eq!(refused, Err(ConsentCodecError::WrongVersion));
     Ok(())
 }
+
+fn reserved_at(policy: &ConsentGrantPolicyV1, fence_seq: u64) -> ConsentRevokedV1 {
+    ConsentRevokedV1 {
+        subject_id: policy.subject_id,
+        grantee_id: policy.grantee_id,
+        grant_seq: policy.grant_seq,
+        fence_seq,
+    }
+}
+
+#[test]
+fn restore_reserving_fences_the_restored_session_at_the_reserved_fence() -> TestResult {
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let timeline = TimelineId::new();
+    let policy = policy();
+    let entries = [ConsentHistoryEntry::Grant(policy)];
+    authority.restore_reserving(timeline, &entries, Some(&reserved_at(&policy, 6)))?;
+    let token = session_token(&authority, timeline, policy.subject_id)?;
+    assert_eq!(
+        authority.validate_on_timeline(timeline, &token, 5, 0),
+        Ok(())
+    );
+    assert_eq!(
+        authority.validate_on_timeline(timeline, &token, 6, 0),
+        Err(ConsentError::Revoked)
+    );
+    let lower = authority.begin_revocation_on_timeline(timeline, &reserved_at(&policy, 5))?;
+    assert!(lower.abort_durable());
+    Ok(())
+}
+
+#[test]
+fn restore_reserving_keeps_a_lower_fence_from_the_history() -> TestResult {
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let timeline = TimelineId::new();
+    let policy = policy();
+    let revocation = revocation_event(&policy, 3)?;
+    let entries = [
+        ConsentHistoryEntry::Grant(policy),
+        ConsentHistoryEntry::Event(&revocation),
+    ];
+    authority.restore_reserving(timeline, &entries, Some(&reserved_at(&policy, 6)))?;
+    let token = session_token(&authority, timeline, policy.subject_id)?;
+    assert_eq!(
+        authority.validate_on_timeline(timeline, &token, 2, 0),
+        Ok(())
+    );
+    assert_eq!(
+        authority.validate_on_timeline(timeline, &token, 4, 0),
+        Err(ConsentError::Revoked)
+    );
+    Ok(())
+}
+
+#[test]
+fn restore_reserving_ignores_a_reservation_for_an_absent_grant() -> TestResult {
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let timeline = TimelineId::new();
+    let policy = policy();
+    let entries = [ConsentHistoryEntry::Grant(policy)];
+    let stranger = ConsentGrantPolicyV1 {
+        grant_seq: 8,
+        ..policy
+    };
+    authority.restore_reserving(timeline, &entries, Some(&reserved_at(&stranger, 6)))?;
+    let token = session_token(&authority, timeline, policy.subject_id)?;
+    assert_eq!(
+        authority.validate_on_timeline(timeline, &token, 100, 0),
+        Ok(())
+    );
+    Ok(())
+}
+
+fn lowest_fence(sessions: &ActiveConsentSessions) -> Option<u64> {
+    sessions.values().map(|active| active.token.fence_seq).min()
+}
+
+#[test]
+fn fence_if_present_fences_only_the_named_grant() -> TestResult {
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let timeline = TimelineId::new();
+    let policy = policy();
+    restore_grant(&authority, timeline, policy)?;
+    let mut sessions = authority.active.lock().map_err(|_| "poisoned")?.clone();
+    let stranger = ConsentGrantPolicyV1 {
+        grant_seq: 8,
+        ..policy
+    };
+    fence_if_present(&mut sessions, timeline, &reserved_at(&stranger, 3));
+    assert_eq!(lowest_fence(&sessions), Some(u64::MAX));
+    fence_if_present(&mut sessions, timeline, &reserved_at(&policy, 6));
+    assert_eq!(lowest_fence(&sessions), Some(6));
+    Ok(())
+}
+
+fn replaced_under_reservation() -> Result<
+    (
+        ConsentAuthority,
+        TimelineId,
+        ConsentGrantPolicyV1,
+        ConsentRevocationReservation,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let timeline = TimelineId::new();
+    let policy = policy();
+    restore_grant(&authority, timeline, policy)?;
+    let reservation = authority.begin_revocation_on_timeline(timeline, &reserved_at(&policy, 7))?;
+    let entries = [ConsentHistoryEntry::Grant(policy)];
+    authority.restore_reserving(timeline, &entries, Some(&reserved_at(&policy, 6)))?;
+    Ok((authority, timeline, policy, reservation))
+}
+
+#[test]
+fn a_resynced_reservation_never_rolls_back_the_replaced_session() -> TestResult {
+    let (authority, timeline, policy, mut reservation) = replaced_under_reservation()?;
+    reservation.release_resynced();
+    assert!(!reservation.abort_durable());
+    let token = session_token(&authority, timeline, policy.subject_id)?;
+    assert_eq!(
+        authority.validate_on_timeline(timeline, &token, 5, 0),
+        Ok(())
+    );
+    assert_eq!(
+        authority.validate_on_timeline(timeline, &token, 6, 0),
+        Err(ConsentError::Revoked)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unreleased_reservation_rolls_back_the_replaced_session_with_an_equal_fence() -> TestResult {
+    let (authority, timeline, policy, reservation) = replaced_under_reservation()?;
+    assert!(reservation.abort_durable());
+    let token = session_token(&authority, timeline, policy.subject_id)?;
+    assert_eq!(
+        authority.validate_on_timeline(timeline, &token, 6, 0),
+        Ok(())
+    );
+    Ok(())
+}

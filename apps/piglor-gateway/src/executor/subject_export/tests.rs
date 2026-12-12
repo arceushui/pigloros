@@ -2708,3 +2708,44 @@ fn an_append_without_an_event_is_the_internal_failure_arm() {
         "Internal"
     );
 }
+
+#[test]
+fn a_fenced_read_error_is_a_build_error_of_its_kind() {
+    let busy = ConsentAuthorityErrorV1::Busy;
+    let frozen = ErasureHostErrorV1::AccessFrozen;
+    assert!(matches!(
+        export_build_read_error(FencedReadErrorV1::Authority(busy)),
+        ExportBuildErrorV1::Consent(ConsentAuthorityErrorV1::Busy)
+    ));
+    assert!(matches!(
+        export_build_read_error(FencedReadErrorV1::Read(frozen)),
+        ExportBuildErrorV1::Host(ErasureHostErrorV1::AccessFrozen)
+    ));
+    assert!(matches!(
+        export_build_read_error(FencedReadErrorV1::Host(frozen)),
+        ExportBuildErrorV1::Host(ErasureHostErrorV1::AccessFrozen)
+    ));
+}
+
+#[test]
+fn a_consent_build_error_is_a_store_failure_of_the_refusal() {
+    let failure = export_admission_failure(
+        ExportBuildErrorV1::Consent(ConsentAuthorityErrorV1::LeaseFenced),
+        &ExportLimitsV1::SERVED,
+    );
+    assert!(matches!(
+        failure,
+        SubjectExportFailureV1::Store(CoreError::ConsentAuthority(
+            ConsentAuthorityErrorV1::LeaseFenced
+        ))
+    ));
+}
+
+#[test]
+fn a_consent_read_error_is_the_consent_build_error() {
+    let refusal = ConsentAuthorityErrorV1::LeaseFenced;
+    assert_eq!(
+        subject_export_read_error(ExportReadErrorV1::Consent(refusal), &ExportLimitsV1::SERVED),
+        ExportBuildErrorV1::Consent(refusal)
+    );
+}

@@ -21,6 +21,7 @@ use pos_core::{
     KeyRegistrationOutcomeV1, PublicKey,
 };
 
+use super::erasure_fence_rows::{require_erasure_fence_table_readable, ErasureFenceRefusalV1};
 use super::gateway_consent_lease::{
     require_current_consent_lease_generation, GatewayConsentLeaseErrorV1,
 };
@@ -320,6 +321,17 @@ pub fn owner_signing_identity_registered(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
 ) -> Result<bool, CoreError> {
     binding.store().owner_signing_identity_registered()
+}
+
+/// Require that the B6 erasure fence table of the store exists and can be
+/// queried. No row is read: the owner never writes or reconciles fence rows.
+///
+/// # Errors
+/// Returns `Unreadable` when the table or one of its columns cannot be read.
+pub fn require_erasure_fence_table_ready(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+) -> Result<(), ErasureFenceRefusalV1> {
+    require_erasure_fence_table_readable(&binding.store().conn)
 }
 
 /// Require that the store still holds the lease generation `expected`.
