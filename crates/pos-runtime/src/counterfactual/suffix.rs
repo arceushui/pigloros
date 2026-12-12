@@ -483,7 +483,9 @@ pub struct CounterfactualSuffixResumeV1 {
 pub enum CounterfactualSuffixStepV1 {
     /// The Tick budget ran out before the horizon; no `CFR1` is sealed.
     Paused(CounterfactualSuffixResumeV1),
-    /// The suffix reached the horizon or failed; the `CFR1` is sealed.
+    /// The suffix reached the horizon or failed; the `CFR1` is sealed. The
+    /// `CFR1` carries `committed_through_tick` and, after a Tick failure, the
+    /// failure; this variant exposes no separate resume point.
     Sealed(CounterfactualSuffixRunV1),
 }
 
@@ -669,7 +671,11 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
     /// bounded calls commits the same Events and ends in the same sealed
     /// `CFR1` and suffix digest as one unbounded call. The `CFR1` is sealed
     /// only at the horizon or at the first Tick failure; a call on a complete
-    /// generation commits nothing and seals.
+    /// generation commits nothing and seals. On a sealed result the `CFR1`
+    /// carries `committed_through_tick` and the failure.
+    ///
+    /// Every step re-reads the committed suffix, so the total work over
+    /// `k`-Tick steps is quadratic in the suffix length.
     ///
     /// # Errors
     /// The errors of [`Self::recompute_suffix`].
