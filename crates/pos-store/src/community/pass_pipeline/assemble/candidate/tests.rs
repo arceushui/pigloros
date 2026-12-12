@@ -137,7 +137,7 @@ fn closures_of<'r>(
         .collect()
 }
 
-fn output(at: u8) -> CommunityPassWorkerOutputV1 {
+pub(in crate::community) fn output(at: u8) -> CommunityPassWorkerOutputV1 {
     CommunityPassWorkerOutputV1 {
         state_schema_digest: SCHEMA,
         state: Zeroizing::new(vec![7 + at; 8 + usize::from(at)]),
