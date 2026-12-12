@@ -22,7 +22,7 @@ def require(text: str, fragment: str, source: Path) -> None:
 # structural checks below still hold over the pinned text, so a pin cannot be
 # moved to a runner that drops them.
 RUNNER_DIGESTS = {
-    "run-isolated-test.sh": "cba8c67aec8d9b19c0221dd53167f2b63a0e7669eac99426b2586661bb034990",
+    "run-isolated-test.sh": "5f1a04a4a63c9f2ada564ced3c756294f8e93c6b51710c366face10e5c00a1bd",
     "run-isolated-with-net-admin-test.sh": "4b2248cca945110e896456797c238797835ef556fbab83d2f04a760f8a5160a9",
 }
 # Owner decision 2026-11-09 (#911): the one runner that may add capabilities,

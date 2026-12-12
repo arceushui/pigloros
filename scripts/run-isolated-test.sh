@@ -28,6 +28,11 @@ readonly ISOLATION_IMAGE='ubuntu:24.04@sha256:224a1869083a311ef3f13648a154ba7983
 # that traps TERM and exits 0 after the limit therefore still passes.
 readonly TEST_SECONDS=30s
 readonly DOCKER_SECONDS=90s
+# Fetching the pinned image is a network fault, not a Docker fault, so it has
+# its own bound and retries and happens before the Docker bound starts. The
+# lock on this script serialises concurrent runners so one of them pulls.
+readonly PULL_SECONDS=300s
+readonly PULL_ATTEMPTS=3
 readonly CONTAINER_NAME=pigloros-isolated-$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$RANDOM-$RANDOM")
 readonly SCRIPT_DIRECTORY=$(realpath -- "$(dirname -- "$0")")
 readonly REPOSITORY_ROOT=$(realpath -- "$SCRIPT_DIRECTORY/..")
@@ -100,6 +105,29 @@ docker_diagnostics() {
     dmesg | tail -n 50
   } >&2 || true
 }
+
+pull_isolation_image() {
+  local docker=(
+    env --ignore-environment PATH="$RUNNER_PATH" HOME=/nonexistent
+    DOCKER_HOST="$DOCKER_SOCKET" docker
+  )
+  local attempt
+  exec 9<"${BASH_SOURCE[0]}"
+  flock 9
+  for ((attempt = 1; attempt <= PULL_ATTEMPTS; attempt++)); do
+    if "${docker[@]}" image inspect "$ISOLATION_IMAGE" >/dev/null 2>&1; then
+      return 0
+    fi
+    if timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet "$ISOLATION_IMAGE" >&2; then
+      return 0
+    fi
+    sleep 5
+  done
+  echo "isolated runner: could not pull $ISOLATION_IMAGE in $PULL_ATTEMPTS attempts" >&2
+  return 1
+}
+pull_isolation_image
+exec 9<&-
 
 started=$(date +%s)
 started_seconds=$SECONDS
