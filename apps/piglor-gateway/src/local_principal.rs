@@ -4142,16 +4142,7 @@ mod tests {
                     .ok()
             }
         });
-        // The revocation has passed its own decision once it is queued for
-        // the exclusive fence behind the admitted operation.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !authorization.commit_fence_contended() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the revocation queues for the exclusive fence"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        until_fence_queued(&authorization).await?;
         drop(authorization);
         assert!(
             !revoking.is_finished(),

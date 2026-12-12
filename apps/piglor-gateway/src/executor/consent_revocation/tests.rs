@@ -923,8 +923,10 @@ fn recover(world: &World, authority: &ConsentAuthority, pending: bool) -> StoreE
     ok(StoreExecutor::new_with_erasure_host(host, permit))
 }
 
-async fn held_fence() -> tokio::sync::OwnedRwLockWriteGuard<()> {
-    Arc::new(tokio::sync::RwLock::new(())).write_owned().await
+async fn held_fence() -> ExclusiveFence {
+    crate::authorization::test_authorization_for(EntityId::new())
+        .exclusive_fence()
+        .await
 }
 
 #[tokio::test]

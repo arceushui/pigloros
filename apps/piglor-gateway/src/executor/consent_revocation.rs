@@ -9,6 +9,7 @@ use super::{
     CommandLifecycle, ExecutorState, ExecutorStore, StoreExecutor, StoreExecutorError,
     WorkerCommandV1, CONSENT_REVOCATION_ALREADY_RECORDED as ALREADY_RECORDED,
 };
+use crate::authorization::ExclusiveFence;
 use crate::consent_read::history_entries;
 use pos_core::{
     store::EventReadBounds, ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1,
@@ -372,14 +373,16 @@ impl StoreExecutor {
     ///
     /// The exclusive authority fence must be held, so a recovered revocation
     /// cannot commit while an admitted operation still decides on the pinned
-    /// consents; `_fence` is that proof.
+    /// consents; `_fence` is that proof, obtainable only from an authorizer's
+    /// exclusive fence acquisition. No production caller recovers `Pending`
+    /// revocations yet.
     ///
     /// # Errors
     /// Returns the readback, write or quarantine refusal, or the executor's failure.
     pub(crate) async fn recover_consent_revocation(
         &self,
         authority: ConsentAuthority,
-        _fence: &tokio::sync::OwnedRwLockWriteGuard<()>,
+        _fence: &ExclusiveFence,
     ) -> Result<Recovered, StoreExecutorError> {
         submit!(self, |reply| super::Command::Action(Box::new(
             RecoverConsentRevocationCommand { authority, reply }

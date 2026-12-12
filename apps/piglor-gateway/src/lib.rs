@@ -3272,7 +3272,7 @@ impl Gateway {
     ///
     /// It is never taken inside a store executor command, an erasure-host
     /// call or a store transaction.
-    async fn exclusive_authority_fence(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+    async fn exclusive_authority_fence(&self) -> Option<authorization::ExclusiveFence> {
         match &self.authorization {
             Some(authorization) => Some(authorization.exclusive_fence().await),
             None => None,
