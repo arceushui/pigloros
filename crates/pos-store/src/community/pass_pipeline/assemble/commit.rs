@@ -261,4 +261,4 @@ fn host_tick(finish: &CommunityFinishCandidateV1<'_>) -> u64 {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub(super) mod tests;

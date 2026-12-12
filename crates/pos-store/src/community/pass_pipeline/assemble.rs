@@ -17,6 +17,7 @@
 
 mod candidate;
 mod commit;
+mod finish_driver;
 mod inputs;
 mod scope;
 mod view;
