@@ -100,6 +100,10 @@ const EXACT_TIMELINE_ROW_SQL: &str = concat!(
      LIMIT 1"
 );
 
+/// Reads no row: it only proves the table and its columns can be queried.
+const TABLE_PROBE_SQL: &str =
+    "SELECT timeline_id, erasure_request_id, lifecycle_code FROM erasure_fence_rows LIMIT 0";
+
 /// Why the exact-Timeline check refused. Every variant fails closed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErasureFenceRefusalV1 {
@@ -169,6 +173,24 @@ pub fn require_no_erasure_fence_rows(
     .optional()
     .map_err(|_| ErasureFenceRefusalV1::Unreadable)
     .and_then(refusal_of)
+}
+
+/// Require that the B6 erasure fence table exists and can be queried.
+///
+/// This is a read-only structural probe. It reads no row, so it never refuses
+/// a Timeline for being fenced and never judges the rows of any Timeline:
+/// each command checks the rows of its own Timelines.
+///
+/// # Errors
+/// Returns [`ErasureFenceRefusalV1::Unreadable`] when the table or one of its
+/// columns is missing or the probe cannot run.
+pub fn require_erasure_fence_table_readable(
+    conn: &Connection,
+) -> Result<(), ErasureFenceRefusalV1> {
+    conn.prepare(TABLE_PROBE_SQL)
+        .and_then(|mut probe| probe.exists([]))
+        .map(|_any| ())
+        .map_err(|_| ErasureFenceRefusalV1::Unreadable)
 }
 
 /// Map the parsed first row of the Timeline, if any, to the check's answer.

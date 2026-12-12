@@ -82,6 +82,7 @@ when it can be, and drop a rule once its mistake can no longer happen.
 | Rule | Enforced by |
 | --- | --- |
 | No local Cargo except `cargo generate-lockfile` | `scripts/agent_command_guard.py` (Claude Code `PreToolUse` hook in `.claude/settings.json`) denies it; tested by `scripts/test_agent_command_guard.py` in CI |
+| Never hand-edit `Cargo.lock`; new or changed Rust comment lines carry no ADR, Redmine, ticket or PR numbers | `scripts/agent_edit_guard.py` (Claude Code `PreToolUse` hook on `Edit\|Write` in `.claude/settings.json`) denies it; tested by `scripts/test_agent_edit_guard.py` in CI |
 | Never skip git hooks (`--no-verify`, `commit -n`, overriding `core.hooksPath`) without the owner's approval for that commit | Same guard asks the owner |
 | Never rebase, amend or force-push a pushed branch | Same guard asks the owner |
 | Fetch and merge the latest `origin/main` and updated parent branch before each push | Judgment call — nothing enforces it |
