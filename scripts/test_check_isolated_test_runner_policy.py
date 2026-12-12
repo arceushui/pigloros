@@ -335,42 +335,63 @@ def check_runner_prepull(
     binary.parent.mkdir(parents=True)
     binary.write_text("#!/bin/sh\n", encoding="utf-8")
     binary.chmod(0o755)
-    inspect_run = ["image inspect", "run"]
-    cases = (
-        ("the image is present", "0", "1", "0", 0, inspect_run),
-        ("the image is absent", "1", "0", "0", 0, ["image inspect", "pull", "run"]),
-        ("the pull never succeeds", "1", "1", "0", 1, ["image inspect", "pull"] * 3),
-        ("the inspect hits its bound", "124", "0", "0", 1, ["image inspect"]),
-        ("the inspect is killed", "137", "0", "0", 1, ["image inspect"]),
-        ("the lock wait hits its bound", "0", "0", "1", 1, []),
+    for case in PREPULL_CASES:
+        check_prepull_case(root, runner, binary, name, case)
+
+
+PREPULL_REASONS = (
+    "image inspect outlived its 10s bound",
+    "the image pull lock wait outlived its 1000s bound",
+    "the image pull failed in all 3 attempts of 300s",
+)
+# Description, inspect status, pull status, flock status, runner exit status,
+# Docker calls, and the diagnostics reason on stderr (None for no diagnostics).
+PREPULL_CASES = (
+    ("the image is present", "0", "1", "0", 0, ["image inspect", "run"], None),
+    ("the image is absent", "1", "0", "0", 0, ["image inspect", "pull", "run"], None),
+    ("the pull never succeeds", "1", "1", "0", 1, ["image inspect", "pull"] * 3, PREPULL_REASONS[2]),
+    ("the inspect hits its bound", "124", "0", "0", 1, ["image inspect"], PREPULL_REASONS[0]),
+    ("the inspect is killed", "137", "0", "0", 1, ["image inspect"], PREPULL_REASONS[0]),
+    ("the lock wait hits its bound", "0", "0", "1", 1, [], PREPULL_REASONS[1]),
+)
+
+
+def prepull_docker_calls(root: Path) -> list[str]:
+    """The `image inspect`, `pull` and `run` calls the fake Docker in `root` saw."""
+    calls = (root / "calls").read_text(encoding="utf-8").splitlines()
+    return [
+        "image inspect" if call.startswith("image inspect") else call.split(" ")[0]
+        for call in calls
+        if call.startswith(("image inspect", "pull", "run"))
+    ]
+
+
+def check_prepull_case(
+    root: Path, runner: Path, binary: Path, name: str, case: tuple[object, ...]
+) -> None:
+    """One pre-pull case: the runner's status, its Docker calls and which
+    diagnostics reason, if any, it printed."""
+    description, inspect, pull, flock, expected_status, expected_calls, reason = case
+    (root / "calls").write_text("", encoding="utf-8")
+    for file, value in (("inspect-status", inspect), ("pull-status", pull), ("flock-status", flock)):
+        (root / file).write_text(str(value), encoding="utf-8")
+    result = subprocess.run(
+        [str(runner), str(binary), name],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ["PATH"]},
     )
-    for description, inspect, pull, flock, expected_status, expected_calls in cases:
-        (root / "calls").unlink(missing_ok=True)
-        (root / "calls").touch()
-        for file, value in (
-            ("inspect-status", inspect),
-            ("pull-status", pull),
-            ("flock-status", flock),
-        ):
-            (root / file).write_text(value, encoding="utf-8")
-        result = subprocess.run(
-            [str(runner), str(binary), name],
-            check=False,
-            capture_output=True,
-            text=True,
-            env={"PATH": os.environ["PATH"]},
+    reasons = [text for text in PREPULL_REASONS if text in result.stderr]
+    if (
+        result.returncode != expected_status
+        or prepull_docker_calls(root) != expected_calls
+        or reasons != ([reason] if reason else [])
+    ):
+        raise SystemExit(
+            f"{runner.name} pre-pull misbehaved when {description}: exit {result.returncode},"
+            f" Docker calls {prepull_docker_calls(root)}, reasons {reasons}: {result.stderr}"
         )
-        calls = (root / "calls").read_text(encoding="utf-8").splitlines()
-        seen = [
-            "image inspect" if call.startswith("image inspect") else call.split(" ")[0]
-            for call in calls
-            if call.startswith(("image inspect", "pull", "run"))
-        ]
-        if result.returncode != expected_status or seen != expected_calls:
-            raise SystemExit(
-                f"{runner_relative} pre-pull misbehaved when {description}: exit"
-                f" {result.returncode}, Docker calls {seen}: {result.stderr}"
-            )
 
 
 def check_runner_prepulls(temporary: Path) -> None:
@@ -568,6 +589,21 @@ def repinned(
     return invoke(root, checker)
 
 
+def prepull_unsafe_edits() -> list[tuple[Path, str, str]]:
+    """Edits to each runner that break the pre-pull order or its fail-closed exit."""
+    call = "pull_isolation_image\nexec 9<&-\n\nstarted=$(date +%s)\n"
+    failed = '  docker_diagnostics "$1" "$(date +%s)" "$2"\n  exit 1\n'
+    return [
+        edit
+        for runner in (PRIMARY_RUNNER, NET_ADMIN_RUNNER)
+        for edit in (
+            (runner, "exec 9<&-\n\nstarted=$(date +%s)\n", "started=$(date +%s)\n\nexec 9<&-\n"),
+            (runner, call, "started=$(date +%s)\npull_isolation_image\nexec 9<&-\n\n"),
+            (runner, failed, '  docker_diagnostics "$1" "$(date +%s)" "$2"\n'),
+        )
+    ]
+
+
 def check_repinned_runners(temporary: Path) -> None:
     """A pin moved to a runner that drops a structural guarantee still fails,
     and one moved to a harmless edit passes."""
@@ -643,6 +679,7 @@ def check_repinned_runners(temporary: Path) -> None:
             '  --workdir /tmp\n',
             '  --workdir /tmp\n  --mount "type=bind,source=$REPOSITORY_ROOT,target=$REPOSITORY_ROOT,readonly"\n',
         ),
+        *prepull_unsafe_edits(),
     )
     for index, (runner, old, new) in enumerate(unsafe):
         if repinned(temporary, str(index), runner, old, new).returncode == 0:
