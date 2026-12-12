@@ -68,6 +68,7 @@ fn remove_opened_temporary(directory: &OwnedFd, file: &OwnedFd) -> rustix::io::R
         .and_then(|()| fs::fsync(directory))
 }
 
+mod provision;
 mod replace;
 
 #[cfg(test)]
