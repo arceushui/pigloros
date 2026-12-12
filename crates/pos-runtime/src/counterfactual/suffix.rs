@@ -39,6 +39,12 @@
 //!    which records the dependency record atomically with the Tick's Events;
 //! 5. emits every checkpoint of the generation and one sealed `CFR1`.
 //!
+//! [`CounterfactualCoordinatorV1::recompute_suffix_step`] is the same call
+//! limited to a Tick budget: it recovers, commits at most that many Ticks,
+//! and pauses with the exact resume point instead of sealing a `CFR1`; the
+//! `CFR1` is sealed only at the horizon or at the first failed Tick, and
+//! equals the unbounded call's result.
+//!
 //! The dependency record is not part of the chained state: the checkpoints
 //! and `CFR1` depend only on the committed Events. A rejected declaration is
 //! [`CounterfactualSuffixFailureV1::DependencyDeclarationRejected`] (or
@@ -223,6 +229,7 @@
 //!   record of what each Tick staged.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use pos_conformance::counterfactual::checkpoint::{
     CheckpointDigestEntryV1, ExogenousCursorV1, RecomputeCheckpointV1,
@@ -462,6 +469,51 @@ pub struct CounterfactualSuffixRunV1 {
     pub failure: Option<CounterfactualSuffixFailureV1>,
 }
 
+/// Where a bounded suffix step stopped before the plan horizon.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CounterfactualSuffixResumeV1 {
+    /// The last committed Tick; the next step stages the Tick after it.
+    pub committed_through_tick: u64,
+    /// The Fork `Seq` of that Tick's checkpoint Event.
+    pub committed_head: u64,
+}
+
+/// The outcome of one bounded suffix step.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CounterfactualSuffixStepV1 {
+    /// The Tick budget ran out before the horizon; no `CFR1` is sealed.
+    Paused(CounterfactualSuffixResumeV1),
+    /// The suffix reached the horizon or failed; the `CFR1` is sealed.
+    Sealed(CounterfactualSuffixRunV1),
+}
+
+/// A suffix call that stopped: recovered state, and the first Tick failure.
+struct ConcludedV1<'a> {
+    context: SuffixContextV1<'a>,
+    progress: ProgressV1,
+    failure: Option<CounterfactualSuffixFailureV1>,
+}
+
+impl ConcludedV1<'_> {
+    /// Seal the `CFR1` of the call.
+    fn seal(self) -> Result<CounterfactualSuffixRunV1, CounterfactualSuffixErrorV1> {
+        finish(&self.context, self.progress, self.failure)
+    }
+
+    /// Pause before the horizon, or else seal.
+    fn step(self) -> Result<CounterfactualSuffixStepV1, CounterfactualSuffixErrorV1> {
+        if self.failure.is_none() && self.progress.tick < self.context.plan.horizon_tick {
+            return Ok(CounterfactualSuffixStepV1::Paused(
+                CounterfactualSuffixResumeV1 {
+                    committed_through_tick: self.progress.tick,
+                    committed_head: self.progress.head,
+                },
+            ));
+        }
+        self.seal().map(CounterfactualSuffixStepV1::Sealed)
+    }
+}
+
 /// The facts every Tick of one call is bound to.
 struct SuffixContextV1<'a> {
     plan: &'a CounterfactualPlanV1,
@@ -602,17 +654,50 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
             + FactualPrefixReadPortV1
             + CounterfactualDependencyReadPortV1,
     {
-        self.recompute_dispatch(request, stager, resolver)
+        self.recompute_dispatch(request, u64::MAX, stager, resolver)?
+            .seal()
+    }
+
+    /// [`Self::recompute_suffix`] limited to `tick_budget` Ticks committed by
+    /// this call.
+    ///
+    /// The call recovers the committed suffix, commits at most `tick_budget`
+    /// of the remaining Ticks, and returns
+    /// [`CounterfactualSuffixStepV1::Paused`] with the exact resume point when
+    /// the horizon is not yet reached and no Tick failed. Calling again with
+    /// the same request resumes from the committed Events, so a sequence of
+    /// bounded calls commits the same Events and ends in the same sealed
+    /// `CFR1` and suffix digest as one unbounded call. The `CFR1` is sealed
+    /// only at the horizon or at the first Tick failure; a call on a complete
+    /// generation commits nothing and seals.
+    ///
+    /// # Errors
+    /// The errors of [`Self::recompute_suffix`].
+    pub fn recompute_suffix_step(
+        &mut self,
+        request: &CounterfactualSuffixRequestV1<'_>,
+        tick_budget: NonZeroU64,
+        stager: &mut impl CounterfactualDeclaringTickStagerV1,
+        resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
+    ) -> Result<CounterfactualSuffixStepV1, CounterfactualSuffixErrorV1>
+    where
+        S: ClassifiedCounterfactualStorePortV1
+            + FactualPrefixReadPortV1
+            + CounterfactualDependencyReadPortV1,
+    {
+        self.recompute_dispatch(request, tick_budget.get(), stager, resolver)?
+            .step()
     }
 
     /// Select the seam the Fork's declared append authority appends through,
     /// and run the one suffix body with it.
-    fn recompute_dispatch(
+    fn recompute_dispatch<'a>(
         &mut self,
-        request: &CounterfactualSuffixRequestV1<'_>,
+        request: &CounterfactualSuffixRequestV1<'a>,
+        tick_budget: u64,
         stager: &mut impl CounterfactualDeclaringTickStagerV1,
         resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
-    ) -> Result<CounterfactualSuffixRunV1, CounterfactualSuffixErrorV1>
+    ) -> Result<ConcludedV1<'a>, CounterfactualSuffixErrorV1>
     where
         S: ClassifiedCounterfactualStorePortV1
             + FactualPrefixReadPortV1
@@ -620,22 +705,23 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
     {
         match request.fork_append_authority {
             CounterfactualForkAppendAuthorityV1::Generic => {
-                self.recompute_suffix_through(request, &mut RecordingSeamV1(stager))
+                self.recompute_suffix_through(request, tick_budget, &mut RecordingSeamV1(stager))
             }
             CounterfactualForkAppendAuthorityV1::ClassifiedAdmission => {
                 let mut seam = ClassifiedSeamV1::new(stager, resolver, request.plan);
-                self.recompute_suffix_through(request, &mut seam)
+                self.recompute_suffix_through(request, tick_budget, &mut seam)
             }
         }
     }
 
-    /// The one suffix body: recover, then stage and append every remaining
-    /// Tick through `seam`.
-    fn recompute_suffix_through<M: TickSeamV1<S>>(
+    /// The one suffix body: recover, then stage and append at most
+    /// `tick_budget` of the remaining Ticks through `seam`.
+    fn recompute_suffix_through<'a, M: TickSeamV1<S>>(
         &mut self,
-        request: &CounterfactualSuffixRequestV1<'_>,
+        request: &CounterfactualSuffixRequestV1<'a>,
+        tick_budget: u64,
         seam: &mut M,
-    ) -> Result<CounterfactualSuffixRunV1, CounterfactualSuffixErrorV1>
+    ) -> Result<ConcludedV1<'a>, CounterfactualSuffixErrorV1>
     where
         S: CounterfactualDependencyReadPortV1,
     {
@@ -669,16 +755,32 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
                 return Err(CounterfactualSuffixErrorV1::InvalidationConflict(conflict));
             }
         }
-        let failure = loop {
-            if progress.tick >= plan.horizon_tick {
-                break Ok(None);
+        let failure = self.commit_ticks(&context, &mut progress, tick_budget, seam)?;
+        Ok(ConcludedV1 {
+            context,
+            progress,
+            failure,
+        })
+    }
+
+    /// Commit Ticks through the horizon until `tick_budget` Ticks are
+    /// committed or the first Tick fails.
+    fn commit_ticks<M: TickSeamV1<S>>(
+        &mut self,
+        context: &SuffixContextV1<'_>,
+        progress: &mut ProgressV1,
+        tick_budget: u64,
+        seam: &mut M,
+    ) -> TickStepV1 {
+        for _ in 0..tick_budget {
+            if progress.tick >= context.plan.horizon_tick {
+                break;
             }
-            match self.commit_tick(&context, &mut progress, seam) {
-                Ok(None) => {}
-                stopped => break stopped,
+            if let Some(failure) = self.commit_tick(context, progress, seam)? {
+                return Ok(Some(failure));
             }
-        };
-        failure.and_then(|failure| finish(&context, progress, failure))
+        }
+        Ok(None)
     }
 
     /// [`Self::committed_invalidation`], then the parent cut check of `M`;
