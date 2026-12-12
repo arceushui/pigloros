@@ -1,9 +1,3 @@
-//! [`LedgerPlugin`] descriptor — schema ownership for the runtime registry.
-//!
-//! The descriptor registers prediction and outcome Event types and no Driver
-//! or Reducer. Ledger records are folded through the [`crate::LedgerStore`]
-//! port rather than the `State`/`Reducer` machinery.
-
 use pos_core::{
     event::Kind,
     ids::PluginId,
@@ -18,7 +12,6 @@ pub struct LedgerPlugin {
 }
 
 impl LedgerPlugin {
-    /// Create a new ledger plugin descriptor.
     #[must_use]
     pub fn new() -> Self {
         Self {
