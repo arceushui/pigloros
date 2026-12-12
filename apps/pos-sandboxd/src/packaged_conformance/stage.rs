@@ -398,7 +398,10 @@ fn stage_installation(
 /// [`ConformanceError::Io`] when `directory` is missing, or a file exists or
 /// cannot be written, and [`ConformanceError::Stage`] when, besides, a file this
 /// call created could not be removed again (one that is already gone is no failure).
-fn write_export(directory: &Path, files: &[(&str, &[u8])]) -> Result<(), ConformanceError> {
+pub(super) fn write_export(
+    directory: &Path,
+    files: &[(&str, &[u8])],
+) -> Result<(), ConformanceError> {
     export_files(directory, files, Write::write_all)
 }
 

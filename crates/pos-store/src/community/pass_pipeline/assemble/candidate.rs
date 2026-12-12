@@ -99,6 +99,7 @@ pub(super) struct FinishFactsV1 {
     pub(super) scope_binding_digest: Hash,
     pub(super) provenance_digest: Hash,
     pub(super) authorization_digest: Hash,
+    pub(super) host_tick: u64,
 }
 
 /// The candidate of a Reserved pass and the Seal's input over it.
@@ -344,6 +345,7 @@ impl MemoryCommunityDomainV1 {
                 scope_binding_digest: reserved.csb1_digest,
                 provenance_digest: reserved.cpv1_digest,
                 authorization_digest: supplied.authorization_digest,
+                host_tick: supplied.host.tick,
             },
             timeline: supplied.timeline,
             reservation_operation_id: supplied.reservation_operation_id,

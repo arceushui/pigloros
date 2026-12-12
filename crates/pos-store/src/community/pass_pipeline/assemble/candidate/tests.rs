@@ -89,7 +89,7 @@ fn progress_rows(finish: &CommunityFinishCandidateV1<'_>) -> Fallible<Vec<(Hash,
 }
 
 /// The omissions the test gives the member at roster position `at`.
-fn omissions_at(at: usize) -> CommunityAnnotationOmissionsV1 {
+pub(in crate::community) fn omissions_at(at: usize) -> CommunityAnnotationOmissionsV1 {
     CommunityAnnotationOmissionsV1::none().with_reason(
         [
             CommunityAnnotationOmissionV1::InvalidClaim,
@@ -137,7 +137,7 @@ fn closures_of<'r>(
         .collect()
 }
 
-fn output(at: u8) -> CommunityPassWorkerOutputV1 {
+pub(in crate::community) fn output(at: u8) -> CommunityPassWorkerOutputV1 {
     CommunityPassWorkerOutputV1 {
         state_schema_digest: SCHEMA,
         state: Zeroizing::new(vec![7 + at; 8 + usize::from(at)]),
@@ -237,6 +237,10 @@ fn materialization() -> CommunityMaterializationReferenceV1 {
     }
 }
 
+/// The host Tick of the finished pass, apart from every other fixture
+/// constant.
+pub(in crate::community) const HOST_TICK: u64 = 7;
+
 pub(in crate::community) fn supplied<'a>(
     parts: &Parts<'_>,
     members: &'a [CommunityFinishMemberSuppliedV1<'a>],
@@ -250,7 +254,7 @@ pub(in crate::community) fn supplied<'a>(
         authorization_digest: hash(71),
         recording_horizon_micros: parts.outcome_horizon,
         host: CommunityPassHostV1 {
-            tick: REQUEST.tick,
+            tick: HOST_TICK,
             simulation_time: REQUEST.simulation_time,
             event_logical_head: Seq::from_u64(1),
         },
@@ -653,7 +657,7 @@ fn the_candidate_builders_refusals_are_returned() -> TestResult {
     })
 }
 
-static ITEMS: [[CommunityAnnotationCandidateV1<'static>; 1]; 2] = [
+pub(in crate::community) static ITEMS: [[CommunityAnnotationCandidateV1<'static>; 1]; 2] = [
     [CommunityAnnotationCandidateV1 {
         guest_index: 0,
         claim_bytes: b"first",
