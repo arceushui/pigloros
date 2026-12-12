@@ -215,32 +215,15 @@ impl InterventionTargetV1 {
 /// digest, and the root digest that names it as an input.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InterventionInputV1 {
-    root: Hash,
-    target_schema_id: u32,
-    target_entity_id: String,
-    target_field: String,
-    value_digest: Hash,
-    effective_tick: u64,
+    pub(crate) root: Hash,
+    pub(crate) target_schema_id: u32,
+    pub(crate) target_entity_id: String,
+    pub(crate) target_field: String,
+    pub(crate) value_digest: Hash,
+    pub(crate) effective_tick: u64,
 }
 
 impl InterventionInputV1 {
-    pub(crate) fn new(
-        root: Hash,
-        target: InterventionTargetV1,
-        target_entity_id: String,
-        value_digest: Hash,
-        effective_tick: u64,
-    ) -> Self {
-        Self {
-            root,
-            target_schema_id: target.target_schema_id,
-            target_entity_id,
-            target_field: target.target_field,
-            value_digest,
-            effective_tick,
-        }
-    }
-
     /// The digest that names this Intervention in
     /// [`DirectInputRefV1::NodeDigest`].
     #[must_use]
@@ -623,7 +606,7 @@ impl ObservationView<'_> {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len == 0 && self.has_no_events()
+        self.len == 0 && self.interventions.is_empty() && self.has_no_events()
     }
 
     fn has_no_events(&self) -> bool {

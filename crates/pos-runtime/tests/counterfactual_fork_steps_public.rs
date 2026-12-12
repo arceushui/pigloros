@@ -39,6 +39,7 @@ const INPUT_EVENT: &str = "agent.stager.input";
 struct Probe {
     anchors: Vec<Option<SnapshotAnchor>>,
     delivered: Vec<Vec<InterventionInputV1>>,
+    empty: Vec<bool>,
     commits: usize,
     aborts: usize,
 }
@@ -119,6 +120,7 @@ impl Driver for FixtureDriver {
         view: ObservationView<'_>,
     ) -> Result<StepOutput, RuntimeError> {
         self.probe.lock().anchors.push(view.anchor());
+        self.probe.lock().empty.push(view.is_empty());
         self.probe
             .lock()
             .delivered
@@ -686,5 +688,40 @@ fn more_targets_than_the_count_bound_are_refused_at_registration() -> TestResult
         registration_error(distinct_targets(MAX_INTERVENTION_TARGETS_V1 + 1)?)?,
         Some(PluginCompositionErrorV1::InvalidInterventionTargets)
     );
+    Ok(())
+}
+
+#[test]
+fn a_driver_with_two_targets_sees_exactly_the_matching_interventions_in_plan_order() -> TestResult {
+    let mut world = world_targeting(vec![target(7, VELOCITY), target(7, MASS)], Vec::new())?;
+    let velocity = intervention(7, VELOCITY, 3, 1);
+    let other = intervention(9, VELOCITY, 3, 2);
+    let mass = intervention(7, MASS, 4, 3);
+    world.step_with(&[velocity.clone(), other, mass.clone()])?;
+    assert_eq!(
+        last_delivered(&world.lead),
+        vec![expected(&velocity)?, expected(&mass)?]
+    );
+    Ok(())
+}
+
+#[test]
+fn target_fields_are_bounded_in_bytes_not_characters() -> TestResult {
+    let accepted = vec![target(7, &"\u{e9}".repeat(64))];
+    assert_eq!(registration_error(accepted)?, None);
+    let refused = vec![target(7, &"\u{e9}".repeat(65))];
+    assert_eq!(
+        registration_error(refused)?,
+        Some(PluginCompositionErrorV1::InvalidInterventionTargets)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_view_with_a_delivered_intervention_is_not_empty() -> TestResult {
+    let mut world = world_targeting(vec![target(7, VELOCITY)], Vec::new())?;
+    world.step_with(&[intervention(7, VELOCITY, 3, 1)])?;
+    assert_eq!(world.lead.lock().empty, vec![false]);
+    assert_eq!(world.tail.lock().empty, vec![true]);
     Ok(())
 }

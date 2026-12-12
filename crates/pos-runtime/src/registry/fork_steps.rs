@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     counterfactual::coordinator::CounterfactualDeclaredStepV1,
-    driver::{DeclaredOutputV1, InterventionInputV1, InterventionTargetV1, StepOutput},
+    driver::{DeclaredOutputV1, InterventionInputV1, StepOutput},
     error::RuntimeError,
 };
 
@@ -89,18 +89,17 @@ impl PluginRegistry {
 /// The view of `intervention` a Driver may see, or `None` when it has no valid
 /// digest.
 fn intervention_input(intervention: &InterventionV1) -> Option<InterventionInputV1> {
-    intervention.digest().ok().map(|digest| {
-        InterventionInputV1::new(
-            Hash::from_bytes(digest),
-            InterventionTargetV1 {
-                target_schema_id: intervention.target_schema_id,
-                target_field: intervention.target_field.clone(),
-            },
-            intervention.target_entity_id.clone(),
-            Hash::from_bytes(intervention.value_digest),
-            intervention.effective_tick,
-        )
-    })
+    intervention
+        .digest()
+        .ok()
+        .map(|digest| InterventionInputV1 {
+            root: Hash::from_bytes(digest),
+            target_schema_id: intervention.target_schema_id,
+            target_entity_id: intervention.target_entity_id.clone(),
+            target_field: intervention.target_field.clone(),
+            value_digest: Hash::from_bytes(intervention.value_digest),
+            effective_tick: intervention.effective_tick,
+        })
 }
 
 /// The declared step of the Driver at `index` of the pass.
