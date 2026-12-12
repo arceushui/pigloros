@@ -32,9 +32,7 @@ use crate::owner_store_composition::OwnerStoreRootGuardV1;
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use crate::sqlite::owner_subject_seed::{OwnerSeedWriterV1, SeedAppendV1};
-use crate::sqlite::subject_append_receipts::{
-    purge_expired_subject_append_receipts, SubjectAppendMacKeyV1, APPEND_MAC_KEY_FILE_NAME,
-};
+use crate::sqlite::subject_append_receipts::{SubjectAppendMacKeyV1, APPEND_MAC_KEY_FILE_NAME};
 use crate::subject_data_consumer::owner_write::{
     append_owner_subject_field, bind_refusal, operation_key, OwnerSubjectFieldAppendV1,
 };
@@ -682,28 +680,6 @@ fn only_the_latest_value_is_an_accepted_predecessor() -> TestResult {
 }
 
 #[test]
-fn a_retry_after_the_receipt_was_purged_sees_its_own_event_as_predecessor() -> TestResult {
-    let mut world = seed()?.install()?;
-    let mut store = world.open()?;
-    let timeline = world.timeline;
-    let first = weight_set("first");
-    committed(world.append(&mut store, &write(timeline, &first, 1, None)))?;
-    let purged = store.guarded(|binding| {
-        purge_expired_subject_append_receipts(
-            &binding.store().conn,
-            WallTime::from_micros(u64::MAX),
-        )
-    })??;
-    assert_eq!(purged, 1);
-    assert_eq!(
-        world.append(&mut store, &write(timeline, &first, 1, None)),
-        Err(Refusal::PredecessorChanged)
-    );
-    assert_eq!(count(&mut store, DATA_EVENTS)?, 1);
-    closed(store)
-}
-
-#[test]
 fn a_restart_with_the_same_key_is_a_duplicate_and_a_regenerated_key_conflicts() -> TestResult {
     let mut world = seed()?.install()?;
     let mut store = world.open()?;
@@ -1063,7 +1039,6 @@ fn a_receipt_naming_a_missing_event_or_a_refused_receipt_insert_appends_nothing(
                 request_digest,
                 event_id: EventId::new(),
             },
-            WallTime::from_micros(1),
         )
     })??;
     assert_eq!(

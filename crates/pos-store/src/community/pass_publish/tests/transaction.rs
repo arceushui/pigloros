@@ -53,7 +53,7 @@ use crate::community::{
 };
 use crate::community_initialization_fixture::hash;
 
-mod assemble_view;
+pub(in crate::community) mod assemble_view;
 mod finish;
 
 static STEPS: [Hash; 1] = [hash(0x71)];

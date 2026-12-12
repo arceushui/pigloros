@@ -167,7 +167,10 @@ impl AttemptStateSource for LiveAttempts<'_> {
 pub(crate) async fn fenced_attempt_states<I>(
     lifecycle: &AttemptLifecycle<I>,
 ) -> Option<Vec<AttemptCleanupState>> {
-    lifecycle.fence_and_snapshot().await.ok().map(|snapshot| {
+    let fenced = lifecycle.fence_and_snapshot().await;
+    #[cfg(feature = "test-support")]
+    crate::report(&fence_diagnostic(&fenced));
+    fenced.ok().map(|snapshot| {
         snapshot
             .attempts()
             .iter()
@@ -177,6 +180,34 @@ pub(crate) async fn fenced_attempt_states<I>(
             })
             .collect()
     })
+}
+
+/// The line that says why a fence yielded no view, or each attempt it saw
+/// and whether its cleanup was proved.
+#[cfg(feature = "test-support")]
+pub(crate) fn fence_diagnostic(
+    fenced: &Result<crate::LiveAttemptSnapshot, crate::AttemptLifecycleError>,
+) -> String {
+    match fenced {
+        Ok(snapshot) => {
+            let attempts: Vec<String> = snapshot
+                .attempts()
+                .iter()
+                .map(|attempt| {
+                    format!(
+                        "{:032x}={}",
+                        u128::from_be_bytes(attempt.attempt_id()),
+                        attempt.cleanup_proved()
+                    )
+                })
+                .collect();
+            format!(
+                "control-exchange timing: fence view taken, cleanup_proved [{}]",
+                attempts.join(" ")
+            )
+        }
+        Err(error) => format!("control-exchange timing: fence view refused: {error}"),
+    }
 }
 
 fn unsafe_endpoint<T>(_: T) -> ProviderRuntimeError {
