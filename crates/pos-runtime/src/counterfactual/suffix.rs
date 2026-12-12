@@ -25,7 +25,7 @@
 //!    through the same [`CounterfactualDeclaringTickStagerV1`] seam and
 //!    staged inputs as the first Tick (the plan's exact frozen
 //!    `ExogenousFrozen` and `FixedPolicy` descriptors and the Interventions
-//!    effective at that Tick), validates its declaration as the Tick's
+//!    effective at or before that Tick), validates its declaration as the Tick's
 //!    dependency record before any store call (every declared node strictly
 //!    after the last committed Tick; a steps-form declaration is resolved
 //!    against the Fork's inherited prefix and the generation's recorded
