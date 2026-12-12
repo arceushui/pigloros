@@ -2,6 +2,7 @@
 //! Enrollment through the qualified stores while a second root appears.
 
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
+use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
 use pos_owner_bridge::fake::clock::{FakeClock, FakeRandom};
 use pos_owner_bridge::fake::honest::{HonestConfig, HonestPage};
 use pos_owner_bridge::fake::host::{FakeLoopback, FakeStore};
@@ -89,23 +90,64 @@ fn honest_bridge() -> TestResult<OwnerBridge<FakeHost, FakeRandom, FakeClock>> {
     ))
 }
 
+fn reset_ledger(lock: &SubjectEncryptorLock) -> TestResult {
+    crate::enrollment::write_ledger(lock, &SubjectNonceLedgerV1::new(Vec::new())?)
+        .map_err(|_| "ledger".into())
+}
+
+fn enroll_over(
+    lock: &SubjectEncryptorLock,
+    stores: RacingStores<'_>,
+    subject_id: SubjectId,
+) -> TestResult<Result<(), BridgeError>> {
+    let mut adapter =
+        OwnerEnrollmentAdapter::open(lock, subject_id, None, stores, FakeRandom::seeded(5))?;
+    let context = adapter.context().clone();
+    let outcome = honest_bridge()?.enroll(&context, &mut adapter);
+    Ok(outcome)
+}
+
 fn racing_enrollment(
     root: &mut OwnerRootV1,
     subject_id: SubjectId,
 ) -> TestResult<Result<(), BridgeError>> {
     let seams = root.seams();
-    if crate::enrollment::read_ledger(seams.lock).is_none() {
-        crate::enrollment::write_ledger(seams.lock, &SubjectNonceLedgerV1::new(Vec::new())?)
-            .map_err(|_| "ledger")?;
-    }
+    reset_ledger(seams.lock)?;
     let stores = RacingStores {
         inner: QualifiedOwnerStores::new(seams.store),
     };
-    let mut adapter =
-        OwnerEnrollmentAdapter::open(seams.lock, subject_id, None, stores, FakeRandom::seeded(5))?;
-    let context = adapter.context().clone();
-    let outcome = honest_bridge()?.enroll(&context, &mut adapter);
-    Ok(outcome)
+    enroll_over(seams.lock, stores, subject_id)
+}
+
+fn artifact_count(lock: &SubjectEncryptorLock) -> TestResult<usize> {
+    Ok(lock.list_and_read_subject_key_artifacts()?.len())
+}
+
+fn ledger_rows(lock: &SubjectEncryptorLock) -> TestResult<usize> {
+    Ok(crate::enrollment::read_ledger(lock)
+        .ok_or("ledger")?
+        .rows()
+        .count())
+}
+
+fn staged_state(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+) -> Result<(usize, SubjectKeyLifecycleV1), CoreError> {
+    read_key_staging_records(binding).and_then(|records| {
+        key_lifecycle(binding, owner_id, 1).map(|lifecycle| (records.len(), lifecycle))
+    })
+}
+
+fn store_state(
+    store: &mut QualifiedSqliteStoreV1,
+    owner_id: &str,
+) -> TestResult<(usize, SubjectKeyLifecycleV1)> {
+    Ok(store
+        .guarded(|binding| staged_state(binding, owner_id))
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("guard")?)
 }
 
 /// The artifact count, SNL1 row count and staging record count that remain,
@@ -115,21 +157,13 @@ fn leftovers(
     owner_id: &str,
 ) -> TestResult<(usize, usize, usize, SubjectKeyLifecycleV1)> {
     let seams = root.seams();
-    let artifacts = seams.lock.list_and_read_subject_key_artifacts()?.len();
-    let rows = crate::enrollment::read_ledger(seams.lock)
-        .ok_or("ledger")?
-        .rows()
-        .count();
-    let (records, lifecycle) = seams
-        .store
-        .guarded(|binding| {
-            Ok::<_, CoreError>((
-                read_key_staging_records(binding)?.len(),
-                key_lifecycle(binding, owner_id, 1)?,
-            ))
-        })
-        .map_err(|_| "guard")??;
-    Ok((artifacts, rows, records, lifecycle))
+    let (records, lifecycle) = store_state(seams.store, owner_id)?;
+    Ok((
+        artifact_count(seams.lock)?,
+        ledger_rows(seams.lock)?,
+        records,
+        lifecycle,
+    ))
 }
 
 #[test]

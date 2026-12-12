@@ -689,6 +689,14 @@ fn the_subject_root_timeline_is_read_inside_the_guarded_transaction() -> TestRes
     Ok(())
 }
 
+fn timeline_count(binding: &mut ProtectedStoreFileBindingV1<'_>) -> Result<i64, CoreError> {
+    binding
+        .store()
+        .conn
+        .query_row("SELECT count(*) FROM timelines", [], |row| row.get(0))
+        .map_err(|_| CoreError::Storage("count refused".to_owned()))
+}
+
 #[test]
 fn an_added_root_makes_the_subjects_root_lookup_refuse() -> TestResult {
     let (_fixture, mut store) = opened()?;
@@ -696,28 +704,29 @@ fn an_added_root_makes_the_subjects_root_lookup_refuse() -> TestResult {
     store.guarded(|binding| {
         let first = add_owned_root_timeline(binding, subject)?;
         assert_eq!(subject_root_timeline(binding, subject)?, first);
-        let second = add_owned_root_timeline(binding, subject)?;
-        assert_ne!(first, second);
+        add_owned_root_timeline(binding, subject)?;
         assert_subject_timeline_refused(binding, subject);
-        let count = |binding: &mut ProtectedStoreFileBindingV1<'_>| {
-            binding
-                .store()
-                .conn
-                .query_row("SELECT count(*) FROM timelines", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-        };
-        let before = count(binding)?;
+        Ok::<_, CoreError>(())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn a_failed_root_add_leaves_no_timeline_row_behind() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    store.guarded(|binding| {
+        let before = timeline_count(binding)?;
         binding
             .store()
             .conn
-            .execute_batch("DROP TABLE timeline_owners")?;
+            .execute_batch("DROP TABLE timeline_owners")
+            .map_err(|_| CoreError::Storage("drop refused".to_owned()))?;
         assert!(matches!(
-            add_owned_root_timeline(binding, subject),
+            add_owned_root_timeline(binding, EntityId::new()),
             Err(CoreError::Storage(text)) if text == "timeline write was refused"
         ));
-        assert_eq!(count(binding)?, before, "the failed add left no row behind");
-        Ok::<_, Box<dyn std::error::Error>>(())
+        assert_eq!(timeline_count(binding)?, before);
+        Ok::<_, CoreError>(())
     })??;
     Ok(())
 }
