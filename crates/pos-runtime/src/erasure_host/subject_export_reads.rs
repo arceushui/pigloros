@@ -151,6 +151,8 @@ impl ErasureReadSenderV1<'_> {
     /// # Errors
     /// [`ExportReadErrorV1::Host`] when the fence or a store read refuses,
     /// [`ErasureHostErrorV1::AccessFrozen`] for a frozen member or ancestor;
+    /// [`ExportReadErrorV1::Consent`] when the consent authority refuses
+    /// inside the fence's interval, before any Event is read;
     /// [`ExportReadErrorV1::Incomplete`] when a chunk holds fewer Events than
     /// it spans; [`ExportReadErrorV1::ReadBytesExceeded`] when the chunk's
     /// read bytes pass the budget; [`ExportReadErrorV1::DeadlineExceeded`]
@@ -165,7 +167,12 @@ impl ErasureReadSenderV1<'_> {
         let fenced = self.with_protected_ancestry_fence(
             meta.id,
             ErasureProtectedOperationV1::Export,
-            &mut |sender| read = sender.export_member_events(meta, local_head, budget),
+            &mut |sender| {
+                read = sender
+                    .require_consent_in_interval()
+                    .map_err(ExportReadErrorV1::Consent)
+                    .and_then(|()| sender.export_member_events(meta, local_head, budget));
+            },
         );
         fenced.map_err(ExportReadErrorV1::Host).and(read)
     }

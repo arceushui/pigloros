@@ -709,3 +709,18 @@ fn the_generation_counts_the_preview_events() {
         2
     );
 }
+
+#[test]
+fn a_refused_consent_authority_is_unavailable_to_a_preview_client() {
+    let refusal = pos_core::CoreError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::Busy);
+    let response = super::route::preview_problem(DecisionPreviewErrorV1::Store(refusal));
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[test]
+fn a_refused_consent_authority_is_unavailable_to_an_export_client() {
+    let refusal = pos_core::CoreError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::Busy);
+    let failure = crate::subject_export::SubjectExportFailureV1::Store(refusal);
+    let response = crate::subject_export::route::export_problem(failure);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
