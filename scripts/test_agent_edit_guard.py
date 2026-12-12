@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Tests for scripts/agent_edit_guard.py and its .claude/settings.json hook."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import agent_edit_guard as guard  # noqa: E402
+
+
+def decision(tool: str, **tool_input: str) -> str | None:
+    verdict = guard.check_edit(tool, tool_input)
+    return verdict[0] if verdict else None
+
+
+class CargoLock(unittest.TestCase):
+    def test_hand_edits_are_denied(self) -> None:
+        self.assertEqual(decision("Edit", file_path="/r/Cargo.lock", old_string="a", new_string="b"), "deny")
+        self.assertEqual(decision("Write", file_path="/r/Cargo.lock", content="x"), "deny")
+
+    def test_other_manifests_pass(self) -> None:
+        self.assertIsNone(decision("Edit", file_path="/r/Cargo.toml", old_string="a", new_string="b"))
+
+
+class Comments(unittest.TestCase):
+    def test_new_reference_in_comment_is_denied(self) -> None:
+        for text in ("// see ADR-087", "/// Per Redmine #1234", "let x = 1; // PR 1940", "    * ticket #1203"):
+            self.assertEqual(
+                decision("Edit", file_path="/r/a.rs", old_string="", new_string=text), "deny", text
+            )
+
+    def test_unchanged_lines_are_not_judged(self) -> None:
+        old = "// see ADR-087\nfn a() {}"
+        new = "// see ADR-087\nfn b() {}"
+        self.assertIsNone(decision("Edit", file_path="/r/a.rs", old_string=old, new_string=new))
+
+    def test_code_and_strings_outside_comments_pass(self) -> None:
+        self.assertIsNone(
+            decision("Edit", file_path="/r/a.rs", old_string="", new_string='let s = "ADR-087";')
+        )
+
+    def test_non_rust_files_pass(self) -> None:
+        self.assertIsNone(
+            decision("Edit", file_path="/r/a.md", old_string="", new_string="// ADR-087")
+        )
+
+    def test_write_diffs_against_existing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.rs"
+            path.write_text("// ADR-087\n")
+            self.assertIsNone(decision("Write", file_path=str(path), content="// ADR-087\nfn a() {}\n"))
+            self.assertEqual(
+                decision("Write", file_path=str(path), content="// ADR-087\n// PR #1940\n"), "deny"
+            )
+
+    def test_write_to_new_file_is_judged_whole(self) -> None:
+        self.assertEqual(decision("Write", file_path="/nonexistent/a.rs", content="// ADR-1\n"), "deny")
+
+
+class Hook(unittest.TestCase):
+    def run_hook(self, payload: dict) -> str:
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "agent_edit_guard.py")],
+            input=json.dumps(payload), capture_output=True, text=True, check=True,
+        ).stdout
+
+    def test_denial_is_emitted(self) -> None:
+        out = json.loads(self.run_hook(
+            {"tool_name": "Edit", "tool_input": {"file_path": "/r/Cargo.lock", "old_string": "a", "new_string": "b"}}
+        ))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_other_tools_and_bad_input_are_silent(self) -> None:
+        self.assertEqual(self.run_hook({"tool_name": "Bash", "tool_input": {}}), "")
+        self.assertEqual(self.run_hook({"tool_name": "Edit", "tool_input": "x"}), "")
+
+    def test_settings_wire_the_hook(self) -> None:
+        settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
+        entries = settings["hooks"]["PreToolUse"]
+        self.assertTrue(any(
+            e["matcher"] == "Edit|Write"
+            and any("agent_edit_guard.py" in h["command"] for h in e["hooks"])
+            for e in entries
+        ))
+
+
+if __name__ == "__main__":
+    unittest.main()
