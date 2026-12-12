@@ -20,7 +20,8 @@ use pos_crypto::subject_nonce_ledger::{
     SubjectNonceLedgerRowV1, SubjectNonceLedgerV1, SubjectStoreFileIdV1,
 };
 use pos_owner_adapter::enrollment::{
-    EnrollmentStore, OwnerEnrollmentAdapter, SubjectKeyRegistration, VolatileEnrollmentStore,
+    EnrollmentStore, OwnerEnrollmentAdapter, RegistrationError, SubjectKeyRegistration,
+    VolatileEnrollmentStore,
 };
 use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
 use pos_owner_bridge::fake::clock::{FakeClock, FakeRandom};
@@ -307,12 +308,13 @@ enum Fail {
     Nothing,
     Staging,
     Register,
+    Definite,
 }
 
 /// A volatile store that runs `on_staging` as step 3 begins and can fail
-/// step 3 or step 6 with `DurableWrite`. Once a record is staged, its P1
-/// ceiling read can be replaced by `cleanup_ceiling`, which only the P5
-/// deletion of a failed attempt reads.
+/// step 3 or step 6 with `DurableWrite`, step 6 as a definite refusal or not.
+/// The P1 ceiling read of the P5 deletion of a failed attempt can be replaced
+/// by `cleanup_ceiling`.
 struct FaultyStore<'a> {
     inner: VolatileEnrollmentStore,
     on_staging: Box<dyn FnMut() + 'a>,
@@ -340,29 +342,37 @@ impl EnrollmentStore for FaultyStore<'_> {
         subject_id: EntityId,
     ) -> Result<u64, OwnerError> {
         self.ceiling_reads += 1;
+        self.inner.registry_epoch_ceiling(owner_id, subject_id)
+    }
+
+    fn staged_epoch_ceiling(&mut self, owner_id: &str, epoch: u64) -> Result<u64, OwnerError> {
+        self.ceiling_reads += 1;
         match self.cleanup_ceiling {
-            Some(answer) if staged(&self.inner).len() == 1 => answer,
-            _ => self.inner.registry_epoch_ceiling(owner_id, subject_id),
+            Some(answer) => answer,
+            None => self.inner.staged_epoch_ceiling(owner_id, epoch),
         }
     }
 
     fn commit_staging_record(
         &mut self,
         owner_id: &str,
+        subject_id: EntityId,
         epoch: u64,
     ) -> Result<SubjectStoreFileIdV1, OwnerError> {
         (self.on_staging)();
         if self.fail == Fail::Staging {
             return Err(DURABLE_WRITE);
         }
-        self.inner.commit_staging_record(owner_id, epoch)
+        self.inner
+            .commit_staging_record(owner_id, subject_id, epoch)
     }
 
-    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), OwnerError> {
-        if self.fail == Fail::Register {
-            return Err(DURABLE_WRITE);
+    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {
+        match self.fail {
+            Fail::Register => Err(RegistrationError::Unconfirmed(DURABLE_WRITE)),
+            Fail::Definite => Err(RegistrationError::Refused(DURABLE_WRITE)),
+            _ => self.inner.register(registration),
         }
-        self.inner.register(registration)
     }
 
     fn delete_staging_record(&mut self, owner_id: &str, epoch: u64) -> Result<(), OwnerError> {
@@ -1037,6 +1047,44 @@ fn nothing_is_deleted_while_p1_is_unreadable_or_may_hold_the_identity() -> TestR
         );
         assert_eq!(staged(&store.inner), [(owner(SUBJECT), 1)]);
     }
+    Ok(())
+}
+
+/// A store that refuses step 6 before it writes anything has a definite
+/// outcome: P5 runs at once and removes the staged files, the SNL1 row and the
+/// staging record, as for a failed step 4 or 5.
+#[test]
+fn a_definite_registration_refusal_deletes_the_attempt_at_once() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut store = FaultyStore::new(Fail::Definite, || ());
+    assert_eq!(
+        enroll_subject(&fixture, SUBJECT, &mut store)?,
+        Err(BridgeError::Owner(DURABLE_WRITE))
+    );
+    assert!(fixture.names()?.is_empty());
+    assert!(fixture.ledger_rows()?.is_empty());
+    assert!(staged(&store.inner).is_empty());
+    assert!(store.inner.registrations().is_empty());
+    assert_eq!(store.ceiling_reads, 3);
+    Ok(())
+}
+
+/// A definite refusal keeps the attempt for P5 recovery while P1 may hold the
+/// identity.
+#[test]
+fn a_definite_registration_refusal_keeps_the_attempt_while_p1_may_hold_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut store = FaultyStore::new(Fail::Definite, || ());
+    store.cleanup_ceiling = Some(Ok(1));
+    assert_eq!(
+        enroll_subject(&fixture, SUBJECT, &mut store)?,
+        Err(BridgeError::Owner(DURABLE_WRITE))
+    );
+    assert_eq!(
+        fixture.names()?,
+        [binding_name(SUBJECT, 1), wrap_name(SUBJECT, 1)]
+    );
+    assert_eq!(staged(&store.inner), [(owner(SUBJECT), 1)]);
     Ok(())
 }
 

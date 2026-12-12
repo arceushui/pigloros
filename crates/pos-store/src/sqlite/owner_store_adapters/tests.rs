@@ -190,8 +190,14 @@ fn insert_foreign_staging(
     epoch: i64,
 ) -> TestResult {
     binding.store().conn.execute(
-        "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id) VALUES (?1, ?2, ?3)",
-        rusqlite::params![owner_id, epoch, OTHER_STORE.to_vec()],
+        "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id)
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            owner_id,
+            epoch,
+            OTHER_STORE.to_vec(),
+            TimelineId::new().to_string()
+        ],
     )?;
     Ok(())
 }
@@ -312,7 +318,7 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
         // The registry holds subject 1's epoch 1, but subject 3 is unknown.
         assert_eq!(staging_epoch_ceiling(binding, &owner(1), timeline)?, 1);
         assert_eq!(staging_epoch_ceiling(binding, &subject, timeline)?, 0);
-        commit_key_staging_record(binding, &subject, 4)?;
+        commit_key_staging_record(binding, &subject, 4, timeline)?;
         assert_eq!(
             staged_ids(&read_key_staging_records(binding)?),
             vec![(subject.clone(), 4)]
@@ -346,8 +352,9 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
 fn a_staged_record_names_the_store_the_binding_proved() -> TestResult {
     let (fixture, mut store) = opened()?;
     let subject = owner(3);
+    let timeline = TimelineId::new();
     store.guarded(|binding| {
-        commit_key_staging_record(binding, &subject, 2)?;
+        commit_key_staging_record(binding, &subject, 2, timeline)?;
         let records = read_key_staging_records(binding)?;
         let [record] = records.as_slice() else {
             return Err("one staged record".into());
@@ -403,12 +410,28 @@ fn the_store_file_encoding_is_the_one_the_ledger_rows_carry() -> TestResult {
 }
 
 #[test]
+fn the_staged_ceiling_reads_the_recorded_root_in_a_guarded_transaction() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let subject = owner(1);
+    let timeline = TimelineId::new();
+    store.guarded(|binding| {
+        assert_refused(&staged_epoch_ceiling(binding, &subject, 2));
+        commit_key_staging_record(binding, &subject, 2, timeline)?;
+        assert_eq!(staged_epoch_ceiling(binding, &subject, 2)?, 1);
+        assert_refused(&staged_epoch_ceiling(binding, &subject, 3));
+        Ok::<_, CoreError>(())
+    })??;
+    Ok(())
+}
+
+#[test]
 fn key_staging_refusals_carry_through_the_adapters() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let subject = owner(3);
+    let timeline = TimelineId::new();
     store.guarded(|binding| {
-        commit_key_staging_record(binding, &subject, 2)?;
-        assert_refused(&commit_key_staging_record(binding, &subject, 2));
+        commit_key_staging_record(binding, &subject, 2, timeline)?;
+        assert_refused(&commit_key_staging_record(binding, &subject, 2, timeline));
         assert_refused(&register_staged_key(
             binding,
             &subject,
@@ -417,7 +440,12 @@ fn key_staging_refusals_carry_through_the_adapters() -> TestResult {
             digest(7),
         ));
         assert_refused(&registered_key_root_digest(binding, &subject, 2));
-        assert_refused(&commit_key_staging_record(binding, "subject:x", 5));
+        assert_refused(&commit_key_staging_record(
+            binding,
+            "subject:x",
+            5,
+            timeline,
+        ));
         Ok::<_, CoreError>(())
     })??;
     store.guarded(|binding| {
@@ -435,14 +463,15 @@ fn key_staging_refusals_carry_through_the_adapters() -> TestResult {
 fn a_staged_record_rolls_back_with_a_refused_guarded_operation() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let subject = owner(3);
+    let timeline = TimelineId::new();
     let refused = store.guarded(|binding| {
-        commit_key_staging_record(binding, &subject, 2)?;
+        commit_key_staging_record(binding, &subject, 2, timeline)?;
         Err::<(), _>(CoreError::Storage("refuse".to_owned()))
     })?;
     assert!(matches!(&refused, Err(CoreError::Storage(text)) if text == "refuse"));
     store.guarded(|binding| {
         assert!(read_key_staging_records(binding)?.is_empty());
-        commit_key_staging_record(binding, &subject, 2)?;
+        commit_key_staging_record(binding, &subject, 2, timeline)?;
         Ok::<_, CoreError>(())
     })??;
     store.guarded(|binding| {
@@ -460,10 +489,11 @@ fn a_staged_record_rolls_back_with_a_refused_guarded_operation() -> TestResult {
 fn a_staged_record_is_deleted_and_recovery_keeps_only_its_own_orphans() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let subject = owner(3);
+    let timeline = TimelineId::new();
     store.guarded(|binding| {
-        commit_key_staging_record(binding, &subject, 2)?;
+        commit_key_staging_record(binding, &subject, 2, timeline)?;
         insert_foreign_staging(binding, &subject, 3)?;
-        commit_key_staging_record(binding, &subject, 4)?;
+        commit_key_staging_record(binding, &subject, 4, timeline)?;
         assert_eq!(read_key_staging_records(binding)?.len(), 3);
         delete_key_staging_record(binding, &subject, 4)?;
         assert_eq!(read_key_staging_records(binding)?.len(), 2);

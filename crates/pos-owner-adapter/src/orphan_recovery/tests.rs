@@ -3,27 +3,27 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pos_core::EntityId;
 use pos_core::{
     deletion_receipt, ErasureContainmentGateV1, EventStore, GatewayModeBindingHostV1,
     GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyDestructionRequestV1,
     KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, TimelineMeta,
 };
+use pos_core::{EntityId, TimelineId};
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
     SubjectRootKeyV1,
 };
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
-use pos_store::sqlite::owner_store_adapters::read_key_staging_records;
+use pos_store::sqlite::owner_store_adapters::{
+    commit_key_staging_record, read_key_staging_records,
+};
 use pos_store::sqlite::subject_key_staging::SubjectKeyStagingIdentityV1;
 use pos_store::sqlite::SqliteStore;
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use super::*;
-use crate::enrollment::EnrollmentStore;
 use crate::root::{OwnerRootPathsV1, OwnerRootV1};
-use crate::stores::QualifiedOwnerStores;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -110,11 +110,10 @@ fn destroy(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
 
 fn foreign_record(store: &SqliteStore, byte: u8, epoch: u64) -> TestResult {
     let encoding = OTHER_STORE.snl1_encoding();
-    store.commit_subject_key_staging_record(&SubjectKeyStagingIdentityV1::new(
-        &owner(byte)?,
-        epoch,
-        &encoding,
-    ))?;
+    store.commit_subject_key_staging_record(
+        &SubjectKeyStagingIdentityV1::new(&owner(byte)?, epoch, &encoding),
+        TimelineId::new(),
+    )?;
     Ok(())
 }
 
@@ -323,9 +322,15 @@ impl World {
     }
 
     fn own_record(&mut self, byte: u8, epoch: u64) -> TestResult {
-        QualifiedOwnerStores::new(self.root.root().seams().store)
-            .commit_staging_record(&owner(byte)?, epoch)
-            .map_err(|_| "record")?;
+        let owner_id = owner(byte)?;
+        self.root
+            .root()
+            .seams()
+            .store
+            .guarded(|binding| {
+                commit_key_staging_record(binding, &owner_id, epoch, TimelineId::new())
+            })
+            .map_err(|_| "guard")??;
         Ok(())
     }
 
@@ -506,6 +511,26 @@ fn an_orphan_of_this_store_loses_its_files_row_and_record() -> TestResult {
     world.expect_state(0, 0, &[2])?;
     assert_eq!(world.recover(), Ok(retained(1)));
     Ok(())
+}
+
+#[test]
+fn an_orphan_is_recovered_while_its_subject_owns_several_roots() -> TestResult {
+    let mut world = Scene {
+        seed: Some(|store| {
+            for _ in 0..2 {
+                store.create_timeline_with_meta(TimelineMeta::root_owned("subject", subject(2)))?;
+            }
+            Ok(())
+        }),
+        rows: Some(&[(2, 1, OWN), (2, 2, OWN)]),
+        garbage: &[(2, 1)],
+        tmp: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
+    assert_eq!(world.recover(), Ok(retained(1)));
+    world.expect_state(0, 0, &[2])
 }
 
 #[test]
