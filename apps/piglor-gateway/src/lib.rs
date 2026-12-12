@@ -3243,17 +3243,70 @@ impl Gateway {
     /// Append one Gateway-owned consent revocation at its durable fence.
     ///
     /// The executor atomically verifies that the supplied fence matches the
-    /// logical sequence committed by this revocation.
+    /// logical sequence committed by this revocation. A Gateway with an
+    /// authorizer commits it under the exclusive authority fence, taken
+    /// before the executor command, and recomposes the pinned consents
+    /// before releasing it.
     ///
     /// # Errors
-    /// Returns a closed Timeline, fence, or bounded append error.
+    /// Returns a closed Timeline, fence, or bounded append error, or
+    /// [`GatewayError::AuthorizationEvidenceUnavailable`] when the pinned
+    /// consents cannot be recomposed after the append.
     pub async fn issue_consent_revocation(
         &self,
         timeline_id: &str,
         revocation: ConsentRevokedV1,
     ) -> Result<Event, GatewayError> {
-        self.issue_keyed_consent_revocation(timeline_id, revocation, None)
-            .await
+        let _fence = self.exclusive_authority_fence().await;
+        let event = self
+            .issue_keyed_consent_revocation(timeline_id, revocation, None)
+            .await?;
+        self.recompose_pinned_consents().await?;
+        Ok(event)
+    }
+
+    /// Re-drive the journal's `Pending` consent revocation under the
+    /// exclusive authority fence, taken before the executor command, and
+    /// recompose the pinned consents before releasing it.
+    ///
+    /// # Errors
+    /// Returns the executor's refusal, or
+    /// [`GatewayError::AuthorizationEvidenceUnavailable`] when the pinned
+    /// consents cannot be recomposed.
+    #[cfg(all(target_os = "linux", test))]
+    pub(crate) async fn recover_consent_revocation(
+        &self,
+    ) -> Result<
+        Option<pos_store::sqlite::consent_revocation_coordinator::ConsentRevocationResolutionV1>,
+        GatewayError,
+    > {
+        let _fence = self.exclusive_authority_fence().await;
+        let recovered = self
+            .store
+            .recover_consent_revocation(self.consent_authority.clone())
+            .await?;
+        self.recompose_pinned_consents().await?;
+        Ok(recovered)
+    }
+
+    /// The exclusive authority fence of the authorizer, when there is one.
+    ///
+    /// It is never taken inside a store executor command, an erasure-host
+    /// call or a store transaction.
+    async fn exclusive_authority_fence(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        match &self.authorization {
+            Some(authorization) => Some(authorization.exclusive_fence().await),
+            None => None,
+        }
+    }
+
+    /// Bring the pinned consents current with the store while the caller
+    /// holds the exclusive authority fence.
+    async fn recompose_pinned_consents(&self) -> Result<(), GatewayError> {
+        match &self.authorization {
+            Some(authorization) => self.current_consents(authorization).await.map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     pub(crate) async fn issue_keyed_consent_revocation(

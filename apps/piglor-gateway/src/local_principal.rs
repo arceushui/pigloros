@@ -4187,6 +4187,121 @@ mod tests {
         Ok(())
     }
 
+    /// Wait until an exclusive fence is queued behind the operations
+    /// `authorization` has admitted.
+    async fn until_fence_queued(authorization: &GatewayAuthorization) -> TestResult {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !authorization.commit_fence_contended() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the revocation queues for the exclusive fence"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+
+    /// The revocation of the first consent of the Local Principal, at the
+    /// fence its Timeline's head implies, with the Timeline's ID.
+    fn first_consent_revocation(
+        authorization: &GatewayAuthorization,
+        consent_ref: &Value,
+    ) -> TestResult<(String, pos_core::ConsentRevokedV1)> {
+        let (consents, _) = authorization
+            .principal_consents()
+            .ok_or("the Principal binds consents")?;
+        let consent_ref = pos_core::EventId::from_ulid(Ulid::from_string(
+            consent_ref.as_str().ok_or("a consent ref is text")?,
+        )?);
+        let consent = consents
+            .named_for(actor()?, consent_ref)
+            .ok_or("the actor is a party to the consent")?;
+        Ok((
+            consents.timeline().to_string(),
+            pos_core::ConsentRevokedV1 {
+                subject_id: consents.subject(),
+                grantee_id: consent.grantee(),
+                grant_seq: consent.grant_seq().as_u64(),
+                fence_seq: consents.head().as_u64().saturating_add(1),
+            },
+        ))
+    }
+
+    /// A direct revocation queued while an operation holds the shared fence
+    /// waits for it, and the next decision sees the revocation.
+    #[tokio::test]
+    async fn a_direct_revocation_waits_for_the_shared_fence_and_the_next_check_sees_it(
+    ) -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = sqlite_path(&directory)?;
+        bind_local(&path)?;
+        let actor = actor()?;
+        let (gateway, app) = consented_gateway(&path, &consented_provision()?)?;
+        let consent = session_of(&app, actor).await?["consents"][0]["consent_ref"].clone();
+        let authorization = gateway.authorization.clone().ok_or("an authorizer")?;
+        let (timeline, revocation) = first_consent_revocation(&authorization, &consent)?;
+        let fence_seq = revocation.fence_seq;
+        let admitted = gateway
+            .authorize_operation(GatewayOperationV1::CREATE_TIMELINE, Some(actor), None, None)
+            .await?;
+        let revoking = tokio::spawn({
+            let gateway = gateway.clone();
+            async move {
+                gateway
+                    .issue_consent_revocation(&timeline, revocation)
+                    .await
+            }
+        });
+        until_fence_queued(&authorization).await?;
+        assert!(
+            !revoking.is_finished(),
+            "the revocation waits for the admitted operation"
+        );
+        drop(admitted);
+        let event = revoking.await??;
+        assert_eq!(event.seq.as_u64(), fence_seq);
+        let (denied, problem) = create(&app, Some(actor)).await?;
+        assert_eq!(
+            (denied, problem["code"].clone()),
+            (StatusCode::FORBIDDEN, json!("revoked"))
+        );
+        drop(authorization);
+        gateway.shutdown().await?;
+        drop((gateway, app));
+        Ok(())
+    }
+
+    /// Recovery of a `Pending` revocation queued while an operation holds
+    /// the shared fence waits for it, then finds nothing pending.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recovery_waits_for_the_shared_fence() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = sqlite_path(&directory)?;
+        bind_local(&path)?;
+        let actor = actor()?;
+        let (gateway, app) = consented_gateway(&path, &consented_provision()?)?;
+        let authorization = gateway.authorization.clone().ok_or("an authorizer")?;
+        let admitted = gateway
+            .authorize_operation(GatewayOperationV1::CREATE_TIMELINE, Some(actor), None, None)
+            .await?;
+        let recovering = tokio::spawn({
+            let gateway = gateway.clone();
+            async move { gateway.recover_consent_revocation().await }
+        });
+        until_fence_queued(&authorization).await?;
+        assert!(
+            !recovering.is_finished(),
+            "the recovery waits for the admitted operation"
+        );
+        drop(admitted);
+        assert!(matches!(recovering.await?, Ok(None)));
+        drop(authorization);
+        gateway.shutdown().await?;
+        drop((gateway, app));
+        Ok(())
+    }
+
     /// A host exclusively owns its store (README "`SQLite` and host
     /// ownership"; the `SQLite` store enforces it by checking `PRAGMA
     /// data_version` on every fenced read): once another host commits a
