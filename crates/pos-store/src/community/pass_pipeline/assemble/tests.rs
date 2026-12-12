@@ -1,18 +1,19 @@
 //! The assembler over a real initialized domain, fed through `run_pass`.
 
 use pos_core::community_lifecycle::{
-    CommunityAbortReasonV1 as Reason, CommunityAbortV1, CommunityLifecycleErrorV1 as Error,
-    CommunityNativeNodeReferenceV1, CommunityPassFrontierV1, CommunityPassKeyV1,
-    CommunityPreparedInvocationInputV1, CommunityProfileMemberV1, CommunityScopeMemberV1,
-    CommunityTypedInputRefV1, TimelinePositionV1,
+    CommunityAbortReasonV1 as Reason, CommunityAbortV1, CommunityDurableProfileV1,
+    CommunityLifecycleErrorV1 as Error, CommunityMetadataPolicyV1, CommunityNativeNodeReferenceV1,
+    CommunityPassFrontierV1, CommunityPassKeyV1, CommunityPreparedInvocationInputV1,
+    CommunityProfileMemberV1, CommunityScopeMemberV1, CommunityTypedInputRefV1, TimelinePositionV1,
 };
 use pos_core::{AuthorityTrustRootSealV1, ErasureArtifactClassV1, Hash, TimelineId};
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
 
 use super::super::tests::{limits, prepared};
 use super::super::{
-    CommunityFixtureFailureV1, CommunityFixtureWorkerV1, CommunityPassAuthorityV1,
-    CommunityPassRunOutcomeV1, CommunityPassWorkerV1, CommunityWorkerLimitsV1,
+    CommunityDrivenPassV1, CommunityFixtureFailureV1, CommunityFixtureWorkerV1,
+    CommunityPassAuthorityV1, CommunityPassRunOutcomeV1, CommunityPassWorkerV1,
+    CommunityWorkerLimitsV1,
 };
 use super::view::selected_passes;
 use super::{
@@ -143,24 +144,17 @@ pub(in crate::community) fn members_of<'a>(
         .collect()
 }
 
-/// The pass `case` assembles over `scene` and `observation`, handed to
-/// `check` with the domain.
-pub(in crate::community) fn assembled<R>(
-    case: &mut Case<'_>,
-    scene: &Scene,
-    observation: CommunityPassObservationSuppliedV1<'_>,
-    check: impl FnOnce(&mut Bootstrapped, Option<CommunityAssembledPassV1<'_>>) -> R,
-) -> Fallible<Result<R, Error>> {
-    let Case {
-        domain,
-        profile,
-        policy,
-        ..
-    } = case;
-    let digests = member_digests(&domain.world.domain)?;
-    let members = members_of(&digests, scene)?;
+/// The host's values for the pass over `scene` and its `members`.
+fn supplied_of<'a>(
+    (profile, policy): (
+        &'a CommunityDurableProfileV1<'a>,
+        &'a CommunityMetadataPolicyV1,
+    ),
+    scene: &'a Scene,
+    members: &'a [CommunityPassMemberSuppliedV1<'a>],
+) -> CommunityPassSuppliedV1<'a> {
     let publication = publication(profile, policy);
-    let supplied = CommunityPassSuppliedV1 {
+    CommunityPassSuppliedV1 {
         installation: CommunityPassInstallationV1 {
             profile,
             state_limit_bytes: &STATE_LIMITS,
@@ -177,9 +171,58 @@ pub(in crate::community) fn assembled<R>(
         metadata_key: [0x61; 16],
         failure_cohort_key: [0x62; 16],
         trace_cohort_keys: [[0x65; 16], [0x66; 16]],
-        members: &members,
+        members,
         control_operation_ids: &scene.control,
-    };
+    }
+}
+
+/// The Run half's driver over `scene`, reusing the retained observation.
+pub(in crate::community) fn driven_reused(
+    case: &mut Case<'_>,
+    scene: &Scene,
+) -> Fallible<CommunityDrivenPassV1> {
+    let Case {
+        domain,
+        profile,
+        policy,
+        ..
+    } = case;
+    let digests = member_digests(&domain.world.domain)?;
+    let members = members_of(&digests, scene)?;
+    let supplied = supplied_of((profile, policy), scene, &members);
+    let observation = CommunityPassObservationSuppliedV1::Reused(reference());
+    let world = &mut domain.world;
+    world
+        .domain
+        .drive_pass(
+            &SEAL,
+            (supplied, observation),
+            CommunityPassAuthorityV1 {
+                lifecycle: &mut world.authority,
+                metadata: &mut domain.metadata,
+            },
+            (&mut CommunityFixtureWorkerV1::new(), &mut || true),
+        )?
+        .ok_or_else(|| "a due pass".into())
+}
+
+/// The pass `case` assembles over `scene` and `observation`, handed to
+/// `check` with the domain.
+pub(in crate::community) fn assembled<R>(
+    case: &mut Case<'_>,
+    scene: &Scene,
+    observation: CommunityPassObservationSuppliedV1<'_>,
+    check: impl FnOnce(&mut Bootstrapped, Option<CommunityAssembledPassV1<'_>>) -> R,
+) -> Fallible<Result<R, Error>> {
+    let Case {
+        domain,
+        profile,
+        policy,
+        ..
+    } = case;
+    let digests = member_digests(&domain.world.domain)?;
+    let members = members_of(&digests, scene)?;
+    let supplied = supplied_of((profile, policy), scene, &members);
     let assembled = domain.world.domain.assemble_pass(supplied, observation);
     Ok(assembled.map(|assembled| check(domain, assembled)))
 }

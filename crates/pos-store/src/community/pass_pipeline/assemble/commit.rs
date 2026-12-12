@@ -247,4 +247,4 @@ const fn charged(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub(super) mod tests;
