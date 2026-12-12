@@ -201,24 +201,6 @@ impl GuestProviderClient {
         })
     }
 
-    /// Status: one SDQ1 whose runtime-signed SDY1 proves that the provider
-    /// has activated the admitted policy (the selector's own revocation
-    /// synchronisation).
-    ///
-    /// # Errors
-    /// Fails closed when the provider is unreachable or its answer fails
-    /// authentication.
-    pub fn describe(
-        &self,
-        admitted: &AdmittedSandboxProvider,
-        request_id: [u8; 16],
-        nonce: [u8; 16],
-        timeout: Duration,
-    ) -> Result<(), SelectorBoundaryError> {
-        self.0
-            .synchronize_revocation(admitted, request_id, nonce, timeout)
-    }
-
     /// Send one SRQ1 and authenticate its SRY1, recomputing the tuple when
     /// `accepted` is given.
     ///
@@ -329,6 +311,19 @@ pub trait GuestExchange {
         revocation: &ProviderRevocation,
         timeout: Duration,
     ) -> Result<GuestAcknowledgement, GuestRevocationError>;
+
+    /// Send one SDQ1 and return the exact SDY1 bytes of the runtime-signed answer, which
+    /// proves that the provider has activated the admitted policy.
+    ///
+    /// # Errors
+    /// Fails closed when the provider is unreachable or its answer fails authentication.
+    fn describe(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        request_id: [u8; 16],
+        nonce: [u8; 16],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SelectorBoundaryError>;
 }
 
 impl GuestExchange for GuestProviderClient {
@@ -401,6 +396,17 @@ impl GuestExchange for GuestProviderClient {
                     })
                     .map_err(|_| GuestRevocationError::Rejected)
             })
+    }
+
+    fn describe(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        request_id: [u8; 16],
+        nonce: [u8; 16],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SelectorBoundaryError> {
+        self.0
+            .authenticated_describe(admitted, request_id, nonce, timeout)
     }
 }
 

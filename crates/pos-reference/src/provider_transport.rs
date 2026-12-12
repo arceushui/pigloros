@@ -745,6 +745,19 @@ impl ProviderTransport {
         nonce: [u8; 16],
         timeout: Duration,
     ) -> Result<(), SelectorBoundaryError> {
+        self.authenticated_describe(admitted, request_id, nonce, timeout)
+            .map(drop)
+    }
+
+    /// One SDQ1 exchange on the execute socket: the exact SDY1 bytes the selected
+    /// provider answered, after they pass authentication against the admitted policy.
+    pub(crate) fn authenticated_describe(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        request_id: [u8; 16],
+        nonce: [u8; 16],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SelectorBoundaryError> {
         admitted
             .describe_request(request_id, nonce)
             .map_err(artifact_invalid)
@@ -765,9 +778,9 @@ impl ProviderTransport {
                 admitted
                     .authenticate_describe_response(&response, &request)
                     .map_err(artifact_invalid)
-                    .map(|()| process)
+                    .map(|()| (response, process))
             })
-            .and_then(|process| self.bind_admitted_process(process))
+            .and_then(|(response, process)| self.bind_admitted_process(process).map(|()| response))
     }
 
     /// One request frame, write EOF, the answer frames and read EOF on the
@@ -1831,7 +1844,7 @@ mod tests {
     fn synchronize_control_reply(
         fixture: &crate::selector_transport_test_fixture::TransportAdmissionFixture,
         response: Option<(Vec<u8>, Vec<u8>)>,
-    ) -> TestResult<Result<(), SelectorBoundaryError>> {
+    ) -> TestResult<Result<Vec<u8>, SelectorBoundaryError>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("control.sock");
         let listener = UnixListener::bind(&path)?;
@@ -1856,7 +1869,7 @@ mod tests {
             stream.shutdown(std::net::Shutdown::Write)
         });
         let transport = ProviderTransport::from_path_for_test(&path)?;
-        let result = transport.synchronize_revocation(
+        let result = transport.authenticated_describe(
             &fixture.provider,
             fixture.describe_request_id,
             fixture.describe_nonce,
@@ -2223,7 +2236,7 @@ mod tests {
             .is_err());
         assert_eq!(
             synchronize_control_reply(&fixture, Some((fixture.sdy1.clone(), Vec::new())))?,
-            Ok(())
+            Ok(fixture.sdy1.clone())
         );
         assert_eq!(
             synchronize_control_reply(&fixture, Some((b"not cbor".to_vec(), Vec::new())))?,

@@ -76,6 +76,13 @@ import struct
 import sys
 from typing import NamedTuple
 
+# Isolated mode (`python -I`) leaves the script's own directory off the path.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import generate_pmf1_golden_vectors as golden  # noqa: E402
+import provider_conformance_report as pcr1  # noqa: E402
+import provider_records as records  # noqa: E402
+
 
 PINNED_NIXPKGS_REV = "f1e5c356f35d07e7b71a6b5e6c9338e0b029e0c0"
 PINNED_NIXPKGS_URL = f"https://github.com/NixOS/nixpkgs/archive/{PINNED_NIXPKGS_REV}.tar.gz"
@@ -95,6 +102,9 @@ PROVENANCE_FILES = (
     "scripts/qemu-closure-evidence.sh",
     "scripts/qemu_qmp_query_kvm.py",
     "scripts/qemu_timeout_proof.py",
+    "scripts/generate_pmf1_golden_vectors.py",
+    "scripts/provider_conformance_report.py",
+    "scripts/provider_records.py",
     "deploy/nixos/flake.nix",
     "deploy/nixos/flake.lock",
     "deploy/nixos/modules/mountfsd-activation.nix",
@@ -227,6 +237,20 @@ DAEMON_STAGE_FILES = {"stage-report", "stage-stderr", "stage-status", "start-sta
 # `start-state` and `start-journal` are diagnostics: required to exist, and read only to explain
 # a failed start.
 DAEMON_LEFTOVER_FILES = {"leftover-mounts", "leftover-umount-failures"}
+DESCRIBE_FILES = {"sdy1", "spm1", "describe-report", "describe-stderr", "describe-status"}
+DESCRIBE_CASE = "start"
+# The collector's one describe request: the id the driver sends, which the SDY1 must echo.
+DESCRIBE_REQUEST_ID = b"pigloros-216-sdq"
+# A signed record is [unsigned array, digest, signature]: deterministic CBOR puts the digest and
+# the signature last, each a one-byte-length byte string, and the fields of the unsigned array
+# at fixed offsets, so no decoder is needed to bind the records to each other.
+DIGEST_HEAD = b"\x58\x20"
+SIGNATURE_HEAD = b"\x58\x40"
+SDY1_UNSIGNED_HEAD = b"\x88dSDY1\x01P"
+SDY1_MAX_BYTES = 1024
+SPM1_MAX_BYTES = 65536
+DIGEST_BYTES = 32
+SIGNATURE_BYTES = 64
 DAEMON_RUNTIME_FILES = {"runtime-properties", "runtime-credentials", "runtime-exe", "runtime-tree",
                         "runtime-log", "provider-sha256", "start-state", "start-journal",
                         "execute-report", "execute-stderr", "execute-status", "attempt-journal",
@@ -555,6 +579,7 @@ class Evidence:
                 "provider-death": DAEMON_RECOVERY_FILES,
                 "straggler": {"straggler-processes"},
                 "cpu-throttling": {"cpu-max"},
+                DESCRIBE_CASE: DESCRIBE_FILES,
             }.get(name, set())
             if found not in (DAEMON_STAGE_FILES, DAEMON_STAGE_FILES | DAEMON_LEFTOVER_FILES,
                              DAEMON_STAGE_FILES | DAEMON_RUNTIME_FILES | extra):
@@ -1792,6 +1817,67 @@ def check_daemon_case(evidence: Evidence, name: str) -> dict:
             "endpoints": {e: tree[e] for e in RUNTIME_ENDPOINTS}}
 
 
+def signed_record(record: bytes, magic: str, limit: int) -> tuple[bytes, bytes]:
+    """The unsigned array's bytes and the self-digest of a signed three element record.
+
+    The digest must be the BLAKE3 of the record's domain and the exact unsigned array.
+    """
+    tail = len(DIGEST_HEAD) + DIGEST_BYTES + len(SIGNATURE_HEAD) + SIGNATURE_BYTES
+    digest_end = len(record) - len(SIGNATURE_HEAD) - SIGNATURE_BYTES
+    digest_start = digest_end - DIGEST_BYTES
+    if not tail < len(record) <= limit or record[:1] != b"\x83" \
+            or record[digest_start - len(DIGEST_HEAD):digest_start] != DIGEST_HEAD \
+            or record[digest_end:digest_end + len(SIGNATURE_HEAD)] != SIGNATURE_HEAD:
+        raise EvidenceError(f"the captured {magic} is not a signed three element record")
+    unsigned = record[1:digest_start - len(DIGEST_HEAD)]
+    digest = record[digest_start:digest_end]
+    if golden.blake3(f"PiglorOS.{magic}.v1\0".encode() + unsigned) != digest:
+        raise EvidenceError(f"the captured {magic} does not carry its own digest")
+    return unsigned, digest
+
+
+def sdy1_spm1_digest(sdy1: bytes) -> bytes:
+    """The SPM1 digest a captured SDY1 names, after its request identity is checked."""
+    unsigned, _ = signed_record(sdy1, "SDY1", SDY1_MAX_BYTES)
+    request_end = len(SDY1_UNSIGNED_HEAD) + len(DESCRIBE_REQUEST_ID)
+    digest_start = request_end + len(DIGEST_HEAD)
+    if not unsigned.startswith(SDY1_UNSIGNED_HEAD) \
+            or unsigned[len(SDY1_UNSIGNED_HEAD):request_end] != DESCRIBE_REQUEST_ID \
+            or unsigned[request_end:digest_start] != DIGEST_HEAD:
+        raise EvidenceError("the captured SDY1 does not answer the collector's describe request")
+    return unsigned[digest_start:digest_start + DIGEST_BYTES]
+
+
+def check_provider_describe(evidence: Evidence) -> dict:
+    """The raw first-describe SDY1 and the SPM1 it names, as the collector captured them."""
+    base = f"guest/daemon/{DESCRIBE_CASE}"
+    if evidence.line(f"{base}/describe-status") != "0" \
+            or evidence.text(f"{base}/describe-report") != "describe\tcaptured\n":
+        raise EvidenceError("the provider describe was not captured: "
+                            f"{evidence.text(f'{base}/describe-stderr').strip()[:400]!r}")
+    sdy1, spm1 = evidence.raw(f"{base}/sdy1"), evidence.raw(f"{base}/spm1")
+    _, digest = signed_record(spm1, "SPM1", SPM1_MAX_BYTES)
+    if sdy1_spm1_digest(sdy1) != digest:
+        raise EvidenceError("the captured SDY1 names a different SPM1 than the captured one")
+    return {"sdy1_bytes": len(sdy1), "spm1_bytes": len(spm1), "spm1_digest": digest.hex()}
+
+
+def check_provider_subject(evidence: Evidence, architecture: str, reviewer_key_id: str | None) -> dict:
+    """The tested provider's PCR1 digests, and the unsigned PCR1 when a reviewer key id is given."""
+    base = f"guest/daemon/{DESCRIBE_CASE}"
+    try:
+        subject = records.conformance_subject(evidence.raw(f"{base}/sdy1"), evidence.raw(f"{base}/spm1"))
+        unsigned = None if reviewer_key_id is None else pcr1.pcr1_unsigned(
+            architecture, subject, pcr1.pcf1_digest(pcr1.CASES_VECTOR.read_bytes()), reviewer_key_id)
+    except (records.RecordError, pcr1.ReportError) as error:
+        raise EvidenceError(f"the provider records do not give a PCR1 subject: {error}") from error
+    result = {"subject": {name: value.hex() for name, value in subject._asdict().items()}}
+    if unsigned is not None:
+        result["pcr1_unsigned"] = {"encoding": unsigned.encoding.hex(),
+                                   "report_digest": unsigned.report_digest.hex()}
+    return result
+
+
 def check_credentials(evidence: Evidence, path: str, name: str) -> None:
     """Each credential list of the runtime unit is present and empty (R11 5.2)."""
     seen = {}
@@ -1920,7 +2006,8 @@ def check_provenance(evidence: Evidence, repository: pathlib.Path) -> dict:
 
 
 def check(root: pathlib.Path, architecture: str, certificate: str, lock: dict,
-          repository: pathlib.Path = REPOSITORY, *, untrusted_certificate: str) -> dict:
+          repository: pathlib.Path = REPOSITORY, *, untrusted_certificate: str,
+          reviewer_key_id: str | None = None) -> dict:
     if architecture not in ARCHITECTURES:
         raise EvidenceError(f"unsupported architecture {architecture!r}")
     der = pem_certificate(certificate)
@@ -1953,6 +2040,8 @@ def check(root: pathlib.Path, architecture: str, certificate: str, lock: dict,
         "mount_image_cases": check_cases(evidence, architecture, paths, (der, description), untrusted),
         "private_network": check_network(evidence),
         "provider_runtime": check_daemon(evidence),
+        "provider_describe": check_provider_describe(evidence),
+        "provider_conformance": check_provider_subject(evidence, architecture, reviewer_key_id),
         "terminal_i13": check_terminal_i13(evidence),
         "proc_directory": check_proc_directory(evidence),
     }
@@ -1983,13 +2072,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--untrusted-certificate", required=True, type=pathlib.Path)
     parser.add_argument("--flake-lock", required=True, type=pathlib.Path)
     parser.add_argument("--verdict", required=True, type=pathlib.Path)
+    parser.add_argument("--reviewer-key-id", help="also assemble the unsigned PCR1 for this reviewer")
     parser.add_argument("evidence", type=pathlib.Path)
     arguments = parser.parse_args(argv)
     try:
         verdict = check(arguments.evidence, arguments.architecture,
                         arguments.certificate.read_text(encoding="utf-8"),
                         json.loads(arguments.flake_lock.read_text(encoding="utf-8")),
-                        untrusted_certificate=arguments.untrusted_certificate.read_text(encoding="utf-8"))
+                        untrusted_certificate=arguments.untrusted_certificate.read_text(encoding="utf-8"),
+                        reviewer_key_id=arguments.reviewer_key_id)
         with arguments.verdict.open("x", encoding="utf-8") as output:
             json.dump(verdict, output, indent=2, sort_keys=True)
             output.write("\n")
