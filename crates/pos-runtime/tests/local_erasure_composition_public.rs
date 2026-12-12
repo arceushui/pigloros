@@ -1280,7 +1280,7 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Compose `case` over the store and open a host over it.
+    /// Compose `case` over the store.
     fn composition(&self, case: &Case) -> TestResult<ErasureCoordinatorCompositionV1> {
         let mut store = open_attached(&self.path)?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
@@ -1311,6 +1311,7 @@ impl LocalStore {
         )
     }
 
+    /// `case` composed over the store, with a host opened over it.
     fn host(&self, case: &Case, maximum_requests: usize) -> TestResult<ErasureExecutionHostV1> {
         let composition = self.composition(case)?;
         attached_host(ErasureExecutionHostV1::open_with_authority(

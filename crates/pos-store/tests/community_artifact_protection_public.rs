@@ -524,7 +524,7 @@ fn assert_quoted_sizes_at_plaintext(
     kind: Kind,
     plaintext: usize,
 ) -> TestResult {
-    // The R11.8 I109 ranges, where a CBOR length head widens.
+    // The sizes where a CBOR length head widens.
     for count in [0, 1, 2048] {
         let record = protector.protect(kind, &vec![7; plaintext], evidence(&children[..count]))?;
         assert_eq!(
@@ -562,12 +562,11 @@ fn assert_quoted_sizes_equal_real_records(parent: Operation) -> TestResult {
     Ok(())
 }
 
-/// ADR-129 revision 11, R11.3(2) and I109: the quoted COW1 and ARD1 sizes
-/// equal the sizes the real protector writes for a pass, a materialization
-/// and an initialization parent alike. Every protected record's COH1 names
-/// its own `ProtectArtifacts` control suboperation (§3), whatever its parent,
-/// so a template headed by the parent's CPK1 would fail this test. One test
-/// per parent lets the harness run the three parents on separate threads.
+/// The quoted object and registration sizes equal the sizes the real
+/// protector writes under a pass parent, whatever the plaintext size and child
+/// count. Every protected record names its own control suboperation, whatever
+/// its parent, so a template headed by the parent's key would fail this test.
+/// One test per parent lets the harness run the parents on separate threads.
 #[test]
 fn quoted_protection_sizes_equal_real_protected_records_for_a_pass_parent() -> TestResult {
     assert_quoted_sizes_equal_real_records(Operation::Pass(CommunityPassKeyV1::new(
@@ -577,11 +576,13 @@ fn quoted_protection_sizes_equal_real_protected_records_for_a_pass_parent() -> T
     )?))
 }
 
+/// The same quoted sizes under a control parent.
 #[test]
 fn quoted_protection_sizes_equal_real_protected_records_for_a_control_parent() -> TestResult {
     assert_quoted_sizes_equal_real_records(Operation::Control([0x4d; 16]))
 }
 
+/// The same quoted sizes under an initialization parent.
 #[test]
 fn quoted_protection_sizes_equal_real_protected_records_for_an_initialization_parent() -> TestResult
 {
