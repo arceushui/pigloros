@@ -440,6 +440,7 @@ fn consented_world(mode: ServeMode) -> TestResult<World> {
                 purpose: "operation".to_owned(),
                 data_categories: vec!["timeline".to_owned()],
                 export_permitted: false,
+                fork_permitted: false,
             }],
         }),
     )?)

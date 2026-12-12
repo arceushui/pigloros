@@ -286,6 +286,7 @@ fn document(composition: CompositionV2, actor: EntityId) -> FixtureDocument {
             purpose: "operation".to_owned(),
             data_categories: vec!["timeline".to_owned()],
             export_permitted,
+            fork_permitted: false,
         }],
     };
     match composition {

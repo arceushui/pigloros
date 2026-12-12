@@ -61,13 +61,14 @@ impl GatewayConsentRevocationV1 {
 
 /// One consent as the host discloses it: the `EventId` of its
 /// `consent.granted.v1` Event, its grantee, its sequence, whether it
-/// permits export, and its revocation, if any.
+/// permits export and Forks, and its revocation, if any.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GatewayConsentV1 {
     consent_ref: EventId,
     grantee: EntityId,
     grant_seq: Seq,
     export_permitted: bool,
+    fork_permitted: bool,
     revocation: Option<GatewayConsentRevocationV1>,
 }
 
@@ -80,12 +81,14 @@ impl GatewayConsentV1 {
         grantee: EntityId,
         grant_seq: Seq,
         export_permitted: bool,
+        fork_permitted: bool,
     ) -> Self {
         Self {
             consent_ref,
             grantee,
             grant_seq,
             export_permitted,
+            fork_permitted,
             revocation: None,
         }
     }
@@ -121,6 +124,12 @@ impl GatewayConsentV1 {
     #[must_use]
     pub const fn export_permitted(&self) -> bool {
         self.export_permitted
+    }
+
+    /// Whether the consent permits Forks of the Timelines it governs.
+    #[must_use]
+    pub const fn fork_permitted(&self) -> bool {
+        self.fork_permitted
     }
 
     /// The consent's revocation, once revoked.
@@ -351,9 +360,14 @@ mod tests {
     fn a_party_sees_the_consents_it_is_subject_or_grantee_of() {
         let subject = EntityId::new();
         let grantee = EntityId::new();
-        let exported = GatewayConsentV1::new(EventId::new(), grantee, Seq::from_u64(1), true);
-        let withheld =
-            GatewayConsentV1::new(EventId::new(), EntityId::new(), Seq::from_u64(2), false);
+        let exported = GatewayConsentV1::new(EventId::new(), grantee, Seq::from_u64(1), true, true);
+        let withheld = GatewayConsentV1::new(
+            EventId::new(),
+            EntityId::new(),
+            Seq::from_u64(2),
+            false,
+            false,
+        );
         let consents = GatewayConsentsV1::new(
             TimelineId::new(),
             Seq::from_u64(2),
@@ -363,6 +377,8 @@ mod tests {
         );
         assert!(exported.export_permitted());
         assert!(!withheld.export_permitted());
+        assert!(exported.fork_permitted());
+        assert!(!withheld.fork_permitted());
         assert_eq!(
             consents.of_party(subject).copied().collect::<Vec<_>>(),
             [exported, withheld]

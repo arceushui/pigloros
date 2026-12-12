@@ -91,6 +91,7 @@ fn provision_export(export_permitted: bool) -> LocalPrincipalProvisionV1 {
                 purpose: "operation".to_owned(),
                 data_categories: vec!["timeline".to_owned()],
                 export_permitted,
+                fork_permitted: false,
             }],
         }),
         None,
