@@ -48,7 +48,7 @@ PRODUCER_SHA256 = {
     "scripts/qemu-closure-evidence.sh": "6927698881e0c662555028617eee10b37c846c2297e9dcfb8fdf910eebd893cb",
     "scripts/generate_pmf1_golden_vectors.py": "9db51b0b079ee38715ea536dc589cd55cd06254e997c419321529c98f77ecf3e",
     "scripts/check_provider_conformance.py": "84a40ffded225190446ed84f60c40b0c64ad26822168edf38d60c2b67d249ce2",
-    "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "954d3e30e87faba855862b2553551b212de04c9fa8e37f568ad883c77a08c5fb",
+    "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "ba068b314275d0899167e7ec85d4027daecfb4fd0b4debde4b7d4c325c2f5812",
     "scripts/check_qemu_closure_evidence.py": "b752c62af1e4b6b447a6f171b7d202b178c4d530769e77cd7e14c09397f7fdb0",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",

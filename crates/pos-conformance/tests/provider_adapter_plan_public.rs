@@ -45,7 +45,7 @@ fn every_case_has_exactly_this_argument_vector() {
         (Case::RevokedBeforeAdmission, words(&["honest"])),
         (Case::RevokedWhileRunning, words(&["idle", &idle])),
         (Case::MissingHostFeature, words(&["honest"])),
-        (Case::ConcurrentAttempts, words(&["idle", "12000"])),
+        (Case::ConcurrentAttempts, words(&["idle", "18000"])),
     ];
     assert_eq!(expected.len(), Case::ALL.len());
     for (case, arguments) in expected {
@@ -58,7 +58,7 @@ fn every_bound_is_strictly_above_the_ceiling_it_probes() {
     for case in ProviderConformanceCase::ALL {
         let plan = case.adapter_plan();
         let expected = match case {
-            ProviderConformanceCase::ConcurrentAttempts => Some(12_000),
+            ProviderConformanceCase::ConcurrentAttempts => Some(18_000),
             _ => case.probed_ceiling().map(|ceiling| ceiling * OVERSHOOT),
         };
         assert_eq!(plan.bound, expected, "{}", case.id());
@@ -101,7 +101,7 @@ fn a_mode_with_a_bound_is_named_by_the_case_or_is_the_idle_mode() {
 #[test]
 fn the_concurrent_hold_is_per_attempt_and_ends_inside_the_watchdog() {
     let case = ProviderConformanceCase::ConcurrentAttempts;
-    assert_eq!(HOLD_PER_ATTEMPT_MS, 1_500);
+    assert_eq!(HOLD_PER_ATTEMPT_MS, 2_250);
     assert_eq!(
         case.adapter_plan().bound,
         Some(case.attempts() as u64 * HOLD_PER_ATTEMPT_MS)

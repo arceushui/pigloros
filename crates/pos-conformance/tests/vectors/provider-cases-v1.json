@@ -287,7 +287,7 @@
       "act": null,
       "arguments": [
         "idle",
-        "12000"
+        "18000"
       ],
       "attempts": 8,
       "expect": {
