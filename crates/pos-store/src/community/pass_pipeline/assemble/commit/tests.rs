@@ -3,7 +3,8 @@
 use pos_core::community_lifecycle::{
     CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
     CommunityClockBoundV1, CommunityClockLatchV1, CommunityCurrentViewInputV1,
-    CommunityCurrentViewV1, CommunityDecisionRowV1, CommunityLifecycleErrorV1 as Error,
+    CommunityCurrentViewV1, CommunityDecisionRowV1, CommunityDependencyBundleV1,
+    CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
     CommunityMaterializationReferenceV1, CommunityMemberProgressV1, CommunityMemberSlotsV1,
     CommunityRecordKindsV1, CommunitySharedCountsV1, CommunityTrustViewRowV1,
 };
@@ -16,7 +17,9 @@ use super::super::tests::{member_digests, REQUEST};
 use super::{CommunityFinishCandidateV1, CommunityFinishCommitSuppliedV1, CommunityFinishCommitV1};
 use crate::community::extractor::CommunityArtifactBatchV1;
 use crate::community::pass_candidate::CommunityCandidateRecordV1;
+use crate::community::pass_commit::build_commit_records;
 use crate::community::pass_publish::tests::{publication, OPERATION};
+use crate::community::pass_transaction::minted_state_ref;
 use crate::community::protection::{
     CommunityArtifactProtectorV1, CommunityProtectedRecordV1, CommunityProtectionCohortV1,
     CommunityRecordEvidenceV1,
@@ -157,20 +160,28 @@ fn batch_of(
     ))
 }
 
-/// The first roster member's CSR1 among the candidate's records.
-fn first_revision(
+/// The state revision the first roster member's CMS1 names.
+fn first_digest(
     domain: &MemoryCommunityDomainV1,
     finish: &CommunityFinishCandidateV1<'_>,
-) -> Fallible<usize> {
+) -> Fallible<Hash> {
     let first = member_digests(domain)?[0];
-    let digest = finish
+    Ok(finish
         .candidate()
         .member_progress()
         .filter_map(|(_, bytes)| CommunityMemberProgressV1::from_canonical_cbor(bytes).ok())
         .map(|progress| *progress.as_input())
         .find(|progress| progress.member_binding_digest == first)
         .ok_or("a progress")?
-        .state_revision_digest;
+        .state_revision_digest)
+}
+
+/// The first roster member's CSR1 among the candidate's records.
+fn first_revision(
+    domain: &MemoryCommunityDomainV1,
+    finish: &CommunityFinishCandidateV1<'_>,
+) -> Fallible<usize> {
+    let digest = first_digest(domain, finish)?;
     finish
         .candidate()
         .records()
@@ -360,6 +371,60 @@ fn a_refused_metadata_decision_is_unavailable() -> TestResult {
         let host = prepared(domain, &finish)?;
         let refused = assemble_over(domain, &finish, (&host, context, false));
         assert_eq!(refused.err(), Some(Error::EvidenceUnavailable));
+        Ok(())
+    })
+}
+
+/// The Seal staged over the candidate, as the Commit's records read it.
+fn staged_over(
+    domain: &MemoryCommunityDomainV1,
+    finish: &CommunityFinishCandidateV1<'_>,
+) -> Fallible<crate::community::CommunityStagedSealV1> {
+    let input = finish.seal_input();
+    let plan = domain.plan_annotations(&input)?;
+    let recording = finish.candidate().replay_recording(&plan)?;
+    Ok(domain.stage_seal(&input, recording.logical_digest(), &plan)?)
+}
+
+#[test]
+fn the_graph_tick_and_head_ref_are_what_the_commit_re_derives() -> TestResult {
+    committing(false, |domain, (finish, batch), commit| {
+        let staged = staged_over(domain, finish)?;
+        let sealed = staged.sealed();
+        let bundle = CommunityDependencyBundleV1::from_canonical_cbor(&sealed.dependency_bundle)?;
+        let effects = commit.effects();
+        assert_eq!(effects.graph, bundle.as_input().graph_counts);
+        let host =
+            CommunityHostProgressV1::from_canonical_cbor(finish.candidate().host_progress())?;
+        assert_eq!(host.host_tick(), Some(effects.host_tick));
+        let record = domain.pass_record(target(), OPERATION).ok_or("a record")?;
+        let facts = domain.commit_facts(
+            &record.reserved,
+            (
+                sealed.result_digest,
+                finish.seal_input().candidate.candidate_head_digest,
+                sealed.dependency_bundle_digest,
+            ),
+            (&commit.supplied.authority, commit.supplied.view, row(30)),
+        );
+        let records = build_commit_records(&SEAL, &facts, batch.records(), &commit.names)?;
+        let minted = minted_state_ref(&records, first_digest(domain, finish)?);
+        assert!(minted.ok_or("a minted ref")? == effects.head_ref);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_head_ref_the_records_do_not_mint_is_refused() -> TestResult {
+    committing(false, |domain, (finish, batch), commit| {
+        let staged = staged_over(domain, finish)?;
+        let refused = domain.head_ref_of(
+            &SEAL,
+            (finish, staged.sealed()),
+            (batch, &commit.names, &[]),
+            &commit.supplied,
+        );
+        assert_eq!(refused.err(), Some(Error::InvalidBinding));
         Ok(())
     })
 }

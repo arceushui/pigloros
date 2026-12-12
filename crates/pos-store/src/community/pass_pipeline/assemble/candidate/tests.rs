@@ -153,7 +153,7 @@ fn output(at: u8) -> CommunityPassWorkerOutputV1 {
 }
 
 /// The CSC1 digest of the state `output(at)` carries.
-pub(in crate::community) fn state_digest_of(at: usize) -> Fallible<Hash> {
+fn state_digest_of(at: usize) -> Fallible<Hash> {
     let out = output(u8::try_from(at)?);
     let content = CommunityStateContentV1::new(out.state_schema_digest, out.state.as_slice())?
         .to_canonical_cbor();
