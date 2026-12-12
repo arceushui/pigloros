@@ -1,4 +1,3 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 //! The coordinator that drives one consent revocation through the journal.
 //!
 //! [`run_consent_revocation`] records the intent and then appends the
@@ -13,7 +12,8 @@
 //! or a corrupt row refuses the first write, and when the readback or the
 //! re-stamp fails at recovery.
 //!
-//! Everything here stays test-support gated until owner activation.
+//! The journal-backed ports that call it stay test-support gated until owner
+//! activation; the in-memory port of an unshared authority does not.
 
 use super::consent_revocation_types::{
     ConsentAuthorityErrorV1, ConsentRevocationAbortV1, ConsentRevocationAppendV1,

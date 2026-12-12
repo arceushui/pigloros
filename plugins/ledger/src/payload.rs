@@ -1,5 +1,3 @@
-//! CBOR event payloads for the ledger event types (`schema_version` 1).
-
 use pos_core::{
     event::{CanonicalBytes, EventDraft, Kind},
     ids::EntityId,
@@ -8,58 +6,38 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::LedgerError;
 
-/// Event type for a pre-registered prediction.
 pub const EVENT_TYPE_PREDICTION: &str = "ledger.prediction";
-/// Event type for a resolution of a prior prediction.
 pub const EVENT_TYPE_OUTCOME: &str = "ledger.outcome";
-/// Entity kind for ledger entries.
 pub const ENTITY_KIND: &str = "ledger-entry";
 
-/// Payload for a `ledger.prediction` event (also the TOML file form).
+/// Payload for a `ledger.prediction` event.
 ///
-/// Dates are RFC-3339 strings: `made_at` is a UTC datetime
-/// (`YYYY-MM-DDTHH:MM:SSZ`), `resolve_by` is a date (`YYYY-MM-DD`).
-/// Strings keep the payload CBOR-stable and lexicographically sortable —
-/// no date crate is pulled in (ADR-017).
+/// `made_at` is a UTC RFC-3339 datetime (`YYYY-MM-DDTHH:MM:SSZ`) and
+/// `resolve_by` is an RFC-3339 date (`YYYY-MM-DD`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LedgerPrediction {
-    /// Stable id (ULID string) used to join with a later [`LedgerOutcome`].
     pub prediction_id: String,
-    /// Short human-readable title.
     pub title: String,
-    /// The falsifiable prediction statement.
     pub statement: String,
-    /// The outcome label being predicted (binary domain: one side wins).
     pub predicted_outcome: String,
-    /// Confidence in `[0.0, 1.0]` that `predicted_outcome` occurs.
     pub confidence: f64,
-    /// Optional domain Scenario this prediction belongs to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scenario: Option<String>,
-    /// Registration time (RFC-3339 UTC datetime).
     pub made_at: String,
-    /// Deadline for resolution (RFC-3339 date).
     pub resolve_by: String,
-    /// OSF pre-registration URL/DOI. Required for display (ADR-017 Decision 8).
+    /// OSF pre-registration URL/DOI.
     pub osf_link: String,
 }
 
-/// Payload for a `ledger.outcome` event (also the TOML resolution file form).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LedgerOutcome {
-    /// Must match a prior [`LedgerPrediction::prediction_id`].
     pub prediction_id: String,
-    /// Observed binary outcome: `true` = the predicted outcome occurred.
     pub outcome: bool,
-    /// Resolution time (RFC-3339 UTC datetime).
     pub resolved_at: String,
 }
 
 const DAYS_IN_MONTH: [u8; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
-/// `YYYY-MM-DD` with real month/day ranges. Hand-rolled on purpose:
-/// canonical UTC strings sort lexicographically, so no date crate is
-/// needed (ADR-017).
 pub(crate) fn is_valid_date(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
@@ -74,8 +52,6 @@ pub(crate) fn is_valid_date(s: &str) -> bool {
     (1..=12).contains(&month) && day >= 1 && day <= DAYS_IN_MONTH[usize::from(month)]
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ` (UTC only — offsets are rejected so strings
-/// stay canonically sortable).
 pub(crate) fn is_valid_datetime(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 20 || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
@@ -117,7 +93,6 @@ impl LedgerOutcome {
     }
 }
 
-/// Validate a [`LedgerOutcome`].
 pub(crate) fn validate_outcome(outcome: &LedgerOutcome) -> Result<(), LedgerError> {
     if ulid::Ulid::from_string(&outcome.prediction_id).is_err() {
         return Err(LedgerError::InvalidResolution(format!(

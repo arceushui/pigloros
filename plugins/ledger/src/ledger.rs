@@ -1,7 +1,3 @@
-//! The folded [`Ledger`]: pairing, validation, status derivation, ordering,
-//! and headline aggregation. Adapter-agnostic — both port adapters feed
-//! `(prediction, resolution)` pairs through [`Ledger::from_pairs`].
-
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -12,20 +8,11 @@ use crate::{
     LedgerEntry, LedgerError, LedgerOutcome, LedgerPrediction,
 };
 
-/// A non-fatal exclusion reported alongside the fold (ADR-017 Decision 8:
-/// enforcement lives in tooling, surfaced loudly).
+/// A non-fatal exclusion reported alongside the fold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LedgerWarning {
-    /// Entry excluded because it lacks an OSF pre-registration link.
-    MissingOsfLink {
-        /// Excluded prediction id.
-        prediction_id: String,
-    },
-    /// Entry excluded because its link is not safe to render as OSF navigation.
-    UnsafeOsfLink {
-        /// Excluded prediction id.
-        prediction_id: String,
-    },
+    MissingOsfLink { prediction_id: String },
+    UnsafeOsfLink { prediction_id: String },
 }
 
 impl fmt::Display for LedgerWarning {
@@ -43,7 +30,6 @@ impl fmt::Display for LedgerWarning {
     }
 }
 
-/// The folded, sorted ledger plus exclusion warnings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ledger {
     entries: Vec<LedgerEntry>,
@@ -51,15 +37,6 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Fold `(prediction, resolution)` pairs into a sorted ledger.
-    ///
-    /// Structural problems (invalid payloads, id mismatches) are hard errors;
-    /// entries with missing or unsafe `osf_link` values are excluded with a
-    /// warning.
-    ///
-    /// # Errors
-    /// Returns [`LedgerError::InvalidToday`] if `today` is not an RFC-3339
-    /// date, or a validation error on any pair.
     pub(crate) fn from_pairs<I>(pairs: I, today: &str) -> Result<Self, LedgerError>
     where
         I: IntoIterator<Item = (LedgerPrediction, Option<LedgerOutcome>)>,
@@ -109,19 +86,17 @@ impl Ledger {
         Ok(Self { entries, warnings })
     }
 
-    /// Folded, sorted entries (see ADR-017 Decision 7 for the ordering).
+    /// Folded, sorted entries.
     #[must_use]
     pub fn entries(&self) -> &[LedgerEntry] {
         &self.entries
     }
 
-    /// Exclusion warnings produced during the fold.
     #[must_use]
     pub fn warnings(&self) -> &[LedgerWarning] {
         &self.warnings
     }
 
-    /// Unresolved entries whose deadline has not passed.
     #[must_use]
     pub fn n_pending(&self) -> usize {
         self.entries
@@ -130,7 +105,6 @@ impl Ledger {
             .count()
     }
 
-    /// Unresolved entries whose deadline has passed.
     #[must_use]
     pub fn n_overdue(&self) -> usize {
         self.entries
@@ -139,7 +113,6 @@ impl Ledger {
             .count()
     }
 
-    /// Resolved entries.
     #[must_use]
     pub fn n_resolved(&self) -> usize {
         self.entries
@@ -148,10 +121,7 @@ impl Ledger {
             .count()
     }
 
-    /// Mean Brier Score over resolved entries.
-    ///
-    /// `None` until the first resolution — the page must never print a
-    /// fake `0.0` on an empty record (ADR-017 Decision 7).
+    /// Mean Brier Score over resolved entries, or `None` until the first resolution.
     #[must_use]
     pub fn mean_brier(&self) -> Option<f64> {
         let mut sum = 0.0;

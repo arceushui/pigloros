@@ -1,5 +1,3 @@
-//! This module is the effect-free reducer boundary. Its `forbid` attributes
-//! reapply the restricted-operation lints for every item in the module.
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
