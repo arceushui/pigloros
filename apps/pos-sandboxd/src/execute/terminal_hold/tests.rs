@@ -84,6 +84,7 @@ enum ProcessObservation {
     CancelDuringFinalWatchdogAbort,
     CancelDuringFallbackStop,
     Untouched,
+    RetireThenAcknowledgeKill,
     Escalate {
         wait_for_stop: bool,
         start_helper_during_kill: bool,
@@ -95,6 +96,7 @@ impl ProcessObservation {
         match self {
             Self::RetirePayload { await_stop } => await_stop,
             Self::ProtocolFailureKill
+            | Self::RetireThenAcknowledgeKill
             | Self::MainProcessKill
             | Self::Untouched
             | Self::CancelAfterMainKillAttemptOnly => false,
@@ -228,6 +230,7 @@ impl SupervisorScenario {
     };
     const RESULT_HELD_PAST_THE_EXTENSION: Self = Self {
         capture: CaptureObservation::HoldSettledResult,
+        processes: ProcessObservation::RetireThenAcknowledgeKill,
         cleanup_grace: Duration::from_millis(760),
         attempt_limit: Duration::from_secs(5),
         ..Self::STANDARD
@@ -1102,6 +1105,11 @@ async fn observe_processes(
             .finish_after_retirement(await_stop, LIMIT)
             .await
             .map(|()| None),
+        ProcessObservation::RetireThenAcknowledgeKill => {
+            processes.finish_after_retirement(false, LIMIT).await?;
+            processes.acknowledge_escalation(LIMIT).await?;
+            Ok(None)
+        }
         ProcessObservation::ProtocolFailureKill => {
             processes.finish_after_main_kill(LIMIT).await.map(|()| None)
         }

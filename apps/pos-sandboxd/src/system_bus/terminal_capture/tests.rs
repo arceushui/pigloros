@@ -706,6 +706,14 @@ impl FixtureProcesses {
         Ok(events == b"populated 0\n" && processes.is_empty())
     }
 
+    pub(crate) async fn acknowledge_escalation(&self, limit: Duration) -> std::io::Result<()> {
+        tokio::time::timeout(limit, self.escalation.requested.notified())
+            .await
+            .map_err(std::io::Error::other)?;
+        self.escalation.acknowledge.notify_one();
+        Ok(())
+    }
+
     pub(crate) async fn observe_fallback(
         &mut self,
         limit: Duration,
