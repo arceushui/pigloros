@@ -304,6 +304,19 @@ fn an_absent_consent_timeline_is_unavailable_before_any_ceremony() -> TestResult
 }
 
 #[test]
+fn a_subject_without_exactly_one_root_is_unavailable_before_any_ceremony() -> TestResult {
+    for roots in [0, 2] {
+        let fixture = Installed::with_roots(roots)?;
+        let mut env = fixture.env();
+        let text = document(&fixture, 1);
+        assert_refused(&mut env, &fixture, &text, CliError::SubjectUnavailable);
+        assert!(fixture.device.requests().is_empty());
+        assert_eq!(stored(&fixture)?, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_subject_without_a_key_is_refused() -> TestResult {
     let fixture = Installed::new()?;
     let mut env = fixture.env();
