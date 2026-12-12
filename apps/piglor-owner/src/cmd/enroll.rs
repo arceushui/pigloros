@@ -1,6 +1,6 @@
 //! The `enroll` command.
 
-use pos_owner_adapter::ceremony::{enroll_subject, next_enrollment_epoch};
+use pos_owner_adapter::ceremony::enroll_subject;
 use pos_store::sqlite::owner_store_adapters::owner_signing_identity_registered;
 
 use crate::command::Request;
@@ -10,12 +10,15 @@ use crate::host;
 use crate::session::Session;
 use crate::subject;
 
+/// The epoch at which a store first registers the owner signing identity.
+const SIGNING_EPOCH: u64 = 1;
+
 /// Enroll the subject's key through the authenticator ceremony.
 ///
 /// The first enrollment of a store also registers the owner's signing
-/// identity at the epoch it enrolls, before the ceremony, so that a refusal to
-/// register it enrolls nothing; a ceremony that then fails leaves only the
-/// registered identity, which a retry finds again.
+/// identity at the store's signing epoch, `1`, before the ceremony, so that a
+/// refusal to register it enrolls nothing; a ceremony that then fails leaves
+/// only the registered identity, which a retry finds again.
 ///
 /// # Errors
 /// Returns the refusal of the store, the subject lookup, the signing identity,
@@ -23,7 +26,7 @@ use crate::subject;
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     Session::with(env, request, |env, session| {
         subject::root_timeline(session, request.subject)?;
-        register_signing_identity(env, session, request)?;
+        register_signing_identity(session)?;
         let mut seams = session.root().seams();
         enroll_subject(&mut seams, request.subject_id(), env.random(), || {
             host::bridge(env)
@@ -31,14 +34,10 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     })
 }
 
-/// Register the owner signing identity at the epoch this enrollment takes,
-/// unless the registry already holds it, in which case its key file must load at
-/// the registered epoch.
-fn register_signing_identity<E: Env>(
-    env: &mut E,
-    session: &mut Session,
-    request: &Request,
-) -> Result<(), CliError> {
+/// Register the owner signing identity at the store's signing epoch, unless
+/// the registry already holds it, in which case its key file must load at the
+/// registered epoch.
+fn register_signing_identity(session: &mut Session) -> Result<(), CliError> {
     session
         .root()
         .seams()
@@ -51,14 +50,9 @@ fn register_signing_identity<E: Env>(
             if registered {
                 subject::verify_signing_key(session)
             } else {
-                let epoch = next_enrollment_epoch(
-                    &mut session.root().seams(),
-                    request.subject_id(),
-                    env.random(),
-                )?;
                 session
                     .root()
-                    .load_or_create_signing_identity(epoch)
+                    .load_or_create_signing_identity(SIGNING_EPOCH)
                     .map(drop)
                     .map_err(CliError::from)
             }
