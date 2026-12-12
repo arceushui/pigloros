@@ -24,9 +24,9 @@
 //! get the retained RCA1 bytes, with no new signature and without repeating
 //! steps 3 to 5, and every other exchange afterwards gets zero bytes. The
 //! recovery peer answers one connection only, so for it the retained RCA1
-//! is never resent. The
-//! [`ExchangeObserver`] learns of the fence before the source is awaited,
-//! and of the acknowledgement before its bytes are written.
+//! is never resent. The [`ExchangeObserver`] learns of the fence before the
+//! source is awaited, and of the acknowledgement before its bytes are
+//! written.
 //!
 //! The responder takes a stream that already passed the UID 0 peer check
 //! and knows nothing of endpoints, units or modes. Its only variable input
@@ -213,8 +213,9 @@ where
     /// the deadline because the fence waited for a running attempt to end,
     /// the byte-identical resend gets the same bytes (R11 Amendment 2)
     /// instead of a permanent fence with no acknowledgement. Nothing is
-    /// signed twice. An exchange that refuses before signing still spends
-    /// the fence for good (R11 D8, D9).
+    /// signed twice. An exchange that reaches the fence and then refuses
+    /// before signing leaves execute admission closed for the life of the
+    /// process (R11 D9).
     fn acknowledge(
         &self,
         stream: &mut impl Write,
