@@ -25,6 +25,8 @@ pub mod enrollment;
 #[doc(hidden)]
 pub mod inventory;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod orphan_recovery;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod root;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod stores;
