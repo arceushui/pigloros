@@ -2,27 +2,6 @@
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
 
-//! `pos-plugin-bridges` — digital-twin bridge plugin.
-//!
-//! Bridges real-world data (e.g., `OwnTracks` HTTP observations) into the
-//! observation event stream. Owns event type `"bridge.observation"` and
-//! entity kind `"bridge-source"`.
-//!
-//! # Architecture
-//!
-//! - [`BridgePlugin`]: Plugin descriptor, has reducer, no driver.
-//! - [`BridgeIngestor`]: Standalone struct that produces [`EventDraft`]s
-//!   from external data sources (no I/O, just event production).
-//! - [`BridgeReducer`]: Tracks observation count and last value per entity.
-//!
-//! # Usage
-//!
-//! ```text
-//! // In the experiment host:
-//! let ingestor = BridgeIngestor::new(entity_id);
-//! let draft = ingestor.ingest("owntracks", json_value, timestamp_micros);
-//! store.append(timeline_id, &[draft])?;
-//! ```
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 use pos_core::{
@@ -41,10 +20,8 @@ mod reducer;
 
 pub use reducer::BridgeReducer;
 
-/// Entity kind string for bridge sources.
 pub const ENTITY_KIND: &str = "bridge-source";
 
-/// Event type for bridge observations.
 pub const EVENT_TYPE: &str = "bridge.observation";
 
 /// The stable schema version of a minimized `OwnTracks` location observation.
@@ -62,52 +39,37 @@ pub const OWNTRACKS_SOURCE_TIME_BUCKET_SECONDS: i64 = 15 * 60;
 /// The largest `OwnTracks` JSON body accepted by this pure decoder.
 pub const MAX_OWNTRACKS_BODY_BYTES: usize = 64 * 1024;
 
-/// Errors from the bridges plugin.
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
-    /// Store read failed.
     #[error("store error: {0}")]
     Store(#[from] pos_core::CoreError),
-    /// Canonical observation encoding failed before a draft could be emitted.
     #[error("bridge observation encoding failed: {0}")]
     Encoding(String),
 }
 
-/// Errors returned while decoding a transient `OwnTracks` V1 location body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum OwnTracksDecodeError {
-    /// The body exceeds the bounded V1 decoder input.
     #[error("OwnTracks body exceeds the V1 size limit")]
     BodyTooLarge,
-    /// The body is not valid JSON.
     #[error("OwnTracks body must be valid JSON")]
     MalformedJson,
-    /// The JSON value is not one object.
     #[error("OwnTracks body must contain one JSON object")]
     ExpectedObject,
-    /// The message is not an accepted V1 location message.
     #[error("OwnTracks V1 accepts only _type location")]
     UnsupportedMessageType,
-    /// A location message has no numeric latitude.
     #[error("OwnTracks location requires a numeric lat")]
     MissingLatitude,
-    /// A location message has no numeric longitude.
     #[error("OwnTracks location requires a numeric lon")]
     MissingLongitude,
-    /// A location message has no signed integer timestamp.
     #[error("OwnTracks location requires a signed integer tst")]
     MissingTimestamp,
-    /// The supplied WGS84 coordinate cannot be minimized safely.
     #[error("OwnTracks location has an invalid WGS84 coordinate: {0}")]
     InvalidCoordinate(GeoError),
 }
 
-/// Result of decoding one bounded `OwnTracks` request body.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OwnTracksDecoded {
-    /// A permitted zero-length `OwnTracks` no-op.
     Noop,
-    /// A compact observation that contains no exact coordinate or raw telemetry.
     Location(CompactLocationObservation),
 }
 
@@ -164,18 +126,13 @@ pub fn decode_owntracks_location(body: &[u8]) -> Result<OwnTracksDecoded, OwnTra
     Ok(OwnTracksDecoded::Location(compact))
 }
 
-/// Payload for a bridge observation event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeObservation {
-    /// Source identifier (e.g., "owntracks", "sensor-42").
     pub source: String,
-    /// Opaque JSON value from the external source.
     pub value: serde_json::Value,
-    /// Timestamp in microseconds since Unix epoch.
     pub timestamp_micros: u64,
 }
 
-/// Digital-twin bridge plugin.
 pub struct BridgePlugin {
     id: PluginId,
 }
@@ -187,7 +144,6 @@ impl Default for BridgePlugin {
 }
 
 impl BridgePlugin {
-    /// Create a new `BridgePlugin`.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -242,7 +198,6 @@ pub struct BridgeIngestor {
 }
 
 impl BridgeIngestor {
-    /// Create a new ingestor for the given entity.
     #[must_use]
     pub const fn new(entity: EntityId) -> Self {
         Self { entity }
