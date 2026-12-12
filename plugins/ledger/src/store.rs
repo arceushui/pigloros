@@ -1,5 +1,3 @@
-//! The [`LedgerStore`] port (ADR-017 Decision 1) and its error type.
-
 use crate::{
     payload::{
         is_valid_date, is_valid_datetime, validate_outcome, LedgerOutcome, LedgerPrediction,
@@ -8,65 +6,43 @@ use crate::{
 };
 use url::Url;
 
-/// Errors from ledger domain operations and adapters.
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
-    /// Filesystem failure in a file-backed adapter.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    /// A TOML file could not be parsed.
     #[error("toml parse error in {path}: {reason}")]
     Toml {
-        /// File that failed to parse.
         path: String,
-        /// Parser diagnostic.
         reason: String,
     },
-    /// A prediction failed validation.
     #[error("invalid prediction: {0}")]
     InvalidPrediction(String),
-    /// A resolution failed validation.
     #[error("invalid resolution: {0}")]
     InvalidResolution(String),
-    /// `today` argument is not an RFC-3339 date.
     #[error("invalid today date: {0}")]
     InvalidToday(String),
-    /// Resolution references a prediction id that does not exist.
     #[error("orphan resolution: {0}")]
     OrphanResolution(String),
-    /// Resolution targets an unknown prediction id.
     #[error("unknown prediction: {0}")]
     UnknownPrediction(String),
-    /// Prediction already has a resolution.
     #[error("already resolved: {0}")]
     AlreadyResolved(String),
-    /// CBOR payload could not be decoded.
     #[error("payload decode error: {0}")]
     Decode(String),
-    /// Event store backend error.
     #[error("store error: {0}")]
     Store(String),
 }
 
-/// Input for registering a new prediction (everything but the generated id).
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub struct NewPrediction {
-    /// Short human-readable title.
     pub title: String,
-    /// The falsifiable prediction statement.
     pub statement: String,
-    /// The outcome label being predicted.
     pub predicted_outcome: String,
-    /// Confidence in `[0.0, 1.0]`.
     pub confidence: f64,
-    /// Optional domain Scenario.
     pub scenario: Option<String>,
-    /// Registration time (RFC-3339 UTC datetime).
     pub made_at: String,
-    /// Resolution deadline (RFC-3339 date).
     pub resolve_by: String,
-    /// OSF pre-registration URL/DOI — required at write time
-    /// (ADR-017 Decision 8).
+    /// OSF pre-registration URL/DOI (required at write time).
     pub osf_link: String,
 }
 
@@ -92,7 +68,6 @@ impl NewPrediction {
         Ok(())
     }
 
-    /// Attach a generated prediction id, producing the full payload.
     #[must_use]
     pub fn into_prediction(self, prediction_id: String) -> LedgerPrediction {
         LedgerPrediction {
@@ -151,8 +126,6 @@ pub fn is_valid_osf_link(link: &str) -> bool {
     url.as_str() == link
 }
 
-/// Field validation shared by [`NewPrediction`] and [`LedgerPrediction`]
-/// (the OSF link is *not* checked here — read-side exclusion handles it).
 pub(crate) fn validate_fields(
     title: &str,
     statement: &str,
@@ -199,7 +172,6 @@ pub(crate) fn validate_fields(
     Ok(())
 }
 
-/// Validate the payload-specific fields of a [`LedgerPrediction`].
 pub(crate) fn validate_prediction(prediction: &LedgerPrediction) -> Result<(), LedgerError> {
     if ulid::Ulid::from_string(&prediction.prediction_id).is_err() {
         return Err(LedgerError::InvalidPrediction(format!(
@@ -217,18 +189,14 @@ pub(crate) fn validate_prediction(prediction: &LedgerPrediction) -> Result<(), L
     )
 }
 
-/// Result of checking a prediction's resolve preconditions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolveStatus {
-    /// Whether a prediction with the given id exists.
     pub found_prediction: bool,
-    /// Whether the prediction already has a resolution.
     pub already_resolved: bool,
 }
 
-/// The ledger port: one interface, two first-class adapters
-/// (ADR-017 Decision 1). Implementations: [`crate::TomlLedgerStore`]
-/// (curated tier) and, from #109, an `EventStore` adapter (live tier).
+/// Ledger persistence port implemented by [`crate::TomlLedgerStore`] and
+/// [`crate::EventLedgerStore`].
 pub trait LedgerStore {
     /// Fold all predictions and resolutions into a [`Ledger`].
     ///
