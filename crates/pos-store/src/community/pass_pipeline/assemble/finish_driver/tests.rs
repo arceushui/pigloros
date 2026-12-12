@@ -20,17 +20,18 @@ const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition
 fn host_values<'a>(
     context: CommunityQuarantineContextV1<'a>,
     (run, view): (&'a CommunityPassRunFactsV1, &'a CommunityCurrentViewV1),
+    (metadata, writer_time_micros): (bool, u64),
 ) -> CommunityFinishCommitSuppliedV1<'a> {
     CommunityFinishCommitSuppliedV1 {
         context,
         run,
         view,
         copies: &[],
-        authority: authority(true),
+        authority: authority(metadata),
         closure: vec![hash(0x91)],
         observation: None,
         scope_rows: Vec::new(),
-        writer_time_micros: 150,
+        writer_time_micros,
     }
 }
 
@@ -45,10 +46,13 @@ fn a_driven_pass_is_sealed_and_committed_with_the_derived_effects() -> TestResul
         let receipt =
             domain.drive_finish(&SEAL, &supplied(parts, &members, &[]), |domain, finish| {
                 let batch = batch_of(domain, finish).map_err(|_| Error::InvalidBinding)?;
-                let values = host_values(context, (&parts.run, &view));
+                let values = host_values(context, (&parts.run, &view), (true, 150));
                 let commit = domain.assemble_commit(&SEAL, finish, (&batch, values))?;
                 derived = Some((commit.effects().head_ref, commit.effects().graph));
-                Ok((batch, host_values(context, (&parts.run, &view))))
+                Ok((
+                    batch,
+                    host_values(context, (&parts.run, &view), (true, 150)),
+                ))
             })?;
         let (head_ref, graph) = derived.ok_or("derived effects")?;
         assert_eq!(receipt.timeline(), target());
@@ -114,4 +118,49 @@ fn a_pass_that_cannot_be_assembled_is_refused() -> TestResult {
         assert_eq!(refused.err(), Some(Error::InvalidBinding));
         Ok(())
     })
+}
+
+fn refused_with(
+    metadata: bool,
+    writer_time_micros: u64,
+) -> Fallible<(Error, Option<CommunityPassStatusV1>, bool)> {
+    let mut outcome = None;
+    finishing(|case, parts, steps| {
+        let members = parts.members(steps);
+        let context = publication(&case.profile, &case.policy).context;
+        let view = view_of(&case.domain.world.domain)?;
+        let domain = &mut case.domain.world.domain;
+        let refused =
+            domain.drive_finish(&SEAL, &supplied(parts, &members, &[]), |domain, finish| {
+                let batch = batch_of(domain, finish).map_err(|_| Error::InvalidBinding)?;
+                let values =
+                    host_values(context, (&parts.run, &view), (metadata, writer_time_micros));
+                Ok((batch, values))
+            });
+        outcome = Some((
+            refused.err().ok_or("a refusal")?,
+            domain.pass_status(target(), OPERATION),
+            domain.pass_is_live(target(), OPERATION),
+        ));
+        Ok(())
+    })?;
+    outcome.ok_or_else(|| "an outcome".into())
+}
+
+#[test]
+fn a_refused_metadata_decision_leaves_the_pass_reserved() -> TestResult {
+    let (error, status, live) = refused_with(false, 150)?;
+    assert_eq!(error, Error::EvidenceUnavailable);
+    assert_eq!(status, Some(CommunityPassStatusV1::Reserved));
+    assert!(live);
+    Ok(())
+}
+
+#[test]
+fn a_writer_time_past_the_bound_leaves_the_pass_sealed_and_live() -> TestResult {
+    let (error, status, live) = refused_with(true, 250)?;
+    assert_eq!(error, Error::ContextClosed);
+    assert_eq!(status, Some(CommunityPassStatusV1::Sealed));
+    assert!(live);
+    Ok(())
 }

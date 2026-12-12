@@ -34,7 +34,7 @@ type TestResult = Fallible<()>;
 
 const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition_root();
 
-pub(in crate::community) fn row(byte: u8) -> CommunityDecisionRowV1 {
+fn row(byte: u8) -> CommunityDecisionRowV1 {
     CommunityDecisionRowV1 {
         decision_digest: hash(byte),
         request_digest: hash(byte + 1),
