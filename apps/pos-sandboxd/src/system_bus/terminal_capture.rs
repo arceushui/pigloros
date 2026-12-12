@@ -21,6 +21,10 @@ use crate::{
 
 const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
 const TERMINAL_CAPTURE_BUDGET: Duration = Duration::from_nanos(WATCHDOG_GRACE_NS);
+/// Settle time kept for the service result: passing attempts spent 150 to
+/// 450ms on it under concurrent load, and failing ones needed more than the
+/// window the earlier steps left.
+const RESULT_RESERVE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StopPostState {
@@ -72,6 +76,16 @@ impl TerminalDeadlines {
         self.half_grace_after(start)
             .min(earlier)
             .min(self.terminal_ceiling)
+    }
+
+    /// The cutoff of the settle steps before the service result: the reserve
+    /// earlier than `settle_by`, or `settle_by` itself when the reserve would
+    /// not leave `now` before it.
+    pub(crate) fn before_result_reserve(settle_by: Instant, now: Instant) -> Instant {
+        settle_by
+            .checked_sub(RESULT_RESERVE)
+            .filter(|cutoff| *cutoff > now)
+            .unwrap_or(settle_by)
     }
 
     pub(crate) fn abort_cutoff(self, start: Instant, earlier: Instant) -> Instant {
@@ -616,6 +630,25 @@ mod tests {
         assert_eq!(deadlines.helper_cutoff(), None);
         assert_eq!(deadlines.capture_cutoff(started), None);
         Ok(())
+    }
+
+    #[test]
+    fn the_steps_before_the_result_stop_one_reserve_early() {
+        let now = Instant::now();
+        let reserve = RESULT_RESERVE;
+        let below = now + Duration::from_millis(499) + Duration::from_micros(999);
+        let above = now + reserve + Duration::from_nanos(1);
+        let exact = now + reserve;
+        assert_eq!(TerminalDeadlines::before_result_reserve(below, now), below);
+        assert_eq!(TerminalDeadlines::before_result_reserve(exact, now), exact);
+        assert_eq!(
+            TerminalDeadlines::before_result_reserve(above, now),
+            now + Duration::from_nanos(1)
+        );
+        assert_eq!(
+            TerminalDeadlines::before_result_reserve(now + Duration::from_secs(2), now),
+            now + Duration::from_millis(1500)
+        );
     }
 
     #[test]

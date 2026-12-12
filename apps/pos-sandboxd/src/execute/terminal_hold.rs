@@ -588,17 +588,18 @@ impl SystemdTransientUnitTransport {
             watchdog_kill,
         } = captured;
         let settle_by = deadlines.handoff_cutoff(capture.retired_at, cutoff);
+        let early_by = TerminalDeadlines::before_result_reserve(settle_by, Instant::now());
         settle_step(
             started.unit_name().as_str(),
             "stop-post-empty",
-            settle_by,
-            prove_stop_post_empty(&capture, cgroup, settle_by).await,
+            early_by,
+            prove_stop_post_empty(&capture, cgroup, early_by).await,
         )?;
         let network = settle_step(
             started.unit_name().as_str(),
             "network",
-            settle_by,
-            joined_acknowledged_network(settle_by, &mut workers.network).await,
+            early_by,
+            joined_acknowledged_network(early_by, &mut workers.network).await,
         )?;
         workers.ended.send_replace(Some(true));
         let witness = TerminalRunWitness {
