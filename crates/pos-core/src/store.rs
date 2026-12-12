@@ -543,7 +543,7 @@ pub trait EventStore: Send {
     /// Concrete adapters should reject a second, different binding and reject
     /// consent appends until one is installed.  The default keeps third-party
     /// adapters source-compatible; such adapters must still enforce their own
-    /// host boundary before overriding [`Self::append_consent_revocation_bounded`].
+    /// host boundary before overriding [`Self::append_unshared_consent_revocation`].
     ///
     /// # Errors
     /// Returns a binding error when the adapter rejects the supplied authority.
@@ -633,18 +633,24 @@ pub trait EventStore: Send {
     /// its bounded append-identity cleanup marker in the same adapter commit.
     ///
     /// A committed revocation is always restart-visible to cleanup recovery.
+    /// No owned-event ceiling applies: a revocation is never refused for one.
+    ///
+    /// This is the append of the unshared, in-memory revocation port only. It
+    /// keeps no journal and takes no lease generation; a leased authority
+    /// revokes through the host's journal instead.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the backend does not implement the
-    /// atomic revocation-and-marker boundary.
-    fn append_consent_revocation_bounded(
+    /// atomic revocation-and-marker boundary, and
+    /// [`CoreError::ConsentAppendRefused`] when the adapter refused the append
+    /// before writing anything.
+    fn append_unshared_consent_revocation(
         &mut self,
         _timeline: TimelineId,
         _drafts: &[EventDraft],
         _permit: ConsentAppendPermit,
-        _max_owned_events: u64,
         _cleanup_scope: AppendDedupScope,
-    ) -> Result<Option<Vec<Event>>, CoreError> {
+    ) -> Result<Vec<Event>, CoreError> {
         Err(CoreError::Storage(
             "atomic consent revocation cleanup is unsupported by this EventStore".to_owned(),
         ))
@@ -2686,12 +2692,11 @@ mod tests {
             .to_string()
             .contains("atomic bounded append"));
         let err = store
-            .append_consent_revocation_bounded(
+            .append_unshared_consent_revocation(
                 id,
                 &[],
                 ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
                     .serving_append_permit()?,
-                1,
                 AppendDedupScope::from_keyed_hash([8; 32]),
             )
             .test_err()?;

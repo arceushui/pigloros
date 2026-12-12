@@ -72,13 +72,13 @@ fn append(
     store: &mut SqliteStore,
     timeline: TimelineId,
     permit: ConsentAppendPermit,
-) -> Result<Option<Vec<pos_core::Event>>, CoreError> {
+) -> Result<Vec<pos_core::Event>, CoreError> {
     let draft = revocation_draft().map_err(|error| CoreError::Storage(error.to_string()))?;
     let scope = AppendDedupScope::from_keyed_hash([7; 32]);
-    store.append_consent_revocation_bounded(timeline, &[draft], permit, 10, scope)
+    store.append_unshared_consent_revocation(timeline, &[draft], permit, scope)
 }
 
-fn is_fenced(result: &Result<Option<Vec<pos_core::Event>>, CoreError>) -> bool {
+fn is_fenced(result: &Result<Vec<pos_core::Event>, CoreError>) -> bool {
     matches!(
         result,
         Err(CoreError::ConsentAuthority(
@@ -92,7 +92,7 @@ fn a_current_generation_commits_the_consent_append() -> TestResult {
     let permit = permit_at(3)?;
     let (mut store, timeline) = bound_store(permit, Some(3))?;
     let committed = append(&mut store, timeline, permit)?;
-    assert_eq!(committed.map(|events| events.len()), Some(1));
+    assert_eq!(committed.len(), 1);
     assert!(store.conn.is_autocommit());
     Ok(())
 }
@@ -126,6 +126,6 @@ fn an_unshared_permit_appends_without_a_lease_row() -> TestResult {
     store.bind_consent_authority(permit)?;
     let timeline = store.create_timeline("write-fence-unshared")?.id();
     let committed = append(&mut store, timeline, permit)?;
-    assert_eq!(committed.map(|events| events.len()), Some(1));
+    assert_eq!(committed.len(), 1);
     Ok(())
 }
