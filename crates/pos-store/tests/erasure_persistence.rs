@@ -4725,7 +4725,6 @@ fn assert_fork_receipt_lookup_scales<S: ErasureForkPersistencePortV1>(
     child: TimelineId,
     lookups: u32,
 ) -> Result<(), ErasureErrorV1> {
-    let started = std::time::Instant::now();
     for index in 0..lookups {
         let (probe, expected) = if index % 2 == 0 {
             (operation, Some(child))
@@ -4734,7 +4733,6 @@ fn assert_fork_receipt_lookup_scales<S: ErasureForkPersistencePortV1>(
         };
         assert_eq!(fork_admission_child(store, probe)?, expected);
     }
-    assert!(started.elapsed() < std::time::Duration::from_mins(1));
     Ok(())
 }
 

@@ -5256,11 +5256,12 @@ impl ErasureCommandSenderV1<'_> {
     ///
     /// The read consults only the receipt, so it answers after the parent or
     /// child has been frozen or erased and after a restart. A missing receipt
-    /// returns `None`. A failed read returns a payload-free error and never
-    /// poisons the host.
+    /// returns `None`. A store error is returned payload-free and never
+    /// poisons the host; the generation check poisons only a host that is
+    /// already not ready.
     ///
     /// # Errors
-    /// Returns a payload-free stale-generation or adapter error.
+    /// Returns a payload-free stale-generation, unready-host or adapter error.
     pub fn fork_admission_child(
         &mut self,
         operation: ErasureReferenceV1,
@@ -7199,6 +7200,7 @@ mod tests {
         StaleRecovery,
         ForkRecoveryOverride,
         ForkCommit,
+        ForkReceiptLookup,
         Recovery,
         EventStore,
         DeleteTimeline,
@@ -8170,6 +8172,8 @@ mod tests {
         ) -> Result<Option<TimelineId>, ErasureErrorV1> {
             if self.fault == FaultModeV1::Recovery {
                 Err(ErasureErrorV1::ProvenanceMissing)
+            } else if self.fault == FaultModeV1::ForkReceiptLookup {
+                Err(ErasureErrorV1::ReceiptCommitFailed)
             } else {
                 self.inner.fork_admission_child(operation)
             }
@@ -13639,6 +13643,113 @@ mod tests {
                 .and_then(|mut sender| sender.fork_admission_child(operation)),
             Err(ErasureHostErrorV1::RecoveryUnavailable)
         );
+        assert!(host.command_sender().is_ok());
+    }
+
+    fn admit_empty_fork(
+        host: &mut ErasureExecutionHostV1,
+        operation: ErasureReferenceV1,
+    ) -> Result<(TimelineId, TimelineId), Box<dyn std::error::Error>> {
+        let parent = host
+            .command_sender()?
+            .create_timeline("receipt-parent")?
+            .id();
+        let child = TimelineId::new();
+        let batch = empty_fork_batch(parent, child, operation)?;
+        host.command_sender()?.commit_fork_admission(&batch)?;
+        Ok((parent, child))
+    }
+
+    #[test]
+    fn a_fork_receipt_lookup_answers_after_the_timelines_are_frozen(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut host = ErasureExecutionHostV1::recover_verified_empty(
+            Box::new(fault_store(FaultModeV1::Passthrough)),
+            4,
+        )?;
+        let operation = ErasureReferenceV1::from_digest([15; 32]);
+        let (parent, child) = admit_empty_fork(&mut host, operation)?;
+        host.freeze_timeline_for_test(parent);
+        host.freeze_timeline_for_test(child);
+        assert_eq!(
+            host.command_sender()?.fork_admission_child(operation),
+            Ok(Some(child))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gateway_store_host_answers_the_fork_receipt_lookup(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut host = ErasureExecutionHostV1::recover_verified_empty_gateway(
+            Box::new(MemoryStore::new().without_erasure_gate()),
+            4,
+        )?;
+        let operation = ErasureReferenceV1::from_digest([16; 32]);
+        assert_eq!(
+            host.command_sender()?.fork_admission_child(operation),
+            Ok(None)
+        );
+        let (_, child) = admit_empty_fork(&mut host, operation)?;
+        assert_eq!(
+            host.command_sender()?.fork_admission_child(operation),
+            Ok(Some(child))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_restarted_sqlite_host_answers_the_fork_receipt_lookup_for_an_erased_child(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory
+            .path()
+            .join("receipt-restart.db")
+            .to_string_lossy()
+            .into_owned();
+        let config = StoreConfig::Sqlite { path: path.clone() };
+        let limits = ErasureRecoveryLimitsV1::compiled_maximum();
+        let operation = ErasureReferenceV1::from_digest([17; 32]);
+        let mut host = ErasureExecutionHostV1::open_verified_empty(config.clone(), limits)?;
+        let (_, child) = admit_empty_fork(&mut host, operation)?;
+        drop(host);
+        let connection = rusqlite::Connection::open(&path)?;
+        assert_eq!(
+            connection.execute(
+                "DELETE FROM timelines WHERE id=?1",
+                rusqlite::params![child.to_string()],
+            )?,
+            1
+        );
+        drop(connection);
+        let mut reopened = ErasureExecutionHostV1::open_verified_empty(config, limits)?;
+        assert_eq!(
+            reopened.command_sender()?.fork_admission_child(operation),
+            Ok(Some(child))
+        );
+        assert_eq!(
+            reopened
+                .command_sender()?
+                .fork_admission_child(ErasureReferenceV1::from_digest([18; 32])),
+            Ok(None)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_fork_receipt_commit_failure_is_an_adapter_failure_that_leaves_the_host_ready() {
+        let mut host = ErasureExecutionHostV1::recover_verified_empty(
+            Box::new(fault_store(FaultModeV1::ForkReceiptLookup)),
+            4,
+        )
+        .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
+        let operation = ErasureReferenceV1::from_digest([19; 32]);
+        assert_eq!(
+            host.command_sender()
+                .and_then(|mut sender| sender.fork_admission_child(operation)),
+            Err(ErasureHostErrorV1::AdapterFailure)
+        );
+        assert_eq!(host.status(), ErasureHostStatusV1::Ready);
         assert!(host.command_sender().is_ok());
     }
 

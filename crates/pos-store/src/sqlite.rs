@@ -10505,12 +10505,16 @@ impl ErasureForkPersistencePortV1 for SqliteStore {
         operation: ErasureReferenceV1,
     ) -> Result<Option<TimelineId>, ErasureErrorV1> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT child_id FROM erasure_fork_admissions WHERE operation_digest=?1",
-                params![operation.digest().as_slice()],
-                |row| row.get::<_, String>(0),
             )
-            .optional()
+            .and_then(|mut statement| {
+                statement
+                    .query_row(params![operation.digest().as_slice()], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()
+            })
             .map_err(map_erasure_receipt_failure)?
             .map(|child| parse_timeline_id(&child).map_err(|_| ErasureErrorV1::ProvenanceMissing))
             .transpose()
