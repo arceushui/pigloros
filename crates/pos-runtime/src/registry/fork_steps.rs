@@ -31,7 +31,7 @@ impl PluginRegistry {
     /// replay identity, its own output, and the replay obligation its output
     /// policy declares for every output. `committed_events` is the
     /// host-filtered Event prefix of the Fork through `observed_through`.
-    /// `interventions` are the Interventions effective at the Tick; each
+    /// `interventions` are the Interventions effective at or before the Tick; each
     /// Driver sees those that match a target it declared. The staged Driver
     /// state is aborted before the call returns.
     ///

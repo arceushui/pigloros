@@ -6,7 +6,7 @@
 //! registry entry, so a Driver cannot declare an authority its output policy
 //! does not bind. The stager never receives a store: the host supplies the
 //! Fork's ancestry and its committed Event prefix once. Each Tick delivers the
-//! Interventions effective at it to the Drivers that declared their target.
+//! Interventions effective at or before it to the Drivers that declared their target.
 
 use pos_core::{ids::TimelineId, Event, Seq, TimelineMeta};
 
