@@ -291,25 +291,25 @@ where
     /// Step 4: the view of the attempt state source, if it is taken before
     /// [`SIGN_AND_WRITE_RESERVE`] is left of the exchange. A view not taken
     /// in time is dropped part-way and the fence stays unspent. The cutoff is
-    /// anchored to `deadline`, so building the runtime cannot delay it. The
-    /// timeout's timer is created inside the runtime: the serving thread has
-    /// no runtime of its own to register it with.
+    /// read once the fence runtime is built and anchored to `deadline`, so
+    /// the build cannot delay it; only a stall between that read and the
+    /// first poll of the source can. The timeout's timer is created inside
+    /// the runtime: the serving thread has no runtime of its own to register
+    /// it with.
     fn fenced_view(&self, deadline: Instant) -> Option<Vec<AttemptCleanupState>> {
-        let cutoff = fence_cutoff(deadline, Instant::now())?;
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
-            .ok()
-            .and_then(|runtime| {
-                let timed = runtime.block_on(async {
-                    tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(cutoff),
-                        self.source.attempt_states(),
-                    )
-                    .await
-                });
-                traced!("fenced_view_timeout", deadline, timed.ok()).flatten()
-            })
+            .ok()?;
+        let cutoff = fence_cutoff(deadline, Instant::now())?;
+        let timed = runtime.block_on(async {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(cutoff),
+                self.source.attempt_states(),
+            )
+            .await
+        });
+        traced!("fenced_view_timeout", deadline, timed.ok()).flatten()
     }
 
     /// The canonical bytes of the signed, verified RCA1 of `fields`.

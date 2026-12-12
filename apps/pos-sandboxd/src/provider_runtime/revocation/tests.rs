@@ -305,7 +305,7 @@ fn an_unwritten_acknowledgement_is_lost(
     send(&mut client, &pair, true)?;
     drop(client);
     assert_eq!(
-        responder.respond(&mut &server, Instant::now() + BOUND),
+        responder.respond(&mut &server, Instant::now() + EXCHANGE),
         ExchangeOutcome::Refused { fenced: true }
     );
     let (outcome, read) = exchange(&responder, &pair, true)?;
@@ -400,7 +400,7 @@ fn reads_a_frame_above_one_mebibyte(
     let mut stream = Cursor::new(bytes);
     let source = Fixed::new(Some(Vec::new()));
     assert_eq!(
-        responder(admitted, signer, &source, Quiet).respond(&mut stream, Instant::now() + BOUND),
+        responder(admitted, signer, &source, Quiet).respond(&mut stream, Instant::now() + EXCHANGE),
         ExchangeOutcome::Refused { fenced: false }
     );
     assert_eq!(stream.position(), length);
