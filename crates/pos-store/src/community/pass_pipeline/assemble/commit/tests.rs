@@ -11,9 +11,9 @@ use pos_core::community_lifecycle::{
 use pos_core::{AuthorityTrustRootSealV1, Hash};
 use zeroize::Zeroizing;
 
-use super::super::candidate::tests::{finishing, omissions_at, supplied, ITEMS};
+use super::super::candidate::tests::{finishing, omissions_at, supplied, HOST_TICK, ITEMS};
 use super::super::candidate::CommunityFinishMemberSuppliedV1;
-use super::super::tests::{member_digests, REQUEST};
+use super::super::tests::member_digests;
 use super::{CommunityFinishCandidateV1, CommunityFinishCommitSuppliedV1, CommunityFinishCommitV1};
 use crate::community::extractor::CommunityArtifactBatchV1;
 use crate::community::pass_candidate::CommunityCandidateRecordV1;
@@ -295,7 +295,7 @@ fn the_effects_are_read_off_the_candidate_and_the_head_ref_off_the_records() -> 
         };
         assert_eq!(counts(effects.additions), counts(sealed.additions));
         assert_eq!(effects.annotations, 0);
-        assert_eq!(effects.host_tick, REQUEST.tick);
+        assert_eq!(effects.host_tick, HOST_TICK);
         assert_eq!(effects.closure, vec![hash(0x91)]);
         assert!(effects.observation.is_none());
         let rows: Vec<(Hash, usize)> = effects
@@ -424,6 +424,29 @@ fn a_head_ref_the_records_do_not_mint_is_refused() -> TestResult {
             &SEAL,
             (finish, staged.sealed()),
             (batch, &commit.names, &[]),
+            &commit.supplied,
+        );
+        assert_eq!(refused.err(), Some(Error::InvalidBinding));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_pass_that_is_gone_has_no_head_ref() -> TestResult {
+    finishing(|case, parts, steps| {
+        let members = parts.members(steps);
+        let context = publication(&case.profile, &case.policy).context;
+        let domain = &case.domain.world.domain;
+        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        let host = prepared(domain, &finish)?;
+        let commit = assemble_over(domain, &finish, (&host, context, true))?;
+        let staged = staged_over(domain, &finish)?;
+        let domain = &mut case.domain.world.domain;
+        domain.pass_records.remove(&(target(), OPERATION));
+        let refused = domain.head_ref_of(
+            &SEAL,
+            (&finish, staged.sealed()),
+            (&host.batch, &commit.names, &commit.progress),
             &commit.supplied,
         );
         assert_eq!(refused.err(), Some(Error::InvalidBinding));

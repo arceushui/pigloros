@@ -15,7 +15,7 @@
 
 use pos_core::community_lifecycle::{
     CommunityAnnotationChargeV1, CommunityAnnotationRecordsV1, CommunityCopyInventoryV1,
-    CommunityCurrentViewV1, CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
+    CommunityCurrentViewV1, CommunityLifecycleErrorV1 as Error,
     CommunityMaterializationReferenceV1, CommunityNativeNodeReferenceV1, CommunityScopeMemberV1,
     CommunitySharedCountsV1,
 };
@@ -190,7 +190,7 @@ impl MemoryCommunityDomainV1 {
             observation: supplied.observation,
             scope_rows: supplied.scope_rows.clone(),
             head_ref,
-            host_tick: host_tick(finish),
+            host_tick: finish.facts.host_tick,
         })
     }
 
@@ -208,32 +208,27 @@ impl MemoryCommunityDomainV1 {
         supplied: &CommunityFinishCommitSuppliedV1<'_>,
     ) -> Result<CommunityMaterializationReferenceV1, Error> {
         let input = finish.seal_input();
-        let record = self.pass_record(input.timeline, input.reservation_operation_id);
+        let record = self
+            .pass_record(input.timeline, input.reservation_operation_id)
+            .ok_or(Error::InvalidBinding)?;
         let metadata = supplied
             .authority
             .metadata
             .ok_or(Error::EvidenceUnavailable)?;
-        let records = record
-            .map(|record| {
-                self.commit_facts(
-                    &record.reserved,
-                    (
-                        sealed.result_digest,
-                        finish.candidate().seal_candidate().candidate_head_digest,
-                        sealed.dependency_bundle_digest,
-                    ),
-                    (&supplied.authority, supplied.view, metadata.row),
-                )
-            })
-            .map(|facts| build_commit_records(seal, &facts, batch.records(), names))
-            .transpose()?;
+        let facts = self.commit_facts(
+            &record.reserved,
+            (
+                sealed.result_digest,
+                finish.candidate().seal_candidate().candidate_head_digest,
+                sealed.dependency_bundle_digest,
+            ),
+            (&supplied.authority, supplied.view, metadata.row),
+        );
+        let records = build_commit_records(seal, &facts, batch.records(), names)?;
         let current = self
             .agreed_view(input.timeline)
             .map(|selected| selected.head_ref);
-        record
-            .zip(records)
-            .and_then(|(record, records)| expected_head_ref(progress, record, (&records, current)))
-            .ok_or(Error::InvalidBinding)
+        expected_head_ref(progress, record, (&records, current)).ok_or(Error::InvalidBinding)
     }
 }
 
@@ -248,15 +243,6 @@ const fn charged(
         declared_inputs: additions.declared_inputs,
         encoded_record_bytes: additions.encoded_record_bytes.saturating_add(charge.bytes),
     }
-}
-
-/// The host Tick of the candidate's host progress, which the candidate
-/// builder already decoded.
-fn host_tick(finish: &CommunityFinishCandidateV1<'_>) -> u64 {
-    CommunityHostProgressV1::from_canonical_cbor(finish.candidate().host_progress())
-        .ok()
-        .and_then(|host| host.host_tick())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

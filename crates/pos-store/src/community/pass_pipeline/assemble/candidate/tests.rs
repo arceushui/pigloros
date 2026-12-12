@@ -238,6 +238,10 @@ fn materialization() -> CommunityMaterializationReferenceV1 {
     }
 }
 
+/// The host Tick of the finished pass, apart from every other fixture
+/// constant.
+pub(in crate::community) const HOST_TICK: u64 = 7;
+
 pub(in crate::community) fn supplied<'a>(
     parts: &Parts<'_>,
     members: &'a [CommunityFinishMemberSuppliedV1<'a>],
@@ -251,7 +255,7 @@ pub(in crate::community) fn supplied<'a>(
         authorization_digest: hash(71),
         recording_horizon_micros: parts.outcome_horizon,
         host: CommunityPassHostV1 {
-            tick: REQUEST.tick,
+            tick: HOST_TICK,
             simulation_time: REQUEST.simulation_time,
             event_logical_head: Seq::from_u64(1),
         },
