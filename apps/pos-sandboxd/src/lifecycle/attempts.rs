@@ -69,16 +69,16 @@ use pos_reference::sandbox_provider_protocol::{
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{finish_with, RootRelease};
+use super::{finish_with_cancel_option, RootRelease};
 use crate::attempt_records::AttemptAdmission;
 use crate::{
     AdapterIo, AdmittedAttempt, AttemptCancel, AttemptCleanupDeadlines, AttemptCleanupError,
     AttemptEnding, AttemptExecution, AttemptShutdownDeadlines, AttemptShutdownError,
     BoundAttemptCgroup, CancelSignal, CheckedRoot, CommittedPlannedAttempt,
-    CompletedAttemptCleanup, ExecuteError, ExecuteFailure, ExecuteJob, ExecutionOwnership,
-    ImageActivationError, LaunchBarrier, LocalNetworkPort, ModePlan, NetworkEvidence,
-    NetworkRemovalFailure, PlannedAttemptIntent, PreparedAttemptDirectory, ReconciledRestart,
-    RecordedRoot, RecoveredAttemptIntent, ReleaseOutcome, ReleaseResources, ResourceEvidence,
+    CompletedAttemptCleanup, ExecuteError, ExecuteFailure, ExecuteFailureCleanup, ExecuteJob,
+    ExecutionOwnership, ImageActivationError, LaunchBarrier, LocalNetworkPort, ModePlan,
+    NetworkEvidence, NetworkRemovalFailure, PlannedAttemptIntent, PreparedAttemptDirectory,
+    ReconciledRestart, RecordedRoot, RecoveredAttemptIntent, ReleaseOutcome, ResourceEvidence,
     StagingLedger, SystemdAttemptRegistry, SystemdAttemptRegistryError,
     SystemdTransientUnitTransport, SystemdVerifiedStart, TransientServiceUnitName, UnitState,
     VerifiedRootMount, VerifiedStagedInput,
@@ -193,7 +193,7 @@ pub enum AttemptProgress<S> {
     /// dropped. Nothing was committed and nothing needs cleanup.
     Withdrawn,
     /// The input failed after AGR1 was sent: nothing was committed and
-    /// nothing needs cleanup (TME1 progress 0, `input.complete = false`).
+    /// nothing needs cleanup (TME2 progress 0, `input.complete = false`).
     InputFailed,
     /// No attempt directory was prepared; see the cleanup's error.
     NotPrepared,
@@ -205,6 +205,8 @@ pub enum AttemptProgress<S> {
     Failed {
         /// Why the execution failed.
         error: ExecuteError,
+        /// Whether normal unit teardown is safe after the failure.
+        cleanup: ExecuteFailureCleanup,
         /// What is known of the unit.
         unit: UnitState,
         /// The verified start, once the unit's start completed.
@@ -252,7 +254,7 @@ impl<S> AttemptProgress<S> {
 /// The terminal cleanup of an ended attempt.
 ///
 /// It is `Ok(None)` when the attempt ended before anything was committed:
-/// it never started its run, or its input failed (TME1 `cleanup.result = 2`).
+/// it never started its run, or its input failed (TME2 `cleanup.result = 2`).
 pub type AttemptCleanup = Result<Option<CompletedAttemptCleanup>, AttemptLifecycleError>;
 
 /// One attempt after its terminal cleanup.
@@ -284,7 +286,7 @@ impl<S> EndedAttempt<S> {
     }
 
     /// Who first requested cancellation before the attempt ended, if anyone
-    /// did: TME1 `cancel-source`. It outranks every other outcome.
+    /// did: TME2 `cancel-source`. It outranks every other outcome.
     #[must_use]
     pub const fn cancel_source(&self) -> Option<CancelSource> {
         self.cancel_source
@@ -305,7 +307,7 @@ impl<S> EndedAttempt<S> {
         &self.cleanup
     }
 
-    /// TME1 `cleanup.finished-at`: when the terminal cleanup returned,
+    /// TME2 `cleanup.finished-at`: when the terminal cleanup returned,
     /// proved or not, or when the attempt ended with nothing committed, in
     /// `CLOCK_MONOTONIC` nanoseconds; `None` if the clock could not be read.
     #[must_use]
@@ -512,7 +514,7 @@ impl FailedAdmission for FailedInput {
 }
 
 /// The current `CLOCK_MONOTONIC` time in nanoseconds, if the clock could
-/// report it; TME1 records an unreadable time as missing evidence.
+/// report it; TME2 records an unreadable time as missing evidence.
 fn finished_at() -> Option<u64> {
     crate::launcher::clock::monotonic_ns().ok()
 }
@@ -557,6 +559,7 @@ trait AttemptSteps<I: AdmittedInput>: Sync {
         cgroup: Option<Self::Cgroup>,
         root: Option<I::Root>,
         deadlines: AttemptCleanupDeadlines,
+        preserve_if_cancelled: Option<CancelSignal>,
     ) -> impl Future<Output = Result<CompletedAttemptCleanup, AttemptCleanupError>> + Send + 'a;
 }
 
@@ -603,7 +606,6 @@ pub struct SystemdAttemptSteps<'a, N, F> {
     network: &'a N,
     capture_store: Arc<NetworkCaptureStore>,
     barrier: PhantomData<fn(F)>,
-    profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile,
 }
 
 impl<'a, N, F> SystemdAttemptSteps<'a, N, F> {
@@ -613,14 +615,12 @@ impl<'a, N, F> SystemdAttemptSteps<'a, N, F> {
         transport: &'a SystemdTransientUnitTransport,
         network: &'a N,
         capture_store: Arc<NetworkCaptureStore>,
-        profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile,
     ) -> Self {
         Self {
             transport,
             network,
             capture_store,
             barrier: PhantomData,
-            profile,
         }
     }
 
@@ -635,15 +635,16 @@ impl<'a, N, F> SystemdAttemptSteps<'a, N, F> {
         B: LaunchBarrier<Evidence = ReleaseOutcome> + Send,
         N: LocalNetworkPort + Sync,
     {
-        match self.profile {
-            pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::SystemdTerminalHold => {
-                self.transport.execute_terminal_hold(&mut barrier, self.network, job, recheck, budget).await
-            }
-            pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical => {
-                let executed = crate::execute(self.transport, &mut barrier, self.network, job, recheck).await;
-                with_release(executed, barrier.evidence())
-            }
-        }
+        self.transport
+            .execute_terminal_hold(
+                self.transport,
+                &mut barrier,
+                self.network,
+                job,
+                recheck,
+                budget,
+            )
+            .await
     }
 }
 
@@ -683,6 +684,7 @@ where
                     cgroup: None,
                     evidence: None,
                     started: None,
+                    cleanup: ExecuteFailureCleanup::Finish,
                 }),
             }
         }
@@ -695,46 +697,51 @@ where
         cgroup: Option<crate::BoundAttemptCgroup>,
         root: Option<I::Root>,
         deadlines: AttemptCleanupDeadlines,
+        preserve_if_cancelled: Option<CancelSignal>,
     ) -> impl Future<Output = Result<CompletedAttemptCleanup, AttemptCleanupError>> + Send + 'a
     {
         let unit = directory.intent().unit_name().clone();
         let settle_by = settle_deadline(Instant::now(), deadlines.shutdown().grace());
         async move {
-            conclude_for_profile(self.transport, progress, &unit, cgroup.as_ref(), settle_by).await;
-            finish_with(self.transport, directory, cgroup, root, deadlines).await
+            conclude_attempt(self.transport, progress, &unit, cgroup.as_ref(), settle_by).await;
+            finish_unless_cancelled(
+                self.transport,
+                directory,
+                cgroup,
+                root,
+                deadlines,
+                preserve_if_cancelled,
+            )
+            .await
         }
     }
 }
 
-/// The production execution's result with what its launcher barrier
-/// established.
-fn with_release<S, C>(
-    executed: Result<
-        AttemptExecution<S, C, ReleaseResources>,
-        ExecuteFailure<C, ReleaseResources, S>,
-    >,
-    release: ReleaseOutcome,
-) -> Executed<S, C> {
-    match executed {
-        Ok(execution) => Ok(AttemptExecution {
-            network_removal: execution.network_removal,
-            attempt_id: execution.attempt_id,
-            started: execution.started,
-            cgroup: execution.cgroup,
-            ending: execution.ending,
-            network: execution.network,
-            evidence: ResourceEvidence::new(Some(execution.evidence), release),
-            adapter: execution.adapter,
-        }),
-        Err(failure) => Err(ExecuteFailure {
-            network_removal: failure.network_removal,
-            error: failure.error,
-            unit: failure.unit,
-            cgroup: failure.cgroup,
-            evidence: Some(ResourceEvidence::new(failure.evidence, release)),
-            started: failure.started,
-        }),
+/// Clean up, unless cancellation that must preserve the attempt was requested.
+async fn finish_unless_cancelled<R: RootRelease>(
+    transport: &SystemdTransientUnitTransport,
+    directory: PreparedAttemptDirectory,
+    cgroup: Option<crate::BoundAttemptCgroup>,
+    root: Option<R>,
+    deadlines: AttemptCleanupDeadlines,
+    preserve_if_cancelled: Option<CancelSignal>,
+) -> Result<CompletedAttemptCleanup, AttemptCleanupError> {
+    if preserve_if_cancelled
+        .as_ref()
+        .is_some_and(CancelSignal::is_requested)
+    {
+        directory.quarantine();
+        return Err(AttemptCleanupError::ReconciliationRequired);
     }
+    finish_with_cancel_option(
+        transport,
+        directory,
+        cgroup,
+        root,
+        deadlines,
+        preserve_if_cancelled,
+    )
+    .await
 }
 
 /// How long an unsettled unit's result may be read again before teardown.
@@ -774,7 +781,7 @@ async fn conclude(
     evidence.conclude(bound, terminal);
 }
 
-async fn conclude_for_profile(
+async fn conclude_attempt(
     transport: &SystemdTransientUnitTransport,
     progress: &mut AttemptProgress<SystemdVerifiedStart>,
     unit: &TransientServiceUnitName,
@@ -1018,7 +1025,7 @@ enum Slot<I> {
 enum Cleaned {
     /// Cleanup was not proved; the lifecycle is quarantined.
     Unproved,
-    /// The attempt ended before anything was committed: TME1
+    /// The attempt ended before anything was committed: TME2
     /// `cleanup.result = 2`.
     NothingCommitted,
     /// Cleanup was proved and the intent removed.
@@ -1171,7 +1178,7 @@ fn revoke<I>(
 pub struct AttemptLifecycle<I = VerifiedStagedInput> {
     registry: SystemdAttemptRegistry,
     ledger: StagingLedger,
-    provider_namespaces: Option<crate::ProviderNamespaces>,
+    provider_namespaces: crate::ProviderNamespaces,
     // Set by the first recovery fence; no attempt is admitted afterwards.
     fenced: AtomicBool,
     // Set once a recovery snapshot was handed out.
@@ -1231,11 +1238,12 @@ impl<I> AttemptLifecycle<I> {
         registry: SystemdAttemptRegistry,
         ledger: StagingLedger,
         _reconciled: &ReconciledRestart,
+        provider_namespaces: crate::ProviderNamespaces,
     ) -> Self {
         Self {
             registry,
             ledger,
-            provider_namespaces: None,
+            provider_namespaces,
             fenced: AtomicBool::new(false),
             snapshot_taken: AtomicBool::new(false),
             attempts: Mutex::new(Table::new()),
@@ -1246,17 +1254,11 @@ impl<I> AttemptLifecycle<I> {
         }
     }
 
-    pub(crate) const fn with_provider_namespaces(
-        mut self,
-        namespaces: crate::ProviderNamespaces,
-    ) -> Self {
-        self.provider_namespaces = Some(namespaces);
-        self
-    }
-
     /// Close admission until restart reconciliation: no new intent can be
     /// committed and no new grant issued.
     fn quarantine(&self) {
+        #[cfg(feature = "test-support")]
+        crate::report("lifecycle quarantine: admission closed");
         self.registry.quarantine();
         self.ledger.close_for_reconciliation();
     }
@@ -1709,6 +1711,12 @@ impl<I, R: RuntimeAttestationSigner + Sync> OwnedAttempt<'_, I, R> {
             .as_ref()
             .map_or(Cleaned::Unproved, |_| Cleaned::Proved);
         if matches!(cleaned, Cleaned::Unproved) {
+            #[cfg(feature = "test-support")]
+            crate::report(&format!(
+                "lifecycle quarantine: attempt {} cleanup {:?}",
+                crate::hex::lower_hex(&attempt_id),
+                cleanup.as_ref().err()
+            ));
             run.claim.lifecycle.quarantine();
         }
         let Run { mut claim, input } = run;
@@ -1749,6 +1757,7 @@ async fn activate_and_execute<I: AdmittedInput, S: AttemptSteps<I>>(
             return (
                 AttemptProgress::Failed {
                     error,
+                    cleanup: ExecuteFailureCleanup::Finish,
                     unit,
                     started: None,
                     evidence,
@@ -1782,6 +1791,7 @@ async fn activate_and_execute<I: AdmittedInput, S: AttemptSteps<I>>(
         Err(failure) => (
             AttemptProgress::Failed {
                 error: failure.error,
+                cleanup: failure.cleanup,
                 unit: failure.unit,
                 started: failure.started,
                 evidence: failure.evidence,
@@ -1810,22 +1820,77 @@ async fn run_prepared<I: AdmittedInput, S: AttemptSteps<I>>(
     let (mut progress, cgroup, root, removal) = if cancel.is_requested() {
         (AttemptProgress::CancelledBeforeActivation, None, None, None)
     } else {
-        activate_and_execute(steps, launch, input, &directory, cancel, budget).await
+        activate_and_execute(steps, launch, input, &directory, cancel.clone(), budget).await
     };
     let deadlines = progress
         .reached()
         .and_then(|(_, evidence)| evidence.terminal_deadlines())
         .unwrap_or_else(|| budget.deadlines(Instant::now()));
-    let cleanup = steps
-        .finish(&mut progress, directory, cgroup, root, deadlines)
-        .await
-        // A cleanup that failed on its own is the one error reported, and the
-        // reason of a network removal failure beside it is not kept. Both
-        // leave `cleanup.result` 1 and quarantine, so the record is the same;
-        // the port quarantines the network's slot with its own reason.
-        .and_then(|completed| removal.map_or(Ok(completed), |failure| Err(failure.into())))
-        .map_err(AttemptLifecycleError::from);
+    let cleanup = clean_up(
+        steps,
+        &mut progress,
+        directory,
+        (cgroup, root, removal),
+        deadlines,
+        &cancel,
+    )
+    .await;
     (progress, cleanup)
+}
+
+type Held<I, S> = (
+    Option<<S as AttemptSteps<I>>::Cgroup>,
+    Option<<I as AdmittedInput>::Root>,
+    Option<NetworkRemovalFailure>,
+);
+
+/// End an attempt: preserve it for reconciliation, or finish its cleanup.
+async fn clean_up<I: AdmittedInput, S: AttemptSteps<I>>(
+    steps: &S,
+    progress: &mut AttemptProgress<S::Started>,
+    directory: PreparedAttemptDirectory,
+    (cgroup, root, removal): Held<I, S>,
+    deadlines: AttemptCleanupDeadlines,
+    cancel: &CancelSignal,
+) -> Result<CompletedAttemptCleanup, AttemptLifecycleError> {
+    let preserve_for_reconciliation = matches!(
+        &*progress,
+        AttemptProgress::Failed {
+            cleanup: ExecuteFailureCleanup::PreserveForReconciliation,
+            ..
+        }
+    ) || (cancel.is_requested()
+        && preserve_on_cancellation(progress));
+    if preserve_for_reconciliation {
+        directory.quarantine();
+        Err(AttemptLifecycleError::Cleanup(
+            AttemptCleanupError::ReconciliationRequired,
+        ))
+    } else {
+        let preserve_if_cancelled = preserve_on_cancellation(progress).then(|| cancel.clone());
+        steps
+            .finish(
+                progress,
+                directory,
+                cgroup,
+                root,
+                deadlines,
+                preserve_if_cancelled,
+            )
+            .await
+            .and_then(|completed| removal.map_or(Ok(completed), |failure| Err(failure.into())))
+            .map_err(AttemptLifecycleError::from)
+    }
+}
+
+const fn preserve_on_cancellation<S>(progress: &AttemptProgress<S>) -> bool {
+    matches!(
+        progress,
+        AttemptProgress::Failed {
+            cleanup: ExecuteFailureCleanup::PreserveForReconciliationIfCancelled,
+            ..
+        }
+    )
 }
 
 mod claim;

@@ -282,7 +282,6 @@ class TimeoutProofTests(unittest.TestCase):
             b"\x5b" + b"\xff" * 8,
             b"\x81" * 14 + b"\xf6",
             b"x" * 65_537,
-            record({(FORMAT_MARKER_INDEX,): "TME1"}),
             record({(FORMAT_VERSION_INDEX,): True}),
             encode([timeout_fields()[:-1], bytes(32)]),
             encode([timeout_fields(), bytes(31)]),
@@ -290,6 +289,10 @@ class TimeoutProofTests(unittest.TestCase):
         for index, malformed in enumerate(cases):
             with self.subTest(index=index), self.assertRaises(TimeoutProofError):
                 check_timeout_proof(malformed)
+
+    def test_a_retired_format_marker_is_refused(self):
+        with self.assertRaises(TimeoutProofError):
+            check_timeout_proof(record({(FORMAT_MARKER_INDEX,): "TME1"}))
 
 
 if __name__ == "__main__":

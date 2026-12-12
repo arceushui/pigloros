@@ -33,13 +33,7 @@ pub(super) async fn run(
         output: io::stdin(),
         limit: OBSERVATION_LIMIT,
     };
-    run_with(
-        crate::QUALIFY_TERMINAL_EVIDENCE,
-        arguments,
-        report,
-        collector,
-    )
-    .await
+    run_with(arguments, report, collector).await
 }
 
 /// What the collector process holds: the system bus, the provider-side ends of
@@ -52,7 +46,6 @@ struct Collector<'a, C, O> {
 }
 
 async fn run_with<C, O>(
-    qualified: bool,
     arguments: &[OsString],
     report: &mut (impl Write + Send),
     collector: Collector<'_, C, O>,
@@ -62,11 +55,6 @@ where
         + Send,
     O: AsFd + Send + Sync,
 {
-    if !qualified {
-        return Err(refused(
-            "terminal-i13 requires a packaged qualification guest",
-        ));
-    }
     let (unit, launcher) = fixture_arguments(arguments)?;
     let descriptors = FixtureDescriptors::open(
         launcher,
@@ -684,7 +672,7 @@ mod tests {
                 limit,
             };
             let mut report = Vec::new();
-            let result = run_with(true, &arguments, &mut report, collector).await;
+            let result = run_with(&arguments, &mut report, collector).await;
             Ok((result, String::from_utf8(report)?))
         }
     }
@@ -740,11 +728,7 @@ mod tests {
         Ok(())
     }
 
-    async fn refusal(
-        qualified: bool,
-        arguments: &[&str],
-        input: &str,
-    ) -> TestResult<ConformanceError> {
+    async fn refusal(arguments: &[&str], input: &str) -> TestResult<ConformanceError> {
         let (output, _writer) = io::pipe()?;
         let collector = Collector {
             connect: std::future::ready(Err(SystemdTransientUnitTransportError::Connect(
@@ -755,7 +739,7 @@ mod tests {
             limit: LIMIT,
         };
         let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
-        let result = run_with(qualified, &arguments, &mut Vec::new(), collector).await;
+        let result = run_with(&arguments, &mut Vec::new(), collector).await;
         result
             .err()
             .ok_or_else(|| "the collector was not refused".into())
@@ -764,24 +748,18 @@ mod tests {
     #[tokio::test]
     async fn the_collector_refuses_what_it_cannot_observe() -> TestResult {
         let arguments = ["piglor-i13-5.service", "/dev/null"];
-        let error = refusal(false, &arguments, "/dev/null").await?;
-        assert!(matches!(
-            error,
-            ConformanceError::Execute(ref message)
-                if message == "I13: terminal-i13 requires a packaged qualification guest"
-        ));
-        let error = refusal(true, &[], "/dev/null").await?;
+        let error = refusal(&[], "/dev/null").await?;
         assert!(matches!(
             error,
             ConformanceError::Execute(ref message)
                 if message == "I13: terminal-i13 needs the fixture unit and launcher path"
         ));
         let missing_launcher = ["piglor-i13-5.service", "/nonexistent-launcher"];
-        let error = refusal(true, &missing_launcher, "/dev/null").await?;
+        let error = refusal(&missing_launcher, "/dev/null").await?;
         assert!(matches!(error, ConformanceError::Io(_)));
-        let error = refusal(true, &arguments, "/nonexistent-input").await?;
+        let error = refusal(&arguments, "/nonexistent-input").await?;
         assert!(matches!(error, ConformanceError::Io(_)));
-        let error = refusal(true, &arguments, "/dev/null").await?;
+        let error = refusal(&arguments, "/dev/null").await?;
         assert!(matches!(
             error,
             ConformanceError::Execute(ref message) if message.starts_with("I13: ")

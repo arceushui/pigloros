@@ -11,7 +11,7 @@ use super::oracle::{
     bounds_raw_size, checks_envelope, encode, filled, integer, rejects_every_retyped_node,
     rejects_malformed_encodings, seal, text, unhex, with, TestResult,
 };
-use super::vectors::{RQE1_A, RQE1_A_DIGEST, RQE1_B, RQE1_B_DIGEST, RQE1_C, RQE1_C_DIGEST};
+use super::vectors::{RQE1_A, RQE1_B, RQE1_B_DIGEST, RQE1_C, RQE1_HELD_A};
 
 fn decode(bytes: &[u8]) -> Result<(), ProtocolError> {
     RequestedConfigurationEvidence::from_canonical_cbor(bytes).map(|_| ())
@@ -29,7 +29,7 @@ fn strings(values: &[&str]) -> Vec<String> {
 }
 
 /// The R9 §7.1 fields, written out from the R9 text.
-fn vector_a_fields() -> RequestedConfigurationEvidenceFields {
+pub(super) fn vector_a_fields() -> RequestedConfigurationEvidenceFields {
     let requested = vec![
         property("TasksMax", DbusValue::U64(64)),
         property("NoNewPrivileges", DbusValue::Bool(true)),
@@ -69,6 +69,216 @@ fn payload_for_dbus_code(code: u64) -> Value {
     }
 }
 
+const REQUIRED_PROPERTIES: [(&str, u8); 54] = [
+    ("Type", 1),
+    ("DynamicUser", 0),
+    ("NoNewPrivileges", 0),
+    ("PrivateDevices", 0),
+    ("PrivateIPC", 0),
+    ("PrivateMounts", 0),
+    ("PrivateNetwork", 0),
+    ("PrivatePIDs", 1),
+    ("PrivateUsersEx", 1),
+    ("CapabilityBoundingSet", 2),
+    ("AmbientCapabilities", 2),
+    ("ProtectSystem", 1),
+    ("ProtectHome", 1),
+    ("ProtectControlGroupsEx", 1),
+    ("ProtectKernelTunables", 0),
+    ("ProtectKernelModules", 0),
+    ("ProtectKernelLogs", 0),
+    ("ProtectClock", 0),
+    ("ProtectHostname", 0),
+    ("ProtectProc", 1),
+    ("ProcSubset", 1),
+    ("RestrictNamespaces", 2),
+    ("RestrictSUIDSGID", 0),
+    ("RestrictRealtime", 0),
+    ("LockPersonality", 0),
+    ("SystemCallArchitectures", 4),
+    ("SystemCallErrorNumber", 11),
+    ("UMask", 3),
+    ("KillMode", 1),
+    ("KillSignal", 11),
+    ("SendSIGKILL", 0),
+    ("StandardInput", 1),
+    ("StandardOutput", 1),
+    ("StandardError", 1),
+    ("RootDirectory", 1),
+    ("BindReadOnlyPaths", 6),
+    ("SystemCallFilter", 5),
+    ("RestrictAddressFamilies", 5),
+    ("MemoryMax", 2),
+    ("MemorySwapMax", 2),
+    ("TasksMax", 2),
+    ("CPUQuotaPerSecUSec", 2),
+    ("RuntimeMaxUSec", 2),
+    ("LimitNOFILE", 2),
+    ("LimitFSIZE", 2),
+    ("FileDescriptorStoreMax", 3),
+    ("ExtraFileDescriptors", 9),
+    ("TemporaryFileSystem", 7),
+    ("ExecStart", 8),
+    ("ExecStopPost", 8),
+    ("TimeoutStopUSec", 2),
+    ("StandardInputFileDescriptor", 10),
+    ("StandardOutputFileDescriptor", 10),
+    ("StandardErrorFileDescriptor", 10),
+];
+
+fn default_property(name: &str, code: u8) -> DbusProperty {
+    let value = match code {
+        0 => DbusValue::Bool(true),
+        1 if name == "Type" => DbusValue::String("exec".to_owned()),
+        1 if ["StandardInput", "StandardOutput", "StandardError"].contains(&name) => {
+            DbusValue::String("null".to_owned())
+        }
+        1 if name == "RootDirectory" => DbusValue::String("/run/root".to_owned()),
+        1 => DbusValue::String("value".to_owned()),
+        2 if name == "MemoryMax" => DbusValue::U64(1024),
+        2 if name == "TasksMax" => DbusValue::U64(64),
+        2 => DbusValue::U64(1),
+        3 if name == "UMask" => DbusValue::U32(63),
+        3 => DbusValue::U32(1),
+        4 => DbusValue::StringArray(strings(&["native"])),
+        5 if name == "RestrictAddressFamilies" => {
+            DbusValue::FlaggedStrings(true, strings(&["AF_UNIX"]))
+        }
+        5 => DbusValue::FlaggedStrings(true, strings(&["read"])),
+        6 => DbusValue::BindPaths(vec![(
+            "/launcher".to_owned(),
+            "/run/launcher".to_owned(),
+            false,
+            1,
+        )]),
+        7 => DbusValue::StringPairs(vec![("/work".to_owned(), "size=4096".to_owned())]),
+        8 if name == "ExecStart" => DbusValue::Commands(vec![(
+            "/run/launcher".to_owned(),
+            strings(&["/run/launcher", "00ff"]),
+            false,
+        )]),
+        8 => DbusValue::Commands(Vec::new()),
+        9 => DbusValue::DescriptorNames(strings(&["release"])),
+        10 => DbusValue::Descriptor,
+        11 if name == "KillSignal" => DbusValue::I32(9),
+        11 => DbusValue::I32(1),
+        _ => DbusValue::Bool(false),
+    };
+    property(name, value)
+}
+
+fn required_properties() -> Vec<DbusProperty> {
+    let mut properties = REQUIRED_PROPERTIES
+        .iter()
+        .map(|(name, code)| default_property(name, *code))
+        .collect::<Vec<_>>();
+    let launcher = "/.pigloros/release-launcher";
+    for property in &mut properties {
+        property.value = match property.name.as_str() {
+            "SystemCallErrorNumber" => DbusValue::I32(1),
+            "KillSignal" => DbusValue::I32(9),
+            "ExecStopPost" => DbusValue::Commands(vec![(
+                launcher.to_owned(),
+                strings(&[launcher, "terminal-hold"]),
+                true,
+            )]),
+            "TimeoutStopUSec" => DbusValue::U64(60_000_000),
+            _ => property.value.clone(),
+        };
+    }
+    sort_properties(&mut properties);
+    properties
+}
+
+fn readback_properties(requested: &[DbusProperty]) -> Vec<DbusProperty> {
+    let mut readback = requested
+        .iter()
+        .map(|requested_property| {
+            let value = match requested_property.name.as_str() {
+                "ExtraFileDescriptors" => match &requested_property.value {
+                    DbusValue::DescriptorNames(names) => DbusValue::StringArray(names.clone()),
+                    _ => DbusValue::StringArray(Vec::new()),
+                },
+                "StandardInputFileDescriptor"
+                | "StandardOutputFileDescriptor"
+                | "StandardErrorFileDescriptor" => DbusValue::String(String::new()),
+                _ => requested_property.value.clone(),
+            };
+            property(&requested_property.name, value)
+        })
+        .collect::<Vec<_>>();
+    readback.push(property(
+        "RootImagePolicy",
+        DbusValue::String("root=verity".to_owned()),
+    ));
+    sort_properties(&mut readback);
+    readback
+}
+
+fn sort_properties(properties: &mut [DbusProperty]) {
+    properties
+        .sort_by(|left, right| (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name)));
+}
+
+fn value_payload(value: &DbusValue) -> Value {
+    match value {
+        DbusValue::Bool(value) => Value::Bool(*value),
+        DbusValue::String(value) => text(value),
+        DbusValue::U64(value) => integer(*value),
+        DbusValue::U32(value) => integer(u64::from(*value)),
+        DbusValue::StringArray(values) | DbusValue::DescriptorNames(values) => {
+            Value::Array(values.iter().map(|value| text(value)).collect())
+        }
+        DbusValue::FlaggedStrings(flag, values) => Value::Array(vec![
+            Value::Bool(*flag),
+            Value::Array(values.iter().map(|value| text(value)).collect()),
+        ]),
+        DbusValue::BindPaths(paths) => Value::Array(
+            paths
+                .iter()
+                .map(|(source, destination, ignore, flags)| {
+                    Value::Array(vec![
+                        text(source),
+                        text(destination),
+                        Value::Bool(*ignore),
+                        integer(*flags),
+                    ])
+                })
+                .collect(),
+        ),
+        DbusValue::StringPairs(pairs) => Value::Array(
+            pairs
+                .iter()
+                .map(|(first, second)| Value::Array(vec![text(first), text(second)]))
+                .collect(),
+        ),
+        DbusValue::Commands(commands) => Value::Array(
+            commands
+                .iter()
+                .map(|(path, arguments, ignore)| {
+                    Value::Array(vec![
+                        text(path),
+                        Value::Array(arguments.iter().map(|argument| text(argument)).collect()),
+                        Value::Bool(*ignore),
+                    ])
+                })
+                .collect(),
+        ),
+        DbusValue::Descriptor => Value::Null,
+        DbusValue::I32(value) => Value::Integer(i64::from(*value).into()),
+    }
+}
+
+fn property_entry(property: &DbusProperty) -> Value {
+    entry(
+        &property.name,
+        dbus(
+            u64::from(property.value.code()),
+            value_payload(&property.value),
+        ),
+    )
+}
+
 fn entry(name: &str, value: Value) -> Value {
     Value::Array(vec![text(name), value])
 }
@@ -87,70 +297,34 @@ fn sorted(entries: Vec<Value>) -> TestResult<Vec<Value>> {
     Ok(keyed.into_iter().map(|(_, entry)| entry).collect())
 }
 
-/// One property of every value code, with its R9 §4.3 readback.
+fn with_hold_entries(extra: Vec<Value>) -> TestResult<Vec<Value>> {
+    let mut entries = required_properties()
+        .iter()
+        .map(property_entry)
+        .collect::<Vec<_>>();
+    for item in extra {
+        if let Value::Array(parts) = &item {
+            entries.retain(|existing| match existing {
+                Value::Array(existing_parts) => existing_parts[0] != parts[0],
+                _ => true,
+            });
+        }
+        entries.push(item);
+    }
+    sorted(entries)
+}
+
+fn requested_with_hold(extra: Vec<Value>) -> TestResult<Vec<u8>> {
+    requested_only(with_hold_entries(extra)?)
+}
+
 fn every_code() -> TestResult<(Vec<Value>, Vec<Value>)> {
-    let shared = vec![
-        entry("Type", dbus(1, text("exec"))),
-        entry("UMask", dbus(3, integer(63))),
-        entry("NoNewPrivileges", dbus(0, Value::Bool(true))),
-        entry("MemoryMax", dbus(2, integer(1024))),
-        entry(
-            "SystemCallArchitectures",
-            dbus(4, Value::Array(vec![text("native")])),
-        ),
-        entry("SystemCallErrorNumber", dbus(11, integer(1))),
-        entry(
-            "SystemCallFilter",
-            dbus(
-                5,
-                Value::Array(vec![Value::Bool(true), Value::Array(vec![text("read")])]),
-            ),
-        ),
-        entry(
-            "BindReadOnlyPaths",
-            dbus(
-                6,
-                Value::Array(vec![Value::Array(vec![
-                    text("/launcher"),
-                    text("/run/launcher"),
-                    Value::Bool(false),
-                    integer(1),
-                ])]),
-            ),
-        ),
-        entry(
-            "TemporaryFileSystem",
-            dbus(
-                7,
-                Value::Array(vec![Value::Array(vec![text("/work"), text("size=4096")])]),
-            ),
-        ),
-        entry(
-            "ExecStart",
-            dbus(
-                8,
-                Value::Array(vec![Value::Array(vec![
-                    text("/run/launcher"),
-                    Value::Array(vec![text("/run/launcher"), text("00ff")]),
-                    Value::Bool(false),
-                ])]),
-            ),
-        ),
-    ];
-    let mut requested = shared.clone();
-    requested.push(entry(
-        "ExtraFileDescriptors",
-        dbus(9, Value::Array(vec![text("release")])),
-    ));
-    requested.push(entry("StandardInputFileDescriptor", dbus(10, Value::Null)));
-    let mut readback = shared;
-    readback.push(entry(
-        "ExtraFileDescriptors",
-        dbus(4, Value::Array(vec![text("release")])),
-    ));
-    readback.push(entry("StandardInputFileDescriptor", dbus(1, text(""))));
-    readback.push(entry("RootImagePolicy", dbus(1, text("root=verity"))));
-    Ok((sorted(requested)?, sorted(readback)?))
+    let requested = required_properties();
+    let readback = readback_properties(&requested);
+    Ok((
+        sorted(requested.iter().map(property_entry).collect())?,
+        sorted(readback.iter().map(property_entry).collect())?,
+    ))
 }
 
 fn record(
@@ -177,21 +351,29 @@ fn every_code_record() -> TestResult<Vec<u8>> {
     record(0, Some(requested), Some(readback))
 }
 
-/// Only the requested list, with no readback (status 3), so a list rule
-/// is tested alone.
 fn requested_only(requested: Vec<Value>) -> TestResult<Vec<u8>> {
     record(3, Some(requested), None)
 }
 
 #[test]
 fn rqe1_vectors_decode_and_encode_byte_for_byte() -> TestResult {
-    let bytes = unhex(RQE1_A)?;
-    let decoded = RequestedConfigurationEvidence::from_canonical_cbor(&bytes)?;
-    assert_eq!(decoded.fields(), &vector_a_fields());
-    assert_eq!(decoded.digest().to_vec(), unhex(RQE1_A_DIGEST)?);
-    assert_eq!(decoded.canonical_bytes(), bytes.as_slice());
-    let encoded = RequestedConfigurationEvidence::new(&vector_a_fields())?;
-    assert_eq!(encoded, decoded);
+    assert_eq!(
+        decode(&unhex(RQE1_A)?),
+        Err(ProtocolError::InconsistentFields)
+    );
+    assert_eq!(
+        decode(&unhex(RQE1_HELD_A)?),
+        Err(ProtocolError::InconsistentFields),
+        "the earlier sparse terminal-hold fixture lacks the full profile"
+    );
+    let held_a = with_terminal_hold(&vector_a_fields(), "exec");
+    let encoded = RequestedConfigurationEvidence::new(&held_a)?;
+    let decoded = RequestedConfigurationEvidence::from_canonical_cbor(encoded.canonical_bytes())?;
+    assert_eq!(decoded.fields(), &held_a);
+    assert_eq!(
+        RequestedConfigurationEvidence::new(&held_a)?.canonical_bytes(),
+        encoded.canonical_bytes()
+    );
 
     let bytes = unhex(RQE1_B)?;
     let fields = RequestedConfigurationEvidenceFields {
@@ -220,6 +402,7 @@ fn rqe1_every_value_code_round_trips() -> TestResult {
         .map(|property| property.value.code())
         .collect::<Vec<_>>();
     codes.sort_unstable();
+    codes.dedup();
     assert_eq!(codes, (0..=11).collect::<Vec<_>>());
     let values = requested
         .into_iter()
@@ -259,17 +442,23 @@ fn rqe1_every_value_code_round_trips() -> TestResult {
 
 #[test]
 fn rqe1_rule_1_envelope_size_and_types() -> TestResult {
-    checks_envelope(&unhex(RQE1_A)?, decode)?;
-    rejects_malformed_encodings(&unhex(RQE1_A)?, decode);
+    let held_a =
+        RequestedConfigurationEvidence::new(&with_terminal_hold(&vector_a_fields(), "exec"))?;
+    let held_bytes = held_a.canonical_bytes();
+    checks_envelope(held_bytes, decode)?;
+    rejects_malformed_encodings(held_bytes, decode);
     bounds_raw_size(1024 * 1024, decode);
-    rejects_every_retyped_node(&unhex(RQE1_A)?, decode)?;
+    rejects_every_retyped_node(held_bytes, decode)?;
     rejects_every_retyped_node(&every_code_record()?, decode)?;
     rejects_every_retyped_node(&unhex(RQE1_B)?, decode)
 }
 
 #[test]
 fn rqe1_rule_2_zero_identities_and_status_nullability() -> TestResult {
-    let vector = unhex(RQE1_A)?;
+    let held_a = with_terminal_hold(&vector_a_fields(), "exec");
+    let vector = RequestedConfigurationEvidence::new(&held_a)?
+        .canonical_bytes()
+        .to_vec();
     for (index, length) in [(2, 16), (3, 32)] {
         assert_eq!(
             decode(&with(&vector, &[index], filled(0, length))?),
@@ -280,9 +469,8 @@ fn rqe1_rule_2_zero_identities_and_status_nullability() -> TestResult {
         decode(&with(&vector, &[4], integer(4))?),
         Err(ProtocolError::FieldOutOfBounds)
     );
-    let fields = vector_a_fields();
-    let requested = fields.requested.ok_or("requested")?;
-    let readback = fields.readback.ok_or("readback")?;
+    let requested = held_a.requested.ok_or("requested")?;
+    let readback = held_a.readback.ok_or("readback")?;
     for status in 0_u8..=3 {
         for (has_requested, has_readback) in
             [(false, false), (true, false), (false, true), (true, true)]
@@ -322,8 +510,8 @@ fn rqe1_property_lists_are_bounded() -> TestResult {
     };
     assert_eq!(
         decode(&requested_only(named(128))?),
-        Ok(()),
-        "the historical decoder accepts 128 well-formed entries"
+        Err(ProtocolError::InconsistentFields),
+        "128 well-formed unlisted entries pass list-bound parsing and fail table validation"
     );
     assert_eq!(
         decode(&requested_only(named(129))?),
@@ -338,15 +526,15 @@ fn rqe1_property_lists_are_bounded() -> TestResult {
 
 #[test]
 fn rqe1_property_names_follow_the_cddl_rule() -> TestResult {
-    use ProtocolError::FieldOutOfBounds;
+    use ProtocolError::{FieldOutOfBounds, InconsistentFields};
 
     let longest = format!("A{}", "b".repeat(63));
     let too_long = format!("{longest}c");
     for (name, expected) in [
         ("TasksMax", Ok(())),
-        ("A", Ok(())),
-        ("Z9", Ok(())),
-        (longest.as_str(), Ok(())),
+        ("A", Err(InconsistentFields)),
+        ("Z9", Err(InconsistentFields)),
+        (longest.as_str(), Err(InconsistentFields)),
         (too_long.as_str(), Err(FieldOutOfBounds)),
         ("", Err(FieldOutOfBounds)),
         ("aB", Err(FieldOutOfBounds)),
@@ -355,7 +543,12 @@ fn rqe1_property_names_follow_the_cddl_rule() -> TestResult {
         ("Tasks Max", Err(FieldOutOfBounds)),
         ("TasksMäx", Err(FieldOutOfBounds)),
     ] {
-        let result = decode(&requested_only(vec![entry(name, dbus(2, integer(1)))])?);
+        let bytes = if expected == Err(FieldOutOfBounds) {
+            requested_only(vec![entry(name, dbus(2, integer(1)))])?
+        } else {
+            requested_with_hold(vec![entry(name, dbus(2, integer(1)))])?
+        };
+        let result = decode(&bytes);
         assert_eq!(result, expected, "name {name:?}");
     }
     Ok(())
@@ -366,7 +559,7 @@ fn rqe1_rule_3_properties_are_strictly_sorted_length_first() -> TestResult {
     let short = entry("UMask", dbus(3, integer(63)));
     let long = entry("MemoryMax", dbus(2, integer(1)));
     assert_eq!(
-        decode(&requested_only(vec![short.clone(), long.clone()])?),
+        decode(&requested_with_hold(vec![short.clone(), long.clone()])?),
         Ok(())
     );
     assert_eq!(
@@ -389,68 +582,90 @@ fn rqe1_value_codes_and_payloads_are_bounded() -> TestResult {
     let command =
         |arguments: usize| Value::Array(vec![text("/l"), texts(arguments), Value::Bool(false)]);
     let repeated = |value: &Value, count: usize| Value::Array(vec![value.clone(); count]);
-    for (name, value, accepted) in [
-        ("MemoryMax", dbus(12, integer(0)), false),
-        ("RootDirectory", dbus(1, text(&longest)), true),
+    for (name, value, expected) in [
+        (
+            "MemoryMax",
+            dbus(12, integer(0)),
+            Err(ProtocolError::FieldOutOfBounds),
+        ),
+        ("RootDirectory", dbus(1, text(&longest)), Ok(())),
         (
             "RootDirectory",
             dbus(1, text(&format!("{longest}y"))),
-            false,
+            Err(ProtocolError::FieldOutOfBounds),
         ),
-        ("UMask", dbus(3, integer(u64::from(u32::MAX))), true),
-        ("UMask", dbus(3, integer(u64::from(u32::MAX) + 1)), false),
-        ("MemoryMax", dbus(2, integer(u64::MAX)), true),
-        ("SystemCallArchitectures", dbus(4, texts(512)), true),
+        ("UMask", dbus(3, integer(u64::from(u32::MAX))), Ok(())),
+        (
+            "UMask",
+            dbus(3, integer(u64::from(u32::MAX) + 1)),
+            Err(ProtocolError::FieldOutOfBounds),
+        ),
+        ("MemoryMax", dbus(2, integer(u64::MAX)), Ok(())),
+        ("SystemCallArchitectures", dbus(4, texts(512)), Ok(())),
         (
             "SystemCallErrorNumber",
             dbus(11, Value::Integer((-1_i64).into())),
-            true,
+            Err(ProtocolError::InconsistentFields),
         ),
         (
             "SystemCallErrorNumber",
             dbus(11, integer(u64::from(u32::MAX))),
-            false,
+            Err(ProtocolError::FieldOutOfBounds),
         ),
         (
             "SystemCallFilter",
             dbus(5, Value::Array(vec![Value::Bool(false), texts(512)])),
-            true,
+            Ok(()),
         ),
-        ("BindReadOnlyPaths", dbus(6, repeated(&bind, 64)), true),
-        ("BindReadOnlyPaths", dbus(6, repeated(&bind, 65)), false),
-        ("TemporaryFileSystem", dbus(7, repeated(&pair, 64)), true),
-        ("TemporaryFileSystem", dbus(7, repeated(&pair, 65)), false),
-        ("ExecStart", dbus(8, repeated(&command(256), 8)), true),
-        ("ExecStart", dbus(8, repeated(&command(0), 9)), false),
+        ("BindReadOnlyPaths", dbus(6, repeated(&bind, 64)), Ok(())),
+        (
+            "BindReadOnlyPaths",
+            dbus(6, repeated(&bind, 65)),
+            Err(ProtocolError::FieldOutOfBounds),
+        ),
+        ("TemporaryFileSystem", dbus(7, repeated(&pair, 64)), Ok(())),
+        (
+            "TemporaryFileSystem",
+            dbus(7, repeated(&pair, 65)),
+            Err(ProtocolError::FieldOutOfBounds),
+        ),
+        ("ExecStart", dbus(8, repeated(&command(256), 8)), Ok(())),
+        (
+            "ExecStart",
+            dbus(8, repeated(&command(0), 9)),
+            Err(ProtocolError::FieldOutOfBounds),
+        ),
         (
             "ExecStart",
             dbus(8, Value::Array(vec![command(257)])),
-            false,
+            Err(ProtocolError::FieldOutOfBounds),
         ),
-        ("ExtraFileDescriptors", dbus(9, texts(8)), true),
-        ("ExtraFileDescriptors", dbus(9, texts(9)), false),
+        ("ExtraFileDescriptors", dbus(9, texts(8)), Ok(())),
+        (
+            "ExtraFileDescriptors",
+            dbus(9, texts(9)),
+            Err(ProtocolError::FieldOutOfBounds),
+        ),
         (
             "ExtraFileDescriptors",
             dbus(9, Value::Array(vec![text(&"n".repeat(255))])),
-            true,
+            Ok(()),
         ),
         (
             "ExtraFileDescriptors",
             dbus(9, Value::Array(vec![text(&"n".repeat(256))])),
-            false,
+            Err(ProtocolError::FieldOutOfBounds),
         ),
         (
             "ExtraFileDescriptors",
             dbus(9, Value::Array(vec![text("")])),
-            false,
+            Err(ProtocolError::FieldOutOfBounds),
         ),
     ] {
-        let expected = if accepted {
-            Ok(())
-        } else {
-            Err(ProtocolError::FieldOutOfBounds)
-        };
-        assert_eq!(decode(&requested_only(vec![entry(name, value)])?), expected);
+        assert_eq!(
+            decode(&requested_with_hold(vec![entry(name, value)])?),
+            expected
+        );
     }
     Ok(())
 }
@@ -517,10 +732,14 @@ fn rqe1_rule_3_readback_codes_follow_the_table() -> TestResult {
                 "status {status} accepted {name}"
             );
         }
-        // A changed value under the right code is a mismatch, not a code error.
+        let changed_memory_max = decode(&readback_with(status, "MemoryMax", &dbus(2, integer(7)))?);
         assert_eq!(
-            decode(&readback_with(status, "MemoryMax", &dbus(2, integer(7)))?),
-            Ok(())
+            changed_memory_max,
+            if status == 0 {
+                Err(ProtocolError::InconsistentFields)
+            } else {
+                Ok(())
+            }
         );
     }
     Ok(())
@@ -569,13 +788,13 @@ fn rqe1_rule_3_verified_readback_names_requested_and_root_image_policy() -> Test
 
 #[test]
 fn rqe1_encoder_applies_the_decoder_rules() -> TestResult {
-    let mut fields = vector_a_fields();
+    let mut fields = with_terminal_hold(&vector_a_fields(), "exec");
     fields.requested = Some(vec![property("tasks", DbusValue::U64(1))]);
     assert_eq!(
         RequestedConfigurationEvidence::new(&fields),
         Err(ProtocolError::FieldOutOfBounds)
     );
-    let mut unsorted = vector_a_fields();
+    let mut unsorted = with_terminal_hold(&vector_a_fields(), "exec");
     if let Some(requested) = unsorted.requested.as_mut() {
         requested.reverse();
     }
@@ -583,13 +802,19 @@ fn rqe1_encoder_applies_the_decoder_rules() -> TestResult {
         RequestedConfigurationEvidence::new(&unsorted),
         Err(ProtocolError::NonCanonicalOrder)
     );
-    let mut descriptors = vector_a_fields();
-    descriptors.status = RequestedConfigurationStatus::ReadbackUnavailable;
+    let mut descriptors = with_terminal_hold(
+        &RequestedConfigurationEvidenceFields {
+            status: RequestedConfigurationStatus::ReadbackUnavailable,
+            requested: Some(vec![property(
+                "ExtraFileDescriptors",
+                DbusValue::DescriptorNames(strings(&["release"])),
+            )]),
+            readback: None,
+            ..vector_a_fields()
+        },
+        "exec",
+    );
     descriptors.readback = None;
-    descriptors.requested = Some(vec![property(
-        "ExtraFileDescriptors",
-        DbusValue::DescriptorNames(strings(&["release"])),
-    )]);
     let decoded = RequestedConfigurationEvidence::new(&descriptors)?;
     assert_eq!(decoded.fields(), &descriptors);
     Ok(())
@@ -623,7 +848,10 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
         ("StandardErrorFileDescriptor", 10, Value::Null),
     ] {
         assert_eq!(
-            decode(&requested_only(vec![entry(name, dbus(code, payload))])?),
+            decode(&requested_with_hold(vec![entry(
+                name,
+                dbus(code, payload)
+            )])?),
             Ok(()),
             "{name}"
         );
@@ -634,15 +862,22 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
             dbus(2, integer(1))
         };
         assert_eq!(
-            decode(&requested_only(vec![entry(name, wrong)])?),
+            decode(&requested_with_hold(vec![entry(name, wrong)])?),
             Err(ProtocolError::InconsistentFields),
             "{name}"
         );
     }
     assert_eq!(
-        decode(&requested_only(vec![entry(
+        decode(&requested_with_hold(vec![entry(
             "RootImagePolicy",
             dbus(1, text("x"))
+        )])?),
+        Err(ProtocolError::InconsistentFields)
+    );
+    assert_eq!(
+        decode(&requested_with_hold(vec![entry(
+            "ExecStopPost",
+            dbus(8, Value::Array(Vec::new()))
         )])?),
         Err(ProtocolError::InconsistentFields)
     );
@@ -667,36 +902,28 @@ fn rqe1_rule_3_requested_codes_follow_the_table() -> TestResult {
 }
 
 #[test]
-fn rqe1_historical_decoder_can_read_names_outside_the_submission_table() -> TestResult {
+fn rqe1_rejects_names_outside_the_submission_table() -> TestResult {
     let empty = || Value::Array(Vec::new());
     for (name, code, payload) in [
         ("ExecStartPre", 8, empty()),
-        ("ExecStopPost", 8, empty()),
-        ("TimeoutStopUSec", 2, integer(1)),
         ("WorkingDirectory", 1, text("/work")),
     ] {
-        let historical = RequestedConfigurationEvidence::from_canonical_cbor(&requested_only(
-            vec![entry(name, dbus(code, payload))],
-        )?)?;
         assert_eq!(
-            RequestedConfigurationEvidence::new(historical.fields()),
+            decode(&requested_with_hold(vec![entry(
+                name,
+                dbus(code, payload)
+            )])?),
             Err(ProtocolError::InconsistentFields),
-            "{name} cannot be submitted by a new attempt"
+            "{name} cannot be decoded or submitted"
         );
     }
     for status in [0, 2] {
-        let requested = sorted(vec![entry("WorkingDirectory", dbus(1, text("/work")))])?;
-        let readback = sorted(vec![
-            entry("WorkingDirectory", dbus(1, text("/work"))),
-            entry("RootImagePolicy", dbus(1, text("root=verity"))),
-        ])?;
-        let historical = RequestedConfigurationEvidence::from_canonical_cbor(&record(
-            status,
-            Some(requested),
-            Some(readback),
-        )?)?;
+        let requested = with_hold_entries(vec![entry("WorkingDirectory", dbus(1, text("/work")))])?;
+        let mut readback = requested.clone();
+        readback.push(entry("RootImagePolicy", dbus(1, text("root=verity"))));
+        let readback = sorted(readback)?;
         assert_eq!(
-            RequestedConfigurationEvidence::new(historical.fields()),
+            decode(&record(status, Some(requested), Some(readback))?),
             Err(ProtocolError::InconsistentFields),
             "status {status} rejects an unlisted requested property"
         );
@@ -742,8 +969,13 @@ fn rqe1_hardening_and_stdio_properties_enforce_signatures() -> TestResult {
         ("StandardOutput", 1),
         ("StandardError", 1),
     ] {
-        let valid = dbus(code, payload_for_dbus_code(code));
-        let valid_bytes = requested_only(vec![entry(name, valid)])?;
+        let valid_payload = if name == "KillSignal" {
+            integer(9)
+        } else {
+            payload_for_dbus_code(code)
+        };
+        let valid = dbus(code, valid_payload);
+        let valid_bytes = requested_with_hold(vec![entry(name, valid)])?;
         let decoded = RequestedConfigurationEvidence::from_canonical_cbor(&valid_bytes)?;
         assert_eq!(
             RequestedConfigurationEvidence::new(decoded.fields())?.canonical_bytes(),
@@ -754,26 +986,20 @@ fn rqe1_hardening_and_stdio_properties_enforce_signatures() -> TestResult {
         let wrong_code = if code == 2 { 1 } else { 2 };
         let invalid = dbus(wrong_code, payload_for_dbus_code(wrong_code));
         for status in [0, 2, 3] {
-            let requested = vec![entry(name, invalid.clone())];
+            let requested = with_hold_entries(vec![entry(name, invalid.clone())])?;
             let readback = (status != 3)
                 .then(|| {
-                    sorted(vec![
-                        entry(name, invalid.clone()),
-                        entry("RootImagePolicy", dbus(1, text("root=verity"))),
-                    ])
+                    let mut list = requested.clone();
+                    list.push(entry("RootImagePolicy", dbus(1, text("root=verity"))));
+                    sorted(list)
                 })
                 .transpose()?;
             let bytes = record(status, Some(requested), readback)?;
-            if name.starts_with("Standard") {
-                assert_eq!(decode(&bytes), Err(ProtocolError::InconsistentFields));
-            } else {
-                let historical = RequestedConfigurationEvidence::from_canonical_cbor(&bytes)?;
-                assert_eq!(
-                    RequestedConfigurationEvidence::new(historical.fields()),
-                    Err(ProtocolError::InconsistentFields),
-                    "status {status} rejects a wrong submission signature for {name}"
-                );
-            }
+            assert_eq!(
+                decode(&bytes),
+                Err(ProtocolError::InconsistentFields),
+                "status {status} rejects a wrong submission signature for {name}"
+            );
         }
     }
     Ok(())
@@ -784,36 +1010,60 @@ pub(super) fn with_terminal_hold(
     service_type: &str,
 ) -> RequestedConfigurationEvidenceFields {
     let mut fields = fields.clone();
-    for properties in [&mut fields.requested, &mut fields.readback]
-        .into_iter()
-        .flatten()
-    {
-        let path = "/.pigloros/release-launcher";
-        properties.retain(|property| {
-            !matches!(
-                property.name.as_str(),
-                "SystemCallErrorNumber" | "KillSignal"
-            )
-        });
-        properties.extend([
-            property("SystemCallErrorNumber", DbusValue::I32(1)),
-            property("KillSignal", DbusValue::I32(9)),
-            property("Type", DbusValue::String(service_type.to_owned())),
-            property(
-                "ExecStopPost",
-                DbusValue::Commands(vec![(
-                    path.to_owned(),
-                    strings(&[path, "terminal-hold"]),
-                    true,
-                )]),
-            ),
-            property("TimeoutStopUSec", DbusValue::U64(60_000_000)),
-        ]);
-        properties.sort_by(|left, right| {
-            (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name))
-        });
+    if let Some(existing) = fields.requested.as_ref() {
+        let mut requested = required_properties();
+        for previous in existing {
+            if let Some(property) = requested
+                .iter_mut()
+                .find(|property| property.name == previous.name)
+            {
+                *property = previous.clone();
+            } else {
+                requested.push(previous.clone());
+            }
+        }
+        set_terminal_hold_values(&mut requested, service_type);
+        sort_properties(&mut requested);
+        fields.requested = Some(requested);
+    }
+    if let Some(existing) = fields.readback.as_ref() {
+        let mut readback = fields.requested.as_deref().map_or_else(
+            || readback_properties(&required_properties()),
+            readback_properties,
+        );
+        for previous in existing {
+            if let Some(property) = readback
+                .iter_mut()
+                .find(|property| property.name == previous.name)
+            {
+                *property = previous.clone();
+            } else {
+                readback.push(previous.clone());
+            }
+        }
+        set_terminal_hold_values(&mut readback, service_type);
+        sort_properties(&mut readback);
+        fields.readback = Some(readback);
     }
     fields
+}
+
+fn set_terminal_hold_values(properties: &mut [DbusProperty], service_type: &str) {
+    let launcher = "/.pigloros/release-launcher";
+    for property in properties {
+        property.value = match property.name.as_str() {
+            "Type" => DbusValue::String(service_type.to_owned()),
+            "SystemCallErrorNumber" => DbusValue::I32(1),
+            "KillSignal" => DbusValue::I32(9),
+            "ExecStopPost" => DbusValue::Commands(vec![(
+                launcher.to_owned(),
+                strings(&[launcher, "terminal-hold"]),
+                true,
+            )]),
+            "TimeoutStopUSec" => DbusValue::U64(60_000_000),
+            _ => property.value.clone(),
+        };
+    }
 }
 
 pub(super) fn shorten_stop_timeout_readback(
@@ -832,27 +1082,23 @@ pub(super) fn shorten_stop_timeout_readback(
 }
 
 #[test]
-fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> TestResult {
+fn rqe1_terminal_hold_requires_an_exact_request() -> TestResult {
     use RequestedConfigurationStatus as Status;
     let fields = with_terminal_hold(&vector_a_fields(), "exec");
-    let accepted = RequestedConfigurationEvidence::new_systemd(&fields)?;
+    let accepted = RequestedConfigurationEvidence::new(&fields)?;
     assert_eq!(
-        RequestedConfigurationEvidence::from_systemd_canonical_cbor(accepted.canonical_bytes())?,
+        RequestedConfigurationEvidence::from_canonical_cbor(accepted.canonical_bytes())?,
         accepted
     );
     assert_eq!(
-        RequestedConfigurationEvidence::new(accepted.fields()),
-        Err(ProtocolError::InconsistentFields)
-    );
-    assert_eq!(
-        RequestedConfigurationEvidence::new_systemd(&vector_a_fields()),
+        RequestedConfigurationEvidence::new(&vector_a_fields()),
         Err(ProtocolError::InconsistentFields)
     );
 
     let mut mismatch = fields.clone();
     shorten_stop_timeout_readback(&mut mismatch)?;
     assert_eq!(
-        RequestedConfigurationEvidence::new_systemd(&mismatch),
+        RequestedConfigurationEvidence::new(&mismatch),
         Err(ProtocolError::InconsistentFields)
     );
     mismatch.status = Status::Mismatch;
@@ -862,12 +1108,13 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
         ..fields.clone()
     };
     for request in [fields, mismatch, unavailable] {
-        RequestedConfigurationEvidence::new_systemd(&request)?;
+        RequestedConfigurationEvidence::new(&request)?;
         for name in [
             "ExecStopPost",
             "TimeoutStopUSec",
             "SystemCallErrorNumber",
             "KillSignal",
+            "MemoryMax",
         ] {
             let mut missing = request.clone();
             missing
@@ -876,12 +1123,22 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
                 .ok_or("request")?
                 .retain(|property| property.name != name);
             assert_eq!(
-                RequestedConfigurationEvidence::new_systemd(&missing),
+                RequestedConfigurationEvidence::new(&missing),
                 Err(ProtocolError::InconsistentFields)
             );
         }
+        let launcher = "/.pigloros/release-launcher";
         for (name, value) in [
+            ("ExecStopPost", DbusValue::U64(1)),
             ("ExecStopPost", DbusValue::Commands(Vec::new())),
+            (
+                "ExecStopPost",
+                DbusValue::Commands(vec![(
+                    launcher.to_owned(),
+                    strings(&[launcher, "terminal-hold"]),
+                    false,
+                )]),
+            ),
             ("TimeoutStopUSec", DbusValue::U64(59_999_999)),
             ("SystemCallErrorNumber", DbusValue::I32(2)),
             ("SystemCallErrorNumber", DbusValue::U64(1)),
@@ -896,7 +1153,7 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
                 .ok_or("request property")?
                 .value = value;
             assert_eq!(
-                RequestedConfigurationEvidence::new_systemd(&changed),
+                RequestedConfigurationEvidence::new(&changed),
                 Err(ProtocolError::InconsistentFields)
             );
         }
@@ -914,14 +1171,16 @@ fn rqe1_terminal_hold_requires_the_systemd_profile_and_an_exact_request() -> Tes
             .ok_or("readback property")?
             .value = value;
         assert_eq!(
-            RequestedConfigurationEvidence::new_systemd(&changed),
+            RequestedConfigurationEvidence::new(&changed),
             Err(ProtocolError::InconsistentFields)
         );
     }
 
     let not_requested = RequestedConfigurationEvidence::from_canonical_cbor(&unhex(RQE1_B)?)?;
-    let systemd = RequestedConfigurationEvidence::new_systemd(not_requested.fields())?;
-    assert_eq!(systemd.canonical_bytes(), not_requested.canonical_bytes());
+    assert_eq!(
+        RequestedConfigurationEvidence::new(not_requested.fields())?.canonical_bytes(),
+        not_requested.canonical_bytes()
+    );
     Ok(())
 }
 
@@ -957,15 +1216,15 @@ fn vector_c_fields() -> RequestedConfigurationEvidenceFields {
     }
 }
 
-/// RQE1-C with every entry named `name` in the list at `list` (5 requested,
-/// 6 readback) replaced by `value`, or removed when it is `None`.
 fn vector_c_with(
     status: u64,
     list: usize,
     name: &str,
     value: Option<&Value>,
 ) -> TestResult<Vec<u8>> {
-    super::oracle::edit(&unhex(RQE1_C)?, |fields| {
+    let base =
+        RequestedConfigurationEvidence::new(&with_terminal_hold(&vector_c_fields(), "exec"))?;
+    super::oracle::edit(base.canonical_bytes(), |fields| {
         fields[4] = integer(status);
         let Value::Array(entries) = &mut fields[list] else {
             return Err("property list".into());
@@ -983,28 +1242,31 @@ fn vector_c_with(
 
 #[test]
 fn rqe1_c_vector_decodes_and_encodes_byte_for_byte() -> TestResult {
-    let bytes = unhex(RQE1_C)?;
-    let decoded = RequestedConfigurationEvidence::from_canonical_cbor(&bytes)?;
-    assert_eq!(decoded.fields(), &vector_c_fields());
-    assert_eq!(decoded.digest().to_vec(), unhex(RQE1_C_DIGEST)?);
     assert_eq!(
-        RequestedConfigurationEvidence::new(&vector_c_fields())?.canonical_bytes(),
-        bytes.as_slice()
+        decode(&unhex(RQE1_C)?),
+        Err(ProtocolError::InconsistentFields)
     );
-    rejects_every_retyped_node(&bytes, decode)
+    let held_c = with_terminal_hold(&vector_c_fields(), "exec");
+    let encoded = RequestedConfigurationEvidence::new(&held_c)?;
+    let decoded = RequestedConfigurationEvidence::from_canonical_cbor(encoded.canonical_bytes())?;
+    assert_eq!(decoded.fields(), &held_c);
+    rejects_every_retyped_node(encoded.canonical_bytes(), decode)
 }
 
 #[test]
 fn rqe1_r10_rule_3_code_10_names_only_the_stdio_descriptors() -> TestResult {
     for name in ["StandardInput", "ExtraFileDescriptors", "Unfixed"] {
         assert_eq!(
-            decode(&requested_only(vec![entry(name, dbus(10, Value::Null))])?),
+            decode(&requested_with_hold(vec![entry(
+                name,
+                dbus(10, Value::Null)
+            )])?),
             Err(ProtocolError::InconsistentFields),
             "{name}"
         );
     }
     assert_eq!(
-        decode(&requested_only(vec![entry(
+        decode(&requested_with_hold(vec![entry(
             "StandardOutputFileDescriptor",
             dbus(10, integer(1))
         )])?),

@@ -1109,6 +1109,13 @@ class ProducerShellTests(unittest.TestCase):
         self.assertIn(self.TIMING + " real\n", stderr)
         self.assertNotIn("forged", stderr)
 
+    def test_the_first_quarantine_line_survives_a_flood_of_later_lines(self):
+        quarantine = "[    1.000000] host pos-sandboxd[7]: lifecycle quarantine: attempt 01 cleanup Some(refused)"
+        case, stderr = self.timing_case(
+            'if [[ $1 != --sync ]]; then echo "' + quarantine + '"; seq 1 3000 | awk \'{ printf "line %d\\n", $1 }\'; fi')
+        self.assertEqual(stderr.splitlines().count(quarantine), 1)
+        self.assertEqual({path.name for path in case.iterdir()}, self.case_files())
+
     def test_a_timing_line_is_not_repeated_in_the_journal_tail(self):
         case, stderr = self.timing_case(
             'if [[ $1 != --sync ]]; then echo "' + self.TIMING + ' a"; echo "' + self.TIMING

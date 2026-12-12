@@ -6,9 +6,7 @@ use crate::{
     AdmittedRuntimeKey, AttemptLimitEventSource, CgroupRoot, KeyFileRuntimeSigner, ObservedUnit,
     TransientServiceUnitName,
 };
-use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidenceProfile, ExecutionReleaseFields, SandboxExecutionMode,
-};
+use pos_reference::sandbox_provider_protocol::{ExecutionReleaseFields, SandboxExecutionMode};
 use std::io::Write as _;
 use std::os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _};
 use std::path::Path;
@@ -25,8 +23,17 @@ pub(crate) const INVOCATION: [u8; 16] = [0x20; 16];
 pub(crate) const EXIT_CODE: u8 = 1;
 pub(crate) const SIGNALLED: u8 = 2;
 
+pub(crate) fn require_held(state: TerminalHelperState) -> TestResult<VerifiedTerminalHelper> {
+    match state {
+        TerminalHelperState::Held(helper) => Ok(helper),
+        TerminalHelperState::Pending => Err("the stop-post helper is still pending".into()),
+        TerminalHelperState::Ended => Err("the stop-post helper has ended".into()),
+    }
+}
+
 #[derive(Default)]
 struct Manager {
+    unit_path: &'static str,
     escalation: Arc<Escalation>,
     subscribed: Arc<AtomicBool>,
     main_kill_attempted: Arc<Notify>,
@@ -34,11 +41,22 @@ struct Manager {
     main_kill_failed: Arc<Notify>,
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
+    lose_cgroup_kill_control: Arc<std::sync::Mutex<Option<CgroupKillLoss>>>,
     stall_main_kill: Arc<AtomicBool>,
+    stall_stop: Arc<AtomicBool>,
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
     unpin_calls: Arc<AtomicUsize>,
     fail_unpin: Arc<AtomicBool>,
+}
+
+impl Manager {
+    fn with_unit_path(unit_path: &'static str) -> Self {
+        Self {
+            unit_path,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -53,13 +71,22 @@ impl Manager {
         self.subscribed.store(true, Ordering::Release);
     }
 
-    fn stop_unit(&self, name: &str, mode: &str) -> fdo::Result<OwnedObjectPath> {
+    fn get_unit(&self, name: &str) -> fdo::Result<OwnedObjectPath> {
+        require_attempt(name)?;
+        OwnedObjectPath::try_from(self.unit_path)
+            .map_err(|error| fdo::Error::Failed(error.to_string()))
+    }
+
+    async fn stop_unit(&self, name: &str, mode: &str) -> fdo::Result<OwnedObjectPath> {
         require_attempt(name)?;
         if mode != "replace" {
             return Err(fdo::Error::InvalidArgs(mode.to_owned()));
         }
         self.stop_calls.fetch_add(1, Ordering::AcqRel);
         self.stopped.notify_one();
+        if self.stall_stop.load(Ordering::Acquire) {
+            std::future::pending::<()>().await;
+        }
         OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/1")
             .map_err(|error| fdo::Error::Failed(error.to_string()))
     }
@@ -86,6 +113,16 @@ impl Manager {
                     std::future::pending::<()>().await;
                 }
                 if self.fail_main_kill.load(Ordering::Acquire) {
+                    if let Some(loss) = self
+                        .lose_cgroup_kill_control
+                        .lock()
+                        .ok()
+                        .and_then(|mut loss| loss.take())
+                    {
+                        loss.control_pid.store(0, Ordering::Release);
+                        std::fs::remove_file(loss.control)
+                            .map_err(|error| fdo::Error::Failed(error.to_string()))?;
+                    }
                     self.main_kill_failed.notify_one();
                     Err(fdo::Error::Failed("injected main kill failure".to_owned()))
                 } else {
@@ -245,10 +282,30 @@ impl SettledResultGate {
             .map_err(std::io::Error::other)?;
         Ok(())
     }
+
+    pub(crate) fn release(&self) {
+        self.hold.store(false, Ordering::Release);
+        self.released.notify_one();
+    }
+}
+
+/// On the injected main-kill failure the cgroup loses its kill control and no
+/// process is held, so the next cgroup kill is a whole-cgroup kill that fails.
+struct CgroupKillLoss {
+    control: std::path::PathBuf,
+    control_pid: Arc<AtomicU32>,
 }
 
 struct TimeoutSettings {
     stop_usec: u64,
+}
+
+impl TimeoutSettings {
+    const fn default_stop() -> Self {
+        Self {
+            stop_usec: 60_000_000,
+        }
+    }
 }
 
 impl Service {
@@ -436,7 +493,9 @@ pub(crate) struct FixtureProcesses {
     main_kill_failed: Arc<Notify>,
     main_kill_calls: Arc<AtomicUsize>,
     fail_main_kill: Arc<AtomicBool>,
+    lose_cgroup_kill_control: Arc<std::sync::Mutex<Option<CgroupKillLoss>>>,
     stall_main_kill: Arc<AtomicBool>,
+    stall_stop: Arc<AtomicBool>,
     phase: Phase,
     stopped: Arc<Notify>,
     stop_calls: Arc<AtomicUsize>,
@@ -484,6 +543,7 @@ impl FixtureProcesses {
                 status.signal(),
                 Some(rustix::process::Signal::KILL.as_raw())
             );
+            self.control_pid.store(0, Ordering::Release);
             // A post-retirement read would get this changed count. Only now is
             // the cgroup empty and the same unit free to report a settled state.
             std::fs::write(self.cgroup_file("pids.events.local"), b"max 1\n")?;
@@ -508,6 +568,27 @@ impl FixtureProcesses {
         self.finish_after_retirement(false, limit).await
     }
 
+    pub(crate) async fn wait_for_stop_call(&self, limit: Duration) -> std::io::Result<()> {
+        tokio::time::timeout(limit, self.stopped.notified())
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    pub(crate) async fn wait_for_main_kill_attempt(&self, limit: Duration) -> std::io::Result<()> {
+        tokio::time::timeout(limit, self.main_kill_attempted.notified())
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    pub(crate) async fn wait_for_abort_kill(&self, limit: Duration) -> std::io::Result<()> {
+        tokio::time::timeout(limit, self.escalation.requested.notified())
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
     pub(crate) async fn await_failed_kill_fallback(&self, limit: Duration) -> std::io::Result<()> {
         tokio::time::timeout(limit, async {
             self.main_kill_attempted.notified().await;
@@ -516,14 +597,6 @@ impl FixtureProcesses {
         })
         .await
         .map_err(std::io::Error::other)
-    }
-
-    pub(crate) async fn exit_payload_after_failed_kill(
-        &mut self,
-        limit: Duration,
-    ) -> std::io::Result<()> {
-        self.await_failed_kill_fallback(limit).await?;
-        self.finish_after_retirement(false, limit).await
     }
 
     pub(crate) fn helper_is_running(&mut self) -> std::io::Result<bool> {
@@ -538,12 +611,25 @@ impl FixtureProcesses {
         self.keep_populated = true;
     }
 
+    pub(crate) fn lose_cgroup_kill_control_when_main_kill_fails(&self) {
+        if let Ok(mut control) = self.lose_cgroup_kill_control.lock() {
+            *control = Some(CgroupKillLoss {
+                control: self.cgroup_file("cgroup.kill"),
+                control_pid: Arc::clone(&self.control_pid),
+            });
+        }
+    }
+
     pub(crate) fn fail_main_kill(&self) {
         self.fail_main_kill.store(true, Ordering::Release);
     }
 
     pub(crate) fn stall_main_kill(&self) {
         self.stall_main_kill.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stall_stop(&self) {
+        self.stall_stop.store(true, Ordering::Release);
     }
 
     pub(crate) fn exit_with(&self, kind: u8) {
@@ -567,7 +653,22 @@ impl FixtureProcesses {
     }
 
     pub(crate) fn settle_for_custody(&self) {
+        self.control_pid.store(0, Ordering::Release);
         self.phase.settled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn finish_before_helper_observation(&mut self) -> std::io::Result<()> {
+        self.exit_payload()?;
+        self.helper.0.kill()?;
+        assert_eq!(
+            self.helper.0.wait()?.signal(),
+            Some(rustix::process::Signal::KILL.as_raw())
+        );
+        self.control_pid.store(0, Ordering::Release);
+        self.phase.settled.store(true, Ordering::Release);
+        std::fs::write(self.cgroup_file("pids.events.local"), b"max 1\n")?;
+        std::fs::write(self.cgroup_file("cgroup.procs"), b"")?;
+        std::fs::write(self.cgroup_file("cgroup.events"), b"populated 0\n")
     }
 
     pub(crate) fn timeout_after_settle(&self) {
@@ -578,10 +679,6 @@ impl FixtureProcesses {
 
     pub(crate) fn hide_stop_post_helper(&self) {
         self.control_pid.store(0, Ordering::Release);
-    }
-
-    pub(crate) fn control_pid_reads(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.control_pid_reads)
     }
 
     pub(crate) fn control_pid_gate(&self) -> Arc<ControlPidGate> {
@@ -597,7 +694,10 @@ impl FixtureProcesses {
     }
 
     pub(crate) fn cgroup_kill_requested(&self) -> std::io::Result<bool> {
-        std::fs::read(self.cgroup_file("cgroup.kill")).map(|bytes| bytes == b"1")
+        match std::fs::read(self.cgroup_file("cgroup.kill")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            read => read.map(|bytes| bytes == b"1"),
+        }
     }
 
     pub(crate) fn cgroup_empty(&self) -> std::io::Result<bool> {
@@ -710,7 +810,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     let control_pid_reads = Arc::new(AtomicUsize::new(0));
     let control_pid_gate = Arc::new(ControlPidGate::default());
     let result_gate = Arc::new(SettledResultGate::new());
-    let peer = Manager::default();
+    let peer = Manager::with_unit_path(UNIT);
     let escalation = Arc::clone(&peer.escalation);
     let subscribed = Arc::clone(&peer.subscribed);
     let main_kill_attempted = Arc::clone(&peer.main_kill_attempted);
@@ -718,7 +818,9 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
     let main_kill_failed = Arc::clone(&peer.main_kill_failed);
     let main_kill_calls = Arc::clone(&peer.main_kill_calls);
     let fail_main_kill = Arc::clone(&peer.fail_main_kill);
+    let lose_cgroup_kill_control = Arc::clone(&peer.lose_cgroup_kill_control);
     let stall_main_kill = Arc::clone(&peer.stall_main_kill);
+    let stall_stop = Arc::clone(&peer.stall_stop);
     let stopped = Arc::clone(&peer.stopped);
     let stop_calls = Arc::clone(&peer.stop_calls);
     let unpin_calls = Arc::clone(&peer.unpin_calls);
@@ -735,9 +837,7 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
         control_pid_gate: Arc::clone(&control_pid_gate),
         result_gate: Arc::clone(&result_gate),
         phase: phase.clone(),
-        settings: TimeoutSettings {
-            stop_usec: 60_000_000,
-        },
+        settings: TimeoutSettings::default_stop(),
     };
     let (server, connection) = peer_connections(|server| {
         server
@@ -789,7 +889,9 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
             main_kill_failed,
             main_kill_calls,
             fail_main_kill,
+            lose_cgroup_kill_control,
             stall_main_kill,
+            stall_stop,
             phase,
             stopped,
             stop_calls,
@@ -854,7 +956,7 @@ async fn terminal_capture_waits_for_the_control_pid_to_exec_the_admitted_launche
         }
     );
     gate_result?;
-    let helper = helper?.ok_or("the admitted helper was not observed after exec")?;
+    let helper = require_held(helper?)?;
     helper.capture(cutoff).await?.retire(cutoff).await?;
     assert_eq!(
         processes.helper.0.wait()?.signal(),
@@ -879,11 +981,16 @@ async fn a_successful_payload_with_a_helper_that_never_execs_times_out_closed() 
         .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
         .await;
     match observed {
-        Err(TerminalCaptureError::Deadline) => {
+        Err(TerminalCaptureError::Deadline) | Ok(TerminalHelperState::Pending) => {
             assert!(processes.control_pid_reads.load(Ordering::Acquire) > 0);
         }
         Err(error) => return Err(format!("unexpected helper failure: {error}").into()),
-        Ok(_) => return Err("a helper that never execs cannot be admitted for capture".into()),
+        Ok(TerminalHelperState::Held(_)) => {
+            return Err("a helper that never execs cannot be admitted for capture".into());
+        }
+        Ok(TerminalHelperState::Ended) => {
+            return Err("a live helper cannot be reported as ended".into());
+        }
     }
     Ok(())
 }
@@ -945,7 +1052,7 @@ async fn assert_not_alone(
         began.elapsed(),
         observed
             .as_ref()
-            .map(Option::is_some)
+            .map(|state| matches!(state, TerminalHelperState::Held(_)))
             .map_err(ToString::to_string)
     );
 }
@@ -962,10 +1069,11 @@ async fn unreadable_terminal_counters_forfeit_the_capture() -> TestResult {
     } = terminal_fixture(INVOCATION, false).await?;
     processes.exit_payload()?;
     let cutoff = Instant::now() + CUTOFF;
-    let helper = manager
-        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-        .await?
-        .ok_or("the terminal helper was not observed")?;
+    let helper = require_held(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await?,
+    )?;
     std::fs::remove_file(processes.cgroup_file("pids.events.local"))?;
     assert!(matches!(
         helper.capture(cutoff).await,
@@ -988,7 +1096,6 @@ async fn a_qualified_start_requires_a_running_witness_before_release() -> TestRe
         processes,
         ..
     } = terminal_fixture([0x22; 16], true).await?;
-    let started = started.with_profile_for_test(AttemptEvidenceProfile::SystemdTerminalHold);
     let unbound_root = tempfile::tempdir()?;
     let unbound = cgroup_fixture(unbound_root.path(), processes.helper.0.id(), &started)?;
     assert!(matches!(
@@ -1043,14 +1150,11 @@ async fn the_verified_helper_is_retired_and_emptiness_requires_another_observati
     } = terminal_fixture(INVOCATION, false).await?;
     let cutoff = Instant::now() + CUTOFF;
     let lease = || manager.terminal_helper(&started, &cgroup, &attempt, &release, cutoff);
-    assert!(
-        lease().await?.is_none(),
-        "the payload still holds its pidfd"
-    );
+    assert!(matches!(lease().await?, TerminalHelperState::Pending));
     processes.exit_payload()?;
     let pid = processes.helper.0.id();
     let membership = processes.cgroup_file("cgroup.procs");
-    let helper = lease().await?.ok_or("the helper was not observed")?;
+    let helper = require_held(lease().await?)?;
     std::fs::write(&membership, format!("{pid}\n{}\n", std::process::id()))?;
     assert!(matches!(
         helper.capture(cutoff).await,
@@ -1060,9 +1164,7 @@ async fn the_verified_helper_is_retired_and_emptiness_requires_another_observati
     ));
     assert!(processes.helper.0.try_wait()?.is_none());
     std::fs::write(membership, format!("{pid}\n"))?;
-    let helper = lease()
-        .await?
-        .ok_or("the helper was not observed after the recheck")?;
+    let helper = require_held(lease().await?)?;
     let retired = helper.capture(cutoff).await?.retire(cutoff).await?;
     assert_eq!(
         retired
@@ -1118,10 +1220,12 @@ async fn the_helper_lease_requires_the_released_invocation_cgroup_and_unit() -> 
             .await,
         Err(TerminalCaptureError::ReleasedInvocation)
     ));
-    assert!(manager
-        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-        .await?
-        .is_none());
+    assert!(matches!(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await?,
+        TerminalHelperState::Pending
+    ));
     Ok(())
 }
 
@@ -1147,10 +1251,11 @@ async fn leased_settling(settled_invocation: [u8; 16]) -> TestResult<Leased> {
     } = terminal_fixture(settled_invocation, false).await?;
     processes.exit_payload()?;
     let cutoff = Instant::now() + CUTOFF;
-    let helper = manager
-        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-        .await?
-        .ok_or("the helper was not observed")?;
+    let helper = require_held(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await?,
+    )?;
     Ok(Leased {
         helper,
         processes,
@@ -1449,10 +1554,12 @@ async fn a_unit_settled_before_the_helper_lease_has_no_helper() -> TestResult {
     processes.exit_payload()?;
     processes.settle_for_custody();
     let cutoff = Instant::now() + CUTOFF;
-    assert!(manager
-        .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
-        .await?
-        .is_none());
+    assert!(matches!(
+        manager
+            .terminal_helper(&started, &cgroup, &attempt, &release, cutoff)
+            .await?,
+        TerminalHelperState::Ended
+    ));
     Ok(())
 }
 

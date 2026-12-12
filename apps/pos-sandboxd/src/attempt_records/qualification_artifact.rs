@@ -33,38 +33,34 @@ impl RetainedResponse {
         let wire = self.response();
         let unit =
             TransientServiceUnitName::from_attempt_id(records.termination().fields().attempt_id);
-        let qualification = records.qualification.as_ref();
-        let ready = qualification
-            .and_then(|qualification| qualification.ready())
+        let ready = self
+            .qualification
+            .ready()
             .map(|ready| ready.to_canonical_cbor().ok())
             .map_or(Some(None), |encoded| encoded.map(Some));
-        let (unit, ready) = present(
-            unit.ok()
-                .zip(qualification)
-                .zip(ready)
-                .map(|((unit, _), ready)| (unit, ready)),
-        )?;
-        let fixed = [
-            ("agr1", wire.grant),
-            ("rqe1", records.requested().canonical_bytes()),
-            ("koe1", records.observed().canonical_bytes()),
-            ("tme2", records.termination().canonical_bytes()),
-            ("spr1", wire.receipt),
-            ("spy1", wire.result),
-        ]
-        .into_iter()
-        .map(|(name, bytes)| (name.to_owned(), bytes.to_vec()));
-        let audit = wire
-            .audit
-            .iter()
-            .enumerate()
-            .map(|(index, frame)| (format!("sau1-{index}"), frame.clone()));
-        let release = wire
-            .release
-            .map(|release| ("release1".to_owned(), release.to_vec()));
-        let ready = ready.map(|ready| ("ready1".to_owned(), ready));
-        let entries = fixed.chain(audit).chain(release).chain(ready).collect();
-        Ok((unit.attempt_component().to_owned(), entries))
+        present(unit.ok().zip(ready)).map(|(unit, ready)| {
+            let fixed = [
+                ("agr1", wire.grant),
+                ("rqe1", records.requested().canonical_bytes()),
+                ("koe1", records.observed().canonical_bytes()),
+                ("tme2", records.termination().canonical_bytes()),
+                ("spr1", wire.receipt),
+                ("spy1", wire.result),
+            ]
+            .into_iter()
+            .map(|(name, bytes)| (name.to_owned(), bytes.to_vec()));
+            let audit = wire
+                .audit
+                .iter()
+                .enumerate()
+                .map(|(index, frame)| (format!("sau1-{index}"), frame.clone()));
+            let release = wire
+                .release
+                .map(|release| ("release1".to_owned(), release.to_vec()));
+            let ready = ready.map(|ready| ("ready1".to_owned(), ready));
+            let entries = fixed.chain(audit).chain(release).chain(ready).collect();
+            (unit.attempt_component().to_owned(), entries)
+        })
     }
 }
 
