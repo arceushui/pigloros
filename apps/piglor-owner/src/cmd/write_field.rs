@@ -25,6 +25,8 @@ use crate::host::bridge;
 use crate::session::Session;
 use crate::subject::{self, Signer};
 
+const RETRY_IDENTITY_CONTEXT: &str = "pigloros/owner-write-field-retry/v1";
+
 /// The subject, Timeline, epoch and value of one field write.
 struct Target<'a> {
     subject: EntityId,
@@ -107,7 +109,7 @@ fn append(
         .ok()
         .and_then(|_| latest(seams.store, target).ok())
         .and_then(|predecessor| {
-            if already_current(seams.store, keys, target, predecessor) {
+            if already_current(seams.store, keys, target) {
                 Some(())
             } else {
                 append_owner_subject_field(
@@ -133,6 +135,9 @@ fn append(
 
 /// Whether the field's latest value, when there is one, is the plaintext.
 ///
+/// The decrypted value is compared in constant time and wiped when the
+/// comparison ends.
+///
 /// A failed read counts as not current, which is deliberate: the append is
 /// bound to the correct predecessor, so the worst case is one more identical
 /// Event after a transient read failure.
@@ -140,19 +145,15 @@ fn already_current(
     store: &mut QualifiedSqliteStoreV1,
     keys: &SubjectKeyringV1,
     target: &Target<'_>,
-    predecessor: Option<EventId>,
 ) -> bool {
-    predecessor
-        .and_then(|_| {
-            read_value(
-                store,
-                keys,
-                (target.timeline, target.subject),
-                target.selector,
-            )
-            .ok()
-        })
-        .is_some_and(|stored| stored.as_slice() == target.plaintext)
+    read_value(
+        store,
+        keys,
+        (target.timeline, target.subject),
+        target.selector,
+    )
+    .ok()
+    .is_some_and(|stored| same_bytes(&stored, target.plaintext))
 }
 
 /// The latest value of the field, which is `None` before the first one.
@@ -171,29 +172,51 @@ fn latest(
 
 /// The identity under which a retry of the same write is recognized.
 ///
-/// It covers the subject, the tag, the predecessor (a marker when there is
-/// none) and the plaintext, each of variable length behind a fixed-width length.
-/// The plaintext passes through the hasher, which is wiped before it drops; the
-/// stack copies the compiler may make of it cannot be wiped.
+/// It is a domain-separated derivation over the subject, the tag, the
+/// predecessor (a marker when there is none) and the plaintext, each of variable
+/// length behind a fixed-width big-endian length. The plaintext passes through
+/// the hasher, which is wiped before it drops; the stack copies the compiler may
+/// make of it cannot be wiped.
 fn retry_identity(target: &Target<'_>, predecessor: Option<EventId>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = blake3::Hasher::new_derive_key(RETRY_IDENTITY_CONTEXT);
     hasher.update(&target.subject.inner().to_bytes());
-    hasher.update(&length(target.tag.len()));
+    hasher.update(&[low_byte(target.tag.len())]);
     hasher.update(target.tag.as_bytes());
     hasher.update(&predecessor.map_or([0; 17], |event| {
         let mut marked = [1; 17];
         marked[1..].copy_from_slice(&event.inner().to_bytes());
         marked
     }));
-    hasher.update(&length(target.plaintext.len()));
+    hasher.update(&low_u32_be(target.plaintext.len()));
     hasher.update(target.plaintext);
     let identity = *hasher.finalize().as_bytes();
     hasher.zeroize();
     identity
 }
 
-fn length(bytes: usize) -> [u8; 4] {
-    u32::try_from(bytes).unwrap_or(u32::MAX).to_le_bytes()
+/// The low byte of a length; the registered tags are far shorter than 256.
+const fn low_byte(length: usize) -> u8 {
+    let [.., low] = length.to_be_bytes();
+    low
+}
+
+/// The low four big-endian bytes of a length; the input limit keeps plaintext
+/// lengths far below 2^32.
+const fn low_u32_be(length: usize) -> [u8; 4] {
+    let [.., one, two, three, four] = length.to_be_bytes();
+    [one, two, three, four]
+}
+
+/// Whether two byte strings are equal, without an early exit on the content.
+///
+/// Only the content comparison is constant-time; the length is not hidden.
+fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0_u8, |difference, (one, other)| difference | (one ^ other))
+            == 0
 }
 
 #[cfg(test)]

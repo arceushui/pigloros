@@ -94,6 +94,10 @@ name = "community_trust_bytes_public"
 required-features = ["test-support"]
 
 [[test]]
+name = "counterfactual_fork_steps_public"
+required-features = ["test-support"]
+
+[[test]]
 name = "counterfactual_suffix_public"
 required-features = ["test-support"]
 
