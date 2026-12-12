@@ -11,10 +11,7 @@ pub enum LedgerError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("toml parse error in {path}: {reason}")]
-    Toml {
-        path: String,
-        reason: String,
-    },
+    Toml { path: String, reason: String },
     #[error("invalid prediction: {0}")]
     InvalidPrediction(String),
     #[error("invalid resolution: {0}")]

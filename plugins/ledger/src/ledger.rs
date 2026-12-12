@@ -11,12 +11,8 @@ use crate::{
 /// A non-fatal exclusion reported alongside the fold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LedgerWarning {
-    MissingOsfLink {
-        prediction_id: String,
-    },
-    UnsafeOsfLink {
-        prediction_id: String,
-    },
+    MissingOsfLink { prediction_id: String },
+    UnsafeOsfLink { prediction_id: String },
 }
 
 impl fmt::Display for LedgerWarning {
