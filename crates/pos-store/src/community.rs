@@ -128,9 +128,10 @@ pub use pass_install::{
 #[cfg(target_os = "linux")]
 pub use pass_pipeline::{
     CommunityAssembledPassV1, CommunityDrivenPassV1, CommunityFinishBatchSuppliedV1,
-    CommunityFinishCandidateV1, CommunityFinishMemberSuppliedV1, CommunityFinishSuppliedV1,
-    CommunityPassMemberSuppliedV1, CommunityPassMintedSuppliedV1,
-    CommunityPassObservationSuppliedV1, CommunityPassRunFactsV1, CommunityPassSuppliedV1,
+    CommunityFinishCandidateV1, CommunityFinishCommitSuppliedV1, CommunityFinishCommitV1,
+    CommunityFinishMemberSuppliedV1, CommunityFinishSuppliedV1, CommunityPassMemberSuppliedV1,
+    CommunityPassMintedSuppliedV1, CommunityPassObservationSuppliedV1, CommunityPassRunFactsV1,
+    CommunityPassSuppliedV1,
 };
 #[cfg(target_os = "linux")]
 #[cfg(any(test, feature = "test-support"))]

@@ -56,7 +56,7 @@ use super::pass_commit::{
     build_commit_records, CommunityCommitFactsV1, CommunityCommitRecordNameV1,
     CommunityCommitRecordsV1,
 };
-use super::pass_record::{CommunityPassRecordV1, CommunityPassStatusV1};
+use super::pass_record::{CommunityPassRecordV1, CommunityPassStatusV1, CommunityReservedPassV1};
 use super::pass_writer::{CommunityCommitInputV1, CommunityStagedCommitV1};
 use super::private_hash::private_digest;
 use super::quarantine::CommunityQuarantineContextV1;
@@ -299,24 +299,17 @@ impl MemoryCommunityDomainV1 {
         if call.batch.coordinates() != (pass_key.timeline(), pass_key.generation()) {
             return Err(Error::InvalidBinding);
         }
-        let mut decision_rows = call.authority.execute_rows.clone();
-        decision_rows.extend_from_slice(&call.authority.source_rows);
-        decision_rows.push(metadata.row);
         let records = build_commit_records(
             seal,
-            &CommunityCommitFactsV1 {
-                store_incarnation: self.store_incarnation,
-                reservation: reserved.reservation,
-                sealed_result_digest: result.digest(),
-                selected_head_digest: result.as_input().candidate_head_digest,
-                dependency_bundle_digest: result.as_input().dependency_bundle_digest,
-                inventory_generation: self.inventory_generation,
-                decision_rows,
-                current_view_digest: call.view.digest(),
-                recipient_identity_digest: call.authority.recipient_identity_digest,
-                clock_bound: call.authority.clock_bound,
-                generation_horizon_micros: reserved.generation_horizon_micros,
-            },
+            &self.commit_facts(
+                reserved,
+                (
+                    result.digest(),
+                    result.as_input().candidate_head_digest,
+                    result.as_input().dependency_bundle_digest,
+                ),
+                (&call.authority, call.view, metadata.row),
+            ),
             call.batch.records(),
             call.names,
         )?;
@@ -357,6 +350,35 @@ impl MemoryCommunityDomainV1 {
             evidence_not_after_micros: reserved.reservation.evidence_not_after_micros,
             leaf_grants: leaf_grants(&call.authority.execute_rows),
         })
+    }
+
+    /// The facts the Commit's records derive from.
+    pub(super) fn commit_facts(
+        &self,
+        reserved: &CommunityReservedPassV1,
+        (sealed_result_digest, selected_head_digest, dependency_bundle_digest): (Hash, Hash, Hash),
+        (authority, view, metadata_row): (
+            &CommunityCommitAuthorityV1,
+            &CommunityCurrentViewV1,
+            CommunityDecisionRowV1,
+        ),
+    ) -> CommunityCommitFactsV1 {
+        let mut decision_rows = authority.execute_rows.clone();
+        decision_rows.extend_from_slice(&authority.source_rows);
+        decision_rows.push(metadata_row);
+        CommunityCommitFactsV1 {
+            store_incarnation: self.store_incarnation,
+            reservation: reserved.reservation,
+            sealed_result_digest,
+            selected_head_digest,
+            dependency_bundle_digest,
+            inventory_generation: self.inventory_generation,
+            decision_rows,
+            current_view_digest: view.digest(),
+            recipient_identity_digest: authority.recipient_identity_digest,
+            clock_bound: authority.clock_bound,
+            generation_horizon_micros: reserved.generation_horizon_micros,
+        }
     }
 
     /// The presented view is the one the domain would read now: T, G, the
@@ -756,7 +778,8 @@ fn check_effects(
     let facts = [
         effects.graph == rederived.graph,
         effects.host_tick == rederived.host_tick,
-        expected_head_ref(call, record, (records, current)) == Some(effects.head_ref),
+        expected_head_ref(call.plaintexts.member_progress, record, (records, current))
+            == Some(effects.head_ref),
     ];
     if facts.iter().all(|fact| *fact) {
         Ok(())
@@ -768,8 +791,8 @@ fn check_effects(
 /// The head ref the Commit leaves: the first roster member's state revision
 /// the Commit mints when that member is invoked, and the current head ref
 /// otherwise.
-fn expected_head_ref(
-    call: &CommunityPassCommitCallV1<'_>,
+pub(super) fn expected_head_ref(
+    member_progress: &[&[u8]],
     record: &CommunityPassRecordV1,
     (records, current): (
         &CommunityCommitRecordsV1,
@@ -782,8 +805,7 @@ fn expected_head_ref(
         .first()
         .filter(|member| member.roster_index == 0)
         .map_or(current, |member| {
-            call.plaintexts
-                .member_progress
+            member_progress
                 .iter()
                 .filter_map(|progress| {
                     CommunityMemberProgressV1::from_canonical_cbor(progress).ok()

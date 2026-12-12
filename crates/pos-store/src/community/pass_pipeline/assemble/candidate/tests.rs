@@ -89,7 +89,7 @@ fn progress_rows(finish: &CommunityFinishCandidateV1<'_>) -> Fallible<Vec<(Hash,
 }
 
 /// The omissions the test gives the member at roster position `at`.
-fn omissions_at(at: usize) -> CommunityAnnotationOmissionsV1 {
+pub(in crate::community) fn omissions_at(at: usize) -> CommunityAnnotationOmissionsV1 {
     CommunityAnnotationOmissionsV1::none().with_reason(
         [
             CommunityAnnotationOmissionV1::InvalidClaim,
@@ -153,7 +153,7 @@ fn output(at: u8) -> CommunityPassWorkerOutputV1 {
 }
 
 /// The CSC1 digest of the state `output(at)` carries.
-fn state_digest_of(at: usize) -> Fallible<Hash> {
+pub(in crate::community) fn state_digest_of(at: usize) -> Fallible<Hash> {
     let out = output(u8::try_from(at)?);
     let content = CommunityStateContentV1::new(out.state_schema_digest, out.state.as_slice())?
         .to_canonical_cbor();
@@ -653,7 +653,7 @@ fn the_candidate_builders_refusals_are_returned() -> TestResult {
     })
 }
 
-static ITEMS: [[CommunityAnnotationCandidateV1<'static>; 1]; 2] = [
+pub(in crate::community) static ITEMS: [[CommunityAnnotationCandidateV1<'static>; 1]; 2] = [
     [CommunityAnnotationCandidateV1 {
         guest_index: 0,
         claim_bytes: b"first",
