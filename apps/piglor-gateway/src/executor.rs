@@ -35,8 +35,8 @@ use pos_core::{
     OwnTracksIngressStore,
 };
 use pos_runtime::{
-    ErasureExecutionHostV1, ErasureHostStatusV1, HumanActionAdmissionErrorV1, HumanActionReceiptV1,
-    PluginRegistry,
+    ErasureExecutionHostV1, ErasureHostStatusV1, ErasureReadSenderV1, HumanActionAdmissionErrorV1,
+    HumanActionReceiptV1, PluginRegistry,
 };
 use pos_store::{
     ForkAdmissionAuthoritySessionV1, ForkDeliveryClaimOutcomeV1, ForkDeliveryClaimV1,
@@ -60,6 +60,7 @@ mod action_admission;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` in lib.rs.
 pub mod consent_history;
+mod consent_read;
 
 use action_admission::GatewayActionAdmission;
 use consent_history::{ConsentCatchUp, ConsentHistoryCommand};
@@ -771,10 +772,28 @@ impl ExecutorStore {
         host_operation: impl FnOnce(&mut ErasureExecutionHostV1) -> Result<T, ErasureHostErrorV1>,
         store_operation: impl FnOnce(&mut dyn EventStore) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
+        self.execute_mapped(host_operation, store_operation, host_error_to_core)
+    }
+
+    /// [`Self::execute`] for a host read inside the fenced consent snapshot.
+    fn execute_fenced<T>(
+        &mut self,
+        host_operation: impl FnOnce(&mut ErasureExecutionHostV1) -> consent_read::FencedReadV1<T>,
+        store_operation: impl FnOnce(&mut dyn EventStore) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        self.execute_mapped(host_operation, store_operation, consent_read::core_error)
+    }
+
+    fn execute_mapped<T, E>(
+        &mut self,
+        host_operation: impl FnOnce(&mut ErasureExecutionHostV1) -> Result<T, E>,
+        store_operation: impl FnOnce(&mut dyn EventStore) -> Result<T, CoreError>,
+        host_error: impl FnOnce(E) -> CoreError,
+    ) -> Result<T, CoreError> {
         #[cfg(not(test))]
         let _ = store_operation;
         match self {
-            Self::Host(host, _) => host_operation(host).map_err(host_error_to_core),
+            Self::Host(host, _) => host_operation(host).map_err(host_error),
             #[cfg(test)]
             Self::Generic(store) => store_operation(store.as_mut()),
             #[cfg(test)]
@@ -785,9 +804,8 @@ impl ExecutorStore {
     fn protected_logical_head(&mut self, timeline: TimelineId) -> Result<Seq, CoreError> {
         match self {
             Self::Host(host, _) => host
-                .read_sender()
-                .and_then(|mut sender| sender.protected_logical_head(timeline))
-                .map_err(host_error_to_core),
+                .read_fenced(|sender| sender.protected_logical_head(timeline))
+                .map_err(consent_read::core_error),
             #[cfg(test)]
             Self::Generic(store) => store.logical_head(timeline),
             #[cfg(test)]
@@ -3461,9 +3479,9 @@ fn execute_root_count_command(
 ) {
     send_store_result(
         reply,
-        state.store.execute(
+        state.store.execute_fenced(
             |host| {
-                host.read_sender().and_then(|mut sender| {
+                host.read_fenced(|sender| {
                     sender.client_root_timeline_count_bounded(maximum, host_roots)
                 })
             },
@@ -3516,18 +3534,14 @@ fn execute_read_page_command(
 ) {
     let result = match &mut state.store {
         ExecutorStore::Host(host, _) => host
-            .read_sender()
-            .and_then(|mut sender| {
+            .read_fenced(|sender| {
                 sender.read_bounded_at_generation(timeline, range, bounds, expected_generation)
             })
             .map(|(events, generation)| ProtectedReadPage {
                 events,
                 generation: Some(generation),
             })
-            .map_err(|error| match error {
-                ErasureHostErrorV1::StaleGeneration => StoreExecutorError::StaleGeneration,
-                error => StoreExecutorError::Store(host_error_to_core(error)),
-            }),
+            .map_err(consent_read::executor_error),
         #[cfg(test)]
         ExecutorStore::Generic(store) => store
             .read_bounded(timeline, range, bounds)
@@ -3774,6 +3788,13 @@ fn open_action_fence(
         .or_else(|error| refused_action_fence(host, timeline, error))
 }
 
+/// The Timelines the host records.
+pub(super) fn sender_timelines(
+    sender: &mut ErasureReadSenderV1<'_>,
+) -> Result<Vec<Timeline>, ErasureHostErrorV1> {
+    sender.timelines()
+}
+
 /// Type a refused fence for a Timeline outside the classified inventory as
 /// its stable not-found error; any other refusal keeps its own error.
 ///
@@ -3789,9 +3810,8 @@ fn refused_action_fence(
     let not_found = ActionCommandError::Executor(StoreExecutorError::Store(
         CoreError::TimelineNotFound(timeline),
     ));
-    host.read_sender()
-        .and_then(|mut sender| sender.timelines())
-        .map_err(host_action_error)
+    host.read_fenced(sender_timelines)
+        .map_err(fenced_action_error)
         .map(|timelines| {
             timelines
                 .iter()
@@ -3996,6 +4016,10 @@ fn reauthorize_action(
 
 fn host_action_error(error: ErasureHostErrorV1) -> ActionCommandError {
     ActionCommandError::Executor(StoreExecutorError::Store(host_error_to_core(error)))
+}
+
+fn fenced_action_error(error: consent_read::FencedReadErrorV1) -> ActionCommandError {
+    ActionCommandError::Executor(StoreExecutorError::Store(consent_read::core_error(error)))
 }
 
 fn execute_append_consent_revocation_command_from_command(
