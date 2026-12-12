@@ -105,6 +105,12 @@ class Refinements(unittest.TestCase):
                 decision("Edit", file_path="/r/a.rs", old_string="", new_string=text), "deny", text
             )
 
+    def test_raw_byte_string_does_not_hide_comment(self) -> None:
+        for text in ('let x = br"\\"; // ADR-5', 'let x = cr#"a\\"#; // ADR-5'):
+            self.assertEqual(
+                decision("Edit", file_path="/r/a.rs", old_string="", new_string=text), "deny", text
+            )
+
     def test_raw_string_body_and_lifetimes_are_not_comments(self) -> None:
         for text in ('let s = r#"// ADR-5"#;', "fn a<'a>(x: &'a str) {}", "*ticket1 = 3;"):
             self.assertIsNone(

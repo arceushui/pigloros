@@ -56,7 +56,11 @@ def skip_literal(line: str, index: int) -> int:
             return index + 3
         return index
     raw = RAW_STRING.match(line, index) if char == "r" else None
-    if raw and (index == 0 or not (line[index - 1].isalnum() or line[index - 1] == "_")):
+    if raw:
+        start = index - 1 if index > 0 and line[index - 1] in "bc" else index
+        before = line[start - 1] if start > 0 else " "
+        raw = None if before.isalnum() or before == "_" else raw
+    if raw:
         end = line.find('"' + raw.group(1), raw.end())
         return end + 1 + len(raw.group(1)) if end != -1 else len(line)
     if char == '"':
@@ -75,7 +79,9 @@ def comment_text(line: str) -> str:
     """Return the comment part of a Rust line, ignoring `//` inside literals.
 
     A `/* ... */` comment is judged only on its opening line and on lines
-    that start with `*`.
+    that start with `*`. Lines are judged one at a time, so the inside of a
+    multi-line string is read as code, and a bare digit reference such as a
+    `#123` hex colour in a comment is denied; reword the comment.
     """
     if BLOCK_CONTINUATION.match(line):
         return line
