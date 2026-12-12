@@ -216,6 +216,14 @@ pub fn remote() -> TestResult<(SocketAddr, thread::JoinHandle<io::Result<Vec<u8>
     Ok((address, server))
 }
 
+/// A temporary directory on tmpfs where `/dev/shm` exists, as the registry's `/run`.
+///
+/// # Errors
+/// Returns a failure to create the directory.
+pub fn registry_tempdir() -> io::Result<tempfile::TempDir> {
+    tempfile::tempdir_in("/dev/shm").or_else(|_| tempfile::tempdir())
+}
+
 pub fn capture_store() -> TestResult<(tempfile::TempDir, Arc<NetworkCaptureStore>)> {
     let root = tempfile::tempdir()?;
     let store = NetworkCaptureStore::open(&File::open(root.path())?)?;

@@ -430,7 +430,7 @@ mod cases {
 
     /// A private runtime tree and the registry over it.
     fn registry_tree() -> TestResult<(tempfile::TempDir, SystemdAttemptRegistry)> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::test_fixtures::registry_tempdir()?;
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
         for child in ["registry", "attempts"] {
             fs::create_dir(directory.path().join(child))?;
