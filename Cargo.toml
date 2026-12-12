@@ -87,7 +87,7 @@ zeroize = "1.9"
 httparse = { version = "=1.10.1", default-features = false }
 base64 = { version = "=0.23.1", default-features = false }
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 # ADR-110 Windows shim; non-Windows consumers do not inherit this dependency.
 windows = { version = "=0.62.2", default-features = false, features = ["std"] }
 webview2-com = "=0.39.1"
@@ -138,7 +138,7 @@ proptest = "1"
 tempfile = "3"
 # Component text fixtures for the community Plugin host tests; the same
 # wasm-tools release (wasmparser 0.258) that builds the guest fixtures.
-wat = "=1.263.0"
+wat = "=1.264.0"
 wit-parser = { version = "=0.264.0", default-features = false }
 jsonschema = { version = "=0.65.0", default-features = false }
 
