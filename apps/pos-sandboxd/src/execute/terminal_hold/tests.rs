@@ -221,7 +221,7 @@ impl SupervisorScenario {
         ..Self::STANDARD
     };
     const RESULT_RELEASED_IN_THE_EXTENSION: Self = Self {
-        capture: CaptureObservation::ReleaseSettledResultAfter(Duration::from_millis(420)),
+        capture: CaptureObservation::ReleaseSettledResultAfter(Duration::from_millis(400)),
         cleanup_grace: Duration::from_millis(760),
         attempt_limit: Duration::from_secs(5),
         ..Self::STANDARD
