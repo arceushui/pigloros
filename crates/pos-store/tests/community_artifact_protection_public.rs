@@ -12,7 +12,8 @@ use pos_core::community_lifecycle::{
     CommunityArtifactKindV1 as Kind, CommunityArtifactOperationV1 as Operation,
     CommunityArtifactPurposeV1 as Purpose, CommunityCopyHolderV1, CommunityCopyStateV1,
     CommunityEncryptedEnvelopeV1, CommunityLifecycleErrorV1 as Error, CommunityMemberSlotsV1,
-    CommunityProtectedObjectV1, CommunityRecordKindsV1,
+    CommunityPassKeyV1, CommunityProtectedObjectV1, CommunityProtectionSizesV1,
+    CommunityRecordKindsV1,
 };
 use pos_core::{
     ArtifactChildEdgeV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactTransitionRuleV1,
@@ -481,22 +482,17 @@ fn protection_refuses_cohorts_it_cannot_serve() -> TestResult {
     Ok(())
 }
 
-/// ADR-129 revision 11, R11.3(2) and I109: the quoted COW1 and ARD1 sizes
-/// equal the sizes the real protector writes for a pass, a materialization
-/// and an initialization parent alike. Every protected record's COH1 names
-/// its own `ProtectArtifacts` control suboperation (§3), whatever its parent,
-/// so a template headed by the parent's CPK1 would fail this test.
-#[test]
-fn quoted_protection_sizes_equal_real_protected_records_for_every_parent() -> TestResult {
-    use pos_core::community_lifecycle::{CommunityPassKeyV1, CommunityProtectionSizesV1};
-    let sizes = CommunityProtectionSizesV1::new(timeline(), GENERATION)?;
-    let parents = [
-        Operation::Pass(CommunityPassKeyV1::new(timeline(), GENERATION, u64::MAX)?),
-        Operation::Control([0x4d; 16]),
-        Operation::Initialization([3; 16]),
-    ];
-    // 2,048 strictly ordered children, the ARD1 and CAR1 maximum.
-    let children: Vec<ArtifactChildEdgeV1> = (0..2048_u16)
+/// The cohorts every parent of the quoted-size tests protects under.
+const QUOTED_COHORTS: [(Purpose, Kind); 4] = [
+    (Purpose::ExecutionState, Kind::StateContent),
+    (Purpose::ExecutionState, Kind::ExecutionProvenance),
+    (Purpose::ReplayEvidence, Kind::ReplayReceiptOrRoot),
+    (Purpose::PresentationTrace, Kind::TraceAnnotation),
+];
+
+/// 2,048 strictly ordered children, the ARD1 and CAR1 maximum.
+fn maximum_children() -> Vec<ArtifactChildEdgeV1> {
+    (0..2048_u16)
         .map(|index| {
             let mut digest = [0x20; 32];
             digest[..2].copy_from_slice(&index.to_be_bytes());
@@ -507,37 +503,87 @@ fn quoted_protection_sizes_equal_real_protected_records_for_every_parent() -> Te
                 required: true,
             }
         })
-        .collect();
-    for parent in parents {
-        for (purpose, kind) in [
-            (Purpose::ExecutionState, Kind::StateContent),
-            (Purpose::ExecutionState, Kind::ExecutionProvenance),
-            (Purpose::ReplayEvidence, Kind::ReplayReceiptOrRoot),
-            (Purpose::PresentationTrace, Kind::TraceAnnotation),
-        ] {
-            let mut cohort = cohort(purpose, kind)?;
-            cohort.parent_operation = parent;
-            cohort.evidence_not_after_micros = u64::MAX / 2;
-            let mut protector = CommunityArtifactProtectorV1::provision(&SEAL, cohort)?;
-            // The R11.8 I109 ranges, where a CBOR length head widens.
-            for plaintext in [0_usize, 1, 1 << 20, 3 << 20] {
-                for count in [0, 1, 2048] {
-                    let record = protector.protect(
-                        kind,
-                        &vec![7; plaintext],
-                        evidence(&children[..count]),
-                    )?;
-                    assert_eq!(
-                        sizes.object_len(plaintext as u64, count as u64),
-                        record.object().len() as u64
-                    );
-                    assert_eq!(
-                        sizes.registration_len(count as u64),
-                        record.registration().canonical_cbor().len() as u64
-                    );
-                }
-            }
-        }
+        .collect()
+}
+
+fn provision_under(
+    parent: Operation,
+    purpose: Purpose,
+    kind: Kind,
+) -> Fallible<CommunityArtifactProtectorV1> {
+    let mut cohort = cohort(purpose, kind)?;
+    cohort.parent_operation = parent;
+    cohort.evidence_not_after_micros = u64::MAX / 2;
+    Ok(CommunityArtifactProtectorV1::provision(&SEAL, cohort)?)
+}
+
+fn assert_quoted_sizes_at_plaintext(
+    protector: &mut CommunityArtifactProtectorV1,
+    sizes: &CommunityProtectionSizesV1,
+    children: &[ArtifactChildEdgeV1],
+    kind: Kind,
+    plaintext: usize,
+) -> TestResult {
+    // The R11.8 I109 ranges, where a CBOR length head widens.
+    for count in [0, 1, 2048] {
+        let record = protector.protect(kind, &vec![7; plaintext], evidence(&children[..count]))?;
+        assert_eq!(
+            sizes.object_len(plaintext as u64, count as u64),
+            record.object().len() as u64
+        );
+        assert_eq!(
+            sizes.registration_len(count as u64),
+            record.registration().canonical_cbor().len() as u64
+        );
     }
     Ok(())
+}
+
+fn assert_quoted_sizes_for_cohort(
+    sizes: &CommunityProtectionSizesV1,
+    children: &[ArtifactChildEdgeV1],
+    parent: Operation,
+    purpose: Purpose,
+    kind: Kind,
+) -> TestResult {
+    let mut protector = provision_under(parent, purpose, kind)?;
+    for plaintext in [0_usize, 1, 1 << 20, 3 << 20] {
+        assert_quoted_sizes_at_plaintext(&mut protector, sizes, children, kind, plaintext)?;
+    }
+    Ok(())
+}
+
+fn assert_quoted_sizes_equal_real_records(parent: Operation) -> TestResult {
+    let sizes = CommunityProtectionSizesV1::new(timeline(), GENERATION)?;
+    let children = maximum_children();
+    for (purpose, kind) in QUOTED_COHORTS {
+        assert_quoted_sizes_for_cohort(&sizes, &children, parent, purpose, kind)?;
+    }
+    Ok(())
+}
+
+/// ADR-129 revision 11, R11.3(2) and I109: the quoted COW1 and ARD1 sizes
+/// equal the sizes the real protector writes for a pass, a materialization
+/// and an initialization parent alike. Every protected record's COH1 names
+/// its own `ProtectArtifacts` control suboperation (§3), whatever its parent,
+/// so a template headed by the parent's CPK1 would fail this test. One test
+/// per parent lets the harness run the three parents on separate threads.
+#[test]
+fn quoted_protection_sizes_equal_real_protected_records_for_a_pass_parent() -> TestResult {
+    assert_quoted_sizes_equal_real_records(Operation::Pass(CommunityPassKeyV1::new(
+        timeline(),
+        GENERATION,
+        u64::MAX,
+    )?))
+}
+
+#[test]
+fn quoted_protection_sizes_equal_real_protected_records_for_a_control_parent() -> TestResult {
+    assert_quoted_sizes_equal_real_records(Operation::Control([0x4d; 16]))
+}
+
+#[test]
+fn quoted_protection_sizes_equal_real_protected_records_for_an_initialization_parent() -> TestResult
+{
+    assert_quoted_sizes_equal_real_records(Operation::Initialization([3; 16]))
 }
