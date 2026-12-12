@@ -93,9 +93,12 @@ pub trait EnrollmentStore {
     ///
     /// # Errors
     /// Returns [`RegistrationError::Refused`] when the store refused before it
-    /// wrote anything, for example because the subject's root Timeline is no
-    /// longer the one that step 2 resolved; the adapter then runs P5 for the
-    /// attempt at once. Any other failure is
+    /// wrote anything, which the store reports when the subject's root
+    /// Timeline can no longer be resolved or is no longer the one that step 2
+    /// resolved; the adapter then runs P5 for the attempt at once. A root
+    /// mismatch found inside the store's own registration carries the same
+    /// fixed refusal as every other registry refusal, so it is not told apart
+    /// and counts as the failure below. Any other failure is
     /// [`RegistrationError::Unconfirmed`]: the adapter deletes nothing, and the
     /// staged artifacts and the record stay for P5 recovery at the next owner
     /// start.
