@@ -370,11 +370,16 @@ impl WorkerCommandV1 for RecoverConsentRevocationCommand {
 impl StoreExecutor {
     /// Re-drive the journal's `Pending` row under the authority's lease generation.
     ///
+    /// The exclusive authority fence must be held, so a recovered revocation
+    /// cannot commit while an admitted operation still decides on the pinned
+    /// consents; `_fence` is that proof.
+    ///
     /// # Errors
     /// Returns the readback, write or quarantine refusal, or the executor's failure.
     pub(crate) async fn recover_consent_revocation(
         &self,
         authority: ConsentAuthority,
+        _fence: &tokio::sync::OwnedRwLockWriteGuard<()>,
     ) -> Result<Recovered, StoreExecutorError> {
         submit!(self, |reply| super::Command::Action(Box::new(
             RecoverConsentRevocationCommand { authority, reply }

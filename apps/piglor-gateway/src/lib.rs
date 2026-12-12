@@ -3246,12 +3246,15 @@ impl Gateway {
     /// logical sequence committed by this revocation. A Gateway with an
     /// authorizer commits it under the exclusive authority fence, taken
     /// before the executor command, and recomposes the pinned consents
-    /// before releasing it.
+    /// before releasing it. The committed Event is returned even when the
+    /// recomposition fails: a stale pin fails closed on the next decision.
+    ///
+    /// The fence waits for every admitted operation, so a caller must not
+    /// hold an admitted operation permit while calling this: it would wait
+    /// forever on its own fence.
     ///
     /// # Errors
-    /// Returns a closed Timeline, fence, or bounded append error, or
-    /// [`GatewayError::AuthorizationEvidenceUnavailable`] when the pinned
-    /// consents cannot be recomposed after the append.
+    /// Returns a closed Timeline, fence, or bounded append error.
     pub async fn issue_consent_revocation(
         &self,
         timeline_id: &str,
@@ -3261,32 +3264,8 @@ impl Gateway {
         let event = self
             .issue_keyed_consent_revocation(timeline_id, revocation, None)
             .await?;
-        self.recompose_pinned_consents().await?;
+        self.recompose_pinned_consents().await.ok();
         Ok(event)
-    }
-
-    /// Re-drive the journal's `Pending` consent revocation under the
-    /// exclusive authority fence, taken before the executor command, and
-    /// recompose the pinned consents before releasing it.
-    ///
-    /// # Errors
-    /// Returns the executor's refusal, or
-    /// [`GatewayError::AuthorizationEvidenceUnavailable`] when the pinned
-    /// consents cannot be recomposed.
-    #[cfg(all(target_os = "linux", test))]
-    pub(crate) async fn recover_consent_revocation(
-        &self,
-    ) -> Result<
-        Option<pos_store::sqlite::consent_revocation_coordinator::ConsentRevocationResolutionV1>,
-        GatewayError,
-    > {
-        let _fence = self.exclusive_authority_fence().await;
-        let recovered = self
-            .store
-            .recover_consent_revocation(self.consent_authority.clone())
-            .await?;
-        self.recompose_pinned_consents().await?;
-        Ok(recovered)
     }
 
     /// The exclusive authority fence of the authorizer, when there is one.

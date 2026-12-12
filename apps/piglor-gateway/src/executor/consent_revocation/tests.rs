@@ -923,17 +923,27 @@ fn recover(world: &World, authority: &ConsentAuthority, pending: bool) -> StoreE
     ok(StoreExecutor::new_with_erasure_host(host, permit))
 }
 
+async fn held_fence() -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    Arc::new(tokio::sync::RwLock::new(())).write_owned().await
+}
+
 #[tokio::test]
 async fn recovery_redrives_the_pending_row_once() {
+    let fence = held_fence().await;
     let world = world();
     let authority = leased();
     let executor = recover(&world, &authority, true);
-    let first = executor.recover_consent_revocation(authority.clone()).await;
+    let first = executor
+        .recover_consent_revocation(authority.clone(), &fence)
+        .await;
     assert!(matches!(
         first,
         Ok(Some(ConsentRevocationResolutionV1::Committed { .. }))
     ));
-    let second = executor.recover_consent_revocation(authority.clone()).await;
+    let second = executor
+        .recover_consent_revocation(authority.clone(), &fence)
+        .await;
+    drop(fence);
     assert!(matches!(second, Ok(None)));
     assert!(executor.shutdown().await.is_ok());
     drop(executor);
@@ -943,16 +953,22 @@ async fn recovery_redrives_the_pending_row_once() {
 
 #[tokio::test]
 async fn recovery_needs_a_serving_leased_authority() {
+    let fence = held_fence().await;
     let world = world();
     let executor = recover(&world, &leased(), false);
-    let leaseless = executor.recover_consent_revocation(unshared()).await;
+    let leaseless = executor
+        .recover_consent_revocation(unshared(), &fence)
+        .await;
     assert!(matches!(
         leaseless,
         Err(StoreExecutorError::Store(CoreError::Storage(_)))
     ));
     let quarantined = leased();
     quarantined.quarantine(ConsentQuarantineCauseV1::Unknown);
-    let refused = executor.recover_consent_revocation(quarantined).await;
+    let refused = executor
+        .recover_consent_revocation(quarantined, &fence)
+        .await;
+    drop(fence);
     assert!(matches!(
         refused,
         Err(StoreExecutorError::Store(CoreError::ConsentAuthority(
@@ -965,8 +981,10 @@ async fn recovery_needs_a_serving_leased_authority() {
 
 #[tokio::test]
 async fn recovery_is_rejected_by_a_generic_store() {
+    let fence = held_fence().await;
     let generic = StoreExecutor::new(Box::new(MemoryStore::new()));
-    let rejected = generic.recover_consent_revocation(leased()).await;
+    let rejected = generic.recover_consent_revocation(leased(), &fence).await;
+    drop(fence);
     drop(generic);
     assert!(matches!(
         rejected,

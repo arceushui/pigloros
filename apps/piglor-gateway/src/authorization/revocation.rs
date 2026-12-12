@@ -55,7 +55,7 @@ pub enum ConsentRevocationOutcomeV1 {
 impl GatewayAuthorization {
     /// The pinned consents and the ID of the Principal whose leaf grant
     /// holds them.
-    pub(crate) fn principal_consents(&self) -> Option<(GatewayConsentsV1, [u8; 16])> {
+    fn principal_consents(&self) -> Option<(GatewayConsentsV1, [u8; 16])> {
         let pinned = self.pinned();
         let principal = pinned
             .view

@@ -4203,13 +4203,12 @@ mod tests {
 
     /// The revocation of the first consent of the Local Principal, at the
     /// fence its Timeline's head implies, with the Timeline's ID.
-    fn first_consent_revocation(
+    async fn first_consent_revocation(
+        gateway: &Gateway,
         authorization: &GatewayAuthorization,
         consent_ref: &Value,
     ) -> TestResult<(String, pos_core::ConsentRevokedV1)> {
-        let (consents, _) = authorization
-            .principal_consents()
-            .ok_or("the Principal binds consents")?;
+        let (consents, _) = gateway.current_consents(authorization).await?;
         let consent_ref = pos_core::EventId::from_ulid(Ulid::from_string(
             consent_ref.as_str().ok_or("a consent ref is text")?,
         )?);
@@ -4239,7 +4238,8 @@ mod tests {
         let (gateway, app) = consented_gateway(&path, &consented_provision()?)?;
         let consent = session_of(&app, actor).await?["consents"][0]["consent_ref"].clone();
         let authorization = gateway.authorization.clone().ok_or("an authorizer")?;
-        let (timeline, revocation) = first_consent_revocation(&authorization, &consent)?;
+        let (timeline, revocation) =
+            first_consent_revocation(&gateway, &authorization, &consent).await?;
         let fence_seq = revocation.fence_seq;
         let admitted = gateway
             .authorize_operation(GatewayOperationV1::CREATE_TIMELINE, Some(actor), None, None)
@@ -4271,34 +4271,78 @@ mod tests {
         Ok(())
     }
 
-    /// Recovery of a `Pending` revocation queued while an operation holds
-    /// the shared fence waits for it, then finds nothing pending.
-    #[cfg(target_os = "linux")]
+    /// The revocation endpoint queued while an operation holds the shared
+    /// fence waits for it, then records the revocation.
     #[tokio::test]
-    async fn recovery_waits_for_the_shared_fence() -> TestResult {
+    async fn the_revocation_endpoint_waits_for_the_shared_fence() -> TestResult {
         let directory = tempfile::tempdir()?;
         let path = sqlite_path(&directory)?;
         bind_local(&path)?;
         let actor = actor()?;
         let (gateway, app) = consented_gateway(&path, &consented_provision()?)?;
+        let consent = session_of(&app, actor).await?["consents"][0]["consent_ref"].clone();
         let authorization = gateway.authorization.clone().ok_or("an authorizer")?;
         let admitted = gateway
             .authorize_operation(GatewayOperationV1::CREATE_TIMELINE, Some(actor), None, None)
             .await?;
-        let recovering = tokio::spawn({
-            let gateway = gateway.clone();
-            async move { gateway.recover_consent_revocation().await }
+        let revoking = tokio::spawn({
+            let app = app.clone();
+            let consent = consent.clone();
+            async move { revoke_with(&app, actor, &consent, "waiting").await }
         });
         until_fence_queued(&authorization).await?;
         assert!(
-            !recovering.is_finished(),
-            "the recovery waits for the admitted operation"
+            !revoking.is_finished(),
+            "the revocation waits for the admitted operation"
         );
         drop(admitted);
-        assert!(matches!(recovering.await?, Ok(None)));
+        assert_eq!(revoking.await??.0, StatusCode::CREATED);
+        let (denied, problem) = create(&app, Some(actor)).await?;
+        assert_eq!(
+            (denied, problem["code"].clone()),
+            (StatusCode::FORBIDDEN, json!("revoked"))
+        );
         drop(authorization);
         gateway.shutdown().await?;
         drop((gateway, app));
+        Ok(())
+    }
+
+    /// A Principal that binds no consent has no pinned consents to
+    /// recompose, yet the committed revocation is still returned.
+    #[tokio::test]
+    async fn a_committed_revocation_is_returned_when_the_principal_binds_no_consent() -> TestResult
+    {
+        let served = served_store(&served_provision()?)?;
+        let timeline = served.gateway.create_timeline("consent-host", None).await?;
+        let policy = ConsentGrantPolicyV1 {
+            subject_id: EntityId::new(),
+            grantee_id: EntityId::new(),
+            purpose_digest: [0; 32],
+            modalities: pos_core::MODALITY_LOCATION,
+            min_geo_resolution: 0,
+            fork_permitted: false,
+            export_permitted: false,
+            retention_days: 0,
+            expiry_secs: 0,
+            grant_seq: 1,
+        };
+        let _token = served.gateway.record_grant_for_test(timeline.id(), &policy);
+        let event = served
+            .gateway
+            .issue_consent_revocation(
+                &timeline.id().to_string(),
+                pos_core::ConsentRevokedV1 {
+                    subject_id: policy.subject_id,
+                    grantee_id: policy.grantee_id,
+                    grant_seq: 1,
+                    fence_seq: 1,
+                },
+            )
+            .await?;
+        assert_eq!(event.seq.as_u64(), 1);
+        served.gateway.shutdown().await?;
+        drop(served);
         Ok(())
     }
 
