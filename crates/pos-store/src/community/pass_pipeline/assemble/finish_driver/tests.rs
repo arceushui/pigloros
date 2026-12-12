@@ -4,9 +4,9 @@
 use pos_core::community_lifecycle::{CommunityCurrentViewV1, CommunityLifecycleErrorV1 as Error};
 use pos_core::AuthorityTrustRootSealV1;
 
-use super::super::candidate::tests::{finishing, supplied};
+use super::super::candidate::tests::{finishing, supplied, HOST_TICK};
 use super::super::commit::tests::{authority, batch_of, view_of};
-use super::super::tests::REQUEST;
+
 use super::CommunityFinishCommitSuppliedV1;
 use crate::community::pass_publish::tests::{publication, OPERATION};
 use crate::community::pass_record::CommunityPassStatusV1;
@@ -58,7 +58,7 @@ fn a_driven_pass_is_sealed_and_committed_with_the_derived_effects() -> TestResul
             Some(CommunityPassStatusV1::Committed)
         );
         let state = domain.pass_states.get(&target()).ok_or("a state")?;
-        assert_eq!(state.committed_tick, REQUEST.tick);
+        assert_eq!(state.committed_tick, HOST_TICK);
         assert_eq!(state.graph, graph);
         assert!(state.closure.contains(&hash(0x91)));
         let selected = domain.agreed_view(target()).ok_or("an agreed head")?;
