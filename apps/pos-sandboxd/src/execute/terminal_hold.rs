@@ -60,6 +60,25 @@ struct TerminalRunWitness {
 
 type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Reports one settle step with the time left to `settle_by`, and hands
+/// the result back unchanged. Production carries nothing.
+fn settle_step<T, E>(
+    unit: &str,
+    step: &str,
+    settle_by: Instant,
+    result: Result<T, E>,
+) -> Result<T, E> {
+    #[cfg(feature = "test-support")]
+    crate::report(&format!(
+        "terminal-capture timing: unit {unit} settle {step} ok={} remaining {:?}",
+        result.is_ok(),
+        settle_by.saturating_duration_since(Instant::now())
+    ));
+    #[cfg(not(feature = "test-support"))]
+    let _ = (unit, step, settle_by);
+    result
+}
+
 #[derive(Default)]
 struct HelperWait {
     schedule: Option<TerminalDeadlines>,
@@ -569,8 +588,18 @@ impl SystemdTransientUnitTransport {
             watchdog_kill,
         } = captured;
         let settle_by = deadlines.handoff_cutoff(capture.retired_at, cutoff);
-        prove_stop_post_empty(&capture, cgroup, settle_by).await?;
-        let network = joined_acknowledged_network(settle_by, &mut workers.network).await?;
+        settle_step(
+            started.unit_name().as_str(),
+            "stop-post-empty",
+            settle_by,
+            prove_stop_post_empty(&capture, cgroup, settle_by).await,
+        )?;
+        let network = settle_step(
+            started.unit_name().as_str(),
+            "network",
+            settle_by,
+            joined_acknowledged_network(settle_by, &mut workers.network).await,
+        )?;
         workers.ended.send_replace(Some(true));
         let witness = TerminalRunWitness {
             invocation_id: cgroup.invocation_id(),
@@ -600,7 +629,12 @@ impl SystemdTransientUnitTransport {
     ) -> TerminalHoldOutcome {
         let unit = witness.invocation_id.map(|id| (started, id));
         let service = self.settled_result(unit, settle_by.into());
-        let (adapter, service) = by(settle_by, async { tokio::join!(adapter, service) }).await?;
+        let (adapter, service) = settle_step(
+            started.unit_name().as_str(),
+            "result",
+            settle_by,
+            by(settle_by, async { tokio::join!(adapter, service) }).await,
+        )?;
         let service = service?;
         let consistent = capture.basis.stop_post().map_or_else(
             || settled_without_stop_post(service.active_state(), service.stop_post().is_some()),
@@ -613,9 +647,13 @@ impl SystemdTransientUnitTransport {
             return Err(TerminalCaptureError::Changed);
         }
         let proof = timeout_proof(&capture, &service, witness.running_timeout)?;
-        by(settle_by, self.unpin(started.unit_name()))
-            .await
-            .and_then(|unpinned| unpinned.map_err(Into::into))?;
+        settle_step(
+            started.unit_name().as_str(),
+            "unpin",
+            settle_by,
+            by(settle_by, self.unpin(started.unit_name())).await,
+        )
+        .and_then(|unpinned| unpinned.map_err(Into::into))?;
         let resources = TerminalResources::new(
             Ok(capture.terminal),
             capture.work_after.map(Ok),

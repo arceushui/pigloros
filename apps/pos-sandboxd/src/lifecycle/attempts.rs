@@ -1709,6 +1709,12 @@ impl<I, R: RuntimeAttestationSigner + Sync> OwnedAttempt<'_, I, R> {
             .as_ref()
             .map_or(Cleaned::Unproved, |_| Cleaned::Proved);
         if matches!(cleaned, Cleaned::Unproved) {
+            #[cfg(feature = "test-support")]
+            crate::report(&format!(
+                "lifecycle quarantine: attempt {} cleanup {:?}",
+                crate::hex::lower_hex(&attempt_id),
+                cleanup.as_ref().err()
+            ));
             run.claim.lifecycle.quarantine();
         }
         let Run { mut claim, input } = run;
