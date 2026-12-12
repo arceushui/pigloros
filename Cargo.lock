@@ -5847,6 +5847,7 @@ dependencies = [
  "pos-crypto",
  "pos-plugin-release",
  "pos-reference",
+ "pos-state",
  "rustix 1.1.6",
  "serde",
  "serde_json",

@@ -50,7 +50,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pos_conformance::{
+use crate::{
     DigestSizeV1, DivergenceLocationKindV1, DivergenceMismatchKindV1, DivergenceReportV1,
     FollowOnMismatchV1, ReplayClaimV1, ReproducibilityClassV1,
 };

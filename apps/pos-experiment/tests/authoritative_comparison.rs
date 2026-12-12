@@ -3,15 +3,15 @@
 //! Public-interface tests for the ADR-062 Revision 8 slice R1 first-divergence
 //! comparator (#1218).
 
-use pos_conformance::{
-    DigestSizeV1, DivergenceLocationKindV1 as Location, DivergenceMismatchKindV1 as Kind,
-    DivergenceReportV1, FollowOnMismatchV1, ReplayClaimV1, ReproducibilityClassV1,
-};
-use pos_experiment::authoritative_comparison::{
+use pos_conformance::authoritative_comparison::{
     first_divergence_v1, AuthoritativeStreamV1, CheckpointDigestV1, ComparedDriverOutputV1,
     ComparedEventV1, DivergenceContextV1, DriverOutcomeV1, DriverOutputCoordinateV1,
     SchedulerSlotV1, TickBoundaryCoordinateV1, TimelinePositionV1, WorldCutArtifactCoordinateV1,
     MAX_FOLLOW_ON_COUNT_V1,
+};
+use pos_conformance::{
+    DigestSizeV1, DivergenceLocationKindV1 as Location, DivergenceMismatchKindV1 as Kind,
+    DivergenceReportV1, FollowOnMismatchV1, ReplayClaimV1, ReproducibilityClassV1,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

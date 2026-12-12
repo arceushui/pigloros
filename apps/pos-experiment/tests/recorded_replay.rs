@@ -9,6 +9,18 @@
 //! not call the execution step.
 
 use ed25519_dalek::{Signer, SigningKey};
+use pos_conformance::authoritative_comparison::{
+    AuthoritativeStreamV1, CheckpointDigestV1, ComparedEventV1, TickBoundaryCoordinateV1,
+    TimelinePositionV1,
+};
+use pos_conformance::recorded_replay::{
+    execute_recorded_replay_v1, ExportedTimelineMemberV1, RecordedReplayClosureV1,
+    RecordedReplayInputV1,
+};
+use pos_conformance::verification_execution::{
+    recomputation_closure_digest_v1, recorded_replay_closure_digest_v1,
+    trust_signature_evidence_v1, VerificationExecutionOutcomeV1,
+};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1,
     ArtifactClosureStatusV1, ArtifactRevocationStatusV1, DivergenceLocationKindV1,
@@ -25,18 +37,6 @@ use pos_core::{
     ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, Kind,
     Reducer, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, State,
     TimelineExport, TimelineId,
-};
-use pos_experiment::authoritative_comparison::{
-    AuthoritativeStreamV1, CheckpointDigestV1, ComparedEventV1, TickBoundaryCoordinateV1,
-    TimelinePositionV1,
-};
-use pos_experiment::recorded_replay::{
-    execute_recorded_replay_v1, ExportedTimelineMemberV1, RecordedReplayClosureV1,
-    RecordedReplayInputV1,
-};
-use pos_experiment::verification_execution::{
-    recomputation_closure_digest_v1, recorded_replay_closure_digest_v1,
-    trust_signature_evidence_v1, VerificationExecutionOutcomeV1,
 };
 use pos_runtime::{Driver, ObservationView, RuntimeError, StepOutput};
 use pos_state::ProjectionRegistry;

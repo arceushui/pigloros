@@ -1,7 +1,7 @@
 //! Shared machinery of the ADR-062 Revision 8 execution steps.
 //!
 //! [`crate::recorded_replay`] (slice R2, #1220) and
-//! [`crate::profile_recomputation`] (slice R3, #1221) share one result shape,
+//! `profile_recomputation` of the experiment host (slice R3, #1221) share one result shape,
 //! one refusal vocabulary, one `VRR1` sealing path and one digest scheme. The
 //! digest scheme is the accepted `RecordedReplay` scheme of the ADR-062
 //! Revision 8 note "Recorded Replay Digests" (2026-10-30, section 2); it is
@@ -55,7 +55,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use pos_conformance::{
+use crate::{
     preflight_verification_v1, ArtifactClosureStatusV1, DivergenceReportV1, ReplayClaimV1,
     ReproducibilityClassV1, SafeErrorCodeV1, TrustPolicySnapshotV1, TrustSignatureStatusV1,
     VerificationErrorV1, VerificationOutcomeV1, VerificationPreflightCoordinateV1,
@@ -137,11 +137,11 @@ pub struct VerificationExecutionOutcomeV1 {
 
 /// One closed refusal before or during execution.
 #[derive(Clone, Copy)]
-pub(crate) struct Refusal {
-    pub(crate) outcome: VerificationOutcomeV1,
-    pub(crate) replay_claim: ReplayClaimV1,
-    pub(crate) code: SafeErrorCodeV1,
-    pub(crate) coordinate: Option<VerificationPreflightCoordinateV1>,
+pub struct Refusal {
+    pub outcome: VerificationOutcomeV1,
+    pub replay_claim: ReplayClaimV1,
+    pub code: SafeErrorCodeV1,
+    pub coordinate: Option<VerificationPreflightCoordinateV1>,
 }
 
 /// The preflight's closure refusal, reported when a closure member is missing.
@@ -165,7 +165,8 @@ const fn missing_claim(claim: ReplayClaimV1) -> ReplayClaimV1 {
 }
 
 /// An `UnverifiableArtifactsMissing` refusal at `replay_claim`.
-pub(crate) const fn missing(claim: ReplayClaimV1) -> Refusal {
+#[must_use]
+pub const fn missing(claim: ReplayClaimV1) -> Refusal {
     Refusal {
         outcome: VerificationOutcomeV1::UnverifiableArtifactsMissing,
         replay_claim: missing_claim(claim),
@@ -175,7 +176,8 @@ pub(crate) const fn missing(claim: ReplayClaimV1) -> Refusal {
 }
 
 /// An `IncompatibleProfile` refusal.
-pub(crate) const fn incompatible(
+#[must_use]
+pub const fn incompatible(
     code: SafeErrorCodeV1,
     coordinate: VerificationPreflightCoordinateV1,
 ) -> Refusal {
@@ -189,7 +191,8 @@ pub(crate) const fn incompatible(
 
 /// A `ResourceLimitExceeded` refusal; the manifest `resource_limit` counts
 /// Events.
-pub(crate) const fn resource_limit_exceeded(claim: ReplayClaimV1) -> Refusal {
+#[must_use]
+pub const fn resource_limit_exceeded(claim: ReplayClaimV1) -> Refusal {
     Refusal {
         outcome: VerificationOutcomeV1::ResourceLimitExceeded,
         replay_claim: claim,
@@ -201,7 +204,8 @@ pub(crate) const fn resource_limit_exceeded(claim: ReplayClaimV1) -> Refusal {
 /// Map the preflight's first error to a refusal. A closure or provenance
 /// error is `UnverifiableArtifactsMissing`, a profile error is
 /// `IncompatibleProfile`, and every other code is `InvalidManifest`.
-pub(crate) const fn preflight_refusal(
+#[must_use]
+pub const fn preflight_refusal(
     error: VerificationPreflightErrorV1,
     declared_claim: ReplayClaimV1,
 ) -> Refusal {
@@ -240,7 +244,8 @@ pub(crate) const fn preflight_refusal(
 /// Run the unchanged preflight with `Incomplete` closure evidence and
 /// return its refusal; used when a closure member is missing. There is no
 /// licence coordinate (ADR-062 Revision 8, Q5).
-pub(crate) fn refuse_incomplete_closure(preflight: VerificationPreflightInputV1<'_>) -> Refusal {
+#[must_use]
+pub fn refuse_incomplete_closure(preflight: VerificationPreflightInputV1<'_>) -> Refusal {
     let declared_claim = preflight.manifest.replay_claim;
     let preflight = VerificationPreflightInputV1 {
         evidence: VerificationPreflightEvidenceV1 {
@@ -258,11 +263,15 @@ pub(crate) fn refuse_incomplete_closure(preflight: VerificationPreflightInputV1<
         })
 }
 
-/// Run the preflight for a complete member set whose composition is
-/// `closure_digest`. When it is not the request's `artifact_closure_digest`,
-/// the set is refused at `artifact_closure` with `DigestMismatch`, after any
-/// error the preflight reports at an earlier coordinate.
-pub(crate) fn preflight_bound_closure(
+/// Run the preflight for a complete member set composing `closure_digest`.
+///
+/// When it is not the request's `artifact_closure_digest`, the set is refused
+/// at `artifact_closure` with `DigestMismatch`, after any error the preflight
+/// reports at an earlier coordinate.
+///
+/// # Errors
+/// Returns the closed refusal of the preflight's first error.
+pub fn preflight_bound_closure(
     preflight: &VerificationPreflightInputV1<'_>,
     closure_digest: [u8; 32],
 ) -> Result<VerificationPreflightResultV1, Refusal> {
@@ -296,7 +305,10 @@ pub(crate) fn preflight_bound_closure(
 
 /// Admit only the listed reproducibility classes; any other class is
 /// `IncompatibleProfile` at `profile_class`.
-pub(crate) fn admit_class(
+///
+/// # Errors
+/// Returns the `IncompatibleProfile` refusal when the class is not listed.
+pub fn admit_class(
     admitted: VerificationPreflightResultV1,
     classes: &[ReproducibilityClassV1],
 ) -> Result<VerificationPreflightResultV1, Refusal> {
@@ -311,14 +323,18 @@ pub(crate) fn admit_class(
 }
 
 /// The number of Events, saturating at `u64::MAX`.
-pub(crate) fn event_count(events: &[Event]) -> u64 {
+pub fn event_count(events: &[Event]) -> u64 {
     u64::try_from(events.len()).unwrap_or(u64::MAX)
 }
 
 /// Fold `events` into `projections` from empty State and read its Snapshot
 /// under the registry's erasure fence; a denied fence is
 /// `UnverifiableArtifactsMissing`.
-pub(crate) fn rebuild_projections(
+///
+/// # Errors
+/// Returns the `UnverifiableArtifactsMissing` refusal when the erasure fence
+/// denies the Snapshot read.
+pub fn rebuild_projections(
     projections: &mut ProjectionRegistry,
     claim: ReplayClaimV1,
     timeline: TimelineId,
@@ -334,10 +350,14 @@ pub(crate) fn rebuild_projections(
 /// The authoritative stream of `events` and their Projection `snapshot`,
 /// addressed by `timeline_id`; `event_id` gives the Event id bytes the
 /// identity digest covers.
-pub(crate) fn authoritative_stream(
+///
+/// # Errors
+/// Returns the codec error when the Snapshot cannot be encoded as canonical
+/// CBOR.
+pub fn authoritative_stream<S: std::hash::BuildHasher>(
     timeline_id: [u8; 16],
     events: &[Event],
-    snapshot: &HashMap<String, StateRegistry>,
+    snapshot: &HashMap<String, StateRegistry, S>,
     event_id: impl Fn(&Event) -> [u8; 16],
 ) -> Result<AuthoritativeStreamV1, CoreError> {
     pos_crypto::canonical::encode(snapshot).map(|bytes| {
@@ -444,7 +464,7 @@ fn domain_hasher(domain: &[u8]) -> blake3::Hasher {
 }
 
 /// The identity fields every result of one run carries.
-pub(crate) struct ResultHeader {
+pub struct ResultHeader {
     request_digest: [u8; 32],
     manifest_digest: [u8; 32],
     execution_profile_digest: [u8; 32],
@@ -482,7 +502,8 @@ impl ResultHeader {
     /// The header of one run. `member_digest` is the artifact digest of the
     /// closure's primary member (the exported Timeline or the recomputation
     /// subject), when it is supplied.
-    pub(crate) fn new(
+    #[must_use]
+    pub fn new(
         preflight: &VerificationPreflightInputV1<'_>,
         member_digest: Option<[u8; 32]>,
         licence: Option<&[u8]>,
@@ -512,10 +533,10 @@ impl ResultHeader {
     }
 
     /// Seal a refusal: one closed first error and no comparison.
-    pub(crate) fn refuse(
-        &self,
-        refusal: Refusal,
-    ) -> Result<VerificationExecutionOutcomeV1, CoreError> {
+    ///
+    /// # Errors
+    /// Returns the codec error when the result cannot be sealed as a `VRR1`.
+    pub fn refuse(&self, refusal: Refusal) -> Result<VerificationExecutionOutcomeV1, CoreError> {
         self.seal(Verdict {
             outcome: refusal.outcome,
             replay_claim: refusal.replay_claim,
@@ -532,7 +553,10 @@ impl ResultHeader {
     /// Seal a run whose admitted claim cannot be exact: the actual result is
     /// recorded but never compared, so the outcome is
     /// `UnverifiableArtifactsMissing` with the admitted claim.
-    pub(crate) fn unverified(
+    ///
+    /// # Errors
+    /// Returns the codec error when the result cannot be sealed as a `VRR1`.
+    pub fn unverified(
         &self,
         replay_claim: ReplayClaimV1,
         actual: &AuthoritativeStreamV1,
@@ -555,7 +579,11 @@ impl ResultHeader {
 
     /// Compare the actual stream with the expected one: `VerifiedExact`, or
     /// `Diverged` with the `DVR1` of the first divergence.
-    pub(crate) fn compare(
+    ///
+    /// # Errors
+    /// Returns the codec error when the first divergence has a coordinate the
+    /// closed `DVR1` shape rejects or the result cannot be sealed as a `VRR1`.
+    pub fn compare(
         &self,
         replay_claim: ReplayClaimV1,
         expected: &AuthoritativeStreamV1,

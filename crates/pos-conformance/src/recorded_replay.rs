@@ -6,7 +6,7 @@
 //! expected authoritative stream through
 //! [`first_divergence_v1`](crate::authoritative_comparison::first_divergence_v1),
 //! and emits one sealed
-//! [`VerificationResultV1`](pos_conformance::VerificationResultV1). It takes
+//! [`VerificationResultV1`](crate::VerificationResultV1). It takes
 //! no Driver, provider or store: it invokes no Driver, contacts no provider
 //! and appends no Event.
 //!
@@ -64,9 +64,9 @@
 //! scheme documented in [`crate::verification_execution`]; Event payloads are
 //! compared as canonical bytes.
 //!
-//! [`preflight_verification_v1`]: pos_conformance::preflight_verification_v1
+//! [`preflight_verification_v1`]: crate::preflight_verification_v1
 
-use pos_conformance::{
+use crate::{
     ReplayClaimV1, ReproducibilityClassV1, SafeErrorCodeV1, VerificationOutcomeV1,
     VerificationPreflightCoordinateV1, VerificationPreflightInputV1,
 };
