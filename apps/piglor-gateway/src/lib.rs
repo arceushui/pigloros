@@ -1541,6 +1541,16 @@ fn gateway_action_registry_with(
     Ok(registry)
 }
 
+/// A new Gateway consent authority with its append permit, also bound to
+/// `host` so every protected read of the host runs in its consent snapshot.
+fn fenced_consent_authority(
+    host: &mut ErasureExecutionHostV1,
+) -> (ConsentAuthority, pos_core::ConsentAppendPermit) {
+    let (authority, permit) = ConsentAuthority::new_with_permit();
+    host.bind_consent_read_authority(authority.clone());
+    (authority, permit)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn serving_permit(authority: &ConsentAuthority) -> pos_core::ConsentAppendPermit {
@@ -1606,12 +1616,12 @@ fn fixture_action_registry_for_profile(
 
 #[cfg(test)]
 pub(crate) fn gateway_with_erasure_host_and_authorization(
-    host: ErasureExecutionHostV1,
+    mut host: ErasureExecutionHostV1,
     bodies: impl IntoIterator<Item = EntityId>,
     authorization: GatewayAuthorization,
 ) -> Result<Gateway, GatewayError> {
     let gate = host.containment_gate();
-    let (consent_authority, permit) = ConsentAuthority::new_with_permit();
+    let (consent_authority, permit) = fenced_consent_authority(&mut host);
     let store = executor::StoreExecutor::new_with_erasure_host(host, permit)?;
     let action_registry = fixture_action_registry_builder(bodies, Some(consent_authority.clone()))
         .map(|mut registry| {
@@ -2649,11 +2659,11 @@ impl Gateway {
     }
 
     fn with_empty_registry(
-        host: ErasureExecutionHostV1,
+        mut host: ErasureExecutionHostV1,
         protection: GatewayProtection,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
+        let (consent_authority, permit) = fenced_consent_authority(&mut host);
         let store = executor::StoreExecutor::new_with_erasure_host(host, permit)?;
         Self::from_host_components(
             store,
@@ -2685,13 +2695,28 @@ impl Gateway {
     /// refuses `authorization`, or a store or action-registry error if the
     /// recovered host or its declared output policy cannot be bound.
     pub fn new_with_erasure_host_and_authorization(
-        mut host: ErasureExecutionHostV1,
+        host: ErasureExecutionHostV1,
         bodies: impl IntoIterator<Item = EntityId>,
         authorization: GatewayAuthorization,
         mode: &mode_profile::GatewayModeBindingV1,
     ) -> Result<Self, GatewayError> {
+        Self::authorized_with_registry(host, authorization, mode, |consent_authority| {
+            gateway_action_registry_builder(
+                bodies,
+                Some(consent_authority),
+                mode.registration_profile_id(),
+            )
+        })
+    }
+
+    fn authorized_with_registry(
+        mut host: ErasureExecutionHostV1,
+        authorization: GatewayAuthorization,
+        mode: &mode_profile::GatewayModeBindingV1,
+        registry: impl FnOnce(ConsentAuthority) -> Result<PluginRegistry, pos_runtime::RuntimeError>,
+    ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
+        let (consent_authority, permit) = fenced_consent_authority(&mut host);
         let (store, authorization) = mode
             .bind_host_authorization(&mut host, authorization)
             .and_then(|authorization| {
@@ -2704,26 +2729,19 @@ impl Gateway {
             broadcast::channel(EVENT_BUS_CAPACITY).0,
             GatewayLimits::LOCAL_DEFAULT,
             false,
-            bind_action_registry_erasure_gate(
-                gateway_action_registry_builder(
-                    bodies,
-                    Some(consent_authority.clone()),
-                    mode.registration_profile_id(),
-                ),
-                gate,
-            ),
+            bind_action_registry_erasure_gate(registry(consent_authority.clone()), gate),
             consent_authority,
             GatewayProtection::Required(Some(Arc::new(authorization))),
         )
     }
 
     pub(crate) fn new_with_owntracks_erasure_host(
-        host: ErasureExecutionHostV1,
+        mut host: ErasureExecutionHostV1,
         owner_key: &OwnTracksOwnerKey,
         authorization: Option<GatewayAuthorization>,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
-        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
+        let (consent_authority, permit) = fenced_consent_authority(&mut host);
         let store =
             executor::StoreExecutor::new_with_owntracks_erasure_host(host, owner_key.0, permit)?;
         Self::from_host_components(
@@ -2741,13 +2759,13 @@ impl Gateway {
     }
 
     pub(crate) fn new_with_fork_admission_erasure_host(
-        host: ErasureExecutionHostV1,
+        mut host: ErasureExecutionHostV1,
         owntracks_owner_key: Option<&OwnTracksOwnerKey>,
         slot: executor::ForkAdmissionSlotV1,
         authorization: Option<GatewayAuthorization>,
     ) -> Result<(Self, executor::ForkAdmissionSubmitterV1), GatewayError> {
         let gate = host.containment_gate();
-        let (consent_authority, permit) = ConsentAuthority::new_with_permit();
+        let (consent_authority, permit) = fenced_consent_authority(&mut host);
         let (store, submitter) = executor::StoreExecutor::new_with_fork_admission_host(
             host,
             owntracks_owner_key.map(|key| key.0),
@@ -3257,6 +3275,7 @@ impl Gateway {
                 permit,
                 self.limits.max_events_per_timeline,
                 reservation,
+                self.consent_authority.clone(),
             )
             .await
         {
@@ -4831,6 +4850,107 @@ mod tests {
             }],
         )
         .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+    }
+
+    fn seed_root(host: &mut ErasureExecutionHostV1) -> pos_core::TimelineId {
+        let timeline = pos_core::TimelineId::new();
+        host.command_sender()
+            .and_then(|mut commands| commands.open_root_timeline(timeline, "probe"))
+            .test_ok();
+        timeline
+    }
+
+    async fn snapshot_read_outcomes(
+        gateway: &Gateway,
+        timeline: pos_core::TimelineId,
+    ) -> (bool, bool) {
+        let served = gateway.store.projection_head(timeline).await.is_ok();
+        gateway
+            .consent_authority
+            .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
+        let refused = matches!(
+            gateway.store.projection_head(timeline).await,
+            Err(executor::StoreExecutorError::Store(
+                CoreError::ConsentAuthority(_)
+            ))
+        );
+        (served, refused)
+    }
+
+    fn memory_host() -> ErasureExecutionHostV1 {
+        ErasureExecutionHostV1::open_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+        .test_ok()
+    }
+
+    #[tokio::test]
+    async fn the_harness_gateway_reads_inside_the_consent_snapshot() {
+        let mut host = memory_host();
+        let timeline = seed_root(&mut host);
+        let gateway = Gateway::unprotected_for_harness(host).test_ok();
+        assert_eq!(
+            snapshot_read_outcomes(&gateway, timeline).await,
+            (true, true)
+        );
+    }
+
+    fn shown<T, E: std::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
+        result.map_err(|error| format!("{error:?}"))
+    }
+
+    #[tokio::test]
+    async fn the_authorized_gateway_reads_inside_the_consent_snapshot() -> Result<(), String> {
+        let mut host = shown(ErasureExecutionHostV1::open_gateway_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        ))?;
+        let mode = crate::mode_profile::GatewayModeProfileIdV1::Local;
+        shown(crate::mode_profile::bind_test_store(
+            host.gateway_mode_binding(),
+            mode,
+        ))?;
+        let binding = crate::mode_profile::test_binding(mode, []);
+        let timeline = pos_core::TimelineId::new();
+        shown(
+            host.command_sender()
+                .and_then(|mut commands| commands.open_root_timeline(timeline, "probe")),
+        )?;
+        let gateway = shown(Gateway::authorized_with_registry(
+            host,
+            crate::authorization::test_sourced_authorization_for(EntityId::new()),
+            &binding,
+            |authority| {
+                super::fixture_action_registry_for_profile(
+                    [EntityId::new()],
+                    Some(authority),
+                    binding.registration_profile_id(),
+                )
+            },
+        ))?;
+        assert_eq!(
+            snapshot_read_outcomes(&gateway, timeline).await,
+            (true, true)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_owntracks_gateway_reads_inside_the_consent_snapshot() {
+        let mut host = ErasureExecutionHostV1::open_gateway_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+        .test_ok();
+        let timeline = seed_root(&mut host);
+        let gateway =
+            Gateway::new_with_owntracks_erasure_host(host, &OwnTracksOwnerKey([0; 32]), None)
+                .test_ok();
+        assert_eq!(
+            snapshot_read_outcomes(&gateway, timeline).await,
+            (true, true)
+        );
     }
 
     trait TestValueExt<T> {

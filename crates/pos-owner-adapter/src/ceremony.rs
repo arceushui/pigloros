@@ -3,7 +3,7 @@
 //!
 //! The ceremony functions open the adapter, build the ceremony bridge with a
 //! caller-supplied builder only after the adapter opened, and run the
-//! ceremony. The epoch function opens an enrollment and builds no bridge.
+//! ceremony.
 
 use pos_owner_bridge::{BridgeError, CeremonyHost, MonotonicClock, OwnerBridge, SecureRandom};
 use pos_owner_bridge_codec::SubjectId;
@@ -12,25 +12,6 @@ use crate::enrollment::OwnerEnrollmentAdapter;
 use crate::root::OwnerRootSeamsV1;
 use crate::stores::QualifiedOwnerStores;
 use crate::unlock::{OwnerUnlockAdapter, SubjectKeyringEntry};
-
-/// The epoch the next enrollment of `subject` would take.
-///
-/// # Errors
-/// Returns the refusal of opening an enrollment.
-pub fn next_enrollment_epoch<R: SecureRandom>(
-    seams: &mut OwnerRootSeamsV1<'_>,
-    subject: SubjectId,
-    random: R,
-) -> Result<u64, BridgeError> {
-    OwnerEnrollmentAdapter::open(
-        seams.lock,
-        subject,
-        None,
-        QualifiedOwnerStores::new(&mut *seams.store),
-        random,
-    )
-    .map(|adapter| adapter.context().epoch)
-}
 
 /// Enroll `subject` through a ceremony bridge from `bridge`.
 ///
