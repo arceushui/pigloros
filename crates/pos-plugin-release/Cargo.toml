@@ -9,17 +9,17 @@ publish.workspace = true
 [dependencies]
 base64 = { workspace = true, features = ["alloc"] }
 # HTTPS release sources (ADR-061 amendment revision 1): exact pins with the
-# accepted features only. The ring provider is set on each transport's own TLS
-# configuration, never as a process-wide default.
-rustls = { version = "=0.23.46", default-features = false, features = [
-  "ring",
+# accepted features only. The aws-lc-rs provider is set on each transport's own
+# TLS configuration, never as a process-wide default.
+rustls = { version = "=0.23.49", default-features = false, features = [
+  "aws_lc_rs",
   "std",
   "tls12",
 ] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls"] }
 url = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
