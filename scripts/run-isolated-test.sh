@@ -28,6 +28,13 @@ readonly ISOLATION_IMAGE='ubuntu:24.04@sha256:224a1869083a311ef3f13648a154ba7983
 # that traps TERM and exits 0 after the limit therefore still passes.
 readonly TEST_SECONDS=30s
 readonly DOCKER_SECONDS=90s
+# Fetching the pinned image is a network fault, not a Docker fault, so it has
+# its own bounds and retries and happens before the Docker bound starts. The
+# lock on this script file serialises concurrent runs of the same script, so
+# one pulls and the rest find the image; its wait covers every pull attempt.
+readonly PULL_SECONDS=300s
+readonly PULL_ATTEMPTS=3
+readonly PULL_LOCK_SECONDS=1000
 readonly CONTAINER_NAME=pigloros-isolated-$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$RANDOM-$RANDOM")
 readonly SCRIPT_DIRECTORY=$(realpath -- "$(dirname -- "$0")")
 readonly REPOSITORY_ROOT=$(realpath -- "$SCRIPT_DIRECTORY/..")
@@ -91,7 +98,7 @@ docker_diagnostics() {
     DOCKER_HOST="$DOCKER_SOCKET" timeout --kill-after=2s 10s docker
   )
   {
-    echo "isolated runner: Docker outlived its ${DOCKER_SECONDS} bound ($1 to $2, epoch seconds)"
+    echo "isolated runner: $3 ($1 to $2, epoch seconds)"
     "${docker[@]}" inspect "$CONTAINER_NAME"
     "${docker[@]}" rm -f "$CONTAINER_NAME"
     "${docker[@]}" ps -a
@@ -100,6 +107,44 @@ docker_diagnostics() {
     dmesg | tail -n 50
   } >&2 || true
 }
+
+prepull_failed() {
+  docker_diagnostics "$1" "$(date +%s)" "$2"
+  exit 1
+}
+
+pull_isolation_image() {
+  local docker=(
+    env --ignore-environment PATH="$RUNNER_PATH" HOME=/nonexistent
+    DOCKER_HOST="$DOCKER_SOCKET" docker
+  )
+  local attempt status
+  local began
+  began=$(date +%s)
+  exec 9<"${BASH_SOURCE[0]}"
+  if ! flock -w "$PULL_LOCK_SECONDS" 9; then
+    prepull_failed "$began" "the image pull lock wait outlived its ${PULL_LOCK_SECONDS}s bound"
+  fi
+  for ((attempt = 1; attempt <= PULL_ATTEMPTS; attempt++)); do
+    if timeout --kill-after=2s 10s "${docker[@]}" image inspect "$ISOLATION_IMAGE" >/dev/null 2>&1; then
+      return 0
+    else
+      status=$?
+      if ((status == 124 || status == 137)); then
+        prepull_failed "$began" "image inspect outlived its 10s bound"
+      fi
+    fi
+    if timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet "$ISOLATION_IMAGE" >&2; then
+      return 0
+    fi
+    if ((attempt < PULL_ATTEMPTS)); then
+      sleep 5
+    fi
+  done
+  prepull_failed "$began" "the image pull failed in all $PULL_ATTEMPTS attempts of $PULL_SECONDS"
+}
+pull_isolation_image
+exec 9<&-
 
 started=$(date +%s)
 started_seconds=$SECONDS
@@ -114,7 +159,7 @@ set -e
 ended=$(date +%s)
 elapsed=$((SECONDS - started_seconds))
 if ((status == 124 || (status == 137 && elapsed >= ${DOCKER_SECONDS%s}))); then
-  docker_diagnostics "$started" "$ended"
+  docker_diagnostics "$started" "$ended" "Docker outlived its ${DOCKER_SECONDS} bound"
 elif [[ $status -eq 143 ]]; then
   echo "the test did not finish within $TEST_SECONDS" >&2
 elif [[ $status -eq 137 ]]; then
