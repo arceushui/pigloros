@@ -17454,7 +17454,8 @@ mod admitted_fork_deletion {
 
     use super::{delete_visible_timeline, MemoryStore};
     use crate::classified_fork_fixture::{
-        batch, draft, hash, node_record, Authority, Fallible, Spec, FIRST_TICK, TICK_KIND,
+        batch, draft, hash, node_record, Authority, Fallible, Spec, FIRST_TICK, PARENT_CUT,
+        TICK_KIND,
     };
     use crate::ClassifiedCounterfactualStorePortV1;
 
@@ -17655,7 +17656,7 @@ mod admitted_fork_deletion {
                 Some(ForkAdmissionErrorV1::ModeBindingStale)
             );
             assert_eq!(
-                authority.fork(&mut store, parent, 0xc2)?.err(),
+                authority.fork(&mut store, parent, PARENT_CUT, 0xc2)?.err(),
                 Some(ForkAdmissionErrorV1::ModeBindingStale)
             );
             assert_eq!(sizes(&store), before);
@@ -17663,7 +17664,7 @@ mod admitted_fork_deletion {
         }
         store.mode_binding.attach_epoch_for_test(NonZeroU64::new(1));
         assert!(matches!(
-            authority.fork(&mut store, parent, 0xc2)?,
+            authority.fork(&mut store, parent, PARENT_CUT, 0xc2)?,
             Ok(ForkAdmissionOperationResultV1::Fork(_))
         ));
         Ok(())
