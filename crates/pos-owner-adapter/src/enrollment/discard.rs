@@ -11,7 +11,6 @@
 //! failure stops before the next one, so the record survives every
 //! incomplete deletion for P5 recovery at the next owner start.
 
-use pos_core::EntityId;
 use pos_crypto::subject_nonce_ledger::{SubjectNonceLedgerV1, SubjectStoreFileIdV1};
 use pos_owner_bridge::encryptor_lock::linux::{
     SubjectEncryptorLock, SubjectKeyArtifactName, SubjectOwnerExclusiveGuard,
@@ -22,8 +21,6 @@ use super::{read_ledger, write_ledger, EnrollmentStore, DURABLE_WRITE, REGISTRY}
 
 /// One attempt that committed its P3a staging record.
 pub(super) struct Attempt<'a> {
-    /// The subject whose owner the guard holds.
-    pub(super) subject: EntityId,
     /// The epoch of the staging record.
     pub(super) epoch: u64,
     /// The bound store's identity that the staging record carries.
@@ -34,9 +31,10 @@ pub(super) struct Attempt<'a> {
 
 /// Delete what `attempt` staged, as P5 does for an orphan of this store.
 ///
-/// Nothing is deleted unless P1 is readable and its ceiling is below the
-/// epoch, which proves the identity absent from the registry, and unless the
-/// SNL1 ledger decodes. When an SNL1 row for `(owner, epoch)` carries another
+/// Nothing is deleted unless P1 is readable for the root Timeline that the
+/// attempt's staging record names and its ceiling is below the epoch, which
+/// proves the identity absent from the registry, and unless the SNL1 ledger
+/// decodes. When an SNL1 row for `(owner, epoch)` carries another
 /// store's identity, the files may serve that store, so they and the row are
 /// kept and only the record is deleted. Otherwise both files are deleted, the
 /// row is removed when it is this store's, and the record is deleted last.
@@ -54,7 +52,7 @@ pub(super) fn discard_attempt(
     let owner_id = owner.owner_id();
     // This read also refuses under a B6 fence, so a fence that appears during
     // the attempt keeps every artifact for P5 recovery at the next owner start.
-    let ceiling = store.registry_epoch_ceiling(owner_id, attempt.subject)?;
+    let ceiling = store.staged_epoch_ceiling(owner_id, attempt.epoch)?;
     let ledger = read_ledger(lock)
         .filter(|_| ceiling < attempt.epoch)
         .ok_or(REGISTRY)?;

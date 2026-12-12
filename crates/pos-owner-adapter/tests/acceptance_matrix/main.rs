@@ -37,7 +37,7 @@ use pos_crypto::subject_nonce_ledger::{
     SubjectNonceLedgerRowV1, SubjectNonceLedgerV1, SubjectStoreFileIdV1,
 };
 use pos_owner_adapter::enrollment::{
-    EnrollmentStore, OwnerEnrollmentAdapter, SubjectKeyRegistration,
+    EnrollmentStore, OwnerEnrollmentAdapter, RegistrationError, SubjectKeyRegistration,
 };
 use pos_owner_adapter::unlock::{OwnerUnlockAdapter, SubjectKeyringEntry, UnlockStore};
 use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
@@ -284,23 +284,33 @@ impl EnrollmentStore for Faulty<'_> {
         self.inner.registry_epoch_ceiling(owner_id, subject_id)
     }
 
+    fn staged_epoch_ceiling(&mut self, owner_id: &str, epoch: u64) -> Result<u64, OwnerError> {
+        self.inner.staged_epoch_ceiling(owner_id, epoch)
+    }
+
     fn commit_staging_record(
         &mut self,
         owner_id: &str,
+        subject_id: EntityId,
         epoch: u64,
     ) -> Result<SubjectStoreFileIdV1, OwnerError> {
         match self.fail {
             Fail::Staging => Err(DURABLE_WRITE),
             Fail::BlockedWrap => write_private(&self.blocker, b"present")
                 .or(Err(REGISTRY))
-                .and_then(|()| self.inner.commit_staging_record(owner_id, epoch)),
-            Fail::Register => self.inner.commit_staging_record(owner_id, epoch),
+                .and_then(|()| {
+                    self.inner
+                        .commit_staging_record(owner_id, subject_id, epoch)
+                }),
+            Fail::Register => self
+                .inner
+                .commit_staging_record(owner_id, subject_id, epoch),
         }
     }
 
-    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), OwnerError> {
+    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {
         if self.fail == Fail::Register {
-            Err(DURABLE_WRITE)
+            Err(RegistrationError::Unconfirmed(DURABLE_WRITE))
         } else {
             self.inner.register(registration)
         }

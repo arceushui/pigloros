@@ -23,6 +23,16 @@ pub struct SubjectKeyRegistration {
     pub root_material_digest: [u8; 32],
 }
 
+/// Why a registration did not happen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistrationError {
+    /// The store refused before it wrote anything, so the identity is
+    /// definitely not registered.
+    Refused(OwnerError),
+    /// The registration failed and its commit outcome may be unknown.
+    Unconfirmed(OwnerError),
+}
+
 /// The store steps of enrollment, injected into the enrollment adapter.
 ///
 /// Each method is one shared-store transaction of ADR-137 P3 or P5. The
@@ -37,9 +47,8 @@ pub trait EnrollmentStore {
     /// In one read snapshot, refuse when B6 rows fence the subject's
     /// Timeline, then return the highest epoch or high-water entry that the
     /// bound store's registry holds for `owner_id` in any lifecycle state, or
-    /// zero when it holds none. ADR-137 P5 reads it again before deleting a
-    /// failed attempt: it deletes only while the epoch is above this ceiling,
-    /// which proves the identity absent from P1.
+    /// zero when it holds none. The store keeps the root Timeline it resolved
+    /// for `subject_id` and requires the same one at step 3 and at step 6.
     ///
     /// # Errors
     /// Returns the store's failure. A B6 fence or an unreadable or malformed
@@ -50,17 +59,29 @@ pub trait EnrollmentStore {
         subject_id: EntityId,
     ) -> Result<u64, OwnerError>;
 
+    /// ADR-137 P5 reads it again before deleting a failed attempt: it deletes
+    /// only while the epoch is above the ceiling of the root Timeline that
+    /// the attempt's own staging record names, which proves the identity
+    /// absent from P1. The read does not look the subject's root up, so it
+    /// works while the subject owns several roots.
+    ///
+    /// # Errors
+    /// Returns the store's failure. A B6 fence on the recorded root, a missing
+    /// record, or an unreadable or malformed P1 inventory must refuse.
+    fn staged_epoch_ceiling(&mut self, owner_id: &str, epoch: u64) -> Result<u64, OwnerError>;
+
     /// P3 step 3: commit the P3a staging record.
     ///
-    /// In one `BEGIN IMMEDIATE`, insert `(owner_id, epoch, store_file_id)` for
-    /// the bound store and return that store's proven file identity, which the
-    /// SNL1 row of step 5 carries.
+    /// In one `BEGIN IMMEDIATE`, insert `(owner_id, epoch, store_file_id)`
+    /// and the subject's root Timeline for the bound store, and return that
+    /// store's proven file identity, which the SNL1 row of step 5 carries.
     ///
     /// # Errors
     /// Returns the store's failure. Nothing is staged after a failure.
     fn commit_staging_record(
         &mut self,
         owner_id: &str,
+        subject_id: EntityId,
         epoch: u64,
     ) -> Result<SubjectStoreFileIdV1, OwnerError>;
 
@@ -71,11 +92,14 @@ pub trait EnrollmentStore {
     /// identity under the ADR-065 rules, and delete the staging record.
     ///
     /// # Errors
-    /// Returns the store's failure. The adapter cannot tell a definite
-    /// refusal from an unknown commit outcome, so it deletes nothing after
-    /// one: the staged artifacts and the record stay for ADR-137 P5 recovery
-    /// at the next owner start.
-    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), OwnerError>;
+    /// Returns [`RegistrationError::Refused`] when the store refused before it
+    /// wrote anything, for example because the subject's root Timeline is no
+    /// longer the one that step 2 resolved; the adapter then runs ADR-137 P5
+    /// for the attempt at once. Any other failure is
+    /// [`RegistrationError::Unconfirmed`]: the adapter deletes nothing, and the
+    /// staged artifacts and the record stay for P5 recovery at the next owner
+    /// start.
+    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError>;
 
     /// The last step of ADR-137 P5 for one of this store's own attempts:
     /// delete the P3a staging record.
@@ -100,15 +124,20 @@ impl<S: EnrollmentStore + ?Sized> EnrollmentStore for &mut S {
         (**self).registry_epoch_ceiling(owner_id, subject_id)
     }
 
+    fn staged_epoch_ceiling(&mut self, owner_id: &str, epoch: u64) -> Result<u64, OwnerError> {
+        (**self).staged_epoch_ceiling(owner_id, epoch)
+    }
+
     fn commit_staging_record(
         &mut self,
         owner_id: &str,
+        subject_id: EntityId,
         epoch: u64,
     ) -> Result<SubjectStoreFileIdV1, OwnerError> {
-        (**self).commit_staging_record(owner_id, epoch)
+        (**self).commit_staging_record(owner_id, subject_id, epoch)
     }
 
-    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), OwnerError> {
+    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {
         (**self).register(registration)
     }
 
@@ -127,7 +156,7 @@ pub struct VolatileEnrollmentStore {
     store_file_id: SubjectStoreFileIdV1,
     high_water: BTreeMap<String, u64>,
     fenced: BTreeSet<EntityId>,
-    staging: BTreeSet<(String, u64)>,
+    staging: BTreeMap<(String, u64), EntityId>,
     registrations: Vec<SubjectKeyRegistration>,
 }
 
@@ -139,7 +168,7 @@ impl VolatileEnrollmentStore {
             store_file_id,
             high_water: BTreeMap::new(),
             fenced: BTreeSet::new(),
-            staging: BTreeSet::new(),
+            staging: BTreeMap::new(),
             registrations: Vec::new(),
         }
     }
@@ -159,7 +188,7 @@ impl VolatileEnrollmentStore {
     /// The P3a staging records, in `(owner_id, epoch)` order.
     pub fn staging_records(&self) -> impl Iterator<Item = (&str, u64)> {
         self.staging
-            .iter()
+            .keys()
             .map(|(owner_id, epoch)| (owner_id.as_str(), *epoch))
     }
 
@@ -187,21 +216,35 @@ impl EnrollmentStore for VolatileEnrollmentStore {
         self.admit(subject_id).map(|()| self.ceiling(owner_id))
     }
 
+    fn staged_epoch_ceiling(&mut self, owner_id: &str, epoch: u64) -> Result<u64, OwnerError> {
+        self.staging
+            .get(&(owner_id.to_owned(), epoch))
+            .copied()
+            .ok_or(REGISTRY)
+            .and_then(|subject_id| self.admit(subject_id))
+            .map(|()| self.ceiling(owner_id))
+    }
+
     fn commit_staging_record(
         &mut self,
         owner_id: &str,
+        subject_id: EntityId,
         epoch: u64,
     ) -> Result<SubjectStoreFileIdV1, OwnerError> {
-        accept(self.staging.insert((owner_id.to_owned(), epoch))).map(|()| self.store_file_id)
+        let key = (owner_id.to_owned(), epoch);
+        accept(!self.staging.contains_key(&key)).map(|()| {
+            self.staging.insert(key, subject_id);
+            self.store_file_id
+        })
     }
 
-    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), OwnerError> {
+    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {
         let staged = (registration.owner_id.clone(), registration.epoch);
         self.admit(registration.subject_id)
             .and_then(|()| {
                 accept(
                     registration.epoch > self.ceiling(&registration.owner_id)
-                        && self.staging.contains(&staged),
+                        && self.staging.contains_key(&staged),
                 )
             })
             .map(|()| {
@@ -209,6 +252,7 @@ impl EnrollmentStore for VolatileEnrollmentStore {
                 self.record_epoch(&registration.owner_id, registration.epoch);
                 self.registrations.push(registration.clone());
             })
+            .map_err(RegistrationError::Unconfirmed)
     }
 
     fn delete_staging_record(&mut self, owner_id: &str, epoch: u64) -> Result<(), OwnerError> {

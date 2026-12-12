@@ -17,7 +17,7 @@ use pos_core::{
 };
 use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
-use pos_owner_adapter::enrollment::{EnrollmentStore, SubjectKeyRegistration};
+use pos_owner_adapter::enrollment::{EnrollmentStore, RegistrationError, SubjectKeyRegistration};
 use pos_owner_adapter::unlock::UnlockStore;
 use pos_owner_bridge::{OwnerError, OwnerErrorKind};
 use pos_store::sqlite::subject_key_staging::SubjectKeyStagingIdentityV1;
@@ -141,29 +141,44 @@ impl EnrollmentStore for DurableEnrollmentStore {
         })
     }
 
+    fn staged_epoch_ceiling(&mut self, owner_id: &str, epoch: u64) -> Result<u64, OwnerError> {
+        let identity =
+            SubjectKeyStagingIdentityV1::new(owner_id, epoch, self.file.bytes.as_slice());
+        sealed(self.store.staged_registry_epoch_ceiling(&identity))
+    }
+
     fn commit_staging_record(
         &mut self,
         owner_id: &str,
+        subject_id: EntityId,
         epoch: u64,
     ) -> Result<SubjectStoreFileIdV1, OwnerError> {
         let identity =
             SubjectKeyStagingIdentityV1::new(owner_id, epoch, self.file.bytes.as_slice());
-        sealed(self.store.commit_subject_key_staging_record(&identity)).map(|()| self.file.id)
+        self.timeline(subject_id).and_then(|timeline| {
+            sealed(
+                self.store
+                    .commit_subject_key_staging_record(&identity, timeline),
+            )
+            .map(|()| self.file.id)
+        })
     }
 
-    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), OwnerError> {
-        self.timeline(registration.subject_id).and_then(|timeline| {
-            let identity = SubjectKeyStagingIdentityV1::new(
-                &registration.owner_id,
-                registration.epoch,
-                self.file.bytes.as_slice(),
-            );
-            sealed(self.store.register_subject_key(
-                &identity,
-                timeline,
-                Hash::from_bytes(registration.root_material_digest),
-            ))
-        })
+    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {
+        self.timeline(registration.subject_id)
+            .and_then(|timeline| {
+                let identity = SubjectKeyStagingIdentityV1::new(
+                    &registration.owner_id,
+                    registration.epoch,
+                    self.file.bytes.as_slice(),
+                );
+                sealed(self.store.register_subject_key(
+                    &identity,
+                    timeline,
+                    Hash::from_bytes(registration.root_material_digest),
+                ))
+            })
+            .map_err(RegistrationError::Unconfirmed)
     }
 
     fn delete_staging_record(&mut self, owner_id: &str, epoch: u64) -> Result<(), OwnerError> {

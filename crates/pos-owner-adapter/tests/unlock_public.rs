@@ -806,9 +806,9 @@ fn the_volatile_store_returns_the_digest_of_the_exact_registration_only() -> Tes
         root_material_digest: derived("registration root material digest"),
     };
     store
-        .commit_staging_record(&registration.owner_id, 2)
+        .commit_staging_record(&registration.owner_id, registration.subject_id, 2)
         .map_err(BridgeError::Owner)?;
-    store.register(&registration).map_err(BridgeError::Owner)?;
+    assert_eq!(store.register(&registration), Ok(()));
     let owner_id = owner(SUBJECT);
     assert_eq!(
         store.registered_root_material_digest(&owner_id, entity(SUBJECT), 2),

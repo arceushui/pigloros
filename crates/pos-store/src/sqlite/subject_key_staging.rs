@@ -8,6 +8,8 @@
 //! - the `subject_key_staging` table (P3a), one row per staged and
 //!   unregistered `(owner_id, epoch)` of this store, naming the store;
 //! - [`SqliteStore::subject_registry_epoch_ceiling`], the P1 read of P3 step 2;
+//! - [`SqliteStore::staged_registry_epoch_ceiling`], the P1 read of P5 for
+//!   the root that an attempt's own record names;
 //! - [`SqliteStore::commit_subject_key_staging_record`], P3 step 3;
 //! - [`SqliteStore::register_subject_key`], the P3 step 6 linearization point,
 //!   which registers, activates and deletes the record in one commit;
@@ -84,6 +86,12 @@ const SUBJECT_KEY_STAGING_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSchemaTa
             not_null: true,
             primary_key: false,
         },
+        SqliteSchemaColumn {
+            name: "root_timeline_id",
+            kind: "TEXT",
+            not_null: true,
+            primary_key: false,
+        },
     ],
     constraints: &[
         "CHECK (typeof(owner_id) = 'text')",
@@ -94,6 +102,8 @@ const SUBJECT_KEY_STAGING_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSchemaTa
         "CHECK (epoch >= 1)",
         "CHECK (typeof(store_file_id) = 'blob')",
         "CHECK (length(store_file_id) BETWEEN 1 AND 32)",
+        "CHECK (typeof(root_timeline_id) = 'text')",
+        "CHECK (length(root_timeline_id) = 26)",
     ],
 }];
 
@@ -103,13 +113,17 @@ const MAX_STAGING_RECORDS: usize = 4_096;
 
 /// One more than `MAX_STAGING_RECORDS` is read, so a table over the bound is
 /// seen; a test ties the literal to the constant.
-const STAGING_ROWS_SQL: &str = "SELECT owner_id, epoch, store_file_id
+const STAGING_ROWS_SQL: &str = "SELECT owner_id, epoch, store_file_id, root_timeline_id
      FROM subject_key_staging
      ORDER BY owner_id, epoch
      LIMIT 4097";
 
-const INSERT_SQL: &str = "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id)
-     VALUES (?1, ?2, ?3)";
+const INSERT_SQL: &str =
+    "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id)
+     VALUES (?1, ?2, ?3, ?4)";
+
+const ROOT_SQL: &str = "SELECT root_timeline_id FROM subject_key_staging
+     WHERE owner_id = ?1 AND epoch = ?2 AND store_file_id = ?3";
 
 /// Deletes exactly one store's record, so a claim is never released for
 /// another store.
@@ -131,6 +145,8 @@ pub struct SubjectKeyStagingRecordV1 {
     pub epoch: u64,
     /// The SNL1 `store_file_id` encoding of the store that staged the attempt.
     pub store_file_id: Vec<u8>,
+    /// The root Timeline of the subject that the attempt resolved at P3 step 2.
+    pub root_timeline_id: TimelineId,
 }
 
 /// The borrowed identity of a P3a staging record.
@@ -288,7 +304,11 @@ fn lifecycle_in(registry: &KeyRegistryStateV1, identity: KeyIdentityV1) -> Subje
         })
 }
 
-type RawRowV1 = (String, i64, Vec<u8>);
+type RawRowV1 = (String, i64, Vec<u8>, String);
+
+fn parse_root(text: &str) -> Option<TimelineId> {
+    text.parse::<ulid::Ulid>().ok().map(TimelineId::from_ulid)
+}
 
 /// One parsed staging row with the forms the store's own calls need.
 struct StagedRowV1 {
@@ -299,23 +319,43 @@ struct StagedRowV1 {
 
 /// Parse one stored row, refusing a row that the table's checks would have
 /// refused: a malformed row makes P1 unreadable and fails closed.
-fn parse_row((owner_id, stored_epoch, store_file_id): RawRowV1) -> Result<StagedRowV1, CoreError> {
+fn parse_row(
+    (owner_id, stored_epoch, store_file_id, root): RawRowV1,
+) -> Result<StagedRowV1, CoreError> {
     subject_owner(&owner_id).and_then(|owner| {
         u64::try_from(stored_epoch)
             .ok()
             .filter(|epoch| *epoch >= 1)
             .filter(|_| checked_store_file_id(&store_file_id).is_ok())
-            .map(|epoch| StagedRowV1 {
+            .zip(parse_root(&root))
+            .map(|(epoch, root_timeline_id)| StagedRowV1 {
                 owner,
                 stored_epoch,
                 record: SubjectKeyStagingRecordV1 {
                     owner_id,
                     epoch,
                     store_file_id,
+                    root_timeline_id,
                 },
             })
             .ok_or_else(refusal)
     })
+}
+
+/// The root Timeline that the staging record `(owner_id, epoch, store_file_id)`
+/// names.
+fn staged_root(
+    conn: &Connection,
+    owner_id: &str,
+    epoch: i64,
+    store_file_id: &[u8],
+) -> Result<TimelineId, CoreError> {
+    conn.query_row(ROOT_SQL, params![owner_id, epoch, store_file_id], |row| {
+        row.get::<_, String>(0)
+    })
+    .ok()
+    .and_then(|text| parse_root(&text))
+    .ok_or_else(refusal)
 }
 
 /// Read every staging row, in `(owner_id, epoch)` order, at most the bound.
@@ -473,22 +513,53 @@ impl SqliteStore {
         timeline: TimelineId,
     ) -> Result<u64, CoreError> {
         subject_owner(owner_id).and_then(|owner| {
+            self.staging_transaction(|store| store.registry_ceiling(&owner, timeline))
+        })
+    }
+
+    /// The P1 ceiling that P5 re-reads before deleting an attempt of this
+    /// store, for the root Timeline the attempt's own staging record names.
+    ///
+    /// It does not look the subject's root up, so it works while the subject
+    /// owns several roots. Everything else is as for
+    /// [`Self::subject_registry_epoch_ceiling`].
+    ///
+    /// # Errors
+    /// Fails closed, with a fixed message, for an invalid identity, a missing
+    /// record or one that names another store or an unparseable root, and
+    /// every refusal of [`Self::subject_registry_epoch_ceiling`].
+    pub fn staged_registry_epoch_ceiling(
+        &self,
+        identity: &SubjectKeyStagingIdentityV1<'_>,
+    ) -> Result<u64, CoreError> {
+        checked_staging_identity(identity).and_then(|checked| {
             self.staging_transaction(|store| {
-                require_no_erasure_fence_rows(&store.conn, timeline)
-                    .map_err(|_| refusal())
-                    .and_then(|()| store.available_subject_registry())
-                    .map(|registry| {
-                        registry
-                            .highest_epoch(&owner, KeyRoleV1::SubjectDataEncryption)
-                            .unwrap_or_default()
-                    })
+                staged_root(
+                    &store.conn,
+                    identity.owner_id,
+                    checked.stored_epoch,
+                    checked.store_file_id,
+                )
+                .and_then(|timeline| store.registry_ceiling(&checked.owner, timeline))
             })
         })
     }
 
+    fn registry_ceiling(&self, owner: &OwnerIdV1, timeline: TimelineId) -> Result<u64, CoreError> {
+        require_no_erasure_fence_rows(&self.conn, timeline)
+            .map_err(|_| refusal())
+            .and_then(|()| self.available_subject_registry())
+            .map(|registry| {
+                registry
+                    .highest_epoch(owner, KeyRoleV1::SubjectDataEncryption)
+                    .unwrap_or_default()
+            })
+    }
+
     /// P3 step 3: commit one staging identity.
     ///
-    /// In one `BEGIN IMMEDIATE`, insert the record for the bound store.
+    /// In one `BEGIN IMMEDIATE`, insert the record for the bound store, naming
+    /// the root Timeline `root_timeline_id` that the attempt resolved at step 2.
     /// `store_file_id` is the SNL1 encoding of the store's proven file
     /// identity (ADR-123 section 5), which the SNL1 row of step 5 carries. No
     /// artifact may be written before this commit returns.
@@ -502,6 +573,7 @@ impl SqliteStore {
     pub fn commit_subject_key_staging_record(
         &self,
         identity: &SubjectKeyStagingIdentityV1<'_>,
+        root_timeline_id: TimelineId,
     ) -> Result<(), CoreError> {
         checked_staging_identity(identity).and_then(|checked| {
             self.staging_transaction(|store| {
@@ -510,7 +582,8 @@ impl SqliteStore {
                     params![
                         identity.owner_id,
                         checked.stored_epoch,
-                        checked.store_file_id
+                        checked.store_file_id,
+                        root_timeline_id.to_string()
                     ],
                 ))
                 .map(|_| ())

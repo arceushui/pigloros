@@ -8,6 +8,7 @@ use pos_core::{
     GatewayModeProfileRefV1, KeyRegistryStateV1, TimelineMeta,
 };
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
+use pos_store::sqlite::owner_store_adapters::commit_key_staging_record;
 use pos_store::sqlite::SqliteStore;
 
 use super::*;
@@ -17,6 +18,8 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const MAIN: &str = "store.db";
 const DIGEST: [u8; 32] = [7; 32];
+const DEFINITE: RegistrationError = RegistrationError::Refused(REGISTRY);
+const UNCONFIRMED: RegistrationError = RegistrationError::Unconfirmed(REGISTRY);
 
 struct Fixture {
     state: tempfile::TempDir,
@@ -106,10 +109,17 @@ fn enrollment_stages_registers_and_unlock_reads_the_registered_root() -> TestRes
     let request = registration(subject, 1)?;
     let owner_id = request.owner_id.as_str();
     assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(0));
-    assert_eq!(stores.commit_staging_record(owner_id, 1), Ok(file_id));
-    assert_eq!(stores.commit_staging_record(owner_id, 1), Err(REGISTRY));
+    assert_eq!(
+        stores.commit_staging_record(owner_id, subject, 1),
+        Ok(file_id)
+    );
+    assert_eq!(
+        stores.commit_staging_record(owner_id, subject, 1),
+        Err(REGISTRY)
+    );
+    assert_eq!(stores.staged_epoch_ceiling(owner_id, 1), Ok(0));
     assert_eq!(stores.register(&request), Ok(()));
-    assert_eq!(stores.register(&request), Err(REGISTRY));
+    assert_eq!(stores.register(&request), Err(UNCONFIRMED));
     assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(1));
     assert_eq!(
         stores.registered_root_material_digest(owner_id, subject, 1),
@@ -133,7 +143,9 @@ fn unlock_reads_the_registered_root_through_a_fresh_store_handle() -> TestResult
     let owner_id = request.owner_id.as_str();
     let mut enrolling = QualifiedOwnerStores::new(root.seams().store);
     assert_eq!(enrolling.registry_epoch_ceiling(owner_id, subject), Ok(0));
-    assert!(enrolling.commit_staging_record(owner_id, 1).is_ok());
+    assert!(enrolling
+        .commit_staging_record(owner_id, subject, 1)
+        .is_ok());
     assert_eq!(enrolling.register(&request), Ok(()));
     let mut unlocking = QualifiedOwnerStores::new(root.seams().store);
     assert_eq!(
@@ -153,10 +165,11 @@ fn a_deleted_staging_record_cannot_register_and_deleting_twice_succeeds() -> Tes
     let request = registration(subject, 1)?;
     let owner_id = request.owner_id.as_str();
     assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(0));
-    assert!(stores.commit_staging_record(owner_id, 1).is_ok());
+    assert!(stores.commit_staging_record(owner_id, subject, 1).is_ok());
     assert_eq!(stores.delete_staging_record(owner_id, 1), Ok(()));
     assert_eq!(stores.delete_staging_record(owner_id, 1), Ok(()));
-    assert_eq!(stores.register(&request), Err(REGISTRY));
+    assert_eq!(stores.staged_epoch_ceiling(owner_id, 1), Err(REGISTRY));
+    assert_eq!(stores.register(&request), Err(UNCONFIRMED));
     assert_eq!(
         stores.delete_staging_record("not-a-subject", 1),
         Err(REGISTRY)
@@ -178,8 +191,11 @@ fn a_subject_without_a_timeline_refuses_enrollment() -> TestResult {
         stores.registry_epoch_ceiling(owner_id, subject),
         Err(REGISTRY)
     );
-    assert!(stores.commit_staging_record(owner_id, 1).is_ok());
-    assert_eq!(stores.register(&request), Err(REGISTRY));
+    assert_eq!(
+        stores.commit_staging_record(owner_id, subject, 1),
+        Err(REGISTRY)
+    );
+    assert_eq!(stores.register(&request), Err(DEFINITE));
     root.close()?;
     Ok(())
 }
@@ -195,8 +211,11 @@ fn a_subject_owning_a_second_imported_style_root_refuses_enrollment() -> TestRes
         stores.registry_epoch_ceiling(&request.owner_id, subject),
         Err(REGISTRY)
     );
-    assert!(stores.commit_staging_record(&request.owner_id, 1).is_ok());
-    assert_eq!(stores.register(&request), Err(REGISTRY));
+    assert_eq!(
+        stores.commit_staging_record(&request.owner_id, subject, 1),
+        Err(REGISTRY)
+    );
+    assert_eq!(stores.register(&request), Err(DEFINITE));
     root.close()?;
     Ok(())
 }
@@ -209,9 +228,13 @@ fn registration_needs_the_root_that_the_epoch_step_resolved() -> TestResult {
     let mut stores = QualifiedOwnerStores::new(root.seams().store);
     let request = registration(subject, 1)?;
     let owner_id = request.owner_id.as_str();
-    assert!(stores.commit_staging_record(owner_id, 1).is_ok());
-    assert_eq!(stores.register(&request), Err(REGISTRY));
+    assert_eq!(
+        stores.commit_staging_record(owner_id, subject, 1),
+        Err(REGISTRY)
+    );
+    assert_eq!(stores.register(&request), Err(DEFINITE));
     assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(0));
+    assert!(stores.commit_staging_record(owner_id, subject, 1).is_ok());
     assert_eq!(stores.register(&request), Ok(()));
     root.close()?;
     Ok(())
@@ -226,12 +249,63 @@ fn a_refused_epoch_step_forgets_the_root_it_resolved_before() -> TestResult {
     let request = registration(subject, 1)?;
     let owner_id = request.owner_id.as_str();
     assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(0));
-    assert!(stores.commit_staging_record(owner_id, 1).is_ok());
+    assert!(stores.commit_staging_record(owner_id, subject, 1).is_ok());
     assert_eq!(
         stores.registry_epoch_ceiling(owner_id, EntityId::new()),
         Err(REGISTRY)
     );
-    assert_eq!(stores.register(&request), Err(REGISTRY));
+    assert_eq!(stores.register(&request), Err(DEFINITE));
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_root_that_changed_since_the_epoch_step_refuses_before_any_write() -> TestResult {
+    let subject = EntityId::new();
+    let moved = EntityId::new();
+    let several = EntityId::new();
+    let fixture = installed(&[subject, moved, several, several])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let mut stores = QualifiedOwnerStores::new(root.seams().store);
+    let request = registration(subject, 1)?;
+    let owner_id = request.owner_id.as_str();
+    assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(0));
+    assert_eq!(
+        stores.commit_staging_record(owner_id, moved, 1),
+        Err(REGISTRY)
+    );
+    assert!(stores.commit_staging_record(owner_id, subject, 1).is_ok());
+    for other in [moved, several] {
+        let changed = SubjectKeyRegistration {
+            subject_id: other,
+            ..request.clone()
+        };
+        assert_eq!(stores.register(&changed), Err(DEFINITE));
+    }
+    assert_eq!(stores.staged_epoch_ceiling(owner_id, 1), Ok(0));
+    assert_eq!(stores.register(&request), Ok(()));
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn p5_reads_the_recorded_root_while_the_subject_owns_several_roots() -> TestResult {
+    let subject = EntityId::new();
+    let fixture = installed(&[subject, subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let mut stores = QualifiedOwnerStores::new(root.seams().store);
+    let owner_id = subject_owner_id(subject)?.as_str().to_owned();
+    assert_eq!(
+        stores.registry_epoch_ceiling(&owner_id, subject),
+        Err(REGISTRY)
+    );
+    stores
+        .store
+        .guarded(|binding| commit_key_staging_record(binding, &owner_id, 1, TimelineId::new()))
+        .map_err(|_| "guard")??;
+    assert_eq!(stores.staged_epoch_ceiling(&owner_id, 1), Ok(0));
+    assert_eq!(stores.delete_staging_record(&owner_id, 1), Ok(()));
+    assert_eq!(stores.staged_epoch_ceiling(&owner_id, 1), Err(REGISTRY));
     root.close()?;
     Ok(())
 }
@@ -256,7 +330,9 @@ fn unlock_refuses_an_owner_id_that_is_not_the_subjects() -> TestResult {
         stores.registry_epoch_ceiling(&request.owner_id, subject),
         Ok(0)
     );
-    assert!(stores.commit_staging_record(&request.owner_id, 1).is_ok());
+    assert!(stores
+        .commit_staging_record(&request.owner_id, subject, 1)
+        .is_ok());
     assert_eq!(stores.register(&request), Ok(()));
     assert_eq!(
         stores.registered_root_material_digest(&request.owner_id, other, 1),
