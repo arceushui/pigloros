@@ -13,12 +13,20 @@
 //!    guard. The owner is lease-free: it never takes the consent lease, the
 //!    coordinator or the authority guard;
 //! 4. the owner consent permit, minted and bound to the store, and the owner
-//!    append-MAC key, loaded or created in the E16 state directory.
+//!    append-MAC key, loaded or created in the E16 state directory;
+//! 5. the read-only B6 readiness check: the erasure fence table of the store
+//!    must exist and be readable. No row is read; each command checks the rows
+//!    of its own Timelines, and the owner never writes or reconciles them;
+//! 6. first-ledger provisioning: only when the nonce ledger is absent, the
+//!    canonical empty ledger is created under the held lock. A present ledger,
+//!    valid or not, is never touched.
 //!
 //! A refusal after the store opened closes the store by managed disposal. The
 //! owner reports a key mismatch, unproven disposal and any lock, pre-screen
-//! or constructor refusal as [`OwnerRootErrorV1::StoreLockUnavailable`], and
-//! an unbound mode binding as [`OwnerRootErrorV1::InterfaceUnavailable`].
+//! or constructor refusal as [`OwnerRootErrorV1::StoreLockUnavailable`], an
+//! unreadable fence table as [`OwnerRootErrorV1::ErasureFenceUnreadable`], and
+//! an unbound mode binding or an unprovisionable ledger as
+//! [`OwnerRootErrorV1::InterfaceUnavailable`].
 //!
 //! [`OwnerRootV1::seams`] hands out the consumer seams: the qualified store,
 //! the append-MAC key, the bound permit and the durable nonce reservation over
@@ -37,6 +45,7 @@ use std::sync::Arc;
 use pos_core::owner_consent_permit::mint_owner_consent_permit;
 use pos_core::{KeyRegistrationOutcomeV1, OwnerConsentPermitV1};
 use pos_crypto::key_roles::SigningKeyMaterial;
+use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
 use pos_store::owner_store_binding::{
     OwnerStoreBindingErrorV1, OwnerStoreContextV1, QualifiedSqliteStoreV1,
@@ -44,7 +53,9 @@ use pos_store::owner_store_binding::{
 use pos_store::owner_store_composition::{OwnerStoreCompositionErrorV1, OwnerStoreRootGuardV1};
 use pos_store::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use pos_store::sqlite::owner_consent_append::bind_owner_consent_permit;
-use pos_store::sqlite::owner_store_adapters::register_owner_signing_key;
+use pos_store::sqlite::owner_store_adapters::{
+    register_owner_signing_key, require_erasure_fence_table_ready,
+};
 use pos_store::sqlite::subject_append_receipts::SubjectAppendMacKeyV1;
 use pos_store::subject_nonce_reservation::{
     DurableSubjectNonceReservationV1, SubjectNonceLedgerStorageErrorV1, SubjectNonceLedgerStorageV1,
@@ -74,6 +85,9 @@ pub enum OwnerRootErrorV1 {
     /// an identity mismatch and a quarantined disposal.
     #[error("owner store lock unavailable")]
     StoreLockUnavailable,
+    /// The erasure fence table of the store cannot be read.
+    #[error("erasure fence unreadable")]
+    ErasureFenceUnreadable,
     /// The E16 lock, the mode binding, the permit or the append-MAC key is
     /// unavailable.
     #[error("owner interface unavailable")]
@@ -147,7 +161,8 @@ impl OwnerRootV1 {
             .ok()
             .ok_or(OwnerRootErrorV1::InterfaceUnavailable)?;
         let mut store = open_store(paths)?;
-        let bound = bind_seams(&mut store, paths.state_directory);
+        let bound = bind_seams(&mut store, paths.state_directory)
+            .and_then(|sealed| admit_readiness(&mut store, &lock).map(|()| sealed));
         match bound {
             Ok((permit, mac_key)) => Ok(Self {
                 store,
@@ -263,6 +278,32 @@ fn bind_seams(
                 .ok()
                 .ok_or(OwnerRootErrorV1::InterfaceUnavailable)
                 .map(|mac_key| (permit, mac_key))
+        })
+}
+
+/// Run the read-only B6 table check, then provision the first ledger.
+fn admit_readiness(
+    store: &mut QualifiedSqliteStoreV1,
+    lock: &SubjectEncryptorLock,
+) -> Result<(), OwnerRootErrorV1> {
+    store
+        .guarded(require_erasure_fence_table_ready)
+        .map_err(OwnerStoreCompositionErrorV1::Store)
+        .map_err(report)
+        .and_then(|ready| ready.ok().ok_or(OwnerRootErrorV1::ErasureFenceUnreadable))
+        .and_then(|()| provision_ledger(lock))
+}
+
+/// Create the canonical empty ledger when it is absent.
+fn provision_ledger(lock: &SubjectEncryptorLock) -> Result<(), OwnerRootErrorV1> {
+    SubjectNonceLedgerV1::new(Vec::new())
+        .ok()
+        .ok_or(OwnerRootErrorV1::InterfaceUnavailable)
+        .and_then(|empty| {
+            lock.provision_nonce_ledger_if_absent(empty.as_bytes())
+                .is_ok()
+                .then_some(())
+                .ok_or(OwnerRootErrorV1::InterfaceUnavailable)
         })
 }
 

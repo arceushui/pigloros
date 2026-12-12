@@ -6,11 +6,14 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::Duration;
 
 use pos_core::{
-    ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
-    ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
+    ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
+    ConsentAuthorityStateV1, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
 };
 
-use super::{read_in_consent_snapshot, ConsentSnapshotErrorV1};
+use super::{
+    begin_consent_snapshot, end_consent_snapshot, read_in_consent_snapshot,
+    require_consent_in_open_transaction, ConsentSnapshotErrorV1,
+};
 use crate::sqlite::SqliteStore;
 
 const QUARANTINED: ConsentAuthorityStateV1 =
@@ -563,5 +566,217 @@ fn an_unreadable_timeline_name_fails_the_timeline_metadata_read_only() -> TestRe
     assert!(
         matches!(failed, Err(CoreError::Storage(message)) if message.contains("Invalid column type"))
     );
+    Ok(())
+}
+
+fn begin(store: &SqliteStore, authority: &ConsentAuthority) -> Result<(), ConsentAuthorityErrorV1> {
+    begin_consent_snapshot(store, authority, &mut no_sleep)
+}
+
+#[test]
+fn an_opened_snapshot_stays_open_until_it_is_ended() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    assert_eq!(begin(&store, &authority), Ok(()));
+    assert!(!store.conn.is_autocommit());
+    assert_eq!(end_consent_snapshot(&store, &authority), Ok(()));
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    Ok(())
+}
+
+#[test]
+fn an_opened_snapshot_is_refused_for_a_different_generation() -> TestResult {
+    let store = store_at(2)?;
+    let authority = leased(3)?;
+    assert_eq!(
+        begin(&store, &authority),
+        Err(ConsentAuthorityErrorV1::LeaseFenced)
+    );
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), QUARANTINED);
+    Ok(())
+}
+
+#[test]
+fn an_opened_snapshot_is_refused_for_a_quarantined_authority() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    assert_eq!(
+        begin(&store, &authority),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
+    assert!(store.conn.is_autocommit());
+    Ok(())
+}
+
+fn store_bound_to_a_leased_authority(
+    generation: i64,
+) -> Result<SqliteStore, Box<dyn std::error::Error>> {
+    let mut store = store_at(generation)?;
+    store.bind_leased_consent_authority(bound_permit(generation)?)?;
+    Ok(store)
+}
+
+fn bound_permit(generation: i64) -> Result<ConsentAppendPermit, Box<dyn std::error::Error>> {
+    Ok(leased(u64::try_from(generation)?)?.serving_append_permit()?)
+}
+
+#[test]
+fn an_opened_snapshot_is_refused_for_a_permit_other_than_the_bound_one() -> TestResult {
+    let store = store_bound_to_a_leased_authority(3)?;
+    let other = leased(3)?;
+    assert_eq!(
+        begin(&store, &other),
+        Err(ConsentAuthorityErrorV1::LeaseFenced)
+    );
+    assert!(store.conn.is_autocommit());
+    assert_eq!(other.state(), QUARANTINED);
+    Ok(())
+}
+
+#[test]
+fn contention_refuses_an_opened_snapshot_as_busy_and_leaves_it_serving() -> TestResult {
+    let (_directory, path, store) = file_store(3)?;
+    let authority = leased(3)?;
+    let holder = hold_exclusive(&path)?;
+    assert_eq!(
+        begin(&store, &authority),
+        Err(ConsentAuthorityErrorV1::Busy)
+    );
+    assert!(store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    holder.execute_batch("ROLLBACK")?;
+    assert_eq!(begin(&store, &authority), Ok(()));
+    assert_eq!(end_consent_snapshot(&store, &authority), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn ending_a_snapshot_reports_a_quarantine_that_happened_during_the_read() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    assert_eq!(begin(&store, &authority), Ok(()));
+    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    assert_eq!(
+        end_consent_snapshot(&store, &authority),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
+    assert!(store.conn.is_autocommit());
+    Ok(())
+}
+
+#[test]
+fn ending_a_snapshot_whose_rollback_fails_quarantines_the_authority() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    assert_eq!(begin(&store, &authority), Ok(()));
+    store.conn.execute_batch("COMMIT")?;
+    assert_eq!(
+        end_consent_snapshot(&store, &authority),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
+    assert_eq!(authority.state(), QUARANTINED);
+    Ok(())
+}
+
+fn open_transaction(store: &SqliteStore) -> TestResult {
+    store.conn.execute_batch("BEGIN")?;
+    Ok(())
+}
+
+fn require(
+    store: &SqliteStore,
+    authority: &ConsentAuthority,
+) -> Result<(), ConsentAuthorityErrorV1> {
+    require_consent_in_open_transaction(store, authority)
+}
+
+#[test]
+fn an_open_transaction_is_fenced_at_the_stored_generation_and_stays_open() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    open_transaction(&store)?;
+    assert_eq!(require(&store, &authority), Ok(()));
+    assert!(!store.conn.is_autocommit());
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    Ok(())
+}
+
+#[test]
+fn an_open_transaction_sees_a_generation_changed_inside_it() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    open_transaction(&store)?;
+    assert_eq!(require(&store, &authority), Ok(()));
+    store
+        .conn
+        .execute("UPDATE gateway_consent_lease SET generation = 4", [])?;
+    assert_eq!(
+        require(&store, &authority),
+        Err(ConsentAuthorityErrorV1::LeaseFenced)
+    );
+    assert_eq!(authority.state(), QUARANTINED);
+    Ok(())
+}
+
+#[test]
+fn an_open_transaction_is_refused_for_another_generation() -> TestResult {
+    let store = store_at(2)?;
+    let authority = leased(3)?;
+    open_transaction(&store)?;
+    assert_eq!(
+        require(&store, &authority),
+        Err(ConsentAuthorityErrorV1::LeaseFenced)
+    );
+    assert_eq!(authority.state(), QUARANTINED);
+    Ok(())
+}
+
+#[test]
+fn an_open_transaction_is_refused_for_a_permit_other_than_the_bound_one() -> TestResult {
+    let store = store_bound_to_a_leased_authority(3)?;
+    let other = leased(3)?;
+    open_transaction(&store)?;
+    assert_eq!(
+        require(&store, &other),
+        Err(ConsentAuthorityErrorV1::LeaseFenced)
+    );
+    assert_eq!(other.state(), QUARANTINED);
+    Ok(())
+}
+
+#[test]
+fn a_connection_outside_a_transaction_fences_a_leased_authority() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    assert_eq!(
+        require(&store, &authority),
+        Err(ConsentAuthorityErrorV1::LeaseFenced)
+    );
+    assert_eq!(authority.state(), QUARANTINED);
+    Ok(())
+}
+
+#[test]
+fn a_quarantined_authority_is_refused_in_an_open_transaction() -> TestResult {
+    let store = store_at(3)?;
+    let authority = leased(3)?;
+    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    open_transaction(&store)?;
+    assert_eq!(
+        require(&store, &authority),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unshared_authority_is_served_in_an_open_transaction() -> TestResult {
+    let store = store_at(3)?;
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    open_transaction(&store)?;
+    assert_eq!(require(&store, &authority), Ok(()));
     Ok(())
 }
