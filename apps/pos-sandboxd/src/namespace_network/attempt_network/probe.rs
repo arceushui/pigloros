@@ -51,6 +51,20 @@ const PROBE_TARGET_LINK: &str = "piglor-u0";
 /// How long the probe's connection may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Run `connect`, and once more if it timed out: the first connection of a
+/// cold host can outlast the probe's timeout. Any other failure, and a second
+/// timeout, ends the probe, so only a connection that is made can pass, and
+/// the target still has to see the host's address.
+pub(super) fn connect_once_more<T>(mut connect: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    connect().or_else(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            connect()
+        } else {
+            Err(error)
+        }
+    })
+}
+
 /// The installation-configured IPv4 /30 the probe's target lives in, and
 /// the port the target listens on.
 ///
@@ -357,10 +371,11 @@ where
                 self.connector(PROBE_ATTEMPT, &[SocketAddr::V4(probe.target)])
                     .map_err(EgressProbeError::Establish)
                     .and_then(|mut connector| {
-                        connector
-                            .connect(SocketAddr::V4(probe.target), PROBE_TIMEOUT)
-                            .and_then(|_| listener.accept())
-                            .map_err(EgressProbeError::Blocked)
+                        connect_once_more(|| {
+                            connector.connect(SocketAddr::V4(probe.target), PROBE_TIMEOUT)
+                        })
+                        .and_then(|_| listener.accept())
+                        .map_err(EgressProbeError::Blocked)
                     })
             })
             .and_then(|(_, peer)| {

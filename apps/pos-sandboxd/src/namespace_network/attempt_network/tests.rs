@@ -773,6 +773,32 @@ fn a_probe_that_cannot_create_its_target_fails_closed() -> TestResult {
 }
 
 #[test]
+fn a_timed_out_connection_is_tried_once_more_and_nothing_else_is() {
+    let outcome = |results: Vec<io::Result<u8>>| {
+        let mut results = results.into_iter();
+        let mut calls = 0;
+        let outcome = probe::connect_once_more(|| {
+            calls += 1;
+            results
+                .next()
+                .unwrap_or_else(|| Err(io::ErrorKind::Other.into()))
+        });
+        (outcome.map_err(|error| error.kind()), calls)
+    };
+    let timed_out = || Err(io::ErrorKind::TimedOut.into());
+    assert_eq!(outcome(vec![Ok(1)]), (Ok(1), 1));
+    assert_eq!(outcome(vec![timed_out(), Ok(2)]), (Ok(2), 2));
+    assert_eq!(
+        outcome(vec![timed_out(), timed_out()]),
+        (Err(io::ErrorKind::TimedOut), 2)
+    );
+    assert_eq!(
+        outcome(vec![Err(io::ErrorKind::ConnectionRefused.into()), Ok(3)]),
+        (Err(io::ErrorKind::ConnectionRefused), 1)
+    );
+}
+
+#[test]
 fn probe_errors_say_what_failed() {
     for (error, message) in [
         (
