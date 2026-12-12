@@ -8,6 +8,7 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
@@ -24,6 +25,16 @@ const MARKER: &str = "ENCRYPTOR_LOCK_PROBE_EXECUTED";
 const UNAVAILABLE: BridgeError = BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable);
 const COMPONENTS: [&str; 3] = [".local", "state", "pigloros"];
 
+/// A child spawned while another thread holds a lock inherits its descriptor
+/// until `exec`, so a lock released in that window is still held. Spawning and
+/// releasing a lock for reacquisition therefore never overlap.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+fn spawn(command: &mut Command) -> io::Result<Child> {
+    let _serialised = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    command.spawn()
+}
+
 fn probe(case: &str) -> TestResult<Command> {
     let mut command = Command::new(std::env::current_exe()?);
     command
@@ -36,10 +47,7 @@ fn probe(case: &str) -> TestResult<Command> {
 }
 
 fn run(mut command: Command) -> TestResult<Output> {
-    let child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let child = spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let output = finish(child, Instant::now() + Duration::from_secs(30))?;
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains(MARKER));
@@ -60,14 +68,15 @@ fn finish(mut child: Child, deadline: Instant) -> TestResult<Output> {
 
 #[test]
 fn probe_harness_rejects_unknown_cases_and_reaps_timed_out_children() -> TestResult {
-    let child = probe("unknown")?
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let child = spawn(
+        probe("unknown")?
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
     let rejected = finish(child, Instant::now() + Duration::from_secs(30))?;
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("unknown lock probe"));
-    let child = Command::new("/bin/sleep").arg("60").spawn()?;
+    let child = spawn(Command::new("/bin/sleep").arg("60"))?;
     let pid = child.id();
     assert_eq!(
         finish(child, Instant::now())
@@ -369,6 +378,7 @@ fn assert_reused(real: &Path) -> TestResult {
 }
 
 fn acquire_twice(home: &Path) -> TestResult {
+    let _serialised = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
     acquire_home(home)?;
     acquire_home(home)
 }
