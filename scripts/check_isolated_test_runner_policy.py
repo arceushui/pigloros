@@ -22,8 +22,8 @@ def require(text: str, fragment: str, source: Path) -> None:
 # structural checks below still hold over the pinned text, so a pin cannot be
 # moved to a runner that drops them.
 RUNNER_DIGESTS = {
-    "run-isolated-test.sh": "378be96f0e448cb4e69933fe179ac10d44f7303668b660463e659a90435fc722",
-    "run-isolated-with-net-admin-test.sh": "dc0b48046f94157772fa5fb9ab8f686bb46af9d24bdf0a5fa651a237f837c450",
+    "run-isolated-test.sh": "24a0632364fe5fcf2fec6f866665da16a7e9344594c5660567c6830d009044ec",
+    "run-isolated-with-net-admin-test.sh": "e4d29ff26570cc4fe0b1775d6dc6aa2b4d601860112ebfd7bae6797200cfbf7c",
 }
 # Owner decision 2026-11-09 (#911): the one runner that may add capabilities,
 # exactly these, for the Local namespace adapter tests that own it.
@@ -183,6 +183,20 @@ NEW_DIAGNOSTIC_ORDER = (
 )
 # The image is pulled, under its own bounds, before the Docker bound starts.
 PREPULL_BEFORE_DOCKER_BOUND = "pull_isolation_image\nexec 9<&-\n\nstarted=$(date +%s)\n"
+PREPULL_FAILED = (
+    "prepull_failed() {\n"
+    '  docker_diagnostics "$1" "$(date +%s)" "$2"\n'
+    "  exit 1\n"
+    "}\n"
+)
+# In order: the pull function runs, releases its lock, and only then does the
+# Docker bound start and the one `docker run` follow.
+PREPULL_ORDER = (
+    "\npull_isolation_image\n",
+    "\nexec 9<&-\n",
+    "\nstarted=$(date +%s)\n",
+    "\n  docker run ",
+)
 RUNNER_FRAGMENTS = (
     RUNNER_ENVIRONMENT,
     RUNNER_DOCKER_SOCKET,
@@ -195,6 +209,7 @@ RUNNER_FRAGMENTS = (
     'timeout --kill-after=2s 10s "${docker[@]}" image inspect "$ISOLATION_IMAGE"',
     'timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet "$ISOLATION_IMAGE"',
     PREPULL_BEFORE_DOCKER_BOUND,
+    PREPULL_FAILED,
     'timeout --signal=TERM --kill-after=5s "$DOCKER_SECONDS" \\\n  env -i',
     'timeout --preserve-status --signal=TERM --kill-after=5s "$TEST_SECONDS"',
     '--name "$CONTAINER_NAME"',
@@ -261,6 +276,9 @@ def check_runner(runner_path: Path) -> None:
         raise SystemExit(f"{runner_path}: isolation image must be digest-pinned")
     for fragment in RUNNER_FRAGMENTS:
         require(runner, fragment, runner_path)
+    positions = [runner.find(fragment) for fragment in PREPULL_ORDER]
+    if -1 in positions or positions != sorted(set(positions)):
+        raise SystemExit(f"{runner_path}: the image must be pulled before the Docker bound starts")
     source = HOST_BIND_SOURCES.get(runner_path.name, WORKTREE_SOURCE)
     require(runner, f'--mount "type=bind,source={source},target={source},readonly"', runner_path)
     sources = re.findall(r"source=([^,\s\"]*)", runner)

@@ -172,7 +172,7 @@ docker_diagnostics() {
     DOCKER_HOST="$DOCKER_SOCKET" timeout --kill-after=2s 10s docker
   )
   {
-    echo "isolated runner: Docker outlived its $3 ($1 to $2, epoch seconds)"
+    echo "isolated runner: $3 ($1 to $2, epoch seconds)"
     "${docker[@]}" inspect "$CONTAINER_NAME"
     "${docker[@]}" rm -f "$CONTAINER_NAME"
     "${docker[@]}" ps -a
@@ -193,10 +193,11 @@ pull_isolation_image() {
     DOCKER_HOST="$DOCKER_SOCKET" docker
   )
   local attempt status
-  local began=$(date +%s)
+  local began
+  began=$(date +%s)
   exec 9<"${BASH_SOURCE[0]}"
   if ! flock -w "$PULL_LOCK_SECONDS" 9; then
-    prepull_failed "$began" "${PULL_LOCK_SECONDS}s image pull lock wait"
+    prepull_failed "$began" "the image pull lock wait outlived its ${PULL_LOCK_SECONDS}s bound"
   fi
   for ((attempt = 1; attempt <= PULL_ATTEMPTS; attempt++)); do
     if timeout --kill-after=2s 10s "${docker[@]}" image inspect "$ISOLATION_IMAGE" >/dev/null 2>&1; then
@@ -204,7 +205,7 @@ pull_isolation_image() {
     else
       status=$?
       if ((status == 124 || status == 137)); then
-        prepull_failed "$began" "10s image inspect bound"
+        prepull_failed "$began" "image inspect outlived its 10s bound"
       fi
     fi
     if timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet "$ISOLATION_IMAGE" >&2; then
@@ -214,7 +215,7 @@ pull_isolation_image() {
       sleep 5
     fi
   done
-  prepull_failed "$began" "$PULL_ATTEMPTS image pull attempts of $PULL_SECONDS"
+  prepull_failed "$began" "the image pull failed in all $PULL_ATTEMPTS attempts of $PULL_SECONDS"
 }
 pull_isolation_image
 exec 9<&-
@@ -233,7 +234,7 @@ set -e
 ended=$(date +%s)
 elapsed=$((SECONDS - started_seconds))
 if ((status == 124 || (status == 137 && elapsed >= ${DOCKER_SECONDS%s}))); then
-  docker_diagnostics "$started" "$ended" "${DOCKER_SECONDS} bound"
+  docker_diagnostics "$started" "$ended" "Docker outlived its ${DOCKER_SECONDS} bound"
 elif [[ $status -eq 143 ]]; then
   echo "the test did not finish within $TEST_SECONDS" >&2
 elif [[ $status -eq 137 ]]; then
