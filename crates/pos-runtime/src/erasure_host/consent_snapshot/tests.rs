@@ -2,6 +2,7 @@
 use super::super::ErasureExecutionHostV1;
 use super::ConsentSnapshotReadErrorV1 as Refused;
 use super::ErasureHostErrorV1;
+use pos_core::store::EventStore;
 use pos_core::{
     ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
     ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, ErasureRecoveryLimitsV1,
@@ -64,6 +65,10 @@ fn sqlite_host(
     Ok((open_host_at(path)?, directory))
 }
 
+fn list_timelines(store: &dyn EventStore) -> Result<(), &'static str> {
+    store.list_timelines().map(drop).map_err(|_| "read failed")
+}
+
 fn probe(
     host: &mut ErasureExecutionHostV1,
     authority: &ConsentAuthority,
@@ -72,7 +77,7 @@ fn probe(
     let mut sender = host.read_sender()?;
     let result = sender.read_in_consent_snapshot(authority, &mut no_sleep, |store| {
         ran.set(true);
-        store.list_timelines().map(drop).map_err(|_| "read failed")
+        list_timelines(store)
     });
     Ok((result, ran.get()))
 }
@@ -192,6 +197,11 @@ fn the_snapshot_gates_of_the_runtime_and_the_store_change_together() {
             "runtime unfenced complement",
             runtime,
             "#[cfg(not(all(target_os = \"linux\", any(test, feature = \"test-support\"))))]\n        {\n            unused_backoff(sleep);",
+        ),
+        (
+            "runtime unfenced begin complement",
+            runtime,
+            "#[cfg(not(all(target_os = \"linux\", any(test, feature = \"test-support\"))))]\n        {\n            unused_backoff(sleep);\n            authority.require_serving()\n        }",
         ),
         (
             "store fence gate",
