@@ -211,8 +211,8 @@ use std::collections::BTreeSet;
 
 use pos_core::{
     is_consent_event_type, is_geographic_event_type, pipeline_authority_revision_v1,
-    pipeline_delegation_revision_v1, pipeline_erasure_revision_v1, ErasureGate, ErasureReferenceV1,
-    Hash, PipelineAdmissionBasisV1, PipelineAttemptIdV1, PipelineCommitReceiptV1,
+    pipeline_delegation_revision_v1, pipeline_erasure_revision_v1, ErasureReferenceV1, Hash,
+    PipelineAdmissionBasisV1, PipelineAttemptIdV1, PipelineCommitReceiptV1,
     PipelineContractErrorV1, PipelineIngressV1, PipelineOutcomeV1, PipelinePreconditionV1,
     PipelineReceiptLookupV1, PipelineSecurityRevisionsV1, Seq,
 };
@@ -338,21 +338,20 @@ pub(crate) const fn inventory_generation_may_have_changed<T>(
     matches!(result, Ok(_) | Err(CoreError::StorageOutcomeUnknown(_)))
 }
 
+/// Run a protected write under the erasure fence and keep its result.
+///
+/// An error is a refusal by the fence before the effect ran; once the effect
+/// has run, its result is returned even if containment became unavailable
+/// meanwhile, so a committed write is never reported as refused.
 pub(crate) fn with_validated_erasure_write_fence<T>(
     gate: &pos_core::ErasureContainmentGateV1,
     timeline: TimelineId,
     operation: pos_core::ErasureProtectedOperationV1,
-    mut effect: impl FnMut() -> Result<T, CoreError>,
+    effect: impl FnOnce() -> Result<T, CoreError>,
 ) -> Result<T, CoreError> {
-    let mut result = Err(CoreError::Storage(
-        "erasure fence did not execute the protected operation".to_owned(),
-    ));
-    let mut run = || {
-        result = effect();
-    };
-    gate.with_fence(timeline, operation, &mut run)
-        .map_err(pos_core::store::erasure_containment_error)?;
-    result
+    gate.with_fence_value(timeline, operation, effect)
+        .map_err(pos_core::store::erasure_containment_error)
+        .and_then(|result| result)
 }
 
 /// Apply every stitched segment's own erasure decision under the read's
@@ -849,6 +848,25 @@ pub(crate) fn ensure_gateway_consent_types(
     }
 }
 
+/// Refuse a Gateway consent append whose permit is not the bound authority's.
+pub(crate) fn ensure_gateway_consent_permit(
+    bound: Option<pos_core::ConsentAppendPermit>,
+    permit: Option<pos_core::ConsentAppendPermit>,
+) -> Result<(), CoreError> {
+    bound
+        .ok_or(pos_core::ConsentAppendRefusalV1::AuthorityUnbound)
+        .and_then(|bound| {
+            permit
+                .ok_or(pos_core::ConsentAppendRefusalV1::PermitMissing)
+                .and_then(|permit| {
+                    (permit == bound)
+                        .then_some(())
+                        .ok_or(pos_core::ConsentAppendRefusalV1::PermitMismatch)
+                })
+        })
+        .map_err(CoreError::ConsentAppendRefused)
+}
+
 /// Validate the single-revocation batch required by the atomic revocation seam.
 pub(crate) fn ensure_gateway_consent_revocation(
     drafts: &[EventDraft],
@@ -952,6 +970,13 @@ pub(crate) fn unbounded_append_outcome(
     outcome: Option<AppendOrDuplicateOutcome>,
 ) -> Result<AppendOrDuplicateOutcome, CoreError> {
     outcome.ok_or_else(|| {
+        CoreError::Storage("unbounded append unexpectedly hit an event limit".to_owned())
+    })
+}
+
+/// Convert the optional result of a bounded append helper that had no ceiling.
+pub(crate) fn unbounded_append_events(events: Option<Vec<Event>>) -> Result<Vec<Event>, CoreError> {
+    events.ok_or_else(|| {
         CoreError::Storage("unbounded append unexpectedly hit an event limit".to_owned())
     })
 }
@@ -1623,6 +1648,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_write_that_ran_keeps_its_result_when_containment_fails_after_it() {
+        let gate = pos_core::ErasureContainmentGateV1::new_test_open();
+        let timeline = TimelineId::new();
+        let operation = pos_core::ErasureProtectedOperationV1::Append;
+        let committed = with_validated_erasure_write_fence(&gate, timeline, operation, || {
+            gate.poison();
+            Ok(7)
+        });
+        assert_eq!(committed.test_ok(), 7);
+        let refused = with_validated_erasure_write_fence(&gate, timeline, operation, || Ok(8));
+        assert!(matches!(
+            refused.test_err(),
+            CoreError::ErasureContainmentUnavailable
+        ));
+    }
+
+    fn serving_permit() -> pos_core::ConsentAppendPermit {
+        pos_core::ConsentAuthority::new(pos_core::ConsentAuthorityOriginV1::Unshared)
+            .serving_append_permit()
+            .test_ok()
+    }
+
+    fn permit_refusal(
+        bound: Option<pos_core::ConsentAppendPermit>,
+        permit: Option<pos_core::ConsentAppendPermit>,
+    ) -> Option<pos_core::ConsentAppendRefusalV1> {
+        match ensure_gateway_consent_permit(bound, permit) {
+            Err(CoreError::ConsentAppendRefused(refusal)) => Some(refusal),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_consent_append_permit_must_be_the_bound_one() {
+        let bound = serving_permit();
+        assert!(ensure_gateway_consent_permit(Some(bound), Some(bound)).is_ok());
+        assert_eq!(
+            permit_refusal(None, Some(bound)),
+            Some(pos_core::ConsentAppendRefusalV1::AuthorityUnbound)
+        );
+        assert_eq!(
+            permit_refusal(Some(bound), None),
+            Some(pos_core::ConsentAppendRefusalV1::PermitMissing)
+        );
+        assert_eq!(
+            permit_refusal(Some(bound), Some(serving_permit())),
+            Some(pos_core::ConsentAppendRefusalV1::PermitMismatch)
+        );
+    }
+
     fn open_fixture_store(config: StoreConfig) -> Box<dyn EventStore> {
         let mut store = open_store(config).test_ok();
         store
@@ -1812,7 +1888,7 @@ mod tests {
         let permit = authority.serving_append_permit().test_ok();
         let scope = AppendDedupScope::from_keyed_hash([2; 32]);
         let missing = store
-            .append_consent_revocation_bounded(timeline.id(), &[draft], permit, 1, scope)
+            .append_unshared_consent_revocation(timeline.id(), &[draft], permit, scope)
             .test_err();
         assert!(missing.to_string().contains("not bound"));
 
@@ -1856,6 +1932,12 @@ mod tests {
             Ok(AppendOrDuplicateOutcome::Conflict)
         ));
         assert!(unbounded_append_outcome(None).is_err());
+    }
+
+    #[test]
+    fn unbounded_append_events_maps_both_optional_states() {
+        assert!(unbounded_append_events(Some(Vec::new())).is_ok());
+        assert!(unbounded_append_events(None).is_err());
     }
 
     #[cfg(feature = "sqlite")]

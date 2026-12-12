@@ -1,7 +1,7 @@
 use super::*;
 use crate::executor::{
-    execute_append_consent_revocation_command, Command, ExecutorState, ExecutorStore,
-    OwnTracksRateLimiter,
+    revocation_command::RevokeConsentCommand, Command, ExecutorState, ExecutorStore,
+    OwnTracksRateLimiter, WorkerCommandV1,
 };
 use pos_core::{
     clock::Seq,
@@ -106,16 +106,16 @@ fn a_panic_while_the_command_runs_rolls_the_early_fence_back() {
     let (reply, _receiver) = oneshot::channel();
     let mut state = state_over(ExecutorStore::Generic(Box::new(PanickingHead)));
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        execute_append_consent_revocation_command(
-            &mut state,
-            world.timeline,
-            &(world.revocation(2), None),
-            scope(),
+        Box::new(RevokeConsentCommand {
+            timeline: world.timeline,
+            revocation: (world.revocation(2), None),
+            cleanup_scope: scope(),
             permit,
-            10,
-            (reservation, &authority),
+            reservation,
+            authority: authority.clone(),
             reply,
-        );
+        })
+        .run_on_worker(&mut state);
     }));
     assert!(unwound.is_err());
     assert!(grant_valid(&world, &authority, &token, 1));
@@ -128,12 +128,11 @@ async fn a_request_dropped_before_it_is_sent_rolls_the_early_fence_back() {
     let permit = ok(authority.serving_append_permit());
     let executor = leased_executor(&world, &authority);
     let (token, reservation) = early_fence(&world, &authority, 2);
-    let request = executor.append_consent_revocation(
+    let request = executor.revoke_consent(
         world.timeline,
         (world.revocation(2), None),
         scope(),
         permit,
-        10,
         reservation,
         authority.clone(),
     );
@@ -149,16 +148,15 @@ fn a_queued_command_dropped_before_it_runs_rolls_the_early_fence_back() {
     let permit = ok(authority.serving_append_permit());
     let (token, reservation) = early_fence(&world, &authority, 2);
     let (reply, _receiver) = oneshot::channel();
-    let command = Command::AppendConsentRevocation {
+    let command = Command::Action(Box::new(RevokeConsentCommand {
         timeline: world.timeline,
         revocation: (world.revocation(2), None),
         cleanup_scope: scope(),
         permit,
-        maximum: 10,
         reservation,
         authority: authority.clone(),
         reply,
-    };
+    }));
     drop(command);
     assert!(grant_valid(&world, &authority, &token, 1));
 }

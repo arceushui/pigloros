@@ -402,7 +402,8 @@ mod finish;
 mod fixture;
 mod run;
 pub use assemble::{
-    CommunityAssembledPassV1, CommunityPassMemberSuppliedV1, CommunityPassMintedSuppliedV1,
+    CommunityAssembledPassV1, CommunityFinishCandidateV1, CommunityFinishMemberSuppliedV1,
+    CommunityFinishSuppliedV1, CommunityPassMemberSuppliedV1, CommunityPassMintedSuppliedV1,
     CommunityPassObservationSuppliedV1, CommunityPassSuppliedV1,
 };
 pub use drive::{CommunityDrivenPassV1, CommunityPassRunFactsV1};
