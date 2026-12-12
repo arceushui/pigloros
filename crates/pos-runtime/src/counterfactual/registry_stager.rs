@@ -1,0 +1,71 @@
+//! A stager that declares a Fork's Ticks from the registered Drivers.
+//!
+//! The stager holds the registry restored over the Fork's prefix and steps its
+//! Drivers against that prefix for every Tick. Each Driver's declared step
+//! takes its policy identity and one output authority per output from the
+//! registry entry, so a Driver cannot declare an authority its output policy
+//! does not bind. The stager never receives a store: the host supplies the
+//! Fork's ancestry and its committed Event prefix once.
+
+use pos_core::{ids::TimelineId, Event, Seq, TimelineMeta};
+
+use super::coordinator::{
+    CounterfactualDeclaringTickStagerV1, CounterfactualStagedTickV1, CounterfactualTickFailureV1,
+    CounterfactualTickInputsV1,
+};
+use crate::registry::PluginRegistry;
+
+/// Stages every Tick of a Fork as the steps its registered Drivers declare.
+pub struct RegistryBackedStagerV1<'a> {
+    registry: &'a mut PluginRegistry,
+    fork: TimelineId,
+    ancestry: Vec<TimelineMeta>,
+    observed_through: Seq,
+    committed_events: Vec<Event>,
+}
+
+impl<'a> RegistryBackedStagerV1<'a> {
+    /// Build a stager over `registry`, restored over the prefix of `fork`
+    /// through `observed_through`.
+    ///
+    /// `ancestry` is the Fork's ancestry from `pos_core::fork_ancestry`, and
+    /// `committed_events` the host-filtered Event prefix of the Fork through
+    /// `observed_through`.
+    #[must_use]
+    pub const fn new(
+        registry: &'a mut PluginRegistry,
+        fork: TimelineId,
+        ancestry: Vec<TimelineMeta>,
+        observed_through: Seq,
+        committed_events: Vec<Event>,
+    ) -> Self {
+        Self {
+            registry,
+            fork,
+            ancestry,
+            observed_through,
+            committed_events,
+        }
+    }
+}
+
+impl CounterfactualDeclaringTickStagerV1 for RegistryBackedStagerV1<'_> {
+    fn stage_tick_with_dependencies(
+        &mut self,
+        _inputs: &CounterfactualTickInputsV1<'_>,
+    ) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
+        let steps = self
+            .registry
+            .step_fork_drivers(
+                self.fork,
+                &self.ancestry,
+                self.observed_through,
+                &self.committed_events,
+            )
+            .map_err(|_| CounterfactualTickFailureV1)?;
+        Ok(CounterfactualStagedTickV1 {
+            steps,
+            ..CounterfactualStagedTickV1::default()
+        })
+    }
+}

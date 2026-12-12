@@ -1746,6 +1746,26 @@ mod cases {
         Ok(())
     }
 
+    #[cfg(feature = "test-support")]
+    #[tokio::test(start_paused = true)]
+    async fn the_fence_diagnostic_names_each_attempt_and_the_refusal() -> TestResult {
+        use crate::provider_runtime::fence_diagnostic;
+        let runtime = Runtime::new()?;
+        started_and_dropped(&runtime, FakeInput::new(6))?;
+        let taken = fence_diagnostic(&runtime.lifecycle.fence_and_snapshot().await);
+        assert_eq!(
+            taken,
+            "control-exchange timing: fence view taken, cleanup_proved \
+             [06060606060606060606060606060606=false]"
+        );
+        let refused = fence_diagnostic(&runtime.lifecycle.fence_and_snapshot().await);
+        assert_eq!(
+            refused,
+            "control-exchange timing: fence view refused: the runtime was fenced for recovery"
+        );
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_recovery_fence_quiesces_an_attempt_mid_activation() -> TestResult {
         let runtime = Runtime::new()?;

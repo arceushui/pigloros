@@ -39,10 +39,10 @@ pub(super) struct ScopedRefsV1<'a> {
 }
 
 /// The canonical bytes and the digests of the quote, the CSB1 and the CPV1.
-pub(super) struct ScopeBytesV1 {
-    pub(super) csb1: Vec<u8>,
-    pub(super) cpv1: Vec<u8>,
-    pub(super) cbq1: Vec<u8>,
+pub(in crate::community) struct ScopeBytesV1 {
+    pub(in crate::community) csb1: Zeroizing<Vec<u8>>,
+    pub(in crate::community) cpv1: Zeroizing<Vec<u8>>,
+    pub(in crate::community) cbq1: Zeroizing<Vec<u8>>,
     pub(super) digests: [Hash; 3],
 }
 
@@ -204,9 +204,9 @@ impl<'a> ScopedRefsV1<'a> {
                         &refs,
                     ))
                     .map(|provenance| ScopeBytesV1 {
-                        csb1: scope.to_canonical_cbor().to_vec(),
-                        cpv1: provenance.to_canonical_cbor().to_vec(),
-                        cbq1: quote.to_canonical_cbor().to_vec(),
+                        csb1: scope.to_canonical_cbor(),
+                        cpv1: provenance.to_canonical_cbor(),
+                        cbq1: quote.to_canonical_cbor(),
                         digests: [quote.digest(), scope.digest(), provenance.digest()],
                     })
                 })
