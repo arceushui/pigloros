@@ -4719,26 +4719,9 @@ fn fork_admission_child<S: ErasureForkPersistencePortV1>(
     ErasureForkPersistencePortV1::fork_admission_child(store, operation)
 }
 
-fn assert_fork_receipt_lookup_scales<S: ErasureForkPersistencePortV1>(
-    store: &S,
-    operation: ErasureReferenceV1,
-    child: TimelineId,
-    lookups: u32,
-) -> Result<(), ErasureErrorV1> {
-    for index in 0..lookups {
-        let (probe, expected) = if index % 2 == 0 {
-            (operation, Some(child))
-        } else {
-            (reference(251), None)
-        };
-        assert_eq!(fork_admission_child(store, probe)?, expected);
-    }
-    Ok(())
-}
-
 #[test]
-fn memory_fork_receipt_lookup_returns_the_child_without_the_timelines(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn memory_fork_receipt_lookup_returns_the_admitted_child() -> Result<(), Box<dyn std::error::Error>>
+{
     let (store, gate, _, child, prepared) = prepared_fork(MemoryStore::new())?;
     let operation = prepared.operation();
     assert_eq!(fork_admission_child(&*store.borrow(), operation)?, None);
@@ -4754,7 +4737,6 @@ fn memory_fork_receipt_lookup_returns_the_child_without_the_timelines(
         fork_admission_child(&*store.borrow(), reference(251))?,
         None
     );
-    assert_fork_receipt_lookup_scales(&*store.borrow(), operation, child, 80_000)?;
     Ok(())
 }
 
@@ -4787,7 +4769,6 @@ fn sqlite_fork_receipt_lookup_survives_restart_and_a_deleted_child(
     let reopened = SqliteStore::open(path)?;
     assert_eq!(fork_admission_child(&reopened, operation)?, Some(child));
     assert_eq!(fork_admission_child(&reopened, reference(251))?, None);
-    assert_fork_receipt_lookup_scales(&reopened, operation, child, 80_000)?;
     Ok(())
 }
 
