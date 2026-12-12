@@ -389,17 +389,21 @@ fn validates_ustar_numeric_metadata_and_terminators() {
     assert_eq!(validate_plugin_wit_v1(&bytes), Err(Error::Malformed));
 }
 
-fn package_chain(count: usize) -> String {
-    let mut source = String::new();
-    for index in 0..count {
-        let body = if index + 1 == count {
-            String::from("type value = u8;")
-        } else {
-            format!("use local:p{}/api.{{value}};", index + 1)
-        };
+/// `count` inline packages, all reachable from `local:p0/api`. The first
+/// package uses every other package's type directly, so each alias stays
+/// shallow: wit-parser 0.264 counts alias chains toward its type-depth limit
+/// of 100, which a 255-package chain of uses would exceed before the package
+/// bound is ever reached.
+fn package_fan(count: usize) -> String {
+    let mut uses = String::new();
+    for index in 1..count {
+        assert!(write!(uses, "use local:p{index}/api.{{value as v{index}}}; ").is_ok());
+    }
+    let mut source = format!("package local:p0 {{ interface api {{ {uses}type value = u8; }} }}\n");
+    for index in 1..count {
         assert!(writeln!(
             source,
-            "package local:p{index} {{ interface api {{ {body} }} }}"
+            "package local:p{index} {{ interface api {{ type value = u8; }} }}"
         )
         .is_ok());
     }
@@ -415,7 +419,7 @@ fn bounds_all_packages_including_inline_declarations_before_resolution() {
     ] {
         let source = format!(
             "package pigloros:plugin@0.1.0; world community-plugin {{ import local:p0/api; }} {}",
-            package_chain(nested)
+            package_fan(nested)
         );
         assert_eq!(
             validate_plugin_wit_v1(&archive(&[("main.wit", source.as_bytes())])),
@@ -423,7 +427,7 @@ fn bounds_all_packages_including_inline_declarations_before_resolution() {
         );
     }
     for (nested, expected) in [(254, Ok(())), (255, Err(Error::BoundsExceeded))] {
-        let source = format!("package local:other; {}", package_chain(nested));
+        let source = format!("package local:other; {}", package_fan(nested));
         assert_eq!(
             validate_plugin_wit_v1(&archive(&[
                 ("a/main.wit", WORLD),
@@ -449,7 +453,7 @@ fn parses_a_maximum_archive_with_an_actual_large_wit_source() -> Result<(), Erro
 fn stops_before_parsing_a_later_group_after_the_package_budget_is_exhausted() {
     let source = format!(
         "package pigloros:plugin@0.1.0; world community-plugin {{ import local:p0/api; }} {}",
-        package_chain(255)
+        package_fan(255)
     );
     let bytes = archive(&[
         ("a/full.wit", source.as_bytes()),
