@@ -16,5 +16,11 @@ appliance or another production host.
   evidence reviewer key, never signs a PCR1 that is attached to a release, and
   belongs to the dev/test domain only.
 
+- `evidence-reviewer-dev-test.id` is the key id that the QEMU evidence checker
+  writes into the unsigned PCR1 of each architecture, and
+  `evidence-reviewer-dev-test.pub` is the hex Ed25519 public key it names. The
+  private key is not stored in this repository: the reviewer signs offline, and
+  this key never signs release evidence.
+
 The release root-hash private key is not stored in this repository. A released
 build must use evidence signed under its release certificate.
