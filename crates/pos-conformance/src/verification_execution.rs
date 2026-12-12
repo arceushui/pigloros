@@ -1,11 +1,9 @@
 //! Shared machinery of the ADR-062 Revision 8 execution steps.
 //!
-//! [`crate::recorded_replay`] (slice R2, #1220) and
-//! `profile_recomputation` of the experiment host (slice R3, #1221) share one result shape,
-//! one refusal vocabulary, one `VRR1` sealing path and one digest scheme. The
-//! digest scheme is the accepted `RecordedReplay` scheme of the ADR-062
-//! Revision 8 note "Recorded Replay Digests" (2026-10-30, section 2); it is
-//! not the `pos-conformance` `AuthoritativeFixture` / EV1 scheme.
+//! [`crate::recorded_replay`] and `profile_recomputation` of the experiment host
+//! share one result shape, one refusal vocabulary, one `VRR1` sealing path and
+//! one digest scheme. It is the accepted `RecordedReplay` digest scheme, not
+//! the `pos-conformance` `AuthoritativeFixture` / EV1 scheme.
 //!
 //! Each digest is BLAKE3 over a domain string, a zero byte and the listed
 //! fields; integers are big endian:
@@ -138,10 +136,10 @@ pub struct VerificationExecutionOutcomeV1 {
 /// One closed refusal before or during execution.
 #[derive(Clone, Copy)]
 pub struct Refusal {
-    pub outcome: VerificationOutcomeV1,
-    pub replay_claim: ReplayClaimV1,
-    pub code: SafeErrorCodeV1,
-    pub coordinate: Option<VerificationPreflightCoordinateV1>,
+    pub(crate) outcome: VerificationOutcomeV1,
+    pub(crate) replay_claim: ReplayClaimV1,
+    pub(crate) code: SafeErrorCodeV1,
+    pub(crate) coordinate: Option<VerificationPreflightCoordinateV1>,
 }
 
 /// The preflight's closure refusal, reported when a closure member is missing.
@@ -165,8 +163,7 @@ const fn missing_claim(claim: ReplayClaimV1) -> ReplayClaimV1 {
 }
 
 /// An `UnverifiableArtifactsMissing` refusal at `replay_claim`.
-#[must_use]
-pub const fn missing(claim: ReplayClaimV1) -> Refusal {
+pub(crate) const fn missing(claim: ReplayClaimV1) -> Refusal {
     Refusal {
         outcome: VerificationOutcomeV1::UnverifiableArtifactsMissing,
         replay_claim: missing_claim(claim),
@@ -204,8 +201,7 @@ pub const fn resource_limit_exceeded(claim: ReplayClaimV1) -> Refusal {
 /// Map the preflight's first error to a refusal. A closure or provenance
 /// error is `UnverifiableArtifactsMissing`, a profile error is
 /// `IncompatibleProfile`, and every other code is `InvalidManifest`.
-#[must_use]
-pub const fn preflight_refusal(
+pub(crate) const fn preflight_refusal(
     error: VerificationPreflightErrorV1,
     declared_claim: ReplayClaimV1,
 ) -> Refusal {
@@ -323,6 +319,7 @@ pub fn admit_class(
 }
 
 /// The number of Events, saturating at `u64::MAX`.
+#[must_use]
 pub fn event_count(events: &[Event]) -> u64 {
     u64::try_from(events.len()).unwrap_or(u64::MAX)
 }
