@@ -26,6 +26,10 @@ fn owner(number: u128) -> String {
     format!("subject:{number:032x}")
 }
 
+fn root() -> TimelineId {
+    TimelineId::from_ulid(ulid::Ulid::from_bytes([5; 16]))
+}
+
 fn staging_identity<'a>(
     owner_id: &'a str,
     epoch: u64,
@@ -132,8 +136,9 @@ fn assert_refused<T: std::fmt::Debug>(result: &Result<T, CoreError>) {
 
 fn raw_insert(conn: &Connection, values: &[Value; 3]) -> rusqlite::Result<usize> {
     conn.execute(
-        "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id) VALUES (?1, ?2, ?3)",
-        params![values[0], values[1], values[2]],
+        "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![values[0], values[1], values[2], root().to_string()],
     )
 }
 
@@ -298,6 +303,74 @@ fn the_epoch_ceiling_is_the_highest_epoch_in_any_lifecycle_state() -> TestResult
 }
 
 #[test]
+fn the_staged_ceiling_reads_the_root_that_the_own_record_names() -> TestResult {
+    let mut store = registry_store()?;
+    let subject = owner(1);
+    register_directly(&mut store, &subject, 3, 1)?;
+    let identity = staging_identity(&subject, 4, &STORE);
+    assert_refused(&store.staged_registry_epoch_ceiling(&identity));
+
+    store.commit_subject_key_staging_record(&identity, root())?;
+    assert_eq!(store.staged_registry_epoch_ceiling(&identity)?, 3);
+    assert!(store.conn.is_autocommit(), "the read left no transaction");
+    assert_refused(&store.staged_registry_epoch_ceiling(&staging_identity(
+        &subject,
+        4,
+        &OTHER_STORE,
+    )));
+    assert_refused(&store.staged_registry_epoch_ceiling(&staging_identity("owner-a", 4, &STORE)));
+
+    fence(&store.conn, TimelineId::new(), 2)?;
+    assert_eq!(store.staged_registry_epoch_ceiling(&identity)?, 3);
+    fence(&store.conn, root(), 2)?;
+    assert_refused(&store.staged_registry_epoch_ceiling(&identity));
+    Ok(())
+}
+
+#[test]
+fn the_table_refuses_a_root_that_is_not_26_characters_of_text() -> TestResult {
+    let store = registry_store()?;
+    for value in [
+        Value::Text("U".repeat(25)),
+        Value::Text("U".repeat(27)),
+        Value::Integer(5),
+        Value::Null,
+    ] {
+        assert!(store
+            .conn
+            .execute(
+                "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id)
+                 VALUES (?1, 1, ?2, ?3)",
+                params![owner(1), STORE.as_slice(), value],
+            )
+            .is_err());
+    }
+    assert_eq!(row_count(&store.conn)?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_record_with_an_unparseable_root_fails_every_read_closed() -> TestResult {
+    let store = registry_store()?;
+    store.conn.execute(
+        "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id)
+         VALUES (?1, 1, ?2, ?3)",
+        params![owner(1), STORE.as_slice(), "U".repeat(26)],
+    )?;
+    store.conn.execute(
+        "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id)
+         VALUES (?1, 2, ?2, ?3)",
+        params![owner(1), STORE.as_slice(), "01arz3ndektsv4rrffq69g5fav"],
+    )?;
+    assert_refused(&store.staged_registry_epoch_ceiling(&staging_identity(&owner(1), 1, &STORE)));
+    assert_refused(&store.read_subject_key_staging_records());
+    assert_refused(&store.recover_subject_key_staging(&STORE));
+    assert_refused(&store.staged_registry_epoch_ceiling(&staging_identity(&owner(1), 2, &STORE)));
+    assert_eq!(row_count(&store.conn)?, 2);
+    Ok(())
+}
+
+#[test]
 fn the_epoch_ceiling_refuses_a_bad_owner_a_fence_and_an_unreadable_registry() -> TestResult {
     let store = registry_store()?;
     let timeline = TimelineId::new();
@@ -359,9 +432,10 @@ fn p1_is_never_treated_as_empty() -> TestResult {
 #[test]
 fn a_staging_record_commits_once_and_is_never_replaced() -> TestResult {
     let store = registry_store()?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE))?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(2), 1, &OTHER_STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE), root())?;
+    store
+        .commit_subject_key_staging_record(&staging_identity(&owner(2), 1, &OTHER_STORE), root())?;
     assert_eq!(
         rows(&store.conn)?,
         vec![
@@ -370,16 +444,15 @@ fn a_staging_record_commits_once_and_is_never_replaced() -> TestResult {
             row_of(&owner(2), 1, &OTHER_STORE),
         ]
     );
-    assert_refused(&store.commit_subject_key_staging_record(&staging_identity(
-        &owner(1),
-        1,
-        &STORE,
-    )));
-    assert_refused(&store.commit_subject_key_staging_record(&staging_identity(
-        &owner(1),
-        1,
-        &OTHER_STORE,
-    )));
+    assert_refused(
+        &store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root()),
+    );
+    assert_refused(
+        &store.commit_subject_key_staging_record(
+            &staging_identity(&owner(1), 1, &OTHER_STORE),
+            root(),
+        ),
+    );
     assert_eq!(
         rows(&store.conn)?[0],
         row_of(&owner(1), 1, &STORE),
@@ -393,26 +466,25 @@ fn a_staging_record_commits_once_and_is_never_replaced() -> TestResult {
 fn a_staging_record_refuses_invalid_input_and_stages_nothing() -> TestResult {
     let store = registry_store()?;
     assert_refused(
-        &store.commit_subject_key_staging_record(&staging_identity("owner-a", 1, &STORE)),
+        &store.commit_subject_key_staging_record(&staging_identity("owner-a", 1, &STORE), root()),
     );
-    assert_refused(&store.commit_subject_key_staging_record(&staging_identity(
-        &owner(1),
-        0,
-        &STORE,
-    )));
-    assert_refused(&store.commit_subject_key_staging_record(&staging_identity(
-        &owner(1),
-        u64::MAX,
-        &STORE,
-    )));
-    assert_refused(&store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &[])));
-    assert_refused(&store.commit_subject_key_staging_record(&staging_identity(
-        &owner(1),
-        1,
-        &[1; 33],
-    )));
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &[1; 32]))?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &[1]))?;
+    assert_refused(
+        &store.commit_subject_key_staging_record(&staging_identity(&owner(1), 0, &STORE), root()),
+    );
+    assert_refused(
+        &store.commit_subject_key_staging_record(
+            &staging_identity(&owner(1), u64::MAX, &STORE),
+            root(),
+        ),
+    );
+    assert_refused(
+        &store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &[]), root()),
+    );
+    assert_refused(
+        &store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &[1; 33]), root()),
+    );
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &[1; 32]), root())?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &[1]), root())?;
     assert_eq!(rows(&store.conn)?.len(), 2);
     Ok(())
 }
@@ -420,9 +492,9 @@ fn a_staging_record_refuses_invalid_input_and_stages_nothing() -> TestResult {
 #[test]
 fn a_registration_registers_activates_and_unstages_in_one_commit() -> TestResult {
     let store = registry_store()?;
-    let timeline = TimelineId::new();
+    let timeline = root();
     let subject = owner(1);
-    store.commit_subject_key_staging_record(&staging_identity(&subject, 1, &STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&subject, 1, &STORE), root())?;
     assert_eq!(
         store.subject_key_lifecycle(&subject, 1)?,
         Lifecycle::Absent,
@@ -437,7 +509,7 @@ fn a_registration_registers_activates_and_unstages_in_one_commit() -> TestResult
     assert_eq!(store.subject_registry_epoch_ceiling(&subject, timeline)?, 1);
 
     // A rotation retains the previous epoch for decryption only.
-    store.commit_subject_key_staging_record(&staging_identity(&subject, 2, &STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&subject, 2, &STORE), root())?;
     store.register_subject_key(&staging_identity(&subject, 2, &STORE), timeline, digest(12))?;
     let registry = load_registry(&store)?;
     let owner_id = OwnerIdV1::new(&subject)?;
@@ -462,11 +534,14 @@ fn a_registration_registers_activates_and_unstages_in_one_commit() -> TestResult
 #[test]
 fn a_registration_at_or_below_the_high_water_mark_is_refused() -> TestResult {
     let mut store = registry_store()?;
-    let timeline = TimelineId::new();
+    let timeline = root();
     let subject = owner(1);
     register_directly(&mut store, &subject, 3, 1)?;
     for epoch in [1, 2, 3] {
-        store.commit_subject_key_staging_record(&staging_identity(&subject, epoch, &STORE))?;
+        store.commit_subject_key_staging_record(
+            &staging_identity(&subject, epoch, &STORE),
+            root(),
+        )?;
         assert_refused(&store.register_subject_key(
             &staging_identity(&subject, epoch, &STORE),
             timeline,
@@ -486,7 +561,7 @@ fn a_registration_at_or_below_the_high_water_mark_is_refused() -> TestResult {
         Lifecycle::Absent,
         "nothing was registered"
     );
-    store.commit_subject_key_staging_record(&staging_identity(&subject, 4, &STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&subject, 4, &STORE), root())?;
     store.register_subject_key(&staging_identity(&subject, 4, &STORE), timeline, digest(9))?;
     Ok(())
 }
@@ -494,14 +569,15 @@ fn a_registration_at_or_below_the_high_water_mark_is_refused() -> TestResult {
 #[test]
 fn a_registration_needs_its_own_stores_record() -> TestResult {
     let store = registry_store()?;
-    let timeline = TimelineId::new();
+    let timeline = root();
     let subject = owner(1);
     assert_refused(&store.register_subject_key(
         &staging_identity(&subject, 1, &STORE),
         timeline,
         digest(1),
     ));
-    store.commit_subject_key_staging_record(&staging_identity(&subject, 1, &OTHER_STORE))?;
+    store
+        .commit_subject_key_staging_record(&staging_identity(&subject, 1, &OTHER_STORE), root())?;
     assert_refused(&store.register_subject_key(
         &staging_identity(&subject, 1, &STORE),
         timeline,
@@ -521,9 +597,9 @@ fn a_registration_needs_its_own_stores_record() -> TestResult {
 #[test]
 fn a_registration_refuses_a_fence_reused_material_and_invalid_input() -> TestResult {
     let mut store = registry_store()?;
-    let timeline = TimelineId::new();
+    let timeline = root();
     register_directly(&mut store, &owner(2), 1, 5)?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
 
     assert_refused(&store.register_subject_key(
         &staging_identity(&owner(1), 1, &STORE),
@@ -557,11 +633,8 @@ fn a_registration_refuses_a_fence_reused_material_and_invalid_input() -> TestRes
         Lifecycle::Absent
     );
 
-    store.register_subject_key(
-        &staging_identity(&owner(1), 1, &STORE),
-        TimelineId::new(),
-        digest(6),
-    )?;
+    store.conn.execute_batch("DELETE FROM erasure_fence_rows")?;
+    store.register_subject_key(&staging_identity(&owner(1), 1, &STORE), timeline, digest(6))?;
     assert_eq!(
         store.subject_key_lifecycle(&owner(1), 1)?,
         Lifecycle::Live(digest(6))
@@ -570,10 +643,30 @@ fn a_registration_refuses_a_fence_reused_material_and_invalid_input() -> TestRes
 }
 
 #[test]
+fn a_registration_refuses_a_root_other_than_the_one_the_record_names() -> TestResult {
+    let store = registry_store()?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
+    assert_refused(&store.register_subject_key(
+        &staging_identity(&owner(1), 1, &STORE),
+        TimelineId::new(),
+        digest(6),
+    ));
+    assert_eq!(rows(&store.conn)?, vec![row_of(&owner(1), 1, &STORE)]);
+    assert_eq!(
+        store.subject_key_lifecycle(&owner(1), 1)?,
+        Lifecycle::Absent,
+        "the refused registration was taken back"
+    );
+    store.register_subject_key(&staging_identity(&owner(1), 1, &STORE), root(), digest(6))?;
+    Ok(())
+}
+
+#[test]
 fn deleting_a_record_is_idempotent_and_never_releases_another_stores_claim() -> TestResult {
     let store = registry_store()?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &OTHER_STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
+    store
+        .commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &OTHER_STORE), root())?;
 
     store.delete_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE))?;
     store.delete_subject_key_staging_record(&staging_identity(&owner(2), 1, &STORE))?;
@@ -621,7 +714,8 @@ fn recovery_deletes_foreign_and_registered_records_and_returns_the_orphans() -> 
         (&pending, 1, STORE),
         (&destroyed, 1, STORE),
     ] {
-        store.commit_subject_key_staging_record(&staging_identity(subject, epoch, &bound))?;
+        store
+            .commit_subject_key_staging_record(&staging_identity(subject, epoch, &bound), root())?;
     }
     let before = load_registry(&store)?;
 
@@ -633,11 +727,13 @@ fn recovery_deletes_foreign_and_registered_records_and_returns_the_orphans() -> 
                 owner_id: orphan.clone(),
                 epoch: 1,
                 store_file_id: STORE.to_vec(),
+                root_timeline_id: root(),
             },
             SubjectKeyStagingRecordV1 {
                 owner_id: below_mark.clone(),
                 epoch: 2,
                 store_file_id: STORE.to_vec(),
+                root_timeline_id: root(),
             },
         ]
     );
@@ -671,8 +767,9 @@ fn reading_staging_records_preserves_foreign_and_registered_rows() -> TestResult
     let registered = owner(1);
     let foreign = owner(2);
     register_directly(&mut store, &registered, 1, 31)?;
-    store.commit_subject_key_staging_record(&staging_identity(&registered, 1, &STORE))?;
-    store.commit_subject_key_staging_record(&staging_identity(&foreign, 1, &OTHER_STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&registered, 1, &STORE), root())?;
+    store
+        .commit_subject_key_staging_record(&staging_identity(&foreign, 1, &OTHER_STORE), root())?;
 
     assert_eq!(
         store.read_subject_key_staging_records()?,
@@ -681,11 +778,13 @@ fn reading_staging_records_preserves_foreign_and_registered_rows() -> TestResult
                 owner_id: registered.clone(),
                 epoch: 1,
                 store_file_id: STORE.to_vec(),
+                root_timeline_id: root(),
             },
             SubjectKeyStagingRecordV1 {
                 owner_id: foreign.clone(),
                 epoch: 1,
                 store_file_id: OTHER_STORE.to_vec(),
+                root_timeline_id: root(),
             },
         ]
     );
@@ -703,17 +802,13 @@ fn reading_staging_records_preserves_foreign_and_registered_rows() -> TestResult
 #[test]
 fn a_copied_store_deletes_only_its_foreign_record() -> TestResult {
     let original = registry_store()?;
-    original.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
-    original.register_subject_key(
-        &staging_identity(&owner(1), 1, &STORE),
-        TimelineId::new(),
-        digest(1),
-    )?;
+    original.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
+    original.register_subject_key(&staging_identity(&owner(1), 1, &STORE), root(), digest(1))?;
 
     // The copy was taken between steps 3 and 6, so it still holds the record,
     // but it is a different file with another identity.
     let copy = registry_store()?;
-    copy.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
+    copy.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
     assert!(copy.recover_subject_key_staging(&OTHER_STORE)?.is_empty());
     assert!(rows(&copy.conn)?.is_empty());
     assert_eq!(
@@ -735,7 +830,10 @@ fn an_unparseable_staging_table_fails_recovery_closed_and_deletes_nothing() -> T
     ];
     for (name, values) in bad_rows {
         let store = registry_store()?;
-        store.commit_subject_key_staging_record(&staging_identity(&owner(2), 1, &OTHER_STORE))?;
+        store.commit_subject_key_staging_record(
+            &staging_identity(&owner(2), 1, &OTHER_STORE),
+            root(),
+        )?;
         store
             .conn
             .execute_batch("PRAGMA ignore_check_constraints = ON")?;
@@ -752,8 +850,13 @@ fn a_staging_table_over_the_bound_fails_recovery_closed() -> TestResult {
     store.conn.execute_batch("BEGIN")?;
     for number in 1..=MAX_STAGING_RECORDS + 1 {
         store.conn.execute(
-            "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id) VALUES (?1, 1, ?2)",
-            params![owner(u128::try_from(number)?), OTHER_STORE.as_slice()],
+            "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id)
+             VALUES (?1, 1, ?2, ?3)",
+            params![
+                owner(u128::try_from(number)?),
+                OTHER_STORE.as_slice(),
+                root().to_string()
+            ],
         )?;
     }
     store.conn.execute_batch("COMMIT")?;
@@ -772,7 +875,8 @@ fn a_staging_table_over_the_bound_fails_recovery_closed() -> TestResult {
 #[test]
 fn recovery_refuses_a_bad_bound_identity_and_a_missing_table_and_deletes_nothing() -> TestResult {
     let store = registry_store()?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &OTHER_STORE))?;
+    store
+        .commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &OTHER_STORE), root())?;
     assert_refused(&store.recover_subject_key_staging(&[]));
     assert_refused(&store.recover_subject_key_staging(&[1; 33]));
     assert_eq!(rows(&store.conn)?.len(), 1, "an empty id matches no store");
@@ -1013,14 +1117,14 @@ fn both_groups_are_listed_together_and_independently() -> TestResult {
 #[test]
 fn staging_operations_compose_inside_an_outer_transaction_and_roll_back() -> TestResult {
     let store = registry_store()?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
     store.conn.execute_batch("BEGIN IMMEDIATE")?;
-    let timeline = TimelineId::new();
+    let timeline = root();
     assert_eq!(
         store.subject_registry_epoch_ceiling(&owner(1), timeline)?,
         0
     );
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE), root())?;
     store.register_subject_key(&staging_identity(&owner(1), 1, &STORE), timeline, digest(1))?;
     assert_eq!(
         store.registered_subject_root_material_digest(&owner(1), 1)?,
@@ -1044,14 +1148,10 @@ fn staging_operations_compose_inside_an_outer_transaction_and_roll_back() -> Tes
 #[test]
 fn staging_operations_inside_an_outer_write_transaction_commit_with_it() -> TestResult {
     let store = registry_store()?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
     store.conn.execute_batch("BEGIN IMMEDIATE")?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE))?;
-    store.register_subject_key(
-        &staging_identity(&owner(1), 1, &STORE),
-        TimelineId::new(),
-        digest(1),
-    )?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE), root())?;
+    store.register_subject_key(&staging_identity(&owner(1), 1, &STORE), root(), digest(1))?;
     store.conn.execute_batch("COMMIT")?;
     assert_eq!(rows(&store.conn)?, vec![row_of(&owner(1), 2, &STORE)]);
     assert_eq!(
@@ -1093,14 +1193,14 @@ fn a_refused_registration_in_an_outer_write_transaction_saves_no_registry() -> T
 #[test]
 fn staging_writes_refuse_inside_any_outer_transaction_that_is_not_a_write() -> TestResult {
     let store = registry_store()?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
     store.conn.execute_batch("BEGIN")?;
-    let timeline = TimelineId::new();
+    let timeline = root();
     let results = [
         store
             .subject_registry_epoch_ceiling(&owner(1), timeline)
             .map(|_| ()),
-        store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE)),
+        store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE), root()),
         store.register_subject_key(&staging_identity(&owner(1), 1, &STORE), timeline, digest(1)),
         store.delete_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE)),
         store.recover_subject_key_staging(&OTHER_STORE).map(|_| ()),
@@ -1155,14 +1255,14 @@ fn a_panic_in_a_read_snapshot_still_rolls_it_back() -> TestResult {
 #[test]
 fn a_failed_transaction_start_refuses_every_write_with_a_fixed_message() -> TestResult {
     let store = registry_store()?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
-    let timeline = TimelineId::new();
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
+    let timeline = root();
     FAIL_BEGIN_IMMEDIATE.with(|flag| flag.set(true));
     let write_results = [
         store
             .subject_registry_epoch_ceiling(&owner(1), timeline)
             .map(|_| ()),
-        store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE)),
+        store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE), root()),
         store.register_subject_key(&staging_identity(&owner(1), 1, &STORE), timeline, digest(1)),
         store.delete_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE)),
         store.recover_subject_key_staging(&OTHER_STORE).map(|_| ()),
@@ -1188,17 +1288,15 @@ fn a_stale_inventory_data_version_refuses_every_write_first() -> TestResult {
     let path = path.to_str().ok_or("non-UTF-8 path")?;
     let mut store = SqliteStore::open(path)?;
     store.save_key_registry(&KeyRegistryStateV1::new())?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    let timeline = TimelineId::new();
+    let timeline = root();
 
     Connection::open(path)?.execute_batch("CREATE TABLE other_writer (value INTEGER)")?;
     assert_refused(&store.subject_registry_epoch_ceiling(&owner(1), timeline));
-    assert_refused(&store.commit_subject_key_staging_record(&staging_identity(
-        &owner(1),
-        2,
-        &STORE,
-    )));
+    assert_refused(
+        &store.commit_subject_key_staging_record(&staging_identity(&owner(1), 2, &STORE), root()),
+    );
     assert_refused(&store.register_subject_key(
         &staging_identity(&owner(1), 1, &STORE),
         timeline,
@@ -1224,7 +1322,7 @@ fn a_stale_inventory_data_version_refuses_every_read() -> TestResult {
     register_directly(&mut store, &owner(2), 1, 9)?;
     begin_destruction(&mut store, &owner(2), 1, 9)?;
     register_directly(&mut store, &owner(3), 1, 10)?;
-    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE))?;
+    store.commit_subject_key_staging_record(&staging_identity(&owner(1), 1, &STORE), root())?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
 
     // Each read succeeds before another connection writes.

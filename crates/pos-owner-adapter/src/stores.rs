@@ -7,10 +7,11 @@
 //! reads the subject's root Timeline from the owner rows of the same guarded
 //! transaction; a subject without exactly one root Timeline refuses, including
 //! a subject that also owns an imported root, and unlock needs none. The root
-//! that the epoch step resolved is held until registration, which resolves it
-//! again and refuses unless it is the same Timeline.
-//! Every store failure becomes the one registry refusal, because the adapter
-//! cannot tell a definite refusal from an unknown commit.
+//! that the epoch step resolved is held until the staging record, which
+//! records it, and until registration, which resolves it again and refuses
+//! unless it is the same Timeline. That refusal comes before any write, so it
+//! is reported as definite. Every other store failure becomes the one registry
+//! refusal, because the adapter cannot tell it from an unknown commit.
 
 use pos_core::{error::CoreError, EntityId, Hash, TimelineId};
 use pos_crypto::subject_key::subject_owner_id;
@@ -19,10 +20,10 @@ use pos_owner_bridge::{OwnerError, OwnerErrorKind};
 use pos_store::owner_store_binding::{ProtectedStoreFileBindingV1, QualifiedSqliteStoreV1};
 use pos_store::sqlite::owner_store_adapters::{
     commit_key_staging_record, delete_key_staging_record, register_staged_key,
-    registered_key_root_digest, staging_epoch_ceiling, subject_root_timeline,
+    registered_key_root_digest, staged_epoch_ceiling, staging_epoch_ceiling, subject_root_timeline,
 };
 
-use crate::enrollment::{EnrollmentStore, SubjectKeyRegistration};
+use crate::enrollment::{EnrollmentStore, RegistrationError, SubjectKeyRegistration};
 use crate::unlock::UnlockStore;
 
 const REGISTRY: OwnerError = OwnerError::new(OwnerErrorKind::Registry);
@@ -57,8 +58,9 @@ impl<'store> QualifiedOwnerStores<'store> {
 }
 
 /// `registry_epoch_ceiling` also records the root Timeline it resolved (or
-/// forgets it when the lookup or the read refuses); `register` requires that
-/// same root. Every call, including the discard of a failed attempt, replaces the record.
+/// forgets it when the lookup or the read refuses); the staging record and
+/// `register` require that same root. P5 reads the root from the attempt's own
+/// staging record instead, so it works while the subject owns several roots.
 impl EnrollmentStore for QualifiedOwnerStores<'_> {
     fn registry_epoch_ceiling(
         &mut self,
@@ -75,30 +77,44 @@ impl EnrollmentStore for QualifiedOwnerStores<'_> {
         resolved.map(|(_, ceiling)| ceiling)
     }
 
+    fn staged_epoch_ceiling(&mut self, owner_id: &str, epoch: u64) -> Result<u64, OwnerError> {
+        self.run(|binding| staged_epoch_ceiling(binding, owner_id, epoch))
+    }
+
     fn commit_staging_record(
         &mut self,
         owner_id: &str,
+        subject_id: EntityId,
         epoch: u64,
     ) -> Result<SubjectStoreFileIdV1, OwnerError> {
+        let expected = self.enrolling_root;
         self.run(|binding| {
-            commit_key_staging_record(binding, owner_id, epoch).map(|()| binding.store_file_id())
+            subject_root_timeline(binding, subject_id)
+                .and_then(|root| same_root(expected, root).map(|()| root))
+                .and_then(|root| commit_key_staging_record(binding, owner_id, epoch, root))
+                .map(|()| binding.store_file_id())
         })
     }
 
-    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), OwnerError> {
+    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {
         let expected = self.enrolling_root;
         self.run(|binding| {
-            subject_root_timeline(binding, registration.subject_id).and_then(|timeline| {
-                same_root(expected, timeline)?;
-                register_staged_key(
-                    binding,
-                    &registration.owner_id,
-                    registration.epoch,
-                    timeline,
-                    Hash::from_bytes(registration.root_material_digest),
-                )
-            })
+            subject_root_timeline(binding, registration.subject_id)
+                .ok()
+                .filter(|timeline| expected == Some(*timeline))
+                .map(|timeline| {
+                    register_staged_key(
+                        binding,
+                        &registration.owner_id,
+                        registration.epoch,
+                        timeline,
+                        Hash::from_bytes(registration.root_material_digest),
+                    )
+                })
+                .transpose()
         })
+        .map_err(RegistrationError::Unconfirmed)
+        .and_then(|registered| registered.ok_or(RegistrationError::Refused(REGISTRY)))
     }
 
     fn delete_staging_record(&mut self, owner_id: &str, epoch: u64) -> Result<(), OwnerError> {

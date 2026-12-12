@@ -32,7 +32,7 @@ use crate::community::{
     MemoryCommunityDomainV1,
 };
 use crate::community_initialization_fixture::{
-    hash, other_timeline, target, Bootstrapped, Fallible, Roster, HORIZON,
+    hash, other_timeline, target, Bootstrapped, Fallible, Roster, HORIZON, SCHEMA,
 };
 
 /// The trust-root seal of the test composition.
@@ -60,6 +60,9 @@ pub(in crate::community) struct Scene {
     pub(in crate::community) timeline: TimelineId,
     /// The roster indices the host supplies a step for.
     pub(in crate::community) steps: Vec<usize>,
+    /// The `provenance_root` of each member's CIN1, by roster index, when
+    /// the host names one.
+    pub(in crate::community) roots: Vec<[u8; 32]>,
 }
 
 impl Scene {
@@ -72,6 +75,7 @@ impl Scene {
             control: vec![[0x71; 16], [0x72; 16]],
             timeline: target(),
             steps: vec![0, 1],
+            roots: Vec::new(),
         }
     }
 }
@@ -115,10 +119,16 @@ pub(in crate::community) fn members_of<'a>(
                 prepared: CommunityPreparedInvocationInputV1 {
                     member_binding_digest: *digests.get(*index).ok_or("a member")?,
                     simulation_time: scene.request.simulation_time,
+                    provenance_root: scene
+                        .roots
+                        .get(*index)
+                        .copied()
+                        .unwrap_or(held.provenance_root),
                     timeline_position: TimelinePositionV1 {
                         timeline_id: scene.timeline.inner().to_bytes(),
                         ..held.timeline_position
                     },
+                    prior_state_schema_digest: *SCHEMA.as_bytes(),
                     ..held
                 },
                 step_inputs: if *index == 1 && !scene.alt.is_empty() {
@@ -213,7 +223,7 @@ fn drive<W: CommunityPassWorkerV1>(
 }
 
 /// [`drive`] reusing the retained observation.
-fn drive_reused<W: CommunityPassWorkerV1>(
+pub(in crate::community) fn drive_reused<W: CommunityPassWorkerV1>(
     case: &mut Case<'_>,
     scene: &Scene,
     worker: &mut W,
@@ -373,7 +383,7 @@ fn read_ref(case: &mut Case<'_>, node: u32) -> Fallible<CommunityTypedInputRefV1
 }
 
 /// `input` with one scope row the domain reads for it.
-fn register(
+pub(in crate::community) fn register(
     case: &mut Case<'_>,
     input: CommunityTypedInputRefV1<'static>,
 ) -> Fallible<CommunityTypedInputRefV1<'static>> {

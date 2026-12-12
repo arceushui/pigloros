@@ -1,5 +1,3 @@
-//! Folded ledger entries and the unified serde view (ADR-017 Decision 6).
-
 use serde::{Deserialize, Serialize};
 
 use crate::{Ledger, LedgerOutcome, LedgerPrediction};
@@ -41,8 +39,7 @@ pub struct LedgerEntry {
 impl LedgerEntry {
     /// Brier Score for a resolved entry: `(confidence - outcome)^2`.
     ///
-    /// Returns `None` while unresolved — a pending prediction has no score
-    /// (ADR-017 Decision 7: never display a fake 0.0).
+    /// Returns `None` while unresolved.
     #[must_use]
     pub fn brier_score(&self) -> Option<f64> {
         self.resolution.as_ref().map(|r| {
@@ -52,39 +49,25 @@ impl LedgerEntry {
     }
 }
 
-/// Unified JSON view of one entry — the single schema served by the gateway,
-/// the static `ledger.json`, and the CLI (ADR-017 Decision 6).
+/// Unified JSON view of one entry.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LedgerEntryView {
-    /// Prediction id (ULID string).
     pub id: String,
-    /// Short human-readable title.
     pub title: String,
-    /// The falsifiable prediction statement.
     pub statement: String,
-    /// The outcome label being predicted.
     pub predicted_outcome: String,
-    /// Confidence in `[0.0, 1.0]`.
     pub confidence: f64,
-    /// Optional domain Scenario.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scenario: Option<String>,
-    /// `"pending"` | `"overdue"` | `"resolved"`.
     pub status: String,
-    /// Brier Score when resolved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brier_score: Option<f64>,
-    /// Registration time (RFC-3339 UTC datetime).
     pub made_at: String,
-    /// Resolution deadline (RFC-3339 date).
     pub resolve_by: String,
-    /// Resolution time, when resolved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<String>,
-    /// Observed outcome, when resolved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<bool>,
-    /// OSF pre-registration URL/DOI.
     pub osf_link: String,
 }
 
@@ -108,25 +91,18 @@ impl From<&LedgerEntry> for LedgerEntryView {
     }
 }
 
-/// Unified JSON view of the whole ledger (headline + entries + warnings).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct LedgerView {
-    /// Folded, sorted entries.
     pub entries: Vec<LedgerEntryView>,
-    /// Unresolved entries whose deadline has not passed.
     pub n_pending: usize,
-    /// Unresolved entries whose deadline has passed.
     pub n_overdue: usize,
-    /// Resolved entries.
     pub n_resolved: usize,
-    /// Mean Brier Score over resolved entries; `None` until the first
-    /// resolution (ADR-017 Decision 7). Always present in JSON (`null`
-    /// when no resolutions yet) so external consumers don't have to
-    /// branch on key presence.
+    /// Mean Brier Score over resolved entries; `None` (`null` in JSON) until the
+    /// first resolution.
     #[serde(default)]
     pub mean_brier: Option<f64>,
     /// Human-readable exclusion warnings (e.g. missing OSF links).
-    /// Always present in JSON (`[]` when none) for the same reason.
+    /// Always present in JSON (`[]` when none).
     #[serde(default)]
     pub warnings: Vec<String>,
 }

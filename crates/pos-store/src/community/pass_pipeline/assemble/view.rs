@@ -5,10 +5,11 @@
 use std::collections::BTreeMap;
 
 use pos_core::community_lifecycle::{
-    CommunityGenerationAdmissionV1, CommunityGraphRootV1, CommunityHostProgressV1,
-    CommunityInitializationRequestV1, CommunityLifecycleErrorV1 as Error,
-    CommunityMemberProgressV1, CommunityMetadataEnvelopeV1, CommunityMetadataSchemaV1 as Schema,
-    CommunityPassFrontierV1, CommunityPassKeyV1, CommunitySharedCountsV1,
+    CommunityGenerationAdmissionV1, CommunityGraphCountsV1, CommunityGraphRootV1,
+    CommunityHostProgressV1, CommunityInitializationRequestV1, CommunityLifecycleErrorV1 as Error,
+    CommunityMemberHeadV1, CommunityMemberProgressV1, CommunityMetadataEnvelopeV1,
+    CommunityMetadataSchemaV1 as Schema, CommunityPassFrontierV1, CommunityPassKeyV1,
+    CommunitySelectedHeadV1, CommunitySharedCountsV1,
 };
 use pos_core::{Hash, TimelineId};
 use zeroize::Zeroizing;
@@ -27,6 +28,8 @@ pub(super) struct PassReadV1 {
     pub(super) head: Hash,
     pub(super) counters: CommunitySharedCountsV1,
     pub(super) next_ordinal: u64,
+    pub(super) heads: Vec<CommunityMemberHeadV1>,
+    pub(super) graph_counts: CommunityGraphCountsV1,
     progress: CommunityHostProgressV1,
     members: Vec<CommunityPassMemberViewV1>,
     unresolved_pass: bool,
@@ -71,15 +74,19 @@ impl MemoryCommunityDomainV1 {
                     member_views(&chain),
                     root_horizon(&chain, frontier),
                 )
-                .map(|(progress, members, root_not_after_micros)| PassReadV1 {
-                    generation: state.generation,
-                    head: state.head,
-                    counters: state.counters,
-                    next_ordinal,
-                    progress,
-                    members,
-                    unresolved_pass: self.unresolved_pass(timeline).is_some(),
-                    root_not_after_micros,
+                .and_then(|(progress, members, root_not_after_micros)| {
+                    selected_graph(&chain).map(|(heads, graph_counts)| PassReadV1 {
+                        generation: state.generation,
+                        head: state.head,
+                        counters: state.counters,
+                        next_ordinal,
+                        heads,
+                        graph_counts,
+                        progress,
+                        members,
+                        unresolved_pass: self.unresolved_pass(timeline).is_some(),
+                        root_not_after_micros,
+                    })
                 })
             })
     }
@@ -158,7 +165,11 @@ impl MemoryCommunityDomainV1 {
         selected_passes(passes, generation, frontier)
     }
 
-    fn open_sealed(&self, key: [u8; 16], sealed: &SealedMetadataV1) -> Result<Opened, Error> {
+    pub(super) fn open_sealed(
+        &self,
+        key: [u8; 16],
+        sealed: &SealedMetadataV1,
+    ) -> Result<Opened, Error> {
         schema_of(sealed).and_then(|schema| {
             self.keys
                 .get(&key)
@@ -190,7 +201,7 @@ impl MemoryCommunityDomainV1 {
     }
 }
 
-fn schema_of(sealed: &SealedMetadataV1) -> Result<Schema, Error> {
+pub(super) fn schema_of(sealed: &SealedMetadataV1) -> Result<Schema, Error> {
     CommunityMetadataEnvelopeV1::from_canonical_cbor(&sealed.envelope).map(|framed| framed.schema())
 }
 
@@ -221,10 +232,11 @@ pub(super) fn selected_passes<T>(
 }
 
 /// The schemas the view reads.
-const WANTED: [Schema; 5] = [
+const WANTED: [Schema; 6] = [
     Schema::Cgi1,
     Schema::Cms1,
     Schema::Cst1,
+    Schema::Csh1,
     Schema::Cgr1,
     Schema::Cga1,
 ];
@@ -236,6 +248,21 @@ fn last_of(chain: &[Opened], schema: Schema) -> Result<&[u8], Error> {
         .find(|(found, _)| *found == schema)
         .map(|(_, bytes)| bytes.as_slice())
         .ok_or(Error::EvidenceUnavailable)
+}
+
+/// The selected head's member heads in roster order and the selected root's
+/// graph counts.
+fn selected_graph(
+    chain: &[Opened],
+) -> Result<(Vec<CommunityMemberHeadV1>, CommunityGraphCountsV1), Error> {
+    last_of(chain, Schema::Csh1)
+        .and_then(CommunitySelectedHeadV1::from_canonical_cbor)
+        .map(|head| head.as_input().member_heads.iter().collect::<Vec<_>>())
+        .and_then(|heads| {
+            last_of(chain, Schema::Cgr1)
+                .and_then(CommunityGraphRootV1::from_canonical_cbor)
+                .map(|root| (heads, root.as_input().graph_counts))
+        })
 }
 
 fn host_progress(chain: &[Opened]) -> Result<CommunityHostProgressV1, Error> {

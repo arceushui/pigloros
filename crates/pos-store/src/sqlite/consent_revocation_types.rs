@@ -1,9 +1,7 @@
-#![cfg(any(test, feature = "test-support"))]
 //! I1, I3 and I8: the revocation journal's identities, receipts and closed errors.
 //!
 //! Every error is payload-free: it names a refusal and carries no path, row
-//! content, token or `SQLite` diagnostic. Everything here stays test-support
-//! gated until owner activation.
+//! content, token or `SQLite` diagnostic.
 
 use std::fmt;
 

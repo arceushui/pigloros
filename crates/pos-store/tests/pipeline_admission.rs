@@ -3087,9 +3087,8 @@ fn append_consent(store: &mut dyn Harness, timeline: TimelineId, first_seq: u64)
     let consent = [EventDraft::new(subject, revoked, ok(revocation.encode()))];
     let scope = AppendDedupScope::from_keyed_hash([52; 32]);
     let permit = ok(authority.serving_append_permit());
-    let appended =
-        ok(store.append_consent_revocation_bounded(timeline, &consent, permit, 10, scope));
-    assert_eq!(appended.as_ref().map(Vec::len), Some(1));
+    let appended = ok(store.append_unshared_consent_revocation(timeline, &consent, permit, scope));
+    assert_eq!(appended.len(), 1);
 }
 
 /// A Timeline whose Tick 1 is a human action over Events 1 to 3 and whose
