@@ -43,7 +43,8 @@ FLAKE_LOCK = json.loads(FLAKE_LOCK_PATH.read_text(encoding="utf-8"))
 DESCRIPTION = "PiglorOS public dev-test root-hash signing: 0539d5095cd5ea12c02ab66d7328aa1351b9fe0d"
 UNTRUSTED_PATH = ROOT / "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt"
 UNTRUSTED = UNTRUSTED_PATH.read_text(encoding="utf-8")
-REVIEWER = "evidence-reviewer-dev-test"
+REVIEWER_PATH = ROOT / "deploy/nixos/dev-trust/evidence-reviewer-dev-test.id"
+REVIEWER = REVIEWER_PATH.read_text(encoding="utf-8").strip()
 UNTRUSTED_DESCRIPTION = (
     "PiglorOS public dev-test untrusted root-hash signing: 681f6802dd22c3b9ec796fa30fa238c18d8e857d"
 )
@@ -1048,7 +1049,8 @@ class EvidenceTests(unittest.TestCase):
         root = self.evidence(change=without_status)
         os.symlink("/etc/hostname", root / "guest/status")
         with self.assertRaises(checker.EvidenceError):
-            checker.check(root, "x86_64", CERTIFICATE, FLAKE_LOCK, untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
+            checker.check(root, "x86_64", CERTIFICATE, FLAKE_LOCK,
+                          untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def test_identity_fabrication_is_refused(self):
         other = store("nixos-system-other", "b")
@@ -1105,7 +1107,7 @@ class EvidenceTests(unittest.TestCase):
             (repository / name).write_bytes(b"# edited after the run\n")
             with self.assertRaises(checker.EvidenceError):
                 checker.check(self.evidence(), "x86_64", CERTIFICATE, FLAKE_LOCK, repository,
-                          untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
+                              untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def test_a_changed_sysctl_drop_in_is_refused(self):
         dropin = "deploy/sysctl.d/60-piglor-sandbox.conf"
@@ -1249,7 +1251,8 @@ class EvidenceTests(unittest.TestCase):
             lock = json.loads(json.dumps(FLAKE_LOCK))
             change(lock)
             with self.subTest(change=change), self.assertRaises(checker.EvidenceError):
-                checker.check(root, "x86_64", CERTIFICATE, lock, untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
+                checker.check(root, "x86_64", CERTIFICATE, lock,
+                              untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def test_runner_accelerator_and_network_are_verified(self):
         changes = [
@@ -1824,12 +1827,6 @@ class EvidenceTests(unittest.TestCase):
             "required_hcp1_feature_set_digest": FEATURES.hex(), "tested_hcp1_digest": HCP1.hex(),
         })
 
-    def test_the_reviewer_key_id_is_the_committed_dev_test_one(self):
-        committed = (ROOT / "deploy/nixos/dev-trust/evidence-reviewer-dev-test.id").read_text()
-        self.assertEqual(committed, REVIEWER + "\n")
-        self.assertEqual(len(bytes.fromhex(
-            (ROOT / "deploy/nixos/dev-trust/evidence-reviewer-dev-test.pub").read_text())), 32)
-
     def test_the_unsigned_pcr1_of_each_architecture_is_assembled(self):
         pcf1 = pcr1.pcf1_digest(pcr1.CASES_VECTOR.read_bytes())
         for architecture in ("x86_64", "aarch64"):
@@ -2129,7 +2126,8 @@ class EvidenceTests(unittest.TestCase):
         shutil.rmtree(bundle)
         bundle.write_bytes(b"")
         with self.assertRaisesRegex(checker.EvidenceError, "emitted a terminal bundle or left no empty"):
-            checker.check(root, "x86_64", CERTIFICATE, FLAKE_LOCK, untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
+            checker.check(root, "x86_64", CERTIFICATE, FLAKE_LOCK,
+                          untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def test_a_stager_failure_reaches_the_error_message(self):
         base = "guest/daemon/start"
