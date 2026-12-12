@@ -300,6 +300,66 @@ def check_net_admin_runner_environment(root: Path, harness: Path, named: str) ->
             )
 
 
+def check_primary_runner_prepull(temporary: Path) -> None:
+    """The primary runner pulls the pinned image once, before `docker run`,
+    only when it is absent, and fails closed when the pull or the inspect
+    is not possible."""
+    root = temporary / "prepull"
+    copy_fixture(root)
+    fake = root / "fake-bin"
+    fake.mkdir()
+    docker = fake / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> '{root}/calls'\n"
+        f"if [ \"$1 $2\" = 'image inspect' ]; then exit \"$(cat '{root}/inspect-status')\"; fi\n"
+        f"if [ \"$1\" = pull ]; then exit \"$(cat '{root}/pull-status')\"; fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    runner = root / PRIMARY_RUNNER
+    text = runner.read_text(encoding="utf-8")
+    if text.count(RUNNER_PATH) != 1:
+        raise SystemExit(f"{PRIMARY_RUNNER} does not fix its PATH: {RUNNER_PATH}")
+    runner.write_text(
+        text.replace(RUNNER_PATH, f"readonly RUNNER_PATH={fake}:{SYSTEM_PATH}\n"),
+        encoding="utf-8",
+    )
+    binary = root / "target/test-binary"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    cases = (
+        ("the image is present", "0", "1", 0, ["image inspect", "run"]),
+        ("the image is absent", "1", "0", 0, ["image inspect", "pull", "run"]),
+        ("the pull never succeeds", "1", "1", 1, ["image inspect", "pull"] * 3),
+        ("the inspect hits its bound", "124", "0", 1, ["image inspect"]),
+    )
+    for description, inspect, pull, expected_status, expected_calls in cases:
+        (root / "calls").unlink(missing_ok=True)
+        (root / "inspect-status").write_text(inspect, encoding="utf-8")
+        (root / "pull-status").write_text(pull, encoding="utf-8")
+        result = subprocess.run(
+            [str(runner), str(binary), "name"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ["PATH"]},
+        )
+        calls = (root / "calls").read_text(encoding="utf-8").splitlines()
+        seen = [
+            "image inspect" if call.startswith("image inspect") else call.split(" ")[0]
+            for call in calls
+            if call.startswith(("image inspect", "pull", "run"))
+        ]
+        if result.returncode != expected_status or seen != expected_calls:
+            raise SystemExit(
+                f"primary runner pre-pull misbehaved when {description}: exit"
+                f" {result.returncode}, Docker calls {seen}: {result.stderr}"
+            )
+
+
 def docker_environment(root: Path) -> dict[str, str]:
     """The environment the fake `docker` in `root` last ran under."""
     seen = dict(
@@ -752,6 +812,7 @@ def main() -> None:
         check_runner_pins(temporary)
         check_repinned_runners(temporary)
         check_read_only_probe(temporary)
+        check_primary_runner_prepull(temporary)
         check_namespace_runner(temporary)
         # A changed caller must still be rejected when another caller retains
         # the valid runner reference, so owner discovery cannot hide the fault.

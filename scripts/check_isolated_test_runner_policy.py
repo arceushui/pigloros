@@ -22,8 +22,8 @@ def require(text: str, fragment: str, source: Path) -> None:
 # structural checks below still hold over the pinned text, so a pin cannot be
 # moved to a runner that drops them.
 RUNNER_DIGESTS = {
-    "run-isolated-test.sh": "5f1a04a4a63c9f2ada564ced3c756294f8e93c6b51710c366face10e5c00a1bd",
-    "run-isolated-with-net-admin-test.sh": "4b2248cca945110e896456797c238797835ef556fbab83d2f04a760f8a5160a9",
+    "run-isolated-test.sh": "378be96f0e448cb4e69933fe179ac10d44f7303668b660463e659a90435fc722",
+    "run-isolated-with-net-admin-test.sh": "dc0b48046f94157772fa5fb9ab8f686bb46af9d24bdf0a5fa651a237f837c450",
 }
 # Owner decision 2026-11-09 (#911): the one runner that may add capabilities,
 # exactly these, for the Local namespace adapter tests that own it.
@@ -181,6 +181,8 @@ NEW_DIAGNOSTIC_ORDER = (
     '    "${docker[@]}" events --since "$1" --until "$2"\n'
     '    "${docker[@]}" info\n'
 )
+# The image is pulled, under its own bounds, before the Docker bound starts.
+PREPULL_BEFORE_DOCKER_BOUND = "pull_isolation_image\nexec 9<&-\n\nstarted=$(date +%s)\n"
 RUNNER_FRAGMENTS = (
     RUNNER_ENVIRONMENT,
     RUNNER_DOCKER_SOCKET,
@@ -188,6 +190,11 @@ RUNNER_FRAGMENTS = (
     "[[ $# -ne 2 ]]",
     "readonly TEST_SECONDS=30s",
     "readonly DOCKER_SECONDS=90s",
+    "readonly PULL_SECONDS=300s",
+    'flock -w "$PULL_LOCK_SECONDS" 9',
+    'timeout --kill-after=2s 10s "${docker[@]}" image inspect "$ISOLATION_IMAGE"',
+    'timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet "$ISOLATION_IMAGE"',
+    PREPULL_BEFORE_DOCKER_BOUND,
     'timeout --signal=TERM --kill-after=5s "$DOCKER_SECONDS" \\\n  env -i',
     'timeout --preserve-status --signal=TERM --kill-after=5s "$TEST_SECONDS"',
     '--name "$CONTAINER_NAME"',
