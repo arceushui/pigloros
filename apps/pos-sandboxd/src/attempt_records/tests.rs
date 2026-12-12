@@ -7,9 +7,9 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use pos_reference::sandbox_provider_protocol::{
-    AdmissionAuthority, AdmissionGrant, AdmissionGrantFields, AttemptEvidenceProfile,
-    AttemptProgressCode, BarrierFailure, CancelSource, CleanupResult, Contradiction,
-    ExecutionRelease, ExecutionReleaseFields, KernelObservationStatus, LaunchFailure,
+    AdmissionAuthority, AdmissionGrant, AdmissionGrantFields, AttemptProgressCode, BarrierFailure,
+    CancelSource, CleanupResult, Contradiction, ExecutionRelease, ExecutionReleaseFields,
+    KernelObservationStatus, LaunchFailure, LauncherReady, LauncherReadyFields,
     LocalNetworkSession, LocalNetworkTermination, RequestedConfigurationStatus,
     SandboxExecutionMode, SandboxLimit, SandboxTerminalOutcome, StartJobResult, TerminalCode,
     TransferRecord, WATCHDOG_GRACE_NS,
@@ -56,14 +56,18 @@ fn framed() -> TestResult<Vec<u8>> {
         .collect()
 }
 
-/// The ELM1 limits: the watchdog and the output ceiling, every other 1.
 fn limits() -> Vec<SandboxLimit> {
+    limits_with_work(0)
+}
+
+fn limits_with_work(work_bytes: u64) -> Vec<SandboxLimit> {
     (0..17)
         .map(|limit_id| SandboxLimit {
             limit_id,
             value: match limit_id {
                 4 => WATCHDOG_MS,
                 8 => OUTPUT_LIMIT,
+                9 => work_bytes,
                 _ => 1,
             },
         })
@@ -83,7 +87,7 @@ const fn input(complete: bool) -> TransferRecord {
 }
 
 fn admission(mode: SandboxExecutionMode, input: Option<TransferRecord>) -> AttemptAdmission {
-    admission_of(None, mode, input)
+    AttemptAdmission::new(IssuedGrant::fixture(AGR1, limits(), mode), input)
 }
 
 /// The admission under `grant`'s AGR1, or under filler AGR1 bytes of
@@ -92,22 +96,25 @@ fn admission_of(
     grant: Option<&SignedGrant>,
     mode: SandboxExecutionMode,
     input: Option<TransferRecord>,
-) -> AttemptAdmission {
-    let issued = grant.map_or_else(
-        || IssuedGrant::fixture(AGR1, limits(), mode),
-        |signed| {
-            IssuedGrant::fixture(signed.grant.grant_digest(), limits(), mode)
+) -> TestResult<AttemptAdmission> {
+    let caps = limits();
+    let issued = match grant {
+        None => IssuedGrant::fixture(AGR1, caps, mode),
+        Some(signed) => {
+            let authority = qualified_authority(&caps);
+            IssuedGrant::fixture(signed.grant.grant_digest(), caps.clone(), mode)
                 .with_bytes(&signed.bytes)
-        },
-    );
-    AttemptAdmission::new(issued, input)
+                .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?
+        }
+    };
+    Ok(AttemptAdmission::new(issued, input))
 }
 
 /// The runtime-attestation key ID the test signer holds.
 const KEY_ID: &str = "runtime";
 
 fn signing_key() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&[42; 32])
+    ed25519_dalek::SigningKey::from_bytes(&[4; 32])
 }
 
 fn signer() -> crate::KeyFileRuntimeSigner {
@@ -120,10 +127,13 @@ struct SignedGrant {
     bytes: Vec<u8>,
 }
 
-/// The AGR1 of the test attempt under ELM1 `[0xe1; 32]`, the digest
-/// `IssuedGrant::fixture` names, signed by the test key.
 fn signed_grant() -> TestResult<SignedGrant> {
-    signed_grant_under([0xe1; 32])
+    let caps = limits();
+    let authority = qualified_authority(&caps);
+    let elm1 = IssuedGrant::fixture(AGR1, caps.clone(), SandboxExecutionMode::AirGapped)
+        .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?
+        .effective_limits_digest();
+    signed_grant_under(elm1)
 }
 
 fn signed_grant_under(elm1_digest: [u8; 32]) -> TestResult<SignedGrant> {
@@ -194,7 +204,6 @@ fn signed_release(
     )?)
 }
 
-/// The four limit-event sources with these counters.
 fn sources(oom_kill: u64, memory: u64, swap: u64, pids: u64, throttled: u64) -> [Vec<u8>; 4] {
     [
         format!("low 0\nhigh 0\nmax {memory}\noom 0\noom_kill {oom_kill}\n").into_bytes(),
@@ -241,7 +250,7 @@ pub(super) fn signed_admission() -> TestResult<(
         complete: true,
     };
     Ok((
-        admission_of(Some(&grant), SandboxExecutionMode::AirGapped, Some(input)),
+        admission_of(Some(&grant), SandboxExecutionMode::AirGapped, Some(input))?,
         digest,
         signer(),
         signing_key().verifying_key(),
@@ -316,7 +325,6 @@ struct Released {
     /// report one of its times.
     feed_complete: Option<bool>,
     network: NetworkEvidence,
-    /// KOE1 `/work` and TME1 `work-after`: mount ID and capacity.
     work: Option<(u64, u64)>,
     work_after: Option<(u64, u64)>,
     input: Option<TransferRecord>,
@@ -400,17 +408,41 @@ fn release_of(
     let requested =
         crate::RequestedConfiguration::requested_configuration_evidence(&start(), ATTEMPT, agr1)?;
     let observation = observation(work);
-    let koe1 =
-        crate::observation_evidence(ATTEMPT, agr1, READY1, requested.digest(), &observation)?;
+    let ready = grant
+        .map(|signed| {
+            LauncherReady::new(LauncherReadyFields {
+                attempt_id: ATTEMPT,
+                nonce: [0x61; 32],
+                launch_instance_id: observation.invocation_id(),
+                launcher_digest: [0xb1; 32],
+                launcher_identity: observation.launcher(),
+                sim1_digest: signed.grant.authority.sim1_digest,
+                adapter_digest: [0x02; 32],
+                adapter_identity: observation.adapter(),
+                launch_parameter_digest: [0x05; 32],
+                expected_fdl1_digest: observation.observed_fdl1_digest(),
+                observed_fdl1_digest: observation.observed_fdl1_digest(),
+            })
+        })
+        .transpose()?;
+    let ready1_digest = ready.as_ref().map_or(READY1, |ready| ready.digest);
+    let koe1 = crate::observation_evidence(
+        ATTEMPT,
+        agr1,
+        ready1_digest,
+        requested.digest(),
+        &observation,
+    )?;
     let release = grant
         .filter(|_| send)
-        .map(|signed| signed_release(&signed.grant, READY1, koe1.digest()))
+        .map(|signed| signed_release(&signed.grant, ready1_digest, koe1.digest()))
         .transpose()?;
     Ok(ReleaseOutcome::new(
-        Some(READY1),
+        Some(ready1_digest),
         Some((ObservedUnit::new(&observation), koe1)),
         release,
-    ))
+    )
+    .with_ready(ready))
 }
 
 /// Resource evidence with a baseline at 1000 s and the terminal reading.
@@ -517,14 +549,10 @@ fn adapter(run: &Released) -> TestResult<AdapterIo> {
 
 impl Released {
     fn ended(self) -> TestResult<EndedAttempt<String>> {
-        self.ended_with(start(), AttemptEvidenceProfile::Historical)
+        self.ended_with(start())
     }
 
-    fn ended_with<S: RequestedConfiguration>(
-        self,
-        started: S,
-        profile: AttemptEvidenceProfile,
-    ) -> TestResult<EndedAttempt<S>> {
+    fn ended_with<S: RequestedConfiguration>(self, started: S) -> TestResult<EndedAttempt<S>> {
         let terminal = terminal(&self)?;
         let adapter = adapter(&self)?;
         let mut evidence = evidence(
@@ -532,18 +560,15 @@ impl Released {
             self.baseline,
             terminal,
         )?;
-        if profile == AttemptEvidenceProfile::SystemdTerminalHold {
-            let seconds = Duration::from_secs;
-            let budget =
-                CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
-            evidence.record_terminal_deadlines(budget.deadlines(tokio::time::Instant::now()));
-        }
-        let mut admission = admission_of(
+        let seconds = Duration::from_secs;
+        let budget =
+            CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
+        evidence.record_terminal_deadlines(budget.deadlines(tokio::time::Instant::now()));
+        let admission = admission_of(
             self.grant.as_ref(),
             SandboxExecutionMode::AirGapped,
             self.input,
-        );
-        admission.profile = profile;
+        )?;
         let progress = AttemptProgress::Executed {
             started,
             ending: self.ending,
@@ -571,8 +596,6 @@ impl Released {
     }
 }
 
-/// TME1 records exactly the classification a verifier recomputes from it
-/// and the RQE1 and KOE1 it binds (R9 §6 rule 7).
 fn assert_recomputed(records: &AttemptRecords) {
     let termination = records.termination();
     let recomputed = termination
@@ -629,9 +652,6 @@ fn a_clean_released_run_is_completed() -> TestResult {
     Ok(())
 }
 
-/// One case per ELM1 limit ID with a TME1 field (R9 §4.6.5 and D6; owner
-/// reading, Redmine #443 journal 22723): IDs 3, 5 and 9 select no code, IDs
-/// 13 and 14 are enforced before AGR1 and ID 15 has no field (O8).
 #[test]
 fn each_cgroup_limit_id_selects_its_code() -> TestResult {
     let cases: [(&str, Released, Option<TerminalCode>); 6] = [
@@ -829,16 +849,10 @@ fn the_watchdog_needs_the_deadline_minus_grace() -> TestResult {
         hold: HoldRead::Missing,
         ..timeout(at(D + WATCHDOG_GRACE_NS)?, AttemptEnding::WatchdogKilled)
     };
-    let unproven = unproven.ended_with(
-        response::QualifiedStart,
-        AttemptEvidenceProfile::SystemdTerminalHold,
-    )?;
+    let unproven = unproven.ended_with(response::QualifiedStart)?;
     assert!(matches!(unproven.records(), Err(EvidenceFault::Record(_))));
     let early = timeout(at(D - WATCHDOG_GRACE_NS - 1)?, AttemptEnding::CgroupEmpty);
-    let early = early.ended_with(
-        response::QualifiedStart,
-        AttemptEvidenceProfile::SystemdTerminalHold,
-    )?;
+    let early = early.ended_with(response::QualifiedStart)?;
     assert!(matches!(early.records(), Err(EvidenceFault::Record(_))));
     let cases = [
         (
@@ -858,10 +872,7 @@ fn the_watchdog_needs_the_deadline_minus_grace() -> TestResult {
         ),
     ];
     for (run, expected) in cases {
-        let ended = run.ended_with(
-            response::QualifiedStart,
-            AttemptEvidenceProfile::SystemdTerminalHold,
-        )?;
+        let ended = run.ended_with(response::QualifiedStart)?;
         assert_eq!(ended.records()?.classification().code(), expected);
     }
     Ok(())
@@ -875,7 +886,7 @@ fn each_contradiction_is_code_2() -> TestResult {
         Released {
             terminal_cgroup: (26, 9999),
             cancel: Some(CancelSource::CancelRequest),
-            ending: AttemptEnding::Cancelled { watchdog: None },
+            ending: AttemptEnding::Cancelled { watchdog: false },
             ..Released::default()
         },
         // KOE1 recorded one `/work` capacity, `work-after` another.
@@ -932,6 +943,7 @@ fn a_reversed_snapshot_is_code_2() -> TestResult {
     let terminal = terminal(&run)?;
     let progress = AttemptProgress::Failed {
         error: ExecuteError::ReleaseTimeout,
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started: Some(start()),
         evidence: Some(evidence(release(None)?, quiet(), terminal)?),
@@ -959,7 +971,6 @@ fn a_reversed_snapshot_is_code_2() -> TestResult {
     Ok(())
 }
 
-/// A released attempt whose counters could not be read has no representable TME1 (R9 §4.6.3).
 #[test]
 fn a_released_attempt_without_its_terminal_snapshot_emits_no_record() -> TestResult {
     for service in [
@@ -1006,7 +1017,7 @@ fn missing_evidence_and_failed_cleanup_are_code_2() -> TestResult {
     let cancelled = Released {
         proved: false,
         cancel: Some(CancelSource::Revocation),
-        ending: AttemptEnding::Cancelled { watchdog: None },
+        ending: AttemptEnding::Cancelled { watchdog: false },
         ..Released::default()
     }
     .records()?;
@@ -1040,29 +1051,23 @@ impl crate::RetainedResponse {
     /// Produce the signed qualified response after input closes without any bytes.
     pub(crate) fn qualified_input_failure_for_test(
     ) -> TestResult<(Self, crate::ProviderNamespaces, ed25519_dalek::VerifyingKey)> {
-        use pos_reference::sandbox_provider_protocol::{
-            AttemptEvidenceProfile, SandboxArchitecture,
-        };
-
         let mode = SandboxExecutionMode::AirGapped;
         let caps = limits();
         let authority = qualified_authority(&caps);
         let qualified = IssuedGrant::fixture(AGR1, caps.clone(), mode)
-            .with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
+            .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?;
         let grant = signed_grant_under(qualified.effective_limits_digest())?;
         let signed = IssuedGrant::fixture(grant.grant.grant_digest(), caps.clone(), mode)
             .with_bytes(&grant.bytes);
         let public = signing_key().verifying_key();
         let key = crate::AdmittedRuntimeKey::new(KEY_ID, &public);
-        let observed = KernelObservation::fixture(INVOCATION);
-        let namespaces = crate::ProviderNamespaces::for_test(*observed.provider_namespaces());
+        let namespaces = crate::test_fixtures::provider_namespaces();
         let end = |grant| {
             let transfer = TransferRecord {
                 accepted_bytes: 0,
                 ..input(false)
             };
-            let mut admission = AttemptAdmission::new(grant, Some(transfer));
-            admission.profile = AttemptEvidenceProfile::SystemdTerminalHold;
+            let admission = AttemptAdmission::new(grant, Some(transfer));
             EndedAttempt::<SystemdVerifiedStart>::for_test(
                 ATTEMPT,
                 admission,
@@ -1073,13 +1078,14 @@ impl crate::RetainedResponse {
         };
 
         assert!(matches!(
-            end(signed.clone()).signed_response(&signer(), key, Some(namespaces)),
+            end(signed.clone()).signed_response(&signer(), key, namespaces),
             Err(crate::ResponseFault::Evidence(
                 EvidenceFault::Unrepresentable
             ))
         ));
-        let verified = signed.with_evidence_authority(SandboxArchitecture::X86_64, authority)?;
-        let response = end(verified).signed_response(&signer(), key, Some(namespaces))?;
+        let verified = signed
+            .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?;
+        let response = end(verified).signed_response(&signer(), key, namespaces)?;
         Ok((response, namespaces, public))
     }
 }
@@ -1094,7 +1100,7 @@ impl AttemptRecords {
     pub(crate) fn released_cancelled_for_qualification_test() -> TestResult<Self> {
         Released {
             cancel: Some(CancelSource::CancelRequest),
-            ending: AttemptEnding::Cancelled { watchdog: None },
+            ending: AttemptEnding::Cancelled { watchdog: false },
             ..Released::default()
         }
         .records()
@@ -1114,7 +1120,7 @@ impl AttemptRecords {
 fn a_qualified_input_failure_signs_only_with_the_admitted_evidence_context() -> TestResult {
     let (response, _, _) = crate::RetainedResponse::qualified_input_failure_for_test()?;
     let record =
-        pos_reference::sandbox_provider_protocol::TerminationEvidence::from_systemd_canonical_cbor(
+        pos_reference::sandbox_provider_protocol::TerminationEvidence::from_canonical_cbor(
             response.records().termination().canonical_bytes(),
         )?;
     assert_eq!(record.fields().progress, AttemptProgressCode::NotStarted);
@@ -1178,6 +1184,7 @@ fn an_unstarted_attempt_has_progress_0() -> TestResult {
     };
     let reservation = |refused| AttemptProgress::Failed {
         error: ExecuteError::OutputReservation(refused),
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::NotStarted,
         started: None,
         evidence: None,
@@ -1255,6 +1262,7 @@ fn an_unreleased_local_attempt_records_its_proxy_and_barrier() -> TestResult {
     let terminal = terminal(&run)?;
     let progress = AttemptProgress::Failed {
         error: ExecuteError::ReleaseTimeout,
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started: Some(start()),
         evidence: Some(evidence(release(None)?, quiet(), terminal)?),
@@ -1294,6 +1302,7 @@ fn unreleased_in(
 ) -> TestResult<Result<AttemptRecords, EvidenceFault>> {
     let progress = AttemptProgress::Failed {
         error: ExecuteError::ReleaseTimeout,
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started: Some(start()),
         evidence: Some(evidence),
@@ -1398,6 +1407,7 @@ fn an_unrepresentable_unit_or_baseline_cgroup_is_a_fault() -> TestResult {
 fn a_failure_before_binding_records_no_unit() -> TestResult {
     let failed = |error, started| AttemptProgress::Failed {
         error,
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started,
         evidence: None,
@@ -1431,8 +1441,6 @@ fn a_failure_before_binding_records_no_unit() -> TestResult {
     Ok(())
 }
 
-/// A time TME1 requires that the clock could not report, or a record that
-/// breaks R9 rule 9, is a provider fault: no records (owner reading G2).
 #[test]
 fn unreadable_times_and_unordered_records_are_faults() -> TestResult {
     let no_input = Released {
@@ -1539,6 +1547,7 @@ fn an_unreadable_pre_release_time_is_a_provider_fault() -> TestResult {
             None,
             AttemptProgress::Failed {
                 error: ExecuteError::UnreadableClock,
+                cleanup: crate::ExecuteFailureCleanup::Finish,
                 unit: UnitState::Killed,
                 started: Some(start()),
                 evidence: Some(evidence),
@@ -1551,7 +1560,7 @@ fn an_unreadable_pre_release_time_is_a_provider_fault() -> TestResult {
             ended.signed_response(
                 &signer(),
                 crate::AdmittedRuntimeKey::new(KEY_ID, &public),
-                None
+                response::test_namespaces()
             ),
             Err(super::ResponseFault::Evidence(EvidenceFault::Clock))
         ));
@@ -1559,8 +1568,6 @@ fn an_unreadable_pre_release_time_is_a_provider_fault() -> TestResult {
     Ok(())
 }
 
-/// A failure after `ReleaseV1` leaves no ending, which a progress-2 TME1
-/// requires: no records, by the owner's decision (2026-11-19, Q2).
 #[test]
 fn a_failure_after_the_release_is_a_provider_fault() -> TestResult {
     let ended = failed_after_release()?;
@@ -1571,9 +1578,38 @@ fn a_failure_after_the_release_is_a_provider_fault() -> TestResult {
         ended.signed_response(
             &signer(),
             crate::AdmittedRuntimeKey::new(KEY_ID, &public),
-            None
+            response::test_namespaces()
         ),
         Err(super::ResponseFault::Evidence(EvidenceFault::Record(_)))
+    ));
+    Ok(())
+}
+
+#[test]
+fn records_refuse_released_evidence_without_capture_deadlines() -> TestResult {
+    let run = Released::default();
+    let adapter = adapter(&run)?;
+    let evidence = evidence(
+        release_of(None, run.work, true)?,
+        run.baseline.clone(),
+        terminal(&run)?,
+    )?;
+    let ended = EndedAttempt::for_test(
+        ATTEMPT,
+        admission(SandboxExecutionMode::AirGapped, run.input),
+        None,
+        AttemptProgress::Executed {
+            started: start(),
+            ending: run.ending,
+            network: run.network,
+            evidence,
+            adapter,
+        },
+        (cleanup(true)?, Some(CLEANED_AT)),
+    );
+    assert!(matches!(
+        ended.records(),
+        Err(EvidenceFault::Unrepresentable)
     ));
     Ok(())
 }
@@ -1611,11 +1647,16 @@ fn failed_after_release() -> TestResult<EndedAttempt<String>> {
         Some(sent),
     );
     let run = Released::default();
+    let mut evidence = evidence(release, quiet(), terminal(&run)?)?;
+    let seconds = Duration::from_secs;
+    let budget = CleanupBudget::new(seconds(1), seconds(2), seconds(3), seconds(4), seconds(5))?;
+    evidence.record_terminal_deadlines(budget.deadlines(tokio::time::Instant::now()));
     let progress = AttemptProgress::Failed {
         error: ExecuteError::Cgroup(Box::new(std::io::Error::other("cgroup read failed"))),
+        cleanup: crate::ExecuteFailureCleanup::Finish,
         unit: UnitState::Killed,
         started: Some(start()),
-        evidence: Some(evidence(release, quiet(), terminal(&run)?)?),
+        evidence: Some(evidence),
     };
     Ok(EndedAttempt::for_test(
         ATTEMPT,
@@ -1670,8 +1711,12 @@ impl crate::RetainedResponse {
         let ledger = crate::StagingLedger::new(crate::StagingLimits {
             aggregate_bytes: 1024,
         });
-        let lifecycle: crate::AttemptLifecycle =
-            crate::AttemptLifecycle::new(registry, ledger, &crate::ReconciledRestart::for_test());
+        let lifecycle: crate::AttemptLifecycle = crate::AttemptLifecycle::new(
+            registry,
+            ledger,
+            &crate::ReconciledRestart::for_test(),
+            response::test_namespaces(),
+        );
         lifecycle.completed_for_test()
     }
 }

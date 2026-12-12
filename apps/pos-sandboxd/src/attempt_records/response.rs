@@ -1,29 +1,3 @@
-//! The signed terminal response of one ended attempt (ADR-069 §4; R9 §4.7
-//! steps 7 to 9 and §5).
-//!
-//! [`EndedAttempt::signed_response`] signs, once and only from the
-//! attempt's own records, the SAU1 chain, then SPR1, then SPY1, each through
-//! [`sign_verified`], so no signature leaves the provider before it verified
-//! under the admitted runtime key. The chain is:
-//!
-//! * `11 LauncherReady` = `[agr1, ready1, koe1]` once a `ReadyV1` was
-//!   accepted, then `12 ExecutionReleased` = `[agr1, ready1, rls1, koe1]`
-//!   if `ReleaseV1` was sent, else `13 ExecutionReleaseDenied`;
-//! * the terminal event `[agr1, elm1, tme1]`, whose code is TME1's, unless
-//!   the attempt Completed.
-//!
-//! [`RetainedResponse`] keeps the exact bytes: AGR1, the chain, SPR1, the
-//! output SBC1 records of a Completed response, SPY1 and the `ReleaseV1`
-//! sent, with the RQE1, KOE1 and TME1 they bind. The output leaves its fence
-//! only here, against the attempt's terminal evidence, and its records stay
-//! under the output reservation, so the full response can be replayed byte
-//! for byte until the attempt is reconciled (ADR-069 §4; the charge lifetime
-//! is R11 Amendment 1, item P12). When the output
-//! transfer of a Completed response times out,
-//! [`RetainedResponse::successor`] re-issues it once (R9 §4.7): a successor
-//! TME1, SAU1 event 10 appended to the chain, and a new SPR1 and SPY1. The
-//! successor is not Completed, so it carries no output.
-
 use pos_reference::sandbox_provider_protocol::{
     AdmissionGrant, AttemptResponse, ExecutionRelease, PayloadDescriptor, ReceiptAuthority,
     RuntimeSigned, SandboxAuditRecord, SandboxAuditRecordFields, SandboxProviderProtocolError,
@@ -50,6 +24,7 @@ const EXECUTION_RELEASE_DENIED: u8 = 13;
 pub struct RetainedResponse {
     grant: IssuedGrant,
     records: AttemptRecords,
+    pub(super) qualification: Box<VerifiedQualification>,
     sent: Sent,
     chain: Vec<SandboxAuditRecord>,
     encoded: Encoded,
@@ -89,7 +64,7 @@ impl RetainedResponse {
         self.grant.digest()
     }
 
-    /// The RQE1, KOE1 and TME1 the response binds, with TME1's
+    /// The RQE1, KOE1 and TME2 the response binds, with TME2's
     /// classification.
     #[must_use]
     pub const fn records(&self) -> &AttemptRecords {
@@ -120,7 +95,7 @@ impl RetainedResponse {
     }
 
     /// The output SBC1 records of a Completed response, from index zero,
-    /// and the payload bytes they carry: TME1 `output-capture.accepted-bytes`,
+    /// and the payload bytes they carry: TME2 `output-capture.accepted-bytes`,
     /// which an output transfer must deliver (R9 §4.7). Empty, with zero
     /// bytes, for any other response.
     #[must_use]
@@ -151,7 +126,7 @@ impl RetainedResponse {
     }
 
     /// Re-issue this Completed response once its output transfer timed out
-    /// (R9 §4.7): the successor TME1 records `transfer`, which is
+    /// the successor TME2 records `transfer`, which is
     /// incomplete, and SAU1 event 10, SPR1 and SPY1 follow it. The earlier
     /// records stay in the chain. `transfer` is `None` when a time of the
     /// output transfer could not be read.
@@ -168,12 +143,21 @@ impl RetainedResponse {
         signer: &R,
         admitted: AdmittedRuntimeKey<'_>,
     ) -> Result<Self, ResponseFault> {
-        let records = self.records.successor(transfer, &self.grant)?;
+        let (records, qualification, admitted_grant) =
+            self.records
+                .successor(transfer, &self.qualification, &self.grant)?;
         Ok(assemble(
             signer,
             admitted,
-            &self.grant,
-            (records, self.sent.clone()),
+            ResponseGrants {
+                admitted: &admitted_grant,
+                issued: &self.grant,
+            },
+            ResponseAssembly {
+                records,
+                qualification: Box::new(qualification),
+                sent: self.sent.clone(),
+            },
             self.chain.clone(),
             None,
         )?)
@@ -206,6 +190,18 @@ struct Sent {
     release: Option<ExecutionRelease>,
     transcripts: Vec<[u8; 32]>,
     output: Option<PayloadDescriptor>,
+}
+
+#[derive(Clone, Copy)]
+struct ResponseGrants<'a> {
+    admitted: &'a AdmissionGrant,
+    issued: &'a IssuedGrant,
+}
+
+struct ResponseAssembly {
+    records: AttemptRecords,
+    qualification: Box<VerifiedQualification>,
+    sent: Sent,
 }
 
 impl Sent {
@@ -316,7 +312,7 @@ fn events(
         .collect()
 }
 
-/// The terminal SAU1 event `[agr1, elm1, tme1]`, unless TME1 Completed.
+/// The terminal SAU1 event `[agr1, elm1, tme2]`, unless TME2 Completed.
 fn terminal_event(records: &AttemptRecords, grant: &AdmissionGrant) -> Option<Event> {
     records.classification().code().map(|code| {
         (
@@ -410,12 +406,12 @@ fn chain<R: RuntimeAttestationSigner>(
 }
 
 /// SPR1's authority: AGR1's, with the admitted provider binary digest.
-fn receipt_authority(grant: &AdmissionGrant, issued: &IssuedGrant) -> ReceiptAuthority {
-    let admitted = &grant.authority;
+fn receipt_authority(grants: ResponseGrants<'_>) -> ReceiptAuthority {
+    let admitted = &grants.admitted.authority;
     ReceiptAuthority {
-        agr1_digest: grant.grant_digest(),
+        agr1_digest: grants.admitted.grant_digest(),
         spm1_digest: admitted.spm1_digest,
-        provider_binary_digest: issued.provider_binary_digest(),
+        provider_binary_digest: grants.issued.provider_binary_digest(),
         lps1_digest: admitted.lps1_digest,
         sim1_digest: admitted.sim1_digest,
         apt1_digest: admitted.apt1_digest,
@@ -427,15 +423,15 @@ fn receipt_authority(grant: &AdmissionGrant, issued: &IssuedGrant) -> ReceiptAut
 /// The SPR1 body: the grant's authority and epochs, the evidence digests
 /// (ordinals 19 to 22) and the final SAU1 (R9 §4.7 step 8).
 fn receipt_fields(
-    grant: &AdmissionGrant,
-    issued: &IssuedGrant,
+    grants: ResponseGrants<'_>,
     records: &AttemptRecords,
     sent: &Sent,
     sau1_digest: [u8; 32],
 ) -> SandboxProviderReceiptFields {
+    let grant = grants.admitted;
     SandboxProviderReceiptFields {
         attempt_id: grant.attempt_id,
-        authority: receipt_authority(grant, issued),
+        authority: receipt_authority(grants),
         trust_epoch: grant.trust_epoch,
         revocation_epoch: grant.revocation_epoch,
         policy_epoch: grant.policy_epoch,
@@ -446,14 +442,14 @@ fn receipt_fields(
         release1_digest: sent.release_digest(),
         requested_configuration_evidence: records.requested().digest(),
         kernel_observation_evidence: records.observed().digest(),
-        negative_probe_evidence: issued.negative_probe_evidence(),
+        negative_probe_evidence: grants.issued.negative_probe_evidence(),
         termination_evidence: records.termination().digest(),
         sau1_digest,
         runtime_attestation_key_id: grant.runtime_attestation_key_id.clone(),
     }
 }
 
-/// The SPY1 body: TME1's outcome, the output descriptor only when
+/// The SPY1 body: TME2's outcome, the output descriptor only when
 /// Completed, and the chain's event codes (R9 §6 rule 8).
 fn result_fields(
     grant: &AdmissionGrant,
@@ -523,8 +519,7 @@ fn events_after(
 fn sign_receipt<R: RuntimeAttestationSigner>(
     signer: &R,
     admitted: AdmittedRuntimeKey<'_>,
-    grant: &AdmissionGrant,
-    issued: &IssuedGrant,
+    grants: ResponseGrants<'_>,
     records: &AttemptRecords,
     sent: &Sent,
     sau1: [u8; 32],
@@ -532,7 +527,7 @@ fn sign_receipt<R: RuntimeAttestationSigner>(
     signed(
         signer,
         admitted,
-        SandboxProviderReceipt::self_digested(receipt_fields(grant, issued, records, sent, sau1)),
+        SandboxProviderReceipt::self_digested(receipt_fields(grants, records, sent, sau1)),
         SandboxProviderReceipt::new,
     )
 }
@@ -561,11 +556,12 @@ fn sign_result<R: RuntimeAttestationSigner>(
 fn sign_records<R: RuntimeAttestationSigner>(
     signer: &R,
     admitted: AdmittedRuntimeKey<'_>,
-    (grant, issued): (&AdmissionGrant, &IssuedGrant),
+    grants: ResponseGrants<'_>,
     records: &AttemptRecords,
     sent: &Sent,
     prefix: Vec<SandboxAuditRecord>,
 ) -> Result<Signed, RuntimeSignerError> {
+    let grant = grants.admitted;
     let link = Link::after(&prefix);
     Events::new(events_after(&prefix, records, grant, sent))
         .ok_or(RuntimeSignerError::Protocol(
@@ -574,7 +570,7 @@ fn sign_records<R: RuntimeAttestationSigner>(
         .and_then(|events| chain(signer, admitted, grant.attempt_id, link, events))
         .and_then(|(appended, sau1)| {
             let chain = [prefix, appended].concat();
-            sign_receipt(signer, admitted, grant, issued, records, sent, sau1)
+            sign_receipt(signer, admitted, grants, records, sent, sau1)
                 .map(|receipt| (chain, receipt))
         })
         .and_then(|(chain, receipt)| {
@@ -611,23 +607,29 @@ fn retained_output(
 fn assemble<R: RuntimeAttestationSigner>(
     signer: &R,
     admitted: AdmittedRuntimeKey<'_>,
-    issued: &IssuedGrant,
-    (records, sent): (AttemptRecords, Sent),
+    grants: ResponseGrants<'_>,
+    assembly: ResponseAssembly,
     prefix: Vec<SandboxAuditRecord>,
     output: Option<ReleasedOutput>,
 ) -> Result<RetainedResponse, RuntimeSignerError> {
-    let grant = AdmissionGrant::from_canonical_cbor(issued.bytes())?;
-    let (chain, receipt, result) =
-        sign_records(signer, admitted, (&grant, issued), &records, &sent, prefix)?;
-    retained_output(output, &grant, &result)
+    let (chain, receipt, result) = sign_records(
+        signer,
+        admitted,
+        grants,
+        &assembly.records,
+        &assembly.sent,
+        prefix,
+    )?;
+    retained_output(output, grants.admitted, &result)
         .and_then(|output| {
-            encoded(&chain, &receipt, &result, sent.release.as_ref())
+            encoded(&chain, &receipt, &result, assembly.sent.release.as_ref())
                 .map(|encoded| (encoded, output))
         })
         .map(|(encoded, output)| RetainedResponse {
-            grant: issued.clone(),
-            records,
-            sent,
+            grant: grants.issued.clone(),
+            records: assembly.records,
+            qualification: assembly.qualification,
+            sent: assembly.sent,
             chain,
             encoded,
             output,
@@ -642,9 +644,9 @@ pub(super) fn authenticate_qualification(
     response: RetainedResponse,
     admitted: AdmittedRuntimeKey<'_>,
 ) -> Result<RetainedResponse, SandboxProviderProtocolError> {
-    if let Some(records) = &response.records.qualification {
-        records.verify_response(&response.response(), &response.grant, admitted)?;
-    }
+    response
+        .qualification
+        .verify_response(&response.response(), &response.grant, admitted)?;
     Ok(response)
 }
 
@@ -663,9 +665,9 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         self,
         signer: &R,
         admitted: AdmittedRuntimeKey<'_>,
-        namespaces: Option<ProviderNamespaces>,
+        namespaces: ProviderNamespaces,
     ) -> Result<RetainedResponse, ResponseFault> {
-        let records = self
+        let (records, qualification, admitted_grant) = self
             .records()
             .and_then(|records| self.verify_qualified(records, namespaces))?;
         let sent = Sent::of(self.progress());
@@ -673,8 +675,15 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         Ok(assemble(
             signer,
             admitted,
-            &grant,
-            (records, sent),
+            ResponseGrants {
+                admitted: &admitted_grant,
+                issued: &grant,
+            },
+            ResponseAssembly {
+                records,
+                qualification: Box::new(qualification),
+                sent,
+            },
             Vec::new(),
             released(self.into_parts().0),
         )?)
@@ -682,25 +691,16 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
 
     fn verify_qualified(
         &self,
-        mut records: AttemptRecords,
-        namespaces: Option<ProviderNamespaces>,
-    ) -> Result<AttemptRecords, EvidenceFault> {
-        if records.profile
-            == pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::SystemdTerminalHold
-        {
-            let namespaces = namespaces.ok_or(EvidenceFault::Unrepresentable)?;
-            let ready = Reached::of(self.progress())
-                .evidence
-                .and_then(|evidence| evidence.release().ready())
-                .cloned();
-            records.qualification = Some(Box::new(VerifiedQualification::first(
-                &records,
-                self.admission().grant(),
-                ready,
-                namespaces,
-            )?));
-        }
-        Ok(records)
+        records: AttemptRecords,
+        namespaces: ProviderNamespaces,
+    ) -> Result<(AttemptRecords, VerifiedQualification, AdmissionGrant), EvidenceFault> {
+        let ready = Reached::of(self.progress())
+            .evidence
+            .and_then(|evidence| evidence.release().ready())
+            .cloned();
+        let (qualification, admitted) =
+            VerifiedQualification::first(&records, self.admission().grant(), ready, namespaces)?;
+        Ok((records, qualification, admitted))
     }
 }
 

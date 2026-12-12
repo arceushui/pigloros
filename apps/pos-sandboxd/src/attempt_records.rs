@@ -1,36 +1,11 @@
-//! The terminal evidence records of one ended attempt (ADR-069 R9 §4.3,
-//! §4.4 and §4.6, R10 §4.8).
-//!
-//! [`EndedAttempt::records`] assembles, only from what the lifecycle
-//! retained of the attempt, its RQE1, KOE1 and TME1:
-//!
-//! * RQE1 is the verified start's (status 0), the rejected or unobtainable
-//!   readback of a start that was not verified (2 or 3), or `NotRequested`
-//!   when no start was requested (1);
-//! * KOE1 is the observation frozen after `ReadyV1` (0), `ObservationFailed`
-//!   when `ReadyV1` was accepted and no observation made (2), or
-//!   `NotReached` (1); it binds the RQE1 digest;
-//! * TME1 records how far the attempt got, its unit, its cgroup snapshots,
-//!   its result, ending and barrier failure, its transfers and capture, the
-//!   admission ledger, `/work`, the watchdog deadline, the cancellation and
-//!   the cleanup, then the contradiction and terminal code that the shared
-//!   [`TerminationFacts::classify`] selects from exactly those records.
-//!
-//! Nothing here signs anything. A time TME1 requires that the monotonic
-//! clock could not report is a provider fault (owner reading G2, Redmine
-//! #443 journal 22723): no record is made, and the caller emits no response.
-//!
-//! [`TerminationFacts::classify`]: pos_reference::sandbox_provider_protocol::TerminationFacts::classify
-
 use pos_reference::sandbox_provider_protocol::{
-    attempt_watchdog_deadline, AttemptEvidenceProfile, AttemptProgressCode, BarrierFailure,
-    CgroupSources, CleanupRecord, CleanupResult, EndingCode, KernelObservationEvidence,
-    KernelObservationEvidenceFields, KernelObservationStatus, LaunchFailure, LocalNetworkRecord,
-    RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields,
-    RequestedConfigurationStatus, RuntimeTimeoutProof, SandboxExecutionMode,
-    SandboxProviderProtocolError, ServiceFacts, ServiceResultCode, StartJobResult,
-    TerminalClassification, TerminationEvidence, TerminationEvidenceFields, TransferRecord,
-    UnitIdentity, WorkMountFacts, WorkStatfsFacts,
+    attempt_watchdog_deadline, AttemptProgressCode, BarrierFailure, CgroupSources, CleanupRecord,
+    CleanupResult, EndingCode, KernelObservationEvidence, KernelObservationEvidenceFields,
+    KernelObservationStatus, LaunchFailure, LocalNetworkRecord, RequestedConfigurationEvidence,
+    RequestedConfigurationEvidenceFields, RequestedConfigurationStatus, RuntimeTimeoutProof,
+    SandboxExecutionMode, SandboxProviderProtocolError, ServiceFacts, ServiceResultCode,
+    StartJobResult, TerminalClassification, TerminationEvidence, TerminationEvidenceFields,
+    TransferRecord, UnitIdentity, WorkMountFacts, WorkStatfsFacts,
 };
 
 use crate::{
@@ -50,7 +25,7 @@ const WATCHDOG_LIMIT: u8 = 4;
 
 const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
 
-/// The four limit-event sources in TME1 order (R9 §4.6.2).
+/// The four limit-event sources in TME2 order.
 const SOURCES: [AttemptLimitEventSource; 4] = [
     AttemptLimitEventSource::MemoryEventsLocal,
     AttemptLimitEventSource::MemorySwapEvents,
@@ -59,21 +34,16 @@ const SOURCES: [AttemptLimitEventSource; 4] = [
 ];
 
 /// What one attempt was admitted with: its AGR1, the admitted facts AGR1
-/// commits to, and its input transfer (TME1 `input`).
+/// commits to, and its input transfer (TME2 `input`).
 #[derive(Clone, Debug)]
 pub struct AttemptAdmission {
     grant: IssuedGrant,
     input: Option<TransferRecord>,
-    profile: AttemptEvidenceProfile,
 }
 
 impl AttemptAdmission {
     pub(crate) const fn new(grant: IssuedGrant, input: Option<TransferRecord>) -> Self {
-        Self {
-            grant,
-            input,
-            profile: crate::ACTIVE_EVIDENCE_PROFILE,
-        }
+        Self { grant, input }
     }
 
     /// The AGR1 the attempt was admitted under, with its admitted facts.
@@ -82,7 +52,7 @@ impl AttemptAdmission {
         &self.grant
     }
 
-    /// TME1 `input`: the input transfer as far as it got; `None` if the
+    /// TME2 `input`: the input transfer as far as it got; `None` if the
     /// clock could not report when it finished.
     #[must_use]
     pub const fn input(&self) -> Option<TransferRecord> {
@@ -99,15 +69,13 @@ impl AttemptAdmission {
     }
 }
 
-/// The RQE1, KOE1 and TME1 of one ended attempt and its classification.
+/// The RQE1, KOE1 and TME2 of one ended attempt and its classification.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttemptRecords {
     requested: RequestedConfigurationEvidence,
     observed: KernelObservationEvidence,
     termination: TerminationEvidence,
     classification: TerminalClassification,
-    profile: AttemptEvidenceProfile,
-    qualification: Option<Box<VerifiedQualification>>,
 }
 
 impl AttemptRecords {
@@ -123,20 +91,20 @@ impl AttemptRecords {
         &self.observed
     }
 
-    /// TME1, SPR1 ordinal 22 and the SAU1 terminal event's last digest.
+    /// TME2, SPR1 ordinal 22 and the SAU1 terminal event's last digest.
     #[must_use]
     pub const fn termination(&self) -> &TerminationEvidence {
         &self.termination
     }
 
-    /// The classification TME1 records: its contradiction, candidates,
+    /// The classification TME2 records: its contradiction, candidates,
     /// terminal code, outcome and whether the lifecycle is quarantined.
     #[must_use]
     pub const fn classification(&self) -> &TerminalClassification {
         &self.classification
     }
 
-    /// The records with the successor of this first, Completed TME1 after
+    /// The records with the successor of this first, Completed TME2 after
     /// its output transfer timed out (R9 §4.7): every field is copied except
     /// `output-transfer`, now the incomplete `transfer`, the predecessor's
     /// digest and the recomputed terminal code. `transfer` is `None` when a
@@ -145,12 +113,18 @@ impl AttemptRecords {
     fn successor(
         &self,
         transfer: Option<TransferRecord>,
+        previous: &VerifiedQualification,
         grant: &IssuedGrant,
-    ) -> Result<Self, EvidenceFault> {
+    ) -> Result<
+        (
+            Self,
+            VerifiedQualification,
+            pos_reference::sandbox_provider_protocol::AdmissionGrant,
+        ),
+        EvidenceFault,
+    > {
         let transfer = self.reissued_transfer(transfer)?;
         let stored = self.termination.fields();
-        // The transfer carries the retained output and starts after the
-        // teardown the stored TME1 records.
         let bound = stored
             .output_capture
             .is_some_and(|capture| capture.accepted_bytes == transfer.expected_bytes)
@@ -165,37 +139,23 @@ impl AttemptRecords {
             self.requested.clone(),
             self.observed.clone(),
             fields,
-            EvidenceFormat {
-                profile: self.profile,
-                timeout: self.termination.runtime_timeout(),
-            },
+            self.termination.runtime_timeout(),
         )
-        .and_then(|records| self.verify_successor(records, grant))
-    }
-
-    fn verify_successor(
-        &self,
-        mut records: Self,
-        grant: &IssuedGrant,
-    ) -> Result<Self, EvidenceFault> {
-        records.qualification = self
-            .qualification
-            .as_deref()
-            .map(|previous| previous.successor(&records, grant).map(Box::new))
-            .transpose()?;
-        Ok(records)
+        .and_then(|records| {
+            previous
+                .successor(&records, grant)
+                .map(|(qualification, admitted)| (records, qualification, admitted))
+        })
     }
 
     /// The output transfer a re-issue records: refused
-    /// ([`EvidenceFault::NotReissuable`]) unless the stored TME1 is a first,
+    /// ([`EvidenceFault::NotReissuable`]) unless the stored TME2 is a first,
     /// Completed one and the transfer did not complete, and a provider fault
     /// ([`EvidenceFault::Clock`]) when its times could not be read.
     fn reissued_transfer(
         &self,
         transfer: Option<TransferRecord>,
     ) -> Result<TransferRecord, EvidenceFault> {
-        // The stored TME1 must be a first one (no predecessor): R9 §4.7
-        // then gives it no output transfer.
         let reissuable = self
             .termination
             .fields()
@@ -242,49 +202,25 @@ fn runtime_timeout_proof(
     }
 }
 
-/// Classify the TME1 of `fields` from the records themselves, and record
-/// its contradiction and terminal code (R9 §6 rule 7).
 fn classified(
     requested: RequestedConfigurationEvidence,
     observed: KernelObservationEvidence,
     mut fields: TerminationEvidenceFields,
-    format: EvidenceFormat,
+    timeout: Option<RuntimeTimeoutProof>,
 ) -> Result<AttemptRecords, EvidenceFault> {
-    format
-        .encode(&fields)
+    TerminationEvidence::new(&fields, timeout)
         .map(|draft| draft.facts(&requested, &observed).classify())
         .and_then(|classification| {
             fields.contradiction = classification.contradiction();
             fields.terminal_code = classification.code();
-            format.encode(&fields).map(|termination| AttemptRecords {
+            TerminationEvidence::new(&fields, timeout).map(|termination| AttemptRecords {
                 requested,
                 observed,
                 termination,
                 classification,
-                profile: format.profile,
-                qualification: None,
             })
         })
         .map_err(EvidenceFault::from)
-}
-
-#[derive(Clone, Copy)]
-struct EvidenceFormat {
-    profile: AttemptEvidenceProfile,
-    timeout: Option<RuntimeTimeoutProof>,
-}
-
-impl EvidenceFormat {
-    fn encode(
-        &self,
-        fields: &TerminationEvidenceFields,
-    ) -> Result<TerminationEvidence, SandboxProviderProtocolError> {
-        crate::evidence_profile::choose(
-            self.profile,
-            || TerminationEvidence::new(fields),
-            || TerminationEvidence::new_systemd(fields, self.timeout),
-        )
-    }
 }
 
 /// Why no terminal records exist for an ended attempt.
@@ -294,7 +230,7 @@ impl EvidenceFormat {
 /// G2, Redmine #443 journal 22723).
 #[derive(Debug, thiserror::Error)]
 pub enum EvidenceFault {
-    /// The monotonic clock could not report a time TME1 requires: `input`,
+    /// The monotonic clock could not report a time TME2 requires: `input`,
     /// `cleanup.finished-at`, a snapshot's `observed-at`, an `adapter-input`
     /// time or, for a successor, an `output-transfer` time (R9 Amendment 1
     /// change F).
@@ -308,7 +244,7 @@ pub enum EvidenceFault {
     /// The record encoders refused the facts.
     #[error(transparent)]
     Record(#[from] SandboxProviderProtocolError),
-    /// The re-issue was refused: the stored TME1 is already a successor or
+    /// The re-issue was refused: the stored TME2 is already a successor or
     /// not Completed, or the output transfer completed (R9 §4.7).
     #[error("the termination evidence cannot be re-issued")]
     NotReissuable,
@@ -328,7 +264,6 @@ enum Start<'a, S> {
     Unverified(Option<&'a UnverifiedStart>),
 }
 
-/// What one ended attempt reached, by the TME1 fields its progress decides.
 struct Reached<'a, S> {
     progress: AttemptProgressCode,
     launch_failure: Option<LaunchFailure>,
@@ -368,6 +303,7 @@ impl<'a, S> Reached<'a, S> {
                 unit,
                 started,
                 evidence,
+                ..
             } => Self::failed(error, *unit, started.as_ref(), evidence.as_ref()),
             AttemptProgress::Executed {
                 started,
@@ -392,7 +328,7 @@ impl<'a, S> Reached<'a, S> {
     /// once its unit start was requested.
     ///
     /// A failure after `ReleaseV1` records no ending, and possibly no
-    /// terminal snapshot. A progress-2 TME1 requires both, so its encoder
+    /// terminal snapshot. A progress-2 TME2 requires both, so its encoder
     /// refuses the record and no response is emitted: a provider fault that
     /// fails closed.
     fn failed(
@@ -419,7 +355,7 @@ impl<'a, S> Reached<'a, S> {
         }
     }
 
-    /// TME1 `start-job-result`: `done` for a verified start, what a failed
+    /// TME2 `start-job-result`: `done` for a verified start, what a failed
     /// start observed, and none without a start (R9 §4.6.3; owner reading
     /// G1, Redmine #443 journal 22723).
     fn start_job(&self) -> Option<StartJobResult> {
@@ -430,7 +366,7 @@ impl<'a, S> Reached<'a, S> {
         }
     }
 
-    /// TME1 `barrier-failure`, recorded only before a release (R9 §4.6.3):
+    /// TME2 `barrier-failure`, recorded only before a release:
     /// the barrier's own refusal, or a release that did not arrive before
     /// the deadline, which is `ReadyUnavailable` before any `ReadyV1` was
     /// accepted and `RecheckExpired` after (R9 §11 O15).
@@ -456,20 +392,18 @@ impl<S: RequestedConfiguration> Start<'_, S> {
         &self,
         attempt_id: [u8; 16],
         agr1_digest: [u8; 32],
-        profile: AttemptEvidenceProfile,
     ) -> Result<RequestedConfigurationEvidence, EvidenceFault> {
         match self {
-            Self::NotRequested => crate::evidence_profile::requested_configuration(
-                &RequestedConfigurationEvidenceFields {
+            Self::NotRequested => {
+                RequestedConfigurationEvidence::new(&RequestedConfigurationEvidenceFields {
                     attempt_id,
                     agr1_digest,
                     status: RequestedConfigurationStatus::NotRequested,
                     requested: None,
                     readback: None,
-                },
-                profile,
-            )
-            .map_err(EvidenceFault::from),
+                })
+                .map_err(EvidenceFault::from)
+            }
             Self::Verified(started) => started
                 .requested_configuration_evidence(attempt_id, agr1_digest)
                 .map_err(EvidenceFault::from),
@@ -482,7 +416,6 @@ impl<S: RequestedConfiguration> Start<'_, S> {
                             agr1_digest,
                             start.requested(),
                             start.observed().readback.as_deref(),
-                            profile,
                         )
                         .map_err(EvidenceFault::from)
                     })
@@ -517,7 +450,7 @@ fn observation_evidence(
     .map_err(EvidenceFault::from)
 }
 
-/// One snapshot as TME1 records it, with its exact sources.
+/// One snapshot as TME2 records it, with its exact sources.
 fn sources(snapshot: &AttemptLimitEventSnapshot) -> Result<CgroupSources, EvidenceFault> {
     let cgroup = DeviceNumber::cgroup_evidence(snapshot.cgroup_identity())
         .ok_or(EvidenceFault::Unrepresentable)?;
@@ -529,7 +462,7 @@ fn sources(snapshot: &AttemptLimitEventSnapshot) -> Result<CgroupSources, Eviden
     })
 }
 
-/// TME1 `input` and `adapter-input`; [`EvidenceFault::Clock`] when the
+/// TME2 `input` and `adapter-input`; [`EvidenceFault::Clock`] when the
 /// clock could not report a time of either (R9 Amendment 1 change F).
 fn transfers(
     admission: &AttemptAdmission,
@@ -541,9 +474,9 @@ fn transfers(
         .ok_or(EvidenceFault::Clock)
 }
 
-/// TME1 `baseline` and `terminal`. Before a release they are recorded as a
+/// TME2 `baseline` and `terminal`. Before a release they are recorded as a
 /// pair or not at all (R9 §4.6.3). After a release both are required; without
-/// either one, the attempt has no representable TME1.
+/// either one, the attempt has no representable TME2.
 fn snapshots(
     evidence: Option<&ResourceEvidence>,
     released: bool,
@@ -567,7 +500,7 @@ fn snapshots(
     })
 }
 
-/// TME1 `work-after`: `/work` after exit, read through the handle the
+/// TME2 `work-after`: `/work` after exit, read through the handle the
 /// frozen KOE1 observation opened. After a failed KOE1 (status 1
 /// or 2) no handle exists and it is null, which is valid; after a status-0
 /// KOE1 one that could not be read is null too, which is missing evidence,
@@ -587,15 +520,14 @@ fn work_after(evidence: Option<&ResourceEvidence>) -> Option<WorkStatfsFacts> {
 }
 
 impl<S: RequestedConfiguration> EndedAttempt<S> {
-    /// Assemble this attempt's RQE1, KOE1 and TME1 and classify it (ADR-069
-    /// R9 §4.3 to §4.6).
+    /// Assemble this attempt's RQE1, KOE1 and TME2 and classify it.
     ///
-    /// The TME1 contradiction and terminal code are the ones the shared
+    /// The TME2 contradiction and terminal code are the ones the shared
     /// classifier derives from the records themselves, so a verifier
     /// recomputes exactly them (R9 §6 rule 7).
     ///
     /// # Errors
-    /// [`EvidenceFault::Clock`] when a time TME1 requires is unreadable,
+    /// [`EvidenceFault::Clock`] when a time TME2 requires is unreadable,
     /// [`EvidenceFault::Unrepresentable`] when a fact its progress requires
     /// is missing, and [`EvidenceFault::Record`] when an encoder refuses
     /// the facts. Each is a provider fault: no response is emitted.
@@ -604,8 +536,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         let grant = admission.grant();
         let (attempt_id, agr1_digest) = (self.attempt_id(), grant.digest());
         let reached = Reached::of(self.progress());
-        let profile = admission.profile;
-        let requested = reached.start.evidence(attempt_id, agr1_digest, profile)?;
+        let requested = reached.start.evidence(attempt_id, agr1_digest)?;
         observation_evidence(
             reached.evidence,
             attempt_id,
@@ -614,12 +545,11 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         )
         .and_then(|observed| {
             let fields = self.termination_fields(&reached, observed.digest())?;
-            evidence_format(profile, &reached, &fields)
-                .and_then(|format| classified(requested, observed, fields, format))
+            timeout_for_attempt(&reached, &fields)
+                .and_then(|timeout| classified(requested, observed, fields, timeout))
         })
     }
 
-    /// The TME1 fields before classification.
     fn termination_fields(
         &self,
         reached: &Reached<'_, S>,
@@ -676,7 +606,7 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
         })
     }
 
-    /// TME1 `watchdog-deadline` `D` (R9 §4.6.3 and §4.6.5): the unit's
+    /// TME2 `watchdog-deadline` `D`: the unit's
     /// activation plus ELM1 limit 4 once the unit started, its AGR1-time
     /// value before; zero when it is unreadable.
     fn watchdog_deadline(&self, reached: &Reached<'_, S>) -> u64 {
@@ -697,9 +627,9 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
             .map_or(0, std::num::NonZeroU64::get)
     }
 
-    /// TME1 `cleanup` (R9 §4.6.1). The empty basis is recorded only for a
+    /// TME2 `cleanup`. The empty basis is recorded only for a
     /// `bound` unit: a cleanup that proved the cgroup of a unit whose binding
-    /// failed has no TME1 `unit` to name.
+    /// failed has no TME2 `unit` to name.
     fn cleanup_record(&self, bound: bool) -> Result<CleanupRecord, EvidenceFault> {
         let finished_at = self.cleanup_finished_at().ok_or(EvidenceFault::Clock)?;
         let (result, empty_basis) = match self.cleanup() {
@@ -718,31 +648,24 @@ impl<S: RequestedConfiguration> EndedAttempt<S> {
     }
 }
 
-fn evidence_format<S>(
-    profile: AttemptEvidenceProfile,
+fn timeout_for_attempt<S>(
     reached: &Reached<'_, S>,
     fields: &TerminationEvidenceFields,
-) -> Result<EvidenceFormat, EvidenceFault> {
+) -> Result<Option<RuntimeTimeoutProof>, EvidenceFault> {
     let terminal = reached.evidence.and_then(ResourceEvidence::terminal);
-    let qualified = reached
+    let held = reached
         .evidence
         .and_then(ResourceEvidence::terminal_deadlines)
         .is_some();
-    if reached.progress == AttemptProgressCode::Released
-        && (qualified != (profile == AttemptEvidenceProfile::SystemdTerminalHold)
-            || (qualified && terminal.is_none()))
-    {
+    if reached.progress == AttemptProgressCode::Released && !held {
         return Err(EvidenceFault::Unrepresentable);
     }
-    Ok(EvidenceFormat {
-        profile,
-        timeout: terminal
-            .and_then(crate::TerminalResources::timeout_proof)
-            .or_else(|| runtime_timeout_proof(reached.evidence, fields)),
-    })
+    Ok(terminal
+        .and_then(crate::TerminalResources::timeout_proof)
+        .or_else(|| runtime_timeout_proof(reached.evidence, fields)))
 }
 
-/// TME1 `progress` of a failed execution: released once its `ReleaseV1`
+/// TME2 `progress` of a failed execution: released once its `ReleaseV1`
 /// was sent, started once its unit start was requested.
 fn failed_progress(
     unit: UnitState,
@@ -758,7 +681,7 @@ fn failed_progress(
     }
 }
 
-/// TME1 `local-network` (R9 §4.6.3): a Local attempt's proxy session once
+/// TME2 `local-network`: a Local attempt's proxy session once
 /// released; before the release, a bound proxy that never served, which is a
 /// clean close.
 fn local_network<S>(

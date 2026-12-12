@@ -157,8 +157,8 @@ EVIDENCE_LIMIT=65536
 # The most bytes of the case's runtime and attempt unit journal that execute-stderr keeps: the
 # newest lines, which show the path that failed.
 JOURNAL_LIMIT=16384
-# The most bytes of the case's earliest control-exchange timing lines that execute-stderr keeps
-# before the journal's newest lines: a flood of later exchanges cannot push out the first one.
+# The most bytes of the case's earliest control-exchange timing and lifecycle quarantine lines that
+# execute-stderr keeps before the journal's newest lines: a flood of later lines cannot push out the first.
 TIMING_LIMIT=8192
 # The room that execute-stderr keeps for the stager's status line.
 STATUS_LINE_LIMIT=32
@@ -801,7 +801,7 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   timing="$({ journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
     --unit="${RUNTIME_UNIT}.service" || true; } \
     | LC_ALL=C awk -v limit="${TIMING_LIMIT}" '
-      /^\[ *[0-9]+\.[0-9]+\] [^ ]+ [^ :]+(\[[0-9]+\])?: control-exchange timing:/ && !full {
+      /^\[ *[0-9]+\.[0-9]+\] [^ ]+ [^ :]+(\[[0-9]+\])?: (control-exchange timing|lifecycle quarantine):/ && !full {
         if (count < 64 && bytes + length($0) + 1 <= limit) { print; count++; bytes += length($0) + 1 } else { full = 1 }
       }')"
   if [[ -n ${timing} ]]; then
