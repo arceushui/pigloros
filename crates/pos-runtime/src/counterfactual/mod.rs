@@ -8,4 +8,5 @@
 
 pub mod carry;
 pub mod coordinator;
+pub mod registry_stager;
 pub mod suffix;

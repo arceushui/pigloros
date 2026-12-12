@@ -82,6 +82,8 @@ mod fallback_swap_tests;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod fold_tests;
+#[cfg(target_os = "linux")]
+mod fork_steps;
 mod human_admission;
 mod local_seal;
 mod manifest_roster;

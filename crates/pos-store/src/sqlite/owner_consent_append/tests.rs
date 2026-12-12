@@ -10,9 +10,10 @@ use std::sync::Arc;
 use pos_core::owner_consent_permit::mint_owner_consent_permit;
 use pos_core::{
     ConsentAuthority, ConsentAuthorityOriginV1, ConsentGrantPolicyV1, ErasureContainmentGateV1,
-    EventId, GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1,
-    KeyIdentityV1, KeyRegistrationV1, KeyRoleV1, OwnerIdV1, PreparedSubjectAppendAuthorizationV1,
-    Seq, Signature, TimelineEventEnvelopeV1, TimelineId,
+    EventId, FixedAdmissionClock, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
+    GatewayModeProfileRefV1, KeyIdentityV1, KeyRegistrationV1, KeyRoleV1, OwnerIdV1,
+    PreparedSubjectAppendAuthorizationV1, Seq, Signature, TimelineEventEnvelopeV1, TimelineId,
+    WallTime,
 };
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
@@ -60,6 +61,10 @@ const OTHER: EntityId = EntityId::from_ulid(Ulid::from_bytes([0x44; 16]));
 const DOCUMENT: &[u8] = b"grants = []\n";
 const GRANT_EVENTS: &str = "SELECT count(*) FROM events WHERE event_type = 'consent.granted.v1'";
 const RECEIPTS: &str = "SELECT count(*) FROM subject_data_append_receipts";
+const RECEIPT_COLUMNS: &str =
+    "SELECT count(*) FROM pragma_table_info('subject_data_append_receipts')";
+const RECEIPT_EXPIRY_COLUMNS: &str = "SELECT count(*) \
+     FROM pragma_table_info('subject_data_append_receipts') WHERE name = 'expires_at'";
 const BOOTSTRAP_START: u64 = 5;
 const REQUEST_MAC: [u8; 32] = [
     0xd6, 0x06, 0xc7, 0x8e, 0x08, 0xc5, 0xe9, 0xc9, 0xc6, 0xdc, 0xa0, 0xca, 0xcc, 0x15, 0xaa, 0xa1,
@@ -595,6 +600,73 @@ fn the_same_request_twice_is_a_duplicate_and_spends_a_counter() -> TestResult {
     assert_eq!((again.id, again.payload), (event.id, event.payload));
     assert_eq!(world.bootstrap_next(), BOOTSTRAP_START + 2);
     assert_eq!(count(&mut store, GRANT_EVENTS)?, 1);
+    closed(store)
+}
+
+fn three_grants() -> [Grant<'static>; 3] {
+    let mut other_grantee = terms();
+    other_grantee.grantee_id = OTHER;
+    [
+        grant(0),
+        grant(1),
+        Grant {
+            terms: other_grantee,
+            ..grant(0)
+        },
+    ]
+}
+
+fn assert_receipt_schema(store: &mut QualifiedSqliteStoreV1) -> TestResult {
+    assert_eq!(count(store, RECEIPT_COLUMNS)?, 4);
+    assert_eq!(count(store, RECEIPT_EXPIRY_COLUMNS)?, 0);
+    Ok(())
+}
+
+fn commit_each(
+    world: &mut World,
+    store: &mut QualifiedSqliteStoreV1,
+    grants: &[Grant<'_>],
+) -> TestResult<Vec<EventId>> {
+    let mut ids = Vec::new();
+    for request in grants {
+        ids.push(committed(append(world, store, request))?.id);
+    }
+    Ok(ids)
+}
+
+fn advance_clock(store: &mut QualifiedSqliteStoreV1, micros: u64) -> TestResult {
+    let later = WallTime::from_micros(WallTime::now().as_micros() + micros);
+    store.guarded(|binding| {
+        binding.store().clock = Box::new(FixedAdmissionClock(later));
+        Ok::<(), std::convert::Infallible>(())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn the_receipt_table_has_no_expiry_column() -> TestResult {
+    let mut world = world()?;
+    let mut store = world.open()?;
+    commit_each(&mut world, &mut store, &three_grants())?;
+    assert_eq!(count(&mut store, RECEIPTS)?, 3);
+    assert_receipt_schema(&mut store)?;
+    closed(store)
+}
+
+#[test]
+fn a_rerun_of_the_same_grants_after_more_than_seven_days_is_a_duplicate_for_every_grant(
+) -> TestResult {
+    const EIGHT_DAYS_MICROS: u64 = 8 * 24 * 60 * 60 * 1_000_000;
+    let mut world = world()?;
+    let mut store = world.open()?;
+    let grants = three_grants();
+    let ids = commit_each(&mut world, &mut store, &grants)?;
+    advance_clock(&mut store, EIGHT_DAYS_MICROS)?;
+    for (request, id) in grants.iter().zip(&ids) {
+        assert_eq!(duplicate(append(&mut world, &mut store, request))?.id, *id);
+    }
+    assert_eq!(count(&mut store, GRANT_EVENTS)?, 3);
+    assert_eq!(count(&mut store, RECEIPTS)?, 3);
     closed(store)
 }
 
