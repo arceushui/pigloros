@@ -11,8 +11,9 @@ the owner decides every rule change.
 
 ## Audit
 
-1. **Corrections.** Read the week's owner corrections (memory feedback entries,
-   PR review comments, `task-observer` records). For each, check that the rule
+1. **Corrections.** Read the week's owner corrections: PR review comments
+   (`gh pr list --state merged --search "merged:>=<date>"`, then each PR's
+   comments), `task-observer` records, and any feedback notes the owner supplies. For each, check that the rule
    is in the AGENTS.md rule table or the owning skill. Enforce it with code
    when it can be (hook, script, CI oracle); drop a rule whose mistake can no
    longer happen.

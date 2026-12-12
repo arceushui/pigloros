@@ -22,7 +22,7 @@ the user separately asks. Local Cargo is not run: hosted jobs are the evidence.
 
    ```bash
    gh run view <run-id> --json jobs \
-     --jq '.jobs[] | select(.conclusion=="failure") | {name, completedAt, steps: [.steps[] | select(.conclusion=="failure") | .name]}'
+     --jq '[.jobs[] | select(.conclusion=="failure") | {name, databaseId, completedAt, steps: [.steps[] | select(.conclusion=="failure") | .name]}] | sort_by(.completedAt)'
    ```
 
 3. Read only that job's failing log.

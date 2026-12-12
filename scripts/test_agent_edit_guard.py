@@ -65,6 +65,58 @@ class Comments(unittest.TestCase):
         self.assertEqual(decision("Write", file_path="/nonexistent/a.rs", content="// ADR-1\n"), "deny")
 
 
+class Refinements(unittest.TestCase):
+    def test_reindented_existing_reference_passes(self) -> None:
+        old = "    // see ADR-069\n    run();"
+        new = "        // see ADR-069\n        run();"
+        self.assertIsNone(decision("Edit", file_path="/r/a.rs", old_string=old, new_string=new))
+
+    def test_nested_lockfile_is_denied(self) -> None:
+        self.assertEqual(
+            decision("Write", file_path="/r/fuzz/Cargo.lock", content="x"), "deny"
+        )
+
+    def test_reference_inside_string_literal_passes(self) -> None:
+        self.assertIsNone(
+            decision("Edit", file_path="/r/a.rs", old_string="", new_string='let u = "http://a/#1234";')
+        )
+
+    def test_comment_after_string_is_judged(self) -> None:
+        self.assertEqual(
+            decision("Edit", file_path="/r/a.rs", old_string="", new_string='let s = "x"; // ticket 1234'),
+            "deny",
+        )
+
+    def test_short_and_worded_references_are_denied(self) -> None:
+        for text in ("// fixes #83", "// PR-12", "// issue 1234", "// ticket 1234"):
+            self.assertEqual(
+                decision("Edit", file_path="/r/a.rs", old_string="", new_string=text), "deny", text
+            )
+
+    def test_non_utf8_existing_file_does_not_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.rs"
+            path.write_bytes(b"\xff\xfe")
+            self.assertIsNone(decision("Write", file_path=str(path), content="fn a() {}\n"))
+
+    def test_relative_path_resolves_against_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "a.rs").write_text("// ADR-087\n")
+            verdict = guard.check_edit(
+                "Write", {"file_path": "a.rs", "content": "// ADR-087\nfn a() {}\n"}, tmp
+            )
+            self.assertIsNone(verdict)
+
+    def test_multi_edit_checks_each_edit(self) -> None:
+        edits = [
+            {"old_string": "a", "new_string": "b"},
+            {"old_string": "", "new_string": "// ADR-087"},
+        ]
+        self.assertEqual(
+            guard.check_edit("MultiEdit", {"file_path": "/r/a.rs", "edits": edits})[0], "deny"
+        )
+
+
 class Hook(unittest.TestCase):
     def run_hook(self, payload: dict) -> str:
         return subprocess.run(
@@ -78,6 +130,13 @@ class Hook(unittest.TestCase):
         ))
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_malformed_stdin_is_silent(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "agent_edit_guard.py")],
+            input="not json", capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(result.stdout, "")
+
     def test_other_tools_and_bad_input_are_silent(self) -> None:
         self.assertEqual(self.run_hook({"tool_name": "Bash", "tool_input": {}}), "")
         self.assertEqual(self.run_hook({"tool_name": "Edit", "tool_input": "x"}), "")
@@ -86,7 +145,7 @@ class Hook(unittest.TestCase):
         settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
         entries = settings["hooks"]["PreToolUse"]
         self.assertTrue(any(
-            e["matcher"] == "Edit|Write"
+            e["matcher"] == "Edit|Write|MultiEdit"
             and any("agent_edit_guard.py" in h["command"] for h in e["hooks"])
             for e in entries
         ))
