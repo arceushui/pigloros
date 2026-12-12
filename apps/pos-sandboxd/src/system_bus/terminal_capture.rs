@@ -87,7 +87,8 @@ impl TerminalDeadlines {
     }
 
     /// The end point of the unpin after the result: `result_by`, or the
-    /// reserve after `now`, under the same cap as the result.
+    /// reserve after `now`, under the same cap as the result, so near the cap
+    /// it can get less than the reserve.
     pub(crate) fn unpin_cutoff(
         self,
         settle_by: Instant,
@@ -671,6 +672,8 @@ mod tests {
         assert_eq!(late(2_001), now + ms(2_500));
         let at_hard = now + ms(4_000);
         assert_eq!(deadlines.result_cutoff(at_hard, now + ms(3_900)), at_hard);
+        let past_hard = at_hard + Duration::from_nanos(1);
+        assert_eq!(deadlines.result_cutoff(past_hard, now), past_hard);
         let ceiling = TerminalDeadlines::bounded(now, budget, now + ms(100));
         assert_eq!(ceiling.result_cutoff(now, now), now + ms(50));
         let unpin =

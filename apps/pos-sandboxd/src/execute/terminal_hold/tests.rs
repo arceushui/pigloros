@@ -221,14 +221,14 @@ impl SupervisorScenario {
         ..Self::STANDARD
     };
     const RESULT_RELEASED_IN_THE_EXTENSION: Self = Self {
-        capture: CaptureObservation::ReleaseSettledResultAfter(Duration::from_millis(480)),
-        cleanup_grace: Duration::from_millis(800),
+        capture: CaptureObservation::ReleaseSettledResultAfter(Duration::from_millis(420)),
+        cleanup_grace: Duration::from_millis(760),
         attempt_limit: Duration::from_secs(5),
         ..Self::STANDARD
     };
     const RESULT_HELD_PAST_THE_EXTENSION: Self = Self {
         capture: CaptureObservation::HoldSettledResult,
-        cleanup_grace: Duration::from_millis(800),
+        cleanup_grace: Duration::from_millis(760),
         attempt_limit: Duration::from_secs(5),
         ..Self::STANDARD
     };
@@ -1161,9 +1161,9 @@ async fn observe_capture(
             Ok(None)
         }
         CaptureObservation::ReleaseSettledResultAfter(delay) => {
-            let begun = Instant::now();
             result_gate.wait_until_entered(LIMIT).await?;
-            tokio::time::sleep_until((begun + delay).into()).await;
+            let entered = Instant::now();
+            tokio::time::sleep_until((entered + delay).into()).await;
             result_gate.release();
             Ok(None)
         }
@@ -1654,6 +1654,12 @@ async fn a_result_read_past_the_settle_cutoff_still_settles_within_the_reserve()
         INVOCATION,
     ))
     .await?;
+    let CaptureObservation::ReleaseSettledResultAfter(release) =
+        SupervisorScenario::RESULT_RELEASED_IN_THE_EXTENSION.capture
+    else {
+        return Err("the scenario does not release the result".into());
+    };
+    assert!(release > SupervisorScenario::RESULT_RELEASED_IN_THE_EXTENSION.cleanup_grace / 2);
     assert!(run.cgroup_empty);
     assert!(!run.cgroup_killed);
     assert_settled_execution(&run.execution?, AttemptEnding::CgroupEmpty)?;
@@ -1671,7 +1677,7 @@ async fn a_result_read_held_past_its_extension_fails_with_the_abort_window_intac
     let Err(failure) = run.execution else {
         return Err("a held settled-result read cannot produce terminal evidence".into());
     };
-    assert_ne!(failure.unit, UnitState::KillFailed);
+    assert_eq!(failure.unit, UnitState::Killed);
     let ExecuteError::TerminalCapture(error) = failure.error else {
         return Err("the owner did not bound the settled-result read".into());
     };
@@ -1679,6 +1685,15 @@ async fn a_result_read_held_past_its_extension_fails_with_the_abort_window_intac
         error.downcast_ref::<TerminalCaptureError>(),
         Some(TerminalCaptureError::Deadline)
     ));
+    let grace = failure
+        .evidence
+        .ok_or("release evidence was lost")?
+        .terminal_deadlines()
+        .ok_or("the original cleanup deadlines were lost")?
+        .shutdown()
+        .grace()
+        .into_std();
+    assert!(run.completed_at < grace);
     assert!(!run.unpinned);
     Ok(())
 }
