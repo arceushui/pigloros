@@ -16,6 +16,7 @@
 //! binding checks refuse an input that does not agree with the plan.
 
 mod candidate;
+mod inputs;
 mod scope;
 mod view;
 
@@ -29,6 +30,7 @@ use pos_core::{Hash, TimelineId};
 pub use self::candidate::{
     CommunityFinishCandidateV1, CommunityFinishMemberSuppliedV1, CommunityFinishSuppliedV1,
 };
+pub use self::inputs::CommunityFinishBatchSuppliedV1;
 pub(in crate::community) use self::scope::ScopeBytesV1;
 use self::scope::{ScopeFrameV1, ScopedRefsV1};
 use self::view::PassReadV1;

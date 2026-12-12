@@ -402,9 +402,9 @@ mod finish;
 mod fixture;
 mod run;
 pub use assemble::{
-    CommunityAssembledPassV1, CommunityFinishCandidateV1, CommunityFinishMemberSuppliedV1,
-    CommunityFinishSuppliedV1, CommunityPassMemberSuppliedV1, CommunityPassMintedSuppliedV1,
-    CommunityPassObservationSuppliedV1, CommunityPassSuppliedV1,
+    CommunityAssembledPassV1, CommunityFinishBatchSuppliedV1, CommunityFinishCandidateV1,
+    CommunityFinishMemberSuppliedV1, CommunityFinishSuppliedV1, CommunityPassMemberSuppliedV1,
+    CommunityPassMintedSuppliedV1, CommunityPassObservationSuppliedV1, CommunityPassSuppliedV1,
 };
 pub use drive::{CommunityDrivenPassV1, CommunityPassRunFactsV1};
 pub use finish::{CommunityPassFinishPlaintextsV1, CommunityPassFinishV1};
