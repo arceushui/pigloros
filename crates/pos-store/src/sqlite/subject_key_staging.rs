@@ -629,13 +629,12 @@ impl SqliteStore {
     /// ADR-091 subject owner, an invalid epoch or `store_file_id`, a B6 fence,
     /// an absent or unreadable registry, an epoch at or below the high-water
     /// mark, a missing record or one that names another store, material that
-    /// the registry already reserves, a stale inventory data version, and
-    /// a record that names a root other than `timeline` (taken back with the
+    /// the registry already reserves, a stale inventory data version, a
+    /// record that names a root other than `timeline` (taken back with the
     /// rest of the registration, under the same fixed message as the other
     /// refusals), and a failed write. A failed commit may carry an unknown
     /// outcome, which stays [`CoreError::StorageOutcomeUnknown`]; the owner
-    /// then deletes
-    /// nothing and leaves the attempt to P5 at its next start.
+    /// then deletes nothing and leaves the attempt to P5 at its next start.
     pub fn register_subject_key(
         &self,
         identity: &SubjectKeyStagingIdentityV1<'_>,
