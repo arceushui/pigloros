@@ -606,7 +606,11 @@ impl ObservationView<'_> {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len == 0 && self.interventions.is_empty() && self.has_no_events()
+        self.len == 0 && self.has_no_inputs()
+    }
+
+    fn has_no_inputs(&self) -> bool {
+        self.interventions.is_empty() && self.has_no_events()
     }
 
     fn has_no_events(&self) -> bool {
