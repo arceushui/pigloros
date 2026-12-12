@@ -699,6 +699,15 @@ fn an_added_root_makes_the_subjects_root_lookup_refuse() -> TestResult {
         let second = add_owned_root_timeline(binding, subject)?;
         assert_ne!(first, second);
         assert_subject_timeline_refused(binding, subject);
+        let count = |binding: &mut ProtectedStoreFileBindingV1<'_>| {
+            binding
+                .store()
+                .conn
+                .query_row("SELECT count(*) FROM timelines", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+        };
+        let before = count(binding)?;
         binding
             .store()
             .conn
@@ -707,6 +716,7 @@ fn an_added_root_makes_the_subjects_root_lookup_refuse() -> TestResult {
             add_owned_root_timeline(binding, subject),
             Err(CoreError::Storage(text)) if text == "timeline write was refused"
         ));
+        assert_eq!(count(binding)?, before, "the failed add left no row behind");
         Ok::<_, Box<dyn std::error::Error>>(())
     })??;
     Ok(())

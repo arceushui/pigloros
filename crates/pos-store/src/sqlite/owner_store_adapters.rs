@@ -115,19 +115,36 @@ pub fn add_owned_root_timeline(
     subject: EntityId,
 ) -> Result<TimelineId, CoreError> {
     let timeline = TimelineId::new();
-    let conn = &binding.store().conn;
-    conn.execute(
-        "INSERT INTO timelines (id, mode, parent_id, chain_head) VALUES (?1, 'live', NULL, x'00')",
-        [timeline.to_string()],
+    insert_owned_root(
+        &mut binding.store().conn,
+        &timeline.to_string(),
+        &subject.to_string(),
     )
-    .and_then(|_| {
-        conn.execute(
-            "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
-            [timeline.to_string(), subject.to_string()],
-        )
-    })
-    .map(|_| timeline)
+    .map(|()| timeline)
     .map_err(|_| CoreError::Storage(TIMELINE_WRITE_REFUSED.to_owned()))
+}
+
+/// Both rows of an owned root in one savepoint, so a failure leaves neither.
+fn insert_owned_root(
+    conn: &mut rusqlite::Connection,
+    id: &str,
+    owner: &str,
+) -> rusqlite::Result<()> {
+    conn.savepoint().and_then(|savepoint| {
+        savepoint
+            .execute(
+                "INSERT INTO timelines (id, mode, parent_id, chain_head)
+                 VALUES (?1, 'live', NULL, x'00')",
+                [id],
+            )
+            .and_then(|_| {
+                savepoint.execute(
+                    "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
+                    [id, owner],
+                )
+            })
+            .and_then(|_| savepoint.commit())
+    })
 }
 
 /// Whether the store holds `timeline`.
