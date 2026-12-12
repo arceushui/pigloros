@@ -1,27 +1,3 @@
-//! Steerable probe guest of the ADR-061 compatibility prototype (#652).
-//!
-//! It implements `pigloros:plugin/community-plugin@0.1.0` with no WASI import,
-//! exactly like `../rust-guest`, except that the invocation's
-//! `observation-bytes` select a fault that the host must catch:
-//!
-//! - `reserved` (the 8 ASCII bytes): `reduce` and `drive` emit their one draft
-//!   with the reserved host Event type `pigloros.plugin.release-activated`,
-//!   under a valid output digest, so the runtime refuses it as a
-//!   `ReservedHostDraft`.
-//! - `bad-digest` (the 10 ASCII bytes): the output digest is 32 zero bytes, so
-//!   the host refuses the output as `InvalidGuestOutput`.
-//! - `fallback-declared` and `fallback-activated` (#665): like `reserved`, but
-//!   the draft has the ADR-119 reserved host Event type
-//!   `pigloros.composition.fallback-declared` or
-//!   `pigloros.composition.fallback-activated`.
-//! - Anything else: the Rust guest's behaviour, including its `trap`
-//!   observation.
-//!
-//! Keep in step with `../rust-guest/src/lib.rs`: `describe`, `fnv1a`,
-//! `output_digest`, the `put_*` helpers, `invoke` outside the selectors, and
-//! `migrate_state` mirror it, so that unselected observations give identical
-//! results.
-
 include!("../generated/community_plugin.rs");
 
 use exports::pigloros::plugin::guest_v1::Guest;

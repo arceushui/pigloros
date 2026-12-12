@@ -120,19 +120,18 @@ fn an_owner_bound_store_refuses_gateway_consent_appends() -> TestResult {
             revocation.encode()?,
         );
         let refusal = store
-            .append_consent_revocation_bounded(
+            .append_unshared_consent_revocation(
                 timeline.id(),
                 std::slice::from_ref(&draft),
                 ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
                     .serving_append_permit()?,
-                1,
                 AppendDedupScope::from_keyed_hash([9; 32]),
             )
             .map(|_| ())
             .map_err(|error| error.to_string());
         assert_eq!(
             refusal,
-            Err("storage error: Gateway consent authority is not bound".to_owned())
+            Err("Gateway consent authority is not bound".to_owned())
         );
     }
     Ok(())

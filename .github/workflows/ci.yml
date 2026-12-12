@@ -85,6 +85,27 @@ env:
 
 jobs:
 
+  # Trunk Dynamic CI records a verdict per job for each pull request and Trunk
+  # merge-queue test pull request. It starts in Learning mode: no job is gated
+  # on it yet, so nothing is skipped. It fails open without TRUNK_API_TOKEN.
+  dynamic-ci:
+    name: Dynamic CI
+    if: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/trunk-merge/') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: false
+      - name: Trunk Dynamic CI
+        id: dynamic-ci
+        uses: trunk-io/dynamic-ci@eeb2b20e389285b0f4a8f6d456b2ab5152c054aa # v0.1.16
+        with:
+          token: ${{ secrets.TRUNK_API_TOKEN }}
+
   ci_change_scope:
     name: ci change scope
     runs-on: ubuntu-24.04
