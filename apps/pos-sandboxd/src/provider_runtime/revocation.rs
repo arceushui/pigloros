@@ -32,7 +32,7 @@
 use std::future::Future;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pos_reference::control_framing;
 use pos_reference::sandbox_provider_protocol::{
@@ -47,6 +47,11 @@ use crate::{sign_verified, AdmittedRuntimeKey, RuntimeAttestationSigner};
 
 /// The framing bound of every provider record (ADR-069 §4).
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
+
+/// The part of the exchange bound kept back for signing and writing the
+/// RCA1: signing alone outlasted 6 ms under TCG, and a view taken with less
+/// left would burn the one-shot fence on an answer that cannot be written.
+const SIGN_AND_WRITE_RESERVE: Duration = Duration::from_millis(50);
 
 /// Reports one exchange step with the time left to the deadline, and hands
 /// `value` back unchanged. Production carries nothing.
@@ -283,19 +288,21 @@ where
         )
     }
 
-    /// Step 4: the view of the attempt state source, if it is taken by
-    /// `deadline`. A view not taken in time is dropped part-way. The
+    /// Step 4: the view of the attempt state source, if it is taken early
+    /// enough to leave [`SIGN_AND_WRITE_RESERVE`] before `deadline`. A view
+    /// not taken in time is dropped part-way, and the fence stays unspent.
+    /// The
     /// timeout's timer is created inside the runtime: the serving thread has
     /// no runtime of its own to register it with.
     fn fenced_view(&self, deadline: Instant) -> Option<Vec<AttemptCleanupState>> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let window = fence_window(deadline.saturating_duration_since(Instant::now()))?;
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .ok()
             .and_then(|runtime| {
                 let timed = runtime.block_on(async {
-                    tokio::time::timeout(remaining, self.source.attempt_states()).await
+                    tokio::time::timeout(window, self.source.attempt_states()).await
                 });
                 traced!("fenced_view_timeout", deadline, timed.ok()).flatten()
             })
@@ -309,6 +316,14 @@ where
             .and_then(|verified| RevocationAcknowledgement::new(verified, self.key.key()).ok())
             .and_then(|acknowledgement| acknowledgement.to_canonical_cbor().ok())
     }
+}
+
+/// How long the fence may be awaited with `remaining` left in the exchange:
+/// nothing unless more than [`SIGN_AND_WRITE_RESERVE`] is left.
+fn fence_window(remaining: Duration) -> Option<Duration> {
+    remaining
+        .checked_sub(SIGN_AND_WRITE_RESERVE)
+        .filter(|window| !window.is_zero())
 }
 
 /// RCC1, RCU1 and the client's EOF, or `None` for any other stream.

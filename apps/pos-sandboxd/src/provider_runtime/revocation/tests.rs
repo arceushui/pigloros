@@ -17,8 +17,8 @@ use pos_reference::selector::installation::authority::{
 };
 
 use super::{
-    AttemptCleanupState, AttemptStateSource, ExchangeObserver, ExchangeOutcome,
-    RevocationUpdateResponder,
+    fence_window, AttemptCleanupState, AttemptStateSource, ExchangeObserver, ExchangeOutcome,
+    RevocationUpdateResponder, SIGN_AND_WRITE_RESERVE,
 };
 use crate::provider_runtime::tests::{
     bind_as_provider, cancellation_context, in_isolated_root, install_spi1, revocation_update,
@@ -67,6 +67,28 @@ struct Once(AtomicBool);
 impl AttemptStateSource for Once {
     fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
         std::future::ready((!self.0.swap(true, Ordering::SeqCst)).then(Vec::new))
+    }
+}
+
+/// An empty view whose first fence outlasts the exchange: it only completes
+/// after the reserve began, and the later calls complete at once.
+#[derive(Default)]
+struct SlowFirst {
+    calls: AtomicUsize,
+    completed: AtomicUsize,
+}
+
+impl AttemptStateSource for &SlowFirst {
+    fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
+        let source: &SlowFirst = self;
+        let first = source.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            if first {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+            source.completed.fetch_add(1, Ordering::SeqCst);
+            Some(Vec::new())
+        }
     }
 }
 
@@ -273,6 +295,65 @@ fn an_unwritten_acknowledgement_is_lost(
     Ok(())
 }
 
+/// A fence that cannot leave the sign-and-write reserve is not taken, so its
+/// refusal spends nothing and the retry gets a fresh window.
+fn a_low_budget_leaves_the_fence_unspent(
+    admitted: &AdmittedSelectorProvider,
+    signer: &KeyFileRuntimeSigner,
+) -> TestResult {
+    let (update, _) = revocation_update(admitted, &[], 7)?;
+    let context_bytes =
+        cancellation_context(admitted, &update, Vec::new(), Vec::new())?.to_canonical_cbor()?;
+    let pair = [context_bytes.as_slice(), update.as_slice()];
+    let source = Fixed::new(Some(Vec::new()));
+    let responder = responder(admitted, signer, &source, Quiet);
+    let (mut client, server) = UnixStream::pair()?;
+    send(&mut client, &pair, true)?;
+    server.set_read_timeout(Some(BOUND))?;
+    let outcome = responder.respond(&mut &server, Instant::now() + SIGN_AND_WRITE_RESERVE / 2);
+    assert_eq!(outcome, ExchangeOutcome::Refused { fenced: true });
+    assert_eq!(source.taken.load(Ordering::SeqCst), 0);
+    let (outcome, read) = exchange(&responder, &pair, true)?;
+    assert_eq!(outcome, ExchangeOutcome::Acknowledged);
+    assert!(!read.is_empty());
+    assert_eq!(source.taken.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// A source that completes its fence only after the reserve began is cut
+/// before it completes; the retry takes the view.
+fn a_slow_fence_is_cut_before_the_reserve(
+    admitted: &AdmittedSelectorProvider,
+    signer: &KeyFileRuntimeSigner,
+) -> TestResult {
+    let (update, _) = revocation_update(admitted, &[], 8)?;
+    let context_bytes =
+        cancellation_context(admitted, &update, Vec::new(), Vec::new())?.to_canonical_cbor()?;
+    let pair = [context_bytes.as_slice(), update.as_slice()];
+    let source = SlowFirst::default();
+    let responder = responder(admitted, signer, &source, Quiet);
+    let (outcome, read) = exchange(&responder, &pair, true)?;
+    assert_eq!(outcome, ExchangeOutcome::Refused { fenced: true });
+    assert!(read.is_empty());
+    assert_eq!(source.completed.load(Ordering::SeqCst), 0);
+    let (outcome, _) = exchange(&responder, &pair, true)?;
+    assert_eq!(outcome, ExchangeOutcome::Acknowledged);
+    assert_eq!(source.completed.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// The fence window is what is left above the reserve, and nothing at or
+/// below it.
+#[test]
+fn the_fence_window_is_the_budget_above_the_reserve() {
+    let tick = Duration::from_nanos(1);
+    assert_eq!(fence_window(Duration::ZERO), None);
+    assert_eq!(fence_window(Duration::from_nanos(49_999_999)), None);
+    assert_eq!(fence_window(SIGN_AND_WRITE_RESERVE), None);
+    assert_eq!(fence_window(SIGN_AND_WRITE_RESERVE + tick), Some(tick));
+    assert_eq!(fence_window(BOUND), Some(Duration::from_millis(50)));
+}
+
 /// A 2 MiB frame is within the 16 MiB frame bound (ADR-069 §4): the whole
 /// exchange is read to the client's EOF before the frame fails to decode as
 /// RCC1, and no fence is taken.
@@ -408,6 +489,8 @@ fn the_responder_acknowledges_only_clean_fenced_updates() -> TestResult {
     acknowledges_once_and_resends(&admitted, &signer)?;
     refuses_unclean_views(&admitted, &signer)?;
     an_unwritten_acknowledgement_is_lost(&admitted, &signer)?;
+    a_low_budget_leaves_the_fence_unspent(&admitted, &signer)?;
+    a_slow_fence_is_cut_before_the_reserve(&admitted, &signer)?;
     reads_a_frame_above_one_mebibyte(&admitted, &signer)?;
     observes_each_step_before_it_happens(&admitted, &signer)?;
     the_live_view_is_the_fenced_lifecycle()?;
