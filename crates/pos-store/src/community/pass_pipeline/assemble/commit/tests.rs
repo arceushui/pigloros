@@ -11,7 +11,7 @@ use pos_core::community_lifecycle::{
 use pos_core::{AuthorityTrustRootSealV1, Hash};
 use zeroize::Zeroizing;
 
-use super::super::candidate::tests::{finishing, omissions_at, supplied, HOST_TICK, ITEMS};
+use super::super::candidate::tests::{finishing, omissions_at, output, supplied, HOST_TICK, ITEMS};
 use super::super::candidate::CommunityFinishMemberSuppliedV1;
 use super::super::tests::member_digests;
 use super::{CommunityFinishCandidateV1, CommunityFinishCommitSuppliedV1, CommunityFinishCommitV1};
@@ -25,7 +25,7 @@ use crate::community::protection::{
 };
 use crate::community::{
     CommunityCommitAuthorityV1, CommunityCommitMetadataV1, CommunityPassRunFactsV1,
-    CommunityQuarantineContextV1, MemoryCommunityDomainV1,
+    CommunityPassWorkerOutputV1, CommunityQuarantineContextV1, MemoryCommunityDomainV1,
 };
 use crate::community_initialization_fixture::{hash, target, Fallible, HORIZON};
 
@@ -321,10 +321,23 @@ fn assemble_over<'a>(
     )
 }
 
-fn annotate(members: &mut [CommunityFinishMemberSuppliedV1<'_>], annotated: bool) {
-    for member in members.iter_mut().filter(|_| annotated) {
+/// The member outputs of a pass that validated two annotations each, so the
+/// retained one leaves an omission.
+fn annotating_outputs() -> [CommunityPassWorkerOutputV1; 2] {
+    [0, 1].map(|at| CommunityPassWorkerOutputV1 {
+        validated_annotation_count: 2,
+        ..output(at)
+    })
+}
+
+fn annotate<'a>(
+    members: &mut [CommunityFinishMemberSuppliedV1<'a>],
+    outputs: &'a [CommunityPassWorkerOutputV1; 2],
+) {
+    for member in members {
         member.omissions = omissions_at(member.roster_index);
         member.annotations = &ITEMS[member.roster_index];
+        member.output = &outputs[member.roster_index];
     }
 }
 
@@ -339,7 +352,10 @@ fn committing(
 ) -> TestResult {
     finishing(|case, parts, steps| {
         let mut members = parts.members(steps);
-        annotate(&mut members, annotated);
+        let outputs = annotating_outputs();
+        if annotated {
+            annotate(&mut members, &outputs);
+        }
         let context = publication(&case.profile, &case.policy).context;
         let domain = &case.domain.world.domain;
         let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
