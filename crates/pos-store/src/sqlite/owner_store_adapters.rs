@@ -39,6 +39,7 @@ use super::subject_key_staging::{
 const SUBJECT_TIMELINE_REFUSED: &str = "subject timeline lookup was refused";
 const SUBJECT_FIELD_REFUSED: &str = "subject field lookup was refused";
 const TIMELINE_READ_REFUSED: &str = "timeline lookup was refused";
+const TIMELINE_WRITE_REFUSED: &str = "timeline write was refused";
 
 /// Look up the receipt of `operation_key` against the request's digest.
 ///
@@ -100,6 +101,33 @@ pub fn subject_root_timeline(
         .and_then(|[id]| id.parse::<ulid::Ulid>().ok())
         .map(TimelineId::from_ulid)
         .ok_or_else(refused)
+}
+
+/// Add a root Timeline owned by `subject`, as a concurrent Gateway writer would.
+///
+/// Test support for the enrollment steps that race a second root; the owner
+/// never creates Timelines.
+///
+/// # Errors
+/// Fails closed with the Timeline write refusal when a row cannot be written.
+pub fn add_owned_root_timeline(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    subject: EntityId,
+) -> Result<TimelineId, CoreError> {
+    let timeline = TimelineId::new();
+    let conn = &binding.store().conn;
+    conn.execute(
+        "INSERT INTO timelines (id, mode, parent_id, chain_head) VALUES (?1, 'live', NULL, x'00')",
+        [timeline.to_string()],
+    )
+    .and_then(|_| {
+        conn.execute(
+            "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
+            [timeline.to_string(), subject.to_string()],
+        )
+    })
+    .map(|_| timeline)
+    .map_err(|_| CoreError::Storage(TIMELINE_WRITE_REFUSED.to_owned()))
 }
 
 /// Whether the store holds `timeline`.

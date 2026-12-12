@@ -130,6 +130,10 @@ const ROOT_SQL: &str = "SELECT root_timeline_id FROM subject_key_staging
 const DELETE_SQL: &str = "DELETE FROM subject_key_staging
      WHERE owner_id = ?1 AND epoch = ?2 AND store_file_id = ?3";
 
+/// Deletes the record only while it names the root Timeline being registered.
+const DELETE_REGISTERED_SQL: &str = "DELETE FROM subject_key_staging
+     WHERE owner_id = ?1 AND epoch = ?2 AND store_file_id = ?3 AND root_timeline_id = ?4";
+
 const REFUSED: &str = "subject key staging was refused";
 const OUTCOME_UNKNOWN: &str = "subject key staging commit outcome is unknown";
 
@@ -307,7 +311,10 @@ fn lifecycle_in(registry: &KeyRegistryStateV1, identity: KeyIdentityV1) -> Subje
 type RawRowV1 = (String, i64, Vec<u8>, String);
 
 fn parse_root(text: &str) -> Option<TimelineId> {
-    text.parse::<ulid::Ulid>().ok().map(TimelineId::from_ulid)
+    text.parse::<ulid::Ulid>()
+        .ok()
+        .filter(|ulid| ulid.to_string() == text)
+        .map(TimelineId::from_ulid)
 }
 
 /// One parsed staging row with the forms the store's own calls need.
@@ -340,6 +347,21 @@ fn parse_row(
             })
             .ok_or_else(refusal)
     })
+}
+
+/// Delete the record `(owner_id, epoch, store_file_id)` only when it names
+/// `root`, and report whether it existed.
+fn delete_registered_record(
+    conn: &Connection,
+    identity: (&str, i64, &[u8]),
+    root: TimelineId,
+) -> Result<bool, CoreError> {
+    let (owner_id, epoch, store_file_id) = identity;
+    stored(conn.execute(
+        DELETE_REGISTERED_SQL,
+        params![owner_id, epoch, store_file_id, root.to_string()],
+    ))
+    .map(|deleted| deleted == 1)
 }
 
 /// The root Timeline that the staging record `(owner_id, epoch, store_file_id)`
@@ -598,8 +620,9 @@ impl SqliteStore {
     /// above the owner's high-water mark; register and activate the identity
     /// under the ADR-065 rules, retaining a previous epoch for decryption
     /// only; delete the staging record `(owner_id, epoch, store_file_id)`;
-    /// commit. The record must exist and name `store_file_id`, so a foreign
-    /// record can never register.
+    /// commit. The record must exist, name `store_file_id` and name
+    /// `timeline` as its root, so a foreign record can never register and a
+    /// root that changed since staging is refused.
     ///
     /// # Errors
     /// Fails closed, with a fixed message, for an `owner_id` that is not an
@@ -638,11 +661,14 @@ impl SqliteStore {
                     })
                     .and_then(|registry| store.save_key_registry_in_transaction(&registry))
                     .and_then(|()| {
-                        delete_record(
+                        delete_registered_record(
                             &store.conn,
-                            identity.owner_id,
-                            checked.stored_epoch,
-                            checked.store_file_id,
+                            (
+                                identity.owner_id,
+                                checked.stored_epoch,
+                                checked.store_file_id,
+                            ),
+                            timeline,
                         )
                     })
                     .and_then(|deleted| deleted.then_some(()).ok_or_else(refusal))

@@ -690,6 +690,29 @@ fn the_subject_root_timeline_is_read_inside_the_guarded_transaction() -> TestRes
 }
 
 #[test]
+fn an_added_root_makes_the_subjects_root_lookup_refuse() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let subject = EntityId::new();
+    store.guarded(|binding| {
+        let first = add_owned_root_timeline(binding, subject)?;
+        assert_eq!(subject_root_timeline(binding, subject)?, first);
+        let second = add_owned_root_timeline(binding, subject)?;
+        assert_ne!(first, second);
+        assert_subject_timeline_refused(binding, subject);
+        binding
+            .store()
+            .conn
+            .execute_batch("DROP TABLE timeline_owners")?;
+        assert!(matches!(
+            add_owned_root_timeline(binding, subject),
+            Err(CoreError::Storage(text)) if text == "timeline write was refused"
+        ));
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })??;
+    Ok(())
+}
+
+#[test]
 fn a_timeline_exists_when_the_store_holds_it() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let root = TimelineId::new();
