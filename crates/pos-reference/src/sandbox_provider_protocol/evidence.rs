@@ -10,7 +10,7 @@
 //!   requested properties and the typed readback that verified them;
 //! * [`KernelObservationEvidence`] (KOE1): the kernel observation of the
 //!   released unit. Its self-digest *is* `observed_state_digest`;
-//! * [`TerminationEvidence`] (TME1): everything the terminal code depends on,
+//! * [`TerminationEvidence`] (TME2): everything the terminal code depends on,
 //!   with the cgroup counter sources as read.
 //!
 //! Each record has one encoder and one strict decoder, and the encoder
@@ -49,6 +49,7 @@ use super::termination::{
 use super::{
     AdmissionGrant, ExecutionRelease, LauncherReady, SandboxArchitecture, SandboxExecutionMode,
     SandboxLimit, SandboxProviderProtocolError, SandboxProviderReceipt, SandboxProviderResult,
+    SandboxSyscallSet,
 };
 
 pub use observed::{
@@ -248,20 +249,9 @@ const fn consistent(holds: bool) -> Result<()> {
     }
 }
 
-/// The evidence profile selected for an attempt by trusted provider configuration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AttemptEvidenceProfile {
-    /// Historical RQE1 and TME1 records.
-    Historical,
-    /// The qualified systemd terminal-hold RQE1 and TME2 records.
-    SystemdTerminalHold,
-}
-
 /// What a verifier holds besides the three records of one attempt.
 #[derive(Clone, Copy, Debug)]
 pub struct AttemptEvidenceContext<'a> {
-    /// The installed provider profile under which the attempt was admitted.
-    pub provider_profile: AttemptEvidenceProfile,
     /// AGR1 `attempt-id`.
     pub attempt_id: [u8; 16],
     /// The AGR1 self-digest.
@@ -275,6 +265,8 @@ pub struct AttemptEvidenceContext<'a> {
     /// The admitted host architecture (HCP1 and SCS1), which fixes the
     /// `/work` block size.
     pub architecture: SandboxArchitecture,
+    /// The exact selected SCS1 used to verify the `SystemCallFilter` readback.
+    pub syscall_set: &'a SandboxSyscallSet,
     /// The accepted `ReadyV1`; `None` when none was accepted.
     pub ready: Option<&'a LauncherReady>,
     /// The provider's own namespaces, retained once for the runtime.
@@ -320,7 +312,7 @@ impl EffectiveLimitRecord<'_> {
     }
 }
 
-/// The RQE1, KOE1 and TME1 of one attempt, verified together (R9 §6).
+/// The RQE1, KOE1 and TME2 of one attempt, verified together.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttemptEvidence {
     requested: RequestedConfigurationEvidence,
@@ -349,16 +341,14 @@ impl AttemptEvidence {
 
 impl AttemptEvidence {
     /// Verify the three records of one attempt against what the verifier
-    /// holds. The installed provider profile selects the evidence format.
-    /// `previous` is the verified evidence whose termination the new record
-    /// succeeds, if it is a successor (R9 §4.7).
+    /// holds. `previous` is the verified evidence whose termination the new
+    /// record succeeds, if it is a successor.
     ///
-    /// The rules are R9 §6 rules 4, 5 and 9 and the parts of rules 2, 6 and
-    /// 7 that the records, the grant and ELM1 decide: the KOE1 bindings to
-    /// RQE1, `ReadyV1` and the runtime; every attempt and grant binding; the
-    /// nullability that follows the mode and ELM1; the admission ledger and
-    /// the output ceiling; the recomputed contradiction and terminal code;
-    /// and the successor copy rule.
+    /// The rules check the KOE1 bindings to RQE1, `ReadyV1` and the runtime;
+    /// every attempt and grant binding; the nullability that follows the mode
+    /// and ELM1; the terminal-hold configuration and runtime-timeout proof
+    /// invariants; the admission ledger and the output ceiling; the recomputed
+    /// contradiction and terminal code; and the successor copy rule.
     ///
     /// # Errors
     /// `InconsistentFields` when any rule fails.
@@ -375,19 +365,18 @@ impl AttemptEvidence {
             termination,
         };
         evidence
-            .verify_profile(context.provider_profile)
+            .verify_terminal_hold(context)
             .and_then(|()| evidence.verify_attempt(context, previous))
             .map(|()| evidence)
     }
 
-    fn verify_profile(&self, profile: AttemptEvidenceProfile) -> Result<()> {
-        let systemd = profile == AttemptEvidenceProfile::SystemdTerminalHold;
+    fn verify_terminal_hold(&self, context: &AttemptEvidenceContext<'_>) -> Result<()> {
         consistent(
-            self.requested.is_systemd() == systemd && self.termination.is_systemd() == systemd,
+            context.syscall_set.architecture == context.architecture
+                && self.requested.matches_syscall_set(context.syscall_set),
         )?;
         consistent(
-            !systemd
-                || self.termination.fields().progress != AttemptProgressCode::Released
+            self.termination.fields().progress != AttemptProgressCode::Released
                 || self.requested.fields().status == RequestedConfigurationStatus::Verified,
         )?;
         consistent(
@@ -414,7 +403,7 @@ impl AttemptEvidence {
 
     /// Verify that SPR1 binds these records (R9 §6 rules 5 and 6): the
     /// attempt, grant and ELM1; ordinals 19, 20 and 22; the `ReadyV1` digest
-    /// that KOE1 binds; and a `ReleaseV1` exactly when TME1 progress is 2.
+    /// that KOE1 binds; and a `ReleaseV1` exactly when TME2 progress is 2.
     ///
     /// Ordinal 21 is checked against the admitted HCP1 when the receipt is
     /// authenticated.
@@ -450,11 +439,11 @@ impl AttemptEvidence {
     /// SPR1 and SPY1 name, with its request, attempt, ELM1, authority and
     /// epochs. SPR1 must bind these records and copy
     /// `negative_probe_evidence`, the admitted HCP1 ordinal 7. The SAU1 chain
-    /// must be complete and bind KOE1 (events 11 to 13) and TME1 (events 0
-    /// to 10). SPY1's outcome and its terminal event must be TME1's terminal
+    /// must be complete and bind KOE1 (events 11 to 13) and TME2 (events 0
+    /// to 10). SPY1's outcome and its terminal event must be TME2's terminal
     /// code, and a `ReleaseV1` exists exactly when SPR1 names one: it binds
     /// the KOE1 digest, which must then have status 0. A `Completed` SPY1's
-    /// output descriptor must be exactly as long as TME1
+    /// output descriptor must be exactly as long as TME2
     /// `output-capture.accepted-bytes` (R10 I6).
     ///
     /// # Errors
@@ -484,10 +473,10 @@ impl AttemptEvidence {
         self.released(response.release, &receipt, key)
     }
 
-    /// Rule 8: SPY1's outcome is the one TME1's code selects, and its last
+    /// Rule 8: SPY1's outcome is the one TME2's code selects, and its last
     /// event is that code; `Completed` has no terminal event, and code 0
     /// never occurs. A `Completed` output descriptor is exactly as long as
-    /// the captured output TME1 records (R10 I6).
+    /// the captured output TME2 records.
     fn reported(&self, result: &SandboxProviderResult) -> bool {
         let termination = self.termination.fields();
         let code = termination.terminal_code;
@@ -552,8 +541,8 @@ impl AttemptEvidence {
     }
 
     /// Rule 5, and rule 6's RQE1 binding: one attempt and grant throughout,
-    /// TME1 binds KOE1 and ELM1, KOE1 binds RQE1, and RQE1 is
-    /// `NotRequested` exactly when TME1 progress is 0.
+    /// TME2 binds KOE1 and ELM1, KOE1 binds RQE1, and RQE1 is
+    /// `NotRequested` exactly when TME2 progress is 0.
     fn bound(&self, context: &AttemptEvidenceContext<'_>) -> bool {
         let (requested, observed, termination) = (
             self.requested.fields(),

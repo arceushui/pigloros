@@ -36,8 +36,7 @@
 //!
 //! The option `--broker-kill` kills the running provider once the adapter runs. The selector then
 //! has no SPY1, only the provider's closed terminal, so it reports `execute<TAB>executed`, the
-//! outcome `UnavailableAfterAdmission`, no events, the attempt's AGR1 and the act row. It needs
-//! the qualified evidence profile.
+//! outcome `UnavailableAfterAdmission`, no events, the attempt's AGR1 and the act row.
 //!
 //! The option `--concurrent=N` runs the `N` attempts that the stager exported to
 //! `EXPORT_DIRECTORY/attempt-1` to `attempt-N` at once, each against the one provider, and
@@ -109,7 +108,7 @@ struct ExecuteCase {
     evaluation: EvaluationRequest,
     input: Vec<u8>,
     main_pid: NonZeroU64,
-    /// The case option, if any: without one the exchange is the plain historical one.
+    /// The case option, if any: without one the exchange is the plain standard one.
     action: Option<ExecuteAction>,
 }
 
@@ -420,30 +419,23 @@ pub(super) fn run_execute(
     arguments: &[OsString],
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
-    run_with(
-        &Installed,
-        crate::QUALIFY_TERMINAL_EVIDENCE,
-        arguments,
-        report,
-    )
+    run_with(&Installed, arguments, report)
 }
 
 fn run_with<Host: Environment>(
     host: &Host,
-    qualified: bool,
     arguments: &[OsString],
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
     let case = ExecuteCase::from_arguments(arguments)?;
     match case.action {
-        None => run_historical(host, case, report),
-        Some(action) => run_action(host, qualified, case, action, report),
+        None => run_standard(host, case, report),
+        Some(action) => run_action(host, case, action, report),
     }
 }
 
 fn run_action<Host: Environment>(
     host: &Host,
-    qualified: bool,
     case: ExecuteCase,
     action: ExecuteAction,
     report: &mut impl Write,
@@ -452,22 +444,16 @@ fn run_action<Host: Environment>(
         ExecuteAction::Control(control) => run_control(host, case, control, report),
         ExecuteAction::Admission(admission) => run_admission(host, &case, admission, report),
         ExecuteAction::Concurrent(attempts) => run_concurrent(host, &case, attempts.get(), report),
-        ExecuteAction::Qualified(action) => run_qualified(host, qualified, case, action, report),
+        ExecuteAction::Qualified(action) => run_qualified(host, case, action, report),
     }
 }
 
 fn run_qualified<Host: Environment>(
     host: &Host,
-    qualified: bool,
     case: ExecuteCase,
     action: QualifiedAction,
     report: &mut impl Write,
 ) -> Result<(), ConformanceError> {
-    if !qualified {
-        return Err(refused(
-            "the selected case requires the qualified evidence profile",
-        ));
-    }
     QualifiedExecute::admit(host, &case, action)?.write_report(case, action, report)
 }
 
@@ -496,7 +482,7 @@ fn admit_case<Host: Environment>(
     Ok((admitted, grant, client))
 }
 
-fn run_historical<Host: Environment>(
+fn run_standard<Host: Environment>(
     host: &Host,
     case: ExecuteCase,
     report: &mut impl Write,

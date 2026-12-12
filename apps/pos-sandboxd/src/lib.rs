@@ -33,11 +33,6 @@ mod attempt_evidence;
 mod attempt_records;
 #[cfg(target_os = "linux")]
 mod attempt_registry;
-// Public module reachability keeps this crate-shared helper `pub(crate)` without
-// Clippy's `redundant_pub_crate` lint; it exports nothing.
-#[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub mod evidence_profile;
 #[cfg(target_os = "linux")]
 mod execute;
 mod hardening;
@@ -236,21 +231,8 @@ pub(crate) struct RunningTimeoutWitness {
     checked_at: std::num::NonZeroU64,
 }
 
-#[cfg(target_os = "linux")]
-const QUALIFY_TERMINAL_EVIDENCE: bool =
-    cfg!(feature = "test-support") && option_env!("PIGLOROS_QEMU_TERMINAL_QUALIFICATION").is_some();
-
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 const TERMINAL_QUALIFICATION_DIRECTORY: &str = "/run/pigloros-terminal-qualification";
-
-#[cfg(target_os = "linux")]
-pub(crate) const ACTIVE_EVIDENCE_PROFILE:
-    pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile = if QUALIFY_TERMINAL_EVIDENCE
-{
-    pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::SystemdTerminalHold
-} else {
-    pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical
-};
 
 #[cfg(target_os = "linux")]
 /// The root facts a PAI3 record retained at activation.
@@ -372,8 +354,8 @@ pub use attempt_records::{
 };
 #[cfg(target_os = "linux")]
 pub use execute::{
-    execute, AttemptCancel, AttemptEnding, AttemptExecution, CancelSignal, ExecuteError,
-    ExecuteFailure, ExecuteJob, LaunchBarrier, ModePlan, NetworkEvidence, ReplayRequest,
+    AttemptCancel, AttemptEnding, AttemptExecution, CancelSignal, ExecuteError, ExecuteFailure,
+    ExecuteFailureCleanup, ExecuteJob, LaunchBarrier, ModePlan, NetworkEvidence, ReplayRequest,
     StartFailure, UnitCgroup, UnitHost, UnitKiller, UnitState, UnverifiedStart,
 };
 #[cfg(target_os = "linux")]

@@ -18,7 +18,7 @@
 //! [`AwaitedInput`] is consumed by the admission or the failed input. An
 //! exchange that ends without either was interrupted after AGR1: base §4
 //! retains the grant and classifies it as a post-admission failure, so the
-//! dropped input is recorded and signed exactly as a failed input (TME1
+//! dropped input is recorded and signed exactly as a failed input (TME2
 //! progress 0, `input.complete = false`, code 10; Redmine #443 journal
 //! 22592), never left as an orphaned slot.
 
@@ -355,7 +355,7 @@ impl<'l, R: RuntimeAttestationSigner> AwaitedInput<'l, VerifiedStagedInput, R> {
     /// is reconciled; a cancellation reports it already terminal. It is not
     /// part of a recovery snapshot, since it left nothing to recover. A
     /// fence since the conversion never refuses it, and the first
-    /// cancellation requested meanwhile is its TME1 `cancel-source` (owner
+    /// cancellation requested meanwhile is its TME2 `cancel-source` (owner
     /// decision 2026-11-15, Redmine #443 journal 22319).
     ///
     /// # Errors

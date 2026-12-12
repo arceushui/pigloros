@@ -19,8 +19,8 @@ use pos_reference::sandbox_provider_protocol::{
 use super::bundle::{elm1_digest, Fixture, APT1, LPS1, RUNTIME_KEY};
 use super::oracle::{encode, integer, self_digest, text, unhex, TestResult};
 use super::vectors::{
-    KOE1_A_DIGEST, SAU1_EVENT_11_AUTHORITY, SAU1_EVENT_1_AUTHORITY, SAU1_EVENT_2_AUTHORITY, TME1_A,
-    TME1_B_DIGEST, TME1_C, TME1_C_DIGEST,
+    KOE1_A_DIGEST, SAU1_EVENT_11_AUTHORITY, SAU1_EVENT_1_AUTHORITY, SAU1_EVENT_2_AUTHORITY, TME2_A,
+    TME2_B_DIGEST, TME2_C, TME2_C_DIGEST,
 };
 
 /// The admitted runtime-attestation key of every response.
@@ -218,7 +218,7 @@ struct Bound {
     elm1: [u8; 32],
     rqe1: [u8; 32],
     koe1: [u8; 32],
-    tme1: [u8; 32],
+    tme2: [u8; 32],
     ready: Option<[u8; 32]>,
 }
 
@@ -233,7 +233,7 @@ fn build(fixture: Fixture, plan: &Plan<'_>) -> TestResult<Built> {
     let mut fixture = fixture
         .rqe1(&[3], bytes(&agr1))?
         .koe1(&[3], bytes(&agr1))?
-        .tme1(&[3], bytes(&agr1))?;
+        .tme2(&[3], bytes(&agr1))?;
     fixture.grant.1 = agr1;
     let evidence = fixture.accepts()?;
     let (requested, observed, termination, _) = fixture.records()?;
@@ -242,7 +242,7 @@ fn build(fixture: Fixture, plan: &Plan<'_>) -> TestResult<Built> {
         elm1,
         rqe1: requested.digest(),
         koe1: observed.digest(),
-        tme1: termination.digest(),
+        tme2: termination.digest(),
         ready: fixture.ready.as_ref().map(|ready| ready.digest),
     };
     let released = termination.fields().progress == AttemptProgressCode::Released;
@@ -305,7 +305,7 @@ fn audit_chain(bound: &Bound, rls1: Option<[u8; 32]>, plan: &Plan<'_>) -> TestRe
         let authority: Vec<[u8; 32]> = match event {
             11 | 13 => vec![bound.agr1, ready?, bound.koe1],
             12 => vec![bound.agr1, ready?, rls1.ok_or("no ReleaseV1")?, bound.koe1],
-            _ => vec![bound.agr1, bound.elm1, bound.tme1],
+            _ => vec![bound.agr1, bound.elm1, bound.tme2],
         };
         let record = plan.signed(
             "SAU1",
@@ -364,7 +364,7 @@ fn receipt_record(
         bytes(&bound.rqe1),
         bytes(&bound.koe1),
         bytes(&NEGATIVE_PROBE),
-        bytes(&bound.tme1),
+        bytes(&bound.tme2),
         bytes(&sau1),
         text(RUNTIME_KEY),
     ];
@@ -380,7 +380,6 @@ fn result_record(bound: &Bound, spr1: [u8; 32], plan: &Plan<'_>) -> TestResult<V
         bytes(&ATTEMPT),
         integer(plan.outcome),
         if plan.outcome == 0 {
-            // TME1-A captured 70 bytes (R10 I6).
             Value::Array(vec![integer(70), bytes(&[0x99; 32])])
         } else {
             Value::Null
@@ -400,7 +399,7 @@ fn result_record(bound: &Bound, spr1: [u8; 32], plan: &Plan<'_>) -> TestResult<V
 }
 
 fn completed(plan: &Plan<'_>) -> TestResult<Built> {
-    build(Fixture::released(TME1_A)?, plan)
+    build(Fixture::released(TME2_A)?, plan)
 }
 
 fn unstarted(plan: &Plan<'_>) -> TestResult<Built> {
@@ -413,25 +412,23 @@ const COMPLETED: Plan<'static> = Plan::new(&[11, 12], 0);
 pub(super) fn completed_audit() -> TestResult<Vec<Vec<u8>>> {
     completed(&COMPLETED).map(|built| built.audit)
 }
-/// TME1 progress 0 selects code 2 (missing evidence): one SAU1 event 2.
 const UNSTARTED: Plan<'static> = Plan::new(&[2], 4);
 
 #[test]
 fn a_complete_signed_response_is_accepted() -> TestResult {
     completed(&COMPLETED)?.verify()?;
     unstarted(&UNSTARTED)?.verify()?;
-    // TME1-C: cancelled after release (code 1), so SPY1 is Cancelled.
-    build(Fixture::released(TME1_C)?, &Plan::new(&[11, 12, 1], 1))?.verify()?;
+    build(Fixture::released(TME2_C)?, &Plan::new(&[11, 12, 1], 1))?.verify()?;
     Ok(())
 }
 
 #[test]
-fn rule_8_the_outcome_and_terminal_event_are_the_tme1_code() -> TestResult {
+fn rule_8_the_outcome_and_terminal_event_are_the_tme2_code() -> TestResult {
     completed(&Plan::new(&[11, 12, 8], 4))?.rejects("Completed evidence reported unavailable");
     unstarted(&Plan::new(&[10], 4))?.rejects("code 2 reported as event 10");
     unstarted(&Plan::new(&[0], 4))?.rejects("code 0 BrokerDied (D6)");
     unstarted(&Plan::new(&[1], 1))?.rejects("code 2 reported as Cancelled");
-    build(Fixture::released(TME1_C)?, &Plan::new(&[11, 12, 2], 4))?
+    build(Fixture::released(TME2_C)?, &Plan::new(&[11, 12, 2], 4))?
         .rejects("Cancelled reported as unavailable");
     Ok(())
 }
@@ -508,11 +505,11 @@ fn rule_6_the_release_binds_koe1_and_exists_exactly_when_spr1_names_it() -> Test
     // KOE1 status 2: the observation failed, which selects code 2, so no
     // ReleaseV1 may bind it. It opened no `/work`, so `work-after` is null
     // (owner decision 2026-11-19).
-    let failed = Fixture::released(TME1_A)?
+    let failed = Fixture::released(TME2_A)?
         .koe1(&[4], integer(2))?
         .koe1(&[7], Value::Null)?
-        .tme1(&[21], Value::Null)?
-        .tme1(&[26], integer(2))?;
+        .tme2(&[21], Value::Null)?
+        .tme2(&[26], integer(2))?;
     build(failed, &Plan::new(&[11, 12, 2], 4))?
         .rejects("a ReleaseV1 binding a KOE1 whose observation failed");
 
@@ -562,7 +559,7 @@ fn the_encoders_reproduce_the_oracle_records() -> TestResult {
     for built in [
         completed(&COMPLETED)?,
         unstarted(&UNSTARTED)?,
-        build(Fixture::released(TME1_C)?, &Plan::new(&[11, 12, 1], 1))?,
+        build(Fixture::released(TME2_C)?, &Plan::new(&[11, 12, 1], 1))?,
     ] {
         for oracle in &built.audit {
             let decoded = SandboxAuditRecord::from_canonical_cbor(oracle)?;
@@ -668,11 +665,10 @@ fn sau1_binds_the_r9_authority_vectors_and_signs_its_domain() -> TestResult {
     for (event, vector, evidence) in [
         (11, SAU1_EVENT_11_AUTHORITY, KOE1_A_DIGEST),
         // R10 §8.3 replaced R9 §7.6 and §7.6a for these two (R10 D6).
-        (2, SAU1_EVENT_2_AUTHORITY, TME1_B_DIGEST),
-        (1, SAU1_EVENT_1_AUTHORITY, TME1_C_DIGEST),
+        (2, SAU1_EVENT_2_AUTHORITY, TME2_B_DIGEST),
+        (1, SAU1_EVENT_1_AUTHORITY, TME2_C_DIGEST),
     ] {
         let digests = authority(vector)?;
-        // The last digest is the KOE1 or TME1 the event binds.
         assert_eq!(
             digests.last().map(|digest| digest.to_vec()),
             Some(unhex(evidence)?)
@@ -927,7 +923,7 @@ fn the_result_encoder_refuses_each_out_of_bounds_field_alone() -> TestResult {
 #[test]
 fn the_result_encoder_binds_each_admission_digest_to_the_outcome() -> TestResult {
     let cancelled = result_fields(&SandboxProviderResult::from_canonical_cbor(
-        &build(Fixture::released(TME1_C)?, &Plan::new(&[11, 12, 1], 1))?.result,
+        &build(Fixture::released(TME2_C)?, &Plan::new(&[11, 12, 1], 1))?.result,
     )?);
     assert_eq!(cancelled.outcome, SandboxTerminalOutcome::Cancelled);
     let with_output = result_fields(&SandboxProviderResult::from_canonical_cbor(

@@ -324,8 +324,12 @@ where
                     .map(|registry| {
                         let ledger = ledger(limits, floor);
                         ExecutePort {
-                            lifecycle: AttemptLifecycle::new(registry, ledger.clone(), &reconciled)
-                                .with_provider_namespaces(namespaces),
+                            lifecycle: AttemptLifecycle::new(
+                                registry,
+                                ledger.clone(),
+                                &reconciled,
+                                namespaces,
+                            ),
                             ledger,
                             staging,
                             captures: Arc::new(store),

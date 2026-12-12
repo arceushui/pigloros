@@ -344,10 +344,8 @@ impl<I> AttemptLifecycle<I> {
 
 #[cfg(feature = "test-support")]
 fn export_qualification(response: RetainedResponse) -> Result<RetainedResponse, ResponseFault> {
-    let directory = crate::QUALIFY_TERMINAL_EVIDENCE.then_some(std::path::Path::new(
-        crate::TERMINAL_QUALIFICATION_DIRECTORY,
-    ));
-    export_qualification_to(response, directory)
+    let directory = std::path::Path::new(crate::TERMINAL_QUALIFICATION_DIRECTORY);
+    export_qualification_to(response, directory.is_dir().then_some(directory))
 }
 
 #[cfg(feature = "test-support")]

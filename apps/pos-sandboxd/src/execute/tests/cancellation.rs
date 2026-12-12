@@ -49,6 +49,33 @@ mod cases {
     }
 
     #[tokio::test]
+    async fn a_future_is_awaited_unless_cancellation_was_already_requested() {
+        use pos_reference::sandbox_provider_protocol::CancelSource;
+        let cancel = AttemptCancel::new();
+        let signal = cancel.signal();
+        assert_eq!(signal.await_unless_requested(async { 7 }).await, Ok(7));
+        assert_eq!(
+            signal
+                .await_unless_cancelled_before_start(async { 8 })
+                .await,
+            Some(8)
+        );
+        let pending = signal.await_unless_cancelled_before_start(async {
+            tokio::task::yield_now().await;
+            10
+        });
+        assert_eq!(pending.await, Some(10));
+        cancel.cancel(CancelSource::CancelRequest);
+        assert_eq!(signal.await_unless_requested(async { 7 }).await, Err(()));
+        assert_eq!(
+            signal
+                .await_unless_cancelled_before_start(async { 8 })
+                .await,
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn a_cancellation_before_the_release_kills_the_unit_and_keeps_its_cgroup() -> TestResult {
         let mut scenario = Scenario::new()?;
         scenario
@@ -84,57 +111,6 @@ mod cases {
     }
 
     #[tokio::test]
-    async fn a_cancellation_after_the_release_requests_a_stop_and_keeps_the_cgroup() -> TestResult {
-        let mut scenario = Scenario::new()?;
-        scenario.host.empty_after = usize::MAX;
-        let outcome = cancelled_after_release(
-            &mut scenario,
-            SandboxExecutionMode::AirGapped,
-            ModePlan::AirGapped,
-            GENEROUS_WATCHDOG_MS,
-        );
-        let execution = tokio::time::timeout(Duration::from_secs(10), outcome).await???;
-        assert_eq!(
-            execution.ending,
-            AttemptEnding::Cancelled { watchdog: None }
-        );
-        assert!(Arc::ptr_eq(
-            &execution.cgroup.kills,
-            &scenario.host.cgroup_kills
-        ));
-        // Only a stop is requested: grace and escalation belong to the cleanup.
-        assert!(scenario.entries().ends_with(&names(&["release", "stop"])));
-        assert_eq!(scenario.cgroup_kills(), 0);
-        assert!(!scenario.host.killed.load(Ordering::SeqCst));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_local_attempt_keeps_its_proxy_evidence() -> TestResult {
-        let (_, mode) = local_plan(UNUSED_ENDPOINT)?;
-        let mut scenario = Scenario::new()?;
-        scenario.host.adapter = AdapterScript::Silent;
-        let outcome =
-            cancelled_after_release(&mut scenario, SandboxExecutionMode::Local, mode, 200);
-        let execution = tokio::time::timeout(Duration::from_secs(10), outcome).await???;
-        // Cancellation outranks the watchdog that later closed the silent
-        // channel, and keeps its acknowledged SIGKILL as evidence.
-        assert_eq!(
-            execution.ending,
-            AttemptEnding::Cancelled {
-                watchdog: Some(true)
-            }
-        );
-        assert!(matches!(&execution.network, NetworkEvidence::Local(_)));
-        let entries = scenario.entries();
-        let stop = entries.iter().position(|entry| entry == "stop");
-        let release = entries.iter().position(|entry| entry == "release");
-        assert!(release < stop);
-        assert_eq!(scenario.cgroup_kills(), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn a_dropped_cancel_handle_never_cancels() -> TestResult {
         let mut scenario = Scenario::new()?;
         let job = scenario.job(
@@ -145,68 +121,9 @@ mod cases {
         )?;
         scenario.cancel = AttemptCancel::default();
         let recheck = root_for(&scenario.log, &job.attempt);
-        let execution = scenario.run_on(&LoopbackNetwork, job, recheck).await?;
-        assert_eq!(execution.ending, AttemptEnding::CgroupEmpty);
+        let released = scenario.run_on(&LoopbackNetwork, job, recheck).await?;
+        assert_eq!(released.active.attempt_id(), ATTEMPT);
         assert!(scenario.cancel.source().is_none());
-        Ok(())
-    }
-
-    /// Run a Local attempt whose cancellation is requested as the launcher
-    /// release completes, with `adapter` on FD 3 under `watchdog_ms`.
-    async fn cancelled_at_release(
-        adapter: AdapterScript,
-        watchdog_ms: u64,
-    ) -> TestResult<AttemptExecution<String, FakeCgroup, u64>> {
-        let (_, mode) = local_plan(UNUSED_ENDPOINT)?;
-        let mut scenario = Scenario::new()?;
-        scenario.host.adapter = adapter;
-        let cancel = Arc::new(AttemptCancel::new());
-        scenario.cancel = AttemptCancel::new();
-        let mut job = scenario.job(ATTEMPT, SandboxExecutionMode::Local, mode, watchdog_ms)?;
-        job.cancel = cancel.signal();
-        scenario.barrier.cancel_on_release = Some(cancel);
-        let recheck = root_for(&scenario.log, &job.attempt);
-        let run = scenario.run_on(&LoopbackNetwork, job, recheck);
-        let execution = tokio::time::timeout(Duration::from_secs(10), run).await??;
-        Ok(execution)
-    }
-
-    #[tokio::test]
-    async fn a_cancellation_outranks_a_watchdog_expiry_and_keeps_its_kill() -> TestResult {
-        let execution = cancelled_at_release(AdapterScript::Silent, 150).await?;
-        assert_eq!(
-            execution.ending,
-            AttemptEnding::Cancelled {
-                watchdog: Some(true)
-            }
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_cancellation_outranks_a_proxy_protocol_failure() -> TestResult {
-        let execution = cancelled_at_release(AdapterScript::ProtocolViolation, 30_000).await?;
-        assert_eq!(
-            execution.ending,
-            AttemptEnding::Cancelled { watchdog: None }
-        );
-        assert_eq!(
-            execution.network.termination(),
-            Some(LocalNetworkTermination::ProtocolFailure)
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_unreadable_cgroup_after_a_clean_local_session_terminates_the_unit() -> TestResult {
-        let (remote, plan, mode) = local_setup()?;
-        let mut scenario = Scenario::new()?;
-        scenario.host.adapter = AdapterScript::Exchange(plan);
-        scenario.host.faults.push(Fault::ReadCgroup);
-        let failed = failure(scenario.run(SandboxExecutionMode::Local, mode).await?)?;
-        assert!(matches!(failed.error, ExecuteError::Cgroup(_)));
-        assert_eq!(failed.unit, UnitState::Killed);
-        drop(remote);
         Ok(())
     }
 }

@@ -36,6 +36,7 @@ pub(super) mod cases {
     pub enum Stop {
         Empty,
         LeavesPopulated,
+        Hang,
     }
 
     #[derive(Clone, Copy)]
@@ -132,6 +133,9 @@ pub(super) mod cases {
                     state.activity = Some(activity);
                     state.phase = phase;
                 }
+            }
+            if matches!(self.stop, Stop::Hang) {
+                return std::future::pending::<fdo::Result<OwnedObjectPath>>().await;
             }
             if matches!(self.stop, Stop::Empty) {
                 fs::write(self.directory.join("cgroup.events"), b"populated 0\n")
@@ -728,6 +732,33 @@ pub(super) mod cases {
             .await?;
         assert!(Instant::now() < deadline);
         assert_eq!(observed.unit_absence().unit_name(), &fixture.unit);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancellation_during_the_unit_removal_is_not_a_removal() -> TestResult {
+        let mut fixture =
+            Fixture::new(6, Stop::Empty, Reset::Delayed(Duration::from_millis(100))).await?;
+        let (shutdown, deadline) = budgets()?;
+        let cancellation = crate::AttemptCancel::new();
+        let signal = cancellation.signal();
+        let (observed, ()) = tokio::join!(
+            fixture.transport.stop_attempt_unit_with_cancel(
+                &mut fixture.bound,
+                shutdown,
+                deadline,
+                &signal
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancellation
+                    .cancel(pos_reference::sandbox_provider_protocol::CancelSource::CancelRequest);
+            },
+        );
+        assert!(matches!(
+            observed,
+            Err(SystemdAttemptUnitTeardownError::DeadlineElapsed)
+        ));
         Ok(())
     }
 

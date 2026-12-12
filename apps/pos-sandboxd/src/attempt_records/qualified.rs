@@ -1,9 +1,8 @@
 //! Bind TME2 to the admitted execution and authenticate the resulting response.
 
 use pos_reference::sandbox_provider_protocol::{
-    AdmissionGrant, AttemptEvidence, AttemptEvidenceContext, AttemptEvidenceProfile,
-    AttemptResponse, LauncherReady, LocalNetworkAdmission, NamespaceIdentity,
-    SandboxProviderProtocolError,
+    AdmissionGrant, AttemptEvidence, AttemptEvidenceContext, AttemptResponse, LauncherReady,
+    LocalNetworkAdmission, NamespaceIdentity, SandboxProviderProtocolError,
 };
 
 use super::{AttemptRecords, EvidenceFault};
@@ -27,7 +26,7 @@ impl VerifiedQualification {
         grant: &IssuedGrant,
         ready: Option<LauncherReady>,
         namespaces: ProviderNamespaces,
-    ) -> Result<Self, EvidenceFault> {
+    ) -> Result<(Self, AdmissionGrant), EvidenceFault> {
         Self::check(
             records,
             grant,
@@ -44,7 +43,7 @@ impl VerifiedQualification {
         &self,
         records: &AttemptRecords,
         grant: &IssuedGrant,
-    ) -> Result<Self, EvidenceFault> {
+    ) -> Result<(Self, AdmissionGrant), EvidenceFault> {
         Self::check(
             records,
             grant,
@@ -60,8 +59,8 @@ impl VerifiedQualification {
         ready: Option<LauncherReady>,
         namespaces: [NamespaceIdentity; 6],
         previous: Option<&AttemptEvidence>,
-    ) -> Result<Self, EvidenceFault> {
-        let (architecture, limits) = grant
+    ) -> Result<(Self, AdmissionGrant), EvidenceFault> {
+        let authority = grant
             .evidence_authority()
             .ok_or(EvidenceFault::Unrepresentable)?;
         let admitted = AdmissionGrant::from_canonical_cbor(grant.bytes())?;
@@ -69,13 +68,13 @@ impl VerifiedQualification {
             .local_network()
             .map_or_else(Vec::new, LocalNetworkAdmission::planned_endpoints);
         let context = AttemptEvidenceContext {
-            provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
             attempt_id: admitted.attempt_id,
             agr1_digest: grant.digest(),
             elm1_digest: grant.effective_limits_digest(),
-            limits,
+            limits: authority.limits,
             mode: grant.execution_mode(),
-            architecture,
+            architecture: authority.syscall_set.architecture,
+            syscall_set: authority.syscall_set,
             ready: ready.as_ref(),
             provider_namespaces: &namespaces,
             planned_endpoints: &planned_endpoints,
@@ -87,11 +86,14 @@ impl VerifiedQualification {
             previous,
             &context,
         )?;
-        Ok(Self {
-            evidence,
-            ready,
-            namespaces,
-        })
+        Ok((
+            Self {
+                evidence,
+                ready,
+                namespaces,
+            },
+            admitted,
+        ))
     }
 
     pub(super) fn verify_response(

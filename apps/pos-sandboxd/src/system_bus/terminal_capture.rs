@@ -6,6 +6,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::ready;
+use futures_util::TryFutureExt as _;
 use pos_reference::sandbox_provider_protocol::WATCHDOG_GRACE_NS;
 use tokio::time::timeout_at;
 
@@ -19,6 +21,17 @@ use crate::{
 
 const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
 const TERMINAL_CAPTURE_BUDGET: Duration = Duration::from_nanos(WATCHDOG_GRACE_NS);
+/// The minimum time the service result gets after the earlier settle steps.
+const RESULT_RESERVE: Duration = Duration::from_millis(500);
+/// The minimum time the unpin gets after the service result.
+const UNPIN_RESERVE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StopPostState {
+    Pending,
+    Observed(SystemdStopPostObservation),
+    Ended,
+}
 
 /// The cleanup schedule starts at the first post-release stop request,
 /// enforcement expiry while awaiting the helper, or capture handoff. The
@@ -65,6 +78,38 @@ impl TerminalDeadlines {
             .min(self.terminal_ceiling)
     }
 
+    /// The end point of the service result: `settle_by`, or the reserve after
+    /// `now` when the earlier steps left less, never past the midpoint between
+    /// `settle_by` and the earlier of the terminal ceiling and the shutdown
+    /// grace, so the abort that follows a failure keeps part of the window.
+    pub(crate) fn result_cutoff(self, settle_by: Instant, now: Instant) -> Instant {
+        self.extended_end(settle_by, (settle_by, now), RESULT_RESERVE)
+    }
+
+    /// The end point of the unpin after the result: `result_by`, or the
+    /// reserve after `now`, under the same cap as the result, so near the cap
+    /// it can get less than the reserve.
+    pub(crate) fn unpin_cutoff(
+        self,
+        settle_by: Instant,
+        (result_by, now): (Instant, Instant),
+    ) -> Instant {
+        self.extended_end(settle_by, (result_by, now), UNPIN_RESERVE)
+    }
+
+    fn extended_end(
+        self,
+        settle_by: Instant,
+        (floor, now): (Instant, Instant),
+        reserve: Duration,
+    ) -> Instant {
+        let hard = self
+            .terminal_ceiling
+            .min(self.cleanup.shutdown().grace().into_std());
+        let cap = settle_by + hard.saturating_duration_since(settle_by) / 2;
+        floor.max(now + reserve).min(cap)
+    }
+
     pub(crate) fn abort_cutoff(self, start: Instant, earlier: Instant) -> Instant {
         self.half_grace_after(start).min(earlier)
     }
@@ -106,6 +151,8 @@ pub(crate) enum TerminalCaptureError {
     Clock(#[source] std::io::Error),
     #[error("the Local proxy failed before terminal capture took custody")]
     ProxyFailed,
+    #[error("the main process kill was not acknowledged")]
+    MainKillUnacknowledged,
     #[error("the released timeout has no complete manager proof")]
     TimeoutProof,
     #[error(transparent)]
@@ -128,6 +175,12 @@ pub(crate) struct VerifiedTerminalHelper {
     invocation: [u8; 16],
     observation: SystemdStopPostObservation,
     kernel: Arc<TerminalKernel>,
+}
+
+pub(crate) enum TerminalHelperState {
+    Pending,
+    Held(VerifiedTerminalHelper),
+    Ended,
 }
 
 struct TerminalKernel {
@@ -162,10 +215,11 @@ impl VerifiedTerminalHelper {
     async fn recheck(&self, cutoff: Instant) -> Result<(), TerminalCaptureError> {
         let observed = by(
             cutoff,
-            self.manager.read_stop_post(&self.started, self.invocation),
+            self.manager
+                .read_stop_post_state(&self.started, self.invocation),
         )
         .await??;
-        if observed == Some(self.observation) {
+        if observed == StopPostState::Observed(self.observation) {
             Ok(())
         } else {
             Err(TerminalCaptureError::Changed)
@@ -214,7 +268,7 @@ impl TerminalSnapshot {
             .map(|retired_at| RetiredTerminalSnapshot {
                 terminal: self.terminal,
                 work_after: self.work_after,
-                stop_post: self.observation,
+                basis: TerminalCaptureBasis::StopPost(self.observation),
                 checked_at: self.checked_at,
                 retired_at,
             })
@@ -224,9 +278,24 @@ impl TerminalSnapshot {
 pub(crate) struct RetiredTerminalSnapshot {
     pub(crate) terminal: AttemptLimitEventSnapshot,
     pub(crate) work_after: Option<WorkUsage>,
-    pub(crate) stop_post: SystemdStopPostObservation,
+    pub(crate) basis: TerminalCaptureBasis,
     pub(crate) checked_at: NonZeroU64,
     pub(crate) retired_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TerminalCaptureBasis {
+    StopPost(SystemdStopPostObservation),
+    PopulatedZero,
+}
+
+impl TerminalCaptureBasis {
+    pub(crate) const fn stop_post(self) -> Option<SystemdStopPostObservation> {
+        match self {
+            Self::StopPost(observation) => Some(observation),
+            Self::PopulatedZero => None,
+        }
+    }
 }
 
 pub(crate) async fn prove_empty(
@@ -238,6 +307,76 @@ pub(crate) async fn prove_empty(
         cutoff,
     )
     .await
+}
+
+pub(crate) async fn capture_plain_terminal(
+    cgroup: &BoundAttemptCgroup,
+    work: Option<&File>,
+    deadlines: TerminalDeadlines,
+) -> Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError> {
+    let cutoff = deadlines
+        .capture_cutoff(Instant::now())
+        .ok_or(TerminalCaptureError::Deadline);
+    ready(cutoff)
+        .and_then(|cutoff| observe_plain_terminal(cgroup, work, cutoff))
+        .await
+}
+
+async fn observe_plain_terminal(
+    cgroup: &BoundAttemptCgroup,
+    work: Option<&File>,
+    cutoff: Instant,
+) -> Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError> {
+    let prepared = cgroup
+        .retain_for_observation()
+        .map_err(TerminalCaptureError::from)
+        .and_then(|retained| retain_work(work, File::try_clone).map(|work| (retained, work)));
+    prove_empty(cgroup, cutoff)
+        .and_then(|()| ready(prepared))
+        .and_then(|(retained, work)| {
+            kernel_read(cutoff, move || observe_plain(retained, work.as_ref()))
+        })
+        .await
+        .and_then(|(terminal, work_after)| {
+            checked_from(crate::launcher::clock::monotonic_ns()).map(|checked_at| {
+                (
+                    RetiredTerminalSnapshot {
+                        terminal,
+                        work_after,
+                        basis: TerminalCaptureBasis::PopulatedZero,
+                        checked_at,
+                        retired_at: Instant::now(),
+                    },
+                    cutoff,
+                )
+            })
+        })
+}
+
+fn observe_plain(
+    mut cgroup: BoundAttemptCgroup,
+    work: Option<&File>,
+) -> Result<(AttemptLimitEventSnapshot, Option<WorkUsage>), TerminalCaptureError> {
+    cgroup
+        .observe_empty()
+        .map_err(TerminalCaptureError::from)
+        .and_then(|_| {
+            cgroup
+                .capture_limit_events()
+                .map_err(TerminalCaptureError::from)
+        })
+        .and_then(|terminal| {
+            work.map(WorkUsage::observe)
+                .transpose()
+                .map_err(TerminalCaptureError::from)
+                .map(|work_after| (terminal, work_after))
+        })
+        .and_then(|observed| {
+            cgroup
+                .observe_empty()
+                .map_err(TerminalCaptureError::from)
+                .map(|_| observed)
+        })
 }
 
 async fn prove_retained_empty(
@@ -300,15 +439,48 @@ impl SystemdTransientUnitTransport {
         attempt: &AdmittedAttempt,
         release: &ReleaseOutcome,
         cutoff: Instant,
-    ) -> Result<Option<VerifiedTerminalHelper>, TerminalCaptureError> {
+    ) -> Result<TerminalHelperState, TerminalCaptureError> {
+        match self
+            .observe_exited_stop_post(started, cgroup, attempt, release, cutoff)
+            .await?
+        {
+            Ok(found) => {
+                self.hold_helper(started, cgroup, attempt, found, cutoff)
+                    .await
+            }
+            Err(state) => Ok(state),
+        }
+    }
+
+    async fn observe_exited_stop_post<'a>(
+        &self,
+        started: &SystemdVerifiedStart,
+        cgroup: &BoundAttemptCgroup,
+        attempt: &AdmittedAttempt,
+        release: &'a ReleaseOutcome,
+        cutoff: Instant,
+    ) -> Result<Result<ExitedStopPost<'a>, TerminalHelperState>, TerminalCaptureError> {
         let (released, invocation) =
             verify_release(started, cgroup, attempt, cgroup.identity(), release)?;
-        let Some(observation) = self
-            .exited_stop_post(started, released, invocation, cutoff)
-            .await?
-        else {
-            return Ok(None);
-        };
+        if !released.main_has_exited()? {
+            return Ok(Err(TerminalHelperState::Pending));
+        }
+        let observed = by(cutoff, self.read_stop_post_state(started, invocation)).await??;
+        Ok(match observed {
+            StopPostState::Pending => Err(TerminalHelperState::Pending),
+            StopPostState::Ended => Err(TerminalHelperState::Ended),
+            StopPostState::Observed(observation) => Ok((released, invocation, observation)),
+        })
+    }
+
+    async fn hold_helper(
+        &self,
+        started: &SystemdVerifiedStart,
+        cgroup: &BoundAttemptCgroup,
+        attempt: &AdmittedAttempt,
+        (released, invocation, observation): ExitedStopPost<'_>,
+        cutoff: Instant,
+    ) -> Result<TerminalHelperState, TerminalCaptureError> {
         let kernel = open_helper_kernel(cgroup, released, attempt, observation, cutoff).await?;
         let verified = VerifiedTerminalHelper {
             manager: self.clone(),
@@ -318,29 +490,11 @@ impl SystemdTransientUnitTransport {
             kernel,
         };
         let rechecked = verified.recheck(cutoff).await;
-        rechecked.map(|()| Some(verified))
-    }
-
-    async fn exited_stop_post(
-        &self,
-        started: &SystemdVerifiedStart,
-        released: &ObservedUnit,
-        invocation: [u8; 16],
-        cutoff: Instant,
-    ) -> Result<Option<SystemdStopPostObservation>, TerminalCaptureError> {
-        if !released.main_has_exited()? {
-            return Ok(None);
-        }
-        let stop_post = by(cutoff, self.read_stop_post(started, invocation)).await?;
-        stop_post
-            .or_else(|error| {
-                matches!(error, SystemdUnitResultError::MissingStopPostControlPid)
-                    .then_some(None)
-                    .ok_or(error)
-            })
-            .map_err(Into::into)
+        rechecked.map(|()| TerminalHelperState::Held(verified))
     }
 }
+
+type ExitedStopPost<'a> = (&'a ObservedUnit, [u8; 16], SystemdStopPostObservation);
 
 fn verify_release<'a>(
     started: &SystemdVerifiedStart,
@@ -497,6 +651,37 @@ mod tests {
         let deadlines = TerminalDeadlines::bounded(anchor, budget, anchor + Duration::from_secs(9));
         assert_eq!(deadlines.helper_cutoff(), None);
         assert_eq!(deadlines.capture_cutoff(started), None);
+        Ok(())
+    }
+
+    #[test]
+    fn the_result_and_unpin_cutoffs_extend_a_spent_window_within_the_cap(
+    ) -> crate::test_fixtures::TestResult {
+        let ms = Duration::from_millis;
+        let budget = CleanupBudget::new(ms(4_000), ms(4_250), ms(4_500), ms(4_750), ms(5_000))?;
+        let now = Instant::now();
+        let deadlines = TerminalDeadlines::bounded(now, budget, now + ms(9_000));
+        let settle_by = now + ms(1_000);
+        let late = |at| deadlines.result_cutoff(settle_by, now + ms(at));
+        assert_eq!(late(0), settle_by);
+        assert_eq!(late(499), settle_by);
+        assert_eq!(late(500), settle_by);
+        assert_eq!(late(501), now + ms(1_001));
+        assert_eq!(late(1_000), now + ms(1_500));
+        assert_eq!(late(2_000), now + ms(2_500));
+        assert_eq!(late(2_001), now + ms(2_500));
+        let at_hard = now + ms(4_000);
+        assert_eq!(deadlines.result_cutoff(at_hard, now + ms(3_900)), at_hard);
+        let past_hard = at_hard + Duration::from_nanos(1);
+        assert_eq!(deadlines.result_cutoff(past_hard, now), past_hard);
+        let ceiling = TerminalDeadlines::bounded(now, budget, now + ms(100));
+        assert_eq!(ceiling.result_cutoff(now, now), now + ms(50));
+        let unpin =
+            |result_by, at| deadlines.unpin_cutoff(settle_by, (now + ms(result_by), now + ms(at)));
+        assert_eq!(unpin(1_400, 1_000), now + ms(1_400));
+        assert_eq!(unpin(1_000, 1_150), now + ms(1_400));
+        assert_eq!(unpin(1_000, 1_100), now + ms(1_350));
+        assert_eq!(unpin(2_000, 2_400), now + ms(2_500));
         Ok(())
     }
 

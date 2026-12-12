@@ -25,37 +25,21 @@ fn a_refused_output_reservation_keeps_its_launch_failure() {
 }
 
 #[test]
-fn every_attempt_ending_keeps_its_tme1_code() {
+fn every_attempt_ending_keeps_its_tme2_code() {
     let pairs = [
         (AttemptEnding::CgroupEmpty, EndingCode::CgroupEmpty),
         (AttemptEnding::WatchdogKilled, EndingCode::WatchdogKilled),
-        (
-            AttemptEnding::WatchdogKillFailed,
-            EndingCode::WatchdogKillFailed,
-        ),
         (
             AttemptEnding::ProtocolFailureKilled,
             EndingCode::ProtocolFailureKilled,
         ),
         (
-            AttemptEnding::ProtocolFailureKillFailed,
-            EndingCode::ProtocolFailureKillFailed,
-        ),
-        (
-            AttemptEnding::Cancelled { watchdog: None },
+            AttemptEnding::Cancelled { watchdog: false },
             EndingCode::Cancelled,
         ),
         (
-            AttemptEnding::Cancelled {
-                watchdog: Some(true),
-            },
+            AttemptEnding::Cancelled { watchdog: true },
             EndingCode::CancelledWatchdogKilled,
-        ),
-        (
-            AttemptEnding::Cancelled {
-                watchdog: Some(false),
-            },
-            EndingCode::CancelledWatchdogKillFailed,
         ),
     ];
     for (ending, code) in pairs {
@@ -64,7 +48,7 @@ fn every_attempt_ending_keeps_its_tme1_code() {
 }
 
 #[test]
-fn every_service_result_keeps_its_tme1_code() {
+fn every_service_result_keeps_its_tme2_code() {
     let pairs = [
         (SystemdServiceResult::Success, ServiceResultCode::Success),
         (
@@ -163,7 +147,7 @@ fn the_service_facts_carry_the_status_or_signal_of_the_main_exit(
 }
 
 #[test]
-fn every_cgroup_empty_basis_keeps_its_tme1_code() {
+fn every_cgroup_empty_basis_keeps_its_tme2_code() {
     assert_eq!(
         CgroupEmptyBasis::from(AttemptCgroupEmptyBasis::Events),
         CgroupEmptyBasis::Events
