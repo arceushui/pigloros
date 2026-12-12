@@ -15,13 +15,16 @@
 //! 5. require every attempt of its view to be in RCC1's live set and to
 //!    have proved its cleanup (R11 D8);
 //! 6. build RCA1 (`remaining-matching-attempts = 0`), sign it through the
-//!    one runtime-attestation signer, verify it, and write it.
+//!    one runtime-attestation signer, verify it, retain it with its RCC1
+//!    and RCU1, and write it (R11 Amendment 2).
 //!
-//! Every other outcome writes no RCA1. A signed RCA1 is retained with its
-//! RCC1 and RCU1 before it is written, so a write that fails, for example
-//! past the deadline, loses nothing: a byte-identical RCC1 and RCU1 get the
-//! retained RCA1 bytes, with no new signature and without repeating steps 3
-//! to 5, and every other exchange afterwards gets zero bytes. The
+//! Every other outcome writes no RCA1. Because a signed RCA1 is retained
+//! before it is written, a write that fails, for example past the deadline,
+//! loses nothing to a client that resends: a byte-identical RCC1 and RCU1
+//! get the retained RCA1 bytes, with no new signature and without repeating
+//! steps 3 to 5, and every other exchange afterwards gets zero bytes. The
+//! recovery peer answers one connection only, so for it the retained RCA1
+//! is never resent. The
 //! [`ExchangeObserver`] learns of the fence before the source is awaited,
 //! and of the acknowledgement before its bytes are written.
 //!
@@ -109,7 +112,8 @@ pub trait ExchangeObserver {
 pub enum ExchangeOutcome {
     /// A fresh RCA1 was written.
     Acknowledged,
-    /// The retained RCA1 was written again.
+    /// The retained RCA1 was written, whether or not an earlier write of it
+    /// failed.
     Resent,
     /// No RCA1 was written whole; `fenced` once the attempt state source was
     /// reached, whatever it returned. An RCA1 signed in this exchange is
@@ -176,8 +180,9 @@ where
     /// `deadline`, as `deadline` also bounds the fence. The caller sends
     /// server write EOF after an RCA1.
     ///
-    /// Once an exchange was acknowledged, only a byte-identical RCC1 and
-    /// RCU1 are answered, with the retained RCA1 (R11 §8.4).
+    /// Once an RCA1 was signed, only a byte-identical RCC1 and RCU1 are
+    /// answered, with the retained RCA1 (R11 §8.4 as amended by R11
+    /// Amendment 2).
     pub fn respond(&self, stream: &mut (impl Read + Write), deadline: Instant) -> ExchangeOutcome {
         let frames = read_exchange(stream);
         let retained = self
@@ -203,11 +208,13 @@ where
 
     /// Steps 2 to 6 for an exchange that is not a resend.
     ///
-    /// A signed RCA1 is retained before it is written, as the observer
+    /// A signed RCA1 is retained before it is written, because the observer
     /// already counts it acknowledged. If the write fails, for example past
     /// the deadline because the fence waited for a running attempt to end,
-    /// the byte-identical resend gets the same bytes (R11 §8.4) instead of a
-    /// permanent fence with no acknowledgement. Nothing is signed twice.
+    /// the byte-identical resend gets the same bytes (R11 Amendment 2)
+    /// instead of a permanent fence with no acknowledgement. Nothing is
+    /// signed twice. An exchange that refuses before signing still spends
+    /// the fence for good (R11 D8, D9).
     fn acknowledge(
         &self,
         stream: &mut impl Write,
