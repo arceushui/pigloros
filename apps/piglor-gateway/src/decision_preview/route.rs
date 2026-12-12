@@ -453,12 +453,15 @@ fn quota_exceeded(left: Duration) -> Response {
 }
 
 /// A store failure (ADR-140 P34): a host or store that cannot answer now is
-/// the Gateway's retryable `503`, which also marks a stale binding; every
-/// other store failure is the internal-failure arm.
+/// the Gateway's retryable `503`, which also marks a stale binding or a
+/// refused consent authority; every other store failure is the
+/// internal-failure arm.
 pub(crate) fn preview_store_failure(error: CoreError) -> Response {
     if matches!(
         error,
-        CoreError::ErasureContainmentUnavailable | CoreError::ModeBindingStale
+        CoreError::ErasureContainmentUnavailable
+            | CoreError::ModeBindingStale
+            | CoreError::ConsentAuthority(_)
     ) {
         GatewayError::Store(error).into_response()
     } else {

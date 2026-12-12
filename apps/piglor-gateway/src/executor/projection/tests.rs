@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use pos_core::{ErasureHostErrorV1, Seq, Timeline, TimelineId, TimelineMeta};
+use pos_runtime::ConsentSnapshotReadErrorV1;
 use pos_store::memory::MemoryStore;
 use tokio::sync::oneshot;
 
@@ -42,7 +43,9 @@ fn a_store_without_a_host_answers_as_an_unrecovered_host() {
     command.run_on_worker(&mut state);
     assert!(matches!(
         receiver.blocking_recv(),
-        Ok(Ok(Err(ErasureHostErrorV1::RecoveryUnavailable)))
+        Ok(Ok(Err(ConsentSnapshotReadErrorV1::Host(
+            ErasureHostErrorV1::RecoveryUnavailable
+        ))))
     ));
 }
 

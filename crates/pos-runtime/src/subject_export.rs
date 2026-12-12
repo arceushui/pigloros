@@ -505,6 +505,9 @@ pub enum ExportReadErrorV1 {
     /// The host refused or failed the read, including an `AccessFrozen` fence.
     #[error("the host refused the export read")]
     Host(ErasureHostErrorV1),
+    /// The consent authority refused the read before any data was read.
+    #[error("the consent authority refused the export read")]
+    Consent(pos_core::ConsentAuthorityErrorV1),
     /// The store returned fewer Events than the pinned head.
     #[error("the export read is incomplete")]
     Incomplete,
