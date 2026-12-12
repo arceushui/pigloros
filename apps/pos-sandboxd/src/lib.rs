@@ -33,6 +33,11 @@ mod attempt_evidence;
 mod attempt_records;
 #[cfg(target_os = "linux")]
 mod attempt_registry;
+// Public module reachability keeps these test-support items `pub(crate)`
+// without Clippy's `redundant_pub_crate` lint; it exports nothing.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[doc(hidden)]
+pub mod cpu_sampler;
 // Public module reachability keeps this crate-shared helper `pub(crate)` without
 // Clippy's `redundant_pub_crate` lint; it exports nothing.
 #[cfg(target_os = "linux")]
@@ -862,10 +867,26 @@ fn report(message: &str) {
 /// so the steps of concurrent attempts can be put in one order.
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 fn report_release_step(unit: &str, step: &str) {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     report(&format!(
-        "release timing: unit {unit} {step} at {}.{:06}",
-        now.tv_sec,
-        now.tv_nsec / 1_000
+        "release timing: unit {unit} {step} at {}",
+        monotonic_now()
     ));
+}
+
+/// [`report_release_step`] for the unit of `attempt_id`, before the unit
+/// name is at hand. The first step also starts the CPU samples.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+fn report_attempt_step(attempt_id: [u8; 16], step: &str) {
+    cpu_sampler::start();
+    report_release_step(
+        &format!("pigloros-attempt-{}.service", hex::lower_hex(&attempt_id)),
+        step,
+    );
+}
+
+/// The `CLOCK_MONOTONIC` time as seconds with six decimals.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+fn monotonic_now() -> String {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    format!("{}.{:06}", now.tv_sec, now.tv_nsec / 1_000)
 }

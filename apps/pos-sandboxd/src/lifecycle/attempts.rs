@@ -1759,10 +1759,14 @@ async fn activate_and_execute<I: AdmittedInput, S: AttemptSteps<I>>(
             );
         }
     };
+    #[cfg(feature = "test-support")]
+    crate::report_attempt_step(input.attempt_id(), "activating");
     let root = match input.activate(directory).await {
         Ok(root) => root,
         Err(error) => return (AttemptProgress::NotActivated(error), None, None, None),
     };
+    #[cfg(feature = "test-support")]
+    crate::report_attempt_step(input.attempt_id(), "activated");
     let recheck = || checker(&root, directory);
     let executed = steps
         .execute(launch, attempt, &recheck, cancel, budget)

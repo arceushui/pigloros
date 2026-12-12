@@ -359,10 +359,17 @@ where
             let connected = tokio::time::timeout(MountfsdImageActivator::DEADLINE, connect())
                 .await
                 .unwrap_or(Err(ImageActivationError::Transport));
+            #[cfg(feature = "test-support")]
+            crate::report_release_step(
+                directory.intent().unit_name().as_str(),
+                "mountfsd connected",
+            );
             let mounted = match connected {
                 Ok(activator) => send_recorded(directory, activator, image).await,
                 Err(error) => Err(error),
             };
+            #[cfg(feature = "test-support")]
+            crate::report_release_step(directory.intent().unit_name().as_str(), "image mounted");
             mounted.and_then(|mount| {
                 attach_and_verify(kernel, directory, &expected, mount, || {
                     admission

@@ -248,6 +248,8 @@ impl Responder<'_> {
             Ok(identity) => identity,
             Err(refusal) => return Self::conclude(&source.into_stream(), self.refuse(refusal)),
         };
+        #[cfg(feature = "test-support")]
+        crate::report_attempt_step(identity.attempt_id.unwrap_or_default(), "request read");
         // In `Revoked` the connection closes with zero bytes (R11 §7.1).
         if self.revocation.observer().revoked() {
             return;
@@ -336,6 +338,8 @@ impl Responder<'_> {
                 Ok(prepared) => prepared,
                 Err(refusal) => return self.refused(port, identity, *refusal),
             };
+        #[cfg(feature = "test-support")]
+        crate::report_attempt_step(prepared.request().attempt_id, "admitted");
         let staged = match port
             .staging
             .create_input(prepared.request().attempt_id, prepared)
@@ -347,6 +351,8 @@ impl Responder<'_> {
                 return self.reply(port, &stream, identity, answer);
             }
         };
+        #[cfg(feature = "test-support")]
+        crate::report_attempt_step(identity.attempt_id.unwrap_or_default(), "input staged");
         let key = self.key();
         let granted = staged.send_grant(
             |record| sign_verified(&**self.signer, key, record),
@@ -358,9 +364,13 @@ impl Responder<'_> {
             // The AGR1 write began: no byte follows (base §4).
             Err(GrantFailure::Interrupted(_)) => return,
         };
+        #[cfg(feature = "test-support")]
+        crate::report_attempt_step(identity.attempt_id.unwrap_or_default(), "grant sent");
         let interrupted = granted.interrupted();
         let awaited = write.written(Box::new(move || interrupted), &**self.signer, key);
         let (received, stream) = granted.receive();
+        #[cfg(feature = "test-support")]
+        crate::report_attempt_step(identity.attempt_id.unwrap_or_default(), "input received");
         let response = match received {
             Ok(verified) => {
                 let plan = mode_plan(verified.entry().grant());

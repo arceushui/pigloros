@@ -993,6 +993,8 @@ where
     B: LaunchBarrier + Send,
     N: LocalNetworkPort + Sync,
 {
+    #[cfg(feature = "test-support")]
+    crate::report_release_step(job.attempt.unit_name().as_str(), "preparing");
     let prepared =
         prepare(barrier, network, job, recheck, prepare_unit).map_err(|error| ExecuteFailure {
             network_removal: None,
@@ -1412,6 +1414,8 @@ where
     let (invocation, release) = barrier
         .prepare(&attempt)
         .map_err(|error| ExecuteError::Barrier(Box::new(error)))?;
+    #[cfg(feature = "test-support")]
+    crate::report_release_step(attempt.unit_name().as_str(), "barrier prepared");
     let (checked, stdio, channels) = recheck_and_open(&attempt, recheck)?;
     let inputs = TransientUnitLaunchInputs::new(
         checked,
