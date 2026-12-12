@@ -59,7 +59,7 @@ pub trait EnrollmentStore {
         subject_id: EntityId,
     ) -> Result<u64, OwnerError>;
 
-    /// ADR-137 P5 reads it again before deleting a failed attempt: it deletes
+    /// P5 reads it again before deleting a failed attempt: it deletes
     /// only while the epoch is above the ceiling of the root Timeline that
     /// the attempt's own staging record names, which proves the identity
     /// absent from P1. The read does not look the subject's root up, so it
@@ -94,8 +94,8 @@ pub trait EnrollmentStore {
     /// # Errors
     /// Returns [`RegistrationError::Refused`] when the store refused before it
     /// wrote anything, for example because the subject's root Timeline is no
-    /// longer the one that step 2 resolved; the adapter then runs ADR-137 P5
-    /// for the attempt at once. Any other failure is
+    /// longer the one that step 2 resolved; the adapter then runs P5 for the
+    /// attempt at once. Any other failure is
     /// [`RegistrationError::Unconfirmed`]: the adapter deletes nothing, and the
     /// staged artifacts and the record stay for P5 recovery at the next owner
     /// start.
