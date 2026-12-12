@@ -284,6 +284,7 @@ PREFLIGHT_POLICY_STEPS = {
             "run": (
                 "python scripts/provider_conformance_report.py --check\n"
                 "python scripts/test_provider_conformance_report.py\n"
+                "python scripts/test_provider_records.py\n"
             ),
         },
         {

@@ -2226,6 +2226,7 @@ jobs:
         run: |
           python scripts/provider_conformance_report.py --check
           python scripts/test_provider_conformance_report.py
+          python scripts/test_provider_records.py
       - name: Check ASan CI policy
         run: bash scripts/check-asan-ci-policy.sh
       - name: Test ASan CI policy checker

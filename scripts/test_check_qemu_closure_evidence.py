@@ -19,7 +19,17 @@ import io
 from contextlib import redirect_stderr
 
 import check_qemu_closure_evidence as checker
-import generate_pmf1_golden_vectors as golden
+import provider_conformance_report as pcr1
+from test_provider_records import (
+    BINARY,
+    CONTRACT,
+    FEATURES,
+    HCP1,
+    expected_capability_digest,
+    sdy1_bytes,
+    signed,
+    spm1_bytes,
+)
 from test_qemu_timeout_proof import record as encode_tme2
 
 
@@ -607,26 +617,10 @@ ATTEMPT_JOURNAL = (
 )
 
 
-def signed(magic: str, unsigned: bytes) -> bytes:
-    """A signed three element record whose digest covers its unsigned array."""
-    digest = golden.blake3(f"PiglorOS.{magic}.v1\0".encode() + unsigned)
-    return b"\x83" + unsigned + b"\x58\x20" + digest + b"\x58\x40" + b"\x09" * 64
-
-
-def spm1_bytes() -> bytes:
-    return signed("SPM1", golden.cbor(["SPM1", 1, "provider", b"\x07" * 32]))
-
-
-def sdy1_bytes(spm1_digest: bytes, request_id: bytes = checker.DESCRIBE_REQUEST_ID) -> bytes:
-    return signed("SDY1", golden.cbor(
-        ["SDY1", 1, request_id, spm1_digest, b"\x01" * 32, b"\x02" * 32, b"\x03" * 32, "key"]))
-
-
 def describe_files(base: str) -> dict[str, bytes | str]:
     spm1 = spm1_bytes()
-    digest = spm1[-98:-66]
     return {
-        f"{base}/sdy1": sdy1_bytes(digest), f"{base}/spm1": spm1,
+        f"{base}/sdy1": sdy1_bytes(spm1), f"{base}/spm1": spm1,
         f"{base}/describe-report": "describe\tcaptured\n", f"{base}/describe-stderr": "",
         f"{base}/describe-status": "0\n",
     }
@@ -1789,29 +1783,28 @@ class EvidenceTests(unittest.TestCase):
         described = self.verdict()["provider_describe"]
         spm1 = spm1_bytes()
         self.assertEqual(described, {
-            "sdy1_bytes": len(sdy1_bytes(spm1[-98:-66])), "spm1_bytes": len(spm1),
+            "sdy1_bytes": len(sdy1_bytes(spm1)), "spm1_bytes": len(spm1),
             "spm1_digest": spm1[-98:-66].hex(),
         })
 
     def test_a_describe_that_was_not_captured_or_does_not_bind_is_refused(self):
         base = "guest/daemon/start"
         spm1 = spm1_bytes()
-        digest = spm1[-98:-66]
         tampered = bytearray(spm1)
         tampered[5] ^= 1
         shape = "not a signed three element record"
-        oversized_sdy1 = signed("SDY1", golden.cbor(["SDY1", 1, "k" * checker.SDY1_MAX_BYTES]))
-        oversized_spm1 = signed("SPM1", golden.cbor(["x" * checker.SPM1_MAX_BYTES]))
-        another_shape = signed("SDY1", golden.cbor(["SDY1", 2, b"x" * 16, digest]))
+        oversized_sdy1 = signed("SDY1", ["SDY1", 1, "k" * checker.SDY1_MAX_BYTES])
+        oversized_spm1 = signed("SPM1", ["x" * checker.SPM1_MAX_BYTES])
+        another_shape = signed("SDY1", ["SDY1", 2, b"x" * 16, b"y" * 32])
         cases = [
             ({f"{base}/describe-status": "1\n"}, "describe was not captured"),
             ({f"{base}/describe-report": "describe\trefused\n"}, "describe was not captured"),
             ({f"{base}/sdy1": b""}, shape),
-            ({f"{base}/sdy1": sdy1_bytes(digest)[:-1]}, shape),
+            ({f"{base}/sdy1": sdy1_bytes(spm1)[:-1]}, shape),
             ({f"{base}/sdy1": oversized_sdy1}, shape),
-            ({f"{base}/sdy1": sdy1_bytes(digest, b"x" * 16)}, "does not answer"),
+            ({f"{base}/sdy1": sdy1_bytes(spm1, request_id=b"x" * 16)}, "does not answer"),
             ({f"{base}/sdy1": another_shape}, "does not answer"),
-            ({f"{base}/sdy1": sdy1_bytes(b"\x66" * 32)}, "names a different SPM1"),
+            ({f"{base}/sdy1": sdy1_bytes(spm1_bytes(binary=b"\x66" * 32))}, "names a different SPM1"),
             ({f"{base}/spm1": b""}, shape),
             ({f"{base}/spm1": b"\x84" + spm1[1:]}, shape),
             ({f"{base}/spm1": spm1[:-1]}, shape),
@@ -1822,6 +1815,62 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(message=message, change=sorted(change)), \
                     self.assertRaisesRegex(checker.EvidenceError, message):
                 self.verdict(change=lambda files, change=change: files.update(change))
+
+    def test_the_provider_records_give_the_pcr1_subject_without_a_reviewer(self):
+        conformance = self.verdict()["provider_conformance"]
+        self.assertEqual(conformance, {"subject": {
+            "provider_binary_digest": BINARY.hex(), "public_contract_digest": CONTRACT.hex(),
+            "capability_set_digest": expected_capability_digest().hex(),
+            "required_hcp1_feature_set_digest": FEATURES.hex(), "tested_hcp1_digest": HCP1.hex(),
+        }})
+
+    def test_a_reviewer_key_id_adds_the_unsigned_pcr1_of_the_architecture(self):
+        pcf1 = pcr1.pcf1_digest(pcr1.CASES_VECTOR.read_bytes())
+        for architecture in ("x86_64", "aarch64"):
+            with self.subTest(architecture=architecture):
+                verdict = checker.check(self.evidence(architecture), architecture, CERTIFICATE, FLAKE_LOCK,
+                                        untrusted_certificate=UNTRUSTED, reviewer_key_id="reviewer-1")
+                expected = pcr1.pcr1_unsigned(
+                    architecture, pcr1.ConformanceSubject(BINARY, CONTRACT, expected_capability_digest(),
+                                                          FEATURES, HCP1), pcf1, "reviewer-1")
+                self.assertEqual(verdict["provider_conformance"]["pcr1_unsigned"],
+                                 {"encoding": expected.encoding.hex(),
+                                  "report_digest": expected.report_digest.hex()})
+
+    def test_records_that_cannot_give_a_pcr1_subject_are_refused(self):
+        base = "guest/daemon/start"
+        other = spm1_bytes(binary=b"\x66" * 32)
+
+        def mismatched(files):
+            files.update({f"{base}/sdy1": sdy1_bytes(other, binary=BINARY), f"{base}/spm1": other})
+
+        def zero_digest(files):
+            zero = spm1_bytes(contract=bytes(32))
+            files.update({f"{base}/sdy1": sdy1_bytes(zero), f"{base}/spm1": zero})
+
+        def no_capability(files):
+            empty = spm1_bytes(capabilities=[])
+            files.update({f"{base}/sdy1": sdy1_bytes(empty), f"{base}/spm1": empty})
+
+        for change, message in ((mismatched, "do not name the same provider"),
+                                (no_capability, "does not name capabilities"),
+                                (zero_digest, "not a nonzero 32-byte digest")):
+            with self.subTest(message=message), self.assertRaisesRegex(
+                    checker.EvidenceError, "do not give a PCR1 subject.*" + message):
+                checker.check(self.evidence(change=change), "x86_64", CERTIFICATE, FLAKE_LOCK,
+                              untrusted_certificate=UNTRUSTED, reviewer_key_id="reviewer-1")
+        with self.assertRaisesRegex(checker.EvidenceError, "reviewer key id is empty"):
+            checker.check(self.evidence(), "x86_64", CERTIFICATE, FLAKE_LOCK,
+                          untrusted_certificate=UNTRUSTED, reviewer_key_id="")
+
+    def test_a_zero_digest_is_reported_in_the_subject_until_a_reviewer_key_id_asks_for_the_pcr1(self):
+        def zero_digest(files):
+            zero = spm1_bytes(contract=bytes(32))
+            files.update({"guest/daemon/start/sdy1": sdy1_bytes(zero), "guest/daemon/start/spm1": zero})
+
+        verdict = checker.check(self.evidence(change=zero_digest), "x86_64", CERTIFICATE, FLAKE_LOCK,
+                                untrusted_certificate=UNTRUSTED)
+        self.assertEqual(verdict["provider_conformance"]["subject"]["public_contract_digest"], "00" * 32)
 
     def test_the_execute_evidence_is_the_selectors_own_observation(self):
         execution = self.verdict()["provider_runtime"]["start"]["execution"]
