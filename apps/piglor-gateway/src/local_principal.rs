@@ -26,6 +26,8 @@
 //! fork_permitted = false
 //! ```
 //!
+//! `fork_permitted` is optional and defaults to `false`.
+//!
 //! Provisioning persists one root capability grant through
 //! [`AuthorityPersistenceHostV1`] into the store's authority records: the
 //! Principal is its grantor and grantee, its scope lists exactly the granted
@@ -1671,6 +1673,9 @@ fn framed_consent(hasher: &mut blake3::Hasher, consent: Option<&LocalConsentDraf
             framed(hasher, category.as_bytes());
         }
         hasher.update(&[u8::from(grant.export_permitted)]);
+        // Written only when set, so the digest of a draft that withholds Forks
+        // is unchanged. The next field is a big-endian length that begins with
+        // a zero byte, so the marker cannot be mistaken for it.
         if grant.fork_permitted {
             hasher.update(&[1]);
         }
@@ -2311,6 +2316,86 @@ mod tests {
             )])?),
         )?;
         assert_ne!(digest(&consented_provision()?), digest(&reconsented));
+        Ok(())
+    }
+
+    /// The registry digest of a document with one consent grant over the
+    /// timeline category, encoded here independently of the production code.
+    fn reencoded_digest(fork_permitted: bool) -> TestResult<Hash> {
+        let framed = |hasher: &mut blake3::Hasher, value: &[u8]| {
+            hasher.update(&(value.len() as u64).to_be_bytes());
+            hasher.update(value);
+        };
+        let mut hasher =
+            blake3::Hasher::new_derive_key("pigloros gateway local principal registry v1");
+        hasher.update(&Ulid::from_string(PRINCIPAL)?.to_bytes());
+        framed(&mut hasher, b"local");
+        hasher.update(&1_u64.to_be_bytes());
+        hasher.update(&actor()?.inner().to_bytes());
+        hasher.update(&2_u64.to_be_bytes());
+        framed(&mut hasher, b"session.read");
+        framed(&mut hasher, b"timeline.create");
+        hasher.update(&actor()?.inner().to_bytes());
+        hasher.update(&actor()?.inner().to_bytes());
+        hasher.update(&1_u64.to_be_bytes());
+        framed(&mut hasher, b"operation");
+        hasher.update(&1_u64.to_be_bytes());
+        framed(&mut hasher, b"timeline");
+        hasher.update(&[0]);
+        if fork_permitted {
+            hasher.update(&[1]);
+        }
+        Ok(Hash::from_bytes(*hasher.finalize().as_bytes()))
+    }
+
+    fn single_grant_digest(fork_permitted: bool) -> TestResult<Hash> {
+        let grant = LocalConsentGrantDraftV1 {
+            fork_permitted,
+            ..grant_draft("operation", &["timeline"], false)
+        };
+        Ok(LocalPrincipalProvisionV1::try_new_with_consent(
+            &principal()?,
+            [actor()?],
+            [
+                GatewayOperationV1::CREATE_TIMELINE,
+                GatewayOperationV1::READ_SESSION,
+            ],
+            Some(&consent_of(vec![grant])?),
+        )?
+        .grant
+        .authority_registry_digest())
+    }
+
+    /// Fork permission alone changes the registry digest, and a draft that
+    /// does not permit Forks keeps the digest it had before the field existed.
+    #[test]
+    fn the_registry_digest_commits_to_fork_permission_alone() -> TestResult {
+        let withheld = single_grant_digest(false)?;
+        let permitted = single_grant_digest(true)?;
+        assert_ne!(withheld, permitted);
+        assert_eq!(withheld, reencoded_digest(false)?);
+        assert_eq!(permitted, reencoded_digest(true)?);
+        Ok(())
+    }
+
+    /// The consents read back from the recorded Events carry the Fork
+    /// permission of the document's grants, as they carry export permission.
+    #[test]
+    fn a_stored_consent_discloses_its_fork_permission() -> TestResult {
+        let (grants, items) = consent_events(&consented_provision()?)?;
+        let consents = local_consents(&grants, &items).ok_or("the recorded consents replay")?;
+        let fork_permitted = consents
+            .disclosed()
+            .iter()
+            .map(GatewayConsentV1::fork_permitted)
+            .collect::<Vec<_>>();
+        let export_permitted = consents
+            .disclosed()
+            .iter()
+            .map(GatewayConsentV1::export_permitted)
+            .collect::<Vec<_>>();
+        assert_eq!(fork_permitted, [false, true, false]);
+        assert_eq!(export_permitted, [false, true, false]);
         Ok(())
     }
 

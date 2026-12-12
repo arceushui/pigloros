@@ -196,3 +196,61 @@ fn grant_payload(
             .map(|grant| grant.as_bytes().to_vec())
     })
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use pos_core::SeqRange;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// The Fork permission of each recorded grant of `consent` read back from a fixture store.
+    fn recorded_fork_permissions(
+        consent: &LocalConsentDraftV1,
+    ) -> Result<Vec<bool>, Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("owner-fixture-{}.sqlite", EventId::new()));
+        let text = path.to_string_lossy().into_owned();
+        record_owner_grants(&text, consent).ok_or("the owner grants record")?;
+        let mut store = SqliteStore::open(&text)?;
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        let events = store.read(local_principal_consent_timeline(), SeqRange::all())?;
+        let recorded = events
+            .iter()
+            .map(|event| {
+                ConsentGrantPayloadV1::from_bytes(event.payload.as_slice())
+                    .map(|grant| grant.policy().fork_permitted)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.clone().into_os_string();
+            file.push(suffix);
+            std::fs::remove_file(file).ok();
+        }
+        Ok(recorded)
+    }
+
+    /// The fixture owner records each grant with the Fork permission its draft names.
+    #[test]
+    fn recorded_grants_carry_the_draft_fork_permission() -> TestResult {
+        let actor = pos_core::EntityId::new();
+        let grant = |categories: &str, fork_permitted| LocalConsentGrantDraftV1 {
+            purpose: "operation".to_owned(),
+            data_categories: vec![categories.to_owned()],
+            export_permitted: false,
+            fork_permitted,
+        };
+        let consent = LocalConsentDraftV1 {
+            subject: actor,
+            grantee: actor,
+            grants: vec![
+                grant("timeline", true),
+                grant("society.signal", false),
+                grant("world.action.v1", true),
+            ],
+        };
+        assert_eq!(recorded_fork_permissions(&consent)?, [true, false, true]);
+        Ok(())
+    }
+}
