@@ -1,10 +1,3 @@
-//! Rust guest of the ADR-061 revisions 4 and 5 compatibility prototype (#539).
-//!
-//! It implements `pigloros:plugin/community-plugin@0.1.0` with no WASI import.
-//! The C guest in `../c-guest` implements the same behaviour, specified in
-//! `docs/evidence/adr-061-r4-prototype.md`, so that both Components return
-//! identical results for identical inputs.
-
 include!("../generated/community_plugin.rs");
 
 use exports::pigloros::plugin::guest_v1::Guest;
