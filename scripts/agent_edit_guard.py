@@ -30,33 +30,70 @@ COMMENT_REASON = (
     "numbers (AGENTS.md 'Agent rules'). Reword the comment without the reference."
 )
 REFERENCE = re.compile(
-    r"\bADR[- ]?\d+|\bRedmine\b|\b(?:PR|issue|ticket)[ -]?#?\d+|(?<![\w&])#\d{2,}",
-    re.IGNORECASE,
+    r"\bADR[- ]?\d+"
+    r"|(?i:\bRedmine\b)"
+    r"|\bPR[ -]?#?\d+"
+    r"|(?i:\b(?:issue|ticket)[ -]?#\d+)"
+    r"|(?i:\bticket[ -]\d{3,})"
+    r"|(?<![\w&])#\d{2,5}\b"
 )
+BLOCK_CONTINUATION = re.compile(r"^\s*\*(?:\s|/|$)")
+RAW_STRING = re.compile(r'r(#*)"')
+
+
+def skip_literal(line: str, index: int) -> int:
+    """Return the index after a string, raw string or char literal starting at `index`.
+
+    Returns `index` when no literal starts there, and `len(line)` when the
+    literal runs past the end of the line.
+    """
+    char = line[index]
+    if char == "'":
+        if line.startswith("\\", index + 1):
+            end = line.find("'", index + 3)
+            return end + 1 if end != -1 else index
+        if line.startswith("'", index + 2):
+            return index + 3
+        return index
+    raw = RAW_STRING.match(line, index) if char == "r" else None
+    if raw and (index == 0 or not (line[index - 1].isalnum() or line[index - 1] == "_")):
+        end = line.find('"' + raw.group(1), raw.end())
+        return end + 1 + len(raw.group(1)) if end != -1 else len(line)
+    if char == '"':
+        pos = index + 1
+        while pos < len(line):
+            if line[pos] == "\\":
+                pos += 1
+            elif line[pos] == '"':
+                return pos + 1
+            pos += 1
+        return len(line)
+    return index
 
 
 def comment_text(line: str) -> str:
-    """Return the comment part of a Rust line, ignoring `//` inside string literals."""
-    if line.lstrip().startswith("*"):
+    """Return the comment part of a Rust line, ignoring `//` inside literals.
+
+    A `/* ... */` comment is judged only on its opening line and on lines
+    that start with `*`.
+    """
+    if BLOCK_CONTINUATION.match(line):
         return line
-    in_string = False
     index = 0
     while index < len(line):
-        char = line[index]
-        if in_string:
-            if char == "\\":
-                index += 1
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
-        elif line.startswith(("//", "/*"), index):
+        if line.startswith(("//", "/*"), index):
             return line[index:]
-        index += 1
+        after = skip_literal(line, index)
+        index = after if after > index else index + 1
     return ""
 
 
 def added_lines(old: str, new: str) -> list[str]:
+    """Lines of `new` whose stripped text is not already somewhere in `old`.
+
+    A new line that duplicates an existing line anywhere in the old text is
+    treated as unchanged.
+    """
     seen = {line.strip() for line in old.splitlines()}
     return [line for line in new.splitlines() if line.strip() not in seen]
 

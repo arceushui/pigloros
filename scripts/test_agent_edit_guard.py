@@ -88,9 +88,27 @@ class Refinements(unittest.TestCase):
         )
 
     def test_short_and_worded_references_are_denied(self) -> None:
-        for text in ("// fixes #83", "// PR-12", "// issue 1234", "// ticket 1234"):
+        for text in ("// fixes #83", "// PR-12", "// issue #1234", "// ticket 1234"):
             self.assertEqual(
                 decision("Edit", file_path="/r/a.rs", old_string="", new_string=text), "deny", text
+            )
+
+    def test_ordinary_prose_and_colours_pass(self) -> None:
+        for text in ("// the issue 2 of the loop", "// a pr 2 thing; step 3", "// color #000000"):
+            self.assertIsNone(
+                decision("Edit", file_path="/r/a.rs", old_string="", new_string=text), text
+            )
+
+    def test_char_and_raw_string_literals_do_not_hide_comments(self) -> None:
+        for text in ("let c = '\"'; // see ADR-5", 'let s = r#"a " b"#; // ADR-5', "let c = '\\''; // ADR-5"):
+            self.assertEqual(
+                decision("Edit", file_path="/r/a.rs", old_string="", new_string=text), "deny", text
+            )
+
+    def test_raw_string_body_and_lifetimes_are_not_comments(self) -> None:
+        for text in ('let s = r#"// ADR-5"#;', "fn a<'a>(x: &'a str) {}", "*ticket1 = 3;"):
+            self.assertIsNone(
+                decision("Edit", file_path="/r/a.rs", old_string="", new_string=text), text
             )
 
     def test_non_utf8_existing_file_does_not_crash(self) -> None:
