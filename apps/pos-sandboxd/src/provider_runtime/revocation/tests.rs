@@ -17,7 +17,7 @@ use pos_reference::selector::installation::authority::{
 };
 
 use super::{
-    fence_window, AttemptCleanupState, AttemptStateSource, ExchangeObserver, ExchangeOutcome,
+    fence_cutoff, AttemptCleanupState, AttemptStateSource, ExchangeObserver, ExchangeOutcome,
     RevocationUpdateResponder, SIGN_AND_WRITE_RESERVE,
 };
 use crate::provider_runtime::tests::{
@@ -29,6 +29,10 @@ use crate::{AdmittedRuntimeKey, KeyFileRuntimeSigner};
 
 /// The exchange bound.
 const BOUND: Duration = Duration::from_millis(100);
+
+/// The deadline of an exchange that is expected to be answered, so that a
+/// slow runner cannot turn its answer into a refusal.
+const EXCHANGE: Duration = Duration::from_secs(1);
 
 /// A view that is always `view`, counting how often it was taken.
 struct Fixed {
@@ -70,21 +74,21 @@ impl AttemptStateSource for Once {
     }
 }
 
-/// An empty view whose first fence outlasts the exchange: it only completes
-/// after the reserve began, and the later calls complete at once.
+/// An empty view whose first fence never completes, and whose later calls
+/// complete at once.
 #[derive(Default)]
-struct SlowFirst {
+struct PendingFirst {
     calls: AtomicUsize,
     completed: AtomicUsize,
 }
 
-impl AttemptStateSource for &SlowFirst {
+impl AttemptStateSource for &PendingFirst {
     fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
-        let source: &SlowFirst = self;
+        let source: &PendingFirst = self;
         let first = source.calls.fetch_add(1, Ordering::SeqCst) == 0;
         async move {
             if first {
-                tokio::time::sleep(Duration::from_millis(75)).await;
+                std::future::pending::<()>().await;
             }
             source.completed.fetch_add(1, Ordering::SeqCst);
             Some(Vec::new())
@@ -144,10 +148,20 @@ fn exchange<A: AttemptStateSource, O: ExchangeObserver>(
     frames: &[&[u8]],
     eof: bool,
 ) -> TestResult<(ExchangeOutcome, Vec<u8>)> {
+    exchange_within(responder, frames, eof, EXCHANGE)
+}
+
+/// [`exchange`] with `budget` from now as the deadline.
+fn exchange_within<A: AttemptStateSource, O: ExchangeObserver>(
+    responder: &RevocationUpdateResponder<'_, KeyFileRuntimeSigner, A, O>,
+    frames: &[&[u8]],
+    eof: bool,
+    budget: Duration,
+) -> TestResult<(ExchangeOutcome, Vec<u8>)> {
     let (mut client, server) = UnixStream::pair()?;
     send(&mut client, frames, eof)?;
     server.set_read_timeout(Some(BOUND))?;
-    let outcome = responder.respond(&mut &server, Instant::now() + BOUND);
+    let outcome = responder.respond(&mut &server, Instant::now() + budget);
     drop(server);
     client.set_read_timeout(Some(BOUND))?;
     let mut read = Vec::new();
@@ -263,7 +277,12 @@ fn refuses_unclean_views(
     }
     // A running attempt is cut at the deadline, not waited for.
     let started = Instant::now();
-    let (outcome, read) = exchange(&responder(admitted, signer, Running, Quiet), &pair, true)?;
+    let (outcome, read) = exchange_within(
+        &responder(admitted, signer, Running, Quiet),
+        &pair,
+        true,
+        BOUND,
+    )?;
     assert!(started.elapsed() < BOUND * 10);
     assert_eq!(outcome, ExchangeOutcome::Refused { fenced: true });
     assert!(read.is_empty());
@@ -320,9 +339,9 @@ fn a_low_budget_leaves_the_fence_unspent(
     Ok(())
 }
 
-/// A source that completes its fence only after the reserve began is cut
-/// before it completes; the retry takes the view.
-fn a_slow_fence_is_cut_before_the_reserve(
+/// A fence still pending when the reserve begins is cut, and the retry takes
+/// the view.
+fn a_pending_fence_is_cut_before_the_reserve(
     admitted: &AdmittedSelectorProvider,
     signer: &KeyFileRuntimeSigner,
 ) -> TestResult {
@@ -330,9 +349,9 @@ fn a_slow_fence_is_cut_before_the_reserve(
     let context_bytes =
         cancellation_context(admitted, &update, Vec::new(), Vec::new())?.to_canonical_cbor()?;
     let pair = [context_bytes.as_slice(), update.as_slice()];
-    let source = SlowFirst::default();
+    let source = PendingFirst::default();
     let responder = responder(admitted, signer, &source, Quiet);
-    let (outcome, read) = exchange(&responder, &pair, true)?;
+    let (outcome, read) = exchange_within(&responder, &pair, true, BOUND)?;
     assert_eq!(outcome, ExchangeOutcome::Refused { fenced: true });
     assert!(read.is_empty());
     assert_eq!(source.completed.load(Ordering::SeqCst), 0);
@@ -342,16 +361,26 @@ fn a_slow_fence_is_cut_before_the_reserve(
     Ok(())
 }
 
-/// The fence window is what is left above the reserve, and nothing at or
-/// below it.
+/// The fence cutoff is the reserve before the deadline, and none unless it
+/// is after now.
 #[test]
-fn the_fence_window_is_the_budget_above_the_reserve() {
+fn the_fence_cutoff_is_the_reserve_before_the_deadline() {
     let tick = Duration::from_nanos(1);
-    assert_eq!(fence_window(Duration::ZERO), None);
-    assert_eq!(fence_window(Duration::from_nanos(49_999_999)), None);
-    assert_eq!(fence_window(SIGN_AND_WRITE_RESERVE), None);
-    assert_eq!(fence_window(SIGN_AND_WRITE_RESERVE + tick), Some(tick));
-    assert_eq!(fence_window(BOUND), Some(Duration::from_millis(50)));
+    let now = Instant::now();
+    assert_eq!(fence_cutoff(now, now), None);
+    assert_eq!(
+        fence_cutoff(now + Duration::from_nanos(49_999_999), now),
+        None
+    );
+    assert_eq!(fence_cutoff(now + SIGN_AND_WRITE_RESERVE, now), None);
+    assert_eq!(
+        fence_cutoff(now + SIGN_AND_WRITE_RESERVE + tick, now),
+        Some(now + tick)
+    );
+    assert_eq!(
+        fence_cutoff(now + BOUND, now),
+        Some(now + Duration::from_millis(50))
+    );
 }
 
 /// A 2 MiB frame is within the 16 MiB frame bound (ADR-069 §4): the whole
@@ -442,7 +471,7 @@ fn observes_each_step_before_it_happens(
         true,
     )?;
     assert_eq!(
-        responder.respond(&mut &server, Instant::now() + BOUND),
+        responder.respond(&mut &server, Instant::now() + EXCHANGE),
         ExchangeOutcome::Acknowledged
     );
     assert_eq!(
@@ -490,7 +519,7 @@ fn the_responder_acknowledges_only_clean_fenced_updates() -> TestResult {
     refuses_unclean_views(&admitted, &signer)?;
     an_unwritten_acknowledgement_is_lost(&admitted, &signer)?;
     a_low_budget_leaves_the_fence_unspent(&admitted, &signer)?;
-    a_slow_fence_is_cut_before_the_reserve(&admitted, &signer)?;
+    a_pending_fence_is_cut_before_the_reserve(&admitted, &signer)?;
     reads_a_frame_above_one_mebibyte(&admitted, &signer)?;
     observes_each_step_before_it_happens(&admitted, &signer)?;
     the_live_view_is_the_fenced_lifecycle()?;

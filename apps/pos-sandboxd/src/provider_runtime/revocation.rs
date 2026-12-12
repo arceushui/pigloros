@@ -288,21 +288,25 @@ where
         )
     }
 
-    /// Step 4: the view of the attempt state source, if it is taken early
-    /// enough to leave [`SIGN_AND_WRITE_RESERVE`] before `deadline`. A view
-    /// not taken in time is dropped part-way, and the fence stays unspent.
-    /// The
+    /// Step 4: the view of the attempt state source, if it is taken before
+    /// [`SIGN_AND_WRITE_RESERVE`] is left of the exchange. A view not taken
+    /// in time is dropped part-way and the fence stays unspent. The cutoff is
+    /// anchored to `deadline`, so building the runtime cannot delay it. The
     /// timeout's timer is created inside the runtime: the serving thread has
     /// no runtime of its own to register it with.
     fn fenced_view(&self, deadline: Instant) -> Option<Vec<AttemptCleanupState>> {
-        let window = fence_window(deadline.saturating_duration_since(Instant::now()))?;
+        let cutoff = fence_cutoff(deadline, Instant::now())?;
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .ok()
             .and_then(|runtime| {
                 let timed = runtime.block_on(async {
-                    tokio::time::timeout(window, self.source.attempt_states()).await
+                    tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(cutoff),
+                        self.source.attempt_states(),
+                    )
+                    .await
                 });
                 traced!("fenced_view_timeout", deadline, timed.ok()).flatten()
             })
@@ -318,12 +322,12 @@ where
     }
 }
 
-/// How long the fence may be awaited with `remaining` left in the exchange:
-/// nothing unless more than [`SIGN_AND_WRITE_RESERVE`] is left.
-fn fence_window(remaining: Duration) -> Option<Duration> {
-    remaining
+/// The instant the fence must be taken by: [`SIGN_AND_WRITE_RESERVE`]
+/// before `deadline`, and nothing unless that is still after `now`.
+fn fence_cutoff(deadline: Instant, now: Instant) -> Option<Instant> {
+    deadline
         .checked_sub(SIGN_AND_WRITE_RESERVE)
-        .filter(|window| !window.is_zero())
+        .filter(|cutoff| *cutoff > now)
 }
 
 /// RCC1, RCU1 and the client's EOF, or `None` for any other stream.
