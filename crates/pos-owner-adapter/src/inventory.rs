@@ -176,6 +176,14 @@ impl Inventory {
             .unwrap_or_default()
     }
 
+    /// Every `(owner, epoch)` that an artifact's name or contents names, once
+    /// per artifact.
+    pub(crate) fn identities(&self) -> impl Iterator<Item = (String, u64)> + '_ {
+        self.named
+            .iter()
+            .map(|named| (named.owner_id.clone(), named.epoch))
+    }
+
     /// Every file, of any name, whose parsed contents name `(owner_id, epoch)`.
     pub(crate) fn artifacts<'a>(
         &'a self,
