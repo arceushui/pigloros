@@ -453,10 +453,12 @@ impl MemoryCommunityDomainV1 {
 
     /// What a Seal binds of each invocation's annotation context to the
     /// pass (journal 23071, item 8): the invocations are in roster order,
-    /// and each names this pass's CPK1, native producer (its own and its
-    /// step's: the pass producer mints both), store incarnation, member and
-    /// the CPI1 at the member's position, and a horizon within the trace
-    /// cohorts' horizon, or the outcome horizon when the pass has none.
+    /// which is ascending member binding order, and each names this pass's
+    /// CPK1, native producer (its own and its step's: the pass producer
+    /// mints both), store incarnation, member and the CPI1 at the member's
+    /// rank by binding digest among the due members, and a horizon within
+    /// the trace cohorts' horizon, or the outcome horizon when the pass has
+    /// none.
     fn check_contexts(
         &self,
         record: &CommunityPassRecordV1,
@@ -470,20 +472,19 @@ impl MemoryCommunityDomainV1 {
             .map_or(reserved.outcome_horizon_micros, |trace| {
                 trace.horizon_micros
             });
+        let ranked = ranked_steps(record, candidate);
         invocations
             .iter()
             .try_fold(None, |previous: Option<usize>, invocation| {
                 let context = &invocation.context;
-                let position = reserved
-                    .members
+                let position = ranked
                     .iter()
-                    .position(|member| member.cmb1_digest == context.member_binding_digest);
+                    .position(|(member, _)| *member == context.member_binding_digest);
                 let producer = reservation.native_producer_ordinal;
                 let same_pass = context.pass_key == reservation.pass_key;
-                // Both lists are in due-roster order: the member's CPI1 is the
-                // one at its own position.
                 let named_step = position
-                    .and_then(|at| candidate.invocation_step_digests.iter().nth(at))
+                    .and_then(|at| ranked.get(at))
+                    .map(|(_, step)| *step)
                     == Some(context.invocation_step_digest);
                 let bound = same_pass
                     && context.producer_ordinal == producer
@@ -741,6 +742,22 @@ fn sealed_result<'a>(
         replay_recording_digest,
         evidence_not_after_micros: reservation.evidence_not_after_micros,
     })
+}
+
+/// The due members' binding digests in ascending order, each with the
+/// candidate's invocation step digest at its rank.
+fn ranked_steps(
+    record: &CommunityPassRecordV1,
+    candidate: &CommunitySealCandidateV1<'_>,
+) -> Vec<(Hash, Hash)> {
+    let mut members: Vec<Hash> = (record.reserved.members.iter())
+        .map(|member| member.cmb1_digest)
+        .collect();
+    members.sort_unstable();
+    members
+        .into_iter()
+        .zip(candidate.invocation_step_digests.iter())
+        .collect()
 }
 
 #[cfg(test)]
