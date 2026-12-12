@@ -134,8 +134,8 @@ impl Driver for FixtureDriver {
         Ok(StepOutput::declared(self.step_inputs.clone(), outputs))
     }
 
-    fn intervention_targets(&self) -> &[InterventionTargetV1] {
-        &self.targets
+    fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        self.targets.clone()
     }
 
     fn commit_step(&mut self) {
@@ -724,4 +724,9 @@ fn a_view_with_a_delivered_intervention_is_not_empty() -> TestResult {
     assert_eq!(world.lead.lock().empty, vec![false]);
     assert_eq!(world.tail.lock().empty, vec![true]);
     Ok(())
+}
+
+#[test]
+fn a_driver_that_does_not_override_declares_no_target() {
+    assert_eq!(SilentDriver.intervention_targets(), Vec::new());
 }

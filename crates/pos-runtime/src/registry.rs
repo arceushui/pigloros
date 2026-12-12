@@ -1392,7 +1392,7 @@ impl DriverEventObservation {
         let observation = Self {
             event_subscriptions: driver.event_subscriptions().to_vec(),
             verified_prefix_required: driver.requires_verified_event_prefix(),
-            intervention_targets: driver.intervention_targets().to_vec(),
+            intervention_targets: driver.intervention_targets(),
         };
         observation
             .cursor_subscription_to_consent_sensitive_type()

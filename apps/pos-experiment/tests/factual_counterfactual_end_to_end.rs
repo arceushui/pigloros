@@ -278,8 +278,8 @@ impl Driver for E2eDriver {
         &self.subscriptions
     }
 
-    fn intervention_targets(&self) -> &[InterventionTargetV1] {
-        &self.targets
+    fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        self.targets.clone()
     }
 
     fn requires_verified_event_prefix(&self) -> bool {

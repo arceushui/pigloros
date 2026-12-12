@@ -795,8 +795,8 @@ pub trait Driver: Send + Sync {
     /// [`MAX_INTERVENTION_TARGETS_V1`] targets, a field over
     /// [`MAX_INTERVENTION_TARGET_FIELD_BYTES_V1`] bytes and a duplicate with
     /// [`crate::PluginCompositionErrorV1::InvalidInterventionTargets`].
-    fn intervention_targets(&self) -> &[InterventionTargetV1] {
-        &[]
+    fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        vec![]
     }
 
     /// Projection states this driver observes (default empty).
