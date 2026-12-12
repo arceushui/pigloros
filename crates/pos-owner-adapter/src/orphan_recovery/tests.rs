@@ -232,6 +232,11 @@ impl World {
         Ok(())
     }
 
+    fn corrupt_ledger(&self) -> TestResult {
+        fs::write(self.leaf().join(LEDGER), b"not a ledger")?;
+        Ok(())
+    }
+
     fn ledger_epochs(&self) -> TestResult<Vec<u64>> {
         let ledger = SubjectNonceLedgerV1::from_bytes(&fs::read(self.leaf().join(LEDGER))?)?;
         Ok(ledger.rows().map(|row| row.epoch).collect())
@@ -623,6 +628,7 @@ fn an_unreadable_ledger_refuses_and_deletes_nothing() -> TestResult {
         ..Scene::EMPTY
     }
     .build()?;
+    world.corrupt_ledger()?;
     assert_eq!(
         world.recover(),
         Err(OrphanRecoveryErrorV1::Refused(REGISTRY))
