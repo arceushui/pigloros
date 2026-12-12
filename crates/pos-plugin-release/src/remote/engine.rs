@@ -93,12 +93,14 @@ pub(super) struct Engine {
 
 impl Engine {
     pub(super) fn new(config: RemoteTransportConfigV1) -> Self {
-        // The ring provider is set on this transport's own TLS configuration,
+        // The aws-lc-rs provider is set on this transport's own TLS configuration,
         // so a process-wide default provider is neither used nor installed.
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
             .root_certs(config.roots().clone())
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .unversioned_rustls_crypto_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
             .build();
         let agent_config = Agent::config_builder()
             .http_status_as_error(false)

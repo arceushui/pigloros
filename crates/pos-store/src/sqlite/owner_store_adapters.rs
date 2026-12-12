@@ -18,17 +18,17 @@
 
 use pos_core::{
     error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, Hash,
-    KeyRegistrationOutcomeV1, PublicKey, WallTime,
+    KeyRegistrationOutcomeV1, PublicKey,
 };
 
+use super::erasure_fence_rows::{require_erasure_fence_table_readable, ErasureFenceRefusalV1};
 use super::gateway_consent_lease::{
     require_current_consent_lease_generation, GatewayConsentLeaseErrorV1,
 };
 use super::owner_store_binding::ProtectedStoreFileBindingV1;
 use super::owner_subject_field_lookup::latest_subject_field_event;
 use super::subject_append_receipts::{
-    insert_subject_append_receipt, lookup_subject_append_receipt,
-    purge_expired_subject_append_receipts, SubjectAppendReceiptLookupV1,
+    insert_subject_append_receipt, lookup_subject_append_receipt, SubjectAppendReceiptLookupV1,
     SubjectAppendReceiptRefusalV1, SubjectAppendReceiptV1,
 };
 use super::subject_key_staging::{
@@ -57,24 +57,12 @@ pub fn lookup_append_receipt(
 ///
 /// # Errors
 /// Returns the refusal of the receipt insert: `InvalidRequest` for a nil
-/// subject or an overflowing expiry and `NotStored` when the insert fails.
+/// subject and `NotStored` when the insert fails.
 pub fn insert_append_receipt(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
     receipt: &SubjectAppendReceiptV1,
-    admitted_at: WallTime,
 ) -> Result<(), SubjectAppendReceiptRefusalV1> {
-    insert_subject_append_receipt(&binding.store().conn, receipt, admitted_at)
-}
-
-/// Delete every receipt whose retention has ended at `now`, returning the count.
-///
-/// # Errors
-/// Returns `Unreadable` when the delete fails.
-pub fn purge_expired_append_receipts(
-    binding: &mut ProtectedStoreFileBindingV1<'_>,
-    now: WallTime,
-) -> Result<usize, SubjectAppendReceiptRefusalV1> {
-    purge_expired_subject_append_receipts(&binding.store().conn, now)
+    insert_subject_append_receipt(&binding.store().conn, receipt)
 }
 
 /// The root Timeline the store records as owned by `subject`.
@@ -333,6 +321,17 @@ pub fn owner_signing_identity_registered(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
 ) -> Result<bool, CoreError> {
     binding.store().owner_signing_identity_registered()
+}
+
+/// Require that the B6 erasure fence table of the store exists and can be
+/// queried. No row is read: the owner never writes or reconciles fence rows.
+///
+/// # Errors
+/// Returns `Unreadable` when the table or one of its columns cannot be read.
+pub fn require_erasure_fence_table_ready(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+) -> Result<(), ErasureFenceRefusalV1> {
+    require_erasure_fence_table_readable(&binding.store().conn)
 }
 
 /// Require that the store still holds the lease generation `expected`.

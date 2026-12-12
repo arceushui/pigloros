@@ -40,7 +40,7 @@ const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition
 
 type TestResult = Fallible<()>;
 
-const STATE_LIMITS: [u64; 2] = [64, 64];
+pub(in crate::community) const STATE_LIMITS: [u64; 2] = [64, 64];
 
 /// The request of a first pass: nothing has stepped yet.
 pub(in crate::community) const REQUEST: CommunityPassRequestV1 = CommunityPassRequestV1 {

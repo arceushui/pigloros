@@ -6,16 +6,18 @@
 
 use std::{sync::Arc, time::Instant};
 
-use pos_core::{ErasureHostErrorV1, Seq, Timeline, TimelineId};
+use pos_core::{Seq, Timeline, TimelineId};
+use pos_runtime::ConsentSnapshotReadErrorV1;
 use pos_runtime::ErasureExecutionHostV1;
 use tokio::sync::oneshot;
 
+use super::consent_read::{core_error, FencedReadV1};
 use super::{
-    await_command_result, host_error_to_core, CommandLifecycle, ExecutorState, ExecutorStore,
-    StoreExecutor, StoreExecutorError, WorkerCommandV1,
+    await_command_result, CommandLifecycle, ExecutorState, ExecutorStore, StoreExecutor,
+    StoreExecutorError, WorkerCommandV1,
 };
 
-type HeadResultV1 = Result<Option<Seq>, ErasureHostErrorV1>;
+type HeadResultV1 = FencedReadV1<Option<Seq>>;
 
 /// One head lookup and its reply, run as a Write-class command so it is
 /// linearised with every other store write. Only the test-only `Generic`
@@ -32,9 +34,9 @@ impl WorkerCommandV1 for ProjectionHeadCommandV1 {
         let result = match &mut state.store {
             ExecutorStore::Host(host, _) => root_head(host, timeline),
             #[cfg(test)]
-            ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => {
-                Err(ErasureHostErrorV1::RecoveryUnavailable)
-            }
+            ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => Err(
+                ConsentSnapshotReadErrorV1::Host(pos_core::ErasureHostErrorV1::RecoveryUnavailable),
+            ),
         };
         drop(reply.send(Ok(result)));
     }
@@ -50,10 +52,10 @@ impl WorkerCommandV1 for ProjectionHeadCommandV1 {
 fn root_head(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> HeadResultV1 {
     host.command_sender()
         .and_then(|mut commands| commands.records_timeline(timeline))
+        .map_err(ConsentSnapshotReadErrorV1::Host)
         .and_then(|recorded| {
             if recorded {
-                host.read_sender()
-                    .and_then(|mut reads| reads.timeline(timeline))
+                host.read_fenced(|reads| reads.timeline(timeline))
                     .map(|found| found.as_ref().and_then(segment_head))
             } else {
                 Ok(None)
@@ -80,10 +82,14 @@ impl StoreExecutor {
         submit!(self, |reply| super::Command::Action(Box::new(
             ProjectionHeadCommandV1 { timeline, reply }
         )))
-        .and_then(|head| head.map_err(|error| StoreExecutorError::Store(host_error_to_core(error))))
+        .and_then(|head| head.map_err(|error| StoreExecutorError::Store(core_error(error))))
     }
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_tests;

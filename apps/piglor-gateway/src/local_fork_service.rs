@@ -2338,6 +2338,42 @@ pub mod tests {
         Ok(())
     }
 
+    fn fork_gateway_of(world: &World) -> TestResult<Gateway> {
+        let started = open_at(
+            world.path()?,
+            current_peer_managed()?,
+            None,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )?;
+        Ok(started.0)
+    }
+
+    async fn fork_gateway_read_outcomes(gateway: &Gateway, timeline: TimelineId) -> (bool, bool) {
+        let served = gateway.store.projection_head(timeline).await.is_ok();
+        gateway
+            .consent_authority
+            .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
+        let refused = matches!(
+            gateway.store.projection_head(timeline).await,
+            Err(crate::executor::StoreExecutorError::Store(
+                pos_core::CoreError::ConsentAuthority(_)
+            ))
+        );
+        (served, refused)
+    }
+
+    #[tokio::test]
+    async fn the_fork_admission_gateway_reads_inside_the_consent_snapshot() -> TestResult {
+        let (world, timelines) = provisioned_world(&["parent"])?;
+        let gateway = fork_gateway_of(&world)?;
+        let timeline = timelines[0];
+        assert_eq!(
+            fork_gateway_read_outcomes(&gateway, timeline).await,
+            (true, true)
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn bind_failures_stop_what_was_started() -> TestResult {
         let (world, _) = provisioned_world(&[])?;
