@@ -704,7 +704,8 @@ fn an_added_root_makes_the_subjects_root_lookup_refuse() -> TestResult {
     store.guarded(|binding| {
         let first = add_owned_root_timeline(binding, subject)?;
         assert_eq!(subject_root_timeline(binding, subject)?, first);
-        add_owned_root_timeline(binding, subject)?;
+        let second = add_owned_root_timeline(binding, subject)?;
+        assert_ne!(first, second);
         assert_subject_timeline_refused(binding, subject);
         Ok::<_, CoreError>(())
     })??;
