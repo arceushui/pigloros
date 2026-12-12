@@ -27,6 +27,7 @@ reference files by default.
 | Rust edits, tests, lint, coverage closure | [rust-quality-gates](../rust-quality-gates/SKILL.md) |
 | Concurrent protocol tests, cancellation and cleanup witnesses | [async-test-oracles](../async-test-oracles/SKILL.md) |
 | Hosted gates, workflow changes, mutation, sanitizer, cache tuning | [ci-verification](../ci-verification/SKILL.md) |
+| Red CI: first failing job and step before any rerun | [ci-first-failure](../ci-first-failure/SKILL.md) |
 | Contract acceptance, authority, conformance, evidence claims | [evidence-contracts](../evidence-contracts/SKILL.md) |
 | Explicitly requested independent Standards and Spec review | [code-review](../code-review/SKILL.md) |
 | Reproducible bug diagnosis and performance regressions | [diagnosing-bugs](../diagnosing-bugs/SKILL.md) |
@@ -36,6 +37,7 @@ reference files by default.
 | Canonical ADR hierarchy, formatting, revision approval | [adr-wiki](../adr-wiki/SKILL.md) |
 | Documentation ownership, publication, external read-back | [technical-documentation-pipeline](../technical-documentation-pipeline/SKILL.md) |
 | Live agents, worktrees, tracker and PR status reconciliation | [worktree-status](../worktree-status/SKILL.md) |
+| Weekly audit of rules, skills, hooks and lessons-learned | [weekly-audit](../weekly-audit/SKILL.md) |
 | Shared observation records and skill authoring | [task-observer](../task-observer/SKILL.md) |
 
 ## Pre-flight verification

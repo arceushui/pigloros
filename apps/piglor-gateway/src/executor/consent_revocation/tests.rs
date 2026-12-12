@@ -114,6 +114,12 @@ impl World {
         host
     }
 
+    fn reading_host(&self, authority: &ConsentAuthority, signer: bool) -> ErasureExecutionHostV1 {
+        let mut host = self.host(signer);
+        host.bind_consent_read_authority(authority.clone());
+        host
+    }
+
     const fn request(&self) -> Request {
         Request {
             timeline: self.timeline,
@@ -294,7 +300,7 @@ async fn revoke(world: &World, setup: Setup) -> (Revoked, ConsentAuthority) {
         permit
     };
     let executor = ok(StoreExecutor::new_with_erasure_host(
-        world.host(setup.signer),
+        world.reading_host(&authority, setup.signer),
         permit,
     ));
     let result = reserve_and_append(&executor, world, &authority, (command_permit, 2)).await;
@@ -519,7 +525,7 @@ async fn a_reservation_lost_before_the_command_still_fences_the_committed_event(
     let authority = leased();
     let permit = ok(authority.serving_append_permit());
     let executor = ok(StoreExecutor::new_with_erasure_host(
-        world.host(true),
+        world.reading_host(&authority, true),
         permit,
     ));
     let reservation = reserved_session(&world, &authority);
@@ -544,7 +550,7 @@ async fn a_failure_before_the_append_aborts_the_reservation() {
     let authority = leased();
     let permit = ok(authority.serving_append_permit());
     let executor = ok(StoreExecutor::new_with_erasure_host(
-        world.host(true),
+        world.reading_host(&authority, true),
         permit,
     ));
     let (result, token) = reserve_and_append_with(&executor, &world, &authority, (permit, 5)).await;
@@ -567,7 +573,7 @@ async fn a_revocation_the_store_already_holds_resyncs_the_authority() {
     let stale = leased();
     let permit = ok(stale.serving_append_permit());
     let executor = ok(StoreExecutor::new_with_erasure_host(
-        world.host(true),
+        world.reading_host(&stale, true),
         permit,
     ));
     let second = reserve_and_append(&executor, &world, &stale, (permit, 3)).await;
@@ -591,7 +597,7 @@ async fn a_grant_the_store_does_not_hold_is_dropped_from_the_authority() {
     };
     let reservation = ok(authority.begin_revocation_on_timeline(world.timeline, &revocation));
     let executor = ok(StoreExecutor::new_with_erasure_host(
-        world.host(true),
+        world.reading_host(&authority, true),
         permit,
     ));
     let result = executor
@@ -909,7 +915,7 @@ fn a_catch_up_authority_refusal_keeps_its_variant() {
 
 fn recover(world: &World, authority: &ConsentAuthority, pending: bool) -> StoreExecutor {
     let permit = ok(authority.serving_append_permit());
-    let mut host = world.host(true);
+    let mut host = world.reading_host(authority, true);
     if pending {
         let mut port = host_port(&mut host, authority, generation(), (permit, None));
         recorded(&mut port, &world.request());

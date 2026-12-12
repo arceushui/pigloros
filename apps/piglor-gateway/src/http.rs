@@ -1063,7 +1063,9 @@ const fn store_problem(error: &CoreError) -> Option<ProblemShape> {
             StatusCode::NOT_FOUND,
             false,
         )),
-        CoreError::ErasureContainmentUnavailable | CoreError::ModeBindingStale => Some(UNAVAILABLE),
+        CoreError::ErasureContainmentUnavailable
+        | CoreError::ModeBindingStale
+        | CoreError::ConsentAuthority(_) => Some(UNAVAILABLE),
         _ => None,
     }
 }
@@ -3383,6 +3385,14 @@ osf_link = \"https://osf.io/example\"\n";
         ))
         .into_response();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn a_refused_consent_authority_is_unavailable_as_a_store_error() {
+        use axum::response::IntoResponse;
+        let refusal = CoreError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::LeaseFenced);
+        let response = GatewayError::Store(refusal).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
