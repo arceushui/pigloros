@@ -15,13 +15,18 @@ fn failed(error: impl std::fmt::Debug) -> String {
     format!("{error:?}")
 }
 
-#[derive(Clone, Copy)]
-enum Fault {
-    Absent,
-    Error,
-    Frozen,
-    Empty,
-    Panic,
+type Fault = Option<fn() -> Result<Vec<Event>, CoreError>>;
+
+fn store_error() -> Result<Vec<Event>, CoreError> {
+    Err(CoreError::Storage("injected failure".to_owned()))
+}
+
+fn frozen() -> Result<Vec<Event>, CoreError> {
+    Err(CoreError::ErasureAccessFrozen)
+}
+
+fn panics() -> Result<Vec<Event>, CoreError> {
+    std::panic::resume_unwind(Box::new("injected panic"))
 }
 
 struct FaultStore {
@@ -58,16 +63,13 @@ impl EventStore for FaultStore {
         cleanup_scope: AppendDedupScope,
     ) -> Result<Vec<Event>, CoreError> {
         match self.fault {
-            Fault::Absent => self.inner.append_unshared_consent_revocation(
+            None => self.inner.append_unshared_consent_revocation(
                 timeline,
                 drafts,
                 permit,
                 cleanup_scope,
             ),
-            Fault::Error => Err(CoreError::Storage("injected failure".to_owned())),
-            Fault::Frozen => Err(CoreError::ErasureAccessFrozen),
-            Fault::Empty => Ok(Vec::new()),
-            Fault::Panic => std::panic::resume_unwind(Box::new("injected panic")),
+            Some(injected) => injected(),
         }
     }
 
@@ -212,7 +214,7 @@ fn message(result: &Revoked) -> &str {
 
 #[test]
 fn an_unshared_revocation_commits_one_event_and_fences_the_grant() -> TestResult {
-    let mut rig = rig(Fault::Absent)?;
+    let mut rig = rig(None)?;
     let event = rig.run(1)?.map_err(failed)?;
     assert_eq!(event.event_type, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1));
     assert_eq!(event.seq.as_u64(), 1);
@@ -227,7 +229,7 @@ fn an_unshared_revocation_commits_one_event_and_fences_the_grant() -> TestResult
 
 #[test]
 fn a_fence_that_does_not_follow_the_head_rolls_the_early_fence_back() -> TestResult {
-    let mut rig = rig(Fault::Absent)?;
+    let mut rig = rig(None)?;
     let result = rig.run(5)?;
     assert_eq!(message(&result), FENCE_MISMATCH);
     assert!(rig.is_valid());
@@ -237,7 +239,7 @@ fn a_fence_that_does_not_follow_the_head_rolls_the_early_fence_back() -> TestRes
 
 #[test]
 fn a_store_failure_quarantines_the_authority_with_an_unknown_cause() -> TestResult {
-    let mut rig = rig(Fault::Error)?;
+    let mut rig = rig(Some(store_error))?;
     let result = rig.run(1)?;
     assert!(matches!(
         result,
@@ -254,7 +256,7 @@ fn a_store_failure_quarantines_the_authority_with_an_unknown_cause() -> TestResu
 
 #[test]
 fn a_refusal_before_any_write_keeps_the_authority_serving_and_releases_the_fence() -> TestResult {
-    let mut rig = rig(Fault::Frozen)?;
+    let mut rig = rig(Some(frozen))?;
     let result = rig.run(1)?;
     assert!(matches!(
         result,
@@ -292,7 +294,7 @@ fn only_a_refusal_that_wrote_nothing_is_definite() {
 
 #[test]
 fn an_append_without_an_event_quarantines_the_authority() -> TestResult {
-    let mut rig = rig(Fault::Empty)?;
+    let mut rig = rig(Some(|| Ok(Vec::new())))?;
     let result = rig.run(1)?;
     assert_eq!(message(&result), NO_EVENT);
     assert_eq!(
@@ -306,7 +308,7 @@ fn an_append_without_an_event_quarantines_the_authority() -> TestResult {
 
 #[test]
 fn an_expired_command_rolls_the_early_fence_back() -> TestResult {
-    let rig = rig(Fault::Absent)?;
+    let rig = rig(None)?;
     let reservation = rig.reserve(1).map_err(failed)?;
     let (command, receiver) = rig.command(reservation, 1);
     command.expire_unrun();
@@ -318,7 +320,7 @@ fn an_expired_command_rolls_the_early_fence_back() -> TestResult {
 
 #[test]
 fn a_dropped_request_rolls_the_early_fence_back() -> TestResult {
-    let rig = rig(Fault::Absent)?;
+    let rig = rig(None)?;
     let reservation = rig.reserve(1).map_err(failed)?;
     assert!(!rig.is_valid());
     drop(reservation);
@@ -328,7 +330,7 @@ fn a_dropped_request_rolls_the_early_fence_back() -> TestResult {
 
 #[test]
 fn a_panic_unwind_rolls_the_early_fence_back() -> TestResult {
-    let mut rig = rig(Fault::Panic)?;
+    let mut rig = rig(Some(panics))?;
     let reservation = rig.reserve(1).map_err(failed)?;
     let (command, _receiver) = rig.command(reservation, 1);
     let state = &mut rig.state;
@@ -342,7 +344,7 @@ fn a_panic_unwind_rolls_the_early_fence_back() -> TestResult {
 
 #[test]
 fn process_loss_before_the_commit_leaves_the_grant_valid_with_nothing_durable() -> TestResult {
-    let mut rig = rig(Fault::Absent)?;
+    let mut rig = rig(None)?;
     let early = rig.reserve(1).map_err(failed)?;
     assert!(!rig.is_valid());
     let restarted = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
@@ -433,7 +435,7 @@ mod seam {
 
     #[test]
     fn a_port_that_never_appended_reports_why() -> TestResult {
-        let mut rig = rig(Fault::Absent)?;
+        let mut rig = rig(None)?;
         let resolved =
             idle_port_reply(&mut rig, Ok(ConsentRevocationResolutionV1::SessionResolved))?;
         assert!(matches!(
@@ -450,7 +452,7 @@ mod seam {
 
     #[test]
     fn the_unshared_port_has_nothing_to_catch_up_verify_restamp_or_publish() -> TestResult {
-        let mut rig = rig(Fault::Absent)?;
+        let mut rig = rig(None)?;
         let revocation = revoked(&rig.grant, 1);
         let held = RefCell::new(rig.reserve(1).map_err(failed)?);
         let append = append_of((rig.timeline, &rig.authority), &revocation, &held);
@@ -467,7 +469,7 @@ mod seam {
 
     #[test]
     fn the_draft_carries_the_pending_fence_and_the_correlation() -> TestResult {
-        let rig = rig(Fault::Absent)?;
+        let rig = rig(None)?;
         let correlation = CorrelationId::new();
         let draft = revocation_draft(&pending(&rig, 7), Some(correlation)).map_err(failed)?;
         assert_eq!(draft.event_type, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1));
@@ -481,7 +483,7 @@ mod seam {
 
     #[test]
     fn the_request_names_the_revoked_session() -> TestResult {
-        let rig = rig(Fault::Absent)?;
+        let rig = rig(None)?;
         let revocation = revoked(&rig.grant, 1);
         let held = RefCell::new(rig.reserve(1).map_err(failed)?);
         let append = append_of((rig.timeline, &rig.authority), &revocation, &held);
