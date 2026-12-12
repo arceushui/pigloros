@@ -43,6 +43,8 @@ FLAKE_LOCK = json.loads(FLAKE_LOCK_PATH.read_text(encoding="utf-8"))
 DESCRIPTION = "PiglorOS public dev-test root-hash signing: 0539d5095cd5ea12c02ab66d7328aa1351b9fe0d"
 UNTRUSTED_PATH = ROOT / "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt"
 UNTRUSTED = UNTRUSTED_PATH.read_text(encoding="utf-8")
+REVIEWER_PATH = ROOT / "deploy/nixos/dev-trust/evidence-reviewer-dev-test.id"
+REVIEWER = REVIEWER_PATH.read_text(encoding="utf-8").strip()
 UNTRUSTED_DESCRIPTION = (
     "PiglorOS public dev-test untrusted root-hash signing: 681f6802dd22c3b9ec796fa30fa238c18d8e857d"
 )
@@ -948,7 +950,7 @@ class EvidenceTests(unittest.TestCase):
 
     def verdict(self, architecture: str = "x86_64", change=None) -> dict:
         return checker.check(self.evidence(architecture, change), architecture, CERTIFICATE, FLAKE_LOCK,
-                             untrusted_certificate=UNTRUSTED)
+                             untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def refuses(self, change, architecture: str = "x86_64") -> None:
         with self.assertRaises(checker.EvidenceError):
@@ -1047,7 +1049,8 @@ class EvidenceTests(unittest.TestCase):
         root = self.evidence(change=without_status)
         os.symlink("/etc/hostname", root / "guest/status")
         with self.assertRaises(checker.EvidenceError):
-            checker.check(root, "x86_64", CERTIFICATE, FLAKE_LOCK, untrusted_certificate=UNTRUSTED)
+            checker.check(root, "x86_64", CERTIFICATE, FLAKE_LOCK,
+                          untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def test_identity_fabrication_is_refused(self):
         other = store("nixos-system-other", "b")
@@ -1100,11 +1103,11 @@ class EvidenceTests(unittest.TestCase):
                 (repository / other).parent.mkdir(parents=True, exist_ok=True)
                 (repository / other).write_bytes((ROOT / other).read_bytes())
             checker.check(self.evidence(), "x86_64", CERTIFICATE, FLAKE_LOCK, repository,
-                          untrusted_certificate=UNTRUSTED)
+                          untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
             (repository / name).write_bytes(b"# edited after the run\n")
             with self.assertRaises(checker.EvidenceError):
                 checker.check(self.evidence(), "x86_64", CERTIFICATE, FLAKE_LOCK, repository,
-                          untrusted_certificate=UNTRUSTED)
+                              untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def test_a_changed_sysctl_drop_in_is_refused(self):
         dropin = "deploy/sysctl.d/60-piglor-sandbox.conf"
@@ -1116,11 +1119,11 @@ class EvidenceTests(unittest.TestCase):
                 (repository / other).write_bytes((ROOT / other).read_bytes())
             evidence = self.evidence()
             checker.check(evidence, "x86_64", CERTIFICATE, FLAKE_LOCK, repository,
-                          untrusted_certificate=UNTRUSTED)
+                          untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
             (repository / dropin).write_bytes(b"net.core.fb_tunnels_only_for_init_net = 0\n")
             with self.assertRaisesRegex(checker.EvidenceError, "60-piglor-sandbox.conf differs"):
                 checker.check(evidence, "x86_64", CERTIFICATE, FLAKE_LOCK, repository,
-                              untrusted_certificate=UNTRUSTED)
+                              untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def test_the_compiled_in_list_must_be_exactly_the_certificate(self):
         der = checker.pem_certificate(CERTIFICATE)
@@ -1248,7 +1251,8 @@ class EvidenceTests(unittest.TestCase):
             lock = json.loads(json.dumps(FLAKE_LOCK))
             change(lock)
             with self.subTest(change=change), self.assertRaises(checker.EvidenceError):
-                checker.check(root, "x86_64", CERTIFICATE, lock, untrusted_certificate=UNTRUSTED)
+                checker.check(root, "x86_64", CERTIFICATE, lock,
+                              untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def test_runner_accelerator_and_network_are_verified(self):
         changes = [
@@ -1816,23 +1820,22 @@ class EvidenceTests(unittest.TestCase):
                     self.assertRaisesRegex(checker.EvidenceError, message):
                 self.verdict(change=lambda files, change=change: files.update(change))
 
-    def test_the_provider_records_give_the_pcr1_subject_without_a_reviewer(self):
-        conformance = self.verdict()["provider_conformance"]
-        self.assertEqual(conformance, {"subject": {
+    def test_the_provider_records_give_the_pcr1_subject(self):
+        self.assertEqual(self.verdict()["provider_conformance"]["subject"], {
             "provider_binary_digest": BINARY.hex(), "public_contract_digest": CONTRACT.hex(),
             "capability_set_digest": expected_capability_digest().hex(),
             "required_hcp1_feature_set_digest": FEATURES.hex(), "tested_hcp1_digest": HCP1.hex(),
-        }})
+        })
 
-    def test_a_reviewer_key_id_adds_the_unsigned_pcr1_of_the_architecture(self):
+    def test_the_unsigned_pcr1_of_each_architecture_is_assembled(self):
         pcf1 = pcr1.pcf1_digest(pcr1.CASES_VECTOR.read_bytes())
         for architecture in ("x86_64", "aarch64"):
             with self.subTest(architecture=architecture):
                 verdict = checker.check(self.evidence(architecture), architecture, CERTIFICATE, FLAKE_LOCK,
-                                        untrusted_certificate=UNTRUSTED, reviewer_key_id="reviewer-1")
+                                        untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
                 expected = pcr1.pcr1_unsigned(
                     architecture, pcr1.ConformanceSubject(BINARY, CONTRACT, expected_capability_digest(),
-                                                          FEATURES, HCP1), pcf1, "reviewer-1")
+                                                          FEATURES, HCP1), pcf1, REVIEWER)
                 self.assertEqual(verdict["provider_conformance"]["pcr1_unsigned"],
                                  {"encoding": expected.encoding.hex(),
                                   "report_digest": expected.report_digest.hex()})
@@ -1858,19 +1861,10 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(
                     checker.EvidenceError, "do not give a PCR1 subject.*" + message):
                 checker.check(self.evidence(change=change), "x86_64", CERTIFICATE, FLAKE_LOCK,
-                              untrusted_certificate=UNTRUSTED, reviewer_key_id="reviewer-1")
+                              untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
         with self.assertRaisesRegex(checker.EvidenceError, "reviewer key id is empty"):
             checker.check(self.evidence(), "x86_64", CERTIFICATE, FLAKE_LOCK,
                           untrusted_certificate=UNTRUSTED, reviewer_key_id="")
-
-    def test_a_zero_digest_is_reported_in_the_subject_until_a_reviewer_key_id_asks_for_the_pcr1(self):
-        def zero_digest(files):
-            zero = spm1_bytes(contract=bytes(32))
-            files.update({"guest/daemon/start/sdy1": sdy1_bytes(zero), "guest/daemon/start/spm1": zero})
-
-        verdict = checker.check(self.evidence(change=zero_digest), "x86_64", CERTIFICATE, FLAKE_LOCK,
-                                untrusted_certificate=UNTRUSTED)
-        self.assertEqual(verdict["provider_conformance"]["subject"]["public_contract_digest"], "00" * 32)
 
     def test_the_execute_evidence_is_the_selectors_own_observation(self):
         execution = self.verdict()["provider_runtime"]["start"]["execution"]
@@ -2132,7 +2126,8 @@ class EvidenceTests(unittest.TestCase):
         shutil.rmtree(bundle)
         bundle.write_bytes(b"")
         with self.assertRaisesRegex(checker.EvidenceError, "emitted a terminal bundle or left no empty"):
-            checker.check(root, "x86_64", CERTIFICATE, FLAKE_LOCK, untrusted_certificate=UNTRUSTED)
+            checker.check(root, "x86_64", CERTIFICATE, FLAKE_LOCK,
+                          untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def test_a_stager_failure_reaches_the_error_message(self):
         base = "guest/daemon/start"
@@ -2639,7 +2634,7 @@ class EvidenceTests(unittest.TestCase):
         verdict = self.base / "verdict.json"
         command = [sys.executable, str(pathlib.Path(checker.__file__)), "--architecture", "x86_64",
                    "--certificate", str(CERTIFICATE_PATH), "--untrusted-certificate", str(UNTRUSTED_PATH),
-                   "--flake-lock", str(FLAKE_LOCK_PATH),
+                   "--flake-lock", str(FLAKE_LOCK_PATH), "--reviewer-key-id", REVIEWER,
                    "--verdict", str(verdict), str(root)]
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -2650,6 +2645,7 @@ class EvidenceTests(unittest.TestCase):
             ["--certificate", str(root / "missing.pem")],
             ["--untrusted-certificate", str(CERTIFICATE_PATH)],
             ["--flake-lock", str(CERTIFICATE_PATH)],
+            ["--reviewer-key-id", ""],
         ):
             changed = list(command[2:])
             changed[changed.index(arguments[0]) + 1] = arguments[1]

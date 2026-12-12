@@ -976,6 +976,51 @@ fn the_invocations_must_be_in_roster_order() -> TestResult {
     Ok(())
 }
 
+/// A pass whose due order is the reverse of the members' binding order.
+fn reversed_due_order() -> Result<MemoryCommunityDomainV1, Box<dyn std::error::Error>> {
+    let mut domain = domain(1)?;
+    let mut reserved = record(1_000)?;
+    reserved.reserved.members.reverse();
+    domain.pass_records.insert((id(), OPERATION), reserved);
+    Ok(domain)
+}
+
+#[test]
+fn the_contexts_follow_binding_order_when_the_due_order_differs() -> TestResult {
+    let domain = reversed_due_order()?;
+    let calls = [1, 2]
+        .into_iter()
+        .map(|member| invocation(member, Vec::new()))
+        .collect::<Result<Vec<_>, _>>()?;
+    seal(&domain, &input(calls))?;
+    Ok(())
+}
+
+#[test]
+fn swapped_step_digests_and_due_ordered_invocations_are_refused() -> TestResult {
+    let domain = reversed_due_order()?;
+    let swapped = [(1, 0x72), (2, 0x71)]
+        .into_iter()
+        .map(|(member, step)| {
+            invocation(member, Vec::new()).map(|mut call| {
+                call.context.invocation_step_digest = hash(step);
+                call
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let due_ordered = [2, 1]
+        .into_iter()
+        .map(|member| invocation(member, Vec::new()))
+        .collect::<Result<Vec<_>, _>>()?;
+    for calls in [swapped, due_ordered] {
+        assert!(matches!(
+            seal(&domain, &input(calls)),
+            Err(Error::InvalidBinding)
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn a_defect_of_the_trusted_input_refuses_the_seal_and_is_not_a_budget() -> TestResult {
     let domain = domain(1)?;

@@ -265,11 +265,15 @@ fn only_the_created_shape_is_a_factual_timeline() {
 fn only_a_frozen_read_is_withheld() {
     assert!(matches!(unfrozen(Ok(3)), Ok(Some(3))));
     assert!(matches!(
-        unfrozen::<()>(Err(ErasureHostErrorV1::AccessFrozen)),
+        unfrozen::<()>(Err(pos_runtime::ConsentSnapshotReadErrorV1::Read(
+            ErasureHostErrorV1::AccessFrozen
+        ))),
         Ok(None)
     ));
     assert!(matches!(
-        unfrozen::<()>(Err(ErasureHostErrorV1::AdapterFailure)),
+        unfrozen::<()>(Err(pos_runtime::ConsentSnapshotReadErrorV1::Read(
+            ErasureHostErrorV1::AdapterFailure
+        ))),
         Err(DecisionPreviewErrorV1::Store(_))
     ));
 }
@@ -404,6 +408,22 @@ fn a_failed_committed_read_is_indeterminate_unless_the_binding_is_stale() {
     }
 }
 
+/// A host refusal on the factual Timeline keeps the admission's answer: a
+/// frozen Timeline is the deleted answer, any other refusal a store failure.
+#[test]
+fn a_host_refusal_on_the_factual_timeline_keeps_the_admission_answer() {
+    assert!(matches!(
+        commit_host_error(ErasureHostErrorV1::AccessFrozen),
+        SimulatedCommitErrorV1::Action(ActionCommandError::Executor(StoreExecutorError::Store(
+            pos_core::CoreError::ErasureAccessFrozen
+        )))
+    ));
+    assert!(matches!(
+        commit_host_error(ErasureHostErrorV1::AdapterFailure),
+        SimulatedCommitErrorV1::Action(ActionCommandError::Executor(StoreExecutorError::Store(_)))
+    ));
+}
+
 /// Whether `error` is the unavailable action path.
 fn is_unavailable(error: &ActionCommandError) -> bool {
     matches!(
@@ -433,4 +453,15 @@ fn an_unreadable_committed_event_is_unavailable() -> TestResult {
         assert!(read.err().is_some_and(|error| is_unavailable(&error)));
     }
     Ok(())
+}
+
+#[test]
+fn a_fenced_read_refusal_keeps_its_kind_in_the_commit_error() {
+    let refusal = FencedReadErrorV1::Authority(pos_core::ConsentAuthorityErrorV1::Busy);
+    assert!(matches!(
+        commit_read_error(refusal),
+        SimulatedCommitErrorV1::Action(ActionCommandError::Executor(StoreExecutorError::Store(
+            pos_core::CoreError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::Busy)
+        )))
+    ));
 }

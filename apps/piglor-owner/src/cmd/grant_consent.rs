@@ -93,10 +93,11 @@ struct Context {
 /// # Errors
 /// Returns `StdinIsTerminal`, `InputTooLarge` or `InputUnreadable` for the
 /// input, `InvalidDocument` for a document that is not valid, the session's
-/// refusals, `SubjectUnavailable` when the consent Timeline does not exist,
-/// `RegistryRefused` for a subject without a key, `CeremonyFailed` and
-/// `WriteRefused` for a grant that is not written. Grants before a failed one
-/// stay written, and running the same document again skips them.
+/// refusals, `SubjectUnavailable` when the subject does not own exactly one
+/// root Timeline or the consent Timeline does not exist, `RegistryRefused` for
+/// a subject without a key, `CeremonyFailed` and `WriteRefused` for a grant
+/// that is not written. Grants before a failed one stay written, and running
+/// the same document again skips them.
 ///
 /// Each grant is a request of its own, with its own ceremony and nonce, which
 /// the policy allows; a ceremony per grant is therefore not batched.
@@ -180,13 +181,20 @@ fn grant(subject: EntityId, grantee: EntityId, entry: GrantEntry) -> Result<Gran
 
 /// The consent Timeline, the epoch of the subject's active key and the owner's signing key.
 fn resolve(session: &mut Session, subject: EntityId) -> Result<Context, CliError> {
-    let timeline = consent_timeline(session)?;
+    let timeline = grant_target(session, subject)?;
     subject::signer(session, subject).map(|signer| Context {
         timeline,
         epoch: signer.epoch,
         signing: signer.signing,
         keys: signer.keys,
     })
+}
+
+/// The consent Timeline, once the subject is known to own exactly one root.
+///
+/// The grant does not go to that root; the lookup is a precondition only.
+fn grant_target(session: &mut Session, subject: EntityId) -> Result<TimelineId, CliError> {
+    subject::root_timeline(session, subject).and_then(|_| consent_timeline(session))
 }
 
 /// The Local Principal's consent Timeline, which must already exist.

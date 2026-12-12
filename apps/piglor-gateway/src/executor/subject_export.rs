@@ -36,11 +36,11 @@ use std::{
 
 use pos_core::{
     store::{EventReadBounds, SeqRange},
-    ArtifactRedactionStateV1, CanonicalBytes, CoreError, EntityId, ErasureHostErrorV1, Event,
-    EventDraft, EventId, GatewayModeBindingErrorV1, GatewayModeBindingHistoryEntryV1,
-    GatewayModeBindingPortV1, GatewayModeBindingRecordV1, GatewayRevisionErrorV1,
-    GatewayRevisionKeyV1, GatewayRevisionPortV1, Hash, HostTimelineScopeRowV1, Kind, Seq,
-    TimelineId, TimelineMeta,
+    ArtifactRedactionStateV1, CanonicalBytes, ConsentAuthorityErrorV1, CoreError, EntityId,
+    ErasureHostErrorV1, Event, EventDraft, EventId, GatewayModeBindingErrorV1,
+    GatewayModeBindingHistoryEntryV1, GatewayModeBindingPortV1, GatewayModeBindingRecordV1,
+    GatewayRevisionErrorV1, GatewayRevisionKeyV1, GatewayRevisionPortV1, Hash,
+    HostTimelineScopeRowV1, Kind, Seq, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
     decode_export_claim_v1, encode_export_claim_v1, encode_export_events_member_v1,
@@ -48,13 +48,14 @@ use pos_runtime::{
     export_claim_entity_v1, export_event_rows_v1, export_lifecycle_v1, export_manifest_digest_v1,
     export_manifest_ref_v1, export_member_digest_v1, export_member_ref_v1,
     subject_export_provenance_digest_v1, subject_export_request_digest_v1, ErasureExecutionHostV1,
-    ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV1, ExportDataSourceV1,
-    ExportEvaluationV1, ExportEventRowV1, ExportEventsMemberV1, ExportForkPointV1, ExportIncludeV1,
-    ExportManifestRowV1, ExportManifestV1, ExportMemberContentV1, ExportProvenanceInputV1,
-    ExportReadBudgetV1, ExportReadErrorV1, ExportRevisionMemberV1, ExportTimelineReadV1,
-    SubjectExportClassV1, SubjectExportMemberFactV1, EXPORT_READ_EVENT_OVERHEAD_V1,
-    MAX_EXPORT_BYTES_V1, MAX_EXPORT_CLAIM_BYTES_V1, MAX_EXPORT_DATA_MEMBERS_V1,
-    MAX_EXPORT_MODE_PROFILES_V1, MAX_EXPORT_READ_BYTES_V1, SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
+    ErasureReadSenderV1, ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV1,
+    ExportDataSourceV1, ExportEvaluationV1, ExportEventRowV1, ExportEventsMemberV1,
+    ExportForkPointV1, ExportIncludeV1, ExportManifestRowV1, ExportManifestV1,
+    ExportMemberContentV1, ExportProvenanceInputV1, ExportReadBudgetV1, ExportReadErrorV1,
+    ExportRevisionMemberV1, ExportTimelineReadV1, SubjectExportClassV1, SubjectExportMemberFactV1,
+    EXPORT_READ_EVENT_OVERHEAD_V1, MAX_EXPORT_BYTES_V1, MAX_EXPORT_CLAIM_BYTES_V1,
+    MAX_EXPORT_DATA_MEMBERS_V1, MAX_EXPORT_MODE_PROFILES_V1, MAX_EXPORT_READ_BYTES_V1,
+    SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
 };
 use tokio::sync::oneshot;
 
@@ -66,6 +67,7 @@ use crate::{
     GatewayError,
 };
 
+use super::consent_read::{core_error, is_frozen, FencedReadErrorV1};
 use super::{
     await_command_result, host_error_to_core, CommandLifecycle, ExecutorState, ExecutorStore,
     StoreExecutor, StoreExecutorError, WorkerCommandV1,
@@ -86,6 +88,12 @@ const EXPORT_EPOCH_CHUNK: usize = 256;
 const EXPORT_EPOCH_SPAN: u64 = 255;
 
 type ExportResult<T> = Result<T, SubjectExportFailureV1>;
+
+impl From<FencedReadErrorV1> for SubjectExportFailureV1 {
+    fn from(error: FencedReadErrorV1) -> Self {
+        Self::Store(core_error(error))
+    }
+}
 
 impl From<ErasureHostErrorV1> for SubjectExportFailureV1 {
     fn from(error: ErasureHostErrorV1) -> Self {
@@ -263,6 +271,8 @@ struct RebuiltExportV1 {
 enum ExportBuildErrorV1 {
     /// The host refused or failed a read.
     Host(ErasureHostErrorV1),
+    /// The consent authority refused a read.
+    Consent(ConsentAuthorityErrorV1),
     /// The store is inconsistent with the pinned cut.
     Internal,
     /// A running total, the member count or the epoch count passed `maximum`.
@@ -456,15 +466,14 @@ fn export_scan_events(
     if !recorded {
         return Ok(Vec::new());
     }
-    host.read_sender()
-        .and_then(|mut reads| {
-            reads.read_bounded(
-                subject_exports_timeline(),
-                SeqRange::all(),
-                export_scan_bounds(),
-            )
-        })
-        .map_err(SubjectExportFailureV1::from)
+    host.read_fenced(|reads| {
+        reads.read_bounded(
+            subject_exports_timeline(),
+            SeqRange::all(),
+            export_scan_bounds(),
+        )
+    })
+    .map_err(SubjectExportFailureV1::from)
 }
 
 fn is_export_claim(event: &Event) -> bool {
@@ -614,12 +623,11 @@ fn export_cut(
     if !commit.include.events {
         return Ok(Vec::new());
     }
-    host.read_sender()
-        .and_then(|mut reads| {
-            reads.export_subject_timeline_scope(commit.actor, host_roots, limits.data_members)
-        })
-        .map_err(SubjectExportFailureV1::from)
-        .and_then(|rows| export_cut_entries(host, &rows, limits))
+    host.read_fenced(|reads| {
+        reads.export_subject_timeline_scope(commit.actor, host_roots, limits.data_members)
+    })
+    .map_err(SubjectExportFailureV1::from)
+    .and_then(|rows| export_cut_entries(host, &rows, limits))
 }
 
 /// The revisions of `commit`'s actor as stored, an erased one without
@@ -728,8 +736,7 @@ fn export_cut_timeline(
             meta: None,
         });
     }
-    host.read_sender()
-        .and_then(|mut reads| reads.timeline(row.id))
+    host.read_fenced(|reads| reads.timeline(row.id))
         .map_err(SubjectExportFailureV1::from)
         .and_then(|found| found.ok_or(SubjectExportFailureV1::Internal))
         .map(|timeline| ExportCutTimelineV1 {
@@ -837,6 +844,15 @@ fn build_timeline_member(
         .read_sender()
         .map_err(ExportReadErrorV1::Host)
         .and_then(|mut reads| reads.read_export_timeline_member(meta, local_head, budget));
+    export_member_of_read(read, (meta, actor, local_head), limits)
+}
+
+/// The member of `meta` from its read: a frozen fence is `evidence-missing`.
+fn export_member_of_read(
+    read: Result<ExportTimelineReadV1, ExportReadErrorV1>,
+    (meta, actor, local_head): (&TimelineMeta, EntityId, u64),
+    limits: &ExportLimitsV1,
+) -> BuildResult<BuiltExportMemberV1> {
     match read {
         Ok(read) => export_events_member(meta, actor, local_head, &read, limits),
         Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen)) => {
@@ -854,11 +870,22 @@ const fn subject_export_read_error(
 ) -> ExportBuildErrorV1 {
     match error {
         ExportReadErrorV1::Host(error) => ExportBuildErrorV1::Host(error),
+        ExportReadErrorV1::Consent(refusal) => ExportBuildErrorV1::Consent(refusal),
         ExportReadErrorV1::Incomplete => ExportBuildErrorV1::Internal,
+        bound => bounded_read_error(bound, limits),
+    }
+}
+
+/// A read refusal by a bound: a size, or the passed deadline otherwise.
+const fn bounded_read_error(
+    error: ExportReadErrorV1,
+    limits: &ExportLimitsV1,
+) -> ExportBuildErrorV1 {
+    match error {
         ExportReadErrorV1::ReadBytesExceeded => ExportBuildErrorV1::TooLarge {
             maximum: limits.read_bytes,
         },
-        ExportReadErrorV1::DeadlineExceeded => ExportBuildErrorV1::DeadlineExceeded,
+        _ => ExportBuildErrorV1::DeadlineExceeded,
     }
 }
 
@@ -1060,6 +1087,16 @@ fn export_claim_timelines(
         .collect()
 }
 
+/// The build error of a refused fenced read.
+const fn export_build_read_error(error: FencedReadErrorV1) -> ExportBuildErrorV1 {
+    match error {
+        FencedReadErrorV1::Host(error) | FencedReadErrorV1::Read(error) => {
+            ExportBuildErrorV1::Host(error)
+        }
+        FencedReadErrorV1::Authority(refusal) => ExportBuildErrorV1::Consent(refusal),
+    }
+}
+
 /// A build refusal at admission (P30): a size is the permanent `409`
 /// variant, a passed deadline the retryable time-bound answer.
 fn export_admission_failure(
@@ -1068,11 +1105,22 @@ fn export_admission_failure(
 ) -> SubjectExportFailureV1 {
     match error {
         ExportBuildErrorV1::Host(error) => error.into(),
-        ExportBuildErrorV1::Internal => SubjectExportFailureV1::Internal,
-        ExportBuildErrorV1::Binding(error) => export_binding_failure(error),
-        ExportBuildErrorV1::TooLarge { .. } | ExportBuildErrorV1::DeadlineExceeded => {
-            export_bound_failure(error, limits)
+        ExportBuildErrorV1::Consent(refusal) => {
+            SubjectExportFailureV1::Store(CoreError::ConsentAuthority(refusal))
         }
+        ExportBuildErrorV1::Internal => SubjectExportFailureV1::Internal,
+        shaped => export_shaped_failure(shaped, limits),
+    }
+}
+
+/// A build refusal by the export's binding or by a bound.
+fn export_shaped_failure(
+    error: ExportBuildErrorV1,
+    limits: &ExportLimitsV1,
+) -> SubjectExportFailureV1 {
+    match error {
+        ExportBuildErrorV1::Binding(error) => export_binding_failure(error),
+        _ => export_bound_failure(error, limits),
     }
 }
 
@@ -1173,8 +1221,7 @@ fn stored_subject_export(
                 .ok_or(SubjectExportFailureV1::NotFound)
         })
         .and_then(|()| {
-            host.read_sender()
-                .and_then(|mut reads| reads.event_by_id(subject_exports_timeline(), export_id))
+            host.read_fenced(|reads| reads.event_by_id(subject_exports_timeline(), export_id))
                 .map_err(SubjectExportFailureV1::from)
         })
         .and_then(|event| {
@@ -1210,13 +1257,21 @@ fn export_page_origin(
 ) -> ExportResult<(StoredExportV1, u64, u64)> {
     let stored = stored_subject_export(host, read.export_id, read.principal_id, read.actor)?;
     let member_count = export_member_count(&stored.claim);
-    host.read_sender()
-        .and_then(|mut reads| reads.export_redaction_generation())
+    export_generation(host).and_then(|generation| {
+        export_page_start(read.cursor, generation, member_count)
+            .map(|start| (stored, generation, start))
+    })
+}
+
+/// The redaction generation of the read sender's store.
+fn sender_generation(reads: &mut ErasureReadSenderV1<'_>) -> Result<u64, ErasureHostErrorV1> {
+    reads.export_redaction_generation()
+}
+
+/// The store's redaction generation.
+fn export_generation(host: &mut ErasureExecutionHostV1) -> ExportResult<u64> {
+    host.read_fenced(sender_generation)
         .map_err(SubjectExportFailureV1::from)
-        .and_then(|generation| {
-            export_page_start(read.cursor, generation, member_count)
-                .map(|start| (stored, generation, start))
-        })
 }
 
 /// The first index of a page: 0 without a cursor; a cursor of another
@@ -1320,14 +1375,12 @@ fn pinned_timeline_member(
     if !pinned.available_at_creation {
         return Ok(frozen_export_member(pinned.timeline_id));
     }
-    let recorded = host
-        .read_sender()
-        .and_then(|mut reads| reads.timeline(pinned.timeline_id));
-    if recorded == Err(ErasureHostErrorV1::AccessFrozen) {
+    let recorded = host.read_fenced(|reads| reads.timeline(pinned.timeline_id));
+    if is_frozen(&recorded) {
         return Ok(frozen_export_member(pinned.timeline_id));
     }
     recorded
-        .map_err(ExportBuildErrorV1::Host)
+        .map_err(export_build_read_error)
         .and_then(|timeline| timeline.ok_or(ExportBuildErrorV1::Internal))
         .and_then(|timeline| {
             build_timeline_member(
@@ -1640,3 +1693,7 @@ fn export_page(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_tests;
