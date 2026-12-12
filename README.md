@@ -50,4 +50,5 @@ store setup, authorization, execution modes, and other service operations.
 Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for the worktree workflow, quality gates, and pull
 request process. [`AGENTS.md`](AGENTS.md) records repository-specific agent instructions.
 [`CONTEXT.md`](CONTEXT.md) defines domain terms. [`docs/test-policy.md`](docs/test-policy.md)
-describes test and coverage requirements.
+describes test and coverage requirements. [`docs/provider-execution-policy.md`](docs/provider-execution-policy.md)
+describes provider execution and admission behavior.

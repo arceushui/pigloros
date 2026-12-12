@@ -23,7 +23,7 @@ use crate::{
     evaluator::CaseAttempt,
     sandbox_provider_protocol::{
         AdmissionLedger, EffectiveLimitRecord, LaunchFailure, LocalNetworkAdmission,
-        PayloadDescriptor, SandboxArchitecture, SandboxExecutionMode, SandboxLimit,
+        PayloadDescriptor, SandboxExecutionMode, SandboxLimit, SandboxSyscallSet,
         SelectorGrantCommitment, TransferRecord,
     },
     selector::InstallationError,
@@ -218,16 +218,16 @@ pub enum GrantFailure<E = Infallible> {
 /// an oversized or a second reservation cannot be expressed here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum OutputReservationRefused {
-    /// The aggregate staging ledger is full (TME1 `launch-failure` 3).
+    /// The aggregate staging ledger is full (TME2 `launch-failure` 3).
     #[error("staging aggregate cap would be exceeded")]
     AggregateExceeded,
-    /// The ledger was closed after a cleanup failure (TME1 `launch-failure`
+    /// The ledger was closed after a cleanup failure (TME2 `launch-failure`
     /// 5, quarantine).
     #[error("staging admission is closed after a cleanup failure")]
     AdmissionClosed,
 }
 
-/// TME1 `launch-failure` of a refused output reservation (ADR-069 R10 §4.7):
+/// TME2 `launch-failure` of a refused output reservation:
 /// a full aggregate ledger is 3, a ledger closed after a cleanup failure 5.
 impl From<OutputReservationRefused> for LaunchFailure {
     fn from(refused: OutputReservationRefused) -> Self {
@@ -266,12 +266,12 @@ struct GrantedFacts {
     local: Option<LocalNetworkAdmission>,
     provider_binary_digest: [u8; 32],
     negative_probe_evidence: [u8; 32],
-    evidence: Option<GrantEvidenceAuthority>,
+    evidence: Option<GrantEvidenceFacts>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct GrantEvidenceAuthority {
-    architecture: SandboxArchitecture,
+struct GrantEvidenceFacts {
+    syscall_set: SandboxSyscallSet,
     broker_caps_digest: [u8; 32],
     apt1_digest: [u8; 32],
     lps1_digest: [u8; 32],
@@ -280,10 +280,10 @@ struct GrantEvidenceAuthority {
     runtime_attestation_key_id: String,
 }
 
-impl GrantEvidenceAuthority {
-    fn of(architecture: SandboxArchitecture, limits: EffectiveLimitRecord<'_>) -> Self {
+impl GrantEvidenceFacts {
+    fn of(syscall_set: SandboxSyscallSet, limits: EffectiveLimitRecord<'_>) -> Self {
         Self {
-            architecture,
+            syscall_set,
             broker_caps_digest: limits.broker_caps_digest,
             apt1_digest: limits.apt1_digest,
             lps1_digest: limits.lps1_digest,
@@ -292,6 +292,15 @@ impl GrantEvidenceAuthority {
             runtime_attestation_key_id: limits.runtime_attestation_key_id.to_owned(),
         }
     }
+}
+
+/// The admitted ELM1 and SCS1 facts needed to verify terminal evidence.
+#[derive(Clone, Copy, Debug)]
+pub struct EvidenceAuthority<'a> {
+    /// The ELM1 limits and digest inputs.
+    pub limits: EffectiveLimitRecord<'a>,
+    /// The exact selected syscall policy.
+    pub syscall_set: &'a SandboxSyscallSet,
 }
 
 impl IssuedGrant {
@@ -308,7 +317,7 @@ impl IssuedGrant {
         self.digest
     }
 
-    /// TME1 `admission`: the live attempts (ELM1 ID 13), including this one,
+    /// TME2 `admission`: the live attempts (ELM1 ID 13), including this one,
     /// and the incomplete inputs (ID 14) when AGR1 was issued.
     #[must_use]
     pub const fn admission(&self) -> AdmissionLedger {
@@ -316,7 +325,7 @@ impl IssuedGrant {
     }
 
     /// When AGR1 was completely written, in `CLOCK_MONOTONIC` nanoseconds;
-    /// `None` if the clock could not report it, which TME1 records as
+    /// `None` if the clock could not report it, which TME2 records as
     /// missing evidence.
     #[must_use]
     pub const fn issued_at(&self) -> Option<u64> {
@@ -335,10 +344,10 @@ impl IssuedGrant {
         self.admitted.limits_digest
     }
 
-    /// The admitted architecture and ELM1 inputs for verifying terminal evidence.
+    /// The admitted ELM1 and SCS1 inputs for verifying terminal evidence.
     /// Grants built solely from fixtures do not supply verification authority.
     #[must_use]
-    pub fn evidence_authority(&self) -> Option<(SandboxArchitecture, EffectiveLimitRecord<'_>)> {
+    pub fn evidence_authority(&self) -> Option<EvidenceAuthority<'_>> {
         let trusted = self.admitted.evidence.as_ref()?;
         let limits = EffectiveLimitRecord {
             limits: &self.admitted.limits,
@@ -349,7 +358,10 @@ impl IssuedGrant {
             fixture_digest: trusted.fixture_digest,
             runtime_attestation_key_id: &trusted.runtime_attestation_key_id,
         };
-        Some((trusted.architecture, limits))
+        Some(EvidenceAuthority {
+            limits,
+            syscall_set: &trusted.syscall_set,
+        })
     }
 
     /// The admitted execution mode.
@@ -413,7 +425,7 @@ impl FailedInput {
         &self.grant
     }
 
-    /// TME1 `input`: the transfer as far as it got; `None` if the clock
+    /// TME2 `input`: the transfer as far as it got; `None` if the clock
     /// could not report when it finished.
     #[must_use]
     pub const fn transfer(&self) -> Option<TransferRecord> {
@@ -453,19 +465,19 @@ impl IssuedGrant {
         }
     }
 
-    /// Supply the ELM1 context retained by a real issued grant in evidence tests.
+    /// Supply the ELM1 and SCS1 context retained by a real issued grant in evidence tests.
     ///
     /// # Errors
     /// Returns the protocol error if the limits cannot be encoded.
     pub fn with_evidence_authority(
         mut self,
-        architecture: SandboxArchitecture,
         limits: EffectiveLimitRecord<'_>,
+        syscall_set: SandboxSyscallSet,
     ) -> Result<Self, crate::sandbox_provider_protocol::SandboxProviderProtocolError> {
         let facts = Arc::make_mut(&mut self.admitted);
         facts.limits = limits.limits.to_vec();
         facts.limits_digest = limits.digest()?;
-        facts.evidence = Some(GrantEvidenceAuthority::of(architecture, limits));
+        facts.evidence = Some(GrantEvidenceFacts::of(syscall_set, limits));
         Ok(self)
     }
 
@@ -523,11 +535,11 @@ impl FailedInput {
         }
     }
 
-    /// The same failed input whose AGR1 is the canonical `bytes`, for tests
-    /// that sign the stored response it ends in.
+    /// The same failed input carrying `grant`, for tests that sign the stored
+    /// response under a complete issued grant.
     #[must_use]
-    pub fn with_grant_bytes(mut self, bytes: &[u8]) -> Self {
-        self.grant = self.grant.with_bytes(bytes);
+    pub fn with_grant(mut self, grant: IssuedGrant) -> Self {
+        self.grant = grant;
         self
     }
 }
