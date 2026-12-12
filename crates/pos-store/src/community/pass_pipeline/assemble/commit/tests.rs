@@ -584,16 +584,13 @@ fn annotations_beyond_what_the_member_validated_are_refused() -> TestResult {
             member.omissions = omissions_at(member.roster_index);
             member.annotations = &ITEMS[member.roster_index];
         }
-        let context = publication(&case.profile, &case.policy).context;
         let domain = &case.domain.world.domain;
         let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
-        let host = Prepared {
-            batch: batch_over(domain, &[], None)?,
-            run: run_facts(),
-            view: view_of(domain)?,
-        };
-        let refused = assemble_over(domain, &finish, (&host, context, true));
-        assert_eq!(refused.err(), Some(Error::InvalidBinding));
+        assert!(domain.plan_annotations(&finish.seal_input()).is_ok());
+        assert_eq!(
+            domain.staged_seal(&finish).err(),
+            Some(Error::InvalidBinding)
+        );
         Ok(())
     })
 }
