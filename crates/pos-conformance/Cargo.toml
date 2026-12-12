@@ -26,6 +26,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+pos-core = { path = "../pos-core", features = ["test-support"] }
 pos-crypto = { path = "../pos-crypto", features = ["test-support"] }
 pos-reference = { path = "../pos-reference" }
 pos-runtime = { path = "../pos-runtime" }

@@ -1,6 +1,6 @@
 //! `RecordedReplay` execution of one `RVR1` request to one `VRR1`.
 //!
-//! ADR-062 Revision 8 slice R2 (#1220). [`execute_recorded_replay_v1`] is the
+//! [`execute_recorded_replay_v1`] is the
 //! execution step after [`preflight_verification_v1`]: it rebuilds Projection
 //! State from the exported Timeline artifact, compares the result with the
 //! expected authoritative stream through
@@ -23,7 +23,7 @@
 //!    error is `UnverifiableArtifactsMissing`, a profile error is
 //!    `IncompatibleProfile`, and every other code (encoding, digest, trust,
 //!    signature, revocation) is `InvalidManifest`. The closure members bind
-//!    the request's `artifact_closure_digest` (slice R4, #1222): when the
+//!    the request's `artifact_closure_digest` when the
 //!    composition of the export's artifact digest and the licence
 //!    ([`recorded_replay_closure_digest_v1`]) is not that digest, the closure
 //!    is refused at `artifact_closure` with `DigestMismatch`

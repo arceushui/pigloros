@@ -1,6 +1,6 @@
 //! First-divergence comparison of authoritative streams to one `DVR1`.
 //!
-//! ADR-062 Revision 8 slice R1 (#1218). [`first_divergence_v1`] compares an
+//! [`first_divergence_v1`] compares an
 //! expected and an actual [`AuthoritativeStreamV1`]. It is a pure function:
 //! it returns `None` when the streams agree, or exactly one
 //! [`DivergenceReportV1`] at the first mismatch. It leaves the coarse

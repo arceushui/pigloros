@@ -1,8 +1,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-//! Public-interface tests for the ADR-062 Revision 8 slice R2 `RecordedReplay`
-//! execution step (#1220): RPL-001, ERA-001, INV-001..003 and RES-001, and
-//! the slice R4 closure binding (#1222).
+//! Public-interface tests for the `RecordedReplay` execution step:
+//! RPL-001, ERA-001, INV-001..003 and RES-001, and the closure binding.
 //!
 //! Expected streams are hand-derived from the recorded drafts (Q3): the
 //! digests below follow the documented `recorded_replay` conventions and do
@@ -235,7 +234,7 @@ impl Recording {
     }
 }
 
-/// The closure composition of slice R4, hand-derived: the member count, then
+/// The closure composition, hand-derived: the member count, then
 /// the exported Timeline (role 1) and the licence (role 3), each as its role
 /// and its 32-byte artifact digest.
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -340,7 +339,7 @@ fn projections() -> ProjectionRegistry {
     projections
 }
 
-/// A preflight input that admits, as in the #326 public tests.
+/// A preflight input that admits, as in the other public tests.
 struct Fixture {
     request: ReproVerificationRequestV1,
     canonical_request_bytes: Vec<u8>,

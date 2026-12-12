@@ -1,7 +1,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-//! Public-interface tests for the ADR-062 Revision 8 slice R1 first-divergence
-//! comparator (#1218).
+//! Public-interface tests for the first-divergence
+//! comparator.
 
 use pos_conformance::authoritative_comparison::{
     first_divergence_v1, AuthoritativeStreamV1, CheckpointDigestV1, ComparedDriverOutputV1,
