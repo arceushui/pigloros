@@ -2212,12 +2212,12 @@ async fn the_owner_fails_closed_when_the_payload_pidfd_is_unavailable() -> TestR
     assert!(wait.stop_requested);
     let mut wait = HelperWait::default();
     assert!(no_process(owner.enforce_watchdog(&mut wait).await));
-    assert!(wait.watchdog_enforced);
     let mut wait = HelperWait::default();
     let enforcement = owner.enforcement;
     assert!(no_process(
         owner.on_deadline(&mut wait, enforcement).await.map(|_| ())
     ));
+    assert!(wait.watchdog_enforced);
     Ok(())
 }
 
