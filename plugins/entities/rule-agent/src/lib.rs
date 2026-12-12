@@ -2,11 +2,6 @@
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
 
-//! `pos-plugin-rule-agent` — deterministic rule-based agent plugin.
-//!
-//! Owns event type `"agent.decision"` and entity kind `"rule-agent"`.
-//! On each driver step it cycles through a fixed action list and emits
-//! one `agent.decision` event with a CBOR payload.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 use pos_core::{
@@ -25,10 +20,8 @@ mod reducer;
 
 pub use reducer::RuleAgentReducer;
 
-/// The entity kind string for rule agents.
 pub const ENTITY_KIND: &str = "rule-agent";
 
-/// The event type for agent decisions.
 pub const EVENT_TYPE_DECISION: &str = "agent.decision";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,7 +30,6 @@ struct DecisionPayload {
     tick: u32,
 }
 
-/// A deterministic rule-based agent plugin.
 pub struct RuleAgentPlugin {
     id: PluginId,
     actions: Vec<String>,
@@ -75,7 +67,6 @@ impl RuleAgentPlugin {
         }
     }
 
-    /// Return the actions list (for constructing drivers and reducers).
     #[must_use]
     pub fn actions(&self) -> &[String] {
         &self.actions
@@ -127,7 +118,6 @@ pub struct RuleAgentDriver {
 }
 
 impl RuleAgentDriver {
-    /// Create a new driver for the given entity.
     #[must_use]
     pub const fn new(entity: EntityId, actions: Vec<String>) -> Self {
         Self {
@@ -161,7 +151,6 @@ impl Driver for RuleAgentDriver {
         };
 
         let mut buf = Vec::new();
-        // `Vec<u8>` is an infallible CBOR sink.
         drop(ciborium::into_writer(&payload, &mut buf));
 
         let draft = pos_core::event::EventDraft::new(
