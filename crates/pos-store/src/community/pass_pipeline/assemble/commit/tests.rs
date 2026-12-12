@@ -6,7 +6,7 @@ use pos_core::community_lifecycle::{
     CommunityCurrentViewV1, CommunityDecisionRowV1, CommunityDependencyBundleV1,
     CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
     CommunityMaterializationReferenceV1, CommunityMemberProgressV1, CommunityMemberSlotsV1,
-    CommunityRecordKindsV1, CommunitySharedCountsV1, CommunityTrustViewRowV1,
+    CommunityPassKeyV1, CommunityRecordKindsV1, CommunitySharedCountsV1, CommunityTrustViewRowV1,
 };
 use pos_core::{AuthorityTrustRootSealV1, Hash};
 use zeroize::Zeroizing;
@@ -16,7 +16,6 @@ use super::super::candidate::CommunityFinishMemberSuppliedV1;
 use super::super::tests::member_digests;
 use super::{CommunityFinishCandidateV1, CommunityFinishCommitSuppliedV1, CommunityFinishCommitV1};
 use crate::community::extractor::CommunityArtifactBatchV1;
-use crate::community::pass_candidate::CommunityCandidateRecordV1;
 use crate::community::pass_commit::build_commit_records;
 use crate::community::pass_publish::tests::{publication, OPERATION};
 use crate::community::pass_transaction::minted_state_ref;
@@ -105,35 +104,23 @@ fn view_of(domain: &MemoryCommunityDomainV1) -> Fallible<CommunityCurrentViewV1>
     })?)
 }
 
-/// One protected record per candidate record and one for the recording, of
-/// the kinds the candidate gives them.
-fn batch_of(
-    domain: &MemoryCommunityDomainV1,
-    finish: &CommunityFinishCandidateV1<'_>,
-) -> Fallible<CommunityArtifactBatchV1> {
-    let recording = finish.recording(domain)?;
-    let kinds: Vec<CommunityArtifactKindV1> = finish
-        .candidate()
-        .records()
-        .chain([&recording])
-        .map(CommunityCandidateRecordV1::kind)
-        .collect();
-    let pass_key = domain
-        .pass_record(target(), OPERATION)
-        .ok_or("a record")?
-        .reserved
-        .reservation
-        .pass_key;
-    let allowed = kinds
-        .iter()
-        .fold(CommunityRecordKindsV1::empty(), |set, kind| set.with(*kind));
-    let mut protector = CommunityArtifactProtectorV1::provision(
+/// A protector over `kinds` for `purpose`, which also needs the proof kind.
+fn protector_for(
+    pass_key: CommunityPassKeyV1,
+    purpose: CommunityArtifactPurposeV1,
+    kinds: &[CommunityArtifactKindV1],
+) -> Fallible<CommunityArtifactProtectorV1> {
+    let allowed = kinds.iter().fold(
+        CommunityRecordKindsV1::empty().with(CommunityArtifactKindV1::ClassificationProof),
+        |set, kind| set.with(*kind),
+    );
+    Ok(CommunityArtifactProtectorV1::provision(
         &SEAL,
         CommunityProtectionCohortV1 {
             parent_operation: CommunityArtifactOperationV1::Pass(pass_key),
             timeline: target(),
             generation: pass_key.generation(),
-            purpose: CommunityArtifactPurposeV1::ExecutionState,
+            purpose,
             scope_set_digest: hash(40),
             scope_cover_digest: hash(41),
             evidence_not_after_micros: HORIZON,
@@ -141,16 +128,67 @@ fn batch_of(
             member_slots: CommunityMemberSlotsV1::empty(),
             authority_request_digest: hash(42),
         },
+    )?)
+}
+
+/// Whether the registered record of `magic` is replay evidence.
+fn is_replay_evidence(magic: [u8; 4]) -> bool {
+    [*b"CIV1", *b"CRR1"].contains(&magic)
+}
+
+/// One protected record per candidate record and one for the recording, of
+/// the kinds the candidate gives them. The replay evidence has its own
+/// protector.
+fn batch_of(
+    domain: &MemoryCommunityDomainV1,
+    finish: &CommunityFinishCandidateV1<'_>,
+) -> Fallible<CommunityArtifactBatchV1> {
+    let recording = finish.recording(domain)?;
+    let named: Vec<([u8; 4], CommunityArtifactKindV1)> = finish
+        .candidate()
+        .records()
+        .chain([&recording])
+        .map(|record| (record.magic(), record.kind()))
+        .collect();
+    let pass_key = domain
+        .pass_record(target(), OPERATION)
+        .ok_or("a record")?
+        .reserved
+        .reservation
+        .pass_key;
+    let kinds_of = |replay: bool| -> Vec<CommunityArtifactKindV1> {
+        named
+            .iter()
+            .filter(|(magic, _)| is_replay_evidence(*magic) == replay)
+            .map(|(_, kind)| *kind)
+            .collect()
+    };
+    let mut state = protector_for(
+        pass_key,
+        CommunityArtifactPurposeV1::ExecutionState,
+        &kinds_of(false),
+    )?;
+    let mut replay = protector_for(
+        pass_key,
+        CommunityArtifactPurposeV1::ReplayEvidence,
+        &kinds_of(true),
     )?;
     let evidence = CommunityRecordEvidenceV1 {
         owner_binding_digest: hash(43),
         host_provenance_digest: hash(44),
         children: &[],
     };
-    let records = kinds
+    let records = named
         .iter()
         .zip(0_u8..)
-        .map(|(kind, at)| protector.protect(*kind, &[at], evidence))
+        .map(|((magic, kind), at)| {
+            let protector = if is_replay_evidence(*magic) {
+                &mut replay
+            } else {
+                &mut state
+            };
+            protector.protect(*kind, &[at], evidence)
+        })
         .collect::<Result<Vec<CommunityProtectedRecordV1>, _>>()?;
     Ok(CommunityArtifactBatchV1::assembled_for_test(
         (target(), pass_key.generation()),
@@ -440,14 +478,17 @@ fn a_pass_that_is_gone_has_no_head_ref() -> TestResult {
         let commit = assemble_over(domain, &finish, (&host, context, true))?;
         let staged = staged_over(domain, &finish)?;
         let domain = &mut case.domain.world.domain;
+        let head_ref = |domain: &MemoryCommunityDomainV1| {
+            domain.head_ref_of(
+                &SEAL,
+                (&finish, staged.sealed()),
+                (&host.batch, &commit.names, &commit.progress),
+                &commit.supplied,
+            )
+        };
+        assert!(head_ref(domain)? == commit.effects().head_ref);
         domain.pass_records.remove(&(target(), OPERATION));
-        let refused = domain.head_ref_of(
-            &SEAL,
-            (&finish, staged.sealed()),
-            (&host.batch, &commit.names, &commit.progress),
-            &commit.supplied,
-        );
-        assert_eq!(refused.err(), Some(Error::InvalidBinding));
+        assert_eq!(head_ref(domain).err(), Some(Error::InvalidBinding));
         Ok(())
     })
 }
