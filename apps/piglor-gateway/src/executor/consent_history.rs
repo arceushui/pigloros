@@ -1,5 +1,6 @@
 //! The worker side of the verified consent history read.
 
+use super::consent_read::snapshot_core_error;
 use super::{
     host_error_to_core, send_store_result, ExecutorState, ExecutorStore, StoreExecutorError,
     WorkerCommandV1,
@@ -77,7 +78,7 @@ pub(super) fn host_history(
 /// With an `authority` the read runs inside its fenced snapshot. A frozen
 /// refusal without a fence row stays a refusal, and so does a row that cannot
 /// be read and every frozen refusal in a build that cannot read the rows.
-fn host_catch_up(
+pub(super) fn host_catch_up(
     host: &mut ErasureExecutionHostV1,
     authority: Option<&ConsentAuthority>,
     timeline: TimelineId,
@@ -144,11 +145,7 @@ fn contained(error: &CoreError) -> CoreError {
 }
 
 fn snapshot_error_to_core(error: ConsentSnapshotReadErrorV1<CoreError>) -> CoreError {
-    match error {
-        ConsentSnapshotReadErrorV1::Host(error) => host_error_to_core(error),
-        ConsentSnapshotReadErrorV1::Authority(refusal) => CoreError::ConsentAuthority(refusal),
-        ConsentSnapshotReadErrorV1::Read(error) => error,
-    }
+    snapshot_core_error(error, std::convert::identity)
 }
 
 fn sender_history(

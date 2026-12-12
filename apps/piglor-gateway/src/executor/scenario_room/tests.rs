@@ -570,3 +570,13 @@ fn an_expired_room_command_replies() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn a_refused_consent_authority_is_unavailable_to_a_room_client() {
+    let refusal = CoreError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::Quarantined);
+    let problem = crate::problem::ProblemV1::from(RoomStoreErrorV1::Store(refusal));
+    assert_eq!(
+        problem.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+}

@@ -660,6 +660,18 @@ impl ConsentRevocationReservation {
         Ok(())
     }
 
+    /// Finish the reservation without rolling its fence back.
+    ///
+    /// For a reservation whose session was replaced by a restore that already
+    /// holds the fence the history requires: a later abort or drop must not
+    /// touch the replacement, which a rollback would do whenever the restored
+    /// fence equals the reserved one. Committing after the release is not
+    /// guarded: it still publishes the fence if the replacement session holds
+    /// the reserved pending fence.
+    pub const fn release_resynced(&mut self) {
+        self.completed = true;
+    }
+
     /// Abort a durable revocation that was not appended.
     #[must_use]
     pub fn abort_durable(mut self) -> bool {
@@ -1063,6 +1075,22 @@ impl ConsentAuthority {
         timeline_id: TimelineId,
         entries: &[ConsentHistoryEntry<'_>],
     ) -> Result<(), ConsentCodecError> {
+        self.restore_reserving(timeline_id, entries, None)
+    }
+
+    /// Restore like [`Self::restore_from_history_entries`] and, under the same
+    /// lock, fence the restored session `reserved` names at its fence.
+    ///
+    /// A `reserved` that names no restored session fences nothing.
+    ///
+    /// # Errors
+    /// Returns [`ConsentCodecError`] as the plain restore does.
+    pub fn restore_reserving(
+        &self,
+        timeline_id: TimelineId,
+        entries: &[ConsentHistoryEntry<'_>],
+        reserved: Option<&ConsentRevokedV1>,
+    ) -> Result<(), ConsentCodecError> {
         self.admit_restore(entries.len())?;
         let decoded = entries
             .iter()
@@ -1077,10 +1105,21 @@ impl ConsentAuthority {
         for event in decoded {
             apply_restored(&mut restored, (self.authority_id, timeline_id), event)?;
         }
+        if let Some(reserved) = reserved {
+            fence_if_present(&mut restored, timeline_id, reserved);
+        }
         *sessions = restored;
         drop(sessions);
         Ok(())
     }
+}
+
+fn fence_if_present(
+    restored: &mut ActiveConsentSessions,
+    timeline_id: TimelineId,
+    reserved: &ConsentRevokedV1,
+) {
+    fence_session(restored, timeline_id, reserved).ok();
 }
 
 fn apply_restored(
