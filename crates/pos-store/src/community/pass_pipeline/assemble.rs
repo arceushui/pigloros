@@ -25,7 +25,8 @@ use pos_core::community_lifecycle::{
 };
 use pos_core::{Hash, TimelineId};
 
-use self::scope::{ScopeBytesV1, ScopeFrameV1, ScopedRefsV1};
+pub(in crate::community) use self::scope::ScopeBytesV1;
+use self::scope::{ScopeFrameV1, ScopedRefsV1};
 use self::view::PassReadV1;
 use super::super::memory_domain::MemoryCommunityDomainV1;
 use super::super::observation::CommunityObservationSourcesV1;
@@ -136,6 +137,15 @@ pub struct CommunityAssembledPassV1<'a> {
 impl CommunityAssembledPassV1<'_> {
     /// Hand the run to `run`, which owns it for the call.
     pub fn with_run<R>(self, run: impl FnOnce(CommunityPassRunV1<'_>) -> R) -> R {
+        self.with_run_keeping_scope(run).0
+    }
+
+    /// [`Self::with_run`], also handing back the pass scope bytes the run
+    /// borrowed.
+    pub(in crate::community) fn with_run_keeping_scope<R>(
+        self,
+        run: impl FnOnce(CommunityPassRunV1<'_>) -> R,
+    ) -> (R, ScopeBytesV1) {
         let requests: Vec<CommunityWorkerRequestV1<'_>> = self
             .indices
             .iter()
@@ -147,7 +157,7 @@ impl CommunityAssembledPassV1<'_> {
                 limits: *limits,
             })
             .collect();
-        run(CommunityPassRunV1 {
+        let ran = run(CommunityPassRunV1 {
             plan: CommunityPassPlanInputV1 {
                 installation: self.installation,
                 view: self.read.view(),
@@ -169,7 +179,8 @@ impl CommunityAssembledPassV1<'_> {
                 },
                 control_operation_ids: self.control_operation_ids,
             },
-        })
+        });
+        (ran, self.bytes)
     }
 }
 

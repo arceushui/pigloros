@@ -13,7 +13,7 @@ use pos_core::{
     ids::{EntityId, EventId, TimelineId},
     EventStore, GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash,
     KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1,
-    OwnerIdV1, PublicKey, WallTime, APPEND_IDENTITY_RETENTION_MICROS,
+    OwnerIdV1, PublicKey,
 };
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rusqlite::Connection;
@@ -32,12 +32,9 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const MAIN: &str = "store.db";
 const OTHER_STORE: [u8; 20] = [8; 20];
 const KEY_A: [u8; 32] = [0x11; 32];
-const KEY_B: [u8; 32] = [0x22; 32];
-const KEY_C: [u8; 32] = [0x33; 32];
 const DIGEST_A: [u8; 32] = [0x44; 32];
 const DIGEST_B: [u8; 32] = [0x55; 32];
 const REFUSED: &str = "subject key staging was refused";
-const HORIZON: u64 = APPEND_IDENTITY_RETENTION_MICROS;
 
 fn owner(number: u128) -> String {
     format!("subject:{number:032x}")
@@ -214,7 +211,7 @@ fn staged_ids(records: &[SubjectKeyStagingRecordV1]) -> Vec<(String, u64)> {
 }
 
 #[test]
-fn receipts_are_looked_up_inserted_and_purged_inside_the_guarded_transaction() -> TestResult {
+fn receipts_are_looked_up_and_inserted_inside_the_guarded_transaction() -> TestResult {
     let (fixture, mut store) = opened()?;
     let stored = receipt(KEY_A, DIGEST_A);
     store.guarded(|binding| {
@@ -222,7 +219,7 @@ fn receipts_are_looked_up_inserted_and_purged_inside_the_guarded_transaction() -
             lookup_append_receipt(binding, &KEY_A, &DIGEST_A),
             Ok(SubjectAppendReceiptLookupV1::Absent)
         );
-        insert_append_receipt(binding, &stored, WallTime::from_micros(10))?;
+        insert_append_receipt(binding, &stored)?;
         assert_eq!(
             lookup_append_receipt(binding, &KEY_A, &DIGEST_A),
             Ok(SubjectAppendReceiptLookupV1::Duplicate(stored.event_id))
@@ -241,84 +238,13 @@ fn receipts_are_looked_up_inserted_and_purged_inside_the_guarded_transaction() -
         );
         // A second insert of the same key is refused, never replaced.
         assert_eq!(
-            insert_append_receipt(
-                binding,
-                &receipt(KEY_A, DIGEST_B),
-                WallTime::from_micros(10)
-            ),
+            insert_append_receipt(binding, &receipt(KEY_A, DIGEST_B)),
             Err(SubjectAppendReceiptRefusalV1::NotStored)
         );
         Ok::<_, SubjectAppendReceiptRefusalV1>(())
     })??;
     closed(store)?;
     drop(fixture);
-    Ok(())
-}
-
-#[test]
-fn a_purge_removes_exactly_the_receipts_whose_retention_has_ended() -> TestResult {
-    let (_fixture, mut store) = opened()?;
-    store.guarded(|binding| {
-        for (key, admitted) in [(KEY_A, 10), (KEY_B, 11), (KEY_C, HORIZON + 100)] {
-            insert_append_receipt(
-                binding,
-                &receipt(key, DIGEST_A),
-                WallTime::from_micros(admitted),
-            )?;
-        }
-        assert_eq!(
-            purge_expired_append_receipts(binding, WallTime::from_micros(HORIZON))?,
-            0,
-            "nothing has expired yet"
-        );
-        assert_eq!(
-            purge_expired_append_receipts(binding, WallTime::from_micros(HORIZON + 50))?,
-            2
-        );
-        Ok::<_, SubjectAppendReceiptRefusalV1>(())
-    })??;
-    store.guarded(|binding| {
-        for key in [KEY_A, KEY_B] {
-            assert_eq!(
-                lookup_append_receipt(binding, &key, &DIGEST_A),
-                Ok(SubjectAppendReceiptLookupV1::Absent),
-                "the purge committed"
-            );
-        }
-        assert!(matches!(
-            lookup_append_receipt(binding, &KEY_C, &DIGEST_A),
-            Ok(SubjectAppendReceiptLookupV1::Duplicate(_))
-        ));
-        Ok::<_, SubjectAppendReceiptRefusalV1>(())
-    })??;
-    Ok(())
-}
-
-#[test]
-fn a_purge_rolls_back_with_a_refused_guarded_operation() -> TestResult {
-    let (_fixture, mut store) = opened()?;
-    store.guarded(|binding| {
-        insert_append_receipt(
-            binding,
-            &receipt(KEY_A, DIGEST_A),
-            WallTime::from_micros(10),
-        )
-    })??;
-    let refused = store.guarded(|binding| {
-        assert_eq!(
-            purge_expired_append_receipts(binding, WallTime::from_micros(HORIZON + 50))?,
-            1
-        );
-        Err::<(), _>(SubjectAppendReceiptRefusalV1::NotStored)
-    })?;
-    assert_eq!(refused, Err(SubjectAppendReceiptRefusalV1::NotStored));
-    store.guarded(|binding| {
-        assert!(matches!(
-            lookup_append_receipt(binding, &KEY_A, &DIGEST_A),
-            Ok(SubjectAppendReceiptLookupV1::Duplicate(_))
-        ));
-        Ok::<_, SubjectAppendReceiptRefusalV1>(())
-    })??;
     Ok(())
 }
 
@@ -333,8 +259,8 @@ fn a_malformed_stored_receipt_is_refused_by_the_lookup() -> TestResult {
         );
         binding.store().conn.execute(
             "INSERT INTO subject_data_append_receipts
-             (operation_key, subject_owner_id, request_digest, event_id, expires_at)
-             VALUES (?1, ?2, ?3, ?4, 1)",
+             (operation_key, subject_owner_id, request_digest, event_id)
+             VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![KEY_A.to_vec(), owner(3), DIGEST_A.to_vec(), "U".repeat(26)],
         )?;
         assert_eq!(
@@ -355,7 +281,7 @@ fn a_malformed_stored_receipt_is_refused_by_the_lookup() -> TestResult {
 fn a_receipt_rolls_back_with_a_refused_guarded_operation() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let refused = store.guarded(|binding| {
-        insert_append_receipt(binding, &receipt(KEY_A, DIGEST_A), WallTime::from_micros(1))?;
+        insert_append_receipt(binding, &receipt(KEY_A, DIGEST_A))?;
         assert!(
             matches!(
                 lookup_append_receipt(binding, &KEY_A, &DIGEST_A),

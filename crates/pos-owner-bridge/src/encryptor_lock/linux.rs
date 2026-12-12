@@ -20,6 +20,8 @@ pub use subject_keys::{
 };
 
 const LOCK_NAME: &str = "pigloros.subject-encryptor.v1.lock";
+const LEAF_NAME: &str = "pigloros";
+const HOME_STATE_COMPONENTS: [&str; 2] = [".local", "state"];
 const FILE_FLAGS: OFlags = OFlags::RDWR.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -59,8 +61,33 @@ impl SubjectEncryptorLock {
     /// ownership, modes, links, filesystem, contention, changed path identity,
     /// or any filesystem failure. No supplied path or OS error escapes.
     pub fn acquire(test_directory: &Path) -> Result<Self, BridgeError> {
+        Self::acquire_beneath(test_directory, &[])
+    }
+
+    /// Acquire the lock in the XDG fallback directory `<home>/.local/state/pigloros`.
+    ///
+    /// `home` must be an existing absolute directory; its own symlinks are
+    /// followed as same-user authority. `.local`, `state` and the `pigloros`
+    /// leaf are each opened with `O_NOFOLLOW`, one component at a time, and a
+    /// missing component is created with mode 0700. A symlink at any of the
+    /// three is refused. The leaf and lock checks of [`Self::acquire`] apply.
+    /// The parents `.local` and `state` are only checked not to be symlinks
+    /// and to be directories; their owner and mode are not validated, only the
+    /// leaf's. Creation honours the process umask, so a mask that clears any
+    /// owner bit makes the created leaf fail the exact-0700 check and the
+    /// call fails closed.
+    ///
+    /// # Errors
+    /// Returns the closed `Unavailable(InterfaceUnavailable)` on the failures
+    /// listed for [`Self::acquire`] and on a symlinked or non-directory
+    /// component. No supplied path or OS error escapes.
+    pub fn acquire_under_home(home: &Path) -> Result<Self, BridgeError> {
+        Self::acquire_beneath(home, &HOME_STATE_COMPONENTS)
+    }
+
+    fn acquire_beneath(base: &Path, components: &[&str]) -> Result<Self, BridgeError> {
         nonce_ledger_support(HOST_TARGET_OS).and_then(|()| {
-            open_directory(test_directory)
+            open_directory(base, components)
                 .and_then(|directory| {
                     validate_directory(&directory)
                         .and_then(|()| {
@@ -83,10 +110,18 @@ impl SubjectEncryptorLock {
     }
 }
 
-fn open_directory(test_directory: &Path) -> io::Result<OwnedFd> {
-    enforce(test_directory.is_absolute())
-        .and_then(|()| fs::openat(CWD, test_directory, DIRECTORY_FLAGS, Mode::empty()))
-        .and_then(|base| open_or_create_directory_component(&base, "pigloros"))
+fn open_directory(base: &Path, components: &[&str]) -> io::Result<OwnedFd> {
+    enforce(base.is_absolute())
+        .and_then(|()| fs::openat(CWD, base, DIRECTORY_FLAGS, Mode::empty()))
+        .and_then(|base| {
+            components
+                .iter()
+                .copied()
+                .chain([LEAF_NAME])
+                .try_fold(base, |parent, name| {
+                    open_or_create_directory_component(&parent, name)
+                })
+        })
 }
 
 fn open_or_create_directory_component(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {

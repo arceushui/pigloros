@@ -8,19 +8,16 @@ use std::{
     path::Path,
 };
 
-use pos_core::{
-    ids::{EntityId, EventId, TimelineId},
-    WallTime, APPEND_IDENTITY_RETENTION_MICROS,
-};
+use pos_core::ids::{EntityId, EventId, TimelineId};
 use pos_crypto::subject_key::subject_owner_id;
 use rusqlite::{params, types::Value, Connection};
 use ulid::Ulid;
 
 use super::{
-    insert_subject_append_receipt, lookup_subject_append_receipt, persist_key,
-    purge_expired_subject_append_receipts, read_key_file, subject_append_request_digest, KeyIo,
-    KeyPersister, KeyReader, SubjectAppendMacKeyV1, SubjectAppendReceiptLookupV1,
-    SubjectAppendReceiptRefusalV1, SubjectAppendReceiptV1, APPEND_MAC_KEY_FILE_NAME,
+    insert_subject_append_receipt, lookup_subject_append_receipt, persist_key, read_key_file,
+    subject_append_request_digest, KeyIo, KeyPersister, KeyReader, SubjectAppendMacKeyV1,
+    SubjectAppendReceiptLookupV1, SubjectAppendReceiptRefusalV1, SubjectAppendReceiptV1,
+    APPEND_MAC_KEY_FILE_NAME,
 };
 use crate::sqlite::SqliteStore;
 
@@ -51,23 +48,22 @@ fn receipt(operation_key: [u8; 32], request_digest: [u8; 32]) -> SubjectAppendRe
     }
 }
 
-fn raw_insert(conn: &Connection, values: [Value; 5]) -> rusqlite::Result<usize> {
-    let [key, owner, digest, event, expires] = values;
+fn raw_insert(conn: &Connection, values: [Value; 4]) -> rusqlite::Result<usize> {
+    let [key, owner, digest, event] = values;
     conn.execute(
         "INSERT INTO subject_data_append_receipts
-         (operation_key, subject_owner_id, request_digest, event_id, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![key, owner, digest, event, expires],
+         (operation_key, subject_owner_id, request_digest, event_id)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![key, owner, digest, event],
     )
 }
 
-fn good_row(key: u8) -> [Value; 5] {
+fn good_row(key: u8) -> [Value; 4] {
     [
         Value::Blob(vec![key; 32]),
         Value::Text(format!("subject:{}", "ab".repeat(16))),
         Value::Blob(vec![9; 32]),
         Value::Text("01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
-        Value::Integer(7),
     ]
 }
 
@@ -117,16 +113,8 @@ fn a_read_only_open_creates_nothing_and_a_missing_table_is_unreadable() -> TestR
         Err(SubjectAppendReceiptRefusalV1::Unreadable)
     );
     assert_eq!(
-        insert_subject_append_receipt(
-            &store.conn,
-            &receipt(KEY_A, DIGEST_A),
-            WallTime::from_micros(1)
-        ),
+        insert_subject_append_receipt(&store.conn, &receipt(KEY_A, DIGEST_A)),
         Err(SubjectAppendReceiptRefusalV1::NotStored)
-    );
-    assert_eq!(
-        purge_expired_subject_append_receipts(&store.conn, WallTime::from_micros(1)),
-        Err(SubjectAppendReceiptRefusalV1::Unreadable)
     );
     Ok(())
 }
@@ -257,9 +245,6 @@ fn the_table_accepts_one_good_row_and_refuses_each_malformed_column() -> TestRes
             "lower-case event id",
         ),
         (3, Value::Blob(vec![b'A'; 26]), "blob event id"),
-        (4, Value::Text("seven".to_owned()), "text expiry"),
-        (4, Value::Blob(vec![7]), "blob expiry"),
-        (4, Value::Real(7.5), "real expiry"),
     ];
     for (column, value, label) in bad {
         let mut values = good_row(3);
@@ -279,7 +264,7 @@ fn a_lookup_is_absent_duplicate_or_a_conflict() -> TestResult {
         Ok(SubjectAppendReceiptLookupV1::Absent)
     );
     let stored = receipt(KEY_A, DIGEST_A);
-    insert_subject_append_receipt(&store.conn, &stored, WallTime::from_micros(5))?;
+    insert_subject_append_receipt(&store.conn, &stored)?;
     assert_eq!(
         lookup_subject_append_receipt(&store.conn, &KEY_A, &DIGEST_A),
         Ok(SubjectAppendReceiptLookupV1::Duplicate(stored.event_id))
@@ -345,39 +330,31 @@ fn a_matching_row_that_does_not_parse_is_malformed() -> TestResult {
 }
 
 #[test]
-fn an_insert_stores_the_owner_event_and_retention_expiry() -> TestResult {
+fn an_insert_stores_the_owner_and_the_event() -> TestResult {
     let directory = tempfile::tempdir()?;
     let store = open_store_in_transaction(directory.path())?;
     let stored = receipt(KEY_A, DIGEST_A);
-    insert_subject_append_receipt(&store.conn, &stored, WallTime::from_micros(1_000))?;
-    let (owner, digest, event, expires): (String, Vec<u8>, String, i64) = store.conn.query_row(
-        "SELECT subject_owner_id, request_digest, event_id, expires_at
+    insert_subject_append_receipt(&store.conn, &stored)?;
+    let (owner, digest, event): (String, Vec<u8>, String) = store.conn.query_row(
+        "SELECT subject_owner_id, request_digest, event_id
          FROM subject_data_append_receipts WHERE operation_key = ?1",
         params![KEY_A.as_slice()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     assert_eq!(owner, subject_owner_id(stored.subject)?);
     assert_eq!(digest, DIGEST_A);
     assert_eq!(event, stored.event_id.to_string());
-    assert_eq!(
-        u64::try_from(expires)?,
-        1_000 + APPEND_IDENTITY_RETENTION_MICROS
-    );
     Ok(())
 }
 
 #[test]
-fn an_insert_never_replaces_a_receipt_and_refuses_unbindable_requests() -> TestResult {
+fn an_insert_never_replaces_a_receipt_and_refuses_a_nil_subject() -> TestResult {
     let directory = tempfile::tempdir()?;
     let store = open_store_in_transaction(directory.path())?;
     let first = receipt(KEY_A, DIGEST_A);
-    insert_subject_append_receipt(&store.conn, &first, WallTime::from_micros(1))?;
+    insert_subject_append_receipt(&store.conn, &first)?;
     assert_eq!(
-        insert_subject_append_receipt(
-            &store.conn,
-            &receipt(KEY_A, DIGEST_B),
-            WallTime::from_micros(1)
-        ),
+        insert_subject_append_receipt(&store.conn, &receipt(KEY_A, DIGEST_B)),
         Err(SubjectAppendReceiptRefusalV1::NotStored)
     );
     assert_eq!(
@@ -391,17 +368,7 @@ fn an_insert_never_replaces_a_receipt_and_refuses_unbindable_requests() -> TestR
         ..receipt(KEY_B, DIGEST_A)
     };
     assert_eq!(
-        insert_subject_append_receipt(&store.conn, &nil, WallTime::from_micros(1)),
-        Err(SubjectAppendReceiptRefusalV1::InvalidRequest)
-    );
-    let past_unsigned_range = WallTime::from_micros(u64::MAX);
-    assert_eq!(
-        insert_subject_append_receipt(&store.conn, &receipt(KEY_B, DIGEST_A), past_unsigned_range),
-        Err(SubjectAppendReceiptRefusalV1::InvalidRequest)
-    );
-    let past_signed_range = WallTime::from_micros(u64::try_from(i64::MAX)?);
-    assert_eq!(
-        insert_subject_append_receipt(&store.conn, &receipt(KEY_B, DIGEST_A), past_signed_range),
+        insert_subject_append_receipt(&store.conn, &nil),
         Err(SubjectAppendReceiptRefusalV1::InvalidRequest)
     );
     assert_eq!(
@@ -422,11 +389,7 @@ fn a_lookup_and_an_insert_refuse_a_connection_in_autocommit_mode() -> TestResult
         Err(SubjectAppendReceiptRefusalV1::NotInTransaction)
     );
     assert_eq!(
-        insert_subject_append_receipt(
-            &store.conn,
-            &receipt(KEY_A, DIGEST_A),
-            WallTime::from_micros(1)
-        ),
+        insert_subject_append_receipt(&store.conn, &receipt(KEY_A, DIGEST_A)),
         Err(SubjectAppendReceiptRefusalV1::NotInTransaction)
     );
     assert_eq!(
@@ -439,53 +402,6 @@ fn a_lookup_and_an_insert_refuse_a_connection_in_autocommit_mode() -> TestResult
         lookup_subject_append_receipt(&store.conn, &KEY_A, &DIGEST_A),
         Ok(SubjectAppendReceiptLookupV1::Absent)
     );
-    Ok(())
-}
-
-#[test]
-fn a_purge_is_maintenance_that_runs_in_its_own_transaction() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let store = open_store(directory.path())?;
-    raw_insert(&store.conn, good_row(1))?;
-    assert!(store.conn.is_autocommit());
-    assert_eq!(
-        purge_expired_subject_append_receipts(&store.conn, WallTime::from_micros(8))?,
-        1,
-        "a purge needs no caller transaction"
-    );
-    assert_eq!(row_count(&store.conn)?, 0);
-    Ok(())
-}
-
-#[test]
-fn a_purge_removes_only_receipts_whose_retention_has_ended() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let store = open_store_in_transaction(directory.path())?;
-    let horizon = APPEND_IDENTITY_RETENTION_MICROS;
-    for (key, admitted) in [(1_u8, 10_u64), (2, 11), (3, 12)] {
-        insert_subject_append_receipt(
-            &store.conn,
-            &receipt([key; 32], DIGEST_A),
-            WallTime::from_micros(admitted),
-        )?;
-    }
-    assert_eq!(
-        purge_expired_subject_append_receipts(&store.conn, WallTime::from_micros(horizon + 9))?,
-        0,
-        "nothing expires before its horizon"
-    );
-    assert_eq!(
-        purge_expired_subject_append_receipts(&store.conn, WallTime::from_micros(horizon + 11))?,
-        2,
-        "a receipt expires at its horizon, inclusive"
-    );
-    assert_eq!(row_count(&store.conn)?, 1);
-    assert_eq!(
-        purge_expired_subject_append_receipts(&store.conn, WallTime::from_micros(u64::MAX))?,
-        1,
-        "an unrepresentable clock reading purges everything expirable"
-    );
-    assert_eq!(row_count(&store.conn)?, 0);
     Ok(())
 }
 
