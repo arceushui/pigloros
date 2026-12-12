@@ -1074,6 +1074,7 @@ pub(super) mod fake_exchange {
         SandboxProviderErrorCode, TerminalEvidenceCheck,
     };
     use pos_reference::selector::installation::authority::AdmittedSelectorProvider;
+    use pos_reference::selector::SelectorBoundaryError;
 
     use super::super::provider_death::ManagerIdentity;
     use super::super::released::Exchange;
@@ -1095,6 +1096,7 @@ pub(super) mod fake_exchange {
     type Revoke = dyn Fn(&ProviderRevocation, Duration) -> Result<GuestAcknowledgement, GuestRevocationError>
         + Send
         + Sync;
+    type Describe = dyn Fn() -> Result<Vec<u8>, SelectorBoundaryError> + Send + Sync;
 
     pub(in super::super) fn acknowledged(attempts: &[[u8; 16]]) -> GuestAcknowledgement {
         GuestAcknowledgement {
@@ -1109,6 +1111,7 @@ pub(super) mod fake_exchange {
         run: Box<Run>,
         cancel: Box<Cancel>,
         revoke: Box<Revoke>,
+        describe: Box<Describe>,
         written: Box<dyn Fn() + Send + Sync>,
         reports_sent: bool,
         acknowledges: bool,
@@ -1129,6 +1132,7 @@ pub(super) mod fake_exchange {
                 run: Box::new(run),
                 cancel: Box::new(|_| Err(GuestControlError::Refused(GuestRefusal::UnknownAttempt))),
                 revoke: Box::new(|_, _| Err(GuestRevocationError::Rejected)),
+                describe: Box::new(|| Err(SelectorBoundaryError::SelectorUnavailable)),
                 written: Box::new(|| {}),
                 reports_sent: true,
                 acknowledges: false,
@@ -1146,6 +1150,12 @@ pub(super) mod fake_exchange {
                 + 'static,
         ) -> Self {
             self.revoke = Box::new(revoke);
+            self
+        }
+
+        /// Answer every describe with `sdy1`.
+        pub(in super::super) fn describing(mut self, sdy1: Vec<u8>) -> Self {
+            self.describe = Box::new(move || Ok(sdy1.clone()));
             self
         }
 
@@ -1253,6 +1263,16 @@ pub(super) mod fake_exchange {
             timeout: Duration,
         ) -> Result<GuestAcknowledgement, GuestRevocationError> {
             (self.revoke)(revocation, timeout)
+        }
+
+        fn describe(
+            &self,
+            _: &AdmittedSandboxProvider,
+            _: [u8; 16],
+            _: [u8; 16],
+            _: Duration,
+        ) -> Result<Vec<u8>, SelectorBoundaryError> {
+            (self.describe)()
         }
     }
 

@@ -27,6 +27,7 @@ on:
       - scripts/test_check_qemu_closure_evidence.py
       - scripts/qemu_timeout_proof.py
       - scripts/test_qemu_timeout_proof.py
+      - scripts/generate_pmf1_golden_vectors.py
       - scripts/check_qemu_closure_workflow_policy.py
       - scripts/test_check_qemu_closure_workflow_policy.py
       - scripts/check_asan_ci_policy.py

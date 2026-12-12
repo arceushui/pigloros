@@ -75,12 +75,14 @@ use crate::hex::lower_hex;
 use crate::{MainProcess, TransientServiceUnitName};
 
 mod cancel;
+mod describe;
 mod input_failure;
 mod provider_death;
 mod qualified;
 mod released;
 mod revoke;
 
+pub(super) use self::describe::run_describe;
 use self::released::Exchange;
 
 /// The file the stager writes the SPX1 request to, and this mode reads.

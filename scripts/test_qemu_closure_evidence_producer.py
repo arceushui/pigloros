@@ -518,6 +518,17 @@ class ProducerShellTests(unittest.TestCase):
         ]), COLLECTOR)
         return (case / "recovery-reconcile").read_text()
 
+    def test_a_describe_that_fails_leaves_empty_records_and_its_status(self):
+        out = self.base / "out"
+        out.mkdir()
+        (self.base / "stage-fifo").touch()
+        self.shell.stub("pos-sandboxd-conformance", 'echo "describe refused" >&2\nexit 7')
+        self.shell.out(f'cd "{out}"; capture_describe "{out}" "{self.base}" 1', COLLECTOR)
+        self.assertEqual((out / "describe-status").read_text(), "7\n")
+        self.assertEqual((out / "describe-stderr").read_text(), "describe refused\n")
+        self.assertEqual((out / "sdy1").read_bytes(), b"")
+        self.assertEqual((out / "spm1").read_bytes(), b"")
+
     def test_provider_death_recovery_fails_closed_when_the_runtime_reports_nothing(self):
         self.assertEqual(self.recovery_reconcile(""), "1\n")
 
@@ -588,6 +599,9 @@ class ProducerShellTests(unittest.TestCase):
 
         # The stager reports the installed path, holds until its control FIFO closes, unstages.
         log("pos-sandboxd-conformance",
+            'if [[ $1 == describe ]]; then\n'
+            f'printf "sdy1 bytes" >"$2/sdy1"; printf "spm1 bytes" >"$2/spm1"; printf "describe\\tcaptured\\n"\n'
+            'exit 0\nfi\n'
             f'printf "staged\\t{installed}\\n"\ncat >/dev/null\nprintf "unstaged\\n"')
         log("sha256sum", 'printf "%s  %s\\n" "$(printf %064d 7)" "$1"')
         log("readelf", 'printf "ELF Header:\\n  Type:  EXEC\\n"')
@@ -608,7 +622,12 @@ class ProducerShellTests(unittest.TestCase):
         case = out / "daemon" / "start"
         recorded = {path.name for path in case.iterdir()}
         # Every file the checker's inventory expects after a successful stage is written.
-        self.assertEqual(recorded, checker.DAEMON_STAGE_FILES | checker.DAEMON_RUNTIME_FILES)
+        self.assertEqual(recorded, checker.DAEMON_STAGE_FILES | checker.DAEMON_RUNTIME_FILES
+                         | checker.DESCRIBE_FILES)
+        self.assertEqual((case / "sdy1").read_bytes(), b"sdy1 bytes")
+        self.assertEqual((case / "spm1").read_bytes(), b"spm1 bytes")
+        self.assertEqual((case / "describe-report").read_text(), "describe\tcaptured\n")
+        self.assertEqual((case / "describe-status").read_text(), "0\n")
         self.assertEqual((case / "start-stderr").read_text(), "start-stderr line\n")
         stage = next(line for line in calls.read_text().splitlines()
                      if line.startswith("pos-sandboxd-conformance stage"))
@@ -650,6 +669,11 @@ class ProducerShellTests(unittest.TestCase):
         start = next(i for i, step in enumerate(steps) if step.startswith("systemd-run"))
         self.assertTrue(steps[start + 1].startswith("systemctl show"), steps)
         self.assertTrue(steps[start + 2].startswith("journalctl --sync"), steps)
+        lines = calls.read_text().splitlines()
+        described = [n for n, line in enumerate(lines) if line.startswith("pos-sandboxd-conformance describe")]
+        self.assertEqual(len(described), 1)
+        self.assertRegex(lines[described[0]], r"^pos-sandboxd-conformance describe \S+ 1$")
+        self.assertLess(next(n for n, line in enumerate(lines) if line.startswith("systemd-run")), described[0])
         # The runtime root is removed again.
         self.assertFalse((self.base / "run-pigloros").exists())
 
