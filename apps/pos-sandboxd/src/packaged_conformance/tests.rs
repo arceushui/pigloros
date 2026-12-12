@@ -5,8 +5,8 @@ use std::os::unix::ffi::OsStringExt as _;
 
 use super::{
     concurrent_attempts, describe, exercise, exit_status, release, removal_line, report_line, run,
-    runtime, ConformanceCase, ConformanceError, ImageActivationError, Release, SynchronousMode,
-    SystemdAttemptRegistryError,
+    runtime, ConformanceCase, ConformanceError, ImageActivationError, Mode, Release,
+    SynchronousMode, SystemdAttemptRegistryError,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -360,6 +360,16 @@ fn the_runtime_has_a_time_driver() -> TestResult {
 fn endpoint_recovery_without_arguments_asks_the_production_recovery() {
     let outcome = SynchronousMode::RecoverEndpoints.run(&[], io::empty(), &mut Vec::new());
     assert!(matches!(outcome, Err(ConformanceError::RuntimeRecovery(_))));
+}
+
+#[test]
+fn the_describe_mode_is_chosen_by_its_name_and_checks_its_arguments() {
+    assert_eq!(
+        Mode::select(&["describe".into()]),
+        Some(Mode::Synchronous(SynchronousMode::Describe))
+    );
+    let outcome = SynchronousMode::Describe.run(&[], io::empty(), &mut Vec::new());
+    assert!(matches!(outcome, Err(ConformanceError::DescribeUsage)));
 }
 
 #[test]

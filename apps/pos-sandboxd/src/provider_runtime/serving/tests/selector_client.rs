@@ -48,12 +48,13 @@ fn status_is_proved(
     client: &GuestProviderClient,
     provider: &AdmittedSandboxProvider,
 ) -> TestResult {
-    Ok(client.describe(
+    client.describe(
         provider,
         identity_of("status request"),
         identity_of("status nonce"),
         LIMIT,
-    )?)
+    )?;
+    Ok(())
 }
 
 /// SCQ1 and SRQ1 for an attempt the provider never saw: SPE1 `15`.
