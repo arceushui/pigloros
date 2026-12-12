@@ -4065,6 +4065,16 @@ impl ErasureForkPersistencePortV1 for MemoryStore {
     ) -> Result<Option<ErasureForkRecoveryV1>, ErasureErrorV1> {
         self.recover_fork_admission_impl(operation, successor_inventory)
     }
+
+    fn fork_admission_child(
+        &self,
+        operation: ErasureReferenceV1,
+    ) -> Result<Option<TimelineId>, ErasureErrorV1> {
+        Ok(self
+            .erasure_fork_admissions
+            .get(&operation)
+            .map(|result| result.child().id))
+    }
 }
 
 impl MemoryStore {
