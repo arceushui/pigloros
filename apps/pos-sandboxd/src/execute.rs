@@ -1016,8 +1016,12 @@ where
         deadline: Instant::now() + watchdog,
         call: watchdog.clamp(MIN_TERMINATION_CALL, MAX_TERMINATION_CALL),
     };
+    #[cfg(feature = "test-support")]
+    crate::report_release_step(unit.as_str(), "submitting");
     let (started, cgroup, evidence, anchored, requested) =
         submit_anchored(host, &attempt, request, bounds, watchdog, guard).await?;
+    #[cfg(feature = "test-support")]
+    crate::report_release_step(unit.as_str(), "started and anchored");
     let timed = pre_release_timed::<H>(&attempt, &evidence);
     let active = ActiveAttempt::record(attempt, anchored.release, requested);
     let bound = bind_planned(planned);
@@ -1030,6 +1034,11 @@ where
         readback_of(&bound),
     )
     .await;
+    #[cfg(feature = "test-support")]
+    crate::report_release_step(
+        unit.as_str(),
+        &format!("release done refused={}", refused.is_some()),
+    );
     let bounds = anchored.bounds;
     if let Some(error) = refused {
         let aborted = abort(

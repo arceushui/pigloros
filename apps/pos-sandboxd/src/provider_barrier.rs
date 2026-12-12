@@ -365,11 +365,17 @@ where
         let binding = self
             .check
             .binding(self.admitted, self.deadline_monotonic_ns, |root| {
+                #[cfg(feature = "test-support")]
+                self.step("authority and root rechecked");
                 self.observed_again(root)
             })?;
+        #[cfg(feature = "test-support")]
+        self.step("observed again");
         // The identity is read last, so nothing slower than the read itself
         // separates it from the signing.
         self.unit_unchanged()?;
+        #[cfg(feature = "test-support")]
+        self.step("identity unchanged");
         remaining_until(self.deadline).map_err(|_| RecheckRefusal::Expired)?;
         Ok(binding)
     }
@@ -386,7 +392,11 @@ where
     fn launcher_then_frozen(&self, ready1_digest: [u8; 32]) -> Result<(), RecheckRefusal> {
         verify_launcher(&self.launcher.file, &self.launcher.facts)
             .map_err(|_| RecheckRefusal::UnitChanged)?;
+        #[cfg(feature = "test-support")]
+        self.step("launcher verified");
         let root = (self.check.root)().map_err(RecheckRefusal::Root)?;
+        #[cfg(feature = "test-support")]
+        self.step("root rechecked");
         let observed = self
             .observe(&root)
             .and_then(|observed| {
@@ -404,7 +414,15 @@ where
             })
             .map_err(RecheckRefusal::FirstObservation)?;
         *self.frozen.borrow_mut() = Some(observed);
+        #[cfg(feature = "test-support")]
+        self.step("observed and frozen");
         Ok(())
+    }
+
+    /// A `release timing:` line for this attempt's unit.
+    #[cfg(feature = "test-support")]
+    fn step(&self, step: &str) {
+        crate::report_release_step(self.unit_name.as_str(), step);
     }
 
     /// Observe again, by the same procedure, and require the frozen
@@ -461,6 +479,8 @@ where
     ) -> Result<ReleaseBinding, ReleaseBarrierError> {
         // KOE1 status 2 also binds an accepted ReadyV1 when a recheck fails.
         *self.ready.borrow_mut() = Some(ready.clone());
+        #[cfg(feature = "test-support")]
+        crate::report_release_step(self.unit_name.as_str(), "ready accepted");
         self.rechecked(ready.digest).map_err(|refusal| {
             *self.refusal.borrow_mut() = Some(self.check.cancelled_or(refusal));
             ReleaseBarrierError::Recheck
@@ -938,8 +958,12 @@ where
             self.identity.invocation_id(attempt.unit_name()),
         )
         .await?;
+        #[cfg(feature = "test-support")]
+        crate::report_release_step(attempt.unit_name().as_str(), "identity read");
         let (held_launcher, adapter) =
             tokio::task::block_in_place(|| hold_launcher_and_adapter(main_pid, &self.admitted))?;
+        #[cfg(feature = "test-support")]
+        crate::report_release_step(attempt.unit_name().as_str(), "launcher held");
         let launcher = held_launcher.identity;
         let expected = self.expected(invocation, launcher, adapter);
         let (_, deadline_monotonic_ns) = release_window(attempt.deadline())?;

@@ -856,3 +856,16 @@ fn report(message: &str) {
     use std::io::Write;
     writeln!(std::io::stderr(), "{message}").ok();
 }
+
+/// One `release timing:` line: the attempt `unit` reached `step` at this
+/// `CLOCK_MONOTONIC` time, the clock of the journal's monotonic timestamps,
+/// so the steps of concurrent attempts can be put in one order.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+fn report_release_step(unit: &str, step: &str) {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    report(&format!(
+        "release timing: unit {unit} {step} at {}.{:06}",
+        now.tv_sec,
+        now.tv_nsec / 1_000
+    ));
+}
