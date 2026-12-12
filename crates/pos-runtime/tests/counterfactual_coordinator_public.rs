@@ -965,7 +965,7 @@ impl Stager {
             generation: inputs.generation(),
             tick: inputs.tick(),
             interventions: inputs
-                .interventions()
+                .effective_interventions()
                 .iter()
                 .map(|intervention| intervention.intervention_id)
                 .collect(),
