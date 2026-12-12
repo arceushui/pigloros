@@ -114,10 +114,11 @@ impl MemoryCommunityDomainV1 {
     ///
     /// # Errors
     /// The annotation plan's, the recording's and the Seal's refusals,
-    /// `EvidenceUnavailable` for a refused metadata decision or a Timeline
-    /// with no agreed head, `InvalidBinding` for a host progress record that
-    /// does not decode and for a head ref the Commit's records do not mint,
-    /// and the Commit builder's refusals.
+    /// `EvidenceUnavailable` for a refused metadata decision, `InvalidBinding`
+    /// for a head ref the Commit's records do not mint (including the
+    /// current head ref of a Timeline with no agreed head) and the Commit
+    /// builder's refusals. The batch and the view are not checked against the
+    /// pass here: staging the Commit refuses them.
     pub fn assemble_commit<'a>(
         &self,
         seal: &'static AuthorityTrustRootSealV1,
@@ -181,7 +182,7 @@ impl MemoryCommunityDomainV1 {
             .as_ref()
             .map(CommunityAnnotationRecordsV1::charge)
             .unwrap_or_default();
-        host_tick(finish).map(|host_tick| CommunityCommitEffectsV1 {
+        Ok(CommunityCommitEffectsV1 {
             graph: finish.candidate().graph_counts(),
             additions: charged(finish.candidate().seal_candidate().additions, charge),
             annotations: charge.nodes,
@@ -189,7 +190,7 @@ impl MemoryCommunityDomainV1 {
             observation: supplied.observation,
             scope_rows: supplied.scope_rows.clone(),
             head_ref,
-            host_tick,
+            host_tick: host_tick(finish),
         })
     }
 
@@ -207,27 +208,32 @@ impl MemoryCommunityDomainV1 {
         supplied: &CommunityFinishCommitSuppliedV1<'_>,
     ) -> Result<CommunityMaterializationReferenceV1, Error> {
         let input = finish.seal_input();
-        let record = self
-            .pass_record(input.timeline, input.reservation_operation_id)
-            .ok_or(Error::InvalidBinding)?;
+        let record = self.pass_record(input.timeline, input.reservation_operation_id);
         let metadata = supplied
             .authority
             .metadata
             .ok_or(Error::EvidenceUnavailable)?;
-        let facts = self.commit_facts(
-            &record.reserved,
-            (
-                sealed.result_digest,
-                finish.candidate().seal_candidate().candidate_head_digest,
-                sealed.dependency_bundle_digest,
-            ),
-            (&supplied.authority, supplied.view, metadata.row),
-        );
-        let records = build_commit_records(seal, &facts, batch.records(), names)?;
+        let records = record
+            .map(|record| {
+                self.commit_facts(
+                    &record.reserved,
+                    (
+                        sealed.result_digest,
+                        finish.candidate().seal_candidate().candidate_head_digest,
+                        sealed.dependency_bundle_digest,
+                    ),
+                    (&supplied.authority, supplied.view, metadata.row),
+                )
+            })
+            .map(|facts| build_commit_records(seal, &facts, batch.records(), names))
+            .transpose()?;
         let current = self
             .agreed_view(input.timeline)
             .map(|selected| selected.head_ref);
-        expected_head_ref(progress, record, (&records, current)).ok_or(Error::InvalidBinding)
+        record
+            .zip(records)
+            .and_then(|(record, records)| expected_head_ref(progress, record, (&records, current)))
+            .ok_or(Error::InvalidBinding)
     }
 }
 
@@ -244,11 +250,13 @@ const fn charged(
     }
 }
 
-/// The host Tick of the candidate's host progress.
-fn host_tick(finish: &CommunityFinishCandidateV1<'_>) -> Result<u64, Error> {
+/// The host Tick of the candidate's host progress, which the candidate
+/// builder already decoded.
+fn host_tick(finish: &CommunityFinishCandidateV1<'_>) -> u64 {
     CommunityHostProgressV1::from_canonical_cbor(finish.candidate().host_progress())
-        .map(|host| host.host_tick().unwrap_or_default())
-        .map_err(|_| Error::InvalidBinding)
+        .ok()
+        .and_then(|host| host.host_tick())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
