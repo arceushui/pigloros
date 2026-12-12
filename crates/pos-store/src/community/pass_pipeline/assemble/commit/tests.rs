@@ -1,0 +1,365 @@
+//! The Commit's call over a real Reserved pass and its candidate.
+
+use pos_core::community_lifecycle::{
+    CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
+    CommunityClockBoundV1, CommunityClockLatchV1, CommunityCurrentViewInputV1,
+    CommunityCurrentViewV1, CommunityDecisionRowV1, CommunityLifecycleErrorV1 as Error,
+    CommunityMaterializationReferenceV1, CommunityMemberProgressV1, CommunityMemberSlotsV1,
+    CommunityRecordKindsV1, CommunitySharedCountsV1, CommunityTrustViewRowV1,
+};
+use pos_core::{AuthorityTrustRootSealV1, Hash};
+use zeroize::Zeroizing;
+
+use super::super::candidate::tests::{finishing, omissions_at, supplied, ITEMS};
+use super::super::candidate::CommunityFinishMemberSuppliedV1;
+use super::super::tests::{member_digests, REQUEST};
+use super::{CommunityFinishCandidateV1, CommunityFinishCommitSuppliedV1, CommunityFinishCommitV1};
+use crate::community::extractor::CommunityArtifactBatchV1;
+use crate::community::pass_candidate::CommunityCandidateRecordV1;
+use crate::community::pass_publish::tests::{publication, OPERATION};
+use crate::community::protection::{
+    CommunityArtifactProtectorV1, CommunityProtectedRecordV1, CommunityProtectionCohortV1,
+    CommunityRecordEvidenceV1,
+};
+use crate::community::{
+    CommunityCommitAuthorityV1, CommunityCommitMetadataV1, CommunityPassRunFactsV1,
+    CommunityQuarantineContextV1, MemoryCommunityDomainV1,
+};
+use crate::community_initialization_fixture::{hash, target, Fallible, HORIZON};
+
+type TestResult = Fallible<()>;
+
+const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition_root();
+
+fn row(byte: u8) -> CommunityDecisionRowV1 {
+    CommunityDecisionRowV1 {
+        decision_digest: hash(byte),
+        request_digest: hash(byte + 1),
+        leaf_grant_id: hash(byte + 2),
+        authority_timeline: target(),
+        head_seq: u64::from(byte),
+        revocation_epoch: 1,
+        policy_revision: hash(byte + 3),
+    }
+}
+
+fn authority(metadata: bool) -> CommunityCommitAuthorityV1 {
+    CommunityCommitAuthorityV1 {
+        execute_rows: vec![row(40)],
+        source_rows: vec![row(10)],
+        metadata: metadata.then(|| CommunityCommitMetadataV1 {
+            row: row(30),
+            expires_at_micros: 300,
+        }),
+        recipient_identity_digest: hash(74),
+        clock_bound: CommunityClockBoundV1 {
+            reservation_id: 1,
+            reservation_sample_micros: 100,
+            decision_bound_micros: 200,
+        },
+    }
+}
+
+fn run_facts() -> CommunityPassRunFactsV1 {
+    CommunityPassRunFactsV1 {
+        timeline: target(),
+        reservation_operation_id: OPERATION,
+        generation: [2; 16],
+        selected_head: hash(1),
+        quote: Zeroizing::new(b"quote".to_vec()),
+        scope_binding: Zeroizing::new(b"scope".to_vec()),
+        provenance: Zeroizing::new(b"provenance".to_vec()),
+        members: Vec::new(),
+    }
+}
+
+fn view_of(domain: &MemoryCommunityDomainV1) -> Fallible<CommunityCurrentViewV1> {
+    let selected = domain.agreed_view(target()).copied().ok_or("a view")?;
+    Ok(CommunityCurrentViewV1::new(CommunityCurrentViewInputV1 {
+        store_incarnation: domain.store_incarnation(),
+        timeline: target(),
+        generation: [2; 16],
+        inventory_generation: 0,
+        frontier: selected.frontier,
+        selected_head: Some(selected.head_ref),
+        scope_rows: Vec::new(),
+        authority_rows: Vec::new(),
+        trust_rows: vec![CommunityTrustViewRowV1 {
+            scope: "pigloros.trust".to_owned(),
+            plugin_id: "pigloros.plugin".to_owned(),
+            policy_digest: hash(0x21),
+            policy_floor: 0,
+            release_floor: 0,
+            highest_trusted_utc_second: 0,
+            active_manifest_digest: hash(0x22),
+            active_release_digest: hash(0x23),
+        }],
+        key_rows: Vec::new(),
+        clock_latch: CommunityClockLatchV1 {
+            overrun_count: 0,
+            latched: false,
+        },
+    })?)
+}
+
+/// One protected record per candidate record and one for the recording, of
+/// the kinds the candidate gives them.
+fn batch_of(
+    domain: &MemoryCommunityDomainV1,
+    finish: &CommunityFinishCandidateV1<'_>,
+) -> Fallible<CommunityArtifactBatchV1> {
+    let recording = finish.recording(domain)?;
+    let kinds: Vec<CommunityArtifactKindV1> = finish
+        .candidate()
+        .records()
+        .chain([&recording])
+        .map(CommunityCandidateRecordV1::kind)
+        .collect();
+    let pass_key = domain
+        .pass_record(target(), OPERATION)
+        .ok_or("a record")?
+        .reserved
+        .reservation
+        .pass_key;
+    let allowed = kinds
+        .iter()
+        .fold(CommunityRecordKindsV1::empty(), |set, kind| set.with(*kind));
+    let mut protector = CommunityArtifactProtectorV1::provision(
+        &SEAL,
+        CommunityProtectionCohortV1 {
+            parent_operation: CommunityArtifactOperationV1::Pass(pass_key),
+            timeline: target(),
+            generation: pass_key.generation(),
+            purpose: CommunityArtifactPurposeV1::ExecutionState,
+            scope_set_digest: hash(40),
+            scope_cover_digest: hash(41),
+            evidence_not_after_micros: HORIZON,
+            allowed_record_kinds: allowed,
+            member_slots: CommunityMemberSlotsV1::empty(),
+            authority_request_digest: hash(42),
+        },
+    )?;
+    let evidence = CommunityRecordEvidenceV1 {
+        owner_binding_digest: hash(43),
+        host_provenance_digest: hash(44),
+        children: &[],
+    };
+    let records = kinds
+        .iter()
+        .zip(0_u8..)
+        .map(|(kind, at)| protector.protect(*kind, &[at], evidence))
+        .collect::<Result<Vec<CommunityProtectedRecordV1>, _>>()?;
+    Ok(CommunityArtifactBatchV1::assembled_for_test(
+        (target(), pass_key.generation()),
+        records,
+        None,
+        Vec::new(),
+    ))
+}
+
+/// The first roster member's CSR1 among the candidate's records.
+fn first_revision(
+    domain: &MemoryCommunityDomainV1,
+    finish: &CommunityFinishCandidateV1<'_>,
+) -> Fallible<usize> {
+    let first = member_digests(domain)?[0];
+    let digest = finish
+        .candidate()
+        .member_progress()
+        .filter_map(|(_, bytes)| CommunityMemberProgressV1::from_canonical_cbor(bytes).ok())
+        .map(|progress| *progress.as_input())
+        .find(|progress| progress.member_binding_digest == first)
+        .ok_or("a progress")?
+        .state_revision_digest;
+    finish
+        .candidate()
+        .records()
+        .position(|record| record.magic() == *b"CSR1" && record.logical_digest() == digest)
+        .ok_or_else(|| "a revision".into())
+}
+
+fn assert_minted(
+    head_ref: CommunityMaterializationReferenceV1,
+    record: &CommunityProtectedRecordV1,
+) {
+    let fields = record.registration().fields();
+    assert_eq!(head_ref.owner_reference, fields.owner_reference);
+    assert_eq!(head_ref.artifact_class, fields.artifact_class);
+    assert_eq!(head_ref.object_address, record.object_address());
+    assert_eq!(head_ref.artifact_digest, fields.artifact_digest);
+    assert_eq!(
+        head_ref.registration_address,
+        record.registration().address()
+    );
+    assert_ne!(head_ref.attestation_address, Hash::zero());
+}
+
+/// What the host holds besides the finish: the batch, the Run's facts and
+/// the view.
+struct Prepared {
+    batch: CommunityArtifactBatchV1,
+    run: CommunityPassRunFactsV1,
+    view: CommunityCurrentViewV1,
+}
+
+fn prepared(
+    domain: &MemoryCommunityDomainV1,
+    finish: &CommunityFinishCandidateV1<'_>,
+) -> Fallible<Prepared> {
+    Ok(Prepared {
+        batch: batch_of(domain, finish)?,
+        run: run_facts(),
+        view: view_of(domain)?,
+    })
+}
+
+fn assemble_over<'a>(
+    domain: &MemoryCommunityDomainV1,
+    finish: &'a CommunityFinishCandidateV1<'a>,
+    (host, context, metadata): (&'a Prepared, CommunityQuarantineContextV1<'a>, bool),
+) -> Result<CommunityFinishCommitV1<'a>, Error> {
+    domain.assemble_commit(
+        &SEAL,
+        finish,
+        (
+            &host.batch,
+            CommunityFinishCommitSuppliedV1 {
+                context,
+                run: &host.run,
+                view: &host.view,
+                copies: &[],
+                authority: authority(metadata),
+                closure: vec![hash(0x91)],
+                observation: None,
+                scope_rows: vec![(hash(0x92), Vec::new())],
+                writer_time_micros: 150,
+            },
+        ),
+    )
+}
+
+fn annotate(members: &mut [CommunityFinishMemberSuppliedV1<'_>], annotated: bool) {
+    for member in members.iter_mut().filter(|_| annotated) {
+        member.omissions = omissions_at(member.roster_index);
+        member.annotations = &ITEMS[member.roster_index];
+    }
+}
+
+/// Assemble the Commit's call over the finish and run `check` over it.
+fn committing(
+    annotated: bool,
+    check: impl FnOnce(
+        &MemoryCommunityDomainV1,
+        (&CommunityFinishCandidateV1<'_>, &CommunityArtifactBatchV1),
+        &CommunityFinishCommitV1<'_>,
+    ) -> TestResult,
+) -> TestResult {
+    finishing(|case, parts, steps| {
+        let mut members = parts.members(steps);
+        annotate(&mut members, annotated);
+        let context = publication(&case.profile, &case.policy).context;
+        let domain = &case.domain.world.domain;
+        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        let host = prepared(domain, &finish)?;
+        let commit = assemble_over(domain, &finish, (&host, context, true))?;
+        check(domain, (&finish, &host.batch), &commit)
+    })
+}
+
+#[test]
+fn the_effects_are_read_off_the_candidate_and_the_head_ref_off_the_records() -> TestResult {
+    committing(false, |domain, (finish, batch), commit| {
+        let effects = commit.effects();
+        let sealed = finish.seal_input().candidate;
+        assert_eq!(effects.graph, finish.candidate().graph_counts());
+        let counts = |shared: CommunitySharedCountsV1| {
+            (
+                shared.nodes,
+                shared.edges,
+                shared.declared_inputs,
+                shared.encoded_record_bytes,
+            )
+        };
+        assert_eq!(counts(effects.additions), counts(sealed.additions));
+        assert_eq!(effects.annotations, 0);
+        assert_eq!(effects.host_tick, REQUEST.tick);
+        assert_eq!(effects.closure, vec![hash(0x91)]);
+        assert!(effects.observation.is_none());
+        let rows: Vec<(Hash, usize)> = effects
+            .scope_rows
+            .iter()
+            .map(|(digest, members)| (*digest, members.len()))
+            .collect();
+        assert_eq!(rows, vec![(hash(0x92), 0)]);
+        let at = first_revision(domain, finish)?;
+        assert_minted(effects.head_ref, &batch.records()[at]);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_retained_annotation_is_charged_to_the_additions() -> TestResult {
+    committing(true, |domain, (finish, _), commit| {
+        let input = finish.seal_input();
+        let charge = domain
+            .plan_annotations(&input)?
+            .records
+            .ok_or("annotation records")?
+            .charge();
+        let (effects, base) = (commit.effects(), input.candidate.additions);
+        assert_eq!(effects.annotations, 1);
+        assert_eq!(effects.additions.nodes, base.nodes + 1);
+        assert_eq!(effects.additions.edges, base.edges + charge.edges);
+        assert_eq!(
+            effects.additions.encoded_record_bytes,
+            base.encoded_record_bytes + charge.bytes
+        );
+        assert!(charge.bytes > 0);
+        assert_eq!(effects.additions.declared_inputs, base.declared_inputs);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_call_carries_the_records_the_candidate_and_the_host_fixed() -> TestResult {
+    committing(false, |_, (finish, batch), commit| {
+        let call = commit.finish();
+        let candidate = finish.candidate();
+        let plaintexts = call.plaintexts;
+        assert_eq!(plaintexts.quote, b"quote");
+        assert_eq!(plaintexts.scope_binding, b"scope");
+        assert_eq!(plaintexts.provenance, b"provenance");
+        assert_eq!(plaintexts.graph_root, candidate.graph_root());
+        assert_eq!(plaintexts.host_progress, candidate.host_progress());
+        assert_eq!(plaintexts.selected_head, candidate.selected_head());
+        let progress: Vec<&[u8]> = candidate
+            .member_progress()
+            .map(|(_, bytes)| bytes)
+            .collect();
+        assert_eq!(plaintexts.member_progress, progress.as_slice());
+        assert_eq!(call.batch.records().len(), batch.records().len());
+        assert_eq!(call.names.len(), batch.records().len());
+        assert_eq!(call.writer_time_micros, 150);
+        assert!(call.copies.is_empty());
+        assert_eq!(call.authority.recipient_identity_digest, hash(74));
+        assert_eq!(
+            call.seal.candidate.graph_counts,
+            finish.candidate().graph_counts()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_refused_metadata_decision_is_unavailable() -> TestResult {
+    finishing(|case, parts, steps| {
+        let members = parts.members(steps);
+        let context = publication(&case.profile, &case.policy).context;
+        let domain = &case.domain.world.domain;
+        let finish = domain.assemble_finish(&supplied(parts, &members, &[]))?;
+        let host = prepared(domain, &finish)?;
+        let refused = assemble_over(domain, &finish, (&host, context, false));
+        assert_eq!(refused.err(), Some(Error::EvidenceUnavailable));
+        Ok(())
+    })
+}
