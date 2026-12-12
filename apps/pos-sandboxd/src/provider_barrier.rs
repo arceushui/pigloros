@@ -461,6 +461,8 @@ where
     ) -> Result<ReleaseBinding, ReleaseBarrierError> {
         // KOE1 status 2 also binds an accepted ReadyV1 when a recheck fails.
         *self.ready.borrow_mut() = Some(ready.clone());
+        #[cfg(feature = "test-support")]
+        crate::report_release_step(self.unit_name.as_str(), "ready accepted");
         self.rechecked(ready.digest).map_err(|refusal| {
             *self.refusal.borrow_mut() = Some(self.check.cancelled_or(refusal));
             ReleaseBarrierError::Recheck
@@ -938,8 +940,12 @@ where
             self.identity.invocation_id(attempt.unit_name()),
         )
         .await?;
+        #[cfg(feature = "test-support")]
+        crate::report_release_step(attempt.unit_name().as_str(), "identity read");
         let (held_launcher, adapter) =
             tokio::task::block_in_place(|| hold_launcher_and_adapter(main_pid, &self.admitted))?;
+        #[cfg(feature = "test-support")]
+        crate::report_release_step(attempt.unit_name().as_str(), "launcher held");
         let launcher = held_launcher.identity;
         let expected = self.expected(invocation, launcher, adapter);
         let (_, deadline_monotonic_ns) = release_window(attempt.deadline())?;
