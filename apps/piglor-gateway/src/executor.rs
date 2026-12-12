@@ -35,8 +35,8 @@ use pos_core::{
     OwnTracksIngressStore,
 };
 use pos_runtime::{
-    ErasureExecutionHostV1, ErasureHostStatusV1, HumanActionAdmissionErrorV1, HumanActionReceiptV1,
-    PluginRegistry,
+    ErasureExecutionHostV1, ErasureHostStatusV1, ErasureReadSenderV1, HumanActionAdmissionErrorV1,
+    HumanActionReceiptV1, PluginRegistry,
 };
 use pos_store::{
     ForkAdmissionAuthoritySessionV1, ForkDeliveryClaimOutcomeV1, ForkDeliveryClaimV1,
@@ -60,6 +60,7 @@ mod action_admission;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` in lib.rs.
 pub mod consent_history;
+mod consent_read;
 
 use action_admission::GatewayActionAdmission;
 use consent_history::{ConsentCatchUp, ConsentHistoryCommand};
@@ -99,6 +100,8 @@ macro_rules! submit {
     }};
 }
 
+#[cfg(all(target_os = "linux", test))]
+pub mod consent_revocation;
 pub mod decision_preview;
 pub mod erasure;
 pub mod projection;
@@ -505,6 +508,7 @@ enum Command {
         permit: ConsentAppendPermit,
         maximum: u64,
         reservation: ConsentRevocationReservation,
+        authority: ConsentAuthority,
         reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
     },
     #[cfg(test)]
@@ -768,10 +772,28 @@ impl ExecutorStore {
         host_operation: impl FnOnce(&mut ErasureExecutionHostV1) -> Result<T, ErasureHostErrorV1>,
         store_operation: impl FnOnce(&mut dyn EventStore) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
+        self.execute_mapped(host_operation, store_operation, host_error_to_core)
+    }
+
+    /// [`Self::execute`] for a host read inside the fenced consent snapshot.
+    fn execute_fenced<T>(
+        &mut self,
+        host_operation: impl FnOnce(&mut ErasureExecutionHostV1) -> consent_read::FencedReadV1<T>,
+        store_operation: impl FnOnce(&mut dyn EventStore) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        self.execute_mapped(host_operation, store_operation, consent_read::core_error)
+    }
+
+    fn execute_mapped<T, E>(
+        &mut self,
+        host_operation: impl FnOnce(&mut ErasureExecutionHostV1) -> Result<T, E>,
+        store_operation: impl FnOnce(&mut dyn EventStore) -> Result<T, CoreError>,
+        host_error: impl FnOnce(E) -> CoreError,
+    ) -> Result<T, CoreError> {
         #[cfg(not(test))]
         let _ = store_operation;
         match self {
-            Self::Host(host, _) => host_operation(host).map_err(host_error_to_core),
+            Self::Host(host, _) => host_operation(host).map_err(host_error),
             #[cfg(test)]
             Self::Generic(store) => store_operation(store.as_mut()),
             #[cfg(test)]
@@ -782,9 +804,8 @@ impl ExecutorStore {
     fn protected_logical_head(&mut self, timeline: TimelineId) -> Result<Seq, CoreError> {
         match self {
             Self::Host(host, _) => host
-                .read_sender()
-                .and_then(|mut sender| sender.protected_logical_head(timeline))
-                .map_err(host_error_to_core),
+                .read_fenced(|sender| sender.protected_logical_head(timeline))
+                .map_err(consent_read::core_error),
             #[cfg(test)]
             Self::Generic(store) => store.logical_head(timeline),
             #[cfg(test)]
@@ -1914,6 +1935,7 @@ impl StoreExecutor {
         permit: ConsentAppendPermit,
         maximum: u64,
         reservation: ConsentRevocationReservation,
+        authority: ConsentAuthority,
     ) -> Result<Event, StoreExecutorError> {
         submit!(self, |reply| Command::AppendConsentRevocation {
             timeline,
@@ -1922,6 +1944,7 @@ impl StoreExecutor {
             permit,
             maximum,
             reservation,
+            authority,
             reply,
         })
     }
@@ -3456,9 +3479,9 @@ fn execute_root_count_command(
 ) {
     send_store_result(
         reply,
-        state.store.execute(
+        state.store.execute_fenced(
             |host| {
-                host.read_sender().and_then(|mut sender| {
+                host.read_fenced(|sender| {
                     sender.client_root_timeline_count_bounded(maximum, host_roots)
                 })
             },
@@ -3511,18 +3534,14 @@ fn execute_read_page_command(
 ) {
     let result = match &mut state.store {
         ExecutorStore::Host(host, _) => host
-            .read_sender()
-            .and_then(|mut sender| {
+            .read_fenced(|sender| {
                 sender.read_bounded_at_generation(timeline, range, bounds, expected_generation)
             })
             .map(|(events, generation)| ProtectedReadPage {
                 events,
                 generation: Some(generation),
             })
-            .map_err(|error| match error {
-                ErasureHostErrorV1::StaleGeneration => StoreExecutorError::StaleGeneration,
-                error => StoreExecutorError::Store(host_error_to_core(error)),
-            }),
+            .map_err(consent_read::executor_error),
         #[cfg(test)]
         ExecutorStore::Generic(store) => store
             .read_bounded(timeline, range, bounds)
@@ -3769,6 +3788,13 @@ fn open_action_fence(
         .or_else(|error| refused_action_fence(host, timeline, error))
 }
 
+/// The Timelines the host records.
+pub(super) fn sender_timelines(
+    sender: &mut ErasureReadSenderV1<'_>,
+) -> Result<Vec<Timeline>, ErasureHostErrorV1> {
+    sender.timelines()
+}
+
 /// Type a refused fence for a Timeline outside the classified inventory as
 /// its stable not-found error; any other refusal keeps its own error.
 ///
@@ -3784,9 +3810,8 @@ fn refused_action_fence(
     let not_found = ActionCommandError::Executor(StoreExecutorError::Store(
         CoreError::TimelineNotFound(timeline),
     ));
-    host.read_sender()
-        .and_then(|mut sender| sender.timelines())
-        .map_err(host_action_error)
+    host.read_fenced(sender_timelines)
+        .map_err(fenced_action_error)
         .map(|timelines| {
             timelines
                 .iter()
@@ -3993,6 +4018,10 @@ fn host_action_error(error: ErasureHostErrorV1) -> ActionCommandError {
     ActionCommandError::Executor(StoreExecutorError::Store(host_error_to_core(error)))
 }
 
+fn fenced_action_error(error: consent_read::FencedReadErrorV1) -> ActionCommandError {
+    ActionCommandError::Executor(StoreExecutorError::Store(consent_read::core_error(error)))
+}
+
 fn execute_append_consent_revocation_command_from_command(
     state: &mut ExecutorState,
     command: Command,
@@ -4004,6 +4033,7 @@ fn execute_append_consent_revocation_command_from_command(
         permit,
         maximum,
         reservation,
+        authority,
         reply,
     } = command
     {
@@ -4014,10 +4044,85 @@ fn execute_append_consent_revocation_command_from_command(
             cleanup_scope,
             permit,
             maximum,
-            reservation,
+            (reservation, &authority),
             reply,
         );
     }
+}
+
+struct RevocationAppend<'a> {
+    timeline: TimelineId,
+    #[cfg(all(target_os = "linux", test))]
+    revocation: &'a ConsentRevokedV1,
+    #[cfg(all(target_os = "linux", test))]
+    correlation: Option<CorrelationId>,
+    drafts: &'a [EventDraft],
+    permit: ConsentAppendPermit,
+    maximum: u64,
+    cleanup_scope: AppendDedupScope,
+    authority: &'a ConsentAuthority,
+    #[cfg(all(target_os = "linux", test))]
+    reservation: &'a std::cell::RefCell<ConsentRevocationReservation>,
+}
+
+fn append_consent_revocation_events(
+    store: &mut ExecutorStore,
+    append: &RevocationAppend<'_>,
+) -> Result<Option<Vec<Event>>, CoreError> {
+    if append.authority.origin().generation().is_some() {
+        #[cfg(all(target_os = "linux", test))]
+        return consent_revocation::journaled_revocation(store, append);
+        #[cfg(not(all(target_os = "linux", test)))]
+        return Err(CoreError::Storage(
+            "a leased consent authority has no journaled revocation path in this build".to_owned(),
+        ));
+    }
+    let RevocationAppend {
+        timeline,
+        drafts,
+        permit,
+        maximum,
+        cleanup_scope,
+        ..
+    } = *append;
+    store.execute(
+        |host| {
+            host.command_sender().and_then(|mut sender| {
+                sender.append_consent_revocation_bounded(
+                    timeline,
+                    drafts,
+                    permit,
+                    maximum,
+                    cleanup_scope,
+                )
+            })
+        },
+        |store| {
+            store.append_consent_revocation_bounded(
+                timeline,
+                drafts,
+                permit,
+                maximum,
+                cleanup_scope,
+            )
+        },
+    )
+}
+
+fn publish_revocation(
+    reservation: ConsentRevocationReservation,
+    authority: &ConsentAuthority,
+    timeline: TimelineId,
+    revocation: &ConsentRevokedV1,
+    event_seq: u64,
+) -> Result<(), pos_core::ConsentError> {
+    reservation.commit_durable().or_else(|_| {
+        let committed = ConsentRevokedV1 {
+            fence_seq: event_seq,
+            ..*revocation
+        };
+        authority.record_revocation_on_timeline(timeline, &committed)
+    })
 }
 
 fn execute_append_consent_revocation_command(
@@ -4027,9 +4132,10 @@ fn execute_append_consent_revocation_command(
     cleanup_scope: AppendDedupScope,
     permit: ConsentAppendPermit,
     maximum: u64,
-    reservation: ConsentRevocationReservation,
+    (reservation, authority): (ConsentRevocationReservation, &ConsentAuthority),
     reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
 ) {
+    let reservation = std::cell::RefCell::new(reservation);
     let head = state.store.protected_logical_head(timeline);
     let result = head
         .and_then(|head| {
@@ -4049,27 +4155,21 @@ fn execute_append_consent_revocation_command(
                 payload,
             );
             draft.correlation_id = *correlation;
-            let drafts = [draft];
-            state.store.execute(
-                |host| {
-                    host.command_sender().and_then(|mut sender| {
-                        sender.append_consent_revocation_bounded(
-                            timeline,
-                            &drafts,
-                            permit,
-                            maximum,
-                            cleanup_scope,
-                        )
-                    })
-                },
-                |store| {
-                    store.append_consent_revocation_bounded(
-                        timeline,
-                        &drafts,
-                        permit,
-                        maximum,
-                        cleanup_scope,
-                    )
+            append_consent_revocation_events(
+                &mut state.store,
+                &RevocationAppend {
+                    timeline,
+                    #[cfg(all(target_os = "linux", test))]
+                    revocation,
+                    #[cfg(all(target_os = "linux", test))]
+                    correlation: *correlation,
+                    drafts: &[draft],
+                    permit,
+                    maximum,
+                    cleanup_scope,
+                    authority,
+                    #[cfg(all(target_os = "linux", test))]
+                    reservation: &reservation,
                 },
             )
         })
@@ -4077,8 +4177,28 @@ fn execute_append_consent_revocation_command(
             events.ok_or_else(|| CoreError::Storage("event limit reached".to_owned()))
         })
         .map(|mut events| events.remove(0));
+    settle_revocation(
+        result,
+        reservation.into_inner(),
+        (authority, timeline, revocation),
+        reply,
+    );
+}
+
+fn settle_revocation(
+    result: Result<Event, CoreError>,
+    reservation: ConsentRevocationReservation,
+    (authority, timeline, revocation): (&ConsentAuthority, TimelineId, &ConsentRevokedV1),
+    reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
+) {
     match result {
-        Ok(event) => match reservation.commit_durable() {
+        Ok(event) => match publish_revocation(
+            reservation,
+            authority,
+            timeline,
+            revocation,
+            event.seq.as_u64(),
+        ) {
             Ok(()) => drop(reply.send(Ok(event))),
             Err(_) => drop(reply.send(Err(StoreExecutorError::Store(CoreError::Storage(
                 "consent revocation session disappeared after append".to_owned(),
@@ -4553,7 +4673,9 @@ mod tests {
             .begin_revocation_on_timeline(timeline, &revocation)
             .test_ok()
             .test_value();
-        let _token = authority.record_grant_on_timeline(timeline, &grant);
+        authority
+            .restore_from_history_entries(timeline, &[])
+            .test_ok()?;
         store.bind_consent_authority(crate::serving_permit(&authority))?;
         let mut state = ExecutorState {
             store: ExecutorStore::Generic(Box::new(store)),
@@ -4570,7 +4692,7 @@ mod tests {
             AppendDedupScope::from_keyed_hash([0; 32]),
             crate::serving_permit(&authority),
             10,
-            reservation,
+            (reservation, &authority),
             reply,
         );
         assert!(matches!(
@@ -5405,6 +5527,7 @@ mod tests {
                 permit: crate::serving_permit(&authority),
                 maximum: 1,
                 reservation,
+                authority: authority.clone(),
                 reply,
             },
             receiver,
@@ -5456,18 +5579,18 @@ mod tests {
             .test_ok()
             .test_value();
         let permit = crate::serving_permit(&authority);
-        let cleanup_scope = AppendDedupScope::from_keyed_hash([0; 32]);
         let task = tokio::spawn({
-            let executor = executor.clone();
+            let (executor, authority) = (executor.clone(), authority.clone());
             async move {
                 executor
                     .append_consent_revocation(
                         timeline,
                         (revocation, None),
-                        cleanup_scope,
+                        AppendDedupScope::from_keyed_hash([0; 32]),
                         permit,
                         10,
                         reservation,
+                        authority,
                     )
                     .await
             }

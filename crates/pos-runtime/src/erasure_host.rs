@@ -1,9 +1,13 @@
 //! Single-owner execution boundary for erasure-protected store operations.
 
+mod consent_revocation;
 mod consent_snapshot;
+mod consent_snapshot_sender;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod fence_frozen;
 mod fence_ready;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub use consent_revocation::{ConsentRevocationJournalV1, GatewayRevocationSignerV1};
 pub use consent_snapshot::ConsentSnapshotReadErrorV1;
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
 #[cfg(target_os = "linux")]
@@ -38,8 +42,9 @@ use pos_core::{
         PurgeOutcome, SeqRange,
     },
     AuthorityEvaluatorV1, AuthorityRegistrySnapshotV1, AuthorizationDecisionV1,
-    AuthorizationRequestV1, ConsentAppendPermit, CoreError, ErasureAcknowledgementProvenanceV1,
-    ErasureAcknowledgementV1, ErasureAdministrativeResolutionV1, ErasureAtomicFreezeResultV1,
+    AuthorizationRequestV1, ConsentAppendPermit, ConsentAuthority, CoreError,
+    ErasureAcknowledgementProvenanceV1, ErasureAcknowledgementV1,
+    ErasureAdministrativeResolutionV1, ErasureAtomicFreezeResultV1,
     ErasureAttemptQuotaReservationV1, ErasureAuthorizationDecisionV1, ErasureCasEffectV1,
     ErasureCasOutcomeV1, ErasureContainmentGateV1, ErasureCoordinatorPortV1,
     ErasureCoordinatorStateMachineV1, ErasureCorrectionProvenanceV1, ErasureDestructionCommandV1,
@@ -219,6 +224,7 @@ trait ErasureHostStore:
     + pos_core::ErasureAdmissionsPortV1
     + fence_ready::ErasureFenceReadyPortV1
     + consent_snapshot::ConsentSnapshotPortV1
+    + consent_revocation::ConsentRevocationJournalPortV1
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -245,7 +251,8 @@ where
         + pos_core::LocalReplicaResidualPortV1
         + pos_core::ErasureAdmissionsPortV1
         + fence_ready::ErasureFenceReadyPortV1
-        + consent_snapshot::ConsentSnapshotPortV1,
+        + consent_snapshot::ConsentSnapshotPortV1
+        + consent_revocation::ConsentRevocationJournalPortV1,
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -2045,6 +2052,13 @@ fn open_host_store(config: StoreConfig) -> Result<Box<HostStoreObjectV1>, CoreEr
     }
 }
 
+const fn is_leased(permit: &ConsentAppendPermit) -> bool {
+    matches!(
+        permit.origin(),
+        pos_core::ConsentAuthorityOriginV1::Leased(_)
+    )
+}
+
 /// The child of a committed FCC1 delivery, or `None` for every other outcome.
 fn committed_fork_child(execution: &ForkDeliveryExecutionV1) -> Option<TimelineId> {
     match execution {
@@ -2086,6 +2100,10 @@ pub struct ErasureExecutionHostV1 {
     recovery_limits: ErasureRecoveryLimitsV1,
     state: HostStateV1,
     fence_readiness: Option<pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1>,
+    consent_read_authority: Option<ConsentAuthority>,
+    consent_read_required: bool,
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    consent_revocation_signer: Option<GatewayRevocationSignerV1>,
     #[cfg(test)]
     fail_inventory_publication: bool,
 }
@@ -2171,6 +2189,10 @@ impl ErasureExecutionHostV1 {
             recovery_limits: ErasureRecoveryLimitsV1::compiled_maximum(),
             state: HostStateV1::Closed,
             fence_readiness: None,
+            consent_read_authority: None,
+            consent_read_required: false,
+            #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+            consent_revocation_signer: None,
             #[cfg(test)]
             fail_inventory_publication: false,
         })
@@ -2881,6 +2903,7 @@ impl ErasureExecutionHostV1 {
         permit: ConsentAppendPermit,
     ) -> Result<(), ErasureHostErrorV1> {
         self.ready_generation()?;
+        self.consent_read_required = is_leased(&permit);
         self.store
             .host_store()
             .bind_consent_authority(permit)
@@ -7817,6 +7840,13 @@ mod tests {
         }
     }
 
+    impl super::consent_revocation::ConsentRevocationJournalPortV1 for FaultStoreV1 {
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        fn consent_journal_store(&self) -> Option<&pos_store::sqlite::SqliteStore> {
+            None
+        }
+    }
+
     impl super::consent_snapshot::ConsentSnapshotPortV1 for FaultStoreV1 {
         fn in_consent_snapshot(
             &self,
@@ -7836,6 +7866,42 @@ mod tests {
                     read,
                 )
             }
+        }
+
+        fn begin_consent_snapshot(
+            &self,
+            authority: &ConsentAuthority,
+            sleep: &mut dyn FnMut(Duration),
+        ) -> Result<(), pos_core::ConsentAuthorityErrorV1> {
+            if self.fault == FaultModeV1::ConsentSnapshotBusy {
+                Err(pos_core::ConsentAuthorityErrorV1::Busy)
+            } else {
+                super::consent_snapshot::ConsentSnapshotPortV1::begin_consent_snapshot(
+                    &self.inner,
+                    authority,
+                    sleep,
+                )
+            }
+        }
+
+        fn end_consent_snapshot(
+            &self,
+            authority: &ConsentAuthority,
+        ) -> Result<(), pos_core::ConsentAuthorityErrorV1> {
+            super::consent_snapshot::ConsentSnapshotPortV1::end_consent_snapshot(
+                &self.inner,
+                authority,
+            )
+        }
+
+        fn require_consent_in_open_transaction(
+            &self,
+            authority: &ConsentAuthority,
+        ) -> Result<(), pos_core::ConsentAuthorityErrorV1> {
+            super::consent_snapshot::ConsentSnapshotPortV1::require_consent_in_open_transaction(
+                &self.inner,
+                authority,
+            )
         }
     }
 
@@ -10590,32 +10656,97 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod registry_delegation;
 
+    type SnapshotReadV1 = Result<bool, ConsentSnapshotReadErrorV1<()>>;
+
+    fn ignore_sleep(_: Duration) {}
+
+    fn serving_authority() -> ConsentAuthority {
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+    }
+
+    fn store_snapshot_read(fault: FaultModeV1) -> Result<SnapshotReadV1, ErasureHostErrorV1> {
+        let mut host =
+            ErasureExecutionHostV1::recover_verified_empty(Box::new(fault_store(fault)), 4)?;
+        let mut sender = host.read_sender()?;
+        Ok(sender.read_in_consent_snapshot(&serving_authority(), &mut ignore_sleep, |_| Ok(true)))
+    }
+
+    fn sender_snapshot_read(
+        fault: FaultModeV1,
+    ) -> Result<(SnapshotReadV1, bool), ErasureHostErrorV1> {
+        let mut host =
+            ErasureExecutionHostV1::recover_verified_empty(Box::new(fault_store(fault)), 4)?;
+        let mut sender = host.read_sender()?;
+        let mut ran = false;
+        let read = sender.with_consent_snapshot(&serving_authority(), &mut ignore_sleep, |_| {
+            ran = true;
+            Ok(true)
+        });
+        Ok((read, ran))
+    }
+
+    fn snapshot_refusal(error: pos_core::ConsentAuthorityErrorV1) -> SnapshotReadV1 {
+        Err(ConsentSnapshotReadErrorV1::Authority(error))
+    }
+
     #[test]
-    fn a_refused_or_skipped_consent_snapshot_never_yields_a_value_and_passthrough_reads(
-    ) -> Result<(), ErasureHostErrorV1> {
-        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
-        for (fault, expected) in [
+    fn a_busy_consent_snapshot_never_yields_a_value() -> Result<(), ErasureHostErrorV1> {
+        assert_eq!(
+            store_snapshot_read(FaultModeV1::ConsentSnapshotBusy)?,
+            snapshot_refusal(pos_core::ConsentAuthorityErrorV1::Busy)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_skipped_consent_snapshot_never_yields_a_value() -> Result<(), ErasureHostErrorV1> {
+        assert_eq!(
+            store_snapshot_read(FaultModeV1::ConsentSnapshotSkipsRead)?,
+            snapshot_refusal(pos_core::ConsentAuthorityErrorV1::Quarantined)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_passthrough_consent_snapshot_reads() -> Result<(), ErasureHostErrorV1> {
+        assert_eq!(store_snapshot_read(FaultModeV1::Passthrough)?, Ok(true));
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_consent_snapshot_refuses_a_fenced_host_read() -> Result<(), ErasureHostErrorV1> {
+        let mut host = ErasureExecutionHostV1::recover_verified_empty(
+            Box::new(fault_store(FaultModeV1::ConsentSnapshotBusy)),
+            4,
+        )?;
+        host.bind_consent_read_authority(serving_authority());
+        assert_eq!(
+            host.read_fenced(|_| Ok(true)),
+            Err(ConsentSnapshotReadErrorV1::Authority(
+                pos_core::ConsentAuthorityErrorV1::Busy
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_consent_snapshot_never_runs_the_sender_read() -> Result<(), ErasureHostErrorV1> {
+        assert_eq!(
+            sender_snapshot_read(FaultModeV1::ConsentSnapshotBusy)?,
             (
-                FaultModeV1::ConsentSnapshotBusy,
-                Err(ConsentSnapshotReadErrorV1::Authority(
-                    pos_core::ConsentAuthorityErrorV1::Busy,
-                )),
-            ),
-            (
-                FaultModeV1::ConsentSnapshotSkipsRead,
-                Err(ConsentSnapshotReadErrorV1::Authority(
-                    pos_core::ConsentAuthorityErrorV1::Quarantined,
-                )),
-            ),
-            (FaultModeV1::Passthrough, Ok(true)),
-        ] {
-            let mut host =
-                ErasureExecutionHostV1::recover_verified_empty(Box::new(fault_store(fault)), 4)?;
-            let mut sender = host.read_sender()?;
-            let read: Result<bool, ConsentSnapshotReadErrorV1<()>> =
-                sender.read_in_consent_snapshot(&authority, &mut |_| (), |_| Ok(true));
-            assert_eq!(read, expected);
-        }
+                snapshot_refusal(pos_core::ConsentAuthorityErrorV1::Busy),
+                false
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_passthrough_consent_snapshot_runs_the_sender_read() -> Result<(), ErasureHostErrorV1> {
+        assert_eq!(
+            sender_snapshot_read(FaultModeV1::Passthrough)?,
+            (Ok(true), true)
+        );
         Ok(())
     }
 

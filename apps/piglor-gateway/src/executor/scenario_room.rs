@@ -35,9 +35,10 @@ use tokio::sync::oneshot;
 
 use crate::mode_profile::GatewayModeProfileIdV1;
 
+use super::consent_read::{core_error, FencedReadErrorV1};
 use super::{
-    await_command_result, host_error_to_core, CommandLifecycle, ExecutorState, ExecutorStore,
-    StoreExecutor, StoreExecutorError, WorkerCommandV1,
+    await_command_result, host_error_to_core, sender_timelines, CommandLifecycle, ExecutorState,
+    ExecutorStore, StoreExecutor, StoreExecutorError, WorkerCommandV1,
 };
 
 /// The event type of one Scenario Room revision (ADR-041 section 1).
@@ -136,6 +137,12 @@ pub(crate) enum RoomStoreErrorV1 {
     ModeUnavailable,
     /// The store refused or failed the operation.
     Store(CoreError),
+}
+
+impl From<FencedReadErrorV1> for RoomStoreErrorV1 {
+    fn from(error: FencedReadErrorV1) -> Self {
+        Self::Store(core_error(error))
+    }
 }
 
 impl From<ErasureHostErrorV1> for RoomStoreErrorV1 {
@@ -570,8 +577,7 @@ fn read_events(
     payload_bytes: usize,
 ) -> RoomResult<Vec<Event>> {
     let bounds = EventReadBounds::new(payload_bytes, event_type.len(), 0, usize::MAX);
-    host.read_sender()
-        .and_then(|mut sender| sender.read_bounded(timeline, SeqRange::all(), bounds))
+    host.read_fenced(|sender| sender.read_bounded(timeline, SeqRange::all(), bounds))
         .map(|events| {
             events
                 .into_iter()
@@ -589,8 +595,7 @@ fn read_all(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> RoomResu
         0,
         usize::MAX,
     );
-    host.read_sender()
-        .and_then(|mut sender| sender.read_bounded(timeline, SeqRange::all(), bounds))
+    host.read_fenced(|sender| sender.read_bounded(timeline, SeqRange::all(), bounds))
         .map_err(RoomStoreErrorV1::from)
 }
 
@@ -606,6 +611,27 @@ pub(super) fn descriptor_of(event: &Event) -> RoomResult<ScenarioRoomDescriptorV
     ScenarioRoomDescriptorV1::from_payload(event.payload.as_slice()).map_err(RoomStoreErrorV1::from)
 }
 
+/// The erasure generation the Event at `seq` of `timeline` reads under.
+fn event_generation(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+    seq: Seq,
+) -> RoomResult<ErasureReferenceV1> {
+    let range = SeqRange {
+        from: seq,
+        to: Some(seq),
+    };
+    let bounds = EventReadBounds::new(
+        MAX_ROOM_DESCRIPTOR_BYTES_V1,
+        ROOM_REVISION_EVENT_TYPE.len(),
+        0,
+        1,
+    );
+    host.read_fenced(|sender| sender.read_bounded_at_generation(timeline, range, bounds, None))
+        .map(|(_, generation)| generation)
+        .map_err(RoomStoreErrorV1::from)
+}
+
 /// A revision Event with its commit's cursor generation and the mode
 /// binding it was produced under: the profile the binding history names for
 /// the epoch the commit recorded.
@@ -614,21 +640,7 @@ fn stored(
     timeline: TimelineId,
     event: &Event,
 ) -> RoomResult<StoredRoomRevisionV1> {
-    let range = SeqRange {
-        from: event.seq,
-        to: Some(event.seq),
-    };
-    let bounds = EventReadBounds::new(
-        MAX_ROOM_DESCRIPTOR_BYTES_V1,
-        ROOM_REVISION_EVENT_TYPE.len(),
-        0,
-        1,
-    );
-    let generation = host
-        .read_sender()
-        .and_then(|mut sender| sender.read_bounded_at_generation(timeline, range, bounds, None))
-        .map(|(_, generation)| generation)
-        .map_err(RoomStoreErrorV1::from);
+    let generation = event_generation(host, timeline, event.seq);
     let binding = host.gateway_mode_binding();
     let produced_under = binding
         .load_commit_epoch(timeline, event.seq)
@@ -668,8 +680,7 @@ fn stored(
 }
 
 fn host_timelines(host: &mut ErasureExecutionHostV1) -> RoomResult<Vec<Timeline>> {
-    host.read_sender()
-        .and_then(|mut sender| sender.timelines())
+    host.read_fenced(sender_timelines)
         .map_err(RoomStoreErrorV1::from)
 }
 
@@ -686,14 +697,13 @@ fn find_root(host: &mut ErasureExecutionHostV1, name: &str) -> RoomResult<Option
 /// The client root Timelines of the host, at most one past its ceiling; the
 /// host Timelines are not counted.
 fn root_count(host: &mut ErasureExecutionHostV1, admission: &RoomAdmissionV1) -> RoomResult<usize> {
-    host.read_sender()
-        .and_then(|mut sender| {
-            sender.client_root_timeline_count_bounded(
-                admission.max_timelines,
-                &admission.host_timelines.roots(),
-            )
-        })
-        .map_err(RoomStoreErrorV1::from)
+    host.read_fenced(|sender| {
+        sender.client_root_timeline_count_bounded(
+            admission.max_timelines,
+            &admission.host_timelines.roots(),
+        )
+    })
+    .map_err(RoomStoreErrorV1::from)
 }
 
 fn create_root(
@@ -715,3 +725,7 @@ fn create_root(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod consent_tests;
