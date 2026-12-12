@@ -588,29 +588,29 @@ impl SystemdTransientUnitTransport {
             watchdog_kill,
         } = captured;
         let settle_by = deadlines.handoff_cutoff(capture.retired_at, cutoff);
-        let early_by = TerminalDeadlines::before_result_reserve(settle_by, Instant::now());
         settle_step(
             started.unit_name().as_str(),
             "stop-post-empty",
-            early_by,
-            prove_stop_post_empty(&capture, cgroup, early_by).await,
+            settle_by,
+            prove_stop_post_empty(&capture, cgroup, settle_by).await,
         )?;
         let network = settle_step(
             started.unit_name().as_str(),
             "network",
-            early_by,
-            joined_acknowledged_network(early_by, &mut workers.network).await,
+            settle_by,
+            joined_acknowledged_network(settle_by, &mut workers.network).await,
         )?;
         workers.ended.send_replace(Some(true));
         let witness = TerminalRunWitness {
             invocation_id: cgroup.invocation_id(),
             running_timeout: running,
         };
+        let result_by = deadlines.result_cutoff(settle_by, Instant::now());
         self.settle_terminal_hold(
             started,
             witness,
             capture,
-            settle_by,
+            result_by,
             network,
             watchdog_kill,
             &mut workers.adapter,
@@ -623,18 +623,18 @@ impl SystemdTransientUnitTransport {
         started: &SystemdVerifiedStart,
         witness: TerminalRunWitness,
         capture: RetiredTerminalSnapshot,
-        settle_by: Instant,
+        result_by: Instant,
         network: TerminalNetworkResult,
         watchdog_kill: bool,
         adapter: &mut tokio::task::JoinHandle<AdapterIo>,
     ) -> TerminalHoldOutcome {
         let unit = witness.invocation_id.map(|id| (started, id));
-        let service = self.settled_result(unit, settle_by.into());
+        let service = self.settled_result(unit, result_by.into());
         let (adapter, service) = settle_step(
             started.unit_name().as_str(),
             "result",
-            settle_by,
-            by(settle_by, async { tokio::join!(adapter, service) }).await,
+            result_by,
+            by(result_by, async { tokio::join!(adapter, service) }).await,
         )?;
         let service = service?;
         let consistent = capture.basis.stop_post().map_or_else(
@@ -651,8 +651,8 @@ impl SystemdTransientUnitTransport {
         settle_step(
             started.unit_name().as_str(),
             "unpin",
-            settle_by,
-            by(settle_by, self.unpin(started.unit_name())).await,
+            result_by,
+            by(result_by, self.unpin(started.unit_name())).await,
         )
         .and_then(|unpinned| unpinned.map_err(Into::into))?;
         let resources = TerminalResources::new(

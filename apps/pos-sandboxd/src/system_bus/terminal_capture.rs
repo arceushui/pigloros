@@ -21,9 +21,8 @@ use crate::{
 
 const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
 const TERMINAL_CAPTURE_BUDGET: Duration = Duration::from_nanos(WATCHDOG_GRACE_NS);
-/// Settle time kept for the service result: passing attempts spent 150 to
-/// 450ms on it under concurrent load, and failing ones needed more than the
-/// window the earlier steps left.
+/// The least time the service result may take after the earlier settle steps:
+/// attempts under concurrent load needed 150 to 450ms for it.
 const RESULT_RESERVE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,14 +77,14 @@ impl TerminalDeadlines {
             .min(self.terminal_ceiling)
     }
 
-    /// The cutoff of the settle steps before the service result: the reserve
-    /// earlier than `settle_by`, or `settle_by` itself when the reserve would
-    /// not leave `now` before it.
-    pub(crate) fn before_result_reserve(settle_by: Instant, now: Instant) -> Instant {
+    /// The end point of the service result and the unpin after it: `settle_by`,
+    /// or the reserve after `now` when the earlier steps left less, never past
+    /// the terminal ceiling or the absolute shutdown grace.
+    pub(crate) fn result_cutoff(self, settle_by: Instant, now: Instant) -> Instant {
         settle_by
-            .checked_sub(RESULT_RESERVE)
-            .filter(|cutoff| *cutoff > now)
-            .unwrap_or(settle_by)
+            .max(now + RESULT_RESERVE)
+            .min(self.terminal_ceiling)
+            .min(self.cleanup.shutdown().grace().into_std())
     }
 
     pub(crate) fn abort_cutoff(self, start: Instant, earlier: Instant) -> Instant {
@@ -633,22 +632,41 @@ mod tests {
     }
 
     #[test]
-    fn the_steps_before_the_result_stop_one_reserve_early() {
+    fn the_result_cutoff_extends_a_spent_window_by_the_reserve_within_both_caps(
+    ) -> crate::test_fixtures::TestResult {
+        let milliseconds = Duration::from_millis;
+        let budget = CleanupBudget::new(
+            milliseconds(4_000),
+            milliseconds(4_250),
+            milliseconds(4_500),
+            milliseconds(4_750),
+            milliseconds(5_000),
+        )?;
         let now = Instant::now();
-        let reserve = RESULT_RESERVE;
-        let below = now + Duration::from_millis(499) + Duration::from_micros(999);
-        let above = now + reserve + Duration::from_nanos(1);
-        let exact = now + reserve;
-        assert_eq!(TerminalDeadlines::before_result_reserve(below, now), below);
-        assert_eq!(TerminalDeadlines::before_result_reserve(exact, now), exact);
+        let deadlines = TerminalDeadlines::bounded(now, budget, now + milliseconds(9_000));
+        let grace = deadlines.cleanup().shutdown().grace().into_std();
+        let far = now + milliseconds(1_500);
+        assert_eq!(deadlines.result_cutoff(far, now), far);
         assert_eq!(
-            TerminalDeadlines::before_result_reserve(above, now),
-            now + Duration::from_nanos(1)
+            deadlines.result_cutoff(now + RESULT_RESERVE, now),
+            now + RESULT_RESERVE
         );
         assert_eq!(
-            TerminalDeadlines::before_result_reserve(now + Duration::from_secs(2), now),
-            now + Duration::from_millis(1500)
+            deadlines.result_cutoff(now + Duration::from_nanos(499_999_999), now),
+            now + RESULT_RESERVE
         );
+        assert_eq!(
+            deadlines.result_cutoff(now + Duration::from_nanos(500_000_001), now),
+            now + Duration::from_nanos(500_000_001)
+        );
+        assert_eq!(deadlines.result_cutoff(now, now), now + RESULT_RESERVE);
+        let late = grace
+            .checked_sub(Duration::from_nanos(1))
+            .ok_or("the grace is not in the past")?;
+        assert_eq!(deadlines.result_cutoff(now, late), grace);
+        let ceiling = TerminalDeadlines::bounded(now, budget, now + milliseconds(100));
+        assert_eq!(ceiling.result_cutoff(now, now), now + milliseconds(100));
+        Ok(())
     }
 
     #[test]
