@@ -1673,9 +1673,9 @@ fn framed_consent(hasher: &mut blake3::Hasher, consent: Option<&LocalConsentDraf
             framed(hasher, category.as_bytes());
         }
         hasher.update(&[u8::from(grant.export_permitted)]);
-        // Written only when set, so the digest of a draft that withholds Forks
-        // is unchanged. The next field is a big-endian length that begins with
-        // a zero byte, so the marker cannot be mistaken for it.
+        // Written only when set so a draft that withholds Forks keeps its
+        // digest. Every input is fixed-width or length-framed, so the marker
+        // cannot collide with a different draft.
         if grant.fork_permitted {
             hasher.update(&[1]);
         }
