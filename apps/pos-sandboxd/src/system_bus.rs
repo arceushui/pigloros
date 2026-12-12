@@ -499,16 +499,9 @@ impl SystemdTransientUnitTransportError {
 }
 
 /// A generated, typed systemd Manager transport over one D-Bus connection.
-///
-/// Its clones share the connection and one terminal-capture turn.
 #[derive(Clone)]
 pub struct SystemdTransientUnitTransport {
     connection: Connection,
-    // One terminal capture at a time over this connection: concurrent
-    // captures of attempts that end together contend for the manager and
-    // the CPU, and each must finish inside its own 1 s budget.
-    #[cfg(target_os = "linux")]
-    capture_turn: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl SystemdTransientUnitTransport {
@@ -552,27 +545,7 @@ impl SystemdTransientUnitTransport {
         connection: Connection,
     ) -> Result<Self, SystemdTransientUnitTransportError> {
         let subscription = Self::subscribe_manager(ManagerProxy::new(&connection).await).await;
-        subscription.map(|()| Self::over(connection))
-    }
-
-    /// The transport over `connection`, with its own terminal-capture turn.
-    fn over(connection: Connection) -> Self {
-        Self {
-            connection,
-            #[cfg(target_os = "linux")]
-            capture_turn: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        }
-    }
-
-    /// Wait for this transport's terminal-capture turn; it is held until the
-    /// returned permit is dropped. The turn is never closed, so the permit is
-    /// always present.
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn capture_turn(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        std::sync::Arc::clone(&self.capture_turn)
-            .acquire_owned()
-            .await
-            .ok()
+        subscription.map(|()| Self { connection })
     }
 
     async fn subscribe_manager(

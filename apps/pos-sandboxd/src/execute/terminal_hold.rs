@@ -43,9 +43,6 @@ pub(super) struct TerminalOwner<'a> {
 }
 
 pub(super) struct TerminalCaptureDecision {
-    // This attempt's terminal-capture turn, held until its hold is settled
-    // or aborted.
-    pub(super) turn: Option<tokio::sync::OwnedSemaphorePermit>,
     pub(super) deadlines: TerminalDeadlines,
     pub(super) capture: Result<(RetiredTerminalSnapshot, Instant), TerminalCaptureError>,
     pub(super) running: Option<RunningTimeoutWitness>,
@@ -320,29 +317,23 @@ impl SystemdTransientUnitTransport {
             },
             channels,
         );
+        let owner = TerminalOwner {
+            manager: self,
+            started: &started,
+            cgroup: &mut cgroup,
+            attempt: active.admitted(),
+            release: &release,
+            cancel: cancel.clone(),
+            proxy_failed,
+            kill_failed,
+            cleanup_budget,
+            enforcement: bounds.deadline,
+            call: bounds.call,
+            running: evidence.runtime_timeout(),
+        };
+        let decision = owner.capture().await;
         let (deadlines, outcome) = self
-            .finish_terminal_capture(
-                TerminalOwner {
-                    manager: self,
-                    started: &started,
-                    cgroup: &mut cgroup,
-                    attempt: active.admitted(),
-                    release: &release,
-                    cancel: cancel.clone(),
-                    proxy_failed,
-                    kill_failed,
-                    cleanup_budget,
-                    enforcement: bounds.deadline,
-                    call: bounds.call,
-                    running: evidence.runtime_timeout(),
-                }
-                .capture()
-                .await,
-                &started,
-                &cgroup,
-                &mut workers,
-                bounds.call,
-            )
+            .finish_terminal_capture(&started, &cgroup, &mut workers, decision, bounds.call)
             .await;
         let mut resources = ResourceEvidence::new(Some(evidence), release);
         resources.record_terminal_deadlines(deadlines.cleanup());
@@ -381,14 +372,13 @@ impl SystemdTransientUnitTransport {
 
     async fn finish_terminal_capture(
         &self,
-        decision: TerminalCaptureDecision,
         started: &SystemdVerifiedStart,
         cgroup: &BoundAttemptCgroup,
         workers: &mut TerminalWorkers,
+        decision: TerminalCaptureDecision,
         call: Duration,
     ) -> (TerminalDeadlines, FinishedHold) {
         let TerminalCaptureDecision {
-            turn,
             deadlines,
             capture,
             running,
@@ -418,8 +408,6 @@ impl SystemdTransientUnitTransport {
                 Err(AbortedHold { error, unit })
             }
         };
-        // The next attempt's capture may start once this hold is settled.
-        drop(turn);
         (deadlines, finished)
     }
 
@@ -625,9 +613,6 @@ impl TerminalOwner<'_> {
         #[cfg(feature = "test-support")]
         let waiting = Instant::now();
         let helper = self.await_sole_helper(&mut wait).await;
-        // The turn is taken before the 1 s capture budget is anchored, so a
-        // capture never spends its budget waiting for another attempt's.
-        let turn = self.manager.capture_turn().await;
         let deadlines = *wait.schedule.get_or_insert_with(|| self.anchor());
         #[cfg(feature = "test-support")]
         crate::report(&format!(
@@ -649,7 +634,6 @@ impl TerminalOwner<'_> {
             Err(fault) => Err(fault),
         };
         TerminalCaptureDecision {
-            turn,
             deadlines,
             capture,
             running: self.running,
