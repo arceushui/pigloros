@@ -114,6 +114,16 @@ enum CaptureObservation {
     CancelAfterControlPid,
     ReleaseControlPidAfterEnforcement,
     HoldSettledResult,
+    ReleaseSettledResultAfter(Duration),
+}
+
+impl CaptureObservation {
+    const fn holds_settled_result(self) -> bool {
+        matches!(
+            self,
+            Self::HoldSettledResult | Self::ReleaseSettledResultAfter(_)
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -208,6 +218,18 @@ impl SupervisorScenario {
     };
     const HOLD_SETTLED_RESULT: Self = Self {
         capture: CaptureObservation::HoldSettledResult,
+        ..Self::STANDARD
+    };
+    const RESULT_RELEASED_IN_THE_EXTENSION: Self = Self {
+        capture: CaptureObservation::ReleaseSettledResultAfter(Duration::from_millis(480)),
+        cleanup_grace: Duration::from_millis(800),
+        attempt_limit: Duration::from_secs(5),
+        ..Self::STANDARD
+    };
+    const RESULT_HELD_PAST_THE_EXTENSION: Self = Self {
+        capture: CaptureObservation::HoldSettledResult,
+        cleanup_grace: Duration::from_millis(800),
+        attempt_limit: Duration::from_secs(5),
         ..Self::STANDARD
     };
     const HELPER_TIMEOUT: Self = Self {
@@ -848,7 +870,7 @@ async fn run_supervisor(
     } else {
         None
     };
-    if matches!(scenario.capture, CaptureObservation::HoldSettledResult) {
+    if scenario.capture.holds_settled_result() {
         processes.hold_settled_result();
     }
     let control_pid_gate = processes.control_pid_gate();
@@ -1136,6 +1158,13 @@ async fn observe_capture(
         }
         CaptureObservation::HoldSettledResult => {
             result_gate.wait_until_entered(LIMIT).await?;
+            Ok(None)
+        }
+        CaptureObservation::ReleaseSettledResultAfter(delay) => {
+            let begun = Instant::now();
+            result_gate.wait_until_entered(LIMIT).await?;
+            tokio::time::sleep_until((begun + delay).into()).await;
+            result_gate.release();
             Ok(None)
         }
     }
@@ -1615,6 +1644,42 @@ async fn a_settled_result_read_held_past_its_limit_returns_before_the_grace_dead
     let grace = deadlines.shutdown().grace().into_std();
     assert!(run.completed_at < grace);
     assert!((run.started_at + GRACE..=run.completed_at + GRACE).contains(&grace));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_result_read_past_the_settle_cutoff_still_settles_within_the_reserve() -> TestResult {
+    let run = Box::pin(run_supervisor(
+        SupervisorScenario::RESULT_RELEASED_IN_THE_EXTENSION,
+        INVOCATION,
+    ))
+    .await?;
+    assert!(run.cgroup_empty);
+    assert!(!run.cgroup_killed);
+    assert_settled_execution(&run.execution?, AttemptEnding::CgroupEmpty)?;
+    assert!(run.unpinned);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_result_read_held_past_its_extension_fails_with_the_abort_window_intact() -> TestResult {
+    let run = Box::pin(run_supervisor(
+        SupervisorScenario::RESULT_HELD_PAST_THE_EXTENSION,
+        INVOCATION,
+    ))
+    .await?;
+    let Err(failure) = run.execution else {
+        return Err("a held settled-result read cannot produce terminal evidence".into());
+    };
+    assert_ne!(failure.unit, UnitState::KillFailed);
+    let ExecuteError::TerminalCapture(error) = failure.error else {
+        return Err("the owner did not bound the settled-result read".into());
+    };
+    assert!(matches!(
+        error.downcast_ref::<TerminalCaptureError>(),
+        Some(TerminalCaptureError::Deadline)
+    ));
+    assert!(!run.unpinned);
     Ok(())
 }
 

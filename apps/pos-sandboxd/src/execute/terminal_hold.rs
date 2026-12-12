@@ -60,22 +60,29 @@ struct TerminalRunWitness {
 
 type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Reports one settle step with the time left to `settle_by`, and hands
+/// The settle cutoff and the schedule that extends it for the service result.
+#[derive(Clone, Copy)]
+struct SettleWindow {
+    deadlines: TerminalDeadlines,
+    settle_by: Instant,
+}
+
+/// Reports one settle step with the time left to `cutoff`, and hands
 /// the result back unchanged. Production carries nothing.
 fn settle_step<T, E>(
     unit: &str,
     step: &str,
-    settle_by: Instant,
+    cutoff: Instant,
     result: Result<T, E>,
 ) -> Result<T, E> {
     #[cfg(feature = "test-support")]
     crate::report(&format!(
         "terminal-capture timing: unit {unit} settle {step} ok={} remaining {:?}",
         result.is_ok(),
-        settle_by.saturating_duration_since(Instant::now())
+        cutoff.saturating_duration_since(Instant::now())
     ));
     #[cfg(not(feature = "test-support"))]
-    let _ = (unit, step, settle_by);
+    let _ = (unit, step, cutoff);
     result
 }
 
@@ -605,12 +612,14 @@ impl SystemdTransientUnitTransport {
             invocation_id: cgroup.invocation_id(),
             running_timeout: running,
         };
-        let result_by = deadlines.result_cutoff(settle_by, Instant::now());
         self.settle_terminal_hold(
             started,
             witness,
             capture,
-            result_by,
+            SettleWindow {
+                deadlines,
+                settle_by,
+            },
             network,
             watchdog_kill,
             &mut workers.adapter,
@@ -623,12 +632,15 @@ impl SystemdTransientUnitTransport {
         started: &SystemdVerifiedStart,
         witness: TerminalRunWitness,
         capture: RetiredTerminalSnapshot,
-        result_by: Instant,
+        window: SettleWindow,
         network: TerminalNetworkResult,
         watchdog_kill: bool,
         adapter: &mut tokio::task::JoinHandle<AdapterIo>,
     ) -> TerminalHoldOutcome {
         let unit = witness.invocation_id.map(|id| (started, id));
+        let result_by = window
+            .deadlines
+            .result_cutoff(window.settle_by, Instant::now());
         let service = self.settled_result(unit, result_by.into());
         let (adapter, service) = settle_step(
             started.unit_name().as_str(),
@@ -648,11 +660,14 @@ impl SystemdTransientUnitTransport {
             return Err(TerminalCaptureError::Changed);
         }
         let proof = timeout_proof(&capture, &service, witness.running_timeout)?;
+        let unpin_by = window
+            .deadlines
+            .unpin_cutoff(window.settle_by, (result_by, Instant::now()));
         settle_step(
             started.unit_name().as_str(),
             "unpin",
-            result_by,
-            by(result_by, self.unpin(started.unit_name())).await,
+            unpin_by,
+            by(unpin_by, self.unpin(started.unit_name())).await,
         )
         .and_then(|unpinned| unpinned.map_err(Into::into))?;
         let resources = TerminalResources::new(

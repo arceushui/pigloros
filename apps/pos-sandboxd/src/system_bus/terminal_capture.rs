@@ -21,9 +21,10 @@ use crate::{
 
 const HELPER_EXEC_POLL: Duration = Duration::from_millis(10);
 const TERMINAL_CAPTURE_BUDGET: Duration = Duration::from_nanos(WATCHDOG_GRACE_NS);
-/// The least time the service result may take after the earlier settle steps:
-/// attempts under concurrent load needed 150 to 450ms for it.
+/// The minimum time the service result gets after the earlier settle steps.
 const RESULT_RESERVE: Duration = Duration::from_millis(500);
+/// The minimum time the unpin gets after the service result.
+const UNPIN_RESERVE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StopPostState {
@@ -77,14 +78,35 @@ impl TerminalDeadlines {
             .min(self.terminal_ceiling)
     }
 
-    /// The end point of the service result and the unpin after it: `settle_by`,
-    /// or the reserve after `now` when the earlier steps left less, never past
-    /// the terminal ceiling or the absolute shutdown grace.
+    /// The end point of the service result: `settle_by`, or the reserve after
+    /// `now` when the earlier steps left less, never past the midpoint between
+    /// `settle_by` and the earlier of the terminal ceiling and the shutdown
+    /// grace, so the abort that follows a failure keeps part of the window.
     pub(crate) fn result_cutoff(self, settle_by: Instant, now: Instant) -> Instant {
-        settle_by
-            .max(now + RESULT_RESERVE)
-            .min(self.terminal_ceiling)
-            .min(self.cleanup.shutdown().grace().into_std())
+        self.extended_end(settle_by, (settle_by, now), RESULT_RESERVE)
+    }
+
+    /// The end point of the unpin after the result: `result_by`, or the
+    /// reserve after `now`, under the same cap as the result.
+    pub(crate) fn unpin_cutoff(
+        self,
+        settle_by: Instant,
+        (result_by, now): (Instant, Instant),
+    ) -> Instant {
+        self.extended_end(settle_by, (result_by, now), UNPIN_RESERVE)
+    }
+
+    fn extended_end(
+        self,
+        settle_by: Instant,
+        (floor, now): (Instant, Instant),
+        reserve: Duration,
+    ) -> Instant {
+        let hard = self
+            .terminal_ceiling
+            .min(self.cleanup.shutdown().grace().into_std());
+        let cap = settle_by + hard.saturating_duration_since(settle_by) / 2;
+        floor.max(now + reserve).min(cap)
     }
 
     pub(crate) fn abort_cutoff(self, start: Instant, earlier: Instant) -> Instant {
@@ -632,40 +654,31 @@ mod tests {
     }
 
     #[test]
-    fn the_result_cutoff_extends_a_spent_window_by_the_reserve_within_both_caps(
+    fn the_result_and_unpin_cutoffs_extend_a_spent_window_within_the_cap(
     ) -> crate::test_fixtures::TestResult {
-        let milliseconds = Duration::from_millis;
-        let budget = CleanupBudget::new(
-            milliseconds(4_000),
-            milliseconds(4_250),
-            milliseconds(4_500),
-            milliseconds(4_750),
-            milliseconds(5_000),
-        )?;
+        let ms = Duration::from_millis;
+        let budget = CleanupBudget::new(ms(4_000), ms(4_250), ms(4_500), ms(4_750), ms(5_000))?;
         let now = Instant::now();
-        let deadlines = TerminalDeadlines::bounded(now, budget, now + milliseconds(9_000));
-        let grace = deadlines.cleanup().shutdown().grace().into_std();
-        let far = now + milliseconds(1_500);
-        assert_eq!(deadlines.result_cutoff(far, now), far);
-        assert_eq!(
-            deadlines.result_cutoff(now + RESULT_RESERVE, now),
-            now + RESULT_RESERVE
-        );
-        assert_eq!(
-            deadlines.result_cutoff(now + Duration::from_nanos(499_999_999), now),
-            now + RESULT_RESERVE
-        );
-        assert_eq!(
-            deadlines.result_cutoff(now + Duration::from_nanos(500_000_001), now),
-            now + Duration::from_nanos(500_000_001)
-        );
-        assert_eq!(deadlines.result_cutoff(now, now), now + RESULT_RESERVE);
-        let late = grace
-            .checked_sub(Duration::from_nanos(1))
-            .ok_or("the grace is not in the past")?;
-        assert_eq!(deadlines.result_cutoff(now, late), grace);
-        let ceiling = TerminalDeadlines::bounded(now, budget, now + milliseconds(100));
-        assert_eq!(ceiling.result_cutoff(now, now), now + milliseconds(100));
+        let deadlines = TerminalDeadlines::bounded(now, budget, now + ms(9_000));
+        let settle_by = now + ms(1_000);
+        let late = |at| deadlines.result_cutoff(settle_by, now + ms(at));
+        assert_eq!(late(0), settle_by);
+        assert_eq!(late(499), settle_by);
+        assert_eq!(late(500), settle_by);
+        assert_eq!(late(501), now + ms(1_001));
+        assert_eq!(late(1_000), now + ms(1_500));
+        assert_eq!(late(2_000), now + ms(2_500));
+        assert_eq!(late(2_001), now + ms(2_500));
+        let at_hard = now + ms(4_000);
+        assert_eq!(deadlines.result_cutoff(at_hard, now + ms(3_900)), at_hard);
+        let ceiling = TerminalDeadlines::bounded(now, budget, now + ms(100));
+        assert_eq!(ceiling.result_cutoff(now, now), now + ms(50));
+        let unpin =
+            |result_by, at| deadlines.unpin_cutoff(settle_by, (now + ms(result_by), now + ms(at)));
+        assert_eq!(unpin(1_400, 1_000), now + ms(1_400));
+        assert_eq!(unpin(1_000, 1_150), now + ms(1_400));
+        assert_eq!(unpin(1_000, 1_100), now + ms(1_350));
+        assert_eq!(unpin(2_000, 2_400), now + ms(2_500));
         Ok(())
     }
 
