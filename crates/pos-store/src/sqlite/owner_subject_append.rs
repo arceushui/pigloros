@@ -198,7 +198,7 @@ pub(super) fn transaction_result(
 
 /// Gates 2 to 8, with the visibility check, inside the guarded transaction.
 fn run_gates(
-    store: &mut SqliteStore,
+    store: &SqliteStore,
     request: &OwnerSubjectAppendRequestV1<'_>,
     authority: &OwnerAppendAuthorityV1,
     callbacks: OwnerAppendCallbacksV1<'_>,
@@ -213,12 +213,20 @@ fn run_gates(
         .and_then(|()| require_owner_signing_identity(authority.authorization.signing_identity))
         .and_then(|()| reread_registry(&store.conn, &authority.registry))
         .and_then(|registry| {
-            receipt_gate(&store.conn, request).and_then(|duplicate| match duplicate {
-                Some(event_id) => receipt_event(&store.conn, request.timeline, event_id)
-                    .map(SubjectDataAppendOutcomeV1::Duplicate),
-                None => require_predecessor(&store.conn, request)
-                    .and_then(|()| commit_append(store, request, registry, authority, callbacks))
-                    .map(SubjectDataAppendOutcomeV1::Committed),
+            receipt_gate(&store.conn, request).and_then(|duplicate| {
+                duplicate.map_or_else(
+                    || {
+                        require_predecessor(&store.conn, request)
+                            .and_then(|()| {
+                                commit_append(store, request, registry, authority, callbacks)
+                            })
+                            .map(SubjectDataAppendOutcomeV1::Committed)
+                    },
+                    |event_id| {
+                        receipt_event(&store.conn, request.timeline, event_id)
+                            .map(SubjectDataAppendOutcomeV1::Duplicate)
+                    },
+                )
             })
         })
 }
@@ -316,7 +324,7 @@ fn require_predecessor(
 
 /// Gates 7 and 8: authorize, finalize, encrypt, sign, verify, append and insert the receipt.
 fn commit_append(
-    store: &mut SqliteStore,
+    store: &SqliteStore,
     request: &OwnerSubjectAppendRequestV1<'_>,
     mut registry: KeyRegistryStateV1,
     authority: &OwnerAppendAuthorityV1,
@@ -432,30 +440,23 @@ pub(super) fn insert_event(
     written.ok().map(|()| event)
 }
 
-/// Insert the receipt in the append's transaction at the store-owned admission time.
+/// Insert the receipt in the append's transaction.
 pub(super) fn insert_receipt(
-    store: &mut SqliteStore,
+    store: &SqliteStore,
     request: &OwnerSubjectAppendRequestV1<'_>,
     event: Event,
 ) -> Option<Event> {
-    store
-        .clock
-        .now()
-        .ok()
-        .and_then(|admitted_at| {
-            insert_subject_append_receipt(
-                &store.conn,
-                &SubjectAppendReceiptV1 {
-                    operation_key: request.operation.operation_key,
-                    subject: request.subject,
-                    request_digest: request.request_digest,
-                    event_id: event.id,
-                },
-                admitted_at,
-            )
-            .ok()
-        })
-        .map(|()| event)
+    insert_subject_append_receipt(
+        &store.conn,
+        &SubjectAppendReceiptV1 {
+            operation_key: request.operation.operation_key,
+            subject: request.subject,
+            request_digest: request.request_digest,
+            event_id: event.id,
+        },
+    )
+    .ok()
+    .map(|()| event)
 }
 
 #[cfg(test)]

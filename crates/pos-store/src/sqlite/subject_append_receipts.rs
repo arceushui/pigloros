@@ -4,7 +4,7 @@
 //! A subject-data append has no durable intent (A1). Exactly-once comes from
 //! one receipt row in `subject_data_append_receipts`, written in the same
 //! commit as the Event, and from the predecessor check (A3). This module owns
-//! the table, the request digest, the receipt lookup, insert and purge, and
+//! the table, the request digest, the receipt lookup and insert, and
 //! the custody of the owner append-MAC key file `subject-append-mac.v1.key`.
 //!
 //! The gate order of the combined append (A5), the predecessor check (A3) and
@@ -30,10 +30,8 @@ use std::{
 };
 
 use pos_core::{
-    checked_append_identity_expires_at,
     error::CoreError,
     ids::{EntityId, EventId, TimelineId},
-    WallTime,
 };
 use pos_crypto::{subject_data::subject_data_public_header, subject_key::subject_owner_id};
 use rand::{rngs::SysRng, TryRng};
@@ -66,10 +64,9 @@ const KEY_FILE_MODE: u32 = 0o100_600;
 /// The receipt table, keyed by the 32-byte `operation_key`.
 ///
 /// `subject_owner_id` is exactly `subject:` followed by 32 lowercase hex
-/// digits (ADR-091), `request_digest` is the A2 request digest, `event_id` is
-/// the canonical upper-case ULID text of the committed Event, and
-/// `expires_at` is the store-owned admission time plus the append-identity
-/// retention in microseconds. The `CHECK` constraints stand in for `STRICT`.
+/// digits (ADR-091), `request_digest` is the A2 request digest and `event_id`
+/// is the canonical upper-case ULID text of the committed Event. Receipts are
+/// never deleted. The `CHECK` constraints stand in for `STRICT`.
 const SUBJECT_APPEND_RECEIPTS_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSchemaTable {
     name: "subject_data_append_receipts",
     columns_query: "PRAGMA table_info(subject_data_append_receipts)",
@@ -98,12 +95,6 @@ const SUBJECT_APPEND_RECEIPTS_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSche
             not_null: true,
             primary_key: false,
         },
-        SqliteSchemaColumn {
-            name: "expires_at",
-            kind: "INTEGER",
-            not_null: true,
-            primary_key: false,
-        },
     ],
     constraints: &[
         "CHECK (typeof(operation_key) = 'blob')",
@@ -117,14 +108,13 @@ const SUBJECT_APPEND_RECEIPTS_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSche
         "CHECK (typeof(event_id) = 'text')",
         "CHECK (length(event_id) = 26)",
         "CHECK (event_id = upper(event_id))",
-        "CHECK (typeof(expires_at) = 'integer')",
     ],
 }];
 
 /// Why a receipt or key operation refused. Every variant fails closed.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum SubjectAppendReceiptRefusalV1 {
-    /// The request cannot be bound: a nil subject, a bad field tag or an unrepresentable expiry.
+    /// The request cannot be bound: a nil subject, or a bad field tag.
     #[error("subject append receipt request is invalid")]
     InvalidRequest,
     /// The connection is not inside the caller's transaction (autocommit mode).
@@ -277,74 +267,46 @@ fn classify(
         })
 }
 
-/// Insert the receipt of a committed append, expiring after the retention horizon.
+/// Insert the receipt of a committed append.
 ///
 /// The caller must hold `BEGIN IMMEDIATE` and call it in the same transaction
 /// as the Event append; only that a transaction is open is enforced (a
-/// deferred `BEGIN` or `SAVEPOINT` also passes). `admitted_at`
-/// is the store-owned admission clock reading; the clock governs retention
-/// only, never authority. An existing row for the operation key is never
-/// replaced.
+/// deferred `BEGIN` or `SAVEPOINT` also passes). A receipt is kept forever.
+/// An existing row for the operation key is never replaced.
 ///
 /// # Errors
 /// Returns [`SubjectAppendReceiptRefusalV1::NotInTransaction`] when the
 /// connection is in autocommit mode,
-/// [`SubjectAppendReceiptRefusalV1::InvalidRequest`] for a nil
-/// subject or an expiry that overflows `u64` or `i64`, and
+/// [`SubjectAppendReceiptRefusalV1::InvalidRequest`] for a nil subject, and
 /// [`SubjectAppendReceiptRefusalV1::NotStored`] when the insert fails.
 pub fn insert_subject_append_receipt(
     conn: &Connection,
     receipt: &SubjectAppendReceiptV1,
-    admitted_at: WallTime,
 ) -> Result<(), SubjectAppendReceiptRefusalV1> {
-    require_transaction(conn).and_then(|()| insert_row(conn, receipt, admitted_at))
+    require_transaction(conn).and_then(|()| insert_row(conn, receipt))
 }
 
 fn insert_row(
     conn: &Connection,
     receipt: &SubjectAppendReceiptV1,
-    admitted_at: WallTime,
 ) -> Result<(), SubjectAppendReceiptRefusalV1> {
-    let expires_at = checked_append_identity_expires_at(admitted_at)
-        .ok()
-        .and_then(|expiry| i64::try_from(expiry.as_micros()).ok());
-    match (subject_owner_id(receipt.subject).ok(), expires_at) {
-        (Some(owner), Some(expires_at)) => conn
-            .execute(
+    subject_owner_id(receipt.subject)
+        .map_err(|_| SubjectAppendReceiptRefusalV1::InvalidRequest)
+        .and_then(|owner| {
+            conn.execute(
                 "INSERT INTO subject_data_append_receipts
-                 (operation_key, subject_owner_id, request_digest, event_id, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 (operation_key, subject_owner_id, request_digest, event_id)
+                 VALUES (?1, ?2, ?3, ?4)",
                 params![
                     receipt.operation_key.as_slice(),
                     owner,
                     receipt.request_digest.as_slice(),
                     receipt.event_id.to_string(),
-                    expires_at,
                 ],
             )
             .map(|_| ())
-            .map_err(|_| SubjectAppendReceiptRefusalV1::NotStored),
-        _ => Err(SubjectAppendReceiptRefusalV1::InvalidRequest),
-    }
-}
-
-/// Delete every receipt whose retention has ended at `now`, returning the count.
-///
-/// This is the asynchronous maintenance purge of ADR-137 A2, not part of the
-/// combined append: it runs in its own transaction (autocommit is fine) and
-/// takes no `require_transaction` guard, unlike lookup and insert.
-///
-/// # Errors
-/// Returns [`SubjectAppendReceiptRefusalV1::Unreadable`] when the delete fails.
-pub fn purge_expired_subject_append_receipts(
-    conn: &Connection,
-    now: WallTime,
-) -> Result<usize, SubjectAppendReceiptRefusalV1> {
-    conn.execute(
-        "DELETE FROM subject_data_append_receipts WHERE expires_at <= ?1",
-        params![i64::try_from(now.as_micros()).unwrap_or(i64::MAX)],
-    )
-    .map_err(|_| SubjectAppendReceiptRefusalV1::Unreadable)
+            .map_err(|_| SubjectAppendReceiptRefusalV1::NotStored)
+        })
 }
 
 /// The owner append-MAC key: 32 random bytes held for the process lifetime.

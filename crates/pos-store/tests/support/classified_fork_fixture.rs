@@ -41,7 +41,7 @@ use ulid::Ulid;
 
 pub type Fallible<T> = Result<T, Box<dyn Error>>;
 
-/// The parent cut of every fixture Fork: its parent's two factual Events.
+/// The parent cut of the fixture's own parent Timeline: its two factual Events.
 pub const PARENT_CUT: u64 = 2;
 /// The Tick of the invalidation every fixture commits.
 pub const FIRST_TICK: u64 = 17;
@@ -305,6 +305,16 @@ impl Authority {
     /// Returns the store, signing, or authority error.
     pub fn admit<S: Host>(&self, store: &mut S, seed: u8) -> Fallible<TimelineId> {
         let fork = self.admit_unregistered(store, seed)?;
+        self.register(store, fork, seed)?;
+        store.publish_counterfactual_facts(fork, facts())?;
+        Ok(fork)
+    }
+
+    /// Register the fixture classifier of `fork` under the seed `seed`.
+    ///
+    /// # Errors
+    /// Returns the store or authority error.
+    pub fn register<S: Host>(&self, store: &mut S, fork: TimelineId, seed: u8) -> Fallible<()> {
         let registrar = store.issue_classifier_registrar_permit(
             &self.issuer,
             &self.session,
@@ -312,8 +322,7 @@ impl Authority {
             classifier_source()?,
         )?;
         store.register_classifier(&self.session, &registrar, hash(seed ^ 0x80), fork)?;
-        store.publish_counterfactual_facts(fork, facts())?;
-        Ok(fork)
+        Ok(())
     }
 
     /// Create a factual parent with two Events and admit a local Fork at its
@@ -324,14 +333,16 @@ impl Authority {
     pub fn admit_unregistered<S: Host>(&self, store: &mut S, seed: u8) -> Fallible<TimelineId> {
         let parent = store.create_timeline("classified-parent")?.id();
         store.append(parent, &[draft(1, "factual"), draft(2, "factual")])?;
-        let ForkAdmissionOperationResultV1::Fork(receipt) = self.fork(store, parent, seed)?? else {
+        let ForkAdmissionOperationResultV1::Fork(receipt) =
+            self.fork(store, parent, PARENT_CUT, seed)??
+        else {
             return Err("FCC1 did not admit a Fork".into());
         };
         Ok(receipt.child_id)
     }
 
-    /// Execute a fresh FCC1 of `parent`, a factual Timeline of two Events,
-    /// at its head under operation `[seed; 32]`. The outer error is a fixture
+    /// Execute a fresh FCC1 of `parent`, a factual Timeline whose head is
+    /// `cut`, under operation `[seed; 32]`. The outer error is a fixture
     /// failure; the inner result is the store's.
     ///
     /// # Errors
@@ -340,12 +351,13 @@ impl Authority {
         &self,
         store: &mut S,
         parent: TimelineId,
+        cut: u64,
         seed: u8,
     ) -> Fallible<Result<ForkAdmissionOperationResultV1, pos_core::ForkAdmissionErrorV1>> {
         let fork_fields = vec![
             Value::Bytes(parent.inner().to_bytes().to_vec()),
-            Value::Integer(PARENT_CUT.into()),
-            Value::Integer(PARENT_CUT.into()),
+            Value::Integer(cut.into()),
+            Value::Integer(cut.into()),
             Value::Bytes(DESCRIPTOR.as_bytes().to_vec()),
             Value::Bytes(vec![9; 32]),
             Value::Integer(1.into()),
