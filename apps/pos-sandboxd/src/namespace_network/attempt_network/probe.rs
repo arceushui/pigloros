@@ -21,7 +21,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -48,8 +48,34 @@ const PROBE_TARGET: [u8; 16] = [0xfe; 16];
 pub(in crate::namespace_network) const PROBE_HOST_LINK: &str = "piglor-t0";
 /// The probe target's veth end in its namespace.
 const PROBE_TARGET_LINK: &str = "piglor-u0";
-/// How long the probe's connection may take.
+/// How long each of the probe's connection attempts may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run `connect`, and once more if it timed out: the first connection of a
+/// cold host can outlast the probe's timeout. Any other failure, and a second
+/// timeout, ends the probe, so only a connection that is made can pass, and
+/// the target still has to see the host's address.
+pub(super) fn connect_once_more<T>(mut connect: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    connect().or_else(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            connect()
+        } else {
+            Err(error)
+        }
+    })
+}
+
+/// Connect to `target` through `connector`, and take the connection the
+/// target's `listener` accepts.
+pub(super) fn reach(
+    connector: &mut impl NetworkEndpointConnector,
+    target: SocketAddrV4,
+    listener: &TcpListener,
+) -> Result<(TcpStream, SocketAddr), EgressProbeError> {
+    connect_once_more(|| connector.connect(SocketAddr::V4(target), PROBE_TIMEOUT))
+        .and_then(|_| listener.accept())
+        .map_err(EgressProbeError::Blocked)
+}
 
 /// The installation-configured IPv4 /30 the probe's target lives in, and
 /// the port the target listens on.
@@ -356,12 +382,7 @@ where
             .and_then(|listener| {
                 self.connector(PROBE_ATTEMPT, &[SocketAddr::V4(probe.target)])
                     .map_err(EgressProbeError::Establish)
-                    .and_then(|mut connector| {
-                        connector
-                            .connect(SocketAddr::V4(probe.target), PROBE_TIMEOUT)
-                            .and_then(|_| listener.accept())
-                            .map_err(EgressProbeError::Blocked)
-                    })
+                    .and_then(|mut connector| reach(&mut connector, probe.target, &listener))
             })
             .and_then(|(_, peer)| {
                 (peer.ip() == IpAddr::V4(probe.host))
