@@ -307,6 +307,12 @@ impl ProviderImageSnapshot {
             .map_err(JoinFault::into_error)
     }
 
+    /// Re-admission runs of the retained admission started so far.
+    #[cfg(test)]
+    pub(crate) fn re_admission_runs(&self) -> usize {
+        self.admitted.re_admission_runs()
+    }
+
     /// [`Self::admit_held_image`] against the `current` re-admitted
     /// installation at `clock`, naming which half of the join failed.
     pub(crate) fn join_current(

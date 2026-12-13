@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// Spin until `ready`, bounded so a broken coalescer fails instead of hanging.
+/// Poll until `ready`, bounded so a broken coalescer fails instead of hanging.
 fn until(mut ready: impl FnMut() -> bool) -> TestResult {
     let deadline = Instant::now() + Duration::from_mins(1);
     while !ready() {
@@ -18,15 +18,6 @@ fn until(mut ready: impl FnMut() -> bool) -> TestResult {
         thread::sleep(Duration::from_millis(1));
     }
     Ok(())
-}
-
-/// Asks that joined the queued run, read under the coalescer's lock.
-fn queued_waiters<R>(coalescer: &Coalescer<R>) -> usize {
-    coalescer
-        .lock()
-        .queued
-        .as_ref()
-        .map_or(0, |queued| Arc::strong_count(queued).saturating_sub(1))
 }
 
 fn queued_run<R>(coalescer: &Coalescer<R>) -> Option<Weak<Run<R>>> {
@@ -55,6 +46,7 @@ fn an_uncontended_ask_runs_at_once_and_every_ask_runs_afresh() {
     let compute = || runs.fetch_add(1, Ordering::SeqCst);
     assert_eq!(coalescer.ask_with(compute), 0);
     assert_eq!(coalescer.ask_with(compute), 1);
+    assert_eq!(coalescer.runs(), 2);
     assert!(idle(coalescer));
 }
 
@@ -77,7 +69,7 @@ fn asks_during_a_run_share_exactly_one_next_run_and_never_the_running_one() -> T
                 })
             })
             .collect();
-        until(|| queued_waiters(coalescer) == 3)?;
+        until(|| coalescer.queued_waiters() == 3)?;
         release.send(())?;
         assert_eq!(first.join().map_err(|_| "the first ask unwound")?, 1);
         for ask in asks {
@@ -104,12 +96,12 @@ fn an_ask_during_the_queued_runs_own_run_queues_a_further_run() -> TestResult {
         starts.recv_timeout(Duration::from_mins(1))?;
         let second =
             scope.spawn(move || coalescer.ask_with(blocking(started, second_released, 2_u8)));
-        until(|| queued_waiters(coalescer) == 1)?;
+        until(|| coalescer.queued_waiters() == 1)?;
         release_first.send(())?;
         // The queued run has started: a new ask may not share it.
         starts.recv_timeout(Duration::from_mins(1))?;
         let third = scope.spawn(move || coalescer.ask_with(|| 3_u8));
-        until(|| queued_waiters(coalescer) == 1)?;
+        until(|| coalescer.queued_waiters() == 1)?;
         release_second.send(())?;
         assert_eq!(first.join().map_err(|_| "unwound")?, 1);
         assert_eq!(second.join().map_err(|_| "unwound")?, 2);
@@ -135,7 +127,7 @@ fn a_failed_run_fails_every_ask_it_serves_and_no_later_ask() -> TestResult {
             scope.spawn(move || coalescer.ask_with(fail)),
             scope.spawn(move || coalescer.ask_with(fail)),
         );
-        until(|| queued_waiters(coalescer) == 2)?;
+        until(|| coalescer.queued_waiters() == 2)?;
         release.send(())?;
         assert_eq!(first.join().map_err(|_| "unwound")?, Ok(1));
         assert_eq!(one.join().map_err(|_| "unwound")?, Err(0));
@@ -179,7 +171,7 @@ fn an_unwound_running_run_leaves_its_queued_waiters_to_their_own_run() -> TestRe
             scope.spawn(move || coalescer.ask_with(|| 6_u8)),
             scope.spawn(move || coalescer.ask_with(|| 6_u8)),
         );
-        until(|| queued_waiters(coalescer) == 2)?;
+        until(|| coalescer.queued_waiters() == 2)?;
         release.send(())?;
         assert!(first.join().map_err(|_| "the catch unwound")?.is_err());
         assert_eq!(one.join().map_err(|_| "unwound")?, 6);
@@ -208,7 +200,7 @@ fn the_waiters_of_an_unwound_claimed_run_are_served_by_a_fresh_run() -> TestResu
         starts.recv_timeout(Duration::from_mins(1))?;
         let ask = move || catch_unwind(AssertUnwindSafe(|| coalescer.ask_with(compute)));
         let (one, other) = (scope.spawn(ask), scope.spawn(ask));
-        until(|| queued_waiters(coalescer) == 2)?;
+        until(|| coalescer.queued_waiters() == 2)?;
         let abandoned = queued_run(coalescer).ok_or("no queued run")?;
         release.send(())?;
         assert_eq!(first.join().map_err(|_| "unwound")?, 1);
@@ -240,7 +232,7 @@ fn an_unwound_claimed_run_with_no_other_waiter_is_released() -> TestResult {
                 coalescer.ask_with(|| -> u8 { resume_unwind(Box::new(())) })
             }))
         });
-        until(|| queued_waiters(coalescer) == 1)?;
+        until(|| coalescer.queued_waiters() == 1)?;
         let abandoned = queued_run(coalescer).ok_or("no queued run")?;
         release.send(())?;
         assert_eq!(first.join().map_err(|_| "unwound")?, 1);

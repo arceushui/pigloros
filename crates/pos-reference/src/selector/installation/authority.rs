@@ -423,6 +423,12 @@ impl AdmittedSelectorProvider {
             .map(Arc::new)
     }
 
+    /// Re-admission runs of this retained admission started so far.
+    #[cfg(test)]
+    pub(crate) fn re_admission_runs(&self) -> usize {
+        self.current.runs()
+    }
+
     pub(crate) fn selected_provider_sockets(&self) -> (&Path, &Path) {
         self.bootstrap.installed.manifest().provider_sockets()
     }
@@ -504,6 +510,14 @@ mod tests {
             // SIR1 is now pending, so any open made from here on refuses.
             fixture.commit_live_update()?;
             let second = scope.spawn(rejoin);
+            // The second ask queues behind the run in flight, which never serves it.
+            let deadline = std::time::Instant::now() + Duration::from_mins(1);
+            while admitted.current.queued_waiters() != 1 {
+                if std::time::Instant::now() > deadline {
+                    return Err("the second ask did not queue".into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
             release.send(())?;
             assert!(first.join().map_err(|_| "the first ask unwound")?.is_ok());
             assert!(second
@@ -512,6 +526,7 @@ mod tests {
                 .is_err());
             Ok(())
         })?;
+        assert_eq!(admitted.re_admission_runs(), 2);
         assert!(rejoin().is_err());
         Ok(())
     }

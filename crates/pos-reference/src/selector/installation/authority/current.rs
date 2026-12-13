@@ -20,6 +20,9 @@ mod tests;
 pub(super) struct Coalescer<R> {
     slots: Mutex<Slots<R>>,
     changed: Condvar,
+    /// Runs started, so tests can tell which calls a run served.
+    #[cfg(test)]
+    runs: std::sync::atomic::AtomicUsize,
 }
 
 /// The run in flight and the run that waits for it to finish.
@@ -72,6 +75,8 @@ impl<R: Clone> Coalescer<R> {
                 queued: None,
             }),
             changed: Condvar::new(),
+            #[cfg(test)]
+            runs: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -132,6 +137,8 @@ impl<R: Clone> Coalescer<R> {
             run,
             result: None,
         };
+        #[cfg(test)]
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let result = compute();
         publish.result = Some(result.clone());
         result
@@ -141,6 +148,21 @@ impl<R: Clone> Coalescer<R> {
 impl<R> Coalescer<R> {
     fn lock(&self) -> MutexGuard<'_, Slots<R>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs started so far.
+    #[cfg(test)]
+    pub(super) fn runs(&self) -> usize {
+        self.runs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Asks that joined the queued run, read under the lock.
+    #[cfg(test)]
+    pub(super) fn queued_waiters(&self) -> usize {
+        self.lock()
+            .queued
+            .as_ref()
+            .map_or(0, |queued| Arc::strong_count(queued).saturating_sub(1))
     }
 }
 
