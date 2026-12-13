@@ -1,14 +1,8 @@
-/// Private CLI compatibility adapter over generation-bound host senders.
-///
-/// The concrete `MemoryStore` or `SQLite` adapter and gate publication
-/// authority never escape `ErasureExecutionHostV1`.
 struct HostedCliStore {
     host: std::sync::Mutex<pos_runtime::ErasureExecutionHostV1>,
 }
 
 impl HostedCliStore {
-    /// Open `config` under the erasure authority the shared loader composes
-    /// from this process's deployment trust source.
     fn open(
         config: pos_store::StoreConfig,
     ) -> Result<Self, pos_local_erasure_loader::LocalErasureOpenErrorV1> {
@@ -18,9 +12,6 @@ impl HostedCliStore {
         )
     }
 
-    /// Open `config` under the erasure authority composed from `source`:
-    /// closed for a store without an erasure store identity, else the Local
-    /// erasure authority with no executor, or a typed refusal.
     fn open_with_trust(
         config: pos_store::StoreConfig,
         source: &pos_local_erasure_loader::LocalErasureTrustSourceV1,
@@ -50,7 +41,6 @@ impl pos_core::store::EventStore for HostedCliStore {
         &mut self,
         _gate: std::sync::Arc<pos_core::ErasureContainmentGateV1>,
     ) -> Result<(), pos_core::CoreError> {
-        // The host owns the concrete gate; this adapter exposes only its read-only view.
         Err(pos_core::CoreError::ErasureContainmentUnavailable)
     }
 
@@ -140,8 +130,6 @@ impl pos_core::store::EventStore for HostedCliStore {
     }
 }
 
-/// The store error of a refused open: a refused composition is a storage
-/// error naming its typed refusal.
 fn hosted_cli_open_error(
     error: pos_local_erasure_loader::LocalErasureOpenErrorV1,
 ) -> pos_core::CoreError {
@@ -285,10 +273,6 @@ mod hosted_cli_store_tests {
     }
 }
 
-/// ADR-136 acceptance test 11 for the CLI root (#1450): its store open
-/// composes the closed authority for a store without an erasure store
-/// identity, recovers a store that holds a Local erasure request from valid
-/// credentials, and refuses missing or invalid ones.
 #[cfg(target_os = "linux")]
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
