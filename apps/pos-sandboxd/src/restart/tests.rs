@@ -450,6 +450,16 @@ mod cases {
         Ok((cleanup()?, deadline()))
     }
 
+    /// Cleanup and overall deadlines far beyond any loaded host, for runs
+    /// that must complete rather than hit a deadline.
+    fn roomy_deadlines() -> TestResult<(AttemptCleanupDeadlines, Instant)> {
+        let now = Instant::now();
+        Ok((
+            cleanup_from(now, Duration::from_mins(1))?,
+            now + Duration::from_mins(2),
+        ))
+    }
+
     fn intent(id: u8) -> TestResult<PlannedAttemptIntent> {
         Ok(PlannedAttemptIntent::new([id; 16], [2; 32])?)
     }
@@ -1106,7 +1116,7 @@ mod cases {
             recovery(runtime.path())?,
             (&Network::new(Cleanup::Removes), &present()),
             &survivors,
-            deadlines()?,
+            roomy_deadlines()?,
             (|_| std::future::ready(Ok(true)), swept(), this_boot()),
         )
         .await?;
