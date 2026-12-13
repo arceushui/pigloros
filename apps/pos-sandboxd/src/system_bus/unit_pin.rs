@@ -100,34 +100,28 @@ impl SystemdTransientUnitTransport {
         started: &SystemdVerifiedStart,
         cgroup: &BoundAttemptCgroup,
     ) -> TransportResult<(u64, ReleaseResources)> {
-        let (activated, runtime_timeout) =
-            self.activation_and_timeout_profile(started, cgroup).await?;
+        let (activated, runtime_timeout) = self.activation_and_timeout(started, cgroup).await?;
         let running = self.observe_running(started).await;
         let baseline = cgroup.capture_limit_events()?;
         let effective = cgroup.read_effective_limits()?;
         Ok((
             activated,
             ReleaseResources::new(activated, baseline, effective, running)
-                .with_runtime_timeout(runtime_timeout),
+                .with_runtime_timeout(Some(runtime_timeout)),
         ))
     }
 
-    async fn activation_and_timeout_profile(
+    async fn activation_and_timeout(
         &self,
         started: &SystemdVerifiedStart,
         cgroup: &BoundAttemptCgroup,
-    ) -> TransportResult<(u64, Option<crate::RunningTimeoutWitness>)> {
+    ) -> TransportResult<(u64, crate::RunningTimeoutWitness)> {
         let unit = UnitProxy::builder(&self.connection)
             .path(started.unit_path.clone())
             .cache_properties(CacheProperties::No)
             .build()
             .await;
         let activated = activated_with(unit).await?;
-        if started.profile
-            == pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical
-        {
-            return Ok((activated, None));
-        }
         let invocation = cgroup
             .invocation_id()
             .ok_or(SystemdTransientUnitTransportError::InvocationIdMalformed)?;
@@ -136,7 +130,7 @@ impl SystemdTransientUnitTransport {
             .await
             .map_err(SystemdTransientUnitTransportError::RunningTimeout)?
             .ok_or(SystemdTransientUnitTransportError::NoRunningTimeoutWitness)?;
-        Ok((activated, Some(running)))
+        Ok((activated, running))
     }
 
     /// The unit's `active` and `running` state with the monotonic times around the reads.
