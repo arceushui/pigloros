@@ -2219,6 +2219,21 @@ fn completed_generation_rechecks_the_persisted_basis<B: RecordingBackend>() -> T
 }
 both_backends!(completed_generation_rechecks_the_persisted_basis);
 
+fn step_returns_the_dispatch_error<B: RecordingBackend>() -> TestResult {
+    let mut setup = prepare::<B>()?;
+    assert_eq!(run(&mut setup, &mut Stager::default())?, reference()?);
+    let (change, conflict) = fact_changes().into_iter().next().ok_or("no fact change")?;
+    let mut setup = republish(setup, change)?;
+    let mut stager = Stager::default();
+    assert_eq!(
+        step(&mut setup, &mut stager, budget_of(0)),
+        Err(SuffixError::InvalidationConflict(conflict))
+    );
+    assert!(stager.seen.is_empty());
+    Ok(())
+}
+both_backends!(step_returns_the_dispatch_error);
+
 /// A plan edit with the declared and the incomplete replay claim.
 type ClaimCase = (fn(&mut CounterfactualPlanV1), ReplayClaimV1, ReplayClaimV1);
 
