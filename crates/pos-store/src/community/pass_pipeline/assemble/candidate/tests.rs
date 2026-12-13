@@ -35,7 +35,7 @@ type TestResult = Fallible<()>;
 type Schema = pos_core::community_lifecycle::CommunityMetadataSchemaV1;
 
 /// What the borrowed supplied members point into.
-struct Parts<'a> {
+pub(in crate::community) struct Parts<'a> {
     bindings: Vec<CommunityMemberBindingV1<'a>>,
     closures: Vec<CommunitySourceClosureV1<'a>>,
     outputs: Vec<CommunityPassWorkerOutputV1>,
@@ -202,7 +202,7 @@ fn progress(at: usize) -> CommunityPassProgressV1<'static> {
 }
 
 impl<'a> Parts<'a> {
-    fn members(
+    pub(in crate::community) fn members(
         &'a self,
         steps: &[CommunityPassMemberSuppliedV1<'a>],
     ) -> Vec<CommunityFinishMemberSuppliedV1<'a>> {
@@ -237,7 +237,7 @@ fn materialization() -> CommunityMaterializationReferenceV1 {
     }
 }
 
-fn supplied<'a>(
+pub(in crate::community) fn supplied<'a>(
     parts: &Parts<'_>,
     members: &'a [CommunityFinishMemberSuppliedV1<'a>],
     retained: &'a [CommunitySealRetainedV1<'a>],
@@ -262,7 +262,7 @@ fn supplied<'a>(
 
 /// Reserve a pass of both members, whose record holds them in the profile
 /// roster's order, and hand its supplied facts to `check`.
-fn finishing(
+pub(in crate::community) fn finishing(
     check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
 ) -> TestResult {
     let roster = Roster::release_one()?;

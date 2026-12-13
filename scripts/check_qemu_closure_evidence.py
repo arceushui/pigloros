@@ -80,6 +80,8 @@ from typing import NamedTuple
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import generate_pmf1_golden_vectors as golden  # noqa: E402
+import provider_conformance_report as pcr1  # noqa: E402
+import provider_records as records  # noqa: E402
 
 
 PINNED_NIXPKGS_REV = "f1e5c356f35d07e7b71a6b5e6c9338e0b029e0c0"
@@ -101,6 +103,8 @@ PROVENANCE_FILES = (
     "scripts/qemu_qmp_query_kvm.py",
     "scripts/qemu_timeout_proof.py",
     "scripts/generate_pmf1_golden_vectors.py",
+    "scripts/provider_conformance_report.py",
+    "scripts/provider_records.py",
     "deploy/nixos/flake.nix",
     "deploy/nixos/flake.lock",
     "deploy/nixos/modules/mountfsd-activation.nix",
@@ -112,6 +116,7 @@ PROVENANCE_FILES = (
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt",
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.key",
     "deploy/nixos/dev-trust/fixture-reviewer-dev-test.key",
+    "deploy/nixos/dev-trust/evidence-reviewer-dev-test.id",
     "deploy/sysctl.d/60-piglor-sandbox.conf",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json",
 )
@@ -1858,6 +1863,20 @@ def check_provider_describe(evidence: Evidence) -> dict:
     return {"sdy1_bytes": len(sdy1), "spm1_bytes": len(spm1), "spm1_digest": digest.hex()}
 
 
+def check_provider_subject(evidence: Evidence, architecture: str, reviewer_key_id: str) -> dict:
+    """The tested provider's PCR1 digests and the unsigned PCR1 of the architecture."""
+    base = f"guest/daemon/{DESCRIBE_CASE}"
+    try:
+        subject = records.conformance_subject(evidence.raw(f"{base}/sdy1"), evidence.raw(f"{base}/spm1"))
+        unsigned = pcr1.pcr1_unsigned(
+            architecture, subject, pcr1.pcf1_digest(pcr1.CASES_VECTOR.read_bytes()), reviewer_key_id)
+    except (records.RecordError, pcr1.ReportError) as error:
+        raise EvidenceError(f"the provider records do not give a PCR1 subject: {error}") from error
+    return {"subject": {name: value.hex() for name, value in subject._asdict().items()},
+            "pcr1_unsigned": {"encoding": unsigned.encoding.hex(),
+                              "report_digest": unsigned.report_digest.hex()}}
+
+
 def check_credentials(evidence: Evidence, path: str, name: str) -> None:
     """Each credential list of the runtime unit is present and empty (R11 5.2)."""
     seen = {}
@@ -1986,7 +2005,8 @@ def check_provenance(evidence: Evidence, repository: pathlib.Path) -> dict:
 
 
 def check(root: pathlib.Path, architecture: str, certificate: str, lock: dict,
-          repository: pathlib.Path = REPOSITORY, *, untrusted_certificate: str) -> dict:
+          repository: pathlib.Path = REPOSITORY, *, untrusted_certificate: str,
+          reviewer_key_id: str) -> dict:
     if architecture not in ARCHITECTURES:
         raise EvidenceError(f"unsupported architecture {architecture!r}")
     der = pem_certificate(certificate)
@@ -2020,6 +2040,7 @@ def check(root: pathlib.Path, architecture: str, certificate: str, lock: dict,
         "private_network": check_network(evidence),
         "provider_runtime": check_daemon(evidence),
         "provider_describe": check_provider_describe(evidence),
+        "provider_conformance": check_provider_subject(evidence, architecture, reviewer_key_id),
         "terminal_i13": check_terminal_i13(evidence),
         "proc_directory": check_proc_directory(evidence),
     }
@@ -2050,13 +2071,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--untrusted-certificate", required=True, type=pathlib.Path)
     parser.add_argument("--flake-lock", required=True, type=pathlib.Path)
     parser.add_argument("--verdict", required=True, type=pathlib.Path)
+    parser.add_argument("--reviewer-key-id", required=True, help="the reviewer named by the unsigned PCR1")
     parser.add_argument("evidence", type=pathlib.Path)
     arguments = parser.parse_args(argv)
     try:
         verdict = check(arguments.evidence, arguments.architecture,
                         arguments.certificate.read_text(encoding="utf-8"),
                         json.loads(arguments.flake_lock.read_text(encoding="utf-8")),
-                        untrusted_certificate=arguments.untrusted_certificate.read_text(encoding="utf-8"))
+                        untrusted_certificate=arguments.untrusted_certificate.read_text(encoding="utf-8"),
+                        reviewer_key_id=arguments.reviewer_key_id)
         with arguments.verdict.open("x", encoding="utf-8") as output:
             json.dump(verdict, output, indent=2, sort_keys=True)
             output.write("\n")

@@ -19,6 +19,8 @@ provenance_files=(
   scripts/qemu_qmp_query_kvm.py
   scripts/qemu_timeout_proof.py
   scripts/generate_pmf1_golden_vectors.py
+  scripts/provider_conformance_report.py
+  scripts/provider_records.py
   deploy/nixos/flake.nix
   deploy/nixos/flake.lock
   deploy/nixos/modules/mountfsd-activation.nix
@@ -30,6 +32,7 @@ provenance_files=(
   deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt
   deploy/nixos/dev-trust/root-hash-untrusted-dev-test.key
   deploy/nixos/dev-trust/fixture-reviewer-dev-test.key
+  deploy/nixos/dev-trust/evidence-reviewer-dev-test.id
   deploy/sysctl.d/60-piglor-sandbox.conf
   crates/pos-conformance/tests/vectors/provider-cases-v1.json
 )
