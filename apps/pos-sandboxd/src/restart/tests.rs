@@ -39,7 +39,7 @@ mod cases {
     /// The fixture root's recorded mapper and loop generations.
     const FIXTURE_GENERATIONS: Generations = [((253, 3), 102), ((7, 7), 101)];
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum Listing {
         Empty,
         Surviving,
@@ -227,7 +227,7 @@ mod cases {
     }
 
     /// What the fake egress probe observes.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum Property {
         Present,
         /// Forwarded traffic does not pass the host.
@@ -346,7 +346,7 @@ mod cases {
     }
 
     /// How a fake surviving-resource step ends.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Outcome {
         Succeeds,
         Fails,
@@ -873,7 +873,7 @@ mod cases {
             let runtime = seed(true)?;
             let host = host(listing, vec![unit(2)?]).await?;
             let network = Network::new(Cleanup::Removes);
-            let (cleanup, deadline) = deadlines_for(!matches!(listing, Listing::Fails))?;
+            let (cleanup, deadline) = deadlines_for(listing != Listing::Fails)?;
             let result = reconcile_restart(
                 &host.transport,
                 recovery(runtime.path())?,
@@ -988,7 +988,7 @@ mod cases {
                 recovered,
                 (&network, &egress),
                 &FakeSurvivors::succeeding(&host),
-                deadlines_for(matches!(property, Property::Hangs))?,
+                deadlines_for(property == Property::Hangs)?,
                 (
                     |_| {
                         devices.fetch_add(1, Ordering::SeqCst);
@@ -1100,7 +1100,7 @@ mod cases {
                 recovery(runtime.path())?,
                 (&network, &present()),
                 &survivors,
-                deadlines()?,
+                deadlines_for(outcome == Outcome::Hangs)?,
                 (|_| std::future::ready(Ok(true)), swept(), this_boot()),
             )
             .await;
@@ -1307,7 +1307,7 @@ mod cases {
                 recovery(runtime.path())?,
                 (&network, &present()),
                 &survivors,
-                deadlines_for(matches!(outcome, Outcome::Hangs))?,
+                deadlines_for(outcome == Outcome::Hangs)?,
                 (
                     |_| {
                         probes.fetch_add(1, Ordering::SeqCst);
