@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use super::*;
-use crate::root::{OwnerRootPathsV1, OwnerRootV1};
+use crate::root::{OwnerRootErrorV1, OwnerRootPathsV1, OwnerRootV1};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -134,7 +134,7 @@ fn stage_record(store: &mut QualifiedSqliteStoreV1, owner_id: &str, epoch: u64) 
 struct World {
     root: ClosingRoot,
     state: tempfile::TempDir,
-    _database: tempfile::TempDir,
+    database: tempfile::TempDir,
 }
 
 struct ClosingRoot(Vec<OwnerRootV1>);
@@ -220,13 +220,52 @@ impl World {
         })?;
         Ok(Self {
             state,
-            _database: database,
+            database,
             root: ClosingRoot(vec![root]),
         })
     }
 
     fn leaf(&self) -> PathBuf {
         self.state.path().join("pigloros")
+    }
+
+    fn paths(&self) -> OwnerRootPathsV1<'_> {
+        OwnerRootPathsV1 {
+            state_directory: self.state.path(),
+            database_directory: self.database.path(),
+            main_basename: MAIN,
+        }
+    }
+
+    /// Close the root, run `sql` over the closed store, and compose again.
+    fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
+        for root in std::mem::take(&mut self.root.0) {
+            root.close()?;
+        }
+        rusqlite::Connection::open(self.database.path().join(MAIN))?.execute_batch(sql)?;
+        let composed = OwnerRootV1::compose(&self.paths());
+        Ok(match composed {
+            Ok(root) => {
+                self.root.0.push(root);
+                None
+            }
+            Err(error) => Some(error),
+        })
+    }
+
+    fn restart(&mut self) -> TestResult<Option<OwnerRootErrorV1>> {
+        self.restart_after("")
+    }
+
+    fn own_record_at(&mut self, byte: u8, epoch: u64, root: TimelineId) -> TestResult {
+        let owner_id = owner(byte)?;
+        Ok(self
+            .root
+            .root()
+            .seams()
+            .store
+            .guarded(|binding| commit_key_staging_record(binding, &owner_id, epoch, root))
+            .map_err(|_| "guard")??)
     }
 
     fn recover(&mut self) -> Result<OrphanRecoveryReportV1, OrphanRecoveryErrorV1> {
@@ -667,19 +706,90 @@ fn an_unreadable_ledger_refuses_and_deletes_nothing() -> TestResult {
 }
 
 #[test]
-fn an_unreadable_registry_refuses_and_deletes_nothing() -> TestResult {
+fn the_next_start_recovers_an_orphan_of_this_store() -> TestResult {
     let mut world = Scene {
-        registry: false,
+        rows: Some(&[(2, 1, OWN), (2, 2, OWN)]),
+        wraps: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
+    assert_eq!(world.restart()?, None);
+    world.expect_state(0, 0, &[2])
+}
+
+fn fence_sql(timeline: TimelineId, code: u8, malformed: bool) -> String {
+    let pragma = if malformed {
+        "PRAGMA ignore_check_constraints = ON;"
+    } else {
+        ""
+    };
+    format!(
+        "{pragma} INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code) \
+         VALUES ('{timeline}', zeroblob(32), {code});"
+    )
+}
+
+#[test]
+fn a_fenced_recorded_root_keeps_its_attempt_and_readiness_stays_ready() -> TestResult {
+    for (code, malformed) in [(2, false), (9, true)] {
+        let mut world = Scene {
+            rows: Some(&[(2, 1, OWN), (3, 1, OWN)]),
+            wraps: &[(2, 1), (3, 1)],
+            ..Scene::EMPTY
+        }
+        .build()?;
+        let fenced = TimelineId::new();
+        world.own_record_at(2, 1, fenced)?;
+        world.own_record(3, 1)?;
+        assert_eq!(
+            world.restart_after(&fence_sql(fenced, code, malformed))?,
+            None
+        );
+        world.expect_state(1, 1, &[1])?;
+        assert_eq!(world.staging_rows()?[0].owner_id, owner(2)?);
+        assert_eq!(world.recover(), Ok(retained(1)));
+        world.expect_state(1, 1, &[1])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unparsable_recorded_root_refuses_readiness_and_deletes_nothing() -> TestResult {
+    let mut world = Scene {
+        rows: Some(&[(2, 1, OWN)]),
+        wraps: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
+    let bad = format!(
+        "PRAGMA ignore_check_constraints = ON; \
+         UPDATE subject_key_staging SET root_timeline_id = '{}';",
+        "Z".repeat(26)
+    );
+    assert_eq!(
+        world.restart_after(&bad)?,
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    assert_eq!(world.files()?.len(), 1);
+    assert_eq!(world.ledger_epochs()?, vec![1]);
+    Ok(())
+}
+
+#[test]
+fn a_recovery_refusal_at_start_refuses_readiness_and_releases_the_lock() -> TestResult {
+    let mut world = Scene {
         rows: Some(&[]),
         garbage: &[(2, 1)],
         ..Scene::EMPTY
     }
     .build()?;
     assert_eq!(
-        world.recover(),
-        Err(OrphanRecoveryErrorV1::Refused(REGISTRY))
+        world.restart()?,
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
     );
-    assert_eq!(world.files()?.len(), 2);
+    assert!(SubjectEncryptorLock::acquire(world.state.path()).is_ok());
     Ok(())
 }
 

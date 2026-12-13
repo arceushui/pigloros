@@ -15,7 +15,9 @@ use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::{SubjectNonceLedgerRowV1, SubjectNonceLedgerV1};
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::gateway_consent_lease::GatewayConsentLeaseErrorV1;
+use pos_store::sqlite::owner_store_adapters::key_lifecycle;
 use pos_store::sqlite::subject_append_receipts::APPEND_MAC_KEY_FILE_NAME;
+use pos_store::sqlite::subject_key_staging::SubjectKeyLifecycleV1;
 use pos_store::sqlite::SqliteStore;
 use pos_store::subject_data_consumer::{SubjectDataConsumerErrorV1, SubjectNonceReservationPortV1};
 use sha2::{Digest, Sha256};
@@ -397,10 +399,46 @@ fn composing_never_touches_a_present_valid_ledger() -> TestResult {
 }
 
 #[test]
-fn composing_never_touches_a_present_corrupt_ledger() -> TestResult {
+fn a_present_corrupt_ledger_refuses_readiness_and_is_never_touched() -> TestResult {
     let fixture = installed(true)?;
-    recompose_over(&fixture, b"not a ledger")?;
+    recompose(&fixture)?;
+    replace_ledger(&fixture, b"not a ledger")?;
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
     assert_eq!(fs::read(fixture.leaf().join(LEDGER))?, b"not a ledger");
+    assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
+    Ok(())
+}
+
+#[test]
+fn composing_provisions_the_key_registry() -> TestResult {
+    let fixture = installed(true)?;
+    let owner_id = subject_owner_id(subject())?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let lifecycle = root
+        .seams()
+        .store
+        .guarded(|binding| key_lifecycle(binding, &owner_id, 1))??;
+    assert_eq!(lifecycle, SubjectKeyLifecycleV1::Absent);
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_key_registry_refuses_readiness() -> TestResult {
+    let fixture = uninstalled(true)?;
+    seed_fence_rows(
+        &fixture,
+        "INSERT INTO key_registry (singleton, state_cbor) VALUES (1, X'01')",
+    )?;
+    install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
     Ok(())
 }
 

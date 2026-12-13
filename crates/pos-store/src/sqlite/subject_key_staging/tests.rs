@@ -763,6 +763,75 @@ fn recovery_deletes_foreign_and_registered_records_and_returns_the_orphans() -> 
 }
 
 #[test]
+fn recovery_skips_an_attempt_whose_recorded_root_is_fenced() -> TestResult {
+    let store = registry_store()?;
+    let fenced = TimelineId::new();
+    let malformed = TimelineId::new();
+    let (well_formed, bad, free) = (owner(1), owner(2), owner(3));
+    for (subject, timeline) in [(&well_formed, fenced), (&bad, malformed), (&free, root())] {
+        store.commit_subject_key_staging_record(&staging_identity(subject, 1, &STORE), timeline)?;
+    }
+    fence(&store.conn, fenced, 2)?;
+    store
+        .conn
+        .execute_batch("PRAGMA ignore_check_constraints = ON")?;
+    fence(&store.conn, malformed, 9)?;
+    store
+        .conn
+        .execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+
+    let orphans = store.recover_subject_key_staging(&STORE)?;
+    assert_eq!(
+        orphans
+            .iter()
+            .map(|record| &record.owner_id)
+            .collect::<Vec<_>>(),
+        vec![&free],
+        "a fenced root keeps its attempt out of the orphans"
+    );
+    assert_eq!(
+        rows(&store.conn)?,
+        vec![
+            row_of(&well_formed, 1, &STORE),
+            row_of(&bad, 1, &STORE),
+            row_of(&free, 1, &STORE)
+        ],
+        "no record is deleted"
+    );
+    store.conn.execute(
+        "DELETE FROM erasure_fence_rows WHERE timeline_id = ?1",
+        [fenced.to_string()],
+    )?;
+    assert_eq!(
+        store.recover_subject_key_staging(&STORE)?.len(),
+        2,
+        "the attempt is recovered once the fence is gone"
+    );
+    Ok(())
+}
+
+#[test]
+fn provisioning_creates_a_missing_registry_and_never_touches_an_existing_one() -> TestResult {
+    let mut store = SqliteStore::open_in_memory()?;
+    assert!(store.load_key_registry()?.is_none());
+    store.provision_key_registry_if_absent()?;
+    assert!(
+        load_registry(&store)? == KeyRegistryStateV1::new(),
+        "an empty registry is created"
+    );
+
+    let subject = owner(1);
+    register_directly(&mut store, &subject, 1, 31)?;
+    let before = load_registry(&store)?;
+    store.provision_key_registry_if_absent()?;
+    assert!(
+        load_registry(&store)? == before,
+        "an existing registry is untouched"
+    );
+    Ok(())
+}
+
+#[test]
 fn reading_staging_records_preserves_foreign_and_registered_rows() -> TestResult {
     let mut store = registry_store()?;
     let registered = owner(1);

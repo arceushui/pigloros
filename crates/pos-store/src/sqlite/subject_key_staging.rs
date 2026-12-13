@@ -415,6 +415,15 @@ impl Drop for SnapshotGuard<'_> {
     }
 }
 
+/// The records of `rows` whose recorded root Timeline carries no B6 row. An
+/// unreadable or malformed row fences the Timeline too.
+fn unfenced_records(conn: &Connection, rows: Vec<StagedRowV1>) -> Vec<SubjectKeyStagingRecordV1> {
+    rows.into_iter()
+        .map(|row| row.record)
+        .filter(|record| require_no_erasure_fence_rows(conn, record.root_timeline_id).is_ok())
+        .collect()
+}
+
 /// Delete exactly the record `(owner_id, epoch, store_file_id)` and report
 /// whether it existed.
 fn delete_record(
@@ -743,7 +752,10 @@ impl SqliteStore {
     ///   identity.
     ///
     /// The remaining own records are orphans of this store, returned in
-    /// `(owner_id, epoch)` order and left in the table. The owner applies the
+    /// `(owner_id, epoch)` order and left in the table, except those whose
+    /// recorded root Timeline carries a B6 row (well-formed, unreadable or
+    /// malformed): those stay in the table and out of the result, with their
+    /// files and SNL1 row, for a later start, and recovery goes on. The owner applies the
     /// P5 SNL1 guard, deletes the wrap and binding files and the SNL1 row
     /// where the guard allows, and then calls
     /// [`Self::delete_subject_key_staging_record`] for each.
@@ -762,7 +774,7 @@ impl SqliteStore {
             self.staging_transaction(|store| {
                 store.available_subject_registry().and_then(|registry| {
                     read_staging_rows(&store.conn).and_then(|rows| {
-                        let (orphans, settled): (Vec<_>, Vec<_>) =
+                        let (candidates, settled): (Vec<_>, Vec<_>) =
                             rows.into_iter().partition(|row| {
                                 row.record.store_file_id == bound
                                     && lifecycle_in(
@@ -781,7 +793,7 @@ impl SqliteStore {
                                 )
                                 .map(|_| ())
                             })
-                            .map(|()| orphans.into_iter().map(|row| row.record).collect())
+                            .map(|()| unfenced_records(&store.conn, candidates))
                     })
                 })
             })

@@ -373,7 +373,7 @@ fn a_missing_binding_refuses_the_unlock() -> TestResult {
 }
 
 #[test]
-fn a_refused_write_is_reported_and_writes_nothing() -> TestResult {
+fn a_corrupt_ledger_refuses_startup_and_writes_nothing() -> TestResult {
     let fixture = Installed::enrolled()?;
     let mut env = fixture.env();
     fs::write(
@@ -381,7 +381,7 @@ fn a_refused_write_is_reported_and_writes_nothing() -> TestResult {
         b"garbage",
     )?;
     let text = document(&fixture, 2);
-    assert_refused(&mut env, &fixture, &text, CliError::WriteRefused);
+    assert_refused(&mut env, &fixture, &text, CliError::InterfaceUnavailable);
     assert_eq!(stored(&fixture)?, 0);
     Ok(())
 }
