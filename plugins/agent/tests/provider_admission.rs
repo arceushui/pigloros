@@ -1,4 +1,3 @@
-//! ADR-046 provider output reaches the Timeline only through ADR-021 host admission.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use std::sync::Arc;

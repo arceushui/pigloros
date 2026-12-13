@@ -1,10 +1,3 @@
-//! Admitted staged Reducer of the World Plugin (ADR-113 §7).
-//!
-//! This module is the effect-free boundary checked by this crate's
-//! `clippy.toml`: the `forbid` header below re-raises the disallowed
-//! method, type and macro lists and the print, debug and exit lints, so no
-//! item in this module can allow or expect any of them. The WOB1 decoder it
-//! calls lives outside this module and is covered by review (ADR-113 §7).
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -22,7 +15,6 @@ use pos_core::{
 
 use crate::{WorldObservationV1, EVENT_TYPE_OBSERVATION_V1};
 
-/// Projects the latest accepted WOB1 body observation without a physics backend.
 pub struct WorldReducer;
 
 const _: () = assert!(core::mem::size_of::<WorldReducer>() == 0);

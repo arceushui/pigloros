@@ -1,8 +1,3 @@
-//! ADR-024 Revision 1 Decisions 3 and 7: one `AgentPlugin` registration per
-//! registry. Many simulated entities are entities of that one registration;
-//! a second `AgentPlugin` registration, or any second claimant of the
-//! Recorder type, is rejected.
-
 use pos_core::{Capability, EntityId, Kind, Plugin, PluginId};
 use pos_plugin_agent::{
     AgentDriver, AgentPlugin, AgentReducer, RoundRobinPolicy, EVENT_TYPE_ACTION,

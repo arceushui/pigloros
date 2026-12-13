@@ -65,8 +65,6 @@ pub struct ActionCatalogueV1 {
 }
 
 impl ActionCatalogueV1 {
-    /// Builds a declaration-ordered action catalogue.
-    ///
     /// # Errors
     ///
     /// Returns [`AgentDecisionError`] when the count, identifier length,
@@ -178,8 +176,6 @@ pub struct AgentProviderProvenanceV1 {
 }
 
 impl AgentProviderProvenanceV1 {
-    /// Builds the host-owned provider provenance.
-    ///
     /// # Errors
     ///
     /// Returns [`AgentDecisionError`] when an identifier or version violates
@@ -431,8 +427,6 @@ pub enum ProviderDecisionV1 {
 }
 
 impl ProviderDecisionV1 {
-    /// Builds an accepted provider decision from bounded wire values.
-    ///
     /// # Errors
     ///
     /// Returns [`AgentDecisionError`] when the action index or confidence is
@@ -645,12 +639,10 @@ pub struct DecisionRecordV1 {
 }
 
 impl DecisionRecordV1 {
-    /// Builds a record whose digest presence is possible for its normalized result.
-    ///
     /// # Errors
     ///
     /// Returns [`AgentDecisionError::InvalidResponseDigest`] when the result and
-    /// digest presence violate ADR-046's fixed Live failure matrix.
+    /// digest presence violate the fixed Live failure matrix.
     pub fn try_new(
         request: AgentDecisionRequestV1,
         request_hash: [u8; 32],
@@ -775,8 +767,6 @@ pub struct AgentActionV1 {
 }
 
 impl AgentActionV1 {
-    /// Builds a derived Agent action from validated protocol values.
-    ///
     /// # Errors
     ///
     /// Returns [`AgentDecisionError`] when the action identifier or confidence
@@ -877,8 +867,6 @@ impl AgentActionV1 {
     }
 }
 
-/// Returns whether a CBOR value identifies itself as an `AgentAction` V1 wire
-/// candidate. Callers must still use [`AgentActionV1::decode`] to validate it.
 #[must_use]
 pub fn is_agent_action_wire(input: &[u8]) -> bool {
     let inspection_len = input.len().min(MAX_ENCODED_ACTION_BYTES);
@@ -1405,7 +1393,6 @@ fn validate_printable_ascii(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-
     trait TestValueExt<T> {
         fn test_ok(self) -> T;
     }
