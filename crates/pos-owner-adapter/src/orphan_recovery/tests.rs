@@ -254,6 +254,23 @@ impl World {
         })
     }
 
+    /// Add a record of another store through a second connection to the
+    /// open store.
+    fn insert_foreign_record(&self, byte: u8, epoch: u64) -> TestResult {
+        let connection = rusqlite::Connection::open(self.database.path().join(MAIN))?;
+        connection.busy_timeout(std::time::Duration::from_millis(200))?;
+        connection.execute(
+            "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id) \
+             VALUES (?1, ?2, X'01', ?3)",
+            rusqlite::params![
+                owner(byte)?,
+                i64::try_from(epoch)?,
+                TimelineId::new().to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
     fn restart(&mut self) -> TestResult<Option<OwnerRootErrorV1>> {
         self.restart_after("")
     }
@@ -605,7 +622,21 @@ fn another_epochs_foreign_row_does_not_shield_this_orphan() -> TestResult {
 }
 
 #[test]
-fn a_foreign_record_is_deleted_at_start_and_nothing_else_is() -> TestResult {
+fn a_foreign_record_is_deleted_and_nothing_else_is() -> TestResult {
+    let mut world = Scene {
+        rows: Some(&[(2, 1, FOREIGN)]),
+        wraps: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
+    world.insert_foreign_record(2, 1)?;
+    assert_eq!(world.record_count()?, 1);
+    assert_eq!(world.recover(), Ok(retained(1)));
+    world.expect_state(1, 0, &[1])
+}
+
+#[test]
+fn compose_deletes_a_foreign_record_at_start() -> TestResult {
     let mut world = Scene {
         seed: Some(|store| foreign_record(store, 2, 1)),
         rows: Some(&[(2, 1, FOREIGN)]),
@@ -613,8 +644,6 @@ fn a_foreign_record_is_deleted_at_start_and_nothing_else_is() -> TestResult {
         ..Scene::EMPTY
     }
     .build()?;
-    assert_eq!(world.record_count()?, 0);
-    assert_eq!(world.recover(), Ok(retained(1)));
     world.expect_state(1, 0, &[1])
 }
 

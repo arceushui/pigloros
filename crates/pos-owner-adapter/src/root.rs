@@ -290,7 +290,7 @@ fn bind_seams(
         })
 }
 
-/// Run R2 steps 3 to 5: the read-only B6 table check, SNL1 admission and P5.
+/// Run the read-only B6 table check, ledger admission and orphan recovery.
 fn admit_readiness(
     store: &mut QualifiedSqliteStoreV1,
     lock: &SubjectEncryptorLock,

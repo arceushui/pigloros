@@ -369,9 +369,7 @@ fn replace_ledger(fixture: &Fixture, bytes: &[u8]) -> TestResult {
     Ok(())
 }
 
-#[test]
-fn composing_never_touches_a_present_valid_ledger() -> TestResult {
-    let fixture = installed(true)?;
+fn ledger_with_row() -> TestResult<Vec<u8>> {
     let row = SubjectNonceLedgerRowV1 {
         owner_id: subject_owner_id(subject())?,
         epoch: 1,
@@ -383,13 +381,34 @@ fn composing_never_touches_a_present_valid_ledger() -> TestResult {
         data_next: 12,
         bootstrap_next: 3,
     };
-    let valid = SubjectNonceLedgerV1::new([row])?.as_bytes().to_vec();
+    Ok(SubjectNonceLedgerV1::new([row])?.as_bytes().to_vec())
+}
+
+#[test]
+fn composing_never_touches_a_present_valid_ledger() -> TestResult {
+    let fixture = installed(true)?;
+    let valid = ledger_with_row()?;
     let mut root = OwnerRootV1::compose(&fixture.paths())?;
     root.register_signing_identity(1, &signing_material())?;
     root.close()?;
     replace_ledger(&fixture, &valid)?;
     recompose(&fixture)?;
     assert_eq!(fs::read(fixture.leaf().join(LEDGER))?, valid);
+    Ok(())
+}
+
+#[test]
+fn an_absent_registry_with_a_ledger_row_refuses_readiness_and_changes_nothing() -> TestResult {
+    let fixture = installed(true)?;
+    recompose(&fixture)?;
+    let valid = ledger_with_row()?;
+    replace_ledger(&fixture, &valid)?;
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    assert_eq!(fs::read(fixture.leaf().join(LEDGER))?, valid);
+    assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
     Ok(())
 }
 

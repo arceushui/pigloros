@@ -776,7 +776,7 @@ impl SqliteStore {
     /// read is part of this transaction; the owner's later deletion of files,
     /// SNL1 row and record happens outside it.
     ///
-    /// The owner applies the P5 SNL1 guard, deletes the wrap and binding files
+    /// The owner applies the nonce ledger guard, deletes the wrap and binding files
     /// and the SNL1 row where the guard allows, and then calls
     /// [`Self::delete_subject_key_staging_record`] for each.
     ///
