@@ -318,6 +318,11 @@ impl Responder<'_> {
         refusal: ExecuteRefusal<AttemptLifecycleError>,
     ) {
         let (stream, cause) = refusal.into_parts();
+        #[cfg(feature = "test-support")]
+        crate::report_attempt_step(
+            identity.attempt_id.unwrap_or_default(),
+            &format!("refused {cause:?}"),
+        );
         let answer = match cause {
             RefusalCause::Staging(error) => Self::staging_answer(port, &error),
             RefusalCause::Claim(error) => lifecycle_answer(&error),
@@ -347,6 +352,11 @@ impl Responder<'_> {
             Ok(staged) => staged,
             Err(refusal) => {
                 let (stream, RefusalCause::Staging(error)) = refusal.into_parts();
+                #[cfg(feature = "test-support")]
+                crate::report_attempt_step(
+                    identity.attempt_id.unwrap_or_default(),
+                    &format!("refused staging {error:?}"),
+                );
                 let answer = Self::staging_answer(port, &error);
                 return self.reply(port, &stream, identity, answer);
             }

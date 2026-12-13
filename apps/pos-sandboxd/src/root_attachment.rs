@@ -167,7 +167,11 @@ impl VerifiedRootMount {
             .map_err(|_| ImageActivationError::EvidenceMismatch)
             .and_then(|admitted| {
                 recheck(kernel, self, directory, activated.as_ref(), || {
-                    entry.recheck()
+                    crate::timed_call(
+                        directory.intent().unit_name().as_str(),
+                        "authority recheck",
+                        || entry.recheck(),
+                    )
                 })
                 .and_then(|root| {
                     self.identity
@@ -372,11 +376,13 @@ where
             crate::report_release_step(directory.intent().unit_name().as_str(), "image mounted");
             mounted.and_then(|mount| {
                 attach_and_verify(kernel, directory, &expected, mount, || {
-                    admission
-                        .snapshot()
-                        .admit_held_image()
-                        .map(|_| ())
-                        .map_err(|_| ImageActivationError::EvidenceMismatch)
+                    crate::timed_call(
+                        directory.intent().unit_name().as_str(),
+                        "activation join",
+                        || admission.snapshot().admit_held_image(),
+                    )
+                    .map(|_| ())
+                    .map_err(|_| ImageActivationError::EvidenceMismatch)
                 })
             })
         }

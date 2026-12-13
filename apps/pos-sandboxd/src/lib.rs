@@ -866,6 +866,32 @@ fn report_attempt_step(attempt_id: [u8; 16], step: &str) {
     );
 }
 
+/// Run `call` for the attempt `unit`, and report its wall time and the CPU
+/// time of the calling thread, in microseconds, as one timing step.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+fn timed_call<T>(unit: &str, label: &str, call: impl FnOnce() -> T) -> T {
+    let thread = || rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    let (started, cpu_started) = (std::time::Instant::now(), thread());
+    let value = call();
+    let cpu_ended = thread();
+    let cpu_us = (cpu_ended.tv_sec - cpu_started.tv_sec) * 1_000_000
+        + (cpu_ended.tv_nsec - cpu_started.tv_nsec) / 1_000;
+    report_release_step(
+        unit,
+        &format!(
+            "{label} wall_us {} cpu_us {cpu_us}",
+            started.elapsed().as_micros()
+        ),
+    );
+    value
+}
+
+/// [`timed_call`] without the report, outside test support.
+#[cfg(all(target_os = "linux", not(feature = "test-support")))]
+fn timed_call<T>(_unit: &str, _label: &str, call: impl FnOnce() -> T) -> T {
+    call()
+}
+
 /// The `CLOCK_MONOTONIC` time as seconds with six decimals.
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 fn monotonic_now() -> String {
