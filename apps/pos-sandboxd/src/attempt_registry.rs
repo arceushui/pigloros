@@ -733,7 +733,7 @@ mod tests {
     }
 
     pub(super) fn fixture() -> TestResult<(tempfile::TempDir, File, u32)> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::test_fixtures::registry_tempdir()?;
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
         fs::create_dir(directory.path().join(REGISTRY_NAME))?;
         fs::set_permissions(
