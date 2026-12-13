@@ -732,8 +732,8 @@ mod tests {
     fn recorded_grants_carry_the_draft_fork_permission() -> TestResult {
         let actor = entity(ACTOR_ENTITY_ID).ok_or("the actor")?;
         let principal = fixture_principal().ok_or("the principal")?;
-        let grant = |categories: &str, fork_permitted| LocalConsentGrantDraftV1 {
-            purpose: "operation".to_owned(),
+        let grant = |purpose: &str, categories: &str, fork_permitted| LocalConsentGrantDraftV1 {
+            purpose: purpose.to_owned(),
             data_categories: vec![categories.to_owned()],
             export_permitted: false,
             fork_permitted,
@@ -742,15 +742,20 @@ mod tests {
             subject: actor,
             grantee: actor,
             grants: vec![
-                grant("timeline", true),
-                grant("society.signal", false),
-                grant("world.action.v1", true),
+                grant("operation", "timeline", true),
+                grant("operation", "society.signal", false),
+                grant("action", "world.action.v1", true),
             ],
         };
         let provision = LocalPrincipalProvisionV1::try_new_provisioned(
             &principal,
             [actor],
-            vec![GatewayOperationV1::CREATE_TIMELINE],
+            vec![
+                GatewayOperationV1::CREATE_TIMELINE,
+                GatewayOperationV1::APPEND_SIGNAL,
+                GatewayOperationV1::SUBMIT_WORLD_ACTION,
+                GatewayOperationV1::READ_SESSION,
+            ],
             Some(&consent),
             None,
         )?;
