@@ -1,17 +1,5 @@
-//! JSON serialiser for the static `ledger.json` (ADR-017 Decision 3).
-//!
-//! Pretty-printed JSON in insertion order; byte-deterministic for a given
-//! [`LedgerView`].
-
 use pos_plugin_ledger::LedgerView;
 
-/// Render the unified [`LedgerView`] as canonical pretty JSON.
-///
-/// [`LedgerView`] serialisation is infallible for all valid field types —
-/// there are no custom serialisers with fallible paths, so the `serde_json`
-/// error branch is unreachable. Returns `String` directly to avoid a
-/// spurious `Result` wrapping an unreachable error variant.
-///
 #[must_use]
 pub fn render_json(view: &LedgerView) -> String {
     serde_json::to_string_pretty(view).unwrap_or_default()
