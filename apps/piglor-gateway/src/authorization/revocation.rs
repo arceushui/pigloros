@@ -55,7 +55,7 @@ pub enum ConsentRevocationOutcomeV1 {
 impl GatewayAuthorization {
     /// The pinned consents and the ID of the Principal whose leaf grant
     /// holds them.
-    fn principal_consents(&self) -> Option<(GatewayConsentsV1, [u8; 16])> {
+    pub(crate) fn principal_consents(&self) -> Option<(GatewayConsentsV1, [u8; 16])> {
         let pinned = self.pinned();
         let principal = pinned
             .view
@@ -301,7 +301,7 @@ impl Gateway {
     /// Bring the pinned consents current with the store while the caller
     /// holds the authority commit fence exclusively, and return them with
     /// the Principal's ID.
-    async fn current_consents(
+    pub(crate) async fn current_consents(
         &self,
         authorization: &GatewayAuthorization,
     ) -> Result<(GatewayConsentsV1, [u8; 16]), GatewayError> {

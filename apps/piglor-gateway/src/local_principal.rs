@@ -4142,16 +4142,7 @@ mod tests {
                     .ok()
             }
         });
-        // The revocation has passed its own decision once it is queued for
-        // the exclusive fence behind the admitted operation.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !authorization.commit_fence_contended() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the revocation queues for the exclusive fence"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        until_fence_queued(&authorization).await?;
         drop(authorization);
         assert!(
             !revoking.is_finished(),
@@ -4184,6 +4175,169 @@ mod tests {
         gateway.shutdown().await?;
         drop(gateway);
         drop(app);
+        Ok(())
+    }
+
+    /// Wait until an exclusive fence is queued behind the operations
+    /// `authorization` has admitted.
+    async fn until_fence_queued(authorization: &GatewayAuthorization) -> TestResult {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !authorization.commit_fence_contended() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the revocation queues for the exclusive fence"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+
+    /// The revocation of the first consent of the Local Principal, at the
+    /// fence its Timeline's head implies, with the Timeline's ID.
+    async fn first_consent_revocation(
+        gateway: &Gateway,
+        authorization: &GatewayAuthorization,
+        consent_ref: &Value,
+    ) -> TestResult<(String, pos_core::ConsentRevokedV1)> {
+        let (consents, _) = gateway.current_consents(authorization).await?;
+        let consent_ref = pos_core::EventId::from_ulid(Ulid::from_string(
+            consent_ref.as_str().ok_or("a consent ref is text")?,
+        )?);
+        let consent = consents
+            .named_for(actor()?, consent_ref)
+            .ok_or("the actor is a party to the consent")?;
+        Ok((
+            consents.timeline().to_string(),
+            pos_core::ConsentRevokedV1 {
+                subject_id: consents.subject(),
+                grantee_id: consent.grantee(),
+                grant_seq: consent.grant_seq().as_u64(),
+                fence_seq: consents.head().as_u64().saturating_add(1),
+            },
+        ))
+    }
+
+    /// A direct revocation queued while an operation holds the shared fence
+    /// waits for it, and the next decision sees the revocation.
+    #[tokio::test]
+    async fn a_direct_revocation_waits_for_the_shared_fence_and_the_next_check_sees_it(
+    ) -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = sqlite_path(&directory)?;
+        bind_local(&path)?;
+        let actor = actor()?;
+        let (gateway, app) = consented_gateway(&path, &consented_provision()?)?;
+        let consent = session_of(&app, actor).await?["consents"][0]["consent_ref"].clone();
+        let authorization = gateway.authorization.clone().ok_or("an authorizer")?;
+        let (timeline, revocation) =
+            first_consent_revocation(&gateway, &authorization, &consent).await?;
+        let fence_seq = revocation.fence_seq;
+        let admitted = gateway
+            .authorize_operation(GatewayOperationV1::CREATE_TIMELINE, Some(actor), None, None)
+            .await?;
+        let revoking = tokio::spawn({
+            let gateway = gateway.clone();
+            async move {
+                gateway
+                    .issue_consent_revocation(&timeline, revocation)
+                    .await
+            }
+        });
+        until_fence_queued(&authorization).await?;
+        assert!(
+            !revoking.is_finished(),
+            "the revocation waits for the admitted operation"
+        );
+        drop(admitted);
+        let event = revoking.await??;
+        assert_eq!(event.seq.as_u64(), fence_seq);
+        let (pinned, _) = authorization
+            .principal_consents()
+            .ok_or("the pinned consents")?;
+        assert_eq!(pinned.head().as_u64(), fence_seq);
+        let (denied, problem) = create(&app, Some(actor)).await?;
+        assert_eq!(
+            (denied, problem["code"].clone()),
+            (StatusCode::FORBIDDEN, json!("revoked"))
+        );
+        drop(authorization);
+        gateway.shutdown().await?;
+        drop((gateway, app));
+        Ok(())
+    }
+
+    /// The revocation endpoint queued while an operation holds the shared
+    /// fence waits for it, then records the revocation.
+    #[tokio::test]
+    async fn the_revocation_endpoint_waits_for_the_shared_fence() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = sqlite_path(&directory)?;
+        bind_local(&path)?;
+        let actor = actor()?;
+        let (gateway, app) = consented_gateway(&path, &consented_provision()?)?;
+        let consent = session_of(&app, actor).await?["consents"][0]["consent_ref"].clone();
+        let authorization = gateway.authorization.clone().ok_or("an authorizer")?;
+        let admitted = gateway
+            .authorize_operation(GatewayOperationV1::CREATE_TIMELINE, Some(actor), None, None)
+            .await?;
+        let revoking = tokio::spawn({
+            let app = app.clone();
+            let consent = consent.clone();
+            async move { revoke_with(&app, actor, &consent, "waiting").await }
+        });
+        until_fence_queued(&authorization).await?;
+        assert!(
+            !revoking.is_finished(),
+            "the revocation waits for the admitted operation"
+        );
+        drop(admitted);
+        assert_eq!(revoking.await??.0, StatusCode::CREATED);
+        let (denied, problem) = create(&app, Some(actor)).await?;
+        assert_eq!(
+            (denied, problem["code"].clone()),
+            (StatusCode::FORBIDDEN, json!("revoked"))
+        );
+        drop(authorization);
+        gateway.shutdown().await?;
+        drop((gateway, app));
+        Ok(())
+    }
+
+    /// A Principal that binds no consent has no pinned consents to
+    /// recompose, yet the committed revocation is still returned.
+    #[tokio::test]
+    async fn a_committed_revocation_is_returned_when_the_principal_binds_no_consent() -> TestResult
+    {
+        let served = served_store(&served_provision()?)?;
+        let timeline = served.gateway.create_timeline("consent-host", None).await?;
+        let policy = ConsentGrantPolicyV1 {
+            subject_id: EntityId::new(),
+            grantee_id: EntityId::new(),
+            purpose_digest: [0; 32],
+            modalities: pos_core::MODALITY_LOCATION,
+            min_geo_resolution: 0,
+            fork_permitted: false,
+            export_permitted: false,
+            retention_days: 0,
+            expiry_secs: 0,
+            grant_seq: 1,
+        };
+        let _token = served.gateway.record_grant_for_test(timeline.id(), &policy);
+        let event = served
+            .gateway
+            .issue_consent_revocation(
+                &timeline.id().to_string(),
+                pos_core::ConsentRevokedV1 {
+                    subject_id: policy.subject_id,
+                    grantee_id: policy.grantee_id,
+                    grant_seq: 1,
+                    fence_seq: 1,
+                },
+            )
+            .await?;
+        assert_eq!(event.seq.as_u64(), 1);
+        served.gateway.shutdown().await?;
+        drop(served);
         Ok(())
     }
 
