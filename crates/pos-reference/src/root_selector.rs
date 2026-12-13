@@ -4404,7 +4404,7 @@ mod tests {
                 image.launch_policy().policy_digest,
                 image.request().authority.lps1_digest
             );
-            // Joined to the fixed installation reopened at this instant.
+            // Joined to the fixed installation re-admitted after this call.
             let held = image.admit_held_image()?;
             assert!(std::ptr::eq(held.snapshot(), &raw const image));
             let carried = rustix::fs::fstat(std::os::fd::AsFd::as_fd(&held))?;

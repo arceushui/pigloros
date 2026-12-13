@@ -1,5 +1,6 @@
 //! Authentication of SIC1's pinned bootstrap authority.
 
+mod current;
 mod recovery_identity;
 mod resolve;
 mod update;
@@ -17,6 +18,7 @@ use ed25519_dalek::VerifyingKey;
 use rustix::rand::{getrandom, GetRandomFlags};
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use super::{InstallationObjectKind, InstalledSelectorState, MANIFEST_LIMIT};
 use crate::provider_admission::AdmittedProviderBinary;
@@ -146,6 +148,7 @@ pub struct AdmittedSelectorProvider {
     bootstrap: AuthenticatedSelectorBootstrap,
     provider: AdmittedSandboxProvider,
     provider_manifest: Vec<u8>,
+    current: current::Coalescer<Result<Arc<Self>, InstallationError>>,
 }
 
 impl InstalledSelectorState {
@@ -319,6 +322,7 @@ impl AuthenticatedSelectorBootstrap {
             bootstrap: self,
             provider,
             provider_manifest,
+            current: current::Coalescer::new(),
         })
     }
 
@@ -379,6 +383,44 @@ impl AdmittedSelectorProvider {
     #[must_use]
     pub fn provider_manifest_bytes(&self) -> &[u8] {
         &self.provider_manifest
+    }
+
+    /// The current installation, re-admitted against this retained admission
+    /// by a run that started after this call.
+    ///
+    /// The run opens SIC1 (refusing a pending SIR1), requires its
+    /// `installation-digest` to be this admission's, authenticates its
+    /// authority and admits its provider. Concurrent calls on one retained
+    /// admission share one such run, but a run already in flight when a call
+    /// arrives never serves it, so every result is read after its call began.
+    /// A failed run fails every call it serves.
+    ///
+    /// # Errors
+    /// Pending recovery, a substituted installation, and any authentication
+    /// or admission failure of the current installation.
+    pub(crate) fn current(&self) -> Result<Arc<Self>, InstallationError> {
+        self.current
+            .ask_with(|| self.current_with(InstalledSelectorState::open))
+    }
+
+    /// One re-admission run of [`Self::current`] against the installation
+    /// `open` returns.
+    pub(crate) fn current_with(
+        &self,
+        open: impl FnOnce() -> Result<InstalledSelectorState, InstallationError>,
+    ) -> Result<Arc<Self>, InstallationError> {
+        let retained = self.bootstrap.installed.manifest().digest();
+        open()
+            .and_then(|current| {
+                if current.manifest().digest() == retained {
+                    Ok(current)
+                } else {
+                    Err(InstallationError::ArtifactInvalid)
+                }
+            })
+            .and_then(InstalledSelectorState::authenticate_bootstrap)
+            .and_then(AuthenticatedSelectorBootstrap::admit_provider)
+            .map(Arc::new)
     }
 
     pub(crate) fn selected_provider_sockets(&self) -> (&Path, &Path) {
