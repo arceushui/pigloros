@@ -39,6 +39,7 @@ use super::subject_key_staging::{
 const SUBJECT_TIMELINE_REFUSED: &str = "subject timeline lookup was refused";
 const SUBJECT_FIELD_REFUSED: &str = "subject field lookup was refused";
 const TIMELINE_READ_REFUSED: &str = "timeline lookup was refused";
+const TIMELINE_WRITE_REFUSED: &str = "timeline write was refused";
 
 /// Look up the receipt of `operation_key` against the request's digest.
 ///
@@ -100,6 +101,50 @@ pub fn subject_root_timeline(
         .and_then(|[id]| id.parse::<ulid::Ulid>().ok())
         .map(TimelineId::from_ulid)
         .ok_or_else(refused)
+}
+
+/// Add a root Timeline owned by `subject`, as a concurrent Gateway writer would.
+///
+/// Test support for the enrollment steps that race a second root; the owner
+/// never creates Timelines.
+///
+/// # Errors
+/// Fails closed with the Timeline write refusal when a row cannot be written.
+pub fn add_owned_root_timeline(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    subject: EntityId,
+) -> Result<TimelineId, CoreError> {
+    let timeline = TimelineId::new();
+    insert_owned_root(
+        &mut binding.store().conn,
+        &timeline.to_string(),
+        &subject.to_string(),
+    )
+    .map(|()| timeline)
+    .map_err(|_| CoreError::Storage(TIMELINE_WRITE_REFUSED.to_owned()))
+}
+
+/// Both rows of an owned root in one savepoint, so a failure leaves neither.
+fn insert_owned_root(
+    conn: &mut rusqlite::Connection,
+    id: &str,
+    owner: &str,
+) -> rusqlite::Result<()> {
+    conn.savepoint().and_then(|savepoint| {
+        savepoint
+            .execute(
+                "INSERT INTO timelines (id, mode, parent_id, chain_head)
+                 VALUES (?1, 'live', NULL, x'00')",
+                [id],
+            )
+            .and_then(|_| {
+                savepoint.execute(
+                    "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
+                    [id, owner],
+                )
+            })
+            .and_then(|_| savepoint.commit())
+    })
 }
 
 /// Whether the store holds `timeline`.
@@ -164,9 +209,36 @@ pub fn staging_epoch_ceiling(
         .subject_registry_epoch_ceiling(owner_id, timeline)
 }
 
+/// The highest epoch the registry holds for the subject owner, or zero, read
+/// for the root Timeline that this store's own staging record of
+/// `(owner_id, epoch)` names.
+///
+/// P5 reads it instead of the subject's one-root lookup, so it works while the
+/// subject owns several roots.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner or epoch, a
+/// missing record, a fence on the recorded root, an absent registry or a
+/// failed read.
+pub fn staged_epoch_ceiling(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+    epoch: u64,
+) -> Result<u64, CoreError> {
+    let store_file_id = binding.store_file_id().snl1_encoding();
+    binding
+        .store()
+        .staged_registry_epoch_ceiling(&SubjectKeyStagingIdentityV1::new(
+            owner_id,
+            epoch,
+            &store_file_id,
+        ))
+}
+
 /// Stage the key `(owner_id, epoch)` for the bound store.
 ///
-/// The record names the store file identity the binding proved.
+/// The record names the store file identity the binding proved and the root
+/// Timeline of the subject.
 ///
 /// # Errors
 /// Fails closed with the staging refusal for an invalid owner or epoch, a
@@ -175,15 +247,13 @@ pub fn commit_key_staging_record(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
     owner_id: &str,
     epoch: u64,
+    root: TimelineId,
 ) -> Result<(), CoreError> {
     let store_file_id = binding.store_file_id().snl1_encoding();
-    binding
-        .store()
-        .commit_subject_key_staging_record(&SubjectKeyStagingIdentityV1::new(
-            owner_id,
-            epoch,
-            &store_file_id,
-        ))
+    binding.store().commit_subject_key_staging_record(
+        &SubjectKeyStagingIdentityV1::new(owner_id, epoch, &store_file_id),
+        root,
+    )
 }
 
 /// Register and activate a staged key and delete its staging record.
