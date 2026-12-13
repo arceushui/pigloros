@@ -456,6 +456,16 @@ mod cases {
         Ok((roomy_cleanup()?, roomy_deadline()))
     }
 
+    /// The short deadlines for a case that asserts one elapsing, else the
+    /// roomy ones.
+    fn deadlines_for(expects_deadline: bool) -> TestResult<(AttemptCleanupDeadlines, Instant)> {
+        if expects_deadline {
+            deadlines()
+        } else {
+            roomy_deadlines()
+        }
+    }
+
     fn roomy_cleanup() -> TestResult<AttemptCleanupDeadlines> {
         cleanup_from(Instant::now(), Duration::from_mins(1))
     }
@@ -863,12 +873,13 @@ mod cases {
             let runtime = seed(true)?;
             let host = host(listing, vec![unit(2)?]).await?;
             let network = Network::new(Cleanup::Removes);
+            let (cleanup, deadline) = deadlines_for(!matches!(listing, Listing::Fails))?;
             let result = reconcile_restart(
                 &host.transport,
                 recovery(runtime.path())?,
                 (&network, &present()),
-                cleanup()?,
-                deadline(),
+                cleanup,
+                deadline,
             )
             .await;
             let refused = matches!(
@@ -919,7 +930,7 @@ mod cases {
                 recovery(runtime.path())?,
                 (&network, &egress),
                 &FakeSurvivors::succeeding(&host),
-                deadlines()?,
+                deadlines_for(case == 1)?,
                 (
                     |_| {
                         std::future::ready(
@@ -977,7 +988,7 @@ mod cases {
                 recovered,
                 (&network, &egress),
                 &FakeSurvivors::succeeding(&host),
-                deadlines()?,
+                deadlines_for(matches!(property, Property::Hangs))?,
                 (
                     |_| {
                         devices.fetch_add(1, Ordering::SeqCst);
@@ -1296,7 +1307,7 @@ mod cases {
                 recovery(runtime.path())?,
                 (&network, &present()),
                 &survivors,
-                deadlines()?,
+                deadlines_for(matches!(outcome, Outcome::Hangs))?,
                 (
                     |_| {
                         probes.fetch_add(1, Ordering::SeqCst);
