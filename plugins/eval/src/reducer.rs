@@ -1,11 +1,3 @@
-//! Admitted staged Reducer of the Eval Plugin (ADR-113 §7).
-//!
-//! This module is the effect-free boundary checked by this crate's
-//! `clippy.toml`: the `forbid` header below re-raises the disallowed
-//! method, type and macro lists and the print, debug and exit lints, so no
-//! item in this module can allow or expect any of them. Crate helpers it
-//! calls from outside this module are covered by review, not by this
-//! `forbid` boundary (ADR-113 §7).
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -23,10 +15,6 @@ use pos_core::{
 
 use crate::{OutcomePayload, PredictionPayload, EVENT_TYPE_OUTCOME, EVENT_TYPE_PREDICTION};
 
-/// Tracks prediction and outcome events in [`State`].
-///
-/// Each decoded record is appended in place to its array, so the work and
-/// State growth of one `apply` are linear in the Event payload (ADR-113 §8).
 pub struct EvalReducer;
 
 const _: () = assert!(core::mem::size_of::<EvalReducer>() == 0);

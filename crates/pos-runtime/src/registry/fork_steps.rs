@@ -5,19 +5,20 @@
 //! no Driver state: each call aborts what it staged, so the same registry
 //! stages the same steps for every Tick and for a resumed run.
 
+use pos_conformance::counterfactual::InterventionV1;
 use pos_core::{
     ids::{PluginId, TimelineId},
     output_policy::OutputAuthorityV1,
-    Event, Seq, TimelineMeta,
+    Event, Hash, Seq, TimelineMeta,
 };
 
 use super::{
     factual_dependencies::output_authorities, owner_id::entry_identity, AnchoredSelection,
-    OperationContext, PendingStep, PluginEntry, PluginRegistry,
+    OperationContext, PassInputs, PendingStep, PluginEntry, PluginRegistry,
 };
 use crate::{
     counterfactual::coordinator::CounterfactualDeclaredStepV1,
-    driver::{DeclaredOutputV1, StepOutput},
+    driver::{DeclaredOutputV1, InterventionInputV1, StepOutput},
     error::RuntimeError,
 };
 
@@ -29,8 +30,10 @@ impl PluginRegistry {
     /// scheduler position `i + 1`. Each step carries the Driver's owner ID, its
     /// replay identity, its own output, and the replay obligation its output
     /// policy declares for every output. `committed_events` is the
-    /// host-filtered Event prefix of the Fork through `observed_through`. The
-    /// staged Driver state is aborted before the call returns.
+    /// host-filtered Event prefix of the Fork through `observed_through`.
+    /// `interventions` are the Interventions effective at or before the Tick; each
+    /// Driver sees those that match a target it declared. The staged Driver
+    /// state is aborted before the call returns.
     ///
     /// # Errors
     /// Returns the fence, profile, Driver or draft validation error of the
@@ -42,13 +45,21 @@ impl PluginRegistry {
         ancestry: &[TimelineMeta],
         observed_through: Seq,
         committed_events: &[Event],
+        interventions: &[InterventionV1],
     ) -> Result<Vec<CounterfactualDeclaredStepV1>, RuntimeError> {
+        let delivered: Vec<InterventionInputV1> = interventions
+            .iter()
+            .filter_map(intervention_input)
+            .collect();
         self.step_anchored_transaction(
             fork,
             ancestry,
             observed_through,
             AnchoredSelection::All,
-            committed_events,
+            PassInputs {
+                events: committed_events,
+                interventions: &delivered,
+            },
             &OperationContext::Public,
         )?;
         let pending: Vec<PendingStep> = self.pending_step.take().into_iter().collect();
@@ -73,6 +84,22 @@ impl PluginRegistry {
             })
             .collect()
     }
+}
+
+/// The view of `intervention` a Driver may see, or `None` when it has no valid
+/// digest.
+fn intervention_input(intervention: &InterventionV1) -> Option<InterventionInputV1> {
+    intervention
+        .digest()
+        .ok()
+        .map(|digest| InterventionInputV1 {
+            root: Hash::from_bytes(digest),
+            target_schema_id: intervention.target_schema_id,
+            target_entity_id: intervention.target_entity_id.clone(),
+            target_field: intervention.target_field.clone(),
+            value_digest: Hash::from_bytes(intervention.value_digest),
+            effective_tick: intervention.effective_tick,
+        })
 }
 
 /// The declared step of the Driver at `index` of the pass.
