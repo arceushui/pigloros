@@ -117,13 +117,18 @@ fn foreign_record(store: &SqliteStore, byte: u8, epoch: u64) -> TestResult {
     Ok(())
 }
 
-fn stage_record(store: &mut QualifiedSqliteStoreV1, owner_id: &str, epoch: u64) -> TestResult {
+fn guarded_commit(
+    store: &mut QualifiedSqliteStoreV1,
+    owner_id: &str,
+    epoch: u64,
+) -> Result<Result<(), pos_core::error::CoreError>, &'static str> {
     store
         .guarded(|binding| commit_key_staging_record(binding, owner_id, epoch, TimelineId::new()))
-        .ok()
-        .and_then(Result::ok)
-        .ok_or("guard")?;
-    Ok(())
+        .map_err(|_| "guard")
+}
+
+fn stage_record(store: &mut QualifiedSqliteStoreV1, owner_id: &str, epoch: u64) -> TestResult {
+    Ok(guarded_commit(store, owner_id, epoch)??)
 }
 
 struct World {
