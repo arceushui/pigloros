@@ -797,6 +797,8 @@ where
     B: LaunchBarrier + Send,
     N: LocalNetworkPort + Sync,
 {
+    #[cfg(feature = "test-support")]
+    crate::report_release_step(job.attempt.unit_name().as_str(), "preparing");
     let prepared =
         prepare(barrier, network, job, recheck, report).map_err(|error| ExecuteFailure {
             network_removal: None,
@@ -821,8 +823,12 @@ where
         deadline: Instant::now() + watchdog,
         call: watchdog.clamp(MIN_TERMINATION_CALL, MAX_TERMINATION_CALL),
     };
+    #[cfg(feature = "test-support")]
+    crate::report_release_step(unit.as_str(), "submitting");
     let (started, cgroup, evidence, anchored, requested) =
         submit_anchored(host, &attempt, request, bounds, watchdog, guard).await?;
+    #[cfg(feature = "test-support")]
+    crate::report_release_step(unit.as_str(), "started and anchored");
     let timed = pre_release_timed::<H>(&attempt, &evidence);
     let active = ActiveAttempt::record(attempt, anchored.release, requested);
     let bound = bind_planned(planned);
@@ -835,6 +841,11 @@ where
         readback_of(&bound),
     )
     .await;
+    #[cfg(feature = "test-support")]
+    crate::report_release_step(
+        unit.as_str(),
+        &format!("release done refused={}", refused.is_some()),
+    );
     let bounds = anchored.bounds;
     if let Some(error) = refused {
         let aborted = abort(
@@ -1207,6 +1218,8 @@ where
     let (invocation, release) = barrier
         .prepare(&attempt)
         .map_err(|error| ExecuteError::Barrier(Box::new(error)))?;
+    #[cfg(feature = "test-support")]
+    crate::report_release_step(attempt.unit_name().as_str(), "barrier prepared");
     let (checked, stdio, channels) = recheck_and_open(&attempt, recheck)?;
     let inputs = TransientUnitLaunchInputs::new(
         checked,
