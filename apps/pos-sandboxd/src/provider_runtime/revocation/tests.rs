@@ -338,7 +338,18 @@ fn an_unwritten_acknowledgement_is_resent(
         [70; 16],
         next,
     )?;
-    // The resend signed nothing.
+    // Another valid exchange after the failed write gets zero bytes.
+    let (other_update, _) = revocation_update(admitted, &[], 2)?;
+    let other = cancellation_context(admitted, &other_update, Vec::new(), Vec::new())?
+        .to_canonical_cbor()?;
+    let (outcome, read) = exchange(
+        &responder,
+        &[other.as_slice(), other_update.as_slice()],
+        true,
+    )?;
+    assert_eq!(outcome, ExchangeOutcome::Refused { fenced: false });
+    assert!(read.is_empty());
+    // Neither the resend nor the refusal signed anything.
     assert_eq!(acknowledged.0.load(Ordering::SeqCst), 1);
     Ok(())
 }

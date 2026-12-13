@@ -11,7 +11,9 @@
 //!    authenticate RCU1 under it: the next epoch is exactly the current one
 //!    plus one, under the unchanged TRS1. RCC1 must bind the exact RCU1
 //!    bytes;
-//! 4. fence: await the [`AttemptStateSource`] within the remaining deadline;
+//! 4. fence: await the [`AttemptStateSource`] until the sign-and-write
+//!    reserve is left of the deadline; with no more than the reserve left,
+//!    the source is not touched and the fence stays unspent;
 //! 5. require every attempt of its view to be in RCC1's live set and to
 //!    have proved its cleanup (R11 D8);
 //! 6. build RCA1 (`remaining-matching-attempts = 0`), sign it through the
@@ -104,7 +106,8 @@ pub trait AttemptStateSource {
 /// live runtime advances its control state; the recovery peer has none to
 /// advance.
 pub trait ExchangeObserver {
-    /// Step 4 begins: the attempt state source is about to be awaited.
+    /// Step 4 begins: the attempt state source is about to be awaited, if
+    /// more than the sign-and-write reserve is left.
     fn fencing(&self);
 
     /// An RCA1 acknowledging `next` under the unchanged `trust` is signed
@@ -120,8 +123,9 @@ pub enum ExchangeOutcome {
     /// The retained RCA1 was written, whether or not an earlier write of it
     /// failed.
     Resent,
-    /// No RCA1 was written whole; `fenced` once the attempt state source was
-    /// reached, whatever it returned. An RCA1 signed in this exchange is
+    /// No RCA1 was written whole; `fenced` once the exchange reached step 4,
+    /// whether or not the attempt state source was then awaited and whatever
+    /// it returned. An RCA1 signed in this exchange is
     /// retained for the resend even when its write failed.
     Refused {
         /// Whether the exchange reached the fence.
@@ -215,7 +219,7 @@ where
     ///
     /// A signed RCA1 is retained before it is written, because the observer
     /// already counts it acknowledged. If the write fails, for example past
-    /// the deadline because the fence waited for a running attempt to end,
+    /// the deadline because signing outlasted the sign-and-write reserve,
     /// the byte-identical resend gets the same bytes (R11 Amendment 2)
     /// instead of a permanent fence with no acknowledgement. Nothing is
     /// signed twice. An exchange that reaches the fence and then refuses
