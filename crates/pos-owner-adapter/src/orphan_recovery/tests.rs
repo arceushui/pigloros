@@ -605,7 +605,7 @@ fn another_epochs_foreign_row_does_not_shield_this_orphan() -> TestResult {
 }
 
 #[test]
-fn a_foreign_record_is_deleted_and_nothing_else_is() -> TestResult {
+fn a_foreign_record_is_deleted_at_start_and_nothing_else_is() -> TestResult {
     let mut world = Scene {
         seed: Some(|store| foreign_record(store, 2, 1)),
         rows: Some(&[(2, 1, FOREIGN)]),
@@ -613,7 +613,7 @@ fn a_foreign_record_is_deleted_and_nothing_else_is() -> TestResult {
         ..Scene::EMPTY
     }
     .build()?;
-    assert_eq!(world.record_count()?, 1);
+    assert_eq!(world.record_count()?, 0);
     assert_eq!(world.recover(), Ok(retained(1)));
     world.expect_state(1, 0, &[1])
 }
@@ -757,13 +757,7 @@ fn a_fenced_recorded_root_keeps_its_attempt_and_readiness_stays_ready() -> TestR
     Ok(())
 }
 
-fn unparsable_root_sql() -> String {
-    format!(
-        "PRAGMA ignore_check_constraints = ON; \
-         UPDATE subject_key_staging SET root_timeline_id = '{}';",
-        "Z".repeat(26)
-    )
-}
+const UNPARSABLE_ROOT: &str = "ZZZZZZZZZZZZZZZZZZZZZZZZZZ";
 
 fn raw_record_count(world: &World) -> TestResult<i64> {
     Ok(
@@ -775,37 +769,41 @@ fn raw_record_count(world: &World) -> TestResult<i64> {
     )
 }
 
-fn assert_unparsable_root_refuses(scene: &Scene) -> TestResult {
-    let mut world = scene.build()?;
-    let records = world.record_count()?;
+fn assert_unparsable_root_refuses(sql: &str) -> TestResult {
+    let mut world = Scene {
+        rows: Some(&[(2, 1, OWN)]),
+        wraps: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
     assert_eq!(
-        world.restart_after(&unparsable_root_sql())?,
+        world.restart_after(sql)?,
         Some(OwnerRootErrorV1::InterfaceUnavailable)
     );
     assert_eq!(world.files()?.len(), 1);
     assert_eq!(world.ledger_epochs()?, vec![1]);
-    assert_eq!(raw_record_count(&world)?, i64::try_from(records)?);
+    assert_eq!(raw_record_count(&world)?, 1);
     Ok(())
 }
 
 #[test]
 fn an_unparsable_recorded_root_refuses_readiness_and_deletes_nothing() -> TestResult {
-    assert_unparsable_root_refuses(&Scene {
-        rows: Some(&[(2, 1, OWN)]),
-        wraps: &[(2, 1)],
-        records: &[(2, 1)],
-        ..Scene::EMPTY
-    })
+    assert_unparsable_root_refuses(&format!(
+        "PRAGMA ignore_check_constraints = ON; \
+         UPDATE subject_key_staging SET root_timeline_id = '{UNPARSABLE_ROOT}';"
+    ))
 }
 
 #[test]
 fn an_unparsable_root_of_a_foreign_record_refuses_readiness_and_deletes_nothing() -> TestResult {
-    assert_unparsable_root_refuses(&Scene {
-        seed: Some(|store| foreign_record(store, 2, 1)),
-        rows: Some(&[(2, 1, FOREIGN)]),
-        wraps: &[(2, 1)],
-        ..Scene::EMPTY
-    })
+    let foreign = owner(3)?;
+    assert_unparsable_root_refuses(&format!(
+        "PRAGMA ignore_check_constraints = ON; \
+         DELETE FROM subject_key_staging; \
+         INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id) \
+         VALUES ('{foreign}', 1, X'01', '{UNPARSABLE_ROOT}');"
+    ))
 }
 
 #[test]

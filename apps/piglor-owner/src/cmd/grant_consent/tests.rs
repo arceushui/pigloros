@@ -381,7 +381,11 @@ fn a_corrupt_ledger_refuses_startup_and_writes_nothing() -> TestResult {
         b"garbage",
     )?;
     let text = document(&fixture, 2);
-    assert_refused(&mut env, &fixture, &text, CliError::InterfaceUnavailable);
+    assert_eq!(
+        run_document(&mut env, &fixture, &text),
+        Err(CliError::InterfaceUnavailable)
+    );
+    assert!(env.stdout.is_empty());
     assert_eq!(stored(&fixture)?, 0);
     Ok(())
 }

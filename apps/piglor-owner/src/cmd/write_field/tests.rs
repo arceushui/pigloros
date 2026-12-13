@@ -395,14 +395,15 @@ fn an_unusable_signing_key_file_refuses_before_the_ceremony() -> TestResult {
 #[test]
 fn a_corrupt_ledger_refuses_startup_and_leaves_no_value() -> TestResult {
     let fixture = Installed::enrolled()?;
-    fs::write(
-        fixture.state_leaf().join("subject-nonce-ledger.v1"),
-        b"garbage",
-    )?;
+    let ledger = fixture.state_leaf().join("subject-nonce-ledger.v1");
+    let original = fs::read(&ledger)?;
+    fs::write(&ledger, b"garbage")?;
     assert_eq!(
         write(&fixture, &weights("alpha")),
         Err(CliError::InterfaceUnavailable)
     );
+    assert_eq!(fs::read(&ledger)?, b"garbage");
+    fs::write(&ledger, original)?;
     assert_eq!(latest(&fixture)?, None);
     Ok(())
 }

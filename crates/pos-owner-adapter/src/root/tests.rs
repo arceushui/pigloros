@@ -369,13 +369,6 @@ fn replace_ledger(fixture: &Fixture, bytes: &[u8]) -> TestResult {
     Ok(())
 }
 
-/// Compose, replace the ledger with `bytes`, then compose again.
-fn recompose_over(fixture: &Fixture, bytes: &[u8]) -> TestResult {
-    recompose(fixture)?;
-    replace_ledger(fixture, bytes)?;
-    recompose(fixture)
-}
-
 #[test]
 fn composing_never_touches_a_present_valid_ledger() -> TestResult {
     let fixture = installed(true)?;
@@ -391,7 +384,11 @@ fn composing_never_touches_a_present_valid_ledger() -> TestResult {
         bootstrap_next: 3,
     };
     let valid = SubjectNonceLedgerV1::new([row])?.as_bytes().to_vec();
-    recompose_over(&fixture, &valid)?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    root.register_signing_identity(1, &signing_material())?;
+    root.close()?;
+    replace_ledger(&fixture, &valid)?;
+    recompose(&fixture)?;
     assert_eq!(fs::read(fixture.leaf().join(LEDGER))?, valid);
     Ok(())
 }
