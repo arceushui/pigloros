@@ -67,23 +67,14 @@ struct SettleWindow {
     settle_by: Instant,
 }
 
-/// Reports one settle step with the time left to `cutoff`, and hands
-/// the result back unchanged. Production carries nothing.
-fn settle_step<T, E>(
-    unit: &str,
-    step: &str,
-    cutoff: Instant,
-    result: Result<T, E>,
-) -> Result<T, E> {
-    #[cfg(feature = "test-support")]
+/// Reports one settle step with the time left to `cutoff`.
+#[cfg(feature = "test-support")]
+fn report_settle_step<T, E>(unit: &str, step: &str, cutoff: Instant, result: &Result<T, E>) {
     crate::report(&format!(
         "terminal-capture timing: unit {unit} settle {step} ok={} remaining {:?}",
         result.is_ok(),
         cutoff.saturating_duration_since(Instant::now())
     ));
-    #[cfg(not(feature = "test-support"))]
-    let _ = (unit, step, cutoff);
-    result
 }
 
 #[derive(Default)]
@@ -595,18 +586,19 @@ impl SystemdTransientUnitTransport {
             watchdog_kill,
         } = captured;
         let settle_by = deadlines.handoff_cutoff(capture.retired_at, cutoff);
-        settle_step(
+        let stopped = prove_stop_post_empty(&capture, cgroup, settle_by).await;
+        #[cfg(feature = "test-support")]
+        report_settle_step(
             started.unit_name().as_str(),
             "stop-post-empty",
             settle_by,
-            prove_stop_post_empty(&capture, cgroup, settle_by).await,
-        )?;
-        let network = settle_step(
-            started.unit_name().as_str(),
-            "network",
-            settle_by,
-            joined_acknowledged_network(settle_by, &mut workers.network).await,
-        )?;
+            &stopped,
+        );
+        stopped?;
+        let network = joined_acknowledged_network(settle_by, &mut workers.network).await;
+        #[cfg(feature = "test-support")]
+        report_settle_step(started.unit_name().as_str(), "network", settle_by, &network);
+        let network = network?;
         workers.ended.send_replace(Some(true));
         let witness = TerminalRunWitness {
             invocation_id: cgroup.invocation_id(),
@@ -642,12 +634,10 @@ impl SystemdTransientUnitTransport {
             .deadlines
             .result_cutoff(window.settle_by, Instant::now());
         let service = self.settled_result(unit, result_by.into());
-        let (adapter, service) = settle_step(
-            started.unit_name().as_str(),
-            "result",
-            result_by,
-            by(result_by, async { tokio::join!(adapter, service) }).await,
-        )?;
+        let joined = by(result_by, async { tokio::join!(adapter, service) }).await;
+        #[cfg(feature = "test-support")]
+        report_settle_step(started.unit_name().as_str(), "result", result_by, &joined);
+        let (adapter, service) = joined?;
         let service = service?;
         let consistent = capture.basis.stop_post().map_or_else(
             || settled_without_stop_post(service.active_state(), service.stop_post().is_some()),
@@ -663,13 +653,10 @@ impl SystemdTransientUnitTransport {
         let unpin_by = window
             .deadlines
             .unpin_cutoff(window.settle_by, (result_by, Instant::now()));
-        settle_step(
-            started.unit_name().as_str(),
-            "unpin",
-            unpin_by,
-            by(unpin_by, self.unpin(started.unit_name())).await,
-        )
-        .and_then(|unpinned| unpinned.map_err(Into::into))?;
+        let unpinned = by(unpin_by, self.unpin(started.unit_name())).await;
+        #[cfg(feature = "test-support")]
+        report_settle_step(started.unit_name().as_str(), "unpin", unpin_by, &unpinned);
+        unpinned.and_then(|unpinned| unpinned.map_err(Into::into))?;
         let resources = TerminalResources::new(
             Ok(capture.terminal),
             capture.work_after.map(Ok),
