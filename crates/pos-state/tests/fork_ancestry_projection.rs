@@ -1,6 +1,3 @@
-//! ADR-021 Revision 4 Decision 3: projection folds and refolds of a Fork's
-//! stitched history keep fencing every inherited ancestor scope (#499).
-
 use pos_core::{
     AuthorityErrorV1, CanonicalBytes, EntityId, ErasureContainmentGateV1, Event, EventId, Hash,
     Kind, SchemaVersion, Seq, TimelineId, TimelineMeta, WallTime,
@@ -22,7 +19,6 @@ impl<T, E: Debug> TestOk<T> for Result<T, E> {
 
 const UNAVAILABLE: Result<(), AuthorityErrorV1> = Err(AuthorityErrorV1::SourceUnavailable);
 
-/// A root, its Fork, and that Fork's own Fork, as the store would report.
 struct Lineage {
     root: TimelineId,
     child: TimelineId,
@@ -117,7 +113,6 @@ fn a_bound_ancestry_fences_every_later_snapshot_read_of_its_timeline() {
     assert!(projections.state_snapshot(lineage.child).is_err());
     assert_eq!(projections.validate_fork_source(lineage.child), UNAVAILABLE);
 
-    // A chain bound for another Timeline never serves the source Timeline.
     let unrelated = TimelineId::new();
     let mut other = registry(&gate);
     other.fold_events(unrelated, &[event(entity)]);
@@ -125,7 +120,6 @@ fn a_bound_ancestry_fences_every_later_snapshot_read_of_its_timeline() {
         .bind_fork_ancestry(lineage.child, &lineage.child_ancestry())
         .test_ok();
     assert_eq!(read(&other, unrelated, entity), UNAVAILABLE);
-    // Binding the source Timeline's own chain restores service.
     other
         .bind_fork_ancestry(unrelated, &[Lineage::member(unrelated, None)])
         .test_ok();
@@ -157,7 +151,6 @@ fn refold_and_restore_fail_closed_on_a_denied_ancestor_and_keep_the_chain() {
     read(&restored, lineage.child, entity).test_ok();
 
     gate.freeze_timeline_for_test(lineage.root);
-    // The chain bound by the refold and the restore keeps fencing reads.
     assert_eq!(read(&refolded, lineage.child, entity), UNAVAILABLE);
     assert_eq!(read(&restored, lineage.child, entity), UNAVAILABLE);
     assert_eq!(
@@ -181,7 +174,6 @@ fn an_adopted_fork_requires_and_keeps_its_complete_ancestry() {
 
     let mut adopted = registry(&gate);
     adopted.fold_events(lineage.child, &[event(entity)]);
-    // Empty, foreign, and a chain that skips the parent all fail closed.
     let foreign = lineage.child_ancestry();
     let skipping = [
         Lineage::member(lineage.grandchild, Some(lineage.root)),
@@ -199,7 +191,6 @@ fn an_adopted_fork_requires_and_keeps_its_complete_ancestry() {
         .test_ok();
     read(&adopted, lineage.grandchild, entity).test_ok();
 
-    // A failed refold binds nothing.
     let mut stale = registry(&gate);
     assert_eq!(
         stale.refold_events(
