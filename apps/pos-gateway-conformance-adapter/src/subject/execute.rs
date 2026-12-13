@@ -623,10 +623,23 @@ async fn exchange_all(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::{compose, ScratchStore};
+    use super::{
+        bind_mode, compose, entity, fixture_principal, provision_phase, store_host, ScratchStore,
+    };
     use crate::subject::payload::CompositionV2;
-    use pos_core::ErasureInventoryPersistencePortV1 as _;
+    use crate::subject::{owner_fixture::record_owner_grants, ACTOR_ENTITY_ID};
+    use piglor_gateway::local_principal::{
+        LocalConsentDraftV1, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
+    };
+    use piglor_gateway::mode_profile::GatewayModeProfileIdV1;
+    use piglor_gateway::GatewayOperationV1;
+    use pos_core::store::EventStore as _;
+    use pos_core::{ErasureContainmentGateV1, ErasureInventoryPersistencePortV1 as _, SeqRange};
+    use pos_crypto::consent_grant::ConsentGrantPayloadV1;
+    use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
+    use pos_runtime::ErasureCoordinatorCompositionV1;
     use pos_store::sqlite::SqliteStore;
+    use std::sync::Arc;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -710,6 +723,55 @@ mod tests {
         assert!(!path.exists());
         assert!(!std::path::Path::new(&journal).exists());
         assert!(!directory.exists());
+        Ok(())
+    }
+
+    /// The fixture owner records each grant with the Fork permission its draft names, into a
+    /// store provisioned as `serve` provisions it.
+    #[test]
+    fn recorded_grants_carry_the_draft_fork_permission() -> TestResult {
+        let actor = entity(ACTOR_ENTITY_ID).ok_or("the actor")?;
+        let principal = fixture_principal().ok_or("the principal")?;
+        let grant = |categories: &str, fork_permitted| LocalConsentGrantDraftV1 {
+            purpose: "operation".to_owned(),
+            data_categories: vec![categories.to_owned()],
+            export_permitted: false,
+            fork_permitted,
+        };
+        let consent = LocalConsentDraftV1 {
+            subject: actor,
+            grantee: actor,
+            grants: vec![
+                grant("timeline", true),
+                grant("society.signal", false),
+                grant("world.action.v1", true),
+            ],
+        };
+        let provision = LocalPrincipalProvisionV1::try_new_provisioned(
+            &principal,
+            [actor],
+            vec![GatewayOperationV1::CREATE_TIMELINE],
+            Some(&consent),
+            None,
+        )?;
+        let store = ScratchStore::new();
+        let mut host = store_host(&store, &ErasureCoordinatorCompositionV1::closed())
+            .ok_or("the store host")?;
+        bind_mode(&mut host, GatewayModeProfileIdV1::Local).ok_or("the mode binding")?;
+        drop(host);
+        provision_phase(&store, &provision).ok_or("the first phase")?;
+        record_owner_grants(&store.path_text(), &consent).ok_or("the owner grants record")?;
+        let mut reader = SqliteStore::open(&store.path_text())?;
+        reader.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        let recorded = reader
+            .read(local_principal_consent_timeline(), SeqRange::all())?
+            .iter()
+            .map(|event| {
+                ConsentGrantPayloadV1::from_bytes(event.payload.as_slice())
+                    .map(|grant| grant.policy().fork_permitted)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(recorded, [true, false, true]);
         Ok(())
     }
 }
