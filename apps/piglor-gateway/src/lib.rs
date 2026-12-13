@@ -3243,7 +3243,15 @@ impl Gateway {
     /// Append one Gateway-owned consent revocation at its durable fence.
     ///
     /// The executor atomically verifies that the supplied fence matches the
-    /// logical sequence committed by this revocation.
+    /// logical sequence committed by this revocation. A Gateway with an
+    /// authorizer commits it under the exclusive authority fence, taken
+    /// before the executor command, and recomposes the pinned consents
+    /// before releasing it. The committed Event is returned even when the
+    /// recomposition fails: a stale pin fails closed on the next decision.
+    ///
+    /// The fence waits for every admitted operation, so a caller must not
+    /// hold an admitted operation permit while calling this: it would wait
+    /// forever on its own fence.
     ///
     /// # Errors
     /// Returns a closed Timeline, fence, or bounded append error.
@@ -3252,8 +3260,43 @@ impl Gateway {
         timeline_id: &str,
         revocation: ConsentRevokedV1,
     ) -> Result<Event, GatewayError> {
-        self.issue_keyed_consent_revocation(timeline_id, revocation, None)
-            .await
+        let _fence = self.exclusive_authority_fence().await;
+        let result = self.revoke_and_recompose(timeline_id, revocation).await;
+        result
+    }
+
+    /// Commit the revocation, then recompose the pinned consents; a failed
+    /// recomposition does not hide the committed Event.
+    async fn revoke_and_recompose(
+        &self,
+        timeline_id: &str,
+        revocation: ConsentRevokedV1,
+    ) -> Result<Event, GatewayError> {
+        let event = self
+            .issue_keyed_consent_revocation(timeline_id, revocation, None)
+            .await?;
+        self.recompose_pinned_consents().await.ok();
+        Ok(event)
+    }
+
+    /// The exclusive authority fence of the authorizer, when there is one.
+    ///
+    /// It is never taken inside a store executor command, an erasure-host
+    /// call or a store transaction.
+    async fn exclusive_authority_fence(&self) -> Option<authorization::ExclusiveFence> {
+        match &self.authorization {
+            Some(authorization) => Some(authorization.exclusive_fence().await),
+            None => None,
+        }
+    }
+
+    /// Bring the pinned consents current with the store while the caller
+    /// holds the exclusive authority fence.
+    async fn recompose_pinned_consents(&self) -> Result<(), GatewayError> {
+        match &self.authorization {
+            Some(authorization) => self.current_consents(authorization).await.map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     pub(crate) async fn issue_keyed_consent_revocation(
