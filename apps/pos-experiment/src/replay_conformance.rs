@@ -2,7 +2,7 @@
 //! #1222; section 3.1 option A).
 //!
 //! [`run()`] reads one EAI1 attempt, runs the sub-cases of its payload
-//! through the `RecordedReplay` ([`crate::recorded_replay`]) and
+//! through the `RecordedReplay` ([`pos_conformance::recorded_replay`]) and
 //! `ProfileRecomputation` / `CrossProfileConformance`
 //! ([`crate::profile_recomputation`]) execution steps, and writes one EAO1
 //! observation; the `pos-experiment` binary only wires the process's

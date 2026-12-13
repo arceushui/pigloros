@@ -11,6 +11,13 @@
 //! the digests below follow the documented `verification_execution` and
 //! `profile_recomputation` conventions and do not call the execution step.
 
+use pos_conformance::authoritative_comparison::{
+    AuthoritativeStreamV1, CheckpointDigestV1, ComparedDriverOutputV1, ComparedEventV1,
+    DriverOutcomeV1, DriverOutputCoordinateV1, TickBoundaryCoordinateV1, TimelinePositionV1,
+};
+use pos_conformance::verification_execution::{
+    recomputation_closure_digest_v1, trust_signature_evidence_v1, VerificationExecutionOutcomeV1,
+};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1,
     ArtifactClosureStatusV1, ArtifactRevocationStatusV1, DivergenceLocationKindV1,
@@ -27,10 +34,6 @@ use pos_core::{
     plugin::{Capability, Plugin},
     ErasureContainmentGateV1, Event, Reducer, State,
 };
-use pos_experiment::authoritative_comparison::{
-    AuthoritativeStreamV1, CheckpointDigestV1, ComparedDriverOutputV1, ComparedEventV1,
-    DriverOutcomeV1, DriverOutputCoordinateV1, TickBoundaryCoordinateV1, TimelinePositionV1,
-};
 use pos_experiment::profile_recomputation::{
     execute_cross_profile_conformance_v1, execute_profile_recomputation_v1,
     CrossProfileConformanceInputV1, CrossProfileConformanceOutcomeV1, HostFailureCodeV1,
@@ -39,9 +42,6 @@ use pos_experiment::profile_recomputation::{
     RuntimeErrorKindV1, AIR_GAPPED_PROFILE_ID_V1, EVENT_COUNT_BUDGET_SLOT_V1,
     EXECUTION_STEPS_BUDGET_SLOT_V1, HOST_FAILURE_DRIVER_ID_V1, LOCAL_PROFILE_ID_V1,
     RECOMPUTED_TIMELINE_ID_V1,
-};
-use pos_experiment::verification_execution::{
-    recomputation_closure_digest_v1, trust_signature_evidence_v1, VerificationExecutionOutcomeV1,
 };
 use pos_experiment::{Experiment, ExperimentConfig, ExperimentError, StopCondition};
 use pos_runtime::{

@@ -92,6 +92,9 @@
 //! module. Its results are Local-relaxation engineering evidence, not hosted
 //! conformance.
 
+use pos_conformance::authoritative_comparison::{
+    first_divergence_v1, AuthoritativeStreamV1, DivergenceContextV1, WorldCutArtifactCoordinateV1,
+};
 use pos_conformance::counterfactual::dependency::InputDependencyV1;
 use pos_conformance::counterfactual::plan::{
     CounterfactualPlanV1, FrozenArtifactDescriptorV1, PlanExecutionProfileRefV1,
@@ -124,10 +127,6 @@ use pos_store::memory::MemoryStore;
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
 use ulid::Ulid;
-
-use crate::authoritative_comparison::{
-    first_divergence_v1, AuthoritativeStreamV1, DivergenceContextV1, WorldCutArtifactCoordinateV1,
-};
 
 mod history;
 mod records_form;

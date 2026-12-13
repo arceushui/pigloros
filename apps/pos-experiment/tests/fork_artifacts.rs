@@ -20,6 +20,7 @@
 //! varies the field, and
 //! `a_replay_rebuilds_the_export_from_the_recorded_store_and_plan` replays one.
 
+use pos_conformance::authoritative_comparison::DivergenceContextV1;
 use pos_conformance::counterfactual::checkpoint::RecomputeCheckpointV1;
 use pos_conformance::counterfactual::dependency::InputDependencyV1;
 use pos_conformance::counterfactual::plan::{CounterfactualPlanV1, FrozenArtifactDescriptorV1};
@@ -39,7 +40,6 @@ use pos_core::{
     ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, SeqRange, TimelineId,
     FACTUAL_STEP_SCHEMA_ID_V1,
 };
-use pos_experiment::authoritative_comparison::DivergenceContextV1;
 use pos_experiment::fork_artifacts::{
     compare_fork_artifacts_v1, record_fork_v1, replay_recorded_fork_v1, run_fork_v1,
     ForkArtifactExportV1, ForkArtifactKindV1, ForkDriverV1, ForkFixtureV1, ForkRunErrorV1,

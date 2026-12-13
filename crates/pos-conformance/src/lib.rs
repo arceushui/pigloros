@@ -20,6 +20,7 @@ pub(crate) const TPS1_MAX_TRUST_ROOTS: usize = 64;
 pub(crate) const TPS1_MAX_REVOKED_KEYS: usize = 4_096;
 pub(crate) const TPS1_MAX_REVOKED_ARTIFACTS: usize = 4_096;
 
+pub mod authoritative_comparison;
 mod bundle_contract;
 #[cfg(test)]
 pub mod catalog_auxiliary;
@@ -44,10 +45,12 @@ mod provider_adapter_plan;
 mod provider_case_manifest;
 mod provider_conformance;
 mod provider_contract;
+pub mod recorded_replay;
 mod report_attestation;
 pub mod run_evidence_archive;
 mod sandbox_provider_contract;
 mod trust_policy_snapshot;
+pub mod verification_execution;
 mod verification_preflight;
 mod verification_request;
 include!("wire_syntax.rs");
