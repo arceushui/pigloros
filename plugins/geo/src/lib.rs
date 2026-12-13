@@ -1,17 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
-
-//! `pos-plugin-geo` — degree-grid spatial cloaking utilities.
-//!
-//! Provides spatial cloaking: exact lat/lng → discretized grid cell. Geographic
-//! evidence is core-owned: this crate neither admits nor owns
-//! `geo.location` or `geo.cell` at runtime. Its legacy [`GeoPlugin`] descriptor
-//! is retained only for compatibility with stored V1 payload tooling;
-//! `PluginRegistry` rejects its reserved capability.
-//!
-//! [`SpatialCloaker`] snaps coordinates to a configurable degree grid.
-//! The `h3` feature also provides H3 cell conversion through `geo_cell`.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 #[cfg(feature = "h3")]
@@ -30,33 +19,24 @@ use pos_core::{
 use pos_crypto::canonical;
 use serde::{Deserialize, Serialize};
 
-/// Errors returned when a spatial-cloaking input is not a valid WGS84 value.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum GeoError {
-    /// The degree-grid cell size is zero, negative, or non-finite.
     #[error("spatial-cloaking resolution must be finite and greater than zero")]
     InvalidResolution,
-    /// The grid resolution does not preserve the WGS84 coordinate bounds.
     #[error("spatial-cloaking resolution must partition the 90-degree WGS84 latitude half-span")]
     ResolutionDoesNotPartitionWgs84,
-    /// A compact V1 observation requires a 0.1-degree cloaked cell.
     #[error("compact location V1 requires a 0.1-degree cloaked cell")]
     CompactLocationV1Resolution,
-    /// A coordinate is not a finite floating-point number.
     #[error("WGS84 coordinate must be finite")]
     NonFiniteCoordinate,
-    /// A latitude is outside the WGS84 range `[-90, 90]`.
     #[error("WGS84 latitude must be in [-90, 90]")]
     LatitudeOutOfRange,
-    /// A longitude is outside the WGS84 range `[-180, 180]`.
     #[error("WGS84 longitude must be in [-180, 180]")]
     LongitudeOutOfRange,
-    /// Canonical serialization failed for a validated compact observation.
     #[error("canonical compact location serialization failed")]
     CanonicalEncoding,
 }
 
-/// A validated WGS84 latitude/longitude pair in degrees.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Wgs84Point {
     latitude: f64,
@@ -86,20 +66,17 @@ impl Wgs84Point {
         })
     }
 
-    /// Return the latitude in decimal degrees.
     #[must_use]
     pub const fn latitude(self) -> f64 {
         self.latitude
     }
 
-    /// Return the longitude in decimal degrees.
     #[must_use]
     pub const fn longitude(self) -> f64 {
         self.longitude
     }
 }
 
-/// A WGS84-aligned grid point produced by [`SpatialCloaker`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CloakedPoint {
     latitude: f64,
@@ -107,7 +84,6 @@ pub struct CloakedPoint {
     resolution: f64,
 }
 
-/// A cloaked cell on the V1 0.1-degree grid.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct V1CloakedPoint(CloakedPoint);
 
@@ -137,51 +113,42 @@ pub struct CompactLocationObservation {
     quality_flags: CompactLocationQualityFlags,
 }
 
-/// The floor-rounded index of a source-time bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct SourceTimeBucket(i64);
 
 impl SourceTimeBucket {
-    /// Create a source-time bucket index.
     #[must_use]
     pub const fn new(value: i64) -> Self {
         Self(value)
     }
 
-    /// Return the numeric bucket index.
     #[must_use]
     pub const fn value(self) -> i64 {
         self.0
     }
 }
 
-/// The immutable compact-observation schema version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct CompactLocationSchemaVersion(u8);
 
 impl CompactLocationSchemaVersion {
-    /// The schema used by the V1 compact location payload.
     pub const V1: Self = Self(1);
 
-    /// Return the encoded schema version.
     #[must_use]
     pub const fn value(self) -> u8 {
         self.0
     }
 }
 
-/// The consent/minimization policy version recorded with an observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct CompactLocationPolicyVersion(u8);
 
 impl CompactLocationPolicyVersion {
-    /// The V1 policy: 0.1-degree cells and 15-minute source-time buckets.
     pub const V1: Self = Self(1);
 
-    /// Return the encoded policy version.
     #[must_use]
     pub const fn value(self) -> u8 {
         self.0
@@ -199,17 +166,14 @@ impl CompactLocationPolicyVersion {
 pub struct CompactLocationQualityFlags(u8);
 
 impl CompactLocationQualityFlags {
-    /// The sole valid V1 value: no quality conditions are recorded.
     pub const NONE: Self = Self(0);
 
-    /// Return the encoded flags value.
     #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 }
 
-/// Versioned metadata for a compact location observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactLocationMetadata {
     source_time_bucket: SourceTimeBucket,
@@ -219,7 +183,6 @@ pub struct CompactLocationMetadata {
 }
 
 impl CompactLocationMetadata {
-    /// Create metadata from explicit, non-interchangeable compact value types.
     #[must_use]
     pub const fn new(
         source_time_bucket: SourceTimeBucket,
@@ -235,7 +198,6 @@ impl CompactLocationMetadata {
         }
     }
 
-    /// Create V1 metadata for one 15-minute source-time bucket.
     #[must_use]
     pub const fn v1(source_time_bucket: SourceTimeBucket) -> Self {
         Self::new(
@@ -265,37 +227,31 @@ impl CompactLocationObservation {
         }
     }
 
-    /// Return the coarse cell latitude in decimal degrees.
     #[must_use]
     pub const fn cell_latitude(&self) -> f64 {
         self.cell_latitude
     }
 
-    /// Return the coarse cell longitude in decimal degrees.
     #[must_use]
     pub const fn cell_longitude(&self) -> f64 {
         self.cell_longitude
     }
 
-    /// Return the floor-rounded source-time bucket index.
     #[must_use]
     pub const fn source_time_bucket(&self) -> SourceTimeBucket {
         self.source_time_bucket
     }
 
-    /// Return the immutable compact-observation schema version.
     #[must_use]
     pub const fn schema_version(&self) -> CompactLocationSchemaVersion {
         self.schema_version
     }
 
-    /// Return the consent/minimization policy version used for this observation.
     #[must_use]
     pub const fn policy_version(&self) -> CompactLocationPolicyVersion {
         self.policy_version
     }
 
-    /// Return bounded interpretation flags.
     #[must_use]
     pub const fn quality_flags(&self) -> CompactLocationQualityFlags {
         self.quality_flags
@@ -314,31 +270,26 @@ impl CompactLocationObservation {
 }
 
 impl CloakedPoint {
-    /// Return the cloaked latitude in decimal degrees.
     #[must_use]
     pub const fn latitude(self) -> f64 {
         self.latitude
     }
 
-    /// Return the cloaked longitude in decimal degrees.
     #[must_use]
     pub const fn longitude(self) -> f64 {
         self.longitude
     }
 }
 
-/// The fixed V1 0.1-degree spatial cloaker.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct V1SpatialCloaker;
 
 impl V1SpatialCloaker {
-    /// Construct the fixed V1 spatial cloaker.
     #[must_use]
     pub const fn new() -> Self {
         Self
     }
 
-    /// Cloak a valid WGS84 point to the fixed V1 grid.
     #[must_use]
     pub fn cloak(self, point: Wgs84Point) -> V1CloakedPoint {
         V1CloakedPoint(SpatialCloaker::cloak_at(
@@ -348,7 +299,6 @@ impl V1SpatialCloaker {
     }
 }
 
-/// The entity kind string for geo entities.
 pub const ENTITY_KIND: &str = "geo-entity";
 
 /// Legacy V1 payload type name. Core-owned admission is required to persist it.
@@ -358,21 +308,15 @@ const WGS84_LATITUDE_HALF_SPAN_DEGREES: f64 = 90.0;
 const GRID_ALIGNMENT_TOLERANCE: f64 = 1e-9;
 const COMPACT_LOCATION_V1_RESOLUTION_DEGREES: f64 = 0.1;
 
-/// CBOR payload shape for legacy `geo.location` evidence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeoLocationPayload {
-    /// Cloaked latitude (snapped to grid).
     pub cell_lat: f64,
-    /// Cloaked longitude (snapped to grid).
     pub cell_lng: f64,
-    /// Grid resolution in degrees.
     pub resolution: f64,
 }
 
-/// Spatial cloaker that discretizes lat/lng to a grid.
 #[derive(Debug, Clone, Copy)]
 pub struct SpatialCloaker {
-    /// Grid resolution in degrees (e.g., 0.1).
     resolution: f64,
 }
 
@@ -398,7 +342,6 @@ impl SpatialCloaker {
         Ok(Self { resolution })
     }
 
-    /// Return the validated degree-grid resolution.
     #[must_use]
     pub const fn resolution(self) -> f64 {
         self.resolution
@@ -437,7 +380,6 @@ impl Default for GeoPlugin {
 }
 
 impl GeoPlugin {
-    /// Create a new geo plugin.
     #[must_use]
     pub fn new() -> Self {
         Self {
