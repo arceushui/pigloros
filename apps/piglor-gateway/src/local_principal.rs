@@ -4251,6 +4251,10 @@ mod tests {
         drop(admitted);
         let event = revoking.await??;
         assert_eq!(event.seq.as_u64(), fence_seq);
+        let (pinned, _) = authorization
+            .principal_consents()
+            .ok_or("the pinned consents")?;
+        assert_eq!(pinned.head().as_u64(), fence_seq);
         let (denied, problem) = create(&app, Some(actor)).await?;
         assert_eq!(
             (denied, problem["code"].clone()),

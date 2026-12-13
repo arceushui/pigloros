@@ -3261,6 +3261,17 @@ impl Gateway {
         revocation: ConsentRevokedV1,
     ) -> Result<Event, GatewayError> {
         let _fence = self.exclusive_authority_fence().await;
+        let result = self.revoke_and_recompose(timeline_id, revocation).await;
+        result
+    }
+
+    /// Commit the revocation, then recompose the pinned consents; a failed
+    /// recomposition does not hide the committed Event.
+    async fn revoke_and_recompose(
+        &self,
+        timeline_id: &str,
+        revocation: ConsentRevokedV1,
+    ) -> Result<Event, GatewayError> {
         let event = self
             .issue_keyed_consent_revocation(timeline_id, revocation, None)
             .await?;
