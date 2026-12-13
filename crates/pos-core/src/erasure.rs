@@ -3170,6 +3170,20 @@ pub trait ErasureForkPersistencePortV1 {
         operation: ErasureReferenceV1,
         successor_inventory: &ErasureVerifiedInventoryV1,
     ) -> Result<Option<ErasureForkRecoveryV1>, ErasureErrorV1>;
+
+    /// Read the child Timeline named by one stored Fork admission receipt.
+    ///
+    /// The read consults only the receipt row. It does not validate the
+    /// recovery proof, the inventory, or the child and parent Timelines, so it
+    /// still answers after either has been frozen or erased.
+    ///
+    /// # Errors
+    /// Returns a closed persistence error when the receipt cannot be read or
+    /// names a malformed child identity.
+    fn fork_admission_child(
+        &self,
+        operation: ErasureReferenceV1,
+    ) -> Result<Option<TimelineId>, ErasureErrorV1>;
 }
 
 /// One adapter-snapshot observation of every erasure head and Timeline/Fork.

@@ -116,6 +116,7 @@ PROVENANCE_FILES = (
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt",
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.key",
     "deploy/nixos/dev-trust/fixture-reviewer-dev-test.key",
+    "deploy/nixos/dev-trust/evidence-reviewer-dev-test.id",
     "deploy/sysctl.d/60-piglor-sandbox.conf",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json",
 )
@@ -1862,20 +1863,18 @@ def check_provider_describe(evidence: Evidence) -> dict:
     return {"sdy1_bytes": len(sdy1), "spm1_bytes": len(spm1), "spm1_digest": digest.hex()}
 
 
-def check_provider_subject(evidence: Evidence, architecture: str, reviewer_key_id: str | None) -> dict:
-    """The tested provider's PCR1 digests, and the unsigned PCR1 when a reviewer key id is given."""
+def check_provider_subject(evidence: Evidence, architecture: str, reviewer_key_id: str) -> dict:
+    """The tested provider's PCR1 digests and the unsigned PCR1 of the architecture."""
     base = f"guest/daemon/{DESCRIBE_CASE}"
     try:
         subject = records.conformance_subject(evidence.raw(f"{base}/sdy1"), evidence.raw(f"{base}/spm1"))
-        unsigned = None if reviewer_key_id is None else pcr1.pcr1_unsigned(
+        unsigned = pcr1.pcr1_unsigned(
             architecture, subject, pcr1.pcf1_digest(pcr1.CASES_VECTOR.read_bytes()), reviewer_key_id)
     except (records.RecordError, pcr1.ReportError) as error:
         raise EvidenceError(f"the provider records do not give a PCR1 subject: {error}") from error
-    result = {"subject": {name: value.hex() for name, value in subject._asdict().items()}}
-    if unsigned is not None:
-        result["pcr1_unsigned"] = {"encoding": unsigned.encoding.hex(),
-                                   "report_digest": unsigned.report_digest.hex()}
-    return result
+    return {"subject": {name: value.hex() for name, value in subject._asdict().items()},
+            "pcr1_unsigned": {"encoding": unsigned.encoding.hex(),
+                              "report_digest": unsigned.report_digest.hex()}}
 
 
 def check_credentials(evidence: Evidence, path: str, name: str) -> None:
@@ -2007,7 +2006,7 @@ def check_provenance(evidence: Evidence, repository: pathlib.Path) -> dict:
 
 def check(root: pathlib.Path, architecture: str, certificate: str, lock: dict,
           repository: pathlib.Path = REPOSITORY, *, untrusted_certificate: str,
-          reviewer_key_id: str | None = None) -> dict:
+          reviewer_key_id: str) -> dict:
     if architecture not in ARCHITECTURES:
         raise EvidenceError(f"unsupported architecture {architecture!r}")
     der = pem_certificate(certificate)
@@ -2072,7 +2071,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--untrusted-certificate", required=True, type=pathlib.Path)
     parser.add_argument("--flake-lock", required=True, type=pathlib.Path)
     parser.add_argument("--verdict", required=True, type=pathlib.Path)
-    parser.add_argument("--reviewer-key-id", help="also assemble the unsigned PCR1 for this reviewer")
+    parser.add_argument("--reviewer-key-id", required=True, help="the reviewer named by the unsigned PCR1")
     parser.add_argument("evidence", type=pathlib.Path)
     arguments = parser.parse_args(argv)
     try:
