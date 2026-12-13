@@ -393,6 +393,21 @@ fn an_unusable_signing_key_file_refuses_before_the_ceremony() -> TestResult {
 }
 
 #[test]
+fn a_ledger_without_the_subjects_row_is_a_refused_write_and_leaves_no_value() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    fs::write(
+        fixture.state_leaf().join("subject-nonce-ledger.v1"),
+        pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1::new(Vec::new())?.as_bytes(),
+    )?;
+    assert_eq!(
+        write(&fixture, &weights("alpha")),
+        Err(CliError::WriteRefused)
+    );
+    assert_eq!(latest(&fixture)?, None);
+    Ok(())
+}
+
+#[test]
 fn a_corrupt_ledger_refuses_startup_and_leaves_no_value() -> TestResult {
     let fixture = Installed::enrolled()?;
     let ledger = fixture.state_leaf().join("subject-nonce-ledger.v1");
