@@ -1,6 +1,3 @@
-//! Staged protected installs commit only through ADR-112's checked handoff
-//! (ADR-113 §2 and §9; acceptance cases 9, 11, 15 and 23).
-
 use pos_core::retention::{
     WorldRetentionLeaseInputV1, WorldRetentionLeaseV1, WorldRetentionPolicyInputV1,
     WorldRetentionPolicyV1,
@@ -90,7 +87,6 @@ fn policy() -> ProjectionObservationPolicyV1 {
     ))
 }
 
-/// A staged fold of `events` for one consumer, bound to `source`.
 fn staged_with(
     consumer: RecordedConsumerV1,
     name: &'static str,
@@ -138,8 +134,6 @@ fn staged(
     )
 }
 
-/// A visible registry with one installed slot for `consumer`, already
-/// holding one counted Event for `entity` on `timeline`.
 fn live(
     consumer: RecordedConsumerV1,
     timeline: TimelineId,
@@ -227,7 +221,6 @@ fn guarded(port: &mut TrustedClockFixtureV1) -> (ReleaseGuardV1<'_>, ApplicableE
     (guard, expiries)
 }
 
-/// Hand a staged target over with a final trusted sample `at`.
 fn release<T: ProtectedHandoffTargetV1>(
     staged: StagedProtectedOutputV1<T>,
     at: u64,
@@ -289,7 +282,6 @@ fn retained_state_diagnostic_preserves_real_names_entities_and_values() {
         test_some(states.get(&entity)).get("count"),
         Some(&serde_json::json!(1))
     );
-    // This is an owned diagnostic snapshot, not a live alias.
     registry.apply_event(timeline, &counted(entity, 2));
     assert_eq!(
         test_some(states.get(&entity)).get("count"),
@@ -325,7 +317,6 @@ fn stale_sources_and_slots_fail_before_any_change() {
         source
     );
 
-    // The recorded consumer's Plugin identity differs from the live slot's.
     let other = RecordedConsumerV1::new(PluginId::new(), recorded.reducer_identity());
     assert_eq!(
         refused(&mut registry, staged(other, timeline, &events)),
