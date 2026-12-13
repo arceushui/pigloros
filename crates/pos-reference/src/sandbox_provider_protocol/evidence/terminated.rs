@@ -24,8 +24,7 @@ use crate::sandbox_provider_protocol::{
 
 pub use runtime_timeout::RuntimeTimeoutProof;
 
-const HISTORICAL_MAGIC: &str = "TME1";
-const SYSTEMD_MAGIC: &str = "TME2";
+const MAGIC: &str = "TME2";
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 const MAX_SOURCE_BYTES: usize = 4096;
 /// ELM1's byte ceiling for one transfer or capture.
@@ -36,7 +35,7 @@ const MAX_SIGNAL: u8 = 64;
 /// body prefix, each after its 4-byte length (R10 §4.6).
 const MIN_FRAMED_BYTES: u64 = 21;
 
-/// TME1 `cleanup.empty-basis`: how the cgroup was proved empty.
+/// TME2 `cleanup.empty-basis`: how the cgroup was proved empty.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum CgroupEmptyBasis {
@@ -46,7 +45,7 @@ pub enum CgroupEmptyBasis {
     Deleted = 1,
 }
 
-/// TME1 `baseline` or `terminal`: one cgroup snapshot with its four raw
+/// TME2 `baseline` or `terminal`: one cgroup snapshot with its four raw
 /// sources (R9 §4.6.2).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CgroupSources {
@@ -99,7 +98,7 @@ impl CgroupSources {
     }
 }
 
-/// TME1 `input`, `output-transfer` or `adapter-input`.
+/// TME2 `input`, `output-transfer` or `adapter-input`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferRecord {
     /// When the transfer started (`CLOCK_MONOTONIC` nanoseconds).
@@ -151,7 +150,7 @@ impl TransferRecord {
     }
 }
 
-/// TME1 `output-capture`.
+/// TME2 `output-capture`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputCaptureRecord {
     /// The output bytes accepted, at most 128 MiB.
@@ -187,7 +186,7 @@ impl OutputCaptureRecord {
     }
 }
 
-/// TME1 `local-network`.
+/// TME2 `local-network`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalNetworkRecord {
     /// Why the proxy session ended; `None` for a clean close at a frame
@@ -214,7 +213,7 @@ impl LocalNetworkRecord {
     }
 }
 
-/// TME1 `admission`: the shared admission ledger at AGR1.
+/// TME2 `admission`: the shared admission ledger at AGR1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AdmissionLedger {
     /// Live attempts after this attempt's acquire (ELM1 ID 13), `1..=256`.
@@ -240,7 +239,7 @@ impl AdmissionLedger {
     }
 }
 
-/// TME1 `cleanup`: what the terminal cleanup achieved.
+/// TME2 `cleanup`: what the terminal cleanup achieved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CleanupRecord {
     /// The result.
@@ -271,7 +270,7 @@ impl CleanupRecord {
     }
 }
 
-/// The unsigned fields of one TME1, in R9 order.
+/// The unsigned fields of one TME2, in record order (before ordinal 28).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminationEvidenceFields {
     /// 2: the attempt.
@@ -334,9 +333,9 @@ pub struct TerminationEvidenceFields {
 type Snapshots = (Option<CgroupSnapshot>, Option<CgroupSnapshot>);
 
 impl TerminationEvidenceFields {
-    fn unsigned(&self, magic: &str) -> Vec<Value> {
+    fn unsigned(&self) -> Vec<Value> {
         vec![
-            text_value(magic),
+            text_value(MAGIC),
             uint_value(1),
             bytes_value(&self.attempt_id),
             digest_value(&self.agr1_digest),
@@ -518,93 +517,51 @@ impl TerminationEvidenceFields {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EvidenceFormat {
-    Historical,
-    Systemd(Option<RuntimeTimeoutProof>),
-}
-
-/// One termination record with validated fields, parsed counters, and canonical bytes.
+/// One TME2 termination record with validated fields, parsed counters, and canonical bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminationEvidence {
     fields: TerminationEvidenceFields,
     snapshots: Snapshots,
-    format: EvidenceFormat,
+    runtime_timeout: Option<RuntimeTimeoutProof>,
     digest: [u8; 32],
     bytes: Vec<u8>,
 }
 
 impl TerminationEvidence {
-    /// Encode a historical TME1 record.
-    ///
-    /// # Errors
-    /// Any R9 rule the decoded record would fail.
-    pub fn new(fields: &TerminationEvidenceFields) -> Result<Self> {
-        seal(HISTORICAL_MAGIC, fields.unsigned(HISTORICAL_MAGIC))
-            .and_then(|bytes| Self::from_canonical_cbor(&bytes))
-    }
-
-    /// Decode and validate exact canonical TME1 bytes.
-    ///
-    /// # Errors
-    /// A closed protocol error for every R9 §6 rule the record alone decides,
-    /// including a cgroup source that fails the R9 §4.6.2 parser.
-    pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        open(
-            bytes,
-            HISTORICAL_MAGIC,
-            MAX_RECORD_BYTES,
-            TerminationEvidenceFields::decode,
-        )
-        .map(|((fields, snapshots), digest)| Self {
-            fields,
-            snapshots,
-            format: EvidenceFormat::Historical,
-            digest,
-            bytes: bytes.to_vec(),
-        })
-    }
-
     /// Encode a TME2 record. A released runtime timeout requires its manager proof.
     ///
     /// # Errors
     /// Rejects invalid fields, missing required proof, or an inconsistent proof.
-    pub fn new_systemd(
+    pub fn new(
         fields: &TerminationEvidenceFields,
         runtime_timeout: Option<RuntimeTimeoutProof>,
     ) -> Result<Self> {
-        let mut unsigned = fields.unsigned(SYSTEMD_MAGIC);
+        let mut unsigned = fields.unsigned();
         unsigned.push(optional_value(runtime_timeout, RuntimeTimeoutProof::value));
-        seal(SYSTEMD_MAGIC, unsigned).and_then(|bytes| Self::from_systemd_canonical_cbor(&bytes))
+        seal(MAGIC, unsigned).and_then(|bytes| Self::from_canonical_cbor(&bytes))
     }
 
-    /// Decode TME2 for an attempt whose trusted profile requires it.
+    /// Decode and validate exact canonical TME2 bytes.
     ///
     /// # Errors
-    /// Rejects other record formats, invalid fields, and any inconsistent timeout proof.
-    pub fn from_systemd_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        open(bytes, SYSTEMD_MAGIC, MAX_RECORD_BYTES, decode_systemd).map(
+    /// Rejects other record formats, invalid fields, cgroup sources that fail
+    /// the cgroup-source parser, and any inconsistent timeout proof.
+    pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
+        open(bytes, MAGIC, MAX_RECORD_BYTES, decode_termination).map(
             |((fields, snapshots, runtime_timeout), digest)| Self {
                 fields,
                 snapshots,
-                format: EvidenceFormat::Systemd(runtime_timeout),
+                runtime_timeout,
                 digest,
                 bytes: bytes.to_vec(),
             },
         )
     }
 
-    pub(super) const fn is_systemd(&self) -> bool {
-        matches!(self.format, EvidenceFormat::Systemd(_))
-    }
-
     /// The runtime timeout proof carried by a released TME2 timeout.
     #[must_use]
     pub const fn runtime_timeout(&self) -> Option<RuntimeTimeoutProof> {
-        match self.format {
-            EvidenceFormat::Historical => None,
-            EvidenceFormat::Systemd(proof) => proof,
-        }
+        self.runtime_timeout
     }
 
     /// The fields.
@@ -625,7 +582,7 @@ impl TerminationEvidence {
         &self.bytes
     }
 
-    /// The classification view of this TME1 with the RQE1 and KOE1 it
+    /// The classification view of this TME2 with the RQE1 and KOE1 it
     /// binds, which the caller has bound: a verifier recomputes the
     /// contradiction and terminal code from it (R9 §6 rule 7).
     #[must_use]
@@ -678,17 +635,17 @@ impl TerminationEvidence {
             && successor
                 .output_transfer
                 .is_some_and(|transfer| !transfer.complete)
-            && (self.format, successor) == (previous.format, &copied)
+            && (self.runtime_timeout, successor) == (previous.runtime_timeout, &copied)
     }
 }
 
-type SystemdFields = (
+type DecodedTermination = (
     TerminationEvidenceFields,
     Snapshots,
     Option<RuntimeTimeoutProof>,
 );
 
-fn decode_systemd(encoded: &[Value; 29]) -> Result<SystemdFields> {
+fn decode_termination(encoded: &[Value; 29]) -> Result<DecodedTermination> {
     let [shared @ .., proof] = encoded;
     let (fields, snapshots) = TerminationEvidenceFields::decode(shared)?;
     let proof = optional(proof, RuntimeTimeoutProof::decode)?;
