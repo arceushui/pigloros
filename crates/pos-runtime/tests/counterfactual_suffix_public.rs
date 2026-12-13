@@ -11,6 +11,7 @@ pub mod classified;
 
 use std::collections::BTreeMap;
 use std::error::Error as _;
+use std::num::NonZeroU64;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -74,7 +75,8 @@ use pos_runtime::counterfactual::coordinator::{
 };
 use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixErrorV1 as SuffixError, CounterfactualSuffixFailureV1 as Failure,
-    CounterfactualSuffixRequestV1, CounterfactualSuffixRunV1, SUFFIX_STATE_OWNER_V1,
+    CounterfactualSuffixRequestV1, CounterfactualSuffixResumeV1, CounterfactualSuffixRunV1,
+    CounterfactualSuffixStepV1, SUFFIX_STATE_OWNER_V1,
 };
 use pos_runtime::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
 use pos_store::memory::MemoryStore;
@@ -1628,6 +1630,35 @@ fn run_recording<B: RecordingBackend>(
     )
 }
 
+/// A step budget of `ticks_beyond_one + 1` Ticks.
+const fn budget_of(ticks_beyond_one: u64) -> NonZeroU64 {
+    NonZeroU64::MIN.saturating_add(ticks_beyond_one)
+}
+
+/// The Ticks between the frontier and the horizon.
+const REMAINING_TICKS: u64 = HORIZON_TICK - FRONTIER_TICK;
+
+/// Run one bounded step of `budget` Ticks with `stager`.
+fn step<B: RecordingBackend>(
+    setup: &mut Setup<B>,
+    stager: &mut Stager,
+    budget: NonZeroU64,
+) -> Result<CounterfactualSuffixStepV1, SuffixError> {
+    let mut declaring = DeclaringStager {
+        inner: std::mem::take(stager),
+        declarations: setup.declared.clone(),
+        tamper: None,
+    };
+    let result = setup.coordinator.recompute_suffix_step(
+        &suffix_request(&setup.fixture),
+        budget,
+        &mut declaring,
+        &mut GenericForksOnlyV1,
+    );
+    *stager = declaring.inner;
+    result
+}
+
 /// Run with a stager that must not be called and expect `error`.
 fn assert_rejected<B: RecordingBackend>(setup: &mut Setup<B>, error: SuffixError) {
     let mut stager = Stager::default();
@@ -1906,6 +1937,116 @@ fn recomputes_every_tick_through_the_horizon<B: RecordingBackend>() -> TestResul
 }
 both_backends!(recomputes_every_tick_through_the_horizon);
 
+/// The resume point after `tick` committed.
+const fn resume_after(tick: u64) -> CounterfactualSuffixStepV1 {
+    CounterfactualSuffixStepV1::Paused(CounterfactualSuffixResumeV1 {
+        committed_through_tick: tick,
+        committed_head: committed_head(tick),
+    })
+}
+
+fn bounded_steps_resume_to_the_unbounded_result<B: RecordingBackend>() -> TestResult {
+    let reference = reference()?;
+    let mut setup = prepare::<B>()?;
+    let mut stager = Stager::default();
+    let step_budget = budget_of(3);
+    let budget = step_budget.get();
+    assert_eq!(
+        step(&mut setup, &mut stager, step_budget)?,
+        resume_after(FRONTIER_TICK + budget)
+    );
+    assert_eq!(
+        stager.ticks(),
+        (FRONTIER_TICK + 1..=FRONTIER_TICK + budget).collect::<Vec<_>>()
+    );
+    assert_eq!(head(&setup)?, committed_head(FRONTIER_TICK + budget));
+
+    let mut second = Stager::default();
+    assert_eq!(
+        step(&mut setup, &mut second, step_budget)?,
+        resume_after(FRONTIER_TICK + 2 * budget)
+    );
+    assert_eq!(
+        second.ticks(),
+        (FRONTIER_TICK + budget + 1..=FRONTIER_TICK + 2 * budget).collect::<Vec<_>>()
+    );
+
+    let mut last = Stager::default();
+    assert_eq!(
+        step(&mut setup, &mut last, step_budget)?,
+        CounterfactualSuffixStepV1::Sealed(reference.clone())
+    );
+    assert_eq!(
+        last.ticks(),
+        (FRONTIER_TICK + 2 * budget + 1..=HORIZON_TICK).collect::<Vec<_>>()
+    );
+    assert_eq!(head(&setup)?, committed_head(HORIZON_TICK));
+
+    let mut complete = Stager::default();
+    assert_eq!(
+        step(&mut setup, &mut complete, budget_of(0))?,
+        CounterfactualSuffixStepV1::Sealed(reference)
+    );
+    assert!(complete.seen.is_empty());
+    Ok(())
+}
+both_backends!(bounded_steps_resume_to_the_unbounded_result);
+
+fn a_budget_reaching_the_horizon_seals_in_one_step<B: RecordingBackend>() -> TestResult {
+    let reference = reference()?;
+    for budget in [budget_of(REMAINING_TICKS - 1), budget_of(REMAINING_TICKS)] {
+        let mut setup = prepare::<B>()?;
+        assert_eq!(
+            step(&mut setup, &mut Stager::default(), budget)?,
+            CounterfactualSuffixStepV1::Sealed(reference.clone())
+        );
+    }
+    let mut setup = prepare::<B>()?;
+    assert_eq!(
+        step(
+            &mut setup,
+            &mut Stager::default(),
+            budget_of(REMAINING_TICKS - 2)
+        )?,
+        resume_after(HORIZON_TICK - 1)
+    );
+    Ok(())
+}
+both_backends!(a_budget_reaching_the_horizon_seals_in_one_step);
+
+fn a_failed_tick_seals_a_bounded_step_and_resumes_after_the_retry<B: RecordingBackend>(
+) -> TestResult {
+    let reference = reference()?;
+    let fault_tick = FRONTIER_TICK + 3;
+    let mut setup = prepare::<B>()?;
+    let mut attempt = Stager::failing(fault_tick, Fault::Error);
+    let sealed = match step(&mut setup, &mut attempt, budget_of(4))? {
+        CounterfactualSuffixStepV1::Sealed(run) => run,
+        paused @ CounterfactualSuffixStepV1::Paused(_) => {
+            return Err(format!("expected a sealed failure, got {paused:?}").into())
+        }
+    };
+    assert_run_failed_at(&setup, &sealed, Failure::PluginFailure, fault_tick)?;
+    assert_eq!(
+        CounterfactualResultV1::from_canonical_cbor(&sealed.result)?.committed_through_tick,
+        Some(fault_tick - 1)
+    );
+    assert_eq!(head(&setup)?, committed_head(fault_tick - 1));
+
+    let mut retry = Stager::default();
+    assert_eq!(
+        step(&mut setup, &mut retry, budget_of(1))?,
+        resume_after(fault_tick + 1)
+    );
+    assert_eq!(retry.ticks(), vec![fault_tick, fault_tick + 1]);
+    assert_eq!(
+        step(&mut setup, &mut Stager::default(), budget_of(99))?,
+        CounterfactualSuffixStepV1::Sealed(reference)
+    );
+    Ok(())
+}
+both_backends!(a_failed_tick_seals_a_bounded_step_and_resumes_after_the_retry);
+
 #[test]
 fn runs_are_repeatable_across_calls_and_backends() -> TestResult {
     let reference = reference()?;
@@ -2077,6 +2218,21 @@ fn completed_generation_rechecks_the_persisted_basis<B: RecordingBackend>() -> T
     Ok(())
 }
 both_backends!(completed_generation_rechecks_the_persisted_basis);
+
+fn step_returns_the_dispatch_error<B: RecordingBackend>() -> TestResult {
+    let mut setup = prepare::<B>()?;
+    assert_eq!(run(&mut setup, &mut Stager::default())?, reference()?);
+    let (change, conflict) = fact_changes().into_iter().next().ok_or("no fact change")?;
+    let mut setup = republish(setup, change)?;
+    let mut stager = Stager::default();
+    assert_eq!(
+        step(&mut setup, &mut stager, budget_of(0)),
+        Err(SuffixError::InvalidationConflict(conflict))
+    );
+    assert!(stager.seen.is_empty());
+    Ok(())
+}
+both_backends!(step_returns_the_dispatch_error);
 
 /// A plan edit with the declared and the incomplete replay claim.
 type ClaimCase = (fn(&mut CounterfactualPlanV1), ReplayClaimV1, ReplayClaimV1);
