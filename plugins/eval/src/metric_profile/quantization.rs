@@ -16,25 +16,19 @@ const FRACTION_BITS: u32 = 52;
 const FRACTION_MASK: u64 = (1 << FRACTION_BITS) - 1;
 const MAX_SHIFT: u32 = 100;
 
-/// Quantize one IEEE-754 binary64 bit pattern to probability micro-units with integer
-/// arithmetic only: `round(exact_value * 10^6)`, half to even.
-///
 /// # Errors
 /// Returns [`MetricErrorV1::InvalidProbability`] for NaN, either infinity, a value below 0
-/// other than -0.0, and a value above 1. Nothing is clamped (ADR-024 Revision 2 check 4).
+/// other than -0.0, and a value above 1. Nothing is clamped.
 pub fn quantize_probability(bits: u64) -> Result<u32, MetricErrorV1> {
     let magnitude = bits & !SIGN;
     if magnitude == 0 {
         return Ok(0);
     }
-    // Positive patterns order like their values, so `magnitude > ONE` covers values above 1,
-    // both infinities and every NaN; a set sign bit is a negative non-zero value.
     if bits & SIGN != 0 || magnitude > ONE {
         return Err(MetricErrorV1::InvalidProbability);
     }
     let exponent = u32::try_from(magnitude >> FRACTION_BITS).unwrap_or_default();
     let fraction = magnitude & FRACTION_MASK;
-    // The value is `mantissa / 2^shift`; a value at most 1 has `shift >= 52`.
     let (mantissa, shift) = if exponent == 0 {
         (fraction, 1074)
     } else {
@@ -49,8 +43,6 @@ pub fn quantize_probability(bits: u64) -> Result<u32, MetricErrorV1> {
     Ok(u32::try_from(quotient + u128::from(up)).unwrap_or(u32::MAX))
 }
 
-/// Strictly decode an `MTQ1` input to its bit patterns, in the section 4.6 order (G11).
-///
 /// # Errors
 /// Returns the first [`MetricFailureV1`]: structural `InvalidEncoding`, `UnsupportedVersion`
 /// at `magic` or `version`, `InvalidEncoding` at `patterns` when it is empty, `ResourceLimit`
@@ -75,8 +67,6 @@ pub fn decode_quantization_input_v1(bytes: &[u8]) -> Result<Vec<u64>, MetricFail
         .collect()
 }
 
-/// Encode an `MQR1` result: each entry is the micro-unit value, or the one-item array
-/// `[MetricErrorV1]` of its failure (G8).
 #[must_use]
 pub fn encode_quantization_result_v1(entries: &[Result<u32, MetricErrorV1>]) -> Vec<u8> {
     let mut out = Vec::new();

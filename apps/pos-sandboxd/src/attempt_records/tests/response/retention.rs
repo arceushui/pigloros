@@ -45,6 +45,7 @@ fn lifecycle() -> TestResult<(tempfile::TempDir, AttemptLifecycle, StagingLedger
         registry,
         ledger.clone(),
         &crate::ReconciledRestart::for_test(),
+        super::test_namespaces(),
     );
     Ok((directory, lifecycle, ledger))
 }
@@ -259,11 +260,10 @@ fn an_unsignable_response_quarantines_the_lifecycle() -> TestResult {
     let ended = lifecycle.failed_granted(&failed)?;
     let public = signing_key().verifying_key();
     let admitted = AdmittedRuntimeKey::new(KEY_ID, &public);
-    // The fixture's AGR1 bytes are filler that no verifier decodes.
     assert!(matches!(
         lifecycle.retain_response(ended, &signer(), admitted),
-        Err(AttemptLifecycleError::Response(ResponseFault::Sign(
-            RuntimeSignerError::Protocol(_)
+        Err(AttemptLifecycleError::Response(ResponseFault::Evidence(
+            EvidenceFault::Unrepresentable
         )))
     ));
     assert!(ledger.reserve_storage(0).is_err());
@@ -734,14 +734,22 @@ async fn interrupted_after_agr1(
 ) -> TestResult<(Arc<RetainedResponse>, Arc<RetainedResponse>)> {
     let grant = signed_grant()?;
     let digest = grant.grant.grant_digest();
-    let bytes = grant.bytes;
+    let caps = super::super::limits();
+    let authority = super::super::qualified_authority(&caps);
+    let issued = pos_reference::provider_admission::execution::IssuedGrant::fixture(
+        digest,
+        caps.clone(),
+        pos_reference::sandbox_provider_protocol::SandboxExecutionMode::AirGapped,
+    )
+    .with_bytes(&grant.bytes)
+    .with_evidence_authority(authority, crate::test_fixtures::evidence_syscall_set())?;
     let public = signing_key().verifying_key();
     let signer = signer();
     let awaited = lifecycle
         .claim(ATTEMPT, [0x31; 16], REQUEST)?
         .convert(digest)?
         .written(
-            Box::new(move || FailedInput::fixture(ATTEMPT, digest).with_grant_bytes(&bytes)),
+            Box::new(move || FailedInput::fixture(ATTEMPT, digest).with_grant(issued)),
             &signer,
             AdmittedRuntimeKey::new(KEY_ID, &public),
         );

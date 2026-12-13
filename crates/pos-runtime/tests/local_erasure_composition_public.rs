@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use ed25519_dalek::{Signer, SigningKey};
 use pos_conformance::{TrustPolicyRootV1, TrustPolicySnapshotV1};
@@ -29,7 +30,7 @@ use pos_runtime::{
     LOCAL_ERASURE_POLICY_REFERENCE_V1,
 };
 use pos_store::memory::MemoryStore;
-use pos_store::sqlite::SqliteStore;
+use pos_store::sqlite::{SqliteStore, SqliteStoreOpenOptionsV1};
 use pos_store::trust_policy_registry::{
     CurrentTrustPolicyV1, DeploymentTrustPolicyRegistryV1, OperatorReleaseTrustV1,
 };
@@ -1210,6 +1211,9 @@ fn attached_host(mut host: ErasureExecutionHostV1) -> TestResult<ErasureExecutio
     Ok(host)
 }
 
+/// The lock wait of a host whose held store is meant to time out.
+const CONTENDED_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+
 /// A provisioned `SQLite` store that records the root grant of `shape`.
 struct LocalStore {
     _directory: tempfile::TempDir,
@@ -1276,13 +1280,40 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Compose `case` over the store and open a host over it.
+    /// Compose `case` over the store.
+    fn composition(&self, case: &Case) -> TestResult<ErasureCoordinatorCompositionV1> {
+        let mut store = open_attached(&self.path)?;
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        case.compose(&mut store).map_err(fail)
+    }
+
+    /// `host` over a store connection that waits only
+    /// `CONTENDED_BUSY_TIMEOUT` for a lock another connection holds, so a
+    /// held store reaches its transient negative without the default wait.
+    fn contended_host(
+        &self,
+        case: &Case,
+        maximum_requests: usize,
+    ) -> TestResult<ErasureExecutionHostV1> {
+        let composition = self.composition(case)?;
+        let store = SqliteStore::open_with_options(
+            &self.path,
+            SqliteStoreOpenOptionsV1 {
+                busy_timeout: CONTENDED_BUSY_TIMEOUT,
+            },
+        )?;
+        attached_host(
+            ErasureExecutionHostV1::recover_sqlite_fixture_with_authority(
+                store,
+                &composition,
+                ErasureRecoveryLimitsV1::from_maximum_requests(maximum_requests)?,
+            )?,
+        )
+    }
+
+    /// `case` composed over the store, with a host opened over it.
     fn host(&self, case: &Case, maximum_requests: usize) -> TestResult<ErasureExecutionHostV1> {
-        let composition = {
-            let mut store = open_attached(&self.path)?;
-            store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-            case.compose(&mut store).map_err(fail)?
-        };
+        let composition = self.composition(case)?;
         attached_host(ErasureExecutionHostV1::open_with_authority(
             StoreConfig::Sqlite {
                 path: self.path.clone(),
@@ -6918,7 +6949,9 @@ fn a_memory_store_runs_every_owner_class_as_sqlite_does() -> TestResult {
 #[test]
 fn the_local_replica_runs_last_and_a_held_store_is_a_transient_negative() -> TestResult {
     let attempted = executor_attempted(OwnedStore::new()?, Vec::new())?;
-    let mut host = attempted.dispatched()?;
+    let mut host = attempted.store.contended_host(&attempted.case, 4_096)?;
+    host.command_sender()?
+        .dispatch_erasure_destruction(attempted.request, &attempted.attempt)?;
     let outbox = host
         .command_sender()?
         .dispatched_owner_commands(attempted.request)?;
@@ -8006,7 +8039,7 @@ fn held_attempts(
 #[test]
 fn a_transient_negative_is_retried_until_it_succeeds() -> TestResult {
     let store = driver_store()?;
-    let mut host = store.host(&driver_case()?, 4_096)?;
+    let mut host = store.contended_host(&driver_case()?, 4_096)?;
     submitted(&mut host, 1, ErasureScopeV1::ConsentedSharedData)?;
     // Held for attempt 0 and retry 1: both purges time out.
     let receipts = held_attempts(&store, &mut host, 2)?;

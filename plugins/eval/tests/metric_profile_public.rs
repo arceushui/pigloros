@@ -1,8 +1,3 @@
-//! plugins/eval's public `MTI1`/`MTR1`/`MTQ1`/`MQR1` codecs and section 4.3 computation
-//! (ADR-062 Revision 7 slice 3), pinned with inputs built in-test: the section 4.6 decode
-//! order and coordinates, the owner-confirmed gap-fills (nesting cap 16, `MTQ1` shape, header
-//! text UTF-8), rounding, quantization and the arithmetic bound at 2^18 records.
-
 use ciborium::Value;
 use pos_plugin_eval::{
     decode_quantization_input_v1, encode_quantization_result_v1, quantize_probability,

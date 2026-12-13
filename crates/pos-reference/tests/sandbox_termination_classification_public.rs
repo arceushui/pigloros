@@ -197,7 +197,6 @@ const fn service(
     }
 }
 
-/// TME1-A: a released attempt that completed cleanly.
 const fn completed() -> TerminationFacts {
     TerminationFacts {
         progress: AttemptProgressCode::Released,
@@ -1122,7 +1121,7 @@ fn random_concrete_facts_classify_as_the_oracle_and_only_by_their_class() {
 }
 
 #[test]
-fn tme1_a_is_completed() {
+fn tme2_a_is_completed() {
     let classification = completed().classify();
     check(&completed());
     assert_eq!(classification.code(), None);
@@ -1135,7 +1134,7 @@ fn tme1_a_is_completed() {
 }
 
 #[test]
-fn tme1_b_counter_decrease_forces_cleanup_failed_over_a_cancel() {
+fn tme2_b_counter_decrease_forces_cleanup_failed_over_a_cancel() {
     let mut facts = completed();
     let mut baseline = COUNTERS;
     baseline.pids_max = 3;
@@ -1165,7 +1164,7 @@ fn tme1_b_counter_decrease_forces_cleanup_failed_over_a_cancel() {
 }
 
 #[test]
-fn tme1_c_cancel_outranks_a_failed_cleanup_and_still_quarantines() {
+fn tme2_c_cancel_outranks_a_failed_cleanup_and_still_quarantines() {
     let mut facts = completed();
     facts.service = Some(service(ServiceResultCode::Signal, MainExitCode::Killed, 15));
     facts.ending = Some(EndingCode::Cancelled);
@@ -1739,7 +1738,6 @@ fn candidate_codes(facts: &TerminationFacts) -> Vec<u8> {
 
 #[test]
 fn r10_feed_capture_and_pre_start_rows_select_their_codes() {
-    // TME1-D: one byte over the ceiling, and the adapter exited 1.
     let over = TerminationFacts {
         output_capture: Some(capture(true, false)),
         service: Some(service(
@@ -1749,7 +1747,6 @@ fn r10_feed_capture_and_pre_start_rows_select_their_codes() {
         )),
         ..completed()
     };
-    // TME1-E: the stdin feed stopped early (`EPIPE`).
     let short_feed = TerminationFacts {
         adapter_input_complete: Some(false),
         ..completed()
@@ -1767,7 +1764,6 @@ fn r10_feed_capture_and_pre_start_rows_select_their_codes() {
         (over, vec![7, 8], false),
         (short_feed, vec![10], false),
         (no_feed, vec![2], true),
-        // TME1-F: the aggregate ledger refused the output reservation.
         (
             launch(LaunchFailure::OutputReservationRefused),
             vec![10],
