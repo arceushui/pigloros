@@ -1,10 +1,3 @@
-//! ADR-024 Revision 2 through the public runtime seams: a bad eligible
-//! Persona prediction source is quarantined with a typed finding and never
-//! blocks the scheduled pass, each source has exactly one outcome per pass,
-//! a source with a complete pair is never decoded, and only an invalid
-//! verified prefix (or the host's erasure fence) stops a pass. Every case
-//! runs on `MemoryStore` and `SqliteStore`.
-
 use std::sync::Arc;
 
 use pos_core::{

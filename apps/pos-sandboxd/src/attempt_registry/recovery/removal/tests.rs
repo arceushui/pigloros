@@ -44,7 +44,7 @@ mod cases {
     /// 9 a complete temporary write that was never renamed. Beside them, the
     /// owner's activation marker and an interrupted write of its replacement.
     fn seed() -> TestResult<tempfile::TempDir> {
-        let runtime = tempfile::tempdir()?;
+        let runtime = crate::test_fixtures::registry_tempdir()?;
         fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700))?;
         private_directory(&runtime.path().join("registry"))?;
         private_directory(&runtime.path().join("attempts"))?;

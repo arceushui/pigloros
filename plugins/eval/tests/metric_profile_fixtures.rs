@@ -1,9 +1,3 @@
-//! ADR-062 Revision 7 slice 3: plugins/eval's own metric profile reproduces the committed
-//! metric-conformance oracles byte for byte from the committed `MTI1`/`MTQ1` members.
-//!
-//! The oracles were written by the offline exact-fraction generator and recomputed by
-//! pos-reference; this test only reads the public fixture files and calls eval's public API.
-
 use std::collections::BTreeMap;
 
 use ciborium::Value;

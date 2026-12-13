@@ -63,3 +63,35 @@ restart reconciliation checks units, mounts, namespaces, egress state, staged
 inputs and captured network data. It opens execution admission only after that
 reconciliation succeeds; a startup error leaves admission closed. The
 `recovery-peer` mode handles the separate bounded recovery exchange.
+
+## Released execution and terminal evidence
+
+Before `ReleaseV1`, execution verifies the complete requested systemd
+configuration, binds the attempt cgroup and records pre-release evidence. The
+launcher barrier releases the adapter once. The execution owner then runs the
+single terminal-hold path, which supervises the adapter and any Local network
+proxy under one cleanup budget. A Local proxy protocol failure requests a
+main-process kill immediately. At watchdog enforcement, the owner also
+requests a bounded main-process kill if that process is still running.
+
+An acknowledged main-process kill does not prove the cgroup is empty. The
+owner captures terminal state from the stop-post helper while it is held, or
+from a settled inactive or failed unit whose cgroup is populated-zero. It then
+checks the cgroup, the settled service result, timeout evidence, network
+result and unit pin before producing terminal evidence. If the main-process
+kill is unacknowledged, capture fails and no terminal evidence is emitted.
+
+If a Local attempt is cancelled while its watchdog kill is unacknowledged, the
+owner leaves the unit and attached resources for restart reconciliation. It
+quarantines the attempt directory and keeps admission closed until
+reconciliation establishes that the unit and its resources are absent. A
+Local protocol-failure kill follows its own fallback cleanup path.
+
+The lifecycle builds RQE1 from the submitted configuration and its readback,
+KOE1 from the observation frozen at release, and TME2 from the ended attempt
+and terminal evidence. The shared classifier derives the final code
+from those records. The signed response retains the AGR1, ordered SAU1 chain,
+SPR1, any completed output records and SPY1 until reconciliation. Retained
+responses can be replayed byte-for-byte; a completed output transfer that
+times out receives the defined successor response rather than a second
+completed result.
