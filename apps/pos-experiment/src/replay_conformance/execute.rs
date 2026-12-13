@@ -6,6 +6,13 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use pos_conformance::recorded_replay::{
+    execute_recorded_replay_v1, ExportedTimelineMemberV1, RecordedReplayClosureV1,
+    RecordedReplayInputV1,
+};
+use pos_conformance::verification_execution::{
+    trust_signature_evidence_v1, VerificationExecutionOutcomeV1,
+};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1,
     ArtifactClosureStatusV1, ArtifactRevocationStatusV1, DigestSizeV1, ExecutionModeV1,
@@ -34,11 +41,6 @@ use crate::profile_recomputation::{
     CrossProfileConformanceInputV1, ProfileRecomputationInputV1, RecomputationClosureV1,
     RecomputationComposeErrorV1, RecomputationSubjectMemberV1, RecomputationSubjectV1,
 };
-use crate::recorded_replay::{
-    execute_recorded_replay_v1, ExportedTimelineMemberV1, RecordedReplayClosureV1,
-    RecordedReplayInputV1,
-};
-use crate::verification_execution::{trust_signature_evidence_v1, VerificationExecutionOutcomeV1};
 use crate::Experiment;
 
 /// The name of the Projection Reducer every run folds into.
