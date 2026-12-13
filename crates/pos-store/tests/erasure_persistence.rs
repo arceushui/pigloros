@@ -4711,3 +4711,115 @@ const fn contended_store_options() -> SqliteStoreOpenOptionsV1 {
         busy_timeout: std::time::Duration::from_millis(100),
     }
 }
+
+fn fork_admission_child<S: ErasureForkPersistencePortV1>(
+    store: &S,
+    operation: ErasureReferenceV1,
+) -> Result<Option<TimelineId>, ErasureErrorV1> {
+    ErasureForkPersistencePortV1::fork_admission_child(store, operation)
+}
+
+#[test]
+fn memory_fork_receipt_lookup_returns_the_admitted_child() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (store, gate, _, child, prepared) = prepared_fork(MemoryStore::new())?;
+    let operation = prepared.operation();
+    assert_eq!(fork_admission_child(&*store.borrow(), operation)?, None);
+    assert_eq!(
+        commit_fork_admission(&store, &gate, &prepared)?,
+        pos_core::ErasureCasOutcomeV1::Applied
+    );
+    assert_eq!(
+        fork_admission_child(&*store.borrow(), operation)?,
+        Some(child)
+    );
+    assert_eq!(
+        fork_admission_child(&*store.borrow(), reference(251))?,
+        None
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_fork_receipt_lookup_survives_restart_and_a_deleted_child(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let database = tempfile::NamedTempFile::new()?;
+    let path = database
+        .path()
+        .to_str()
+        .ok_or(ErasureErrorV1::InvalidEncoding)?;
+    let (store, gate, _, child, prepared) = prepared_fork(SqliteStore::open(path)?)?;
+    let operation = prepared.operation();
+    assert_eq!(fork_admission_child(&*store.borrow(), operation)?, None);
+    assert_eq!(
+        commit_fork_admission(&store, &gate, &prepared)?,
+        pos_core::ErasureCasOutcomeV1::Applied
+    );
+    drop(store);
+    let connection = rusqlite::Connection::open(path)?;
+    assert_eq!(
+        connection.execute(
+            "DELETE FROM timelines WHERE id=?1",
+            rusqlite::params![child.to_string()],
+        )?,
+        1
+    );
+    drop(connection);
+    let reopened = SqliteStore::open(path)?;
+    assert_eq!(fork_admission_child(&reopened, operation)?, Some(child));
+    assert_eq!(fork_admission_child(&reopened, reference(251))?, None);
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_fork_receipt_lookup_rejects_a_malformed_child_identity(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let database = tempfile::NamedTempFile::new()?;
+    let path = database
+        .path()
+        .to_str()
+        .ok_or(ErasureErrorV1::InvalidEncoding)?;
+    let (store, gate, _, _, prepared) = prepared_fork(SqliteStore::open(path)?)?;
+    let operation = prepared.operation();
+    assert_eq!(
+        commit_fork_admission(&store, &gate, &prepared)?,
+        pos_core::ErasureCasOutcomeV1::Applied
+    );
+    let connection = rusqlite::Connection::open(path)?;
+    assert_eq!(
+        connection.execute(
+            "UPDATE erasure_fork_admissions SET child_id='not-a-timeline'
+             WHERE operation_digest=?1",
+            rusqlite::params![operation.digest().as_slice()],
+        )?,
+        1
+    );
+    drop(connection);
+    assert_eq!(
+        fork_admission_child(&SqliteStore::open(path)?, operation),
+        Err(ErasureErrorV1::ProvenanceMissing)
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_fork_receipt_lookup_reports_a_missing_receipt_table(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let database = tempfile::NamedTempFile::new()?;
+    let path = database
+        .path()
+        .to_str()
+        .ok_or(ErasureErrorV1::InvalidEncoding)?;
+    let store = SqliteStore::open(path)?;
+    let connection = rusqlite::Connection::open(path)?;
+    connection.execute_batch("DROP TABLE erasure_fork_admissions")?;
+    drop(connection);
+    assert_eq!(
+        fork_admission_child(&store, reference(250)),
+        Err(ErasureErrorV1::ReceiptCommitFailed)
+    );
+    Ok(())
+}
