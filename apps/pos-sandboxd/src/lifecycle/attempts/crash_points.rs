@@ -558,7 +558,7 @@ mod cases {
 
     /// A private runtime tree, as the provider's `/run/pigloros/sandbox`.
     fn runtime() -> TestResult<tempfile::TempDir> {
-        let runtime = tempfile::tempdir()?;
+        let runtime = crate::test_fixtures::registry_tempdir()?;
         for path in [
             runtime.path().to_path_buf(),
             runtime.path().join("registry"),
