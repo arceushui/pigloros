@@ -236,7 +236,7 @@ mod tests {
     fn recorded_grants_carry_the_draft_fork_permission() -> TestResult {
         let actor = pos_core::EntityId::new();
         let grant = |categories: &str, fork_permitted| LocalConsentGrantDraftV1 {
-            purpose: "operation".to_owned(),
+            purpose: format!("operation.{categories}"),
             data_categories: vec![categories.to_owned()],
             export_permitted: false,
             fork_permitted,
