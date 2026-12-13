@@ -4,7 +4,7 @@ use pos_core::community_lifecycle::{
     CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
     CommunityClockBoundV1, CommunityClockLatchV1, CommunityCurrentViewInputV1,
     CommunityCurrentViewV1, CommunityDecisionRowV1, CommunityDependencyBundleV1,
-    CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
+    CommunityGraphRootV1, CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
     CommunityMaterializationReferenceV1, CommunityMemberProgressV1, CommunityMemberSlotsV1,
     CommunityPassKeyV1, CommunityRecordKindsV1, CommunitySharedCountsV1, CommunityTrustViewRowV1,
 };
@@ -45,7 +45,7 @@ fn row(byte: u8) -> CommunityDecisionRowV1 {
     }
 }
 
-fn authority(metadata: bool) -> CommunityCommitAuthorityV1 {
+pub(in crate::community) fn authority(metadata: bool) -> CommunityCommitAuthorityV1 {
     CommunityCommitAuthorityV1 {
         execute_rows: vec![row(40)],
         source_rows: vec![row(10)],
@@ -75,13 +75,15 @@ fn run_facts() -> CommunityPassRunFactsV1 {
     }
 }
 
-fn view_of(domain: &MemoryCommunityDomainV1) -> Fallible<CommunityCurrentViewV1> {
+pub(in crate::community) fn view_of(
+    domain: &MemoryCommunityDomainV1,
+) -> Fallible<CommunityCurrentViewV1> {
     let selected = domain.agreed_view(target()).copied().ok_or("a view")?;
     Ok(CommunityCurrentViewV1::new(CommunityCurrentViewInputV1 {
         store_incarnation: domain.store_incarnation(),
         timeline: target(),
-        generation: [2; 16],
-        inventory_generation: 0,
+        generation: domain.pass_read(target())?.generation,
+        inventory_generation: domain.inventory_generation,
         frontier: selected.frontier,
         selected_head: Some(selected.head_ref),
         scope_rows: Vec::new(),
@@ -225,12 +227,13 @@ fn named_of(
 fn batch_over(
     domain: &MemoryCommunityDomainV1,
     named: &[([u8; 4], CommunityArtifactKindV1)],
+    graph_root: Option<Hash>,
 ) -> Fallible<CommunityArtifactBatchV1> {
     let pass_key = pass_key_of(domain)?;
     Ok(CommunityArtifactBatchV1::assembled_for_test(
         (target(), pass_key.generation()),
         protected(pass_key, named)?,
-        None,
+        graph_root,
         Vec::new(),
     ))
 }
@@ -238,11 +241,12 @@ fn batch_over(
 /// One protected record per candidate record and one for the recording, of
 /// the kinds the candidate gives them. The replay evidence has its own
 /// protector.
-fn batch_of(
+pub(in crate::community) fn batch_of(
     domain: &MemoryCommunityDomainV1,
     finish: &CommunityFinishCandidateV1<'_>,
 ) -> Fallible<CommunityArtifactBatchV1> {
-    batch_over(domain, &named_of(domain, finish)?)
+    let root = CommunityGraphRootV1::from_canonical_cbor(finish.candidate().graph_root())?.digest();
+    batch_over(domain, &named_of(domain, finish)?, Some(root))
 }
 
 /// The state revision the first roster member's CMS1 names.
@@ -601,7 +605,7 @@ fn a_batch_that_does_not_match_the_names_is_refused() -> TestResult {
         let mut named = named_of(domain, &finish)?;
         named.pop();
         let host = Prepared {
-            batch: batch_over(domain, &named)?,
+            batch: batch_over(domain, &named, None)?,
             run: run_facts(),
             view: view_of(domain)?,
         };

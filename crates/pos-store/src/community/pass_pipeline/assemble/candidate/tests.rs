@@ -13,7 +13,7 @@ use pos_core::community_lifecycle::{
 use pos_core::{ErasureArtifactClassV1, Hash, ImplementationKeyV1, RecordedDependencyClassV1, Seq};
 use zeroize::Zeroizing;
 
-use super::super::tests::{drive_reused, member_digests, members_of, register, Scene, REQUEST};
+use super::super::tests::{driven_reused, member_digests, members_of, register, Scene, REQUEST};
 use super::super::view::schema_of;
 use super::{
     evidence_of, retained_of, CommunityFinishCandidateV1, CommunityFinishMemberSuppliedV1,
@@ -25,8 +25,8 @@ use crate::community::pass_record::CommunityPassStatusV1;
 use crate::community::private_hash::private_digest;
 use crate::community::sealer::SealedMetadataV1;
 use crate::community::{
-    CommunityFixtureWorkerV1, CommunityPassHostV1, CommunityPassMemberSuppliedV1,
-    CommunityPassProgressV1, CommunityPassRunOutcomeV1, CommunityPassWorkerOutputV1,
+    CommunityPassHostV1, CommunityPassMemberSuppliedV1, CommunityPassProgressV1,
+    CommunityPassRunFactsV1, CommunityPassRunOutcomeV1, CommunityPassWorkerOutputV1,
     CommunityRecordProducerV1, CommunitySealRetainedV1, MemoryCommunityDomainV1,
 };
 use crate::community_initialization_fixture::{hash, target, Fallible, Roster, HORIZON, SCHEMA};
@@ -41,6 +41,7 @@ pub(in crate::community) struct Parts<'a> {
     outputs: Vec<CommunityPassWorkerOutputV1>,
     heights: Vec<[u64; 1]>,
     outcome_horizon: u64,
+    pub(in crate::community) run: CommunityPassRunFactsV1,
 }
 
 fn is_graph_root(sealed: &SealedMetadataV1) -> bool {
@@ -302,18 +303,20 @@ fn scene_over(
     }
 }
 
-fn run_scene(case: &mut Case<'_>, scene: &Scene) -> TestResult {
-    let mut worker = CommunityFixtureWorkerV1::new();
-    let outcome = drive_reused(case, scene, &mut worker)??;
-    assert!(matches!(outcome, CommunityPassRunOutcomeV1::Workers(_)));
-    Ok(())
+fn run_scene(case: &mut Case<'_>, scene: &Scene) -> Fallible<CommunityPassRunFactsV1> {
+    let driven = driven_reused(case, scene)?;
+    assert!(matches!(
+        driven.outcome,
+        CommunityPassRunOutcomeV1::Workers(_)
+    ));
+    Ok(driven.facts)
 }
 
 fn parts_of<'a>(
     domain: &MemoryCommunityDomainV1,
     roster: &'a Roster,
     (bytes, digests): (&'a [Zeroizing<Vec<u8>>], &[Hash]),
-    closures: Vec<CommunitySourceClosureV1<'a>>,
+    (closures, run): (Vec<CommunitySourceClosureV1<'a>>, CommunityPassRunFactsV1),
 ) -> Fallible<Parts<'a>> {
     Ok(Parts {
         bindings: bindings_of(bytes, &roster.implementation, digests)?,
@@ -324,6 +327,7 @@ fn parts_of<'a>(
             .pass_reservation(target(), OPERATION)
             .ok_or("a reservation")?
             .evidence_not_after_micros,
+        run,
     })
 }
 
@@ -337,14 +341,15 @@ fn reserved(
     let refs = registered_refs(case)?;
     let closures = closures_of(generation, &refs)?;
     let scene = scene_over(&refs, &closures);
-    run_scene(case, &scene)?;
-    finished(roster, case, (generation, closures, scene), check)
+    let run = run_scene(case, &scene)?;
+    finished(roster, case, (generation, closures, scene), run, check)
 }
 
 fn finished<'a>(
     roster: &'a Roster,
     case: &mut Case<'_>,
     (generation, closures, scene): ([u8; 16], Vec<CommunitySourceClosureV1<'a>>, Scene),
+    run: CommunityPassRunFactsV1,
     check: impl FnOnce(&mut Case<'_>, &Parts<'_>, &[CommunityPassMemberSuppliedV1<'_>]) -> TestResult,
 ) -> TestResult {
     let domain = &case.domain.world.domain;
@@ -354,7 +359,7 @@ fn finished<'a>(
         domain,
         roster,
         (bytes.as_slice(), digests.as_slice()),
-        closures,
+        (closures, run),
     )?;
     let steps = members_of(&digests, &scene)?;
     check(case, &parts, &steps)
