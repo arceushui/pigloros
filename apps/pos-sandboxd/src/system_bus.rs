@@ -23,9 +23,7 @@ use crate::{
     TransientUnitRequest, TransientUnitRequestError,
 };
 use crate::{SystemdDynamicPropertyKind, SystemdOperatingLimitProperty};
-use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidenceProfile, LaunchFailure, StartJobResult,
-};
+use pos_reference::sandbox_provider_protocol::{LaunchFailure, StartJobResult};
 
 const START_JOB_MODE: &str = "fail";
 // A stop must displace a conflicting queued start job for the same attempt unit.
@@ -155,7 +153,7 @@ pub enum SystemdJobFailure {
 }
 
 impl SystemdJobFailure {
-    /// TME1 `start-job-result`; `None` for a result R9 does not name.
+    /// TME2 `start-job-result`; `None` for a result the record does not name.
     const fn start_job_result(&self) -> Option<StartJobResult> {
         match self {
             Self::Canceled => Some(StartJobResult::Canceled),
@@ -259,7 +257,6 @@ pub struct SystemdVerifiedStart {
     requested_readback: Vec<SystemdTransientUnitReadback>,
     manager_readback: SystemdManagerReadback,
     requested: Vec<crate::RequestedConfigurationProperty>,
-    profile: AttemptEvidenceProfile,
 }
 
 impl SystemdVerifiedStart {
@@ -320,14 +317,39 @@ impl SystemdVerifiedStart {
                 "",
             ),
             requested: Vec::new(),
-            profile: AttemptEvidenceProfile::Historical,
         })
     }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) const fn with_profile_for_test(mut self, profile: AttemptEvidenceProfile) -> Self {
-        self.profile = profile;
-        self
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn for_test_request(
+        unit_name: TransientServiceUnitName,
+        unit_path: &str,
+        request: &TransientUnitRequest,
+    ) -> zbus::Result<Self> {
+        let mut started = Self::for_test(unit_name, unit_path)?;
+        started.requested = request.requested_configuration();
+        started.requested_readback = started
+            .requested
+            .iter()
+            .map(|property| {
+                let value = match property.value() {
+                    crate::RequestedConfigurationValue::Typed(value) => value.clone(),
+                    crate::RequestedConfigurationValue::DescriptorNames(names) => {
+                        SystemdTransientUnitReadbackValue::StringArray(names.clone())
+                    }
+                    crate::RequestedConfigurationValue::Descriptor => {
+                        SystemdTransientUnitReadbackValue::String(String::new())
+                    }
+                };
+                SystemdTransientUnitReadback::new(property.name(), value)
+            })
+            .collect();
+        started.manager_readback = SystemdManagerReadback::new(
+            SystemdManagerReadbackOnlyProperty::RootImagePolicy,
+            "root=verity+signed",
+        );
+        Ok(started)
     }
 }
 
@@ -346,7 +368,6 @@ impl crate::RequestedConfiguration for SystemdVerifiedStart {
             &self.requested,
             &self.requested_readback,
             &self.manager_readback,
-            self.profile,
         )
     }
 }
@@ -488,8 +509,7 @@ impl SystemdTransientUnitTransportError {
         }
     }
 
-    /// TME1 `launch-failure` 2 when systemd refused the unit's pin (ADR-069
-    /// R9 §4.6.7).
+    /// TME2 `launch-failure` 2 when systemd refused the unit's pin.
     pub(crate) const fn unit_ref_failure(&self) -> Option<LaunchFailure> {
         match self {
             Self::UnitRef(_) => Some(LaunchFailure::UnitRefFailed),
@@ -664,7 +684,7 @@ impl SystemdTransientUnitTransport {
     }
 
     /// Bind the verified unit's cgroup and name the invocation it was bound
-    /// for: TME1 `unit` (ADR-069 R9 §4.6.3), whether or not a kernel
+    /// for: TME2 `unit`, whether or not a kernel
     /// observation follows.
     async fn bind_invoked_cgroup(
         &self,
@@ -1094,7 +1114,6 @@ async fn verify_service(
             root_image_policy,
         ),
         requested: request.requested_configuration(),
-        profile: request.profile(),
     })
 }
 

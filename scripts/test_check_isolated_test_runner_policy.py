@@ -300,6 +300,110 @@ def check_net_admin_runner_environment(root: Path, harness: Path, named: str) ->
             )
 
 
+def check_runner_prepull(
+    temporary: Path, runner_relative: Path, binary_relative: str, name: str
+) -> None:
+    """A runner pulls the pinned image before `docker run`, only when it is
+    absent, and fails closed when the pull, the inspect or the lock wait is
+    not possible."""
+    root = temporary / f"prepull-{runner_relative.stem}"
+    copy_fixture(root)
+    fake = root / "fake-bin"
+    fake.mkdir()
+    docker = fake / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> '{root}/calls'\n"
+        f"if [ \"$1 $2\" = 'image inspect' ]; then exit \"$(cat '{root}/inspect-status')\"; fi\n"
+        f"if [ \"$1\" = pull ]; then exit \"$(cat '{root}/pull-status')\"; fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    lock = fake / "flock"
+    lock.write_text(f"#!/bin/sh\nexit \"$(cat '{root}/flock-status')\"\n", encoding="utf-8")
+    lock.chmod(0o755)
+    runner = root / runner_relative
+    text = runner.read_text(encoding="utf-8")
+    if text.count(RUNNER_PATH) != 1:
+        raise SystemExit(f"{runner_relative} does not fix its PATH: {RUNNER_PATH}")
+    runner.write_text(
+        text.replace(RUNNER_PATH, f"readonly RUNNER_PATH={fake}:{SYSTEM_PATH}\n"),
+        encoding="utf-8",
+    )
+    binary = root / binary_relative
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    for case in PREPULL_CASES:
+        check_prepull_case(root, runner, binary, name, case)
+
+
+PREPULL_REASONS = (
+    "image inspect outlived its 10s bound",
+    "the image pull lock wait outlived its 1000s bound",
+    "the image pull failed in all 3 attempts of 300s",
+)
+# Description, inspect status, pull status, flock status, runner exit status,
+# Docker calls, and the diagnostics reason on stderr (None for no diagnostics).
+PREPULL_CASES = (
+    ("the image is present", "0", "1", "0", 0, ["image inspect", "run"], None),
+    ("the image is absent", "1", "0", "0", 0, ["image inspect", "pull", "run"], None),
+    ("the pull never succeeds", "1", "1", "0", 1, ["image inspect", "pull"] * 3, PREPULL_REASONS[2]),
+    ("the inspect hits its bound", "124", "0", "0", 1, ["image inspect"], PREPULL_REASONS[0]),
+    ("the inspect is killed", "137", "0", "0", 1, ["image inspect"], PREPULL_REASONS[0]),
+    ("the lock wait hits its bound", "0", "0", "1", 1, [], PREPULL_REASONS[1]),
+)
+
+
+def prepull_docker_calls(root: Path) -> list[str]:
+    """The `image inspect`, `pull` and `run` calls the fake Docker in `root` saw."""
+    calls = (root / "calls").read_text(encoding="utf-8").splitlines()
+    return [
+        "image inspect" if call.startswith("image inspect") else call.split(" ")[0]
+        for call in calls
+        if call.startswith(("image inspect", "pull", "run"))
+    ]
+
+
+def check_prepull_case(
+    root: Path, runner: Path, binary: Path, name: str, case: tuple[object, ...]
+) -> None:
+    """One pre-pull case: the runner's status, its Docker calls and which
+    diagnostics reason, if any, it printed."""
+    description, inspect, pull, flock, expected_status, expected_calls, reason = case
+    (root / "calls").write_text("", encoding="utf-8")
+    for file, value in (("inspect-status", inspect), ("pull-status", pull), ("flock-status", flock)):
+        (root / file).write_text(str(value), encoding="utf-8")
+    result = subprocess.run(
+        [str(runner), str(binary), name],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ["PATH"]},
+    )
+    reasons = [text for text in PREPULL_REASONS if text in result.stderr]
+    if (
+        result.returncode != expected_status
+        or prepull_docker_calls(root) != expected_calls
+        or reasons != ([reason] if reason else [])
+    ):
+        raise SystemExit(
+            f"{runner.name} pre-pull misbehaved when {description}: exit {result.returncode},"
+            f" Docker calls {prepull_docker_calls(root)}, reasons {reasons}: {result.stderr}"
+        )
+
+
+def check_runner_prepulls(temporary: Path) -> None:
+    check_runner_prepull(temporary, PRIMARY_RUNNER, "target/test-binary", "name")
+    check_runner_prepull(
+        temporary,
+        NET_ADMIN_RUNNER,
+        "target/debug/deps/pos_sandboxd-0123456789abcdef",
+        "namespace_network::netlink::tests::privileged::example",
+    )
+
+
 def docker_environment(root: Path) -> dict[str, str]:
     """The environment the fake `docker` in `root` last ran under."""
     seen = dict(
@@ -485,6 +589,21 @@ def repinned(
     return invoke(root, checker)
 
 
+def prepull_unsafe_edits() -> list[tuple[Path, str, str]]:
+    """Edits to each runner that break the pre-pull order or its fail-closed exit."""
+    call = "pull_isolation_image\nexec 9<&-\n\nstarted=$(date +%s)\n"
+    failed = '  docker_diagnostics "$1" "$(date +%s)" "$2"\n  exit 1\n'
+    return [
+        edit
+        for runner in (PRIMARY_RUNNER, NET_ADMIN_RUNNER)
+        for edit in (
+            (runner, "exec 9<&-\n\nstarted=$(date +%s)\n", "started=$(date +%s)\n\nexec 9<&-\n"),
+            (runner, call, "started=$(date +%s)\npull_isolation_image\nexec 9<&-\n\n"),
+            (runner, failed, '  docker_diagnostics "$1" "$(date +%s)" "$2"\n'),
+        )
+    ]
+
+
 def check_repinned_runners(temporary: Path) -> None:
     """A pin moved to a runner that drops a structural guarantee still fails,
     and one moved to a harmless edit passes."""
@@ -560,6 +679,7 @@ def check_repinned_runners(temporary: Path) -> None:
             '  --workdir /tmp\n',
             '  --workdir /tmp\n  --mount "type=bind,source=$REPOSITORY_ROOT,target=$REPOSITORY_ROOT,readonly"\n',
         ),
+        *prepull_unsafe_edits(),
     )
     for index, (runner, old, new) in enumerate(unsafe):
         if repinned(temporary, str(index), runner, old, new).returncode == 0:
@@ -752,6 +872,7 @@ def main() -> None:
         check_runner_pins(temporary)
         check_repinned_runners(temporary)
         check_read_only_probe(temporary)
+        check_runner_prepulls(temporary)
         check_namespace_runner(temporary)
         # A changed caller must still be rejected when another caller retains
         # the valid runner reference, so owner discovery cannot hide the fault.

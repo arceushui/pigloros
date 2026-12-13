@@ -14,7 +14,7 @@ use crate::sandbox_provider_protocol::codec::{
     uint_value,
 };
 use crate::sandbox_provider_protocol::{
-    RequestedConfigurationStatus, SandboxProviderProtocolError, STOP_TIMEOUT_NS,
+    RequestedConfigurationStatus, SandboxProviderProtocolError, SandboxSyscallSet, STOP_TIMEOUT_NS,
 };
 
 const MAGIC: &str = "RQE1";
@@ -52,6 +52,62 @@ const STDIO_DESCRIPTORS: [&str; 3] = [
 const STDIO_ENUMS: [&str; 3] = ["StandardInput", "StandardOutput", "StandardError"];
 /// The R10 §4.3 verified value of a stdio enum.
 const STDIO_ENUM_VALUE: &str = "null";
+const TERMINAL_HOLD_REQUESTED_PROPERTIES: [&str; 54] = [
+    "Type",
+    "DynamicUser",
+    "NoNewPrivileges",
+    "PrivateDevices",
+    "PrivateIPC",
+    "PrivateMounts",
+    "PrivateNetwork",
+    "PrivatePIDs",
+    "PrivateUsersEx",
+    "CapabilityBoundingSet",
+    "AmbientCapabilities",
+    "ProtectSystem",
+    "ProtectHome",
+    "ProtectControlGroupsEx",
+    "ProtectKernelTunables",
+    "ProtectKernelModules",
+    "ProtectKernelLogs",
+    "ProtectClock",
+    "ProtectHostname",
+    "ProtectProc",
+    "ProcSubset",
+    "RestrictNamespaces",
+    "RestrictSUIDSGID",
+    "RestrictRealtime",
+    "LockPersonality",
+    "SystemCallArchitectures",
+    "SystemCallErrorNumber",
+    "UMask",
+    "KillMode",
+    "KillSignal",
+    "SendSIGKILL",
+    "StandardInput",
+    "StandardOutput",
+    "StandardError",
+    "RootDirectory",
+    "BindReadOnlyPaths",
+    "SystemCallFilter",
+    "RestrictAddressFamilies",
+    "MemoryMax",
+    "MemorySwapMax",
+    "TasksMax",
+    "CPUQuotaPerSecUSec",
+    "RuntimeMaxUSec",
+    "LimitNOFILE",
+    "LimitFSIZE",
+    "FileDescriptorStoreMax",
+    "ExtraFileDescriptors",
+    "TemporaryFileSystem",
+    "ExecStart",
+    "ExecStopPost",
+    "TimeoutStopUSec",
+    "StandardInputFileDescriptor",
+    "StandardOutputFileDescriptor",
+    "StandardErrorFileDescriptor",
+];
 
 /// One typed D-Bus value as RQE1 records it; its variant is its value code.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -287,7 +343,7 @@ impl RequestedConfigurationEvidenceFields {
         ]
     }
 
-    fn decode(fields: &[Value; 7], systemd: bool) -> Result<Self> {
+    fn decode(fields: &[Value; 7]) -> Result<Self> {
         let decoded = Self {
             attempt_id: id16(&fields[2])?,
             agr1_digest: digest(&fields[3])?,
@@ -295,38 +351,25 @@ impl RequestedConfigurationEvidenceFields {
             requested: optional(&fields[5], properties)?,
             readback: optional(&fields[6], properties)?,
         };
-        decoded.validate_profile(systemd).map(|()| decoded)
+        decoded.validate().map(|()| decoded)
     }
 
-    fn validate_profile(&self, systemd: bool) -> Result<()> {
-        if systemd {
-            self.validate(systemd_requested_codes_match, systemd_readback_verified)
-        } else {
-            self.validate(historical_requested_codes_match, readback_verified)
-        }
-    }
-
-    /// The status decides which lists exist; a readback carries the R9
-    /// §4.3 value code of each property, and a verified one exactly the
-    /// requested names and `RootImagePolicy`, with the R10 §4.3 value of
-    /// every stdio property.
-    fn validate(
-        &self,
-        requested_valid: impl Fn(&[DbusProperty]) -> bool,
-        verified_readback: impl Fn(&[DbusProperty], &[DbusProperty]) -> bool,
-    ) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         use RequestedConfigurationStatus as Status;
         match (self.status, &self.requested, &self.readback) {
             (Status::NotRequested, None, None) => Ok(()),
             (Status::ReadbackUnavailable, Some(requested), None) => {
-                consistent(requested_valid(requested))
+                consistent(requested_with_hold(requested))
             }
-            (Status::Verified, Some(requested), Some(readback)) => {
-                consistent(requested_valid(requested) && verified_readback(requested, readback))
-            }
-            (Status::Mismatch, Some(requested), Some(readback)) => {
-                consistent(requested_valid(requested) && readback_codes_match(requested, readback))
-            }
+            (Status::Verified, Some(requested), Some(readback)) => consistent(
+                requested_with_hold(requested) && readback_with_hold(requested, readback),
+            ),
+            (Status::Mismatch, Some(requested), Some(readback)) => consistent(
+                requested_with_hold(requested)
+                    && readback.iter().all(|actual| {
+                        readback_property_matches(requested, actual, ReadbackMatchMode::CodesOnly)
+                    }),
+            ),
             _ => Err(SandboxProviderProtocolError::InconsistentFields),
         }
     }
@@ -336,69 +379,37 @@ impl RequestedConfigurationEvidenceFields {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequestedConfigurationEvidence {
     fields: RequestedConfigurationEvidenceFields,
-    systemd: bool,
     digest: [u8; 32],
     bytes: Vec<u8>,
 }
 
 impl RequestedConfigurationEvidence {
-    /// Encode and seal `fields`.
+    /// Encode and seal `fields` for the single terminal-hold evidence profile.
     ///
     /// # Errors
-    /// Rejects invalid fields or a property outside the submission table.
+    /// Rejects invalid fields, a property outside the submission table, or a
+    /// request without the exact terminal-hold properties.
     pub fn new(fields: &RequestedConfigurationEvidenceFields) -> Result<Self> {
-        seal(MAGIC, fields.unsigned())
-            .and_then(|bytes| Self::from_canonical_cbor(&bytes))
-            .and_then(|record| {
-                consistent(
-                    record
-                        .fields
-                        .requested
-                        .as_deref()
-                        .is_none_or(requested_codes_match),
-                )
-                .map(|()| record)
-            })
+        seal(MAGIC, fields.unsigned()).and_then(|bytes| Self::from_canonical_cbor(&bytes))
     }
 
     /// Decode and validate exact canonical RQE1 bytes.
     ///
     /// # Errors
-    /// A closed protocol error for every R9 §6 rule the record alone decides.
+    /// A closed protocol error for every validation rule the record alone
+    /// decides.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        Self::decode(bytes, false)
-    }
-
-    /// Encode the requested configuration of a TME2 provider attempt.
-    ///
-    /// # Errors
-    /// Rejects an invalid record or a request without the exact terminal hold properties.
-    pub fn new_systemd(fields: &RequestedConfigurationEvidenceFields) -> Result<Self> {
-        seal(MAGIC, fields.unsigned()).and_then(|bytes| Self::from_systemd_canonical_cbor(&bytes))
-    }
-
-    /// Decode RQE1 for an attempt whose trusted profile requires the terminal hold.
-    ///
-    /// # Errors
-    /// Rejects an invalid record or a request without the exact terminal hold properties.
-    pub fn from_systemd_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        Self::decode(bytes, true)
-    }
-
-    fn decode(bytes: &[u8], systemd: bool) -> Result<Self> {
-        open(bytes, MAGIC, MAX_RECORD_BYTES, |fields| {
-            RequestedConfigurationEvidenceFields::decode(fields, systemd)
-        })
+        open(
+            bytes,
+            MAGIC,
+            MAX_RECORD_BYTES,
+            RequestedConfigurationEvidenceFields::decode,
+        )
         .map(|(fields, digest)| Self {
             fields,
-            systemd,
             digest,
             bytes: bytes.to_vec(),
         })
-    }
-
-    pub(super) const fn is_systemd(&self) -> bool {
-        self.systemd
     }
 
     /// The timeout inference depends on the service type recorded at submission and readback.
@@ -411,6 +422,26 @@ impl RequestedConfigurationEvidence {
                     Some(DbusValue::String(value)) if value == super::TERMINAL_HOLD_SERVICE_TYPE
                 )
             })
+    }
+
+    pub(super) fn matches_syscall_set(&self, syscall_set: &SandboxSyscallSet) -> bool {
+        let Some(requested) = self.fields.requested.as_deref() else {
+            return self.fields.status == RequestedConfigurationStatus::NotRequested;
+        };
+        let request_matches = matches!(
+            property_value(requested, "SystemCallFilter"),
+            Some(DbusValue::FlaggedStrings(true, names))
+                if names.as_slice() == syscall_set.requested_names.as_slice()
+        );
+        let readback_matches = self.fields.status != RequestedConfigurationStatus::Verified
+            || self.fields.readback.as_deref().is_some_and(|readback| {
+                matches!(
+                    property_value(readback, "SystemCallFilter"),
+                    Some(DbusValue::FlaggedStrings(true, names))
+                        if names.as_slice() == syscall_set.expected_effective_names.as_slice()
+                )
+            });
+        request_matches && readback_matches
     }
 
     /// The fields.
@@ -510,39 +541,34 @@ fn stdio_requested_code(name: &str) -> Option<u8> {
     }
 }
 
-/// `RootImagePolicy` is never requested, every requested property the
-/// table fixes has its submitted code, and code 10 appears under no other
-/// name.
-fn historical_requested_codes_match(requested: &[DbusProperty]) -> bool {
-    requested.iter().all(|property| {
-        let name = property.name.as_str();
-        let code = property.value.code();
-        name != ROOT_IMAGE_POLICY
-            && r9_requested_code(name)
-                .or_else(|| stdio_requested_code(name))
-                .map_or(code != DbusValue::Descriptor.code(), |fixed| fixed == code)
-    })
+fn requested_with_hold(requested: &[DbusProperty]) -> bool {
+    requested_codes_match(requested)
+        && requested_inventory_matches(requested)
+        && contains_terminal_hold(requested)
 }
 
-/// Only names and signatures in the submission table may be encoded for new attempts.
+fn requested_inventory_matches(requested: &[DbusProperty]) -> bool {
+    if requested.len() != TERMINAL_HOLD_REQUESTED_PROPERTIES.len() {
+        return false;
+    }
+    let actual = requested
+        .iter()
+        .map(|property| property.name.as_str())
+        .collect::<BTreeSet<_>>();
+    TERMINAL_HOLD_REQUESTED_PROPERTIES
+        .iter()
+        .all(|name| actual.contains(name))
+}
+
 fn requested_codes_match(requested: &[DbusProperty]) -> bool {
-    requested.iter().all(submission_code_matches)
+    requested
+        .iter()
+        .filter(|property| !matches!(property.name.as_str(), STOP_POST | STOP_TIMEOUT))
+        .all(submission_code_matches)
 }
 
 fn submission_code_matches(property: &DbusProperty) -> bool {
     requested_code(&property.name).is_some_and(|fixed| fixed == property.value.code())
-}
-
-fn systemd_requested_codes_match(requested: &[DbusProperty]) -> bool {
-    contains_terminal_hold(requested)
-        && requested
-            .iter()
-            .filter(|property| !matches!(property.name.as_str(), STOP_POST | STOP_TIMEOUT))
-            .all(submission_code_matches)
-}
-
-fn systemd_readback_verified(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
-    readback_verified(requested, readback) && contains_terminal_hold(readback)
 }
 
 fn contains_terminal_hold(properties: &[DbusProperty]) -> bool {
@@ -570,28 +596,6 @@ fn property_value<'a>(properties: &'a [DbusProperty], name: &str) -> Option<&'a 
         .map(|property| &property.value)
 }
 
-/// Every readback entry has its R9 §4.3 or R10 §4.3 value code:
-/// `RootImagePolicy` and the three stdio descriptors (read back as their
-/// names) are `s`, `ExtraFileDescriptors` is read back as `as`, and every
-/// other property is read back with the code it was requested with, so
-/// code 10 is never read back. A mismatch may read back
-/// `ExtraFileDescriptors` or a stdio descriptor without having requested
-/// it, as the tables allow.
-fn readback_codes_match(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
-    readback.iter().all(|property| {
-        let expected = match property.name.as_str() {
-            ROOT_IMAGE_POLICY => Some(1),
-            EXTRA_FILE_DESCRIPTORS => Some(4),
-            name if STDIO_DESCRIPTORS.contains(&name) => Some(1),
-            name => requested
-                .iter()
-                .find(|requested| requested.name == name)
-                .map(|requested| requested.value.code()),
-        };
-        expected == Some(property.value.code())
-    })
-}
-
 /// A verified readback names exactly the requested properties and
 /// `RootImagePolicy`.
 fn readback_complete(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
@@ -607,13 +611,58 @@ fn readback_complete(requested: &[DbusProperty], readback: &[DbusProperty]) -> b
     expected == actual
 }
 
-/// A verified readback carries the R9 §4.3 and R10 §4.3 value code of each
-/// property, exactly the requested names and `RootImagePolicy`, and the
-/// R10 §4.3 value of every stdio property.
+fn readback_with_hold(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
+    readback_verified(requested, readback) && contains_terminal_hold(readback)
+}
+
 fn readback_verified(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
-    readback_codes_match(requested, readback)
-        && readback_complete(requested, readback)
-        && stdio_verified(readback)
+    readback_matches_requested(requested, readback) && stdio_verified(readback)
+}
+
+fn readback_matches_requested(requested: &[DbusProperty], readback: &[DbusProperty]) -> bool {
+    readback_complete(requested, readback)
+        && readback.iter().all(|actual| {
+            readback_property_matches(requested, actual, ReadbackMatchMode::VerifiedValues)
+        })
+}
+
+#[derive(Clone, Copy)]
+enum ReadbackMatchMode {
+    CodesOnly,
+    VerifiedValues,
+}
+
+fn readback_property_matches(
+    requested: &[DbusProperty],
+    actual: &DbusProperty,
+    mode: ReadbackMatchMode,
+) -> bool {
+    let expected = requested
+        .iter()
+        .find(|property| property.name == actual.name)
+        .map(|property| &property.value);
+    match actual.name.as_str() {
+        ROOT_IMAGE_POLICY => actual.value.code() == 1,
+        EXTRA_FILE_DESCRIPTORS => match mode {
+            ReadbackMatchMode::CodesOnly => actual.value.code() == 4,
+            ReadbackMatchMode::VerifiedValues => matches!(
+                (expected, &actual.value),
+                (
+                    Some(DbusValue::DescriptorNames(expected)),
+                    DbusValue::StringArray(actual)
+                ) if expected == actual
+            ),
+        },
+        name if STDIO_DESCRIPTORS.contains(&name) => match mode {
+            ReadbackMatchMode::CodesOnly => actual.value.code() == 1,
+            ReadbackMatchMode::VerifiedValues => actual.value == DbusValue::String(String::new()),
+        },
+        "SystemCallFilter" => expected.is_some_and(|value| value.code() == actual.value.code()),
+        _ => expected.is_some_and(|value| match mode {
+            ReadbackMatchMode::CodesOnly => value.code() == actual.value.code(),
+            ReadbackMatchMode::VerifiedValues => value == &actual.value,
+        }),
+    }
 }
 
 /// A verified readback has the R10 §4.3 value of every stdio property it

@@ -45,22 +45,25 @@ PRODUCER_SHA256 = {
     "scripts/install-pinned-nix.sh": "f8935b411c586d0fdebf1c24aca650459bd166593ab3025ed0df05e4e2012a72",
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
-    "scripts/qemu-closure-evidence.sh": "6927698881e0c662555028617eee10b37c846c2297e9dcfb8fdf910eebd893cb",
+    "scripts/qemu-closure-evidence.sh": "a4f61eeeb0ebd9587c986440966695c681217743b41098e3024c1e16fbabca6d",
+    "scripts/provider_conformance_report.py": "6a5854b39c984667dfa4c449d85d5ca7c1c1537c2e550a81273d4e03e3c47dec",
+    "scripts/provider_records.py": "e3b6366d46054a63d817b64b3139fffc4fbca131d0e62e50dec2ae3795871296",
     "scripts/generate_pmf1_golden_vectors.py": "9db51b0b079ee38715ea536dc589cd55cd06254e997c419321529c98f77ecf3e",
-    "scripts/check_provider_conformance.py": "84a40ffded225190446ed84f60c40b0c64ad26822168edf38d60c2b67d249ce2",
+    "scripts/check_provider_conformance.py": "2fce695ef7c992a59aa13bd3c6595015c9b29d1c8a910e4991091efc9b5680a5",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "954d3e30e87faba855862b2553551b212de04c9fa8e37f568ad883c77a08c5fb",
-    "scripts/check_qemu_closure_evidence.py": "b752c62af1e4b6b447a6f171b7d202b178c4d530769e77cd7e14c09397f7fdb0",
+    "scripts/check_qemu_closure_evidence.py": "4e40fbb09003be131ed3ea61282ef3e6ad7c2e1f3ce18c7bf80a0a3eb869265f",
     "deploy/nixos/flake.nix": "cfd9e71e22b18412dab4e3bc4d8a10ff702dcab3284f41c542a83947bce85e69",
     "deploy/nixos/flake.lock": "2e002544ff613a1b05d8f6a1a0d936a93278196c79ccd75f1f4fba58f28737c7",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
-    "deploy/nixos/qemu-evidence/guest.nix": "0349117cda210084d968753393ae80e953b5a507d0939d121529a8083ab4e6ac",
-    "deploy/nixos/qemu-evidence/collect-evidence.sh": "64a05aeaacb5632045f994ca7332f11c181895266026bd6855d9eb3cb17b78aa",
+    "deploy/nixos/qemu-evidence/guest.nix": "403e1d3e16680afd235ffa0417a21472d4d5e2bfaf84995e299daec1d8e513b0",
+    "deploy/nixos/qemu-evidence/collect-evidence.sh": "eda390bdb267fa2629e07760884ea34c35ec486ca7d7b99c69edeb853c9cea56",
     "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt": "baf9bb141cf6c289964a6bf0e07cb5490be7ecc78bba27cdca484c3a73ba547d",
     "deploy/nixos/dev-trust/root-hash-untrusted-dev-test.key": "c1dd51e8357097ba31db0a1cc8c125cc3c7b95235c23ae49b82f74a76db61271",
     "deploy/nixos/dev-trust/fixture-reviewer-dev-test.key": "13e304be3dcd95deabdec86d509f289e06aadbc60a033f6db33917632250f0de",
+    "deploy/nixos/dev-trust/evidence-reviewer-dev-test.id": "d9b66f440ba91f95bc91a62dc1e52adb01c796dd26017698d3d4ed87cab398c8",
     "deploy/sysctl.d/60-piglor-sandbox.conf": "b0c1bded474cb544f26bd1126c4b4397c6c776e8b9cc3b09be2708152295b026",
 }
 CHECKOUT_STEP = {"uses": CHECKOUT, "with": {"persist-credentials": False}}
@@ -90,6 +93,8 @@ EXPECTED = {
             "scripts/qemu_timeout_proof.py",
             "scripts/test_qemu_timeout_proof.py",
             "scripts/generate_pmf1_golden_vectors.py",
+            "scripts/provider_conformance_report.py",
+            "scripts/provider_records.py",
             "scripts/check_qemu_closure_workflow_policy.py",
             "scripts/test_check_qemu_closure_workflow_policy.py",
             "scripts/check_asan_ci_policy.py",
@@ -168,6 +173,7 @@ EXPECTED = {
                         " --certificate deploy/nixos/dev-trust/root-hash-dev-test.crt"
                         " --untrusted-certificate deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt"
                         " --flake-lock deploy/nixos/flake.lock"
+                        ' --reviewer-key-id "$(cat deploy/nixos/dev-trust/evidence-reviewer-dev-test.id)"'
                         ' --verdict "${RUNNER_TEMP}/qemu-closure-evidence/checker-verdict.json"'
                         f" {EVIDENCE}\n"},
                 {"name": "Judge the provider conformance cases",

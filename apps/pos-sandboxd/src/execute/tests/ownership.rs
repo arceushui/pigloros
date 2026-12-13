@@ -72,7 +72,7 @@ async fn refused_owner(scenario: &mut Scenario, attempt: &AdmittedAttempt) -> Te
 
 #[tokio::test]
 async fn a_completed_or_failed_execution_cannot_be_started_again() -> TestResult {
-    for fault in [None, Some(Fault::Start), Some(Fault::ReadCgroup)] {
+    for fault in [None, Some(Fault::Start), Some(Fault::Bind)] {
         let mut scenario = Scenario::new()?;
         scenario.host.faults.extend(fault);
         let original = scenario.job(

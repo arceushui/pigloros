@@ -1,60 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
-
-//!
-//! Owns event type `"society.signal"` and entity kind `"society-aggregate"`.
-//! Thin reducer tracks running means for trust / opinion / economy / culture /
-//! polarisation dimensions. No driver — signals are appended by hosts or gateway.
-//! Successful finite samples update per-dimension `count.*` / `sum.*` / `mean.*` / `last.*`
-//! and global `signals`. Bad CBOR and non-finite values are ignored (no counter bump).
-//!
-//! # Host wiring
-//!
-//! Register the plugin with a [`SocietyReducer`] (no driver), append
-//! [`draft_signal`] drafts onto a timeline, then fold with the reducer. A
-//! host must install a Society output-policy profile before registration;
-//! without one, binding fails closed and the plugin is not registered.
-//! State keys: `mean.trust`, `mean.opinion`, `count.economy`, `last.culture`,
-//! `sum.*`, and global `signals`.
-//!
-//! ```rust
-//! use pos_core::{ids::EntityId, state::Reducer};
-//! use pos_plugin_society::{
-//!     draft_signal, SocietyDimension, SocietyPlugin, SocietyReducer, SocietySignal,
-//! };
-//! use pos_runtime::{OutputPolicySourceV1, OutputPolicyBindingV1};
-//!
-//! let plugin = SocietyPlugin::new();
-//! let binding = OutputPolicyBindingV1::from_source(
-//!     &plugin,
-//!     OutputPolicySourceV1::Society,
-//!     &[],
-//!     "deterministic-local-v1",
-//! );
-//! // `test-support` and construct a Draft fixture; neither path installs it.
-//! match binding {
-//!     Ok(binding) => assert!(!binding.execution_profile_artifact().is_empty()),
-//!     Err(pos_runtime::OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" }) => {}
-//!     Err(error) => panic!("unexpected Society binding failure: {error}"),
-//! }
-//!
-//! let draft = draft_signal(
-//!     EntityId::new(),
-//!     &SocietySignal {
-//!         dimension: SocietyDimension::Trust,
-//!         value: 0.8,
-//!         subject: None,
-//!         object: None,
-//!     },
-//! );
-//! assert_eq!(draft.event_type.as_str(), "society.signal");
-//!
-//! // Hosts: store.append(timeline, &[draft]) then reducer.apply on committed events.
-//! let state = SocietyReducer.initial();
-//! assert!(state.get("mean.trust").is_some());
-//! assert!(state.get("signals").is_some());
-//! ```
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 use pos_core::{
@@ -68,13 +14,10 @@ mod reducer;
 
 pub use reducer::SocietyReducer;
 
-/// Entity kind for society aggregate nodes.
 pub const ENTITY_KIND: &str = "society-aggregate";
 
-/// Event type for a social-layer signal sample.
 pub const EVENT_TYPE_SIGNAL: &str = "society.signal";
 
-/// Social metric dimensions tracked by the society reducer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SocietyDimension {
@@ -86,7 +29,6 @@ pub enum SocietyDimension {
 }
 
 impl SocietyDimension {
-    /// Stable string key used in [`State`](pos_core::state::State).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -98,7 +40,6 @@ impl SocietyDimension {
         }
     }
 
-    /// All signal dimensions in their declared order.
     #[must_use]
     pub const fn all() -> [Self; 5] {
         [
@@ -111,23 +52,16 @@ impl SocietyDimension {
     }
 }
 
-/// CBOR payload for [`EVENT_TYPE_SIGNAL`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SocietySignal {
-    /// Which social dimension this sample updates.
     pub dimension: SocietyDimension,
-    /// Sample value in `[0.0, 1.0]`. Out-of-range finite values are clamped by the reducer.
     pub value: f64,
-    /// Optional subject entity (e.g. trustor / opinion holder).
     pub subject: Option<String>,
-    /// Optional object entity (e.g. trustee / opinion target).
     pub object: Option<String>,
 }
 
-/// Errors from the society plugin helpers (reserved for host-facing APIs).
 #[derive(Debug, thiserror::Error)]
 pub enum SocietyError {
-    /// CBOR payload could not be decoded.
     #[error("payload decode error: {0}")]
     Decode(String),
 }
@@ -140,7 +74,6 @@ pub fn decode_signal(payload: &[u8]) -> Result<SocietySignal, SocietyError> {
     ciborium::from_reader(payload).map_err(|e| SocietyError::Decode(e.to_string()))
 }
 
-/// Society plugin descriptor (reducer only).
 pub struct SocietyPlugin {
     id: PluginId,
 }
@@ -152,7 +85,6 @@ impl Default for SocietyPlugin {
 }
 
 impl SocietyPlugin {
-    /// Create a new society plugin.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -205,7 +137,6 @@ impl pos_runtime::InstalledPluginFactoryV1 for SocietyPlugin {
 ///
 /// This Plugin has a Reducer but no Driver, `ActionApprover`, or owned Event
 /// types. Its empty output policy is still part of the admitted Plugin roster.
-///
 pub struct SocietySignalProjectionPlugin {
     id: PluginId,
 }
@@ -217,7 +148,6 @@ impl Default for SocietySignalProjectionPlugin {
 }
 
 impl SocietySignalProjectionPlugin {
-    /// Create an independently identified Society Signal projection.
     #[must_use]
     pub fn new() -> Self {
         Self {
