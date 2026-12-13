@@ -1262,8 +1262,10 @@ impl GatewayAuthorization {
 
     /// The commit fence held exclusively: every operation admitted before
     /// has released it, and no decision is taken until it is dropped.
-    pub(crate) async fn exclusive_fence(&self) -> OwnedRwLockWriteGuard<()> {
-        Arc::clone(&self.commit_lock).write_owned().await
+    pub(crate) async fn exclusive_fence(&self) -> ExclusiveFence {
+        ExclusiveFence {
+            _guard: Arc::clone(&self.commit_lock).write_owned().await,
+        }
     }
 
     /// Whether the commit fence cannot be shared now: it is held, or an
@@ -1959,6 +1961,15 @@ fn digest_consent(hasher: &mut blake3::Hasher, consent: &ConsentEvidenceV1) {
             hasher.update(&[3]);
         }
     }
+}
+
+/// Proof that an authorizer's commit fence is held exclusively.
+///
+/// Only [`GatewayAuthorization::exclusive_fence`] constructs it; dropping it
+/// releases the fence.
+#[must_use]
+pub(crate) struct ExclusiveFence {
+    _guard: OwnedRwLockWriteGuard<()>,
 }
 
 #[cfg(test)]
