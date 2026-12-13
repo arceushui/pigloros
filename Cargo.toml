@@ -199,11 +199,7 @@ opt-level = 3
 [profile.dev.package.hashlink]
 opt-level = 3
 
-# AES-GCM, AES-GCM-SIV and the hybrid-array plumbing under them (zeroizing
-# block moves, CTR keystream) and the CBOR codec run on every protected
-# record and wire frame of the store and sandbox tests; at opt-level 0 they
-# dominate those tests (the community artifact protection size tests spend
-# about 40 percent of their time in them).
+# Crypto and codec crates dominate store and sandbox test time at opt-level 0.
 [profile.dev.package.aes]
 opt-level = 3
 
