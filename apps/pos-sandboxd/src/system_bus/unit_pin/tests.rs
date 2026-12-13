@@ -13,7 +13,7 @@ use crate::system_bus::test_support::peer_connections;
 use crate::system_bus::SystemdStartJob;
 use crate::{
     AttemptLimitEventCounter, CgroupRoot, StopPostObservation, SystemdManagerReadback,
-    SystemdManagerReadbackOnlyProperty, SystemdServiceResult,
+    SystemdManagerReadbackOnlyProperty, SystemdServiceResult, UnitHost,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -240,12 +240,10 @@ fn cgroup_directory() -> TestResult<(tempfile::TempDir, std::path::PathBuf)> {
 fn bound(root: &tempfile::TempDir) -> TestResult<BoundAttemptCgroup> {
     let path = OwnedObjectPath::try_from(UNIT_PATH)?;
     let root = CgroupRoot::for_test(fs::File::open(root.path())?);
-    Ok(BoundAttemptCgroup::open(
-        root,
-        unit_name()?,
-        path,
-        "/attempt".to_owned(),
-    )?)
+    Ok(
+        BoundAttemptCgroup::open(root, unit_name()?, path, "/attempt".to_owned())?
+            .invoked(INVOCATION),
+    )
 }
 
 /// The verified start of the attempt's unit.
@@ -261,7 +259,6 @@ fn verified_start() -> TestResult<SystemdVerifiedStart> {
             "",
         ),
         requested: Vec::new(),
-        profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
     })
 }
 
@@ -275,6 +272,7 @@ impl Fixture {
             invocation: INVOCATION,
             result: "success",
             main_exit: (1, 0),
+            sub_state: "running",
             ..Bus::default()
         }));
         let (server, client) = peer_connections(|server| {
@@ -512,10 +510,8 @@ async fn an_unbuildable_manager_proxy_neither_pins_nor_unpins() -> TestResult {
 #[tokio::test]
 async fn the_release_evidence_is_the_activation_and_the_cgroup_before_release() -> TestResult {
     let fixture = Fixture::new(&["active"]).await?;
-    let (activated, resources) = fixture
-        .transport
-        .release_resources(&fixture.started, &fixture.cgroup)
-        .await?;
+    let (activated, resources) =
+        UnitHost::release_evidence(&fixture.transport, &fixture.started, &fixture.cgroup).await?;
     assert_eq!(activated, ACTIVATED_US * NANOSECONDS_PER_MICROSECOND);
     assert_eq!(resources.activated_monotonic_ns(), activated);
     assert_eq!(
@@ -550,19 +546,15 @@ async fn the_execute_port_reads_the_same_evidence_through_the_bound_cgroup() -> 
 async fn an_unset_activation_is_missing_evidence() -> TestResult {
     let fixture = Fixture::new(&["active"]).await?;
     fixture.set(|bus| bus.activated_us = 0)?;
-    let read = fixture
-        .transport
-        .release_resources(&fixture.started, &fixture.cgroup)
-        .await;
+    let read =
+        UnitHost::release_evidence(&fixture.transport, &fixture.started, &fixture.cgroup).await;
     assert!(matches!(
         read,
         Err(SystemdTransientUnitTransportError::ActivationUnset)
     ));
     fixture.set(|bus| bus.activated_us = u64::MAX)?;
-    let read = fixture
-        .transport
-        .release_resources(&fixture.started, &fixture.cgroup)
-        .await;
+    let read =
+        UnitHost::release_evidence(&fixture.transport, &fixture.started, &fixture.cgroup).await;
     assert!(matches!(
         read,
         Err(SystemdTransientUnitTransportError::ActivationUnset)
@@ -574,10 +566,8 @@ async fn an_unset_activation_is_missing_evidence() -> TestResult {
 async fn an_unreadable_activation_is_missing_evidence() -> TestResult {
     let mut fixture = Fixture::new(&["active"]).await?;
     fixture.started.unit_path = OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/gone")?;
-    let read = fixture
-        .transport
-        .release_resources(&fixture.started, &fixture.cgroup)
-        .await;
+    let read =
+        UnitHost::release_evidence(&fixture.transport, &fixture.started, &fixture.cgroup).await;
     assert!(matches!(
         read,
         Err(SystemdTransientUnitTransportError::PropertyReadback {
@@ -596,19 +586,15 @@ async fn an_unreadable_activation_is_missing_evidence() -> TestResult {
 async fn unreadable_cgroup_sources_are_missing_evidence() -> TestResult {
     let fixture = Fixture::new(&["active"]).await?;
     fs::remove_file(fixture.directory.join("memory.max"))?;
-    let read = fixture
-        .transport
-        .release_resources(&fixture.started, &fixture.cgroup)
-        .await;
+    let read =
+        UnitHost::release_evidence(&fixture.transport, &fixture.started, &fixture.cgroup).await;
     assert!(matches!(
         read,
         Err(SystemdTransientUnitTransportError::EffectiveLimits(_))
     ));
     fs::remove_file(fixture.directory.join("pids.events.local"))?;
-    let read = fixture
-        .transport
-        .release_resources(&fixture.started, &fixture.cgroup)
-        .await;
+    let read =
+        UnitHost::release_evidence(&fixture.transport, &fixture.started, &fixture.cgroup).await;
     assert!(matches!(
         read,
         Err(SystemdTransientUnitTransportError::CgroupKernel(_))
@@ -828,10 +814,8 @@ async fn an_unavailable_proxy_observes_nothing() -> TestResult {
 }
 
 async fn running_at_release(fixture: &Fixture) -> TestResult<Option<RunningObservation>> {
-    let released = fixture
-        .transport
-        .release_resources(&fixture.started, &fixture.cgroup)
-        .await?;
+    let released =
+        UnitHost::release_evidence(&fixture.transport, &fixture.started, &fixture.cgroup).await?;
     Ok(released.1.running())
 }
 
@@ -845,11 +829,19 @@ async fn a_running_unit_is_observed_at_the_release() -> TestResult {
     Ok(())
 }
 
+async fn check_not_running() -> TestResult {
+    let fixture = Fixture::new(&["active"]).await?;
+    fixture.set(|bus| bus.sub_state = "")?;
+    assert!(matches!(
+        UnitHost::release_evidence(&fixture.transport, &fixture.started, &fixture.cgroup).await,
+        Err(SystemdTransientUnitTransportError::NoRunningTimeoutWitness)
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_unit_that_is_not_running_is_not_observed_running() -> TestResult {
-    let fixture = Fixture::new(&["active"]).await?;
-    assert_eq!(running_at_release(&fixture).await?, None);
-    Ok(())
+    check_not_running().await
 }
 
 #[tokio::test]
@@ -859,14 +851,20 @@ async fn an_unreadable_sub_state_is_not_observed_running() -> TestResult {
         bus.sub_state = "running";
         bus.unreadable = Unreadable::SubState;
     })?;
-    assert_eq!(running_at_release(&fixture).await?, None);
+    assert!(matches!(
+        UnitHost::release_evidence(&fixture.transport, &fixture.started, &fixture.cgroup).await,
+        Err(SystemdTransientUnitTransportError::RunningTimeout(_))
+    ));
     Ok(())
 }
 
 #[tokio::test]
 async fn an_unserved_unit_is_not_observed_running() -> TestResult {
     let fixture = Fixture::new(&[]).await?;
-    assert_eq!(running_at_release(&fixture).await?, None);
+    assert!(matches!(
+        UnitHost::release_evidence(&fixture.transport, &fixture.started, &fixture.cgroup).await,
+        Err(SystemdTransientUnitTransportError::RunningTimeout(_))
+    ));
     Ok(())
 }
 

@@ -12,6 +12,7 @@ use super::{
     requested_commands, ExecCommandReadback, SystemdTransientUnitTransport, SystemdVerifiedStart,
     TransientServiceUnitName,
 };
+use crate::terminal_capture::StopPostState;
 use crate::TransientUnitRequest;
 
 #[cfg(target_os = "linux")]
@@ -526,23 +527,21 @@ impl SystemdTransientUnitTransport {
         .await
     }
 
-    /// Read the stop-post report for the retained unit and expected invocation.
-    ///
     /// The same service snapshot must match the terminal-hold command and stop timeout.
     /// The manager's PID is a lookup key for the separate process and cgroup checks.
     ///
     /// # Errors
     /// Rejects unreadable or changing state, a different invocation, invalid service facts,
     /// or a changed stop-post configuration.
-    pub async fn read_stop_post(
+    pub(crate) async fn read_stop_post_state(
         &self,
         started: &SystemdVerifiedStart,
         invocation_id: [u8; 16],
-    ) -> Result<Option<SystemdStopPostObservation>, SystemdUnitResultError> {
+    ) -> Result<StopPostState, SystemdUnitResultError> {
         self.attempt_properties(started)
             .map_err(SystemdUnitResultError::Proxy)
             .and_then(|properties| async move {
-                read_stop_post_with_proxy(&properties, invocation_id).await
+                read_stop_post_state_with_proxy(&properties, invocation_id).await
             })
             .await
     }
@@ -559,16 +558,19 @@ impl SystemdTransientUnitTransport {
     }
 }
 
-async fn read_stop_post_with_proxy(
+async fn read_stop_post_state_with_proxy(
     properties: &PropertiesProxy<'_>,
     invocation: [u8; 16],
-) -> Result<Option<SystemdStopPostObservation>, SystemdUnitResultError> {
+) -> Result<StopPostState, SystemdUnitResultError> {
     let before = read_unit_state(properties).await?;
     if before.invocation_id != invocation {
         return Err(SystemdUnitResultError::InvocationMismatch);
     }
-    if before.active_state != "deactivating" || before.sub_state != "stop-post" {
-        return Ok(None);
+    if SETTLED_STATES.contains(&before.active_state.as_str()) {
+        return read_ended_stop_post_state(properties, before).await;
+    }
+    if !before.held() {
+        return Ok(StopPostState::Pending);
     }
     let service = snapshot(properties, SERVICE_INTERFACE).await;
     let after = snapshot(properties, UNIT_INTERFACE)
@@ -577,10 +579,27 @@ async fn read_stop_post_with_proxy(
     let (service, (after_state, after)) =
         service.and_then(|service| after.map(|after| (service, after)))?;
     if before.same_run(&after_state) {
-        stop_post_observation(service, after).map(Some)
+        match stop_post_observation(service, after) {
+            Ok(observation) => Ok(StopPostState::Observed(observation)),
+            Err(SystemdUnitResultError::MissingStopPostControlPid) => Ok(StopPostState::Pending),
+            Err(error) => Err(error),
+        }
     } else {
         Err(SystemdUnitResultError::StateChanged)
     }
+}
+
+async fn read_ended_stop_post_state(
+    properties: &PropertiesProxy<'_>,
+    before: UnitState,
+) -> Result<StopPostState, SystemdUnitResultError> {
+    read_unit_state(properties).await.and_then(|after| {
+        if before.same_run(&after) {
+            Ok(StopPostState::Ended)
+        } else {
+            Err(SystemdUnitResultError::StateChanged)
+        }
+    })
 }
 
 fn stop_post_observation(
@@ -1049,7 +1068,6 @@ mod tests {
                 "",
             ),
             requested: Vec::new(),
-            profile: pos_reference::sandbox_provider_protocol::AttemptEvidenceProfile::Historical,
         })
     }
 
@@ -1079,7 +1097,7 @@ mod tests {
     async fn read_stop_post_from(
         unit: UnitFixture,
         service: Option<ServiceFixture>,
-    ) -> TestResult<Result<Option<SystemdStopPostObservation>, SystemdUnitResultError>> {
+    ) -> TestResult<Result<StopPostState, SystemdUnitResultError>> {
         let (_server, client) = peer_connections(|server| {
             service
                 .into_iter()
@@ -1090,7 +1108,7 @@ mod tests {
         .await?;
         let transport = SystemdTransientUnitTransport { connection: client };
         let started = started()?;
-        let observed = transport.read_stop_post(&started, INVOCATION).await;
+        let observed = transport.read_stop_post_state(&started, INVOCATION).await;
         Ok(observed)
     }
 
@@ -1122,9 +1140,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_stop_post_report_is_bound_to_the_started_invocation() -> TestResult {
-        let observed = read_stop_post_from(stopping(), Some(exited_service()))
-            .await??
-            .ok_or("missing stop-post report")?;
+        let StopPostState::Observed(observed) =
+            read_stop_post_from(stopping(), Some(exited_service())).await??
+        else {
+            return Err("missing stop-post report".into());
+        };
         assert_eq!(observed.control_pid.get(), 42);
         assert_eq!(observed.result, SystemdServiceResult::Success);
         assert_eq!(observed.main_exit, SystemdMainExit::Exited { status: 0 });
@@ -1132,7 +1152,10 @@ mod tests {
         for (active, substate) in [("active", "stop-post"), ("deactivating", "stop-sigterm")] {
             let unit = UnitFixture::new(vec![(active.to_owned(), INVOCATION.to_vec())])
                 .with_sub_state(substate);
-            assert_eq!(read_stop_post_from(unit, None).await??, None);
+            assert_eq!(
+                read_stop_post_from(unit, None).await??,
+                StopPostState::Pending
+            );
         }
 
         let wrong = UnitFixture::new(vec![("deactivating".to_owned(), vec![7; 16])])
@@ -1181,15 +1204,38 @@ mod tests {
         }
         let mut service = exited_service();
         service.control_pid = 0;
-        assert!(matches!(
-            read_stop_post_from(stopping(), Some(service)).await?,
-            Err(SystemdUnitResultError::MissingStopPostControlPid)
-        ));
+        assert_eq!(
+            read_stop_post_from(stopping(), Some(service)).await??,
+            StopPostState::Pending
+        );
         let mut service = exited_service();
         service.result = "unknown".to_owned();
         assert!(matches!(
             read_stop_post_from(stopping(), Some(service)).await?,
             Err(SystemdUnitResultError::UnknownResult(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settled_units_are_ended_without_reading_control_pid() -> TestResult {
+        for active_state in ["inactive", "failed"] {
+            let unit = UnitFixture::new(vec![(active_state.to_owned(), INVOCATION.to_vec())]);
+            let mut service = ServiceFixture::new("success", CLD_EXITED, 0);
+            service.failing = Some("ControlPID");
+            assert_eq!(
+                read_stop_post_from(unit, Some(service)).await??,
+                StopPostState::Ended
+            );
+        }
+
+        let changing = UnitFixture::new(vec![
+            ("inactive".to_owned(), INVOCATION.to_vec()),
+            ("failed".to_owned(), INVOCATION.to_vec()),
+        ]);
+        assert!(matches!(
+            read_stop_post_from(changing, None).await?,
+            Err(SystemdUnitResultError::StateChanged)
         ));
         Ok(())
     }
@@ -1215,9 +1261,11 @@ mod tests {
             result: "timeout".to_owned(),
             ..exited_service()
         };
-        let observation = read_stop_post_from(stopping(), Some(timed_out()))
-            .await??
-            .ok_or("missing stop-post report")?;
+        let StopPostState::Observed(observation) =
+            read_stop_post_from(stopping(), Some(timed_out())).await??
+        else {
+            return Err("missing stop-post report".into());
+        };
         assert_eq!(
             observation.active_exit.map(std::num::NonZeroU64::get),
             Some(123_456_000)
@@ -1270,7 +1318,9 @@ mod tests {
         })
         .await?;
         let transport = SystemdTransientUnitTransport { connection: client };
-        let observed = transport.read_stop_post(&started()?, INVOCATION).await;
+        let observed = transport
+            .read_stop_post_state(&started()?, INVOCATION)
+            .await;
         assert!(matches!(
             observed,
             Err(SystemdUnitResultError::PropertyRead {
@@ -1287,7 +1337,7 @@ mod tests {
             peer_connections(|server| server.serve_at(UNIT_PATH, stopping())).await?;
         let transport = SystemdTransientUnitTransport { connection: client };
         assert!(transport
-            .read_stop_post(&started()?, INVOCATION)
+            .read_stop_post_state(&started()?, INVOCATION)
             .await
             .is_err());
         Ok(())

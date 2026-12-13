@@ -9,11 +9,11 @@ use sha2::{Digest as _, Sha256};
 use pos_reference::provider_transport::guest::{GuestCommitment, GuestExecution};
 use pos_reference::sandbox_provider_protocol::{
     AdmissionGrant, AdmittedSandboxProvider, AttemptEvidence, AttemptEvidenceContext,
-    AttemptEvidenceProfile, AttemptProgressCode, AttemptResponse, CancelSource, CleanupResult,
-    EffectiveLimitRecord, EndingCode, KernelObservationEvidence, LauncherReady, MainExitCode,
-    NamespaceIdentity, RequestedConfigurationEvidence, SandboxArchitecture, SandboxExecutionMode,
-    SandboxProviderProtocolError, SandboxProviderResult, ServiceResultCode, TerminalCode,
-    TerminationEvidence,
+    AttemptProgressCode, AttemptResponse, CancelSource, CleanupResult, EffectiveLimitRecord,
+    EndingCode, KernelObservationEvidence, LauncherReady, MainExitCode, NamespaceIdentity,
+    RequestedConfigurationEvidence, SandboxArchitecture, SandboxExecutionMode,
+    SandboxProviderProtocolError, SandboxProviderResult, SandboxSyscallSet, ServiceResultCode,
+    TerminalCode, TerminationEvidence,
 };
 
 use super::{refused, ConformanceError, SignedCase};
@@ -45,6 +45,7 @@ struct ProviderBasis<'a> {
     elm1_digest: [u8; 32],
     limits: EffectiveLimitRecord<'a>,
     architecture: SandboxArchitecture,
+    syscall_set: &'a SandboxSyscallSet,
     negative_probe_evidence: [u8; 32],
     public: &'a ed25519_dalek::VerifyingKey,
     namespaces: [NamespaceIdentity; 6],
@@ -62,6 +63,7 @@ impl<'a> ProviderBasis<'a> {
             elm1_digest: commitment.commitment.effective_limits_digest(),
             limits: commitment.commitment.effective_limit_record(admitted),
             architecture: admitted.host_profile().architecture,
+            syscall_set: admitted.syscall_set(),
             negative_probe_evidence: admitted.host_profile().negative_probe_evidence,
             public: admitted.runtime_attestation_key(),
             namespaces: namespace_identities(namespaces),
@@ -85,13 +87,13 @@ fn check_exchange(
     let (grant, records) = read_exchange(root, received, action)?;
     let ready = records.launcher_ready()?;
     let context = AttemptEvidenceContext {
-        provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
         attempt_id: grant.attempt_id,
         agr1_digest: basis.agr1_digest,
         elm1_digest: basis.elm1_digest,
         limits: basis.limits,
         mode: SandboxExecutionMode::AirGapped,
         architecture: basis.architecture,
+        syscall_set: basis.syscall_set,
         ready: ready.as_ref(),
         provider_namespaces: &basis.namespaces,
         planned_endpoints: &[],
@@ -228,10 +230,10 @@ impl ExportedRecords {
         action: SignedCase,
     ) -> Result<AttemptEvidence, ConformanceError> {
         let run = || -> Result<AttemptEvidence, SandboxProviderProtocolError> {
-            let termination = TerminationEvidence::from_systemd_canonical_cbor(&self.tme2)?;
+            let termination = TerminationEvidence::from_canonical_cbor(&self.tme2)?;
             require_case(&termination, action)?;
             AttemptEvidence::verify(
-                RequestedConfigurationEvidence::from_systemd_canonical_cbor(&self.rqe1)?,
+                RequestedConfigurationEvidence::from_canonical_cbor(&self.rqe1)?,
                 KernelObservationEvidence::from_canonical_cbor(&self.koe1)?,
                 termination,
                 None,
@@ -442,12 +444,13 @@ mod tests {
 
         fn basis(&self) -> TestResult<ProviderBasis<'_>> {
             let grant = self.retained.grant();
-            let (architecture, limits) = grant.evidence_authority().ok_or("missing authority")?;
+            let authority = grant.evidence_authority().ok_or("missing authority")?;
             Ok(ProviderBasis {
                 agr1_digest: grant.digest(),
                 elm1_digest: grant.effective_limits_digest(),
-                limits,
-                architecture,
+                limits: authority.limits,
+                architecture: authority.syscall_set.architecture,
+                syscall_set: authority.syscall_set,
                 negative_probe_evidence: grant.negative_probe_evidence(),
                 public: &self.public,
                 namespaces: namespace_identities(&self.namespaces),
@@ -480,13 +483,13 @@ mod tests {
         attempt_id: [u8; 16],
     ) -> AttemptEvidenceContext<'a> {
         AttemptEvidenceContext {
-            provider_profile: AttemptEvidenceProfile::SystemdTerminalHold,
             attempt_id,
             agr1_digest: basis.agr1_digest,
             elm1_digest: basis.elm1_digest,
             limits: basis.limits,
             mode: SandboxExecutionMode::AirGapped,
             architecture: basis.architecture,
+            syscall_set: basis.syscall_set,
             ready,
             provider_namespaces: &basis.namespaces,
             planned_endpoints: &[],

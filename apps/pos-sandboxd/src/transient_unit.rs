@@ -3,8 +3,7 @@
 use std::time::Duration;
 
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidenceProfile, LaunchParameters, SandboxLimit, SandboxProviderProtocolError,
-    TERMINAL_STOP_TIMEOUT_USEC,
+    LaunchParameters, SandboxLimit, SandboxProviderProtocolError, TERMINAL_STOP_TIMEOUT_USEC,
 };
 use zbus::{Fd, OwnedFd};
 
@@ -701,11 +700,7 @@ fn tail_properties(
     properties
 }
 
-/// The stop-post helper command and timeout the terminal-hold profile submits; none otherwise.
-fn terminal_hold_properties(profile: AttemptEvidenceProfile) -> Vec<SystemdTransientUnitProperty> {
-    if profile != AttemptEvidenceProfile::SystemdTerminalHold {
-        return Vec::new();
-    }
+fn terminal_hold_properties() -> Vec<SystemdTransientUnitProperty> {
     vec![
         SystemdTransientUnitProperty::new(
             SystemdTransientUnitPropertyKind::Dynamic(SystemdDynamicPropertyKind::ExecStopPost),
@@ -1009,7 +1004,6 @@ pub enum TransientUnitRequestError {
 pub struct TransientUnitRequest {
     properties: Vec<SystemdTransientUnitProperty>,
     system_call_filter: SystemCallFilter,
-    profile: AttemptEvidenceProfile,
 }
 
 impl TransientUnitRequest {
@@ -1031,7 +1025,6 @@ impl TransientUnitRequest {
         inputs: TransientUnitLaunchInputs,
         system_call_filter: SystemCallFilter,
         service_limits: &SystemdServiceLimits,
-        profile: AttemptEvidenceProfile,
     ) -> Self {
         let TransientUnitLaunchInputs {
             root_directory,
@@ -1119,18 +1112,13 @@ impl TransientUnitRequest {
             descriptors,
             service_limits,
             &invocation,
-            terminal_hold_properties(profile),
+            terminal_hold_properties(),
             stdio,
         ));
         Self {
             properties,
             system_call_filter,
-            profile,
         }
-    }
-
-    pub(crate) const fn profile(&self) -> AttemptEvidenceProfile {
-        self.profile
     }
 
     /// Return the complete ordered requested-state property sequence.

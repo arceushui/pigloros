@@ -1,7 +1,3 @@
-//! ADR-062 Revision 7 section 4.4 through plugins/eval's public API: committed `eval.*`
-//! Events map to `MTI1`, and the Calibration Report carries the `MTR1` micro-unit values.
-//! Every expected value is exact; none is compared with a floating-point tolerance.
-
 use std::sync::Arc;
 
 use pos_core::{
@@ -594,8 +590,6 @@ fn mapping_failure(drafts: &[EventDraft]) -> Option<(MetricErrorV1, String)> {
         .map(|(error, coordinate)| (error, coordinate.to_owned()))
 }
 
-/// ADR-062 R7 Event mapping note §1: Events in Timeline Order, and the fields of one Event
-/// in `MTI1` record field-index order.
 #[test]
 fn mapping_failures_follow_timeline_order_then_field_index_order() {
     let failure = |error, coordinate: &str| Some((error, coordinate.to_owned()));
@@ -619,7 +613,6 @@ fn mapping_failures_follow_timeline_order_then_field_index_order() {
     );
 }
 
-/// ADR-062 R7 Event mapping note §2: a withheld prediction is never quantized.
 #[test]
 fn withheld_predictions_are_never_quantized() {
     let events = committed(&[
