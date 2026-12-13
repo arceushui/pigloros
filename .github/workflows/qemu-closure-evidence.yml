@@ -168,6 +168,7 @@ jobs:
           --certificate deploy/nixos/dev-trust/root-hash-dev-test.crt
           --untrusted-certificate deploy/nixos/dev-trust/root-hash-untrusted-dev-test.crt
           --flake-lock deploy/nixos/flake.lock
+          --reviewer-key-id "$(cat deploy/nixos/dev-trust/evidence-reviewer-dev-test.id)"
           --verdict "${RUNNER_TEMP}/qemu-closure-evidence/checker-verdict.json"
           "${RUNNER_TEMP}/qemu-closure-evidence"
       # The guest drives every case, so each must have run; a case that ran is judged without any allowance.
