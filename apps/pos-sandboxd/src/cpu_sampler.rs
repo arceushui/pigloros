@@ -1,6 +1,6 @@
 //! CPU samples beside the `release timing:` lines of the QEMU evidence guest.
 //!
-//! Once started, one thread reads `/proc` every [`PERIOD`] and reports one
+//! Once started, one thread reads `/proc` every half second and reports one
 //! `cpu sample:` line: the CPU ticks the whole system spent busy, idle and in
 //! I/O wait over the period, the runnable and blocked task counts, the ticks
 //! of this process's threads grouped by thread name, and the processes that
