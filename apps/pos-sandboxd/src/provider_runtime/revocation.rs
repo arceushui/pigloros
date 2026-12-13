@@ -11,18 +11,24 @@
 //!    authenticate RCU1 under it: the next epoch is exactly the current one
 //!    plus one, under the unchanged TRS1. RCC1 must bind the exact RCU1
 //!    bytes;
-//! 4. fence: await the [`AttemptStateSource`] within the remaining deadline;
+//! 4. fence: await the [`AttemptStateSource`] until the sign-and-write
+//!    reserve is left of the deadline; with no more than the reserve left,
+//!    the source is not touched and the fence stays unspent;
 //! 5. require every attempt of its view to be in RCC1's live set and to
 //!    have proved its cleanup (R11 D8);
 //! 6. build RCA1 (`remaining-matching-attempts = 0`), sign it through the
-//!    one runtime-attestation signer, verify it, and write it.
+//!    one runtime-attestation signer, verify it, retain it with its RCC1
+//!    and RCU1, and write it (R11 Amendment 2).
 //!
-//! Every other outcome writes zero bytes. The acknowledged exchange is
-//! retained: a byte-identical RCC1 and RCU1 get the retained RCA1 bytes
-//! again, with no new signature and without repeating steps 3 to 5, and
-//! every other exchange afterwards gets zero bytes. The
-//! [`ExchangeObserver`] learns of the fence before the source is awaited,
-//! and of the acknowledgement before its bytes are written.
+//! Every other outcome writes no RCA1. Because a signed RCA1 is retained
+//! before it is written, a write that fails, for example past the deadline,
+//! loses nothing to a client that resends: a byte-identical RCC1 and RCU1
+//! get the retained RCA1 bytes, with no new signature and without repeating
+//! steps 3 to 5, and every other exchange afterwards gets zero bytes. The
+//! recovery peer answers one connection only, so for it the retained RCA1
+//! is never resent. The [`ExchangeObserver`] learns of the fence before the
+//! source is awaited, and of the acknowledgement before its bytes are
+//! written.
 //!
 //! The responder takes a stream that already passed the UID 0 peer check
 //! and knows nothing of endpoints, units or modes. Its only variable input
@@ -32,7 +38,7 @@
 use std::future::Future;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pos_reference::control_framing;
 use pos_reference::sandbox_provider_protocol::{
@@ -47,6 +53,11 @@ use crate::{sign_verified, AdmittedRuntimeKey, RuntimeAttestationSigner};
 
 /// The framing bound of every provider record (ADR-069 §4).
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
+
+/// The part of the exchange bound kept back for signing and writing the
+/// RCA1: signing alone outlasted 6 ms under TCG, and a view taken with less
+/// left would burn the one-shot fence on an answer that cannot be written.
+const SIGN_AND_WRITE_RESERVE: Duration = Duration::from_millis(50);
 
 /// Reports one exchange step with the time left to the deadline, and hands
 /// `value` back unchanged. Production carries nothing.
@@ -95,7 +106,8 @@ pub trait AttemptStateSource {
 /// live runtime advances its control state; the recovery peer has none to
 /// advance.
 pub trait ExchangeObserver {
-    /// Step 4 begins: the attempt state source is about to be awaited.
+    /// Step 4 begins: the attempt state source is about to be awaited, if
+    /// more than the sign-and-write reserve is left.
     fn fencing(&self);
 
     /// An RCA1 acknowledging `next` under the unchanged `trust` is signed
@@ -108,17 +120,20 @@ pub trait ExchangeObserver {
 pub enum ExchangeOutcome {
     /// A fresh RCA1 was written.
     Acknowledged,
-    /// The retained RCA1 was written again.
+    /// The retained RCA1 was written, whether or not an earlier write of it
+    /// failed.
     Resent,
-    /// Zero bytes were written; `fenced` once the attempt state source was
-    /// reached, whatever it returned.
+    /// No RCA1 was written whole; `fenced` once the exchange reached step 4,
+    /// whether or not the attempt state source was then awaited and whatever
+    /// it returned. An RCA1 signed in this exchange is retained for the
+    /// resend even when its write failed.
     Refused {
         /// Whether the exchange reached the fence.
         fenced: bool,
     },
 }
 
-/// The last acknowledged exchange.
+/// The last signed exchange, retained before its RCA1 is written.
 #[derive(Debug)]
 struct Acknowledged {
     rcc1: Vec<u8>,
@@ -174,8 +189,9 @@ where
     /// `deadline`, as `deadline` also bounds the fence. The caller sends
     /// server write EOF after an RCA1.
     ///
-    /// Once an exchange was acknowledged, only a byte-identical RCC1 and
-    /// RCU1 are answered, with the retained RCA1 (R11 §8.4).
+    /// Once an RCA1 was signed, only a byte-identical RCC1 and RCU1 are
+    /// answered, with the retained RCA1 (R11 §8.4 as amended by R11
+    /// Amendment 2).
     pub fn respond(&self, stream: &mut (impl Read + Write), deadline: Instant) -> ExchangeOutcome {
         let frames = read_exchange(stream);
         let retained = self
@@ -201,10 +217,14 @@ where
 
     /// Steps 2 to 6 for an exchange that is not a resend.
     ///
-    /// An RCA1 that was signed but could not be written is not retained, so
-    /// a retry cannot get it: the fence is permanent and the live runtime
-    /// yields no second view. Recovery follows, as for every other outcome
-    /// that writes no RCA1 (R11 §8.4).
+    /// A signed RCA1 is retained before it is written, because the observer
+    /// already counts it acknowledged. If the write fails, for example past
+    /// the deadline because signing outlasted the sign-and-write reserve,
+    /// the byte-identical resend gets the same bytes (R11 Amendment 2)
+    /// instead of a permanent fence with no acknowledgement. Nothing is
+    /// signed twice. An exchange that reaches the fence and then refuses
+    /// before signing leaves execute admission closed for the life of the
+    /// process (R11 D9).
     fn acknowledge(
         &self,
         stream: &mut impl Write,
@@ -259,46 +279,52 @@ where
         .and_then(|acknowledgement_bytes| {
             self.observer
                 .acknowledging(authority.trust(), &request.next_revocation);
-            traced!(
-                "write",
-                deadline,
-                write_record(stream, &acknowledgement_bytes)
-                    .ok()
-                    .map(|()| acknowledgement_bytes)
-            )
+            let retained = Arc::new(Acknowledged {
+                rcc1: context_bytes,
+                rcu1: update_bytes,
+                rca1: acknowledgement_bytes,
+            });
+            *self
+                .acknowledged
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&retained));
+            traced!("write", deadline, write_record(stream, &retained.rca1).ok())
         })
-        .map_or(
-            ExchangeOutcome::Refused { fenced: true },
-            |acknowledgement_bytes| {
-                *self
-                    .acknowledged
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Acknowledged {
-                    rcc1: context_bytes,
-                    rcu1: update_bytes,
-                    rca1: acknowledgement_bytes,
-                }));
-                ExchangeOutcome::Acknowledged
-            },
-        )
+        .map_or(ExchangeOutcome::Refused { fenced: true }, |()| {
+            ExchangeOutcome::Acknowledged
+        })
     }
 
-    /// Step 4: the view of the attempt state source, if it is taken by
-    /// `deadline`. A view not taken in time is dropped part-way. The
-    /// timeout's timer is created inside the runtime: the serving thread has
-    /// no runtime of its own to register it with.
+    /// Step 4: the view of the attempt state source, if it is taken before
+    /// [`SIGN_AND_WRITE_RESERVE`] is left of the exchange. A view not taken
+    /// in time is dropped part-way and the fence stays unspent. The cutoff is
+    /// read once the fence runtime is built and anchored to `deadline`, so
+    /// the build cannot delay it; only a stall between that read and the
+    /// first poll of the source can. The timeout's timer is created inside
+    /// the runtime: the serving thread has no runtime of its own to register
+    /// it with.
     fn fenced_view(&self, deadline: Instant) -> Option<Vec<AttemptCleanupState>> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
-            .ok()
-            .and_then(|runtime| {
-                let timed = runtime.block_on(async {
-                    tokio::time::timeout(remaining, self.source.attempt_states()).await
-                });
-                traced!("fenced_view_timeout", deadline, timed.ok()).flatten()
-            })
+            .ok();
+        runtime.and_then(|runtime| self.view_before_cutoff(&runtime, deadline))
+    }
+
+    fn view_before_cutoff(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        deadline: Instant,
+    ) -> Option<Vec<AttemptCleanupState>> {
+        let cutoff = fence_cutoff(deadline, Instant::now())?;
+        let timed = runtime.block_on(async {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(cutoff),
+                self.source.attempt_states(),
+            )
+            .await
+        });
+        traced!("fenced_view_timeout", deadline, timed.ok()).flatten()
     }
 
     /// The canonical bytes of the signed, verified RCA1 of `fields`.
@@ -309,6 +335,14 @@ where
             .and_then(|verified| RevocationAcknowledgement::new(verified, self.key.key()).ok())
             .and_then(|acknowledgement| acknowledgement.to_canonical_cbor().ok())
     }
+}
+
+/// The instant the fence must be taken by: [`SIGN_AND_WRITE_RESERVE`]
+/// before `deadline`, and nothing unless that is still after `now`.
+fn fence_cutoff(deadline: Instant, now: Instant) -> Option<Instant> {
+    deadline
+        .checked_sub(SIGN_AND_WRITE_RESERVE)
+        .filter(|cutoff| *cutoff > now)
 }
 
 /// RCC1, RCU1 and the client's EOF, or `None` for any other stream.

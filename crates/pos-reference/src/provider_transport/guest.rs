@@ -636,10 +636,10 @@ impl GuestExecution {
     /// each.
     ///
     /// These are the selector's own observations: the SPY1 outcome and SAU1 event codes, whether
-    /// SPR1 names a `ReadyV1` and a `ReleaseV1`, the RQE1, KOE1 and TME1 digests SPR1 carries, the
+    /// SPR1 names a `ReadyV1` and a `ReleaseV1`, the RQE1, KOE1 and TME2 digests SPR1 carries, the
     /// BLAKE3 digests of the signed raw bytes and, when the execution staged an output, the length
     /// and digest of the verified output bytes.
-    /// The RQE1, KOE1 and TME1 records themselves are not delivered to the selector.
+    /// The RQE1, KOE1 and TME2 records themselves are not delivered to the selector.
     ///
     /// # Errors
     /// [`GuestReportError`] when a signed record does not decode or the output cannot be read.
@@ -726,7 +726,7 @@ const fn termination_label(qualified: bool) -> &'static str {
     if qualified {
         "termination"
     } else {
-        "tme1"
+        "tme2"
     }
 }
 

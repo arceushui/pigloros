@@ -11,7 +11,7 @@ use pos_reference::sandbox_provider_protocol::{
 use super::network_readback::READBACK;
 use super::oracle::{filled, integer, seal, text, unhex, with, TestResult};
 use super::response::completed_audit;
-use super::vectors::{KOE1_A, KOE1_C, RQE1_A, TME1_A};
+use super::vectors::{KOE1_A, KOE1_C, RQE1_A, TME2_A};
 
 fn negative(value: i64) -> Value {
     Value::Integer(value.into())
@@ -54,7 +54,6 @@ fn launch_policy(value: Value) -> TestResult<Vec<u8>> {
 #[test]
 fn a_negative_integer_in_an_unsigned_field_is_invalid() -> TestResult {
     let minus_one = negative(-1);
-    // RQE1 `status`, KOE1 `status`, KOE1 `main-pid` and TME1 `progress`.
     assert_eq!(
         RequestedConfigurationEvidence::from_canonical_cbor(&with(
             &unhex(RQE1_A)?,
@@ -77,7 +76,7 @@ fn a_negative_integer_in_an_unsigned_field_is_invalid() -> TestResult {
         );
     }
     assert_eq!(
-        TerminationEvidence::from_canonical_cbor(&with(&unhex(TME1_A)?, &[6], minus_one.clone())?)
+        TerminationEvidence::from_canonical_cbor(&with(&unhex(TME2_A)?, &[6], minus_one.clone())?)
             .map(|_| ()),
         Err(ProtocolError::InvalidEncoding)
     );

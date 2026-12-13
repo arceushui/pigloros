@@ -382,9 +382,9 @@ impl<'a> CounterfactualTickInputsV1<'a> {
         self.tick
     }
 
-    /// Borrow the ordered Interventions effective at this Tick.
+    /// Borrow the ordered Interventions effective at or before this Tick.
     #[must_use]
-    pub const fn interventions(&self) -> &'a [InterventionV1] {
+    pub const fn effective_interventions(&self) -> &'a [InterventionV1] {
         self.interventions
     }
 
@@ -2012,23 +2012,20 @@ fn declared_record(
         .map_err(CounterfactualAdmissionErrorV1::DependencyDeclarationRejected)
 }
 
-/// The staged inputs of `tick`: the Interventions effective at it and the
-/// plan's frozen descriptors.
+/// The staged inputs of `tick`: the Interventions effective at or before it
+/// and the plan's frozen descriptors.
 fn tick_inputs(
     plan: &CounterfactualPlanV1,
     generation: ForkGenerationV1,
     tick: u64,
 ) -> CounterfactualTickInputsV1<'_> {
-    let start = plan
-        .interventions
-        .partition_point(|intervention| intervention.effective_tick < tick);
     let end = plan
         .interventions
         .partition_point(|intervention| intervention.effective_tick <= tick);
     CounterfactualTickInputsV1 {
         generation,
         tick,
-        interventions: &plan.interventions[start..end],
+        interventions: &plan.interventions[..end],
         exogenous_descriptors: &plan.exogenous_descriptors,
         fixed_policy_descriptors: &plan.fixed_policy_descriptors,
     }

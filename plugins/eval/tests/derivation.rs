@@ -1,6 +1,3 @@
-//! ADR-024 Revision 1 Decision 5: Eval derives `eval.*` from committed
-//! Persona prediction sources as a pure function of the committed prefix.
-
 use pos_core::{
     clock::{Seq, WallTime},
     crypto::Hash,
@@ -413,8 +410,6 @@ fn predicted_probabilities_must_be_finite_and_within_the_closed_unit_interval() 
     }
 }
 
-/// ADR-062 Revision 7 open check: -0.0 passes check 4 (`-0.0 >= 0.0`), so it reaches the
-/// metric mapping with its sign bit set, which quantizes it to 0 micro-units (section 4.4).
 #[test]
 fn negative_zero_reaches_the_metric_mapping_and_quantizes_to_zero() {
     let mut prefix = Vec::new();

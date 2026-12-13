@@ -1,50 +1,3 @@
-//! The bounded provider execute path (ADR-069 sections 4, 6 and 7, #441).
-//!
-//! [`execute`] composes one reserved, admitted attempt from its rechecked
-//! root to its end:
-//!
-//! 1. the admitted execution mode must be the planned one; Replay resolves
-//!    every captured exchange first, and Local creates the FD 3 socket pair
-//!    and establishes its namespace;
-//! 2. the verified root is rechecked and becomes the only `RootDirectory`;
-//! 3. the attempt's one output reservation of ELM1\[8\] bytes is made and the
-//!    adapter's standard channels are created (ADR-069 R10 §4.7 and §4.1);
-//!    then the typed transient unit is started and its requested state
-//!    verified, including the exact `/work` mount, the descriptor layout and
-//!    the standard streams;
-//! 4. the unit's cgroup is bound, its activation time and the cgroup's
-//!    pre-release evidence are read, the attempt is recorded as active, and a
-//!    Local admission is bound to it;
-//! 5. the launcher barrier releases the adapter, exactly once, before the
-//!    watchdog deadline `D`: the unit's `ActiveEnterTimestampMonotonic` plus
-//!    the watchdog (ADR-069 R9 §4.6.5), unless a pre-release time the clock
-//!    could not report (the admission's TME1 `input` or the baseline
-//!    snapshot's `observed-at`) makes the attempt a provider fault that sends
-//!    no `ReleaseV1` (R9 Amendment 1 change F); from then on the verified
-//!    input is fed to the adapter's stdin and its stdout captured (R10 §4.5
-//!    and §4.6), until the attempt's ending stops both;
-//! 6. a Local proxy serves FD 3 until the channel ends or the attempt
-//!    watchdog closes it, and the unit is observed until its cgroup is empty
-//!    or the broker's escalation deadline `D + G` passes, which kills the unit;
-//!    systemd's `RuntimeMaxUSec` has stopped it at `D` already. A proxy
-//!    protocol failure kills the unit at once and keeps the evidence.
-//!
-//! Cancellation ([`AttemptCancel`]) is observed from step 5 on: before the
-//! release it kills the unit and fails with [`ExecuteError::Cancelled`]; after
-//! it, a stop of the unit is requested and the attempt ends
-//! [`AttemptEnding::Cancelled`], keeping its cgroup and network evidence for
-//! the terminal cleanup's bounded grace and escalation.
-//!
-//! Any failure after the unit was started terminates it. The result carries
-//! the evidence the later signed records need: the ordered NXT1 transcript
-//! digests for SPR1 and the proxy termination for the SAU1 terminal
-//! classification (#443 signs and classifies). Stopping the unit, unmounting
-//! the root, removing the attempt directory and deleting its intent follow in
-//! [`crate::finish_attempt`], through the cgroup this call returns.
-//!
-//! The unit host, the launcher barrier and the Local network are ports, so the
-//! composition is exercised without systemd, a launcher or a namespace.
-
 use std::error::Error;
 use std::future::Future;
 use std::io;
@@ -53,12 +6,10 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::future::{join, select, Either};
-use futures_util::TryFutureExt as _;
+use futures_util::future::{select, Either};
 use pos_reference::sandbox_provider_protocol::{
-    AttemptEvidenceProfile, CancelSource, LaunchFailure, LocalNetworkAdmission,
-    LocalNetworkTermination, NetworkCaptureStore, NetworkCaptureStoreError,
-    NetworkEndpointConnector, NetworkExchangePlan, NetworkExchangeTranscript,
+    CancelSource, LaunchFailure, LocalNetworkAdmission, LocalNetworkTermination,
+    NetworkCaptureStore, NetworkCaptureStoreError, NetworkExchangePlan, NetworkExchangeTranscript,
     ReplayedNetworkExchange, SandboxExecutionMode, SandboxProviderProtocolError, StartJobResult,
     WATCHDOG_GRACE_NS,
 };
@@ -86,12 +37,6 @@ const MIN_TERMINATION_CALL: Duration = Duration::from_secs(1);
 /// The most time a terminating host call is given, however long the attempt's
 /// watchdog. An abort is two such calls at worst.
 const MAX_TERMINATION_CALL: Duration = Duration::from_secs(10);
-
-/// How often the attempt cgroup is polled for emptiness.
-const CGROUP_EMPTY_POLL: Duration = Duration::from_millis(10);
-/// The time past its deadline that the last poll of the cgroup is given to read the stop-post
-/// control process, so a cgroup down to that helper alone is still judged empty.
-const HELD_READ_GRACE: Duration = Duration::from_millis(100);
 
 /// How long after the watchdog deadline `D` the broker escalates (ADR-069 R9
 /// §4.6.5, `G`): systemd's `RuntimeMaxUSec` stops the unit at `D`, so a kill
@@ -303,7 +248,7 @@ impl ModePlan {
 ///
 /// A request is sticky: every [`CancelSignal`] subscribed from this handle
 /// observes it, whenever it subscribed. Dropping the handle without a request
-/// never cancels. The first request's source is kept: it is TME1
+/// never cancels. The first request's source is kept: it is TME2
 /// `cancel-source` (ADR-069 R9 §4.6.1).
 #[derive(Debug)]
 pub struct AttemptCancel(watch::Sender<Option<CancelSource>>);
@@ -356,6 +301,37 @@ impl CancelSignal {
         self.0.borrow().is_some()
     }
 
+    pub(crate) async fn await_unless_requested<F: Future>(
+        &self,
+        future: F,
+    ) -> Result<F::Output, ()> {
+        tokio::select! {
+            biased;
+            () = self.clone().requested() => Err(()),
+            result = future => Ok(result),
+        }
+    }
+
+    pub(crate) async fn await_unless_cancelled_before_start<F: Future>(
+        &self,
+        future: F,
+    ) -> Option<F::Output> {
+        tokio::pin!(future);
+        let first_poll = std::future::poll_fn(|context| {
+            let requested = self.0.borrow();
+            if requested.is_some() {
+                std::task::Poll::Ready(None)
+            } else {
+                std::task::Poll::Ready(Some(future.as_mut().poll(context)))
+            }
+        })
+        .await?;
+        match first_poll {
+            std::task::Poll::Ready(output) => Some(output),
+            std::task::Poll::Pending => Some(future.await),
+        }
+    }
+
     /// Finish once cancellation is requested; never, if its handle was
     /// dropped without a request.
     pub(crate) async fn requested(mut self) {
@@ -381,7 +357,7 @@ pub struct ExecuteJob {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StartFailure {
     /// systemd's start-job result, once the job's `JobRemoved` was matched:
-    /// TME1 `start-job-result`. `None` when no result was observed, or
+    /// TME2 `start-job-result`. `None` when no result was observed, or
     /// systemd named one R9 does not know; that is missing evidence (owner
     /// reading G1, Redmine #443 journal 22723).
     pub job: Option<StartJobResult>,
@@ -390,7 +366,7 @@ pub struct StartFailure {
     pub readback: Option<Vec<SystemdTransientUnitReadback>>,
 }
 
-/// A unit start that was requested and not verified: TME1 progress 1 with
+/// A unit start that was requested and not verified: TME2 progress 1 with
 /// its `start-job-result`, and RQE1 status 2 or 3 with the requested
 /// properties (ADR-069 R9 §4.3).
 #[derive(Debug, thiserror::Error)]
@@ -431,11 +407,11 @@ pub enum ExecuteError {
     #[error("the attempt's output was already reserved")]
     OutputAlreadyReserved,
     /// The staging ledger refused the attempt's output reservation, so the
-    /// unit was not started (TME1 `launch-failure` 3 or 5, R10 §4.7).
+    /// unit was not started (TME2 `launch-failure` 3 or 5).
     #[error("the attempt's output reservation was refused")]
     OutputReservation(#[source] OutputReservationRefused),
     /// The adapter's standard channels could not be created, so the unit
-    /// was not started (TME1 `launch-failure` 4, R10 §4.1).
+    /// was not started (TME2 `launch-failure` 4).
     #[error("the adapter's standard channels could not be created")]
     StdioChannel(#[source] StdioChannelError),
     /// The authenticated limits cannot be enforced exactly on systemd.
@@ -472,7 +448,7 @@ pub enum ExecuteError {
     #[error("the attempt was cancelled before its release")]
     Cancelled,
     /// The clock could not report a time a pre-release record holds: the
-    /// admission's TME1 `input` or the baseline snapshot's `observed-at`.
+    /// admission's TME2 `input` or the baseline snapshot's `observed-at`.
     /// `ReleaseV1` was not sent, and the attempt is a provider fault with no
     /// response (ADR-069 R9 Amendment 1 change F).
     #[error("a pre-release time could not be read")]
@@ -506,7 +482,7 @@ pub enum ExecuteError {
 }
 
 impl ExecuteError {
-    /// TME1 `launch-failure` of an execution refused before its unit start
+    /// TME2 `launch-failure` of an execution refused before its unit start
     /// by the recheck immediately before it (1), for its output reservation
     /// (3 or 5) or its standard channels (4), ADR-069 R9 §4.6.1 and R10
     /// §4.7 and §4.1, whose unit could not be pinned (2, R9 §4.6.7), whose
@@ -635,6 +611,21 @@ pub struct ExecuteFailure<C, E = (), S = ()> {
     /// Why the attempt's Local network could not be removed, if it could
     /// not: the attempt's `cleanup.result` is then 1 (ADR-069 R14 N7).
     pub network_removal: Option<NetworkRemovalFailure>,
+    /// How the lifecycle must handle unit cleanup after this failure.
+    pub cleanup: ExecuteFailureCleanup,
+}
+
+/// Whether normal unit teardown is safe after an execution failure.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExecuteFailureCleanup {
+    /// Finish normal terminal cleanup.
+    #[default]
+    Finish,
+    /// Leave the unit and attached resources for restart reconciliation.
+    PreserveForReconciliation,
+    /// Preserve for reconciliation if cancellation is requested during
+    /// lifecycle cleanup.
+    PreserveForReconciliationIfCancelled,
 }
 
 /// How a released attempt ended.
@@ -644,23 +635,17 @@ pub enum AttemptEnding {
     CgroupEmpty,
     /// The watchdog expired; the unit was killed (acknowledged, not proven).
     WatchdogKilled,
-    /// The watchdog expired and the kill could not be issued.
-    WatchdogKillFailed,
     /// The Local proxy session ended in a protocol failure; the unit was
     /// killed (acknowledged, not proven) and the evidence kept for the
     /// classifier (#443).
     ProtocolFailureKilled,
-    /// The proxy session ended in a protocol failure and the kill could not be
-    /// issued.
-    ProtocolFailureKillFailed,
     /// Cancellation was requested after the release. A stop of the unit was
     /// requested (not proven): the terminal cleanup's bounded grace,
     /// escalation and emptiness proof follow through the retained cgroup.
     /// Cancellation outranks every other ending (ADR-069 §8).
     Cancelled {
-        /// `Some` when the watchdog also expired while the Local proxy was
-        /// being joined: whether its SIGKILL was acknowledged.
-        watchdog: Option<bool>,
+        /// Whether the watchdog also expired and its SIGKILL was acknowledged.
+        watchdog: bool,
     },
 }
 
@@ -756,107 +741,6 @@ struct Prepared<C> {
     channels: AdapterChannels,
 }
 
-/// Run one reserved, admitted attempt from its rechecked root to its end.
-///
-/// `recheck` rechecks, immediately before the unit starts, current authority
-/// and the attached root (ADR-087 section 2 step 7) and returns the only
-/// `RootDirectory` a unit may use. Production passes
-/// `|| root.recheck(&directory, &entry)` with the same entry and directory
-/// that built the job's [`AdmittedAttempt`]; the rechecked proof must retain
-/// that exact admitted context, so another root or authority is refused. The recheck
-/// consumes nothing and does not detach the mount when it fails, and neither
-/// does this function: the caller owns the `VerifiedRootMount`, and the
-/// attempt lifecycle (#442) detaches or drops it on every terminal path.
-///
-/// `recheck` blocks: it mounts, reads and verifies. The production barrier
-/// wraps its own recheck for the multi-thread runtime (owner decision on
-/// `block_in_place`, #441); a caller that passes a slow closure here stalls
-/// one worker until it returns.
-///
-/// After a watchdog expiry the unit is killed while the Local proxy thread is
-/// still being joined, so a slow connector cannot delay the kill. A proxy
-/// protocol failure kills the unit at once and keeps the session's evidence
-/// ([`AttemptEnding::ProtocolFailureKilled`]). If observing the cgroup fails
-/// after a Local session, the failure is returned without the session's
-/// transcripts.
-///
-/// The runtime must have its time and I/O drivers enabled: the adapter's
-/// standard channels are registered with the I/O driver.
-///
-/// All attempts reconstructed or cloned from the same prepared directory share
-/// one execution claim. It is consumed before preparing any execution resources
-/// and never reset by completion, refusal or cancellation. A retry must use a
-/// fresh admitted attempt and directory; neither an execution result nor a kill
-/// acknowledgement proves that the previous owner's resources are gone.
-///
-/// Dropping the returned future after the unit was submitted spawns a
-/// best-effort kill and stop of that unit on the current runtime, bounded like
-/// any other termination, so cancellation does not leave a released-looking
-/// unit running. A drop outside a runtime cannot spawn it; the lifecycle
-/// (#442) reconciles any unit left behind.
-///
-/// A Local network that could not be removed, on any path that dropped it,
-/// is returned as `network_removal` of the result, whether the execution
-/// completed or failed (ADR-069 R14 N7); a connector still owned when the
-/// execution returns counts as one that could not be removed.
-///
-/// # Errors
-/// An [`ExecuteFailure`] names the error and what is known of the unit. Any
-/// failure after the unit was submitted kills it. A failure after the cgroup
-/// was bound returns that cgroup, so the controller can prove it empty.
-pub async fn execute<H, B, N>(
-    host: &H,
-    barrier: &mut B,
-    network: &N,
-    job: ExecuteJob,
-    recheck: impl FnOnce() -> Result<CheckedRoot, ImageActivationError> + Send,
-) -> Result<AttemptExecution<H::Started, H::Cgroup, H::Evidence>, Failure<H>>
-where
-    H: UnitHost + Sync,
-    B: LaunchBarrier + Send,
-    N: LocalNetworkPort + Sync,
-{
-    std::future::ready(
-        job.attempt
-            .claim_execution()
-            .map_err(|error| ExecuteFailure {
-                network_removal: None,
-                error,
-                unit: UnitState::NotStarted,
-                cgroup: None,
-                evidence: None,
-                started: None,
-            }),
-    )
-    .and_then(|()| async move {
-        let mut guard = SubmissionGuard::new();
-        let report = RemovalReport::default();
-        let result = drive(host, barrier, network, job, recheck, &mut guard, &report).await;
-        guard.disarm();
-        // Every path that dropped the network has run by now (R14 N7).
-        with_removal(result, &report)
-    })
-    .await
-}
-
-/// `result`, with the first network removal failure of the execution.
-fn with_removal<S, C, E>(
-    result: Result<AttemptExecution<S, C, E>, ExecuteFailure<C, E, S>>,
-    report: &RemovalReport,
-) -> Result<AttemptExecution<S, C, E>, ExecuteFailure<C, E, S>> {
-    let network_removal = report.take();
-    match result {
-        Ok(execution) => Ok(AttemptExecution {
-            network_removal,
-            ..execution
-        }),
-        Err(failure) => Err(ExecuteFailure {
-            network_removal,
-            ..failure
-        }),
-    }
-}
-
 /// The failure of an execution over the host `H`.
 type Failure<H> =
     ExecuteFailure<<H as UnitHost>::Cgroup, <H as UnitHost>::Evidence, <H as UnitHost>::Started>;
@@ -892,92 +776,12 @@ struct ReleasedUnit<S, C, E, N> {
     channels: AdapterChannels,
 }
 
-#[derive(Clone, Copy)]
-struct PrepareUnit<'a> {
-    report: &'a RemovalReport,
-    profile: AttemptEvidenceProfile,
-}
-
 type Released<H, N> = ReleasedUnit<
     <H as UnitHost>::Started,
     <H as UnitHost>::Cgroup,
     <H as UnitHost>::Evidence,
     OwnedConnector<<N as LocalNetworkPort>::Connector>,
 >;
-
-async fn drive<H, B, N>(
-    host: &H,
-    barrier: &mut B,
-    network: &N,
-    job: ExecuteJob,
-    recheck: impl FnOnce() -> Result<CheckedRoot, ImageActivationError> + Send,
-    guard: &mut SubmissionGuard<H::Killer>,
-    report: &RemovalReport,
-) -> Result<AttemptExecution<H::Started, H::Cgroup, H::Evidence>, Failure<H>>
-where
-    H: UnitHost + Sync,
-    B: LaunchBarrier + Send,
-    N: LocalNetworkPort + Sync,
-{
-    let ReleasedUnit {
-        active,
-        started,
-        mut cgroup,
-        evidence,
-        bound,
-        store,
-        bounds,
-        cancel,
-        channels,
-    } = release_unit(
-        host,
-        barrier,
-        network,
-        job,
-        recheck,
-        guard,
-        PrepareUnit {
-            report,
-            profile: AttemptEvidenceProfile::Historical,
-        },
-    )
-    .await?;
-    let unit = active.unit_name();
-    // The feed and the capture run from the release to the attempt's ending.
-    let (ended, on_end) = watch::channel(None);
-    let supervision = async {
-        let supervised = supervise(host, unit, &mut cgroup, bound, store, bounds, cancel).await;
-        let ending = supervised.as_ref().ok().map(|(_, ending)| *ending);
-        let empty = observed_empty(host, unit, &mut cgroup, ending, bounds.call).await;
-        ended.send_replace(Some(empty));
-        supervised
-    };
-    let (supervised, adapter) = join(supervision, channels.run(on_end)).await;
-    let (network, finish) = match supervised {
-        Ok(supervised) => supervised,
-        Err(error) => {
-            let aborted = abort(
-                host,
-                unit,
-                Some(cgroup),
-                error,
-                Submission::Confirmed,
-                bounds,
-            );
-            return Err(reached(aborted.await, started, Some(evidence)));
-        }
-    };
-    Ok(AttemptExecution {
-        network_removal: None,
-        attempt_id: active.attempt_id(),
-        started,
-        cgroup,
-        ending: finish.ending(),
-        network,
-        evidence,
-        adapter,
-    })
-}
 
 async fn release_unit<H, B, N>(
     host: &H,
@@ -986,7 +790,7 @@ async fn release_unit<H, B, N>(
     job: ExecuteJob,
     recheck: impl FnOnce() -> Result<CheckedRoot, ImageActivationError> + Send,
     guard: &mut SubmissionGuard<H::Killer>,
-    prepare_unit: PrepareUnit<'_>,
+    report: &RemovalReport,
 ) -> Result<Released<H, N>, Failure<H>>
 where
     H: UnitHost + Sync,
@@ -994,13 +798,14 @@ where
     N: LocalNetworkPort + Sync,
 {
     let prepared =
-        prepare(barrier, network, job, recheck, prepare_unit).map_err(|error| ExecuteFailure {
+        prepare(barrier, network, job, recheck, report).map_err(|error| ExecuteFailure {
             network_removal: None,
             error,
             unit: UnitState::NotStarted,
             cgroup: None,
             evidence: None,
             started: None,
+            cleanup: ExecuteFailureCleanup::Finish,
         })?;
     let Prepared {
         attempt,
@@ -1056,8 +861,7 @@ where
 }
 
 /// Whether the clock reported every time a pre-release record holds: the
-/// admission's TME1 `input` and the baseline snapshot's `observed-at` (R9
-/// Amendment 1 change F).
+/// admission's TME2 `input` and the baseline snapshot's `observed-at`.
 fn pre_release_timed<H: UnitHost>(attempt: &AdmittedAttempt, evidence: &H::Evidence) -> bool {
     attempt.input_recorded() && H::evidence_timed(evidence)
 }
@@ -1209,6 +1013,7 @@ where
             cgroup: None,
             evidence: None,
             started: None,
+            cleanup: ExecuteFailureCleanup::Finish,
         });
     }
     let unit = attempt.unit_name();
@@ -1352,13 +1157,12 @@ fn prepare<B, N>(
     network: &N,
     job: ExecuteJob,
     recheck: impl FnOnce() -> Result<CheckedRoot, ImageActivationError>,
-    options: PrepareUnit<'_>,
+    report: &RemovalReport,
 ) -> Result<Prepared<OwnedConnector<N::Connector>>, ExecuteError>
 where
     B: LaunchBarrier,
     N: LocalNetworkPort,
 {
-    let PrepareUnit { report, profile } = options;
     let ExecuteJob {
         attempt,
         mode,
@@ -1417,7 +1221,6 @@ where
             inputs,
             attempt.system_call_filter(),
             &service_limits,
-            profile,
         ),
         watchdog: service_limits.watchdog(),
         attempt,
@@ -1491,247 +1294,6 @@ fn bind_planned<C>(planned: Planned<C>) -> Bound<C> {
     }
 }
 
-/// How the supervision of a released attempt ended.
-#[derive(Clone, Copy)]
-enum Finish {
-    /// The attempt's cgroup was observed empty before the watchdog expired.
-    Empty,
-    /// The watchdog expired; `killed` is whether SIGKILL was acknowledged.
-    Watchdog { killed: bool },
-    /// The proxy session ended in a protocol failure and the unit was killed.
-    ProtocolFailure { killed: bool },
-}
-
-impl Finish {
-    const fn ending(self) -> AttemptEnding {
-        match self {
-            Self::Empty => AttemptEnding::CgroupEmpty,
-            Self::Watchdog { killed: true } => AttemptEnding::WatchdogKilled,
-            Self::Watchdog { killed: false } => AttemptEnding::WatchdogKillFailed,
-            Self::ProtocolFailure { killed: true } => AttemptEnding::ProtocolFailureKilled,
-            Self::ProtocolFailure { killed: false } => AttemptEnding::ProtocolFailureKillFailed,
-        }
-    }
-}
-
-/// How a supervision ended: on its own, or by cancellation.
-#[derive(Clone, Copy)]
-enum Supervised {
-    /// The supervision finished without a cancellation.
-    Finished(Finish),
-    /// Cancellation was requested and a stop of the unit was requested;
-    /// whether a watchdog SIGKILL was acknowledged, if the watchdog expired.
-    Cancelled { watchdog: Option<bool> },
-}
-
-impl Supervised {
-    const fn ending(self) -> AttemptEnding {
-        match self {
-            Self::Finished(finish) => finish.ending(),
-            Self::Cancelled { watchdog } => AttemptEnding::Cancelled { watchdog },
-        }
-    }
-}
-
-/// Serve the Local proxy, if any, then observe the cgroup until it is empty or
-/// the watchdog expires. A watchdog expiry or a proxy protocol failure kills
-/// the unit; the network evidence is kept either way. Cancellation requests a
-/// stop of the unit and ends the supervision.
-async fn supervise<H, C>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    cgroup: &mut H::Cgroup,
-    bound: Bound<C>,
-    store: Arc<NetworkCaptureStore>,
-    bounds: Bounds,
-    cancel: CancelSignal,
-) -> Result<(NetworkEvidence, Supervised), ExecuteError>
-where
-    H: UnitHost + Sync,
-    C: NetworkEndpointConnector + Send + 'static,
-{
-    let evidence = match bound {
-        Bound::None => NetworkEvidence::None,
-        Bound::Replay(replayed) => NetworkEvidence::Replay(replayed),
-        Bound::Local(binding, connector) => {
-            let local = (*binding, connector);
-            return serve_local(host, unit, cgroup, local, store, bounds, cancel).await;
-        }
-    };
-    let finish = observe_unless_cancelled(host, unit, cgroup, bounds, cancel).await?;
-    Ok((evidence, finish))
-}
-
-/// Serve the Local proxy. At the watchdog the unit is killed while the proxy
-/// thread is still being joined, so a slow connector cannot delay the kill.
-/// Cancellation requests a stop of the unit, which closes the adapter's end
-/// of the channel, while the join continues until the session ends or the
-/// watchdog closes it; the session's evidence is kept.
-async fn serve_local<H, C>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    cgroup: &mut H::Cgroup,
-    (binding, connector): (BoundLocalProxy, C),
-    store: Arc<NetworkCaptureStore>,
-    bounds: Bounds,
-    cancel: CancelSignal,
-) -> Result<(NetworkEvidence, Supervised), ExecuteError>
-where
-    H: UnitHost + Sync,
-    C: NetworkEndpointConnector + Send + 'static,
-{
-    let serving = binding.serve_until_or(
-        connector,
-        store,
-        bounds.deadline,
-        sigkill_main(host, unit, bounds.call),
-    );
-    let ((served, expired), cancelled) =
-        stop_on_cancel(host, unit, bounds, cancel.clone(), serving).await;
-    let served = served.map_err(ExecuteError::from)?;
-    let ended = (served.session.termination(), expired, cancelled);
-    let finish = finish_local(host, unit, cgroup, ended, bounds, cancel).await?;
-    Ok((NetworkEvidence::Local(served), finish))
-}
-
-/// Await `serving` to its end; once cancellation is requested meanwhile,
-/// request a stop of the unit first. `true` when it was requested.
-async fn stop_on_cancel<H, T>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    bounds: Bounds,
-    cancel: CancelSignal,
-    serving: impl Future<Output = T>,
-) -> (T, bool)
-where
-    H: UnitHost + Sync,
-{
-    let stopping = async move {
-        cancel.requested().await;
-        request_stop(host, unit, bounds.call).await;
-    };
-    match select(std::pin::pin!(stopping), std::pin::pin!(serving)).await {
-        Either::Left(((), serving)) => (serving.await, true),
-        Either::Right((output, _)) => (output, false),
-    }
-}
-
-/// How a Local session's supervision ends, from how the session ended,
-/// whether the watchdog expired during the join and whether cancellation was
-/// requested; cancellation outranks every other ending.
-async fn finish_local<H>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    cgroup: &mut H::Cgroup,
-    (termination, expired, cancelled): (Option<LocalNetworkTermination>, Option<bool>, bool),
-    bounds: Bounds,
-    cancel: CancelSignal,
-) -> Result<Supervised, ExecuteError>
-where
-    H: UnitHost + Sync,
-{
-    let protocol_failure = termination == Some(LocalNetworkTermination::ProtocolFailure);
-    let finish = match expired {
-        watchdog if cancelled => return Ok(Supervised::Cancelled { watchdog }),
-        Some(killed) => {
-            // SIGKILL ran during the join.
-            finish_unacknowledged_kill(host, unit, Some(cgroup), killed, bounds.call).await;
-            Finish::Watchdog { killed }
-        }
-        None if protocol_failure => Finish::ProtocolFailure {
-            killed: kill_attempt(host, unit, cgroup, bounds.call).await,
-        },
-        None => return observe_unless_cancelled(host, unit, cgroup, bounds, cancel).await,
-    };
-    Ok(Supervised::Finished(finish))
-}
-
-/// Observe the cgroup until it is empty or the watchdog expires, unless
-/// cancellation is requested first: then request a stop of the unit instead.
-async fn observe_unless_cancelled<H>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    cgroup: &mut H::Cgroup,
-    bounds: Bounds,
-    cancel: CancelSignal,
-) -> Result<Supervised, ExecuteError>
-where
-    H: UnitHost + Sync,
-{
-    match unless(
-        cancel,
-        wait_cgroup_empty(host, unit, cgroup, bounds.deadline, false),
-    )
-    .await
-    {
-        None => {
-            request_stop(host, unit, bounds.call).await;
-            Ok(Supervised::Cancelled { watchdog: None })
-        }
-        Some(empty) => Ok(Supervised::Finished(
-            observe(host, unit, cgroup, bounds, empty?).await,
-        )),
-    }
-}
-
-/// An empty cgroup ends the attempt; at the watchdog the unit is killed.
-async fn observe<H>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    cgroup: &mut H::Cgroup,
-    bounds: Bounds,
-    empty: bool,
-) -> Finish
-where
-    H: UnitHost + Sync,
-{
-    if empty {
-        return Finish::Empty;
-    }
-    Finish::Watchdog {
-        killed: kill_attempt(host, unit, cgroup, bounds.call).await,
-    }
-}
-
-/// Whether the cgroup was observed empty at the attempt's ending, which lets
-/// the capture drain its channel (ADR-069 R10 §4.6 (E), m6).
-///
-/// Ending 0 observed it already. After an acknowledged kill (1, 3 and 6) or a
-/// requested stop (5) the cgroup is observed again until it is empty, at most
-/// for one termination call. An unacknowledged kill (2, 4 and 7) or a failed
-/// supervision (`None`) is never observed: its capture aborts.
-async fn observed_empty<H>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    cgroup: &mut H::Cgroup,
-    ending: Option<Supervised>,
-    call: Duration,
-) -> bool
-where
-    H: UnitHost + Sync,
-{
-    match ending.map(Supervised::ending) {
-        Some(AttemptEnding::CgroupEmpty) => true,
-        Some(
-            AttemptEnding::WatchdogKilled
-            | AttemptEnding::ProtocolFailureKilled
-            | AttemptEnding::Cancelled {
-                watchdog: None | Some(true),
-            },
-        ) => wait_cgroup_empty(host, unit, cgroup, Instant::now() + call, true)
-            .await
-            .unwrap_or(false),
-        None
-        | Some(
-            AttemptEnding::WatchdogKillFailed
-            | AttemptEnding::ProtocolFailureKillFailed
-            | AttemptEnding::Cancelled {
-                watchdog: Some(false),
-            },
-        ) => false,
-    }
-}
-
 /// Request a stop of the unit, bounded by `call`. The request proves nothing;
 /// the terminal cleanup stops the unit with grace and escalation and proves
 /// its cgroup empty.
@@ -1740,55 +1302,6 @@ where
     H: UnitHost + Sync,
 {
     within(call, async { host.stop(unit.clone()).await.ok() }).await;
-}
-
-/// The stop-post control process of the held unit; unreadable when the host does not answer by
-/// `deadline`.
-async fn held_process<H>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    deadline: Instant,
-) -> Option<NonZeroU32>
-where
-    H: UnitHost + Sync,
-{
-    until(deadline, host.control_pid(unit)).await.flatten()
-}
-
-/// Kill every process of the cgroup but the held one, when reaping and a helper holds the unit.
-fn reap_except<C: UnitCgroup>(cgroup: &mut C, held: Option<NonZeroU32>, reap: bool) {
-    if reap && held.is_some() {
-        cgroup.kill_except(held).ok();
-    }
-}
-
-/// Poll until the cgroup holds nothing but the unit's stop-post control process (`true`) or
-/// `deadline` passes (`false`). With `reap`, every other process is killed meanwhile.
-async fn wait_cgroup_empty<H>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    cgroup: &mut H::Cgroup,
-    deadline: Instant,
-    reap: bool,
-) -> Result<bool, ExecuteError>
-where
-    H: UnitHost + Sync,
-{
-    loop {
-        let held = held_process(host, unit, deadline + HELD_READ_GRACE).await;
-        if cgroup
-            .is_empty_except(held)
-            .map_err(|error| ExecuteError::Cgroup(Box::new(error)))?
-        {
-            return Ok(true);
-        }
-        reap_except(cgroup, held, reap);
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(false);
-        }
-        tokio::time::sleep(CGROUP_EMPTY_POLL.min(remaining)).await;
-    }
 }
 
 /// Terminate the unit after `error`, retaining any bound cgroup.
@@ -1815,6 +1328,7 @@ where
         cgroup,
         evidence: None,
         started: None,
+        cleanup: ExecuteFailureCleanup::Finish,
     }
 }
 
@@ -1856,41 +1370,18 @@ async fn finish_kill<H>(
     request_stop(host, unit, call).await;
 }
 
-/// SIGKILL the unit's main process at the watchdog or a protocol failure. The stop-post helper
-/// that keeps the cgroup for the terminal capture is the control process, so it survives. The
-/// unit's `KillSignal=SIGKILL` stop pass kills every other process the moment the main one ends,
-/// before the helper starts, and the wait that follows reaps anything that pass missed. The unit
-/// is stopped only when the kill was not acknowledged, and the cleanup then spares whatever
-/// helper holds the unit by reading it again.
-async fn kill_attempt<H>(
-    host: &H,
-    unit: &TransientServiceUnitName,
-    cgroup: &mut H::Cgroup,
-    call: Duration,
-) -> bool
-where
-    H: UnitHost + Sync,
-{
-    let killed = sigkill_main(host, unit, call).await;
-    finish_unacknowledged_kill(host, unit, Some(cgroup), killed, call).await;
-    killed
-}
-
 /// Clean up after a kill that was not acknowledged, sparing the stop-post helper that holds
 /// the unit.
 async fn finish_unacknowledged_kill<H>(
     host: &H,
     unit: &TransientServiceUnitName,
     cgroup: Option<&mut H::Cgroup>,
-    killed: bool,
     call: Duration,
 ) where
     H: UnitHost + Sync,
 {
-    if !killed {
-        let held = held_process(host, unit, Instant::now() + call).await;
-        finish_kill(host, unit, cgroup, held, call).await;
-    }
+    let held = within(call, host.control_pid(unit)).await.flatten();
+    finish_kill(host, unit, cgroup, held, call).await;
 }
 
 /// SIGKILL the unit, kill its cgroup when bound, then stop its job, each host

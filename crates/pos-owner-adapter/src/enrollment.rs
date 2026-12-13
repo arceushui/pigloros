@@ -458,7 +458,7 @@ fn with_row(
 /// # Errors
 /// Returns `DurableWrite` when the replacement fails or the read-back
 /// differs. The outcome may then be unconfirmed.
-fn write_ledger(
+pub(crate) fn write_ledger(
     lock: &SubjectEncryptorLock,
     ledger: &SubjectNonceLedgerV1,
 ) -> Result<(), OwnerError> {
@@ -471,7 +471,7 @@ fn write_ledger(
 }
 
 /// Read and strictly decode the SNL1 ledger, or `None`.
-fn read_ledger(lock: &SubjectEncryptorLock) -> Option<SubjectNonceLedgerV1> {
+pub(crate) fn read_ledger(lock: &SubjectEncryptorLock) -> Option<SubjectNonceLedgerV1> {
     lock.read_nonce_ledger_bytes()
         .ok()
         .and_then(|bytes| SubjectNonceLedgerV1::from_bytes(&bytes).ok())
