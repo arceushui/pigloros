@@ -1,7 +1,3 @@
-//! The on-demand Projection fold (ADR-141 §9, P25, P26, P28, D19, D22).
-//!
-//! Frozen vectors were computed outside this crate from the ADR-141 preimages.
-
 use std::sync::{Arc, Mutex};
 
 use pos_core::{Kind, SchemaVersion, WallTime};
@@ -22,7 +18,6 @@ const ENTITY_A: &str = "01J00000000000000000000001";
 const ENTITY_B: &str = "01J00000000000000000000002";
 const TIMELINE: &str = "01J00000000000000000000301";
 
-/// Projects `test.observation` Events; the State records the last `seq`.
 struct LastSeqReducer;
 
 impl Reducer for LastSeqReducer {
@@ -39,7 +34,6 @@ impl Reducer for LastSeqReducer {
     }
 }
 
-/// Records every Event type that reaches it.
 struct RecordingReducer(Arc<Mutex<Vec<String>>>);
 
 impl Reducer for RecordingReducer {
@@ -92,8 +86,6 @@ fn observation(entity: EntityId, seq: u64) -> Event {
     typed_event(entity, OBSERVATION, seq)
 }
 
-/// The three observations of the frozen cut: B, then A with a causation,
-/// then B again.
 fn golden_events() -> Vec<Event> {
     let entity_a = fixed_entity_id(ENTITY_A);
     let entity_b = fixed_entity_id(ENTITY_B);

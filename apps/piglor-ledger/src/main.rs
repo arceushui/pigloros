@@ -1,8 +1,3 @@
-//! `piglor-ledger` binary — thin dispatcher (ADR-017 / #110).
-//!
-//! All CLI logic and renderer code lives in the `piglor_ledger` library so
-//! downstream crates (#111, #113) can depend on it, and so tests can
-//! exercise the public API without spawning a process.
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
@@ -288,8 +283,6 @@ mod tests {
 
         Ok(())
     }
-
-    // ── helpers ──────────────────────────────────────────────────────────────
 
     #[cfg(unix)]
     fn bin_keygen(key_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
