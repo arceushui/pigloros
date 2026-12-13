@@ -1,19 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
-
-//!
-//! Exclusively owns event types `"eval.prediction"` and `"eval.outcome"`.
-//! Tracks predictions and outcomes in State, provides
-//! [`compute_report_from_events`] to produce a [`CalibrationReport`] from committed
-//! Events, and supplies [`EvalDerivationDriver`], the only appender of `eval.*`, which
-//! derives them from committed Persona prediction source Events.
-//!
-//! Every metric uses integer micro-units under the
-//! `pigloros.metric.binary-calibration` major 1 profile: committed `eval.*`
-//! Events map to an `MTI1` input ([`map_events_to_metric_input`]), which computes
-//! an `MTR1` result ([`MetricInputV1::compute`]). No metric uses floating-point
-//! arithmetic.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 mod derivation;
@@ -49,71 +36,44 @@ mod reducer;
 
 pub use reducer::EvalReducer;
 
-/// Event type for predictions.
 pub const EVENT_TYPE_PREDICTION: &str = "eval.prediction";
-/// Event type for outcomes.
 pub const EVENT_TYPE_OUTCOME: &str = "eval.outcome";
-/// Entity kind for eval targets.
 pub const ENTITY_KIND: &str = "eval-target";
 
-/// Errors from the eval plugin.
 #[derive(Debug, thiserror::Error)]
 pub enum EvalError {
-    /// CBOR payload could not be decoded.
     #[error("payload decode error: {0}")]
     Decode(String),
-    /// This artifact is unavailable as authoritative evaluator input.
     #[error("calibration artifact is unavailable for authoritative use")]
     ArtifactUnavailable,
-    /// The derivation configuration cannot admit one whole unit per pass.
     #[error("derivation budget must admit at least one whole prediction unit")]
     InvalidConfiguration,
-    /// The metric profile rejected the mapped input.
     #[error("metric input rejected: {0}")]
     Metric(#[from] MetricFailureV1),
-    /// A second `eval.outcome` event names an already resolved prediction.
     #[error("duplicate outcome at {coordinate}")]
-    DuplicateOutcome {
-        /// The `events/<i>` coordinate of the second outcome.
-        coordinate: String,
-    },
+    DuplicateOutcome { coordinate: String },
 }
 
-/// Payload for an `eval.prediction` event.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PredictionPayload {
-    /// Entity the prediction is about (string form for CBOR stability).
     pub entity_id: String,
-    /// Predicted probability in `[0.0, 1.0]`.
     pub predicted_prob: f64,
-    /// Stable id used to join with a later [`OutcomePayload`].
     pub prediction_id: String,
 }
 
-/// Provenance label of an `eval.outcome`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutcomeEvidenceV1 {
-    /// The ground truth came from the predicting Plugin's own source Event,
-    /// not from an independent observer. It is not independent outcome
-    /// evidence; it cannot stand in for an independent observer.
     PredictorSupplied,
 }
 
-/// Payload for an `eval.outcome` event.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutcomePayload {
-    /// Must match a prior [`PredictionPayload::prediction_id`].
     pub prediction_id: String,
-    /// Observed binary outcome.
     pub outcome: bool,
-    /// Provenance label. Derived outcomes are labelled predictor-supplied;
-    /// legacy outcomes carry no label and keep their exact encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<OutcomeEvidenceV1>,
 }
 
-/// Build an `eval.prediction` [`pos_core::EventDraft`].
-///
 /// # Panics
 /// Never panics; CBOR encoding of [`PredictionPayload`] is infallible.
 #[must_use]
@@ -139,8 +99,6 @@ pub fn draft_prediction(
     )
 }
 
-/// Build an `eval.outcome` [`pos_core::EventDraft`].
-///
 /// # Panics
 /// Never panics; CBOR encoding of [`OutcomePayload`] is infallible.
 #[must_use]
@@ -165,7 +123,6 @@ pub fn draft_outcome(
     )
 }
 
-/// Calibration harness plugin.
 pub struct EvalPlugin {
     id: PluginId,
 }
@@ -177,7 +134,6 @@ impl Default for EvalPlugin {
 }
 
 impl EvalPlugin {
-    /// Create a new `EvalPlugin`.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -195,15 +151,10 @@ impl Plugin for EvalPlugin {
         "eval"
     }
 
-    /// Version 0.2.0 added the derivation Driver; version 0.3.0 quarantines
-    /// bad eligible sources, so its pinned identity
-    /// never matches an earlier Eval pin.
     fn version(&self) -> &'static str {
         "0.3.0"
     }
 
-    /// Eval owns exactly `eval.prediction` and `eval.outcome` and supplies
-    /// [`EvalDerivationDriver`] and [`EvalReducer`].
     fn capability(&self) -> Capability {
         Capability {
             owned_event_types: vec![
@@ -238,7 +189,6 @@ impl InstalledPluginFactoryV1 for EvalPlugin {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-
     trait TestValueExt<T> {
         fn test_ok(self) -> T;
     }

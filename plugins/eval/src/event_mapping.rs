@@ -1,6 +1,3 @@
-//! ADR-062 Revision 7 section 4.4: the deterministic mapping from a committed, authorized
-//! `eval.*` Event sequence to `MTI1`, and the [`CalibrationReport`] built from its `MTR1`.
-
 use std::collections::BTreeMap;
 
 use pos_core::{
@@ -17,44 +14,28 @@ use crate::{
     EVENT_TYPE_PREDICTION,
 };
 
-/// The host's ADR-060 classification of one committed `eval.*` Event.
-///
-/// A withheld Event still names its prediction, so its record exists; nothing withheld is
-/// scored or reconstructed.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum EvalEvidenceV1 {
-    /// The Event may be used as authoritative evaluator input.
     Available,
-    /// The Event's protected view is redacted.
     Redacted,
-    /// The Event's evidence is missing.
     Unavailable,
 }
 
-/// The `MTI1` input mapped from an Event sequence, with its mapping diagnostic.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvalMetricMappingV1 {
-    /// One record per `eval.prediction`, in canonical order.
     pub input: MetricInputV1,
-    /// Outcomes that name no prediction. They are not part of the input.
     pub orphan_outcomes: u64,
 }
 
-/// Calibration report built from one `MTR1` result.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CalibrationReport {
-    /// Replay evidence retained for the report and its required inputs.
     pub replay_claim: ErasureReplayClaimV1,
-    /// Redaction state: the `MTR1` state, weakened by the host's artifact evaluation.
     pub redaction_state: ArtifactRedactionStateV1,
-    /// The authoritative metric result in micro-units, or `InsufficientSamples`.
     pub result: MetricResultV1,
-    /// Outcomes that named no prediction (a mapping diagnostic, not a metric).
     pub orphan_outcomes: u64,
 }
 
 impl CalibrationReport {
-    /// Consume the host-owned artifact evaluation without strengthening this report.
     pub const fn apply_artifact_evaluation(&mut self, evaluation: &ReplayClaimEvaluationV1) {
         self.replay_claim = self.replay_claim.weakened_to(evaluation.replay_claim());
         self.redaction_state = self
@@ -85,18 +66,6 @@ struct ResolvedOutcome {
     evidence: EvalEvidenceV1,
 }
 
-/// Map a committed `eval.*` Event sequence to `MTI1` (section 4.4).
-///
-/// Each `eval.prediction` becomes one record. A prediction without outcome is Pending; one
-/// whose prediction or outcome Event `evidence` classifies as withheld is Redacted, or
-/// Unavailable when either is Unavailable. A withheld prediction yields its record from its
-/// identifiers only: its probability is never read, and its record carries 0. An available
-/// prediction's `predicted_prob` is quantized from its binary64 bit pattern with no clamping.
-///
-/// The Events are walked in Timeline Order, and the fields of one Event in `MTI1` record
-/// field-index order (section 4.2): `prediction_id` and its uniqueness, then `entity_id`,
-/// then the probability. The first failure wins.
-///
 /// # Errors
 /// Returns [`EvalError::Decode`] for an undecodable payload; [`EvalError::Metric`] at
 /// `events/<i>` with `InvalidIdentifier` for an identifier outside 1..=64 bytes,
@@ -238,14 +207,6 @@ fn state(prediction: EvalEvidenceV1, outcome: Option<ResolvedOutcome>) -> Metric
     }
 }
 
-/// Compute a [`CalibrationReport`] from an authorized, committed Event sequence, for
-/// example the source prefix folded through one Projection cut.
-///
-/// The ADR-060 authoritative-use check of the report artifact runs before any Event is
-/// decoded. `evidence` is the host's ADR-060 classification of each Event, and
-/// `minimum_scored_records` is the caller's declared minimum: fewer scored records is
-/// `InsufficientSamples`.
-///
 /// # Errors
 /// Returns [`EvalError::ArtifactUnavailable`] when the report closure is not
 /// authoritative, or a mapping error of [`map_events_to_metric_input`].
