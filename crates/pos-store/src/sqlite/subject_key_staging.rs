@@ -415,6 +415,23 @@ impl Drop for SnapshotGuard<'_> {
     }
 }
 
+/// Split `rows` into the own records the registry does not hold (candidates)
+/// and every other record (settled).
+fn split_staged_rows(
+    registry: &KeyRegistryStateV1,
+    bound: &[u8],
+    rows: Vec<StagedRowV1>,
+) -> (Vec<StagedRowV1>, Vec<StagedRowV1>) {
+    rows.into_iter()
+        .partition(|row| is_unregistered_own(registry, bound, row))
+}
+
+fn is_unregistered_own(registry: &KeyRegistryStateV1, bound: &[u8], row: &StagedRowV1) -> bool {
+    row.record.store_file_id == bound
+        && lifecycle_in(registry, identity_of(row.owner, row.record.epoch))
+            == SubjectKeyLifecycleV1::Absent
+}
+
 /// The records of `rows` whose recorded root Timeline carries no B6 row. An
 /// unreadable or malformed row fences the Timeline too.
 fn unfenced_records(conn: &Connection, rows: Vec<StagedRowV1>) -> Vec<SubjectKeyStagingRecordV1> {
@@ -794,23 +811,21 @@ impl SqliteStore {
         bound: &[u8],
     ) -> Result<Vec<SubjectKeyStagingRecordV1>, CoreError> {
         read_staging_rows(&self.conn).and_then(|rows| {
-            let (candidates, settled): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
-                row.record.store_file_id == bound
-                    && lifecycle_in(registry, identity_of(row.owner, row.record.epoch))
-                        == SubjectKeyLifecycleV1::Absent
-            });
-            settled
-                .iter()
-                .try_for_each(|row| {
-                    delete_record(
-                        &self.conn,
-                        &row.record.owner_id,
-                        row.stored_epoch,
-                        &row.record.store_file_id,
-                    )
-                    .map(|_| ())
-                })
+            let (candidates, settled) = split_staged_rows(registry, bound, rows);
+            self.delete_staged_rows(&settled)
                 .map(|()| unfenced_records(&self.conn, candidates))
+        })
+    }
+
+    fn delete_staged_rows(&self, rows: &[StagedRowV1]) -> Result<(), CoreError> {
+        rows.iter().try_for_each(|row| {
+            delete_record(
+                &self.conn,
+                &row.record.owner_id,
+                row.stored_epoch,
+                &row.record.store_file_id,
+            )
+            .map(drop)
         })
     }
 

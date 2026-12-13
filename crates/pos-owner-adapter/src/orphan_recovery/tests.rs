@@ -1,3 +1,4 @@
+#![cfg(any(test, feature = "test-support"))]
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
