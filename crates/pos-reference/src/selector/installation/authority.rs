@@ -453,6 +453,70 @@ mod tests {
     }
 
     #[test]
+    fn a_re_admission_keeps_its_own_failure() -> TestResult {
+        let admitted = bootstrap()?.admit_provider()?;
+        assert_eq!(
+            admitted
+                .current_with(|| Err(InstallationError::Io))
+                .map(drop),
+            Err(InstallationError::Io)
+        );
+        assert_eq!(
+            admitted
+                .current_with(|| admitted_state()
+                    .map(|state| state.with_installation_digest([2; 32]))
+                    .map_err(|_| InstallationError::Io))
+                .map(drop),
+            Err(InstallationError::ArtifactInvalid)
+        );
+        admitted.current_with(|| admitted_state().map_err(|_| InstallationError::Io))?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_ask_after_a_change_is_served_by_a_run_that_sees_it() -> TestResult {
+        use crate::selector::installation::tests::updates::UpdateFixture;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let fixture = &UpdateFixture::new()?;
+        let admitted = &fixture.admitted()?;
+        let rejoin = move || {
+            admitted
+                .current
+                .ask_with(|| admitted.current_with(|| fixture.installed()))
+        };
+        std::thread::scope(|scope| -> TestResult {
+            let (started, starts) = channel();
+            let (release, released) = channel::<()>();
+            // A run that read the installation before the change is in flight.
+            let first = scope.spawn(move || {
+                admitted.current.ask_with(|| {
+                    admitted.current_with(|| {
+                        let state = fixture.installed();
+                        let _started = started.send(());
+                        let _released = released.recv();
+                        state
+                    })
+                })
+            });
+            starts.recv_timeout(Duration::from_mins(1))?;
+            // SIR1 is now pending, so any open made from here on refuses.
+            fixture.commit_live_update()?;
+            let second = scope.spawn(rejoin);
+            release.send(())?;
+            assert!(first.join().map_err(|_| "the first ask unwound")?.is_ok());
+            assert!(second
+                .join()
+                .map_err(|_| "the second ask unwound")?
+                .is_err());
+            Ok(())
+        })?;
+        assert!(rejoin().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn the_admitted_provider_keeps_the_exact_installed_spm1() -> TestResult {
         let admitted = bootstrap()?.admit_provider()?;
         let decoded =

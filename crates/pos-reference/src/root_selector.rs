@@ -4171,7 +4171,18 @@ mod tests {
         let installed = materialize_root_selector_state(root)?;
         let request = request_for(&installed)?.to_canonical_cbor()?;
         let snapshot = ProviderImageSnapshot::open(&request)?;
-        snapshot.admit_held_image()?;
+        let admission = snapshot.admit_held_image()?;
+        // Concurrent joins and rechecks on one retained admission all pass.
+        let passed = std::thread::scope(|scope| {
+            let joins = [(); 4].map(|()| scope.spawn(|| snapshot.admit_held_image().is_ok()));
+            let rechecks = [(); 4].map(|()| scope.spawn(|| admission.recheck_authority().is_ok()));
+            joins
+                .into_iter()
+                .chain(rechecks)
+                .all(|check| check.join().unwrap_or(false))
+        });
+        assert!(passed);
+        drop(admission);
 
         // Pending SIR1: the selector committed an update before sending RCU1.
         let update = UpdateFixture::at(root)?;

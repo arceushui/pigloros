@@ -284,12 +284,13 @@ impl ProviderImageSnapshot {
     /// call (shared with concurrent checks on the same retained admission): a
     /// pending SIR1 update rejects, its `installation-digest` must be the
     /// retained one, and its authenticated APT1/TRS1/RVS1 and provider records
-    /// must still be the exact authority this snapshot's SPX1 named. The selector commits SIR1
-    /// before sending any RCU1 and removes it only after installing the
-    /// successor SIC1, so at the instants checked a committed newer revocation
-    /// is either pending or installed, and both reject. The same retained image,
-    /// GPT, executable, EROFS root, verity superblock, root-verity-sig JSON and
-    /// CMS proof are then rechecked at fresh host time.
+    /// must still be the exact authority this snapshot's SPX1 named. The
+    /// selector commits SIR1 before sending any RCU1 and removes it only after
+    /// installing the successor SIC1, so at the instants checked a committed
+    /// newer revocation is either pending or installed, and both reject. The
+    /// same retained image, GPT, executable, EROFS root, verity superblock,
+    /// root-verity-sig JSON and CMS proof are then rechecked at fresh host
+    /// time.
     ///
     /// This is a point-in-time check against installed selector heads, not a
     /// provider-held RVS1 floor or attempt reservation. A revocation committed
@@ -446,8 +447,9 @@ impl<'snapshot> HeldImageAdmission<'snapshot> {
     /// call (shared with concurrent checks on the same retained admission): a
     /// pending SIR1 update rejects, its `installation-digest` must be the
     /// retained one, and the installed APT1, TRS1, RVS1 and provider records
-    /// must still be the exact authority the request named. Because every digest binds its
-    /// epoch, success returns the same authority that was admitted.
+    /// must still be the exact authority the request named. Because every
+    /// digest binds its epoch, success returns the same authority that was
+    /// admitted.
     ///
     /// # Errors
     /// Rejects pending recovery and any stale or substituted authority.
@@ -1293,6 +1295,25 @@ pub mod tests {
             admission.recheck_with(rejoin(&snapshot, changed)),
             Err(InstallationError::ArtifactInvalid)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_the_retained_authority_refuses_asks_for_no_re_admission() -> TestResult {
+        let admitted = admitted_state()?
+            .authenticate_bootstrap()?
+            .admit_provider()?;
+        let mut request = request_fixture()?;
+        request.authority.apt1_digest = [9; 32];
+        let mut asked = 0;
+        assert!(
+            ProviderImageSnapshot::join_authority(&admitted, &request, || {
+                asked += 1;
+                admitted.current_with(current)
+            })
+            .is_err()
+        );
+        assert_eq!(asked, 0);
         Ok(())
     }
 

@@ -15,7 +15,7 @@ fn until(mut ready: impl FnMut() -> bool) -> TestResult {
         if Instant::now() > deadline {
             return Err("the coalescer did not reach the expected state".into());
         }
-        thread::yield_now();
+        thread::sleep(Duration::from_millis(1));
     }
     Ok(())
 }
@@ -66,7 +66,7 @@ fn asks_during_a_run_share_exactly_one_next_run_and_never_the_running_one() -> T
         let (started, starts) = channel();
         let (release, released) = channel();
         let first = scope.spawn(move || coalescer.ask_with(blocking(started, released, 1_u32)));
-        starts.recv()?;
+        starts.recv_timeout(Duration::from_mins(1))?;
         let asks: Vec<_> = (0..3)
             .map(|_| {
                 scope.spawn(move || {
@@ -101,13 +101,13 @@ fn an_ask_during_the_queued_runs_own_run_queues_a_further_run() -> TestResult {
             let started = started.clone();
             move || coalescer.ask_with(blocking(started, first_released, 1_u8))
         });
-        starts.recv()?;
+        starts.recv_timeout(Duration::from_mins(1))?;
         let second =
             scope.spawn(move || coalescer.ask_with(blocking(started, second_released, 2_u8)));
         until(|| queued_waiters(coalescer) == 1)?;
         release_first.send(())?;
         // The queued run has started: a new ask may not share it.
-        starts.recv()?;
+        starts.recv_timeout(Duration::from_mins(1))?;
         let third = scope.spawn(move || coalescer.ask_with(|| 3_u8));
         until(|| queued_waiters(coalescer) == 1)?;
         release_second.send(())?;
@@ -122,23 +122,27 @@ fn an_ask_during_the_queued_runs_own_run_queues_a_further_run() -> TestResult {
 
 #[test]
 fn a_failed_run_fails_every_ask_it_serves_and_no_later_ask() -> TestResult {
-    let coalescer: &Coalescer<Result<u8, u8>> = &Coalescer::new();
+    let coalescer: &Coalescer<Result<u8, usize>> = &Coalescer::new();
+    let runs = &AtomicUsize::new(0);
+    // Each computation fails with its own number, so a shared failure shows.
+    let fail = move || Err(runs.fetch_add(1, Ordering::SeqCst));
     thread::scope(|scope| -> TestResult {
         let (started, starts) = channel();
         let (release, released) = channel();
         let first = scope.spawn(move || coalescer.ask_with(blocking(started, released, Ok(1))));
-        starts.recv()?;
-        let asks: Vec<_> = (0..2)
-            .map(|_| scope.spawn(move || coalescer.ask_with(|| Err(7))))
-            .collect();
+        starts.recv_timeout(Duration::from_mins(1))?;
+        let (one, other) = (
+            scope.spawn(move || coalescer.ask_with(fail)),
+            scope.spawn(move || coalescer.ask_with(fail)),
+        );
         until(|| queued_waiters(coalescer) == 2)?;
         release.send(())?;
         assert_eq!(first.join().map_err(|_| "unwound")?, Ok(1));
-        for ask in asks {
-            assert_eq!(ask.join().map_err(|_| "unwound")?, Err(7));
-        }
+        assert_eq!(one.join().map_err(|_| "unwound")?, Err(0));
+        assert_eq!(other.join().map_err(|_| "unwound")?, Err(0));
         Ok(())
     })?;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(coalescer.ask_with(|| Ok(3)), Ok(3));
     assert!(idle(coalescer));
     Ok(())
@@ -156,6 +160,37 @@ fn an_unwound_run_without_waiters_leaves_the_coalescer_idle() {
 }
 
 #[test]
+fn an_unwound_running_run_leaves_its_queued_waiters_to_their_own_run() -> TestResult {
+    let coalescer = &Coalescer::new();
+    thread::scope(|scope| -> TestResult {
+        let (started, starts) = channel();
+        let (release, released) = channel::<()>();
+        let first = scope.spawn(move || {
+            catch_unwind(AssertUnwindSafe(|| {
+                coalescer.ask_with(move || -> u8 {
+                    let _started = started.send(());
+                    let _released = released.recv();
+                    resume_unwind(Box::new(()))
+                })
+            }))
+        });
+        starts.recv_timeout(Duration::from_mins(1))?;
+        let (one, other) = (
+            scope.spawn(move || coalescer.ask_with(|| 6_u8)),
+            scope.spawn(move || coalescer.ask_with(|| 6_u8)),
+        );
+        until(|| queued_waiters(coalescer) == 2)?;
+        release.send(())?;
+        assert!(first.join().map_err(|_| "the catch unwound")?.is_err());
+        assert_eq!(one.join().map_err(|_| "unwound")?, 6);
+        assert_eq!(other.join().map_err(|_| "unwound")?, 6);
+        Ok(())
+    })?;
+    assert!(idle(coalescer));
+    Ok(())
+}
+
+#[test]
 fn the_waiters_of_an_unwound_claimed_run_are_served_by_a_fresh_run() -> TestResult {
     let coalescer = &Coalescer::new();
     let computed = &AtomicUsize::new(0);
@@ -170,7 +205,7 @@ fn the_waiters_of_an_unwound_claimed_run_are_served_by_a_fresh_run() -> TestResu
         let (started, starts) = channel();
         let (release, released) = channel();
         let first = scope.spawn(move || coalescer.ask_with(blocking(started, released, 1_u8)));
-        starts.recv()?;
+        starts.recv_timeout(Duration::from_mins(1))?;
         let ask = move || catch_unwind(AssertUnwindSafe(|| coalescer.ask_with(compute)));
         let (one, other) = (scope.spawn(ask), scope.spawn(ask));
         until(|| queued_waiters(coalescer) == 2)?;
@@ -199,7 +234,7 @@ fn an_unwound_claimed_run_with_no_other_waiter_is_released() -> TestResult {
         let (started, starts) = channel();
         let (release, released) = channel();
         let first = scope.spawn(move || coalescer.ask_with(blocking(started, released, 1_u8)));
-        starts.recv()?;
+        starts.recv_timeout(Duration::from_mins(1))?;
         let claimer = scope.spawn(move || {
             catch_unwind(AssertUnwindSafe(|| {
                 coalescer.ask_with(|| -> u8 { resume_unwind(Box::new(())) })
