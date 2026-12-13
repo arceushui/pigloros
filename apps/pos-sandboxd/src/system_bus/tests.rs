@@ -997,12 +997,9 @@ async fn qualified_start_submits_and_records_the_exact_stop_post_properties(
     let (transport, _server) =
         transport(Arc::clone(&observed), ManagerBehavior::default(), service).await?;
     let name = TransientServiceUnitName::from_attempt_id([0x42; 16])?;
-    let request = request_for_profile(
-        LaunchMode::Local {
-            host_service: descriptor()?,
-        },
-        AttemptEvidenceProfile::SystemdTerminalHold,
-    )?;
+    let request = request(LaunchMode::Local {
+        host_service: descriptor()?,
+    })?;
     let started = transport.start(name, request).await?;
     let call = observed
         .lock()
@@ -1027,8 +1024,7 @@ async fn qualified_start_submits_and_records_the_exact_stop_post_properties(
         ["a(sasb)", "t"]
     );
     let rqe1 = started.requested_configuration_evidence([0x42; 16], [0x61; 32])?;
-    let decoded =
-        RequestedConfigurationEvidence::from_systemd_canonical_cbor(rqe1.canonical_bytes())?;
+    let decoded = RequestedConfigurationEvidence::from_canonical_cbor(rqe1.canonical_bytes())?;
     assert_eq!(decoded, rqe1);
     for properties in [&decoded.fields().requested, &decoded.fields().readback] {
         let properties = properties.as_ref().ok_or("missing verified properties")?;
@@ -1104,7 +1100,6 @@ async fn qualified_execution_keeps_an_unverified_start_without_releasing(
         &transport,
         &crate::FailClosedLocalNetwork,
         Arc::clone(&capture_store),
-        AttemptEvidenceProfile::SystemdTerminalHold,
     );
     let job = |attempt| ExecuteJob {
         attempt,
@@ -1240,8 +1235,6 @@ async fn completed_unit_lookup_failure_is_classified() -> Result<(), Box<dyn Err
 
 #[tokio::test]
 async fn every_non_successful_job_result_fails_closed() -> Result<(), Box<dyn Error>> {
-    // Each result is its TME1 `start-job-result`; one R9 does not name is
-    // none (owner reading G1, Redmine #443 journal 22723).
     let cases = [
         (
             "canceled",
@@ -1345,12 +1338,9 @@ async fn unequal_typed_property_readback_fails_closed() -> Result<(), Box<dyn Er
     let error = transport
         .start(
             TransientServiceUnitName::from_attempt_id([0x04; 16])?,
-            request_for_profile(
-                LaunchMode::Local {
-                    host_service: descriptor()?,
-                },
-                AttemptEvidenceProfile::Historical,
-            )?,
+            request(LaunchMode::Local {
+                host_service: descriptor()?,
+            })?,
         )
         .await
         .err()
@@ -1367,19 +1357,15 @@ async fn unequal_typed_property_readback_fails_closed() -> Result<(), Box<dyn Er
     assert_eq!(observed.job, Some(StartJobResult::Done));
     let readback = observed.readback.ok_or("no rejected readback")?;
     assert!(!readback.is_empty());
-    let requested = request_for_profile(
-        LaunchMode::Local {
-            host_service: descriptor()?,
-        },
-        AttemptEvidenceProfile::Historical,
-    )?
+    let requested = request(LaunchMode::Local {
+        host_service: descriptor()?,
+    })?
     .requested_configuration();
     let evidence = crate::unverified_requested_configuration(
         [0x04; 16],
         [0x05; 32],
         &requested,
         Some(&readback),
-        AttemptEvidenceProfile::Historical,
     )?;
     assert_eq!(
         evidence.fields().status,
@@ -1574,8 +1560,6 @@ async fn stop_job_ignores_canceled_start_and_matches_stop() -> Result<(), Box<dy
 
 #[tokio::test]
 async fn stop_job_rejects_every_non_done_result() -> Result<(), Box<dyn Error>> {
-    // Each result is its TME1 `start-job-result`; one R9 does not name is
-    // none (owner reading G1, Redmine #443 journal 22723).
     let cases = [
         (
             "canceled",
@@ -1900,7 +1884,6 @@ async fn exact_service_cgroup_is_reverse_mapped_and_kernel_observed() -> Result<
         )
         .await?;
     assert_eq!(reads.load(Ordering::SeqCst), reads_before_binding + 2);
-    // TME1 `unit` names the invocation whose cgroup was bound.
     assert_eq!(bound.invocation_id(), Some([0x11; 16]));
     assert_eq!(bound.control_group(), CONTROL_GROUP_PATH);
     assert_eq!(
@@ -2280,13 +2263,6 @@ fn expected_system_call_filter() -> Result<Vec<String>, Box<dyn Error>> {
 }
 
 fn request(mode: LaunchMode) -> Result<TransientUnitRequest, Box<dyn Error>> {
-    request_for_profile(mode, AttemptEvidenceProfile::SystemdTerminalHold)
-}
-
-fn request_for_profile(
-    mode: LaunchMode,
-    profile: AttemptEvidenceProfile,
-) -> Result<TransientUnitRequest, Box<dyn Error>> {
     let authority = SandboxSyscallSetV1::from_canonical_cbor(X86_64)?;
     let filter = SystemCallFilter::from_selected_record(
         X86_64,
@@ -2304,9 +2280,7 @@ fn request_for_profile(
         crate::UnitStdio::for_test()?,
     );
     let limits = SystemdServiceLimits::from_effective_limits(&complete_effective_limits())?;
-    Ok(TransientUnitRequest::compile(
-        inputs, filter, &limits, profile,
-    ))
+    Ok(TransientUnitRequest::compile(inputs, filter, &limits))
 }
 
 fn complete_effective_limits() -> Vec<SandboxLimit> {
