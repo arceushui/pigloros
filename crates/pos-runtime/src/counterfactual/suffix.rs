@@ -656,8 +656,8 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
             + FactualPrefixReadPortV1
             + CounterfactualDependencyReadPortV1,
     {
-        self.recompute_dispatch(request, u64::MAX, stager, resolver)?
-            .seal()
+        self.recompute_dispatch(request, u64::MAX, stager, resolver)
+            .and_then(ConcludedV1::seal)
     }
 
     /// [`Self::recompute_suffix`] limited to `tick_budget` Ticks committed by
@@ -691,8 +691,8 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
             + FactualPrefixReadPortV1
             + CounterfactualDependencyReadPortV1,
     {
-        self.recompute_dispatch(request, tick_budget.get(), stager, resolver)?
-            .step()
+        self.recompute_dispatch(request, tick_budget.get(), stager, resolver)
+            .and_then(ConcludedV1::step)
     }
 
     /// Select the seam the Fork's declared append authority appends through,
