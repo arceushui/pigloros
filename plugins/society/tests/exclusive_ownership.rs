@@ -1,7 +1,3 @@
-//! ADR-024 Revision 1 Decision 2 (user answer 2): the latent
-//! `society.signal` overlap (for example the moat proof's own Society Plugin)
-//! fails closed when composed with `SocietyPlugin`, whichever registers first.
-
 use pos_core::{Capability, Kind, Plugin, PluginId};
 use pos_plugin_society::{SocietyPlugin, SocietyReducer, EVENT_TYPE_SIGNAL};
 use pos_runtime::{PluginCompositionErrorV1, PluginRegistry, RuntimeError};
