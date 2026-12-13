@@ -2664,3 +2664,17 @@ fn a_failed_cgroup_kill_leaves_the_unit_kill_failed() {
     );
     assert_eq!(unit_state_after_kill(&refused, true), UnitState::KillFailed);
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_settle_step_report_names_the_unit_step_outcome_and_time_left() {
+    let past = Instant::now();
+    assert_eq!(
+        settle_step_report("attempt.service", "network", past, true),
+        "terminal-capture timing: unit attempt.service settle network ok=true remaining 0ns"
+    );
+    assert_eq!(
+        settle_step_report("attempt.service", "unpin", past, false),
+        "terminal-capture timing: unit attempt.service settle unpin ok=false remaining 0ns"
+    );
+}
