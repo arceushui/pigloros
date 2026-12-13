@@ -302,6 +302,10 @@ pub enum PluginCompositionErrorV1 {
     /// type. The error names the first such subscription.
     #[error("cursor-based Driver subscribes to consent-sensitive Event type '{event_type}'")]
     CursorSubscriptionToConsentSensitiveType { event_type: String },
+    /// A Driver declares more Intervention targets than the bound, a field
+    /// over the byte bound, or the same target twice.
+    #[error("Driver declares invalid Intervention targets")]
+    InvalidInterventionTargets,
     #[error("required Plugin implementation {plugin_id} is not registered")]
     MissingImplementation { plugin_id: PluginId },
     #[error("required Plugin implementation {plugin_id} was not registered through a pinned seam")]
