@@ -254,12 +254,17 @@ pub(crate) fn open_attached(path: &Path) -> TestResult<SqliteStore> {
     Ok(store)
 }
 
-fn open_new(path: &Path, registry: bool) -> TestResult<SqliteStore> {
-    let mut store = open_plain(path)?;
-    bind_open_gate(&mut store)?;
+fn save_registry_if(store: &mut SqliteStore, registry: bool) -> TestResult {
     if registry {
         store.save_key_registry(&KeyRegistryStateV1::new())?;
     }
+    Ok(())
+}
+
+fn open_new(path: &Path, registry: bool) -> TestResult<SqliteStore> {
+    let mut store = open_plain(path)?;
+    bind_open_gate(&mut store)?;
+    save_registry_if(&mut store, registry)?;
     Ok(store)
 }
 

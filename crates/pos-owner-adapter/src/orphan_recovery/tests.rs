@@ -128,6 +128,18 @@ fn guarded_commit(
         .map_err(|_| "guard")
 }
 
+fn stage_record_at(
+    store: &mut QualifiedSqliteStoreV1,
+    owner_id: &str,
+    epoch: u64,
+    root: TimelineId,
+) -> TestResult {
+    let committed = store
+        .guarded(|binding| commit_key_staging_record(binding, owner_id, epoch, root))
+        .map_err(|_| "guard")?;
+    Ok(committed?)
+}
+
 fn stage_record(store: &mut QualifiedSqliteStoreV1, owner_id: &str, epoch: u64) -> TestResult {
     Ok(guarded_commit(store, owner_id, epoch)??)
 }
@@ -238,35 +250,41 @@ impl World {
         }
     }
 
-    /// Close the root, run `sql` over the closed store, and compose again.
-    fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
+    fn raw_connection(&self) -> TestResult<rusqlite::Connection> {
+        let connection = rusqlite::Connection::open(self.database.path().join(MAIN))?;
+        connection.busy_timeout(std::time::Duration::from_millis(200))?;
+        Ok(connection)
+    }
+
+    fn close_roots(&mut self) -> TestResult {
         for root in std::mem::take(&mut self.root.0) {
             root.close()?;
         }
-        rusqlite::Connection::open(self.database.path().join(MAIN))?.execute_batch(sql)?;
-        let composed = OwnerRootV1::compose(&self.paths());
-        Ok(match composed {
-            Ok(root) => {
-                self.root.0.push(root);
-                None
-            }
-            Err(error) => Some(error),
-        })
+        Ok(())
+    }
+
+    /// Compose again, keeping the root when it composes.
+    fn compose_again(&mut self) -> Option<OwnerRootErrorV1> {
+        OwnerRootV1::compose(&self.paths())
+            .map(|root| self.root.0.push(root))
+            .err()
+    }
+
+    /// Close the root, run `sql` over the closed store, and compose again.
+    fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
+        self.close_roots()?;
+        self.raw_connection()?.execute_batch(sql)?;
+        Ok(self.compose_again())
     }
 
     /// Add a record of another store through a second connection to the
     /// open store.
     fn insert_foreign_record(&self, byte: u8, epoch: u64) -> TestResult {
-        let connection = rusqlite::Connection::open(self.database.path().join(MAIN))?;
-        connection.busy_timeout(std::time::Duration::from_millis(200))?;
-        connection.execute(
+        let values = (owner(byte)?, i64::try_from(epoch)?);
+        self.raw_connection()?.execute(
             "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id) \
              VALUES (?1, ?2, X'01', ?3)",
-            rusqlite::params![
-                owner(byte)?,
-                i64::try_from(epoch)?,
-                TimelineId::new().to_string()
-            ],
+            rusqlite::params![values.0, values.1, TimelineId::new().to_string()],
         )?;
         Ok(())
     }
@@ -276,14 +294,7 @@ impl World {
     }
 
     fn own_record_at(&mut self, byte: u8, epoch: u64, root: TimelineId) -> TestResult {
-        let owner_id = owner(byte)?;
-        Ok(self
-            .root
-            .root()
-            .seams()
-            .store
-            .guarded(|binding| commit_key_staging_record(binding, &owner_id, epoch, root))
-            .map_err(|_| "guard")??)
+        stage_record_at(self.root.root().seams().store, &owner(byte)?, epoch, root)
     }
 
     fn recover(&mut self) -> Result<OrphanRecoveryReportV1, OrphanRecoveryErrorV1> {
@@ -789,13 +800,20 @@ fn a_fenced_recorded_root_keeps_its_attempt_and_readiness_stays_ready() -> TestR
 const UNPARSABLE_ROOT: &str = "ZZZZZZZZZZZZZZZZZZZZZZZZZZ";
 
 fn raw_record_count(world: &World) -> TestResult<i64> {
-    Ok(
-        rusqlite::Connection::open(world.database.path().join(MAIN))?.query_row(
-            "SELECT count(*) FROM subject_key_staging",
-            [],
-            |row| row.get(0),
-        )?,
-    )
+    Ok(world.raw_connection()?.query_row(
+        "SELECT count(*) FROM subject_key_staging",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// The files, the ledger epochs and the staging rows left in the world.
+fn what_is_left(world: &World) -> TestResult<(usize, Vec<u64>, i64)> {
+    Ok((
+        world.files()?.len(),
+        world.ledger_epochs()?,
+        raw_record_count(world)?,
+    ))
 }
 
 fn assert_unparsable_root_refuses(sql: &str) -> TestResult {
@@ -810,9 +828,7 @@ fn assert_unparsable_root_refuses(sql: &str) -> TestResult {
         world.restart_after(sql)?,
         Some(OwnerRootErrorV1::InterfaceUnavailable)
     );
-    assert_eq!(world.files()?.len(), 1);
-    assert_eq!(world.ledger_epochs()?, vec![1]);
-    assert_eq!(raw_record_count(&world)?, 1);
+    assert_eq!(what_is_left(&world)?, (1, vec![1], 1));
     Ok(())
 }
 

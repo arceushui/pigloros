@@ -290,7 +290,8 @@ fn bind_seams(
         })
 }
 
-/// Run the read-only B6 table check, ledger admission and orphan recovery.
+/// Run the read-only erasure fence table check, ledger admission and orphan
+/// recovery.
 fn admit_readiness(
     store: &mut QualifiedSqliteStoreV1,
     lock: &SubjectEncryptorLock,
