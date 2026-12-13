@@ -311,6 +311,16 @@ enum Fail {
     Definite,
 }
 
+impl Fail {
+    const fn registration_failure(self) -> Option<RegistrationError> {
+        match self {
+            Self::Register => Some(RegistrationError::Unconfirmed(DURABLE_WRITE)),
+            Self::Definite => Some(RegistrationError::Refused(DURABLE_WRITE)),
+            _ => None,
+        }
+    }
+}
+
 /// A volatile store that runs `on_staging` as step 3 begins and can fail
 /// step 3 or step 6 with `DurableWrite`, step 6 as a definite refusal or not.
 /// The P1 ceiling read of the P5 deletion of a failed attempt can be replaced
@@ -368,11 +378,9 @@ impl EnrollmentStore for FaultyStore<'_> {
     }
 
     fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {
-        match self.fail {
-            Fail::Register => Err(RegistrationError::Unconfirmed(DURABLE_WRITE)),
-            Fail::Definite => Err(RegistrationError::Refused(DURABLE_WRITE)),
-            _ => self.inner.register(registration),
-        }
+        self.fail
+            .registration_failure()
+            .map_or_else(|| self.inner.register(registration), Err)
     }
 
     fn delete_staging_record(&mut self, owner_id: &str, epoch: u64) -> Result<(), OwnerError> {

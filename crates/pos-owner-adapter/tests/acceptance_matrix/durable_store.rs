@@ -115,6 +115,18 @@ impl DurableEnrollmentStore {
         })
     }
 
+    fn stage(
+        &self,
+        identity: &SubjectKeyStagingIdentityV1<'_>,
+        timeline: TimelineId,
+    ) -> Result<SubjectStoreFileIdV1, OwnerError> {
+        sealed(
+            self.store
+                .commit_subject_key_staging_record(identity, timeline),
+        )
+        .map(|()| self.file.id)
+    }
+
     /// The Timeline of `subject`; an unknown subject refuses.
     fn timeline(&self, subject_id: EntityId) -> Result<TimelineId, OwnerError> {
         self.timelines.get(&subject_id).copied().ok_or(REGISTRY)
@@ -155,13 +167,8 @@ impl EnrollmentStore for DurableEnrollmentStore {
     ) -> Result<SubjectStoreFileIdV1, OwnerError> {
         let identity =
             SubjectKeyStagingIdentityV1::new(owner_id, epoch, self.file.bytes.as_slice());
-        self.timeline(subject_id).and_then(|timeline| {
-            sealed(
-                self.store
-                    .commit_subject_key_staging_record(&identity, timeline),
-            )
-            .map(|()| self.file.id)
-        })
+        self.timeline(subject_id)
+            .and_then(|timeline| self.stage(&identity, timeline))
     }
 
     fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {

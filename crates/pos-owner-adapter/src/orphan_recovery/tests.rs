@@ -117,6 +117,15 @@ fn foreign_record(store: &SqliteStore, byte: u8, epoch: u64) -> TestResult {
     Ok(())
 }
 
+fn stage_record(store: &mut QualifiedSqliteStoreV1, owner_id: &str, epoch: u64) -> TestResult {
+    store
+        .guarded(|binding| commit_key_staging_record(binding, owner_id, epoch, TimelineId::new()))
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("guard")?;
+    Ok(())
+}
+
 struct World {
     root: ClosingRoot,
     state: tempfile::TempDir,
@@ -322,16 +331,7 @@ impl World {
     }
 
     fn own_record(&mut self, byte: u8, epoch: u64) -> TestResult {
-        let owner_id = owner(byte)?;
-        self.root
-            .root()
-            .seams()
-            .store
-            .guarded(|binding| {
-                commit_key_staging_record(binding, &owner_id, epoch, TimelineId::new())
-            })
-            .map_err(|_| "guard")??;
-        Ok(())
+        stage_record(self.root.root().seams().store, &owner(byte)?, epoch)
     }
 
     fn expect_counts(&mut self, files: usize, records: usize) -> TestResult {

@@ -633,7 +633,10 @@ fn a_registration_refuses_a_fence_reused_material_and_invalid_input() -> TestRes
         Lifecycle::Absent
     );
 
-    store.conn.execute_batch("DELETE FROM erasure_fence_rows")?;
+    assert!(store
+        .conn
+        .execute_batch("DELETE FROM erasure_fence_rows")
+        .is_ok());
     store.register_subject_key(&staging_identity(&owner(1), 1, &STORE), timeline, digest(6))?;
     assert_eq!(
         store.subject_key_lifecycle(&owner(1), 1)?,

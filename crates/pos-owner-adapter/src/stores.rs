@@ -88,38 +88,52 @@ impl EnrollmentStore for QualifiedOwnerStores<'_> {
         epoch: u64,
     ) -> Result<SubjectStoreFileIdV1, OwnerError> {
         let expected = self.enrolling_root;
-        self.run(|binding| {
-            subject_root_timeline(binding, subject_id)
-                .and_then(|root| same_root(expected, root).map(|()| root))
-                .and_then(|root| commit_key_staging_record(binding, owner_id, epoch, root))
-                .map(|()| binding.store_file_id())
-        })
+        self.run(|binding| stage_for_root(binding, (owner_id, subject_id, epoch), expected))
     }
 
     fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {
         let expected = self.enrolling_root;
-        self.run(|binding| {
-            subject_root_timeline(binding, registration.subject_id)
-                .ok()
-                .filter(|timeline| expected == Some(*timeline))
-                .map(|timeline| {
-                    register_staged_key(
-                        binding,
-                        &registration.owner_id,
-                        registration.epoch,
-                        timeline,
-                        Hash::from_bytes(registration.root_material_digest),
-                    )
-                })
-                .transpose()
-        })
-        .map_err(RegistrationError::Unconfirmed)
-        .and_then(|registered| registered.ok_or(RegistrationError::Refused(REGISTRY)))
+        self.run(|binding| register_for_root(binding, registration, expected))
+            .map_err(RegistrationError::Unconfirmed)
+            .and_then(|registered| registered.ok_or(RegistrationError::Refused(REGISTRY)))
     }
 
     fn delete_staging_record(&mut self, owner_id: &str, epoch: u64) -> Result<(), OwnerError> {
         self.run(|binding| delete_key_staging_record(binding, owner_id, epoch))
     }
+}
+
+fn stage_for_root(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    (owner_id, subject_id, epoch): (&str, EntityId, u64),
+    expected: Option<TimelineId>,
+) -> Result<SubjectStoreFileIdV1, CoreError> {
+    subject_root_timeline(binding, subject_id)
+        .and_then(|root| same_root(expected, root).map(|()| root))
+        .and_then(|root| commit_key_staging_record(binding, owner_id, epoch, root))
+        .map(|()| binding.store_file_id())
+}
+
+/// `None` when the root cannot be resolved or is not the expected one, before
+/// anything is written.
+fn register_for_root(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    registration: &SubjectKeyRegistration,
+    expected: Option<TimelineId>,
+) -> Result<Option<()>, CoreError> {
+    subject_root_timeline(binding, registration.subject_id)
+        .ok()
+        .filter(|timeline| expected == Some(*timeline))
+        .map(|timeline| {
+            register_staged_key(
+                binding,
+                &registration.owner_id,
+                registration.epoch,
+                timeline,
+                Hash::from_bytes(registration.root_material_digest),
+            )
+        })
+        .transpose()
 }
 
 fn same_root(expected: Option<TimelineId>, found: TimelineId) -> Result<(), CoreError> {
