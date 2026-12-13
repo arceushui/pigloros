@@ -1667,18 +1667,23 @@ fn framed_consent(hasher: &mut blake3::Hasher, consent: Option<&LocalConsentDraf
     hasher.update(&consent.grantee.inner().to_bytes());
     hasher.update(&(consent.grants.len() as u64).to_be_bytes());
     for grant in &consent.grants {
-        framed(hasher, grant.purpose.as_bytes());
-        hasher.update(&(grant.data_categories.len() as u64).to_be_bytes());
-        for category in &grant.data_categories {
-            framed(hasher, category.as_bytes());
-        }
-        hasher.update(&[u8::from(grant.export_permitted)]);
-        // Written only when set so a draft that withholds Forks keeps its
-        // digest. Every input is fixed-width or length-framed, so the marker
-        // cannot collide with a different draft.
-        if grant.fork_permitted {
-            hasher.update(&[1]);
-        }
+        framed_grant(hasher, grant);
+    }
+}
+
+/// Commit the registry digest to one grant of a consent draft.
+fn framed_grant(hasher: &mut blake3::Hasher, grant: &LocalConsentGrantDraftV1) {
+    framed(hasher, grant.purpose.as_bytes());
+    hasher.update(&(grant.data_categories.len() as u64).to_be_bytes());
+    for category in &grant.data_categories {
+        framed(hasher, category.as_bytes());
+    }
+    hasher.update(&[u8::from(grant.export_permitted)]);
+    // Written only when set so a draft that withholds Forks keeps its
+    // digest. Every input is fixed-width or length-framed, so the marker
+    // cannot collide with a different draft.
+    if grant.fork_permitted {
+        hasher.update(&[1]);
     }
 }
 
