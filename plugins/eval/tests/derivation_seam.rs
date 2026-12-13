@@ -1,8 +1,3 @@
-//! ADR-024 Revision 1 Decision 5 through the public runtime seams: Persona
-//! emits its own prediction source, and Eval's non-participant scheduled
-//! Driver appends `eval.*` in a later pass through the host's atomic
-//! `ScheduledAiDriver` admission. Every case runs on `MemoryStore` and `SqliteStore`.
-
 use std::sync::Arc;
 
 use pos_core::{
@@ -308,9 +303,6 @@ fn persona_sources_are_derived_by_eval_in_a_later_pass_exactly_once() {
     }
 }
 
-/// ADR-024 Revision 1: a legacy Timeline whose `eval.*` records Persona
-/// emitted before the amendment folds under the exclusive-ownership
-/// registry, is never re-derived, and reports exactly as before.
 #[test]
 fn a_legacy_persona_emitted_eval_timeline_folds_and_reports_unchanged() {
     for (name, mut store) in stores() {

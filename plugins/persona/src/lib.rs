@@ -1,14 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
-
-//! `pos-plugin-persona` — calibrated digital twin plugin.
-//!
-//! This plugin represents a calibrated personal preference model as a simulation entity.
-//! It owns event types `"persona.preference"`, `"persona.decision"` and the
-//! versioned prediction source `"persona.prediction"`, and entity kind
-//! `"persona"`. Persona never emits `eval.*`; Eval derives its records from
-//! the committed prediction source.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 use pos_core::{
@@ -26,39 +18,26 @@ mod reducer;
 
 pub use reducer::PersonaReducer;
 
-/// Event type for preference updates.
 pub const EVENT_TYPE_PREFERENCE: &str = "persona.preference";
-/// Event type for decisions.
 pub const EVENT_TYPE_DECISION: &str = "persona.decision";
 /// Event type for a Persona-owned prediction source. Eval's Driver derives
 /// `eval.prediction` and `eval.outcome` from committed Events of this type.
 pub const EVENT_TYPE_PREDICTION_SOURCE: &str = "persona.prediction";
-/// The only prediction source payload version this crate defines.
 pub const PREDICTION_SOURCE_VERSION_V1: u32 = 1;
-/// Entity kind for personas.
 pub const ENTITY_KIND: &str = "persona";
 
-/// Payload for a `persona.preference` event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreferencePayload {
-    /// Preference dimension (e.g., "spicy", "sweet").
     pub dimension: String,
-    /// Score in [-1.0, 1.0] range (negative = dislike, positive = like).
     pub score: f64,
-    /// Confidence in this preference [0.0, 1.0].
     pub confidence: f64,
 }
 
-/// Payload for a `persona.decision` event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionPayload {
-    /// First option presented.
     pub option_a: String,
-    /// Second option presented.
     pub option_b: String,
-    /// The chosen option.
     pub chosen: String,
-    /// Probability of regret [0.0, 0.5].
     pub regret_prob: f64,
 }
 
@@ -67,9 +46,7 @@ pub struct DecisionPayload {
 /// absent; it is never silently missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PredictionOutcomeV1 {
-    /// The source carries no outcome.
     Absent,
-    /// The source carries the observed binary outcome.
     Observed(bool),
 }
 
@@ -79,15 +56,11 @@ pub enum PredictionOutcomeV1 {
 /// itself, so evaluation built from it is predictor-supplied evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PredictionSourceV1 {
-    /// Payload version; [`PREDICTION_SOURCE_VERSION_V1`] for this schema.
     pub version: u32,
-    /// Predicted probability in `[0.0, 1.0]`.
     pub predicted_prob: f64,
-    /// The explicit outcome field.
     pub outcome: PredictionOutcomeV1,
 }
 
-/// Build a version 1 `persona.prediction` source [`EventDraft`].
 #[must_use]
 pub fn draft_prediction_source(
     entity: EntityId,
@@ -108,7 +81,6 @@ pub fn draft_prediction_source(
     )
 }
 
-/// Persona plugin.
 pub struct PersonaPlugin {
     id: PluginId,
 }
@@ -120,7 +92,6 @@ impl Default for PersonaPlugin {
 }
 
 impl PersonaPlugin {
-    /// Create a new `PersonaPlugin`.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -184,7 +155,6 @@ pub struct PersonaModel {
 }
 
 impl PersonaModel {
-    /// Create a new `PersonaModel` from a list of (dimension, score) tuples.
     #[must_use]
     pub const fn new(preferences: Vec<(String, f64)>) -> Self {
         Self { preferences }
@@ -218,7 +188,6 @@ impl PersonaModel {
     ///
     /// Chooses the option with the higher score and computes a regret probability
     /// based on score difference (closer scores = higher regret).
-    ///
     #[must_use]
     pub fn to_draft(&self, entity: EntityId, option_a: &str, option_b: &str) -> EventDraft {
         let score_a = self.score_option(option_a);
@@ -250,14 +219,10 @@ impl PersonaModel {
     }
 }
 
-/// One binary preference question used by [`PersonaEvalDriver`].
 #[derive(Debug, Clone)]
 pub struct PreferencePair {
-    /// Option A description (matched against preference dimensions).
     pub option_a: String,
-    /// Option B description.
     pub option_b: String,
-    /// Ground-truth: whether the user actually prefers A over B.
     pub prefers_a: bool,
 }
 
@@ -276,8 +241,6 @@ pub struct PersonaEvalDriver {
 }
 
 impl PersonaEvalDriver {
-    /// Create a driver over the given preference pairs.
-    ///
     #[must_use]
     pub const fn new(entity: EntityId, model: PersonaModel, pairs: Vec<PreferencePair>) -> Self {
         Self {
