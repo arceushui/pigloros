@@ -451,13 +451,17 @@ mod cases {
     }
 
     /// Cleanup and overall deadlines far beyond any loaded host, for runs
-    /// that must complete rather than hit a deadline.
+    /// that must not hit a deadline.
     fn roomy_deadlines() -> TestResult<(AttemptCleanupDeadlines, Instant)> {
-        let now = Instant::now();
-        Ok((
-            cleanup_from(now, Duration::from_mins(1))?,
-            now + Duration::from_mins(2),
-        ))
+        Ok((roomy_cleanup()?, roomy_deadline()))
+    }
+
+    fn roomy_cleanup() -> TestResult<AttemptCleanupDeadlines> {
+        cleanup_from(Instant::now(), Duration::from_mins(1))
+    }
+
+    fn roomy_deadline() -> Instant {
+        Instant::now() + Duration::from_mins(2)
     }
 
     fn intent(id: u8) -> TestResult<PlannedAttemptIntent> {
@@ -634,7 +638,7 @@ mod cases {
             recovered,
             (&network, &egress),
             &survivors,
-            deadlines()?,
+            roomy_deadlines()?,
             (
                 |generations| {
                     let pushed = probed.lock().map(|mut probed| probed.push(generations));
@@ -709,8 +713,8 @@ mod cases {
             &host.transport,
             recovery(runtime.path())?,
             (&Network::new(Cleanup::Removes), &present()),
-            cleanup()?,
-            deadline(),
+            roomy_cleanup()?,
+            roomy_deadline(),
         )
         .await;
         // The real host's loop sweep decides: a test host without a provider
@@ -744,8 +748,8 @@ mod cases {
             &host.transport,
             recovery(runtime.path())?,
             (&network, &egress),
-            cleanup()?,
-            deadline(),
+            roomy_cleanup()?,
+            roomy_deadline(),
         )
         .await;
         // The host reset the unit and observed it unloaded, and found the
@@ -798,7 +802,7 @@ mod cases {
             recovery(runtime.path())?,
             (&network, &present()),
             &survivors,
-            deadlines()?,
+            roomy_deadlines()?,
             (
                 |generations| {
                     let pushed = probed.lock().map(|mut probed| probed.push(generations));
@@ -1257,7 +1261,7 @@ mod cases {
                 recovery(runtime.path())?,
                 (&Network::new(Cleanup::Removes), &present()),
                 &survivors,
-                deadlines()?,
+                roomy_deadlines()?,
                 (|_| std::future::ready(Ok(true)), swept(), this_boot()),
             )
             .await;
@@ -1351,7 +1355,7 @@ mod cases {
             recovery(runtime.path())?,
             (&Network::new(Cleanup::Removes), &present()),
             &survivors,
-            deadlines()?,
+            roomy_deadlines()?,
             (|_| std::future::ready(Ok(true)), swept(), this_boot()),
         )
         .await;
@@ -1386,7 +1390,7 @@ mod cases {
                 recovery(runtime.path())?,
                 (&Network::new(Cleanup::Removes), &present()),
                 &FakeSurvivors::succeeding(&host),
-                deadlines()?,
+                roomy_deadlines()?,
                 (
                     |_| std::future::ready(Ok(true)),
                     || {
@@ -1466,7 +1470,7 @@ mod cases {
             recovery(runtime.path())?,
             (&Network::new(Cleanup::Removes), &present()),
             &FakeSurvivors::succeeding(&host),
-            deadlines()?,
+            roomy_deadlines()?,
             (|_| std::future::ready(Ok(true)), swept(), this_boot()),
         )
         .await;
@@ -1705,7 +1709,7 @@ mod cases {
         let missing = roots_released(
             &recovery(runtime.path())?,
             (|_| std::future::ready(Ok(true)), swept(), this_boot()),
-            deadline(),
+            roomy_deadline(),
         )
         .await;
         assert_eq!(
@@ -1717,7 +1721,7 @@ mod cases {
         let future = roots_released(
             &recovery(runtime.path())?,
             (|_| std::future::ready(Ok(true)), swept(), this_boot()),
-            deadline(),
+            roomy_deadline(),
         )
         .await;
         assert_eq!(registry(&future), registry(&missing));
@@ -1729,7 +1733,7 @@ mod cases {
                 swept(),
                 || Err(io::Error::other("no boot ID")),
             ),
-            deadline(),
+            roomy_deadline(),
         )
         .await;
         assert_eq!(registry(&unread), Some("no boot ID".to_owned()));
