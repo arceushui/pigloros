@@ -125,8 +125,8 @@ pub enum ExchangeOutcome {
     Resent,
     /// No RCA1 was written whole; `fenced` once the exchange reached step 4,
     /// whether or not the attempt state source was then awaited and whatever
-    /// it returned. An RCA1 signed in this exchange is
-    /// retained for the resend even when its write failed.
+    /// it returned. An RCA1 signed in this exchange is retained for the
+    /// resend even when its write failed.
     Refused {
         /// Whether the exchange reached the fence.
         fenced: bool,
