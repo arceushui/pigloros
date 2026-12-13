@@ -199,6 +199,71 @@ opt-level = 3
 [profile.dev.package.hashlink]
 opt-level = 3
 
+# AES-GCM, AES-GCM-SIV and the hybrid-array plumbing under them (zeroizing
+# block moves, CTR keystream) and the CBOR codec run on every protected
+# record and wire frame of the store and sandbox tests; at opt-level 0 they
+# dominate those tests (the community artifact protection size tests spend
+# about 40 percent of their time in them).
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.aes-gcm-siv]
+opt-level = 3
+
+[profile.dev.package.ctr]
+opt-level = 3
+
+[profile.dev.package.cipher]
+opt-level = 3
+
+[profile.dev.package.aead]
+opt-level = 3
+
+[profile.dev.package.inout]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.universal-hash]
+opt-level = 3
+
+[profile.dev.package.hybrid-array]
+opt-level = 3
+
+[profile.dev.package.zeroize]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.hkdf]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.ciborium]
+opt-level = 3
+
+[profile.dev.package.ciborium-ll]
+opt-level = 3
+
+[profile.dev.package.ciborium-io]
+opt-level = 3
+
 # P-256 (WebAuthn) and its arithmetic stack.
 [profile.dev.package.p256]
 opt-level = 3
