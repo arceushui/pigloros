@@ -1,12 +1,3 @@
-//! Strict RFC 8949 core-deterministic CBOR for the metric records.
-//!
-//! [`check_structure`] is the section 4.6 structural pass: it walks the whole input once,
-//! keeps nothing, and rejects maps, tags, floats, simple values other than `false`, `true` and
-//! `null`, indefinite lengths, non-preferred heads, truncated items, a wrong root or list
-//! shape, arrays nested deeper than [`MAX_NESTING_DEPTH`] and trailing bytes, all as
-//! `InvalidEncoding` at the coordinate of the defective item. [`Reader`] then reads the
-//! fields of an input the structural pass accepted.
-
 use super::{MetricErrorV1, MetricFailureV1, MAX_NESTING_DEPTH};
 
 const ARRAY: u8 = 4;

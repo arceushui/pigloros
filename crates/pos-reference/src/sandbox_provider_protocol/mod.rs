@@ -94,16 +94,15 @@ pub use authority::{
     SandboxProviderManifest, SandboxSyscallSet, SignedImageManifest,
 };
 pub use evidence::{
-    AdmissionLedger, AttemptEvidence, AttemptEvidenceContext, AttemptEvidenceProfile,
-    AttemptResponse, BlockIdentity, CgroupEmptyBasis, CgroupSources, CleanupRecord, DbusProperty,
-    DbusValue, DeviceNumber, EffectiveLimitRecord, KernelObservationEvidence,
-    KernelObservationEvidenceFields, KernelObservationStatus, LocalNetworkReadback,
-    LocalNetworkRecord, NamespaceIdentity, ObservedKernelState, OutputCaptureRecord,
-    ReadbackFirewallBase, ReadbackFirewallChain, ReadbackFirewallHook, ReadbackFirewallPolicy,
-    ReadbackFirewallRule, ReadbackPrefix, ReadbackRoute, ReadbackVethEnd,
-    RequestedConfigurationEvidence, RequestedConfigurationEvidenceFields, RootMount,
-    RuntimeTimeoutProof, TerminationEvidence, TerminationEvidenceFields, TransferRecord,
-    TERMINAL_STOP_TIMEOUT_USEC,
+    AdmissionLedger, AttemptEvidence, AttemptEvidenceContext, AttemptResponse, BlockIdentity,
+    CgroupEmptyBasis, CgroupSources, CleanupRecord, DbusProperty, DbusValue, DeviceNumber,
+    EffectiveLimitRecord, KernelObservationEvidence, KernelObservationEvidenceFields,
+    KernelObservationStatus, LocalNetworkReadback, LocalNetworkRecord, NamespaceIdentity,
+    ObservedKernelState, OutputCaptureRecord, ReadbackFirewallBase, ReadbackFirewallChain,
+    ReadbackFirewallHook, ReadbackFirewallPolicy, ReadbackFirewallRule, ReadbackPrefix,
+    ReadbackRoute, ReadbackVethEnd, RequestedConfigurationEvidence,
+    RequestedConfigurationEvidenceFields, RootMount, RuntimeTimeoutProof, TerminationEvidence,
+    TerminationEvidenceFields, TransferRecord, TERMINAL_STOP_TIMEOUT_USEC,
 };
 pub use execution::{
     AdmissionAuthority, AdmissionGrant, AdmissionGrantFields, ExecuteAuthority,

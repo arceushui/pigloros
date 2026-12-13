@@ -54,6 +54,7 @@ pub struct CommunityCommitFactsV1 {
 }
 
 /// A registered record's logical identity and CMI1 producer.
+#[derive(Eq, PartialEq)]
 pub struct CommunityCommitRecordNameV1 {
     magic: [u8; 4],
     logical_digest: Hash,

@@ -1,6 +1,3 @@
-//! `PersonaEvalDriver` cycles through its preference pairs and emits one
-//! Persona-owned prediction source per step (ADR-024 Revision 1 Decision 5).
-
 use pos_core::ids::{EntityId, TimelineId};
 use pos_plugin_persona::{
     PersonaEvalDriver, PersonaModel, PredictionOutcomeV1, PredictionSourceV1, PreferencePair,

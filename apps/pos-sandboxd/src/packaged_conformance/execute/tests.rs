@@ -355,22 +355,18 @@ mod host {
         })
     }
 
-    fn run(
-        host: &FakeHost,
-        qualified: bool,
-        arguments: &[OsString],
-    ) -> (Result<(), ConformanceError>, Vec<u8>) {
+    fn run(host: &FakeHost, arguments: &[OsString]) -> (Result<(), ConformanceError>, Vec<u8>) {
         let mut report = Vec::new();
-        let outcome = run_with(host, qualified, arguments, &mut report);
+        let outcome = run_with(host, arguments, &mut report);
         (outcome, report)
     }
 
     #[test]
-    fn the_historical_run_writes_the_report_of_the_exchange() -> TestResult {
+    fn the_standard_run_writes_the_report_of_the_exchange() -> TestResult {
         let directory = admitted_export(b"spx1 bytes")?;
         let frames = Arc::new(Frames::new()?);
         let host = FakeHost::serving(replying(&frames));
-        let (outcome, report) = run(&host, false, &arguments(directory.path(), "4242"));
+        let (outcome, report) = run(&host, &arguments(directory.path(), "4242"));
         assert!(outcome.is_ok());
         let expected = frames
             .execution()
@@ -382,12 +378,12 @@ mod host {
         let refused_run = FakeHost::serving(FakeExchange::running(|_, _| {
             Err(GuestWaitError::Refused(None))
         }));
-        let (outcome, report) = run(&refused_run, false, &arguments(directory.path(), "4242"));
+        let (outcome, report) = run(&refused_run, &arguments(directory.path(), "4242"));
         assert!(outcome.is_ok());
         assert_eq!(report, b"execute\trefused\tundecodable\n");
         let unreportable =
             FakeHost::serving(FakeExchange::running(|_, _| Ok(execution(b"not a result"))));
-        let (_, report) = run(&unreportable, false, &arguments(directory.path(), "4242"));
+        let (_, report) = run(&unreportable, &arguments(directory.path(), "4242"));
         assert_eq!(report, b"execute\tunreportable\n");
         Ok(())
     }
@@ -411,17 +407,17 @@ mod host {
         let arguments = arguments(directory.path(), "4242");
         let mut uninstalled = FakeHost::serving(replying(&frames));
         uninstalled.admits = false;
-        let (outcome, report) = run(&uninstalled, false, &arguments);
+        let (outcome, report) = run(&uninstalled, &arguments);
         assert_eq!(written(outcome), refusal("no installation"));
         assert!(report.is_empty());
 
         let host = FakeHost::serving(replying(&frames));
         host.exchange.lock().map(|mut slot| slot.clear()).ok();
-        let (outcome, _) = run(&host, false, &arguments);
+        let (outcome, _) = run(&host, &arguments);
         assert_eq!(written(outcome), refusal("no client"));
 
         let host = FakeHost::serving(replying(&frames));
-        let outcome = run_with(&host, false, &arguments, &mut Closed);
+        let outcome = run_with(&host, &arguments, &mut Closed);
         assert!(matches!(outcome, Err(ConformanceError::Io(_))));
 
         let mut case = ExecuteCase::from_arguments(&arguments)?;
@@ -436,32 +432,13 @@ mod host {
     }
 
     #[test]
-    fn a_qualified_case_is_refused_unless_the_profile_is_qualified() -> TestResult {
-        let directory = admitted_export(b"spx1 bytes")?;
-        let frames = Arc::new(Frames::new()?);
-        let host = FakeHost::serving(replying(&frames));
-        let (outcome, report) = run(
-            &host,
-            false,
-            &flagged(directory.path(), "4242", "--qualify"),
-        );
-        assert_eq!(
-            written(outcome),
-            refusal("the selected case requires the qualified evidence profile")
-        );
-        assert!(report.is_empty());
-        assert!(host.controls().is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn a_verified_case_reports_the_exchange_the_evidence_and_the_case_marker() -> TestResult {
         let spx1 = SandboxExecuteRequest::canonical_for_attempt_test([0x71; 16])?;
         let directory = admitted_export(&spx1)?;
         let frames = Arc::new(Frames::new()?);
         for flag in ["--qualify", "--fail-input"] {
             let host = FakeHost::serving(replying(&frames));
-            let (outcome, report) = run(&host, true, &flagged(directory.path(), "4242", flag));
+            let (outcome, report) = run(&host, &flagged(directory.path(), "4242", flag));
             assert!(outcome.is_ok(), "{flag}");
             let mut expected = frames
                 .execution()
@@ -492,7 +469,6 @@ mod host {
         host.runtime = (pid, [0; 32]);
         let (outcome, report) = run(
             &host,
-            true,
             &flagged(directory.path(), &pid.to_string(), "--signal-adapter"),
         );
         assert!(outcome.is_ok());
@@ -519,7 +495,6 @@ mod host {
         host.runtime = (pid, [0; 32]);
         let (outcome, report) = run(
             &host,
-            true,
             &flagged(directory.path(), &pid.to_string(), "--cancel"),
         );
         assert!(outcome.is_err());
@@ -534,11 +509,7 @@ mod host {
         let frames = Arc::new(Frames::new()?);
         let mut mismatched = FakeHost::serving(replying(&frames));
         mismatched.verified = Err("evidence mismatch".to_owned());
-        let (outcome, report) = run(
-            &mismatched,
-            true,
-            &flagged(directory.path(), "4242", "--qualify"),
-        );
+        let (outcome, report) = run(&mismatched, &flagged(directory.path(), "4242", "--qualify"));
         assert_eq!(written(outcome), refusal("evidence mismatch"));
         assert!(report.is_empty());
 
@@ -546,17 +517,13 @@ mod host {
             granted(GRANT);
             Ok(execution(b"not a result"))
         }));
-        let (outcome, report) = run(
-            &garbled,
-            true,
-            &flagged(directory.path(), "4242", "--qualify"),
-        );
+        let (outcome, report) = run(&garbled, &flagged(directory.path(), "4242", "--qualify"));
         assert!(matches!(outcome, Err(ConformanceError::Execute(_))));
         assert!(report.is_empty());
 
         let host = FakeHost::serving(replying(&frames));
         let huge = u64::MAX.to_string();
-        let (outcome, _) = run(&host, true, &flagged(directory.path(), &huge, "--qualify"));
+        let (outcome, _) = run(&host, &flagged(directory.path(), &huge, "--qualify"));
         assert_eq!(
             written(outcome),
             refusal("out of range integral type conversion attempted")
@@ -583,7 +550,6 @@ mod host {
         host.runtime = (pid, digest);
         let (outcome, report) = run(
             &host,
-            true,
             &flagged(directory.path(), &pid.to_string(), "--provider-death"),
         );
         assert!(outcome.is_ok());
@@ -632,11 +598,7 @@ mod host {
             });
             let mut host = FakeHost::serving(fake);
             host.runtime = (pid, [0; 32]);
-            let (outcome, report) = run(
-                &host,
-                false,
-                &flagged(directory.path(), &pid.to_string(), flag),
-            );
+            let (outcome, report) = run(&host, &flagged(directory.path(), &pid.to_string(), flag));
             assert!(outcome.is_ok(), "{flag}: {}", written(outcome));
             let text = String::from_utf8(report)?;
             let lines: Vec<&str> = text.lines().collect();
@@ -684,7 +646,7 @@ mod host {
         ] {
             let mut host = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
             host.refusal = Ok(code);
-            let (outcome, report) = run(&host, false, &flagged(directory.path(), "1", flag));
+            let (outcome, report) = run(&host, &flagged(directory.path(), "1", flag));
             assert!(outcome.is_ok(), "{flag}: {}", written(outcome));
             assert_eq!(
                 report,
@@ -726,27 +688,22 @@ mod host {
         let arguments = flagged(directory.path(), "1", "--revoked-admission");
         let mut wrong = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
         wrong.refusal = Ok(SandboxProviderErrorCode::ProviderCapabilityMissing);
-        let (outcome, report) = run(&wrong, false, &arguments);
+        let (outcome, report) = run(&wrong, &arguments);
         assert!(outcome.is_ok());
         let text = String::from_utf8(report)?;
         assert!(text.starts_with("execute\trefused\tProviderCapabilityMissing\n"));
         let mut admitted = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
         admitted.refusal = Err("the provider was admitted".to_owned());
-        let (outcome, _) = run(&admitted, false, &arguments);
+        let (outcome, _) = run(&admitted, &arguments);
         assert_eq!(written(outcome), refusal("the provider was admitted"));
         let unusable = admitted_export(b"not an spx1")?;
         let host = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
-        let (outcome, report) = run(
-            &host,
-            false,
-            &flagged(unusable.path(), "1", "--revoked-admission"),
-        );
+        let (outcome, report) = run(&host, &flagged(unusable.path(), "1", "--revoked-admission"));
         assert!(outcome.is_err());
         assert!(report.is_empty());
         let host = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
         let outcome = run_with(
             &host,
-            false,
             &flagged(directory.path(), "1", "--revoked-admission"),
             &mut Closed,
         );
@@ -764,7 +721,6 @@ mod host {
         host.runtime = (pid, [0; 32]);
         let (outcome, report) = run(
             &host,
-            false,
             &flagged(directory.path(), &pid.to_string(), "--cancel-running"),
         );
         assert!(outcome.is_err());
@@ -785,7 +741,7 @@ mod host {
 
         let mut closed = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
         closed.admits = false;
-        assert!(run(&closed, false, &arguments).0.is_err());
+        assert!(run(&closed, &arguments).0.is_err());
 
         let terminal = ended.spy1_bytes().to_vec();
         let mut unreportable = FakeHost::serving(
@@ -796,7 +752,7 @@ mod host {
             .cancelled(attempt, digest),
         );
         unreportable.runtime = (pid, [0; 32]);
-        let (outcome, report) = run(&unreportable, false, &arguments);
+        let (outcome, report) = run(&unreportable, &arguments);
         assert!(outcome.is_err());
         assert!(report.is_empty());
         Ok(())
@@ -829,11 +785,7 @@ mod host {
         let directory = admitted_concurrent(3)?;
         let frames = Arc::new(Frames::new()?);
         let host = FakeHost::serving_all((0..3).map(|_| replying(&frames)).collect());
-        let (outcome, report) = run(
-            &host,
-            false,
-            &flagged(directory.path(), "4242", "--concurrent=3"),
-        );
+        let (outcome, report) = run(&host, &flagged(directory.path(), "4242", "--concurrent=3"));
         assert!(outcome.is_ok(), "{}", written(outcome));
         assert_eq!(host.controls(), vec![false; 3]);
         let expected = frames
@@ -871,11 +823,11 @@ mod host {
 
         let mut closed = FakeHost::serving_all(vec![replying(&frames), replying(&frames)]);
         closed.admits = false;
-        let (outcome, report) = run(&closed, false, &arguments);
+        let (outcome, report) = run(&closed, &arguments);
         assert_eq!(written(outcome), refusal("no installation"));
         assert!(report.is_empty());
 
-        let (outcome, _) = run(&FakeHost::serving_all(Vec::new()), false, &arguments);
+        let (outcome, _) = run(&FakeHost::serving_all(Vec::new()), &arguments);
         assert_eq!(written(outcome), refusal("no client"));
 
         std::fs::write(
@@ -884,7 +836,6 @@ mod host {
         )?;
         let (outcome, report) = run(
             &FakeHost::serving_all(vec![replying(&frames), replying(&frames)]),
-            false,
             &arguments,
         );
         assert!(matches!(outcome, Err(ConformanceError::Execute(_))));
@@ -896,20 +847,20 @@ mod host {
 
         let missing = flagged(directory.path(), "4242", "--concurrent=3");
         let host = FakeHost::serving_all(vec![replying(&frames)]);
-        let (outcome, report) = run(&host, false, &missing);
+        let (outcome, report) = run(&host, &missing);
         assert!(matches!(outcome, Err(ConformanceError::Io(_))));
         assert!(report.is_empty());
         assert!(host.controls().is_empty());
 
         let host = FakeHost::serving_all(vec![replying(&frames), replying(&frames)]);
-        let outcome = run_with(&host, false, &arguments, &mut Closed);
+        let outcome = run_with(&host, &arguments, &mut Closed);
         assert!(matches!(outcome, Err(ConformanceError::Io(_))));
 
         let stopping = FakeExchange::running(|_, _| {
             std::panic::resume_unwind(Box::new("the attempt stopped"))
         });
         let host = FakeHost::serving_all(vec![stopping, replying(&frames)]);
-        let (outcome, _) = run(&host, false, &arguments);
+        let (outcome, _) = run(&host, &arguments);
         assert_eq!(
             written(outcome),
             "the provider exchange could not be set up: a concurrent attempt stopped unexpectedly"
@@ -923,11 +874,7 @@ mod host {
         let frames = Arc::new(Frames::new()?);
         let host = FakeHost::serving_all((0..3).map(|_| replying(&frames)).collect());
         *host.stops_once.lock().map_err(|error| error.to_string())? = true;
-        let (outcome, _) = run(
-            &host,
-            false,
-            &flagged(directory.path(), "4242", "--concurrent=3"),
-        );
+        let (outcome, _) = run(&host, &flagged(directory.path(), "4242", "--concurrent=3"));
         assert_eq!(
             written(outcome),
             "the provider exchange could not be set up: a concurrent attempt stopped unexpectedly"
@@ -955,7 +902,6 @@ mod host {
         host.runtime = (pid, digest);
         let (outcome, report) = run(
             &host,
-            true,
             &flagged(directory.path(), &pid.to_string(), "--broker-kill"),
         );
         assert!(outcome.is_ok(), "{}", written(outcome));
@@ -971,18 +917,6 @@ mod host {
         );
         assert_eq!(host.started_waits.lock().map(|waits| *waits).ok(), Some(1));
         assert_eq!(host.controls(), vec![false]);
-
-        let unqualified = FakeHost::serving(replying(&Arc::new(Frames::new()?)));
-        let (outcome, report) = run(
-            &unqualified,
-            false,
-            &flagged(directory.path(), "4242", "--broker-kill"),
-        );
-        assert_eq!(
-            written(outcome),
-            refusal("the selected case requires the qualified evidence profile")
-        );
-        assert!(report.is_empty());
         Ok(())
     }
 

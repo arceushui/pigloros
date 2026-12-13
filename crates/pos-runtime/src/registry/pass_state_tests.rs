@@ -464,7 +464,7 @@ fn a_fork_step_declares_an_ephemeral_output_as_ephemeral() {
     let events = plain_events(1, 1);
     let ancestry = root_ancestry(timeline);
     let steps = registry
-        .step_fork_drivers(timeline, &ancestry, Seq::from_u64(1), &events)
+        .step_fork_drivers(timeline, &ancestry, Seq::from_u64(1), &events, &[])
         .test_ok();
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].output.outputs.len(), 1);
