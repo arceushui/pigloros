@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     error::Error,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener},
     sync::MutexGuard,
 };
 
@@ -769,6 +769,76 @@ fn a_probe_that_cannot_create_its_target_fails_closed() -> TestResult {
         "{probed:?}"
     );
     assert!(entries(&journal).installed.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_timed_out_connection_is_tried_once_more_and_nothing_else_is() {
+    let outcome = |kinds: [Option<io::ErrorKind>; 2]| {
+        let mut calls = 0;
+        let outcome = probe::connect_once_more(|| {
+            let kind = kinds[calls];
+            calls += 1;
+            kind.map_or(Ok(calls), |kind| Err(kind.into()))
+        });
+        (outcome.map_err(|error| error.kind()), calls)
+    };
+    let timed_out = Some(io::ErrorKind::TimedOut);
+    assert_eq!(outcome([None, None]), (Ok(1), 1));
+    assert_eq!(outcome([timed_out, None]), (Ok(2), 2));
+    assert_eq!(
+        outcome([timed_out, timed_out]),
+        (Err(io::ErrorKind::TimedOut), 2)
+    );
+    assert_eq!(
+        outcome([Some(io::ErrorKind::ConnectionRefused), None]),
+        (Err(io::ErrorKind::ConnectionRefused), 1)
+    );
+}
+
+/// Connects to the listener it was given, after the scripted number of
+/// timeouts.
+struct TimesOutFirst {
+    timeouts: usize,
+    listener: SocketAddr,
+    calls: usize,
+}
+
+impl NetworkEndpointConnector for TimesOutFirst {
+    fn connect(&mut self, _: SocketAddr, _: Duration) -> io::Result<TcpStream> {
+        self.calls += 1;
+        if self.calls <= self.timeouts {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            TcpStream::connect(self.listener)
+        }
+    }
+}
+
+#[test]
+fn the_probe_reaches_its_target_after_one_timeout_and_not_after_two() -> TestResult {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let SocketAddr::V4(target) = listener.local_addr()? else {
+        return Err("the listener is not IPv4".into());
+    };
+    let mut once = TimesOutFirst {
+        timeouts: 1,
+        listener: SocketAddr::V4(target),
+        calls: 0,
+    };
+    let (_, peer) = probe::reach(&mut once, target, &listener)?;
+    assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(once.calls, 2);
+    let mut twice = TimesOutFirst {
+        timeouts: 2,
+        listener: SocketAddr::V4(target),
+        calls: 0,
+    };
+    assert!(matches!(
+        probe::reach(&mut twice, target, &listener),
+        Err(EgressProbeError::Blocked(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    assert_eq!(twice.calls, 2);
     Ok(())
 }
 
