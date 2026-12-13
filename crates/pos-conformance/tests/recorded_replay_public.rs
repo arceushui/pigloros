@@ -1,14 +1,25 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-//! Public-interface tests for the ADR-062 Revision 8 slice R2 `RecordedReplay`
-//! execution step (#1220): RPL-001, ERA-001, INV-001..003 and RES-001, and
-//! the slice R4 closure binding (#1222).
+//! Public-interface tests for the `RecordedReplay` execution step:
+//! RPL-001, ERA-001, INV-001..003 and RES-001, and the closure binding.
 //!
 //! Expected streams are hand-derived from the recorded drafts (Q3): the
 //! digests below follow the documented `recorded_replay` conventions and do
 //! not call the execution step.
 
 use ed25519_dalek::{Signer, SigningKey};
+use pos_conformance::authoritative_comparison::{
+    AuthoritativeStreamV1, CheckpointDigestV1, ComparedEventV1, TickBoundaryCoordinateV1,
+    TimelinePositionV1,
+};
+use pos_conformance::recorded_replay::{
+    execute_recorded_replay_v1, ExportedTimelineMemberV1, RecordedReplayClosureV1,
+    RecordedReplayInputV1,
+};
+use pos_conformance::verification_execution::{
+    recomputation_closure_digest_v1, recorded_replay_closure_digest_v1,
+    trust_signature_evidence_v1, VerificationExecutionOutcomeV1,
+};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1,
     ArtifactClosureStatusV1, ArtifactRevocationStatusV1, DivergenceLocationKindV1,
@@ -25,18 +36,6 @@ use pos_core::{
     ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, Kind,
     Reducer, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, State,
     TimelineExport, TimelineId,
-};
-use pos_experiment::authoritative_comparison::{
-    AuthoritativeStreamV1, CheckpointDigestV1, ComparedEventV1, TickBoundaryCoordinateV1,
-    TimelinePositionV1,
-};
-use pos_experiment::recorded_replay::{
-    execute_recorded_replay_v1, ExportedTimelineMemberV1, RecordedReplayClosureV1,
-    RecordedReplayInputV1,
-};
-use pos_experiment::verification_execution::{
-    recomputation_closure_digest_v1, recorded_replay_closure_digest_v1,
-    trust_signature_evidence_v1, VerificationExecutionOutcomeV1,
 };
 use pos_runtime::{Driver, ObservationView, RuntimeError, StepOutput};
 use pos_state::ProjectionRegistry;
@@ -235,7 +234,7 @@ impl Recording {
     }
 }
 
-/// The closure composition of slice R4, hand-derived: the member count, then
+/// The closure composition, hand-derived: the member count, then
 /// the exported Timeline (role 1) and the licence (role 3), each as its role
 /// and its 32-byte artifact digest.
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -340,7 +339,7 @@ fn projections() -> ProjectionRegistry {
     projections
 }
 
-/// A preflight input that admits, as in the #326 public tests.
+/// A preflight input that admits, as in the other public tests.
 struct Fixture {
     request: ReproVerificationRequestV1,
     canonical_request_bytes: Vec<u8>,

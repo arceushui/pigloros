@@ -6,7 +6,7 @@
 //! recomputation: it recomputes the run from the complete frozen closure
 //! under the named EPF1 on a fresh [`Experiment`] host, compares the
 //! recomputed stream with the expected stream through
-//! [`first_divergence_v1`](crate::authoritative_comparison::first_divergence_v1)
+//! [`first_divergence_v1`](pos_conformance::authoritative_comparison::first_divergence_v1)
 //! and emits one sealed `VRR1`. [`execute_cross_profile_conformance_v1`]
 //! runs the same closure under `deterministic-local-v1` and
 //! `deterministic-air-gapped-v1` and compares both runs with one expected
@@ -92,7 +92,7 @@
 //! # Recomputed stream
 //!
 //! The stream uses the `RecordedReplay` digest scheme, documented in
-//! [`crate::verification_execution`], with
+//! [`pos_conformance::verification_execution`], with
 //! tick 0. A recomputed run mints a fresh Timeline id and fresh Event ids
 //! (ULIDs that carry the wall clock), so those identifiers are operational:
 //! the stream is addressed by [`RECOMPUTED_TIMELINE_ID_V1`] and every Event
@@ -117,6 +117,14 @@
 
 use std::collections::HashMap;
 
+use pos_conformance::authoritative_comparison::{
+    AuthoritativeStreamV1, ComparedDriverOutputV1, DriverOutcomeV1, DriverOutputCoordinateV1,
+};
+use pos_conformance::verification_execution::{
+    admit_class, authoritative_stream, event_count, incompatible, preflight_bound_closure,
+    rebuild_projections, recomputation_closure_digest_v1, refuse_incomplete_closure,
+    resource_limit_exceeded, Refusal, ResultHeader, VerificationExecutionOutcomeV1,
+};
 use pos_conformance::{
     ExecutionModeV1, ExecutionProfileV1, ReproducibilityClassV1, SafeErrorCodeV1,
     VerificationPreflightCoordinateV1, VerificationPreflightInputV1, VerificationPreflightResultV1,
@@ -126,14 +134,6 @@ use pos_runtime::{PluginExecutionModeV1, RuntimeError};
 use pos_state::ProjectionRegistry;
 use pos_store::StoreConfig;
 
-use crate::authoritative_comparison::{
-    AuthoritativeStreamV1, ComparedDriverOutputV1, DriverOutcomeV1, DriverOutputCoordinateV1,
-};
-use crate::verification_execution::{
-    admit_class, authoritative_stream, event_count, incompatible, preflight_bound_closure,
-    rebuild_projections, recomputation_closure_digest_v1, refuse_incomplete_closure,
-    resource_limit_exceeded, Refusal, ResultHeader, VerificationExecutionOutcomeV1,
-};
 use crate::{Experiment, ExperimentConfig, ExperimentError, ExperimentSession, StopCondition};
 
 /// The EPF1 of the Local leg of a cross-profile run.

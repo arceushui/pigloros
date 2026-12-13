@@ -324,7 +324,6 @@ fn reject_protected_history(
         .and_then(|events| reject_protected_events(&events))
 }
 
-pub mod authoritative_comparison;
 #[cfg(feature = "test-support")]
 pub mod erasure_conformance;
 #[cfg(all(feature = "test-support", target_os = "linux"))]
@@ -332,10 +331,8 @@ pub mod fork_artifacts;
 pub mod moat_proof;
 pub mod non_interference_harness;
 pub mod profile_recomputation;
-pub mod recorded_replay;
 #[cfg(feature = "test-support")]
 pub mod replay_conformance;
-pub mod verification_execution;
 
 /// Stop condition for an experiment run.
 #[derive(Clone, Debug)]

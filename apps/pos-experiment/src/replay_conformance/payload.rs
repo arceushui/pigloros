@@ -16,6 +16,10 @@
 
 use std::collections::BTreeMap;
 
+use pos_conformance::authoritative_comparison::{
+    AuthoritativeStreamV1, CheckpointDigestV1, ComparedDriverOutputV1, ComparedEventV1,
+    DriverOutcomeV1, DriverOutputCoordinateV1, TickBoundaryCoordinateV1, TimelinePositionV1,
+};
 use pos_conformance::{ReplayClaimV1, ReproducibilityClassV1};
 use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
@@ -26,10 +30,6 @@ use pos_core::{
 use pos_reference::evaluator::AttemptArtifact;
 use serde::{Deserialize, Serialize};
 
-use crate::authoritative_comparison::{
-    AuthoritativeStreamV1, CheckpointDigestV1, ComparedDriverOutputV1, ComparedEventV1,
-    DriverOutcomeV1, DriverOutputCoordinateV1, TickBoundaryCoordinateV1, TimelinePositionV1,
-};
 use crate::profile_recomputation::HOST_FAILURE_DRIVER_ID_V1;
 
 /// The `schema` string of a case payload.
