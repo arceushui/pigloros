@@ -18,7 +18,6 @@ use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::owner_store_adapters::{
     commit_key_staging_record, read_key_staging_records,
 };
-use pos_store::sqlite::subject_key_staging::SubjectKeyStagingIdentityV1;
 use pos_store::sqlite::SqliteStore;
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
@@ -106,15 +105,6 @@ fn begin_destruction(
 fn destroy(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
     let request = begin_destruction(store, byte, epoch)?;
     store.complete_key_registry_destruction(request, deletion_receipt(&request))?;
-    Ok(())
-}
-
-fn foreign_record(store: &SqliteStore, byte: u8, epoch: u64) -> TestResult {
-    let encoding = OTHER_STORE.snl1_encoding();
-    store.commit_subject_key_staging_record(
-        &SubjectKeyStagingIdentityV1::new(&owner(byte)?, epoch, &encoding),
-        TimelineId::new(),
-    )?;
     Ok(())
 }
 
@@ -275,21 +265,6 @@ impl World {
         self.close_roots()?;
         self.raw_connection()?.execute_batch(sql)?;
         Ok(self.compose_again())
-    }
-
-    /// Add a record of another store through a second connection to the
-    /// open store.
-    fn insert_foreign_record(&self, byte: u8, epoch: u64) -> TestResult {
-        self.insert_foreign_row(&owner(byte)?, i64::try_from(epoch)?)
-    }
-
-    fn insert_foreign_row(&self, owner_id: &str, epoch: i64) -> TestResult {
-        self.raw_connection()?.execute(
-            "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id) \
-             VALUES (?1, ?2, X'01', ?3)",
-            rusqlite::params![owner_id, epoch, TimelineId::new().to_string()],
-        )?;
-        Ok(())
     }
 
     fn restart(&mut self) -> TestResult<Option<OwnerRootErrorV1>> {
@@ -635,29 +610,25 @@ fn another_epochs_foreign_row_does_not_shield_this_orphan() -> TestResult {
     world.expect_state(0, 0, &[1])
 }
 
-#[test]
-fn a_foreign_record_is_deleted_and_nothing_else_is() -> TestResult {
-    let mut world = Scene {
-        rows: Some(&[(2, 1, FOREIGN)]),
-        wraps: &[(2, 1)],
-        ..Scene::EMPTY
-    }
-    .build()?;
-    world.insert_foreign_record(2, 1)?;
-    assert_eq!(world.record_count()?, 1);
-    assert_eq!(world.recover(), Ok(retained(1)));
-    world.expect_state(1, 0, &[1])
+const FOREIGN_INSERT: &str = "INSERT INTO subject_key_staging \
+    (owner_id, epoch, store_file_id, root_timeline_id) VALUES";
+
+fn foreign_insert(owner_id: &str, root: &str) -> String {
+    format!("{FOREIGN_INSERT} ('{owner_id}', 1, X'01', '{root}');")
 }
 
 #[test]
-fn compose_deletes_a_foreign_record_at_start() -> TestResult {
+fn a_foreign_record_is_deleted_at_start_and_nothing_else_is() -> TestResult {
     let mut world = Scene {
-        seed: Some(|store| foreign_record(store, 2, 1)),
         rows: Some(&[(2, 1, FOREIGN)]),
         wraps: &[(2, 1)],
         ..Scene::EMPTY
     }
     .build()?;
+    let sql = foreign_insert(&owner(2)?, &TimelineId::new().to_string());
+    assert_eq!(world.restart_after(&sql)?, None);
+    assert_eq!(world.record_count()?, 0);
+    assert_eq!(world.recover(), Ok(retained(1)));
     world.expect_state(1, 0, &[1])
 }
 
@@ -847,10 +818,8 @@ fn an_unparsable_recorded_root_refuses_readiness_and_deletes_nothing() -> TestRe
 fn an_unparsable_root_of_a_foreign_record_refuses_readiness_and_deletes_nothing() -> TestResult {
     let foreign = owner(3)?;
     assert_unparsable_root_refuses(&format!(
-        "PRAGMA ignore_check_constraints = ON; \
-         DELETE FROM subject_key_staging; \
-         INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id) \
-         VALUES ('{foreign}', 1, X'01', '{UNPARSABLE_ROOT}');"
+        "PRAGMA ignore_check_constraints = ON; DELETE FROM subject_key_staging; {}",
+        foreign_insert(&foreign, UNPARSABLE_ROOT)
     ))
 }
 
