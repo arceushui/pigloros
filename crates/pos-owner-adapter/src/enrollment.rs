@@ -19,7 +19,9 @@
 //! A commit that fails after its P3a staging record and before step 6 has a
 //! definite outcome: the identity is not registered. It then runs the
 //! ADR-137 P5 deletion for this attempt at once, after wiping the root
-//! (P3): the wrap and binding files, the SNL1 row and the record. A failed
+//! (P3): the wrap and binding files, the SNL1 row and the record. So does a
+//! registration that the store refuses before it writes anything, such as one
+//! whose subject root Timeline changed since step 2. Any other failed
 //! registration (step 6) may have an unknown commit outcome, so it deletes
 //! nothing and leaves the attempt to P5 recovery at the next owner start.
 //!
@@ -56,7 +58,9 @@ mod store;
 use crate::inventory::Inventory;
 use crate::RP_ID;
 use discard::{discard_attempt, Attempt};
-pub use store::{EnrollmentStore, SubjectKeyRegistration, VolatileEnrollmentStore};
+pub use store::{
+    EnrollmentStore, RegistrationError, SubjectKeyRegistration, VolatileEnrollmentStore,
+};
 
 /// The root, the wrap salt and the subkey salt (32 bytes each) and the
 /// 12-byte wrap nonce, drawn in one fill.
@@ -210,6 +214,42 @@ impl<'lock, S: EnrollmentStore, R: SecureRandom> OwnerEnrollmentAdapter<'lock, S
             .and_then(|()| self.stage_ledger_row(row))
     }
 
+    /// P3 steps 4 to 6. A definite failure runs the P5 deletion of this attempt
+    /// before the error returns.
+    fn publish(
+        &mut self,
+        wrap: &SubjectKeyWrapV1,
+        binding: &[u8],
+        row: SubjectNonceLedgerRowV1,
+    ) -> Result<(), OwnerError> {
+        let registration = SubjectKeyRegistration {
+            owner_id: row.owner_id.clone(),
+            subject_id: self.subject,
+            epoch: row.epoch,
+            root_material_digest: row.root_material_digest,
+        };
+        let (epoch, store_file_id) = (row.epoch, row.store_file_id);
+        self.stage(&self.names, [&wrap.to_bytes(), binding], row)
+            .map_err(RegistrationError::Refused)
+            .and_then(|()| self.store.register(&registration))
+            .map_err(|error| match error {
+                RegistrationError::Refused(error) => {
+                    let attempt = Attempt {
+                        epoch,
+                        store_file_id,
+                        names: &self.names,
+                    };
+                    // A failed deletion leaves the staging record, so P5
+                    // recovery at the next owner start finishes it; the
+                    // original error is returned.
+                    let _retained =
+                        discard_attempt(self.lock, &self.owner, &mut self.store, &attempt);
+                    error
+                }
+                RegistrationError::Unconfirmed(error) => error,
+            })
+    }
+
     /// P3 step 5: re-read the ledger under the held lock, add the new row
     /// through one checked ledger replacement, then read it back.
     ///
@@ -277,8 +317,9 @@ impl<S: EnrollmentStore, R: SecureRandom> EnrollmentPort for OwnerEnrollmentAdap
     /// may refuse a ledger with up to 16 bytes of headroom that the real row
     /// would fit. The root is wiped once its digest is taken. Steps 3 to 6
     /// follow: the staging record, the wrap, the binding, the SNL1 row with
-    /// both counters at 1, and registration. When step 4 or 5 fails, the P5
-    /// deletion of this attempt runs before the error returns. It keeps
+    /// both counters at 1, and registration. When step 4 or 5 fails, or the
+    /// store refuses step 6 before writing, the P5 deletion of this attempt
+    /// runs before the error returns. It keeps
     /// everything while P1 may hold the identity or the ledger is unreadable,
     /// and keeps the files and the row when the row names another store.
     fn commit(
@@ -304,9 +345,9 @@ impl<S: EnrollmentStore, R: SecureRandom> EnrollmentPort for OwnerEnrollmentAdap
         let root_material_digest = *root.material_digest().as_bytes();
         // Only the digest is needed from here on, so the root is wiped now.
         drop(root);
-        let store_file_id = self
-            .store
-            .commit_staging_record(&self.context.owner_id, epoch)?;
+        let store_file_id =
+            self.store
+                .commit_staging_record(&self.context.owner_id, self.subject, epoch)?;
         let row = SubjectNonceLedgerRowV1 {
             owner_id: self.context.owner_id.clone(),
             epoch,
@@ -315,24 +356,7 @@ impl<S: EnrollmentStore, R: SecureRandom> EnrollmentPort for OwnerEnrollmentAdap
             data_next: 1,
             bootstrap_next: 1,
         };
-        if let Err(error) = self.stage(&self.names, [&wrap.to_bytes(), &binding], row) {
-            let attempt = Attempt {
-                subject: self.subject,
-                epoch,
-                store_file_id,
-                names: &self.names,
-            };
-            // A failed deletion leaves the staging record, so P5 recovery at
-            // the next owner start finishes it; the staging error is returned.
-            let _retained = discard_attempt(self.lock, &self.owner, &mut self.store, &attempt);
-            return Err(error);
-        }
-        self.store.register(&SubjectKeyRegistration {
-            owner_id: self.context.owner_id.clone(),
-            subject_id: self.subject,
-            epoch,
-            root_material_digest,
-        })
+        self.publish(&wrap, &binding, row)
     }
 
     /// Dropping the candidate wipes its root; nothing durable exists yet.
