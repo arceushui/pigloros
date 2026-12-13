@@ -62,7 +62,7 @@ mod cases {
 
     impl Attempt {
         fn new() -> TestResult<Self> {
-            let runtime = tempfile::tempdir()?;
+            let runtime = crate::test_fixtures::registry_tempdir()?;
             fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700))?;
             for child in ["registry", "attempts"] {
                 fs::create_dir(runtime.path().join(child))?;
@@ -460,7 +460,7 @@ mod cases {
     /// it is not a concurrency stress test.
     #[tokio::test(start_paused = true)]
     async fn eight_joined_lifecycles_each_end_with_their_intent_deleted_last() -> TestResult {
-        let runtime = tempfile::tempdir()?;
+        let runtime = crate::test_fixtures::registry_tempdir()?;
         fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700))?;
         for child in ["registry", "attempts"] {
             fs::create_dir(runtime.path().join(child))?;
