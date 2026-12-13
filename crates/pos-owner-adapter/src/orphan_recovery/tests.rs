@@ -280,11 +280,14 @@ impl World {
     /// Add a record of another store through a second connection to the
     /// open store.
     fn insert_foreign_record(&self, byte: u8, epoch: u64) -> TestResult {
-        let values = (owner(byte)?, i64::try_from(epoch)?);
+        self.insert_foreign_row(&owner(byte)?, i64::try_from(epoch)?)
+    }
+
+    fn insert_foreign_row(&self, owner_id: &str, epoch: i64) -> TestResult {
         self.raw_connection()?.execute(
             "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id) \
              VALUES (?1, ?2, X'01', ?3)",
-            rusqlite::params![values.0, values.1, TimelineId::new().to_string()],
+            rusqlite::params![owner_id, epoch, TimelineId::new().to_string()],
         )?;
         Ok(())
     }

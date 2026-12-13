@@ -373,10 +373,14 @@ impl Installed {
     /// Returns the failure of creating the directories or the store.
     pub fn without_registry() -> TestResult<Self> {
         let fixture = Self::empty()?;
-        create_store(&fixture.store_path(), &[fixture.subject], true, false)?;
-        fixture.install()?;
-        fixture.write_state_leaf()?;
+        fixture.provision_without_registry()?;
         Ok(fixture)
+    }
+
+    fn provision_without_registry(&self) -> TestResult {
+        create_store(&self.store_path(), &[self.subject], true, false)?;
+        self.install()?;
+        self.write_state_leaf()
     }
 
     /// The same store without the namespace installation the Gateway performs.

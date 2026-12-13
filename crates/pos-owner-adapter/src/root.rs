@@ -301,8 +301,15 @@ fn admit_readiness(
         .map_err(OwnerStoreCompositionErrorV1::Store)
         .map_err(report)
         .and_then(|ready| ready.ok().ok_or(OwnerRootErrorV1::ErasureFenceUnreadable))
-        .and_then(|()| admit_ledger(lock))
-        .and_then(|()| recover_startup(store, lock))
+        .and_then(|()| admit_after_probe(store, lock))
+}
+
+/// Admit the ledger, then recover the orphans of unregistered attempts.
+fn admit_after_probe(
+    store: &mut QualifiedSqliteStoreV1,
+    lock: &SubjectEncryptorLock,
+) -> Result<(), OwnerRootErrorV1> {
+    admit_ledger(lock).and_then(|()| recover_startup(store, lock))
 }
 
 /// Create the canonical empty ledger when it is absent, then require the
