@@ -733,6 +733,7 @@ fn fence_sql(timeline: TimelineId, code: u8, malformed: bool) -> String {
 #[test]
 fn a_fenced_recorded_root_keeps_its_attempt_and_readiness_stays_ready() -> TestResult {
     for (code, malformed) in [(2, false), (9, true)] {
+        let case = format!("code {code}, malformed {malformed}");
         let mut world = Scene {
             rows: Some(&[(2, 1, OWN), (3, 1, OWN)]),
             wraps: &[(2, 1), (3, 1)],
@@ -744,37 +745,66 @@ fn a_fenced_recorded_root_keeps_its_attempt_and_readiness_stays_ready() -> TestR
         world.own_record(3, 1)?;
         assert_eq!(
             world.restart_after(&fence_sql(fenced, code, malformed))?,
-            None
+            None,
+            "{case}"
         );
         world.expect_state(1, 1, &[1])?;
-        assert_eq!(world.staging_rows()?[0].owner_id, owner(2)?);
-        assert_eq!(world.recover(), Ok(retained(1)));
+        assert_eq!(world.staging_rows()?[0].owner_id, owner(2)?, "{case}");
+        assert_eq!(world.recover(), Ok(retained(1)), "{case}");
         world.expect_state(1, 1, &[1])?;
     }
     Ok(())
 }
 
-#[test]
-fn an_unparsable_recorded_root_refuses_readiness_and_deletes_nothing() -> TestResult {
-    let mut world = Scene {
-        rows: Some(&[(2, 1, OWN)]),
-        wraps: &[(2, 1)],
-        records: &[(2, 1)],
-        ..Scene::EMPTY
-    }
-    .build()?;
-    let bad = format!(
+fn unparsable_root_sql() -> String {
+    format!(
         "PRAGMA ignore_check_constraints = ON; \
          UPDATE subject_key_staging SET root_timeline_id = '{}';",
         "Z".repeat(26)
-    );
+    )
+}
+
+fn raw_record_count(world: &World) -> TestResult<i64> {
+    Ok(
+        rusqlite::Connection::open(world.database.path().join(MAIN))?.query_row(
+            "SELECT count(*) FROM subject_key_staging",
+            [],
+            |row| row.get(0),
+        )?,
+    )
+}
+
+fn assert_unparsable_root_refuses(scene: &Scene) -> TestResult {
+    let mut world = scene.build()?;
+    let records = world.record_count()?;
     assert_eq!(
-        world.restart_after(&bad)?,
+        world.restart_after(&unparsable_root_sql())?,
         Some(OwnerRootErrorV1::InterfaceUnavailable)
     );
     assert_eq!(world.files()?.len(), 1);
     assert_eq!(world.ledger_epochs()?, vec![1]);
+    assert_eq!(raw_record_count(&world)?, i64::try_from(records)?);
     Ok(())
+}
+
+#[test]
+fn an_unparsable_recorded_root_refuses_readiness_and_deletes_nothing() -> TestResult {
+    assert_unparsable_root_refuses(&Scene {
+        rows: Some(&[(2, 1, OWN)]),
+        wraps: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    })
+}
+
+#[test]
+fn an_unparsable_root_of_a_foreign_record_refuses_readiness_and_deletes_nothing() -> TestResult {
+    assert_unparsable_root_refuses(&Scene {
+        seed: Some(|store| foreign_record(store, 2, 1)),
+        rows: Some(&[(2, 1, FOREIGN)]),
+        wraps: &[(2, 1)],
+        ..Scene::EMPTY
+    })
 }
 
 #[test]

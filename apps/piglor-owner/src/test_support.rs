@@ -254,10 +254,12 @@ pub(crate) fn open_attached(path: &Path) -> TestResult<SqliteStore> {
     Ok(store)
 }
 
-fn open_new(path: &Path) -> TestResult<SqliteStore> {
+fn open_new(path: &Path, registry: bool) -> TestResult<SqliteStore> {
     let mut store = open_plain(path)?;
     bind_open_gate(&mut store)?;
-    store.save_key_registry(&KeyRegistryStateV1::new())?;
+    if registry {
+        store.save_key_registry(&KeyRegistryStateV1::new())?;
+    }
     Ok(store)
 }
 
@@ -297,8 +299,13 @@ fn seed_timelines(
     Ok(())
 }
 
-fn create_store(path: &Path, owners: &[EntityId], consent_timeline: bool) -> TestResult {
-    let mut store = open_new(path)?;
+fn create_store(
+    path: &Path,
+    owners: &[EntityId],
+    consent_timeline: bool,
+    registry: bool,
+) -> TestResult {
+    let mut store = open_new(path, registry)?;
     bind_mode(&mut store)?;
     seed_timelines(&mut store, owners, consent_timeline)?;
     drop(store);
@@ -354,6 +361,19 @@ impl Installed {
         Ok((fixture, second))
     }
 
+    /// The same store without the key registry, which the first enrollment
+    /// creates.
+    ///
+    /// # Errors
+    /// Returns the failure of creating the directories or the store.
+    pub fn without_registry() -> TestResult<Self> {
+        let fixture = Self::empty()?;
+        create_store(&fixture.store_path(), &[fixture.subject], true, false)?;
+        fixture.install()?;
+        fixture.write_state_leaf()?;
+        Ok(fixture)
+    }
+
     /// The same store without the namespace installation the Gateway performs.
     ///
     /// # Errors
@@ -384,6 +404,7 @@ impl Installed {
             &self.store_path(),
             &vec![self.subject; roots],
             consent_timeline,
+            true,
         )?;
         if installed {
             self.install()?;
@@ -392,7 +413,7 @@ impl Installed {
     }
 
     fn provision_owners(&self, owners: &[EntityId]) -> TestResult {
-        create_store(&self.store_path(), owners, true)?;
+        create_store(&self.store_path(), owners, true, true)?;
         self.install()?;
         self.write_state_leaf()
     }

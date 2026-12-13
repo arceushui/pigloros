@@ -15,9 +15,7 @@ use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::{SubjectNonceLedgerRowV1, SubjectNonceLedgerV1};
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::gateway_consent_lease::GatewayConsentLeaseErrorV1;
-use pos_store::sqlite::owner_store_adapters::key_lifecycle;
 use pos_store::sqlite::subject_append_receipts::APPEND_MAC_KEY_FILE_NAME;
-use pos_store::sqlite::subject_key_staging::SubjectKeyLifecycleV1;
 use pos_store::sqlite::SqliteStore;
 use pos_store::subject_data_consumer::{SubjectDataConsumerErrorV1, SubjectNonceReservationPortV1};
 use sha2::{Digest, Sha256};
@@ -412,17 +410,28 @@ fn a_present_corrupt_ledger_refuses_readiness_and_is_never_touched() -> TestResu
     Ok(())
 }
 
+fn registry_rows(fixture: &Fixture) -> TestResult<i64> {
+    Ok(
+        rusqlite::Connection::open(fixture.database.path().join(MAIN))?.query_row(
+            "SELECT count(*) FROM key_registry",
+            [],
+            |row| row.get(0),
+        )?,
+    )
+}
+
 #[test]
-fn composing_provisions_the_key_registry() -> TestResult {
+fn composing_over_an_absent_registry_writes_none_and_registration_creates_it() -> TestResult {
     let fixture = installed(true)?;
-    let owner_id = subject_owner_id(subject())?;
+    recompose(&fixture)?;
+    assert_eq!(registry_rows(&fixture)?, 0);
     let mut root = OwnerRootV1::compose(&fixture.paths())?;
-    let lifecycle = root
-        .seams()
-        .store
-        .guarded(|binding| key_lifecycle(binding, &owner_id, 1))??;
-    assert_eq!(lifecycle, SubjectKeyLifecycleV1::Absent);
+    assert_eq!(
+        root.register_signing_identity(1, &signing_material()),
+        Ok(KeyRegistrationOutcomeV1::Registered)
+    );
     root.close()?;
+    assert_eq!(registry_rows(&fixture)?, 1);
     Ok(())
 }
 

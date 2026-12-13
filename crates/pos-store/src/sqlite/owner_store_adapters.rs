@@ -363,17 +363,6 @@ pub fn pending_key_destructions(
     binding.store().pending_subject_key_destructions()
 }
 
-/// Create the empty key registry when the store holds none.
-///
-/// # Errors
-/// Fails closed with the staging refusal for an unreadable registry or a
-/// failed write.
-pub fn provision_key_registry(
-    binding: &mut ProtectedStoreFileBindingV1<'_>,
-) -> Result<(), CoreError> {
-    binding.store().provision_key_registry_if_absent()
-}
-
 /// Register the owner's own signing identity, the fixed owner id and role, at
 /// `epoch`.
 ///

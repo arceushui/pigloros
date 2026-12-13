@@ -754,49 +754,63 @@ impl SqliteStore {
     /// The remaining own records are orphans of this store, returned in
     /// `(owner_id, epoch)` order and left in the table, except those whose
     /// recorded root Timeline carries a B6 row (well-formed, unreadable or
-    /// malformed): those stay in the table and out of the result, with their
-    /// files and SNL1 row, for a later start, and recovery goes on. The owner applies the
-    /// P5 SNL1 guard, deletes the wrap and binding files and the SNL1 row
-    /// where the guard allows, and then calls
+    /// malformed). Those stay in the table and out of the result, with their
+    /// files and SNL1 row, for a later start, and recovery goes on. The B6
+    /// read is part of this transaction; the owner's later deletion of files,
+    /// SNL1 row and record happens outside it.
+    ///
+    /// The owner applies the P5 SNL1 guard, deletes the wrap and binding files
+    /// and the SNL1 row where the guard allows, and then calls
     /// [`Self::delete_subject_key_staging_record`] for each.
+    ///
+    /// A store with no registry has no staging records to recover: nothing is
+    /// read or written and the result is empty.
     ///
     /// # Errors
     /// Fails closed, with a fixed message, and deletes nothing, for an empty
-    /// or over-long `bound_store_file_id`, an absent or unreadable registry
-    /// (readiness is refused, never treated as empty), a staging row that does
-    /// not parse or more rows than the bound, a stale inventory data version,
-    /// and a failed write.
+    /// or over-long `bound_store_file_id`, an unreadable registry (readiness is
+    /// refused, never treated as empty), a staging row that does not parse or
+    /// more rows than the bound, a stale inventory data version, and a failed
+    /// write.
     pub fn recover_subject_key_staging(
         &self,
         bound_store_file_id: &[u8],
     ) -> Result<Vec<SubjectKeyStagingRecordV1>, CoreError> {
         checked_store_file_id(bound_store_file_id).and_then(|bound| {
             self.staging_transaction(|store| {
-                store.available_subject_registry().and_then(|registry| {
-                    read_staging_rows(&store.conn).and_then(|rows| {
-                        let (candidates, settled): (Vec<_>, Vec<_>) =
-                            rows.into_iter().partition(|row| {
-                                row.record.store_file_id == bound
-                                    && lifecycle_in(
-                                        &registry,
-                                        identity_of(row.owner, row.record.epoch),
-                                    ) == SubjectKeyLifecycleV1::Absent
-                            });
-                        settled
-                            .iter()
-                            .try_for_each(|row| {
-                                delete_record(
-                                    &store.conn,
-                                    &row.record.owner_id,
-                                    row.stored_epoch,
-                                    &row.record.store_file_id,
-                                )
-                                .map(|_| ())
-                            })
-                            .map(|()| unfenced_records(&store.conn, candidates))
-                    })
+                store.load_key_registry().and_then(|registry| {
+                    registry.map_or_else(
+                        || Ok(Vec::new()),
+                        |registry| store.recover_staged_rows(&registry, bound),
+                    )
                 })
             })
+        })
+    }
+
+    fn recover_staged_rows(
+        &self,
+        registry: &KeyRegistryStateV1,
+        bound: &[u8],
+    ) -> Result<Vec<SubjectKeyStagingRecordV1>, CoreError> {
+        read_staging_rows(&self.conn).and_then(|rows| {
+            let (candidates, settled): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
+                row.record.store_file_id == bound
+                    && lifecycle_in(registry, identity_of(row.owner, row.record.epoch))
+                        == SubjectKeyLifecycleV1::Absent
+            });
+            settled
+                .iter()
+                .try_for_each(|row| {
+                    delete_record(
+                        &self.conn,
+                        &row.record.owner_id,
+                        row.stored_epoch,
+                        &row.record.store_file_id,
+                    )
+                    .map(|_| ())
+                })
+                .map(|()| unfenced_records(&self.conn, candidates))
         })
     }
 

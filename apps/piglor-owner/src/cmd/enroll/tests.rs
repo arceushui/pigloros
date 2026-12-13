@@ -51,6 +51,15 @@ fn enrollment_stores_the_wrap_and_binding_and_leaves_the_streams_empty() -> Test
 }
 
 #[test]
+fn the_first_enrollment_creates_the_key_registry_a_store_lacks() -> TestResult {
+    let fixture = Installed::without_registry()?;
+    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
+    assert_eq!(artifacts(&fixture)?.len(), 2);
+    assert_eq!(ledger_epochs(&fixture)?, vec![1]);
+    Ok(())
+}
+
+#[test]
 fn the_same_device_enrolls_the_subject_again_at_the_next_epoch() -> TestResult {
     let fixture = Installed::new()?;
     assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));

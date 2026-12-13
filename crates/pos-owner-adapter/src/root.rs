@@ -20,10 +20,10 @@
 //! 6. SNL1 admission: the canonical empty ledger is created under the held
 //!    lock only when the nonce ledger is absent, and the ledger then must
 //!    decode and validate. A present ledger is never rewritten;
-//! 7. orphan recovery: the empty key registry is created when the store holds
-//!    none, then every unregistered attempt of this store is cleaned up,
+//! 7. orphan recovery: every unregistered attempt of this store is cleaned up,
 //!    except an attempt whose recorded root Timeline carries a B6 row, which
-//!    is left for a later start.
+//!    is left for a later start. A store with no key registry has no attempts,
+//!    and compose creates none.
 //!
 //! The destruction recovery that follows is not run yet.
 //!
@@ -60,19 +60,19 @@ use pos_store::owner_store_composition::{OwnerStoreCompositionErrorV1, OwnerStor
 use pos_store::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use pos_store::sqlite::owner_consent_append::bind_owner_consent_permit;
 use pos_store::sqlite::owner_store_adapters::{
-    provision_key_registry, register_owner_signing_key, require_erasure_fence_table_ready,
+    register_owner_signing_key, require_erasure_fence_table_ready,
 };
 use pos_store::sqlite::subject_append_receipts::SubjectAppendMacKeyV1;
 use pos_store::subject_nonce_reservation::{
     DurableSubjectNonceReservationV1, SubjectNonceLedgerStorageErrorV1, SubjectNonceLedgerStorageV1,
 };
 
+use crate::enrollment::read_ledger;
+use crate::orphan_recovery::recover_orphans;
+
 /// The leaf of the E16 state directory that holds the lock, the ledger and the
 /// append-MAC key.
 const STATE_LEAF: &str = "pigloros";
-
-use crate::enrollment::read_ledger;
-use crate::orphan_recovery::recover_orphans;
 
 mod signing_key;
 
@@ -327,26 +327,14 @@ fn provision_ledger(lock: &SubjectEncryptorLock) -> Result<(), OwnerRootErrorV1>
         })
 }
 
-/// Provision the key registry when the store holds none, then recover the
-/// orphans of unregistered attempts.
+/// Recover the orphans of unregistered attempts of this store.
 fn recover_startup(
     store: &mut QualifiedSqliteStoreV1,
     lock: &SubjectEncryptorLock,
 ) -> Result<(), OwnerRootErrorV1> {
-    store
-        .guarded(provision_key_registry)
-        .map_err(OwnerStoreCompositionErrorV1::Store)
-        .map_err(report)
-        .and_then(|provisioned| {
-            provisioned
-                .ok()
-                .ok_or(OwnerRootErrorV1::InterfaceUnavailable)
-        })
-        .and_then(|()| {
-            recover_orphans(lock, store)
-                .map(drop)
-                .map_err(|_| OwnerRootErrorV1::InterfaceUnavailable)
-        })
+    recover_orphans(lock, store)
+        .map(drop)
+        .map_err(|_| OwnerRootErrorV1::InterfaceUnavailable)
 }
 
 /// Close a store the root will not keep. A close that is not proven leaves the

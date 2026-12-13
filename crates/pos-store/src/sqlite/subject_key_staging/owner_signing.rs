@@ -33,23 +33,6 @@ impl SqliteStore {
         })
     }
 
-    /// Create the empty key registry when the store holds none, so that P1
-    /// reads at owner start find one. A registry that exists is never touched.
-    ///
-    /// # Errors
-    /// Fails closed, with a fixed message, for an unreadable registry, a stale
-    /// inventory data version and a failed write.
-    pub fn provision_key_registry_if_absent(&self) -> Result<(), CoreError> {
-        self.staging_transaction(|store| {
-            store.load_key_registry().and_then(|registry| {
-                registry.map_or_else(
-                    || store.save_key_registry_in_transaction(&KeyRegistryStateV1::new()),
-                    |_| Ok(()),
-                )
-            })
-        })
-    }
-
     /// Register the owner's own signing identity at `epoch`, creating the
     /// registry when the store holds none.
     ///
