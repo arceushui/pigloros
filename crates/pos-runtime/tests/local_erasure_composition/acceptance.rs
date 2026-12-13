@@ -441,7 +441,7 @@ fn a_closure_that_outgrows_its_bound_commits_scope_invalid_at_freeze() -> TestRe
 fn the_retry_cap_ends_a_transient_failure_in_partial_failure() -> TestResult {
     let store = driver_store()?;
     let request = request_of(1)?;
-    let mut host = store.host(&driver_case()?, 4_096)?;
+    let mut host = store.contended_host(&driver_case()?, 4_096)?;
     submitted(&mut host, 1, ErasureScopeV1::ConsentedSharedData)?;
     let receipts = held_attempts(&store, &mut host, LOCAL_ERASURE_AUTO_RETRY_MAX_V1 + 1)?;
     assert_eq!(
