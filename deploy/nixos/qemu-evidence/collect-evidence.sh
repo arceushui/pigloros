@@ -157,8 +157,8 @@ EVIDENCE_LIMIT=65536
 # The most bytes of the case's runtime and attempt unit journal that execute-stderr keeps: the
 # newest lines, which show the path that failed.
 JOURNAL_LIMIT=16384
-# The most bytes of the case's earliest control-exchange timing lines that execute-stderr keeps
-# before the journal's newest lines: a flood of later exchanges cannot push out the first one.
+# The most bytes of the case's earliest control-exchange timing and lifecycle quarantine lines that
+# execute-stderr keeps before the journal's newest lines: a flood of later lines cannot push out the first.
 TIMING_LIMIT=8192
 # The room that execute-stderr keeps for the stager's status line.
 STATUS_LINE_LIMIT=32
@@ -407,6 +407,25 @@ remove_exports() {
 }
 trap remove_exports EXIT
 
+# The first describe of the running provider: its runtime-signed SDY1 and the SPM1 it was
+# admitted from, as raw files next to the case's other records. Both files are empty when the
+# describe did not capture them; the checker judges the status and the bytes.
+capture_describe() { # DIRECTORY EXPORTS MAIN_PID
+  local status=0
+  : >"$1/sdy1"
+  : >"$1/spm1"
+  pos-sandboxd-conformance describe "$2" "$3" </dev/null >"$1/describe-report" 2>"$1/describe-stderr" \
+    || status=$?
+  printf '%s\n' "${status}" >"$1/describe-status"
+  if [[ ${status} -eq 0 ]]; then
+    cp -- "$2/sdy1" "$2/spm1" "$1/" || true
+  fi
+  local file
+  for file in sdy1 spm1 describe-report describe-stderr; do
+    cap_evidence "$1/${file}"
+  done
+}
+
 daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
   local dir="daemon/$1" image="$2" certificate="$3" description="$4"
   local fifo="${STAGE_FIFO}" control line binary pid started_since status=0 start=0 stop=0
@@ -468,6 +487,9 @@ daemon_case() { # NAME IMAGE CERTIFICATE_DER DESCRIPTION ADAPTER_ARGS...
     runtime_credentials >"${dir}/runtime-credentials"
     readlink "/proc/$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")/exe" >"${dir}/runtime-exe" || true
     find "${RUNTIME_ROOT}" -printf '%P\t%y\t%m\n' | sort >"${dir}/runtime-tree"
+    if [[ ${dir} == daemon/start ]]; then
+      capture_describe "${dir}" "${exports}" "$(systemctl show --property=MainPID --value "${RUNTIME_UNIT}.service")"
+    fi
     execute_case "${dir}" "${exports}" "${started_since}"
     if [[ ${dir} == daemon/provider-death ]]; then
       recover_fixture_runtime "${dir}" "${binary}"
@@ -801,7 +823,7 @@ provider_case() { # ID MEMORY TASKS WATCHDOG_MS OUTPUT_BYTES WORK_BYTES ATTEMPTS
   timing="$({ journalctl --boot --since="@${began}" --no-pager --output=short-monotonic \
     --unit="${RUNTIME_UNIT}.service" || true; } \
     | LC_ALL=C awk -v limit="${TIMING_LIMIT}" '
-      /^\[ *[0-9]+\.[0-9]+\] [^ ]+ [^ :]+(\[[0-9]+\])?: control-exchange timing:/ && !full {
+      /^\[ *[0-9]+\.[0-9]+\] [^ ]+ [^ :]+(\[[0-9]+\])?: (control-exchange timing|lifecycle quarantine):/ && !full {
         if (count < 64 && bytes + length($0) + 1 <= limit) { print; count++; bytes += length($0) + 1 } else { full = 1 }
       }')"
   if [[ -n ${timing} ]]; then

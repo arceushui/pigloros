@@ -153,11 +153,9 @@ mod composition_fallback_registry_schema;
 pub mod consent_authority_fence;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod consent_revocation_checks;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_revocation_coordinator;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod consent_revocation_journal;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_revocation_types;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_revocation_writers;
@@ -4439,17 +4437,7 @@ impl SqliteStore {
         cleanup_scope: Option<AppendDedupScope>,
     ) -> Result<Option<Vec<Event>>, CoreError> {
         if gateway_consent {
-            let bound_permit = self.consent_permits.gateway().ok_or_else(|| {
-                CoreError::Storage("Gateway consent authority is not bound".to_owned())
-            })?;
-            let permit = permit.ok_or_else(|| {
-                CoreError::Storage("Gateway consent append permit is missing".to_owned())
-            })?;
-            if permit != bound_permit {
-                return Err(CoreError::Storage(
-                    "Gateway consent append permit does not match the bound authority".to_owned(),
-                ));
-            }
+            crate::ensure_gateway_consent_permit(self.consent_permits.gateway(), permit)?;
         }
         let scope = begin_immediate_scope(&self.conn)?;
         let result = self.validate_erasure_inventory_data_version().and_then(|()| {
@@ -4510,7 +4498,7 @@ impl SqliteStore {
                 ))
             })()
         });
-        finish_immediate_scope(&self.conn, scope, result)
+        finish_bounded_append_scope(&self.conn, scope, result, gateway_consent)
     }
 
     fn logical_prefix(&self, timeline: TimelineId) -> Result<u64, CoreError> {
@@ -6531,14 +6519,13 @@ impl EventStore for SqliteStore {
         })
     }
 
-    fn append_consent_revocation_bounded(
+    fn append_unshared_consent_revocation(
         &mut self,
         timeline: TimelineId,
         drafts: &[EventDraft],
         permit: ConsentAppendPermit,
-        max_owned_events: u64,
         cleanup_scope: AppendDedupScope,
-    ) -> Result<Option<Vec<Event>>, CoreError> {
+    ) -> Result<Vec<Event>, CoreError> {
         self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, |store| {
             crate::ensure_gateway_consent_revocation(drafts, timeline)
                 .and_then(|()| crate::ensure_gateway_consent_types(drafts, timeline))
@@ -6546,12 +6533,13 @@ impl EventStore for SqliteStore {
                     store.append_bounded_visible(
                         timeline,
                         drafts,
-                        max_owned_events,
+                        u64::MAX,
                         true,
                         Some(permit),
                         Some(cleanup_scope),
                     )
                 })
+                .and_then(crate::unbounded_append_events)
         })
     }
 
@@ -11776,13 +11764,30 @@ fn begin_immediate_scope(connection: &Connection) -> Result<SqliteImmediateScope
     }
 }
 
+fn commit_rolled_back_storage(commit_error: &rusqlite::Error) -> CoreError {
+    CoreError::Storage(format!("transaction commit failed: {commit_error}"))
+}
+
 fn finish_immediate_scope<T>(
     connection: &Connection,
     scope: SqliteImmediateScopeV1,
     result: Result<T, CoreError>,
 ) -> Result<T, CoreError> {
+    finish_immediate_scope_with(connection, scope, result, commit_rolled_back_storage)
+}
+
+/// Finish an immediate scope; `rolled_back` names a failed commit whose
+/// rollback succeeded, which wrote nothing.
+fn finish_immediate_scope_with<T>(
+    connection: &Connection,
+    scope: SqliteImmediateScopeV1,
+    result: Result<T, CoreError>,
+    rolled_back: impl FnOnce(&rusqlite::Error) -> CoreError,
+) -> Result<T, CoreError> {
     match scope {
-        SqliteImmediateScopeV1::Transaction => finish_immediate_transaction(connection, result),
+        SqliteImmediateScopeV1::Transaction => {
+            finish_immediate_transaction_with(connection, result, rolled_back)
+        }
         SqliteImmediateScopeV1::Savepoint => match result {
             Ok(value) => connection
                 .execute_batch("RELEASE SAVEPOINT pigloros_protected_effect")
@@ -11808,16 +11813,52 @@ fn finish_immediate_scope<T>(
     }
 }
 
+/// Finish a bounded append; only a Gateway consent append classifies a
+/// failed commit, and only in a transaction scope: a failed `RELEASE` of a
+/// savepoint stays `StorageOutcomeUnknown` whatever the flag.
+fn finish_bounded_append_scope<T>(
+    connection: &Connection,
+    scope: SqliteImmediateScopeV1,
+    result: Result<T, CoreError>,
+    gateway_consent: bool,
+) -> Result<T, CoreError> {
+    if gateway_consent {
+        finish_immediate_scope_with(connection, scope, result, consent_commit_failure)
+    } else {
+        finish_immediate_scope(connection, scope, result)
+    }
+}
+
+/// The error of a Gateway consent commit that failed and rolled back.
+///
+/// Only a constraint violation proves nothing was written; an I/O, disk-full
+/// or any other commit failure may leave the commit durable.
+fn consent_commit_failure(commit_error: &rusqlite::Error) -> CoreError {
+    if commit_error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+        CoreError::ConsentAppendRefused(pos_core::ConsentAppendRefusalV1::CommitRolledBack)
+    } else {
+        commit_rolled_back_storage(commit_error)
+    }
+}
+
 fn finish_immediate_transaction<T>(
     conn: &Connection,
     result: Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    finish_immediate_transaction_with(conn, result, commit_rolled_back_storage)
+}
+
+fn finish_immediate_transaction_with<T>(
+    conn: &Connection,
+    result: Result<T, CoreError>,
+    rolled_back: impl FnOnce(&rusqlite::Error) -> CoreError,
 ) -> Result<T, CoreError> {
     finish_transaction(
         conn,
         result,
         |commit_error, rollback_error| {
             rollback_error.map_or_else(
-                || CoreError::Storage(format!("transaction commit failed: {commit_error}")),
+                || rolled_back(&commit_error),
                 |rollback_error| {
                     CoreError::StorageOutcomeUnknown(format!(
                         "transaction commit failed: {commit_error}; rollback failed: {rollback_error}"
@@ -27175,14 +27216,13 @@ mod coverage_entrypoints {
         let timeline = ok(append_store.create_timeline("owner-append"));
         let scope = AppendDedupScope::from_keyed_hash([121; 32]);
         let first_revocation = revocation_draft(subject, grantee, 1);
-        let committed = ok(append_store.append_consent_revocation_bounded(
+        let committed = ok(append_store.append_unshared_consent_revocation(
             timeline.id(),
             std::slice::from_ref(&first_revocation),
             permit,
-            1,
             scope,
         ));
-        assert_eq!(some(committed).len(), 1);
+        assert_eq!(committed.len(), 1);
         assert_eq!(
             some(ok(append_store.get_timeline(timeline.id())))
                 .meta
@@ -27198,14 +27238,74 @@ mod coverage_entrypoints {
         ok(existing_owner.bind_consent_authority(permit));
         let existing_timeline = ok(existing_owner.create_timeline("existing-owner"));
         for fence_seq in [1, 2] {
-            ok(existing_owner.append_consent_revocation_bounded(
+            ok(existing_owner.append_unshared_consent_revocation(
                 existing_timeline.id(),
                 std::slice::from_ref(&revocation_draft(subject, grantee, fence_seq)),
                 permit,
-                2,
                 scope,
             ));
         }
+    }
+
+    #[test]
+    fn only_a_constraint_commit_failure_is_a_definite_consent_refusal() {
+        let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        for constraint in [
+            rusqlite::ffi::SQLITE_CONSTRAINT,
+            rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
+        ] {
+            assert!(matches!(
+                consent_commit_failure(&failure(constraint)),
+                CoreError::ConsentAppendRefused(pos_core::ConsentAppendRefusalV1::CommitRolledBack)
+            ));
+        }
+        for other in [
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_BUSY,
+        ] {
+            assert!(matches!(
+                consent_commit_failure(&failure(other)),
+                CoreError::Storage(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_rolled_back_consent_commit_is_a_typed_refusal_that_wrote_nothing() {
+        let permit =
+            ok(ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit());
+        let mut store = tests::new_store();
+        ok(store.bind_consent_authority(permit));
+        let timeline = ok(store.create_timeline("rolled-back-commit"));
+        let revocation = revocation_draft(EntityId::new(), EntityId::new(), 1);
+        let scope = AppendDedupScope::from_keyed_hash([123; 32]);
+        ok(store.conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE commit_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE commit_child(
+                 parent_id INTEGER REFERENCES commit_parent(id)
+                     DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_commit AFTER INSERT ON pending_append_identity_cleanup
+             BEGIN INSERT INTO commit_child(parent_id) VALUES (1); END",
+        ));
+        let refused = store
+            .append_unshared_consent_revocation(
+                timeline.id(),
+                std::slice::from_ref(&revocation),
+                permit,
+                scope,
+            )
+            .err();
+        assert!(matches!(
+            refused,
+            Some(CoreError::ConsentAppendRefused(
+                pos_core::ConsentAppendRefusalV1::CommitRolledBack
+            ))
+        ));
+        assert_eq!(ok(store.logical_head(timeline.id())), Seq::ZERO);
+        assert_eq!(ok(store.pending_append_identity_cleanup()), None);
     }
 
     #[test]
@@ -27229,11 +27329,10 @@ mod coverage_entrypoints {
         ok(owner_tx_error
             .conn
             .execute_batch("DROP TABLE timeline_owners"));
-        expect_err(owner_tx_error.append_consent_revocation_bounded(
+        expect_err(owner_tx_error.append_unshared_consent_revocation(
             owner_tx_timeline.id(),
             std::slice::from_ref(&revocation),
             permit,
-            1,
             scope,
         ));
 
@@ -27244,11 +27343,10 @@ mod coverage_entrypoints {
             "CREATE TRIGGER deny_timeline_owner BEFORE INSERT ON timeline_owners
              BEGIN SELECT RAISE(ABORT, 'owner write denied'); END",
         ));
-        expect_err(owner_write_error.append_consent_revocation_bounded(
+        expect_err(owner_write_error.append_unshared_consent_revocation(
             owner_write_timeline.id(),
             std::slice::from_ref(&revocation),
             permit,
-            1,
             scope,
         ));
     }
@@ -27429,11 +27527,10 @@ mod coverage_entrypoints {
         ok(cleanup_write_error
             .conn
             .execute_batch("DROP TABLE pending_append_identity_cleanup"));
-        expect_err(cleanup_write_error.append_consent_revocation_bounded(
+        expect_err(cleanup_write_error.append_unshared_consent_revocation(
             cleanup_timeline.id(),
             std::slice::from_ref(&revocation),
             permit,
-            1,
             AppendDedupScope::from_keyed_hash([122; 32]),
         ));
 
@@ -27532,11 +27629,10 @@ mod coverage_entrypoints {
             pos_core::timeline::TimelineMeta::root_owned("pre-owned-consent", subject),
         ));
         ok(owned.bind_consent_authority(permit));
-        ok(owned.append_consent_revocation_bounded(
+        ok(owned.append_unshared_consent_revocation(
             timeline.id(),
             std::slice::from_ref(&revocation_draft(subject, EntityId::new(), 1)),
             permit,
-            1,
             AppendDedupScope::from_keyed_hash([123; 32]),
         ));
 

@@ -15,8 +15,9 @@ use std::{
 use pos_reference::{
     provider_admission::AdmittedAuthority,
     sandbox_provider_protocol::{
-        AdmissionAuthority, LocalNetworkAdmission, NetworkCapability, NetworkCaptureStore,
-        NetworkEndpointConnector, NetworkExchangePlan, NetworkProxyLimits, SandboxExecutionMode,
+        AdmissionAuthority, DbusProperty, DbusValue, LocalNetworkAdmission, NetworkCapability,
+        NetworkCaptureStore, NetworkEndpointConnector, NetworkExchangePlan, NetworkProxyLimits,
+        SandboxExecutionMode,
     },
 };
 
@@ -46,6 +47,184 @@ pub(crate) fn checked_root(attempt: &AdmittedAttempt) -> crate::CheckedRoot {
         attempt.clone(),
         crate::RootIdentity::FIXTURE,
     )
+}
+
+pub(crate) fn provider_namespaces() -> crate::ProviderNamespaces {
+    crate::ProviderNamespaces::for_test(
+        *crate::KernelObservation::fixture([0x11; 16]).provider_namespaces(),
+    )
+}
+
+pub(crate) fn sort_properties(
+    properties: &mut [pos_reference::sandbox_provider_protocol::DbusProperty],
+) {
+    properties
+        .sort_by(|left, right| (left.name.len(), &left.name).cmp(&(right.name.len(), &right.name)));
+}
+
+pub(crate) fn terminal_hold_rqe1_properties(
+    root_directory: String,
+    root_image_policy: String,
+) -> (Vec<DbusProperty>, Vec<DbusProperty>) {
+    let mut requested = crate::TransientUnitHardening::requested_properties()
+        .iter()
+        .map(|property| DbusProperty {
+            name: property.name().to_owned(),
+            value: match property.value() {
+                crate::SystemdHardeningValue::Bool(value) => DbusValue::Bool(value),
+                crate::SystemdHardeningValue::String(value) => DbusValue::String(value.to_owned()),
+                crate::SystemdHardeningValue::U64(value) => DbusValue::U64(value),
+                crate::SystemdHardeningValue::U32(value) => DbusValue::U32(value),
+                crate::SystemdHardeningValue::I32(value) => DbusValue::I32(value),
+                crate::SystemdHardeningValue::StringArray(values) => {
+                    DbusValue::StringArray(values.iter().map(|value| (*value).to_owned()).collect())
+                }
+            },
+        })
+        .collect::<Vec<_>>();
+    requested.extend(terminal_hold_path_properties(root_directory));
+    requested.extend(terminal_hold_resource_properties());
+    requested.extend(terminal_hold_execution_properties());
+    sort_properties(&mut requested);
+    let readback = terminal_hold_rqe1_readback(&requested, root_image_policy);
+    (requested, readback)
+}
+
+fn terminal_hold_path_properties(root_directory: String) -> Vec<DbusProperty> {
+    let launcher = "/.pigloros/release-launcher";
+    vec![
+        DbusProperty {
+            name: "RootDirectory".to_owned(),
+            value: DbusValue::String(root_directory),
+        },
+        DbusProperty {
+            name: "BindReadOnlyPaths".to_owned(),
+            value: DbusValue::BindPaths(vec![(
+                "/usr/lib/pigloros/release-launcher".to_owned(),
+                launcher.to_owned(),
+                false,
+                0,
+            )]),
+        },
+        DbusProperty {
+            name: "TemporaryFileSystem".to_owned(),
+            value: DbusValue::StringPairs(vec![("/work".to_owned(), "size=4096".to_owned())]),
+        },
+    ]
+}
+
+fn terminal_hold_resource_properties() -> Vec<DbusProperty> {
+    vec![
+        DbusProperty {
+            name: "MemoryMax".to_owned(),
+            value: DbusValue::U64(1),
+        },
+        DbusProperty {
+            name: "MemorySwapMax".to_owned(),
+            value: DbusValue::U64(1),
+        },
+        DbusProperty {
+            name: "TasksMax".to_owned(),
+            value: DbusValue::U64(1),
+        },
+        DbusProperty {
+            name: "CPUQuotaPerSecUSec".to_owned(),
+            value: DbusValue::U64(1),
+        },
+        DbusProperty {
+            name: "RuntimeMaxUSec".to_owned(),
+            value: DbusValue::U64(1),
+        },
+        DbusProperty {
+            name: "LimitNOFILE".to_owned(),
+            value: DbusValue::U64(1),
+        },
+        DbusProperty {
+            name: "LimitFSIZE".to_owned(),
+            value: DbusValue::U64(1),
+        },
+        DbusProperty {
+            name: "FileDescriptorStoreMax".to_owned(),
+            value: DbusValue::U32(0),
+        },
+        DbusProperty {
+            name: "ExtraFileDescriptors".to_owned(),
+            value: DbusValue::DescriptorNames(vec!["piglor-release-v1".to_owned()]),
+        },
+    ]
+}
+
+fn terminal_hold_execution_properties() -> Vec<DbusProperty> {
+    let launcher = "/.pigloros/release-launcher";
+    let syscall_set = evidence_syscall_set();
+    vec![
+        DbusProperty {
+            name: "SystemCallFilter".to_owned(),
+            value: DbusValue::FlaggedStrings(true, syscall_set.requested_names),
+        },
+        DbusProperty {
+            name: "RestrictAddressFamilies".to_owned(),
+            value: DbusValue::FlaggedStrings(true, vec!["AF_UNIX".to_owned()]),
+        },
+        DbusProperty {
+            name: "ExecStart".to_owned(),
+            value: DbusValue::Commands(vec![(
+                launcher.to_owned(),
+                vec![launcher.to_owned(), "launch-barrier".to_owned()],
+                false,
+            )]),
+        },
+        DbusProperty {
+            name: "ExecStopPost".to_owned(),
+            value: DbusValue::Commands(vec![(
+                launcher.to_owned(),
+                vec![launcher.to_owned(), "terminal-hold".to_owned()],
+                true,
+            )]),
+        },
+        DbusProperty {
+            name: "TimeoutStopUSec".to_owned(),
+            value: DbusValue::U64(60_000_000),
+        },
+        DbusProperty {
+            name: "StandardInputFileDescriptor".to_owned(),
+            value: DbusValue::Descriptor,
+        },
+        DbusProperty {
+            name: "StandardOutputFileDescriptor".to_owned(),
+            value: DbusValue::Descriptor,
+        },
+        DbusProperty {
+            name: "StandardErrorFileDescriptor".to_owned(),
+            value: DbusValue::Descriptor,
+        },
+    ]
+}
+
+fn terminal_hold_rqe1_readback(
+    requested: &[DbusProperty],
+    root_image_policy: String,
+) -> Vec<DbusProperty> {
+    let mut readback = requested.to_vec();
+    for property in &mut readback {
+        property.value = terminal_hold_readback_value(property);
+    }
+    readback.push(DbusProperty {
+        name: "RootImagePolicy".to_owned(),
+        value: DbusValue::String(root_image_policy),
+    });
+    sort_properties(&mut readback);
+    readback
+}
+
+fn terminal_hold_readback_value(property: &DbusProperty) -> DbusValue {
+    match property.name.as_str() {
+        "ExtraFileDescriptors" => DbusValue::StringArray(vec!["piglor-release-v1".to_owned()]),
+        "StandardInputFileDescriptor"
+        | "StandardOutputFileDescriptor"
+        | "StandardErrorFileDescriptor" => DbusValue::String(String::new()),
+        _ => property.value.clone(),
+    }
 }
 
 /// One independently measured executable fixture per test process. Reusing
@@ -98,6 +277,16 @@ pub fn syscall_set() -> TestResult<pos_reference::sandbox_provider_protocol::San
     pos_reference::sandbox_provider_protocol::SandboxSyscallSet::from_canonical_cbor(include_bytes!(
         "../../../crates/pos-conformance/vectors/systemd-provider-v260.2/systemd-v260.2-x86_64.scs1.cbor"
     )).map_err(Into::into)
+}
+
+pub(crate) fn evidence_syscall_set() -> pos_reference::sandbox_provider_protocol::SandboxSyscallSet
+{
+    pos_reference::sandbox_provider_protocol::SandboxSyscallSet {
+        architecture: pos_reference::sandbox_provider_protocol::SandboxArchitecture::X86_64,
+        requested_names: vec!["read".to_owned()],
+        expected_effective_names: vec!["read".to_owned()],
+        syscall_set_digest: [0x56; 32],
+    }
 }
 
 #[must_use]

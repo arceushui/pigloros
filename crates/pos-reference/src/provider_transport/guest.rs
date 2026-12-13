@@ -201,24 +201,6 @@ impl GuestProviderClient {
         })
     }
 
-    /// Status: one SDQ1 whose runtime-signed SDY1 proves that the provider
-    /// has activated the admitted policy (the selector's own revocation
-    /// synchronisation).
-    ///
-    /// # Errors
-    /// Fails closed when the provider is unreachable or its answer fails
-    /// authentication.
-    pub fn describe(
-        &self,
-        admitted: &AdmittedSandboxProvider,
-        request_id: [u8; 16],
-        nonce: [u8; 16],
-        timeout: Duration,
-    ) -> Result<(), SelectorBoundaryError> {
-        self.0
-            .synchronize_revocation(admitted, request_id, nonce, timeout)
-    }
-
     /// Send one SRQ1 and authenticate its SRY1, recomputing the tuple when
     /// `accepted` is given.
     ///
@@ -329,6 +311,19 @@ pub trait GuestExchange {
         revocation: &ProviderRevocation,
         timeout: Duration,
     ) -> Result<GuestAcknowledgement, GuestRevocationError>;
+
+    /// Send one SDQ1 and return the exact SDY1 bytes of the runtime-signed answer, which
+    /// proves that the provider has activated the admitted policy.
+    ///
+    /// # Errors
+    /// Fails closed when the provider is unreachable or its answer fails authentication.
+    fn describe(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        request_id: [u8; 16],
+        nonce: [u8; 16],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SelectorBoundaryError>;
 }
 
 impl GuestExchange for GuestProviderClient {
@@ -401,6 +396,17 @@ impl GuestExchange for GuestProviderClient {
                     })
                     .map_err(|_| GuestRevocationError::Rejected)
             })
+    }
+
+    fn describe(
+        &self,
+        admitted: &AdmittedSandboxProvider,
+        request_id: [u8; 16],
+        nonce: [u8; 16],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SelectorBoundaryError> {
+        self.0
+            .authenticated_describe(admitted, request_id, nonce, timeout)
     }
 }
 
@@ -630,10 +636,10 @@ impl GuestExecution {
     /// each.
     ///
     /// These are the selector's own observations: the SPY1 outcome and SAU1 event codes, whether
-    /// SPR1 names a `ReadyV1` and a `ReleaseV1`, the RQE1, KOE1 and TME1 digests SPR1 carries, the
+    /// SPR1 names a `ReadyV1` and a `ReleaseV1`, the RQE1, KOE1 and TME2 digests SPR1 carries, the
     /// BLAKE3 digests of the signed raw bytes and, when the execution staged an output, the length
     /// and digest of the verified output bytes.
-    /// The RQE1, KOE1 and TME1 records themselves are not delivered to the selector.
+    /// The RQE1, KOE1 and TME2 records themselves are not delivered to the selector.
     ///
     /// # Errors
     /// [`GuestReportError`] when a signed record does not decode or the output cannot be read.
@@ -720,7 +726,7 @@ const fn termination_label(qualified: bool) -> &'static str {
     if qualified {
         "termination"
     } else {
-        "tme1"
+        "tme2"
     }
 }
 

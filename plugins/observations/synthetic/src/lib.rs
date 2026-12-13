@@ -1,12 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
-
-//! `pos-plugin-synthetic-obs` — deterministic synthetic observation source plugin.
-//!
-//! Owns event type `"obs.synthetic"` and entity kind `"synthetic-source"`.
-//! On each driver step it produces one observation event with a sinusoidal
-//! value derived purely from the tick counter — no external entropy.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 use pos_core::{
@@ -24,10 +18,8 @@ mod reducer;
 
 pub use reducer::SyntheticReducer;
 
-/// The entity kind string for synthetic observation sources.
 pub const ENTITY_KIND: &str = "synthetic-source";
 
-/// The event type for synthetic observations.
 pub const EVENT_TYPE: &str = "obs.synthetic";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,7 +28,6 @@ struct ObsPayload {
     tick: u64,
 }
 
-/// A deterministic synthetic observation source plugin.
 pub struct SyntheticObsPlugin {
     id: PluginId,
 }
@@ -48,7 +39,6 @@ impl Default for SyntheticObsPlugin {
 }
 
 impl SyntheticObsPlugin {
-    /// Create a new synthetic observation plugin.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -105,7 +95,6 @@ pub struct SyntheticDriver {
 }
 
 impl SyntheticDriver {
-    /// Create a new driver for the given entity with default amplitude 1.0.
     #[must_use]
     pub const fn new(entity: EntityId) -> Self {
         Self {
@@ -115,7 +104,6 @@ impl SyntheticDriver {
         }
     }
 
-    /// Create a new driver with a custom amplitude.
     #[must_use]
     pub const fn with_amplitude(entity: EntityId, amplitude: f64) -> Self {
         Self {
@@ -160,7 +148,6 @@ impl Driver for SyntheticDriver {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-
     trait TestValueExt<T> {
         fn test_ok(self) -> T;
     }

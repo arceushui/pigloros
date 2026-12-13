@@ -899,7 +899,7 @@ fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
             "koe1\t{}",
             lower_hex_of(&receipt.kernel_observation_evidence)
         ),
-        format!("tme1\t{}", lower_hex_of(&receipt.termination_evidence)),
+        format!("tme2\t{}", lower_hex_of(&receipt.termination_evidence)),
         format!("agr1\t{}", lower_hex_of(&execution.agr1_digest())),
         format!("raw\tagr1\t{}", digest_hex(&fixture.agr1)),
         format!("raw\tspr1\t{}", digest_hex(&fixture.spr1)),
@@ -920,7 +920,7 @@ fn an_execution_is_reported_as_the_selector_observed_it() -> TestResult {
         format!("attempt\t{:032x}", u128::from_be_bytes(result.attempt_id)),
     );
     for line in &mut qualified {
-        if let Some(digest) = line.strip_prefix("tme1\t") {
+        if let Some(digest) = line.strip_prefix("tme2\t") {
             *line = format!("termination\t{digest}");
         }
     }
@@ -1134,12 +1134,13 @@ fn describe_proves_the_active_policy_through_the_one_transport() -> TestResult {
         send(&mut stream, &answer, &deadline)?;
         finish(&stream)
     })?;
-    served.client.describe(
+    let described = served.client.describe(
         &fixture.provider,
         fixture.describe_request_id,
         fixture.describe_nonce,
         Duration::from_secs(30),
     )?;
+    assert_eq!(described, fixture.sdy1);
     join(served)
 }
 

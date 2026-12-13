@@ -145,6 +145,7 @@ pub(crate) struct PendingRecoveryRecords {
 pub struct AdmittedSelectorProvider {
     bootstrap: AuthenticatedSelectorBootstrap,
     provider: AdmittedSandboxProvider,
+    provider_manifest: Vec<u8>,
 }
 
 impl InstalledSelectorState {
@@ -317,6 +318,7 @@ impl AuthenticatedSelectorBootstrap {
         .map(|provider| AdmittedSelectorProvider {
             bootstrap: self,
             provider,
+            provider_manifest,
         })
     }
 
@@ -373,6 +375,12 @@ impl AdmittedSelectorProvider {
         &self.provider
     }
 
+    /// The exact installed SPM1 bytes the provider was admitted from.
+    #[must_use]
+    pub fn provider_manifest_bytes(&self) -> &[u8] {
+        &self.provider_manifest
+    }
+
     pub(crate) fn selected_provider_sockets(&self) -> (&Path, &Path) {
         self.bootstrap.installed.manifest().provider_sockets()
     }
@@ -400,6 +408,17 @@ mod tests {
 
     fn bootstrap() -> Result<AuthenticatedSelectorBootstrap, Box<dyn std::error::Error>> {
         Ok(admitted_state()?.authenticate_bootstrap()?)
+    }
+
+    #[test]
+    fn the_admitted_provider_keeps_the_exact_installed_spm1() -> TestResult {
+        let admitted = bootstrap()?.admit_provider()?;
+        let decoded =
+            crate::sandbox_provider_protocol::SandboxProviderManifest::from_canonical_cbor(
+                admitted.provider_manifest_bytes(),
+            )?;
+        assert_eq!(&decoded, admitted.provider().manifest());
+        Ok(())
     }
 
     #[test]
