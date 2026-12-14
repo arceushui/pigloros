@@ -1,6 +1,8 @@
 use std::fs;
 
-use pos_core::{deletion_receipt, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1};
+use pos_core::{
+    deletion_receipt, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
+};
 
 use super::*;
 use crate::command::Command;
@@ -50,32 +52,55 @@ fn owner(fixture: &Installed) -> TestResult<OwnerIdV1> {
     Ok(OwnerIdV1::new(subject_owner_id(fixture.subject)?)?)
 }
 
-fn edit_registry(
-    fixture: &Installed,
-    edit: impl FnOnce(&mut KeyRegistryStateV1, &OwnerIdV1) -> TestResult,
-) -> TestResult {
-    let mut store = open_attached(&fixture.store_path())?;
-    let mut registry = store.load_key_registry()?.ok_or("registry")?;
-    edit(&mut registry, &owner(fixture)?)?;
-    store.save_key_registry(&registry)?;
-    Ok(())
+fn key(fixture: &Installed, epoch: u64) -> TestResult<KeyIdentityV1> {
+    Ok(KeyIdentityV1::new(
+        owner(fixture)?,
+        KeyRoleV1::SubjectDataEncryption,
+        epoch,
+    ))
 }
 
-fn request_for_epoch(
-    registry: &KeyRegistryStateV1,
-    owner: &OwnerIdV1,
-    epoch: u64,
-) -> TestResult<KeyDestructionRequestV1> {
-    let identity = KeyIdentityV1::new(*owner, KeyRoleV1::SubjectDataEncryption, epoch);
-    let digest = registry
-        .key_record(identity)
-        .and_then(|record| record.private_material_digest)
-        .ok_or("record")?;
+fn request_of(fixture: &Installed, epoch: u64) -> TestResult<KeyDestructionRequestV1> {
+    let byte = u8::try_from(epoch)?;
     Ok(KeyDestructionRequestV1::new(
-        identity,
-        digest,
+        key(fixture, epoch)?,
+        Hash::from_bytes([byte; 32]),
         Hash::from_bytes([9; 32]),
     ))
+}
+
+/// A store whose registry holds data keys at `epochs` before the namespace is
+/// installed, so that the subject is not enrolled through a ceremony.
+fn registered(
+    epochs: &[u64],
+    then: impl FnOnce(&mut KeyRegistryStateV1, &Installed) -> TestResult,
+) -> TestResult<Installed> {
+    let fixture = Installed::uninstalled()?;
+    let mut store = open_attached(&fixture.store_path())?;
+    let mut registry = store.load_key_registry()?.ok_or("registry")?;
+    for epoch in epochs {
+        let request = request_of(&fixture, *epoch)?;
+        registry.register_key(KeyRegistrationV1::new(
+            request.identity,
+            request.expected_material_digest,
+            None,
+        ))?;
+    }
+    then(&mut registry, &fixture)?;
+    store.save_key_registry(&registry)?;
+    drop(store);
+    fixture.install()?;
+    Ok(fixture)
+}
+
+fn stored_registry(fixture: &Installed) -> Result<KeyRegistryStateV1, CliError> {
+    let request = fixture.request(Command::Rotate, None);
+    Session::with(&mut fixture.env(), &request, |_, session| {
+        read_owner_key_registry(session.root().seams().store)
+            .ok()
+            .flatten()
+            .ok_or(CliError::RegistryRefused)
+    })
 }
 
 #[test]
@@ -106,17 +131,15 @@ fn rotation_registers_the_next_epoch_and_keeps_the_first() -> TestResult {
         first_wrap
     );
     assert_eq!(active_epoch(&fixture), Ok(2));
-    let first = KeyIdentityV1::new(owner(&fixture)?, KeyRoleV1::SubjectDataEncryption, 1);
-    edit_registry(&fixture, |registry, owner| {
-        let active = registry
-            .active_key(owner, KeyRoleV1::SubjectDataEncryption)
-            .ok_or("active")?;
-        assert_eq!(active.identity.epoch, 2);
-        assert!(registry
-            .key_record(first)
-            .is_some_and(|record| record.private_material_digest.is_some()));
-        Ok(())
-    })
+    let registry = stored_registry(&fixture)?;
+    let active = registry
+        .active_key(&owner(&fixture)?, KeyRoleV1::SubjectDataEncryption)
+        .ok_or("active")?;
+    assert_eq!(active.identity.epoch, 2);
+    assert!(registry
+        .key_record(key(&fixture, 1)?)
+        .is_some_and(|record| record.private_material_digest.is_some()));
+    Ok(())
 }
 
 #[test]
@@ -229,31 +252,29 @@ fn a_subject_that_was_never_enrolled_is_refused_before_the_prompt() -> TestResul
 
 #[test]
 fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestResult {
-    let fixture = Installed::enrolled()?;
-    edit_registry(&fixture, |registry, owner| {
-        let request = request_for_epoch(registry, owner, 1)?;
-        registry.begin_key_destruction(request)?;
+    let fixture = registered(&[1], |registry, fixture| {
+        registry.begin_key_destruction(request_of(fixture, 1)?)?;
         Ok(())
     })?;
-    let before = requests(&fixture);
     assert_eq!(rotate(&fixture), Err(CliError::DestructionRetryLater));
-    assert_eq!(requests(&fixture), before);
-    assert_eq!(artifacts(&fixture)?.len(), 2);
+    assert_eq!(requests(&fixture), 0);
     Ok(())
 }
 
 #[test]
 fn a_subject_with_only_a_retained_key_counts_as_not_enrolled() -> TestResult {
-    let fixture = Installed::enrolled()?;
-    assert_eq!(rotate(&fixture), Ok(()));
-    edit_registry(&fixture, |registry, owner| {
-        let request = request_for_epoch(registry, owner, 2)?;
+    let fixture = registered(&[1, 2], |registry, fixture| {
+        let request = request_of(fixture, 2)?;
         registry.begin_key_destruction(request)?;
         registry.complete_key_destruction(request, deletion_receipt(&request))?;
         Ok(())
     })?;
+    let registry = stored_registry(&fixture)?;
+    assert!(registry
+        .active_key(&owner(&fixture)?, KeyRoleV1::SubjectDataEncryption)
+        .is_none());
     assert_eq!(rotate(&fixture), Err(CliError::NotEnrolled));
-    assert_eq!(artifacts(&fixture)?.len(), 4);
+    assert_eq!(requests(&fixture), 0);
     Ok(())
 }
 
