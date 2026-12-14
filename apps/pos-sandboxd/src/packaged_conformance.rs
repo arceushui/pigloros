@@ -441,14 +441,23 @@ impl SynchronousMode {
         control: impl Read,
         report: &mut impl Write,
     ) -> Result<(), ConformanceError> {
-        match self {
-            Self::Stage => stage::run_stage(arguments, control, report),
-            Self::Execute => execute::run_execute(arguments, report),
-            Self::Describe => execute::run_describe(arguments, report),
-            Self::RecoverEndpoints => recover_endpoints(arguments),
-            Self::PluginStage => plugin::run_plugin_stage(arguments, control, report),
-            Self::PluginVerifyReport => plugin::run_plugin_verify_report(arguments, report),
-        }
+        dispatch_synchronous_mode(self, arguments, control, report)
+    }
+}
+
+fn dispatch_synchronous_mode(
+    mode: SynchronousMode,
+    arguments: &[OsString],
+    control: impl Read,
+    report: &mut impl Write,
+) -> Result<(), ConformanceError> {
+    match mode {
+        SynchronousMode::Stage => stage::run_stage(arguments, control, report),
+        SynchronousMode::Execute => execute::run_execute(arguments, report),
+        SynchronousMode::Describe => execute::run_describe(arguments, report),
+        SynchronousMode::RecoverEndpoints => recover_endpoints(arguments),
+        SynchronousMode::PluginStage => plugin::run_plugin_stage(arguments, control, report),
+        SynchronousMode::PluginVerifyReport => plugin::run_plugin_verify_report(arguments, report),
     }
 }
 
