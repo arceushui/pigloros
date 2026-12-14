@@ -59,6 +59,16 @@ fn the_environment_hands_out_the_system_clock_and_randomness() {
 }
 
 #[test]
+fn the_terminal_opens_at_its_path_and_is_unavailable_without_one() {
+    let mut env = env_with(Path::new("/"), "/dev/null", None, None);
+    assert!(env
+        .terminal()
+        .is_ok_and(|mut terminal| terminal.write_all(b"x").is_ok()));
+    let mut env = env_with(Path::new("/"), "/nonexistent/tty", None, None);
+    assert_eq!(env.terminal().err(), Some(CliError::InterfaceUnavailable));
+}
+
+#[test]
 fn no_device_and_no_terminal_leave_no_authenticator() -> TestResult {
     let root = tempfile::tempdir()?;
     std::fs::create_dir_all(root.path().join("sys"))?;

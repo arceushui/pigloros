@@ -21,6 +21,7 @@ pub const HELP: &str = concat!(
     "  write-field    <subject-id> <sqlite-path> <field-tag>  plaintext on standard input\n",
     "  read-field     <subject-id> <sqlite-path> <field-tag>  plaintext on standard output\n",
     "  grant-consent  <subject-id> <sqlite-path>              policy document on standard input\n",
+    "  rotate         <subject-id> <sqlite-path>              subject ID typed on the terminal\n",
 );
 
 /// One owner command.
@@ -34,6 +35,8 @@ pub enum Command {
     ReadField,
     /// Grant the consent policy document on standard input.
     GrantConsent,
+    /// Rotate the subject's data key to a new epoch.
+    Rotate,
 }
 
 impl Command {
@@ -43,6 +46,7 @@ impl Command {
             "write-field" => Some(Self::WriteField),
             "read-field" => Some(Self::ReadField),
             "grant-consent" => Some(Self::GrantConsent),
+            "rotate" => Some(Self::Rotate),
             _ => None,
         }
     }
