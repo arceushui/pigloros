@@ -1,32 +1,5 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
-//! `pos-local-erasure-loader`: the shared trust, Local Principal and
-//! credential loader of the Local erasure authority (ADR-136 §4a; #1450,
-//! owner decisions of 2026-11-20 on #1450).
-//!
-//! The Gateway composes the Local erasure authority with its executor,
-//! signer and driver ([`composition::compose_local_erasure`] with its
-//! execution binding). The key-less roots (`pos-cli`, `pos-experiment` and
-//! `piglor-ledger`) compose it for verification and recovery only, with no
-//! signer, driver or executor: [`LocalErasureRecoveryV1`].
-//!
-//! A key-less root reads the installed ELB1
-//! ([`LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME`]), its ELB1S
-//! ([`LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME`]) and the release
-//! anchor ([`deployment_trust::RELEASE_TRUST_CREDENTIAL_NAME`]) from its
-//! systemd credential directory, `$CREDENTIALS_DIRECTORY`, which holds
-//! exactly these three ([`KEYLESS_CREDENTIAL_NAMES`]); it takes no flag. The
-//! installed TPS1 comes from the fixed deployment trust state store,
-//! [`deployment_trust::DEPLOYMENT_TRUST_STATE_PATH`].
-//!
-//! A store that records no erasure store identity (every `MemoryStore`, and
-//! every store never provisioned for Local erasure) composes
-//! [`ErasureCoordinatorCompositionV1::closed`]. A store that records one
-//! composes the Local erasure authority or fails closed with a typed
-//! [`LocalErasureLoadErrorV1`]; it never falls back to the closed
-//! composition. Off Linux, which has neither systemd credentials nor the
-//! trust state store, such a store is refused with
-//! `LocalErasureLoadErrorV1::PlatformUnsupported`.
 
 use std::path::PathBuf;
 
@@ -48,61 +21,36 @@ pub mod credentials;
 pub mod deployment_trust;
 pub mod local_principal;
 
-/// The systemd credential holding the installed ELB1 bytes.
 pub const LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME: &str = "pigloros.local-erasure-bundle";
 
-/// The systemd credential holding the ELB1S bytes over the installed ELB1.
 pub const LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME: &str =
     "pigloros.local-erasure-bundle-signature";
 
-/// The largest bundle or bundle-signature credential accepted: the ELB1
-/// record bound, 64 KiB.
 pub const MAX_LOCAL_ERASURE_BUNDLE_CREDENTIAL_BYTES: usize = 65_536;
 
-/// The systemd credential holding the world-bodies document.
 pub const WORLD_BODIES_CREDENTIAL_NAME: &str = "pigloros.world-bodies";
 
-/// The largest world-bodies credential accepted: 16 KiB.
 pub const MAX_WORLD_BODIES_CREDENTIAL_BYTES: usize = 16 * 1_024;
 
-/// The three credentials a key-less root's credential directory holds,
-/// sorted.
 pub const KEYLESS_CREDENTIAL_NAMES: [&str; 3] = [
     LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME,
     LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME,
     deployment_trust::RELEASE_TRUST_CREDENTIAL_NAME,
 ];
 
-/// The environment variable systemd names the unit's credential directory
-/// in. Only a root's binary entry point reads it, through
-/// [`LocalErasureTrustSourceV1::from_environment`].
 pub const CREDENTIALS_DIRECTORY_VARIABLE: &str = "CREDENTIALS_DIRECTORY";
 
-/// Closed, payload-free reasons a store's Local erasure authority cannot be
-/// composed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalErasureLoadErrorV1 {
-    /// The store cannot be opened or its erasure store identity cannot be
-    /// read.
     StoreUnavailable,
-    /// The store records an erasure store identity but the root has no
-    /// credential directory.
     CredentialsMissing,
-    /// The credential directory is not protected or does not hold exactly
-    /// the expected credentials, or one of them is unreadable or over its
-    /// bound.
     Credentials,
-    /// The release anchor or the trust state store is unavailable.
     #[cfg(target_os = "linux")]
     Trust(deployment_trust::DeploymentTrustErrorV1),
-    /// The store's Local Principal record cannot be read.
     Principal(local_principal::LocalPrincipalReadErrorV1),
-    /// The store records no Local Principal.
     PrincipalMissing,
-    /// The installed bundle keeps the Local erasure authority closed.
     #[cfg(target_os = "linux")]
     Composition(LocalErasureCompositionErrorV1),
-    /// This target has no systemd credentials and no trust state store.
     #[cfg(not(target_os = "linux"))]
     PlatformUnsupported,
 }
@@ -135,13 +83,9 @@ impl std::fmt::Display for LocalErasureLoadErrorV1 {
 
 impl std::error::Error for LocalErasureLoadErrorV1 {}
 
-/// Why a key-less root cannot open its store: the composition is refused,
-/// or the host cannot recover the store under it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalErasureOpenErrorV1 {
-    /// The store's erasure authority cannot be composed.
     Load(LocalErasureLoadErrorV1),
-    /// The erasure host refuses the store under the composed authority.
     Host(ErasureHostErrorV1),
 }
 
@@ -156,19 +100,13 @@ impl std::fmt::Display for LocalErasureOpenErrorV1 {
 
 impl std::error::Error for LocalErasureOpenErrorV1 {}
 
-/// Where a key-less root reads its Local erasure trust inputs: its
-/// credential directory, if any, and the deployment trust state store.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalErasureTrustSourceV1 {
-    /// The unit's systemd credential directory, `None` when unset.
     pub credential_directory: Option<PathBuf>,
-    /// The deployment trust state store.
     pub trust_state: PathBuf,
 }
 
 impl LocalErasureTrustSourceV1 {
-    /// The deployment source: `credential_directory` and the fixed
-    /// [`deployment_trust::DEPLOYMENT_TRUST_STATE_PATH`].
     #[must_use]
     pub fn deployment(credential_directory: Option<PathBuf>) -> Self {
         Self {
@@ -177,24 +115,15 @@ impl LocalErasureTrustSourceV1 {
         }
     }
 
-    /// The deployment source of this process: the directory its
-    /// [`CREDENTIALS_DIRECTORY_VARIABLE`] names, if set.
     #[must_use]
     pub fn from_environment() -> Self {
         Self::deployment(std::env::var_os(CREDENTIALS_DIRECTORY_VARIABLE).map(PathBuf::from))
     }
 }
 
-/// The verification-and-recovery composition of a key-less root.
 pub struct LocalErasureRecoveryV1;
 
 impl LocalErasureRecoveryV1 {
-    /// The erasure authority a key-less root opens `store` with.
-    ///
-    /// That is the closed composition when the store records no erasure
-    /// store identity, else the Local erasure authority with no executor,
-    /// from `source`.
-    ///
     /// # Errors
     /// Returns the [`LocalErasureLoadErrorV1`] that refuses a store with an
     /// erasure store identity; it never falls back to the closed
@@ -222,10 +151,6 @@ impl LocalErasureRecoveryV1 {
             })
     }
 
-    /// [`Self::for_store`] over the store `config` names: a Memory store
-    /// records no identity and composes the closed authority; a `SQLite`
-    /// file is opened read-write.
-    ///
     /// # Errors
     /// Returns [`LocalErasureLoadErrorV1::StoreUnavailable`] when the file
     /// cannot be opened, else the [`Self::for_store`] refusals.
@@ -244,8 +169,6 @@ impl LocalErasureRecoveryV1 {
         }
     }
 
-    /// [`Self::for_store`] over the `SQLite` file `path`, opened read-only.
-    ///
     /// # Errors
     /// Returns [`LocalErasureLoadErrorV1::StoreUnavailable`] when the file
     /// cannot be opened, else the [`Self::for_store`] refusals.
@@ -259,11 +182,6 @@ impl LocalErasureRecoveryV1 {
             .and_then(|mut store| Self::for_store(&mut store, source))
     }
 
-    /// Open the store `config` names the way every key-less root does.
-    ///
-    /// It composes the store's authority ([`Self::for_config`]), then
-    /// recovers the erasure host under it with the compiled recovery limits.
-    ///
     /// # Errors
     /// Returns [`LocalErasureOpenErrorV1::Load`] for a refused composition
     /// and [`LocalErasureOpenErrorV1::Host`] when the host refuses the
@@ -284,14 +202,6 @@ impl LocalErasureRecoveryV1 {
             })
     }
 
-    /// Open the store `config` names as [`Self::open_host`] does, and read the
-    /// credential `name`, at most `maximum` bytes, from the same credential
-    /// directory.
-    ///
-    /// The directory is opened once and must hold exactly `name` when the
-    /// store records no erasure store identity, and `name` plus the three
-    /// key-less trust credentials ([`KEYLESS_CREDENTIAL_NAMES`]) when it does.
-    ///
     /// # Errors
     /// Returns [`LocalErasureOpenErrorV1::Load`] for a missing or mismatched
     /// credential set, an unreadable credential or a refused composition, and
@@ -316,9 +226,6 @@ impl LocalErasureRecoveryV1 {
             })
     }
 
-    /// [`Self::open_host`] over the `SQLite` file `path`, read-only: the
-    /// composition reads a read-only handle ([`Self::for_read_only`]).
-    ///
     /// # Errors
     /// Returns the [`Self::open_host`] refusals.
     pub fn open_read_only_host(
@@ -338,8 +245,6 @@ impl LocalErasureRecoveryV1 {
     }
 }
 
-/// The Local erasure authority of a store that records an erasure store
-/// identity, with no executor.
 #[cfg(target_os = "linux")]
 fn recovered<S>(
     store: &mut S,
@@ -356,7 +261,6 @@ where
         .and_then(|credentials| recovered_from(store, source, &credentials))
 }
 
-/// The refusal: off Linux there is no authority to recover.
 #[cfg(not(target_os = "linux"))]
 const fn recovered<S>(
     store: &mut S,
@@ -373,8 +277,6 @@ where
     Err(LocalErasureLoadErrorV1::PlatformUnsupported)
 }
 
-/// The credential directory of `source`, opened once for exactly `names`,
-/// sorted.
 #[cfg(target_os = "linux")]
 fn open_exact_set(
     source: &LocalErasureTrustSourceV1,
@@ -395,8 +297,6 @@ fn open_exact_set(
         })
 }
 
-/// The Local erasure authority of `store` over the already opened trust
-/// `credentials`, with no executor.
 #[cfg(target_os = "linux")]
 fn recovered_from<S>(
     store: &mut S,
@@ -424,8 +324,6 @@ where
     })
 }
 
-/// The credential names the directory of a consumer of `name` holds, sorted:
-/// `name`, and the trust credentials when the store records an identity.
 #[cfg(target_os = "linux")]
 fn credential_names(name: &str, identified: bool) -> Vec<&str> {
     let mut names = vec![name];
@@ -436,7 +334,6 @@ fn credential_names(name: &str, identified: bool) -> Vec<&str> {
     names
 }
 
-/// The credential `name` of `credentials`, within `maximum` bytes.
 #[cfg(target_os = "linux")]
 fn read_credential(
     credentials: &credentials::ExactCredentialsV1,
@@ -448,8 +345,6 @@ fn read_credential(
         .ok_or(LocalErasureLoadErrorV1::Credentials)
 }
 
-/// The authority a store `config` opens with and the credential `name`
-/// from the one credential directory the store requires.
 #[cfg(target_os = "linux")]
 fn credentialed_composition(
     config: &StoreConfig,
@@ -467,7 +362,6 @@ fn credentialed_composition(
     }
 }
 
-/// [`credentialed_composition`] over an opened `store`.
 #[cfg(target_os = "linux")]
 fn store_with_credential<S>(
     store: &mut S,
@@ -498,8 +392,6 @@ where
         })
 }
 
-/// The authority of `store`: the Local erasure authority when it records an
-/// erasure store identity, else the closed composition.
 #[cfg(target_os = "linux")]
 fn store_authority<S>(
     store: &mut S,
@@ -520,8 +412,6 @@ where
     }
 }
 
-/// The current Unix second (UTC); a clock before the epoch reads as the
-/// largest second, so it fails closed against every TPS1 and bundle expiry.
 #[must_use]
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -550,7 +440,6 @@ mod tests {
     use super::signing_fixture::{credential_directory, Deployment, TestResult};
     use super::*;
 
-    /// A store file in `directory`.
     fn store_path(directory: &Path) -> TestResult<String> {
         Ok(directory
             .join("store.db")
@@ -559,15 +448,12 @@ mod tests {
             .to_owned())
     }
 
-    /// A `SQLite` store at `path` that records an erasure store identity.
     fn identified(path: &str) -> TestResult<SqliteStore> {
         let mut store = SqliteStore::open(path)?;
         store.init_erasure_store_identity(Hash::from_bytes([0x5a; 32]))?;
         Ok(store)
     }
 
-    /// The source of the credential directory `directory` and the trust
-    /// state store `trust_state`.
     fn source(directory: Option<&Path>, trust_state: &Path) -> LocalErasureTrustSourceV1 {
         LocalErasureTrustSourceV1 {
             credential_directory: directory.map(Path::to_path_buf),
@@ -575,7 +461,6 @@ mod tests {
         }
     }
 
-    /// The refusal of composing `store` from `source`, if any.
     fn refused(
         store: &mut SqliteStore,
         source: &LocalErasureTrustSourceV1,
@@ -659,9 +544,6 @@ mod tests {
         Ok(())
     }
 
-    /// An identified store never falls back to the closed authority: without
-    /// a credential directory, or with one that does not hold exactly the
-    /// three credentials, it is refused.
     #[test]
     fn an_identified_store_without_its_credentials_fails_closed() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -684,9 +566,6 @@ mod tests {
         Ok(())
     }
 
-    /// The trust inputs of an identified store refuse it with their typed
-    /// errors, in order: the bundle bounds, the release anchor, the trust
-    /// state store, then the Local Principal.
     #[test]
     fn each_trust_input_of_an_identified_store_is_a_typed_refusal() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -748,9 +627,7 @@ mod tests {
         Ok(())
     }
 
-    /// A world-bodies credential whose length is its bound in these tests.
     const CREDENTIAL: &[u8] = b"schema_version = 1";
-    /// One byte over [`CREDENTIAL`]'s length.
     const OVER_BOUND: &[u8] = b"schema_version = 12";
     const ELB1: (&str, &[u8]) = (LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME, b"elb1");
     const ELB1S: (&str, &[u8]) = (LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME, b"elb1s");
@@ -760,7 +637,6 @@ mod tests {
         result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
     }
 
-    /// The credential directory `name` under `parent`, holding `files`.
     fn made(parent: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
         must(credential_directory(&parent.join(name), files))
     }
@@ -784,7 +660,6 @@ mod tests {
         .map(|(_host, bytes)| bytes.to_vec())
     }
 
-    /// The load refusal of opening `config` from `directory`.
     fn refusal(
         config: StoreConfig,
         directory: Option<&Path>,
@@ -815,8 +690,6 @@ mod tests {
         );
     }
 
-    /// A store without an erasure store identity opens with a directory that
-    /// holds exactly the credential, and returns its bytes.
     #[test]
     fn a_store_without_an_identity_opens_with_exactly_its_credential() {
         let directory = must(tempfile::tempdir());
@@ -888,8 +761,6 @@ mod tests {
         );
     }
 
-    /// A store that records an erasure store identity needs the credential
-    /// and the three trust credentials, and no other set opens it.
     #[test]
     fn an_identified_store_refuses_a_set_without_the_trust_credentials() {
         let directory = must(tempfile::tempdir());
@@ -910,8 +781,6 @@ mod tests {
         }
     }
 
-    /// The full set reaches the Local Principal check, and its credential
-    /// is read within its bound first.
     #[test]
     fn an_identified_store_with_every_credential_reaches_the_principal() {
         let directory = must(tempfile::tempdir());
@@ -949,7 +818,6 @@ mod tests {
             Path::new(DEPLOYMENT_TRUST_STATE_PATH)
         );
         assert_eq!(deployment.credential_directory, None);
-        // Only read, never set: the variable is process-global.
         let environment = LocalErasureTrustSourceV1::from_environment();
         assert_eq!(
             environment.credential_directory,

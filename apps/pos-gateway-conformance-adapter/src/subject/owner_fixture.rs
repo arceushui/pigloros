@@ -125,7 +125,7 @@ fn grant_event(
                 purpose_digest: consent_purpose_digest(consent.subject, consent.grantee, &purpose),
                 modalities: 0,
                 min_geo_resolution: 0,
-                fork_permitted: false,
+                fork_permitted: grant.fork_permitted,
                 export_permitted: grant.export_permitted,
                 retention_days: 0,
                 expiry_secs: 0,

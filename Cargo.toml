@@ -199,6 +199,67 @@ opt-level = 3
 [profile.dev.package.hashlink]
 opt-level = 3
 
+# Crypto and codec crates dominate store and sandbox test time at opt-level 0.
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.aes-gcm-siv]
+opt-level = 3
+
+[profile.dev.package.ctr]
+opt-level = 3
+
+[profile.dev.package.cipher]
+opt-level = 3
+
+[profile.dev.package.aead]
+opt-level = 3
+
+[profile.dev.package.inout]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.universal-hash]
+opt-level = 3
+
+[profile.dev.package.hybrid-array]
+opt-level = 3
+
+[profile.dev.package.zeroize]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.hkdf]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.ciborium]
+opt-level = 3
+
+[profile.dev.package.ciborium-ll]
+opt-level = 3
+
+[profile.dev.package.ciborium-io]
+opt-level = 3
+
 # P-256 (WebAuthn) and its arithmetic stack.
 [profile.dev.package.p256]
 opt-level = 3
