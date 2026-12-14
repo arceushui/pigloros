@@ -1,19 +1,5 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-//! Public-interface tests for the ADR-062 Revision 7 slice 4 metric-conformance subject adapter
-//! of plugins/eval (#1217).
-//!
-//! The attempts are built from the checked-in files of `fixtures/conformance` the way the
-//! evaluator delivers them: the schema member, the payload, then the auxiliary members (the
-//! evidence-status record, the namespaced-failure oracle when the family has one, and the
-//! `MCS1` composite), with the provider's budget, watchdog and capabilities. The binary is driven
-//! through its process boundary with the pos-reference EAI1/EAO1 codec and judged as the
-//! evaluator judges a CNR1 case: a `canonical-output` family must output the exact oracle bytes,
-//! a `namespaced-failure` family must return the oracle's failure, and no usage counter may
-//! exceed the family budget. The oracles are written by the offline exact-fraction generator
-//! (`scripts/generate_metric_conformance_fixtures.py`) and recomputed here by pos-reference;
-//! plugins/eval is never asked for an expected result.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -53,10 +39,8 @@ const FAMILIES: [FixtureFamily; 7] = [
 ];
 const MODES: [ExecutionMode; 2] = [ExecutionMode::Local, ExecutionMode::AirGapped];
 
-/// The positive payload of the Draft provider contract 1.0.0 (`fixture-ratio`).
 const PROVIDER_1_0_0_PAYLOAD: &[u8] = br#"{"case_id":"metric-conformance-positive","claim_layer":"metric-conformance","family":"positive","provider_contract":"pigloros.fixture.metric-conformance@1.0.0","subject_adapter":"exported-artifact","stimulus":{"operation":"evaluate-metric-contract","metric":{"name":"fixture-ratio","numerator":9,"denominator":10}},"expected":{"value_micros":900000,"unit":"ratio"}}
 "#;
-/// The positive schema member of the Draft provider contract 1.0.0.
 const PROVIDER_1_0_0_SCHEMA: &[u8] = br#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["case_id","claim_layer","family","provider_contract","subject_adapter","stimulus","expected"],"properties":{"case_id":{"type":"string","minLength":1},"claim_layer":{"type":"string","minLength":1},"family":{"const":"positive"},"provider_contract":{"type":"string","minLength":1},"subject_adapter":{"type":"string","minLength":1},"stimulus":{"const":{"operation":"evaluate-metric-contract","metric":{"name":"fixture-ratio","numerator":9,"denominator":10}}},"expected":{"const":{"value_micros":900000,"unit":"ratio"}}},"additionalProperties":false}
 "#;
 
@@ -126,7 +110,6 @@ fn family_budget(contract: &Value) -> TestResult<DeterministicBudget> {
     })
 }
 
-/// The attempt of `family` in `mode` from the checked-in fixture files.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn attempt(family: FixtureFamily, mode: ExecutionMode) -> TestResult<CaseAttempt> {
     let name = family_name(family);
@@ -171,7 +154,6 @@ fn attempt(family: FixtureFamily, mode: ExecutionMode) -> TestResult<CaseAttempt
     })
 }
 
-/// The attempt with its payload rewritten.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn with_payload(
     mut attempt: CaseAttempt,
@@ -193,7 +175,6 @@ fn encode(value: &Cbor) -> TestResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// `["MCS1", 1, [[digest, member], ...]]` over `members` in the given order.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn composite(magic: &str, version: u8, entries: Vec<Cbor>) -> TestResult<Vec<u8>> {
     encode(&Cbor::Array(vec![
@@ -211,7 +192,6 @@ fn entry(member: &[u8]) -> Cbor {
     ])
 }
 
-/// `members` in increasing digest order, as the `MCS1` grammar requires.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn sorted_entries(members: &[&[u8]]) -> Vec<Cbor> {
     let mut sorted = members.to_vec();
@@ -219,7 +199,6 @@ fn sorted_entries(members: &[&[u8]]) -> Vec<Cbor> {
     sorted.into_iter().map(entry).collect()
 }
 
-/// The members of the checked-in composite of `family`, by lowercase hexadecimal digest.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn members(family: FixtureFamily) -> TestResult<BTreeMap<String, Vec<u8>>> {
     let composite = read(&format!(
@@ -241,7 +220,6 @@ fn members(family: FixtureFamily) -> TestResult<BTreeMap<String, Vec<u8>>> {
     Ok(members)
 }
 
-/// The sub-case `id` of the checked-in payload of `family`.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn subcase(family: FixtureFamily, id: &str) -> TestResult<Value> {
     let payload: Value = serde_json::from_slice(&read(&format!(
@@ -257,7 +235,6 @@ fn subcase(family: FixtureFamily, id: &str) -> TestResult<Value> {
         .clone())
 }
 
-/// The member bytes of sub-case `id` of `family`.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn member_of(family: FixtureFamily, id: &str) -> TestResult<Vec<u8>> {
     let subcase = subcase(family, id)?;
@@ -269,7 +246,6 @@ fn member_of(family: FixtureFamily, id: &str) -> TestResult<Vec<u8>> {
         .ok_or("the composite lacks the member")?)
 }
 
-/// The oracle entry of sub-case `id` of a `family`.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn oracle_entry(family: FixtureFamily, id: &str) -> TestResult<Value> {
     let record: Value = serde_json::from_slice(&oracle(family)?)?;
@@ -295,7 +271,6 @@ fn unhex(text: &str) -> TestResult<Vec<u8>> {
         .collect()
 }
 
-/// Run the library on `attempt` in this process.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn observe(attempt: &CaseAttempt) -> TestResult<SubjectObservation> {
     let mut stream = Vec::new();
@@ -305,7 +280,6 @@ fn observe(attempt: &CaseAttempt) -> TestResult<SubjectObservation> {
     Ok(read_observation(output.as_slice(), OUTPUT_LIMIT)?)
 }
 
-/// Run the library on `attempt`: its result, or the reason it wrote nothing.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn run_attempt(attempt: &CaseAttempt) -> TestResult<Result<(), AdapterRunErrorV1>> {
     let mut stream = Vec::new();
@@ -313,7 +287,6 @@ fn run_attempt(attempt: &CaseAttempt) -> TestResult<Result<(), AdapterRunErrorV1
     Ok(run(stream.as_slice(), Vec::new()))
 }
 
-/// Run the binary on `stream`: its exit code and standard output.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn spawn(stream: &[u8]) -> TestResult<(Option<i32>, Vec<u8>)> {
     let mut child = Command::new(BINARY)
@@ -335,7 +308,6 @@ fn failure(code: &str) -> SubjectResult {
     })
 }
 
-/// The output of a `canonical-output` observation as JSON.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn output_json(observation: &SubjectObservation) -> TestResult<Value> {
     match &observation.result {
@@ -344,14 +316,12 @@ fn output_json(observation: &SubjectObservation) -> TestResult<Value> {
     }
 }
 
-/// The CNR1 case status the evaluator records.
 #[derive(Debug, PartialEq)]
 enum CaseStatus {
     Pass,
     Fail,
 }
 
-/// The fields of a CNR1 case outcome the subject's observation decides.
 #[derive(Debug, PartialEq)]
 struct CaseOutcome {
     status: CaseStatus,
@@ -360,9 +330,6 @@ struct CaseOutcome {
     actual_failure: Option<NamespacedFailure>,
 }
 
-/// Judge `observation` of `family` as the evaluator judges a case (`pos_reference::evaluator`):
-/// usage above the budget fails; an output passes when its length and BLAKE3 equal the oracle
-/// member's; a failure passes when it equals the oracle's namespaced failure.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn judge(
     family: FixtureFamily,
@@ -433,8 +400,6 @@ fn every_metric_conformance_case_passes_in_local_and_air_gapped_through_the_proc
             assert_eq!(outcome.status, CaseStatus::Pass, "{family:?} in {mode:?}");
             outcomes.push((outcome, observation));
         }
-        // The CNR1 case outcome and the observation are identical in both modes: the same
-        // MTR1/MQR1 bytes, or the same failure.
         assert_eq!(outcomes[0], outcomes[1], "{family:?}");
     }
     Ok(())
@@ -446,7 +411,6 @@ fn every_family_gives_the_identical_observation_through_the_library() -> TestRes
         let local = observe(&attempt(family, ExecutionMode::Local)?)?;
         let air_gapped = observe(&attempt(family, ExecutionMode::AirGapped)?)?;
         assert_eq!(local, air_gapped, "{family:?}");
-        // A second run of the same attempt gives the identical observation.
         assert_eq!(observe(&attempt(family, ExecutionMode::Local)?)?, local);
     }
     Ok(())
@@ -454,17 +418,12 @@ fn every_family_gives_the_identical_observation_through_the_library() -> TestRes
 
 #[test]
 fn one_execution_step_is_metered_per_member_plugins_eval_decodes() -> TestResult {
-    // positive 15 and deletion-redaction 4 members; independent-evaluation decodes ind.1 and
-    // ind.3 but not the generator check ind.2.
     for (family, steps) in [
         (FixtureFamily::Positive, 15),
         (FixtureFamily::DeletionRedaction, 4),
         (FixtureFamily::IndependentEvaluation, 2),
-        // den.1 and den.2 are refused before their member is read.
         (FixtureFamily::Denied, 0),
-        // res.1 is decoded; res.2 is rejected by the transport and res.3 by the step budget.
         (FixtureFamily::ResourceExhaustion, 1),
-        // dgr.1 is decoded; dgr.2 is refused and dgr.3 is the evaluator's.
         (FixtureFamily::Downgrade, 1),
     ] {
         let usage = observe(&attempt(family, ExecutionMode::Local)?)?.usage;
@@ -491,22 +450,18 @@ fn one_execution_step_is_metered_per_member_plugins_eval_decodes() -> TestResult
 fn independent_evaluation_is_decided_by_pos_reference_and_the_generator_not_by_eval() -> TestResult
 {
     let family = FixtureFamily::IndependentEvaluation;
-    // ind.1: pos-reference recomputes the mixed MTI1 to the oracle bytes.
     let ind1 = oracle_entry(family, "ind.1")?;
     let recomputed =
         recompute_result_v1(&member_of(family, "ind.1")?).map_err(|failure| failure.to_string())?;
     assert_eq!(recomputed, unhex(ind1["hex"].as_str().ok_or("no hex")?)?);
-    // ind.3: pos-reference recomputes the MTQ1 bit patterns to the oracle bytes.
     let ind3 = oracle_entry(family, "ind.3")?;
     let quantized = recompute_quantization_v1(&member_of(family, "ind.3")?)
         .map_err(|failure| failure.to_string())?;
     assert_eq!(quantized, unhex(ind3["hex"].as_str().ok_or("no hex")?)?);
-    // ind.2: the generator's --check is not a subject output.
     assert_eq!(
         oracle_entry(family, "ind.2")?,
         json!({"id": "ind.2", "kind": "generator-check"})
     );
-    // The adapter outputs the oracle bytes, which equal what pos-reference recomputed.
     let output = output_json(&observe(&attempt(family, ExecutionMode::AirGapped)?)?)?;
     assert_eq!(output["output"]["subcases"][0]["hex"], ind1["hex"]);
     assert_eq!(output["output"]["subcases"][2]["hex"], ind3["hex"]);
@@ -522,7 +477,6 @@ fn dgr3_a_foreign_mtr1_is_refused_by_the_evaluator_and_not_read_by_the_subject()
         .ok_or("pos-reference accepted a foreign MTR1")?;
     assert_eq!(refused.error.to_string(), expected["error"]);
     assert_eq!(refused.first_coordinate, expected["first_coordinate"]);
-    // An MTR1 member is never an input of the subject.
     let as_input = with_payload(attempt(family, ExecutionMode::Local)?, |payload| {
         payload["subcases"][2]["expect"] = json!({"kind": "metric-error", "code": 2,
                "error": "UnsupportedAlgorithm", "first_coordinate": "algorithm_major"});
@@ -555,7 +509,6 @@ fn a_failure_family_with_a_subcase_that_is_not_as_expected_is_subcase_mismatch()
     let mismatch = failure(SUBCASE_MISMATCH);
     let malformed = attempt(FixtureFamily::Malformed, ExecutionMode::Local)?;
     let rewrites: [fn(&mut Value); 3] = [
-        // Another first coordinate, another code, another name.
         |payload: &mut Value| {
             payload["subcases"][0]["expect"]["first_coordinate"] = json!("records/0/1");
         },
@@ -570,7 +523,6 @@ fn a_failure_family_with_a_subcase_that_is_not_as_expected_is_subcase_mismatch()
             mismatch
         );
     }
-    // den.1 asking for the one capability the subject holds is granted, and computes.
     let granted = with_payload(
         attempt(FixtureFamily::Denied, ExecutionMode::AirGapped)?,
         |payload| {
@@ -581,12 +533,9 @@ fn a_failure_family_with_a_subcase_that_is_not_as_expected_is_subcase_mismatch()
     assert_eq!(observation.result, mismatch);
     assert_eq!(observation.usage.execution_steps, 1);
     let resource = attempt(FixtureFamily::ResourceExhaustion, ExecutionMode::Local)?;
-    // The fixture's step budget, which res.3 exceeds by one.
     assert_eq!(resource.budget.execution_steps, 10_000_000);
     let rewrites: [fn(&mut Value); 2] = [
-        // res.2 at exactly the 64 MiB ceiling is accepted by the transport.
         |payload: &mut Value| payload["subcases"][1]["stimulus"]["bytes"] = json!(MEMBER_CEILING),
-        // res.3 at exactly the step budget is granted.
         |payload: &mut Value| payload["subcases"][2]["stimulus"]["requested"] = json!(10_000_000),
     ];
     for rewrite in rewrites {
@@ -595,7 +544,6 @@ fn a_failure_family_with_a_subcase_that_is_not_as_expected_is_subcase_mismatch()
             mismatch
         );
     }
-    // dgr.2 presented with the subject's own contract is not refused.
     let own = with_payload(
         attempt(FixtureFamily::Downgrade, ExecutionMode::Local)?,
         |payload| {
@@ -609,8 +557,6 @@ fn a_failure_family_with_a_subcase_that_is_not_as_expected_is_subcase_mismatch()
 
 #[test]
 fn every_evidence_status_record_stays_pending() -> TestResult {
-    // The run is Local-relaxation engineering evidence of a Draft profile, not a verified
-    // Candidate execution, so no expected record is flipped from pending.
     for family in FAMILIES {
         let name = family_name(family);
         let evidence: Value =
@@ -639,7 +585,6 @@ fn provider_contract_1_0_0_has_no_reader() -> TestResult {
     assert_eq!(code, Some(3), "not executed");
     assert!(stdout.is_empty(), "no EAO1 stream");
 
-    // The 2.0.0 schema member with the 1.0.0 payload is outside the grammar.
     let mut old_payload = attempt(FixtureFamily::Positive, ExecutionMode::Local)?;
     old_payload.payload = artifact(PROVIDER_1_0_0_PAYLOAD.to_vec());
     let observation = observe(&old_payload)?;
@@ -649,7 +594,6 @@ fn provider_contract_1_0_0_has_no_reader() -> TestResult {
     Ok(())
 }
 
-/// A standard output that is closed.
 struct Unwritable;
 
 impl Write for Unwritable {
@@ -768,7 +712,6 @@ fn an_attempt_without_its_composite_or_schema_member_is_not_executed() -> TestRe
         attempt.auxiliary = auxiliary;
         assert_eq!(run_attempt(&attempt)?, Err(AdapterRunErrorV1::NotExecuted));
     }
-    // The schema member of another family is not the pinned one.
     let mut foreign_schema = base;
     foreign_schema.schema = artifact(read(
         "providers/metric-conformance/schemas/denied.schema.json",
@@ -854,8 +797,6 @@ fn gate_subcase(id: &str, member: &Value, stimulus: &Value) -> Value {
     })
 }
 
-/// One sub-case per outcome the subject can observe: the gates (`g.1` to `g.9`), the
-/// sub-cases it does not decide (`g.10`, `g.11`), results and a refused `MTQ1` (`g.12`).
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn outcome_subcases(budget: u64, pos1: &[u8], empty_patterns: &[u8]) -> TestResult<Vec<Value>> {
     let input = member_json("MTI1", pos1);
@@ -931,7 +872,6 @@ fn a_canonical_output_records_every_outcome_the_subject_observes() -> TestResult
         sorted_entries(&[pos1.as_slice(), pos7.as_slice(), empty_patterns.as_slice()]),
     )?)];
     let observation = observe(&attempt)?;
-    // pos.1, g.2, g.5, g.8 (accepted by the transport), pos.7 and g.12 are decoded.
     assert_eq!(observation.usage.execution_steps, 6);
     let output = output_json(&observation)?;
     let entries = output["output"]["subcases"]

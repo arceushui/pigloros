@@ -1,11 +1,3 @@
-//! The shared signed-release test world at the public seam.
-//!
-//! These vectors exercise the parts of `pos_plugin_publisher::test_support`
-//! that the installer vectors in `installer_public.rs` do not reach: a world
-//! parametrised by Plugin, owner, Component, and validity interval, evidence
-//! at expired coordinates and with revocations, registry policy advances that
-//! revoke a publisher key or a release, and an operator rollback. Each helper
-//! is checked against the real registry, not a stub.
 #![cfg(target_os = "linux")]
 
 use std::sync::{
@@ -146,7 +138,6 @@ fn a_policy_advance_revoking_the_publisher_key_blocks_later_installs() -> TestRe
         .map_err(|error| format!("advance failed: {error}"))?;
     assert_eq!(outcome.outcome, PolicyAdvanceKindV1::Advanced);
     assert_eq!(outcome.tps1_epoch, 2);
-    // The world's evidence follows the committed advance exactly.
     let retained = world.registry.retained_policy_state(SCOPE)?;
     assert_eq!(retained.tps1_epoch(), 2);
     assert_eq!(retained.tps1_digest(), world.material()?.tps1_digest());
@@ -183,7 +174,6 @@ fn a_refused_policy_advance_leaves_the_world_evidence_unchanged() -> TestResult 
     assert!(world.install(published.address(), 1)?.is_ok());
     let before = world.material()?.tps1;
     let before_state = world.snapshot(&[])?;
-    // Evidence one second before the retained highest trusted second regresses.
     world.spec.utc_offset = -1;
     let refused = world.advance_revoking_keys(&[1])?;
     assert_eq!(
@@ -221,7 +211,6 @@ fn an_operator_rollback_reactivates_the_earlier_release() -> TestResult {
         snapshot.active.as_ref().map(ActiveReleaseV1::pmf1_digest),
         Some(first_digest)
     );
-    // The evidence is unchanged, both decisions stay retained, and three activations exist.
     let current = world.material()?.tps1_digest();
     assert_eq!(snapshot.policy.tps1_digest(), current);
     assert!(snapshot.decisions.iter().all(Option::is_some));
@@ -235,7 +224,6 @@ fn sequential_policy_advances_keep_every_earlier_revocation() -> TestResult {
         second_epoch_key: true,
         ..Config::default()
     })?;
-    // The epoch-1 release is signed before the epoch-2 key joins the Key registry.
     let signed_by_one = world.publish(Shape::first())?;
     world.register_second_epoch()?;
     let second_epoch = Shape {
@@ -249,7 +237,6 @@ fn sequential_policy_advances_keep_every_earlier_revocation() -> TestResult {
         ..second_epoch
     };
     let clean = world.publish_second_epoch(third_epoch)?;
-    // Advance 1 revokes one epoch-2 release digest: PRV1 epoch 2.
     let artifacts = world
         .advance_revoking_artifacts(&[revoked.release_digest()])?
         .map_err(|error| format!("artifact advance failed: {error}"))?;
@@ -259,7 +246,6 @@ fn sequential_policy_advances_keep_every_earlier_revocation() -> TestResult {
         refused.err(),
         Some(authorization_error(PluginTrustErrorV1::ArtifactRevoked))
     );
-    // Advance 2 revokes the epoch-1 key: PRV1 epoch 3 keeps the artifact revocation.
     let keys = world
         .advance_revoking_keys(&[1])?
         .map_err(|error| format!("key advance failed: {error}"))?;
@@ -271,7 +257,6 @@ fn sequential_policy_advances_keep_every_earlier_revocation() -> TestResult {
     let retained = world.registry.retained_policy_state(SCOPE)?;
     assert_eq!(retained.tps1_epoch(), 3);
     assert_eq!(retained.tps1_digest(), world.material()?.tps1_digest());
-    // The key revocation is enforced, and so is the artifact revocation of advance 1.
     let refused = world.install(signed_by_one.address(), 1)?;
     assert_eq!(
         refused.err(),
@@ -283,7 +268,6 @@ fn sequential_policy_advances_keep_every_earlier_revocation() -> TestResult {
         Some(authorization_error(PluginTrustErrorV1::ArtifactRevoked))
     );
     assert!(world.registry.admits.is_empty());
-    // A release signed by the unrevoked epoch-2 key and not revoked itself still installs.
     assert!(world.install(clean.address(), 1)?.is_ok());
     assert_eq!(world.registry.admits.len(), 1);
     Ok(())
@@ -295,11 +279,9 @@ fn a_release_carrying_the_real_component_installs_with_its_digests() -> TestResu
     let component = REAL_COMPONENT_BYTES;
     let shape = Shape::first().with_real_component();
     assert_eq!(shape.component, component);
-    // A WebAssembly Component preamble: magic, then version 13 with layer 1.
     assert_eq!(component.get(..8), Some(&b"\0asm\x0d\0\x01\0"[..]));
     let published = world.publish(shape)?;
     let bundle = world.store.read_verified(published.address())?;
-    // The component layer is the file's bytes, and the PMF1 descriptor names its SHA-256.
     let member_listed = bundle.member_bytes().any(|bytes| bytes == component);
     assert!(member_listed);
     let sha256 = Sha256::digest(component);
@@ -315,7 +297,6 @@ fn a_release_carrying_the_real_component_installs_with_its_digests() -> TestResu
     Ok(())
 }
 
-/// The deterministic budget of the default shape, which the digests of other vectors depend on.
 const DEFAULT_BUDGET: DeterministicBudgetV1 = DeterministicBudgetV1 {
     memory_bytes: 65_536,
     fuel: 1 << 40,
@@ -327,7 +308,6 @@ const DEFAULT_BUDGET: DeterministicBudgetV1 = DeterministicBudgetV1 {
     log_bytes: 256,
 };
 
-/// The execution projection of `shape`, published into a fresh world.
 fn projected(shape: Shape) -> BoxResult<PluginExecutionProjectionV1> {
     let mut world = World::new()?;
     let published = world.publish(shape)?;
@@ -335,8 +315,6 @@ fn projected(shape: Shape) -> BoxResult<PluginExecutionProjectionV1> {
     Ok(PluginExecutionProjectionV1::from_verified_bundle(&bundle)?)
 }
 
-/// With no setter called, the shape's draft keeps the budget and ABI minors it always had, and
-/// the setters called with those same values give the identical draft.
 #[test]
 fn the_default_shape_keeps_its_budget_and_abi_minors() -> TestResult {
     let content = FixtureContent::new(Shape::first().component);
@@ -357,8 +335,6 @@ fn the_default_shape_keeps_its_budget_and_abi_minors() -> TestResult {
     Ok(())
 }
 
-/// Each budget and ABI setter reaches the published PMF1: the release's execution projection
-/// decodes the value it set, and every other budget member keeps its default.
 #[test]
 fn each_budget_and_abi_setter_decodes_from_the_published_release() -> TestResult {
     let fuel = projected(Shape::first().with_fuel(1))?.budget();
@@ -386,10 +362,8 @@ fn each_budget_and_abi_setter_decodes_from_the_published_release() -> TestResult
     Ok(())
 }
 
-/// The world holding its installed first release, with that release's address and PMF1 digest.
 type InstalledWorld = (World, BundleAddressV1, [u8; 32]);
 
-/// Install the first release into `world`.
 fn installed_world(mut world: World) -> BoxResult<InstalledWorld> {
     let published = world.publish(Shape::first())?;
     let digest = pmf1_digest(&world.store.read_verified(published.address())?);
@@ -399,9 +373,6 @@ fn installed_world(mut world: World) -> BoxResult<InstalledWorld> {
     Ok((world, published.address().clone(), digest))
 }
 
-/// EV15: with a clock the spy stamps evaluations 1-based and strictly increasing, an `admit`
-/// is one unstamped entry that leaves the clock alone, the evaluation delegates and returns the
-/// inner result, and the `forced` error does not apply to it.
 #[test]
 fn a_clocked_spy_stamps_every_evaluation_and_leaves_admits_unstamped() -> TestResult {
     let clock = Arc::new(AtomicU64::new(0));
@@ -422,8 +393,6 @@ fn a_clocked_spy_stamps_every_evaluation_and_leaves_admits_unstamped() -> TestRe
     assert_eq!(evaluation.tick(), TICK);
     assert_eq!(clock.load(Ordering::SeqCst), 1);
 
-    // The forced error is an `admit` and `rollback` injection only, and the inner result is
-    // returned as is.
     world.registry.forced = Some(PluginTrustPolicyRegistryErrorV1::StorageFailed);
     let wrong_utc = world.evaluate_at(&address, utc + 1, TICK)?;
     assert_eq!(
@@ -466,7 +435,6 @@ fn a_clocked_spy_stamps_every_evaluation_and_leaves_admits_unstamped() -> TestRe
     Ok(())
 }
 
-/// EV15: a spy without a clock records stamp 0, and a following `admit` still appends one entry.
 #[test]
 fn an_unclocked_spy_records_stamp_zero() -> TestResult {
     let (mut world, address, _) = installed_world(World::new()?)?;
@@ -481,7 +449,6 @@ fn an_unclocked_spy_records_stamp_zero() -> TestResult {
     let calls = world.registry.calls.borrow().clone();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[1..], [evaluate.clone(), evaluate]);
-    // The replay appends exactly one more `Admit` entry and appears in `admits`.
     world
         .install(&address, 1)?
         .map_err(|error| format!("replay failed: {error}"))?;
@@ -492,13 +459,10 @@ fn an_unclocked_spy_records_stamp_zero() -> TestResult {
     Ok(())
 }
 
-/// The number of artifact revocations effective at the evidence's Tick.
 fn denials(material: &Material) -> usize {
     material.evidence.effective_artifact_revocations().count()
 }
 
-/// R7-T1 (#581): the `Material` accessors expose the raw records and the anchor the evidence
-/// was verified from, so a consumer can verify them again.
 #[test]
 fn material_accessors_reproduce_the_evidence() -> TestResult {
     let mut world = World::new()?;
@@ -525,14 +489,11 @@ fn material_accessors_reproduce_the_evidence() -> TestResult {
     Ok(())
 }
 
-/// R7-T1 (#581): a new revocation takes the Tick of the record that first lists it, a carried
-/// one keeps its Tick, and record Ticks are non-decreasing (the verifier accepts the history).
 #[test]
 fn a_revocation_takes_the_tick_of_the_record_that_first_lists_it() -> TestResult {
     let mut world = World::new()?;
     let first = [0x01; 32];
     let second = [0x02; 32];
-    // Adopted at Tick 8, before the Tick 9 revocation is effective.
     world.advance_revoking_artifacts_at(&[first], 9, 8)??;
     assert_eq!(denials(&world.material()?), 0);
     world.advance_revoking_artifacts_at(&[second], 12, 11)??;
@@ -551,8 +512,6 @@ fn a_revocation_takes_the_tick_of_the_record_that_first_lists_it() -> TestResult
     Ok(())
 }
 
-/// R7-T1 (#581): the TPS1-only denial is adopted through `advance_policy`, no PRV1 record lists
-/// it, and the registry then refuses the release with the operator's denial.
 #[test]
 fn an_operator_denial_is_adopted_without_a_revocation_entry() -> TestResult {
     let mut world = World::new()?;
@@ -576,8 +535,6 @@ fn an_operator_denial_is_adopted_without_a_revocation_entry() -> TestResult {
     Ok(())
 }
 
-/// R7-T1 (#581): the forked-floor material has the retained TPS1 bytes and a same-epoch PRV1
-/// record of a different digest, which the registry refuses as a fork.
 #[test]
 fn the_forked_floor_material_is_refused_as_a_fork() -> TestResult {
     let (world, address, _) = installed_world(World::new()?)?;
@@ -595,8 +552,6 @@ fn the_forked_floor_material_is_refused_as_a_fork() -> TestResult {
     Ok(())
 }
 
-/// R7-T1 (#581): a release with an invalid field-26 signature is refused by the installer's
-/// signature check, but a direct registry admission plants it as the active release.
 #[test]
 fn a_direct_admission_plants_a_release_with_a_bad_signature() -> TestResult {
     let mut world = World::new()?;
@@ -617,7 +572,6 @@ fn a_direct_admission_plants_a_release_with_a_bad_signature() -> TestResult {
     Ok(())
 }
 
-/// R7-T1 (#581): the builder refuses a terminal record Tick below the previous record's.
 #[test]
 fn a_record_tick_below_the_previous_record_is_refused() -> TestResult {
     let world = World::new()?;
