@@ -6,7 +6,11 @@ use std::num::{NonZeroU32, NonZeroU64};
 use futures_util::TryFutureExt as _;
 use rustix::process::Signal;
 use rustix::time::{clock_gettime, ClockId};
-use zbus::{fdo, fdo::PropertiesProxy, names::InterfaceName, OwnedVariant};
+use zbus::{
+    fdo::{self, PropertiesProxy},
+    names::InterfaceName,
+    OwnedVariant,
+};
 
 use super::{
     requested_commands, ExecCommandReadback, SystemdTransientUnitTransport, SystemdVerifiedStart,
@@ -488,12 +492,12 @@ impl SystemdTransientUnitTransport {
     /// Read the settled result of the started unit as one snapshot.
     ///
     /// One `GetAll` of the `Service` interface returns `Result`,
-    /// `ExecMainCode` and `ExecMainStatus` together. The unit's state, read
-    /// before and after it as `ActiveState`, `SubState`, `InvocationID` and
-    /// `ActiveExitTimestampMonotonic` with one `Get` each, must report the
-    /// same settled unit state (`ActiveState` and `SubState`) and
-    /// `InvocationID`, and that
-    /// `InvocationID` must equal `invocation_id`, the attempt's invocation
+    /// `ExecMainCode` and `ExecMainStatus` together. The unit's state is read
+    /// before and after it, with one `Get` for each of `ActiveState`,
+    /// `SubState`, `InvocationID` and `ActiveExitTimestampMonotonic` (not one
+    /// atomic read; see `unit_snapshot`). Both reads must report the same
+    /// settled unit state (`ActiveState` and `SubState`) and `InvocationID`,
+    /// and that `InvocationID` must equal `invocation_id`, the attempt's invocation
     /// captured at start. A reused unit path therefore cannot substitute a
     /// later run, or a unit that never ran. Every read targets the exact
     /// object path verified at start, never a name lookup, and nothing is
@@ -739,17 +743,26 @@ const UNIT_STATE_PROPERTIES: [&str; 4] = [
     "ActiveExitTimestampMonotonic",
 ];
 
-/// The unit's state properties, each read with its own `Get`, all requested
-/// together. A `GetAll` of the `Unit` interface would make systemd build
-/// every unit property, which under load cost the settled-result read most
-/// of its time. The reads are not one atomic snapshot, and need not be: within
-/// one run the state only moves forward and a new run has a new
-/// `InvocationID`, so a read torn by a transition is either unsettled or
-/// differs from the second read of the same check.
+/// The unit's state properties, each read with its own `Get`, all four
+/// sent together, in this order, on the one connection. A `GetAll` of the
+/// `Unit` interface would make systemd build every unit property, which under
+/// load cost the settled-result read most of its time.
+///
+/// The four reads are not one atomic snapshot. The checks do not need one:
+/// they compare `ActiveState`, `SubState` and `InvocationID` read before and
+/// after the `Service` snapshot, and every read of the second set happens
+/// after every read of the first. In the settled and held states each of the
+/// three only moves forward within one run and never repeats a value, and a
+/// new run has a new `InvocationID`. So when both reads agree, all three held
+/// their values throughout, and a read torn by a transition is unsettled or
+/// differs from the other read. `ActiveExitTimestampMonotonic` is not
+/// compared: it is sent after `ActiveState`, and systemd answers one
+/// connection's calls in order, so it is read no earlier than that state.
 ///
 /// A property the object does not serve is absent from the snapshot, as from
-/// a `GetAll`; a missing object or interface is a failed read of the `Unit`
-/// interface, and any other failure a failed read of that property.
+/// a `GetAll`. A missing object or interface is a failed read of the `Unit`
+/// interface, and any other failure a failed read of that property; the
+/// first failure in property order is reported.
 async fn unit_snapshot(
     properties: &PropertiesProxy<'_>,
 ) -> Result<PropertySnapshot, SystemdUnitResultError> {
@@ -765,14 +778,15 @@ async fn unit_snapshot(
         }
     };
     let [active, sub, invocation, exited] = UNIT_STATE_PROPERTIES;
-    // Boxed: four reads in flight would otherwise grow every future that
-    // awaits a unit state.
-    let read = Box::pin(async {
-        tokio::try_join!(read(active), read(sub), read(invocation), read(exited))
+    // Biased, so the calls are sent in property order; boxed, because four
+    // reads in flight would otherwise grow every future that awaits a unit
+    // state.
+    let reads: [_; 4] = Box::pin(async {
+        tokio::join!(biased; read(active), read(sub), read(invocation), read(exited))
     })
-    .await?;
-    let read: [Option<(String, OwnedVariant)>; 4] = read.into();
-    Ok(read.into_iter().flatten().collect())
+    .await
+    .into();
+    reads.into_iter().filter_map(Result::transpose).collect()
 }
 
 /// The state of one unit snapshot.
@@ -878,6 +892,7 @@ mod tests {
         sub_state_reads: AtomicUsize,
         sub_states: Vec<&'static str>,
         failing: Option<&'static str>,
+        also_failing: Option<&'static str>,
         active_exit: u64,
     }
 
@@ -891,6 +906,7 @@ mod tests {
                 invocation_reads: AtomicUsize::new(0),
                 sub_state_reads: AtomicUsize::new(0),
                 failing: None,
+                also_failing: None,
                 active_exit: 123_456,
             }
         }
@@ -919,7 +935,7 @@ mod tests {
         }
 
         fn check(&self, property: &str) -> fdo::Result<()> {
-            if self.failing == Some(property) {
+            if self.failing == Some(property) || self.also_failing == Some(property) {
                 Err(fdo::Error::Failed(format!("test {property} read failure")))
             } else {
                 Ok(())
@@ -942,8 +958,9 @@ mod tests {
         }
 
         #[zbus(property, name = "ActiveExitTimestampMonotonic")]
-        fn active_exit_timestamp_monotonic(&self) -> u64 {
-            self.active_exit
+        fn active_exit_timestamp_monotonic(&self) -> fdo::Result<u64> {
+            self.check("ActiveExitTimestampMonotonic")
+                .map(|()| self.active_exit)
         }
 
         #[zbus(property, name = "UnitFileState")]
@@ -1973,6 +1990,34 @@ mod tests {
         assert_property(&observed, "ActiveState");
         let observed = read_from(WrongInvocationUnit("failed".to_owned()), service()).await?;
         assert_property(&observed, "InvocationID");
+        Ok(())
+    }
+
+    /// An object without the `Unit` interface is a failed read of that
+    /// interface, not of one of its properties.
+    #[tokio::test]
+    async fn an_object_without_the_unit_interface_is_an_interface_read_failure() -> TestResult {
+        let observed = read_from(
+            ServiceFixture::new("success", CLD_EXITED, 0),
+            None::<ServiceFixture>,
+        )
+        .await?;
+        assert_property(&observed, UNIT_INTERFACE);
+        Ok(())
+    }
+
+    /// Of several failed property reads, the first in property order is
+    /// reported.
+    #[tokio::test]
+    async fn the_first_failed_property_in_order_is_reported() -> TestResult {
+        for (failing, reported) in [("InvocationID", "InvocationID"), ("SubState", "SubState")] {
+            let mut unit = UnitFixture::new(failed());
+            unit.failing = Some(failing);
+            unit.also_failing = Some("ActiveExitTimestampMonotonic");
+            let observed =
+                read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await?;
+            assert_property(&observed, reported);
+        }
         Ok(())
     }
 
