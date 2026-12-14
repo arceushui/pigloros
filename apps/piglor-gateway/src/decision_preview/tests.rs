@@ -114,6 +114,7 @@ fn provision(extra: &[GatewayOperationV1]) -> TestResult<LocalPrincipalProvision
                 purpose: "operation".to_owned(),
                 data_categories: vec!["timeline".to_owned()],
                 export_permitted: true,
+                fork_permitted: false,
             }],
         }),
         None,
