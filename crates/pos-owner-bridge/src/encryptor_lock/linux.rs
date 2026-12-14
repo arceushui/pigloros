@@ -14,9 +14,9 @@ pub use owner_session::{SubjectOwnerExclusiveGuard, SubjectOwnerSharedGuard};
 
 pub use store_file::store_file_id;
 pub use subject_keys::{
-    SubjectKeyArtifactContent, SubjectKeyArtifactEntry, SubjectKeyArtifactKind,
-    SubjectKeyArtifactName, SubjectKeyArtifactSlot, MAX_SUBJECT_KEY_ARTIFACT_BYTES,
-    MAX_SUBJECT_KEY_ARTIFACT_ENTRIES,
+    SubjectKeyArtifactContent, SubjectKeyArtifactDeletion, SubjectKeyArtifactEntry,
+    SubjectKeyArtifactKind, SubjectKeyArtifactName, SubjectKeyArtifactObservation,
+    SubjectKeyArtifactSlot, MAX_SUBJECT_KEY_ARTIFACT_BYTES, MAX_SUBJECT_KEY_ARTIFACT_ENTRIES,
 };
 
 const LOCK_NAME: &str = "pigloros.subject-encryptor.v1.lock";
