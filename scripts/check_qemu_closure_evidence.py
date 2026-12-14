@@ -88,6 +88,13 @@ PINNED_NIXPKGS_REV = "f1e5c356f35d07e7b71a6b5e6c9338e0b029e0c0"
 PINNED_NIXPKGS_URL = f"https://github.com/NixOS/nixpkgs/archive/{PINNED_NIXPKGS_REV}.tar.gz"
 PINNED_NIXPKGS_NAR_HASH = "sha256-qXFIqA6FCcx7XeDzw0ZNlkDT9UiCzrNDwK8RuU8RcHM="
 PINNED_NIXPKGS_LAST_MODIFIED = 1794552581
+# The second nixpkgs input, used only for the host QEMU that runs the guest.
+PINNED_QEMU_NIXPKGS_REV = "a349d4b3ce421fa2a68b233bf13609665ebf0884"
+PINNED_QEMU_NIXPKGS_URL = f"https://github.com/NixOS/nixpkgs/archive/{PINNED_QEMU_NIXPKGS_REV}.tar.gz"
+PINNED_QEMU_NIXPKGS_NAR_HASH = "sha256-CiN1yJeCXmymj87irCF6TEvUCqZU7dRwN0C91bQ5t/Y="
+PINNED_QEMU_NIXPKGS_LAST_MODIFIED = 1796840808
+QEMU_VERSION = "11.1.2"
+QEMU_STORE_NAME = f"qemu-host-cpu-only-{QEMU_VERSION}"
 SYSTEMD_VERSION_LINE = ("systemd", "260", "(260.5)")
 KERNEL_SERIES = "6.12"
 ARCHITECTURES = {"x86_64": "bzImage", "aarch64": "Image"}
@@ -677,15 +684,25 @@ def check_store_identity(evidence: Evidence, architecture: str, lock: dict) -> d
     for name, path in paths.items():
         if not isinstance(path, str) or not STORE_PATH.fullmatch(path):
             raise EvidenceError(f"{name} is not a store path: {path!r}")
-    locked = lock.get("nodes", {}).get("nixpkgs", {}).get("locked")
-    pinned = {"lastModified": PINNED_NIXPKGS_LAST_MODIFIED, "narHash": PINNED_NIXPKGS_NAR_HASH,
-              "type": "tarball", "url": PINNED_NIXPKGS_URL}
-    if locked != pinned or lock.get("nodes", {}).get("root") != {"inputs": {"nixpkgs": "nixpkgs"}}:
-        raise EvidenceError("flake.lock does not pin exactly the reviewed nixpkgs revision")
+    nodes = lock.get("nodes", {})
+    pinned = {
+        "nixpkgs": {"lastModified": PINNED_NIXPKGS_LAST_MODIFIED, "narHash": PINNED_NIXPKGS_NAR_HASH,
+                    "type": "tarball", "url": PINNED_NIXPKGS_URL},
+        "nixpkgs-qemu": {"lastModified": PINNED_QEMU_NIXPKGS_LAST_MODIFIED,
+                         "narHash": PINNED_QEMU_NIXPKGS_NAR_HASH, "type": "tarball",
+                         "url": PINNED_QEMU_NIXPKGS_URL},
+    }
+    if any(nodes.get(name, {}).get("locked") != locked for name, locked in pinned.items()) \
+            or nodes.get("root") != {"inputs": {name: name for name in pinned}}:
+        raise EvidenceError("flake.lock does not pin exactly the reviewed nixpkgs and QEMU nixpkgs "
+                            "revisions")
+    locked = nodes["nixpkgs"]["locked"]
     metadata = evidence.json("host/flake-metadata.json")
-    recorded = metadata.get("locks", {}).get("nodes", {}).get("nixpkgs", {}).get("locked")
-    if recorded != locked:
+    recorded = metadata.get("locks", {}).get("nodes", {})
+    if any(recorded.get(name, {}).get("locked") != pin for name, pin in pinned.items()):
         raise EvidenceError("evaluated flake inputs differ from flake.lock")
+    if paths["qemu"].split("-", 1)[1] != QEMU_STORE_NAME:
+        raise EvidenceError(f"the host QEMU is not {QEMU_STORE_NAME}")
     path_info = store_info(evidence, "host/path-info.json")
     closure = store_info(evidence, "host/toplevel-closure.json")
     nar_hashes = {}
@@ -721,7 +738,8 @@ def check_store_identity(evidence: Evidence, architecture: str, lock: dict) -> d
     kernel_name = paths["kernel"].split("-", 1)[1]
     if not release.startswith(KERNEL_SERIES + ".") or kernel_name != f"linux-{release}":
         raise EvidenceError(f"unexpected kernel release {release!r} for {kernel_name!r}")
-    return {"nixpkgs": locked, "store_paths": paths,
+    return {"nixpkgs": locked, "nixpkgs_qemu": nodes["nixpkgs-qemu"]["locked"],
+            "qemu_version": QEMU_VERSION, "store_paths": paths,
             "nar_hashes": nar_hashes,
             "systemd_version": " ".join(version[:3]), "kernel_release": release}
 

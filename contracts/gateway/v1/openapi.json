@@ -3114,23 +3114,32 @@
         }
       }
     },
-    "/v1/decision-previews/{preview_id}/ensembles": {
+    "/v1/decision-previews/{preview_id}/forks": {
       "post": {
-        "operationId": "createEnsemble",
+        "operationId": "createFork",
         "x-pigloros-status": "draft",
         "x-pigloros-listeners": [
           "loopback"
         ],
         "tags": [
-          "ensemble"
+          "fork"
         ],
-        "description": "Draft: Admit an ordered ensemble of Forks including an explicitly labelled adversarial condition. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Draft: Admit one Fork of a committed Decision Preview's factual Timeline under the `fork.create` grant. The request records its claim and answers `202`; a worker creates the Fork Timeline and recomputes the suffix. The order is: a malformed body, a missing or malformed `Idempotency-Key` (`400`), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision and the Principal's in-flight slot (`429`); then, for a Gateway without a Local erasure composition, `503`; then the claim of the key (`409 idempotency-conflict`, or `410` when its content was erased); an exact retry re-checks both consents and answers `202` with the same bytes; a fresh request passes the profile gate (`409`), the preview, room and parent cut (`404`), the Intervention checks (`422`) and the consent decision (`403`), and is then committed under the quotas (`429`). The preview binds only the Scenario Room revision and the factual Timeline, not the Fork's execution profile. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it, and it must be the subject of the resource's Timeline or export. Without it the request is `401 unauthenticated`."
           }
         ],
         "requestBody": {
@@ -3138,14 +3147,14 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CreateEnsembleRequest"
+                "$ref": "#/components/schemas/CreateForkRequest"
               }
             }
           }
         },
         "responses": {
           "202": {
-            "description": "Admitted for execution. The receipt never claims that an Event committed.",
+            "description": "Admitted for execution: the claim is recorded and a worker runs the rest. The receipt never claims that an Event committed. The original admission of an exact retry is answered with the same bytes.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3190,52 +3199,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` or `consent-invalid`.",
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/CacheControl"
-              }
-            },
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "`idempotency-conflict`, `incompatible-profile`, `dependency-graph-incomplete` or `mixed-fork-generation`.",
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/CacheControl"
-              }
-            },
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`.",
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/CacheControl"
-              }
-            },
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "`resource-limit-exceeded`: a per-Principal admission or concurrency quota; retryable.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the request names is missing, revoked, or lacks Fork permission, also for an exact retry.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3250,7 +3214,67 @@
             }
           },
           "404": {
-            "description": "`not-found-or-unavailable`.",
+            "description": "`not-found-or-unavailable`: an unknown or foreign preview, a preview that is not committed, a parent that is not the preview's factual Timeline, or a cut above the Logical Head or not at a Tick boundary.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`idempotency-conflict` (the key was used for another request) or `incompatible-profile` (`replay-v1`, a `live-*` profile, a profile outside the mode's servable set, or no installed EPF1).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: an exact retry of a request whose content its subject erased.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`, or canonical request content above `counterfactual_request_content_bytes`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "`invalid-request`: the request body is not `application/json`.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3265,7 +3289,462 @@
             }
           },
           "422": {
-            "description": "`admission-rejected`.",
+            "description": "`admission-rejected`: an Intervention ordinal that is not contiguous within its effective Tick, an `effective_tick` or horizon out of range, a target that is not intervenable, or a room revision that forbids the request (a reserved `intervention_policy` bit, or `set` not permitted).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`. Retryable without `Retry-After`: the Principal already has `principal_concurrent_operations` counterfactual requests in flight or `principal_running_counterfactuals` members running. Retryable with `Retry-After`: the Principal used its per-minute admissions (`principal_admissions_per_minute`). Permanent and not retryable: the store holds `counterfactual_requests_per_store` requests, the Principal's results root is full (`counterfactual_results_per_actor`), or the store holds its maximum number of root Timelines.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`internal-safe-failure`: the store is inconsistent, in which case nothing is appended or recorded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`: the Gateway serves no Local erasure composition (not retryable), or the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale (retryable).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/decision-previews/{preview_id}/ensembles": {
+      "post": {
+        "operationId": "createEnsemble",
+        "x-pigloros-status": "draft",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "tags": [
+          "ensemble"
+        ],
+        "description": "Draft: Admit an ordered ensemble of Forks including an explicitly labelled adversarial condition under the `ensemble.create` grant. Admission follows the order of `createFork`; one `EnsemblePlan` digest binds the ordered Fork plans and conditions, and every Fork shares the parent cut, profile and horizon. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PreviewId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it, and it must be the subject of the resource's Timeline or export. Without it the request is `401 unauthenticated`."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateEnsembleRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Admitted for execution: the claim is recorded and a worker runs the rest. The receipt never claims that an Event committed. The original admission of an exact retry is answered with the same bytes.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdmissionReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request` (including a missing `Idempotency-Key`) or `unsupported-version`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the request names is missing, revoked, or lacks Fork permission, also for an exact retry.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: an unknown or foreign preview, a preview that is not committed, a parent that is not the preview's factual Timeline, or a cut above the Logical Head or not at a Tick boundary.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`idempotency-conflict` (the key was used for another request) or `incompatible-profile` (`replay-v1`, a `live-*` profile, a profile outside the mode's servable set, or no installed EPF1).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: an exact retry of a request whose content its subject erased.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`, or canonical request content above `counterfactual_request_content_bytes`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "`invalid-request`: the request body is not `application/json`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`admission-rejected`: an Intervention ordinal that is not contiguous within its effective Tick, an `effective_tick` or horizon out of range, a target that is not intervenable, or a room revision that forbids the request (a reserved `intervention_policy` bit, or `set` not permitted).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`. Retryable without `Retry-After`: the Principal already has `principal_concurrent_operations` counterfactual requests in flight or `principal_running_counterfactuals` members running. Retryable with `Retry-After`: the Principal used its per-minute admissions (`principal_admissions_per_minute`). Permanent and not retryable: the store holds `counterfactual_requests_per_store` requests, the Principal's results root is full (`counterfactual_results_per_actor`), or the store holds its maximum number of root Timelines.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`internal-safe-failure`: the store is inconsistent, in which case nothing is appended or recorded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`: the Gateway serves no Local erasure composition (not retryable), or the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale (retryable).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/forks/{fork_id}": {
+      "get": {
+        "operationId": "getFork",
+        "x-pigloros-status": "draft",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "tags": [
+          "fork"
+        ],
+        "description": "Draft: Observe one Fork under the `fork.read` grant. The state is derived on read from the claim, the request content and the result Events. The order is: a malformed ID (`400`), the authority decision, the claim (`404`), erasure (`410`), then both stored consents (`403`). It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ForkId"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it, and it must be the subject of the resource's Timeline or export. Without it the request is `401 unauthenticated`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Fork.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Fork"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request` or `unsupported-version`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: identical for a missing resource and one that belongs to another Principal or actor; it never enumerates.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: the subject erased the resource's parent Timeline, a Fork Timeline, the request content or a source export Timeline; answered only to its subject, before the consent check.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`: the caller or the host reached its denial-record bound; retryable.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or read its store.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3295,10 +3774,19 @@
         "tags": [
           "ensemble"
         ],
-        "description": "Draft: Observe an ensemble and its generation-isolated Forks. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Draft: Observe an ensemble and its generation-isolated Forks under the `ensemble.read` grant, in the read order of `getFork`. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/EnsembleId"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it, and it must be the subject of the resource's Timeline or export. Without it the request is `401 unauthenticated`."
           }
         ],
         "responses": {
@@ -3347,8 +3835,74 @@
               }
             }
           },
+          "403": {
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
-            "description": "`not-found-or-unavailable`: identical for a missing and a protected resource; it never enumerates.",
+            "description": "`not-found-or-unavailable`: identical for a missing resource and one that belongs to another Principal or actor; it never enumerates.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: the subject erased the resource's parent Timeline, a Fork Timeline, the request content or a source export Timeline; answered only to its subject, before the consent check.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`: the caller or the host reached its denial-record bound; retryable.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or read its store.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3378,10 +3932,19 @@
         "tags": [
           "replay"
         ],
-        "description": "Draft: Admit a Replay of a named immutable closure. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Draft: Admit a Replay of one export's reproducibility manifest under the `replay.create` grant. Admission follows the order of `createFork` except that the erasure-composition check does not apply and there is no Intervention check; the export must be the acting entity's and its current manifest digest must be `expected_manifest_digest`. A Replay of an unsigned human-subject manifest completes with `verification_outcome: invalid-manifest` and executes nothing. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it, and it must be the subject of the resource's Timeline or export. Without it the request is `401 unauthenticated`."
           }
         ],
         "requestBody": {
@@ -3396,7 +3959,7 @@
         },
         "responses": {
           "202": {
-            "description": "Admitted for execution. The receipt never claims that an Event committed.",
+            "description": "Admitted for execution: the claim is recorded and a worker runs the rest. The receipt never claims that an Event committed. The original admission of an exact retry is answered with the same bytes.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3441,52 +4004,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` or `consent-invalid`.",
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/CacheControl"
-              }
-            },
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "`idempotency-conflict`, `incompatible-profile`, `artifact-untrusted` or `replay-claim-insufficient`.",
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/CacheControl"
-              }
-            },
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`.",
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/CacheControl"
-              }
-            },
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "`resource-limit-exceeded`: a per-Principal admission or concurrency quota; retryable.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: the export's consent is missing or revoked, also for an exact retry.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3501,7 +4019,118 @@
             }
           },
           "404": {
-            "description": "`artifact-missing` or `not-found-or-unavailable`.",
+            "description": "`not-found-or-unavailable`: an unknown or foreign export, or an export whose current manifest digest differs from `expected_manifest_digest`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`idempotency-conflict`, `incompatible-profile` (the class and profile do not pair, or no EPF1 is installed) or `replay-claim-insufficient`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: an exact retry of a request whose content its subject erased.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`, or canonical request content above `counterfactual_request_content_bytes`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "`invalid-request`: the request body is not `application/json`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`. Retryable without `Retry-After`: the Principal already has `principal_concurrent_operations` counterfactual requests in flight or `principal_running_counterfactuals` members running. Retryable with `Retry-After`: the Principal used its per-minute admissions (`principal_admissions_per_minute`). Permanent and not retryable: the store holds `counterfactual_requests_per_store` requests, the Principal's results root is full (`counterfactual_results_per_actor`), or the store holds its maximum number of root Timelines.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`internal-safe-failure`: the store is inconsistent, in which case nothing is appended or recorded.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or reach its store, or its mode binding is stale.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3531,10 +4160,19 @@
         "tags": [
           "replay"
         ],
-        "description": "Draft: Observe a Replay outcome and its ReplayClaim. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Draft: Observe a Replay under the `replay.read` grant, in the read order of `getFork`. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ReplayId"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it, and it must be the subject of the resource's Timeline or export. Without it the request is `401 unauthenticated`."
           }
         ],
         "responses": {
@@ -3583,8 +4221,74 @@
               }
             }
           },
+          "403": {
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
-            "description": "`not-found-or-unavailable`: identical for a missing and a protected resource; it never enumerates.",
+            "description": "`not-found-or-unavailable`: identical for a missing resource and one that belongs to another Principal or actor; it never enumerates.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: the subject erased the resource's parent Timeline, a Fork Timeline, the request content or a source export Timeline; answered only to its subject, before the consent check.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`: the caller or the host reached its denial-record bound; retryable.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or read its store.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -7244,7 +7948,7 @@
         "x-pigloros-maturity": "draft",
         "type": "object",
         "additionalProperties": false,
-        "description": "One ordered Intervention. Ordinals are contiguous from 0; an Intervention cannot target consent, capability, trust, erasure or audit state.",
+        "description": "One ordered Intervention. `ordinal` is contiguous from 0 within its effective Tick, and a request lists its Interventions in `(effective_tick, ordinal)` order. Only `set` exists. `rationale` defaults to `gateway-intervention`. The Gateway derives the identity, the authority and consent fields, the target schema and the value digest; a client never supplies them. An Intervention cannot target consent, capability, trust, erasure, Timeline identity or audit state: such a target is `422 admission-rejected`.",
         "required": [
           "ordinal",
           "effective_tick",
@@ -7257,7 +7961,8 @@
           "ordinal": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 1023
+            "maximum": 1023,
+            "description": "Contiguous from 0 within the effective Tick."
           },
           "effective_tick": {
             "type": "integer",
@@ -7272,8 +7977,7 @@
           },
           "operation": {
             "enum": [
-              "set",
-              "add"
+              "set"
             ]
           },
           "value_micro": {
@@ -7281,8 +7985,396 @@
             "minimum": -9007199254740991,
             "maximum": 9007199254740991,
             "description": "A value in integer micro-units (10^-6) for deterministic Replay."
+          },
+          "rationale": {
+            "allOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:label"
+              }
+            ],
+            "description": "Why the Intervention is made. Optional; the Gateway records `gateway-intervention` when it is absent."
           }
         }
+      },
+      "CreateForkRequest": {
+        "$id": "urn:pigloros:gateway:v1:schema:create-fork-request",
+        "x-pigloros-maturity": "draft",
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` must be the mode's deterministic profile with an installed EPF1; `replay-v1` and every `live-*` profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`.",
+        "required": [
+          "parent_cut",
+          "horizon_ticks",
+          "profile_id",
+          "label",
+          "interventions"
+        ],
+        "properties": {
+          "parent_cut": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "timeline_id",
+              "seq"
+            ],
+            "properties": {
+              "timeline_id": {
+                "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            }
+          },
+          "horizon_ticks": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "profile_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:execution-profile-id"
+          },
+          "label": {
+            "$ref": "urn:pigloros:gateway:v1:schema:label"
+          },
+          "interventions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1024,
+            "items": {
+              "$ref": "urn:pigloros:gateway:v1:schema:intervention"
+            }
+          }
+        }
+      },
+      "ForkMember": {
+        "$id": "urn:pigloros:gateway:v1:schema:fork-member",
+        "x-pigloros-maturity": "draft",
+        "type": "object",
+        "description": "The members shared by a Fork and every ensemble Fork, so the two cannot drift. `state` is `admitted` (the claim committed, no Fork Timeline yet), `forking` (the Fork Timeline exists and the run has not finished), `complete` (a Completed result through the horizon), `incomplete` (a generation committed and the run stopped), `failed` (it stopped before any generation committed) or `degraded` (reserved; nothing produces it yet). `timeline_id` and `fork_generation` are null until the Fork Timeline and a generation exist; a stopped member that has a Fork Timeline keeps its `timeline_id`. `suffix_digest` is non-null only when `state` is `complete`: no partial suffix is authoritative. `recomputed_through_tick` is the committed Tick of the current generation, null before one commits. `failure` is non-null exactly when `state` is `failed` or `incomplete`.",
+        "required": [
+          "label",
+          "timeline_id",
+          "fork_generation",
+          "state",
+          "suffix_digest",
+          "recomputed_through_tick",
+          "failure"
+        ],
+        "properties": {
+          "label": {
+            "$ref": "urn:pigloros:gateway:v1:schema:label"
+          },
+          "timeline_id": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fork_generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "state": {
+            "allOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:lifecycle-state"
+              }
+            ],
+            "enum": [
+              "admitted",
+              "forking",
+              "complete",
+              "incomplete",
+              "failed",
+              "degraded"
+            ]
+          },
+          "suffix_digest": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:digest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recomputed_through_tick": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-failure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "complete"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "suffix_digest": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                },
+                "timeline_id": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+                },
+                "fork_generation": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "suffix_digest": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "enum": [
+                    "failed",
+                    "incomplete"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "failure": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-failure"
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "failure": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "admitted"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "timeline_id": {
+                  "type": "null"
+                },
+                "fork_generation": {
+                  "type": "null"
+                },
+                "recomputed_through_tick": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "forking"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "timeline_id": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "failed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fork_generation": {
+                  "type": "null"
+                },
+                "recomputed_through_tick": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "incomplete"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "timeline_id": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+                },
+                "fork_generation": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              }
+            }
+          }
+        ]
+      },
+      "CounterfactualFailure": {
+        "$id": "urn:pigloros:gateway:v1:schema:counterfactual-failure",
+        "x-pigloros-maturity": "draft",
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The typed terminal failure of a Fork, ensemble member or Replay that stopped after admission. `code` is open within v1: a client handles an unknown code by `retryable`. `retryable` says whether a new request with a new key may succeed; a terminal resource is never resumed.",
+        "required": [
+          "code",
+          "retryable"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+            "description": "The emitted values are `counterfactual-incomplete`, `dependency-graph-incomplete`, `incompatible-profile`, `artifact-missing`, `artifact-untrusted`, `replay-claim-insufficient`, `append-conflict`, `input-deleted`, `input-changed` (Replay only), `revoked`, `consent-invalid`, `unauthorized`, `temporarily-unavailable` and `internal-safe-failure`."
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Fork": {
+        "$id": "urn:pigloros:gateway:v1:schema:fork",
+        "x-pigloros-maturity": "draft",
+        "type": "object",
+        "description": "One generation-isolated Fork of a preview's factual Timeline with complete endogenous suffix recomputation, deterministic only under the named model, artifacts and ExecutionProfile. It composes the shared Fork members. `replay_claim` is the requested claim while `admitted` or `forking`, the result's claim once `complete` or `incomplete` (an `incomplete` Fork's claim is never stronger than `structural-only` when the engine weakened it), and a `degraded` Fork never claims `exact`. `correlation_id` is the bound room's, unchanged. A Fork whose parent Timeline, Fork Timeline or request content the subject erased is `410 deleted`.",
+        "allOf": [
+          {
+            "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
+          },
+          {
+            "$ref": "urn:pigloros:gateway:v1:schema:fork-member"
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "degraded"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "replay_claim": {
+                  "not": {
+                    "const": "exact"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "required": [
+          "schema_id",
+          "id",
+          "generation",
+          "provenance",
+          "mode_profile",
+          "execution_profile",
+          "availability",
+          "preview_id",
+          "parent_cut",
+          "horizon_ticks",
+          "replay_claim",
+          "correlation_id"
+        ],
+        "properties": {
+          "schema_id": {
+            "const": "urn:pigloros:gateway:v1:schema:fork"
+          },
+          "preview_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+          },
+          "parent_cut": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "timeline_id",
+              "seq"
+            ],
+            "properties": {
+              "timeline_id": {
+                "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            }
+          },
+          "horizon_ticks": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "replay_claim": {
+            "$ref": "urn:pigloros:gateway:v1:schema:replay-claim"
+          },
+          "correlation_id": {
+            "type": "string",
+            "maxLength": 32,
+            "pattern": "^(?!0{32})[0-9a-f]{32}$",
+            "description": "The bound Scenario Room's `correlation_id`, carried unchanged."
+          }
+        },
+        "unevaluatedProperties": false
       },
       "CreateEnsembleRequest": {
         "$id": "urn:pigloros:gateway:v1:schema:create-ensemble-request",
@@ -7370,7 +8462,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:ensemble",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "An ordered ensemble of generation-isolated Forks with complete endogenous suffix recomputation. A Fork that is not `complete` exposes no suffix digest: no partial suffix is authoritative, and an `incomplete` Fork names its failure. A `complete` ensemble has only complete Forks. Fork ordinals are unique and contiguous from 0 in array order; JSON Schema cannot express that, so the contract check enforces it on every example.",
+        "description": "An ordered ensemble of generation-isolated Forks with complete endogenous suffix recomputation. Each Fork carries the shared Fork members plus its `ordinal` and `condition`; `condition: adversarial` is a declared adversarial condition, a label with no engine semantics. A Fork that is not `complete` exposes no suffix digest: no partial suffix is authoritative, and a `failed` or `incomplete` Fork names its failure. `state` is derived from the Forks: `admitted` when every Fork is `admitted`, `forking` while any Fork runs or some Forks have not started after another began, `complete` when every Fork is `complete`, `failed` when no Fork runs and every Fork is `failed`, `incomplete` when no Fork runs, some Fork is not `complete` and at least one committed a generation, and `degraded`, which is reserved. A `complete` ensemble has only complete Forks. `replay_claim` is `incompatible-profile` if any Fork's claim is, and otherwise the weakest Fork claim; it cannot be stronger than `structural-only` when any Fork is `incomplete`. Fork ordinals are unique and contiguous from 0 in array order; JSON Schema cannot express that, so the contract check enforces it on every example.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -7390,6 +8482,50 @@
                     "properties": {
                       "state": {
                         "const": "complete"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "admitted"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "forks": {
+                  "items": {
+                    "properties": {
+                      "state": {
+                        "const": "admitted"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "failed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "forks": {
+                  "items": {
+                    "properties": {
+                      "state": {
+                        "const": "failed"
                       }
                     }
                   }
@@ -7445,9 +8581,11 @@
               }
             ],
             "enum": [
+              "admitted",
               "forking",
               "complete",
               "incomplete",
+              "failed",
               "degraded"
             ]
           },
@@ -7480,17 +8618,15 @@
             "maxItems": 16,
             "items": {
               "type": "object",
-              "additionalProperties": false,
+              "unevaluatedProperties": false,
+              "allOf": [
+                {
+                  "$ref": "urn:pigloros:gateway:v1:schema:fork-member"
+                }
+              ],
               "required": [
                 "ordinal",
-                "label",
-                "condition",
-                "timeline_id",
-                "fork_generation",
-                "state",
-                "suffix_digest",
-                "recomputed_through_tick",
-                "failure_code"
+                "condition"
               ],
               "properties": {
                 "ordinal": {
@@ -7498,112 +8634,13 @@
                   "minimum": 0,
                   "maximum": 15
                 },
-                "label": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:label"
-                },
                 "condition": {
                   "enum": [
                     "ordinary",
                     "adversarial"
                   ]
-                },
-                "timeline_id": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:ulid"
-                },
-                "fork_generation": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "state": {
-                  "enum": [
-                    "forking",
-                    "complete",
-                    "incomplete"
-                  ]
-                },
-                "suffix_digest": {
-                  "oneOf": [
-                    {
-                      "$ref": "urn:pigloros:gateway:v1:schema:digest"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "recomputed_through_tick": {
-                  "type": [
-                    "integer",
-                    "null"
-                  ],
-                  "minimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "failure_code": {
-                  "enum": [
-                    null,
-                    "counterfactual-incomplete",
-                    "dependency-graph-incomplete",
-                    "resource-limit-exceeded"
-                  ]
                 }
-              },
-              "allOf": [
-                {
-                  "if": {
-                    "properties": {
-                      "state": {
-                        "const": "complete"
-                      }
-                    }
-                  },
-                  "then": {
-                    "properties": {
-                      "suffix_digest": {
-                        "$ref": "urn:pigloros:gateway:v1:schema:digest"
-                      },
-                      "failure_code": {
-                        "const": null
-                      }
-                    }
-                  },
-                  "else": {
-                    "properties": {
-                      "suffix_digest": {
-                        "type": "null"
-                      }
-                    }
-                  }
-                },
-                {
-                  "if": {
-                    "properties": {
-                      "state": {
-                        "const": "incomplete"
-                      }
-                    }
-                  },
-                  "then": {
-                    "properties": {
-                      "failure_code": {
-                        "enum": [
-                          "counterfactual-incomplete",
-                          "dependency-graph-incomplete",
-                          "resource-limit-exceeded"
-                        ]
-                      }
-                    }
-                  },
-                  "else": {
-                    "properties": {
-                      "failure_code": {
-                        "const": null
-                      }
-                    }
-                  }
-                }
-              ]
+              }
             },
             "contains": {
               "properties": {
@@ -7625,15 +8662,19 @@
         "x-pigloros-maturity": "draft",
         "type": "object",
         "additionalProperties": false,
-        "description": "Replays one named immutable closure. A closure whose ReplayClaim is weaker than `minimum_replay_claim` is `replay-claim-insufficient`.",
+        "description": "Replays one export's reproducibility manifest. `export_id` names an export of the acting entity, and `expected_manifest_digest` must equal that export's current `repro_manifest.digest`; an unknown or foreign export, or a different digest, is `404 not-found-or-unavailable`. A closure whose ReplayClaim is weaker than `minimum_replay_claim` is `replay-claim-insufficient`. `recorded-replay` requires `replay-v1`; `profile-recomputation` requires the mode's `deterministic-*` profile; `cross-profile-conformance` is `409 incompatible-profile` until a conformance profile exists.",
         "required": [
-          "manifest_digest",
+          "export_id",
+          "expected_manifest_digest",
           "reproducibility_class",
           "profile_id",
           "minimum_replay_claim"
         ],
         "properties": {
-          "manifest_digest": {
+          "export_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+          },
+          "expected_manifest_digest": {
             "$ref": "urn:pigloros:gateway:v1:schema:digest"
           },
           "reproducibility_class": {
@@ -7655,7 +8696,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:replay",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "One Replay: the execution-profile class and outcome with its ReplayClaim, an independent tuple. A computational match never strengthens the claim. `verified-exact` with `exact-authoritative-with-redacted-views` is coherent (the authoritative outputs matched; views are redacted), but `verified-exact` is impossible once only structural or no artifact evidence remains or the profile is incompatible. A `degraded` Replay never claims `exact`.",
+        "description": "One Replay: the execution-profile class and outcome with its ReplayClaim, an independent tuple. `admitted` is a running Replay; `complete` means a verification record was sealed, whatever its `verification_outcome`; `failed` means none could be sealed and `failure` names why. `verification_outcome` and `result_digest` are null unless the Replay is `complete` or `degraded`. A computational match never strengthens the claim. `verified-exact` with `exact-authoritative-with-redacted-views` is coherent (the authoritative outputs matched; views are redacted), but `verified-exact` is impossible once only structural or no artifact evidence remains or the profile is incompatible. A `degraded` Replay never claims `exact`. `replay_claim` is the source manifest's claim while `admitted` or `failed`, and the verification record's once `complete`. A Replay whose source export's Timelines or request content the subject erased is `410 deleted`.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -7699,6 +8740,51 @@
                 }
               }
             }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "enum": [
+                    "admitted",
+                    "failed"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "verification_outcome": {
+                  "const": null
+                },
+                "result_digest": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "failed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "failure": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-failure"
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "failure": {
+                  "type": "null"
+                }
+              }
+            }
           }
         ],
         "required": [
@@ -7715,7 +8801,8 @@
           "verification_outcome",
           "replay_claim",
           "divergence_report_digest",
-          "result_digest"
+          "result_digest",
+          "failure"
         ],
         "properties": {
           "schema_id": {
@@ -7735,7 +8822,8 @@
             ]
           },
           "manifest_digest": {
-            "$ref": "urn:pigloros:gateway:v1:schema:digest"
+            "$ref": "urn:pigloros:gateway:v1:schema:digest",
+            "description": "The digest of the source manifest the Replay was admitted against."
           },
           "reproducibility_class": {
             "enum": [
@@ -7772,6 +8860,16 @@
             "oneOf": [
               {
                 "$ref": "urn:pigloros:gateway:v1:schema:digest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-failure"
               },
               {
                 "type": "null"
@@ -8721,6 +9819,14 @@
           "$ref": "#/components/schemas/Ulid"
         }
       },
+      "ForkId": {
+        "name": "fork_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/Ulid"
+        }
+      },
       "EnsembleId": {
         "name": "ensemble_id",
         "in": "path",
@@ -9000,6 +10106,7 @@
       "direction": "request",
       "enforced_by": {
         "schema": [
+          "/components/schemas/CreateForkRequest/properties/interventions/maxItems",
           "/components/schemas/CreateEnsembleRequest/properties/forks/items/properties/interventions/maxItems"
         ]
       }
@@ -9017,6 +10124,66 @@
           "/components/schemas/CreateEnsembleRequest/properties/forks/maxItems",
           "/components/schemas/Ensemble/properties/forks/maxItems"
         ]
+      }
+    },
+    "principal_running_counterfactuals": {
+      "value": 16,
+      "unit": "members",
+      "scope": "per-principal",
+      "origin": "new",
+      "source": "Gateway v1 running counterfactual member limit",
+      "surface": "draft",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 429
+        }
+      }
+    },
+    "counterfactual_requests_per_store": {
+      "value": 5000,
+      "unit": "requests",
+      "scope": "operation-wide",
+      "origin": "new",
+      "source": "Gateway v1 counterfactual request ceiling",
+      "surface": "draft",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 429
+        }
+      }
+    },
+    "counterfactual_results_per_actor": {
+      "value": 10000,
+      "unit": "Events",
+      "scope": "per-principal",
+      "origin": "new",
+      "source": "Gateway v1 counterfactual results root bound",
+      "surface": "draft",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 429
+        }
+      }
+    },
+    "counterfactual_request_content_bytes": {
+      "value": 262144,
+      "unit": "bytes",
+      "scope": "per-input",
+      "origin": "new",
+      "source": "Gateway v1 counterfactual request content limit",
+      "surface": "draft",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 413
+        }
       }
     },
     "fork_depth": {
