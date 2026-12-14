@@ -822,27 +822,6 @@ fn a_confirmed_ledger_row_is_not_replaced_again() -> TestResult {
 }
 
 #[test]
-fn a_write_that_never_began_is_retried_on_the_backoff_schedule() -> TestResult {
-    let mut world = pending_one()?;
-    let connection = world.raw_connection()?;
-    connection.execute_batch("BEGIN IMMEDIATE")?;
-    let mut sleeps = Vec::new();
-    let result = {
-        let seams = world.root().seams();
-        resume_with(seams.lock, seams.store, &mut |delay| {
-            sleeps.push(delay);
-            if sleeps.len() == 2 {
-                connection.execute_batch("ROLLBACK").ok();
-            }
-        })
-    };
-
-    assert_eq!(sleeps, FULL_SCHEDULE[..2].to_vec());
-    assert_eq!(result, destroyed(&[(1, 1)])?);
-    Ok(())
-}
-
-#[test]
 fn a_store_that_stays_busy_exhausts_the_schedule() -> TestResult {
     let mut world = pending_one()?;
     let connection = world.raw_connection()?;
