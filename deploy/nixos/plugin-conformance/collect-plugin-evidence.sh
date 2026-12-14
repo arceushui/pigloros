@@ -5,6 +5,14 @@
 out="$1"
 mkdir -p "${out}"
 
+smoke_img="/run/plugin-conformance-smoke.raw"
+smoke_root="/run/plugin-conformance-smoke-root"
+cleanup_smoke() {
+  systemd-dissect --umount "${smoke_root}" 2>/dev/null || true
+  rm -rf -- "${smoke_root}" "${smoke_img}" || true
+}
+trap cleanup_smoke EXIT
+
 uname -m >"${out}/arch"
 uname -r >"${out}/kernel-release"
 systemctl --version >"${out}/systemd-version"
@@ -20,10 +28,15 @@ sha256sum "${PIGLOR_PLUGIN_DDI}/adapter" "${PIGLOR_PLUGIN_DDI}/pos-plugin-worker
 readelf -lW "${PIGLOR_PLUGIN_DDI}/adapter" >"${out}/adapter-phdrs.txt"
 readelf -lW "${PIGLOR_PLUGIN_DDI}/pos-plugin-worker" >"${out}/worker-phdrs.txt"
 
-# Verify read-only kernel dm-verity EROFS DDI activation and run /adapter
-# inside a confined transient unit (empty stdin -> wire error exit 2 with
-# empty stdout, proving static ELF launch + signed RootImage + PrivateNetwork
-# + ELM1 resource hardening).
+# Copy the DDI off 9pfs onto tmpfs, verify and mount it read-only via kernel
+# dm-verity (systemd.allow_userspace_verity=0), then run /adapter inside a
+# confined transient unit (empty stdin -> wire error exit 2 with empty stdout).
+cp -- "${PIGLOR_PLUGIN_DDI}/plugin-conformance.raw" "${smoke_img}"
+mkdir -p "${smoke_root}"
+systemd-dissect --mount --read-only \
+  --image-policy=root=signed+erofs:=absent \
+  "${smoke_img}" "${smoke_root}"
+
 unit_status=0
 systemd-run \
   --wait \
@@ -47,13 +60,13 @@ systemd-run \
   --property=RuntimeMaxSec=57s \
   --property=LimitNOFILE=64 \
   --property=LimitFSIZE=134217728 \
-  --property=RootImagePolicy=root=signed+erofs:=absent \
-  --property="RootImage=${PIGLOR_PLUGIN_DDI}/plugin-conformance.raw" \
+  --property="RootDirectory=${smoke_root}" \
   /adapter </dev/null >"${out}/smoke-stdout" 2>"${out}/smoke-stderr" || unit_status=$?
 
 printf '%s\n' "${unit_status}" >"${out}/smoke-exit-code"
 if [[ ${unit_status} -ne 2 ]]; then
   printf 'unexpected /adapter smoke exit code: %s\n' "${unit_status}" >&2
+  cat "${out}/smoke-stderr" >&2 || true
   printf 'failed\n' >"${out}/status"
   exit 1
 fi
