@@ -285,6 +285,38 @@ fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestRes
     Ok(())
 }
 
+fn stranger_identity() -> TestResult<KeyIdentityV1> {
+    let owner = OwnerIdV1::new(subject_owner_id(EntityId::new())?)?;
+    Ok(KeyIdentityV1::new(
+        owner,
+        KeyRoleV1::SubjectDataEncryption,
+        1,
+    ))
+}
+
+fn register_identity(store: &mut SqliteStore, identity: KeyIdentityV1, digest: Hash) -> TestResult {
+    let mut registry = store.load_key_registry()?.ok_or("registry")?;
+    registry.register_key(KeyRegistrationV1::new(identity, digest, None))?;
+    store.save_key_registry(&registry)?;
+    Ok(())
+}
+
+fn begin_stranger_pending(store: &mut SqliteStore, _fixture: &Installed) -> TestResult {
+    let identity = stranger_identity()?;
+    let digest = Hash::from_bytes([7; 32]);
+    register_identity(store, identity, digest)?;
+    let request = KeyDestructionRequestV1::new(identity, digest, Hash::from_bytes([9; 32]));
+    store.begin_key_registry_destruction(request)?;
+    Ok(())
+}
+
+#[test]
+fn another_subjects_pending_key_does_not_make_this_one_wait() -> TestResult {
+    let fixture = registered(&[], begin_stranger_pending)?;
+    assert_eq!(rotate(&fixture), Err(CliError::NotEnrolled));
+    Ok(())
+}
+
 #[test]
 fn a_subject_with_only_a_retained_key_counts_as_not_enrolled() -> TestResult {
     let fixture = registered(&[1, 2], |store, fixture| {
