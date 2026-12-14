@@ -153,6 +153,17 @@ let
     substituteInPlace "$out/bin/${runner}" \
       --replace-fail ${lib.escapeShellArg accelerator.from} ${lib.escapeShellArg accelerator.to}
   '';
+
+  collector = pkgs.writeShellApplication {
+    name = "piglor-plugin-conformance-collector";
+    runtimeInputs = [
+      config.systemd.package
+      pkgs.binutils
+      pkgs.coreutils
+    ];
+    runtimeEnv.PIGLOR_PLUGIN_DDI = pluginDdi;
+    text = builtins.readFile ./collect-plugin-evidence.sh;
+  };
 in
 {
   imports = [ "${modulesPath}/virtualisation/qemu-vm.nix" ];
@@ -168,6 +179,7 @@ in
   system.build.piglorPluginConformanceSandboxd = sandboxdRelease;
   system.build.piglorPluginConformanceRootSelector = rootSelector;
   system.build.piglorPluginConformanceEvaluator = evaluator;
+  system.build.piglorPluginConformanceCollector = collector;
   system.build.piglorPluginConformanceVm = tcgVm;
 
   system.stateVersion = "26.05";
@@ -193,5 +205,22 @@ in
       "-no-reboot"
       "-qmp unix:qmp.sock,server=on,wait=off"
     ];
+  };
+
+  systemd.services.piglor-plugin-conformance = {
+    description = "Verify hosted Plugin conformance DDI under QEMU TCG";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-mountfsd.socket" ];
+    unitConfig = {
+      RequiresMountsFor = [ "/tmp/xchg" ];
+      SuccessAction = "poweroff";
+      FailureAction = "poweroff";
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${lib.getExe collector} /tmp/xchg/guest";
+      StandardOutput = "journal+console";
+      StandardError = "journal+console";
+    };
   };
 }
