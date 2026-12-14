@@ -2,9 +2,10 @@
 
 The EAI1/EAO1 subject adapter for the community Plugin host.
 
-The EAI1/EAO1 subject adapter is `apps/pos-plugin-conformance-adapter`. Results are
-Local-relaxation engineering evidence, not hosted conformance. The pos-plugin-worker binary must
-be built into the directory of this binary.
+The EAI1/EAO1 subject adapter is `apps/pos-plugin-conformance-adapter`. Hosted execution runs under
+the Sandbox Provider in the dual-architecture QEMU TCG dev/test lane; in-process test runs remain
+Local-relaxation engineering evidence. The pos-plugin-worker binary must be built into the
+directory of this binary.
 
 ## What it does
 

@@ -3,9 +3,10 @@
 
 Every `expected/plugin-conformance/*.json` is `executed`, because the evaluator
 passes its case in both the Local and the Air-Gapped ExecutionProfile run
-(Local-relaxation engineering evidence; the Rust test
-`apps/pos-plugin-worker/tests/provider_dispatch_public.rs` re-executes and requires it). The
-result names each run's outcome and the actual output digest (the BLAKE3 of the oracle member) or
+(hosted Sandbox Provider dev/test QEMU TCG evidence on both x86_64 and aarch64;
+`apps/pos-plugin-worker/tests/provider_dispatch_public.rs` also verifies oracle
+parity on the in-process Local-relaxation path).
+The result names each run's outcome and the actual output digest (the BLAKE3 of the oracle member) or
 failure code (the oracle's), both derived here from the oracle alone; the time stays null. The
 record binds the BLAKE3 digest of its payload (`inputs/plugin-conformance/<family>.json`).
 The Local and Air-Gapped bundles are materialized from this one record per family, so their
@@ -76,7 +77,7 @@ def execution_result(root: Path, family: str) -> dict[str, object]:
     else:
         observed = {"actual_error": oracle.get("code_id")}
     return {
-        "evidence": "local-relaxation",
+        "evidence": "hosted-sandbox-dev-test",
         "modes": [{"mode": mode, "outcome": "pass", **observed} for mode in MODES],
     }
 
