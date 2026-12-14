@@ -26,6 +26,7 @@ kill # untrimmed pending lane trial: no signal is sent by the launcher; the adap
 listen # untrimmed pending lane trial: no listening socket in the launcher; the adapter may listen
 lseek # launcher rewinds the held adapter descriptor between hashing and the ELF header read; not in the trace
 madvise # allocator of the static launcher and adapter (musl/glibc malloc); untrimmed pending lane trial
+memfd_create # Wasmtime 51.0.1 copy-on-write linear memory initialization in pos-plugin-worker
 mkdirat # untrimmed pending lane trial: the launcher and adapter create no directory
 mremap # allocator of the static launcher and adapter (realloc of large blocks); untrimmed pending lane trial
 newfstatat # fstatat/stat of the adapter path on aarch64 and glibc/musl stat of a path; untrimmed pending lane trial
