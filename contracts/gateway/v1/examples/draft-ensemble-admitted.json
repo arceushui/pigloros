@@ -40,8 +40,8 @@
               "effective_tick": 4,
               "target_entity_id": "01JC0GATEWAYW90S0C1ETY0001",
               "field": "trust",
-              "operation": "add",
-              "value_micro": -500000
+              "operation": "set",
+              "value_micro": 100000
             }
           ]
         }
@@ -60,6 +60,7 @@
       "idempotency_key_digest": "0909090909090909090909090909090909090909090909090909090909090909",
       "bound_inputs": {
         "preview": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+        "ensemble_plan": "1212121212121212121212121212121212121212121212121212121212121212",
         "execution_profile": "0101010101010101010101010101010101010101010101010101010101010101"
       }
     }

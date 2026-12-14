@@ -766,12 +766,12 @@ class CheckGatewayContractTest(unittest.TestCase):
         incomplete = example("draft-ensemble-incomplete")["response"]["body"]
         self.assertTrue(subject.schema_errors({**incomplete, "state": "complete"}, schema))
         unnamed = copy.deepcopy(incomplete)
-        unnamed["forks"][1]["failure_code"] = None
+        unnamed["forks"][1]["failure"] = None
         self.assertTrue(subject.schema_errors(unnamed, schema))
         forking = copy.deepcopy(incomplete)
         forking["forks"][1]["state"] = "forking"
         self.assertTrue(subject.schema_errors(forking, schema))
-        forking["forks"][1]["failure_code"] = None
+        forking["forks"][1]["failure"] = None
         self.assertEqual(subject.schema_errors({**forking, "state": "forking"}, schema), [])
 
     def test_fork_ordinals_are_contiguous_in_examples(self) -> None:

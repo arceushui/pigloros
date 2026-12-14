@@ -1,0 +1,54 @@
+{
+  "name": "draft-fork-read-admitted",
+  "operation_id": "getFork",
+  "request": {
+    "path": {
+      "fork_id": "01JC0GATEWAYW90F0RK0000001"
+    },
+    "headers": {}
+  },
+  "request_valid": true,
+  "response": {
+    "status": 200,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:fork",
+      "id": "01JC0GATEWAYW90F0RK0000001",
+      "generation": 1,
+      "provenance": {
+        "digest": "0303030303030303030303030303030303030303030303030303030303030303",
+        "origin": "host-derived"
+      },
+      "mode_profile": {
+        "profile_kind": "gateway-mode-v1",
+        "mode_profile_id": "gateway-mode-local-v1",
+        "mode": "local",
+        "mode_profile_digest": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
+        "binding_epoch": 1
+      },
+      "execution_profile": {
+        "profile_kind": "epf1",
+        "state": "unavailable",
+        "reason": "not-installed"
+      },
+      "availability": {
+        "state": "available",
+        "withheld": []
+      },
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001",
+      "state": "admitted",
+      "parent_cut": {
+        "timeline_id": "01JC0GATEWAYW90T1ME11NE001",
+        "seq": 3
+      },
+      "horizon_ticks": 120,
+      "label": "Ordinary alternative",
+      "timeline_id": null,
+      "fork_generation": null,
+      "suffix_digest": null,
+      "recomputed_through_tick": null,
+      "failure": null,
+      "replay_claim": "exact",
+      "correlation_id": "0a0b0c0d0e0f10111213141516171819"
+    }
+  }
+}

@@ -40,7 +40,8 @@
       "verification_outcome": "verified-exact",
       "replay_claim": "exact-authoritative-with-redacted-views",
       "divergence_report_digest": null,
-      "result_digest": "1111111111111111111111111111111111111111111111111111111111111111"
+      "result_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "failure": null
     }
   }
 }

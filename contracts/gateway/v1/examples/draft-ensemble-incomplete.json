@@ -51,7 +51,7 @@
           "state": "complete",
           "suffix_digest": "1414141414141414141414141414141414141414141414141414141414141414",
           "recomputed_through_tick": 123,
-          "failure_code": null
+          "failure": null
         },
         {
           "ordinal": 1,
@@ -62,7 +62,10 @@
           "state": "incomplete",
           "suffix_digest": null,
           "recomputed_through_tick": 57,
-          "failure_code": "counterfactual-incomplete"
+          "failure": {
+            "code": "counterfactual-incomplete",
+            "retryable": false
+          }
         }
       ],
       "replay_claim": "exact"

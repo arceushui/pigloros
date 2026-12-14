@@ -408,6 +408,93 @@ demand, and answers one page of the entities of that cut.
 - **No appender.** Every Timeline the Gateway can write folds to an empty page today, because no
   route appends a World observation.
 
+## Forks, ensembles and Replays (Draft)
+
+`POST /v1/decision-previews/{preview_id}/forks` (`createFork`), `GET /v1/forks/{fork_id}`
+(`getFork`), `POST /v1/decision-previews/{preview_id}/ensembles` (`createEnsemble`),
+`GET /v1/ensembles/{ensemble_id}` (`getEnsemble`), `POST /v1/replays` (`createReplay`) and
+`GET /v1/replays/{replay_id}` (`getReplay`) are Draft: no router registers them, their schemas are
+`x-pigloros-maturity: draft` and may still change by direct replacement, and no grant of theirs
+authorizes anything yet. Each has its own grant, `fork.create` and `fork.read`,
+`ensemble.create` and `ensemble.read`, `replay.create` and `replay.read`, with its own resource
+(`fork`, `fork.status`, ...), so a grant of one operation never authorizes another. Every
+operation is loopback-only. The acting entity is named in `x-piglor-actor-entity`, as for a
+Decision Preview.
+
+- **Resources.** A Fork, an ensemble and a Replay are named by their claim Event ID, which the
+  `202` receipt returns in `operation_url`. A Fork is a generation-isolated Fork Timeline of the
+  preview's factual Timeline at a Tick boundary; the parent is always that Timeline. An ensemble
+  is 2 to 16 Forks (`ensemble_forks`) that share one parent cut, profile and horizon, and at
+  least one is the declared adversarial condition: a label with no engine semantics.
+- **Admission.** The request records its claim and answers `202`; a worker creates each Fork
+  Timeline and recomputes the suffix afterwards. The order is the Decision Preview's: decode
+  (`400`, `413`, `415`), the authority decision and the Principal's in-flight slot (`429`), the
+  erasure composition (a Gateway without a Local erasure composition answers
+  `503 temporarily-unavailable`, not retryable), the claim of the key (`409 idempotency-conflict`
+  for another request, `410 deleted` when the subject erased the request content), then, for a
+  fresh request, the profile gate (`409 incompatible-profile`), the preview, room and parent cut
+  (one `404 not-found-or-unavailable`), the Intervention checks (`422 admission-rejected`), the
+  consents (`403 consent-invalid` or `revoked`) and the commit under the quotas (`429`). An exact
+  retry re-checks both stored consents and answers `202` with the same bytes. `createReplay` has
+  no erasure-composition check and no Intervention check.
+- **Profiles.** A Fork or ensemble accepts only the bound mode's `deterministic-*` profile with
+  an installed EPF1; `replay-v1` folds committed history only and every `live-*` profile is
+  refused, both with `409 incompatible-profile`. A Replay pairs `recorded-replay` with
+  `replay-v1` and `profile-recomputation` with the mode's `deterministic-*` profile;
+  `cross-profile-conformance` and every other pairing are `409 incompatible-profile`.
+- **Interventions.** A Fork has 1 to 1,024 Interventions (`interventions_per_fork`). Only `set`
+  exists. A request lists them in `(effective_tick, ordinal)` order, and `ordinal` is contiguous
+  from 0 within its effective Tick. `rationale` is optional and defaults to `gateway-intervention`.
+  The Gateway derives the Intervention's identity, the principal, capability and consent fields,
+  the target schema and the value digest; a client never supplies them. Each is `422
+  admission-rejected` when its `effective_tick` lies outside the Fork's Ticks, when `horizon_ticks`
+  exceeds the room's `max_ticks`, when its target is not a participant of the room, is not
+  declared intervenable by a registered Driver or is consent, capability, trust, erasure,
+  Timeline identity or audit state, when the room's `intervention_policy` bit 0 (`set`) is clear,
+  and, for every Fork or ensemble request, when the room's `intervention_policy` has a reserved
+  bit (1 to 7) set. Canonical request content above `event_payload_bytes` is
+  `413 resource-limit-exceeded`.
+- **States.** `state` is `admitted` (the claim committed, no Fork Timeline), `forking` (the Fork
+  Timeline exists and the run has not finished), `complete`, `incomplete` (a generation
+  committed and the run stopped), `failed` (it stopped before any generation committed) or
+  `degraded`, which is reserved: nothing produces it yet. An ensemble's `state` is derived from
+  its Forks, and a `complete` ensemble has only `complete` Forks. A Replay is `admitted`,
+  `complete` (a verification record was sealed, whatever its `verification_outcome`), `failed` or
+  `degraded`. `timeline_id` and `fork_generation` are null until the Fork Timeline and a
+  generation exist, and a member stopped after its Fork Timeline exists keeps `timeline_id`.
+  `suffix_digest` is non-null only when `complete`, so no partial suffix is authoritative.
+  `failure` is `{code, retryable}` exactly when a member is `failed` or `incomplete`, and a
+  Replay's exactly when it is `failed`. `code` is open within v1; the emitted codes are
+  `counterfactual-incomplete`, `dependency-graph-incomplete`, `incompatible-profile`,
+  `artifact-missing`, `artifact-untrusted`, `replay-claim-insufficient`, `append-conflict`,
+  `input-deleted`, `input-changed` (Replay only), `revoked`, `consent-invalid`, `unauthorized`,
+  `temporarily-unavailable` and `internal-safe-failure`. `retryable` says whether a new request
+  with a new key may succeed; a terminal resource is never resumed. Failures after the claim
+  are written to the resource and are never HTTP problems.
+- **Claims.** A complete Fork claims its result's `replay_claim`, "deterministic only under the
+  named model, artifacts and ExecutionProfile". An `incomplete` Fork's claim is weakened by the
+  engine, a `degraded` resource never claims `exact`, and an ensemble's claim is
+  `incompatible-profile` if any Fork's is and otherwise the weakest Fork claim.
+- **Replay.** `createReplay` names an export of the acting entity (`export_id`) and its current
+  manifest digest (`expected_manifest_digest`); an unknown or foreign export, or another digest,
+  is `404`. If the subject erased a source Timeline before the Replay runs it ends `failed` with
+  `input-deleted`, and if the manifest changed for another reason, `input-changed`. A Replay of an
+  unsigned human-subject manifest completes with `verification_outcome: invalid-manifest` and
+  executes nothing.
+- **Reads.** The order is: a malformed ID (`400`), the authority decision (`401`, `403`, `429`,
+  `503`), the claim (`404`, identical for a missing resource and one of another Principal or
+  actor), erasure (`410 deleted`, answered only to the subject and before the consent check),
+  then both stored consents (`403 revoked` or `consent-invalid`). The state is derived on every
+  read and a read writes nothing.
+- **Quotas.** The three create operations share `principal_concurrent_operations` and
+  `principal_admissions_per_minute`, one in-flight counter and one per-minute window per
+  Principal, separate from the Decision Preview's; reads are never counted. A Principal runs at
+  most `principal_running_counterfactuals` members (an ensemble counts its Forks, a running
+  Replay counts one); beyond it the answer is a retryable `429`. The store keeps at most
+  `counterfactual_requests_per_store` requests, and a Principal's results root holds at most
+  `counterfactual_results_per_actor` Events (one per request plus one per member); each is a
+  permanent `429 resource-limit-exceeded`.
+
 ## Erasure
 
 `POST /v1/me/erasures` (`requestErasure`) and `GET /v1/me/erasures/{erasure_id}` (`getErasure`)
