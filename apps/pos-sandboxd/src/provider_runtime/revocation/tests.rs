@@ -34,9 +34,10 @@ const BOUND: Duration = Duration::from_millis(100);
 /// slow runner cannot turn its answer into a refusal.
 const EXCHANGE: Duration = Duration::from_secs(1);
 
-/// A view that is always `view`, counting how often it was taken.
+/// A view that is always `view`, counting how often it was fenced and taken.
 struct Fixed {
     view: Option<Vec<AttemptCleanupState>>,
+    fenced: AtomicUsize,
     taken: AtomicUsize,
 }
 
@@ -44,12 +45,19 @@ impl Fixed {
     const fn new(view: Option<Vec<AttemptCleanupState>>) -> Self {
         Self {
             view,
+            fenced: AtomicUsize::new(0),
             taken: AtomicUsize::new(0),
         }
     }
 }
 
 impl AttemptStateSource for &Fixed {
+    const SIGN_AND_WRITE_RESERVE: Duration = SIGN_AND_WRITE_RESERVE;
+
+    fn fence(&self) {
+        self.fenced.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
         self.taken.fetch_add(1, Ordering::SeqCst);
         std::future::ready(self.view.clone())
@@ -60,6 +68,10 @@ impl AttemptStateSource for &Fixed {
 struct Running;
 
 impl AttemptStateSource for Running {
+    const SIGN_AND_WRITE_RESERVE: Duration = SIGN_AND_WRITE_RESERVE;
+
+    fn fence(&self) {}
+
     fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
         std::future::pending()
     }
@@ -69,6 +81,10 @@ impl AttemptStateSource for Running {
 struct Once(AtomicBool);
 
 impl AttemptStateSource for Once {
+    const SIGN_AND_WRITE_RESERVE: Duration = SIGN_AND_WRITE_RESERVE;
+
+    fn fence(&self) {}
+
     fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
         std::future::ready((!self.0.swap(true, Ordering::SeqCst)).then(Vec::new))
     }
@@ -96,6 +112,10 @@ struct PendingFirst {
 }
 
 impl AttemptStateSource for &PendingFirst {
+    const SIGN_AND_WRITE_RESERVE: Duration = SIGN_AND_WRITE_RESERVE;
+
+    fn fence(&self) {}
+
     fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
         let source: &PendingFirst = self;
         let first = source.calls.fetch_add(1, Ordering::SeqCst) == 0;
@@ -354,9 +374,10 @@ fn an_unwritten_acknowledgement_is_resent(
     Ok(())
 }
 
-/// A fence that cannot leave the sign-and-write reserve is not taken, so its
-/// refusal spends nothing and the retry gets a fresh window.
-fn a_low_budget_leaves_the_fence_unspent(
+/// Invariant 40: an exchange that cannot leave the sign-and-write reserve
+/// fences the attempts but does not take the view, so its refusal leaves the
+/// snapshot for the retry, which gets a fresh window.
+fn a_low_budget_fences_the_lifecycle_without_the_view(
     admitted: &AdmittedSelectorProvider,
     signer: &KeyFileRuntimeSigner,
 ) -> TestResult {
@@ -371,11 +392,56 @@ fn a_low_budget_leaves_the_fence_unspent(
     server.set_read_timeout(Some(BOUND))?;
     let outcome = responder.respond(&mut &server, Instant::now() + SIGN_AND_WRITE_RESERVE / 2);
     assert_eq!(outcome, ExchangeOutcome::Refused { fenced: true });
+    assert_eq!(source.fenced.load(Ordering::SeqCst), 1);
     assert_eq!(source.taken.load(Ordering::SeqCst), 0);
     let (outcome, read) = exchange(&responder, &pair, true)?;
     assert_eq!(outcome, ExchangeOutcome::Acknowledged);
     assert!(!read.is_empty());
+    assert_eq!(source.fenced.load(Ordering::SeqCst), 2);
     assert_eq!(source.taken.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// A source that keeps back no reserve, as the recovery peer's, counting the
+/// views taken.
+struct Unreserved(AtomicUsize);
+
+impl AttemptStateSource for &Unreserved {
+    const SIGN_AND_WRITE_RESERVE: Duration = Duration::ZERO;
+
+    fn fence(&self) {}
+
+    fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Some(Vec::new()))
+    }
+}
+
+/// With no reserve, an exchange with less than the live reserve left is
+/// still answered, and only an expired deadline refuses before the view.
+fn a_source_without_a_reserve_keeps_the_whole_window(
+    admitted: &AdmittedSelectorProvider,
+    signer: &KeyFileRuntimeSigner,
+) -> TestResult {
+    let source = Unreserved(AtomicUsize::new(0));
+    let (update, _) = revocation_update(admitted, &[], 9)?;
+    let context_bytes =
+        cancellation_context(admitted, &update, Vec::new(), Vec::new())?.to_canonical_cbor()?;
+    let pair = [context_bytes.as_slice(), update.as_slice()];
+    let expired = responder(admitted, signer, &source, Quiet);
+    let (mut client, server) = UnixStream::pair()?;
+    send(&mut client, &pair, true)?;
+    server.set_read_timeout(Some(BOUND))?;
+    let outcome = expired.respond(&mut &server, Instant::now());
+    assert_eq!(outcome, ExchangeOutcome::Refused { fenced: true });
+    assert_eq!(source.0.load(Ordering::SeqCst), 0);
+    let late = responder(admitted, signer, &source, Quiet);
+    let (mut client, server) = UnixStream::pair()?;
+    send(&mut client, &pair, true)?;
+    server.set_read_timeout(Some(BOUND))?;
+    let outcome = late.respond(&mut &server, Instant::now() + SIGN_AND_WRITE_RESERVE / 2);
+    assert_eq!(outcome, ExchangeOutcome::Acknowledged);
+    assert_eq!(source.0.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
@@ -407,19 +473,26 @@ fn a_pending_fence_is_cut_before_the_reserve(
 fn the_fence_cutoff_is_the_reserve_before_the_deadline() {
     let tick = Duration::from_nanos(1);
     let now = Instant::now();
-    assert_eq!(fence_cutoff(now, now), None);
+    let reserve = SIGN_AND_WRITE_RESERVE;
+    assert_eq!(fence_cutoff(now, now, reserve), None);
     assert_eq!(
-        fence_cutoff(now + Duration::from_nanos(49_999_999), now),
+        fence_cutoff(now + Duration::from_nanos(49_999_999), now, reserve),
         None
     );
-    assert_eq!(fence_cutoff(now + SIGN_AND_WRITE_RESERVE, now), None);
+    assert_eq!(fence_cutoff(now + reserve, now, reserve), None);
     assert_eq!(
-        fence_cutoff(now + SIGN_AND_WRITE_RESERVE + tick, now),
+        fence_cutoff(now + reserve + tick, now, reserve),
         Some(now + tick)
     );
     assert_eq!(
-        fence_cutoff(now + BOUND, now),
+        fence_cutoff(now + BOUND, now, reserve),
         Some(now + Duration::from_millis(50))
+    );
+    // With no reserve the cutoff is the deadline itself.
+    assert_eq!(fence_cutoff(now, now, Duration::ZERO), None);
+    assert_eq!(
+        fence_cutoff(now + tick, now, Duration::ZERO),
+        Some(now + tick)
     );
 }
 
@@ -483,6 +556,12 @@ impl ExchangeObserver for Recording<'_> {
 struct Logged<'a>(&'a Mutex<Vec<&'static str>>);
 
 impl AttemptStateSource for Logged<'_> {
+    const SIGN_AND_WRITE_RESERVE: Duration = SIGN_AND_WRITE_RESERVE;
+
+    fn fence(&self) {
+        self.0.lock().map(|mut events| events.push("fenced")).ok();
+    }
+
     fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
         self.0.lock().map(|mut events| events.push("viewed")).ok();
         std::future::ready(Some(Vec::new()))
@@ -516,24 +595,40 @@ fn observes_each_step_before_it_happens(
     );
     assert_eq!(
         *events.lock().map_err(|_| "poisoned")?,
-        ["fencing", "viewed", "acknowledging"]
+        ["fencing", "fenced", "viewed", "acknowledging"]
     );
     Ok(())
 }
 
 /// Invariant 26, live side: the lifecycle's fence before and after the
-/// runtime is `Open`.
+/// runtime is `Open`. Invariant 40: the fence without the view closes
+/// admission and leaves the snapshot to the view.
 fn the_live_view_is_the_fenced_lifecycle() -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let starting = OnceLock::new();
+    // Before `Open` there is no lifecycle to fence.
+    LiveAttempts(&starting).fence();
     assert_eq!(
         runtime.block_on(LiveAttempts(&starting).attempt_states()),
         Some(Vec::new())
+    );
+    assert_eq!(
+        <LiveAttempts as AttemptStateSource>::SIGN_AND_WRITE_RESERVE,
+        SIGN_AND_WRITE_RESERVE
     );
     let (directory, port) = test_port(crate::StagingLimits {
         aggregate_bytes: 1 << 30,
     })?;
     let open = OnceLock::from(AdmissionState::Open(Box::new(port)));
+    let grants = || match open.get() {
+        Some(AdmissionState::Open(port)) => port.ledger.reserve_storage(0).is_ok(),
+        _ => false,
+    };
+    assert!(grants());
+    // The fence without the view closes the ledger's grants at once, and
+    // leaves the one snapshot to the view.
+    LiveAttempts(&open).fence();
+    assert!(!grants());
     assert_eq!(
         runtime.block_on(LiveAttempts(&open).attempt_states()),
         Some(Vec::new())
@@ -558,7 +653,8 @@ fn the_responder_acknowledges_only_clean_fenced_updates() -> TestResult {
     acknowledges_once_and_resends(&admitted, &signer)?;
     refuses_unclean_views(&admitted, &signer)?;
     an_unwritten_acknowledgement_is_resent(&admitted, &signer)?;
-    a_low_budget_leaves_the_fence_unspent(&admitted, &signer)?;
+    a_low_budget_fences_the_lifecycle_without_the_view(&admitted, &signer)?;
+    a_source_without_a_reserve_keeps_the_whole_window(&admitted, &signer)?;
     a_pending_fence_is_cut_before_the_reserve(&admitted, &signer)?;
     reads_a_frame_above_one_mebibyte(&admitted, &signer)?;
     observes_each_step_before_it_happens(&admitted, &signer)?;

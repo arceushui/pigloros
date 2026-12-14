@@ -1838,6 +1838,39 @@ mod cases {
         Ok(())
     }
 
+    /// The fence without the view cancels a running attempt and closes
+    /// admission at once; the later snapshot still waits for the attempt to
+    /// end (invariant 40).
+    #[tokio::test(start_paused = true)]
+    async fn the_fence_now_cancels_at_once_and_the_later_snapshot_still_waits() -> TestResult {
+        let runtime = Runtime::new()?;
+        let fixture = manager(1).await?;
+        let steps = FixtureSteps::over(&fixture.transport, fixture.bound)
+            .behaving(Behaviour::RunsUntilCancelled);
+        let owned = runtime.lifecycle.admit_granted(FakeInput::new(1))?;
+        let run = Box::pin(owned.run_with(&steps, (), budget()?));
+        let fence = async {
+            steps.executing().await;
+            runtime.lifecycle.fence_now();
+            // Admission, intents and grants close at once, before any wait.
+            let closed = matches!(
+                runtime.lifecycle.admit_granted(FakeInput::new(2)),
+                Err(AttemptLifecycleError::Fenced)
+            ) && !runtime.grants()
+                && !runtime.commits().unwrap_or(true);
+            (closed, runtime.lifecycle.fence_and_snapshot().await)
+        };
+        let (ended, (closed, snapshot)) = tokio::join!(run, fence);
+        assert!(closed);
+        assert_eq!(ended.cancel_source(), Some(CancelSource::Revocation));
+        cleaned(&ended)?;
+        // The snapshot was taken only after the cancelled attempt ended.
+        assert!(snapshot?.attempts()[0].cleanup_proved());
+        assert!(!runtime.grants());
+        assert!(!runtime.admits()?);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn concurrent_recovery_fences_hand_out_one_snapshot() -> TestResult {
         let runtime = Runtime::new()?;
