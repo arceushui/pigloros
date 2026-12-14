@@ -74,6 +74,7 @@ lsm_list_modules
 lstat
 madvise
 membarrier
+memfd_create
 mkdirat
 mmap
 mprotect
