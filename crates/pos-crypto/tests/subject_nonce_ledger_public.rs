@@ -4,7 +4,7 @@
 use ciborium::Value;
 use pos_crypto::subject_key::SubjectKeyUseV1;
 use pos_crypto::subject_nonce_ledger::{
-    SubjectNonceLedgerErrorV1 as Error, SubjectNonceLedgerRowV1 as Row,
+    sha256_evidence, SubjectNonceLedgerErrorV1 as Error, SubjectNonceLedgerRowV1 as Row,
     SubjectNonceLedgerV1 as Ledger, SubjectStoreFileIdV1, EXHAUSTED_SUBJECT_NONCE_COUNTER,
     MAX_SUBJECT_NONCE_LEDGER_BYTES,
 };
@@ -783,4 +783,28 @@ fn a_store_file_identity_encodes_as_its_row_field() {
         file_index: 3,
     };
     assert_eq!(windows.snl1_encoding(), [0x83, 0x02, 0x02, 0x03]);
+}
+
+#[test]
+fn receipt_evidence_is_the_sha256_of_its_bytes() -> TestResult {
+    assert_eq!(
+        sha256_evidence(b"abc"),
+        hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")?
+    );
+    assert_eq!(
+        sha256_evidence(b""),
+        hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")?
+    );
+    Ok(())
+}
+
+#[test]
+fn a_row_names_its_identity_as_owner_role_and_epoch() {
+    let mut expected = vec![0x78, 0x28];
+    expected.extend_from_slice(OWNER.as_bytes());
+    expected.extend_from_slice(&[0x00, 0x01]);
+    assert_eq!(row().identity_key(), expected);
+    let mut later = row();
+    later.epoch = 2;
+    assert_eq!(later.identity_key().last(), Some(&0x02));
 }
