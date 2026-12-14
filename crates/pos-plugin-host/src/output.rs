@@ -1,15 +1,3 @@
-//! Full validation of one `plugin-output` before anything is returned.
-//!
-//! Fields are validated in WIT order, so the lowest failing field ordinal
-//! wins (ADR-061 validation order). Shape, length, encoding, order, echo and
-//! digest failures are `InvalidGuestOutput`; the effective `event_count`,
-//! `event_bytes` and `state_bytes` limits and the WIT count bounds are
-//! `OutputLimitExceeded`. Any failure discards the whole output.
-//!
-//! `event_bytes` counts the `canonical-payload` bytes of every `EventDraft`.
-//! `EventDrafts` and trace annotations keep the guest's order; each
-//! dependency-digest list must be strictly increasing.
-
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
 use pos_runtime::community_plugin_host::{
     plugin_output_digest_v1, EventDraftV1, PluginOutputV1, TraceAnnotationV1,
@@ -22,21 +10,15 @@ use crate::lift::{
     INVALID, LIMIT,
 };
 
-/// WIT bound on trace annotations in one output.
 pub(crate) const MAX_TRACE_ANNOTATIONS: usize = 1_024;
-/// WIT bound on dependency digests in one output.
 pub(crate) const MAX_DEPENDENCY_DIGESTS: usize = 4_096;
 
-/// What one output is validated against.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct OutputBounds {
-    /// The invocation ID the output must echo.
     pub(crate) invocation_id: [u8; 16],
-    /// Effective `event_count`, `event_bytes` and `state_bytes`.
     pub(crate) limits: DeterministicBudgetV1,
 }
 
-/// The dependency digests an output may still carry.
 struct DependencyBudget {
     left: usize,
 }
@@ -48,7 +30,6 @@ impl DependencyBudget {
     }
 }
 
-/// Lift and validate one `plugin-output`.
 pub(crate) fn plugin_output(value: &Val, bounds: &OutputBounds) -> Lifted<PluginOutputV1> {
     let [invocation_id, drafts, schema, state, annotations, consumed, output_digest] =
         fields(value)?;
@@ -113,8 +94,6 @@ fn state_bytes(value: &Val, limit: u64) -> Lifted<Vec<u8>> {
     Ok(state)
 }
 
-/// Trace annotations whose summed `canonical-bytes` stay within
-/// [`MAX_TRACE_ANNOTATION_BYTES_V1`].
 fn bounded_trace_annotations(
     value: &Val,
     dependencies: &mut DependencyBudget,
@@ -196,7 +175,6 @@ mod tests {
         ])
     }
 
-    /// The Canonical ABI value of `output`, with its digest as given.
     fn output_val(output: &PluginOutputV1) -> Val {
         record(vec![
             ("invocation-id", byte_list(&output.invocation_id)),
@@ -242,7 +220,6 @@ mod tests {
         }
     }
 
-    /// A valid output with its digest.
     fn output() -> PluginOutputV1 {
         sealed(PluginOutputV1 {
             invocation_id: INVOCATION,
@@ -313,8 +290,6 @@ mod tests {
         assert!(validate(&sealed(exact.clone())).is_ok());
         exact.trace_annotations[1].canonical_bytes.push(3);
         assert_eq!(validate(&sealed(exact.clone())), Err(LIMIT));
-        // The annotations field fails before the later consumed-dependencies
-        // field and the output digest.
         exact.consumed_dependencies = vec![[2; 32], [1; 32]];
         exact.output_digest = [0; 32];
         assert_eq!(validate(&exact), Err(LIMIT));
@@ -355,8 +330,6 @@ mod tests {
         assert_eq!(plugin_output(&value, &BOUNDS), Err(INVALID));
     }
 
-    /// `value` with field `index` of the first item of list field `list`
-    /// replaced by a `u8`, or the whole first item when `index` is `None`.
     fn replaced_item(value: &Val, list: usize, index: Option<usize>) -> Val {
         let mut value = value.clone();
         if let Val::Record(fields) = &mut value {
