@@ -130,6 +130,8 @@ impl StoredBinding {
 /// Every `(owner, epoch)` and parsed artifact the P4 directory names.
 pub(crate) struct Inventory {
     named: Vec<Named>,
+    /// Every entry name of the directory, in the sorted order of the listing.
+    listing: Vec<Vec<u8>>,
 }
 
 impl Inventory {
@@ -141,10 +143,22 @@ impl Inventory {
     pub(crate) fn read(lock: &SubjectEncryptorLock) -> Result<Self, OwnerError> {
         lock.list_and_read_subject_key_artifacts()
             .or(Err(REGISTRY))
-            .and_then(|entries| entries.into_iter().map(classify).collect())
-            .map(|named: Vec<Vec<Named>>| Self {
-                named: named.into_iter().flatten().collect(),
+            .and_then(|entries| {
+                let listing = entries.iter().map(|entry| entry.name.clone()).collect();
+                entries
+                    .into_iter()
+                    .map(classify)
+                    .collect::<Result<Vec<Vec<Named>>, _>>()
+                    .map(|named| Self {
+                        named: named.into_iter().flatten().collect(),
+                        listing,
+                    })
             })
+    }
+
+    /// Every entry name of the directory, sorted, whatever it holds.
+    pub(crate) fn listing(&self) -> &[Vec<u8>] {
+        &self.listing
     }
 
     /// `false` when any parsed wrap or binding, of any owner or epoch, holds

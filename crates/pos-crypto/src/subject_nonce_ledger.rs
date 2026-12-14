@@ -10,6 +10,7 @@
 //! The pure format is available on every target; decoding an identity does not
 //! enable owner operations or establish a store binding.
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::strict_cbor::{Reader, StrictCborError};
@@ -116,6 +117,27 @@ pub struct SubjectNonceLedgerRowV1 {
     pub bootstrap_next: u64,
 }
 
+/// The SHA-256 of `bytes`, the evidence a destruction receipt records for a
+/// replaced ledger and for an absent file kind.
+#[must_use]
+pub fn sha256_evidence(bytes: &[u8]) -> Vec<u8> {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    digest.to_vec()
+}
+
+impl SubjectNonceLedgerRowV1 {
+    /// The deterministic CBOR key `(owner_id, role 0, epoch)` that orders the
+    /// row and names it in a destruction receipt.
+    #[must_use]
+    pub fn identity_key(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        subject_cbor::text(&mut bytes, &self.owner_id);
+        subject_cbor::unsigned(&mut bytes, u64::from(ROLE));
+        subject_cbor::unsigned(&mut bytes, self.epoch);
+        bytes
+    }
+}
+
 /// One bounded, canonical SNL1 artifact with strictly ordered unique rows.
 ///
 /// This structural value cannot reserve a nonce or authorize encryption.
@@ -140,7 +162,7 @@ impl SubjectNonceLedgerV1 {
         let mut previous: Option<Vec<u8>> = None;
         for row in rows {
             validate_row(&row)?;
-            let identity = identity_bytes(&row);
+            let identity = row.identity_key();
             if previous.as_ref().is_some_and(|last| last >= &identity) {
                 return Err(SubjectNonceLedgerErrorV1::InvalidOrder);
             }
@@ -258,14 +280,6 @@ fn header(rows: usize) -> Vec<u8> {
     subject_cbor::byte_string(&mut bytes, &MAGIC);
     subject_cbor::unsigned(&mut bytes, VERSION);
     subject_cbor::head(&mut bytes, 4, rows as u64);
-    bytes
-}
-
-fn identity_bytes(row: &SubjectNonceLedgerRowV1) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    subject_cbor::text(&mut bytes, &row.owner_id);
-    subject_cbor::unsigned(&mut bytes, u64::from(ROLE));
-    subject_cbor::unsigned(&mut bytes, row.epoch);
     bytes
 }
 
