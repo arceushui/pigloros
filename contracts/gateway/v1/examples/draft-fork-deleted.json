@@ -1,0 +1,24 @@
+{
+  "name": "draft-fork-deleted",
+  "operation_id": "getFork",
+  "request": {
+    "path": {
+      "fork_id": "01JC0GATEWAYW90F0RK0000001"
+    },
+    "headers": {}
+  },
+  "request_valid": true,
+  "response": {
+    "status": 410,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:deleted",
+      "title": "Deleted",
+      "status": 410,
+      "detail": "the subject erased this Fork",
+      "instance": "/v1/forks/{fork_id}",
+      "code": "deleted",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}
