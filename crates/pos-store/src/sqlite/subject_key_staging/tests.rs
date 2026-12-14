@@ -410,7 +410,7 @@ fn p1_is_never_treated_as_empty() -> TestResult {
     let timeline = TimelineId::new();
     let store = SqliteStore::open_in_memory()?;
     assert_refused(&store.subject_registry_epoch_ceiling(&owner(1), timeline));
-    assert_refused(&store.recover_subject_key_staging(&STORE));
+    assert_eq!(store.recover_subject_key_staging(&STORE)?, Vec::new());
     assert_refused(&store.read_subject_key_staging_records());
     assert_refused(&store.subject_key_lifecycle(&owner(1), 1));
     assert_refused(&store.pending_subject_key_destructions());
@@ -759,6 +759,68 @@ fn recovery_deletes_foreign_and_registered_records_and_returns_the_orphans() -> 
     }
     assert!(store.recover_subject_key_staging(&STORE)?.is_empty());
     assert!(rows(&store.conn)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn recovery_skips_an_attempt_whose_recorded_root_is_fenced() -> TestResult {
+    let store = registry_store()?;
+    let fenced = TimelineId::new();
+    let malformed = TimelineId::new();
+    let (well_formed, bad, free) = (owner(1), owner(2), owner(3));
+    for (subject, timeline) in [(&well_formed, fenced), (&bad, malformed), (&free, root())] {
+        store.commit_subject_key_staging_record(&staging_identity(subject, 1, &STORE), timeline)?;
+    }
+    fence(&store.conn, fenced, 2)?;
+    store
+        .conn
+        .execute_batch("PRAGMA ignore_check_constraints = ON")?;
+    fence(&store.conn, malformed, 9)?;
+    store
+        .conn
+        .execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+
+    let orphans = store.recover_subject_key_staging(&STORE)?;
+    assert_eq!(
+        orphans
+            .iter()
+            .map(|record| &record.owner_id)
+            .collect::<Vec<_>>(),
+        vec![&free],
+        "a fenced root keeps its attempt out of the orphans"
+    );
+    assert_eq!(
+        rows(&store.conn)?,
+        vec![
+            row_of(&well_formed, 1, &STORE),
+            row_of(&bad, 1, &STORE),
+            row_of(&free, 1, &STORE)
+        ],
+        "no record is deleted"
+    );
+    store.conn.execute(
+        "DELETE FROM erasure_fence_rows WHERE timeline_id = ?1",
+        [fenced.to_string()],
+    )?;
+    assert_eq!(
+        store.recover_subject_key_staging(&STORE)?.len(),
+        2,
+        "the attempt is recovered once the fence is gone"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_absent_registry_has_nothing_to_recover_and_nothing_is_written() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    store.conn.execute(
+        "INSERT INTO subject_key_staging (owner_id, epoch, store_file_id, root_timeline_id)
+         VALUES (?1, 1, ?2, ?3)",
+        params![owner(1), STORE.as_slice(), root().to_string()],
+    )?;
+    assert_eq!(store.recover_subject_key_staging(&STORE)?, Vec::new());
+    assert_eq!(row_count(&store.conn)?, 1);
+    assert!(store.load_key_registry()?.is_none());
     Ok(())
 }
 

@@ -369,16 +369,7 @@ fn replace_ledger(fixture: &Fixture, bytes: &[u8]) -> TestResult {
     Ok(())
 }
 
-/// Compose, replace the ledger with `bytes`, then compose again.
-fn recompose_over(fixture: &Fixture, bytes: &[u8]) -> TestResult {
-    recompose(fixture)?;
-    replace_ledger(fixture, bytes)?;
-    recompose(fixture)
-}
-
-#[test]
-fn composing_never_touches_a_present_valid_ledger() -> TestResult {
-    let fixture = installed(true)?;
+fn ledger_with_row() -> TestResult<Vec<u8>> {
     let row = SubjectNonceLedgerRowV1 {
         owner_id: subject_owner_id(subject())?,
         epoch: 1,
@@ -390,17 +381,89 @@ fn composing_never_touches_a_present_valid_ledger() -> TestResult {
         data_next: 12,
         bootstrap_next: 3,
     };
-    let valid = SubjectNonceLedgerV1::new([row])?.as_bytes().to_vec();
-    recompose_over(&fixture, &valid)?;
+    Ok(SubjectNonceLedgerV1::new([row])?.as_bytes().to_vec())
+}
+
+#[test]
+fn composing_never_touches_a_present_valid_ledger() -> TestResult {
+    let fixture = installed(true)?;
+    let valid = ledger_with_row()?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    root.register_signing_identity(1, &signing_material())?;
+    root.close()?;
+    replace_ledger(&fixture, &valid)?;
+    recompose(&fixture)?;
     assert_eq!(fs::read(fixture.leaf().join(LEDGER))?, valid);
     Ok(())
 }
 
 #[test]
-fn composing_never_touches_a_present_corrupt_ledger() -> TestResult {
+fn an_absent_registry_with_a_ledger_row_refuses_readiness_and_changes_nothing() -> TestResult {
     let fixture = installed(true)?;
-    recompose_over(&fixture, b"not a ledger")?;
+    recompose(&fixture)?;
+    let valid = ledger_with_row()?;
+    replace_ledger(&fixture, &valid)?;
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    assert_eq!(fs::read(fixture.leaf().join(LEDGER))?, valid);
+    assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_present_corrupt_ledger_refuses_readiness_and_is_never_touched() -> TestResult {
+    let fixture = installed(true)?;
+    recompose(&fixture)?;
+    replace_ledger(&fixture, b"not a ledger")?;
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
     assert_eq!(fs::read(fixture.leaf().join(LEDGER))?, b"not a ledger");
+    assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
+    Ok(())
+}
+
+fn registry_rows(fixture: &Fixture) -> TestResult<i64> {
+    Ok(
+        rusqlite::Connection::open(fixture.database.path().join(MAIN))?.query_row(
+            "SELECT count(*) FROM key_registry",
+            [],
+            |row| row.get(0),
+        )?,
+    )
+}
+
+#[test]
+fn composing_over_an_absent_registry_writes_none_and_registration_creates_it() -> TestResult {
+    let fixture = installed(true)?;
+    recompose(&fixture)?;
+    assert_eq!(registry_rows(&fixture)?, 0);
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    assert_eq!(
+        root.register_signing_identity(1, &signing_material()),
+        Ok(KeyRegistrationOutcomeV1::Registered)
+    );
+    root.close()?;
+    assert_eq!(registry_rows(&fixture)?, 1);
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_key_registry_refuses_readiness() -> TestResult {
+    let fixture = uninstalled(true)?;
+    seed_fence_rows(
+        &fixture,
+        "INSERT INTO key_registry (singleton, state_cbor) VALUES (1, X'01')",
+    )?;
+    install_owner_store_namespace_v1(fixture.database.path(), MAIN)?;
+    assert_eq!(
+        refusal(&fixture),
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    assert!(SubjectEncryptorLock::acquire(fixture.state.path()).is_ok());
     Ok(())
 }
 
