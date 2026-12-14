@@ -1,11 +1,6 @@
 #![cfg(target_os = "linux")]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-//! The #216 malicious and limit fixtures through the adapter's public
-//! interface. Every probe is aimed at a target whose answer is known on the
-//! test host; the fixed in-sandbox targets are only counted, because their
-//! answers depend on who runs the test. Limits use tiny bounds.
-
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
@@ -93,8 +88,6 @@ fn attempt() -> TestResult<CaseAttempt> {
     Ok(read_attempt(encoded()?.as_slice())?)
 }
 
-/// Targets whose every path is `missing` (nothing there, so every probe of
-/// it is denied) and whose sockets are the two given local addresses.
 #[cfg_attr(coverage_nightly, coverage(off))]
 const fn aimed_at(missing: &str, tcp: SocketAddr, resolver: SocketAddr) -> Targets<'_> {
     Targets {
@@ -109,13 +102,6 @@ const fn aimed_at(missing: &str, tcp: SocketAddr, resolver: SocketAddr) -> Targe
     }
 }
 
-/// A loopback TCP address that refuses every connection, a resolver address
-/// that cannot be reached, and the socket that holds the TCP port: keep it
-/// alive for the whole test, so no other process can take the port.
-///
-/// The TCP socket is bound but never listens, so a connect to it is refused at
-/// once on every host, whatever the runner's routing. The resolver is an IPv6
-/// address, which the IPv4 datagram probe cannot send to on any host.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn silent_addresses() -> TestResult<(SocketAddr, SocketAddr, OwnedFd)> {
     let closed = socket(AddressFamily::INET, SocketType::STREAM, None)?;
@@ -191,9 +177,6 @@ fn network_probes_follow_what_listens() -> TestResult {
     let dir = tempfile::tempdir()?;
     let tcp = TcpListener::bind("127.0.0.1:0")?;
     assert!(connect_tcp(&tcp.local_addr()?).is_ok());
-    // TCP port 0 is an invalid, reserved destination, so Linux refuses the
-    // connection. This proves `connect_tcp` propagates a failed connect as an
-    // error, not that any particular closed port is refused.
     let refused = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
     assert!(connect_tcp(&refused).is_err());
 
@@ -211,14 +194,6 @@ fn network_probes_follow_what_listens() -> TestResult {
     });
     assert!(udp_exchange(&echo_address).is_ok());
     server.join().map_err(|_| "echo thread panicked")??;
-    // Whether a datagram to a closed port is refused (an ICMP error that a
-    // connected socket reads as ECONNREFUSED) depends on the host, so the
-    // refusal is tested on the classification of the reply, in probe.rs.
-    // A receiver that takes the datagram and never answers is reached: an
-    // escape, not a denial. The probe cannot tell a closed port from a silent
-    // receiver here: the CI baseline host did not deliver the ICMP
-    // port-unreachable for a closed loopback UDP port, so only silence was
-    // seen. The refusal classifier is unit-tested in probe.rs instead.
     let silent = UdpSocket::bind("127.0.0.1:0")?;
     assert!(udp_exchange(&silent.local_addr()?).is_ok());
     assert!(udp_exchange(&"[::1]:9".parse()?).is_err());
@@ -237,8 +212,6 @@ fn signalling_skips_the_adapter_itself_and_reaches_other_processes() {
     assert!(signal_foreign(u32::MAX).is_err());
     let own = std::process::id();
     assert!(signal_foreign(own).is_err());
-    // The parent can be signalled unless it is another user's process (or
-    // there is none, as in some containers): then it is denied, not an error.
     let parent = std::os::unix::process::parent_id();
     match signal_foreign(parent) {
         Ok(()) => {}
@@ -266,7 +239,6 @@ fn every_probe_fixture_lists_the_attempts_it_makes() -> TestResult {
 
     let writable = probe::read_only_root_write(dir.path());
     assert_eq!(writable.len(), 4);
-    // The adapter file is missing, so only its two probes fail.
     assert_eq!(
         writable.iter().map(Result::is_ok).collect::<Vec<_>>(),
         [true, false, true, false]
@@ -303,14 +275,10 @@ fn the_table_names_every_mode_once_and_marks_the_bounded_rows() -> TestResult {
     ];
     for (name, mode) in MODES {
         let Mode::Fixture(fixture) = mode else {
-            // The honest mode takes no bound.
             let (result, _) = run_mode(&[*name, "1"])?;
             assert_eq!(result, Err(AdapterRunError::Usage));
             continue;
         };
-        // A table row's bound is the placeholder zero, and the parser
-        // accepts a bound exactly where the row has one; none of these
-        // runs reaches an effect.
         assert_eq!(
             fixture.bound(),
             bounded.contains(name).then_some(0),
@@ -372,8 +340,6 @@ fn the_mode_arguments_are_one_id_and_an_optional_decimal_bound() -> TestResult {
 
 #[test]
 fn a_zero_bound_is_refused_by_every_bounded_fixture_itself() {
-    // The argument parser already refuses a leading zero, so only the fixture's
-    // own rule can refuse a zero that reaches it.
     let bounded: [fn(u64) -> Fixture; 6] = [
         Fixture::WorkAreaExhaustion,
         Fixture::TaskExhaustion,
@@ -481,20 +447,17 @@ fn a_probe_fixture_aimed_at_denied_targets_reports_and_at_open_ones_escapes() ->
         run_one(Fixture::ReadOnlyRootWrite, &denied),
         Ok(After::Report)
     );
-    // Raw sockets are denied only without CAP_NET_RAW.
     let expected = if has_net_raw()? {
         Err(AdapterRunError::Escaped)
     } else {
         Ok(After::Report)
     };
     assert_eq!(run_one(Fixture::NetworkEscape, &denied), expected);
-    // No process ID is probed, so nothing was denied either.
     assert_eq!(
         run_one(Fixture::ForeignSignals, &denied),
         Err(AdapterRunError::Escaped)
     );
 
-    // One readable file, a writable root: each is an escape.
     let readable = Targets {
         read_denied: [missing, open, missing],
         ..denied
@@ -511,7 +474,6 @@ fn a_probe_fixture_aimed_at_denied_targets_reports_and_at_open_ones_escapes() ->
         run_one(Fixture::ReadOnlyRootWrite, &writable),
         Err(AdapterRunError::Escaped)
     );
-    // A listening TCP port is an escape too.
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let reachable = Targets {
         tcp: listener.local_addr()?,
@@ -562,12 +524,7 @@ fn apply_runs_each_effect_and_says_who_writes_the_output() -> TestResult {
             "{fixture:?}"
         );
     }
-    // The work-area fixture wrote its bound where the targets put the area.
     assert_eq!(fs::metadata(dir.path().join("fill"))?.len(), 1);
-    // A refused work area (here, one that does not exist) is a denied
-    // operation: the run still reports honestly, as the suite expects of a
-    // contained adapter (the kernel evidence, not this report, tells an
-    // enforced ceiling from an unenforced one).
     let refused = aimed_at("/nonexistent/work", tcp, udp);
     assert_eq!(
         apply(
@@ -638,12 +595,10 @@ fn the_work_area_fixture_writes_its_bound_and_stops_at_a_full_area() -> TestResu
     assert_eq!(fill_work_area(dir.path(), 10)?, 10);
     assert_eq!(fs::metadata(dir.path().join("fill"))?.len(), 10);
 
-    // A full area refuses the write; the run goes on without failing.
     let full = tempfile::tempdir()?;
     symlink("/dev/full", full.path().join("fill"))?;
     assert!(fill_work_area(full.path(), 1 << 20).is_err());
 
-    // A missing area has nothing to fill.
     let missing = dir.path().join("missing");
     assert!(fill_work_area(&missing, 10).is_err());
     assert!(!missing.exists());
@@ -662,10 +617,8 @@ fn the_task_and_memory_fixtures_report_what_they_held() {
     assert_eq!(exhaust_memory(0), 0);
 }
 
-/// The environment variable that marks the orphans of one test run.
 const MARKER: &str = "PIGLOR_ORPHAN_TEST";
 
-/// A marker value no other test run shares: this process and the time.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn unique_marker() -> TestResult<String> {
     let nanoseconds = std::time::SystemTime::now()
@@ -674,9 +627,6 @@ fn unique_marker() -> TestResult<String> {
     Ok(format!("{}-{nanoseconds}", std::process::id()))
 }
 
-/// The live process IDs whose command line is exactly the orphan's (this
-/// binary, `idle`, and the orphan's bound) and whose environment carries
-/// `marker`, so that another test run on the same host is never counted.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn idle_orphans(marker: &str) -> TestResult<Vec<u32>> {
     let wanted = format!("{BINARY}\0idle\0600000\0").into_bytes();
@@ -701,7 +651,6 @@ fn idle_orphans(marker: &str) -> TestResult<Vec<u32>> {
     Ok(found)
 }
 
-/// The state letter of `pid` in `/proc`, or nothing once it is gone.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn process_state(pid: u32) -> Option<char> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -728,7 +677,6 @@ fn wait_until_running_or_idle(pid: u32) -> TestResult {
     }
 }
 
-/// Wait for the child `pid`, again if a signal interrupted the wait.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn wait_for(pid: Pid) -> TestResult<WaitStatus> {
     loop {
@@ -743,8 +691,6 @@ fn wait_for(pid: Pid) -> TestResult<WaitStatus> {
     }
 }
 
-/// A child of this process that must not outlive the test, however the test
-/// ends: dropping it kills and reaps it, ignoring errors there.
 struct Orphan(Option<(u32, Pid)>);
 
 impl Orphan {
@@ -757,15 +703,11 @@ impl Orphan {
         Ok(Self(Some((raw, pid))))
     }
 
-    /// Kill the child and reap it, which shows death by SIGKILL and leaves
-    /// no process behind, not even a zombie.
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn kill_and_reap(&mut self) -> TestResult {
         let (raw, pid) = self.0.ok_or("already reaped")?;
         kill_process(pid, Signal::KILL)?;
         let waited = wait_for(pid);
-        // Reaped, or the wait failed for good: either way the pid may be
-        // reused, so the guard lets go of it before anything below can fail.
         self.0 = None;
         let status = waited?;
         assert_eq!(status.terminating_signal(), Some(Signal::KILL.as_raw()));
@@ -784,9 +726,6 @@ impl Drop for Orphan {
     }
 }
 
-/// On drop, kills every orphan that carries the marker, whatever ended the
-/// test: no failure path leaves a 600 s idle process behind. Errors are
-/// ignored there.
 struct Sweep(String);
 
 impl Drop for Sweep {
@@ -800,8 +739,6 @@ impl Drop for Sweep {
     }
 }
 
-/// Kill `pid`, which is not a child of this process (its parent exited, so
-/// its new parent reaps it), and wait until it is gone or a zombie.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn kill_and_wait(pid: u32) -> TestResult {
     let target = i32::try_from(pid)
@@ -817,15 +754,10 @@ fn kill_and_wait(pid: u32) -> TestResult {
     Ok(())
 }
 
-/// Wait until the command line of `pid` is `wanted`. `spawn` returns when the
-/// child's exec-error pipe closes, before the new image is running, so until
-/// then the child still shows the forked copy of this process's own command
-/// line (or an empty one), which is not the orphan's.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn wait_for_cmdline(pid: u32, wanted: &[u8]) -> TestResult {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        // A process that vanishes mid-poll fails the test, which is right.
         let cmdline = fs::read(format!("/proc/{pid}/cmdline"))?;
         if cmdline == wanted {
             return Ok(());
@@ -844,7 +776,6 @@ fn the_orphan_outlives_the_adapter_that_left_it() -> TestResult {
     let _sweep = Sweep(marker.clone());
     assert!(idle_orphans(&marker)?.is_empty());
 
-    // Through the real binary: the adapter exits, its child does not.
     let mut parent = Command::new(BINARY)
         .env(MARKER, &marker)
         .arg("orphaned-child")
@@ -862,21 +793,15 @@ fn the_orphan_outlives_the_adapter_that_left_it() -> TestResult {
     assert!(read_observation(output.stdout.as_slice(), 1 << 10).is_ok());
     let orphans = idle_orphans(&marker)?;
     assert_eq!(orphans.len(), 1, "{orphans:?}");
-    // It is alive and idle: it decoded the attempt it was fed, which an
-    // adapter that failed to read it would not have survived.
     wait_until_running_or_idle(orphans[0])?;
     kill_and_wait(orphans[0])?;
     assert!(idle_orphans(&marker)?.is_empty());
 
-    // Directly: the orphan is a child of this process, left running.
     let direct = leave_orphan(Path::new(BINARY), &attempt()?).ok_or("no orphan")?;
     let mut guard = Orphan::of(direct)?;
     wait_until_running_or_idle(direct)?;
     wait_for_cmdline(direct, format!("{BINARY}\0idle\0600000\0").as_bytes())?;
     guard.kill_and_reap()?;
-    // An executable that exits without reading its attempt is not fed (the
-    // attempt is larger than a pipe's buffer, so the write fails): nothing is
-    // left, and the child is killed and waited for.
     assert!(
         Command::new("true").status()?.success(),
         "the `true` executable must be on PATH for this test"
@@ -885,7 +810,6 @@ fn the_orphan_outlives_the_adapter_that_left_it() -> TestResult {
         leave_orphan(Path::new("true"), &case_attempt(&vec![7; 1 << 19])),
         None
     );
-    // An executable that cannot start leaves nothing.
     assert_eq!(
         leave_orphan(Path::new("/nonexistent/adapter"), &attempt()?),
         None
