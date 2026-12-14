@@ -1,0 +1,49 @@
+{
+  "schema": "pigloros.plugin-sandbox-policy.v1",
+  "sim1": {
+    "executable_path": "/adapter",
+    "worker_path": "/pos-plugin-worker",
+    "arguments": []
+  },
+  "lps1": {
+    "policy_id": "pigloros.policy.plugin-conformance.v1",
+    "execution_modes": ["local", "air-gapped"],
+    "network_capabilities": []
+  },
+  "elm1_limits": [
+    { "limit_id": 0, "name": "MemoryMax", "value": 268435456 },
+    { "limit_id": 1, "name": "MemorySwapMax", "value": 0 },
+    { "limit_id": 2, "name": "TasksMax", "value": 64 },
+    { "limit_id": 3, "name": "CpuQuotaPerMillion", "value": 1000000 },
+    { "limit_id": 4, "name": "RuntimeMaxMs", "value": 57000 },
+    { "limit_id": 5, "name": "LimitNOFILE", "value": 64 },
+    { "limit_id": 6, "name": "LimitFSIZE", "value": 134217728 },
+    { "limit_id": 7, "name": "InputBytes", "value": 67108864 },
+    { "limit_id": 8, "name": "OutputBytes", "value": 1048576 },
+    { "limit_id": 9, "name": "WorkBytes", "value": 0 },
+    { "limit_id": 10, "name": "NetworkRequestBytes", "value": 0 },
+    { "limit_id": 11, "name": "NetworkResponseBytes", "value": 0 },
+    { "limit_id": 12, "name": "NetworkTimeoutMs", "value": 0 },
+    { "limit_id": 13, "name": "ConcurrentAttempts", "value": 8 },
+    { "limit_id": 14, "name": "QueueCeiling", "value": 64 },
+    { "limit_id": 15, "name": "BrokerStagingBytes", "value": 134217728 },
+    { "limit_id": 16, "name": "TransferWindowMs", "value": 57000 }
+  ],
+  "required_syscalls": [
+    "clone",
+    "clone3",
+    "execve",
+    "madvise",
+    "memfd_create",
+    "mmap",
+    "mprotect",
+    "munmap",
+    "pipe2",
+    "prctl",
+    "prlimit64",
+    "rt_sigaction",
+    "rt_sigreturn",
+    "sigaltstack",
+    "wait4"
+  ]
+}
