@@ -18,7 +18,9 @@ ZERO_SHA256 = "0" * 64
 VALID_ARCHITECTURES = ("x86_64", "aarch64")
 REQUIRED_STORE_KEYS = ("vm", "toplevel", "kernel", "systemd", "qemu", "ddi", "collector")
 # The host QEMU deploy/nixos/flake.nix pins; 10.2.4 can abort in TCG at boot.
-QEMU_STORE_RE = re.compile(r"^/nix/store/[0-9a-z]{32}-qemu-host-cpu-only-11\.1\.2$")
+QEMU_STORE_RE = re.compile(
+    r"^/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-qemu-host-cpu-only-11\.1\.2$"
+)
 
 
 class EvidenceError(ValueError):

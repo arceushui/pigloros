@@ -5,10 +5,10 @@
   # API rate limit on shared hosted runners; flake.lock pins its narHash.
   inputs.nixpkgs.url = "https://github.com/NixOS/nixpkgs/archive/f1e5c356f35d07e7b71a6b5e6c9338e0b029e0c0.tar.gz";
   # nixos-unstable channel head of 2026-12-09, used only for the host QEMU
-  # that runs the evidence and plugin conformance guests: QEMU 11.1.2. nixos-26.05 ships 10.2.4, whose
-  # TCG softmmu can abort in iotlb_to_section() during guest boot; QEMU 11.0
-  # removed that lookup (upstream 854cd16e31). The guest system itself still
-  # comes from nixpkgs above.
+  # that runs the evidence and plugin conformance guests: QEMU 11.1.2.
+  # nixos-26.05 ships 10.2.4, whose TCG softmmu can abort in
+  # iotlb_to_section() during guest boot; QEMU 11.0 removed that lookup
+  # (upstream 854cd16e31). The guest systems still come from nixpkgs above.
   inputs.nixpkgs-qemu.url = "https://github.com/NixOS/nixpkgs/archive/a349d4b3ce421fa2a68b233bf13609665ebf0884.tar.gz";
 
   outputs =

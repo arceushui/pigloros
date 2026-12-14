@@ -192,16 +192,23 @@ class PluginConformanceQemuCheckerTests(unittest.TestCase):
                     checker.check_evidence(root, "x86_64")
 
     def test_rejects_a_host_qemu_other_than_the_pinned_one(self) -> None:
-        for name in ("qemu-host-cpu-only-10.2.4", "qemu-host-cpu-only-11.1.20", "qemu-11.1.2",
-                     "qemu-host-cpu-only-11.1.2-x"):
+        names = ["qemu-host-cpu-only-10.2.4", "qemu-host-cpu-only-11.1.20", "qemu-11.1.2",
+                 "qemu-host-cpu-only-11.1.2-x"]
+        paths = [f"/nix/store/{'1' * 32}-{name}" for name in names]
+        paths += [f"/nix/store/{'e' * 32}-qemu-host-cpu-only-11.1.2",
+                  f"/tmp/{'1' * 32}-qemu-host-cpu-only-11.1.2", 7, None]
+        for qemu in paths:
             with tempfile.TemporaryDirectory() as tmp:
                 root = pathlib.Path(tmp)
                 write_valid_tree(root)
                 paths_file = root / "host" / "store-paths.json"
-                paths = json.loads(paths_file.read_text(encoding="utf-8"))
-                paths["qemu"] = f"/nix/store/{'1' * 32}-{name}"
-                paths_file.write_text(json.dumps(paths), encoding="utf-8")
-                with self.subTest(name=name), self.assertRaisesRegex(
+                recorded = json.loads(paths_file.read_text(encoding="utf-8"))
+                if qemu is None:
+                    del recorded["qemu"]
+                else:
+                    recorded["qemu"] = qemu
+                paths_file.write_text(json.dumps(recorded), encoding="utf-8")
+                with self.subTest(qemu=qemu), self.assertRaisesRegex(
                     checker.EvidenceError, "not qemu-host-cpu-only-11.1.2"
                 ):
                     checker.check_evidence(root, "x86_64")
