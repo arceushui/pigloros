@@ -61,7 +61,7 @@ PATHS = {
     "kernel": store("linux-6.12.117"),
     "kernelDev": store("linux-6.12.117-dev"),
     "systemd": store("systemd-260.5"),
-    "qemu": store("qemu-host-cpu-only-10.1.2"),
+    "qemu": store("qemu-host-cpu-only-11.1.2"),
     "trustedCertificate": store("root-hash-dev-test.crt"),
     "kernelConfig": store("linux-config-6.12.117"),
     "collector": store("piglor-qemu-evidence"),
@@ -1247,11 +1247,28 @@ class EvidenceTests(unittest.TestCase):
             lambda lock: lock["nodes"]["nixpkgs"]["locked"].update(url="https://example.org/n.tar.gz"),
             lambda lock: lock["nodes"]["nixpkgs"]["locked"].update(lastModified=1),
             lambda lock: lock["nodes"]["root"].update(inputs={"nixpkgs": "nixpkgs", "x": "x"}),
+            lambda lock: lock["nodes"]["nixpkgs-qemu"]["locked"].update(narHash="sha256-AAAA"),
+            lambda lock: lock["nodes"]["nixpkgs-qemu"]["locked"].update(lastModified=1),
+            lambda lock: lock["nodes"]["root"].update(inputs={"nixpkgs": "nixpkgs"}),
+            lambda lock: lock["nodes"].pop("nixpkgs-qemu"),
         ):
             lock = json.loads(json.dumps(FLAKE_LOCK))
             change(lock)
             with self.subTest(change=change), self.assertRaises(checker.EvidenceError):
                 checker.check(root, "x86_64", CERTIFICATE, lock,
+                              untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
+
+    def test_the_evaluated_qemu_input_and_version_are_the_reviewed_ones(self):
+        recorded = json.loads(json.dumps(FLAKE_LOCK))
+        recorded["nodes"]["nixpkgs-qemu"]["locked"]["narHash"] = "sha256-AAAA"
+        for change, message in (
+            (lambda f: f.update({"host/flake-metadata.json": json.dumps({"locks": recorded})}),
+             "evaluated flake inputs differ"),
+            (lambda f: with_paths(f, qemu=store("qemu-host-cpu-only-10.2.4")),
+             "the host QEMU is not qemu-host-cpu-only-11.1.2"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(checker.EvidenceError, message):
+                checker.check(self.evidence(change=change), "x86_64", CERTIFICATE, FLAKE_LOCK,
                               untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def test_runner_accelerator_and_network_are_verified(self):
