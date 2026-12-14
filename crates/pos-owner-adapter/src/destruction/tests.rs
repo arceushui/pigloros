@@ -103,14 +103,18 @@ fn request(byte: u8, epoch: u64) -> TestResult<KeyDestructionRequestV1> {
     ))
 }
 
-fn pend(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
+fn registry_with(store: &SqliteStore, byte: u8, epoch: u64) -> TestResult<KeyRegistryStateV1> {
     let mut registry = store.load_key_registry()?.ok_or("no registry")?;
     registry.register_key(KeyRegistrationV1::new(
         identity(byte, epoch)?,
         digest(byte),
         None,
     ))?;
-    store.save_key_registry(&registry)?;
+    Ok(registry)
+}
+
+fn pend(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
+    store.save_key_registry(&registry_with(store, byte, epoch)?)?;
     store.begin_key_registry_destruction(request(byte, epoch)?)?;
     Ok(())
 }
@@ -131,21 +135,22 @@ fn wrap_bytes(byte: u8, epoch: u64) -> TestResult<Vec<u8>> {
     Ok(SubjectKeyWrapV1::seal(params, &root, &prf)?.to_bytes())
 }
 
-fn binding_bytes(byte: u8, epoch: u64) -> TestResult<Vec<u8>> {
-    let owner = owner(byte)?;
+fn binding_of(owner: &str, byte: u8, epoch: u64) -> TestResult<Vec<u8>> {
+    let public_key = CoseEs256PublicKey::from_canonical_encoding(&hex(COSE_KEY))
+        .ok()
+        .ok_or("key")?;
+    let transports = TransportCodes::new(&[0]).ok().ok_or("transports")?;
     let binding = SubjectCredentialBindingV1::new(SubjectCredentialBindingInputV1 {
-        owner_id: &owner,
+        owner_id: owner,
         subject_id: SubjectId::from_bytes([byte; 16]),
         epoch,
         credential_id: &[0x80, 0x81],
         user_handle: OwnerUserHandle::from_bytes([7; 32]),
-        public_key: CoseEs256PublicKey::from_canonical_encoding(&hex(COSE_KEY))
-            .ok()
-            .ok_or("key")?,
+        public_key,
         backup_eligible: false,
         backup_state: false,
         sign_count: 0,
-        transports: TransportCodes::new(&[0]).ok().ok_or("transports")?,
+        transports,
     })
     .ok()
     .ok_or("binding")?;
@@ -154,6 +159,10 @@ fn binding_bytes(byte: u8, epoch: u64) -> TestResult<Vec<u8>> {
         .ok()
         .ok_or("encode")?;
     Ok(buffer[..length].to_vec())
+}
+
+fn binding_bytes(byte: u8, epoch: u64) -> TestResult<Vec<u8>> {
+    binding_of(&owner(byte)?, byte, epoch)
 }
 
 fn row(
@@ -204,17 +213,45 @@ fn private_directory() -> std::io::Result<tempfile::TempDir> {
         .tempdir()
 }
 
-fn create_store(path: &Path, seed: impl FnOnce(&mut SqliteStore) -> TestResult) -> TestResult {
-    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
+fn open_raw(path: &Path) -> TestResult<SqliteStore> {
+    Ok(SqliteStore::open(path.to_str().ok_or("path")?)?)
+}
+
+fn prepare_store(store: &mut SqliteStore) -> TestResult {
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     store.save_key_registry(&KeyRegistryStateV1::new())?;
+    Ok(())
+}
+
+fn bind_store(store: &mut SqliteStore) -> TestResult {
     let profile = GatewayModeProfileRefV1::try_new("destruction-test", [3; 32])?;
     store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
     store.create_timeline_with_meta(TimelineMeta::root_owned("subject", subject(1)))?;
+    Ok(())
+}
+
+fn open_prepared(path: &Path) -> TestResult<SqliteStore> {
+    let mut store = open_raw(path)?;
+    prepare_store(&mut store)?;
+    bind_store(&mut store)?;
+    Ok(store)
+}
+
+fn create_store(path: &Path, seed: impl FnOnce(&mut SqliteStore) -> TestResult) -> TestResult {
+    let mut store = open_prepared(path)?;
     seed(&mut store)?;
     drop(store);
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
     Ok(())
+}
+
+fn installed_store(
+    seed: impl FnOnce(&mut SqliteStore) -> TestResult,
+) -> TestResult<tempfile::TempDir> {
+    let database = private_directory()?;
+    create_store(&database.path().join(MAIN), seed)?;
+    install_owner_store_namespace_v1(database.path(), MAIN)?;
+    Ok(database)
 }
 
 struct ClosingRoot(Vec<OwnerRootV1>);
@@ -236,9 +273,7 @@ struct World {
 impl World {
     fn open(seed: impl FnOnce(&mut SqliteStore) -> TestResult) -> TestResult<Self> {
         let state = private_directory()?;
-        let database = private_directory()?;
-        create_store(&database.path().join(MAIN), seed)?;
-        install_owner_store_namespace_v1(database.path(), MAIN)?;
+        let database = installed_store(seed)?;
         let root = OwnerRootV1::compose(&OwnerRootPathsV1 {
             state_directory: state.path(),
             database_directory: database.path(),
