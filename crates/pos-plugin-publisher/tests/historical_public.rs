@@ -1,9 +1,3 @@
-//! Retained historical Plugin release verification at the public seam.
-//!
-//! Releases are built in memory with the #570 encoder and the OCI closure
-//! builder, and judged against a real in-memory `KeyRegistryStateV1`. The
-//! signature math is cross-checked here against a hand-built ADR-065
-//! preimage, never against the verifier's own code.
 #![cfg(target_os = "linux")]
 
 use pos_core::{
@@ -66,7 +60,6 @@ fn schema(id: u32, document: &[u8]) -> PluginSchemaInputV1<'_> {
     }
 }
 
-/// A valid draft by `owner`, valid for UTC seconds `[not_before, not_after)`.
 fn draft<'a>(owner: &str, not_before: i64, not_after: i64) -> BoxResult<Draft<'a>> {
     Ok(PluginReleaseDraftV1 {
         plugin_id: "plugin-a".to_owned(),
@@ -139,7 +132,6 @@ fn new_material() -> SigningKeyMaterial {
     SigningKeyMaterial::new(signing_key)
 }
 
-/// Register `material` for `(owner, role, epoch)`.
 fn register_material(
     registry: &mut KeyRegistryStateV1,
     material: &SigningKeyMaterial,
@@ -155,7 +147,6 @@ fn register_material(
     Ok(())
 }
 
-/// A fresh registry holding only `material` at `(owner, role, epoch)`.
 fn registry_with(
     material: &SigningKeyMaterial,
     owner: &str,
@@ -167,15 +158,12 @@ fn registry_with(
     Ok(registry)
 }
 
-/// The publisher's epoch-1 key in a fresh registry.
 fn publisher_registry() -> BoxResult<(KeyRegistryStateV1, SigningKeyMaterial)> {
     let material = new_material();
     let registry = registry_with(&material, OWNER, KeyRoleV1::PluginReleaseSigning, 1)?;
     Ok((registry, material))
 }
 
-/// Assemble the OCI closure of `pmf1` and `draft`'s artifacts, with the given
-/// component bytes (the draft's own bytes unless a test mismatches them).
 fn closure(draft: &Draft<'_>, pmf1: &[u8], component: &[u8]) -> BoxResult<VerifiedReleaseBundleV1> {
     let mut schemas = vec![draft.event_schemas[0].artifact.bytes];
     schemas.push(draft.state_schema.artifact.bytes);
@@ -191,7 +179,6 @@ fn closure(draft: &Draft<'_>, pmf1: &[u8], component: &[u8]) -> BoxResult<Verifi
     })?)
 }
 
-/// The closure of `draft` carrying `signature` claimed for `epoch`.
 fn release(
     draft: &Draft<'_>,
     epoch: u64,
@@ -201,7 +188,6 @@ fn release(
     closure(draft, &pmf1, draft.component.bytes)
 }
 
-/// The real registry signature of `draft` at `epoch`.
 fn sign(
     registry: &mut KeyRegistryStateV1,
     material: &SigningKeyMaterial,
@@ -211,8 +197,6 @@ fn sign(
     Ok(*sign_plugin_release_v1(registry, material, epoch, draft)?.signature())
 }
 
-/// A signature of `draft`'s release digest by `material` under another
-/// owner, role or epoch than the release claims.
 fn sign_as(
     material: &SigningKeyMaterial,
     owner: &str,
@@ -231,8 +215,6 @@ fn sign_as(
     Ok(*signature.as_bytes())
 }
 
-/// The ADR-065 verification written out by hand: the domain, the owner length
-/// and bytes, the role code 3, the big-endian epoch and the 32 raw bytes.
 fn hand_verifies(
     owner: &str,
     epoch: u64,
@@ -258,7 +240,6 @@ fn historical(bundle: &VerifiedReleaseBundleV1, registry: &KeyRegistryStateV1) -
     verify_plugin_release_historical_v1(bundle, registry)
 }
 
-/// Assert both registry-dependent facts at once; admission is always unevaluated.
 fn assert_facts(
     report: &HistoricalReleaseVerificationV1,
     math: ReleaseSignatureMathV1,
@@ -301,7 +282,6 @@ fn an_active_key_verifies_and_the_report_binds_the_closure_own_values() -> TestR
         report.pmf1_digest(),
         *blake3::hash(bundle.pmf1()).as_bytes()
     );
-    // The hand-built ADR-065 preimage agrees.
     let key = material.public_verification_key();
     assert!(hand_verifies(
         OWNER,
@@ -350,8 +330,6 @@ fn a_valid_signature_stays_valid_after_rotation() -> TestResult {
         ReleaseSignatureMathV1::Valid,
         SigningKeyStateV1::Rotated,
     );
-    // The new epoch signs the same release, and the two reports differ only
-    // in identity, digest of the PMF1 and key state.
     let new_signature = sign(&mut registry, &next, 2, &draft)?;
     let current = historical(&release(&draft, 2, new_signature)?, &registry)?;
     assert_facts(
@@ -414,8 +392,6 @@ fn a_signature_that_does_not_match_the_exact_identity_or_digest_is_invalid() -> 
     let draft = default_draft()?;
     let good = sign(&mut registry, &material, 1, &draft)?;
     let role = KeyRoleV1::PluginReleaseSigning;
-    // Wrong owner, wrong role and wrong epoch: the same key signed another
-    // role-bound preimage of the same release digest.
     let wrong_owner = sign_as(&material, "someone-else", role, 1, &draft)?;
     let wrong_role = sign_as(
         &material,
@@ -441,8 +417,6 @@ fn a_signature_that_does_not_match_the_exact_identity_or_digest_is_invalid() -> 
             SigningKeyStateV1::Active,
         );
     }
-    // The good signature claimed for another epoch whose record holds the
-    // same key: the claimed epoch is part of the preimage.
     let moved = registry_with(&material, OWNER, role, 2)?;
     let report = historical(&release(&draft, 2, good)?, &moved)?;
     assert_facts(
@@ -450,7 +424,6 @@ fn a_signature_that_does_not_match_the_exact_identity_or_digest_is_invalid() -> 
         ReleaseSignatureMathV1::Invalid,
         SigningKeyStateV1::Active,
     );
-    // ... and a registry that holds the key under another owner's name.
     let other_owner = registry_with(&material, "someone-else", role, 1)?;
     let report = historical(&release(&draft, 1, good)?, &other_owner)?;
     assert_facts(
@@ -458,7 +431,6 @@ fn a_signature_that_does_not_match_the_exact_identity_or_digest_is_invalid() -> 
         ReleaseSignatureMathV1::Unverifiable,
         SigningKeyStateV1::Unknown,
     );
-    // The hand-built preimage rejects exactly what the verifier rejects.
     let key = material.public_verification_key();
     let digest = draft.unsigned()?.release_digest();
     assert!(hand_verifies(OWNER, 1, digest, good, &key)?);
@@ -488,7 +460,6 @@ fn a_tampered_release_digest_is_invalid() -> TestResult {
     let (mut registry, material) = publisher_registry()?;
     let signed = default_draft()?;
     let signature = sign(&mut registry, &material, 1, &signed)?;
-    // Every one of these changes the release digest the closure carries.
     let later = draft(OWNER, 40, 61)?;
     let earlier = draft(OWNER, 39, 60)?;
     let other_owner = draft("someone-else", 40, 60)?;
@@ -501,7 +472,6 @@ fn a_tampered_release_digest_is_invalid() -> TestResult {
         let expected = if tampered.owner == signed.owner {
             ReleaseSignatureMathV1::Invalid
         } else {
-            // The registry holds no key for the other owner.
             ReleaseSignatureMathV1::Unverifiable
         };
         assert_eq!(report.signature(), expected);
@@ -527,7 +497,6 @@ fn every_single_bit_flip_of_the_signature_is_invalid() -> TestResult {
             );
         }
     }
-    // An all-zero signature is a signature of nothing.
     let report = historical(&release(&draft, 1, [0; 64])?, &registry)?;
     assert_eq!(report.signature(), ReleaseSignatureMathV1::Invalid);
     Ok(())
@@ -535,7 +504,6 @@ fn every_single_bit_flip_of_the_signature_is_invalid() -> TestResult {
 
 #[test]
 fn an_unparseable_retained_key_is_invalid_not_unverifiable() -> TestResult {
-    // 32 bytes that are not a curve point, retained as the epoch-1 key.
     let (mut registry, material) = publisher_registry()?;
     let draft = default_draft()?;
     let signature = sign(&mut registry, &material, 1, &draft)?;
@@ -561,7 +529,6 @@ fn a_missing_key_is_unverifiable_and_never_invalid() -> TestResult {
     let draft = default_draft()?;
     let signature = sign(&mut registry, &material, 1, &draft)?;
     let bundle = release(&draft, 1, signature)?;
-    // An empty registry.
     let empty = KeyRegistryStateV1::new();
     let report = historical(&bundle, &empty)?;
     assert_facts(
@@ -569,7 +536,6 @@ fn a_missing_key_is_unverifiable_and_never_invalid() -> TestResult {
         ReleaseSignatureMathV1::Unverifiable,
         SigningKeyStateV1::Unknown,
     );
-    // Only a later epoch of the same owner and role.
     let later = registry_with(&material, OWNER, KeyRoleV1::PluginReleaseSigning, 2)?;
     let report = historical(&bundle, &later)?;
     assert_facts(
@@ -577,7 +543,6 @@ fn a_missing_key_is_unverifiable_and_never_invalid() -> TestResult {
         ReleaseSignatureMathV1::Unverifiable,
         SigningKeyStateV1::Unknown,
     );
-    // Only the same owner and epoch under another role.
     let role = registry_with(&material, OWNER, KeyRoleV1::TimelineIntegritySigning, 1)?;
     let report = historical(&bundle, &role)?;
     assert_facts(
@@ -585,7 +550,6 @@ fn a_missing_key_is_unverifiable_and_never_invalid() -> TestResult {
         ReleaseSignatureMathV1::Unverifiable,
         SigningKeyStateV1::Unknown,
     );
-    // A bad signature with no key is still only unverifiable.
     let junk = historical(&release(&draft, 1, [9; 64])?, &empty)?;
     assert_eq!(junk.signature(), ReleaseSignatureMathV1::Unverifiable);
     Ok(())
@@ -641,18 +605,12 @@ fn the_three_facts_are_reported_independently() -> TestResult {
 
 #[test]
 fn current_admission_is_never_evaluated_and_cannot_become_an_install_decision() -> TestResult {
-    // The verifier takes a closure and a registry: no clock, trust policy,
-    // revocation record or interval. Its signature is checked by type.
     let _: fn(&VerifiedReleaseBundleV1, &KeyRegistryStateV1) -> Verification =
         verify_plugin_release_historical_v1;
-    // `NotEvaluated` is the only admission value: an exhaustive match has one
-    // arm, so no report can say admitted or installable.
     let admission = |report: &HistoricalReleaseVerificationV1| match report.current_admission() {
         CurrentAdmissionV1::NotEvaluated => "not evaluated",
     };
     let (mut registry, material) = publisher_registry()?;
-    // Expired, far-future and widest-interval releases verify identically:
-    // the validity interval is not consulted.
     let intervals = [
         (0, 1),
         (40, 60),
@@ -686,7 +644,6 @@ fn the_largest_epoch_verifies() -> TestResult {
         SigningKeyStateV1::Active,
     );
     assert_eq!(report.identity(), release_identity(u64::MAX)?);
-    // One epoch below it is not the signed epoch.
     let report = historical(&release(&draft, u64::MAX - 1, signature)?, &registry)?;
     assert_eq!(report.signature(), ReleaseSignatureMathV1::Unverifiable);
     Ok(())
@@ -698,13 +655,10 @@ fn a_closure_that_does_not_decode_or_bind_is_an_error_not_a_report() -> TestResu
     let draft = default_draft()?;
     let signature = sign(&mut registry, &material, 1, &draft)?;
     let pmf1 = draft.unsigned()?.with_signature(1, signature)?;
-    // Not a PMF1 at all.
     let junk = closure(&draft, b"not a pmf1", draft.component.bytes)?;
     assert!(historical(&junk, &registry).is_err());
-    // A well-formed PMF1 over a closure whose component is other bytes.
     let mismatched = closure(&draft, &pmf1, b"other component")?;
     assert!(historical(&mismatched, &registry).is_err());
-    // A truncated PMF1.
     let truncated = closure(&draft, &pmf1[..pmf1.len() - 1], draft.component.bytes)?;
     assert!(historical(&truncated, &registry).is_err());
     Ok(())
