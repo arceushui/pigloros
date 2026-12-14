@@ -39,7 +39,7 @@ mod cases {
     /// The fixture root's recorded mapper and loop generations.
     const FIXTURE_GENERATIONS: Generations = [((253, 3), 102), ((7, 7), 101)];
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum Listing {
         Empty,
         Surviving,
@@ -227,7 +227,7 @@ mod cases {
     }
 
     /// What the fake egress probe observes.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum Property {
         Present,
         /// Forwarded traffic does not pass the host.
@@ -346,7 +346,7 @@ mod cases {
     }
 
     /// How a fake surviving-resource step ends.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Outcome {
         Succeeds,
         Fails,
@@ -448,6 +448,30 @@ mod cases {
     /// The cleanup and overall deadlines.
     fn deadlines() -> TestResult<(AttemptCleanupDeadlines, Instant)> {
         Ok((cleanup()?, deadline()))
+    }
+
+    /// Cleanup and overall deadlines far beyond any loaded host, for runs
+    /// that must not hit a deadline.
+    fn roomy_deadlines() -> TestResult<(AttemptCleanupDeadlines, Instant)> {
+        Ok((roomy_cleanup()?, roomy_deadline()))
+    }
+
+    /// The short deadlines for a case that asserts one elapsing, else the
+    /// roomy ones.
+    fn deadlines_for(expects_deadline: bool) -> TestResult<(AttemptCleanupDeadlines, Instant)> {
+        if expects_deadline {
+            deadlines()
+        } else {
+            roomy_deadlines()
+        }
+    }
+
+    fn roomy_cleanup() -> TestResult<AttemptCleanupDeadlines> {
+        cleanup_from(Instant::now(), Duration::from_mins(1))
+    }
+
+    fn roomy_deadline() -> Instant {
+        Instant::now() + Duration::from_mins(2)
     }
 
     fn intent(id: u8) -> TestResult<PlannedAttemptIntent> {
@@ -624,7 +648,7 @@ mod cases {
             recovered,
             (&network, &egress),
             &survivors,
-            deadlines()?,
+            roomy_deadlines()?,
             (
                 |generations| {
                     let pushed = probed.lock().map(|mut probed| probed.push(generations));
@@ -699,8 +723,8 @@ mod cases {
             &host.transport,
             recovery(runtime.path())?,
             (&Network::new(Cleanup::Removes), &present()),
-            cleanup()?,
-            deadline(),
+            roomy_cleanup()?,
+            roomy_deadline(),
         )
         .await;
         // The real host's loop sweep decides: a test host without a provider
@@ -734,8 +758,8 @@ mod cases {
             &host.transport,
             recovery(runtime.path())?,
             (&network, &egress),
-            cleanup()?,
-            deadline(),
+            roomy_cleanup()?,
+            roomy_deadline(),
         )
         .await;
         // The host reset the unit and observed it unloaded, and found the
@@ -788,7 +812,7 @@ mod cases {
             recovery(runtime.path())?,
             (&network, &present()),
             &survivors,
-            deadlines()?,
+            roomy_deadlines()?,
             (
                 |generations| {
                     let pushed = probed.lock().map(|mut probed| probed.push(generations));
@@ -849,12 +873,13 @@ mod cases {
             let runtime = seed(true)?;
             let host = host(listing, vec![unit(2)?]).await?;
             let network = Network::new(Cleanup::Removes);
+            let (cleanup, deadline) = deadlines_for(listing != Listing::Fails)?;
             let result = reconcile_restart(
                 &host.transport,
                 recovery(runtime.path())?,
                 (&network, &present()),
-                cleanup()?,
-                deadline(),
+                cleanup,
+                deadline,
             )
             .await;
             let refused = matches!(
@@ -905,7 +930,7 @@ mod cases {
                 recovery(runtime.path())?,
                 (&network, &egress),
                 &FakeSurvivors::succeeding(&host),
-                deadlines()?,
+                deadlines_for(case == 1)?,
                 (
                     |_| {
                         std::future::ready(
@@ -963,7 +988,7 @@ mod cases {
                 recovered,
                 (&network, &egress),
                 &FakeSurvivors::succeeding(&host),
-                deadlines()?,
+                deadlines_for(property == Property::Hangs)?,
                 (
                     |_| {
                         devices.fetch_add(1, Ordering::SeqCst);
@@ -1075,7 +1100,7 @@ mod cases {
                 recovery(runtime.path())?,
                 (&network, &present()),
                 &survivors,
-                deadlines()?,
+                deadlines_for(outcome == Outcome::Hangs)?,
                 (|_| std::future::ready(Ok(true)), swept(), this_boot()),
             )
             .await;
@@ -1106,7 +1131,7 @@ mod cases {
             recovery(runtime.path())?,
             (&Network::new(Cleanup::Removes), &present()),
             &survivors,
-            deadlines()?,
+            roomy_deadlines()?,
             (|_| std::future::ready(Ok(true)), swept(), this_boot()),
         )
         .await?;
@@ -1247,7 +1272,7 @@ mod cases {
                 recovery(runtime.path())?,
                 (&Network::new(Cleanup::Removes), &present()),
                 &survivors,
-                deadlines()?,
+                roomy_deadlines()?,
                 (|_| std::future::ready(Ok(true)), swept(), this_boot()),
             )
             .await;
@@ -1282,7 +1307,7 @@ mod cases {
                 recovery(runtime.path())?,
                 (&network, &present()),
                 &survivors,
-                deadlines()?,
+                deadlines_for(outcome == Outcome::Hangs)?,
                 (
                     |_| {
                         probes.fetch_add(1, Ordering::SeqCst);
@@ -1341,7 +1366,7 @@ mod cases {
             recovery(runtime.path())?,
             (&Network::new(Cleanup::Removes), &present()),
             &survivors,
-            deadlines()?,
+            roomy_deadlines()?,
             (|_| std::future::ready(Ok(true)), swept(), this_boot()),
         )
         .await;
@@ -1376,7 +1401,7 @@ mod cases {
                 recovery(runtime.path())?,
                 (&Network::new(Cleanup::Removes), &present()),
                 &FakeSurvivors::succeeding(&host),
-                deadlines()?,
+                roomy_deadlines()?,
                 (
                     |_| std::future::ready(Ok(true)),
                     || {
@@ -1456,7 +1481,7 @@ mod cases {
             recovery(runtime.path())?,
             (&Network::new(Cleanup::Removes), &present()),
             &FakeSurvivors::succeeding(&host),
-            deadlines()?,
+            roomy_deadlines()?,
             (|_| std::future::ready(Ok(true)), swept(), this_boot()),
         )
         .await;
@@ -1695,7 +1720,7 @@ mod cases {
         let missing = roots_released(
             &recovery(runtime.path())?,
             (|_| std::future::ready(Ok(true)), swept(), this_boot()),
-            deadline(),
+            roomy_deadline(),
         )
         .await;
         assert_eq!(
@@ -1707,7 +1732,7 @@ mod cases {
         let future = roots_released(
             &recovery(runtime.path())?,
             (|_| std::future::ready(Ok(true)), swept(), this_boot()),
-            deadline(),
+            roomy_deadline(),
         )
         .await;
         assert_eq!(registry(&future), registry(&missing));
@@ -1719,7 +1744,7 @@ mod cases {
                 swept(),
                 || Err(io::Error::other("no boot ID")),
             ),
-            deadline(),
+            roomy_deadline(),
         )
         .await;
         assert_eq!(registry(&unread), Some("no boot ID".to_owned()));
