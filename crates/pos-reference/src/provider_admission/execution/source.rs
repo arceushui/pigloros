@@ -675,9 +675,42 @@ const fn join_fault(fault: JoinFault) -> StagingError {
 /// The held-image join against the current installation: its SIC1
 /// re-admission (installation digest and authority), then the retained image.
 fn joined(snapshot: &ProviderImageSnapshot) -> Result<HeldImageAdmission<'_>, StagingError> {
-    snapshot
-        .join_current(snapshot.admitted.current(), SystemTime::now)
-        .map_err(join_fault)
+    let current = timed(snapshot, "join readmit", || snapshot.admitted.current());
+    timed(snapshot, "join image", || {
+        snapshot.join_current(current, SystemTime::now)
+    })
+    .map_err(join_fault)
+}
+
+/// Run `call` for the attempt of `snapshot` and report its wall time and the
+/// calling thread's CPU time, in microseconds, as one release timing step.
+#[cfg(feature = "test-support")]
+fn timed<T>(snapshot: &ProviderImageSnapshot, label: &str, call: impl FnOnce() -> T) -> T {
+    use rustix::time::{clock_gettime, ClockId};
+    use std::io::Write as _;
+    let (started, cpu_started) = (Instant::now(), clock_gettime(ClockId::ThreadCPUTime));
+    let value = call();
+    let cpu_ended = clock_gettime(ClockId::ThreadCPUTime);
+    let cpu_us = (cpu_ended.tv_sec - cpu_started.tv_sec) * 1_000_000
+        + (cpu_ended.tv_nsec - cpu_started.tv_nsec) / 1_000;
+    let now = clock_gettime(ClockId::Monotonic);
+    let attempt = super::super::lower_hex(&snapshot.request().attempt_id);
+    writeln!(
+        std::io::stderr(),
+        "release timing: unit pigloros-attempt-{attempt}.service {label} wall_us {} cpu_us \
+         {cpu_us} at {}.{:06}",
+        started.elapsed().as_micros(),
+        now.tv_sec,
+        now.tv_nsec / 1_000
+    )
+    .ok();
+    value
+}
+
+/// [`timed`] without the report, outside test support.
+#[cfg(not(feature = "test-support"))]
+fn timed<T>(_snapshot: &ProviderImageSnapshot, _label: &str, call: impl FnOnce() -> T) -> T {
+    call()
 }
 
 /// R11 Amendment 1 §7.5 rows 7 to 7b, in order: the case from the retained
@@ -1026,7 +1059,7 @@ impl<C> PreparedProviderExecution<C> {
             runtime_attestation_key_id: snapshot.runtime_attestation_key_id().to_owned(),
         })
         .ok()
-        .and_then(|record| sign(record).ok())
+        .and_then(|record| timed(snapshot, "sign", || sign(record)).ok())
         .and_then(|verified| {
             AdmissionGrant::new(verified, admitted.runtime_attestation_key())
                 .and_then(|grant| {
