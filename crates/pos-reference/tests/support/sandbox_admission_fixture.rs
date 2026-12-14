@@ -1033,7 +1033,7 @@ impl Fixture {
             request_id: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0],
             profile_digest: [2; 32],
             fixture_bundle_digest: [3; 32],
-            subject_adapter: SubjectAdapterKind::PublicPluginProtocol,
+            subject_adapter: SubjectAdapterKind::ExportedArtifact,
             subject_artifact_digest: *blake3::hash(&self.executable).as_bytes(),
             implementation: ImplementationIdentity {
                 implementation_id: "subject".to_owned(),
