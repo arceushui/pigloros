@@ -1483,3 +1483,146 @@ fn replace_provenance_field(directory: &Path, field: &str, value: serde_json::Va
     fs::write(path, bytes)?;
     Ok(())
 }
+
+fn signed_fed1_for_cli(
+    version: u64,
+    tps1: [u8; 32],
+    sim1: [u8; 32],
+    secret: [u8; 32],
+) -> TestResult<Vec<u8>> {
+    use ciborium::value::Value;
+    use ed25519_dalek::{Signer, SigningKey};
+    use pos_reference::evaluator_protocol::SubjectAdapterKind;
+
+    let executor = Value::Array(vec![
+        Value::Text("pigloros.fixture.plugin-conformance".to_owned()),
+        Value::Text("2.2.0".to_owned()),
+        Value::Integer(0.into()),
+        Value::Integer(0.into()),
+        Value::Integer(SubjectAdapterKind::PublicPluginProtocol.code().into()),
+        Value::Array((1_u8..=7).map(|b| Value::Bytes(vec![b; 32])).collect()),
+        Value::Bytes(vec![0xaa; 32]),
+        Value::Array(vec![Value::Text("cap.alpha".to_owned())]),
+    ]);
+    let unsigned_fields = vec![
+        Value::Text("FED1".to_owned()),
+        Value::Integer(version.into()),
+        Value::Bytes(tps1.to_vec()),
+        Value::Bytes(sim1.to_vec()),
+        Value::Array(vec![executor]),
+    ];
+    let mut unsigned_bytes = Vec::new();
+    ciborium::into_writer(&Value::Array(unsigned_fields.clone()), &mut unsigned_bytes)?;
+    let mut digest_hasher = blake3::Hasher::new();
+    digest_hasher.update(b"PiglorOS.FED1.self-digest.v1\0");
+    digest_hasher.update(&unsigned_bytes);
+    let self_digest = *digest_hasher.finalize().as_bytes();
+    let mut sig_msg = b"PiglorOS.FED1.operator-signature.v1\0".to_vec();
+    sig_msg.extend_from_slice(&self_digest);
+    let signature = SigningKey::from_bytes(&secret).sign(&sig_msg);
+    let mut all = unsigned_fields;
+    all.push(Value::Bytes(self_digest.to_vec()));
+    all.push(Value::Bytes(signature.to_bytes().to_vec()));
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&Value::Array(all), &mut encoded)?;
+    Ok(encoded)
+}
+
+#[test]
+fn evaluator_command_verifies_executor_declarations_and_fails_closed() -> TestResult {
+    use pos_reference::evaluator_protocol::{RequiredProviderCapability, SandboxRequirement};
+
+    let directory = tempfile::tempdir()?;
+    let decl_path = directory.path().join("executors.fed1");
+    let missing_path = directory.path().join("missing.fed1");
+    let decl_str = decl_path.to_str().ok_or("declaration path is not UTF-8")?;
+    let missing_str = missing_path.to_str().ok_or("missing path is not UTF-8")?;
+
+    let mut corpus = support::corpus()?;
+    let tps1_digest = *blake3::hash(&corpus.trust_policy).as_bytes();
+    let sim1_digest = [0x42; 32];
+    let valid_fed1 = signed_fed1_for_cli(
+        1,
+        tps1_digest,
+        sim1_digest,
+        support::TRUST_POLICY_OPERATOR_SECRET,
+    )?;
+    fs::write(&decl_path, &valid_fed1)?;
+
+    // Dangling, duplicate, and unbound --executor-declarations flags fail closed.
+    let mut dangling = complete_command(directory.path())?;
+    dangling.arg("--executor-declarations");
+    assert!(!dangling.output()?.status.success());
+
+    let mut duplicate = complete_command(directory.path())?;
+    duplicate.args([
+        "--executor-declarations",
+        decl_str,
+        "--executor-declarations",
+        decl_str,
+    ]);
+    assert!(!duplicate.output()?.status.success());
+
+    let mut unbound = complete_command(directory.path())?;
+    unbound.args(["--executor-declarations", decl_str]);
+    assert!(!unbound.output()?.status.success());
+
+    // Rebind corpus EVR1 with a valid sandbox_requirement = Some(...).
+    let mut request = EvaluationRequest::from_canonical_cbor(&corpus.request)?;
+    request.request_id[14..].fill(0);
+    request.sandbox_requirement = Some(SandboxRequirement {
+        required_provider_capability: RequiredProviderCapability {
+            capability_id: "sandbox.execute".to_owned(),
+            capability_version: 1,
+            minimum_strength: 1,
+        },
+        lps1_digest: [0x41; 32],
+        sim1_digest,
+        apt1_digest: [0x43; 32],
+        policy_epoch: 1,
+    });
+    request.output_capability.capability_digest = request.expected_output_capability_digest()?;
+    request.request_digest = request.digest()?;
+    corpus.request = request.to_canonical_cbor()?;
+
+    let mut missing = command_for_corpus(directory.path(), &corpus)?;
+    missing.args(["--executor-declarations", missing_str]);
+    assert!(!missing.output()?.status.success());
+
+    for bad_fed1 in [
+        vec![0xff_u8],
+        signed_fed1_for_cli(
+            2,
+            tps1_digest,
+            sim1_digest,
+            support::TRUST_POLICY_OPERATOR_SECRET,
+        )?,
+        signed_fed1_for_cli(
+            1,
+            tps1_digest,
+            [0x99; 32],
+            support::TRUST_POLICY_OPERATOR_SECRET,
+        )?,
+        signed_fed1_for_cli(
+            1,
+            [0x99; 32],
+            sim1_digest,
+            support::TRUST_POLICY_OPERATOR_SECRET,
+        )?,
+        signed_fed1_for_cli(1, tps1_digest, sim1_digest, [0x77; 32])?,
+    ] {
+        fs::write(&decl_path, bad_fed1)?;
+        let mut rejected = command_for_corpus(directory.path(), &corpus)?;
+        rejected.args(["--executor-declarations", decl_str]);
+        assert!(!rejected.output()?.status.success());
+    }
+
+    fs::write(&decl_path, &valid_fed1)?;
+    let mut valid = command_for_corpus(directory.path(), &corpus)?;
+    valid.args(["--executor-declarations", decl_str]);
+    let output = valid.output()?;
+    assert!(output.status.success());
+    let report = ConformanceReport::from_canonical_cbor(&output.stdout)?;
+    assert!(!report.cases.is_empty());
+    Ok(())
+}

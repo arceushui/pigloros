@@ -156,7 +156,13 @@ grantee_entity_id = "01JC0GATEWAYQ0CA1ACT0R0000"
 purpose = "operation"
 data_categories = ["timeline"]
 export_permitted = false
+fork_permitted = false
 ```
+
+`fork_permitted` is optional and defaults to `false`: a consent permits Forks of the Timelines it
+governs only when the document sets it to `true`, and the owner's recorded grant must carry the same
+value or the second phase is refused like any other policy mismatch. A store provisioned before the
+field existed has every consent unforkable, and its provisioning digest is unchanged.
 
 A consent governs the granted operations whose purpose is its `purpose` (`operation`, `read` or
 `action`) and whose resource is one of its `data_categories`; every operation is governed by at

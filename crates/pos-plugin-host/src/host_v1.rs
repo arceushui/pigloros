@@ -1,15 +1,3 @@
-//! The `host-v1` imports, their counters, the memory limiter and host state.
-//!
-//! The linker defines only the three `host-v1` functions. A Component that
-//! needs any other function, WASI included, fails to load before any
-//! execution, and the load-time import check compares the exact type of every
-//! imported `host-v1` function. The world's types-only `contract-v1` import
-//! carries no function and needs no definition.
-//!
-//! Every call is charged against the invocation's effective `host_calls`
-//! limit before its arguments are read. `record-operational-log` is also
-//! charged against `log_calls`, `log_bytes` and the 256-byte message bound.
-
 use std::fmt;
 
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
@@ -22,32 +10,20 @@ use wasmtime::ResourceLimiter;
 use crate::lift::{digest, text, widen};
 use crate::lower::byte_list;
 
-/// The `host-v1` interface name inside the world.
 pub(crate) const HOST_V1_INTERFACE: &str = "pigloros:plugin/host-v1@0.1.0";
-/// Largest `deterministic-random` request, in bytes.
 pub(crate) const MAX_RANDOM_BYTES: u32 = 4_096;
-/// WIT bound on one operational log message, in bytes.
 pub(crate) const MAX_LOG_MESSAGE_BYTES: usize = 256;
-/// Largest element count of any guest table.
 const MAX_TABLE_ELEMENTS: usize = 65_536;
 
-/// A host-side refusal raised inside Wasmtime and classified after the call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HostFault {
-    /// The effective `host_calls` limit, or the 4,096-byte bound of one
-    /// `deterministic-random` request. ADR-061 revision 6 item 5 reports both as
-    /// `HostCallLimitExceeded`, so they share one fault.
     HostCallLimit,
-    /// An operational log limit: `log_calls`, `log_bytes` or 256 bytes.
     OutputLimit,
-    /// The guest broke the canonical ABI contract of a call or an export.
     GuestAbi,
-    /// Memory or table growth beyond the invocation's limit.
     MemoryLimit,
 }
 
 impl HostFault {
-    /// The closed host error this refusal reports.
     pub(crate) const fn error(self) -> CommunityPluginHostErrorV1 {
         match self {
             Self::HostCallLimit => CommunityPluginHostErrorV1::HostCallLimitExceeded,
@@ -71,7 +47,6 @@ impl fmt::Display for HostFault {
 
 impl std::error::Error for HostFault {}
 
-/// What remains of one invocation's host-call and log limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CallBudget {
     pub(crate) host_calls: u64,
@@ -80,7 +55,6 @@ pub(crate) struct CallBudget {
 }
 
 impl CallBudget {
-    /// The full effective limits of one invocation.
     pub(crate) const fn new(limits: &DeterministicBudgetV1) -> Self {
         Self {
             host_calls: limits.host_calls,
@@ -89,7 +63,6 @@ impl CallBudget {
         }
     }
 
-    /// Charge one `host-v1` call.
     fn charge_call(&mut self) -> Result<(), HostFault> {
         self.host_calls = self
             .host_calls
@@ -98,7 +71,6 @@ impl CallBudget {
         Ok(())
     }
 
-    /// Charge one log message of `message_bytes` bytes.
     const fn charge_log(&mut self, message_bytes: usize) -> Result<(), HostFault> {
         let bytes = widen(message_bytes);
         let calls = self.log_calls.checked_sub(1);
@@ -114,7 +86,6 @@ impl CallBudget {
     }
 }
 
-/// Host state owned by one invocation's store and dropped with it.
 pub(crate) struct HostState {
     pub(crate) inputs: HostInputs,
     pub(crate) memory: MemoryLimiter,
@@ -123,7 +94,6 @@ pub(crate) struct HostState {
 }
 
 impl HostState {
-    /// Fresh state for one invocation under `limits`.
     pub(crate) const fn new(inputs: HostInputs, limits: &DeterministicBudgetV1) -> Self {
         Self {
             inputs,
@@ -134,23 +104,16 @@ impl HostState {
     }
 }
 
-/// Charges every linear-memory reservation against one invocation limit.
-///
-/// Reservations are never returned: a reservation that Wasmtime later fails to
-/// commit still counts, which only makes the limit stricter. A denial is an
-/// error, never a silent `-1`, so it is always `MemoryLimitExceeded`.
 pub(crate) struct MemoryLimiter {
     limit: u64,
     reserved: u64,
 }
 
 impl MemoryLimiter {
-    /// A limiter that has reserved nothing yet and refuses beyond `limit` bytes.
     pub(crate) const fn new(limit: u64) -> Self {
         Self { limit, reserved: 0 }
     }
 
-    /// Bytes reserved so far.
     pub(crate) const fn reserved_bytes(&self) -> u64 {
         self.reserved
     }
@@ -186,7 +149,6 @@ impl ResourceLimiter for MemoryLimiter {
     }
 }
 
-/// Define the `host-v1` instance and nothing else.
 pub(crate) fn define(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     linker.instance(HOST_V1_INTERFACE).and_then(|mut host| {
         host.func_wrap("simulation-time", |mut store, ()| {
@@ -205,16 +167,11 @@ pub(crate) fn define(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     })
 }
 
-/// `simulation-time() -> u64`.
 fn simulation_time(state: &mut HostState) -> wasmtime::Result<(u64,)> {
     state.budget.charge_call()?;
     Ok((state.inputs.simulation_time,))
 }
 
-/// `deterministic-random(domain, offset, length) -> result<bytes, plugin-error>`.
-///
-/// The bytes are the BLAKE3 extendable output keyed by the guest's 32-byte
-/// domain, read from `offset`.
 fn random_call(
     budget: &mut CallBudget,
     params: &[Val],
@@ -226,7 +183,6 @@ fn random_call(
     store_result(results, Val::Result(Ok(Some(Box::new(byte_list(&bytes))))))
 }
 
-/// `record-operational-log(category, message) -> result<_, plugin-error>`.
 fn log_call(state: &mut HostState, params: &[Val], results: &mut [Val]) -> wasmtime::Result<()> {
     state.budget.charge_call()?;
     let record = log_request(params)?;
@@ -294,8 +250,6 @@ mod tests {
         [digest_val(domain), Val::U64(7), Val::U32(length)]
     }
 
-    /// The `bounded-text` argument reuses `digest_val`; `lift::text` ignores the
-    /// field name, and the message may be invalid UTF-8.
     fn log_params(message: &[u8]) -> [Val; 2] {
         [Val::U16(1), digest_val(message)]
     }

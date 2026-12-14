@@ -43,7 +43,7 @@ NIX_SETTINGS = {
     "require-sigs": "true",
     "sandbox": "true",
 }
-QEMU = "/nix/store/0123456789abcdfghijklmnpqrsvwxya-qemu-host-cpu-only-10.2.4"
+QEMU = "/nix/store/0123456789abcdfghijklmnpqrsvwxya-qemu-host-cpu-only-11.1.2"
 
 
 class Shell:

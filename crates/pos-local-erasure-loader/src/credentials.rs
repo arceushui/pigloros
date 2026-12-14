@@ -1,14 +1,3 @@
-//! Protected systemd credential directories (`$CREDENTIALS_DIRECTORY`) with
-//! the custody checks of the ADR-107 Fork-authority credentials.
-//!
-//! The directory is opened once without following symlinks and validated by
-//! descriptor: it must be a directory owned by the service UID with mode
-//! `0700`. Its names and children are read relative to that descriptor, and
-//! each child is opened non-blocking and without following a symlink, so a
-//! FIFO fails the regular-file check instead of blocking; a child must be a
-//! regular file owned by the service UID with mode `0400`, at most its
-//! bound. Every read is zeroized on failure.
-
 use std::{
     fs::{File, OpenOptions},
     io::Read,
@@ -23,27 +12,19 @@ use zeroize::{Zeroize, Zeroizing};
 const PRIVATE_CREDENTIAL_DIRECTORY_MODE: u32 = 0o700;
 const PRIVATE_CREDENTIAL_FILE_MODE: u32 = 0o400;
 
-/// Closed, payload-free credential failures.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum CredentialErrorV1 {
-    /// The directory or a credential is missing or cannot be read.
     #[error("credential unavailable")]
     Unavailable,
-    /// The directory or a credential fails a custody check, holds another
-    /// set of names, or is over its bound.
     #[error("credential invalid")]
     Invalid,
 }
 
-/// A protected systemd credential directory, opened by descriptor.
 pub struct CredentialDirectoryV1 {
     directory: File,
     service_uid: u32,
 }
 
-/// The flags a credential directory opens with: a path descriptor that
-/// never follows a symlink and closes on exec. Built with `union`, so no
-/// equivalent `|` to `^` mutant exists for disjoint flag bits.
 const DIRECTORY_OPEN_FLAGS: i32 = OFlags::PATH
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC)
@@ -51,9 +32,6 @@ const DIRECTORY_OPEN_FLAGS: i32 = OFlags::PATH
     .cast_signed();
 
 impl CredentialDirectoryV1 {
-    /// Open the credential directory `directory` (never a symlink) owned by
-    /// `service_uid` and validate it by descriptor.
-    ///
     /// # Errors
     /// Returns [`CredentialErrorV1::Unavailable`] for a relative or missing
     /// path and [`CredentialErrorV1::Invalid`] for anything but a private
@@ -82,8 +60,6 @@ impl CredentialDirectoryV1 {
             })
     }
 
-    /// The directory's child names, sorted.
-    ///
     /// # Errors
     /// Returns [`CredentialErrorV1::Unavailable`] when the directory cannot
     /// be listed and [`CredentialErrorV1::Invalid`] for a name that is not
@@ -92,8 +68,6 @@ impl CredentialDirectoryV1 {
         sorted_credential_names(&self.directory)
     }
 
-    /// Read the credential `name`, at most `maximum` bytes.
-    ///
     /// # Errors
     /// Returns [`CredentialErrorV1::Unavailable`] for a missing or
     /// unreadable credential and [`CredentialErrorV1::Invalid`] for one that
@@ -108,16 +82,11 @@ impl CredentialDirectoryV1 {
     }
 }
 
-/// A protected systemd credential directory that holds exactly the
-/// credentials it was opened for.
 pub struct ExactCredentialsV1 {
     directory: CredentialDirectoryV1,
 }
 
 impl ExactCredentialsV1 {
-    /// Read the credential `name`, at most `maximum` bytes, with the
-    /// custody checks of [`CredentialDirectoryV1::read`].
-    ///
     /// # Errors
     /// Returns the [`CredentialDirectoryV1::read`] refusals.
     pub fn read(
@@ -129,9 +98,6 @@ impl ExactCredentialsV1 {
     }
 }
 
-/// Open a protected systemd credential directory that must hold exactly
-/// the credentials `names`, given in sorted order.
-///
 /// # Errors
 /// Returns the [`CredentialDirectoryV1::open`] and
 /// [`CredentialDirectoryV1::names`] refusals, and
@@ -153,9 +119,6 @@ pub fn open_exact_credentials(
     })
 }
 
-/// Read the one credential `name` of a protected systemd credential
-/// directory that holds exactly it, at most `maximum` bytes.
-///
 /// # Errors
 /// Returns the [`open_exact_credentials`] and [`ExactCredentialsV1::read`]
 /// refusals.
@@ -169,7 +132,6 @@ pub fn read_single_credential(
         .and_then(|credentials| credentials.read(name, maximum))
 }
 
-/// List the credential directory's child names, sorted, by its descriptor.
 fn sorted_credential_names(directory: &File) -> Result<Vec<String>, CredentialErrorV1> {
     openat(
         directory,
@@ -201,7 +163,6 @@ fn sorted_credential_names(directory: &File) -> Result<Vec<String>, CredentialEr
     })
 }
 
-/// Read one credential child, never following a symlink, within `maximum`.
 fn read_bounded_credential(
     directory: &File,
     name: &str,
@@ -286,7 +247,6 @@ mod tests {
         Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))?)
     }
 
-    /// A private directory holding `credentials`, each private.
     fn directory(credentials: &[(&str, &[u8])]) -> TestResult<tempfile::TempDir> {
         let directory = tempfile::tempdir()?;
         chmod(directory.path(), 0o700)?;
@@ -418,7 +378,6 @@ mod tests {
             finish_credential_read(&mut grown, 1, 16),
             Err(CredentialErrorV1::Invalid)
         );
-        // The read stops one byte past the bound.
         assert_eq!(grown.len(), 99);
         assert_eq!(
             finish_credential_read(&mut FailingReader, 1, 16),

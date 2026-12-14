@@ -1,0 +1,55 @@
+{
+  "name": "draft-fork-incompatible-profile",
+  "operation_id": "createFork",
+  "request": {
+    "path": {
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001"
+    },
+    "headers": {
+      "Idempotency-Key": "client-1-21",
+      "content-type": "application/json"
+    },
+    "body": {
+      "parent_cut": {
+        "timeline_id": "01JC0GATEWAYW90T1ME11NE001",
+        "seq": 3
+      },
+      "horizon_ticks": 120,
+      "profile_id": "replay-v1",
+      "label": "Ordinary alternative",
+      "interventions": [
+        {
+          "ordinal": 0,
+          "effective_tick": 4,
+          "target_entity_id": "01JC0GATEWAYW90S0C1ETY0001",
+          "field": "trust",
+          "operation": "set",
+          "value_micro": 400000,
+          "rationale": "Raise trust before the meeting"
+        },
+        {
+          "ordinal": 1,
+          "effective_tick": 4,
+          "target_entity_id": "01JC0GATEWAYW90S0C1ETY0001",
+          "field": "patience",
+          "operation": "set",
+          "value_micro": 250000
+        }
+      ]
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 409,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:incompatible-profile",
+      "title": "Incompatible profile",
+      "status": 409,
+      "detail": "replay-v1 folds committed history only and runs no Driver",
+      "instance": "/v1/decision-previews/{preview_id}/forks",
+      "code": "incompatible-profile",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

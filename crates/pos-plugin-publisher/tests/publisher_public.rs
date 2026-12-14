@@ -1,10 +1,3 @@
-//! Registry-authorized Plugin release publication at the public seam.
-//!
-//! Every published PMF1 is decoded here with `ciborium` and its digests,
-//! release digest and role-bound Ed25519 signature are recomputed with this
-//! file's own BLAKE3 formulas and hand-built ADR-065 preimage, never with the
-//! publisher's code. Failure paths use a real `KeyRegistryStateV1` and a real
-//! local OCI store.
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -118,7 +111,6 @@ fn schema(id: u32, document: &[u8]) -> PluginSchemaInputV1<'_> {
     }
 }
 
-/// A valid draft by `owner`, valid for UTC seconds `[not_before, not_after)`.
 fn make_draft<'a>(owner: &str, not_before: i64, not_after: i64) -> BoxResult<Draft<'a>> {
     Ok(PluginReleaseDraftV1 {
         plugin_id: "plugin-a".to_owned(),
@@ -182,7 +174,6 @@ fn identity(owner: &str, role: KeyRoleV1, epoch: u64) -> BoxResult<KeyIdentityV1
     Ok(KeyIdentityV1::new(OwnerIdV1::new(owner)?, role, epoch))
 }
 
-/// Register a fresh signing key for `(owner, role, epoch)`.
 fn register(
     registry: &mut KeyRegistryStateV1,
     owner: &str,
@@ -199,7 +190,6 @@ fn register(
     Ok(material)
 }
 
-/// A registry with the publisher's epoch-1 `PluginReleaseSigning` key.
 fn publisher_registry() -> BoxResult<(KeyRegistryStateV1, SigningKeyMaterial)> {
     let mut registry = KeyRegistryStateV1::new();
     let material = register(&mut registry, OWNER, KeyRoleV1::PluginReleaseSigning, 1)?;
@@ -216,7 +206,6 @@ const fn invalid_signature() -> Published {
     Err(PluginReleasePublishErrorV1::InvalidSignature)
 }
 
-/// Publish the default draft at `epoch`.
 fn attempt(
     registry: &mut KeyRegistryStateV1,
     material: &SigningKeyMaterial,
@@ -232,7 +221,6 @@ fn attempt(
     ))
 }
 
-/// The address `epoch`'s signature of `draft` publishes at, in a scratch store.
 fn reference_address(
     registry: &mut KeyRegistryStateV1,
     material: &SigningKeyMaterial,
@@ -245,8 +233,6 @@ fn reference_address(
     Ok(published.address().clone())
 }
 
-/// Nothing discoverable: no committed release at `address`, nothing left to
-/// recover, and an empty recovery report.
 fn assert_not_published(store: &LocalOciPublisherV1, address: &BundleAddressV1) -> TestResult {
     assert_eq!(
         store.read_verified(address),
@@ -259,7 +245,6 @@ fn assert_not_published(store: &LocalOciPublisherV1, address: &BundleAddressV1) 
     Ok(())
 }
 
-/// `BLAKE3(domain || u64be(len) || bytes)`.
 fn domain_digest(domain: &[u8], bytes: &[u8]) -> BoxResult<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
@@ -268,7 +253,6 @@ fn domain_digest(domain: &[u8], bytes: &[u8]) -> BoxResult<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
-/// The 28 top-level PMF1 fields, decoded with `ciborium`.
 fn fields(pmf1: &[u8]) -> BoxResult<Vec<Value>> {
     let value: Value = ciborium::from_reader(pmf1)?;
     match value {
@@ -286,7 +270,6 @@ fn byte_array<const N: usize>(value: &Value) -> BoxResult<[u8; N]> {
     Ok(bytes.as_slice().try_into()?)
 }
 
-/// The inner BLAKE3 of an `ArtifactDescriptorV1`.
 fn descriptor_blake3(descriptor: &Value) -> BoxResult<[u8; 32]> {
     byte_array(
         descriptor
@@ -296,7 +279,6 @@ fn descriptor_blake3(descriptor: &Value) -> BoxResult<[u8; 32]> {
     )
 }
 
-/// The encoded size of a CBOR unsigned integer.
 const fn uint_len(value: u64) -> usize {
     match value {
         0..=23 => 1,
@@ -307,14 +289,11 @@ const fn uint_len(value: u64) -> usize {
     }
 }
 
-/// Recompute every digest and the role-bound signature of `pmf1` with this
-/// file's own formulas and check them against what the PMF1 carries.
 fn assert_independent(pmf1: &[u8], epoch: u64, public_key: &PublicKey) -> TestResult {
     let fields = fields(pmf1)?;
     assert_eq!(fields.len(), 28);
     assert_eq!(fields[2].as_text(), Some("plugin-a"));
     assert_eq!(fields[21].as_text(), Some(OWNER));
-    // Fields 25, 26 and 27 follow the unsigned fields 0-24.
     let tail = 34 + (69 + uint_len(epoch)) + 34;
     let mut unsigned = vec![0x98, 0x19];
     unsigned.extend_from_slice(&pmf1[2..pmf1.len() - tail]);
@@ -424,7 +403,6 @@ fn resigning_at_a_later_epoch_keeps_the_release_digest_and_changes_the_evidence(
 fn a_registry_without_the_exact_owner_role_and_epoch_denies_signing() -> TestResult {
     let root = PrivateRoot::new()?;
     let store = root.store()?;
-    // Wrong owner.
     let mut registry = KeyRegistryStateV1::new();
     let other = register(
         &mut registry,
@@ -433,18 +411,15 @@ fn a_registry_without_the_exact_owner_role_and_epoch_denies_signing() -> TestRes
         1,
     )?;
     assert_eq!(attempt(&mut registry, &other, 1, &store)?, not_found());
-    // Wrong role.
     let mut registry = KeyRegistryStateV1::new();
     let timeline = register(&mut registry, OWNER, KeyRoleV1::TimelineIntegritySigning, 1)?;
     assert_eq!(attempt(&mut registry, &timeline, 1, &store)?, not_found());
-    // Wrong epoch.
     let (mut registry, material) = publisher_registry()?;
     assert_eq!(attempt(&mut registry, &material, 2, &store)?, not_found());
     assert!(matches!(
         attempt(&mut registry, &material, 0, &store)?,
         Err(PluginReleasePublishErrorV1::Manifest(_))
     ));
-    // Right identity, wrong key material.
     let (_registry, stranger) = publisher_registry()?;
     assert_eq!(
         attempt(&mut registry, &stranger, 1, &store)?,
@@ -462,7 +437,6 @@ fn a_rotated_out_epoch_cannot_sign_and_leaves_nothing_discoverable() -> TestResu
     let draft = default_draft()?;
     let would_be = reference_address(&mut registry, &old_key, 1, &draft)?;
     register(&mut registry, OWNER, KeyRoleV1::PluginReleaseSigning, 2)?;
-    // The registry also refuses to register the stale epoch again.
     assert!(register(&mut registry, OWNER, KeyRoleV1::PluginReleaseSigning, 1).is_err());
     let root = PrivateRoot::new()?;
     let store = root.store()?;
@@ -510,7 +484,6 @@ fn a_signature_made_before_key_destruction_may_be_published_afterwards() -> Test
     )?;
     let root = PrivateRoot::new()?;
     let store = root.store()?;
-    // New signing is denied for good ...
     let denied = publish_plugin_release_v1(&mut registry, &material, 1, &draft, &store);
     assert_eq!(
         denied,
@@ -519,7 +492,6 @@ fn a_signature_made_before_key_destruction_may_be_published_afterwards() -> Test
         ))
     );
     assert!(store.recover_all()?.committed.is_empty());
-    // ... but the retained signature publishes under the retained key.
     let retained = registry
         .key_record(key_identity)
         .and_then(|record| record.public_verification_key)
@@ -543,7 +515,6 @@ fn a_retained_signature_must_match_the_exact_draft_epoch_and_key() -> TestResult
     let root = PrivateRoot::new()?;
     let store = root.store()?;
     let would_be = reference_address(&mut registry, &material, 1, &draft)?;
-    // A corrupted signature.
     let mut bytes = *signature.signature();
     bytes[63] ^= 1;
     let corrupted = PluginReleaseSignatureV1::new(1, bytes);
@@ -551,7 +522,6 @@ fn a_retained_signature_must_match_the_exact_draft_epoch_and_key() -> TestResult
         publish_signed_plugin_release_v1(&draft, &corrupted, &key, &store),
         invalid_signature()
     );
-    // The same signature claimed for another epoch; epoch zero is no PMF1 at all.
     assert_eq!(signature.epoch(), 1);
     let moved = PluginReleaseSignatureV1::new(2, *signature.signature());
     assert_eq!(
@@ -563,13 +533,11 @@ fn a_retained_signature_must_match_the_exact_draft_epoch_and_key() -> TestResult
         publish_signed_plugin_release_v1(&draft, &zero, &key, &store),
         Err(PluginReleasePublishErrorV1::Manifest(_))
     ));
-    // An invalid draft is rejected before any signature check.
     let empty = make_draft(OWNER, 60, 60)?;
     assert!(matches!(
         publish_signed_plugin_release_v1(&empty, &signature, &key, &store),
         Err(PluginReleasePublishErrorV1::Manifest(_))
     ));
-    // A key that is not a curve point (y = 2 has no x).
     let mut off_curve = [0; 32];
     off_curve[0] = 2;
     let off_curve = PublicKey::from_bytes(off_curve);
@@ -577,14 +545,12 @@ fn a_retained_signature_must_match_the_exact_draft_epoch_and_key() -> TestResult
         publish_signed_plugin_release_v1(&draft, &signature, &off_curve, &store),
         invalid_signature()
     );
-    // Another key.
     let (_other_registry, other) = publisher_registry()?;
     let other_key = other.public_verification_key();
     assert_eq!(
         publish_signed_plugin_release_v1(&draft, &signature, &other_key, &store),
         invalid_signature()
     );
-    // A mutated release: another interval, another owner.
     let later = make_draft(OWNER, 40, 61)?;
     assert_eq!(
         publish_signed_plugin_release_v1(&later, &signature, &key, &store),
@@ -605,7 +571,6 @@ fn a_failed_store_publication_leaves_no_release_and_a_retry_succeeds() -> TestRe
     let would_be = reference_address(&mut registry, &material, 1, &draft)?;
     let root = PrivateRoot::new()?;
     let store = root.store()?;
-    // A store root that stops being private refuses publication.
     root.chmod(0o755)?;
     assert_eq!(
         publish_plugin_release_v1(&mut registry, &material, 1, &draft, &store),
@@ -627,7 +592,6 @@ fn an_unpublishable_draft_is_rejected_before_any_signature_or_store_write() -> T
     let root = PrivateRoot::new()?;
     let store = root.store()?;
     let (mut registry, material) = publisher_registry()?;
-    // An empty interval.
     let empty = make_draft(OWNER, 60, 60)?;
     assert!(matches!(
         publish_plugin_release_v1(&mut registry, &material, 1, &empty, &store),
@@ -637,7 +601,6 @@ fn an_unpublishable_draft_is_rejected_before_any_signature_or_store_write() -> T
         sign_plugin_release_v1(&mut registry, &material, 1, &empty),
         Err(PluginReleasePublishErrorV1::Manifest(_))
     ));
-    // A caller-supplied SHA-256 that does not match the artifact bytes.
     let mut wrong = default_draft()?;
     wrong.component.sha256 = [0; 32];
     assert!(matches!(
@@ -693,7 +656,6 @@ fn a_draft_whose_artifacts_cannot_form_a_closure_is_rejected() -> TestResult {
     let root = PrivateRoot::new()?;
     let store = root.store()?;
     let (mut registry, material) = publisher_registry()?;
-    // The SBOM and the licence share bytes, so their OCI digests collide.
     let mut shared = default_draft()?;
     shared.licences = vec![input(SBOM_BYTES)];
     assert_eq!(
@@ -702,8 +664,6 @@ fn a_draft_whose_artifacts_cannot_form_a_closure_is_rejected() -> TestResult {
             ReleaseSourceErrorV1::DuplicateMember
         ))
     );
-    // A wrong caller SHA-256 only fails once the closure is decoded, even when a
-    // signature over that exact draft exists.
     let mut wrong = default_draft()?;
     wrong.component.sha256 = [0; 32];
     let digest = wrong.unsigned()?.release_digest();

@@ -1254,13 +1254,13 @@ mod tests {
         for (text, count, digest) in [
             (
                 GUEST_SYSCALLS_X86_64,
-                139,
-                "cd49e1163a60901eec366c72607d57dceef2f6515ba14ecc17d04bc7d6dc27e5",
+                140,
+                "e5c6a308948e24ccc2c7afa09f3aa562c6579fc201978160a2e1db1f293df5cf",
             ),
             (
                 GUEST_SYSCALLS_AARCH64,
-                120,
-                "02b0ade78c0a8b95198183ad251ede17e451f99b7e22b8301de27cc2530b4f5c",
+                121,
+                "3836fd84fa58d8b610c19d0dfec55fa5cbd906a21708c9fef4b971b7fdd82297",
             ),
         ] {
             // The sorted names are hashed, so that a reorder alone is no failure but any addition

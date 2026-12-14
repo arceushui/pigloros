@@ -160,6 +160,7 @@ fn provision(
                     .map(|category| (*category).to_owned())
                     .collect(),
                 export_permitted,
+                fork_permitted: false,
             }],
         }),
         None,

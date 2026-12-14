@@ -356,6 +356,7 @@ fn preview_provision() -> TestResult<LocalPrincipalProvisionV1> {
                 purpose: "operation".to_owned(),
                 data_categories: vec!["timeline".to_owned()],
                 export_permitted: true,
+                fork_permitted: false,
             }],
         }),
     )?)
@@ -494,6 +495,7 @@ fn export_consent(actor: EntityId) -> LocalConsentDraftV1 {
             purpose: "operation".to_owned(),
             data_categories: vec!["export".to_owned()],
             export_permitted: true,
+            fork_permitted: false,
         }],
     }
 }
@@ -648,6 +650,7 @@ fn full_export_consent(actor: EntityId) -> LocalConsentDraftV1 {
                 .map(str::to_owned)
                 .to_vec(),
             export_permitted: true,
+            fork_permitted: false,
         }],
     }
 }

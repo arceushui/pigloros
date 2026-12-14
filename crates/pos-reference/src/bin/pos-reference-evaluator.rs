@@ -7,11 +7,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use pos_reference::bounded_input::{self, parse_nonzero_digest};
-use pos_reference::evaluator::evaluate;
+use pos_reference::evaluator::{evaluate, FixtureExecutorV1};
 use pos_reference::evaluator_build_identity::{
     verify_evaluator_build_identity, EvaluatorBuildEvidence, EvaluatorBuildIdentityError,
 };
 use pos_reference::evaluator_protocol::{EvaluationRequest, IndependenceEvidence, ProtocolError};
+use pos_reference::executor_declarations::{
+    decode_and_verify as decode_and_verify_executors, ExecutorDeclarationError,
+    MAX_DECLARATION_BYTES,
+};
 use pos_reference::profile::{EvaluatorHardCaps, Profile};
 use pos_reference::selector::SelectorAdapter;
 use pos_reference::signed_bundle::{
@@ -21,6 +25,7 @@ use pos_reference::signed_bundle::{
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TRUST_POLICY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_EXECUTOR_DECLARATIONS_BYTES: u64 = MAX_DECLARATION_BYTES as u64;
 
 #[derive(Debug, thiserror::Error)]
 enum CommandError {
@@ -57,6 +62,7 @@ struct Options {
     request: PathBuf,
     archive: PathBuf,
     trust_policy: TrustPolicyInput,
+    executor_declarations: Option<PathBuf>,
     evaluator_evidence: EvaluatorBuildEvidence,
     declaration_digest: [u8; 32],
     shared_code_audit_digest: [u8; 32],
@@ -70,6 +76,7 @@ struct OptionsBuilder {
     request: Option<PathBuf>,
     archive: Option<PathBuf>,
     trust_policy: TrustPolicyInputBuilder,
+    executor_declarations: Option<PathBuf>,
     evaluator_evidence: EvaluatorEvidenceBuilder,
     declaration_digest: Option<[u8; 32]>,
     shared_code_audit_digest: Option<[u8; 32]>,
@@ -131,21 +138,75 @@ fn run() -> Result<(), CommandError> {
         EvaluatorBuildIdentityError::Invalid => CommandError::Identity,
     })?;
     let archive_bytes = read_bounded_file(&mut archive, MAX_ARCHIVE_BYTES)?;
-    let mut adapter = SelectorAdapter::new(request).map_evaluation_error()?;
-    // The Sandbox Provider path has no reviewed source of fixture executor
-    // declarations yet (ADR-062 R8 N7, #623), so this binary dispatches no
-    // fixture: every selected case is a typed non-executed `Unavailable`.
-    evaluate(
+    execute_evaluation(
+        &options,
         &request_bytes,
         &archive_bytes,
         &trust_policy_bytes,
-        &options.trust_policy.operator,
+        request,
         &identity,
-        &[],
+    )
+}
+
+fn execute_evaluation(
+    options: &Options,
+    request_bytes: &[u8],
+    archive_bytes: &[u8],
+    trust_policy_bytes: &[u8],
+    request: EvaluationRequest,
+    identity: &pos_reference::evaluator_build_identity::VerifiedEvaluatorBuildIdentity,
+) -> Result<(), CommandError> {
+    let executors = load_executor_declarations(
+        options.executor_declarations.as_deref(),
+        &options.trust_policy.operator,
+        trust_policy_bytes,
+        &request,
+    )?;
+    let mut adapter = SelectorAdapter::new(request).map_evaluation_error()?;
+    evaluate(
+        request_bytes,
+        archive_bytes,
+        trust_policy_bytes,
+        &options.trust_policy.operator,
+        identity,
+        &executors,
         &mut adapter,
     )
     .map_evaluation_error()
     .and_then(write_artifacts)
+}
+
+fn load_executor_declarations(
+    path: Option<&Path>,
+    operator: &TrustPolicyOperatorAnchor,
+    trust_policy_bytes: &[u8],
+    request: &EvaluationRequest,
+) -> Result<Vec<FixtureExecutorV1>, CommandError> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let requirement = request
+        .sandbox_requirement
+        .as_ref()
+        .ok_or(CommandError::Evaluation)?;
+    let bytes = read_bounded(path, MAX_EXECUTOR_DECLARATIONS_BYTES)?;
+    let trust_policy_digest = *blake3::hash(trust_policy_bytes).as_bytes();
+    decode_and_verify_executors(
+        &bytes,
+        operator,
+        trust_policy_digest,
+        requirement.sim1_digest,
+    )
+    .map(|verified| verified.executors)
+    .map_err(|error| match error {
+        ExecutorDeclarationError::InvalidEncoding
+        | ExecutorDeclarationError::FieldOutOfBounds
+        | ExecutorDeclarationError::NonCanonicalOrder => CommandError::Input,
+        ExecutorDeclarationError::UnsupportedVersion => CommandError::UnsupportedVersion,
+        ExecutorDeclarationError::DigestMismatch
+        | ExecutorDeclarationError::SignatureInvalid
+        | ExecutorDeclarationError::AuthorityMismatch => CommandError::Evaluation,
+    })
 }
 
 fn write_artifacts(
@@ -200,9 +261,7 @@ fn parse_option(
     argument: &OsString,
 ) -> Result<(), CommandError> {
     let argument = argument.to_str().ok_or(CommandError::Arguments)?;
-    if parse_evaluator_evidence_option(&mut builder.evaluator_evidence, arguments, argument)?
-        || parse_trust_policy_option(&mut builder.trust_policy, arguments, argument)?
-    {
+    if parse_auxiliary_option(builder, arguments, argument)? {
         return Ok(());
     }
     match argument {
@@ -227,6 +286,22 @@ fn parse_option(
         _ => return Err(CommandError::Arguments),
     }
     Ok(())
+}
+
+fn parse_auxiliary_option(
+    builder: &mut OptionsBuilder,
+    arguments: &mut impl Iterator<Item = OsString>,
+    argument: &str,
+) -> Result<bool, CommandError> {
+    Ok(
+        parse_evaluator_evidence_option(&mut builder.evaluator_evidence, arguments, argument)?
+            || parse_trust_policy_option(&mut builder.trust_policy, arguments, argument)?
+            || parse_executor_declarations_option(
+                &mut builder.executor_declarations,
+                arguments,
+                argument,
+            )?,
+    )
 }
 
 fn parse_evaluator_evidence_option(
@@ -265,6 +340,19 @@ fn parse_trust_policy_option(
     }
 }
 
+fn parse_executor_declarations_option(
+    slot: &mut Option<PathBuf>,
+    arguments: &mut impl Iterator<Item = OsString>,
+    argument: &str,
+) -> Result<bool, CommandError> {
+    if argument == "--executor-declarations" {
+        set_once(slot, next_path(arguments)?)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 impl OptionsBuilder {
     fn finish(self) -> Result<Options, CommandError> {
         if self.reviewer_ids.is_empty()
@@ -279,6 +367,7 @@ impl OptionsBuilder {
             request: self.request.ok_or(CommandError::Arguments)?,
             archive: self.archive.ok_or(CommandError::Arguments)?,
             trust_policy: self.trust_policy.finish()?,
+            executor_declarations: self.executor_declarations,
             evaluator_evidence: self.evaluator_evidence.finish()?,
             declaration_digest: self.declaration_digest.ok_or(CommandError::Arguments)?,
             shared_code_audit_digest: self
