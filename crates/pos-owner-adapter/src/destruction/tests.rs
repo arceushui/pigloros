@@ -531,6 +531,21 @@ fn destroys_a_pending_identity_with_a_receipt_for_every_artifact() -> TestResult
 }
 
 #[test]
+fn an_identity_of_a_later_epoch_is_destroyed_without_touching_its_neighbours() -> TestResult {
+    let mut world = World::open(|store| pend(store, 1, 2))?;
+    world.stage_all(1, 2)?;
+    world.stage_wrap(1, 1)?;
+    world.stage_wrap(2, 2)?;
+    world.set_ledger(&[(1, 1), (1, 2), (2, 2)])?;
+
+    assert_eq!(world.run(), destroyed(&[(1, 2)])?);
+
+    assert_eq!(world.files()?.len(), 2);
+    assert_eq!(world.ledger_epochs()?, vec![1, 2]);
+    world.expect_destroyed(1, 2)
+}
+
+#[test]
 fn a_repeated_pass_changes_nothing() -> TestResult {
     let mut world = pending_one()?;
     world.stage_all(1, 1)?;
