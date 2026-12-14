@@ -653,11 +653,25 @@ async fn read_with_proxy(
     invocation_id: [u8; 16],
 ) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
     let properties = properties.map_err(SystemdUnitResultError::Proxy)?;
+    #[cfg(feature = "test-support")]
+    let began = tokio::time::Instant::now();
     let before = read_unit_state(&properties)
         .await
         .and_then(UnitState::require_settled)?;
+    #[cfg(feature = "test-support")]
+    let (before_took, service_began) = (began.elapsed(), tokio::time::Instant::now());
     let service = snapshot(&properties, SERVICE_INTERFACE).await?;
+    #[cfg(feature = "test-support")]
+    let (service_took, after_began) = (service_began.elapsed(), tokio::time::Instant::now());
     let after = read_unit_state(&properties).await?;
+    #[cfg(feature = "test-support")]
+    crate::report(&format!(
+        "terminal-capture timing: unit {} result getall unit {before_took:?} service \
+         {service_took:?} unit {:?} at {}",
+        started.unit_name().as_str(),
+        after_began.elapsed(),
+        crate::lag_probe::now()
+    ));
     let state = before.confirm(&after, invocation_id)?;
     let checked_ns = monotonic_ns();
     decode_service_snapshot(service, started, state, checked_ns)

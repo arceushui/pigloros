@@ -41,6 +41,9 @@ pub mod cpu_sampler;
 #[cfg(target_os = "linux")]
 mod execute;
 mod hardening;
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[doc(hidden)]
+pub mod lag_probe;
 // Public module reachability keeps this crate-shared helper `pub(crate)` without
 // Clippy's `redundant_pub_crate` lint; it exports nothing.
 #[cfg(target_os = "linux")]

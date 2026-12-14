@@ -234,6 +234,8 @@ impl SystemdTransientUnitTransport {
         invocation: [u8; 16],
     ) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
         #[cfg(feature = "test-support")]
+        crate::lag_probe::start();
+        #[cfg(feature = "test-support")]
         let mut reads = SettledReads::new(started.unit_name().as_str());
         loop {
             #[cfg(feature = "test-support")]

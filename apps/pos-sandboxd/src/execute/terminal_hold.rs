@@ -898,6 +898,8 @@ impl TerminalOwner<'_> {
     pub(super) async fn capture(mut self) -> TerminalCaptureDecision {
         let mut wait = HelperWait::default();
         #[cfg(feature = "test-support")]
+        crate::lag_probe::start();
+        #[cfg(feature = "test-support")]
         let waiting = Instant::now();
         let source = self.await_sole_helper(&mut wait).await;
         let deadlines = *wait.schedule.get_or_insert_with(|| self.anchor());
