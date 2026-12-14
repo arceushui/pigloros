@@ -59,6 +59,16 @@ fn the_environment_hands_out_the_system_clock_and_randomness() {
 }
 
 #[test]
+fn the_terminal_opens_at_its_path_and_is_unavailable_without_one() {
+    let mut env = env_with(Path::new("/"), "/dev/null", None, None);
+    assert!(env
+        .terminal()
+        .is_ok_and(|mut terminal| terminal.write_all(b"x").is_ok()));
+    let mut env = env_with(Path::new("/"), "/nonexistent/tty", None, None);
+    assert_eq!(env.terminal().err(), Some(CliError::InterfaceUnavailable));
+}
+
+#[test]
 fn no_device_and_no_terminal_leave_no_authenticator() -> TestResult {
     let root = tempfile::tempdir()?;
     std::fs::create_dir_all(root.path().join("sys"))?;
@@ -89,6 +99,37 @@ fn a_fake_device_and_a_pseudo_terminal_from_dev_ptmx_open_the_authenticator() ->
     let tty = name.to_str()?;
     let mut env = env_with(root.path(), tty, None, None);
     assert!(env.authenticator().is_ok());
+    drop(master);
+    Ok(())
+}
+
+#[test]
+fn input_left_on_the_terminal_is_discarded() -> TestResult {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let name = ptsname(&master, Vec::new())?;
+    let tty = name.to_str()?;
+    let mut env = env_with(Path::new("/"), tty, None, None);
+    let mut terminal = env.terminal()?;
+    let mut writer = File::from(master.try_clone()?);
+    writer.write_all(&[b'A'; 100])?;
+    writer.write_all(b"\n")?;
+    let mut head = [0_u8; 65];
+    terminal.read_exact(&mut head)?;
+    terminal.discard_input();
+    let mut rest = File::options()
+        .read(true)
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits().cast_signed())
+        .open(tty)?;
+    let mut buffer = [0_u8; 64];
+    assert_eq!(
+        rest.read(&mut buffer).err().map(|error| error.kind()),
+        Some(io::ErrorKind::WouldBlock)
+    );
     drop(master);
     Ok(())
 }

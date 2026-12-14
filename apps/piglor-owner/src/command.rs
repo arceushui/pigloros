@@ -21,6 +21,7 @@ pub const HELP: &str = concat!(
     "  write-field    <subject-id> <sqlite-path> <field-tag>  plaintext on standard input\n",
     "  read-field     <subject-id> <sqlite-path> <field-tag>  plaintext on standard output\n",
     "  grant-consent  <subject-id> <sqlite-path>              policy document on standard input\n",
+    "  rotate         <subject-id> <sqlite-path>              subject ID typed on the terminal\n",
 );
 
 /// One owner command.
@@ -34,17 +35,24 @@ pub enum Command {
     ReadField,
     /// Grant the consent policy document on standard input.
     GrantConsent,
+    /// Rotate the subject's data key to a new epoch.
+    Rotate,
 }
 
 impl Command {
+    const NAMES: [(&'static str, Self); 5] = [
+        ("enroll", Self::Enroll),
+        ("write-field", Self::WriteField),
+        ("read-field", Self::ReadField),
+        ("grant-consent", Self::GrantConsent),
+        ("rotate", Self::Rotate),
+    ];
+
     fn from_name(name: &OsStr) -> Option<Self> {
-        match name.to_str()? {
-            "enroll" => Some(Self::Enroll),
-            "write-field" => Some(Self::WriteField),
-            "read-field" => Some(Self::ReadField),
-            "grant-consent" => Some(Self::GrantConsent),
-            _ => None,
-        }
+        let name = name.to_str()?;
+        Self::NAMES
+            .iter()
+            .find_map(|(known, command)| (*known == name).then_some(*command))
     }
 
     const fn takes_tag(self) -> bool {

@@ -9,6 +9,8 @@ pub mod cmd;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod command;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod confirm;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod env;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod error;
