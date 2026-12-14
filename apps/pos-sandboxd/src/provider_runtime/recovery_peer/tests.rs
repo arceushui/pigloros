@@ -21,12 +21,15 @@ use pos_reference::sandbox_provider_protocol::RevocationAcknowledgement;
 use pos_reference::selector::installation::SANDBOX_ARTIFACT_ROOT;
 use rustix::fs::{flock, FlockOperation};
 
-use super::{endpoint_path, serve_with, RecoveryPeerError, RECOVERY_DIRECTORY, ROOT_UID};
+use super::{
+    endpoint_path, serve_with, RecoveryPeerError, RegistryAttempts, RECOVERY_DIRECTORY, ROOT_UID,
+};
 use crate::provider_runtime::tests::{
     admitted, cancellation_context, encode, in_isolated_root, install_spi1,
     key_and_provider_revocation_update, remove_spi1, revocation_update, spi1, TestResult,
     RUNTIME_SEED,
 };
+use crate::provider_runtime::AttemptStateSource;
 use crate::provider_runtime::ProviderRuntimeError;
 
 /// The recovery endpoint ID the selector passes.
@@ -37,6 +40,17 @@ const REGISTRY: &str = "/run/pigloros/sandbox/registry";
 
 /// A distinct abstract manager name for each peer run.
 static MANAGERS: AtomicUsize = AtomicUsize::new(0);
+
+/// The peer answers one connection with no retry, so it keeps back no
+/// sign-and-write reserve, and it has no lifecycle to fence.
+#[test]
+fn the_peer_keeps_its_whole_window() {
+    assert_eq!(
+        <RegistryAttempts as AttemptStateSource>::SIGN_AND_WRITE_RESERVE,
+        Duration::ZERO
+    );
+    RegistryAttempts.fence();
+}
 
 #[test]
 fn the_endpoint_id_is_exactly_32_lowercase_hexadecimal_digits() -> TestResult {

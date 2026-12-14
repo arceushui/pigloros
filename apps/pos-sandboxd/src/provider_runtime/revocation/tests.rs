@@ -107,6 +107,7 @@ impl ExchangeObserver for &Counted {
 /// complete at once.
 #[derive(Default)]
 struct PendingFirst {
+    fenced: AtomicUsize,
     calls: AtomicUsize,
     completed: AtomicUsize,
 }
@@ -114,7 +115,9 @@ struct PendingFirst {
 impl AttemptStateSource for &PendingFirst {
     const SIGN_AND_WRITE_RESERVE: Duration = SIGN_AND_WRITE_RESERVE;
 
-    fn fence(&self) {}
+    fn fence(&self) {
+        self.fenced.fetch_add(1, Ordering::SeqCst);
+    }
 
     fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
         let source: &PendingFirst = self;
@@ -402,8 +405,8 @@ fn a_low_budget_fences_the_lifecycle_without_the_view(
     Ok(())
 }
 
-/// A source that keeps back no reserve, as the recovery peer's, counting the
-/// views taken.
+/// A source with no reserve, as the recovery peer's, counting the views
+/// taken.
 struct Unreserved(AtomicUsize);
 
 impl AttemptStateSource for &Unreserved {
@@ -417,31 +420,91 @@ impl AttemptStateSource for &Unreserved {
     }
 }
 
-/// With no reserve, an exchange with less than the live reserve left is
-/// still answered, and only an expired deadline refuses before the view.
-fn a_source_without_a_reserve_keeps_the_whole_window(
+/// A source whose reserve exceeds any exchange, counting the views taken.
+struct Hoarding(AtomicUsize);
+
+impl AttemptStateSource for &Hoarding {
+    const SIGN_AND_WRITE_RESERVE: Duration = Duration::from_hours(1);
+
+    fn fence(&self) {}
+
+    fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Some(Vec::new()))
+    }
+}
+
+/// The reserve is the source's own: on the same budget a source reserving
+/// more than the exchange refuses without the view, and one reserving
+/// nothing answers; with no reserve only an expired deadline refuses before
+/// the view.
+fn the_reserve_is_the_sources_own(
     admitted: &AdmittedSelectorProvider,
     signer: &KeyFileRuntimeSigner,
 ) -> TestResult {
-    let source = Unreserved(AtomicUsize::new(0));
     let (update, _) = revocation_update(admitted, &[], 9)?;
     let context_bytes =
         cancellation_context(admitted, &update, Vec::new(), Vec::new())?.to_canonical_cbor()?;
     let pair = [context_bytes.as_slice(), update.as_slice()];
-    let expired = responder(admitted, signer, &source, Quiet);
-    let (mut client, server) = UnixStream::pair()?;
-    send(&mut client, &pair, true)?;
-    server.set_read_timeout(Some(BOUND))?;
-    let outcome = expired.respond(&mut &server, Instant::now());
+    let hoarding = Hoarding(AtomicUsize::new(0));
+    let (outcome, read) = exchange(&responder(admitted, signer, &hoarding, Quiet), &pair, true)?;
     assert_eq!(outcome, ExchangeOutcome::Refused { fenced: true });
-    assert_eq!(source.0.load(Ordering::SeqCst), 0);
-    let late = responder(admitted, signer, &source, Quiet);
-    let (mut client, server) = UnixStream::pair()?;
-    send(&mut client, &pair, true)?;
-    server.set_read_timeout(Some(BOUND))?;
-    let outcome = late.respond(&mut &server, Instant::now() + SIGN_AND_WRITE_RESERVE / 2);
+    assert!(read.is_empty());
+    assert_eq!(hoarding.0.load(Ordering::SeqCst), 0);
+    let unreserved = Unreserved(AtomicUsize::new(0));
+    let (outcome, _) = exchange_within(
+        &responder(admitted, signer, &unreserved, Quiet),
+        &pair,
+        true,
+        Duration::ZERO,
+    )?;
+    assert_eq!(outcome, ExchangeOutcome::Refused { fenced: true });
+    assert_eq!(unreserved.0.load(Ordering::SeqCst), 0);
+    let (outcome, _) = exchange(
+        &responder(admitted, signer, &unreserved, Quiet),
+        &pair,
+        true,
+    )?;
     assert_eq!(outcome, ExchangeOutcome::Acknowledged);
-    assert_eq!(source.0.load(Ordering::SeqCst), 1);
+    assert_eq!(unreserved.0.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// Invariant 40 through the live source: an exchange with no more than the
+/// reserve left fences the open lifecycle, closing its grants at once,
+/// without taking the snapshot; the next exchange with a full budget takes
+/// it. That the fence cancels a running attempt and that the later
+/// snapshot waits for it are proved on the lifecycle's own fence. A fence
+/// runtime that cannot be built takes the same path after the fence, which
+/// runs before it is built.
+fn a_budget_refusal_fences_the_live_lifecycle(
+    admitted: &AdmittedSelectorProvider,
+    signer: &KeyFileRuntimeSigner,
+) -> TestResult {
+    let (directory, port) = test_port(crate::StagingLimits {
+        aggregate_bytes: 1 << 30,
+    })?;
+    let open = OnceLock::from(AdmissionState::Open(Box::new(port)));
+    let grants = || match open.get() {
+        Some(AdmissionState::Open(port)) => port.ledger.reserve_storage(0).is_ok(),
+        _ => false,
+    };
+    assert!(grants());
+    let (update, _) = revocation_update(admitted, &[], 10)?;
+    let context_bytes =
+        cancellation_context(admitted, &update, Vec::new(), Vec::new())?.to_canonical_cbor()?;
+    let pair = [context_bytes.as_slice(), update.as_slice()];
+    let responder = responder(admitted, signer, LiveAttempts(&open), Quiet);
+    let (outcome, read) = exchange_within(&responder, &pair, true, Duration::ZERO)?;
+    assert_eq!(outcome, ExchangeOutcome::Refused { fenced: true });
+    assert!(read.is_empty());
+    assert!(!grants());
+    let (outcome, read) = exchange(&responder, &pair, true)?;
+    assert_eq!(outcome, ExchangeOutcome::Acknowledged);
+    assert!(!read.is_empty());
+    drop(responder);
+    drop(open);
+    drop(directory);
     Ok(())
 }
 
@@ -461,9 +524,12 @@ fn a_pending_fence_is_cut_before_the_reserve(
     assert_eq!(outcome, ExchangeOutcome::Refused { fenced: true });
     assert!(read.is_empty());
     assert_eq!(source.completed.load(Ordering::SeqCst), 0);
+    // The cut view still fenced the source first.
+    assert_eq!(source.fenced.load(Ordering::SeqCst), 1);
     let (outcome, _) = exchange(&responder, &pair, true)?;
     assert_eq!(outcome, ExchangeOutcome::Acknowledged);
     assert_eq!(source.completed.load(Ordering::SeqCst), 1);
+    assert_eq!(source.fenced.load(Ordering::SeqCst), 2);
     Ok(())
 }
 
@@ -654,7 +720,8 @@ fn the_responder_acknowledges_only_clean_fenced_updates() -> TestResult {
     refuses_unclean_views(&admitted, &signer)?;
     an_unwritten_acknowledgement_is_resent(&admitted, &signer)?;
     a_low_budget_fences_the_lifecycle_without_the_view(&admitted, &signer)?;
-    a_source_without_a_reserve_keeps_the_whole_window(&admitted, &signer)?;
+    the_reserve_is_the_sources_own(&admitted, &signer)?;
+    a_budget_refusal_fences_the_live_lifecycle(&admitted, &signer)?;
     a_pending_fence_is_cut_before_the_reserve(&admitted, &signer)?;
     reads_a_frame_above_one_mebibyte(&admitted, &signer)?;
     observes_each_step_before_it_happens(&admitted, &signer)?;

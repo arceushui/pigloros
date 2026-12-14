@@ -11,9 +11,10 @@
 //!    authenticate RCU1 under it: the next epoch is exactly the current one
 //!    plus one, under the unchanged TRS1. RCC1 must bind the exact RCU1
 //!    bytes;
-//! 4. fence: await the [`AttemptStateSource`] until the sign-and-write
-//!    reserve is left of the deadline; with no more than the reserve left,
-//!    the source is not touched and the fence stays unspent;
+//! 4. fence: fence the [`AttemptStateSource`] without waiting, then await
+//!    its view until only the source's sign-and-write reserve is left of the
+//!    deadline; with no more than the reserve left, the view is not awaited
+//!    and the snapshot stays untaken, but the attempts stay fenced;
 //! 5. require every attempt of its view to be in RCC1's live set and to
 //!    have proved its cleanup (R11 D8);
 //! 6. build RCA1 (`remaining-matching-attempts = 0`), sign it through the
@@ -27,7 +28,7 @@
 //! steps 3 to 5, and every other exchange afterwards gets zero bytes. The
 //! recovery peer answers one connection only, so for it the retained RCA1
 //! is never resent. The [`ExchangeObserver`] learns of the fence before the
-//! source is awaited, and of the acknowledgement before its bytes are
+//! source is fenced, and of the acknowledgement before its bytes are
 //! written.
 //!
 //! The responder takes a stream that already passed the UID 0 peer check
@@ -106,8 +107,8 @@ pub trait AttemptStateSource {
     /// path through step 4 leaves the attempts unfenced.
     fn fence(&self);
 
-    /// Fence admission and yield every attempt, or `None` when the view
-    /// cannot be taken.
+    /// Take the fenced view: wait for every cancelled attempt to end and
+    /// yield every attempt, or `None` when the view cannot be taken.
     fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send;
 }
 
@@ -311,12 +312,11 @@ where
     /// only the source's sign-and-write reserve is left of the exchange. A
     /// view not taken in time is dropped part-way and the snapshot stays
     /// untaken, so a later exchange may take it; the attempts stay fenced
-    /// either way. The cutoff is
-    /// read once the fence runtime is built and anchored to `deadline`, so
-    /// the build cannot delay it; only a stall between that read and the
-    /// first poll of the source can. The timeout's timer is created inside
-    /// the runtime: the serving thread has no runtime of its own to register
-    /// it with.
+    /// either way. The cutoff is read once the fence runtime is built and
+    /// anchored to `deadline`, so the build cannot delay it; only a stall
+    /// between that read and the first poll of the source can. The timeout's
+    /// timer is created inside the runtime: the serving thread has no runtime
+    /// of its own to register it with.
     fn fenced_view(&self, deadline: Instant) -> Option<Vec<AttemptCleanupState>> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
