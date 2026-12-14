@@ -34,9 +34,9 @@ pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 pub(crate) const ROOT_SELECTOR_CAPABILITY: &str = "read-public-bundle";
 const PLUGIN_SELECTOR_CAPABILITIES: [&str; 5] = [
-    "consume-execution-steps",
     "mutate-subject",
     "read-public-bundle",
+    "consume-execution-steps",
     "redact-synthetic-subject",
     "verify-release-admission",
 ];
