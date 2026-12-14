@@ -36,11 +36,7 @@ pub struct AdmitCall {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Call {
     Admit(AdmitCall),
-    Evaluate {
-        stamp: u64,
-        utc: i64,
-        tick: u64,
-    },
+    Evaluate { stamp: u64, utc: i64, tick: u64 },
 }
 
 pub struct SpyRegistry {
