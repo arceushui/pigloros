@@ -1,11 +1,3 @@
-//! One sub-case run through plugins/eval, and the output record of a `canonical-output` family.
-//!
-//! plugins/eval is the implementation under test: an `MTI1` member is decoded and computed by
-//! [`MetricInputV1`], an `MTQ1` member by [`decode_quantization_input_v1`],
-//! [`quantize_probability`] and [`encode_quantization_result_v1`]. The output record names
-//! each result with its BLAKE3, its bytes and a readable view of its fields taken from the
-//! values plugins/eval computed; no `MTR1` is decoded.
-
 use pos_plugin_eval::{
     decode_quantization_input_v1, encode_quantization_result_v1, quantize_probability,
     MetricErrorV1, MetricFailureV1, MetricInputV1, MetricOutcomeV1, MetricRedactionStateV1,
@@ -18,36 +10,24 @@ use serde_json::{json, Value};
 use super::payload::{GateV1, InputV1, OutcomeV1, OutputRecordV1, StepV1, SubCaseV1};
 use super::CAPABILITY_ID;
 
-/// The aggregate attempt ceiling of the oversized-member probe: the #222 transport's compiled
-/// maximum, 1 GiB.
 const MAX_ATTEMPT_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// What the subject observed for one sub-case.
 enum ObservedV1 {
-    /// plugins/eval produced a result record.
     Output {
         record: OutputRecordV1,
         bytes: Vec<u8>,
         values: Value,
     },
-    /// plugins/eval refused the member.
     MetricError(MetricFailureV1),
-    /// The gate denied the capability or network use.
     Denied,
-    /// The #222 transport rejected the member.
     TransportRejection(TransportError),
-    /// The gate refused the execution steps.
     ResourceLimit,
-    /// The gate refused the provider contract.
     IncompatibleContract,
-    /// The gate passed and the sub-case carries no input.
     NoInput,
-    /// The sub-case is not the subject's to decide.
     EvaluatorOwned(&'static str),
 }
 
 impl ObservedV1 {
-    /// The outcome compared with the expectation.
     fn outcome(&self) -> OutcomeV1 {
         match self {
             Self::Output { record, bytes, .. } => OutcomeV1::Result {
@@ -69,7 +49,6 @@ impl ObservedV1 {
     }
 }
 
-/// The record of one sub-case.
 pub(super) struct RecordV1 {
     id: String,
     observed: ObservedV1,
@@ -78,18 +57,15 @@ pub(super) struct RecordV1 {
 }
 
 impl RecordV1 {
-    /// Whether the subject observed exactly the expected outcome.
     pub(super) const fn matched(&self) -> bool {
         self.matched
     }
 
-    /// The execution steps the sub-case consumed: one per member plugins/eval decoded.
     pub(super) const fn steps(&self) -> u64 {
         self.steps
     }
 }
 
-/// The profile name of a closed `MetricErrorV1` (section 4.2).
 const fn error_name(error: MetricErrorV1) -> &'static str {
     match error {
         MetricErrorV1::InvalidEncoding => "InvalidEncoding",
@@ -107,7 +83,6 @@ const fn error_name(error: MetricErrorV1) -> &'static str {
     }
 }
 
-/// Lowercase hexadecimal.
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     bytes
@@ -122,8 +97,6 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// A readable view of an `MTR1` from the values plugins/eval computed. Its last field is the
-/// 32-byte `result_digest32` byte string, so the digest is the last 32 bytes of the record.
 fn metric_values(result: &MetricResultV1, bytes: &[u8]) -> Value {
     let (kind, metrics, bins) = match &result.outcome {
         MetricOutcomeV1::Computed { values, bins } => (
@@ -173,7 +146,6 @@ fn metric_values(result: &MetricResultV1, bytes: &[u8]) -> Value {
     })
 }
 
-/// plugins/eval decodes and computes one `MTI1` member.
 fn metric(bytes: &[u8]) -> ObservedV1 {
     MetricInputV1::decode(bytes).map_or_else(ObservedV1::MetricError, |input| {
         let result = input.compute();
@@ -187,7 +159,6 @@ fn metric(bytes: &[u8]) -> ObservedV1 {
     })
 }
 
-/// plugins/eval decodes and quantizes one `MTQ1` member.
 fn quantization(bytes: &[u8]) -> ObservedV1 {
     decode_quantization_input_v1(bytes).map_or_else(ObservedV1::MetricError, |patterns| {
         let entries: Vec<Result<u32, MetricErrorV1>> =
@@ -211,8 +182,6 @@ fn quantization(bytes: &[u8]) -> ObservedV1 {
     })
 }
 
-/// Send a zero-filled member of `length` bytes through the #222 transport (the EAI1 writer's
-/// bounds) under the member ceiling `ceiling`.
 fn transported(attempt: &CaseAttempt, length: usize, ceiling: u64) -> Result<(), TransportError> {
     let bytes = vec![0_u8; length];
     let probe = CaseAttempt {
@@ -229,7 +198,6 @@ fn transported(attempt: &CaseAttempt, length: usize, ceiling: u64) -> Result<(),
     write_attempt(std::io::sink(), &probe)
 }
 
-/// The observation of an input and whether plugins/eval decoded a member.
 fn compute(attempt: &CaseAttempt, input: Option<&InputV1>) -> (ObservedV1, bool) {
     match input {
         None => (ObservedV1::NoInput, false),
@@ -243,7 +211,6 @@ fn compute(attempt: &CaseAttempt, input: Option<&InputV1>) -> (ObservedV1, bool)
     }
 }
 
-/// The refusal of the gate, if it refuses.
 fn refusal(gate: &GateV1, attempt: &CaseAttempt) -> Option<ObservedV1> {
     match gate {
         GateV1::Capability(capability) => {
@@ -257,7 +224,6 @@ fn refusal(gate: &GateV1, attempt: &CaseAttempt) -> Option<ObservedV1> {
     }
 }
 
-/// Run one sub-case: its gate, then its input.
 pub(super) fn run_subcase(subcase: &SubCaseV1, attempt: &CaseAttempt) -> RecordV1 {
     let (observed, decoded) = match &subcase.step {
         StepV1::EvaluatorOwned(kind) => (ObservedV1::EvaluatorOwned(kind), false),
@@ -277,7 +243,6 @@ pub(super) fn run_subcase(subcase: &SubCaseV1, attempt: &CaseAttempt) -> RecordV
     }
 }
 
-/// The output entry of one sub-case.
 fn entry(record: &RecordV1) -> Value {
     let id = record.id.as_str();
     match &record.observed {
@@ -312,8 +277,6 @@ fn entry(record: &RecordV1) -> Value {
     }
 }
 
-/// The output record of a `canonical-output` family: RFC 8785 JSON (every key is ASCII and
-/// `serde_json` orders object keys) followed by one LF byte, like the oracle.
 pub(super) fn output_record(case_id: &str, family: &str, records: &[RecordV1]) -> Vec<u8> {
     let record = json!({
         "case_id": case_id,
