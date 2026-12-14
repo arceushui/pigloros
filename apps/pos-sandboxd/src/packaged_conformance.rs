@@ -32,6 +32,7 @@
 
 mod execute;
 mod i13;
+mod plugin;
 mod stage;
 
 use std::ffi::OsString;
@@ -61,6 +62,10 @@ const EXECUTE_MODE: &str = "execute";
 const DESCRIBE_MODE: &str = "describe";
 /// The first argument that selects production endpoint recovery.
 const RECOVER_ENDPOINTS_MODE: &str = "recover-endpoints";
+/// The first argument that stages the hosted plugin-conformance corpus.
+const PLUGIN_STAGE_MODE: &str = "plugin-stage";
+/// The first argument that verifies a hosted plugin-conformance CNR1 report.
+const PLUGIN_VERIFY_REPORT_MODE: &str = "plugin-verify-report";
 
 /// The most attempts of one concurrent run.
 const MAX_ATTEMPTS: u8 = 8;
@@ -385,6 +390,8 @@ enum SynchronousMode {
     Execute,
     Describe,
     RecoverEndpoints,
+    PluginStage,
+    PluginVerifyReport,
 }
 
 impl Mode {
@@ -398,6 +405,14 @@ impl Mode {
             (
                 RECOVER_ENDPOINTS_MODE,
                 Self::Synchronous(SynchronousMode::RecoverEndpoints),
+            ),
+            (
+                PLUGIN_STAGE_MODE,
+                Self::Synchronous(SynchronousMode::PluginStage),
+            ),
+            (
+                PLUGIN_VERIFY_REPORT_MODE,
+                Self::Synchronous(SynchronousMode::PluginVerifyReport),
             ),
             ("terminal-i13", Self::TerminalI13),
         ]
@@ -431,6 +446,8 @@ impl SynchronousMode {
             Self::Execute => execute::run_execute(arguments, report),
             Self::Describe => execute::run_describe(arguments, report),
             Self::RecoverEndpoints => recover_endpoints(arguments),
+            Self::PluginStage => plugin::run_plugin_stage(arguments, control, report),
+            Self::PluginVerifyReport => plugin::run_plugin_verify_report(arguments, report),
         }
     }
 }

@@ -17,6 +17,16 @@ BINARY_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 ZERO_SHA256 = "0" * 64
 VALID_ARCHITECTURES = ("x86_64", "aarch64")
 REQUIRED_STORE_KEYS = ("vm", "toplevel", "kernel", "systemd", "qemu", "ddi", "collector")
+PLUGIN_FAMILIES = (
+    "positive",
+    "denied",
+    "malformed",
+    "resource-exhaustion",
+    "deletion-redaction",
+    "downgrade",
+    "independent-evaluation",
+)
+HOSTED_MODES = ("local", "air-gapped")
 
 
 class EvidenceError(ValueError):
@@ -232,6 +242,33 @@ def parse_binary_digests(name: str, text: str) -> dict[str, str]:
     return digests
 
 
+ASCII_UINT_RE = re.compile(r"^[0-9]+$")
+FAILURE_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9._:/-]+$")
+
+
+def check_hosted_report(mode: str, report_text: str, wall_ms_text: str) -> None:
+    if not ASCII_UINT_RE.match(wall_ms_text) or int(wall_ms_text) <= 0:
+        raise EvidenceError(f"invalid wall-ms-{mode}: {wall_ms_text!r}")
+    seen: dict[str, tuple[str, str]] = {}
+    for line in report_text.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            raise EvidenceError(f"malformed report-{mode}.tsv line: {line!r}")
+        case_id, outcome, observed = parts
+        if observed == ZERO_SHA256 or (
+            not SHA256_RE.match(observed) and not FAILURE_CODE_RE.match(observed)
+        ):
+            raise EvidenceError(f"invalid observed value in report-{mode}.tsv: {observed!r}")
+        if case_id in seen:
+            raise EvidenceError(f"duplicate case {case_id!r} in report-{mode}.tsv")
+        if outcome != "pass":
+            raise EvidenceError(f"case {case_id!r} did not pass in {mode}: {outcome!r}")
+        seen[case_id] = (outcome, observed)
+    expected_ids = {f"plugin-conformance-{family}" for family in PLUGIN_FAMILIES}
+    if set(seen.keys()) != expected_ids:
+        raise EvidenceError(f"report-{mode}.tsv missing expected families: {sorted(seen)!r}")
+
+
 def check_cleanup_record(text: str) -> None:
     entries: dict[str, str] = {}
     for line in text.splitlines():
@@ -308,6 +345,13 @@ def check_evidence(evidence_dir: pathlib.Path, architecture: str) -> None:
     guest_digests = parse_binary_digests("guest/binary-sha256.txt", read_text(guest / "binary-sha256.txt"))
     if host_digests != guest_digests:
         raise EvidenceError("host and guest DDI binary digests do not match")
+
+    for mode in HOSTED_MODES:
+        check_hosted_report(
+            mode,
+            read_text(guest / f"report-{mode}.tsv"),
+            read_single_line(guest / f"wall-ms-{mode}"),
+        )
 
 
 def main(argv: list[str]) -> int:

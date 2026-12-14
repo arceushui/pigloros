@@ -671,12 +671,21 @@ fn image_manifest(
     )
 }
 
-fn launch_policy(image_manifest: [u8; 32], limits: &[u64; LIMIT_COUNT]) -> TestResult<Vec<u8>> {
+fn launch_policy(
+    image_manifest: [u8; 32],
+    limits: &[u64; LIMIT_COUNT],
+    mode: u64,
+) -> TestResult<Vec<u8>> {
+    let mode_label = match mode {
+        0 => "local",
+        1 => "air-gapped",
+        _ => return Err("unsupported execution mode".into()),
+    };
     let unsigned = Value::Array(vec![
         Value::Text("LPS1".to_owned()),
         integer(1),
-        Value::Text("air-gapped".to_owned()),
-        integer(1),
+        Value::Text(mode_label.to_owned()),
+        integer(mode),
         digest(image_manifest),
         Value::Array(limit_values(limits)),
         Value::Array(Vec::new()),
@@ -857,18 +866,20 @@ pub(crate) fn admitted_state_with_provider_binary(
             limits: &StagedLimits::DEFAULT,
             syscalls: SyscallPolicy::Fixture,
             defect: ProviderDefect::None,
+            execution_mode: 1,
         },
     )
 }
 
 /// What a provider-binary fixture varies besides the image: the provider executable's bytes, the
-/// operating limits and the SCS1 allow-list.
+/// operating limits, the SCS1 allow-list, and the launch policy execution mode.
 #[derive(Clone, Copy)]
 pub(crate) struct ProviderFixture<'a> {
     pub(crate) binary: &'a [u8],
     pub(crate) limits: &'a StagedLimits,
     pub(crate) syscalls: SyscallPolicy,
     pub(crate) defect: ProviderDefect,
+    pub(crate) execution_mode: u64,
 }
 
 /// [`admitted_state_with_provider_binary`] with the broker hard caps and the
@@ -921,7 +932,7 @@ pub(crate) fn admitted_state_with_limits(
         &authority, root_image, executable, partitions, signing, salt, arguments,
     )?;
     let image_digest = signed_record_digest(&image)?;
-    let launch = launch_policy(image_digest, &limits.launch)?;
+    let launch = launch_policy(image_digest, &limits.launch, provider.execution_mode)?;
     let launch_digest = signed_record_digest(&launch)?;
     let policy = provider_policy(
         &authority,
@@ -1161,8 +1172,16 @@ pub(crate) fn root_selector_fixture_from_corpus(
 }
 
 pub(crate) fn execution_state(
+    state: InstalledSelectorState,
+    corpus: &crate::selector_test_support::Corpus,
+) -> TestResult<(EvaluationRequest, InstalledSelectorState)> {
+    execution_state_for_subject(state, corpus, false)
+}
+
+pub(crate) fn execution_state_for_subject(
     mut state: InstalledSelectorState,
     corpus: &crate::selector_test_support::Corpus,
+    bind_subject_to_sim1: bool,
 ) -> TestResult<(EvaluationRequest, InstalledSelectorState)> {
     let mut request = EvaluationRequest::from_canonical_cbor(&corpus.request)?;
     let object_identity = |kind| {
@@ -1174,9 +1193,13 @@ pub(crate) fn execution_state(
             .map(InstallationObject::identity)
             .ok_or("root selector fixture object missing")
     };
+    let sim1_digest = object_identity(9)?;
+    if bind_subject_to_sim1 {
+        request.subject_artifact_digest = sim1_digest;
+    }
     request.sandbox_requirement = Some(SandboxRequirement {
         lps1_digest: object_identity(8)?,
-        sim1_digest: object_identity(9)?,
+        sim1_digest,
         required_provider_capability: RequiredProviderCapability {
             capability_id: ROOT_SELECTOR_CAPABILITY.to_owned(),
             capability_version: 1,

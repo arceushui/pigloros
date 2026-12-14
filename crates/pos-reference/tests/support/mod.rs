@@ -59,6 +59,67 @@ pub fn trust_policy_operator_public_key_hex() -> String {
         .collect()
 }
 
+/// Sign a canonical `FED1` executor-declaration document with the fixture operator key.
+///
+/// # Errors
+/// Returns an error if CBOR encoding fails.
+pub fn sign_executor_declarations(
+    trust_policy_digest: [u8; 32],
+    sim1_digest: [u8; 32],
+    executors: &[FixtureExecutorV1],
+) -> TestResult<Vec<u8>> {
+    const SELF_DIGEST_DOMAIN: &[u8] = b"PiglorOS.FED1.self-digest.v1\0";
+    const OPERATOR_SIGNATURE_DOMAIN: &[u8] = b"PiglorOS.FED1.operator-signature.v1\0";
+
+    let executor_values = executors
+        .iter()
+        .map(|executor| {
+            Value::Array(vec![
+                Value::Text(executor.provider.provider_id.clone()),
+                Value::Text(executor.provider.contract_version.clone()),
+                Value::Integer(executor.provider.abi_major.into()),
+                Value::Integer(executor.provider.abi_minor.into()),
+                Value::Integer(executor.subject_adapter.code().into()),
+                Value::Array(
+                    executor
+                        .schema_digests
+                        .iter()
+                        .map(|digest| Value::Bytes(digest.to_vec()))
+                        .collect(),
+                ),
+                Value::Bytes(executor.implementation_digest.to_vec()),
+                Value::Array(
+                    executor
+                        .capability_ids
+                        .iter()
+                        .map(|cap| Value::Text(cap.clone()))
+                        .collect(),
+                ),
+            ])
+        })
+        .collect();
+    let unsigned_fields = vec![
+        Value::Text("FED1".to_owned()),
+        Value::Integer(1.into()),
+        Value::Bytes(trust_policy_digest.to_vec()),
+        Value::Bytes(sim1_digest.to_vec()),
+        Value::Array(executor_values),
+    ];
+    let unsigned_bytes = canonical(&Value::Array(unsigned_fields.clone()))?;
+    let mut self_hasher = blake3::Hasher::new();
+    self_hasher.update(SELF_DIGEST_DOMAIN);
+    self_hasher.update(&unsigned_bytes);
+    let self_digest = *self_hasher.finalize().as_bytes();
+    let mut message = Vec::with_capacity(OPERATOR_SIGNATURE_DOMAIN.len() + 32);
+    message.extend_from_slice(OPERATOR_SIGNATURE_DOMAIN);
+    message.extend_from_slice(&self_digest);
+    let signature = trust_policy_operator_signing_key().sign(&message);
+    let mut signed = unsigned_fields;
+    signed.push(Value::Bytes(self_digest.to_vec()));
+    signed.push(Value::Bytes(signature.to_bytes().to_vec()));
+    canonical(&Value::Array(signed))
+}
+
 /// The caller-pinned anchor that authenticates every corpus TPS1.
 ///
 /// # Errors
@@ -257,7 +318,11 @@ pub fn evaluator_evidence_rejects_corrupted_checksum() -> TestResult<()> {
     Ok(())
 }
 
-pub(crate) fn write_evaluator_package(directory: &Path, binary: &Path) -> TestResult<()> {
+/// Write a verified evaluator source archive, provenance JSON, and checksums for `binary`.
+///
+/// # Errors
+/// Returns an error if any archive or checksum file cannot be written.
+pub fn write_evaluator_package(directory: &Path, binary: &Path) -> TestResult<()> {
     fs::create_dir_all(directory.join("source"))?;
     fs::create_dir_all(directory.join("bin"))?;
     let source = source_archive("1111111111111111111111111111111111111111")?;
