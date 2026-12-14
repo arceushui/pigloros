@@ -5,7 +5,8 @@
 //! execute connection, charged before allocation, and takes ownership of the
 //! stream. The only factory, [`PreparedProviderExecution::admit`], consumes
 //! that source and reconstructs the selected case from the provider admission
-//! retained at runtime startup; only its held-image join opens SIC1. The
+//! retained at runtime startup; only its held-image join asks for a SIC1
+//! re-admission, served by a run that starts after the ask. The
 //! prepared state holds the exact policy, the lifecycle claim and the
 //! reservations before AGR1. Its private staging file is created before AGR1
 //! ([`StagingDirectory::create_input`]), then [`StagedInput::send_grant`]
