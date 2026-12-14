@@ -307,6 +307,9 @@ impl Destruction<'_, '_> {
         if todo.is_empty() {
             return Ok(());
         }
+        // Owner decision: the inventory scope is per identity. Only entries
+        // that name this identity can fail it, so one stray entry never blocks
+        // the other identities.
         Inventory::scan(self.lock)
             .or(Err(RETRY_LATER))
             .and_then(|inventory| {
@@ -421,6 +424,9 @@ impl Destruction<'_, '_> {
         act: impl FnOnce() -> Outcome<Vec<u8>>,
     ) -> Outcome {
         let request = self.request;
+        // Owner decision: the absent-at-start evidence is fixed by the
+        // identity and the kind, not by the listing or the ledger bytes, so a
+        // resumed run records what the first run would have.
         let absent_evidence =
             absent_at_start_evidence(self.owner_id(), self.epoch(), kind_text(kind));
         plan(rows, observed).and_then(|plan| {
