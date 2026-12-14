@@ -676,6 +676,95 @@ mod tests {
     }
 
     #[test]
+    fn rejects_stage_io_export_and_parse_errors() -> TestResult {
+        let dir = fixtures_dir();
+        let temp = tempfile::tempdir()?;
+        let dummy = temp.path().join("dummy");
+        fs::write(&dummy, b"payload")?;
+        let export_dir = temp.path().join("exports");
+        fs::create_dir(&export_dir)?;
+        let exe = std::env::current_exe()?;
+        let sim1 = [0x55; 32];
+        let args = vec![
+            dummy.clone().into_os_string(),
+            dummy.clone().into_os_string(),
+            OsString::from("desc"),
+            dummy.clone().into_os_string(),
+            dummy.into_os_string(),
+            OsString::from("runtime.ed25519"),
+            exe.clone().into_os_string(),
+            exe.into_os_string(),
+            dir.into_os_string(),
+            OsString::from("0"),
+            export_dir.into_os_string(),
+        ];
+
+        // Exercise hold(FailingIo) with a working writer and write_plugin_exports error.
+        let hold_fail =
+            run_plugin_stage_with(&args, FailingIo, &mut Vec::new(), |_, _, corpus, _| {
+                let mut eval =
+                    EvaluationRequest::from_canonical_cbor(&corpus.request).map_err(display_err)?;
+                eval.request_id[14..].copy_from_slice(&0_u16.to_be_bytes());
+                eval.sandbox_requirement = Some(sample_requirement(sim1));
+                eval.output_capability.capability_digest = eval
+                    .expected_output_capability_digest()
+                    .map_err(display_err)?;
+                eval.request_digest = eval.digest().map_err(display_err)?;
+                Ok(((), PathBuf::from("/provider"), eval))
+            });
+        assert!(hold_fail.is_err());
+
+        let mut bad_export_args = args.clone();
+        bad_export_args[10] = temp.path().join("no-such-export-dir").into_os_string();
+        assert!(run_plugin_stage_with(
+            &bad_export_args,
+            &b""[..],
+            &mut Vec::new(),
+            |_, _, c, _| {
+                let mut eval =
+                    EvaluationRequest::from_canonical_cbor(&c.request).map_err(display_err)?;
+                eval.request_id[14..].copy_from_slice(&0_u16.to_be_bytes());
+                eval.sandbox_requirement = Some(sample_requirement(sim1));
+                eval.output_capability.capability_digest = eval
+                    .expected_output_capability_digest()
+                    .map_err(display_err)?;
+                eval.request_digest = eval.digest().map_err(display_err)?;
+                Ok(((), PathBuf::from("/provider"), eval))
+            }
+        )
+        .is_err());
+
+        let mut bad_img_args = args.clone();
+        bad_img_args[0] = temp.path().join("no-such-img").into_os_string();
+        assert!(
+            run_plugin_stage_with(&bad_img_args, &b""[..], &mut Vec::new(), |_, _, _, _| {
+                Err::<((), PathBuf, EvaluationRequest), _>(stage_err("unused"))
+            })
+            .is_err()
+        );
+
+        let mut bad_fix_args = args.clone();
+        bad_fix_args[8] = temp.path().join("no-such-fix").into_os_string();
+        assert!(
+            run_plugin_stage_with(&bad_fix_args, &b""[..], &mut Vec::new(), |_, _, _, _| {
+                Err::<((), PathBuf, EvaluationRequest), _>(stage_err("unused"))
+            })
+            .is_err()
+        );
+
+        let mut bad_desc_args = args.clone();
+        bad_desc_args[2] = OsString::from_vec(vec![0xff]);
+        assert!(StageArgs::parse(&bad_desc_args).is_err());
+        let mut bad_key_args = args.clone();
+        bad_key_args[5] = OsString::from_vec(vec![0xff]);
+        assert!(StageArgs::parse(&bad_key_args).is_err());
+        let mut bad_mode_args = args;
+        bad_mode_args[9] = OsString::from("9");
+        assert!(StageArgs::parse(&bad_mode_args).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn mode_selection_argument_and_io_errors() -> TestResult {
         assert_eq!(
             Mode::select(&[OsString::from("plugin-stage")]),
@@ -731,13 +820,114 @@ mod tests {
             auxiliary: BTreeMap::from([("positive".to_owned(), Vec::new())]),
         };
         assert!(load_family(temp.path(), &empty_doc, "positive").is_err());
+        assert!(load_family(temp.path(), &empty_doc, "missing").is_err());
+
+        let mut no_schema = ProviderDoc {
+            provider_id: "p".to_owned(),
+            contract_version: "1.0.0".to_owned(),
+            abi_major: 0,
+            abi_minor: 0,
+            schemas: BTreeMap::new(),
+            fixture_contracts: empty_doc.fixture_contracts,
+            auxiliary: BTreeMap::new(),
+        };
+        assert!(load_family(temp.path(), &no_schema, "positive").is_err());
+        no_schema
+            .schemas
+            .insert("positive".to_owned(), "s".to_owned());
+        assert!(load_family(temp.path(), &no_schema, "positive").is_err());
+        no_schema.auxiliary.insert(
+            "positive".to_owned(),
+            vec![AuxDoc {
+                path: "a".to_owned(),
+            }],
+        );
+        assert!(load_family(temp.path(), &no_schema, "positive").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_json_and_export_errors() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let no_schema = ProviderDoc {
+            provider_id: "p".to_owned(),
+            contract_version: "1.0.0".to_owned(),
+            abi_major: 0,
+            abi_minor: 0,
+            schemas: BTreeMap::from([("positive".to_owned(), "s".to_owned())]),
+            fixture_contracts: BTreeMap::from([(
+                "positive".to_owned(),
+                ContractDoc {
+                    deterministic_budget: BudgetDoc {
+                        memory_bytes: 1,
+                        cpu_fuel: 1,
+                        host_calls: 1,
+                        event_count: 1,
+                        output_bytes: 1,
+                        storage_bytes: 1,
+                        execution_steps: 1,
+                        simulation_time_ns: 1,
+                    },
+                    watchdog_ms: 1,
+                    minimum_capability_ids: Vec::new(),
+                },
+            )]),
+            auxiliary: BTreeMap::from([(
+                "positive".to_owned(),
+                vec![AuxDoc {
+                    path: "a".to_owned(),
+                }],
+            )]),
+        };
+
+        // Exercise invalid oracle JSON in load_family and invalid provider.json in load_plugin_fixtures.
+        let bad_root = temp.path().join("bad-root");
+        fs::create_dir_all(bad_root.join("providers/plugin-conformance"))?;
+        fs::write(
+            bad_root.join("providers/plugin-conformance/provider.json"),
+            b"not-json",
+        )?;
+        assert!(load_plugin_fixtures(&bad_root).is_err());
+        fs::create_dir_all(bad_root.join("inputs/plugin-conformance"))?;
+        fs::create_dir_all(bad_root.join("expected/plugin-conformance"))?;
+        fs::create_dir_all(bad_root.join("oracles/plugin-conformance"))?;
+        fs::write(bad_root.join("s"), b"{}")?;
+        fs::write(bad_root.join("a"), b"aux")?;
+        fs::write(
+            bad_root.join("inputs/plugin-conformance/positive.json"),
+            b"{}",
+        )?;
+        fs::write(
+            bad_root.join("expected/plugin-conformance/positive.json"),
+            b"{}",
+        )?;
+        fs::write(
+            bad_root.join("oracles/plugin-conformance/positive.json"),
+            b"bad-json",
+        )?;
+        assert!(load_family(&bad_root, &no_schema, "positive").is_err());
 
         let fixtures = load_plugin_fixtures(&fixtures_dir())?;
         let corpus =
             real_provider_corpus(&fixtures, 4, SubjectAdapterKind::PublicPluginProtocol, 0)?;
-        let evaluation = EvaluationRequest::from_canonical_cbor(&corpus.request)?;
+        let mut evaluation = EvaluationRequest::from_canonical_cbor(&corpus.request)?;
         let exe = std::env::current_exe()?;
         assert!(write_plugin_exports(temp.path(), &exe, &corpus, &evaluation, &fixtures).is_err());
+        // Missing export_dir and invalid evaluation CBOR in write_plugin_exports.
+        evaluation.sandbox_requirement = Some(sample_requirement([0x55; 32]));
+        assert!(write_plugin_exports(temp.path(), &exe, &corpus, &evaluation, &fixtures).is_err());
+        evaluation.request_id[14..].copy_from_slice(&0_u16.to_be_bytes());
+        evaluation.output_capability.capability_digest =
+            evaluation.expected_output_capability_digest()?;
+        evaluation.request_digest = evaluation.digest()?;
+        assert!(write_plugin_exports(
+            &temp.path().join("no-dir"),
+            &exe,
+            &corpus,
+            &evaluation,
+            &fixtures
+        )
+        .is_err());
         Ok(())
     }
 
@@ -778,14 +968,41 @@ mod tests {
         );
         assert!(run_plugin_verify_report(
             &[
+                temp.path().join("missing-report.cbor").into_os_string(),
+                dir.clone().into_os_string(),
+                OsString::from("0"),
+            ],
+            &mut Vec::new()
+        )
+        .is_err());
+        assert!(run_plugin_verify_report(
+            &[
                 report_path.into_os_string(),
-                dir.into_os_string(),
+                dir.clone().into_os_string(),
                 OsString::from("bad-mode"),
             ],
             &mut Vec::new()
         )
         .is_err());
         assert!(verify_plugin_report_bytes(&bytes, temp.path(), 0, &mut Vec::new()).is_err());
+
+        // Exercise invalid oracle JSON and missing code_id in verify_plugin_report_bytes.
+        let bad_oracles = temp.path().join("bad-oracles");
+        fs::create_dir_all(bad_oracles.join("oracles/plugin-conformance"))?;
+        fs::write(
+            bad_oracles.join("oracles/plugin-conformance/positive.json"),
+            b"not-json",
+        )?;
+        assert!(verify_plugin_report_bytes(&bytes, &bad_oracles, 0, &mut Vec::new()).is_err());
+        fs::copy(
+            dir.join("oracles/plugin-conformance/positive.json"),
+            bad_oracles.join("oracles/plugin-conformance/positive.json"),
+        )?;
+        fs::write(
+            bad_oracles.join("oracles/plugin-conformance/denied.json"),
+            br#"{"oracle":{"kind":"namespaced-failure"}}"#,
+        )?;
+        assert!(verify_plugin_report_bytes(&bytes, &bad_oracles, 0, &mut Vec::new()).is_err());
         Ok(())
     }
 
