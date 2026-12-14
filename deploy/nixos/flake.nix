@@ -26,14 +26,29 @@
           ];
         };
 
+      pluginConformanceGuest =
+        system:
+        lib.nixosSystem {
+          modules = [
+            self.nixosModules.mountfsd-activation
+            ./plugin-conformance/guest.nix
+            { nixpkgs.hostPlatform = system; }
+          ];
+        };
+
       guests = lib.mapAttrs (_: evidenceGuest) architectures;
+      pluginGuests = lib.mapAttrs (_: pluginConformanceGuest) architectures;
     in
     {
       nixosModules.mountfsd-activation = ./modules/mountfsd-activation.nix;
 
-      nixosConfigurations = lib.mapAttrs' (
-        architecture: guest: lib.nameValuePair "qemu-evidence-${architecture}" guest
-      ) guests;
+      nixosConfigurations =
+        (lib.mapAttrs' (
+          architecture: guest: lib.nameValuePair "qemu-evidence-${architecture}" guest
+        ) guests)
+        // (lib.mapAttrs' (
+          architecture: guest: lib.nameValuePair "plugin-conformance-${architecture}" guest
+        ) pluginGuests);
 
       # The store identities that scripts/qemu-closure-evidence.sh records.
       qemuEvidence = lib.mapAttrs (
@@ -58,5 +73,26 @@
           images = "${config.system.build.piglorQemuEvidenceImages}";
         }
       ) guests;
+
+      pluginConformance = lib.mapAttrs (
+        _: guest:
+        let
+          inherit (guest) config;
+        in
+        {
+          vm = "${config.system.build.piglorPluginConformanceVm}";
+          toplevel = "${config.system.build.toplevel}";
+          kernel = "${config.boot.kernelPackages.kernel}";
+          systemd = "${config.systemd.package}";
+          qemu = "${config.virtualisation.qemu.package}";
+          ddi = "${config.system.build.piglorPluginConformanceDdi}";
+          adapter = "${config.system.build.piglorPluginConformanceAdapter}";
+          worker = "${config.system.build.piglorPluginConformanceWorker}";
+          sandboxd = "${config.system.build.piglorPluginConformanceSandboxd}";
+          rootSelector = "${config.system.build.piglorPluginConformanceRootSelector}";
+          evaluator = "${config.system.build.piglorPluginConformanceEvaluator}";
+          collector = "${config.system.build.piglorPluginConformanceCollector}";
+        }
+      ) pluginGuests;
     };
 }
