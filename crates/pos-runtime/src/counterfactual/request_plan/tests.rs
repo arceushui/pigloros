@@ -14,17 +14,18 @@ use crate::scenario_room::hex;
 type TestResult = Result<(), Box<dyn Error>>;
 
 const SAFE_MAX: i64 = 9_007_199_254_740_991;
+const HORIZON_TEN: NonZeroU16 = NonZeroU16::MIN.saturating_add(9);
 
-const PLAN_DIGEST: &str = "5a9fad8e7a03cc72dea7846ba328fcb689bd650371e279332d86178a65a39625";
-const FORK_PROVENANCE: &str = "96df3075ae742c1fb4c4f070e5a1233d459793d7179f0c576ca3eefdc573ce95";
+const PLAN_DIGEST: &str = "33692d23472404e652ea23b4f37ec6eb76e3e2d27d8ebc257f9c614764e6a69f";
+const FORK_PROVENANCE: &str = "ff7425f4f199b2d078882eb0f50f1a3c83b5214c5d6606f6466389412baac170";
 const INT1_0: &str = concat!(
     "9064494e543101500b6de278e96ac2042dcb5be4a8b90ae107781a3031485a5a",
     "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a426570726963650058208f71",
     "3857c6a8281ded0f9adaa4a2f5f23fe9f9d8581f70e8ca7f1569087f87de0500",
     "6b7072696e636970616c2d376b666f726b2e637265617465182a582077777777",
     "7777777777777777777777777777777777777777777777777777777774676174",
-    "657761792d696e74657276656e74696f6e58202bfa8a56f0c3b054a1ed3fc802",
-    "3bba36bc1dc9dd41ac8b316a955ecd6ef92f09",
+    "657761792d696e74657276656e74696f6e5820dbb2ed46530a8b3d7e48f6ee15",
+    "da00852de07606e8c1b6a76f0a6e5479ece66a",
 );
 const INT1_1: &str = concat!(
     "9064494e54310150856a827e6780ac12f0034878ebc242d407781a3031485a5a",
@@ -32,8 +33,8 @@ const INT1_1: &str = concat!(
     "1de0df87fca7862a67d8529ec3f7f5e51de5f3a1c03ec0e2ce367fc2524e0501",
     "6b7072696e636970616c2d376b666f726b2e637265617465182a582077777777",
     "7777777777777777777777777777777777777777777777777777777767626563",
-    "6175736558201ad2758409797499bf02a8275fa1c84f4d5820b192b424b8783e",
-    "e21402934935",
+    "617573655820ce1fe07db3e2035c9af446f3656154f58b8eaaceff9665caf784",
+    "3a6a1894ce5c",
 );
 const INT1_2: &str = concat!(
     "9064494e5431015089cb85785d00bdd3e4c536fc86ff99be08781a3031485a5a",
@@ -41,8 +42,8 @@ const INT1_2: &str = concat!(
     "d5f4d07887c4f201e3e3672d3a1d622a316ff6172747ca9100b78a5907006b70",
     "72696e636970616c2d376b666f726b2e637265617465182a5820777777777777",
     "7777777777777777777777777777777777777777777777777777746761746577",
-    "61792d696e74657276656e74696f6e5820d342381e33f7bc8f7d8860f5baae74",
-    "5e48f9dee9aad5cbaabafc6e49c8273ed5",
+    "61792d696e74657276656e74696f6e5820ada65e7557d6d2c4e66d4e5f6bfc33",
+    "28d0ea847e22b60b0cd2fee2af47c19a9f",
 );
 
 const fn claim_event_id() -> EventId {
@@ -134,10 +135,6 @@ fn bindings() -> PlanBindingsV1 {
     }
 }
 
-fn horizon(ticks: u16) -> NonZeroU16 {
-    NonZeroU16::try_from(ticks).unwrap_or(NonZeroU16::MIN)
-}
-
 fn descriptor(schema_id: u32, seed: u8) -> FrozenArtifactDescriptorV1 {
     FrozenArtifactDescriptorV1 {
         schema_id,
@@ -152,7 +149,7 @@ fn plan_of(
     items: &[RequestedInterventionV1],
 ) -> Result<CounterfactualPlanV1, DerivationErrorV1> {
     derive_interventions_v1(&origin(), items)
-        .and_then(|interventions| derive_plan_v1(bindings, horizon(10), interventions))
+        .and_then(|interventions| derive_plan_v1(bindings, HORIZON_TEN, interventions))
 }
 
 #[test]
@@ -335,19 +332,19 @@ fn the_horizon_may_not_pass_the_room_maximum() {
 #[test]
 fn the_horizon_tick_cannot_overflow() {
     assert_eq!(
-        tick_window(u64::MAX - 5, horizon(10), 100),
+        tick_window(u64::MAX - 5, HORIZON_TEN, 100),
         Err(DerivationErrorV1::HorizonOverflow)
     );
     assert_eq!(
-        tick_window(u64::MAX - 10, horizon(10), 100),
+        tick_window(u64::MAX - 10, HORIZON_TEN, 100),
         Err(DerivationErrorV1::HorizonBeyondRoom)
     );
 }
 
 #[test]
 fn the_window_is_the_ticks_after_the_cut() {
-    assert_eq!(tick_window(4, horizon(10), 100), Ok((5, 14)));
-    assert_eq!(tick_window(0, horizon(1), 1), Ok((1, 1)));
+    assert_eq!(tick_window(4, HORIZON_TEN, 100), Ok((5, 14)));
+    assert_eq!(tick_window(0, NonZeroU16::MIN, 1), Ok((1, 1)));
 }
 
 #[test]

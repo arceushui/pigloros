@@ -20,6 +20,7 @@ use pos_core::EventId;
 use ulid::Ulid;
 
 use crate::community_plugin_host::cbor;
+use crate::scenario_room::hex;
 
 /// The rationale recorded for an Intervention that carries none.
 pub const DEFAULT_RATIONALE_V1: &str = "gateway-intervention";
@@ -178,6 +179,14 @@ impl ForkProvenanceRecordV1 {
     }
 
     /// The digest a Fork reports as its provenance.
+    ///
+    /// The hashed bytes are the domain, then one flat canonical CBOR array of nine
+    /// items in this order: the descriptor hash, the parent logical head sequence,
+    /// the parent logical head digest, the Tick boundary sequence, the scheduler
+    /// seed, the Plugin composition hash, the correlation ID, the plan digest and
+    /// the claim Event ID. Sequences are unsigned integers, digests, the seed and
+    /// the correlation ID are lowercase hex text, and the claim Event ID is its
+    /// ULID text.
     #[must_use]
     pub fn digest(
         &self,
@@ -186,23 +195,17 @@ impl ForkProvenanceRecordV1 {
         claim_event_id: EventId,
     ) -> [u8; 32] {
         let mut out = FORK_PROVENANCE_DOMAIN.to_vec();
-        cbor::array(&mut out, 4);
-        self.write(&mut out);
-        cbor::bytes(&mut out, correlation_id);
-        cbor::bytes(&mut out, plan_digest);
-        cbor::bytes(&mut out, &claim_event_id.inner().to_bytes());
+        cbor::array(&mut out, 9);
+        cbor::text(&mut out, &hex(&self.descriptor_hash));
+        cbor::unsigned(&mut out, self.parent_logical_head_seq);
+        cbor::text(&mut out, &hex(&self.parent_logical_head_digest));
+        cbor::unsigned(&mut out, self.tick_boundary_seq);
+        cbor::text(&mut out, &hex(&self.scheduler_seed));
+        cbor::text(&mut out, &hex(&self.plugin_composition_hash));
+        cbor::text(&mut out, &hex(correlation_id));
+        cbor::text(&mut out, &hex(plan_digest));
+        cbor::text(&mut out, &claim_event_id.to_string());
         *blake3::hash(&out).as_bytes()
-    }
-
-    fn write(&self, out: &mut Vec<u8>) {
-        cbor::array(out, 5);
-        cbor::bytes(out, &self.descriptor_hash);
-        cbor::array(out, 2);
-        cbor::unsigned(out, self.parent_logical_head_seq);
-        cbor::bytes(out, &self.parent_logical_head_digest);
-        cbor::unsigned(out, self.tick_boundary_seq);
-        cbor::bytes(out, &self.scheduler_seed);
-        cbor::bytes(out, &self.plugin_composition_hash);
     }
 }
 
@@ -213,7 +216,9 @@ pub fn intervention_value_cbor_v1(value_micro: i64) -> Vec<u8> {
     let major = u8::from(value_micro < 0) * CBOR_NEGATIVE_MAJOR;
     let mut out = Vec::new();
     cbor::unsigned(&mut out, argument);
-    out.first_mut().into_iter().for_each(|head| *head |= major);
+    out.first_mut()
+        .into_iter()
+        .for_each(|head| *head = head.wrapping_add(major));
     out
 }
 
@@ -365,7 +370,7 @@ fn intervention_id(claim_event_id: EventId, member: u8, index: u16) -> [u8; 16] 
 fn intervention_provenance_digest(origin: &InterventionOriginV1, index: u16) -> [u8; 32] {
     let mut out = INTERVENTION_PROVENANCE_DOMAIN.to_vec();
     cbor::array(&mut out, 6);
-    cbor::bytes(&mut out, &origin.claim_event_id.inner().to_bytes());
+    cbor::text(&mut out, &origin.claim_event_id.to_string());
     cbor::unsigned(&mut out, u64::from(origin.member));
     cbor::unsigned(&mut out, u64::from(index));
     cbor::text(&mut out, &origin.principal_id);
@@ -374,7 +379,7 @@ fn intervention_provenance_digest(origin: &InterventionOriginV1, index: u16) -> 
     origin
         .consent_refs
         .iter()
-        .for_each(|reference| cbor::bytes(&mut out, &reference.to_bytes()));
+        .for_each(|reference| cbor::text(&mut out, &reference.to_string()));
     *blake3::hash(&out).as_bytes()
 }
 
