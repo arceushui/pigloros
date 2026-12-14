@@ -1,30 +1,18 @@
-//! Lifting of guest return values into validated host types.
-//!
-//! Wasmtime lifts a guest return into a dynamic `Val` that follows the
-//! export's declared type. These helpers turn it into host types and fail
-//! closed: a value of the wrong shape, length, encoding or order is
-//! `InvalidGuestOutput`, and a count or size bound is `OutputLimitExceeded`.
-
 use pos_crypto::plugin_execution::is_valid_id_v1;
 use pos_runtime::community_plugin_host::{
     CommunityPluginHostErrorV1, FieldRefV1, GuestPluginErrorV1, GuestReturnV1, PluginErrorCodeV1,
 };
 use wasmtime::component::Val;
 
-/// A lifted value or the closed error that ends the invocation.
 pub(crate) type Lifted<T> = Result<T, CommunityPluginHostErrorV1>;
 
-/// A guest value of the wrong shape, length, encoding or order.
 pub(crate) const INVALID: CommunityPluginHostErrorV1 =
     CommunityPluginHostErrorV1::InvalidGuestOutput;
-/// A guest value beyond a count or size bound.
 pub(crate) const LIMIT: CommunityPluginHostErrorV1 =
     CommunityPluginHostErrorV1::OutputLimitExceeded;
 
-/// WIT bound on a `canonical-coordinate`, in bytes.
 const MAX_COORDINATE_BYTES: usize = 128;
 
-/// `Ok(())` when `condition` holds, otherwise `error`.
 pub(crate) const fn ensure(condition: bool, error: CommunityPluginHostErrorV1) -> Lifted<()> {
     if condition {
         Ok(())
@@ -33,7 +21,6 @@ pub(crate) const fn ensure(condition: bool, error: CommunityPluginHostErrorV1) -
     }
 }
 
-/// Lift `result<T, plugin-error>`, lifting the `ok` payload with `ok`.
 pub(crate) fn guest_return<T>(
     value: &Val,
     ok: impl FnOnce(&Val) -> Lifted<T>,
@@ -45,7 +32,6 @@ pub(crate) fn guest_return<T>(
     }
 }
 
-/// The field values of a record with exactly `N` fields, in WIT order.
 pub(crate) fn fields<const N: usize>(value: &Val) -> Lifted<[&Val; N]> {
     let Val::Record(fields) = value else {
         return Err(INVALID);
@@ -58,7 +44,6 @@ pub(crate) fn fields<const N: usize>(value: &Val) -> Lifted<[&Val; N]> {
         .map_err(|_| INVALID)
 }
 
-/// The items of a list.
 pub(crate) fn list(value: &Val) -> Lifted<&[Val]> {
     match value {
         Val::List(items) => Ok(items),
@@ -66,7 +51,6 @@ pub(crate) fn list(value: &Val) -> Lifted<&[Val]> {
     }
 }
 
-/// The bytes of a `list<u8>`.
 pub(crate) fn bytes(value: &Val) -> Lifted<Vec<u8>> {
     list(value)?
         .iter()
@@ -77,40 +61,32 @@ pub(crate) fn bytes(value: &Val) -> Lifted<Vec<u8>> {
         .collect()
 }
 
-/// A `list<u8>` of exactly `N` bytes.
 pub(crate) fn fixed<const N: usize>(value: &Val) -> Lifted<[u8; N]> {
     <[u8; N]>::try_from(bytes(value)?).map_err(|_| INVALID)
 }
 
-/// A `digest32` of exactly 32 bytes.
 pub(crate) fn digest(value: &Val) -> Lifted<[u8; 32]> {
     let [inner] = fields(value)?;
     fixed(inner)
 }
 
-/// A `bounded-text` that is valid UTF-8.
 pub(crate) fn text(value: &Val) -> Lifted<String> {
     let [inner] = fields(value)?;
     String::from_utf8(bytes(inner)?).map_err(|_| INVALID)
 }
 
-/// A `bounded-text` that is an ADR-061 ID.
 pub(crate) fn id(value: &Val) -> Lifted<String> {
     let text = text(value)?;
     ensure(is_valid_id_v1(&text), INVALID)?;
     Ok(text)
 }
 
-// The engine supports only targets whose `usize` fits in a `u64`, so
-// [`widen`] is lossless.
 const _: () = assert!(usize::BITS <= u64::BITS);
 
-/// A byte or element count as a `u64`; lossless on every supported target.
 pub(crate) const fn widen(count: usize) -> u64 {
     count as u64
 }
 
-/// A `u16`.
 pub(crate) const fn u16_value(value: &Val) -> Lifted<u16> {
     match value {
         Val::U16(number) => Ok(*number),
@@ -118,7 +94,6 @@ pub(crate) const fn u16_value(value: &Val) -> Lifted<u16> {
     }
 }
 
-/// A `u32`.
 pub(crate) const fn u32_value(value: &Val) -> Lifted<u32> {
     match value {
         Val::U32(number) => Ok(*number),
@@ -126,7 +101,6 @@ pub(crate) const fn u32_value(value: &Val) -> Lifted<u32> {
     }
 }
 
-/// A `list<digest32>` in strictly increasing order, without duplicates.
 pub(crate) fn ordered_digests(value: &Val) -> Lifted<Vec<[u8; 32]>> {
     let digests = list(value)?
         .iter()
@@ -136,17 +110,14 @@ pub(crate) fn ordered_digests(value: &Val) -> Lifted<Vec<[u8; 32]>> {
     Ok(digests)
 }
 
-/// Whether every item is strictly greater than the one before it.
 pub(crate) fn strictly_increasing<T: Ord>(items: &[T]) -> bool {
     items.windows(2).all(|pair| pair[0] < pair[1])
 }
 
-/// `OutputLimitExceeded` unless `count <= limit`.
 pub(crate) const fn within(count: usize, limit: u64) -> Lifted<()> {
     ensure(widen(count) <= limit, LIMIT)
 }
 
-/// A `plugin-error`.
 fn plugin_error(value: &Val) -> Lifted<GuestPluginErrorV1> {
     let [code, coordinate, related] = fields(value)?;
     Ok(GuestPluginErrorV1 {
@@ -156,7 +127,6 @@ fn plugin_error(value: &Val) -> Lifted<GuestPluginErrorV1> {
     })
 }
 
-/// A `plugin-error-code`.
 fn error_code(value: &Val) -> Lifted<PluginErrorCodeV1> {
     let Val::Variant(case, payload) = value else {
         return Err(INVALID);
@@ -188,7 +158,6 @@ fn error_code(value: &Val) -> Lifted<PluginErrorCodeV1> {
     }
 }
 
-/// A `field-ref`.
 fn field_ref(value: &Val) -> Lifted<FieldRefV1> {
     let [schema_id, field_ordinal] = fields(value)?;
     Ok(FieldRefV1 {
@@ -197,7 +166,6 @@ fn field_ref(value: &Val) -> Lifted<FieldRefV1> {
     })
 }
 
-/// An `option<T>` lifted with `lift`.
 fn optional<T>(value: &Val, lift: impl FnOnce(&Val) -> Lifted<T>) -> Lifted<Option<T>> {
     match value {
         Val::Option(inner) => inner.as_deref().map(lift).transpose(),
@@ -205,7 +173,6 @@ fn optional<T>(value: &Val, lift: impl FnOnce(&Val) -> Lifted<T>) -> Lifted<Opti
     }
 }
 
-/// A `canonical-coordinate` of at most 128 bytes.
 fn coordinate_bytes(value: &Val) -> Lifted<Vec<u8>> {
     let coordinate = bytes(value)?;
     ensure(coordinate.len() <= MAX_COORDINATE_BYTES, INVALID)?;
