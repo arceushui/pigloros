@@ -19,9 +19,7 @@ use crate::{
         SandboxPayloadChunk, SelfDigested, TransferRecord, Verified,
     },
     selector::{
-        installation::{
-            authority::AdmittedSelectorProvider, InstalledSelectorState, PositionalReader,
-        },
+        installation::{authority::AdmittedSelectorProvider, PositionalReader},
         InstallationError,
     },
     selector_protocol::execute_request_for_case,
@@ -674,22 +672,23 @@ const fn join_fault(fault: JoinFault) -> StagingError {
     }
 }
 
-/// The held-image join against the current installation: its SIC1 open,
-/// installation digest, authority and retained image.
+/// The held-image join against the current installation: its SIC1
+/// re-admission (installation digest and authority), then the retained image.
 fn joined(snapshot: &ProviderImageSnapshot) -> Result<HeldImageAdmission<'_>, StagingError> {
     snapshot
-        .join_current(InstalledSelectorState::open(), SystemTime::now)
+        .join_current(snapshot.admitted.current(), SystemTime::now)
         .map_err(join_fault)
 }
 
 /// R11 Amendment 1 §7.5 rows 7 to 7b, in order: the case from the retained
 /// installation and the complete SPX1 equality; the supported mode; the
-/// retained, then the current authority through the one SIC1 open; the
-/// image and binary identity; then the launch policy and the commitment.
+/// retained, then the current authority through the one SIC1 re-admission
+/// `current` asks for; the image and binary identity; then the launch policy
+/// and the commitment.
 fn reconstruct(
     (evaluation, request): (&[u8], &[u8]),
     installation: &Arc<AdmittedSelectorProvider>,
-    open: impl FnOnce() -> Result<InstalledSelectorState, InstallationError>,
+    current: impl FnOnce() -> Result<Arc<AdmittedSelectorProvider>, InstallationError>,
 ) -> Result<Reconstructed, StagingError> {
     let evaluation = EvaluationRequest::from_canonical_cbor(evaluation).map_err(invalid)?;
     let request = SandboxExecuteRequest::from_canonical_cbor(request).map_err(invalid)?;
@@ -712,7 +711,7 @@ fn reconstruct(
     {
         return Err(StagingError::InvalidSource);
     }
-    let authority = ProviderImageSnapshot::join_authority(installation, &request, open())?;
+    let authority = ProviderImageSnapshot::join_authority(installation, &request, current)?;
     let snapshot =
         ProviderImageSnapshot::checked(Arc::clone(installation), request, SystemTime::now)
             .map_err(snapshot_fault)?;
@@ -878,8 +877,9 @@ impl<C> PreparedProviderExecution<C> {
     /// In the order of R11 Amendment 1 §7.5 it independently decodes both
     /// records again and reconstructs the case from the retained
     /// `installation` without reopening SIC1; joins the request to the
-    /// current installation through the one SIC1 open (pending SIR1,
-    /// installation digest, authority); checks the image and binary identity;
+    /// current installation through the one SIC1 re-admission it asks for
+    /// (pending SIR1, installation digest, authority), served by a run that
+    /// started after the ask; checks the image and binary identity;
     /// admits the launch policy and derives the commitment. Then `claim` takes the
     /// caller's lifecycle claim (port step A), and the deadlines, the clock,
     /// the connection identity, the premature bytes, the policy-bound
@@ -899,7 +899,7 @@ impl<C> PreparedProviderExecution<C> {
             source,
             ledger,
             installation,
-            InstalledSelectorState::open,
+            || installation.current(),
             claim,
         )
     }
@@ -908,7 +908,7 @@ impl<C> PreparedProviderExecution<C> {
         source: ExecuteSource,
         ledger: &StagingLedger,
         installation: &Arc<AdmittedSelectorProvider>,
-        open: impl FnOnce() -> Result<InstalledSelectorState, InstallationError>,
+        current: impl FnOnce() -> Result<Arc<AdmittedSelectorProvider>, InstallationError>,
         claim: impl FnOnce(&SandboxExecuteRequest) -> Result<C, E>,
     ) -> Result<Self, Box<ExecuteRefusal<E>>> {
         let ExecuteSource {
@@ -922,7 +922,7 @@ impl<C> PreparedProviderExecution<C> {
             clock,
             connection,
         } = source;
-        let admitted = reconstruct((&evaluation.bytes, &request.bytes), installation, open)
+        let admitted = reconstruct((&evaluation.bytes, &request.bytes), installation, current)
             .map_err(RefusalCause::Staging)
             .and_then(|checked| {
                 claim(checked.snapshot.request())
@@ -1423,6 +1423,7 @@ mod tests {
     use crate::evaluator_protocol::encode;
     use crate::provider_admission::execution::{StagingDirectory, StagingLimits, StagingUsage};
     use crate::provider_admission::test_support::StagedInstallation;
+    use crate::selector::installation::InstalledSelectorState;
     use ciborium::value::Value;
     use std::convert::Infallible;
     use std::fmt::Debug;
@@ -2138,20 +2139,20 @@ mod tests {
         let ledger = StagingLedger::new(LARGE);
         let (source, mut selector) = source_pair(&staged, &ledger, &installation)?;
         let started = source.deadlines.initial;
-        let mut opened = 0;
+        let mut asked = 0;
         let prepared = ok(PreparedProviderExecution::admit_with(
             source,
             &ledger,
             &installation,
             || {
-                opened += 1;
-                InstalledSelectorState::open()
+                asked += 1;
+                installation.current()
             },
             |_| Ok::<(), Infallible>(()),
         ))?;
-        // T2: one SIC1 open, at the held-image join. T5 i: the factory
-        // enforces the deadline the read started, never a later one.
-        assert_eq!(opened, 1);
+        // T2: one SIC1 re-admission ask, at the held-image join. T5 i: the
+        // factory enforces the deadline the read started, never a later one.
+        assert_eq!(asked, 1);
         assert_eq!(prepared.initial_deadline, started);
         // T1: a canary written after the read is the only unread byte, and
         // the pre-write premature-byte check refuses it with no AGR1 byte.
@@ -2266,7 +2267,12 @@ mod tests {
             source,
             &ledger,
             &installation,
-            || InstalledSelectorState::open().map(|state| state.with_installation_digest([2; 32])),
+            || {
+                installation.current_with(|| {
+                    InstalledSelectorState::open()
+                        .map(|state| state.with_installation_digest([2; 32]))
+                })
+            },
             |_| Ok::<(), Infallible>(()),
         ))?;
         assert!(
@@ -2433,8 +2439,10 @@ mod tests {
             .ok_or("an expired proof was admitted")?;
         assert!(matches!(snapshot_fault(fault), StagingError::ImageIdentity));
         let snapshot = ok(ProviderImageSnapshot::checked(admitted, request, valid))?;
-        let current = crate::selector::installation::tests::admitted_state()
-            .map_err(|_| InstallationError::Io);
+        let current = snapshot.admitted.current_with(|| {
+            crate::selector::installation::tests::admitted_state()
+                .map_err(|_| InstallationError::Io)
+        });
         let fault = snapshot
             .join_current(current, expired)
             .err()
