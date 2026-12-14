@@ -11,6 +11,13 @@
 //! this store, and the record is deleted last. A failure stops before the next
 //! step, so the record survives every incomplete deletion for the next start.
 //!
+//! An attempt whose recorded root Timeline carries a B6 row is not an orphan
+//! of this run: the store skips it, so its files, row and record stay for a
+//! later start while the other attempts are recovered. The B6 read happens in
+//! the store's recovery transaction; the later file, row and record deletion
+//! happens outside it. A store with no key registry has no records, and
+//! nothing is read or written for them.
+//!
 //! The `subject-keys.v1` inventory and the nonce ledger rows are then checked
 //! against the key registry. An identity the registry holds live or
 //! `DestructionPending` is left alone. A `Destroyed` tombstone with any
@@ -72,7 +79,7 @@ pub struct OrphanRecoveryReportV1 {
 ///
 /// # Errors
 /// Returns `Refused` when the key registry cannot be read, the nonce ledger
-/// is absent or does not decode,
+/// does not decode,
 /// the artifact inventory is unreadable or has an unrecognized entry, or a
 /// deletion fails, and `ArtifactInventoryUnrecognized` when a tombstoned
 /// identity has an artifact or row. Everything deleted before the refusal

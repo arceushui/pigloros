@@ -1,15 +1,5 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-//! ADR-069 R12 I15 and I18: where the root selector is composed.
-//!
-//! The `pos-root-selector` binary lives only in this package (owner decision
-//! O7), so `pos-reference` keeps no copy of it, and this package's entrypoint
-//! is the only production code that activates the selector runtime. Exactly
-//! one production type implements `ProviderLifecyclePort`, the systemd
-//! adapter of `pos-sandboxd`; only this entrypoint composes it, and it reaches
-//! the system bus only through `connect_system` (Unix transport, no
-//! `unixexec`).
-
 use std::{
     error::Error,
     fs,
@@ -18,9 +8,6 @@ use std::{
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-/// The selector runtime type. Only its defining module and the entrypoint
-/// may name it, so no alias, re-export or qualified path such as
-/// `<RootSelectorRuntime>::activate` can reach `activate` elsewhere.
 const RUNTIME_TYPE: &str = "RootSelectorRuntime";
 const DEFINING_MODULE: &str = "crates/pos-reference/src/root_selector.rs";
 const COMPOSITION: &str = "SystemdProviderLifecycle::connect";
@@ -31,8 +18,6 @@ fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Every production Rust source under `directory`. Test-only files are
-/// skipped: `tests.rs` modules and `tests/` and `support/` directories.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn rust_sources(directory: &Path, sources: &mut Vec<PathBuf>) -> TestResult {
     for entry in fs::read_dir(directory)? {
@@ -51,18 +36,12 @@ fn rust_sources(directory: &Path, sources: &mut Vec<PathBuf>) -> TestResult {
     Ok(())
 }
 
-/// The crates that can link the selector runtime. Their trailing test
-/// modules are excluded under the provider A.3 scan's rule
-/// (`apps/pos-sandboxd/tests/provider_process_creation_public.rs`); every
-/// other source is scanned whole, test code included.
 const SELECTOR_CRATES: [&str; 3] = [
     "crates/pos-reference/",
     "apps/pos-sandboxd/",
     "apps/pos-root-selector/",
 ];
 
-/// The scanned text of one source: non-comment lines, cut at the trailing
-/// test module only inside the selector crates.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn scanned_text(path: &Path) -> TestResult<String> {
     let relative = path
@@ -82,9 +61,6 @@ fn scanned_text(path: &Path) -> TestResult<String> {
         .join("\n"))
 }
 
-/// Non-comment lines of `path` before its trailing inline
-/// `#[cfg(test)] mod name {` block. As in the provider's A.3 scan, a file
-/// where production code follows such a block is refused.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn production_text(path: &Path) -> TestResult<String> {
     let text = fs::read_to_string(path)?;
@@ -138,7 +114,6 @@ fn pos_reference_keeps_no_root_selector_binary() -> TestResult {
     Ok(())
 }
 
-/// Every production source of the workspace whose text contains `token`.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn production_files_containing(token: &str) -> TestResult<Vec<PathBuf>> {
     let root = workspace_root();
@@ -172,8 +147,6 @@ fn only_the_selector_entrypoint_activates_the_runtime() -> TestResult {
     let mut expected = vec![defining.clone(), entrypoint.clone()];
     expected.sort();
     assert_eq!(naming, expected);
-    // The entrypoint activates once, and the defining module never calls its
-    // own public constructor.
     let main = production_text(&entrypoint)?;
     assert_eq!(main.matches("RootSelectorRuntime::activate(").count(), 1);
     assert_eq!(main.matches("activate").count(), 1, "{main}");
@@ -223,7 +196,6 @@ fn the_adapter_reaches_the_system_bus_only_through_connect_system() -> TestResul
     ] {
         assert!(!text.contains(forbidden), "`{forbidden}` in the adapter");
     }
-    // The shared transport refuses every non-Unix system-bus address.
     let bus = production_text(&workspace_root().join("apps/pos-sandboxd/src/system_bus.rs"))?;
     assert!(bus.contains("matches!(address.transport(), Transport::Unix(_))"));
     Ok(())

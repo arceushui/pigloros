@@ -1,7 +1,3 @@
-//! Detached protected candidates fold exactly like the visible registry
-//! (ADR-113 §3, acceptance case 14 for the shared fold step) and account
-//! their staged size incrementally (§4 E5, acceptance cases 10 and 20).
-
 use pos_core::{
     staged_install::ProjectionSourceV1, CanonicalBytes, ConsentRevokedV1, EntityId,
     ErasureContainmentGateV1, Event, EventId, Hash, Kind, PluginId, Reducer, SchemaVersion, Seq,
@@ -29,7 +25,6 @@ fn test_some<T>(value: Option<T>) -> T {
     value.unwrap_or_else(|| std::panic::resume_unwind(Box::new("missing fixture value")))
 }
 
-/// Counts every projected Event and rejects one Event type (ADR-090).
 struct CountingReducer;
 
 impl Reducer for CountingReducer {
@@ -52,7 +47,6 @@ impl Reducer for CountingReducer {
     }
 }
 
-/// Records the last Event type it was offered.
 struct LastTypeReducer;
 
 impl Reducer for LastTypeReducer {
@@ -65,7 +59,6 @@ impl Reducer for LastTypeReducer {
     }
 }
 
-/// Stores a string as long as the payload's little-endian `u64` length.
 struct BlobReducer;
 
 impl Reducer for BlobReducer {
@@ -103,8 +96,6 @@ fn counted(entity: EntityId, seq: u64) -> Event {
     event(entity, COUNTED, CanonicalBytes::from_vec(Vec::new()), seq)
 }
 
-/// A blob Event whose staged entity size is exactly `staged_bytes`: 16 for
-/// the identifier, 1 for the field name and 2 for the JSON quotes.
 fn blob(entity: EntityId, staged_bytes: u64) -> Event {
     let length = staged_bytes - 19;
     let payload = CanonicalBytes::from_vec(length.to_le_bytes().to_vec());
@@ -124,7 +115,6 @@ fn revocation(subject: EntityId, seq: u64) -> Event {
     event(subject, EVENT_TYPE_CONSENT_REVOKED_V1, payload, seq)
 }
 
-/// Every filtering branch of the live fold step, in one Event range.
 fn mixed_events(kept: EntityId, revoked: EntityId) -> Vec<Event> {
     let empty = || CanonicalBytes::from_vec(Vec::new());
     vec![
@@ -191,7 +181,6 @@ fn candidate_for(
     ])
 }
 
-/// Fold with accounting, as the staged executor does without its clock.
 fn fold_accounted(
     candidate: &mut DetachedProjectionCandidateV1,
     events: &[Event],
@@ -360,7 +349,6 @@ fn growth_beyond_the_declared_bound_fails_the_exact_pass() {
 
 #[test]
 fn the_first_apply_of_an_entity_is_bounded_too() {
-    // BlobReducer's `initial()` State is the 16-byte identifier alone.
     let mut within = assemble(vec![built_with(consumer(19), BlobReducer, bounds(64))]);
     test_ok(fold_accounted(
         &mut within,
@@ -421,13 +409,9 @@ fn exact_passes_stay_within_their_bound_for_one_growing_entity() {
     let events: Vec<Event> = (1..=10_000).map(|seq| counted(entity, seq)).collect();
     let mut candidate = assemble(vec![built(consumer(18), CountingReducer)]);
     test_ok(fold_accounted(&mut candidate, &events));
-    // Σ declared growth is 4096 × 10,000 bytes, far below the 64 MiB limit,
-    // so the final pass is the only one.
     assert_eq!(candidate.accounting().exact_passes(), 1);
 }
 
-/// A build's admitted bounds are the only bounds its reducer folds under,
-/// whatever bounds the builder itself returned.
 #[test]
 fn a_build_stamps_its_own_bounds_on_the_reducer() {
     let admitted = bounds(64);
@@ -438,7 +422,6 @@ fn a_build_stamps_its_own_bounds_on_the_reducer() {
     assert_eq!(test_ok(build.build()).bounds, admitted);
 }
 
-/// A provider is object-safe and is held as a shared trait object.
 struct EmptyProvider;
 
 impl ProtectedProjectionProviderV1 for EmptyProvider {
