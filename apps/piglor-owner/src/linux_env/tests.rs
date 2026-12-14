@@ -102,3 +102,34 @@ fn a_fake_device_and_a_pseudo_terminal_from_dev_ptmx_open_the_authenticator() ->
     drop(master);
     Ok(())
 }
+
+#[test]
+fn input_left_on_the_terminal_is_discarded() -> TestResult {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let name = ptsname(&master, Vec::new())?;
+    let tty = name.to_str()?;
+    let mut env = env_with(Path::new("/"), tty, None, None);
+    let mut terminal = env.terminal()?;
+    let mut writer = File::from(master.try_clone()?);
+    writer.write_all(&[b'A'; 100])?;
+    writer.write_all(b"\n")?;
+    let mut head = [0_u8; 65];
+    terminal.read_exact(&mut head)?;
+    terminal.discard_input();
+    let mut rest = File::options()
+        .read(true)
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits().cast_signed())
+        .open(tty)?;
+    let mut buffer = [0_u8; 64];
+    assert_eq!(
+        rest.read(&mut buffer).err().map(|error| error.kind()),
+        Some(io::ErrorKind::WouldBlock)
+    );
+    drop(master);
+    Ok(())
+}

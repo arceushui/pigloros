@@ -9,6 +9,13 @@ use zeroize::Zeroizing;
 
 use crate::error::CliError;
 
+/// A controlling terminal that can drop the input it has not delivered.
+pub trait TerminalIo: Read + Write {
+    /// Discard the input received but not read, so that it never reaches the
+    /// shell that started the command. A failure is ignored.
+    fn discard_input(&mut self);
+}
+
 /// Everything a command takes from the process around it.
 pub trait Env {
     /// The authenticator client the ceremonies run through.
@@ -19,7 +26,7 @@ pub trait Env {
     type Random: SecureRandom;
     /// The controlling terminal, read and written directly, never through
     /// the standard streams.
-    type Terminal: Read + Write;
+    type Terminal: TerminalIo;
 
     /// Make the process refuse inspection and core dumps before any secret exists.
     ///

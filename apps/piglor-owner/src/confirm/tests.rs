@@ -1,4 +1,5 @@
-use std::io;
+use std::io::{self, Write};
+use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::command::Command;
@@ -85,6 +86,10 @@ impl Read for Broken {
     }
 }
 
+impl TerminalIo for Broken {
+    fn discard_input(&mut self) {}
+}
+
 impl Write for Broken {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.fail_write {
@@ -131,6 +136,25 @@ fn a_fixed_subject_is_confirmed_by_its_literal_upper_case_text() -> TestResult {
             ..fixture.env()
         };
         assert_eq!(confirm_subject(&mut env, &request), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_mismatch_discards_the_pending_input() -> TestResult {
+    let fixture = Installed::new()?;
+    let id = typed_id(&fixture);
+    for (line, discarded) in [
+        (format!("{id}\n"), false),
+        (format!("{id}x\n"), true),
+        ("A".repeat(100), true),
+    ] {
+        let mut env = SoftEnv {
+            terminal: Some(line.into_bytes()),
+            ..fixture.env()
+        };
+        confirm_subject(&mut env, &fixture.request(Command::Rotate, None)).ok();
+        assert_eq!(env.terminal_discarded.load(Ordering::Relaxed), discarded);
     }
     Ok(())
 }

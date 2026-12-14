@@ -8,7 +8,7 @@ use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -29,7 +29,7 @@ use pos_store::sqlite::SqliteStore;
 use zeroize::Zeroizing;
 
 use crate::command::{Command, Request};
-use crate::env::{read_bounded, Env};
+use crate::env::{read_bounded, Env, TerminalIo};
 use crate::error::CliError;
 
 /// The result type of the command tests.
@@ -80,6 +80,13 @@ pub fn software_device(clock: &FakeClock) -> MemoryHid {
 pub struct SoftTerminal {
     input: Cursor<Vec<u8>>,
     output: Arc<Mutex<Vec<u8>>>,
+    discarded: Arc<AtomicBool>,
+}
+
+impl TerminalIo for SoftTerminal {
+    fn discard_input(&mut self) {
+        self.discarded.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Read for SoftTerminal {
@@ -145,6 +152,8 @@ pub struct SoftEnv {
     pub terminal: Option<Vec<u8>>,
     /// What the commands wrote to the terminal.
     pub terminal_output: Arc<Mutex<Vec<u8>>>,
+    /// Whether a command discarded the terminal's unread input.
+    pub terminal_discarded: Arc<AtomicBool>,
 }
 
 impl SoftEnv {
@@ -167,6 +176,7 @@ impl SoftEnv {
             seed: NEXT_SEED.fetch_add(1, Ordering::Relaxed),
             terminal: None,
             terminal_output: Arc::new(Mutex::new(Vec::new())),
+            terminal_discarded: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -246,6 +256,7 @@ impl Env for SoftEnv {
             .map(|input| SoftTerminal {
                 input: Cursor::new(input),
                 output: Arc::clone(&self.terminal_output),
+                discarded: Arc::clone(&self.terminal_discarded),
             })
             .ok_or(CliError::InterfaceUnavailable)
     }

@@ -13,10 +13,10 @@ use pos_owner_bridge::{OsRandom, SystemClock};
 use pos_owner_ctap::hidraw::{DEV_DIR, SYSFS_HIDRAW};
 use pos_owner_ctap::{harden_process, CtapAuthenticator, HidrawTransport, TtyPrompt};
 use rustix::fs::OFlags;
-use rustix::termios::isatty;
+use rustix::termios::{isatty, tcflush, QueueSelector};
 use zeroize::Zeroizing;
 
-use crate::env::{read_bounded, Env};
+use crate::env::{read_bounded, Env, TerminalIo};
 use crate::error::CliError;
 
 const TTY: &str = "/dev/tty";
@@ -69,6 +69,12 @@ impl LinuxEnv {
             .write(true)
             .custom_flags(OFlags::NOCTTY.bits().cast_signed())
             .open(&self.tty)
+    }
+}
+
+impl TerminalIo for File {
+    fn discard_input(&mut self) {
+        tcflush(&*self, QueueSelector::IFlush).ok();
     }
 }
 
