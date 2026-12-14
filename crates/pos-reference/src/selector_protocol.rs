@@ -13,7 +13,7 @@ use crate::evaluator::{
 };
 use crate::evaluator_protocol::{
     array, array_values, decode_canonical_with_limit, encode_with_limit, fixed_bytes, text, uint,
-    EvaluationRequest,
+    EvaluationRequest, SandboxRequirement,
 };
 use crate::sandbox_provider_protocol::{
     AdmissionAuthority, AdmissionGrant, PayloadDescriptor, ReceiptAuthority, SandboxAuditRecord,
@@ -591,12 +591,31 @@ const fn local_phase_code(phase: SandboxLocalErrorPhase) -> u64 {
     }
 }
 
+/// Expected authority digests checked against `SPX1` when decoding `SLY1`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReplyAuthorityBinding<'a> {
+    pub(crate) evr1_digest: [u8; 32],
+    pub(crate) sandbox_requirement: Option<&'a SandboxRequirement>,
+}
+
 #[cfg(test)]
 pub(crate) fn decode_reply(
     control: &[u8],
     trailing: &[u8],
     request: &EncodedSelectorRequest,
     evr1_digest: [u8; 32],
+    output_limit: u64,
+) -> Result<DecodedSelectorReply, AdapterError> {
+    decode_reply_with_requirement(control, trailing, request, evr1_digest, None, output_limit)
+}
+
+#[cfg(test)]
+pub(crate) fn decode_reply_with_requirement(
+    control: &[u8],
+    trailing: &[u8],
+    request: &EncodedSelectorRequest,
+    evr1_digest: [u8; 32],
+    sandbox_requirement: Option<&SandboxRequirement>,
     output_limit: u64,
 ) -> Result<DecodedSelectorReply, AdapterError> {
     let length = trailing.len() as u64;
@@ -607,7 +626,10 @@ pub(crate) fn decode_reply(
         length,
         digest,
         request,
-        evr1_digest,
+        ReplyAuthorityBinding {
+            evr1_digest,
+            sandbox_requirement,
+        },
         output_limit,
     )
 }
@@ -619,7 +641,7 @@ pub(crate) fn decode_staged_reply(
     trailing_length: u64,
     trailing_digest: [u8; 32],
     request: &EncodedSelectorRequest,
-    evr1_digest: [u8; 32],
+    authority: ReplyAuthorityBinding<'_>,
     output_limit: u64,
 ) -> Result<DecodedSelectorReply, AdapterError> {
     let value = decode_canonical_with_limit(control, CONTROL_LIMIT)
@@ -633,7 +655,7 @@ pub(crate) fn decode_staged_reply(
         trailing_length,
         trailing_digest,
         request,
-        evr1_digest,
+        authority,
         output_limit,
     )
 }
@@ -701,7 +723,7 @@ fn decode_authenticated_reply(
     trailing_length: u64,
     trailing_digest: [u8; 32],
     request: &EncodedSelectorRequest,
-    evr1_digest: [u8; 32],
+    authority: ReplyAuthorityBinding<'_>,
     output_limit: u64,
 ) -> Result<DecodedSelectorReply, AdapterError> {
     let wrapper = array(value, 2).map_err(|_| AdapterError::ProtocolFailure)?;
@@ -726,12 +748,7 @@ fn decode_authenticated_reply(
         let attempt_stream_length = request.attempt_stream.len() as u64;
         let spx = SandboxExecuteRequest::from_canonical_cbor(bytes(&fields[5])?)
             .map_err(protocol_failure)?;
-        if spx.request.request_id != request.provider_request_id
-            || spx.attempt_id != request.attempt_id
-            || spx.authority.evr1_digest != evr1_digest
-            || spx.adapter_input.digest != domain_digest(INPUT_DOMAIN, &request.attempt_stream)
-            || spx.adapter_input.byte_length != attempt_stream_length
-        {
+        if !spx_matches_request(&spx, request, authority, attempt_stream_length) {
             return Err(AdapterError::ProtocolFailure);
         }
         match uint(&fields[6]).map_err(|_| AdapterError::ProtocolFailure)? {
@@ -766,13 +783,25 @@ fn decode_authenticated_reply(
             _ => Err(AdapterError::ProtocolFailure),
         }
     })();
-    decoded.map_err(|error| {
-        if has_admission_evidence {
-            AdapterError::AuthenticatedEvidenceFailure
-        } else {
-            error
-        }
-    })
+    decoded.map_err(|error| close_reply_error(has_admission_evidence, error))
+}
+
+fn spx_matches_request(
+    spx: &SandboxExecuteRequest,
+    request: &EncodedSelectorRequest,
+    authority: ReplyAuthorityBinding<'_>,
+    attempt_stream_length: u64,
+) -> bool {
+    spx.request.request_id == request.provider_request_id
+        && spx.attempt_id == request.attempt_id
+        && spx.authority.evr1_digest == authority.evr1_digest
+        && spx.adapter_input.digest == domain_digest(INPUT_DOMAIN, &request.attempt_stream)
+        && spx.adapter_input.byte_length == attempt_stream_length
+        && authority.sandbox_requirement.is_none_or(|requirement| {
+            spx.authority.sim1_digest == requirement.sim1_digest
+                && spx.authority.lps1_digest == requirement.lps1_digest
+                && spx.authority.apt1_digest == requirement.apt1_digest
+        })
 }
 
 fn decode_staged_provider_result(
@@ -3628,6 +3657,77 @@ mod tests {
             require_absent_evidence(fields, &[1]),
             Err(AdapterError::ProtocolFailure)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sly1_enforces_sandbox_requirement_authority_binding() -> Result<(), AdapterError> {
+        use crate::evaluator_protocol::RequiredProviderCapability;
+
+        let encoded = encode_request(&request(), b"evr1", &attempt(), 0)?;
+        let (admitted_control, trailing, _) = admitted_reply(&encoded, [14; 32], 0)?;
+        let pre_control = unavailable_reply(&encoded, [14; 32], 2)?;
+
+        let matching = SandboxRequirement {
+            required_provider_capability: RequiredProviderCapability {
+                capability_id: "sandbox.execute".to_owned(),
+                capability_version: 1,
+                minimum_strength: 1,
+            },
+            lps1_digest: [26; 32],
+            sim1_digest: [27; 32],
+            apt1_digest: [12; 32],
+            policy_epoch: 1,
+        };
+        assert!(decode_reply_with_requirement(
+            &admitted_control,
+            &trailing,
+            &encoded,
+            [14; 32],
+            Some(&matching),
+            1024,
+        )
+        .is_ok());
+        assert!(decode_reply_with_requirement(
+            &pre_control,
+            &[],
+            &encoded,
+            [14; 32],
+            Some(&matching),
+            1024,
+        )
+        .is_ok());
+
+        for mutate in [
+            |req: &mut SandboxRequirement| req.sim1_digest = [99; 32],
+            |req: &mut SandboxRequirement| req.lps1_digest = [99; 32],
+            |req: &mut SandboxRequirement| req.apt1_digest = [99; 32],
+        ] {
+            let mut mismatched = matching.clone();
+            mutate(&mut mismatched);
+            assert_eq!(
+                decode_reply_with_requirement(
+                    &admitted_control,
+                    &trailing,
+                    &encoded,
+                    [14; 32],
+                    Some(&mismatched),
+                    1024,
+                ),
+                Err(AdapterError::AuthenticatedEvidenceFailure)
+            );
+            assert_eq!(
+                decode_reply_with_requirement(
+                    &pre_control,
+                    &[],
+                    &encoded,
+                    [14; 32],
+                    Some(&mismatched),
+                    1024,
+                ),
+                Err(AdapterError::ProtocolFailure)
+            );
+        }
         Ok(())
     }
 }

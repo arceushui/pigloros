@@ -16,7 +16,9 @@ use std::ops::Deref;
 use ciborium::value::Value;
 
 use crate::evaluator::CaseAttempt;
-use crate::evaluator_protocol::{EvaluationRequest, RequiredProviderCapability};
+use crate::evaluator_protocol::{
+    EvaluationRequest, RequiredProviderCapability, SubjectAdapterKind,
+};
 
 use super::codec::{
     array, bounded_array, bytes_value, decode_document, encode, identifier, key_id, record_digest,
@@ -1363,8 +1365,12 @@ impl SelectorGrantCommitment {
             return Err(SandboxProviderProtocolError::FieldOutOfBounds.into());
         }
         super::execution::validate_network_plans(network_plans)?;
-        let effective_limits =
-            derive_effective_limits(&provider.broker_hard_caps, launch, attempt)?;
+        let effective_limits = derive_effective_limits(
+            &provider.broker_hard_caps,
+            launch,
+            evaluation.subject_adapter,
+            attempt,
+        )?;
         let network_plan_digests = network_plans
             .iter()
             .map(|plan| plan.plan_digest)
@@ -1535,6 +1541,7 @@ fn decode_exact_limits(value: &Value) -> Result<Vec<SandboxLimit>, SandboxProvid
 fn derive_effective_limits(
     broker: &[SandboxLimit],
     launch: &LaunchPolicy,
+    subject_adapter: SubjectAdapterKind,
     attempt: &CaseAttempt,
 ) -> Result<Vec<SandboxLimit>, SandboxProviderProtocolError> {
     if broker.len() != LIMIT_COUNT
@@ -1552,10 +1559,11 @@ fn derive_effective_limits(
         .zip(&launch.effective_limits)
         .map(|(broker, policy)| SandboxLimit {
             limit_id: broker.limit_id,
-            value: broker
-                .value
-                .min(policy.value)
-                .min(attempt_limit(broker.limit_id, attempt)),
+            value: broker.value.min(policy.value).min(effective_attempt_limit(
+                broker.limit_id,
+                subject_adapter,
+                attempt,
+            )),
         })
         .collect::<Vec<_>>();
     if !provable_watchdog(limits[4].value)
@@ -1570,6 +1578,22 @@ fn derive_effective_limits(
 /// expiry to be proven as the unit's runtime timeout.
 const fn provable_watchdog(milliseconds: u64) -> bool {
     milliseconds != 0 && milliseconds <= MAX_WATCHDOG_MS
+}
+
+const fn effective_attempt_limit(
+    limit_id: u8,
+    subject_adapter: SubjectAdapterKind,
+    attempt: &CaseAttempt,
+) -> u64 {
+    if matches!(subject_adapter, SubjectAdapterKind::PublicPluginProtocol) {
+        if limit_id == 4 {
+            attempt.watchdog_ms
+        } else {
+            u64::MAX
+        }
+    } else {
+        attempt_limit(limit_id, attempt)
+    }
 }
 
 const fn attempt_limit(limit_id: u8, attempt: &CaseAttempt) -> u64 {
@@ -1806,7 +1830,92 @@ mod tests {
                 max_attempt_bytes: 1,
             },
         };
-        derive_effective_limits(&broker, &launch, &attempt)
+        derive_effective_limits(
+            &broker,
+            &launch,
+            SubjectAdapterKind::ExportedArtifact,
+            &attempt,
+        )
+    }
+
+    #[test]
+    fn public_plugin_protocol_decouples_guest_budgets_from_os_ceilings() -> TestResult {
+        use crate::evaluator::{AttemptArtifact, AttemptTransportCaps};
+        use crate::evaluator_domain::{ClaimLayer, ExecutionMode, FixtureFamily};
+        use crate::profile::DeterministicBudget;
+
+        let broker: Vec<SandboxLimit> = (0..=16_u8)
+            .map(|limit_id| SandboxLimit {
+                limit_id,
+                value: match limit_id {
+                    4 => 57_000,
+                    9 => 0,
+                    13 => 8,
+                    _ => 1_000_000,
+                },
+            })
+            .collect();
+        let launch = LaunchPolicy {
+            policy_id: "policy".to_owned(),
+            execution_mode: SandboxExecutionMode::AirGapped,
+            sim1_digest: [0; 32],
+            effective_limits: broker.clone(),
+            network_capabilities: Vec::new(),
+            policy_digest: [0; 32],
+        };
+        let artifact = AttemptArtifact {
+            digest: [1; 32],
+            bytes: vec![1],
+        };
+        let attempt = CaseAttempt {
+            case_id: "plugin.denied".to_owned(),
+            claim_layer: ClaimLayer::PluginConformance,
+            family: FixtureFamily::Denied,
+            mode: ExecutionMode::AirGapped,
+            fixture_digest: [7; 32],
+            schema: artifact.clone(),
+            payload: artifact,
+            auxiliary: Vec::new(),
+            budget: DeterministicBudget {
+                memory_bytes: 1,
+                cpu_fuel: 1,
+                host_calls: 1,
+                event_count: 1,
+                output_bytes: 1,
+                storage_bytes: 1,
+                execution_steps: 1,
+                simulation_time_ns: 1,
+            },
+            watchdog_ms: 42_000,
+            network_allowed: false,
+            capability_ids: Vec::new(),
+            transport_caps: AttemptTransportCaps {
+                max_member_bytes: 1,
+                max_attempt_bytes: 1,
+            },
+        };
+        let plugin_limits = derive_effective_limits(
+            &broker,
+            &launch,
+            SubjectAdapterKind::PublicPluginProtocol,
+            &attempt,
+        )?;
+        assert_eq!(plugin_limits[0].value, 1_000_000);
+        assert_eq!(plugin_limits[4].value, 42_000);
+        assert_eq!(plugin_limits[8].value, 1_000_000);
+        assert_eq!(plugin_limits[9].value, 0);
+
+        let exported_limits = derive_effective_limits(
+            &broker,
+            &launch,
+            SubjectAdapterKind::ExportedArtifact,
+            &attempt,
+        )?;
+        assert_eq!(exported_limits[0].value, 1);
+        assert_eq!(exported_limits[4].value, 42_000);
+        assert_eq!(exported_limits[8].value, 1);
+        assert_eq!(exported_limits[9].value, 0);
+        Ok(())
     }
 
     #[test]
