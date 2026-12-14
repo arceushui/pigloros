@@ -12,9 +12,10 @@ use rustix::net::sockopt::socket_peercred;
 use rustix::net::{connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
 use crate::evaluator::{AdapterError, CaseAttempt, SubjectAdapter, SubjectObservation};
-use crate::evaluator_protocol::{EvaluationRequest, SubjectAdapterKind};
+use crate::evaluator_protocol::{EvaluationRequest, SandboxRequirement, SubjectAdapterKind};
 use crate::selector_protocol::{
     decode_staged_reply, encode_request, reply_carries_admission_evidence, EncodedSelectorRequest,
+    ReplyAuthorityBinding,
 };
 
 pub mod installation;
@@ -188,9 +189,11 @@ impl SelectorAdapter {
         let reply = Self::invoke_at(
             socket_path,
             expected_uid,
+            self.kind,
             attempt,
             &request,
             self.request.request_digest,
+            self.request.sandbox_requirement.as_ref(),
         )?;
         self.provenance = reply.provenance;
         reply.observation
@@ -199,9 +202,11 @@ impl SelectorAdapter {
     fn invoke_at(
         socket_path: &Path,
         expected_uid: u32,
+        kind: SubjectAdapterKind,
         attempt: &CaseAttempt,
         request: &EncodedSelectorRequest,
         evr1_digest: [u8; 32],
+        sandbox_requirement: Option<&SandboxRequirement>,
     ) -> Result<crate::selector_protocol::DecodedSelectorReply, AdapterError> {
         let deadline = AttemptDeadline::new(attempt.watchdog_ms)?;
         let socket = connect_at(socket_path, expected_uid, &deadline).map_err(|_| {
@@ -239,9 +244,23 @@ impl SelectorAdapter {
             trailing_length,
             trailing_digest,
             request,
-            evr1_digest,
-            attempt.budget.output_bytes,
+            ReplyAuthorityBinding {
+                evr1_digest,
+                sandbox_requirement,
+            },
+            selector_output_limit(kind, attempt),
         )
+    }
+}
+
+fn selector_output_limit(kind: SubjectAdapterKind, attempt: &CaseAttempt) -> u64 {
+    if kind == SubjectAdapterKind::PublicPluginProtocol {
+        attempt
+            .transport_caps
+            .max_attempt_bytes
+            .min(crate::adapter_transport::MAX_OUTPUT_BYTES)
+    } else {
+        attempt.budget.output_bytes
     }
 }
 
@@ -641,7 +660,15 @@ mod tests {
         let request = selector_request()?;
         let attempt = selector_attempt();
         let encoded = encode_request(&request, b"evr1", &attempt, 0)?;
-        let result = SelectorAdapter::invoke_at(&socket, uid, &attempt, &encoded, [14; 32]);
+        let result = SelectorAdapter::invoke_at(
+            &socket,
+            uid,
+            SubjectAdapterKind::ExportedArtifact,
+            &attempt,
+            &encoded,
+            [14; 32],
+            None,
+        );
         server
             .join()
             .map_err(|_| AdapterError::ProtocolFailure)?
@@ -833,7 +860,15 @@ mod tests {
         let encoded = encode_request(&request, b"evr1", &attempt, 0)?;
         attempt.watchdog_ms = 0;
         assert_eq!(
-            SelectorAdapter::invoke_at(&socket, uid, &attempt, &encoded, [14; 32]),
+            SelectorAdapter::invoke_at(
+                &socket,
+                uid,
+                SubjectAdapterKind::ExportedArtifact,
+                &attempt,
+                &encoded,
+                [14; 32],
+                None,
+            ),
             Err(AdapterError::WatchdogExpired)
         );
         drop(listener);
@@ -860,7 +895,15 @@ mod tests {
         let attempt = selector_attempt();
         let encoded = encode_request(&request, b"evr1", &attempt, 0)?;
         assert_eq!(
-            SelectorAdapter::invoke_at(&socket, uid, &attempt, &encoded, [14; 32]),
+            SelectorAdapter::invoke_at(
+                &socket,
+                uid,
+                SubjectAdapterKind::ExportedArtifact,
+                &attempt,
+                &encoded,
+                [14; 32],
+                None,
+            ),
             Err(AdapterError::ProtocolFailure)
         );
         server.join().map_err(|_| AdapterError::ProtocolFailure)??;
@@ -894,7 +937,15 @@ mod tests {
         attempt.watchdog_ms = 50;
         let encoded = encode_request(&request, b"evr1", &attempt, 0)?;
         assert_eq!(
-            SelectorAdapter::invoke_at(&socket, uid, &attempt, &encoded, [14; 32]),
+            SelectorAdapter::invoke_at(
+                &socket,
+                uid,
+                SubjectAdapterKind::ExportedArtifact,
+                &attempt,
+                &encoded,
+                [14; 32],
+                None,
+            ),
             Err(AdapterError::WatchdogExpired)
         );
         server.join().map_err(|_| AdapterError::ProtocolFailure)??;
@@ -928,7 +979,15 @@ mod tests {
         attempt.watchdog_ms = 50;
         let encoded = encode_request(&request, b"evr1", &attempt, 0)?;
         assert_eq!(
-            SelectorAdapter::invoke_at(&socket, uid, &attempt, &encoded, [14; 32]),
+            SelectorAdapter::invoke_at(
+                &socket,
+                uid,
+                SubjectAdapterKind::ExportedArtifact,
+                &attempt,
+                &encoded,
+                [14; 32],
+                None,
+            ),
             Err(AdapterError::AuthenticatedEvidenceFailure)
         );
         server.join().map_err(|_| AdapterError::ProtocolFailure)??;
@@ -963,7 +1022,15 @@ mod tests {
         attempt.watchdog_ms = 100;
         let encoded = encode_request(&request, b"evr1", &attempt, 0)?;
         assert_eq!(
-            SelectorAdapter::invoke_at(&socket, uid, &attempt, &encoded, [14; 32]),
+            SelectorAdapter::invoke_at(
+                &socket,
+                uid,
+                SubjectAdapterKind::ExportedArtifact,
+                &attempt,
+                &encoded,
+                [14; 32],
+                None,
+            ),
             Err(AdapterError::WatchdogExpired)
         );
         server.join().map_err(|_| AdapterError::ProtocolFailure)??;
@@ -996,7 +1063,15 @@ mod tests {
         attempt.transport_caps.max_attempt_bytes = 2 * 1024 * 1024;
         let encoded = encode_request(&request, b"evr1", &attempt, 0)?;
         assert_eq!(
-            SelectorAdapter::invoke_at(&socket, uid, &attempt, &encoded, [14; 32]),
+            SelectorAdapter::invoke_at(
+                &socket,
+                uid,
+                SubjectAdapterKind::ExportedArtifact,
+                &attempt,
+                &encoded,
+                [14; 32],
+                None,
+            ),
             Err(AdapterError::WatchdogExpired)
         );
         server.join().map_err(|_| AdapterError::ProtocolFailure)??;
@@ -1029,7 +1104,15 @@ mod tests {
         let encoded = encode_request(&request, b"evr1", &attempt, 0)?;
         let started = Instant::now();
         assert_eq!(
-            SelectorAdapter::invoke_at(&socket, uid, &attempt, &encoded, [14; 32]),
+            SelectorAdapter::invoke_at(
+                &socket,
+                uid,
+                SubjectAdapterKind::ExportedArtifact,
+                &attempt,
+                &encoded,
+                [14; 32],
+                None,
+            ),
             Err(AdapterError::WatchdogExpired)
         );
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -1327,5 +1410,30 @@ mod tests {
             b"SLY"
         );
         Ok(())
+    }
+
+    #[test]
+    fn selector_output_limit_decouples_public_plugin_protocol() {
+        assert_eq!(crate::adapter_transport::MAX_OUTPUT_BYTES, 67_108_864);
+        let mut case = selector_attempt();
+        case.budget.output_bytes = 8;
+        case.transport_caps.max_attempt_bytes = 1_048_576;
+        assert_eq!(
+            selector_output_limit(SubjectAdapterKind::PublicPluginProtocol, &case),
+            1_048_576
+        );
+        assert_eq!(
+            selector_output_limit(SubjectAdapterKind::ExportedArtifact, &case),
+            8
+        );
+        assert_eq!(
+            selector_output_limit(SubjectAdapterKind::PublicGatewayProtocol, &case),
+            8
+        );
+        case.transport_caps.max_attempt_bytes = crate::adapter_transport::MAX_OUTPUT_BYTES + 1;
+        assert_eq!(
+            selector_output_limit(SubjectAdapterKind::PublicPluginProtocol, &case),
+            crate::adapter_transport::MAX_OUTPUT_BYTES
+        );
     }
 }

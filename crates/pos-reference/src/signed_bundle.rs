@@ -127,6 +127,12 @@ impl TrustPolicyOperatorAnchor {
     pub(crate) const fn from_trusted_registry(key: ed25519_dalek::VerifyingKey) -> Self {
         Self { key }
     }
+
+    /// Strictly verify an Ed25519 signature against this caller-pinned operator key.
+    pub(crate) fn verify_strict(&self, message: &[u8], signature: &[u8; 64]) -> bool {
+        let signature = ed25519_dalek::Signature::from_bytes(signature);
+        self.key.verify_strict(message, &signature).is_ok()
+    }
 }
 
 /// A verified immutable member. Bytes are exposed read-only after closure and
