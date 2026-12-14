@@ -1,5 +1,6 @@
 //! Staging and report verification for hosted plugin-conformance execution.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
@@ -17,7 +18,7 @@ use pos_reference::selector_test_support::{
     real_provider_corpus, sign_executor_declarations, trust_policy_operator_public_key_hex,
     write_evaluator_package, Corpus, RealFamilyMembers, RealProviderFixtures,
 };
-use serde_json::Value;
+use serde::Deserialize;
 
 use super::{hold, report_line, text, ConformanceError, HOST_ARCHITECTURE};
 
@@ -30,16 +31,6 @@ const FAMILIES: [&str; 7] = [
     "deletion-redaction",
     "downgrade",
     "independent-evaluation",
-];
-const BUDGET_COUNTERS: [&str; 8] = [
-    "memory_bytes",
-    "cpu_fuel",
-    "host_calls",
-    "event_count",
-    "output_bytes",
-    "storage_bytes",
-    "execution_steps",
-    "simulation_time_ns",
 ];
 const CAPABILITY_IDS: [&str; 5] = [
     "consume-execution-steps",
@@ -69,6 +60,52 @@ const PLUGIN_ELM1: [u64; 17] = [
     57_000,      // 16: TransferWindowMs (57s)
 ];
 
+#[derive(Deserialize)]
+struct BudgetDoc {
+    memory_bytes: u64,
+    cpu_fuel: u64,
+    host_calls: u64,
+    event_count: u64,
+    output_bytes: u64,
+    storage_bytes: u64,
+    execution_steps: u64,
+    simulation_time_ns: u64,
+}
+
+#[derive(Deserialize)]
+struct ContractDoc {
+    deterministic_budget: BudgetDoc,
+    watchdog_ms: u64,
+    minimum_capability_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct AuxDoc {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct ProviderDoc {
+    provider_id: String,
+    contract_version: String,
+    abi_major: u16,
+    abi_minor: u16,
+    schemas: BTreeMap<String, String>,
+    fixture_contracts: BTreeMap<String, ContractDoc>,
+    auxiliary: BTreeMap<String, Vec<AuxDoc>>,
+}
+
+#[derive(Deserialize)]
+struct OracleBody {
+    kind: String,
+    code_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OracleDoc {
+    oracle: OracleBody,
+}
+
 fn stage_err(message: impl Into<String>) -> ConformanceError {
     ConformanceError::Stage(message.into())
 }
@@ -77,69 +114,89 @@ fn display_err<E: std::fmt::Display>(error: E) -> ConformanceError {
     ConformanceError::Stage(error.to_string())
 }
 
-fn json_text(value: &Value, field: &str) -> Result<String, ConformanceError> {
-    value[field]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| stage_err(format!("{field} is not text")))
+fn read_files<const N: usize>(paths: [&Path; N]) -> Result<[Vec<u8>; N], ConformanceError> {
+    let mut out = [(); N].map(|()| Vec::new());
+    for (slot, path) in out.iter_mut().zip(paths) {
+        *slot = fs::read(path)?;
+    }
+    Ok(out)
 }
 
-fn json_u64(value: &Value, field: &str) -> Result<u64, ConformanceError> {
-    value[field]
-        .as_u64()
-        .ok_or_else(|| stage_err(format!("{field} is not u64")))
+fn write_files(dir: &Path, entries: &[(&str, &[u8])]) -> Result<(), ConformanceError> {
+    for (name, bytes) in entries {
+        fs::write(dir.join(name), bytes)?;
+    }
+    Ok(())
+}
+
+fn parse_json<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ConformanceError> {
+    serde_json::from_slice(bytes).map_err(display_err)
+}
+
+fn lookup<'a, T>(map: &'a BTreeMap<String, T>, key: &str) -> Result<&'a T, ConformanceError> {
+    map.get(key)
+        .ok_or_else(|| stage_err(format!("missing {key}")))
 }
 
 fn load_family(
     fixture_root: &Path,
-    provider: &Value,
+    provider: &ProviderDoc,
     name: &str,
 ) -> Result<RealFamilyMembers, ConformanceError> {
-    let contract = &provider["fixture_contracts"][name];
-    let mut budget = [0; 8];
-    for (slot, counter) in budget.iter_mut().zip(BUDGET_COUNTERS) {
-        *slot = json_u64(&contract["deterministic_budget"], counter)?;
-    }
-    let oracle = fs::read(fixture_root.join(format!("oracles/{LAYER}/{name}.json")))?;
-    let oracle_json: Value = serde_json::from_slice(&oracle).map_err(display_err)?;
-    let failure_code = oracle_json["oracle"]["code_id"].as_str().map(str::to_owned);
-    let auxiliary = json_text(&provider["auxiliary"][name][0], "path")?;
-    let capabilities = contract["minimum_capability_ids"]
-        .as_array()
-        .ok_or_else(|| stage_err("minimum_capability_ids missing"))?;
-    let mut capability_ids = Vec::with_capacity(capabilities.len());
-    for entry in capabilities {
-        let Some(id) = entry.as_str() else {
-            return Err(stage_err("capability id is not text"));
-        };
-        capability_ids.push(id.to_owned());
-    }
+    let contract = lookup(&provider.fixture_contracts, name)?;
+    let schema_rel = lookup(&provider.schemas, name)?;
+    let aux_rel = lookup(&provider.auxiliary, name)?
+        .first()
+        .ok_or_else(|| stage_err(format!("missing auxiliary for {name}")))?;
+    let schema_path = fixture_root.join(schema_rel);
+    let payload_path = fixture_root.join(format!("inputs/{LAYER}/{name}.json"));
+    let evidence_path = fixture_root.join(format!("expected/{LAYER}/{name}.json"));
+    let oracle_path = fixture_root.join(format!("oracles/{LAYER}/{name}.json"));
+    let aux_path = fixture_root.join(&aux_rel.path);
+    let [schema, payload, evidence, oracle, auxiliary] = read_files([
+        &schema_path,
+        &payload_path,
+        &evidence_path,
+        &oracle_path,
+        &aux_path,
+    ])?;
+    let oracle_doc: OracleDoc = parse_json(&oracle)?;
+    let b = &contract.deterministic_budget;
     Ok(RealFamilyMembers {
         case_id: format!("{LAYER}-{name}"),
-        schema: fs::read(fixture_root.join(json_text(&provider["schemas"], name)?))?,
-        payload: fs::read(fixture_root.join(format!("inputs/{LAYER}/{name}.json")))?,
-        evidence: fs::read(fixture_root.join(format!("expected/{LAYER}/{name}.json")))?,
+        schema,
+        payload,
+        evidence,
         oracle,
-        failure_code,
-        auxiliary_input: Some(fs::read(fixture_root.join(auxiliary))?),
-        budget,
-        watchdog_ms: json_u64(contract, "watchdog_ms")?,
-        capability_ids,
+        failure_code: oracle_doc.oracle.code_id,
+        auxiliary_input: Some(auxiliary),
+        budget: [
+            b.memory_bytes,
+            b.cpu_fuel,
+            b.host_calls,
+            b.event_count,
+            b.output_bytes,
+            b.storage_bytes,
+            b.execution_steps,
+            b.simulation_time_ns,
+        ],
+        watchdog_ms: contract.watchdog_ms,
+        capability_ids: contract.minimum_capability_ids.clone(),
     })
 }
 
 fn load_plugin_fixtures(fixture_root: &Path) -> Result<RealProviderFixtures, ConformanceError> {
-    let raw = fs::read(fixture_root.join(format!("providers/{LAYER}/provider.json")))?;
-    let provider: Value = serde_json::from_slice(&raw).map_err(display_err)?;
+    let [raw] = read_files([&fixture_root.join(format!("providers/{LAYER}/provider.json"))])?;
+    let provider: ProviderDoc = parse_json(&raw)?;
     let families = FAMILIES
         .iter()
         .map(|name| load_family(fixture_root, &provider, name))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(RealProviderFixtures {
-        provider_id: json_text(&provider, "provider_id")?,
-        contract_version: json_text(&provider, "contract_version")?,
-        abi_major: json_u64(&provider, "abi_major")?,
-        abi_minor: json_u64(&provider, "abi_minor")?,
+        provider_id: provider.provider_id,
+        contract_version: provider.contract_version,
+        abi_major: u64::from(provider.abi_major),
+        abi_minor: u64::from(provider.abi_minor),
         families,
     })
 }
@@ -156,23 +213,23 @@ const fn plugin_limits() -> StagedLimits {
 fn plugin_executor(
     fixtures: &RealProviderFixtures,
     implementation_digest: [u8; 32],
-) -> Result<FixtureExecutorV1, ConformanceError> {
+) -> FixtureExecutorV1 {
     let mut schema_digests = [[0; 32]; 7];
     for (slot, family) in schema_digests.iter_mut().zip(&fixtures.families) {
         *slot = *blake3::hash(&family.schema).as_bytes();
     }
-    Ok(FixtureExecutorV1 {
+    FixtureExecutorV1 {
         provider: ProviderKey {
             provider_id: fixtures.provider_id.clone(),
             contract_version: fixtures.contract_version.clone(),
-            abi_major: u16::try_from(fixtures.abi_major).map_err(display_err)?,
-            abi_minor: u16::try_from(fixtures.abi_minor).map_err(display_err)?,
+            abi_major: u16::try_from(fixtures.abi_major).unwrap_or(u16::MAX),
+            abi_minor: u16::try_from(fixtures.abi_minor).unwrap_or(u16::MAX),
         },
         subject_adapter: SubjectAdapterKind::PublicPluginProtocol,
         schema_digests,
         implementation_digest,
         capability_ids: CAPABILITY_IDS.iter().map(|cap| (*cap).to_owned()).collect(),
-    })
+    }
 }
 
 fn parse_mode(argument: &OsString) -> Result<u64, ConformanceError> {
@@ -194,7 +251,7 @@ fn write_plugin_exports(
         .sandbox_requirement
         .as_ref()
         .ok_or_else(|| stage_err("evaluation missing sandbox_requirement"))?;
-    let executor = plugin_executor(fixtures, requirement.sim1_digest)?;
+    let executor = plugin_executor(fixtures, requirement.sim1_digest);
     let tps1_digest = *blake3::hash(&corpus.trust_policy).as_bytes();
     let fed1 = sign_executor_declarations(
         tps1_digest,
@@ -202,16 +259,17 @@ fn write_plugin_exports(
         std::slice::from_ref(&executor),
     )
     .map_err(display_err)?;
-    fs::write(
-        export_dir.join("request.cbor"),
-        evaluation.to_canonical_cbor().map_err(display_err)?,
-    )?;
-    fs::write(export_dir.join("archive.cbor"), &corpus.archive)?;
-    fs::write(export_dir.join("trust-policy.cbor"), &corpus.trust_policy)?;
-    fs::write(export_dir.join("executors.cbor"), fed1)?;
-    fs::write(
-        export_dir.join("operator-key.hex"),
-        trust_policy_operator_public_key_hex(),
+    let request_cbor = evaluation.to_canonical_cbor().map_err(display_err)?;
+    let operator_key = trust_policy_operator_public_key_hex();
+    write_files(
+        export_dir,
+        &[
+            ("request.cbor", &request_cbor),
+            ("archive.cbor", &corpus.archive),
+            ("trust-policy.cbor", &corpus.trust_policy),
+            ("executors.cbor", &fed1),
+            ("operator-key.hex", operator_key.as_bytes()),
+        ],
     )?;
     write_evaluator_package(export_dir, evaluator_bin).map_err(display_err)
 }
@@ -237,13 +295,14 @@ impl StageArgs {
         else {
             return Err(ConformanceError::StageUsage);
         };
+        let [key_description, key_file_name] = [text(description)?, text(key_file)?];
         Ok(Self {
             image: PathBuf::from(image),
             certificate: PathBuf::from(certificate),
-            key_description: text(description)?,
+            key_description,
             adapter: PathBuf::from(adapter),
             spi1: PathBuf::from(spi1),
-            key_file_name: text(key_file)?,
+            key_file_name,
             provider_binary: PathBuf::from(provider_binary),
             evaluator_binary: PathBuf::from(evaluator_binary),
             fixture_root: PathBuf::from(fixture_root),
@@ -276,10 +335,8 @@ where
         args.mode,
     )
     .map_err(display_err)?;
-    let image_bytes = fs::read(&args.image)?;
-    let cert_bytes = fs::read(&args.certificate)?;
-    let adapter_bytes = fs::read(&args.adapter)?;
-    let spi1_bytes = fs::read(&args.spi1)?;
+    let [image_bytes, cert_bytes, adapter_bytes, spi1_bytes] =
+        read_files([&args.image, &args.certificate, &args.adapter, &args.spi1])?;
     let provider = StagedProvider {
         image: StagedImage {
             architecture: HOST_ARCHITECTURE,
@@ -363,9 +420,10 @@ fn verify_plugin_report_bytes(
                 case.mode.code()
             )));
         }
-        let oracle_bytes = fs::read(fixture_root.join(format!("oracles/{LAYER}/{name}.json")))?;
-        let oracle_json: Value = serde_json::from_slice(&oracle_bytes).map_err(display_err)?;
-        let observed = if oracle_json["oracle"]["kind"].as_str() == Some("canonical-output") {
+        let [oracle_bytes] =
+            read_files([&fixture_root.join(format!("oracles/{LAYER}/{name}.json"))])?;
+        let oracle_doc: OracleDoc = parse_json(&oracle_bytes)?;
+        let observed = if oracle_doc.oracle.kind == "canonical-output" {
             let expected = *blake3::hash(&oracle_bytes).as_bytes();
             if case.actual_digest != Some(expected) {
                 return Err(stage_err(format!("case {case_id} digest mismatch")));
@@ -377,7 +435,10 @@ fn verify_plugin_report_bytes(
                     "case {case_id} unexpectedly carried digest"
                 )));
             }
-            json_text(&oracle_json["oracle"], "code_id")?
+            oracle_doc
+                .oracle
+                .code_id
+                .ok_or_else(|| stage_err(format!("oracle {name} missing code_id")))?
         };
         report_line(out, &format!("{case_id}\tpass\t{observed}"))?;
     }
@@ -394,7 +455,7 @@ pub(super) fn run_plugin_verify_report(
         return Err(ConformanceError::StageUsage);
     };
     let mode = parse_mode(mode_arg)?;
-    let bytes = fs::read(report_path)?;
+    let [bytes] = read_files([Path::new(report_path)])?;
     verify_plugin_report_bytes(&bytes, Path::new(fixture_root), mode, report)
 }
 
@@ -402,6 +463,8 @@ pub(super) fn run_plugin_verify_report(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::error::Error;
+    use std::io;
+    use std::os::unix::ffi::OsStringExt as _;
 
     use pos_reference::evaluator_domain::{
         ClaimLayer, ExecutionMode, RedactionState, ReplayClaim, SafeErrorCode,
@@ -417,6 +480,24 @@ mod tests {
     use crate::packaged_conformance::{Mode, SynchronousMode};
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+    struct FailingIo;
+
+    impl Read for FailingIo {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read failed"))
+        }
+    }
+
+    impl Write for FailingIo {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("write failed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
 
     fn fixtures_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance")
@@ -441,8 +522,8 @@ mod tests {
             .iter()
             .map(|name| -> TestResult<CaseOutcome> {
                 let oracle_bytes = fs::read(dir.join(format!("oracles/{LAYER}/{name}.json")))?;
-                let oracle_json: Value = serde_json::from_slice(&oracle_bytes)?;
-                let is_output = oracle_json["oracle"]["kind"].as_str() == Some("canonical-output");
+                let oracle_doc: OracleDoc = serde_json::from_slice(&oracle_bytes)?;
+                let is_output = oracle_doc.oracle.kind == "canonical-output";
                 let actual_digest = is_output.then(|| *blake3::hash(&oracle_bytes).as_bytes());
                 let actual_error = (!is_output).then_some(SafeErrorCode::InvalidEncoding);
                 Ok(CaseOutcome {
@@ -573,11 +654,29 @@ mod tests {
             trust_policy_operator_public_key_hex()
         );
         assert!(export_dir.join("provenance.json").is_file());
+
+        // Exercise error paths of stage closure, report writer, and control reader.
+        let stage_fail = run_plugin_stage_with(&args, &b""[..], &mut Vec::new(), |_, _, _, _| {
+            Err::<((), PathBuf, EvaluationRequest), _>(stage_err("forced"))
+        });
+        assert!(stage_fail.is_err());
+        let io_fail = run_plugin_stage_with(&args, FailingIo, &mut FailingIo, |_, _, corpus, _| {
+            let mut eval =
+                EvaluationRequest::from_canonical_cbor(&corpus.request).map_err(display_err)?;
+            eval.request_id[14..].copy_from_slice(&0_u16.to_be_bytes());
+            eval.sandbox_requirement = Some(sample_requirement(sim1));
+            eval.output_capability.capability_digest = eval
+                .expected_output_capability_digest()
+                .map_err(display_err)?;
+            eval.request_digest = eval.digest().map_err(display_err)?;
+            Ok(((), PathBuf::from("/provider"), eval))
+        });
+        assert!(io_fail.is_err());
         Ok(())
     }
 
     #[test]
-    fn mode_selection_argument_and_json_errors() -> TestResult {
+    fn mode_selection_argument_and_io_errors() -> TestResult {
         assert_eq!(
             Mode::select(&[OsString::from("plugin-stage")]),
             Some(Mode::Synchronous(SynchronousMode::PluginStage))
@@ -591,6 +690,7 @@ mod tests {
         assert_eq!(parse_mode(&OsString::from("1"))?, 1);
         assert_eq!(parse_mode(&OsString::from("air-gapped"))?, 1);
         assert!(parse_mode(&OsString::from("2")).is_err());
+        assert!(parse_mode(&OsString::from_vec(vec![0xff])).is_err());
         assert!(SynchronousMode::PluginStage
             .run(&[], &b""[..], &mut Vec::new())
             .is_err());
@@ -598,45 +698,46 @@ mod tests {
             .run(&[], &b""[..], &mut Vec::new())
             .is_err());
 
-        let obj = serde_json::json!({"n": 1, "s": "ok"});
-        assert!(json_text(&obj, "n").is_err());
-        assert!(json_u64(&obj, "s").is_err());
+        let temp = tempfile::tempdir()?;
+        assert!(read_files([&temp.path().join("missing")]).is_err());
+        assert!(write_files(&temp.path().join("missing-dir"), &[("a", b"b")]).is_err());
+        assert!(parse_json::<OracleDoc>(b"not-json").is_err());
+        assert!(lookup::<u8>(&BTreeMap::new(), "k").is_err());
+        assert!(load_plugin_fixtures(temp.path()).is_err());
+
+        let empty_doc = ProviderDoc {
+            provider_id: "p".to_owned(),
+            contract_version: "1.0.0".to_owned(),
+            abi_major: 0,
+            abi_minor: 0,
+            schemas: BTreeMap::from([("positive".to_owned(), "s".to_owned())]),
+            fixture_contracts: BTreeMap::from([(
+                "positive".to_owned(),
+                ContractDoc {
+                    deterministic_budget: BudgetDoc {
+                        memory_bytes: 1,
+                        cpu_fuel: 1,
+                        host_calls: 1,
+                        event_count: 1,
+                        output_bytes: 1,
+                        storage_bytes: 1,
+                        execution_steps: 1,
+                        simulation_time_ns: 1,
+                    },
+                    watchdog_ms: 1,
+                    minimum_capability_ids: Vec::new(),
+                },
+            )]),
+            auxiliary: BTreeMap::from([("positive".to_owned(), Vec::new())]),
+        };
+        assert!(load_family(temp.path(), &empty_doc, "positive").is_err());
 
         let fixtures = load_plugin_fixtures(&fixtures_dir())?;
         let corpus =
             real_provider_corpus(&fixtures, 4, SubjectAdapterKind::PublicPluginProtocol, 0)?;
         let evaluation = EvaluationRequest::from_canonical_cbor(&corpus.request)?;
-        let temp = tempfile::tempdir()?;
         let exe = std::env::current_exe()?;
         assert!(write_plugin_exports(temp.path(), &exe, &corpus, &evaluation, &fixtures).is_err());
-
-        let bad_provider = serde_json::json!({
-            "fixture_contracts": {
-                "positive": {
-                    "deterministic_budget": {
-                        "memory_bytes": 1, "cpu_fuel": 1, "host_calls": 1, "event_count": 1,
-                        "output_bytes": 1, "storage_bytes": 1, "execution_steps": 1,
-                        "simulation_time_ns": 1
-                    },
-                    "minimum_capability_ids": [123]
-                }
-            },
-            "auxiliary": {"positive": [{"path": "oracles/plugin-conformance/positive.json"}]}
-        });
-        assert!(load_family(&fixtures_dir(), &bad_provider, "positive").is_err());
-        let missing_caps = serde_json::json!({
-            "fixture_contracts": {
-                "positive": {
-                    "deterministic_budget": {
-                        "memory_bytes": 1, "cpu_fuel": 1, "host_calls": 1, "event_count": 1,
-                        "output_bytes": 1, "storage_bytes": 1, "execution_steps": 1,
-                        "simulation_time_ns": 1
-                    }
-                }
-            },
-            "auxiliary": {"positive": [{"path": "oracles/plugin-conformance/positive.json"}]}
-        });
-        assert!(load_family(&fixtures_dir(), &missing_caps, "positive").is_err());
         Ok(())
     }
 
@@ -652,7 +753,7 @@ mod tests {
         let mut out = Vec::new();
         run_plugin_verify_report(
             &[
-                report_path.into_os_string(),
+                report_path.clone().into_os_string(),
                 dir.clone().into_os_string(),
                 OsString::from("0"),
             ],
@@ -667,14 +768,24 @@ mod tests {
             lines[0],
             format!("plugin-conformance-positive\tpass\t{pos_hex}")
         );
-        let denied_oracle: Value = serde_json::from_slice(&fs::read(
+        let denied_doc: OracleDoc = serde_json::from_slice(&fs::read(
             dir.join("oracles/plugin-conformance/denied.json"),
         )?)?;
-        let denied_code = json_text(&denied_oracle["oracle"], "code_id")?;
+        let denied_code = denied_doc.oracle.code_id.ok_or("missing code_id")?;
         assert_eq!(
             lines[1],
             format!("plugin-conformance-denied\tpass\t{denied_code}")
         );
+        assert!(run_plugin_verify_report(
+            &[
+                report_path.into_os_string(),
+                dir.into_os_string(),
+                OsString::from("bad-mode"),
+            ],
+            &mut Vec::new()
+        )
+        .is_err());
+        assert!(verify_plugin_report_bytes(&bytes, temp.path(), 0, &mut Vec::new()).is_err());
         Ok(())
     }
 
@@ -686,6 +797,7 @@ mod tests {
 
         assert!(verify_plugin_report_bytes(b"bad", &dir, 0, &mut Vec::new()).is_err());
         assert!(verify_plugin_report_bytes(&bytes, &dir, 1, &mut Vec::new()).is_err());
+        assert!(verify_plugin_report_bytes(&bytes, &dir, 0, &mut FailingIo).is_err());
 
         let mut failed = report.clone();
         if let Some(pos) = failed
