@@ -874,19 +874,16 @@ fn a_store_that_stays_busy_exhausts_the_schedule() -> TestResult {
 }
 
 #[test]
-fn a_quarantined_store_context_is_reported() -> TestResult {
-    let mut world = pending_one()?;
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        world
-            .root()
-            .seams()
-            .store
-            .guarded(|_| -> Result<(), ()> { std::panic::resume_unwind(Box::new("closure")) })
-    }));
-    assert!(unwound.is_err());
-
-    assert_eq!(world.run(), Err(DestructionFailureV1::ContextQuarantined));
-    Ok(())
+fn only_a_busy_store_is_retried_and_every_other_refusal_quarantines() {
+    let quarantined = Step::Fail(DestructionFailureV1::ContextQuarantined);
+    assert_eq!(refusal(OwnerStoreBindingErrorV1::Unavailable), Step::Busy);
+    assert_eq!(refusal(OwnerStoreBindingErrorV1::Quarantined), quarantined);
+    assert_eq!(
+        refusal(OwnerStoreBindingErrorV1::Admission(
+            pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1::ContextQuarantined
+        )),
+        quarantined
+    );
 }
 
 #[test]

@@ -206,6 +206,7 @@ struct Stores<'a> {
 }
 
 /// Why one attempt of a store write did not finish.
+#[derive(Debug, PartialEq, Eq)]
 enum Step {
     /// The write never began; the schedule retries it.
     Busy,
@@ -238,11 +239,19 @@ impl Stores<'_> {
         &mut self,
         operation: &mut impl FnMut(&mut ProtectedStoreFileBindingV1<'_>) -> Result<T, CoreError>,
     ) -> Result<T, Step> {
-        match self.store.guarded(operation) {
-            Ok(ran) => ran.or(Err(Step::Fail(RETRY_LATER))),
-            Err(OwnerStoreBindingErrorV1::Unavailable) => Err(Step::Busy),
-            Err(_) => Err(Step::Fail(DestructionFailureV1::ContextQuarantined)),
-        }
+        self.store
+            .guarded(operation)
+            .map_err(refusal)
+            .and_then(|ran| ran.or(Err(Step::Fail(RETRY_LATER))))
+    }
+}
+
+/// A refused store operation: busy never began, anything else quarantines.
+const fn refusal(error: OwnerStoreBindingErrorV1) -> Step {
+    if matches!(error, OwnerStoreBindingErrorV1::Unavailable) {
+        Step::Busy
+    } else {
+        Step::Fail(DestructionFailureV1::ContextQuarantined)
     }
 }
 
