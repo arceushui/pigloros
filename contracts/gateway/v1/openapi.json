@@ -3259,7 +3259,7 @@
             }
           },
           "413": {
-            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`, or canonical request content above `event_payload_bytes`.",
+            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`, or canonical request content above `counterfactual_request_content_bytes`.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3505,7 +3505,7 @@
             }
           },
           "413": {
-            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`, or canonical request content above `event_payload_bytes`.",
+            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`, or canonical request content above `counterfactual_request_content_bytes`.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4064,7 +4064,7 @@
             }
           },
           "413": {
-            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`, or canonical request content above `event_payload_bytes`.",
+            "description": "`resource-limit-exceeded`: a request bound of `x-pigloros-limits`, or canonical request content above `counterfactual_request_content_bytes`.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -8001,7 +8001,7 @@
         "x-pigloros-maturity": "draft",
         "type": "object",
         "additionalProperties": false,
-        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` must be the mode's deterministic profile with an installed EPF1; `replay-v1` and every `live-*` profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `event_payload_bytes`; a larger request is `413 resource-limit-exceeded`.",
+        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` must be the mode's deterministic profile with an installed EPF1; `replay-v1` and every `live-*` profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`.",
         "required": [
           "parent_cut",
           "horizon_ticks",
@@ -8462,7 +8462,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:ensemble",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "An ordered ensemble of generation-isolated Forks with complete endogenous suffix recomputation. Each Fork carries the shared Fork members plus its `ordinal` and `condition`; `condition: adversarial` is a declared adversarial condition, a label with no engine semantics. A Fork that is not `complete` exposes no suffix digest: no partial suffix is authoritative, and a `failed` or `incomplete` Fork names its failure. `state` is derived from the Forks: `admitted` when every Fork is `admitted`, `forking` while any Fork runs or some Forks have not started after another began, `complete` when every Fork is `complete`, `failed` when no Fork runs and every Fork is `failed`, `incomplete` when no Fork runs, some Fork is not `complete` and at least one committed a generation, and `degraded`, which is reserved. A `complete` ensemble has only complete Forks. `replay_claim` is `incompatible-profile` if any Fork's claim is, and otherwise the weakest Fork claim. Fork ordinals are unique and contiguous from 0 in array order; JSON Schema cannot express that, so the contract check enforces it on every example.",
+        "description": "An ordered ensemble of generation-isolated Forks with complete endogenous suffix recomputation. Each Fork carries the shared Fork members plus its `ordinal` and `condition`; `condition: adversarial` is a declared adversarial condition, a label with no engine semantics. A Fork that is not `complete` exposes no suffix digest: no partial suffix is authoritative, and a `failed` or `incomplete` Fork names its failure. `state` is derived from the Forks: `admitted` when every Fork is `admitted`, `forking` while any Fork runs or some Forks have not started after another began, `complete` when every Fork is `complete`, `failed` when no Fork runs and every Fork is `failed`, `incomplete` when no Fork runs, some Fork is not `complete` and at least one committed a generation, and `degraded`, which is reserved. A `complete` ensemble has only complete Forks. `replay_claim` is `incompatible-profile` if any Fork's claim is, and otherwise the weakest Fork claim; it cannot be stronger than `structural-only` when any Fork is `incomplete`. Fork ordinals are unique and contiguous from 0 in array order; JSON Schema cannot express that, so the contract check enforces it on every example.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -10168,6 +10168,21 @@
         "runtime": {
           "code": "resource-limit-exceeded",
           "status": 429
+        }
+      }
+    },
+    "counterfactual_request_content_bytes": {
+      "value": 262144,
+      "unit": "bytes",
+      "scope": "per-input",
+      "origin": "new",
+      "source": "Gateway v1 counterfactual request content limit",
+      "surface": "draft",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 413
         }
       }
     },

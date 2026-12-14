@@ -1,31 +1,50 @@
 {
   "name": "draft-replay-artifact-missing",
-  "operation_id": "createReplay",
+  "operation_id": "getReplay",
   "request": {
-    "headers": {
-      "Idempotency-Key": "client-1-14",
-      "content-type": "application/json"
+    "path": {
+      "replay_id": "01JC0GATEWAYW90REP1AY00001"
     },
-    "body": {
-      "export_id": "01JC0GATEWAYW90EXP0RT00001",
-      "expected_manifest_digest": "1010101010101010101010101010101010101010101010101010101010101010",
-      "reproducibility_class": "profile-recomputation",
-      "profile_id": "deterministic-local-v1",
-      "minimum_replay_claim": "structural-only"
-    }
+    "headers": {}
   },
   "request_valid": true,
   "response": {
-    "status": 404,
+    "status": 200,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:artifact-missing",
-      "title": "Artifact missing",
-      "status": 404,
-      "detail": "a closure artifact is absent",
-      "instance": "/v1/replays",
-      "code": "artifact-missing",
-      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
-      "retryable": false
+      "schema_id": "urn:pigloros:gateway:v1:schema:replay",
+      "id": "01JC0GATEWAYW90REP1AY00001",
+      "generation": 2,
+      "provenance": {
+        "digest": "0303030303030303030303030303030303030303030303030303030303030303",
+        "origin": "host-derived"
+      },
+      "mode_profile": {
+        "profile_kind": "gateway-mode-v1",
+        "mode_profile_id": "gateway-mode-local-v1",
+        "mode": "local",
+        "mode_profile_digest": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
+        "binding_epoch": 1
+      },
+      "execution_profile": {
+        "profile_kind": "epf1",
+        "state": "unavailable",
+        "reason": "not-installed"
+      },
+      "availability": {
+        "state": "available",
+        "withheld": []
+      },
+      "state": "failed",
+      "manifest_digest": "1010101010101010101010101010101010101010101010101010101010101010",
+      "reproducibility_class": "profile-recomputation",
+      "verification_outcome": null,
+      "replay_claim": "unverifiable-artifacts-missing",
+      "divergence_report_digest": null,
+      "result_digest": null,
+      "failure": {
+        "code": "artifact-missing",
+        "retryable": false
+      }
     }
   }
 }

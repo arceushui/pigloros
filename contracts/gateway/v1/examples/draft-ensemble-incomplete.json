@@ -68,7 +68,7 @@
           }
         }
       ],
-      "replay_claim": "exact"
+      "replay_claim": "structural-only"
     }
   }
 }

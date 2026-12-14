@@ -452,7 +452,7 @@ Decision Preview.
   declared intervenable by a registered Driver or is consent, capability, trust, erasure,
   Timeline identity or audit state, when the room's `intervention_policy` bit 0 (`set`) is clear,
   and, for every Fork or ensemble request, when the room's `intervention_policy` has a reserved
-  bit (1 to 7) set. Canonical request content above `event_payload_bytes` is
+  bit (1 to 7) set. Canonical request content above `counterfactual_request_content_bytes` is
   `413 resource-limit-exceeded`.
 - **States.** `state` is `admitted` (the claim committed, no Fork Timeline), `forking` (the Fork
   Timeline exists and the run has not finished), `complete`, `incomplete` (a generation
