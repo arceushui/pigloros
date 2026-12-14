@@ -830,6 +830,21 @@ fn a_reserved_name_holding_another_identity_refuses_the_inventory() -> TestResul
 }
 
 #[test]
+fn a_file_of_the_identity_under_the_name_of_another_epoch_refuses_the_inventory() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage_all(1, 1)?;
+    world.stage(SubjectKeyArtifactKind::Wrap, 1, 2, &wrap_bytes(1, 1)?)?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    assert_eq!(world.files()?.len(), 3);
+    world.expect_pending(1, 1)
+}
+
+#[test]
 fn a_file_that_cannot_be_opened_privately_keeps_the_identity_pending() -> TestResult {
     let mut world = pending_one()?;
     world.stage_wrap(1, 1)?;
