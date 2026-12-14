@@ -404,5 +404,7 @@ fn read_regular(
 
 mod delete;
 
+pub use delete::{SubjectKeyArtifactDeletion, SubjectKeyArtifactObservation};
+
 #[cfg(test)]
 mod tests;
