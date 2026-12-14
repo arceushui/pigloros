@@ -110,3 +110,27 @@ fn a_terminal_that_fails_to_write_is_unavailable_and_one_that_fails_to_read_is_a
         Err(CliError::ConfirmationMismatch)
     );
 }
+
+#[test]
+fn a_fixed_subject_is_confirmed_by_its_literal_upper_case_text() -> TestResult {
+    let fixture = Installed::new()?;
+    let subject = pos_core::EntityId::from_ulid(ulid::Ulid::from_string(LONG)?);
+    let request = Request {
+        subject,
+        ..fixture.request(Command::Rotate, None)
+    };
+    for (line, expected) in [
+        (format!("{LONG}\n"), Ok(())),
+        (
+            format!("{}\n", LONG.to_lowercase()),
+            Err(CliError::ConfirmationMismatch),
+        ),
+    ] {
+        let mut env = SoftEnv {
+            terminal: Some(line.into_bytes()),
+            ..fixture.env()
+        };
+        assert_eq!(confirm_subject(&mut env, &request), expected);
+    }
+    Ok(())
+}
