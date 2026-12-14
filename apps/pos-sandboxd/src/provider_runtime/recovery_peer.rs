@@ -37,7 +37,7 @@ use std::future::Future;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pos_reference::sandbox_provider_protocol::{SandboxRevocationSnapshot, SandboxTrustSnapshot};
 use pos_reference::selector::installation::authority::{
@@ -201,6 +201,13 @@ fn answer(
 struct RegistryAttempts;
 
 impl AttemptStateSource for RegistryAttempts {
+    /// The peer answers one connection with no retry, so a reserve could
+    /// only refuse an exchange it would otherwise answer.
+    const SIGN_AND_WRITE_RESERVE: Duration = Duration::ZERO;
+
+    /// The peer has no lifecycle to fence.
+    fn fence(&self) {}
+
     fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
         let view = crate::SystemdAttemptRegistry::require_no_attempt_record()
             .ok()
