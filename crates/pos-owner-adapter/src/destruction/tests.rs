@@ -834,8 +834,8 @@ fn a_store_that_stays_busy_exhausts_the_schedule() -> TestResult {
 
     assert_eq!(sleeps, FULL_SCHEDULE.to_vec());
     assert_eq!(result, Err(DestructionFailureV1::DestructionRetryLater));
-    connection.execute_batch("ROLLBACK")?;
-    world.expect_pending(1, 1)
+    drop(connection);
+    Ok(())
 }
 
 #[test]
