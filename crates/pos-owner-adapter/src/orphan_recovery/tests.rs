@@ -1,3 +1,4 @@
+#![cfg(any(test, feature = "test-support"))]
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -17,13 +18,12 @@ use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::owner_store_adapters::{
     commit_key_staging_record, read_key_staging_records,
 };
-use pos_store::sqlite::subject_key_staging::SubjectKeyStagingIdentityV1;
 use pos_store::sqlite::SqliteStore;
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use super::*;
-use crate::root::{OwnerRootPathsV1, OwnerRootV1};
+use crate::root::{OwnerRootErrorV1, OwnerRootPathsV1, OwnerRootV1};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -108,15 +108,6 @@ fn destroy(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
     Ok(())
 }
 
-fn foreign_record(store: &SqliteStore, byte: u8, epoch: u64) -> TestResult {
-    let encoding = OTHER_STORE.snl1_encoding();
-    store.commit_subject_key_staging_record(
-        &SubjectKeyStagingIdentityV1::new(&owner(byte)?, epoch, &encoding),
-        TimelineId::new(),
-    )?;
-    Ok(())
-}
-
 fn guarded_commit(
     store: &mut QualifiedSqliteStoreV1,
     owner_id: &str,
@@ -127,6 +118,18 @@ fn guarded_commit(
         .map_err(|_| "guard")
 }
 
+fn stage_record_at(
+    store: &mut QualifiedSqliteStoreV1,
+    owner_id: &str,
+    epoch: u64,
+    root: TimelineId,
+) -> TestResult {
+    let committed = store
+        .guarded(|binding| commit_key_staging_record(binding, owner_id, epoch, root))
+        .map_err(|_| "guard")?;
+    Ok(committed?)
+}
+
 fn stage_record(store: &mut QualifiedSqliteStoreV1, owner_id: &str, epoch: u64) -> TestResult {
     Ok(guarded_commit(store, owner_id, epoch)??)
 }
@@ -134,7 +137,7 @@ fn stage_record(store: &mut QualifiedSqliteStoreV1, owner_id: &str, epoch: u64) 
 struct World {
     root: ClosingRoot,
     state: tempfile::TempDir,
-    _database: tempfile::TempDir,
+    database: tempfile::TempDir,
 }
 
 struct ClosingRoot(Vec<OwnerRootV1>);
@@ -220,13 +223,56 @@ impl World {
         })?;
         Ok(Self {
             state,
-            _database: database,
+            database,
             root: ClosingRoot(vec![root]),
         })
     }
 
     fn leaf(&self) -> PathBuf {
         self.state.path().join("pigloros")
+    }
+
+    fn paths(&self) -> OwnerRootPathsV1<'_> {
+        OwnerRootPathsV1 {
+            state_directory: self.state.path(),
+            database_directory: self.database.path(),
+            main_basename: MAIN,
+        }
+    }
+
+    fn raw_connection(&self) -> TestResult<rusqlite::Connection> {
+        let connection = rusqlite::Connection::open(self.database.path().join(MAIN))?;
+        connection.busy_timeout(std::time::Duration::from_millis(200))?;
+        Ok(connection)
+    }
+
+    fn close_roots(&mut self) -> TestResult {
+        for root in std::mem::take(&mut self.root.0) {
+            root.close()?;
+        }
+        Ok(())
+    }
+
+    /// Compose again, keeping the root when it composes.
+    fn compose_again(&mut self) -> Option<OwnerRootErrorV1> {
+        OwnerRootV1::compose(&self.paths())
+            .map(|root| self.root.0.push(root))
+            .err()
+    }
+
+    /// Close the root, run `sql` over the closed store, and compose again.
+    fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
+        self.close_roots()?;
+        self.raw_connection()?.execute_batch(sql)?;
+        Ok(self.compose_again())
+    }
+
+    fn restart(&mut self) -> TestResult<Option<OwnerRootErrorV1>> {
+        self.restart_after("")
+    }
+
+    fn own_record_at(&mut self, byte: u8, epoch: u64, root: TimelineId) -> TestResult {
+        stage_record_at(self.root.root().seams().store, &owner(byte)?, epoch, root)
     }
 
     fn recover(&mut self) -> Result<OrphanRecoveryReportV1, OrphanRecoveryErrorV1> {
@@ -564,16 +610,24 @@ fn another_epochs_foreign_row_does_not_shield_this_orphan() -> TestResult {
     world.expect_state(0, 0, &[1])
 }
 
+const FOREIGN_INSERT: &str = "INSERT INTO subject_key_staging \
+    (owner_id, epoch, store_file_id, root_timeline_id) VALUES";
+
+fn foreign_insert(owner_id: &str, root: &str) -> String {
+    format!("{FOREIGN_INSERT} ('{owner_id}', 1, X'01', '{root}');")
+}
+
 #[test]
-fn a_foreign_record_is_deleted_and_nothing_else_is() -> TestResult {
+fn a_foreign_record_is_deleted_at_start_and_nothing_else_is() -> TestResult {
     let mut world = Scene {
-        seed: Some(|store| foreign_record(store, 2, 1)),
         rows: Some(&[(2, 1, FOREIGN)]),
         wraps: &[(2, 1)],
         ..Scene::EMPTY
     }
     .build()?;
-    assert_eq!(world.record_count()?, 1);
+    let sql = foreign_insert(&owner(2)?, &TimelineId::new().to_string());
+    assert_eq!(world.restart_after(&sql)?, None);
+    assert_eq!(world.record_count()?, 0);
     assert_eq!(world.recover(), Ok(retained(1)));
     world.expect_state(1, 0, &[1])
 }
@@ -667,19 +721,121 @@ fn an_unreadable_ledger_refuses_and_deletes_nothing() -> TestResult {
 }
 
 #[test]
-fn an_unreadable_registry_refuses_and_deletes_nothing() -> TestResult {
+fn the_next_start_recovers_an_orphan_of_this_store() -> TestResult {
     let mut world = Scene {
-        registry: false,
+        rows: Some(&[(2, 1, OWN), (2, 2, OWN)]),
+        wraps: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
+    assert_eq!(world.restart()?, None);
+    world.expect_state(0, 0, &[2])
+}
+
+fn fence_sql(timeline: TimelineId, code: u8, malformed: bool) -> String {
+    let pragma = if malformed {
+        "PRAGMA ignore_check_constraints = ON;"
+    } else {
+        ""
+    };
+    format!(
+        "{pragma} INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code) \
+         VALUES ('{timeline}', zeroblob(32), {code});"
+    )
+}
+
+#[test]
+fn a_fenced_recorded_root_keeps_its_attempt_and_readiness_stays_ready() -> TestResult {
+    for (code, malformed) in [(2, false), (9, true)] {
+        let case = format!("code {code}, malformed {malformed}");
+        let mut world = Scene {
+            rows: Some(&[(2, 1, OWN), (3, 1, OWN)]),
+            wraps: &[(2, 1), (3, 1)],
+            ..Scene::EMPTY
+        }
+        .build()?;
+        let fenced = TimelineId::new();
+        world.own_record_at(2, 1, fenced)?;
+        world.own_record(3, 1)?;
+        assert_eq!(
+            world.restart_after(&fence_sql(fenced, code, malformed))?,
+            None,
+            "{case}"
+        );
+        world.expect_state(1, 1, &[1])?;
+        assert_eq!(world.staging_rows()?[0].owner_id, owner(2)?, "{case}");
+        assert_eq!(world.recover(), Ok(retained(1)), "{case}");
+        world.expect_state(1, 1, &[1])?;
+    }
+    Ok(())
+}
+
+const UNPARSABLE_ROOT: &str = "ZZZZZZZZZZZZZZZZZZZZZZZZZZ";
+
+fn raw_record_count(world: &World) -> TestResult<i64> {
+    Ok(world.raw_connection()?.query_row(
+        "SELECT count(*) FROM subject_key_staging",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// The files, the ledger epochs and the staging rows left in the world.
+fn what_is_left(world: &World) -> TestResult<(usize, Vec<u64>, i64)> {
+    Ok((
+        world.files()?.len(),
+        world.ledger_epochs()?,
+        raw_record_count(world)?,
+    ))
+}
+
+fn assert_unparsable_root_refuses(sql: &str) -> TestResult {
+    let mut world = Scene {
+        rows: Some(&[(2, 1, OWN)]),
+        wraps: &[(2, 1)],
+        records: &[(2, 1)],
+        ..Scene::EMPTY
+    }
+    .build()?;
+    assert_eq!(
+        world.restart_after(sql)?,
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    assert_eq!(what_is_left(&world)?, (1, vec![1], 1));
+    Ok(())
+}
+
+#[test]
+fn an_unparsable_recorded_root_refuses_readiness_and_deletes_nothing() -> TestResult {
+    assert_unparsable_root_refuses(&format!(
+        "PRAGMA ignore_check_constraints = ON; \
+         UPDATE subject_key_staging SET root_timeline_id = '{UNPARSABLE_ROOT}';"
+    ))
+}
+
+#[test]
+fn an_unparsable_root_of_a_foreign_record_refuses_readiness_and_deletes_nothing() -> TestResult {
+    let foreign = owner(3)?;
+    assert_unparsable_root_refuses(&format!(
+        "PRAGMA ignore_check_constraints = ON; DELETE FROM subject_key_staging; {}",
+        foreign_insert(&foreign, UNPARSABLE_ROOT)
+    ))
+}
+
+#[test]
+fn a_recovery_refusal_at_start_refuses_readiness_and_releases_the_lock() -> TestResult {
+    let mut world = Scene {
         rows: Some(&[]),
         garbage: &[(2, 1)],
         ..Scene::EMPTY
     }
     .build()?;
     assert_eq!(
-        world.recover(),
-        Err(OrphanRecoveryErrorV1::Refused(REGISTRY))
+        world.restart()?,
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
     );
-    assert_eq!(world.files()?.len(), 2);
+    assert!(SubjectEncryptorLock::acquire(world.state.path()).is_ok());
     Ok(())
 }
 

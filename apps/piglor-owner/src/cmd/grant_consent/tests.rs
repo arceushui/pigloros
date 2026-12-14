@@ -2,6 +2,7 @@ use std::fs;
 
 use pos_core::{EventStore, Seq, SeqRange};
 use pos_crypto::consent_grant::ConsentGrantPayloadV1;
+use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
 use pos_store::sqlite::SqliteStore;
 
@@ -373,7 +374,21 @@ fn a_missing_binding_refuses_the_unlock() -> TestResult {
 }
 
 #[test]
-fn a_refused_write_is_reported_and_writes_nothing() -> TestResult {
+fn a_ledger_without_the_subjects_row_is_a_refused_write_and_writes_nothing() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let mut env = fixture.env();
+    fs::write(
+        fixture.state_leaf().join("subject-nonce-ledger.v1"),
+        SubjectNonceLedgerV1::new(Vec::new())?.as_bytes(),
+    )?;
+    let text = document(&fixture, 2);
+    assert_refused(&mut env, &fixture, &text, CliError::WriteRefused);
+    assert_eq!(stored(&fixture)?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_corrupt_ledger_refuses_startup_and_writes_nothing() -> TestResult {
     let fixture = Installed::enrolled()?;
     let mut env = fixture.env();
     fs::write(
@@ -381,7 +396,11 @@ fn a_refused_write_is_reported_and_writes_nothing() -> TestResult {
         b"garbage",
     )?;
     let text = document(&fixture, 2);
-    assert_refused(&mut env, &fixture, &text, CliError::WriteRefused);
+    assert_eq!(
+        run_document(&mut env, &fixture, &text),
+        Err(CliError::InterfaceUnavailable)
+    );
+    assert!(env.stdout.is_empty());
     assert_eq!(stored(&fixture)?, 0);
     Ok(())
 }

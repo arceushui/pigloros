@@ -51,6 +51,15 @@ fn enrollment_stores_the_wrap_and_binding_and_leaves_the_streams_empty() -> Test
 }
 
 #[test]
+fn the_first_enrollment_creates_the_key_registry_a_store_lacks() -> TestResult {
+    let fixture = Installed::without_registry()?;
+    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
+    assert_eq!(artifacts(&fixture)?.len(), 2);
+    assert_eq!(ledger_epochs(&fixture)?, vec![1]);
+    Ok(())
+}
+
+#[test]
 fn the_same_device_enrolls_the_subject_again_at_the_next_epoch() -> TestResult {
     let fixture = Installed::new()?;
     assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
@@ -86,7 +95,7 @@ fn a_second_epoch_keeps_write_and_read_working_under_the_first_signing_anchor() 
 }
 
 #[test]
-fn a_corrupt_ledger_on_a_second_enrollment_refuses_the_registry() -> TestResult {
+fn a_corrupt_ledger_refuses_a_second_enrollment_at_startup() -> TestResult {
     let fixture = Installed::enrolled()?;
     fs::write(
         fixture.state_leaf().join("subject-nonce-ledger.v1"),
@@ -95,7 +104,7 @@ fn a_corrupt_ledger_on_a_second_enrollment_refuses_the_registry() -> TestResult 
     let requests = fixture.device.requests().len();
     assert_eq!(
         enroll(&fixture, &mut fixture.env()),
-        Err(CliError::RegistryRefused)
+        Err(CliError::InterfaceUnavailable)
     );
     assert_eq!(artifacts(&fixture)?.len(), 2);
     assert_eq!(fixture.device.requests().len(), requests);
@@ -164,14 +173,17 @@ fn a_subject_with_several_root_timelines_is_refused() -> TestResult {
 }
 
 #[test]
-fn an_unreadable_nonce_ledger_is_a_registry_refusal() -> TestResult {
+fn an_unreadable_nonce_ledger_refuses_startup() -> TestResult {
     let fixture = Installed::new()?;
     let mut env = fixture.env();
     fs::write(
         fixture.state_leaf().join("subject-nonce-ledger.v1"),
         b"not a ledger",
     )?;
-    assert_eq!(enroll(&fixture, &mut env), Err(CliError::RegistryRefused));
+    assert_eq!(
+        enroll(&fixture, &mut env),
+        Err(CliError::InterfaceUnavailable)
+    );
     assert!(artifacts(&fixture)?.is_empty());
     Ok(())
 }

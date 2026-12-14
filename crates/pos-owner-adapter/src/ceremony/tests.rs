@@ -213,9 +213,9 @@ fn a_failing_bridge_builder_enrolls_nothing() -> TestResult {
 #[test]
 fn the_bridge_is_not_built_when_an_enrollment_does_not_open() -> TestResult {
     let fixture = Fixture::new()?;
-    fixture.write_ledger(b"not a ledger")?;
     let subject = fixture.subject_id();
     with_root(&fixture, |seams| {
+        fixture.write_ledger(b"not a ledger")?;
         let calls = Cell::new(0);
         let refused = enroll_subject(seams, subject, FakeRandom::seeded(5), || {
             calls.set(calls.get() + 1);
