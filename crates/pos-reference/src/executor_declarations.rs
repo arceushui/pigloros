@@ -364,6 +364,34 @@ mod tests {
     }
 
     #[test]
+    fn accepts_exact_executor_and_capability_bounds() -> TestResult {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let op = anchor(&key)?;
+        let tps1 = [0x12; 32];
+        let sim1 = [0x34; 32];
+
+        let max_executors: Vec<FixtureExecutorV1> = (0..MAX_EXECUTORS)
+            .map(|index| {
+                let mut ex = sample_executor(
+                    &format!("pigloros.fixture.p{index:03}"),
+                    SubjectAdapterKind::PublicPluginProtocol,
+                );
+                if index == 0 {
+                    ex.capability_ids = (0..MAX_CAPABILITIES)
+                        .map(|cap| format!("cap.{cap:03}"))
+                        .collect();
+                }
+                ex
+            })
+            .collect();
+        let bytes = sign_unsigned_fields(valid_unsigned_fields(tps1, sim1, &max_executors), &key)?;
+        let verified = decode_and_verify(&bytes, &op, tps1, sim1)?;
+        assert_eq!(verified.executors.len(), MAX_EXECUTORS);
+        assert_eq!(verified.executors[0].capability_ids.len(), MAX_CAPABILITIES);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_wrong_tag_version_and_malformed_encoding() -> TestResult {
         let key = SigningKey::from_bytes(&[7; 32]);
         let op = anchor(&key)?;

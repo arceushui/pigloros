@@ -1414,6 +1414,7 @@ mod tests {
 
     #[test]
     fn selector_output_limit_decouples_public_plugin_protocol() {
+        assert_eq!(crate::adapter_transport::MAX_OUTPUT_BYTES, 67_108_864);
         let mut case = selector_attempt();
         case.budget.output_bytes = 8;
         case.transport_caps.max_attempt_bytes = 1_048_576;
