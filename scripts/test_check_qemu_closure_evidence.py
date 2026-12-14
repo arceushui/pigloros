@@ -61,7 +61,7 @@ PATHS = {
     "kernel": store("linux-6.12.117"),
     "kernelDev": store("linux-6.12.117-dev"),
     "systemd": store("systemd-260.5"),
-    "qemu": store("qemu-host-cpu-only-10.1.2"),
+    "qemu": store("qemu-host-cpu-only-11.1.2"),
     "trustedCertificate": store("root-hash-dev-test.crt"),
     "kernelConfig": store("linux-config-6.12.117"),
     "collector": store("piglor-qemu-evidence"),
@@ -971,6 +971,8 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual([m["type"] for m in verdict["builtin_trusted_keys"]], ["asymmetric"])
                 self.assertEqual(verdict["mountfsd"]["processes"], {"310": DAEMON, "311": WORKER})
                 self.assertEqual(verdict["nixpkgs"]["narHash"], checker.PINNED_NIXPKGS_NAR_HASH)
+                self.assertEqual(verdict["nixpkgs_qemu"]["narHash"], checker.PINNED_QEMU_NIXPKGS_NAR_HASH)
+                self.assertEqual(verdict["qemu_version"], "11.1.2")
                 self.assertEqual(verdict["kernel_command_line"], CMDLINE.rstrip("\n"))
 
     def test_timeout_proof_oracle_is_bound_by_evidence_provenance(self):
@@ -1247,11 +1249,37 @@ class EvidenceTests(unittest.TestCase):
             lambda lock: lock["nodes"]["nixpkgs"]["locked"].update(url="https://example.org/n.tar.gz"),
             lambda lock: lock["nodes"]["nixpkgs"]["locked"].update(lastModified=1),
             lambda lock: lock["nodes"]["root"].update(inputs={"nixpkgs": "nixpkgs", "x": "x"}),
+            lambda lock: lock["nodes"]["nixpkgs-qemu"]["locked"].update(narHash="sha256-AAAA"),
+            lambda lock: lock["nodes"]["nixpkgs-qemu"]["locked"].update(lastModified=1),
+            lambda lock: lock["nodes"]["root"].update(inputs={"nixpkgs": "nixpkgs"}),
+            lambda lock: lock["nodes"].pop("nixpkgs-qemu"),
+            lambda lock: lock["nodes"]["nixpkgs-qemu"]["locked"].update(url="https://example.org/q.tar.gz"),
+            lambda lock: lock["nodes"]["nixpkgs-qemu"]["locked"].update(type="github"),
         ):
             lock = json.loads(json.dumps(FLAKE_LOCK))
             change(lock)
             with self.subTest(change=change), self.assertRaises(checker.EvidenceError):
                 checker.check(root, "x86_64", CERTIFICATE, lock,
+                              untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
+
+    def test_the_evaluated_qemu_input_and_version_are_the_reviewed_ones(self):
+        recorded = json.loads(json.dumps(FLAKE_LOCK))
+        recorded["nodes"]["nixpkgs-qemu"]["locked"]["narHash"] = "sha256-AAAA"
+        unrecorded = json.loads(json.dumps(FLAKE_LOCK))
+        del unrecorded["nodes"]["nixpkgs-qemu"]
+        changes = [
+            (lambda f: f.update({"host/flake-metadata.json": json.dumps({"locks": recorded})}),
+             "evaluated flake inputs differ"),
+            (lambda f: f.update({"host/flake-metadata.json": json.dumps({"locks": unrecorded})}),
+             "evaluated flake inputs differ"),
+        ]
+        for name in ("qemu-host-cpu-only-10.2.4", "qemu-host-cpu-only-11.1.20", "qemu-11.1.2",
+                     "qemu-host-cpu-only-11.1.2-x"):
+            changes.append((lambda f, name=name: with_paths(f, qemu=store(name)),
+                            "the host QEMU is not qemu-host-cpu-only-11.1.2"))
+        for change, message in changes:
+            with self.subTest(message=message), self.assertRaisesRegex(checker.EvidenceError, message):
+                checker.check(self.evidence(change=change), "x86_64", CERTIFICATE, FLAKE_LOCK,
                               untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
 
     def test_runner_accelerator_and_network_are_verified(self):
