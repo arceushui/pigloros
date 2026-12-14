@@ -3,6 +3,7 @@ use std::fs;
 use pos_core::{
     deletion_receipt, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
 };
+use pos_store::sqlite::SqliteStore;
 
 use super::*;
 use crate::command::Command;
@@ -73,7 +74,7 @@ fn request_of(fixture: &Installed, epoch: u64) -> TestResult<KeyDestructionReque
 /// installed, so that the subject is not enrolled through a ceremony.
 fn registered(
     epochs: &[u64],
-    then: impl FnOnce(&mut KeyRegistryStateV1, &Installed) -> TestResult,
+    then: impl FnOnce(&mut SqliteStore, &Installed) -> TestResult,
 ) -> TestResult<Installed> {
     let fixture = Installed::uninstalled()?;
     let mut store = open_attached(&fixture.store_path())?;
@@ -86,8 +87,8 @@ fn registered(
             None,
         ))?;
     }
-    then(&mut registry, &fixture)?;
     store.save_key_registry(&registry)?;
+    then(&mut store, &fixture)?;
     drop(store);
     fixture.install()?;
     Ok(fixture)
@@ -252,8 +253,8 @@ fn a_subject_that_was_never_enrolled_is_refused_before_the_prompt() -> TestResul
 
 #[test]
 fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestResult {
-    let fixture = registered(&[1], |registry, fixture| {
-        registry.begin_key_destruction(request_of(fixture, 1)?)?;
+    let fixture = registered(&[1], |store, fixture| {
+        store.begin_key_registry_destruction(request_of(fixture, 1)?)?;
         Ok(())
     })?;
     assert_eq!(rotate(&fixture), Err(CliError::DestructionRetryLater));
@@ -263,10 +264,10 @@ fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestRes
 
 #[test]
 fn a_subject_with_only_a_retained_key_counts_as_not_enrolled() -> TestResult {
-    let fixture = registered(&[1, 2], |registry, fixture| {
+    let fixture = registered(&[1, 2], |store, fixture| {
         let request = request_of(fixture, 2)?;
-        registry.begin_key_destruction(request)?;
-        registry.complete_key_destruction(request, deletion_receipt(&request))?;
+        store.begin_key_registry_destruction(request)?;
+        store.complete_key_registry_destruction(request, deletion_receipt(&request))?;
         Ok(())
     })?;
     let registry = stored_registry(&fixture)?;
