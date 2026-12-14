@@ -233,17 +233,71 @@ impl SystemdTransientUnitTransport {
         started: &SystemdVerifiedStart,
         invocation: [u8; 16],
     ) -> Result<SystemdUnitResultObservation, SystemdUnitResultError> {
+        #[cfg(feature = "test-support")]
+        let mut reads = SettledReads::new(started.unit_name().as_str());
         loop {
+            #[cfg(feature = "test-support")]
+            let read_began = Instant::now();
             let read = self.read_unit_result(started, invocation).await;
-            if !matches!(
+            let unsettled = matches!(
                 read,
                 Err(SystemdUnitResultError::NotSettled { .. }
                     | SystemdUnitResultError::StateChanged)
-            ) {
+            );
+            #[cfg(feature = "test-support")]
+            reads.read(read_began.elapsed(), unsettled);
+            if !unsettled {
                 return read;
             }
             tokio::time::sleep(SETTLE_POLL).await;
         }
+    }
+}
+
+/// Test-support: the settled-result reads of one unit, reported once when
+/// the read loop ends or is cancelled by its deadline.
+#[cfg(feature = "test-support")]
+struct SettledReads {
+    unit: String,
+    began: Instant,
+    reads: u32,
+    slowest: Duration,
+    last_unsettled: Option<Duration>,
+}
+
+#[cfg(feature = "test-support")]
+impl SettledReads {
+    fn new(unit: &str) -> Self {
+        Self {
+            unit: unit.to_owned(),
+            began: Instant::now(),
+            reads: 0,
+            slowest: Duration::ZERO,
+            last_unsettled: None,
+        }
+    }
+
+    fn read(&mut self, took: Duration, unsettled: bool) {
+        self.reads += 1;
+        self.slowest = self.slowest.max(took);
+        if unsettled {
+            self.last_unsettled = Some(self.began.elapsed());
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for SettledReads {
+    fn drop(&mut self) {
+        crate::report(&format!(
+            "terminal-capture timing: unit {} settled reads {} over {:?} slowest {:?} \
+             last unsettled at {:?}",
+            self.unit,
+            self.reads,
+            self.began.elapsed(),
+            self.slowest,
+            self.last_unsettled
+        ));
     }
 }
 

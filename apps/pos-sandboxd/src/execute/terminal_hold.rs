@@ -638,6 +638,30 @@ impl SystemdTransientUnitTransport {
             .deadlines
             .result_cutoff(window.settle_by, Instant::now());
         let service = self.settled_result(unit, result_by.into());
+        #[cfg(feature = "test-support")]
+        let (adapter, service) = {
+            let began = Instant::now();
+            let name = started.unit_name().as_str();
+            (
+                Box::pin(async move {
+                    let joined = adapter.await;
+                    crate::report(&format!(
+                        "terminal-capture timing: unit {name} settle result adapter joined after {:?}",
+                        began.elapsed()
+                    ));
+                    joined
+                }),
+                Box::pin(async move {
+                    let read = service.await;
+                    crate::report(&format!(
+                        "terminal-capture timing: unit {name} settle result service read after {:?} ok={}",
+                        began.elapsed(),
+                        read.is_ok()
+                    ));
+                    read
+                }),
+            )
+        };
         let joined = by(result_by, async { tokio::join!(adapter, service) }).await;
         #[cfg(feature = "test-support")]
         crate::report(&settle_step_report(
