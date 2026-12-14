@@ -1,13 +1,3 @@
-//! ADR-061 revision 4 compatibility gates, run through the #541 engine.
-//!
-//! Two independently written guests (Rust and C) implement the same
-//! `pigloros:plugin/community-plugin@0.1.0` behaviour. Their validated outputs
-//! must equal each other, an in-test oracle of the specified behaviour, and
-//! themselves on every repetition. Both run under the default V1 execution
-//! profile (64 MiB of memory, 10^9 fuel). The recorded budget measurements
-//! are exact, because fuel and memory are deterministic for the pinned
-//! Wasmtime and fixture bytes.
-
 pub mod common;
 
 use std::sync::LazyLock;
@@ -23,7 +13,6 @@ use pos_runtime::community_plugin_host::{
     PluginOutputV1, TrapReproductionV1,
 };
 
-/// Bytes of one committed compatibility fixture.
 macro_rules! fixture {
     ($name:literal) => {
         include_bytes!(concat!(
@@ -50,7 +39,6 @@ const LARGE_OBSERVATION_BYTES: usize = 1024 * 1024;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// Fuel, memory and host calls of one measured invocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Measurement {
     guest: &'static str,
@@ -61,7 +49,6 @@ struct Measurement {
     host_calls: u64,
 }
 
-/// Measurements recorded in `docs/evidence/adr-061-r4-prototype.md`.
 const MEASUREMENTS: [Measurement; 6] = [
     measured("rust", "describe", 4, 3_113, 1_179_648, 0),
     measured("rust", "reduce", 4, 21_112, 1_179_648, 3),
@@ -70,7 +57,6 @@ const MEASUREMENTS: [Measurement; 6] = [
     measured("c", "reduce", 19, 20_744, 131_072, 3),
     measured("c", "reduce-1MiB", 19, 9_982_361, 1_179_648, 3),
 ];
-/// Component byte sizes recorded in the evidence document.
 const COMPONENT_BYTES: [(&str, usize); 2] = [("rust", 51_947), ("c", 88_893)];
 
 const fn measured(
@@ -132,7 +118,6 @@ fn fnv1a(mut hash: u64, input: &[u8]) -> u64 {
     hash
 }
 
-/// The specified `reduce`/`drive` output, computed independently of both guests.
 fn expected_output(observation: &[u8], event_type: &str) -> PluginOutputV1 {
     let mut random = [0; 16];
     let mut reader = blake3::Hasher::new_keyed(&DOMAIN).finalize_xof();
@@ -291,10 +276,6 @@ fn fuel_exhaustion_is_fuel_exhausted_and_discards_completed_host_calls() {
             run(guest, GuestExport::Reduce, &observation, exact).is_ok(),
             "{name}"
         );
-        // Half the budget runs out while hashing the observation, after the
-        // guest's `record-operational-log` call succeeded; the failure carries
-        // none of that work. Wasmtime checks fuel only at function entries and
-        // loop headers, so no sharper edge than the measured total is assumed.
         let half = DeterministicBudgetV1 {
             fuel: total / 2,
             ..BUDGET

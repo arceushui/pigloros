@@ -1,24 +1,3 @@
-//! The steerable probe guest, run through the #541 engine.
-//!
-//! `probe-guest.wasm` is the compatibility Rust guest with faults selected by
-//! its observation bytes, under both `reduce` and `drive`: `reserved` drafts
-//! the reserved host release-activation Event type under a valid output
-//! digest, `fallback-declared` and `fallback-activated` draft the ADR-119
-//! reserved host types the same way (#665), and `bad-digest` returns a zeroed
-//! output digest. Any other observation behaves exactly like the Rust guest.
-//!
-//! These tests prove only the guest side of the selectors: this
-//! crate cannot reach the registry or the real worker, so the host's
-//! `ReservedHostDraft` refusal is proven by PCF-CPH-013 and, for the ADR-119
-//! types, by PCF-CPH-017 of PCH1 version 2, and the pass that `bad-digest`
-//! fails with `InvalidGuestOutput` by PCF-CPH-014, in the PCH1 runner.
-//!
-//! The probe guest also reaches each host-call and output limit of a release
-//! budget exactly (#625): the `res.5` to `res.7` sub-cases of the Plugin
-//! conformance fixtures lower its `state_bytes`, `log_calls` and `log_bytes`
-//! budgets one below what its `drive` uses, and the real worker proves them at
-//! pass level (`apps/pos-plugin-worker/tests/conformance_fixtures_public.rs`).
-
 pub mod common;
 
 use std::sync::LazyLock;
@@ -31,14 +10,11 @@ use pos_runtime::community_plugin_host::{
     PluginOutputV1, PLUGIN_RELEASE_ACTIVATED_EVENT_TYPE_V1,
 };
 
-/// The committed probe guest, built by `build-fixtures.sh`.
 const PROBE_GUEST: &[u8] = include_bytes!(
     "../../../plugins/community/examples/compatibility-prototype/fixtures/probe-guest.wasm"
 );
 const OPTIONS: InvocationOptionsV1 = options(42, 1);
-/// The exports the selectors steer.
 const EXPORTS: [GuestExport; 2] = [GuestExport::Reduce, GuestExport::Drive];
-/// Observations next to the selectors, which must not select anything.
 const UNSELECTED: [&[u8]; 5] = [
     b"observation",
     b"reserve",
@@ -46,15 +22,8 @@ const UNSELECTED: [&[u8]; 5] = [
     b"fallback-declare",
     b"fallback-activated ",
 ];
-/// The ADR-119 fallback declaration type.
-///
-/// This crate does not depend on `pos-core`, so the ADR-119 types are spelled
-/// out; they equal `COMPOSITION_FALLBACK_DECLARED_EVENT_TYPE_V1` and
-/// `COMPOSITION_FALLBACK_ACTIVATED_EVENT_TYPE_V1`.
 const DECLARED: &str = "pigloros.composition.fallback-declared";
-/// The ADR-119 fallback activation type.
 const ACTIVATED: &str = "pigloros.composition.fallback-activated";
-/// Each type selector and the reserved host Event type its draft carries.
 const TYPE_SELECTORS: [(&[u8], &str); 3] = [
     (b"reserved", PLUGIN_RELEASE_ACTIVATED_EVENT_TYPE_V1),
     (b"fallback-declared", DECLARED),
@@ -104,8 +73,6 @@ fn unselected_observations_behave_exactly_like_the_rust_guest() {
     }
 }
 
-/// The probe guest under `selector` drafts exactly one Event of `reserved`
-/// under a valid digest, and is otherwise equal to the Rust guest.
 fn drafts_the_reserved_type(export: GuestExport, selector: &[u8], reserved: &str) {
     let rust = ok(run(&GUESTS.rust, export, selector), "Rust guest");
     let mut expected = ok(rust.result, "Rust guest output");
@@ -145,8 +112,6 @@ fn the_bad_digest_selector_is_invalid_guest_output() {
     }
 }
 
-/// The failure of the probe guest's `drive` of `b"observation"` under `budget`,
-/// or `None` when it returns.
 fn drive_under(budget: DeterministicBudgetV1) -> Option<CommunityPluginHostErrorV1> {
     let execution = execution(budget);
     let invocation = invocation(b"observation");
@@ -156,8 +121,6 @@ fn drive_under(budget: DeterministicBudgetV1) -> Option<CommunityPluginHostError
         .err()
 }
 
-/// One budget member at exactly what the probe guest's `drive` uses, the same
-/// member one below it, and the error that the lower budget gives.
 struct Bound {
     name: &'static str,
     exact: DeterministicBudgetV1,
@@ -165,9 +128,6 @@ struct Bound {
     error: CommunityPluginHostErrorV1,
 }
 
-/// The `drive` uses three host calls (time, random and log), one Event whose
-/// payload is the 8-byte state, the 8-byte state itself, and one log call
-/// whose message is `drive` (5 bytes).
 const BOUNDS: [Bound; 5] = [
     Bound {
         name: "host_calls",
