@@ -22,8 +22,10 @@ execution step is one committed guest-v1 invocation.
 
 For the plugin-conformance layer: Publisher signature proves attribution only.
 
-For the plugin-conformance layer: results are Local-relaxation engineering
-evidence, not hosted conformance.
+For the plugin-conformance layer: hosted execution runs under the Sandbox Provider
+in the dual-architecture QEMU TCG dev/test lane (not Tier-1 production release
+authority or Stable promotion); in-process test runs remain Local-relaxation
+engineering evidence.
 
 For the replay-conformance layer: results are Local-relaxation engineering
 evidence, not hosted conformance. The Experiment host binary is the replay

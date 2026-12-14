@@ -14,14 +14,17 @@ SUPERVISOR = "crates/pos-plugin-supervisor/README.md"
 ADAPTER = "apps/pos-plugin-conformance-adapter/README.md"
 
 ADAPTER_SENTENCE = "The EAI1/EAO1 subject adapter is `apps/pos-plugin-conformance-adapter`."
-EVIDENCE = "Results are Local-relaxation engineering evidence, not hosted conformance."
+EVIDENCE = (
+    "Hosted execution runs under the Sandbox Provider in the dual-architecture QEMU TCG dev/test"
+    " lane; in-process test runs remain Local-relaxation engineering evidence."
+)
 WORKER = "The pos-plugin-worker binary must be built into the directory of this binary."
 
 BOTH = f"# Title\n\n{ADAPTER_SENTENCE} {EVIDENCE}\n"
 ALL_THREE = f"# Title\n\n{ADAPTER_SENTENCE} {EVIDENCE} {WORKER}\n"
 
 WRAPPED_ADAPTER = ADAPTER_SENTENCE.replace(" adapter is ", " adapter\nis ")
-WRAPPED_EVIDENCE = EVIDENCE.replace(" not ", "\n  not ")
+WRAPPED_EVIDENCE = EVIDENCE.replace(" runs ", "\n  runs ")
 WRAPPED_WORKER = WORKER.replace(" built ", "\nbuilt ")
 REWORDED_ADAPTER = ADAPTER_SENTENCE.replace("is `", "is the `")
 

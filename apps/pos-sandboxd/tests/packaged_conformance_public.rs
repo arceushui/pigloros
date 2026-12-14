@@ -502,3 +502,57 @@ fn the_binary_fails_a_usage_error_with_a_diagnostic_and_no_report() -> TestResul
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn plugin_stage_holds_the_installation_and_exports_inputs() -> TestResult {
+    if std::env::var_os(PRIVILEGED_COMPOSITION_TEST).is_none() {
+        return run_isolated("plugin_stage_holds_the_installation_and_exports_inputs");
+    }
+    if fs::metadata("/proc/self")?.uid() != 0 {
+        return Err("the isolated conformance child is not root".into());
+    }
+    let scratch = tempfile::tempdir()?;
+    let vectors = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/pos-reference/tests/vectors/sim1-ddi/x86-64");
+    let image = scratch.path().join("image.raw");
+    let expanded = Command::new("gzip")
+        .arg("-dc")
+        .arg(vectors.join("image.raw.gz"))
+        .stdout(fs::File::create(&image)?)
+        .status()?;
+    assert!(expanded.success());
+    let (adapter, spi1, provider) = (
+        scratch.path().join("adapter"),
+        scratch.path().join("spi1"),
+        scratch.path().join("provider"),
+    );
+    fs::write(&adapter, b"adapter")?;
+    fs::write(&spi1, b"spi1 bytes")?;
+    fs::write(&provider, b"provider bytes")?;
+    let export = scratch.path().join("export");
+    fs::create_dir(&export)?;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
+    let arguments: Vec<OsString> = vec![
+        "plugin-stage".into(),
+        image.into(),
+        vectors.join("signer.der").into(),
+        VECTOR_KEY_DESCRIPTION.into(),
+        adapter.into(),
+        spi1.into(),
+        "runtime.key".into(),
+        provider.into(),
+        std::env::current_exe()?.into(),
+        fixtures.into(),
+        "0".into(),
+        export.clone().into(),
+    ];
+    let mut report = Vec::new();
+    run_mode(arguments, io::empty(), &mut report, describe, release).await?;
+    let text = String::from_utf8(report)?;
+    assert!(text.starts_with("staged\t/var/lib/pigloros/sandbox/providers"));
+    assert!(export.join("request.cbor").is_file());
+    assert!(export.join("executors.cbor").is_file());
+    assert!(export.join("provenance.json").is_file());
+    assert!(!Path::new("/var/lib/pigloros").exists());
+    Ok(())
+}
