@@ -1,12 +1,3 @@
-//! The metric-conformance case payload of provider contract 2.0.0 and its `MCS1` composite.
-//!
-//! The payload is RFC 8785 JSON (`pigloros.metric-conformance.case.v2`, profile section 5):
-//! `{"schema", "family", "algorithm", "subcases": [...]}` with one to sixty-four sub-cases. Each
-//! sub-case names its member by record kind, BLAKE3 digest and length (or `null`), its
-//! expectation and, for the gate families, its stimulus. The members are the entries of the
-//! family's `MCS1` composite, `["MCS1", 1, [[digest32, member], ...]]`, each addressed by the
-//! BLAKE3 of its bytes in strictly increasing digest order.
-
 use std::collections::BTreeMap;
 
 use ciborium::value::Value;
@@ -17,30 +8,21 @@ use serde::Deserialize;
 
 use super::{CONTRACT_VERSION, PROVIDER_ID, SCHEMA_ID};
 
-/// The magic of the member composite.
 const COMPOSITE_MAGIC: &str = "MCS1";
-/// The largest number of sub-cases one payload holds.
 const MAX_SUBCASES: usize = 64;
-/// The largest member ceiling an oversized-member stimulus may select: the #222 transport's
-/// compiled member ceiling, 64 MiB.
 const MAX_MEMBER_CEILING: u64 = 64 * 1024 * 1024;
 
-/// The members of a composite, by the lowercase hexadecimal BLAKE3 of their bytes.
 pub(super) type MembersV1 = BTreeMap<String, Vec<u8>>;
 
-/// The record kind a result expectation names.
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
 pub(super) enum OutputRecordV1 {
-    /// An `MTR1` metric result.
     #[serde(rename = "MTR1")]
     Metric,
-    /// An `MQR1` quantization result.
     #[serde(rename = "MQR1")]
     Quantization,
 }
 
 impl OutputRecordV1 {
-    /// The record name.
     pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Metric => "MTR1",
@@ -49,69 +31,46 @@ impl OutputRecordV1 {
     }
 }
 
-/// What a sub-case comes to, compared between the expectation and the subject's observation.
 #[derive(Eq, PartialEq)]
 pub(super) enum OutcomeV1 {
-    /// A result record with the lowercase hexadecimal BLAKE3 of its bytes.
     Result {
         record: OutputRecordV1,
         digest: String,
     },
-    /// A closed `MetricErrorV1` with its wire code, name and first coordinate.
     MetricError {
         code: u8,
         error: String,
         coordinate: String,
     },
-    /// The requested capability or network use is denied.
     Denied,
-    /// The #222 transport rejected the member with the named error.
     TransportRejection(String),
-    /// The requested execution steps exceed the attempt's budget.
     ResourceLimit,
-    /// The presented provider contract is not the one the subject reads.
     IncompatibleContract,
-    /// Nothing was refused and the sub-case carries no input.
     NoInput,
-    /// A sub-case the subject does not decide, with its expectation kind.
     EvaluatorOwned(&'static str),
 }
 
-/// The stimulus gate a sub-case passes before its input is computed.
 pub(super) enum GateV1 {
-    /// The subject requests a capability.
     Capability(String),
-    /// The subject attempts network use.
     Network,
-    /// The subject requests this many execution steps.
     Steps(u64),
-    /// The provider contract presented to the subject is its own.
     Contract { own: bool },
 }
 
-/// The input of a sub-case the subject computes.
 pub(super) enum InputV1 {
-    /// An `MTI1` member.
     Metric(Vec<u8>),
-    /// An `MTQ1` member.
     Quantization(Vec<u8>),
-    /// A zero-filled `MTI1` member of `length` bytes sent through the #222 transport under the
-    /// member ceiling `ceiling`.
     Oversized { length: usize, ceiling: u64 },
 }
 
-/// What the subject does for a sub-case.
 pub(super) enum StepV1 {
-    /// The sub-case is decided by the evaluator or the generator, not by the subject.
     EvaluatorOwned(&'static str),
-    /// The subject passes the gate, then computes the input.
     Subject {
         gate: Option<GateV1>,
         input: Option<InputV1>,
     },
 }
 
-/// One validated sub-case.
 pub(super) struct SubCaseV1 {
     pub(super) id: String,
     pub(super) expect: OutcomeV1,
@@ -215,7 +174,6 @@ struct ContractText {
 }
 
 impl ContractText {
-    /// Whether this is the provider contract the subject reads.
     fn is_own(&self) -> bool {
         self.provider_id == PROVIDER_ID && self.contract_version == CONTRACT_VERSION
     }
@@ -259,7 +217,6 @@ enum StimulusText {
     },
 }
 
-/// The members of one `MCS1` composite, or `None` when `bytes` is not one.
 fn composite_members(bytes: &[u8]) -> Option<MembersV1> {
     let Ok(Value::Array(fields)) = ciborium::from_reader::<Value, _>(bytes) else {
         return None;
@@ -281,7 +238,6 @@ fn composite_members(bytes: &[u8]) -> Option<MembersV1> {
         };
         let address = blake3::hash(member);
         let key = address.to_hex().to_string();
-        // Lowercase hexadecimal orders like the digest bytes.
         let increasing = members
             .last_key_value()
             .is_none_or(|(previous, _)| previous < &key);
@@ -293,7 +249,6 @@ fn composite_members(bytes: &[u8]) -> Option<MembersV1> {
     Some(members)
 }
 
-/// The members of the first auxiliary member that is an `MCS1` composite.
 pub(super) fn find_composite(auxiliary: &[AttemptArtifact]) -> Option<MembersV1> {
     auxiliary
         .iter()
@@ -301,7 +256,6 @@ pub(super) fn find_composite(auxiliary: &[AttemptArtifact]) -> Option<MembersV1>
 }
 
 impl MemberText {
-    /// The record kind and bytes of the composite member this names: its digest, its length.
     fn resolve(&self, members: &MembersV1) -> Option<(RecordText, Vec<u8>)> {
         members
             .get(&self.blake3)
@@ -311,7 +265,6 @@ impl MemberText {
 }
 
 impl ExpectText {
-    /// The outcome the sub-case expects.
     fn outcome(self) -> OutcomeV1 {
         match self {
             Self::Result { record, blake3, .. } => OutcomeV1::Result {
@@ -337,8 +290,6 @@ impl ExpectText {
     }
 }
 
-/// The step of a sub-case the subject decides, from its stimulus and resolved member. An
-/// `MTR1` member is never an input of the subject.
 fn subject_step(
     stimulus: Option<StimulusText>,
     member: Option<(RecordText, Vec<u8>)>,
@@ -376,8 +327,6 @@ fn subject_step(
             ceiling_bytes,
             ..
         }) => {
-            // A member one byte over the ceiling is refused exactly as a longer one is, so the
-            // stimulus never allocates more than one byte beyond the ceiling.
             let length = (ceiling_bytes <= MAX_MEMBER_CEILING)
                 .then_some(bytes.min(ceiling_bytes.saturating_add(1)))
                 .and_then(|length| usize::try_from(length).ok())?;
@@ -392,7 +341,6 @@ fn subject_step(
 }
 
 impl SubCaseText {
-    /// The validated sub-case, or `None` when it violates the grammar.
     fn resolve(self, members: &MembersV1) -> Option<SubCaseV1> {
         let expect = self.expect.outcome();
         let member = self
@@ -417,8 +365,6 @@ impl SubCaseText {
     }
 }
 
-/// The sub-cases of a payload of `family` whose members are `members`, or `None` when the
-/// payload violates the grammar or names a member the composite lacks.
 pub(super) fn parse(bytes: &[u8], family: &str, members: &MembersV1) -> Option<Vec<SubCaseV1>> {
     serde_json::from_slice::<PayloadText>(bytes)
         .ok()

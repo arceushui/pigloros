@@ -1327,6 +1327,19 @@ impl<I> AttemptLifecycle<I> {
         Ok(LiveAttemptSnapshot { attempts })
     }
 
+    /// Fence this runtime for recovery without waiting for any attempt:
+    /// admission closes permanently, every claim before its AGR1 is voided,
+    /// every granted and running attempt is cancelled, and the registry and
+    /// the staging ledger stop committing intents and issuing grants. The
+    /// snapshot is not taken, so a later [`Self::fence_and_snapshot`] may
+    /// still take it, and that call still waits for every running attempt to
+    /// end. Calling it again, or before [`Self::fence_and_snapshot`], is
+    /// harmless.
+    pub fn fence_now(&self) {
+        drop(self.fence());
+        self.quarantine();
+    }
+
     /// Close admission under the attempts lock, void every claim, cancel
     /// every granted and running attempt; the waits for the started runs.
     fn fence(&self) -> Vec<watch::Receiver<bool>> {

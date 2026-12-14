@@ -66,6 +66,7 @@ lsm_get_self_attr
 lsm_list_modules
 madvise
 membarrier
+memfd_create
 mkdirat
 mmap
 mprotect

@@ -1838,6 +1838,47 @@ mod cases {
         Ok(())
     }
 
+    /// The fence without the view cancels a running attempt and closes
+    /// admission at once; the later snapshot still waits for the attempt to
+    /// end.
+    #[tokio::test(start_paused = true)]
+    async fn the_fence_now_cancels_at_once_and_the_later_snapshot_still_waits() -> TestResult {
+        let runtime = Runtime::new()?;
+        let fixture = manager(1).await?;
+        let steps = FixtureSteps::over(&fixture.transport, fixture.bound)
+            .behaving(Behaviour::RunsUntilCancelled);
+        let owned = runtime.lifecycle.admit_granted(FakeInput::new(1))?;
+        let run = Box::pin(owned.run_with(&steps, (), budget()?));
+        let fence = async {
+            steps.executing().await;
+            runtime.lifecycle.fence_now();
+            // A second fence is harmless.
+            runtime.lifecycle.fence_now();
+            // Admission, intents and grants close at once, before any wait.
+            let refused = matches!(
+                runtime.lifecycle.admit_granted(FakeInput::new(2)),
+                Err(AttemptLifecycleError::Fenced)
+            );
+            let commits = runtime.commits().map_err(|error| error.to_string());
+            let closed = (refused, runtime.grants(), commits);
+            let snapshot = runtime.lifecycle.fence_and_snapshot().await;
+            (closed, snapshot)
+        };
+        let (ended, ((refused, grants, commits), snapshot)) = tokio::join!(run, fence);
+        assert!(refused, "admission stays open after the fence");
+        assert!(!grants, "grants stay open after the fence");
+        assert!(!commits?, "intents stay open after the fence");
+        assert_eq!(ended.cancel_source(), Some(CancelSource::Revocation));
+        cleaned(&ended)?;
+        // The snapshot was taken only after the cancelled attempt ended.
+        let snapshot = snapshot?;
+        assert_eq!(snapshot.attempts().len(), 1);
+        assert!(snapshot.attempts()[0].cleanup_proved());
+        assert!(!runtime.grants());
+        assert!(!runtime.admits()?);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn concurrent_recovery_fences_hand_out_one_snapshot() -> TestResult {
         let runtime = Runtime::new()?;
