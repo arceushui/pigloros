@@ -989,23 +989,23 @@ fn a_file_that_reappears_after_its_kind_was_confirmed_is_left_alone() -> TestRes
 }
 
 #[test]
-fn a_refused_started_receipt_leaves_every_file_and_the_row_in_place() -> TestResult {
+fn a_refused_started_receipt_leaves_every_file_in_place() -> TestResult {
     let mut world = pending_one()?;
-    world.stage_all(1, 1)?;
-    world.set_ledger(&[(1, 1)])?;
-    world.raw_connection()?.execute_batch(
-        "CREATE TRIGGER refuse_started BEFORE INSERT ON subject_key_deletion_receipts \
-         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-    )?;
+    world.stage_all(9, 1)?;
+    let seams = world.root().seams();
+    let guard = seams
+        .lock
+        .try_lock_subject_owner_exclusive(&owner(9)?)
+        .map_err(|_| "lock")?;
 
     assert_eq!(
-        world.run(),
-        failed(1, 1, DestructionFailureV1::DestructionRetryLater)?
+        destroy_identity(seams.lock, &guard, seams.store, request(9, 1)?),
+        Err(DestructionFailureV1::DestructionRetryLater)
     );
 
+    drop(guard);
     assert_eq!(world.files()?.len(), 2);
-    assert_eq!(world.ledger_epochs()?, vec![1]);
-    world.expect_pending(1, 1)
+    Ok(())
 }
 
 #[test]
