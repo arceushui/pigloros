@@ -51,7 +51,7 @@ PRODUCER_SHA256 = {
     "scripts/generate_pmf1_golden_vectors.py": "9db51b0b079ee38715ea536dc589cd55cd06254e997c419321529c98f77ecf3e",
     "scripts/check_provider_conformance.py": "2fce695ef7c992a59aa13bd3c6595015c9b29d1c8a910e4991091efc9b5680a5",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "954d3e30e87faba855862b2553551b212de04c9fa8e37f568ad883c77a08c5fb",
-    "scripts/check_qemu_closure_evidence.py": "bb55d6111dccf681b140cf00fcce4f4d6b8993f3b1039463371a10306b1779b7",
+    "scripts/check_qemu_closure_evidence.py": "c65614105e7ead9943475c0a1ba67987b507308862ef970617514171b02645d3",
     "deploy/nixos/flake.nix": "3d5558a3a192902fd2da192e3ecb133c913ff2fa73db01f7e42ec68146affb4d",
     "deploy/nixos/flake.lock": "a60c3aa0dd11024e8e1beedfb9ff6ddd8198ff93fbb58be15da7d604c32ecc68",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",

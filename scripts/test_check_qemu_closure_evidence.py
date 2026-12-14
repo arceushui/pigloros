@@ -971,6 +971,8 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual([m["type"] for m in verdict["builtin_trusted_keys"]], ["asymmetric"])
                 self.assertEqual(verdict["mountfsd"]["processes"], {"310": DAEMON, "311": WORKER})
                 self.assertEqual(verdict["nixpkgs"]["narHash"], checker.PINNED_NIXPKGS_NAR_HASH)
+                self.assertEqual(verdict["nixpkgs_qemu"]["narHash"], checker.PINNED_QEMU_NIXPKGS_NAR_HASH)
+                self.assertEqual(verdict["qemu_version"], "11.1.2")
                 self.assertEqual(verdict["kernel_command_line"], CMDLINE.rstrip("\n"))
 
     def test_timeout_proof_oracle_is_bound_by_evidence_provenance(self):
@@ -1251,6 +1253,8 @@ class EvidenceTests(unittest.TestCase):
             lambda lock: lock["nodes"]["nixpkgs-qemu"]["locked"].update(lastModified=1),
             lambda lock: lock["nodes"]["root"].update(inputs={"nixpkgs": "nixpkgs"}),
             lambda lock: lock["nodes"].pop("nixpkgs-qemu"),
+            lambda lock: lock["nodes"]["nixpkgs-qemu"]["locked"].update(url="https://example.org/q.tar.gz"),
+            lambda lock: lock["nodes"]["nixpkgs-qemu"]["locked"].update(type="github"),
         ):
             lock = json.loads(json.dumps(FLAKE_LOCK))
             change(lock)
@@ -1261,12 +1265,19 @@ class EvidenceTests(unittest.TestCase):
     def test_the_evaluated_qemu_input_and_version_are_the_reviewed_ones(self):
         recorded = json.loads(json.dumps(FLAKE_LOCK))
         recorded["nodes"]["nixpkgs-qemu"]["locked"]["narHash"] = "sha256-AAAA"
-        for change, message in (
+        unrecorded = json.loads(json.dumps(FLAKE_LOCK))
+        del unrecorded["nodes"]["nixpkgs-qemu"]
+        changes = [
             (lambda f: f.update({"host/flake-metadata.json": json.dumps({"locks": recorded})}),
              "evaluated flake inputs differ"),
-            (lambda f: with_paths(f, qemu=store("qemu-host-cpu-only-10.2.4")),
-             "the host QEMU is not qemu-host-cpu-only-11.1.2"),
-        ):
+            (lambda f: f.update({"host/flake-metadata.json": json.dumps({"locks": unrecorded})}),
+             "evaluated flake inputs differ"),
+        ]
+        for name in ("qemu-host-cpu-only-10.2.4", "qemu-host-cpu-only-11.1.20", "qemu-11.1.2",
+                     "qemu-host-cpu-only-11.1.2-x"):
+            changes.append((lambda f, name=name: with_paths(f, qemu=store(name)),
+                            "the host QEMU is not qemu-host-cpu-only-11.1.2"))
+        for change, message in changes:
             with self.subTest(message=message), self.assertRaisesRegex(checker.EvidenceError, message):
                 checker.check(self.evidence(change=change), "x86_64", CERTIFICATE, FLAKE_LOCK,
                               untrusted_certificate=UNTRUSTED, reviewer_key_id=REVIEWER)
