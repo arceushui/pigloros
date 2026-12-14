@@ -31,7 +31,7 @@ pub struct SubjectKeyArtifactObservation {
     /// The name that holds the file.
     pub slot: SubjectKeyArtifactSlot,
     /// The `[st_dev, st_ino]` pair of the locked handle, taken before any
-    /// unlink, as `store_file_id` yields it for the ADR-123 file-id encoding.
+    /// unlink, as `store_file_id` yields it for the file-id encoding.
     pub file_id: [u64; 2],
 }
 
@@ -71,7 +71,7 @@ impl SubjectEncryptorLock {
 
     /// Open and lock each present name of one reserved wrap or binding and
     /// observe its file before anything is unlinked, so that the caller can
-    /// make the ADR-137 D1 `Started` receipt durable first.
+    /// make the `Started` receipt durable first.
     ///
     /// `owner` must be this lock's exclusive session/inventory lock of the
     /// name's owner. The directory is admitted as staging admits it. Each
@@ -134,7 +134,7 @@ impl SubjectKeyArtifactDeletion<'_> {
     /// sync, and a no-follow lookup must report both names absent. A repeated
     /// begin and finish of an already deleted artifact succeeds, and the
     /// directory is still synchronized. An `Ok` is the absence evidence the
-    /// caller records in the D1 `Confirmed` receipt.
+    /// caller records in the `Confirmed` receipt.
     ///
     /// # Errors
     /// Returns `Unavailable(InterfaceUnavailable)` for a name that no longer
