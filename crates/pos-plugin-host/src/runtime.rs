@@ -1,15 +1,3 @@
-//! The pinned runtime identity that an execution profile records.
-//!
-//! ADR-061 revision 4 decision 2 records the exact Wasmtime version, its
-//! resolved feature set, the Engine configuration and the trap table in the
-//! execution profile. This module is their single source: the engine builds
-//! its configuration from [`PINNED_ENGINE_CONFIG`], and the test-only
-//! `derived_runtime` derives the trap table from the pinned `wasmtime::Trap`
-//! codes themselves. The constant that production code records is
-//! [`pos_runtime::community_plugin_host::pinned_runtime_v1`]; a unit test here
-//! proves the derivation equals it, so a Wasmtime change that alters either
-//! fails that test.
-
 use std::sync::LazyLock;
 
 #[cfg(test)]
@@ -22,20 +10,10 @@ use wasmtime::Trap;
 
 use crate::lift::widen;
 
-/// Exact Wasmtime release of the worker.
-///
-/// A new pin is a new execution-profile version.
 pub const WASMTIME_VERSION: &str = "51.0.1";
 
-/// Pinned Wasm stack ceiling, in bytes, for every invocation.
-///
-/// A deeper guest call stack traps with `StackOverflow`.
 pub const MAX_WASM_STACK_BYTES: usize = 512 * 1024;
 
-/// The resolved Wasmtime feature set, sorted.
-///
-/// `scripts/check_wasmtime_feature_pin.py` fails CI when Cargo resolves any
-/// other set; a test keeps its list equal to this one.
 pub const RESOLVED_WASMTIME_FEATURES: [&str; 6] = [
     "component-model",
     "cranelift",
@@ -45,19 +23,12 @@ pub const RESOLVED_WASMTIME_FEATURES: [&str; 6] = [
     "wasmtime-jit-icache-coherence",
 ];
 
-/// The pinned Engine configuration that the engine applies and profiles record.
 pub const PINNED_ENGINE_CONFIG: PinnedEngineConfigV1 = PinnedEngineConfigV1 {
     max_wasm_stack: widen(MAX_WASM_STACK_BYTES),
     consume_fuel: true,
     epoch_interruption: true,
 };
 
-/// The test-only derivation of the runtime, checked against `pinned_runtime_v1`.
-///
-/// The trap table has one row for every `wasmtime::Trap` code of the pinned
-/// version, in code order, so it names `OutOfFuel`, `Interrupt` and every
-/// code the ADR-061 decision 6 table does not list.
-///
 /// # Errors
 ///
 /// Returns the profile's trap-table rejection; the pinned table satisfies it,
@@ -72,10 +43,6 @@ pub fn derived_runtime() -> Result<PinnedComponentRuntimeV1, CommunityPluginProf
     )
 }
 
-/// Whether `runtime` records exactly this engine's runtime.
-///
-/// It compares the same values the pinned runtime records, without building
-/// (and so without re-validating) a second runtime.
 pub(crate) fn is_pinned_runtime(runtime: &PinnedComponentRuntimeV1) -> bool {
     runtime.wasmtime_version() == WASMTIME_VERSION
         && runtime.resolved_features() == RESOLVED_WASMTIME_FEATURES
@@ -83,14 +50,8 @@ pub(crate) fn is_pinned_runtime(runtime: &PinnedComponentRuntimeV1) -> bool {
         && runtime.trap_table() == TRAP_TABLE.as_slice()
 }
 
-/// The pinned trap table, built once from the pinned trap codes.
 static TRAP_TABLE: LazyLock<Vec<TrapTableEntryV1>> = LazyLock::new(trap_table);
 
-/// One row for every trap code of the pinned version, in code order.
-///
-/// The row key is the `Debug` text of the trap code. `Debug` formatting is not
-/// a stability promise of Wasmtime; the exact version pin and the
-/// `PINNED_TRAP_CODES` test, which lists every key, guard against a change.
 fn trap_table() -> Vec<TrapTableEntryV1> {
     (0..=u8::MAX)
         .filter_map(Trap::from_u8)
@@ -101,13 +62,6 @@ fn trap_table() -> Vec<TrapTableEntryV1> {
         .collect()
 }
 
-/// The ADR-061 revision 4 decision 6 outcome of one pinned trap code.
-///
-/// Revision 5 decision 3 applies the table to the codes Wasmtime 51.0.1
-/// defines, so `AlwaysTrapAdapter` is absent and every unlisted code is
-/// `other`. A canonical-ABI lift failure of a guest return is not a trap at
-/// all: the host's lift reports it without a trap code, and the engine maps
-/// it to `InvalidGuestOutput`.
 pub(crate) const fn trap_outcome(trap: Trap) -> TrapOutcomeV1 {
     match trap {
         Trap::OutOfFuel => TrapOutcomeV1::FuelExhausted,
@@ -137,7 +91,6 @@ mod tests {
 
     use ComponentTrapClassV1 as Class;
 
-    /// Every Wasmtime 51.0.1 trap code, in code order.
     const PINNED_TRAP_CODES: [&str; 56] = [
         "StackOverflow",
         "MemoryOutOfBounds",
@@ -197,7 +150,6 @@ mod tests {
         "HostcallFuelExhausted",
     ];
 
-    /// Every row whose outcome is not the `other` class.
     const CLASSIFIED: [(&str, TrapOutcomeV1); 15] = [
         ("StackOverflow", TrapOutcomeV1::Trap(Class::StackExhausted)),
         (
@@ -239,8 +191,6 @@ mod tests {
             "ArrayOutOfBounds",
             TrapOutcomeV1::Trap(Class::MemoryOutOfBounds),
         ),
-        // Canonical-ABI lift codes come only from fused adapters inside a
-        // Component; the host's own lift of a guest return never traps.
         ("InvalidChar", TrapOutcomeV1::Trap(Class::Other)),
         ("ListOutOfBounds", TrapOutcomeV1::Trap(Class::Other)),
     ];
