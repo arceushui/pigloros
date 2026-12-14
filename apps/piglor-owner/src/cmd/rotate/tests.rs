@@ -72,11 +72,27 @@ fn request_of(fixture: &Installed, epoch: u64) -> TestResult<KeyDestructionReque
 
 fn register_epochs(store: &mut SqliteStore, fixture: &Installed, epochs: &[u64]) -> TestResult {
     let mut registry = store.load_key_registry()?.ok_or("registry")?;
+    add_epochs(&mut registry, fixture, epochs)?;
+    store.save_key_registry(&registry)?;
+    Ok(())
+}
+
+fn add_epochs(
+    registry: &mut KeyRegistryStateV1,
+    fixture: &Installed,
+    epochs: &[u64],
+) -> TestResult {
     for epoch in epochs {
         registry.register_key(registration_of(fixture, *epoch)?)?;
     }
-    store.save_key_registry(&registry)?;
     Ok(())
+}
+
+fn seeded_store(epochs: &[u64]) -> TestResult<(Installed, SqliteStore)> {
+    let fixture = Installed::uninstalled()?;
+    let mut store = open_attached(&fixture.store_path())?;
+    register_epochs(&mut store, &fixture, epochs)?;
+    Ok((fixture, store))
 }
 
 fn registration_of(fixture: &Installed, epoch: u64) -> TestResult<KeyRegistrationV1> {
@@ -94,9 +110,7 @@ fn registered(
     epochs: &[u64],
     then: impl FnOnce(&mut SqliteStore, &Installed) -> TestResult,
 ) -> TestResult<Installed> {
-    let fixture = Installed::uninstalled()?;
-    let mut store = open_attached(&fixture.store_path())?;
-    register_epochs(&mut store, &fixture, epochs)?;
+    let (fixture, mut store) = seeded_store(epochs)?;
     then(&mut store, &fixture)?;
     drop(store);
     fixture.install()?;
