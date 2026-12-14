@@ -70,6 +70,24 @@ fn request_of(fixture: &Installed, epoch: u64) -> TestResult<KeyDestructionReque
     ))
 }
 
+fn register_epochs(store: &mut SqliteStore, fixture: &Installed, epochs: &[u64]) -> TestResult {
+    let mut registry = store.load_key_registry()?.ok_or("registry")?;
+    for epoch in epochs {
+        registry.register_key(registration_of(fixture, *epoch)?)?;
+    }
+    store.save_key_registry(&registry)?;
+    Ok(())
+}
+
+fn registration_of(fixture: &Installed, epoch: u64) -> TestResult<KeyRegistrationV1> {
+    let request = request_of(fixture, epoch)?;
+    Ok(KeyRegistrationV1::new(
+        request.identity,
+        request.expected_material_digest,
+        None,
+    ))
+}
+
 /// A store whose registry holds data keys at `epochs` before the namespace is
 /// installed, so that the subject is not enrolled through a ceremony.
 fn registered(
@@ -78,16 +96,7 @@ fn registered(
 ) -> TestResult<Installed> {
     let fixture = Installed::uninstalled()?;
     let mut store = open_attached(&fixture.store_path())?;
-    let mut registry = store.load_key_registry()?.ok_or("registry")?;
-    for epoch in epochs {
-        let request = request_of(&fixture, *epoch)?;
-        registry.register_key(KeyRegistrationV1::new(
-            request.identity,
-            request.expected_material_digest,
-            None,
-        ))?;
-    }
-    store.save_key_registry(&registry)?;
+    register_epochs(&mut store, &fixture, epochs)?;
     then(&mut store, &fixture)?;
     drop(store);
     fixture.install()?;

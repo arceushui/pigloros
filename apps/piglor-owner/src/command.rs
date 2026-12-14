@@ -40,15 +40,19 @@ pub enum Command {
 }
 
 impl Command {
+    const NAMES: [(&'static str, Self); 5] = [
+        ("enroll", Self::Enroll),
+        ("write-field", Self::WriteField),
+        ("read-field", Self::ReadField),
+        ("grant-consent", Self::GrantConsent),
+        ("rotate", Self::Rotate),
+    ];
+
     fn from_name(name: &OsStr) -> Option<Self> {
-        match name.to_str()? {
-            "enroll" => Some(Self::Enroll),
-            "write-field" => Some(Self::WriteField),
-            "read-field" => Some(Self::ReadField),
-            "grant-consent" => Some(Self::GrantConsent),
-            "rotate" => Some(Self::Rotate),
-            _ => None,
-        }
+        let name = name.to_str()?;
+        Self::NAMES
+            .iter()
+            .find_map(|(known, command)| (*known == name).then_some(*command))
     }
 
     const fn takes_tag(self) -> bool {
