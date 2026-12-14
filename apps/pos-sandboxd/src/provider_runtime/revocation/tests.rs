@@ -473,10 +473,12 @@ fn the_reserve_is_the_sources_own(
 /// Invariant 40 through the live source: an exchange with no more than the
 /// reserve left fences the open lifecycle, closing its grants at once,
 /// without taking the snapshot; the next exchange with a full budget takes
-/// it. That the fence cancels a running attempt and that the later
-/// snapshot waits for it are proved on the lifecycle's own fence. A fence
-/// runtime that cannot be built takes the same path after the fence, which
-/// runs before it is built.
+/// it. The live lifecycle admits only a verified staged input, which needs
+/// the whole staging pipeline, so no attempt runs here: that the fence
+/// cancels a running attempt and that the later snapshot waits for it are
+/// proved on the lifecycle's own `fence_now` over a fake input. The fence
+/// runtime has no seam to fail its build; that path starts after the fence,
+/// which runs first on every path through step 4.
 fn a_budget_refusal_fences_the_live_lifecycle(
     admitted: &AdmittedSelectorProvider,
     signer: &KeyFileRuntimeSigner,
