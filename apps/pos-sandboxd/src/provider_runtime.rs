@@ -60,6 +60,7 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use pos_reference::sandbox_provider_protocol::SandboxLimit;
 use pos_reference::selector::installation::authority::{
@@ -147,6 +148,16 @@ enum AdmissionState {
 struct LiveAttempts<'a>(&'a OnceLock<AdmissionState>);
 
 impl AttemptStateSource for LiveAttempts<'_> {
+    const SIGN_AND_WRITE_RESERVE: Duration = revocation::SIGN_AND_WRITE_RESERVE;
+
+    /// The lifecycle's fence without the wait, once a lifecycle exists. In
+    /// `Starting` or `ReconcileFailed` there is none, and nothing to fence.
+    fn fence(&self) {
+        if let Some(AdmissionState::Open(port)) = self.0.get() {
+            port.lifecycle.fence_now();
+        }
+    }
+
     fn attempt_states(&self) -> impl Future<Output = Option<Vec<AttemptCleanupState>>> + Send {
         let lifecycle = match self.0.get() {
             Some(AdmissionState::Open(port)) => Some(&port.lifecycle),
