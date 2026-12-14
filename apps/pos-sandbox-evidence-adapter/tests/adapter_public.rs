@@ -1,10 +1,6 @@
 #![cfg(target_os = "linux")]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-//! Public-interface tests of the #444 evidence adapter: the real binary reads
-//! a real EAI1 stream on stdin and writes a valid EAO1 observation, through
-//! the pos-reference codec, as the DDI's `/adapter` does inside the unit.
-
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt as _;
@@ -68,7 +64,6 @@ fn encoded(payload: &[u8]) -> TestResult<Vec<u8>> {
     Ok(stream)
 }
 
-/// Run the real binary with `arguments`, feeding it `input`.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn spawn(arguments: &[&str], input: &[u8]) -> TestResult<std::process::Output> {
     let mut child = Command::new(BINARY)
@@ -83,7 +78,6 @@ fn spawn(arguments: &[&str], input: &[u8]) -> TestResult<std::process::Output> {
         .ok_or("no stdin")?
         .write_all(input)
         .or_else(|error| {
-            // A refused run may close stdin before reading it.
             if error.kind() == std::io::ErrorKind::BrokenPipe {
                 Ok(())
             } else {
@@ -158,8 +152,6 @@ fn a_stream_that_is_not_one_exact_eai1_attempt_writes_nothing_and_exits_2() -> T
     Ok(())
 }
 
-/// A writer that accepts nothing, or accepts everything and refuses to flush,
-/// and counts the `write` calls it gets.
 struct Refusing {
     accepted: Vec<u8>,
     writes: usize,
@@ -196,7 +188,6 @@ fn an_unwritable_or_unflushable_output_is_an_output_failure() -> TestResult {
             &mut writer,
         );
         assert_eq!(result, Err(AdapterRunError::Output));
-        // The complete stream is handed over in exactly one write, never in frames.
         assert_eq!(writer.writes, 1);
         if refuse_write {
             assert!(writer.accepted.is_empty());
