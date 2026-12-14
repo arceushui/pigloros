@@ -17,16 +17,22 @@
 //! 5. the read-only B6 readiness check: the erasure fence table of the store
 //!    must exist and be readable. No row is read; each command checks the rows
 //!    of its own Timelines, and the owner never writes or reconciles them;
-//! 6. first-ledger provisioning: only when the nonce ledger is absent, the
-//!    canonical empty ledger is created under the held lock. A present ledger,
-//!    valid or not, is never touched.
+//! 6. SNL1 admission: the canonical empty ledger is created under the held
+//!    lock only when the nonce ledger is absent, and the ledger then must
+//!    decode and validate. A present ledger is never rewritten;
+//! 7. orphan recovery: every unregistered attempt of this store is cleaned up,
+//!    except an attempt whose recorded root Timeline carries a B6 row, which
+//!    is left for a later start. A store with no key registry has no attempts,
+//!    and compose creates none.
+//!
+//! The destruction recovery that follows is not run yet.
 //!
 //! A refusal after the store opened closes the store by managed disposal. The
 //! owner reports a key mismatch, unproven disposal and any lock, pre-screen
 //! or constructor refusal as [`OwnerRootErrorV1::StoreLockUnavailable`], an
 //! unreadable fence table as [`OwnerRootErrorV1::ErasureFenceUnreadable`], and
-//! an unbound mode binding or an unprovisionable ledger as
-//! [`OwnerRootErrorV1::InterfaceUnavailable`].
+//! an unbound mode binding, an unprovisionable or undecodable ledger and a
+//! refused orphan recovery as [`OwnerRootErrorV1::InterfaceUnavailable`].
 //!
 //! [`OwnerRootV1::seams`] hands out the consumer seams: the qualified store,
 //! the append-MAC key, the bound permit and the durable nonce reservation over
@@ -60,6 +66,9 @@ use pos_store::sqlite::subject_append_receipts::SubjectAppendMacKeyV1;
 use pos_store::subject_nonce_reservation::{
     DurableSubjectNonceReservationV1, SubjectNonceLedgerStorageErrorV1, SubjectNonceLedgerStorageV1,
 };
+
+use crate::enrollment::read_ledger;
+use crate::orphan_recovery::recover_orphans;
 
 /// The leaf of the E16 state directory that holds the lock, the ledger and the
 /// append-MAC key.
@@ -281,7 +290,8 @@ fn bind_seams(
         })
 }
 
-/// Run the read-only B6 table check, then provision the first ledger.
+/// Run the read-only erasure fence table check, ledger admission and orphan
+/// recovery.
 fn admit_readiness(
     store: &mut QualifiedSqliteStoreV1,
     lock: &SubjectEncryptorLock,
@@ -291,10 +301,28 @@ fn admit_readiness(
         .map_err(OwnerStoreCompositionErrorV1::Store)
         .map_err(report)
         .and_then(|ready| ready.ok().ok_or(OwnerRootErrorV1::ErasureFenceUnreadable))
-        .and_then(|()| provision_ledger(lock))
+        .and_then(|()| admit_after_probe(store, lock))
 }
 
-/// Create the canonical empty ledger when it is absent.
+/// Admit the ledger, then recover the orphans of unregistered attempts.
+fn admit_after_probe(
+    store: &mut QualifiedSqliteStoreV1,
+    lock: &SubjectEncryptorLock,
+) -> Result<(), OwnerRootErrorV1> {
+    admit_ledger(lock).and_then(|()| recover_startup(store, lock))
+}
+
+/// Create the canonical empty ledger when it is absent, then require the
+/// ledger to decode and validate.
+fn admit_ledger(lock: &SubjectEncryptorLock) -> Result<(), OwnerRootErrorV1> {
+    provision_ledger(lock).and_then(|()| {
+        read_ledger(lock)
+            .map(drop)
+            .ok_or(OwnerRootErrorV1::InterfaceUnavailable)
+    })
+}
+
+/// Create the empty ledger when it is absent.
 fn provision_ledger(lock: &SubjectEncryptorLock) -> Result<(), OwnerRootErrorV1> {
     SubjectNonceLedgerV1::new(Vec::new())
         .ok()
@@ -305,6 +333,16 @@ fn provision_ledger(lock: &SubjectEncryptorLock) -> Result<(), OwnerRootErrorV1>
                 .then_some(())
                 .ok_or(OwnerRootErrorV1::InterfaceUnavailable)
         })
+}
+
+/// Recover the orphans of unregistered attempts of this store.
+fn recover_startup(
+    store: &mut QualifiedSqliteStoreV1,
+    lock: &SubjectEncryptorLock,
+) -> Result<(), OwnerRootErrorV1> {
+    recover_orphans(lock, store)
+        .map(drop)
+        .map_err(|_| OwnerRootErrorV1::InterfaceUnavailable)
 }
 
 /// Close a store the root will not keep. A close that is not proven leaves the
