@@ -280,14 +280,17 @@ impl ProviderImageSnapshot {
 
     /// Join this snapshot's retained image to the currently installed authority.
     ///
-    /// The fixed installation is reopened: a pending SIR1 update rejects, and
-    /// its authenticated APT1/TRS1/RVS1 and provider records must still be the
-    /// exact authority this snapshot's SPX1 named. The selector commits SIR1
-    /// before sending any RCU1 and removes it only after installing the
-    /// successor SIC1, so at the instants checked a committed newer revocation
-    /// is either pending or installed, and both reject. The same retained image,
-    /// GPT, executable, EROFS root, verity superblock, root-verity-sig JSON and
-    /// CMS proof are then rechecked at fresh host time.
+    /// The fixed installation is re-admitted by a run that started after this
+    /// call (shared with concurrent checks on the same retained admission): a
+    /// pending SIR1 update rejects, its `installation-digest` must be the
+    /// retained one, and its authenticated APT1/TRS1/RVS1 and provider records
+    /// must still be the exact authority this snapshot's SPX1 named. The
+    /// selector commits SIR1 before sending any RCU1 and removes it only after
+    /// installing the successor SIC1, so at the instants checked a committed
+    /// newer revocation is either pending or installed, and both reject. The
+    /// same retained image, GPT, executable, EROFS root, verity superblock,
+    /// root-verity-sig JSON and CMS proof are then rechecked at fresh host
+    /// time.
     ///
     /// This is a point-in-time check against installed selector heads, not a
     /// provider-held RVS1 floor or attempt reservation. A revocation committed
@@ -300,18 +303,24 @@ impl ProviderImageSnapshot {
     /// inputs, a non-EROFS root, a mismatched verity superblock or
     /// root-verity-sig JSON, or a proof no longer valid at host time.
     pub fn admit_held_image(&self) -> Result<HeldImageAdmission<'_>, InstallationError> {
-        self.join_current(InstalledSelectorState::open(), SystemTime::now)
+        self.join_current(self.admitted.current(), SystemTime::now)
             .map_err(JoinFault::into_error)
     }
 
-    /// [`Self::admit_held_image`] against the `current` installation at
-    /// `clock`, naming which half of the join failed.
+    /// Re-admission runs of the retained admission started so far.
+    #[cfg(test)]
+    pub(crate) fn re_admission_runs(&self) -> usize {
+        self.admitted.re_admission_runs()
+    }
+
+    /// [`Self::admit_held_image`] against the `current` re-admitted
+    /// installation at `clock`, naming which half of the join failed.
     pub(crate) fn join_current(
         &self,
-        current: Result<InstalledSelectorState, InstallationError>,
+        current: Result<Arc<AdmittedSelectorProvider>, InstallationError>,
         clock: fn() -> SystemTime,
     ) -> Result<HeldImageAdmission<'_>, JoinFault> {
-        current_authority(&self.admitted, &self.request, current)
+        current_authority(&self.request, current)
             .map_err(JoinFault::Authority)
             .and_then(|authority| {
                 check_image(&self.admitted, &self.request, clock)
@@ -327,14 +336,14 @@ impl ProviderImageSnapshot {
 
     /// The authority half of the held-image join for a request not yet
     /// snapshotted: `request` must name the `admitted` authority retained at
-    /// runtime startup, then to the current installation's authority.
+    /// runtime startup, then the authority of the installation `current`
+    /// re-admits, which it is asked for only after the first check passed.
     pub(crate) fn join_authority(
         admitted: &AdmittedSelectorProvider,
         request: &SandboxExecuteRequest,
-        current: Result<InstalledSelectorState, InstallationError>,
+        current: impl FnOnce() -> Result<Arc<AdmittedSelectorProvider>, InstallationError>,
     ) -> Result<AdmittedAuthority, InstallationError> {
-        check_authority(admitted, request)
-            .and_then(|_| current_authority(admitted, request, current))
+        check_authority(admitted, request).and_then(|_| current_authority(request, current()))
     }
 }
 
@@ -372,27 +381,14 @@ impl SnapshotFault {
     }
 }
 
-/// The `current` installation's authority for `request`, joined to the
-/// `admitted` installation retained at startup: refused unless the current
-/// SIC1 `installation-digest` is the retained one, so every held-image
-/// recheck makes this check.
+/// The authority of the `current` re-admitted installation for `request`.
+/// Every re-admission requires the retained SIC1 `installation-digest`, so
+/// every held-image recheck is served by a run that makes that check.
 fn current_authority(
-    admitted: &AdmittedSelectorProvider,
     request: &SandboxExecuteRequest,
-    current: Result<InstalledSelectorState, InstallationError>,
+    current: Result<Arc<AdmittedSelectorProvider>, InstallationError>,
 ) -> Result<AdmittedAuthority, InstallationError> {
-    let retained = admitted.bootstrap().installed().manifest().digest();
-    current
-        .and_then(|current| {
-            if current.manifest().digest() == retained {
-                Ok(current)
-            } else {
-                Err(InstallationError::ArtifactInvalid)
-            }
-        })
-        .and_then(InstalledSelectorState::authenticate_bootstrap)
-        .and_then(AuthenticatedSelectorBootstrap::admit_provider)
-        .and_then(|current| check_authority(&current, request))
+    current.and_then(|current| check_authority(&current, request))
 }
 
 /// One snapshot's retained image, admitted against current installed authority.
@@ -453,22 +449,25 @@ impl<'snapshot> HeldImageAdmission<'snapshot> {
     /// Re-read the installed authority and require it to still be the one
     /// this admission's request names immediately before `StartTransientUnit`.
     ///
-    /// The fixed installation is reopened: a pending SIR1 update rejects, and
-    /// the installed APT1, TRS1, RVS1 and provider records must still be the
-    /// exact authority the request named. Because every digest binds its
-    /// epoch, success returns the same authority that was admitted.
+    /// The fixed installation is re-admitted by a run that started after this
+    /// call (shared with concurrent checks on the same retained admission): a
+    /// pending SIR1 update rejects, its `installation-digest` must be the
+    /// retained one, and the installed APT1, TRS1, RVS1 and provider records
+    /// must still be the exact authority the request named. Because every
+    /// digest binds its epoch, success returns the same authority that was
+    /// admitted.
     ///
     /// # Errors
     /// Rejects pending recovery and any stale or substituted authority.
     pub fn recheck_authority(&self) -> Result<AdmittedAuthority, InstallationError> {
-        self.recheck_with(InstalledSelectorState::open())
+        self.recheck_with(self.snapshot.admitted.current())
     }
 
     fn recheck_with(
         &self,
-        current: Result<InstalledSelectorState, InstallationError>,
+        current: Result<Arc<AdmittedSelectorProvider>, InstallationError>,
     ) -> Result<AdmittedAuthority, InstallationError> {
-        current_authority(&self.snapshot.admitted, &self.snapshot.request, current)
+        current_authority(&self.snapshot.request, current)
     }
 }
 
@@ -1120,13 +1119,23 @@ pub mod tests {
             artifact.file().read_exact_at(&mut byte, 0)?;
             byte[0] ^= 1;
             artifact.file().write_all_at(&byte, 0)?;
-            assert!(snapshot.join_current(current(), fixture_time).is_err());
+            assert!(snapshot
+                .join_current(rejoin(&snapshot, current), fixture_time)
+                .is_err());
         }
         Ok(())
     }
 
     fn current() -> Result<InstalledSelectorState, InstallationError> {
         admitted_state().map_err(|_| InstallationError::Io)
+    }
+
+    /// One re-admission run of `snapshot`'s retained admission against `open`.
+    fn rejoin(
+        snapshot: &ProviderImageSnapshot,
+        open: impl FnOnce() -> Result<InstalledSelectorState, InstallationError>,
+    ) -> Result<Arc<AdmittedSelectorProvider>, InstallationError> {
+        snapshot.admitted.current_with(open)
     }
 
     #[test]
@@ -1137,7 +1146,7 @@ pub mod tests {
             fixture_time,
         )?;
         let admission = snapshot
-            .join_current(current(), fixture_time)
+            .join_current(rejoin(&snapshot, current), fixture_time)
             .map_err(JoinFault::into_error)?;
         assert!(std::ptr::eq(admission.snapshot(), &raw const snapshot));
         assert_eq!(admission.proof(), snapshot.proof());
@@ -1167,7 +1176,7 @@ pub mod tests {
         let later = || fixture_time() + Duration::from_secs(1);
         assert_ne!(
             snapshot
-                .join_current(current(), later)
+                .join_current(rejoin(&snapshot, current), later)
                 .map_err(JoinFault::into_error)?
                 .proof(),
             snapshot.proof()
@@ -1190,7 +1199,9 @@ pub mod tests {
             fixture_time,
         )?;
         let expired = || UNIX_EPOCH + Duration::from_secs(2_200_000_000);
-        assert!(snapshot.join_current(current(), expired).is_err());
+        assert!(snapshot
+            .join_current(rejoin(&snapshot, current), expired)
+            .is_err());
         Ok(())
     }
 
@@ -1205,7 +1216,7 @@ pub mod tests {
             fixture_time,
         )?;
         snapshot
-            .join_current(fixture.installed(), fixture_time)
+            .join_current(rejoin(&snapshot, || fixture.installed()), fixture_time)
             .map_err(JoinFault::into_error)?;
 
         // SIR1 is durable before any RCU1 is sent, so reopening fails closed.
@@ -1230,7 +1241,7 @@ pub mod tests {
                 .authority_digests()
         );
         assert!(snapshot
-            .join_current(fixture.installed(), fixture_time)
+            .join_current(rejoin(&snapshot, || fixture.installed()), fixture_time)
             .is_err());
         let admission = ProviderImageSnapshot::from_installation(
             admitted_state()?,
@@ -1238,9 +1249,11 @@ pub mod tests {
             fixture_time,
         )?;
         let admission = admission
-            .join_current(current(), fixture_time)
+            .join_current(rejoin(&admission, current), fixture_time)
             .map_err(JoinFault::into_error)?;
-        assert!(admission.recheck_with(Ok(successor)).is_err());
+        assert!(admission
+            .recheck_with(rejoin(admission.snapshot(), || Ok(successor)))
+            .is_err());
         Ok(())
     }
 
@@ -1263,25 +1276,50 @@ pub mod tests {
         substituted.authenticate_bootstrap()?.admit_provider()?;
         let request = request_fixture()?;
         // The factory's join.
-        ProviderImageSnapshot::join_authority(&admitted, &request, current())?;
+        ProviderImageSnapshot::join_authority(&admitted, &request, || {
+            admitted.current_with(current)
+        })?;
         assert_eq!(
-            ProviderImageSnapshot::join_authority(&admitted, &request, changed()),
+            ProviderImageSnapshot::join_authority(&admitted, &request, || {
+                admitted.current_with(changed)
+            }),
             Err(InstallationError::ArtifactInvalid)
         );
         // The `send_grant` and `verify_input` joins.
         let snapshot = ProviderImageSnapshot::from_admitted(admitted, request, fixture_time)?;
         assert_eq!(
-            snapshot.join_current(changed(), fixture_time).map(drop),
+            snapshot
+                .join_current(rejoin(&snapshot, changed), fixture_time)
+                .map(drop),
             Err(JoinFault::Authority(InstallationError::ArtifactInvalid))
         );
         // The release recheck.
         let admission = snapshot
-            .join_current(current(), fixture_time)
+            .join_current(rejoin(&snapshot, current), fixture_time)
             .map_err(JoinFault::into_error)?;
         assert_eq!(
-            admission.recheck_with(changed()),
+            admission.recheck_with(rejoin(&snapshot, changed)),
             Err(InstallationError::ArtifactInvalid)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_the_retained_authority_refuses_asks_for_no_re_admission() -> TestResult {
+        let admitted = admitted_state()?
+            .authenticate_bootstrap()?
+            .admit_provider()?;
+        let mut request = request_fixture()?;
+        request.authority.apt1_digest = [9; 32];
+        let mut asked = 0;
+        assert!(
+            ProviderImageSnapshot::join_authority(&admitted, &request, || {
+                asked += 1;
+                admitted.current_with(current)
+            })
+            .is_err()
+        );
+        assert_eq!(asked, 0);
         Ok(())
     }
 
@@ -1293,9 +1331,12 @@ pub mod tests {
             fixture_time,
         )?;
         let admission = snapshot
-            .join_current(current(), fixture_time)
+            .join_current(rejoin(&snapshot, current), fixture_time)
             .map_err(JoinFault::into_error)?;
-        assert_eq!(admission.recheck_with(current())?, admission.authority());
+        assert_eq!(
+            admission.recheck_with(rejoin(&snapshot, current))?,
+            admission.authority()
+        );
         assert!(admission.recheck_with(Err(InstallationError::Io)).is_err());
         Ok(())
     }

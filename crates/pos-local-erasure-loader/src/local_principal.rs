@@ -1,27 +1,13 @@
-//! The store-recorded identity of the Local Principal (#1361) that every
-//! Local erasure root binds.
-//!
-//! It holds the well-known grant, authority and consent Timeline derivations,
-//! and the authority registry digest of the root grant a store records.
-//!
-//! The Gateway provisions the Principal; every root that composes the Local
-//! erasure authority reads it through this module, so the derivation
-//! contexts stay byte-identical across roots.
-
 use pos_core::{
     AuthorityPersistenceErrorV1, AuthorityPersistencePortV1, CapabilityGrantV1, Hash, TimelineId,
 };
 use thiserror::Error;
 use ulid::Ulid;
 
-/// Closed failures reading the recorded Local Principal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum LocalPrincipalReadErrorV1 {
-    /// The store's authority records cannot be read.
     #[error("Local Principal authority is unavailable")]
     Unavailable,
-    /// The store records a Local Principal grant whose authority record is
-    /// invalid or conflicts with its Timeline.
     #[error(
         "the store's Local Principal authority record is unreadable or conflicts with its \
          authority Timeline; restore the store from a backup"
@@ -29,14 +15,11 @@ pub enum LocalPrincipalReadErrorV1 {
     Corrupt,
 }
 
-/// The hash of the derivation `context`.
 #[must_use]
 pub fn derived_hash(context: &str) -> Hash {
     Hash::from_bytes(blake3::derive_key(context, &[]))
 }
 
-/// The Timeline identity of the derivation `context`: the 128-bit prefix of
-/// its hash, read as a ULID.
 #[must_use]
 pub fn derived_timeline(context: &str) -> TimelineId {
     let digest = blake3::derive_key(context, &[]);
@@ -45,29 +28,21 @@ pub fn derived_timeline(context: &str) -> TimelineId {
     TimelineId::from_ulid(Ulid::from_bytes(identity))
 }
 
-/// The one grant identity a store's Local Principal is recorded under.
 #[must_use]
 pub fn local_principal_grant_id() -> Hash {
     derived_hash("pigloros gateway local principal grant v1")
 }
 
-/// The authority Timeline the Local Principal's grant is issued on.
 #[must_use]
 pub fn local_principal_authority_timeline() -> TimelineId {
     derived_timeline("pigloros gateway local principal authority timeline v1")
 }
 
-/// The one consent Timeline of a store's Local Principal: a root Timeline
-/// under this well-known identity, which no client can create.
 #[must_use]
 pub fn local_principal_consent_timeline() -> TimelineId {
     derived_timeline("pigloros gateway local principal consent timeline v1")
 }
 
-/// The authority registry digest of the Local Principal root grant `store`
-/// records, or `None` when it records no Local Principal (a store resolves
-/// no chain for an absent leaf grant).
-///
 /// # Errors
 /// Returns [`LocalPrincipalReadErrorV1::Unavailable`] when the authority
 /// records cannot be read and [`LocalPrincipalReadErrorV1::Corrupt`] when
@@ -91,8 +66,6 @@ where
         })
 }
 
-/// An authority read error as a recorded digest: no chain for the absent
-/// leaf grant (`Conflict`) means no Local Principal.
 const fn absent_authority<T>(
     error: AuthorityPersistenceErrorV1,
 ) -> Result<Option<T>, LocalPrincipalReadErrorV1> {
@@ -114,7 +87,6 @@ mod tests {
 
     use super::*;
 
-    /// An authority port whose every read fails with one error.
     struct Failing(AuthorityPersistenceErrorV1);
 
     impl AuthorityPersistencePortV1 for Failing {
@@ -165,8 +137,6 @@ mod tests {
         }
     }
 
-    /// The derivation contexts are the ones the Gateway provisioned under;
-    /// the Timeline is the 128-bit prefix of its context's hash.
     #[test]
     fn the_local_principal_identities_are_their_fixed_derivations() {
         let grant = blake3::derive_key("pigloros gateway local principal grant v1", &[]);
@@ -196,8 +166,6 @@ mod tests {
         assert_ne!(derived_timeline("a"), derived_timeline("b"));
     }
 
-    /// An absent leaf is an unprovisioned store; an unreadable store and
-    /// every other refusal fail closed with their typed errors.
     #[test]
     fn the_recorded_registry_digest_maps_each_read_outcome() {
         assert_eq!(

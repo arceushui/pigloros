@@ -1,5 +1,6 @@
 //! Authentication of SIC1's pinned bootstrap authority.
 
+mod current;
 mod recovery_identity;
 mod resolve;
 mod update;
@@ -17,6 +18,7 @@ use ed25519_dalek::VerifyingKey;
 use rustix::rand::{getrandom, GetRandomFlags};
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use super::{InstallationObjectKind, InstalledSelectorState, MANIFEST_LIMIT};
 use crate::provider_admission::AdmittedProviderBinary;
@@ -146,6 +148,7 @@ pub struct AdmittedSelectorProvider {
     bootstrap: AuthenticatedSelectorBootstrap,
     provider: AdmittedSandboxProvider,
     provider_manifest: Vec<u8>,
+    current: current::Coalescer<Result<Arc<Self>, InstallationError>>,
 }
 
 impl InstalledSelectorState {
@@ -319,6 +322,7 @@ impl AuthenticatedSelectorBootstrap {
             bootstrap: self,
             provider,
             provider_manifest,
+            current: current::Coalescer::new(),
         })
     }
 
@@ -381,6 +385,50 @@ impl AdmittedSelectorProvider {
         &self.provider_manifest
     }
 
+    /// The current installation, re-admitted against this retained admission
+    /// by a run that started after this call.
+    ///
+    /// The run opens SIC1 (refusing a pending SIR1), requires its
+    /// `installation-digest` to be this admission's, authenticates its
+    /// authority and admits its provider. Concurrent calls on one retained
+    /// admission share one such run, but a run already in flight when a call
+    /// arrives never serves it, so every result is read after its call began.
+    /// A failed run fails every call it serves.
+    ///
+    /// # Errors
+    /// Pending recovery, a substituted installation, and any authentication
+    /// or admission failure of the current installation.
+    pub(crate) fn current(&self) -> Result<Arc<Self>, InstallationError> {
+        self.current
+            .ask_with(|| self.current_with(InstalledSelectorState::open))
+    }
+
+    /// One re-admission run of [`Self::current`] against the installation
+    /// `open` returns.
+    pub(crate) fn current_with(
+        &self,
+        open: impl FnOnce() -> Result<InstalledSelectorState, InstallationError>,
+    ) -> Result<Arc<Self>, InstallationError> {
+        let retained = self.bootstrap.installed.manifest().digest();
+        open()
+            .and_then(|current| {
+                if current.manifest().digest() == retained {
+                    Ok(current)
+                } else {
+                    Err(InstallationError::ArtifactInvalid)
+                }
+            })
+            .and_then(InstalledSelectorState::authenticate_bootstrap)
+            .and_then(AuthenticatedSelectorBootstrap::admit_provider)
+            .map(Arc::new)
+    }
+
+    /// Re-admission runs of this retained admission started so far.
+    #[cfg(test)]
+    pub(crate) fn re_admission_runs(&self) -> usize {
+        self.current.runs()
+    }
+
     pub(crate) fn selected_provider_sockets(&self) -> (&Path, &Path) {
         self.bootstrap.installed.manifest().provider_sockets()
     }
@@ -408,6 +456,79 @@ mod tests {
 
     fn bootstrap() -> Result<AuthenticatedSelectorBootstrap, Box<dyn std::error::Error>> {
         Ok(admitted_state()?.authenticate_bootstrap()?)
+    }
+
+    #[test]
+    fn a_re_admission_keeps_its_own_failure() -> TestResult {
+        let admitted = bootstrap()?.admit_provider()?;
+        assert_eq!(
+            admitted
+                .current_with(|| Err(InstallationError::Io))
+                .map(drop),
+            Err(InstallationError::Io)
+        );
+        assert_eq!(
+            admitted
+                .current_with(|| admitted_state()
+                    .map(|state| state.with_installation_digest([2; 32]))
+                    .map_err(|_| InstallationError::Io))
+                .map(drop),
+            Err(InstallationError::ArtifactInvalid)
+        );
+        admitted.current_with(|| admitted_state().map_err(|_| InstallationError::Io))?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_ask_after_a_change_is_served_by_a_run_that_sees_it() -> TestResult {
+        use crate::selector::installation::tests::updates::UpdateFixture;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let fixture = &UpdateFixture::new()?;
+        let admitted = &fixture.admitted()?;
+        let rejoin = move || {
+            admitted
+                .current
+                .ask_with(|| admitted.current_with(|| fixture.installed()))
+        };
+        std::thread::scope(|scope| -> TestResult {
+            let (started, starts) = channel();
+            let (release, released) = channel::<()>();
+            // A run that read the installation before the change is in flight.
+            let first = scope.spawn(move || {
+                admitted.current.ask_with(|| {
+                    admitted.current_with(|| {
+                        let state = fixture.installed();
+                        let _started = started.send(());
+                        let _released = released.recv();
+                        state
+                    })
+                })
+            });
+            starts.recv_timeout(Duration::from_mins(1))?;
+            // SIR1 is now pending, so any open made from here on refuses.
+            fixture.commit_live_update()?;
+            let second = scope.spawn(rejoin);
+            // The second ask queues behind the run in flight, which never serves it.
+            let deadline = std::time::Instant::now() + Duration::from_mins(1);
+            while admitted.current.queued_waiters() != 1 {
+                if std::time::Instant::now() > deadline {
+                    return Err("the second ask did not queue".into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            release.send(())?;
+            assert!(first.join().map_err(|_| "the first ask unwound")?.is_ok());
+            assert!(second
+                .join()
+                .map_err(|_| "the second ask unwound")?
+                .is_err());
+            Ok(())
+        })?;
+        assert_eq!(admitted.re_admission_runs(), 2);
+        assert!(rejoin().is_err());
+        Ok(())
     }
 
     #[test]

@@ -1,10 +1,3 @@
-//! #541 engine gates: load-time import types, pinned runtime, limits, trap
-//! classes and guest-output classification.
-//!
-//! `components/probe.wat` imports every `host-v1` function with its exact
-//! type and selects one misbehaviour from the Simulation Time it is given, so
-//! each closed outcome is reached through a real Wasmtime invocation.
-
 pub mod common;
 
 use std::sync::LazyLock;
@@ -24,8 +17,6 @@ use pos_runtime::community_plugin_host::{
 type Error = CommunityPluginHostErrorV1;
 
 const PROBE: &str = include_str!("components/probe.wat");
-/// A watchdog that never fires during a test, so only deterministic limits
-/// stop the guest.
 const NO_WATCHDOG: u32 = u32::MAX;
 
 struct Engine {
@@ -45,7 +36,6 @@ fn component(text: &str) -> Vec<u8> {
     ok(wat::parse_str(text), "component text")
 }
 
-/// Run the probe's `describe` with `selector` under `budget`.
 fn probe(selector: u64, budget: DeterministicBudgetV1) -> Option<Error> {
     ENGINE
         .host
@@ -83,7 +73,6 @@ fn wasm_traps_map_to_their_pinned_trap_classes() {
 fn fuel_and_memory_limits_are_not_traps() {
     assert_eq!(probe(7, BUDGET), Some(Error::FuelExhausted));
     assert_eq!(probe(8, BUDGET), Some(Error::MemoryLimitExceeded));
-    // Table growth past 65,536 elements is a limiter denial too.
     assert_eq!(probe(17, BUDGET), Some(Error::MemoryLimitExceeded));
 }
 
@@ -125,22 +114,15 @@ fn operational_logs_stop_at_their_call_message_and_byte_limits() {
 
 #[test]
 fn malformed_guest_values_are_invalid_guest_output_not_traps() {
-    // Invalid UTF-8 in a log message and a 31-byte random domain.
     assert_eq!(probe(12, BUDGET), Some(Error::InvalidGuestOutput));
     assert_eq!(probe(14, BUDGET), Some(Error::InvalidGuestOutput));
-    // A return the host's Canonical ABI lift cannot read, and a well-typed
-    // descriptor that fails validation.
     assert_eq!(probe(15, BUDGET), Some(Error::InvalidGuestOutput));
-    // A guest `realloc` that returns a pointer past memory while the host
-    // lowers a `deterministic-random` result.
     assert_eq!(probe(18, BUDGET), Some(Error::InvalidGuestOutput));
     assert_eq!(probe(0, BUDGET), Some(Error::InvalidGuestOutput));
 }
 
 #[test]
 fn a_trap_inside_realloc_stays_a_trap_table_outcome() {
-    // Unlike selector 18, whose `realloc` returns a bad pointer, here `realloc`
-    // itself executes `unreachable` while the host lowers a result.
     assert_eq!(
         probe(19, BUDGET),
         Some(trap(ComponentTrapClassV1::Unreachable))
@@ -158,7 +140,6 @@ fn guest_exports_must_have_their_exact_guest_v1_types() {
         (export \"pigloros:plugin/guest-v1@0.1.0\" (instance $g)))";
     let loaded = ENGINE.host.load(&component(untyped)).err();
     assert_eq!(loaded, Some(LoadError::MistypedGuestExport));
-    // One export at a time, then the right parameters with a wrong result.
     let variants = [
         (
             "(export \"describe\" (func $describe))",
@@ -225,7 +206,6 @@ fn imported_functions_must_have_their_exact_host_v1_types() {
     }
 }
 
-/// A runtime like the pinned one with one recorded value replaced.
 enum RuntimeChange {
     Version,
     Features,
@@ -310,8 +290,6 @@ fn invocations_outside_their_bounds_never_reach_the_guest() {
 
 #[test]
 fn the_watchdog_deadline_counts_epochs_after_the_invocation_starts() {
-    // A host of its own: advancing the shared engine's epoch would stop
-    // invocations running concurrently in other tests.
     let host = ok(ComponentHost::new(), "pinned engine");
     let rust = ok(host.load(RUST_GUEST), "Rust guest");
     host.increment_epoch();
