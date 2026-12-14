@@ -1354,9 +1354,11 @@ impl SelectorGrantCommitment {
             || requirement.policy_epoch != provider.policy.policy_epoch()
             || u64::from(attempt.mode.code()) != launch.execution_mode.code()
             || attempt.fixture_digest == [0; 32]
-            || !attempt
-                .capability_ids
-                .contains(&requirement.required_provider_capability.capability_id)
+            || (evaluation.subject_adapter != SubjectAdapterKind::PublicPluginProtocol
+                && !attempt
+                    .capability_ids
+                    .contains(&requirement.required_provider_capability.capability_id))
+            || !provider.supports_capabilities(&attempt.capability_ids)
             || !provider.supports_required_capability(&requirement.required_provider_capability)
         {
             return Err(SandboxAdmissionError::ConformanceMismatch);

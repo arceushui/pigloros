@@ -283,7 +283,7 @@ impl StagedInstallation {
         execution_mode: u64,
     ) -> Result<(Self, EvaluationRequest), Box<dyn Error>> {
         let state =
-            provider_state_for_mode(provider, limits, ProviderDefect::None, execution_mode)?;
+            provider_state_for_mode(provider, limits, ProviderDefect::None, execution_mode, true)?;
         let mut staged = Self::create_parent()?;
         let (evaluation, state) = execution_state_for_subject(state, corpus, true)?;
         let admitted = materialize_state(Path::new(SANDBOX_ARTIFACT_ROOT), state)?;
@@ -613,6 +613,7 @@ pub fn bootstrap_with_defect(
             syscalls: SyscallPolicy::Fixture,
             defect,
             execution_mode: 1,
+            include_plugin_capabilities: false,
         },
     )?;
     Ok(state.authenticate_bootstrap()?)
@@ -807,7 +808,7 @@ fn provider_state(
     limits: &StagedLimits,
     defect: ProviderDefect,
 ) -> Result<InstalledSelectorState, Box<dyn Error>> {
-    provider_state_for_mode(provider, limits, defect, 1)
+    provider_state_for_mode(provider, limits, defect, 1, false)
 }
 
 /// Validate `provider`'s files and build the installation state around its
@@ -817,6 +818,7 @@ fn provider_state_for_mode(
     limits: &StagedLimits,
     defect: ProviderDefect,
     execution_mode: u64,
+    include_plugin_capabilities: bool,
 ) -> Result<InstalledSelectorState, Box<dyn Error>> {
     let name = provider.key_file_name;
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
@@ -840,6 +842,7 @@ fn provider_state_for_mode(
             syscalls: SyscallPolicy::Guest,
             defect,
             execution_mode,
+            include_plugin_capabilities,
         },
     )
 }

@@ -538,6 +538,7 @@ mod tests {
                 assert_eq!(provider.key_file_name, "runtime.ed25519");
                 let mut eval =
                     EvaluationRequest::from_canonical_cbor(&corpus.request).map_err(display_err)?;
+                eval.request_id[14..].copy_from_slice(&0_u16.to_be_bytes());
                 eval.subject_artifact_digest = sim1;
                 eval.sandbox_requirement = Some(sample_requirement(sim1));
                 eval.output_capability.capability_digest = eval
