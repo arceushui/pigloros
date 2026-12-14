@@ -104,6 +104,7 @@ mod served {
                     purpose: "operation".to_owned(),
                     data_categories: vec!["timeline".to_owned()],
                     export_permitted: true,
+                    fork_permitted: false,
                 }],
             }),
             governance,
