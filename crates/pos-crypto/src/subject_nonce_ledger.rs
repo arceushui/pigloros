@@ -125,16 +125,35 @@ pub fn sha256_evidence(bytes: &[u8]) -> Vec<u8> {
     digest.to_vec()
 }
 
+/// The deterministic CBOR key `(owner_id, role 0, epoch)` that orders a row
+/// and names it in a destruction receipt.
+#[must_use]
+pub fn subject_nonce_identity_key(owner_id: &str, epoch: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    subject_cbor::text(&mut bytes, owner_id);
+    subject_cbor::unsigned(&mut bytes, u64::from(ROLE));
+    subject_cbor::unsigned(&mut bytes, epoch);
+    bytes
+}
+
+/// The absence evidence of an artifact kind that was already absent when
+/// destruction began: a digest fixed by the identity and the kind alone, so a
+/// resumed run records the same bytes as the first.
+#[must_use]
+pub fn absent_at_start_evidence(owner_id: &str, epoch: u64, kind: &str) -> Vec<u8> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"pigloros/subject-key-absent-at-start/v1\0");
+    hasher.update(&subject_nonce_identity_key(owner_id, epoch));
+    hasher.update(&[0]);
+    hasher.update(kind.as_bytes());
+    hasher.finalize().as_bytes().to_vec()
+}
+
 impl SubjectNonceLedgerRowV1 {
-    /// The deterministic CBOR key `(owner_id, role 0, epoch)` that orders the
-    /// row and names it in a destruction receipt.
+    /// The deterministic CBOR key `(owner_id, role 0, epoch)` of this row.
     #[must_use]
     pub fn identity_key(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        subject_cbor::text(&mut bytes, &self.owner_id);
-        subject_cbor::unsigned(&mut bytes, u64::from(ROLE));
-        subject_cbor::unsigned(&mut bytes, self.epoch);
-        bytes
+        subject_nonce_identity_key(&self.owner_id, self.epoch)
     }
 }
 

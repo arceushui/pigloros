@@ -4,7 +4,8 @@
 use ciborium::Value;
 use pos_crypto::subject_key::SubjectKeyUseV1;
 use pos_crypto::subject_nonce_ledger::{
-    sha256_evidence, SubjectNonceLedgerErrorV1 as Error, SubjectNonceLedgerRowV1 as Row,
+    absent_at_start_evidence, sha256_evidence, subject_nonce_identity_key,
+    SubjectNonceLedgerErrorV1 as Error, SubjectNonceLedgerRowV1 as Row,
     SubjectNonceLedgerV1 as Ledger, SubjectStoreFileIdV1, EXHAUSTED_SUBJECT_NONCE_COUNTER,
     MAX_SUBJECT_NONCE_LEDGER_BYTES,
 };
@@ -807,4 +808,22 @@ fn a_row_names_its_identity_as_owner_role_and_epoch() {
     let mut later = row();
     later.epoch = 2;
     assert_eq!(later.identity_key().last(), Some(&0x02));
+}
+
+#[test]
+fn absent_at_start_evidence_is_fixed_by_identity_and_kind() {
+    let mut expected = blake3::Hasher::new();
+    expected.update(b"pigloros/subject-key-absent-at-start/v1\0");
+    expected.update(&subject_nonce_identity_key(OWNER, 1));
+    expected.update(&[0]);
+    expected.update(b"wrap");
+    let wrap = absent_at_start_evidence(OWNER, 1, "wrap");
+    assert_eq!(wrap, expected.finalize().as_bytes().to_vec());
+    assert_eq!(wrap, absent_at_start_evidence(OWNER, 1, "wrap"));
+    assert_ne!(wrap, absent_at_start_evidence(OWNER, 1, "binding"));
+    assert_ne!(wrap, absent_at_start_evidence(OWNER, 2, "wrap"));
+    assert_ne!(
+        wrap,
+        absent_at_start_evidence("subject:ffffffffffffffffffffffffffffffff", 1, "wrap")
+    );
 }

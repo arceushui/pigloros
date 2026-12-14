@@ -14,6 +14,7 @@ use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
     SubjectRootKeyV1,
 };
+use pos_crypto::subject_nonce_ledger::absent_at_start_evidence;
 use pos_owner_bridge_codec::{
     encode_subject_credential_binding, CoseEs256PublicKey, OwnerUserHandle,
     SubjectCredentialBindingInputV1, SubjectCredentialBindingV1, SubjectId, TransportCodes,
@@ -58,6 +59,10 @@ fn derived<const N: usize>(label: &str) -> [u8; N] {
         hasher.update([u8::try_from(index / 32).unwrap_or(u8::MAX)]);
         hasher.finalize()[index % 32]
     })
+}
+
+fn absent(byte: u8, epoch: u64, kind: &str) -> TestResult<Vec<u8>> {
+    Ok(absent_at_start_evidence(&owner(byte)?, epoch, kind))
 }
 
 fn sha(bytes: &[u8]) -> Vec<u8> {
@@ -564,9 +569,6 @@ fn an_identity_without_artifacts_records_absent_at_start_receipts() -> TestResul
     let mut world = pending_one()?;
     fs::create_dir_all(world.leaf().join(KEYS))?;
     fs::write(world.leaf().join(KEYS).join("notes.txt"), b"unrelated")?;
-    let ledger = sha(&world.ledger_bytes()?);
-    let mut framed = vec![0, 0, 0, 9];
-    framed.extend_from_slice(b"notes.txt");
 
     assert_eq!(world.run(), destroyed(&[(1, 1)])?);
 
@@ -575,13 +577,38 @@ fn an_identity_without_artifacts_records_absent_at_start_receipts() -> TestResul
     assert_eq!(
         world.receipts(1, 1)?,
         vec![
-            confirmed(&request, WRAP, &marker, &sha(&framed)),
-            confirmed(&request, BINDING, &marker, &sha(&framed)),
-            confirmed(&request, SNL1, &marker, &ledger),
+            confirmed(&request, WRAP, &marker, &absent(1, 1, "wrap")?),
+            confirmed(&request, BINDING, &marker, &absent(1, 1, "binding")?),
+            confirmed(&request, SNL1, &marker, &absent(1, 1, "snl1")?),
         ]
     );
     assert_eq!(world.files()?, vec!["notes.txt".to_owned()]);
     world.expect_destroyed(1, 1)
+}
+
+#[test]
+fn a_resumed_absent_at_start_receipt_carries_the_same_evidence() -> TestResult {
+    let mut world = pending_one()?;
+    world.start((1, 1), WRAP, &ABSENT_AT_START_IDENTITY)?;
+    world.set_ledger(&[(2, 1)])?;
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    let wraps: Vec<_> = world
+        .receipts(1, 1)?
+        .into_iter()
+        .filter(|row| row.artifact == WRAP)
+        .collect();
+    assert_eq!(
+        wraps,
+        vec![confirmed(
+            &request(1, 1)?,
+            WRAP,
+            &ABSENT_AT_START_IDENTITY,
+            &absent(1, 1, "wrap")?
+        )]
+    );
+    Ok(())
 }
 
 #[test]
@@ -789,7 +816,7 @@ fn a_ledger_that_does_not_decode_keeps_the_identity_pending_after_the_files() ->
 fn an_entry_that_is_not_a_regular_file_refuses_the_inventory() -> TestResult {
     let mut world = pending_one()?;
     world.stage_all(1, 1)?;
-    fs::create_dir(world.leaf().join(KEYS).join("directory"))?;
+    fs::create_dir(world.path(true, 1, 1, ".tmp")?)?;
 
     assert_eq!(
         world.run(),
@@ -797,6 +824,66 @@ fn an_entry_that_is_not_a_regular_file_refuses_the_inventory() -> TestResult {
     );
 
     assert_eq!(world.files()?.len(), 3);
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn a_reserved_name_that_parses_as_neither_codec_refuses_its_identity() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage(SubjectKeyArtifactKind::Wrap, 1, 1, b"garbage")?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn entries_that_name_another_identity_or_none_never_fail_this_one() -> TestResult {
+    let mut world = World::open(|store| {
+        pend(store, 1, 1)?;
+        pend(store, 2, 1)
+    })?;
+    world.stage_all(1, 1)?;
+    world.set_ledger(&[(1, 1)])?;
+    let keys = world.leaf().join(KEYS);
+    fs::create_dir(keys.join("directory"))?;
+    fs::create_dir(world.path(true, 3, 1, "")?)?;
+    fs::write(world.path(false, 2, 1, "")?, b"garbage")?;
+
+    let report = world.run();
+
+    assert_eq!(
+        report,
+        Ok(DestructionReportV1 {
+            destroyed: vec![identity(1, 1)?],
+            failed: vec![(
+                identity(2, 1)?,
+                DestructionFailureV1::ArtifactInventoryUnrecognized
+            )],
+        })
+    );
+    world.expect_destroyed(1, 1)?;
+    world.expect_pending(2, 1)
+}
+
+#[test]
+fn a_directory_that_cannot_be_listed_keeps_the_identity_pending_for_a_retry() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage_all(1, 1)?;
+    let keys = world.leaf().join(KEYS);
+    fs::set_permissions(&keys, Permissions::from_mode(0o755))?;
+
+    let outcome = world.run();
+    fs::set_permissions(&keys, Permissions::from_mode(0o700))?;
+
+    assert_eq!(
+        outcome,
+        failed(1, 1, DestructionFailureV1::DestructionRetryLater)?
+    );
+    assert_eq!(world.files()?.len(), 2);
     world.expect_pending(1, 1)
 }
 
@@ -887,6 +974,41 @@ fn a_confirmed_ledger_row_is_not_replaced_again() -> TestResult {
 }
 
 #[test]
+fn a_file_that_reappears_after_its_kind_was_confirmed_is_left_alone() -> TestResult {
+    let mut world = pending_one()?;
+    for kind in [WRAP, BINDING] {
+        world.start((1, 1), kind, &ABSENT_AT_START_IDENTITY)?;
+        world.confirm((1, 1), kind, &ABSENT_AT_START_IDENTITY)?;
+    }
+    world.stage_wrap(1, 1)?;
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    assert_eq!(world.files()?.len(), 1);
+    world.expect_destroyed(1, 1)
+}
+
+#[test]
+fn a_refused_started_receipt_leaves_every_file_and_the_row_in_place() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage_all(1, 1)?;
+    world.set_ledger(&[(1, 1)])?;
+    world.raw_connection()?.execute_batch(
+        "CREATE TRIGGER refuse_started BEFORE INSERT ON subject_key_deletion_receipts \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::DestructionRetryLater)?
+    );
+
+    assert_eq!(world.files()?.len(), 2);
+    assert_eq!(world.ledger_epochs()?, vec![1]);
+    world.expect_pending(1, 1)
+}
+
+#[test]
 fn a_store_that_stays_busy_exhausts_the_schedule() -> TestResult {
     let mut world = pending_one()?;
     let connection = world.raw_connection()?;
@@ -904,9 +1026,15 @@ fn a_store_that_stays_busy_exhausts_the_schedule() -> TestResult {
 }
 
 #[test]
-fn only_a_busy_store_is_retried_and_every_other_refusal_quarantines() {
+fn only_a_quarantined_context_ends_the_attempt_and_every_other_refusal_is_retried() {
     let quarantined = Step::Fail(DestructionFailureV1::ContextQuarantined);
     assert_eq!(refusal(OwnerStoreBindingErrorV1::Unavailable), Step::Busy);
+    assert_eq!(
+        refusal(OwnerStoreBindingErrorV1::Admission(
+            pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1::OperationActive
+        )),
+        Step::Busy
+    );
     assert_eq!(refusal(OwnerStoreBindingErrorV1::Quarantined), quarantined);
     assert_eq!(
         refusal(OwnerStoreBindingErrorV1::Admission(

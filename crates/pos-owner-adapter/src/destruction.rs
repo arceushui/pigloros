@@ -13,10 +13,15 @@
 //! guarded transaction:
 //!
 //! 1. the receipts already recorded for the request are read;
-//! 2. the artifact directory is inventoried. Every regular file whose parsed
-//!    contents name the identity must carry a reserved name of that identity
-//!    and kind, or the pass refuses with
-//!    [`DestructionFailureV1::ArtifactInventoryUnrecognized`];
+//! 2. the artifact directory is inventoried. Only entries that name the
+//!    identity can fail it: an entry that is not a regular file or a
+//!    reserved-name file that parses as neither codec, under a reserved name of
+//!    the identity, and every file whose parsed contents name the identity
+//!    unless it carries the matching reserved name, refuse with
+//!    [`DestructionFailureV1::ArtifactInventoryUnrecognized`]. Entries of other
+//!    identities, and unreserved entries that name no key, are ignored. A
+//!    directory that cannot be listed within its bounds is
+//!    [`DestructionFailureV1::DestructionRetryLater`];
 //! 3. for the wrap and the binding, each present file is opened and locked,
 //!    its file identity observed, and a `Started` receipt committed before the
 //!    unlink. After the durable deletion succeeds each receipt is confirmed. A
@@ -36,17 +41,20 @@
 //! quarantined store context is reported as
 //! [`DestructionFailureV1::ContextQuarantined`].
 //!
-//! The absence evidence of a deleted file is the fixed text `ENOENT`, and of
-//! an absent-at-start file kind the SHA-256 of the sorted, length-prefixed
-//! inventory listing. The evidence of the SNL1 row is the SHA-256 of the
-//! ledger bytes that lack the row.
+//! The absence evidence of a deleted file is the fixed text `ENOENT`. The
+//! evidence of a kind that was absent at the start is a digest fixed by the
+//! identity and the kind, the same on a first run and on a resume. The
+//! evidence of a replaced SNL1 row is the SHA-256 of the ledger bytes that
+//! lack the row.
 
 use std::time::Duration;
 
 use pos_core::error::CoreError;
 use pos_core::{KeyDestructionRequestV1, KeyIdentityV1};
+use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_nonce_ledger::{
-    sha256_evidence, SubjectNonceLedgerRowV1, SubjectNonceLedgerV1, SubjectStoreFileIdV1,
+    absent_at_start_evidence, sha256_evidence, SubjectNonceLedgerRowV1, SubjectNonceLedgerV1,
+    SubjectStoreFileIdV1,
 };
 use pos_owner_bridge::encryptor_lock::linux::{
     SubjectEncryptorLock, SubjectKeyArtifactKind, SubjectKeyArtifactName,
@@ -246,12 +254,16 @@ impl Stores<'_> {
     }
 }
 
-/// A refused store operation: busy never began, anything else quarantines.
+/// A refused store operation: only a quarantined context ends the attempt; a
+/// busy store or an operation already active never began the write, so the
+/// schedule retries it.
 const fn refusal(error: OwnerStoreBindingErrorV1) -> Step {
-    if matches!(error, OwnerStoreBindingErrorV1::Unavailable) {
-        Step::Busy
-    } else {
-        Step::Fail(DestructionFailureV1::ContextQuarantined)
+    match error {
+        OwnerStoreBindingErrorV1::Quarantined
+        | OwnerStoreBindingErrorV1::Admission(SubjectFieldOwnerReadErrorV1::ContextQuarantined) => {
+            Step::Fail(DestructionFailureV1::ContextQuarantined)
+        }
+        _ => Step::Busy,
     }
 }
 
@@ -295,15 +307,20 @@ impl Destruction<'_, '_> {
         if todo.is_empty() {
             return Ok(());
         }
-        Inventory::read(self.lock)
-            .or(Err(UNRECOGNIZED))
+        Inventory::scan(self.lock)
+            .or(Err(RETRY_LATER))
             .and_then(|inventory| {
-                let matched = self.matched(&inventory);
-                let named = inventory.artifacts(self.owner_id(), self.epoch()).count();
-                require(named == matched.len(), UNRECOGNIZED).and_then(|()| {
-                    let listing = listing_digest(&inventory);
-                    todo.iter().try_for_each(|(name_kind, kind, kind_rows)| {
-                        self.file_kind((*name_kind, *kind), kind_rows, &matched, &listing)
+                require(
+                    !inventory.refuses(self.owner_id(), self.epoch()),
+                    UNRECOGNIZED,
+                )
+                .and_then(|()| {
+                    let matched = self.matched(&inventory);
+                    let named = inventory.artifacts(self.owner_id(), self.epoch()).count();
+                    require(named == matched.len(), UNRECOGNIZED).and_then(|()| {
+                        todo.iter().try_for_each(|(name_kind, kind, kind_rows)| {
+                            self.file_kind((*name_kind, *kind), kind_rows, &matched)
+                        })
                     })
                 })
             })
@@ -339,7 +356,6 @@ impl Destruction<'_, '_> {
         (name_kind, kind): (SubjectKeyArtifactKind, SubjectKeyDeletionArtifactV1),
         rows: &[SubjectKeyDeletionRowV1],
         matched: &[(SubjectKeyArtifactKind, SubjectKeyArtifactSlot)],
-        listing: &[u8],
     ) -> Outcome {
         let lock = self.lock;
         let owner = self.owner;
@@ -362,7 +378,7 @@ impl Destruction<'_, '_> {
                         == observed.iter().any(|observation| observation.slot == slot)
                 });
                 require(slots_agree, UNRECOGNIZED).and_then(|()| {
-                    self.settle(kind, rows, &identities, listing, || {
+                    self.settle(kind, rows, &identities, || {
                         deletion
                             .finish()
                             .or(Err(RETRY_LATER))
@@ -389,7 +405,7 @@ impl Destruction<'_, '_> {
                 .into_iter()
                 .collect();
             let current = sha256_evidence(ledger.as_bytes());
-            self.settle(kind, &kind_rows, &observed, &current, || {
+            self.settle(kind, &kind_rows, &observed, || {
                 row.map_or_else(|| Ok(current.clone()), |row| without(lock, &ledger, row))
             })
         })
@@ -402,10 +418,11 @@ impl Destruction<'_, '_> {
         kind: SubjectKeyDeletionArtifactV1,
         rows: &[SubjectKeyDeletionRowV1],
         observed: &[Vec<u8>],
-        absent_evidence: &[u8],
         act: impl FnOnce() -> Outcome<Vec<u8>>,
     ) -> Outcome {
         let request = self.request;
+        let absent_evidence =
+            absent_at_start_evidence(self.owner_id(), self.epoch(), kind_text(kind));
         plan(rows, observed).and_then(|plan| {
             plan.start
                 .iter()
@@ -418,7 +435,7 @@ impl Destruction<'_, '_> {
                 .and_then(|evidence| {
                     plan.confirm.iter().try_for_each(|identity| {
                         let evidence = if identity.as_slice() == ABSENT_AT_START_IDENTITY {
-                            absent_evidence
+                            absent_evidence.as_slice()
                         } else {
                             &evidence
                         };
@@ -504,20 +521,13 @@ fn file_identity(observation: &SubjectKeyArtifactObservation) -> Vec<u8> {
     SubjectStoreFileIdV1::Linux { device, inode }.snl1_encoding()
 }
 
-/// The SHA-256 of the sorted inventory listing, each name length-prefixed.
-fn listing_digest(inventory: &Inventory) -> Vec<u8> {
-    let framed: Vec<u8> = inventory
-        .listing()
-        .iter()
-        .flat_map(|name| {
-            u32::try_from(name.len())
-                .unwrap_or(u32::MAX)
-                .to_be_bytes()
-                .into_iter()
-                .chain(name.iter().copied())
-        })
-        .collect();
-    sha256_evidence(&framed)
+/// The artifact kind as the absence evidence names it.
+const fn kind_text(kind: SubjectKeyDeletionArtifactV1) -> &'static str {
+    match kind {
+        SubjectKeyDeletionArtifactV1::Wrap => "wrap",
+        SubjectKeyDeletionArtifactV1::Binding => "binding",
+        SubjectKeyDeletionArtifactV1::Snl1Row => "snl1",
+    }
 }
 
 /// Replace the ledger without `row`, read it back, and return the SHA-256 of
