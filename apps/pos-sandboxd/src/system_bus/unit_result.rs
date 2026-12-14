@@ -493,16 +493,16 @@ impl SystemdTransientUnitTransport {
     ///
     /// One `GetAll` of the `Service` interface returns `Result`,
     /// `ExecMainCode` and `ExecMainStatus` together. The unit's state is read
-    /// before and after it, with one `Get` for each of `ActiveState`,
-    /// `SubState`, `InvocationID` and `ActiveExitTimestampMonotonic` (not one
-    /// atomic read; see `unit_snapshot`). Both reads must report the same
-    /// settled unit state (`ActiveState` and `SubState`) and `InvocationID`,
-    /// and that `InvocationID` must equal `invocation_id`, the attempt's invocation
-    /// captured at start. A reused unit path therefore cannot substitute a
-    /// later run, or a unit that never ran. Every read targets the exact
-    /// object path verified at start, never a name lookup, and nothing is
-    /// cached. The first `Unit` snapshot must be inactive or failed before
-    /// the `Service` read is attempted.
+    /// before and after it, with one `Get` each for `ActiveState`, `SubState`,
+    /// `InvocationID` and `ActiveExitTimestampMonotonic`, not as one atomic
+    /// read. Both reads must report the same settled unit state (`ActiveState`
+    /// and `SubState`) and `InvocationID`, and that `InvocationID` must equal
+    /// `invocation_id`, the attempt's invocation captured at start. A reused
+    /// unit path therefore cannot substitute a later run, or a unit that never
+    /// ran. Every read targets the exact object path verified at start, never
+    /// a name lookup, and nothing is cached. The first unit state must be
+    /// settled (inactive, failed, or held in stop-post) before the `Service`
+    /// read is attempted.
     ///
     /// Like the rest of this transport, the proxy addresses the well-known
     /// name `org.freedesktop.systemd1`. It assumes the transport's bus
@@ -751,11 +751,13 @@ const UNIT_STATE_PROPERTIES: [&str; 4] = [
 /// The four reads are not one atomic snapshot. The checks do not need one:
 /// they compare `ActiveState`, `SubState` and `InvocationID` read before and
 /// after the `Service` snapshot, and every read of the second set happens
-/// after every read of the first. In the settled and held states each of the
-/// three only moves forward within one run and never repeats a value, and a
-/// new run has a new `InvocationID`. So when both reads agree, all three held
-/// their values throughout, and a read torn by a transition is unsettled or
-/// differs from the other read. `ActiveExitTimestampMonotonic` is not
+/// after every read of the first. Within one run, the settled and held states
+/// only move forward and never repeat. Across runs they can repeat, but a new
+/// run has a new `InvocationID`, and each set reads `InvocationID` after
+/// `ActiveState` and `SubState`: equal `InvocationID`s in both sets put every
+/// state read in between into the same run. So when both sets agree, the
+/// three values held throughout, and a read torn by a transition is
+/// unsettled or differs from the other set. `ActiveExitTimestampMonotonic` is not
 /// compared: it is sent after `ActiveState`, and systemd answers one
 /// connection's calls in order, so it is read no earlier than that state.
 ///
@@ -2010,10 +2012,18 @@ mod tests {
     /// reported.
     #[tokio::test]
     async fn the_first_failed_property_in_order_is_reported() -> TestResult {
-        for (failing, reported) in [("InvocationID", "InvocationID"), ("SubState", "SubState")] {
+        for (failing, also_failing, reported) in [
+            ("InvocationID", "SubState", "SubState"),
+            ("SubState", "ActiveState", "ActiveState"),
+            (
+                "ActiveExitTimestampMonotonic",
+                "InvocationID",
+                "InvocationID",
+            ),
+        ] {
             let mut unit = UnitFixture::new(failed());
             unit.failing = Some(failing);
-            unit.also_failing = Some("ActiveExitTimestampMonotonic");
+            unit.also_failing = Some(also_failing);
             let observed =
                 read_from(unit, Some(ServiceFixture::new("success", CLD_EXITED, 0))).await?;
             assert_property(&observed, reported);
