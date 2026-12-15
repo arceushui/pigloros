@@ -6,6 +6,7 @@ use pos_core::{
 };
 use pos_crypto::subject_data::SUBJECT_DATA_EVENT_TYPE;
 use pos_crypto::subject_key::subject_owner_id;
+use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_store::sqlite::owner_key_destruction_support::record_key_destruction;
 use pos_store::sqlite::SqliteStore;
 
@@ -104,6 +105,16 @@ fn key_artifacts(fixture: &Installed) -> TestResult<Vec<PathBuf>> {
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<_, _>>()
         .map_err(Into::into)
+}
+
+/// What a completed destruction leaves: no key files and no nonce ledger rows.
+fn erase_key_material(fixture: &Installed, files: &[PathBuf]) -> TestResult {
+    files.iter().try_for_each(fs::remove_file)?;
+    fs::write(
+        fixture.state_leaf().join("subject-nonce-ledger.v1"),
+        SubjectNonceLedgerV1::new(Vec::new())?.as_bytes(),
+    )?;
+    Ok(())
 }
 
 fn assert_closed(fixture: &Installed) {
@@ -293,7 +304,7 @@ fn refused_after_destruction(finish: bool) -> TestResult {
     rotate(&fixture)?;
     record_destruction(&fixture, 1, finish)?;
     if finish {
-        first_epoch.iter().try_for_each(fs::remove_file)?;
+        erase_key_material(&fixture, &first_epoch)?;
     }
     let before = requests(&fixture);
     let mut env = fixture.env();
