@@ -15077,4 +15077,97 @@ mod tests {
         );
         Ok(())
     }
+
+    const fn lending_hash(value: u8) -> pos_core::Hash {
+        pos_core::Hash::from_bytes([value; 32])
+    }
+
+    fn lending_frontier() -> Result<pos_core::RecomputationFrontierBytesV1, String> {
+        use pos_core::counterfactual_store::test_fixtures::{frontier_frame, hash_field, id_field};
+        let fields = [
+            id_field([1; 16]),
+            hash_field(lending_hash(5)),
+            hash_field(lending_hash(2)),
+            hash_field(lending_hash(3)),
+            vec![0x01],
+        ]
+        .concat();
+        pos_core::RecomputationFrontierBytesV1::try_from_canonical(frontier_frame(&fields, 0))
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn lending_invalidation(
+        frontier: &pos_core::RecomputationFrontierBytesV1,
+    ) -> Result<pos_core::SuffixInvalidationBytesV1, String> {
+        use pos_core::counterfactual_store::test_fixtures::{
+            hash_field, id_field, invalidation_frame, invalidation_middle, uint,
+        };
+        let fork_id = lending_fork().inner().to_bytes();
+        let fields = [
+            id_field([4; 16]),
+            hash_field(frontier.plan_digest()),
+            id_field(fork_id),
+            uint(3),
+            uint(4),
+            hash_field(frontier.digest()),
+            invalidation_middle(),
+            vec![0x83],
+            id_field(fork_id),
+            uint(41),
+            uint(17),
+        ]
+        .concat();
+        pos_core::SuffixInvalidationBytesV1::try_from_canonical(invalidation_frame(&fields, 0))
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn lending_command() -> Result<pos_core::CounterfactualInvalidationCommandV1, String> {
+        let frontier = lending_frontier()?;
+        let invalidation = lending_invalidation(&frontier)?;
+        pos_core::CounterfactualInvalidationCommandV1::try_new(
+            pos_core::CounterfactualInvalidationInputV1 {
+                fork: lending_fork(),
+                fork_logical_head: pos_core::Seq::from_u64(41),
+                trust_epoch: 6,
+                revocation_epoch: 7,
+                erasure_epoch: 8,
+                frontier,
+                invalidation,
+                invalid_artifacts: vec![lending_hash(10)],
+                evictions: vec![lending_hash(12)],
+                first_tick: 17,
+                first_tick_drafts: lending_batch()?,
+            },
+        )
+        .map_err(|error| format!("{error:?}"))
+    }
+
+    #[test]
+    fn an_unknown_invalidation_outcome_reaches_the_caller_exactly() -> LendingResultV1 {
+        let command = lending_command()?;
+        let (outcome, status) = unknown_outcome_run(|ports| {
+            pos_core::CounterfactualStorePortV1::commit_counterfactual_invalidation(ports, &command)
+        })?;
+        assert_eq!(
+            outcome.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown)
+        );
+        assert_eq!(status, ErasureHostStatusV1::Ready);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_recorded_invalidation_outcome_reaches_the_caller_exactly() -> LendingResultV1 {
+        let (command, record) = (lending_command()?, lending_record()?);
+        let (outcome, status) = unknown_outcome_run(|ports| {
+            pos_core::CounterfactualDependencyRecordingPortV1::
+                commit_counterfactual_invalidation_with_dependencies(ports, &command, &record)
+        })?;
+        assert_eq!(
+            outcome.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown)
+        );
+        assert_eq!(status, ErasureHostStatusV1::Ready);
+        Ok(())
+    }
 }
