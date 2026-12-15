@@ -632,20 +632,41 @@ fn a_foreign_record_is_deleted_at_start_and_nothing_else_is() -> TestResult {
     world.expect_state(1, 0, &[1])
 }
 
-fn seed_live_and_pending(store: &mut SqliteStore) -> TestResult {
+fn seed_live_and_registered(store: &mut SqliteStore) -> TestResult {
     register(store, 2, 1)?;
-    begin_destruction(store, 3, 1).map(drop)
+    register(store, 3, 1)
+}
+
+/// The registry state in which `(3, 1)` is pending beside the live `(2, 1)`.
+/// A pending identity is resumed by the next compose, so the state is applied
+/// after the root composed.
+fn live_and_pending_state() -> TestResult<Vec<u8>> {
+    let directory = private_directory()?;
+    let path = directory.path().join(MAIN);
+    create_store(&path, true, |store| {
+        register(store, 2, 1)?;
+        begin_destruction(store, 3, 1).map(drop)
+    })?;
+    Ok(rusqlite::Connection::open(path)?.query_row(
+        "SELECT state_cbor FROM key_registry WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 #[test]
 fn live_and_pending_identities_keep_their_artifacts_and_are_not_counted() -> TestResult {
     let mut world = Scene {
-        seed: Some(seed_live_and_pending),
+        seed: Some(seed_live_and_registered),
         rows: Some(&[(2, 1, OWN), (3, 1, OWN)]),
         wraps: &[(2, 1), (3, 1)],
         ..Scene::EMPTY
     }
     .build()?;
+    world.raw_connection()?.execute(
+        "UPDATE key_registry SET state_cbor = ?1 WHERE singleton = 1",
+        [live_and_pending_state()?],
+    )?;
     assert_eq!(world.recover(), Ok(retained(0)));
     world.expect_state(2, 0, &[1, 1])
 }

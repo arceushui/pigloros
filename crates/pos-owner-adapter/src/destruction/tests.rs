@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use super::*;
-use crate::root::{OwnerRootPathsV1, OwnerRootV1};
+use crate::root::{OwnerRootErrorV1, OwnerRootPathsV1, OwnerRootV1};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -119,10 +119,43 @@ fn registry_with(store: &SqliteStore, byte: u8, epoch: u64) -> TestResult<KeyReg
     Ok(registry)
 }
 
-fn pend(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
+fn register(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
     store.save_key_registry(&registry_with(store, byte, epoch)?)?;
+    Ok(())
+}
+
+fn pend(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
+    register(store, byte, epoch)?;
     store.begin_key_registry_destruction(request(byte, epoch)?)?;
     Ok(())
+}
+
+fn state_cbor(path: &Path) -> TestResult<Vec<u8>> {
+    Ok(rusqlite::Connection::open(path)?.query_row(
+        "SELECT state_cbor FROM key_registry WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn set_state_cbor(path: &Path, bytes: &[u8]) -> TestResult {
+    rusqlite::Connection::open(path)?.execute(
+        "UPDATE key_registry SET state_cbor = ?1 WHERE singleton = 1",
+        [bytes],
+    )?;
+    Ok(())
+}
+
+/// The registry state in which every identity of `pending` is pending.
+fn pending_state(pending: &[(u8, u64)]) -> TestResult<Vec<u8>> {
+    let scratch = private_directory()?;
+    let path = scratch.path().join(MAIN);
+    create_store(&path, |store| {
+        pending
+            .iter()
+            .try_for_each(|&(byte, epoch)| pend(store, byte, epoch))
+    })?;
+    state_cbor(&path)
 }
 
 fn wrap_bytes(byte: u8, epoch: u64) -> TestResult<Vec<u8>> {
@@ -280,19 +313,52 @@ struct World {
 }
 
 impl World {
-    fn open(seed: impl FnOnce(&mut SqliteStore) -> TestResult) -> TestResult<Self> {
+    /// A composed root whose registry holds every identity of `pending` as
+    /// pending. They become pending after the root composed, because compose
+    /// resumes every destruction it finds pending.
+    fn open(pending: &[(u8, u64)]) -> TestResult<Self> {
         let state = private_directory()?;
-        let database = installed_store(seed)?;
-        let root = OwnerRootV1::compose(&OwnerRootPathsV1 {
-            state_directory: state.path(),
-            database_directory: database.path(),
-            main_basename: MAIN,
+        let database = installed_store(|store| {
+            pending
+                .iter()
+                .try_for_each(|&(byte, epoch)| register(store, byte, epoch))
         })?;
-        Ok(Self {
-            root: ClosingRoot(vec![root], database.path().to_path_buf()),
+        let pending_state = pending_state(pending)?;
+        let mut world = Self {
+            root: ClosingRoot(Vec::new(), database.path().to_path_buf()),
             state,
             database,
+        };
+        world.compose()?;
+        set_state_cbor(&world.database.path().join(MAIN), &pending_state)?;
+        Ok(world)
+    }
+
+    fn compose(&mut self) -> Result<(), OwnerRootErrorV1> {
+        OwnerRootV1::compose(&OwnerRootPathsV1 {
+            state_directory: self.state.path(),
+            database_directory: self.database.path(),
+            main_basename: MAIN,
         })
+        .map(|root| self.root.0.push(root))
+    }
+
+    /// Close the root, run `sql` over the closed store, and compose again, as
+    /// the next invocation does.
+    fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
+        for root in std::mem::take(&mut self.root.0) {
+            root.close()?;
+        }
+        self.raw_connection()?.execute_batch(sql)?;
+        Ok(self.compose().err())
+    }
+
+    fn restart(&mut self) -> TestResult<Option<OwnerRootErrorV1>> {
+        self.restart_after("")
+    }
+
+    fn registry_state(&self) -> TestResult<Vec<u8>> {
+        state_cbor(&self.database.path().join(MAIN))
     }
 
     fn root(&mut self) -> &mut OwnerRootV1 {
@@ -503,7 +569,7 @@ fn failed(
 }
 
 fn pending_one() -> TestResult<World> {
-    World::open(|store| pend(store, 1, 1))
+    World::open(&[(1, 1)])
 }
 
 const WRAP: SubjectKeyDeletionArtifactV1 = SubjectKeyDeletionArtifactV1::Wrap;
@@ -541,7 +607,7 @@ fn destroys_a_pending_identity_with_a_receipt_for_every_artifact() -> TestResult
 
 #[test]
 fn an_identity_of_a_later_epoch_is_destroyed_without_touching_its_neighbours() -> TestResult {
-    let mut world = World::open(|store| pend(store, 1, 2))?;
+    let mut world = World::open(&[(1, 2)])?;
     world.stage_all(1, 2)?;
     world.stage_wrap(1, 1)?;
     world.stage_wrap(2, 2)?;
@@ -632,10 +698,7 @@ fn a_resumed_absent_at_start_receipt_carries_the_same_evidence() -> TestResult {
 
 #[test]
 fn a_failing_identity_blocks_neither_the_pass_nor_another_identity() -> TestResult {
-    let mut world = World::open(|store| {
-        pend(store, 1, 1)?;
-        pend(store, 2, 1)
-    })?;
+    let mut world = World::open(&[(1, 1), (2, 1)])?;
     world.stage_wrap(1, 1)?;
     world.start((1, 1), WRAP, &FAKE_IDENTITY)?;
     world.stage_all(2, 1)?;
@@ -861,10 +924,7 @@ fn a_reserved_name_that_parses_as_neither_codec_refuses_its_identity() -> TestRe
 
 #[test]
 fn entries_that_name_another_identity_or_none_never_fail_this_one() -> TestResult {
-    let mut world = World::open(|store| {
-        pend(store, 1, 1)?;
-        pend(store, 2, 1)
-    })?;
+    let mut world = World::open(&[(1, 1), (2, 1)])?;
     world.stage_all(1, 1)?;
     world.set_ledger(&[(1, 1)])?;
     let keys = world.leaf().join(KEYS);
@@ -1187,10 +1247,7 @@ fn only_a_quarantined_context_ends_the_attempt_and_every_other_refusal_is_retrie
 
 #[test]
 fn an_owner_whose_lock_is_held_stays_pending_while_another_completes() -> TestResult {
-    let mut world = World::open(|store| {
-        pend(store, 1, 1)?;
-        pend(store, 2, 1)
-    })?;
+    let mut world = World::open(&[(1, 1), (2, 1)])?;
     world.set_ledger(&[(2, 1)])?;
     let seams = world.root().seams();
     let held = seams.lock.try_lock_subject_owner_exclusive(&owner(1)?);
@@ -1263,3 +1320,5 @@ fn failures_print_their_fixed_text() {
         "owner store context quarantined"
     );
 }
+
+mod startup;

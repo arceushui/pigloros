@@ -3,7 +3,8 @@
 //! per-artifact receipts, the SNL1 row replacement and the finalization.
 //!
 //! [`resume_destructions`] runs under the held owner lifetime lock, after
-//! orphan recovery. It resumes every `SubjectDataEncryption` identity that the
+//! orphan recovery, as the last startup step of
+//! [`crate::root::OwnerRootV1::compose`]. It resumes every `SubjectDataEncryption` identity that the
 //! key registry holds as `DestructionPending`, one identity at a time. A
 //! failure of one identity leaves it pending and is reported; it stops
 //! neither the pass nor the other identities. [`destroy_identity`] runs the

@@ -23,9 +23,13 @@
 //! 7. orphan recovery: every unregistered attempt of this store is cleaned up,
 //!    except an attempt whose recorded root Timeline carries a B6 row, which
 //!    is left for a later start. A store with no key registry has no attempts,
-//!    and compose creates none.
-//!
-//! The destruction recovery that follows is not run yet.
+//!    and compose creates none;
+//! 8. destruction resume: every pending `SubjectDataEncryption` destruction is
+//!    resumed, one identity at a time. A failure of one identity leaves it
+//!    pending and blocks neither the invocation nor the other identities, and
+//!    a pass that cannot enumerate the pending destructions is not a refusal
+//!    of readiness. The pass runs only after steps 1 to 7 succeeded; a
+//!    refusal of any of them leaves every pending destruction untouched.
 //!
 //! A refusal after the store opened closes the store by managed disposal. The
 //! owner reports a key mismatch, unproven disposal and any lock, pre-screen
@@ -37,8 +41,8 @@
 //! [`OwnerRootV1::seams`] hands out the consumer seams: the qualified store,
 //! the append-MAC key, the bound permit and the durable nonce reservation over
 //! the held ledger lock. [`OwnerRootV1::register_signing_identity`] registers
-//! the owner's own signing identity as the fixed owner id and role pair that
-//! the startup destruction recovery resumes, and
+//! the owner's own signing identity as the fixed owner id and role pair, which
+//! the destruction resume of step 8 does not drive, and
 //! [`OwnerRootV1::load_or_create_signing_identity`] keeps that key as a `0600`
 //! file in the same state directory leaf and registers it.
 //!
@@ -67,6 +71,7 @@ use pos_store::subject_nonce_reservation::{
     DurableSubjectNonceReservationV1, SubjectNonceLedgerStorageErrorV1, SubjectNonceLedgerStorageV1,
 };
 
+use crate::destruction::resume_destructions;
 use crate::enrollment::read_ledger;
 use crate::orphan_recovery::recover_orphans;
 
@@ -220,7 +225,7 @@ impl OwnerRootV1 {
     }
 
     /// Register the owner's own signing identity at `epoch`, under the fixed
-    /// owner id and role that the startup destruction recovery resumes.
+    /// owner id and role pair of the owner process.
     ///
     /// # Errors
     /// Returns `SigningIdentityRefused` when the registry refuses the epoch or
@@ -290,8 +295,8 @@ fn bind_seams(
         })
 }
 
-/// Run the read-only erasure fence table check, ledger admission and orphan
-/// recovery.
+/// Run the read-only erasure fence table check, ledger admission, orphan
+/// recovery and destruction resume.
 fn admit_readiness(
     store: &mut QualifiedSqliteStoreV1,
     lock: &SubjectEncryptorLock,
@@ -304,12 +309,22 @@ fn admit_readiness(
         .and_then(|()| admit_after_probe(store, lock))
 }
 
-/// Admit the ledger, then recover the orphans of unregistered attempts.
+/// Admit the ledger, recover the orphans of unregistered attempts, then resume
+/// the pending destructions.
 fn admit_after_probe(
     store: &mut QualifiedSqliteStoreV1,
     lock: &SubjectEncryptorLock,
 ) -> Result<(), OwnerRootErrorV1> {
-    admit_ledger(lock).and_then(|()| recover_startup(store, lock))
+    admit_ledger(lock)
+        .and_then(|()| recover_startup(store, lock))
+        .map(|()| resume_startup(store, lock))
+}
+
+/// Resume the pending destructions. The report is dropped: an identity that
+/// stays pending is seen as pending by the command, and a pass that cannot run
+/// leaves every identity pending for a later start.
+fn resume_startup(store: &mut QualifiedSqliteStoreV1, lock: &SubjectEncryptorLock) {
+    resume_destructions(lock, store).ok();
 }
 
 /// Create the canonical empty ledger when it is absent, then require the
