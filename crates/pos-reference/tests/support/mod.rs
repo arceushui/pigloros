@@ -833,6 +833,9 @@ struct CorpusOptions<'a> {
     fixture_budgets: &'a [[u64; 8]; 7],
     /// The checked-in members of a real provider, which replace the test provider's.
     real: Option<&'a RealProviderFixtures>,
+    /// Optional additional family-0 payloads appended after the 7 standard
+    /// family fixtures (indexed at ordinals `7..7 + payloads.len()`).
+    extra_payloads: Option<&'a [Vec<u8>]>,
 }
 
 impl CorpusOptions<'_> {
@@ -877,6 +880,7 @@ impl Default for CorpusOptions<'_> {
             trust_mutation: None,
             fixture_budgets: &DEFAULT_FIXTURE_BUDGETS,
             real: None,
+            extra_payloads: None,
         }
     }
 }
@@ -958,6 +962,25 @@ pub fn air_gapped_corpus_with_limits(watchdog_ms: u64, budget: [u64; 8]) -> Test
         mode: 1,
         watchdog_ms,
         fixture_budgets: &[budget; 7],
+        ..CorpusOptions::default()
+    })
+}
+
+/// Build an Air-Gapped corpus with `watchdog_ms` and `budget` plus
+/// caller-supplied `extra_payloads` appended at ordinals `7..7 + extra_payloads.len()`.
+///
+/// # Errors
+/// Returns an error if canonical encoding or fixture construction fails.
+pub fn air_gapped_corpus_with_payloads(
+    watchdog_ms: u64,
+    budget: [u64; 8],
+    extra_payloads: &[Vec<u8>],
+) -> TestResult<Corpus> {
+    corpus_for_options(CorpusOptions {
+        mode: 1,
+        watchdog_ms,
+        fixture_budgets: &[budget; 7],
+        extra_payloads: Some(extra_payloads),
         ..CorpusOptions::default()
     })
 }
@@ -1219,6 +1242,7 @@ fn corpus_for_options(options: CorpusOptions<'_>) -> TestResult<Corpus> {
         trust_mutation,
         fixture_budgets,
         real: _,
+        extra_payloads: _,
     } = options;
     let signing_key = SigningKey::from_bytes(&[9; 32]);
     let execution_profile = execution_profile(profile_mutation, budget_maximum(fixture_budgets))?;
@@ -1949,7 +1973,7 @@ fn fixtures(
     options: CorpusOptions<'_>,
 ) -> TestResult<Vec<Value>> {
     let identity = options.identity();
-    (0_u64..=6)
+    let mut all_fixtures: Vec<Value> = (0_u64..=6)
         .map(|family| -> TestResult<Value> {
             let case_id = options.case_id(family)?;
             let real = options
@@ -1961,6 +1985,12 @@ fn fixtures(
             let evidence_path = format!("fixtures/case-{family}.evidence");
             let output_path = format!("fixtures/case-{family}.expected");
             insert_family_members(members, family, real, expected, options)?;
+            if let Some(payload) = options
+                .extra_payloads
+                .and_then(|payloads| payloads.get(usize::try_from(family).ok()?))
+            {
+                members.insert(payload_path.clone(), (payload.clone(), 0));
+            }
             let provider = identity.key();
             let (transition, trust_binding, release_binding) = downgrade_bindings(
                 members,
@@ -2027,7 +2057,73 @@ fn fixtures(
             fixture.push(bytes(&digest));
             Ok(array(fixture))
         })
-        .collect()
+        .collect::<TestResult<Vec<Value>>>()?;
+    if let Some(extra_payloads) = options.extra_payloads {
+        append_extra_payload_fixtures(
+            &mut all_fixtures,
+            members,
+            execution,
+            options,
+            extra_payloads,
+        )?;
+    }
+    Ok(all_fixtures)
+}
+
+fn append_extra_payload_fixtures(
+    all_fixtures: &mut Vec<Value>,
+    members: &mut BTreeMap<String, (Vec<u8>, u8)>,
+    execution: [u8; 32],
+    options: CorpusOptions<'_>,
+    extra_payloads: &[Vec<u8>],
+) -> TestResult<()> {
+    let provider = options.identity().key();
+    let expectation = fixture_expectation(
+        members,
+        "fixtures/case-0.evidence",
+        "fixtures/case-0.expected",
+        oracle_mode(options),
+        options.failure_outcome,
+        0,
+    )?;
+    let replay_claim = failure_replay_claim(0, options.failure_redaction_state);
+    let budget = options.fixture_budgets[0];
+    let capabilities = vec![text(TEST_CAPABILITY)];
+    for (offset, payload) in extra_payloads.iter().skip(7).enumerate() {
+        let index = offset + 7;
+        let case_id = format!("ni-air-gapped-{index:03}");
+        let payload_path = format!("fixtures/{case_id}.input");
+        members.insert(payload_path.clone(), (payload.clone(), 0));
+        let mut fixture = vec![
+            text(&case_id),
+            Value::Bool(true),
+            uint(options.claim_layer),
+            uint(0),
+            provider.clone(),
+            uint(adapter_code(options.subject_adapter)),
+            bytes(&execution),
+            array(vec![uint(0), uint(1)]),
+            descriptor(members, "providers/test-provider/schema-0.json")?,
+            descriptor(members, &payload_path)?,
+            expectation.auxiliary.clone(),
+            expectation.oracle.clone(),
+            expectation.expected_outcome.clone(),
+            expectation.expected_error.clone(),
+            uint(u64::from(replay_claim)),
+            uint(u64::from(replay_claim)),
+            budget_value(budget),
+            array(vec![uint(options.watchdog_ms)]),
+            array(vec![Value::Bool(false), array(capabilities.clone())]),
+            Value::Null,
+            Value::Null,
+            provenance(),
+            Value::Null,
+        ];
+        let digest = hash_contract("PiglorOS.Conformance.Fixture.v1", &array(fixture.clone()))?;
+        fixture.push(bytes(&digest));
+        all_fixtures.push(array(fixture));
+    }
+    Ok(())
 }
 
 /// Insert the payload, evidence-status and oracle members of `family`.

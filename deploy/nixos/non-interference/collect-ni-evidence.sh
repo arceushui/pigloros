@@ -106,7 +106,7 @@ rm -rf -- /var/lib/pigloros /run/pigloros/sandbox \
 install -d -m 0700 /run/pigloros /run/pigloros/sandbox \
   /run/pigloros/sandbox/registry /run/pigloros/sandbox/attempts
 
-"${PIGLOR_CONFORMANCE_DRIVER}" stage \
+"${PIGLOR_NI_DRIVER}" stage \
   "${PIGLOR_NI_DDI}/non-interference.raw" \
   "${PIGLOR_NI_DDI}/non-interference.der" \
   "$(cat "${PIGLOR_NI_DDI}/non-interference.description")" \
@@ -115,12 +115,6 @@ install -d -m 0700 /run/pigloros /run/pigloros/sandbox \
   "runtime-attestation.ed25519" \
   "${PIGLOR_SANDBOXD}" \
   "${exports}" \
-  134217728 \
-  64 \
-  57000 \
-  1048576 \
-  16777216 \
-  --cpu-quota=1000000 \
   <"${fifo}" >"${_active_work}/stage.out" 2>"${out}/stage.stderr" &
 _active_stage_pid=$!
 exec {stage_fd}>"${fifo}"

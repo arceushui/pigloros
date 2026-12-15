@@ -8,8 +8,9 @@
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    pos_experiment::non_interference_harness::sandbox_driver::exit_status_v1(
-        pos_experiment::non_interference_harness::sandbox_driver::run_driver_cli_v1(&args),
+    pos_experiment::non_interference_harness::sandbox_driver::run_driver_main_v1(
+        &args,
+        std::io::stdin().lock(),
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     )

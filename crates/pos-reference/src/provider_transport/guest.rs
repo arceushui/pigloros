@@ -221,43 +221,65 @@ impl GuestProviderClient {
     }
 }
 
-/// Rebind a staged canonical `SPX1` template to a fresh `attempt_id` and raw
-/// adapter input bytes, returning the canonical `SPX1` bytes.
+/// An independently verifiable `SPX1`, `EAI1`, and grant commitment for one
+/// installed case `ordinal` of `evaluation`.
+#[derive(Debug)]
+pub struct OrdinalGuestAttempt {
+    /// Canonical `SPX1` bytes bound to the resolved `EAI1` input.
+    pub spx1: Vec<u8>,
+    /// Canonical `EAI1` input bytes for `pos-sandboxd`.
+    pub input: Vec<u8>,
+    /// The selector grant commitment and attempt watchdog.
+    pub commitment: GuestCommitment,
+}
+
+/// Build an independently verifiable attempt for installed case `ordinal` of
+/// `admitted` and `evaluation`, deriving a unique nonce, `SPX1`, `EAI1`, and
+/// grant commitment.
 ///
 /// # Errors
-/// Returns [`crate::sandbox_provider_protocol::SandboxProviderProtocolError`]
-/// if the template or rebound request violates protocol bounds or canonical
-/// encoding.
-pub fn rebind_spx1_input(
-    template_spx1: &[u8],
-    attempt_id: [u8; 16],
-    request_bytes: &[u8],
-) -> Result<Vec<u8>, crate::sandbox_provider_protocol::SandboxProviderProtocolError> {
-    let template = crate::sandbox_provider_protocol::SandboxExecuteRequest::from_canonical_cbor(
-        template_spx1,
-    )?;
+/// Returns [`GuestCommitmentError`] when encoding, case resolution, or
+/// commitment derivation fails.
+pub fn build_ordinal_guest_attempt(
+    admitted: &AdmittedSelectorProvider,
+    evaluation: &EvaluationRequest,
+    ordinal: u16,
+    now_secs: u64,
+) -> Result<OrdinalGuestAttempt, GuestCommitmentError> {
+    let resolved = admitted
+        .bootstrap()
+        .resolve_installed_case(evaluation, ordinal)
+        .map_err(commitment_refused)?;
+    let mut input = Vec::new();
+    crate::adapter_transport::write_attempt(&mut input, resolved.attempt())
+        .map_err(commitment_refused)?;
+
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"PiglorOS.SandboxInputBytes.v1\0");
-    hasher.update(request_bytes);
-    let adapter_input = PayloadDescriptor {
-        byte_length: request_bytes.len() as u64,
+    hasher.update(&input);
+    let descriptor = PayloadDescriptor {
+        byte_length: input.len() as u64,
         digest: *hasher.finalize().as_bytes(),
     };
-    let mut request_authority = template.request;
-    request_authority.request_id = attempt_id;
-    let nonce_digest = blake3::hash(&attempt_id);
-    request_authority
-        .nonce
-        .copy_from_slice(&nonce_digest.as_bytes()[..16]);
-    crate::sandbox_provider_protocol::SandboxExecuteRequest::for_selector(
-        request_authority,
-        attempt_id,
-        template.authority,
-        template.capability_ids,
-        adapter_input,
-        Vec::new(),
+
+    let [hi, lo] = ordinal.to_be_bytes();
+    let nonce_digest = blake3::hash(&[0x4e, 0x49, hi, lo]);
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&nonce_digest.as_bytes()[..16]);
+
+    let spx1 = crate::selector_protocol::execute_request_for_case(
+        admitted, evaluation, &resolved, descriptor, ordinal, nonce,
     )
-    .and_then(|request| request.to_canonical_cbor())
+    .map_err(commitment_refused)?
+    .to_canonical_cbor()
+    .map_err(commitment_refused)?;
+    let commitment = GuestProviderClient::commitment(admitted, evaluation, ordinal, now_secs)?;
+
+    Ok(OrdinalGuestAttempt {
+        spx1,
+        input,
+        commitment,
+    })
 }
 
 /// Verified stdout and kernel-audited evidence from a completed Air-Gapped

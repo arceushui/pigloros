@@ -1349,20 +1349,16 @@ fn an_admission_that_fails_for_another_reason_has_no_code() {
 }
 
 #[test]
-fn rebind_spx1_input_rebinds_attempt_id_and_input_digest() -> TestResult {
-    let fixture = authenticated_transport_fixture()?;
-    let attempt_id = [0x4e; 16];
-    let payload = b"non-interference-nlq1-bytes";
-    let template_bytes = fixture.request.to_canonical_cbor()?;
-    let encoded = rebind_spx1_input(&template_bytes, attempt_id, payload)?;
-    let decoded =
-        crate::sandbox_provider_protocol::SandboxExecuteRequest::from_canonical_cbor(&encoded)?;
-    assert_eq!(decoded.attempt_id, attempt_id);
-    assert_eq!(decoded.request.request_id, attempt_id);
-    assert_ne!(decoded.request.nonce, fixture.request.request.nonce);
-    assert_eq!(decoded.adapter_input.byte_length, payload.len() as u64);
+fn build_ordinal_guest_attempt_binds_ordinal_and_unique_nonce() -> TestResult {
+    let (evaluation, admitted) = admitted_execution().map_err(|error| error.to_string())?;
+    let first = build_ordinal_guest_attempt(&admitted, &evaluation, 0, 1_800_000_000)?;
+    let second = build_ordinal_guest_attempt(&admitted, &evaluation, 1, 1_800_000_000)?;
+    assert_ne!(first.spx1, second.spx1);
+    assert!(!first.input.is_empty());
 
-    assert!(rebind_spx1_input(&[0xff], attempt_id, payload).is_err());
+    assert!(build_ordinal_guest_attempt(&admitted, &evaluation, 999, 1_800_000_000).is_err());
+    assert!(build_ordinal_guest_attempt(&admitted, &evaluation, 0, 0).is_err());
+
     assert!(is_completed_air_gapped(
         crate::sandbox_provider_protocol::SandboxTerminalOutcome::Completed,
         [1; 32],
@@ -1391,6 +1387,15 @@ fn completed_air_gapped_output_checks_records_and_reads_verified_stdout() -> Tes
     let fixture = authenticated_transport_fixture()?;
     let mut bad = test_execution(b"bad", b"bad");
     assert_eq!(bad.completed_air_gapped_output(), Err(GuestReportError));
+
+    let mut cancelled_result = SandboxProviderResult::from_canonical_cbor(&fixture.spy1)?;
+    cancelled_result.outcome = crate::sandbox_provider_protocol::SandboxTerminalOutcome::Cancelled;
+    let cancelled_bytes = cancelled_result.to_canonical_cbor()?;
+    let mut cancelled = test_execution(&fixture.spr1, &cancelled_bytes);
+    assert_eq!(
+        cancelled.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
 
     let mut no_output = test_execution(&fixture.spr1, &fixture.spy1);
     assert_eq!(

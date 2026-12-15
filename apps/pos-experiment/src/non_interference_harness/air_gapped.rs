@@ -201,6 +201,9 @@ mod subject {
     /// Serve one Air-Gapped non-interference request across all twelve canonical
     /// rows inside a confined attempt working directory.
     ///
+    /// Accepts either a direct canonical `NLQ1` frame or a Sandbox Provider
+    /// `EAI1` attempt whose `payload.bytes` carries the canonical `NLQ1` frame.
+    ///
     /// # Errors
     /// Returns the typed non-executed cause when the request is malformed,
     /// targets a mode other than Air-Gapped, names an unknown row, or fails to
@@ -216,17 +219,99 @@ mod subject {
             .take(MAX_REQUEST_BYTES_V1)
             .read_to_end(&mut raw_request)
             .map_err(NonInterferenceNonExecutedCauseV1::from)?;
-        let request = decode_request(&raw_request)?;
+        let nlq1_bytes = decode_eai1_payload(&raw_request).unwrap_or(raw_request);
+        let request = decode_request(&nlq1_bytes)?;
         if request.mode != ExecutionModeV1::AirGapped {
             return Err(NonInterferenceNonExecutedCauseV1::Unsupported);
         }
         dispatch_row(
             &request.fixture_id,
-            Cursor::new(raw_request),
+            Cursor::new(nlq1_bytes),
             output,
             directory,
             worker_path,
         )
+    }
+
+    fn decode_eai1_payload(raw: &[u8]) -> Option<Vec<u8>> {
+        pos_reference::adapter_transport::read_attempt(Cursor::new(raw))
+            .ok()
+            .map(|attempt| attempt.payload.bytes)
+    }
+
+    fn unsupported<E>(_: E) -> NonInterferenceNonExecutedCauseV1 {
+        NonInterferenceNonExecutedCauseV1::Unsupported
+    }
+
+    /// Encode `(fixture_id, variant, unauthorized_value)` into its unique
+    /// Air-Gapped slot index `0..144`.
+    ///
+    /// # Errors
+    /// Returns [`NonInterferenceNonExecutedCauseV1::Unsupported`] if the row
+    /// or unauthorized value does not match the canonical fixture pair.
+    pub fn air_gapped_slot_for_request_v1(
+        request: &super::super::local_process::NonInterferenceLocalRequestV1,
+    ) -> Result<u8, NonInterferenceNonExecutedCauseV1> {
+        let fixture = non_interference_air_gapped_fixture_v1(&request.fixture_id, request.variant)
+            .map_err(unsupported)?;
+        let row_index = pos_conformance::NON_INTERFERENCE_FIXTURE_IDS_V1
+            .iter()
+            .position(|row| *row == request.fixture_id)
+            .ok_or(NonInterferenceNonExecutedCauseV1::Unsupported)?;
+        let variant_index = match request.variant {
+            NonInterferenceVariantV1::Success => 0usize,
+            NonInterferenceVariantV1::Denial => 1,
+            NonInterferenceVariantV1::WarmCache => 2,
+            NonInterferenceVariantV1::ColdCache => 3,
+        };
+        let member_code = if request.unauthorized_value.is_empty() {
+            0usize
+        } else if request.unauthorized_value == fixture.control_unauthorized_value {
+            1
+        } else if request.unauthorized_value == fixture.canary_unauthorized_value {
+            2
+        } else {
+            return Err(NonInterferenceNonExecutedCauseV1::Unsupported);
+        };
+        u8::try_from(row_index * 12 + variant_index * 3 + member_code).map_err(unsupported)
+    }
+
+    /// Reconstruct the canonical Air-Gapped `NLQ1` request for `slot` (`0..144`).
+    ///
+    /// # Errors
+    /// Returns [`NonInterferenceNonExecutedCauseV1::Unsupported`] if `slot >= 144`.
+    pub fn nlq1_for_slot_v1(
+        slot: u8,
+    ) -> Result<
+        super::super::local_process::NonInterferenceLocalRequestV1,
+        NonInterferenceNonExecutedCauseV1,
+    > {
+        let index = usize::from(slot);
+        let row = pos_conformance::NON_INTERFERENCE_FIXTURE_IDS_V1
+            .get(index / 12)
+            .ok_or(NonInterferenceNonExecutedCauseV1::Unsupported)?;
+        let variant = match (index % 12) / 3 {
+            0 => NonInterferenceVariantV1::Success,
+            1 => NonInterferenceVariantV1::Denial,
+            2 => NonInterferenceVariantV1::WarmCache,
+            _ => NonInterferenceVariantV1::ColdCache,
+        };
+        let fixture = non_interference_air_gapped_fixture_v1(row, variant).map_err(unsupported)?;
+        let unauthorized_value = match index % 3 {
+            0 => Vec::new(),
+            1 => fixture.control_unauthorized_value,
+            _ => fixture.canary_unauthorized_value,
+        };
+        Ok(super::super::local_process::NonInterferenceLocalRequestV1 {
+            magic: super::super::local_process::NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1.to_owned(),
+            version: 1,
+            fixture_id: fixture.fixture_id,
+            variant,
+            mode: ExecutionModeV1::AirGapped,
+            preparation: super::super::NonInterferencePreparationV1::for_variant(variant),
+            permitted_input: fixture.permitted_input,
+            unauthorized_value,
+        })
     }
 
     fn dispatch_row<R: Read, W: Write>(
@@ -256,6 +341,6 @@ mod subject {
 
 #[cfg(all(feature = "test-support", target_os = "linux"))]
 pub use subject::{
-    non_interference_air_gapped_fixture_v1, serve_air_gapped_subject_v1,
-    DEFAULT_AIR_GAPPED_G_OPS_WORKER_V1,
+    air_gapped_slot_for_request_v1, nlq1_for_slot_v1, non_interference_air_gapped_fixture_v1,
+    serve_air_gapped_subject_v1, DEFAULT_AIR_GAPPED_G_OPS_WORKER_V1,
 };

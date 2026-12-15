@@ -2,17 +2,18 @@
 //!
 //! Connects to the staged `pos-sandboxd` provider runtime via
 //! [`GuestProviderClient`], executes every mode-A case of the twelve canonical
-//! rows and four variants inside confined Air-Gapped attempts, publishes all
-//! 48 verifier-accepted `NIA1` artifacts, combines them with the 144 existing
-//! L/R/F `NIA1` artifacts to build and host-sign `NIR1`, verifies the `NIR1`
-//! with the independent `pos_reference` verifier, and publishes it at its
-//! content address.
+//! rows and four variants inside confined Air-Gapped attempts using
+//! independently verifiable slotted `EVR1`/`SPX1`/`EAI1` requests, publishes
+//! all 48 verifier-accepted `NIA1` artifacts, combines them with the 144
+//! existing L/R/F `NIA1` artifacts to build and host-sign `NIR1`, verifies the
+//! `NIR1` with the independent `pos_reference` verifier, and publishes it at
+//! its content address.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,20 +24,26 @@ use pos_conformance::{
     NON_INTERFERENCE_FIXTURE_IDS_V1,
 };
 use pos_reference::evaluator_protocol::EvaluationRequest;
+use pos_reference::provider_admission::test_support::{
+    StagedImage, StagedInstallation, StagedLimits, StagedProvider,
+};
 use pos_reference::provider_transport::guest::{
-    rebind_spx1_input, CompletedAirGappedOutput, GuestCommitment, GuestExchange, GuestExecuteJob,
+    build_ordinal_guest_attempt, CompletedAirGappedOutput, GuestExchange, GuestExecuteJob,
     GuestExecution, GuestInstantClock, GuestProviderClient,
 };
 use pos_reference::selector::installation::authority::{
     AdmittedSelectorProvider, AuthenticatedSelectorBootstrap,
 };
 use pos_reference::selector::installation::InstalledSelectorState;
+use pos_reference::selector_test_support::air_gapped_corpus_with_payloads;
 use pos_reference::{
     verify_non_interference_execution_artifact_v1, verify_non_interference_report_v1,
 };
 use serde::Serialize;
 
+use super::air_gapped::{air_gapped_slot_for_request_v1, nlq1_for_slot_v1};
 use super::fixture_evidence::non_interference_fixture_executor_key_v1;
+use super::local_process::{decode_request, encode};
 use super::{
     build_non_interference_report_v1, hex, non_interference_air_gapped_fixture_v1,
     publish_non_interference_execution_v1, publish_non_interference_report_v1,
@@ -46,6 +53,7 @@ use super::{
 };
 
 const EXECUTE_WINDOW: Duration = Duration::from_mins(2);
+const NI_SLOT_COUNT: u8 = 144;
 const VARIANTS: [NonInterferenceVariantV1; 4] = [
     NonInterferenceVariantV1::Success,
     NonInterferenceVariantV1::Denial,
@@ -73,24 +81,6 @@ pub struct AirGappedMatrixSummaryV1 {
     pub nir1_report_digest: String,
     /// Verified `NIR1` passed every row/variant equality check.
     pub nir1_all_equal: bool,
-}
-
-/// Build a fresh `SPX1` request from a staged template, binding a unique
-/// `attempt_id` and the exact `NLQ1` input payload descriptor.
-///
-/// # Errors
-/// Returns [`NonInterferenceNonExecutedCauseV1::Unavailable`] if the canonical
-/// `SPX1` cannot be encoded.
-pub fn build_attempt_spx1_v1(
-    template_spx1: &[u8],
-    attempt_counter: u64,
-    request_bytes: &[u8],
-) -> Result<Vec<u8>, NonInterferenceNonExecutedCauseV1> {
-    let mut attempt_id = [0u8; 16];
-    attempt_id[..8].copy_from_slice(b"NI-AIR-G");
-    attempt_id[8..].copy_from_slice(&attempt_counter.to_be_bytes());
-    rebind_spx1_input(template_spx1, attempt_id, request_bytes)
-        .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)
 }
 
 /// Convert a verified [`CompletedAirGappedOutput`] into a
@@ -129,98 +119,71 @@ pub struct GuestSandboxExecutorV1<E = GuestProviderClient> {
     admitted: AdmittedSelectorProvider,
     exchange: E,
     evaluation: EvaluationRequest,
-    template_spx1: Vec<u8>,
-    commitment: GuestCommitment,
-    attempt_counter: u64,
+    now_secs: u64,
 }
 
 impl<E> GuestSandboxExecutorV1<E> {
-    /// Assemble an executor from an already-admitted provider, exchange, and
-    /// staged request template.
-    #[must_use]
-    pub const fn from_parts(
-        admitted: AdmittedSelectorProvider,
-        exchange: E,
-        evaluation: EvaluationRequest,
-        template_spx1: Vec<u8>,
-        commitment: GuestCommitment,
-    ) -> Self {
-        Self {
-            admitted,
-            exchange,
-            evaluation,
-            template_spx1,
-            commitment,
-            attempt_counter: 0,
-        }
-    }
-
     /// Connect using caller-supplied admission, exchange binding, and clock.
     ///
     /// # Errors
-    /// Returns a diagnostic string when staging files, admission, binding, or
-    /// commitment derivation fails.
+    /// Returns a diagnostic string when staging files, admission, or binding
+    /// fails.
     pub fn connect_with(
         exports_dir: &Path,
         admit: impl FnOnce() -> Result<AdmittedSelectorProvider, String>,
         bind: impl FnOnce(&AdmittedSelectorProvider) -> Result<E, String>,
         now_secs: u64,
     ) -> Result<Self, String> {
-        let (template_spx1, evaluation) = load_staged_templates_v1(exports_dir)?;
+        let evaluation_bytes = fs::read(exports_dir.join("evaluation")).map_err(err_display)?;
+        let evaluation =
+            EvaluationRequest::from_canonical_cbor(&evaluation_bytes).map_err(err_debug)?;
         let admitted = admit()?;
         let exchange = bind(&admitted)?;
-        let commitment = GuestProviderClient::commitment(&admitted, &evaluation, 0, now_secs)
-            .map_err(err_display)?;
-        Ok(Self::from_parts(
+        Ok(Self {
             admitted,
             exchange,
             evaluation,
-            template_spx1,
-            commitment,
-        ))
+            now_secs,
+        })
     }
-}
-
-/// Load staged `spx1` bytes and decoded `evaluation` from `exports_dir`.
-///
-/// # Errors
-/// Returns a diagnostic message when either file cannot be read or decoded.
-pub fn load_staged_templates_v1(
-    exports_dir: &Path,
-) -> Result<(Vec<u8>, EvaluationRequest), String> {
-    let spx1_bytes = fs::read(exports_dir.join("spx1")).map_err(err_display)?;
-    let evaluation_bytes = fs::read(exports_dir.join("evaluation")).map_err(err_display)?;
-    let evaluation =
-        EvaluationRequest::from_canonical_cbor(&evaluation_bytes).map_err(err_debug)?;
-    Ok((spx1_bytes, evaluation))
 }
 
 impl GuestSandboxExecutorV1<GuestProviderClient> {
     /// Connect to the staged `pos-sandboxd` provider runtime process `main_pid`
-    /// using the `spx1` and `evaluation` templates exported in `exports_dir`.
+    /// using the `evaluation` template exported in `exports_dir`.
     ///
     /// # Errors
-    /// Returns a diagnostic string when staging files, admission, socket
-    /// binding, or commitment derivation fails.
+    /// Returns a diagnostic string when staging files, admission, or socket
+    /// binding fails.
     pub fn connect(exports_dir: &Path, main_pid: NonZeroU64) -> Result<Self, String> {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .map_err(err_display)?;
+            .map_or(0, |duration| duration.as_secs());
         Self::connect_with(
             exports_dir,
-            || {
-                InstalledSelectorState::open()
-                    .and_then(InstalledSelectorState::authenticate_bootstrap)
-                    .and_then(AuthenticatedSelectorBootstrap::admit_provider)
-                    .map_err(err_debug)
-            },
-            |admitted| {
-                GuestProviderClient::for_admitted_provider(admitted, main_pid).map_err(err_debug)
-            },
+            admit_fixed_provider,
+            |admitted| bind_provider_socket(admitted, main_pid),
             now_secs,
         )
     }
+}
+
+fn admit_fixed_provider() -> Result<AdmittedSelectorProvider, String> {
+    InstalledSelectorState::open()
+        .and_then(InstalledSelectorState::authenticate_bootstrap)
+        .and_then(AuthenticatedSelectorBootstrap::admit_provider)
+        .map_err(err_debug)
+}
+
+/// Bind a [`GuestProviderClient`] to `admitted`'s root-owned execute socket.
+///
+/// # Errors
+/// Returns a diagnostic string when socket or process verification fails.
+pub fn bind_provider_socket(
+    admitted: &AdmittedSelectorProvider,
+    main_pid: NonZeroU64,
+) -> Result<GuestProviderClient, String> {
+    GuestProviderClient::for_admitted_provider(admitted, main_pid).map_err(err_debug)
 }
 
 impl<E: GuestExchange + fmt::Debug> NonInterferenceSandboxExecutorV1 for GuestSandboxExecutorV1<E> {
@@ -228,19 +191,22 @@ impl<E: GuestExchange + fmt::Debug> NonInterferenceSandboxExecutorV1 for GuestSa
         &mut self,
         request_bytes: &[u8],
     ) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1> {
-        self.attempt_counter = self.attempt_counter.saturating_add(1);
-        let spx1_bytes =
-            build_attempt_spx1_v1(&self.template_spx1, self.attempt_counter, request_bytes)?;
+        let request = decode_request(request_bytes)?;
+        let slot = air_gapped_slot_for_request_v1(&request)?;
+        let ordinal = u16::from(slot);
+        let attempt =
+            build_ordinal_guest_attempt(&self.admitted, &self.evaluation, ordinal, self.now_secs)
+                .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)?;
         let job = GuestExecuteJob {
             evaluation: &self.evaluation,
-            spx1: &spx1_bytes,
+            spx1: &attempt.spx1,
         };
-        let mut cursor = Cursor::new(request_bytes);
+        let mut cursor = Cursor::new(&attempt.input);
         let mut execution = self
             .exchange
             .execute_when_open(
                 self.admitted.provider(),
-                &self.commitment,
+                &attempt.commitment,
                 &job,
                 &mut cursor,
                 &GuestInstantClock::start(),
@@ -249,8 +215,7 @@ impl<E: GuestExchange + fmt::Debug> NonInterferenceSandboxExecutorV1 for GuestSa
             .map_err(|err| {
                 drop(writeln!(
                     std::io::stderr().lock(),
-                    "pos-ni-air-gapped-driver: attempt {} execute_when_open failed: {err:?}",
-                    self.attempt_counter
+                    "pos-ni-air-gapped-driver: ordinal {ordinal} execute_when_open failed: {err:?}",
                 ));
                 NonInterferenceNonExecutedCauseV1::Unavailable
             })?;
@@ -392,6 +357,121 @@ pub fn run_driver_cli_with_v1(
         &PathBuf::from(fixtures_root),
         &PathBuf::from(out_dir),
     )
+}
+
+/// Build the 144 canonical Air-Gapped `NLQ1` payloads (12 rows × 4 variants ×
+/// 3 members) and the matching Air-Gapped `StagedLimits` for guest execution.
+///
+/// # Errors
+/// Returns a diagnostic message if any canonical payload fails to encode.
+pub fn air_gapped_corpus_payloads_v1() -> Result<(StagedLimits, Vec<Vec<u8>>), String> {
+    let mut limits =
+        StagedLimits::probing(128 * 1024 * 1024, 64, 57_000, 1024 * 1024, 16 * 1024 * 1024);
+    limits.broker[3] = 1_000_000;
+    limits.launch[3] = 1_000_000;
+    limits.broker[6] = 16 * 1024 * 1024;
+    limits.launch[6] = 16 * 1024 * 1024;
+    limits.broker[16] = 5_000;
+    limits.launch[16] = 5_000;
+    limits.watchdog_ms = StagedLimits::EXCHANGE_MS;
+    let mut payloads = Vec::with_capacity(usize::from(NI_SLOT_COUNT));
+    for slot in 0..NI_SLOT_COUNT {
+        let nlq1 = nlq1_for_slot_v1(slot).map_err(err_debug)?;
+        payloads.push(encode(&nlq1).map_err(err_debug)?);
+    }
+    Ok((limits, payloads))
+}
+
+/// Stage the 144-case Air-Gapped non-interference corpus, export `evaluation`
+/// into `EXPORTS_DIR`, emit `staged\t<provider_exe>\n`, and hold until
+/// `control` reaches EOF.
+///
+/// Arguments: `IMAGE CERT_DER KEY_DESC ADAPTER SPI1 KEY_FILE PROVIDER_BIN EXPORTS_DIR`.
+///
+/// # Errors
+/// Returns a diagnostic message on invalid arguments, staging, or I/O failure.
+pub fn run_stage_cli_with_v1<G>(
+    arguments: &[OsString],
+    mut control: impl Read,
+    report: &mut impl Write,
+    stage: impl FnOnce(
+        &StagedProvider<'_>,
+        &StagedLimits,
+        &pos_reference::selector_test_support::Corpus,
+    ) -> Result<(G, PathBuf, EvaluationRequest), String>,
+) -> Result<(), String> {
+    let [image, cert, key_desc, adapter, spi1, key_file, provider_bin, exports_dir] = arguments
+    else {
+        return Err(
+            "usage: pos-ni-air-gapped-driver stage IMAGE CERT_DER KEY_DESC ADAPTER SPI1 KEY_FILE PROVIDER_BIN EXPORTS_DIR"
+                .to_owned(),
+        );
+    };
+    let key_description = key_desc
+        .to_str()
+        .ok_or_else(|| "KEY_DESC must be UTF-8".to_owned())?;
+    let key_file_name = key_file
+        .to_str()
+        .ok_or_else(|| "KEY_FILE must be UTF-8".to_owned())?;
+    let image_bytes = fs::read(image).map_err(err_display)?;
+    let cert_bytes = fs::read(cert).map_err(err_display)?;
+    let adapter_bytes = fs::read(adapter).map_err(err_display)?;
+    let spi1_bytes = fs::read(spi1).map_err(err_display)?;
+    let (limits, payloads) = air_gapped_corpus_payloads_v1()?;
+    let corpus = air_gapped_corpus_with_payloads(limits.watchdog_ms, limits.budget, &payloads)
+        .map_err(err_display)?;
+    let provider = StagedProvider {
+        image: StagedImage {
+            architecture: pos_reference::sandbox_provider_protocol::SandboxArchitecture::X86_64,
+            image: &image_bytes,
+            certificate: &cert_bytes,
+            key_description,
+            executable: &adapter_bytes,
+            arguments: &[],
+        },
+        binary: Path::new(provider_bin),
+        installation: &spi1_bytes,
+        key_file_name,
+    };
+    let (guard, provider_exe, evaluation) = stage(&provider, &limits, &corpus)?;
+    let eval_bytes = evaluation.to_canonical_cbor().map_err(err_debug)?;
+    fs::write(Path::new(exports_dir).join("evaluation"), eval_bytes).map_err(err_display)?;
+    writeln!(report, "staged\t{}", provider_exe.display()).map_err(err_display)?;
+    report.flush().map_err(err_display)?;
+    let mut drain = Vec::new();
+    control.read_to_end(&mut drain).map_err(err_display)?;
+    drop(guard);
+    Ok(())
+}
+
+/// Top-level CLI entrypoint supporting both `stage ...` and execute modes.
+pub fn run_driver_main_v1(
+    arguments: &[OsString],
+    control: impl Read,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> ExitCode {
+    if let Some((first, rest)) = arguments.split_first() {
+        if first == "stage" {
+            let result =
+                run_stage_cli_with_v1(rest, control, stdout, |provider, limits, corpus| {
+                    StagedInstallation::stage_provider_corpus(provider, limits, corpus, 1)
+                        .map(|(staged, eval)| {
+                            let exe = staged.provider_executable().to_path_buf();
+                            (staged, exe, eval)
+                        })
+                        .map_err(err_display)
+                });
+            return match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    drop(writeln!(stderr, "pos-ni-air-gapped-driver: {error}"));
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
+    exit_status_v1(run_driver_cli_v1(arguments), stdout, stderr)
 }
 
 /// Format a driver result to `stdout`/`stderr` and map it to a process exit code.
