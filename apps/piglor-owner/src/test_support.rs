@@ -382,6 +382,16 @@ fn create_store(
     Ok(())
 }
 
+/// `N` bytes derived one-way from `label`, so no literal key material is used.
+fn derived<const N: usize>(label: &str) -> [u8; N] {
+    let mut bytes = [0; N];
+    blake3::Hasher::new()
+        .update(label.as_bytes())
+        .finalize_xof()
+        .fill(&mut bytes);
+    bytes
+}
+
 fn register_key(store: &mut SqliteStore, identity: KeyIdentityV1, digest: Hash) -> TestResult {
     let mut registry = store.load_key_registry()?.ok_or("registry")?;
     registry.register_key(KeyRegistrationV1::new(identity, digest, None))?;
@@ -566,13 +576,13 @@ impl Installed {
                 epoch: 1,
                 rp_id: "localhost".to_owned(),
                 credential_id: vec![0x80, 0x81],
-                prf_input: [1; 32],
-                wrap_salt: [2; 32],
-                subkey_salt: [3; 32],
-                wrap_nonce: [4; 12],
+                prf_input: derived("prf input"),
+                wrap_salt: derived("wrap salt"),
+                subkey_salt: derived("subkey salt"),
+                wrap_nonce: derived("wrap nonce"),
             },
-            &SubjectRootKeyV1::from_bytes([5; 32]),
-            &SubjectPrfOutputV1::from_bytes([6; 32]),
+            &SubjectRootKeyV1::from_bytes(derived("root")),
+            &SubjectPrfOutputV1::from_bytes(derived("prf output")),
         )?;
         let keys = self.state_leaf().join("subject-keys.v1");
         DirBuilder::new().mode(0o700).create(&keys)?;
