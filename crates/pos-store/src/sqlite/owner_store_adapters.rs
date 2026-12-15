@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(any(test, feature = "test-support"))]
 //! Receipt, key-staging and lease-fence operations over the qualified owner
 //! store.
 //!

@@ -1,6 +1,8 @@
 //! ADR-137 P1, P3, P3a, P5 and D4: the staging table, the P3 store steps, the
 //! P5 store recovery and the registry reads.
 
+#![cfg(any(test, feature = "test-support"))]
+
 use std::sync::Arc;
 
 use pos_core::{

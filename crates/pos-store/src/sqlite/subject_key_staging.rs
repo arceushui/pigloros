@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(any(test, feature = "test-support"))]
 //! ADR-137 P1, P3, P3a and P5 durable key staging, plus the D4 enumeration.
 //!
 //! Enrolling a subject key stages an attempt in the bound store before any
