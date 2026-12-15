@@ -1,0 +1,109 @@
+//! A dry run of the first generation's declared dependency graph.
+//!
+//! The dry run stages every Tick of a plan through the same seam the
+//! coordinator stages with, so the nodes and edges it returns are the records
+//! admission and the suffix will commit for a stager that declares the same
+//! steps. It reads the Fork's inherited prefix through the lent port and
+//! writes nothing, so a host can predict the graph its frontier source must
+//! report before it admits.
+
+use pos_conformance::counterfactual::plan::CounterfactualPlanV1;
+use pos_core::{
+    DependencyEdgeRecordV1, DependencyNodeRecordV1, FactualPrefixReadPortV1, ForkGenerationV1,
+};
+
+use super::carry::ProvisionalCarryV1;
+use super::coordinator::{
+    stage_declared_tick, CounterfactualAdmissionErrorV1, CounterfactualDeclaringTickStagerV1,
+};
+
+/// The nodes and edges one generation declares, in Tick order.
+///
+/// Within a Tick the nodes are in canonical order, and the nodes and edges of
+/// the Ticks follow one another from the first Tick to the horizon.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CounterfactualDeclaredGenerationV1 {
+    /// Every declared node, including the plan's Intervention roots.
+    pub nodes: Vec<DependencyNodeRecordV1>,
+    /// Every declared edge.
+    pub edges: Vec<DependencyEdgeRecordV1>,
+}
+
+/// Declare every Tick of `plan` from `first_tick`, the frontier Tick the
+/// admission will stage, through the plan's horizon.
+///
+/// `fork_logical_head` is the Fork's committed head before the first Tick's
+/// Events. The first Tick commits its drafts alone; every later Tick commits
+/// its drafts followed by one checkpoint Event. A step that reads an Event of
+/// an earlier Tick of the generation therefore resolves to the node at the
+/// `Seq` the committed Tick will give it.
+///
+/// Only the staging seam's checks run: plan validation, authorization, the
+/// Fork's basis and the frontier derivation are the caller's.
+///
+/// # Errors
+/// Returns the first error the coordinator's staging gives for a Tick: a
+/// failed stager, a rejected declaration, or a failed prefix read.
+pub fn declare_generation<S: ?Sized + FactualPrefixReadPortV1>(
+    stager: &mut impl CounterfactualDeclaringTickStagerV1,
+    store: &S,
+    plan: &CounterfactualPlanV1,
+    generation: ForkGenerationV1,
+    (first_tick, fork_logical_head): (u64, u64),
+) -> Result<CounterfactualDeclaredGenerationV1, CounterfactualAdmissionErrorV1> {
+    let mut walk = DeclaredWalkV1 {
+        store,
+        plan,
+        generation,
+        carry: ProvisionalCarryV1::new(&plan.interventions),
+        after_tick: plan.parent_cut_tick,
+        next_seq: fork_logical_head.saturating_add(1),
+        checkpoint: 0,
+        declared: CounterfactualDeclaredGenerationV1::default(),
+    };
+    (first_tick..=plan.horizon_tick).try_for_each(|tick| walk.stage(stager, tick))?;
+    Ok(walk.declared)
+}
+
+/// The state carried from one declared Tick to the next.
+struct DeclaredWalkV1<'a, S: ?Sized> {
+    store: &'a S,
+    plan: &'a CounterfactualPlanV1,
+    generation: ForkGenerationV1,
+    carry: ProvisionalCarryV1,
+    after_tick: u64,
+    next_seq: u64,
+    checkpoint: u64,
+    declared: CounterfactualDeclaredGenerationV1,
+}
+
+impl<S: ?Sized + FactualPrefixReadPortV1> DeclaredWalkV1<'_, S> {
+    /// Stage `tick` and fold its record in as if it had committed.
+    fn stage(
+        &mut self,
+        stager: &mut impl CounterfactualDeclaringTickStagerV1,
+        tick: u64,
+    ) -> Result<(), CounterfactualAdmissionErrorV1> {
+        let (batch, record) = stage_declared_tick(
+            stager,
+            self.store,
+            self.plan,
+            self.generation,
+            tick,
+            self.after_tick,
+            &self.carry,
+        )?;
+        self.carry.record_committed(&record, self.next_seq);
+        let events = (batch.drafts().len() as u64).saturating_add(self.checkpoint);
+        self.next_seq = self.next_seq.saturating_add(events);
+        self.checkpoint = 1;
+        self.after_tick = tick;
+        self.declared.nodes.extend_from_slice(record.nodes());
+        self.declared.edges.extend_from_slice(record.edges());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
