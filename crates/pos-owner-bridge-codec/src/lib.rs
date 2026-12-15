@@ -1,15 +1,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Closed, fixed-buffer codecs for the ADR-110 local owner bridge.
-//!
-//! This crate deliberately exposes only deterministic binary values and their
-//! validation. It owns no transport, allocation, `WebView`, or credential
-//! lifecycle policy; those belong to the `pos-owner-bridge` Module in the
-//! next stack slice.
-
-/// The closed upper bound on authenticator-data bytes (ADR-110 §5.4 and §7), shared by the
-/// payload decoder, the authenticator-data parser and the signed-message buffer.
+/// Shared upper bound on authenticator-data bytes across payload decoding,
+/// authenticator-data parsing, and the signed-message buffer.
 const MAX_AUTHENTICATOR_DATA_BYTES: usize = 1_024;
 
 mod authenticator_data;

@@ -16,7 +16,6 @@ const SIGNED_MESSAGE_BYTES: usize = MAX_AUTHENTICATOR_DATA_BYTES + 32;
 // made on purpose.
 const _: () = assert!(SIGNED_MESSAGE_BYTES == 1_056);
 
-/// Host-owned invariants for verifying a Create reply.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CreateVerificationContext {
     ceremony_id: CeremonyId,
@@ -24,8 +23,6 @@ pub struct CreateVerificationContext {
 }
 
 impl CreateVerificationContext {
-    /// Construct the exact one-use ceremony context that a Create reply must
-    /// match.
     #[must_use]
     pub const fn new(ceremony_id: CeremonyId, challenge: WebAuthnChallenge) -> Self {
         Self {
@@ -35,7 +32,6 @@ impl CreateVerificationContext {
     }
 }
 
-/// Owner-stored credential material used by the closed Get verifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoredCredential<'a> {
     credential_id: &'a [u8],
@@ -76,7 +72,6 @@ impl<'a> StoredCredential<'a> {
     }
 }
 
-/// Host-owned invariants for verifying one Get assertion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AssertionVerificationContext<'a> {
     ceremony_id: CeremonyId,
@@ -85,7 +80,6 @@ pub struct AssertionVerificationContext<'a> {
 }
 
 impl<'a> AssertionVerificationContext<'a> {
-    /// Construct the exact one-use Get context and its stored credential.
     #[must_use]
     pub const fn new(
         ceremony_id: CeremonyId,
@@ -100,7 +94,6 @@ impl<'a> AssertionVerificationContext<'a> {
     }
 }
 
-/// A Create reply that passed the closed `WebAuthn` verification subset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifiedRegistration<'a> {
     credential_id: &'a [u8],
@@ -113,50 +106,42 @@ pub struct VerifiedRegistration<'a> {
 }
 
 impl<'a> VerifiedRegistration<'a> {
-    /// Return the authenticated credential ID.
     #[must_use]
     pub const fn credential_id(self) -> &'a [u8] {
         self.credential_id
     }
 
-    /// Return the validated COSE ES256 public key.
     #[must_use]
     pub const fn public_key(self) -> CoseEs256PublicKey {
         self.public_key
     }
 
-    /// Return the non-authoritative transport hints supplied by the page.
     #[must_use]
     pub const fn transports(self) -> TransportCodes {
         self.transports
     }
 
-    /// Return the validated registration backup-eligibility flag.
     #[must_use]
     pub const fn backup_eligible(self) -> bool {
         self.backup_eligible
     }
 
-    /// Return the validated registration backup-state flag.
     #[must_use]
     pub const fn backup_state(self) -> bool {
         self.backup_state
     }
 
-    /// Return the validated registration signature counter.
     #[must_use]
     pub const fn sign_count(self) -> u32 {
         self.sign_count
     }
 
-    /// Return the optional renderer-supplied Create PRF result.
     #[must_use]
     pub const fn prf_first(self) -> Option<PrfResult> {
         self.prf_first
     }
 }
 
-/// A Get assertion that passed the closed `WebAuthn` verification subset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifiedAssertion {
     backup_state: bool,
@@ -165,26 +150,23 @@ pub struct VerifiedAssertion {
 }
 
 impl VerifiedAssertion {
-    /// Return the accepted assertion backup-state flag.
     #[must_use]
     pub const fn backup_state(self) -> bool {
         self.backup_state
     }
 
-    /// Return the accepted assertion signature counter.
     #[must_use]
     pub const fn sign_count(self) -> u32 {
         self.sign_count
     }
 
-    /// Return the renderer-supplied Get PRF result.
     #[must_use]
     pub const fn prf_first(self) -> PrfResult {
         self.prf_first
     }
 }
 
-/// Verify a closed Create reply under ADR-110's `none` attestation policy.
+/// Verify a Create reply under the `none` attestation policy.
 ///
 /// # Errors
 ///
@@ -228,16 +210,12 @@ pub fn verify_attestation_reply<'a>(
 /// extensions), the stored public key, the signature, and only then the checks that compare the
 /// reply with the stored binding: backup eligibility, user handle and counter.
 ///
-/// The signature comes first on purpose (a decider ruling; ADR-110 §7 lists the signature
-/// bullet before the backup-eligibility and counter bullets). The stored-binding comparisons
-/// (backup-eligibility equality, user-handle equality and the counter) therefore run only after
-/// the signature, so `CounterRegression`, the security event, is reported for authenticated
-/// replies only; a forged reply fails with `Signature`.
-///
-/// Two earlier routes exist and are deliberate: a backup-state flag set without backup
-/// eligibility is `BackupFlags` while the authenticator data is parsed (the ADR §7 flag rule),
-/// and a wrongly shaped user handle is `UserHandleMismatch` while the reply is decoded. Neither
-/// is a security event.
+/// Signature verification deliberately runs before the stored-binding comparisons
+/// (backup-eligibility equality, user-handle equality, and counter progression) so
+/// `CounterRegression` is reported for authenticated replies only; a forged reply fails with
+/// `Signature`. A backup-state flag set without backup eligibility fails earlier as `BackupFlags`
+/// during authenticator-data parsing, and a malformed user handle fails as `UserHandleMismatch`
+/// during reply decoding.
 pub fn verify_assertion_reply(
     reply: &AssertionReplyV1<'_>,
     context: AssertionVerificationContext<'_>,
@@ -269,8 +247,6 @@ pub fn verify_assertion_reply(
     })
 }
 
-/// Compare an authenticated reply with the stored binding. It runs only after the signature
-/// verified.
 fn check_stored_binding(
     reply: &AssertionReplyV1<'_>,
     data: AssertionAuthenticatorData,

@@ -2,7 +2,6 @@ use crate::OwnerBridgeCodecError;
 
 pub(crate) const MAX_TRANSPORT_CODES: usize = 6;
 
-/// Closed transport-code list persisted as hints in an owner credential binding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransportCodes {
     codes: [u8; MAX_TRANSPORT_CODES],
@@ -10,8 +9,6 @@ pub struct TransportCodes {
 }
 
 impl TransportCodes {
-    /// Construct sorted, unique ADR-097 transport codes.
-    ///
     /// # Errors
     ///
     /// Returns [`OwnerBridgeCodecError::BoundsExceeded`] when the list is too
@@ -34,7 +31,6 @@ impl TransportCodes {
         })
     }
 
-    /// Return the ordered transport-code slice.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         &self.codes[..self.length]

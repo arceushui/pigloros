@@ -2,16 +2,12 @@ use core::convert::TryFrom;
 
 use crate::{CeremonyId, OwnerBridgeCodecError};
 
-/// Exact byte width of an [`OwnerBridgeControlV1`] header.
 pub const CONTROL_HEADER_BYTES: usize = 64;
 
-/// Exact total capacity of every request buffer.
 pub const REQUEST_BUFFER_CAPACITY: u32 = 4_096;
 
-/// Exact total capacity of a Create reply buffer.
 pub const CREATE_REPLY_BUFFER_CAPACITY: u32 = 73_728;
 
-/// Exact total capacity of a Get reply buffer.
 pub const GET_REPLY_BUFFER_CAPACITY: u32 = 8_192;
 
 const HEADER_MAGIC: [u8; 4] = *b"PWB1";
@@ -19,13 +15,10 @@ const HEADER_VERSION: u16 = 1;
 const CONTROL_HEADER_BYTES_U16: u16 = 64;
 const CONTROL_HEADER_BYTES_U32: u32 = 64;
 
-/// The direction assigned to a control buffer by its owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum ControlRole {
-    /// A host-written request, shared read-only with the packaged page.
     Request = 0,
-    /// A page-written reply, shared read-write with the packaged page.
     Reply = 1,
 }
 
@@ -50,13 +43,10 @@ impl TryFrom<u8> for ControlRole {
     }
 }
 
-/// The one `WebAuthn` ceremony shape accepted by the owner bridge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum CeremonyKind {
-    /// A `WebAuthn` Create ceremony.
     Create = 0,
-    /// A `WebAuthn` Get ceremony.
     Get = 1,
 }
 
@@ -81,25 +71,16 @@ impl TryFrom<u8> for CeremonyKind {
     }
 }
 
-/// The closed state word values for an owner-bridge reply buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum ControlState {
-    /// The reply buffer was initialized by the host and has no page receipt.
     Empty = 0,
-    /// The page has received a reply buffer and is writing its payload.
     Writing = 1,
-    /// A complete request or reply payload is available for consumption.
     Ready = 2,
-    /// The host owns a published reply while it copies its fixed-capacity image.
     Consuming = 3,
-    /// The host has retired the pair and requested the page release both buffers.
     ReleaseRequested = 4,
-    /// The page has started its release sequence.
     Releasing = 5,
-    /// The page failed or cancelled its `WebAuthn` call without a payload.
     Failed = 6,
-    /// The page has received a complete pair before it begins its `WebAuthn` call.
     Received = 7,
 }
 
@@ -136,7 +117,6 @@ impl TryFrom<u32> for ControlState {
     }
 }
 
-/// One validated ADR-110 §5.3 owner-bridge control header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OwnerBridgeControlV1 {
     role: ControlRole,
@@ -257,7 +237,6 @@ impl OwnerBridgeControlV1 {
         Ok(decoded)
     }
 
-    /// Encode this validated header into its exact 64-byte binary form.
     #[must_use]
     pub fn encode(self) -> [u8; CONTROL_HEADER_BYTES] {
         let mut output = [0; CONTROL_HEADER_BYTES];
@@ -274,43 +253,36 @@ impl OwnerBridgeControlV1 {
         output
     }
 
-    /// Return the fixed role declared by this header.
     #[must_use]
     pub const fn role(self) -> ControlRole {
         self.role
     }
 
-    /// Return the closed `WebAuthn` ceremony kind declared by this header.
     #[must_use]
     pub const fn kind(self) -> CeremonyKind {
         self.kind
     }
 
-    /// Return the nonzero buffer generation declared by this header.
     #[must_use]
     pub const fn generation(self) -> u32 {
         self.generation
     }
 
-    /// Return the exact 16-byte ceremony identifier declared by this header.
     #[must_use]
     pub const fn ceremony_id(self) -> CeremonyId {
         self.ceremony_id
     }
 
-    /// Return the exact fixed total buffer capacity declared by this header.
     #[must_use]
     pub const fn total_capacity(self) -> u32 {
         self.total_capacity
     }
 
-    /// Return the currently published payload length.
     #[must_use]
     pub const fn payload_len(self) -> u32 {
         self.payload_len
     }
 
-    /// Return the closed state-word value declared by this header.
     #[must_use]
     pub const fn state(self) -> ControlState {
         self.state
@@ -321,8 +293,6 @@ impl OwnerBridgeControlV1 {
             return Err(OwnerBridgeCodecError::InvalidControlBounds);
         }
 
-        // The exact capacity check above establishes that every accepted
-        // control buffer includes its fixed header.
         let maximum_payload = self.total_capacity - CONTROL_HEADER_BYTES_U32;
         if self.payload_len > maximum_payload {
             return Err(OwnerBridgeCodecError::InvalidControlBounds);
