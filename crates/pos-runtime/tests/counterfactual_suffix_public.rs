@@ -49,15 +49,15 @@ use pos_core::{
     CounterfactualTickOutcomeV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,
     DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1,
     DependencyReadScopeV1, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
-    ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore,
-    FactualCutV1, FactualDependencyErrorV1, FactualHeadV1, FactualOwnerIdV1,
-    FactualPrefixReadPortV1, ForkAppendSourceIdentityV1, ForkEventClassificationV1,
-    ForkEventOriginKindV1, ForkGenerationV1, ForkReproManifestInputV1, Hash,
-    InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind,
-    PipelineContractErrorV1, PipelineDraftBatchV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
-    RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1,
-    Seq, SeqRange, SignedForkReproManifestV1, TickDependencyRecordV1, Timeline, TimelineId,
-    TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
+    ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft,
+    EventReadBounds, EventStore, FactualCutV1, FactualDependencyErrorV1, FactualHeadV1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAppendSourceIdentityV1,
+    ForkEventClassificationV1, ForkEventOriginKindV1, ForkGenerationV1, ForkReproManifestInputV1,
+    Hash, InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1,
+    Kind, PipelineContractErrorV1, PipelineDraftBatchV1, RecordedDependencyClassV1,
+    RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
+    ReplayClaimEvaluatorV1, Seq, SeqRange, SignedForkReproManifestV1, TickDependencyRecordV1,
+    Timeline, TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
     MAX_PIPELINE_DRAFTS_PER_BATCH, MAX_PIPELINE_DRAFT_BATCH_BYTES,
 };
 use pos_crypto::key_roles::{sign_for_registered_role, SigningKeyMaterial};
@@ -73,19 +73,21 @@ use pos_runtime::counterfactual::coordinator::{
     FrozenArtifactAvailabilityV1, GenericForksOnlyV1, InterventionDecisionV1,
     COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
 };
+use pos_runtime::counterfactual::host_ports::CounterfactualHostPortsV1;
 use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixErrorV1 as SuffixError, CounterfactualSuffixFailureV1 as Failure,
     CounterfactualSuffixRequestV1, CounterfactualSuffixResumeV1, CounterfactualSuffixRunV1,
     CounterfactualSuffixStepV1, SUFFIX_STATE_OWNER_V1,
 };
 use pos_runtime::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
+use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1};
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
 use pos_store::{
     ClassifiedCounterfactualErrorV1, ClassifiedCounterfactualStorePortV1,
     ClassifiedProvenanceErrorV1, ClassifiedTickAuthorityV1, ForkAppendSourcePermitV1,
     ForkEventProvenanceAuthorityPortV1, ForkManifestPublicationPortV1,
-    ForkManifestPublicationRequestV1,
+    ForkManifestPublicationRequestV1, StoreConfig,
 };
 use pos_time::counterfactual::dependency_graph::{
     validate_dependency_graph_v1, DependencyGraphBoundsV1, DependencyGraphNodeOriginV1 as Origin,
@@ -5003,3 +5005,120 @@ fn a_retried_tick_call_commits_events_and_record_together<B: ClassifiedBackend>(
     assert_same_structure(&world, &whole)
 }
 every_route!(a_retried_tick_call_commits_events_and_record_together);
+
+/// The receipt fields that identify a committed generation.
+type ReceiptKey = (ForkGenerationV1, Hash, Hash, u64, Seq);
+/// A receipt, the suffix run, and the Events committed after the cut.
+type Produced = (ReceiptKey, CounterfactualSuffixRunV1, Vec<CommittedEvent>);
+
+const fn receipt_key(receipt: &CounterfactualGenerationReceiptV1) -> ReceiptKey {
+    (
+        receipt.generation(),
+        receipt.invalidation_digest(),
+        receipt.frontier_digest(),
+        receipt.first_tick(),
+        receipt.first_tick_head(),
+    )
+}
+
+/// Admit and recompute directly over a coordinator that owns its store.
+fn direct_production<B: RecordingBackend>() -> TestResult<Produced> {
+    let mut setup = prepare::<B>()?;
+    let run = run(&mut setup, &mut Stager::default())?;
+    Ok((
+        receipt_key(&setup.fixture.receipt),
+        run,
+        committed_events(&setup)?,
+    ))
+}
+
+/// The Events of the Fork after the cut, read through the lent read port.
+fn lent_events(ports: &dyn CounterfactualHostPortsV1) -> TestResult<Vec<CommittedEvent>> {
+    let bounds = EventReadBounds::new(1 << 20, 256, 64, 4_096);
+    let range = SeqRange::from_seq(Seq::from_u64(CUT_SEQ + 1));
+    Ok(ports
+        .read_bounded(fork_id(), range, bounds)?
+        .into_iter()
+        .map(|event| {
+            (
+                event.entity,
+                event.event_type,
+                event.payload.as_slice().to_vec(),
+            )
+        })
+        .collect())
+}
+
+/// Admit and recompute through the lent ports, one coordinator per call.
+fn lend(ports: &mut dyn CounterfactualHostPortsV1, seeded: Seeded) -> TestResult<Produced> {
+    let Seeded {
+        plan,
+        profile,
+        snapshot,
+        claim,
+        facts,
+        mut source,
+    } = seeded;
+    let mut stager = DeclaringStager::new(&source, Stager::default())?;
+    let receipt = CounterfactualCoordinatorV1::new(&mut *ports).admit(
+        &admission_request(&plan, &profile, &snapshot, &claim),
+        &Authority,
+        &mut source,
+        &mut stager,
+        &mut GenericForksOnlyV1,
+    )?;
+    let fixture = Fixture {
+        plan,
+        profile,
+        snapshot,
+        claim,
+        facts,
+        receipt,
+    };
+    let run = CounterfactualCoordinatorV1::new(&mut *ports).recompute_suffix(
+        &suffix_request(&fixture),
+        &mut stager,
+        &mut GenericForksOnlyV1,
+    )?;
+    Ok((receipt_key(&fixture.receipt), run, lent_events(ports)?))
+}
+
+/// Run `seeded` through the host's lending of the Fork's store.
+fn lent_production(host: &mut ErasureExecutionHostV1, seeded: Seeded) -> TestResult<Produced> {
+    let mut sender = host.command_sender()?;
+    sender.with_counterfactual_store(fork_id(), |ports| lend(ports, seeded))?
+}
+
+#[test]
+fn a_lent_memory_store_produces_what_the_direct_run_produces() -> TestResult {
+    let expected = direct_production::<MemoryStore>()?;
+    let mut store = <MemoryStore as Backend>::open()?;
+    let seeded = seed(&mut store, |_| {}, &boundary_prefix()?, CUT_SEQ)?;
+    let mut host = ErasureExecutionHostV1::recover_memory_fixture_with_authority(
+        store,
+        &ErasureCoordinatorCompositionV1::closed(),
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    assert_eq!(lent_production(&mut host, seeded)?, expected);
+    Ok(())
+}
+
+#[test]
+fn a_lent_sqlite_store_produces_what_the_direct_run_produces() -> TestResult {
+    let expected = direct_production::<SqliteStore>()?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("lent.db");
+    let path = path.to_str().ok_or("non UTF-8 path")?;
+    let mut store = open_sqlite(path)?;
+    let seeded = seed(&mut store, |_| {}, &boundary_prefix()?, CUT_SEQ)?;
+    drop(store);
+    let mut host = ErasureExecutionHostV1::open_with_authority(
+        StoreConfig::Sqlite {
+            path: path.to_owned(),
+        },
+        &ErasureCoordinatorCompositionV1::closed(),
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    assert_eq!(lent_production(&mut host, seeded)?, expected);
+    Ok(())
+}
