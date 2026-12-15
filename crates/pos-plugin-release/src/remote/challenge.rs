@@ -1,13 +1,11 @@
-//! Strict parsing of a registry Bearer challenge and of a token-service
-//! response (ADR-061 amendment revision 1). Anything ambiguous is rejected,
-//! and nothing about a rejected header or body is echoed.
+//! Strict parsing of a registry Bearer challenge and token-service response.
+//! Anything ambiguous is rejected without echoing rejected headers or bodies.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use ureq::http::{header, HeaderMap};
 
-/// The parameters of exactly one Bearer challenge.
 pub(super) struct Challenge {
     pub(super) realm: String,
     pub(super) service: Option<String>,
@@ -62,13 +60,11 @@ fn parameters_of(mut rest: &str) -> Option<BTreeMap<String, String>> {
     }
 }
 
-/// A token value up to the next comma or blank, and the text after it.
 fn unquoted_value(text: &str) -> Option<(String, &str)> {
     let (value, after) = text.split_at(text.find([',', ' ', '\t']).unwrap_or(text.len()));
     is_token(value).then(|| (value.to_owned(), after))
 }
 
-/// A non-empty RFC 9110 token.
 fn is_token(text: &str) -> bool {
     !text.is_empty()
         && text
@@ -76,8 +72,6 @@ fn is_token(text: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
-/// The value of a quoted string whose opening quote was consumed, and the
-/// text after its closing quote.
 fn quoted_string(text: &str) -> Option<(String, &str)> {
     let mut value = String::new();
     let mut characters = text.char_indices();
@@ -117,7 +111,6 @@ fn has_duplicate_keys(json: &[u8]) -> bool {
     // array.
     let mut frames: Vec<Option<BTreeSet<String>>> = Vec::new();
     let mut expect_key = false;
-    // The bytes of the string literal being read, from its opening quote.
     let mut literal: Option<Vec<u8>> = None;
     let mut escaped = false;
     for &byte in json {
