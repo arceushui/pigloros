@@ -28,7 +28,10 @@
 //!    kind with no file records the absent-at-start marker instead;
 //! 4. the SNL1 row gets the same `Started` then `Confirmed` pair around one
 //!    checked ledger replacement without the row;
-//! 5. the store finalizes the registry tombstone once every receipt is
+//! 5. the directory and the ledger are checked once more: a file or a row of
+//!    the identity that is still there, or that appeared after its receipt was
+//!    confirmed, keeps the identity pending;
+//! 6. the store finalizes the registry tombstone once every receipt is
 //!    confirmed.
 //!
 //! Every step resumes from the recorded state. A receipt whose file is gone
@@ -53,8 +56,8 @@ use pos_core::error::CoreError;
 use pos_core::{KeyDestructionRequestV1, KeyIdentityV1};
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_nonce_ledger::{
-    absent_at_start_evidence, sha256_evidence, SubjectNonceLedgerRowV1, SubjectNonceLedgerV1,
-    SubjectStoreFileIdV1,
+    absent_at_start_evidence, sha256_evidence, AbsentArtifactKindV1, SubjectNonceLedgerRowV1,
+    SubjectNonceLedgerV1, SubjectStoreFileIdV1,
 };
 use pos_owner_bridge::encryptor_lock::linux::{
     SubjectEncryptorLock, SubjectKeyArtifactKind, SubjectKeyArtifactName,
@@ -281,6 +284,7 @@ impl Destruction<'_, '_> {
         self.stores
             .run(|binding| key_deletion_receipts(binding, &request))
             .and_then(|rows| self.files(&rows).and_then(|()| self.ledger_row(&rows)))
+            .and_then(|()| self.verify_clear())
             .and_then(|()| {
                 self.stores
                     .run(|binding| complete_key_destruction(binding, request))
@@ -296,6 +300,29 @@ impl Destruction<'_, '_> {
         self.request.identity.epoch
     }
 
+    /// Nothing of the identity may remain before the tombstone: a file or a
+    /// ledger row that appeared after its receipt was confirmed keeps the
+    /// identity pending.
+    fn verify_clear(&self) -> Outcome {
+        let (owner, epoch) = (self.owner_id(), self.epoch());
+        Inventory::scan(self.lock)
+            .or(Err(RETRY_LATER))
+            .and_then(|inventory| {
+                require(!inventory.refuses(owner, epoch), UNRECOGNIZED).and_then(|()| {
+                    require(inventory.artifacts(owner, epoch).next().is_none(), MISMATCH)
+                })
+            })
+            .and_then(|()| read_ledger(self.lock).ok_or(RETRY_LATER))
+            .and_then(|ledger| {
+                require(
+                    !ledger
+                        .rows()
+                        .any(|row| row.owner_id == owner && row.epoch == epoch),
+                    MISMATCH,
+                )
+            })
+    }
+
     /// The wrap and the binding: inventory first, then each kind that is not
     /// yet confirmed.
     fn files(&mut self, rows: &[SubjectKeyDeletionRowV1]) -> Outcome {
@@ -307,9 +334,8 @@ impl Destruction<'_, '_> {
         if todo.is_empty() {
             return Ok(());
         }
-        // Owner decision: the inventory scope is per identity. Only entries
-        // that name this identity can fail it, so one stray entry never blocks
-        // the other identities.
+        // Only entries that name this identity can fail it, so one stray
+        // entry never blocks the other identities.
         Inventory::scan(self.lock)
             .or(Err(RETRY_LATER))
             .and_then(|inventory| {
@@ -424,11 +450,10 @@ impl Destruction<'_, '_> {
         act: impl FnOnce() -> Outcome<Vec<u8>>,
     ) -> Outcome {
         let request = self.request;
-        // Owner decision: the absent-at-start evidence is fixed by the
-        // identity and the kind, not by the listing or the ledger bytes, so a
-        // resumed run records what the first run would have.
+        // The absent-at-start evidence depends only on the identity and the
+        // kind, so a resumed run records what the first run would have.
         let absent_evidence =
-            absent_at_start_evidence(self.owner_id(), self.epoch(), kind_text(kind));
+            absent_at_start_evidence(self.owner_id(), self.epoch(), evidence_kind(kind));
         plan(rows, observed).and_then(|plan| {
             plan.start
                 .iter()
@@ -528,11 +553,11 @@ fn file_identity(observation: &SubjectKeyArtifactObservation) -> Vec<u8> {
 }
 
 /// The artifact kind as the absence evidence names it.
-const fn kind_text(kind: SubjectKeyDeletionArtifactV1) -> &'static str {
+const fn evidence_kind(kind: SubjectKeyDeletionArtifactV1) -> AbsentArtifactKindV1 {
     match kind {
-        SubjectKeyDeletionArtifactV1::Wrap => "wrap",
-        SubjectKeyDeletionArtifactV1::Binding => "binding",
-        SubjectKeyDeletionArtifactV1::Snl1Row => "snl1",
+        SubjectKeyDeletionArtifactV1::Wrap => AbsentArtifactKindV1::Wrap,
+        SubjectKeyDeletionArtifactV1::Binding => AbsentArtifactKindV1::Binding,
+        SubjectKeyDeletionArtifactV1::Snl1Row => AbsentArtifactKindV1::Snl1Row,
     }
 }
 

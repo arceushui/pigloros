@@ -2,10 +2,10 @@
 //! The bounded `subject-keys.v1` inventory pass that enrollment and unlock
 //! read.
 //!
-//! It lists the P4 directory with the ADR-137 D2 bounds (4,096 entries, the
+//! It lists the P4 directory with the destruction bounds (4,096 entries, the
 //! first 4,097 bytes of each regular file) and parses every regular file with
 //! the `SubjectKeyWrapV1` and `SubjectCredentialBindingV1` codecs, whatever its
-//! name. It classifies entries exactly as the D2 destruction inventory does:
+//! name. It classifies entries exactly as the destruction inventory does:
 //! an entry that is not a regular file, or a reserved-name file that parses as
 //! neither codec, is unrecognized; a file with another name that parses as
 //! neither codec belongs to no subject key and is ignored.
@@ -157,7 +157,7 @@ impl Inventory {
     ///
     /// # Errors
     /// Returns `Registry` when the directory cannot be admitted or read within
-    /// the D2 bounds, or when any entry is unrecognized.
+    /// the destruction bounds, or when any entry is unrecognized.
     pub(crate) fn read(lock: &SubjectEncryptorLock) -> Result<Self, OwnerError> {
         Self::scan(lock).and_then(|inventory| {
             inventory
@@ -173,7 +173,7 @@ impl Inventory {
     ///
     /// # Errors
     /// Returns `Registry` when the directory cannot be admitted or read within
-    /// the D2 bounds.
+    /// the destruction bounds.
     pub(crate) fn scan(lock: &SubjectEncryptorLock) -> Result<Self, OwnerError> {
         lock.list_and_read_subject_key_artifacts()
             .or(Err(REGISTRY))

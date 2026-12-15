@@ -136,16 +136,37 @@ pub fn subject_nonce_identity_key(owner_id: &str, epoch: u64) -> Vec<u8> {
     bytes
 }
 
+/// The artifact kinds whose absence at the start of a destruction is recorded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbsentArtifactKindV1 {
+    /// The wrapped subject key file.
+    Wrap,
+    /// The key binding file.
+    Binding,
+    /// The SNL1 ledger row.
+    Snl1Row,
+}
+
+impl AbsentArtifactKindV1 {
+    const fn text(self) -> &'static str {
+        match self {
+            Self::Wrap => "wrap",
+            Self::Binding => "binding",
+            Self::Snl1Row => "snl1",
+        }
+    }
+}
+
 /// The absence evidence of an artifact kind that was already absent when
 /// destruction began: a digest fixed by the identity and the kind alone, so a
 /// resumed run records the same bytes as the first.
 #[must_use]
-pub fn absent_at_start_evidence(owner_id: &str, epoch: u64, kind: &str) -> Vec<u8> {
+pub fn absent_at_start_evidence(owner_id: &str, epoch: u64, kind: AbsentArtifactKindV1) -> Vec<u8> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"pigloros/subject-key-absent-at-start/v1\0");
     hasher.update(&subject_nonce_identity_key(owner_id, epoch));
     hasher.update(&[0]);
-    hasher.update(kind.as_bytes());
+    hasher.update(kind.text().as_bytes());
     hasher.finalize().as_bytes().to_vec()
 }
 

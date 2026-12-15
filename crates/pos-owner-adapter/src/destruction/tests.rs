@@ -14,7 +14,7 @@ use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
     SubjectRootKeyV1,
 };
-use pos_crypto::subject_nonce_ledger::absent_at_start_evidence;
+use pos_crypto::subject_nonce_ledger::{absent_at_start_evidence, AbsentArtifactKindV1};
 use pos_owner_bridge_codec::{
     encode_subject_credential_binding, CoseEs256PublicKey, OwnerUserHandle,
     SubjectCredentialBindingInputV1, SubjectCredentialBindingV1, SubjectId, TransportCodes,
@@ -61,7 +61,7 @@ fn derived<const N: usize>(label: &str) -> [u8; N] {
     })
 }
 
-fn absent(byte: u8, epoch: u64, kind: &str) -> TestResult<Vec<u8>> {
+fn absent(byte: u8, epoch: u64, kind: AbsentArtifactKindV1) -> TestResult<Vec<u8>> {
     Ok(absent_at_start_evidence(&owner(byte)?, epoch, kind))
 }
 
@@ -577,9 +577,24 @@ fn an_identity_without_artifacts_records_absent_at_start_receipts() -> TestResul
     assert_eq!(
         world.receipts(1, 1)?,
         vec![
-            confirmed(&request, WRAP, &marker, &absent(1, 1, "wrap")?),
-            confirmed(&request, BINDING, &marker, &absent(1, 1, "binding")?),
-            confirmed(&request, SNL1, &marker, &absent(1, 1, "snl1")?),
+            confirmed(
+                &request,
+                WRAP,
+                &marker,
+                &absent(1, 1, AbsentArtifactKindV1::Wrap)?
+            ),
+            confirmed(
+                &request,
+                BINDING,
+                &marker,
+                &absent(1, 1, AbsentArtifactKindV1::Binding)?
+            ),
+            confirmed(
+                &request,
+                SNL1,
+                &marker,
+                &absent(1, 1, AbsentArtifactKindV1::Snl1Row)?
+            ),
         ]
     );
     assert_eq!(world.files()?, vec!["notes.txt".to_owned()]);
@@ -605,7 +620,7 @@ fn a_resumed_absent_at_start_receipt_carries_the_same_evidence() -> TestResult {
             &request(1, 1)?,
             WRAP,
             &ABSENT_AT_START_IDENTITY,
-            &absent(1, 1, "wrap")?
+            &absent(1, 1, AbsentArtifactKindV1::Wrap)?
         )]
     );
     Ok(())
@@ -947,7 +962,7 @@ fn a_file_that_cannot_be_opened_privately_keeps_the_identity_pending() -> TestRe
 }
 
 #[test]
-fn confirmed_file_kinds_are_not_inventoried_again() -> TestResult {
+fn an_unrelated_entry_does_not_block_a_fully_confirmed_identity() -> TestResult {
     let mut world = pending_one()?;
     for kind in [WRAP, BINDING] {
         world.start((1, 1), kind, &ABSENT_AT_START_IDENTITY)?;
@@ -966,15 +981,17 @@ fn a_confirmed_ledger_row_is_not_replaced_again() -> TestResult {
     let key = row(1, 1, world.file_id())?.identity_key();
     world.start((1, 1), SNL1, &key)?;
     world.confirm((1, 1), SNL1, &key)?;
-    world.set_ledger_bytes(b"not a ledger")?;
+    world.set_ledger(&[(2, 1)])?;
+    let before = world.ledger_bytes()?;
 
     assert_eq!(world.run(), destroyed(&[(1, 1)])?);
 
+    assert_eq!(world.ledger_bytes()?, before);
     world.expect_destroyed(1, 1)
 }
 
 #[test]
-fn a_file_that_reappears_after_its_kind_was_confirmed_is_left_alone() -> TestResult {
+fn a_file_that_reappears_after_every_kind_was_confirmed_blocks_the_tombstone() -> TestResult {
     let mut world = pending_one()?;
     for kind in [WRAP, BINDING] {
         world.start((1, 1), kind, &ABSENT_AT_START_IDENTITY)?;
@@ -982,10 +999,50 @@ fn a_file_that_reappears_after_its_kind_was_confirmed_is_left_alone() -> TestRes
     }
     world.stage_wrap(1, 1)?;
 
-    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactIdentityMismatch)?
+    );
 
     assert_eq!(world.files()?.len(), 1);
-    world.expect_destroyed(1, 1)
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn a_wrap_that_reappears_while_the_binding_is_deleted_blocks_the_tombstone() -> TestResult {
+    let mut world = pending_one()?;
+    world.start((1, 1), WRAP, &ABSENT_AT_START_IDENTITY)?;
+    world.confirm((1, 1), WRAP, &ABSENT_AT_START_IDENTITY)?;
+    world.stage_all(1, 1)?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactIdentityMismatch)?
+    );
+
+    assert_eq!(world.files()?.len(), 1);
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn a_ledger_row_that_reappears_after_its_receipt_was_confirmed_blocks_the_tombstone() -> TestResult
+{
+    let mut world = pending_one()?;
+    for kind in [WRAP, BINDING] {
+        world.start((1, 1), kind, &ABSENT_AT_START_IDENTITY)?;
+        world.confirm((1, 1), kind, &ABSENT_AT_START_IDENTITY)?;
+    }
+    world.start((1, 1), SNL1, &ABSENT_AT_START_IDENTITY)?;
+    world.confirm((1, 1), SNL1, &ABSENT_AT_START_IDENTITY)?;
+    world.set_ledger(&[(1, 1)])?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactIdentityMismatch)?
+    );
+
+    assert_eq!(world.ledger_epochs()?, vec![1]);
+    world.expect_pending(1, 1)
 }
 
 #[test]
