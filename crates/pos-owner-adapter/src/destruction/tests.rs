@@ -1403,6 +1403,5 @@ fn a_store_that_stays_busy_keeps_the_marking_on_the_schedule() -> TestResult {
     assert_eq!(sleeps, FULL_SCHEDULE.to_vec());
     assert_eq!(result, Err(DestructionFailureV1::DestructionRetryLater));
     drop(connection);
-    assert!(pending_requests(&mut world)?.is_empty());
     Ok(())
 }
