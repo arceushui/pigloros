@@ -14845,7 +14845,7 @@ mod tests {
         }
     }
 
-    fn lending_basis() -> pos_core::CounterfactualBasisV1 {
+    const fn lending_basis() -> pos_core::CounterfactualBasisV1 {
         pos_core::CounterfactualBasisV1 {
             fork_logical_head: pos_core::Seq::from_u64(0),
             generation: 0,
@@ -14859,28 +14859,79 @@ mod tests {
         }
     }
 
-    fn lending_batch() -> Result<pos_core::PipelineDraftBatchV1, pos_core::PipelineContractErrorV1>
-    {
+    fn lending_batch() -> Result<pos_core::PipelineDraftBatchV1, String> {
         pos_core::PipelineDraftBatchV1::try_new(vec![pos_core::EventDraft::new(
             EntityId::new(),
             pos_core::Kind::new("lending.probe"),
             CanonicalBytes::from_vec(vec![1]),
         )])
+        .map_err(|error| format!("{error:?}"))
+    }
+
+    fn lending_record() -> Result<pos_core::TickDependencyRecordV1, String> {
+        pos_core::TickDependencyRecordV1::try_new(
+            1,
+            pos_core::RecordedNodeOriginV1::Provisional,
+            Vec::new(),
+            Vec::new(),
+        )
+        .map_err(|error| format!("{error:?}"))
+    }
+
+    fn lending_fork() -> TimelineId {
+        TimelineId::from_ulid(ulid::Ulid::from(7_u128))
+    }
+
+    fn unknown_outcome_host() -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {
+        let store = fault_store(FaultModeV1::CounterfactualOutcomeUnknown);
+        ErasureExecutionHostV1::recover_verified_empty(Box::new(store), 4)
+    }
+
+    fn unknown_outcome_run<T>(
+        operation: impl FnOnce(&mut dyn CounterfactualHostPortsV1) -> T,
+    ) -> Result<(T, ErasureHostStatusV1), ErasureHostErrorV1> {
+        let mut host = unknown_outcome_host()?;
+        let value = host
+            .command_sender()
+            .and_then(|mut sender| sender.with_counterfactual_store(lending_fork(), operation))?;
+        Ok((value, host.status()))
     }
 
     #[test]
-    fn a_lending_returns_the_closure_value_and_a_refusal_does_not_poison() -> LendingResultV1 {
+    fn a_lending_returns_the_closure_value_unchanged() -> LendingResultV1 {
         for gateway in [false, true] {
             let mut host = lending_host(gateway)?;
-            let fork = TimelineId::new();
-            {
-                let mut sender = host.command_sender()?;
-                let refused = sender
-                    .with_counterfactual_store(fork, |_| Err::<(), &str>("coordinator refusal"))?;
-                assert_eq!(refused, Err("coordinator refusal"));
-                assert_eq!(sender.with_counterfactual_store(fork, |_| 7_u8), Ok(7));
-            }
+            let value = host.command_sender().and_then(|mut sender| {
+                sender.with_counterfactual_store(lending_fork(), |_| 7_u8)
+            })?;
+            assert_eq!(value, 7);
             assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_refusal_is_data(gateway: bool) -> LendingResultV1 {
+        use crate::counterfactual::coordinator::CounterfactualAdmissionErrorV1 as Refusal;
+        let mut host = lending_host(gateway)?;
+        {
+            let mut sender = host.command_sender()?;
+            let refused = sender.with_counterfactual_store(lending_fork(), |_| {
+                Err::<(), Refusal>(Refusal::ParentCutNotFound)
+            })?;
+            assert_eq!(refused, Err(Refusal::ParentCutNotFound));
+            let next = sender.with_counterfactual_store(lending_fork(), |_| 7_u8)?;
+            assert_eq!(next, 7);
+        }
+        assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_coordinator_refusal_is_data_and_does_not_poison() -> LendingResultV1 {
+        for gateway in [false, true] {
+            assert_refusal_is_data(gateway)?;
         }
         Ok(())
     }
@@ -14935,21 +14986,23 @@ mod tests {
     }
 
     #[test]
-    fn a_host_poisoned_by_an_earlier_command_refuses_the_lending() -> LendingResultV1 {
-        for gateway in [false, true] {
-            let mut host = lending_host(gateway)?;
-            let ran = Cell::new(false);
-            {
-                let mut sender = host.command_sender()?;
-                sender.host.poison();
-                let refused = sender.with_counterfactual_store(TimelineId::new(), |_| {
-                    ran.set(true);
-                });
-                assert_eq!(refused, Err(ErasureHostErrorV1::RecoveryUnavailable));
-            }
-            assert!(!ran.get());
-            assert_eq!(host.status(), ErasureHostStatusV1::Poisoned);
+    fn a_host_poisoned_by_a_failing_command_refuses_the_lending() -> LendingResultV1 {
+        let store = fault_store(FaultModeV1::BeginProtectedEffect);
+        let mut host = ErasureExecutionHostV1::recover_verified_empty(Box::new(store), 4)?;
+        let ran = Cell::new(false);
+        {
+            let mut sender = host.command_sender()?;
+            let failed = sender.with_protected_effect_fence(
+                lending_fork(),
+                ErasureProtectedOperationV1::ProposedAction,
+                &mut |_| {},
+            );
+            assert_eq!(failed, Err(ErasureHostErrorV1::AdapterFailure));
+            let refused = sender.with_counterfactual_store(lending_fork(), |_| ran.set(true));
+            assert_eq!(refused, Err(ErasureHostErrorV1::RecoveryUnavailable));
         }
+        assert!(!ran.get());
+        assert_eq!(host.status(), ErasureHostStatusV1::Poisoned);
         Ok(())
     }
 
@@ -14974,26 +15027,54 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_commit_outcome_reaches_the_caller_and_keeps_the_host_ready() -> LendingResultV1 {
-        let store = fault_store(FaultModeV1::CounterfactualOutcomeUnknown);
-        let mut host = ErasureExecutionHostV1::recover_verified_empty(Box::new(store), 4)?;
-        let fork = TimelineId::new();
-        let basis = lending_basis();
-        let batch = lending_batch().map_err(|error| format!("{error:?}"))?;
-        {
-            let mut sender = host.command_sender()?;
-            let plain = sender.with_counterfactual_store(fork, |ports| {
-                ports.append_counterfactual_tick(fork, &basis, &batch)
-            })?;
-            assert_eq!(
-                plain.err(),
-                Some(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown)
-            );
-            let read = sender
-                .with_counterfactual_store(fork, |ports| ports.current_fork_generation(fork))?;
-            assert!(read.is_err());
-        }
-        assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+    fn an_unknown_tick_outcome_reaches_the_caller_exactly() -> LendingResultV1 {
+        let (basis, batch) = (lending_basis(), lending_batch()?);
+        let fork = lending_fork();
+        let (outcome, status) =
+            unknown_outcome_run(|ports| ports.append_counterfactual_tick(fork, &basis, &batch))?;
+        assert_eq!(
+            outcome.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown)
+        );
+        assert_eq!(status, ErasureHostStatusV1::Ready);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_recorded_tick_outcome_reaches_the_caller_exactly() -> LendingResultV1 {
+        let (basis, batch) = (lending_basis(), lending_batch()?);
+        let record = lending_record()?;
+        let fork = lending_fork();
+        let (outcome, status) = unknown_outcome_run(|ports| {
+            ports.append_counterfactual_tick_with_dependencies(fork, &basis, &batch, &record)
+        })?;
+        assert_eq!(
+            outcome.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown)
+        );
+        assert_eq!(status, ErasureHostStatusV1::Ready);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lending_after_an_unknown_outcome_still_reads_the_store() -> LendingResultV1 {
+        let (basis, batch) = (lending_basis(), lending_batch()?);
+        let fork = lending_fork();
+        let mut host = unknown_outcome_host()?;
+        let mut sender = host.command_sender()?;
+        let first = sender.with_counterfactual_store(fork, |ports| {
+            ports.append_counterfactual_tick(fork, &basis, &batch)
+        })?;
+        let second =
+            sender.with_counterfactual_store(fork, |ports| ports.current_fork_generation(fork))?;
+        assert_eq!(
+            first.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown)
+        );
+        assert_eq!(
+            second.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::ForkNotFound)
+        );
         Ok(())
     }
 }
