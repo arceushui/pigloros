@@ -136,10 +136,11 @@ fn the_stored_value_is_written_to_standard_output_and_the_root_closes() -> TestR
 #[test]
 fn a_field_without_a_value_is_refused_with_empty_output() -> TestResult {
     let fixture = Installed::enrolled()?;
+    let before = requests(&fixture);
     let mut env = fixture.env();
     let asked = request(&fixture);
     assert_refused(&mut env, &fixture, &asked, CliError::ReadRefused);
-    assert_eq!(requests(&fixture), 0);
+    assert_eq!(requests(&fixture), before);
     Ok(())
 }
 
