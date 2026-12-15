@@ -14,7 +14,7 @@ import check_plugin_conformance_qemu as checker
 VALID_HASH = "a" * 64
 VALID_COMMIT = "b" * 40
 VALID_UUID = "12345678-1234-4321-abcd-0123456789ab"
-QEMU_STORE = "/nix/store/00000000000000000000000000000kvm-qemu-9.0"
+QEMU_STORE = "/nix/store/00000000000000000000000000000kvm-qemu-host-cpu-only-11.1.2"
 STORE_PATHS = {
     "vm": "/nix/store/11111111111111111111111111111111-vm",
     "toplevel": "/nix/store/22222222222222222222222222222222-toplevel",
@@ -195,6 +195,28 @@ class PluginConformanceQemuCheckerTests(unittest.TestCase):
                 write_valid_tree(root)
                 (root / "host" / "qemu-query-kvm.json").write_text(payload, encoding="utf-8")
                 with self.assertRaises(checker.EvidenceError):
+                    checker.check_evidence(root, "x86_64")
+
+    def test_rejects_a_host_qemu_other_than_the_pinned_one(self) -> None:
+        names = ["qemu-host-cpu-only-10.2.4", "qemu-host-cpu-only-11.1.20", "qemu-11.1.2",
+                 "qemu-host-cpu-only-11.1.2-x"]
+        paths = [f"/nix/store/{'1' * 32}-{name}" for name in names]
+        paths += [f"/nix/store/{'e' * 32}-qemu-host-cpu-only-11.1.2",
+                  f"/tmp/{'1' * 32}-qemu-host-cpu-only-11.1.2", 7, None]
+        for qemu in paths:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                write_valid_tree(root)
+                paths_file = root / "host" / "store-paths.json"
+                recorded = json.loads(paths_file.read_text(encoding="utf-8"))
+                if qemu is None:
+                    del recorded["qemu"]
+                else:
+                    recorded["qemu"] = qemu
+                paths_file.write_text(json.dumps(recorded), encoding="utf-8")
+                with self.subTest(qemu=qemu), self.assertRaisesRegex(
+                    checker.EvidenceError, "not qemu-host-cpu-only-11.1.2"
+                ):
                     checker.check_evidence(root, "x86_64")
 
     def test_rejects_bad_qemu_argv_and_exe(self) -> None:
