@@ -79,9 +79,12 @@ fn registry_of(owner: OwnerIdV1, epochs: &[u8]) -> TestResult<KeyRegistryStateV1
     Ok(registry)
 }
 
-fn standing_after(epochs: &[u8], begun: &[u8], finished: &[u8]) -> TestResult<Standing> {
-    let owner = owner()?;
-    let mut registry = registry_of(owner, epochs)?;
+fn destroy(
+    registry: &mut KeyRegistryStateV1,
+    owner: OwnerIdV1,
+    begun: &[u8],
+    finished: &[u8],
+) -> TestResult {
     for epoch in begun {
         registry.begin_key_destruction(request_of(owner, *epoch))?;
     }
@@ -89,6 +92,13 @@ fn standing_after(epochs: &[u8], begun: &[u8], finished: &[u8]) -> TestResult<St
         let request = request_of(owner, *epoch);
         registry.complete_key_destruction(request, deletion_receipt(&request))?;
     }
+    Ok(())
+}
+
+fn standing_after(epochs: &[u8], begun: &[u8], finished: &[u8]) -> TestResult<Standing> {
+    let owner = owner()?;
+    let mut registry = registry_of(owner, epochs)?;
+    destroy(&mut registry, owner, begun, finished)?;
     Ok(Standing::of(&registry, &owner))
 }
 
