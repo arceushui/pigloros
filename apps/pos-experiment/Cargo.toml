@@ -80,6 +80,13 @@ name = "pos-ni-g-plug-subject"
 path = "src/bin/pos-ni-g-plug-subject.rs"
 required-features = ["test-support"]
 
+# The unified Air-Gapped non-interference subject covering all twelve rows;
+# compiled only with `test-support` and runs only on Linux.
+[[bin]]
+name = "pos-ni-air-gapped-subject"
+path = "src/bin/pos-ni-air-gapped-subject.rs"
+required-features = ["test-support"]
+
 [dependencies]
 zeroize = { workspace = true, optional = true }
 # The local experiment composition root mints the trust-root seal (ADR-129 A5.9,
