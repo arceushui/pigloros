@@ -59,6 +59,7 @@ serde_json = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ed25519-dalek = { workspace = true }
+pos-conformance = { path = "../../crates/pos-conformance" }
 rustix = { version = "1.1.4", default-features = false, features = [
   "fs",
   "net",
