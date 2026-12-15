@@ -308,9 +308,11 @@ impl Destruction<'_, '_> {
         Inventory::scan(self.lock)
             .or(Err(RETRY_LATER))
             .and_then(|inventory| {
-                require(!inventory.refuses(owner, epoch), UNRECOGNIZED).and_then(|()| {
-                    require(inventory.artifacts(owner, epoch).next().is_none(), MISMATCH)
-                })
+                require(!inventory.refuses(owner, epoch), UNRECOGNIZED)
+                    .and_then(|()| {
+                        require(inventory.artifacts(owner, epoch).next().is_none(), MISMATCH)
+                    })
+                    .and_then(|()| require(!inventory.reserves(owner, epoch), UNRECOGNIZED))
             })
             .and_then(|()| read_ledger(self.lock).ok_or(RETRY_LATER))
             .and_then(|ledger| {

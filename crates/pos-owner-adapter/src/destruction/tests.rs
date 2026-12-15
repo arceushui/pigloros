@@ -1045,6 +1045,86 @@ fn a_ledger_row_that_reappears_after_its_receipt_was_confirmed_blocks_the_tombst
     world.expect_pending(1, 1)
 }
 
+/// An identity whose three receipts are all confirmed, so the final check is
+/// the only thing between it and the tombstone.
+fn all_confirmed() -> TestResult<World> {
+    let mut world = pending_one()?;
+    for kind in [WRAP, BINDING, SNL1] {
+        world.start((1, 1), kind, &ABSENT_AT_START_IDENTITY)?;
+        world.confirm((1, 1), kind, &ABSENT_AT_START_IDENTITY)?;
+    }
+    Ok(world)
+}
+
+#[test]
+fn a_directory_that_cannot_be_listed_blocks_a_fully_confirmed_identity() -> TestResult {
+    let mut world = all_confirmed()?;
+    let keys = world.leaf().join(KEYS);
+    fs::set_permissions(&keys, Permissions::from_mode(0o755))?;
+
+    let outcome = world.run();
+    fs::set_permissions(&keys, Permissions::from_mode(0o700))?;
+
+    assert_eq!(
+        outcome,
+        failed(1, 1, DestructionFailureV1::DestructionRetryLater)?
+    );
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn an_unrecognized_entry_blocks_a_fully_confirmed_identity() -> TestResult {
+    let mut world = all_confirmed()?;
+    fs::create_dir(world.path(true, 1, 1, ".tmp")?)?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn a_reserved_name_holding_another_identity_blocks_a_fully_confirmed_identity() -> TestResult {
+    let mut world = all_confirmed()?;
+    world.stage(SubjectKeyArtifactKind::Wrap, 1, 1, &wrap_bytes(2, 1)?)?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    assert_eq!(world.files()?.len(), 1);
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn an_unreadable_ledger_blocks_a_fully_confirmed_identity() -> TestResult {
+    let mut world = all_confirmed()?;
+    world.set_ledger_bytes(b"not a ledger")?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::DestructionRetryLater)?
+    );
+
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn a_missing_ledger_blocks_a_fully_confirmed_identity() -> TestResult {
+    let mut world = all_confirmed()?;
+    fs::remove_file(world.leaf().join(LEDGER))?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::DestructionRetryLater)?
+    );
+
+    world.expect_pending(1, 1)
+}
+
 #[test]
 fn a_refused_started_receipt_leaves_every_file_in_place() -> TestResult {
     let mut world = pending_one()?;

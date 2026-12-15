@@ -201,6 +201,14 @@ impl Inventory {
         })
     }
 
+    /// Whether any entry carries the reserved name of `(owner_id, epoch)`,
+    /// whatever its contents.
+    pub(crate) fn reserves(&self, owner_id: &str, epoch: u64) -> bool {
+        self.named.iter().any(|named| {
+            named.artifact.is_none() && named.owner_id == owner_id && named.epoch == epoch
+        })
+    }
+
     /// `false` when any parsed wrap or binding, of any owner or epoch, holds
     /// `credential_id`.
     ///
