@@ -997,6 +997,37 @@ fn the_lifecycle_distinguishes_every_p1_state_and_unlock_accepts_only_live() -> 
     Ok(())
 }
 
+#[test]
+fn a_live_key_is_active_retained_or_pending_and_never_destroyed() -> TestResult {
+    let mut store = registry_store()?;
+    let subject = owner(1);
+    assert!(!store.subject_holds_live_key(&subject)?);
+
+    register_directly(&mut store, &subject, 1, 21)?;
+    assert!(store.subject_holds_live_key(&subject)?, "active");
+    assert!(
+        !store.subject_holds_live_key(&owner(2))?,
+        "another owner's key is not this owner's"
+    );
+
+    register_directly(&mut store, &subject, 2, 22)?;
+    let first = begin_destruction(&mut store, &subject, 1, 21)?;
+    store.complete_key_registry_destruction(first, deletion_receipt(&first))?;
+    assert!(store.subject_holds_live_key(&subject)?, "epoch 2 is active");
+
+    let second = begin_destruction(&mut store, &subject, 2, 22)?;
+    assert!(store.subject_holds_live_key(&subject)?, "pending");
+    store.complete_key_registry_destruction(second, deletion_receipt(&second))?;
+    assert!(
+        !store.subject_holds_live_key(&subject)?,
+        "only tombstones remain"
+    );
+
+    assert_refused(&store.subject_holds_live_key("owner-a"));
+    assert_refused(&SqliteStore::open_in_memory()?.subject_holds_live_key(&subject));
+    Ok(())
+}
+
 fn none_pending() -> PendingKeyDestructionsV1 {
     PendingKeyDestructionsV1 {
         subject_keys: Vec::new(),

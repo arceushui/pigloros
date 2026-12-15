@@ -318,6 +318,9 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
         // The registry holds subject 1's epoch 1, but subject 3 is unknown.
         assert_eq!(staging_epoch_ceiling(binding, &owner(1), timeline)?, 1);
         assert_eq!(staging_epoch_ceiling(binding, &subject, timeline)?, 0);
+        assert!(subject_holds_live_key(binding, &owner(1))?);
+        assert!(subject_holds_live_key(binding, &owner(2))?);
+        assert!(!subject_holds_live_key(binding, &subject)?);
         commit_key_staging_record(binding, &subject, 4, timeline)?;
         assert_eq!(
             staged_ids(&read_key_staging_records(binding)?),
@@ -331,6 +334,7 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
             SubjectKeyLifecycleV1::Absent
         );
         register_staged_key(binding, &subject, 4, timeline, digest(7))?;
+        assert!(subject_holds_live_key(binding, &subject)?);
         assert_eq!(
             key_lifecycle(binding, &subject, 4)?,
             SubjectKeyLifecycleV1::Live(digest(7))

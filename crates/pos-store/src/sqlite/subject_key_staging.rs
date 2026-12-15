@@ -308,6 +308,16 @@ fn lifecycle_in(registry: &KeyRegistryStateV1, identity: KeyIdentityV1) -> Subje
         })
 }
 
+/// Whether `registry` holds a `SubjectDataEncryption` key of `owner` whose
+/// material is not destroyed.
+fn holds_live_key(registry: &KeyRegistryStateV1, owner: OwnerIdV1) -> bool {
+    registry.key_records().any(|record| {
+        record.identity.owner_id == owner
+            && record.identity.role == KeyRoleV1::SubjectDataEncryption
+            && record.private_material_digest.is_some()
+    })
+}
+
 type RawRowV1 = (String, i64, Vec<u8>, String);
 
 fn parse_root(text: &str) -> Option<TimelineId> {
@@ -854,6 +864,27 @@ impl SqliteStore {
                         .map(|registry| lifecycle_in(&registry, identity))
                 })
             })
+    }
+
+    /// Whether `owner_id` holds a `SubjectDataEncryption` key that is not
+    /// destroyed: active, retained or pending destruction.
+    ///
+    /// One read of the registry, inside a read snapshot (or the caller's
+    /// active shared-store transaction), so a caller in the registration
+    /// transaction sees the same registry that the registration writes.
+    ///
+    /// # Errors
+    /// Fails closed, with a fixed message, for an `owner_id` that is not an
+    /// ADR-091 subject owner, an absent or unreadable registry, and a stale
+    /// inventory data version.
+    pub fn subject_holds_live_key(&self, owner_id: &str) -> Result<bool, CoreError> {
+        subject_owner(owner_id).and_then(|owner| {
+            self.read_snapshot(|store| {
+                store
+                    .available_subject_registry()
+                    .map(|registry| holds_live_key(&registry, owner))
+            })
+        })
     }
 
     /// The root fingerprint of the exact live registry identity (ADR-097

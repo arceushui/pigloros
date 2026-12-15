@@ -337,6 +337,19 @@ pub fn key_lifecycle(
     binding.store().subject_key_lifecycle(owner_id, epoch)
 }
 
+/// Whether the owner holds a subject key that is active, retained or pending
+/// destruction.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner, an absent
+/// registry or a failed read.
+pub fn subject_holds_live_key(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+) -> Result<bool, CoreError> {
+    binding.store().subject_holds_live_key(owner_id)
+}
+
 /// The root fingerprint of a registered, live subject key.
 ///
 /// # Errors

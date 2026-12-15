@@ -1,6 +1,6 @@
 //! The `enroll` command.
 
-use pos_owner_adapter::ceremony::enroll_subject;
+use pos_owner_adapter::ceremony::{enroll_subject, Enrollment};
 use pos_store::sqlite::owner_store_adapters::owner_signing_identity_registered;
 
 use crate::command::Request;
@@ -35,9 +35,13 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
         standing.require_first_enrollment()?;
         register_signing_identity(session)?;
         let mut seams = session.root().seams();
-        enroll_subject(&mut seams, request.subject_id(), env.random(), || {
-            host::bridge(env)
-        })
+        enroll_subject(
+            &mut seams,
+            request.subject_id(),
+            Enrollment::First,
+            env.random(),
+            || host::bridge(env),
+        )
     })
 }
 

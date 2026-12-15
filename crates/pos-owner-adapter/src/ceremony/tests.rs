@@ -148,12 +148,13 @@ fn built(credential: &[u8], start_counter: u32) -> Result<Bridge, BridgeError> {
 
 fn enroll(
     seams: &mut OwnerRootSeamsV1<'_>,
-    subject: SubjectId,
+    (subject, enrollment): (SubjectId, Enrollment),
     credential: &[u8],
 ) -> Result<(), BridgeError> {
     enroll_subject(
         seams,
         subject,
+        enrollment,
         FakeRandom::seeded(u64::from(credential[0])),
         || built(credential, 0),
     )
@@ -185,9 +186,33 @@ fn an_enrollment_takes_the_next_epoch_and_stores_its_artifacts() -> TestResult {
     let subject = fixture.subject_id();
     with_root(&fixture, |seams| {
         assert_eq!(fixture.artifacts(), 0);
-        assert_eq!(enroll(seams, subject, &FIRST), Ok(()));
+        assert_eq!(enroll(seams, (subject, Enrollment::First), &FIRST), Ok(()));
         assert_eq!(fixture.artifacts(), 2);
-        assert_eq!(enroll(seams, subject, &SECOND), Ok(()));
+        assert_eq!(
+            enroll(seams, (subject, Enrollment::Additional), &SECOND),
+            Ok(())
+        );
+        assert_eq!(fixture.artifacts(), 4);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_first_enrollment_of_an_enrolled_subject_is_refused_and_leaves_its_key() -> TestResult {
+    let fixture = Fixture::new()?;
+    let subject = fixture.subject_id();
+    with_root(&fixture, |seams| {
+        assert_eq!(enroll(seams, (subject, Enrollment::First), &FIRST), Ok(()));
+        assert_eq!(fixture.artifacts(), 2);
+        assert_eq!(
+            enroll(seams, (subject, Enrollment::First), &SECOND),
+            Err(REGISTRY)
+        );
+        assert_eq!(fixture.artifacts(), 2);
+        assert_eq!(
+            enroll(seams, (subject, Enrollment::Additional), &SECOND),
+            Ok(())
+        );
         assert_eq!(fixture.artifacts(), 4);
         Ok(())
     })
@@ -199,10 +224,16 @@ fn a_failing_bridge_builder_enrolls_nothing() -> TestResult {
     let subject = fixture.subject_id();
     with_root(&fixture, |seams| {
         let calls = Cell::new(0);
-        let refused = enroll_subject(seams, subject, FakeRandom::seeded(5), || {
-            calls.set(calls.get() + 1);
-            Err::<Bridge, _>(WRAP)
-        });
+        let refused = enroll_subject(
+            seams,
+            subject,
+            Enrollment::First,
+            FakeRandom::seeded(5),
+            || {
+                calls.set(calls.get() + 1);
+                Err::<Bridge, _>(WRAP)
+            },
+        );
         assert_eq!(refused, Err(WRAP));
         assert_eq!(calls.get(), 1);
         assert_eq!(fixture.artifacts(), 0);
@@ -217,10 +248,16 @@ fn the_bridge_is_not_built_when_an_enrollment_does_not_open() -> TestResult {
     with_root(&fixture, |seams| {
         fixture.write_ledger(b"not a ledger")?;
         let calls = Cell::new(0);
-        let refused = enroll_subject(seams, subject, FakeRandom::seeded(5), || {
-            calls.set(calls.get() + 1);
-            built(&FIRST, 0)
-        });
+        let refused = enroll_subject(
+            seams,
+            subject,
+            Enrollment::First,
+            FakeRandom::seeded(5),
+            || {
+                calls.set(calls.get() + 1);
+                built(&FIRST, 0)
+            },
+        );
         assert_eq!(refused, Err(REGISTRY));
         assert_eq!(calls.get(), 0);
         Ok(())
@@ -232,7 +269,7 @@ fn an_unlock_returns_the_enrolled_root_for_its_epoch() -> TestResult {
     let fixture = Fixture::new()?;
     let subject = fixture.subject_id();
     with_root(&fixture, |seams| {
-        assert_eq!(enroll(seams, subject, &FIRST), Ok(()));
+        assert_eq!(enroll(seams, (subject, Enrollment::First), &FIRST), Ok(()));
         let entry = unlock_subject(seams, subject, 1, || built(&FIRST, 1))?;
         assert_eq!(entry.wrap().params().epoch, 1);
         let mut keys = keyring(fixture.subject)?;
@@ -255,7 +292,7 @@ fn an_unlock_refuses_an_epoch_that_was_not_enrolled_without_building_the_bridge(
             unlock_subject(seams, subject, 1, build).err(),
             Some(REGISTRY)
         );
-        assert_eq!(enroll(seams, subject, &FIRST), Ok(()));
+        assert_eq!(enroll(seams, (subject, Enrollment::First), &FIRST), Ok(()));
         assert_eq!(
             unlock_subject(seams, subject, 2, build).err(),
             Some(REGISTRY)
@@ -270,7 +307,7 @@ fn an_unlock_with_a_failing_bridge_builder_returns_no_root() -> TestResult {
     let fixture = Fixture::new()?;
     let subject = fixture.subject_id();
     with_root(&fixture, |seams| {
-        assert_eq!(enroll(seams, subject, &FIRST), Ok(()));
+        assert_eq!(enroll(seams, (subject, Enrollment::First), &FIRST), Ok(()));
         let calls = Cell::new(0);
         let refused = unlock_subject(seams, subject, 1, || {
             calls.set(calls.get() + 1);
@@ -288,7 +325,7 @@ fn an_unlock_whose_authenticator_counter_does_not_advance_returns_no_root() -> T
     let fixture = Fixture::new()?;
     let subject = fixture.subject_id();
     with_root(&fixture, |seams| {
-        assert_eq!(enroll(seams, subject, &FIRST), Ok(()));
+        assert_eq!(enroll(seams, (subject, Enrollment::First), &FIRST), Ok(()));
         let calls = Cell::new(0);
         let stale = unlock_subject(seams, subject, 1, || {
             calls.set(calls.get() + 1);

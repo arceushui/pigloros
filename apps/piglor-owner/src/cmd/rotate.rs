@@ -1,6 +1,6 @@
 //! The `rotate` command.
 
-use pos_owner_adapter::ceremony::enroll_subject;
+use pos_owner_adapter::ceremony::{enroll_subject, Enrollment};
 
 use crate::command::Request;
 use crate::confirm::confirm_subject;
@@ -29,9 +29,13 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
         standing.require_active()?;
         confirm_subject(env, request)?;
         let mut seams = session.root().seams();
-        enroll_subject(&mut seams, request.subject_id(), env.random(), || {
-            host::bridge(env)
-        })
+        enroll_subject(
+            &mut seams,
+            request.subject_id(),
+            Enrollment::Additional,
+            env.random(),
+            || host::bridge(env),
+        )
     })
 }
 
