@@ -1,7 +1,11 @@
 use std::fs;
 
-use pos_core::{CanonicalBytes, EventDraft, EventStore, Kind, Timeline};
+use pos_core::{
+    CanonicalBytes, EventDraft, EventStore, KeyIdentityV1, KeyRoleV1, Kind, OwnerIdV1, Timeline,
+};
 use pos_crypto::subject_data::SUBJECT_DATA_EVENT_TYPE;
+use pos_crypto::subject_key::subject_owner_id;
+use pos_store::sqlite::owner_key_destruction_support::record_key_destruction;
 use pos_store::sqlite::SqliteStore;
 
 use super::*;
@@ -30,6 +34,33 @@ fn seeded() -> TestResult<Installed> {
     };
     crate::cmd::write_field::run(&mut env, &fixture.request(Command::WriteField, Some(TAG)))?;
     Ok(fixture)
+}
+
+fn rotate(fixture: &Installed) -> Result<(), CliError> {
+    let mut env = SoftEnv {
+        terminal: Some(format!("{}\n", fixture.subject.inner()).into_bytes()),
+        ..fixture.env()
+    };
+    crate::cmd::rotate::run(&mut env, &fixture.request(Command::Rotate, None))
+}
+
+fn record_destruction(fixture: &Installed, epoch: u64, finish: bool) -> TestResult {
+    let identity = KeyIdentityV1::new(
+        OwnerIdV1::new(subject_owner_id(fixture.subject)?)?,
+        KeyRoleV1::SubjectDataEncryption,
+        epoch,
+    );
+    Session::with(&mut fixture.env(), &request(fixture), |_, session| {
+        session
+            .root()
+            .seams()
+            .store
+            .guarded(|binding| record_key_destruction(binding, identity, finish))
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(CliError::RegistryRefused)
+    })?;
+    Ok(())
 }
 
 fn owned_timeline(store: &SqliteStore, subject: EntityId) -> TestResult<TimelineId> {
@@ -99,6 +130,7 @@ fn a_field_without_a_value_is_refused_with_empty_output() -> TestResult {
     let mut env = fixture.env();
     let asked = request(&fixture);
     assert_refused(&mut env, &fixture, &asked, CliError::ReadRefused);
+    assert_eq!(requests(&fixture), 0);
     Ok(())
 }
 
@@ -209,4 +241,67 @@ fn an_unavailable_authenticator_is_refused() -> TestResult {
 fn the_plaintext_copy_equals_the_delivered_bytes() {
     let copy = plaintext_of(CanonicalBytes::from_vec(WEIGHTS.to_vec()));
     assert_eq!(copy.as_slice(), WEIGHTS);
+}
+
+const OTHER_WEIGHTS: [u8; 10] = [0xa1, 0x61, b'b', 0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00];
+
+fn touches(fixture: &Installed) -> TestResult<usize> {
+    let before = requests(fixture);
+    let mut env = fixture.env();
+    run(&mut env, &request(fixture))?;
+    assert_eq!(env.stdout, WEIGHTS);
+    Ok(requests(fixture) - before)
+}
+
+#[test]
+fn a_value_written_before_a_rotation_reads_after_it_with_the_same_touches() -> TestResult {
+    let fixture = seeded()?;
+    let before_rotation = touches(&fixture)?;
+    rotate(&fixture)?;
+    assert_eq!(touches(&fixture)?, before_rotation);
+    Ok(())
+}
+
+#[test]
+fn a_value_written_after_a_rotation_reads_under_the_new_epoch() -> TestResult {
+    let fixture = seeded()?;
+    rotate(&fixture)?;
+    let mut env = SoftEnv {
+        stdin: OTHER_WEIGHTS.to_vec(),
+        ..fixture.env()
+    };
+    crate::cmd::write_field::run(&mut env, &fixture.request(Command::WriteField, Some(TAG)))?;
+    let mut env = fixture.env();
+    assert_eq!(run(&mut env, &request(&fixture)), Ok(()));
+    assert_eq!(env.stdout, OTHER_WEIGHTS);
+    Ok(())
+}
+
+fn refused_after_destruction(finish: bool) -> TestResult {
+    let fixture = seeded()?;
+    rotate(&fixture)?;
+    record_destruction(&fixture, 1, finish)?;
+    let before = requests(&fixture);
+    let mut env = fixture.env();
+    let asked = request(&fixture);
+    assert_refused(&mut env, &fixture, &asked, CliError::ReadRefused);
+    assert_eq!(requests(&fixture), before);
+    Ok(())
+}
+
+#[test]
+fn a_value_under_an_epoch_pending_destruction_is_refused_before_any_ceremony() -> TestResult {
+    refused_after_destruction(false)
+}
+
+#[test]
+fn a_value_under_a_destroyed_epoch_is_refused_before_any_ceremony() -> TestResult {
+    refused_after_destruction(true)
+}
+
+#[test]
+fn a_destruction_of_an_unregistered_epoch_is_refused() -> TestResult {
+    let fixture = seeded()?;
+    assert!(record_destruction(&fixture, 9, false).is_err());
+    Ok(())
 }

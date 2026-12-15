@@ -4,6 +4,7 @@ use pos_core::{CanonicalBytes, EntityId, FieldStateV1, TimelineId};
 use pos_crypto::subject_field_read::{SubjectFieldOwnerReadPortV1, SubjectFieldSelectorV1};
 use pos_owner_adapter::ceremony::unlock_subject;
 use pos_store::owner_store_binding::QualifiedSqliteStoreV1;
+use pos_store::sqlite::owner_subject_field_epoch::latest_subject_field_epoch;
 use pos_store::sqlite::owner_subject_field_read::OwnerSubjectFieldReaderV1;
 use pos_store::subject_data_consumer::{SubjectKeyringV1, PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG};
 use zeroize::Zeroizing;
@@ -17,16 +18,17 @@ use crate::subject;
 
 /// Run the command.
 ///
-/// Only the subject's active data epoch is unlocked, so a value written under
-/// an earlier epoch and not rewritten since a later enrollment is refused.
+/// The epoch named by the header of the stored value is unlocked, so a value
+/// written under a retained epoch reads after a rotation; one under an epoch
+/// whose destruction is pending or complete is refused.
 ///
 /// # Errors
 /// Returns the first refusal; standard output stays empty on every failure.
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     require_redirected_stdout(env)?;
-    let (_, selector) = registered_field(request.tag.as_deref())?;
+    let field = registered_field(request.tag.as_deref())?;
     let plaintext = Session::with(env, request, |env, session| {
-        read_plaintext(env, session, request, selector)
+        read_plaintext(env, session, request, field)
     })?;
     write_output(env, &plaintext)
 }
@@ -49,16 +51,36 @@ fn read_plaintext<E: Env>(
     env: &mut E,
     session: &mut Session,
     request: &Request,
-    selector: SubjectFieldSelectorV1,
+    (tag, selector): (&str, SubjectFieldSelectorV1),
 ) -> Result<Zeroizing<Vec<u8>>, CliError> {
     let timeline = subject::root_timeline(session, request.subject)?;
-    let (mut keys, epoch) = subject::reader(session, request.subject)?;
+    let (mut keys, registry) = subject::reader(session, request.subject)?;
+    let epoch = header_epoch(session, (timeline, request.subject), tag)?;
+    subject::require_decryptable(&registry, request.subject, epoch)?;
     let mut seams = session.root().seams();
     unlock_subject(&mut seams, request.subject_id(), epoch, || bridge(env))?
         .install_into(&mut keys)
         .ok()
         .ok_or(CliError::RegistryRefused)
         .and_then(|_| read_value(seams.store, &keys, (timeline, request.subject), selector))
+}
+
+/// The epoch in the header of the latest stored value of the field; a field
+/// without a value or whose latest record is not a value is refused.
+fn header_epoch(
+    session: &mut Session,
+    (timeline, subject): (TimelineId, EntityId),
+    tag: &str,
+) -> Result<u64, CliError> {
+    session
+        .root()
+        .seams()
+        .store
+        .guarded(|binding| latest_subject_field_epoch(binding, timeline, subject, tag))
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .ok_or(CliError::ReadRefused)
 }
 
 /// The latest value of the field through the reader, which refuses every
