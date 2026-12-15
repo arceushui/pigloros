@@ -104,9 +104,9 @@ impl<P> PrefixSeededFrontierSourceV1<P> {
         declared: &CounterfactualDeclaredGenerationV1,
         bounds: DependencyGraphBoundsV1,
     ) -> Result<Self, Box<CounterfactualAdmissionErrorV1>> {
-        let nodes = convert_rows(&declared.nodes)?;
-        let edges = convert_rows(&declared.edges)?;
-        Ok(Self::new(port, nodes, edges, bounds))
+        convert_rows(&declared.nodes)
+            .and_then(|nodes| convert_rows(&declared.edges).map(|edges| (nodes, edges)))
+            .map(|(nodes, edges)| Self::new(port, nodes, edges, bounds))
     }
 
     /// Read at most `page_limit` prefix rows per page, clamped to 1 through
