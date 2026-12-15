@@ -638,8 +638,6 @@ fn seed_live_and_registered(store: &mut SqliteStore) -> TestResult {
 }
 
 /// The registry state in which `(3, 1)` is pending beside the live `(2, 1)`.
-/// A pending identity is resumed by the next compose, so the state is applied
-/// after the root composed.
 fn live_and_pending_state() -> TestResult<Vec<u8>> {
     let directory = private_directory()?;
     let path = directory.path().join(MAIN);
@@ -663,12 +661,24 @@ fn live_and_pending_identities_keep_their_artifacts_and_are_not_counted() -> Tes
         ..Scene::EMPTY
     }
     .build()?;
+    // A copy under an unreserved name keeps the pending identity from being
+    // resumed by the compose that follows, so its files stay in place.
+    fs::copy(
+        world.wrap_path(3, 1, "")?,
+        world.leaf().join(KEYS).join("unreserved-copy"),
+    )?;
+    fs::set_permissions(
+        world.leaf().join(KEYS).join("unreserved-copy"),
+        Permissions::from_mode(0o600),
+    )?;
+    world.close_roots()?;
     world.raw_connection()?.execute(
         "UPDATE key_registry SET state_cbor = ?1 WHERE singleton = 1",
         [live_and_pending_state()?],
     )?;
+    assert_eq!(world.compose_again(), None);
     assert_eq!(world.recover(), Ok(retained(0)));
-    world.expect_state(2, 0, &[1, 1])
+    world.expect_state(3, 0, &[1, 1])
 }
 
 #[test]

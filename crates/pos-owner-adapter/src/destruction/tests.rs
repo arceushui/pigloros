@@ -20,8 +20,10 @@ use pos_owner_bridge_codec::{
     SubjectCredentialBindingInputV1, SubjectCredentialBindingV1, SubjectId, TransportCodes,
     MAX_SUBJECT_CREDENTIAL_BINDING_BYTES,
 };
-use pos_store::owner_store_composition::release_retired_roots_in;
+use pos_store::owner_store_binding::OwnerStoreContextV1;
+use pos_store::owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1};
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
+use pos_store::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use pos_store::sqlite::owner_store_adapters::{
     confirm_key_deletion, key_lifecycle, record_key_deletion_started,
 };
@@ -119,43 +121,10 @@ fn registry_with(store: &SqliteStore, byte: u8, epoch: u64) -> TestResult<KeyReg
     Ok(registry)
 }
 
-fn register(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
-    store.save_key_registry(&registry_with(store, byte, epoch)?)?;
-    Ok(())
-}
-
 fn pend(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
-    register(store, byte, epoch)?;
+    store.save_key_registry(&registry_with(store, byte, epoch)?)?;
     store.begin_key_registry_destruction(request(byte, epoch)?)?;
     Ok(())
-}
-
-fn state_cbor(path: &Path) -> TestResult<Vec<u8>> {
-    Ok(rusqlite::Connection::open(path)?.query_row(
-        "SELECT state_cbor FROM key_registry WHERE singleton = 1",
-        [],
-        |row| row.get(0),
-    )?)
-}
-
-fn set_state_cbor(path: &Path, bytes: &[u8]) -> TestResult {
-    rusqlite::Connection::open(path)?.execute(
-        "UPDATE key_registry SET state_cbor = ?1 WHERE singleton = 1",
-        [bytes],
-    )?;
-    Ok(())
-}
-
-/// The registry state in which every identity of `pending` is pending.
-fn pending_state(pending: &[(u8, u64)]) -> TestResult<Vec<u8>> {
-    let scratch = private_directory()?;
-    let path = scratch.path().join(MAIN);
-    create_store(&path, |store| {
-        pending
-            .iter()
-            .try_for_each(|&(byte, epoch)| pend(store, byte, epoch))
-    })?;
-    state_cbor(&path)
 }
 
 fn wrap_bytes(byte: u8, epoch: u64) -> TestResult<Vec<u8>> {
@@ -293,14 +262,53 @@ fn installed_store(
     Ok(database)
 }
 
-/// The roots of one test and the directory whose retired guards the test
+/// The store and the lock a root composes, without the startup steps, so
+/// that a test builds a state that the destruction resume has not touched.
+struct Parts {
+    store: QualifiedSqliteStoreV1,
+    lock: SubjectEncryptorLock,
+}
+
+struct PartSeams<'a> {
+    store: &'a mut QualifiedSqliteStoreV1,
+    lock: &'a SubjectEncryptorLock,
+}
+
+impl Parts {
+    fn seams(&mut self) -> PartSeams<'_> {
+        PartSeams {
+            store: &mut self.store,
+            lock: &self.lock,
+        }
+    }
+}
+
+fn open_parts(state: &Path, database: &Path) -> TestResult<Parts> {
+    let lock = SubjectEncryptorLock::acquire(state).ok().ok_or("lock")?;
+    let store =
+        OwnerStoreRootGuardV1::lock_lease_free(database, MAIN, OwnerStoreModeLockKindV1::Shared)
+            .and_then(|guard| {
+                guard
+                    .open(Arc::new(OwnerStoreContextV1::default()))
+                    .map_err(|refusal| refusal.error)
+            })
+            .map(|composed| composed.store)
+            .ok()
+            .ok_or("store")?;
+    lock.provision_nonce_ledger_if_absent(SubjectNonceLedgerV1::new(Vec::new())?.as_bytes())
+        .ok()
+        .ok_or("ledger")?;
+    Ok(Parts { store, lock })
+}
+
+/// The parts of one test and the directory whose retired guards the test
 /// gives back, so tests sharing a process never exhaust the retirement slot.
-struct ClosingRoot(Vec<OwnerRootV1>, PathBuf);
+struct ClosingRoot(Vec<Parts>, PathBuf);
 
 impl Drop for ClosingRoot {
     fn drop(&mut self) {
-        for root in std::mem::take(&mut self.0) {
-            root.close().ok();
+        for parts in std::mem::take(&mut self.0) {
+            parts.store.close().ok();
         }
         release_retired_roots_in(&self.1);
     }
@@ -313,44 +321,40 @@ struct World {
 }
 
 impl World {
-    /// A composed root whose registry holds every identity of `pending` as
-    /// pending. They become pending after the root composed, because compose
-    /// resumes every destruction it finds pending.
-    fn open(pending: &[(u8, u64)]) -> TestResult<Self> {
+    fn open(seed: impl FnOnce(&mut SqliteStore) -> TestResult) -> TestResult<Self> {
         let state = private_directory()?;
-        let database = installed_store(|store| {
-            pending
-                .iter()
-                .try_for_each(|&(byte, epoch)| register(store, byte, epoch))
-        })?;
-        let pending_state = pending_state(pending)?;
-        let mut world = Self {
-            root: ClosingRoot(Vec::new(), database.path().to_path_buf()),
+        let database = installed_store(seed)?;
+        let parts = open_parts(state.path(), database.path())?;
+        Ok(Self {
+            root: ClosingRoot(vec![parts], database.path().to_path_buf()),
             state,
             database,
-        };
-        world.compose()?;
-        set_state_cbor(&world.database.path().join(MAIN), &pending_state)?;
-        Ok(world)
+        })
     }
 
-    fn compose(&mut self) -> Result<(), OwnerRootErrorV1> {
-        OwnerRootV1::compose(&OwnerRootPathsV1 {
+    fn root(&mut self) -> &mut Parts {
+        &mut self.root.0[0]
+    }
+
+    /// Close the parts, run `sql` over the closed store, compose the owner
+    /// root as the next invocation does, close it, and open the parts again.
+    fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
+        for parts in std::mem::take(&mut self.root.0) {
+            parts.store.close().ok().ok_or("close")?;
+        }
+        self.raw_connection()?.execute_batch(sql)?;
+        let composed = OwnerRootV1::compose(&OwnerRootPathsV1 {
             state_directory: self.state.path(),
             database_directory: self.database.path(),
             main_basename: MAIN,
-        })
-        .map(|root| self.root.0.push(root))
-    }
-
-    /// Close the root, run `sql` over the closed store, and compose again, as
-    /// the next invocation does.
-    fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
-        for root in std::mem::take(&mut self.root.0) {
-            root.close()?;
-        }
-        self.raw_connection()?.execute_batch(sql)?;
-        Ok(self.compose().err())
+        });
+        let refusal = match composed {
+            Ok(root) => root.close().err(),
+            Err(refusal) => Some(refusal),
+        };
+        let parts = open_parts(self.state.path(), self.database.path())?;
+        self.root.0.push(parts);
+        Ok(refusal)
     }
 
     fn restart(&mut self) -> TestResult<Option<OwnerRootErrorV1>> {
@@ -358,11 +362,11 @@ impl World {
     }
 
     fn registry_state(&self) -> TestResult<Vec<u8>> {
-        state_cbor(&self.database.path().join(MAIN))
-    }
-
-    fn root(&mut self) -> &mut OwnerRootV1 {
-        &mut self.root.0[0]
+        Ok(self.raw_connection()?.query_row(
+            "SELECT state_cbor FROM key_registry WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     fn leaf(&self) -> PathBuf {
@@ -569,7 +573,7 @@ fn failed(
 }
 
 fn pending_one() -> TestResult<World> {
-    World::open(&[(1, 1)])
+    World::open(|store| pend(store, 1, 1))
 }
 
 const WRAP: SubjectKeyDeletionArtifactV1 = SubjectKeyDeletionArtifactV1::Wrap;
@@ -607,7 +611,7 @@ fn destroys_a_pending_identity_with_a_receipt_for_every_artifact() -> TestResult
 
 #[test]
 fn an_identity_of_a_later_epoch_is_destroyed_without_touching_its_neighbours() -> TestResult {
-    let mut world = World::open(&[(1, 2)])?;
+    let mut world = World::open(|store| pend(store, 1, 2))?;
     world.stage_all(1, 2)?;
     world.stage_wrap(1, 1)?;
     world.stage_wrap(2, 2)?;
@@ -698,7 +702,10 @@ fn a_resumed_absent_at_start_receipt_carries_the_same_evidence() -> TestResult {
 
 #[test]
 fn a_failing_identity_blocks_neither_the_pass_nor_another_identity() -> TestResult {
-    let mut world = World::open(&[(1, 1), (2, 1)])?;
+    let mut world = World::open(|store| {
+        pend(store, 1, 1)?;
+        pend(store, 2, 1)
+    })?;
     world.stage_wrap(1, 1)?;
     world.start((1, 1), WRAP, &FAKE_IDENTITY)?;
     world.stage_all(2, 1)?;
@@ -924,7 +931,10 @@ fn a_reserved_name_that_parses_as_neither_codec_refuses_its_identity() -> TestRe
 
 #[test]
 fn entries_that_name_another_identity_or_none_never_fail_this_one() -> TestResult {
-    let mut world = World::open(&[(1, 1), (2, 1)])?;
+    let mut world = World::open(|store| {
+        pend(store, 1, 1)?;
+        pend(store, 2, 1)
+    })?;
     world.stage_all(1, 1)?;
     world.set_ledger(&[(1, 1)])?;
     let keys = world.leaf().join(KEYS);
@@ -1247,7 +1257,10 @@ fn only_a_quarantined_context_ends_the_attempt_and_every_other_refusal_is_retrie
 
 #[test]
 fn an_owner_whose_lock_is_held_stays_pending_while_another_completes() -> TestResult {
-    let mut world = World::open(&[(1, 1), (2, 1)])?;
+    let mut world = World::open(|store| {
+        pend(store, 1, 1)?;
+        pend(store, 2, 1)
+    })?;
     world.set_ledger(&[(2, 1)])?;
     let seams = world.root().seams();
     let held = seams.lock.try_lock_subject_owner_exclusive(&owner(1)?);

@@ -19,7 +19,10 @@ fn a_pending_destruction_is_resumed_to_completion_at_the_next_start() -> TestRes
 
 #[test]
 fn a_failing_identity_blocks_neither_the_start_nor_another_identity() -> TestResult {
-    let mut world = World::open(&[(1, 1), (2, 1)])?;
+    let mut world = World::open(|store| {
+        pend(store, 1, 1)?;
+        pend(store, 2, 1)
+    })?;
     world.stage_wrap(1, 1)?;
     world.start((1, 1), WRAP, &FAKE_IDENTITY)?;
     world.stage_all(2, 1)?;

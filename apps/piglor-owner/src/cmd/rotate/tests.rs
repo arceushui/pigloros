@@ -276,12 +276,11 @@ fn a_subject_that_was_never_enrolled_is_refused_before_the_prompt() -> TestResul
 
 #[test]
 fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestResult {
-    let fixture = Installed::enrolled()?;
-    fixture.begin_destruction(fixture.subject)?;
-    fixture.copy_wrap_under_an_unreserved_name(fixture.subject)?;
-    let before = requests(&fixture);
+    let fixture = Installed::uninstalled()?;
+    fixture.pend_with_an_unreserved_wrap(fixture.subject)?;
+    fixture.install()?;
     assert_eq!(rotate(&fixture), Err(CliError::DestructionRetryLater));
-    assert_eq!(requests(&fixture), before);
+    assert_eq!(requests(&fixture), 0);
     Ok(())
 }
 

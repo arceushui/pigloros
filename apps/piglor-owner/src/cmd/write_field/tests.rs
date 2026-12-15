@@ -190,48 +190,19 @@ fn a_rerun_after_a_committed_event_commits_nothing_more() -> TestResult {
     Ok(())
 }
 
-/// A fixture that enrolled two subjects, with the first one pending
-/// destruction, and the request that writes the second subject's field.
-fn first_subject_pending() -> TestResult<(Installed, Request)> {
-    let (fixture, second) = Installed::with_second_subject()?;
-    fixture.enroll()?;
-    crate::cmd::enroll::run(
-        &mut fixture.env(),
-        &fixture.request_for(second, Command::Enroll),
-    )?;
-    fixture.begin_destruction(fixture.subject)?;
-    let asked = Request {
-        tag: Some(TAG.to_owned()),
-        ..fixture.request_for(second, Command::WriteField)
-    };
-    Ok((fixture, asked))
-}
-
-fn key_files(fixture: &Installed) -> TestResult<usize> {
-    Ok(fs::read_dir(fixture.state_leaf().join("subject-keys.v1"))?.count())
-}
-
 #[test]
 fn a_destruction_that_fails_for_one_subject_does_not_block_another_subjects_write() -> TestResult {
-    let (fixture, asked) = first_subject_pending()?;
-    fixture.copy_wrap_under_an_unreserved_name(fixture.subject)?;
-    let files = key_files(&fixture)?;
+    let fixture = Installed::uninstalled()?;
+    fixture.pend_with_an_unreserved_wrap(EntityId::new())?;
+    fixture.install()?;
+    fixture.enroll()?;
+    let keys = fixture.state_leaf().join("subject-keys.v1");
+    let files = fs::read_dir(&keys)?.count();
     let mut env = with_stdin(&fixture, &weights("alpha"));
-    assert_eq!(run(&mut env, &asked), Ok(()));
+    assert_eq!(run(&mut env, &request(&fixture)), Ok(()));
     assert!(env.stdout.is_empty());
-    assert_eq!(key_files(&fixture)?, files);
-    assert!(write(&fixture, &weights("alpha")).is_err());
-    Ok(())
-}
-
-#[test]
-fn a_pending_destruction_is_resumed_to_completion_at_the_next_start() -> TestResult {
-    let (fixture, asked) = first_subject_pending()?;
-    assert_eq!(key_files(&fixture)?, 4);
-    let mut env = with_stdin(&fixture, &weights("alpha"));
-    assert_eq!(run(&mut env, &asked), Ok(()));
-    assert_eq!(key_files(&fixture)?, 2);
-    assert!(write(&fixture, &weights("alpha")).is_err());
+    assert_eq!(fs::read_dir(&keys)?.count(), files);
+    assert!(latest(&fixture)?.is_some());
     Ok(())
 }
 

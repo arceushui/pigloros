@@ -15,9 +15,13 @@ use std::time::Instant;
 use pos_core::{
     EntityId, ErasureContainmentGateV1, EventStore, GatewayModeBindingHostV1,
     GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyDestructionRequestV1,
-    KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, TimelineMeta, TimelineMode,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, TimelineMeta,
+    TimelineMode,
 };
-use pos_crypto::subject_key::subject_owner_id;
+use pos_crypto::subject_key::{
+    subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
+    SubjectRootKeyV1,
+};
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
 use pos_owner_bridge::fake::clock::{FakeClock, FakeRandom};
@@ -513,50 +517,52 @@ impl Installed {
         Ok(())
     }
 
-    /// Mark the active data key of `subject` pending destruction in the
-    /// registry, as the destroy command does, so that the next start resumes
-    /// it.
+    /// Register a data key of `subject` at epoch 1, mark it pending
+    /// destruction, and leave a wrap file of the key under a name that is not
+    /// reserved, so that the destruction of the key refuses at every start.
+    /// The store must not be installed yet.
     ///
     /// # Errors
-    /// Returns the failure of the store or of the registry.
-    pub fn begin_destruction(&self, subject: EntityId) -> TestResult {
+    /// Returns the failure of the store, the registry or the file.
+    pub fn pend_with_an_unreserved_wrap(&self, subject: EntityId) -> TestResult {
+        let identity = KeyIdentityV1::new(
+            OwnerIdV1::new(subject_owner_id(subject)?)?,
+            KeyRoleV1::SubjectDataEncryption,
+            1,
+        );
+        let digest = Hash::from_bytes([7; 32]);
         let mut store = open_attached(&self.store_path())?;
-        let owner = OwnerIdV1::new(subject_owner_id(subject)?)?;
-        let registry = store.load_key_registry()?.ok_or("registry")?;
-        let active = registry
-            .active_key(&owner, KeyRoleV1::SubjectDataEncryption)
-            .ok_or("active key")?;
-        let digest = active.private_material_digest.ok_or("digest")?;
+        let mut registry = store.load_key_registry()?.ok_or("registry")?;
+        registry.register_key(KeyRegistrationV1::new(identity, digest, None))?;
+        store.save_key_registry(&registry)?;
         store.begin_key_registry_destruction(KeyDestructionRequestV1::new(
-            active.identity,
+            identity,
             digest,
             Hash::from_bytes([9; 32]),
         ))?;
-        Ok(())
+        self.write_unreserved_wrap(subject)
     }
 
-    /// Copy the wrap file of `subject` under a name that is not reserved, so
-    /// that the destruction of the key it names refuses.
-    ///
-    /// # Errors
-    /// Returns the failure of the copy, or an error when the key directory
-    /// holds no wrap of the subject.
-    pub fn copy_wrap_under_an_unreserved_name(&self, subject: EntityId) -> TestResult {
+    fn write_unreserved_wrap(&self, subject: EntityId) -> TestResult {
+        let wrap = SubjectKeyWrapV1::seal(
+            SubjectKeyWrapParamsV1 {
+                subject_id: subject,
+                epoch: 1,
+                rp_id: "localhost".to_owned(),
+                credential_id: vec![0x80, 0x81],
+                prf_input: [1; 32],
+                wrap_salt: [2; 32],
+                subkey_salt: [3; 32],
+                wrap_nonce: [4; 12],
+            },
+            &SubjectRootKeyV1::from_bytes([5; 32]),
+            &SubjectPrfOutputV1::from_bytes([6; 32]),
+        )?;
         let keys = self.state_leaf().join("subject-keys.v1");
-        let owner = subject_owner_id(subject)?;
-        let marker = format!(".{}.", owner.trim_start_matches("subject:"));
-        let wrap = fs::read_dir(&keys)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .find(|path| {
-                let name = path.file_name().map(|name| name.to_string_lossy());
-                name.is_some_and(|name| name.starts_with("wrap") && name.contains(&marker))
-            })
-            .ok_or("wrap")?;
-        let copy = keys.join("unreserved-copy");
-        fs::copy(wrap, &copy)?;
-        fs::set_permissions(copy, Permissions::from_mode(0o600))?;
+        DirBuilder::new().mode(0o700).create(&keys)?;
+        let path = keys.join("unreserved-copy");
+        fs::write(&path, wrap.to_bytes())?;
+        fs::set_permissions(path, Permissions::from_mode(0o600))?;
         Ok(())
     }
 
