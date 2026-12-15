@@ -1358,9 +1358,31 @@ fn rebind_spx1_input_rebinds_attempt_id_and_input_digest() -> TestResult {
     let decoded =
         crate::sandbox_provider_protocol::SandboxExecuteRequest::from_canonical_cbor(&encoded)?;
     assert_eq!(decoded.attempt_id, attempt_id);
+    assert_eq!(decoded.request.request_id, attempt_id);
+    assert_ne!(decoded.request.nonce, fixture.request.request.nonce);
     assert_eq!(decoded.adapter_input.byte_length, payload.len() as u64);
 
     assert!(rebind_spx1_input(&[0xff], attempt_id, payload).is_err());
+    assert!(is_completed_air_gapped(
+        crate::sandbox_provider_protocol::SandboxTerminalOutcome::Completed,
+        [1; 32],
+        true,
+    ));
+    assert!(!is_completed_air_gapped(
+        crate::sandbox_provider_protocol::SandboxTerminalOutcome::Cancelled,
+        [1; 32],
+        true,
+    ));
+    assert!(!is_completed_air_gapped(
+        crate::sandbox_provider_protocol::SandboxTerminalOutcome::Completed,
+        [0; 32],
+        true,
+    ));
+    assert!(!is_completed_air_gapped(
+        crate::sandbox_provider_protocol::SandboxTerminalOutcome::Completed,
+        [1; 32],
+        false,
+    ));
     Ok(())
 }
 

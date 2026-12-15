@@ -24,8 +24,8 @@ use pos_conformance::{
 };
 use pos_reference::evaluator_protocol::EvaluationRequest;
 use pos_reference::provider_transport::guest::{
-    rebind_spx1_input, GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution,
-    GuestInstantClock, GuestProviderClient,
+    rebind_spx1_input, CompletedAirGappedOutput, GuestCommitment, GuestExchange, GuestExecuteJob,
+    GuestExecution, GuestInstantClock, GuestProviderClient,
 };
 use pos_reference::selector::installation::authority::{
     AdmittedSelectorProvider, AuthenticatedSelectorBootstrap,
@@ -93,6 +93,22 @@ pub fn build_attempt_spx1_v1(
         .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)
 }
 
+/// Convert a verified [`CompletedAirGappedOutput`] into a
+/// [`NonInterferenceSandboxAttemptOutputV1`].
+#[must_use]
+pub fn attempt_output_from_completed_v1(
+    output: CompletedAirGappedOutput,
+) -> NonInterferenceSandboxAttemptOutputV1 {
+    NonInterferenceSandboxAttemptOutputV1 {
+        stdout: output.stdout,
+        receipt_digest: output.receipt_digest,
+        attempt_record_digest: output.agr1_digest,
+        kernel_audited: true,
+        network_denied: true,
+        unexpected_network_accesses: 0,
+    }
+}
+
 /// Extract verified stdout and kernel-audited evidence from a [`GuestExecution`].
 ///
 /// # Errors
@@ -103,14 +119,7 @@ pub fn extract_attempt_output_v1(
 ) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1> {
     execution
         .completed_air_gapped_output()
-        .map(|output| NonInterferenceSandboxAttemptOutputV1 {
-            stdout: output.stdout,
-            receipt_digest: output.receipt_digest,
-            attempt_record_digest: output.agr1_digest,
-            kernel_audited: true,
-            network_denied: true,
-            unexpected_network_accesses: 0,
-        })
+        .map(attempt_output_from_completed_v1)
         .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)
 }
 
@@ -237,7 +246,14 @@ impl<E: GuestExchange + fmt::Debug> NonInterferenceSandboxExecutorV1 for GuestSa
                 &GuestInstantClock::start(),
                 EXECUTE_WINDOW,
             )
-            .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)?;
+            .map_err(|err| {
+                drop(writeln!(
+                    std::io::stderr().lock(),
+                    "pos-ni-air-gapped-driver: attempt {} execute_when_open failed: {err:?}",
+                    self.attempt_counter
+                ));
+                NonInterferenceNonExecutedCauseV1::Unavailable
+            })?;
         extract_attempt_output_v1(&mut execution)
     }
 }
@@ -345,6 +361,21 @@ const fn variant_letter(variant: NonInterferenceVariantV1) -> &'static str {
 /// Returns a diagnostic message on invalid arguments, connection failure, or
 /// matrix execution failure.
 pub fn run_driver_cli_v1(arguments: &[OsString]) -> Result<AirGappedMatrixSummaryV1, String> {
+    run_driver_cli_with_v1(arguments, |exports_dir, main_pid| {
+        GuestSandboxExecutorV1::connect(exports_dir, main_pid)
+            .map(|executor| Box::new(executor) as Box<dyn NonInterferenceSandboxExecutorV1>)
+    })
+}
+
+/// CLI entrypoint parameterized by the Sandbox Provider connector.
+///
+/// # Errors
+/// Returns a diagnostic message on invalid arguments, connection failure, or
+/// matrix execution failure.
+pub fn run_driver_cli_with_v1(
+    arguments: &[OsString],
+    connect: impl FnOnce(&Path, NonZeroU64) -> Result<Box<dyn NonInterferenceSandboxExecutorV1>, String>,
+) -> Result<AirGappedMatrixSummaryV1, String> {
     let [exports_dir, main_pid_arg, fixtures_root, out_dir] = arguments else {
         return Err(
             "usage: pos-ni-air-gapped-driver EXPORTS_DIR MAIN_PID FIXTURES_ROOT OUT_DIR".to_owned(),
@@ -355,9 +386,9 @@ pub fn run_driver_cli_v1(arguments: &[OsString]) -> Result<AirGappedMatrixSummar
         .ok_or_else(|| "MAIN_PID must be UTF-8".to_owned())?
         .parse()
         .map_err(err_display)?;
-    let executor = GuestSandboxExecutorV1::connect(&PathBuf::from(exports_dir), main_pid)?;
+    let executor = connect(&PathBuf::from(exports_dir), main_pid)?;
     run_air_gapped_matrix_v1(
-        Box::new(executor),
+        executor,
         &PathBuf::from(fixtures_root),
         &PathBuf::from(out_dir),
     )

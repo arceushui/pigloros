@@ -844,6 +844,36 @@ mod linux_subject_dispatch {
         let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
         let fixtures_root =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
+
+        // Cover attempt_output_from_completed_v1 and run_driver_cli_with_v1 Ok path.
+        let completed = pos_experiment::non_interference_harness::sandbox_driver::attempt_output_from_completed_v1(
+            pos_reference::provider_transport::guest::CompletedAirGappedOutput {
+                stdout: b"ok".to_vec(),
+                receipt_digest: [0x11; 32],
+                agr1_digest: [0x22; 32],
+            },
+        );
+        assert!(completed.kernel_audited && completed.network_denied);
+
+        let cli_out = tempfile::tempdir()?;
+        let cli_summary =
+            pos_experiment::non_interference_harness::sandbox_driver::run_driver_cli_with_v1(
+                &[
+                    work.path().as_os_str().to_os_string(),
+                    "1".into(),
+                    fixtures_root.as_os_str().to_os_string(),
+                    cli_out.path().as_os_str().to_os_string(),
+                ],
+                |_, _| {
+                    Ok(Box::new(InProcessDispatchExecutor {
+                        work_root: work.path().to_path_buf(),
+                        worker: worker.clone(),
+                        attempt_counter: 0,
+                    }))
+                },
+            )?;
+        assert_eq!(cli_summary.total_nia1_count, 192);
+
         assert!(run_air_gapped_matrix_v1(
             Box::new(DivergingExecutor(InProcessDispatchExecutor {
                 work_root: work.path().to_path_buf(),

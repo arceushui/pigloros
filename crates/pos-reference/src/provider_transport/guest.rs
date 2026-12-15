@@ -243,8 +243,14 @@ pub fn rebind_spx1_input(
         byte_length: request_bytes.len() as u64,
         digest: *hasher.finalize().as_bytes(),
     };
+    let mut request_authority = template.request;
+    request_authority.request_id = attempt_id;
+    let nonce_digest = blake3::hash(&attempt_id);
+    request_authority
+        .nonce
+        .copy_from_slice(&nonce_digest.as_bytes()[..16]);
     crate::sandbox_provider_protocol::SandboxExecuteRequest::for_selector(
-        template.request,
+        request_authority,
         attempt_id,
         template.authority,
         template.capability_ids,
@@ -281,10 +287,11 @@ impl GuestExecution {
             SandboxProviderResult::from_canonical_cbor(self.spy1_bytes()).map_err(unreportable)?;
         let receipt =
             SandboxProviderReceipt::from_canonical_cbor(self.spr1_bytes()).map_err(unreportable)?;
-        if result.outcome != crate::sandbox_provider_protocol::SandboxTerminalOutcome::Completed
-            || receipt.kernel_observation_evidence == [0; 32]
-            || !receipt.network_transcript_digests.is_empty()
-        {
+        if !is_completed_air_gapped(
+            result.outcome,
+            receipt.kernel_observation_evidence,
+            receipt.network_transcript_digests.is_empty(),
+        ) {
             return Err(GuestReportError);
         }
         let stdout = self
@@ -301,6 +308,16 @@ impl GuestExecution {
             agr1_digest: self.agr1_digest(),
         })
     }
+}
+
+fn is_completed_air_gapped(
+    outcome: crate::sandbox_provider_protocol::SandboxTerminalOutcome,
+    kernel_observation_evidence: [u8; 32],
+    network_transcripts_empty: bool,
+) -> bool {
+    outcome == crate::sandbox_provider_protocol::SandboxTerminalOutcome::Completed
+        && kernel_observation_evidence != [0; 32]
+        && network_transcripts_empty
 }
 
 /// The selector-side calls of one guest exchange, which a test can stand in for.
