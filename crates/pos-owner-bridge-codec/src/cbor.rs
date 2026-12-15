@@ -54,7 +54,6 @@ pub(crate) const fn require_bounded(
     Ok(())
 }
 
-/// Minimal deterministic-CBOR reader for the fixed owner-bridge schemas.
 pub(crate) struct CborReader<'a> {
     input: &'a [u8],
     offset: usize,
@@ -234,7 +233,6 @@ impl<'a> CborReader<'a> {
     }
 }
 
-/// Minimal deterministic-CBOR writer for the fixed owner-bridge schemas.
 pub(crate) struct CborWriter<'a> {
     output: &'a mut [u8],
     offset: usize,
@@ -288,14 +286,12 @@ impl<'a> CborWriter<'a> {
     }
 
     fn length(&mut self, major: u8, value: usize) {
-        // Every writer caller is fed by an ADR-110 bounded field, so its
-        // length is representable in the CBOR unsigned-length domain.
+        // Every writer caller is fed by a bounded field, so its length is
+        // representable in the CBOR unsigned-length domain.
         self.head(major, u64::try_from(value).unwrap_or(u64::MAX));
     }
 
     fn head(&mut self, major: u8, value: u64) {
-        // The major type fills the high three bits and the additional
-        // information the low five, so their sum is the exact initial byte.
         let prefix = major << 5;
         if value <= 23 {
             self.write(&[prefix + value.to_be_bytes()[7]]);

@@ -11,29 +11,21 @@ const OWNER_HOST: &[u8] = b"localhost:49291";
 const FETCH_DESTINATION: &[u8] = b"document";
 const FETCH_MODE: &[u8] = b"navigate";
 
-/// The closed response class selected after loopback HTTP admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LoopbackRequestDisposition {
-    /// The request may receive the one immutable packaged owner document.
     OwnerDocument,
-    /// The request was admissible but addresses no packaged asset.
     NotFound,
 }
 
-/// Strictly admit one complete loopback request under ADR-110 §4.
-///
-/// The caller supplies exactly the bytes read before its header deadline. This
-/// function allocates nothing, accepts only one complete HTTP/1.1 request, and
-/// rejects request bodies, pipelining, and every malformed or duplicate
-/// required header.
+/// Strictly admit one complete loopback HTTP/1.1 request without allocating,
+/// rejecting request bodies, pipelining, and malformed or duplicate required headers.
 ///
 /// # Errors
 ///
 /// Returns [`OwnerBridgeCodecError::InvalidHttpRequest`] for malformed input,
-/// an unsupported method or HTTP version, a missing/duplicate required header,
+/// an unsupported method or HTTP version, a missing or duplicate required header,
 /// a request body, or surplus request bytes. Returns
-/// [`OwnerBridgeCodecError::BoundsExceeded`] for input that exceeds an ADR-110
-/// parser bound.
+/// [`OwnerBridgeCodecError::BoundsExceeded`] when input exceeds a parser bound.
 pub fn admit_loopback_http_request(
     input: &[u8],
 ) -> Result<LoopbackRequestDisposition, OwnerBridgeCodecError> {

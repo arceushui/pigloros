@@ -18,42 +18,26 @@ const OWNER_ORIGIN: &str = "http://localhost:49291";
 const MAX_CREDENTIAL_ID_BYTES: usize = 1_024;
 const MAX_COSE_KEY_BYTES: usize = 256;
 
-/// Maximum deterministic-CBOR bytes admitted for one durable credential binding.
 pub const MAX_SUBJECT_CREDENTIAL_BINDING_BYTES: usize = 4_096;
 
-/// Maximum deterministic-CBOR bytes admitted for one owner-bridge cleanup record.
 pub const MAX_CLEANUP_RECORD_BYTES: usize = 4_096;
 
-/// Named candidate fields for one durable credential binding.
-///
-/// This input deliberately carries no validity claim. Pass it to
-/// [`SubjectCredentialBindingV1::new`] to enforce the closed ADR-097 schema
-/// before any binding reaches durable storage.
+/// Unvalidated candidate fields for a durable credential binding; pass to
+/// [`SubjectCredentialBindingV1::new`] before persistence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SubjectCredentialBindingInputV1<'a> {
-    /// Durable identifier of the owner account.
     pub owner_id: &'a str,
-    /// Exact subject identifier whose epoch owns the credential.
     pub subject_id: SubjectId,
-    /// Durable subject-key epoch.
     pub epoch: u64,
-    /// Sole credential identifier bound to this epoch.
     pub credential_id: &'a [u8],
-    /// Exact owner user handle.
     pub user_handle: OwnerUserHandle,
-    /// Candidate closed ES256 credential public key.
     pub public_key: CoseEs256PublicKey,
-    /// Credential backup-eligibility flag.
     pub backup_eligible: bool,
-    /// Credential backup-state flag.
     pub backup_state: bool,
-    /// Last verified authenticator signature counter.
     pub sign_count: u32,
-    /// Non-authoritative ordered transport hints.
     pub transports: TransportCodes,
 }
 
-/// One exact ADR-097 durable credential binding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SubjectCredentialBindingV1<'a> {
     owner_id: &'a str,
@@ -121,68 +105,57 @@ impl<'a> SubjectCredentialBindingV1<'a> {
         Ok(binding)
     }
 
-    /// Return the durable owner identifier.
     #[must_use]
     pub const fn owner_id(self) -> &'a str {
         self.owner_id
     }
 
-    /// Return the exact subject identifier.
     #[must_use]
     pub const fn subject_id(self) -> SubjectId {
         self.subject_id
     }
 
-    /// Return the durable subject-key epoch.
     #[must_use]
     pub const fn epoch(self) -> u64 {
         self.epoch
     }
 
-    /// Return the sole credential identifier bound to this epoch.
     #[must_use]
     pub const fn credential_id(self) -> &'a [u8] {
         self.credential_id
     }
 
-    /// Return the exact owner user handle.
     #[must_use]
     pub const fn user_handle(self) -> OwnerUserHandle {
         self.user_handle
     }
 
-    /// Return the validated ES256 credential public key.
     #[must_use]
     pub const fn public_key(self) -> CoseEs256PublicKey {
         self.public_key
     }
 
-    /// Return the immutable credential backup-eligibility flag.
     #[must_use]
     pub const fn backup_eligible(self) -> bool {
         self.backup_eligible
     }
 
-    /// Return the current verified credential backup-state flag.
     #[must_use]
     pub const fn backup_state(self) -> bool {
         self.backup_state
     }
 
-    /// Return the current verified assertion signature counter.
     #[must_use]
     pub const fn sign_count(self) -> u32 {
         self.sign_count
     }
 
-    /// Return the non-authoritative credential transport hints.
     #[must_use]
     pub const fn transports(self) -> TransportCodes {
         self.transports
     }
 }
 
-/// One durable record used to complete bridge cleanup after a process restart.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CleanupRecordV1<'a> {
     ceremony_id: CeremonyId,
@@ -224,31 +197,26 @@ impl<'a> CleanupRecordV1<'a> {
         Ok(record)
     }
 
-    /// Return the ceremony identifier associated with this process.
     #[must_use]
     pub const fn ceremony_id(self) -> CeremonyId {
         self.ceremony_id
     }
 
-    /// Return the isolated browser-data folder name.
     #[must_use]
     pub const fn folder_name(self) -> &'a str {
         self.folder_name
     }
 
-    /// Return the browser process identifier.
     #[must_use]
     pub const fn browser_pid(self) -> u32 {
         self.browser_pid
     }
 
-    /// Return the browser process creation `FILETIME`.
     #[must_use]
     pub const fn creation_filetime(self) -> u64 {
         self.creation_filetime
     }
 
-    /// Return the expected SHA-256 of the browser image path.
     #[must_use]
     pub const fn image_path_sha256(self) -> ImagePathSha256 {
         self.image_path_sha256
