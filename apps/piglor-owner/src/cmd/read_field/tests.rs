@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::PathBuf;
 
 use pos_core::{
     CanonicalBytes, EventDraft, EventStore, KeyIdentityV1, KeyRoleV1, Kind, OwnerIdV1, Timeline,
@@ -95,6 +96,14 @@ fn remove_key_artifacts(fixture: &Installed) -> TestResult {
         fs::remove_file(entry?.path())?;
     }
     Ok(())
+}
+
+fn key_artifacts(fixture: &Installed) -> TestResult<Vec<PathBuf>> {
+    let directory = fixture.state_leaf().join("subject-keys.v1");
+    fs::read_dir(directory)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<_, _>>()
+        .map_err(Into::into)
 }
 
 fn assert_closed(fixture: &Installed) {
@@ -279,8 +288,12 @@ fn a_value_written_after_a_rotation_reads_under_the_new_epoch() -> TestResult {
 
 fn refused_after_destruction(finish: bool) -> TestResult {
     let fixture = seeded()?;
+    let first_epoch = key_artifacts(&fixture)?;
     rotate(&fixture)?;
     record_destruction(&fixture, 1, finish)?;
+    if finish {
+        first_epoch.iter().try_for_each(fs::remove_file)?;
+    }
     let before = requests(&fixture);
     let mut env = fixture.env();
     let asked = request(&fixture);
