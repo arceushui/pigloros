@@ -11,7 +11,7 @@ use pos_owner_bridge::fake::surface::{FakeSurface, SurfaceConfig};
 use pos_owner_bridge::{BridgeConfig, BridgeError, OwnerBridge};
 use pos_owner_bridge_codec::SubjectId;
 use pos_store::sqlite::owner_store_adapters::{
-    add_owned_root_timeline, key_lifecycle, read_key_staging_records,
+    add_owned_root_timeline, destroy_subject_key, key_lifecycle, read_key_staging_records,
 };
 use pos_store::sqlite::subject_key_staging::SubjectKeyLifecycleV1;
 use ulid::Ulid;
@@ -20,11 +20,16 @@ use super::*;
 use crate::enrollment::OwnerEnrollmentAdapter;
 
 const CREDENTIAL_ID: [u8; 2] = [0x80, 0x81];
+const OTHER_CREDENTIAL_ID: [u8; 2] = [0x82, 0x83];
 
-/// The qualified stores, with a second owned root added for the subject right
-/// after the staging record commits, as a concurrent Gateway writer would.
+/// A change that a concurrent writer makes to the store.
+type Race = fn(&mut QualifiedSqliteStoreV1, EntityId) -> Result<(), OwnerError>;
+
+/// The qualified stores, with `race` applied for the subject right after the
+/// staging record commits, as a concurrent Gateway writer would.
 struct RacingStores<'a> {
     inner: QualifiedOwnerStores<'a>,
+    race: Option<Race>,
 }
 
 impl EnrollmentStore for RacingStores<'_> {
@@ -48,7 +53,11 @@ impl EnrollmentStore for RacingStores<'_> {
     ) -> Result<SubjectStoreFileIdV1, OwnerError> {
         self.inner
             .commit_staging_record(owner_id, subject_id, epoch)
-            .and_then(|file_id| add_root(self.inner.store, subject_id).map(|()| file_id))
+            .and_then(|file_id| {
+                self.race
+                    .map_or(Ok(()), |race| race(self.inner.store, subject_id))
+                    .map(|()| file_id)
+            })
     }
 
     fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {
@@ -69,10 +78,25 @@ fn add_root(store: &mut QualifiedSqliteStoreV1, subject: EntityId) -> Result<(),
         .map(|_timeline| ())
 }
 
-fn honest_bridge() -> TestResult<OwnerBridge<FakeHost, FakeRandom, FakeClock>> {
+fn destroy_first_key(
+    store: &mut QualifiedSqliteStoreV1,
+    subject: EntityId,
+) -> Result<(), OwnerError> {
+    subject_owner_id(subject)
+        .ok()
+        .and_then(|owner| {
+            store
+                .guarded(|binding| destroy_subject_key(binding, owner.as_str(), 1))
+                .ok()
+                .and_then(Result::ok)
+        })
+        .ok_or(REGISTRY)
+}
+
+fn honest_bridge(credential: &[u8]) -> TestResult<OwnerBridge<FakeHost, FakeRandom, FakeClock>> {
     let clock = FakeClock::start();
     let loopback = FakeLoopback::default();
-    let page = HonestPage::new(HonestConfig::standard(&CREDENTIAL_ID))
+    let page = HonestPage::new(HonestConfig::standard(credential))
         .ok()
         .ok_or("the fixture page refused its configuration")?;
     let surface = FakeSurface::new(
@@ -95,28 +119,50 @@ fn reset_ledger(lock: &SubjectEncryptorLock) -> TestResult {
         .map_err(|_| "ledger".into())
 }
 
+/// One enrollment ceremony: what it requires, the credential it enrolls and
+/// the seed of its randomness.
+#[derive(Clone, Copy)]
+struct Attempt {
+    enrollment: Enrollment,
+    credential: [u8; 2],
+    seed: u64,
+}
+
+const FIRST: Attempt = Attempt {
+    enrollment: Enrollment::First,
+    credential: CREDENTIAL_ID,
+    seed: 5,
+};
+
+const ROTATION: Attempt = Attempt {
+    enrollment: Enrollment::Rotation { active_epoch: 1 },
+    credential: OTHER_CREDENTIAL_ID,
+    seed: 6,
+};
+
 fn enroll_over(
     lock: &SubjectEncryptorLock,
     stores: RacingStores<'_>,
-    subject_id: SubjectId,
+    (subject_id, attempt): (SubjectId, Attempt),
 ) -> TestResult<Result<(), BridgeError>> {
-    let mut adapter =
-        OwnerEnrollmentAdapter::open(lock, subject_id, None, stores, FakeRandom::seeded(5))?;
+    let random = FakeRandom::seeded(attempt.seed);
+    let mut adapter = OwnerEnrollmentAdapter::open(lock, subject_id, None, stores, random)?;
     let context = adapter.context().clone();
-    let outcome = honest_bridge()?.enroll(&context, &mut adapter);
+    let outcome = honest_bridge(&attempt.credential)?.enroll(&context, &mut adapter);
     Ok(outcome)
 }
 
 fn racing_enrollment(
     root: &mut OwnerRootV1,
-    subject_id: SubjectId,
+    (subject_id, attempt): (SubjectId, Attempt),
+    race: Option<Race>,
 ) -> TestResult<Result<(), BridgeError>> {
     let seams = root.seams();
-    reset_ledger(seams.lock)?;
     let stores = RacingStores {
-        inner: QualifiedOwnerStores::new(seams.store),
+        inner: QualifiedOwnerStores::for_enrollment(seams.store, attempt.enrollment),
+        race,
     };
-    enroll_over(seams.lock, stores, subject_id)
+    enroll_over(seams.lock, stores, (subject_id, attempt))
 }
 
 fn artifact_count(lock: &SubjectEncryptorLock) -> TestResult<usize> {
@@ -132,19 +178,19 @@ fn ledger_rows(lock: &SubjectEncryptorLock) -> TestResult<usize> {
 
 fn staged_state(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
-    owner_id: &str,
+    (owner_id, epoch): (&str, u64),
 ) -> Result<(usize, SubjectKeyLifecycleV1), CoreError> {
     read_key_staging_records(binding).and_then(|records| {
-        key_lifecycle(binding, owner_id, 1).map(|lifecycle| (records.len(), lifecycle))
+        key_lifecycle(binding, owner_id, epoch).map(|lifecycle| (records.len(), lifecycle))
     })
 }
 
 fn store_state(
     store: &mut QualifiedSqliteStoreV1,
-    owner_id: &str,
+    key: (&str, u64),
 ) -> TestResult<(usize, SubjectKeyLifecycleV1)> {
     Ok(store
-        .guarded(|binding| staged_state(binding, owner_id))
+        .guarded(|binding| staged_state(binding, key))
         .ok()
         .and_then(Result::ok)
         .ok_or("guard")?)
@@ -157,7 +203,7 @@ fn leftovers(
     owner_id: &str,
 ) -> TestResult<(usize, usize, usize, SubjectKeyLifecycleV1)> {
     let seams = root.seams();
-    let (records, lifecycle) = store_state(seams.store, owner_id)?;
+    let (records, lifecycle) = store_state(seams.store, (owner_id, 1))?;
     Ok((
         artifact_count(seams.lock)?,
         ledger_rows(seams.lock)?,
@@ -173,13 +219,43 @@ fn a_second_root_between_steps_2_and_6_is_refused_and_p5_removes_the_attempt() -
     let owner_id = subject_owner_id(subject)?.as_str().to_owned();
     let fixture = installed(&[subject])?;
     let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    reset_ledger(root.seams().lock)?;
     assert_eq!(
-        racing_enrollment(&mut root, subject_id)?,
+        racing_enrollment(&mut root, (subject_id, FIRST), Some(add_root))?,
         Err(BridgeError::Owner(REGISTRY))
     );
     assert_eq!(
         leftovers(&mut root, &owner_id)?,
         (0, 0, 0, SubjectKeyLifecycleV1::Absent)
+    );
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_rotated_key_destroyed_between_steps_2_and_6_is_refused_and_p5_removes_the_attempt(
+) -> TestResult {
+    let subject_id = SubjectId::from_bytes([0x11; 16]);
+    let subject = EntityId::from_ulid(Ulid::from_bytes(*subject_id.as_bytes()));
+    let owner_id = subject_owner_id(subject)?.as_str().to_owned();
+    let fixture = installed(&[subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    reset_ledger(root.seams().lock)?;
+    assert_eq!(
+        racing_enrollment(&mut root, (subject_id, FIRST), None)?,
+        Ok(())
+    );
+    assert_eq!(
+        racing_enrollment(&mut root, (subject_id, ROTATION), Some(destroy_first_key))?,
+        Err(BridgeError::Owner(REGISTRY))
+    );
+    assert_eq!(
+        leftovers(&mut root, &owner_id)?,
+        (2, 1, 0, SubjectKeyLifecycleV1::Destroyed)
+    );
+    assert_eq!(
+        store_state(root.seams().store, (&owner_id, 2))?,
+        (0, SubjectKeyLifecycleV1::Absent)
     );
     root.close()?;
     Ok(())

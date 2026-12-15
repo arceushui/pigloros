@@ -11,9 +11,7 @@ use pos_store::sqlite::SqliteStore;
 
 use super::*;
 use crate::command::Command;
-use crate::test_support::{
-    open_attached, registry_snapshot, staging_records, Failure, Installed, SoftEnv, TestResult,
-};
+use crate::test_support::{open_attached, Failure, Installed, SoftEnv, TestResult};
 
 fn artifacts(fixture: &Installed) -> TestResult<Vec<String>> {
     let mut names = match fs::read_dir(fixture.state_leaf().join("subject-keys.v1")) {
@@ -369,33 +367,5 @@ fn a_subject_with_only_a_retained_key_is_already_enrolled() -> TestResult {
     );
     assert!(before.0.is_empty());
     assert_eq!(snapshot(&fixture)?, before);
-    Ok(())
-}
-
-#[test]
-fn an_enrollment_that_loses_to_a_concurrent_one_is_refused_and_removes_its_attempt() -> TestResult {
-    let fixture = Installed::new()?;
-    let owner = OwnerIdV1::new(subject_owner_id(fixture.subject)?)?;
-    let first = KeyIdentityV1::new(owner, KeyRoleV1::SubjectDataEncryption, 1);
-    let (mut env, applied) = fixture.env().racing(fixture.store_path(), move |store| {
-        edit(store, |registry| {
-            registry.register_key(KeyRegistrationV1::new(
-                first,
-                Hash::from_bytes([1; 32]),
-                None,
-            ))?;
-            Ok(())
-        })
-    });
-    assert_eq!(enroll(&fixture, &mut env), Err(CliError::RegistryRefused));
-    assert!(applied.get());
-    assert!(artifacts(&fixture)?.is_empty());
-    assert_eq!(staging_records(&fixture), Ok(0));
-    let registry = registry_snapshot(&fixture)?;
-    assert_eq!(
-        registry.highest_epoch(&owner, KeyRoleV1::SubjectDataEncryption),
-        Some(1)
-    );
-    assert!(env.stdout.is_empty());
     Ok(())
 }

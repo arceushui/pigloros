@@ -45,8 +45,9 @@
 //! context and leave the attempt to P5 at the next start.
 
 use pos_core::{
-    error::CoreError, ids::TimelineId, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
-    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, RESERVED_OWNER_PROCESS_OWNER_ID,
+    deletion_receipt, error::CoreError, ids::TimelineId, EventStore, Hash, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
+    RESERVED_OWNER_PROCESS_OWNER_ID,
 };
 use rusqlite::{params, Connection, TransactionState, MAIN_DB};
 
@@ -884,6 +885,24 @@ impl SqliteStore {
                     .available_subject_registry()
                     .map(|registry| holds_live_key(&registry, owner))
             })
+        })
+    }
+
+    /// Destroy the live `SubjectDataEncryption` key `(owner_id, epoch)`: begin
+    /// its destruction and complete it in the same transaction, so that its
+    /// registry record becomes a tombstone.
+    ///
+    /// # Errors
+    /// Fails closed, with a fixed message, for an `owner_id` that is not a
+    /// subject owner, a key that is not live, and every refusal of the
+    /// registry's destruction steps.
+    pub fn destroy_subject_key(&mut self, owner_id: &str, epoch: u64) -> Result<(), CoreError> {
+        subject_owner(owner_id).and_then(|owner| {
+            let digest = self.registered_subject_root_material_digest(owner_id, epoch)?;
+            let request = KeyDestructionRequestV1::new(identity_of(owner, epoch), digest, digest);
+            self.begin_key_registry_destruction(request)?;
+            self.complete_key_registry_destruction(request, deletion_receipt(&request))
+                .map(drop)
         })
     }
 

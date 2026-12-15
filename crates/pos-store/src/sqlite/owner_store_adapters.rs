@@ -350,6 +350,20 @@ pub fn subject_holds_live_key(
     binding.store().subject_holds_live_key(owner_id)
 }
 
+/// Destroy the owner's live subject key at `epoch` inside the guarded
+/// transaction.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner or a key that is
+/// not live, and with the registry's refusal of the destruction steps.
+pub fn destroy_subject_key(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+    epoch: u64,
+) -> Result<(), CoreError> {
+    binding.store().destroy_subject_key(owner_id, epoch)
+}
+
 /// The epoch of the owner's active subject key, if it has one.
 ///
 /// # Errors

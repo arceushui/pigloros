@@ -1,6 +1,4 @@
-use std::cell::Cell;
 use std::fs;
-use std::rc::Rc;
 
 use pos_core::{
     deletion_receipt, EntityId, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
@@ -12,9 +10,7 @@ use pos_store::sqlite::SqliteStore;
 
 use super::*;
 use crate::command::Command;
-use crate::test_support::{
-    open_attached, staging_records, Failure, Installed, SoftEnv, TestResult,
-};
+use crate::test_support::{open_attached, Failure, Installed, SoftEnv, TestResult};
 
 const WEIGHTS: [u8; 10] = [0xa1, 0x61, b'a', 0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00];
 const TAG: &str = pos_store::subject_data_consumer::PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
@@ -362,73 +358,5 @@ fn a_failed_ceremony_registers_nothing() -> TestResult {
     );
     assert_eq!(artifacts(&fixture)?.len(), 2);
     assert_eq!(active_epoch(&fixture), Ok(1));
-    Ok(())
-}
-
-fn raced_rotation(
-    fixture: &Installed,
-    change: impl FnOnce(&mut SqliteStore) -> TestResult + 'static,
-) -> TestResult<Rc<Cell<bool>>> {
-    let (mut env, applied) =
-        at_terminal(fixture, Some(typed(fixture))).racing(fixture.store_path(), change);
-    assert_eq!(
-        run(&mut env, &fixture.request(Command::Rotate, None)),
-        Err(CliError::RegistryRefused)
-    );
-    assert!(env.stdout.is_empty());
-    assert_eq!(artifacts(fixture)?.len(), 2);
-    assert_eq!(staging_records(fixture), Ok(0));
-    Ok(applied)
-}
-
-#[test]
-fn a_rotation_that_loses_to_a_concurrent_rotation_is_refused_and_removes_its_attempt() -> TestResult
-{
-    let fixture = Installed::enrolled()?;
-    let second = key(&fixture, 2)?;
-    let applied = raced_rotation(&fixture, move |store| {
-        register_identity(store, second, Hash::from_bytes([2; 32]))
-    })?;
-    assert!(applied.get());
-    let registry = stored_registry(&fixture)?;
-    let owner = owner(&fixture)?;
-    assert_eq!(
-        registry.highest_epoch(&owner, KeyRoleV1::SubjectDataEncryption),
-        Some(2)
-    );
-    assert_eq!(
-        registry
-            .active_key(&owner, KeyRoleV1::SubjectDataEncryption)
-            .map(|record| record.identity.epoch),
-        Some(2)
-    );
-    Ok(())
-}
-
-#[test]
-fn a_rotation_that_loses_to_a_destruction_is_refused_and_registers_nothing() -> TestResult {
-    let fixture = Installed::enrolled()?;
-    let first = key(&fixture, 1)?;
-    let applied = raced_rotation(&fixture, move |store| {
-        let registry = store.load_key_registry()?.ok_or("registry")?;
-        let digest = registry
-            .key_record(first)
-            .and_then(|record| record.private_material_digest)
-            .ok_or("digest")?;
-        let request = KeyDestructionRequestV1::new(first, digest, Hash::from_bytes([9; 32]));
-        store.begin_key_registry_destruction(request)?;
-        store.complete_key_registry_destruction(request, deletion_receipt(&request))?;
-        Ok(())
-    })?;
-    assert!(applied.get());
-    let registry = stored_registry(&fixture)?;
-    let owner = owner(&fixture)?;
-    assert_eq!(
-        registry.highest_epoch(&owner, KeyRoleV1::SubjectDataEncryption),
-        Some(1)
-    );
-    assert!(registry
-        .active_key(&owner, KeyRoleV1::SubjectDataEncryption)
-        .is_none());
     Ok(())
 }

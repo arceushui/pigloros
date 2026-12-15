@@ -1051,6 +1051,30 @@ fn the_active_epoch_follows_registration_and_destruction() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn destroying_a_subject_key_leaves_a_tombstone_and_keeps_the_other_epochs() -> TestResult {
+    let mut store = registry_store()?;
+    let subject = owner(1);
+    register_directly(&mut store, &subject, 1, 21)?;
+    register_directly(&mut store, &subject, 2, 22)?;
+
+    store.destroy_subject_key(&subject, 2)?;
+    assert_eq!(
+        store.subject_key_lifecycle(&subject, 2)?,
+        Lifecycle::Destroyed
+    );
+    assert_eq!(
+        store.subject_key_lifecycle(&subject, 1)?,
+        Lifecycle::Live(digest(21))
+    );
+    assert_eq!(store.subject_active_epoch(&subject)?, None);
+
+    assert_refused(&store.destroy_subject_key(&subject, 2));
+    assert_refused(&store.destroy_subject_key(&subject, 3));
+    assert_refused(&store.destroy_subject_key("owner-a", 1));
+    Ok(())
+}
+
 fn none_pending() -> PendingKeyDestructionsV1 {
     PendingKeyDestructionsV1 {
         subject_keys: Vec::new(),

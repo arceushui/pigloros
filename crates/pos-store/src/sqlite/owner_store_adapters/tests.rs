@@ -352,6 +352,16 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
         assert_eq!(registered_key_root_digest(binding, &subject, 4)?, digest(7));
         Ok::<_, CoreError>(())
     })??;
+    store.guarded(|binding| {
+        destroy_subject_key(binding, &subject, 4)?;
+        assert_eq!(subject_active_epoch(binding, &subject)?, None);
+        assert_eq!(
+            key_lifecycle(binding, &subject, 4)?,
+            SubjectKeyLifecycleV1::Destroyed
+        );
+        assert!(!subject_holds_live_key(binding, &subject)?);
+        Ok::<_, CoreError>(())
+    })??;
     Ok(())
 }
 
