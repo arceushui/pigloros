@@ -65,13 +65,6 @@ pub struct NonInterferenceAirGappedRunnerV1 {
 }
 
 impl NonInterferenceAirGappedRunnerV1 {
-    /// An Air-Gapped runner with no Sandbox Provider configured; every run
-    /// returns [`NonInterferenceNonExecutedCauseV1::Unavailable`].
-    #[must_use]
-    pub fn unavailable() -> Self {
-        Self::default()
-    }
-
     /// An Air-Gapped runner backed by a kernel-audited Sandbox Provider
     /// executor.
     #[must_use]
@@ -160,7 +153,7 @@ fn air_gapped_provenance(
 
 #[cfg(all(feature = "test-support", target_os = "linux"))]
 mod subject {
-    use std::io::{self, Cursor, Read, Write};
+    use std::io::{Cursor, Read, Write};
     use std::path::Path;
 
     use pos_conformance::{
@@ -174,10 +167,8 @@ mod subject {
     };
     use super::super::g_plug::{g_plug_fixture_v1, serve_g_plug_local_subject_v1};
     use super::super::g_pub::{g_pub_fixture_v1, serve_g_pub_local_subject_v1};
-    use super::super::local_process::{
-        decode_request, encode, NonInterferenceLocalRequestV1, MAX_REQUEST_BYTES_V1,
-    };
-    use super::super::{NonInterferenceNonExecutedCauseV1, NonInterferencePreparationV1};
+    use super::super::local_process::{decode_request, MAX_REQUEST_BYTES_V1};
+    use super::super::NonInterferenceNonExecutedCauseV1;
 
     /// Default path of the community Plugin worker inside the signed EROFS DDI.
     pub const DEFAULT_AIR_GAPPED_G_OPS_WORKER_V1: &str = "/pos-ni-g-ops-worker";
@@ -210,11 +201,6 @@ mod subject {
     /// Serve one Air-Gapped non-interference request across all twelve canonical
     /// rows inside a confined attempt working directory.
     ///
-    /// For `Warm` preparation with a non-empty unauthorized value, performs one
-    /// discarded priming pass with an empty unauthorized value in `directory`
-    /// first so cache-sensitive rows observe a genuinely primed cache inside
-    /// the isolated attempt directory.
-    ///
     /// # Errors
     /// Returns the typed non-executed cause when the request is malformed,
     /// targets a mode other than Air-Gapped, names an unknown row, or fails to
@@ -233,22 +219,6 @@ mod subject {
         let request = decode_request(&raw_request)?;
         if request.mode != ExecutionModeV1::AirGapped {
             return Err(NonInterferenceNonExecutedCauseV1::Unsupported);
-        }
-        if request.preparation == NonInterferencePreparationV1::Warm
-            && !request.unauthorized_value.is_empty()
-        {
-            let priming = NonInterferenceLocalRequestV1 {
-                unauthorized_value: Vec::new(),
-                ..request.clone()
-            };
-            let priming_bytes = encode(&priming)?;
-            dispatch_row(
-                &request.fixture_id,
-                Cursor::new(priming_bytes),
-                io::sink(),
-                directory,
-                worker_path,
-            )?;
         }
         dispatch_row(
             &request.fixture_id,

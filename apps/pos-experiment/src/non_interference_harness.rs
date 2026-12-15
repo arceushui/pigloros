@@ -374,7 +374,7 @@ impl NonInterferenceHarnessV1 {
             executor_key,
             trusted_executor_keys,
             runners: BTreeMap::new(),
-            air_gapped: NonInterferenceAirGappedRunnerV1::unavailable(),
+            air_gapped: NonInterferenceAirGappedRunnerV1::default(),
         }
     }
 
