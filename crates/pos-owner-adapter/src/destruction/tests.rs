@@ -1163,6 +1163,46 @@ fn a_store_that_stays_busy_exhausts_the_schedule() -> TestResult {
     assert_eq!(sleeps, FULL_SCHEDULE.to_vec());
     assert_eq!(result, Err(DestructionFailureV1::DestructionRetryLater));
     drop(connection);
+    assert!(pending_requests(&mut world)?.is_empty());
+    assert_eq!(
+        destroy_owner_of(&mut world, 1)?,
+        destroyed(&[(1, 1), (1, 2)])?
+    );
+    Ok(())
+}
+
+#[test]
+fn a_quarantined_context_ends_the_pass_and_a_definite_failure_does_not() -> TestResult {
+    let ids = [
+        identity(1, 1)?,
+        identity(1, 2)?,
+        identity(1, 3)?,
+        identity(1, 4)?,
+    ];
+    let results: [Outcome; 4] = [
+        Ok(()),
+        Err(DestructionFailureV1::DestructionRetryLater),
+        Err(DestructionFailureV1::ContextQuarantined),
+        Ok(()),
+    ];
+    let attempted = std::cell::Cell::new(0);
+    let report = report_of(
+        ids.into_iter()
+            .zip(results)
+            .inspect(|_| attempted.set(attempted.get() + 1)),
+    );
+
+    assert_eq!(attempted.get(), 3);
+    assert_eq!(
+        report,
+        DestructionReportV1 {
+            destroyed: vec![ids[0]],
+            failed: vec![
+                (ids[1], DestructionFailureV1::DestructionRetryLater),
+                (ids[2], DestructionFailureV1::ContextQuarantined),
+            ],
+        }
+    );
     Ok(())
 }
 

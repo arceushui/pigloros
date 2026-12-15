@@ -25,9 +25,11 @@ fn authorization_digest(identity: &KeyIdentityV1, material_digest: &Hash) -> Has
 }
 
 /// The destruction request of every `SubjectDataEncryption` key of `owner`
-/// whose material is not destroyed, in ascending epoch order.
+/// whose material is not destroyed. The registry keeps its records in a
+/// `BTreeMap` keyed by owner, role and epoch, so one owner and role come in
+/// ascending epoch order.
 fn live_requests(registry: &KeyRegistryStateV1, owner: OwnerIdV1) -> Vec<KeyDestructionRequestV1> {
-    let mut requests: Vec<KeyDestructionRequestV1> = registry
+    registry
         .key_records()
         .filter(|record| {
             record.identity.owner_id == owner
@@ -42,9 +44,7 @@ fn live_requests(registry: &KeyRegistryStateV1, owner: OwnerIdV1) -> Vec<KeyDest
                 )
             })
         })
-        .collect();
-    requests.sort_by_key(|request| request.identity.epoch);
-    requests
+        .collect()
 }
 
 impl SqliteStore {

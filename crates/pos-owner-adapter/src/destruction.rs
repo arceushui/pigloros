@@ -215,12 +215,23 @@ fn destroy_each(
     requests: Vec<KeyDestructionRequestV1>,
     sleep: &mut dyn FnMut(Duration),
 ) -> DestructionReportV1 {
+    report_of(requests.into_iter().map(|request| {
+        (
+            request.identity,
+            destroy_with(lock, owner, &mut *store, request, &mut *sleep),
+        )
+    }))
+}
+
+/// Collect the outcomes in order, stopping after the first quarantined
+/// context so that no later epoch is attempted.
+fn report_of(outcomes: impl IntoIterator<Item = (KeyIdentityV1, Outcome)>) -> DestructionReportV1 {
     let mut report = DestructionReportV1::default();
-    for request in requests {
-        match destroy_with(lock, owner, &mut *store, request, &mut *sleep) {
-            Ok(()) => report.destroyed.push(request.identity),
+    for (identity, outcome) in outcomes {
+        match outcome {
+            Ok(()) => report.destroyed.push(identity),
             Err(failure) => {
-                report.failed.push((request.identity, failure));
+                report.failed.push((identity, failure));
                 if failure == DestructionFailureV1::ContextQuarantined {
                     break;
                 }
