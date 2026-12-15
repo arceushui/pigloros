@@ -30,6 +30,7 @@ use pos_owner_ctap::{
     CtapAuthenticator, Drbg, MemoryHid, Notice, PinBuffer, PinPrompt, SoftAuthenticator,
 };
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
+use pos_store::sqlite::subject_key_deletion::SubjectKeyDeletionArtifactV1;
 use pos_store::sqlite::SqliteStore;
 use zeroize::Zeroizing;
 
@@ -525,35 +526,40 @@ impl Installed {
     }
 
     /// Register a data key of `subject` at epoch 1, mark it pending
-    /// destruction, and leave a wrap file of the key under a name that is not
-    /// reserved, so that the destruction of the key refuses at every start.
-    /// The store must not be installed yet.
+    /// destruction, record a `Started` wrap receipt for another file identity,
+    /// and leave a wrap of the key in the key directory, so that the
+    /// destruction of the key refuses at every start. The store must not be
+    /// installed yet.
     ///
     /// # Errors
     /// Returns the failure of the store, the registry or the file.
-    pub fn pend_with_an_unreserved_wrap(&self, subject: EntityId) -> TestResult {
+    pub fn pend_with_a_mismatched_wrap(&self, subject: EntityId) -> TestResult {
+        let owner = subject_owner_id(subject)?;
         let identity = KeyIdentityV1::new(
-            OwnerIdV1::new(subject_owner_id(subject)?)?,
+            OwnerIdV1::new(owner.clone())?,
             KeyRoleV1::SubjectDataEncryption,
             1,
         );
         self.pend_key(identity)?;
-        self.write_unreserved_wrap(subject)
+        let name = format!("wrap.{}.1.skw1", owner.trim_start_matches("subject:"));
+        self.write_wrap(subject, &name)
     }
 
     fn pend_key(&self, identity: KeyIdentityV1) -> TestResult {
         let digest = Hash::from_bytes([7; 32]);
+        let request = KeyDestructionRequestV1::new(identity, digest, Hash::from_bytes([9; 32]));
         let mut store = open_attached(&self.store_path())?;
         register_key(&mut store, identity, digest)?;
-        store.begin_key_registry_destruction(KeyDestructionRequestV1::new(
-            identity,
-            digest,
-            Hash::from_bytes([9; 32]),
-        ))?;
+        store.begin_key_registry_destruction(request)?;
+        store.record_subject_key_deletion_started(
+            &request,
+            SubjectKeyDeletionArtifactV1::Wrap,
+            &[9, 9, 9],
+        )?;
         Ok(())
     }
 
-    fn write_unreserved_wrap(&self, subject: EntityId) -> TestResult {
+    fn write_wrap(&self, subject: EntityId, name: &str) -> TestResult {
         let wrap = SubjectKeyWrapV1::seal(
             SubjectKeyWrapParamsV1 {
                 subject_id: subject,
@@ -570,7 +576,7 @@ impl Installed {
         )?;
         let keys = self.state_leaf().join("subject-keys.v1");
         DirBuilder::new().mode(0o700).create(&keys)?;
-        let path = keys.join("unreserved-copy");
+        let path = keys.join(name);
         fs::write(&path, wrap.to_bytes())?;
         fs::set_permissions(path, Permissions::from_mode(0o600))?;
         Ok(())

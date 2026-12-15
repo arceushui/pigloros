@@ -18,6 +18,7 @@ use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::owner_store_adapters::{
     commit_key_staging_record, read_key_staging_records,
 };
+use pos_store::sqlite::subject_key_deletion::subject_key_destruction_request_digest;
 use pos_store::sqlite::SqliteStore;
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
@@ -652,6 +653,30 @@ fn live_and_pending_state() -> TestResult<Vec<u8>> {
     )?)
 }
 
+fn pend_raw(connection: &rusqlite::Connection) -> TestResult {
+    connection.execute(
+        "UPDATE key_registry SET state_cbor = ?1 WHERE singleton = 1",
+        [live_and_pending_state()?],
+    )?;
+    Ok(())
+}
+
+fn start_raw(connection: &rusqlite::Connection) -> TestResult {
+    let request = KeyDestructionRequestV1::new(identity(3, 1)?, digest(3), digest(200));
+    connection.execute(
+        "INSERT INTO subject_key_deletion_receipts \
+         (request_digest, owner_id, epoch, artifact, artifact_identity, state, receipt_digest) \
+         VALUES (?1, ?2, 1, 1, X'090909', 1, NULL)",
+        rusqlite::params![
+            subject_key_destruction_request_digest(&request)
+                .as_bytes()
+                .as_slice(),
+            owner(3)?
+        ],
+    )?;
+    Ok(())
+}
+
 #[test]
 fn live_and_pending_identities_keep_their_artifacts_and_are_not_counted() -> TestResult {
     let mut world = Scene {
@@ -661,24 +686,14 @@ fn live_and_pending_identities_keep_their_artifacts_and_are_not_counted() -> Tes
         ..Scene::EMPTY
     }
     .build()?;
-    // A copy under an unreserved name keeps the pending identity from being
-    // resumed by the compose that follows, so its files stay in place.
-    fs::copy(
-        world.wrap_path(3, 1, "")?,
-        world.leaf().join(KEYS).join("unreserved-copy"),
-    )?;
-    fs::set_permissions(
-        world.leaf().join(KEYS).join("unreserved-copy"),
-        Permissions::from_mode(0o600),
-    )?;
+    // A receipt for another file identity keeps the pending identity from
+    // being resumed by the compose that follows, so its files stay in place.
     world.close_roots()?;
-    world.raw_connection()?.execute(
-        "UPDATE key_registry SET state_cbor = ?1 WHERE singleton = 1",
-        [live_and_pending_state()?],
-    )?;
+    pend_raw(&world.raw_connection()?)?;
+    start_raw(&world.raw_connection()?)?;
     assert_eq!(world.compose_again(), None);
     assert_eq!(world.recover(), Ok(retained(0)));
-    world.expect_state(3, 0, &[1, 1])
+    world.expect_state(2, 0, &[1, 1])
 }
 
 #[test]

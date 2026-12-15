@@ -193,7 +193,7 @@ fn a_rerun_after_a_committed_event_commits_nothing_more() -> TestResult {
 #[test]
 fn a_destruction_that_fails_for_one_subject_does_not_block_another_subjects_write() -> TestResult {
     let fixture = Installed::uninstalled()?;
-    fixture.pend_with_an_unreserved_wrap(EntityId::new())?;
+    fixture.pend_with_a_mismatched_wrap(EntityId::new())?;
     fixture.install()?;
     fixture.enroll()?;
     let keys = fixture.state_leaf().join("subject-keys.v1");

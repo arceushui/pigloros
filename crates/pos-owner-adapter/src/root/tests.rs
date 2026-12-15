@@ -452,6 +452,19 @@ fn composing_over_an_absent_registry_writes_none_and_registration_creates_it() -
 }
 
 #[test]
+fn a_pass_that_cannot_list_the_pending_destructions_does_not_refuse_readiness() -> TestResult {
+    let fixture = installed(true)?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let seams = root.seams();
+    assert_eq!(
+        resume_destructions(seams.lock, seams.store),
+        Err(crate::destruction::DestructionFailureV1::DestructionRetryLater)
+    );
+    root.close()?;
+    recompose(&fixture)
+}
+
+#[test]
 fn an_unreadable_key_registry_refuses_readiness() -> TestResult {
     let fixture = uninstalled(true)?;
     seed_fence_rows(
