@@ -2652,8 +2652,8 @@ fn failed_recovery_read_keeps_the_commit_outcome_unknown() -> TestResult {
         CounterfactualCoordinatorV1::new(&mut setup.store).resolve_pending_commit(pending),
         Ok(committed)
     );
-    assert_eq!(store.commands.len(), 1);
-    assert_eq!(store.recovery_reads.get(), 2);
+    assert_eq!(setup.store.commands.len(), 1);
+    assert_eq!(setup.store.recovery_reads.get(), 2);
     Ok(())
 }
 
