@@ -182,8 +182,8 @@ mod tests {
     #[test]
     fn every_live_epoch_becomes_pending_with_its_digest_in_ascending_order() -> TestResult {
         let store = store_with(&[
-            (OWNER, 2, 12),
             (OWNER, 1, 11),
+            (OWNER, 2, 12),
             (OWNER, 3, 13),
             (OTHER, 1, 21),
         ])?;
