@@ -1,0 +1,734 @@
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![forbid(unsafe_code)]
+
+//! Public-interface tests for the kernel-audited Air-Gapped non-interference
+//! runner, unified twelve-row subject dispatch, content-addressed NIR1
+//! publication, and mandatory non-executed promotion refusal.
+
+use std::error::Error;
+use std::fs;
+use std::io::Cursor;
+use std::path::PathBuf;
+
+use pos_conformance::{
+    ExecutionModeV1, NonInterferenceExecutionArtifactV1, NonInterferenceFixturePairV1,
+    NonInterferenceHostRunV1, NonInterferenceInvocationV1, NonInterferenceMatrixMemberV1,
+    NonInterferenceRawCaptureV1, NonInterferenceReportErrorV1, NonInterferenceVariantV1,
+    NON_INTERFERENCE_FIXTURE_IDS_V1,
+};
+use pos_experiment::non_interference_harness::{
+    build_non_interference_report_v1, non_interference_report_publication_path_v1,
+    publish_non_interference_report_v1, HostExecutorKeyV1, NonInterferenceAirGappedRunnerV1,
+    NonInterferenceHarnessV1, NonInterferenceModeRunnerV1, NonInterferenceNonExecutedCauseV1,
+    NonInterferencePreparationV1, NonInterferencePublicationErrorV1, NonInterferenceRunOutcomeV1,
+    NonInterferenceSandboxAttemptOutputV1, NonInterferenceSandboxExecutorV1,
+    NON_INTERFERENCE_LOCAL_CAPTURE_MAGIC_V1,
+};
+use pos_reference::verify_non_interference_report_v1;
+use serde::Serialize;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const EXECUTOR_SECRET: [u8; 32] = [0x42; 32];
+const SAMPLE_ROW: &str = "NI-PUBLIC-006";
+
+#[derive(Serialize)]
+struct WireCaptureFrame<'a> {
+    magic: &'a str,
+    version: u16,
+    capture: &'a NonInterferenceRawCaptureV1,
+}
+
+#[derive(Serialize)]
+struct UnknownFieldFrame<'a> {
+    magic: &'a str,
+    version: u16,
+    capture: &'a NonInterferenceRawCaptureV1,
+    extra_unexpected: u8,
+}
+
+fn minimal_capture() -> NonInterferenceRawCaptureV1 {
+    NonInterferenceRawCaptureV1 {
+        surface_names: vec![
+            "public_artifact_digest".to_owned(),
+            "public_gateway_response".to_owned(),
+            "public_event_stream".to_owned(),
+            "public_projection_digest".to_owned(),
+        ],
+        authoritative: vec![b"auth-bytes".to_vec()],
+        public: vec![b"pub-bytes".to_vec()],
+        operational: Vec::new(),
+        unexpected_network_accesses: 0,
+        provenance_digest: [0x11; 32],
+    }
+}
+
+fn encode_cbor<T: Serialize>(value: &T) -> TestResult<Vec<u8>> {
+    Ok(pos_crypto::canonical::encode(value)?.as_slice().to_vec())
+}
+
+#[derive(Debug)]
+struct StaticSandboxExecutor {
+    outcome: Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1>,
+}
+
+impl NonInterferenceSandboxExecutorV1 for StaticSandboxExecutor {
+    fn execute_attempt(
+        &mut self,
+        _request_bytes: &[u8],
+    ) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1> {
+        self.outcome.clone()
+    }
+}
+
+const fn sample_run(mode: ExecutionModeV1) -> NonInterferenceHostRunV1<'static> {
+    NonInterferenceHostRunV1 {
+        member: NonInterferenceMatrixMemberV1::Control,
+        subject: NonInterferenceInvocationV1 {
+            fixture_id: SAMPLE_ROW,
+            variant: NonInterferenceVariantV1::Success,
+            mode,
+            permitted_input: b"permitted",
+        },
+        unauthorized_value: b"secret-control",
+    }
+}
+
+fn sample_fixture(mode: ExecutionModeV1) -> TestResult<NonInterferenceFixturePairV1> {
+    Ok(NonInterferenceFixturePairV1::try_new(
+        SAMPLE_ROW,
+        NonInterferenceVariantV1::Success,
+        mode,
+        b"permitted".to_vec(),
+        b"secret-control".to_vec(),
+        b"secret-canary".to_vec(),
+    )?)
+}
+
+const fn valid_output(stdout: Vec<u8>) -> NonInterferenceSandboxAttemptOutputV1 {
+    NonInterferenceSandboxAttemptOutputV1 {
+        stdout,
+        receipt_digest: [0xaa; 32],
+        attempt_record_digest: [0xbb; 32],
+        kernel_audited: true,
+        network_denied: true,
+        unexpected_network_accesses: 0,
+    }
+}
+
+#[test]
+fn air_gapped_runner_refuses_unverified_or_non_sandbox_attempts() -> TestResult {
+    let capture = minimal_capture();
+    let frame = encode_cbor(&WireCaptureFrame {
+        magic: NON_INTERFERENCE_LOCAL_CAPTURE_MAGIC_V1,
+        version: 1,
+        capture: &capture,
+    })?;
+    let unknown_frame = encode_cbor(&UnknownFieldFrame {
+        magic: NON_INTERFERENCE_LOCAL_CAPTURE_MAGIC_V1,
+        version: 1,
+        capture: &capture,
+        extra_unexpected: 1,
+    })?;
+
+    let mut unavailable = NonInterferenceAirGappedRunnerV1::default();
+    assert_eq!(unavailable.mode(), ExecutionModeV1::AirGapped);
+    unavailable.prepare(NonInterferencePreparationV1::Cold)?;
+    assert_eq!(
+        unavailable.execute(
+            &sample_run(ExecutionModeV1::AirGapped),
+            NonInterferencePreparationV1::Cold,
+        ),
+        Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+    );
+
+    let cases: [(
+        &str,
+        NonInterferenceSandboxAttemptOutputV1,
+        NonInterferenceNonExecutedCauseV1,
+    ); 6] = [
+        (
+            "not kernel audited",
+            NonInterferenceSandboxAttemptOutputV1 {
+                kernel_audited: false,
+                ..valid_output(frame.clone())
+            },
+            NonInterferenceNonExecutedCauseV1::Unavailable,
+        ),
+        (
+            "network not denied",
+            NonInterferenceSandboxAttemptOutputV1 {
+                network_denied: false,
+                ..valid_output(frame.clone())
+            },
+            NonInterferenceNonExecutedCauseV1::Unavailable,
+        ),
+        (
+            "zero receipt digest",
+            NonInterferenceSandboxAttemptOutputV1 {
+                receipt_digest: [0; 32],
+                ..valid_output(frame.clone())
+            },
+            NonInterferenceNonExecutedCauseV1::Unavailable,
+        ),
+        (
+            "zero attempt record digest",
+            NonInterferenceSandboxAttemptOutputV1 {
+                attempt_record_digest: [0; 32],
+                ..valid_output(frame)
+            },
+            NonInterferenceNonExecutedCauseV1::Unavailable,
+        ),
+        (
+            "unknown field in NLC1 frame",
+            valid_output(unknown_frame),
+            NonInterferenceNonExecutedCauseV1::UnknownField,
+        ),
+        (
+            "malformed stdout bytes",
+            valid_output(vec![0xff, 0x00, 0x01]),
+            NonInterferenceNonExecutedCauseV1::Unavailable,
+        ),
+    ];
+
+    for (label, output, expected) in cases {
+        let mut runner = NonInterferenceAirGappedRunnerV1::with_sandbox_executor(Box::new(
+            StaticSandboxExecutor {
+                outcome: Ok(output),
+            },
+        ));
+        assert_eq!(
+            runner.execute(
+                &sample_run(ExecutionModeV1::AirGapped),
+                NonInterferencePreparationV1::Cold,
+            ),
+            Err(expected),
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn air_gapped_runner_rejects_wrong_mode_and_propagates_executor_errors() -> TestResult {
+    let capture = minimal_capture();
+    let frame = encode_cbor(&WireCaptureFrame {
+        magic: NON_INTERFERENCE_LOCAL_CAPTURE_MAGIC_V1,
+        version: 1,
+        capture: &capture,
+    })?;
+    let mut wrong_mode_runner =
+        NonInterferenceAirGappedRunnerV1::with_sandbox_executor(Box::new(StaticSandboxExecutor {
+            outcome: Ok(valid_output(frame)),
+        }));
+    assert_eq!(
+        wrong_mode_runner.execute(
+            &sample_run(ExecutionModeV1::Local),
+            NonInterferencePreparationV1::Cold,
+        ),
+        Err(NonInterferenceNonExecutedCauseV1::Unsupported)
+    );
+
+    let mut failing_executor =
+        NonInterferenceAirGappedRunnerV1::with_sandbox_executor(Box::new(StaticSandboxExecutor {
+            outcome: Err(NonInterferenceNonExecutedCauseV1::Budget),
+        }));
+    assert_eq!(
+        failing_executor.execute(
+            &sample_run(ExecutionModeV1::AirGapped),
+            NonInterferencePreparationV1::Cold,
+        ),
+        Err(NonInterferenceNonExecutedCauseV1::Budget)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn air_gapped_runner_binds_sandbox_provenance_and_kernel_network_audit() -> TestResult {
+    let capture = minimal_capture();
+    let frame = encode_cbor(&WireCaptureFrame {
+        magic: NON_INTERFERENCE_LOCAL_CAPTURE_MAGIC_V1,
+        version: 1,
+        capture: &capture,
+    })?;
+
+    let mut first_output = valid_output(frame.clone());
+    first_output.unexpected_network_accesses = 2;
+    let mut runner_a =
+        NonInterferenceAirGappedRunnerV1::with_sandbox_executor(Box::new(StaticSandboxExecutor {
+            outcome: Ok(first_output),
+        }));
+    let cap_a = runner_a.execute(
+        &sample_run(ExecutionModeV1::AirGapped),
+        NonInterferencePreparationV1::Cold,
+    )?;
+    assert_eq!(cap_a.unexpected_network_accesses, 2);
+    assert_ne!(cap_a.provenance_digest, capture.provenance_digest);
+
+    let mut second_output = valid_output(frame);
+    second_output.receipt_digest = [0xcc; 32];
+    let mut runner_b =
+        NonInterferenceAirGappedRunnerV1::with_sandbox_executor(Box::new(StaticSandboxExecutor {
+            outcome: Ok(second_output),
+        }));
+    let cap_b = runner_b.execute(
+        &sample_run(ExecutionModeV1::AirGapped),
+        NonInterferencePreparationV1::Cold,
+    )?;
+    assert_eq!(cap_b.unexpected_network_accesses, 0);
+    assert_ne!(cap_a.provenance_digest, cap_b.provenance_digest);
+
+    Ok(())
+}
+
+#[test]
+fn harness_requires_typed_air_gapped_runner_and_refuses_every_non_executed_cause() -> TestResult {
+    let key = HostExecutorKeyV1::from_secret_bytes(&EXECUTOR_SECRET);
+    let public = key.public_key();
+    let fixture = sample_fixture(ExecutionModeV1::AirGapped)?;
+
+    // Generic `with_runner` still drops Air-Gapped runners.
+    let mut dropped = NonInterferenceHarnessV1::new(
+        HostExecutorKeyV1::from_secret_bytes(&EXECUTOR_SECRET),
+        vec![public],
+    )
+    .with_runner(Box::new(
+        NonInterferenceAirGappedRunnerV1::with_sandbox_executor(Box::new(StaticSandboxExecutor {
+            outcome: Err(NonInterferenceNonExecutedCauseV1::Budget),
+        })),
+    ));
+    assert!(matches!(
+        dropped.execute_case(&fixture),
+        NonInterferenceRunOutcomeV1::NonExecuted {
+            cause: NonInterferenceNonExecutedCauseV1::Unavailable,
+            ..
+        }
+    ));
+
+    // Every single NonInterferenceNonExecutedCauseV1 produces NonExecuted with
+    // no claim, preventing NIR1 assembly (which requires all 192 NIA1).
+    let all_causes = [
+        NonInterferenceNonExecutedCauseV1::Missing,
+        NonInterferenceNonExecutedCauseV1::Skipped,
+        NonInterferenceNonExecutedCauseV1::Unsupported,
+        NonInterferenceNonExecutedCauseV1::Unavailable,
+        NonInterferenceNonExecutedCauseV1::LiveCall,
+        NonInterferenceNonExecutedCauseV1::UnknownField,
+        NonInterferenceNonExecutedCauseV1::Budget,
+        NonInterferenceNonExecutedCauseV1::SignatureFailure,
+    ];
+    for cause in all_causes {
+        let mut harness = NonInterferenceHarnessV1::new(
+            HostExecutorKeyV1::from_secret_bytes(&EXECUTOR_SECRET),
+            vec![public],
+        )
+        .with_air_gapped_runner(NonInterferenceAirGappedRunnerV1::with_sandbox_executor(
+            Box::new(StaticSandboxExecutor {
+                outcome: Err(cause),
+            }),
+        ));
+        let outcome = harness.execute_case(&fixture);
+        assert_eq!(outcome.claim(), None);
+        assert!(matches!(
+            outcome,
+            NonInterferenceRunOutcomeV1::NonExecuted {
+                cause: observed,
+                ..
+            } if observed == cause
+        ));
+    }
+
+    // With 191 NIA1 (one mandatory non-executed case omitted), NIR1 is refused.
+    let signer = HostExecutorKeyV1::from_secret_bytes(&EXECUTOR_SECRET);
+    assert_eq!(
+        build_non_interference_report_v1(&[], &[public], &signer),
+        Err(NonInterferenceReportErrorV1::InvalidShape)
+    );
+    Ok(())
+}
+
+fn build_complete_192_artifacts() -> TestResult<Vec<Vec<u8>>> {
+    let mut artifacts = Vec::with_capacity(192);
+    let modes = [
+        ExecutionModeV1::Local,
+        ExecutionModeV1::AirGapped,
+        ExecutionModeV1::Replay,
+        ExecutionModeV1::Fork,
+    ];
+    let variants = [
+        NonInterferenceVariantV1::Success,
+        NonInterferenceVariantV1::Denial,
+        NonInterferenceVariantV1::WarmCache,
+        NonInterferenceVariantV1::ColdCache,
+    ];
+    let profiles = pos_conformance::non_interference_capture_profiles_v1();
+    for (row_index, row) in NON_INTERFERENCE_FIXTURE_IDS_V1.iter().enumerate() {
+        let profile = profiles
+            .iter()
+            .find(|p| p.fixture_id == *row)
+            .ok_or("missing profile")?;
+        let norm_digest = pos_conformance::non_interference_normalization_digest_v1(row)
+            .ok_or("missing normalization digest")?;
+        for (variant_index, variant) in variants.iter().enumerate() {
+            let mut result_digest = [0u8; 32];
+            result_digest[0] = u8::try_from(row_index + 1)?;
+            result_digest[1] = u8::try_from(variant_index + 1)?;
+            result_digest[2] = 0x5a;
+            for (mode_index, mode) in modes.iter().enumerate() {
+                let signing_key = ed25519_dalek::SigningKey::from_bytes(&EXECUTOR_SECRET);
+                let artifact = NonInterferenceExecutionArtifactV1::sign(
+                    pos_conformance::NonInterferenceExecutionArtifactBodyV1 {
+                        fixture_id: (*row).to_owned(),
+                        variant: *variant,
+                        mode: *mode,
+                        fixture_digest: [u8::try_from(row_index + 10)?; 32],
+                        profile_digest: profile.profile_digest,
+                        normalization_digest: norm_digest,
+                        result_digest,
+                        execution_provenance_digest: [u8::try_from(mode_index + 1)?; 32],
+                        equal: true,
+                        divergence: None,
+                    },
+                    &signing_key,
+                )?;
+                artifacts.push(artifact.to_canonical_cbor()?);
+            }
+        }
+    }
+    Ok(artifacts)
+}
+
+#[test]
+fn publish_non_interference_report_is_content_addressed_and_immutable() -> TestResult {
+    let key = HostExecutorKeyV1::from_secret_bytes(&EXECUTOR_SECRET);
+    let public = key.public_key();
+    let artifacts = build_complete_192_artifacts()?;
+
+    let report = build_non_interference_report_v1(&artifacts, &[public], &key)?;
+    let root = tempfile::tempdir()?;
+    let (published, digest) = publish_non_interference_report_v1(root.path(), &report)?;
+    assert_eq!(digest, report.report_digest);
+    assert_eq!(
+        published,
+        non_interference_report_publication_path_v1(root.path(), &digest)
+    );
+    let stored = fs::read(&published)?;
+    assert!(verify_non_interference_report_v1(
+        &stored,
+        &public,
+        &[public],
+        &artifacts,
+    )?);
+
+    // Idempotent re-publication succeeds.
+    let (again, again_digest) = publish_non_interference_report_v1(root.path(), &report)?;
+    assert_eq!(again, published);
+    assert_eq!(again_digest, digest);
+
+    // Tampered file at the same address is refused as Conflict.
+    fs::write(&published, b"corrupted")?;
+    assert_eq!(
+        publish_non_interference_report_v1(root.path(), &report),
+        Err(NonInterferencePublicationErrorV1::Conflict)
+    );
+
+    // Unwritable fixtures root (a regular file) returns Io error.
+    let blocked = root.path().join("not-a-dir");
+    fs::write(&blocked, b"file")?;
+    assert!(matches!(
+        publish_non_interference_report_v1(&blocked, &report),
+        Err(NonInterferencePublicationErrorV1::Io(_))
+    ));
+
+    // Malformed report whose canonical encoding fails returns Io(InvalidData).
+    let mut invalid = report;
+    invalid.magic.clear();
+    assert_eq!(
+        publish_non_interference_report_v1(root.path(), &invalid),
+        Err(NonInterferencePublicationErrorV1::Io(
+            std::io::ErrorKind::InvalidData
+        ))
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+mod linux_subject_dispatch {
+    use std::collections::BTreeMap;
+
+    use pos_experiment::non_interference_harness::fixture_evidence::non_interference_fixture_executor_key_v1;
+    use pos_experiment::non_interference_harness::{
+        non_interference_air_gapped_fixture_v1, serve_air_gapped_subject_v1,
+        NonInterferenceLocalRequestV1, NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1,
+        NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1,
+    };
+    use pos_reference::verify_non_interference_execution_artifact_v1;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct InProcessDispatchExecutor {
+        work_root: PathBuf,
+        worker: PathBuf,
+        attempt_counter: u64,
+    }
+
+    impl NonInterferenceSandboxExecutorV1 for InProcessDispatchExecutor {
+        fn execute_attempt(
+            &mut self,
+            request_bytes: &[u8],
+        ) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1>
+        {
+            self.attempt_counter += 1;
+            let attempt_dir = self
+                .work_root
+                .join(format!("attempt-{}", self.attempt_counter));
+            fs::create_dir_all(&attempt_dir)?;
+            let mut stdout = Vec::new();
+            serve_air_gapped_subject_v1(
+                Cursor::new(request_bytes),
+                &mut stdout,
+                &attempt_dir,
+                &self.worker,
+            )?;
+            let mut receipt = [0u8; 32];
+            receipt[..8].copy_from_slice(&self.attempt_counter.to_be_bytes());
+            receipt[8] = 0x51;
+            let mut attempt_record = [0u8; 32];
+            attempt_record[..8].copy_from_slice(&self.attempt_counter.to_be_bytes());
+            attempt_record[8] = 0xa1;
+            Ok(NonInterferenceSandboxAttemptOutputV1 {
+                stdout,
+                receipt_digest: receipt,
+                attempt_record_digest: attempt_record,
+                kernel_audited: true,
+                network_denied: true,
+                unexpected_network_accesses: 0,
+            })
+        }
+    }
+
+    fn checked_in_local_result_digests(
+    ) -> TestResult<BTreeMap<(String, NonInterferenceVariantV1), [u8; 32]>> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
+        let public = non_interference_fixture_executor_key_v1().public_key();
+        let mut map = BTreeMap::new();
+        for entry in fs::read_dir(root.join(NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1))? {
+            let bytes = fs::read(entry?.path())?;
+            let _address = verify_non_interference_execution_artifact_v1(&bytes, &[public])?;
+            let artifact = NonInterferenceExecutionArtifactV1::from_canonical_cbor(&bytes)?;
+            if artifact.mode == ExecutionModeV1::Local {
+                map.insert(
+                    (artifact.fixture_id, artifact.variant),
+                    artifact.result_digest,
+                );
+            }
+        }
+        Ok(map)
+    }
+
+    #[test]
+    fn unified_air_gapped_subject_covers_all_twelve_rows_and_matches_local_digests() -> TestResult {
+        let work = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let local_digests = checked_in_local_result_digests()?;
+
+        let executor = InProcessDispatchExecutor {
+            work_root: work.path().to_path_buf(),
+            worker,
+            attempt_counter: 0,
+        };
+        let key = non_interference_fixture_executor_key_v1();
+        let public = key.public_key();
+        let mut harness = NonInterferenceHarnessV1::new(key, vec![public]).with_air_gapped_runner(
+            NonInterferenceAirGappedRunnerV1::with_sandbox_executor(Box::new(executor)),
+        );
+
+        // Verify all 12 rows (Success + WarmCache on NI-CACHE-002 to exercise
+        // Warm priming inside an isolated attempt directory) match the
+        // authoritative Local result_digest byte-for-byte.
+        let targets: Vec<(&str, NonInterferenceVariantV1)> = NON_INTERFERENCE_FIXTURE_IDS_V1
+            .iter()
+            .map(|row| (*row, NonInterferenceVariantV1::Success))
+            .chain(std::iter::once((
+                "NI-CACHE-002",
+                NonInterferenceVariantV1::WarmCache,
+            )))
+            .collect();
+
+        for (row, variant) in targets {
+            let fixture = non_interference_air_gapped_fixture_v1(row, variant)?;
+            let outcome = harness.execute_case(&fixture);
+            let NonInterferenceRunOutcomeV1::Executed(execution) = outcome else {
+                return Err(
+                    format!("expected Executed for {row} {variant:?}, got {outcome:?}").into(),
+                );
+            };
+            assert!(execution.artifact().equal, "{row} {variant:?}");
+            let expected_digest = local_digests
+                .get(&(row.to_owned(), variant))
+                .ok_or_else(|| format!("missing Local digest for {row} {variant:?}"))?;
+            assert_eq!(
+                &execution.artifact().result_digest,
+                expected_digest,
+                "Air-Gapped result_digest must equal Local result_digest for {row} {variant:?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn unified_air_gapped_subject_rejects_invalid_inputs_and_runs_binary() -> TestResult {
+        let work = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        assert_eq!(
+            non_interference_air_gapped_fixture_v1(
+                "NI-UNKNOWN-999",
+                NonInterferenceVariantV1::Success,
+            ),
+            Err(pos_conformance::NonInterferenceExecutionErrorV1::FixtureInvalid)
+        );
+        let wrong_mode_req = encode_cbor(&NonInterferenceLocalRequestV1 {
+            magic: NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1.to_owned(),
+            version: 1,
+            fixture_id: SAMPLE_ROW.to_owned(),
+            variant: NonInterferenceVariantV1::Success,
+            mode: ExecutionModeV1::Local,
+            preparation: NonInterferencePreparationV1::Cold,
+            permitted_input: b"p".to_vec(),
+            unauthorized_value: b"u".to_vec(),
+        })?;
+        assert_eq!(
+            serve_air_gapped_subject_v1(
+                Cursor::new(wrong_mode_req),
+                &mut Vec::new(),
+                work.path(),
+                &worker,
+            ),
+            Err(NonInterferenceNonExecutedCauseV1::Unsupported)
+        );
+        let unknown_row_req = encode_cbor(&NonInterferenceLocalRequestV1 {
+            magic: NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1.to_owned(),
+            version: 1,
+            fixture_id: "NI-UNKNOWN-999".to_owned(),
+            variant: NonInterferenceVariantV1::Success,
+            mode: ExecutionModeV1::AirGapped,
+            preparation: NonInterferencePreparationV1::Cold,
+            permitted_input: b"p".to_vec(),
+            unauthorized_value: b"u".to_vec(),
+        })?;
+        assert_eq!(
+            serve_air_gapped_subject_v1(
+                Cursor::new(unknown_row_req),
+                &mut Vec::new(),
+                work.path(),
+                &worker,
+            ),
+            Err(NonInterferenceNonExecutedCauseV1::Unsupported)
+        );
+        let g_ops_req = encode_cbor(&NonInterferenceLocalRequestV1 {
+            magic: NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1.to_owned(),
+            version: 1,
+            fixture_id: "NI-CACHE-002".to_owned(),
+            variant: NonInterferenceVariantV1::Success,
+            mode: ExecutionModeV1::AirGapped,
+            preparation: NonInterferencePreparationV1::Cold,
+            permitted_input: b"p".to_vec(),
+            unauthorized_value: b"u".to_vec(),
+        })?;
+        assert_eq!(
+            serve_air_gapped_subject_v1(
+                Cursor::new(g_ops_req),
+                &mut Vec::new(),
+                work.path(),
+                &PathBuf::from("relative-nonexistent-worker"),
+            ),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn unified_air_gapped_subject_surfaces_priming_and_reader_errors() -> TestResult {
+        struct BrokenRead;
+        impl std::io::Read for BrokenRead {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("broken"))
+            }
+        }
+
+        let work = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let warm_g_ops_req = encode_cbor(&NonInterferenceLocalRequestV1 {
+            magic: NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1.to_owned(),
+            version: 1,
+            fixture_id: "NI-CACHE-002".to_owned(),
+            variant: NonInterferenceVariantV1::WarmCache,
+            mode: ExecutionModeV1::AirGapped,
+            preparation: NonInterferencePreparationV1::Warm,
+            permitted_input: b"p".to_vec(),
+            unauthorized_value: b"u".to_vec(),
+        })?;
+        assert_eq!(
+            serve_air_gapped_subject_v1(
+                Cursor::new(warm_g_ops_req),
+                &mut Vec::new(),
+                work.path(),
+                &PathBuf::from("relative-nonexistent-worker"),
+            ),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+        assert_eq!(
+            serve_air_gapped_subject_v1(BrokenRead, &mut Vec::new(), work.path(), &worker),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unified_air_gapped_subject_binary_handles_empty_and_valid_stdin() -> TestResult {
+        let work = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let subject_bin = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-air-gapped-subject"));
+        let empty_out = std::process::Command::new(&subject_bin)
+            .current_dir(work.path())
+            .env_remove(pos_experiment::non_interference_harness::g_ops::G_OPS_WORKER_ENV_V1)
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        assert!(!empty_out.status.success());
+
+        let valid_fixture =
+            non_interference_air_gapped_fixture_v1(SAMPLE_ROW, NonInterferenceVariantV1::Success)?;
+        let valid_req = encode_cbor(&NonInterferenceLocalRequestV1 {
+            magic: NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1.to_owned(),
+            version: 1,
+            fixture_id: valid_fixture.fixture_id,
+            variant: valid_fixture.variant,
+            mode: ExecutionModeV1::AirGapped,
+            preparation: NonInterferencePreparationV1::Cold,
+            permitted_input: valid_fixture.permitted_input,
+            unauthorized_value: valid_fixture.control_unauthorized_value,
+        })?;
+        let mut child = std::process::Command::new(&subject_bin)
+            .current_dir(work.path())
+            .env(
+                pos_experiment::non_interference_harness::g_ops::G_OPS_WORKER_ENV_V1,
+                &worker,
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        {
+            use std::io::Write as _;
+            let mut stdin = child.stdin.take().ok_or("missing child stdin")?;
+            stdin.write_all(&valid_req)?;
+        }
+        let ok_out = child.wait_with_output()?;
+        assert!(ok_out.status.success());
+        assert!(!ok_out.stdout.is_empty());
+        Ok(())
+    }
+}
