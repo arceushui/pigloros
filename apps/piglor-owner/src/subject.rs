@@ -132,10 +132,7 @@ fn registry_and_owner(
     let registry = read_owner_key_registry(session.root().seams().store)
         .ok()
         .flatten();
-    let owner = subject_owner_id(subject)
-        .ok()
-        .and_then(|owner| OwnerIdV1::new(owner).ok());
-    registry.zip(owner)
+    registry.zip(owner_of(subject))
 }
 
 /// The subject's one root Timeline.
