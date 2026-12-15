@@ -283,24 +283,34 @@ impl Parts {
     }
 }
 
-fn open_parts(state: &Path, database: &Path) -> TestResult<Parts> {
-    let lock = SubjectEncryptorLock::acquire(state).ok().ok_or("lock")?;
-    let store =
+fn open_store(database: &Path) -> TestResult<QualifiedSqliteStoreV1> {
+    let guard =
         OwnerStoreRootGuardV1::lock_lease_free(database, MAIN, OwnerStoreModeLockKindV1::Shared)
-            .and_then(|guard| {
-                guard
-                    .open(Arc::new(OwnerStoreContextV1::default()))
-                    .map_err(|refusal| refusal.error)
-            })
-            .map(|composed| composed.store)
             .ok()
-            .ok_or("store")?;
-    lock.provision_nonce_ledger_if_absent(SubjectNonceLedgerV1::new(Vec::new())?.as_bytes())
+            .ok_or("guard")?;
+    let composed = guard
+        .open(Arc::new(OwnerStoreContextV1::default()))
+        .ok()
+        .ok_or("store")?;
+    Ok(composed.store)
+}
+
+/// The empty ledger and the key directory that compose leaves behind.
+fn prepare_state(lock: &SubjectEncryptorLock) -> TestResult {
+    let empty = SubjectNonceLedgerV1::new(Vec::new())?;
+    lock.provision_nonce_ledger_if_absent(empty.as_bytes())
         .ok()
         .ok_or("ledger")?;
     lock.list_and_read_subject_key_artifacts()
         .ok()
         .ok_or("keys")?;
+    Ok(())
+}
+
+fn open_parts(state: &Path, database: &Path) -> TestResult<Parts> {
+    let lock = SubjectEncryptorLock::acquire(state).ok().ok_or("lock")?;
+    let store = open_store(database)?;
+    prepare_state(&lock)?;
     Ok(Parts { store, lock })
 }
 
@@ -339,22 +349,28 @@ impl World {
         &mut self.root.0[0]
     }
 
-    /// Close the parts, run `sql` over the closed store, compose the owner
-    /// root as the next invocation does, close it, and open the parts again.
-    fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
+    fn close_parts(&mut self) -> TestResult {
         for parts in std::mem::take(&mut self.root.0) {
             parts.store.close().ok().ok_or("close")?;
         }
-        self.raw_connection()?.execute_batch(sql)?;
+        Ok(())
+    }
+
+    fn compose_and_close(&self) -> Option<OwnerRootErrorV1> {
         let composed = OwnerRootV1::compose(&OwnerRootPathsV1 {
             state_directory: self.state.path(),
             database_directory: self.database.path(),
             main_basename: MAIN,
         });
-        let refusal = match composed {
-            Ok(root) => root.close().err(),
-            Err(refusal) => Some(refusal),
-        };
+        composed.map_or_else(Some, |root| root.close().err())
+    }
+
+    /// Close the parts, run `sql` over the closed store, compose the owner
+    /// root as the next invocation does, close it, and open the parts again.
+    fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
+        self.close_parts()?;
+        self.raw_connection()?.execute_batch(sql)?;
+        let refusal = self.compose_and_close();
         let parts = open_parts(self.state.path(), self.database.path())?;
         self.root.0.push(parts);
         Ok(refusal)

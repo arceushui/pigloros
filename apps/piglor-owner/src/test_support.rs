@@ -381,6 +381,13 @@ fn create_store(
     Ok(())
 }
 
+fn register_key(store: &mut SqliteStore, identity: KeyIdentityV1, digest: Hash) -> TestResult {
+    let mut registry = store.load_key_registry()?.ok_or("registry")?;
+    registry.register_key(KeyRegistrationV1::new(identity, digest, None))?;
+    store.save_key_registry(&registry)?;
+    Ok(())
+}
+
 impl Installed {
     /// An installed store with one root Timeline for a new subject.
     ///
@@ -530,17 +537,20 @@ impl Installed {
             KeyRoleV1::SubjectDataEncryption,
             1,
         );
+        self.pend_key(identity)?;
+        self.write_unreserved_wrap(subject)
+    }
+
+    fn pend_key(&self, identity: KeyIdentityV1) -> TestResult {
         let digest = Hash::from_bytes([7; 32]);
         let mut store = open_attached(&self.store_path())?;
-        let mut registry = store.load_key_registry()?.ok_or("registry")?;
-        registry.register_key(KeyRegistrationV1::new(identity, digest, None))?;
-        store.save_key_registry(&registry)?;
+        register_key(&mut store, identity, digest)?;
         store.begin_key_registry_destruction(KeyDestructionRequestV1::new(
             identity,
             digest,
             Hash::from_bytes([9; 32]),
         ))?;
-        self.write_unreserved_wrap(subject)
+        Ok(())
     }
 
     fn write_unreserved_wrap(&self, subject: EntityId) -> TestResult {
