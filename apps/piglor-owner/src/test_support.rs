@@ -384,12 +384,12 @@ fn create_store(
 
 /// `N` bytes derived one-way from `label`, so no literal key material is used.
 fn derived<const N: usize>(label: &str) -> [u8; N] {
-    let mut bytes = [0; N];
-    blake3::Hasher::new()
-        .update(label.as_bytes())
-        .finalize_xof()
-        .fill(&mut bytes);
-    bytes
+    std::array::from_fn(|index| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(label.as_bytes());
+        hasher.update(&index.to_le_bytes());
+        hasher.finalize().as_bytes()[0]
+    })
 }
 
 fn register_key(store: &mut SqliteStore, identity: KeyIdentityV1, digest: Hash) -> TestResult {
