@@ -21,7 +21,10 @@ use pos_core::{
     KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyRegistrationOutcomeV1, PublicKey,
 };
 
-use super::erasure_fence_rows::{require_erasure_fence_table_readable, ErasureFenceRefusalV1};
+use super::erasure_fence_rows::{
+    require_erasure_fence_rows_readable, require_erasure_fence_table_readable,
+    ErasureFenceRefusalV1,
+};
 use super::gateway_consent_lease::{
     require_current_consent_lease_generation, GatewayConsentLeaseErrorV1,
 };
@@ -375,6 +378,34 @@ pub fn subject_active_epoch(
     owner_id: &str,
 ) -> Result<Option<u64>, CoreError> {
     binding.store().subject_active_epoch(owner_id)
+}
+
+/// Move every live subject key of the owner to `DestructionPending` inside the
+/// guarded transaction, and return the request of each in ascending epoch
+/// order.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner, an owner with
+/// no live key, a pending request of another authorization, an absent registry
+/// or a failed write.
+pub fn begin_subject_destructions(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+) -> Result<Vec<KeyDestructionRequestV1>, CoreError> {
+    binding.store().begin_subject_key_destructions(owner_id)
+}
+
+/// Require that the B6 fence rows of `timeline` can be read, whatever
+/// well-formed row they hold.
+///
+/// # Errors
+/// Returns `Unreadable` when the rows cannot be read and `Malformed` when a
+/// row does not parse.
+pub fn require_destroy_fence_readable(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    timeline: TimelineId,
+) -> Result<(), ErasureFenceRefusalV1> {
+    require_erasure_fence_rows_readable(&binding.store().conn, timeline)
 }
 
 /// The root fingerprint of a registered, live subject key.

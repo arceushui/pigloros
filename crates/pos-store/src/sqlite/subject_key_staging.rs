@@ -988,6 +988,7 @@ impl SqliteStore {
     }
 }
 
+mod destroy;
 mod owner_signing;
 
 #[cfg(test)]

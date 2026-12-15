@@ -4,6 +4,7 @@ use crate::command::{Command, Request};
 use crate::env::Env;
 use crate::error::CliError;
 
+pub mod destroy;
 pub mod enroll;
 pub mod grant_consent;
 pub mod read_field;
@@ -21,6 +22,7 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
         Command::ReadField => read_field::run(env, request),
         Command::GrantConsent => grant_consent::run(env, request),
         Command::Rotate => rotate::run(env, request),
+        Command::Destroy => destroy::run(env, request),
     }
 }
 
@@ -70,6 +72,20 @@ mod tests {
         };
         assert_eq!(
             run(&mut env, &fixture.request(Command::Rotate, None)),
+            Ok(())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_registry_runs_destroy() -> TestResult {
+        let fixture = Installed::enrolled()?;
+        let mut env = SoftEnv {
+            terminal: Some(format!("{}\n", fixture.subject.inner()).into_bytes()),
+            ..fixture.env()
+        };
+        assert_eq!(
+            run(&mut env, &fixture.request(Command::Destroy, None)),
             Ok(())
         );
         Ok(())

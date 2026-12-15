@@ -6,7 +6,8 @@ use rusqlite::{params, types::Value, Connection, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
 use super::{
-    require_erasure_fence_table_readable, require_no_erasure_fence_rows, ErasureFenceRefusalV1,
+    require_erasure_fence_rows_readable, require_erasure_fence_table_readable,
+    require_no_erasure_fence_rows, ErasureFenceRefusalV1,
 };
 use crate::sqlite::SqliteStore;
 
@@ -432,6 +433,58 @@ fn the_table_probe_refuses_a_missing_table_and_wrong_columns() -> TestResult {
         .execute_batch("CREATE TABLE erasure_fence_rows (timeline_id TEXT)")?;
     assert_eq!(
         require_erasure_fence_table_readable(&store.conn),
+        Err(ErasureFenceRefusalV1::Unreadable)
+    );
+    Ok(())
+}
+
+/// Run the readability check inside a `BEGIN IMMEDIATE` that is then rolled back.
+fn readable(
+    conn: &Connection,
+    timeline: TimelineId,
+) -> Result<Result<(), ErasureFenceRefusalV1>, rusqlite::Error> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = require_erasure_fence_rows_readable(conn, timeline);
+    conn.execute_batch("ROLLBACK")?;
+    Ok(result)
+}
+
+#[test]
+fn a_valid_row_at_every_lifecycle_or_none_leaves_the_rows_readable() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    assert_eq!(readable(&store.conn, TimelineId::new())?, Ok(()));
+    for code in 2..=6 {
+        let timeline = TimelineId::new();
+        row(&store.conn, timeline, "frozen", code)?;
+        assert_eq!(readable(&store.conn, timeline)?, Ok(()), "lifecycle {code}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_malformed_row_a_missing_table_and_a_missing_transaction_are_not_readable() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    assert_eq!(
+        require_erasure_fence_rows_readable(&store.conn, TimelineId::new()),
+        Err(ErasureFenceRefusalV1::NotWriteTransaction)
+    );
+    store
+        .conn
+        .execute_batch("PRAGMA ignore_check_constraints = ON")?;
+    let timeline = TimelineId::new();
+    insert(
+        &store.conn,
+        &Value::Text(timeline.to_string()),
+        &Value::Blob(request("never")),
+        &Value::Integer(0),
+    )?;
+    assert_eq!(
+        readable(&store.conn, timeline)?,
+        Err(ErasureFenceRefusalV1::Malformed)
+    );
+    store.conn.execute_batch("DROP TABLE erasure_fence_rows")?;
+    assert_eq!(
+        readable(&store.conn, timeline)?,
         Err(ErasureFenceRefusalV1::Unreadable)
     );
     Ok(())

@@ -1263,3 +1263,139 @@ fn failures_print_their_fixed_text() {
         "owner store context quarantined"
     );
 }
+
+fn two_epochs() -> TestResult<World> {
+    World::open(|store| {
+        store.save_key_registry(&registry_with(store, 1, 1)?)?;
+        store.save_key_registry(&registry_with(store, 1, 2)?)?;
+        Ok(())
+    })
+}
+
+fn destroy_owner_of(world: &mut World, byte: u8) -> TestResult<Outcome<DestructionReportV1>> {
+    let id = owner(byte)?;
+    let seams = world.root().seams();
+    Ok(destroy_owner(seams.lock, seams.store, &id))
+}
+
+fn pending_requests(world: &mut World) -> TestResult<Vec<KeyDestructionRequestV1>> {
+    Ok(world
+        .root()
+        .seams()
+        .store
+        .guarded(pending_key_destructions)
+        .map_err(|_| "guard")??
+        .subject_keys)
+}
+
+#[test]
+fn destroys_every_epoch_of_the_owner_in_ascending_order_and_no_other() -> TestResult {
+    let mut world = two_epochs()?;
+    world.stage_all(1, 1)?;
+    world.stage_all(1, 2)?;
+    world.stage_wrap(2, 1)?;
+    world.set_ledger(&[(1, 1), (1, 2), (2, 1)])?;
+
+    assert_eq!(
+        destroy_owner_of(&mut world, 1)?,
+        destroyed(&[(1, 1), (1, 2)])?
+    );
+
+    assert_eq!(world.files()?.len(), 1);
+    assert_eq!(world.ledger_epochs()?, vec![1]);
+    world.expect_destroyed(1, 1)?;
+    world.expect_destroyed(1, 2)?;
+    assert!(pending_requests(&mut world)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_definite_failure_of_one_epoch_still_destroys_the_next() -> TestResult {
+    let mut world = two_epochs()?;
+    world.stage(SubjectKeyArtifactKind::Wrap, 1, 1, b"garbage")?;
+    world.stage_all(1, 2)?;
+    world.set_ledger(&[(1, 2)])?;
+
+    assert_eq!(
+        destroy_owner_of(&mut world, 1)?,
+        Ok(DestructionReportV1 {
+            destroyed: vec![identity(1, 2)?],
+            failed: vec![(
+                identity(1, 1)?,
+                DestructionFailureV1::ArtifactInventoryUnrecognized
+            )],
+        })
+    );
+
+    world.expect_pending(1, 1)?;
+    world.expect_destroyed(1, 2)?;
+    let pending = pending_requests(&mut world)?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].identity, identity(1, 1)?);
+    assert_eq!(pending[0].expected_material_digest, digest(1));
+    Ok(())
+}
+
+#[test]
+fn a_rerun_finishes_the_pending_epochs_and_a_third_run_has_nothing_to_mark() -> TestResult {
+    let mut world = two_epochs()?;
+    world.stage(SubjectKeyArtifactKind::Wrap, 1, 1, b"garbage")?;
+    world.stage_all(1, 2)?;
+    world.set_ledger(&[(1, 2)])?;
+    assert!(destroy_owner_of(&mut world, 1)?.is_ok());
+    let before = pending_requests(&mut world)?;
+    fs::remove_file(world.path(true, 1, 1, "")?)?;
+
+    assert_eq!(destroy_owner_of(&mut world, 1)?, destroyed(&[(1, 1)])?);
+
+    assert_eq!(before.len(), 1);
+    assert!(pending_requests(&mut world)?.is_empty());
+    world.expect_destroyed(1, 1)?;
+    assert_eq!(
+        destroy_owner_of(&mut world, 1)?,
+        Err(DestructionFailureV1::DestructionRetryLater)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_owner_lock_held_elsewhere_marks_nothing() -> TestResult {
+    let mut world = two_epochs()?;
+    let id = owner(1)?;
+    {
+        let seams = world.root().seams();
+        let held = seams.lock.try_lock_subject_owner_shared(&id);
+        assert!(held.is_ok());
+        assert_eq!(
+            destroy_owner(seams.lock, seams.store, &id),
+            Err(DestructionFailureV1::DestructionRetryLater)
+        );
+    }
+    assert!(pending_requests(&mut world)?.is_empty());
+    assert_eq!(
+        world.lifecycle(1, 1)?,
+        SubjectKeyLifecycleV1::Live(digest(1))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_store_that_stays_busy_keeps_the_marking_on_the_schedule() -> TestResult {
+    let mut world = two_epochs()?;
+    let connection = world.raw_connection()?;
+    connection.execute_batch("BEGIN IMMEDIATE")?;
+    let id = owner(1)?;
+    let mut sleeps = Vec::new();
+    let result = {
+        let seams = world.root().seams();
+        destroy_owner_with(seams.lock, seams.store, &id, &mut |delay| {
+            sleeps.push(delay);
+        })
+    };
+
+    assert_eq!(sleeps, FULL_SCHEDULE.to_vec());
+    assert_eq!(result, Err(DestructionFailureV1::DestructionRetryLater));
+    drop(connection);
+    assert!(pending_requests(&mut world)?.is_empty());
+    Ok(())
+}

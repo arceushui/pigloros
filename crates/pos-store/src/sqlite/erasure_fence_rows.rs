@@ -175,6 +175,27 @@ pub fn require_no_erasure_fence_rows(
     .and_then(refusal_of)
 }
 
+/// Require that the fence rows of the exact `timeline` can be read, whatever
+/// well-formed rows they hold.
+///
+/// It is [`require_no_erasure_fence_rows`] with a well-formed row accepted, for
+/// the owner operation that a valid fence never blocks. The same transaction
+/// requirement holds.
+///
+/// # Errors
+/// Returns [`ErasureFenceRefusalV1::NotWriteTransaction`],
+/// [`ErasureFenceRefusalV1::Unreadable`] or [`ErasureFenceRefusalV1::Malformed`]
+/// as [`require_no_erasure_fence_rows`] does.
+pub fn require_erasure_fence_rows_readable(
+    conn: &Connection,
+    timeline: TimelineId,
+) -> Result<(), ErasureFenceRefusalV1> {
+    match require_no_erasure_fence_rows(conn, timeline) {
+        Err(ErasureFenceRefusalV1::Fenced) => Ok(()),
+        other => other,
+    }
+}
+
 /// Require that the B6 erasure fence table exists and can be queried.
 ///
 /// This is a read-only structural probe. It reads no row, so it never refuses

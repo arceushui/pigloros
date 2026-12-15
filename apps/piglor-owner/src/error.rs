@@ -66,11 +66,13 @@ pub enum CliError {
     ConfirmationMismatch,
     /// The subject already has an active or retained data key.
     AlreadyEnrolled,
+    /// A data key of the subject ended in a definite destruction failure.
+    DestructionFailed,
 }
 
 impl CliError {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::MissingCommand,
         Self::UnknownCommand,
         Self::MissingArgument,
@@ -100,10 +102,11 @@ impl CliError {
         Self::DestructionRetryLater,
         Self::ConfirmationMismatch,
         Self::AlreadyEnrolled,
+        Self::DestructionFailed,
     ];
 
     /// The fixed text of each kind, in declaration order.
-    const TEXTS: [&str; 29] = [
+    const TEXTS: [&str; 30] = [
         "missing command",
         "unknown command",
         "missing argument",
@@ -133,6 +136,7 @@ impl CliError {
         "destruction pending, retry later",
         "confirmation mismatch",
         "already enrolled",
+        "destruction failed",
     ];
 
     /// The fixed text after `error: `.
@@ -245,6 +249,7 @@ mod tests {
             CliError::DestructionRetryLater => (26, 1),
             CliError::ConfirmationMismatch => (27, 1),
             CliError::AlreadyEnrolled => (28, 1),
+            CliError::DestructionFailed => (29, 1),
         }
     }
 
@@ -305,6 +310,7 @@ mod tests {
             "destruction pending, retry later",
             "confirmation mismatch",
             "already enrolled",
+            "destruction failed",
         ];
         for (kind, text) in CliError::ALL.iter().zip(expected_texts) {
             assert_eq!(kind.text(), text);
@@ -313,7 +319,7 @@ mod tests {
 
     #[test]
     fn all_lists_every_kind_once_in_order() {
-        assert_eq!(CliError::ALL.len(), 29);
+        assert_eq!(CliError::ALL.len(), 30);
         for (position, kind) in CliError::ALL.iter().enumerate() {
             assert_eq!(expected(*kind).0, position);
             assert_eq!(*kind as usize, position);

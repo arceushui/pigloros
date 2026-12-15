@@ -23,6 +23,7 @@ fn each_command_parses_with_its_arguments() -> Result<(), CliError> {
         ("read-field", Command::ReadField, Some("note")),
         ("grant-consent", Command::GrantConsent, None),
         ("rotate", Command::Rotate, None),
+        ("destroy", Command::Destroy, None),
     ] {
         let mut args = vec![name, SUBJECT, "/var/store.db"];
         args.extend(tag);
@@ -75,6 +76,10 @@ fn usage_errors_name_the_first_problem() {
         ),
         (
             vec!["rotate", SUBJECT, "s.db", "x"],
+            CliError::UnexpectedArgument,
+        ),
+        (
+            vec!["destroy", SUBJECT, "s.db", "x"],
             CliError::UnexpectedArgument,
         ),
         (
