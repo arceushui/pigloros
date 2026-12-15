@@ -45,6 +45,7 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualStagedTickV1, CounterfactualTickFailureV1, CounterfactualTickInputsV1,
     FrozenArtifactAvailabilityV1, GenericForksOnlyV1, InterventionDecisionV1,
 };
+use pos_runtime::counterfactual::declared_generation::CounterfactualDeclaredGenerationV1;
 use pos_runtime::counterfactual::suffix::CounterfactualSuffixRequestV1;
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -1896,3 +1897,51 @@ fn admits_the_first_generation_through_the_composite_source<B: Backend>() -> Tes
     Ok(())
 }
 both_backends!(admits_the_first_generation_through_the_composite_source);
+
+/// The generation a dry run declares for the Fork part of `graph`.
+fn declared(graph: &Graph) -> TestResult<CounterfactualDeclaredGenerationV1> {
+    let (nodes, edges) = split_rows(graph)?.1;
+    Ok(CounterfactualDeclaredGenerationV1 { nodes, edges })
+}
+
+fn declared_source_matches_the_provisional_graph_source<B: Backend>() -> TestResult {
+    let plan = plan(|_| {})?;
+    let mut hand_built = graph_with(&plan, &[])?;
+    let expected = derivation!(&mut hand_built, &plan)?;
+    let mut store = bare_root::<B>()?;
+    store.seed_prefix(root_id(), &prefix_ticks(&hand_built)?)?;
+    let store = Shared::new(store);
+    let fork = fork_part(&hand_built);
+    let generation = declared(&hand_built)?;
+    let mut source =
+        PrefixSeededFrontierSourceV1::from_declared(store.clone(), &generation, BOUNDS)?;
+    let provisional = PrefixSeededFrontierSourceV1::new(store, fork.nodes, fork.edges, BOUNDS);
+    assert_eq!(source.bounds(), BOUNDS);
+    assert_eq!(derivation!(&mut source, &plan)?, expected);
+    assert_eq!(
+        source.recorded_graph_digest(&plan)?,
+        provisional.recorded_graph_digest(&plan)?
+    );
+    assert_eq!(
+        source.recorded_graph_digest(&plan)?,
+        expected.frontier.dependency_graph_digest
+    );
+    Ok(())
+}
+both_backends!(declared_source_matches_the_provisional_graph_source);
+
+#[test]
+fn declared_source_refuses_a_corrupt_declared_edge() -> TestResult {
+    let plan = plan(|_| {})?;
+    let hand_built = graph_with(&plan, &[])?;
+    let fork = fork_part(&hand_built);
+    let mut generation = declared(&hand_built)?;
+    generation.edges[0] = corrupted_edge_record(&fork.edges[0])?;
+    let refused =
+        PrefixSeededFrontierSourceV1::from_declared(FakePort::default(), &generation, BOUNDS);
+    assert_eq!(
+        refused.map(|_| ()).map_err(|error| *error),
+        Err(AdmissionError::Store(StoreError::CorruptState))
+    );
+    Ok(())
+}
