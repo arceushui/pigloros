@@ -1,8 +1,11 @@
 //! The ports the erasure host lends for one counterfactual command.
 
+use std::collections::HashSet;
+
 use pos_core::{
     CoreError, CounterfactualDependencyReadPortV1, CounterfactualStorePortV1, Event,
     EventReadBounds, EventStore, FactualPrefixReadPortV1, SeqRange, Timeline, TimelineId,
+    TimelineMeta,
 };
 use pos_store::ClassifiedCounterfactualStorePortV1;
 
@@ -41,6 +44,38 @@ impl<T: EventStore + ?Sized> CounterfactualEventReadPortV1 for T {
     ) -> Result<Vec<Event>, CoreError> {
         EventStore::read_bounded(self, timeline, range, bounds)
     }
+}
+
+/// Return one Timeline's Fork ancestry over the read port, nearest first.
+///
+/// It follows [`TimelineMeta::fork_point`] parents from `timeline` to a root,
+/// as `pos_core::fork_ancestry` does over a full Event Store.
+///
+/// # Errors
+/// Returns [`CoreError::TimelineNotFound`] for an absent member,
+/// [`CoreError::Storage`] when the parent links form a cycle, or the port's
+/// own read error.
+pub fn fork_ancestry_over<P: CounterfactualEventReadPortV1 + ?Sized>(
+    port: &P,
+    timeline: TimelineId,
+) -> Result<Vec<TimelineMeta>, CoreError> {
+    let mut ancestry: Vec<TimelineMeta> = Vec::new();
+    let mut visited: HashSet<TimelineId> = HashSet::new();
+    let mut next = Some(timeline);
+    while let Some(member) = next {
+        if !visited.insert(member) {
+            return Err(CoreError::Storage(format!(
+                "fork ancestry contains a cycle at timeline {member}"
+            )));
+        }
+        let meta = port
+            .get_timeline(member)
+            .and_then(|found| found.ok_or(CoreError::TimelineNotFound(member)))?
+            .meta;
+        next = meta.fork_point.map(|(parent, _)| parent);
+        ancestry.push(meta);
+    }
+    Ok(ancestry)
 }
 
 /// Every port a counterfactual coordinator command needs, lent as one object.
@@ -120,6 +155,107 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(payloads, Some(vec![vec![1], vec![2], vec![3]]));
+    }
+
+    struct Table(Vec<Timeline>);
+
+    impl CounterfactualEventReadPortV1 for Table {
+        fn get_timeline(&self, id: TimelineId) -> Result<Option<Timeline>, CoreError> {
+            Ok(self.0.iter().find(|found| found.meta.id == id).cloned())
+        }
+
+        fn read_bounded(
+            &self,
+            _: TimelineId,
+            _: SeqRange,
+            _: EventReadBounds,
+        ) -> Result<Vec<Event>, CoreError> {
+            Err(CoreError::Storage("unused read".to_owned()))
+        }
+    }
+
+    fn member(parent: Option<TimelineId>) -> Timeline {
+        let mut meta = TimelineMeta::root("member");
+        meta.fork_point = parent.map(|id| (id, Seq::from_u64(2)));
+        Timeline::new(meta)
+    }
+
+    fn ids(ancestry: Result<Vec<TimelineMeta>, CoreError>) -> Option<Vec<TimelineId>> {
+        ancestry
+            .ok()
+            .map(|chain| chain.iter().map(|meta| meta.id).collect())
+    }
+
+    #[test]
+    fn a_fork_chain_is_listed_nearest_first() {
+        let root = member(None);
+        let middle = member(Some(root.meta.id));
+        let leaf = member(Some(middle.meta.id));
+        let want = vec![leaf.meta.id, middle.meta.id, root.meta.id];
+        let table = Table(vec![root, middle, leaf.clone()]);
+        assert_eq!(ids(fork_ancestry_over(&table, leaf.meta.id)), Some(want));
+    }
+
+    #[test]
+    fn a_root_is_its_own_ancestry() {
+        let root = member(None);
+        let id = root.meta.id;
+        assert_eq!(
+            ids(fork_ancestry_over(&Table(vec![root]), id)),
+            Some(vec![id])
+        );
+    }
+
+    #[test]
+    fn an_absent_member_is_not_found() {
+        let leaf = member(Some(TimelineId::new()));
+        let id = leaf.meta.id;
+        let gone = leaf.meta.fork_point.map(|(parent, _)| parent);
+        let error = fork_ancestry_over(&Table(vec![leaf]), id).err();
+        assert_eq!(
+            error.map(|found| found.to_string()),
+            gone.map(|parent| CoreError::TimelineNotFound(parent).to_string())
+        );
+    }
+
+    #[test]
+    fn a_cycle_is_a_storage_error() {
+        let mut first = member(None);
+        let mut second = member(Some(first.meta.id));
+        first.meta.fork_point = Some((second.meta.id, Seq::from_u64(1)));
+        second.meta.fork_point = Some((first.meta.id, Seq::from_u64(1)));
+        let id = first.meta.id;
+        let error = fork_ancestry_over(&Table(vec![first, second]), id).err();
+        assert_eq!(
+            error.map(|found| found.to_string()),
+            Some(
+                CoreError::Storage(format!("fork ancestry contains a cycle at timeline {id}"))
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_read_is_returned() {
+        struct Failing;
+        impl CounterfactualEventReadPortV1 for Failing {
+            fn get_timeline(&self, _: TimelineId) -> Result<Option<Timeline>, CoreError> {
+                Err(CoreError::Storage("down".to_owned()))
+            }
+            fn read_bounded(
+                &self,
+                _: TimelineId,
+                _: SeqRange,
+                _: EventReadBounds,
+            ) -> Result<Vec<Event>, CoreError> {
+                Err(CoreError::Storage("down".to_owned()))
+            }
+        }
+        let error = fork_ancestry_over(&Failing, TimelineId::new()).err();
+        assert_eq!(
+            error.map(|found| found.to_string()),
+            Some(CoreError::Storage("down".to_owned()).to_string())
+        );
     }
 
     #[test]

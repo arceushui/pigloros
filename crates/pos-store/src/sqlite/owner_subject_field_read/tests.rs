@@ -39,11 +39,13 @@ use crate::owner_store_composition::OwnerStoreRootGuardV1;
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
 use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1;
+use crate::sqlite::owner_key_destruction_support::record_key_destruction;
 use crate::sqlite::owner_store_adapters::latest_subject_field_event_id;
 use crate::sqlite::owner_subject_append::{
     append_owner_subject_data, read_owner_key_registry, OwnerAppendAuthorityV1,
     OwnerAppendCallbacksV1, OwnerSubjectAppendRequestV1,
 };
+use crate::sqlite::owner_subject_field_epoch::latest_subject_field_epoch;
 use crate::sqlite::owner_subject_seed::{OwnerSeedWriterV1, SeedAppendV1};
 use crate::subject_data_consumer::owner_write::{
     SubjectDataAppendOutcomeV1, SubjectDataOperationIdV1,
@@ -164,10 +166,14 @@ fn reopen_bound_store(directory: &tempfile::TempDir) -> TestResult<SqliteStore> 
 }
 
 fn subject_wrap(subject: EntityId) -> TestResult<SubjectKeyWrapV1> {
+    subject_wrap_at(subject, 1)
+}
+
+fn subject_wrap_at(subject: EntityId, epoch: u64) -> TestResult<SubjectKeyWrapV1> {
     Ok(SubjectKeyWrapV1::seal(
         SubjectKeyWrapParamsV1 {
             subject_id: subject,
-            epoch: 1,
+            epoch,
             rp_id: "localhost".to_owned(),
             credential_id: pattern::<16>(0x12).to_vec(),
             prf_input: pattern(0x13),
@@ -311,6 +317,32 @@ fn data_subkey(subject: EntityId) -> TestResult<SubjectSubkeyV1> {
             SubjectKeyUseV1::Data,
         )
         .map_err(|error| format!("{error:?}").into())
+}
+
+fn epoch_subkey(epoch: u64) -> TestResult<SubjectSubkeyV1> {
+    subject_wrap_at(SUBJECT, epoch)?
+        .derive_subkey(
+            &SubjectRootKeyV1::from_bytes(pattern(0x10)),
+            SubjectKeyUseV1::Data,
+        )
+        .map_err(|error| format!("{error:?}").into())
+}
+
+/// A well-formed value of the registered field sealed under data key `epoch`.
+fn epoch_payload(timeline: TimelineId, identity: KeyIdentityV1, epoch: u64) -> TestResult<Vec<u8>> {
+    let input = other_field_input(timeline, identity);
+    let header = subject_data_public_header(SUBJECT, TAG).map_err(|error| format!("{error:?}"))?;
+    let ciphertext = SubjectCiphertextV1::encrypt(
+        &epoch_subkey(epoch)?,
+        9,
+        &input,
+        &header,
+        TAG,
+        &weight_set("epoch"),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let data = SubjectDataV1::new(ciphertext).map_err(|error| format!("{error:?}"))?;
+    Ok(data.as_bytes().to_vec())
 }
 
 fn other_field_input(
@@ -1506,5 +1538,76 @@ fn an_unparsable_or_unreadable_latest_value_refuses_the_event_id() -> TestResult
         latest_id(&mut store, world.timeline, (SUBJECT, TAG))?,
         refused_field()
     );
+    closed(store)
+}
+
+fn latest_epoch(
+    store: &mut QualifiedSqliteStoreV1,
+    timeline: TimelineId,
+) -> TestResult<Result<Option<u64>, String>> {
+    let found =
+        store.guarded(|binding| latest_subject_field_epoch(binding, timeline, SUBJECT, TAG))?;
+    Ok(found.map_err(|error| error.to_string()))
+}
+
+fn installed_with_epoch(epoch: u64) -> TestResult<World> {
+    let mut seed = seed()?;
+    let timeline = seed.timeline;
+    let identity = seed.owner_identity;
+    seed.append_raw(timeline, epoch_payload(timeline, identity, epoch)?)?;
+    seed.install()
+}
+
+#[test]
+fn a_field_without_a_value_has_no_header_epoch() -> TestResult {
+    let seed = seed()?;
+    let timeline = seed.timeline;
+    let world = seed.install()?;
+    let mut store = world.open()?;
+    assert_eq!(latest_epoch(&mut store, timeline)?, Ok(None));
+    closed(store)
+}
+
+#[test]
+fn the_header_epoch_is_the_one_the_latest_value_names() -> TestResult {
+    for epoch in [2, 5] {
+        let world = installed_with_epoch(epoch)?;
+        let mut store = world.open()?;
+        assert_eq!(latest_epoch(&mut store, world.timeline)?, Ok(Some(epoch)));
+        closed(store)?;
+    }
+    Ok(())
+}
+
+fn data_key(epoch: u64) -> TestResult<KeyIdentityV1> {
+    Ok(KeyIdentityV1::new(
+        OwnerIdV1::new(subject_owner_id(SUBJECT)?)?,
+        KeyRoleV1::SubjectDataEncryption,
+        epoch,
+    ))
+}
+
+/// Whether the registry shows the key as pending and as destroyed after the record.
+fn recorded(
+    store: &mut QualifiedSqliteStoreV1,
+    identity: KeyIdentityV1,
+    finish: bool,
+) -> TestResult<(bool, bool)> {
+    store.guarded(|binding| record_key_destruction(binding, identity, finish))??;
+    let registry = read_owner_key_registry(store)?.ok_or("registry")?;
+    let pending = registry
+        .pending_destruction_requests()
+        .any(|request| request.identity == identity);
+    Ok((pending, registry.tombstone(identity).is_some()))
+}
+
+#[test]
+fn a_recorded_destruction_is_pending_and_then_destroyed_in_the_registry() -> TestResult {
+    let world = seed()?.install()?;
+    let mut store = world.open()?;
+    let identity = data_key(1)?;
+    assert_eq!(recorded(&mut store, identity, false)?, (true, false));
+    assert!(recorded(&mut store, identity, true)?.1);
+    assert!(recorded(&mut store, data_key(9)?, false).is_err());
     closed(store)
 }

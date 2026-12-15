@@ -664,7 +664,7 @@ fn every_air_gapped_case_is_unavailable_and_never_a_pass_or_fail() -> TestResult
         );
         assert_eq!(outcome.claim(), None);
     }
-    let mut runner = NonInterferenceAirGappedRunnerV1;
+    let mut runner = NonInterferenceAirGappedRunnerV1::default();
     assert_eq!(runner.mode(), ExecutionModeV1::AirGapped);
     assert_eq!(runner.prepare(NonInterferencePreparationV1::Cold), Ok(()));
     assert!(!root
