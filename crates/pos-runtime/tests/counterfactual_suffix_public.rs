@@ -49,15 +49,16 @@ use pos_core::{
     CounterfactualTickOutcomeV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,
     DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1,
     DependencyReadScopeV1, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
-    ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft,
-    EventReadBounds, EventStore, FactualCutV1, FactualDependencyErrorV1, FactualHeadV1,
-    FactualOwnerIdV1, FactualPrefixReadPortV1, ForkAppendSourceIdentityV1,
-    ForkEventClassificationV1, ForkEventOriginKindV1, ForkGenerationV1, ForkReproManifestInputV1,
-    Hash, InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1,
-    Kind, PipelineContractErrorV1, PipelineDraftBatchV1, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
-    ReplayClaimEvaluatorV1, Seq, SeqRange, SignedForkReproManifestV1, TickDependencyRecordV1,
-    Timeline, TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
+    ErasureHostErrorV1, ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1,
+    ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore,
+    FactualCutV1, FactualDependencyErrorV1, FactualHeadV1, FactualOwnerIdV1,
+    FactualPrefixReadPortV1, ForkAppendSourceIdentityV1, ForkEventClassificationV1,
+    ForkEventOriginKindV1, ForkGenerationV1, ForkReproManifestInputV1, Hash,
+    InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind,
+    PipelineContractErrorV1, PipelineDraftBatchV1, RecordedDependencyClassV1, RecordedNodeOriginV1,
+    RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1,
+    Seq, SeqRange, SignedForkReproManifestV1, TickDependencyRecordV1, Timeline, TimelineId,
+    TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1, MAX_FORK_EVENT_TYPE_BYTES_V1,
     MAX_PIPELINE_DRAFTS_PER_BATCH, MAX_PIPELINE_DRAFT_BATCH_BYTES,
 };
 use pos_crypto::key_roles::{sign_for_registered_role, SigningKeyMaterial};
@@ -5049,7 +5050,7 @@ fn lent_events(ports: &dyn CounterfactualHostPortsV1) -> TestResult<Vec<Committe
         .collect())
 }
 
-/// Admit and recompute through the lent ports, one coordinator per call.
+/// Admit through the lent ports.
 fn lend(ports: &mut dyn CounterfactualHostPortsV1, seeded: Seeded) -> TestResult<Produced> {
     let Seeded {
         plan,
@@ -5075,12 +5076,24 @@ fn lend(ports: &mut dyn CounterfactualHostPortsV1, seeded: Seeded) -> TestResult
         facts,
         receipt,
     };
+    let (run, events) = lend_suffix(ports, &fixture, &source)?;
+    Ok((receipt_key(&fixture.receipt), run, events))
+}
+
+/// Recompute the suffix through the lent ports with a fresh stager, as the
+/// direct run does, and read the committed Events.
+fn lend_suffix(
+    ports: &mut dyn CounterfactualHostPortsV1,
+    fixture: &Fixture,
+    source: &Source,
+) -> TestResult<(CounterfactualSuffixRunV1, Vec<CommittedEvent>)> {
+    let mut stager = DeclaringStager::new(source, Stager::default())?;
     let run = CounterfactualCoordinatorV1::new(&mut *ports).recompute_suffix(
-        &suffix_request(&fixture),
+        &suffix_request(fixture),
         &mut stager,
         &mut GenericForksOnlyV1,
     )?;
-    Ok((receipt_key(&fixture.receipt), run, lent_events(ports)?))
+    Ok((run, lent_events(ports)?))
 }
 
 /// Run `seeded` through the host's lending of the Fork's store.
@@ -5089,36 +5102,92 @@ fn lent_production(host: &mut ErasureExecutionHostV1, seeded: Seeded) -> TestRes
     sender.with_counterfactual_store(fork_id(), |ports| lend(ports, seeded))?
 }
 
-#[test]
-fn a_lent_memory_store_produces_what_the_direct_run_produces() -> TestResult {
-    let expected = direct_production::<MemoryStore>()?;
-    let mut store = <MemoryStore as Backend>::open()?;
-    let seeded = seed(&mut store, |_| {}, &boundary_prefix()?, CUT_SEQ)?;
-    let mut host = ErasureExecutionHostV1::recover_memory_fixture_with_authority(
-        store,
-        &ErasureCoordinatorCompositionV1::closed(),
-        ErasureRecoveryLimitsV1::compiled_maximum(),
-    )?;
-    assert_eq!(lent_production(&mut host, seeded)?, expected);
-    Ok(())
+const STORE_IDENTITY: [u8; 32] = [0x5a; 32];
+
+fn assert_same_production(lent: &Produced, expected: &Produced) {
+    assert_eq!(lent.0, expected.0);
+    assert_eq!(lent.1.result, expected.1.result);
+    assert_eq!(lent.1.checkpoints, expected.1.checkpoints);
+    assert_eq!(lent.2, expected.2);
+    assert_eq!(lent, expected);
 }
 
-#[test]
-fn a_lent_sqlite_store_produces_what_the_direct_run_produces() -> TestResult {
-    let expected = direct_production::<SqliteStore>()?;
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("lent.db");
-    let path = path.to_str().ok_or("non UTF-8 path")?;
-    let mut store = open_sqlite(path)?;
-    let seeded = seed(&mut store, |_| {}, &boundary_prefix()?, CUT_SEQ)?;
-    drop(store);
-    let mut host = ErasureExecutionHostV1::open_with_authority(
+fn open_standard_host(path: &str) -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {
+    ErasureExecutionHostV1::open_with_authority(
         StoreConfig::Sqlite {
             path: path.to_owned(),
         },
         &ErasureCoordinatorCompositionV1::closed(),
         ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+}
+
+fn open_gateway_host(path: &str) -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {
+    ErasureExecutionHostV1::open_gateway_with_authority(
+        StoreConfig::Sqlite {
+            path: path.to_owned(),
+        },
+        &ErasureCoordinatorCompositionV1::closed(),
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+}
+
+/// Seed the file-backed store at `path` and record its identity.
+fn seed_sqlite_file(path: &str) -> TestResult<Seeded> {
+    let mut store = open_sqlite(path)?;
+    let seeded = seed(&mut store, |_| {}, &boundary_prefix()?, CUT_SEQ)?;
+    ErasureInventoryPersistencePortV1::init_erasure_store_identity(
+        &mut store,
+        Hash::from_bytes(STORE_IDENTITY),
     )?;
-    assert_eq!(lent_production(&mut host, seeded)?, expected);
+    Ok(seeded)
+}
+
+/// Seed the file at `path`, reopen it under `open`, and run through the lending.
+fn lent_in_file(
+    open: fn(&str) -> Result<ErasureExecutionHostV1, ErasureHostErrorV1>,
+    path: &str,
+) -> TestResult<Produced> {
+    let seeded = seed_sqlite_file(path)?;
+    let mut host = open(path)?;
+    lent_production(&mut host, seeded)
+}
+
+fn lent_sqlite_matches_direct(
+    open: fn(&str) -> Result<ErasureExecutionHostV1, ErasureHostErrorV1>,
+) -> TestResult {
+    let expected = direct_production::<SqliteStore>()?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("lent.db");
+    let path = path.to_str().ok_or("non UTF-8 path")?;
+    assert_same_production(&lent_in_file(open, path)?, &expected);
     Ok(())
+}
+
+#[test]
+fn a_lent_memory_store_produces_what_the_direct_run_produces() -> TestResult {
+    let expected = direct_production::<MemoryStore>()?;
+    let mut store = <MemoryStore as Backend>::open()?;
+    let seeded = seed(&mut store, |_| {}, &boundary_prefix()?, CUT_SEQ)?;
+    ErasureInventoryPersistencePortV1::init_erasure_store_identity(
+        &mut store,
+        Hash::from_bytes(STORE_IDENTITY),
+    )?;
+    let mut host = ErasureExecutionHostV1::recover_memory_fixture_with_authority(
+        store,
+        &ErasureCoordinatorCompositionV1::closed(),
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    assert_same_production(&lent_production(&mut host, seeded)?, &expected);
+    Ok(())
+}
+
+#[test]
+fn a_lent_sqlite_store_produces_what_the_direct_run_produces() -> TestResult {
+    lent_sqlite_matches_direct(open_standard_host)
+}
+
+#[test]
+fn a_lent_gateway_store_produces_what_the_direct_run_produces() -> TestResult {
+    lent_sqlite_matches_direct(open_gateway_host)
 }
