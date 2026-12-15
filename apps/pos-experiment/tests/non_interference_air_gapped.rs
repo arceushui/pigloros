@@ -131,7 +131,7 @@ fn air_gapped_runner_refuses_unverified_or_non_sandbox_attempts() -> TestResult 
         extra_unexpected: 1,
     })?;
 
-    let mut unavailable = NonInterferenceAirGappedRunnerV1::unavailable();
+    let mut unavailable = NonInterferenceAirGappedRunnerV1::default();
     assert_eq!(unavailable.mode(), ExecutionModeV1::AirGapped);
     unavailable.prepare(NonInterferencePreparationV1::Cold)?;
     assert_eq!(
