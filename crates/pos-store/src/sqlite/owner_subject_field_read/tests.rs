@@ -39,6 +39,7 @@ use crate::owner_store_composition::OwnerStoreRootGuardV1;
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
 use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1;
+use crate::sqlite::owner_key_destruction_support::record_key_destruction;
 use crate::sqlite::owner_store_adapters::latest_subject_field_event_id;
 use crate::sqlite::owner_subject_append::{
     append_owner_subject_data, read_owner_key_registry, OwnerAppendAuthorityV1,
@@ -1576,4 +1577,37 @@ fn the_header_epoch_is_the_one_the_latest_value_names() -> TestResult {
         closed(store)?;
     }
     Ok(())
+}
+
+fn data_key(epoch: u64) -> TestResult<KeyIdentityV1> {
+    Ok(KeyIdentityV1::new(
+        OwnerIdV1::new(subject_owner_id(SUBJECT)?)?,
+        KeyRoleV1::SubjectDataEncryption,
+        epoch,
+    ))
+}
+
+/// Whether the registry shows the key as pending and as destroyed after the record.
+fn recorded(
+    store: &mut QualifiedSqliteStoreV1,
+    identity: KeyIdentityV1,
+    finish: bool,
+) -> TestResult<(bool, bool)> {
+    store.guarded(|binding| record_key_destruction(binding, identity, finish))??;
+    let registry = read_owner_key_registry(store)?.ok_or("registry")?;
+    let pending = registry
+        .pending_destruction_requests()
+        .any(|request| request.identity == identity);
+    Ok((pending, registry.tombstone(identity).is_some()))
+}
+
+#[test]
+fn a_recorded_destruction_is_pending_and_then_destroyed_in_the_registry() -> TestResult {
+    let world = seed()?.install()?;
+    let mut store = world.open()?;
+    let identity = data_key(1)?;
+    assert_eq!(recorded(&mut store, identity, false)?, (true, false));
+    assert!(recorded(&mut store, identity, true)?.1);
+    assert!(recorded(&mut store, data_key(9)?, false).is_err());
+    closed(store)
 }
