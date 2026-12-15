@@ -321,6 +321,8 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
         assert!(subject_holds_live_key(binding, &owner(1))?);
         assert!(subject_holds_live_key(binding, &owner(2))?);
         assert!(!subject_holds_live_key(binding, &subject)?);
+        assert_eq!(subject_active_epoch(binding, &owner(2))?, Some(1));
+        assert_eq!(subject_active_epoch(binding, &subject)?, None);
         commit_key_staging_record(binding, &subject, 4, timeline)?;
         assert_eq!(
             staged_ids(&read_key_staging_records(binding)?),
@@ -335,6 +337,7 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
         );
         register_staged_key(binding, &subject, 4, timeline, digest(7))?;
         assert!(subject_holds_live_key(binding, &subject)?);
+        assert_eq!(subject_active_epoch(binding, &subject)?, Some(4));
         assert_eq!(
             key_lifecycle(binding, &subject, 4)?,
             SubjectKeyLifecycleV1::Live(digest(7))

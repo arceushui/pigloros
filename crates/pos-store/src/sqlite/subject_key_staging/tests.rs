@@ -1028,6 +1028,29 @@ fn a_live_key_is_active_retained_or_pending_and_never_destroyed() -> TestResult 
     Ok(())
 }
 
+#[test]
+fn the_active_epoch_follows_registration_and_destruction() -> TestResult {
+    let mut store = registry_store()?;
+    let subject = owner(1);
+    assert_eq!(store.subject_active_epoch(&subject)?, None);
+
+    register_directly(&mut store, &subject, 1, 21)?;
+    assert_eq!(store.subject_active_epoch(&subject)?, Some(1));
+    assert_eq!(store.subject_active_epoch(&owner(2))?, None);
+
+    register_directly(&mut store, &subject, 2, 22)?;
+    assert_eq!(store.subject_active_epoch(&subject)?, Some(2));
+
+    let second = begin_destruction(&mut store, &subject, 2, 22)?;
+    assert_eq!(store.subject_active_epoch(&subject)?, None, "pending");
+    store.complete_key_registry_destruction(second, deletion_receipt(&second))?;
+    assert_eq!(store.subject_active_epoch(&subject)?, None, "destroyed");
+
+    assert_refused(&store.subject_active_epoch("owner-a"));
+    assert_refused(&SqliteStore::open_in_memory()?.subject_active_epoch(&subject));
+    Ok(())
+}
+
 fn none_pending() -> PendingKeyDestructionsV1 {
     PendingKeyDestructionsV1 {
         subject_keys: Vec::new(),

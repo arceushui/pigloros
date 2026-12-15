@@ -204,3 +204,18 @@ fn rotation_needs_an_active_key() {
     assert_eq!(rotatable(false, false, true), RETRY);
     assert_eq!(rotatable(false, true, true), RETRY);
 }
+
+#[test]
+fn the_active_epoch_is_the_registered_active_data_key() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let request = fixture.request(Command::Rotate, None);
+    let found = Session::with(&mut fixture.env(), &request, |_, session| {
+        active_epoch(session, fixture.subject)
+    });
+    assert_eq!(found, Ok(1));
+    let stranger = Session::with(&mut fixture.env(), &request, |_, session| {
+        active_epoch(session, EntityId::new())
+    });
+    assert_eq!(stranger, Err(CliError::RegistryRefused));
+    Ok(())
+}

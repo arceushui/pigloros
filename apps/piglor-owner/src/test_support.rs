@@ -4,10 +4,12 @@
 //! environment's software authenticator keeps its credentials from one
 //! ceremony to the next.
 
+use std::cell::Cell;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -25,12 +27,15 @@ use pos_owner_ctap::{
     CtapAuthenticator, Drbg, MemoryHid, Notice, PinBuffer, PinPrompt, SoftAuthenticator,
 };
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
+use pos_store::sqlite::owner_store_adapters::read_key_staging_records;
+use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 use pos_store::sqlite::SqliteStore;
 use zeroize::Zeroizing;
 
 use crate::command::{Command, Request};
 use crate::env::{read_bounded, Env, TerminalIo};
 use crate::error::CliError;
+use crate::session::Session;
 
 /// The result type of the command tests.
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -154,6 +159,9 @@ pub struct SoftEnv {
     pub terminal_output: Arc<Mutex<Vec<u8>>>,
     /// Whether a command discarded the terminal's unread input.
     pub terminal_discarded: Arc<AtomicBool>,
+    /// What runs each time the command opens the authenticator, which it does
+    /// after it checked the subject's standing and before it registers a key.
+    pub before_authenticator: Option<Box<dyn FnMut()>>,
 }
 
 impl SoftEnv {
@@ -177,7 +185,32 @@ impl SoftEnv {
             terminal: None,
             terminal_output: Arc::new(Mutex::new(Vec::new())),
             terminal_discarded: Arc::new(AtomicBool::new(false)),
+            before_authenticator: None,
         }
+    }
+
+    /// This environment with `change` applied once to the store at `store`,
+    /// through a second handle, just before the authenticator opens, as a
+    /// concurrent writer would. The flag tells whether the change applied.
+    #[must_use]
+    pub fn racing(
+        mut self,
+        store: PathBuf,
+        change: impl FnOnce(&mut SqliteStore) -> TestResult + 'static,
+    ) -> (Self, Rc<Cell<bool>>) {
+        let applied = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&applied);
+        let mut change = Some(change);
+        self.before_authenticator = Some(Box::new(move || {
+            if let Some(change) = change.take() {
+                flag.set(
+                    open_attached(&store)
+                        .and_then(|mut handle| change(&mut handle))
+                        .is_ok(),
+                );
+            }
+        }));
+        (self, applied)
     }
 }
 
@@ -230,6 +263,9 @@ impl Env for SoftEnv {
     }
 
     fn authenticator(&mut self) -> Result<Self::Port, CliError> {
+        if let Some(hook) = self.before_authenticator.as_mut() {
+            hook();
+        }
         let exhausted = self.authenticators_left == Some(0);
         self.authenticators_left = self.authenticators_left.map(|left| left.saturating_sub(1));
         if self.failure == Some(Failure::Authenticator) || exhausted {
@@ -555,4 +591,37 @@ impl Installed {
             tag: tag.map(str::to_owned),
         }
     }
+}
+
+/// How many P3a staging records the installed store holds.
+///
+/// # Errors
+/// Returns `RegistryRefused` when the store cannot be read.
+pub fn staging_records(fixture: &Installed) -> Result<usize, CliError> {
+    let request = fixture.request(Command::Enroll, None);
+    Session::with(&mut fixture.env(), &request, |_, session| {
+        session
+            .root()
+            .seams()
+            .store
+            .guarded(read_key_staging_records)
+            .ok()
+            .and_then(Result::ok)
+            .map(|records| records.len())
+            .ok_or(CliError::RegistryRefused)
+    })
+}
+
+/// The key registry of the installed store.
+///
+/// # Errors
+/// Returns `RegistryRefused` when the registry cannot be read.
+pub fn registry_snapshot(fixture: &Installed) -> Result<KeyRegistryStateV1, CliError> {
+    let request = fixture.request(Command::Enroll, None);
+    Session::with(&mut fixture.env(), &request, |_, session| {
+        read_owner_key_registry(session.root().seams().store)
+            .ok()
+            .flatten()
+            .ok_or(CliError::RegistryRefused)
+    })
 }

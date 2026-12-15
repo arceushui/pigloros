@@ -34,6 +34,8 @@ type Bridge = OwnerBridge<FakeHost, FakeRandom, FakeClock>;
 const MAIN: &str = "store.db";
 const FIRST: [u8; 2] = [0x80, 0x81];
 const SECOND: [u8; 2] = [0x82, 0x83];
+const THIRD: [u8; 2] = [0x84, 0x85];
+const ROTATE: Enrollment = Enrollment::Rotation { active_epoch: 1 };
 const REGISTRY: BridgeError = BridgeError::Owner(OwnerError::new(OwnerErrorKind::Registry));
 const WRAP: BridgeError = BridgeError::Owner(OwnerError::new(OwnerErrorKind::Wrap));
 
@@ -188,10 +190,25 @@ fn an_enrollment_takes_the_next_epoch_and_stores_its_artifacts() -> TestResult {
         assert_eq!(fixture.artifacts(), 0);
         assert_eq!(enroll(seams, (subject, Enrollment::First), &FIRST), Ok(()));
         assert_eq!(fixture.artifacts(), 2);
-        assert_eq!(
-            enroll(seams, (subject, Enrollment::Additional), &SECOND),
-            Ok(())
-        );
+        assert_eq!(enroll(seams, (subject, ROTATE), &SECOND), Ok(()));
+        assert_eq!(fixture.artifacts(), 4);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_rotation_of_an_epoch_that_is_not_active_is_refused() -> TestResult {
+    let fixture = Fixture::new()?;
+    let subject = fixture.subject_id();
+    with_root(&fixture, |seams| {
+        let stale = Enrollment::Rotation { active_epoch: 2 };
+        assert_eq!(enroll(seams, (subject, stale), &FIRST), Err(REGISTRY));
+        assert_eq!(fixture.artifacts(), 0);
+        assert_eq!(enroll(seams, (subject, Enrollment::First), &FIRST), Ok(()));
+        assert_eq!(enroll(seams, (subject, stale), &SECOND), Err(REGISTRY));
+        assert_eq!(fixture.artifacts(), 2);
+        assert_eq!(enroll(seams, (subject, ROTATE), &SECOND), Ok(()));
+        assert_eq!(enroll(seams, (subject, ROTATE), &THIRD), Err(REGISTRY));
         assert_eq!(fixture.artifacts(), 4);
         Ok(())
     })
@@ -209,10 +226,7 @@ fn a_first_enrollment_of_an_enrolled_subject_is_refused_and_leaves_its_key() -> 
             Err(REGISTRY)
         );
         assert_eq!(fixture.artifacts(), 2);
-        assert_eq!(
-            enroll(seams, (subject, Enrollment::Additional), &SECOND),
-            Ok(())
-        );
+        assert_eq!(enroll(seams, (subject, ROTATE), &SECOND), Ok(()));
         assert_eq!(fixture.artifacts(), 4);
         Ok(())
     })

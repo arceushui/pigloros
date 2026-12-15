@@ -874,15 +874,37 @@ impl SqliteStore {
     /// transaction sees the same registry that the registration writes.
     ///
     /// # Errors
-    /// Fails closed, with a fixed message, for an `owner_id` that is not an
-    /// ADR-091 subject owner, an absent or unreadable registry, and a stale
-    /// inventory data version.
+    /// Fails closed, with a fixed message, for an `owner_id` that is not a
+    /// subject owner, an absent or unreadable registry, and a stale inventory
+    /// data version.
     pub fn subject_holds_live_key(&self, owner_id: &str) -> Result<bool, CoreError> {
         subject_owner(owner_id).and_then(|owner| {
             self.read_snapshot(|store| {
                 store
                     .available_subject_registry()
                     .map(|registry| holds_live_key(&registry, owner))
+            })
+        })
+    }
+
+    /// The epoch of the active `SubjectDataEncryption` key of `owner_id`, or
+    /// `None` when the owner has no active key.
+    ///
+    /// One read of the registry, inside a read snapshot (or the caller's
+    /// active shared-store transaction).
+    ///
+    /// # Errors
+    /// Fails closed, with a fixed message, for an `owner_id` that is not a
+    /// subject owner, an absent or unreadable registry, and a stale inventory
+    /// data version.
+    pub fn subject_active_epoch(&self, owner_id: &str) -> Result<Option<u64>, CoreError> {
+        subject_owner(owner_id).and_then(|owner| {
+            self.read_snapshot(|store| {
+                store.available_subject_registry().map(|registry| {
+                    registry
+                        .active_key(&owner, KeyRoleV1::SubjectDataEncryption)
+                        .map(|record| record.identity.epoch)
+                })
             })
         })
     }

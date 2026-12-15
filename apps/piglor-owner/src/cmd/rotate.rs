@@ -1,6 +1,7 @@
 //! The `rotate` command.
 
-use pos_owner_adapter::ceremony::{enroll_subject, Enrollment};
+use pos_owner_adapter::ceremony::enroll_subject;
+use pos_owner_adapter::stores::Enrollment;
 
 use crate::command::Request;
 use crate::confirm::confirm_subject;
@@ -27,12 +28,13 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
         subject::root_timeline(session, request.subject)?;
         let standing = subject::standing(session, request.subject);
         standing.require_active()?;
+        let active_epoch = subject::active_epoch(session, request.subject)?;
         confirm_subject(env, request)?;
         let mut seams = session.root().seams();
         enroll_subject(
             &mut seams,
             request.subject_id(),
-            Enrollment::Additional,
+            Enrollment::Rotation { active_epoch },
             env.random(),
             || host::bridge(env),
         )

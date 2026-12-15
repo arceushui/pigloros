@@ -10,24 +10,14 @@ use pos_owner_bridge_codec::SubjectId;
 
 use crate::enrollment::OwnerEnrollmentAdapter;
 use crate::root::OwnerRootSeamsV1;
-use crate::stores::QualifiedOwnerStores;
+use crate::stores::{Enrollment, QualifiedOwnerStores};
 use crate::unlock::{OwnerUnlockAdapter, SubjectKeyringEntry};
-
-/// Which enrollment a ceremony registers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Enrollment {
-    /// The subject's first key: the registration refuses while the owner holds
-    /// an active, retained or pending key.
-    First,
-    /// A further key of an enrolled subject.
-    Additional,
-}
 
 /// Enroll `subject` through a ceremony bridge from `bridge`.
 ///
-/// The enrollment is opened first, and `bridge` runs only when it opened. A
-/// [`Enrollment::First`] registration refuses inside its own transaction when
-/// the owner already holds a live key.
+/// The enrollment is opened first, and `bridge` runs only when it opened. The
+/// registration refuses inside its own transaction unless the owner's keys
+/// still have the standing that `enrollment` requires.
 ///
 /// # Errors
 /// Returns the refusal of opening the enrollment, of building the bridge or of
@@ -50,10 +40,7 @@ where
         seams.lock,
         subject,
         None,
-        match enrollment {
-            Enrollment::First => QualifiedOwnerStores::first_enrollment(&mut *seams.store),
-            Enrollment::Additional => QualifiedOwnerStores::new(&mut *seams.store),
-        },
+        QualifiedOwnerStores::for_enrollment(&mut *seams.store, enrollment),
         random,
     )?;
     let context = adapter.context().clone();

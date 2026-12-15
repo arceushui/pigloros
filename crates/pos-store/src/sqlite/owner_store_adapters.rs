@@ -350,6 +350,18 @@ pub fn subject_holds_live_key(
     binding.store().subject_holds_live_key(owner_id)
 }
 
+/// The epoch of the owner's active subject key, if it has one.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner, an absent
+/// registry or a failed read.
+pub fn subject_active_epoch(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+) -> Result<Option<u64>, CoreError> {
+    binding.store().subject_active_epoch(owner_id)
+}
+
 /// The root fingerprint of a registered, live subject key.
 ///
 /// # Errors

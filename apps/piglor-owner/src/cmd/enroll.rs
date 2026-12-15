@@ -1,6 +1,7 @@
 //! The `enroll` command.
 
-use pos_owner_adapter::ceremony::{enroll_subject, Enrollment};
+use pos_owner_adapter::ceremony::enroll_subject;
+use pos_owner_adapter::stores::Enrollment;
 use pos_store::sqlite::owner_store_adapters::owner_signing_identity_registered;
 
 use crate::command::Request;
