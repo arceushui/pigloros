@@ -2,12 +2,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use pos_core::{Hash, KeyIdentityV1, KeyRoleV1, OwnerIdV1};
+use pos_core::{Hash, KeyIdentityV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1};
+use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 
 use super::*;
 use crate::command::Command;
 use crate::subject::Standing;
-use crate::test_support::{registry_snapshot, Installed, SoftEnv, TestResult};
+use crate::test_support::{Installed, SoftEnv, TestResult};
 
 const PROMPT: &[u8] = b"Type the subject ID to confirm: ";
 const FENCE_INSERT: &str = "INSERT INTO erasure_fence_rows \
@@ -76,6 +77,16 @@ fn standing_of(fixture: &Installed) -> Result<Standing, CliError> {
     let request = fixture.request(Command::Destroy, None);
     Session::with(&mut fixture.env(), &request, |_, session| {
         Ok(subject::standing(session, fixture.subject))
+    })
+}
+
+fn registry_snapshot(fixture: &Installed) -> Result<KeyRegistryStateV1, CliError> {
+    let request = fixture.request(Command::Destroy, None);
+    Session::with(&mut fixture.env(), &request, |_, session| {
+        read_owner_key_registry(session.root().seams().store)
+            .ok()
+            .flatten()
+            .ok_or(CliError::RegistryRefused)
     })
 }
 
