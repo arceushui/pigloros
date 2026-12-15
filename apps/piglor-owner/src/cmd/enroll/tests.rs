@@ -286,22 +286,16 @@ fn request_of(fixture: &Installed, epoch: u8) -> TestResult<KeyDestructionReques
     ))
 }
 
-fn register(registry: &mut KeyRegistryStateV1, fixture: &Installed, epoch: u8) -> TestResult {
-    let q = request_of(fixture, epoch)?;
-    let r = KeyRegistrationV1::new(q.identity, q.expected_material_digest, None);
-    registry.register_key(r)?;
-    Ok(())
-}
-
-fn begin(registry: &mut KeyRegistryStateV1, fixture: &Installed, epoch: u8) -> TestResult {
-    registry.begin_key_destruction(request_of(fixture, epoch)?)?;
-    Ok(())
-}
-
-fn destroy(registry: &mut KeyRegistryStateV1, fixture: &Installed, epoch: u8) -> TestResult {
-    let q = request_of(fixture, epoch)?;
-    registry.begin_key_destruction(q)?;
-    registry.complete_key_destruction(q, deletion_receipt(&q))?;
+fn register_all(
+    registry: &mut KeyRegistryStateV1,
+    fixture: &Installed,
+    epochs: &[u8],
+) -> TestResult {
+    for epoch in epochs {
+        let q = request_of(fixture, *epoch)?;
+        let r = KeyRegistrationV1::new(q.identity, q.expected_material_digest, None);
+        registry.register_key(r)?;
+    }
     Ok(())
 }
 
@@ -315,15 +309,11 @@ fn edit(
     Ok(())
 }
 
-fn seeded(
-    change: impl FnOnce(&mut KeyRegistryStateV1, &Installed) -> TestResult,
-) -> TestResult<Installed> {
+fn seeded_store(epochs: &[u8]) -> TestResult<(Installed, SqliteStore)> {
     let fixture = Installed::uninstalled()?;
     let mut store = open_attached(&fixture.store_path())?;
-    edit(&mut store, |registry| change(registry, &fixture))?;
-    drop(store);
-    fixture.install()?;
-    Ok(fixture)
+    edit(&mut store, |r| register_all(r, &fixture, epochs))?;
+    Ok((fixture, store))
 }
 
 fn corrupt_registry(fixture: &Installed) -> TestResult {
@@ -333,13 +323,13 @@ fn corrupt_registry(fixture: &Installed) -> TestResult {
 }
 
 #[test]
-fn an_unreadable_registry_refuses_the_enrollment_with_no_effect() -> TestResult {
+fn an_unreadable_registry_refuses_at_startup_with_no_effect() -> TestResult {
     let fixture = Installed::new()?;
     corrupt_registry(&fixture)?;
     let before = snapshot(&fixture)?;
     assert_eq!(
         enroll(&fixture, &mut fixture.env()),
-        Err(CliError::RegistryRefused)
+        Err(CliError::InterfaceUnavailable)
     );
     assert!(before.0.is_empty());
     assert_eq!(snapshot(&fixture)?, before);
@@ -348,10 +338,10 @@ fn an_unreadable_registry_refuses_the_enrollment_with_no_effect() -> TestResult 
 
 #[test]
 fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestResult {
-    let fixture = seeded(|registry, fixture| {
-        register(registry, fixture, 1)?;
-        begin(registry, fixture, 1)
-    })?;
+    let (fixture, mut store) = seeded_store(&[1])?;
+    store.begin_key_registry_destruction(request_of(&fixture, 1)?)?;
+    drop(store);
+    fixture.install()?;
     let before = snapshot(&fixture)?;
     assert_eq!(
         enroll(&fixture, &mut fixture.env()),
@@ -364,11 +354,12 @@ fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestRes
 
 #[test]
 fn a_subject_with_only_a_retained_key_is_already_enrolled() -> TestResult {
-    let fixture = seeded(|registry, fixture| {
-        register(registry, fixture, 1)?;
-        register(registry, fixture, 2)?;
-        destroy(registry, fixture, 2)
-    })?;
+    let (fixture, mut store) = seeded_store(&[1, 2])?;
+    let request = request_of(&fixture, 2)?;
+    store.begin_key_registry_destruction(request)?;
+    store.complete_key_registry_destruction(request, deletion_receipt(&request))?;
+    drop(store);
+    fixture.install()?;
     let before = snapshot(&fixture)?;
     assert_eq!(
         enroll(&fixture, &mut fixture.env()),
