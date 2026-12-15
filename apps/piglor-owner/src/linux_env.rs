@@ -13,10 +13,10 @@ use pos_owner_bridge::{OsRandom, SystemClock};
 use pos_owner_ctap::hidraw::{DEV_DIR, SYSFS_HIDRAW};
 use pos_owner_ctap::{harden_process, CtapAuthenticator, HidrawTransport, TtyPrompt};
 use rustix::fs::OFlags;
-use rustix::termios::isatty;
+use rustix::termios::{isatty, tcflush, QueueSelector};
 use zeroize::Zeroizing;
 
-use crate::env::{read_bounded, Env};
+use crate::env::{read_bounded, Env, TerminalIo};
 use crate::error::CliError;
 
 const TTY: &str = "/dev/tty";
@@ -62,12 +62,27 @@ impl LinuxEnv {
             home,
         }
     }
+
+    fn open_tty(&self) -> io::Result<File> {
+        File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(OFlags::NOCTTY.bits().cast_signed())
+            .open(&self.tty)
+    }
+}
+
+impl TerminalIo for File {
+    fn discard_input(&mut self) {
+        tcflush(&*self, QueueSelector::IFlush).ok();
+    }
 }
 
 impl Env for LinuxEnv {
     type Port = CtapAuthenticator<HidrawTransport, TtyPrompt, OsRandom>;
     type Clock = SystemClock;
     type Random = OsRandom;
+    type Terminal = File;
 
     fn harden(&mut self) -> Result<(), CliError> {
         harden_process().or(Err(CliError::HardeningFailed))
@@ -107,11 +122,8 @@ impl Env for LinuxEnv {
     fn authenticator(&mut self) -> Result<Self::Port, CliError> {
         let transport = HidrawTransport::open_in(&self.sysfs, &self.dev)
             .or(Err(CliError::AuthenticatorUnavailable))?;
-        let prompt = File::options()
-            .read(true)
-            .write(true)
-            .custom_flags(OFlags::NOCTTY.bits().cast_signed())
-            .open(&self.tty)
+        let prompt = self
+            .open_tty()
             .or(Err(CliError::AuthenticatorUnavailable))
             .and_then(|file| {
                 TtyPrompt::new(OwnedFd::from(file)).or(Err(CliError::AuthenticatorUnavailable))
@@ -125,6 +137,10 @@ impl Env for LinuxEnv {
 
     fn random(&mut self) -> Self::Random {
         OsRandom
+    }
+
+    fn terminal(&mut self) -> Result<Self::Terminal, CliError> {
+        self.open_tty().or(Err(CliError::InterfaceUnavailable))
     }
 }
 

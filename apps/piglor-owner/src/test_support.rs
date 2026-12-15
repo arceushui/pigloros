@@ -5,10 +5,11 @@
 //! ceremony to the next.
 
 use std::fs::{self, DirBuilder, Permissions};
+use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use pos_core::{
@@ -28,7 +29,7 @@ use pos_store::sqlite::SqliteStore;
 use zeroize::Zeroizing;
 
 use crate::command::{Command, Request};
-use crate::env::{read_bounded, Env};
+use crate::env::{read_bounded, Env, TerminalIo};
 use crate::error::CliError;
 
 /// The result type of the command tests.
@@ -74,6 +75,42 @@ pub fn software_device(clock: &FakeClock) -> MemoryHid {
     )
 }
 
+/// The terminal of the fixture environment: scripted input, and an output
+/// that the environment keeps.
+pub struct SoftTerminal {
+    input: Cursor<Vec<u8>>,
+    output: Arc<Mutex<Vec<u8>>>,
+    discarded: Arc<AtomicBool>,
+}
+
+impl TerminalIo for SoftTerminal {
+    fn discard_input(&mut self) {
+        self.discarded.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Read for SoftTerminal {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.input.read(buffer)
+    }
+}
+
+impl Write for SoftTerminal {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.output
+            .lock()
+            .map_err(|_| io::Error::other("terminal output poisoned"))
+            .map(|mut output| {
+                output.extend_from_slice(bytes);
+                bytes.len()
+            })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A step of the fixture environment that can be made to fail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
@@ -111,6 +148,12 @@ pub struct SoftEnv {
     pub device: MemoryHid,
     /// The seed of the randomness the environment hands out.
     pub seed: u64,
+    /// What the terminal holds to be read, or none for a machine without one.
+    pub terminal: Option<Vec<u8>>,
+    /// What the commands wrote to the terminal.
+    pub terminal_output: Arc<Mutex<Vec<u8>>>,
+    /// Whether a command discarded the terminal's unread input.
+    pub terminal_discarded: Arc<AtomicBool>,
 }
 
 impl SoftEnv {
@@ -131,6 +174,9 @@ impl SoftEnv {
             device: software_device(&clock),
             clock,
             seed: NEXT_SEED.fetch_add(1, Ordering::Relaxed),
+            terminal: None,
+            terminal_output: Arc::new(Mutex::new(Vec::new())),
+            terminal_discarded: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -145,6 +191,7 @@ impl Env for SoftEnv {
     type Port = SoftPort;
     type Clock = FakeClock;
     type Random = FakeRandom;
+    type Terminal = SoftTerminal;
 
     fn harden(&mut self) -> Result<(), CliError> {
         if self.failure == Some(Failure::Harden) {
@@ -201,6 +248,17 @@ impl Env for SoftEnv {
 
     fn random(&mut self) -> Self::Random {
         FakeRandom::seeded(self.seed)
+    }
+
+    fn terminal(&mut self) -> Result<Self::Terminal, CliError> {
+        self.terminal
+            .clone()
+            .map(|input| SoftTerminal {
+                input: Cursor::new(input),
+                output: Arc::clone(&self.terminal_output),
+                discarded: Arc::clone(&self.terminal_discarded),
+            })
+            .ok_or(CliError::InterfaceUnavailable)
     }
 }
 

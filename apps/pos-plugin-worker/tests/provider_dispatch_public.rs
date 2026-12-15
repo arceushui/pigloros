@@ -8,8 +8,9 @@
 //! the adapter's exact `FixtureExecutorV1` declaration, and executes each dispatched case
 //! through the EAI1/EAO1 byte codec of the Plugin conformance adapter: every pass launches a
 //! fresh `pos-plugin-worker` process. The evaluator's CNR1 report is the verifier verdict.
-//! Local and Air-Gapped runs provide engineering evidence; they do not establish
-//! kernel-isolated Air-Gapped execution.
+//! These in-process Local and Air-Gapped runs verify oracle and failure-code parity on the
+//! Local-relaxation path against the checked-in hosted Sandbox Provider dev/test expected records;
+//! kernel-isolated hosted execution is verified in the dual-architecture QEMU TCG lane.
 //!
 //! A family's evidence-status record is `executed` exactly when its case passes in both runs;
 //! the record then names each run's outcome and its actual output digest or failure code, and
@@ -265,7 +266,7 @@ fn wanted_record(family: &RealFamilyMembers, name: &str, runs: &[(&str, &CaseOut
         .collect();
     base(
         "executed",
-        json!({"evidence": "local-relaxation", "modes": modes}),
+        json!({"evidence": "hosted-sandbox-dev-test", "modes": modes}),
     )
 }
 

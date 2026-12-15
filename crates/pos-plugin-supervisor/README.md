@@ -21,7 +21,8 @@ is `Refused`, and nothing else in the record says it was verified.
 
 The EAI1/EAO1 subject adapter is `apps/pos-plugin-conformance-adapter`.
 
-Results are Local-relaxation engineering evidence, not hosted conformance.
+Hosted execution runs under the Sandbox Provider in the dual-architecture QEMU TCG dev/test lane;
+in-process test runs remain Local-relaxation engineering evidence.
 
 The adapter reads one EAI1 attempt, runs the payload's sub-cases through this crate's supervisor
 and the real `pos-plugin-worker`, and writes one EAO1 observation. Its README describes the wire

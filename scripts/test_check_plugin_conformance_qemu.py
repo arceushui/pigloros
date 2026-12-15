@@ -50,6 +50,9 @@ BINARY_DIGESTS = (
     f"{'1' * 64}  /nix/store/abc-ddi/adapter\n"
     f"{'2' * 64}  /nix/store/abc-ddi/pos-plugin-worker\n"
 )
+HOSTED_REPORT_TSV = "".join(
+    f"plugin-conformance-{family}\tpass\t{'c' * 64}\n" for family in checker.PLUGIN_FAMILIES
+)
 
 
 def write_valid_tree(root: pathlib.Path, arch: str = "x86_64") -> None:
@@ -112,6 +115,9 @@ def write_valid_tree(root: pathlib.Path, arch: str = "x86_64") -> None:
     (guest / "adapter-phdrs.txt").write_text(STATIC_PHDRS, encoding="utf-8")
     (guest / "worker-phdrs.txt").write_text(STATIC_PHDRS, encoding="utf-8")
     (guest / "binary-sha256.txt").write_text(BINARY_DIGESTS, encoding="utf-8")
+    for mode in ("local", "air-gapped"):
+        (guest / f"report-{mode}.tsv").write_text(HOSTED_REPORT_TSV, encoding="utf-8")
+        (guest / f"wall-ms-{mode}").write_text("1234\n", encoding="utf-8")
 
 
 class PluginConformanceQemuCheckerTests(unittest.TestCase):
@@ -315,6 +321,40 @@ class PluginConformanceQemuCheckerTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(checker.EvidenceError, "do not match"):
+                checker.check_evidence(root, "x86_64")
+
+    def test_rejects_bad_hosted_report_or_wall_time(self) -> None:
+        bad_walls = ("not-a-number\n", "²\n", "0\n", "-5\n")
+        for wall in bad_walls:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                write_valid_tree(root)
+                (root / "guest" / "wall-ms-local").write_text(wall, encoding="utf-8")
+                with self.assertRaisesRegex(checker.EvidenceError, "wall-ms-local"):
+                    checker.check_evidence(root, "x86_64")
+
+        bad_reports = [
+            (HOSTED_REPORT_TSV.replace("\tpass\t", "\tfail\t", 1), "did not pass"),
+            ("plugin-conformance-positive\tpass\t" + "c" * 64 + "\n", "missing expected families"),
+            (HOSTED_REPORT_TSV.replace("c" * 64, "   ", 1), "invalid observed value"),
+            (HOSTED_REPORT_TSV.replace("c" * 64, "0" * 64, 1), "invalid observed value"),
+            ("bad-row-without-tabs\n", "malformed report-local.tsv"),
+            (HOSTED_REPORT_TSV + "plugin-conformance-positive\tpass\t" + "c" * 64 + "\n", "duplicate case"),
+            (HOSTED_REPORT_TSV.replace("plugin-conformance-positive", "plugin-conformance-unknown"), "missing expected families"),
+        ]
+        for content, pattern in bad_reports:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                write_valid_tree(root)
+                (root / "guest" / "report-local.tsv").write_text(content, encoding="utf-8")
+                with self.assertRaisesRegex(checker.EvidenceError, pattern):
+                    checker.check_evidence(root, "x86_64")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_valid_tree(root)
+            (root / "guest" / "report-air-gapped.tsv").unlink()
+            with self.assertRaisesRegex(checker.EvidenceError, "missing or unreadable"):
                 checker.check_evidence(root, "x86_64")
 
 
