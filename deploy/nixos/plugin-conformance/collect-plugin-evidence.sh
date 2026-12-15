@@ -7,11 +7,38 @@ mkdir -p "${out}"
 
 smoke_img="/run/plugin-conformance-smoke.raw"
 smoke_root="/run/plugin-conformance-smoke-root"
-cleanup_smoke() {
+_active_work=""
+_active_stage_pid=""
+_active_selector_pid=""
+_collector_done=0
+
+stop_active_runtime() {
+  if [[ -n ${_active_selector_pid} ]]; then
+    kill -TERM "${_active_selector_pid}" 2>/dev/null || true
+    wait "${_active_selector_pid}" 2>/dev/null || true
+    _active_selector_pid=""
+  fi
+  systemctl stop 'pigloros-provider-runtime-*.service' 'pigloros-provider-recovery-*.service' 2>/dev/null || true
+  if [[ -n ${_active_stage_pid} ]]; then
+    kill -TERM "${_active_stage_pid}" 2>/dev/null || true
+    wait "${_active_stage_pid}" 2>/dev/null || true
+    _active_stage_pid=""
+  fi
+  if [[ -n ${_active_work} ]]; then
+    rm -rf -- "${_active_work}" || true
+    _active_work=""
+  fi
   systemd-dissect --umount "${smoke_root}" 2>/dev/null || true
   rm -rf -- "${smoke_root}" "${smoke_img}" || true
 }
-trap cleanup_smoke EXIT
+
+on_exit() {
+  stop_active_runtime
+  if [[ ${_collector_done} -ne 1 ]]; then
+    printf 'failed\n' >"${out}/status" || true
+  fi
+}
+trap on_exit EXIT
 
 uname -m >"${out}/arch"
 uname -r >"${out}/kernel-release"
@@ -63,12 +90,134 @@ systemd-run \
   --property="RootDirectory=${smoke_root}" \
   /adapter </dev/null >"${out}/smoke-stdout" 2>"${out}/smoke-stderr" || unit_status=$?
 
+systemd-dissect --umount "${smoke_root}"
+rm -rf -- "${smoke_root}" "${smoke_img}"
+
 printf '%s\n' "${unit_status}" >"${out}/smoke-exit-code"
 if [[ ${unit_status} -ne 2 ]]; then
   printf 'unexpected /adapter smoke exit code: %s\n' "${unit_status}" >&2
   cat "${out}/smoke-stderr" >&2 || true
-  printf 'failed\n' >"${out}/status"
   exit 1
 fi
 
+run_hosted_mode() {
+  local mode_name="$1" mode_code="$2"
+  local fifo exports since start_ms end_ms wall_ms eval_status=0 waited=0 first_line=""
+  _active_work="$(mktemp -d)"
+  fifo="${_active_work}/stage.fifo"
+  exports="${_active_work}/exports"
+  mkdir -p "${exports}"
+  mkfifo -m 0600 "${fifo}"
+
+  systemctl stop 'pigloros-provider-runtime-*.service' 'pigloros-provider-recovery-*.service' 2>/dev/null || true
+  rm -rf -- /var/lib/pigloros /run/pigloros/sandbox \
+    /run/pigloros/provider-execute.sock /run/pigloros/provider-control.sock \
+    /run/pigloros/sandbox-provider.sock /run/pigloros/sandbox-selector-admin.sock \
+    /run/pigloros/sandbox-selector-recovery
+  install -d -m 0700 /run/pigloros /run/pigloros/sandbox \
+    /run/pigloros/sandbox/registry /run/pigloros/sandbox/attempts
+
+  "${PIGLOR_CONFORMANCE_DRIVER}" plugin-stage \
+    "${PIGLOR_PLUGIN_DDI}/plugin-conformance.raw" \
+    "${PIGLOR_PLUGIN_DDI}/plugin-conformance.der" \
+    "$(cat "${PIGLOR_PLUGIN_DDI}/plugin-conformance.description")" \
+    "${PIGLOR_PLUGIN_DDI}/adapter" \
+    "${PIGLOR_SPI1}" \
+    "runtime-attestation.ed25519" \
+    "${PIGLOR_SANDBOXD}" \
+    "${PIGLOR_EVALUATOR}" \
+    "${PIGLOR_FIXTURES}" \
+    "${mode_code}" \
+    "${exports}" \
+    <"${fifo}" >"${_active_work}/stage.out" 2>"${out}/stage-${mode_name}.stderr" &
+  _active_stage_pid=$!
+  exec {stage_fd}>"${fifo}"
+
+  waited=0
+  while [[ ! -s "${_active_work}/stage.out" ]] && kill -0 "${_active_stage_pid}" 2>/dev/null && ((waited < 60)); do
+    sleep 0.5
+    waited=$((waited + 1))
+  done
+  first_line="$(head -n 1 "${_active_work}/stage.out" 2>/dev/null || true)"
+  if [[ ${first_line} != staged$'\t'* ]]; then
+    printf 'staging failed for %s\n' "${mode_name}" >&2
+    exec {stage_fd}>&-
+    return 1
+  fi
+
+  since="$(date +%s.%6N)"
+  "${PIGLOR_ROOT_SELECTOR}" >"${out}/selector-${mode_name}.stdout" 2>"${out}/selector-${mode_name}.stderr" &
+  _active_selector_pid=$!
+
+  waited=0
+  while [[ ! -S /run/pigloros/sandbox-provider.sock ]] && kill -0 "${_active_selector_pid}" 2>/dev/null && ((waited < 120)); do
+    sleep 0.5
+    waited=$((waited + 1))
+  done
+  if [[ ! -S /run/pigloros/sandbox-provider.sock ]]; then
+    printf 'pos-root-selector socket did not appear for %s\n' "${mode_name}" >&2
+    exec {stage_fd}>&-
+    return 1
+  fi
+
+  # Wait for pos-sandboxd restart reconciliation to transition Starting -> Open.
+  waited=0
+  while kill -0 "${_active_selector_pid}" 2>/dev/null && ((waited < 120)); do
+    if journalctl --boot --since="@${since}" --no-pager 2>/dev/null | grep -F 'pos-sandboxd: restart reconciliation finished' >/dev/null; then
+      break
+    fi
+    sleep 0.5
+    waited=$((waited + 1))
+  done
+  if ! journalctl --boot --since="@${since}" --no-pager 2>/dev/null | grep -F 'pos-sandboxd: restart reconciliation finished' >/dev/null; then
+    printf 'pos-sandboxd did not finish reconciliation for %s\n' "${mode_name}" >&2
+    exec {stage_fd}>&-
+    return 1
+  fi
+
+  start_ms="$(date +%s%3N)"
+  "${PIGLOR_EVALUATOR}" \
+    --request "${exports}/request.cbor" \
+    --bundle "${exports}/archive.cbor" \
+    --trust-policy "${exports}/trust-policy.cbor" \
+    --trust-policy-operator-key "$(cat "${exports}/operator-key.hex")" \
+    --executor-declarations "${exports}/executors.cbor" \
+    --evaluator-source "${exports}/source/pigloros-source.tar.gz" \
+    --evaluator-provenance "${exports}/provenance.json" \
+    --declaration-digest "2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f" \
+    --shared-code-audit-digest "4040404040404040404040404040404040404040404040404040404040404040" \
+    --reviewer "reviewer-one" \
+    --authorship-independent \
+    --organizational-independent \
+    >"${out}/report-${mode_name}.cbor" 2>"${out}/evaluator-${mode_name}.stderr" || eval_status=$?
+  end_ms="$(date +%s%3N)"
+  wall_ms=$((end_ms - start_ms))
+  printf '%s\n' "${wall_ms}" >"${out}/wall-ms-${mode_name}"
+
+  kill -TERM "${_active_selector_pid}" 2>/dev/null || true
+  wait "${_active_selector_pid}" 2>/dev/null || true
+  _active_selector_pid=""
+  systemctl stop 'pigloros-provider-runtime-*.service' 'pigloros-provider-recovery-*.service' 2>/dev/null || true
+  exec {stage_fd}>&-
+  wait "${_active_stage_pid}" 2>/dev/null || true
+  _active_stage_pid=""
+  rm -rf -- "${_active_work}"
+  _active_work=""
+
+  if [[ ${eval_status} -ne 0 ]]; then
+    printf 'pos-reference-evaluator exited %s for %s\n' "${eval_status}" "${mode_name}" >&2
+    return 1
+  fi
+
+  "${PIGLOR_CONFORMANCE_DRIVER}" plugin-verify-report \
+    "${out}/report-${mode_name}.cbor" \
+    "${PIGLOR_FIXTURES}" \
+    "${mode_code}" \
+    >"${out}/report-${mode_name}.tsv"
+}
+
+run_hosted_mode local 0
+run_hosted_mode air-gapped 1
+
+_collector_done=1
 printf 'ok\n' >"${out}/status"
