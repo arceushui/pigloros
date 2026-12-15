@@ -27,6 +27,7 @@ pub use local_projection::{LocalErasureClassCountV1, LocalErasureProjectionV1};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use crate::authorization_cache::{AuthorizationCacheKeyV1, AuthorizationCacheV1};
+use crate::counterfactual::host_ports::CounterfactualHostPortsV1;
 use crate::erasure_authority_view::{
     export_read_error, registration_read_error, ErasureAuthorityReadViewV1,
     ErasureAuthoritySnapshotViewV1, ErasureAuthorityStoreReadsV1, ErasureRecordedScopeV1,
@@ -225,6 +226,7 @@ trait ErasureHostStore:
     + fence_ready::ErasureFenceReadyPortV1
     + consent_snapshot::ConsentSnapshotPortV1
     + consent_revocation::ConsentRevocationJournalPortV1
+    + CounterfactualHostPortsV1
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -252,7 +254,8 @@ where
         + pos_core::ErasureAdmissionsPortV1
         + fence_ready::ErasureFenceReadyPortV1
         + consent_snapshot::ConsentSnapshotPortV1
-        + consent_revocation::ConsentRevocationJournalPortV1,
+        + consent_revocation::ConsentRevocationJournalPortV1
+        + CounterfactualHostPortsV1,
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
         &mut self,
@@ -4282,10 +4285,7 @@ impl ErasureCommandSenderV1<'_> {
         timeline: TimelineId,
     ) -> Result<Option<Timeline>, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation)?;
-        self.host
-            .store
-            .host_store()
-            .get_timeline(timeline)
+        pos_core::EventStore::get_timeline(self.host.store.host_store_ref(), timeline)
             .map_store_error()
     }
 
@@ -5319,6 +5319,42 @@ impl ErasureCommandSenderV1<'_> {
         })
     }
 
+    /// Run one counterfactual command on the owned store, inside the Fork's
+    /// containment fence.
+    ///
+    /// The closure receives the owned store only as
+    /// [`CounterfactualHostPortsV1`]: the counterfactual store, dependency and
+    /// prefix ports plus two Event Store reads, with no raw append, Fork or
+    /// Timeline creation. The borrow cannot outlive the closure, and `timeline`
+    /// is the Fork Timeline the command writes. The closure's value is
+    /// returned unchanged and never poisons the host; a panic poisons the host
+    /// and then continues to unwind.
+    ///
+    /// # Errors
+    /// Returns a payload-free host error for a stale or unavailable sender,
+    /// `AccessFrozen` for a frozen Fork Timeline, and `RecoveryUnavailable`
+    /// when containment cannot be established. The closure does not run in
+    /// any of those cases.
+    pub fn with_counterfactual_store<T>(
+        &mut self,
+        timeline: TimelineId,
+        operation: impl FnOnce(&mut dyn CounterfactualHostPortsV1) -> T,
+    ) -> Result<T, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        let gate = Arc::clone(&self.host.gate);
+        let lent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gate.with_fence_value(timeline, ErasureProtectedOperationV1::Append, || {
+                let ports: &mut dyn CounterfactualHostPortsV1 = self.host.store.host_store();
+                operation(ports)
+            })
+        }));
+        lent.unwrap_or_else(|payload| {
+            self.host.poison();
+            std::panic::resume_unwind(payload)
+        })
+        .map_err(ErasureHostErrorV1::from)
+    }
+
     /// Run one Gateway revision operation (#304) on the owned store.
     ///
     /// The closure receives the owned store only as
@@ -6076,11 +6112,13 @@ impl ErasureReadSenderV1<'_> {
         bounds: EventReadBounds,
     ) -> Result<Vec<Event>, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation)?;
-        self.host
-            .store
-            .host_store()
-            .read_bounded(timeline, range, bounds)
-            .map_store_error()
+        pos_core::EventStore::read_bounded(
+            self.host.store.host_store_ref(),
+            timeline,
+            range,
+            bounds,
+        )
+        .map_store_error()
     }
 
     /// Read one Event by its durable identifier under the current generation.
@@ -6109,10 +6147,7 @@ impl ErasureReadSenderV1<'_> {
         timeline: TimelineId,
     ) -> Result<Option<Timeline>, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation)?;
-        self.host
-            .store
-            .host_store()
-            .get_timeline(timeline)
+        pos_core::EventStore::get_timeline(self.host.store.host_store_ref(), timeline)
             .map_store_error()
     }
 
@@ -7227,6 +7262,7 @@ mod tests {
         RedactionGeneration,
         ConsentSnapshotBusy,
         ConsentSnapshotSkipsRead,
+        CounterfactualOutcomeUnknown,
         Passthrough,
     }
 
@@ -7506,6 +7542,219 @@ mod tests {
             through: pos_core::Seq,
         ) -> Result<pos_core::FactualFoldWindowV1, CoreError> {
             pos_core::FactualPrefixReadPortV1::fold_window(&self.inner, timeline, after, through)
+        }
+    }
+
+    impl FaultStoreV1 {
+        fn counterfactual_outcome_is_unknown(&self) -> bool {
+            self.fault == FaultModeV1::CounterfactualOutcomeUnknown
+        }
+    }
+
+    impl pos_core::CounterfactualStorePortV1 for FaultStoreV1 {
+        fn publish_counterfactual_facts(
+            &mut self,
+            fork: TimelineId,
+            facts: pos_core::CounterfactualFactsV1,
+        ) -> Result<pos_core::ForkGenerationV1, pos_core::CounterfactualStoreErrorV1> {
+            pos_core::CounterfactualStorePortV1::publish_counterfactual_facts(
+                &mut self.inner,
+                fork,
+                facts,
+            )
+        }
+
+        fn commit_counterfactual_invalidation(
+            &mut self,
+            command: &pos_core::CounterfactualInvalidationCommandV1,
+        ) -> Result<
+            pos_core::CounterfactualInvalidationOutcomeV1,
+            pos_core::CounterfactualStoreErrorV1,
+        > {
+            if self.counterfactual_outcome_is_unknown() {
+                return Err(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown);
+            }
+            pos_core::CounterfactualStorePortV1::commit_counterfactual_invalidation(
+                &mut self.inner,
+                command,
+            )
+        }
+
+        fn append_counterfactual_tick(
+            &mut self,
+            fork: TimelineId,
+            expected: &pos_core::CounterfactualBasisV1,
+            drafts: &pos_core::PipelineDraftBatchV1,
+        ) -> Result<pos_core::CounterfactualTickOutcomeV1, pos_core::CounterfactualStoreErrorV1>
+        {
+            if self.counterfactual_outcome_is_unknown() {
+                return Err(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown);
+            }
+            pos_core::CounterfactualStorePortV1::append_counterfactual_tick(
+                &mut self.inner,
+                fork,
+                expected,
+                drafts,
+            )
+        }
+
+        fn current_fork_generation(
+            &self,
+            fork: TimelineId,
+        ) -> Result<pos_core::ForkGenerationV1, pos_core::CounterfactualStoreErrorV1> {
+            pos_core::CounterfactualStorePortV1::current_fork_generation(&self.inner, fork)
+        }
+
+        fn current_counterfactual_basis(
+            &self,
+            fork: TimelineId,
+        ) -> Result<pos_core::CounterfactualBasisV1, pos_core::CounterfactualStoreErrorV1> {
+            pos_core::CounterfactualStorePortV1::current_counterfactual_basis(&self.inner, fork)
+        }
+
+        fn committed_generation_receipt(
+            &self,
+            at: pos_core::ForkGenerationV1,
+        ) -> Result<
+            Option<pos_core::CounterfactualGenerationReceiptV1>,
+            pos_core::CounterfactualStoreErrorV1,
+        > {
+            pos_core::CounterfactualStorePortV1::committed_generation_receipt(&self.inner, at)
+        }
+
+        fn read_generation_artifact(
+            &self,
+            at: pos_core::ForkGenerationV1,
+            artifact_digest: pos_core::Hash,
+        ) -> Result<Option<Vec<u8>>, pos_core::CounterfactualStoreErrorV1> {
+            pos_core::CounterfactualStorePortV1::read_generation_artifact(
+                &self.inner,
+                at,
+                artifact_digest,
+            )
+        }
+    }
+
+    impl pos_core::CounterfactualDependencyRecordingPortV1 for FaultStoreV1 {
+        fn commit_counterfactual_invalidation_with_dependencies(
+            &mut self,
+            command: &pos_core::CounterfactualInvalidationCommandV1,
+            record: &pos_core::TickDependencyRecordV1,
+        ) -> Result<
+            pos_core::CounterfactualInvalidationOutcomeV1,
+            pos_core::CounterfactualStoreErrorV1,
+        > {
+            if self.counterfactual_outcome_is_unknown() {
+                return Err(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown);
+            }
+            pos_core::CounterfactualDependencyRecordingPortV1::
+                commit_counterfactual_invalidation_with_dependencies(
+                    &mut self.inner,
+                    command,
+                    record,
+                )
+        }
+
+        fn append_counterfactual_tick_with_dependencies(
+            &mut self,
+            fork: TimelineId,
+            expected: &pos_core::CounterfactualBasisV1,
+            drafts: &pos_core::PipelineDraftBatchV1,
+            record: &pos_core::TickDependencyRecordV1,
+        ) -> Result<pos_core::CounterfactualTickOutcomeV1, pos_core::CounterfactualStoreErrorV1>
+        {
+            if self.counterfactual_outcome_is_unknown() {
+                return Err(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown);
+            }
+            pos_core::CounterfactualDependencyRecordingPortV1::
+                append_counterfactual_tick_with_dependencies(
+                    &mut self.inner,
+                    fork,
+                    expected,
+                    drafts,
+                    record,
+                )
+        }
+    }
+
+    impl pos_store::ClassifiedCounterfactualStorePortV1 for FaultStoreV1 {
+        fn commit_classified_counterfactual_invalidation(
+            &mut self,
+            command: &pos_core::CounterfactualInvalidationCommandV1,
+            record: &pos_core::TickDependencyRecordV1,
+            authority: &pos_store::ClassifiedTickAuthorityV1<'_>,
+            operation_base: pos_core::Hash,
+        ) -> Result<
+            pos_core::CounterfactualInvalidationOutcomeV1,
+            pos_store::ClassifiedCounterfactualErrorV1,
+        > {
+            if self.counterfactual_outcome_is_unknown() {
+                return Err(pos_store::ClassifiedCounterfactualErrorV1::Store(
+                    pos_core::CounterfactualStoreErrorV1::OutcomeUnknown,
+                ));
+            }
+            pos_store::ClassifiedCounterfactualStorePortV1::
+                commit_classified_counterfactual_invalidation(
+                    &mut self.inner,
+                    command,
+                    record,
+                    authority,
+                    operation_base,
+                )
+        }
+
+        fn append_classified_counterfactual_tick(
+            &mut self,
+            fork: TimelineId,
+            expected: &pos_core::CounterfactualBasisV1,
+            drafts: &pos_core::PipelineDraftBatchV1,
+            record: &pos_core::TickDependencyRecordV1,
+            authority: &pos_store::ClassifiedTickAuthorityV1<'_>,
+            operation_base: pos_core::Hash,
+        ) -> Result<pos_core::CounterfactualTickOutcomeV1, pos_store::ClassifiedCounterfactualErrorV1>
+        {
+            if self.counterfactual_outcome_is_unknown() {
+                return Err(pos_store::ClassifiedCounterfactualErrorV1::Store(
+                    pos_core::CounterfactualStoreErrorV1::OutcomeUnknown,
+                ));
+            }
+            pos_store::ClassifiedCounterfactualStorePortV1::append_classified_counterfactual_tick(
+                &mut self.inner,
+                fork,
+                expected,
+                drafts,
+                record,
+                authority,
+                operation_base,
+            )
+        }
+    }
+
+    impl pos_core::CounterfactualDependencyReadPortV1 for FaultStoreV1 {
+        fn read_dependency_nodes(
+            &self,
+            request: &pos_core::DependencyPageRequestV1,
+        ) -> Result<
+            pos_core::DependencyPageV1<pos_core::DependencyNodeRecordV1>,
+            pos_core::CounterfactualStoreErrorV1,
+        > {
+            pos_core::CounterfactualDependencyReadPortV1::read_dependency_nodes(
+                &self.inner,
+                request,
+            )
+        }
+
+        fn read_dependency_edges(
+            &self,
+            request: &pos_core::DependencyPageRequestV1,
+        ) -> Result<
+            pos_core::DependencyPageV1<pos_core::DependencyEdgeRecordV1>,
+            pos_core::CounterfactualStoreErrorV1,
+        > {
+            pos_core::CounterfactualDependencyReadPortV1::read_dependency_edges(
+                &self.inner,
+                request,
+            )
         }
     }
 
@@ -14583,5 +14832,404 @@ mod tests {
             (0, false, 0),
             ([0; 32], [0; 32]),
         ))
+    }
+
+    type LendingResultV1 = Result<(), Box<dyn std::error::Error>>;
+
+    fn lending_memory_store() -> Result<MemoryStore, pos_core::CoreError> {
+        let mut store = MemoryStore::new().without_erasure_gate();
+        store.create_timeline_with_meta(TimelineMeta {
+            id: lending_fork(),
+            mode: TimelineMode::Live,
+            name: Some("lending".to_owned()),
+            owner: None,
+            fork_point: None,
+        })?;
+        Ok(store)
+    }
+
+    fn lending_host(gateway: bool) -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error>> {
+        let store = lending_memory_store()?;
+        if gateway {
+            Ok(ErasureExecutionHostV1::recover_verified_empty_gateway(
+                Box::new(store),
+                4,
+            )?)
+        } else {
+            Ok(ErasureExecutionHostV1::recover_verified_empty(
+                Box::new(store),
+                4,
+            )?)
+        }
+    }
+
+    const fn lending_basis() -> pos_core::CounterfactualBasisV1 {
+        pos_core::CounterfactualBasisV1 {
+            fork_logical_head: pos_core::Seq::from_u64(0),
+            generation: 0,
+            facts: pos_core::CounterfactualFactsV1 {
+                plan_digest: pos_core::Hash::from_bytes([1; 32]),
+                dependency_graph_digest: pos_core::Hash::from_bytes([2; 32]),
+                trust_epoch: 3,
+                revocation_epoch: 4,
+                erasure_epoch: 5,
+            },
+        }
+    }
+
+    fn lending_batch() -> Result<pos_core::PipelineDraftBatchV1, String> {
+        pos_core::PipelineDraftBatchV1::try_new(vec![pos_core::EventDraft::new(
+            EntityId::new(),
+            pos_core::Kind::new("lending.probe"),
+            CanonicalBytes::from_vec(vec![1]),
+        )])
+        .map_err(|error| format!("{error:?}"))
+    }
+
+    fn lending_record() -> Result<pos_core::TickDependencyRecordV1, String> {
+        pos_core::TickDependencyRecordV1::try_new(
+            1,
+            pos_core::RecordedNodeOriginV1::Provisional,
+            Vec::new(),
+            Vec::new(),
+        )
+        .map_err(|error| format!("{error:?}"))
+    }
+
+    fn lending_fork() -> TimelineId {
+        TimelineId::from_ulid(ulid::Ulid::from(7_u128))
+    }
+
+    fn unknown_outcome_host() -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error>> {
+        let mut store = fault_store(FaultModeV1::CounterfactualOutcomeUnknown);
+        store.inner = lending_memory_store()?;
+        Ok(ErasureExecutionHostV1::recover_verified_empty(
+            Box::new(store),
+            4,
+        )?)
+    }
+
+    fn unknown_outcome_run<T>(
+        operation: impl FnOnce(&mut dyn CounterfactualHostPortsV1) -> T,
+    ) -> Result<(T, ErasureHostStatusV1), Box<dyn std::error::Error>> {
+        let mut host = unknown_outcome_host()?;
+        let value = host
+            .command_sender()
+            .and_then(|mut sender| sender.with_counterfactual_store(lending_fork(), operation))?;
+        Ok((value, host.status()))
+    }
+
+    #[test]
+    fn a_lending_returns_the_closure_value_unchanged() -> LendingResultV1 {
+        for gateway in [false, true] {
+            let mut host = lending_host(gateway)?;
+            let value = host.command_sender().and_then(|mut sender| {
+                sender.with_counterfactual_store(lending_fork(), |_| 7_u8)
+            })?;
+            assert_eq!(value, 7);
+            assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lending_pending() -> crate::counterfactual::coordinator::CounterfactualPendingCommitV1 {
+        crate::counterfactual::coordinator::CounterfactualPendingCommitV1 {
+            generation: pos_core::ForkGenerationV1 {
+                fork: lending_fork(),
+                generation: 1,
+            },
+            invalidation_digest: lending_hash(9),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_refusal_is_data(gateway: bool) -> LendingResultV1 {
+        use crate::counterfactual::coordinator::{
+            CounterfactualAdmissionErrorV1 as Refusal, CounterfactualCoordinatorV1,
+        };
+        let mut host = lending_host(gateway)?;
+        {
+            let mut sender = host.command_sender()?;
+            let refused = sender.with_counterfactual_store(lending_fork(), |ports| {
+                CounterfactualCoordinatorV1::new(ports).resolve_pending_commit(lending_pending())
+            })?;
+            assert_eq!(
+                refused.err(),
+                Some(Refusal::CommitOutcomeUnknown(lending_pending()))
+            );
+            let next = sender.with_counterfactual_store(lending_fork(), |_| 7_u8)?;
+            assert_eq!(next, 7);
+        }
+        assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_coordinator_refusal_is_data_and_does_not_poison() -> LendingResultV1 {
+        for gateway in [false, true] {
+            assert_refusal_is_data(gateway)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_lending_that_panics_poisons_the_host_and_resumes_the_panic() -> LendingResultV1 {
+        for gateway in [false, true] {
+            let mut host = lending_host(gateway)?;
+            let fork = lending_fork();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                host.command_sender().map(|mut sender| {
+                    sender.with_counterfactual_store(fork, |_| -> u8 {
+                        std::panic::resume_unwind(Box::new("lent panic"))
+                    })
+                })
+            }));
+            let payload = outcome
+                .err()
+                .and_then(|payload| payload.downcast::<&str>().ok());
+            assert_eq!(payload.as_deref(), Some(&"lent panic"));
+            assert_eq!(host.status(), ErasureHostStatusV1::Poisoned);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_host_issues_no_sender_to_lend_through() -> LendingResultV1 {
+        let store = MemoryStore::new().without_erasure_gate();
+        let mut host = ErasureExecutionHostV1::new_closed(Box::new(store))?;
+        let refused = host.command_sender().err();
+        assert_eq!(refused, Some(ErasureHostErrorV1::RecoveryUnavailable));
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_gateway_host_issues_no_sender_to_lend_through() -> LendingResultV1 {
+        let store = MemoryStore::new().without_erasure_gate();
+        let mut host = ErasureExecutionHostV1::new_gateway_closed(Box::new(store))?;
+        let refused = host.command_sender().err();
+        assert_eq!(refused, Some(ErasureHostErrorV1::RecoveryUnavailable));
+        Ok(())
+    }
+
+    #[test]
+    fn a_poisoned_gateway_host_refuses_the_lending() -> LendingResultV1 {
+        let mut host = lending_host(true)?;
+        let ran = Cell::new(false);
+        {
+            let mut sender = host.command_sender()?;
+            sender.host.poison();
+            let refused = sender.with_counterfactual_store(lending_fork(), |_| ran.set(true));
+            assert_eq!(refused, Err(ErasureHostErrorV1::RecoveryUnavailable));
+        }
+        assert!(!ran.get());
+        assert_eq!(host.status(), ErasureHostStatusV1::Poisoned);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_sender_is_refused_without_running_the_closure_or_poisoning() -> LendingResultV1 {
+        for gateway in [false, true] {
+            let mut host = lending_host(gateway)?;
+            let ran = Cell::new(false);
+            {
+                let mut sender = host.command_sender()?;
+                sender.generation = ErasureReferenceV1::from_digest([9; 32]);
+                let refused = sender.with_counterfactual_store(lending_fork(), |_| {
+                    ran.set(true);
+                });
+                assert_eq!(refused, Err(ErasureHostErrorV1::StaleGeneration));
+            }
+            assert!(!ran.get());
+            assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_host_poisoned_by_a_failing_command_refuses_the_lending() -> LendingResultV1 {
+        let store = fault_store(FaultModeV1::BeginProtectedEffect);
+        let mut host = ErasureExecutionHostV1::recover_verified_empty(Box::new(store), 4)?;
+        let ran = Cell::new(false);
+        {
+            let mut sender = host.command_sender()?;
+            let failed = sender.with_protected_effect_fence(
+                lending_fork(),
+                ErasureProtectedOperationV1::ProposedAction,
+                &mut |_| {},
+            );
+            assert_eq!(failed, Err(ErasureHostErrorV1::AdapterFailure));
+            let refused = sender.with_counterfactual_store(lending_fork(), |_| ran.set(true));
+            assert_eq!(refused, Err(ErasureHostErrorV1::RecoveryUnavailable));
+        }
+        assert!(!ran.get());
+        assert_eq!(host.status(), ErasureHostStatusV1::Poisoned);
+        Ok(())
+    }
+
+    #[test]
+    fn a_frozen_fork_is_refused_without_running_the_closure() -> LendingResultV1 {
+        for gateway in [false, true] {
+            let mut host = lending_host(gateway)?;
+            let fork = TimelineId::new();
+            host.freeze_timeline_for_test(fork);
+            let ran = Cell::new(false);
+            {
+                let mut sender = host.command_sender()?;
+                let refused = sender.with_counterfactual_store(fork, |_| {
+                    ran.set(true);
+                });
+                assert_eq!(refused, Err(ErasureHostErrorV1::AccessFrozen));
+            }
+            assert!(!ran.get());
+            assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_tick_outcome_reaches_the_caller_exactly() -> LendingResultV1 {
+        let (basis, batch) = (lending_basis(), lending_batch()?);
+        let fork = lending_fork();
+        let (outcome, status) =
+            unknown_outcome_run(|ports| ports.append_counterfactual_tick(fork, &basis, &batch))?;
+        assert_eq!(
+            outcome.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown)
+        );
+        assert_eq!(status, ErasureHostStatusV1::Ready);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_recorded_tick_outcome_reaches_the_caller_exactly() -> LendingResultV1 {
+        let (basis, batch) = (lending_basis(), lending_batch()?);
+        let record = lending_record()?;
+        let fork = lending_fork();
+        let (outcome, status) = unknown_outcome_run(|ports| {
+            ports.append_counterfactual_tick_with_dependencies(fork, &basis, &batch, &record)
+        })?;
+        assert_eq!(
+            outcome.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown)
+        );
+        assert_eq!(status, ErasureHostStatusV1::Ready);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lending_after_an_unknown_outcome_still_reads_the_store() -> LendingResultV1 {
+        let (basis, batch) = (lending_basis(), lending_batch()?);
+        let fork = lending_fork();
+        let mut host = unknown_outcome_host()?;
+        let mut sender = host.command_sender()?;
+        let first = sender.with_counterfactual_store(fork, |ports| {
+            ports.append_counterfactual_tick(fork, &basis, &batch)
+        })?;
+        let second =
+            sender.with_counterfactual_store(fork, |ports| ports.current_fork_generation(fork))?;
+        assert_eq!(
+            first.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown)
+        );
+        assert_eq!(
+            second.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::ForkNotFound)
+        );
+        Ok(())
+    }
+
+    const fn lending_hash(value: u8) -> pos_core::Hash {
+        pos_core::Hash::from_bytes([value; 32])
+    }
+
+    fn lending_frontier() -> Result<pos_core::RecomputationFrontierBytesV1, String> {
+        use pos_core::counterfactual_store::test_fixtures::{frontier_frame, hash_field, id_field};
+        let fields = [
+            id_field([1; 16]),
+            hash_field(lending_hash(5)),
+            hash_field(lending_hash(2)),
+            hash_field(lending_hash(3)),
+            vec![0x01],
+        ]
+        .concat();
+        pos_core::RecomputationFrontierBytesV1::try_from_canonical(frontier_frame(&fields, 0))
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn lending_invalidation(
+        frontier: &pos_core::RecomputationFrontierBytesV1,
+    ) -> Result<pos_core::SuffixInvalidationBytesV1, String> {
+        use pos_core::counterfactual_store::test_fixtures::{
+            hash_field, id_field, invalidation_frame, invalidation_middle, uint,
+        };
+        let fork_id = lending_fork().inner().to_bytes();
+        let fields = [
+            id_field([4; 16]),
+            hash_field(frontier.plan_digest()),
+            id_field(fork_id),
+            uint(3),
+            uint(4),
+            hash_field(frontier.digest()),
+            invalidation_middle(),
+            vec![0x83],
+            id_field(fork_id),
+            uint(41),
+            uint(17),
+        ]
+        .concat();
+        pos_core::SuffixInvalidationBytesV1::try_from_canonical(invalidation_frame(&fields, 0))
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn lending_command() -> Result<pos_core::CounterfactualInvalidationCommandV1, String> {
+        let frontier = lending_frontier()?;
+        let invalidation = lending_invalidation(&frontier)?;
+        pos_core::CounterfactualInvalidationCommandV1::try_new(
+            pos_core::CounterfactualInvalidationInputV1 {
+                fork: lending_fork(),
+                fork_logical_head: pos_core::Seq::from_u64(41),
+                trust_epoch: 6,
+                revocation_epoch: 7,
+                erasure_epoch: 8,
+                frontier,
+                invalidation,
+                invalid_artifacts: vec![lending_hash(10)],
+                evictions: vec![lending_hash(12)],
+                first_tick: 17,
+                first_tick_drafts: lending_batch()?,
+            },
+        )
+        .map_err(|error| format!("{error:?}"))
+    }
+
+    #[test]
+    fn an_unknown_invalidation_outcome_reaches_the_caller_exactly() -> LendingResultV1 {
+        let command = lending_command()?;
+        let (outcome, status) = unknown_outcome_run(|ports| {
+            pos_core::CounterfactualStorePortV1::commit_counterfactual_invalidation(ports, &command)
+        })?;
+        assert_eq!(
+            outcome.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown)
+        );
+        assert_eq!(status, ErasureHostStatusV1::Ready);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_recorded_invalidation_outcome_reaches_the_caller_exactly() -> LendingResultV1 {
+        let (command, record) = (lending_command()?, lending_record()?);
+        let (outcome, status) = unknown_outcome_run(|ports| {
+            pos_core::CounterfactualDependencyRecordingPortV1::
+                commit_counterfactual_invalidation_with_dependencies(ports, &command, &record)
+        })?;
+        assert_eq!(
+            outcome.err(),
+            Some(pos_core::CounterfactualStoreErrorV1::OutcomeUnknown)
+        );
+        assert_eq!(status, ErasureHostStatusV1::Ready);
+        Ok(())
     }
 }

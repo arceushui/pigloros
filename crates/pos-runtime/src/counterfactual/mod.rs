@@ -6,8 +6,14 @@
 //! `CounterfactualCoordinator` that drives them. Each coordinator slice owns
 //! one submodule.
 
+#[cfg(target_os = "linux")]
 pub mod carry;
+#[cfg(target_os = "linux")]
 pub mod coordinator;
+pub mod host_ports;
+#[cfg(target_os = "linux")]
 pub mod registry_stager;
+#[cfg(target_os = "linux")]
 pub mod request_plan;
+#[cfg(target_os = "linux")]
 pub mod suffix;
