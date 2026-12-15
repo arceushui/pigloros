@@ -144,17 +144,22 @@ fn generation() -> ForkGenerationV1 {
 /// A stager whose one Driver reads the root at the first Tick and the Event
 /// the previous Tick wrote at every later one.
 struct Chain {
+    start: u64,
     root: Hash,
     skew: u64,
     fail: bool,
 }
 
 impl Chain {
+    /// The first staged Tick writes `HEAD + 1` and the next writes `HEAD + 2`,
+    /// after which a checkpoint takes `HEAD + 3`. A later Tick reads the
+    /// Event of the one before it; `skew` moves the read of the third Tick.
     fn read(&self, tick: u64) -> DirectInputRefV1 {
-        match tick {
-            FIRST => DirectInputRefV1::NodeDigest { digest: self.root },
+        let since = tick - self.start;
+        match since {
+            0 => DirectInputRefV1::NodeDigest { digest: self.root },
             _ => DirectInputRefV1::CommittedEvent {
-                seq: Seq::from_u64(HEAD + 1 + 2 * (tick - FIRST - 1) + self.skew),
+                seq: Seq::from_u64(HEAD + since + self.skew * (since - 1)),
             },
         }
     }
@@ -198,14 +203,33 @@ impl CounterfactualDeclaringTickStagerV1 for Chain {
 
 fn chain(skew: u64, fail: bool) -> Result<Chain, Box<dyn Error>> {
     let root = Hash::from_bytes(intervention().digest()?);
-    Ok(Chain { root, skew, fail })
+    Ok(Chain {
+        start: FIRST,
+        root,
+        skew,
+        fail,
+    })
 }
 
 fn declare(
     stager: &mut Chain,
     horizon_tick: u64,
 ) -> Result<CounterfactualDeclaredGenerationV1, CounterfactualAdmissionErrorV1> {
-    declare_generation(stager, &Prefix, &plan(horizon_tick), generation(), HEAD)
+    declare_from(stager, FIRST, horizon_tick)
+}
+
+fn declare_from(
+    stager: &mut Chain,
+    first_tick: u64,
+    horizon_tick: u64,
+) -> Result<CounterfactualDeclaredGenerationV1, CounterfactualAdmissionErrorV1> {
+    declare_generation(
+        stager,
+        &Prefix,
+        &plan(horizon_tick),
+        generation(),
+        (first_tick, HEAD),
+    )
 }
 
 fn coordinates(declared: &CounterfactualDeclaredGenerationV1) -> Vec<(u64, u32, u32)> {
@@ -242,6 +266,16 @@ fn every_tick_to_the_horizon_is_declared_in_order() -> TestResult {
 }
 
 #[test]
+fn a_frontier_after_the_first_tick_starts_the_declaration_there() -> TestResult {
+    let mut stager = chain(0, false)?;
+    stager.start = FIRST + 1;
+    let declared = declare_from(&mut stager, FIRST + 1, FIRST + 2)?;
+    let want = vec![(11, 0, 0), (12, 1, 0), (12, 1, 1), (13, 1, 0), (13, 1, 1)];
+    assert_eq!(coordinates(&declared), want);
+    Ok(())
+}
+
+#[test]
 fn a_step_reads_the_node_the_earlier_tick_gives_its_event() -> TestResult {
     let declared = declare(&mut chain(0, false)?, FIRST + 2)?;
     let digest_at = |index: usize| declared.nodes[index].coordinate().artifact_digest();
@@ -252,7 +286,7 @@ fn a_step_reads_the_node_the_earlier_tick_gives_its_event() -> TestResult {
 }
 
 #[test]
-fn an_event_before_the_checkpoint_gap_is_not_the_tick_output() -> TestResult {
+fn the_checkpoint_event_of_a_tick_is_not_a_node_to_read() -> TestResult {
     let undeclarable = CounterfactualAdmissionErrorV1::DriverDeclarationRejected(
         FactualDependencyErrorV1::UndeclarableInput,
     );

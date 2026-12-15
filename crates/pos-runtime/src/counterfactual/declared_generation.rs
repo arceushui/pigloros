@@ -29,12 +29,17 @@ pub struct CounterfactualDeclaredGenerationV1 {
     pub edges: Vec<DependencyEdgeRecordV1>,
 }
 
-/// Declare every Tick of `plan` from its first Tick through its horizon.
+/// Declare every Tick of `plan` from `first_tick`, the frontier Tick the
+/// admission will stage, through the plan's horizon.
 ///
 /// `fork_logical_head` is the Fork's committed head before the first Tick's
-/// Events. Each Tick commits its drafts followed by one checkpoint Event, so
-/// a step that reads an Event of an earlier Tick of the generation resolves
-/// to the node at the `Seq` the committed Tick will give it.
+/// Events. The first Tick commits its drafts alone; every later Tick commits
+/// its drafts followed by one checkpoint Event. A step that reads an Event of
+/// an earlier Tick of the generation therefore resolves to the node at the
+/// `Seq` the committed Tick will give it.
+///
+/// Only the staging seam's checks run: plan validation, authorization, the
+/// Fork's basis and the frontier derivation are the caller's.
 ///
 /// # Errors
 /// Returns the first error the coordinator's staging gives for a Tick: a
@@ -44,7 +49,7 @@ pub fn declare_generation<S: ?Sized + FactualPrefixReadPortV1>(
     store: &S,
     plan: &CounterfactualPlanV1,
     generation: ForkGenerationV1,
-    fork_logical_head: u64,
+    (first_tick, fork_logical_head): (u64, u64),
 ) -> Result<CounterfactualDeclaredGenerationV1, CounterfactualAdmissionErrorV1> {
     let mut walk = DeclaredWalkV1 {
         store,
@@ -53,9 +58,10 @@ pub fn declare_generation<S: ?Sized + FactualPrefixReadPortV1>(
         carry: ProvisionalCarryV1::new(&plan.interventions),
         after_tick: plan.parent_cut_tick,
         next_seq: fork_logical_head.saturating_add(1),
+        checkpoint: 0,
         declared: CounterfactualDeclaredGenerationV1::default(),
     };
-    (plan.first_tick..=plan.horizon_tick).try_for_each(|tick| walk.stage(stager, tick))?;
+    (first_tick..=plan.horizon_tick).try_for_each(|tick| walk.stage(stager, tick))?;
     Ok(walk.declared)
 }
 
@@ -67,6 +73,7 @@ struct DeclaredWalkV1<'a, S: ?Sized> {
     carry: ProvisionalCarryV1,
     after_tick: u64,
     next_seq: u64,
+    checkpoint: u64,
     declared: CounterfactualDeclaredGenerationV1,
 }
 
@@ -87,8 +94,9 @@ impl<S: ?Sized + FactualPrefixReadPortV1> DeclaredWalkV1<'_, S> {
             &self.carry,
         )?;
         self.carry.record_committed(&record, self.next_seq);
-        let events = (batch.drafts().len() as u64).saturating_add(1);
+        let events = (batch.drafts().len() as u64).saturating_add(self.checkpoint);
         self.next_seq = self.next_seq.saturating_add(events);
+        self.checkpoint = 1;
         self.after_tick = tick;
         self.declared.nodes.extend_from_slice(record.nodes());
         self.declared.edges.extend_from_slice(record.edges());
