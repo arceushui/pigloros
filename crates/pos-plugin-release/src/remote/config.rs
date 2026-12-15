@@ -143,10 +143,7 @@ pub enum CredentialV1 {
     Anonymous,
     /// HTTP Basic material. The username must not contain `:`; neither part
     /// may contain a control character.
-    Basic {
-        username: String,
-        password: String,
-    },
+    Basic { username: String, password: String },
     /// An HTTP Bearer token of visible ASCII characters.
     Bearer { token: String },
 }
