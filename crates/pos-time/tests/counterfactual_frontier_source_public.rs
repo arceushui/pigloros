@@ -1536,7 +1536,8 @@ fn admits_the_next_generation_from_the_recorded_graph<B: Backend>() -> TestResul
     } = seed(&mut store)?;
     let plan = &host.plan;
     let expected = derivation!(&mut graph, plan)?;
-    let mut coordinator = CounterfactualCoordinatorV1::new(store.clone());
+    let mut lent = store.clone();
+    let mut coordinator = CounterfactualCoordinatorV1::new(&mut lent);
     let request = admission_request(&host);
     // Generation 1 is admitted from the hand-built graph and records it.
     let mut stager = DeclaringStager::new(&fork)?;
@@ -1861,7 +1862,8 @@ fn admits_the_first_generation_through_the_composite_source<B: Backend>() -> Tes
     assert_eq!(digest, *facts.dependency_graph_digest.as_bytes());
     assert_eq!(derivation!(&mut composite, plan)?, expected);
     // Generation 1 is admitted through the composite and recomputed.
-    let mut coordinator = CounterfactualCoordinatorV1::new(store.clone());
+    let mut lent = store.clone();
+    let mut coordinator = CounterfactualCoordinatorV1::new(&mut lent);
     let request = admission_request(&host);
     let mut stager = DeclaringStager::new(&fork)?;
     let first = coordinator.admit(

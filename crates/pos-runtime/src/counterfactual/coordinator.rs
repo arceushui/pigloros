@@ -1,8 +1,8 @@
 //! Counterfactual admission through the first atomic Tick boundary.
 //!
 //! [`CounterfactualCoordinatorV1`] is the core `CounterfactualCoordinator`
-//! admission slice. It exclusively owns the Event Store that holds the
-//! host-only [`CounterfactualStorePortV1`] capability, so no Driver, Plugin,
+//! admission slice. It borrows the Event Store that holds the host-only
+//! [`CounterfactualStorePortV1`] capability for one command; no Driver, Plugin,
 //! provider, or evaluator can reach that port through it. One call to
 //! [`CounterfactualCoordinatorV1::admit`] validates, in this order, and
 //! returns the first closed safe error:
@@ -101,7 +101,7 @@ use pos_core::{
     CounterfactualGenerationReceiptV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationInputV1, CounterfactualInvalidationOutcomeV1,
     CounterfactualStoreErrorV1, CounterfactualStorePortV1, CounterfactualTickOutcomeV1,
-    DependencyEdgeRecordV1, DependencyNodeRecordV1, EventDraft, EventStore, FactualCutV1,
+    DependencyEdgeRecordV1, DependencyNodeRecordV1, EventDraft, FactualCutV1,
     FactualDependencyErrorV1, FactualOwnerIdV1, FactualPrefixReadPortV1, FactualPriorNodeV1,
     ForkGenerationV1, Hash, InvalidationConflictV1, PipelineContractErrorV1, PipelineDraftBatchV1,
     ProvisionalDriverStepV1, ProvisionalInputV1, ProvisionalOutputV1,
@@ -119,6 +119,7 @@ use ulid::Ulid;
 use crate::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
 
 use super::carry::{PlanRootV1, ProvisionalCarryV1};
+use super::host_ports::CounterfactualEventReadPortV1;
 
 /// `SIV1` artifact class of every invalidated endogenous output.
 pub const ENDOGENOUS_ARTIFACT_CLASS_V1: &str = "EndogenousRecomputed";
@@ -586,10 +587,11 @@ pub(super) const COMMIT_OUTCOME_UNKNOWN: ClassifiedCounterfactualErrorV1 =
 
 /// The core `CounterfactualCoordinator` admission slice.
 ///
-/// It exclusively owns the store that holds the counterfactual port.
-#[derive(Debug)]
-pub struct CounterfactualCoordinatorV1<S> {
-    pub(super) store: S,
+/// It borrows the store that holds the counterfactual port for one command. In
+/// a deployment that store is lent by the erasure host, which never hands its
+/// adapter out.
+pub struct CounterfactualCoordinatorV1<'s, S: ?Sized> {
+    pub(super) store: &'s mut S,
 }
 
 /// The validated `SIV1` bytes with the index and eviction set derived from it.
@@ -599,17 +601,19 @@ struct InvalidationPartsV1 {
     evictions: Vec<Hash>,
 }
 
-impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
-    /// Take exclusive ownership of the store that holds the port.
+impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
+    CounterfactualCoordinatorV1<'s, S>
+{
+    /// Borrow the store that holds the port for one command.
     #[must_use]
-    pub const fn new(store: S) -> Self {
+    pub const fn new(store: &'s mut S) -> Self {
         Self { store }
     }
 
     /// Borrow the store for generation-qualified reads.
     #[must_use]
     pub const fn store(&self) -> &S {
-        &self.store
+        self.store
     }
 
     /// Validate `request` and commit its invalidation, its first
@@ -714,7 +718,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
             generation: next_generation(&basis),
         };
         let (drafts, record) = seam.stage(
-            &self.store,
+            self.store,
             plan,
             generation,
             tick,
@@ -755,8 +759,8 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
         &self,
         request: &CounterfactualAdmissionRequestV1<'_>,
     ) -> Result<CounterfactualBasisV1, CounterfactualAdmissionErrorV1> {
-        let basis = fork_basis(&self.store, request)?;
-        M::check_parent_cut(&self.store, request.plan)?;
+        let basis = fork_basis(self.store, request)?;
+        M::check_parent_cut(self.store, request.plan)?;
         Ok(basis)
     }
 
@@ -796,7 +800,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
         record: &TickDependencyRecordV1,
         seam: &mut M,
     ) -> Result<CounterfactualGenerationReceiptV1, CounterfactualAdmissionErrorV1> {
-        match seam.commit_invalidation(&mut self.store, command, record) {
+        match seam.commit_invalidation(self.store, command, record) {
             Ok(CounterfactualInvalidationOutcomeV1::Committed(receipt)) => Ok(*receipt),
             Ok(CounterfactualInvalidationOutcomeV1::InvalidationConflict(conflict)) => Err(
                 CounterfactualAdmissionErrorV1::InvalidationConflict(conflict),
@@ -901,7 +905,7 @@ fn check_artifact(
 }
 
 /// Read the Fork's persisted basis and check its fork point against the plan.
-fn fork_basis<S: EventStore + CounterfactualStorePortV1>(
+fn fork_basis<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>(
     store: &S,
     request: &CounterfactualAdmissionRequestV1<'_>,
 ) -> Result<CounterfactualBasisV1, CounterfactualAdmissionErrorV1> {
@@ -1279,7 +1283,7 @@ fn digest_set(digests: impl Iterator<Item = [u8; 32]>) -> Vec<Hash> {
 /// check and the commit outcome mapping are shared. [`RecordingSeamV1`]
 /// commits a Generic Fork through the recording port and [`ClassifiedSeamV1`]
 /// a classified Fork through the classified port.
-pub(crate) trait TickSeamV1<S> {
+pub(crate) trait TickSeamV1<S: ?Sized> {
     /// Stage `tick` of `plan` under `generation` through the shared staging
     /// seam, reading the Fork's inherited prefix through `store`; a declared
     /// node must lie strictly after `after_tick`, and `carry` holds what the
@@ -1327,7 +1331,7 @@ pub(crate) struct RecordingSeamV1<'a, T>(pub(crate) &'a mut T);
 
 impl<S, T> TickSeamV1<S> for RecordingSeamV1<'_, T>
 where
-    S: CounterfactualDependencyRecordingPortV1 + FactualPrefixReadPortV1,
+    S: ?Sized + CounterfactualDependencyRecordingPortV1 + FactualPrefixReadPortV1,
     T: CounterfactualDeclaringTickStagerV1,
 {
     fn stage(
@@ -1402,7 +1406,7 @@ impl<'a, T, R> ClassifiedSeamV1<'a, T, R> {
 
 impl<S, T, R> TickSeamV1<S> for ClassifiedSeamV1<'_, T, R>
 where
-    S: ClassifiedCounterfactualStorePortV1 + FactualPrefixReadPortV1,
+    S: ?Sized + ClassifiedCounterfactualStorePortV1 + FactualPrefixReadPortV1,
     T: CounterfactualDeclaringTickStagerV1,
     R: CounterfactualClassifiedSourceResolverV1,
 {
@@ -1486,7 +1490,7 @@ fn operation_base(generation: ForkGenerationV1, tick: u64, plan_digest: Hash) ->
 
 /// Require the parent's recorded factual prefix to end a Tick at the plan's
 /// cut `Seq`, and that Tick to be the plan's parent cut Tick.
-fn recorded_parent_cut<S: FactualPrefixReadPortV1>(
+fn recorded_parent_cut<S: ?Sized + FactualPrefixReadPortV1>(
     store: &S,
     plan: &CounterfactualPlanV1,
 ) -> Result<(), CounterfactualAdmissionErrorV1> {
@@ -1533,7 +1537,7 @@ fn recorded_parent_cut<S: FactualPrefixReadPortV1>(
 /// the rule of the records form holds without a separate check. The mixed-form
 /// check precedes the draft bounds because the bounds apply to the drafts of
 /// the form the stager chose.
-fn stage_declared_tick<S: FactualPrefixReadPortV1>(
+fn stage_declared_tick<S: ?Sized + FactualPrefixReadPortV1>(
     stager: &mut impl CounterfactualDeclaringTickStagerV1,
     store: &S,
     plan: &CounterfactualPlanV1,
@@ -1556,7 +1560,7 @@ fn stage_declared_tick<S: FactualPrefixReadPortV1>(
 }
 
 /// Stage `declaration` in the form it is in.
-fn stage_declaration<S: FactualPrefixReadPortV1>(
+fn stage_declaration<S: ?Sized + FactualPrefixReadPortV1>(
     store: &S,
     plan: &CounterfactualPlanV1,
     generation: ForkGenerationV1,
@@ -1662,7 +1666,7 @@ impl<'a> PlanRootsV1<'a> {
 }
 
 /// The staging context of one steps-form Tick.
-struct StepTickV1<'a, S> {
+struct StepTickV1<'a, S: ?Sized> {
     store: &'a S,
     plan: &'a CounterfactualPlanV1,
     fork: TimelineId,
@@ -1671,7 +1675,7 @@ struct StepTickV1<'a, S> {
     carry: &'a ProvisionalCarryV1,
 }
 
-impl<S: FactualPrefixReadPortV1> StepTickV1<'_, S> {
+impl<S: ?Sized + FactualPrefixReadPortV1> StepTickV1<'_, S> {
     /// Stage `steps`: bound their drafts, then build and check their record.
     fn stage(
         &self,
