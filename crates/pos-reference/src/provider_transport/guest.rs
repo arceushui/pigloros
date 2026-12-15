@@ -250,8 +250,57 @@ pub fn rebind_spx1_input(
         template.capability_ids,
         adapter_input,
         Vec::new(),
-    )?
-    .to_canonical_cbor()
+    )
+    .and_then(|request| request.to_canonical_cbor())
+}
+
+/// Verified stdout and kernel-audited evidence from a completed Air-Gapped
+/// [`GuestExecution`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompletedAirGappedOutput {
+    /// Verified stdout bytes produced by the confined adapter.
+    pub stdout: Vec<u8>,
+    /// BLAKE3 digest of the signed `SPR1` receipt.
+    pub receipt_digest: [u8; 32],
+    /// Self-digest of the authenticated `AGR1` admission grant.
+    pub agr1_digest: [u8; 32],
+}
+
+impl GuestExecution {
+    /// Extract verified stdout and kernel-audited evidence from a completed
+    /// Air-Gapped execution (requires `Completed` outcome, non-zero `KOE1`
+    /// digest, empty network transcripts, and present verified output).
+    ///
+    /// # Errors
+    /// Returns [`GuestReportError`] when any record fails to decode or any
+    /// Air-Gapped kernel-audit invariant is not met.
+    pub fn completed_air_gapped_output(
+        &mut self,
+    ) -> Result<CompletedAirGappedOutput, GuestReportError> {
+        let result =
+            SandboxProviderResult::from_canonical_cbor(self.spy1_bytes()).map_err(unreportable)?;
+        let receipt =
+            SandboxProviderReceipt::from_canonical_cbor(self.spr1_bytes()).map_err(unreportable)?;
+        if result.outcome != crate::sandbox_provider_protocol::SandboxTerminalOutcome::Completed
+            || receipt.kernel_observation_evidence == [0; 32]
+            || !receipt.network_transcript_digests.is_empty()
+        {
+            return Err(GuestReportError);
+        }
+        let stdout = self
+            .with_verified_output(|_, reader| {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes).map_err(super::io_error)?;
+                Ok(bytes)
+            })
+            .map_err(unreportable)?
+            .ok_or(GuestReportError)?;
+        Ok(CompletedAirGappedOutput {
+            stdout,
+            receipt_digest: *blake3::hash(self.spr1_bytes()).as_bytes(),
+            agr1_digest: self.agr1_digest(),
+        })
+    }
 }
 
 /// The selector-side calls of one guest exchange, which a test can stand in for.

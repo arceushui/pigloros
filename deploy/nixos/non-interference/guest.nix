@@ -17,6 +17,7 @@ let
       (repository + "/Cargo.toml")
       (repository + "/Cargo.lock")
       (repository + "/apps")
+      (repository + "/contracts")
       (repository + "/crates")
       (repository + "/plugins")
       (repository + "/fixtures/conformance")

@@ -1363,3 +1363,35 @@ fn rebind_spx1_input_rebinds_attempt_id_and_input_digest() -> TestResult {
     assert!(rebind_spx1_input(&[0xff], attempt_id, payload).is_err());
     Ok(())
 }
+
+#[test]
+fn completed_air_gapped_output_checks_records_and_reads_verified_stdout() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let mut bad = test_execution(b"bad", b"bad");
+    assert_eq!(bad.completed_air_gapped_output(), Err(GuestReportError));
+
+    let mut no_output = test_execution(&fixture.spr1, &fixture.spy1);
+    assert_eq!(
+        no_output.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
+
+    let served = serve_execution(&fixture)?;
+    let terminal = served.client.execute(
+        &fixture.provider,
+        &fixture.commitment,
+        &fixture.evaluation,
+        &fixture.spx1,
+        &mut std::io::Cursor::new(b"input".to_vec()),
+        Duration::from_secs(5),
+    )?;
+    join(served)?;
+    let GuestTerminal::Execution(mut execution) = terminal else {
+        return Err("expected execution".into());
+    };
+    let output = execution.completed_air_gapped_output()?;
+    assert!(!output.stdout.is_empty());
+    assert_ne!(output.receipt_digest, [0; 32]);
+    assert_ne!(output.agr1_digest, [0; 32]);
+    Ok(())
+}

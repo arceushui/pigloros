@@ -789,11 +789,25 @@ mod linux_subject_dispatch {
 
     #[test]
     fn sandbox_driver_validation_and_exit_status_cover_all_paths() -> TestResult {
+        use std::os::unix::ffi::OsStringExt as _;
+
         use pos_experiment::non_interference_harness::sandbox_driver::{
-            check_execution_outcome_v1, exit_status_v1, validate_execution_records_v1,
-            AirGappedMatrixSummaryV1,
+            exit_status_v1, run_air_gapped_matrix_v1, run_driver_cli_v1, AirGappedMatrixSummaryV1,
         };
-        use pos_reference::sandbox_provider_protocol::SandboxTerminalOutcome;
+
+        #[derive(Debug)]
+        struct DivergingExecutor(InProcessDispatchExecutor);
+        impl NonInterferenceSandboxExecutorV1 for DivergingExecutor {
+            fn execute_attempt(
+                &mut self,
+                request_bytes: &[u8],
+            ) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1>
+            {
+                let mut output = self.0.execute_attempt(request_bytes)?;
+                output.unexpected_network_accesses = 1;
+                Ok(output)
+            }
+        }
 
         // exit_status_v1 both Ok and Err branches.
         let mut stdout = Vec::new();
@@ -815,53 +829,31 @@ mod linux_subject_dispatch {
         );
         assert!(!stderr.is_empty());
 
-        // check_execution_outcome_v1 and validate_execution_records_v1.
-        let valid = check_execution_outcome_v1(
-            SandboxTerminalOutcome::Completed,
-            [0x11; 32],
-            false,
-            b"spr1",
-            [0x22; 32],
-            b"stdout".to_vec(),
-        )?;
-        assert!(valid.kernel_audited && valid.network_denied);
-        assert_eq!(
-            check_execution_outcome_v1(
-                SandboxTerminalOutcome::Cancelled,
-                [0x11; 32],
-                false,
-                b"spr1",
-                [0x22; 32],
-                Vec::new(),
-            ),
-            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
-        );
-        assert_eq!(
-            check_execution_outcome_v1(
-                SandboxTerminalOutcome::Completed,
-                [0; 32],
-                false,
-                b"spr1",
-                [0x22; 32],
-                Vec::new(),
-            ),
-            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
-        );
-        assert_eq!(
-            check_execution_outcome_v1(
-                SandboxTerminalOutcome::Completed,
-                [0x11; 32],
-                true,
-                b"spr1",
-                [0x22; 32],
-                Vec::new(),
-            ),
-            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
-        );
-        assert_eq!(
-            validate_execution_records_v1(b"bad", b"bad", [0x22; 32], Vec::new()),
-            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
-        );
+        // Non-UTF-8 MAIN_PID is rejected cleanly.
+        assert!(run_driver_cli_v1(&[
+            "a".into(),
+            std::ffi::OsString::from_vec(vec![0xff]),
+            "c".into(),
+            "d".into(),
+        ])
+        .is_err());
+
+        // Diverging Air-Gapped case (unexpected_network_accesses > 0) is rejected.
+        let work = tempfile::tempdir()?;
+        let out = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let fixtures_root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(DivergingExecutor(InProcessDispatchExecutor {
+                work_root: work.path().to_path_buf(),
+                worker,
+                attempt_counter: 0,
+            })),
+            &fixtures_root,
+            out.path(),
+        )
+        .is_err());
         Ok(())
     }
 

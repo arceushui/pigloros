@@ -27,9 +27,6 @@ use pos_reference::provider_transport::guest::{
     rebind_spx1_input, GuestCommitment, GuestExchange, GuestExecuteJob, GuestExecution,
     GuestInstantClock, GuestProviderClient,
 };
-use pos_reference::sandbox_provider_protocol::{
-    SandboxProviderReceipt, SandboxProviderResult, SandboxTerminalOutcome,
-};
 use pos_reference::selector::installation::authority::{
     AdmittedSelectorProvider, AuthenticatedSelectorBootstrap,
 };
@@ -96,63 +93,6 @@ pub fn build_attempt_spx1_v1(
         .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)
 }
 
-/// Check terminal outcome and kernel-audit invariants and construct the
-/// [`NonInterferenceSandboxAttemptOutputV1`].
-///
-/// # Errors
-/// Returns [`NonInterferenceNonExecutedCauseV1::Unavailable`] when the terminal
-/// outcome is not `Completed`, `kernel_observation_evidence` is zero, or any
-/// network transcript exists.
-pub fn check_execution_outcome_v1(
-    outcome: SandboxTerminalOutcome,
-    kernel_observation_evidence: [u8; 32],
-    has_network_transcripts: bool,
-    spr1_bytes: &[u8],
-    agr1_digest: [u8; 32],
-    stdout: Vec<u8>,
-) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1> {
-    if outcome != SandboxTerminalOutcome::Completed
-        || kernel_observation_evidence == [0; 32]
-        || has_network_transcripts
-    {
-        return Err(NonInterferenceNonExecutedCauseV1::Unavailable);
-    }
-    Ok(NonInterferenceSandboxAttemptOutputV1 {
-        stdout,
-        receipt_digest: *blake3::hash(spr1_bytes).as_bytes(),
-        attempt_record_digest: agr1_digest,
-        kernel_audited: true,
-        network_denied: true,
-        unexpected_network_accesses: 0,
-    })
-}
-
-/// Validate signed `SPY1`/`SPR1` records and assemble the kernel-audited
-/// [`NonInterferenceSandboxAttemptOutputV1`] for `stdout`.
-///
-/// # Errors
-/// Returns [`NonInterferenceNonExecutedCauseV1::Unavailable`] when decoding or
-/// kernel-audit invariants fail.
-pub fn validate_execution_records_v1(
-    result_bytes: &[u8],
-    receipt_bytes: &[u8],
-    agr1_digest: [u8; 32],
-    stdout: Vec<u8>,
-) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1> {
-    let result = SandboxProviderResult::from_canonical_cbor(result_bytes)
-        .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)?;
-    let receipt = SandboxProviderReceipt::from_canonical_cbor(receipt_bytes)
-        .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)?;
-    check_execution_outcome_v1(
-        result.outcome,
-        receipt.kernel_observation_evidence,
-        !receipt.network_transcript_digests.is_empty(),
-        receipt_bytes,
-        agr1_digest,
-        stdout,
-    )
-}
-
 /// Extract verified stdout and kernel-audited evidence from a [`GuestExecution`].
 ///
 /// # Errors
@@ -161,22 +101,17 @@ pub fn validate_execution_records_v1(
 pub fn extract_attempt_output_v1(
     execution: &mut GuestExecution,
 ) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1> {
-    let stdout = execution
-        .with_verified_output(|_, reader| {
-            let mut buf = Vec::new();
-            reader
-                .read_to_end(&mut buf)
-                .map_err(|_| pos_reference::selector::SelectorBoundaryError::ArtifactInvalid)?;
-            Ok(buf)
+    execution
+        .completed_air_gapped_output()
+        .map(|output| NonInterferenceSandboxAttemptOutputV1 {
+            stdout: output.stdout,
+            receipt_digest: output.receipt_digest,
+            attempt_record_digest: output.agr1_digest,
+            kernel_audited: true,
+            network_denied: true,
+            unexpected_network_accesses: 0,
         })
-        .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)?
-        .ok_or(NonInterferenceNonExecutedCauseV1::Unavailable)?;
-    validate_execution_records_v1(
-        execution.spy1_bytes(),
-        execution.spr1_bytes(),
-        execution.agr1_digest(),
-        stdout,
-    )
+        .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)
 }
 
 /// Sandbox Provider executor backed by an authenticated [`GuestExchange`].
