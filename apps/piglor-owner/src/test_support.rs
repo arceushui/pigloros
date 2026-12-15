@@ -192,6 +192,9 @@ impl SoftEnv {
     /// This environment with `change` applied once to the store at `store`,
     /// through a second handle, just before the authenticator opens, as a
     /// concurrent writer would. The flag tells whether the change applied.
+    ///
+    /// # Panics
+    /// The hook panics when the change fails, which fails the running test.
     #[must_use]
     pub fn racing(
         mut self,
@@ -203,11 +206,9 @@ impl SoftEnv {
         let mut change = Some(change);
         self.before_authenticator = Some(Box::new(move || {
             if let Some(change) = change.take() {
-                flag.set(
-                    open_attached(&store)
-                        .and_then(|mut handle| change(&mut handle))
-                        .is_ok(),
-                );
+                let outcome = open_attached(&store).and_then(|mut handle| change(&mut handle));
+                assert!(outcome.is_ok(), "the injected change failed: {outcome:?}");
+                flag.set(true);
             }
         }));
         (self, applied)
