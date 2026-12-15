@@ -285,12 +285,12 @@ fn a_definite_failure_leaves_that_epoch_pending_and_a_rerun_finishes_it() -> Tes
         "wrap.{}.1.skw1",
         owner.trim_start_matches("subject:")
     ));
-    let original = fs::read(&wrap)?;
-    fs::write(&wrap, b"garbage")?;
+    let loose = keys_directory(&fixture).join("loose");
+    fs::write(&loose, fs::read(&wrap)?)?;
 
     assert_eq!(destroy(&fixture), Err(CliError::DestructionFailed));
 
-    assert_eq!(artifacts(&fixture)?.len(), 2);
+    assert_eq!(artifacts(&fixture)?.len(), 3);
     assert_eq!(standing_of(&fixture), Ok(standing(false, false, true)));
     let registry = registry_snapshot(&fixture)?;
     assert!(registry.tombstone(key(&fixture, 2)?).is_some());
@@ -308,7 +308,7 @@ fn a_definite_failure_leaves_that_epoch_pending_and_a_rerun_finishes_it() -> Tes
     );
     assert_eq!(rotate(&fixture), Err(CliError::DestructionRetryLater));
 
-    fs::write(&wrap, original)?;
+    fs::remove_file(&loose)?;
     assert_eq!(destroy(&fixture), Ok(()));
     assert!(artifacts(&fixture)?.is_empty());
     assert_eq!(standing_of(&fixture), Ok(Standing::default()));

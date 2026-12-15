@@ -1266,8 +1266,15 @@ fn failures_print_their_fixed_text() {
 
 fn two_epochs() -> TestResult<World> {
     World::open(|store| {
-        store.save_key_registry(&registry_with(store, 1, 1)?)?;
-        store.save_key_registry(&registry_with(store, 1, 2)?)?;
+        let mut registry = store.load_key_registry()?.ok_or("no registry")?;
+        for (epoch, seed) in [(1, 1), (2, 2)] {
+            registry.register_key(KeyRegistrationV1::new(
+                identity(1, epoch)?,
+                digest(seed),
+                None,
+            ))?;
+        }
+        store.save_key_registry(&registry)?;
         Ok(())
     })
 }
