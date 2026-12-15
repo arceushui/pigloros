@@ -25,7 +25,6 @@ const MIN_SIGNATURE_BYTES: usize = 8;
 const PRF_ABSENT: OwnerBridgeCodecError =
     OwnerBridgeCodecError::Verification(VerificationReason::PrfAbsent);
 
-/// Host-supplied Create options encoded into a request buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CreateOptionsV1 {
     ceremony_id: CeremonyId,
@@ -35,7 +34,6 @@ pub struct CreateOptionsV1 {
 }
 
 impl CreateOptionsV1 {
-    /// Construct closed Create options from their fixed-width host secrets.
     #[must_use]
     pub const fn new(
         ceremony_id: CeremonyId,
@@ -51,32 +49,27 @@ impl CreateOptionsV1 {
         }
     }
 
-    /// Return the exact ceremony identifier.
     #[must_use]
     pub const fn ceremony_id(self) -> CeremonyId {
         self.ceremony_id
     }
 
-    /// Return the exact `WebAuthn` challenge.
     #[must_use]
     pub const fn challenge(self) -> WebAuthnChallenge {
         self.challenge
     }
 
-    /// Return the exact owner user handle.
     #[must_use]
     pub const fn user_handle(self) -> OwnerUserHandle {
         self.user_handle
     }
 
-    /// Return the exact PRF input.
     #[must_use]
     pub const fn prf_input(self) -> PrfInput {
         self.prf_input
     }
 }
 
-/// Host-supplied Get options encoded into a request buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GetOptionsV1<'a> {
     ceremony_id: CeremonyId,
@@ -107,32 +100,27 @@ impl<'a> GetOptionsV1<'a> {
         })
     }
 
-    /// Return the exact ceremony identifier.
     #[must_use]
     pub const fn ceremony_id(self) -> CeremonyId {
         self.ceremony_id
     }
 
-    /// Return the exact `WebAuthn` challenge.
     #[must_use]
     pub const fn challenge(self) -> WebAuthnChallenge {
         self.challenge
     }
 
-    /// Return the one allowed credential identifier.
     #[must_use]
     pub const fn credential_id(self) -> &'a [u8] {
         self.credential_id
     }
 
-    /// Return the exact PRF input.
     #[must_use]
     pub const fn prf_input(self) -> PrfInput {
         self.prf_input
     }
 }
 
-/// Page-supplied Create result before `WebAuthn` verification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AttestationReplyV1<'a> {
     ceremony_id: CeremonyId,
@@ -145,12 +133,10 @@ pub struct AttestationReplyV1<'a> {
 }
 
 impl<'a> AttestationReplyV1<'a> {
-    /// Construct a closed Create result for deterministic transport tests.
-    ///
     /// # Errors
     ///
     /// Returns [`OwnerBridgeCodecError::BoundsExceeded`] when any binary field
-    /// exceeds the ADR-097 bounds.
+    /// exceeds the protocol bounds.
     pub fn new(
         ceremony_id: CeremonyId,
         raw_id: &'a [u8],
@@ -174,50 +160,42 @@ impl<'a> AttestationReplyV1<'a> {
         })
     }
 
-    /// Return the exact ceremony identifier.
     #[must_use]
     pub const fn ceremony_id(self) -> CeremonyId {
         self.ceremony_id
     }
 
-    /// Return the `WebAuthn` raw credential identifier.
     #[must_use]
     pub const fn raw_id(self) -> &'a [u8] {
         self.raw_id
     }
 
-    /// Return the raw, strict-UTF-8 `clientDataJSON` bytes.
     #[must_use]
     pub const fn client_data_json(self) -> &'a [u8] {
         self.client_data_json
     }
 
-    /// Return the raw authenticator attestation object.
     #[must_use]
     pub const fn attestation_object(self) -> &'a [u8] {
         self.attestation_object
     }
 
-    /// Return the bounded transport-code hints.
     #[must_use]
     pub const fn transports(self) -> TransportCodes {
         self.transports
     }
 
-    /// Return whether the page reports PRF support for the new credential.
     #[must_use]
     pub const fn prf_enabled(self) -> bool {
         self.prf_enabled
     }
 
-    /// Return the optional page-supplied Create PRF value.
     #[must_use]
     pub const fn prf_first(self) -> Option<PrfResult> {
         self.prf_first
     }
 }
 
-/// Page-supplied Get result before `WebAuthn` verification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AssertionReplyV1<'a> {
     ceremony_id: CeremonyId,
@@ -230,12 +208,10 @@ pub struct AssertionReplyV1<'a> {
 }
 
 impl<'a> AssertionReplyV1<'a> {
-    /// Construct a closed Get result for deterministic transport tests.
-    ///
     /// # Errors
     ///
     /// Returns [`OwnerBridgeCodecError::BoundsExceeded`] when any binary field
-    /// exceeds the ADR-097 bounds.
+    /// exceeds the protocol bounds.
     pub fn new(
         ceremony_id: CeremonyId,
         raw_id: &'a [u8],
@@ -264,43 +240,36 @@ impl<'a> AssertionReplyV1<'a> {
         })
     }
 
-    /// Return the exact ceremony identifier.
     #[must_use]
     pub const fn ceremony_id(self) -> CeremonyId {
         self.ceremony_id
     }
 
-    /// Return the `WebAuthn` raw credential identifier.
     #[must_use]
     pub const fn raw_id(self) -> &'a [u8] {
         self.raw_id
     }
 
-    /// Return the raw, strict-UTF-8 `clientDataJSON` bytes.
     #[must_use]
     pub const fn client_data_json(self) -> &'a [u8] {
         self.client_data_json
     }
 
-    /// Return the signed authenticator-data bytes.
     #[must_use]
     pub const fn authenticator_data(self) -> &'a [u8] {
         self.authenticator_data
     }
 
-    /// Return the strict-DER signature bytes.
     #[must_use]
     pub const fn signature(self) -> &'a [u8] {
         self.signature
     }
 
-    /// Return the optional exact 32-byte user handle.
     #[must_use]
     pub const fn user_handle(self) -> Option<OwnerUserHandle> {
         self.user_handle
     }
 
-    /// Return the required exact 32-byte Get PRF value.
     #[must_use]
     pub const fn prf_first(self) -> PrfResult {
         self.prf_first
@@ -558,7 +527,6 @@ fn read_user_handle(
     Ok(handle.map(OwnerUserHandle::from_bytes))
 }
 
-/// Read the required Get PRF result and the reserved `second` field.
 fn read_required_prf(reader: &mut CborReader<'_>) -> Result<PrfResult, OwnerBridgeCodecError> {
     let first = reader.optional_fixed_bytes::<32>().map_err(prf_fault)?;
     reader.null().map_err(prf_fault)?;

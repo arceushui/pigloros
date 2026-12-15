@@ -242,13 +242,15 @@ pub enum GatewayAuthorizationTarget {
 /// `action` a Principal's grant must cover, and the `purpose` it is
 /// evaluated for.
 ///
-/// The named constants are the protected operations this Gateway serves,
-/// plus the Principal network capability [`Self::NETWORK`], which no route
-/// authorizes and only determines the Session's `network` disclosure. The
+/// The named constants are the protected operations a Principal may be
+/// granted, plus the Principal network capability [`Self::NETWORK`], which no
+/// route authorizes and only determines the Session's `network` disclosure.
+/// The Fork, ensemble and Replay operations are grantable before any route
+/// serves them, and a grant of an unserved operation authorizes nothing. The
 /// Local Principal is provisioned with grants named by [`Self::name`], and
 /// `Session` discloses the ones its grant covers. Each protected operation
 /// has its own resource, so a grant covers exactly the constants it names.
-/// [`Self::ALL`] contains every protected operation and the network disclosure
+/// [`Self::ALL`] contains every grantable operation and the network disclosure
 /// capability; each protected operation is authorized through
 /// [`crate::Gateway::authorize_operation`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -383,23 +385,48 @@ impl GatewayOperationV1 {
         "read",
         "read",
     );
-    /// Every operation this Gateway serves and the network capability, in
-    /// name order.
+    /// `POST /v1/decision-previews/{preview_id}/forks`: admit one Fork of a
+    /// Decision Preview's factual Timeline.
+    pub const CREATE_FORK: Self = Self::new("fork.create", "fork", "create", "operation");
+    /// `GET /v1/forks/{fork_id}`: observe one Fork. Its own resource, so a
+    /// grant of either Fork operation never authorizes the other.
+    pub const READ_FORK: Self = Self::new("fork.read", "fork.status", "read", "read");
+    /// `POST /v1/decision-previews/{preview_id}/ensembles`: admit one
+    /// counterfactual ensemble.
+    pub const CREATE_ENSEMBLE: Self =
+        Self::new("ensemble.create", "ensemble", "create", "operation");
+    /// `GET /v1/ensembles/{ensemble_id}`: observe one ensemble. Its own
+    /// resource, so a grant of either ensemble operation never authorizes the
+    /// other.
+    pub const READ_ENSEMBLE: Self = Self::new("ensemble.read", "ensemble.status", "read", "read");
+    /// `POST /v1/replays`: admit one Replay of an own Subject Export.
+    pub const CREATE_REPLAY: Self = Self::new("replay.create", "replay", "create", "operation");
+    /// `GET /v1/replays/{replay_id}`: observe one Replay. Its own resource,
+    /// so a grant of either Replay operation never authorizes the other.
+    pub const READ_REPLAY: Self = Self::new("replay.read", "replay.status", "read", "read");
+    /// Every operation a session may be granted, served or not, and the
+    /// network capability, in name order.
     pub const ALL: &[Self] = &[
         Self::REVOKE_CONSENT,
         Self::CREATE_DECISION_PREVIEW,
         Self::READ_DECISION_PREVIEW,
+        Self::CREATE_ENSEMBLE,
+        Self::READ_ENSEMBLE,
         Self::READ_ERASURE,
         Self::REQUEST_ERASURE,
         Self::CREATE_EXPORT,
         Self::READ_EXPORT_MEMBER,
         Self::READ_EXPORT,
+        Self::CREATE_FORK,
+        Self::READ_FORK,
         Self::NETWORK,
         Self::CREATE_PREDICTION,
         Self::CREATE_OPTION_SPEC,
         Self::READ_OPTION_SPEC,
         Self::CREATE_PREFERENCE,
         Self::READ_PREFERENCE,
+        Self::CREATE_REPLAY,
+        Self::READ_REPLAY,
         Self::CREATE_SCENARIO_ROOM,
         Self::DERIVE_SCENARIO_ROOM,
         Self::READ_SCENARIO_ROOM,
@@ -451,7 +478,8 @@ impl GatewayOperationV1 {
         self.purpose
     }
 
-    /// The served operation named `name`, if any.
+    /// The grantable operation named `name`, if any, whether or not a route
+    /// serves it yet.
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL
@@ -2689,6 +2717,48 @@ mod tests {
             request.at_time,
         );
         assert_ne!(operation_binding(&request), operation_binding(&bound));
+    }
+
+    #[test]
+    fn the_counterfactual_operations_are_grantable_by_their_own_names() {
+        let grants = [
+            (GatewayOperationV1::CREATE_FORK, "fork.create", "fork"),
+            (GatewayOperationV1::READ_FORK, "fork.read", "fork.status"),
+            (
+                GatewayOperationV1::CREATE_ENSEMBLE,
+                "ensemble.create",
+                "ensemble",
+            ),
+            (
+                GatewayOperationV1::READ_ENSEMBLE,
+                "ensemble.read",
+                "ensemble.status",
+            ),
+            (GatewayOperationV1::CREATE_REPLAY, "replay.create", "replay"),
+            (
+                GatewayOperationV1::READ_REPLAY,
+                "replay.read",
+                "replay.status",
+            ),
+        ];
+        for (operation, name, resource) in grants {
+            let (action, purpose) = if name.ends_with(".create") {
+                ("create", "operation")
+            } else {
+                ("read", "read")
+            };
+            assert_eq!(
+                (
+                    operation.name(),
+                    operation.resource(),
+                    operation.action(),
+                    operation.purpose()
+                ),
+                (name, resource, action, purpose)
+            );
+            assert_eq!(GatewayOperationV1::named(name), Some(operation));
+            assert!(!operation.consent_exempt(), "{name}");
+        }
     }
 
     /// Authorize `request`, require a pending denial and check that its ADN1
