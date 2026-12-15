@@ -73,7 +73,7 @@ const CAPTURE_FIELDS_V1: [&str; 6] = [
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 const PROVENANCE_DOMAIN_V1: &[u8] = b"PiglorOS.NonInterference.LocalProvenance.v1";
-const MAX_REQUEST_BYTES_V1: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_REQUEST_BYTES_V1: u64 = 8 * 1024 * 1024;
 
 /// The request one fresh process reads from its standard input.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -346,7 +346,7 @@ where
         })
 }
 
-fn decode_request(
+pub(super) fn decode_request(
     bytes: &[u8],
 ) -> Result<NonInterferenceLocalRequestV1, NonInterferenceNonExecutedCauseV1> {
     decode::<NonInterferenceLocalRequestV1>(bytes, &REQUEST_FIELDS_V1, None).and_then(|request| {
@@ -358,7 +358,7 @@ fn decode_request(
     })
 }
 
-fn decode_capture(
+pub(super) fn decode_capture(
     bytes: &[u8],
 ) -> Result<NonInterferenceRawCaptureV1, NonInterferenceNonExecutedCauseV1> {
     decode::<CaptureFrameV1>(bytes, &FRAME_FIELDS_V1, Some(&CAPTURE_FIELDS_V1)).and_then(|frame| {
@@ -370,7 +370,9 @@ fn decode_capture(
     })
 }
 
-fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, NonInterferenceNonExecutedCauseV1> {
+pub(super) fn encode<T: Serialize>(
+    value: &T,
+) -> Result<Vec<u8>, NonInterferenceNonExecutedCauseV1> {
     pos_crypto::canonical::encode(value)
         .map(|bytes| bytes.as_slice().to_vec())
         .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)

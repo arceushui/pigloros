@@ -401,12 +401,9 @@ impl<'a> CounterfactualTickInputsV1<'a> {
         self.fixed_policy_descriptors
     }
 
-    /// Build the inputs of one Tick directly, for a stager test that has no
-    /// plan to stage from.
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
+    /// Build the inputs of one Tick.
     #[must_use]
-    pub const fn for_test(
+    pub const fn new(
         generation: ForkGenerationV1,
         tick: u64,
         interventions: &'a [InterventionV1],
@@ -1537,7 +1534,7 @@ fn recorded_parent_cut<S: ?Sized + FactualPrefixReadPortV1>(
 /// the rule of the records form holds without a separate check. The mixed-form
 /// check precedes the draft bounds because the bounds apply to the drafts of
 /// the form the stager chose.
-fn stage_declared_tick<S: ?Sized + FactualPrefixReadPortV1>(
+pub(super) fn stage_declared_tick<S: ?Sized + FactualPrefixReadPortV1>(
     stager: &mut impl CounterfactualDeclaringTickStagerV1,
     store: &S,
     plan: &CounterfactualPlanV1,
@@ -2026,13 +2023,13 @@ fn tick_inputs(
     let end = plan
         .interventions
         .partition_point(|intervention| intervention.effective_tick <= tick);
-    CounterfactualTickInputsV1 {
+    CounterfactualTickInputsV1::new(
         generation,
         tick,
-        interventions: &plan.interventions[..end],
-        exogenous_descriptors: &plan.exogenous_descriptors,
-        fixed_policy_descriptors: &plan.fixed_policy_descriptors,
-    }
+        &plan.interventions[..end],
+        &plan.exogenous_descriptors,
+        &plan.fixed_policy_descriptors,
+    )
 }
 
 /// Bound `drafts` as one batch, then reject the reserved checkpoint type and

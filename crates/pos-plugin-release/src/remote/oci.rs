@@ -1,5 +1,3 @@
-//! The immutable-digest OCI registry release source (#427).
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -166,7 +164,6 @@ impl OciReleaseSourceV1 {
     }
 }
 
-/// `/v2/<repository>/<kind>/<digest>` on the registry origin.
 fn object_url(registry: &Url, repository: &str, kind: &str, digest: &str) -> Url {
     let mut url = registry.clone();
     url.set_path(&format!("/v2/{repository}/{kind}/{digest}"));

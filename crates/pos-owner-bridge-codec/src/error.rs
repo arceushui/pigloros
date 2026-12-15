@@ -1,33 +1,19 @@
 use core::fmt;
 
-/// Closed failures emitted by the owner-bridge codec.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OwnerBridgeCodecError {
-    /// A fixed caller-owned output buffer cannot hold the requested encoding.
     BufferTooSmall,
-    /// A control header did not have its exact required byte length.
     InvalidControlHeaderLength,
-    /// A control header did not begin with the `PWB1` marker.
     InvalidControlMagic,
-    /// A control header used an unsupported version or header length.
     InvalidControlVersion,
-    /// A control header used an unknown role, kind, or state code.
     InvalidControlValue,
-    /// A control header contained a nonzero reserved byte or flags field.
     NonzeroReserved,
-    /// A control header used an invalid generation, capacity, or payload length.
     InvalidControlBounds,
-    /// A loopback HTTP request did not meet the closed owner-document contract.
     InvalidHttpRequest,
-    /// One deterministic-CBOR item had an invalid type, length, or structure.
     InvalidCbor,
-    /// A deterministic-CBOR item did not use its shortest representation.
     NonCanonicalCbor,
-    /// A deterministic-CBOR value exceeded one of the closed protocol bounds.
     BoundsExceeded,
-    /// A decoded value had trailing input after its complete closed schema.
     TrailingBytes,
-    /// A closed payload field had a wrong fixed value or an invalid enum value.
     InvalidPayload,
     /// A reply field failed a closed verification rule while it was decoded.
     ///
@@ -64,58 +50,30 @@ impl fmt::Display for OwnerBridgeCodecError {
     }
 }
 
-/// Closed reason that the ADR-110 `WebAuthn` verifier rejected one reply.
-///
-/// Every variant names exactly one verification failure class. The bridge maps
-/// each reason to its ADR-110 section 11 error code; no reason carries payload
+/// Closed rejection reason for a `WebAuthn` reply; no variant carries payload
 /// bytes, identifiers, challenges, or PRF material.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VerificationReason {
-    /// The reply ceremony ID is not the ceremony the host opened.
     CeremonyIdMismatch,
-    /// A Create reply reported that PRF is not enabled for the credential.
     PrfUnsupported,
-    /// Client data, authenticator data, or an envelope is structurally invalid.
-    ///
-    /// This covers malformed or oversized JSON, duplicate members, bad length
-    /// fields, reserved authenticator flags, and a missing or unexpected
-    /// attested-credential-data flag.
     Malformed,
-    /// `clientDataJSON.origin` is absent or is not the loopback owner origin.
     Origin,
-    /// `authenticatorData.rpIdHash` is not `SHA-256("localhost")`.
     RpIdHash,
-    /// `clientDataJSON.type` is absent or is wrong for the ceremony kind.
     ClientDataType,
-    /// `clientDataJSON.challenge` is absent, escaped, or not the host challenge.
     Challenge,
-    /// `crossOrigin` is not `false`, or `topOrigin` or `tokenBinding` is present.
     CrossOrigin,
-    /// The authenticator data does not set the user-present flag.
     UserPresence,
-    /// The authenticator data does not set the user-verified flag.
     UserVerification,
-    /// The attestation object is not the closed `none` attestation envelope.
     AttestationFormat,
-    /// The COSE key algorithm is not ES256 (`-7`).
     Algorithm,
-    /// The COSE key is not the closed EC2 P-256 shape or its point is invalid.
     CoseKey,
-    /// The authenticator extension map or its trailing-byte accounting is invalid.
     Extensions,
-    /// The ES256 signature is not strict DER or does not verify.
     Signature,
-    /// The reply credential ID is not the credential ID the host expected.
     CredentialMismatch,
-    /// The reply user handle is present and differs from the stored handle.
     UserHandleMismatch,
-    /// The assertion counter did not advance and is not the both-zero case.
     CounterRegression,
-    /// The backup-eligible flag changed, or backup state is set without eligibility.
     BackupFlags,
-    /// A PRF field of the reply has the wrong shape or `second` is not null.
     PrfMalformed,
-    /// A Get reply carries no PRF result (`null`) where one is required.
     PrfAbsent,
 }
 
