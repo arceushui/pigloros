@@ -1,12 +1,5 @@
-//! The producer half of the ADR-102 OCI closure: the inverse of
-//! [`verify_oci_closure_v1()`].
-//!
-//! The builder lays the supplied role-labelled byte strings out in the exact
-//! layer order, annotations, media types and canonical JSON the verifier
-//! accepts, then hands the result to [`verify_oci_closure_v1()`]. A closure
-//! is therefore returned only if the verifier accepted it, so a closure the
-//! verifier would reject cannot be built. The builder knows no PMF1 semantics:
-//! `pmf1` is one opaque layer.
+//! Producer half of the OCI release closure. Lays out role-labelled blobs in canonical
+//! verifier order and returns only what [`verify_oci_closure_v1()`] accepts; `pmf1` is opaque.
 
 use std::collections::BTreeMap;
 
@@ -19,35 +12,20 @@ use crate::{
     PMF1_MEDIA_TYPE, PROVENANCE_MEDIA_TYPE, SBOM_MEDIA_TYPE, SCHEMA_MEDIA_TYPE, WIT_MEDIA_TYPE,
 };
 
-/// The exact bytes of every member of one release closure, by role.
-///
-/// Members of a role whose OCI annotation embeds the digest (`schemas`,
-/// `licences`, `migration_fixtures`) may be given in any order; the builder
-/// orders them by digest as ADR-102 requires.
-///
-/// The struct is deliberately exhaustive: this product is unreleased, so adding
-/// a role is a deliberate breaking change until release.
+/// Members of digest-addressed roles (`schemas`, `licences`, `migration_fixtures`) may be
+/// given in any order; the builder sorts them by digest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReleaseClosureInputV1<'a> {
-    /// The opaque `pmf1` layer.
     pub pmf1: &'a [u8],
-    /// The `component` layer.
     pub component: &'a [u8],
-    /// The `wit` layer.
     pub wit: &'a [u8],
-    /// Every `schema/<sha256>` layer.
     pub schemas: Vec<&'a [u8]>,
-    /// The `provenance` layer.
     pub provenance: &'a [u8],
-    /// The `sbom` layer.
     pub sbom: &'a [u8],
-    /// Every `licence/<sha256>` layer.
     pub licences: Vec<&'a [u8]>,
-    /// Every `migration-fixture/<sha256>` layer.
     pub migration_fixtures: Vec<&'a [u8]>,
 }
 
-/// One planned layer: its member annotation, media type and bytes.
 struct Layer<'a> {
     member: String,
     media_type: &'static str,
@@ -122,7 +100,6 @@ fn fixed<'a>(member: &str, media_type: &'static str, bytes: &'a [u8]) -> Layer<'
     }
 }
 
-/// The layers of one digest-addressed role, ordered by digest.
 fn addressed<'a>(prefix: &str, media_type: &'static str, members: &[&'a [u8]]) -> Vec<Layer<'a>> {
     let mut layers = members
         .iter()

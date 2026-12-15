@@ -1,9 +1,3 @@
-//! R8-M1: the in-memory release source at its public seam (ADR-061 revision 8 decision 5).
-//!
-//! The good closure comes from the sibling builder. The faulty closures are laid out by hand
-//! with the same canonical JSON, so each fault reaches the verifier exactly as a payload would
-//! deliver it.
-
 use pos_plugin_release::{
     build_oci_closure_v1, BundleAddressV1, InMemoryReleaseEntryV1, InMemoryReleaseErrorV1 as E,
     InMemoryReleaseSourceV1, ReleaseClosureInputV1, ReleaseSourceErrorV1 as S, ReleaseSourceV1,

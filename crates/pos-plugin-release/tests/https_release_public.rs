@@ -1,15 +1,8 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-//! #426: the immutable-descriptor HTTPS release source at its public seam
-//! (ADR-061 amendment revision 1).
-//!
-//! Every network case talks to an in-process TLS server on 127.0.0.1 that
-//! uses the committed test-only fixtures in `vectors/https-tls` (see its
-//! README). No case reaches the internet.
-//!
-//! The transport has one process-shared resolver that fails closed while a
-//! lookup is outstanding, so network cases hold one process-wide lock: a
-//! genuine shared resource, not test convenience.
+//! Network cases talk to an in-process TLS server on 127.0.0.1 using the test-only
+//! fixtures in `vectors/https-tls` and hold a process-wide lock because the transport's
+//! shared resolver fails closed while a lookup is outstanding.
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -49,8 +42,6 @@ static NETWORK: Mutex<()> = Mutex::new(());
 fn network() -> MutexGuard<'static, ()> {
     NETWORK.lock().unwrap_or_else(PoisonError::into_inner)
 }
-
-// ── In-process TLS server ───────────────────────────────────────────────
 
 /// One scripted response: wait `delay`, write `head`, wait `stall`, write
 /// `rest`, then close the TLS session.
@@ -252,8 +243,6 @@ fn serve(
     Ok(())
 }
 
-// ── Fixtures ────────────────────────────────────────────────────────────
-
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn bundle() -> Result<VerifiedReleaseBundleV1, BoxError> {
     bundle_with(b"pmf1")
@@ -386,8 +375,6 @@ fn read_as(
     let source = source_on(server, bundle, transport)?;
     Ok(source.read_verified(bundle.address()))
 }
-
-// ── Reads through the public seam ───────────────────────────────────────
 
 #[test]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -565,8 +552,6 @@ fn oversized_response_headers_exceed_the_bound() -> TestResult {
     Ok(())
 }
 
-// ── Redirects ───────────────────────────────────────────────────────────
-
 #[test]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn every_redirect_status_reaches_an_allowed_origin_without_credentials() -> TestResult {
@@ -702,8 +687,6 @@ fn invalid_redirects_fail_closed_before_any_connection() -> TestResult {
     Ok(())
 }
 
-// ── Deadlines ───────────────────────────────────────────────────────────
-
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn read_within(
     server: &Server,
@@ -792,8 +775,6 @@ fn a_refused_connection_fails_closed() -> TestResult {
     Ok(())
 }
 
-// ── TLS roots ───────────────────────────────────────────────────────────
-
 #[test]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn a_server_outside_the_configured_roots_is_refused() -> TestResult {
@@ -813,8 +794,6 @@ fn a_server_outside_the_configured_roots_is_refused() -> TestResult {
     assert!(server.seen().is_empty());
     Ok(())
 }
-
-// ── Credentials ─────────────────────────────────────────────────────────
 
 #[test]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -946,8 +925,6 @@ fn a_credential_never_shows_its_secret_in_debug_output() {
         ]
     );
 }
-
-// ── Configuration ───────────────────────────────────────────────────────
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn configure(origins: &[&str]) -> Result<RemoteTransportConfigV1, C> {
@@ -1165,8 +1142,6 @@ fn locators_are_immutable_https_locations_on_allowed_origins() -> TestResult {
     );
     Ok(())
 }
-
-// ── Diagnostic disclosure ───────────────────────────────────────────────
 
 /// Every log record of this process, at every level.
 struct Capture(Mutex<Vec<(Level, String, String)>>);
