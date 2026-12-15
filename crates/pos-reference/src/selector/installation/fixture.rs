@@ -33,6 +33,24 @@ use crate::sandbox_provider_protocol::{
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 pub(crate) const ROOT_SELECTOR_CAPABILITY: &str = "read-public-bundle";
+const PLUGIN_SELECTOR_CAPABILITIES: [&str; 5] = [
+    "mutate-subject",
+    "read-public-bundle",
+    "consume-execution-steps",
+    "redact-synthetic-subject",
+    "verify-release-admission",
+];
+
+fn provider_capability_values(include_plugin_capabilities: bool) -> Vec<Value> {
+    let ids: &[&str] = if include_plugin_capabilities {
+        &PLUGIN_SELECTOR_CAPABILITIES
+    } else {
+        &[ROOT_SELECTOR_CAPABILITY]
+    };
+    ids.iter()
+        .map(|id| Value::Array(vec![Value::Text((*id).to_owned()), integer(1), integer(1)]))
+        .collect()
+}
 
 pub(crate) fn integer(value: u64) -> Value {
     Value::Integer(value.into())
@@ -366,6 +384,7 @@ fn provider_manifest(
     binary_digest: [u8; 32],
     features_digest: [u8; 32],
     architecture: SandboxArchitecture,
+    include_plugin_capabilities: bool,
 ) -> TestResult<Vec<u8>> {
     sign_record(
         "SPM1",
@@ -378,11 +397,7 @@ fn provider_manifest(
             digest(binary_digest),
             digest([12; 32]),
             Value::Text("runtime".to_owned()),
-            Value::Array(vec![Value::Array(vec![
-                Value::Text(ROOT_SELECTOR_CAPABILITY.to_owned()),
-                integer(1),
-                integer(1),
-            ])]),
+            Value::Array(provider_capability_values(include_plugin_capabilities)),
             Value::Array(vec![integer(architecture_code(architecture))]),
             digest([13; 32]),
             digest([14; 32]),
@@ -547,15 +562,12 @@ fn conformance_report(
     features_digest: [u8; 32],
     host_profile_digest: [u8; 32],
     architecture: SandboxArchitecture,
+    include_plugin_capabilities: bool,
 ) -> TestResult<Vec<u8>> {
-    let capability = Value::Array(vec![
-        Value::Text(ROOT_SELECTOR_CAPABILITY.to_owned()),
-        integer(1),
-        integer(1),
-    ]);
+    let capabilities = provider_capability_values(include_plugin_capabilities);
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"PiglorOS.ProviderCapabilitySet.v1\0");
-    hasher.update(&encode(&Value::Array(vec![capability]))?);
+    hasher.update(&encode(&Value::Array(capabilities))?);
     sign_record(
         "PCR1",
         Value::Array(vec![
@@ -671,12 +683,21 @@ fn image_manifest(
     )
 }
 
-fn launch_policy(image_manifest: [u8; 32], limits: &[u64; LIMIT_COUNT]) -> TestResult<Vec<u8>> {
+fn launch_policy(
+    image_manifest: [u8; 32],
+    limits: &[u64; LIMIT_COUNT],
+    mode: u64,
+) -> TestResult<Vec<u8>> {
+    let mode_label = match mode {
+        0 => "local",
+        1 => "air-gapped",
+        _ => return Err("unsupported execution mode".into()),
+    };
     let unsigned = Value::Array(vec![
         Value::Text("LPS1".to_owned()),
         integer(1),
-        Value::Text("air-gapped".to_owned()),
-        integer(1),
+        Value::Text(mode_label.to_owned()),
+        integer(mode),
         digest(image_manifest),
         Value::Array(limit_values(limits)),
         Value::Array(Vec::new()),
@@ -857,18 +878,23 @@ pub(crate) fn admitted_state_with_provider_binary(
             limits: &StagedLimits::DEFAULT,
             syscalls: SyscallPolicy::Fixture,
             defect: ProviderDefect::None,
+            execution_mode: 1,
+            include_plugin_capabilities: false,
         },
     )
 }
 
 /// What a provider-binary fixture varies besides the image: the provider executable's bytes, the
-/// operating limits and the SCS1 allow-list.
+/// operating limits, the SCS1 allow-list, the launch policy execution mode, and whether SPM1
+/// exposes the full plugin-conformance capability set.
 #[derive(Clone, Copy)]
 pub(crate) struct ProviderFixture<'a> {
     pub(crate) binary: &'a [u8],
     pub(crate) limits: &'a StagedLimits,
     pub(crate) syscalls: SyscallPolicy,
     pub(crate) defect: ProviderDefect,
+    pub(crate) execution_mode: u64,
+    pub(crate) include_plugin_capabilities: bool,
 }
 
 /// [`admitted_state_with_provider_binary`] with the broker hard caps and the
@@ -903,6 +929,7 @@ pub(crate) fn admitted_state_with_limits(
         provider_binary_digest,
         features_digest,
         architecture,
+        provider.include_plugin_capabilities,
     )?;
     let manifest_digest = signed_record_digest(&manifest)?;
     let syscall = syscall_record(architecture, provider.syscalls)?;
@@ -915,13 +942,14 @@ pub(crate) fn admitted_state_with_limits(
         features_digest,
         host_digest,
         architecture,
+        provider.include_plugin_capabilities,
     )?;
     let report_digest = signed_record_digest(&report)?;
     let image = image_manifest(
         &authority, root_image, executable, partitions, signing, salt, arguments,
     )?;
     let image_digest = signed_record_digest(&image)?;
-    let launch = launch_policy(image_digest, &limits.launch)?;
+    let launch = launch_policy(image_digest, &limits.launch, provider.execution_mode)?;
     let launch_digest = signed_record_digest(&launch)?;
     let policy = provider_policy(
         &authority,
@@ -1161,8 +1189,16 @@ pub(crate) fn root_selector_fixture_from_corpus(
 }
 
 pub(crate) fn execution_state(
+    state: InstalledSelectorState,
+    corpus: &crate::selector_test_support::Corpus,
+) -> TestResult<(EvaluationRequest, InstalledSelectorState)> {
+    execution_state_for_subject(state, corpus, false)
+}
+
+pub(crate) fn execution_state_for_subject(
     mut state: InstalledSelectorState,
     corpus: &crate::selector_test_support::Corpus,
+    bind_subject_to_sim1: bool,
 ) -> TestResult<(EvaluationRequest, InstalledSelectorState)> {
     let mut request = EvaluationRequest::from_canonical_cbor(&corpus.request)?;
     let object_identity = |kind| {
@@ -1174,9 +1210,13 @@ pub(crate) fn execution_state(
             .map(InstallationObject::identity)
             .ok_or("root selector fixture object missing")
     };
+    let sim1_digest = object_identity(9)?;
+    if bind_subject_to_sim1 {
+        request.subject_artifact_digest = sim1_digest;
+    }
     request.sandbox_requirement = Some(SandboxRequirement {
         lps1_digest: object_identity(8)?,
-        sim1_digest: object_identity(9)?,
+        sim1_digest,
         required_provider_capability: RequiredProviderCapability {
             capability_id: ROOT_SELECTOR_CAPABILITY.to_owned(),
             capability_version: 1,

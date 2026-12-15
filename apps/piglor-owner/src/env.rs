@@ -1,13 +1,20 @@
 //! The process environment a command runs in: terminals, standard streams, the
 //! authenticator, the clock and the randomness, all injectable.
 
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 
 use pos_owner_bridge::{MonotonicClock, OwnerAuthenticatorPort, SecureRandom};
 use zeroize::Zeroizing;
 
 use crate::error::CliError;
+
+/// A controlling terminal that can drop the input it has not delivered.
+pub trait TerminalIo: Read + Write {
+    /// Discard the input received but not read, so that it never reaches the
+    /// shell that started the command. A failure is ignored.
+    fn discard_input(&mut self);
+}
 
 /// Everything a command takes from the process around it.
 pub trait Env {
@@ -17,6 +24,9 @@ pub trait Env {
     type Clock: MonotonicClock + Clone;
     /// The randomness of the enrollment and the bridge.
     type Random: SecureRandom;
+    /// The controlling terminal, read and written directly, never through
+    /// the standard streams.
+    type Terminal: TerminalIo;
 
     /// Make the process refuse inspection and core dumps before any secret exists.
     ///
@@ -62,6 +72,13 @@ pub trait Env {
 
     /// The randomness of one ceremony.
     fn random(&mut self) -> Self::Random;
+
+    /// Open the controlling terminal without making it this process's
+    /// controlling terminal.
+    ///
+    /// # Errors
+    /// Returns `InterfaceUnavailable` when no terminal opens.
+    fn terminal(&mut self) -> Result<Self::Terminal, CliError>;
 }
 
 /// Read the plaintext input of a command: at most `max` bytes, never from a terminal.

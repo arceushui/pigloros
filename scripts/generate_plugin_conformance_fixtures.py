@@ -1645,22 +1645,20 @@ EXECUTION_MODES = ("local", "air-gapped")
 
 
 def execution_result(context: Context, oracle: bytes) -> dict[str, object]:
-    """The verifier-accepted execution result of one family (ADR-062 R8 provider dispatch).
+    """The verifier-accepted execution result of one family (hosted Sandbox Provider dev/test).
 
-    ADR-062 Revision 8 slice N6 (#1234) flips a record only when the evaluator passes the case
-    in both the Local and the Air-Gapped ExecutionProfile run, both Local-relaxation engineering
-    evidence. A pass means the subject output is the exact oracle member, so the actual digest
-    is the BLAKE3 of the oracle bytes, or the subject failure is the oracle's, so the actual
-    error is its code. Both follow from the oracle alone; the record has no time. The Rust test
-    `apps/pos-plugin-worker/tests/provider_dispatch_public.rs` re-executes every family and
-    requires this record.
+    Flips a record only when the evaluator passes the case in both the Local and the Air-Gapped
+    ExecutionProfile run under the dual-architecture hosted QEMU TCG Sandbox Provider lane. A pass
+    means the subject output is the exact oracle member, so the actual digest is the BLAKE3 of the
+    oracle bytes, or the subject failure is the oracle's, so the actual error is its code. Both
+    follow from the oracle alone; the record has no time.
     """
     if context.oracle_kind == "canonical-output":
         observed = {"actual_digest": golden.blake3(oracle).hex()}
     else:
         observed = {"actual_error": context.code_id}
     return {
-        "evidence": "local-relaxation",
+        "evidence": "hosted-sandbox-dev-test",
         "modes": [{"mode": mode, "outcome": "pass", **observed} for mode in EXECUTION_MODES],
     }
 

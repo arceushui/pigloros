@@ -54,13 +54,14 @@ carry every sub-case of the catalogue: `pos.1` to `pos.3`, `den.01` to `den.22`,
 evaluator compares with its oracle entry. Every
 `expected/plugin-conformance/*.json` is `executed`: the
 independent evaluator dispatches the family through the adapter's exact `FixtureExecutorV1`
-declaration and passes it in both the Local and the Air-Gapped ExecutionProfile run, which are
-Local-relaxation engineering evidence, not hosted conformance. The result names each run's outcome
+declaration and passes it in both the Local and the Air-Gapped ExecutionProfile run under the
+dual-architecture hosted QEMU TCG Sandbox Provider dev/test lane (`hosted-sandbox-dev-test`, not
+Tier-1 production release authority or Stable promotion). The result names each run's outcome
 and the actual output digest (the BLAKE3 of the oracle member) or failure code (the oracle's), and
 the time stays null; the generator derives the record from the oracle alone,
 `scripts/check_plugin_conformance_expected.py` checks it, and
-`apps/pos-plugin-worker/tests/provider_dispatch_public.rs` re-executes every family and requires
-it.
+`apps/pos-plugin-worker/tests/provider_dispatch_public.rs` re-executes every family on the
+in-process Local-relaxation path to verify oracle parity.
 Payloads are RFC 8785 canonical JSON and, like the oracles, end with one LF byte (the adapter reads
 the payload with `serde_json`, which ignores it; the fixture contract requires the oracle LF). The
 `--check` validates every payload against its checked-in schema.

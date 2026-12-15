@@ -2471,6 +2471,31 @@ fn selector_commitment_rejects_invalid_attempt_bindings() -> TestResult {
         Err(SandboxAdmissionError::ConformanceMismatch)
     );
 
+    let mut plugin_evaluation = evaluation.clone();
+    plugin_evaluation.subject_adapter = SubjectAdapterKind::PublicPluginProtocol;
+    refresh_evaluation_request(&mut plugin_evaluation)?;
+    assert!(admitted
+        .derive_selector_grant_commitment(
+            &image,
+            &launch,
+            &plugin_evaluation,
+            &missing_capability,
+            &[],
+        )
+        .is_ok());
+    let mut plugin_unsupported = attempt.clone();
+    plugin_unsupported.capability_ids = vec!["missing".to_owned()];
+    assert_eq!(
+        admitted.derive_selector_grant_commitment(
+            &image,
+            &launch,
+            &plugin_evaluation,
+            &plugin_unsupported,
+            &[],
+        ),
+        Err(SandboxAdmissionError::ConformanceMismatch)
+    );
+
     let mut unsupported_requirement = evaluation;
     let Some(requirement) = unsupported_requirement.sandbox_requirement.as_mut() else {
         return Err("sandbox requirement missing".into());

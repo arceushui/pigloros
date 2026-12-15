@@ -1,0 +1,24 @@
+{
+  "name": "draft-fork-not-found",
+  "operation_id": "getFork",
+  "request": {
+    "path": {
+      "fork_id": "01JC0GATEWAYW90F0RK0000001"
+    },
+    "headers": {}
+  },
+  "request_valid": true,
+  "response": {
+    "status": 404,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:not-found-or-unavailable",
+      "title": "Not found or unavailable",
+      "status": 404,
+      "detail": "the resource is not found or not available",
+      "instance": "/v1/forks/{fork_id}",
+      "code": "not-found-or-unavailable",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

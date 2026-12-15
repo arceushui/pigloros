@@ -29,9 +29,10 @@ use crate::selector::installation::authority::{
 pub use crate::selector::installation::fixture::ProviderDefect;
 use crate::selector::installation::fixture::{
     admitted_state, admitted_state_with_arguments, admitted_state_with_limits, ddi_fixture,
-    ddi_salt, execution_state, materialize_refused_state, materialize_state,
-    provider_executable_path, provider_revocation_update, runtime_acknowledgement, slot_evaluation,
-    ImageSigning, ProviderFixture, SyscallPolicy, DEFAULT_LIMITS, RUNTIME_KEY_SEED,
+    ddi_salt, execution_state, execution_state_for_subject, materialize_refused_state,
+    materialize_state, provider_executable_path, provider_revocation_update,
+    runtime_acknowledgement, slot_evaluation, ImageSigning, ProviderFixture, SyscallPolicy,
+    DEFAULT_LIMITS, RUNTIME_KEY_SEED,
 };
 use crate::selector::installation::{
     InstallationObjectKind, InstalledSelectorState, SANDBOX_ARTIFACT_ROOT,
@@ -266,6 +267,28 @@ impl StagedInstallation {
         }
         staged.install_provider_files(&admitted, provider)?;
         Ok(staged)
+    }
+
+    /// Stage a provider installation around a caller-supplied signed corpus, limits, and
+    /// execution mode (`0` for local, `1` for air-gapped), returning the staged installation
+    /// guard and the authority-bound evaluation request with `subject_artifact_digest` bound
+    /// to `SIM1.manifest_digest`.
+    ///
+    /// # Errors
+    /// Everything [`Self::stage_provider_execution_limited`] refuses.
+    pub fn stage_provider_corpus(
+        provider: &StagedProvider<'_>,
+        limits: &StagedLimits,
+        corpus: &crate::selector_test_support::Corpus,
+        execution_mode: u64,
+    ) -> Result<(Self, EvaluationRequest), Box<dyn Error>> {
+        let state =
+            provider_state_for_mode(provider, limits, ProviderDefect::None, execution_mode, true)?;
+        let mut staged = Self::create_parent()?;
+        let (evaluation, state) = execution_state_for_subject(state, corpus, true)?;
+        let admitted = materialize_state(Path::new(SANDBOX_ARTIFACT_ROOT), state)?;
+        staged.install_provider_files(&admitted, provider)?;
+        Ok((staged, evaluation))
     }
 
     /// [`Self::stage_provider_execution_limited`] with the installation made unfit for
@@ -589,6 +612,8 @@ pub fn bootstrap_with_defect(
             limits: &StagedLimits::DEFAULT,
             syscalls: SyscallPolicy::Fixture,
             defect,
+            execution_mode: 1,
+            include_plugin_capabilities: false,
         },
     )?;
     Ok(state.authenticate_bootstrap()?)
@@ -777,11 +802,23 @@ impl Drop for StagedInstallation {
 }
 
 /// Validate `provider`'s files and build the installation state around its
-/// image, adapter and provider binary.
+/// image, adapter and provider binary for air-gapped execution.
 fn provider_state(
     provider: &StagedProvider<'_>,
     limits: &StagedLimits,
     defect: ProviderDefect,
+) -> Result<InstalledSelectorState, Box<dyn Error>> {
+    provider_state_for_mode(provider, limits, defect, 1, false)
+}
+
+/// Validate `provider`'s files and build the installation state around its
+/// image, adapter and provider binary for the supplied execution mode.
+fn provider_state_for_mode(
+    provider: &StagedProvider<'_>,
+    limits: &StagedLimits,
+    defect: ProviderDefect,
+    execution_mode: u64,
+    include_plugin_capabilities: bool,
 ) -> Result<InstalledSelectorState, Box<dyn Error>> {
     let name = provider.key_file_name;
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
@@ -804,6 +841,8 @@ fn provider_state(
             limits,
             syscalls: SyscallPolicy::Guest,
             defect,
+            execution_mode,
+            include_plugin_capabilities,
         },
     )
 }

@@ -16,7 +16,10 @@ import argparse
 from pathlib import Path
 
 ADAPTER_SENTENCE = "The EAI1/EAO1 subject adapter is `apps/pos-plugin-conformance-adapter`."
-EVIDENCE = "Results are Local-relaxation engineering evidence, not hosted conformance."
+EVIDENCE = (
+    "Hosted execution runs under the Sandbox Provider in the dual-architecture QEMU TCG dev/test"
+    " lane; in-process test runs remain Local-relaxation engineering evidence."
+)
 WORKER = "The pos-plugin-worker binary must be built into the directory of this binary."
 
 SUPERVISOR_README = "crates/pos-plugin-supervisor/README.md"

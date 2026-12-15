@@ -1332,6 +1332,21 @@ fn feature_proof_value(proof: &HostFeatureProof) -> Value {
     ])
 }
 
+fn attempt_capabilities_match(
+    provider: &AdmittedSandboxProvider,
+    subject_adapter: SubjectAdapterKind,
+    required_capability: &RequiredProviderCapability,
+    attempt: &CaseAttempt,
+) -> bool {
+    if subject_adapter == SubjectAdapterKind::PublicPluginProtocol {
+        provider.supports_capabilities(&attempt.capability_ids)
+    } else {
+        attempt
+            .capability_ids
+            .contains(&required_capability.capability_id)
+    }
+}
+
 impl SelectorGrantCommitment {
     fn derive(
         provider: &AdmittedSandboxProvider,
@@ -1354,9 +1369,12 @@ impl SelectorGrantCommitment {
             || requirement.policy_epoch != provider.policy.policy_epoch()
             || u64::from(attempt.mode.code()) != launch.execution_mode.code()
             || attempt.fixture_digest == [0; 32]
-            || !attempt
-                .capability_ids
-                .contains(&requirement.required_provider_capability.capability_id)
+            || !attempt_capabilities_match(
+                provider,
+                evaluation.subject_adapter,
+                &requirement.required_provider_capability,
+                attempt,
+            )
             || !provider.supports_required_capability(&requirement.required_provider_capability)
         {
             return Err(SandboxAdmissionError::ConformanceMismatch);
