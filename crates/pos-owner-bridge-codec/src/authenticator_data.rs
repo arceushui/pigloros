@@ -34,7 +34,6 @@ const RP_ID_HASH: [u8; 32] = [
     0x8f, 0xe4, 0xae, 0xb9, 0xa2, 0x86, 0x32, 0xc7, 0x99, 0x5c, 0xf3, 0xba, 0x83, 0x1d, 0x97, 0x63,
 ];
 
-/// Exact byte size of an ADR-110 canonical COSE ES256 public-key encoding.
 pub const CANONICAL_COSE_ES256_KEY_BYTES: usize = 77;
 
 /// A syntactically valid closed COSE ES256 P-256 public key.
@@ -49,20 +48,16 @@ pub struct CoseEs256PublicKey {
 }
 
 impl CoseEs256PublicKey {
-    /// Return the P-256 affine x-coordinate from the closed COSE key.
     #[must_use]
     pub const fn x(self) -> [u8; 32] {
         self.x
     }
 
-    /// Return the P-256 affine y-coordinate from the closed COSE key.
     #[must_use]
     pub const fn y(self) -> [u8; 32] {
         self.y
     }
 
-    /// Re-encode this key in the fixed canonical COSE map required for a
-    /// `SubjectCredentialBindingV1`.
     #[must_use]
     pub fn canonical_encoding(self) -> [u8; CANONICAL_COSE_ES256_KEY_BYTES] {
         let mut output = [0; CANONICAL_COSE_ES256_KEY_BYTES];
@@ -73,7 +68,6 @@ impl CoseEs256PublicKey {
         output
     }
 
-    /// Return an uncompressed SEC1 point image for a P-256 verifier.
     #[must_use]
     pub fn uncompressed_sec1_bytes(self) -> [u8; 65] {
         let mut output = [0; 65];
@@ -100,7 +94,6 @@ impl CoseEs256PublicKey {
     }
 }
 
-/// Validated authenticator data extracted from a Create attestation object.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CreateAuthenticatorData<'a> {
     credential_id: &'a [u8],
@@ -111,38 +104,32 @@ pub struct CreateAuthenticatorData<'a> {
 }
 
 impl<'a> CreateAuthenticatorData<'a> {
-    /// Return the credential ID attested inside authenticator data.
     #[must_use]
     pub const fn credential_id(self) -> &'a [u8] {
         self.credential_id
     }
 
-    /// Return the closed ES256 public key extracted from authenticator data.
     #[must_use]
     pub const fn public_key(self) -> CoseEs256PublicKey {
         self.public_key
     }
 
-    /// Return the credential backup-eligibility bit.
     #[must_use]
     pub const fn backup_eligible(self) -> bool {
         self.backup_eligible
     }
 
-    /// Return the credential backup-state bit.
     #[must_use]
     pub const fn backup_state(self) -> bool {
         self.backup_state
     }
 
-    /// Return the authenticator's initial signature counter.
     #[must_use]
     pub const fn sign_count(self) -> u32 {
         self.sign_count
     }
 }
 
-/// Validated authenticator data extracted from a Get assertion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AssertionAuthenticatorData {
     backup_eligible: bool,
@@ -151,19 +138,16 @@ pub struct AssertionAuthenticatorData {
 }
 
 impl AssertionAuthenticatorData {
-    /// Return the credential backup-eligibility bit.
     #[must_use]
     pub const fn backup_eligible(self) -> bool {
         self.backup_eligible
     }
 
-    /// Return the credential backup-state bit.
     #[must_use]
     pub const fn backup_state(self) -> bool {
         self.backup_state
     }
 
-    /// Return the authenticator's assertion signature counter.
     #[must_use]
     pub const fn sign_count(self) -> u32 {
         self.sign_count
@@ -199,7 +183,6 @@ pub fn parse_none_attestation_object<'a>(
     }
     let (credential_id, cose_offset) = read_attested_credential_id(auth_data, raw_id)?;
     let (public_key, consumed) = parse_cose_es256_key(&auth_data[cose_offset..])?;
-    // `parse_cose_es256_key` cannot consume beyond the supplied suffix.
     finish_authenticator_data(
         auth_data,
         cose_offset + consumed,
@@ -248,9 +231,6 @@ fn read_attestation_envelope(input: &[u8]) -> Result<&[u8], VerificationReason> 
         }
     }
     reader.finish()?;
-    // The three accepted fields have distinct bits, duplicates and unknown
-    // fields return above, and the map length is exactly three. Thus every
-    // accepted traversal assigned `auth_data` exactly once.
     Ok(auth_data)
 }
 
@@ -318,11 +298,8 @@ const fn check_authenticator_flags(flags: u8) -> Result<(), VerificationReason> 
     }
 }
 
-/// Check the extension map and that nothing follows the parsed data.
-///
-/// Trailing bytes after a map-less authenticator-data image are reported as `Extensions`
-/// (ADR-110 §7: "`ED = 0` with trailing bytes"), which also covers trailing bytes after the
-/// COSE key of a Create reply.
+/// Trailing bytes after a map-less authenticator-data image (`ED = 0`) are reported as
+/// `Extensions`, which also covers trailing bytes after the COSE key of a Create reply.
 fn finish_authenticator_data(
     input: &[u8],
     mut offset: usize,
@@ -388,8 +365,6 @@ fn parse_cose_es256_key(input: &[u8]) -> Result<(CoseEs256PublicKey, usize), Ver
             }
             seen |= COSE_KTY_FIELD;
         } else if key.is_unsigned(3) {
-            // `reject_other_cose_algorithm` already proved the first label-3
-            // value is -7, so only a duplicate or non-integer value fails here.
             if seen & COSE_ALGORITHM_FIELD != 0 {
                 return Err(reader.fault);
             }
@@ -416,8 +391,6 @@ fn parse_cose_es256_key(input: &[u8]) -> Result<(CoseEs256PublicKey, usize), Ver
             return Err(reader.fault);
         }
     }
-    // Exactly five distinct closed labels are accepted above, and the map
-    // length is exactly five, so each field was assigned once.
     Ok((CoseEs256PublicKey { x, y }, reader.offset))
 }
 
