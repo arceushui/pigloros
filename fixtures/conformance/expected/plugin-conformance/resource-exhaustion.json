@@ -5,7 +5,7 @@
   "input_blake3_digest": "77f6870f0183c54ff24c1f37e480d344ff38e8043f1848429db3cbf908382e70",
   "status": "executed",
   "execution_result": {
-    "evidence": "local-relaxation",
+    "evidence": "hosted-sandbox-dev-test",
     "modes": [
       {
         "mode": "local",

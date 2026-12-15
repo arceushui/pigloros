@@ -7,6 +7,7 @@ use crate::error::CliError;
 pub mod enroll;
 pub mod grant_consent;
 pub mod read_field;
+pub mod rotate;
 pub mod write_field;
 
 /// Run the command of `request`.
@@ -19,6 +20,7 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
         Command::WriteField => write_field::run(env, request),
         Command::ReadField => read_field::run(env, request),
         Command::GrantConsent => grant_consent::run(env, request),
+        Command::Rotate => rotate::run(env, request),
     }
 }
 
@@ -56,6 +58,20 @@ mod tests {
             Ok(())
         );
         assert_eq!(env.stdout, WEIGHTS);
+        Ok(())
+    }
+
+    #[test]
+    fn the_registry_runs_rotate() -> TestResult {
+        let fixture = Installed::enrolled()?;
+        let mut env = SoftEnv {
+            terminal: Some(format!("{}\n", fixture.subject.inner()).into_bytes()),
+            ..fixture.env()
+        };
+        assert_eq!(
+            run(&mut env, &fixture.request(Command::Rotate, None)),
+            Ok(())
+        );
         Ok(())
     }
 

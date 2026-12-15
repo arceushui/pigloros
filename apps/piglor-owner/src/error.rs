@@ -58,11 +58,17 @@ pub enum CliError {
     ReadRefused,
     /// The process could not be hardened.
     HardeningFailed,
+    /// The subject has no active data key to rotate.
+    NotEnrolled,
+    /// Only keys whose destruction is pending remain, so the command waits.
+    DestructionRetryLater,
+    /// The typed confirmation is not the subject ID.
+    ConfirmationMismatch,
 }
 
 impl CliError {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 28] = [
         Self::MissingCommand,
         Self::UnknownCommand,
         Self::MissingArgument,
@@ -88,10 +94,13 @@ impl CliError {
         Self::WriteRefused,
         Self::ReadRefused,
         Self::HardeningFailed,
+        Self::NotEnrolled,
+        Self::DestructionRetryLater,
+        Self::ConfirmationMismatch,
     ];
 
     /// The fixed text of each kind, in declaration order.
-    const TEXTS: [&str; 25] = [
+    const TEXTS: [&str; 28] = [
         "missing command",
         "unknown command",
         "missing argument",
@@ -117,6 +126,9 @@ impl CliError {
         "write refused",
         "read refused",
         "process hardening failed",
+        "not enrolled",
+        "destruction pending, retry later",
+        "confirmation mismatch",
     ];
 
     /// The fixed text after `error: `.
@@ -225,6 +237,9 @@ mod tests {
             CliError::WriteRefused => (22, 1),
             CliError::ReadRefused => (23, 1),
             CliError::HardeningFailed => (24, 1),
+            CliError::NotEnrolled => (25, 1),
+            CliError::DestructionRetryLater => (26, 1),
+            CliError::ConfirmationMismatch => (27, 1),
         }
     }
 
@@ -281,6 +296,9 @@ mod tests {
             "write refused",
             "read refused",
             "process hardening failed",
+            "not enrolled",
+            "destruction pending, retry later",
+            "confirmation mismatch",
         ];
         for (kind, text) in CliError::ALL.iter().zip(expected_texts) {
             assert_eq!(kind.text(), text);
@@ -289,7 +307,7 @@ mod tests {
 
     #[test]
     fn all_lists_every_kind_once_in_order() {
-        assert_eq!(CliError::ALL.len(), 25);
+        assert_eq!(CliError::ALL.len(), 28);
         for (position, kind) in CliError::ALL.iter().enumerate() {
             assert_eq!(expected(*kind).0, position);
             assert_eq!(*kind as usize, position);
