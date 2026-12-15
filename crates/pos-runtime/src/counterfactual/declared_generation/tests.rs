@@ -78,7 +78,7 @@ impl FactualPrefixReadPortV1 for Prefix {
     }
 }
 
-fn intervention() -> InterventionV1 {
+fn intervention(effective_tick: u64) -> InterventionV1 {
     InterventionV1 {
         intervention_id: [1; 16],
         target_schema_id: 7,
@@ -86,7 +86,7 @@ fn intervention() -> InterventionV1 {
         target_field: "velocity".to_owned(),
         operation: InterventionOperationV1::AssignValue,
         value_digest: [2; 32],
-        effective_tick: FIRST,
+        effective_tick,
         ordinal: 0,
         principal_id: "principal:operator".to_owned(),
         capability: "intervene".to_owned(),
@@ -97,7 +97,7 @@ fn intervention() -> InterventionV1 {
     }
 }
 
-fn plan(horizon_tick: u64) -> CounterfactualPlanV1 {
+fn plan(horizon_tick: u64, effective_tick: u64) -> CounterfactualPlanV1 {
     CounterfactualPlanV1 {
         plan_id: [1; 16],
         room_id: String::new(),
@@ -108,7 +108,7 @@ fn plan(horizon_tick: u64) -> CounterfactualPlanV1 {
         parent_cut_digest: [0; 32],
         first_tick: FIRST,
         horizon_tick,
-        interventions: vec![intervention()],
+        interventions: vec![intervention(effective_tick)],
         exogenous_descriptors: Vec::new(),
         fixed_policy_descriptors: Vec::new(),
         classification_bundle_digest: [0; 32],
@@ -202,9 +202,15 @@ impl CounterfactualDeclaringTickStagerV1 for Chain {
 }
 
 fn chain(skew: u64, fail: bool) -> Result<Chain, Box<dyn Error>> {
-    let root = Hash::from_bytes(intervention().digest()?);
+    rooted(FIRST, skew, fail)
+}
+
+/// A chain whose first staged Tick is `start`, reading the root of the
+/// Intervention effective at `start`.
+fn rooted(start: u64, skew: u64, fail: bool) -> Result<Chain, Box<dyn Error>> {
+    let root = Hash::from_bytes(intervention(start).digest()?);
     Ok(Chain {
-        start: FIRST,
+        start,
         root,
         skew,
         fail,
@@ -215,18 +221,20 @@ fn declare(
     stager: &mut Chain,
     horizon_tick: u64,
 ) -> Result<CounterfactualDeclaredGenerationV1, CounterfactualAdmissionErrorV1> {
-    declare_from(stager, FIRST, horizon_tick)
+    declare_from(stager, (FIRST, FIRST), horizon_tick)
 }
 
+/// Declare from the frontier Tick `first_tick` over a plan whose Intervention
+/// is effective at `effective_tick`.
 fn declare_from(
     stager: &mut Chain,
-    first_tick: u64,
+    (first_tick, effective_tick): (u64, u64),
     horizon_tick: u64,
 ) -> Result<CounterfactualDeclaredGenerationV1, CounterfactualAdmissionErrorV1> {
     declare_generation(
         stager,
         &Prefix,
-        &plan(horizon_tick),
+        &plan(horizon_tick, effective_tick),
         generation(),
         (first_tick, HEAD),
     )
@@ -267,10 +275,9 @@ fn every_tick_to_the_horizon_is_declared_in_order() -> TestResult {
 
 #[test]
 fn a_frontier_after_the_first_tick_starts_the_declaration_there() -> TestResult {
-    let mut stager = chain(0, false)?;
-    stager.start = FIRST + 1;
-    let declared = declare_from(&mut stager, FIRST + 1, FIRST + 2)?;
-    let want = vec![(11, 0, 0), (12, 1, 0), (12, 1, 1), (13, 1, 0), (13, 1, 1)];
+    let mut stager = rooted(FIRST + 1, 0, false)?;
+    let declared = declare_from(&mut stager, (FIRST + 1, FIRST + 1), FIRST + 2)?;
+    let want = vec![(12, 0, 0), (12, 1, 0), (12, 1, 1), (13, 1, 0), (13, 1, 1)];
     assert_eq!(coordinates(&declared), want);
     Ok(())
 }
