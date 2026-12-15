@@ -1384,12 +1384,28 @@ fn build_ordinal_guest_attempt_binds_ordinal_and_unique_nonce() -> TestResult {
 
 #[test]
 fn completed_air_gapped_output_checks_records_and_reads_verified_stdout() -> TestResult {
+    use ed25519_dalek::Signer as _;
+
     let fixture = authenticated_transport_fixture()?;
     let mut bad = test_execution(b"bad", b"bad");
     assert_eq!(bad.completed_air_gapped_output(), Err(GuestReportError));
 
-    let mut cancelled_result = SandboxProviderResult::from_canonical_cbor(&fixture.spy1)?;
-    cancelled_result.outcome = crate::sandbox_provider_protocol::SandboxTerminalOutcome::Cancelled;
+    let parsed_result = SandboxProviderResult::from_canonical_cbor(&fixture.spy1)?;
+    let cancelled_fields = crate::sandbox_provider_protocol::SandboxProviderResultFields {
+        request_id: parsed_result.request_id,
+        attempt_id: parsed_result.attempt_id,
+        outcome: crate::sandbox_provider_protocol::SandboxTerminalOutcome::Cancelled,
+        agr1_digest: parsed_result.agr1_digest,
+        spr1_digest: parsed_result.spr1_digest,
+        output: None,
+        operational_events: parsed_result.operational_events,
+        runtime_attestation_key_id: parsed_result.runtime_attestation_key_id,
+    };
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let digested = SandboxProviderResult::self_digested(cancelled_fields)?;
+    let signature = signing_key.sign(&digested.signature_message()).to_bytes();
+    let verified = digested.verify(signature, &signing_key.verifying_key())?;
+    let cancelled_result = SandboxProviderResult::new(verified, &signing_key.verifying_key())?;
     let cancelled_bytes = cancelled_result.to_canonical_cbor()?;
     let mut cancelled = test_execution(&fixture.spr1, &cancelled_bytes);
     assert_eq!(
@@ -1420,5 +1436,32 @@ fn completed_air_gapped_output_checks_records_and_reads_verified_stdout() -> Tes
     assert!(!output.stdout.is_empty());
     assert_ne!(output.receipt_digest, [0; 32]);
     assert_ne!(output.agr1_digest, [0; 32]);
+    Ok(())
+}
+
+#[test]
+fn air_gapped_corpus_with_144_payloads_verifies_and_preserves_ordinals() -> TestResult {
+    let payloads: Vec<Vec<u8>> = (0u8..144).map(|slot| vec![0x4e, 0x49, slot]).collect();
+    let corpus = crate::selector_test_support::air_gapped_corpus_with_payloads(
+        57_000,
+        [100_000; 8],
+        &payloads,
+    )?;
+    let request = EvaluationRequest::from_canonical_cbor(&corpus.request)?;
+    let operator = crate::selector_test_support::trust_policy_operator()?;
+    let mut reader = std::io::Cursor::new(&corpus.archive);
+    let verified = crate::signed_bundle::verify_signed_bundle_reader(
+        &mut reader,
+        &corpus.trust_policy,
+        &operator,
+        &request,
+    )?;
+    let profile = crate::profile::Profile::from_bundle(&verified, &request)?;
+    let selected = profile.selected_fixtures(&request);
+    assert_eq!(selected.len(), 150);
+    assert_eq!(selected[0].case_id, "case-0");
+    assert_eq!(selected[1].case_id, "case-0-ni-001");
+    assert_eq!(selected[143].case_id, "case-0-ni-143");
+    assert_eq!(selected[144].case_id, "case-1");
     Ok(())
 }

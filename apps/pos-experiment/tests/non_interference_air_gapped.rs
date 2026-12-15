@@ -1017,6 +1017,7 @@ mod linux_subject_dispatch {
         let mut attempt =
             pos_reference::adapter_transport::read_attempt(Cursor::new(&ordinal_attempt.input))?;
         attempt.payload.bytes.clone_from(&payloads[0]);
+        attempt.payload.digest = *blake3::hash(&attempt.payload.bytes).as_bytes();
         let mut eai1 = Vec::new();
         pos_reference::adapter_transport::write_attempt(&mut eai1, &attempt)?;
         let work = tempfile::tempdir()?;

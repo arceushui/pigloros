@@ -1985,11 +1985,11 @@ fn fixtures(
             let evidence_path = format!("fixtures/case-{family}.evidence");
             let output_path = format!("fixtures/case-{family}.expected");
             insert_family_members(members, family, real, expected, options)?;
-            if let Some(payload) = options
-                .extra_payloads
-                .and_then(|payloads| payloads.get(usize::try_from(family).ok()?))
-            {
-                members.insert(payload_path.clone(), (payload.clone(), 0));
+            if family == 0 {
+                if let Some(payload) = options.extra_payloads.and_then(|payloads| payloads.first())
+                {
+                    members.insert(payload_path.clone(), (payload.clone(), 0));
+                }
             }
             let provider = identity.key();
             let (transition, trust_binding, release_binding) = downgrade_bindings(
@@ -2059,13 +2059,11 @@ fn fixtures(
         })
         .collect::<TestResult<Vec<Value>>>()?;
     if let Some(extra_payloads) = options.extra_payloads {
-        append_extra_payload_fixtures(
-            &mut all_fixtures,
-            members,
-            execution,
-            options,
-            extra_payloads,
-        )?;
+        let mut extras = Vec::new();
+        append_extra_payload_fixtures(&mut extras, members, execution, options, extra_payloads)?;
+        // Insert immediately after family 0 (`case-0`) so fixture_key stays
+        // strictly increasing: ("case-0") < ("case-0-ni-001") < ... < (family 1).
+        all_fixtures.splice(1..1, extras);
     }
     Ok(all_fixtures)
 }
@@ -2089,9 +2087,9 @@ fn append_extra_payload_fixtures(
     let replay_claim = failure_replay_claim(0, options.failure_redaction_state);
     let budget = options.fixture_budgets[0];
     let capabilities = vec![text(TEST_CAPABILITY)];
-    for (offset, payload) in extra_payloads.iter().skip(7).enumerate() {
-        let index = offset + 7;
-        let case_id = format!("ni-air-gapped-{index:03}");
+    for (offset, payload) in extra_payloads.iter().skip(1).enumerate() {
+        let index = offset + 1;
+        let case_id = format!("case-0-ni-{index:03}");
         let payload_path = format!("fixtures/{case_id}.input");
         members.insert(payload_path.clone(), (payload.clone(), 0));
         let mut fixture = vec![

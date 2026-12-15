@@ -196,7 +196,13 @@ impl<E: GuestExchange + fmt::Debug> NonInterferenceSandboxExecutorV1 for GuestSa
         let ordinal = u16::from(slot);
         let attempt =
             build_ordinal_guest_attempt(&self.admitted, &self.evaluation, ordinal, self.now_secs)
-                .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)?;
+                .map_err(|err| {
+                    drop(writeln!(
+                        std::io::stderr().lock(),
+                        "pos-ni-air-gapped-driver: ordinal {ordinal} build_ordinal_guest_attempt failed: {err:?}",
+                    ));
+                    NonInterferenceNonExecutedCauseV1::Unavailable
+                })?;
         let job = GuestExecuteJob {
             evaluation: &self.evaluation,
             spx1: &attempt.spx1,
