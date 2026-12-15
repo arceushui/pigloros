@@ -1,6 +1,8 @@
 #![cfg(any(test, feature = "test-support"))]
 //! Enrollment through the qualified stores while a second root appears.
 
+use std::cell::Cell;
+
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
 use pos_owner_bridge::fake::clock::{FakeClock, FakeRandom};
@@ -11,7 +13,8 @@ use pos_owner_bridge::fake::surface::{FakeSurface, SurfaceConfig};
 use pos_owner_bridge::{BridgeConfig, BridgeError, OwnerBridge};
 use pos_owner_bridge_codec::SubjectId;
 use pos_store::sqlite::owner_store_adapters::{
-    add_owned_root_timeline, destroy_subject_key, key_lifecycle, read_key_staging_records,
+    add_owned_root_timeline, commit_key_staging_record, destroy_subject_key, key_lifecycle,
+    read_key_staging_records, register_staged_key, subject_root_timeline,
 };
 use pos_store::sqlite::subject_key_staging::SubjectKeyLifecycleV1;
 use ulid::Ulid;
@@ -22,14 +25,17 @@ use crate::enrollment::OwnerEnrollmentAdapter;
 const CREDENTIAL_ID: [u8; 2] = [0x80, 0x81];
 const OTHER_CREDENTIAL_ID: [u8; 2] = [0x82, 0x83];
 
-/// A change that a concurrent writer makes to the store.
-type Race = fn(&mut QualifiedSqliteStoreV1, EntityId) -> Result<(), OwnerError>;
+/// A change that a concurrent writer makes to the store; it returns whether
+/// the change applied.
+type Race = fn(&mut QualifiedSqliteStoreV1, EntityId) -> bool;
 
 /// The qualified stores, with `race` applied for the subject right after the
-/// staging record commits, as a concurrent Gateway writer would.
+/// staging record commits, as a concurrent Gateway writer would. `injected`
+/// records whether the change applied.
 struct RacingStores<'a> {
     inner: QualifiedOwnerStores<'a>,
     race: Option<Race>,
+    injected: &'a Cell<bool>,
 }
 
 impl EnrollmentStore for RacingStores<'_> {
@@ -53,10 +59,10 @@ impl EnrollmentStore for RacingStores<'_> {
     ) -> Result<SubjectStoreFileIdV1, OwnerError> {
         self.inner
             .commit_staging_record(owner_id, subject_id, epoch)
-            .and_then(|file_id| {
-                self.race
-                    .map_or(Ok(()), |race| race(self.inner.store, subject_id))
-                    .map(|()| file_id)
+            .inspect(|_| {
+                if let Some(race) = self.race {
+                    self.injected.set(race(self.inner.store, subject_id));
+                }
             })
     }
 
@@ -69,28 +75,36 @@ impl EnrollmentStore for RacingStores<'_> {
     }
 }
 
-fn add_root(store: &mut QualifiedSqliteStoreV1, subject: EntityId) -> Result<(), OwnerError> {
-    store
-        .guarded(|binding| add_owned_root_timeline(binding, subject))
-        .ok()
-        .and_then(Result::ok)
-        .ok_or(REGISTRY)
-        .map(|_timeline| ())
+fn applied<T>(
+    store: &mut QualifiedSqliteStoreV1,
+    change: impl FnOnce(&mut ProtectedStoreFileBindingV1<'_>) -> Result<T, CoreError>,
+) -> bool {
+    store.guarded(change).ok().and_then(Result::ok).is_some()
 }
 
-fn destroy_first_key(
-    store: &mut QualifiedSqliteStoreV1,
-    subject: EntityId,
-) -> Result<(), OwnerError> {
-    subject_owner_id(subject)
-        .ok()
-        .and_then(|owner| {
-            store
-                .guarded(|binding| destroy_subject_key(binding, owner.as_str(), 1))
-                .ok()
-                .and_then(Result::ok)
+fn add_root(store: &mut QualifiedSqliteStoreV1, subject: EntityId) -> bool {
+    applied(store, |binding| add_owned_root_timeline(binding, subject))
+}
+
+fn destroy_first_key(store: &mut QualifiedSqliteStoreV1, subject: EntityId) -> bool {
+    subject_owner_id(subject).is_ok_and(|owner| {
+        applied(store, |binding| {
+            destroy_subject_key(binding, owner.as_str(), 1)
         })
-        .ok_or(REGISTRY)
+    })
+}
+
+/// A concurrent enrollment or rotation that registers `EPOCH` for the subject.
+fn register_epoch<const EPOCH: u64>(store: &mut QualifiedSqliteStoreV1, subject: EntityId) -> bool {
+    subject_owner_id(subject).is_ok_and(|owner| {
+        applied(store, |binding| {
+            let owner_id = owner.as_str();
+            let digest = Hash::from_bytes([9; 32]);
+            let timeline = subject_root_timeline(binding, subject)?;
+            commit_key_staging_record(binding, owner_id, EPOCH, timeline)?;
+            register_staged_key(binding, owner_id, EPOCH, timeline, digest)
+        })
+    })
 }
 
 fn honest_bridge(credential: &[u8]) -> TestResult<OwnerBridge<FakeHost, FakeRandom, FakeClock>> {
@@ -156,13 +170,16 @@ fn racing_enrollment(
     root: &mut OwnerRootV1,
     (subject_id, attempt): (SubjectId, Attempt),
     race: Option<Race>,
-) -> TestResult<Result<(), BridgeError>> {
+) -> TestResult<(Result<(), BridgeError>, bool)> {
     let seams = root.seams();
+    let injected = Cell::new(false);
     let stores = RacingStores {
         inner: QualifiedOwnerStores::for_enrollment(seams.store, attempt.enrollment),
         race,
+        injected: &injected,
     };
-    enroll_over(seams.lock, stores, (subject_id, attempt))
+    let outcome = enroll_over(seams.lock, stores, (subject_id, attempt))?;
+    Ok((outcome, injected.get()))
 }
 
 fn artifact_count(lock: &SubjectEncryptorLock) -> TestResult<usize> {
@@ -222,7 +239,7 @@ fn a_second_root_between_steps_2_and_6_is_refused_and_p5_removes_the_attempt() -
     reset_ledger(root.seams().lock)?;
     assert_eq!(
         racing_enrollment(&mut root, (subject_id, FIRST), Some(add_root))?,
-        Err(BridgeError::Owner(REGISTRY))
+        (Err(BridgeError::Owner(REGISTRY)), true)
     );
     assert_eq!(
         leftovers(&mut root, &owner_id)?,
@@ -243,11 +260,11 @@ fn a_rotated_key_destroyed_between_steps_2_and_6_is_refused_and_p5_removes_the_a
     reset_ledger(root.seams().lock)?;
     assert_eq!(
         racing_enrollment(&mut root, (subject_id, FIRST), None)?,
-        Ok(())
+        (Ok(()), false)
     );
     assert_eq!(
         racing_enrollment(&mut root, (subject_id, ROTATION), Some(destroy_first_key))?,
-        Err(BridgeError::Owner(REGISTRY))
+        (Err(BridgeError::Owner(REGISTRY)), true)
     );
     assert_eq!(
         leftovers(&mut root, &owner_id)?,
@@ -256,6 +273,58 @@ fn a_rotated_key_destroyed_between_steps_2_and_6_is_refused_and_p5_removes_the_a
     assert_eq!(
         store_state(root.seams().store, (&owner_id, 2))?,
         (0, SubjectKeyLifecycleV1::Absent)
+    );
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_concurrent_enrollment_between_steps_2_and_6_is_refused_and_p5_keeps_the_attempt() -> TestResult
+{
+    let subject_id = SubjectId::from_bytes([0x12; 16]);
+    let subject = EntityId::from_ulid(Ulid::from_bytes(*subject_id.as_bytes()));
+    let owner_id = subject_owner_id(subject)?.as_str().to_owned();
+    let fixture = installed(&[subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    reset_ledger(root.seams().lock)?;
+    assert_eq!(
+        racing_enrollment(&mut root, (subject_id, FIRST), Some(register_epoch::<2>))?,
+        (Err(BridgeError::Owner(REGISTRY)), true)
+    );
+    assert_eq!(
+        leftovers(&mut root, &owner_id)?,
+        (2, 1, 1, SubjectKeyLifecycleV1::Absent)
+    );
+    assert_eq!(
+        store_state(root.seams().store, (&owner_id, 2))?.1,
+        SubjectKeyLifecycleV1::Live(Hash::from_bytes([9; 32]))
+    );
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_concurrent_rotation_between_steps_2_and_6_is_refused_and_p5_keeps_the_attempt() -> TestResult {
+    let subject_id = SubjectId::from_bytes([0x13; 16]);
+    let subject = EntityId::from_ulid(Ulid::from_bytes(*subject_id.as_bytes()));
+    let owner_id = subject_owner_id(subject)?.as_str().to_owned();
+    let fixture = installed(&[subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    reset_ledger(root.seams().lock)?;
+    assert_eq!(
+        racing_enrollment(&mut root, (subject_id, FIRST), None)?,
+        (Ok(()), false)
+    );
+    assert_eq!(
+        racing_enrollment(&mut root, (subject_id, ROTATION), Some(register_epoch::<3>))?,
+        (Err(BridgeError::Owner(REGISTRY)), true)
+    );
+    let (artifacts, rows, records, first) = leftovers(&mut root, &owner_id)?;
+    assert_eq!((artifacts, rows, records), (4, 2, 1));
+    assert!(matches!(first, SubjectKeyLifecycleV1::Live(_)));
+    assert_eq!(
+        store_state(root.seams().store, (&owner_id, 3))?.1,
+        SubjectKeyLifecycleV1::Live(Hash::from_bytes([9; 32]))
     );
     root.close()?;
     Ok(())
