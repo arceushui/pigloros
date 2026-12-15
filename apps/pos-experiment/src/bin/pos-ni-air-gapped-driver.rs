@@ -7,28 +7,12 @@
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
-    use std::io::Write as _;
-
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    match pos_experiment::non_interference_harness::sandbox_driver::run_driver_cli_v1(&args) {
-        Ok(summary) => {
-            drop(writeln!(
-                std::io::stdout().lock(),
-                "air_gapped_nia1={}\ttotal_nia1={}\tnir1={}",
-                summary.air_gapped_nia1.len(),
-                summary.total_nia1_count,
-                summary.nir1_report_digest,
-            ));
-            std::process::ExitCode::SUCCESS
-        }
-        Err(error) => {
-            drop(writeln!(
-                std::io::stderr().lock(),
-                "pos-ni-air-gapped-driver: {error}"
-            ));
-            std::process::ExitCode::FAILURE
-        }
-    }
+    pos_experiment::non_interference_harness::sandbox_driver::exit_status_v1(
+        pos_experiment::non_interference_harness::sandbox_driver::run_driver_cli_v1(&args),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    )
 }
 
 #[cfg(not(target_os = "linux"))]

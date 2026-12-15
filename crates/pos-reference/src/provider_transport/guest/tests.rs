@@ -1347,3 +1347,19 @@ fn an_admission_that_fails_for_another_reason_has_no_code() {
         );
     }
 }
+
+#[test]
+fn rebind_spx1_input_rebinds_attempt_id_and_input_digest() -> TestResult {
+    let fixture = authenticated_transport_fixture()?;
+    let attempt_id = [0x4e; 16];
+    let payload = b"non-interference-nlq1-bytes";
+    let template_bytes = fixture.request.to_canonical_cbor()?;
+    let encoded = rebind_spx1_input(&template_bytes, attempt_id, payload)?;
+    let decoded =
+        crate::sandbox_provider_protocol::SandboxExecuteRequest::from_canonical_cbor(&encoded)?;
+    assert_eq!(decoded.attempt_id, attempt_id);
+    assert_eq!(decoded.adapter_input.byte_length, payload.len() as u64);
+
+    assert!(rebind_spx1_input(&[0xff], attempt_id, payload).is_err());
+    Ok(())
+}

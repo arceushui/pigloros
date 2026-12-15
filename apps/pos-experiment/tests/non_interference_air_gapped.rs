@@ -786,4 +786,207 @@ mod linux_subject_dispatch {
         assert!(!bad_cli.status.success());
         Ok(())
     }
+
+    #[test]
+    fn sandbox_driver_validation_and_exit_status_cover_all_paths() -> TestResult {
+        use pos_experiment::non_interference_harness::sandbox_driver::{
+            check_execution_outcome_v1, exit_status_v1, validate_execution_records_v1,
+            AirGappedMatrixSummaryV1,
+        };
+        use pos_reference::sandbox_provider_protocol::SandboxTerminalOutcome;
+
+        // exit_status_v1 both Ok and Err branches.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let summary = AirGappedMatrixSummaryV1 {
+            air_gapped_nia1: BTreeMap::new(),
+            total_nia1_count: 192,
+            nir1_report_digest: "a".repeat(64),
+            nir1_all_equal: true,
+        };
+        assert_eq!(
+            exit_status_v1(Ok(summary), &mut stdout, &mut stderr),
+            std::process::ExitCode::SUCCESS
+        );
+        assert!(!stdout.is_empty());
+        assert_eq!(
+            exit_status_v1(Err("boom".to_owned()), &mut stdout, &mut stderr),
+            std::process::ExitCode::FAILURE
+        );
+        assert!(!stderr.is_empty());
+
+        // check_execution_outcome_v1 and validate_execution_records_v1.
+        let valid = check_execution_outcome_v1(
+            SandboxTerminalOutcome::Completed,
+            [0x11; 32],
+            false,
+            b"spr1",
+            [0x22; 32],
+            b"stdout".to_vec(),
+        )?;
+        assert!(valid.kernel_audited && valid.network_denied);
+        assert_eq!(
+            check_execution_outcome_v1(
+                SandboxTerminalOutcome::Cancelled,
+                [0x11; 32],
+                false,
+                b"spr1",
+                [0x22; 32],
+                Vec::new(),
+            ),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+        assert_eq!(
+            check_execution_outcome_v1(
+                SandboxTerminalOutcome::Completed,
+                [0; 32],
+                false,
+                b"spr1",
+                [0x22; 32],
+                Vec::new(),
+            ),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+        assert_eq!(
+            check_execution_outcome_v1(
+                SandboxTerminalOutcome::Completed,
+                [0x11; 32],
+                true,
+                b"spr1",
+                [0x22; 32],
+                Vec::new(),
+            ),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+        assert_eq!(
+            validate_execution_records_v1(b"bad", b"bad", [0x22; 32], Vec::new()),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct RefusingExchange;
+
+    impl pos_reference::provider_transport::guest::GuestExchange for RefusingExchange {
+        fn execute_observing_grant(
+            &self,
+            _admitted: &pos_reference::sandbox_provider_protocol::AdmittedSandboxProvider,
+            _grant: &pos_reference::provider_transport::guest::GuestCommitment,
+            _job: &pos_reference::provider_transport::guest::GuestExecuteJob<'_>,
+            _input: &mut (impl std::io::Read + std::io::Seek),
+            _wait: (
+                &impl pos_reference::provider_transport::guest::GuestClock,
+                std::time::Duration,
+            ),
+            _granted: impl FnMut([u8; 32]),
+        ) -> Result<
+            pos_reference::provider_transport::guest::GuestExecution,
+            pos_reference::provider_transport::guest::GuestWaitError,
+        > {
+            Err(pos_reference::provider_transport::guest::GuestWaitError::Refused(None))
+        }
+
+        fn cancel(
+            &self,
+            _: &pos_reference::sandbox_provider_protocol::AdmittedSandboxProvider,
+            _: &pos_reference::sandbox_provider_protocol::SandboxCancelRequest,
+            _: &[u8],
+            _: Option<[u8; 32]>,
+            _: std::time::Duration,
+            _: (impl FnOnce(), impl FnOnce()),
+        ) -> Result<
+            pos_reference::sandbox_provider_protocol::AuthenticatedCancellation,
+            pos_reference::provider_transport::guest::GuestControlError,
+        > {
+            Err(
+                pos_reference::provider_transport::guest::GuestControlError::Unreachable(
+                    pos_reference::selector::SelectorBoundaryError::ArtifactInvalid,
+                ),
+            )
+        }
+
+        fn revoke(
+            &self,
+            _: &pos_reference::sandbox_provider_protocol::AdmittedSandboxProvider,
+            _: &pos_reference::provider_admission::test_support::ProviderRevocation,
+            _: std::time::Duration,
+        ) -> Result<
+            pos_reference::provider_transport::guest::GuestAcknowledgement,
+            pos_reference::provider_transport::guest::GuestRevocationError,
+        > {
+            Err(
+                pos_reference::provider_transport::guest::GuestRevocationError::Unreachable(
+                    pos_reference::selector::SelectorBoundaryError::ArtifactInvalid,
+                ),
+            )
+        }
+
+        fn describe(
+            &self,
+            _: &pos_reference::sandbox_provider_protocol::AdmittedSandboxProvider,
+            _: [u8; 16],
+            _: [u8; 16],
+            _: std::time::Duration,
+        ) -> Result<Vec<u8>, pos_reference::selector::SelectorBoundaryError> {
+            Err(pos_reference::selector::SelectorBoundaryError::ArtifactInvalid)
+        }
+    }
+
+    #[test]
+    fn sandbox_driver_connect_with_and_matrix_error_paths() -> TestResult {
+        use pos_experiment::non_interference_harness::sandbox_driver::{
+            build_attempt_spx1_v1, load_staged_templates_v1, run_air_gapped_matrix_v1,
+            GuestSandboxExecutorV1,
+        };
+        use pos_reference::provider_admission::test_support::admitted_execution;
+
+        // load_staged_templates_v1 + connect_with + execute_attempt error paths.
+        let exports = tempfile::tempdir()?;
+        assert!(load_staged_templates_v1(exports.path()).is_err());
+        fs::write(exports.path().join("spx1"), b"not-cbor")?;
+        assert!(load_staged_templates_v1(exports.path()).is_err());
+        fs::write(exports.path().join("evaluation"), b"not-cbor")?;
+        assert!(load_staged_templates_v1(exports.path()).is_err());
+
+        let (evaluation, admitted) = admitted_execution()?;
+        fs::write(
+            exports.path().join("evaluation"),
+            evaluation.to_canonical_cbor()?,
+        )?;
+        assert!(build_attempt_spx1_v1(b"bad", 1, b"req").is_err());
+
+        let mut exec = GuestSandboxExecutorV1::connect_with(
+            exports.path(),
+            || Ok(admitted),
+            |_| Ok(RefusingExchange),
+            1_700_000_000,
+        )?;
+        assert_eq!(
+            exec.execute_attempt(b"req"),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+
+        // run_air_gapped_matrix_v1 error paths: failing executor & missing dir.
+        let out = tempfile::tempdir()?;
+        let fixtures_root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(StaticSandboxExecutor {
+                outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
+            }),
+            &fixtures_root,
+            out.path(),
+        )
+        .is_err());
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(StaticSandboxExecutor {
+                outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
+            }),
+            &out.path().join("missing-fixtures"),
+            out.path(),
+        )
+        .is_err());
+        Ok(())
+    }
 }

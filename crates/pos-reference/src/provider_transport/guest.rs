@@ -221,17 +221,21 @@ impl GuestProviderClient {
     }
 }
 
-/// Rebind a staged `SPX1` template to a fresh `attempt_id` and raw adapter
-/// input bytes, returning the canonical `SPX1` bytes.
+/// Rebind a staged canonical `SPX1` template to a fresh `attempt_id` and raw
+/// adapter input bytes, returning the canonical `SPX1` bytes.
 ///
 /// # Errors
 /// Returns [`crate::sandbox_provider_protocol::SandboxProviderProtocolError`]
-/// if the rebound request violates protocol bounds or canonical encoding.
+/// if the template or rebound request violates protocol bounds or canonical
+/// encoding.
 pub fn rebind_spx1_input(
-    template: &crate::sandbox_provider_protocol::SandboxExecuteRequest,
+    template_spx1: &[u8],
     attempt_id: [u8; 16],
     request_bytes: &[u8],
 ) -> Result<Vec<u8>, crate::sandbox_provider_protocol::SandboxProviderProtocolError> {
+    let template = crate::sandbox_provider_protocol::SandboxExecuteRequest::from_canonical_cbor(
+        template_spx1,
+    )?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"PiglorOS.SandboxInputBytes.v1\0");
     hasher.update(request_bytes);
@@ -240,10 +244,10 @@ pub fn rebind_spx1_input(
         digest: *hasher.finalize().as_bytes(),
     };
     crate::sandbox_provider_protocol::SandboxExecuteRequest::for_selector(
-        template.request.clone(),
+        template.request,
         attempt_id,
-        template.authority.clone(),
-        template.capability_ids.clone(),
+        template.authority,
+        template.capability_ids,
         adapter_input,
         Vec::new(),
     )?
