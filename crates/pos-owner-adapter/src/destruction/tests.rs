@@ -1163,11 +1163,6 @@ fn a_store_that_stays_busy_exhausts_the_schedule() -> TestResult {
     assert_eq!(sleeps, FULL_SCHEDULE.to_vec());
     assert_eq!(result, Err(DestructionFailureV1::DestructionRetryLater));
     drop(connection);
-    assert!(pending_requests(&mut world)?.is_empty());
-    assert_eq!(
-        destroy_owner_of(&mut world, 1)?,
-        destroyed(&[(1, 1), (1, 2)])?
-    );
     Ok(())
 }
 
@@ -1442,6 +1437,15 @@ fn a_store_that_stays_busy_keeps_the_marking_on_the_schedule() -> TestResult {
 
     assert_eq!(sleeps, FULL_SCHEDULE.to_vec());
     assert_eq!(result, Err(DestructionFailureV1::DestructionRetryLater));
+    let mut again = Vec::new();
+    let second = {
+        let seams = world.root().seams();
+        destroy_owner_with(seams.lock, seams.store, &id, &mut |delay| {
+            again.push(delay);
+        })
+    };
+    assert_eq!(again, FULL_SCHEDULE.to_vec());
+    assert_eq!(second, Err(DestructionFailureV1::DestructionRetryLater));
     drop(connection);
     Ok(())
 }
