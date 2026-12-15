@@ -119,12 +119,14 @@ fn a_corrupt_ledger_refuses_a_second_enrollment_at_startup() -> TestResult {
 }
 
 #[test]
-fn a_lost_signing_key_file_refuses_a_further_enrollment() -> TestResult {
-    let fixture = Installed::enrolled()?;
+fn a_lost_signing_key_file_refuses_the_enrollment_of_another_subject() -> TestResult {
+    let (fixture, subject) = Installed::with_second_subject()?;
+    fixture.enroll()?;
     fs::remove_file(fixture.state_leaf().join("owner-signing-key.v1"))?;
     let requests = fixture.device.requests().len();
+    let second = fixture.request_for(subject, Command::Enroll);
     assert_eq!(
-        enroll(&fixture, &mut fixture.env()),
+        run(&mut fixture.env(), &second),
         Err(CliError::SigningIdentityRefused)
     );
     assert_eq!(artifacts(&fixture)?.len(), 2);
