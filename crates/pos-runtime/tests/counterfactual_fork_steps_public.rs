@@ -730,3 +730,23 @@ fn a_view_with_a_delivered_intervention_is_not_empty() -> TestResult {
 fn a_driver_that_does_not_override_declares_no_target() {
     assert_eq!(SilentDriver.intervention_targets(), Vec::new());
 }
+
+#[test]
+fn the_registry_exposes_each_declared_target_once_in_registration_order() -> TestResult {
+    let world = world_targeting(
+        vec![target(7, VELOCITY), target(7, MASS)],
+        vec![target(7, MASS), target(9, VELOCITY)],
+    )?;
+    assert_eq!(
+        world.registry.declared_intervention_targets(),
+        vec![target(7, VELOCITY), target(7, MASS), target(9, VELOCITY)]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_registry_exposes_no_target_when_no_driver_declares_one() -> TestResult {
+    let world = world()?;
+    assert_eq!(world.registry.declared_intervention_targets(), Vec::new());
+    Ok(())
+}
