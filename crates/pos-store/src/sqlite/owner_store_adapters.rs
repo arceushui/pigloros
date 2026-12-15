@@ -18,7 +18,7 @@
 
 use pos_core::{
     error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, Hash,
-    KeyRegistrationOutcomeV1, PublicKey,
+    KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyRegistrationOutcomeV1, PublicKey,
 };
 
 use super::erasure_fence_rows::{require_erasure_fence_table_readable, ErasureFenceRefusalV1};
@@ -31,6 +31,7 @@ use super::subject_append_receipts::{
     insert_subject_append_receipt, lookup_subject_append_receipt, SubjectAppendReceiptLookupV1,
     SubjectAppendReceiptRefusalV1, SubjectAppendReceiptV1,
 };
+use super::subject_key_deletion::{SubjectKeyDeletionArtifactV1, SubjectKeyDeletionRowV1};
 use super::subject_key_staging::{
     PendingKeyDestructionsV1, SubjectKeyLifecycleV1, SubjectKeyStagingIdentityV1,
     SubjectKeyStagingRecordV1,
@@ -361,6 +362,70 @@ pub fn pending_key_destructions(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
 ) -> Result<PendingKeyDestructionsV1, CoreError> {
     binding.store().pending_subject_key_destructions()
+}
+
+/// Commit the `Started` receipt of one artifact of `request`.
+///
+/// # Errors
+/// Fails closed with the receipt store's refusal for a request that is not
+/// pending, a row of another identity or a failed write.
+pub fn record_key_deletion_started(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    request: &KeyDestructionRequestV1,
+    artifact: SubjectKeyDeletionArtifactV1,
+    artifact_identity: &[u8],
+) -> Result<(), CoreError> {
+    binding
+        .store()
+        .record_subject_key_deletion_started(request, artifact, artifact_identity)
+}
+
+/// Commit `Confirmed` on a started receipt and return its receipt digest.
+///
+/// # Errors
+/// Fails closed with the receipt store's refusal for a request that is not
+/// pending, a row that was never started or is confirmed with other evidence,
+/// or a failed write.
+pub fn confirm_key_deletion(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    request: &KeyDestructionRequestV1,
+    artifact: SubjectKeyDeletionArtifactV1,
+    artifact_identity: &[u8],
+    absence_evidence: &[u8],
+) -> Result<Hash, CoreError> {
+    binding.store().confirm_subject_key_deletion(
+        request,
+        artifact,
+        artifact_identity,
+        absence_evidence,
+    )
+}
+
+/// Read every receipt row of `request`.
+///
+/// # Errors
+/// Fails closed with the receipt store's refusal for an unreadable or
+/// malformed table.
+pub fn key_deletion_receipts(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    request: &KeyDestructionRequestV1,
+) -> Result<Vec<SubjectKeyDeletionRowV1>, CoreError> {
+    binding.store().subject_key_deletion_receipts(request)
+}
+
+/// Finalize the destruction of `request` once every receipt is confirmed.
+///
+/// # Errors
+/// Fails closed with the receipt store's refusal for a request that is not
+/// pending, a receipt that is missing or not confirmed, or a failed write.
+pub fn complete_key_destruction(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    request: KeyDestructionRequestV1,
+) -> Result<KeyDestructionOutcomeV1, CoreError> {
+    binding
+        .store()
+        .complete_subject_key_destruction_with_receipts(request)
+        .map(|(outcome, _)| outcome)
 }
 
 /// Register the owner's own signing identity, the fixed owner id and role, at
