@@ -18,9 +18,10 @@
 //! - Fork: [`NonInterferenceForkRunnerV1`] runs the subject in an ordinary
 //!   Fork of its Timeline cut at a Tick Boundary. The G-FORK adapter captures
 //!   the records-form Fork artifacts for `NI-FORK-008`.
-//! - Air-Gapped: [`NonInterferenceAirGappedRunnerV1`] returns the typed
-//!   non-executed [`NonInterferenceNonExecutedCauseV1::Unavailable`] for each
-//!   run. A Local-mode run is not counted as Air-Gapped evidence.
+//! - Air-Gapped: [`NonInterferenceAirGappedRunnerV1`] executes only through a
+//!   kernel-audited Sandbox Provider executor and otherwise returns the typed
+//!   non-executed [`NonInterferenceNonExecutedCauseV1::Unavailable`]. A
+//!   Local-mode run is not counted as Air-Gapped evidence.
 //!
 //! # Preparation
 //!
@@ -48,6 +49,7 @@
 //! 192 trusted NIA1 artifacts, one per coordinate; with fewer it is
 //! [`NonInterferenceReportErrorV1::InvalidShape`].
 
+mod air_gapped;
 #[cfg(feature = "test-support")]
 mod capture;
 #[cfg(feature = "test-support")]
@@ -87,6 +89,15 @@ use pos_conformance::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+pub use air_gapped::{
+    non_interference_air_gapped_fixture_v1, serve_air_gapped_subject_v1,
+    DEFAULT_AIR_GAPPED_G_OPS_WORKER_V1,
+};
+pub use air_gapped::{
+    NonInterferenceAirGappedRunnerV1, NonInterferenceSandboxAttemptOutputV1,
+    NonInterferenceSandboxExecutorV1,
+};
 pub use local_process::{
     serve_non_interference_local_subject_v1, NonInterferenceLocalProcessRunnerV1,
     NonInterferenceLocalRequestV1, DEFAULT_NON_INTERFERENCE_LOCAL_OUTPUT_BUDGET_V1,
@@ -103,6 +114,11 @@ pub use session::{
 pub const NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1: &str = "non-interference/executions";
 /// The file extension of one published NIA1.
 pub const NON_INTERFERENCE_PUBLICATION_EXTENSION_V1: &str = "nia1";
+/// The directory, relative to the `fixtures/conformance` root, that holds
+/// content-addressed NIR1 publications.
+pub const NON_INTERFERENCE_REPORT_PUBLICATION_DIRECTORY_V1: &str = "non-interference/reports";
+/// The file extension of one published NIR1.
+pub const NON_INTERFERENCE_REPORT_PUBLICATION_EXTENSION_V1: &str = "nir1";
 
 const RESULT_DOMAIN_V1: &[u8] = b"PiglorOS.NonInterference.HarnessResult.v1";
 const ARTIFACT_DOMAIN_V1: &[u8] = b"PiglorOS.NonInterference.ExecutionArtifact.v1";
@@ -245,32 +261,6 @@ pub trait NonInterferenceModeRunnerV1 {
     ) -> Result<NonInterferenceRawCaptureV1, NonInterferenceNonExecutedCauseV1>;
 }
 
-/// Air-Gapped execution is currently unavailable; every run returns
-/// [`NonInterferenceNonExecutedCauseV1::Unavailable`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct NonInterferenceAirGappedRunnerV1;
-
-impl NonInterferenceModeRunnerV1 for NonInterferenceAirGappedRunnerV1 {
-    fn mode(&self) -> ExecutionModeV1 {
-        ExecutionModeV1::AirGapped
-    }
-
-    fn prepare(
-        &mut self,
-        _preparation: NonInterferencePreparationV1,
-    ) -> Result<(), NonInterferenceNonExecutedCauseV1> {
-        Ok(())
-    }
-
-    fn execute(
-        &mut self,
-        _run: &NonInterferenceHostRunV1<'_>,
-        _preparation: NonInterferencePreparationV1,
-    ) -> Result<NonInterferenceRawCaptureV1, NonInterferenceNonExecutedCauseV1> {
-        Err(NonInterferenceNonExecutedCauseV1::Unavailable)
-    }
-}
-
 /// One executed case, its preparation and its signed NIA1.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NonInterferenceSignedExecutionV1 {
@@ -382,8 +372,15 @@ impl NonInterferenceHarnessV1 {
             executor_key,
             trusted_executor_keys,
             runners: BTreeMap::new(),
-            air_gapped: NonInterferenceAirGappedRunnerV1,
+            air_gapped: NonInterferenceAirGappedRunnerV1::default(),
         }
+    }
+
+    /// Install the kernel-audited Air-Gapped runner.
+    #[must_use]
+    pub fn with_air_gapped_runner(mut self, runner: NonInterferenceAirGappedRunnerV1) -> Self {
+        self.air_gapped = runner;
+        self
     }
 
     /// Install the runner of its mode, replacing an earlier one.
@@ -577,6 +574,21 @@ pub fn non_interference_publication_path_v1(
         ))
 }
 
+/// The path an NIR1 with `report_digest` is published at below the
+/// `fixtures/conformance` root.
+#[must_use]
+pub fn non_interference_report_publication_path_v1(
+    fixtures_root: &Path,
+    report_digest: &[u8; 32],
+) -> PathBuf {
+    fixtures_root
+        .join(NON_INTERFERENCE_REPORT_PUBLICATION_DIRECTORY_V1)
+        .join(format!(
+            "{}.{NON_INTERFERENCE_REPORT_PUBLICATION_EXTENSION_V1}",
+            hex(report_digest)
+        ))
+}
+
 /// Publish one executed case's canonical NIA1 at its content address below
 /// the `fixtures/conformance` root and return the path.
 ///
@@ -600,21 +612,52 @@ pub fn publish_non_interference_execution_v1(
 ) -> Result<PathBuf, NonInterferencePublicationErrorV1> {
     let directory = fixtures_root.join(NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1);
     let path = non_interference_publication_path_v1(fixtures_root, &execution.content_digest);
+    publish_atomic(
+        &directory,
+        path,
+        &execution.content_digest,
+        &execution.bytes,
+    )
+}
+
+/// Publish one host-signed canonical NIR1 at its content address below the
+/// `fixtures/conformance` root and return its path and report digest.
+///
+/// # Errors
+/// Returns [`NonInterferencePublicationErrorV1::Io`] when canonical encoding or
+/// filesystem writes fail, or [`NonInterferencePublicationErrorV1::Conflict`]
+/// when different bytes already exist at the report's content address.
+pub fn publish_non_interference_report_v1(
+    fixtures_root: &Path,
+    report: &NonInterferenceReportV1,
+) -> Result<(PathBuf, [u8; 32]), NonInterferencePublicationErrorV1> {
+    let bytes = report
+        .to_canonical_cbor()
+        .map_err(|_| NonInterferencePublicationErrorV1::Io(ErrorKind::InvalidData))?;
+    let directory = fixtures_root.join(NON_INTERFERENCE_REPORT_PUBLICATION_DIRECTORY_V1);
+    let path = non_interference_report_publication_path_v1(fixtures_root, &report.report_digest);
+    publish_atomic(&directory, path, &report.report_digest, &bytes)
+        .map(|published| (published, report.report_digest))
+}
+
+fn publish_atomic(
+    directory: &Path,
+    path: PathBuf,
+    digest: &[u8; 32],
+    bytes: &[u8],
+) -> Result<PathBuf, NonInterferencePublicationErrorV1> {
     let staged = directory.join(format!(
         ".{}.{}.{}.staged",
-        hex(&execution.content_digest),
+        hex(digest),
         std::process::id(),
         STAGED_PUBLICATIONS.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = fs::create_dir_all(&directory).and_then(|()| {
+    let written = fs::create_dir_all(directory).and_then(|()| {
         let linked = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&staged)
-            .and_then(|mut file| {
-                file.write_all(&execution.bytes)
-                    .and_then(|()| file.sync_all())
-            })
+            .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
             .and_then(|()| fs::hard_link(&staged, &path));
         let removed = fs::remove_file(&staged);
         linked.and(removed)
@@ -624,7 +667,7 @@ pub fn publish_non_interference_execution_v1(
             fs::read(&path)
                 .map_err(|_| NonInterferencePublicationErrorV1::Io(error.kind()))
                 .and_then(|existing| {
-                    if existing == execution.bytes {
+                    if existing == bytes {
                         Ok(())
                     } else {
                         Err(NonInterferencePublicationErrorV1::Conflict)
