@@ -1,13 +1,17 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use pos_core::EntityId;
+use pos_core::{
+    deletion_receipt, EntityId, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
+    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
+};
 use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
+use pos_store::sqlite::SqliteStore;
 
 use super::*;
 use crate::command::Command;
-use crate::test_support::{Failure, Installed, SoftEnv, TestResult};
+use crate::test_support::{open_attached, Failure, Installed, SoftEnv, TestResult};
 
 fn artifacts(fixture: &Installed) -> TestResult<Vec<String>> {
     let mut names = match fs::read_dir(fixture.state_leaf().join("subject-keys.v1")) {
@@ -261,5 +265,116 @@ fn a_second_subject_reuses_the_signing_identity_at_epoch_one() -> TestResult {
     let first = fixture.request(Command::Enroll, None);
     assert_eq!(signing_anchor_epoch(&fixture, &first), Ok(1));
     assert_eq!(signing_key(&fixture).ok(), Some(key));
+    Ok(())
+}
+
+const ROLE: KeyRoleV1 = KeyRoleV1::SubjectDataEncryption;
+
+type Snapshot = (Vec<String>, Option<Vec<u8>>, usize);
+
+fn snapshot(fixture: &Installed) -> TestResult<Snapshot> {
+    let key = fs::read(fixture.state_leaf().join("owner-signing-key.v1")).ok();
+    Ok((artifacts(fixture)?, key, fixture.device.requests().len()))
+}
+
+fn request_of(fixture: &Installed, epoch: u8) -> TestResult<KeyDestructionRequestV1> {
+    let owner = OwnerIdV1::new(subject_owner_id(fixture.subject)?)?;
+    Ok(KeyDestructionRequestV1::new(
+        KeyIdentityV1::new(owner, ROLE, u64::from(epoch)),
+        Hash::from_bytes([epoch; 32]),
+        Hash::from_bytes([9; 32]),
+    ))
+}
+
+fn register(registry: &mut KeyRegistryStateV1, fixture: &Installed, epoch: u8) -> TestResult {
+    let q = request_of(fixture, epoch)?;
+    let r = KeyRegistrationV1::new(q.identity, q.expected_material_digest, None);
+    registry.register_key(r)?;
+    Ok(())
+}
+
+fn begin(registry: &mut KeyRegistryStateV1, fixture: &Installed, epoch: u8) -> TestResult {
+    registry.begin_key_destruction(request_of(fixture, epoch)?)?;
+    Ok(())
+}
+
+fn destroy(registry: &mut KeyRegistryStateV1, fixture: &Installed, epoch: u8) -> TestResult {
+    let q = request_of(fixture, epoch)?;
+    registry.begin_key_destruction(q)?;
+    registry.complete_key_destruction(q, deletion_receipt(&q))?;
+    Ok(())
+}
+
+fn edit(
+    store: &mut SqliteStore,
+    change: impl FnOnce(&mut KeyRegistryStateV1) -> TestResult,
+) -> TestResult {
+    let mut registry = store.load_key_registry()?.ok_or("registry")?;
+    change(&mut registry)?;
+    store.save_key_registry(&registry)?;
+    Ok(())
+}
+
+fn seeded(
+    change: impl FnOnce(&mut KeyRegistryStateV1, &Installed) -> TestResult,
+) -> TestResult<Installed> {
+    let fixture = Installed::uninstalled()?;
+    let mut store = open_attached(&fixture.store_path())?;
+    edit(&mut store, |registry| change(registry, &fixture))?;
+    drop(store);
+    fixture.install()?;
+    Ok(fixture)
+}
+
+fn corrupt_registry(fixture: &Installed) -> TestResult {
+    rusqlite::Connection::open(fixture.store_path())?
+        .execute_batch("UPDATE key_registry SET state_cbor = X'00'")?;
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_registry_refuses_the_enrollment_with_no_effect() -> TestResult {
+    let fixture = Installed::new()?;
+    corrupt_registry(&fixture)?;
+    let before = snapshot(&fixture)?;
+    assert_eq!(
+        enroll(&fixture, &mut fixture.env()),
+        Err(CliError::RegistryRefused)
+    );
+    assert!(before.0.is_empty());
+    assert_eq!(snapshot(&fixture)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestResult {
+    let fixture = seeded(|registry, fixture| {
+        register(registry, fixture, 1)?;
+        begin(registry, fixture, 1)
+    })?;
+    let before = snapshot(&fixture)?;
+    assert_eq!(
+        enroll(&fixture, &mut fixture.env()),
+        Err(CliError::DestructionRetryLater)
+    );
+    assert!(before.0.is_empty());
+    assert_eq!(snapshot(&fixture)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_subject_with_only_a_retained_key_is_already_enrolled() -> TestResult {
+    let fixture = seeded(|registry, fixture| {
+        register(registry, fixture, 1)?;
+        register(registry, fixture, 2)?;
+        destroy(registry, fixture, 2)
+    })?;
+    let before = snapshot(&fixture)?;
+    assert_eq!(
+        enroll(&fixture, &mut fixture.env()),
+        Err(CliError::AlreadyEnrolled)
+    );
+    assert!(before.0.is_empty());
+    assert_eq!(snapshot(&fixture)?, before);
     Ok(())
 }
