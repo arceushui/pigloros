@@ -20,6 +20,7 @@ use pos_owner_bridge_codec::{
     SubjectCredentialBindingInputV1, SubjectCredentialBindingV1, SubjectId, TransportCodes,
     MAX_SUBJECT_CREDENTIAL_BINDING_BYTES,
 };
+use pos_store::owner_store_composition::release_retired_roots_in;
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::owner_store_adapters::{
     confirm_key_deletion, key_lifecycle, record_key_deletion_started,
@@ -259,13 +260,16 @@ fn installed_store(
     Ok(database)
 }
 
-struct ClosingRoot(Vec<OwnerRootV1>);
+/// The roots of one test and the directory whose retired guards the test
+/// gives back, so tests sharing a process never exhaust the retirement slot.
+struct ClosingRoot(Vec<OwnerRootV1>, PathBuf);
 
 impl Drop for ClosingRoot {
     fn drop(&mut self) {
         for root in std::mem::take(&mut self.0) {
             root.close().ok();
         }
+        release_retired_roots_in(&self.1);
     }
 }
 
@@ -285,7 +289,7 @@ impl World {
             main_basename: MAIN,
         })?;
         Ok(Self {
-            root: ClosingRoot(vec![root]),
+            root: ClosingRoot(vec![root], database.path().to_path_buf()),
             state,
             database,
         })
