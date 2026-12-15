@@ -19,25 +19,16 @@ use super::config::RemoteTransportConfigV1;
 use super::resolver::BoundedResolver;
 use crate::oci::ReleaseSourceErrorV1;
 
-/// Redirect hops followed for one logical content fetch.
 const MAX_REDIRECTS: usize = 3;
-/// The largest response header block accepted.
 const MAX_RESPONSE_HEADER_BYTES: usize = 32_768;
-/// The largest token-service response body accepted.
 const MAX_TOKEN_BYTES: u64 = 65_536;
 
-/// One class of the per-closure request budget (ADR-061 amendment revision 1).
 #[derive(Clone, Copy)]
 enum Charge {
-    /// A GET attempt, charged before any network activity.
     Attempt,
-    /// A successful content response.
     Content,
-    /// A redirect response.
     Redirect,
-    /// A 401 challenge response.
     Challenge,
-    /// A token-service response.
     Token,
 }
 
@@ -126,7 +117,6 @@ impl Engine {
         &self.config
     }
 
-    /// Start one closure read under one monotonic deadline.
     pub(super) fn begin(&self) -> ClosureRead<'_> {
         ClosureRead {
             engine: self,
@@ -333,7 +323,6 @@ fn read_body(
     }
 }
 
-/// Map a transport failure to a closed error, without its upstream message.
 const fn transport_error(error: &ureq::Error) -> ReleaseSourceErrorV1 {
     match error {
         ureq::Error::LargeResponseHeader(..) => ReleaseSourceErrorV1::BoundsExceeded,
@@ -370,7 +359,6 @@ mod tests {
                 budget.charge(class),
                 Err(ReleaseSourceErrorV1::BoundsExceeded)
             );
-            // The other classes are unaffected.
             for other in CLASSES
                 .iter()
                 .filter(|other| **other as usize != class as usize)
