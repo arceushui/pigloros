@@ -900,9 +900,10 @@ impl SqliteStore {
         subject_owner(owner_id).and_then(|owner| {
             let digest = self.registered_subject_root_material_digest(owner_id, epoch)?;
             let request = KeyDestructionRequestV1::new(identity_of(owner, epoch), digest, digest);
-            self.begin_key_registry_destruction(request)?;
-            self.complete_key_registry_destruction(request, deletion_receipt(&request))
-                .map(drop)
+            self.begin_key_registry_destruction(request).and_then(|_| {
+                self.complete_key_registry_destruction(request, deletion_receipt(&request))
+                    .map(drop)
+            })
         })
     }
 

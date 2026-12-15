@@ -27,8 +27,9 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     Session::with(env, request, |env, session| {
         subject::root_timeline(session, request.subject)?;
         let standing = subject::standing(session, request.subject);
-        standing.require_active()?;
-        let active_epoch = subject::active_epoch(session, request.subject)?;
+        let active_epoch = standing
+            .require_active()
+            .and_then(|()| subject::active_epoch(session, request.subject))?;
         confirm_subject(env, request)?;
         let mut seams = session.root().seams();
         enroll_subject(
