@@ -10,8 +10,8 @@
 //! neither codec, is unrecognized; a file with another name that parses as
 //! neither codec belongs to no subject key and is ignored.
 //!
-//! [`Inventory::read`] refuses the whole pass on any unrecognized entry.
-//! [`Inventory::scan`] keeps going and records which identity each
+//! `Inventory::read` refuses the whole pass on any unrecognized entry.
+//! `Inventory::scan` keeps going and records which identity each
 //! unrecognized entry names, so a caller that works on one identity can ignore
 //! the entries of the others.
 //!
