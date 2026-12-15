@@ -14911,15 +14911,31 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn lending_pending() -> crate::counterfactual::coordinator::CounterfactualPendingCommitV1 {
+        crate::counterfactual::coordinator::CounterfactualPendingCommitV1 {
+            generation: pos_core::ForkGenerationV1 {
+                fork: lending_fork(),
+                generation: 1,
+            },
+            invalidation_digest: lending_hash(9),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn assert_refusal_is_data(gateway: bool) -> LendingResultV1 {
-        use crate::counterfactual::coordinator::CounterfactualAdmissionErrorV1 as Refusal;
+        use crate::counterfactual::coordinator::{
+            CounterfactualAdmissionErrorV1 as Refusal, CounterfactualCoordinatorV1,
+        };
         let mut host = lending_host(gateway)?;
         {
             let mut sender = host.command_sender()?;
-            let refused = sender.with_counterfactual_store(lending_fork(), |_| {
-                Err::<(), Refusal>(Refusal::ParentCutNotFound)
+            let refused = sender.with_counterfactual_store(lending_fork(), |ports| {
+                CounterfactualCoordinatorV1::new(ports).resolve_pending_commit(lending_pending())
             })?;
-            assert_eq!(refused, Err(Refusal::ParentCutNotFound));
+            assert_eq!(
+                refused.err(),
+                Some(Refusal::CommitOutcomeUnknown(lending_pending()))
+            );
             let next = sender.with_counterfactual_store(lending_fork(), |_| 7_u8)?;
             assert_eq!(next, 7);
         }
@@ -14963,6 +14979,30 @@ mod tests {
         let mut host = ErasureExecutionHostV1::new_closed(Box::new(store))?;
         let refused = host.command_sender().err();
         assert_eq!(refused, Some(ErasureHostErrorV1::RecoveryUnavailable));
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_gateway_host_issues_no_sender_to_lend_through() -> LendingResultV1 {
+        let store = MemoryStore::new().without_erasure_gate();
+        let mut host = ErasureExecutionHostV1::new_gateway_closed(Box::new(store))?;
+        let refused = host.command_sender().err();
+        assert_eq!(refused, Some(ErasureHostErrorV1::RecoveryUnavailable));
+        Ok(())
+    }
+
+    #[test]
+    fn a_poisoned_gateway_host_refuses_the_lending() -> LendingResultV1 {
+        let mut host = lending_host(true)?;
+        let ran = Cell::new(false);
+        {
+            let mut sender = host.command_sender()?;
+            sender.host.poison();
+            let refused = sender.with_counterfactual_store(lending_fork(), |_| ran.set(true));
+            assert_eq!(refused, Err(ErasureHostErrorV1::RecoveryUnavailable));
+        }
+        assert!(!ran.get());
+        assert_eq!(host.status(), ErasureHostStatusV1::Poisoned);
         Ok(())
     }
 
