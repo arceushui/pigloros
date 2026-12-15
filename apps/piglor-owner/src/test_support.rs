@@ -162,6 +162,12 @@ pub struct SoftEnv {
 }
 
 impl SoftEnv {
+    fn run_before_authenticator(&mut self) {
+        if let Some(hook) = self.before_authenticator.as_mut() {
+            hook();
+        }
+    }
+
     /// An environment with empty redirected streams and no state directory.
     #[must_use]
     pub fn new() -> Self {
@@ -261,9 +267,7 @@ impl Env for SoftEnv {
     }
 
     fn authenticator(&mut self) -> Result<Self::Port, CliError> {
-        if let Some(hook) = self.before_authenticator.as_mut() {
-            hook();
-        }
+        self.run_before_authenticator();
         let exhausted = self.authenticators_left == Some(0);
         self.authenticators_left = self.authenticators_left.map(|left| left.saturating_sub(1));
         if self.failure == Some(Failure::Authenticator) || exhausted {
@@ -361,11 +365,22 @@ fn replay_registry(
     change: impl FnOnce(&mut SqliteStore) -> TestResult,
 ) -> TestResult {
     let scratch = Installed::uninstalled()?;
-    store_registry_blob(&scratch.store_path(), &registry_blob(store)?)?;
-    let mut handle = open_attached(&scratch.store_path())?;
-    change(&mut handle)?;
-    drop(handle);
-    store_registry_blob(store, &registry_blob(&scratch.store_path())?)
+    let copy = scratch.store_path();
+    copy_registry(store, &copy)?;
+    change_registry(&copy, change)?;
+    copy_registry(&copy, store)
+}
+
+fn copy_registry(from: &Path, to: &Path) -> TestResult {
+    store_registry_blob(to, &registry_blob(from)?)
+}
+
+fn change_registry(
+    store: &Path,
+    change: impl FnOnce(&mut SqliteStore) -> TestResult,
+) -> TestResult {
+    let mut handle = open_attached(store)?;
+    change(&mut handle)
 }
 
 /// A handle over an existing store file, attached to the fixture mode with an
