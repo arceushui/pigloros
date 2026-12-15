@@ -54,15 +54,26 @@ fn read_plaintext<E: Env>(
     (tag, selector): (&str, SubjectFieldSelectorV1),
 ) -> Result<Zeroizing<Vec<u8>>, CliError> {
     let timeline = subject::root_timeline(session, request.subject)?;
-    let (mut keys, registry) = subject::reader(session, request.subject)?;
-    let epoch = header_epoch(session, (timeline, request.subject), tag)?;
-    subject::require_decryptable(&registry, request.subject, epoch)?;
+    let (mut keys, epoch) = readable(session, (timeline, request.subject), tag)?;
     let mut seams = session.root().seams();
     unlock_subject(&mut seams, request.subject_id(), epoch, || bridge(env))?
         .install_into(&mut keys)
         .ok()
         .ok_or(CliError::RegistryRefused)
         .and_then(|_| read_value(seams.store, &keys, (timeline, request.subject), selector))
+}
+
+/// The keyring of the subject and the epoch of the latest stored value, which
+/// the registry must still let decrypt.
+fn readable(
+    session: &mut Session,
+    (timeline, subject): (TimelineId, EntityId),
+    tag: &str,
+) -> Result<(SubjectKeyringV1, u64), CliError> {
+    let (keys, registry) = subject::reader(session, subject)?;
+    let epoch = header_epoch(session, (timeline, subject), tag)?;
+    subject::require_decryptable(&registry, subject, epoch)?;
+    Ok((keys, epoch))
 }
 
 /// The epoch in the header of the latest stored value of the field; a field

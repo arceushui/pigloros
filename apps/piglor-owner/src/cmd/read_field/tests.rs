@@ -298,30 +298,38 @@ fn a_value_written_after_a_rotation_reads_under_the_new_epoch() -> TestResult {
     Ok(())
 }
 
-fn refused_after_destruction(finish: bool) -> TestResult {
+/// A subject whose value was written under epoch 1, rotated to epoch 2, with
+/// the key files of epoch 1 listed.
+fn rotated() -> TestResult<(Installed, Vec<PathBuf>)> {
     let fixture = seeded()?;
     let first_epoch = key_artifacts(&fixture)?;
     rotate(&fixture)?;
-    record_destruction(&fixture, 1, finish)?;
-    if finish {
-        erase_key_material(&fixture, &first_epoch)?;
-    }
-    let before = requests(&fixture);
+    Ok((fixture, first_epoch))
+}
+
+fn assert_refused_before_any_ceremony(fixture: &Installed) {
+    let before = requests(fixture);
     let mut env = fixture.env();
-    let asked = request(&fixture);
-    assert_refused(&mut env, &fixture, &asked, CliError::ReadRefused);
-    assert_eq!(requests(&fixture), before);
-    Ok(())
+    let asked = request(fixture);
+    assert_refused(&mut env, fixture, &asked, CliError::ReadRefused);
+    assert_eq!(requests(fixture), before);
 }
 
 #[test]
 fn a_value_under_an_epoch_pending_destruction_is_refused_before_any_ceremony() -> TestResult {
-    refused_after_destruction(false)
+    let (fixture, _) = rotated()?;
+    record_destruction(&fixture, 1, false)?;
+    assert_refused_before_any_ceremony(&fixture);
+    Ok(())
 }
 
 #[test]
 fn a_value_under_a_destroyed_epoch_is_refused_before_any_ceremony() -> TestResult {
-    refused_after_destruction(true)
+    let (fixture, first_epoch) = rotated()?;
+    record_destruction(&fixture, 1, true)?;
+    erase_key_material(&fixture, &first_epoch)?;
+    assert_refused_before_any_ceremony(&fixture);
+    Ok(())
 }
 
 #[test]
