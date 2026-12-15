@@ -298,6 +298,9 @@ fn open_parts(state: &Path, database: &Path) -> TestResult<Parts> {
     lock.provision_nonce_ledger_if_absent(SubjectNonceLedgerV1::new(Vec::new())?.as_bytes())
         .ok()
         .ok_or("ledger")?;
+    lock.list_and_read_subject_key_artifacts()
+        .ok()
+        .ok_or("keys")?;
     Ok(Parts { store, lock })
 }
 
