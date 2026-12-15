@@ -1210,7 +1210,7 @@ struct Fixture {
 }
 
 struct Setup<B> {
-    coordinator: CounterfactualCoordinatorV1<B>,
+    store: B,
     source: Source,
     fixture: Fixture,
     /// The [`declarations`] of `source` from [`FIRST_RECORD_TICK`].
@@ -1316,7 +1316,7 @@ fn setup_fork<B: Backend>(
     store.publish_counterfactual_facts(fork, facts)?;
     let declared = declarations(&source, FIRST_RECORD_TICK)?;
     Ok(Setup {
-        coordinator: CounterfactualCoordinatorV1::new(store),
+        store,
         source,
         declared,
         fixture: Fixture {
@@ -1359,7 +1359,7 @@ const fn request(fixture: &Fixture) -> CounterfactualAdmissionRequestV1<'_> {
 /// that declares the base records; return what the stager saw.
 fn admit<B: RecordingBackend>(setup: &mut Setup<B>) -> (Admission, Stager) {
     let mut stager = setup.declaring(Stager::drafting(2));
-    let result = setup.coordinator.admit(
+    let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
         &request(&setup.fixture),
         &Authority::default(),
         &mut setup.source,
@@ -1380,7 +1380,7 @@ fn expected_frontier<B>(setup: &Setup<B>) -> TestResult<RecomputationFrontierV1>
 
 /// Assert the Fork is still at generation 0 with its factual head.
 fn assert_unchanged<B: Backend>(setup: &Setup<B>) -> TestResult {
-    let store = setup.coordinator.store();
+    let store = &setup.store;
     let fork = setup.fixture.fork;
     assert_eq!(
         store.current_fork_generation(fork)?,
@@ -1428,8 +1428,7 @@ fn read_invalidation<B: Backend>(
     digest: Hash,
 ) -> TestResult<SuffixInvalidationV1> {
     let bytes = setup
-        .coordinator
-        .store()
+        .store
         .read_generation_artifact(at, digest)?
         .ok_or("missing SIV1")?;
     Ok(SuffixInvalidationV1::from_canonical_cbor(&bytes)?)
@@ -1540,7 +1539,7 @@ fn admit_classified<B: RecordingBackend>(
     resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
 ) -> (Admission, Stager) {
     let mut stager = setup.declaring(Stager::drafting(2));
-    let result = setup.coordinator.admit(
+    let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
         &CounterfactualAdmissionRequestV1 {
             fork_append_authority: CounterfactualForkAppendAuthorityV1::ClassifiedAdmission,
             ..request(&setup.fixture)
@@ -1681,7 +1680,7 @@ fn assert_generation_reads<B: Backend>(
     receipt: &CounterfactualGenerationReceiptV1,
     frontier: &RecomputationFrontierV1,
 ) -> TestResult {
-    let store = setup.coordinator.store();
+    let store = &setup.store;
     let generation = receipt.generation();
     assert_eq!(
         store.read_generation_artifact(generation, receipt.frontier_digest())?,
@@ -1728,7 +1727,7 @@ fn commits_one_generation_and_the_first_tick<B: RecordingBackend>() -> TestResul
             fixed_policy: setup.fixture.plan.fixed_policy_descriptors.clone(),
         }]
     );
-    let store = setup.coordinator.store();
+    let store = &setup.store;
     assert_eq!(store.current_fork_generation(fork)?, generation);
     assert_eq!(store.logical_head(fork)?, Seq::from_u64(CUT_SEQ + 2));
     let mut expected = expected_invalidation(&setup, &frontier, receipt.invalidation_digest());
@@ -1791,14 +1790,7 @@ fn unknown_edge_fallback_recomputes_from_the_cut<B: RecordingBackend>() -> TestR
             .map(|position| invalid_artifact(nodes, position, 0, reason))
             .collect::<Vec<_>>()
     );
-    assert_eq!(
-        setup
-            .coordinator
-            .store()
-            .current_fork_generation(fork)?
-            .generation,
-        1
-    );
+    assert_eq!(setup.store.current_fork_generation(fork)?.generation, 1);
     Ok(())
 }
 both_backends!(unknown_edge_fallback_recomputes_from_the_cut);
@@ -1829,7 +1821,7 @@ fn every_check_precedes_the_classified_resolver<B: RecordingBackend>() -> TestRe
     let mut stager = setup.declaring(Stager::drafting(2));
     let mut corrupt = setup.fixture.plan.clone();
     corrupt.plan_digest = [1; 32];
-    let result = setup.coordinator.admit(
+    let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
         &CounterfactualAdmissionRequestV1 {
             plan: &corrupt,
             fork_append_authority: CounterfactualForkAppendAuthorityV1::ClassifiedAdmission,
@@ -1850,7 +1842,7 @@ fn every_check_precedes_the_classified_resolver<B: RecordingBackend>() -> TestRe
     // A classified declaration no longer short-circuits: the Intervention
     // authority decides first, before any store, graph, or stager call.
     let mut stager = setup.declaring(Stager::drafting(2));
-    let result = setup.coordinator.admit(
+    let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
         &CounterfactualAdmissionRequestV1 {
             fork_append_authority: CounterfactualForkAppendAuthorityV1::ClassifiedAdmission,
             ..request(&setup.fixture)
@@ -1901,7 +1893,7 @@ fn classified_first_tick_commits_with_provenance<B: ClassifiedBackend>() -> Test
     assert_eq!(receipt.first_tick_head(), Seq::from_u64(CUT_SEQ + 2));
     assert_eq!(stager.seen.len(), 1);
     assert_eq!(lender.calls, vec![generation], "one transaction, one lend");
-    let store = world.setup.coordinator.store();
+    let store = &world.setup.store;
     assert_eq!(store.current_fork_generation(fork)?, generation);
     let committed = Some(recorded(store, generation)?);
     let declared = world.setup.declared.get(&FIRST_RECORD_TICK).cloned();
@@ -1944,7 +1936,7 @@ fn unknown_classified_commit_outcomes_are_resolved_by_the_recovery_read() -> Tes
     let receipt = admit_classified(&mut landed.setup, &mut lender).0?;
     let generation = receipt.generation();
     assert_eq!(generation.generation, 1);
-    let store = landed.setup.coordinator.store();
+    let store = &landed.setup.store;
     assert_eq!(store.recovery_reads.get(), 1);
     let plan = &landed.setup.fixture.plan;
     let expected = operation_ids(generation, FIRST_RECORD_TICK, plan, 2);
@@ -1955,7 +1947,7 @@ fn unknown_classified_commit_outcomes_are_resolved_by_the_recovery_read() -> Tes
     let mut lender = Lender::new(&lost.authority, &lost.permit);
     let outcome = admit_classified(&mut lost.setup, &mut lender);
     assert_rejected(&lost.setup, &outcome, &STORAGE_FAILURE, 1)?;
-    let store = lost.setup.coordinator.store();
+    let store = &lost.setup.store;
     assert_eq!(store.recovery_reads.get(), 1);
     assert_classified_provenance(&store.store, lost.setup.fixture.fork, &[])
 }
@@ -2001,7 +1993,7 @@ fn intervention_authority_denials_are_closed<B: RecordingBackend>() -> TestResul
     for (denials, expected) in cases {
         let mut setup = setup::<B>(&BASE)?;
         let mut stager = setup.declaring(Stager::drafting(2));
-        let result = setup.coordinator.admit(
+        let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
             &request(&setup.fixture),
             &Authority { denials },
             &mut setup.source,
@@ -2020,7 +2012,7 @@ fn profile_and_trust_policy_must_be_the_plans<B: RecordingBackend>() -> TestResu
     let mut profile = setup.fixture.profile.clone();
     profile.profile_digest = [9; 32];
     let mut stager = setup.declaring(Stager::drafting(2));
-    let result = setup.coordinator.admit(
+    let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
         &CounterfactualAdmissionRequestV1 {
             execution_profile: &profile,
             ..request(&setup.fixture)
@@ -2040,7 +2032,7 @@ fn profile_and_trust_policy_must_be_the_plans<B: RecordingBackend>() -> TestResu
     let mut snapshot = setup.fixture.snapshot.clone();
     snapshot.epoch += 1;
     let mut stager = setup.declaring(Stager::drafting(2));
-    let result = setup.coordinator.admit(
+    let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
         &CounterfactualAdmissionRequestV1 {
             trust_policy: &snapshot,
             ..request(&setup.fixture)
@@ -2065,7 +2057,7 @@ fn fork_and_parent_cut_must_match<B: RecordingBackend>() -> TestResult {
     // A Timeline that is not a published Fork.
     let mut root = setup::<B>(&BASE)?;
     let mut stager = root.declaring(Stager::drafting(2));
-    let result = root.coordinator.admit(
+    let result = CounterfactualCoordinatorV1::new(&mut root.store).admit(
         &CounterfactualAdmissionRequestV1 {
             fork: root.fixture.root,
             ..request(&root.fixture)
@@ -2384,7 +2376,7 @@ fn invalidation_contract_violations_are_rejected<B: RecordingBackend>() -> TestR
     ];
     for (request, expected) in cases {
         let mut stager = setup.declaring(Stager::drafting(2));
-        let result = setup.coordinator.admit(
+        let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
             &request,
             &Authority::default(),
             &mut setup.source,
@@ -2397,7 +2389,7 @@ fn invalidation_contract_violations_are_rejected<B: RecordingBackend>() -> TestR
     // The store port refuses to quarantine the transaction's own RCF1.
     let own = [expected_frontier(&setup)?.frontier_digest];
     let mut stager = setup.declaring(Stager::drafting(2));
-    let result = setup.coordinator.admit(
+    let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
         &CounterfactualAdmissionRequestV1 {
             invalid_checkpoint_digests: &own,
             ..request(&setup.fixture)
@@ -2442,7 +2434,7 @@ fn failed_or_empty_staging_commits_nothing<B: RecordingBackend>() -> TestResult 
     for (inner, expected) in cases {
         let mut setup = setup::<B>(&BASE)?;
         let mut stager = setup.declaring(inner);
-        let result = setup.coordinator.admit(
+        let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
             &request(&setup.fixture),
             &Authority::default(),
             &mut setup.source,
@@ -2463,7 +2455,7 @@ fn first_tick_event_type_is_bounded<B: RecordingBackend>() -> TestResult {
         ..Stager::drafting(1)
     };
     let mut stager = accepting.declaring(longest);
-    let result = accepting.coordinator.admit(
+    let result = CounterfactualCoordinatorV1::new(&mut accepting.store).admit(
         &request(&accepting.fixture),
         &Authority::default(),
         &mut accepting.source,
@@ -2471,7 +2463,7 @@ fn first_tick_event_type_is_bounded<B: RecordingBackend>() -> TestResult {
         &mut GenericForksOnlyV1,
     );
     assert!(result.is_ok());
-    let store = accepting.coordinator.store();
+    let store = &accepting.store;
     let fork = accepting.fixture.fork;
     assert_eq!(
         store.current_fork_generation(fork)?,
@@ -2489,7 +2481,7 @@ fn first_tick_event_type_is_bounded<B: RecordingBackend>() -> TestResult {
         ..Stager::drafting(1)
     };
     let mut stager = rejecting.declaring(long);
-    let result = rejecting.coordinator.admit(
+    let result = CounterfactualCoordinatorV1::new(&mut rejecting.store).admit(
         &request(&rejecting.fixture),
         &Authority::default(),
         &mut rejecting.source,
@@ -2579,7 +2571,7 @@ fn store_outcomes_without_a_commit_map_to_closed_errors() -> TestResult {
         &AdmissionError::InvalidationConflict(InvalidationConflictV1::LogicalHead),
         1,
     )?;
-    assert_eq!(conflicting.coordinator.store().commands.len(), 1);
+    assert_eq!(conflicting.store.commands.len(), 1);
     Ok(())
 }
 
@@ -2594,7 +2586,7 @@ fn unknown_commit_outcomes_are_resolved_by_the_recovery_read() -> TestResult {
         fork,
         generation: 1,
     };
-    let store = landed.coordinator.store();
+    let store = &landed.store;
     assert_eq!(receipt.generation(), generation);
     assert_eq!(
         receipt.invalidation_digest(),
@@ -2617,7 +2609,7 @@ fn unknown_commit_outcomes_are_resolved_by_the_recovery_read() -> TestResult {
         &AdmissionError::Store(CounterfactualStoreErrorV1::StorageFailure),
         1,
     )?;
-    let store = lost.coordinator.store();
+    let store = &lost.store;
     assert_eq!(store.recovery_reads.get(), 1);
     let empty = ForkGenerationV1 {
         fork: lost.fixture.fork,
@@ -2641,7 +2633,7 @@ fn failed_recovery_read_keeps_the_commit_outcome_unknown() -> TestResult {
     let mut setup = setup::<Rigged<RECOVERY_READ_FAILS>>(&BASE)?;
     let fork = setup.fixture.fork;
     let (result, stager) = admit(&mut setup);
-    let store = setup.coordinator.store();
+    let store = &setup.store;
     let pending = CounterfactualPendingCommitV1 {
         generation: ForkGenerationV1 {
             fork,
@@ -2657,11 +2649,11 @@ fn failed_recovery_read_keeps_the_commit_outcome_unknown() -> TestResult {
         .committed_generation_receipt(pending.generation)?
         .ok_or("missing receipt")?;
     assert_eq!(
-        setup.coordinator.resolve_pending_commit(pending),
+        CounterfactualCoordinatorV1::new(&mut setup.store).resolve_pending_commit(pending),
         Ok(committed)
     );
-    assert_eq!(store.commands.len(), 1);
-    assert_eq!(store.recovery_reads.get(), 2);
+    assert_eq!(setup.store.commands.len(), 1);
+    assert_eq!(setup.store.recovery_reads.get(), 2);
     Ok(())
 }
 
@@ -2671,7 +2663,7 @@ fn failed_recovery_read_keeps_the_commit_outcome_unknown() -> TestResult {
 /// a helper (`result_large_err`).
 macro_rules! admit_recording {
     ($setup:ident, $stager:expr_2021) => {
-        $setup.coordinator.admit(
+        CounterfactualCoordinatorV1::new(&mut $setup.store).admit(
             &request(&$setup.fixture),
             &Authority::default(),
             &mut $setup.source,
@@ -2716,8 +2708,8 @@ fn first_tick_dependencies_are_recorded_with_the_commit<B: RecordingBackend>() -
         .collect();
     assert_eq!(ticks, vec![10, 11, 11]);
     assert_eq!(declared.1.len(), 1);
-    assert_eq!(recorded(setup.coordinator.store(), generation)?, declared);
-    let store = setup.coordinator.store();
+    assert_eq!(recorded(&setup.store, generation)?, declared);
+    let store = &setup.store;
     assert_eq!(store.current_fork_generation(fork)?, generation);
     assert_eq!(store.logical_head(fork)?, Seq::from_u64(CUT_SEQ + 2));
 
@@ -2725,14 +2717,10 @@ fn first_tick_dependencies_are_recorded_with_the_commit<B: RecordingBackend>() -
     // generation is no longer readable.
     let second = admit(&mut setup).0?;
     assert_eq!(second.generation().generation, 2);
-    assert_eq!(
-        recorded(setup.coordinator.store(), second.generation())?,
-        declared
-    );
+    assert_eq!(recorded(&setup.store, second.generation())?, declared);
     assert_eq!(
         setup
-            .coordinator
-            .store()
+            .store
             .read_dependency_nodes(&page_request(generation)?),
         Err(CounterfactualStoreErrorV1::MixedForkGeneration)
     );
@@ -2846,10 +2834,7 @@ fn rejected_declarations_are_typed_and_commit_nothing<B: RecordingBackend>() -> 
             fork: setup.fixture.fork,
             generation: 0,
         };
-        assert_eq!(
-            recorded(setup.coordinator.store(), empty)?,
-            (Vec::new(), Vec::new())
-        );
+        assert_eq!(recorded(&setup.store, empty)?, (Vec::new(), Vec::new()));
 
         // A retry with the declaration repaired admits the same plan from
         // the same staged inputs.
@@ -2858,7 +2843,7 @@ fn rejected_declarations_are_typed_and_commit_nothing<B: RecordingBackend>() -> 
         assert_eq!(retry.inner.seen, outcome.1.seen);
         let declared = retry.declarations.get(&FIRST_RECORD_TICK).cloned();
         assert_eq!(
-            Some(recorded(setup.coordinator.store(), receipt.generation())?),
+            Some(recorded(&setup.store, receipt.generation())?),
             declared
         );
     }
@@ -3141,8 +3126,8 @@ fn preflight_rejections_make_no_store_call() -> TestResult {
     let outcome = admit(&mut committed);
     let missing = AdmissionError::FrozenArtifactMissing;
     assert_rejected(&committed, &outcome, &missing, 0)?;
-    assert!(committed.coordinator.store().commands.is_empty());
-    assert_eq!(committed.coordinator.store().recovery_reads.get(), 0);
+    assert!(committed.store.commands.is_empty());
+    assert_eq!(committed.store.recovery_reads.get(), 0);
 
     // The Fork Timeline read, which fails here, is never reached.
     let mut unread = setup::<Rigged<TIMELINE_FAILS>>(&Spec {
@@ -3209,7 +3194,7 @@ fn first_preflight_error_wins<B: RecordingBackend>() -> TestResult {
             ..request(&setup.fixture).preflight
         };
         let mut stager = setup.declaring(Stager::drafting(2));
-        let result = setup.coordinator.admit(
+        let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
             &CounterfactualAdmissionRequestV1 {
                 preflight,
                 ..request(&setup.fixture)
@@ -3256,7 +3241,7 @@ fn preflight_follows_the_profile_and_precedes_the_store_reads<B: RecordingBacken
     ];
     for (admission, expected) in cases {
         let mut stager = setup.declaring(Stager::drafting(2));
-        let result = setup.coordinator.admit(
+        let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
             &admission,
             &Authority::default(),
             &mut setup.source,
@@ -3305,7 +3290,7 @@ fn index_and_eviction_set_cover_exactly_the_suffix() -> TestResult {
         class: DependencyClassV1::PresentationOnly,
     }];
     admit(&mut exact).0?;
-    let command = &exact.coordinator.store().commands[0];
+    let command = &exact.store.commands[0];
     // Outputs before the frontier, the early presentation output, and the
     // Intervention seeds stay out of the index.
     assert_eq!(
@@ -3329,7 +3314,7 @@ fn index_and_eviction_set_cover_exactly_the_suffix() -> TestResult {
         ..BASE
     })?;
     admit(&mut fallback).0?;
-    let index = fallback.coordinator.store().commands[0].invalid_artifacts();
+    let index = fallback.store.commands[0].invalid_artifacts();
     assert_affected_presentation_indexed(&fallback, index, &[UI_15])
 }
 
@@ -3578,14 +3563,14 @@ fn assert_refused<const MODE: u8>(
     expected: &AdmissionError,
 ) -> TestResult {
     assert_eq!(outcome.0.as_ref().err(), Some(expected));
-    assert!(outcome.1.coordinator.store().commands.is_empty());
+    assert!(outcome.1.store.commands.is_empty());
     assert_unchanged(&outcome.1)
 }
 
 /// Assert the admission succeeded with exactly one store commit.
 fn assert_committed_once<const MODE: u8>(outcome: &(Admission, Setup<Rigged<MODE>>)) {
     assert_eq!(outcome.0.as_ref().err(), None);
-    assert_eq!(outcome.1.coordinator.store().commands.len(), 1);
+    assert_eq!(outcome.1.store.commands.len(), 1);
 }
 
 /// Assert the admission failed as an incomplete graph at the first input-free
@@ -3596,7 +3581,7 @@ fn assert_input_free_refusal<const MODE: u8>(
     position: u32,
 ) -> TestResult {
     assert_input_free_edge(outcome.0.as_ref().err(), owner, position)?;
-    assert!(outcome.1.coordinator.store().commands.is_empty());
+    assert!(outcome.1.store.commands.is_empty());
     assert_unchanged(&outcome.1)
 }
 
@@ -3664,7 +3649,7 @@ fn declared_steps_commit_one_record_with_their_events<B: RecordingBackend>() -> 
         staged: steps_tick(vec![step]),
     };
     let receipt = admit_recording!(setup, &mut stager)?;
-    assert_declared_commit(setup.coordinator.store(), fork, &receipt, DRIVER)
+    assert_declared_commit(&setup.store, fork, &receipt, DRIVER)
 }
 both_backends!(declared_steps_commit_one_record_with_their_events);
 
@@ -3713,7 +3698,7 @@ fn declared_authorities_decide_the_recorded_class<B: RecordingBackend>() -> Test
         staged: steps_tick(vec![step]),
     };
     let receipt = admit_recording!(setup, &mut stager)?;
-    let (nodes, _) = recorded(setup.coordinator.store(), receipt.generation())?;
+    let (nodes, _) = recorded(&setup.store, receipt.generation())?;
     let endogenous = RecordedDependencyClassV1::EndogenousRecomputed;
     let classes: Vec<_> = coordinates(&nodes).into_iter().map(|node| node.4).collect();
     assert_eq!(
@@ -3748,7 +3733,7 @@ fn a_failed_commit_leaves_no_record() -> TestResult {
     let outcome = steps_on::<COMMIT_FAILS>(vec![step])?;
     let failed = AdmissionError::Store(CounterfactualStoreErrorV1::StorageFailure);
     assert_eq!(outcome.0.as_ref().err(), Some(&failed));
-    assert_eq!(outcome.1.coordinator.store().commands.len(), 1);
+    assert_eq!(outcome.1.store.commands.len(), 1);
     assert_unchanged(&outcome.1)
 }
 
@@ -3757,7 +3742,7 @@ fn a_failing_stager_is_the_first_refusal() -> TestResult {
     let mut setup = setup_seeded::<Rigged<DELEGATES>>(&BASE, &default_prefix()?)?;
     let result = admit_recording!(setup, &mut FailingStager);
     assert_eq!(result.err(), Some(AdmissionError::PluginFailure));
-    assert!(setup.coordinator.store().commands.is_empty());
+    assert!(setup.store.commands.is_empty());
     assert_unchanged(&setup)
 }
 
@@ -3974,7 +3959,7 @@ fn admit_steps<B: ClassifiedBackend>(
     let mut stager = StepStager {
         staged: declaration,
     };
-    let result = setup.coordinator.admit(
+    let result = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
         &CounterfactualAdmissionRequestV1 {
             fork_append_authority: route_authority(generic),
             ..request(&setup.fixture)
@@ -4012,7 +3997,7 @@ fn an_input_free_first_step_is_recorded_under_the_fallback<B: ClassifiedBackend>
     let receipt = result?;
     assert_eq!(lends, usize::from(!generic));
     let fork = world.setup.fixture.fork;
-    assert_declared_commit(world.setup.coordinator.store(), fork, &receipt, "orphan")
+    assert_declared_commit(&world.setup.store, fork, &receipt, "orphan")
 }
 every_route!(an_input_free_first_step_is_recorded_under_the_fallback);
 
@@ -4025,7 +4010,7 @@ fn a_declared_tick_commits_with_its_record_on_every_route<B: ClassifiedBackend>(
     let receipt = result?;
     assert_eq!(lends, usize::from(!generic));
     let fork = world.setup.fixture.fork;
-    assert_declared_commit(world.setup.coordinator.store(), fork, &receipt, DRIVER)
+    assert_declared_commit(&world.setup.store, fork, &receipt, DRIVER)
 }
 every_route!(a_declared_tick_commits_with_its_record_on_every_route);
 
@@ -4055,7 +4040,7 @@ fn assert_resolution<B: ClassifiedBackend>(
         return assert_unchanged(&world.setup);
     };
     let fork = world.setup.fixture.fork;
-    assert_declared_commit(world.setup.coordinator.store(), fork, receipt, DRIVER)
+    assert_declared_commit(&world.setup.store, fork, receipt, DRIVER)
 }
 
 fn resolution_is_against_the_inherited_prefix_on_every_route<B: ClassifiedBackend>(

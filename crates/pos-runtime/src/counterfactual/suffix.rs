@@ -144,7 +144,7 @@
 //!   call for the re-derived first Tick (see **Recovery**).
 //! - **Recovery.** Recovery reads exactly the Fork Events after the `SIV1`
 //!   commit coordinate through the persisted head with
-//!   [`EventStore::read_bounded`], in pages of at most
+//!   [`pos_core::EventStore::read_bounded`], in pages of at most
 //!   [`MAX_PIPELINE_DRAFTS_PER_BATCH`] Events whose payload and Event type
 //!   bytes total at most [`MAX_PIPELINE_DRAFT_BATCH_BYTES`], each Event type
 //!   at most [`MAX_FORK_EVENT_TYPE_BYTES_V1`] bytes, the bound the shared
@@ -248,7 +248,7 @@ use pos_core::{
     pipeline_draft_vector_digest_v1, CanonicalBytes, CoreError, CounterfactualBasisV1,
     CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1, CounterfactualFactsV1,
     CounterfactualGenerationReceiptV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
-    CounterfactualTickOutcomeV1, EntityId, Event, EventDraft, EventReadBounds, EventStore,
+    CounterfactualTickOutcomeV1, EntityId, Event, EventDraft, EventReadBounds,
     FactualDependencyErrorV1, FactualPrefixReadPortV1, Hash, InvalidationConflictV1, Kind,
     PipelineContractErrorV1, PipelineDraftBatchV1, Seq, SeqRange, TickDependencyRecordV1,
     TimelineId, MAX_FORK_EVENT_TYPE_BYTES_V1, MAX_PIPELINE_DRAFTS_PER_BATCH,
@@ -266,6 +266,7 @@ use super::coordinator::{
     CounterfactualForkAppendAuthorityV1, RecordingSeamV1, TickSeamV1, COMMIT_OUTCOME_UNKNOWN,
     COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
 };
+use super::host_ports::CounterfactualEventReadPortV1;
 
 /// `RCP1` owner of the chained suffix state digest.
 pub const SUFFIX_STATE_OWNER_V1: &str = "counterfactual.suffix";
@@ -608,18 +609,9 @@ impl TickEventsV1 {
 /// One Tick step: a closed failure that committed nothing, or a closed error.
 type TickStepV1 = Result<Option<CounterfactualSuffixFailureV1>, CounterfactualSuffixErrorV1>;
 
-impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
-    /// Release the exclusively owned store, so a test can change it and hand
-    /// it to a new coordinator.
-    ///
-    /// Available only with the `test-support` feature: deployable builds
-    /// never hand the host-only port capability out of the coordinator.
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub fn into_store(self) -> S {
-        self.store
-    }
-
+impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
+    CounterfactualCoordinatorV1<'_, S>
+{
     /// Recover the committed suffix of `request`'s generation and commit every
     /// remaining Tick through the plan horizon, each with its declared
     /// dependency record.
@@ -796,7 +788,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
         request: &CounterfactualSuffixRequestV1<'_>,
     ) -> Result<(CounterfactualBasisV1, SuffixInvalidationV1), CounterfactualSuffixErrorV1> {
         let committed = self.committed_invalidation(request)?;
-        M::check_parent_cut(&self.store, request.plan).map_err(|error| parent_cut_error(&error))?;
+        M::check_parent_cut(self.store, request.plan).map_err(|error| parent_cut_error(&error))?;
         Ok(committed)
     }
 
@@ -877,7 +869,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
             return Err(CounterfactualSuffixErrorV1::RecoveryMismatch);
         }
         progress.carry = ProvisionalCarryV1::rebuild(
-            &self.store,
+            self.store,
             context.receipt.generation(),
             &starts,
             &context.plan.interventions,
@@ -960,7 +952,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
         let tick = progress.next_tick();
         let generation = context.receipt.generation();
         let staged = seam.stage(
-            &self.store,
+            self.store,
             context.plan,
             generation,
             tick,
@@ -1019,7 +1011,7 @@ impl<S: EventStore + CounterfactualStorePortV1> CounterfactualCoordinatorV1<S> {
         let checkpoint_seq = progress.head.saturating_add(batch.drafts().len() as u64);
         let generation = context.receipt.generation();
         match seam.append_tick(
-            &mut self.store,
+            self.store,
             context.fork(),
             generation,
             &expected,

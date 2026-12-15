@@ -1675,7 +1675,8 @@ fn admit_generations<B: Backend>(
     let mut publisher = prepared.store.clone();
     publisher.publish_counterfactual_facts(fork, facts)?;
     let request = admission_request(&prepared.host, fork);
-    let mut coordinator = CounterfactualCoordinatorV1::new(prepared.store.clone());
+    let mut lent = prepared.store.clone();
+    let mut coordinator = CounterfactualCoordinatorV1::new(&mut lent);
     let mut stager = prepared.stager()?;
     let mut composite = prepared.composite();
     let first = coordinator.admit(
@@ -1854,7 +1855,7 @@ fn try_admit<B: Backend>(
     prepared: &Prepared<B>,
     registry: &mut PluginRegistry,
     reference: &Graph,
-    coordinator: &mut CounterfactualCoordinatorV1<Shared<B>>,
+    coordinator: &mut CounterfactualCoordinatorV1<'_, Shared<B>>,
     (append, resolver): (
         CounterfactualForkAppendAuthorityV1,
         &mut impl CounterfactualClassifiedSourceResolverV1,
@@ -1885,7 +1886,8 @@ fn admit_fresh<B: Backend>(
     registry: &mut PluginRegistry,
 ) -> TestResult<Admission> {
     let reference = prepared.declared_graph()?;
-    let mut coordinator = CounterfactualCoordinatorV1::new(prepared.store.clone());
+    let mut lent = prepared.store.clone();
+    let mut coordinator = CounterfactualCoordinatorV1::new(&mut lent);
     let route = (
         CounterfactualForkAppendAuthorityV1::Generic,
         &mut GenericForksOnlyV1,
@@ -1897,7 +1899,7 @@ fn admit_fresh<B: Backend>(
 fn run_suffix<B: Backend>(
     prepared: &Prepared<B>,
     registry: &mut PluginRegistry,
-    coordinator: &mut CounterfactualCoordinatorV1<Shared<B>>,
+    coordinator: &mut CounterfactualCoordinatorV1<'_, Shared<B>>,
     receipt: CounterfactualGenerationReceiptV1,
     (append, resolver): (
         CounterfactualForkAppendAuthorityV1,
@@ -1920,7 +1922,8 @@ fn record_declared<B: Backend>(
     registry: &mut PluginRegistry,
     reference: &Graph,
 ) -> TestResult {
-    let mut coordinator = CounterfactualCoordinatorV1::new(prepared.store.clone());
+    let mut lent = prepared.store.clone();
+    let mut coordinator = CounterfactualCoordinatorV1::new(&mut lent);
     let generic = CounterfactualForkAppendAuthorityV1::Generic;
     let route = (generic, &mut GenericForksOnlyV1);
     let receipt = try_admit(prepared, registry, reference, &mut coordinator, route)??;
@@ -1961,7 +1964,8 @@ fn classified_end_to_end<B: Backend>() -> TestResult {
         permit: &permit,
     };
     let reference = prepared.declared_graph()?;
-    let mut coordinator = CounterfactualCoordinatorV1::new(prepared.store.clone());
+    let mut lent = prepared.store.clone();
+    let mut coordinator = CounterfactualCoordinatorV1::new(&mut lent);
     let classified = CounterfactualForkAppendAuthorityV1::ClassifiedAdmission;
     let route = (classified, &mut lender);
     let receipt = try_admit(
