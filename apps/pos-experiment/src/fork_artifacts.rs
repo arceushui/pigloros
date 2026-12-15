@@ -325,7 +325,7 @@ pub enum ForkRunErrorV1 {
 /// One executed run's recorded Event Store, which
 /// [`replay_recorded_fork_v1`] rebuilds the export from.
 pub struct RecordedForkV1 {
-    coordinator: CounterfactualCoordinatorV1<MemoryStore>,
+    store: MemoryStore,
     plan: CounterfactualPlanV1,
     fork: TimelineId,
     result_id: [u8; 16],
@@ -340,7 +340,7 @@ impl RecordedForkV1 {
     /// ([`FACTUAL_TIMELINE_ID_V1`]) and the Fork ([`FORK_TIMELINE_ID_V1`]).
     #[must_use]
     pub const fn store(&self) -> &MemoryStore {
-        self.coordinator.store()
+        &self.store
     }
 }
 
@@ -367,7 +367,7 @@ pub fn run_fork_v1(
 pub fn replay_recorded_fork_v1(
     recorded: &mut RecordedForkV1,
 ) -> Result<ForkArtifactExportV1, ForkRunErrorV1> {
-    let store = recorded.coordinator.store();
+    let store = &recorded.store;
     let receipt = store
         .current_fork_generation(recorded.fork)
         .ok()
@@ -387,11 +387,11 @@ pub fn replay_recorded_fork_v1(
                 result_id: recorded.result_id,
                 evaluator_identity_digest: recorded.evaluator_identity_digest,
             };
-            recorded
-                .coordinator
+            let mut coordinator = CounterfactualCoordinatorV1::new(&mut recorded.store);
+            coordinator
                 .recompute_suffix(&suffix, &mut stager, &mut GenericForksOnlyV1)
                 .map_err(ForkRunErrorV1::Suffix)
-                .and_then(|run| export(recorded.coordinator.store(), &recorded.plan, receipt, run))
+                .and_then(|run| export(coordinator.store(), &recorded.plan, receipt, run))
         })
         .map(|artifacts| ForkArtifactExportV1 {
             factual_head: recorded.factual_head,
@@ -547,9 +547,9 @@ fn execute(
                     (digest, derivation),
                     &mut stager,
                 )
-                .map(|(artifacts, coordinator)| {
+                .map(|(artifacts, store)| {
                     let recorded = RecordedForkV1 {
-                        coordinator,
+                        store,
                         plan,
                         fork,
                         result_id: fixture.result_id,
@@ -571,7 +571,7 @@ fn execute(
 }
 
 /// Publish the generation's facts, admit it, recompute its suffix and export
-/// its artifacts; the coordinator keeps the recorded store.
+/// its artifacts; the recorded store is returned.
 fn admit(
     fixture: &ForkFixtureV1,
     mut store: MemoryStore,
@@ -579,13 +579,7 @@ fn admit(
     plan: &CounterfactualPlanV1,
     (digest, derivation): ([u8; 32], CounterfactualFrontierDerivationV1),
     stager: &mut RecordsFormStagerV1,
-) -> Result<
-    (
-        Vec<ForkArtifactV1>,
-        CounterfactualCoordinatorV1<MemoryStore>,
-    ),
-    ForkRunErrorV1,
-> {
+) -> Result<(Vec<ForkArtifactV1>, MemoryStore), ForkRunErrorV1> {
     let facts = CounterfactualFactsV1 {
         plan_digest: Hash::from_bytes(plan.plan_digest),
         dependency_graph_digest: Hash::from_bytes(digest),
@@ -594,7 +588,7 @@ fn admit(
         erasure_epoch: fixture.erasure_epoch,
     };
     let published = store.publish_counterfactual_facts(fork, facts);
-    let mut coordinator = CounterfactualCoordinatorV1::new(store);
+    let mut coordinator = CounterfactualCoordinatorV1::new(&mut store);
     let request = CounterfactualAdmissionRequestV1 {
         plan,
         fork,
@@ -643,7 +637,7 @@ fn admit(
                 .map_err(ForkRunErrorV1::Suffix)
                 .and_then(|run| export(coordinator.store(), plan, receipt, run))
         })
-        .map(|artifacts| (artifacts, coordinator))
+        .map(|artifacts| (artifacts, store))
 }
 
 /// Export the run's artifacts in export order. The frontier and the

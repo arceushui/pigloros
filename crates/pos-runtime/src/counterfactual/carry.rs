@@ -166,7 +166,7 @@ impl ProvisionalCarryV1 {
     /// # Errors
     /// Returns the port's error for a failed read, and `CorruptState` for an
     /// output node of a Tick that has no start.
-    pub(crate) fn rebuild<P: CounterfactualDependencyReadPortV1>(
+    pub(crate) fn rebuild<P: ?Sized + CounterfactualDependencyReadPortV1>(
         port: &P,
         generation: ForkGenerationV1,
         starts: &BTreeMap<u64, u64>,

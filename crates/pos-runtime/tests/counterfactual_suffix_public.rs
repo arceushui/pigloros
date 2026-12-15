@@ -1311,7 +1311,7 @@ fn all_rows<T: DependencyPagedRowV1 + Clone>(
 /// order.
 fn recorded<B: RecordingBackend>(setup: &Setup<B>) -> TestResult<Declaration> {
     let scope = DependencyReadScopeV1::ForkGeneration(setup.fixture.receipt.generation());
-    let store = setup.coordinator.store();
+    let store = &setup.store;
     let nodes = all_rows(scope, |request| store.read_dependency_nodes(request))?;
     let edges = all_rows(scope, |request| store.read_dependency_edges(request))?;
     Ok((nodes, edges))
@@ -1357,7 +1357,7 @@ struct Fixture {
 }
 
 struct Setup<B> {
-    coordinator: CounterfactualCoordinatorV1<B>,
+    store: B,
     source: Source,
     fixture: Fixture,
     /// The [`declarations`] of `source` from [`FRONTIER_TICK`].
@@ -1531,9 +1531,8 @@ fn setup_cut_in<B: RecordingBackend>(
         facts,
         mut source,
     } = seed(&mut store, edit, prefix, cut_seq)?;
-    let mut coordinator = CounterfactualCoordinatorV1::new(store);
     let mut stager = DeclaringStager::new(&source, Stager::default())?;
-    let receipt = coordinator.admit(
+    let receipt = CounterfactualCoordinatorV1::new(&mut store).admit(
         &admission_request(&plan, &profile, &snapshot, &claim),
         &Authority,
         &mut source,
@@ -1541,7 +1540,7 @@ fn setup_cut_in<B: RecordingBackend>(
         &mut GenericForksOnlyV1,
     )?;
     Ok(Setup {
-        coordinator,
+        store,
         source,
         fixture: Fixture {
             plan,
@@ -1559,17 +1558,13 @@ fn prepare<B: RecordingBackend>() -> TestResult<Setup<B>> {
     setup_in(B::open()?, |_| {})
 }
 
-/// Release the store, change it, and hand it to a new coordinator.
+/// Change the store and hand the setup back.
 fn reopen<B: Backend>(
-    setup: Setup<B>,
+    mut setup: Setup<B>,
     change: impl FnOnce(&mut B) -> TestResult,
 ) -> TestResult<Setup<B>> {
-    let mut store = setup.coordinator.into_store();
-    change(&mut store)?;
-    Ok(Setup {
-        coordinator: CounterfactualCoordinatorV1::new(store),
-        ..setup
-    })
+    change(&mut setup.store)?;
+    Ok(setup)
 }
 
 /// Republish the admitted facts with `change` applied.
@@ -1623,7 +1618,7 @@ fn run_recording<B: RecordingBackend>(
     setup: &mut Setup<B>,
     stager: &mut DeclaringStager,
 ) -> Suffix {
-    setup.coordinator.recompute_suffix(
+    CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
         &suffix_request(&setup.fixture),
         stager,
         &mut GenericForksOnlyV1,
@@ -1649,7 +1644,7 @@ fn step<B: RecordingBackend>(
         declarations: setup.declared.clone(),
         tamper: None,
     };
-    let result = setup.coordinator.recompute_suffix_step(
+    let result = CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix_step(
         &suffix_request(&setup.fixture),
         budget,
         &mut declaring,
@@ -1668,7 +1663,7 @@ fn assert_rejected<B: RecordingBackend>(setup: &mut Setup<B>, error: SuffixError
 
 fn head<B: Backend>(setup: &Setup<B>) -> TestResult<u64> {
     let fork = setup.fixture.receipt.generation().fork;
-    Ok(setup.coordinator.store().logical_head(fork)?.as_u64())
+    Ok(setup.store.logical_head(fork)?.as_u64())
 }
 
 /// The uninterrupted run every retry and recovery must reproduce.
@@ -1866,8 +1861,7 @@ macro_rules! both_backends {
 /// The committed `(entity, type, payload)` of every Event after the cut.
 fn committed_events<B: Backend>(setup: &Setup<B>) -> TestResult<Vec<CommittedEvent>> {
     Ok(setup
-        .coordinator
-        .store()
+        .store
         .read(fork_id(), SeqRange::from_seq(Seq::from_u64(CUT_SEQ + 1)))?
         .into_iter()
         .map(|event| {
@@ -1902,7 +1896,7 @@ fn recomputes_every_tick_through_the_horizon<B: RecordingBackend>() -> TestResul
         })
         .collect();
     assert_eq!(stager.seen, expected_seen);
-    let store = setup.coordinator.store();
+    let store = &setup.store;
     assert_eq!(store.current_fork_generation(fork_id())?, generation);
     assert_eq!(head(&setup)?, committed_head(HORIZON_TICK));
 
@@ -2295,14 +2289,14 @@ fn sqlite_coordinator_recovers_after_reopening_the_database() -> TestResult {
     let mut setup = setup_in(open_sqlite(path)?, |_| {})?;
     run(&mut setup, &mut Stager::failing(15, Fault::Consent))?;
     let Setup {
-        coordinator,
+        store,
         source,
         fixture,
         declared,
     } = setup;
-    drop(coordinator);
+    drop(store);
     let mut reopened = Setup {
-        coordinator: CounterfactualCoordinatorV1::new(open_sqlite(path)?),
+        store: open_sqlite(path)?,
         source,
         fixture,
         declared,
@@ -2396,11 +2390,12 @@ both_backends!(recovered_tick_past_the_horizon_is_rejected);
 fn stale_generation_and_foreign_plans_are_rejected<B: RecordingBackend>() -> TestResult {
     let mut setup = prepare::<B>()?;
     let Setup {
-        coordinator,
+        store,
         source,
         fixture,
         ..
     } = &mut setup;
+    let mut coordinator = CounterfactualCoordinatorV1::new(store);
     let mut stager = DeclaringStager::new(source, Stager::default())?;
     coordinator.admit(
         &admission_request(
@@ -2438,10 +2433,11 @@ fn stale_generation_and_foreign_plans_are_rejected<B: RecordingBackend>() -> Tes
             plan: &plan,
             ..suffix_request(&setup.fixture)
         };
-        let result =
-            setup
-                .coordinator
-                .recompute_suffix(&request, &mut stager, &mut GenericForksOnlyV1);
+        let result = CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
+            &request,
+            &mut stager,
+            &mut GenericForksOnlyV1,
+        );
         assert_eq!(result, Err(expected));
     }
     assert!(stager.inner.seen.is_empty());
@@ -2455,11 +2451,12 @@ fn another_generations_invalidation_is_rejected() -> TestResult {
     let mut setup = prepare::<Faulty<MemoryStore>>()?;
     let earlier = setup.fixture.receipt;
     let Setup {
-        coordinator,
+        store,
         source,
         fixture,
         ..
     } = &mut setup;
+    let mut coordinator = CounterfactualCoordinatorV1::new(store);
     let mut stager = DeclaringStager::new(source, Stager::default())?;
     fixture.receipt = coordinator.admit(
         &admission_request(
@@ -2754,9 +2751,11 @@ fn zero_result_identities_are_rejected_before_staging() -> TestResult {
     let mut stager = DeclaringStager::new(&setup.source, Stager::default())?;
     for request in cases {
         assert_eq!(
-            setup
-                .coordinator
-                .recompute_suffix(&request, &mut stager, &mut GenericForksOnlyV1),
+            CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
+                &request,
+                &mut stager,
+                &mut GenericForksOnlyV1
+            ),
             Err(SuffixError::InvalidResultIdentity)
         );
     }
@@ -3365,10 +3364,9 @@ where
         mut source,
     } = seed_fork(&mut store, edit, root, fork)?;
     let mut stager = stager_for(&source)?;
-    let mut coordinator = CounterfactualCoordinatorV1::new(store);
     let receipt = {
         let mut lender = Lender::new(&authority, &permit);
-        let receipt = coordinator.admit(
+        let receipt = CounterfactualCoordinatorV1::new(&mut store).admit(
             &CounterfactualAdmissionRequestV1 {
                 fork,
                 fork_append_authority: declared,
@@ -3384,7 +3382,7 @@ where
         receipt
     };
     let setup = Setup {
-        coordinator,
+        store,
         source,
         fixture: Fixture {
             plan,
@@ -3422,16 +3420,18 @@ fn run_classified<B: RecordingBackend>(
         fork_append_authority: CounterfactualForkAppendAuthorityV1::ClassifiedAdmission,
         ..suffix_request(&setup.fixture)
     };
-    let result = setup
-        .coordinator
-        .recompute_suffix(&request, &mut declaring, resolver);
+    let result = CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
+        &request,
+        &mut declaring,
+        resolver,
+    );
     *stager = declaring.inner;
     result
 }
 
 /// The Logical Head of the world's Fork.
 fn classified_head<B: Backend>(world: &ClassifiedSetup<B>) -> TestResult<u64> {
-    let store = world.setup.coordinator.store();
+    let store = &world.setup.store;
     Ok(store.logical_head(world.fork)?.as_u64())
 }
 
@@ -3514,7 +3514,7 @@ fn classified_suffix_commits_with_provenance<B: ClassifiedBackend>() -> TestResu
     assert_eq!(classified_head(&world)?, committed_head(HORIZON_TICK));
     // Every Event, each checkpoint Event included, carries its provenance.
     let expected = suffix_operation_ids(fixture, HORIZON_TICK);
-    let store = world.setup.coordinator.store();
+    let store = &world.setup.store;
     assert_classified_provenance(store.host_ref(), world.fork, &expected)
 }
 both_backends!(classified_suffix_commits_with_provenance);
@@ -3545,7 +3545,7 @@ fn a_refused_lend_stops_the_suffix_without_a_result<B: ClassifiedBackend>() -> T
         expected_checkpoints(fixture, HORIZON_TICK)?
     );
     let expected = suffix_operation_ids(fixture, HORIZON_TICK);
-    let store = world.setup.coordinator.store();
+    let store = &world.setup.store;
     assert_classified_provenance(store.host_ref(), world.fork, &expected)
 }
 both_backends!(a_refused_lend_stops_the_suffix_without_a_result);
@@ -3563,11 +3563,12 @@ fn a_non_internal_permit_is_an_invalid_request<B: ClassifiedBackend>() -> TestRe
     assert_eq!(classified_head(&world)?, FIRST_TICK_HEAD);
     // An admission under that permit commits nothing either.
     let Setup {
-        coordinator,
+        store,
         source,
         fixture,
         ..
     } = &mut world.setup;
+    let mut coordinator = CounterfactualCoordinatorV1::new(store);
     let mut stager = DeclaringStager::new(source, Stager::default())?;
     let admitted = coordinator.admit(
         &CounterfactualAdmissionRequestV1 {
@@ -3627,11 +3628,12 @@ fn generic_forks_never_ask_the_resolver<B: RecordingBackend>() -> TestResult {
     let mut setup = prepare::<B>()?;
     let mut resolver = Counting::default();
     let Setup {
-        coordinator,
+        store,
         source,
         fixture,
         ..
     } = &mut setup;
+    let mut coordinator = CounterfactualCoordinatorV1::new(store);
     let mut stager = DeclaringStager::new(source, Stager::default())?;
     fixture.receipt = coordinator.admit(
         &admission_request(
@@ -3672,7 +3674,7 @@ fn unknown_classified_outcomes_resolve_from_the_basis<B: ClassifiedBackend>() ->
         Err(SuffixError::TickOutcomeUnknown)
     );
     assert_eq!(stager.ticks(), vec![12, 13]);
-    let store = setup.coordinator.store();
+    let store = &setup.store;
     assert_eq!(store.logical_head(fork)?.as_u64(), committed_head(13));
     let mut fresh = Lender::new(&authority, &permit);
     let mut stager = Stager::default();
@@ -3680,7 +3682,7 @@ fn unknown_classified_outcomes_resolve_from_the_basis<B: ClassifiedBackend>() ->
     assert_eq!(run.failure, None);
     assert_eq!(stager.ticks(), (14..=HORIZON_TICK).collect::<Vec<_>>());
     let expected = suffix_operation_ids(&setup.fixture, HORIZON_TICK);
-    assert_classified_provenance(setup.coordinator.store().host_ref(), fork, &expected)?;
+    assert_classified_provenance(setup.store.host_ref(), fork, &expected)?;
 
     // Tick 13 did not commit and the basis proves it: a retryable failure.
     let ClassifiedSetup {
@@ -3694,7 +3696,7 @@ fn unknown_classified_outcomes_resolve_from_the_basis<B: ClassifiedBackend>() ->
     let mut lender = Lender::new(&authority, &permit);
     let failed = run_classified(&mut setup, &mut Stager::default(), &mut lender)?;
     assert_eq!(failed.failure, Some(Failure::AtomicCommitFailed));
-    let store = setup.coordinator.store();
+    let store = &setup.store;
     assert_eq!(store.logical_head(fork)?.as_u64(), committed_head(12));
     let run = run_classified(&mut setup, &mut Stager::default(), &mut lender)?;
     assert_eq!(run.failure, None);
@@ -3866,7 +3868,7 @@ fn classified_ticks_conform_to_the_suffix_read_and_manifest<B: ClassifiedBackend
     let run = run_classified(&mut world.setup, &mut Stager::default(), &mut lender)?;
     assert_eq!(run.failure, None, "the classified suffix completes");
     let expected = suffix_operation_ids(&world.setup.fixture, HORIZON_TICK);
-    let mut store = world.setup.coordinator.into_store();
+    let mut store = world.setup.store;
     assert_conformance(store.host(), world.fork, &expected)
 }
 both_backends!(classified_ticks_conform_to_the_suffix_read_and_manifest);
@@ -3892,7 +3894,7 @@ fn recovered_ticks_conform_to_the_suffix_read_and_manifest<B: ClassifiedBackend>
     let run = run_classified(&mut setup, &mut Stager::default(), &mut fresh)?;
     assert_eq!(run.failure, None, "the recovered suffix completes");
     let expected = suffix_operation_ids(&setup.fixture, HORIZON_TICK);
-    let mut store = setup.coordinator.into_store();
+    let mut store = setup.store;
     assert_conformance(store.host(), fork, &expected)
 }
 both_backends!(recovered_ticks_conform_to_the_suffix_read_and_manifest);
@@ -3963,12 +3965,11 @@ fn prepare_steps<B: RecordingBackend>(shape: Shape) -> TestResult<Setup<B>> {
         facts,
         mut source,
     } = seed(&mut store, |_| {}, &boundary_prefix()?, CUT_SEQ)?;
-    let mut coordinator = CounterfactualCoordinatorV1::new(store);
     let mut stager = StepsStager {
         inner: Stager::default(),
         shape,
     };
-    let receipt = coordinator.admit(
+    let receipt = CounterfactualCoordinatorV1::new(&mut store).admit(
         &admission_request(&plan, &profile, &snapshot, &claim),
         &Authority,
         &mut source,
@@ -3976,7 +3977,7 @@ fn prepare_steps<B: RecordingBackend>(shape: Shape) -> TestResult<Setup<B>> {
         &mut GenericForksOnlyV1,
     )?;
     Ok(Setup {
-        coordinator,
+        store,
         source,
         fixture: Fixture {
             plan,
@@ -3996,7 +3997,7 @@ fn run_steps_with<B: RecordingBackend>(
     shape: Shape,
 ) -> Suffix {
     let mut stager = StepsStager { inner, shape };
-    setup.coordinator.recompute_suffix(
+    CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
         &suffix_request(&setup.fixture),
         &mut stager,
         &mut GenericForksOnlyV1,
@@ -4475,10 +4476,11 @@ fn declared_steps_recompute_a_classified_suffix<B: ClassifiedBackend>() -> TestR
         inner: Stager::default(),
         shape: Box::new(plain_steps),
     };
-    let run = world
-        .setup
-        .coordinator
-        .recompute_suffix(&request, &mut stager, &mut lender)?;
+    let run = CounterfactualCoordinatorV1::new(&mut world.setup.store).recompute_suffix(
+        &request,
+        &mut stager,
+        &mut lender,
+    )?;
     assert_eq!(run.failure, None);
     assert_eq!(classified_head(&world)?, committed_head(HORIZON_TICK));
     Ok(())
@@ -4557,10 +4559,11 @@ fn run_steps_in<B: ClassifiedBackend>(
         ..suffix_request(&world.setup.fixture)
     };
     let mut stager = StepsStager { inner, shape };
-    world
-        .setup
-        .coordinator
-        .recompute_suffix(&request, &mut stager, &mut lender)
+    CounterfactualCoordinatorV1::new(&mut world.setup.store).recompute_suffix(
+        &request,
+        &mut stager,
+        &mut lender,
+    )
 }
 
 /// A new coordinator over the world's store.
@@ -4646,13 +4649,9 @@ fn derive_recorded<B: RecordingBackend>(
     CounterfactualFrontierDerivationV1,
     ValidatedDependencyGraphV1,
 )> {
-    let Setup {
-        coordinator,
-        fixture,
-        ..
-    } = setup;
+    let Setup { store, fixture, .. } = setup;
     let generation = fixture.receipt.generation();
-    let mut source = RecordedFrontierSourceV1::new(coordinator.into_store(), generation, BOUNDS);
+    let mut source = RecordedFrontierSourceV1::new(store, generation, BOUNDS);
     let graph = source.recorded_graph(&fixture.plan)?;
     let derived = source.derive_frontier(&fixture.plan, FRONTIER_ID, PROVENANCE)?;
     Ok((derived, graph))
