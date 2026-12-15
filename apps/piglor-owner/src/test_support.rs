@@ -4,15 +4,13 @@
 //! environment's software authenticator keeps its credentials from one
 //! ceremony to the next.
 
-use std::cell::Cell;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use pos_core::{
     EntityId, ErasureContainmentGateV1, EventStore, GatewayModeBindingHostV1,
@@ -156,18 +154,9 @@ pub struct SoftEnv {
     pub terminal_output: Arc<Mutex<Vec<u8>>>,
     /// Whether a command discarded the terminal's unread input.
     pub terminal_discarded: Arc<AtomicBool>,
-    /// What runs each time the command opens the authenticator, which it does
-    /// after it checked the subject's standing and before it registers a key.
-    pub before_authenticator: Option<Box<dyn FnMut()>>,
 }
 
 impl SoftEnv {
-    fn run_before_authenticator(&mut self) {
-        if let Some(hook) = self.before_authenticator.as_mut() {
-            hook();
-        }
-    }
-
     /// An environment with empty redirected streams and no state directory.
     #[must_use]
     pub fn new() -> Self {
@@ -188,33 +177,7 @@ impl SoftEnv {
             terminal: None,
             terminal_output: Arc::new(Mutex::new(Vec::new())),
             terminal_discarded: Arc::new(AtomicBool::new(false)),
-            before_authenticator: None,
         }
-    }
-
-    /// This environment with `change` applied once to the key registry of the
-    /// installed store at `store`, just before the authenticator opens, as a
-    /// concurrent writer would. The flag tells whether the change applied.
-    ///
-    /// # Panics
-    /// The hook panics when the change fails, which fails the running test.
-    #[must_use]
-    pub fn racing(
-        mut self,
-        store: PathBuf,
-        change: impl FnOnce(&mut SqliteStore) -> TestResult + 'static,
-    ) -> (Self, Rc<Cell<bool>>) {
-        let applied = Rc::new(Cell::new(false));
-        let flag = Rc::clone(&applied);
-        let mut change = Some(change);
-        self.before_authenticator = Some(Box::new(move || {
-            if let Some(change) = change.take() {
-                let outcome = replay_registry(&store, change);
-                assert!(outcome.is_ok(), "the injected change failed: {outcome:?}");
-                flag.set(true);
-            }
-        }));
-        (self, applied)
     }
 }
 
@@ -267,7 +230,6 @@ impl Env for SoftEnv {
     }
 
     fn authenticator(&mut self) -> Result<Self::Port, CliError> {
-        self.run_before_authenticator();
         let exhausted = self.authenticators_left == Some(0);
         self.authenticators_left = self.authenticators_left.map(|left| left.saturating_sub(1));
         if self.failure == Some(Failure::Authenticator) || exhausted {
@@ -339,48 +301,6 @@ fn open_plain(path: &Path) -> TestResult<SqliteStore> {
 fn bind_open_gate(store: &mut SqliteStore) -> TestResult {
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     Ok(())
-}
-
-const REGISTRY_BLOB: &str = "SELECT state_cbor FROM key_registry WHERE singleton = 1";
-const REGISTRY_STORE: &str = "UPDATE key_registry SET state_cbor = ?1 WHERE singleton = 1";
-
-fn registry_blob(store: &Path) -> TestResult<Vec<u8>> {
-    Ok(rusqlite::Connection::open(store)?.query_row(REGISTRY_BLOB, [], |row| row.get(0))?)
-}
-
-fn store_registry_blob(store: &Path, blob: &[u8]) -> TestResult {
-    let connection = rusqlite::Connection::open(store)?;
-    connection.busy_timeout(Duration::from_secs(5))?;
-    let changed = connection.execute(REGISTRY_STORE, [blob])?;
-    (changed == 1)
-        .then_some(())
-        .ok_or_else(|| "no registry row".into())
-}
-
-/// Apply `change` to a scratch store that holds the registry of the installed
-/// store at `store`, then write the changed registry back to it. An installed
-/// store refuses an ordinary second handle, so the change cannot run on it.
-fn replay_registry(
-    store: &Path,
-    change: impl FnOnce(&mut SqliteStore) -> TestResult,
-) -> TestResult {
-    let scratch = Installed::uninstalled()?;
-    let copy = scratch.store_path();
-    copy_registry(store, &copy)?;
-    change_registry(&copy, change)?;
-    copy_registry(&copy, store)
-}
-
-fn copy_registry(from: &Path, to: &Path) -> TestResult {
-    store_registry_blob(to, &registry_blob(from)?)
-}
-
-fn change_registry(
-    store: &Path,
-    change: impl FnOnce(&mut SqliteStore) -> TestResult,
-) -> TestResult {
-    let mut handle = open_attached(store)?;
-    change(&mut handle)
 }
 
 /// A handle over an existing store file, attached to the fixture mode with an
@@ -635,38 +555,4 @@ impl Installed {
             tag: tag.map(str::to_owned),
         }
     }
-}
-
-/// How many P3a staging records the installed store holds, counted through a
-/// raw read that leaves the owner's own handle alone.
-///
-/// # Errors
-/// Returns `RegistryRefused` when the store cannot be read.
-pub fn staging_records(fixture: &Installed) -> Result<usize, CliError> {
-    rusqlite::Connection::open(fixture.store_path())
-        .and_then(|connection| {
-            connection.query_row("SELECT count(*) FROM subject_key_staging", [], |row| {
-                row.get::<_, u32>(0)
-            })
-        })
-        .map(|count| count as usize)
-        .map_err(|_| CliError::RegistryRefused)
-}
-
-/// The key registry of the installed store, decoded in a scratch store from
-/// the registry bytes of the installed one.
-///
-/// # Errors
-/// Returns `RegistryRefused` when the registry cannot be read.
-pub fn registry_snapshot(fixture: &Installed) -> Result<KeyRegistryStateV1, CliError> {
-    let read = || -> TestResult<Option<KeyRegistryStateV1>> {
-        let scratch = Installed::uninstalled()?;
-        store_registry_blob(
-            &scratch.store_path(),
-            &registry_blob(&fixture.store_path())?,
-        )?;
-        let registry = open_attached(&scratch.store_path())?.load_key_registry()?;
-        Ok(registry)
-    };
-    read().ok().flatten().ok_or(CliError::RegistryRefused)
 }
