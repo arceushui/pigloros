@@ -27,15 +27,12 @@ use pos_owner_ctap::{
     CtapAuthenticator, Drbg, MemoryHid, Notice, PinBuffer, PinPrompt, SoftAuthenticator,
 };
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
-use pos_store::sqlite::owner_store_adapters::read_key_staging_records;
-use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 use pos_store::sqlite::SqliteStore;
 use zeroize::Zeroizing;
 
 use crate::command::{Command, Request};
 use crate::env::{read_bounded, Env, TerminalIo};
 use crate::error::CliError;
-use crate::session::Session;
 
 /// The result type of the command tests.
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -625,35 +622,36 @@ impl Installed {
     }
 }
 
-/// How many P3a staging records the installed store holds.
+/// How many P3a staging records the installed store holds, counted through a
+/// raw read that leaves the owner's own handle alone.
 ///
 /// # Errors
 /// Returns `RegistryRefused` when the store cannot be read.
 pub fn staging_records(fixture: &Installed) -> Result<usize, CliError> {
-    let request = fixture.request(Command::Enroll, None);
-    Session::with(&mut fixture.env(), &request, |_, session| {
-        session
-            .root()
-            .seams()
-            .store
-            .guarded(read_key_staging_records)
-            .ok()
-            .and_then(Result::ok)
-            .map(|records| records.len())
-            .ok_or(CliError::RegistryRefused)
-    })
+    rusqlite::Connection::open(fixture.store_path())
+        .and_then(|connection| {
+            connection.query_row("SELECT count(*) FROM subject_key_staging", [], |row| {
+                row.get::<_, u32>(0)
+            })
+        })
+        .map(|count| count as usize)
+        .map_err(|_| CliError::RegistryRefused)
 }
 
-/// The key registry of the installed store.
+/// The key registry of the installed store, decoded in a scratch store from
+/// the registry bytes of the installed one.
 ///
 /// # Errors
 /// Returns `RegistryRefused` when the registry cannot be read.
 pub fn registry_snapshot(fixture: &Installed) -> Result<KeyRegistryStateV1, CliError> {
-    let request = fixture.request(Command::Enroll, None);
-    Session::with(&mut fixture.env(), &request, |_, session| {
-        read_owner_key_registry(session.root().seams().store)
-            .ok()
-            .flatten()
-            .ok_or(CliError::RegistryRefused)
-    })
+    let read = || -> TestResult<Option<KeyRegistryStateV1>> {
+        let scratch = Installed::uninstalled()?;
+        store_registry_blob(
+            &scratch.store_path(),
+            &registry_blob(&fixture.store_path())?,
+        )?;
+        let registry = open_attached(&scratch.store_path())?.load_key_registry()?;
+        Ok(registry)
+    };
+    read().ok().flatten().ok_or(CliError::RegistryRefused)
 }

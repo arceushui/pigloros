@@ -13,7 +13,7 @@ use pos_store::sqlite::SqliteStore;
 use super::*;
 use crate::command::Command;
 use crate::test_support::{
-    open_attached, staging_records, Failure, Installed, SoftEnv, TestResult,
+    open_attached, registry_snapshot, staging_records, Failure, Installed, SoftEnv, TestResult,
 };
 
 const WEIGHTS: [u8; 10] = [0xa1, 0x61, b'a', 0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00];
@@ -390,7 +390,7 @@ fn a_rotation_that_loses_to_a_concurrent_rotation_is_refused_and_removes_its_att
         register_identity(store, second, Hash::from_bytes([2; 32]))
     })?;
     assert!(applied.get());
-    let registry = stored_registry(&fixture)?;
+    let registry = registry_snapshot(&fixture)?;
     let owner = owner(&fixture)?;
     assert_eq!(
         registry.highest_epoch(&owner, KeyRoleV1::SubjectDataEncryption),
@@ -421,7 +421,7 @@ fn a_rotation_that_loses_to_a_destruction_is_refused_and_registers_nothing() -> 
         Ok(())
     })?;
     assert!(applied.get());
-    let registry = stored_registry(&fixture)?;
+    let registry = registry_snapshot(&fixture)?;
     let owner = owner(&fixture)?;
     assert_eq!(
         registry.highest_epoch(&owner, KeyRoleV1::SubjectDataEncryption),
