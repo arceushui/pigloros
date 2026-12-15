@@ -221,6 +221,35 @@ impl GuestProviderClient {
     }
 }
 
+/// Rebind a staged `SPX1` template to a fresh `attempt_id` and raw adapter
+/// input bytes, returning the canonical `SPX1` bytes.
+///
+/// # Errors
+/// Returns [`crate::sandbox_provider_protocol::SandboxProviderProtocolError`]
+/// if the rebound request violates protocol bounds or canonical encoding.
+pub fn rebind_spx1_input(
+    template: &crate::sandbox_provider_protocol::SandboxExecuteRequest,
+    attempt_id: [u8; 16],
+    request_bytes: &[u8],
+) -> Result<Vec<u8>, crate::sandbox_provider_protocol::SandboxProviderProtocolError> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"PiglorOS.SandboxInputBytes.v1\0");
+    hasher.update(request_bytes);
+    let adapter_input = PayloadDescriptor {
+        byte_length: request_bytes.len() as u64,
+        digest: *hasher.finalize().as_bytes(),
+    };
+    crate::sandbox_provider_protocol::SandboxExecuteRequest::for_selector(
+        template.request.clone(),
+        attempt_id,
+        template.authority.clone(),
+        template.capability_ids.clone(),
+        adapter_input,
+        Vec::new(),
+    )?
+    .to_canonical_cbor()
+}
+
 /// The selector-side calls of one guest exchange, which a test can stand in for.
 ///
 /// [`GuestProviderClient`] is the only implementation outside tests.

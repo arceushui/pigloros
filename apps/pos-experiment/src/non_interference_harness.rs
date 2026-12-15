@@ -67,6 +67,8 @@ pub mod g_pub;
 mod local_process;
 #[cfg(feature = "test-support")]
 pub mod probe;
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+pub mod sandbox_driver;
 mod session;
 
 use std::collections::BTreeMap;

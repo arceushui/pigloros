@@ -684,4 +684,59 @@ mod linux_subject_dispatch {
         assert!(!ok_out.stdout.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn air_gapped_matrix_driver_produces_48_nia1_and_verified_192_nir1() -> TestResult {
+        use pos_experiment::non_interference_harness::sandbox_driver::{
+            extract_attempt_output_v1, run_air_gapped_matrix_v1, run_driver_cli_v1,
+        };
+        use pos_reference::provider_transport::guest::GuestExecution;
+
+        let work = tempfile::tempdir()?;
+        let out = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let fixtures_root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
+
+        let executor = InProcessDispatchExecutor {
+            work_root: work.path().to_path_buf(),
+            worker,
+            attempt_counter: 0,
+        };
+        let summary = run_air_gapped_matrix_v1(Box::new(executor), &fixtures_root, out.path())?;
+        assert_eq!(summary.air_gapped_nia1.len(), 48);
+        assert_eq!(summary.total_nia1_count, 192);
+        assert!(summary.nir1_all_equal);
+        assert!(out.path().join("summary.json").is_file());
+
+        // Exercise extract_attempt_output_v1 malformed frame error path.
+        let mut bad_exec =
+            GuestExecution::from_frames_for_test(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(
+            extract_attempt_output_v1(&mut bad_exec),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+
+        // Exercise CLI validation paths and binary entrypoint.
+        assert!(run_driver_cli_v1(&[]).is_err());
+        assert!(run_driver_cli_v1(&[
+            work.path().as_os_str().to_os_string(),
+            "not-a-pid".into(),
+            fixtures_root.as_os_str().to_os_string(),
+            out.path().as_os_str().to_os_string(),
+        ])
+        .is_err());
+        assert!(run_driver_cli_v1(&[
+            work.path().as_os_str().to_os_string(),
+            "1".into(),
+            fixtures_root.as_os_str().to_os_string(),
+            out.path().as_os_str().to_os_string(),
+        ])
+        .is_err());
+
+        let driver_bin = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-air-gapped-driver"));
+        let bad_cli = std::process::Command::new(&driver_bin).output()?;
+        assert!(!bad_cli.status.success());
+        Ok(())
+    }
 }

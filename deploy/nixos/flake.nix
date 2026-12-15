@@ -48,8 +48,20 @@
           ];
         };
 
+      nonInterferenceGuest =
+        system:
+        lib.nixosSystem {
+          modules = [
+            self.nixosModules.mountfsd-activation
+            ./non-interference/guest.nix
+            { nixpkgs.hostPlatform = system; }
+            { virtualisation.qemu.package = nixpkgs-qemu.legacyPackages.${system}.qemu_kvm; }
+          ];
+        };
+
       guests = lib.mapAttrs (_: evidenceGuest) architectures;
       pluginGuests = lib.mapAttrs (_: pluginConformanceGuest) architectures;
+      nonInterferenceGuests = lib.mapAttrs (_: nonInterferenceGuest) architectures;
     in
     {
       nixosModules.mountfsd-activation = ./modules/mountfsd-activation.nix;
@@ -60,7 +72,10 @@
         ) guests)
         // (lib.mapAttrs' (
           architecture: guest: lib.nameValuePair "plugin-conformance-${architecture}" guest
-        ) pluginGuests);
+        ) pluginGuests)
+        // (lib.mapAttrs' (
+          architecture: guest: lib.nameValuePair "non-interference-${architecture}" guest
+        ) nonInterferenceGuests);
 
       # The store identities that scripts/qemu-closure-evidence.sh records.
       qemuEvidence = lib.mapAttrs (
@@ -106,5 +121,21 @@
           collector = "${config.system.build.piglorPluginConformanceCollector}";
         }
       ) pluginGuests;
+
+      nonInterference = lib.mapAttrs (
+        _: guest:
+        let
+          inherit (guest) config;
+        in
+        {
+          vm = "${config.system.build.piglorNonInterferenceVm}";
+          toplevel = "${config.system.build.toplevel}";
+          kernel = "${config.boot.kernelPackages.kernel}";
+          systemd = "${config.systemd.package}";
+          qemu = "${config.virtualisation.qemu.package}";
+          ddi = "${config.system.build.piglorNonInterferenceDdi}";
+          collector = "${config.system.build.piglorNonInterferenceCollector}";
+        }
+      ) nonInterferenceGuests;
     };
 }
