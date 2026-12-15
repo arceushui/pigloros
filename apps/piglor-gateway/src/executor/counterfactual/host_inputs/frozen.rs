@@ -6,6 +6,9 @@ use pos_runtime::counterfactual::coordinator::{
 };
 
 /// Reserved schema ID of a Gateway Intervention value artifact.
+///
+/// The value is chosen by the Gateway; it is not assigned by any published
+/// registry.
 pub const INTERVENTION_VALUE_SCHEMA_ID: u32 = 0x4749_5631;
 
 const VALUE_DOMAIN: &[u8] = b"PiglorOS.GatewayInterventionValue.v1\0";

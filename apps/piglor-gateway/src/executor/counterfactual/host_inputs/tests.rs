@@ -7,7 +7,8 @@ use pos_runtime::counterfactual::coordinator::{
 };
 
 use super::authority::{
-    decide_intervention, DeclaredTargetsV1, GatewayInterventionAuthorityV1, PinnedAuthorityV1,
+    decide_intervention, target_is_intervenable, DeclaredTargetsV1, GatewayInterventionAuthorityV1,
+    PinnedAuthorityV1, RoomScopeV1,
 };
 use super::frozen::{
     intervention_value_digest, GatewayFrozenArtifactsV1, INTERVENTION_VALUE_SCHEMA_ID,
@@ -31,6 +32,10 @@ fn pinned() -> PinnedAuthorityV1 {
         consent_epoch: 7,
         consent_decision_digest: [9; 32],
     }
+}
+
+fn scope() -> RoomScopeV1 {
+    RoomScopeV1::new(["entity".to_owned(), "other".to_owned()], true)
 }
 
 fn targets() -> DeclaredTargetsV1 {
@@ -57,16 +62,19 @@ fn intervention() -> InterventionV1 {
 }
 
 fn decide(intervention: &InterventionV1) -> InterventionDecisionV1 {
-    decide_intervention(&pinned(), &targets(), intervention)
+    decide_intervention(&pinned(), &scope(), &targets(), intervention)
 }
 
 #[test]
-fn value_digest_is_the_domain_separated_blake3() {
-    let mut input = b"PiglorOS.GatewayInterventionValue.v1\0".to_vec();
-    input.extend_from_slice(VALUE);
+fn value_digest_matches_the_known_answer() {
+    let hex: String = intervention_value_digest(VALUE)
+        .into_iter()
+        .flat_map(|byte| [byte >> 4, byte & 15])
+        .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
+        .collect();
     assert_eq!(
-        intervention_value_digest(VALUE),
-        *blake3::hash(&input).as_bytes()
+        hex,
+        "94401de0df87fca7862a67d8529ec3f7f5e51de5f3a1c03ec0e2ce367fc2524e"
     );
 }
 
@@ -200,16 +208,67 @@ fn consent_refusal_precedes_target() {
 
 #[test]
 fn trait_object_matches_the_shared_function() {
-    let (pinned, targets) = (pinned(), DeclaredTargetsV1::default());
-    let authority = GatewayInterventionAuthorityV1::new(&pinned, &targets);
+    let (pinned, scope, targets) = (pinned(), scope(), DeclaredTargetsV1::default());
+    let authority = GatewayInterventionAuthorityV1::new(&pinned, &scope, &targets);
     assert_eq!(
         authority.decide(&intervention()),
         InterventionDecisionV1::TargetNotIntervenable
     );
     let targets = self::targets();
-    let authority = GatewayInterventionAuthorityV1::new(&pinned, &targets);
+    let authority = GatewayInterventionAuthorityV1::new(&pinned, &scope, &targets);
     assert_eq!(
         authority.decide(&intervention()),
         InterventionDecisionV1::Authorized
     );
+}
+
+#[test]
+fn non_participant_is_not_intervenable() {
+    let mut other = intervention();
+    other.target_entity_id = "stranger".to_owned();
+    assert_eq!(
+        decide(&other),
+        InterventionDecisionV1::TargetNotIntervenable
+    );
+    assert!(!target_is_intervenable(&scope(), &targets(), &other));
+}
+
+#[test]
+fn policy_without_set_is_not_intervenable() {
+    let closed = RoomScopeV1::new(["entity".to_owned()], false);
+    assert!(!target_is_intervenable(
+        &closed,
+        &targets(),
+        &intervention()
+    ));
+    assert_eq!(
+        decide_intervention(&pinned(), &closed, &targets(), &intervention()),
+        InterventionDecisionV1::TargetNotIntervenable
+    );
+}
+
+#[test]
+fn artifact_operation_is_not_intervenable() {
+    let mut other = intervention();
+    other.operation = InterventionOperationV1::AssignArtifact;
+    assert_eq!(
+        decide(&other),
+        InterventionDecisionV1::TargetNotIntervenable
+    );
+}
+
+#[test]
+fn shape_check_needs_no_consent_state() {
+    assert!(target_is_intervenable(
+        &scope(),
+        &targets(),
+        &intervention()
+    ));
+}
+
+#[test]
+fn field_of_another_schema_is_not_declared() {
+    let mut other = intervention();
+    other.target_schema_id = 6;
+    assert!(!target_is_intervenable(&scope(), &targets(), &other));
 }
