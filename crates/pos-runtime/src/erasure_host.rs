@@ -14978,7 +14978,7 @@ mod tests {
     fn a_lending_that_panics_poisons_the_host_and_resumes_the_panic() -> LendingResultV1 {
         for gateway in [false, true] {
             let mut host = lending_host(gateway)?;
-            let fork = TimelineId::new();
+            let fork = lending_fork();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 host.command_sender().map(|mut sender| {
                     sender.with_counterfactual_store(fork, |_| -> u8 {
@@ -15036,7 +15036,7 @@ mod tests {
             {
                 let mut sender = host.command_sender()?;
                 sender.generation = ErasureReferenceV1::from_digest([9; 32]);
-                let refused = sender.with_counterfactual_store(TimelineId::new(), |_| {
+                let refused = sender.with_counterfactual_store(lending_fork(), |_| {
                     ran.set(true);
                 });
                 assert_eq!(refused, Err(ErasureHostErrorV1::StaleGeneration));
