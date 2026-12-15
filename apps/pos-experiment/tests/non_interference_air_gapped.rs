@@ -440,6 +440,16 @@ fn publish_non_interference_report_is_content_addressed_and_immutable() -> TestR
         publish_non_interference_report_v1(&blocked, &report),
         Err(NonInterferencePublicationErrorV1::Io(_))
     ));
+
+    // Malformed report whose canonical encoding fails returns Io(InvalidData).
+    let mut invalid = report;
+    invalid.magic.clear();
+    assert_eq!(
+        publish_non_interference_report_v1(root.path(), &invalid),
+        Err(NonInterferencePublicationErrorV1::Io(
+            std::io::ErrorKind::InvalidData
+        ))
+    );
     Ok(())
 }
 
@@ -638,6 +648,43 @@ mod linux_subject_dispatch {
             Err(NonInterferenceNonExecutedCauseV1::Unavailable)
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn unified_air_gapped_subject_surfaces_priming_and_reader_errors() -> TestResult {
+        struct BrokenRead;
+        impl std::io::Read for BrokenRead {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("broken"))
+            }
+        }
+
+        let work = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let warm_g_ops_req = encode_cbor(&NonInterferenceLocalRequestV1 {
+            magic: NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1.to_owned(),
+            version: 1,
+            fixture_id: "NI-CACHE-002".to_owned(),
+            variant: NonInterferenceVariantV1::WarmCache,
+            mode: ExecutionModeV1::AirGapped,
+            preparation: NonInterferencePreparationV1::Warm,
+            permitted_input: b"p".to_vec(),
+            unauthorized_value: b"u".to_vec(),
+        })?;
+        assert_eq!(
+            serve_air_gapped_subject_v1(
+                Cursor::new(warm_g_ops_req),
+                &mut Vec::new(),
+                work.path(),
+                &PathBuf::from("relative-nonexistent-worker"),
+            ),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+        assert_eq!(
+            serve_air_gapped_subject_v1(BrokenRead, &mut Vec::new(), work.path(), &worker),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
         Ok(())
     }
 
