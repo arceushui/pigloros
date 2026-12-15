@@ -64,11 +64,13 @@ pub enum CliError {
     DestructionRetryLater,
     /// The typed confirmation is not the subject ID.
     ConfirmationMismatch,
+    /// The subject already has an active or retained data key.
+    AlreadyEnrolled,
 }
 
 impl CliError {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::MissingCommand,
         Self::UnknownCommand,
         Self::MissingArgument,
@@ -97,10 +99,11 @@ impl CliError {
         Self::NotEnrolled,
         Self::DestructionRetryLater,
         Self::ConfirmationMismatch,
+        Self::AlreadyEnrolled,
     ];
 
     /// The fixed text of each kind, in declaration order.
-    const TEXTS: [&str; 28] = [
+    const TEXTS: [&str; 29] = [
         "missing command",
         "unknown command",
         "missing argument",
@@ -129,6 +132,7 @@ impl CliError {
         "not enrolled",
         "destruction pending, retry later",
         "confirmation mismatch",
+        "already enrolled",
     ];
 
     /// The fixed text after `error: `.
@@ -240,6 +244,7 @@ mod tests {
             CliError::NotEnrolled => (25, 1),
             CliError::DestructionRetryLater => (26, 1),
             CliError::ConfirmationMismatch => (27, 1),
+            CliError::AlreadyEnrolled => (28, 1),
         }
     }
 
@@ -299,6 +304,7 @@ mod tests {
             "not enrolled",
             "destruction pending, retry later",
             "confirmation mismatch",
+            "already enrolled",
         ];
         for (kind, text) in CliError::ALL.iter().zip(expected_texts) {
             assert_eq!(kind.text(), text);
@@ -307,7 +313,7 @@ mod tests {
 
     #[test]
     fn all_lists_every_kind_once_in_order() {
-        assert_eq!(CliError::ALL.len(), 28);
+        assert_eq!(CliError::ALL.len(), 29);
         for (position, kind) in CliError::ALL.iter().enumerate() {
             assert_eq!(expected(*kind).0, position);
             assert_eq!(*kind as usize, position);
