@@ -950,6 +950,9 @@ mod linux_subject_dispatch {
         assert!(load_staged_templates_v1(exports.path()).is_err());
 
         let (evaluation, admitted) = admitted_execution()?;
+        let valid_spx1 =
+            pos_reference::sandbox_provider_protocol::SandboxExecuteRequest::canonical_for_attempt_test([1; 16])?;
+        fs::write(exports.path().join("spx1"), &valid_spx1)?;
         fs::write(
             exports.path().join("evaluation"),
             evaluation.to_canonical_cbor()?,
@@ -960,7 +963,7 @@ mod linux_subject_dispatch {
             exports.path(),
             || Ok(admitted),
             |_| Ok(RefusingExchange),
-            1_700_000_000,
+            1_800_000_000,
         )?;
         assert_eq!(
             exec.execute_attempt(b"req"),

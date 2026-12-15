@@ -25,8 +25,8 @@ let
 
   staticRustFlags = "-C target-feature=+crt-static -C link-arg=-L${pkgs.glibc.static}/lib";
 
-  niSubject = rustPlatform.buildRustPackage {
-    pname = "pos-ni-air-gapped-subject";
+  niBinaries = rustPlatform.buildRustPackage {
+    pname = "pos-ni-air-gapped-binaries";
     version = "0";
     src = source;
     cargoLock.lockFile = repository + "/Cargo.lock";
@@ -35,47 +35,15 @@ let
       "pos-experiment"
       "--bin"
       "pos-ni-air-gapped-subject"
-    ];
-    buildFeatures = [ "test-support" ];
-    env.RUSTFLAGS = staticRustFlags;
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-ni-air-gapped-subject";
-  };
-
-  niWorker = rustPlatform.buildRustPackage {
-    pname = "pos-ni-g-ops-worker";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-experiment"
       "--bin"
       "pos-ni-g-ops-worker"
-    ];
-    buildFeatures = [ "test-support" ];
-    env.RUSTFLAGS = staticRustFlags;
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-ni-g-ops-worker";
-  };
-
-  niDriver = rustPlatform.buildRustPackage {
-    pname = "pos-ni-air-gapped-driver";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-experiment"
       "--bin"
       "pos-ni-air-gapped-driver"
     ];
     buildFeatures = [ "test-support" ];
+    env.RUSTFLAGS = staticRustFlags;
     auditable = false;
     doCheck = false;
-    meta.mainProgram = "pos-ni-air-gapped-driver";
   };
 
   sandboxdRelease = rustPlatform.buildRustPackage {
@@ -124,8 +92,8 @@ let
         ];
         TRUSTED_KEY = ../dev-trust/root-hash-dev-test.key;
         TRUSTED_CERTIFICATE = ../dev-trust/root-hash-dev-test.crt;
-        ADAPTER = "${niSubject}/bin/pos-ni-air-gapped-subject";
-        WORKER = "${niWorker}/bin/pos-ni-g-ops-worker";
+        ADAPTER = "${niBinaries}/bin/pos-ni-air-gapped-subject";
+        WORKER = "${niBinaries}/bin/pos-ni-g-ops-worker";
       }
       ''
         bash ${./build-ni-ddi.sh} ${
@@ -175,7 +143,7 @@ let
       export PIGLOR_NI_DDI=${lib.escapeShellArg "${niDdi}"}
       export PIGLOR_SANDBOXD=${lib.escapeShellArg "${sandboxdRelease}/bin/pos-sandboxd"}
       export PIGLOR_CONFORMANCE_DRIVER=${lib.escapeShellArg "${sandboxdConformance}/bin/pos-sandboxd-conformance"}
-      export PIGLOR_NI_DRIVER=${lib.escapeShellArg "${niDriver}/bin/pos-ni-air-gapped-driver"}
+      export PIGLOR_NI_DRIVER=${lib.escapeShellArg "${niBinaries}/bin/pos-ni-air-gapped-driver"}
       export PIGLOR_SPI1=${lib.escapeShellArg "${spi1}"}
       export PIGLOR_FIXTURES=${lib.escapeShellArg "${fixtures}"}
       ${builtins.readFile ./collect-ni-evidence.sh}
