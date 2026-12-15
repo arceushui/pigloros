@@ -14836,12 +14836,30 @@ mod tests {
 
     type LendingResultV1 = Result<(), Box<dyn std::error::Error>>;
 
-    fn lending_host(gateway: bool) -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {
-        let store = MemoryStore::new().without_erasure_gate();
+    fn lending_memory_store() -> Result<MemoryStore, pos_core::CoreError> {
+        let mut store = MemoryStore::new().without_erasure_gate();
+        store.create_timeline_with_meta(TimelineMeta {
+            id: lending_fork(),
+            mode: TimelineMode::Live,
+            name: Some("lending".to_owned()),
+            owner: None,
+            fork_point: None,
+        })?;
+        Ok(store)
+    }
+
+    fn lending_host(gateway: bool) -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error>> {
+        let store = lending_memory_store()?;
         if gateway {
-            ErasureExecutionHostV1::recover_verified_empty_gateway(Box::new(store), 4)
+            Ok(ErasureExecutionHostV1::recover_verified_empty_gateway(
+                Box::new(store),
+                4,
+            )?)
         } else {
-            ErasureExecutionHostV1::recover_verified_empty(Box::new(store), 4)
+            Ok(ErasureExecutionHostV1::recover_verified_empty(
+                Box::new(store),
+                4,
+            )?)
         }
     }
 
@@ -14882,14 +14900,18 @@ mod tests {
         TimelineId::from_ulid(ulid::Ulid::from(7_u128))
     }
 
-    fn unknown_outcome_host() -> Result<ErasureExecutionHostV1, ErasureHostErrorV1> {
-        let store = fault_store(FaultModeV1::CounterfactualOutcomeUnknown);
-        ErasureExecutionHostV1::recover_verified_empty(Box::new(store), 4)
+    fn unknown_outcome_host() -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error>> {
+        let mut store = fault_store(FaultModeV1::CounterfactualOutcomeUnknown);
+        store.inner = lending_memory_store()?;
+        Ok(ErasureExecutionHostV1::recover_verified_empty(
+            Box::new(store),
+            4,
+        )?)
     }
 
     fn unknown_outcome_run<T>(
         operation: impl FnOnce(&mut dyn CounterfactualHostPortsV1) -> T,
-    ) -> Result<(T, ErasureHostStatusV1), ErasureHostErrorV1> {
+    ) -> Result<(T, ErasureHostStatusV1), Box<dyn std::error::Error>> {
         let mut host = unknown_outcome_host()?;
         let value = host
             .command_sender()
