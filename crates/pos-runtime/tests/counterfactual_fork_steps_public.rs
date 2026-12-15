@@ -460,7 +460,7 @@ fn stage_with(
         fork: world.fork,
         generation: 1,
     };
-    let inputs = CounterfactualTickInputsV1::for_test(generation, 5, interventions, &[], &[]);
+    let inputs = CounterfactualTickInputsV1::new(generation, 5, interventions, &[], &[]);
     world.stager().stage_tick_with_dependencies(&inputs)
 }
 

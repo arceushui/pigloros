@@ -46,6 +46,7 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualFrontierDerivationV1,
     CounterfactualFrontierSourceV1,
 };
+use pos_runtime::counterfactual::declared_generation::CounterfactualDeclaredGenerationV1;
 
 use super::dependency_graph::{
     validate_dependency_graph_v1, DependencyGraphBoundsV1, DependencyGraphNodeV1,
@@ -54,6 +55,7 @@ use super::dependency_graph::{
 use super::frontier::dependency_graph_digest_v1;
 use super::frontier_source::{
     admission_error, derive_validated, prefix_read, read_scope, row_caps, RecordedGraphFaultV1,
+    RecordedRowV1,
 };
 
 /// The composite frontier source over the recorded parent prefix and a
@@ -88,6 +90,23 @@ impl<P> PrefixSeededFrontierSourceV1<P> {
             bounds,
             page_limit: MAX_DEPENDENCY_PAGE_ROWS_V1,
         }
+    }
+
+    /// Build a source over `port` for the generation `declared` by a dry run,
+    /// converting its records exactly as the recorded source converts stored
+    /// rows, so both derive the same graph and digest.
+    ///
+    /// # Errors
+    /// Returns `Store` carrying `CorruptState` when a declared edge's bytes
+    /// are not a canonical `IDP1` item.
+    pub fn from_declared(
+        port: P,
+        declared: &CounterfactualDeclaredGenerationV1,
+        bounds: DependencyGraphBoundsV1,
+    ) -> Result<Self, Box<CounterfactualAdmissionErrorV1>> {
+        convert_rows(&declared.nodes)
+            .and_then(|nodes| convert_rows(&declared.edges).map(|edges| (nodes, edges)))
+            .map(|(nodes, edges)| Self::new(port, nodes, edges, bounds))
     }
 
     /// Read at most `page_limit` prefix rows per page, clamped to 1 through
@@ -184,4 +203,14 @@ impl<P: CounterfactualDependencyReadPortV1> CounterfactualFrontierSourceV1
         derive_validated(plan, &graph, frontier_id, provenance_digest)
             .ok_or(CounterfactualAdmissionErrorV1::DependencyGraphInvalid)
     }
+}
+
+/// Convert declared rows with the recorded source's conversion.
+fn convert_rows<R: RecordedRowV1>(
+    rows: &[R],
+) -> Result<Vec<R::Graph>, Box<CounterfactualAdmissionErrorV1>> {
+    rows.iter()
+        .map(RecordedRowV1::convert)
+        .collect::<Result<_, _>>()
+        .map_err(|error| Box::new(admission_error(RecordedGraphFaultV1::Store(error))))
 }
