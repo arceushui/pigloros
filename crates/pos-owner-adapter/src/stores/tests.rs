@@ -297,7 +297,11 @@ fn a_first_enrollment_registers_only_while_the_owner_holds_no_live_key() -> Test
     let fixture = installed(&[subject])?;
     let mut root = OwnerRootV1::compose(&fixture.paths())?;
     let first = registration(subject, 1)?;
-    let (second, third) = (registration(subject, 2)?, registration(subject, 3)?);
+    let second = registration(subject, 2)?;
+    let third = SubjectKeyRegistration {
+        root_material_digest: [8; 32],
+        ..registration(subject, 3)?
+    };
     let owner_id = first.owner_id.as_str();
     let mut stores = QualifiedOwnerStores::first_enrollment(root.seams().store);
     assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(0));
