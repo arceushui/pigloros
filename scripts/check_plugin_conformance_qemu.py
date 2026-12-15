@@ -17,6 +17,10 @@ BINARY_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 ZERO_SHA256 = "0" * 64
 VALID_ARCHITECTURES = ("x86_64", "aarch64")
 REQUIRED_STORE_KEYS = ("vm", "toplevel", "kernel", "systemd", "qemu", "ddi", "collector")
+# The host QEMU deploy/nixos/flake.nix pins; 10.2.4 can abort in TCG at boot.
+QEMU_STORE_RE = re.compile(
+    r"^/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-qemu-host-cpu-only-11\.1\.2$"
+)
 PLUGIN_FAMILIES = (
     "positive",
     "denied",
@@ -171,6 +175,9 @@ def check_closure_metadata(
         raise EvidenceError("flake-metadata.json missing locked metadata")
     if path_info.get("version") != 2 or not isinstance(path_info.get("info"), dict):
         raise EvidenceError("path-info.json must be json-format 2 with an info mapping")
+    qemu_store = store_paths.get("qemu")
+    if not isinstance(qemu_store, str) or not QEMU_STORE_RE.fullmatch(qemu_store):
+        raise EvidenceError(f"the host QEMU is not qemu-host-cpu-only-11.1.2: {qemu_store!r}")
     info = path_info["info"]
     for key in REQUIRED_STORE_KEYS:
         path = store_paths.get(key)
