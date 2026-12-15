@@ -141,17 +141,49 @@ pub fn root_timeline(session: &mut Session, subject: EntityId) -> Result<Timelin
         .ok_or(CliError::SubjectUnavailable)
 }
 
-/// The keyring pinned to the registry's active owner signing key and the epoch
-/// of the subject's active data key.
+/// The keyring pinned to the registry's active owner signing key, and the
+/// registry it was read from.
 ///
 /// # Errors
-/// Returns `RegistryRefused` when the registry cannot be read, holds no owner
-/// signing key or holds no active data key of the subject.
+/// Returns `RegistryRefused` when the registry cannot be read or holds no owner
+/// signing key.
 pub fn reader(
     session: &mut Session,
     subject: EntityId,
-) -> Result<(SubjectKeyringV1, u64), CliError> {
-    registry(session).and_then(|registry| anchored_epoch(&registry, subject))
+) -> Result<(SubjectKeyringV1, KeyRegistryStateV1), CliError> {
+    registry(session).and_then(|registry| {
+        anchored(&registry, subject)
+            .map(|keys| (keys, registry))
+            .ok_or(CliError::RegistryRefused)
+    })
+}
+
+/// Whether the registry lets the subject's data key of `epoch` decrypt: it is
+/// active or retained.
+///
+/// # Errors
+/// Returns `RegistryRefused` for an epoch the registry does not hold and
+/// `ReadRefused` for one whose destruction is pending or complete.
+pub fn require_decryptable(
+    registry: &KeyRegistryStateV1,
+    subject: EntityId,
+    epoch: u64,
+) -> Result<(), CliError> {
+    let identity = owner_of(subject)
+        .map(|owner| KeyIdentityV1::new(owner, KeyRoleV1::SubjectDataEncryption, epoch))
+        .ok_or(CliError::RegistryRefused)?;
+    registry
+        .key_record(identity)
+        .ok_or(CliError::RegistryRefused)?;
+    if registry.tombstone(identity).is_some()
+        || registry
+            .pending_destruction_requests()
+            .any(|request| request.identity == identity)
+    {
+        Err(CliError::ReadRefused)
+    } else {
+        Ok(())
+    }
 }
 
 /// The owner signing key the store's first enrollment registered at epoch 1,
@@ -213,21 +245,16 @@ fn registry(session: &mut Session) -> Result<KeyRegistryStateV1, CliError> {
         .ok_or(CliError::RegistryRefused)
 }
 
-fn anchored_epoch(
-    registry: &KeyRegistryStateV1,
-    subject: EntityId,
-) -> Result<(SubjectKeyringV1, u64), CliError> {
-    anchored(registry, subject)
-        .zip(data_epoch(registry, subject))
-        .ok_or(CliError::RegistryRefused)
+fn data_epoch(registry: &KeyRegistryStateV1, subject: EntityId) -> Option<u64> {
+    owner_of(subject)
+        .and_then(|owner| registry.active_key(&owner, KeyRoleV1::SubjectDataEncryption))
+        .map(|record| record.identity.epoch)
 }
 
-fn data_epoch(registry: &KeyRegistryStateV1, subject: EntityId) -> Option<u64> {
+fn owner_of(subject: EntityId) -> Option<OwnerIdV1> {
     subject_owner_id(subject)
         .ok()
         .and_then(|owner| OwnerIdV1::new(owner).ok())
-        .and_then(|owner| registry.active_key(&owner, KeyRoleV1::SubjectDataEncryption))
-        .map(|record| record.identity.epoch)
 }
 
 fn anchor(registry: &KeyRegistryStateV1) -> Option<(KeyIdentityV1, PublicKey)> {

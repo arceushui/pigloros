@@ -548,6 +548,36 @@ fn pending_destructions_list_the_registry_requests() -> TestResult {
 }
 
 #[test]
+fn deletion_receipts_are_recorded_confirmed_and_finalized_in_guarded_transactions() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let request = KeyDestructionRequestV1::new(subject_identity(1, 1)?, digest(9), digest(200));
+    assert!(store
+        .guarded(|binding| key_deletion_receipts(binding, &request))??
+        .is_empty());
+    let kinds = [
+        SubjectKeyDeletionArtifactV1::Wrap,
+        SubjectKeyDeletionArtifactV1::Binding,
+        SubjectKeyDeletionArtifactV1::Snl1Row,
+    ];
+    for (index, kind) in kinds.into_iter().enumerate() {
+        store.guarded(|binding| record_key_deletion_started(binding, &request, kind, &[1]))??;
+        assert_eq!(
+            store
+                .guarded(|binding| key_deletion_receipts(binding, &request))??
+                .len(),
+            index + 1
+        );
+        store
+            .guarded(|binding| confirm_key_deletion(binding, &request, kind, &[1], b"ENOENT"))??;
+    }
+
+    let outcome = store.guarded(|binding| complete_key_destruction(binding, request))??;
+
+    assert!(matches!(outcome, KeyDestructionOutcomeV1::Destroyed(_)));
+    Ok(())
+}
+
+#[test]
 fn the_owner_signing_identity_registers_in_the_guarded_transaction() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let key = Hash::from_bytes(*blake3::hash(b"owner signing material").as_bytes());

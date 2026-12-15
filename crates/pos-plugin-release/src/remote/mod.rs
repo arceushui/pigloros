@@ -1,4 +1,4 @@
-//! Bounded remote release sources (ADR-061 amendment revision 1).
+//! Bounded remote release sources.
 //!
 //! A private HTTP engine owns routing, redirects, deadlines, credentials and
 //! byte bounds, behind one process-shared bounded resolver. Each public

@@ -2,14 +2,18 @@
 //! The bounded `subject-keys.v1` inventory pass that enrollment and unlock
 //! read.
 //!
-//! It lists the P4 directory with the ADR-137 D2 bounds (4,096 entries, the
+//! It lists the P4 directory with the destruction bounds (4,096 entries, the
 //! first 4,097 bytes of each regular file) and parses every regular file with
 //! the `SubjectKeyWrapV1` and `SubjectCredentialBindingV1` codecs, whatever its
-//! name. It classifies entries exactly as the D2 destruction inventory does:
+//! name. It classifies entries exactly as the destruction inventory does:
 //! an entry that is not a regular file, or a reserved-name file that parses as
-//! neither codec, is unrecognized and refuses the whole pass; a file with
-//! another name that parses as neither codec belongs to no subject key and is
-//! ignored.
+//! neither codec, is unrecognized; a file with another name that parses as
+//! neither codec belongs to no subject key and is ignored.
+//!
+//! `Inventory::read` refuses the whole pass on any unrecognized entry.
+//! `Inventory::scan` keeps going and records which identity each
+//! unrecognized entry names, so a caller that works on one identity can ignore
+//! the entries of the others.
 //!
 //! The pass covers the whole directory while only the calling owner's lock is
 //! held, so another owner's in-flight `.tmp` file would refuse it spuriously.
@@ -127,24 +131,82 @@ impl StoredBinding {
     }
 }
 
+/// An entry that is not a regular file, or a reserved-name file that parses as
+/// neither codec.
+struct Unrecognized {
+    /// The identity its reserved name carries; none when the name is not
+    /// reserved.
+    identity: Option<(String, u64)>,
+}
+
 /// Every `(owner, epoch)` and parsed artifact the P4 directory names.
 pub(crate) struct Inventory {
     named: Vec<Named>,
+    unrecognized: Vec<Unrecognized>,
+}
+
+/// What one directory entry contributes to the inventory.
+struct Classified {
+    named: Vec<Named>,
+    unrecognized: Option<Unrecognized>,
 }
 
 impl Inventory {
-    /// Run one bounded pass over `subject-keys.v1`.
+    /// Run one bounded pass over `subject-keys.v1` that refuses on any
+    /// unrecognized entry.
     ///
     /// # Errors
     /// Returns `Registry` when the directory cannot be admitted or read within
-    /// the D2 bounds, or when any entry is unrecognized.
+    /// the destruction bounds, or when any entry is unrecognized.
     pub(crate) fn read(lock: &SubjectEncryptorLock) -> Result<Self, OwnerError> {
+        Self::scan(lock).and_then(|inventory| {
+            inventory
+                .unrecognized
+                .is_empty()
+                .then_some(inventory)
+                .ok_or(REGISTRY)
+        })
+    }
+
+    /// Run one bounded pass over `subject-keys.v1` and keep the unrecognized
+    /// entries, each with the identity its name carries.
+    ///
+    /// # Errors
+    /// Returns `Registry` when the directory cannot be admitted or read within
+    /// the destruction bounds.
+    pub(crate) fn scan(lock: &SubjectEncryptorLock) -> Result<Self, OwnerError> {
         lock.list_and_read_subject_key_artifacts()
             .or(Err(REGISTRY))
-            .and_then(|entries| entries.into_iter().map(classify).collect())
-            .map(|named: Vec<Vec<Named>>| Self {
-                named: named.into_iter().flatten().collect(),
+            .map(|entries| {
+                let (named, unrecognized): (Vec<_>, Vec<_>) = entries
+                    .into_iter()
+                    .map(classify)
+                    .map(|classified| (classified.named, classified.unrecognized))
+                    .unzip();
+                Self {
+                    named: named.into_iter().flatten().collect(),
+                    unrecognized: unrecognized.into_iter().flatten().collect(),
+                }
             })
+    }
+
+    /// Whether an unrecognized entry carries the reserved name of
+    /// `(owner_id, epoch)`.
+    pub(crate) fn refuses(&self, owner_id: &str, epoch: u64) -> bool {
+        self.unrecognized.iter().any(|entry| {
+            entry
+                .identity
+                .as_ref()
+                .is_some_and(|(owner, at)| owner == owner_id && *at == epoch)
+        })
+    }
+
+    /// Whether any entry carries the reserved name of `(owner_id, epoch)`,
+    /// whatever its contents.
+    pub(crate) fn reserves(&self, owner_id: &str, epoch: u64) -> bool {
+        self.named.iter().any(|named| {
+            named.artifact.is_none() && named.owner_id == owner_id && named.epoch == epoch
+        })
     }
 
     /// `false` when any parsed wrap or binding, of any owner or epoch, holds
@@ -197,19 +259,27 @@ impl Inventory {
     }
 }
 
-fn classify(entry: SubjectKeyArtifactEntry) -> Result<Vec<Named>, OwnerError> {
+fn classify(entry: SubjectKeyArtifactEntry) -> Classified {
     let SubjectKeyArtifactEntry { name, content } = entry;
     let reserved = SubjectKeyArtifactName::parse(&name).map(|(reserved, _)| Named {
         owner_id: reserved.owner_id(),
         epoch: reserved.epoch(),
         artifact: None,
     });
-    match content {
-        SubjectKeyArtifactContent::Regular { bytes, .. } => match (parse(name, &bytes), reserved) {
-            (None, Some(_)) => Err(REGISTRY),
-            (parsed, reserved) => Ok(parsed.into_iter().chain(reserved).collect()),
-        },
-        SubjectKeyArtifactContent::NonRegular => Err(REGISTRY),
+    let parsed = match &content {
+        SubjectKeyArtifactContent::Regular { bytes, .. } => parse(name, bytes),
+        SubjectKeyArtifactContent::NonRegular => None,
+    };
+    let regular = matches!(content, SubjectKeyArtifactContent::Regular { .. });
+    let unrecognized =
+        (!regular || (parsed.is_none() && reserved.is_some())).then(|| Unrecognized {
+            identity: reserved
+                .as_ref()
+                .map(|named| (named.owner_id.clone(), named.epoch)),
+        });
+    Classified {
+        named: parsed.into_iter().chain(reserved).collect(),
+        unrecognized,
     }
 }
 

@@ -1,15 +1,8 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-//! #427: the immutable-digest OCI registry release source at its public seam
-//! (ADR-061 amendment revision 1).
-//!
-//! Every network case talks to in-process TLS servers on 127.0.0.1 that use
-//! the committed test-only fixtures in `vectors/https-tls` (see its README).
-//! No case reaches the internet.
-//!
-//! The transport has one process-shared resolver that fails closed while a
-//! lookup is outstanding, so network cases hold one process-wide lock: a
-//! genuine shared resource, not test convenience.
+//! Network cases talk to in-process TLS servers on 127.0.0.1 using the test-only
+//! fixtures in `vectors/https-tls` and hold a process-wide lock because the transport's
+//! shared resolver fails closed while a lookup is outstanding.
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -52,8 +45,6 @@ static NETWORK: Mutex<()> = Mutex::new(());
 fn network() -> MutexGuard<'static, ()> {
     NETWORK.lock().unwrap_or_else(PoisonError::into_inner)
 }
-
-// ── In-process TLS server ───────────────────────────────────────────────
 
 /// One scripted response: write `head`, then `rest`, then close the session.
 #[derive(Clone)]
@@ -285,8 +276,6 @@ fn serve(
     Ok(())
 }
 
-// ── Fixtures ────────────────────────────────────────────────────────────
-
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn bundle() -> Result<VerifiedReleaseBundleV1, BoxError> {
     bundle_with(b"pmf1")
@@ -424,8 +413,6 @@ fn read(server: &Server, bundle: &VerifiedReleaseBundleV1) -> Read {
         OciReleaseSourceV1::new(&server.origin(), REPOSITORY, None, transport(&[server])?)?;
     Ok(source.read_verified(bundle.address()))
 }
-
-// ── Reads through the public seam ───────────────────────────────────────
 
 #[test]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -582,8 +569,6 @@ fn registry_bytes_are_verified_against_the_descriptors() -> TestResult {
     Ok(())
 }
 
-// ── Redirects ───────────────────────────────────────────────────────────
-
 #[test]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn a_blob_redirect_to_a_configured_origin_carries_no_credential() -> TestResult {
@@ -647,8 +632,6 @@ fn a_redirect_target_never_starts_authentication() -> TestResult {
     assert!(tokens.seen().is_empty());
     Ok(())
 }
-
-// ── The registry Bearer flow ────────────────────────────────────────────
 
 /// The `WWW-Authenticate` value of a well-formed challenge for `realm`.
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -861,8 +844,6 @@ fn redirect_hops_are_counted_across_the_authentication_retry() -> TestResult {
     Ok(())
 }
 
-// ── Hostile challenges ──────────────────────────────────────────────────
-
 /// Read from a registry guarded by a 401 that carries the headers `headers`
 /// builds for the token service's realm, with a working token service.
 /// Returns the result and the number of token requests.
@@ -1023,8 +1004,6 @@ fn a_challenge_without_a_configured_service_needs_no_service_parameter() -> Test
     assert_eq!(source.read_verified(bundle.address())?, bundle);
     Ok(())
 }
-
-// ── Token responses ─────────────────────────────────────────────────────
 
 /// The result of a read whose token service answers with `reply`.
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1247,8 +1226,6 @@ fn an_invalid_credential_fails_closed_before_any_request() -> TestResult {
     Ok(())
 }
 
-// ── Configuration ───────────────────────────────────────────────────────
-
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn configured() -> Result<RemoteTransportConfigV1, BoxError> {
     Ok(RemoteTransportConfigV1::new(
@@ -1398,8 +1375,6 @@ fn every_request_url_is_at_most_8_kib() -> TestResult {
     }
     Ok(())
 }
-
-// ── Diagnostic disclosure ───────────────────────────────────────────────
 
 /// Every log record of this process, at every level.
 struct Capture(Mutex<Vec<(Level, String, String)>>);
