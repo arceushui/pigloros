@@ -1,99 +1,3 @@
-//! Pure bounded validation of the closed counterfactual dependency graph.
-//!
-//! Frontier derivation starts from the closed dependency graph formed by
-//! committed dependency edges for the parent prefix and every provisional
-//! Fork generation through the requested horizon. This module
-//! validates such a graph against its CFP1 [`CounterfactualPlanV1`] and
-//! returns a [`ValidatedDependencyGraphV1`] that frontier derivation can
-//! traverse without re-checking it. It computes no frontier, invalidates
-//! nothing, touches no store, and calls no Plugin.
-//!
-//! The graph is a list of [`DependencyGraphNodeV1`] declarations and a list
-//! of IDP1 [`InputDependencyV1`] edges. Validation checks, in order:
-//!
-//! 1. the caller's [`DependencyGraphBoundsV1`] against the hard maximums,
-//!    the node, edge, and declared-input counts against those bounds, and
-//!    every node's declared inputs against [`MAX_CAUSE_DIGESTS_V1`], before
-//!    any allocation or traversal;
-//! 2. the CFP1 plan itself, whose digest binds the [`UnknownEdgePolicyV1`]
-//!    that validation applies;
-//! 3. every node: coordinate fields, provenance, declared inputs, the Tick
-//!    window of its origin, and, for root classes, agreement with the plan
-//!    binding (a `Committed` root the plan does not bind is accepted);
-//! 4. the IDP1 records and edge-list order;
-//! 5. every edge: both endpoints, the consumer's declaration of the input,
-//!    the horizon, the class rules, and the plan authorization of root
-//!    sources, together with direct-edge completeness under the
-//!    plan's [`UnknownEdgePolicyV1`], as described below.
-//!
-//! Additional contract invariants enforced during validation:
-//!
-//! - Nodes are listed strictly ascending by `(tick, scheduler_position,
-//!   owner_id bytes, output_ordinal)`, and each artifact digest names exactly
-//!   one node, because frontier traversal visits a node once by digest.
-//! - A `Committed` node belongs to the inherited parent prefix and lies at or
-//!   before the parent-cut Tick; a `Provisional` node belongs to a Fork
-//!   generation and lies in `first_tick..=horizon_tick`. An edge's Tick range
-//!   may not extend past the horizon.
-//! - Every node declares the strictly ascending artifact digests of its
-//!   direct inputs. Each edge must resolve both endpoints to declared nodes
-//!   by exact coordinate and must be declared by its consumer; anything else
-//!   is an [`UnknownDependencyEdge`]. A declared input without a valid edge
-//!   from the exact declared node is a missing edge
-//!   `[consumer, Some(source_digest)]`, and a `Provisional`
-//!   `EndogenousRecomputed` node that declares no input has an unknown input
-//!   closure `[consumer, None]`. A `Committed` `EndogenousRecomputed` node
-//!   that declares no input is initial (genesis) state of the parent prefix:
-//!   a valid root of the inherited prefix, not a gap, since nothing before
-//!   the cut is recomputed.
-//! - `ExogenousFrozen`, `FixedPolicy`, and `InterventionAssigned` nodes are
-//!   roots: they declare no input, since an edge from recomputed state into
-//!   a purported frozen value makes it endogenous. A bound `ExogenousFrozen`
-//!   or `FixedPolicy` node must equal a descriptor of the same class in the
-//!   plan by `(schema_id, artifact_digest, provenance_digest)`; a `Committed`
-//!   root the plan does not bind is accepted, since the inherited prefix
-//!   records the roots of factual Ticks, while every `Provisional` root must
-//!   be bound. An `InterventionAssigned` node's artifact digest is its INT1
-//!   record digest, so two Interventions assigning the same value stay
-//!   distinct; its Tick, schema, and provenance are the Intervention's
-//!   effective Tick, target schema, and provenance, and every plan
-//!   Intervention has exactly one.
-//! - An edge carries the class of its source node. A `PresentationOnly`
-//!   output may only feed another `PresentationOnly` node, so presentation
-//!   never reaches authoritative state. An edge out of a root carries the
-//!   plan's authorization digest for that root: the descriptor's
-//!   authorization or the Intervention's consent decision.
-//! - Edge errors and missing edges share one canonical key: the RCF1
-//!   unknown-edge order of [`UnknownEdgeCoordinateV1`], that is the full
-//!   consumer coordinate `(tick, scheduler_position, owner_id bytes,
-//!   output_ordinal, schema_id, artifact_digest)` and then the source digest,
-//!   where `None` (an unknown input closure) orders before every digest. An
-//!   invalid edge is keyed `[edge consumer, Some(edge source digest)]`.
-//! - Under [`UnknownEdgePolicyV1::Reject`] every per-edge error (unknown
-//!   edge, horizon, class rule, or authorization) is merged with the missing
-//!   edges, and the one with the smallest canonical key is returned; on an
-//!   equal key the edge error wins. A missing edge is returned as
-//!   `DependencyGraphIncomplete`. Only IDP1 record and edge-list order errors
-//!   precede this merge, since without a canonical edge list there is no
-//!   canonical key order.
-//! - Under [`UnknownEdgePolicyV1::FullSuffixFromCut`] every per-edge error is
-//!   still fatal, and the one with the smallest canonical key is returned.
-//!   An undeclared or inexact edge is conservatively rejected rather than
-//!   absorbed into the full suffix, since such an edge contradicts the
-//!   declared graph rather than leaving a
-//!   gap in it. Otherwise every missing edge is recorded in canonical RCF1
-//!   order, at most [`MAX_UNKNOWN_EDGE_COORDINATES_V1`] of them, and the
-//!   graph is marked incomplete so
-//!   that no fine-grained reachability may be claimed.
-//! - Declared inputs count against the edge bound, since each one is either
-//!   an edge or a recorded missing edge. A node declares at most
-//!   [`MAX_CAUSE_DIGESTS_V1`] inputs, so every validated graph can be sealed
-//!   into RCF1 owner causes.
-//! - The policy is never a free caller argument: it is
-//!   `plan.unknown_edge_policy`, bound by the CFP1 plan digest.
-//!
-//! [`UnknownDependencyEdge`]: DependencyGraphErrorV1::UnknownDependencyEdge
-
 use pos_conformance::counterfactual::dependency::{
     validate_input_dependency_list_order_v1, InputDependencyContractErrorV1, InputDependencyV1,
 };
@@ -108,110 +12,64 @@ use pos_conformance::{DependencyClassV1, DependencyNodeV1, UnknownEdgePolicyV1};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Hard maximum number of nodes in one dependency graph.
 pub const MAX_DEPENDENCY_GRAPH_NODES_V1: usize = 1_000_000;
-/// Hard maximum number of edges, and of declared inputs, in one graph.
 pub const MAX_DEPENDENCY_GRAPH_EDGES_V1: usize = 4_000_000;
 
-/// Closed safe errors exposed by dependency-graph validation.
-///
-/// Edge-level errors expose only the first canonical
-/// `[consumer_coordinate, source_digest]`; no other subject data is carried.
-/// The coordinate is boxed so that the error stays small.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DependencyGraphErrorV1 {
-    /// A bound exceeds its hard maximum, or a node field is out of bounds.
     #[error("dependency-graph field is out of bounds")]
     FieldOutOfBounds,
-    /// The graph exceeds its work bound or the missing-edge record bound.
     #[error("dependency graph exceeds its work bound")]
     ResourceLimitExceeded,
-    /// The CFP1 plan is invalid.
     #[error("dependency-graph counterfactual plan is invalid")]
     Plan(#[source] CounterfactualPlanContractErrorV1),
-    /// An IDP1 edge or the canonical edge-list order is invalid.
     #[error("dependency-graph edge is invalid")]
     Dependency(#[source] InputDependencyContractErrorV1),
-    /// Nodes or declared inputs are not strictly ascending.
     #[error("dependency-graph nodes are not canonical")]
     NonCanonicalOrder,
-    /// A node coordinate, node artifact digest, or declared input repeats.
     #[error("dependency-graph identity is duplicated")]
     DuplicateIdentity,
-    /// A node has no provenance digest.
     #[error("dependency-graph node provenance is missing")]
     ProvenanceMissing,
-    /// A node or edge Tick lies outside the window of its origin or horizon.
     #[error("dependency-graph coordinate is out of range")]
     OutOfRange,
-    /// A `Provisional` frozen, fixed-policy, or Intervention node is not bound
-    /// by the plan, or a bound root disagrees with the plan's provenance. A
-    /// `Committed` root the plan does not bind is accepted.
     #[error("dependency-graph root node is not bound by the plan")]
     RootNotInPlan,
-    /// A frozen, fixed-policy, or Intervention node declares an input.
     #[error("dependency-graph root node consumes an input")]
     UnclosedEndogenousInput,
-    /// A plan Intervention has no `InterventionAssigned` node.
     #[error("dependency-graph Intervention node is missing")]
     InterventionNodeMissing,
-    /// An edge endpoint is undeclared, or the consumer did not declare it.
     #[error("dependency-graph edge is unknown")]
     UnknownDependencyEdge(Box<UnknownEdgeCoordinateV1>),
-    /// An edge class differs from its source, or presentation feeds authority.
     #[error("dependency-graph edge violates a class rule")]
     ClassRuleViolation(Box<UnknownEdgeCoordinateV1>),
-    /// An edge out of a root lacks the plan's authorization for that root.
     #[error("dependency-graph edge is not authorized by the plan")]
     UnauthorizedDependency(Box<UnknownEdgeCoordinateV1>),
-    /// A required direct edge is missing under the `Reject` policy.
     #[error("dependency graph is incomplete")]
     DependencyGraphIncomplete(Box<UnknownEdgeCoordinateV1>),
 }
 
-/// Caller-selected work bounds, checked before any allocation or traversal.
-///
-/// Deterministic budgets decide authoritative outcomes, so a profile may
-/// select tighter bounds than the hard maximums.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DependencyGraphBoundsV1 {
-    /// Maximum node count; at most [`MAX_DEPENDENCY_GRAPH_NODES_V1`].
     pub max_nodes: usize,
-    /// Maximum edge count and declared-input count; at most
-    /// [`MAX_DEPENDENCY_GRAPH_EDGES_V1`].
     pub max_edges: usize,
 }
 
-/// Where a node's output was committed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DependencyGraphNodeOriginV1 {
-    /// Inherited parent prefix, at or before the parent-cut Tick.
     Committed,
-    /// Provisional Fork generation, inside `first_tick..=horizon_tick`.
     Provisional,
 }
 
-/// One declared node of the closed dependency graph.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DependencyGraphNodeV1 {
-    /// Exact node coordinate; its artifact digest identifies the node.
     pub node: DependencyNodeV1,
-    /// Closed dependency class of the node's output.
     pub class: DependencyClassV1,
-    /// Whether the output is in the parent prefix or a Fork generation.
     pub origin: DependencyGraphNodeOriginV1,
-    /// Strictly ascending artifact digests of every direct input; at most
-    /// [`MAX_CAUSE_DIGESTS_V1`].
     pub input_digests: Vec<[u8; 32]>,
-    /// Digest of the node's provenance record.
     pub provenance_digest: [u8; 32],
 }
 
-/// A dependency graph that passed every validation rule for one plan.
-///
-/// It can only be built by [`validate_dependency_graph_v1`], so frontier
-/// derivation may rely on canonical node and edge order, unique digests,
-/// resolved endpoints, and the recorded missing edges.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValidatedDependencyGraphV1 {
     plan_digest: [u8; 32],
@@ -229,75 +87,61 @@ pub struct ValidatedDependencyGraphV1 {
 }
 
 impl ValidatedDependencyGraphV1 {
-    /// Digest of the CFP1 plan the graph was validated against.
     #[must_use]
     pub const fn plan_digest(&self) -> [u8; 32] {
         self.plan_digest
     }
 
-    /// Parent-cut digest of the validated plan.
     #[must_use]
     pub const fn parent_cut_digest(&self) -> [u8; 32] {
         self.parent_cut_digest
     }
 
-    /// Dependency-classification bundle digest of the validated plan.
     #[must_use]
     pub const fn classification_bundle_digest(&self) -> [u8; 32] {
         self.classification_bundle_digest
     }
 
-    /// First recomputed Tick of the plan, right after the parent cut.
     #[must_use]
     pub const fn first_tick(&self) -> u64 {
         self.first_tick
     }
 
-    /// Inclusive horizon Tick of the plan.
     #[must_use]
     pub const fn horizon_tick(&self) -> u64 {
         self.horizon_tick
     }
 
-    /// Unknown-edge policy the graph was validated under: the plan's
-    /// `unknown_edge_policy`, bound by [`Self::plan_digest`].
     #[must_use]
     pub const fn unknown_edge_policy(&self) -> UnknownEdgePolicyV1 {
         self.unknown_edge_policy
     }
 
-    /// Nodes in canonical coordinate order.
     #[must_use]
     pub fn nodes(&self) -> &[DependencyGraphNodeV1] {
         &self.nodes
     }
 
-    /// Edges in canonical IDP1 edge-list order.
     #[must_use]
     pub fn edges(&self) -> &[InputDependencyV1] {
         &self.edges
     }
 
-    /// Canonical IDP1 digest of every edge, in canonical edge-list order.
     #[must_use]
     pub fn edge_digests(&self) -> &[[u8; 32]] {
         &self.edge_digests
     }
 
-    /// Missing edges recorded under `FullSuffixFromCut`, in RCF1 order.
     #[must_use]
     pub fn unknown_edge_coordinates(&self) -> &[UnknownEdgeCoordinateV1] {
         &self.unknown_edge_coordinates
     }
 
-    /// Whether every required direct edge is present, so fine-grained
-    /// causal reachability may be claimed.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.unknown_edge_coordinates.is_empty()
     }
 
-    /// The node whose artifact digest is `artifact_digest`, if declared.
     #[must_use]
     pub fn node(&self, artifact_digest: &[u8; 32]) -> Option<&DependencyGraphNodeV1> {
         self.by_digest
@@ -305,8 +149,6 @@ impl ValidatedDependencyGraphV1 {
             .map(|&position| &self.nodes[position])
     }
 
-    /// Direct consumers of the node with `source_digest`, in canonical
-    /// coordinate order; empty for an unknown digest.
     pub fn consumers(
         &self,
         source_digest: [u8; 32],
@@ -322,19 +164,9 @@ impl ValidatedDependencyGraphV1 {
     }
 }
 
-/// Validate one closed counterfactual dependency graph against its plan.
-///
-/// `nodes` must be in canonical coordinate order and `edges` in canonical
-/// IDP1 edge-list order. Missing edges are resolved under the plan's
-/// `unknown_edge_policy`, which the plan digest binds. See the module
-/// documentation for every rule.
-///
 /// # Errors
-///
-/// Returns the first closed safe error in validation order: bounds, plan,
-/// nodes, and the edge list, then the per-edge error or missing edge chosen
-/// under the plan's unknown-edge policy as the module documentation
-/// describes.
+/// Returns the first validation error across bounds, plan binding, node order,
+/// edge order, and unknown-edge policy checks.
 pub fn validate_dependency_graph_v1(
     plan: &CounterfactualPlanV1,
     bounds: DependencyGraphBoundsV1,
@@ -390,31 +222,23 @@ fn check_work_bounds(
     }
 }
 
-/// Total declared inputs, computed only after the node count is bounded.
 fn declared_inputs(nodes: &[DependencyGraphNodeV1]) -> usize {
     nodes.iter().fold(0_usize, |total, node| {
         total.saturating_add(node.input_digests.len())
     })
 }
 
-/// Plan identity that a root node must match and its edges must carry.
 struct RootBinding {
     authorization_digest: [u8; 32],
     provenance_digest: [u8; 32],
 }
 
-/// The plan plus its Interventions indexed by INT1 digest.
 struct PlanBindings<'p> {
     plan: &'p CounterfactualPlanV1,
     interventions: BTreeMap<[u8; 32], &'p InterventionV1>,
 }
 
 impl<'p> PlanBindings<'p> {
-    /// Validate the plan, then index its Interventions by INT1 digest.
-    ///
-    /// The plan is validated first so that the Intervention list is bounded
-    /// before any digest is computed; a digest error is propagated, not
-    /// dropped.
     fn new(plan: &'p CounterfactualPlanV1) -> Result<Self, CounterfactualPlanContractErrorV1> {
         plan.validate()?;
         plan.interventions
@@ -428,7 +252,6 @@ impl<'p> PlanBindings<'p> {
             })
     }
 
-    /// The plan binding of a root node; `None` for a non-root or unbound node.
     fn root_binding(&self, node: &DependencyGraphNodeV1) -> Option<RootBinding> {
         let coordinate = &node.node;
         match node.class {
@@ -458,8 +281,8 @@ fn descriptor_binding(
     descriptors: &[FrozenArtifactDescriptorV1],
     coordinate: &DependencyNodeV1,
 ) -> Option<RootBinding> {
-    // CFP1 validation enforces strictly ascending `(schema_id,
-    // artifact_digest)` descriptor order (`validate_descriptor_order`).
+    // Descriptor validation enforces strictly ascending `(schema_id,
+    // artifact_digest)` order (`validate_descriptor_order`) for binary search.
     descriptors
         .binary_search_by(|descriptor| {
             (descriptor.schema_id, &descriptor.artifact_digest)
@@ -544,10 +367,6 @@ fn validate_node_range(
     }
 }
 
-/// A root consumes no input and matches the plan's provenance when the plan
-/// binds it. A `Committed` root the plan does not bind is accepted, because
-/// the prefix records the roots of factual Ticks; a `Provisional` root must
-/// be bound.
 fn validate_root(
     bindings: &PlanBindings<'_>,
     node: &DependencyGraphNodeV1,
@@ -580,29 +399,14 @@ const fn is_root(class: DependencyClassV1) -> bool {
     )
 }
 
-/// A per-edge error and its canonical key `[edge consumer, Some(source)]`.
 type KeyedEdgeError = (UnknownEdgeCoordinateV1, DependencyGraphErrorV1);
 
-/// The valid edges of a graph and its first canonical per-edge error.
 struct EdgeScan {
-    /// Canonical IDP1 digest of every edge, in edge-list order.
     edge_digests: Vec<[u8; 32]>,
-    /// `(source, consumer)` node positions of every valid edge, sorted so
-    /// that each source's consumers are contiguous and ascending.
     outgoing: Vec<(usize, usize)>,
-    /// The per-edge error with the smallest canonical key, and that key.
     first_error: Option<KeyedEdgeError>,
 }
 
-/// Digest every IDP1 edge and check the edge-list order, then validate every
-/// edge, keeping the per-edge error with the smallest canonical key instead of
-/// the first in list order.
-///
-/// An IDP1 digest validates its record first, so the first invalid record is
-/// reported before any order error, exactly as
-/// `validate_input_dependency_order_v1` does; the order check then uses
-/// `validate_input_dependency_list_order_v1`, which compares the IDP1 order
-/// keys without validating every record a second time.
 fn validate_edges(
     bindings: &PlanBindings<'_>,
     nodes: &[DependencyGraphNodeV1],
@@ -661,7 +465,6 @@ fn validate_edge(
     }
 }
 
-/// Position of the declared node whose exact coordinate is `coordinate`.
 fn declared(
     nodes: &[DependencyGraphNodeV1],
     by_digest: &BTreeMap<[u8; 32], usize>,
@@ -700,11 +503,6 @@ fn check_edge_rules(
     }
 }
 
-/// Resolve per-edge errors and missing direct edges under `policy`, and
-/// return the missing edges recorded in canonical RCF1 order.
-///
-/// Only valid edges count as present, so an invalid edge never hides a
-/// missing edge with a smaller canonical key.
 fn missing_edges(
     policy: UnknownEdgePolicyV1,
     nodes: &[DependencyGraphNodeV1],
@@ -720,7 +518,6 @@ fn missing_edges(
             )
         })
         .collect();
-    // Nodes are in canonical coordinate order, so gaps arrive in RCF1 order.
     let mut gaps = nodes.iter().flat_map(|node| node_gaps(node, &present));
     match (policy, first_error) {
         (UnknownEdgePolicyV1::Reject, first_error) => {
@@ -749,9 +546,6 @@ fn missing_edges(
     }
 }
 
-/// Missing edges of one node: an unknown input closure of a provisional
-/// endogenous node first, then every declared input without a valid edge, in
-/// ascending digest order.
 fn node_gaps<'g>(
     node: &'g DependencyGraphNodeV1,
     present: &'g BTreeSet<(&'g [u8; 32], &'g [u8; 32])>,
