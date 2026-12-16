@@ -11,7 +11,7 @@ use pos_owner_bridge::{BridgeError, UnavailableCode};
 ///
 /// This is a handle snapshot, not a store binding or encryption authority.
 /// The caller must separately establish the connection-owned `SQLite` main-file
-/// handle, its lifetime, and the remaining ADR-097/ADR-132 activation gates.
+/// handle, its lifetime, and the remaining store activation gates.
 /// Hard-link aliases of the same file intentionally yield the same identity.
 ///
 /// # Errors
