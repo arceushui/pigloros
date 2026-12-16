@@ -5,8 +5,8 @@ use crate::ErasureExecutionHostV1;
 use pos_core::{
     AppendDedupScope, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
     ConsentLeaseGenerationV1, CoreError, EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1,
-    ErasureReferenceV1, EventDraft, EventId, Hash, KeyIdentityV1, KeyRegistrationV1,
-    KeyRegistryErrorV1, KeyRegistryStateV1, KeyRoleV1, Kind, PublicKey, Seq,
+    ErasureReferenceV1, EventDraft, EventId, Hash, KeyDestructionRequestV1, KeyIdentityV1,
+    KeyRegistrationV1, KeyRegistryErrorV1, KeyRegistryStateV1, KeyRoleV1, Kind, PublicKey, Seq,
     TimelineEventEnvelopeInputV1, TimelineEventEnvelopeV1, TimelineId, WallTime,
 };
 use pos_crypto::key_roles::{verify_timeline_event_for_role, SigningKeyMaterial};
@@ -310,4 +310,87 @@ fn the_built_signer_signs_for_the_registered_identity_only() {
         (signer.sign)(&mut unregistered, &envelope, &payload),
         Err(CoreError::Storage(_))
     ));
+}
+
+fn register(registry: &mut KeyRegistryStateV1, identity: KeyIdentityV1, seed: &[u8; 32]) {
+    let material = SigningKeyMaterial::from_seed(seed);
+    ok(registry.register_key(KeyRegistrationV1::new(
+        identity,
+        material.material_digest(),
+        Some(material.public_verification_key()),
+    )));
+}
+
+fn destruction(seed: &[u8; 32]) -> KeyDestructionRequestV1 {
+    KeyDestructionRequestV1 {
+        identity: gateway_identity(),
+        expected_material_digest: SigningKeyMaterial::from_seed(seed).material_digest(),
+        authorization_digest: Hash::from_bytes(derived::<32>("revocation destruction auth")),
+    }
+}
+
+fn refusal_of(
+    identity: KeyIdentityV1,
+    seed: &[u8; 32],
+    registry: &KeyRegistryStateV1,
+) -> Option<KeyRegistryErrorV1> {
+    match GatewayRevocationSignerV1::from_registered_seed(identity, seed, registry).err() {
+        Some(GatewayRevocationSignerErrorV1::Registry(error)) => Some(error),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_higher_active_epoch_refuses_the_lower_epoch_signer() {
+    let first = derived::<32>("revocation epoch one");
+    let second = derived::<32>("revocation epoch two");
+    let mut registry = registry_of(&first);
+    register(
+        &mut registry,
+        KeyIdentityV1::new("gateway", KeyRoleV1::TimelineIntegritySigning, 2),
+        &second,
+    );
+    assert_eq!(
+        refusal_of(gateway_identity(), &first, &registry),
+        Some(KeyRegistryErrorV1::InactiveKey)
+    );
+}
+
+#[test]
+fn a_pending_or_destroyed_identity_refuses_the_signer() {
+    let seed = derived::<32>("revocation destroyed seed");
+    let mut registry = registry_of(&seed);
+    let request = destruction(&seed);
+    ok(registry.begin_key_destruction(request));
+    assert_eq!(
+        refusal_of(gateway_identity(), &seed, &registry),
+        Some(KeyRegistryErrorV1::DestructionPending)
+    );
+    ok(registry.complete_key_destruction(request, pos_core::deletion_receipt(&request)));
+    assert_eq!(
+        refusal_of(gateway_identity(), &seed, &registry),
+        Some(KeyRegistryErrorV1::Destroyed)
+    );
+}
+
+#[test]
+fn only_a_signing_role_at_a_positive_epoch_can_build_the_signer() {
+    let seed = derived::<32>("revocation role seed");
+    let registry = registry_of(&seed);
+    assert_eq!(
+        refusal_of(
+            KeyIdentityV1::new("gateway", KeyRoleV1::SubjectDataEncryption, 1),
+            &seed,
+            &registry
+        ),
+        Some(KeyRegistryErrorV1::SigningRoleRequired)
+    );
+    assert_eq!(
+        refusal_of(
+            KeyIdentityV1::new("gateway", KeyRoleV1::TimelineIntegritySigning, 0),
+            &seed,
+            &registry
+        ),
+        Some(KeyRegistryErrorV1::InvalidEpoch)
+    );
 }
