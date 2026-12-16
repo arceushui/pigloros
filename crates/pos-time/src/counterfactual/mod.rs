@@ -1,4 +1,4 @@
-//! ADR-064 counterfactual Fork recomputation over committed Timelines.
+//! Counterfactual Fork recomputation over committed Timelines.
 //!
 //! The wire contracts (INT1, IDP1, CFP1, RCF1, SIV1, ...) live in
 //! `pos_conformance::counterfactual`; this module owns the temporal

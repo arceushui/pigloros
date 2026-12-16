@@ -1,9 +1,9 @@
-//! The ADR-064 composite frontier source: the recorded parent prefix plus a
+//! Composite frontier source combining the recorded parent prefix with a
 //! host-supplied provisional graph.
 //!
 //! [`PrefixSeededFrontierSourceV1`] admits the first counterfactual generation
-//! of a Fork, which has no recorded Fork records before its admission
-//! (decision D17-A). It is the host-side
+//! of a Fork, which has no recorded Fork records before its admission. It is
+//! the host-side
 //! [`CounterfactualFrontierSourceV1`] for that admission. For one CFP1
 //! [`CounterfactualPlanV1`] it:
 //!
