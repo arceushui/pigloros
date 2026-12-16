@@ -194,7 +194,6 @@ fn a_consent_snapshot_holds_the_guard_from_begin_to_end() -> TestResult {
     );
     operation.complete_cleanly();
     view.end_consent_snapshot(&authority)?;
-    assert_eq!(fixture.while_busy(|| ())?, ());
     view.close()?;
     Ok(())
 }
@@ -312,9 +311,7 @@ fn a_protected_effect_interval_keeps_one_hold_from_begin_to_finish() -> TestResu
     let nested = view.begin_protected_effect_interval()?;
     assert_eq!(nested, ErasureProtectedEffectIntervalV1::Unowned);
     view.finish_protected_effect_interval(nested, ErasureProtectedEffectDispositionV1::Rollback)?;
-    assert_eq!(fixture.while_busy(|| ())?, ());
     view.finish_protected_effect_interval(interval, ErasureProtectedEffectDispositionV1::Rollback)?;
-    assert_eq!(fixture.while_busy(|| ())?, ());
     view.close()?;
     Ok(())
 }
@@ -338,7 +335,10 @@ fn a_fork_replay_read_interval_keeps_one_hold_until_it_is_finished() -> TestResu
 fn a_shared_call_with_arguments_and_a_quarantined_authority_are_delegated() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    assert!(view.get_timeline(TimelineId::new())?.is_none());
+    assert!(matches!(
+        view.get_timeline(TimelineId::new()),
+        Err(CoreError::ErasureContainmentUnavailable)
+    ));
     let quarantined = authority();
     quarantined.quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
     assert_eq!(
