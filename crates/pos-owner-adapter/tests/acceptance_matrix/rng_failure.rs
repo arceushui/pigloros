@@ -1,6 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! A cryptographic RNG failure aborts enrollment without a registry entry or
-//! a wrapped record (ADR-091), and leaves other subjects' keys alone.
 
 use super::{
     artifact_names, binding_name, page, FakeRandom, Fixture, TestResult, OTHER, SUBJECT,
@@ -21,7 +19,6 @@ fn an_rng_failure_leaves_no_artifact_ledger_row_record_or_registration() -> Test
     assert!(fixture.ledger_rows()?.is_empty());
     assert!(fixture.staged()?.is_empty());
     assert!(fixture.store.registrations()?.is_empty());
-    // Nothing was reserved: a healthy source enrolls the same subject at epoch 1.
     fixture.enroll(SUBJECT, page(SUBJECT))??;
     assert_eq!(fixture.names()?, artifact_names(&[SUBJECT]));
     assert_eq!(fixture.ledger_rows()?.len(), 1);
