@@ -20,8 +20,10 @@ use pos_owner_bridge_codec::{
     SubjectCredentialBindingInputV1, SubjectCredentialBindingV1, SubjectId, TransportCodes,
     MAX_SUBJECT_CREDENTIAL_BINDING_BYTES,
 };
-use pos_store::owner_store_composition::release_retired_roots_in;
+use pos_store::owner_store_binding::OwnerStoreContextV1;
+use pos_store::owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1};
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
+use pos_store::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use pos_store::sqlite::owner_store_adapters::{
     confirm_key_deletion, key_lifecycle, record_key_deletion_started,
 };
@@ -34,7 +36,7 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use super::*;
-use crate::root::{OwnerRootPathsV1, OwnerRootV1};
+use crate::root::{OwnerRootErrorV1, OwnerRootPathsV1, OwnerRootV1};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -260,14 +262,66 @@ fn installed_store(
     Ok(database)
 }
 
-/// The roots of one test and the directory whose retired guards the test
+/// The store and the lock a root composes, without the startup steps, so
+/// that a test builds a state that the destruction resume has not touched.
+struct Parts {
+    store: QualifiedSqliteStoreV1,
+    lock: SubjectEncryptorLock,
+}
+
+struct PartSeams<'a> {
+    store: &'a mut QualifiedSqliteStoreV1,
+    lock: &'a SubjectEncryptorLock,
+}
+
+impl Parts {
+    fn seams(&mut self) -> PartSeams<'_> {
+        PartSeams {
+            store: &mut self.store,
+            lock: &self.lock,
+        }
+    }
+}
+
+fn open_store(database: &Path) -> TestResult<QualifiedSqliteStoreV1> {
+    let guard =
+        OwnerStoreRootGuardV1::lock_lease_free(database, MAIN, OwnerStoreModeLockKindV1::Shared)
+            .ok()
+            .ok_or("guard")?;
+    let composed = guard
+        .open(Arc::new(OwnerStoreContextV1::default()))
+        .ok()
+        .ok_or("store")?;
+    Ok(composed.store)
+}
+
+/// The empty ledger and the key directory that compose leaves behind.
+fn prepare_state(lock: &SubjectEncryptorLock) -> TestResult {
+    let empty = SubjectNonceLedgerV1::new(Vec::new())?;
+    lock.provision_nonce_ledger_if_absent(empty.as_bytes())
+        .ok()
+        .ok_or("ledger")?;
+    lock.list_and_read_subject_key_artifacts()
+        .ok()
+        .ok_or("keys")?;
+    Ok(())
+}
+
+fn open_parts(state: &Path, database: &Path) -> TestResult<Parts> {
+    let lock = SubjectEncryptorLock::acquire(state).ok().ok_or("lock")?;
+    let store = open_store(database)?;
+    prepare_state(&lock)?;
+    Ok(Parts { store, lock })
+}
+
+/// The parts of one test and the directory whose retired guards the test
 /// gives back, so tests sharing a process never exhaust the retirement slot.
-struct ClosingRoot(Vec<OwnerRootV1>, PathBuf);
+struct ClosingRoot(Vec<Parts>, PathBuf);
 
 impl Drop for ClosingRoot {
     fn drop(&mut self) {
-        for root in std::mem::take(&mut self.0) {
-            root.close().ok();
+        for parts in std::mem::take(&mut self.0) {
+            parts.store.close().ok();
         }
         release_retired_roots_in(&self.1);
     }
@@ -283,20 +337,55 @@ impl World {
     fn open(seed: impl FnOnce(&mut SqliteStore) -> TestResult) -> TestResult<Self> {
         let state = private_directory()?;
         let database = installed_store(seed)?;
-        let root = OwnerRootV1::compose(&OwnerRootPathsV1 {
-            state_directory: state.path(),
-            database_directory: database.path(),
-            main_basename: MAIN,
-        })?;
+        let parts = open_parts(state.path(), database.path())?;
         Ok(Self {
-            root: ClosingRoot(vec![root], database.path().to_path_buf()),
+            root: ClosingRoot(vec![parts], database.path().to_path_buf()),
             state,
             database,
         })
     }
 
-    fn root(&mut self) -> &mut OwnerRootV1 {
+    fn root(&mut self) -> &mut Parts {
         &mut self.root.0[0]
+    }
+
+    fn close_parts(&mut self) -> TestResult {
+        for parts in std::mem::take(&mut self.root.0) {
+            parts.store.close().ok().ok_or("close")?;
+        }
+        Ok(())
+    }
+
+    fn compose_and_close(&self) -> Option<OwnerRootErrorV1> {
+        let composed = OwnerRootV1::compose(&OwnerRootPathsV1 {
+            state_directory: self.state.path(),
+            database_directory: self.database.path(),
+            main_basename: MAIN,
+        });
+        composed.map_or_else(Some, |root| root.close().err())
+    }
+
+    /// Close the parts, run `sql` over the closed store, compose the owner
+    /// root as the next invocation does, close it, and open the parts again.
+    fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
+        self.close_parts()?;
+        self.raw_connection()?.execute_batch(sql)?;
+        let refusal = self.compose_and_close();
+        let parts = open_parts(self.state.path(), self.database.path())?;
+        self.root.0.push(parts);
+        Ok(refusal)
+    }
+
+    fn restart(&mut self) -> TestResult<Option<OwnerRootErrorV1>> {
+        self.restart_after("")
+    }
+
+    fn registry_state(&self) -> TestResult<Vec<u8>> {
+        Ok(self.raw_connection()?.query_row(
+            "SELECT state_cbor FROM key_registry WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     fn leaf(&self) -> PathBuf {
@@ -1202,6 +1291,30 @@ fn a_quarantined_context_ends_the_pass_and_a_definite_failure_does_not() -> Test
 }
 
 #[test]
+fn a_quarantine_met_while_resuming_leaves_the_later_identities_unattempted() -> TestResult {
+    let requests = [request(1, 1)?, request(1, 2)?, request(1, 3)?];
+    let mut attempted = Vec::new();
+    let report = resume_each(requests.to_vec(), |request| {
+        attempted.push(request.identity);
+        match request.identity.epoch {
+            2 => Err(DestructionFailureV1::ContextQuarantined),
+            _ => Ok(()),
+        }
+    });
+
+    assert_eq!(attempted, vec![requests[0].identity, requests[1].identity]);
+    assert_eq!(report.destroyed, vec![requests[0].identity]);
+    assert_eq!(
+        report.failed,
+        vec![(
+            requests[1].identity,
+            DestructionFailureV1::ContextQuarantined
+        )]
+    );
+    Ok(())
+}
+
+#[test]
 fn only_a_quarantined_context_ends_the_attempt_and_every_other_refusal_is_retried() {
     let quarantined = Step::Fail(DestructionFailureV1::ContextQuarantined);
     assert_eq!(refusal(OwnerStoreBindingErrorV1::Unavailable), Step::Busy);
@@ -1479,3 +1592,5 @@ fn a_store_that_stays_busy_keeps_the_marking_on_the_schedule() -> TestResult {
     drop(connection);
     Ok(())
 }
+
+mod startup;
