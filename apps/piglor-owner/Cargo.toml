@@ -27,6 +27,7 @@ test-support = [
   "dep:ulid",
   "dep:zeroize",
   "dep:rustix",
+  "dep:tempfile",
   "dep:blake3",
   "dep:pos-store",
   "pos-store/test-support",
@@ -43,6 +44,7 @@ pos-owner-bridge-codec = { path = "../../crates/pos-owner-bridge-codec", optiona
 pos-owner-ctap = { path = "../../crates/pos-owner-ctap", optional = true }
 pos-store = { path = "../../crates/pos-store", optional = true }
 serde = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 ulid = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
@@ -91,4 +93,9 @@ required-features = ["test-support"]
 [[test]]
 name = "linux_env_public"
 path = "tests/linux_env_public.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "activation_public"
+path = "tests/activation_public.rs"
 required-features = ["test-support"]
