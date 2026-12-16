@@ -2,9 +2,7 @@
 //! Registration of the owner process's own signing identity.
 //!
 //! The identity is the fixed pair `OWNER_SIGNING_OWNER_ID` and
-//! `OWNER_SIGNING_ROLE`, so that the startup recovery of
-//! [`SqliteStore::pending_subject_key_destructions`] resumes it. The pair is
-//! compiled in and never an argument.
+//! `OWNER_SIGNING_ROLE`, compiled in and never an argument.
 
 use pos_core::{
     error::CoreError, EventStore, Hash, KeyIdentityV1, KeyRegistrationOutcomeV1, KeyRegistrationV1,
@@ -82,7 +80,7 @@ impl SqliteStore {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use pos_core::{KeyDestructionRequestV1, KeyRoleV1};
+    use pos_core::KeyRoleV1;
 
     use super::*;
     use crate::sqlite::subject_key_staging::REFUSED;
@@ -172,28 +170,6 @@ mod tests {
         assert_eq!(
             register(&store, 3, "three"),
             Ok(KeyRegistrationOutcomeV1::Registered)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn the_startup_recovery_lists_the_registered_identity_when_its_destruction_is_pending(
-    ) -> TestResult {
-        let mut store = SqliteStore::open_in_memory()?;
-        register(&store, 1, "one")?;
-        assert!(store
-            .pending_subject_key_destructions()?
-            .signing_keys
-            .is_empty());
-        let request = KeyDestructionRequestV1::new(
-            pair(1),
-            Hash::from_bytes(derived("one")),
-            Hash::from_bytes(derived("authorization")),
-        );
-        store.begin_key_registry_destruction(request)?;
-        assert_eq!(
-            store.pending_subject_key_destructions()?.signing_keys,
-            vec![request]
         );
         Ok(())
     }
