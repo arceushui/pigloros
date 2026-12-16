@@ -68,11 +68,8 @@ use ulid::Ulid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type EdgeKey = (u64, u32, String, u32, [u8; 32]);
-/// The recorded node and edge rows of one scope, in canonical order.
 type Rows = (Vec<DependencyNodeRecordV1>, Vec<DependencyEdgeRecordV1>);
-/// The declared nodes and edges of one Tick record.
 type Declaration = Rows;
-/// One page request the scripted port saw: its scope, row kind, and limit.
 type Request = (DependencyReadScopeV1, RowKind, usize);
 
 const EXOGENOUS: usize = 0;
@@ -87,7 +84,6 @@ const AGENT_B: usize = 8;
 const WORLD_D: usize = 9;
 const VIEW: usize = 10;
 const WEATHER: usize = 11;
-/// `(consumer, source)` node positions of every edge in the base graph.
 const EDGE_SPECS: [(usize, usize); 14] = [
     (PARENT, EXOGENOUS),
     (EARLY_WORLD, PARENT),
@@ -120,9 +116,7 @@ const COMPOSITION_DIGEST: [u8; 32] = [6; 32];
 const PARENT_CUT_TICK: u64 = 9;
 const FIRST_TICK: u64 = 10;
 const HORIZON_TICK: u64 = 20;
-/// The global frontier of the base graph, the first recomputation Tick.
 const FRONTIER_TICK: u64 = 11;
-/// The root's raw Event count: Tick 9 of the seeded prefix ends at its last.
 const CUT_SEQ: u64 = 9;
 const FRONTIER_ID: [u8; 16] = [0x81; 16];
 const INVALIDATION_ID: [u8; 16] = [0x91; 16];
@@ -131,7 +125,6 @@ const REVOCATION_EPOCH: u64 = 7;
 const ERASURE_EPOCH: u64 = 8;
 const RESULT_ID: [u8; 16] = [0xa1; 16];
 const EVALUATOR: [u8; 32] = [0xa2; 32];
-/// An `IDP1` class code outside the closed set.
 const UNKNOWN_CLASS_CODE: u8 = 0x05;
 
 fn root_id() -> TimelineId {
@@ -161,7 +154,6 @@ fn event_draft(kind: &str, payload: Vec<u8>) -> EventDraft {
     )
 }
 
-/// The two deterministic Events every recomputation Tick stages.
 fn tick_drafts(tick: u64) -> Vec<EventDraft> {
     (0..2_u64)
         .map(|ordinal| {
@@ -200,7 +192,6 @@ const fn descriptor(schema_id: u32, seed: u8) -> FrozenArtifactDescriptorV1 {
     }
 }
 
-/// The plan and the host records it binds.
 struct Host {
     plan: CounterfactualPlanV1,
     profile: ExecutionProfileV1,
@@ -208,7 +199,6 @@ struct Host {
     claim: ReplayClaimEvaluationV1,
 }
 
-/// The host's evaluation of one retained `Exact` Export artifact.
 fn exact_evaluation() -> TestResult<ReplayClaimEvaluationV1> {
     let claim = ErasureReplayClaimV1::Exact;
     Ok(ReplayClaimEvaluatorV1::evaluate(
@@ -229,7 +219,6 @@ fn exact_evaluation() -> TestResult<ReplayClaimEvaluationV1> {
     )?)
 }
 
-/// The sealed plan after `edit`, with the host records it binds.
 fn host(edit: fn(&mut CounterfactualPlanV1)) -> TestResult<Host> {
     let profile = ExecutionProfileV1::from_canonical_cbor(&draft_execution_profile_bytes_v1(
         "deterministic-local-v1",
@@ -280,7 +269,6 @@ const fn endogenous_digest(seed: u8) -> [u8; 32] {
     [0xd0 + seed; 32]
 }
 
-/// One node whose schema, origin, and provenance follow from its class and Tick.
 fn node(
     tick: u64,
     scheduler_position: u32,
@@ -399,15 +387,11 @@ fn edge_key(edge: &InputDependencyV1) -> EdgeKey {
     )
 }
 
-/// The hand-built graph: the `pos-time` validation and derivation behind
-/// the port, exactly as the coordinator tests build it.
 struct Graph {
     nodes: Vec<Node>,
     edges: Vec<InputDependencyV1>,
 }
 
-/// Declare every input of `specs`, and build an edge for every spec except
-/// those in `omitted`, which stay declared but missing.
 fn connect(mut nodes: Vec<Node>, specs: &[(usize, usize)], omitted: &[(usize, usize)]) -> Graph {
     for &(consumer, source) in specs {
         let digest = nodes[source].node.artifact_digest;
@@ -425,18 +409,10 @@ fn connect(mut nodes: Vec<Node>, specs: &[(usize, usize)], omitted: &[(usize, us
     Graph { nodes, edges }
 }
 
-/// The base graph of `plan`, omitting the `omitted` edges.
 fn graph_with(plan: &CounterfactualPlanV1, omitted: &[(usize, usize)]) -> TestResult<Graph> {
     Ok(connect(base_nodes(plan)?, &EDGE_SPECS, omitted))
 }
 
-/// The base graph without `EARLY_WORLD` and the edges that touch it.
-///
-/// `EARLY_WORLD` is a provisional endogenous node at Tick 10, before the
-/// first recomputation Tick 11: the parent prefix cannot hold it (it is
-/// after the cut) and the Fork never records a Tick 10 record, so no
-/// production flow could record it. The seeded scenarios use this graph, in
-/// which the prefix and the Fork together record every node and edge.
 fn recordable_graph(plan: &CounterfactualPlanV1) -> TestResult<Graph> {
     let mut nodes = base_nodes(plan)?;
     nodes.remove(EARLY_WORLD);
@@ -449,14 +425,10 @@ fn recordable_graph(plan: &CounterfactualPlanV1) -> TestResult<Graph> {
     Ok(connect(nodes, &specs, &[]))
 }
 
-/// Whether `edge` is consumed at or before the cut, so the parent prefix
-/// records it; the Fork records every other edge.
 const fn in_prefix(edge: &InputDependencyV1) -> bool {
     edge.consumer.tick <= PARENT_CUT_TICK
 }
 
-/// The graph a Fork alone records: the provisional nodes of `full` and the
-/// edges they consume. Their sources may lie in the committed prefix.
 fn fork_part(full: &Graph) -> Graph {
     Graph {
         nodes: full
@@ -529,10 +501,6 @@ impl CounterfactualFrontierSourceV1 for Graph {
     }
 }
 
-/// The derivation of `source` for `plan`, as the coordinator requests it.
-///
-/// A macro, not a function: the admission error is too large to return from
-/// a helper (`result_large_err`).
 macro_rules! derivation {
     ($source:expr_2021, $plan:expr_2021) => {
         $source.derive_frontier($plan, FRONTIER_ID, PROVENANCE)
@@ -567,7 +535,6 @@ fn coordinate(node: &DependencyNodeV1) -> TestResult<DependencyNodeCoordinateV1>
     )?)
 }
 
-/// The record of one graph node, under the node's own origin.
 fn node_record(node: &Node) -> TestResult<DependencyNodeRecordV1> {
     Ok(DependencyNodeRecordV1::try_new(
         coordinate(&node.node)?,
@@ -582,8 +549,6 @@ fn node_record(node: &Node) -> TestResult<DependencyNodeRecordV1> {
     )?)
 }
 
-/// The record of one graph edge: its exact `IDP1` bytes bound to its
-/// consumer and source.
 fn edge_record(edge: &InputDependencyV1) -> TestResult<DependencyEdgeRecordV1> {
     Ok(DependencyEdgeRecordV1::try_from_canonical(
         edge.to_canonical_cbor()?,
@@ -592,8 +557,6 @@ fn edge_record(edge: &InputDependencyV1) -> TestResult<DependencyEdgeRecordV1> {
     )?)
 }
 
-/// The record of `edge` with its class code outside the closed set: the
-/// record contract accepts the well-formed item, the `IDP1` codec does not.
 fn corrupted_edge_record(edge: &InputDependencyV1) -> TestResult<DependencyEdgeRecordV1> {
     let mut bytes = edge.to_canonical_cbor()?;
     let digest = edge.source.artifact_digest;
@@ -611,9 +574,6 @@ fn corrupted_edge_record(edge: &InputDependencyV1) -> TestResult<DependencyEdgeR
     )?)
 }
 
-/// The rows of `graph` as the store records them: the committed nodes and
-/// the edges consumed at or before the cut in the parent prefix, the rest in
-/// the Fork generation.
 fn split_rows(graph: &Graph) -> TestResult<(Rows, Rows)> {
     let mut prefix: Rows = (Vec::new(), Vec::new());
     let mut fork: Rows = (Vec::new(), Vec::new());
@@ -644,21 +604,15 @@ enum RowKind {
 
 static NO_ROWS: Rows = (Vec::new(), Vec::new());
 
-/// A read port over scripted rows. It serves the prefix rows it holds as they
-/// are, so a test can make it dishonest, and qualifies Fork reads by the
-/// committed generation like an adapter.
 #[derive(Default)]
 struct FakePort {
     prefixes: BTreeMap<TimelineId, Rows>,
-    /// Per Fork: the committed generation and the rows of every generation.
     forks: BTreeMap<TimelineId, (u64, BTreeMap<u64, Rows>)>,
     fault: Option<StoreError>,
     requests: RefCell<Vec<Request>>,
 }
 
 impl FakePort {
-    /// A port whose parent prefix holds `prefix` and whose Fork committed
-    /// `current` with the rows of `generations`.
     fn recorded(prefix: Rows, current: u64, generations: Vec<(u64, Rows)>) -> Self {
         let mut port = Self::default();
         port.prefixes.insert(root_id(), prefix);
@@ -694,7 +648,6 @@ impl FakePort {
         Ok(DependencyPageV1::from_ordered(request, rows)?)
     }
 
-    /// How many pages of `kind` the Fork scope (or the prefix) was asked for.
     fn pages(&self, fork_scope: bool, kind: RowKind) -> usize {
         self.requests
             .borrow()
@@ -725,7 +678,6 @@ impl CounterfactualDependencyReadPortV1 for FakePort {
     }
 }
 
-/// The production source over `port` at generation `number`.
 fn production(
     port: FakePort,
     number: u64,
@@ -734,7 +686,6 @@ fn production(
     RecordedFrontierSourceV1::new(port, generation(number), BOUNDS).with_page_limit(page_limit)
 }
 
-/// A production source at generation 1 over the recorded rows of `graph`.
 fn recorded_source(
     graph: &Graph,
     page_limit: usize,
@@ -770,8 +721,6 @@ fn matches_the_hand_built_source_for_every_page_size() -> TestResult {
             source.recorded_graph_digest(&plan)?,
             expected.frontier.dependency_graph_digest
         );
-        // Each of the four reads pages every scope and row kind until the
-        // continuation is exhausted: one page per `limit` rows, at least one.
         let requests = source.port().requests.borrow();
         assert!(requests.iter().all(|&(_, _, asked)| asked == limit));
         let pages: usize = counts
@@ -797,7 +746,6 @@ fn reads_only_the_committed_generation() -> TestResult {
     let mut hand_built = graph_with(&plan, &[])?;
     let expected = derivation!(&mut hand_built, &plan)?;
     let (prefix, fork) = split_rows(&hand_built)?;
-    // Generation 1 is quarantined behind generation 2, which holds the same rows.
     let both = || vec![(1, fork.clone()), (2, fork.clone())];
     let mut stale = production(FakePort::recorded(prefix.clone(), 2, both()), 1, 3);
     assert_eq!(
@@ -806,9 +754,6 @@ fn reads_only_the_committed_generation() -> TestResult {
     );
     let mut current = production(FakePort::recorded(prefix.clone(), 2, both()), 2, 3);
     assert_eq!(derivation!(&mut current, &plan)?, expected);
-    // Rows recorded only under the quarantined generation never contribute:
-    // generation 2 is empty, so only the prefix remains and no Intervention
-    // node exists.
     let quarantined = vec![(1, fork)];
     let mut source = production(FakePort::recorded(prefix, 2, quarantined), 2, 3);
     assert_eq!(
@@ -833,8 +778,6 @@ fn reports_a_missing_edge_under_reject_and_falls_back_under_full_suffix() -> Tes
             }
         ))
     );
-    // The same recorded rows under the fallback policy, which only the plan
-    // carries, derive the full-suffix frontier.
     let fallback = plan(|plan| plan.unknown_edge_policy = UnknownEdgePolicyV1::FullSuffixFromCut)?;
     let mut hand_built = graph_with(&fallback, &[omitted])?;
     let expected = derivation!(&mut hand_built, &fallback)?;
@@ -855,7 +798,6 @@ fn reports_an_edge_whose_consumer_is_not_recorded() -> TestResult {
     let plan = plan(|_| {})?;
     let hand_built = graph_with(&plan, &[])?;
     let (prefix, mut fork) = split_rows(&hand_built)?;
-    // The `VIEW` node is not recorded, but its edge from `WORLD_D` is.
     let view = coordinate(&hand_built.nodes[VIEW].node)?;
     fork.0.retain(|node| *node.coordinate() != view);
     let mut source = production(FakePort::recorded(prefix, 1, vec![(1, fork)]), 1, 4);
@@ -874,14 +816,11 @@ fn reports_an_edge_whose_consumer_is_not_recorded() -> TestResult {
 #[test]
 fn other_rejections_are_invalid_graphs() -> TestResult {
     let plan = plan(|_| {})?;
-    // An empty store: the prefix has no write path yet and the generation has
-    // no record, so no Intervention node exists.
     let empty = FakePort::recorded((Vec::new(), Vec::new()), 1, Vec::new());
     assert_eq!(
         derivation!(&mut production(empty, 1, 4), &plan),
         Err(AdmissionError::DependencyGraphInvalid)
     );
-    // Bounds above the hard maximum are the validator's `FieldOutOfBounds`.
     let hand_built = graph_with(&plan, &[])?;
     let (prefix, fork) = split_rows(&hand_built)?;
     let bounds = Bounds {
@@ -895,7 +834,6 @@ fn other_rejections_are_invalid_graphs() -> TestResult {
         derivation!(&mut oversized, &plan),
         Err(AdmissionError::DependencyGraphInvalid)
     );
-    // A derivation failure over a valid graph: zero provenance.
     let mut source = recorded_source(&hand_built, 4)?;
     assert_eq!(
         source.derive_frontier(&plan, FRONTIER_ID, [0; 32]),
@@ -911,7 +849,6 @@ fn port_failures_are_store_errors() -> TestResult {
     let hand_built = graph_with(&plan, &[])?;
     let (prefix, fork) = split_rows(&hand_built)?;
     let recorded = || FakePort::recorded(prefix.clone(), 1, vec![(1, fork.clone())]);
-    // An unknown or erased parent Timeline is never an empty prefix.
     let mut port = recorded();
     port.prefixes.clear();
     assert_eq!(
@@ -938,7 +875,6 @@ fn corrupt_stored_rows_are_corrupt_state() -> TestResult {
     let plan = plan(|_| {})?;
     let hand_built = graph_with(&plan, &[])?;
     let (prefix, fork) = split_rows(&hand_built)?;
-    // A recorded edge the `IDP1` codec rejects.
     let mut corrupt = prefix.clone();
     corrupt.1[0] = corrupted_edge_record(&hand_built.edges[0])?;
     let mut source = production(
@@ -950,8 +886,6 @@ fn corrupt_stored_rows_are_corrupt_state() -> TestResult {
         derivation!(&mut source, &plan),
         Err(AdmissionError::Store(StoreError::CorruptState))
     );
-    // A prefix that serves the Fork's nodes too continues behind a cursor past
-    // the cut, which no honest page can carry.
     let mut beyond = prefix;
     beyond.0.extend(fork.0.clone());
     let mut source = production(FakePort::recorded(beyond, 1, vec![(1, fork)]), 1, 1);
@@ -968,9 +902,6 @@ fn stops_reading_one_row_past_the_bounds() -> TestResult {
     let hand_built = graph_with(&plan, &[])?;
     let (prefix, fork) = split_rows(&hand_built)?;
     let recorded = || FakePort::recorded(prefix.clone(), 1, vec![(1, fork.clone())]);
-    // Three nodes allowed, pages of two: the prefix's two nodes and one edge
-    // fit, the first Fork node page is one row too many, and no Fork edge is
-    // read.
     let node_bound = Bounds {
         max_nodes: 3,
         max_edges: 5_000,
@@ -985,8 +916,6 @@ fn stops_reading_one_row_past_the_bounds() -> TestResult {
     assert_eq!(port.requests.borrow().len(), 3);
     assert_eq!(port.pages(true, RowKind::Nodes), 1);
     assert_eq!(port.pages(true, RowKind::Edges), 0);
-    // Two edges allowed: the prefix's one edge and five Fork node pages are
-    // read, and the first Fork edge page is one row too many.
     let edge_bound = Bounds {
         max_nodes: 5_000,
         max_edges: 2,
@@ -1001,8 +930,6 @@ fn stops_reading_one_row_past_the_bounds() -> TestResult {
     assert_eq!(port.requests.borrow().len(), 8);
     assert_eq!(port.pages(true, RowKind::Nodes), 5);
     assert_eq!(port.pages(true, RowKind::Edges), 1);
-    // Exactly the bounds are allowed: twelve nodes, fourteen edges and
-    // declared inputs.
     let exact = Bounds {
         max_nodes: 12,
         max_edges: 14,
@@ -1015,8 +942,6 @@ fn stops_reading_one_row_past_the_bounds() -> TestResult {
 #[test]
 fn bounds_the_generation_at_the_plan_horizon() -> TestResult {
     let short = plan(|plan| plan.horizon_tick = 15)?;
-    // The generation recorded the full graph through Tick 16 and two more
-    // outputs after it; the plan's horizon stops at 15.
     let full = graph_with(&plan(|_| {})?, &[])?;
     let (prefix, mut fork) = split_rows(&full)?;
     for (tick, seed) in [(17, 9), (18, 10)] {
@@ -1039,15 +964,11 @@ fn bounds_the_generation_at_the_plan_horizon() -> TestResult {
         source.recorded_graph_digest(&short)?,
         hand_built.graph_digest(&short)?
     );
-    // Reading stops at the page that holds the first row past the horizon:
-    // nine Fork nodes through Tick 15 plus the page of Tick 16, per read.
     assert_eq!(source.port().pages(true, RowKind::Nodes), 2 * 10);
     assert_eq!(source.port().pages(true, RowKind::Edges), 2 * 13);
     Ok(())
 }
 
-/// One store shared by the coordinator, which owns one handle, and the
-/// production source, which reads through another.
 struct Shared<B>(Arc<Mutex<B>>);
 
 impl<B> Clone for Shared<B> {
@@ -1290,8 +1211,6 @@ impl<B: FactualPrefixReadPortV1> FactualPrefixReadPortV1 for Shared<B> {
     }
 }
 
-/// A store adapter that records and reads dependency records and the
-/// recorded factual prefix.
 trait Backend:
     EventStore
     + CounterfactualStorePortV1
@@ -1303,7 +1222,6 @@ trait Backend:
 {
     fn open() -> TestResult<Self>;
 
-    /// Seed committed factual Ticks into the prefix of `timeline`.
     fn seed_prefix(&mut self, timeline: TimelineId, ticks: &[SeededFactualTickV1]) -> TestResult;
 }
 
@@ -1335,7 +1253,6 @@ impl Backend for SqliteStore {
     }
 }
 
-/// The host reports every frozen artifact as available.
 struct AllPresent;
 
 impl CounterfactualFrozenArtifactsV1 for AllPresent {
@@ -1344,7 +1261,6 @@ impl CounterfactualFrozenArtifactsV1 for AllPresent {
     }
 }
 
-/// Authorizes every Intervention.
 struct Authority;
 
 impl CounterfactualInterventionAuthorityV1 for Authority {
@@ -1353,7 +1269,6 @@ impl CounterfactualInterventionAuthorityV1 for Authority {
     }
 }
 
-/// Put `declaration` in canonical row order.
 fn sort_declaration(declaration: &mut Declaration) {
     declaration.0.sort_by(|left, right| {
         left.coordinate()
@@ -1363,10 +1278,6 @@ fn sort_declaration(declaration: &mut Declaration) {
     declaration.1.sort_by(DependencyEdgeRecordV1::order_cmp);
 }
 
-/// The declaration of every record Tick of `graph` from `first`, the first
-/// recomputation Tick: each provisional node rides the record of its own
-/// Tick, except a root before `first`, which rides the first record; every
-/// edge rides its consumer's record.
 fn declarations(graph: &Graph, first: u64) -> TestResult<BTreeMap<u64, Declaration>> {
     let mut by_tick: BTreeMap<u64, Declaration> = BTreeMap::new();
     let mut record_ticks: BTreeMap<[u8; 32], u64> = BTreeMap::new();
@@ -1392,8 +1303,6 @@ fn declarations(graph: &Graph, first: u64) -> TestResult<BTreeMap<u64, Declarati
     Ok(by_tick)
 }
 
-/// Stages [`tick_drafts`] and declares each Tick's dependencies from
-/// [`declarations`].
 struct DeclaringStager {
     declarations: BTreeMap<u64, Declaration>,
 }
@@ -1422,8 +1331,6 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
     }
 }
 
-/// The plan, the hand-built graph, its Fork part, and the published facts of
-/// one seeded store.
 struct Seeded {
     host: Host,
     graph: Graph,
@@ -1431,10 +1338,6 @@ struct Seeded {
     facts: CounterfactualFactsV1,
 }
 
-/// Seed `store` with a factual root of [`CUT_SEQ`] Events whose recorded
-/// prefix is the committed part of the hand-built graph, a Fork at
-/// [`CUT_SEQ`], and the published facts of the plan, whose graph digest is
-/// the hand-built one.
 fn seed<B: Backend>(store: &mut Shared<B>) -> TestResult<Seeded> {
     store.create_timeline_with_meta(TimelineMeta {
         id: root_id(),
@@ -1507,7 +1410,6 @@ const fn suffix_request(
     }
 }
 
-/// The production source over `store` at the Fork's committed generation.
 fn recorded<B: Backend>(store: &Shared<B>) -> TestResult<RecordedFrontierSourceV1<Shared<B>>> {
     let at = store.current_fork_generation(fork_id())?;
     Ok(RecordedFrontierSourceV1::new(store.clone(), at, BOUNDS))
@@ -1542,7 +1444,6 @@ fn admits_the_next_generation_from_the_recorded_graph<B: Backend>() -> TestResul
     let mut lent = store.clone();
     let mut coordinator = CounterfactualCoordinatorV1::new(&mut lent);
     let request = admission_request(&host);
-    // Generation 1 is admitted from the hand-built graph and records it.
     let mut stager = DeclaringStager::new(&fork)?;
     let first = coordinator.admit(
         &request,
@@ -1552,8 +1453,6 @@ fn admits_the_next_generation_from_the_recorded_graph<B: Backend>() -> TestResul
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(first.generation(), generation(1));
-    // A generation still being written validates as what is recorded so far:
-    // the second Intervention's record is not committed yet.
     let mut early = recorded(&store)?;
     assert_eq!(
         derivation!(&mut early, plan),
@@ -1565,8 +1464,6 @@ fn admits_the_next_generation_from_the_recorded_graph<B: Backend>() -> TestResul
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(run.failure, None);
-    // The complete generation derives the published digest and the hand-built
-    // derivation.
     let mut complete = recorded(&store)?;
     assert_eq!(complete.generation(), generation(1));
     assert_eq!(
@@ -1574,7 +1471,6 @@ fn admits_the_next_generation_from_the_recorded_graph<B: Backend>() -> TestResul
         *facts.dependency_graph_digest.as_bytes()
     );
     assert_eq!(derivation!(&mut complete, plan)?, expected);
-    // Generation 2 is admitted from the recorded graph alone and recomputed.
     let mut again = DeclaringStager::new(&fork)?;
     let second = coordinator.admit(
         &request,
@@ -1598,8 +1494,6 @@ fn admits_the_next_generation_from_the_recorded_graph<B: Backend>() -> TestResul
         expected.frontier.dependency_graph_digest
     );
     assert_eq!(derivation!(&mut third, plan)?, expected);
-    // The quarantined generation 1 never contributes, and an unknown Fork is
-    // never an empty graph.
     assert_eq!(
         derivation!(&mut complete, plan),
         Err(AdmissionError::Store(StoreError::MixedForkGeneration))
@@ -1617,19 +1511,11 @@ fn admits_the_next_generation_from_the_recorded_graph<B: Backend>() -> TestResul
 }
 both_backends!(admits_the_next_generation_from_the_recorded_graph);
 
-/// Artifact digest of the committed root the plan does not bind.
 const UNBOUND_ROOT_DIGEST: [u8; 32] = [0x51; 32];
-/// Tick of the unbound root, inside the committed prefix.
 const UNBOUND_ROOT_TICK: u64 = 6;
-/// Scheduler position of the unbound root.
 const UNBOUND_ROOT_POSITION: u32 = 0;
-/// Node position of the unbound root in the hand-built graph.
 const UNBOUND_ROOT_INDEX: usize = 1;
 
-/// The base graph plus a committed `ExogenousFrozen` root at
-/// `UNBOUND_ROOT_TICK` that the plan does not bind, consumed by `PARENT`. It
-/// keeps the base graph (with `EARLY_WORLD`): this is a source-only differential
-/// scenario.
 fn unbound_root_graph(plan: &CounterfactualPlanV1) -> TestResult<Graph> {
     let mut nodes = base_nodes(plan)?;
     nodes.insert(
@@ -1651,12 +1537,6 @@ fn unbound_root_graph(plan: &CounterfactualPlanV1) -> TestResult<Graph> {
     Ok(connect(nodes, &specs, &[]))
 }
 
-/// The committed Ticks of `graph`, one seeded Tick per record Tick, each
-/// owning the one `seq` that is its Tick number. `event_nodes` is empty, so
-/// the seed seam checks nothing about Event bindings. The seeded prefix is
-/// sparse by design: only Ticks carrying a node or edge appear, with
-/// `seq == tick` and the last Tick equal to `PARENT_CUT_TICK`. The dense
-/// one-Event Tick shape is covered by the pos-runtime `dense_prefix` cases.
 fn prefix_ticks(graph: &Graph) -> TestResult<Vec<SeededFactualTickV1>> {
     let mut by_tick: BTreeMap<u64, Declaration> = BTreeMap::new();
     for node in graph
@@ -1677,8 +1557,6 @@ fn prefix_ticks(graph: &Graph) -> TestResult<Vec<SeededFactualTickV1>> {
             .1
             .push(edge_record(edge)?);
     }
-    // Only Ticks that record a node are seeded, so the Ticks are sparse; the
-    // last one must be the cut Tick for the parent cut to derive.
     if by_tick.keys().next_back() != Some(&PARENT_CUT_TICK) {
         return Err("the committed prefix does not end at the cut Tick".into());
     }
@@ -1702,8 +1580,6 @@ fn prefix_ticks(graph: &Graph) -> TestResult<Vec<SeededFactualTickV1>> {
     Ok(ticks)
 }
 
-/// Serves parent-prefix reads from an adapter and Fork reads from scripted
-/// rows.
 struct PrefixOverStore<B> {
     store: B,
     fork: FakePort,
@@ -1763,7 +1639,6 @@ fn derives_over_a_seeded_prefix_with_an_unbound_committed_root<B: Backend>() -> 
 }
 both_backends!(derives_over_a_seeded_prefix_with_an_unbound_committed_root);
 
-/// A root Timeline with no recorded prefix over a fresh adapter.
 fn bare_root<B: Backend>() -> TestResult<B> {
     let mut store = B::open()?;
     store.create_timeline_with_meta(TimelineMeta {
@@ -1833,7 +1708,6 @@ fn composite_over_an_empty_prefix_is_an_invalid_graph<B: Backend>() -> TestResul
         source.recorded_graph(&plan).map_err(|error| *error),
         Err(AdmissionError::DependencyGraphInvalid)
     );
-    // An unknown parent Timeline is never an empty prefix.
     let mut unknown =
         PrefixSeededFrontierSourceV1::new(Shared::new(B::open()?), Vec::new(), Vec::new(), BOUNDS);
     assert_eq!(
@@ -1860,11 +1734,9 @@ fn admits_the_first_generation_through_the_composite_source<B: Backend>() -> Tes
         fork.edges.clone(),
         BOUNDS,
     );
-    // The composite derives the published digest and the hand-built derivation.
     let digest = composite.recorded_graph_digest(plan)?;
     assert_eq!(digest, *facts.dependency_graph_digest.as_bytes());
     assert_eq!(derivation!(&mut composite, plan)?, expected);
-    // Generation 1 is admitted through the composite and recomputed.
     let mut lent = store.clone();
     let mut coordinator = CounterfactualCoordinatorV1::new(&mut lent);
     let request = admission_request(&host);
@@ -1883,7 +1755,6 @@ fn admits_the_first_generation_through_the_composite_source<B: Backend>() -> Tes
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(run.failure, None);
-    // Generation 2 is admitted through the recorded source with the same digest.
     let mut complete = recorded(&store)?;
     assert_eq!(complete.recorded_graph_digest(plan)?, digest);
     let mut again = DeclaringStager::new(&fork)?;
@@ -1900,7 +1771,6 @@ fn admits_the_first_generation_through_the_composite_source<B: Backend>() -> Tes
 }
 both_backends!(admits_the_first_generation_through_the_composite_source);
 
-/// The generation a dry run declares for the Fork part of `graph`.
 fn declared(graph: &Graph) -> TestResult<CounterfactualDeclaredGenerationV1> {
     let (nodes, edges) = split_rows(graph)?.1;
     Ok(CounterfactualDeclaredGenerationV1 { nodes, edges })

@@ -1,5 +1,3 @@
-//! The terminal prompt over pseudo-terminals: echo, restoring, cancelling, bounds and unwinding.
-
 use std::cell::Cell;
 use std::fs::File;
 use std::os::fd::OwnedFd;
@@ -80,8 +78,6 @@ fn ctrl_d_at_the_start_of_a_line_cancels_the_entry() -> TestResult {
 
 #[test]
 fn the_entry_gives_up_at_the_deadline() -> TestResult {
-    // The deadline is 50 ms away and the clock moves 40 ms a read: the first wait has 10 ms
-    // left, nobody types, and the idle poll is itself the timeout.
     let run = run_prompt(
         Duration::from_millis(40),
         Duration::from_millis(50),
@@ -92,8 +88,6 @@ fn the_entry_gives_up_at_the_deadline() -> TestResult {
     Ok(())
 }
 
-/// A clock whose first read types `line` at the terminal and waits until the owner's side has it,
-/// and then reports `late`. The deadline of the entry is the start, so it has passed by then.
 struct TypesThenExpires<'a> {
     master: &'a OwnedFd,
     probe: OwnedFd,
@@ -127,8 +121,6 @@ fn a_deadline_that_has_passed_reads_nothing() -> TestResult {
         typed: Cell::new(false),
     };
     let mut pin = PinBuffer::new();
-    // A whole line waits on the terminal when the entry looks at the clock, and the entry still
-    // reads none of it.
     assert_eq!(prompt.read_pin(4, &mut pin, start, &clock), Err(TIMEOUT));
     Ok(())
 }
@@ -159,7 +151,6 @@ fn echo_flow_control_and_extended_characters_are_off_during_the_entry() -> TestR
 fn the_terminal_is_restored_to_what_it_was_at_the_start_of_the_entry() -> TestResult {
     let Pty { master, slave } = pty()?;
     let mut prompt = TtyPrompt::new(slave)?;
-    // Another program changes the terminal after the prompt was made.
     let mut changed = tcgetattr(&master)?;
     changed.local_modes.insert(LocalModes::ECHONL);
     changed.input_modes.remove(InputModes::IXON);
@@ -185,8 +176,6 @@ fn the_terminal_is_restored_to_what_it_was_at_the_start_of_the_entry() -> TestRe
 
 #[test]
 fn ctrl_d_after_typed_characters_only_hands_them_over() -> TestResult {
-    // Thirty bytes, Ctrl-D, thirty more and a newline: the first Ctrl-D delivers the typed bytes
-    // and the entry goes on to the newline, so the sixty bytes fit the buffer.
     let run = run_prompt(MILLISECOND, FIVE_SECONDS, |user| {
         user.wait_for(PROMPT)?;
         user.type_line(&[b'a'; 30])?;
@@ -232,7 +221,6 @@ fn a_terminal_that_is_gone_before_the_entry_fails_it() -> TestResult {
     Ok(())
 }
 
-/// A clock that unwinds when it is read.
 struct Unwinding;
 
 impl MonotonicClock for Unwinding {

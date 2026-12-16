@@ -1,4 +1,3 @@
-//! Public-interface tests for ADR-064 recomputation-frontier derivation.
 #![cfg(target_os = "linux")]
 
 use pos_conformance::counterfactual::dependency::{
@@ -44,12 +43,8 @@ const AGENT_B: usize = 8;
 const WORLD_D: usize = 9;
 const VIEW: usize = 10;
 const WEATHER: usize = 11;
-/// Presentation output of `VIEW`, appended by `presentation_graph`.
 const VIEW_CHAIN: usize = 12;
-/// Presentation output of the unaffected `WEATHER`, appended by
-/// `presentation_graph`.
 const WEATHER_VIEW: usize = 13;
-/// `(consumer, source)` node positions of every edge in the base graph.
 const EDGE_SPECS: [(usize, usize); 14] = [
     (PARENT, EXOGENOUS),
     (EARLY_WORLD, PARENT),
@@ -163,7 +158,6 @@ fn bulk_digest(index: u32) -> [u8; 32] {
     digest
 }
 
-/// One node whose schema, origin, and provenance follow from its class and Tick.
 fn node(
     tick: u64,
     scheduler_position: u32,
@@ -282,8 +276,6 @@ fn edge_key(edge: &InputDependencyV1) -> EdgeKey {
     )
 }
 
-/// Declare every input of `specs`, and build an edge for every spec except
-/// those in `omitted`, which stay declared but missing.
 fn connect(
     plan: CounterfactualPlanV1,
     mut nodes: Vec<Node>,
@@ -306,7 +298,6 @@ fn connect(
     Graph { plan, nodes, edges }
 }
 
-/// Build the base graph after `edit` changes its nodes, omitting `omitted`.
 fn graph_with(edit: impl FnOnce(&mut [Node]), omitted: &[(usize, usize)]) -> TestResult<Graph> {
     let plan = plan()?;
     let mut nodes = base_nodes(&plan)?;
@@ -318,8 +309,6 @@ fn graph() -> TestResult<Graph> {
     graph_with(|_| (), &[])
 }
 
-/// Reseal the plan with the requested `policy`, which its digest binds, and
-/// validate the graph against it.
 fn validate(
     mut graph: Graph,
     policy: UnknownEdgePolicyV1,
@@ -375,7 +364,6 @@ const fn count(length: usize) -> [u8; 8] {
     (length as u64).to_be_bytes()
 }
 
-/// Independent reimplementation of the documented graph-digest frame.
 fn documented_graph_digest(graph: &ValidatedDependencyGraphV1) -> TestResult<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"PiglorOS.CounterfactualDependencyGraph.v1\0");
@@ -480,7 +468,6 @@ fn full_suffix_fallback_starts_at_first_tick_after_cut() -> TestResult {
     )?;
     let frontier = derive(&plan, &validated)?;
     let (_, complete) = derive_base()?;
-    // The fallback was taken, so the applied policy is the requested one.
     assert_eq!(frontier.plan_digest, plan.plan_digest);
     assert_eq!(
         frontier.unknown_edge_policy,
@@ -517,11 +504,9 @@ fn records_the_applied_policy_and_binds_the_requested_one_in_the_plan() -> TestR
     let (plan, validated) = validate(graph()?, UnknownEdgePolicyV1::FullSuffixFromCut)?;
     let (_, complete) = derive_base()?;
     let frontier = derive(&plan, &validated)?;
-    // The requested `FullSuffixFromCut` is bound by the plan digest in `RCF1`.
     assert_eq!(validated.unknown_edge_policy(), plan.unknown_edge_policy);
     assert_eq!(frontier.plan_digest, plan.plan_digest);
     assert_ne!(frontier.plan_digest, complete.plan_digest);
-    // No edge is missing, so the fallback is not taken and `Reject` applies.
     assert_eq!(frontier.unknown_edge_policy, UnknownEdgePolicyV1::Reject);
     assert!(frontier.unknown_edge_coordinates.is_empty());
     assert_eq!(frontier.affected_nodes, complete.affected_nodes);
@@ -540,8 +525,6 @@ fn records_the_applied_policy_and_binds_the_requested_one_in_the_plan() -> TestR
     Ok(())
 }
 
-/// Shift a base-graph position past the committed presentation output that
-/// `presentation_graph` inserts at `FIXED`.
 const fn shifted(position: usize) -> usize {
     if position >= FIXED {
         position + 1
@@ -550,9 +533,6 @@ const fn shifted(position: usize) -> usize {
     }
 }
 
-/// The base graph plus a committed presentation output of `PARENT`, a
-/// presentation output of `VIEW`, and one of the unaffected `WEATHER`,
-/// omitting the `omitted` base edges.
 fn presentation_graph(omitted: &[(usize, usize)]) -> TestResult<Graph> {
     let plan = plan()?;
     let mut nodes = base_nodes(&plan)?;
@@ -640,7 +620,6 @@ fn graph_digest_matches_documented_frame() -> TestResult {
 
 #[test]
 fn graph_digest_is_sensitive_to_every_node_and_edge_change() -> TestResult {
-    // Every graph is validated under one plan, so only the graph differs.
     let (_, base) = validate(graph()?, UnknownEdgePolicyV1::FullSuffixFromCut)?;
     let base_digest = dependency_graph_digest_v1(&base);
     let edits: [fn(&mut [Node]); 4] = [
@@ -693,8 +672,6 @@ fn frontier_digest_binds_caller_fields() -> TestResult {
 fn rejects_foreign_plan_and_missing_provenance() -> TestResult {
     let (plan, validated) = validate(graph()?, UnknownEdgePolicyV1::Reject)?;
     let (_, base) = derive_base()?;
-    // The plan is identified by its digest only: every plan field comes from
-    // the graph's validated binding, so unsealed edits cannot leak in.
     let mut tampered = plan.clone();
     tampered.room_digest = [0x99; 32];
     tampered.parent_cut_digest = [0x98; 32];
@@ -717,8 +694,6 @@ fn rejects_foreign_plan_and_missing_provenance() -> TestResult {
     Ok(())
 }
 
-/// A graph whose first Intervention feeds `owners` endogenous nodes of
-/// distinct owners, so the frontier has `owners + 1` owner frontiers.
 fn fan_out_graph(owners: u32) -> TestResult<Graph> {
     let plan = plan()?;
     let mut nodes = vec![intervention_node(&plan, 0)?];

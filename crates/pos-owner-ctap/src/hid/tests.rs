@@ -22,7 +22,6 @@ enum Read {
     Fail,
 }
 
-/// A device that plays back scripted reports and records what it was sent.
 struct Scripted {
     reads: VecDeque<Read>,
     writes: Vec<Report>,
@@ -109,8 +108,6 @@ fn payload(length: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A clock that moves one millisecond every time it is read, on top of the shared fake clock, so
-/// a loop that never reads the device still reaches the deadline instead of spinning.
 struct Ticking {
     clock: FakeClock,
     reads: Cell<u32>,
