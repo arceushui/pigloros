@@ -1,5 +1,6 @@
 //! The host over the qualified owner-store view, and the managed close.
 
+use super::ErasureExecutionHostV1;
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -7,7 +8,7 @@ use super::{
     consent_revocation::{ConsentRevocationJournalPortV1, ConsentRevocationJournalStoreV1},
     consent_snapshot::ConsentSnapshotPortV1,
     fence_ready::ErasureFenceReadyPortV1,
-    ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, ErasureHostErrorV1,
+    ErasureCoordinatorCompositionV1, ErasureHostErrorV1,
 };
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 use pos_core::{
