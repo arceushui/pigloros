@@ -48,6 +48,8 @@ TYPES = (
     "register_owner_process_key",
 )
 PORTS = ("EnrollmentPort", "UnlockPort")
+PRODUCTION_ALLOWLIST: tuple[str, ...] = ()
+PRODUCTION_APP_PREFIX = "apps/piglor-owner/"
 NAMES = "|".join((*TYPES, *PORTS))
 TYPE_NAMES = "|".join(TYPES)
 FILE_GATE = re.compile(
@@ -96,8 +98,13 @@ def without_test_items(code: str) -> str:
     return "".join(result)
 
 
-def check_source(relative: str, text: str) -> list[str]:
-    """Check real tokens and the actual file-leading gate, not quoted examples."""
+def check_source(
+    relative: str, text: str, allowlist: tuple[str, ...] = PRODUCTION_ALLOWLIST
+) -> list[str]:
+    """Check real tokens and the actual file-leading gate, not quoted examples.
+
+    A file in `allowlist` may name the activation types without the gate.
+    """
     if not any(token in text for token in GUARDS):
         return []
     scanned = scan(text)
@@ -109,7 +116,8 @@ def check_source(relative: str, text: str) -> list[str]:
         identifier = re.match(r"r#(\w+)", text[offset:])
         if identifier and identifier[1] in (*TYPES, *PORTS):
             errors.append("raw identifier hides an activation type or owner port")
-    gated = FILE_GATE.match(strip_comments(text)) is not None
+    allowed = relative in allowlist
+    gated = allowed or FILE_GATE.match(strip_comments(text)) is not None
     nonfake = any(
         match[1].strip() not in FAKES.get(relative, set()) for match in PORT_IMPL.finditer(code)
     )
@@ -119,18 +127,47 @@ def check_source(relative: str, text: str) -> list[str]:
     )
     if not gated and (ACTIVATION_REFERENCE.search(code) or nonfake or hidden_port):
         errors.append("activation constructor or non-fake owner port lacks the E15 file gate")
-    if relative.startswith("apps/") and REFERENCE.search(without_test_items(code)):
+    app_exempt = allowed and relative.startswith(PRODUCTION_APP_PREFIX)
+    if relative.startswith("apps/") and not app_exempt and REFERENCE.search(without_test_items(code)):
         errors.append("deployable app names the activation surface outside cfg(test)")
     return [f"{relative}: {error}" for error in errors]
 
 
-def violations(root: Path) -> list[str]:
+def unvisited(relative: str) -> bool:
+    parts = relative.split("/")
+    return (
+        Path(relative).as_posix() != relative
+        or Path(relative).is_absolute()
+        or any(part in ("", ".", "..") for part in parts)
+        or not relative.endswith(".rs")
+        or parts[0] in SKIPPED_PARTS
+    )
+
+
+def allowlist_errors(root: Path, allowlist: tuple[str, ...]) -> list[str]:
     errors = []
+    for relative in allowlist:
+        path = root / relative
+        if unvisited(relative):
+            errors.append(f"{relative}: production allowlist entry is not a path the scan visits")
+        elif relative.startswith("apps/") and not relative.startswith(PRODUCTION_APP_PREFIX):
+            outside = f"production allowlist names an app outside {PRODUCTION_APP_PREFIX}"
+            errors.append(f"{relative}: {outside}")
+        elif not path.is_file():
+            errors.append(f"{relative}: production allowlist entry does not exist")
+        elif FILE_GATE.match(strip_comments(path.read_text(encoding="utf-8"))):
+            errors.append(f"{relative}: production allowlist entry is also gated")
+    return errors
+
+
+def violations(root: Path, allowlist: tuple[str, ...] = PRODUCTION_ALLOWLIST) -> list[str]:
+    errors = allowlist_errors(root, allowlist)
     for path in sorted(root.rglob("*.rs")):
         relative = path.relative_to(root)
         if relative.parts[0] in SKIPPED_PARTS:
             continue
-        errors.extend(check_source(relative.as_posix(), path.read_text(encoding="utf-8")))
+        text = path.read_text(encoding="utf-8")
+        errors.extend(check_source(relative.as_posix(), text, allowlist))
     return errors
 
 
