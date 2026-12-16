@@ -5,6 +5,7 @@ use pos_core::{
     KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
 };
 use pos_crypto::subject_key::subject_owner_id;
+use pos_store::sqlite::owner_store_adapters::destroy_authorization_digest;
 use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 use pos_store::sqlite::SqliteStore;
 
@@ -278,12 +279,42 @@ fn a_subject_that_was_never_enrolled_is_refused_before_the_prompt() -> TestResul
 }
 
 #[test]
-fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestResult {
+fn a_subject_whose_only_key_is_pending_under_this_owner_must_retry_later() -> TestResult {
+    let fixture = registered(&[1], |store, fixture| {
+        let request = request_of(fixture, 1)?;
+        let own = KeyDestructionRequestV1::new(
+            request.identity,
+            request.expected_material_digest,
+            destroy_authorization_digest(&request.identity, &request.expected_material_digest),
+        );
+        store.begin_key_registry_destruction(own)?;
+        Ok(())
+    })?;
+    assert_eq!(rotate(&fixture), Err(CliError::DestructionRetryLater));
+    assert_eq!(requests(&fixture), 0);
+    Ok(())
+}
+
+#[test]
+fn a_subject_whose_only_key_is_pending_under_another_authorization_is_refused() -> TestResult {
     let fixture = Installed::uninstalled()?;
     fixture.pend_with_a_mismatched_wrap(fixture.subject)?;
     fixture.install()?;
-    assert_eq!(rotate(&fixture), Err(CliError::DestructionRetryLater));
+    let before = artifacts(&fixture)?;
+    let foreign = KeyDestructionRequestV1::new(
+        key(&fixture, 1)?,
+        Hash::from_bytes([7; 32]),
+        Hash::from_bytes([9; 32]),
+    );
+    assert_eq!(rotate(&fixture), Err(CliError::DestructionConflict));
     assert_eq!(requests(&fixture), 0);
+    assert_eq!(artifacts(&fixture)?, before);
+    assert_eq!(
+        stored_registry(&fixture)?
+            .pending_destruction_requests()
+            .collect::<Vec<_>>(),
+        vec![foreign]
+    );
     Ok(())
 }
 

@@ -58,12 +58,22 @@ fn owner() -> TestResult<OwnerIdV1> {
     Ok(OwnerIdV1::new(subject_owner_id(EntityId::new())?)?)
 }
 
-fn request_of(owner: OwnerIdV1, epoch: u8) -> KeyDestructionRequestV1 {
+fn request_under(
+    owner: OwnerIdV1,
+    epoch: u8,
+    authorization: Option<Hash>,
+) -> KeyDestructionRequestV1 {
+    let identity = KeyIdentityV1::new(owner, ROLE, u64::from(epoch));
+    let material = Hash::from_bytes([epoch; 32]);
     KeyDestructionRequestV1::new(
-        KeyIdentityV1::new(owner, ROLE, u64::from(epoch)),
-        Hash::from_bytes([epoch; 32]),
-        Hash::from_bytes([9; 32]),
+        identity,
+        material,
+        authorization.unwrap_or_else(|| destroy_authorization_digest(&identity, &material)),
     )
+}
+
+fn request_of(owner: OwnerIdV1, epoch: u8) -> KeyDestructionRequestV1 {
+    request_under(owner, epoch, None)
 }
 
 fn registry_of(owner: OwnerIdV1, epochs: &[u8]) -> TestResult<KeyRegistryStateV1> {
@@ -106,7 +116,7 @@ const fn standing_of(active: bool, retained: bool, pending: bool) -> Standing {
     Standing {
         active,
         retained,
-        pending,
+        pending: if pending { Pending::Own } else { Pending::None },
     }
 }
 
@@ -142,6 +152,23 @@ fn a_pending_key_alone_is_pending_only() -> TestResult {
 fn a_pending_key_beside_the_active_one_is_not_retained() -> TestResult {
     let standing = standing_after(&[1, 2], &[1], &[])?;
     assert_eq!(standing, standing_of(true, false, true));
+    Ok(())
+}
+
+#[test]
+fn a_pending_key_of_another_authorization_is_foreign() -> TestResult {
+    let owner = owner()?;
+    let mut registry = registry_of(owner, &[1, 2])?;
+    registry.begin_key_destruction(request_under(owner, 1, Some(Hash::from_bytes([9; 32]))))?;
+    registry.begin_key_destruction(request_of(owner, 2))?;
+    let standing = Standing::of(&registry, &owner);
+    assert_eq!(
+        standing,
+        Standing {
+            pending: Pending::Foreign,
+            ..Standing::default()
+        }
+    );
     Ok(())
 }
 
@@ -196,6 +223,21 @@ fn enrollment_needs_a_subject_with_no_active_retained_or_pending_key() {
 }
 
 #[test]
+fn enrollment_refuses_a_foreign_pending_key_as_a_conflict_unless_a_key_is_live() {
+    let foreign = |active, retained| Standing {
+        active,
+        retained,
+        pending: Pending::Foreign,
+    };
+    assert_eq!(
+        foreign(false, false).require_first_enrollment(),
+        Err(CliError::DestructionConflict)
+    );
+    assert_eq!(foreign(true, false).require_first_enrollment(), ENROLLED);
+    assert_eq!(foreign(false, true).require_first_enrollment(), ENROLLED);
+}
+
+#[test]
 fn rotation_needs_an_active_key() {
     assert_eq!(rotatable(true, false, false), Ok(()));
     assert_eq!(rotatable(true, true, true), Ok(()));
@@ -203,6 +245,20 @@ fn rotation_needs_an_active_key() {
     assert_eq!(rotatable(false, true, false), NOT_ENROLLED);
     assert_eq!(rotatable(false, false, true), RETRY);
     assert_eq!(rotatable(false, true, true), RETRY);
+}
+
+#[test]
+fn rotation_refuses_a_foreign_pending_key_as_a_conflict_unless_a_key_is_active() {
+    let foreign = |active| Standing {
+        active,
+        pending: Pending::Foreign,
+        ..Standing::default()
+    };
+    assert_eq!(
+        foreign(false).require_active(),
+        Err(CliError::DestructionConflict)
+    );
+    assert_eq!(foreign(true).require_active(), Ok(()));
 }
 
 #[test]

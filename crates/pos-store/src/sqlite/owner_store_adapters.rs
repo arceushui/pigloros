@@ -18,7 +18,8 @@
 
 use pos_core::{
     error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, EventStore,
-    Hash, KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyRegistrationOutcomeV1, PublicKey,
+    Hash, KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1,
+    KeyRegistrationOutcomeV1, PublicKey,
 };
 
 use super::erasure_fence_rows::{
@@ -36,8 +37,8 @@ use super::subject_append_receipts::{
 };
 use super::subject_key_deletion::{SubjectKeyDeletionArtifactV1, SubjectKeyDeletionRowV1};
 use super::subject_key_staging::{
-    PendingKeyDestructionsV1, SubjectKeyLifecycleV1, SubjectKeyStagingIdentityV1,
-    SubjectKeyStagingRecordV1,
+    destroy::authorization_digest, PendingKeyDestructionsV1, SubjectKeyLifecycleV1,
+    SubjectKeyStagingIdentityV1, SubjectKeyStagingRecordV1,
 };
 
 const SUBJECT_TIMELINE_REFUSED: &str = "subject timeline lookup was refused";
@@ -384,6 +385,13 @@ pub fn subject_active_epoch(
 /// recorded under another authorization.
 pub const DESTROY_AUTHORIZATION_CONFLICT: &str =
     "subject key destruction is pending under another authorization";
+
+/// The authorization digest the owner destroy marking records for the key of
+/// `identity` whose private material has `material_digest`.
+#[must_use]
+pub fn destroy_authorization_digest(identity: &KeyIdentityV1, material_digest: &Hash) -> Hash {
+    authorization_digest(identity, material_digest)
+}
 
 /// Move every live subject key of the owner to `DestructionPending` inside the
 /// guarded transaction, and return the request of each in ascending epoch

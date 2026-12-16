@@ -17,7 +17,8 @@ const SIGNING_EPOCH: u64 = 1;
 /// Enroll the subject's first key through the authenticator ceremony.
 ///
 /// A subject that already has an active or retained key is refused, and one
-/// whose keys are only pending destruction must retry later, both before any
+/// whose keys are only pending destruction must retry later, or is refused
+/// when another authorization recorded the destruction, both before any
 /// effect; a further key is added by `rotate`.
 ///
 /// The first enrollment of a store also registers the owner's signing
@@ -26,13 +27,14 @@ const SIGNING_EPOCH: u64 = 1;
 /// only the registered identity, which a retry finds again.
 ///
 /// # Errors
-/// Returns `AlreadyEnrolled` or `DestructionRetryLater` for the standing of
-/// the subject's keys, and the refusal of the store, the subject lookup, the
+/// Returns `AlreadyEnrolled`, `DestructionRetryLater` or, for a destruction
+/// pending under another authorization, `DestructionConflict` for the standing
+/// of the subject's keys, `RegistryRefused` for an unreadable registry, and the refusal of the store, the subject lookup, the
 /// signing identity, the registry or the ceremony; no key is enrolled then.
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     Session::with(env, request, |env, session| {
         subject::root_timeline(session, request.subject)?;
-        let standing = subject::standing(session, request.subject);
+        let standing = subject::standing(session, request.subject)?;
         standing.require_first_enrollment()?;
         register_signing_identity(session)?;
         let mut seams = session.root().seams();

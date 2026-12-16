@@ -7,6 +7,7 @@ use pos_core::{
 };
 use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
+use pos_store::sqlite::owner_store_adapters::destroy_authorization_digest;
 use pos_store::sqlite::SqliteStore;
 
 use super::*;
@@ -337,9 +338,29 @@ fn an_unreadable_registry_refuses_at_startup_with_no_effect() -> TestResult {
 }
 
 #[test]
-fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestResult {
+fn a_subject_whose_only_key_is_pending_under_another_authorization_is_refused() -> TestResult {
     let fixture = Installed::uninstalled()?;
     fixture.pend_with_a_mismatched_wrap(fixture.subject)?;
+    fixture.install()?;
+    let before = snapshot(&fixture)?;
+    assert_eq!(
+        enroll(&fixture, &mut fixture.env()),
+        Err(CliError::DestructionConflict)
+    );
+    assert_eq!(snapshot(&fixture)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_subject_whose_only_key_is_pending_under_this_owner_must_retry_later() -> TestResult {
+    let (fixture, mut store) = seeded_store(&[1])?;
+    let request = request_of(&fixture, 1)?;
+    store.begin_key_registry_destruction(KeyDestructionRequestV1::new(
+        request.identity,
+        request.expected_material_digest,
+        destroy_authorization_digest(&request.identity, &request.expected_material_digest),
+    ))?;
+    drop(store);
     fixture.install()?;
     let before = snapshot(&fixture)?;
     assert_eq!(
