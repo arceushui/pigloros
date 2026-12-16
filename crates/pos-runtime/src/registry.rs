@@ -1423,8 +1423,7 @@ impl DriverEventObservation {
     }
 }
 
-/// The closed composition error for `targets` over the count or field bound,
-/// holding a zero schema ID or an empty or control-character field, or holding a duplicate.
+/// The closed composition error for a malformed, oversized or duplicate target set.
 fn invalid_intervention_targets(
     targets: &[InterventionTargetV1],
 ) -> Option<PluginCompositionErrorV1> {
