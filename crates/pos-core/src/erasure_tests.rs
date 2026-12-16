@@ -1807,6 +1807,10 @@ fn erasure_host_errors_have_stable_payload_free_codes() {
             ErasureHostErrorV1::RecoveryUnavailable,
         ),
         (
+            crate::CoreError::StoreBusy,
+            ErasureHostErrorV1::RecoveryUnavailable,
+        ),
+        (
             crate::CoreError::ModeBindingStale,
             ErasureHostErrorV1::ModeBindingStale,
         ),
