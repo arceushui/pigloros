@@ -550,14 +550,11 @@ fn pending_destructions_list_the_registry_requests() -> TestResult {
     let pending = store.guarded(pending_key_destructions)??;
     assert_eq!(
         pending,
-        PendingKeyDestructionsV1 {
-            subject_keys: vec![KeyDestructionRequestV1::new(
-                subject_identity(1, 1)?,
-                digest(9),
-                digest(200)
-            )],
-            signing_keys: Vec::new(),
-        }
+        vec![KeyDestructionRequestV1::new(
+            subject_identity(1, 1)?,
+            digest(9),
+            digest(200)
+        )]
     );
     Ok(())
 }
@@ -574,7 +571,7 @@ fn the_destroy_marking_marks_the_owners_keys_in_the_guarded_transaction() -> Tes
         destroy_authorization_digest(&requests[0].identity, &requests[0].expected_material_digest)
     );
     let pending = store.guarded(pending_key_destructions)??;
-    assert_eq!(pending.subject_keys.len(), 2);
+    assert_eq!(pending.len(), 2);
     Ok(())
 }
 
@@ -588,7 +585,7 @@ fn a_refused_destroy_marking_or_guarded_operation_marks_nothing() -> TestResult 
     })?;
     assert_eq!(rolled_back, Err("undo"));
     let pending = store.guarded(pending_key_destructions)??;
-    assert_eq!(pending.subject_keys.len(), 1);
+    assert_eq!(pending.len(), 1);
     Ok(())
 }
 

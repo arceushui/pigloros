@@ -37,8 +37,8 @@ use super::subject_append_receipts::{
 };
 use super::subject_key_deletion::{SubjectKeyDeletionArtifactV1, SubjectKeyDeletionRowV1};
 use super::subject_key_staging::{
-    destroy::authorization_digest, PendingKeyDestructionsV1, SubjectKeyLifecycleV1,
-    SubjectKeyStagingIdentityV1, SubjectKeyStagingRecordV1,
+    destroy::authorization_digest, SubjectKeyLifecycleV1, SubjectKeyStagingIdentityV1,
+    SubjectKeyStagingRecordV1,
 };
 
 const SUBJECT_TIMELINE_REFUSED: &str = "subject timeline lookup was refused";
@@ -450,14 +450,14 @@ pub fn key_registry_present(
         .map(|registry| registry.is_some())
 }
 
-/// Every key destruction that startup recovery resumes, split by kind.
+/// Every subject key destruction that startup recovery resumes.
 ///
 /// # Errors
 /// Fails closed with the staging refusal for an absent registry or a failed
 /// read.
 pub fn pending_key_destructions(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
-) -> Result<PendingKeyDestructionsV1, CoreError> {
+) -> Result<Vec<KeyDestructionRequestV1>, CoreError> {
     binding.store().pending_subject_key_destructions()
 }
 
