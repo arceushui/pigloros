@@ -144,11 +144,16 @@ fn is_foreign(request: &KeyDestructionRequestV1) -> bool {
 /// # Errors
 /// Returns `RegistryRefused` when the registry cannot be read.
 pub fn standing(session: &mut Session, subject: EntityId) -> Result<Standing, CliError> {
-    let owner = owner_of(subject).ok_or(CliError::RegistryRefused)?;
-    read_owner_key_registry(session.root().seams().store)
-        .ok()
+    owner_of(subject)
         .ok_or(CliError::RegistryRefused)
-        .map(|registry| registry.map_or_else(Standing::default, |held| Standing::of(&held, &owner)))
+        .and_then(|owner| {
+            read_owner_key_registry(session.root().seams().store)
+                .ok()
+                .ok_or(CliError::RegistryRefused)
+                .map(|registry| {
+                    registry.map_or_else(Standing::default, |held| Standing::of(&held, &owner))
+                })
+        })
 }
 
 /// The epoch of the subject's active data key.

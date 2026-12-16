@@ -9,7 +9,7 @@ use crate::env::Env;
 use crate::error::CliError;
 use crate::host;
 use crate::session::Session;
-use crate::subject;
+use crate::subject::{self, Standing};
 
 /// The epoch at which a store first registers the owner signing identity.
 const SIGNING_EPOCH: u64 = 1;
@@ -34,8 +34,7 @@ const SIGNING_EPOCH: u64 = 1;
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     Session::with(env, request, |env, session| {
         subject::root_timeline(session, request.subject)?;
-        let standing = subject::standing(session, request.subject)?;
-        standing.require_first_enrollment()?;
+        subject::standing(session, request.subject).and_then(Standing::require_first_enrollment)?;
         register_signing_identity(session)?;
         let mut seams = session.root().seams();
         enroll_subject(

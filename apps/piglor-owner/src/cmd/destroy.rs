@@ -10,7 +10,7 @@ use crate::confirm::confirm_subject;
 use crate::env::Env;
 use crate::error::CliError;
 use crate::session::Session;
-use crate::subject;
+use crate::subject::{self, Standing};
 
 /// Destroy every data key of the subject.
 ///
@@ -33,7 +33,7 @@ use crate::subject;
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     Session::with(env, request, |env, session| {
         let timeline = subject::root_timeline(session, request.subject)?;
-        subject::standing(session, request.subject)?.require_live()?;
+        subject::standing(session, request.subject).and_then(Standing::require_live)?;
         require_fence_rows_readable(session, timeline)?;
         confirm_subject(env, request)?;
         destroy_all(session, request)
