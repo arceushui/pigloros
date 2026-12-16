@@ -1421,6 +1421,30 @@ fn a_quarantined_context_ends_the_pass_and_a_definite_failure_does_not() -> Test
 }
 
 #[test]
+fn a_quarantine_met_while_resuming_leaves_the_later_identities_unattempted() -> TestResult {
+    let requests = [request(1, 1)?, request(1, 2)?, request(1, 3)?];
+    let mut attempted = Vec::new();
+    let report = resume_each(requests.to_vec(), |request| {
+        attempted.push(request.identity);
+        match request.identity.epoch {
+            2 => Err(DestructionFailureV1::ContextQuarantined),
+            _ => Ok(()),
+        }
+    });
+
+    assert_eq!(attempted, vec![requests[0].identity, requests[1].identity]);
+    assert_eq!(report.destroyed, vec![requests[0].identity]);
+    assert_eq!(
+        report.failed,
+        vec![(
+            requests[1].identity,
+            DestructionFailureV1::ContextQuarantined
+        )]
+    );
+    Ok(())
+}
+
+#[test]
 fn only_a_quarantined_context_ends_the_attempt_and_every_other_refusal_is_retried() {
     let quarantined = Step::Fail(DestructionFailureV1::ContextQuarantined);
     assert_eq!(refusal(OwnerStoreBindingErrorV1::Unavailable), Step::Busy);
