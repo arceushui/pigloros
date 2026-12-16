@@ -6,19 +6,32 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pos_core::trusted_clock::{GuardMonotonicSourceV1, ScriptedGuardMonotonicSourceV1};
 use pos_core::{
-    ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
-    ConsentLeaseGenerationV1, CoreError, ErasureErrorV1, ErasureInventoryPersistencePortV1,
-    EventStore, GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1,
+    AppendDedupScope, CanonicalBytes, ConsentAuthority, ConsentAuthorityErrorV1,
+    ConsentAuthorityOriginV1, ConsentAuthorityStateV1, ConsentLeaseGenerationV1, CoreError,
+    EntityId, ErasureErrorV1, ErasureInventoryPersistencePortV1,
+    ErasureProtectedEffectDispositionV1, ErasureProtectedEffectIntervalV1,
+    ErasureVerifiedEmptyInventoryQueryV1, ErasureVerifiedInventoryQueryV1, EventDraft, EventStore,
+    GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash,
+    KeyIdentityV1, KeyRoleV1, Kind, PublicKey, TimelineId, ERASURE_MAX_INVENTORY_REQUESTS,
 };
 
 use super::{QualifiedHostStoreV1, Refusal, StoreRefusalV1, StoreRetainedV1, BACKOFF_MILLIS};
+use crate::fork_replay::ForkReplayAuthorityReadPortV1;
 use crate::owner_store_admission::OwnerStoreAdmissionV1;
 use crate::owner_store_binding::{release_identity, OwnerStoreContextV1};
 use crate::owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1};
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
+use crate::sqlite::consent_revocation_signing::ConsentRevocationSigningV1;
+use crate::sqlite::consent_revocation_types::{
+    ConsentRevocationOperationIdV1, ConsentRevocationPublishedStateV1, ConsentRevocationRequestV1,
+};
+use crate::sqlite::consent_revocation_writers::ConsentRevocationAppendRequestV1;
+use crate::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
 use crate::sqlite::SqliteStore;
+use crate::{ForkReplayReadBudgetV1, ForkReplayReadLimitsV1};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -287,5 +300,119 @@ fn a_panic_inside_a_call_poisons_the_view_and_it_never_recovers() -> TestResult 
     assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::Quarantined));
     view.refuse_from_call_for_test(1, StoreRefusalV1::Busy);
     assert_eq!(view.close().err(), Some(StoreRetainedV1));
+    Ok(())
+}
+
+#[test]
+fn a_protected_effect_interval_keeps_one_hold_from_begin_to_finish() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let interval = view.begin_protected_effect_interval()?;
+    assert_eq!(interval, ErasureProtectedEffectIntervalV1::Owned);
+    let nested = view.begin_protected_effect_interval()?;
+    assert_eq!(nested, ErasureProtectedEffectIntervalV1::Unowned);
+    view.finish_protected_effect_interval(nested, ErasureProtectedEffectDispositionV1::Rollback)?;
+    assert_eq!(fixture.while_busy(|| ())?, ());
+    view.finish_protected_effect_interval(interval, ErasureProtectedEffectDispositionV1::Rollback)?;
+    assert_eq!(fixture.while_busy(|| ())?, ());
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_fork_replay_read_interval_keeps_one_hold_until_it_is_finished() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let limits = ForkReplayReadLimitsV1::new(1, 1, 1, 1, 1_000_000)?;
+    let mut clock = ScriptedGuardMonotonicSourceV1::new([Duration::ZERO]);
+    let start = clock.mark();
+    let mut budget = ForkReplayReadBudgetV1::new(limits, start, &mut clock)?;
+    let interval = view.begin_fork_replay_read_interval(&mut budget)?;
+    assert_eq!(interval, ErasureProtectedEffectIntervalV1::Owned);
+    view.finish_protected_effect_interval(interval, ErasureProtectedEffectDispositionV1::Rollback)?;
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_shared_call_with_arguments_and_a_quarantined_authority_are_delegated() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    assert!(view.get_timeline(TimelineId::new())?.is_none());
+    let quarantined = authority();
+    quarantined.quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
+    assert_eq!(
+        view.in_consent_snapshot(&quarantined, &mut |_| {}, &mut |_| {}),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
+    assert!(format!("{view:?}").contains("QualifiedHostStoreV1"));
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn ending_a_snapshot_that_was_never_begun_waits_on_the_views_own_sleeper() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let authority = authority();
+    let refused = fixture.while_busy(|| view.end_consent_snapshot(&authority))?;
+    assert_eq!(refused, Err(ConsentAuthorityErrorV1::Busy));
+    assert_eq!(fixture.slept(), backoff());
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_fence_ports_and_the_journal_writers_reach_the_store() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, generation) = fixture.view()?;
+    let generation = generation.ok_or("leased composition carries a generation")?;
+    let snapshot = view.complete_erasure_inventory_snapshot(ERASURE_MAX_INVENTORY_REQUESTS)?;
+    let inventory = ErasureVerifiedEmptyInventoryQueryV1::new(snapshot)
+        .verified_inventory(ERASURE_MAX_INVENTORY_REQUESTS)?;
+    assert_eq!(
+        view.reconcile_fence_rows_for_ready(&inventory),
+        Ok(ErasureFenceReadyV1::Reconciled)
+    );
+    let frozen = TimelineId::new();
+    view.plant_fence_row_for_test(frozen, 2)?;
+    assert!(view.timeline_has_fence_rows(frozen)?);
+    let malformed = TimelineId::new();
+    view.plant_malformed_fence_row_for_test(malformed, 9)?;
+    assert!(view.timeline_has_fence_rows(malformed).is_err());
+    let request = ConsentRevocationRequestV1 {
+        timeline: TimelineId::new(),
+        subject_id: EntityId::new(),
+        grantee_id: EntityId::new(),
+        grant_seq: 1,
+    };
+    let absent = ConsentRevocationPublishedStateV1::Absent;
+    assert!(view
+        .begin_consent_revocation_intent(&request, generation, absent, &mut |_| {})
+        .is_err());
+    let sign = |_: &mut pos_core::KeyRegistryStateV1,
+                _: &pos_core::TimelineEventEnvelopeV1,
+                _: &CanonicalBytes| Err(CoreError::Storage("unused".to_owned()));
+    let signing = ConsentRevocationSigningV1 {
+        identity: KeyIdentityV1::new("gateway", KeyRoleV1::TimelineIntegritySigning, 1),
+        material_digest: Hash::from_bytes([1; 32]),
+        public_verification_key: PublicKey::from_bytes([2; 32]),
+        sign: &sign,
+    };
+    let append = ConsentRevocationAppendRequestV1 {
+        timeline: TimelineId::new(),
+        draft: EventDraft::new(
+            EntityId::new(),
+            Kind::new("consent.revoked.v1"),
+            CanonicalBytes::from_vec(Vec::new()),
+        ),
+        permit: authority().serving_append_permit()?,
+        cleanup_scope: AppendDedupScope::from_keyed_hash([0; 32]),
+        operation_id: ConsentRevocationOperationIdV1::fresh(),
+    };
+    assert!(view
+        .append_consent_revocation(&append, &signing, generation, &mut |_| {})
+        .is_err());
+    view.close()?;
     Ok(())
 }
