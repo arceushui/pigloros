@@ -26,9 +26,10 @@
 //!    and compose creates none;
 //! 8. destruction resume: every pending `SubjectDataEncryption` destruction is
 //!    resumed, one identity at a time. A failure of one identity leaves it
-//!    pending and blocks neither the invocation nor the other identities. A
-//!    pass that cannot enumerate the pending destructions, or whose store
-//!    context is quarantined, refuses readiness. A store with no key registry
+//!    pending and blocks neither the invocation nor the other identities,
+//!    unless its store context is quarantined. A pass that cannot enumerate
+//!    the pending destructions, or that meets a quarantined store context for
+//!    any identity, refuses readiness. A store with no key registry
 //!    has nothing pending. The pass runs only after steps 1 to 7 succeeded; a
 //!    refusal of any of them leaves every pending destruction untouched.
 //!
@@ -342,14 +343,22 @@ fn registry_absent(store: &mut QualifiedSqliteStoreV1) -> bool {
         .is_ok_and(|read| matches!(read, Ok(false)))
 }
 
-/// A pass that could not run refuses readiness; the failures of single
-/// identities in its report do not.
+/// A pass that could not run, or that found the store context quarantined for
+/// any identity, refuses readiness; any other failure of a single identity does
+/// not.
 fn settle(
     outcome: Result<DestructionReportV1, DestructionFailureV1>,
 ) -> Result<(), OwnerRootErrorV1> {
     outcome
+        .ok()
+        .filter(|report| {
+            !report
+                .failed
+                .iter()
+                .any(|(_, failure)| matches!(failure, DestructionFailureV1::ContextQuarantined))
+        })
         .map(drop)
-        .map_err(|_| OwnerRootErrorV1::InterfaceUnavailable)
+        .ok_or(OwnerRootErrorV1::InterfaceUnavailable)
 }
 
 /// Create the canonical empty ledger when it is absent, then require the

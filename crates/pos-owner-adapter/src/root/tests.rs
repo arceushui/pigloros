@@ -464,16 +464,15 @@ fn a_store_without_a_key_registry_has_nothing_to_resume_and_composes() -> TestRe
     recompose(&fixture)
 }
 
-#[test]
-fn a_pass_that_cannot_run_refuses_readiness_and_one_identity_failure_does_not() -> TestResult {
-    let failed = DestructionReportV1 {
+fn report_failing(failure: DestructionFailureV1) -> TestResult<DestructionReportV1> {
+    Ok(DestructionReportV1 {
         destroyed: Vec::new(),
-        failed: vec![(
-            encryption_identity()?,
-            DestructionFailureV1::ArtifactIdentityMismatch,
-        )],
-    };
-    assert_eq!(settle(Ok(failed)), Ok(()));
+        failed: vec![(encryption_identity()?, failure)],
+    })
+}
+
+#[test]
+fn a_pass_that_cannot_run_or_meets_a_quarantine_refuses_readiness() -> TestResult {
     assert_eq!(settle(Ok(DestructionReportV1::default())), Ok(()));
     for failure in [
         DestructionFailureV1::DestructionRetryLater,
@@ -483,6 +482,23 @@ fn a_pass_that_cannot_run_refuses_readiness_and_one_identity_failure_does_not() 
             settle(Err(failure)),
             Err(OwnerRootErrorV1::InterfaceUnavailable)
         );
+    }
+    assert_eq!(
+        settle(Ok(report_failing(
+            DestructionFailureV1::ContextQuarantined
+        )?)),
+        Err(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failure_of_one_identity_that_is_not_a_quarantine_does_not_refuse_readiness() -> TestResult {
+    for failure in [
+        DestructionFailureV1::ArtifactIdentityMismatch,
+        DestructionFailureV1::DestructionRetryLater,
+    ] {
+        assert_eq!(settle(Ok(report_failing(failure)?)), Ok(()));
     }
     Ok(())
 }
