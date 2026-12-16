@@ -34,7 +34,7 @@ pub struct ForkDiff {
 /// 1. Verify and read both complete histories, and check the shared prefix.
 /// 2. Fold each history on the staged executor for its arm's consumers.
 /// 3. Re-verify both, then prepare both installs as one pair and hand them
-///    over under one ADR-112 handoff token: both arms install or neither.
+///    over under one checked handoff token: both arms install or neither.
 /// 4. Report the entities whose installed State differs. No Event is
 ///    returned.
 ///
@@ -155,7 +155,7 @@ fn comparison_intents(
     fork_seq: Seq,
     registries: [&ProjectionRegistry; 2],
 ) -> Result<[pos_runtime::WorldReplayReadIntentV1; 2], CoreError> {
-    // The quarantine check comes first, as in Replay (ADR-113 §5).
+    // The quarantine check comes first, as in Replay.
     pos_runtime::require_staged_release().map_err(crate::unavailable)?;
     if fork_seq.as_u64() == u64::MAX {
         return Err(CoreError::ArtifactUnavailable);
@@ -231,9 +231,9 @@ fn prepare_comparison<'t>(
     )
     .and_then(|()| crate::handoff_reserve(guard))?;
     // The diff is computed from the staged maps before the install pair is
-    // prepared. They are identical to the installed maps, because the
-    // install is an exact swap of these maps (ADR-113 clarification ticket
-    // #515); measuring this work inside the prepare bound is #512.
+    // prepared. They are identical to the installed maps because the install
+    // is an exact swap of these maps, and measuring the diff inside the
+    // prepare bound accounts for its cost.
     let diverged_entities = staged_a
         .diverged_entities(&staged_b)
         .map_err(crate::unavailable)?;
@@ -875,8 +875,8 @@ pub mod tests {
         );
     }
 
-    /// Case 15 (success): both arms install under one handoff and the diff
-    /// has only `fork_seq` and the diverged entities, sorted by raw bytes.
+    /// Both arms install under one handoff and the diff has only `fork_seq`
+    /// and the diverged entities, sorted by raw bytes.
     #[test]
     fn public_compare_uses_an_installed_world_verifier() {
         let fixture = count_fixture();
@@ -933,8 +933,7 @@ pub mod tests {
         assert_eq!(count_for(&registry_a, fork_a, entities[0]), 3);
     }
 
-    /// Case 15 (failure): when one arm cannot be prepared, neither arm is
-    /// installed.
+    /// When one arm cannot be prepared, neither arm is installed.
     #[test]
     fn public_compare_installs_neither_arm_when_one_cannot_be_prepared() {
         let fixture = count_fixture();
