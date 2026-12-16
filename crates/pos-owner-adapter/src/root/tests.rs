@@ -452,16 +452,39 @@ fn composing_over_an_absent_registry_writes_none_and_registration_creates_it() -
 }
 
 #[test]
-fn a_pass_that_cannot_list_the_pending_destructions_does_not_refuse_readiness() -> TestResult {
+fn a_store_without_a_key_registry_has_nothing_to_resume_and_composes() -> TestResult {
     let fixture = installed(true)?;
     let mut root = OwnerRootV1::compose(&fixture.paths())?;
     let seams = root.seams();
     assert_eq!(
         resume_destructions(seams.lock, seams.store),
-        Err(crate::destruction::DestructionFailureV1::DestructionRetryLater)
+        Err(DestructionFailureV1::DestructionRetryLater)
     );
     root.close()?;
     recompose(&fixture)
+}
+
+#[test]
+fn a_pass_that_cannot_run_refuses_readiness_and_one_identity_failure_does_not() -> TestResult {
+    let failed = DestructionReportV1 {
+        destroyed: Vec::new(),
+        failed: vec![(
+            encryption_identity()?,
+            DestructionFailureV1::ArtifactIdentityMismatch,
+        )],
+    };
+    assert_eq!(settle(Ok(failed)), Ok(()));
+    assert_eq!(settle(Ok(DestructionReportV1::default())), Ok(()));
+    for failure in [
+        DestructionFailureV1::DestructionRetryLater,
+        DestructionFailureV1::ContextQuarantined,
+    ] {
+        assert_eq!(
+            settle(Err(failure)),
+            Err(OwnerRootErrorV1::InterfaceUnavailable)
+        );
+    }
+    Ok(())
 }
 
 #[test]

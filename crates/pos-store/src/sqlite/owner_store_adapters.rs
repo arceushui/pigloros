@@ -17,8 +17,8 @@
 //! it. Everything here stays test-support gated until owner activation.
 
 use pos_core::{
-    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, Hash,
-    KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyRegistrationOutcomeV1, PublicKey,
+    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, EventStore,
+    Hash, KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyRegistrationOutcomeV1, PublicKey,
 };
 
 use super::erasure_fence_rows::{require_erasure_fence_table_readable, ErasureFenceRefusalV1};
@@ -390,6 +390,19 @@ pub fn registered_key_root_digest(
     binding
         .store()
         .registered_subject_root_material_digest(owner_id, epoch)
+}
+
+/// Whether the store holds a key registry.
+///
+/// # Errors
+/// Fails closed for a registry that cannot be read.
+pub fn key_registry_present(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+) -> Result<bool, CoreError> {
+    binding
+        .store()
+        .load_key_registry()
+        .map(|registry| registry.is_some())
 }
 
 /// Every key destruction that startup recovery resumes, split by kind.

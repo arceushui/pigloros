@@ -26,9 +26,10 @@
 //!    and compose creates none;
 //! 8. destruction resume: every pending `SubjectDataEncryption` destruction is
 //!    resumed, one identity at a time. A failure of one identity leaves it
-//!    pending and blocks neither the invocation nor the other identities, and
-//!    a pass that cannot enumerate the pending destructions is not a refusal
-//!    of readiness. The pass runs only after steps 1 to 7 succeeded; a
+//!    pending and blocks neither the invocation nor the other identities. A
+//!    pass that cannot enumerate the pending destructions, or whose store
+//!    context is quarantined, refuses readiness. A store with no key registry
+//!    has nothing pending. The pass runs only after steps 1 to 7 succeeded; a
 //!    refusal of any of them leaves every pending destruction untouched.
 //!
 //! A refusal after the store opened closes the store by managed disposal. The
@@ -64,14 +65,14 @@ use pos_store::owner_store_composition::{OwnerStoreCompositionErrorV1, OwnerStor
 use pos_store::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use pos_store::sqlite::owner_consent_append::bind_owner_consent_permit;
 use pos_store::sqlite::owner_store_adapters::{
-    register_owner_signing_key, require_erasure_fence_table_ready,
+    key_registry_present, register_owner_signing_key, require_erasure_fence_table_ready,
 };
 use pos_store::sqlite::subject_append_receipts::SubjectAppendMacKeyV1;
 use pos_store::subject_nonce_reservation::{
     DurableSubjectNonceReservationV1, SubjectNonceLedgerStorageErrorV1, SubjectNonceLedgerStorageV1,
 };
 
-use crate::destruction::resume_destructions;
+use crate::destruction::{resume_destructions, DestructionFailureV1, DestructionReportV1};
 use crate::enrollment::read_ledger;
 use crate::orphan_recovery::recover_orphans;
 
@@ -317,14 +318,38 @@ fn admit_after_probe(
 ) -> Result<(), OwnerRootErrorV1> {
     admit_ledger(lock)
         .and_then(|()| recover_startup(store, lock))
-        .map(|()| resume_startup(store, lock))
+        .and_then(|()| resume_startup(store, lock))
 }
 
-/// Resume the pending destructions. The report is dropped: an identity that
-/// stays pending is seen as pending by the command, and a pass that cannot run
-/// leaves every identity pending for a later start.
-fn resume_startup(store: &mut QualifiedSqliteStoreV1, lock: &SubjectEncryptorLock) {
-    resume_destructions(lock, store).ok();
+/// Resume the pending destructions of a store that holds a key registry. An
+/// identity that stays pending is seen as pending by the command; a pass that
+/// cannot run refuses readiness.
+fn resume_startup(
+    store: &mut QualifiedSqliteStoreV1,
+    lock: &SubjectEncryptorLock,
+) -> Result<(), OwnerRootErrorV1> {
+    if registry_absent(store) {
+        Ok(())
+    } else {
+        settle(resume_destructions(lock, store))
+    }
+}
+
+/// Whether the store is known to hold no key registry, so nothing is pending.
+fn registry_absent(store: &mut QualifiedSqliteStoreV1) -> bool {
+    store
+        .guarded(key_registry_present)
+        .is_ok_and(|read| matches!(read, Ok(false)))
+}
+
+/// A pass that could not run refuses readiness; the failures of single
+/// identities in its report do not.
+fn settle(
+    outcome: Result<DestructionReportV1, DestructionFailureV1>,
+) -> Result<(), OwnerRootErrorV1> {
+    outcome
+        .map(drop)
+        .map_err(|_| OwnerRootErrorV1::InterfaceUnavailable)
 }
 
 /// Create the canonical empty ledger when it is absent, then require the
