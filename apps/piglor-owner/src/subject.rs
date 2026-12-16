@@ -23,6 +23,88 @@ pub struct Signer {
     pub keys: SubjectKeyringV1,
 }
 
+/// Which data keys of a subject the registry holds.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Standing {
+    /// A key is the active one.
+    pub active: bool,
+    /// A live key is neither active nor pending destruction.
+    pub retained: bool,
+    /// A key is pending destruction.
+    pub pending: bool,
+}
+
+impl Standing {
+    /// The standing of `owner`'s data keys in `registry`.
+    #[must_use]
+    pub fn of(registry: &KeyRegistryStateV1, owner: &OwnerIdV1) -> Self {
+        let ours = |identity: &KeyIdentityV1| {
+            identity.owner_id == *owner && identity.role == KeyRoleV1::SubjectDataEncryption
+        };
+        let pending: Vec<KeyIdentityV1> = registry
+            .pending_destruction_requests()
+            .map(|request| request.identity)
+            .filter(ours)
+            .collect();
+        let active = registry
+            .active_key(owner, KeyRoleV1::SubjectDataEncryption)
+            .map(|record| record.identity);
+        let retained = registry.key_records().any(|record| {
+            ours(&record.identity)
+                && record.private_material_digest.is_some()
+                && Some(record.identity) != active
+                && !pending.contains(&record.identity)
+        });
+        Self {
+            active: active.is_some(),
+            retained,
+            pending: !pending.is_empty(),
+        }
+    }
+
+    /// Accept a subject that has no active, retained or pending key.
+    ///
+    /// # Errors
+    /// Returns `AlreadyEnrolled` for an active or retained key, otherwise
+    /// `DestructionRetryLater` for a pending one.
+    pub const fn require_first_enrollment(self) -> Result<(), CliError> {
+        if self.active || self.retained {
+            Err(CliError::AlreadyEnrolled)
+        } else if self.pending {
+            Err(CliError::DestructionRetryLater)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Accept a subject that has an active key.
+    ///
+    /// # Errors
+    /// Returns `DestructionRetryLater` without an active key while one is
+    /// pending, otherwise `NotEnrolled`.
+    pub const fn require_active(self) -> Result<(), CliError> {
+        if self.active {
+            Ok(())
+        } else if self.pending {
+            Err(CliError::DestructionRetryLater)
+        } else {
+            Err(CliError::NotEnrolled)
+        }
+    }
+}
+
+/// The standing of the subject's data keys; a registry that cannot be read
+/// counts as holding none.
+pub fn standing(session: &mut Session, subject: EntityId) -> Standing {
+    let registry = read_owner_key_registry(session.root().seams().store)
+        .ok()
+        .flatten();
+    registry
+        .zip(owner_of(subject))
+        .map(|(registry, owner)| Standing::of(&registry, &owner))
+        .unwrap_or_default()
+}
+
 /// The subject's one root Timeline.
 ///
 /// # Errors
