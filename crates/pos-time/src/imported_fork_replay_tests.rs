@@ -1,5 +1,3 @@
-//! Real imported native authority consumed by the public protected Replay seam.
-
 #[path = "../../pos-store/tests/support/fae1_fixture.rs"]
 pub mod fixture;
 
@@ -138,8 +136,6 @@ impl WorldReplayVerifierV1 for ImportedVerifier {
 }
 
 impl ImportedVerifier {
-    /// Select a finite Event allowance before the test owner seals its result.
-    /// Normal fixtures keep their exact existing bounds and fault behavior.
     fn verify_with_max_events(
         &self,
         closure: &WorldReplayClosureV1,
@@ -258,8 +254,6 @@ fn populate<S: Port>(
     )?)
 }
 
-/// Seed one immutable database image, before any host owns its authority.
-/// Only closed, fully checkpointed images may be copied into isolated cases.
 fn closed_sqlite_fixture(
     world: &World,
     built: &Built,
@@ -316,9 +310,6 @@ fn run_on_host(
     let expected_folded = usize::try_from(cut.unwrap_or(publication_head).as_u64())?;
     if fault == Fault::None {
         result?;
-        // The signed fixture has a contiguous logical history. Even though
-        // authority validates the whole suffix, Replay-at may fold only its
-        // requested prefix, including a cut before the child segment.
         assert_eq!(FOLDED_EVENTS.load(Ordering::SeqCst), expected_folded);
     } else {
         assert_eq!(
@@ -373,7 +364,6 @@ fn imported_mixed_and_empty_sources_reach_replay_and_replay_at_on_both_adapters(
         Shape::EmptyClassified,
         Shape::EmptyUnclassified,
     ] {
-        // Share immutable signed input, never destination state or host authority.
         let world = World::new(shape, false)?;
         let child = world.child_at(0)?.id;
         let built = [
@@ -427,8 +417,6 @@ fn imported_mixed_and_empty_sources_reach_replay_and_replay_at_on_both_adapters(
             let (image_directory, image_requirement) = &sqlite_images[image_index];
             assert_eq!(*image_requirement, requirement);
             let image = image_directory.path().join("imported-replay.sqlite");
-            // Each case still gets a distinct database, fresh host, gate,
-            // verifier/admission counter, registry and release authority.
             assert_eq!(std::fs::copy(&image, &path)?, image.metadata()?.len());
             let path = path.to_str().ok_or("utf-8 path")?;
             let sqlite = SqliteStore::open(path)?;
@@ -585,7 +573,6 @@ fn compare_saved_native_evidence_mismatch_refuses_and_releases_both_arms() -> Fa
         )?;
         assert_eq!(host.status(), pos_runtime::ErasureHostStatusV1::Ready);
     }
-    // The real public operation must still succeed after both rollback paths.
     compare_on_host(host, requirements, Fault::None)
 }
 
@@ -622,10 +609,6 @@ fn compare_checks_both_imported_arms_before_folding_and_after_both_folds() -> Fa
                 requirement: requirements[0],
                 secondary: Some((requirements[1].child_timeline_id(), requirements[1])),
                 fault,
-                // Resource refusal must use equal limits on both arms, so it
-                // reaches the actual shared ledger rather than only the
-                // earlier mismatched-profile rejection. Other faults target
-                // each arm independently, including changes after both folds.
                 fault_target: if fault.global_limits() {
                     None
                 } else {
@@ -671,12 +654,6 @@ fn compare_checks_both_imported_arms_before_folding_and_after_both_folds() -> Fa
     Ok(())
 }
 
-/// Deliberately attempt a valid ordinary write on a separate thread and
-/// pre-opened connection inside the test verifier, at every admission phase.
-/// The reader holds its interval while joining the writer's bounded probe.
-/// This is
-/// adversarial test instrumentation, not a callback from the attribution
-/// bridge or a production verifier qualification.
 struct ReservationVerifier {
     inner: ImportedVerifier,
     writer: Mutex<SqliteStore>,
@@ -739,8 +716,6 @@ fn reservation_verifier(
     requirements: [ForkReplayRequirementV1; 2],
     call: ConsumerCall,
 ) -> Fallible<(Arc<ReservationVerifier>, KeyRegistryStateV1)> {
-    // The owner joins each probe before releasing its reservation, so waiting
-    // for that reservation cannot make progress. Still attempt the real write.
     writer.use_nonblocking_writer_for_test()?;
     let before = writer.load_key_registry()?.ok_or("persisted registry")?;
     let identity = world.anchors.first().ok_or("timeline key")?.0;
@@ -833,8 +808,6 @@ fn sqlite_protected_consumers_hold_writer_reservation_through_both_phases() -> F
                 .lock()
                 .map_err(|_| "probe writer poisoned")?;
             assert_eq!(writer.load_key_registry()?, Some(before));
-            // The very same request succeeds after release, so earlier
-            // failures were not a malformed replacement or read-only writer.
             writer.save_key_registry(&verifier.next)?;
             assert_eq!(writer.load_key_registry()?, Some(verifier.next.clone()));
             drop(writer);

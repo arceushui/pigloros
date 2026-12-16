@@ -1,5 +1,3 @@
-//! The native client against the software authenticator: LS4 shaping, LS6, LS7 and LP1–LP4.
-
 use hmac::{Hmac, KeyInit, Mac};
 use pos_owner_bridge::fake::clock::FakeRandom;
 use pos_owner_bridge::{
@@ -30,8 +28,6 @@ const KNOWN: [&[u8]; 8] = [
     GET_ASSERTION,
 ];
 
-/// `output1 = HMAC-SHA-256(CredRandom, SHA-256("WebAuthn PRF" ‖ 0x00 ‖ prf_input))`, computed
-/// here independently of the crate (ADR-110 E20 LP4).
 fn webauthn_prf(cred_random: &[u8; 32], prf_input: &[u8; 32]) -> Result<[u8; 32], String> {
     let salt = Sha256::new()
         .chain_update(b"WebAuthn PRF")
@@ -153,7 +149,6 @@ fn uv_attempts_are_capped_at_the_first_retry_count() -> TestResult {
     assert_eq!(rig.commands(&KNOWN), expected);
     assert_eq!(rig.prompt.asked(), [8]);
 
-    // A later answer of zero ends the loop even while attempts from the first answer remain.
     let mut rig = Rig::new(true);
     rig.device.override_reply(UV_RETRIES, &three);
     rig.device.override_reply(TOKEN_UV, &[0x3f]);
@@ -324,7 +319,6 @@ fn the_prompt_failure_is_the_ceremony_failure() -> TestResult {
     Ok(())
 }
 
-/// A `getInfo` body that passes LS6 except for the item `omit`.
 fn info_without(omit: usize) -> Vec<u8> {
     let entries = [
         (head(0, 1), [head(4, 1), text_item("FIDO_2_1")].concat()),
@@ -370,7 +364,6 @@ fn the_capability_check_runs_before_any_credential_is_created() -> TestResult {
     Ok(())
 }
 
-/// Authenticator data with `flags`, a counter of 1 and the raw `tail`.
 fn get_data(flags: u8, tail: &[u8]) -> Vec<u8> {
     let mut data = counting(32);
     data.push(flags);
@@ -405,7 +398,6 @@ fn key_agreement_reply(x: Option<usize>, y: Option<usize>) -> Vec<u8> {
     ok(&map(&[(head(0, 1), map(&key))]))
 }
 
-/// `makeCredential` authenticator data whose credential ID is `length` bytes.
 fn create_data(flags: u8, length: usize) -> Vec<u8> {
     let mut data = get_data(flags, &[]);
     data.truncate(37);
@@ -416,7 +408,6 @@ fn create_data(flags: u8, length: usize) -> Vec<u8> {
     data
 }
 
-/// Run one ceremony whose `prefix` request is answered with `reply`, and check its failure.
 fn refused(
     uv: bool,
     kind: CeremonyKind,
@@ -599,7 +590,6 @@ fn a_request_image_that_does_not_decode_is_malformed() -> TestResult {
     Ok(())
 }
 
-/// A device that refuses every write.
 struct Unplugged;
 
 impl HidTransport for Unplugged {

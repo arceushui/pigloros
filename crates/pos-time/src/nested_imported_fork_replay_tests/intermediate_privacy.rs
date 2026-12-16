@@ -1,10 +1,3 @@
-//! Late geographic hiding beyond a signed ordinary intermediate's inherited cut.
-//!
-//! Only leaves import code-2 authority. Ordinary intermediates retain verified
-//! signed own segments; a later normal admission never changes an imported leaf.
-//! The parent module calls this from its one serial matrix test so the shared
-//! fold counter remains isolated.
-
 use super::*;
 
 fn intermediate_privacy_world() -> Fallible<World> {
@@ -27,8 +20,6 @@ where
     S: Port + OwnTracksEnrollmentStore + GeoLocationAdmissionStore,
 {
     world.seed_destination(store)?;
-    // These are ordinary, signature-verified own segments, not code-2 imports.
-    // Their four signed Events extend the signed root prefix from four to eight.
     for arm in 0..2 {
         let parent = world.child_at(arm)?;
         pos_store::import_timeline_verified_v1(store, parent.export.clone(), &world.anchors)?;
@@ -54,8 +45,6 @@ where
             committed.authority_origin_digest,
         )?);
     }
-    // Only the selected ordinary intermediate changes after both publications.
-    // Neither imported leaf receives signing, append or repair authority.
     hide_geographic_member(store, world.child_at(hidden_arm)?.id, 8)?;
     Ok(required)
 }
