@@ -1,24 +1,3 @@
-//! The Linux terminal `PinPrompt` (ADR-110 E20 LP5, G3, G6).
-//!
-//! The owner root opens `/dev/tty` with `O_RDWR | O_NOCTTY | O_CLOEXEC` and passes the fd in;
-//! tests pass a pseudo-terminal. Each PIN entry turns echo and signal characters off, shows the
-//! prompt, reads the line one byte at a time into the caller's fixed [`PinBuffer`], and then
-//! restores the terminal settings and discards unread input on every path that runs destructors,
-//! including unwinding. The PIN is never a `String`, a log line, an argument or an environment
-//! value. A newline ends the entry, Ctrl-C (read as a byte, because signals are off) cancels it,
-//! and a PIN beyond the buffer is refused.
-//!
-//! The terminal stays in canonical mode, so the kernel's line editing (erase, kill) applies and
-//! Ctrl-D is the end-of-file character: on an empty line it cancels the entry, and after typed
-//! characters it only hands them over and the entry goes on until a newline or a second Ctrl-D.
-//! Flow-control characters (Ctrl-S, Ctrl-Q) and the extended characters (Ctrl-V, Ctrl-O) are
-//! turned off so that they reach the PIN like any other byte.
-//!
-//! Restoring needs a destructor to run. `SIGKILL` and an unhandled `SIGTERM` or `SIGHUP` end the
-//! process without one, so a terminal that outlives the owner process can be left with echo off.
-//! That is outside LP5's "every path, including unwinding": the owner installs no handlers, and
-//! the shell's own `stty sane` or `reset` brings echo back.
-
 use std::os::fd::OwnedFd;
 use std::time::Instant;
 
@@ -35,16 +14,12 @@ const CLIENT_FAILED: BridgeError = BridgeError::Lifecycle(LifecycleCode::ClientF
 const TIMEOUT: BridgeError = BridgeError::Lifecycle(LifecycleCode::InteractionTimeout);
 const NO_TERMINAL: BridgeError = BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable);
 
-/// Ctrl-C, which arrives as a byte because the terminal's signal characters are off.
 const CANCEL: u8 = 0x03;
 
-/// The local modes an entry turns off: no echo, no signal characters, no extended characters.
 const QUIET_LOCAL: LocalModes = LocalModes::ECHO
     .union(LocalModes::ISIG)
     .union(LocalModes::IEXTEN);
 
-/// Puts the settings the terminal had at the start of the entry back, and discards unread input,
-/// when dropped.
 struct Restore<'a> {
     fd: &'a OwnedFd,
     saved: Termios,
@@ -56,18 +31,12 @@ impl Drop for Restore<'_> {
     }
 }
 
-/// A PIN prompt on a terminal file descriptor.
 pub struct TtyPrompt {
     fd: OwnedFd,
 }
 
 impl TtyPrompt {
-    /// Prompt on `fd`, which must be a terminal.
-    ///
-    /// The descriptor is made non-blocking, so a read that `poll` did not announce cannot hang.
-    ///
     /// # Errors
-    ///
     /// Returns `Unavailable(InterfaceUnavailable)` when `fd` is not a terminal.
     pub fn new(fd: OwnedFd) -> Result<Self, BridgeError> {
         tcgetattr(&fd).or(Err(NO_TERMINAL))?;
@@ -75,10 +44,6 @@ impl TtyPrompt {
         Ok(Self { fd })
     }
 
-    /// Show `text` on the terminal, continuing after a partial write. A terminal that cannot take
-    /// the rest, because it is gone or full, is not an error: the entry that follows fails or
-    /// times out on its own. A zero-byte write is not detected: a terminal never reports one for
-    /// non-empty text.
     fn show(&self, mut text: &[u8]) {
         while !text.is_empty() {
             match write(&self.fd, text) {
@@ -88,7 +53,6 @@ impl TtyPrompt {
         }
     }
 
-    /// Read one line into `pin` until `deadline`.
     fn collect(
         &self,
         pin: &mut PinBuffer,

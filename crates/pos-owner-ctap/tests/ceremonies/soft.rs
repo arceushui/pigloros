@@ -1,5 +1,3 @@
-//! The software authenticator's own refusals, which the honest client never provokes.
-
 use pos_owner_ctap::SoftAuthenticator;
 
 use super::PIN;
