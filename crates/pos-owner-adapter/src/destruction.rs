@@ -3,10 +3,13 @@
 //! per-artifact receipts, the SNL1 row replacement and the finalization.
 //!
 //! [`resume_destructions`] runs under the held owner lifetime lock, after
-//! orphan recovery. It resumes every `SubjectDataEncryption` identity that the
-//! key registry holds as `DestructionPending`, one identity at a time. A
-//! failure of one identity leaves it pending and is reported; it stops
-//! neither the pass nor the other identities. [`destroy_identity`] runs the
+//! orphan recovery, as the last startup step of
+//! [`crate::root::OwnerRootV1::compose`]. It resumes every
+//! `SubjectDataEncryption` identity that the key registry holds as
+//! `DestructionPending`, one identity at a time. A failure of one identity
+//! leaves it pending and is reported, and the pass goes on with the next
+//! identity; only a quarantined store context ends the pass, so the
+//! identities after it are not attempted. [`destroy_identity`] runs the
 //! same steps for one request whose exclusive owner lock the caller holds.
 //!
 //! For each identity the steps run in this order, each store write in its own
@@ -146,7 +149,8 @@ const UNRECOGNIZED: DestructionFailureV1 = DestructionFailureV1::ArtifactInvento
 /// Returns `DestructionRetryLater` when the pending requests cannot be read
 /// within the backoff schedule, and `ContextQuarantined` when the store
 /// context is quarantined. A failure of one identity is not an error: it is
-/// listed in the report and the identity stays pending.
+/// listed in the report and the identity stays pending. A quarantine met
+/// during the pass is listed too and ends the pass.
 pub fn resume_destructions(
     lock: &SubjectEncryptorLock,
     store: &mut QualifiedSqliteStoreV1,
@@ -253,17 +257,23 @@ fn resume_with(
 ) -> Outcome<DestructionReportV1> {
     let mut stores = Stores { store, sleep };
     stores.run(pending_key_destructions).map(|pending| {
-        pending.subject_keys.into_iter().fold(
-            DestructionReportV1::default(),
-            |mut report, request| {
-                match resume_one(lock, &mut *stores.store, request, &mut *stores.sleep) {
-                    Ok(()) => report.destroyed.push(request.identity),
-                    Err(failure) => report.failed.push((request.identity, failure)),
-                }
-                report
-            },
-        )
+        resume_each(pending.subject_keys, |request| {
+            resume_one(lock, &mut *stores.store, request, &mut *stores.sleep)
+        })
     })
+}
+
+/// Attempt each request in order. A quarantined context ends the pass, so no
+/// later request is attempted.
+fn resume_each(
+    requests: Vec<KeyDestructionRequestV1>,
+    mut attempt: impl FnMut(KeyDestructionRequestV1) -> Outcome,
+) -> DestructionReportV1 {
+    report_of(
+        requests
+            .into_iter()
+            .map(|request| (request.identity, attempt(request))),
+    )
 }
 
 fn resume_one(

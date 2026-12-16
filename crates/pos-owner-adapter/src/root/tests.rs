@@ -452,6 +452,99 @@ fn composing_over_an_absent_registry_writes_none_and_registration_creates_it() -
 }
 
 #[test]
+fn a_store_without_a_key_registry_has_nothing_to_resume_and_composes() -> TestResult {
+    let fixture = installed(true)?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let seams = root.seams();
+    assert_eq!(
+        resume_destructions(seams.lock, seams.store),
+        Err(DestructionFailureV1::DestructionRetryLater)
+    );
+    root.close()?;
+    recompose(&fixture)
+}
+
+fn report_failing(failure: DestructionFailureV1) -> TestResult<DestructionReportV1> {
+    Ok(DestructionReportV1 {
+        destroyed: Vec::new(),
+        failed: vec![(encryption_identity()?, failure)],
+    })
+}
+
+#[test]
+fn a_pass_that_cannot_run_or_meets_a_quarantine_refuses_readiness() -> TestResult {
+    assert_eq!(settle(Ok(DestructionReportV1::default())), Ok(()));
+    for failure in [
+        DestructionFailureV1::DestructionRetryLater,
+        DestructionFailureV1::ContextQuarantined,
+    ] {
+        assert_eq!(
+            settle(Err(failure)),
+            Err(OwnerRootErrorV1::InterfaceUnavailable)
+        );
+    }
+    assert_eq!(
+        settle(Ok(report_failing(
+            DestructionFailureV1::ContextQuarantined
+        )?)),
+        Err(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    Ok(())
+}
+
+fn mixed_report(failures: [DestructionFailureV1; 3]) -> TestResult<DestructionReportV1> {
+    let identity = encryption_identity()?;
+    Ok(DestructionReportV1 {
+        destroyed: Vec::new(),
+        failed: failures.map(|failure| (identity, failure)).to_vec(),
+    })
+}
+
+#[test]
+fn a_quarantine_at_any_position_of_a_mixed_report_refuses_readiness() -> TestResult {
+    use DestructionFailureV1::{
+        ArtifactIdentityMismatch, ContextQuarantined, DestructionRetryLater,
+    };
+    for failures in [
+        [
+            ArtifactIdentityMismatch,
+            ContextQuarantined,
+            DestructionRetryLater,
+        ],
+        [
+            ContextQuarantined,
+            ArtifactIdentityMismatch,
+            DestructionRetryLater,
+        ],
+        [
+            ArtifactIdentityMismatch,
+            DestructionRetryLater,
+            ContextQuarantined,
+        ],
+    ] {
+        assert_eq!(
+            settle(Ok(mixed_report(failures)?)),
+            Err(OwnerRootErrorV1::InterfaceUnavailable)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mixed_report_without_a_quarantine_does_not_refuse_readiness() -> TestResult {
+    use DestructionFailureV1::{ArtifactIdentityMismatch, DestructionRetryLater};
+    assert_eq!(
+        settle(Ok(mixed_report([
+            ArtifactIdentityMismatch,
+            DestructionRetryLater,
+            ArtifactIdentityMismatch
+        ])?)),
+        Ok(())
+    );
+    Ok(())
+}
+
+#[test]
 fn an_unreadable_key_registry_refuses_readiness() -> TestResult {
     let fixture = uninstalled(true)?;
     seed_fence_rows(

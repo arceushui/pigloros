@@ -18,6 +18,7 @@ use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::owner_store_adapters::{
     commit_key_staging_record, read_key_staging_records,
 };
+use pos_store::sqlite::subject_key_deletion::subject_key_destruction_request_digest;
 use pos_store::sqlite::SqliteStore;
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
@@ -632,20 +633,65 @@ fn a_foreign_record_is_deleted_at_start_and_nothing_else_is() -> TestResult {
     world.expect_state(1, 0, &[1])
 }
 
-fn seed_live_and_pending(store: &mut SqliteStore) -> TestResult {
+fn seed_live_and_registered(store: &mut SqliteStore) -> TestResult {
     register(store, 2, 1)?;
-    begin_destruction(store, 3, 1).map(drop)
+    register(store, 3, 1)
+}
+
+/// The registry state in which `(3, 1)` is pending beside the live `(2, 1)`.
+fn live_and_pending_state() -> TestResult<Vec<u8>> {
+    let directory = private_directory()?;
+    let path = directory.path().join(MAIN);
+    create_store(&path, true, |store| {
+        register(store, 2, 1)?;
+        begin_destruction(store, 3, 1).map(drop)
+    })?;
+    Ok(rusqlite::Connection::open(path)?.query_row(
+        "SELECT state_cbor FROM key_registry WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn pend_raw(connection: &rusqlite::Connection) -> TestResult {
+    connection.execute(
+        "UPDATE key_registry SET state_cbor = ?1 WHERE singleton = 1",
+        [live_and_pending_state()?],
+    )?;
+    Ok(())
+}
+
+fn start_raw(connection: &rusqlite::Connection) -> TestResult {
+    let request = KeyDestructionRequestV1::new(identity(3, 1)?, digest(3), digest(200));
+    connection.execute(
+        "INSERT INTO subject_key_deletion_receipts \
+         (request_digest, owner_id, epoch, artifact, artifact_identity, state, receipt_digest) \
+         VALUES (?1, ?2, 1, 1, X'090909', 1, NULL)",
+        rusqlite::params![
+            subject_key_destruction_request_digest(&request)
+                .as_bytes()
+                .as_slice(),
+            owner(3)?
+        ],
+    )?;
+    Ok(())
 }
 
 #[test]
 fn live_and_pending_identities_keep_their_artifacts_and_are_not_counted() -> TestResult {
     let mut world = Scene {
-        seed: Some(seed_live_and_pending),
+        seed: Some(seed_live_and_registered),
         rows: Some(&[(2, 1, OWN), (3, 1, OWN)]),
         wraps: &[(2, 1), (3, 1)],
         ..Scene::EMPTY
     }
     .build()?;
+    // A receipt for another file identity keeps the pending identity from
+    // being resumed by the compose that follows, so its files stay in place.
+    world.close_roots()?;
+    pend_raw(&world.raw_connection()?)?;
+    start_raw(&world.raw_connection()?)?;
+    assert_eq!(world.compose_again(), None);
     assert_eq!(world.recover(), Ok(retained(0)));
     world.expect_state(2, 0, &[1, 1])
 }
