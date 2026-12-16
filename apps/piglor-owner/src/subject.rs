@@ -96,13 +96,31 @@ impl Standing {
 /// The standing of the subject's data keys; a registry that cannot be read
 /// counts as holding none.
 pub fn standing(session: &mut Session, subject: EntityId) -> Standing {
+    registry_and_owner(session, subject)
+        .map(|(registry, owner)| Standing::of(&registry, &owner))
+        .unwrap_or_default()
+}
+
+/// The epoch of the subject's active data key.
+///
+/// # Errors
+/// Returns `RegistryRefused` when the registry cannot be read or holds no
+/// active data key of the subject.
+pub fn active_epoch(session: &mut Session, subject: EntityId) -> Result<u64, CliError> {
+    registry_and_owner(session, subject)
+        .and_then(|(registry, owner)| registry.active_key(&owner, KeyRoleV1::SubjectDataEncryption))
+        .map(|record| record.identity.epoch)
+        .ok_or(CliError::RegistryRefused)
+}
+
+fn registry_and_owner(
+    session: &mut Session,
+    subject: EntityId,
+) -> Option<(KeyRegistryStateV1, OwnerIdV1)> {
     let registry = read_owner_key_registry(session.root().seams().store)
         .ok()
         .flatten();
-    registry
-        .zip(owner_of(subject))
-        .map(|(registry, owner)| Standing::of(&registry, &owner))
-        .unwrap_or_default()
+    registry.zip(owner_of(subject))
 }
 
 /// The subject's one root Timeline.

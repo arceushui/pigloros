@@ -375,6 +375,12 @@ mod tests {
             CliError::RegistryRefused
         );
         assert_eq!(
+            CliError::from(BridgeError::Owner(OwnerError::new(
+                OwnerErrorKind::Registry
+            ))),
+            CliError::RegistryRefused
+        );
+        assert_eq!(
             CliError::from(BridgeError::Unavailable(
                 UnavailableCode::InterfaceUnavailable
             )),

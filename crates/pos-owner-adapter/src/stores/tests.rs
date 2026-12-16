@@ -291,6 +291,93 @@ fn a_root_that_changed_since_the_epoch_step_refuses_before_any_write() -> TestRe
     Ok(())
 }
 
+fn distinct(registration: SubjectKeyRegistration, seed: u8) -> SubjectKeyRegistration {
+    SubjectKeyRegistration {
+        root_material_digest: [seed; 32],
+        ..registration
+    }
+}
+
+/// Stage `epoch` for `subject` through `stores` and register it.
+fn stage_and_register(
+    stores: &mut QualifiedOwnerStores<'_>,
+    registration: &SubjectKeyRegistration,
+) -> Result<(), RegistrationError> {
+    let owner_id = registration.owner_id.as_str();
+    stores
+        .registry_epoch_ceiling(owner_id, registration.subject_id)
+        .and_then(|_| {
+            stores.commit_staging_record(owner_id, registration.subject_id, registration.epoch)
+        })
+        .map_err(RegistrationError::Refused)
+        .and_then(|_| stores.register(registration))
+}
+
+#[test]
+fn a_first_enrollment_registers_only_while_the_owner_holds_no_live_key() -> TestResult {
+    let subject = EntityId::new();
+    let fixture = installed(&[subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let first = registration(subject, 1)?;
+    let second = distinct(registration(subject, 2)?, 8);
+    let owner_id = first.owner_id.as_str();
+    let mut stores = QualifiedOwnerStores::for_enrollment(root.seams().store, Enrollment::First);
+    assert_eq!(stage_and_register(&mut stores, &first), Ok(()));
+    assert_eq!(stage_and_register(&mut stores, &second), Err(DEFINITE));
+    assert_eq!(stores.registry_epoch_ceiling(owner_id, subject), Ok(1));
+    assert_eq!(stores.staged_epoch_ceiling(owner_id, 2), Ok(1));
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_rotation_registers_only_while_its_epoch_is_the_active_one() -> TestResult {
+    let subject = EntityId::new();
+    let fixture = installed(&[subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let owner_id = registration(subject, 1)?.owner_id;
+    let rotation = |active_epoch| Enrollment::Rotation { active_epoch };
+    let mut first = QualifiedOwnerStores::for_enrollment(root.seams().store, Enrollment::First);
+    assert_eq!(
+        stage_and_register(&mut first, &registration(subject, 1)?),
+        Ok(())
+    );
+    let mut stale = QualifiedOwnerStores::for_enrollment(root.seams().store, rotation(2));
+    let second = distinct(registration(subject, 2)?, 8);
+    assert_eq!(stage_and_register(&mut stale, &second), Err(DEFINITE));
+    assert_eq!(stale.delete_staging_record(&owner_id, 2), Ok(()));
+    let mut current = QualifiedOwnerStores::for_enrollment(root.seams().store, rotation(1));
+    assert_eq!(stage_and_register(&mut current, &second), Ok(()));
+    let third = distinct(registration(subject, 3)?, 9);
+    let mut replaced = QualifiedOwnerStores::for_enrollment(root.seams().store, rotation(1));
+    assert_eq!(stage_and_register(&mut replaced, &third), Err(DEFINITE));
+    assert_eq!(replaced.staged_epoch_ceiling(&owner_id, 3), Ok(2));
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_registration_whose_owner_cannot_be_read_is_refused_before_any_write() -> TestResult {
+    let subject = EntityId::new();
+    let fixture = installed(&[subject])?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let request = registration(subject, 1)?;
+    let unreadable = SubjectKeyRegistration {
+        owner_id: "not-a-subject".to_owned(),
+        ..request
+    };
+    for enrollment in [Enrollment::First, Enrollment::Rotation { active_epoch: 1 }] {
+        let mut stores = QualifiedOwnerStores::for_enrollment(root.seams().store, enrollment);
+        assert_eq!(
+            stores.registry_epoch_ceiling(&request.owner_id, subject),
+            Ok(0)
+        );
+        assert_eq!(stores.register(&unreadable), Err(DEFINITE));
+    }
+    root.close()?;
+    Ok(())
+}
+
 #[test]
 fn p5_reads_the_recorded_root_while_the_subject_owns_several_roots() -> TestResult {
     let subject = EntityId::new();
