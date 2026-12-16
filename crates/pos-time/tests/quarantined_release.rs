@@ -1,5 +1,5 @@
 //! While the staged executor is quarantined, protected Replay and Compare
-//! fail closed before any premise read (ADR-113 §5, acceptance case 24).
+//! fail closed before any premise read.
 //!
 //! Quarantine closes protected release for the whole process, so this
 //! binary holds exactly one test.

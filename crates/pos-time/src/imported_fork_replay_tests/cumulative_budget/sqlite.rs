@@ -54,7 +54,7 @@ fn registry_bytes(world: &World) -> Fallible<usize> {
     // identity=61, active-scope tuple=40, record=187; top map header plus
     // records/active/tombstones/highest_epoch/pending_destructions/version:
     // 1 + 257 + 109 + 12 + 56 + 22 + 9 = 466. No generic encoder is added.
-    // ADR-116 native copies: I=2n+1+8, S=2n+1, D=64; 3I+2S+2D+8+1+4n+44.
+    // Native copies: I=2n+1+8, S=2n+1, D=64; 3I+2S+2D+8+1+4n+44.
     let owner = identity.owner_id.as_str().len();
     let identity = 2 * owner + 1 + 8;
     let scope = 2 * owner + 1;

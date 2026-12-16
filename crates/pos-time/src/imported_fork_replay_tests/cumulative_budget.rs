@@ -138,7 +138,7 @@ fn whole_memory_budget(
     let lineage_rows = 3 + 2 * 4;
     // Five chain-hash visits, one empty suffix lookup and three lineage visits.
     let phase_visits = 5 + 1 + 3;
-    // ADR-118 adds the actual owning fence (same two native walks, but
+    // Include the actual owning fence (same two native walks, but
     // retained gate IDs16+16 and parent continuation16 instead of cut24),
     // two complete guarded heads and the Event reader's own full H/M walk.
     let history_bytes = (49 + 16) + 16 + (25 + 16) + 4 * 8;

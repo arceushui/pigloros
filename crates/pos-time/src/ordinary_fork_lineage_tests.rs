@@ -1,4 +1,4 @@
-//! ADR-117 explicit ordinary classifications through the protected consumers.
+//! Explicit ordinary-fork classifications through the protected consumers.
 //!
 //! Replay histories are empty; Compare has one real shared Event at cut one.
 //! Every two-level Fork has no publication and deliberately mints Some(complete
@@ -166,7 +166,7 @@ impl WorldReplayVerifierV1 for OrdinaryVerifier {
     }
 }
 
-/// Independent ADR-118 totals for each arm's three-member ordinary lineage.
+/// Independent read-budget totals for each arm's three-member ordinary lineage.
 /// Fence and validation each inspect [leaf,parent,root], [parent,root], [root].
 /// Memory validation: 3*65 + 3*41 + 3*16 + 2*24 = 414 bytes, six rows.
 /// `SQLite` validation: 3*143 + 3*93 + 3*16 + 2*24 = 804 bytes, 24 rows.
