@@ -380,14 +380,20 @@ pub fn subject_active_epoch(
     binding.store().subject_active_epoch(owner_id)
 }
 
+/// The fixed storage message of a destroy marking that found a pending request
+/// recorded under another authorization.
+pub const DESTROY_AUTHORIZATION_CONFLICT: &str =
+    "subject key destruction is pending under another authorization";
+
 /// Move every live subject key of the owner to `DestructionPending` inside the
 /// guarded transaction, and return the request of each in ascending epoch
 /// order.
 ///
 /// # Errors
 /// Fails closed with the staging refusal for an invalid owner, an owner with
-/// no live key, a pending request of another authorization, an absent registry
-/// or a failed write.
+/// no live key, an absent registry or a failed write, and with
+/// [`DESTROY_AUTHORIZATION_CONFLICT`] for a pending request of another
+/// authorization.
 pub fn begin_subject_destructions(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
     owner_id: &str,

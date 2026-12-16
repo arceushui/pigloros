@@ -69,6 +69,7 @@ use pos_store::owner_store_binding::{
 use pos_store::sqlite::owner_store_adapters::{
     begin_subject_destructions, complete_key_destruction, confirm_key_deletion,
     key_deletion_receipts, pending_key_destructions, record_key_deletion_started,
+    DESTROY_AUTHORIZATION_CONFLICT,
 };
 use pos_store::sqlite::subject_key_deletion::{
     SubjectKeyDeletionArtifactV1, SubjectKeyDeletionRowV1, SubjectKeyDeletionStateV1,
@@ -117,6 +118,10 @@ pub enum DestructionFailureV1 {
     /// this process.
     #[error("owner store context quarantined")]
     ContextQuarantined,
+    /// A destruction of the owner's key is already pending under another
+    /// authorization; the pass marked and destroyed nothing.
+    #[error("destruction pending under another authorization")]
+    AuthorizationConflict,
 }
 
 /// What one pass over the pending destructions did.
@@ -331,7 +336,17 @@ impl Stores<'_> {
         self.store
             .guarded(operation)
             .map_err(refusal)
-            .and_then(|ran| ran.or(Err(Step::Fail(RETRY_LATER))))
+            .and_then(|ran| ran.map_err(|error| Step::Fail(failure_of(&error))))
+    }
+}
+
+/// The failure of an operation that began and ended in `error`.
+fn failure_of(error: &CoreError) -> DestructionFailureV1 {
+    match error {
+        CoreError::Storage(message) if message == DESTROY_AUTHORIZATION_CONFLICT => {
+            DestructionFailureV1::AuthorizationConflict
+        }
+        _ => RETRY_LATER,
     }
 }
 

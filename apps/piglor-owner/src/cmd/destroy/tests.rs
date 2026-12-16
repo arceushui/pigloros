@@ -2,13 +2,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use pos_core::{Hash, KeyIdentityV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1};
+use pos_core::{
+    EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
+    KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
+};
+use pos_crypto::subject_key::subject_owner_id;
 use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 
 use super::*;
 use crate::command::Command;
 use crate::subject::Standing;
-use crate::test_support::{Installed, SoftEnv, TestResult};
+use crate::test_support::{open_attached, Installed, SoftEnv, TestResult};
 
 const PROMPT: &[u8] = b"Type the subject ID to confirm: ";
 const FENCE_INSERT: &str = "INSERT INTO erasure_fence_rows \
@@ -326,6 +330,41 @@ fn a_definite_failure_leaves_that_epoch_pending_and_a_rerun_finishes_it() -> Tes
     Ok(())
 }
 
+#[test]
+fn a_pending_destruction_of_another_authorization_is_refused_and_marks_nothing() -> TestResult {
+    let fixture = Installed::uninstalled()?;
+    let owner = OwnerIdV1::new(subject_owner_id(fixture.subject)?)?;
+    let foreign = KeyDestructionRequestV1::new(
+        KeyIdentityV1::new(owner, KeyRoleV1::SubjectDataEncryption, 1),
+        Hash::from_bytes([1; 32]),
+        Hash::from_bytes([9; 32]),
+    );
+    let mut store = open_attached(&fixture.store_path())?;
+    let mut registry = store.load_key_registry()?.ok_or("registry")?;
+    registry.register_key(KeyRegistrationV1::new(
+        foreign.identity,
+        foreign.expected_material_digest,
+        None,
+    ))?;
+    store.save_key_registry(&registry)?;
+    store.begin_key_registry_destruction(foreign)?;
+    drop(store);
+    fixture.install()?;
+    let signing = fs::read(fixture.state_leaf().join("owner-signing-key.v1"))?;
+
+    assert_eq!(destroy(&fixture), Err(CliError::DestructionConflict));
+
+    let pending: Vec<_> = registry_snapshot(&fixture)?
+        .pending_destruction_requests()
+        .collect();
+    assert_eq!(pending, vec![foreign]);
+    assert_eq!(
+        fs::read(fixture.state_leaf().join("owner-signing-key.v1"))?,
+        signing
+    );
+    Ok(())
+}
+
 fn identity(epoch: u64) -> KeyIdentityV1 {
     KeyIdentityV1::new(
         OwnerIdV1::from_static("subject:00000000000000000000000000000001"),
@@ -352,6 +391,10 @@ fn each_destruction_failure_maps_to_its_fixed_refusal() {
         (
             DestructionFailureV1::ContextQuarantined,
             CliError::StoreUnavailable,
+        ),
+        (
+            DestructionFailureV1::AuthorizationConflict,
+            CliError::DestructionConflict,
         ),
     ] {
         assert_eq!(refusal(failure), expected, "{failure:?}");

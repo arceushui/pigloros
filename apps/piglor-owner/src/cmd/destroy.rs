@@ -25,7 +25,9 @@ use crate::subject;
 /// `ErasureFenceUnreadable` for a fence row that cannot be read or parsed, the
 /// refusal of the confirmation, and then the first failure in epoch order:
 /// `DestructionFailed` for a definite one, `DestructionRetryLater` for one a
-/// later run can clear, and `StoreUnavailable` for a quarantined store. An
+/// later run can clear, `DestructionConflict` for a pending destruction of
+/// another authorization (nothing is marked), and `StoreUnavailable` for a
+/// quarantined store. An
 /// epoch that failed stays pending and a rerun finishes it.
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     Session::with(env, request, |env, session| {
@@ -75,6 +77,7 @@ const fn refusal(failure: DestructionFailureV1) -> CliError {
         | DestructionFailureV1::ArtifactInventoryUnrecognized => CliError::DestructionFailed,
         DestructionFailureV1::DestructionRetryLater => CliError::DestructionRetryLater,
         DestructionFailureV1::ContextQuarantined => CliError::StoreUnavailable,
+        DestructionFailureV1::AuthorizationConflict => CliError::DestructionConflict,
     }
 }
 

@@ -1297,6 +1297,10 @@ fn failures_print_their_fixed_text() {
         DestructionFailureV1::ContextQuarantined.to_string(),
         "owner store context quarantined"
     );
+    assert_eq!(
+        DestructionFailureV1::AuthorizationConflict.to_string(),
+        "destruction pending under another authorization"
+    );
 }
 
 fn two_epochs() -> TestResult<World> {
@@ -1348,6 +1352,32 @@ fn destroys_every_epoch_of_the_owner_in_ascending_order_and_no_other() -> TestRe
     world.expect_destroyed(1, 1)?;
     world.expect_destroyed(1, 2)?;
     assert!(pending_requests(&mut world)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_pending_request_of_another_authorization_is_a_conflict_that_marks_nothing() -> TestResult {
+    let foreign = KeyDestructionRequestV1::new(identity(1, 2)?, digest(2), digest(200));
+    let mut world = World::open(|store| {
+        let mut registry = store.load_key_registry()?.ok_or("no registry")?;
+        for (epoch, seed) in [(1, 1), (2, 2)] {
+            registry.register_key(KeyRegistrationV1::new(
+                identity(1, epoch)?,
+                digest(seed),
+                None,
+            ))?;
+        }
+        store.save_key_registry(&registry)?;
+        store.begin_key_registry_destruction(foreign)?;
+        Ok(())
+    })?;
+
+    assert_eq!(
+        destroy_owner_of(&mut world, 1)?,
+        Err(DestructionFailureV1::AuthorizationConflict)
+    );
+
+    assert_eq!(pending_requests(&mut world)?, vec![foreign]);
     Ok(())
 }
 

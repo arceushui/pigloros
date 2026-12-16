@@ -3,11 +3,12 @@
 //! `DestructionPending` in one transaction.
 
 use pos_core::{
-    error::CoreError, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistryStateV1, KeyRoleV1,
-    OwnerIdV1,
+    error::CoreError, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistryErrorV1,
+    KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
 };
 
 use super::{refusal, subject_owner};
+use crate::sqlite::owner_store_adapters::DESTROY_AUTHORIZATION_CONFLICT;
 use crate::sqlite::SqliteStore;
 
 /// The domain of the retry identity of one epoch's destruction.
@@ -47,6 +48,28 @@ fn live_requests(registry: &KeyRegistryStateV1, owner: OwnerIdV1) -> Vec<KeyDest
         .collect()
 }
 
+/// Begin the destruction of every request, refusing an empty set and telling
+/// a pending request of another authorization from any other refusal.
+fn mark_all(
+    registry: &mut KeyRegistryStateV1,
+    requests: &[KeyDestructionRequestV1],
+) -> Result<(), CoreError> {
+    if requests.is_empty() {
+        return Err(refusal());
+    }
+    requests.iter().try_for_each(|request| {
+        registry
+            .begin_key_destruction(*request)
+            .map(drop)
+            .map_err(|error| match error {
+                KeyRegistryErrorV1::DestructionAuthorizationMismatch => {
+                    CoreError::Storage(DESTROY_AUTHORIZATION_CONFLICT.to_owned())
+                }
+                _ => refusal(),
+            })
+    })
+}
+
 impl SqliteStore {
     /// Move every live `SubjectDataEncryption` key of `owner_id` to
     /// `DestructionPending` in one `BEGIN IMMEDIATE`, and return the request
@@ -58,9 +81,10 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Fails closed, with a fixed message, for an `owner_id` that is not a
-    /// subject owner, an owner with no live key, a pending request that
-    /// another authorization recorded, an absent or unreadable registry, a
-    /// stale inventory data version and a failed write. Nothing is marked
+    /// subject owner, an owner with no live key, an absent or unreadable registry, a
+    /// stale inventory data version and a failed write. A pending request that
+    /// another authorization recorded fails with
+    /// [`DESTROY_AUTHORIZATION_CONFLICT`]. Nothing is marked
     /// after a failure. A failed commit may carry an unknown outcome, which
     /// stays [`CoreError::StorageOutcomeUnknown`].
     pub fn begin_subject_key_destructions(
@@ -73,18 +97,7 @@ impl SqliteStore {
                     .available_subject_registry()
                     .and_then(|mut registry| {
                         let requests = live_requests(&registry, owner);
-                        (!requests.is_empty())
-                            .then_some(())
-                            .and_then(|()| {
-                                requests
-                                    .iter()
-                                    .try_for_each(|request| {
-                                        registry.begin_key_destruction(*request).map(drop)
-                                    })
-                                    .ok()
-                            })
-                            .ok_or_else(refusal)
-                            .map(|()| (registry, requests))
+                        mark_all(&mut registry, &requests).map(|()| (registry, requests))
                     })
                     .and_then(|(registry, requests)| {
                         store
@@ -251,7 +264,10 @@ mod tests {
         ))?;
         let before = pending(&store)?;
         assert_eq!(before.len(), 1);
-        assert_eq!(marked(&store, OWNER), refused());
+        assert_eq!(
+            marked(&store, OWNER),
+            Err(CoreError::Storage(DESTROY_AUTHORIZATION_CONFLICT.to_owned()).to_string())
+        );
         assert_eq!(pending(&store)?, before);
         Ok(())
     }

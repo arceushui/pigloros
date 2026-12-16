@@ -68,11 +68,14 @@ pub enum CliError {
     AlreadyEnrolled,
     /// A data key of the subject ended in a definite destruction failure.
     DestructionFailed,
+    /// A data key of the subject is pending destruction under another
+    /// authorization.
+    DestructionConflict,
 }
 
 impl CliError {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::MissingCommand,
         Self::UnknownCommand,
         Self::MissingArgument,
@@ -103,10 +106,11 @@ impl CliError {
         Self::ConfirmationMismatch,
         Self::AlreadyEnrolled,
         Self::DestructionFailed,
+        Self::DestructionConflict,
     ];
 
     /// The fixed text of each kind, in declaration order.
-    const TEXTS: [&str; 30] = [
+    const TEXTS: [&str; 31] = [
         "missing command",
         "unknown command",
         "missing argument",
@@ -137,6 +141,7 @@ impl CliError {
         "confirmation mismatch",
         "already enrolled",
         "destruction failed",
+        "destruction pending under another authorization",
     ];
 
     /// The fixed text after `error: `.
@@ -250,6 +255,7 @@ mod tests {
             CliError::ConfirmationMismatch => (27, 1),
             CliError::AlreadyEnrolled => (28, 1),
             CliError::DestructionFailed => (29, 1),
+            CliError::DestructionConflict => (30, 1),
         }
     }
 
@@ -311,6 +317,7 @@ mod tests {
             "confirmation mismatch",
             "already enrolled",
             "destruction failed",
+            "destruction pending under another authorization",
         ];
         for (kind, text) in CliError::ALL.iter().zip(expected_texts) {
             assert_eq!(kind.text(), text);
@@ -319,7 +326,7 @@ mod tests {
 
     #[test]
     fn all_lists_every_kind_once_in_order() {
-        assert_eq!(CliError::ALL.len(), 30);
+        assert_eq!(CliError::ALL.len(), 31);
         for (position, kind) in CliError::ALL.iter().enumerate() {
             assert_eq!(expected(*kind).0, position);
             assert_eq!(*kind as usize, position);
