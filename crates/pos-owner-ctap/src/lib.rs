@@ -9,8 +9,8 @@
 //! (`tty::TtyPrompt`) and the process hardening (`hardening::harden_process`) are slice S2
 //! (Redmine #1476): safe Rust over `rustix`, with the U-tier uhid job as their hosted evidence.
 //!
-//! The whole crate is `forbid(unsafe_code)` through the workspace lints, and stays behind
-//! `test-support` until the Linux activation (Redmine #1438). `soft::SoftAuthenticator` and
+//! The whole crate is `forbid(unsafe_code)` through the workspace lints. Each module stays behind
+//! `test-support` until the Linux activation; `soft::SoftAuthenticator` and
 //! `memory::MemoryHid` are the in-process authenticator and device of the P-tier tests.
 
 #[cfg(any(test, feature = "test-support"))]
