@@ -1,4 +1,4 @@
-//! Public-interface tests for ADR-064 counterfactual dependency-graph validation.
+//! Public-interface tests for counterfactual dependency-graph validation.
 #![cfg(target_os = "linux")]
 
 use pos_conformance::counterfactual::dependency::{
