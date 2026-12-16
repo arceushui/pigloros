@@ -1,8 +1,3 @@
-//! Real imported ancestry through Runtime's public protected validation seam.
-//!
-//! The outer fence may inspect ordinary ancestry metadata. Depth assertions
-//! concern the bounded native validation walk, not all reads by that fence.
-
 mod deadline;
 mod repeat;
 
@@ -180,8 +175,6 @@ fn imported_memory_runtime_checks_effective_depth_before_deep_ancestor() -> Fall
             Vec::new(),
         )?;
         let mut reads = host.read_sender()?;
-        // The installed owner, not a caller-forged Runtime value, mints the
-        // complete [leaf,parent,root] classification and both real imports.
         let capability = reads.admit_world_replay(&closure, &requested)?;
         let mut clock = ScriptedGuardMonotonicSourceV1::new([Duration::from_millis(1)]);
         let g0 = clock.mark();
@@ -197,8 +190,6 @@ fn imported_memory_runtime_checks_effective_depth_before_deep_ancestor() -> Fall
                         result.as_ref().map(|_| ()),
                         Err(&ErasureHostErrorV1::AdapterFailure)
                     );
-                    // Two empty Fork carriers each cost metadata49 + visitedID16
-                    // + parentID16. Refusal precedes the root carrier/cursors.
                     assert_eq!(
                         limits.max_native_bytes() - budget.remaining_native_bytes(),
                         2 * (49 + 16 + 16)

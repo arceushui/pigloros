@@ -46,6 +46,18 @@ impl<T: EventStore + ?Sized> CounterfactualEventReadPortV1 for T {
     }
 }
 
+/// The read that resolves the bytes of an Intervention value by its digest.
+///
+/// It carries no write and no way to enumerate the values a host holds.
+pub trait CounterfactualInterventionValueReadPortV1 {
+    /// The canonical value bytes whose digest is `value_digest`; `Ok(None)`
+    /// when the host holds none.
+    ///
+    /// # Errors
+    /// Returns the host's error when the read itself fails.
+    fn value_bytes(&self, value_digest: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError>;
+}
+
 /// Return one Timeline's Fork ancestry over the read port, nearest first.
 ///
 /// It follows [`TimelineMeta::fork_point`] parents from `timeline` to a root,
@@ -269,6 +281,22 @@ mod tests {
     fn the_read_port_returns_what_the_sqlite_store_returns() -> TestResult {
         let (store, timeline) = seeded(SqliteStore::open_in_memory()?)?;
         assert_forwards(&store, timeline);
+        Ok(())
+    }
+
+    struct OneValue([u8; 32], Vec<u8>);
+
+    impl CounterfactualInterventionValueReadPortV1 for OneValue {
+        fn value_bytes(&self, value_digest: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
+            Ok((*value_digest == self.0).then(|| self.1.clone()))
+        }
+    }
+
+    #[test]
+    fn the_value_read_port_is_callable_as_an_object() -> TestResult {
+        let port: &dyn CounterfactualInterventionValueReadPortV1 = &OneValue([4; 32], vec![9, 1]);
+        assert_eq!(port.value_bytes(&[4; 32])?, Some(vec![9, 1]));
+        assert_eq!(port.value_bytes(&[5; 32])?, None);
         Ok(())
     }
 }

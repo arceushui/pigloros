@@ -1,16 +1,3 @@
-//! The virtual FIDO device of the ADR-110 E20 U-tier (Redmine #1476).
-//!
-//! It creates `--devices` kernel `uhid` devices with the FIDO report descriptor (usage page
-//! `0xF1D0`, usage `0x01`), each backed by a `SoftAuthenticator` with the PIN `--pin` behind a
-//! `MemoryHid`, and then serves them: every 64-byte output report the kernel hands over is fed
-//! to the in-memory CTAPHID device, and every reply report goes back as an input report. After
-//! the devices exist it creates the `--ready` file, and it serves until the `--stop` file exists.
-//! Closing the devices on exit destroys them, so a test can also unplug a device by creating the
-//! stop file. Only the setup that runs this binary uses `sudo` (`/dev/uhid` is root only).
-//!
-//! It is test support and never deployable. A kernel without the `uhid` module refuses it, and
-//! on a platform other than Linux it does nothing.
-
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
@@ -48,8 +35,6 @@ const DESCRIPTOR_OFFSET: usize = EVENT_BYTES - DATA_MAX;
 #[cfg(target_os = "linux")]
 const REPORT_BYTES: usize = 64;
 
-/// The CTAPHID report descriptor: one 64-byte input and one 64-byte output report on usage page
-/// `0xF1D0`, usage `0x01`.
 #[cfg(target_os = "linux")]
 const FIDO_DESCRIPTOR: [u8; 34] = [
     0x06, 0xd0, 0xf1, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x20, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
@@ -99,7 +84,6 @@ fn options() -> Result<Options, String> {
     })
 }
 
-/// A `UHID_CREATE2` event for the virtual device number `index`.
 #[cfg(target_os = "linux")]
 fn create2(index: usize) -> Vec<u8> {
     let mut event = vec![0; EVENT_BYTES];
@@ -116,7 +100,6 @@ fn create2(index: usize) -> Vec<u8> {
     event
 }
 
-/// A `UHID_INPUT2` event carrying one input `report`.
 #[cfg(target_os = "linux")]
 fn input2(report: &[u8; REPORT_BYTES]) -> Vec<u8> {
     let mut event = vec![0; EVENT_BYTES];
@@ -135,8 +118,6 @@ fn send(device: &Virtual, event: &[u8]) -> Result<(), String> {
     }
 }
 
-/// Feed one kernel event to the device. Only `UHID_OUTPUT` carries a CTAPHID report: the hidraw
-/// write is the report ID byte `0` and the 64-byte report.
 #[cfg(target_os = "linux")]
 fn serve(device: &mut Virtual, event: &[u8]) -> Result<(), String> {
     if event[..4] != UHID_OUTPUT.to_le_bytes() {

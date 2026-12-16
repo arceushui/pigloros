@@ -4662,6 +4662,23 @@ impl PluginRegistry {
         self.plugins.values().filter(|e| e.driver.is_some()).count()
     }
 
+    /// The Intervention targets the registered Drivers declared at
+    /// registration, in registration order, each distinct target once.
+    #[must_use]
+    pub fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        let mut targets: Vec<InterventionTargetV1> = Vec::new();
+        for target in self
+            .plugins
+            .values()
+            .flat_map(|entry| &entry.event_observation.intervention_targets)
+        {
+            if !targets.contains(target) {
+                targets.push(target.clone());
+            }
+        }
+        targets
+    }
+
     /// Step all plugins that have a driver, collecting their event drafts.
     ///
     /// Calls `driver.step(timeline, observations)` on each plugin that registered a driver.

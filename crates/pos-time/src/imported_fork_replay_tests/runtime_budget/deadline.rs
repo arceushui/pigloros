@@ -1,5 +1,3 @@
-//! One original epoch survives complete A/B/A/B imported validations.
-
 use super::super::fixture::{pin_policy, Fallible, Shape, Spec, World};
 use super::ImportedRuntimeVerifier;
 use pos_core::{
@@ -158,8 +156,6 @@ fn probe(
     good_marks: usize,
     bad_mark: Duration,
 ) -> Fallible<(usize, usize)> {
-    // g0 and budget construction see zero. Accepted marks then advance to
-    // 500ms, so expiry at 1200ms distinguishes original g0 from a phase reset.
     let mut clock = ScriptedGuardMonotonicSourceV1::new(
         [Duration::ZERO; 2]
             .into_iter()
@@ -228,8 +224,6 @@ fn deadline_case(bad_mark: Duration) -> Fallible<()> {
     let mut pair = imported_pair(limits)?;
     let (mut lower, mut upper) = (1, 65_536);
     assert_eq!(probe(&mut pair, limits, lower, bad_mark)?, (0, 0));
-    // This positive control proves all four real validations and enough
-    // non-time resources; an early empty/ordinary bypass cannot count.
     assert_eq!(probe(&mut pair, limits, upper, bad_mark)?.0, 4);
     for _ in 0..16 {
         if upper - lower == 1 {
@@ -245,9 +239,6 @@ fn deadline_case(bad_mark: Duration) -> Fallible<()> {
     assert_eq!(upper - lower, 1);
     let (complete, fourth_call_bytes) = probe(&mut pair, limits, upper, bad_mark)?;
     assert_eq!(complete, 3);
-    // Two Fork metadata/visited/parent carriers cost 2*(49+16+16).
-    // Root metadata/visited adds 25+16: 203 before its four 8-byte cursors.
-    // Only 211/219/227 is strictly inside actual ancestor Event visibility.
     assert!(fourth_call_bytes > 203 && fourth_call_bytes < 235);
     Ok(())
 }
