@@ -1,6 +1,3 @@
-//! Fork-comparison: install both arms of two timelines that share a common
-//! ancestor and report the entities whose State differs.
-
 use pos_core::staged_install::PreparedInstallPairV1;
 use pos_core::store::SeqRange;
 use pos_core::trusted_clock::{ReleaseGuardV1, StagedProtectedOutputV1};
@@ -12,40 +9,16 @@ use pos_state::{ProjectionRegistry, RevokedSubjectsV1};
 
 use crate::{ProtectedFoldV1, ProtectedReleaseV1};
 
-/// The State-only result of comparing two diverged timelines.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ForkDiff {
-    /// Seq of the common ancestor (the fork point).
     pub fork_seq: Seq,
-    /// `EntityId`s whose installed State differs between A and B, over the
-    /// union of entity IDs in both, sorted by raw `EntityId` bytes.
     pub diverged_entities: Vec<EntityId>,
 }
 
-/// Compare two timelines that share a common ancestor at `fork_seq`.
-///
-/// `fork_seq` is the last sequence number the two timelines share.
-///
-/// `registry_a` and `registry_b` are separate [`ProjectionRegistry`] instances —
-/// one per fork arm — so that each arm's reducers accumulate state in isolation
-/// and plugins on different forks never clobber each other's keys.
-///
-/// Steps, inside `release`'s guard and both Timelines' fences:
-/// 1. Verify and read both complete histories, and check the shared prefix.
-/// 2. Fold each history on the staged executor for its arm's consumers.
-/// 3. Re-verify both, then prepare both installs as one pair and hand them
-///    over under one checked handoff token: both arms install or neither.
-/// 4. Report the entities whose installed State differs. No Event is
-///    returned.
-///
 /// # Errors
-/// Fails closed when protected-use authorization, native evidence, read
-/// bounds, the staged folds, the install checks, the handoff or final
-/// rechecks are unavailable. Host errors are mapped to
-/// [`CoreError::ArtifactUnavailable`], [`CoreError::ErasureAccessFrozen`], or
-/// [`CoreError::ErasureContainmentUnavailable`]. Neither registry changes,
-/// except that each arm forgets the revoked subjects of its own range when
-/// that range was read and verified.
+/// Returns [`CoreError::ArtifactUnavailable`], [`CoreError::ErasureAccessFrozen`],
+/// or [`CoreError::ErasureContainmentUnavailable`] if authorization, reads,
+/// folds, install checks, or handoff fail.
 pub fn compare(
     sender: &mut ErasureReadSenderV1<'_>,
     timelines: [TimelineId; 2],
@@ -128,8 +101,6 @@ pub fn compare(
     crate::forget_on_failure(result, registry_b, revoked_b.as_ref())
 }
 
-/// Select both immutable policies, including equal operation ceilings, before
-/// any native read or either arm's initial admission.
 fn prepare_comparison_reads(
     sender: &mut ErasureReadSenderV1<'_>,
     closures: [&WorldReplayClosureV1; 2],
@@ -148,14 +119,11 @@ fn prepare_comparison_reads(
     Ok([a, b])
 }
 
-/// Refuse a quarantined staged executor, then a Fork point with no
-/// successor, then validate both intents before either profile is selected.
 fn comparison_intents(
     timelines: [TimelineId; 2],
     fork_seq: Seq,
     registries: [&ProjectionRegistry; 2],
 ) -> Result<[pos_runtime::WorldReplayReadIntentV1; 2], CoreError> {
-    // The quarantine check comes first, as in Replay.
     pos_runtime::require_staged_release().map_err(crate::unavailable)?;
     if fork_seq.as_u64() == u64::MAX {
         return Err(CoreError::ArtifactUnavailable);
@@ -172,7 +140,6 @@ fn comparison_intents(
     intent(timelines[0], registry_a).and_then(|a| intent(timelines[1], registry_b).map(|b| [a, b]))
 }
 
-/// One protected Compare request.
 struct CompareRequestV1<'r> {
     timelines: [TimelineId; 2],
     fork_seq: Seq,
@@ -180,15 +147,11 @@ struct CompareRequestV1<'r> {
     folds: [&'r ProtectedFoldV1<'r>; 2],
 }
 
-/// Both arms' prepared install and their diverged entities.
 type PreparedComparisonV1<'t> = (
     StagedProtectedOutputV1<PreparedInstallPairV1<'t, 't>>,
     Vec<EntityId>,
 );
 
-/// Bind, verify, read, fold and re-verify both arms inside their fences,
-/// check the handoff reserve, compute the diverged entities, and prepare
-/// both installs as one pair.
 fn prepare_comparison<'t>(
     sender: &mut ErasureReadSenderV1<'_>,
     request: &CompareRequestV1<'_>,
@@ -243,7 +206,6 @@ fn prepare_comparison<'t>(
         .map_err(crate::unavailable)
 }
 
-/// Bind both observed uses in A-then-B order before verifying either artifact.
 fn comparison_uses(
     sender: &mut ErasureReadSenderV1<'_>,
     prepared: [&pos_runtime::PreparedWorldReplayReadV1; 2],
@@ -258,7 +220,6 @@ fn comparison_uses(
         .map_err(crate::host_error_to_core)
 }
 
-/// Both initial and final native proofs consume one shared ledger, A then B.
 fn validate_comparison_forks(
     sender: &mut ErasureReadSenderV1<'_>,
     verified: &[pos_runtime::VerifiedWorldReplayV1; 2],
@@ -273,7 +234,6 @@ fn validate_comparison_forks(
         .map_err(crate::host_error_to_core)
 }
 
-/// Preserve each arm's revocation marker even if reading the later arm fails.
 fn read_comparison_histories(
     sender: &mut ErasureReadSenderV1<'_>,
     verified: &[pos_runtime::VerifiedWorldReplayV1; 2],
@@ -292,7 +252,6 @@ fn read_comparison_histories(
     require_shared_fork(fork_seq, &a, &b).map(|()| [a, b])
 }
 
-/// Recheck both complete authorizations and native proofs before pair handoff.
 fn revalidate_comparison(
     sender: &mut ErasureReadSenderV1<'_>,
     prepared: [&pos_runtime::PreparedWorldReplayReadV1; 2],
@@ -336,8 +295,6 @@ fn require_comparison_artifacts(
         })
 }
 
-/// Require both complete histories to share exactly the prefix through
-/// `fork_seq` and to diverge after it.
 fn require_shared_fork(
     fork_seq: Seq,
     events_a: &[Event],
@@ -393,9 +350,6 @@ pub mod tests {
         Arc, Mutex,
     };
 
-    /// Exercise only the saved-evidence barrier under a real owning interval.
-    /// The corrupted saved vector is an impossible internal state, not a
-    /// concurrent mutation of the protected native authority.
     pub(crate) fn assert_saved_native_evidence_refused(
         sender: &mut ErasureReadSenderV1<'_>,
         requirements: [pos_store::ForkReplayRequirementV1; 2],
@@ -444,8 +398,6 @@ pub mod tests {
                         assert_eq!(arm.len(), 1);
                         assert_eq!(arm[0].requirement(), expected);
                     }
-                    // Prove the unmodified saved evidence passes before faulting
-                    // either arm; all reads keep the original shared budget.
                     revalidate_comparison(
                         sender,
                         preparations,
@@ -485,8 +437,6 @@ pub mod tests {
         ));
         Ok(())
     }
-
-    // ── helpers ──────────────────────────────────────────────────────────────
 
     struct CountReducer;
 
@@ -676,8 +626,6 @@ pub mod tests {
         })
     }
 
-    /// Forks of one parent: `shared` Events, then `extra_a` and `extra_b`
-    /// Events on each fork, all for `entities` in turn.
     fn forked(
         host: &mut ErasureExecutionHostV1,
         entities: &[EntityId],
@@ -706,8 +654,6 @@ pub mod tests {
         }
         (fork_a.id(), fork_b.id(), fork_seq)
     }
-
-    // ── tests ─────────────────────────────────────────────────────────────────
 
     #[test]
     fn public_compare_rejects_either_empty_consumer_selection() {
@@ -875,8 +821,6 @@ pub mod tests {
         );
     }
 
-    /// Both arms install under one handoff and the diff has only `fork_seq`
-    /// and the diverged entities, sorted by raw bytes.
     #[test]
     fn public_compare_uses_an_installed_world_verifier() {
         let fixture = count_fixture();
@@ -933,7 +877,6 @@ pub mod tests {
         assert_eq!(count_for(&registry_a, fork_a, entities[0]), 3);
     }
 
-    /// When one arm cannot be prepared, neither arm is installed.
     #[test]
     fn public_compare_installs_neither_arm_when_one_cannot_be_prepared() {
         let fixture = count_fixture();
@@ -964,9 +907,6 @@ pub mod tests {
         assert_eq!(count_for(&registry_b, fork_b, entity), 0);
     }
 
-    /// A handoff refused after both arms were prepared installs neither arm
-    /// and runs P2 after the handoff's own rollback; an on-time teardown
-    /// reports no late signal.
     #[test]
     fn public_compare_runs_p2_when_the_handoff_is_refused() {
         let fixture = count_fixture();
@@ -999,9 +939,6 @@ pub mod tests {
         assert_eq!(health.guard_release_late(), None);
     }
 
-    /// Arms folded for different consumer sets cannot be compared slot by
-    /// slot: the diff fails closed and neither arm is installed, even though
-    /// each arm alone would install.
     #[test]
     fn public_compare_refuses_arms_with_different_consumer_sets() {
         let fixture = count_fixture();
@@ -1070,8 +1007,6 @@ pub mod tests {
 
     #[test]
     fn public_compare_rolls_back_when_final_read_bounds_change() {
-        // Final A refuses before final B is called; a separate case keeps A
-        // valid and proves that final B also refuses without installing either.
         for unchanged_calls in [2, 3] {
             let fixture = count_fixture();
             let verifier = Arc::new(ChangeFinalBounds {
