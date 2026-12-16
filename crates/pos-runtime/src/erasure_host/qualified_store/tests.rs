@@ -108,6 +108,7 @@ fn a_host_over_the_view_serves_its_seams_and_closes() -> TestResult {
         .ok_or("the view carries a journal")?;
     assert_eq!(journal.verify(generation, &mut no_sleep), Ok(()));
     host.close().map_err(|_| "close")?;
+    release_retired_roots_in(fixture.directory.path());
     let (view, _) = fixture.view()?;
     let host = open(view)?;
     assert_eq!(host.status(), ErasureHostStatusV1::Ready);
