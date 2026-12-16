@@ -1,7 +1,3 @@
-//! Independent complete `SQLite` Replay/Replay-at/Compare totals.
-//!
-//! Neither a native cost helper nor a measured ledger supplies these units.
-
 mod compare;
 
 use super::super::{
@@ -37,8 +33,6 @@ fn registry_bytes(world: &World) -> Fallible<usize> {
         .ok_or("live private digest")?;
     let mut expected = KeyRegistryStateV1::new();
     expected.register_key(KeyRegistrationV1::new(identity, material, Some(public_key)))?;
-    // Whole-value equality also guards every otherwise-private map, including
-    // empty tombstones/pending requests and exactly one active/high-water key.
     assert_eq!(world.registry, expected);
     assert!(world
         .registry
@@ -54,7 +48,7 @@ fn registry_bytes(world: &World) -> Fallible<usize> {
     // identity=61, active-scope tuple=40, record=187; top map header plus
     // records/active/tombstones/highest_epoch/pending_destructions/version:
     // 1 + 257 + 109 + 12 + 56 + 22 + 9 = 466. No generic encoder is added.
-    // ADR-116 native copies: I=2n+1+8, S=2n+1, D=64; 3I+2S+2D+8+1+4n+44.
+    // Native copies: I=2n+1+8, S=2n+1, D=64; 3I+2S+2D+8+1+4n+44.
     let owner = identity.owner_id.as_str().len();
     let identity = 2 * owner + 1 + 8;
     let scope = 2 * owner + 1;
@@ -78,8 +72,6 @@ fn final_chain_bytes(world: &World, child_index: usize) -> Fallible<usize> {
         assert_eq!(event.signature_identity, Some(world.anchors[0].0));
         let origin = event.origin.ok_or("root Event origin")?;
         assert_eq!(origin.origin_timeline_id, world.root);
-        // Successful SQLite getters: id/entity/kind/payload/hash/signature/
-        // signing owner/origin Timeline. Final hash input copies id/payload.
         bytes += event.id.to_string().len()
             + event.entity.to_string().len()
             + event.event_type.as_str().len()
@@ -91,8 +83,6 @@ fn final_chain_bytes(world: &World, child_index: usize) -> Fallible<usize> {
             + event.id.to_string().len()
             + event.payload.len();
     }
-    // Root/child metadata: query keys, visited IDs, retained ID/head/cut and
-    // the child's parent String; then one Event-cursor key per segment.
     Ok(bytes + (26 + 2 * 16 + 8) + (26 + 2 * 16 + 2 * 8 + 26) + 2 * 26)
 }
 
@@ -126,8 +116,6 @@ fn authority_bytes(
     let outer = signed.to_canonical_cbor().len();
     let manifest = signed.manifest_bytes().len();
     let artifact = closure.publication_artifact().to_canonical_cbor().len();
-    // Publication probe/fetch/decode: binding raw/equality/native encoding,
-    // imported/local FPO buffers and copies, signed artifact nested buffers.
     let publication = 26
         + 3 * binding
         + imported_operation
@@ -143,8 +131,6 @@ fn authority_bytes(
     let fork = closure.fork_admission();
     let local_fork = ForkAdmissionRecordV1::new(fork.fields().clone())?;
     let issuer = &admission.input().issuer;
-    // One admission selection: local/imported query keys; FAR raw/equality/
-    // accepted/native buffers and local projections; IFA/FAI nested buffers.
     let admitted = 2 * 26
         + 5 * fork.to_canonical_cbor().len()
         + 2 * local_fork.to_canonical_cbor().len()
@@ -154,10 +140,6 @@ fn authority_bytes(
         + issuer.issuer_id().len();
     let key = &built.envelope.unsigned().input().key_record;
     let retained_key = 3 * key.to_canonical_cbor().len() + key.identity().owner_id.as_str().len();
-    // Two full admission selections; absent classifier key; five actual empty
-    // suffix keys; signed/repro/binding copies; receipt/projection/origin;
-    // absent local key fields; registry; final chain; evidence projection,
-    // separately retained origin, imported FPO and two digest copies.
     Ok(publication
         + 2 * admitted
         + retained_key
@@ -196,23 +178,15 @@ fn whole_sqlite_budget(
     child_index: usize,
     folded_events: usize,
 ) -> Fallible<(usize, usize, usize)> {
-    // Selected child/root walk 284, explicit root walk 125, Runtime link 24.
     let lineage_bytes = 284 + 125 + 24;
     let bytes = 2
         * (authority_bytes(fixture.world, fixture.built, fixture.admission, child_index)?
             + lineage_bytes)
-        // Owning fence: native child/root284 + root125, gate IDs32 and
-        // parent16. Two head calls each return an additional Seq8. Event
-        // H/M repeats284; the one selected root segment reuses one key26.
-        + (284 + 125 + 32 + 16) + 2 * (284 + 8) + 284 + 26
-        // Raw signed row208 = IDs52 + P6+T16 + hash32 + sig64 + owner12
-        // + origin26; ER also retains a cursor8 per selected Event.
+        + (284 + 125 + 32 + 16)
+        + 2 * (284 + 8)
+        + 284
+        + 26
         + folded_events * (208 + 8);
-    // Per validation: lineage 12 freshness/metadata + 8 Event rows; authority
-    // publication6 + FAR/IFA6 + key2 + suffix11 + final chain14 + registry2
-    // + absent local-key lookup1. Visits: lineage3 + suffix1 + chain2.
-    // Interval setup's actual PRAGMA row is added ONCE by the operation,
-    // not per arm: Compare adds two arm values then that one setup row.
     let rows =
         2 * (12 + 8 + 6 + 6 + 2 + 11 + 14 + 2 + 1) + 20 + 2 * 12 + 12 + 2 + 2 * folded_events;
     let visits = 2 * (3 + 1 + 2) + 3 + 3 * 2;
@@ -292,8 +266,6 @@ fn sqlite_replay_case(
         ErasureCoordinatorCompositionV1::closed().with_world_replay_verifier(verifier.clone());
     let recovery = ErasureRecoveryLimitsV1::compiled_maximum();
     let host = if access == SqliteReplayAccess::ReadOnly {
-        // The populated schema and empty erasure inventory support direct RO
-        // recovery. No preceding writable Runtime host is needed.
         ErasureExecutionHostV1::open_read_only_with_authority(&path, &composition, recovery)?
     } else {
         ErasureExecutionHostV1::open_with_authority(
@@ -312,8 +284,6 @@ fn sqlite_replay_budget_cases(access: SqliteReplayAccess, cut: Option<Seq>) -> F
     assert_eq!(world.children.len(), 1);
     let built = world.build(&Spec::default())?;
     let admission = ImportedForkAttributionAdmissionV1::from_envelope(&built.envelope, 1)?;
-    // Only the staged fold follows the cut. Both validations still read the
-    // complete four-Event signed publication, including its inherited prefix.
     let folded_events = usize::try_from(cut.unwrap_or(Seq::from_u64(4)).as_u64())?;
     let fixture = SqliteReplayFixture {
         world: &world,
@@ -402,8 +372,6 @@ fn unrelated_valid_forks_preserve_replay_and_replay_at_exact_budgets() -> Fallib
                 admission: &admission,
                 unrelated: &unrelated,
             };
-            // The existing independent whole-operation oracle is unchanged:
-            // foreign Events/EOR/FIA must add no visits, rows or native copies.
             let folded = usize::try_from(cut.unwrap_or(Seq::from_u64(4)).as_u64())?;
             let (bytes, arm_rows, visits) = whole_sqlite_budget(&fixture, 0, folded)?;
             let rows = arm_rows + 1;

@@ -1,5 +1,3 @@
-//! A finite Event allowance is distinct from the complete authority budget.
-
 use super::super::{
     fixture::{Built, Fallible, Port, Shape, Spec, World},
     Fault, ImportedVerifier,
@@ -121,8 +119,6 @@ fn install<S: Port>(
     }))
 }
 
-/// Retain the directory/idle keeper until the owned host has been consumed.
-/// Direct RO recovery is never preceded by a writable Runtime host.
 fn with_host(
     access: Access,
     world: &World,
@@ -256,8 +252,6 @@ fn imported_event_allowance_refuses_full_replay_but_admits_its_exact_cut() -> Fa
                         );
                     }
                 } else {
-                    // Complete imported authority is valid; the requested
-                    // Event count exceeds the owner's finite allowance.
                     assert_eq!(
                         result.map_err(|error| error.to_string()),
                         Err(CoreError::ArtifactUnavailable.to_string()),
@@ -355,8 +349,6 @@ fn imported_compare_preserves_both_states_when_either_event_allowance_is_short()
                         }
                     }
                 } else {
-                    // Both native classifications were accepted. Refusal is
-                    // the first or second complete Event read, before folding.
                     assert_eq!(
                         result.map(|_| ()).map_err(|error| error.to_string()),
                         Err(CoreError::ArtifactUnavailable.to_string()),

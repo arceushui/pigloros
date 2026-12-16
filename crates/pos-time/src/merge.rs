@@ -1,5 +1,3 @@
-//! Conflict-free (and strategy-guided) merge for divergent timelines.
-
 use std::collections::HashSet;
 
 use pos_core::{
@@ -7,37 +5,25 @@ use pos_core::{
     CoreError, EntityId, Event, Seq, Timeline, TimelineId,
 };
 
-/// Specification for how to merge two divergent timelines.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MergeSpec {
-    /// The common base timeline (the original before forking).
     pub base: TimelineId,
-    /// First divergent fork.
     pub fork_a: TimelineId,
-    /// Second divergent fork.
     pub fork_b: TimelineId,
-    /// The seq at which the two forks diverged from the base.
     pub fork_seq: Seq,
-    /// How conflicts should be resolved.
     pub strategy: MergeStrategy,
 }
 
-/// Strategy for resolving conflicts when merging divergent timelines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MergeStrategy {
-    /// Accept both sides only when entity sets are disjoint; error otherwise.
     DisjointCrdt,
-    /// On overlapping entities, keep fork A's post-fork events and drop B's.
     PreferA,
-    /// On overlapping entities, keep fork B's post-fork events and drop A's.
     PreferB,
 }
 
 impl MergeStrategy {
-    /// Parse a CLI/strategy name (`disjoint`, `prefer-a`, `prefer-b`).
-    ///
     /// # Errors
-    /// Returns an error string if the name is not recognized.
+    /// Returns an error string if `name` is not a recognized strategy.
     pub fn parse(name: &str) -> Result<Self, String> {
         match name.to_ascii_lowercase().as_str() {
             "disjoint" | "disjoint-crdt" | "disjoint_crdt" => Ok(Self::DisjointCrdt),
@@ -50,38 +36,22 @@ impl MergeStrategy {
     }
 }
 
-/// A conflict that could not be auto-resolved.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MergeConflict {
-    /// The entity whose state conflicts.
     pub entity: EntityId,
-    /// Events from fork A that touch this entity after the fork point.
     pub in_a: Vec<Event>,
-    /// Events from fork B that touch this entity after the fork point.
     pub in_b: Vec<Event>,
 }
 
-/// Structured merge outcome (ADR-008 contract type).
-///
-/// The live [`merge`] / [`merge_with_strategy`] APIs currently return
-/// `Result<Timeline, CoreError>` and map disjoint conflicts to
-/// [`CoreError::Storage`]. This enum remains for callers/tests that want an
-/// explicit clean-vs-conflicts shape without going through the store.
 #[derive(Clone, Debug)]
 pub enum MergeResult {
-    /// Clean merge — all events from both sides applied.
     Clean(Vec<Event>),
-    /// Partial merge with unresolved conflicts.
     Conflicts(Vec<MergeConflict>),
 }
 
-/// Merge two divergent timelines using [`MergeStrategy::DisjointCrdt`].
-///
-/// Convenience wrapper around [`merge_with_strategy`].
-///
 /// # Errors
-/// Returns [`CoreError::Storage`] if there are overlapping entities or store I/O fails.
-/// Returns [`CoreError::TimelineNotFound`] if either timeline does not exist.
+/// Returns [`CoreError::Storage`] on conflict or store I/O failure, or
+/// [`CoreError::TimelineNotFound`] if either timeline does not exist.
 pub fn merge(
     store: &mut dyn EventStore,
     timeline_a: TimelineId,
@@ -99,19 +69,9 @@ pub fn merge(
     )
 }
 
-/// Merge two divergent timelines according to `strategy`.
-///
-/// # Algorithm
-/// 1. Read events from each timeline with seq > `fork_seq`
-/// 2. Apply strategy:
-///    - [`MergeStrategy::DisjointCrdt`]: error if any entity appears in both arms
-///    - [`MergeStrategy::PreferA`]: drop B events for overlapping entities
-///    - [`MergeStrategy::PreferB`]: drop A events for overlapping entities
-/// 3. Fork the parent at `fork_seq`, append surviving events sorted by `wall_time`
-///
 /// # Errors
-/// Returns [`CoreError::Storage`] on conflict ([`MergeStrategy::DisjointCrdt`]) or store I/O failure.
-/// Returns [`CoreError::TimelineNotFound`] if either timeline does not exist.
+/// Returns [`CoreError::Storage`] on conflict or store I/O failure, or
+/// [`CoreError::TimelineNotFound`] if either timeline does not exist.
 pub fn merge_with_strategy(
     store: &mut dyn EventStore,
     timeline_a: TimelineId,
@@ -217,11 +177,6 @@ fn merge_result_timeline(store: &dyn EventStore, id: TimelineId) -> Result<Timel
         .ok_or(CoreError::TimelineNotFound(id))
 }
 
-/// Check if two divergent timelines can be merged without conflicts.
-///
-/// Returns `Ok(true)` if no entity appears in both post-fork arms,
-/// `Ok(false)` if there are overlapping entities.
-///
 /// # Errors
 /// Returns [`CoreError`] if either timeline does not exist or store I/O fails.
 pub fn can_merge_conflict_free(
@@ -297,7 +252,6 @@ mod tests {
         Append,
     }
 
-    /// Minimal store that succeeds until a configured operation is invoked.
     struct FailStore {
         inner: MemoryStore,
         fail_on: Option<FailOp>,
