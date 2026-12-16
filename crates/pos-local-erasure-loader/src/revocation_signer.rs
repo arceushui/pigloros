@@ -1,4 +1,9 @@
 //! The Gateway revocation signer, loaded from a protected credential.
+//!
+//! The credential is named `pigloros.gateway-revocation-signer` and holds a raw 32-byte
+//! Ed25519 seed. It belongs to the Gateway serve credential directory, whose exact name set
+//! the caller opens. The registered identity must be the active, undestroyed signing key of
+//! the store registry for exactly that seed, so a higher active epoch refuses the load.
 
 use pos_core::{EventStore, KeyIdentityV1};
 use pos_runtime::{GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1};
@@ -58,7 +63,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
-    use pos_core::{KeyRegistrationV1, KeyRegistryErrorV1, KeyRegistryStateV1, KeyRoleV1};
+    use pos_core::{
+        deletion_receipt, KeyDestructionRequestV1, KeyRegistrationV1, KeyRegistryErrorV1,
+        KeyRegistryStateV1, KeyRoleV1,
+    };
     use pos_crypto::key_roles::SigningKeyMaterial;
     use pos_store::sqlite::SqliteStore;
 
@@ -88,17 +96,25 @@ mod tests {
         Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))?)
     }
 
-    fn store_registering(seed: &[u8; 32]) -> TestResult<SqliteStore> {
+    fn registration(identity: KeyIdentityV1, seed: &[u8; 32]) -> KeyRegistrationV1 {
         let material = SigningKeyMaterial::from_seed(seed);
-        let mut registry = KeyRegistryStateV1::new();
-        registry.register_key(KeyRegistrationV1::new(
-            identity(),
+        KeyRegistrationV1::new(
+            identity,
             material.material_digest(),
             Some(material.public_verification_key()),
-        ))?;
+        )
+    }
+
+    fn store_holding(registry: &KeyRegistryStateV1) -> TestResult<SqliteStore> {
         let mut store = SqliteStore::open_in_memory()?;
-        store.save_key_registry(&registry)?;
+        store.save_key_registry(registry)?;
         Ok(store)
+    }
+
+    fn store_registering(seed: &[u8; 32]) -> TestResult<SqliteStore> {
+        let mut registry = KeyRegistryStateV1::new();
+        registry.register_key(registration(identity(), seed))?;
+        store_holding(&registry)
     }
 
     fn credentials_holding(
@@ -203,6 +219,41 @@ mod tests {
         assert_eq!(
             GatewayRevocationSignerLoadErrorV1::RegistryUnavailable.to_string(),
             "the store key registry cannot be read"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_inactive_or_destroyed_identity_is_refused() -> TestResult {
+        let first = derived::<32>("loader epoch one");
+        let second = derived::<32>("loader epoch two");
+        let mut registry = KeyRegistryStateV1::new();
+        registry.register_key(registration(identity(), &first))?;
+        let later = KeyIdentityV1::new("gateway", KeyRoleV1::TimelineIntegritySigning, 2);
+        registry.register_key(registration(later, &second))?;
+        assert_eq!(
+            refused(&first, 0o400, &store_holding(&registry)?)?,
+            Some(GatewayRevocationSignerLoadErrorV1::Signer(
+                GatewayRevocationSignerErrorV1::Registry(KeyRegistryErrorV1::InactiveKey)
+            ))
+        );
+        let mut registry = KeyRegistryStateV1::new();
+        registry.register_key(registration(identity(), &first))?;
+        let mut store = store_holding(&registry)?;
+        let request = KeyDestructionRequestV1 {
+            identity: identity(),
+            expected_material_digest: SigningKeyMaterial::from_seed(&first).material_digest(),
+            authorization_digest: pos_core::Hash::from_bytes(derived::<32>("loader destruction")),
+        };
+        registry.begin_key_destruction(request)?;
+        store.save_key_registry(&registry)?;
+        registry.complete_key_destruction(request, deletion_receipt(&request))?;
+        store.save_key_registry(&registry)?;
+        assert_eq!(
+            refused(&first, 0o400, &store)?,
+            Some(GatewayRevocationSignerLoadErrorV1::Signer(
+                GatewayRevocationSignerErrorV1::Registry(KeyRegistryErrorV1::Destroyed)
+            ))
         );
         Ok(())
     }
