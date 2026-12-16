@@ -571,12 +571,7 @@ impl Installed {
 
     fn pend_key(&self, identity: KeyIdentityV1, own: bool) -> TestResult {
         let digest = Hash::from_bytes([7; 32]);
-        let authorization = if own {
-            destroy_authorization_digest(&identity, &digest)
-        } else {
-            Hash::from_bytes([9; 32])
-        };
-        let request = KeyDestructionRequestV1::new(identity, digest, authorization);
+        let request = KeyDestructionRequestV1::new(identity, digest, authorization(&identity, own));
         let mut store = open_attached(&self.store_path())?;
         register_key(&mut store, identity, digest)?;
         store.begin_key_registry_destruction(request)?;
@@ -653,5 +648,13 @@ impl Installed {
             store: self.store_path(),
             tag: tag.map(str::to_owned),
         }
+    }
+}
+
+fn authorization(identity: &KeyIdentityV1, own: bool) -> Hash {
+    if own {
+        destroy_authorization_digest(identity, &Hash::from_bytes([7; 32]))
+    } else {
+        Hash::from_bytes([9; 32])
     }
 }

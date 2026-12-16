@@ -39,6 +39,28 @@ pub enum Pending {
     Foreign,
 }
 
+impl Pending {
+    /// The standing of the keys among `requests`.
+    fn of(requests: &[KeyDestructionRequestV1]) -> Self {
+        if requests.iter().any(is_foreign) {
+            Self::Foreign
+        } else if requests.is_empty() {
+            Self::None
+        } else {
+            Self::Own
+        }
+    }
+
+    /// The refusal a subject whose keys are in this state earns, if any.
+    const fn refusal(self) -> Option<CliError> {
+        match self {
+            Self::None => None,
+            Self::Own => Some(CliError::DestructionRetryLater),
+            Self::Foreign => Some(CliError::DestructionConflict),
+        }
+    }
+}
+
 /// Which data keys of a subject the registry holds.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Standing {
@@ -74,13 +96,7 @@ impl Standing {
         Self {
             active: active.is_some(),
             retained,
-            pending: if requests.iter().any(is_foreign) {
-                Pending::Foreign
-            } else if requests.is_empty() {
-                Pending::None
-            } else {
-                Pending::Own
-            },
+            pending: Pending::of(&requests),
         }
     }
 
@@ -93,12 +109,10 @@ impl Standing {
     pub const fn require_first_enrollment(self) -> Result<(), CliError> {
         if self.active || self.retained {
             Err(CliError::AlreadyEnrolled)
+        } else if let Some(refusal) = self.pending.refusal() {
+            Err(refusal)
         } else {
-            match self.pending {
-                Pending::Foreign => Err(CliError::DestructionConflict),
-                Pending::Own => Err(CliError::DestructionRetryLater),
-                Pending::None => Ok(()),
-            }
+            Ok(())
         }
     }
 
@@ -123,12 +137,10 @@ impl Standing {
     pub const fn require_active(self) -> Result<(), CliError> {
         if self.active {
             Ok(())
+        } else if let Some(refusal) = self.pending.refusal() {
+            Err(refusal)
         } else {
-            match self.pending {
-                Pending::Foreign => Err(CliError::DestructionConflict),
-                Pending::Own => Err(CliError::DestructionRetryLater),
-                Pending::None => Err(CliError::NotEnrolled),
-            }
+            Err(CliError::NotEnrolled)
         }
     }
 }
