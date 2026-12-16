@@ -1524,6 +1524,7 @@ mod tests {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
         let span = store.begin_span()?;
+        assert!(format!("{span:?}").contains("OwnerStoreOwnedFileInterlockV1"));
         assert_eq!(store.begin_span().err(), Some(ACTIVE));
         let begun = store.in_span(&span, |inner| inner.conn.execute_batch("BEGIN IMMEDIATE"));
         assert!(begun.is_ok());
