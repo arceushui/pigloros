@@ -2,7 +2,7 @@
 //!
 //! Replay is projection-only. It has no `PluginRegistry` or action-approval
 //! authority, so replay cannot submit new human actions. It returns no
-//! Events (ADR-113 §8).
+//! Events.
 
 use pos_core::staged_install::PreparedInstallV1;
 use pos_core::store::SeqRange;
@@ -18,7 +18,7 @@ use crate::{ProtectedFoldV1, ProtectedReleaseV1};
 ///
 /// Inside `release`'s guard the complete range is verified and read, folded
 /// on the staged executor for `fold`'s recorded consumers, re-verified, and
-/// installed through ADR-112's checked handoff. An empty timeline installs
+/// installed through a checked handoff. An empty timeline installs
 /// empty State. No Event is returned.
 ///
 /// # Errors
@@ -781,8 +781,8 @@ mod tests {
         assert_eq!(states(&with_telemetry), expected);
     }
 
-    /// Case 11: protected Replay installs State equal to an independent live
-    /// fold, returns no Events, and replaces rather than accumulates State.
+    /// Protected Replay installs State equal to an independent live fold,
+    /// returns no Events, and replaces rather than accumulates State.
     #[test]
     fn public_replay_commands_use_an_installed_world_verifier() {
         let fixture = count_fixture();
@@ -829,8 +829,8 @@ mod tests {
         assert_eq!(count_for(&bounded_registry, timeline, &entity), 2);
     }
 
-    /// Case 11: a visible slot whose Plugin identity differs from the
-    /// recorded consumer fails at `prepare_install` and changes nothing.
+    /// A visible slot whose Plugin identity differs from the recorded
+    /// consumer fails at `prepare_install` and changes nothing.
     #[test]
     fn public_replay_rejects_a_live_slot_of_another_plugin() {
         let fixture = count_fixture();
