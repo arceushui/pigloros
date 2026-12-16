@@ -640,7 +640,7 @@ fn registration_error(
 
 fn distinct_targets(count: usize) -> TestResult<Vec<InterventionTargetV1>> {
     (0..count)
-        .map(|index| Ok(target(u32::try_from(index)?, VELOCITY)))
+        .map(|index| Ok(target(u32::try_from(index + 1)?, VELOCITY)))
         .collect()
 }
 
@@ -657,6 +657,24 @@ fn a_duplicate_target_is_refused_at_registration() -> TestResult {
     );
     let same_schema_other_field = vec![target(7, VELOCITY), target(7, MASS)];
     assert_eq!(registration_error(same_schema_other_field)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_zero_schema_id_or_empty_field_is_refused_at_registration() -> TestResult {
+    assert_eq!(
+        registration_error(vec![target(0, VELOCITY)])?,
+        Some(PluginCompositionErrorV1::InvalidInterventionTargets)
+    );
+    assert_eq!(
+        registration_error(vec![target(7, "")])?,
+        Some(PluginCompositionErrorV1::InvalidInterventionTargets)
+    );
+    assert_eq!(
+        registration_error(vec![target(7, "vel\nocity")])?,
+        Some(PluginCompositionErrorV1::InvalidInterventionTargets)
+    );
+    assert_eq!(registration_error(vec![target(1, "f")])?, None);
     Ok(())
 }
 
