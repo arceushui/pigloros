@@ -9,6 +9,7 @@ use pos_conformance::counterfactual::plan::{
     CounterfactualPlanContractErrorV1, CounterfactualPlanV1, FrozenArtifactDescriptorV1,
     PlanExecutionProfileRefV1, PlanTrustPolicyRefV1,
 };
+use pos_conformance::counterfactual::result::CounterfactualTerminalStateV1;
 use pos_conformance::counterfactual::{InterventionOperationV1, InterventionV1};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1, DependencyNodeV1,
@@ -21,8 +22,8 @@ use pos_core::{
     CounterfactualDependencyErrorV1, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
     ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
     ErasureReplayClaimV1, EventDraft, EventStore, FactualDependencyErrorV1, FactualHeadV1,
-    FactualPrefixReadPortV1, PipelineContractErrorV1, Plugin, PluginId, RegisteredArtifactV1,
-    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1,
+    FactualPrefixReadPortV1, PipelineContractErrorV1, PipelineSecurityRevisionsV1, Plugin,
+    PluginId, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualFrozenArtifactsV1, CounterfactualHostPreflightV1, FrozenArtifactAvailabilityV1,
@@ -208,20 +209,52 @@ fn run_pass(
     registry: &mut PluginRegistry,
     timeline: TimelineId,
 ) -> TestResult<FactualHeadV1> {
+    pass_through(store, registry, timeline)?;
+    Ok(store.last_committed_factual_tick(timeline)?)
+}
+
+fn pass_through(
+    store: &mut MemoryStore,
+    registry: &mut PluginRegistry,
+    timeline: TimelineId,
+) -> TestResult {
     let host =
         LocalScheduledAdmissionHostV1::shared(&AuthorityTrustRootSealV1::for_composition_root())?;
     let revisions = host.observe(registry, store, timeline)?;
+    let (through, drafts) = observed_drafts(store, registry, timeline)?;
+    if drafts.is_empty() {
+        commit_quiet(registry, through)
+    } else {
+        admit_head(host, store, registry, revisions, timeline)
+    }
+}
+
+fn observed_drafts(
+    store: &MemoryStore,
+    registry: &mut PluginRegistry,
+    timeline: TimelineId,
+) -> TestResult<(Seq, Vec<EventDraft>)> {
     let events = store.read(timeline, SeqRange::all())?;
-    let ancestry = fork_ancestry(&*store, timeline)?;
+    let ancestry = fork_ancestry(store, timeline)?;
     let through = store.logical_head(timeline)?;
     let drafts = registry.step_all_anchored_with_events(timeline, &ancestry, through, &events)?;
-    if drafts.is_empty() {
-        registry.commit_step_at(through, 0)?;
-    } else {
-        let head = store.logical_head(timeline)?;
-        host.admit(registry, store, revisions, head, 0)?;
-    }
-    Ok(store.last_committed_factual_tick(timeline)?)
+    Ok((through, drafts))
+}
+
+fn commit_quiet(registry: &mut PluginRegistry, through: Seq) -> TestResult {
+    Ok(registry.commit_step_at(through, 0)?)
+}
+
+fn admit_head(
+    host: &LocalScheduledAdmissionHostV1,
+    store: &mut MemoryStore,
+    registry: &mut PluginRegistry,
+    revisions: PipelineSecurityRevisionsV1,
+    timeline: TimelineId,
+) -> TestResult {
+    let head = store.logical_head(timeline)?;
+    host.admit(registry, store, revisions, head, 0)?;
+    Ok(())
 }
 
 fn restore(
@@ -243,6 +276,13 @@ fn factual_history(
     names: &Arc<AtomicBool>,
 ) -> TestResult<(TimelineId, FactualHeadV1)> {
     let mut registry = registry(gate, names)?;
+    let root = seeded_root(store)?;
+    run_pass(store, &mut registry, root)?;
+    let cut = run_pass(store, &mut registry, root)?;
+    Ok((root, cut))
+}
+
+fn seeded_root(store: &mut MemoryStore) -> TestResult<TimelineId> {
     let root = store.create_timeline("factual")?.id();
     let input = EventDraft::new(
         EntityId::from_ulid(Ulid::from(20_u128)),
@@ -250,9 +290,7 @@ fn factual_history(
         CanonicalBytes::from_static(b"input"),
     );
     store.append(root, &[input])?;
-    run_pass(store, &mut registry, root)?;
-    let cut = run_pass(store, &mut registry, root)?;
-    Ok((root, cut))
+    Ok(root)
 }
 
 fn exact_evaluation() -> TestResult<ReplayClaimEvaluationV1> {
@@ -320,17 +358,40 @@ impl CounterfactualInterventionAuthorityV1 for Decides {
 static ALLOW: Decides = Decides(InterventionDecisionV1::Authorized);
 static DENY: Decides = Decides(InterventionDecisionV1::Unauthorized);
 
+fn execution_profile() -> TestResult<ExecutionProfileV1> {
+    Ok(ExecutionProfileV1::from_canonical_cbor(
+        &draft_execution_profile_bytes_v1("deterministic-local-v1")?,
+    )?)
+}
+
+fn trust_snapshot() -> TestResult<TrustPolicySnapshotV1> {
+    Ok(TrustPolicySnapshotV1::from_canonical_cbor(
+        &draft_trust_policy_snapshot_bytes_v1()?,
+    )?)
+}
+
 fn plan_for(
     root: TimelineId,
     cut: FactualHeadV1,
     offset: u64,
     policy: UnknownEdgePolicyV1,
 ) -> TestResult<Inputs> {
-    let profile = ExecutionProfileV1::from_canonical_cbor(&draft_execution_profile_bytes_v1(
-        "deterministic-local-v1",
-    )?)?;
-    let snapshot =
-        TrustPolicySnapshotV1::from_canonical_cbor(&draft_trust_policy_snapshot_bytes_v1()?)?;
+    let profile = execution_profile()?;
+    let snapshot = trust_snapshot()?;
+    let plan = sealed_plan((root, cut, offset, policy), &profile, &snapshot)?;
+    Ok(Inputs {
+        plan,
+        profile,
+        snapshot,
+        claim: exact_evaluation()?,
+    })
+}
+
+fn sealed_plan(
+    (root, cut, offset, policy): (TimelineId, FactualHeadV1, u64, UnknownEdgePolicyV1),
+    profile: &ExecutionProfileV1,
+    snapshot: &TrustPolicySnapshotV1,
+) -> TestResult<CounterfactualPlanV1> {
     let first_tick = cut.tick + 1;
     let mut plan = CounterfactualPlanV1 {
         plan_id: [1; 16],
@@ -347,8 +408,8 @@ fn plan_for(
         fixed_policy_descriptors: Vec::new(),
         classification_bundle_digest: *factual_classification_bundle_digest().as_bytes(),
         unknown_edge_policy: policy,
-        execution_profile: PlanExecutionProfileRefV1::from_execution_profile_v1(&profile)?,
-        trust_policy: PlanTrustPolicyRefV1::from_trust_policy_snapshot_v1(&snapshot)?,
+        execution_profile: PlanExecutionProfileRefV1::from_execution_profile_v1(profile)?,
+        trust_policy: PlanTrustPolicyRefV1::from_trust_policy_snapshot_v1(snapshot)?,
         plugin_composition_digest: COMPOSITION_DIGEST,
         scheduler_digest: [7; 32],
         numeric_profile_digest: [8; 32],
@@ -359,12 +420,7 @@ fn plan_for(
         plan_digest: [0; 32],
     };
     plan.plan_digest = plan.digest()?;
-    Ok(Inputs {
-        plan,
-        profile,
-        snapshot,
-        claim: exact_evaluation()?,
-    })
+    Ok(plan)
 }
 
 impl Inputs {
@@ -446,31 +502,58 @@ fn fork_runtime(
     Ok((runtime, fork.id()))
 }
 
-fn build(
-    offset: u64,
-    policy: UnknownEdgePolicyV1,
-    with_delta: bool,
-) -> TestResult<(Inputs, Lab, Arc<AtomicBool>)> {
+struct ParentHistory {
+    store: MemoryStore,
+    gate: Arc<ErasureContainmentGateV1>,
+    root: TimelineId,
+    cut: FactualHeadV1,
+}
+
+fn parent_history(names: &Arc<AtomicBool>) -> TestResult<ParentHistory> {
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
-    let names = Arc::new(AtomicBool::new(true));
     let mut store = MemoryStore::new();
     store.bind_erasure_gate(Arc::clone(&gate))?;
-    let (root, cut) = factual_history(&mut store, &gate, &names)?;
-    let (mut runtime, fork) = fork_runtime(&mut store, &gate, &names, (root, cut))?;
+    let (root, cut) = factual_history(&mut store, &gate, names)?;
+    Ok(ParentHistory {
+        store,
+        gate,
+        root,
+        cut,
+    })
+}
+
+fn fork_lab(
+    mut parent: ParentHistory,
+    names: &Arc<AtomicBool>,
+    with_delta: bool,
+) -> TestResult<Lab> {
+    let at = (parent.root, parent.cut);
+    let (mut runtime, fork) = fork_runtime(&mut parent.store, &parent.gate, names, at)?;
     if with_delta {
-        register(&mut runtime, &DELTA, &names)?;
+        register(&mut runtime, &DELTA, names)?;
     }
     let consent = Arc::new(ForkConsentGateV1::new([EntityId::from_ulid(Ulid::from(
         ENTITY,
     ))]));
     let registry = runtime.with_consent_gate(Arc::<ForkConsentGateV1>::clone(&consent));
-    let lab = Lab {
-        host: host(store)?,
+    Ok(Lab {
+        host: host(parent.store)?,
         registry,
         fork,
         gate: consent,
-    };
-    Ok((plan_for(root, cut, offset, policy)?, lab, names))
+    })
+}
+
+fn build(
+    offset: u64,
+    policy: UnknownEdgePolicyV1,
+    with_delta: bool,
+) -> TestResult<(Inputs, Lab, Arc<AtomicBool>)> {
+    let names = Arc::new(AtomicBool::new(true));
+    let parent = parent_history(&names)?;
+    let inputs = plan_for(parent.root, parent.cut, offset, policy)?;
+    let lab = fork_lab(parent, &names, with_delta)?;
+    Ok((inputs, lab, names))
 }
 
 fn standard() -> TestResult<(Inputs, Lab)> {
@@ -509,8 +592,16 @@ fn suffix(
     lab: &mut Lab,
     run: &MemberExecutionV1<'_, Decides>,
     receipt: CounterfactualGenerationReceiptV1,
-) -> TestResult<Result<CounterfactualSuffixStepV1, StepFailureV1>> {
+) -> TestResult<Result<SuffixProgressV1, StepFailureV1>> {
     lab.lend(|ports, registry| run.suffix_step(ports, registry, receipt, NonZeroU64::MIN))
+}
+
+fn step(
+    lab: &mut Lab,
+    run: &MemberExecutionV1<'_, Decides>,
+    receipt: CounterfactualGenerationReceiptV1,
+) -> TestResult<SuffixProgressV1> {
+    settled(suffix(lab, run, receipt)?)
 }
 
 struct Admitted {
@@ -525,17 +616,24 @@ fn admit_all(lab: &mut Lab, run: &MemberExecutionV1<'_, Decides>) -> TestResult<
     Ok(Admitted { declared, receipt })
 }
 
-fn paused_through(step: &CounterfactualSuffixStepV1) -> TestResult<u64> {
-    match step {
-        CounterfactualSuffixStepV1::Paused(resume) => Ok(resume.committed_through_tick),
-        CounterfactualSuffixStepV1::Sealed(_) => Err("the suffix sealed".into()),
+fn paused_through(progress: &SuffixProgressV1) -> TestResult<u64> {
+    match progress {
+        SuffixProgressV1::Paused(resume) => Ok(resume.committed_through_tick),
+        other => Err(format!("the suffix did not pause: {other:?}").into()),
     }
 }
 
-fn sealed(step: CounterfactualSuffixStepV1) -> TestResult<CounterfactualSuffixRunV1> {
-    match step {
-        CounterfactualSuffixStepV1::Sealed(run) => Ok(run),
-        CounterfactualSuffixStepV1::Paused(_) => Err("the suffix paused".into()),
+fn sealed(progress: SuffixProgressV1) -> TestResult<Box<CounterfactualSuffixRunV1>> {
+    match progress {
+        SuffixProgressV1::Completed(run) => Ok(run),
+        other => Err(format!("the suffix did not seal a completed result: {other:?}").into()),
+    }
+}
+
+fn failed(progress: SuffixProgressV1) -> TestResult<Box<FailedSuffixV1>> {
+    match progress {
+        SuffixProgressV1::Failed(failed) => Ok(failed),
+        other => Err(format!("the suffix did not fail: {other:?}").into()),
     }
 }
 
@@ -569,9 +667,9 @@ fn a_member_runs_from_declaration_to_the_horizon() -> TestResult {
     );
     assert_eq!(receipt.first_tick(), plan.first_tick);
     assert_eq!(receipt.facts(), facts);
-    let through = paused_through(&settled(suffix(&mut lab, &run, receipt)?)?)?;
+    let through = paused_through(&step(&mut lab, &run, receipt)?)?;
     assert_eq!(through, plan.first_tick + 1);
-    let finished = sealed(settled(suffix(&mut lab, &run, receipt)?)?)?;
+    let finished = sealed(step(&mut lab, &run, receipt)?)?;
     assert_eq!(finished.failure, None);
     assert_eq!(finished.checkpoints.len(), 3);
     Ok(())
@@ -593,7 +691,24 @@ fn a_pending_commit_resolves_to_the_committed_receipt() -> TestResult {
 }
 
 #[test]
-fn a_pending_commit_without_a_receipt_is_a_storage_failure() -> TestResult {
+fn a_pending_commit_another_writer_beat_retries_the_admission() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let run = inputs.execution(lab.fork, &ALLOW);
+    let admitted = admit_all(&mut lab, &run)?;
+    let pending = CounterfactualPendingCommitV1 {
+        generation: admitted.receipt.generation(),
+        invalidation_digest: Hash::from_bytes([9; 32]),
+    };
+    let resolved = lab.lend(|ports, _| resolve_pending(ports, pending))?;
+    assert_eq!(
+        resolved.err(),
+        Some(retry(code_answer(FailureCodeV1::AppendConflict, true)))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pending_commit_without_a_receipt_retries_the_admission() -> TestResult {
     let (_, mut lab) = standard()?;
     let pending = CounterfactualPendingCommitV1 {
         generation: first_generation(lab.fork),
@@ -699,17 +814,62 @@ fn a_zero_result_identity_is_an_internal_failure() -> TestResult {
     Ok(())
 }
 
+fn assert_failed_result(failed: &FailedSuffixV1, plan: &CounterfactualPlanV1) -> TestResult {
+    let result = &failed.result;
+    let next_tick = plan.first_tick + 1;
+    assert_eq!(result.committed_through_tick, Some(plan.first_tick));
+    assert_eq!(result.terminal_state, CounterfactualTerminalStateV1::Failed);
+    assert_eq!(
+        result.terminal_error.as_ref().map(|error| error.tick),
+        Some(next_tick)
+    );
+    assert_eq!(result.result_id, RESULT_ID);
+    assert_eq!(result.plan_digest, plan.plan_digest);
+    assert_eq!(result.evaluator_identity_digest, EVALUATOR);
+    assert_eq!(result.checkpoints.len(), 1);
+    assert_eq!(failed.run.checkpoints.len(), 1);
+    assert_eq!(result.digest()?, result.result_digest);
+    assert_eq!(result.to_canonical_cbor()?, failed.run.result);
+    Ok(())
+}
+
 #[test]
-fn a_gate_that_refuses_a_suffix_tick_ends_the_member_incomplete() -> TestResult {
+fn a_gate_that_refuses_a_suffix_tick_seals_the_failed_result() -> TestResult {
     let (inputs, mut lab) = standard()?;
     let run = inputs.execution(lab.fork, &ALLOW);
     let admitted = admit_all(&mut lab, &run)?;
     lab.gate.set_standing(false);
+    let failed = failed(step(&mut lab, &run, admitted.receipt)?)?;
+    assert_eq!(failed.failure, StepFailureV1::Terminal(INCOMPLETE));
     assert_eq!(
-        suffix(&mut lab, &run, admitted.receipt)?.err(),
-        Some(StepFailureV1::Terminal(INCOMPLETE))
+        failed.run.failure,
+        Some(CounterfactualSuffixFailureV1::PluginFailure)
     );
-    Ok(())
+    assert_failed_result(&failed, &inputs.plan)
+}
+
+fn sealed_run(failure: Option<CounterfactualSuffixFailureV1>) -> CounterfactualSuffixRunV1 {
+    CounterfactualSuffixRunV1 {
+        checkpoints: Vec::new(),
+        result: vec![0],
+        failure,
+    }
+}
+
+#[test]
+fn an_undecodable_failed_result_is_an_internal_failure() {
+    let run = sealed_run(Some(CounterfactualSuffixFailureV1::PluginFailure));
+    let progress = suffix_progress(CounterfactualSuffixStepV1::Sealed(run));
+    assert_eq!(progress.err(), Some(StepFailureV1::Terminal(INTERNAL)));
+}
+
+#[test]
+fn a_sealed_result_without_a_failure_passes_through_undecoded() {
+    let step = CounterfactualSuffixStepV1::Sealed(sealed_run(None));
+    assert_eq!(
+        suffix_progress(step).ok(),
+        Some(SuffixProgressV1::Completed(Box::new(sealed_run(None))))
+    );
 }
 
 #[test]
@@ -717,8 +877,12 @@ fn a_fallback_declaration_starts_at_the_plan_first_tick() -> TestResult {
     let (inputs, mut lab, _) = build(1, UnknownEdgePolicyV1::FullSuffixFromCut, true)?;
     let run = inputs.execution(lab.fork, &ALLOW);
     let declared = settled(declare(&mut lab, &run)?)?;
-    let frontier = declared.derivation.frontier;
+    let frontier = &declared.derivation.frontier;
     assert_eq!(frontier.global_frontier_tick, inputs.plan.first_tick);
+    assert_eq!(
+        declared.facts.dependency_graph_digest,
+        Hash::from_bytes(frontier.dependency_graph_digest)
+    );
     Ok(())
 }
 
@@ -908,13 +1072,47 @@ fn core_errors_map_to_their_dispositions() {
             StepFailureV1::Terminal(FailureAnswerV1::InputDeletedIfErased),
         ),
         (
+            CoreError::ErasureAccessFrozen,
+            terminal(FailureCodeV1::InputDeleted),
+        ),
+        (
             CoreError::Storage("down".to_owned()),
             retry(TEMPORARILY_UNAVAILABLE),
         ),
         (
+            CoreError::StorageOutcomeUnknown("unknown".to_owned()),
+            retry(TEMPORARILY_UNAVAILABLE),
+        ),
+        (
+            CoreError::ErasureContainmentUnavailable,
+            retry(TEMPORARILY_UNAVAILABLE),
+        ),
+        (CoreError::ModeBindingStale, StepFailureV1::StaleStop),
+        (
             CoreError::IdGenerationOverflow,
             StepFailureV1::Terminal(INTERNAL),
         ),
+    ]);
+}
+
+#[test]
+fn core_read_bound_errors_end_the_member_incomplete() {
+    let incomplete = terminal(FailureCodeV1::CounterfactualIncomplete);
+    assert_all(vec![
+        (CoreError::PayloadTooLarge { size: 1 }, incomplete),
+        (
+            CoreError::EventMetadataTooLarge {
+                field: "event_type",
+                size: 1,
+            },
+            incomplete,
+        ),
+        (CoreError::ReadBytesTooLarge { size: 1 }, incomplete),
+        (
+            CoreError::ReadTimeTooLarge { elapsed_micros: 1 },
+            incomplete,
+        ),
+        (CoreError::ForkDepthTooLarge { depth: 1 }, incomplete),
     ]);
 }
 
@@ -1163,4 +1361,98 @@ fn failed_suffix_ticks_map_to_their_dispositions() {
     for (failure, expected) in cases {
         assert_eq!(StepFailureV1::from(&failure), expected);
     }
+}
+
+type Tried = (Result<u64, StepFailureV1>, Vec<u64>);
+
+fn tried(ticks: &[u64], outcomes: Vec<Result<Option<u64>, StepFailureV1>>) -> Tried {
+    let mut outcomes = outcomes.into_iter();
+    let mut seen = Vec::new();
+    let result = first_declared(ticks, |tick| {
+        seen.push(tick);
+        outcomes.next().unwrap_or(Ok(None))
+    });
+    (result, seen)
+}
+
+#[test]
+fn a_mismatched_declaration_moves_on_to_the_next_candidate() {
+    let outcomes = vec![Ok(None), Ok(Some(7))];
+    assert_eq!(tried(&[5, 3], outcomes), (Ok(7), vec![5, 3]));
+}
+
+#[test]
+fn a_matched_declaration_ends_the_search() {
+    assert_eq!(tried(&[5, 3], vec![Ok(Some(1))]), (Ok(1), vec![5]));
+}
+
+#[test]
+fn a_permanent_mismatch_ends_the_member_incomplete() {
+    let outcomes = vec![Ok(None), Ok(None)];
+    assert_eq!(
+        tried(&[5, 3], outcomes),
+        (Err(StepFailureV1::Terminal(INCOMPLETE)), vec![5, 3])
+    );
+}
+
+#[test]
+fn any_other_failure_of_a_declaration_ends_the_search() {
+    let unavailable = retry(TEMPORARILY_UNAVAILABLE);
+    for failure in [unavailable, StepFailureV1::StaleStop] {
+        let outcomes = vec![Err(failure), Ok(Some(7))];
+        assert_eq!(tried(&[5, 3], outcomes), (Err(failure), vec![5]));
+    }
+}
+
+#[test]
+fn the_prefix_read_bounds_are_the_compiled_limits() {
+    assert_eq!(PREFIX_READ_BOUNDS.max_payload_bytes(), 16 * 1024 * 1024);
+    assert_eq!(PREFIX_READ_BOUNDS.max_total_bytes(), 64 * 1024 * 1024);
+    assert_eq!(PREFIX_READ_BOUNDS.max_events(), 10_000);
+    assert_eq!(
+        PREFIX_READ_BOUNDS.max_event_type_bytes(),
+        MAX_FORK_EVENT_TYPE_BYTES_V1
+    );
+    assert_eq!(PREFIX_READ_BOUNDS.max_fork_depth(), usize::MAX);
+}
+
+fn limited(max_payload: usize, max_events: usize, max_total: usize) -> EventReadBounds {
+    EventReadBounds::new_with_total_bytes(
+        max_payload,
+        MAX_FORK_EVENT_TYPE_BYTES_V1,
+        usize::MAX,
+        max_events,
+        max_total,
+    )
+}
+
+fn prefix_length(
+    lab: &mut Lab,
+    plan: &CounterfactualPlanV1,
+    bounds: EventReadBounds,
+) -> TestResult<Result<usize, StepFailureV1>> {
+    lab.lend(|ports, _| read_prefix(ports, plan, bounds).map(|events| events.len()))
+}
+
+#[test]
+fn a_prefix_inside_the_bounds_is_read_whole() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let bounds = limited(1 << 20, 1 << 10, 1 << 20);
+    let want = usize::try_from(inputs.plan.parent_cut_seq)?;
+    assert_eq!(prefix_length(&mut lab, &inputs.plan, bounds)?, Ok(want));
+    Ok(())
+}
+
+#[test]
+fn a_prefix_over_any_bound_ends_the_member_incomplete() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let incomplete = Err(StepFailureV1::Terminal(INCOMPLETE));
+    for bounds in [limited(1 << 20, 1, 1 << 20), limited(1, 1 << 10, 1 << 20)] {
+        assert_eq!(prefix_length(&mut lab, &inputs.plan, bounds)?, incomplete);
+    }
+    assert_eq!(
+        prefix_length(&mut lab, &inputs.plan, limited(1 << 20, 1 << 10, 1))?,
+        incomplete
+    );
+    Ok(())
 }

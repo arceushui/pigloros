@@ -13,6 +13,9 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pos_conformance::counterfactual::plan::CounterfactualPlanV1;
+use pos_conformance::counterfactual::result::{
+    CounterfactualResultContractErrorV1, CounterfactualResultV1,
+};
 use pos_conformance::UnknownEdgePolicyV1;
 use pos_core::{
     ConsentCapabilityToken, ConsentError, ConsentGate, CoreError,
@@ -35,7 +38,7 @@ use pos_runtime::counterfactual::host_ports::{
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixErrorV1, CounterfactualSuffixFailureV1, CounterfactualSuffixRequestV1,
-    CounterfactualSuffixStepV1,
+    CounterfactualSuffixResumeV1, CounterfactualSuffixRunV1, CounterfactualSuffixStepV1,
 };
 use pos_runtime::PluginRegistry;
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
@@ -178,12 +181,18 @@ const TEMPORARILY_UNAVAILABLE: FailureAnswerV1 = FailureAnswerV1::Code {
 pub enum StepFailureV1 {
     /// Call the same step again, up to the worker's retry bound, then end the
     /// member with `then`.
+    ///
+    /// From [`resolve_pending`] it means the commit is known not to have
+    /// landed, or another writer committed that generation first, so the
+    /// worker repeats the admission. Only [`Self::ResolvePending`] repeats the
+    /// resolve.
     Retry {
         /// The answer after the last attempt.
         then: FailureAnswerV1,
     },
-    /// Resolve the pending commit with [`resolve_pending`], up to the worker's
-    /// retry bound, then end the member with `then`.
+    /// Resolve the pending commit with [`resolve_pending`] again, up to the
+    /// worker's retry bound, then end the member with `then`. The admission is
+    /// never repeated while its outcome is unknown.
     ResolvePending {
         /// The commit whose outcome is unknown.
         pending: CounterfactualPendingCommitV1,
@@ -202,6 +211,8 @@ const fn conflict_answer(conflict: InvalidationConflictV1) -> FailureAnswerV1 {
         InvalidationConflictV1::TrustEpoch => {
             FailureAnswerV1::code(FailureCodeV1::IncompatibleProfile)
         }
+        // A moved graph digest means the dry run no longer describes the
+        // store, so the member ends incomplete instead of retrying.
         InvalidationConflictV1::DependencyGraphDigest => INCOMPLETE,
         _ => FailureAnswerV1::Code {
             code: FailureCodeV1::AppendConflict,
@@ -230,11 +241,38 @@ impl From<CoreError> for StepFailureV1 {
     fn from(error: CoreError) -> Self {
         match error {
             CoreError::TimelineNotFound(_) => Self::Terminal(FailureAnswerV1::InputDeletedIfErased),
-            CoreError::Storage(_) => Self::Retry {
+            CoreError::ErasureAccessFrozen => {
+                Self::Terminal(FailureAnswerV1::code(FailureCodeV1::InputDeleted))
+            }
+            CoreError::ModeBindingStale => Self::StaleStop,
+            CoreError::Storage(_)
+            | CoreError::StorageOutcomeUnknown(_)
+            | CoreError::ErasureContainmentUnavailable => Self::Retry {
                 then: TEMPORARILY_UNAVAILABLE,
             },
-            _ => Self::Terminal(INTERNAL),
+            other => Self::Terminal(read_bound_answer(&other)),
         }
+    }
+}
+
+const fn read_bound_answer(error: &CoreError) -> FailureAnswerV1 {
+    if matches!(
+        error,
+        CoreError::PayloadTooLarge { .. }
+            | CoreError::EventMetadataTooLarge { .. }
+            | CoreError::ReadBytesTooLarge { .. }
+            | CoreError::ReadTimeTooLarge { .. }
+            | CoreError::ForkDepthTooLarge { .. }
+    ) {
+        INCOMPLETE
+    } else {
+        INTERNAL
+    }
+}
+
+impl From<CounterfactualResultContractErrorV1> for StepFailureV1 {
+    fn from(_: CounterfactualResultContractErrorV1) -> Self {
+        Self::Terminal(INTERNAL)
     }
 }
 
@@ -369,6 +407,42 @@ pub struct DeclaredGenerationV1 {
     pub facts: CounterfactualFactsV1,
 }
 
+/// How one bounded suffix step ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SuffixProgressV1 {
+    /// The Tick budget ran out before the horizon; no result is sealed.
+    Paused(CounterfactualSuffixResumeV1),
+    /// The suffix reached the horizon and sealed a `Completed` result.
+    Completed(Box<CounterfactualSuffixRunV1>),
+    /// A Tick failed and the step sealed a `Failed` result.
+    Failed(Box<FailedSuffixV1>),
+}
+
+/// The sealed `Failed` result of a suffix, and how the member ends with it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FailedSuffixV1 {
+    /// How the worker proceeds after the failed Tick.
+    pub failure: StepFailureV1,
+    /// The checkpoints and canonical `CFR1` bytes the call sealed.
+    pub run: CounterfactualSuffixRunV1,
+    /// The decoded `CFR1`, with its digest and last committed Tick.
+    pub result: CounterfactualResultV1,
+}
+
+impl FailedSuffixV1 {
+    fn seal(
+        failure: StepFailureV1,
+        run: CounterfactualSuffixRunV1,
+    ) -> Result<Box<Self>, StepFailureV1> {
+        let result = CounterfactualResultV1::from_canonical_cbor(&run.result)?;
+        Ok(Box::new(Self {
+            failure,
+            run,
+            result,
+        }))
+    }
+}
+
 struct ReadView<'a>(&'a dyn CounterfactualHostPortsV1);
 
 impl CounterfactualDependencyReadPortV1 for ReadView<'_> {
@@ -425,10 +499,28 @@ fn candidate_ticks(plan: &CounterfactualPlanV1) -> Vec<u64> {
 fn read_prefix(
     ports: &dyn CounterfactualHostPortsV1,
     plan: &CounterfactualPlanV1,
-) -> Result<Vec<Event>, CoreError> {
+    bounds: EventReadBounds,
+) -> Result<Vec<Event>, StepFailureV1> {
     let parent = TimelineId::from_ulid(Ulid::from_bytes(plan.parent_timeline_id));
     let range = SeqRange::bounded(Seq::from_u64(1), Seq::from_u64(plan.parent_cut_seq));
-    CounterfactualEventReadPortV1::read_bounded(ports, parent, range, PREFIX_READ_BOUNDS)
+    let events = CounterfactualEventReadPortV1::read_bounded(ports, parent, range, bounds)?;
+    if usize::try_from(plan.parent_cut_seq) == Ok(events.len()) {
+        Ok(events)
+    } else {
+        Err(StepFailureV1::Terminal(INCOMPLETE))
+    }
+}
+
+fn first_declared<T>(
+    ticks: &[u64],
+    mut attempt: impl FnMut(u64) -> Result<Option<T>, StepFailureV1>,
+) -> Result<T, StepFailureV1> {
+    for &tick in ticks {
+        if let Some(declared) = attempt(tick)? {
+            return Ok(declared);
+        }
+    }
+    Err(StepFailureV1::Terminal(INCOMPLETE))
 }
 
 fn registry_stager<'r>(
@@ -438,7 +530,7 @@ fn registry_stager<'r>(
     fork: TimelineId,
 ) -> Result<RegistryBackedStagerV1<'r>, StepFailureV1> {
     let ancestry = fork_ancestry_over(ports, fork)?;
-    let events = read_prefix(ports, plan)?;
+    let events = read_prefix(ports, plan, PREFIX_READ_BOUNDS)?;
     Ok(RegistryBackedStagerV1::new(
         registry,
         fork,
@@ -506,20 +598,17 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     ///
     /// # Errors
     /// Returns the step failure of the first read, staging or derivation that
-    /// fails, and `counterfactual-incomplete` when the derived frontier does
-    /// not start at the Tick the dry run declared.
+    /// fails, and `counterfactual-incomplete` when no candidate Tick's derived
+    /// frontier starts at the Tick that dry run declared. Only that mismatch
+    /// moves on to the next candidate; every other failure ends the call.
     pub fn declare(
         &self,
         ports: &dyn CounterfactualHostPortsV1,
         registry: &mut PluginRegistry,
     ) -> Result<DeclaredGenerationV1, StepFailureV1> {
-        let none: Result<DeclaredGenerationV1, StepFailureV1> =
-            Err(StepFailureV1::Terminal(INCOMPLETE));
-        candidate_ticks(self.request.plan)
-            .into_iter()
-            .fold(none, |previous, tick| {
-                previous.or_else(|_| self.attempt(ports, registry, tick))
-            })
+        first_declared(&candidate_ticks(self.request.plan), |tick| {
+            self.attempt(ports, registry, tick)
+        })
     }
 
     fn attempt(
@@ -527,7 +616,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         ports: &dyn CounterfactualHostPortsV1,
         registry: &mut PluginRegistry,
         first_tick: u64,
-    ) -> Result<DeclaredGenerationV1, StepFailureV1> {
+    ) -> Result<Option<DeclaredGenerationV1>, StepFailureV1> {
         let plan = self.request.plan;
         let mut stager = registry_stager(ports, registry, plan, self.request.fork)?;
         let declared = declare_generation(
@@ -546,18 +635,18 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         &self,
         source: &mut impl CounterfactualFrontierSourceV1,
         first_tick: u64,
-    ) -> Result<DeclaredGenerationV1, StepFailureV1> {
+    ) -> Result<Option<DeclaredGenerationV1>, StepFailureV1> {
         let request = &self.request;
         let derivation =
             source.derive_frontier(request.plan, request.frontier_id, request.provenance_digest)?;
-        if derivation.frontier.global_frontier_tick == first_tick {
-            Ok(DeclaredGenerationV1 {
-                facts: self.facts(&derivation),
-                derivation,
-            })
-        } else {
-            Err(StepFailureV1::Terminal(INCOMPLETE))
-        }
+        Ok(
+            (derivation.frontier.global_frontier_tick == first_tick).then_some(
+                DeclaredGenerationV1 {
+                    facts: self.facts(&derivation),
+                    derivation,
+                },
+            ),
+        )
     }
 
     const fn facts(
@@ -614,18 +703,20 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
 
     /// Commit at most `tick_budget` more Ticks of an admitted generation.
     ///
-    /// A sealed result that records a failed Tick is returned as that Tick's
-    /// step failure.
+    /// A sealed result that records a failed Tick is returned as
+    /// [`SuffixProgressV1::Failed`], with that Tick's step failure and the
+    /// sealed result.
     ///
     /// # Errors
-    /// Returns the step failure of the engine's suffix error or failed Tick.
+    /// Returns the step failure of the engine's suffix error, or an internal
+    /// failure when the sealed result cannot be decoded.
     pub fn suffix_step(
         &self,
         ports: &mut dyn CounterfactualHostPortsV1,
         registry: &mut PluginRegistry,
         receipt: CounterfactualGenerationReceiptV1,
         tick_budget: NonZeroU64,
-    ) -> Result<CounterfactualSuffixStepV1, StepFailureV1> {
+    ) -> Result<SuffixProgressV1, StepFailureV1> {
         let plan = self.request.plan;
         let mut stager = registry_stager(&*ports, registry, plan, self.request.fork)?;
         let request = CounterfactualSuffixRequestV1 {
@@ -641,20 +732,19 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
             &mut stager,
             &mut GenericForksOnlyV1,
         )?;
-        sealed_without_failure(step)
+        suffix_progress(step)
     }
 }
 
-fn sealed_without_failure(
-    step: CounterfactualSuffixStepV1,
-) -> Result<CounterfactualSuffixStepV1, StepFailureV1> {
+fn suffix_progress(step: CounterfactualSuffixStepV1) -> Result<SuffixProgressV1, StepFailureV1> {
     match step {
-        CounterfactualSuffixStepV1::Sealed(run) => run
-            .failure
-            .as_ref()
-            .map(StepFailureV1::from)
-            .map_or(Ok(CounterfactualSuffixStepV1::Sealed(run)), Err),
-        paused @ CounterfactualSuffixStepV1::Paused(_) => Ok(paused),
+        CounterfactualSuffixStepV1::Sealed(run) => {
+            match run.failure.as_ref().map(StepFailureV1::from) {
+                Some(failure) => FailedSuffixV1::seal(failure, run).map(SuffixProgressV1::Failed),
+                None => Ok(SuffixProgressV1::Completed(Box::new(run))),
+            }
+        }
+        CounterfactualSuffixStepV1::Paused(resume) => Ok(SuffixProgressV1::Paused(resume)),
     }
 }
 
