@@ -1,10 +1,15 @@
-use super::{ConsentRevocationJournalV1, GatewayRevocationSignerV1};
+use super::{
+    ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
+};
 use crate::ErasureExecutionHostV1;
 use pos_core::{
     AppendDedupScope, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
     ConsentLeaseGenerationV1, CoreError, EntityId, ErasureHostErrorV1, ErasureRecoveryLimitsV1,
-    ErasureReferenceV1, EventDraft, Hash, KeyIdentityV1, KeyRoleV1, Kind, PublicKey, TimelineId,
+    ErasureReferenceV1, EventDraft, EventId, Hash, KeyIdentityV1, KeyRegistrationV1,
+    KeyRegistryErrorV1, KeyRegistryStateV1, KeyRoleV1, Kind, PublicKey, Seq,
+    TimelineEventEnvelopeInputV1, TimelineEventEnvelopeV1, TimelineId, WallTime,
 };
+use pos_crypto::key_roles::{verify_timeline_event_for_role, SigningKeyMaterial};
 use pos_store::sqlite::consent_revocation_coordinator::PendingConsentRevocationV1;
 use pos_store::sqlite::consent_revocation_types::{
     ConsentAuthorityErrorV1, ConsentRevocationJournalErrorV1 as Refusal,
@@ -187,4 +192,122 @@ fn an_append_needs_the_installed_signer_before_it_reaches_the_store() {
     host.install_consent_revocation_signer(signer());
     let signed = journal_of(&mut host).append(&append_request(), generation(3), &mut no_sleep);
     assert_eq!(signed, Err(FENCED));
+}
+
+fn derived<const N: usize>(label: &str) -> [u8; N] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(label.as_bytes());
+    hasher.update(&0_u64.to_le_bytes());
+    let mut bytes = [0; N];
+    hasher.finalize_xof().fill(&mut bytes);
+    bytes
+}
+
+fn gateway_identity() -> KeyIdentityV1 {
+    KeyIdentityV1::new("gateway", KeyRoleV1::TimelineIntegritySigning, 1)
+}
+
+fn registry_of(seed: &[u8; 32]) -> KeyRegistryStateV1 {
+    let material = SigningKeyMaterial::from_seed(seed);
+    let mut registry = KeyRegistryStateV1::new();
+    ok(registry.register_key(KeyRegistrationV1::new(
+        gateway_identity(),
+        material.material_digest(),
+        Some(material.public_verification_key()),
+    )));
+    registry
+}
+
+fn envelope(payload: &CanonicalBytes) -> TimelineEventEnvelopeV1 {
+    ok(TimelineEventEnvelopeV1::new(
+        TimelineEventEnvelopeInputV1 {
+            identity: gateway_identity(),
+            origin_timeline_id: TimelineId::new(),
+            event_id: EventId::new(),
+            origin_logical_seq: Seq::from_u64(1),
+            entity_id: EntityId::new(),
+            event_type: Kind::new("consent.revoked.v1"),
+            schema_version: 1,
+            wall_time: WallTime::from_micros(1),
+            causation_id: None,
+            correlation_id: None,
+        },
+        payload,
+    ))
+}
+
+#[test]
+fn a_seed_must_be_exactly_32_bytes() {
+    let seed = derived::<33>("revocation seed length");
+    let registry = registry_of(&derived::<32>("revocation seed length"));
+    for length in [0, 31, 33] {
+        assert_eq!(
+            GatewayRevocationSignerV1::from_registered_seed(
+                gateway_identity(),
+                &seed[..length],
+                &registry
+            )
+            .err(),
+            Some(GatewayRevocationSignerErrorV1::SeedLength),
+            "{length}"
+        );
+    }
+}
+
+#[test]
+fn the_registry_must_hold_the_seeds_key_for_the_identity() {
+    let seed = derived::<32>("revocation registered seed");
+    let build = |registry: &KeyRegistryStateV1| {
+        GatewayRevocationSignerV1::from_registered_seed(gateway_identity(), &seed, registry).err()
+    };
+    assert_eq!(
+        build(&KeyRegistryStateV1::new()),
+        Some(GatewayRevocationSignerErrorV1::Registry(
+            KeyRegistryErrorV1::NotFound
+        ))
+    );
+    assert_eq!(
+        build(&registry_of(&derived::<32>("revocation other seed"))),
+        Some(GatewayRevocationSignerErrorV1::Registry(
+            KeyRegistryErrorV1::SigningKeyMismatch
+        ))
+    );
+    assert!(build(&registry_of(&seed)).is_none());
+    assert_eq!(
+        GatewayRevocationSignerErrorV1::SeedLength.to_string(),
+        "the revocation signing seed is not 32 bytes"
+    );
+}
+
+#[test]
+fn the_built_signer_signs_for_the_registered_identity_only() {
+    let seed = derived::<32>("revocation signing seed");
+    let mut registry = registry_of(&seed);
+    let signer = ok(GatewayRevocationSignerV1::from_registered_seed(
+        gateway_identity(),
+        &seed,
+        &registry,
+    ));
+    let payload = CanonicalBytes::from_static(b"revocation payload");
+    let envelope = envelope(&payload);
+    let signature = ok((signer.sign)(&mut registry, &envelope, &payload));
+    let material = SigningKeyMaterial::from_seed(&seed);
+    let public = some(
+        ed25519_dalek::VerifyingKey::from_bytes(material.public_verification_key().as_bytes()).ok(),
+    );
+    assert_eq!(
+        verify_timeline_event_for_role(
+            &public,
+            gateway_identity(),
+            &envelope,
+            &payload,
+            &signature
+        ),
+        Ok(())
+    );
+    let mut unregistered = KeyRegistryStateV1::new();
+    assert!(matches!(
+        (signer.sign)(&mut unregistered, &envelope, &payload),
+        Err(CoreError::Storage(_))
+    ));
 }

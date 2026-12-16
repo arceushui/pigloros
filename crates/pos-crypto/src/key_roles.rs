@@ -45,6 +45,12 @@ impl SigningKeyMaterial {
         }
     }
 
+    /// Take ownership of the signing key a 32-byte Ed25519 seed derives.
+    #[must_use]
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self::new(SigningKey::from_bytes(seed))
+    }
+
     /// Return whether this material has been destroyed.
     #[must_use]
     pub const fn is_destroyed(&self) -> bool {
