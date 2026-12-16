@@ -292,7 +292,7 @@ fn the_fence_is_not_read_for_a_subject_without_a_key() -> TestResult {
 }
 
 #[test]
-fn a_definite_failure_leaves_that_epoch_pending_and_a_rerun_finishes_it() -> TestResult {
+fn a_failed_epoch_is_finished_at_the_next_start_so_a_rerun_is_not_enrolled() -> TestResult {
     let fixture = two_epochs()?;
     let owner = owner_text(&fixture)?;
     let wrap = keys_directory(&fixture).join(format!(
@@ -323,9 +323,13 @@ fn a_definite_failure_leaves_that_epoch_pending_and_a_rerun_finishes_it() -> Tes
     assert_eq!(rotate(&fixture), Err(CliError::DestructionRetryLater));
 
     fs::remove_file(&loose)?;
-    assert_eq!(destroy(&fixture), Ok(()));
+    assert_eq!(destroy(&fixture), Err(CliError::NotEnrolled));
     assert!(artifacts(&fixture)?.is_empty());
     assert_eq!(standing_of(&fixture), Ok(Standing::default()));
+    let registry = registry_snapshot(&fixture)?;
+    assert!(registry.tombstone(key(&fixture, 1)?).is_some());
+    assert!(registry.tombstone(key(&fixture, 2)?).is_some());
+    assert_eq!(registry.pending_destruction_requests().count(), 0);
     Ok(())
 }
 
