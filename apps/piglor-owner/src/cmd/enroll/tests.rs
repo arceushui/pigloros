@@ -7,7 +7,6 @@ use pos_core::{
 };
 use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
-use pos_store::sqlite::owner_store_adapters::destroy_authorization_digest;
 use pos_store::sqlite::SqliteStore;
 
 use super::*;
@@ -353,14 +352,8 @@ fn a_subject_whose_only_key_is_pending_under_another_authorization_is_refused() 
 
 #[test]
 fn a_subject_whose_only_key_is_pending_under_this_owner_must_retry_later() -> TestResult {
-    let (fixture, mut store) = seeded_store(&[1])?;
-    let request = request_of(&fixture, 1)?;
-    store.begin_key_registry_destruction(KeyDestructionRequestV1::new(
-        request.identity,
-        request.expected_material_digest,
-        destroy_authorization_digest(&request.identity, &request.expected_material_digest),
-    ))?;
-    drop(store);
+    let fixture = Installed::uninstalled()?;
+    fixture.pend_under_own_authorization(fixture.subject)?;
     fixture.install()?;
     let before = snapshot(&fixture)?;
     assert_eq!(

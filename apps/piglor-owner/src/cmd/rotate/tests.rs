@@ -5,7 +5,6 @@ use pos_core::{
     KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
 };
 use pos_crypto::subject_key::subject_owner_id;
-use pos_store::sqlite::owner_store_adapters::destroy_authorization_digest;
 use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 use pos_store::sqlite::SqliteStore;
 
@@ -280,16 +279,9 @@ fn a_subject_that_was_never_enrolled_is_refused_before_the_prompt() -> TestResul
 
 #[test]
 fn a_subject_whose_only_key_is_pending_under_this_owner_must_retry_later() -> TestResult {
-    let fixture = registered(&[1], |store, fixture| {
-        let request = request_of(fixture, 1)?;
-        let own = KeyDestructionRequestV1::new(
-            request.identity,
-            request.expected_material_digest,
-            destroy_authorization_digest(&request.identity, &request.expected_material_digest),
-        );
-        store.begin_key_registry_destruction(own)?;
-        Ok(())
-    })?;
+    let fixture = Installed::uninstalled()?;
+    fixture.pend_under_own_authorization(fixture.subject)?;
+    fixture.install()?;
     assert_eq!(rotate(&fixture), Err(CliError::DestructionRetryLater));
     assert_eq!(requests(&fixture), 0);
     Ok(())
