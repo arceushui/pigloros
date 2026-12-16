@@ -38,6 +38,8 @@ use super::erasure_fence_ready::{ErasureFenceNotReadyV1, ErasureFenceReadyV1};
 use super::owner_store_binding::{OwnerStoreSpanV1, QualifiedSqliteStoreV1};
 use super::SqliteStore;
 use crate::owner_store_binding::OwnerStoreBindingErrorV1;
+#[cfg(target_os = "linux")]
+use crate::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1;
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 
 mod delegations;
@@ -569,7 +571,7 @@ refused_alike! {
 refused_by_kind! {
     CoreError => CoreError::StoreBusy, CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Quarantined);
     Refusal => Refusal::RetryBoundExhausted, Refusal::Authority(super::consent_revocation_types::ConsentAuthorityErrorV1::Quarantined);
-    crate::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1 => crate::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1::StorageBusy, crate::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1::StorePoisoned;
+    PluginTrustPolicyRegistryErrorV1 => PluginTrustPolicyRegistryErrorV1::StorageBusy, PluginTrustPolicyRegistryErrorV1::StorePoisoned;
     crate::ForkReplayLineageReadErrorV1 => crate::ForkReplayLineageReadErrorV1::Read(crate::ForkReplayAuthorityReadErrorV1::Unavailable), crate::ForkReplayLineageReadErrorV1::Read(crate::ForkReplayAuthorityReadErrorV1::StorageUnavailable);
     crate::ForkReplayAuthorityReadErrorV1 => crate::ForkReplayAuthorityReadErrorV1::Unavailable, crate::ForkReplayAuthorityReadErrorV1::StorageUnavailable;
 }
