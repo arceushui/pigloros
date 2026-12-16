@@ -350,7 +350,7 @@ fn a_pending_destruction_of_another_authorization_is_refused_and_marks_nothing()
     store.begin_key_registry_destruction(foreign)?;
     drop(store);
     fixture.install()?;
-    let signing = fs::read(fixture.state_leaf().join("owner-signing-key.v1"))?;
+    let signing = fs::read(fixture.state_leaf().join("owner-signing-key.v1")).ok();
 
     assert_eq!(destroy(&fixture), Err(CliError::DestructionConflict));
 
@@ -359,9 +359,10 @@ fn a_pending_destruction_of_another_authorization_is_refused_and_marks_nothing()
         .collect();
     assert_eq!(pending, vec![foreign]);
     assert_eq!(
-        fs::read(fixture.state_leaf().join("owner-signing-key.v1"))?,
+        fs::read(fixture.state_leaf().join("owner-signing-key.v1")).ok(),
         signing
     );
+    assert!(fixture.device.requests().is_empty());
     Ok(())
 }
 
