@@ -661,6 +661,20 @@ fn a_duplicate_target_is_refused_at_registration() -> TestResult {
 }
 
 #[test]
+fn a_zero_schema_id_or_empty_field_is_refused_at_registration() -> TestResult {
+    assert_eq!(
+        registration_error(vec![target(0, VELOCITY)])?,
+        Some(PluginCompositionErrorV1::InvalidInterventionTargets)
+    );
+    assert_eq!(
+        registration_error(vec![target(7, "")])?,
+        Some(PluginCompositionErrorV1::InvalidInterventionTargets)
+    );
+    assert_eq!(registration_error(vec![target(1, "f")])?, None);
+    Ok(())
+}
+
+#[test]
 fn a_field_over_the_byte_bound_is_refused_at_registration() -> TestResult {
     let at_bound = vec![target(
         7,

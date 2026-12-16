@@ -1424,16 +1424,20 @@ impl DriverEventObservation {
 }
 
 /// The closed composition error for `targets` over the count or field bound,
-/// or holding a duplicate.
+/// holding a zero schema ID or an empty field, or holding a duplicate.
 fn invalid_intervention_targets(
     targets: &[InterventionTargetV1],
 ) -> Option<PluginCompositionErrorV1> {
     let invalid = targets.len() > MAX_INTERVENTION_TARGETS_V1
-        || targets
-            .iter()
-            .any(|target| target.target_field.len() > MAX_INTERVENTION_TARGET_FIELD_BYTES_V1)
+        || targets.iter().any(target_is_malformed)
         || has_duplicate_target(targets);
     invalid.then_some(PluginCompositionErrorV1::InvalidInterventionTargets)
+}
+
+const fn target_is_malformed(target: &InterventionTargetV1) -> bool {
+    target.target_schema_id == 0
+        || target.target_field.is_empty()
+        || target.target_field.len() > MAX_INTERVENTION_TARGET_FIELD_BYTES_V1
 }
 
 fn has_duplicate_target(targets: &[InterventionTargetV1]) -> bool {
