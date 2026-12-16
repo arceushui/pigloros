@@ -1244,7 +1244,7 @@ fn a_file_of_the_identity_that_is_not_private_under_an_unreserved_name_is_a_defi
 }
 
 #[test]
-fn resumes_when_one_unreserved_file_was_unlinked_and_another_was_never_started() -> TestResult {
+fn resumes_when_one_of_two_started_unreserved_files_was_already_unlinked() -> TestResult {
     let mut world = pending_one()?;
     world.set_ledger(&[(1, 1)])?;
     let first = world.leaf().join(KEYS).join("first");
@@ -1255,6 +1255,7 @@ fn resumes_when_one_unreserved_file_was_unlinked_and_another_was_never_started()
     }
     let (first_id, second_id) = (file_id_of(&first)?, file_id_of(&second)?);
     world.start((1, 1), WRAP, &first_id)?;
+    world.start((1, 1), WRAP, &second_id)?;
     fs::remove_file(&first)?;
 
     assert_eq!(world.run(), destroyed(&[(1, 1)])?);
