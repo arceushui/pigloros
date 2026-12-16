@@ -709,7 +709,10 @@ fn a_pending_commit_another_writer_beat_retries_the_admission() -> TestResult {
 
 #[test]
 fn a_pending_commit_without_a_receipt_retries_the_admission() -> TestResult {
-    let (_, mut lab) = standard()?;
+    let (inputs, mut lab) = standard()?;
+    let run = inputs.execution(lab.fork, &ALLOW);
+    let declared = settled(declare(&mut lab, &run)?)?;
+    settled(publish(&mut lab, &run, &declared)?)?;
     let pending = CounterfactualPendingCommitV1 {
         generation: first_generation(lab.fork),
         invalidation_digest: Hash::from_bytes([9; 32]),
@@ -737,31 +740,29 @@ fn a_gate_that_refuses_the_drafts_ends_the_dry_run_incomplete() -> TestResult {
 }
 
 #[test]
-fn a_missing_fork_is_not_found_in_every_step() -> TestResult {
+fn an_uninventoried_fork_fails_closed_and_retries() -> TestResult {
     let (inputs, mut lab) = standard()?;
     let real = inputs.execution(lab.fork, &ALLOW);
     let admitted = admit_all(&mut lab, &real)?;
     let run = inputs.execution(TimelineId::new(), &ALLOW);
-    let erased = Some(StepFailureV1::Terminal(
-        FailureAnswerV1::InputDeletedIfErased,
-    ));
-    assert_eq!(declare(&mut lab, &run)?.err(), erased);
-    assert_eq!(publish(&mut lab, &run, &admitted.declared)?.err(), erased);
-    assert_eq!(admit(&mut lab, &run, &admitted.declared)?.err(), erased);
-    assert_eq!(suffix(&mut lab, &run, admitted.receipt)?.err(), erased);
+    let unavailable = Some(retry(TEMPORARILY_UNAVAILABLE));
+    assert_eq!(declare(&mut lab, &run)?.err(), unavailable);
+    assert_eq!(
+        admit(&mut lab, &run, &admitted.declared)?.err(),
+        unavailable
+    );
+    assert_eq!(suffix(&mut lab, &run, admitted.receipt)?.err(), unavailable);
     Ok(())
 }
 
 #[test]
-fn a_missing_parent_prefix_is_not_found() -> TestResult {
+fn an_uninventoried_parent_prefix_fails_closed_and_retries() -> TestResult {
     let (mut inputs, mut lab) = standard()?;
     inputs.plan.parent_timeline_id = TimelineId::new().inner().to_bytes();
     let run = inputs.execution(lab.fork, &ALLOW);
     assert_eq!(
         declare(&mut lab, &run)?.err(),
-        Some(StepFailureV1::Terminal(
-            FailureAnswerV1::InputDeletedIfErased
-        ))
+        Some(retry(TEMPORARILY_UNAVAILABLE))
     );
     Ok(())
 }
