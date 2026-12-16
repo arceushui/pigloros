@@ -50,9 +50,13 @@ const fn claim_event_id() -> EventId {
     EventId::from_ulid(Ulid::from_bytes([0x11; 16]))
 }
 
+const fn request_entity() -> EntityId {
+    EntityId::from_ulid(Ulid::from_bytes([0x11; 16]))
+}
+
 fn origin() -> InterventionOriginV1 {
     InterventionOriginV1 {
-        claim_event_id: claim_event_id(),
+        request_entity: request_entity(),
         member: 3,
         principal_id: "principal-7".to_owned(),
         capability: "fork.create".to_owned(),
@@ -226,11 +230,23 @@ fn intervention_identity_depends_on_member_and_index() {
         (255, 65_535, "613ab70f8ced09f9eb929f7d9e78ba2d"),
     ];
     for (member, index, expected) in cases {
-        assert_eq!(
-            hex(&intervention_id(claim_event_id(), member, index)),
-            expected
-        );
+        assert_eq!(hex(&intervention_id(request_entity(), member, index)), expected);
     }
+}
+
+#[test]
+fn the_request_entity_alone_separates_requests() -> TestResult {
+    let mut other = origin();
+    other.request_entity = EntityId::from_ulid(Ulid::from_bytes([0x12; 16]));
+    let first = derive_interventions_v1(&origin(), &requested())?;
+    let retry = derive_interventions_v1(&origin(), &requested())?;
+    let second = derive_interventions_v1(&other, &requested())?;
+    assert_eq!(first, retry);
+    for (left, right) in first.iter().zip(&second) {
+        assert_ne!(left.intervention_id, right.intervention_id);
+        assert_ne!(left.provenance_digest, right.provenance_digest);
+    }
+    Ok(())
 }
 
 #[test]
