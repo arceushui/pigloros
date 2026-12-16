@@ -9,6 +9,7 @@
 //! separate ADR-123 implementation requirements.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 
@@ -42,12 +43,38 @@ impl OwnerStoreAdmissionV1 {
     /// changing that state. Other supported ports must map these refusals to
     /// their own closed pre-effect errors.
     pub fn try_enter(&self) -> Result<OwnerStoreOperationV1<'_>, SubjectFieldOwnerReadErrorV1> {
-        self.state
-            .compare_exchange(IDLE, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| OwnerStoreOperationV1 {
-                admission: self,
+        self.claim().map(|()| OwnerStoreOperationV1 {
+            admission: self,
+            armed: true,
+        })
+    }
+
+    /// Attempt admission through a context that owns its controller, for an
+    /// operation that must be held across several calls.
+    ///
+    /// `project` names the controller inside `context`. The returned guard
+    /// keeps the context alive and behaves like [`OwnerStoreOperationV1`].
+    ///
+    /// # Errors
+    /// Returns `OperationActive` or `ContextQuarantined` without waiting or
+    /// changing that state.
+    pub fn try_enter_owned<C>(
+        context: Arc<C>,
+        project: fn(&C) -> &Self,
+    ) -> Result<OwnerStoreOwnedOperationV1<C>, SubjectFieldOwnerReadErrorV1> {
+        project(&context)
+            .claim()
+            .map(|()| OwnerStoreOwnedOperationV1 {
+                context,
+                project,
                 armed: true,
             })
+    }
+
+    fn claim(&self) -> Result<(), SubjectFieldOwnerReadErrorV1> {
+        self.state
+            .compare_exchange(IDLE, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
             .map_err(|state| {
                 if state == ACTIVE {
                     SubjectFieldOwnerReadErrorV1::OperationActive
@@ -55,6 +82,15 @@ impl OwnerStoreAdmissionV1 {
                     SubjectFieldOwnerReadErrorV1::ContextQuarantined
                 }
             })
+    }
+
+    fn settle(&self, next: u8) {
+        assert_eq!(
+            self.state
+                .compare_exchange(ACTIVE, next, Ordering::AcqRel, Ordering::Acquire),
+            Ok(ACTIVE),
+            "owner/store admission invariant violated"
+        );
     }
 }
 
@@ -81,17 +117,45 @@ impl OwnerStoreOperationV1<'_> {
     }
 
     fn transition(&mut self, next: u8) {
-        assert_eq!(
-            self.admission.state.compare_exchange(
-                ACTIVE,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire
-            ),
-            Ok(ACTIVE),
-            "owner/store admission invariant violated"
-        );
+        self.admission.settle(next);
         self.armed = false;
+    }
+}
+
+/// One admitted operation that owns its context; dropping it while armed
+/// permanently quarantines.
+///
+/// It is the held form of [`OwnerStoreOperationV1`] for an operation that
+/// spans several calls, so no borrow ties it to a local.
+#[derive(Debug)]
+#[must_use = "an admitted operation must finish cleanly or quarantine its context"]
+pub struct OwnerStoreOwnedOperationV1<C> {
+    context: Arc<C>,
+    project: fn(&C) -> &OwnerStoreAdmissionV1,
+    armed: bool,
+}
+
+impl<C> OwnerStoreOwnedOperationV1<C> {
+    /// Restore idle admission after proved cleanup and released lower resources.
+    ///
+    /// # Panics
+    /// An unexpected internal state is an invariant violation, as for
+    /// [`OwnerStoreOperationV1::complete_cleanly`].
+    pub fn complete_cleanly(mut self) {
+        self.transition(IDLE);
+    }
+
+    fn transition(&mut self, next: u8) {
+        (self.project)(&self.context).settle(next);
+        self.armed = false;
+    }
+}
+
+impl<C> Drop for OwnerStoreOwnedOperationV1<C> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.transition(QUARANTINED);
+        }
     }
 }
 
@@ -106,8 +170,6 @@ impl Drop for OwnerStoreOperationV1<'_> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
 
     #[test]
@@ -150,5 +212,66 @@ mod tests {
             admission.try_enter().err(),
             Some(SubjectFieldOwnerReadErrorV1::ContextQuarantined)
         );
+    }
+
+    #[derive(Default)]
+    struct Context {
+        admission: OwnerStoreAdmissionV1,
+    }
+
+    fn project(context: &Context) -> &OwnerStoreAdmissionV1 {
+        &context.admission
+    }
+
+    #[test]
+    fn owned_operation_excludes_every_other_entry_until_cleanly_completed() {
+        let context = Arc::new(Context::default());
+        let held = OwnerStoreAdmissionV1::try_enter_owned(Arc::clone(&context), project)
+            .map_err(|error| format!("{error:?}"));
+        assert!(held.is_ok());
+        assert_eq!(
+            context.admission.try_enter().err(),
+            Some(SubjectFieldOwnerReadErrorV1::OperationActive)
+        );
+        assert_eq!(
+            OwnerStoreAdmissionV1::try_enter_owned(Arc::clone(&context), project).err(),
+            Some(SubjectFieldOwnerReadErrorV1::OperationActive)
+        );
+        if let Ok(held) = held {
+            held.complete_cleanly();
+        }
+        assert!(context.admission.try_enter().is_ok());
+    }
+
+    #[test]
+    fn dropping_an_armed_owned_operation_quarantines_the_context() {
+        let context = Arc::new(Context::default());
+        drop(OwnerStoreAdmissionV1::try_enter_owned(
+            Arc::clone(&context),
+            project,
+        ));
+        assert_eq!(
+            context.admission.try_enter().err(),
+            Some(SubjectFieldOwnerReadErrorV1::ContextQuarantined)
+        );
+        assert_eq!(
+            OwnerStoreAdmissionV1::try_enter_owned(context, project).err(),
+            Some(SubjectFieldOwnerReadErrorV1::ContextQuarantined)
+        );
+    }
+
+    #[test]
+    fn an_unexpected_owned_transition_is_an_invariant_violation() {
+        let context = Arc::new(Context {
+            admission: OwnerStoreAdmissionV1 {
+                state: AtomicU8::new(QUARANTINED),
+            },
+        });
+        let operation = OwnerStoreOwnedOperationV1 {
+            context,
+            project,
+            armed: false,
+        };
+        assert!(std::panic::catch_unwind(|| operation.complete_cleanly()).is_err());
     }
 }
