@@ -113,6 +113,33 @@ class ActivationPolicyTests(unittest.TestCase):
             self.assertEqual(len(found), 1)
             self.assertIn("crates/x/src/target/hidden.rs", found[0])
 
+    def test_production_allowlist(self):
+        call = "fn build() { SubjectEncryptorLock::acquire(); }"
+        path = "crates/x/src/real.rs"
+        self.assertEqual(check_source(path, call, ()), check_source(path, call))
+        self.assertTrue(check_source(path, call, ()))
+        self.assertEqual(check_source(path, call, (path,)), [])
+        self.assertEqual(check_source(path, OWNER, (path,)), [])
+        self.assertTrue(check_source("crates/x/src/other.rs", call, (path,)))
+        self.assertTrue(check_source(path, "use owner::SubjectEncryptorLock as Hidden;", (path,)))
+        owner_app = "apps/piglor-owner/src/main.rs"
+        self.assertTrue(check_source(owner_app, call, ()))
+        self.assertEqual(check_source(owner_app, call, (owner_app,)), [])
+        other_app = "apps/x/src/main.rs"
+        self.assertTrue(check_source(other_app, call, (other_app,)))
+
+    def test_allowlist_entries_must_be_live_and_ungated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in {"real.rs": LOCK, "gated.rs": GATE + LOCK}.items():
+                (root / name).write_text(text)
+            self.assertEqual(violations(root, ("real.rs",)), [])
+            self.assertTrue(any("does not exist" in e for e in violations(root, ("gone.rs", "real.rs"))))
+            stale = violations(root, ("gated.rs",))
+            self.assertTrue(any("also gated" in e for e in stale))
+            (root / "apps/x").mkdir(parents=True)
+            (root / "apps/x/main.rs").write_text("fn main() {}")
+            self.assertTrue(any("outside" in e for e in violations(root, ("apps/x/main.rs",))))
 
     def test_prefilter_skips_only_files_without_a_guarded_name(self):
         # scan and strip_comments only blank text, so a file whose raw bytes name no
