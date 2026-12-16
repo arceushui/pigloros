@@ -7,7 +7,9 @@ mod consent_snapshot_sender;
 mod fence_frozen;
 mod fence_ready;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-pub use consent_revocation::{ConsentRevocationJournalV1, GatewayRevocationSignerV1};
+pub use consent_revocation::{
+    ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
+};
 pub use consent_snapshot::ConsentSnapshotReadErrorV1;
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
 #[cfg(target_os = "linux")]

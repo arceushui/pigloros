@@ -3,7 +3,9 @@
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod journal;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-pub use journal::{ConsentRevocationJournalV1, GatewayRevocationSignerV1};
+pub use journal::{
+    ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
+};
 
 /// The store side of the revocation journal.
 pub(super) trait ConsentRevocationJournalPortV1 {
