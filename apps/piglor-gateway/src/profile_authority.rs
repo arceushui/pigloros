@@ -54,7 +54,7 @@ pub fn bind_leased_consent_authority(
         return Err(LeasedAuthorityBindingErrorV1::NotLeased);
     }
     let permit = authority.serving_append_permit()?;
-    host.bind_consent_read_authority(authority.clone());
     host.bind_consent_authority(permit)?;
+    host.bind_consent_read_authority(authority.clone());
     Ok(())
 }

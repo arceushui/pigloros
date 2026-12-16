@@ -37,6 +37,8 @@ fn the_host_binds_one_leased_permit_and_the_same_one_again() -> Check {
         bind_leased_consent_authority(&mut host, &other),
         Err(LeasedAuthorityBindingErrorV1::Host(_))
     ));
+    other.quarantine(ConsentQuarantineCauseV1::Unknown);
+    assert!(host.read_fenced(|_| Ok(())).is_ok());
     Ok(())
 }
 
