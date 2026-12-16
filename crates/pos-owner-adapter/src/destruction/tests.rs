@@ -1102,6 +1102,36 @@ fn a_reserved_name_of_the_other_kind_holding_the_identity_refuses_the_inventory(
 }
 
 #[test]
+fn a_reserved_name_of_the_other_kind_refuses_once_its_own_kind_is_confirmed() -> TestResult {
+    let mut world = pending_one()?;
+    world.start((1, 1), WRAP, &ABSENT_AT_START_IDENTITY)?;
+    world.confirm((1, 1), WRAP, &ABSENT_AT_START_IDENTITY)?;
+    world.stage(SubjectKeyArtifactKind::Wrap, 1, 1, &binding_bytes(1, 1)?)?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    assert_eq!(world.files()?.len(), 1);
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn reserved_names_of_another_owner_or_epoch_holding_the_identity_are_deleted() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage_all(1, 1)?;
+    world.set_ledger(&[(1, 1)])?;
+    world.stage(SubjectKeyArtifactKind::Wrap, 2, 1, &binding_bytes(1, 1)?)?;
+    world.stage(SubjectKeyArtifactKind::Binding, 1, 2, &wrap_bytes(1, 1)?)?;
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    assert!(world.files()?.is_empty());
+    world.expect_destroyed(1, 1)
+}
+
+#[test]
 fn a_reserved_file_that_is_not_private_is_a_definite_failure() -> TestResult {
     let mut world = pending_one()?;
     world.stage_wrap(1, 1)?;
