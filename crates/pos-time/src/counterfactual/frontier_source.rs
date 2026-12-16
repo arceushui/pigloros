@@ -1,10 +1,10 @@
-//! The production ADR-064 frontier source over the recorded dependency graph.
+//! The production frontier source over the recorded dependency graph.
 //!
 //! [`RecordedFrontierSourceV1`] is the host-side
-//! [`CounterfactualFrontierSourceV1`] of the counterfactual coordinator. ADR-064
-//! derives the frontier from "the closed dependency graph from committed
+//! [`CounterfactualFrontierSourceV1`] of the counterfactual coordinator.
+//! Frontier derivation uses the closed dependency graph built from committed
 //! dependency edges for the parent prefix and every provisional Fork
-//! generation through the requested horizon"; this source builds that graph
+//! generation through the requested horizon; this source builds that graph
 //! from the rows the store recorded under the `pos-core` dependency record
 //! contract (`pos_core::counterfactual_dependency`). For one CFP1
 //! [`CounterfactualPlanV1`] it:

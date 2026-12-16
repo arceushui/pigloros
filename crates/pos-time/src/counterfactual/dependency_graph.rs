@@ -1,9 +1,8 @@
-//! Pure bounded validation of the closed ADR-064 counterfactual dependency
-//! graph.
+//! Pure bounded validation of the closed counterfactual dependency graph.
 //!
-//! Frontier derivation (ADR-064 step 1) starts from "the closed dependency
-//! graph from committed dependency edges for the parent prefix and every
-//! provisional Fork generation through the requested horizon". This module
+//! Frontier derivation starts from the closed dependency graph formed by
+//! committed dependency edges for the parent prefix and every provisional
+//! Fork generation through the requested horizon. This module
 //! validates such a graph against its CFP1 [`CounterfactualPlanV1`] and
 //! returns a [`ValidatedDependencyGraphV1`] that frontier derivation can
 //! traverse without re-checking it. It computes no frontier, invalidates
@@ -27,7 +26,7 @@
 //!    sources, together with direct-edge completeness under the
 //!    plan's [`UnknownEdgePolicyV1`], as described below.
 //!
-//! Contract decisions where ADR-064 is silent:
+//! Additional contract invariants enforced during validation:
 //!
 //! - Nodes are listed strictly ascending by `(tick, scheduler_position,
 //!   owner_id bytes, output_ordinal)`, and each artifact digest names exactly
@@ -79,9 +78,9 @@
 //!   canonical key order.
 //! - Under [`UnknownEdgePolicyV1::FullSuffixFromCut`] every per-edge error is
 //!   still fatal, and the one with the smallest canonical key is returned.
-//!   ADR-064 does not say whether an undeclared or inexact edge may be
-//!   absorbed into the full suffix; this contract conservatively rejects it,
-//!   since such an edge contradicts the declared graph rather than leaving a
+//!   An undeclared or inexact edge is conservatively rejected rather than
+//!   absorbed into the full suffix, since such an edge contradicts the
+//!   declared graph rather than leaving a
 //!   gap in it. Otherwise every missing edge is recorded in canonical RCF1
 //!   order, at most [`MAX_UNKNOWN_EDGE_COORDINATES_V1`] of them, and the
 //!   graph is marked incomplete so
@@ -197,7 +196,7 @@ pub enum DependencyGraphNodeOriginV1 {
 pub struct DependencyGraphNodeV1 {
     /// Exact node coordinate; its artifact digest identifies the node.
     pub node: DependencyNodeV1,
-    /// Closed ADR-064 class of the node's output.
+    /// Closed dependency class of the node's output.
     pub class: DependencyClassV1,
     /// Whether the output is in the parent prefix or a Fork generation.
     pub origin: DependencyGraphNodeOriginV1,
