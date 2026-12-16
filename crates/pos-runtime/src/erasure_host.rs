@@ -12,12 +12,14 @@ pub use consent_revocation::{
 };
 pub use consent_snapshot::ConsentSnapshotReadErrorV1;
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
+pub use qualified_store::ErasureHostCloseErrorV1;
 #[cfg(target_os = "linux")]
 mod local_lifecycle;
 #[cfg(target_os = "linux")]
 mod local_owner;
 #[cfg(target_os = "linux")]
 mod local_projection;
+mod qualified_store;
 mod revision_fence;
 mod signed_range_read;
 mod subject_export_reads;
@@ -167,6 +169,7 @@ enum UnaffectedTopologyTransitionError {
     Erasure(ErasureErrorV1),
     RejectedAsAffected,
     UncertainPersistence,
+    NeverBegan,
     #[cfg(test)]
     RollbackFailed,
 }
@@ -228,6 +231,7 @@ trait ErasureHostStore:
     + fence_ready::ErasureFenceReadyPortV1
     + consent_snapshot::ConsentSnapshotPortV1
     + consent_revocation::ConsentRevocationJournalPortV1
+    + qualified_store::QualifiedStorePortV1
     + CounterfactualHostPortsV1
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
@@ -257,6 +261,7 @@ where
         + fence_ready::ErasureFenceReadyPortV1
         + consent_snapshot::ConsentSnapshotPortV1
         + consent_revocation::ConsentRevocationJournalPortV1
+        + qualified_store::QualifiedStorePortV1
         + CounterfactualHostPortsV1,
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
@@ -2025,6 +2030,13 @@ impl OwnedErasureStoreV1 {
         }
     }
 
+    fn close(self) -> Result<(), ErasureHostCloseErrorV1> {
+        match self {
+            Self::Standard(store) => store.close_store(),
+            Self::Gateway(store) => store.close_store(),
+        }
+    }
+
     fn gateway_store(&mut self) -> Result<&mut dyn ErasureGatewayHostStore, ErasureHostErrorV1> {
         match self {
             Self::Gateway(store) => Ok(store.as_mut()),
@@ -3328,6 +3340,9 @@ impl ErasureExecutionHostV1 {
                 *candidate_verification = CandidateInventoryVerificationV1::Verified;
                 candidate
             }
+            Err(_) if self.store.host_store().take_store_busy() => {
+                return Err(UnaffectedTopologyTransitionError::NeverBegan);
+            }
             Err(error) => return Err(UnaffectedTopologyTransitionError::Erasure(error)),
         };
         current_inventory
@@ -3344,6 +3359,9 @@ impl ErasureExecutionHostV1 {
         }
         let transition = match change(permit, self.store.host_store(), &candidate_timeline) {
             Ok(transition) => transition,
+            Err(CoreError::StoreBusy) => {
+                return Err(UnaffectedTopologyTransitionError::NeverBegan);
+            }
             Err(error) if is_uncertain_persistence_error(&error) => {
                 return Err(UnaffectedTopologyTransitionError::UncertainPersistence);
             }
@@ -3442,6 +3460,10 @@ impl ErasureExecutionHostV1 {
                         Some(UnaffectedTopologyTransitionError::UncertainPersistence);
                     Err(ErasureErrorV1::ReceiptCommitFailed)
                 }
+                Err(UnaffectedTopologyTransitionError::NeverBegan) => {
+                    transition_failure = Some(UnaffectedTopologyTransitionError::NeverBegan);
+                    Err(ErasureErrorV1::ProvenanceMissing)
+                }
                 #[cfg(test)]
                 Err(UnaffectedTopologyTransitionError::RollbackFailed) => {
                     transition_failure = Some(UnaffectedTopologyTransitionError::RollbackFailed);
@@ -3468,6 +3490,9 @@ impl ErasureExecutionHostV1 {
                 }
                 Some(UnaffectedTopologyTransitionError::RejectedAsAffected) => {
                     Err(ErasureHostErrorV1::Conflict)
+                }
+                Some(UnaffectedTopologyTransitionError::NeverBegan) => {
+                    Err(ErasureHostErrorV1::RecoveryUnavailable)
                 }
                 Some(UnaffectedTopologyTransitionError::UncertainPersistence) => {
                     self.poison();
@@ -6414,6 +6439,9 @@ fn begin_protected_effect_interval(
 ) -> Result<ErasureProtectedEffectIntervalV1, ErasureHostErrorV1> {
     match host.store.host_store().begin_protected_effect_interval() {
         Ok(owns_interval) => Ok(owns_interval),
+        Err(_) if host.store.host_store().take_store_busy() => {
+            Err(ErasureHostErrorV1::RecoveryUnavailable)
+        }
         Err(error) => {
             host.poison();
             Err(map_erasure_error(error))
@@ -7225,6 +7253,8 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FaultModeV1 {
+        StoreBusy,
+        CloseRetained,
         BeginProtectedEffect,
         FinishProtectedEffect,
         BindGate,
@@ -8114,9 +8144,25 @@ mod tests {
         }
     }
 
+    impl super::qualified_store::QualifiedStorePortV1 for FaultStoreV1 {
+        fn take_store_busy(&self) -> bool {
+            self.fault == FaultModeV1::StoreBusy
+        }
+
+        fn close_store(self: Box<Self>) -> Result<(), super::ErasureHostCloseErrorV1> {
+            if self.fault == FaultModeV1::CloseRetained {
+                Err(super::ErasureHostCloseErrorV1::Retained)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
     impl super::consent_revocation::ConsentRevocationJournalPortV1 for FaultStoreV1 {
         #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-        fn consent_journal_store(&self) -> Option<&pos_store::sqlite::SqliteStore> {
+        fn consent_journal_store(
+            &self,
+        ) -> Option<&dyn super::consent_revocation::ConsentRevocationJournalStoreV1> {
             None
         }
     }
@@ -8286,7 +8332,10 @@ mod tests {
         fn begin_protected_effect_interval(
             &self,
         ) -> Result<ErasureProtectedEffectIntervalV1, ErasureErrorV1> {
-            if self.fault == FaultModeV1::BeginProtectedEffect {
+            if matches!(
+                self.fault,
+                FaultModeV1::BeginProtectedEffect | FaultModeV1::StoreBusy
+            ) {
                 Err(ErasureErrorV1::ReceiptCommitFailed)
             } else {
                 Ok(ErasureProtectedEffectIntervalV1::Unowned)
@@ -14667,6 +14716,42 @@ mod tests {
                 Err(ErasureHostErrorV1::AdapterFailure)
             );
             assert_eq!(read_host.status(), ErasureHostStatusV1::Poisoned);
+        }
+    }
+
+    #[test]
+    fn a_protected_effect_refused_before_it_began_leaves_the_host_ready() {
+        let mut host = ErasureExecutionHostV1::recover_verified_empty(
+            Box::new(fault_store(FaultModeV1::StoreBusy)),
+            4,
+        )
+        .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
+        let refused = host.command_sender().and_then(|mut sender| {
+            sender.with_protected_effect_fence(
+                TimelineId::new(),
+                ErasureProtectedOperationV1::Read,
+                &mut |_| {},
+            )
+        });
+        assert_eq!(refused, Err(ErasureHostErrorV1::RecoveryUnavailable));
+        assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+    }
+
+    #[test]
+    fn closing_a_host_reports_whether_its_store_was_retained() {
+        for (fault, closed) in [
+            (FaultModeV1::Passthrough, Ok(())),
+            (
+                FaultModeV1::CloseRetained,
+                Err(ErasureHostCloseErrorV1::Retained),
+            ),
+        ] {
+            let host =
+                ErasureExecutionHostV1::recover_verified_empty(Box::new(fault_store(fault)), 4)
+                    .unwrap_or_else(|error| {
+                        std::panic::resume_unwind(Box::new(format!("{error:?}")))
+                    });
+            assert_eq!(host.close(), closed);
         }
     }
 
