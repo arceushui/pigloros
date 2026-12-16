@@ -1,14 +1,7 @@
-//! A source-neutral, in-memory [`ReleaseSourceV1`] built from raw bytes (ADR-061 revision 8
-//! decision 5).
+//! In-memory [`ReleaseSourceV1`] that verifies held bytes on every read without caching.
 //!
-//! The source holds the manifest and the blobs of each release and runs the verifier on every
-//! read, so a fault inside any held byte is found at the read and nothing is cached. It exists
-//! for evaluation worlds that carry their releases as bytes and must not need a SHA-256
-//! dependency of their own.
-//!
-//! Because `from_bytes` keys each blob by the SHA-256 of its own bytes, a blob whose bytes were
-//! altered is found as an unexpected key (`BoundsExceeded`); `DigestMismatch` is unreachable
-//! through this source.
+//! Because `from_bytes` keys each blob by the SHA-256 of its own bytes, an altered blob
+//! surfaces as an unexpected key (`BoundsExceeded`); `DigestMismatch` is unreachable here.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,23 +12,16 @@ use crate::oci::{
 };
 use crate::{sha256_digest, EMPTY_CONFIG_BYTES, EMPTY_CONFIG_DIGEST};
 
-/// A closed failure of the in-memory release source's construction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum InMemoryReleaseErrorV1 {
-    /// The manifest is empty or larger than the V1 manifest bound, so it has no address.
     #[error("in-memory release manifest has no valid address")]
     InvalidAddress,
-    /// Two entries have the same manifest address.
     #[error("in-memory release address is duplicated")]
     DuplicateAddress,
-    /// The source holds no release.
     #[error("in-memory release source is empty")]
     Empty,
 }
 
-/// One release held as bytes: its manifest, its address, and its blobs keyed by SHA-256 digest.
-///
-/// The entry does not check that the bytes form a valid closure; every read of the source does.
 #[derive(Clone, Debug)]
 pub struct InMemoryReleaseEntryV1 {
     address: BundleAddressV1,
@@ -70,13 +56,11 @@ impl InMemoryReleaseEntryV1 {
         })
     }
 
-    /// The address of the held manifest.
     #[must_use]
     pub const fn address(&self) -> &BundleAddressV1 {
         &self.address
     }
 
-    /// The verified closure of the held bytes.
     fn verify(&self) -> Result<VerifiedReleaseBundleV1, ReleaseSourceErrorV1> {
         verify_oci_closure_v1(
             self.address.clone(),
@@ -86,9 +70,6 @@ impl InMemoryReleaseEntryV1 {
     }
 }
 
-/// A [`ReleaseSourceV1`] over releases held in memory.
-///
-/// The source is `Clone` over shared bytes: every clone serves the same releases.
 #[derive(Clone, Debug)]
 pub struct InMemoryReleaseSourceV1 {
     entries: Arc<BTreeMap<BundleAddressV1, InMemoryReleaseEntryV1>>,

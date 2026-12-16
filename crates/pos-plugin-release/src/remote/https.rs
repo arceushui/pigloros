@@ -1,5 +1,3 @@
-//! The immutable-descriptor HTTPS release source (#426).
-
 use std::collections::BTreeMap;
 
 use url::Url;
@@ -65,7 +63,6 @@ impl HttpsReleaseSourceV1 {
         }
     }
 
-    /// `digest` is a validated `sha256:<64 lowercase hex>` descriptor digest.
     fn blob_url(&self, digest: &str) -> Url {
         let mut url = self.blob_base.clone();
         url.set_path(&format!(

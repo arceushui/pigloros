@@ -1,9 +1,6 @@
-//! Operator-owned outbound, TLS, deadline and credential configuration shared
-//! by every remote release source (ADR-061 amendment revision 1).
-//!
-//! This configuration decides which origins are reachable and how long a read
-//! may take. It never decides which bytes are trusted: only descriptor sizes,
-//! digests and the shared closure verifier do.
+//! Operator-owned outbound, TLS, deadline, and credential configuration shared
+//! by every remote release source. Controls reachability and timeouts only;
+//! artifact trust comes solely from descriptor sizes, digests, and closure verification.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -24,7 +21,6 @@ const MAX_ROOT_BYTES: usize = 65_536;
 const MAX_ROOT_SET_BYTES: usize = 1_048_576;
 const MAX_AUTHORIZATION_BYTES: usize = 8_192;
 
-/// One exact HTTPS origin: its canonical host and effective port.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OriginV1 {
     host: String,
@@ -32,20 +28,16 @@ pub struct OriginV1 {
 }
 
 impl OriginV1 {
-    /// Return the canonical host as the URL parser serializes it.
     #[must_use]
     pub fn host(&self) -> &str {
         &self.host
     }
 
-    /// Return the effective port (443 when the URL names none).
     #[must_use]
     pub const fn port(&self) -> u16 {
         self.port
     }
 
-    /// The origin of an HTTPS URL. A parsed `https` URL always has a host and
-    /// a known default port.
     pub(super) fn of(url: &Url) -> Self {
         Self {
             host: url.host_str().unwrap_or_default().to_owned(),
@@ -76,8 +68,6 @@ impl TrustRootsV1 {
     }
 }
 
-/// Validate the whole explicit set before use: never accept part of it and
-/// never fall back to another root mode.
 fn validated_der_roots(
     roots: &[Vec<u8>],
 ) -> Result<Vec<Certificate<'static>>, RemoteConfigErrorV1> {
@@ -109,20 +99,15 @@ fn validated_der_roots(
 /// artifact identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransportDeadlinesV1 {
-    /// One monotonic deadline for a complete closure read.
     pub closure: Duration,
-    /// The caller's wait for one name resolution.
     pub dns: Duration,
-    /// TCP connection and TLS handshake together.
     pub connect: Duration,
-    /// Receipt of one response's headers.
     pub response_headers: Duration,
     /// Receipt of one whole response body (not an inactivity timeout).
     pub response_body: Duration,
 }
 
 impl TransportDeadlinesV1 {
-    /// The V1 maxima, which are also the defaults.
     pub const MAXIMUM: Self = Self {
         closure: Duration::from_mins(5),
         dns: Duration::from_secs(10),
@@ -155,19 +140,15 @@ impl Default for TransportDeadlinesV1 {
 /// `Debug` form never shows the secret.
 #[derive(Clone, Eq, PartialEq)]
 pub enum CredentialV1 {
-    /// No `Authorization` header.
     Anonymous,
     /// HTTP Basic material. The username must not contain `:`; neither part
     /// may contain a control character.
     Basic {
-        /// The user name.
         username: String,
-        /// The password.
         password: String,
     },
     /// An HTTP Bearer token of visible ASCII characters.
     Bearer {
-        /// The token.
         token: String,
     },
 }
@@ -183,7 +164,6 @@ impl fmt::Debug for CredentialV1 {
 }
 
 impl CredentialV1 {
-    /// The encoded `Authorization` value, at most 8 KiB.
     fn authorization(&self) -> Result<Option<String>, ReleaseSourceErrorV1> {
         let value = match self {
             Self::Anonymous => return Ok(None),
@@ -236,26 +216,18 @@ pub trait CredentialProviderV1: Send + Sync {
     fn credential(&self, origin: &OriginV1) -> CredentialV1;
 }
 
-/// Closed failures when configuring a remote release source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RemoteConfigErrorV1 {
-    /// An allowed origin is not exactly `https://host[:port]`.
     #[error("remote origin is not an exact HTTPS origin")]
     InvalidOrigin,
-    /// The allowed origin set is empty, has a duplicate, or exceeds 32.
     #[error("remote origin set is empty, duplicated or over its V1 bound")]
     InvalidOriginSet,
-    /// The trust root set is invalid.
     #[error("remote trust roots are invalid")]
     InvalidTrustRoots,
-    /// A deadline is zero or above its V1 maximum.
     #[error("remote deadline is zero or above its V1 maximum")]
     InvalidDeadline,
-    /// A locator, registry origin, repository or token service is not valid
-    /// for its role.
     #[error("remote locator is invalid")]
     InvalidLocator,
-    /// A locator's origin is not in the allowed origin set.
     #[error("remote locator origin is not allowed")]
     UnconfiguredOrigin,
 }
@@ -295,7 +267,6 @@ impl RemoteTransportConfigV1 {
         })
     }
 
-    /// Use `provider` for credentials instead of anonymous access.
     #[must_use]
     pub fn with_credentials(mut self, provider: Arc<dyn CredentialProviderV1>) -> Self {
         self.credentials = Some(provider);
@@ -310,13 +281,10 @@ impl RemoteTransportConfigV1 {
         &self.deadlines
     }
 
-    /// Whether `url` may be requested: a valid request URL whose exact
-    /// origin is allowed.
     pub(super) fn allows(&self, url: &Url) -> bool {
         requestable(url) && self.origins.contains(&OriginV1::of(url))
     }
 
-    /// The `Authorization` value for a request to `url`'s origin.
     pub(super) fn authorization(&self, url: &Url) -> Result<Option<String>, ReleaseSourceErrorV1> {
         self.credentials.as_ref().map_or(Ok(None), |provider| {
             provider.credential(&OriginV1::of(url)).authorization()
@@ -337,7 +305,6 @@ pub(super) fn requestable(url: &Url) -> bool {
         && url.as_str().len() <= MAX_URL_BYTES
 }
 
-/// `text` as an exact `https://host[:port]` origin URL.
 pub(super) fn exact_origin(text: &str) -> Option<Url> {
     Url::parse(text)
         .ok()
