@@ -77,6 +77,18 @@ impl Standing {
         }
     }
 
+    /// Accept a subject that has an active, retained or pending key.
+    ///
+    /// # Errors
+    /// Returns `NotEnrolled` when the subject has no live key.
+    pub const fn require_live(self) -> Result<(), CliError> {
+        if self.active || self.retained || self.pending {
+            Ok(())
+        } else {
+            Err(CliError::NotEnrolled)
+        }
+    }
+
     /// Accept a subject that has an active key.
     ///
     /// # Errors

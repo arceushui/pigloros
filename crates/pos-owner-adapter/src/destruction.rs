@@ -67,8 +67,9 @@ use pos_store::owner_store_binding::{
     OwnerStoreBindingErrorV1, ProtectedStoreFileBindingV1, QualifiedSqliteStoreV1,
 };
 use pos_store::sqlite::owner_store_adapters::{
-    complete_key_destruction, confirm_key_deletion, key_deletion_receipts,
-    pending_key_destructions, record_key_deletion_started,
+    begin_subject_destructions, complete_key_destruction, confirm_key_deletion,
+    key_deletion_receipts, pending_key_destructions, record_key_deletion_started,
+    DESTROY_AUTHORIZATION_CONFLICT,
 };
 use pos_store::sqlite::subject_key_deletion::{
     SubjectKeyDeletionArtifactV1, SubjectKeyDeletionRowV1, SubjectKeyDeletionStateV1,
@@ -117,6 +118,10 @@ pub enum DestructionFailureV1 {
     /// this process.
     #[error("owner store context quarantined")]
     ContextQuarantined,
+    /// A destruction of the owner's key is already pending under another
+    /// authorization; the pass marked and destroyed nothing.
+    #[error("destruction pending under another authorization")]
+    AuthorizationConflict,
 }
 
 /// What one pass over the pending destructions did.
@@ -161,6 +166,84 @@ pub fn destroy_identity(
     request: KeyDestructionRequestV1,
 ) -> Outcome {
     destroy_with(lock, owner, store, request, &mut std::thread::sleep)
+}
+
+/// Destroy every live `SubjectDataEncryption` key of `owner_id` in the bound
+/// `store` under the held `lock`.
+///
+/// The owner's exclusive lock is taken first. Every live epoch then becomes
+/// `DestructionPending` in one store transaction, and the destruction steps
+/// run for each epoch in ascending order. A failure of one epoch leaves it
+/// pending and is reported, and the pass goes on with the next epoch; a
+/// quarantined store context ends the pass.
+///
+/// # Errors
+/// Returns `DestructionRetryLater` when the owner's lock is held elsewhere,
+/// when the marking is refused, and when the store stays busy for the whole
+/// backoff schedule, and `ContextQuarantined` when the store context is
+/// quarantined. A failure of one epoch is not an error: it is listed in the
+/// report and the epoch stays pending.
+pub fn destroy_owner(
+    lock: &SubjectEncryptorLock,
+    store: &mut QualifiedSqliteStoreV1,
+    owner_id: &str,
+) -> Outcome<DestructionReportV1> {
+    destroy_owner_with(lock, store, owner_id, &mut std::thread::sleep)
+}
+
+fn destroy_owner_with(
+    lock: &SubjectEncryptorLock,
+    store: &mut QualifiedSqliteStoreV1,
+    owner_id: &str,
+    sleep: &mut dyn FnMut(Duration),
+) -> Outcome<DestructionReportV1> {
+    lock.try_lock_subject_owner_exclusive(owner_id)
+        .or(Err(RETRY_LATER))
+        .and_then(|owner| {
+            mark_pending(&mut *store, &mut *sleep, owner_id)
+                .map(|requests| destroy_each(lock, &owner, store, requests, sleep))
+        })
+}
+
+fn mark_pending(
+    store: &mut QualifiedSqliteStoreV1,
+    sleep: &mut dyn FnMut(Duration),
+    owner_id: &str,
+) -> Outcome<Vec<KeyDestructionRequestV1>> {
+    Stores { store, sleep }.run(|binding| begin_subject_destructions(binding, owner_id))
+}
+
+fn destroy_each(
+    lock: &SubjectEncryptorLock,
+    owner: &SubjectOwnerExclusiveGuard<'_>,
+    store: &mut QualifiedSqliteStoreV1,
+    requests: Vec<KeyDestructionRequestV1>,
+    sleep: &mut dyn FnMut(Duration),
+) -> DestructionReportV1 {
+    report_of(requests.into_iter().map(|request| {
+        (
+            request.identity,
+            destroy_with(lock, owner, &mut *store, request, &mut *sleep),
+        )
+    }))
+}
+
+/// Collect the outcomes in order, stopping after the first quarantined
+/// context so that no later epoch is attempted.
+fn report_of(outcomes: impl IntoIterator<Item = (KeyIdentityV1, Outcome)>) -> DestructionReportV1 {
+    let mut report = DestructionReportV1::default();
+    for (identity, outcome) in outcomes {
+        match outcome {
+            Ok(()) => report.destroyed.push(identity),
+            Err(failure) => {
+                report.failed.push((identity, failure));
+                if failure == DestructionFailureV1::ContextQuarantined {
+                    break;
+                }
+            }
+        }
+    }
+    report
 }
 
 fn resume_with(
@@ -253,7 +336,17 @@ impl Stores<'_> {
         self.store
             .guarded(operation)
             .map_err(refusal)
-            .and_then(|ran| ran.or(Err(Step::Fail(RETRY_LATER))))
+            .and_then(|ran| ran.map_err(|error| Step::Fail(failure_of(&error))))
+    }
+}
+
+/// The failure of an operation that began and ended in `error`.
+fn failure_of(error: &CoreError) -> DestructionFailureV1 {
+    match error {
+        CoreError::Storage(message) if message == DESTROY_AUTHORIZATION_CONFLICT => {
+            DestructionFailureV1::AuthorizationConflict
+        }
+        _ => RETRY_LATER,
     }
 }
 

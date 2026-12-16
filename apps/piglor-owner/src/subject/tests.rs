@@ -206,6 +206,16 @@ fn rotation_needs_an_active_key() {
 }
 
 #[test]
+fn destruction_needs_a_subject_with_an_active_retained_or_pending_key() {
+    let live = |active, retained, pending| standing_of(active, retained, pending).require_live();
+    assert_eq!(live(true, false, false), Ok(()));
+    assert_eq!(live(false, true, false), Ok(()));
+    assert_eq!(live(false, false, true), Ok(()));
+    assert_eq!(live(true, true, true), Ok(()));
+    assert_eq!(live(false, false, false), NOT_ENROLLED);
+}
+
+#[test]
 fn the_active_epoch_is_the_registered_active_data_key() -> TestResult {
     let fixture = Installed::enrolled()?;
     let request = fixture.request(Command::Rotate, None);

@@ -22,6 +22,7 @@ pub const HELP: &str = concat!(
     "  read-field     <subject-id> <sqlite-path> <field-tag>  plaintext on standard output\n",
     "  grant-consent  <subject-id> <sqlite-path>              policy document on standard input\n",
     "  rotate         <subject-id> <sqlite-path>              subject ID typed on the terminal\n",
+    "  destroy        <subject-id> <sqlite-path>              subject ID typed on the terminal\n",
 );
 
 /// One owner command.
@@ -37,15 +38,18 @@ pub enum Command {
     GrantConsent,
     /// Rotate the subject's data key to a new epoch.
     Rotate,
+    /// Destroy every data key of the subject.
+    Destroy,
 }
 
 impl Command {
-    const NAMES: [(&'static str, Self); 5] = [
+    const NAMES: [(&'static str, Self); 6] = [
         ("enroll", Self::Enroll),
         ("write-field", Self::WriteField),
         ("read-field", Self::ReadField),
         ("grant-consent", Self::GrantConsent),
         ("rotate", Self::Rotate),
+        ("destroy", Self::Destroy),
     ];
 
     fn from_name(name: &OsStr) -> Option<Self> {
