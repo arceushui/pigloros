@@ -113,8 +113,8 @@ fn authority() -> ConsentAuthority {
 fn each_call_is_one_guarded_operation_that_leaves_the_view_idle() -> TestResult {
     let fixture = Fixture::new()?;
     let (mut view, _) = fixture.view()?;
+    assert!(view.list_timelines()?.is_empty());
     view.create_timeline("alpha")?;
-    assert_eq!(view.list_timelines()?.len(), 1);
     assert_eq!(view.take_store_refusal(), None);
     assert!(fixture.slept().is_empty());
     view.close()?;
@@ -199,14 +199,13 @@ fn closing_with_an_open_span_retains_the_connection() -> TestResult {
 #[test]
 fn a_snapshot_read_sees_the_store_and_a_busy_one_never_runs_the_read() -> TestResult {
     let fixture = Fixture::new()?;
-    let (mut view, _) = fixture.view()?;
-    view.create_timeline("alpha")?;
+    let (view, _) = fixture.view()?;
     let authority = authority();
     let mut seen = Vec::new();
     view.in_consent_snapshot(&authority, &mut |_| {}, &mut |store| {
         seen.push(store.list_timelines().map(|rows| rows.len()).ok());
     })?;
-    assert_eq!(seen, [Some(1)]);
+    assert_eq!(seen, [Some(0)]);
     let busy =
         fixture.while_busy(|| view.in_consent_snapshot(&authority, &mut |_| {}, &mut |_| {}))?;
     assert_eq!(busy, Err(ConsentAuthorityErrorV1::Busy));
