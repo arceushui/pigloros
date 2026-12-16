@@ -127,6 +127,16 @@ fn pend(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
     Ok(())
 }
 
+fn registry_holding(
+    store: &SqliteStore,
+    identity: KeyIdentityV1,
+    seed: u8,
+) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = store.load_key_registry()?.ok_or("no registry")?;
+    registry.register_key(KeyRegistrationV1::new(identity, digest(seed), None))?;
+    Ok(registry)
+}
+
 /// A pending epoch-one record of an owner id that the generic registry path
 /// accepts whatever its form.
 fn pend_owner(store: &mut SqliteStore, owner_id: &str, seed: u8) -> TestResult {
@@ -135,9 +145,7 @@ fn pend_owner(store: &mut SqliteStore, owner_id: &str, seed: u8) -> TestResult {
         KeyRoleV1::SubjectDataEncryption,
         1,
     );
-    let mut registry = store.load_key_registry()?.ok_or("no registry")?;
-    registry.register_key(KeyRegistrationV1::new(identity, digest(seed), None))?;
-    store.save_key_registry(&registry)?;
+    store.save_key_registry(&registry_holding(store, identity, seed)?)?;
     store.begin_key_registry_destruction(KeyDestructionRequestV1::new(
         identity,
         digest(seed),

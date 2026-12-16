@@ -115,7 +115,8 @@ impl SubjectEncryptorLock {
             .into_iter()
             .chain(others.iter().cloned())
             .collect();
-        enforce(owner.holds(self, &name.owner_id()) && names.iter().all(|name| component(name)))
+        enforce(owner.holds(self, &name.owner_id()))
+            .and_then(|()| enforce(components(&names)))
             .and_then(|()| self.admit_artifact_directory())
             .and_then(|directory| {
                 names
@@ -229,9 +230,11 @@ impl Opening {
     }
 }
 
-/// Whether `name` is one path component of the directory.
-fn component(name: &[u8]) -> bool {
-    !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/')
+/// Whether every name is one path component of the directory.
+fn components(names: &[Vec<u8>]) -> bool {
+    names
+        .iter()
+        .all(|name| !matches!(name.as_slice(), b"" | b"." | b"..") && !name.contains(&b'/'))
 }
 
 /// Open and lock the file at `name`, or report that no entry has that name or
