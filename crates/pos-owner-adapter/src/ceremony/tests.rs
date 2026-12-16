@@ -1,7 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The ceremony functions over a composed owner root: which epoch an
-//! enrollment takes, what it stores, what an unlock returns, and that the
-//! bridge is built only after the adapter opened.
 
 use std::cell::Cell;
 use std::fs::{self, DirBuilder, Permissions};
@@ -127,7 +124,6 @@ fn create_store(path: &Path, subject: EntityId) -> TestResult {
     Ok(())
 }
 
-/// A bridge over the honest fixture page for `credential`.
 fn built(credential: &[u8], start_counter: u32) -> Result<Bridge, BridgeError> {
     let clock = FakeClock::start();
     let loopback = FakeLoopback::default();
@@ -170,8 +166,6 @@ fn keyring(subject: EntityId) -> TestResult<SubjectKeyringV1> {
     )?)
 }
 
-/// Run `body` over the seams of a composed root, then close the root whatever
-/// the outcome of `body` was.
 fn with_root(
     fixture: &Fixture,
     body: impl FnOnce(&mut OwnerRootSeamsV1<'_>) -> TestResult,
