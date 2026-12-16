@@ -184,6 +184,12 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
         Some("provision-local-erasure") => {
             provision_local_erasure_command(&args[2..], credential_directory)
         }
+        #[cfg(all(target_os = "linux", feature = "test-support"))]
+        Some("install-owner-store") => {
+            let output = piglor_gateway::store_installation::execute(&args[2..])?;
+            output_stdout!("{output}");
+            Ok(())
+        }
         Some("version") => {
             output_stdout!("piglor-gateway {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -874,6 +880,42 @@ mod coverage_tests {
         )
         .is_err());
         assert!(finish_run(Ok::<(), std::io::Error>(()), Ok::<(), std::io::Error>(()),).is_ok());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn install_owner_store_is_dispatched_to_the_installation_command() {
+        let run = |arguments: &[&str]| {
+            let mut args = vec![
+                "piglor-gateway".to_owned(),
+                "install-owner-store".to_owned(),
+            ];
+            args.extend(arguments.iter().map(ToString::to_string));
+            super::run_with_args(&args)
+        };
+        let usage = run(&[]).err().map(|error| error.to_string());
+        assert_eq!(
+            usage.as_deref(),
+            Some("Usage: piglor-gateway install-owner-store <sqlite-path>")
+        );
+        let directory = tempfile::tempdir().ok();
+        let missing = directory
+            .as_ref()
+            .map(|directory| {
+                directory
+                    .path()
+                    .join("missing.db")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_default();
+        let refused = run(&[missing.as_str()])
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(
+            refused.as_deref(),
+            Some("storage error: protected store installation unavailable")
+        );
     }
 
     #[test]
