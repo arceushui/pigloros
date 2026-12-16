@@ -3,8 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use pos_core::{
-    EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
-    KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
+    Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
 };
 use pos_crypto::subject_key::subject_owner_id;
 use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
@@ -12,7 +11,7 @@ use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 use super::*;
 use crate::command::Command;
 use crate::subject::Standing;
-use crate::test_support::{open_attached, Installed, SoftEnv, TestResult};
+use crate::test_support::{Installed, SoftEnv, TestResult};
 
 const PROMPT: &[u8] = b"Type the subject ID to confirm: ";
 const FENCE_INSERT: &str = "INSERT INTO erasure_fence_rows \
@@ -336,19 +335,10 @@ fn a_pending_destruction_of_another_authorization_is_refused_and_marks_nothing()
     let owner = OwnerIdV1::new(subject_owner_id(fixture.subject)?)?;
     let foreign = KeyDestructionRequestV1::new(
         KeyIdentityV1::new(owner, KeyRoleV1::SubjectDataEncryption, 1),
-        Hash::from_bytes([1; 32]),
+        Hash::from_bytes([7; 32]),
         Hash::from_bytes([9; 32]),
     );
-    let mut store = open_attached(&fixture.store_path())?;
-    let mut registry = store.load_key_registry()?.ok_or("registry")?;
-    registry.register_key(KeyRegistrationV1::new(
-        foreign.identity,
-        foreign.expected_material_digest,
-        None,
-    ))?;
-    store.save_key_registry(&registry)?;
-    store.begin_key_registry_destruction(foreign)?;
-    drop(store);
+    fixture.pend_with_a_mismatched_wrap(fixture.subject)?;
     fixture.install()?;
     let signing = fs::read(fixture.state_leaf().join("owner-signing-key.v1")).ok();
 
