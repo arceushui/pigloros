@@ -6,7 +6,6 @@ use crate::hid::MAX_MESSAGE_BYTES;
 
 const REFUSED: BridgeError = BridgeError::Unavailable(UnavailableCode::PrfUnsupported);
 
-/// The parts of an `authenticatorGetInfo` body a test varies.
 #[derive(Clone, Copy)]
 struct Info {
     versions: &'static [&'static str],

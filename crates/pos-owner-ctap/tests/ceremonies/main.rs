@@ -1,7 +1,3 @@
-//! P-tier tests of the ADR-110 E20 native CTAP2 client (Redmine #1475): the client against the
-//! in-process software authenticator, the fixture's own refusals, and full enrollment and unlock
-//! through `OwnerBridge`, the real codec and the shared verifier.
-
 mod bridge;
 mod client;
 mod soft;
@@ -31,7 +27,6 @@ use pos_owner_ctap::{
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// The PIN every software authenticator is set up with.
 const PIN: &[u8] = b"2468";
 
 const CLIENT_FAILED: BridgeError = BridgeError::Lifecycle(LifecycleCode::ClientFailed);
@@ -39,7 +34,6 @@ const TIMEOUT: BridgeError = BridgeError::Lifecycle(LifecycleCode::InteractionTi
 const PRF_UNSUPPORTED: BridgeError = BridgeError::Unavailable(UnavailableCode::PrfUnsupported);
 const NO_TERMINAL: BridgeError = BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable);
 
-/// The CBOR request prefixes the in-memory device can intercept.
 const GET_INFO: &[u8] = &[0x04];
 const PIN_RETRIES: &[u8] = &[0x06, 0xa1, 0x02, 0x01];
 const UV_RETRIES: &[u8] = &[0x06, 0xa1, 0x02, 0x07];
@@ -49,20 +43,16 @@ const TOKEN_PIN: &[u8] = &[0x06, 0xa6, 0x01, 0x02, 0x02, 0x09];
 const MAKE_CREDENTIAL: &[u8] = &[0x01];
 const GET_ASSERTION: &[u8] = &[0x02];
 
-/// Make a codec or verifier failure usable with `?`.
 fn text<T, E: Display>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| error.to_string())
 }
 
-/// One scripted answer to a PIN request.
-/// One scripted answer to a PIN request: the time the user takes, then the outcome.
 struct Entry {
     delay: Duration,
     outcome: Result<Vec<u8>, BridgeError>,
     honours_deadline: bool,
 }
 
-/// A scripted terminal: it answers each PIN request with the next queued entry.
 #[derive(Clone)]
 struct Prompt {
     clock: FakeClock,
@@ -97,7 +87,6 @@ impl Prompt {
         self.push(Duration::ZERO, Err(error), true);
     }
 
-    /// The user takes `delay`; a prompt that honours the deadline then gives up at it.
     fn enter_after(&self, delay: Duration, pin: &[u8], honours_deadline: bool) {
         self.push(delay, Ok(pin.to_vec()), honours_deadline);
     }
@@ -139,7 +128,6 @@ impl PinPrompt for Prompt {
     }
 }
 
-/// One ceremony's host-drawn values, derived from a label.
 struct Ceremony {
     id: CeremonyId,
     challenge: WebAuthnChallenge,
@@ -194,7 +182,6 @@ impl Ceremony {
     }
 }
 
-/// What the shared verifier accepted from a Create reply.
 struct Enrolled {
     credential_id: Vec<u8>,
     public_key: CoseEs256PublicKey,
@@ -204,7 +191,6 @@ struct Enrolled {
     transports: Vec<u8>,
 }
 
-/// A client over a software authenticator with the PIN [`PIN`].
 struct Rig {
     clock: FakeClock,
     device: MemoryHid,
@@ -234,7 +220,6 @@ impl Rig {
         self.clock.now() + Duration::from_mins(2)
     }
 
-    /// Run one ceremony and return the reply payload.
     fn perform(
         &mut self,
         request: &RequestImage,
@@ -249,7 +234,6 @@ impl Rig {
         Ok(reply.as_bytes()[..length].to_vec())
     }
 
-    /// Create a credential and verify it with the shared verifier.
     fn create(&mut self, ceremony: &Ceremony) -> Result<Enrolled, Box<dyn Error>> {
         let payload = self.perform(&ceremony.create_request()?, CeremonyKind::Create)?;
         let reply = text(decode_attestation_reply(&payload))?;
@@ -265,7 +249,6 @@ impl Rig {
         })
     }
 
-    /// Assert with `enrolled` and return the verified PRF output and counter.
     fn get(
         &mut self,
         ceremony: &Ceremony,
@@ -288,7 +271,6 @@ impl Rig {
         Ok((*verified.prf_first().as_bytes(), verified.sign_count()))
     }
 
-    /// The command prefixes of every CBOR request so far, matched against `known`.
     fn commands(&self, known: &[&[u8]]) -> Vec<usize> {
         self.device
             .requests()
@@ -303,7 +285,6 @@ impl Rig {
     }
 }
 
-/// The canonical CBOR head of `major` with argument `value` (below 65,536).
 fn head(major: u8, value: usize) -> Vec<u8> {
     let major = major << 5;
     let [high, low] = u16::try_from(value).unwrap_or(u16::MAX).to_be_bytes();
@@ -314,21 +295,18 @@ fn head(major: u8, value: usize) -> Vec<u8> {
     }
 }
 
-/// A CBOR byte string.
 fn bytes(value: &[u8]) -> Vec<u8> {
     let mut encoded = head(2, value.len());
     encoded.extend_from_slice(value);
     encoded
 }
 
-/// A CBOR text string.
 fn text_item(value: &str) -> Vec<u8> {
     let mut encoded = head(3, value.len());
     encoded.extend_from_slice(value.as_bytes());
     encoded
 }
 
-/// A CBOR map of already-encoded keys and values.
 fn map(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut encoded = head(5, entries.len());
     for (key, value) in entries {
@@ -338,14 +316,12 @@ fn map(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     encoded
 }
 
-/// A successful reply carrying `body`.
 fn ok(body: &[u8]) -> Vec<u8> {
     let mut reply = vec![0];
     reply.extend_from_slice(body);
     reply
 }
 
-/// 32 distinct non-secret bytes for coordinates and padding.
 fn counting(length: usize) -> Vec<u8> {
     (0..length)
         .map(|index| u8::try_from(index % 251).unwrap_or(0))
