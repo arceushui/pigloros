@@ -97,7 +97,9 @@ pub use erasure_host::{
     LocalFreezePreparationV1,
 };
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-pub use erasure_host::{ConsentRevocationJournalV1, GatewayRevocationSignerV1};
+pub use erasure_host::{
+    ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
+};
 #[cfg(target_os = "linux")]
 pub use erasure_host::{LocalErasureClassCountV1, LocalErasureProjectionV1};
 #[cfg(target_os = "linux")]

@@ -7,6 +7,11 @@ license.workspace = true
 publish.workspace = true
 description = "Shared deployment-trust, Local Principal and credential loader of the Local erasure authority (ADR-136; #1450)"
 
+[features]
+# The Gateway revocation signer loader stays unavailable to deployable builds
+# until activation.
+test-support = ["pos-runtime/test-support"]
+
 [dependencies]
 pos-core = { path = "../pos-core" }
 pos-runtime = { path = "../pos-runtime" }
@@ -24,6 +29,8 @@ zeroize = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process", "std"] }
 
 [dev-dependencies]
+# The revocation signer loader is built against the test-support signer.
+pos-runtime = { path = "../pos-runtime", features = ["test-support"] }
 tempfile = { workspace = true }
 
 # The shared signing fixtures (tests/support/signing.rs) and the store
