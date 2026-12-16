@@ -47,11 +47,13 @@ use super::super::{
     Arc, ForkAppendSourcePermitV1, ForkClassifierRegistrarPermitV1, ForkEventSuffixV1, NonZeroU64,
 };
 use super::{QualifiedHostStoreV1, SqliteStore};
+#[cfg(target_os = "linux")]
 use crate::plugin_trust_registry::{
     ActivationEventInputV1, ActiveReleaseV1, AdmittedPluginReleaseReceiptV1,
     CurrentReleaseEvaluationV1, PluginRollbackReceiptV1, PluginTrustLedgerRowV1,
-    PluginTrustPolicyRegistryErrorV1, PolicyAdvanceOutcomeV1, ProvisionOutcomeV1,
-    RetainedPolicyStateV1, RetainedReleaseDecisionV1, TrustEvaluationPointV1, TrustedUtcSecondV1,
+    PluginTrustPolicyRegistryErrorV1, PluginTrustPolicyRegistryV1, PolicyAdvanceOutcomeV1,
+    ProvisionOutcomeV1, RetainedPolicyStateV1, RetainedReleaseDecisionV1, TrustEvaluationPointV1,
+    TrustedUtcSecondV1,
 };
 use crate::{
     ClassifiedCounterfactualErrorV1, ClassifiedTickAuthorityV1, ForkAdmissionAuthorityErrorV1,
@@ -263,7 +265,7 @@ delegate! {
         exclusive lookup_pipeline_receipt(timeline: TimelineId, key: AppendDedupKey, attempt_id: PipelineAttemptIdV1) -> Result<PipelineReceiptLookupV1, CoreError>;
         exclusive purge_expired_pipeline_receipts_bounded(limit: NonZeroUsize) -> Result<PurgeOutcome, CoreError>;
     }
-    crate::plugin_trust_registry::PluginTrustPolicyRegistryV1 => {
+    PluginTrustPolicyRegistryV1 => {
         exclusive provision(anchor: &PluginTrustPolicyAnchorV1, tps1_bytes: &[u8]) -> Result<ProvisionOutcomeV1, PluginTrustPolicyRegistryErrorV1>;
         exclusive admit(anchor: &PluginTrustPolicyAnchorV1, tps1_bytes: &[u8], evidence: &VerifiedPluginTrustEvidenceV1, projection: &ValidatedPluginManifestProjectionV1, proofs: (&VerifiedPluginReleaseSignatureV1, &ValidatedPluginBundleContentV1), point: TrustEvaluationPointV1, activation: ActivationEventInputV1) -> Result<AdmittedPluginReleaseReceiptV1, PluginTrustPolicyRegistryErrorV1>;
         exclusive rollback(anchor: &PluginTrustPolicyAnchorV1, tps1_bytes: &[u8], evidence: &VerifiedPluginTrustEvidenceV1, target: &ValidatedPluginManifestProjectionV1, proofs: (&VerifiedPluginReleaseSignatureV1, &ValidatedPluginBundleContentV1), point: TrustEvaluationPointV1, activation: ActivationEventInputV1) -> Result<PluginRollbackReceiptV1, PluginTrustPolicyRegistryErrorV1>;
