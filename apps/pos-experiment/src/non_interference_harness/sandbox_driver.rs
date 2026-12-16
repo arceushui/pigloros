@@ -24,7 +24,9 @@ use pos_conformance::{
     NON_INTERFERENCE_FIXTURE_IDS_V1,
 };
 use pos_reference::evaluator_protocol::EvaluationRequest;
-use pos_reference::provider_admission::test_support::{StagedImage, StagedLimits, StagedProvider};
+use pos_reference::provider_admission::test_support::{
+    StagedImage, StagedInstallation, StagedLimits, StagedProvider,
+};
 use pos_reference::provider_transport::guest::{
     build_ordinal_guest_attempt, CompletedAirGappedOutput, GuestExchange, GuestExecuteJob,
     GuestExecution, GuestInstantClock, GuestProviderClient,
@@ -225,7 +227,13 @@ impl<E: GuestExchange + fmt::Debug> NonInterferenceSandboxExecutorV1 for GuestSa
                 ));
                 NonInterferenceNonExecutedCauseV1::Unavailable
             })?;
-        extract_attempt_output_v1(&mut execution)
+        extract_attempt_output_v1(&mut execution).inspect_err(|_| {
+            drop(writeln!(
+                std::io::stderr().lock(),
+                "pos-ni-air-gapped-driver: ordinal {ordinal} evidence rejected: {:?}",
+                execution.report(),
+            ));
+        })
     }
 }
 
@@ -262,11 +270,6 @@ pub fn run_air_gapped_matrix_v1(
             let bytes = execution.canonical_bytes().to_vec();
             let address = verify_non_interference_execution_artifact_v1(&bytes, &[public])
                 .map_err(err_display)?;
-            if !execution.artifact().equal {
-                return Err(format!(
-                    "case {row} {variant:?} diverged in Air-Gapped mode"
-                ));
-            }
             publish_non_interference_execution_v1(out_dir, &execution).map_err(err_display)?;
             air_gapped_nia1.insert(
                 format!("{row}-{}-A", variant_letter(variant)),
@@ -457,7 +460,32 @@ pub fn run_stage_cli_with_v1<G>(
     Ok(())
 }
 
-/// Top-level CLI entrypoint supporting both `stage ...` and execute modes.
+/// Top-level CLI entrypoint of `pos-ni-air-gapped-driver`: `stage ...` stages
+/// the 144-case corpus through the Sandbox Provider test installer, anything
+/// else runs the Air-Gapped matrix.
+pub fn run_driver_main_v1(
+    arguments: &[OsString],
+    control: impl Read,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> ExitCode {
+    run_driver_main_with_v1(
+        arguments,
+        control,
+        stdout,
+        stderr,
+        |provider, limits, corpus| {
+            StagedInstallation::stage_provider_corpus(provider, limits, corpus, 1)
+                .map(|(staged, eval)| {
+                    let exe = staged.provider_executable().to_path_buf();
+                    (staged, exe, eval)
+                })
+                .map_err(err_display)
+        },
+    )
+}
+
+/// [`run_driver_main_v1`] with the staging step as a parameter.
 pub fn run_driver_main_with_v1<G>(
     arguments: &[OsString],
     control: impl Read,

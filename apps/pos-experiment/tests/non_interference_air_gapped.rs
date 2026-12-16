@@ -1168,6 +1168,21 @@ mod linux_subject_dispatch {
             ),
             std::process::ExitCode::FAILURE
         );
+
+        // The production staging closure refuses the stub image and certificate.
+        let real_dir = tempfile::tempdir()?;
+        let real_exports = real_dir.path().join("exports");
+        fs::create_dir_all(&real_exports)?;
+        let mut real_args = main_stage_args;
+        real_args[8] = real_exports.as_os_str().to_os_string();
+        let real_exit =
+            pos_experiment::non_interference_harness::sandbox_driver::run_driver_main_v1(
+                &real_args,
+                Cursor::new(Vec::<u8>::new()),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+        assert_eq!(real_exit, std::process::ExitCode::FAILURE);
         Ok(())
     }
 
