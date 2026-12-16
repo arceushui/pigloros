@@ -794,7 +794,7 @@ pub trait Driver: Send + Sync {
     /// and field it declares. Registration rejects more than
     /// [`MAX_INTERVENTION_TARGETS_V1`] targets, a field over
     /// [`MAX_INTERVENTION_TARGET_FIELD_BYTES_V1`] bytes, a schema ID of zero, an
-    /// empty field and a duplicate with
+    /// empty field, a field with a control character and a duplicate with
     /// [`crate::PluginCompositionErrorV1::InvalidInterventionTargets`].
     fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
         vec![]
