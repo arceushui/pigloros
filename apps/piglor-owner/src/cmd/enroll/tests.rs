@@ -338,16 +338,14 @@ fn an_unreadable_registry_refuses_at_startup_with_no_effect() -> TestResult {
 
 #[test]
 fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestResult {
-    let (fixture, mut store) = seeded_store(&[1])?;
-    store.begin_key_registry_destruction(request_of(&fixture, 1)?)?;
-    drop(store);
+    let fixture = Installed::uninstalled()?;
+    fixture.pend_with_a_mismatched_wrap(fixture.subject)?;
     fixture.install()?;
     let before = snapshot(&fixture)?;
     assert_eq!(
         enroll(&fixture, &mut fixture.env()),
         Err(CliError::DestructionRetryLater)
     );
-    assert!(before.0.is_empty());
     assert_eq!(snapshot(&fixture)?, before);
     Ok(())
 }

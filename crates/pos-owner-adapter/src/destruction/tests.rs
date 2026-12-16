@@ -20,8 +20,10 @@ use pos_owner_bridge_codec::{
     SubjectCredentialBindingInputV1, SubjectCredentialBindingV1, SubjectId, TransportCodes,
     MAX_SUBJECT_CREDENTIAL_BINDING_BYTES,
 };
-use pos_store::owner_store_composition::release_retired_roots_in;
+use pos_store::owner_store_binding::OwnerStoreContextV1;
+use pos_store::owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1};
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
+use pos_store::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use pos_store::sqlite::owner_store_adapters::{
     confirm_key_deletion, key_lifecycle, record_key_deletion_started,
 };
@@ -34,7 +36,7 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use super::*;
-use crate::root::{OwnerRootPathsV1, OwnerRootV1};
+use crate::root::{OwnerRootErrorV1, OwnerRootPathsV1, OwnerRootV1};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -122,6 +124,33 @@ fn registry_with(store: &SqliteStore, byte: u8, epoch: u64) -> TestResult<KeyReg
 fn pend(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
     store.save_key_registry(&registry_with(store, byte, epoch)?)?;
     store.begin_key_registry_destruction(request(byte, epoch)?)?;
+    Ok(())
+}
+
+fn registry_holding(
+    store: &SqliteStore,
+    identity: KeyIdentityV1,
+    seed: u8,
+) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = store.load_key_registry()?.ok_or("no registry")?;
+    registry.register_key(KeyRegistrationV1::new(identity, digest(seed), None))?;
+    Ok(registry)
+}
+
+/// A pending epoch-one record of an owner id that the generic registry path
+/// accepts whatever its form.
+fn pend_owner(store: &mut SqliteStore, owner_id: &str, seed: u8) -> TestResult {
+    let identity = KeyIdentityV1::new(
+        OwnerIdV1::new(owner_id)?,
+        KeyRoleV1::SubjectDataEncryption,
+        1,
+    );
+    store.save_key_registry(&registry_holding(store, identity, seed)?)?;
+    store.begin_key_registry_destruction(KeyDestructionRequestV1::new(
+        identity,
+        digest(seed),
+        digest(200),
+    ))?;
     Ok(())
 }
 
@@ -260,14 +289,66 @@ fn installed_store(
     Ok(database)
 }
 
-/// The roots of one test and the directory whose retired guards the test
+/// The store and the lock a root composes, without the startup steps, so
+/// that a test builds a state that the destruction resume has not touched.
+struct Parts {
+    store: QualifiedSqliteStoreV1,
+    lock: SubjectEncryptorLock,
+}
+
+struct PartSeams<'a> {
+    store: &'a mut QualifiedSqliteStoreV1,
+    lock: &'a SubjectEncryptorLock,
+}
+
+impl Parts {
+    fn seams(&mut self) -> PartSeams<'_> {
+        PartSeams {
+            store: &mut self.store,
+            lock: &self.lock,
+        }
+    }
+}
+
+fn open_store(database: &Path) -> TestResult<QualifiedSqliteStoreV1> {
+    let guard =
+        OwnerStoreRootGuardV1::lock_lease_free(database, MAIN, OwnerStoreModeLockKindV1::Shared)
+            .ok()
+            .ok_or("guard")?;
+    let composed = guard
+        .open(Arc::new(OwnerStoreContextV1::default()))
+        .ok()
+        .ok_or("store")?;
+    Ok(composed.store)
+}
+
+/// The empty ledger and the key directory that compose leaves behind.
+fn prepare_state(lock: &SubjectEncryptorLock) -> TestResult {
+    let empty = SubjectNonceLedgerV1::new(Vec::new())?;
+    lock.provision_nonce_ledger_if_absent(empty.as_bytes())
+        .ok()
+        .ok_or("ledger")?;
+    lock.list_and_read_subject_key_artifacts()
+        .ok()
+        .ok_or("keys")?;
+    Ok(())
+}
+
+fn open_parts(state: &Path, database: &Path) -> TestResult<Parts> {
+    let lock = SubjectEncryptorLock::acquire(state).ok().ok_or("lock")?;
+    let store = open_store(database)?;
+    prepare_state(&lock)?;
+    Ok(Parts { store, lock })
+}
+
+/// The parts of one test and the directory whose retired guards the test
 /// gives back, so tests sharing a process never exhaust the retirement slot.
-struct ClosingRoot(Vec<OwnerRootV1>, PathBuf);
+struct ClosingRoot(Vec<Parts>, PathBuf);
 
 impl Drop for ClosingRoot {
     fn drop(&mut self) {
-        for root in std::mem::take(&mut self.0) {
-            root.close().ok();
+        for parts in std::mem::take(&mut self.0) {
+            parts.store.close().ok();
         }
         release_retired_roots_in(&self.1);
     }
@@ -283,20 +364,55 @@ impl World {
     fn open(seed: impl FnOnce(&mut SqliteStore) -> TestResult) -> TestResult<Self> {
         let state = private_directory()?;
         let database = installed_store(seed)?;
-        let root = OwnerRootV1::compose(&OwnerRootPathsV1 {
-            state_directory: state.path(),
-            database_directory: database.path(),
-            main_basename: MAIN,
-        })?;
+        let parts = open_parts(state.path(), database.path())?;
         Ok(Self {
-            root: ClosingRoot(vec![root], database.path().to_path_buf()),
+            root: ClosingRoot(vec![parts], database.path().to_path_buf()),
             state,
             database,
         })
     }
 
-    fn root(&mut self) -> &mut OwnerRootV1 {
+    fn root(&mut self) -> &mut Parts {
         &mut self.root.0[0]
+    }
+
+    fn close_parts(&mut self) -> TestResult {
+        for parts in std::mem::take(&mut self.root.0) {
+            parts.store.close().ok().ok_or("close")?;
+        }
+        Ok(())
+    }
+
+    fn compose_and_close(&self) -> Option<OwnerRootErrorV1> {
+        let composed = OwnerRootV1::compose(&OwnerRootPathsV1 {
+            state_directory: self.state.path(),
+            database_directory: self.database.path(),
+            main_basename: MAIN,
+        });
+        composed.map_or_else(Some, |root| root.close().err())
+    }
+
+    /// Close the parts, run `sql` over the closed store, compose the owner
+    /// root as the next invocation does, close it, and open the parts again.
+    fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
+        self.close_parts()?;
+        self.raw_connection()?.execute_batch(sql)?;
+        let refusal = self.compose_and_close();
+        let parts = open_parts(self.state.path(), self.database.path())?;
+        self.root.0.push(parts);
+        Ok(refusal)
+    }
+
+    fn restart(&mut self) -> TestResult<Option<OwnerRootErrorV1>> {
+        self.restart_after("")
+    }
+
+    fn registry_state(&self) -> TestResult<Vec<u8>> {
+        Ok(self.raw_connection()?.query_row(
+            "SELECT state_cbor FROM key_registry WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     fn leaf(&self) -> PathBuf {
@@ -757,18 +873,27 @@ fn a_file_that_appeared_after_an_absent_at_start_receipt_fails_closed() -> TestR
 #[test]
 fn resumes_a_ledger_replacement_that_already_happened() -> TestResult {
     let mut world = pending_one()?;
+    world.set_ledger(&[(2, 1)])?;
     let key = row(1, 1, world.file_id())?.identity_key();
     world.start((1, 1), SNL1, &key)?;
-    let ledger = sha(&world.ledger_bytes()?);
+    let ledger_file = world.leaf().join(LEDGER);
+    let before = file_id_of(&ledger_file)?;
 
     assert_eq!(world.run(), destroyed(&[(1, 1)])?);
 
+    assert_ne!(file_id_of(&ledger_file)?, before);
+    assert_eq!(world.ledger_epochs()?, vec![1]);
     let rows = world.receipts(1, 1)?;
     assert_eq!(
         rows.iter()
             .filter(|row| row.artifact == SNL1)
             .collect::<Vec<_>>(),
-        vec![&confirmed(&request(1, 1)?, SNL1, &key, &ledger)]
+        vec![&confirmed(
+            &request(1, 1)?,
+            SNL1,
+            &key,
+            &sha(&world.ledger_bytes()?)
+        )]
     );
     world.expect_destroyed(1, 1)
 }
@@ -907,18 +1032,32 @@ fn a_directory_that_cannot_be_listed_keeps_the_identity_pending_for_a_retry() ->
 }
 
 #[test]
-fn a_file_of_the_identity_under_an_unreserved_name_refuses_the_inventory() -> TestResult {
+fn a_file_of_the_identity_under_an_unreserved_name_is_deleted_like_the_others() -> TestResult {
     let mut world = pending_one()?;
-    fs::create_dir_all(world.leaf().join(KEYS))?;
-    fs::write(world.leaf().join(KEYS).join("loose"), wrap_bytes(1, 1)?)?;
+    world.stage_all(1, 1)?;
+    world.set_ledger(&[(1, 1)])?;
+    let loose = world.leaf().join(KEYS).join("loose");
+    fs::write(&loose, wrap_bytes(1, 1)?)?;
+    fs::set_permissions(&loose, Permissions::from_mode(0o600))?;
+    let loose_id = file_id_of(&loose)?;
+    let wrap = file_id_of(&world.path(true, 1, 1, "")?)?;
 
-    assert_eq!(
-        world.run(),
-        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
-    );
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
 
-    assert_eq!(world.files()?, vec!["loose".to_owned()]);
-    world.expect_pending(1, 1)
+    let request = request(1, 1)?;
+    let mut expected = vec![
+        confirmed(&request, WRAP, &loose_id, b"ENOENT"),
+        confirmed(&request, WRAP, &wrap, b"ENOENT"),
+    ];
+    expected.sort_by(|left, right| left.artifact_identity.cmp(&right.artifact_identity));
+    let wraps: Vec<_> = world
+        .receipts(1, 1)?
+        .into_iter()
+        .filter(|row| row.artifact == WRAP)
+        .collect();
+    assert_eq!(wraps, expected);
+    assert!(world.files()?.is_empty());
+    world.expect_destroyed(1, 1)
 }
 
 #[test]
@@ -936,32 +1075,256 @@ fn a_reserved_name_holding_another_identity_refuses_the_inventory() -> TestResul
 }
 
 #[test]
-fn a_file_of_the_identity_under_the_name_of_another_epoch_refuses_the_inventory() -> TestResult {
+fn a_file_of_the_identity_under_the_name_of_another_epoch_is_deleted() -> TestResult {
     let mut world = pending_one()?;
     world.stage_all(1, 1)?;
+    world.set_ledger(&[(1, 1)])?;
     world.stage(SubjectKeyArtifactKind::Wrap, 1, 2, &wrap_bytes(1, 1)?)?;
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    assert!(world.files()?.is_empty());
+    world.expect_destroyed(1, 1)
+}
+
+#[test]
+fn a_reserved_name_of_the_other_kind_holding_the_identity_refuses_the_inventory() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage(SubjectKeyArtifactKind::Wrap, 1, 1, &binding_bytes(1, 1)?)?;
 
     assert_eq!(
         world.run(),
         failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
     );
 
-    assert_eq!(world.files()?.len(), 3);
+    assert_eq!(world.files()?.len(), 1);
     world.expect_pending(1, 1)
 }
 
 #[test]
-fn a_file_that_cannot_be_opened_privately_keeps_the_identity_pending() -> TestResult {
+fn a_reserved_name_of_the_other_kind_refuses_once_its_own_kind_is_confirmed() -> TestResult {
+    let mut world = pending_one()?;
+    world.start((1, 1), WRAP, &ABSENT_AT_START_IDENTITY)?;
+    world.confirm((1, 1), WRAP, &ABSENT_AT_START_IDENTITY)?;
+    world.stage(SubjectKeyArtifactKind::Wrap, 1, 1, &binding_bytes(1, 1)?)?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    assert_eq!(world.files()?.len(), 1);
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn reserved_names_of_another_owner_or_epoch_holding_the_identity_are_deleted() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage_all(1, 1)?;
+    world.set_ledger(&[(1, 1)])?;
+    world.stage(SubjectKeyArtifactKind::Wrap, 2, 1, &binding_bytes(1, 1)?)?;
+    world.stage(SubjectKeyArtifactKind::Binding, 1, 2, &wrap_bytes(1, 1)?)?;
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    assert!(world.files()?.is_empty());
+    world.expect_destroyed(1, 1)
+}
+
+#[test]
+fn a_reserved_file_that_is_not_private_is_a_definite_failure() -> TestResult {
     let mut world = pending_one()?;
     world.stage_wrap(1, 1)?;
-    fs::set_permissions(world.path(true, 1, 1, "")?, Permissions::from_mode(0o644))?;
+    let wrap = world.path(true, 1, 1, "")?;
+    fs::set_permissions(&wrap, Permissions::from_mode(0o644))?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    fs::set_permissions(&wrap, Permissions::from_mode(0o600))?;
+    fs::hard_link(&wrap, world.state.path().join("link"))?;
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    assert_eq!(world.files()?.len(), 1);
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn a_file_that_another_holder_locks_is_retried_later() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage_wrap(1, 1)?;
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(world.path(true, 1, 1, "")?)?;
+    holder.try_lock()?;
 
     assert_eq!(
         world.run(),
         failed(1, 1, DestructionFailureV1::DestructionRetryLater)?
     );
 
+    drop(holder);
     assert_eq!(world.files()?.len(), 1);
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn an_identity_that_can_name_no_key_file_is_a_definite_failure() -> TestResult {
+    let nil = "subject:00000000000000000000000000000000";
+    let mut world = World::open(|store| {
+        pend(store, 1, 1)?;
+        pend_owner(store, nil, 7)?;
+        pend_owner(store, "plain", 8)
+    })?;
+    world.stage_all(1, 1)?;
+    world.set_ledger(&[(1, 1)])?;
+
+    let report = world.run()?;
+
+    assert_eq!(report.destroyed, vec![identity(1, 1)?]);
+    assert_eq!(report.failed.len(), 2);
+    assert!(report
+        .failed
+        .iter()
+        .all(|(_, failure)| *failure == DestructionFailureV1::ArtifactInventoryUnrecognized));
+    Ok(())
+}
+
+#[test]
+fn a_first_run_without_a_ledger_row_leaves_the_ledger_untouched() -> TestResult {
+    let mut world = pending_one()?;
+    world.set_ledger(&[(2, 1)])?;
+    let ledger = world.leaf().join(LEDGER);
+    let (id, bytes) = (file_id_of(&ledger)?, world.ledger_bytes()?);
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    assert_eq!(file_id_of(&ledger)?, id);
+    assert_eq!(world.ledger_bytes()?, bytes);
+    world.expect_destroyed(1, 1)
+}
+
+#[test]
+fn a_resumed_absent_at_start_ledger_receipt_leaves_the_ledger_untouched() -> TestResult {
+    let mut world = pending_one()?;
+    world.start((1, 1), SNL1, &ABSENT_AT_START_IDENTITY)?;
+    world.set_ledger(&[(2, 1)])?;
+    let ledger = world.leaf().join(LEDGER);
+    let (id, bytes) = (file_id_of(&ledger)?, world.ledger_bytes()?);
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    assert_eq!(file_id_of(&ledger)?, id);
+    assert_eq!(world.ledger_bytes()?, bytes);
+    world.expect_destroyed(1, 1)
+}
+
+#[test]
+fn a_file_of_the_identity_that_is_not_private_under_an_unreserved_name_is_a_definite_failure(
+) -> TestResult {
+    let mut world = pending_one()?;
+    world.set_ledger(&[(1, 1)])?;
+    let loose = world.leaf().join(KEYS).join("loose");
+    fs::write(&loose, wrap_bytes(1, 1)?)?;
+    fs::set_permissions(&loose, Permissions::from_mode(0o644))?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    assert_eq!(world.files()?, vec!["loose".to_owned()]);
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn resumes_when_one_of_two_started_unreserved_files_was_already_unlinked() -> TestResult {
+    let mut world = pending_one()?;
+    world.set_ledger(&[(1, 1)])?;
+    let first = world.leaf().join(KEYS).join("first");
+    let second = world.leaf().join(KEYS).join("second");
+    for loose in [&first, &second] {
+        fs::write(loose, wrap_bytes(1, 1)?)?;
+        fs::set_permissions(loose, Permissions::from_mode(0o600))?;
+    }
+    let (first_id, second_id) = (file_id_of(&first)?, file_id_of(&second)?);
+    world.start((1, 1), WRAP, &first_id)?;
+    world.start((1, 1), WRAP, &second_id)?;
+    fs::remove_file(&first)?;
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    let request = request(1, 1)?;
+    let mut expected = vec![
+        confirmed(&request, WRAP, &first_id, b"ENOENT"),
+        confirmed(&request, WRAP, &second_id, b"ENOENT"),
+    ];
+    expected.sort_by(|left, right| left.artifact_identity.cmp(&right.artifact_identity));
+    let wraps: Vec<_> = world
+        .receipts(1, 1)?
+        .into_iter()
+        .filter(|row| row.artifact == WRAP)
+        .collect();
+    assert_eq!(wraps, expected);
+    assert!(world.files()?.is_empty());
+    world.expect_destroyed(1, 1)
+}
+
+#[test]
+fn an_identity_of_epoch_zero_can_name_no_key_file() -> TestResult {
+    assert_eq!(names_of(&request(1, 0)?).err(), Some(UNRECOGNIZED));
+    Ok(())
+}
+
+#[test]
+fn a_matched_file_that_is_not_the_observed_file_is_not_unchanged() {
+    let observed = [SubjectKeyArtifactObservation {
+        name: b"loose".to_vec(),
+        file_id: [1, 2],
+    }];
+    let matched = |kind, name: &[u8], file_id| vec![(kind, name.to_vec(), file_id)];
+    let wrap = SubjectKeyArtifactKind::Wrap;
+
+    assert!(unchanged(&matched(wrap, b"loose", [1, 2]), wrap, &observed));
+    assert!(!unchanged(
+        &matched(wrap, b"loose", [1, 3]),
+        wrap,
+        &observed
+    ));
+    assert!(!unchanged(
+        &matched(wrap, b"loose", [3, 2]),
+        wrap,
+        &observed
+    ));
+    assert!(unchanged(&matched(wrap, b"other", [9, 9]), wrap, &observed));
+    assert!(unchanged(
+        &matched(SubjectKeyArtifactKind::Binding, b"loose", [9, 9]),
+        wrap,
+        &observed
+    ));
+}
+
+#[test]
+fn a_directory_over_the_entry_bound_keeps_the_identity_pending_for_a_retry() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage_all(1, 1)?;
+    let keys = world.leaf().join(KEYS);
+    for index in 0..4_096 {
+        fs::write(keys.join(format!("entry-{index}")), b"")?;
+    }
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::DestructionRetryLater)?
+    );
+
+    assert_eq!(world.files()?.len(), 4_098);
     world.expect_pending(1, 1)
 }
 
@@ -1202,6 +1565,30 @@ fn a_quarantined_context_ends_the_pass_and_a_definite_failure_does_not() -> Test
 }
 
 #[test]
+fn a_quarantine_met_while_resuming_leaves_the_later_identities_unattempted() -> TestResult {
+    let requests = [request(1, 1)?, request(1, 2)?, request(1, 3)?];
+    let mut attempted = Vec::new();
+    let report = resume_each(requests.to_vec(), |request| {
+        attempted.push(request.identity);
+        match request.identity.epoch {
+            2 => Err(DestructionFailureV1::ContextQuarantined),
+            _ => Ok(()),
+        }
+    });
+
+    assert_eq!(attempted, vec![requests[0].identity, requests[1].identity]);
+    assert_eq!(report.destroyed, vec![requests[0].identity]);
+    assert_eq!(
+        report.failed,
+        vec![(
+            requests[1].identity,
+            DestructionFailureV1::ContextQuarantined
+        )]
+    );
+    Ok(())
+}
+
+#[test]
 fn only_a_quarantined_context_ends_the_attempt_and_every_other_refusal_is_retried() {
     let quarantined = Step::Fail(DestructionFailureV1::ContextQuarantined);
     assert_eq!(refusal(OwnerStoreBindingErrorV1::Unavailable), Step::Busy);
@@ -1330,8 +1717,7 @@ fn pending_requests(world: &mut World) -> TestResult<Vec<KeyDestructionRequestV1
         .seams()
         .store
         .guarded(pending_key_destructions)
-        .map_err(|_| "guard")??
-        .subject_keys)
+        .map_err(|_| "guard")??)
 }
 
 #[test]
@@ -1479,3 +1865,5 @@ fn a_store_that_stays_busy_keeps_the_marking_on_the_schedule() -> TestResult {
     drop(connection);
     Ok(())
 }
+
+mod startup;

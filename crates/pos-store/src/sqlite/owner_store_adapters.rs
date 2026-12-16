@@ -17,8 +17,8 @@
 //! it. Everything here stays test-support gated until owner activation.
 
 use pos_core::{
-    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, Hash,
-    KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyRegistrationOutcomeV1, PublicKey,
+    error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, EventStore,
+    Hash, KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyRegistrationOutcomeV1, PublicKey,
 };
 
 use super::erasure_fence_rows::{
@@ -36,8 +36,7 @@ use super::subject_append_receipts::{
 };
 use super::subject_key_deletion::{SubjectKeyDeletionArtifactV1, SubjectKeyDeletionRowV1};
 use super::subject_key_staging::{
-    PendingKeyDestructionsV1, SubjectKeyLifecycleV1, SubjectKeyStagingIdentityV1,
-    SubjectKeyStagingRecordV1,
+    SubjectKeyLifecycleV1, SubjectKeyStagingIdentityV1, SubjectKeyStagingRecordV1,
 };
 
 const SUBJECT_TIMELINE_REFUSED: &str = "subject timeline lookup was refused";
@@ -429,14 +428,27 @@ pub fn registered_key_root_digest(
         .registered_subject_root_material_digest(owner_id, epoch)
 }
 
-/// Every key destruction that startup recovery resumes, split by kind.
+/// Whether the store holds a key registry.
+///
+/// # Errors
+/// Fails closed for a registry that cannot be read.
+pub fn key_registry_present(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+) -> Result<bool, CoreError> {
+    binding
+        .store()
+        .load_key_registry()
+        .map(|registry| registry.is_some())
+}
+
+/// Every subject key destruction that startup recovery resumes.
 ///
 /// # Errors
 /// Fails closed with the staging refusal for an absent registry or a failed
 /// read.
 pub fn pending_key_destructions(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
-) -> Result<PendingKeyDestructionsV1, CoreError> {
+) -> Result<Vec<KeyDestructionRequestV1>, CoreError> {
     binding.store().pending_subject_key_destructions()
 }
 

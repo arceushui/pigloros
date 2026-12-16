@@ -416,3 +416,42 @@ fn the_fence_ports_and_the_journal_writers_reach_the_store() -> TestResult {
     view.close()?;
     Ok(())
 }
+
+#[test]
+fn an_interval_refused_while_the_interlock_is_held_elsewhere_waits_and_refuses() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let authority = authority();
+    let begun = fixture.while_busy(|| view.begin_protected_effect_interval())?;
+    assert_eq!(begun, Err(ErasureErrorV1::ReceiptCommitFailed));
+    let finished = fixture.while_busy(|| {
+        view.finish_protected_effect_interval(
+            ErasureProtectedEffectIntervalV1::Unowned,
+            ErasureProtectedEffectDispositionV1::Rollback,
+        )
+    })?;
+    assert_eq!(finished, Err(ErasureErrorV1::ReceiptCommitFailed));
+    let required = fixture.while_busy(|| view.require_consent_in_open_transaction(&authority))?;
+    assert_eq!(required, Err(ConsentAuthorityErrorV1::Busy));
+    assert_eq!(fixture.slept().len(), 3 * BACKOFF_MILLIS.len());
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_refused_interval_open_releases_its_hold() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let limits = ForkReplayReadLimitsV1::new(1, 1, 1, 1, 1_000_000)?;
+    let mut clock = ScriptedGuardMonotonicSourceV1::new([
+        Duration::ZERO,
+        Duration::ZERO,
+        Duration::from_secs(2),
+    ]);
+    let start = clock.mark();
+    let mut budget = ForkReplayReadBudgetV1::new(limits, start, &mut clock)?;
+    assert!(view.begin_fork_replay_read_interval(&mut budget).is_err());
+    assert!(fixture.while_busy(|| ()).is_ok());
+    view.close()?;
+    Ok(())
+}
