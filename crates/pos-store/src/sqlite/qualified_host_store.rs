@@ -151,11 +151,16 @@ impl ViewStateV1 {
         operation: impl FnOnce(&mut SqliteStore, &mut dyn FnMut(Duration)) -> T,
     ) -> Result<T, StoreRefusalV1> {
         if let Some(open) = &self.span {
-            return Ok(self.store.in_span(open, |inner| operation(inner, sleep)));
+            return self
+                .store
+                .in_span(open, |inner| operation(inner, sleep))
+                .map_err(refusal_of);
         }
         let held = self.acquire(sleep)?;
-        let value = self.store.in_span(&held, |inner| operation(inner, sleep));
-        self.release(held, value)
+        self.store
+            .in_span(&held, |inner| operation(inner, sleep))
+            .map_err(refusal_of)
+            .and_then(|value| self.release(held, value))
     }
 
     /// Like [`Self::run`], and keep the hold open as the span when `keeps`
@@ -170,12 +175,17 @@ impl ViewStateV1 {
             return self.run(sleep, operation);
         }
         let held = self.acquire(sleep)?;
-        let value = self.store.in_span(&held, |inner| operation(inner, sleep));
-        if keeps(&value) {
-            self.span = Some(held);
-            return Ok(value);
-        }
-        self.release(held, value)
+        self.store
+            .in_span(&held, |inner| operation(inner, sleep))
+            .map_err(refusal_of)
+            .and_then(|value| {
+                if keeps(&value) {
+                    self.span = Some(held);
+                    Ok(value)
+                } else {
+                    self.release(held, value)
+                }
+            })
     }
 
     /// Like [`Self::run`], and release the open span afterwards when `ends`.
