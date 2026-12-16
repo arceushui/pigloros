@@ -112,11 +112,11 @@ fn standing_after(epochs: &[u8], begun: &[u8], finished: &[u8]) -> TestResult<St
     Ok(Standing::of(&registry, &owner))
 }
 
-const fn standing_of(active: bool, retained: bool, pending: bool) -> Standing {
+fn standing_of(active: bool, retained: bool, pending: bool) -> Standing {
     Standing {
         active,
         retained,
-        pending: if pending { Pending::Own } else { Pending::None },
+        pending: [Pending::None, Pending::Own][usize::from(pending)],
     }
 }
 

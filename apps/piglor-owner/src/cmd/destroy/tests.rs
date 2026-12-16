@@ -93,11 +93,11 @@ fn registry_snapshot(fixture: &Installed) -> Result<KeyRegistryStateV1, CliError
     })
 }
 
-const fn standing(active: bool, retained: bool, pending: bool) -> Standing {
+fn standing(active: bool, retained: bool, pending: bool) -> Standing {
     Standing {
         active,
         retained,
-        pending: if pending { Pending::Own } else { Pending::None },
+        pending: [Pending::None, Pending::Own][usize::from(pending)],
     }
 }
 
