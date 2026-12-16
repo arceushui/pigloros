@@ -1,17 +1,3 @@
-//! The native CTAP2 `OwnerAuthenticatorPort` (ADR-110 E20 LS3–LS7, LP1–LP3).
-//!
-//! One `perform` is one ceremony: a fresh CTAPHID channel, the LS6 capability check, one
-//! `pinUvAuthToken` (built-in UV first, the PIN as fallback), and exactly one `makeCredential` or
-//! `getAssertion` that spends that token. Nothing PIN-equivalent outlives the call: the PIN, its
-//! hash, the ephemeral key, `Z`, the shared secret and the token are all wiped. The SHA-256
-//! state that hashed the PIN is not (see `pin`), nor are the NFC copies `prompt` documents.
-//!
-//! LS7's "nothing is retried automatically" means nothing beyond the authenticator's own UV
-//! retry count (owner decision 2026-11-24): a rejected built-in UV attempt is tried again inside
-//! the same operation while `getUVRetries` reports attempts left, within the deadline. The
-//! client falls back to the PIN once `getUVRetries` reports 0 or the authenticator answers
-//! `CTAP2_ERR_UV_BLOCKED`. A PIN is entered once per CTAP command and never retried.
-
 use std::time::Instant;
 
 use pos_owner_bridge::{
@@ -44,20 +30,16 @@ const PRF_UNSUPPORTED: BridgeError = BridgeError::Unavailable(UnavailableCode::P
 const MALFORMED: BridgeError = BridgeError::Protocol(ProtocolCode::Malformed);
 const OUT_OF_BOUNDS: BridgeError = BridgeError::Protocol(ProtocolCode::LengthOutOfBounds);
 
-/// The ADR-097 transport code of `usb`, the only transport the native path reports.
 const USB: u8 = 0;
 
-/// `CTAP2_ERR_UV_INVALID`.
 const STATUS_UV_INVALID: u8 = 0x3f;
 
-/// What one built-in UV attempt produced.
 enum UvAttempt {
     Granted(Authorization),
     Rejected,
     Blocked,
 }
 
-/// The ceremony a request image asks for.
 enum Ceremony<'a> {
     Create(CreateOptionsV1),
     Get(GetOptionsV1<'a>),
@@ -79,7 +61,6 @@ impl<'a> Ceremony<'a> {
     }
 }
 
-/// A `pinUvAuthToken` for one command, with the shared secret and platform key it came with.
 struct Authorization {
     token: Zeroizing<[u8; 32]>,
     secret: SharedSecret,
@@ -105,13 +86,11 @@ impl Authorization {
         })
     }
 
-    /// `pinUvAuthParam = authenticate(pinUvAuthToken, clientDataHash)`.
     fn param(&self, client_data_hash: &[u8; 32]) -> [u8; 32] {
         pin::authenticate(&self.token, &[client_data_hash])
     }
 }
 
-/// The native CTAP2 client: one authenticator, one PIN prompt and the randomness for protocol 2.
 pub struct CtapAuthenticator<T: HidTransport, P: PinPrompt, R: SecureRandom> {
     transport: T,
     prompt: P,
@@ -119,7 +98,6 @@ pub struct CtapAuthenticator<T: HidTransport, P: PinPrompt, R: SecureRandom> {
 }
 
 impl<T: HidTransport, P: PinPrompt, R: SecureRandom> CtapAuthenticator<T, P, R> {
-    /// A client for the one authenticator behind `transport`.
     #[must_use]
     pub const fn new(transport: T, prompt: P, random: R) -> Self {
         Self {
@@ -163,7 +141,6 @@ impl<T: HidTransport, P: PinPrompt, R: SecureRandom> OwnerAuthenticatorPort
     }
 }
 
-/// One ceremony in progress.
 struct Client<'a> {
     session: Session<'a>,
     capabilities: Capabilities,
@@ -174,17 +151,11 @@ struct Client<'a> {
 }
 
 impl Client<'_> {
-    /// A fresh protocol 2 key agreement with the authenticator.
     fn agreement(&mut self) -> Result<(Point, SharedSecret), BridgeError> {
         let peer = self.session.key_agreement()?;
         pin::encapsulate(peer, self.random)
     }
 
-    /// One token for `permission`: built-in UV first, then the PIN (ADR-110 E20 LP1).
-    ///
-    /// The attempts are capped at the first `getUVRetries` answer, so an authenticator that
-    /// keeps rejecting UV without spending retries still falls back to the PIN. The loop also
-    /// ends when the retries run out or UV is blocked, and the deadline stops the next command.
     fn authorize(&mut self, permission: u64) -> Result<Authorization, BridgeError> {
         if self.capabilities.uv {
             let mut retries = self.session.uv_retries()?;
@@ -202,7 +173,6 @@ impl Client<'_> {
         self.authorize_with_pin(permission)
     }
 
-    /// One `getPinUvAuthTokenUsingUvWithPermissions` attempt.
     fn authorize_with_uv(&mut self, permission: u64) -> Result<UvAttempt, BridgeError> {
         let (platform, secret) = self.agreement()?;
         let Reply { status, body } = self.session.token(&platform, None, permission)?;
@@ -214,7 +184,6 @@ impl Client<'_> {
         }
     }
 
-    /// `getPinUvAuthTokenUsingPinWithPermissions` with one PIN entry.
     fn authorize_with_pin(&mut self, permission: u64) -> Result<Authorization, BridgeError> {
         let retries = self.session.pin_retries()?;
         if retries == 0 {
@@ -232,7 +201,6 @@ impl Client<'_> {
         }
     }
 
-    /// Read the PIN and return `pinHashEnc = encrypt(sharedSecret, LEFT(SHA-256(PIN), 16))`.
     fn read_pin(&mut self, retries: u64, secret: &SharedSecret) -> Result<Vec<u8>, BridgeError> {
         let mut entry = PinBuffer::default();
         self.prompt
@@ -247,7 +215,6 @@ impl Client<'_> {
         pin::encrypt(secret, std::slice::from_ref(&*left), self.random)
     }
 
-    /// A blocked PIN is shown to the user and never retried (ADR-110 E20 LS7).
     fn blocked<T>(&mut self) -> Result<T, BridgeError> {
         self.prompt.notice(Notice::PinBlocked);
         Err(CLIENT_FAILED)

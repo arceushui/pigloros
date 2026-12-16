@@ -1,5 +1,3 @@
-//! Native setup refusal through each public consumer, before any State install.
-
 use super::*;
 use crate::test_support::{closure_for_host, open_exact_host, ordinary_read_profile};
 use pos_core::trusted_clock::MonotonicMarkV1;
@@ -80,7 +78,6 @@ fn every_public_consumer_refuses_an_invalid_first_operation_mark() -> Fallible<(
             let phases = Rc::new(RefCell::new(Vec::new()));
             let recorded = Rc::clone(&phases);
             let observer = Rc::new(move |phase| recorded.borrow_mut().push(phase));
-            // This origin precedes the real release g0 without a sleep.
             let earlier = ScriptedGuardMonotonicSourceV1::new([Duration::ZERO]);
             let health = crate::ReleaseHealthV1::new();
             let mut sender = host.read_sender()?;
@@ -117,8 +114,6 @@ fn every_public_consumer_refuses_an_invalid_first_operation_mark() -> Fallible<(
                     .map(|_| ()),
                 });
                 if first != FirstMark::Healthy {
-                    // One precondition sample, then precisely the constructor
-                    // sample: no later budget checkpoint or native fence ran.
                     assert_eq!(test_ok(clock.lock()).samples_taken(), 2);
                 }
                 result
@@ -428,8 +423,6 @@ fn replay_refuses_a_structural_admission_before_folding() -> Fallible<()> {
     )?;
     let (timelines, event) = ordinary_pair(&mut host)?;
     let closure = closure_for_host(&mut host, timelines[0]);
-    // Reuse the valid immutable history to isolate Time's own authority check
-    // from the later Runtime Event reader and fold/install barriers.
     for structural in [true, false] {
         verifier.structural.store(structural, Ordering::SeqCst);
         test_ok(verifier.admissions.lock()).clear();
@@ -530,10 +523,6 @@ fn compare_observed_heads_share_the_fence_visit_budget_in_arm_order() -> Fallibl
     )?;
     let (timelines, event) = ordinary_pair(&mut host)?;
     let closures = timelines.map(|timeline| closure_for_host(&mut host, timeline));
-    // Each arm's fence reads [child,root], then [root]: three visits.
-    // Each observed head traverses [child,root]: two more visits. Thus six
-    // funds the entire pair's fence, eight also funds A, and ten funds A+B.
-    // These totals follow the two-level history, not measured debit counters.
     for (visits, heads, admissions) in [(6, 0, 0), (8, 1, 0), (10, 2, 2), (1_024, 2, 4)] {
         let limits = pos_store::ForkReplayReadLimitsV1::new(
             8,
@@ -677,8 +666,6 @@ fn refused_begin(call: ConsumerCall, read_only: bool, denied: Connection) -> Fal
         );
         drop(record);
     }
-    // Check before dropping the failed host: cleanup, not connection teardown,
-    // must release the successfully acquired writer when reader BEGIN fails.
     let mut writer = verifier
         .writer
         .lock()
@@ -878,7 +865,6 @@ fn never_prepared(
     assert!(!port.writer_held());
     with_release_on(&mut port, &health, |_| ());
     assert!(!port.writer_held());
-    // Native cleanup must release the reservation before host destruction.
     let mut writer = SqliteStore::open(path)?;
     writer.create_timeline("after never-prepared cleanup")?;
     Ok(())
@@ -928,8 +914,6 @@ fn assert_uncalled_transcript(
             _ => None,
         })
         .collect();
-    // A panic in GateEntered precedes construction of that observation's
-    // drop marker; the already-entered ancestors still unwind in reverse.
     let expected_leaving: Vec<_> = entered
         .iter()
         .rev()

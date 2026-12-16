@@ -1,13 +1,3 @@
-//! The U-tier: the Linux adapters over a kernel `uhid` device backed by the software
-//! authenticator (ADR-110 E20 LG; Redmine #1476).
-//!
-//! The owner U-tier job starts the `uhid-fido` example under `sudo`, hands the hidraw node to the
-//! runner user, and then runs these tests as that user. `OWNER_CTAP_UHID` names the scenario the
-//! device was prepared for (`one`, `two` or `unplug`); a test returns at once in every other
-//! scenario, so the ordinary hosted test jobs skip them. `OWNER_CTAP_UHID_PIN` is the
-//! authenticator's PIN, `OWNER_CTAP_UHID_STOP` the file whose creation unplugs the `unplug`
-//! device, and each test appends one line to the file named by `OWNER_CTAP_UHID_EVIDENCE`.
-
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;

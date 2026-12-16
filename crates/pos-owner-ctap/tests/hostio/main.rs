@@ -1,10 +1,4 @@
 #![cfg(target_os = "linux")]
-//! Tests of the ADR-110 E20 Linux adapters (Redmine #1476, slice S2).
-//!
-//! The P-tier tests run in every hosted test job: the hidraw transport over datagram pairs and a
-//! temporary sysfs, the terminal prompt over pseudo-terminals, and the process hardening. The
-//! U-tier tests (`uhid`) run only in the owner U-tier job, which sets `OWNER_CTAP_UHID` to the
-//! scenario its kernel `uhid` device was prepared for; everywhere else they return at once.
 
 mod harden;
 mod hidraw;
@@ -38,27 +32,22 @@ use rustix::termios::{tcgetattr, LocalModes};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// The prompt text that ends the line a user answers.
 const PROMPT: &[u8] = b"attempts left): ";
 
-/// The PIN every software authenticator of these tests has.
 const PIN: &[u8] = b"2468";
 
-/// The FIDO report descriptor: usage page `0xF1D0`, usage `0x01`, one 64-byte report each way.
 const FIDO: [u8; 34] = [
     0x06, 0xd0, 0xf1, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x20, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
     0x95, 0x40, 0x81, 0x02, 0x09, 0x21, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x40, 0x91,
     0x02, 0xc0,
 ];
 
-/// Whether `haystack` holds `needle`.
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
 }
 
-/// A temporary directory with a fake `sysfs` and `dev` inside, removed on drop.
 struct Fake(PathBuf);
 
 impl Fake {
@@ -82,8 +71,6 @@ impl Fake {
         self.0.join("dev")
     }
 
-    /// Add the device `name`: its report descriptor in the sysfs and an empty regular file as its
-    /// node.
     fn add(&self, name: &str, descriptor: &[u8]) -> TestResult {
         let device = self.sysfs().join(name).join("device");
         std::fs::create_dir_all(&device)?;
@@ -92,7 +79,6 @@ impl Fake {
         Ok(())
     }
 
-    /// Add the device `name` with a sysfs entry but no readable report descriptor.
     fn add_without_descriptor(&self, name: &str) -> TestResult {
         Ok(std::fs::create_dir_all(
             self.sysfs().join(name).join("device"),
@@ -110,7 +96,6 @@ impl Drop for Fake {
     }
 }
 
-/// A pseudo-terminal: the master is the user's side, the slave the owner's terminal.
 struct Pty {
     master: OwnedFd,
     slave: OwnedFd,
@@ -130,8 +115,6 @@ fn pty() -> Result<Pty, Box<dyn Error>> {
     Ok(Pty { master, slave })
 }
 
-/// A clock on the fake clock that moves `step` every time it is read, so a loop that never
-/// reaches the device still reaches its deadline instead of spinning.
 struct Ticking {
     clock: FakeClock,
     step: Duration,
@@ -156,7 +139,6 @@ impl MonotonicClock for Ticking {
     }
 }
 
-/// The user at the terminal: it reads what the owner shows and types what it is asked.
 struct User<'a> {
     master: &'a OwnedFd,
     seen: Vec<u8>,
@@ -176,7 +158,6 @@ impl<'a> User<'a> {
         &self.seen
     }
 
-    /// Read what is on the terminal within `wait`, and say whether the terminal is still there.
     fn pull(&mut self, wait: Duration) -> bool {
         if wait_readable(self.master, wait) == Wait::Idle {
             return true;
@@ -187,7 +168,6 @@ impl<'a> User<'a> {
         got > 0
     }
 
-    /// Wait until `marker` shows up in output not matched before.
     fn wait_for(&mut self, marker: &[u8]) -> Result<(), String> {
         let limit = Instant::now() + Duration::from_secs(10);
         loop {
@@ -204,7 +184,6 @@ impl<'a> User<'a> {
         }
     }
 
-    /// Type `bytes`.
     fn type_line(&self, bytes: &[u8]) -> Result<(), String> {
         match write(self.master, bytes) {
             Ok(written) if written == bytes.len() => Ok(()),
@@ -212,14 +191,12 @@ impl<'a> User<'a> {
         }
     }
 
-    /// Read until the terminal is gone or five seconds pass.
     fn finish(&mut self) {
         let limit = Instant::now() + Duration::from_secs(5);
         while Instant::now() < limit && self.pull(Duration::from_millis(20)) {}
     }
 }
 
-/// What one prompt run did.
 struct Run {
     result: Result<(), BridgeError>,
     output: Vec<u8>,
@@ -227,9 +204,6 @@ struct Run {
     after: LocalModes,
 }
 
-/// Run one `read_pin` with a ticking clock of `step` and a deadline `limit` away, while `script`
-/// plays the user, and report the result, the output and the terminal's local modes before and
-/// after.
 fn run_prompt(
     step: Duration,
     limit: Duration,
@@ -263,12 +237,10 @@ fn run_prompt(
     })
 }
 
-/// Make a codec or verifier failure usable with `?`.
 fn text<T, E: Display>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| error.to_string())
 }
 
-/// One ceremony's host-drawn values, derived from a label.
 struct Ceremony {
     id: CeremonyId,
     challenge: WebAuthnChallenge,
@@ -318,11 +290,6 @@ fn perform(
     Ok(reply.as_bytes()[..length].to_vec())
 }
 
-/// Enroll one credential, then unlock with it `gets` times, and return each verified PRF output.
-///
-/// Every unlock uses the enrollment's PRF input, so the outputs must be equal. The port is
-/// asked for one PIN or user-verification entry per ceremony, and each ceremony has `ceremony`
-/// to finish. The terminal poll is bounded by it, so a test that types on a pty keeps it short.
 fn enroll_and_unlock(
     port: &mut dyn OwnerAuthenticatorPort,
     clock: &dyn MonotonicClock,

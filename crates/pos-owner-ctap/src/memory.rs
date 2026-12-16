@@ -1,11 +1,3 @@
-//! `MemoryHid`: the in-memory CTAPHID device side of a [`SoftAuthenticator`] (ADR-110 E20 LG).
-//!
-//! It reassembles output reports into messages, answers `CTAPHID_INIT` and `CTAPHID_CBOR`
-//! (sending one keep-alive before each CBOR reply), records `CTAPHID_CANCEL`, and frames replies
-//! into input reports. A test may replace the reply to any CBOR request that starts with a given
-//! prefix, once. When no report is waiting, a read lets the whole timeout pass on the fake clock.
-//! It is test support and never deployable.
-
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -34,12 +26,10 @@ struct Device {
     cancels: usize,
 }
 
-/// A shared in-memory FIDO HID device; clones share one device.
 #[derive(Clone)]
 pub struct MemoryHid(Rc<RefCell<Device>>);
 
 impl MemoryHid {
-    /// A device for `authenticator` on the fake `clock`.
     #[must_use]
     pub fn new(authenticator: SoftAuthenticator, clock: FakeClock) -> Self {
         Self(Rc::new(RefCell::new(Device {
@@ -54,14 +44,10 @@ impl MemoryHid {
         })))
     }
 
-    /// Run `inspect` on the authenticator.
     pub fn with_authenticator<T>(&self, inspect: impl FnOnce(&mut SoftAuthenticator) -> T) -> T {
         inspect(&mut self.0.borrow_mut().authenticator)
     }
 
-    /// Answer the next CBOR request that starts with `prefix` with the raw `reply`.
-    ///
-    /// The reply is the status byte and body sent instead of the authenticator's.
     pub fn override_reply(&self, prefix: &[u8], reply: &[u8]) {
         self.0
             .borrow_mut()
@@ -69,20 +55,15 @@ impl MemoryHid {
             .push((prefix.to_vec(), Some(reply.to_vec())));
     }
 
-    /// Never answer the next CBOR request that starts with `prefix`.
-    ///
-    /// The client then reaches its deadline.
     pub fn drop_reply(&self, prefix: &[u8]) {
         self.0.borrow_mut().overrides.push((prefix.to_vec(), None));
     }
 
-    /// Every CBOR request received so far, in order.
     #[must_use]
     pub fn requests(&self) -> Vec<Vec<u8>> {
         self.0.borrow().requests.clone()
     }
 
-    /// How many `CTAPHID_CANCEL` messages arrived.
     #[must_use]
     pub fn cancels(&self) -> usize {
         self.0.borrow().cancels

@@ -5,17 +5,15 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "ADR-110 E20 native CTAP2 owner client for the Linux owner surface"
+description = "Native CTAP2 owner client for the Linux owner surface"
 
 [features]
-# The whole crate stays behind this feature until the Linux activation (Redmine
-# #1438): it exposes the CTAP2 client, the software authenticator and the
-# in-memory device. It is intentionally off in deployable dependency graphs.
+# Kept behind this feature so deployable dependency graphs do not pull in the
+# test authenticator and in-memory transport.
 test-support = ["pos-owner-bridge/test-support"]
 
 [dependencies]
-# ADR-110 E20 AM-110g: in-repo AES-256-CBC for PIN/UV auth protocol 2; the
-# zeroize feature is already enabled in the locked graph through aes-gcm.
+# The zeroize feature is already enabled in the locked graph through aes-gcm.
 aes = { workspace = true, features = ["zeroize"] }
 hkdf = { workspace = true }
 hmac = { workspace = true }
@@ -26,9 +24,7 @@ sha2 = { workspace = true }
 unicode-normalization = { workspace = true }
 zeroize = { workspace = true }
 
-# ADR-110 E20 AM-110g: the hidraw transport, the tty prompt and the process hardening are
-# Linux-only safe Rust over rustix. The crate-local features are named here and the workspace
-# entry stays fs/std; pty serves only the pseudo-terminal tests.
+# Linux-only safe Rust adapters; crate-local features keep the workspace rustix entry minimal.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["termios", "event", "process"] }
 
@@ -46,15 +42,11 @@ name = "ceremonies"
 path = "tests/ceremonies/main.rs"
 required-features = ["test-support"]
 
-# The P-tier tests of the Linux adapters over datagram pairs, pseudo-terminals and a temporary
-# sysfs, and the U-tier tests over a kernel uhid device (ADR-110 E20 LG; Redmine #1476). The
-# U-tier tests run only when OWNER_CTAP_UHID names a scenario.
 [[test]]
 name = "hostio"
 path = "tests/hostio/main.rs"
 required-features = ["test-support"]
 
-# The virtual FIDO device of the U-tier: a uhid device backed by the software authenticator.
 [[example]]
 name = "uhid-fido"
 path = "examples/uhid_fido.rs"
