@@ -1,13 +1,17 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use pos_core::EntityId;
+use pos_core::{
+    deletion_receipt, EntityId, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
+    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
+};
 use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
+use pos_store::sqlite::SqliteStore;
 
 use super::*;
 use crate::command::Command;
-use crate::test_support::{software_device, Failure, Installed, SoftEnv, TestResult};
+use crate::test_support::{open_attached, Failure, Installed, SoftEnv, TestResult};
 
 fn artifacts(fixture: &Installed) -> TestResult<Vec<String>> {
     let mut names = match fs::read_dir(fixture.state_leaf().join("subject-keys.v1")) {
@@ -59,12 +63,38 @@ fn the_first_enrollment_creates_the_key_registry_a_store_lacks() -> TestResult {
     Ok(())
 }
 
+fn rotate(fixture: &Installed) -> Result<(), CliError> {
+    let mut env = SoftEnv {
+        terminal: Some(format!("{}\n", fixture.subject.inner()).into_bytes()),
+        ..fixture.env()
+    };
+    crate::cmd::rotate::run(&mut env, &fixture.request(Command::Rotate, None))
+}
+
 #[test]
-fn the_same_device_enrolls_the_subject_again_at_the_next_epoch() -> TestResult {
-    let fixture = Installed::new()?;
-    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
-    assert_eq!(artifacts(&fixture)?.len(), 2);
-    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
+fn an_enrolled_subject_is_refused_before_any_effect() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let artifacts_before = artifacts(&fixture)?;
+    let key = signing_key(&fixture)?;
+    let requests = fixture.device.requests().len();
+    let mut env = fixture.env();
+    assert_eq!(enroll(&fixture, &mut env), Err(CliError::AlreadyEnrolled));
+    assert!(env.stdout.is_empty());
+    assert_eq!(artifacts(&fixture)?, artifacts_before);
+    assert_eq!(ledger_epochs(&fixture)?, vec![1]);
+    assert_eq!(signing_key(&fixture)?, key);
+    assert_eq!(fixture.device.requests().len(), requests);
+    Ok(())
+}
+
+#[test]
+fn a_rotated_subject_is_still_refused_and_signs_under_the_first_anchor() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(rotate(&fixture), Ok(()));
+    assert_eq!(
+        enroll(&fixture, &mut fixture.env()),
+        Err(CliError::AlreadyEnrolled)
+    );
     assert_eq!(artifacts(&fixture)?.len(), 4);
     let request = fixture.request(Command::Enroll, None);
     let anchored = Session::with(&mut fixture.env(), &request, |_, session| {
@@ -72,25 +102,6 @@ fn the_same_device_enrolls_the_subject_again_at_the_next_epoch() -> TestResult {
             .map(|signer| (signer.epoch, signer.keys.timeline_signing_anchor().0.epoch))
     });
     assert_eq!(anchored, Ok((2, 1)));
-    Ok(())
-}
-
-const WEIGHTS: [u8; 10] = [0xa1, 0x61, b'a', 0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00];
-
-#[test]
-fn a_second_epoch_keeps_write_and_read_working_under_the_first_signing_anchor() -> TestResult {
-    let fixture = Installed::new()?;
-    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
-    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
-    let tag = pos_store::subject_data_consumer::PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
-    let write = fixture.request(Command::WriteField, Some(tag));
-    let read = fixture.request(Command::ReadField, Some(tag));
-    let mut writing = fixture.env();
-    writing.stdin = WEIGHTS.to_vec();
-    assert_eq!(crate::cmd::write_field::run(&mut writing, &write), Ok(()));
-    let mut reading = fixture.env();
-    assert_eq!(crate::cmd::read_field::run(&mut reading, &read), Ok(()));
-    assert_eq!(reading.stdout, WEIGHTS);
     Ok(())
 }
 
@@ -112,29 +123,18 @@ fn a_corrupt_ledger_refuses_a_second_enrollment_at_startup() -> TestResult {
 }
 
 #[test]
-fn a_lost_signing_key_file_refuses_a_further_enrollment() -> TestResult {
-    let fixture = Installed::enrolled()?;
+fn a_lost_signing_key_file_refuses_the_enrollment_of_another_subject() -> TestResult {
+    let (fixture, subject) = Installed::with_second_subject()?;
+    fixture.enroll()?;
     fs::remove_file(fixture.state_leaf().join("owner-signing-key.v1"))?;
     let requests = fixture.device.requests().len();
+    let second = fixture.request_for(subject, Command::Enroll);
     assert_eq!(
-        enroll(&fixture, &mut fixture.env()),
+        run(&mut fixture.env(), &second),
         Err(CliError::SigningIdentityRefused)
     );
     assert_eq!(artifacts(&fixture)?.len(), 2);
     assert_eq!(fixture.device.requests().len(), requests);
-    Ok(())
-}
-
-#[test]
-fn a_device_without_the_credential_cannot_enroll_a_subject_again() -> TestResult {
-    let fixture = Installed::new()?;
-    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
-    let enrolled = artifacts(&fixture)?;
-    let mut again = fixture.env();
-    again.device = software_device(&fixture.clock);
-    assert_eq!(enroll(&fixture, &mut again), Err(CliError::CeremonyFailed));
-    assert_eq!(artifacts(&fixture)?, enrolled);
-    assert_eq!(ledger_epochs(&fixture)?, vec![1]);
     Ok(())
 }
 
@@ -250,15 +250,6 @@ fn signing_key(fixture: &Installed) -> TestResult<Vec<u8>> {
     Ok(fs::read(fixture.state_leaf().join("owner-signing-key.v1"))?)
 }
 
-fn enroll_without_signing(env: &mut SoftEnv, request: &Request) -> Result<(), CliError> {
-    Session::with(env, request, |env, session| {
-        let mut seams = session.root().seams();
-        enroll_subject(&mut seams, request.subject_id(), env.random(), || {
-            host::bridge(env)
-        })
-    })
-}
-
 #[test]
 fn a_second_subject_reuses_the_signing_identity_at_epoch_one() -> TestResult {
     let (fixture, subject) = Installed::with_second_subject()?;
@@ -266,7 +257,10 @@ fn a_second_subject_reuses_the_signing_identity_at_epoch_one() -> TestResult {
     let key = signing_key(&fixture)?;
     let second = fixture.request_for(subject, Command::Enroll);
     assert_eq!(run(&mut fixture.env(), &second), Ok(()));
-    assert_eq!(run(&mut fixture.env(), &second), Ok(()));
+    assert_eq!(
+        run(&mut fixture.env(), &second),
+        Err(CliError::AlreadyEnrolled)
+    );
     assert_eq!(signing_anchor_epoch(&fixture, &second), Ok(1));
     let first = fixture.request(Command::Enroll, None);
     assert_eq!(signing_anchor_epoch(&fixture, &first), Ok(1));
@@ -274,16 +268,104 @@ fn a_second_subject_reuses_the_signing_identity_at_epoch_one() -> TestResult {
     Ok(())
 }
 
+const ROLE: KeyRoleV1 = KeyRoleV1::SubjectDataEncryption;
+
+type Snapshot = (Vec<String>, Option<Vec<u8>>, usize);
+
+fn snapshot(fixture: &Installed) -> TestResult<Snapshot> {
+    let key = fs::read(fixture.state_leaf().join("owner-signing-key.v1")).ok();
+    Ok((artifacts(fixture)?, key, fixture.device.requests().len()))
+}
+
+fn request_of(fixture: &Installed, epoch: u8) -> TestResult<KeyDestructionRequestV1> {
+    let owner = OwnerIdV1::new(subject_owner_id(fixture.subject)?)?;
+    Ok(KeyDestructionRequestV1::new(
+        KeyIdentityV1::new(owner, ROLE, u64::from(epoch)),
+        Hash::from_bytes([epoch; 32]),
+        Hash::from_bytes([9; 32]),
+    ))
+}
+
+fn register_all(
+    registry: &mut KeyRegistryStateV1,
+    fixture: &Installed,
+    epochs: &[u8],
+) -> TestResult {
+    for epoch in epochs {
+        let q = request_of(fixture, *epoch)?;
+        let r = KeyRegistrationV1::new(q.identity, q.expected_material_digest, None);
+        registry.register_key(r)?;
+    }
+    Ok(())
+}
+
+fn edit(
+    store: &mut SqliteStore,
+    change: impl FnOnce(&mut KeyRegistryStateV1) -> TestResult,
+) -> TestResult {
+    let mut registry = store.load_key_registry()?.ok_or("registry")?;
+    change(&mut registry)?;
+    store.save_key_registry(&registry)?;
+    Ok(())
+}
+
+fn seeded_store(epochs: &[u8]) -> TestResult<(Installed, SqliteStore)> {
+    let fixture = Installed::uninstalled()?;
+    let mut store = open_attached(&fixture.store_path())?;
+    edit(&mut store, |r| register_all(r, &fixture, epochs))?;
+    Ok((fixture, store))
+}
+
+fn corrupt_registry(fixture: &Installed) -> TestResult {
+    rusqlite::Connection::open(fixture.store_path())?
+        .execute_batch("UPDATE key_registry SET state_cbor = X'00'")?;
+    Ok(())
+}
+
 #[test]
-fn signing_is_anchored_at_epoch_one_after_the_first_data_epoch() -> TestResult {
+fn an_unreadable_registry_refuses_at_startup_with_no_effect() -> TestResult {
     let fixture = Installed::new()?;
-    let request = fixture.request(Command::Enroll, None);
-    assert_eq!(enroll_without_signing(&mut fixture.env(), &request), Ok(()));
-    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
-    assert_eq!(ledger_epochs(&fixture)?, vec![1, 2]);
-    assert_eq!(signing_anchor_epoch(&fixture, &request), Ok(1));
-    let key = signing_key(&fixture)?;
-    assert_eq!(enroll(&fixture, &mut fixture.env()), Ok(()));
-    assert_eq!(signing_key(&fixture).ok(), Some(key));
+    corrupt_registry(&fixture)?;
+    let before = snapshot(&fixture)?;
+    assert_eq!(
+        enroll(&fixture, &mut fixture.env()),
+        Err(CliError::InterfaceUnavailable)
+    );
+    assert!(before.0.is_empty());
+    assert_eq!(snapshot(&fixture)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_subject_whose_only_key_is_pending_destruction_must_retry_later() -> TestResult {
+    let (fixture, mut store) = seeded_store(&[1])?;
+    store.begin_key_registry_destruction(request_of(&fixture, 1)?)?;
+    drop(store);
+    fixture.install()?;
+    let before = snapshot(&fixture)?;
+    assert_eq!(
+        enroll(&fixture, &mut fixture.env()),
+        Err(CliError::DestructionRetryLater)
+    );
+    assert!(before.0.is_empty());
+    assert_eq!(snapshot(&fixture)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_subject_with_only_a_retained_key_is_already_enrolled() -> TestResult {
+    let (fixture, mut store) = seeded_store(&[1, 2])?;
+    let request = request_of(&fixture, 2)?;
+    store.begin_key_registry_destruction(request)?;
+    store.complete_key_registry_destruction(request, deletion_receipt(&request))?;
+    drop(store);
+    fixture.install()?;
+    let before = snapshot(&fixture)?;
+    assert_eq!(
+        enroll(&fixture, &mut fixture.env()),
+        Err(CliError::AlreadyEnrolled)
+    );
+    assert!(before.0.is_empty());
+    assert_eq!(snapshot(&fixture)?, before);
     Ok(())
 }

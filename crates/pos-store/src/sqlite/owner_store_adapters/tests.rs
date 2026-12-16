@@ -318,6 +318,11 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
         // The registry holds subject 1's epoch 1, but subject 3 is unknown.
         assert_eq!(staging_epoch_ceiling(binding, &owner(1), timeline)?, 1);
         assert_eq!(staging_epoch_ceiling(binding, &subject, timeline)?, 0);
+        assert!(subject_holds_live_key(binding, &owner(1))?);
+        assert!(subject_holds_live_key(binding, &owner(2))?);
+        assert!(!subject_holds_live_key(binding, &subject)?);
+        assert_eq!(subject_active_epoch(binding, &owner(2))?, Some(1));
+        assert_eq!(subject_active_epoch(binding, &subject)?, None);
         commit_key_staging_record(binding, &subject, 4, timeline)?;
         assert_eq!(
             staged_ids(&read_key_staging_records(binding)?),
@@ -331,6 +336,8 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
             SubjectKeyLifecycleV1::Absent
         );
         register_staged_key(binding, &subject, 4, timeline, digest(7))?;
+        assert!(subject_holds_live_key(binding, &subject)?);
+        assert_eq!(subject_active_epoch(binding, &subject)?, Some(4));
         assert_eq!(
             key_lifecycle(binding, &subject, 4)?,
             SubjectKeyLifecycleV1::Live(digest(7))
@@ -343,6 +350,16 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
     // Registration committed with the guarded transaction.
     store.guarded(|binding| {
         assert_eq!(registered_key_root_digest(binding, &subject, 4)?, digest(7));
+        Ok::<_, CoreError>(())
+    })??;
+    store.guarded(|binding| {
+        destroy_subject_key(binding, &subject, 4)?;
+        assert_eq!(subject_active_epoch(binding, &subject)?, None);
+        assert_eq!(
+            key_lifecycle(binding, &subject, 4)?,
+            SubjectKeyLifecycleV1::Destroyed
+        );
+        assert!(!subject_holds_live_key(binding, &subject)?);
         Ok::<_, CoreError>(())
     })??;
     Ok(())

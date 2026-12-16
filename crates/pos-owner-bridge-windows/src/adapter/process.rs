@@ -21,7 +21,7 @@ pub fn process_identity(pid: u32) -> Result<ProcessIdentity, BridgeError> {
         ))
 }
 
-/// ADR-125 restart probe using only limited-information process queries.
+/// Restart probe using only limited-information process queries.
 #[derive(Debug, Default)]
 pub struct WindowsProcessProbe;
 
