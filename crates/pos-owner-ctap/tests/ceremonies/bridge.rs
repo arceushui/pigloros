@@ -1,6 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Full ADR-097 enrollment and unlock through `OwnerBridge`, the real codec and the shared
-//! verifier, with the native client over the software authenticator (ADR-110 E20 LG, LE).
 
 use std::cell::RefCell;
 use std::error::Error;
@@ -27,7 +25,6 @@ use super::{text, Prompt, Rig, TestResult, PIN, PRF_UNSUPPORTED};
 
 type Client = CtapAuthenticator<MemoryHid, Prompt, Drbg>;
 
-/// One native client shared by a host and a page.
 #[derive(Clone)]
 struct Shared(Rc<RefCell<Client>>);
 
@@ -43,7 +40,6 @@ impl OwnerAuthenticatorPort for Shared {
     }
 }
 
-/// The Linux `CeremonyHost` shape (Redmine #1438): every ceremony runs through `run_direct`.
 struct DirectHost<P: OwnerAuthenticatorPort, C: MonotonicClock> {
     port: P,
     clock: C,
@@ -73,7 +69,6 @@ fn fingerprint(prf: &[u8; 32]) -> RootFingerprint {
     RootFingerprint::from_bytes(Sha256::digest(prf).into())
 }
 
-/// An owner adapter that seals and confirms a root bound to the PRF it was given.
 #[derive(Default)]
 struct Enrollment {
     sealed: Option<[u8; 32]>,
@@ -118,7 +113,6 @@ impl EnrollmentPort for Enrollment {
     fn abandon(&mut self, _candidate: [u8; 32]) {}
 }
 
-/// An owner adapter that opens with whatever PRF the unlock produced.
 #[derive(Default)]
 struct Unlock {
     opened: Option<[u8; 32]>,
@@ -175,7 +169,6 @@ fn direct_bridge(
     )
 }
 
-/// Unlock `enrollment`'s credential through `run_direct` and return the PRF it opened with.
 fn unlock(port: Shared, enrollment: &Enrollment) -> Result<[u8; 32], Box<dyn Error>> {
     let committed = enrollment.committed.as_ref().ok_or("nothing committed")?;
     let binding = text(committed.binding())?;

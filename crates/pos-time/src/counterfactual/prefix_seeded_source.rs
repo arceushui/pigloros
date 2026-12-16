@@ -1,44 +1,3 @@
-//! The ADR-064 composite frontier source: the recorded parent prefix plus a
-//! host-supplied provisional graph.
-//!
-//! [`PrefixSeededFrontierSourceV1`] admits the first counterfactual generation
-//! of a Fork, which has no recorded Fork records before its admission
-//! (decision D17-A). It is the host-side
-//! [`CounterfactualFrontierSourceV1`] for that admission. For one CFP1
-//! [`CounterfactualPlanV1`] it:
-//!
-//! 1. pages the recorded nodes and edges of the parent Timeline's committed
-//!    prefix through the plan's parent-cut Tick, through a
-//!    [`CounterfactualDependencyReadPortV1`], with the paging and conversion
-//!    [`RecordedFrontierSourceV1`](super::frontier_source::RecordedFrontierSourceV1)
-//!    uses;
-//! 2. appends the provisional nodes and edges the host built for the
-//!    generation being admitted;
-//! 3. validates the stitched graph, derives the sealed `RCF1` frontier, and
-//!    reports every `Provisional` node as a provisional output, exactly as
-//!    the recorded source does.
-//!
-//! Once the generation's suffix is recorded, the recorded source derives the
-//! same graph, and so the same digest, from the store alone.
-//!
-//! # Contract decisions
-//!
-//! - **Order.** The provisional graph must follow the contract's canonical
-//!   order, which places it after the prefix rows; the validator re-checks the
-//!   order and the digest uniqueness of the stitched list, so a misordered or
-//!   overlapping provisional graph fails closed with `DependencyGraphInvalid`.
-//! - **Horizon.** The host supplies the generation through the horizon; the
-//!   source does not filter it.
-//! - **Bounds.** The prefix read stops one row past the bounds, as in the
-//!   recorded source, and the validator bounds the stitched graph.
-//! - **Errors.** The errors of the recorded source apply: a port failure is
-//!   `Store`, a rejected graph `DependencyGraphInvalid`, with the validator's
-//!   coordinate for a missing or unknown edge. An empty prefix with an empty
-//!   provisional graph is `DependencyGraphInvalid`.
-//! - **Determinism.** The output is a pure function of the committed prefix
-//!   rows, the provisional graph, the plan, and the bounds; the page limit
-//!   never changes it.
-
 use pos_conformance::counterfactual::dependency::InputDependencyV1;
 use pos_conformance::counterfactual::plan::CounterfactualPlanV1;
 use pos_core::{CounterfactualDependencyReadPortV1, MAX_DEPENDENCY_PAGE_ROWS_V1};
@@ -58,11 +17,6 @@ use super::frontier_source::{
     RecordedRowV1,
 };
 
-/// The composite frontier source over the recorded parent prefix and a
-/// host-supplied provisional graph.
-///
-/// It owns the read port `P` and the provisional nodes and edges of the
-/// generation being admitted; see the module documentation.
 #[derive(Clone, Debug)]
 pub struct PrefixSeededFrontierSourceV1<P> {
     port: P,
@@ -73,9 +27,6 @@ pub struct PrefixSeededFrontierSourceV1<P> {
 }
 
 impl<P> PrefixSeededFrontierSourceV1<P> {
-    /// Build a source over `port` for the provisional `nodes` and `edges` of
-    /// the generation being admitted, validating under `bounds` and reading
-    /// full pages.
     #[must_use]
     pub const fn new(
         port: P,
@@ -92,13 +43,8 @@ impl<P> PrefixSeededFrontierSourceV1<P> {
         }
     }
 
-    /// Build a source over `port` for the generation `declared` by a dry run,
-    /// converting its records exactly as the recorded source converts stored
-    /// rows, so both derive the same graph and digest.
-    ///
     /// # Errors
-    /// Returns `Store` carrying `CorruptState` when a declared edge's bytes
-    /// are not a canonical `IDP1` item.
+    /// Returns a store `CorruptState` error if any declared edge cannot be decoded.
     pub fn from_declared(
         port: P,
         declared: &CounterfactualDeclaredGenerationV1,
@@ -109,8 +55,6 @@ impl<P> PrefixSeededFrontierSourceV1<P> {
             .map(|(nodes, edges)| Self::new(port, nodes, edges, bounds))
     }
 
-    /// Read at most `page_limit` prefix rows per page, clamped to 1 through
-    /// [`MAX_DEPENDENCY_PAGE_ROWS_V1`]; the result never depends on it.
     #[must_use]
     pub fn with_page_limit(self, page_limit: usize) -> Self {
         Self {
@@ -119,19 +63,16 @@ impl<P> PrefixSeededFrontierSourceV1<P> {
         }
     }
 
-    /// Borrow the read port.
     #[must_use]
     pub const fn port(&self) -> &P {
         &self.port
     }
 
-    /// Return the validation bounds.
     #[must_use]
     pub const fn bounds(&self) -> DependencyGraphBoundsV1 {
         self.bounds
     }
 
-    /// Return the rows read per page.
     #[must_use]
     pub const fn page_limit(&self) -> usize {
         self.page_limit
@@ -139,12 +80,9 @@ impl<P> PrefixSeededFrontierSourceV1<P> {
 }
 
 impl<P: CounterfactualDependencyReadPortV1> PrefixSeededFrontierSourceV1<P> {
-    /// Page the recorded prefix for `plan`, append the provisional graph, and
-    /// validate the stitched graph.
-    ///
     /// # Errors
-    /// Returns the errors listed in the module documentation, boxed because
-    /// the admission error is large.
+    /// Returns a boxed error on incomplete or invalid dependency graphs, unknown
+    /// edges, store port failures, or corrupt stored rows.
     pub fn recorded_graph(
         &self,
         plan: &CounterfactualPlanV1,
@@ -153,12 +91,8 @@ impl<P: CounterfactualDependencyReadPortV1> PrefixSeededFrontierSourceV1<P> {
             .map_err(|fault| Box::new(admission_error(fault)))
     }
 
-    /// Build and validate the graph for `plan` and return its
-    /// dependency-graph digest, the value the host publishes with
-    /// `publish_counterfactual_facts`.
-    ///
     /// # Errors
-    /// Exactly those of [`Self::recorded_graph`].
+    /// Fails with the same error conditions as [`Self::recorded_graph`].
     pub fn recorded_graph_digest(
         &self,
         plan: &CounterfactualPlanV1,
@@ -167,8 +101,6 @@ impl<P: CounterfactualDependencyReadPortV1> PrefixSeededFrontierSourceV1<P> {
             .map(|graph| dependency_graph_digest_v1(&graph))
     }
 
-    /// Page the prefix scope, nodes then edges, append the provisional graph,
-    /// and validate it.
     fn read_graph(
         &self,
         plan: &CounterfactualPlanV1,
@@ -205,7 +137,6 @@ impl<P: CounterfactualDependencyReadPortV1> CounterfactualFrontierSourceV1
     }
 }
 
-/// Convert declared rows with the recorded source's conversion.
 fn convert_rows<R: RecordedRowV1>(
     rows: &[R],
 ) -> Result<Vec<R::Graph>, Box<CounterfactualAdmissionErrorV1>> {
