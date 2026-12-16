@@ -52,6 +52,7 @@ use pos_core::{
 use rusqlite::{params, Connection, TransactionState, MAIN_DB};
 
 use super::erasure_fence_rows::require_no_erasure_fence_rows;
+use super::owner_store_adapters::DESTROY_AUTHORIZATION_CONFLICT;
 use super::{
     begin_immediate_scope, finish_immediate_scope, sqlite_schema_ddl, SqliteSchemaColumn,
     SqliteSchemaTable, SqliteStore,
@@ -213,12 +214,16 @@ fn refusal() -> CoreError {
 
 /// Replace the text of any error with a fixed one.
 ///
-/// An unknown commit outcome stays unknown. Every other error, including a
-/// typed one, becomes the fixed refusal, so no `SQLite` text escapes.
+/// An unknown commit outcome stays unknown, and the destroy authorization
+/// conflict keeps its own fixed message. Every other error, including a typed
+/// one, becomes the fixed refusal, so no `SQLite` text escapes.
 fn sealed(error: &CoreError) -> CoreError {
     match error {
         CoreError::StorageOutcomeUnknown(_) => {
             CoreError::StorageOutcomeUnknown(OUTCOME_UNKNOWN.to_owned())
+        }
+        CoreError::Storage(message) if message == DESTROY_AUTHORIZATION_CONFLICT => {
+            CoreError::Storage(DESTROY_AUTHORIZATION_CONFLICT.to_owned())
         }
         _ => refusal(),
     }
