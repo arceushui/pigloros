@@ -1,4 +1,4 @@
-//! Public-interface tests for ADR-064 recomputation-frontier derivation.
+//! Public-interface tests for recomputation-frontier derivation.
 #![cfg(target_os = "linux")]
 
 use pos_conformance::counterfactual::dependency::{

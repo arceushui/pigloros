@@ -1,4 +1,4 @@
-//! ADR-118 r4 witnesses through the public Time entrypoints and real `SQLite`.
+//! Imported-fork lifecycle witnesses through the public Time entrypoints and real `SQLite`.
 
 use super::fixture::{Fallible, Shape, World, PARENT_CUT};
 use super::{
