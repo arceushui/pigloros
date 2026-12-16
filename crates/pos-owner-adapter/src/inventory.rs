@@ -23,7 +23,7 @@
 use pos_crypto::subject_key::SubjectKeyWrapV1;
 use pos_owner_bridge::encryptor_lock::linux::{
     SubjectEncryptorLock, SubjectKeyArtifactContent, SubjectKeyArtifactEntry,
-    SubjectKeyArtifactName,
+    SubjectKeyArtifactKind, SubjectKeyArtifactName,
 };
 use pos_owner_bridge::{OwnerError, OwnerErrorKind};
 use pos_owner_bridge_codec::{
@@ -63,6 +63,14 @@ impl Parsed {
         match self {
             Self::Wrap(wrap) => Some(wrap),
             Self::Binding(_) => None,
+        }
+    }
+
+    /// The artifact kind these contents parsed as.
+    pub(crate) const fn kind(&self) -> SubjectKeyArtifactKind {
+        match self {
+            Self::Wrap(_) => SubjectKeyArtifactKind::Wrap,
+            Self::Binding(_) => SubjectKeyArtifactKind::Binding,
         }
     }
 

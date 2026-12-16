@@ -27,8 +27,8 @@ use crate::subject;
 /// `DestructionFailed` for a definite one, `DestructionRetryLater` for one a
 /// later run can clear, `DestructionConflict` for a pending destruction of
 /// another authorization (nothing is marked), and `StoreUnavailable` for a
-/// quarantined store. An
-/// epoch that failed stays pending and a rerun finishes it.
+/// quarantined store. An epoch that failed stays pending and a rerun finishes
+/// it.
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     Session::with(env, request, |env, session| {
         let timeline = subject::root_timeline(session, request.subject)?;

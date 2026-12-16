@@ -4,13 +4,13 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use super::super::{SubjectKeyArtifactKind, SubjectKeyArtifactSlot, DIRECTORY_NAME};
+use super::super::{SubjectKeyArtifactKind, DIRECTORY_NAME};
 use super::{
-    DeletionStage, SubjectEncryptorLock, SubjectKeyArtifactName, SubjectKeyArtifactObservation,
-    SubjectOwnerExclusiveGuard,
+    DeletionStage, SubjectEncryptorLock, SubjectKeyArtifactBeginError, SubjectKeyArtifactName,
+    SubjectKeyArtifactObservation, SubjectOwnerExclusiveGuard,
 };
 use crate::encryptor_lock_test_support::{write_private, Sandbox};
 use crate::{BridgeError, UnavailableCode};
@@ -45,7 +45,8 @@ fn delete_observing(
     name: &SubjectKeyArtifactName,
     after: impl FnMut(DeletionStage) -> io::Result<()>,
 ) -> Result<(), BridgeError> {
-    lock.begin_subject_key_artifact_deletion(owner, name)
+    lock.begin_subject_key_artifact_deletion(owner, name, &[])
+        .map_err(|_| UNAVAILABLE)
         .and_then(|deletion| deletion.finish_observing(after))
 }
 
@@ -134,12 +135,12 @@ fn a_name_present_after_the_directory_sync_is_not_confirmed_absent() -> TestResu
     Ok(())
 }
 
-fn observed(
-    slot: SubjectKeyArtifactSlot,
-    path: &Path,
-) -> io::Result<SubjectKeyArtifactObservation> {
+fn observed(path: &Path) -> io::Result<SubjectKeyArtifactObservation> {
     fs::metadata(path).map(|metadata| SubjectKeyArtifactObservation {
-        slot,
+        name: path
+            .file_name()
+            .map(|name| name.as_encoded_bytes().to_vec())
+            .unwrap_or_default(),
         file_id: [metadata.dev(), metadata.ino()],
     })
 }
@@ -155,13 +156,10 @@ fn begin_observes_each_present_name_before_anything_is_unlinked() -> TestResult 
     );
     write_private(&canonical, b"wrap")?;
     write_private(&temporary, b"torn wrap")?;
-    let deletion = lock.begin_subject_key_artifact_deletion(&owner, &name)?;
+    let deletion = lock.begin_subject_key_artifact_deletion(&owner, &name, &[])?;
     assert_eq!(
         deletion.observations(),
-        [
-            observed(SubjectKeyArtifactSlot::Canonical, &canonical)?,
-            observed(SubjectKeyArtifactSlot::Temporary, &temporary)?
-        ]
+        [observed(&canonical)?, observed(&temporary)?]
     );
     assert_ne!(
         deletion.observations()[0].file_id,
@@ -180,13 +178,10 @@ fn begin_observes_only_the_present_names_and_a_repeat_finds_none() -> TestResult
     let name = wrap()?;
     let temporary = directory.join(name.temporary());
     write_private(&temporary, b"torn wrap")?;
-    let deletion = lock.begin_subject_key_artifact_deletion(&owner, &name)?;
-    assert_eq!(
-        deletion.observations(),
-        [observed(SubjectKeyArtifactSlot::Temporary, &temporary)?]
-    );
+    let deletion = lock.begin_subject_key_artifact_deletion(&owner, &name, &[])?;
+    assert_eq!(deletion.observations(), [observed(&temporary)?]);
     deletion.finish()?;
-    let repeated = lock.begin_subject_key_artifact_deletion(&owner, &name)?;
+    let repeated = lock.begin_subject_key_artifact_deletion(&owner, &name, &[])?;
     assert!(repeated.observations().is_empty());
     repeated.finish()?;
     Ok(())
@@ -199,9 +194,73 @@ fn dropping_a_begun_deletion_unlinks_nothing_and_releases_its_locks() -> TestRes
     let name = wrap()?;
     let canonical = directory.join(name.canonical());
     write_private(&canonical, b"wrap")?;
-    drop(lock.begin_subject_key_artifact_deletion(&owner, &name)?);
+    drop(lock.begin_subject_key_artifact_deletion(&owner, &name, &[])?);
     assert_eq!(fs::read(&canonical)?, b"wrap");
     lock.delete_subject_key_artifact(&owner, &name)?;
     assert!(!canonical.exists());
+    Ok(())
+}
+
+#[test]
+fn begin_opens_and_observes_other_names_and_finish_deletes_them() -> TestResult {
+    let (_root, lock, directory) = admitted()?;
+    let owner = lock.try_lock_subject_owner_exclusive(OWNER)?;
+    let name = wrap()?;
+    let loose = directory.join("loose");
+    let untouched = directory.join("untouched");
+    write_private(&loose, b"wrap")?;
+    write_private(&untouched, b"wrap")?;
+    let deletion = lock.begin_subject_key_artifact_deletion(&owner, &name, &[b"loose".to_vec()])?;
+    assert_eq!(deletion.observations(), [observed(&loose)?]);
+    deletion.finish()?;
+    assert!(!loose.exists());
+    assert!(untouched.exists());
+    Ok(())
+}
+
+#[test]
+fn a_name_that_is_not_one_path_component_is_unavailable() -> TestResult {
+    let (_root, lock, _directory) = admitted()?;
+    let owner = lock.try_lock_subject_owner_exclusive(OWNER)?;
+    for other in [&b""[..], b".", b"..", b"a/b", b"/etc/passwd"] {
+        assert_eq!(
+            lock.begin_subject_key_artifact_deletion(&owner, &wrap()?, &[other.to_vec()])
+                .err(),
+            Some(SubjectKeyArtifactBeginError::Unavailable),
+            "{other:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_that_is_not_private_is_told_apart_from_contention() -> TestResult {
+    let (root, lock, directory) = admitted()?;
+    let owner = lock.try_lock_subject_owner_exclusive(OWNER)?;
+    let name = wrap()?;
+    let path = directory.join(name.canonical());
+    write_private(&path, b"wrap")?;
+    let held = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+    assert_eq!(
+        lock.begin_subject_key_artifact_deletion(&owner, &name, &[])
+            .err(),
+        Some(SubjectKeyArtifactBeginError::Unavailable)
+    );
+    drop(held);
+    let linked = root.0.join("linked");
+    fs::hard_link(&path, &linked)?;
+    assert_eq!(
+        lock.begin_subject_key_artifact_deletion(&owner, &name, &[])
+            .err(),
+        Some(SubjectKeyArtifactBeginError::NotPrivate)
+    );
+    fs::remove_file(&linked)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    assert_eq!(
+        lock.begin_subject_key_artifact_deletion(&owner, &name, &[])
+            .err(),
+        Some(SubjectKeyArtifactBeginError::NotPrivate)
+    );
     Ok(())
 }

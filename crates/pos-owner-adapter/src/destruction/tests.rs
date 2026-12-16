@@ -127,6 +127,25 @@ fn pend(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
     Ok(())
 }
 
+/// A pending epoch-one record of an owner id that the generic registry path
+/// accepts whatever its form.
+fn pend_owner(store: &mut SqliteStore, owner_id: &str) -> TestResult {
+    let identity = KeyIdentityV1::new(
+        OwnerIdV1::new(owner_id)?,
+        KeyRoleV1::SubjectDataEncryption,
+        1,
+    );
+    let mut registry = store.load_key_registry()?.ok_or("no registry")?;
+    registry.register_key(KeyRegistrationV1::new(identity, digest(9), None))?;
+    store.save_key_registry(&registry)?;
+    store.begin_key_registry_destruction(KeyDestructionRequestV1::new(
+        identity,
+        digest(9),
+        digest(200),
+    ))?;
+    Ok(())
+}
+
 fn wrap_bytes(byte: u8, epoch: u64) -> TestResult<Vec<u8>> {
     let params = SubjectKeyWrapParamsV1 {
         subject_id: subject(byte),
@@ -846,18 +865,27 @@ fn a_file_that_appeared_after_an_absent_at_start_receipt_fails_closed() -> TestR
 #[test]
 fn resumes_a_ledger_replacement_that_already_happened() -> TestResult {
     let mut world = pending_one()?;
+    world.set_ledger(&[(2, 1)])?;
     let key = row(1, 1, world.file_id())?.identity_key();
     world.start((1, 1), SNL1, &key)?;
-    let ledger = sha(&world.ledger_bytes()?);
+    let ledger_file = world.leaf().join(LEDGER);
+    let before = file_id_of(&ledger_file)?;
 
     assert_eq!(world.run(), destroyed(&[(1, 1)])?);
 
+    assert_ne!(file_id_of(&ledger_file)?, before);
+    assert_eq!(world.ledger_epochs()?, vec![1]);
     let rows = world.receipts(1, 1)?;
     assert_eq!(
         rows.iter()
             .filter(|row| row.artifact == SNL1)
             .collect::<Vec<_>>(),
-        vec![&confirmed(&request(1, 1)?, SNL1, &key, &ledger)]
+        vec![&confirmed(
+            &request(1, 1)?,
+            SNL1,
+            &key,
+            &sha(&world.ledger_bytes()?)
+        )]
     );
     world.expect_destroyed(1, 1)
 }
@@ -996,18 +1024,32 @@ fn a_directory_that_cannot_be_listed_keeps_the_identity_pending_for_a_retry() ->
 }
 
 #[test]
-fn a_file_of_the_identity_under_an_unreserved_name_refuses_the_inventory() -> TestResult {
+fn a_file_of_the_identity_under_an_unreserved_name_is_deleted_like_the_others() -> TestResult {
     let mut world = pending_one()?;
-    fs::create_dir_all(world.leaf().join(KEYS))?;
-    fs::write(world.leaf().join(KEYS).join("loose"), wrap_bytes(1, 1)?)?;
+    world.stage_all(1, 1)?;
+    world.set_ledger(&[(1, 1)])?;
+    let loose = world.leaf().join(KEYS).join("loose");
+    fs::write(&loose, wrap_bytes(1, 1)?)?;
+    fs::set_permissions(&loose, Permissions::from_mode(0o600))?;
+    let loose_id = file_id_of(&loose)?;
+    let wrap = file_id_of(&world.path(true, 1, 1, "")?)?;
 
-    assert_eq!(
-        world.run(),
-        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
-    );
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
 
-    assert_eq!(world.files()?, vec!["loose".to_owned()]);
-    world.expect_pending(1, 1)
+    let request = request(1, 1)?;
+    let mut expected = vec![
+        confirmed(&request, WRAP, &loose_id, b"ENOENT"),
+        confirmed(&request, WRAP, &wrap, b"ENOENT"),
+    ];
+    expected.sort_by(|left, right| left.artifact_identity.cmp(&right.artifact_identity));
+    let wraps: Vec<_> = world
+        .receipts(1, 1)?
+        .into_iter()
+        .filter(|row| row.artifact == WRAP)
+        .collect();
+    assert_eq!(wraps, expected);
+    assert!(world.files()?.is_empty());
+    world.expect_destroyed(1, 1)
 }
 
 #[test]
@@ -1025,32 +1067,112 @@ fn a_reserved_name_holding_another_identity_refuses_the_inventory() -> TestResul
 }
 
 #[test]
-fn a_file_of_the_identity_under_the_name_of_another_epoch_refuses_the_inventory() -> TestResult {
+fn a_file_of_the_identity_under_the_name_of_another_epoch_is_deleted() -> TestResult {
     let mut world = pending_one()?;
     world.stage_all(1, 1)?;
+    world.set_ledger(&[(1, 1)])?;
     world.stage(SubjectKeyArtifactKind::Wrap, 1, 2, &wrap_bytes(1, 1)?)?;
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    assert!(world.files()?.is_empty());
+    world.expect_destroyed(1, 1)
+}
+
+#[test]
+fn a_reserved_name_of_the_other_kind_holding_the_identity_refuses_the_inventory() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage(SubjectKeyArtifactKind::Wrap, 1, 1, &binding_bytes(1, 1)?)?;
 
     assert_eq!(
         world.run(),
         failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
     );
 
-    assert_eq!(world.files()?.len(), 3);
+    assert_eq!(world.files()?.len(), 1);
     world.expect_pending(1, 1)
 }
 
 #[test]
-fn a_file_that_cannot_be_opened_privately_keeps_the_identity_pending() -> TestResult {
+fn a_reserved_file_that_is_not_private_is_a_definite_failure() -> TestResult {
     let mut world = pending_one()?;
     world.stage_wrap(1, 1)?;
-    fs::set_permissions(world.path(true, 1, 1, "")?, Permissions::from_mode(0o644))?;
+    let wrap = world.path(true, 1, 1, "")?;
+    fs::set_permissions(&wrap, Permissions::from_mode(0o644))?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    fs::set_permissions(&wrap, Permissions::from_mode(0o600))?;
+    fs::hard_link(&wrap, world.state.path().join("link"))?;
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    assert_eq!(world.files()?.len(), 1);
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn a_file_that_another_holder_locks_is_retried_later() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage_wrap(1, 1)?;
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(world.path(true, 1, 1, "")?)?;
+    holder.try_lock()?;
 
     assert_eq!(
         world.run(),
         failed(1, 1, DestructionFailureV1::DestructionRetryLater)?
     );
 
+    drop(holder);
     assert_eq!(world.files()?.len(), 1);
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn an_identity_that_can_name_no_key_file_is_a_definite_failure() -> TestResult {
+    let nil = "subject:00000000000000000000000000000000";
+    let mut world = World::open(|store| {
+        pend(store, 1, 1)?;
+        pend_owner(store, nil)?;
+        pend_owner(store, "plain")
+    })?;
+    world.stage_all(1, 1)?;
+    world.set_ledger(&[(1, 1)])?;
+
+    let report = world.run()?;
+
+    assert_eq!(report.destroyed, vec![identity(1, 1)?]);
+    assert_eq!(report.failed.len(), 2);
+    assert!(report
+        .failed
+        .iter()
+        .all(|(_, failure)| *failure == DestructionFailureV1::ArtifactInventoryUnrecognized));
+    Ok(())
+}
+
+#[test]
+fn a_directory_over_the_entry_bound_keeps_the_identity_pending_for_a_retry() -> TestResult {
+    let mut world = pending_one()?;
+    world.stage_all(1, 1)?;
+    let keys = world.leaf().join(KEYS);
+    for index in 0..4_096 {
+        fs::write(keys.join(format!("entry-{index}")), b"")?;
+    }
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::DestructionRetryLater)?
+    );
+
+    assert_eq!(world.files()?.len(), 4_098);
     world.expect_pending(1, 1)
 }
 
@@ -1419,8 +1541,7 @@ fn pending_requests(world: &mut World) -> TestResult<Vec<KeyDestructionRequestV1
         .seams()
         .store
         .guarded(pending_key_destructions)
-        .map_err(|_| "guard")??
-        .subject_keys)
+        .map_err(|_| "guard")??)
 }
 
 #[test]
