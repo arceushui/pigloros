@@ -12,6 +12,7 @@
 //! A span that is abandoned, or still open when the store is closed,
 //! quarantines the context. No reference to the connection leaves a call.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -346,11 +347,11 @@ impl QualifiedHostStoreV1 {
                 let store: &SqliteStore = store;
                 read_in_consent_snapshot(store, authority, sleep, |_| {
                     read(store);
-                    Ok(())
+                    Ok::<(), Infallible>(())
                 })
                 .map_err(|refused| match refused {
-                    ConsentSnapshotErrorV1::Authority(refusal)
-                    | ConsentSnapshotErrorV1::Read(refusal) => refusal,
+                    ConsentSnapshotErrorV1::Authority(refusal) => refusal,
+                    ConsentSnapshotErrorV1::Read(never) => match never {},
                 })
             })
         })
