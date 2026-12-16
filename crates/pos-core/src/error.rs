@@ -106,6 +106,11 @@ pub enum CoreError {
     /// The consent authority's lease fence refused the write. Nothing was committed.
     #[error(transparent)]
     ConsentAuthority(#[from] ConsentAuthorityErrorV1),
+
+    /// The protected store was held by another participant, so the call was
+    /// refused before its operation began. Nothing was read or written.
+    #[error("protected store busy")]
+    StoreBusy,
 }
 
 #[cfg(test)]
@@ -123,6 +128,12 @@ mod tests {
             e,
             CoreError::ConsentAuthority(ConsentAuthorityErrorV1::LeaseFenced)
         ));
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_busy_store_refusal_keeps_its_text() {
+        assert_eq!(CoreError::StoreBusy.to_string(), "protected store busy");
     }
 
     #[test]
