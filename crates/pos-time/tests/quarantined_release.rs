@@ -1,9 +1,3 @@
-//! While the staged executor is quarantined, protected Replay and Compare
-//! fail closed before any premise read (ADR-113 §5, acceptance case 24).
-//!
-//! Quarantine closes protected release for the whole process, so this
-//! binary holds exactly one test.
-
 use pos_core::retention::{
     WorldRetentionLeaseInputV1, WorldRetentionLeaseV1, WorldRetentionPolicyInputV1,
     WorldRetentionPolicyV1,
@@ -47,7 +41,6 @@ fn test_ok<T, E: Debug>(result: Result<T, E>) -> T {
     })
 }
 
-/// Waits until the test releases it before each `apply`.
 struct BlockingReducer(Arc<AtomicBool>);
 
 impl Reducer for BlockingReducer {
@@ -108,7 +101,6 @@ impl InstalledPluginFactoryV1 for BlockingPlugin {
     }
 }
 
-/// Counts every verification: a premise read.
 struct CountingVerifier(Arc<AtomicUsize>);
 
 impl WorldReplayVerifierV1 for CountingVerifier {
@@ -255,9 +247,6 @@ fn blocking_registry(
     registry
 }
 
-/// The library is compiled without `cfg(test)` in this integration target,
-/// so both operations use their production monotonic source. Only verifier
-/// authority, projection admission and the release-clock port are fixtures.
 fn assert_healthy_release(
     provider: &Arc<HostProjectionProviderV1>,
     executor: &StagedFoldExecutorV1,
@@ -343,7 +332,6 @@ fn protected_release_fails_closed_before_any_premise_read_while_quarantined() {
     assert_healthy_release(&provider, &executor, consumer);
     released.store(false, Ordering::SeqCst);
 
-    // Abandon one fold at its deadline.
     let mut port = TrustedClockFixtureV1::new();
     let guard = guarded(&mut port);
     let window = GuardedFoldWindowV1::new(&guard);

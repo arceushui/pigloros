@@ -1,4 +1,3 @@
-//! Public-interface tests for ADR-064 counterfactual dependency-graph validation.
 #![cfg(target_os = "linux")]
 
 use pos_conformance::counterfactual::dependency::{
@@ -29,7 +28,6 @@ use std::error::Error as _;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type EdgeKey = (u64, u32, String, u32, [u8; 32]);
-/// A graph edit and whether its missing edge sorts before its unknown edge.
 type UnknownEdgeCase = (fn(&mut Graph), bool);
 
 const EXOGENOUS: usize = 0;
@@ -42,7 +40,6 @@ const ENDOGENOUS_B: usize = 6;
 const VIEW: usize = 7;
 const VIEW_DETAIL: usize = 8;
 const NODE_COUNT: usize = 9;
-/// `(consumer, source)` node positions of every edge in the base graph.
 const EDGE_SPECS: [(usize, usize); NODE_COUNT] = [
     (PARENT, EXOGENOUS),
     (ENDOGENOUS_A, PARENT),
@@ -148,7 +145,6 @@ fn bulk_digest(index: u32) -> [u8; 32] {
     digest
 }
 
-/// One node whose schema, origin, and provenance follow from its class and Tick.
 fn node(
     tick: u64,
     scheduler_position: u32,
@@ -279,8 +275,6 @@ fn edge_key(edge: &InputDependencyV1) -> EdgeKey {
     )
 }
 
-/// Build the base graph after `edit` changes its nodes, declaring every
-/// input and deriving every edge from the edited nodes.
 fn graph_with(edit: impl FnOnce(&mut [Node])) -> TestResult<Graph> {
     let plan = plan()?;
     let mut nodes = base_nodes(&plan)?;
@@ -304,8 +298,6 @@ fn graph() -> TestResult<Graph> {
     graph_with(|_| ())
 }
 
-/// Validate `graph` under `bounds` after resealing its plan with `policy`,
-/// since the plan digest binds the unknown-edge policy.
 fn validate_with(
     mut graph: Graph,
     policy: UnknownEdgePolicyV1,
@@ -321,7 +313,6 @@ fn validate_with(
     ))
 }
 
-/// Validate `graph` under its plan as built, with the `Reject` policy.
 fn validate(graph: Graph) -> Result<ValidatedDependencyGraphV1, GraphError> {
     validate_dependency_graph_v1(&graph.plan, BOUNDS, graph.nodes, graph.edges)
 }
@@ -496,7 +487,6 @@ fn rejects_invalid_plan() -> TestResult {
     );
     assert!(error.as_ref().and_then(std::error::Error::source).is_some());
 
-    // The plan digest binds the unknown-edge policy, so it cannot be relabelled.
     let mut relabelled = graph()?;
     relabelled.plan.unknown_edge_policy = UnknownEdgePolicyV1::FullSuffixFromCut;
     assert_eq!(
@@ -632,15 +622,6 @@ fn rejects_provisional_roots_unbound_or_mismatched_by_the_plan() -> TestResult {
         Err(GraphError::UnclosedEndogenousInput)
     );
 
-    // Every edit is rejected as `RootNotInPlan`. Bound roots with a wrong
-    // provenance digest: `EXOGENOUS` (committed), `FIXED` and
-    // `INTERVENTION_B` (provisional). The other edits leave a provisional
-    // root the plan does not bind (a changed class, schema, effective tick, or
-    // artifact digest), and above the cut `validate_root` has no committed
-    // exemption for it. A bound committed `FixedPolicy` or
-    // `InterventionAssigned` root cannot be built here: `FIXED` and the
-    // Interventions sit at or above `FIRST_TICK`, where a committed origin is
-    // out of range, and moving one below the cut breaks the node order.
     let edits: [fn(&mut [Node]); 9] = [
         |nodes| nodes[EXOGENOUS].provenance_digest = [0x63; 32],
         |nodes| nodes[FIXED].class = DependencyClassV1::ExogenousFrozen,
@@ -677,13 +658,10 @@ fn accepts_committed_roots_the_plan_does_not_bind() -> TestResult {
     for edit in edits {
         assert_eq!(edited(edit)?, Ok(()));
     }
-    // The edge out of an unbound committed root carries no plan authorization
-    // to check, so any authorization digest is accepted.
     let mut unauthorized = graph_with(|nodes| nodes[EXOGENOUS].node.schema_id = 2)?;
     let position = edge_position(&unauthorized, PARENT, EXOGENOUS)?;
     unauthorized.edges[position].authorization_digest = [0x99; 32];
     assert_eq!(validate(unauthorized).map(drop), Ok(()));
-    // An unbound committed root still declares no input.
     let mut consuming = graph()?;
     consuming.nodes[EXOGENOUS].node.schema_id = 2;
     consuming.nodes[EXOGENOUS].input_digests = vec![[0x11; 32]];
@@ -691,8 +669,6 @@ fn accepts_committed_roots_the_plan_does_not_bind() -> TestResult {
         validate(consuming).map(drop),
         Err(GraphError::UnclosedEndogenousInput)
     );
-    // An unbound committed Intervention is an extra Intervention node, since
-    // the plan has no Intervention for it.
     assert_eq!(
         edited(|nodes| nodes[EXOGENOUS].class = DependencyClassV1::InterventionAssigned)?,
         Err(GraphError::InterventionNodeMissing)
@@ -723,7 +699,6 @@ fn rejects_invalid_edge_lists() -> TestResult {
         ))
     );
 
-    // An invalid record is reported before an earlier order error.
     let mut invalid = graph()?;
     invalid.edges.swap(0, 1);
     let last = invalid.edges.len() - 1;
@@ -737,7 +712,6 @@ fn rejects_invalid_edge_lists() -> TestResult {
     Ok(())
 }
 
-/// The missing `PARENT <- EXOGENOUS` edge left by invalidating `edges[0]`.
 fn parent_gap(fixture: &Graph) -> UnknownEdgeCoordinateV1 {
     UnknownEdgeCoordinateV1 {
         consumer: fixture.nodes[PARENT].node.clone(),
@@ -747,9 +721,6 @@ fn parent_gap(fixture: &Graph) -> UnknownEdgeCoordinateV1 {
 
 #[test]
 fn rejects_unknown_edges_under_every_policy() -> TestResult {
-    // Each edit makes `edges[0]` (`PARENT <- EXOGENOUS`) unknown, which also
-    // leaves that declared input without a valid edge. The flag says whether
-    // the missing edge's canonical key sorts before the unknown edge's key.
     let edits: [UnknownEdgeCase; 4] = [
         (
             |graph| graph.edges[0].consumer.artifact_digest = [0x98; 32],
@@ -839,8 +810,6 @@ fn requires_plan_authorization_on_root_edges() -> TestResult {
     Ok(())
 }
 
-/// The base graph without the `ENDOGENOUS_B <- INTERVENTION_B` edge and with
-/// an extra endogenous node at Tick 11 that declares no input.
 fn incomplete_graph() -> TestResult<(Graph, Vec<UnknownEdgeCoordinateV1>)> {
     let mut fixture = graph()?;
     let position = edge_position(&fixture, ENDOGENOUS_B, INTERVENTION_B)?;
@@ -898,8 +867,6 @@ fn reject_policy_reports_a_missing_input_digest_that_sorts_after_every_node() ->
     Ok(())
 }
 
-/// The base graph plus an endogenous node at Tick 10 that declares the
-/// `PARENT` input without an edge, and the missing edge it leaves.
 fn missing_at_tick_ten() -> TestResult<(Graph, UnknownEdgeCoordinateV1)> {
     let mut fixture = graph()?;
     let mut consumer = node(
@@ -921,7 +888,6 @@ fn missing_at_tick_ten() -> TestResult<(Graph, UnknownEdgeCoordinateV1)> {
 
 #[test]
 fn reject_policy_merges_edge_errors_and_missing_edges_by_canonical_key() -> TestResult {
-    // Missing edge at Tick 10, undeclared edge at Tick 20: the missing edge wins.
     let (mut fixture, gap) = missing_at_tick_ten()?;
     let view = fixture.nodes[VIEW + 1].node.artifact_digest;
     fixture.nodes[VIEW_DETAIL + 1].input_digests.clear();
@@ -940,13 +906,11 @@ fn reject_policy_merges_edge_errors_and_missing_edges_by_canonical_key() -> Test
         validate(fixture).map(drop),
         Err(GraphError::DependencyGraphIncomplete(Box::new(gap)))
     );
-    // Under `FullSuffixFromCut` the undeclared edge stays fatal.
     assert_eq!(
         validate_with(full, UnknownEdgePolicyV1::FullSuffixFromCut, BOUNDS)?.map(drop),
         Err(GraphError::UnknownDependencyEdge(Box::new(undeclared)))
     );
 
-    // Missing edge at Tick 10, class-rule violation at Tick 20: same order.
     let (mut fixture, gap) = missing_at_tick_ten()?;
     let position = fixture
         .edges
@@ -959,7 +923,6 @@ fn reject_policy_merges_edge_errors_and_missing_edges_by_canonical_key() -> Test
         Err(GraphError::DependencyGraphIncomplete(Box::new(gap)))
     );
 
-    // Undeclared edge at Tick 11, missing edge at Tick 20: the edge error wins.
     let mut fixture = graph()?;
     let fixed = fixture.nodes[FIXED].node.artifact_digest;
     fixture.nodes[ENDOGENOUS_A]
@@ -973,7 +936,6 @@ fn reject_policy_merges_edge_errors_and_missing_edges_by_canonical_key() -> Test
         Err(GraphError::UnknownDependencyEdge(Box::new(undeclared)))
     );
 
-    // Unauthorized edge at Tick 11, missing edge at Tick 20: the edge error wins.
     let mut fixture = graph()?;
     let position = edge_position(&fixture, ENDOGENOUS_A, FIXED)?;
     fixture.edges[position].authorization_digest = [0x01; 32];
@@ -1016,7 +978,6 @@ fn full_suffix_policy_records_missing_edges_in_canonical_order() -> TestResult {
     Ok(())
 }
 
-/// One provisional endogenous node at Tick 19 that declares `inputs`.
 fn bulk_node(scheduler_position: u32, inputs: std::ops::Range<u32>) -> Node {
     let mut artifact_digest = [0xd7; 32];
     artifact_digest[..4].copy_from_slice(&scheduler_position.to_be_bytes());
@@ -1031,8 +992,6 @@ fn bulk_node(scheduler_position: u32, inputs: std::ops::Range<u32>) -> Node {
     bulk
 }
 
-/// The base graph plus `missing` declared inputs without edges, spread over
-/// bulk nodes of at most `MAX_CAUSE_DIGESTS_V1` inputs each.
 fn bulk_graph(missing: u32) -> TestResult<Graph> {
     let mut fixture = graph()?;
     let per_node = u32::try_from(MAX_CAUSE_DIGESTS_V1)?;
@@ -1103,7 +1062,6 @@ fn bounds_declared_inputs_per_node_at_the_cause_limit() -> TestResult {
 
 #[test]
 fn committed_endogenous_nodes_without_inputs_are_prefix_roots() -> TestResult {
-    // Initial (genesis) state in the parent prefix declares no input.
     let mut committed = graph()?;
     let genesis = node(
         PARENT_CUT_TICK - 1,
@@ -1121,7 +1079,6 @@ fn committed_endogenous_nodes_without_inputs_are_prefix_roots() -> TestResult {
     assert!(validate(committed)?.is_complete());
     assert!(validate_with(full, UnknownEdgePolicyV1::FullSuffixFromCut, BOUNDS)??.is_complete());
 
-    // The same no-input node in a Fork generation has an unknown closure.
     let mut provisional = graph()?;
     let fork_node = node(
         FIRST_TICK,

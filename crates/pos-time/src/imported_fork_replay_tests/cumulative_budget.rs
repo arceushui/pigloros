@@ -1,9 +1,3 @@
-//! Independent whole-Replay accounting, including both imported validation phases.
-//!
-//! The empty imported own segment still inherits four signed root Events.
-//! Expected units come from public fixture fields and byte encoders, never a
-//! measured ledger or the production canonical-length/debit helpers.
-
 mod compare;
 mod read_bounds;
 mod sqlite;
@@ -50,8 +44,6 @@ fn count() -> Box<dyn Reducer> {
     Box::new(Count)
 }
 
-/// Empty imported own segment, four root Events and no local attribution key.
-/// Public encoders and fixture ancestry, not production length/debit methods.
 pub(super) fn memory_authority_bytes(
     world: &World,
     built: &Built,
@@ -92,10 +84,6 @@ pub(super) fn memory_authority_bytes(
         + 2 * issuer.to_canonical_cbor().len()
         + admission.to_canonical_cbor().len()
         + 3 * closure.fork_admission().to_canonical_cbor().len();
-    // Binding twice; projection three times; two origin carriers; retained key;
-    // segment IDs/history entries and cuts; four Event hash inputs;
-    // FSM1/FRM1 encodings and retained bytes; receipt; absent-key getter;
-    // final imported FPO1 and three digest copies.
     let authority_bytes = 2 * binding
         + 3 * projection
         + 2 * (1 + 32)
@@ -128,19 +116,10 @@ fn whole_memory_budget(
 ) -> Fallible<(usize, usize, usize)> {
     assert_eq!(world.child_at(child_index)?.parent, world.root);
     let authority_bytes = memory_authority_bytes(world, built, admission, child_index)?;
-    // Runtime reads [child,root], then [root]: three native metadata carriers,
-    // eight borrowed root Event candidates, one internal parent ID and one
-    // Runtime parent/cut continuation. No name/payload/type String is copied.
     let lineage_bytes = (49 + 16) + 16 + (25 + 16) + 4 * 8 + 24 + (25 + 16) + 4 * 8;
-    // The admission selection examines every actually installed import row.
-    // Both callers import every child into an otherwise fresh destination.
     let authority_rows = 3 + (1 + world.children.len()) + 2 + 1 + 4;
     let lineage_rows = 3 + 2 * 4;
-    // Five chain-hash visits, one empty suffix lookup and three lineage visits.
     let phase_visits = 5 + 1 + 3;
-    // ADR-118 adds the actual owning fence (same two native walks, but
-    // retained gate IDs16+16 and parent continuation16 instead of cut24),
-    // two complete guarded heads and the Event reader's own full H/M walk.
     let history_bytes = (49 + 16) + 16 + (25 + 16) + 4 * 8;
     let fence_bytes = history_bytes + (25 + 16) + 4 * 8 + 2 * 16 + 16;
     let head_bytes = history_bytes + 8;
@@ -203,8 +182,6 @@ fn exercise(
             &fixture.fold(),
         ),
     });
-    // Final admission occurs only after the staged fold. Each independent
-    // one-under limit fits phase one and refuses in the final validation.
     assert_eq!(verifier.admissions.load(Ordering::SeqCst), 2);
     if succeeds {
         result?;
@@ -285,8 +262,6 @@ fn imported_memory_replay_keeps_one_exact_budget_through_final_validation() -> F
 
 #[test]
 fn imported_memory_replay_at_keeps_full_authority_budget_at_both_cuts() -> Fallible<()> {
-    // The prefix folds two Events, but validates the entire four-Event signed
-    // publication in both phases. The publication-cut control folds all four.
     for cut in [2, 4] {
         memory_replay_budget_cases(Some(Seq::from_u64(cut)))?;
     }
