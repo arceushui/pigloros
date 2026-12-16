@@ -143,8 +143,6 @@ struct World {
 struct ClosingRoot(Vec<OwnerRootV1>);
 
 impl ClosingRoot {
-    /// The single composed root, held in a vector so that `Drop` can move it
-    /// into `close`.
     fn root(&mut self) -> &mut OwnerRootV1 {
         &mut self.0[0]
     }
@@ -253,14 +251,12 @@ impl World {
         Ok(())
     }
 
-    /// Compose again, keeping the root when it composes.
     fn compose_again(&mut self) -> Option<OwnerRootErrorV1> {
         OwnerRootV1::compose(&self.paths())
             .map(|root| self.root.0.push(root))
             .err()
     }
 
-    /// Close the root, run `sql` over the closed store, and compose again.
     fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
         self.close_roots()?;
         self.raw_connection()?.execute_batch(sql)?;
@@ -781,7 +777,6 @@ fn raw_record_count(world: &World) -> TestResult<i64> {
     )?)
 }
 
-/// The files, the ledger epochs and the staging rows left in the world.
 fn what_is_left(world: &World) -> TestResult<(usize, Vec<u64>, i64)> {
     Ok((
         world.files()?.len(),

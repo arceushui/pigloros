@@ -1,30 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Orphan recovery at owner start.
-//!
-//! [`recover_orphans`] runs under the held owner lifetime lock, after nonce
-//! ledger admission and before the destruction recovery. It is driven by this
-//! store's `subject_key_staging` rows. The store deletes a foreign record, and
-//! an own record whose identity the key registry holds, and returns the
-//! orphans of this store. For each orphan the wrap and binding files
-//! (canonical and `.tmp`) are deleted unless a nonce ledger row for
-//! `(owner, epoch)` names another store, then the row is deleted when it names
-//! this store, and the record is deleted last. A failure stops before the next
-//! step, so the record survives every incomplete deletion for the next start.
-//!
-//! An attempt whose recorded root Timeline carries a B6 row is not an orphan
-//! of this run: the store skips it, so its files, row and record stay for a
-//! later start while the other attempts are recovered. The B6 read happens in
-//! the store's recovery transaction; the later file, row and record deletion
-//! happens outside it. A store with no key registry has no records, and
-//! nothing is read or written for them.
-//!
-//! The `subject-keys.v1` inventory and the nonce ledger rows are then checked
-//! against the key registry. An identity the registry holds live or
-//! `DestructionPending` is left alone. A `Destroyed` tombstone with any
-//! artifact or row refuses with
-//! [`OrphanRecoveryErrorV1::ArtifactInventoryUnrecognized`]. An identity the
-//! registry does not hold, with no staging record, is retained untouched and
-//! counted: it may belong to another store that shares the per-user directory.
 
 use std::collections::BTreeSet;
 
@@ -48,15 +22,10 @@ use crate::inventory::Inventory;
 const REGISTRY: OwnerError = OwnerError::new(OwnerErrorKind::Registry);
 const DURABLE_WRITE: OwnerError = OwnerError::new(OwnerErrorKind::DurableWrite);
 
-/// Why orphan recovery refuses owner readiness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum OrphanRecoveryErrorV1 {
-    /// The key registry, the ledger, the inventory or a deletion refused. Nothing after the
-    /// failing step ran.
     #[error("orphan recovery refused")]
     Refused(OwnerError),
-    /// A `Destroyed` tombstone has a file or a nonce ledger row again, so something
-    /// recreated key material after destruction. An operator must act.
     #[error("artifact inventory unrecognized")]
     ArtifactInventoryUnrecognized,
 }
@@ -67,23 +36,14 @@ impl From<OwnerError> for OrphanRecoveryErrorV1 {
     }
 }
 
-/// What orphan recovery left in place.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OrphanRecoveryReportV1 {
-    /// How many `(owner, epoch)` identities have a file or a nonce ledger row but no
-    /// registry record and no staging record. They are retained untouched.
     pub retained_unregistered: usize,
 }
 
-/// Recover orphans over the bound `store` and the held `lock`.
-///
 /// # Errors
-/// Returns `Refused` when the key registry cannot be read, the nonce ledger
-/// does not decode,
-/// the artifact inventory is unreadable or has an unrecognized entry, or a
-/// deletion fails, and `ArtifactInventoryUnrecognized` when a tombstoned
-/// identity has an artifact or row. Everything deleted before the refusal
-/// stays deleted; each step is idempotent, so the next start repeats it.
+/// Returns `Refused` on registry, ledger, inventory, or deletion failures, or
+/// `ArtifactInventoryUnrecognized` if a tombstoned identity still has artifacts or rows.
 pub fn recover_orphans(
     lock: &SubjectEncryptorLock,
     store: &mut QualifiedSqliteStoreV1,
@@ -112,7 +72,6 @@ fn run<T>(
         .ok_or(REGISTRY)
 }
 
-/// One own-store orphan, with the lock and the ledger it deletes under.
 struct Discard<'a> {
     lock: &'a SubjectEncryptorLock,
     file_id: SubjectStoreFileIdV1,
@@ -179,7 +138,6 @@ impl<'a> Discard<'a> {
             .find(|row| row.owner_id == self.record.owner_id && row.epoch == self.record.epoch)
     }
 
-    /// The files may serve another store when a nonce ledger row names it.
     fn delete_files(&self) -> Result<(), OwnerError> {
         if self
             .row()
@@ -208,8 +166,6 @@ impl<'a> Discard<'a> {
     }
 }
 
-/// Check every identity that a file or a nonce ledger row names against the
-/// key registry.
 fn classify(
     lock: &SubjectEncryptorLock,
     store: &mut QualifiedSqliteStoreV1,
