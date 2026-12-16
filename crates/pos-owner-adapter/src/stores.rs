@@ -10,7 +10,10 @@
 //! that the epoch step resolved is held until the staging record, which
 //! records it, and until registration, which resolves it again and refuses
 //! unless it is the same Timeline. That refusal comes before any write, so it
-//! is reported as definite. Every other store failure becomes the one registry
+//! is reported as definite. Stores made by [`QualifiedOwnerStores::for_enrollment`]
+//! also require, inside that same registration transaction, the standing that
+//! their [`Enrollment`] names, and refuse the same way otherwise. Every other
+//! store failure becomes the one registry
 //! refusal, because the adapter cannot tell it from an unknown commit.
 
 use pos_core::{error::CoreError, EntityId, Hash, TimelineId};
@@ -20,7 +23,8 @@ use pos_owner_bridge::{OwnerError, OwnerErrorKind};
 use pos_store::owner_store_binding::{ProtectedStoreFileBindingV1, QualifiedSqliteStoreV1};
 use pos_store::sqlite::owner_store_adapters::{
     commit_key_staging_record, delete_key_staging_record, register_staged_key,
-    registered_key_root_digest, staged_epoch_ceiling, staging_epoch_ceiling, subject_root_timeline,
+    registered_key_root_digest, staged_epoch_ceiling, staging_epoch_ceiling, subject_active_epoch,
+    subject_holds_live_key, subject_root_timeline,
 };
 
 use crate::enrollment::{EnrollmentStore, RegistrationError, SubjectKeyRegistration};
@@ -29,11 +33,26 @@ use crate::unlock::UnlockStore;
 const REGISTRY: OwnerError = OwnerError::new(OwnerErrorKind::Registry);
 const ROOT_CHANGED: &str = "subject timeline changed during enrollment";
 
+/// The standing of the owner's keys that a registration requires inside its
+/// own transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Enrollment {
+    /// The subject's first key: the owner holds no active, retained or pending
+    /// key.
+    First,
+    /// A rotation: the key at `active_epoch` is still the owner's active key.
+    Rotation {
+        /// The epoch that the rotation replaces.
+        active_epoch: u64,
+    },
+}
+
 /// The [`EnrollmentStore`] and [`UnlockStore`] of the qualified owner store.
 #[derive(Debug)]
 pub struct QualifiedOwnerStores<'store> {
     store: &'store mut QualifiedSqliteStoreV1,
     enrolling_root: Option<TimelineId>,
+    enrollment: Option<Enrollment>,
 }
 
 impl<'store> QualifiedOwnerStores<'store> {
@@ -42,6 +61,19 @@ impl<'store> QualifiedOwnerStores<'store> {
         Self {
             store,
             enrolling_root: None,
+            enrollment: None,
+        }
+    }
+
+    /// The stores over `store` whose registration also requires the standing
+    /// of `enrollment`.
+    pub const fn for_enrollment(
+        store: &'store mut QualifiedSqliteStoreV1,
+        enrollment: Enrollment,
+    ) -> Self {
+        Self {
+            enrollment: Some(enrollment),
+            ..Self::new(store)
         }
     }
 
@@ -92,8 +124,8 @@ impl EnrollmentStore for QualifiedOwnerStores<'_> {
     }
 
     fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {
-        let expected = self.enrolling_root;
-        self.run(|binding| register_for_root(binding, registration, expected))
+        let (expected, enrollment) = (self.enrolling_root, self.enrollment);
+        self.run(|binding| register_for_root(binding, registration, (expected, enrollment)))
             .map_err(RegistrationError::Unconfirmed)
             .and_then(|registered| registered.ok_or(RegistrationError::Refused(REGISTRY)))
     }
@@ -114,16 +146,21 @@ fn stage_for_root(
         .map(|()| binding.store_file_id())
 }
 
-/// `None` when the root cannot be resolved or is not the expected one, before
-/// anything is written.
+/// `None` when the root cannot be resolved or is not the expected one, or when
+/// the owner's keys no longer have the standing that the enrollment requires,
+/// before anything is written.
 fn register_for_root(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
     registration: &SubjectKeyRegistration,
-    expected: Option<TimelineId>,
+    (expected, enrollment): (Option<TimelineId>, Option<Enrollment>),
 ) -> Result<Option<()>, CoreError> {
     subject_root_timeline(binding, registration.subject_id)
         .ok()
         .filter(|timeline| expected == Some(*timeline))
+        .filter(|_| {
+            enrollment
+                .is_none_or(|required| standing_holds(binding, &registration.owner_id, required))
+        })
         .map(|timeline| {
             register_staged_key(
                 binding,
@@ -134,6 +171,19 @@ fn register_for_root(
             )
         })
         .transpose()
+}
+
+fn standing_holds(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+    required: Enrollment,
+) -> bool {
+    match required {
+        Enrollment::First => matches!(subject_holds_live_key(binding, owner_id), Ok(false)),
+        Enrollment::Rotation { active_epoch } => {
+            subject_active_epoch(binding, owner_id).ok().flatten() == Some(active_epoch)
+        }
+    }
 }
 
 fn same_root(expected: Option<TimelineId>, found: TimelineId) -> Result<(), CoreError> {
