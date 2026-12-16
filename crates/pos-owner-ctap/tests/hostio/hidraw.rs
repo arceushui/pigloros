@@ -1,5 +1,3 @@
-//! The hidraw transport over datagram pairs and a temporary sysfs: discovery, frames and polls.
-
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
@@ -19,7 +17,6 @@ fn report(seed: u8) -> [u8; REPORT_BYTES] {
     std::array::from_fn(|index| seed.wrapping_add(u8::try_from(index).unwrap_or(0)))
 }
 
-/// A transport over one end of a datagram pair, and the other end.
 fn pair() -> Result<(HidrawTransport, UnixDatagram), Box<dyn std::error::Error>> {
     let (device, peer) = UnixDatagram::pair()?;
     Ok((HidrawTransport::from_fd(OwnedFd::from(device)), peer))
@@ -118,7 +115,6 @@ fn exactly_one_fido_device_is_found_among_others() -> TestResult {
 fn a_descriptor_that_cannot_be_read_refuses_only_that_device() -> TestResult {
     let fake = Fake::new("unreadable")?;
     fake.add("hidraw0", &FIDO)?;
-    // A directory where the descriptor file should be: reading it fails.
     fake.add_without_descriptor("hidraw1")?;
     std::fs::create_dir(fake.sysfs().join("hidraw1/device/report_descriptor"))?;
     fake.add("hidraw2", &[0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0xc0])?;
@@ -184,28 +180,19 @@ fn a_node_that_cannot_be_opened_is_refused() -> TestResult {
 #[test]
 fn only_a_fido_application_collection_is_a_fido_descriptor() {
     assert!(is_fido_descriptor(&FIDO));
-    // Other global items before the usage page do not matter.
     assert!(is_fido_descriptor(&[
         0x15, 0x00, 0x06, 0xd0, 0xf1, 0x09, 0x01, 0xa1, 0x01, 0xc0
     ]));
     let refused: [&[u8]; 8] = [
-        // Usage 2 instead of 1.
         &[0x06, 0xd0, 0xf1, 0x09, 0x02, 0xa1, 0x01, 0xc0],
-        // Another usage page.
         &[0x06, 0xd1, 0xf1, 0x09, 0x01, 0xa1, 0x01, 0xc0],
-        // A physical collection.
         &[0x06, 0xd0, 0xf1, 0x09, 0x01, 0xa1, 0x00, 0xc0],
-        // A truncated item.
         &[0x06, 0xd0, 0xf1, 0x09],
-        // No collection at all.
         &[0x06, 0xd0, 0xf1, 0x09, 0x01],
-        // A long item.
         &[
             0xfe, 0x02, 0x01, 0x06, 0xd0, 0xf1, 0x09, 0x01, 0xa1, 0x01, 0xc0,
         ],
-        // Empty.
         &[],
-        // The collection comes before the usage.
         &[0xa1, 0x01, 0x06, 0xd0, 0xf1, 0x09, 0x01],
     ];
     for descriptor in refused {
