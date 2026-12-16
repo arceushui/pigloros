@@ -129,18 +129,18 @@ fn pend(store: &mut SqliteStore, byte: u8, epoch: u64) -> TestResult {
 
 /// A pending epoch-one record of an owner id that the generic registry path
 /// accepts whatever its form.
-fn pend_owner(store: &mut SqliteStore, owner_id: &str) -> TestResult {
+fn pend_owner(store: &mut SqliteStore, owner_id: &str, seed: u8) -> TestResult {
     let identity = KeyIdentityV1::new(
         OwnerIdV1::new(owner_id)?,
         KeyRoleV1::SubjectDataEncryption,
         1,
     );
     let mut registry = store.load_key_registry()?.ok_or("no registry")?;
-    registry.register_key(KeyRegistrationV1::new(identity, digest(9), None))?;
+    registry.register_key(KeyRegistrationV1::new(identity, digest(seed), None))?;
     store.save_key_registry(&registry)?;
     store.begin_key_registry_destruction(KeyDestructionRequestV1::new(
         identity,
-        digest(9),
+        digest(seed),
         digest(200),
     ))?;
     Ok(())
@@ -1141,8 +1141,8 @@ fn an_identity_that_can_name_no_key_file_is_a_definite_failure() -> TestResult {
     let nil = "subject:00000000000000000000000000000000";
     let mut world = World::open(|store| {
         pend(store, 1, 1)?;
-        pend_owner(store, nil)?;
-        pend_owner(store, "plain")
+        pend_owner(store, nil, 7)?;
+        pend_owner(store, "plain", 8)
     })?;
     world.stage_all(1, 1)?;
     world.set_ledger(&[(1, 1)])?;
