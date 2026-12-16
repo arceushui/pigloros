@@ -50,3 +50,32 @@ pub fn install_gateway_store_v1(
         main,
     )?)
 }
+
+/// Closed failures of one `install-owner-store` command.
+#[derive(Debug, thiserror::Error)]
+pub enum GatewayStoreInstallationCommandErrorV1 {
+    /// The arguments are not exactly one store path.
+    #[error("Usage: piglor-gateway install-owner-store <sqlite-path>")]
+    Usage,
+    /// The installation refused.
+    #[error(transparent)]
+    Installation(#[from] GatewayStoreInstallationErrorV1),
+}
+
+/// Execute one `install-owner-store <sqlite-path>` command and return its
+/// terminal output.
+///
+/// # Errors
+/// Returns [`GatewayStoreInstallationCommandErrorV1::Usage`] for any other
+/// arguments and the installation's refusal otherwise.
+pub fn execute(arguments: &[String]) -> Result<String, GatewayStoreInstallationCommandErrorV1> {
+    let [sqlite_path] = arguments else {
+        return Err(GatewayStoreInstallationCommandErrorV1::Usage);
+    };
+    let installation = install_gateway_store_v1(sqlite_path)?;
+    Ok(match installation {
+        OwnerStoreInstallationV1::Installed => "Owner store installed",
+        OwnerStoreInstallationV1::AlreadyInstalled => "Owner store already installed",
+    }
+    .to_owned())
+}

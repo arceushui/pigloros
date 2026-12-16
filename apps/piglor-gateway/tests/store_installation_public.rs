@@ -12,7 +12,8 @@ mod tests {
 
     use piglor_gateway::mode_profile::{GatewayModeErrorV1, GatewayModeStoreLockV1};
     use piglor_gateway::store_installation::{
-        install_gateway_store_v1, GatewayStoreInstallationErrorV1, OwnerStoreInstallationV1,
+        execute, install_gateway_store_v1, GatewayStoreInstallationCommandErrorV1,
+        GatewayStoreInstallationErrorV1, OwnerStoreInstallationV1,
     };
     use pos_store::sqlite::SqliteStore;
 
@@ -154,5 +155,54 @@ mod tests {
         assert!(error.to_string().contains("protected namespace"));
         drop(serving);
         Ok(())
+    }
+
+    fn command(path: &str) -> Result<String, GatewayStoreInstallationCommandErrorV1> {
+        execute(&[path.to_owned()])
+    }
+
+    #[test]
+    fn the_command_installs_once_and_reports_each_outcome() -> TestResult {
+        let store = Store::new()?;
+        assert_eq!(command(&store.path())?, "Owner store installed");
+        assert!(store.child().is_dir());
+        assert_eq!(command(&store.path())?, "Owner store already installed");
+        Ok(())
+    }
+
+    #[test]
+    fn the_command_refuses_unsafe_and_held_stores_with_closed_errors() -> TestResult {
+        let store = Store::new()?;
+        let missing = store.directory.path().join("missing.db");
+        let Err(GatewayStoreInstallationCommandErrorV1::Installation(
+            GatewayStoreInstallationErrorV1::Store(_),
+        )) = command(&missing.to_string_lossy())
+        else {
+            std::panic::resume_unwind(Box::new("expected the installation refusal"));
+        };
+        assert!(!store.child().exists());
+        let serving = GatewayModeStoreLockV1::shared(&store.path())?;
+        assert!(matches!(
+            command(&store.path()),
+            Err(GatewayStoreInstallationCommandErrorV1::Installation(
+                GatewayStoreInstallationErrorV1::ModeLock(GatewayModeErrorV1::StoreLockUnavailable)
+            ))
+        ));
+        drop(serving);
+        Ok(())
+    }
+
+    #[test]
+    fn the_command_takes_exactly_one_path() {
+        for arguments in [vec![], vec!["a".to_owned(), "b".to_owned()]] {
+            assert!(matches!(
+                execute(&arguments),
+                Err(GatewayStoreInstallationCommandErrorV1::Usage)
+            ));
+        }
+        assert_eq!(
+            GatewayStoreInstallationCommandErrorV1::Usage.to_string(),
+            "Usage: piglor-gateway install-owner-store <sqlite-path>"
+        );
     }
 }
