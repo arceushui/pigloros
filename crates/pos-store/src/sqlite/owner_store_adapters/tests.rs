@@ -530,6 +530,21 @@ fn a_staged_record_is_deleted_and_recovery_keeps_only_its_own_orphans() -> TestR
 }
 
 #[test]
+fn the_registry_is_present_absent_or_unreadable() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    assert!(store.guarded(key_registry_present)??);
+    closed(store)?;
+    let fixture = installed("DELETE FROM key_registry")?;
+    let mut store = fixture.open()?;
+    assert!(!store.guarded(key_registry_present)??);
+    closed(store)?;
+    let fixture = installed("UPDATE key_registry SET state_cbor = X'00'")?;
+    let mut store = fixture.open()?;
+    assert!(store.guarded(key_registry_present)?.is_err());
+    closed(store)
+}
+
+#[test]
 fn pending_destructions_list_the_registry_requests() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let pending = store.guarded(pending_key_destructions)??;
