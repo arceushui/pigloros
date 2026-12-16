@@ -1,5 +1,3 @@
-//! The process hardening: non-dumpable and no core files.
-
 use pos_owner_ctap::harden_process;
 use rustix::process::{dumpable_behavior, getrlimit, DumpableBehavior, Resource, Rlimit};
 

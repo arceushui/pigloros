@@ -1,5 +1,3 @@
-//! Public-interface tests for the dependency-graph gaps of an assembled
-//! provisional Tick: an input-free step node is the unknown-closure gap.
 #![cfg(target_os = "linux")]
 
 use pos_conformance::counterfactual::dependency::InputDependencyV1;
@@ -44,8 +42,6 @@ const BOUNDS: Bounds = Bounds {
     max_edges: 64,
 };
 
-/// What one validation of an assembled Tick yields, and the step node's
-/// coordinate in the graph.
 struct Outcome {
     validation: Validation,
     step: DependencyNodeV1,
@@ -222,8 +218,6 @@ fn context(plan: &CounterfactualPlanV1) -> TestResult<ProvisionalTickContextV1> 
     })
 }
 
-/// Assemble the Tick and validate it, with the committed prior node, under a
-/// plan sealed with `policy`.
 fn validate(policy: UnknownEdgePolicyV1, with_input: bool) -> TestResult<Outcome> {
     let plan = plan(policy)?;
     let record = assemble_provisional_tick(&context(&plan)?, &shape(&plan, with_input)?)?;

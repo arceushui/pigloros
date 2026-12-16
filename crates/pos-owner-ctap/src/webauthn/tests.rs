@@ -53,7 +53,6 @@ fn the_attestation_is_rewritten_to_none_around_the_unchanged_auth_data() {
     assert_eq!(value, Some(expected));
 }
 
-/// Create authenticator data: flags, a 4-byte credential ID, a key item and `tail`.
 fn create_data(flags: u8, tail: &[u8]) -> Vec<u8> {
     let mut data = vec![0x22; 32];
     data.push(flags);
