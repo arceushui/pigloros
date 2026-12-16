@@ -3,16 +3,12 @@
 
 use pos_owner_bridge::{BridgeError, UnavailableCode};
 
-/// Admission for the minimal owner executable selected by ADR-110 §1a.
+/// OS-level admission gate for the Windows owner executable.
 ///
-/// ADR-132 selects the Windows nonce-ledger profile, so the E16 platform gate
-/// admits this target. The gate starts no ceremony and activates nothing:
-/// #399 supplies the actual owner adapter and E15 still gates production.
-///
-/// This gate looks at the target operating system only. `Ok(())` is not a
-/// desktop-profile verdict: OS build, product type, architecture and CPU
-/// features are refused by [`require_windows_profile`], which
-/// `WindowsOwnerHost::start` applies before any owner work.
+/// This gate checks the target operating system only and starts no ceremony.
+/// `Ok(())` is not a desktop-profile verdict: OS build, product type,
+/// architecture, and CPU features are enforced by [`require_windows_profile`],
+/// which `WindowsOwnerHost::start` applies before any owner work.
 ///
 /// # Errors
 ///
@@ -24,17 +20,14 @@ pub const fn owner_startup() -> Result<(), BridgeError> {
     )
 }
 
-/// CPU capabilities required by the first Windows owner profile.
+/// CPU capabilities required by the Windows owner profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CpuFeatures {
-    /// The processor reports the AES instruction extension.
     pub aes_ni: bool,
-    /// The processor reports carry-less multiplication support.
     pub pclmulqdq: bool,
 }
 
 impl CpuFeatures {
-    /// Observe the current processor through the standard library.
     #[must_use]
     pub fn current() -> Self {
         #[cfg(target_arch = "x86_64")]

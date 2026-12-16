@@ -1,6 +1,8 @@
 //! ADR-137 P1, P3, P3a, P5 and D4: the staging table, the P3 store steps, the
 //! P5 store recovery and the registry reads.
 
+#![cfg(any(test, feature = "test-support"))]
+
 use std::sync::Arc;
 
 use pos_core::{
@@ -994,6 +996,84 @@ fn the_lifecycle_distinguishes_every_p1_state_and_unlock_accepts_only_live() -> 
     assert_refused(&store.subject_key_lifecycle("owner-a", 1));
     assert_refused(&store.subject_key_lifecycle(&subject, 0));
     assert_refused(&store.subject_key_lifecycle(&subject, u64::MAX));
+    Ok(())
+}
+
+#[test]
+fn a_live_key_is_active_retained_or_pending_and_never_destroyed() -> TestResult {
+    let mut store = registry_store()?;
+    let subject = owner(1);
+    assert!(!store.subject_holds_live_key(&subject)?);
+
+    register_directly(&mut store, &subject, 1, 21)?;
+    assert!(store.subject_holds_live_key(&subject)?, "active");
+    assert!(
+        !store.subject_holds_live_key(&owner(2))?,
+        "another owner's key is not this owner's"
+    );
+
+    register_directly(&mut store, &subject, 2, 22)?;
+    let first = begin_destruction(&mut store, &subject, 1, 21)?;
+    store.complete_key_registry_destruction(first, deletion_receipt(&first))?;
+    assert!(store.subject_holds_live_key(&subject)?, "epoch 2 is active");
+
+    let second = begin_destruction(&mut store, &subject, 2, 22)?;
+    assert!(store.subject_holds_live_key(&subject)?, "pending");
+    store.complete_key_registry_destruction(second, deletion_receipt(&second))?;
+    assert!(
+        !store.subject_holds_live_key(&subject)?,
+        "only tombstones remain"
+    );
+
+    assert_refused(&store.subject_holds_live_key("owner-a"));
+    assert_refused(&SqliteStore::open_in_memory()?.subject_holds_live_key(&subject));
+    Ok(())
+}
+
+#[test]
+fn the_active_epoch_follows_registration_and_destruction() -> TestResult {
+    let mut store = registry_store()?;
+    let subject = owner(1);
+    assert_eq!(store.subject_active_epoch(&subject)?, None);
+
+    register_directly(&mut store, &subject, 1, 21)?;
+    assert_eq!(store.subject_active_epoch(&subject)?, Some(1));
+    assert_eq!(store.subject_active_epoch(&owner(2))?, None);
+
+    register_directly(&mut store, &subject, 2, 22)?;
+    assert_eq!(store.subject_active_epoch(&subject)?, Some(2));
+
+    let second = begin_destruction(&mut store, &subject, 2, 22)?;
+    assert_eq!(store.subject_active_epoch(&subject)?, None, "pending");
+    store.complete_key_registry_destruction(second, deletion_receipt(&second))?;
+    assert_eq!(store.subject_active_epoch(&subject)?, None, "destroyed");
+
+    assert_refused(&store.subject_active_epoch("owner-a"));
+    assert_refused(&SqliteStore::open_in_memory()?.subject_active_epoch(&subject));
+    Ok(())
+}
+
+#[test]
+fn destroying_a_subject_key_leaves_a_tombstone_and_keeps_the_other_epochs() -> TestResult {
+    let mut store = registry_store()?;
+    let subject = owner(1);
+    register_directly(&mut store, &subject, 1, 21)?;
+    register_directly(&mut store, &subject, 2, 22)?;
+
+    store.destroy_subject_key(&subject, 2)?;
+    assert_eq!(
+        store.subject_key_lifecycle(&subject, 2)?,
+        Lifecycle::Destroyed
+    );
+    assert_eq!(
+        store.subject_key_lifecycle(&subject, 1)?,
+        Lifecycle::Live(digest(21))
+    );
+    assert_eq!(store.subject_active_epoch(&subject)?, None);
+
+    assert_refused(&store.destroy_subject_key(&subject, 2));
+    assert_refused(&store.destroy_subject_key(&subject, 3));
+    assert_refused(&store.destroy_subject_key("owner-a", 1));
     Ok(())
 }
 

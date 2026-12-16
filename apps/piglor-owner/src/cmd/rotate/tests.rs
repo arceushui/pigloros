@@ -1,8 +1,11 @@
 use std::fs;
 
 use pos_core::{
-    deletion_receipt, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
+    deletion_receipt, EntityId, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
+    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
 };
+use pos_crypto::subject_key::subject_owner_id;
+use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 use pos_store::sqlite::SqliteStore;
 
 use super::*;
