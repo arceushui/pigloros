@@ -1,10 +1,3 @@
-//! ADR-117 explicit ordinary classifications through the protected consumers.
-//!
-//! Replay histories are empty; Compare has one real shared Event at cut one.
-//! Every two-level Fork has no publication and deliberately mints Some(complete
-//! sources), never the distinct None attestation bypass. All assertions cross
-//! Replay, Replay-at or Compare without changing their authority preconditions.
-
 use crate::test_support::{with_release, ProtectedFixture};
 use pos_core::{
     CanonicalBytes, CoreError, EntityId, ErasureRecoveryLimitsV1, ErasureReferenceV1,
@@ -166,18 +159,6 @@ impl WorldReplayVerifierV1 for OrdinaryVerifier {
     }
 }
 
-/// Independent ADR-118 totals for each arm's three-member ordinary lineage.
-/// Fence and validation each inspect [leaf,parent,root], [parent,root], [root].
-/// Memory validation: 3*65 + 3*41 + 3*16 + 2*24 = 414 bytes, six rows.
-/// `SQLite` validation: 3*143 + 3*93 + 3*16 + 2*24 = 804 bytes, 24 rows.
-/// The fence retains 3*16 IDs and 2*16 parents instead of 2*24 parent/cuts,
-/// adding 32 bytes. Each of TWO head reads walks the three members; Event
-/// materialization walks them again, independently of both head observations.
-/// Compare's one unsigned root Event adds one 8-byte candidate per root visit
-/// in Memory, or an additional 8-byte type/E1 row in `SQLite`. Its selected
-/// Event costs Memory 8+8 bytes/one row, `SQLite` 144+8 bytes/four rows.
-/// The owned `SQLite` interval adds one freshness row for the whole operation.
-/// No measured ledger or production debit/length helper supplies these totals.
 fn limits(
     consumer: Consumer,
     edge: Edge,
@@ -185,7 +166,6 @@ fn limits(
 ) -> Result<ForkReplayReadLimitsV1, Box<dyn std::error::Error>> {
     let compare = matches!(consumer, Consumer::Compare);
     let arms = if compare { 2 } else { 1 };
-    // Each pair is (bytes, rows), in operation-stage order.
     let [(fence_bytes, fence_rows), (head_bytes, head_rows), (phase_bytes, phase_rows), (event_bytes, event_rows)] =
         match (sqlite, compare) {
             (false, false) => [(446, 6), (211, 3), (414, 6), (203, 3)],

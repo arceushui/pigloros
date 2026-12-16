@@ -1,13 +1,3 @@
-//! ADR-021 Revision 4 Decision 3: protected Compare and Replay of a Fork
-//! fence every inherited ancestor scope (#499).
-//!
-//! Protected Snapshots are uniformly unavailable (ADR-113 §9), so no
-//! Snapshot case exists here; #502 re-pins them when they return.
-//!
-//! The exact test host is MemoryStore-only. The `SQLite` and runtime
-//! coverage of inherited gating lives in the `pos-store` and gateway
-//! PPC1 tests.
-
 use crate::test_support::{closure_for_host, open_exact_host, with_release, ProtectedFixture};
 use pos_core::{
     CanonicalBytes, CoreError, EntityId, EventDraft, Kind, Reducer, Seq, State, TimelineId,
@@ -38,7 +28,6 @@ fn draft() -> EventDraft {
     )
 }
 
-/// One root with two Forks at its second Event.
 fn lineage(host: &mut ErasureExecutionHostV1, name: &str) -> (TimelineId, [TimelineId; 2]) {
     let mut commands = crate::test_support::test_ok(host.command_sender());
     let root = crate::test_support::test_ok(commands.create_timeline(name)).id();

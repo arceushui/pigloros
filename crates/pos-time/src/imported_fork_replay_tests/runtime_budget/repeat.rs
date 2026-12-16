@@ -1,5 +1,3 @@
-//! Two complete imported validations share one independently sized ledger.
-
 use super::super::{
     cumulative_budget::memory_authority_bytes,
     fixture::{Fallible, Shape, Spec, World},
@@ -101,15 +99,9 @@ fn imported_memory_runtime_repeats_complete_validation_without_resetting_budget(
         let admission = ImportedForkAttributionAdmissionV1::from_envelope(&built.envelope, 1)?;
         authority_bytes += memory_authority_bytes(&world, built, &admission, index)?;
     }
-    // [leaf,parent,root], [parent,root], [root]: three Fork and three root
-    // carriers, six remembered IDs, three internal parent IDs, two Runtime
-    // parent/cut copies, and three scans of four root Event sequence fields.
     let lineage_bytes = 3 * 49 + 3 * 25 + 6 * 16 + 3 * 16 + 2 * 24 + 3 * 4 * 8;
     assert_eq!(lineage_bytes, 510);
     let phase_bytes = authority_bytes + lineage_bytes;
-    // Each authority scans both installed import rows: thirteen rows each.
-    // Lineage has six metadata rows + twelve Event candidates. Chain hash,
-    // length and suffix visits are eight (leaf), six (parent), plus six lineage.
     let (total_rows, total_visits) = (2 * (2 * 13 + 6 + 12), 2 * (8 + 6 + 6));
     assert_eq!((total_rows, total_visits), (88, 40));
     for (bytes, rows, visits, succeeds) in [

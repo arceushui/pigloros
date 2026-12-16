@@ -1,6 +1,3 @@
-//! Protected Snapshot capture and verification return `Unavailable` on
-//! `MemoryStore` and `SQLite`.
-
 use pos_core::{
     ErasureReferenceV1, ErasureReplayClaimV1, Event, Hash, Reducer, State, WorldReplayClosureV1,
 };
