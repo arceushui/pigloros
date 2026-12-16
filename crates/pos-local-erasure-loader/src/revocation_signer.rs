@@ -239,15 +239,18 @@ mod tests {
         );
         let mut registry = KeyRegistryStateV1::new();
         registry.register_key(registration(identity(), &first))?;
+        let mut store = store_holding(&registry)?;
         let request = KeyDestructionRequestV1 {
             identity: identity(),
             expected_material_digest: SigningKeyMaterial::from_seed(&first).material_digest(),
             authorization_digest: pos_core::Hash::from_bytes(derived::<32>("loader destruction")),
         };
         registry.begin_key_destruction(request)?;
+        store.save_key_registry(&registry)?;
         registry.complete_key_destruction(request, deletion_receipt(&request))?;
+        store.save_key_registry(&registry)?;
         assert_eq!(
-            refused(&first, 0o400, &store_holding(&registry)?)?,
+            refused(&first, 0o400, &store)?,
             Some(GatewayRevocationSignerLoadErrorV1::Signer(
                 GatewayRevocationSignerErrorV1::Registry(KeyRegistryErrorV1::Destroyed)
             ))
