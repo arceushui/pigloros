@@ -1398,7 +1398,7 @@ fn completed_air_gapped_output_checks_records_and_reads_verified_stdout() -> Tes
         agr1_digest: parsed_result.agr1_digest,
         spr1_digest: parsed_result.spr1_digest,
         output: None,
-        operational_events: parsed_result.operational_events,
+        operational_events: vec![1],
         runtime_attestation_key_id: parsed_result.runtime_attestation_key_id,
     };
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
@@ -1458,10 +1458,10 @@ fn air_gapped_corpus_with_144_payloads_verifies_and_preserves_ordinals() -> Test
     )?;
     let profile = crate::profile::Profile::from_bundle(&verified, &request)?;
     let selected = profile.selected_fixtures(&request);
-    assert_eq!(selected.len(), 150);
+    assert_eq!(selected.len(), 147);
     assert_eq!(selected[0].case_id, "case-0");
-    assert_eq!(selected[1].case_id, "case-0-ni-001");
-    assert_eq!(selected[143].case_id, "case-0-ni-143");
-    assert_eq!(selected[144].case_id, "case-1");
+    assert_eq!(selected[6].case_id, "case-6");
+    assert_eq!(selected[7].case_id, "case-01-0");
+    assert_eq!(selected[143].case_id, "case-20-3");
     Ok(())
 }
