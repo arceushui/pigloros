@@ -1,25 +1,9 @@
-//! CTAPHID framing over a [`HidTransport`] (CTAP 2.1 PS §11.2; ADR-110 E20 LS2, LT6).
-//!
-//! A message is one initialization packet (channel, command, 16-bit length, 57 data bytes) and
-//! up to 128 continuation packets (channel, sequence, 59 data bytes), so no message exceeds
-//! [`MAX_MESSAGE_BYTES`]. Reassembly is bounded by the authenticator's `maxMsgSize` and that hard
-//! cap. Packets of other channels, and `CTAPHID_INIT` replies to another client's nonce, are
-//! ignored. Keep-alives are skipped but never extend the ceremony deadline. No message is sent
-//! once the deadline has passed, and a request still outstanding at the deadline is cancelled
-//! with `CTAPHID_CANCEL` on its channel (ADR-110 E20 LS3); the broadcast `CTAPHID_INIT` is never
-//! cancelled.
-
 use std::time::{Duration, Instant};
 
 use pos_owner_bridge::{BridgeError, LifecycleCode, MonotonicClock, UnavailableCode};
 
-/// The size of one HID report, without the report ID.
 pub const REPORT_BYTES: usize = 64;
 
-/// The largest CTAPHID message: 57 bytes in the first packet and 59 in each of 128 more.
-///
-/// ADR-110 E20 LT6 makes this the hard cap on reassembly, and the limit for an authenticator
-/// whose `authenticatorGetInfo` names no `maxMsgSize`.
 pub const MAX_MESSAGE_BYTES: usize = 7_609;
 
 const INIT_DATA: usize = REPORT_BYTES - 7;
@@ -28,46 +12,30 @@ const BROADCAST: [u8; 4] = [0xff; 4];
 const INIT_REPLY_BYTES: usize = 17;
 const CAPABILITY_CBOR: u8 = 0x04;
 
-/// `CTAPHID_INIT`.
 pub const CMD_INIT: u8 = 0x86;
-/// `CTAPHID_CBOR`.
 pub const CMD_CBOR: u8 = 0x90;
-/// `CTAPHID_CANCEL`.
 pub const CMD_CANCEL: u8 = 0x91;
-/// `CTAPHID_KEEPALIVE`.
 pub const CMD_KEEPALIVE: u8 = 0xbb;
-/// `CTAPHID_ERROR`.
 pub const CMD_ERROR: u8 = 0xbf;
 
 const CLIENT_FAILED: BridgeError = BridgeError::Lifecycle(LifecycleCode::ClientFailed);
 const TIMEOUT: BridgeError = BridgeError::Lifecycle(LifecycleCode::InteractionTimeout);
 
-/// A transport failure, such as a removed device. It carries no detail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransportError;
 
 impl From<TransportError> for BridgeError {
-    /// A transport failure is `Lifecycle(ClientFailed)` (ADR-110 E20 LS7).
     fn from(_: TransportError) -> Self {
         CLIENT_FAILED
     }
 }
 
-/// One FIDO HID device: 64-byte output and input reports.
-///
-/// The Linux hidraw implementation is ADR-110 E20 S2; tests use an in-memory device.
 pub trait HidTransport {
-    /// Write one output report. The transport adds the report ID.
-    ///
     /// # Errors
-    ///
     /// Returns [`TransportError`] when the report cannot be written.
     fn write_report(&mut self, report: &[u8; REPORT_BYTES]) -> Result<(), TransportError>;
 
-    /// Wait at most `timeout` for one input report and return whether one arrived.
-    ///
     /// # Errors
-    ///
     /// Returns [`TransportError`] when the device cannot be read.
     fn read_report(
         &mut self,
@@ -76,7 +44,6 @@ pub trait HidTransport {
     ) -> Result<bool, TransportError>;
 }
 
-/// A CTAPHID channel bound to one ceremony's deadline.
 pub struct Channel<'a> {
     transport: &'a mut dyn HidTransport,
     clock: &'a dyn MonotonicClock,
@@ -85,13 +52,10 @@ pub struct Channel<'a> {
 }
 
 impl<'a> Channel<'a> {
-    /// Allocate a channel with `CTAPHID_INIT` and the 8-byte `nonce`.
-    ///
     /// # Errors
-    ///
-    /// Returns `Lifecycle(ClientFailed)` for a transport or framing failure or a reserved new
-    /// channel id (all zeros or all ones), `Lifecycle(InteractionTimeout)` at `deadline`, and
-    /// `Unavailable(PrfUnsupported)` for a device without the CBOR capability.
+    /// Returns `Lifecycle(ClientFailed)` for a transport, framing, or reserved channel
+    /// ID failure, `Lifecycle(InteractionTimeout)` at `deadline`, or
+    /// `Unavailable(PrfUnsupported)` for a device without CBOR support.
     pub fn open(
         transport: &'a mut dyn HidTransport,
         clock: &'a dyn MonotonicClock,
@@ -127,14 +91,9 @@ impl<'a> Channel<'a> {
         Ok(channel)
     }
 
-    /// Send `payload` as one `command` message and return the reply payload.
-    ///
     /// # Errors
-    ///
-    /// Returns `Lifecycle(ClientFailed)` when either message exceeds `limit`, the transport
-    /// fails, the device reports `CTAPHID_ERROR` or the reply is misframed, and
-    /// `Lifecycle(InteractionTimeout)` once the deadline passes: nothing is sent after it, and a
-    /// request still outstanding at it is cancelled.
+    /// Returns `Lifecycle(ClientFailed)` on size, transport, or framing errors, or
+    /// `Lifecycle(InteractionTimeout)` once `deadline` passes.
     pub fn transact(
         &mut self,
         command: u8,
@@ -170,7 +129,6 @@ impl<'a> Channel<'a> {
         Ok(())
     }
 
-    /// Wait for the next report of this channel.
     fn next_report(&mut self) -> Result<[u8; REPORT_BYTES], BridgeError> {
         let mut report = [0; REPORT_BYTES];
         loop {
@@ -188,9 +146,6 @@ impl<'a> Channel<'a> {
         self.deadline.saturating_duration_since(self.clock.now())
     }
 
-    /// Cancel the outstanding request at the deadline (ADR-110 E20 LS3).
-    ///
-    /// The broadcast `CTAPHID_INIT` has no channel to cancel, so nothing is sent for it.
     fn cancel(&mut self) -> Result<[u8; REPORT_BYTES], BridgeError> {
         if self.cid == BROADCAST {
             return Err(TIMEOUT);

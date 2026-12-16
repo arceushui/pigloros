@@ -1,5 +1,3 @@
-//! Two imported arms share one ledger through all four validation phases.
-
 use super::super::{
     fixture::{pin_policy, request_for, Built, Fallible, Shape, Spec, World},
     Fault, ImportedVerifier,
@@ -98,7 +96,6 @@ pub(super) fn exercise(
             [&fixture.fold(), &fixture.fold()],
         )
     });
-    // Both final admissions occur after both folds, before final native work.
     assert_eq!(verifier.admissions.load(Ordering::SeqCst), 4);
     if succeeds {
         let diff = result?;
@@ -135,8 +132,6 @@ fn imported_memory_compare_shares_one_exact_budget_across_both_arms() -> Fallibl
         ImportedForkAttributionAdmissionV1::from_envelope(&built[0].envelope, 1)?,
         ImportedForkAttributionAdmissionV1::from_envelope(&built[1].envelope, 1)?,
     ];
-    // Each arm really scans both imported admission rows; no cache/refund is
-    // assumed across arms or phases. Both arms fold the same four root Events.
     let left = whole_memory_budget(&world, &built[0], &admissions[0], 0, 4)?;
     let right = whole_memory_budget(&world, &built[1], &admissions[1], 1, 4)?;
     let (bytes, rows, visits) = (left.0 + right.0, left.1 + right.1, left.2 + right.2);

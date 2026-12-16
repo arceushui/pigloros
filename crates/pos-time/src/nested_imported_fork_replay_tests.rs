@@ -1,10 +1,3 @@
-//! Legal imported ancestry, publication cuts and nonempty atomic installs.
-//!
-//! The all-code-2 matrix publishes intermediate imports at inherited cuts.
-//! The privacy fixture instead keeps ordinary signed intermediates. Only the
-//! source host signs Events; code-2 imports never grant destination signing or
-//! append authority.
-
 mod intermediate_privacy;
 
 use crate::imported_fork_replay_tests::fixture::{pin_policy, Fallible, Port, Shape, Spec, World};
@@ -527,8 +520,6 @@ fn exercise(
             scenario.fault,
             Fault::HiddenCommonRoot | Fault::ArmDepthShort
         ) {
-        // The owning ancestry fence refuses privacy/depth failures before
-        // either verifier or staged fold, including a later Compare arm.
         0
     } else if succeeds || (supported_depth && scenario.fault.is_final()) {
         2
@@ -579,8 +570,6 @@ fn run_cases(
                 if fault == Fault::None && target != 0 {
                     continue;
                 }
-                // A successful second operation starts a fresh ledger; it
-                // cannot reuse the first operation's admissions or counters.
                 for _ in 0..if fault == Fault::None { 2 } else { 1 } {
                     exercise(
                         &mut host,
@@ -601,8 +590,6 @@ fn run_cases(
     Ok(())
 }
 
-/// Admit a legal later ordinary-member Event beyond an imported child's cut.
-/// The fixture supplies the independently known pre-admission logical head.
 fn hide_geographic_member<S>(store: &mut S, timeline: TimelineId, head: u64) -> Fallible<()>
 where
     S: EventStore + OwnTracksEnrollmentStore + GeoLocationAdmissionStore,
@@ -728,9 +715,6 @@ fn imported_nested_and_max_depth_histories_keep_exact_cuts_and_atomic_public_con
                 )?;
                 run_hidden_common_root_cases(host, &world, &verifier)?;
             }
-            // Existing URI support lets the normal host recover imported rows
-            // in memory without adding a test-only public transfer seam. This
-            // is named shared memory, not the private SqliteInMemory variant.
             let uri = format!(
                 "file:pigloros-561-nested-{}?mode=memory&cache=shared",
                 TimelineId::new(),
@@ -744,8 +728,6 @@ fn imported_nested_and_max_depth_histories_keep_exact_cuts_and_atomic_public_con
                 &composition,
                 ErasureRecoveryLimitsV1::compiled_maximum(),
             )?;
-            // The gate-unbound keeper issues no command or transaction while
-            // the host owns the recovered adapter and protected read interval.
             run_cases(host, &world, &verifier)?;
             if depth <= 8 {
                 late_common_root_sqlite(&uri, false, &world, &verifier, &composition)?;

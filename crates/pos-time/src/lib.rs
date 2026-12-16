@@ -1,30 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
-
-//! `pos-time` — timeline replay, snapshots, and fork-comparison utilities.
-//!
-//! Builds on top of `pos-core` (traits/types), `pos-store` (backend factory),
-//! `pos-state` (projection registry) and `pos-runtime` (staged executor).
-//!
-//! | Module | Purpose |
-//! |--------|---------|
-//! | [`mod@replay`] | Install protected Replay State through a staged fold |
-//! | [`mod@snapshot`] | Protected snapshots, currently unavailable |
-//! | [`compare()`] | Install both Fork arms and report diverged entities |
-//! | [`merge()`] | Conflict-free / strategy-guided timeline merge |
-//! | `counterfactual` | Counterfactual dependency-graph validation and recomputation-frontier derivation (Linux only) |
-//!
-//! Protected Replay and Compare never fold through a visible
-//! `ProjectionRegistry`. Inside the release guard they read
-//! and verify the Event range, fold it on the process-global
-//! [`pos_runtime::StagedFoldExecutorV1`] with the host-installed
-//! [`pos_runtime::HostProjectionProviderV1`], prepare the install, and move it
-//! in only through [`pos_runtime::handoff`]. They return State only, never
-//! Events. On a failure after the range was read and verified, the visible
-//! registry forgets only the revoked subjects of that range, after release.
-//! Each release reports its payload-free health signals into the caller's
-//! [`ReleaseHealthV1`].
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 use std::{cell::Cell, sync::Arc};
@@ -58,21 +34,12 @@ pub use merge::{
 pub use replay::{replay, replay_at};
 pub use snapshot::{snapshot, verify_snapshot_consistency, Snapshot, SnapshotError};
 
-/// The capability of one protected release: the held release guard
-/// and the expiries checked under it, plus the caller's health record. The
-/// release consumes it.
 pub struct ProtectedReleaseV1<'g> {
-    /// The held authority guard.
     pub guard: ReleaseGuardV1<'g>,
-    /// The applicable expiries checked under `guard`.
     pub expiries: ApplicableExpiriesV1,
-    /// Where the release reports its payload-free health signals.
     pub health: &'g ReleaseHealthV1,
 }
 
-/// Payload-free health signals of protected releases, which the release host
-/// forwards to its health sink. Signals only accumulate; none carries State,
-/// Events or a cause.
 #[derive(Debug, Default)]
 pub struct ReleaseHealthV1 {
     overrun: Cell<Option<TrustedClockOverrunKindV1>>,
@@ -80,7 +47,6 @@ pub struct ReleaseHealthV1 {
 }
 
 impl ReleaseHealthV1 {
-    /// An empty record.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -89,15 +55,11 @@ impl ReleaseHealthV1 {
         }
     }
 
-    /// The `trusted_clock_fence_overrun{kind}` signal, when a
-    /// handoff's post-handoff check detected an overrun.
     #[must_use]
     pub const fn overrun_signal(&self) -> Option<TrustedClockOverrunKindV1> {
         self.overrun.get()
     }
 
-    /// [`pos_runtime::GUARD_RELEASE_LATE_SIGNAL`], when a
-    /// failure-path teardown was predicted to end after `g0 + 30 s`.
     #[must_use]
     pub const fn guard_release_late(&self) -> Option<&'static str> {
         self.guard_release_late.get()
@@ -113,27 +75,18 @@ impl ReleaseHealthV1 {
     }
 }
 
-/// The staged fold of one protected arm: the executor, the host-installed
-/// provider and the recorded consumer set.
 #[derive(Clone, Copy)]
 pub struct ProtectedFoldV1<'a> {
-    /// The process-global staged-fold executor.
     pub executor: &'a StagedFoldExecutorV1,
-    /// The host catalogue provider of the installed composition.
     pub provider: &'a Arc<HostProjectionProviderV1>,
-    /// The recorded consumers, in the visible registry's slot order.
     pub consumers: &'a [RecordedConsumerV1],
 }
 
-/// Every protected failure is `Unavailable`; the closed cause is
-/// dropped, never exposed.
 fn unavailable<E>(error: E) -> pos_core::CoreError {
     drop(error);
     pos_core::CoreError::ArtifactUnavailable
 }
 
-/// The source of a verified read: the requested Timeline at the inventory
-/// generation the closure was verified against.
 const fn verified_source(
     timeline: pos_core::TimelineId,
     closure: &pos_core::WorldReplayClosureV1,
@@ -142,8 +95,6 @@ const fn verified_source(
     ProjectionSourceV1::bound(timeline, Some(generation))
 }
 
-/// Fold a verified range on the staged executor inside `guard`'s window.
-/// The plan takes the Events without copying their payloads.
 fn fold_staged(
     fold: &ProtectedFoldV1<'_>,
     guard: &ReleaseGuardV1<'_>,
@@ -159,14 +110,11 @@ fn fold_staged(
         .map_err(unavailable)
 }
 
-/// P1: the handoff work must be planned to end by `g0 + 29 s`.
 fn handoff_reserve(guard: &ReleaseGuardV1<'_>) -> Result<(), pos_core::CoreError> {
     pos_runtime::check_handoff_reserve(&mut SystemGuardMonotonicSourceV1, guard.guard_started_at())
         .map_err(unavailable)
 }
 
-/// P2: record the payload-free late signal when teardown, measured on
-/// `clock`, is predicted to end after `g0 + 30 s`.
 fn record_p2(
     health: &ReleaseHealthV1,
     clock: &mut dyn GuardMonotonicSourceV1,
@@ -179,8 +127,6 @@ fn record_p2(
     health.record_guard_release_late(pos_runtime::teardown_signal(clock, g0));
 }
 
-/// The handoff of one staged install, then the health signals, with
-/// P2 measured on the production monotonic source.
 fn handoff_with_p2<T: ProtectedHandoffTargetV1>(
     guard: ReleaseGuardV1<'_>,
     expiries: &ApplicableExpiriesV1,
@@ -196,13 +142,6 @@ fn handoff_with_p2<T: ProtectedHandoffTargetV1>(
     )
 }
 
-/// [`handoff_with_p2`] with P2 measured on `p2_clock`.
-///
-/// On success the overrun signal is recorded and the committed value (the
-/// displaced maps) is dropped after the handoff returns. On failure,
-/// `handoff_checked` has already rolled back and released the guard; P2 is
-/// then evaluated against the guard's `g0` and the payload-free late signal
-/// is recorded before the failure is reported.
 fn handoff_with_p2_on<T: ProtectedHandoffTargetV1>(
     guard: ReleaseGuardV1<'_>,
     expiries: &ApplicableExpiriesV1,
@@ -226,8 +165,6 @@ fn handoff_with_p2_on<T: ProtectedHandoffTargetV1>(
     }
 }
 
-/// Time retains failure-path P2 ownership even while a detached target is
-/// temporarily returned to Runtime, or Runtime unwinds before completion.
 struct PendingReplayGuardV1<'g> {
     // Fields drop in declaration order: failure P2 must precede the concrete
     // guard's rollback/release. This owner deliberately has no custom Drop.
@@ -303,8 +240,6 @@ fn require_prepared_world_replay(
     Ok(verified)
 }
 
-/// Apply the failure-path forget after release: only the
-/// revoked subjects of a range that was read and verified, and only on failure.
 fn forget_on_failure<T>(
     result: Result<T, pos_core::CoreError>,
     registry: &mut ProjectionRegistry,
@@ -336,8 +271,6 @@ const fn host_error_to_core(error: pos_core::ErasureHostErrorV1) -> pos_core::Co
     }
 }
 
-/// Validate the registry selection as part of the immutable read intent,
-/// before asking the host for policy or observing native history.
 fn read_intent(
     timeline: pos_core::TimelineId,
     operation: pos_core::ErasureProtectedOperationV1,
@@ -353,10 +286,6 @@ fn read_intent(
         .map_err(unavailable)
 }
 
-/// Bind one protected use to the Timeline's currently observed logical head.
-///
-/// This ordinary-read fixture checks use construction only. Production Time
-/// observes and rechecks heads through Runtime's prepared contextual read path.
 #[cfg(test)]
 fn observed_world_replay_use(
     sender: &mut pos_runtime::ErasureReadSenderV1<'_>,
@@ -437,13 +366,8 @@ pub mod test_support {
 
     const DAY_MICROS: u64 = 86_400_000_000;
 
-    /// Serializes folds on the process-global staged executor.
     static EXECUTOR_SERIAL: AtomicBool = AtomicBool::new(false);
 
-    /// Holds [`EXECUTOR_SERIAL`] until dropped.
-    ///
-    /// A plain flag guard rather than a `MutexGuard`, so a fixture that holds it
-    /// for a whole test is not reported as a lock held longer than needed.
     pub(crate) struct SerialGuard;
 
     impl Drop for SerialGuard {
@@ -504,8 +428,6 @@ pub mod test_support {
         }
     }
 
-    /// One admitted staged consumer and the executor, held under the flag
-    /// guard that serializes folds in this test process.
     pub(crate) struct ProtectedFixture {
         _serial: Option<SerialGuard>,
         executor: StagedFoldExecutorV1,
@@ -521,8 +443,6 @@ pub mod test_support {
             Self::admitted(Some(serial()), name, reducer, None)
         }
 
-        /// A fixture whose admitted entry and installed slot both carry
-        /// `policy`.
         pub(crate) fn observable(
             name: &'static str,
             reducer: fn() -> Box<dyn Reducer>,
@@ -531,8 +451,6 @@ pub mod test_support {
             Self::admitted(Some(serial()), name, reducer, Some(policy))
         }
 
-        /// Another admission of the same reducer under its own provider and
-        /// Plugin identity, serialized by this fixture's flag guard.
         pub(crate) fn rival(&self) -> Self {
             Self::admitted(None, self.name, self.reducer, self.policy.clone())
         }
@@ -559,14 +477,10 @@ pub mod test_support {
             }
         }
 
-        /// A visible registry whose one installed slot is the recorded
-        /// consumer, with the fixture's observation policy.
         pub(crate) fn registry(&self, gate: Arc<dyn ErasureGate>) -> ProjectionRegistry {
             self.registry_with_policy(gate, self.policy.clone())
         }
 
-        /// A visible registry whose one installed slot is the recorded
-        /// consumer, with `policy` in place of the fixture's.
         pub(crate) fn registry_with_policy(
             &self,
             gate: Arc<dyn ErasureGate>,
@@ -625,8 +539,6 @@ pub mod test_support {
         ))
     }
 
-    /// Spin-acquire [`EXECUTOR_SERIAL`], yielding between attempts, and return
-    /// a guard that releases it on drop.
     fn serial() -> SerialGuard {
         while EXECUTOR_SERIAL
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -637,7 +549,6 @@ pub mod test_support {
         SerialGuard
     }
 
-    /// An observation policy permitting the `n` field.
     pub(crate) fn count_policy() -> ProjectionObservationPolicyV1 {
         test_ok(ProjectionObservationPolicyV1::try_new(
             vec!["n".to_owned()],
@@ -648,12 +559,10 @@ pub mod test_support {
         ))
     }
 
-    /// Run `body` with one fresh release on its own authority.
     pub(crate) fn with_release<T>(body: impl FnOnce(ProtectedReleaseV1<'_>) -> T) -> T {
         with_release_health(&ReleaseHealthV1::new(), body)
     }
 
-    /// Run `body` with one fresh release reporting into `health`.
     pub(crate) fn with_release_health<T>(
         health: &ReleaseHealthV1,
         body: impl FnOnce(ProtectedReleaseV1<'_>) -> T,
@@ -662,7 +571,6 @@ pub mod test_support {
         with_release_on(&mut port, health, body)
     }
 
-    /// Keep the fixture authority observable across a public consumer call.
     pub(crate) fn with_release_on<T>(
         port: &mut TrustedClockFixtureV1,
         health: &ReleaseHealthV1,
@@ -677,9 +585,6 @@ pub mod test_support {
         })
     }
 
-    /// Run `body` with a release whose expiries were checked under another
-    /// authority's guard: every check before the handoff passes, and the
-    /// Handoff then refuses it as `AuthorityRegressed`.
     pub(crate) fn with_mismatched_release_health<T>(
         health: &ReleaseHealthV1,
         body: impl FnOnce(ProtectedReleaseV1<'_>) -> T,
@@ -697,7 +602,6 @@ pub mod test_support {
         })
     }
 
-    /// Reserve on `port`'s identity and open its release guard.
     fn guard_on(port: &mut TrustedClockFixtureV1) -> ReleaseGuardV1<'_> {
         let mut store = port.clone();
         let mut wait = WaitBudgetV1::new();
@@ -753,14 +657,11 @@ pub mod test_support {
             }
             assert_eq!(signals.get(), 1);
             assert!(!port.writer_held());
-            // The concrete guard released the real authority, not only a flag
-            // in the pending owner. Another reservation can reacquire it.
             drop(guard_on(&mut port));
             assert!(!port.writer_held());
         }
     }
 
-    /// Expiries far in the future, checked under `guard`.
     fn far_expiries(guard: &ReleaseGuardV1<'_>) -> ApplicableExpiriesV1 {
         let far = test_ok(SystemTrustedWallSourceV1.sample()).as_micros() + 1_000 * DAY_MICROS;
         let leases = [lease(far)];
@@ -776,7 +677,6 @@ pub mod test_support {
 
     struct ExactWorldReplayVerifier;
 
-    /// Immutable fixture policy: no verifier call, native lookup or phase change.
     pub(crate) fn ordinary_read_profile() -> Result<
         (pos_core::EventReadBounds, pos_store::ForkReplayReadLimitsV1),
         WorldReplayVerificationErrorV1,
@@ -883,8 +783,6 @@ mod tests {
     use pos_runtime::GUARD_RELEASE_LATE_SIGNAL;
     use std::time::Duration;
 
-    /// A refused handoff whose P2 measurement lands past `g0 + 30 s` records
-    /// the late signal; nothing is handed over and no overrun is recorded.
     #[test]
     fn a_late_refused_handoff_records_the_guard_release_late_signal() {
         let health = ReleaseHealthV1::new();
@@ -992,9 +890,6 @@ mod tests {
         }
     }
 
-    /// Case 13 (registry part): the failure-path forget applies only on
-    /// failure, only for a range that was read and verified, and only to its
-    /// revoked subjects.
     #[test]
     fn the_failure_path_forget_applies_only_to_verified_failed_ranges() {
         use pos_core::{Event, EventId, Hash, SchemaVersion, WallTime};

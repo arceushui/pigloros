@@ -1,5 +1,3 @@
-//! ADR-118 r4 witnesses through the public Time entrypoints and real `SQLite`.
-
 use super::fixture::{Fallible, Shape, World, PARENT_CUT};
 use super::{
     count, populate_pair, reservation_verifier, ConsumerCall, Count, Fault, ImportedVerifier,
@@ -46,7 +44,6 @@ thread_local! {
     static CLOCK: RefCell<Option<Clock>> = const { RefCell::new(None) };
 }
 
-/// Returns the scripted clock installed for the current lifecycle test.
 #[must_use]
 pub fn operation_clock() -> Option<Clock> {
     CLOCK.with(|slot| slot.borrow().clone())
@@ -246,8 +243,6 @@ impl Invocation<'_> {
                     ErasureProtectedOperationV1::Read,
                     &mut |sender| {
                         result = Some(self.invoke(sender, [&mut *a, &mut *b]));
-                        // The real enclosing owner must still exclude writers
-                        // after the inner public Time operation returns.
                         probe_writer(
                             &self.record,
                             test_ok(self.writer.as_deref().ok_or("writer")),
