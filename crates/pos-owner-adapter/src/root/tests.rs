@@ -492,14 +492,55 @@ fn a_pass_that_cannot_run_or_meets_a_quarantine_refuses_readiness() -> TestResul
     Ok(())
 }
 
+fn mixed_report(failures: [DestructionFailureV1; 3]) -> TestResult<DestructionReportV1> {
+    let identity = encryption_identity()?;
+    Ok(DestructionReportV1 {
+        destroyed: Vec::new(),
+        failed: failures.map(|failure| (identity, failure)).to_vec(),
+    })
+}
+
 #[test]
-fn a_failure_of_one_identity_that_is_not_a_quarantine_does_not_refuse_readiness() -> TestResult {
-    for failure in [
-        DestructionFailureV1::ArtifactIdentityMismatch,
-        DestructionFailureV1::DestructionRetryLater,
+fn a_quarantine_at_any_position_of_a_mixed_report_refuses_readiness() -> TestResult {
+    use DestructionFailureV1::{
+        ArtifactIdentityMismatch, ContextQuarantined, DestructionRetryLater,
+    };
+    for failures in [
+        [
+            ArtifactIdentityMismatch,
+            ContextQuarantined,
+            DestructionRetryLater,
+        ],
+        [
+            ContextQuarantined,
+            ArtifactIdentityMismatch,
+            DestructionRetryLater,
+        ],
+        [
+            ArtifactIdentityMismatch,
+            DestructionRetryLater,
+            ContextQuarantined,
+        ],
     ] {
-        assert_eq!(settle(Ok(report_failing(failure)?)), Ok(()));
+        assert_eq!(
+            settle(Ok(mixed_report(failures)?)),
+            Err(OwnerRootErrorV1::InterfaceUnavailable)
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn a_mixed_report_without_a_quarantine_does_not_refuse_readiness() -> TestResult {
+    use DestructionFailureV1::{ArtifactIdentityMismatch, DestructionRetryLater};
+    assert_eq!(
+        settle(Ok(mixed_report([
+            ArtifactIdentityMismatch,
+            DestructionRetryLater,
+            ArtifactIdentityMismatch
+        ])?)),
+        Ok(())
+    );
     Ok(())
 }
 
