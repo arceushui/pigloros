@@ -2838,6 +2838,27 @@ fn mutate_provider_registry(fields: &mut [Value], mutation: ProfileMutation) {
     }
 }
 
+fn required_provider_keys(options: CorpusOptions<'_>) -> Vec<Value> {
+    let base = options.identity();
+    let mut keys = vec![base.key()];
+    if let Some(extra_payloads) = options.extra_payloads {
+        let provider_count = extra_payloads.len().div_ceil(7).max(1);
+        for provider_index in 1..provider_count {
+            let provider_id = format!("{}-{provider_index:02}", base.id);
+            keys.push(
+                ProviderIdentity {
+                    id: &provider_id,
+                    version: base.version,
+                    abi_major: base.abi_major,
+                    abi_minor: base.abi_minor,
+                }
+                .key(),
+            );
+        }
+    }
+    keys
+}
+
 fn profile(
     members: &BTreeMap<String, (Vec<u8>, u8)>,
     fixtures: Vec<Value>,
@@ -2860,7 +2881,7 @@ fn profile(
                 "authority/fixture-provider-registry.cbor",
                 "application/cbor",
             )?,
-            array(vec![options.identity().key()]),
+            array(required_provider_keys(options)),
         ]),
         array(fixtures),
         if options.mixed_oracles {
