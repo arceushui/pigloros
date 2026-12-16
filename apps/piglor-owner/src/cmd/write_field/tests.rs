@@ -190,6 +190,22 @@ fn a_rerun_after_a_committed_event_commits_nothing_more() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_destruction_that_fails_for_one_subject_does_not_block_another_subjects_write() -> TestResult {
+    let fixture = Installed::uninstalled()?;
+    fixture.pend_with_a_mismatched_wrap(EntityId::new())?;
+    fixture.install()?;
+    fixture.enroll()?;
+    let keys = fixture.state_leaf().join("subject-keys.v1");
+    let files = fs::read_dir(&keys)?.count();
+    let mut env = with_stdin(&fixture, &weights("alpha"));
+    assert_eq!(run(&mut env, &request(&fixture)), Ok(()));
+    assert!(env.stdout.is_empty());
+    assert_eq!(fs::read_dir(&keys)?.count(), files);
+    assert!(latest(&fixture)?.is_some());
+    Ok(())
+}
+
 fn retry_target(subject: EntityId, tag: &'static str, plaintext: &'static [u8]) -> Target<'static> {
     Target {
         subject,
