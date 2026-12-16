@@ -1,12 +1,14 @@
 //! What the field and consent commands resolve from one open session, the same way.
 
 use pos_core::{
-    EntityId, KeyIdentityV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, PublicKey, TimelineId,
-    RESERVED_OWNER_PROCESS_OWNER_ID,
+    EntityId, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
+    PublicKey, TimelineId, RESERVED_OWNER_PROCESS_OWNER_ID,
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::subject_key::subject_owner_id;
-use pos_store::sqlite::owner_store_adapters::subject_root_timeline;
+use pos_store::sqlite::owner_store_adapters::{
+    destroy_authorization_digest, subject_root_timeline,
+};
 use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 use pos_store::subject_data_consumer::SubjectKeyringV1;
 
@@ -23,6 +25,42 @@ pub struct Signer {
     pub keys: SubjectKeyringV1,
 }
 
+/// The keys of a subject that are pending destruction.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Pending {
+    /// No key is pending destruction.
+    #[default]
+    None,
+    /// Every pending destruction was recorded by the owner destroy command, so
+    /// a later run can finish it.
+    Own,
+    /// A pending destruction was recorded under another authorization, so
+    /// waiting cannot finish it.
+    Foreign,
+}
+
+impl Pending {
+    /// The standing of the keys among `requests`.
+    fn of(requests: &[KeyDestructionRequestV1]) -> Self {
+        if requests.iter().any(is_foreign) {
+            Self::Foreign
+        } else if requests.is_empty() {
+            Self::None
+        } else {
+            Self::Own
+        }
+    }
+
+    /// The refusal a subject whose keys are in this state earns, if any.
+    const fn refusal(self) -> Option<CliError> {
+        match self {
+            Self::None => None,
+            Self::Own => Some(CliError::DestructionRetryLater),
+            Self::Foreign => Some(CliError::DestructionConflict),
+        }
+    }
+}
+
 /// Which data keys of a subject the registry holds.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Standing {
@@ -30,8 +68,8 @@ pub struct Standing {
     pub active: bool,
     /// A live key is neither active nor pending destruction.
     pub retained: bool,
-    /// A key is pending destruction.
-    pub pending: bool,
+    /// The keys pending destruction.
+    pub pending: Pending,
 }
 
 impl Standing {
@@ -41,11 +79,11 @@ impl Standing {
         let ours = |identity: &KeyIdentityV1| {
             identity.owner_id == *owner && identity.role == KeyRoleV1::SubjectDataEncryption
         };
-        let pending: Vec<KeyIdentityV1> = registry
+        let requests: Vec<KeyDestructionRequestV1> = registry
             .pending_destruction_requests()
-            .map(|request| request.identity)
-            .filter(ours)
+            .filter(|request| ours(&request.identity))
             .collect();
+        let pending: Vec<KeyIdentityV1> = requests.iter().map(|request| request.identity).collect();
         let active = registry
             .active_key(owner, KeyRoleV1::SubjectDataEncryption)
             .map(|record| record.identity);
@@ -58,7 +96,7 @@ impl Standing {
         Self {
             active: active.is_some(),
             retained,
-            pending: !pending.is_empty(),
+            pending: Pending::of(&requests),
         }
     }
 
@@ -66,12 +104,13 @@ impl Standing {
     ///
     /// # Errors
     /// Returns `AlreadyEnrolled` for an active or retained key, otherwise
-    /// `DestructionRetryLater` for a pending one.
+    /// `DestructionConflict` for a pending destruction of another
+    /// authorization and `DestructionRetryLater` for any other pending one.
     pub const fn require_first_enrollment(self) -> Result<(), CliError> {
         if self.active || self.retained {
             Err(CliError::AlreadyEnrolled)
-        } else if self.pending {
-            Err(CliError::DestructionRetryLater)
+        } else if let Some(refusal) = self.pending.refusal() {
+            Err(refusal)
         } else {
             Ok(())
         }
@@ -82,7 +121,7 @@ impl Standing {
     /// # Errors
     /// Returns `NotEnrolled` when the subject has no live key.
     pub const fn require_live(self) -> Result<(), CliError> {
-        if self.active || self.retained || self.pending {
+        if self.active || self.retained || !matches!(self.pending, Pending::None) {
             Ok(())
         } else {
             Err(CliError::NotEnrolled)
@@ -92,25 +131,41 @@ impl Standing {
     /// Accept a subject that has an active key.
     ///
     /// # Errors
-    /// Returns `DestructionRetryLater` without an active key while one is
-    /// pending, otherwise `NotEnrolled`.
+    /// Returns `DestructionConflict` without an active key while a pending
+    /// destruction is of another authorization, `DestructionRetryLater` while
+    /// one is pending, otherwise `NotEnrolled`.
     pub const fn require_active(self) -> Result<(), CliError> {
         if self.active {
             Ok(())
-        } else if self.pending {
-            Err(CliError::DestructionRetryLater)
+        } else if let Some(refusal) = self.pending.refusal() {
+            Err(refusal)
         } else {
             Err(CliError::NotEnrolled)
         }
     }
 }
 
-/// The standing of the subject's data keys; a registry that cannot be read
-/// counts as holding none.
-pub fn standing(session: &mut Session, subject: EntityId) -> Standing {
-    registry_and_owner(session, subject)
-        .map(|(registry, owner)| Standing::of(&registry, &owner))
-        .unwrap_or_default()
+fn is_foreign(request: &KeyDestructionRequestV1) -> bool {
+    request.authorization_digest
+        != destroy_authorization_digest(&request.identity, &request.expected_material_digest)
+}
+
+/// The standing of the subject's data keys; a store without a registry holds
+/// none.
+///
+/// # Errors
+/// Returns `RegistryRefused` when the registry cannot be read.
+pub fn standing(session: &mut Session, subject: EntityId) -> Result<Standing, CliError> {
+    owner_of(subject)
+        .ok_or(CliError::RegistryRefused)
+        .and_then(|owner| {
+            read_owner_key_registry(session.root().seams().store)
+                .ok()
+                .ok_or(CliError::RegistryRefused)
+                .map(|registry| {
+                    registry.map_or_else(Standing::default, |held| Standing::of(&held, &owner))
+                })
+        })
 }
 
 /// The epoch of the subject's active data key.
