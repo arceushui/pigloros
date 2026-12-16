@@ -61,7 +61,7 @@ pub struct MergeConflict {
     pub in_b: Vec<Event>,
 }
 
-/// Structured merge outcome (ADR-008 contract type).
+/// Structured merge outcome.
 ///
 /// The live [`merge`] / [`merge_with_strategy`] APIs currently return
 /// `Result<Timeline, CoreError>` and map disjoint conflicts to
