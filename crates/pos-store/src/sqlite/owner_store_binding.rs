@@ -175,6 +175,7 @@ pub struct ProtectedStoreFileBindingV1<'store> {
 #[derive(Debug)]
 pub(super) struct OwnerStoreSpanV1 {
     held: OwnerStoreOwnedFileInterlockV1<OwnerStoreContextV1>,
+    context: Arc<OwnerStoreContextV1>,
 }
 
 /// How a failed step ends: `Refuse` proved native closure or never opened
@@ -348,33 +349,45 @@ impl QualifiedSqliteStoreV1 {
             .then_some(())
             .ok_or(StepV1::Retain)
             .and_then(|()| prove_outside_transaction(native))
-            .map(|()| OwnerStoreSpanV1 { held })
+            .map(|()| OwnerStoreSpanV1 {
+                held,
+                context: Arc::clone(&self.context),
+            })
             .map_err(|_| OwnerStoreBindingErrorV1::Quarantined)
     }
 
     /// Run `operation` on the store under a span's hold, with no further
     /// admission, interlock or proof.
+    ///
+    /// # Errors
+    /// Returns `Quarantined`, without running `operation`, for a span that
+    /// another store began.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn in_span<T>(
         &mut self,
-        _span: &OwnerStoreSpanV1,
+        span: &OwnerStoreSpanV1,
         operation: impl FnOnce(&mut SqliteStore) -> T,
-    ) -> T {
-        operation(&mut self.native.store)
+    ) -> Result<T, OwnerStoreBindingErrorV1> {
+        Arc::ptr_eq(&span.context, &self.context)
+            .then(|| operation(&mut self.native.store))
+            .ok_or(OwnerStoreBindingErrorV1::Quarantined)
     }
 
     /// Release a span's hold once the connection is outside a transaction
     /// and every witness still holds.
     ///
     /// # Errors
-    /// Returns `Quarantined` when the connection is still in a transaction or
-    /// a witness changed; the span is dropped and the context quarantined.
+    /// Returns `Quarantined` when the connection is still in a transaction, a
+    /// witness changed or another store began the span; the span is dropped
+    /// and the context quarantined.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn end_span(&self, span: OwnerStoreSpanV1) -> Result<(), OwnerStoreBindingErrorV1> {
         let native = &*self.native;
-        (native.store.conn.is_autocommit() && native.witnesses.recheck())
-            .then(|| span.held.release_cleanly())
-            .ok_or(OwnerStoreBindingErrorV1::Quarantined)
+        (Arc::ptr_eq(&span.context, &self.context)
+            && native.store.conn.is_autocommit()
+            && native.witnesses.recheck())
+        .then(|| span.held.release_cleanly())
+        .ok_or(OwnerStoreBindingErrorV1::Quarantined)
     }
 
     /// Admission, then the interlock through the retained directory
@@ -1507,11 +1520,11 @@ mod tests {
             inner
                 .conn
                 .execute_batch("CREATE TABLE call_probe (value INTEGER)")
-        });
+        })?;
         assert!(created.is_ok());
         store.end_span(span)?;
         let span = store.begin_span()?;
-        let tables = store.in_span(&span, |inner| table_names(&inner.conn))?;
+        let tables = store.in_span(&span, |inner| table_names(&inner.conn))??;
         assert!(tables.iter().any(|name| name == "call_probe"));
         store.end_span(span)?;
         assert_eq!(store.guarded(|_| Ok::<(), ()>(()))?, Ok(()));
@@ -1526,11 +1539,11 @@ mod tests {
         let span = store.begin_span()?;
         assert!(format!("{span:?}").contains("OwnerStoreOwnedFileInterlockV1"));
         assert_eq!(store.begin_span().err(), Some(ACTIVE));
-        let begun = store.in_span(&span, |inner| inner.conn.execute_batch("BEGIN IMMEDIATE"));
+        let begun = store.in_span(&span, |inner| inner.conn.execute_batch("BEGIN IMMEDIATE"))?;
         assert!(begun.is_ok());
-        let tables = store.in_span(&span, |inner| table_names(&inner.conn))?;
+        let tables = store.in_span(&span, |inner| table_names(&inner.conn))??;
         assert!(!tables.is_empty());
-        store.in_span(&span, |inner| inner.conn.execute_batch("ROLLBACK"))?;
+        store.in_span(&span, |inner| inner.conn.execute_batch("ROLLBACK"))??;
         store.end_span(span)?;
         let again = store.begin_span()?;
         store.end_span(again)?;
@@ -1543,7 +1556,7 @@ mod tests {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
         let span = store.begin_span()?;
-        store.in_span(&span, |inner| inner.conn.execute_batch("BEGIN IMMEDIATE"))?;
+        store.in_span(&span, |inner| inner.conn.execute_batch("BEGIN IMMEDIATE"))??;
         assert_eq!(
             store.end_span(span).err(),
             Some(OwnerStoreBindingErrorV1::Quarantined)
@@ -1581,6 +1594,46 @@ mod tests {
             Some(OwnerStoreBindingErrorV1::Quarantined)
         );
         assert_untouched_and_restore(&original, &moved)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_span_refuses_a_replaced_companion_at_its_begin_and_at_its_end() -> TestResult {
+        let fixture = installed(true)?;
+        let store = fixture.open()?;
+        fixture.replace_wal()?;
+        assert_eq!(
+            store.begin_span().err(),
+            Some(OwnerStoreBindingErrorV1::Quarantined)
+        );
+        let fixture = installed(true)?;
+        let store = fixture.open()?;
+        let span = store.begin_span()?;
+        fixture.replace_wal()?;
+        assert_eq!(
+            store.end_span(span).err(),
+            Some(OwnerStoreBindingErrorV1::Quarantined)
+        );
+        assert_eq!(store.begin_span().err(), Some(QUARANTINED));
+        Ok(())
+    }
+
+    #[test]
+    fn a_span_cannot_run_or_end_on_another_store() -> TestResult {
+        let first = installed(true)?;
+        let second = installed(true)?;
+        let owner = first.open()?;
+        let mut other = second.open()?;
+        let span = owner.begin_span()?;
+        let mut ran = false;
+        let refused = other.in_span(&span, |_| ran = true);
+        assert_eq!(refused.err(), Some(OwnerStoreBindingErrorV1::Quarantined));
+        assert!(!ran);
+        assert_eq!(
+            other.end_span(span).err(),
+            Some(OwnerStoreBindingErrorV1::Quarantined)
+        );
+        closed(other)?;
         Ok(())
     }
 
