@@ -3589,7 +3589,7 @@ fn archive(
             ])
         })
         .collect();
-    let expected = (0_u64..=6)
+    let mut expected = (0_u64..=6)
         .map(|family| -> TestResult<((String, Vec<u8>), Value)> {
             let case_id = options.case_id(family)?;
             let path = format!("fixtures/case-{family}.expected");
@@ -3608,7 +3608,28 @@ fn archive(
             Ok(((case_id, canonical(&value)?), value))
         })
         .collect::<TestResult<Vec<_>>>()?;
-    let mut expected = expected;
+    if let Some(extra_payloads) = options.extra_payloads {
+        let provider_count = extra_payloads.len().div_ceil(7).max(1);
+        for provider_index in 1..provider_count {
+            for family in 0_u64..=6 {
+                let case_id = format!("case-{provider_index:02}-{family}");
+                let path = format!("fixtures/case-{family}.expected");
+                let value = array(vec![
+                    text(&case_id),
+                    uint(claim_layer),
+                    bytes(&execution),
+                    uint(mode),
+                    text(&path),
+                    bytes(
+                        &members
+                            .get(&path)
+                            .map_or(expected_output_digest, |(member, _)| hash(member)),
+                    ),
+                ]);
+                expected.push(((case_id, canonical(&value)?), value));
+            }
+        }
+    }
     // CFB1 orders expected results by case ID text, then the rest of the key; the
     // canonical CBOR bytes alone would order a shorter case ID first.
     expected.sort_by(|left, right| left.0.cmp(&right.0));
