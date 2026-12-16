@@ -864,7 +864,7 @@ fn an_undecodable_failed_result_is_an_internal_failure() {
 }
 
 #[test]
-fn a_sealed_result_without_a_failure_passes_through_undecoded() {
+fn a_sealed_result_without_a_failure_completes_the_run() {
     let step = CounterfactualSuffixStepV1::Sealed(sealed_run(None));
     assert_eq!(
         suffix_progress(step).ok(),
