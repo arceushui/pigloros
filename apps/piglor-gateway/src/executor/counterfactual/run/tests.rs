@@ -756,6 +756,21 @@ fn an_uninventoried_fork_fails_closed_and_retries() -> TestResult {
 }
 
 #[test]
+fn publishing_for_a_missing_fork_is_not_found() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let real = inputs.execution(lab.fork, &ALLOW);
+    let admitted = admit_all(&mut lab, &real)?;
+    let run = inputs.execution(TimelineId::new(), &ALLOW);
+    assert_eq!(
+        publish(&mut lab, &run, &admitted.declared)?.err(),
+        Some(StepFailureV1::Terminal(
+            FailureAnswerV1::InputDeletedIfErased
+        ))
+    );
+    Ok(())
+}
+
+#[test]
 fn an_uninventoried_parent_prefix_fails_closed_and_retries() -> TestResult {
     let (mut inputs, mut lab) = standard()?;
     inputs.plan.parent_timeline_id = TimelineId::new().inner().to_bytes();
