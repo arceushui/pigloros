@@ -230,7 +230,10 @@ fn intervention_identity_depends_on_member_and_index() {
         (255, 65_535, "613ab70f8ced09f9eb929f7d9e78ba2d"),
     ];
     for (member, index, expected) in cases {
-        assert_eq!(hex(&intervention_id(request_entity(), member, index)), expected);
+        assert_eq!(
+            hex(&intervention_id(request_entity(), member, index)),
+            expected
+        );
     }
 }
 
