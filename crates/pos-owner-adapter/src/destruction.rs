@@ -90,9 +90,24 @@ const BACKOFF_MILLIS: [u64; 7] = [10, 20, 40, 80, 160, 320, 640];
 /// The absence evidence of a file whose deletion was confirmed.
 const FILE_ABSENCE_EVIDENCE: &[u8] = b"ENOENT";
 
-/// A file of the identity that the inventory matched: its kind and its raw
-/// directory entry name.
-type Matched = (SubjectKeyArtifactKind, Vec<u8>);
+/// A file of the identity that the inventory matched: its kind, its raw
+/// directory entry name and the file the pass read.
+type Matched = (SubjectKeyArtifactKind, Vec<u8>, [u64; 2]);
+
+/// Whether every observed file of `kind` that the inventory matched is the
+/// file the inventory read.
+fn unchanged(
+    matched: &[Matched],
+    kind: SubjectKeyArtifactKind,
+    observed: &[SubjectKeyArtifactObservation],
+) -> bool {
+    observed.iter().all(|observation| {
+        matched
+            .iter()
+            .filter(|(found, name, _)| *found == kind && *name == observation.name)
+            .all(|(_, _, file_id)| *file_id == observation.file_id)
+    })
+}
 
 /// Why one identity stays `DestructionPending`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -489,7 +504,7 @@ impl Destruction<'_, '_> {
                     !self.reserved_for_other_kind(&artifact.name, kind),
                     UNRECOGNIZED,
                 )
-                .map(|()| (kind, artifact.name.clone()))
+                .map(|()| (kind, artifact.name.clone(), artifact.file_id))
             })
             .collect()
     }
@@ -516,8 +531,8 @@ impl Destruction<'_, '_> {
         let reserved = [name.canonical().into_bytes(), name.temporary().into_bytes()];
         let others: Vec<Vec<u8>> = matched
             .iter()
-            .filter(|(found, file)| *found == kind && !reserved.contains(file))
-            .map(|(_, file)| file.clone())
+            .filter(|(found, file, _)| *found == kind && !reserved.contains(file))
+            .map(|(_, file, _)| file.clone())
             .collect();
         lock.begin_subject_key_artifact_deletion(owner, name, &others)
             .map_err(begin_failure)
@@ -525,17 +540,21 @@ impl Destruction<'_, '_> {
                 let observed = deletion.observations();
                 let identities: Vec<Vec<u8>> = observed.iter().map(file_identity).collect();
                 let names_agree = reserved.iter().all(|file| {
-                    matched.contains(&(kind, file.clone()))
+                    matched
+                        .iter()
+                        .any(|(found, name, _)| *found == kind && name == file)
                         == observed.iter().any(|observation| observation.name == *file)
                 });
-                require(names_agree, UNRECOGNIZED).and_then(|()| {
-                    self.settle(receipt_kind(kind), rows, &identities, || {
-                        deletion
-                            .finish()
-                            .or(Err(RETRY_LATER))
-                            .map(|()| FILE_ABSENCE_EVIDENCE.to_vec())
+                require(names_agree, UNRECOGNIZED)
+                    .and_then(|()| require(unchanged(matched, kind, observed), UNRECOGNIZED))
+                    .and_then(|()| {
+                        self.settle(receipt_kind(kind), rows, &identities, || {
+                            deletion
+                                .finish()
+                                .or(Err(RETRY_LATER))
+                                .map(|()| FILE_ABSENCE_EVIDENCE.to_vec())
+                        })
                     })
-                })
             })
     }
 

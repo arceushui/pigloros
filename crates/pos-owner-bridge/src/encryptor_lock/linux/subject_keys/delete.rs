@@ -232,9 +232,13 @@ impl Opening {
 
 /// Whether every name is one path component of the directory.
 fn components(names: &[Vec<u8>]) -> bool {
-    names
-        .iter()
-        .all(|name| !matches!(name.as_slice(), b"" | b"." | b"..") && !name.contains(&b'/'))
+    names.iter().all(|name| component(name))
+}
+
+/// Whether `name` is one path component: not empty, not a dot entry, and
+/// without a separator or a NUL.
+fn component(name: &[u8]) -> bool {
+    !matches!(name, b"" | b"." | b"..") && !name.iter().any(|byte| matches!(byte, 0 | b'/'))
 }
 
 /// Open and lock the file at `name`, or report that no entry has that name or

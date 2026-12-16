@@ -1197,6 +1197,119 @@ fn an_identity_that_can_name_no_key_file_is_a_definite_failure() -> TestResult {
 }
 
 #[test]
+fn a_first_run_without_a_ledger_row_leaves_the_ledger_untouched() -> TestResult {
+    let mut world = pending_one()?;
+    world.set_ledger(&[(2, 1)])?;
+    let ledger = world.leaf().join(LEDGER);
+    let (id, bytes) = (file_id_of(&ledger)?, world.ledger_bytes()?);
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    assert_eq!(file_id_of(&ledger)?, id);
+    assert_eq!(world.ledger_bytes()?, bytes);
+    world.expect_destroyed(1, 1)
+}
+
+#[test]
+fn a_resumed_absent_at_start_ledger_receipt_leaves_the_ledger_untouched() -> TestResult {
+    let mut world = pending_one()?;
+    world.start((1, 1), SNL1, &ABSENT_AT_START_IDENTITY)?;
+    world.set_ledger(&[(2, 1)])?;
+    let ledger = world.leaf().join(LEDGER);
+    let (id, bytes) = (file_id_of(&ledger)?, world.ledger_bytes()?);
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    assert_eq!(file_id_of(&ledger)?, id);
+    assert_eq!(world.ledger_bytes()?, bytes);
+    world.expect_destroyed(1, 1)
+}
+
+#[test]
+fn a_file_of_the_identity_that_is_not_private_under_an_unreserved_name_is_a_definite_failure(
+) -> TestResult {
+    let mut world = pending_one()?;
+    world.set_ledger(&[(1, 1)])?;
+    let loose = world.leaf().join(KEYS).join("loose");
+    fs::write(&loose, wrap_bytes(1, 1)?)?;
+    fs::set_permissions(&loose, Permissions::from_mode(0o644))?;
+
+    assert_eq!(
+        world.run(),
+        failed(1, 1, DestructionFailureV1::ArtifactInventoryUnrecognized)?
+    );
+
+    assert_eq!(world.files()?, vec!["loose".to_owned()]);
+    world.expect_pending(1, 1)
+}
+
+#[test]
+fn resumes_when_one_unreserved_file_was_unlinked_and_another_was_never_started() -> TestResult {
+    let mut world = pending_one()?;
+    world.set_ledger(&[(1, 1)])?;
+    let first = world.leaf().join(KEYS).join("first");
+    let second = world.leaf().join(KEYS).join("second");
+    for loose in [&first, &second] {
+        fs::write(loose, wrap_bytes(1, 1)?)?;
+        fs::set_permissions(loose, Permissions::from_mode(0o600))?;
+    }
+    let (first_id, second_id) = (file_id_of(&first)?, file_id_of(&second)?);
+    world.start((1, 1), WRAP, &first_id)?;
+    fs::remove_file(&first)?;
+
+    assert_eq!(world.run(), destroyed(&[(1, 1)])?);
+
+    let request = request(1, 1)?;
+    let mut expected = vec![
+        confirmed(&request, WRAP, &first_id, b"ENOENT"),
+        confirmed(&request, WRAP, &second_id, b"ENOENT"),
+    ];
+    expected.sort_by(|left, right| left.artifact_identity.cmp(&right.artifact_identity));
+    let wraps: Vec<_> = world
+        .receipts(1, 1)?
+        .into_iter()
+        .filter(|row| row.artifact == WRAP)
+        .collect();
+    assert_eq!(wraps, expected);
+    assert!(world.files()?.is_empty());
+    world.expect_destroyed(1, 1)
+}
+
+#[test]
+fn an_identity_of_epoch_zero_can_name_no_key_file() -> TestResult {
+    assert_eq!(names_of(&request(1, 0)?).err(), Some(UNRECOGNIZED));
+    Ok(())
+}
+
+#[test]
+fn a_matched_file_that_is_not_the_observed_file_is_not_unchanged() {
+    let observed = [SubjectKeyArtifactObservation {
+        name: b"loose".to_vec(),
+        file_id: [1, 2],
+    }];
+    let matched = |kind, name: &[u8], file_id| vec![(kind, name.to_vec(), file_id)];
+    let wrap = SubjectKeyArtifactKind::Wrap;
+
+    assert!(unchanged(&matched(wrap, b"loose", [1, 2]), wrap, &observed));
+    assert!(!unchanged(
+        &matched(wrap, b"loose", [1, 3]),
+        wrap,
+        &observed
+    ));
+    assert!(!unchanged(
+        &matched(wrap, b"loose", [3, 2]),
+        wrap,
+        &observed
+    ));
+    assert!(unchanged(&matched(wrap, b"other", [9, 9]), wrap, &observed));
+    assert!(unchanged(
+        &matched(SubjectKeyArtifactKind::Binding, b"loose", [9, 9]),
+        wrap,
+        &observed
+    ));
+}
+
+#[test]
 fn a_directory_over_the_entry_bound_keeps_the_identity_pending_for_a_retry() -> TestResult {
     let mut world = pending_one()?;
     world.stage_all(1, 1)?;

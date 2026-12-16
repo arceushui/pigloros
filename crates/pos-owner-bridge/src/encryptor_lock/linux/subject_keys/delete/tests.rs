@@ -222,7 +222,7 @@ fn begin_opens_and_observes_other_names_and_finish_deletes_them() -> TestResult 
 fn a_name_that_is_not_one_path_component_is_unavailable() -> TestResult {
     let (_root, lock, _directory) = admitted()?;
     let owner = lock.try_lock_subject_owner_exclusive(OWNER)?;
-    for other in [&b""[..], b".", b"..", b"a/b", b"/etc/passwd"] {
+    for other in [&b""[..], b".", b"..", b"a/b", b"a\0b", b"/etc/passwd"] {
         assert_eq!(
             lock.begin_subject_key_artifact_deletion(&owner, &wrap()?, &[other.to_vec()])
                 .err(),
