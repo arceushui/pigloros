@@ -1,5 +1,3 @@
-//! The capability check before any `makeCredential` (ADR-110 E20 LS6).
-
 use pos_owner_bridge::{BridgeError, UnavailableCode};
 
 use crate::cbor::Value;
@@ -7,12 +5,9 @@ use crate::hid::MAX_MESSAGE_BYTES;
 
 const PRF_UNSUPPORTED: BridgeError = BridgeError::Unavailable(UnavailableCode::PrfUnsupported);
 
-/// What the client needs from an authenticator that passed the capability check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capabilities {
-    /// The authenticator has built-in user verification (`options.uv`), tried before the PIN.
     pub uv: bool,
-    /// The largest CTAPHID message either side may send: `maxMsgSize`, capped at 7,609 bytes.
     pub max_message: usize,
 }
 
@@ -36,15 +31,6 @@ fn es256(algorithm: &Value<'_>) -> bool {
         && algorithm.text_key("type") == Some(&Value::Text("public-key"))
 }
 
-/// Check the decoded `authenticatorGetInfo` response `info` against LS6.
-///
-/// Every item must hold: `versions` has `FIDO_2_1` or `FIDO_2_1_PRE`; `pinUvAuthProtocols` has
-/// 2; `options.pinUvAuthToken` and `options.clientPin` are `true` (a key with no PIN is
-/// refused); `extensions` has `hmac-secret`; and `algorithms` is absent or has ES256.
-///
-/// # Errors
-///
-/// Returns `Unavailable(PrfUnsupported)` when any item fails or has the wrong type.
 pub(crate) fn check(info: &Value<'_>) -> Result<Capabilities, BridgeError> {
     let versions = contains_text(info.int(0x01), &["FIDO_2_1", "FIDO_2_1_PRE"]);
     let protocol = info

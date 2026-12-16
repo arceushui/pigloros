@@ -15,7 +15,6 @@ fn labelled_key(label: &str) -> Result<SigningKey, p256::ecdsa::Error> {
     SigningKey::from_slice(&Sha256::digest(label.as_bytes()))
 }
 
-/// The known-answer platform and authenticator keys, derived from their labels.
 fn keys() -> Result<(SigningKey, SigningKey), p256::ecdsa::Error> {
     labelled_key("pos-owner-ctap protocol 2 KAT platform").and_then(|platform| {
         labelled_key("pos-owner-ctap protocol 2 KAT authenticator")
@@ -23,7 +22,6 @@ fn keys() -> Result<(SigningKey, SigningKey), p256::ecdsa::Error> {
     })
 }
 
-/// A source whose first `saturated` fills are all ones, which is not a P-256 scalar.
 struct Saturated {
     saturated: usize,
     rest: Drbg,

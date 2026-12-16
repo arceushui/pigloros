@@ -1,6 +1,3 @@
-//! Readers for the hex test-vector files under `tests/vectors`.
-
-/// Decode lowercase hex; an odd trailing digit is ignored.
 pub(crate) fn hex(text: &str) -> Vec<u8> {
     text.as_bytes()
         .chunks_exact(2)
@@ -13,7 +10,6 @@ pub(crate) fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The bytes on the line `name <hex>` of a vector file.
 pub(crate) fn vector(file: &str, name: &str) -> Vec<u8> {
     file.lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
@@ -21,7 +17,6 @@ pub(crate) fn vector(file: &str, name: &str) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// The first 32 bytes of `bytes`, or zeros when there are fewer.
 pub(crate) fn array32(bytes: &[u8]) -> [u8; 32] {
     bytes.first_chunk().copied().unwrap_or_default()
 }

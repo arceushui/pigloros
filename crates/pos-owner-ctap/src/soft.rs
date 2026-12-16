@@ -1,11 +1,3 @@
-//! `SoftAuthenticator`: an in-process CTAP 2.1 authenticator for the P-tier tests.
-//!
-//! It implements the subset the native client uses, honestly: `authenticatorGetInfo`, the
-//! protocol 2 `authenticatorClientPIN` subcommands, non-resident ES256 `makeCredential` with
-//! `hmac-secret`, and `getAssertion` with the `hmac-secret` output. Each token serves one command
-//! (CTAP 2.1 clears its permissions on use). All randomness comes from a deterministic
-//! [`Drbg`], so no key, salt or nonce is a literal. It is test support and never deployable.
-
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use pos_owner_bridge::{SecureRandom, UnavailableCode};
@@ -21,23 +13,16 @@ use crate::ctap::{
 };
 use crate::pin::{self, public_point, SharedSecret};
 
-/// `CTAP1_ERR_INVALID_COMMAND`.
 pub const STATUS_INVALID_COMMAND: u8 = 0x01;
-/// `CTAP1_ERR_INVALID_PARAMETER`.
 pub const STATUS_INVALID_PARAMETER: u8 = 0x02;
-/// `CTAP2_ERR_NO_CREDENTIALS`.
 pub const STATUS_NO_CREDENTIALS: u8 = 0x2e;
-/// `CTAP2_ERR_PIN_INVALID`.
 pub const STATUS_PIN_INVALID: u8 = 0x31;
-/// `CTAP2_ERR_PIN_AUTH_INVALID`.
 pub const STATUS_PIN_AUTH_INVALID: u8 = 0x33;
-/// `CTAP2_ERR_UV_INVALID`.
 pub const STATUS_UV_INVALID: u8 = 0x3f;
 
 const FLAGS_CREATE: u8 = 0xc5;
 const FLAGS_GET: u8 = 0x85;
 
-/// A deterministic random source: SHA-256 over a seed and a counter. It never fails.
 #[derive(Clone, Debug)]
 pub struct Drbg {
     seed: [u8; 32],
@@ -45,7 +30,6 @@ pub struct Drbg {
 }
 
 impl Drbg {
-    /// A source seeded from `label`.
     #[must_use]
     pub fn new(label: &str) -> Self {
         Self {
@@ -54,7 +38,6 @@ impl Drbg {
         }
     }
 
-    /// The next 32 bytes.
     pub fn draw(&mut self) -> [u8; 32] {
         self.counter += 1;
         Sha256::new()
@@ -112,7 +95,6 @@ fn rp_id_hash() -> [u8; 32] {
     Sha256::digest(RP_ID.as_bytes()).into()
 }
 
-/// The honest `authenticatorGetInfo` body of a CTAP 2.1 key with a PIN set.
 fn honest_info(uv: bool, aaguid: &[u8]) -> Vec<u8> {
     Writer::default()
         .map(7)
@@ -153,7 +135,6 @@ fn honest_info(uv: bool, aaguid: &[u8]) -> Vec<u8> {
         .finish()
 }
 
-/// An in-process CTAP 2.1 authenticator.
 pub struct SoftAuthenticator {
     drbg: Drbg,
     info: Vec<u8>,
@@ -170,10 +151,6 @@ pub struct SoftAuthenticator {
 }
 
 impl SoftAuthenticator {
-    /// An authenticator with the PIN `pin`, seeded from `label`.
-    ///
-    /// It has built-in UV when `uv` is set, starts with 8 PIN and 3 UV retries, and accepts every
-    /// UV attempt.
     #[must_use]
     pub fn new(label: &str, pin: &[u8], uv: bool) -> Self {
         let mut drbg = Drbg::new(label);
@@ -198,35 +175,29 @@ impl SoftAuthenticator {
         }
     }
 
-    /// Answer `authenticatorGetInfo` with `info` instead of the honest body.
     pub fn set_info(&mut self, info: Vec<u8>) {
         self.info = info;
     }
 
-    /// Set the remaining PIN attempts.
     pub const fn set_pin_retries(&mut self, retries: u64) {
         self.pin_retries = retries;
     }
 
-    /// The remaining PIN attempts.
     #[must_use]
     pub const fn pin_retries(&self) -> u64 {
         self.pin_retries
     }
 
-    /// Set the remaining built-in UV attempts and how many of the next attempts fail.
     pub const fn set_uv(&mut self, retries: u64, rejects: u64) {
         self.uv_retries = retries;
         self.uv_rejects = rejects;
     }
 
-    /// The remaining built-in UV attempts.
     #[must_use]
     pub const fn uv_retries(&self) -> u64 {
         self.uv_retries
     }
 
-    /// The `hmac-secret` key (`CredRandomWithUV`) of the credential `id`.
     #[must_use]
     pub fn cred_random(&self, id: &[u8]) -> Option<[u8; 32]> {
         self.credentials
@@ -235,10 +206,6 @@ impl SoftAuthenticator {
             .map(|credential| credential.cred_random)
     }
 
-    /// Process one CTAP2 message: a command byte and its CBOR parameters.
-    ///
-    /// The reply is a status byte and, on success, the CBOR body. Missing or undecodable
-    /// parameters read as absent, so the command fails its own checks.
     pub fn process(&mut self, message: &[u8]) -> Vec<u8> {
         let (command, encoded) = message
             .split_first()
@@ -284,7 +251,6 @@ impl SoftAuthenticator {
             .unwrap_or_default()
     }
 
-    /// The shared secret with the platform COSE key `key`.
     fn secret(&self, key: Option<&Value<'_>>) -> Option<SharedSecret> {
         key.and_then(cose_point)
             .zip(self.key_agreement.as_ref())
@@ -321,7 +287,6 @@ impl SoftAuthenticator {
         self.grant(parameters)
     }
 
-    /// Issue a fresh token with the requested permissions for `localhost`.
     fn grant(&mut self, parameters: &Value<'_>) -> Vec<u8> {
         let permissions = parameters.int(9).and_then(Value::unsigned).unwrap_or(0);
         let localhost = parameters.int(10) == Some(&Value::Text(RP_ID));
@@ -344,8 +309,6 @@ impl SoftAuthenticator {
             .finish())
     }
 
-    /// Spend the current token: it must carry `permission` and authenticate
-    /// `client_data_hash` as `param`. The token is gone afterwards either way.
     fn spend(
         &mut self,
         param: Option<&Value<'_>>,
@@ -373,7 +336,6 @@ impl SoftAuthenticator {
             .unwrap_or_default()
     }
 
-    /// Create a credential under `key` and return the `makeCredential` reply.
     fn attest(&mut self, key: SigningKey, hash: &[u8]) -> Vec<u8> {
         let id = self.drbg.draw();
         let cred_random = self.drbg.draw();
@@ -423,7 +385,6 @@ impl SoftAuthenticator {
             .finish())
     }
 
-    /// The encrypted `output1 = HMAC-SHA-256(CredRandom, salt1)` for the `hmac-secret` input.
     fn hmac_secret(
         &mut self,
         input: Option<&Value<'_>>,

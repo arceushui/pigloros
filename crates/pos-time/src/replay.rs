@@ -1,9 +1,3 @@
-//! Protected Replay: install Projection State folded on the staged executor.
-//!
-//! Replay is projection-only. It has no `PluginRegistry` or action-approval
-//! authority, so replay cannot submit new human actions. It returns no
-//! Events (ADR-113 §8).
-
 use pos_core::staged_install::PreparedInstallV1;
 use pos_core::store::SeqRange;
 use pos_core::trusted_clock::{ReleaseGuardV1, StagedProtectedOutputV1};
@@ -13,21 +7,10 @@ use pos_state::{ProjectionRegistry, RevokedSubjectsV1};
 
 use crate::{ProtectedFoldV1, ProtectedReleaseV1};
 
-/// Replay **all** events on `timeline` and install the resulting State in
-/// `registry`.
-///
-/// Inside `release`'s guard the complete range is verified and read, folded
-/// on the staged executor for `fold`'s recorded consumers, re-verified, and
-/// installed through ADR-112's checked handoff. An empty timeline installs
-/// empty State. No Event is returned.
-///
 /// # Errors
-/// Fails closed with [`CoreError::ArtifactUnavailable`],
-/// [`CoreError::ErasureAccessFrozen`], or
-/// [`CoreError::ErasureContainmentUnavailable`] when protected Replay
-/// authority, complete reads, the staged fold, the install checks or the
-/// handoff are unavailable. The registry is then unchanged, except that it
-/// forgets the revoked subjects of a range that was read and verified.
+/// Returns [`CoreError::ArtifactUnavailable`], [`CoreError::ErasureAccessFrozen`],
+/// or [`CoreError::ErasureContainmentUnavailable`] if authorization, reads,
+/// fold, install checks, or handoff fail.
 pub fn replay(
     sender: &mut ErasureReadSenderV1<'_>,
     timeline: TimelineId,
@@ -45,11 +28,8 @@ pub fn replay(
     replay_range(sender, &request, registry, release)
 }
 
-/// Replay events up to and **including** `at_seq` on `timeline` and install
-/// the resulting State in `registry`, as [`replay`] does.
-///
 /// # Errors
-/// Fails closed as [`replay`] does.
+/// Fails with the same error conditions as [`replay`].
 pub fn replay_at(
     sender: &mut ErasureReadSenderV1<'_>,
     timeline: TimelineId,
@@ -68,7 +48,6 @@ pub fn replay_at(
     replay_range(sender, &request, registry, release)
 }
 
-/// One protected Replay request.
 struct ReplayRequestV1<'r> {
     timeline: TimelineId,
     range: SeqRange,
@@ -147,8 +126,6 @@ fn replay_range(
     crate::forget_on_failure(result, registry, revoked.as_ref())
 }
 
-/// Verify, read, fold and re-verify one Replay inside its fence, check the
-/// handoff reserve, and prepare the install into `registry`.
 fn prepare_replay<'r>(
     sender: &mut ErasureReadSenderV1<'_>,
     request: &ReplayRequestV1<'_>,
@@ -193,7 +170,6 @@ fn prepare_replay<'r>(
     registry.prepare_install(staged).map_err(crate::unavailable)
 }
 
-/// Recheck the complete authorization and native proof on the original ledger.
 fn revalidate_replay(
     sender: &mut ErasureReadSenderV1<'_>,
     prepared: &pos_runtime::PreparedWorldReplayReadV1,
@@ -266,7 +242,6 @@ mod tests {
         Arc,
     };
 
-    /// The one-member Fork ancestry of a fixture Timeline with no parent.
     fn root_ancestry(timeline: pos_core::TimelineId) -> Vec<pos_core::TimelineMeta> {
         vec![pos_core::TimelineMeta {
             id: timeline,
@@ -485,8 +460,6 @@ mod tests {
         }
     }
 
-    /// The two committed observations, checked against the action that caused
-    /// them.
     fn checked_world_observations<'a>(
         committed: &'a [Event],
         bodies: &[EntityId; 2],
@@ -781,8 +754,6 @@ mod tests {
         assert_eq!(states(&with_telemetry), expected);
     }
 
-    /// Case 11: protected Replay installs State equal to an independent live
-    /// fold, returns no Events, and replaces rather than accumulates State.
     #[test]
     fn public_replay_commands_use_an_installed_world_verifier() {
         let fixture = count_fixture();
@@ -829,8 +800,6 @@ mod tests {
         assert_eq!(count_for(&bounded_registry, timeline, &entity), 2);
     }
 
-    /// Case 11: a visible slot whose Plugin identity differs from the
-    /// recorded consumer fails at `prepare_install` and changes nothing.
     #[test]
     fn public_replay_rejects_a_live_slot_of_another_plugin() {
         let fixture = count_fixture();
@@ -861,10 +830,6 @@ mod tests {
         );
     }
 
-    /// A live slot with an observation policy installs a staged result
-    /// whose admitted entry carries the same policy, copied at open, and
-    /// refuses one whose slot has no policy. Neither release reports a
-    /// health signal.
     #[test]
     fn public_replay_installs_into_a_policy_bearing_live_slot() {
         let fixture = ProtectedFixture::observable("count", count_reducer, count_policy());
@@ -914,9 +879,6 @@ mod tests {
         assert_eq!(health.guard_release_late(), None);
     }
 
-    /// A handoff refused after every staged check passed installs nothing
-    /// and runs P2 after the handoff's own rollback; an on-time teardown
-    /// reports no late signal.
     #[test]
     fn public_replay_runs_p2_when_the_handoff_is_refused() {
         let fixture = count_fixture();
@@ -949,8 +911,6 @@ mod tests {
         assert_eq!(health.guard_release_late(), None);
     }
 
-    /// A consumer the host provider never admitted fails the staged fold
-    /// after the verified read; nothing is installed.
     #[test]
     fn public_replay_rejects_an_unadmitted_consumer() {
         let fixture = count_fixture();
@@ -1185,7 +1145,6 @@ mod tests {
         let timeline = {
             let mut commands = host.command_sender().test_ok();
             let timeline = commands.create_timeline("field-bounds").test_ok().id();
-            // A canonical three-byte CBOR byte string: four payload bytes.
             let event = EventDraft::new(
                 entity,
                 Kind::new("test.tick"),
@@ -1264,8 +1223,6 @@ mod tests {
         let closure = crate::test_support::closure_for_host(&mut host, timeline);
         let gate = host.containment_gate();
         let missing = TimelineId::new();
-        // Matching closure metadata does not put an unknown Timeline into the
-        // host's recovered inventory. Containment must refuse before reading it.
         assert_eq!(
             gate.authorize(missing, pos_core::ErasureProtectedOperationV1::Read),
             Err(pos_core::ErasureContainmentErrorV1::RecoveryUnavailable)
@@ -1291,8 +1248,6 @@ mod tests {
         assert_eq!(host.status(), pos_runtime::ErasureHostStatusV1::Ready);
     }
 
-    /// Mirrors the installed-verifier contract: a closure's source head is
-    /// accepted only for the logical head at which the closure was recorded.
     struct RecordedHeadVerifier {
         recorded_head: Seq,
     }
@@ -1393,8 +1348,6 @@ mod tests {
             None
         );
     }
-
-    // ── helpers ──────────────────────────────────────────────────────────────
 
     struct CountReducer;
 
