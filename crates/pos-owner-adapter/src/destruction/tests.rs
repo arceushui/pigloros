@@ -260,8 +260,6 @@ fn installed_store(
     Ok(database)
 }
 
-/// The roots of one test and the directory whose retired guards the test
-/// gives back, so tests sharing a process never exhaust the retirement slot.
 struct ClosingRoot(Vec<OwnerRootV1>, PathBuf);
 
 impl Drop for ClosingRoot {
@@ -382,7 +380,6 @@ impl World {
         )
     }
 
-    /// The wrap and the binding of the identity.
     fn stage_all(&mut self, byte: u8, epoch: u64) -> TestResult {
         self.stage_wrap(byte, epoch)?;
         self.stage_binding(byte, epoch)
@@ -1049,8 +1046,6 @@ fn a_ledger_row_that_reappears_after_its_receipt_was_confirmed_blocks_the_tombst
     world.expect_pending(1, 1)
 }
 
-/// An identity whose three receipts are all confirmed, so the final check is
-/// the only thing between it and the tombstone.
 fn all_confirmed() -> TestResult<World> {
     let mut world = pending_one()?;
     for kind in [WRAP, BINDING, SNL1] {
