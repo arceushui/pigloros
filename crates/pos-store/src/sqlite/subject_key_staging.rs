@@ -222,10 +222,17 @@ fn sealed(error: &CoreError) -> CoreError {
         CoreError::StorageOutcomeUnknown(_) => {
             CoreError::StorageOutcomeUnknown(OUTCOME_UNKNOWN.to_owned())
         }
-        CoreError::Storage(message) if message == DESTROY_AUTHORIZATION_CONFLICT => {
-            CoreError::Storage(DESTROY_AUTHORIZATION_CONFLICT.to_owned())
-        }
-        _ => refusal(),
+        _ => conflict_or_refusal(error),
+    }
+}
+
+/// The destroy authorization conflict as itself, any other error as the
+/// fixed refusal.
+fn conflict_or_refusal(error: &CoreError) -> CoreError {
+    if matches!(error, CoreError::Storage(message) if message == DESTROY_AUTHORIZATION_CONFLICT) {
+        CoreError::Storage(DESTROY_AUTHORIZATION_CONFLICT.to_owned())
+    } else {
+        refusal()
     }
 }
 
