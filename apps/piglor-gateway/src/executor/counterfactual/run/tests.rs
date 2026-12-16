@@ -609,10 +609,33 @@ struct Admitted {
     receipt: CounterfactualGenerationReceiptV1,
 }
 
+fn declare_settled(
+    lab: &mut Lab,
+    run: &MemberExecutionV1<'_, Decides>,
+) -> TestResult<DeclaredGenerationV1> {
+    settled(declare(lab, run)?)
+}
+
+fn publish_settled(
+    lab: &mut Lab,
+    run: &MemberExecutionV1<'_, Decides>,
+    declared: &DeclaredGenerationV1,
+) -> TestResult {
+    settled(publish(lab, run, declared)?)
+}
+
+fn admit_settled(
+    lab: &mut Lab,
+    run: &MemberExecutionV1<'_, Decides>,
+    declared: &DeclaredGenerationV1,
+) -> TestResult<CounterfactualGenerationReceiptV1> {
+    settled(admit(lab, run, declared)?)
+}
+
 fn admit_all(lab: &mut Lab, run: &MemberExecutionV1<'_, Decides>) -> TestResult<Admitted> {
-    let declared = settled(declare(lab, run)?)?;
-    settled(publish(lab, run, &declared)?)?;
-    let receipt = settled(admit(lab, run, &declared)?)?;
+    let declared = declare_settled(lab, run)?;
+    publish_settled(lab, run, &declared)?;
+    let receipt = admit_settled(lab, run, &declared)?;
     Ok(Admitted { declared, receipt })
 }
 
