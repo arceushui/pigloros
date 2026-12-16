@@ -810,6 +810,35 @@ fn a_row_names_its_identity_as_owner_role_and_epoch() {
     assert_eq!(later.identity_key().last(), Some(&0x02));
 }
 
+fn decoded(text: &str) -> Option<Vec<u8>> {
+    (0..text.len() / 2)
+        .map(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok())
+        .collect()
+}
+
+#[test]
+fn absent_at_start_evidence_has_fixed_digests() {
+    for (kind, digest) in [
+        (
+            AbsentArtifactKindV1::Wrap,
+            "50f18c9fe5d7bb9ffda07f9d578e098a9179ffcb863718438be6350b3de70f6b",
+        ),
+        (
+            AbsentArtifactKindV1::Binding,
+            "777f483f982b858360f2b6c9cf5aa14ea42799e07a7a6c27edfa3759f0af2de8",
+        ),
+        (
+            AbsentArtifactKindV1::Snl1Row,
+            "c27b894298a10fef04e9b6f5b43bde985da452350fea4bc3c20d9966f05947cd",
+        ),
+    ] {
+        assert_eq!(
+            Some(absent_at_start_evidence(OWNER, 1, kind)),
+            decoded(digest)
+        );
+    }
+}
+
 #[test]
 fn absent_at_start_evidence_is_fixed_by_identity_and_kind() {
     let mut expected = blake3::Hasher::new();
