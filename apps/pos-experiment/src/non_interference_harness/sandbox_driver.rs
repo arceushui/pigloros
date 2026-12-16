@@ -24,9 +24,7 @@ use pos_conformance::{
     NON_INTERFERENCE_FIXTURE_IDS_V1,
 };
 use pos_reference::evaluator_protocol::EvaluationRequest;
-use pos_reference::provider_admission::test_support::{
-    StagedImage, StagedInstallation, StagedLimits, StagedProvider,
-};
+use pos_reference::provider_admission::test_support::{StagedImage, StagedLimits, StagedProvider};
 use pos_reference::provider_transport::guest::{
     build_ordinal_guest_attempt, CompletedAirGappedOutput, GuestExchange, GuestExecuteJob,
     GuestExecution, GuestInstantClock, GuestProviderClient,
@@ -130,15 +128,16 @@ impl<E> GuestSandboxExecutorV1<E> {
     /// fails.
     pub fn connect_with(
         exports_dir: &Path,
+        main_pid: NonZeroU64,
         admit: impl FnOnce() -> Result<AdmittedSelectorProvider, String>,
-        bind: impl FnOnce(&AdmittedSelectorProvider) -> Result<E, String>,
+        bind: impl FnOnce(&AdmittedSelectorProvider, NonZeroU64) -> Result<E, String>,
         now_secs: u64,
     ) -> Result<Self, String> {
         let evaluation_bytes = fs::read(exports_dir.join("evaluation")).map_err(err_display)?;
         let evaluation =
             EvaluationRequest::from_canonical_cbor(&evaluation_bytes).map_err(err_debug)?;
         let admitted = admit()?;
-        let exchange = bind(&admitted)?;
+        let exchange = bind(&admitted, main_pid)?;
         Ok(Self {
             admitted,
             exchange,
@@ -161,8 +160,9 @@ impl GuestSandboxExecutorV1<GuestProviderClient> {
             .map_or(0, |duration| duration.as_secs());
         Self::connect_with(
             exports_dir,
+            main_pid,
             admit_fixed_provider,
-            |admitted| bind_provider_socket(admitted, main_pid),
+            bind_provider_socket,
             now_secs,
         )
     }
@@ -281,18 +281,21 @@ pub fn run_air_gapped_matrix_v1(
         .map_err(err_display)?;
     let (published_nir1, report_digest) =
         publish_non_interference_report_v1(out_dir, &report).map_err(err_display)?;
-    let nir1_bytes = fs::read(&published_nir1).map_err(err_display)?;
-    let nir1_all_equal =
-        verify_non_interference_report_v1(&nir1_bytes, &public, &[public], &all_artifacts)
-            .map_err(err_display)?;
+    let nir1_all_equal = fs::read(&published_nir1)
+        .map_err(err_display)
+        .and_then(|nir1_bytes| {
+            verify_non_interference_report_v1(&nir1_bytes, &public, &[public], &all_artifacts)
+                .map_err(err_display)
+        })?;
     let summary = AirGappedMatrixSummaryV1 {
         air_gapped_nia1,
         total_nia1_count: all_artifacts.len(),
         nir1_report_digest: hex(&report_digest),
         nir1_all_equal,
     };
-    let summary_json = serde_json::to_vec_pretty(&summary).map_err(err_display)?;
-    fs::write(out_dir.join("summary.json"), summary_json).map_err(err_display)?;
+    serde_json::to_vec_pretty(&summary)
+        .map_err(err_display)
+        .and_then(|json| fs::write(out_dir.join("summary.json"), json).map_err(err_display))?;
     Ok(summary)
 }
 
@@ -303,8 +306,9 @@ fn load_existing_non_air_gapped_nia1(
     let dir = fixtures_root.join(NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1);
     let mut artifacts = Vec::new();
     for entry in fs::read_dir(&dir).map_err(err_display)? {
-        let path = entry.map_err(err_display)?.path();
-        let bytes = fs::read(&path).map_err(err_display)?;
+        let bytes = entry
+            .and_then(|item| fs::read(item.path()))
+            .map_err(err_display)?;
         verify_non_interference_execution_artifact_v1(&bytes, &[*public]).map_err(err_display)?;
         let parsed =
             NonInterferenceExecutionArtifactV1::from_canonical_cbor(&bytes).map_err(err_display)?;
@@ -332,10 +336,7 @@ const fn variant_letter(variant: NonInterferenceVariantV1) -> &'static str {
 /// Returns a diagnostic message on invalid arguments, connection failure, or
 /// matrix execution failure.
 pub fn run_driver_cli_v1(arguments: &[OsString]) -> Result<AirGappedMatrixSummaryV1, String> {
-    run_driver_cli_with_v1(arguments, |exports_dir, main_pid| {
-        GuestSandboxExecutorV1::connect(exports_dir, main_pid)
-            .map(|executor| Box::new(executor) as Box<dyn NonInterferenceSandboxExecutorV1>)
-    })
+    run_driver_cli_with_v1(arguments, GuestSandboxExecutorV1::connect)
 }
 
 /// CLI entrypoint parameterized by the Sandbox Provider connector.
@@ -343,26 +344,36 @@ pub fn run_driver_cli_v1(arguments: &[OsString]) -> Result<AirGappedMatrixSummar
 /// # Errors
 /// Returns a diagnostic message on invalid arguments, connection failure, or
 /// matrix execution failure.
-pub fn run_driver_cli_with_v1(
+pub fn run_driver_cli_with_v1<E: NonInterferenceSandboxExecutorV1 + 'static>(
     arguments: &[OsString],
-    connect: impl FnOnce(&Path, NonZeroU64) -> Result<Box<dyn NonInterferenceSandboxExecutorV1>, String>,
+    connect: impl FnOnce(&Path, NonZeroU64) -> Result<E, String>,
 ) -> Result<AirGappedMatrixSummaryV1, String> {
     let [exports_dir, main_pid_arg, fixtures_root, out_dir] = arguments else {
         return Err(
             "usage: pos-ni-air-gapped-driver EXPORTS_DIR MAIN_PID FIXTURES_ROOT OUT_DIR".to_owned(),
         );
     };
-    let main_pid: NonZeroU64 = main_pid_arg
-        .to_str()
-        .ok_or_else(|| "MAIN_PID must be UTF-8".to_owned())?
-        .parse()
-        .map_err(err_display)?;
+    let main_pid: NonZeroU64 = utf8_arg(main_pid_arg)?.parse().map_err(err_display)?;
     let executor = connect(&PathBuf::from(exports_dir), main_pid)?;
     run_air_gapped_matrix_v1(
-        executor,
+        Box::new(executor),
         &PathBuf::from(fixtures_root),
         &PathBuf::from(out_dir),
     )
+}
+
+fn utf8_arg(argument: &OsString) -> Result<&str, String> {
+    argument
+        .to_str()
+        .ok_or_else(|| "CLI argument must be UTF-8".to_owned())
+}
+
+fn read_files<const N: usize>(paths: [&OsString; N]) -> Result<[Vec<u8>; N], String> {
+    let mut files = [(); N].map(|()| Vec::new());
+    for (file, path) in files.iter_mut().zip(paths) {
+        *file = fs::read(path).map_err(err_display)?;
+    }
+    Ok(files)
 }
 
 /// Build the 144 canonical Air-Gapped `NLQ1` payloads (12 rows × 4 variants ×
@@ -372,19 +383,18 @@ pub fn run_driver_cli_with_v1(
 /// Returns a diagnostic message if any canonical payload fails to encode.
 pub fn air_gapped_corpus_payloads_v1() -> Result<(StagedLimits, Vec<Vec<u8>>), String> {
     let mut limits =
-        StagedLimits::probing(128 * 1024 * 1024, 64, 57_000, 1024 * 1024, 16 * 1024 * 1024);
+        StagedLimits::probing(256 * 1024 * 1024, 64, 57_000, 1024 * 1024, 16 * 1024 * 1024);
     limits.broker[3] = 1_000_000;
     limits.launch[3] = 1_000_000;
     limits.broker[6] = 16 * 1024 * 1024;
     limits.launch[6] = 16 * 1024 * 1024;
-    limits.broker[16] = 5_000;
-    limits.launch[16] = 5_000;
-    limits.watchdog_ms = StagedLimits::EXCHANGE_MS;
-    let mut payloads = Vec::with_capacity(usize::from(NI_SLOT_COUNT));
-    for slot in 0..NI_SLOT_COUNT {
-        let nlq1 = nlq1_for_slot_v1(slot).map_err(err_debug)?;
-        payloads.push(encode(&nlq1).map_err(err_debug)?);
-    }
+    limits.broker[16] = 57_000;
+    limits.launch[16] = 57_000;
+    limits.watchdog_ms = 57_000;
+    let payloads = (0..NI_SLOT_COUNT)
+        .map(|slot| nlq1_for_slot_v1(slot).and_then(|nlq1| encode(&nlq1)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err_debug)?;
     Ok((limits, payloads))
 }
 
@@ -413,16 +423,10 @@ pub fn run_stage_cli_with_v1<G>(
                 .to_owned(),
         );
     };
-    let key_description = key_desc
-        .to_str()
-        .ok_or_else(|| "KEY_DESC must be UTF-8".to_owned())?;
-    let key_file_name = key_file
-        .to_str()
-        .ok_or_else(|| "KEY_FILE must be UTF-8".to_owned())?;
-    let image_bytes = fs::read(image).map_err(err_display)?;
-    let cert_bytes = fs::read(cert).map_err(err_display)?;
-    let adapter_bytes = fs::read(adapter).map_err(err_display)?;
-    let spi1_bytes = fs::read(spi1).map_err(err_display)?;
+    let key_description = utf8_arg(key_desc)?;
+    let key_file_name = utf8_arg(key_file)?;
+    let [image_bytes, cert_bytes, adapter_bytes, spi1_bytes] =
+        read_files([image, cert, adapter, spi1])?;
     let (limits, payloads) = air_gapped_corpus_payloads_v1()?;
     let corpus = air_gapped_corpus_with_payloads(limits.watchdog_ms, limits.budget, &payloads)
         .map_err(err_display)?;
@@ -441,34 +445,33 @@ pub fn run_stage_cli_with_v1<G>(
     };
     let (guard, provider_exe, evaluation) = stage(&provider, &limits, &corpus)?;
     let eval_bytes = evaluation.to_canonical_cbor().map_err(err_debug)?;
-    fs::write(Path::new(exports_dir).join("evaluation"), eval_bytes).map_err(err_display)?;
-    writeln!(report, "staged\t{}", provider_exe.display()).map_err(err_display)?;
-    report.flush().map_err(err_display)?;
-    let mut drain = Vec::new();
-    control.read_to_end(&mut drain).map_err(err_display)?;
+    fs::write(Path::new(exports_dir).join("evaluation"), eval_bytes)
+        .and_then(|()| writeln!(report, "staged\t{}", provider_exe.display()))
+        .and_then(|()| report.flush())
+        .and_then(|()| {
+            let mut drain = Vec::new();
+            control.read_to_end(&mut drain).map(|_| ())
+        })
+        .map_err(err_display)?;
     drop(guard);
     Ok(())
 }
 
 /// Top-level CLI entrypoint supporting both `stage ...` and execute modes.
-pub fn run_driver_main_v1(
+pub fn run_driver_main_with_v1<G>(
     arguments: &[OsString],
     control: impl Read,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
+    stage: impl FnOnce(
+        &StagedProvider<'_>,
+        &StagedLimits,
+        &pos_reference::selector_test_support::Corpus,
+    ) -> Result<(G, PathBuf, EvaluationRequest), String>,
 ) -> ExitCode {
     if let Some((first, rest)) = arguments.split_first() {
         if first == "stage" {
-            let result =
-                run_stage_cli_with_v1(rest, control, stdout, |provider, limits, corpus| {
-                    StagedInstallation::stage_provider_corpus(provider, limits, corpus, 1)
-                        .map(|(staged, eval)| {
-                            let exe = staged.provider_executable().to_path_buf();
-                            (staged, exe, eval)
-                        })
-                        .map_err(err_display)
-                });
-            return match result {
+            return match run_stage_cli_with_v1(rest, control, stdout, stage) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     drop(writeln!(stderr, "pos-ni-air-gapped-driver: {error}"));

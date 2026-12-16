@@ -1389,6 +1389,23 @@ fn completed_air_gapped_output_checks_records_and_reads_verified_stdout() -> Tes
     let fixture = authenticated_transport_fixture()?;
     let mut bad = test_execution(b"bad", b"bad");
     assert_eq!(bad.completed_air_gapped_output(), Err(GuestReportError));
+    let mut bad_spr1 = test_execution(b"bad", &fixture.spy1);
+    assert_eq!(
+        bad_spr1.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
+
+    let dir = tempfile::tempdir()?;
+    let write_only = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dir.path().join("out"))?;
+    let mut unreadable = execution_with_output(write_only, 1)?;
+    assert_eq!(
+        unreadable.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
 
     let parsed_result = SandboxProviderResult::from_canonical_cbor(&fixture.spy1)?;
     let cancelled_fields = crate::sandbox_provider_protocol::SandboxProviderResultFields {

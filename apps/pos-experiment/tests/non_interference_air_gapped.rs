@@ -804,7 +804,9 @@ mod linux_subject_dispatch {
             ) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1>
             {
                 let mut output = self.0.execute_attempt(request_bytes)?;
-                output.unexpected_network_accesses = 1;
+                if self.0.attempt_counter % 2 == 1 {
+                    output.unexpected_network_accesses = 1;
+                }
                 Ok(output)
             }
         }
@@ -865,11 +867,11 @@ mod linux_subject_dispatch {
                     cli_out.path().as_os_str().to_os_string(),
                 ],
                 |_, _| {
-                    Ok(Box::new(InProcessDispatchExecutor {
+                    Ok(InProcessDispatchExecutor {
                         work_root: work.path().to_path_buf(),
                         worker: worker.clone(),
                         attempt_counter: 0,
-                    }))
+                    })
                 },
             )?;
         assert_eq!(cli_summary.total_nia1_count, 192);
@@ -1030,11 +1032,16 @@ mod linux_subject_dispatch {
 
     #[test]
     fn sandbox_driver_stage_cli_and_main_cover_all_paths() -> TestResult {
-        use pos_experiment::non_interference_harness::sandbox_driver::{
-            run_driver_main_v1, run_stage_cli_with_v1,
-        };
+        use std::os::unix::ffi::OsStringExt as _;
+
+        use pos_experiment::non_interference_harness::sandbox_driver::run_stage_cli_with_v1;
         use pos_reference::provider_admission::test_support::admitted_execution;
 
+        type StageOut = (
+            (),
+            PathBuf,
+            pos_reference::evaluator_protocol::EvaluationRequest,
+        );
         let (evaluation, _) = admitted_execution()?;
         let stage_dir = tempfile::tempdir()?;
         let exports_dir = stage_dir.path().join("exports");
@@ -1055,57 +1062,109 @@ mod linux_subject_dispatch {
             &[],
             Cursor::new(Vec::<u8>::new()),
             &mut Vec::new(),
-            |_, _, _| {
-                Err::<
-                    (
-                        (),
-                        PathBuf,
-                        pos_reference::evaluator_protocol::EvaluationRequest,
-                    ),
-                    String,
-                >("unused".to_owned())
-            },
+            |_, _, _| Err::<StageOut, String>("unused".to_owned()),
         )
         .is_err());
-        let mut stage_report = Vec::new();
-        let eval_clone = evaluation;
-        run_stage_cli_with_v1(
+
+        // Non-UTF-8 KEY_DESC and missing file errors.
+        let mut bad_utf8 = stage_args.clone();
+        bad_utf8[2] = std::ffi::OsString::from_vec(vec![0xff]);
+        assert!(run_stage_cli_with_v1(
+            &bad_utf8,
+            Cursor::new(Vec::<u8>::new()),
+            &mut Vec::new(),
+            |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+        )
+        .is_err());
+        let mut missing_file = stage_args.clone();
+        missing_file[0] = stage_dir.path().join("missing").into_os_string();
+        assert!(run_stage_cli_with_v1(
+            &missing_file,
+            Cursor::new(Vec::<u8>::new()),
+            &mut Vec::new(),
+            |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+        )
+        .is_err());
+
+        // Stage callback Err and unwritable exports_dir Err.
+        assert!(run_stage_cli_with_v1(
             &stage_args,
             Cursor::new(Vec::<u8>::new()),
-            &mut stage_report,
-            |_, _, _| Ok(((), PathBuf::from("/fake/provider"), eval_clone)),
-        )?;
-        assert!(String::from_utf8_lossy(&stage_report).starts_with("staged\t/fake/provider\n"));
-        assert!(exports_dir.join("evaluation").is_file());
+            &mut Vec::new(),
+            |_, _, _| Err::<StageOut, String>("stage failed".to_owned()),
+        )
+        .is_err());
+        let mut bad_exports = stage_args;
+        bad_exports[7] = dummy.as_os_str().to_os_string();
+        assert!(run_stage_cli_with_v1(
+            &bad_exports,
+            Cursor::new(Vec::<u8>::new()),
+            &mut Vec::new(),
+            |_, _, _| Ok(((), PathBuf::from("/fake/provider"), evaluation)),
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_driver_main_dispatches_stage_and_execute() -> TestResult {
+        use pos_experiment::non_interference_harness::sandbox_driver::run_driver_main_with_v1;
+        use pos_reference::provider_admission::test_support::admitted_execution;
+
+        type StageOut = (
+            (),
+            PathBuf,
+            pos_reference::evaluator_protocol::EvaluationRequest,
+        );
+        let (evaluation, _) = admitted_execution()?;
+        let stage_dir = tempfile::tempdir()?;
+        let exports_dir = stage_dir.path().join("exports");
+        fs::create_dir_all(&exports_dir)?;
+        let dummy = stage_dir.path().join("dummy");
+        fs::write(&dummy, b"stub")?;
+        let main_stage_args: Vec<std::ffi::OsString> = vec![
+            "stage".into(),
+            dummy.as_os_str().to_os_string(),
+            dummy.as_os_str().to_os_string(),
+            "key-desc".into(),
+            dummy.as_os_str().to_os_string(),
+            dummy.as_os_str().to_os_string(),
+            "key.ed25519".into(),
+            dummy.as_os_str().to_os_string(),
+            exports_dir.as_os_str().to_os_string(),
+        ];
 
         let mut main_out = Vec::new();
         let mut main_err = Vec::new();
         assert_eq!(
-            run_driver_main_v1(
-                &["stage".into()],
-                Cursor::new(Vec::<u8>::new()),
-                &mut main_out,
-                &mut main_err,
-            ),
-            std::process::ExitCode::FAILURE
-        );
-        let mut main_stage_args = vec![std::ffi::OsString::from("stage")];
-        main_stage_args.extend(stage_args);
-        assert_eq!(
-            run_driver_main_v1(
+            run_driver_main_with_v1(
                 &main_stage_args,
                 Cursor::new(Vec::<u8>::new()),
                 &mut main_out,
                 &mut main_err,
+                |_, _, _| Ok(((), PathBuf::from("/fake/provider"), evaluation)),
+            ),
+            std::process::ExitCode::SUCCESS
+        );
+        assert!(String::from_utf8_lossy(&main_out).starts_with("staged\t/fake/provider\n"));
+        assert!(exports_dir.join("evaluation").is_file());
+        assert_eq!(
+            run_driver_main_with_v1(
+                &["stage".into()],
+                Cursor::new(Vec::<u8>::new()),
+                &mut main_out,
+                &mut main_err,
+                |_, _, _| Err::<StageOut, String>("unused".to_owned()),
             ),
             std::process::ExitCode::FAILURE
         );
         assert_eq!(
-            run_driver_main_v1(
+            run_driver_main_with_v1(
                 &[],
                 Cursor::new(Vec::<u8>::new()),
                 &mut main_out,
                 &mut main_err,
+                |_, _, _| Err::<StageOut, String>("unused".to_owned()),
             ),
             std::process::ExitCode::FAILURE
         );
@@ -1116,7 +1175,6 @@ mod linux_subject_dispatch {
     fn sandbox_driver_connect_with_and_matrix_error_paths() -> TestResult {
         use std::num::NonZeroU64;
 
-        use pos_experiment::non_interference_harness::nlq1_for_slot_v1;
         use pos_experiment::non_interference_harness::sandbox_driver::{
             bind_provider_socket, GuestSandboxExecutorV1,
         };
@@ -1125,16 +1183,18 @@ mod linux_subject_dispatch {
         let exports = tempfile::tempdir()?;
         assert!(GuestSandboxExecutorV1::connect_with(
             exports.path(),
+            NonZeroU64::MIN,
             || Err("admit".to_owned()),
-            |_| Ok(StubExchange { succeed: false }),
+            |_, _| Ok(StubExchange { succeed: false }),
             1_800_000_000,
         )
         .is_err());
         fs::write(exports.path().join("evaluation"), b"not-cbor")?;
         assert!(GuestSandboxExecutorV1::connect_with(
             exports.path(),
+            NonZeroU64::MIN,
             || Err("admit".to_owned()),
-            |_| Ok(StubExchange { succeed: false }),
+            |_, _| Ok(StubExchange { succeed: false }),
             1_800_000_000,
         )
         .is_err());
@@ -1146,15 +1206,17 @@ mod linux_subject_dispatch {
         )?;
         assert!(GuestSandboxExecutorV1::connect_with(
             exports.path(),
+            NonZeroU64::MIN,
             || Err("admit".to_owned()),
-            |_| Ok(StubExchange { succeed: false }),
+            |_, _| Ok(StubExchange { succeed: false }),
             1_800_000_000,
         )
         .is_err());
         assert!(GuestSandboxExecutorV1::connect_with(
             exports.path(),
+            NonZeroU64::MIN,
             || Ok(admitted_execution().map_err(|err| err.to_string())?.1),
-            |_| Err::<StubExchange, String>("bind".to_owned()),
+            |_, _| Err::<StubExchange, String>("bind".to_owned()),
             1_800_000_000,
         )
         .is_err());
@@ -1168,18 +1230,42 @@ mod linux_subject_dispatch {
             ])
             .is_err()
         );
+        Ok(())
+    }
 
+    #[test]
+    fn sandbox_driver_execute_attempt_maps_every_failure_to_a_typed_cause() -> TestResult {
+        use std::num::NonZeroU64;
+
+        use pos_experiment::non_interference_harness::nlq1_for_slot_v1;
+        use pos_experiment::non_interference_harness::sandbox_driver::GuestSandboxExecutorV1;
+        use pos_reference::provider_admission::test_support::admitted_execution;
+
+        let (evaluation, admitted) = admitted_execution()?;
+        let exports = tempfile::tempdir()?;
+        fs::write(
+            exports.path().join("evaluation"),
+            evaluation.to_canonical_cbor()?,
+        )?;
         let valid_req = encode_cbor(&nlq1_for_slot_v1(0)?)?;
+        let mut unknown_nlq1 = nlq1_for_slot_v1(0)?;
+        unknown_nlq1.fixture_id = "NI-UNKNOWN-999".to_owned();
+        let unknown_req = encode_cbor(&unknown_nlq1)?;
 
         let mut refusing = GuestSandboxExecutorV1::connect_with(
             exports.path(),
+            NonZeroU64::MIN,
             || Ok(admitted),
-            |_| Ok(StubExchange { succeed: false }),
+            |_, _| Ok(StubExchange { succeed: false }),
             1_800_000_000,
         )?;
         assert_eq!(
             refusing.execute_attempt(b"not-nlq1"),
             Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+        assert_eq!(
+            refusing.execute_attempt(&unknown_req),
+            Err(NonInterferenceNonExecutedCauseV1::Unsupported)
         );
         assert_eq!(
             refusing.execute_attempt(&valid_req),
@@ -1189,8 +1275,9 @@ mod linux_subject_dispatch {
         let (_, admitted_ok) = admitted_execution()?;
         let mut ok_exec = GuestSandboxExecutorV1::connect_with(
             exports.path(),
+            NonZeroU64::MIN,
             || Ok(admitted_ok),
-            |_| Ok(StubExchange { succeed: true }),
+            |_, _| Ok(StubExchange { succeed: true }),
             1_800_000_000,
         )?;
         assert_eq!(
@@ -1201,8 +1288,9 @@ mod linux_subject_dispatch {
         let (_, admitted_bad_time) = admitted_execution()?;
         let mut expired = GuestSandboxExecutorV1::connect_with(
             exports.path(),
+            NonZeroU64::MIN,
             || Ok(admitted_bad_time),
-            |_| Ok(StubExchange { succeed: false }),
+            |_, _| Ok(StubExchange { succeed: false }),
             0,
         )?;
         assert_eq!(
@@ -1234,11 +1322,51 @@ mod linux_subject_dispatch {
         assert!(run_air_gapped_matrix_v1(
             Box::new(InProcessDispatchExecutor {
                 work_root: work.path().to_path_buf(),
-                worker,
+                worker: worker.clone(),
                 attempt_counter: 0,
             }),
             out.path(),
             out_skip.path(),
+        )
+        .is_err());
+
+        // Unwritable out_dir (regular file) fails publish.
+        let blocked_out = work.path().join("blocked-out");
+        fs::write(&blocked_out, b"file")?;
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(InProcessDispatchExecutor {
+                work_root: work.path().to_path_buf(),
+                worker,
+                attempt_counter: 0,
+            }),
+            &fixtures_root,
+            &blocked_out,
+        )
+        .is_err());
+
+        // Corrupt existing NIA1 and unreadable subdirectory in fixtures_root.
+        let corrupt_root = tempfile::tempdir()?;
+        let corrupt_dir = corrupt_root
+            .path()
+            .join(NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1);
+        fs::create_dir_all(&corrupt_dir)?;
+        fs::write(corrupt_dir.join("bad.nia1"), b"not-cbor")?;
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(StaticSandboxExecutor {
+                outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
+            }),
+            corrupt_root.path(),
+            out.path(),
+        )
+        .is_err());
+        fs::remove_file(corrupt_dir.join("bad.nia1"))?;
+        fs::create_dir_all(corrupt_dir.join("nested-dir"))?;
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(StaticSandboxExecutor {
+                outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
+            }),
+            corrupt_root.path(),
+            out.path(),
         )
         .is_err());
 
