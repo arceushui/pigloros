@@ -6,6 +6,7 @@ use std::path::Path;
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, StatFs, CWD};
 use rustix::io::{self, Errno};
+use rustix::path::Arg;
 
 use super::{nonce_ledger_support, HOST_TARGET_OS};
 use crate::{BridgeError, UnavailableCode};
@@ -14,9 +15,10 @@ pub use owner_session::{SubjectOwnerExclusiveGuard, SubjectOwnerSharedGuard};
 
 pub use store_file::store_file_id;
 pub use subject_keys::{
-    SubjectKeyArtifactContent, SubjectKeyArtifactDeletion, SubjectKeyArtifactEntry,
-    SubjectKeyArtifactKind, SubjectKeyArtifactName, SubjectKeyArtifactObservation,
-    SubjectKeyArtifactSlot, MAX_SUBJECT_KEY_ARTIFACT_BYTES, MAX_SUBJECT_KEY_ARTIFACT_ENTRIES,
+    SubjectKeyArtifactBeginError, SubjectKeyArtifactContent, SubjectKeyArtifactDeletion,
+    SubjectKeyArtifactEntry, SubjectKeyArtifactKind, SubjectKeyArtifactName,
+    SubjectKeyArtifactObservation, SubjectKeyArtifactSlot, MAX_SUBJECT_KEY_ARTIFACT_BYTES,
+    MAX_SUBJECT_KEY_ARTIFACT_ENTRIES,
 };
 
 const LOCK_NAME: &str = "pigloros.subject-encryptor.v1.lock";
@@ -173,16 +175,26 @@ fn open_locked_file(directory: &OwnedFd, name: &str, flags: OFlags) -> io::Resul
         .and_then(|file| lock_file(directory, name, &file).map(|()| file))
 }
 
-fn lock_file(directory: &OwnedFd, name: &str, file: &OwnedFd) -> io::Result<()> {
+fn private_regular(stat: &Stat) -> bool {
+    private_metadata(stat, FileType::RegularFile, 0o600) && stat.st_nlink == 1
+}
+
+fn lock_file<P: Arg>(directory: &OwnedFd, name: P, file: &OwnedFd) -> io::Result<()> {
     fs::fstat(file)
-        .and_then(|stat| {
-            enforce(private_metadata(&stat, FileType::RegularFile, 0o600) && stat.st_nlink == 1)
-        })
-        .and_then(|()| fs::flock(file, FlockOperation::NonBlockingLockExclusive))
+        .and_then(|stat| enforce(private_regular(&stat)))
+        .and_then(|()| lock_private(directory, name, file))
+}
+
+fn lock_private<P: Arg>(directory: &OwnedFd, name: P, file: &OwnedFd) -> io::Result<()> {
+    fs::flock(file, FlockOperation::NonBlockingLockExclusive)
         .and_then(|()| validate_file_identity(directory, name, file))
 }
 
-fn validate_file_identity(directory: &OwnedFd, name: &str, file: &impl AsFd) -> io::Result<()> {
+fn validate_file_identity<P: Arg>(
+    directory: &OwnedFd,
+    name: P,
+    file: &impl AsFd,
+) -> io::Result<()> {
     fs::fstat(file).and_then(|descriptor| {
         fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
             .and_then(|path| enforce(same_file(&descriptor, &path)))

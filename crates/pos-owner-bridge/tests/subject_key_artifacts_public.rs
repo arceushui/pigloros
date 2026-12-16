@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use pos_owner_bridge::encryptor_lock::linux::{
     SubjectEncryptorLock, SubjectKeyArtifactContent, SubjectKeyArtifactEntry,
-    SubjectKeyArtifactKind, SubjectKeyArtifactName, SubjectKeyArtifactSlot,
-    MAX_SUBJECT_KEY_ARTIFACT_BYTES, MAX_SUBJECT_KEY_ARTIFACT_ENTRIES,
+    SubjectKeyArtifactKind, SubjectKeyArtifactName, MAX_SUBJECT_KEY_ARTIFACT_BYTES,
+    MAX_SUBJECT_KEY_ARTIFACT_ENTRIES,
 };
 use pos_owner_bridge::{BridgeError, UnavailableCode};
 use rustix::fs::{flock, FlockOperation};
@@ -492,10 +492,10 @@ fn a_begun_deletion_reports_the_inventory_identity_before_it_unlinks() -> TestRe
     let wrap = wrap()?;
     guard.stage_subject_key_artifact(&wrap, b"wrap bytes")?;
     let metadata = fs::metadata(directory.join(wrap.canonical()))?;
-    let deletion = guard.begin_subject_key_artifact_deletion(&owner, &wrap)?;
+    let deletion = guard.begin_subject_key_artifact_deletion(&owner, &wrap, &[])?;
     let observations = deletion.observations();
     assert_eq!(observations.len(), 1);
-    assert_eq!(observations[0].slot, SubjectKeyArtifactSlot::Canonical);
+    assert_eq!(observations[0].name, wrap.canonical().into_bytes());
     assert_eq!(observations[0].file_id, [metadata.dev(), metadata.ino()]);
     assert_eq!(entry_names(&guard)?, [wrap.canonical().into_bytes()]);
     deletion.finish()?;

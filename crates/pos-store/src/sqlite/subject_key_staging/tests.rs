@@ -13,9 +13,9 @@ use pos_core::{
 use rusqlite::{params, types::Value, Connection};
 
 use super::{
-    sealed, PendingKeyDestructionsV1, SubjectKeyLifecycleV1 as Lifecycle,
-    SubjectKeyStagingIdentityV1, SubjectKeyStagingRecordV1, MAX_STAGING_RECORDS, OUTCOME_UNKNOWN,
-    OWNER_SIGNING_OWNER_ID, OWNER_SIGNING_ROLE, REFUSED,
+    sealed, SubjectKeyLifecycleV1 as Lifecycle, SubjectKeyStagingIdentityV1,
+    SubjectKeyStagingRecordV1, MAX_STAGING_RECORDS, OUTCOME_UNKNOWN, OWNER_SIGNING_OWNER_ID,
+    OWNER_SIGNING_ROLE, REFUSED,
 };
 use crate::sqlite::{SqliteStore, FAIL_BEGIN_IMMEDIATE};
 
@@ -1077,13 +1077,6 @@ fn destroying_a_subject_key_leaves_a_tombstone_and_keeps_the_other_epochs() -> T
     Ok(())
 }
 
-fn none_pending() -> PendingKeyDestructionsV1 {
-    PendingKeyDestructionsV1 {
-        subject_keys: Vec::new(),
-        signing_keys: Vec::new(),
-    }
-}
-
 /// The verification key a registration of `identity` carries.
 fn public_of(identity: KeyIdentityV1, seed: u8) -> Option<PublicKey> {
     identity
@@ -1123,11 +1116,11 @@ fn key_identity(owner_id: &str, role: KeyRoleV1, epoch: u64) -> IdentityResult {
 #[test]
 fn startup_destruction_recovery_lists_every_pending_subject_key() -> TestResult {
     let mut store = registry_store()?;
-    assert_eq!(store.pending_subject_key_destructions()?, none_pending());
+    assert_eq!(store.pending_subject_key_destructions()?, Vec::new());
     register_directly(&mut store, &owner(1), 1, 41)?;
     register_directly(&mut store, &owner(1), 2, 42)?;
     register_directly(&mut store, &owner(2), 1, 43)?;
-    assert_eq!(store.pending_subject_key_destructions()?, none_pending());
+    assert_eq!(store.pending_subject_key_destructions()?, Vec::new());
 
     // A pending request of another owner and role is neither kind.
     pend(
@@ -1135,36 +1128,18 @@ fn startup_destruction_recovery_lists_every_pending_subject_key() -> TestResult 
         key_identity("recipient-a", KeyRoleV1::ExportRecipientEncryption, 1)?,
         44,
     )?;
-    assert_eq!(store.pending_subject_key_destructions()?, none_pending());
+    assert_eq!(store.pending_subject_key_destructions()?, Vec::new());
 
     let first = begin_destruction(&mut store, &owner(1), 2, 42)?;
     let second = begin_destruction(&mut store, &owner(2), 1, 43)?;
     let mut pending = store.pending_subject_key_destructions()?;
-    pending
-        .subject_keys
-        .sort_by_key(|request| request.identity.owner_id.as_str().to_owned());
-    assert_eq!(
-        pending,
-        PendingKeyDestructionsV1 {
-            subject_keys: vec![first, second],
-            signing_keys: Vec::new(),
-        }
-    );
+    pending.sort_by_key(|request| request.identity.owner_id.as_str().to_owned());
+    assert_eq!(pending, vec![first, second]);
     Ok(())
 }
 
 fn owner_signing(epoch: u64) -> IdentityResult {
     key_identity(OWNER_SIGNING_OWNER_ID, OWNER_SIGNING_ROLE, epoch)
-}
-
-fn request_of(identity: KeyIdentityV1, seed: u8) -> KeyDestructionRequestV1 {
-    KeyDestructionRequestV1::new(identity, digest(seed), digest(200))
-}
-
-fn sorted_signing(store: &SqliteStore) -> Result<Vec<KeyDestructionRequestV1>, CoreError> {
-    let mut keys = store.pending_subject_key_destructions()?.signing_keys;
-    keys.sort_by_key(|request| request.identity.epoch);
-    Ok(keys)
 }
 
 #[test]
@@ -1174,86 +1149,24 @@ fn the_owner_signing_identity_is_the_fixed_adr_137_pair() {
 }
 
 #[test]
-fn no_pending_owner_signing_request_lists_nothing() -> TestResult {
+fn a_pending_request_of_another_identity_with_the_signing_pair_is_never_listed() -> TestResult {
     let mut store = registry_store()?;
-    assert!(sorted_signing(&store)?.is_empty());
     register_identity(&mut store, owner_signing(1)?, 50)?;
-    assert!(sorted_signing(&store)?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn every_epoch_of_the_owner_signing_identity_is_listed() -> TestResult {
-    let mut store = registry_store()?;
-    pend(&mut store, owner_signing(1)?, 51)?;
-    pend(&mut store, owner_signing(2)?, 52)?;
-    pend(&mut store, owner_signing(3)?, 53)?;
-    assert_eq!(
-        sorted_signing(&store)?,
-        vec![
-            request_of(owner_signing(1)?, 51),
-            request_of(owner_signing(2)?, 52),
-            request_of(owner_signing(3)?, 53),
-        ]
-    );
-    Ok(())
-}
-
-#[test]
-fn another_owner_id_with_the_signing_role_is_excluded() -> TestResult {
-    let mut store = registry_store()?;
-    pend(&mut store, owner_signing(1)?, 51)?;
+    pend(&mut store, owner_signing(2)?, 51)?;
     pend(
         &mut store,
-        key_identity("bundle-signer", OWNER_SIGNING_ROLE, 2)?,
-        52,
-    )?;
-    assert_eq!(
-        sorted_signing(&store)?,
-        vec![request_of(owner_signing(1)?, 51)]
-    );
-    Ok(())
-}
-
-#[test]
-fn the_owner_id_with_another_role_is_excluded() -> TestResult {
-    let mut store = registry_store()?;
-    pend(&mut store, owner_signing(1)?, 51)?;
-    pend(
-        &mut store,
-        key_identity(OWNER_SIGNING_OWNER_ID, KeyRoleV1::PluginReleaseSigning, 2)?,
+        key_identity("bundle-signer", OWNER_SIGNING_ROLE, 3)?,
         52,
     )?;
     pend(
         &mut store,
-        key_identity(
-            OWNER_SIGNING_OWNER_ID,
-            KeyRoleV1::ExportRecipientEncryption,
-            3,
-        )?,
+        key_identity(OWNER_SIGNING_OWNER_ID, KeyRoleV1::PluginReleaseSigning, 4)?,
         53,
     )?;
-    assert_eq!(
-        sorted_signing(&store)?,
-        vec![request_of(owner_signing(1)?, 51)]
-    );
-    Ok(())
-}
-
-#[test]
-fn both_groups_are_listed_together_and_independently() -> TestResult {
-    let mut store = registry_store()?;
-    pend(&mut store, owner_signing(1)?, 51)?;
-    pend(
-        &mut store,
-        key_identity("bundle-signer", OWNER_SIGNING_ROLE, 2)?,
-        52,
-    )?;
+    assert_eq!(store.pending_subject_key_destructions()?, Vec::new());
     register_directly(&mut store, &owner(3), 1, 61)?;
     let subject = begin_destruction(&mut store, &owner(3), 1, 61)?;
-    let both = store.pending_subject_key_destructions()?;
-    assert_eq!(both.subject_keys, vec![subject]);
-    assert_eq!(both.signing_keys, vec![request_of(owner_signing(1)?, 51)]);
+    assert_eq!(store.pending_subject_key_destructions()?, vec![subject]);
     Ok(())
 }
 
@@ -1274,7 +1187,7 @@ fn staging_operations_compose_inside_an_outer_transaction_and_roll_back() -> Tes
         digest(1)
     );
     assert_eq!(store.read_subject_key_staging_records()?.len(), 1);
-    assert_eq!(store.pending_subject_key_destructions()?, none_pending());
+    assert_eq!(store.pending_subject_key_destructions()?, Vec::new());
     assert!(
         !store.conn.is_autocommit(),
         "the caller's transaction is untouched"
@@ -1419,7 +1332,7 @@ fn a_failed_transaction_start_refuses_every_write_with_a_fixed_message() -> Test
     }
     assert_eq!(staged?.len(), 1);
     assert_eq!(lifecycle?, Lifecycle::Absent);
-    assert_eq!(pending?, none_pending());
+    assert_eq!(pending?, Vec::new());
     assert_eq!(rows(&store.conn)?, vec![row_of(&owner(1), 1, &STORE)]);
     Ok(())
 }
@@ -1477,10 +1390,7 @@ fn a_stale_inventory_data_version_refuses_every_read() -> TestResult {
         store.registered_subject_root_material_digest(&owner(3), 1)?,
         digest(10)
     );
-    assert_eq!(
-        store.pending_subject_key_destructions()?.subject_keys.len(),
-        1
-    );
+    assert_eq!(store.pending_subject_key_destructions()?.len(), 1);
     assert_eq!(store.read_subject_key_staging_records()?.len(), 1);
 
     Connection::open(path)?.execute_batch("CREATE TABLE other_writer (value INTEGER)")?;
