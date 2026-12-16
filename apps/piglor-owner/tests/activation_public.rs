@@ -125,6 +125,7 @@ fn the_six_commands_run_the_activation_lifecycle() -> TestResult {
     let (code, env) = plain(&fixture, "enroll");
     assert_eq!(code, 1);
     refused(&env, CliError::AlreadyEnrolled);
+    assert_eq!(env.stderr, b"error: already enrolled\n");
 
     assert_eq!(write_field(&fixture, &WEIGHTS), 0);
     let (code, env) = read_field(&fixture);
@@ -159,7 +160,6 @@ fn the_six_commands_run_the_activation_lifecycle() -> TestResult {
 
     let (code, env) = read_field(&fixture);
     assert_eq!(code, 1);
-    assert!(env.stdout.is_empty());
-    assert!(!env.stderr.is_empty());
+    refused(&env, CliError::ReadRefused);
     Ok(())
 }
