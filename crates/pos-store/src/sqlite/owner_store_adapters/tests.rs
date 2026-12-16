@@ -563,6 +563,74 @@ fn pending_destructions_list_the_registry_requests() -> TestResult {
 }
 
 #[test]
+fn the_destroy_marking_marks_the_owners_keys_in_the_guarded_transaction() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let requests = store.guarded(|binding| begin_subject_destructions(binding, &owner(2)))??;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].identity, subject_identity(2, 1)?);
+    assert_eq!(requests[0].expected_material_digest, digest(8));
+    let pending = store.guarded(pending_key_destructions)??;
+    assert_eq!(pending.subject_keys.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_refused_destroy_marking_or_guarded_operation_marks_nothing() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    assert_refused(&store.guarded(|binding| begin_subject_destructions(binding, &owner(9)))?);
+    let rolled_back: Result<(), &str> = store.guarded(|binding| {
+        begin_subject_destructions(binding, &owner(2)).map_err(|_| "refused")?;
+        Err("undo")
+    })?;
+    assert_eq!(rolled_back, Err("undo"));
+    let pending = store.guarded(pending_key_destructions)??;
+    assert_eq!(pending.subject_keys.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn the_destroy_fence_read_passes_a_valid_row_and_refuses_the_rest() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let timeline = TimelineId::new();
+    let insert = "INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
+         VALUES (?1, ?2, ?3)";
+    let readings = store.guarded(|binding| {
+        let none = require_destroy_fence_readable(binding, timeline);
+        binding.store().conn.execute(
+            insert,
+            rusqlite::params![timeline.to_string(), [4_u8; 32].as_slice(), 3],
+        )?;
+        let valid = require_destroy_fence_readable(binding, timeline);
+        binding
+            .store()
+            .conn
+            .execute_batch("PRAGMA ignore_check_constraints = ON")?;
+        let other = TimelineId::new();
+        binding.store().conn.execute(
+            insert,
+            rusqlite::params![other.to_string(), [5_u8; 32].as_slice(), 0],
+        )?;
+        let malformed = require_destroy_fence_readable(binding, other);
+        binding
+            .store()
+            .conn
+            .execute_batch("DROP TABLE erasure_fence_rows")?;
+        let unreadable = require_destroy_fence_readable(binding, timeline);
+        Ok::<_, rusqlite::Error>((none, valid, malformed, unreadable))
+    })??;
+    assert_eq!(
+        readings,
+        (
+            Ok(()),
+            Ok(()),
+            Err(ErasureFenceRefusalV1::Malformed),
+            Err(ErasureFenceRefusalV1::Unreadable)
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn deletion_receipts_are_recorded_confirmed_and_finalized_in_guarded_transactions() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let request = KeyDestructionRequestV1::new(subject_identity(1, 1)?, digest(9), digest(200));
