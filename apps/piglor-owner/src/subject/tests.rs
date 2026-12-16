@@ -1,4 +1,4 @@
-use pos_core::EntityId;
+use pos_core::{deletion_receipt, EntityId, Hash, KeyDestructionRequestV1, KeyRegistrationV1};
 
 use super::*;
 use crate::command::Command;
@@ -49,6 +49,184 @@ fn enrollment_registers_the_signing_key_for_the_reader_and_the_signer() -> TestR
         signer(session, fixture.subject).map(|signer| signer.epoch)
     });
     assert_eq!(signing, Ok(1));
+    Ok(())
+}
+
+const ROLE: KeyRoleV1 = KeyRoleV1::SubjectDataEncryption;
+
+fn owner() -> TestResult<OwnerIdV1> {
+    Ok(OwnerIdV1::new(subject_owner_id(EntityId::new())?)?)
+}
+
+fn request_of(owner: OwnerIdV1, epoch: u8) -> KeyDestructionRequestV1 {
+    KeyDestructionRequestV1::new(
+        KeyIdentityV1::new(owner, ROLE, u64::from(epoch)),
+        Hash::from_bytes([epoch; 32]),
+        Hash::from_bytes([9; 32]),
+    )
+}
+
+fn registry_of(owner: OwnerIdV1, epochs: &[u8]) -> TestResult<KeyRegistryStateV1> {
+    let mut registry = KeyRegistryStateV1::new();
+    for epoch in epochs {
+        let request = request_of(owner, *epoch);
+        registry.register_key(KeyRegistrationV1::new(
+            request.identity,
+            request.expected_material_digest,
+            None,
+        ))?;
+    }
+    Ok(registry)
+}
+
+fn destroy(
+    registry: &mut KeyRegistryStateV1,
+    owner: OwnerIdV1,
+    begun: &[u8],
+    finished: &[u8],
+) -> TestResult {
+    for epoch in begun {
+        registry.begin_key_destruction(request_of(owner, *epoch))?;
+    }
+    for epoch in finished {
+        let request = request_of(owner, *epoch);
+        registry.complete_key_destruction(request, deletion_receipt(&request))?;
+    }
+    Ok(())
+}
+
+fn standing_after(epochs: &[u8], begun: &[u8], finished: &[u8]) -> TestResult<Standing> {
+    let owner = owner()?;
+    let mut registry = registry_of(owner, epochs)?;
+    destroy(&mut registry, owner, begun, finished)?;
+    Ok(Standing::of(&registry, &owner))
+}
+
+const fn standing_of(active: bool, retained: bool, pending: bool) -> Standing {
+    Standing {
+        active,
+        retained,
+        pending,
+    }
+}
+
+#[test]
+fn a_registry_without_keys_has_no_standing() -> TestResult {
+    let standing = standing_after(&[], &[], &[])?;
+    assert_eq!(standing, Standing::default());
+    Ok(())
+}
+
+#[test]
+fn an_active_key_alone_is_active_only() -> TestResult {
+    let standing = standing_after(&[1], &[], &[])?;
+    assert_eq!(standing, standing_of(true, false, false));
+    Ok(())
+}
+
+#[test]
+fn an_older_live_key_beside_the_active_one_is_retained() -> TestResult {
+    let standing = standing_after(&[1, 2], &[], &[])?;
+    assert_eq!(standing, standing_of(true, true, false));
+    Ok(())
+}
+
+#[test]
+fn a_pending_key_alone_is_pending_only() -> TestResult {
+    let standing = standing_after(&[1], &[1], &[])?;
+    assert_eq!(standing, standing_of(false, false, true));
+    Ok(())
+}
+
+#[test]
+fn a_pending_key_beside_the_active_one_is_not_retained() -> TestResult {
+    let standing = standing_after(&[1, 2], &[1], &[])?;
+    assert_eq!(standing, standing_of(true, false, true));
+    Ok(())
+}
+
+#[test]
+fn a_retained_key_remains_when_the_active_one_is_destroyed() -> TestResult {
+    let standing = standing_after(&[1, 2], &[2], &[2])?;
+    assert_eq!(standing, standing_of(false, true, false));
+    Ok(())
+}
+
+#[test]
+fn a_retained_key_and_a_pending_one_are_both_reported() -> TestResult {
+    let standing = standing_after(&[1, 2, 3], &[3, 2], &[])?;
+    assert_eq!(standing, standing_of(false, true, true));
+    Ok(())
+}
+
+#[test]
+fn destroyed_keys_leave_no_standing() -> TestResult {
+    let standing = standing_after(&[1, 2], &[1, 2], &[1, 2])?;
+    assert_eq!(standing, Standing::default());
+    Ok(())
+}
+
+#[test]
+fn another_owners_keys_are_not_counted() -> TestResult {
+    let registry = registry_of(owner()?, &[1, 2])?;
+    assert_eq!(Standing::of(&registry, &owner()?), Standing::default());
+    Ok(())
+}
+
+const ENROLLED: Result<(), CliError> = Err(CliError::AlreadyEnrolled);
+const RETRY: Result<(), CliError> = Err(CliError::DestructionRetryLater);
+const NOT_ENROLLED: Result<(), CliError> = Err(CliError::NotEnrolled);
+
+fn first(active: bool, retained: bool, pending: bool) -> Result<(), CliError> {
+    standing_of(active, retained, pending).require_first_enrollment()
+}
+
+fn rotatable(active: bool, retained: bool, pending: bool) -> Result<(), CliError> {
+    standing_of(active, retained, pending).require_active()
+}
+
+#[test]
+fn enrollment_needs_a_subject_with_no_active_retained_or_pending_key() {
+    assert_eq!(first(false, false, false), Ok(()));
+    assert_eq!(first(true, false, false), ENROLLED);
+    assert_eq!(first(false, true, false), ENROLLED);
+    assert_eq!(first(true, true, true), ENROLLED);
+    assert_eq!(first(false, true, true), ENROLLED);
+    assert_eq!(first(false, false, true), RETRY);
+}
+
+#[test]
+fn rotation_needs_an_active_key() {
+    assert_eq!(rotatable(true, false, false), Ok(()));
+    assert_eq!(rotatable(true, true, true), Ok(()));
+    assert_eq!(rotatable(false, false, false), NOT_ENROLLED);
+    assert_eq!(rotatable(false, true, false), NOT_ENROLLED);
+    assert_eq!(rotatable(false, false, true), RETRY);
+    assert_eq!(rotatable(false, true, true), RETRY);
+}
+
+#[test]
+fn destruction_needs_a_subject_with_an_active_retained_or_pending_key() {
+    let live = |active, retained, pending| standing_of(active, retained, pending).require_live();
+    assert_eq!(live(true, false, false), Ok(()));
+    assert_eq!(live(false, true, false), Ok(()));
+    assert_eq!(live(false, false, true), Ok(()));
+    assert_eq!(live(true, true, true), Ok(()));
+    assert_eq!(live(false, false, false), NOT_ENROLLED);
+}
+
+#[test]
+fn the_active_epoch_is_the_registered_active_data_key() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let request = fixture.request(Command::Rotate, None);
+    let found = Session::with(&mut fixture.env(), &request, |_, session| {
+        active_epoch(session, fixture.subject)
+    });
+    assert_eq!(found, Ok(1));
+    let stranger = Session::with(&mut fixture.env(), &request, |_, session| {
+        active_epoch(session, EntityId::new())
+    });
+    assert_eq!(stranger, Err(CliError::RegistryRefused));
     Ok(())
 }
 

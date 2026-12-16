@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(any(test, feature = "test-support"))]
 //! Receipt, key-staging and lease-fence operations over the qualified owner
 //! store.
 //!
@@ -21,7 +21,10 @@ use pos_core::{
     KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyRegistrationOutcomeV1, PublicKey,
 };
 
-use super::erasure_fence_rows::{require_erasure_fence_table_readable, ErasureFenceRefusalV1};
+use super::erasure_fence_rows::{
+    require_erasure_fence_rows_readable, require_erasure_fence_table_readable,
+    ErasureFenceRefusalV1,
+};
 use super::gateway_consent_lease::{
     require_current_consent_lease_generation, GatewayConsentLeaseErrorV1,
 };
@@ -336,6 +339,79 @@ pub fn key_lifecycle(
     epoch: u64,
 ) -> Result<SubjectKeyLifecycleV1, CoreError> {
     binding.store().subject_key_lifecycle(owner_id, epoch)
+}
+
+/// Whether the owner holds a subject key that is active, retained or pending
+/// destruction.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner, an absent
+/// registry or a failed read.
+pub fn subject_holds_live_key(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+) -> Result<bool, CoreError> {
+    binding.store().subject_holds_live_key(owner_id)
+}
+
+/// Destroy the owner's live subject key at `epoch` inside the guarded
+/// transaction.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner or a key that is
+/// not live, and with the registry's refusal of the destruction steps.
+pub fn destroy_subject_key(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+    epoch: u64,
+) -> Result<(), CoreError> {
+    binding.store().destroy_subject_key(owner_id, epoch)
+}
+
+/// The epoch of the owner's active subject key, if it has one.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner, an absent
+/// registry or a failed read.
+pub fn subject_active_epoch(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+) -> Result<Option<u64>, CoreError> {
+    binding.store().subject_active_epoch(owner_id)
+}
+
+/// The fixed storage message of a destroy marking that found a pending request
+/// recorded under another authorization.
+pub const DESTROY_AUTHORIZATION_CONFLICT: &str =
+    "subject key destruction is pending under another authorization";
+
+/// Move every live subject key of the owner to `DestructionPending` inside the
+/// guarded transaction, and return the request of each in ascending epoch
+/// order.
+///
+/// # Errors
+/// Fails closed with the staging refusal for an invalid owner, an owner with
+/// no live key, an absent registry or a failed write, and with
+/// [`DESTROY_AUTHORIZATION_CONFLICT`] for a pending request of another
+/// authorization.
+pub fn begin_subject_destructions(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    owner_id: &str,
+) -> Result<Vec<KeyDestructionRequestV1>, CoreError> {
+    binding.store().begin_subject_key_destructions(owner_id)
+}
+
+/// Require that the B6 fence rows of `timeline` can be read, whatever
+/// well-formed row they hold.
+///
+/// # Errors
+/// Returns `Unreadable` when the rows cannot be read and `Malformed` when a
+/// row does not parse.
+pub fn require_destroy_fence_readable(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    timeline: TimelineId,
+) -> Result<(), ErasureFenceRefusalV1> {
+    require_erasure_fence_rows_readable(&binding.store().conn, timeline)
 }
 
 /// The root fingerprint of a registered, live subject key.

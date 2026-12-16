@@ -7,8 +7,6 @@
 
 use std::error::Error;
 use std::fs;
-use std::io::Cursor;
-use std::path::PathBuf;
 
 use pos_conformance::{
     ExecutionModeV1, NonInterferenceExecutionArtifactV1, NonInterferenceFixturePairV1,
@@ -456,6 +454,8 @@ fn publish_non_interference_report_is_content_addressed_and_immutable() -> TestR
 #[cfg(all(feature = "test-support", target_os = "linux"))]
 mod linux_subject_dispatch {
     use std::collections::BTreeMap;
+    use std::io::Cursor;
+    use std::path::PathBuf;
 
     use pos_experiment::non_interference_harness::fixture_evidence::non_interference_fixture_executor_key_v1;
     use pos_experiment::non_interference_harness::{

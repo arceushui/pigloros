@@ -64,11 +64,18 @@ pub enum CliError {
     DestructionRetryLater,
     /// The typed confirmation is not the subject ID.
     ConfirmationMismatch,
+    /// The subject already has an active or retained data key.
+    AlreadyEnrolled,
+    /// A data key of the subject ended in a definite destruction failure.
+    DestructionFailed,
+    /// A data key of the subject is pending destruction under another
+    /// authorization.
+    DestructionConflict,
 }
 
 impl CliError {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 31] = [
         Self::MissingCommand,
         Self::UnknownCommand,
         Self::MissingArgument,
@@ -97,10 +104,13 @@ impl CliError {
         Self::NotEnrolled,
         Self::DestructionRetryLater,
         Self::ConfirmationMismatch,
+        Self::AlreadyEnrolled,
+        Self::DestructionFailed,
+        Self::DestructionConflict,
     ];
 
     /// The fixed text of each kind, in declaration order.
-    const TEXTS: [&str; 28] = [
+    const TEXTS: [&str; 31] = [
         "missing command",
         "unknown command",
         "missing argument",
@@ -129,6 +139,9 @@ impl CliError {
         "not enrolled",
         "destruction pending, retry later",
         "confirmation mismatch",
+        "already enrolled",
+        "destruction failed",
+        "destruction pending under another authorization",
     ];
 
     /// The fixed text after `error: `.
@@ -240,6 +253,9 @@ mod tests {
             CliError::NotEnrolled => (25, 1),
             CliError::DestructionRetryLater => (26, 1),
             CliError::ConfirmationMismatch => (27, 1),
+            CliError::AlreadyEnrolled => (28, 1),
+            CliError::DestructionFailed => (29, 1),
+            CliError::DestructionConflict => (30, 1),
         }
     }
 
@@ -299,6 +315,9 @@ mod tests {
             "not enrolled",
             "destruction pending, retry later",
             "confirmation mismatch",
+            "already enrolled",
+            "destruction failed",
+            "destruction pending under another authorization",
         ];
         for (kind, text) in CliError::ALL.iter().zip(expected_texts) {
             assert_eq!(kind.text(), text);
@@ -307,7 +326,7 @@ mod tests {
 
     #[test]
     fn all_lists_every_kind_once_in_order() {
-        assert_eq!(CliError::ALL.len(), 28);
+        assert_eq!(CliError::ALL.len(), 31);
         for (position, kind) in CliError::ALL.iter().enumerate() {
             assert_eq!(expected(*kind).0, position);
             assert_eq!(*kind as usize, position);
@@ -366,6 +385,12 @@ mod tests {
     fn owner_port_refusals_are_registry_refusals_and_every_other_failure_a_ceremony_failure() {
         assert_eq!(
             CliError::from(BridgeError::Owner(OwnerError::new(OwnerErrorKind::Wrap))),
+            CliError::RegistryRefused
+        );
+        assert_eq!(
+            CliError::from(BridgeError::Owner(OwnerError::new(
+                OwnerErrorKind::Registry
+            ))),
             CliError::RegistryRefused
         );
         assert_eq!(

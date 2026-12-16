@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(any(test, feature = "test-support"))]
 //! ADR-137 P1, P3, P3a and P5 durable key staging, plus the D4 enumeration.
 //!
 //! Enrolling a subject key stages an attempt in the bound store before any
@@ -45,12 +45,14 @@
 //! context and leave the attempt to P5 at the next start.
 
 use pos_core::{
-    error::CoreError, ids::TimelineId, EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1,
-    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, RESERVED_OWNER_PROCESS_OWNER_ID,
+    deletion_receipt, error::CoreError, ids::TimelineId, EventStore, Hash, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
+    RESERVED_OWNER_PROCESS_OWNER_ID,
 };
 use rusqlite::{params, Connection, TransactionState, MAIN_DB};
 
 use super::erasure_fence_rows::require_no_erasure_fence_rows;
+use super::owner_store_adapters::DESTROY_AUTHORIZATION_CONFLICT;
 use super::{
     begin_immediate_scope, finish_immediate_scope, sqlite_schema_ddl, SqliteSchemaColumn,
     SqliteSchemaTable, SqliteStore,
@@ -212,14 +214,25 @@ fn refusal() -> CoreError {
 
 /// Replace the text of any error with a fixed one.
 ///
-/// An unknown commit outcome stays unknown. Every other error, including a
-/// typed one, becomes the fixed refusal, so no `SQLite` text escapes.
+/// An unknown commit outcome stays unknown, and the destroy authorization
+/// conflict keeps its own fixed message. Every other error, including a typed
+/// one, becomes the fixed refusal, so no `SQLite` text escapes.
 fn sealed(error: &CoreError) -> CoreError {
     match error {
         CoreError::StorageOutcomeUnknown(_) => {
             CoreError::StorageOutcomeUnknown(OUTCOME_UNKNOWN.to_owned())
         }
-        _ => refusal(),
+        _ => conflict_or_refusal(error),
+    }
+}
+
+/// The destroy authorization conflict as itself, any other error as the
+/// fixed refusal.
+fn conflict_or_refusal(error: &CoreError) -> CoreError {
+    if matches!(error, CoreError::Storage(message) if message == DESTROY_AUTHORIZATION_CONFLICT) {
+        CoreError::Storage(DESTROY_AUTHORIZATION_CONFLICT.to_owned())
+    } else {
+        refusal()
     }
 }
 
@@ -306,6 +319,16 @@ fn lifecycle_in(registry: &KeyRegistryStateV1, identity: KeyIdentityV1) -> Subje
                 )
             }
         })
+}
+
+/// Whether `registry` holds a `SubjectDataEncryption` key of `owner` whose
+/// material is not destroyed.
+fn holds_live_key(registry: &KeyRegistryStateV1, owner: OwnerIdV1) -> bool {
+    registry.key_records().any(|record| {
+        record.identity.owner_id == owner
+            && record.identity.role == KeyRoleV1::SubjectDataEncryption
+            && record.private_material_digest.is_some()
+    })
 }
 
 type RawRowV1 = (String, i64, Vec<u8>, String);
@@ -856,6 +879,68 @@ impl SqliteStore {
             })
     }
 
+    /// Whether `owner_id` holds a `SubjectDataEncryption` key that is not
+    /// destroyed: active, retained or pending destruction.
+    ///
+    /// One read of the registry, inside a read snapshot (or the caller's
+    /// active shared-store transaction), so a caller in the registration
+    /// transaction sees the same registry that the registration writes.
+    ///
+    /// # Errors
+    /// Fails closed, with a fixed message, for an `owner_id` that is not a
+    /// subject owner, an absent or unreadable registry, and a stale inventory
+    /// data version.
+    pub fn subject_holds_live_key(&self, owner_id: &str) -> Result<bool, CoreError> {
+        subject_owner(owner_id).and_then(|owner| {
+            self.read_snapshot(|store| {
+                store
+                    .available_subject_registry()
+                    .map(|registry| holds_live_key(&registry, owner))
+            })
+        })
+    }
+
+    /// Destroy the live `SubjectDataEncryption` key `(owner_id, epoch)`: begin
+    /// its destruction and complete it in the same transaction, so that its
+    /// registry record becomes a tombstone.
+    ///
+    /// # Errors
+    /// Fails closed, with a fixed message, for an `owner_id` that is not a
+    /// subject owner, a key that is not live, and every refusal of the
+    /// registry's destruction steps.
+    pub fn destroy_subject_key(&mut self, owner_id: &str, epoch: u64) -> Result<(), CoreError> {
+        subject_owner(owner_id).and_then(|owner| {
+            let digest = self.registered_subject_root_material_digest(owner_id, epoch)?;
+            let request = KeyDestructionRequestV1::new(identity_of(owner, epoch), digest, digest);
+            self.begin_key_registry_destruction(request).and_then(|_| {
+                self.complete_key_registry_destruction(request, deletion_receipt(&request))
+                    .map(drop)
+            })
+        })
+    }
+
+    /// The epoch of the active `SubjectDataEncryption` key of `owner_id`, or
+    /// `None` when the owner has no active key.
+    ///
+    /// One read of the registry, inside a read snapshot (or the caller's
+    /// active shared-store transaction).
+    ///
+    /// # Errors
+    /// Fails closed, with a fixed message, for an `owner_id` that is not a
+    /// subject owner, an absent or unreadable registry, and a stale inventory
+    /// data version.
+    pub fn subject_active_epoch(&self, owner_id: &str) -> Result<Option<u64>, CoreError> {
+        subject_owner(owner_id).and_then(|owner| {
+            self.read_snapshot(|store| {
+                store.available_subject_registry().map(|registry| {
+                    registry
+                        .active_key(&owner, KeyRoleV1::SubjectDataEncryption)
+                        .map(|record| record.identity.epoch)
+                })
+            })
+        })
+    }
+
     /// The root fingerprint of the exact live registry identity (ADR-097
     /// section 5 unlock).
     ///
@@ -915,6 +1000,7 @@ impl SqliteStore {
     }
 }
 
+mod destroy;
 mod owner_signing;
 
 #[cfg(test)]

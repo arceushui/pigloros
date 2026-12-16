@@ -10,12 +10,14 @@ use pos_owner_bridge_codec::SubjectId;
 
 use crate::enrollment::OwnerEnrollmentAdapter;
 use crate::root::OwnerRootSeamsV1;
-use crate::stores::QualifiedOwnerStores;
+use crate::stores::{Enrollment, QualifiedOwnerStores};
 use crate::unlock::{OwnerUnlockAdapter, SubjectKeyringEntry};
 
 /// Enroll `subject` through a ceremony bridge from `bridge`.
 ///
-/// The enrollment is opened first, and `bridge` runs only when it opened.
+/// The enrollment is opened first, and `bridge` runs only when it opened. The
+/// registration refuses inside its own transaction unless the owner's keys
+/// still have the standing that `enrollment` requires.
 ///
 /// # Errors
 /// Returns the refusal of opening the enrollment, of building the bridge or of
@@ -23,6 +25,7 @@ use crate::unlock::{OwnerUnlockAdapter, SubjectKeyringEntry};
 pub fn enroll_subject<H, R, C, S, E>(
     seams: &mut OwnerRootSeamsV1<'_>,
     subject: SubjectId,
+    enrollment: Enrollment,
     random: S,
     bridge: impl FnOnce() -> Result<OwnerBridge<H, R, C>, E>,
 ) -> Result<(), E>
@@ -37,7 +40,7 @@ where
         seams.lock,
         subject,
         None,
-        QualifiedOwnerStores::new(&mut *seams.store),
+        QualifiedOwnerStores::for_enrollment(&mut *seams.store, enrollment),
         random,
     )?;
     let context = adapter.context().clone();

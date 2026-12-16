@@ -318,6 +318,11 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
         // The registry holds subject 1's epoch 1, but subject 3 is unknown.
         assert_eq!(staging_epoch_ceiling(binding, &owner(1), timeline)?, 1);
         assert_eq!(staging_epoch_ceiling(binding, &subject, timeline)?, 0);
+        assert!(subject_holds_live_key(binding, &owner(1))?);
+        assert!(subject_holds_live_key(binding, &owner(2))?);
+        assert!(!subject_holds_live_key(binding, &subject)?);
+        assert_eq!(subject_active_epoch(binding, &owner(2))?, Some(1));
+        assert_eq!(subject_active_epoch(binding, &subject)?, None);
         commit_key_staging_record(binding, &subject, 4, timeline)?;
         assert_eq!(
             staged_ids(&read_key_staging_records(binding)?),
@@ -331,6 +336,8 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
             SubjectKeyLifecycleV1::Absent
         );
         register_staged_key(binding, &subject, 4, timeline, digest(7))?;
+        assert!(subject_holds_live_key(binding, &subject)?);
+        assert_eq!(subject_active_epoch(binding, &subject)?, Some(4));
         assert_eq!(
             key_lifecycle(binding, &subject, 4)?,
             SubjectKeyLifecycleV1::Live(digest(7))
@@ -343,6 +350,16 @@ fn key_staging_runs_the_enrollment_steps_in_guarded_transactions() -> TestResult
     // Registration committed with the guarded transaction.
     store.guarded(|binding| {
         assert_eq!(registered_key_root_digest(binding, &subject, 4)?, digest(7));
+        Ok::<_, CoreError>(())
+    })??;
+    store.guarded(|binding| {
+        destroy_subject_key(binding, &subject, 4)?;
+        assert_eq!(subject_active_epoch(binding, &subject)?, None);
+        assert_eq!(
+            key_lifecycle(binding, &subject, 4)?,
+            SubjectKeyLifecycleV1::Destroyed
+        );
+        assert!(!subject_holds_live_key(binding, &subject)?);
         Ok::<_, CoreError>(())
     })??;
     Ok(())
@@ -526,6 +543,74 @@ fn pending_destructions_list_the_registry_requests() -> TestResult {
             )],
             signing_keys: Vec::new(),
         }
+    );
+    Ok(())
+}
+
+#[test]
+fn the_destroy_marking_marks_the_owners_keys_in_the_guarded_transaction() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let requests = store.guarded(|binding| begin_subject_destructions(binding, &owner(2)))??;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].identity, subject_identity(2, 1)?);
+    assert_eq!(requests[0].expected_material_digest, digest(8));
+    let pending = store.guarded(pending_key_destructions)??;
+    assert_eq!(pending.subject_keys.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_refused_destroy_marking_or_guarded_operation_marks_nothing() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    assert_refused(&store.guarded(|binding| begin_subject_destructions(binding, &owner(9)))?);
+    let rolled_back: Result<(), &str> = store.guarded(|binding| {
+        begin_subject_destructions(binding, &owner(2)).map_err(|_| "refused")?;
+        Err("undo")
+    })?;
+    assert_eq!(rolled_back, Err("undo"));
+    let pending = store.guarded(pending_key_destructions)??;
+    assert_eq!(pending.subject_keys.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn the_destroy_fence_read_passes_a_valid_row_and_refuses_the_rest() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    let timeline = TimelineId::new();
+    let insert = "INSERT INTO erasure_fence_rows (timeline_id, erasure_request_id, lifecycle_code)
+         VALUES (?1, ?2, ?3)";
+    let readings = store.guarded(|binding| {
+        let none = require_destroy_fence_readable(binding, timeline);
+        binding.store().conn.execute(
+            insert,
+            rusqlite::params![timeline.to_string(), [4_u8; 32].as_slice(), 3],
+        )?;
+        let valid = require_destroy_fence_readable(binding, timeline);
+        binding
+            .store()
+            .conn
+            .execute_batch("PRAGMA ignore_check_constraints = ON")?;
+        let other = TimelineId::new();
+        binding.store().conn.execute(
+            insert,
+            rusqlite::params![other.to_string(), [5_u8; 32].as_slice(), 0],
+        )?;
+        let malformed = require_destroy_fence_readable(binding, other);
+        binding
+            .store()
+            .conn
+            .execute_batch("DROP TABLE erasure_fence_rows")?;
+        let unreadable = require_destroy_fence_readable(binding, timeline);
+        Ok::<_, rusqlite::Error>((none, valid, malformed, unreadable))
+    })??;
+    assert_eq!(
+        readings,
+        (
+            Ok(()),
+            Ok(()),
+            Err(ErasureFenceRefusalV1::Malformed),
+            Err(ErasureFenceRefusalV1::Unreadable)
+        )
     );
     Ok(())
 }

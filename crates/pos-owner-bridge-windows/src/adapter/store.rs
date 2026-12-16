@@ -19,12 +19,11 @@ mod tests;
 pub struct WindowsCleanupStore(Arc<Mutex<Box<dyn CleanupStore + Send>>>);
 
 impl WindowsCleanupStore {
-    /// Open the E17 cleanup store beneath an existing private state root.
+    /// Open the cleanup store beneath an existing private state root.
     ///
     /// The local fixed NTFS profile uses flushed, exclusive pending files,
-    /// no-replace write-through publication and exact readback. Its durability
-    /// claim is conditional on the storage assumptions accepted in ADR-110 E17.
-    /// Clones share the same scan/write provenance and synchronization.
+    /// no-replace write-through publication, and exact readback. Clones share
+    /// the same scan/write provenance and synchronization.
     ///
     /// # Errors
     ///
