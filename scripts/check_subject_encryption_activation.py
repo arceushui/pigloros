@@ -127,17 +127,32 @@ def check_source(
     )
     if not gated and (ACTIVATION_REFERENCE.search(code) or nonfake or hidden_port):
         errors.append("activation constructor or non-fake owner port lacks the E15 file gate")
-    if relative.startswith("apps/") and not (allowed and relative.startswith(PRODUCTION_APP_PREFIX)) and REFERENCE.search(without_test_items(code)):
+    app_exempt = allowed and relative.startswith(PRODUCTION_APP_PREFIX)
+    if relative.startswith("apps/") and not app_exempt and REFERENCE.search(without_test_items(code)):
         errors.append("deployable app names the activation surface outside cfg(test)")
     return [f"{relative}: {error}" for error in errors]
+
+
+def unvisited(relative: str) -> bool:
+    parts = relative.split("/")
+    return (
+        Path(relative).as_posix() != relative
+        or Path(relative).is_absolute()
+        or any(part in ("", ".", "..") for part in parts)
+        or not relative.endswith(".rs")
+        or parts[0] in SKIPPED_PARTS
+    )
 
 
 def allowlist_errors(root: Path, allowlist: tuple[str, ...]) -> list[str]:
     errors = []
     for relative in allowlist:
         path = root / relative
-        if relative.startswith("apps/") and not relative.startswith(PRODUCTION_APP_PREFIX):
-            errors.append(f"{relative}: production allowlist names an app outside {PRODUCTION_APP_PREFIX}")
+        if unvisited(relative):
+            errors.append(f"{relative}: production allowlist entry is not a path the scan visits")
+        elif relative.startswith("apps/") and not relative.startswith(PRODUCTION_APP_PREFIX):
+            outside = f"production allowlist names an app outside {PRODUCTION_APP_PREFIX}"
+            errors.append(f"{relative}: {outside}")
         elif not path.is_file():
             errors.append(f"{relative}: production allowlist entry does not exist")
         elif FILE_GATE.match(strip_comments(path.read_text(encoding="utf-8"))):
@@ -151,7 +166,8 @@ def violations(root: Path, allowlist: tuple[str, ...] = PRODUCTION_ALLOWLIST) ->
         relative = path.relative_to(root)
         if relative.parts[0] in SKIPPED_PARTS:
             continue
-        errors.extend(check_source(relative.as_posix(), path.read_text(encoding="utf-8"), allowlist))
+        text = path.read_text(encoding="utf-8")
+        errors.extend(check_source(relative.as_posix(), text, allowlist))
     return errors
 
 
