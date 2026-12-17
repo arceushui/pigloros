@@ -1,6 +1,3 @@
-//! Candidate construction (ADR-119 section 4.4 step 2): source, re-verification, facts, the
-//! Driver and its host member, and the prepared entry.
-
 use pos_core::trusted_clock::PluginTrustWallSourceV1;
 use pos_core::{
     CompositionPinV1, FallbackSkipReasonV1 as Skip, FallbackSkippedCandidateV1, Hash, PluginId,
@@ -21,14 +18,11 @@ use super::{Context, FallbackCandidateInputV1, FallbackReferenceV1, FallbackRele
 use crate::adapter::{CommunityDriverConfigV1, CommunityDriverV1};
 use crate::member::CommunityMemberV1;
 
-/// The gate admitted a release, but not the IMK1 one: the IMK1 release is not admitted.
 const NOT_ADMITTED: RefusalV1 = RefusalV1 {
     reason: Skip::ReleaseNotCurrent,
     gate: None,
 };
 
-/// Why a candidate was not built: its closed skip reason and, when the trust gate refused the
-/// release, the gate's own refusal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct RefusalV1 {
     pub(super) reason: Skip,
@@ -41,30 +35,19 @@ impl From<Skip> for RefusalV1 {
     }
 }
 
-/// What one candidate is built for.
 struct BuildV1<'a> {
-    /// The DFP1 entry key.
     entry_key: &'a str,
-    /// The declared pin of the implementation to build.
     pin: &'a CompositionPinV1,
-    /// The Plugin the candidate replaces, or `None` for a fresh install at restart.
     replacing: Option<PluginId>,
-    /// Whether to re-check the section 4.1 facts against the entry's primary; the primary
-    /// itself (an owner return, or a restart's effective implementation) is not compared with
-    /// itself.
     verify_facts: bool,
-    /// The Tick of the boundary.
     tick: u64,
 }
 
-/// A built candidate: its prepared entry, which holds its Driver, and its host member, which
-/// holds its handle. Dropping it tears both down.
 pub(super) struct BuiltV1 {
     pub(super) prepared: PreparedRegistrationV1,
     pub(super) member: CommunityMemberV1,
 }
 
-/// The skipped record of `pin`.
 pub(super) fn skip_of(pin: &CompositionPinV1, reason: Skip) -> FallbackSkippedCandidateV1 {
     FallbackSkippedCandidateV1 {
         implementation_digest: pin.implementation().digest(),
@@ -72,8 +55,6 @@ pub(super) fn skip_of(pin: &CompositionPinV1, reason: Skip) -> FallbackSkippedCa
     }
 }
 
-/// Build `pin` for `entry_key` over `context`, replacing `replacing` (`None` at restart), with
-/// the facts re-checked when `verify_facts`.
 pub(super) fn build_in<S, T, W>(
     context: Context<'_, '_, S, T, W>,
     entry_key: &str,
@@ -103,13 +84,6 @@ where
     )
 }
 
-/// Build the candidate `build` names, or the reason it is skipped.
-///
-/// The order is ADR-119 section 4.4 step 2: the release source (`SourceUnavailable`); the
-/// trust gate at a fresh trusted UTC second and the boundary's Tick, which runs
-/// `evaluate_current_release` and must admit exactly the IMK1 release (`ReleaseNotCurrent`,
-/// with the gate's refusal when it refused); the facts (`FactsMismatch`); the Driver, handle
-/// and member (`MemberBuildFailed`); then the dry-run preparation (`PrepareRefused`).
 fn build_candidate<T, W>(
     registry: &PluginRegistry,
     trust: &T,
@@ -131,7 +105,6 @@ where
     prepare(registry, assembled, build).map_err(RefusalV1::from)
 }
 
-/// The facts re-check of `build`, when it asks for one.
 fn verified(
     supply: &dyn FallbackReleaseSupplyV1,
     input: &FallbackCandidateInputV1,
@@ -145,7 +118,6 @@ fn verified(
     verify_facts(reference.as_ref(), input, gated, build)
 }
 
-/// The dry-run preparation of an assembled candidate under its community pin.
 fn prepare(
     registry: &PluginRegistry,
     assembled: AssembledV1,
@@ -174,7 +146,6 @@ fn prepare(
     prepared.map(|prepared| BuiltV1 { prepared, member })
 }
 
-/// Gate the candidate's release once, at a fresh trusted second and the boundary's Tick.
 fn gate<T, W>(
     trust: &T,
     wall: &mut W,
@@ -207,11 +178,6 @@ where
     admitted.then_some(gated).ok_or(NOT_ADMITTED)
 }
 
-/// Re-check rules 1-6 of the candidate against the entry's primary (ADR-119 section 4.4,
-/// "Candidate re-verification").
-///
-/// The admitted release is the one the gate just accepted. Rule 7 is not re-evaluated at the
-/// boundary: the candidate carries the primary's frozen conformance set.
 fn verify_facts(
     reference: Option<&FallbackReferenceV1>,
     input: &FallbackCandidateInputV1,
@@ -239,14 +205,12 @@ fn verify_facts(
     valid.then_some(()).ok_or(Skip::FactsMismatch)
 }
 
-/// A candidate's Driver, its host member and its Plugin.
 struct AssembledV1 {
     driver: CommunityDriverV1,
     member: CommunityMemberV1,
     plugin: Box<dyn pos_core::Plugin>,
 }
 
-/// The candidate's Driver, built from the gated release, its host member, and its Plugin.
 fn assemble(
     input: FallbackCandidateInputV1,
     gated: GatedCommunityReleaseV1,
