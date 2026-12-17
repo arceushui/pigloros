@@ -11,7 +11,8 @@
 //! helpers take only the traits they read. The recorded-graph check takes the
 //! published digest from the Fork's persisted basis, so a resumed run needs no
 //! new dry run. Each engine outcome maps to one [`StepFailureV1`]: `Retry`
-//! repeats the same step, `Restart` starts a new attempt from the guarded read.
+//! always repeats the same step, `Restart` starts a new attempt from the
+//! guarded read, and a pending commit known not to have landed restarts.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
@@ -187,10 +188,6 @@ const TEMPORARILY_UNAVAILABLE: FailureAnswerV1 = FailureAnswerV1::Code {
 pub enum StepFailureV1 {
     /// Call the same step again, up to the worker's retry bound, then end the
     /// member with `then`.
-    ///
-    /// From [`resolve_pending`] it means the commit is known not to have
-    /// landed, so the worker repeats the admission. Only
-    /// [`Self::ResolvePending`] repeats the resolve.
     Retry {
         /// The answer after the last attempt.
         then: FailureAnswerV1,
@@ -199,14 +196,16 @@ pub enum StepFailureV1 {
     /// bound, then end the member with `then`.
     ///
     /// The attempt is a new [`MemberExecutionV1`]: fresh epochs, a new dry run,
-    /// publication and admission.
+    /// publication and admission. [`resolve_pending`] answers it when the
+    /// pending commit is known not to have landed.
     Restart {
         /// The answer after the last attempt.
         then: FailureAnswerV1,
     },
     /// Resolve the pending commit with [`resolve_pending`] again, up to the
-    /// worker's retry bound, then end the member with `then`. The admission is
-    /// never repeated while its outcome is unknown.
+    /// worker's retry bound, then end the member with `then`. Only this repeats
+    /// the resolve, and the admission is never repeated while its outcome is
+    /// unknown.
     ResolvePending {
         /// The commit whose outcome is unknown.
         pending: CounterfactualPendingCommitV1,
@@ -226,7 +225,7 @@ const fn conflict_answer(conflict: InvalidationConflictV1) -> FailureAnswerV1 {
             FailureAnswerV1::code(FailureCodeV1::IncompatibleProfile)
         }
         // A moved graph digest means the dry run no longer describes the
-        // store, so the member ends incomplete instead of retrying.
+        // store, so the member ends incomplete instead of restarting.
         InvalidationConflictV1::DependencyGraphDigest => INCOMPLETE,
         _ => FailureAnswerV1::Code {
             code: FailureCodeV1::AppendConflict,
@@ -576,12 +575,22 @@ fn registry_stager<'r, P: CounterfactualEventReadPortV1 + ?Sized>(
 /// Resolve an admission whose commit outcome was unknown.
 ///
 /// # Errors
-/// Returns the step failure of the engine's recovery read.
+/// Returns the step failure of the engine's recovery read; a commit known not
+/// to have landed restarts the attempt.
 pub fn resolve_pending(
     ports: &mut dyn CounterfactualHostPortsV1,
     pending: CounterfactualPendingCommitV1,
 ) -> Result<CounterfactualGenerationReceiptV1, StepFailureV1> {
-    Ok(CounterfactualCoordinatorV1::new(ports).resolve_pending_commit(pending)?)
+    CounterfactualCoordinatorV1::new(ports)
+        .resolve_pending_commit(pending)
+        .map_err(|error| match error {
+            CounterfactualAdmissionErrorV1::Store(CounterfactualStoreErrorV1::StorageFailure) => {
+                StepFailureV1::Restart {
+                    then: TEMPORARILY_UNAVAILABLE,
+                }
+            }
+            other => StepFailureV1::from(other),
+        })
 }
 
 /// The host inputs of one member's run.

@@ -766,7 +766,7 @@ fn a_pending_commit_another_writer_beat_restarts_the_attempt() -> TestResult {
 }
 
 #[test]
-fn a_pending_commit_without_a_receipt_retries_the_admission() -> TestResult {
+fn a_pending_commit_without_a_receipt_restarts_the_attempt() -> TestResult {
     let (inputs, mut lab) = standard()?;
     let run = inputs.execution(lab.fork, &ALLOW);
     let declared = settled(declare(&mut lab, &run)?)?;
@@ -776,12 +776,7 @@ fn a_pending_commit_without_a_receipt_retries_the_admission() -> TestResult {
         invalidation_digest: Hash::from_bytes([9; 32]),
     };
     let resolved = lab.lend(|ports, _| resolve_pending(ports, pending))?;
-    assert_eq!(
-        resolved.err(),
-        Some(StepFailureV1::Retry {
-            then: TEMPORARILY_UNAVAILABLE
-        })
-    );
+    assert_eq!(resolved.err(), Some(restart(TEMPORARILY_UNAVAILABLE)));
     Ok(())
 }
 
@@ -1548,6 +1543,26 @@ fn a_recorded_graph_that_differs_from_the_published_digest_ends_incomplete() -> 
     let other = Hash::from_bytes([0xee; 32]);
     assert_eq!(
         lab.lend(|ports, _| run.verify_digest(&*ports, other))?,
+        Err(terminal(FailureCodeV1::CounterfactualIncomplete))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_republished_digest_that_differs_from_the_recorded_graph_ends_incomplete() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let run = inputs.execution(lab.fork, &ALLOW);
+    let admitted = admit_all(&mut lab, &run)?;
+    finish(&mut lab, &run, admitted.receipt)?;
+    let facts = CounterfactualFactsV1 {
+        dependency_graph_digest: Hash::from_bytes([0xee; 32]),
+        ..admitted.declared.facts
+    };
+    let fork = lab.fork;
+    let published = lab.lend(|ports, _| ports.publish_counterfactual_facts(fork, facts))?;
+    assert!(published.is_ok());
+    assert_eq!(
+        verify(&mut lab, &run)?,
         Err(terminal(FailureCodeV1::CounterfactualIncomplete))
     );
     Ok(())
