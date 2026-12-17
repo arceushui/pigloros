@@ -1,10 +1,3 @@
-//! Canonical CBOR primitives of the worker IPC envelopes.
-//!
-//! Reading uses `pos-crypto`'s strict reader, shared with PMF1, PTR1 and
-//! PRV1: definite lengths and shortest-form heads only. Writing emits exactly
-//! the forms that reader accepts, so a decoded envelope re-encodes to the same
-//! bytes.
-
 use pos_crypto::strict_cbor::{Reader, StrictCborError};
 use zeroize::Zeroizing;
 
@@ -20,12 +13,9 @@ impl StrictCborError for WorkerEnvelopeErrorV1 {
     }
 }
 
-/// The strict reader over one envelope.
 pub(super) type EnvelopeReader<'a> = Reader<'a, WorkerEnvelopeErrorV1>;
-/// The result of reading one envelope item.
 pub(super) type Decoded<T> = Result<T, WorkerEnvelopeErrorV1>;
 
-/// Reject unless `valid`.
 pub(super) const fn require(valid: bool) -> Decoded<()> {
     if valid {
         Ok(())
@@ -34,27 +24,22 @@ pub(super) const fn require(valid: bool) -> Decoded<()> {
     }
 }
 
-/// A `u32` item.
 pub(super) fn read_u32(reader: &mut EnvelopeReader<'_>) -> Decoded<u32> {
     u32::try_from(reader.unsigned()?).map_err(|_| WorkerEnvelopeErrorV1)
 }
 
-/// A `u16` item.
 pub(super) fn read_u16(reader: &mut EnvelopeReader<'_>) -> Decoded<u16> {
     u16::try_from(reader.unsigned()?).map_err(|_| WorkerEnvelopeErrorV1)
 }
 
-/// Text of at most `max` bytes, owned.
 pub(super) fn read_text(reader: &mut EnvelopeReader<'_>, max: usize) -> Decoded<String> {
     reader.text(max).map(str::to_owned)
 }
 
-/// A byte string of at most `max` bytes, owned.
 pub(super) fn read_bytes(reader: &mut EnvelopeReader<'_>, max: usize) -> Decoded<Vec<u8>> {
     reader.byte_string(max).map(<[u8]>::to_vec)
 }
 
-/// An array of at most `max` items, each read by `item`.
 pub(super) fn read_list<T>(
     reader: &mut EnvelopeReader<'_>,
     max: usize,
@@ -64,7 +49,6 @@ pub(super) fn read_list<T>(
     (0..count).map(|_| item(reader)).collect()
 }
 
-/// An array of at most `max` digests.
 pub(super) fn read_digests(reader: &mut EnvelopeReader<'_>, max: usize) -> Decoded<Vec<[u8; 32]>> {
     read_list(reader, max, read_digest)
 }
@@ -73,7 +57,6 @@ fn read_digest(reader: &mut EnvelopeReader<'_>) -> Decoded<[u8; 32]> {
     reader.bytes()
 }
 
-/// The index `code` names in a closed list of `count` entries.
 pub(super) fn read_code(reader: &mut EnvelopeReader<'_>, count: usize) -> Decoded<usize> {
     usize::try_from(reader.unsigned()?)
         .ok()
@@ -81,12 +64,6 @@ pub(super) fn read_code(reader: &mut EnvelopeReader<'_>, count: usize) -> Decode
         .ok_or(WorkerEnvelopeErrorV1)
 }
 
-/// A canonical CBOR writer.
-///
-/// It stays beside the codec rather than in `pos-crypto`: the existing head
-/// writer in `recipient_export` is private to that format. This writer's
-/// kill locus is this crate's IPC tests, which assert golden bytes and
-/// shortest-form widths.
 #[derive(Default)]
 pub(super) struct Writer {
     pub(super) bytes: Zeroizing<Vec<u8>>,
@@ -95,9 +72,6 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    /// Count the immutable envelope before allocating or copying its bytes.
-    /// Both passes use the same grammar, and any refused/partial staging is
-    /// owned by a zeroizing buffer through its complete lifetime.
     pub(super) fn encode(
         limit: usize,
         write: impl Fn(&mut Self) -> Decoded<()>,
@@ -182,7 +156,6 @@ impl Writer {
         self
     }
 
-    /// An array of `items`, each written by `item`.
     pub(super) fn list<T>(
         &mut self,
         items: &[T],
