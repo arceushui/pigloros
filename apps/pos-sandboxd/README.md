@@ -163,8 +163,10 @@ the composed `provider-runtime` can run as the staged binary; it activates
 nothing. The feature is never enabled in deployable builds.
 
 `/work`, the sole writable mount, is requested as
-`TemporaryFileSystem=/work:size=<ELM1 WorkBytes>,nosuid,nodev,noexec` and read
-back as a typed `a(ss)` value. A zero ceiling requests no mount at all, because
+`TemporaryFileSystem=/work:mode=1777,size=<ELM1 WorkBytes>,nosuid,nodev,noexec`
+and read back as a typed `a(ss)` value. systemd mounts the tmpfs as root, so
+without `mode=1777` its default `mode=0755` leaves it read-only to the dynamic
+user that runs the adapter. A zero ceiling requests no mount at all, because
 tmpfs reads `size=0` as unbounded. The image must provide the `/work`
 directory, and the QEMU evidence collector records the effective mount.
 
