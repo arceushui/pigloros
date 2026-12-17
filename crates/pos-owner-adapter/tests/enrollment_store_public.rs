@@ -1,6 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The test-support `EnrollmentStore`: the ADR-137 P3 steps 2, 3 and 6 and
-//! the P5 record deletion.
 #![cfg(target_os = "linux")]
 
 use pos_core::EntityId;
@@ -12,10 +10,6 @@ use pos_owner_bridge::{OwnerError, OwnerErrorKind};
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
-/// `N` bytes derived one-way from `label`, so no literal key material is used.
-///
-/// Byte `i` comes from `SHA-256(label || block)` with `block = i / 32`. The block counter
-/// saturates, which no caller reaches because every caller asks for at most 32 bytes.
 fn derived<const N: usize>(label: &str) -> [u8; N] {
     std::array::from_fn(|index| {
         let mut hasher = Sha256::new();
@@ -107,16 +101,13 @@ fn a_staging_record_is_unique_and_returns_the_bound_store_identity() {
 #[test]
 fn registration_needs_its_staging_record_and_an_epoch_above_the_mark() {
     let mut store = VolatileEnrollmentStore::new(FILE);
-    // Above the mark, but never staged.
     assert_eq!(store.register(&registration(1)), Err(UNCONFIRMED));
-    // Staged, but not above the mark.
     assert_eq!(
         store.commit_staging_record(OWNER, subject(0x10), 1),
         Ok(FILE)
     );
     store.record_epoch(OWNER, 1);
     assert_eq!(store.register(&registration(1)), Err(UNCONFIRMED));
-    // Staged and above the mark: registered, and the record is deleted.
     assert_eq!(
         store.commit_staging_record(OWNER, subject(0x10), 2),
         Ok(FILE)
@@ -147,10 +138,8 @@ fn deleting_a_staging_record_removes_exactly_it_and_repeats() {
         staged(&store),
         [(OWNER.to_owned(), 2), (OTHER.to_owned(), 1)]
     );
-    // A missing record is an idempotent success.
     assert_eq!(store.delete_staging_record(OWNER, 1), Ok(()));
     assert_eq!(staged(&store).len(), 2);
-    // The epoch is free to stage again.
     assert_eq!(
         store.commit_staging_record(OWNER, subject(0x10), 1),
         Ok(FILE)

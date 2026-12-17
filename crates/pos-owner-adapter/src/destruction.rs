@@ -1,60 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Key destruction in the owner process: the destruction inventory pass, the
-//! per-artifact receipts, the SNL1 row replacement and the finalization.
-//!
-//! [`resume_destructions`] runs under the held owner lifetime lock, after
-//! orphan recovery, as the last startup step of
-//! [`crate::root::OwnerRootV1::compose`]. It resumes every
-//! `SubjectDataEncryption` identity that the key registry holds as
-//! `DestructionPending`, one identity at a time. A failure of one identity
-//! leaves it pending and is reported, and the pass goes on with the next
-//! identity; only a quarantined store context ends the pass, so the
-//! identities after it are not attempted. [`destroy_identity`] runs the
-//! same steps for one request whose exclusive owner lock the caller holds.
-//!
-//! For each identity the steps run in this order, each store write in its own
-//! guarded transaction:
-//!
-//! 1. the receipts already recorded for the request are read;
-//! 2. the artifact directory is inventoried. Only entries that name the
-//!    identity can fail it: an entry under a reserved name of the identity that
-//!    is not a regular file or parses as neither codec, a file under the
-//!    identity's reserved name of the other kind, and a file of the identity
-//!    that is not private, refuse with
-//!    [`DestructionFailureV1::ArtifactInventoryUnrecognized`]. Entries of other
-//!    identities, and unreserved entries that name no key, are ignored. A
-//!    directory that cannot be listed within its bounds is
-//!    [`DestructionFailureV1::DestructionRetryLater`];
-//! 3. for the wrap and the binding, each present file of the kind, under a
-//!    reserved name or under any other name, is opened and locked, its file
-//!    identity observed, and a `Started` receipt committed before the unlink.
-//!    After the durable deletion succeeds each receipt is confirmed. A kind
-//!    with no file records the absent-at-start marker instead;
-//! 4. the SNL1 row gets the same `Started` then `Confirmed` pair around one
-//!    checked ledger replacement without the row. A `Started` receipt whose
-//!    row is already gone gets the same checked replacement again;
-//! 5. the directory and the ledger are checked once more: a file or a row of
-//!    the identity that is still there, or that appeared after its receipt was
-//!    confirmed, keeps the identity pending;
-//! 6. the store finalizes the registry tombstone once every receipt is
-//!    confirmed.
-//!
-//! Every step resumes from the recorded state. A receipt whose file is gone
-//! is confirmed; a file that is present under another identity than the one
-//! recorded refuses with [`DestructionFailureV1::ArtifactIdentityMismatch`]
-//! and deletes nothing. A write that never began because the store was busy is
-//! retried on the backoff schedule of the consent journal; once the schedule
-//! is exhausted, or when any file, ledger or store step fails, the identity
-//! stays pending with [`DestructionFailureV1::DestructionRetryLater`]. A
-//! quarantined store context is reported as
-//! [`DestructionFailureV1::ContextQuarantined`].
-//!
-//! The absence evidence of a deleted file is the fixed text `ENOENT`. The
-//! evidence of a kind that was absent at the start is a digest fixed by the
-//! identity and the kind, the same on a first run and on a resume. The
-//! evidence of a replaced SNL1 row is the SHA-256 of the ledger bytes that
-//! lack the row.
-
 use std::time::Duration;
 
 use pos_core::error::CoreError;
@@ -84,18 +28,12 @@ use pos_store::sqlite::subject_key_deletion::{
 use crate::enrollment::{read_ledger, write_ledger};
 use crate::inventory::Inventory;
 
-/// The sleeps before attempts 2 to 8 of a write that never began.
 const BACKOFF_MILLIS: [u64; 7] = [10, 20, 40, 80, 160, 320, 640];
 
-/// The absence evidence of a file whose deletion was confirmed.
 const FILE_ABSENCE_EVIDENCE: &[u8] = b"ENOENT";
 
-/// A file of the identity that the inventory matched: its kind, its raw
-/// directory entry name and the file the pass read.
 type Matched = (SubjectKeyArtifactKind, Vec<u8>, [u64; 2]);
 
-/// Whether every observed file of `kind` that the inventory matched is the
-/// file the inventory read.
 fn unchanged(
     matched: &[Matched],
     kind: SubjectKeyArtifactKind,
@@ -109,40 +47,23 @@ fn unchanged(
     })
 }
 
-/// Why one identity stays `DestructionPending`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DestructionFailureV1 {
-    /// A file is present under another identity than the one recorded for it,
-    /// or an absent-at-start artifact appeared. Nothing was deleted; an
-    /// operator must act.
     #[error("artifact identity mismatch")]
     ArtifactIdentityMismatch,
-    /// The inventory found an entry of the identity that is not a regular
-    /// file, a reserved name that parses as neither codec, or a file of the
-    /// identity that is not private, or the identity can name no key file, as
-    /// the nil subject cannot. Only an operator clears it.
     #[error("artifact inventory unrecognized")]
     ArtifactInventoryUnrecognized,
-    /// The store stayed busy for the whole backoff schedule, or a store,
-    /// file or ledger step failed. A later start resumes the identity.
     #[error("destruction pending, retry later")]
     DestructionRetryLater,
-    /// The store context is quarantined, so no later store step can run in
-    /// this process.
     #[error("owner store context quarantined")]
     ContextQuarantined,
-    /// A destruction of the owner's key is already pending under another
-    /// authorization; the pass marked and destroyed nothing.
     #[error("destruction pending under another authorization")]
     AuthorizationConflict,
 }
 
-/// What one pass over the pending destructions did.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DestructionReportV1 {
-    /// The identities whose tombstone this pass committed.
     pub destroyed: Vec<KeyIdentityV1>,
-    /// The identities left pending, with why.
     pub failed: Vec<(KeyIdentityV1, DestructionFailureV1)>,
 }
 
@@ -152,15 +73,9 @@ const RETRY_LATER: DestructionFailureV1 = DestructionFailureV1::DestructionRetry
 const MISMATCH: DestructionFailureV1 = DestructionFailureV1::ArtifactIdentityMismatch;
 const UNRECOGNIZED: DestructionFailureV1 = DestructionFailureV1::ArtifactInventoryUnrecognized;
 
-/// Resume every pending `SubjectDataEncryption` destruction of the bound
-/// `store` under the held `lock`.
-///
 /// # Errors
-/// Returns `DestructionRetryLater` when the pending requests cannot be read
-/// within the backoff schedule, and `ContextQuarantined` when the store
-/// context is quarantined. A failure of one identity is not an error: it is
-/// listed in the report and the identity stays pending. A quarantine met
-/// during the pass is listed too and ends the pass.
+/// Returns `DestructionRetryLater` if pending requests cannot be read within the backoff schedule,
+/// or `ContextQuarantined` if the store context is quarantined.
 pub fn resume_destructions(
     lock: &SubjectEncryptorLock,
     store: &mut QualifiedSqliteStoreV1,
@@ -168,11 +83,8 @@ pub fn resume_destructions(
     resume_with(lock, store, &mut std::thread::sleep)
 }
 
-/// Run destruction steps 3 to 6 for `request`, whose subject owner's exclusive
-/// lock the caller holds as `owner`.
-///
 /// # Errors
-/// Returns why the identity stays `DestructionPending`.
+/// Returns the failure reason if the identity remains `DestructionPending`.
 pub fn destroy_identity(
     lock: &SubjectEncryptorLock,
     owner: &SubjectOwnerExclusiveGuard<'_>,
@@ -183,23 +95,10 @@ pub fn destroy_identity(
         .and_then(|names| destroy_with(lock, owner, store, request, names, &mut std::thread::sleep))
 }
 
-/// Destroy every live `SubjectDataEncryption` key of `owner_id` in the bound
-/// `store` under the held `lock`.
-///
-/// The owner's exclusive lock is taken first. Every live epoch then becomes
-/// `DestructionPending` in one store transaction, and the destruction steps
-/// run for each epoch in ascending order. A failure of one epoch leaves it
-/// pending and is reported, and the pass goes on with the next epoch; a
-/// quarantined store context ends the pass.
-///
 /// # Errors
-/// Returns `DestructionRetryLater` when the owner's lock is held elsewhere,
-/// when the marking fails, and when the store stays busy for the whole
-/// backoff schedule, `AuthorizationConflict` when a destruction of the owner's
-/// key is already pending under another authorization (nothing is marked), and
-/// `ContextQuarantined` when the store context is quarantined. A failure of
-/// one epoch is not an error: it is listed in the report and the epoch stays
-/// pending.
+/// Returns `DestructionRetryLater` if the owner lock is held or store marking fails,
+/// `AuthorizationConflict` if destruction is pending under another authorization, or
+/// `ContextQuarantined` if the store context is quarantined.
 pub fn destroy_owner(
     lock: &SubjectEncryptorLock,
     store: &mut QualifiedSqliteStoreV1,
@@ -247,8 +146,6 @@ fn destroy_each(
     }))
 }
 
-/// Collect the outcomes in order, stopping after the first quarantined
-/// context so that no later epoch is attempted.
 fn report_of(outcomes: impl IntoIterator<Item = (KeyIdentityV1, Outcome)>) -> DestructionReportV1 {
     let mut report = DestructionReportV1::default();
     for (identity, outcome) in outcomes {
@@ -278,8 +175,6 @@ fn resume_with(
     })
 }
 
-/// Attempt each request in order. A quarantined context ends the pass, so no
-/// later request is attempted.
 fn resume_each(
     requests: Vec<KeyDestructionRequestV1>,
     mut attempt: impl FnMut(KeyDestructionRequestV1) -> Outcome,
@@ -304,10 +199,6 @@ fn resume_one(
     })
 }
 
-/// The reserved names of the wrap and the binding of the identity.
-///
-/// An identity that no key file can be named for, such as one of the nil
-/// subject, can never be destroyed by the owner.
 fn names_of(request: &KeyDestructionRequestV1) -> Outcome<[SubjectKeyArtifactName; 2]> {
     let (owner, epoch) = (request.identity.owner_id.as_str(), request.identity.epoch);
     SubjectKeyArtifactName::new(SubjectKeyArtifactKind::Wrap, owner, epoch)
@@ -338,24 +229,18 @@ fn destroy_with(
     .run()
 }
 
-/// The qualified store with the sleeper of its backoff schedule.
 struct Stores<'a> {
     store: &'a mut QualifiedSqliteStoreV1,
     sleep: &'a mut dyn FnMut(Duration),
 }
 
-/// Why one attempt of a store write did not finish.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
-    /// The write never began; the schedule retries it.
     Busy,
-    /// The write ended in this failure.
     Fail(DestructionFailureV1),
 }
 
 impl Stores<'_> {
-    /// Run `operation` in one guarded transaction, repeating an attempt that
-    /// never began on the backoff schedule.
     fn run<T>(
         &mut self,
         mut operation: impl FnMut(&mut ProtectedStoreFileBindingV1<'_>) -> Result<T, CoreError>,
@@ -385,7 +270,6 @@ impl Stores<'_> {
     }
 }
 
-/// The failure of an operation that began and ended in `error`.
 fn failure_of(error: &CoreError) -> DestructionFailureV1 {
     match error {
         CoreError::Storage(message) if message == DESTROY_AUTHORIZATION_CONFLICT => {
@@ -395,9 +279,6 @@ fn failure_of(error: &CoreError) -> DestructionFailureV1 {
     }
 }
 
-/// A refused store operation: only a quarantined context ends the attempt; a
-/// busy store or an operation already active never began the write, so the
-/// schedule retries it.
 const fn refusal(error: OwnerStoreBindingErrorV1) -> Step {
     match error {
         OwnerStoreBindingErrorV1::Quarantined
@@ -408,7 +289,6 @@ const fn refusal(error: OwnerStoreBindingErrorV1) -> Step {
     }
 }
 
-/// One identity's destruction, under the caller's exclusive owner lock.
 struct Destruction<'a, 'guard> {
     lock: &'a SubjectEncryptorLock,
     owner: &'a SubjectOwnerExclusiveGuard<'guard>,
@@ -439,9 +319,6 @@ impl Destruction<'_, '_> {
         self.request.identity.epoch
     }
 
-    /// Nothing of the identity may remain before the tombstone: a file or a
-    /// ledger row that appeared after its receipt was confirmed keeps the
-    /// identity pending.
     fn verify_clear(&self) -> Outcome {
         let (owner, epoch) = (self.owner_id(), self.epoch());
         Inventory::scan(self.lock)
@@ -464,8 +341,6 @@ impl Destruction<'_, '_> {
             })
     }
 
-    /// The wrap and the binding: inventory first, then each kind that is not
-    /// yet confirmed.
     fn files(&mut self, rows: &[SubjectKeyDeletionRowV1]) -> Outcome {
         let todo: Vec<_> = self
             .names
@@ -493,8 +368,6 @@ impl Destruction<'_, '_> {
             })
     }
 
-    /// Every file whose contents name the identity, under any name except the
-    /// identity's own reserved name of the other kind.
     fn matched(&self, inventory: &Inventory) -> Outcome<Vec<Matched>> {
         inventory
             .artifacts(self.owner_id(), self.epoch())
@@ -509,8 +382,6 @@ impl Destruction<'_, '_> {
             .collect()
     }
 
-    /// Whether `file` is the reserved name of this identity for a kind other
-    /// than `kind`.
     fn reserved_for_other_kind(&self, file: &[u8], kind: SubjectKeyArtifactKind) -> bool {
         SubjectKeyArtifactName::parse(file).is_some_and(|(reserved, _)| {
             reserved.owner_id() == self.owner_id()
@@ -519,8 +390,6 @@ impl Destruction<'_, '_> {
         })
     }
 
-    /// Delete the files of one kind between their receipts: the two reserved
-    /// names and every other file that holds a key of this kind.
     fn file_kind(
         &mut self,
         name: &SubjectKeyArtifactName,
@@ -558,11 +427,6 @@ impl Destruction<'_, '_> {
             })
     }
 
-    /// The SNL1 row, replaced out of the ledger when it is not yet confirmed.
-    ///
-    /// A `Started` row whose ledger row is already gone is replaced again, so
-    /// that the evidence is always the digest of bytes this step wrote and read
-    /// back.
     fn ledger_row(&mut self, rows: &[SubjectKeyDeletionRowV1]) -> Outcome {
         let kind = SubjectKeyDeletionArtifactV1::Snl1Row;
         let kind_rows = of_kind(rows, kind);
@@ -592,8 +456,6 @@ impl Destruction<'_, '_> {
         })
     }
 
-    /// Commit the `Started` receipts the recorded state still needs, run
-    /// `act`, then confirm every receipt that is not confirmed yet.
     fn settle(
         &mut self,
         kind: SubjectKeyDeletionArtifactV1,
@@ -633,21 +495,11 @@ impl Destruction<'_, '_> {
     }
 }
 
-/// Which receipts to commit around one artifact kind's deletion.
 struct Plan {
-    /// The identities that still need a `Started` receipt.
     start: Vec<Vec<u8>>,
-    /// The identities that need `Confirmed` once the deletion is durable.
     confirm: Vec<Vec<u8>>,
 }
 
-/// Decide the receipts of one kind from its recorded rows and the identities
-/// still present.
-///
-/// A recorded identity that is no longer present was deleted by an interrupted
-/// run and is confirmed. A present identity that was never recorded is new
-/// unless some recorded identity is gone, which means the file was replaced.
-/// A kind with no row and nothing present records the absent-at-start marker.
 fn plan(rows: &[SubjectKeyDeletionRowV1], observed: &[Vec<u8>]) -> Outcome<Plan> {
     let fresh: Vec<Vec<u8>> = observed
         .iter()
@@ -686,7 +538,6 @@ fn of_kind(
         .collect()
 }
 
-/// Whether the kind has rows and every one is confirmed.
 fn is_done(rows: &[SubjectKeyDeletionRowV1]) -> bool {
     !rows.is_empty()
         && rows
@@ -698,13 +549,11 @@ fn require(condition: bool, failure: DestructionFailureV1) -> Outcome {
     condition.then_some(()).ok_or(failure)
 }
 
-/// The SNL1 file-id encoding of an observed file.
 fn file_identity(observation: &SubjectKeyArtifactObservation) -> Vec<u8> {
     let [device, inode] = observation.file_id;
     SubjectStoreFileIdV1::Linux { device, inode }.snl1_encoding()
 }
 
-/// The receipt kind of a wrap or binding name.
 const fn receipt_kind(kind: SubjectKeyArtifactKind) -> SubjectKeyDeletionArtifactV1 {
     match kind {
         SubjectKeyArtifactKind::Wrap => SubjectKeyDeletionArtifactV1::Wrap,
@@ -712,8 +561,6 @@ const fn receipt_kind(kind: SubjectKeyArtifactKind) -> SubjectKeyDeletionArtifac
     }
 }
 
-/// A file that is not private only an operator can clear; anything else may
-/// pass.
 const fn begin_failure(error: SubjectKeyArtifactBeginError) -> DestructionFailureV1 {
     match error {
         SubjectKeyArtifactBeginError::NotPrivate => UNRECOGNIZED,
@@ -721,7 +568,6 @@ const fn begin_failure(error: SubjectKeyArtifactBeginError) -> DestructionFailur
     }
 }
 
-/// The artifact kind as the absence evidence names it.
 const fn evidence_kind(kind: SubjectKeyDeletionArtifactV1) -> AbsentArtifactKindV1 {
     match kind {
         SubjectKeyDeletionArtifactV1::Wrap => AbsentArtifactKindV1::Wrap,
@@ -730,8 +576,6 @@ const fn evidence_kind(kind: SubjectKeyDeletionArtifactV1) -> AbsentArtifactKind
     }
 }
 
-/// Replace the ledger without any row of the identity, read it back, and
-/// return the SHA-256 of the replaced bytes.
 fn without(
     lock: &SubjectEncryptorLock,
     ledger: &SubjectNonceLedgerV1,

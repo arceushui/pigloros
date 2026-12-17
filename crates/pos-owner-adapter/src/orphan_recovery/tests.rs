@@ -144,8 +144,6 @@ struct World {
 struct ClosingRoot(Vec<OwnerRootV1>);
 
 impl ClosingRoot {
-    /// The single composed root, held in a vector so that `Drop` can move it
-    /// into `close`.
     fn root(&mut self) -> &mut OwnerRootV1 {
         &mut self.0[0]
     }
@@ -254,14 +252,12 @@ impl World {
         Ok(())
     }
 
-    /// Compose again, keeping the root when it composes.
     fn compose_again(&mut self) -> Option<OwnerRootErrorV1> {
         OwnerRootV1::compose(&self.paths())
             .map(|root| self.root.0.push(root))
             .err()
     }
 
-    /// Close the root, run `sql` over the closed store, and compose again.
     fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
         self.close_roots()?;
         self.raw_connection()?.execute_batch(sql)?;
@@ -638,7 +634,6 @@ fn seed_live_and_registered(store: &mut SqliteStore) -> TestResult {
     register(store, 3, 1)
 }
 
-/// The registry state in which `(3, 1)` is pending beside the live `(2, 1)`.
 fn live_and_pending_state() -> TestResult<Vec<u8>> {
     let directory = private_directory()?;
     let path = directory.path().join(MAIN);
@@ -686,8 +681,6 @@ fn live_and_pending_identities_keep_their_artifacts_and_are_not_counted() -> Tes
         ..Scene::EMPTY
     }
     .build()?;
-    // A receipt for another file identity keeps the pending identity from
-    // being resumed by the compose that follows, so its files stay in place.
     world.close_roots()?;
     pend_raw(&world.raw_connection()?)?;
     start_raw(&world.raw_connection()?)?;
@@ -827,7 +820,6 @@ fn raw_record_count(world: &World) -> TestResult<i64> {
     )?)
 }
 
-/// The files, the ledger epochs and the staging rows left in the world.
 fn what_is_left(world: &World) -> TestResult<(usize, Vec<u64>, i64)> {
     Ok((
         world.files()?.len(),

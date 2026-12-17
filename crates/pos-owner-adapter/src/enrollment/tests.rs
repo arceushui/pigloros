@@ -1,6 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-110 §8 E4: `confirm_candidate` returns `Ok` only after an authenticated
-//! open, so a wrong PRF, a tampered wrap and a tampered tag each fail.
 
 use pos_core::EntityId;
 use pos_crypto::subject_key::{SubjectKeyWrapV1, SubjectPrfOutputV1, SubjectRootKeyV1};
@@ -12,10 +10,6 @@ use ulid::Ulid;
 
 use super::{confirm, seal, EnrollmentCandidate, Sealing, WRAP};
 
-/// `N` bytes derived one-way from `label`, so no literal key material is used.
-///
-/// Byte `i` comes from `SHA-256(label || block)` with `block = i / 32`. The block counter
-/// saturates, which no caller reaches because every caller asks for at most 32 bytes.
 fn derived<const N: usize>(label: &str) -> [u8; N] {
     std::array::from_fn(|index| {
         let mut hasher = Sha256::new();
@@ -44,7 +38,6 @@ fn sealing() -> Sealing<'static> {
     }
 }
 
-/// A sealed candidate, after checking that it confirms to its own fingerprint.
 fn sealed() -> Option<EnrollmentCandidate> {
     seal(&mut FakeRandom::seeded(9), sealing(), &prf())
         .ok()
@@ -54,7 +47,6 @@ fn sealed() -> Option<EnrollmentCandidate> {
         })
 }
 
-/// The candidate with one byte of its encoded wrap flipped at `offset`.
 fn tampered(offset: usize) -> Option<EnrollmentCandidate> {
     sealed()
         .map(|candidate| {
@@ -97,7 +89,6 @@ fn a_tampered_tag_or_wrap_field_fails_the_open() {
     }
 }
 
-/// A source that fills byte `i` of every draw with `i`.
 struct Counting;
 
 impl SecureRandom for Counting {
