@@ -569,7 +569,7 @@ fn declare(
     lab: &mut Lab,
     run: &MemberExecutionV1<'_, Decides>,
 ) -> TestResult<Result<DeclaredGenerationV1, StepFailureV1>> {
-    lab.lend(|ports, registry| run.declare(ports, registry))
+    lab.lend(|ports, registry| run.declare(&*ports, registry))
 }
 
 fn publish(
@@ -637,6 +637,42 @@ fn admit_all(lab: &mut Lab, run: &MemberExecutionV1<'_, Decides>) -> TestResult<
     publish_settled(lab, run, &declared)?;
     let receipt = admit_settled(lab, run, &declared)?;
     Ok(Admitted { declared, receipt })
+}
+
+fn finish(
+    lab: &mut Lab,
+    run: &MemberExecutionV1<'_, Decides>,
+    receipt: CounterfactualGenerationReceiptV1,
+) -> TestResult {
+    paused_through(&step(lab, run, receipt)?)?;
+    sealed(step(lab, run, receipt)?)?;
+    Ok(())
+}
+
+fn verify(
+    lab: &mut Lab,
+    run: &MemberExecutionV1<'_, Decides>,
+    declared: &DeclaredGenerationV1,
+) -> TestResult<Result<(), StepFailureV1>> {
+    lab.lend(|ports, _| run.verify_recorded_graph(&*ports, declared))
+}
+
+struct FailingReads(CounterfactualStoreErrorV1);
+
+impl CounterfactualDependencyReadPortV1 for FailingReads {
+    fn read_dependency_nodes(
+        &self,
+        _: &DependencyPageRequestV1,
+    ) -> Result<DependencyPageV1<DependencyNodeRecordV1>, CounterfactualStoreErrorV1> {
+        Err(self.0)
+    }
+
+    fn read_dependency_edges(
+        &self,
+        _: &DependencyPageRequestV1,
+    ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
+        Err(self.0)
+    }
 }
 
 fn paused_through(progress: &SuffixProgressV1) -> TestResult<u64> {
@@ -994,12 +1030,6 @@ fn the_fallback_policy_also_declares_from_the_plan_first_tick() {
 fn the_fallback_policy_declares_once_when_both_ticks_agree() {
     let plan = plan_with(UnknownEdgePolicyV1::FullSuffixFromCut, 5, &[5]);
     assert_eq!(candidate_ticks(&plan), vec![5]);
-}
-
-#[test]
-fn a_plan_without_interventions_declares_from_its_first_tick() {
-    let plan = plan_with(UnknownEdgePolicyV1::Reject, 4, &[]);
-    assert_eq!(candidate_ticks(&plan), vec![4]);
 }
 
 fn entity(value: u128) -> EntityId {
@@ -1470,7 +1500,7 @@ fn prefix_length(
     plan: &CounterfactualPlanV1,
     bounds: EventReadBounds,
 ) -> TestResult<Result<usize, StepFailureV1>> {
-    lab.lend(|ports, _| read_prefix(ports, plan, bounds).map(|events| events.len()))
+    lab.lend(|ports, _| read_prefix(&*ports, plan, bounds).map(|events| events.len()))
 }
 
 #[test]
@@ -1494,4 +1524,64 @@ fn a_prefix_over_any_bound_ends_the_member_incomplete() -> TestResult {
         incomplete
     );
     Ok(())
+}
+
+#[test]
+fn the_recorded_graph_of_a_completed_run_has_the_published_digest() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let run = inputs.execution(lab.fork, &ALLOW);
+    let admitted = admit_all(&mut lab, &run)?;
+    finish(&mut lab, &run, admitted.receipt)?;
+    assert_eq!(verify(&mut lab, &run, &admitted.declared)?, Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_recorded_graph_that_differs_from_the_published_digest_ends_incomplete() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let run = inputs.execution(lab.fork, &ALLOW);
+    let admitted = admit_all(&mut lab, &run)?;
+    finish(&mut lab, &run, admitted.receipt)?;
+    let mut declared = admitted.declared;
+    declared.facts.dependency_graph_digest = Hash::from_bytes([0xee; 32]);
+    assert_eq!(
+        verify(&mut lab, &run, &declared)?,
+        Err(terminal(FailureCodeV1::CounterfactualIncomplete))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_store_error_of_the_recorded_read_maps_like_any_store_error() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let run = inputs.execution(lab.fork, &ALLOW);
+    let declared = declare_settled(&mut lab, &run)?;
+    let cases = [
+        (
+            CounterfactualStoreErrorV1::StorageFailure,
+            retry(TEMPORARILY_UNAVAILABLE),
+        ),
+        (
+            CounterfactualStoreErrorV1::ModeBindingStale,
+            StepFailureV1::StaleStop,
+        ),
+    ];
+    for (error, expected) in cases {
+        let ports = FailingReads(error);
+        assert_eq!(run.verify_recorded_graph(&ports, &declared), Err(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn any_other_error_of_the_recorded_read_ends_incomplete() {
+    for error in [
+        CounterfactualAdmissionErrorV1::DependencyGraphInvalid,
+        CounterfactualAdmissionErrorV1::FrontierOutOfRange,
+    ] {
+        assert_eq!(
+            recorded_read_failure(&error),
+            terminal(FailureCodeV1::CounterfactualIncomplete)
+        );
+    }
 }

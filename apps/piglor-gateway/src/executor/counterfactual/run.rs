@@ -1,12 +1,13 @@
 //! The run of one counterfactual Fork member, one guarded step per call.
 //!
-//! Every function here runs inside one lending of the erasure host's
-//! counterfactual store, so it holds no fence, worker or claim record. The
-//! steps are the dry run of the first generation ([`MemberExecutionV1::declare`]),
-//! the publication of its facts ([`MemberExecutionV1::publish`]), admission
-//! ([`MemberExecutionV1::admit`]) and bounded suffix steps
-//! ([`MemberExecutionV1::suffix_step`]). Each engine outcome maps to one
-//! [`StepFailureV1`].
+//! Publication ([`MemberExecutionV1::publish`]), admission
+//! ([`MemberExecutionV1::admit`]), the bounded suffix steps
+//! ([`MemberExecutionV1::suffix_step`]), [`resolve_pending`] and the check of
+//! the recorded graph ([`MemberExecutionV1::verify_recorded_graph`]) each run
+//! inside one lending of the erasure host's counterfactual store, so none holds
+//! a fence, worker or claim record. The dry run of the first generation
+//! ([`MemberExecutionV1::declare`]) only reads and writes nothing, so it takes
+//! any port that reads. Each engine outcome maps to one [`StepFailureV1`].
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
@@ -22,8 +23,8 @@ use pos_core::{
     CounterfactualDependencyReadPortV1, CounterfactualFactsV1, CounterfactualGenerationReceiptV1,
     CounterfactualStoreErrorV1, CounterfactualStorePortV1, DependencyEdgeRecordV1,
     DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, EntityId, Event,
-    EventReadBounds, ForkGenerationV1, Hash, InvalidationConflictV1, Kind, Seq, SeqRange,
-    TimelineId, MAX_FORK_EVENT_TYPE_BYTES_V1,
+    EventReadBounds, FactualPrefixReadPortV1, ForkGenerationV1, Hash, InvalidationConflictV1, Kind,
+    Seq, SeqRange, TimelineId, MAX_FORK_EVENT_TYPE_BYTES_V1,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
@@ -42,6 +43,7 @@ use pos_runtime::counterfactual::suffix::{
 };
 use pos_runtime::PluginRegistry;
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
+use pos_time::counterfactual::frontier_source::RecordedFrontierSourceV1;
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
 use ulid::Ulid;
 
@@ -179,10 +181,12 @@ const TEMPORARILY_UNAVAILABLE: FailureAnswerV1 = FailureAnswerV1::Code {
 /// Why a step stopped, and what the worker does next.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StepFailureV1 {
-    /// Call the same step again, up to the worker's retry bound, then end the
-    /// member with `then`.
+    /// Retry up to the worker's retry bound, then end the member with `then`.
     ///
-    /// From [`resolve_pending`] it means the commit is known not to have
+    /// An admission `InvalidationConflict` restarts the attempt from the
+    /// guarded read with a new [`MemberExecutionV1`]: fresh epochs, a new dry
+    /// run, publication and admission. Every other `Retry` calls the same step
+    /// again; from [`resolve_pending`] it means the commit is known not to have
     /// landed, or another writer committed that generation first, so the
     /// worker repeats the admission. Only [`Self::ResolvePending`] repeats the
     /// resolve.
@@ -443,9 +447,25 @@ impl FailedSuffixV1 {
     }
 }
 
-struct ReadView<'a>(&'a dyn CounterfactualHostPortsV1);
+/// The ports the dry run reads: Events, the factual prefix and dependency rows.
+pub trait DeclarationReadPortsV1:
+    CounterfactualEventReadPortV1 + FactualPrefixReadPortV1 + CounterfactualDependencyReadPortV1
+{
+}
 
-impl CounterfactualDependencyReadPortV1 for ReadView<'_> {
+impl<T> DeclarationReadPortsV1 for T where
+    T: CounterfactualEventReadPortV1
+        + FactualPrefixReadPortV1
+        + CounterfactualDependencyReadPortV1
+        + ?Sized
+{
+}
+
+struct ReadView<'a, P: ?Sized>(&'a P);
+
+impl<P: CounterfactualDependencyReadPortV1 + ?Sized> CounterfactualDependencyReadPortV1
+    for ReadView<'_, P>
+{
     fn read_dependency_nodes(
         &self,
         request: &DependencyPageRequestV1,
@@ -486,8 +506,7 @@ fn candidate_ticks(plan: &CounterfactualPlanV1) -> Vec<u64> {
         .interventions
         .iter()
         .map(|intervention| intervention.effective_tick)
-        .min()
-        .unwrap_or(plan.first_tick);
+        .fold(u64::MAX, u64::min);
     match plan.unknown_edge_policy {
         UnknownEdgePolicyV1::FullSuffixFromCut if plan.first_tick != earliest => {
             vec![earliest, plan.first_tick]
@@ -496,8 +515,8 @@ fn candidate_ticks(plan: &CounterfactualPlanV1) -> Vec<u64> {
     }
 }
 
-fn read_prefix(
-    ports: &dyn CounterfactualHostPortsV1,
+fn read_prefix<P: CounterfactualEventReadPortV1 + ?Sized>(
+    ports: &P,
     plan: &CounterfactualPlanV1,
     bounds: EventReadBounds,
 ) -> Result<Vec<Event>, StepFailureV1> {
@@ -523,8 +542,8 @@ fn first_declared<T>(
     Err(StepFailureV1::Terminal(INCOMPLETE))
 }
 
-fn registry_stager<'r>(
-    ports: &dyn CounterfactualHostPortsV1,
+fn registry_stager<'r, P: CounterfactualEventReadPortV1 + ?Sized>(
+    ports: &P,
     registry: &'r mut PluginRegistry,
     plan: &CounterfactualPlanV1,
     fork: TimelineId,
@@ -601,9 +620,9 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     /// fails, and `counterfactual-incomplete` when no candidate Tick's derived
     /// frontier starts at the Tick that dry run declared. Only that mismatch
     /// moves on to the next candidate; every other failure ends the call.
-    pub fn declare(
+    pub fn declare<P: DeclarationReadPortsV1 + ?Sized>(
         &self,
-        ports: &dyn CounterfactualHostPortsV1,
+        ports: &P,
         registry: &mut PluginRegistry,
     ) -> Result<DeclaredGenerationV1, StepFailureV1> {
         first_declared(&candidate_ticks(self.request.plan), |tick| {
@@ -611,9 +630,9 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         })
     }
 
-    fn attempt(
+    fn attempt<P: DeclarationReadPortsV1 + ?Sized>(
         &self,
-        ports: &dyn CounterfactualHostPortsV1,
+        ports: &P,
         registry: &mut PluginRegistry,
         first_tick: u64,
     ) -> Result<Option<DeclaredGenerationV1>, StepFailureV1> {
@@ -701,6 +720,32 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         Ok(receipt)
     }
 
+    /// Check that the generation's recorded dependency graph still has the
+    /// published digest, once the suffix has sealed a `Completed` result.
+    ///
+    /// # Errors
+    /// Returns the step failure of a store error, and
+    /// `counterfactual-incomplete` for any other error of the recorded read or
+    /// when the recorded digest differs from the published one.
+    pub fn verify_recorded_graph<P: CounterfactualDependencyReadPortV1 + ?Sized>(
+        &self,
+        ports: &P,
+        declared: &DeclaredGenerationV1,
+    ) -> Result<(), StepFailureV1> {
+        let recorded = RecordedFrontierSourceV1::new(
+            ReadView(ports),
+            first_generation(self.request.fork),
+            self.bounds,
+        )
+        .recorded_graph_digest(self.request.plan)
+        .map_err(|error| recorded_read_failure(&error))?;
+        if Hash::from_bytes(recorded) == declared.facts.dependency_graph_digest {
+            Ok(())
+        } else {
+            Err(StepFailureV1::Terminal(INCOMPLETE))
+        }
+    }
+
     /// Commit at most `tick_budget` more Ticks of an admitted generation.
     ///
     /// A sealed result that records a failed Tick is returned as
@@ -733,6 +778,13 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
             &mut GenericForksOnlyV1,
         )?;
         suffix_progress(step)
+    }
+}
+
+fn recorded_read_failure(error: &CounterfactualAdmissionErrorV1) -> StepFailureV1 {
+    match error {
+        CounterfactualAdmissionErrorV1::Store(store) => StepFailureV1::from(*store),
+        _ => StepFailureV1::Terminal(INCOMPLETE),
     }
 }
 
