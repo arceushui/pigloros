@@ -137,8 +137,6 @@ fn registry_holding(
     Ok(registry)
 }
 
-/// A pending epoch-one record of an owner id that the generic registry path
-/// accepts whatever its form.
 fn pend_owner(store: &mut SqliteStore, owner_id: &str, seed: u8) -> TestResult {
     let identity = KeyIdentityV1::new(
         OwnerIdV1::new(owner_id)?,
@@ -289,8 +287,6 @@ fn installed_store(
     Ok(database)
 }
 
-/// The store and the lock a root composes, without the startup steps, so
-/// that a test builds a state that the destruction resume has not touched.
 struct Parts {
     store: QualifiedSqliteStoreV1,
     lock: SubjectEncryptorLock,
@@ -322,7 +318,6 @@ fn open_store(database: &Path) -> TestResult<QualifiedSqliteStoreV1> {
     Ok(composed.store)
 }
 
-/// The empty ledger and the key directory that compose leaves behind.
 fn prepare_state(lock: &SubjectEncryptorLock) -> TestResult {
     let empty = SubjectNonceLedgerV1::new(Vec::new())?;
     lock.provision_nonce_ledger_if_absent(empty.as_bytes())
@@ -341,8 +336,6 @@ fn open_parts(state: &Path, database: &Path) -> TestResult<Parts> {
     Ok(Parts { store, lock })
 }
 
-/// The parts of one test and the directory whose retired guards the test
-/// gives back, so tests sharing a process never exhaust the retirement slot.
 struct ClosingRoot(Vec<Parts>, PathBuf);
 
 impl Drop for ClosingRoot {
@@ -392,8 +385,6 @@ impl World {
         composed.map_or_else(Some, |root| root.close().err())
     }
 
-    /// Close the parts, run `sql` over the closed store, compose the owner
-    /// root as the next invocation does, close it, and open the parts again.
     fn restart_after(&mut self, sql: &str) -> TestResult<Option<OwnerRootErrorV1>> {
         self.close_parts()?;
         self.raw_connection()?.execute_batch(sql)?;
@@ -498,7 +489,6 @@ impl World {
         )
     }
 
-    /// The wrap and the binding of the identity.
     fn stage_all(&mut self, byte: u8, epoch: u64) -> TestResult {
         self.stage_wrap(byte, epoch)?;
         self.stage_binding(byte, epoch)
@@ -1412,8 +1402,6 @@ fn a_ledger_row_that_reappears_after_its_receipt_was_confirmed_blocks_the_tombst
     world.expect_pending(1, 1)
 }
 
-/// An identity whose three receipts are all confirmed, so the final check is
-/// the only thing between it and the tombstone.
 fn all_confirmed() -> TestResult<World> {
     let mut world = pending_one()?;
     for kind in [WRAP, BINDING, SNL1] {

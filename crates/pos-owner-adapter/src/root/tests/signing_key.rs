@@ -1,6 +1,3 @@
-//! The owner signing key file: creation, reload, refusals and the registered
-//! identity check.
-
 use std::os::unix::fs::symlink;
 
 use super::*;
