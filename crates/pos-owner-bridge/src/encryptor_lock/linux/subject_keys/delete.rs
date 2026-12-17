@@ -9,9 +9,10 @@ use rustix::fs::{self, AtFlags, Mode};
 use rustix::io::Errno;
 
 use super::super::{
-    enforce, lock_file, validate_file_identity, SubjectOwnerExclusiveGuard, FILE_FLAGS,
+    enforce, lock_private, private_regular, validate_file_identity, SubjectOwnerExclusiveGuard,
+    FILE_FLAGS,
 };
-use super::{SubjectEncryptorLock, SubjectKeyArtifactName, SubjectKeyArtifactSlot};
+use super::{SubjectEncryptorLock, SubjectKeyArtifactName};
 use crate::{BridgeError, UnavailableCode};
 
 /// The points after which a test may interrupt a deletion.
@@ -25,11 +26,25 @@ enum DeletionStage {
     DirectorySynced,
 }
 
+/// Why a deletion could not begin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SubjectKeyArtifactBeginError {
+    /// A present name holds a file that is not a singly linked regular file
+    /// owned by the effective UID with mode exactly 0600. No retry clears it.
+    #[error("subject key artifact is not private")]
+    NotPrivate,
+    /// A guard of another lock or owner, an unsafe directory, a name that is
+    /// not one path component, contention, or an I/O failure. A later attempt
+    /// may succeed.
+    #[error("subject key artifact deletion is unavailable")]
+    Unavailable,
+}
+
 /// The file observed on the opened, locked handle of one present name.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectKeyArtifactObservation {
-    /// The name that holds the file.
-    pub slot: SubjectKeyArtifactSlot,
+    /// The directory entry name that holds the file.
+    pub name: Vec<u8>,
     /// The `[st_dev, st_ino]` pair of the locked handle, taken before any
     /// unlink, as `store_file_id` yields it for the file-id encoding.
     pub file_id: [u64; 2],
@@ -43,7 +58,7 @@ pub struct SubjectKeyArtifactObservation {
 #[must_use = "dropping the deletion unlinks nothing"]
 pub struct SubjectKeyArtifactDeletion<'owner> {
     directory: OwnedFd,
-    names: [String; 2],
+    names: Vec<Vec<u8>>,
     opened: Vec<Option<OwnedFd>>,
     observations: Vec<SubjectKeyArtifactObservation>,
     owner: PhantomData<&'owner ()>,
@@ -54,10 +69,11 @@ impl SubjectEncryptorLock {
     /// and its `.tmp` name, as ADR-137 P5 deletes an orphan of this store.
     ///
     /// This is [`begin_subject_key_artifact_deletion`] followed by
-    /// [`SubjectKeyArtifactDeletion::finish`], with no observation recorded.
+    /// [`SubjectKeyArtifactDeletion::finish`], with no observation recorded
+    /// and no other name.
     ///
     /// # Errors
-    /// Returns what those two calls return.
+    /// Returns `Unavailable(InterfaceUnavailable)` when either call fails.
     ///
     /// [`begin_subject_key_artifact_deletion`]: Self::begin_subject_key_artifact_deletion
     pub fn delete_subject_key_artifact(
@@ -65,60 +81,74 @@ impl SubjectEncryptorLock {
         owner: &SubjectOwnerExclusiveGuard<'_>,
         name: &SubjectKeyArtifactName,
     ) -> Result<(), BridgeError> {
-        self.begin_subject_key_artifact_deletion(owner, name)
+        self.begin_subject_key_artifact_deletion(owner, name, &[])
+            .map_err(|_| BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable))
             .and_then(SubjectKeyArtifactDeletion::finish)
     }
 
-    /// Open and lock each present name of one reserved wrap or binding and
-    /// observe its file before anything is unlinked, so that the caller can
-    /// make the `Started` receipt durable first.
+    /// Open and lock each present name of one reserved wrap or binding, and
+    /// each name in `others`, and observe its file before anything is
+    /// unlinked, so that the caller can make the `Started` receipt durable
+    /// first.
     ///
     /// `owner` must be this lock's exclusive session/inventory lock of the
-    /// name's owner. The directory is admitted as staging admits it. Each
-    /// name must be absent or name a singly linked regular file owned by the
-    /// effective UID with mode exactly 0600 that no other holder locks. The
-    /// observation of a present name is the device and inode of that locked
-    /// handle; an absent name yields none. The bytes are neither read nor
-    /// parsed, and nothing is unlinked or written.
+    /// name's owner. The directory is admitted as staging admits it. Every
+    /// name, `others` included, must be one path component and must be absent
+    /// or name a singly linked regular file owned by the effective UID with
+    /// mode exactly 0600 that no other holder locks. The observation of a
+    /// present name is the device and inode of that locked handle; an absent
+    /// name yields none. The bytes are neither read nor parsed, and nothing is
+    /// unlinked or written.
     ///
     /// # Errors
-    /// Returns `Unavailable(InterfaceUnavailable)` for a guard of another lock
-    /// or owner, an unsafe directory, an entry at either name that is not such
-    /// a file, contention, or any I/O failure. Both names are untouched.
+    /// Returns `NotPrivate` when a present name holds a file that is not
+    /// private, and `Unavailable` for a guard of another lock or owner, an
+    /// unsafe directory, a name that is not one path component, contention, or
+    /// any I/O failure. Every name is untouched.
     pub fn begin_subject_key_artifact_deletion<'owner>(
         &self,
         owner: &'owner SubjectOwnerExclusiveGuard<'_>,
         name: &SubjectKeyArtifactName,
-    ) -> Result<SubjectKeyArtifactDeletion<'owner>, BridgeError> {
-        let names = [name.canonical(), name.temporary()];
+        others: &[Vec<u8>],
+    ) -> Result<SubjectKeyArtifactDeletion<'owner>, SubjectKeyArtifactBeginError> {
+        let names: Vec<Vec<u8>> = [name.canonical().into_bytes(), name.temporary().into_bytes()]
+            .into_iter()
+            .chain(others.iter().cloned())
+            .collect();
         enforce(owner.holds(self, &name.owner_id()))
+            .and_then(|()| enforce(components(&names)))
             .and_then(|()| self.admit_artifact_directory())
             .and_then(|directory| {
                 names
                     .iter()
-                    .map(|slot| open_present(&directory, slot))
+                    .map(|name| open_present(&directory, name))
                     .collect::<rustix::io::Result<Vec<_>>>()
                     .map(|opened| (directory, opened))
             })
+            .map_err(|_| SubjectKeyArtifactBeginError::Unavailable)
             .and_then(|(directory, opened)| {
-                [
-                    SubjectKeyArtifactSlot::Canonical,
-                    SubjectKeyArtifactSlot::Temporary,
-                ]
-                .into_iter()
-                .zip(&opened)
-                .filter_map(|(slot, file)| file.as_ref().map(|file| (slot, file)))
-                .map(|(slot, file)| observe(slot, file))
-                .collect::<rustix::io::Result<Vec<_>>>()
-                .map(|observations| SubjectKeyArtifactDeletion {
-                    directory,
-                    names,
-                    opened,
-                    observations,
-                    owner: PhantomData,
-                })
+                opened
+                    .into_iter()
+                    .map(Opening::file)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|opened| (directory, opened))
             })
-            .map_err(|_| BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable))
+            .and_then(|(directory, opened)| {
+                names
+                    .iter()
+                    .zip(&opened)
+                    .filter_map(|(name, file)| file.as_ref().map(|file| (name, file)))
+                    .map(|(name, file)| observe(name, file))
+                    .collect::<rustix::io::Result<Vec<_>>>()
+                    .map_err(|_| SubjectKeyArtifactBeginError::Unavailable)
+                    .map(|observations| SubjectKeyArtifactDeletion {
+                        directory,
+                        names,
+                        opened,
+                        observations,
+                        owner: PhantomData,
+                    })
+            })
     }
 }
 
@@ -176,34 +206,66 @@ impl SubjectKeyArtifactDeletion<'_> {
 }
 
 /// The device and inode of the locked `file`.
-fn observe(
-    slot: SubjectKeyArtifactSlot,
-    file: &OwnedFd,
-) -> rustix::io::Result<SubjectKeyArtifactObservation> {
+fn observe(name: &[u8], file: &OwnedFd) -> rustix::io::Result<SubjectKeyArtifactObservation> {
     fs::fstat(file).map(|stat| SubjectKeyArtifactObservation {
-        slot,
+        name: name.to_vec(),
         file_id: [stat.st_dev, stat.st_ino],
     })
 }
 
-/// Open and lock the file at `name`, or `None` when no entry has that name.
-fn open_present(directory: &OwnedFd, name: &str) -> rustix::io::Result<Option<OwnedFd>> {
+/// What opening one name found.
+enum Opening {
+    Absent,
+    Private(OwnedFd),
+    NotPrivate,
+}
+
+impl Opening {
+    fn file(self) -> Result<Option<OwnedFd>, SubjectKeyArtifactBeginError> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Private(file) => Ok(Some(file)),
+            Self::NotPrivate => Err(SubjectKeyArtifactBeginError::NotPrivate),
+        }
+    }
+}
+
+/// Whether every name is one path component of the directory.
+fn components(names: &[Vec<u8>]) -> bool {
+    names.iter().all(|name| component(name))
+}
+
+/// Whether `name` is one path component: not empty, not a dot entry, and
+/// without a separator or a NUL.
+fn component(name: &[u8]) -> bool {
+    !matches!(name, b"" | b"." | b"..") && !name.iter().any(|byte| matches!(byte, 0 | b'/'))
+}
+
+/// Open and lock the file at `name`, or report that no entry has that name or
+/// that the file is not private.
+fn open_present(directory: &OwnedFd, name: &[u8]) -> rustix::io::Result<Opening> {
     match fs::openat(directory, name, FILE_FLAGS, Mode::empty()) {
-        Ok(file) => lock_file(directory, name, &file).map(|()| Some(file)),
-        Err(error) if error == Errno::NOENT => Ok(None),
+        Ok(file) => fs::fstat(&file).and_then(|stat| {
+            if private_regular(&stat) {
+                lock_private(directory, name, &file).map(|()| Opening::Private(file))
+            } else {
+                Ok(Opening::NotPrivate)
+            }
+        }),
+        Err(error) if error == Errno::NOENT => Ok(Opening::Absent),
         Err(error) => Err(error),
     }
 }
 
 /// Unlink `name` only while it still names the locked `file`, then sync it.
-fn unlink(directory: &OwnedFd, name: &str, file: &OwnedFd) -> rustix::io::Result<()> {
+fn unlink(directory: &OwnedFd, name: &[u8], file: &OwnedFd) -> rustix::io::Result<()> {
     validate_file_identity(directory, name, file)
         .and_then(|()| fs::unlinkat(directory, name, AtFlags::empty()))
         .and_then(|()| fs::fsync(file))
 }
 
 /// The #206 confirmed absence: the no-follow lookup reports `ENOENT`.
-fn confirm_absent(directory: &OwnedFd, name: &str) -> rustix::io::Result<()> {
+fn confirm_absent(directory: &OwnedFd, name: &[u8]) -> rustix::io::Result<()> {
     enforce(fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).err() == Some(Errno::NOENT))
 }
 

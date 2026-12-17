@@ -1,5 +1,3 @@
-//! Two imported `SQLite` arms share one exact ledger through four validations.
-
 use super::super::super::{
     fixture::{Built, Fallible, Shape, Spec, World},
     Fault, ImportedVerifier,
@@ -42,8 +40,6 @@ fn sqlite_compare_case(
             TimelineId::new(),
         ),
     };
-    // Only retain the named database; the unbound keeper performs no work
-    // while the recovered public host holds its protected interval.
     let keeper = if access == SqliteReplayAccess::HeldMemory {
         Some(SqliteStore::open(&path)?)
     } else {
@@ -98,8 +94,6 @@ fn sqlite_compare_case(
             recovery,
         )?
     };
-    // Shared public Compare exercise checks all four admissions, both entire
-    // distinct nonempty seeded States on refusal, and both once-folded maps.
     exercise(host, fixture.world, &verifier, succeeds)?;
     drop(keeper);
     Ok(())
@@ -138,8 +132,6 @@ fn sqlite_compare_budget_cases(access: SqliteReplayAccess) -> Fallible<()> {
     }
     let (bytes, arm_rows, visits) = totals;
     let rows = arm_rows + 1;
-    // SQLite admission lookups select only this child, unlike Memory's scan
-    // over every import row. Both complete per-arm budgets are still charged.
     assert_eq!((rows, visits), (381, 42));
     for (bytes, rows, visits, succeeds) in [
         (bytes, rows, visits, true),

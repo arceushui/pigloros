@@ -1423,17 +1423,22 @@ impl DriverEventObservation {
     }
 }
 
-/// The closed composition error for `targets` over the count or field bound,
-/// or holding a duplicate.
+/// The closed composition error for a malformed, oversized or duplicate target set.
 fn invalid_intervention_targets(
     targets: &[InterventionTargetV1],
 ) -> Option<PluginCompositionErrorV1> {
     let invalid = targets.len() > MAX_INTERVENTION_TARGETS_V1
-        || targets
-            .iter()
-            .any(|target| target.target_field.len() > MAX_INTERVENTION_TARGET_FIELD_BYTES_V1)
+        || targets.iter().any(target_is_malformed)
         || has_duplicate_target(targets);
     invalid.then_some(PluginCompositionErrorV1::InvalidInterventionTargets)
+}
+
+fn target_is_malformed(target: &InterventionTargetV1) -> bool {
+    let field = &target.target_field;
+    target.target_schema_id == 0
+        || field.is_empty()
+        || field.len() > MAX_INTERVENTION_TARGET_FIELD_BYTES_V1
+        || field.chars().any(char::is_control)
 }
 
 fn has_duplicate_target(targets: &[InterventionTargetV1]) -> bool {
@@ -4660,6 +4665,23 @@ impl PluginRegistry {
     #[must_use]
     pub fn driver_count(&self) -> usize {
         self.plugins.values().filter(|e| e.driver.is_some()).count()
+    }
+
+    /// The Intervention targets the registered Drivers declared at
+    /// registration, in registration order, each distinct target once.
+    #[must_use]
+    pub fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        let mut targets: Vec<InterventionTargetV1> = Vec::new();
+        for target in self
+            .plugins
+            .values()
+            .flat_map(|entry| &entry.event_observation.intervention_targets)
+        {
+            if !targets.contains(target) {
+                targets.push(target.clone());
+            }
+        }
+        targets
     }
 
     /// Step all plugins that have a driver, collecting their event drafts.

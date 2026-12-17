@@ -68,7 +68,10 @@ pub use composition_fallback::{
     FallbackExecutionFactsV1, FallbackHostFactsV1, FallbackHostGrantsV1, FallbackRegistryFactsV1,
     FallbackTriggerCauseV1, FallbackValidationFieldV1, InvalidFallbackPolicyV1,
 };
-pub use counterfactual::host_ports::{CounterfactualEventReadPortV1, CounterfactualHostPortsV1};
+pub use counterfactual::host_ports::{
+    CounterfactualEventReadPortV1, CounterfactualHostPortsV1,
+    CounterfactualInterventionValueReadPortV1,
+};
 pub use decision_preview::{
     match_score_v1, ComputedRecommendationV1, MatchScoreErrorV1, OptionScoreV1, PreferenceWeightV1,
     PreviewClaimKeyV1, PreviewClaimV1, PreviewFailureCodeV1, PreviewOptionV1, PreviewOutcomeV1,
@@ -94,7 +97,9 @@ pub use erasure_host::{
     LocalFreezePreparationV1,
 };
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-pub use erasure_host::{ConsentRevocationJournalV1, GatewayRevocationSignerV1};
+pub use erasure_host::{
+    ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
+};
 #[cfg(target_os = "linux")]
 pub use erasure_host::{LocalErasureClassCountV1, LocalErasureProjectionV1};
 #[cfg(target_os = "linux")]

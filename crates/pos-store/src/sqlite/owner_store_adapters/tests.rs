@@ -530,19 +530,31 @@ fn a_staged_record_is_deleted_and_recovery_keeps_only_its_own_orphans() -> TestR
 }
 
 #[test]
+fn the_registry_is_present_absent_or_unreadable() -> TestResult {
+    let (_fixture, mut store) = opened()?;
+    assert!(store.guarded(key_registry_present)??);
+    closed(store)?;
+    let fixture = installed("DELETE FROM key_registry")?;
+    let mut store = fixture.open()?;
+    assert!(!store.guarded(key_registry_present)??);
+    closed(store)?;
+    let fixture = installed("UPDATE key_registry SET state_cbor = X'00'")?;
+    let mut store = fixture.open()?;
+    assert!(store.guarded(key_registry_present)?.is_err());
+    closed(store)
+}
+
+#[test]
 fn pending_destructions_list_the_registry_requests() -> TestResult {
     let (_fixture, mut store) = opened()?;
     let pending = store.guarded(pending_key_destructions)??;
     assert_eq!(
         pending,
-        PendingKeyDestructionsV1 {
-            subject_keys: vec![KeyDestructionRequestV1::new(
-                subject_identity(1, 1)?,
-                digest(9),
-                digest(200)
-            )],
-            signing_keys: Vec::new(),
-        }
+        vec![KeyDestructionRequestV1::new(
+            subject_identity(1, 1)?,
+            digest(9),
+            digest(200)
+        )]
     );
     Ok(())
 }
@@ -555,7 +567,7 @@ fn the_destroy_marking_marks_the_owners_keys_in_the_guarded_transaction() -> Tes
     assert_eq!(requests[0].identity, subject_identity(2, 1)?);
     assert_eq!(requests[0].expected_material_digest, digest(8));
     let pending = store.guarded(pending_key_destructions)??;
-    assert_eq!(pending.subject_keys.len(), 2);
+    assert_eq!(pending.len(), 2);
     Ok(())
 }
 
@@ -569,7 +581,7 @@ fn a_refused_destroy_marking_or_guarded_operation_marks_nothing() -> TestResult 
     })?;
     assert_eq!(rolled_back, Err("undo"));
     let pending = store.guarded(pending_key_destructions)??;
-    assert_eq!(pending.subject_keys.len(), 1);
+    assert_eq!(pending.len(), 1);
     Ok(())
 }
 
