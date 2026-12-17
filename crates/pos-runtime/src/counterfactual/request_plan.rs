@@ -16,7 +16,7 @@ use pos_conformance::counterfactual::plan::{
 };
 use pos_conformance::counterfactual::{InterventionOperationV1, InterventionV1};
 use pos_conformance::{ReplayClaimV1, UnknownEdgePolicyV1};
-use pos_core::EventId;
+use pos_core::{EntityId, EventId};
 use ulid::Ulid;
 
 use crate::community_plugin_host::cbor;
@@ -80,8 +80,8 @@ pub struct RequestedInterventionV1 {
 /// The host-known origin and authority shared by every Intervention of one member.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterventionOriginV1 {
-    /// The claim Event the member belongs to.
-    pub claim_event_id: EventId,
+    /// The claim-key entity of the request, known before any append and equal across retries.
+    pub request_entity: EntityId,
     /// The member ordinal, 0 for a single Fork.
     pub member: u8,
     /// The acting Principal.
@@ -338,7 +338,7 @@ fn intervention_of(
     let index = identity_index(index)?;
     let rationale = item.rationale.as_deref().unwrap_or(DEFAULT_RATIONALE_V1);
     Ok(InterventionV1 {
-        intervention_id: intervention_id(origin.claim_event_id, origin.member, index),
+        intervention_id: intervention_id(origin.request_entity, origin.member, index),
         target_schema_id: item.target_schema_id,
         target_entity_id: item.target_entity_id.clone(),
         target_field: item.target_field.clone(),
@@ -359,8 +359,8 @@ fn identity_index(index: usize) -> Result<u16, DerivationErrorV1> {
     u16::try_from(index).map_err(|_| DerivationErrorV1::InterventionIndex)
 }
 
-fn intervention_id(claim_event_id: EventId, member: u8, index: u16) -> [u8; 16] {
-    let mut material = claim_event_id.inner().to_bytes().to_vec();
+fn intervention_id(request_entity: EntityId, member: u8, index: u16) -> [u8; 16] {
+    let mut material = request_entity.inner().to_bytes().to_vec();
     material.push(member);
     material.extend_from_slice(&index.to_be_bytes());
     let key = blake3::derive_key(INTERVENTION_ID_CONTEXT, &material);
@@ -370,7 +370,7 @@ fn intervention_id(claim_event_id: EventId, member: u8, index: u16) -> [u8; 16] 
 fn intervention_provenance_digest(origin: &InterventionOriginV1, index: u16) -> [u8; 32] {
     let mut out = INTERVENTION_PROVENANCE_DOMAIN.to_vec();
     cbor::array(&mut out, 6);
-    cbor::text(&mut out, &origin.claim_event_id.to_string());
+    cbor::text(&mut out, &origin.request_entity.to_string());
     cbor::unsigned(&mut out, u64::from(origin.member));
     cbor::unsigned(&mut out, u64::from(index));
     cbor::text(&mut out, &origin.principal_id);
