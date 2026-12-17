@@ -128,8 +128,8 @@ impl SystemdServiceLimits {
     ///
     /// systemd mounts the tmpfs as root with `mode=0755` unless the options
     /// name a mode, which leaves it read-only to the dynamic user; `mode=1777`
-    /// makes it writable to the adapter, the only user in the attempt's mount
-    /// namespace. A zero ceiling is a literal zero-capacity limit, and tmpfs
+    /// makes it writable to the adapter, the only unprivileged user in the
+    /// attempt's mount namespace. A zero ceiling is a literal zero-capacity limit, and tmpfs
     /// reads `size=0` as unbounded, so no writable mount is requested at all.
     fn temporary_file_systems(&self) -> Vec<(String, String)> {
         if self.work_bytes == 0 {
