@@ -298,7 +298,7 @@ fn sandbox_input_descriptor(input: &[u8]) -> PayloadDescriptor {
 /// [`GuestExecution`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompletedAirGappedOutput {
-    /// Verified stdout bytes produced by the confined adapter.
+    /// The output bytes of the confined adapter's verified `EAO1` observation.
     pub stdout: Vec<u8>,
     /// BLAKE3 digest of the signed `SPR1` receipt.
     pub receipt_digest: [u8; 32],
@@ -309,7 +309,8 @@ pub struct CompletedAirGappedOutput {
 impl GuestExecution {
     /// Extract verified stdout and kernel-audited evidence from a completed
     /// Air-Gapped execution (requires `Completed` outcome, non-zero `KOE1`
-    /// digest, empty network transcripts, and present verified output).
+    /// digest, empty network transcripts, and a verified output that is an
+    /// `EAO1` observation of output bytes).
     ///
     /// # Errors
     /// Returns [`GuestReportError`] when any record fails to decode or any
@@ -330,11 +331,17 @@ impl GuestExecution {
         }
         let stdout = self
             .with_verified_output(|_, reader| {
-                let mut bytes = Vec::new();
-                reader.read_to_end(&mut bytes).map_err(super::io_error)?;
-                Ok(bytes)
+                crate::adapter_transport::read_observation(
+                    reader,
+                    crate::adapter_transport::MAX_OUTPUT_BYTES,
+                )
+                .map_err(super::io_error)
             })
             .map_err(unreportable)?
+            .and_then(|observation| match observation.result {
+                crate::evaluator::SubjectResult::Output(bytes) => Some(bytes),
+                _ => None,
+            })
             .ok_or(GuestReportError)?;
         Ok(CompletedAirGappedOutput {
             stdout,

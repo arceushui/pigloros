@@ -1449,10 +1449,35 @@ fn completed_air_gapped_output_checks_records_and_reads_verified_stdout() -> Tes
     let GuestTerminal::Execution(mut execution) = terminal else {
         return Err("expected execution".into());
     };
-    let output = execution.completed_air_gapped_output()?;
-    assert!(!output.stdout.is_empty());
+    // The served output is raw bytes, not an EAO1 observation.
+    assert_eq!(
+        execution.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
+
+    let observed = |result: crate::evaluator::SubjectResult| -> TestResult<GuestExecution> {
+        let mut stream = Vec::new();
+        crate::adapter_transport::write_observation(
+            &mut stream,
+            &crate::evaluator::SubjectObservation {
+                result,
+                usage: crate::evaluator::ResourceUsage::default(),
+            },
+        )?;
+        let mut file = tempfile::tempfile()?;
+        std::io::Write::write_all(&mut file, &stream)?;
+        execution_with_output(file, stream.len() as u64)
+    };
+    let mut captured = observed(crate::evaluator::SubjectResult::Output(b"capture".to_vec()))?;
+    let output = captured.completed_air_gapped_output()?;
+    assert_eq!(output.stdout, b"capture");
     assert_ne!(output.receipt_digest, [0; 32]);
     assert_ne!(output.agr1_digest, [0; 32]);
+    let mut unavailable = observed(crate::evaluator::SubjectResult::Unavailable)?;
+    assert_eq!(
+        unavailable.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
     Ok(())
 }
 

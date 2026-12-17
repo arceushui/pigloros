@@ -895,6 +895,16 @@ mod linux_subject_dispatch {
         Ok(())
     }
 
+    struct BrokenWrite;
+    impl std::io::Write for BrokenWrite {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn fake_provider_executable(_: &()) -> &Path {
         Path::new("/fake/provider")
     }
@@ -1036,7 +1046,30 @@ mod linux_subject_dispatch {
         let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
         let mut stdout = Vec::new();
         serve_air_gapped_subject_v1(Cursor::new(&eai1), &mut stdout, work.path(), &worker)?;
-        assert!(!stdout.is_empty());
+        // An attempt is answered with an EAO1 observation of the capture frame.
+        let observation =
+            pos_reference::adapter_transport::read_observation(Cursor::new(&stdout), 1 << 20)?;
+        let pos_reference::evaluator::SubjectResult::Output(frame) = observation.result else {
+            return Err("expected an output observation".into());
+        };
+        assert_eq!(observation.usage.output_bytes, frame.len() as u64);
+        // The frame is the capture the same request yields served directly.
+        let direct = tempfile::tempdir()?;
+        let mut direct_frame = Vec::new();
+        serve_air_gapped_subject_v1(
+            Cursor::new(&payloads[0]),
+            &mut direct_frame,
+            direct.path(),
+            &worker,
+        )?;
+        assert_eq!(frame, direct_frame);
+
+        // A broken output stream is an unavailable attempt.
+        let broken = tempfile::tempdir()?;
+        assert_eq!(
+            serve_air_gapped_subject_v1(Cursor::new(&eai1), BrokenWrite, broken.path(), &worker),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
         Ok(())
     }
 

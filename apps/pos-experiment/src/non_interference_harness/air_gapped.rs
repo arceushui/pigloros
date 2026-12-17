@@ -160,6 +160,7 @@ mod subject {
         ExecutionModeV1, NonInterferenceExecutionErrorV1, NonInterferenceFixturePairV1,
         NonInterferenceVariantV1,
     };
+    use pos_reference::evaluator::{ResourceUsage, SubjectObservation, SubjectResult};
 
     use super::super::g_fork::{g_fork_fixture_v1, serve_g_fork_local_subject_v1};
     use super::super::g_ops::{
@@ -209,8 +210,10 @@ mod subject {
     /// Serve one Air-Gapped non-interference request across all twelve canonical
     /// rows inside a confined attempt working directory.
     ///
-    /// Accepts either a direct canonical `NLQ1` frame or a Sandbox Provider
-    /// `EAI1` attempt whose `payload.bytes` carries the canonical `NLQ1` frame.
+    /// Accepts either a direct canonical `NLQ1` frame, answered with the
+    /// capture frame, or a Sandbox Provider `EAI1` attempt whose
+    /// `payload.bytes` carries the canonical `NLQ1` frame, answered with an
+    /// `EAO1` observation whose output is the capture frame.
     ///
     /// # Errors
     /// Returns the typed non-executed cause when the request is malformed,
@@ -227,7 +230,22 @@ mod subject {
             .take(MAX_REQUEST_BYTES_V1)
             .read_to_end(&mut raw_request)
             .map_err(NonInterferenceNonExecutedCauseV1::from)?;
-        let nlq1_bytes = decode_eai1_payload(&raw_request).unwrap_or(raw_request);
+        match decode_eai1_payload(&raw_request) {
+            Some(nlq1_bytes) => {
+                let mut frame = Vec::new();
+                serve_nlq1(nlq1_bytes, &mut frame, directory, worker_path)
+                    .and_then(|()| observe_output(frame, output))
+            }
+            None => serve_nlq1(raw_request, output, directory, worker_path),
+        }
+    }
+
+    fn serve_nlq1<W: Write>(
+        nlq1_bytes: Vec<u8>,
+        output: W,
+        directory: &Path,
+        worker_path: &Path,
+    ) -> Result<(), NonInterferenceNonExecutedCauseV1> {
         let request = decode_request(&nlq1_bytes)?;
         if request.mode != ExecutionModeV1::AirGapped {
             return Err(NonInterferenceNonExecutedCauseV1::Unsupported);
@@ -245,6 +263,35 @@ mod subject {
         pos_reference::adapter_transport::read_attempt(Cursor::new(raw))
             .ok()
             .map(|attempt| attempt.payload.bytes)
+    }
+
+    /// Answer a Sandbox Provider attempt with the `EAO1` observation whose
+    /// output is the capture `frame`, the stream the provider requires.
+    fn observe_output<W: Write>(
+        frame: Vec<u8>,
+        mut output: W,
+    ) -> Result<(), NonInterferenceNonExecutedCauseV1> {
+        let usage = ResourceUsage {
+            output_bytes: frame.len() as u64,
+            ..ResourceUsage::default()
+        };
+        pos_reference::adapter_transport::write_observation(
+            &mut output,
+            &SubjectObservation {
+                result: SubjectResult::Output(frame),
+                usage,
+            },
+        )
+        .map_err(unavailable)
+        .and_then(|()| {
+            output
+                .flush()
+                .map_err(NonInterferenceNonExecutedCauseV1::from)
+        })
+    }
+
+    fn unavailable<E>(_: E) -> NonInterferenceNonExecutedCauseV1 {
+        NonInterferenceNonExecutedCauseV1::Unavailable
     }
 
     fn unsupported<E>(_: E) -> NonInterferenceNonExecutedCauseV1 {
