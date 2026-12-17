@@ -1,8 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The real unlock adapter behind `OwnerBridge::unlock` (ADR-110 §8 unlock,
-//! §9 binding update; ADR-097 §5 cross-checks), driven by `FakeSurface`, the
-//! fixture signer and a test directory under the E16 encryptor lock. Each
-//! subject key is first enrolled through the real enrollment adapter.
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, DirBuilder, Permissions};
@@ -42,10 +38,6 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
-/// `N` bytes derived one-way from `label`, so no literal key material is used.
-///
-/// Byte `i` comes from `SHA-256(label || block)` with `block = i / 32`. The block counter
-/// saturates, which no caller reaches because every caller asks for at most 32 bytes.
 fn derived<const N: usize>(label: &str) -> [u8; N] {
     std::array::from_fn(|index| {
         let mut hasher = Sha256::new();
@@ -71,11 +63,9 @@ const WRAP_REFUSED: BridgeError = BridgeError::Owner(OwnerError::new(OwnerErrorK
 const REGISTRY_REFUSED: BridgeError = BridgeError::Owner(REGISTRY);
 const WRITE_REFUSED: BridgeError =
     BridgeError::Owner(OwnerError::new(OwnerErrorKind::DurableWrite));
-/// A credential ID that no enrolled wrap names.
 static FOREIGN_CREDENTIAL_ID: [u8; 1] = [0x99];
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// A private test directory, removed when dropped.
 struct Sandbox(PathBuf);
 
 impl Sandbox {
@@ -101,8 +91,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes).and_then(|()| fs::set_permissions(path, Permissions::from_mode(0o600)))
 }
 
-/// A held encryptor lock over a fresh test directory with an empty SNL1
-/// ledger, and the volatile store that enrollments register in.
 struct Fixture {
     lock: SubjectEncryptorLock,
     store: VolatileEnrollmentStore,
@@ -125,8 +113,6 @@ impl Fixture {
         })
     }
 
-    /// A fixture with `SUBJECT` enrolled at epoch 1 under `CREDENTIAL_ID`
-    /// and the page `first`, and at epoch 2 under `SECOND_CREDENTIAL_ID`.
     fn enrolled(first: HonestConfig) -> TestResult<Self> {
         let mut fixture = Self::new()?;
         fixture.enroll(first, 5)?;
@@ -211,7 +197,6 @@ fn honest() -> HonestConfig {
     HonestConfig::standard(&CREDENTIAL_ID)
 }
 
-/// An owner bridge over `FakeSurface` and the honest fixture page.
 fn bridge(page: HonestConfig) -> TestResult<Bridge> {
     let clock = FakeClock::start();
     let loopback = FakeLoopback::default();
@@ -233,7 +218,6 @@ fn bridge(page: HonestConfig) -> TestResult<Bridge> {
     ))
 }
 
-/// Open an unlock of `SUBJECT` at `epoch`.
 fn open<'a>(
     lock: &'a SubjectEncryptorLock,
     store: &mut impl UnlockStore,
@@ -242,8 +226,6 @@ fn open<'a>(
     OwnerUnlockAdapter::open(lock, SUBJECT, epoch, store)
 }
 
-/// Run one unlock of `adapter` through a bridge over `page`, started one Get
-/// after enrollment's confirmation so its counter passes the enrolled one.
 fn unlock(
     page: HonestConfig,
     adapter: &mut OwnerUnlockAdapter<'_>,
@@ -251,7 +233,6 @@ fn unlock(
     unlock_from(1, page, adapter)
 }
 
-/// Run one unlock whose authenticator counter starts at `start_counter`.
 fn unlock_from(
     start_counter: u32,
     mut page: HonestConfig,
@@ -264,7 +245,6 @@ fn unlock_from(
     Ok(outcome)
 }
 
-/// The fixture authenticator's PRF of `prf_input`.
 fn prf(prf_input: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let mut hasher = Sha256::new();
     hasher.update(honest().prf_secret);
@@ -272,7 +252,6 @@ fn prf(prf_input: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(hasher.finalize().into())
 }
 
-/// Call `open_pending` directly with the fixture PRF of the adapter's wrap.
 fn open_pending(adapter: &mut OwnerUnlockAdapter<'_>) -> Result<(), BridgeError> {
     let slot = prf(adapter.request().prf_input());
     let opened = adapter.open_pending(PrfOutput::new(&slot));
@@ -301,7 +280,6 @@ const fn input_of(binding: SubjectCredentialBindingV1<'_>) -> SubjectCredentialB
     }
 }
 
-/// `bytes`, a binding, re-encoded with `edit` applied to its fields.
 fn edited(
     bytes: &[u8],
     edit: impl FnOnce(&mut SubjectCredentialBindingInputV1<'_>),
@@ -327,7 +305,6 @@ fn sign_count(bytes: &[u8]) -> Option<u32> {
         .map(SubjectCredentialBindingV1::sign_count)
 }
 
-/// Valid `SubjectKeyWrapV1` bytes for `SUBJECT` at epoch 1 under `rp_id`.
 fn wrap_fixture(rp_id: &str, salt_label: &str) -> TestResult<Vec<u8>> {
     let params = SubjectKeyWrapParamsV1 {
         subject_id: entity(SUBJECT),
@@ -355,7 +332,6 @@ fn decode(bytes: &[u8]) -> TestResult<SubjectCredentialBindingV1<'_>> {
     Ok(binding)
 }
 
-/// A store whose registry identity has the root fingerprint `.0`.
 struct Fingerprint([u8; 32]);
 
 impl UnlockStore for Fingerprint {
@@ -389,15 +365,12 @@ fn unlock_cross_checks_updates_the_binding_and_releases_the_root_and_wrap() -> T
         ),
     ];
     assert_ne!(cases[0].3, cases[1].3);
-    // Each epoch unlocks on its own, beside the other epoch's artifacts.
     for (epoch, page, binding, digest) in cases {
         let wrap = fixture.wrap(epoch)?;
         let mut adapter = open(&fixture.lock, &mut fixture.store, epoch)?;
         let request = adapter.request();
         assert_eq!(request.prf_input(), &wrap.params().prf_input);
         assert_eq!(request.binding()?, decode(&binding)?);
-        // The owner lock is held shared: another shared hold coexists with
-        // it, the exclusive lock does not.
         assert!(fixture
             .lock
             .try_lock_subject_owner_shared(&owner(SUBJECT))
@@ -416,8 +389,6 @@ fn unlock_cross_checks_updates_the_binding_and_releases_the_root_and_wrap() -> T
             .try_lock_subject_owner_exclusive(&owner(SUBJECT))
             .is_ok());
 
-        // Only this epoch's binding changed, to exactly the stored binding
-        // with the accepted counter, and no staging name is left behind.
         let expected = edited(&binding, |input| input.sign_count = 2)?;
         assert_eq!(fixture.read(&binding_name(epoch))?, expected);
         assert_eq!(fixture.names()?, names);
@@ -460,7 +431,6 @@ fn a_second_entry_for_an_unlocked_epoch_is_refused_and_keeps_the_first_root() ->
     let first = unlock(honest(), &mut adapter)??;
     drop(adapter);
     let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
-    // The first unlock stored counter 1, so a second authenticator must pass it.
     let second = unlock_from(2, honest(), &mut adapter)??;
     drop(adapter);
     assert_eq!(first.install_into(&mut keys), Ok(keys.key_identity(1)));
@@ -502,14 +472,11 @@ fn a_binding_update_follows_the_counter_and_backup_rules_of_the_opened_binding()
     let enrolled = fixture.read(&name)?;
     assert_eq!(sign_count(&enrolled), Some(0));
     let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
-    // Nothing is written before a root has been opened.
     assert_eq!(
         adapter.persist_binding_update(&update(0, false)),
         Err(REGISTRY)
     );
     open_pending(&mut adapter)?;
-    // A zero counter may stay zero; any other counter must strictly advance
-    // over the last one written.
     for (count, accepted) in [
         (0, true),
         (3, true),
@@ -529,7 +496,6 @@ fn a_binding_update_follows_the_counter_and_backup_rules_of_the_opened_binding()
             assert_eq!(fixture.read(&name)?, before, "{count}");
         }
     }
-    // A backup state without backup eligibility is refused.
     assert_eq!(
         adapter.persist_binding_update(&update(5, true)),
         Err(REGISTRY)
@@ -548,7 +514,6 @@ fn a_wrong_prf_fails_the_open_and_leaves_the_binding() -> TestResult {
         ..honest()
     };
     assert_eq!(unlock(page, &mut adapter)?.err(), Some(WRAP_REFUSED));
-    // No root was opened, so no update is accepted either.
     assert_eq!(
         adapter.persist_binding_update(&update(2, false)),
         Err(REGISTRY)
@@ -573,7 +538,6 @@ fn a_later_failed_open_withdraws_the_earlier_success() -> TestResult {
         Err(REGISTRY)
     );
     assert_eq!(fixture.read(&binding_name(1))?, binding);
-    // A fresh successful open lets the same update through.
     open_pending(&mut adapter)?;
     assert_eq!(adapter.persist_binding_update(&update(2, false)), Ok(()));
     assert_eq!(sign_count(&fixture.read(&binding_name(1))?), Some(2));
@@ -601,8 +565,6 @@ fn a_root_whose_fingerprint_is_not_the_registry_identitys_is_refused() -> TestRe
 fn an_update_writes_only_over_the_wrap_and_binding_it_opened() -> TestResult {
     let mut fixture = Fixture::enrolled(honest())?;
     let name = binding_name(1);
-    // Two unlocks hold the shared lock together. The first update wins; the
-    // second, which opened the older binding, is refused.
     let mut first = open(&fixture.lock, &mut fixture.store, 1)?;
     let mut second = open(&fixture.lock, &mut fixture.store, 1)?;
     open_pending(&mut first)?;
@@ -613,13 +575,10 @@ fn an_update_writes_only_over_the_wrap_and_binding_it_opened() -> TestResult {
         Err(REGISTRY)
     );
     assert_eq!(sign_count(&fixture.read(&name)?), Some(2));
-    // The winner's next update applies over the binding it wrote.
     assert_eq!(first.persist_binding_update(&update(3, false)), Ok(()));
     assert_eq!(sign_count(&fixture.read(&name)?), Some(3));
     drop((first, second));
 
-    // A wrap replaced after opening refuses the update, though the binding
-    // and the cross-check still hold.
     let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
     open_pending(&mut adapter)?;
     let wrap = fixture.read(&wrap_name(1))?;
@@ -644,11 +603,9 @@ fn a_failed_binding_replacement_is_a_durable_write_failure_and_releases_no_root(
     let path = fixture.path(&binding_name(1));
     let enrolled = fixture.read(&binding_name(1))?;
     let mut adapter = open(&fixture.lock, &mut fixture.store, 1)?;
-    // The replacement refuses a binding file that is not private.
     fs::set_permissions(&path, Permissions::from_mode(0o644))?;
     assert_eq!(unlock(honest(), &mut adapter)?.err(), Some(WRITE_REFUSED));
     assert_eq!(fixture.read(&binding_name(1))?, enrolled);
-    // The failure kept the opened binding, so a later unlock still updates.
     fs::set_permissions(&path, Permissions::from_mode(0o600))?;
     let entry = unlock(honest(), &mut adapter)?;
     let digest = entry
@@ -684,7 +641,6 @@ fn opening_refuses_the_nil_subject_an_unknown_epoch_a_held_owner_and_no_registra
         ))
     );
     drop(held);
-    // The store refuses an identity it has not registered.
     let mut empty = VolatileEnrollmentStore::new(FILE);
     assert_eq!(
         open(&fixture.lock, &mut empty, 1).err(),
@@ -785,8 +741,6 @@ fn opening_refuses_a_wrap_outside_localhost_and_a_binding_of_another_subject_or_
         let opened = open(&fixture.lock, &mut fixture.store, 1);
         assert_eq!(opened.err(), Some(REGISTRY_REFUSED), "{case}");
     }
-    // The same replacement wrap under `localhost` passes the cross-check:
-    // only the RP ID refused it above.
     let mut fixture = Fixture::enrolled(honest())?;
     fixture.put(
         &wrap_name(1),

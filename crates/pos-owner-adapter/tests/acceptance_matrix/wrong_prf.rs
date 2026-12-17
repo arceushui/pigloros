@@ -1,6 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! A wrong PRF output never authenticates: enrollment abandons the candidate
-//! before it stages anything, and unlock releases no root (ADR-091).
 
 use pos_owner_bridge::fake::honest::HonestConfig;
 
@@ -21,7 +19,6 @@ fn a_confirmation_under_another_prf_abandons_the_enrollment() -> TestResult {
     assert!(fixture.ledger_rows()?.is_empty());
     assert!(fixture.staged()?.is_empty());
     assert!(fixture.store.registrations()?.is_empty());
-    // Nothing was left behind: the honest enrollment takes epoch 1.
     fixture.enroll(SUBJECT, page(SUBJECT))??;
     assert_eq!(fixture.names()?, artifact_names(&[SUBJECT]));
     Ok(())
@@ -35,7 +32,6 @@ fn an_unlock_under_another_prf_releases_no_root_and_keeps_the_binding() -> TestR
         substitute_get_prf: Some(derived("substituted prf output")),
         ..page(SUBJECT)
     };
-    // An authenticator holding another PRF secret answers the same way.
     let other_secret = HonestConfig {
         prf_secret: derived("another authenticator secret"),
         ..page(SUBJECT)

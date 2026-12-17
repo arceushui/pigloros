@@ -81,8 +81,6 @@ fn create_store(path: &Path, owners: &[EntityId]) -> TestResult {
     Ok(())
 }
 
-/// An installed store, bound to a mode, with an empty P1 registry and one
-/// root Timeline for each of `owners`.
 fn installed(owners: &[EntityId]) -> TestResult<Fixture> {
     let fixture = Fixture {
         state: private_directory()?,
@@ -298,7 +296,6 @@ fn distinct(registration: SubjectKeyRegistration, seed: u8) -> SubjectKeyRegistr
     }
 }
 
-/// Stage `epoch` for `subject` through `stores` and register it.
 fn stage_and_register(
     stores: &mut QualifiedOwnerStores<'_>,
     registration: &SubjectKeyRegistration,
