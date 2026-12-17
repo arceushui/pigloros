@@ -1,4 +1,6 @@
 #![cfg(any(test, feature = "test-support"))]
+//! The owner root: the startup order, the reports, the closed store, the
+//! nonce ledger seam and the signing identity registrar.
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
@@ -26,6 +28,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const MAIN: &str = "store.db";
 const LEDGER: &str = "subject-nonce-ledger.v1";
 
+/// `N` bytes derived one-way from `label`, so no literal key material is used.
 fn derived<const N: usize>(label: &str) -> [u8; N] {
     std::array::from_fn(|index| {
         let mut hasher = Sha256::new();
@@ -78,6 +81,7 @@ fn bind_if(store: &mut SqliteStore, bind: bool) -> TestResult {
     Ok(())
 }
 
+/// A new store at `MAIN`, optionally bound to a mode, made private.
 fn create_store(directory: &Path, bind: bool) -> TestResult {
     let path = directory.join(MAIN);
     let mut store = open_new(&path)?;
@@ -448,6 +452,99 @@ fn composing_over_an_absent_registry_writes_none_and_registration_creates_it() -
 }
 
 #[test]
+fn a_store_without_a_key_registry_has_nothing_to_resume_and_composes() -> TestResult {
+    let fixture = installed(true)?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let seams = root.seams();
+    assert_eq!(
+        resume_destructions(seams.lock, seams.store),
+        Err(DestructionFailureV1::DestructionRetryLater)
+    );
+    root.close()?;
+    recompose(&fixture)
+}
+
+fn report_failing(failure: DestructionFailureV1) -> TestResult<DestructionReportV1> {
+    Ok(DestructionReportV1 {
+        destroyed: Vec::new(),
+        failed: vec![(encryption_identity()?, failure)],
+    })
+}
+
+#[test]
+fn a_pass_that_cannot_run_or_meets_a_quarantine_refuses_readiness() -> TestResult {
+    assert_eq!(settle(Ok(DestructionReportV1::default())), Ok(()));
+    for failure in [
+        DestructionFailureV1::DestructionRetryLater,
+        DestructionFailureV1::ContextQuarantined,
+    ] {
+        assert_eq!(
+            settle(Err(failure)),
+            Err(OwnerRootErrorV1::InterfaceUnavailable)
+        );
+    }
+    assert_eq!(
+        settle(Ok(report_failing(
+            DestructionFailureV1::ContextQuarantined
+        )?)),
+        Err(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    Ok(())
+}
+
+fn mixed_report(failures: [DestructionFailureV1; 3]) -> TestResult<DestructionReportV1> {
+    let identity = encryption_identity()?;
+    Ok(DestructionReportV1 {
+        destroyed: Vec::new(),
+        failed: failures.map(|failure| (identity, failure)).to_vec(),
+    })
+}
+
+#[test]
+fn a_quarantine_at_any_position_of_a_mixed_report_refuses_readiness() -> TestResult {
+    use DestructionFailureV1::{
+        ArtifactIdentityMismatch, ContextQuarantined, DestructionRetryLater,
+    };
+    for failures in [
+        [
+            ArtifactIdentityMismatch,
+            ContextQuarantined,
+            DestructionRetryLater,
+        ],
+        [
+            ContextQuarantined,
+            ArtifactIdentityMismatch,
+            DestructionRetryLater,
+        ],
+        [
+            ArtifactIdentityMismatch,
+            DestructionRetryLater,
+            ContextQuarantined,
+        ],
+    ] {
+        assert_eq!(
+            settle(Ok(mixed_report(failures)?)),
+            Err(OwnerRootErrorV1::InterfaceUnavailable)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mixed_report_without_a_quarantine_does_not_refuse_readiness() -> TestResult {
+    use DestructionFailureV1::{ArtifactIdentityMismatch, DestructionRetryLater};
+    assert_eq!(
+        settle(Ok(mixed_report([
+            ArtifactIdentityMismatch,
+            DestructionRetryLater,
+            ArtifactIdentityMismatch
+        ])?)),
+        Ok(())
+    );
+    Ok(())
+}
+
+#[test]
 fn an_unreadable_key_registry_refuses_readiness() -> TestResult {
     let fixture = uninstalled(true)?;
     seed_fence_rows(
@@ -473,6 +570,8 @@ fn seed_fence_rows(fixture: &Fixture, statements: &str) -> TestResult {
     Ok(())
 }
 
+/// An installed store whose fence table received `statements` before the
+/// namespace install.
 fn installed_with_fence_rows(statements: &str) -> TestResult<Fixture> {
     let fixture = uninstalled(true)?;
     seed_fence_rows(&fixture, statements)?;
