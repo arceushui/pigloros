@@ -10,27 +10,32 @@ use std::time::Duration;
 use pos_core::trusted_clock::{GuardMonotonicSourceV1, ScriptedGuardMonotonicSourceV1};
 use pos_core::{
     AppendDedupScope, CanonicalBytes, ConsentAuthority, ConsentAuthorityErrorV1,
-    ConsentAuthorityOriginV1, ConsentAuthorityStateV1, ConsentLeaseGenerationV1, CoreError,
-    EntityId, ErasureErrorV1, ErasureInventoryPersistencePortV1,
-    ErasureProtectedEffectDispositionV1, ErasureProtectedEffectIntervalV1,
-    ErasureVerifiedEmptyInventoryQueryV1, ErasureVerifiedInventoryQueryV1, EventDraft, EventStore,
-    GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash,
-    KeyIdentityV1, KeyRoleV1, Kind, PublicKey, TimelineId, ERASURE_MAX_INVENTORY_REQUESTS,
+    ConsentAuthorityOriginV1, ConsentAuthorityStateV1, ConsentLeaseGenerationV1,
+    ConsentQuarantineCauseV1, CoreError, EntityId, ErasureErrorV1,
+    ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1,
+    ErasureProtectedEffectIntervalV1, ErasureVerifiedEmptyInventoryQueryV1,
+    ErasureVerifiedInventoryQueryV1, EventDraft, EventStore, GatewayModeBindingHostV1,
+    GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyIdentityV1, KeyRoleV1, Kind,
+    PublicKey, TimelineId, ERASURE_MAX_INVENTORY_REQUESTS,
 };
 
-use super::{QualifiedHostStoreV1, Refusal, StoreRefusalV1, StoreRetainedV1, BACKOFF_MILLIS};
+use super::{
+    QualifiedHostStoreV1, Refusal, RefusedV1, StoreRefusalV1, StoreRetainedV1, BACKOFF_MILLIS,
+};
 use crate::fork_replay::ForkReplayAuthorityReadPortV1;
 use crate::owner_store_admission::OwnerStoreAdmissionV1;
 use crate::owner_store_binding::{release_identity, OwnerStoreContextV1};
 use crate::owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1};
 use crate::owner_store_installation::install_owner_store_namespace_v1;
 use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
+#[cfg(target_os = "linux")]
+use crate::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1;
 use crate::sqlite::consent_revocation_signing::ConsentRevocationSigningV1;
 use crate::sqlite::consent_revocation_types::{
     ConsentRevocationOperationIdV1, ConsentRevocationPublishedStateV1, ConsentRevocationRequestV1,
 };
 use crate::sqlite::consent_revocation_writers::ConsentRevocationAppendRequestV1;
-use crate::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
+use crate::sqlite::erasure_fence_ready::{ErasureFenceNotReadyV1, ErasureFenceReadyV1};
 use crate::sqlite::SqliteStore;
 use crate::{ForkReplayReadBudgetV1, ForkReplayReadLimitsV1};
 
@@ -227,6 +232,7 @@ fn a_changed_witness_quarantines_the_view_for_good() -> TestResult {
     assert!(quarantined());
     assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::Quarantined));
     assert!(quarantined());
+    assert!(fixture.slept().is_empty());
     assert_eq!(view.close().err(), Some(StoreRetainedV1));
     Ok(())
 }
@@ -518,4 +524,208 @@ fn a_pending_journal_row_is_restamped_to_the_lease_generation() -> TestResult {
     assert_eq!(restamped.map(|(_, _, fence)| fence), Some(2));
     view.close()?;
     Ok(())
+}
+
+fn held_elsewhere(fixture: &Fixture) -> bool {
+    fixture.while_busy(|| ()).is_err()
+}
+
+#[test]
+fn a_nested_snapshot_does_not_release_the_interval_span_it_runs_under() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let authority = authority();
+    let interval = view.begin_protected_effect_interval()?;
+    assert_eq!(interval, ErasureProtectedEffectIntervalV1::Owned);
+    assert!(held_elsewhere(&fixture));
+    view.begin_consent_snapshot(&authority, &mut |_| {}).ok();
+    view.end_consent_snapshot(&authority).ok();
+    assert!(held_elsewhere(&fixture));
+    view.close().ok();
+    Ok(())
+}
+
+#[test]
+fn a_nested_interval_finish_does_not_release_the_snapshot_span() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let authority = authority();
+    view.begin_consent_snapshot(&authority, &mut |_| {})?;
+    view.finish_protected_effect_interval(
+        ErasureProtectedEffectIntervalV1::Owned,
+        ErasureProtectedEffectDispositionV1::Rollback,
+    )
+    .ok();
+    assert!(held_elsewhere(&fixture));
+    view.end_consent_snapshot(&authority).ok();
+    assert!(!held_elsewhere(&fixture));
+    view.close().ok();
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_begun_under_an_interval_with_a_quarantined_authority_is_refused() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let interval = view.begin_protected_effect_interval()?;
+    let quarantined = authority();
+    quarantined.quarantine(ConsentQuarantineCauseV1::Unknown);
+    assert_eq!(
+        view.begin_consent_snapshot(&quarantined, &mut |_| {}),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
+    assert!(held_elsewhere(&fixture));
+    view.finish_protected_effect_interval(interval, ErasureProtectedEffectDispositionV1::Rollback)?;
+    assert!(!held_elsewhere(&fixture));
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn ending_a_snapshot_for_a_quarantined_authority_releases_the_hold_anyway() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let authority = authority();
+    view.begin_consent_snapshot(&authority, &mut |_| {})?;
+    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    assert_eq!(
+        view.end_consent_snapshot(&authority),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
+    assert!(!held_elsewhere(&fixture));
+    view.close().ok();
+    Ok(())
+}
+
+#[test]
+fn a_scheduled_refusal_keeps_refusing_every_later_call() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    view.refuse_from_call_for_test(2, StoreRefusalV1::Busy);
+    assert!(view.list_timelines().is_ok());
+    for _ in 0..3 {
+        assert!(matches!(view.list_timelines(), Err(CoreError::StoreBusy)));
+    }
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_later_success_clears_an_unreported_refusal() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let refused = fixture.while_busy(|| view.list_timelines())?;
+    assert!(matches!(refused, Err(CoreError::StoreBusy)));
+    assert!(view.list_timelines().is_ok());
+    assert_eq!(view.take_store_refusal(), None);
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_panic_under_an_open_span_quarantines_and_retains_the_connection() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let authority = authority();
+    view.begin_protected_effect_interval()?;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        view.in_consent_snapshot(&authority, &mut |_| {}, &mut |_| {
+            std::panic::resume_unwind(Box::new("read panicked"))
+        })
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::Quarantined));
+    assert_eq!(view.close().err(), Some(StoreRetainedV1));
+    Ok(())
+}
+
+fn pinned<T: RefusedV1 + std::fmt::Debug>(kind: StoreRefusalV1, expected: &T) -> (String, String) {
+    (format!("{:?}", T::refused(kind)), format!("{expected:?}"))
+}
+
+fn both<T: RefusedV1 + std::fmt::Debug>(busy: &T, quarantined: &T) -> Vec<(String, String)> {
+    vec![
+        pinned::<T>(StoreRefusalV1::Busy, busy),
+        pinned::<T>(StoreRefusalV1::Quarantined, quarantined),
+    ]
+}
+
+fn pinned_mappings() -> Vec<(String, String)> {
+    use crate::{
+        ClassifiedCounterfactualErrorV1 as Classified,
+        ForkAdmissionAuthorityErrorV1 as AdmissionAuthority,
+        ForkDeliveryJournalErrorV1 as Delivery, ForkEventAuthorityErrorV1 as EventAuthority,
+        ForkReplayAuthorityReadErrorV1 as ReplayRead,
+        ForkReplayLineageReadErrorV1 as ReplayLineage,
+    };
+    use pos_core::{
+        AdapterRecordingStoreErrorV1 as Adapter,
+        ArtifactRegistrationPersistenceErrorV1 as Artifact,
+        AuthorityPersistenceErrorV1 as Authority, CounterfactualStoreErrorV1 as Counterfactual,
+        ForkAdmissionErrorV1 as Admission, GatewayModeBindingErrorV1 as Mode,
+        GatewayRevisionErrorV1 as Revision,
+    };
+    let classified = Classified::Store(Counterfactual::StorageFailure);
+    [
+        both(
+            &ErasureErrorV1::ReceiptCommitFailed,
+            &ErasureErrorV1::ReceiptCommitFailed,
+        ),
+        both(
+            &Delivery::StorageIndeterminate,
+            &Delivery::StorageIndeterminate,
+        ),
+        both(
+            &EventAuthority::StorageIndeterminate,
+            &EventAuthority::StorageIndeterminate,
+        ),
+        both(
+            &AdmissionAuthority::StorageIndeterminate,
+            &AdmissionAuthority::StorageIndeterminate,
+        ),
+        both(
+            &Admission::StorageIndeterminate,
+            &Admission::StorageIndeterminate,
+        ),
+        both(&Mode::Unavailable, &Mode::Unavailable),
+        both(&Revision::Unavailable, &Revision::Unavailable),
+        both(&Authority::Unavailable, &Authority::Unavailable),
+        both(&Adapter::StorageFailure, &Adapter::StorageFailure),
+        both(&Artifact::StorageFailure, &Artifact::StorageFailure),
+        both(
+            &Counterfactual::StorageFailure,
+            &Counterfactual::StorageFailure,
+        ),
+        both(&classified, &classified),
+        both(&ErasureFenceNotReadyV1, &ErasureFenceNotReadyV1),
+        both(
+            &ReplayLineage::Read(ReplayRead::Unavailable),
+            &ReplayLineage::Read(ReplayRead::StorageUnavailable),
+        ),
+        both(&ReplayRead::Unavailable, &ReplayRead::StorageUnavailable),
+        both(
+            &PluginTrustPolicyRegistryErrorV1::StorageBusy,
+            &PluginTrustPolicyRegistryErrorV1::StorePoisoned,
+        ),
+        both(
+            &Refusal::RetryBoundExhausted,
+            &Refusal::Authority(
+                super::super::consent_revocation_types::ConsentAuthorityErrorV1::Quarantined,
+            ),
+        ),
+        both(
+            &CoreError::StoreBusy,
+            &CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Quarantined),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+#[test]
+fn every_port_error_type_maps_each_refusal_kind_as_pinned() {
+    for (mapped, pinned) in pinned_mappings() {
+        assert_eq!(mapped, pinned);
+    }
 }
