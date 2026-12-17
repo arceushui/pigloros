@@ -68,14 +68,29 @@ trait RefusedV1 {
 }
 
 /// The host store ports over one qualified connection.
+///
+/// The host is single-threaded: a call from another thread joins the span an
+/// earlier call left open. The view lock is held while a call sleeps or runs
+/// a caller's closure, so re-entering the view from either deadlocks. The
+/// fresh native proof is taken once, when a span begins; ending a span only
+/// rechecks the retained witnesses.
 pub struct QualifiedHostStoreV1 {
     state: Mutex<ViewStateV1>,
     sleep: Box<dyn Fn(Duration) + Send + Sync>,
 }
 
+/// What opened the span that is held across calls, so that only the matching
+/// end call releases it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SpanKindV1 {
+    Interval,
+    Snapshot,
+}
+
 struct ViewStateV1 {
     store: QualifiedSqliteStoreV1,
     span: Option<OwnerStoreSpanV1>,
+    span_kind: SpanKindV1,
     refusal: Option<StoreRefusalV1>,
     schedule: RefusalScheduleV1,
 }
@@ -117,7 +132,7 @@ const fn refusal_of(error: OwnerStoreBindingErrorV1) -> StoreRefusalV1 {
 
 impl ViewStateV1 {
     /// Take the hold of one call, retrying a busy hold on the backoff
-    /// schedule. The hold is not held while sleeping.
+    /// schedule. No guard is held while sleeping.
     fn acquire(
         &mut self,
         sleep: &mut dyn FnMut(Duration),
@@ -167,6 +182,7 @@ impl ViewStateV1 {
     /// says the operation began a transaction that a later call ends.
     fn run_opening<T>(
         &mut self,
+        kind: SpanKindV1,
         sleep: &mut dyn FnMut(Duration),
         operation: impl FnOnce(&mut SqliteStore, &mut dyn FnMut(Duration)) -> T,
         keeps: impl FnOnce(&T) -> bool,
@@ -181,6 +197,7 @@ impl ViewStateV1 {
             .and_then(|value| {
                 if keeps(&value) {
                     self.span = Some(held);
+                    self.span_kind = kind;
                     Ok(value)
                 } else {
                     self.release(held, value)
@@ -188,15 +205,18 @@ impl ViewStateV1 {
             })
     }
 
-    /// Like [`Self::run`], and release the open span afterwards when `ends`.
+    /// Like [`Self::run`], and release the open span afterwards when `ends`
+    /// and the span was opened by `kind`.
     fn run_closing<T>(
         &mut self,
+        kind: SpanKindV1,
         sleep: &mut dyn FnMut(Duration),
         operation: impl FnOnce(&mut SqliteStore, &mut dyn FnMut(Duration)) -> T,
         ends: bool,
     ) -> Result<T, StoreRefusalV1> {
         let value = self.run(sleep, operation)?;
-        match self.span.take_if(|_| ends) {
+        let opened_by = self.span_kind;
+        match self.span.take_if(|_| ends && opened_by == kind) {
             Some(open) => self.release(open, value),
             None => Ok(value),
         }
@@ -205,6 +225,8 @@ impl ViewStateV1 {
     fn close(self) -> Result<(), StoreRetainedV1> {
         let Self { store, span, .. } = self;
         if span.is_some() {
+            // The span holds the admission and the interlock the store's own
+            // drop quarantines under, so it goes first.
             drop(span);
             drop(store);
             return Err(StoreRetainedV1);
@@ -225,6 +247,7 @@ impl QualifiedHostStoreV1 {
             state: Mutex::new(ViewStateV1 {
                 store,
                 span: None,
+                span_kind: SpanKindV1::Interval,
                 refusal: None,
                 schedule: RefusalScheduleV1::default(),
             }),
@@ -236,9 +259,11 @@ impl QualifiedHostStoreV1 {
     /// `kind`, for tests that must reach a call inside a longer command.
     #[doc(hidden)]
     pub fn refuse_from_call_for_test(&self, from_call: u32, kind: StoreRefusalV1) {
-        if let Ok(mut state) = self.state.lock() {
-            state.schedule.from_call = Some((from_call, kind));
-        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.schedule.from_call = Some((from_call, kind));
     }
 
     /// The refusal of the last call, if that call was refused before its
@@ -297,11 +322,13 @@ impl QualifiedHostStoreV1 {
 
     fn opening<T, E: RefusedV1>(
         &self,
+        kind: SpanKindV1,
         operation: impl FnOnce(&mut SqliteStore) -> Result<T, E>,
         keeps: impl FnOnce(&Result<T, E>) -> bool,
     ) -> Result<T, E> {
         self.locked(|state| {
             state.run_opening(
+                kind,
                 &mut |wait| (self.sleep)(wait),
                 |store, _| operation(store),
                 keeps,
@@ -312,11 +339,13 @@ impl QualifiedHostStoreV1 {
 
     fn closing<T, E: RefusedV1>(
         &self,
+        kind: SpanKindV1,
         operation: impl FnOnce(&mut SqliteStore) -> Result<T, E>,
         ends: bool,
     ) -> Result<T, E> {
         self.locked(|state| {
             state.run_closing(
+                kind,
                 &mut |wait| (self.sleep)(wait),
                 |store, _| operation(store),
                 ends,
@@ -382,6 +411,7 @@ impl QualifiedHostStoreV1 {
     ) -> Result<(), ConsentAuthorityErrorV1> {
         self.locked(|state| {
             state.run_opening(
+                SpanKindV1::Snapshot,
                 sleep,
                 |store, sleep| begin_consent_snapshot(store, authority, sleep),
                 Result::is_ok,
@@ -403,6 +433,7 @@ impl QualifiedHostStoreV1 {
     ) -> Result<(), ConsentAuthorityErrorV1> {
         self.locked(|state| {
             state.run_closing(
+                SpanKindV1::Snapshot,
                 &mut |wait| (self.sleep)(wait),
                 |store, _| end_consent_snapshot(store, authority),
                 true,

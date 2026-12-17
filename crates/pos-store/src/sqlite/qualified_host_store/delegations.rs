@@ -46,7 +46,7 @@ use pos_plugin_content::ValidatedPluginBundleContentV1;
 use super::super::{
     Arc, ForkAppendSourcePermitV1, ForkClassifierRegistrarPermitV1, ForkEventSuffixV1, NonZeroU64,
 };
-use super::{QualifiedHostStoreV1, SqliteStore};
+use super::{QualifiedHostStoreV1, SpanKindV1, SqliteStore};
 #[cfg(target_os = "linux")]
 use crate::plugin_trust_registry::{
     ActivationEventInputV1, ActiveReleaseV1, AdmittedPluginReleaseReceiptV1,
@@ -166,6 +166,7 @@ delegate! {
             &self,
         ) -> Result<ErasureProtectedEffectIntervalV1, ErasureErrorV1> {
             self.opening(
+                SpanKindV1::Interval,
                 |store| {
                     <SqliteStore as ErasureInventoryPersistencePortV1>::begin_protected_effect_interval(
                         store,
@@ -180,6 +181,7 @@ delegate! {
             disposition: ErasureProtectedEffectDispositionV1,
         ) -> Result<(), ErasureErrorV1> {
             self.closing(
+                SpanKindV1::Interval,
                 |store| {
                     <SqliteStore as ErasureInventoryPersistencePortV1>::finish_protected_effect_interval(
                         store,
@@ -297,6 +299,7 @@ delegate! {
             budget: &mut ForkReplayReadBudgetV1<'_>,
         ) -> Result<ErasureProtectedEffectIntervalV1, ForkReplayLineageReadErrorV1> {
             self.opening(
+                SpanKindV1::Interval,
                 |store| {
                     <SqliteStore as ForkReplayAuthorityReadPortV1>::begin_fork_replay_read_interval(
                         store, budget,
