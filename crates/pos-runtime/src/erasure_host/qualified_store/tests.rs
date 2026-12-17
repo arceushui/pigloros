@@ -8,19 +8,34 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pos_core::{
+    AppendDedupScope, CanonicalBytes, CoreError, EntityId, EventDraft, Hash, KeyIdentityV1,
+    KeyRegistryStateV1, KeyRoleV1, Kind, PublicKey, TimelineEventEnvelopeV1, TimelineId,
+};
+use pos_core::{
     ConsentAuthority, ConsentAuthorityOriginV1, ConsentLeaseGenerationV1, ErasureHostErrorV1,
     ErasureProtectedOperationV1, ErasureRecoveryLimitsV1, GatewayModeBindingHostV1,
     GatewayModeBindingPortV1, GatewayModeProfileRefV1,
 };
+use pos_store::memory::MemoryStore;
 use pos_store::owner_store_binding::OwnerStoreContextV1;
 use pos_store::owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1};
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::qualified_host_store::{QualifiedHostStoreV1, StoreRefusalV1};
-use pos_store::sqlite::SqliteStore;
+use pos_store::sqlite::{
+    consent_revocation_signing::ConsentRevocationSigningV1,
+    consent_revocation_types::{
+        ConsentRevocationOperationIdV1, ConsentRevocationPublishedStateV1,
+        ConsentRevocationRequestV1,
+    },
+    consent_revocation_writers::ConsentRevocationAppendRequestV1,
+    SqliteStore,
+};
+use pos_store::StoreConfig;
 
 use super::super::{
-    ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, ErasureHostCloseErrorV1,
-    ErasureHostStatusV1,
+    consent_revocation::ConsentRevocationJournalStoreV1, consent_snapshot::ConsentSnapshotPortV1,
+    fence_ready::ErasureFenceReadyPortV1, ErasureCoordinatorCompositionV1, ErasureExecutionHostV1,
+    ErasureHostCloseErrorV1, ErasureHostStatusV1,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -167,5 +182,110 @@ fn a_quarantined_view_leaves_the_connection_retained_at_close() -> TestResult {
         .and_then(|mut sender| sender.create_timeline("alpha"))
         .is_err());
     assert_eq!(host.close(), Err(ErasureHostCloseErrorV1::Retained));
+    Ok(())
+}
+
+#[test]
+fn a_standard_host_closes_over_either_store() -> TestResult {
+    let memory = ErasureExecutionHostV1::recover_verified_empty(
+        Box::new(MemoryStore::new().without_erasure_gate()),
+        4,
+    )?;
+    memory.close().map_err(|_| "close")?;
+    let directory = tempfile::tempdir()?;
+    let path = directory
+        .path()
+        .join("standard.sqlite")
+        .to_str()
+        .map(str::to_owned)
+        .ok_or("path")?;
+    let sqlite = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    sqlite.close().map_err(|_| "close")?;
+    Ok(())
+}
+
+#[test]
+fn the_view_serves_the_fence_and_snapshot_ports_directly() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let frozen = TimelineId::new();
+    ErasureFenceReadyPortV1::plant_fence_row_for_test(&view, frozen, 2)?;
+    assert!(ErasureFenceReadyPortV1::timeline_has_fence_rows(
+        &view, frozen
+    )?);
+    let malformed = TimelineId::new();
+    ErasureFenceReadyPortV1::plant_malformed_fence_row_for_test(&view, malformed, 9)?;
+    assert!(ErasureFenceReadyPortV1::timeline_has_fence_rows(&view, malformed).is_err());
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    ConsentSnapshotPortV1::begin_consent_snapshot(&view, &authority, &mut no_sleep)?;
+    ConsentSnapshotPortV1::require_consent_in_open_transaction(&view, &authority)?;
+    ConsentSnapshotPortV1::end_consent_snapshot(&view, &authority)?;
+    view.close().map_err(|_| "close")?;
+    Ok(())
+}
+
+#[test]
+fn the_view_serves_the_journal_writers_directly() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("a leased composition carries a generation")?;
+    let request = ConsentRevocationRequestV1 {
+        timeline: TimelineId::new(),
+        subject_id: EntityId::new(),
+        grantee_id: EntityId::new(),
+        grant_seq: 1,
+    };
+    let absent = ConsentRevocationPublishedStateV1::Absent;
+    assert!(
+        ConsentRevocationJournalStoreV1::begin_consent_revocation_intent(
+            &view,
+            &request,
+            generation,
+            absent,
+            &mut no_sleep,
+        )
+        .is_err()
+    );
+    let sign = |_: &mut KeyRegistryStateV1, _: &TimelineEventEnvelopeV1, _: &CanonicalBytes| {
+        Err(CoreError::Storage("unused".to_owned()))
+    };
+    let signing = ConsentRevocationSigningV1 {
+        identity: KeyIdentityV1::new("gateway", KeyRoleV1::TimelineIntegritySigning, 1),
+        material_digest: Hash::from_bytes([1; 32]),
+        public_verification_key: PublicKey::from_bytes([2; 32]),
+        sign: &sign,
+    };
+    let append = ConsentRevocationAppendRequestV1 {
+        timeline: TimelineId::new(),
+        draft: EventDraft::new(
+            EntityId::new(),
+            Kind::new("consent.revoked.v1"),
+            CanonicalBytes::from_vec(Vec::new()),
+        ),
+        permit: ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
+            .serving_append_permit()?,
+        cleanup_scope: AppendDedupScope::from_keyed_hash([0; 32]),
+        operation_id: ConsentRevocationOperationIdV1::fresh(),
+    };
+    assert!(ConsentRevocationJournalStoreV1::append_consent_revocation(
+        &view,
+        &append,
+        &signing,
+        generation,
+        &mut no_sleep,
+    )
+    .is_err());
+    assert!(
+        ConsentRevocationJournalStoreV1::restamp_pending_consent_revocation(
+            &view,
+            generation,
+            &mut no_sleep
+        )?
+        .is_none()
+    );
+    view.close().map_err(|_| "close")?;
     Ok(())
 }
