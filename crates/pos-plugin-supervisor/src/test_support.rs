@@ -1,11 +1,3 @@
-//! Releases, invocations and guest values shared by the tests of this crate
-//! and of `pos-plugin-worker`.
-//!
-//! Compiled only for this crate's unit tests and with the `test-support`
-//! feature, which `scripts/check_test_support_features.py` keeps out of
-//! deployable builds. Nothing here grants authority: the releases come from
-//! the unchecked `pos-crypto` projection fixture.
-
 use pos_core::{Capability, Hash, Kind, Plugin, PluginId};
 use pos_crypto::plugin_execution::{
     DeterministicBudgetV1, PluginAbiRequirementV1, PluginCapabilityDescriptorV1,
@@ -29,20 +21,16 @@ use crate::adapter::{
 
 pub use crate::supervisor::{NOT_ACTIVE, UNAVAILABLE};
 
-/// A budget small enough that the worker's data ceiling stays far below 1 GiB.
 pub const SMALL_BUDGET: DeterministicBudgetV1 = DeterministicBudgetV1 {
     memory_bytes: 65_536,
     fuel: 1_000,
     ..DeterministicBudgetV1::MAXIMA
 };
 
-/// The Tick of the fixture invocations and of the fixture authorizations.
 pub const TICK: u64 = 3;
 
-/// The TPS1 digest of the fixture invocations and of the fixture authorizations.
 pub const TPS1_DIGEST: [u8; 32] = [4; 32];
 
-/// The metering of every report these fixtures build.
 pub const METERING: MeteringV1 = MeteringV1 {
     startup_fuel: 1,
     call_fuel: 300,
@@ -50,21 +38,17 @@ pub const METERING: MeteringV1 = MeteringV1 {
     host_calls: 4_294_967_296,
 };
 
-/// The output usage the host measures for a staged [`output()`]: one draft of
-/// 7 payload bytes and a 4-byte next state.
 pub const OUTPUT_USAGE: OutputUsageV1 = OutputUsageV1 {
     event_count: 1,
     event_payload_bytes: 7,
     state_bytes: 4,
 };
 
-/// The value of `result`, or a test failure that names the error.
 #[must_use]
 pub fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
 }
 
-/// The error of `result`, or a test failure that names the unexpected value.
 #[must_use]
 pub fn err<T: std::fmt::Debug, E>(result: Result<T, E>) -> E {
     match result {
@@ -73,15 +57,10 @@ pub fn err<T: std::fmt::Debug, E>(result: Result<T, E>) -> E {
     }
 }
 
-/// A Plugin that owns one Event type, for the adapter's registry tests.
 pub struct DriverPlugin {
-    /// The Plugin ID.
     pub id: PluginId,
-    /// The Plugin name.
     pub name: &'static str,
-    /// The one Event type it owns.
     pub event_type: &'static str,
-    /// Whether it declares a Driver.
     pub has_driver: bool,
 }
 
@@ -103,7 +82,6 @@ impl Plugin for DriverPlugin {
     }
 }
 
-/// A pin of the given kind and isolation with one role and a non-zero digest.
 #[must_use]
 pub fn pin_of(
     kind: DomainImplementationKindV1,
@@ -119,7 +97,6 @@ pub fn pin_of(
     ))
 }
 
-/// The pin of a community Plugin.
 #[must_use]
 pub fn community_pin(byte: u8, role: &str) -> PluginPinV1 {
     ok(pos_runtime::community_pin_v1(
@@ -128,7 +105,6 @@ pub fn community_pin(byte: u8, role: &str) -> PluginPinV1 {
     ))
 }
 
-/// An optional capability, which negotiation records as not granted.
 #[must_use]
 pub fn optional_capability() -> PluginCapabilityDescriptorV1 {
     PluginCapabilityDescriptorV1 {
@@ -144,8 +120,6 @@ pub fn optional_capability() -> PluginCapabilityDescriptorV1 {
     }
 }
 
-/// A pinned runtime that is the fixtures' own: it is no engine's, so only the probe worker (which
-/// does not compare it) serves records under it.
 #[must_use]
 pub fn fixture_runtime() -> PinnedComponentRuntimeV1 {
     let row = |trap_code: &str, outcome| TrapTableEntryV1 {
@@ -167,7 +141,6 @@ pub fn fixture_runtime() -> PinnedComponentRuntimeV1 {
     ))
 }
 
-/// The Local profile that records [`fixture_runtime()`], and so has a profile digest.
 #[must_use]
 pub fn fixture_profile() -> CommunityPluginExecutionProfileV1 {
     CommunityPluginExecutionProfileV1::new(
@@ -177,7 +150,6 @@ pub fn fixture_profile() -> CommunityPluginExecutionProfileV1 {
     )
 }
 
-/// The Local profile that records no runtime, and so no profile digest.
 #[must_use]
 pub const fn profile_without_digest() -> CommunityPluginExecutionProfileV1 {
     CommunityPluginExecutionProfileV1::new(
@@ -187,9 +159,6 @@ pub const fn profile_without_digest() -> CommunityPluginExecutionProfileV1 {
     )
 }
 
-/// A gated release of `plugin_id` declaring ABI 0.0 and `budget`, holding `component`.
-///
-/// Nothing was gated: it is the `test-support` constructor of the gated release.
 #[must_use]
 pub fn gated_with(
     plugin_id: &str,
@@ -214,8 +183,6 @@ pub fn gated_with(
     GatedCommunityReleaseV1::for_test(execution, component)
 }
 
-/// `plugin_id` declaring ABI 0.0 and `budget`, negotiated by the V1 host under
-/// [`fixture_profile()`], which has a profile digest.
 #[must_use]
 pub fn negotiated_with(
     plugin_id: &str,
@@ -225,11 +192,6 @@ pub fn negotiated_with(
     negotiated_under(plugin_id, budget, capabilities, &fixture_profile())
 }
 
-/// As [`negotiated_with`], negotiated under `profile`.
-///
-/// A worker serves a record only when its profile digest is the worker's own,
-/// so a test that runs a real worker passes a profile with the worker's pinned
-/// runtime and mode.
 #[must_use]
 pub fn negotiated_under(
     plugin_id: &str,
@@ -245,8 +207,6 @@ pub fn negotiated_under(
     ))
 }
 
-/// The config of a Driver for `plugin_id` holding `component`, built from a gated release under
-/// `profile`.
 #[must_use]
 pub fn config_under(
     plugin_id: &str,
@@ -264,7 +224,6 @@ pub fn config_under(
     ))
 }
 
-/// As [`config_under`], under [`fixture_profile()`].
 #[must_use]
 pub fn config_with(
     plugin_id: &str,
@@ -274,30 +233,21 @@ pub fn config_with(
     config_under(plugin_id, component, &fixture_profile(), settings)
 }
 
-/// An open pass at [`TICK`] that nothing closes unless the test does.
 #[must_use]
 pub fn open_pass() -> CommunityPassV1 {
     ok(CommunityPassV1::open_at_for_test(1_000, TICK))
 }
 
-/// The fields of a test authorization, so that a test can change exactly one of them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthorizationFields {
-    /// The exact PMF1 Plugin ID.
     pub plugin_id: String,
-    /// The complete-PMF1 and release digests.
     pub identity: ReleaseIdentityV1,
-    /// The Component digest.
     pub component_digest: [u8; 32],
-    /// The Tick of the pass.
     pub tick: u64,
-    /// The authenticated TPS1 digest.
     pub tps1_digest: [u8; 32],
 }
 
 impl AuthorizationFields {
-    /// The fields that authorize the release `negotiated` records, holding `component`, at
-    /// [`TICK`] and [`TPS1_DIGEST`].
     #[must_use]
     pub fn for_release(negotiated: &NegotiatedCommunityPluginV1, component: &[u8]) -> Self {
         Self {
@@ -312,7 +262,6 @@ impl AuthorizationFields {
         }
     }
 
-    /// The authorization of `pass` with these fields.
     #[must_use]
     pub fn issue(&self, pass: &CommunityPassV1) -> CommunityPassAuthorizationV1 {
         CommunityPassAuthorizationV1::for_test(
@@ -326,7 +275,6 @@ impl AuthorizationFields {
     }
 }
 
-/// The authorization of `pass` for the release `negotiated` records, holding `component`.
 #[must_use]
 pub fn authorization_in(
     pass: &CommunityPassV1,
@@ -336,7 +284,6 @@ pub fn authorization_in(
     AuthorizationFields::for_release(negotiated, component).issue(pass)
 }
 
-/// As [`authorization_in`], in a fresh open pass.
 #[must_use]
 pub fn authorization_for(
     negotiated: &NegotiatedCommunityPluginV1,
@@ -345,8 +292,6 @@ pub fn authorization_for(
     authorization_in(&open_pass(), negotiated, component)
 }
 
-/// `invocation` with the three values of `binding` copied in, as a host source does; a missing
-/// profile digest is written as zeros.
 #[must_use]
 pub fn bound(
     mut invocation: PluginInvocationV1,
@@ -358,7 +303,6 @@ pub fn bound(
     invocation
 }
 
-/// `plugin-a` with the largest budget and one optional capability.
 #[must_use]
 pub fn negotiated() -> NegotiatedCommunityPluginV1 {
     negotiated_with(
@@ -368,7 +312,6 @@ pub fn negotiated() -> NegotiatedCommunityPluginV1 {
     )
 }
 
-/// An invocation of the compatibility behaviour with `observation`.
 #[must_use]
 pub fn invocation(observation: &[u8]) -> PluginInvocationV1 {
     let artifact = |schema_id| ArtifactRefV1 {
@@ -399,8 +342,6 @@ pub fn invocation(observation: &[u8]) -> PluginInvocationV1 {
     }
 }
 
-/// The fixture invocation of `observation` bound to the pass authorization of
-/// [`authorization_for()`] and to the profile digest of `negotiated`.
 #[must_use]
 pub fn invocation_for(
     observation: &[u8],
@@ -414,7 +355,6 @@ pub fn invocation_for(
     bound(invocation(observation), binding)
 }
 
-/// A valid output answering `invocation`, with one draft and one annotation.
 #[must_use]
 pub fn output(invocation: &PluginInvocationV1) -> PluginOutputV1 {
     let mut output = PluginOutputV1 {
@@ -440,7 +380,6 @@ pub fn output(invocation: &PluginInvocationV1) -> PluginOutputV1 {
     output
 }
 
-/// The descriptor that describes `negotiated`.
 #[must_use]
 pub fn descriptor(negotiated: &NegotiatedCommunityPluginV1) -> PluginDescriptorV1 {
     let (abi_major, _) = negotiated.abi();
@@ -460,7 +399,6 @@ pub fn descriptor(negotiated: &NegotiatedCommunityPluginV1) -> PluginDescriptorV
     }
 }
 
-/// One operational log record.
 #[must_use]
 pub fn log() -> Vec<OperationalLogRecord> {
     vec![OperationalLogRecord {
