@@ -23,9 +23,15 @@
 //! 7. orphan recovery: every unregistered attempt of this store is cleaned up,
 //!    except an attempt whose recorded root Timeline carries a B6 row, which
 //!    is left for a later start. A store with no key registry has no attempts,
-//!    and compose creates none.
-//!
-//! The destruction recovery that follows is not run yet.
+//!    and compose creates none;
+//! 8. destruction resume: every pending `SubjectDataEncryption` destruction is
+//!    resumed, one identity at a time. A failure of one identity leaves it
+//!    pending and blocks neither the invocation nor the other identities,
+//!    unless its store context is quarantined. A pass that cannot enumerate
+//!    the pending destructions, or that meets a quarantined store context for
+//!    any identity, refuses readiness. A store with no key registry
+//!    has nothing pending. The pass runs only after steps 1 to 7 succeeded; a
+//!    refusal of any of them leaves every pending destruction untouched.
 //!
 //! A refusal after the store opened closes the store by managed disposal. The
 //! owner reports a key mismatch, unproven disposal and any lock, pre-screen
@@ -37,8 +43,8 @@
 //! [`OwnerRootV1::seams`] hands out the consumer seams: the qualified store,
 //! the append-MAC key, the bound permit and the durable nonce reservation over
 //! the held ledger lock. [`OwnerRootV1::register_signing_identity`] registers
-//! the owner's own signing identity as the fixed owner id and role pair that
-//! the startup destruction recovery resumes, and
+//! the owner's own signing identity as the fixed owner id and role pair, which
+//! the destruction resume of step 8 does not drive, and
 //! [`OwnerRootV1::load_or_create_signing_identity`] keeps that key as a `0600`
 //! file in the same state directory leaf and registers it.
 //!
@@ -60,13 +66,14 @@ use pos_store::owner_store_composition::{OwnerStoreCompositionErrorV1, OwnerStor
 use pos_store::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use pos_store::sqlite::owner_consent_append::bind_owner_consent_permit;
 use pos_store::sqlite::owner_store_adapters::{
-    register_owner_signing_key, require_erasure_fence_table_ready,
+    key_registry_present, register_owner_signing_key, require_erasure_fence_table_ready,
 };
 use pos_store::sqlite::subject_append_receipts::SubjectAppendMacKeyV1;
 use pos_store::subject_nonce_reservation::{
     DurableSubjectNonceReservationV1, SubjectNonceLedgerStorageErrorV1, SubjectNonceLedgerStorageV1,
 };
 
+use crate::destruction::{resume_destructions, DestructionFailureV1, DestructionReportV1};
 use crate::enrollment::read_ledger;
 use crate::orphan_recovery::recover_orphans;
 
@@ -220,7 +227,7 @@ impl OwnerRootV1 {
     }
 
     /// Register the owner's own signing identity at `epoch`, under the fixed
-    /// owner id and role that the startup destruction recovery resumes.
+    /// owner id and role pair of the owner process.
     ///
     /// # Errors
     /// Returns `SigningIdentityRefused` when the registry refuses the epoch or
@@ -290,8 +297,8 @@ fn bind_seams(
         })
 }
 
-/// Run the read-only erasure fence table check, ledger admission and orphan
-/// recovery.
+/// Run the read-only erasure fence table check, ledger admission, orphan
+/// recovery and destruction resume.
 fn admit_readiness(
     store: &mut QualifiedSqliteStoreV1,
     lock: &SubjectEncryptorLock,
@@ -304,12 +311,54 @@ fn admit_readiness(
         .and_then(|()| admit_after_probe(store, lock))
 }
 
-/// Admit the ledger, then recover the orphans of unregistered attempts.
+/// Admit the ledger, recover the orphans of unregistered attempts, then resume
+/// the pending destructions.
 fn admit_after_probe(
     store: &mut QualifiedSqliteStoreV1,
     lock: &SubjectEncryptorLock,
 ) -> Result<(), OwnerRootErrorV1> {
-    admit_ledger(lock).and_then(|()| recover_startup(store, lock))
+    admit_ledger(lock)
+        .and_then(|()| recover_startup(store, lock))
+        .and_then(|()| resume_startup(store, lock))
+}
+
+/// Resume the pending destructions of a store that holds a key registry. An
+/// identity that stays pending is seen as pending by the command; a pass that
+/// cannot run refuses readiness.
+fn resume_startup(
+    store: &mut QualifiedSqliteStoreV1,
+    lock: &SubjectEncryptorLock,
+) -> Result<(), OwnerRootErrorV1> {
+    if registry_absent(store) {
+        Ok(())
+    } else {
+        settle(resume_destructions(lock, store))
+    }
+}
+
+/// Whether the store is known to hold no key registry, so nothing is pending.
+fn registry_absent(store: &mut QualifiedSqliteStoreV1) -> bool {
+    store
+        .guarded(key_registry_present)
+        .is_ok_and(|read| matches!(read, Ok(false)))
+}
+
+/// A pass that could not run, or that found the store context quarantined for
+/// any identity, refuses readiness; any other failure of a single identity does
+/// not.
+fn settle(
+    outcome: Result<DestructionReportV1, DestructionFailureV1>,
+) -> Result<(), OwnerRootErrorV1> {
+    outcome
+        .ok()
+        .filter(|report| {
+            !report
+                .failed
+                .iter()
+                .any(|(_, failure)| matches!(failure, DestructionFailureV1::ContextQuarantined))
+        })
+        .map(drop)
+        .ok_or(OwnerRootErrorV1::InterfaceUnavailable)
 }
 
 /// Create the canonical empty ledger when it is absent, then require the

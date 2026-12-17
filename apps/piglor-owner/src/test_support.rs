@@ -14,8 +14,13 @@ use std::time::Instant;
 
 use pos_core::{
     EntityId, ErasureContainmentGateV1, EventStore, GatewayModeBindingHostV1,
-    GatewayModeBindingPortV1, GatewayModeProfileRefV1, KeyRegistryStateV1, TimelineMeta,
+    GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyDestructionRequestV1,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, TimelineMeta,
     TimelineMode,
+};
+use pos_crypto::subject_key::{
+    subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
+    SubjectRootKeyV1,
 };
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
@@ -25,6 +30,7 @@ use pos_owner_ctap::{
     CtapAuthenticator, Drbg, MemoryHid, Notice, PinBuffer, PinPrompt, SoftAuthenticator,
 };
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
+use pos_store::sqlite::subject_key_deletion::SubjectKeyDeletionArtifactV1;
 use pos_store::sqlite::SqliteStore;
 use zeroize::Zeroizing;
 
@@ -305,7 +311,11 @@ fn bind_open_gate(store: &mut SqliteStore) -> TestResult {
 
 /// A handle over an existing store file, attached to the fixture mode with an
 /// open gate.
-pub(crate) fn open_attached(path: &Path) -> TestResult<SqliteStore> {
+///
+/// # Errors
+/// Returns the failure of opening the store, attaching the mode or binding
+/// the gate.
+pub fn open_attached(path: &Path) -> TestResult<SqliteStore> {
     let mut store = open_plain(path)?;
     store.attach_mode_binding(&mode_profile()?)?;
     bind_open_gate(&mut store)?;
@@ -373,6 +383,23 @@ fn create_store(
     seed_timelines(&mut store, owners, consent_timeline)?;
     drop(store);
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// `N` bytes derived one-way from `label`, so no literal key material is used.
+fn derived<const N: usize>(label: &str) -> [u8; N] {
+    std::array::from_fn(|index| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(label.as_bytes());
+        hasher.update(&index.to_le_bytes());
+        hasher.finalize().as_bytes()[0]
+    })
+}
+
+fn register_key(store: &mut SqliteStore, identity: KeyIdentityV1, digest: Hash) -> TestResult {
+    let mut registry = store.load_key_registry()?.ok_or("registry")?;
+    registry.register_key(KeyRegistrationV1::new(identity, digest, None))?;
+    store.save_key_registry(&registry)?;
     Ok(())
 }
 
@@ -509,6 +536,63 @@ impl Installed {
     /// Returns the failure of the enrollment.
     pub fn enroll(&self) -> TestResult {
         crate::cmd::enroll::run(&mut self.env(), &self.request(Command::Enroll, None))?;
+        Ok(())
+    }
+
+    /// Register a data key of `subject` at epoch 1, mark it pending
+    /// destruction, record a `Started` wrap receipt for another file identity,
+    /// and leave a wrap of the key in the key directory, so that the
+    /// destruction of the key refuses at every start. The store must not be
+    /// installed yet.
+    ///
+    /// # Errors
+    /// Returns the failure of the store, the registry or the file.
+    pub fn pend_with_a_mismatched_wrap(&self, subject: EntityId) -> TestResult {
+        let owner = subject_owner_id(subject)?;
+        let identity = KeyIdentityV1::new(
+            OwnerIdV1::new(owner.clone())?,
+            KeyRoleV1::SubjectDataEncryption,
+            1,
+        );
+        self.pend_key(identity)?;
+        let name = format!("wrap.{}.1.skw1", owner.trim_start_matches("subject:"));
+        self.write_wrap(subject, &name)
+    }
+
+    fn pend_key(&self, identity: KeyIdentityV1) -> TestResult {
+        let digest = Hash::from_bytes([7; 32]);
+        let request = KeyDestructionRequestV1::new(identity, digest, Hash::from_bytes([9; 32]));
+        let mut store = open_attached(&self.store_path())?;
+        register_key(&mut store, identity, digest)?;
+        store.begin_key_registry_destruction(request)?;
+        store.record_subject_key_deletion_started(
+            &request,
+            SubjectKeyDeletionArtifactV1::Wrap,
+            &[9, 9, 9],
+        )?;
+        Ok(())
+    }
+
+    fn write_wrap(&self, subject: EntityId, name: &str) -> TestResult {
+        let wrap = SubjectKeyWrapV1::seal(
+            SubjectKeyWrapParamsV1 {
+                subject_id: subject,
+                epoch: 1,
+                rp_id: "localhost".to_owned(),
+                credential_id: vec![0x80, 0x81],
+                prf_input: derived("prf input"),
+                wrap_salt: derived("wrap salt"),
+                subkey_salt: derived("subkey salt"),
+                wrap_nonce: derived("wrap nonce"),
+            },
+            &SubjectRootKeyV1::from_bytes(derived("root")),
+            &SubjectPrfOutputV1::from_bytes(derived("prf output")),
+        )?;
+        let keys = self.state_leaf().join("subject-keys.v1");
+        DirBuilder::new().mode(0o700).create(&keys)?;
+        let path = keys.join(name);
+        fs::write(&path, wrap.to_bytes())?;
+        fs::set_permissions(path, Permissions::from_mode(0o600))?;
         Ok(())
     }
 

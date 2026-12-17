@@ -23,7 +23,7 @@
 use pos_crypto::subject_key::SubjectKeyWrapV1;
 use pos_owner_bridge::encryptor_lock::linux::{
     SubjectEncryptorLock, SubjectKeyArtifactContent, SubjectKeyArtifactEntry,
-    SubjectKeyArtifactName,
+    SubjectKeyArtifactKind, SubjectKeyArtifactName,
 };
 use pos_owner_bridge::{OwnerError, OwnerErrorKind};
 use pos_owner_bridge_codec::{
@@ -45,6 +45,8 @@ struct Named {
 pub(crate) struct Artifact {
     /// The raw directory entry name.
     pub(crate) name: Vec<u8>,
+    /// The `[st_dev, st_ino]` pair of the file the pass read.
+    pub(crate) file_id: [u64; 2],
     /// What the contents parsed as, whatever the file's name.
     pub(crate) parsed: Parsed,
 }
@@ -63,6 +65,14 @@ impl Parsed {
         match self {
             Self::Wrap(wrap) => Some(wrap),
             Self::Binding(_) => None,
+        }
+    }
+
+    /// The artifact kind these contents parsed as.
+    pub(crate) const fn kind(&self) -> SubjectKeyArtifactKind {
+        match self {
+            Self::Wrap(_) => SubjectKeyArtifactKind::Wrap,
+            Self::Binding(_) => SubjectKeyArtifactKind::Binding,
         }
     }
 
@@ -267,7 +277,7 @@ fn classify(entry: SubjectKeyArtifactEntry) -> Classified {
         artifact: None,
     });
     let parsed = match &content {
-        SubjectKeyArtifactContent::Regular { bytes, .. } => parse(name, bytes),
+        SubjectKeyArtifactContent::Regular { identity, bytes } => parse(name, *identity, bytes),
         SubjectKeyArtifactContent::NonRegular => None,
     };
     let regular = matches!(content, SubjectKeyArtifactContent::Regular { .. });
@@ -283,7 +293,7 @@ fn classify(entry: SubjectKeyArtifactEntry) -> Classified {
     }
 }
 
-fn parse(name: Vec<u8>, bytes: &[u8]) -> Option<Named> {
+fn parse(name: Vec<u8>, file_id: [u64; 2], bytes: &[u8]) -> Option<Named> {
     let parsed = SubjectKeyWrapV1::from_bytes(bytes)
         .ok()
         .map(|wrap| (wrap.owner_id(), wrap.params().epoch, Parsed::Wrap(wrap)))
@@ -302,6 +312,10 @@ fn parse(name: Vec<u8>, bytes: &[u8]) -> Option<Named> {
     parsed.map(|(owner_id, epoch, parsed)| Named {
         owner_id,
         epoch,
-        artifact: Some(Artifact { name, parsed }),
+        artifact: Some(Artifact {
+            name,
+            file_id,
+            parsed,
+        }),
     })
 }

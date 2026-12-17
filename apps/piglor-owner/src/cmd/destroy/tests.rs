@@ -3,8 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use pos_core::{
-    EventStore, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
-    KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
+    Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
 };
 use pos_crypto::subject_key::subject_owner_id;
 use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
@@ -12,7 +11,7 @@ use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 use super::*;
 use crate::command::Command;
 use crate::subject::Standing;
-use crate::test_support::{open_attached, Installed, SoftEnv, TestResult};
+use crate::test_support::{Installed, SoftEnv, TestResult};
 
 const PROMPT: &[u8] = b"Type the subject ID to confirm: ";
 const FENCE_INSERT: &str = "INSERT INTO erasure_fence_rows \
@@ -293,7 +292,7 @@ fn the_fence_is_not_read_for_a_subject_without_a_key() -> TestResult {
 }
 
 #[test]
-fn a_definite_failure_leaves_that_epoch_pending_and_a_rerun_finishes_it() -> TestResult {
+fn a_failed_epoch_is_finished_at_the_next_start_so_a_rerun_is_not_enrolled() -> TestResult {
     let fixture = two_epochs()?;
     let owner = owner_text(&fixture)?;
     let wrap = keys_directory(&fixture).join(format!(
@@ -324,9 +323,13 @@ fn a_definite_failure_leaves_that_epoch_pending_and_a_rerun_finishes_it() -> Tes
     assert_eq!(rotate(&fixture), Err(CliError::DestructionRetryLater));
 
     fs::remove_file(&loose)?;
-    assert_eq!(destroy(&fixture), Ok(()));
+    assert_eq!(destroy(&fixture), Err(CliError::NotEnrolled));
     assert!(artifacts(&fixture)?.is_empty());
     assert_eq!(standing_of(&fixture), Ok(Standing::default()));
+    let registry = registry_snapshot(&fixture)?;
+    assert!(registry.tombstone(key(&fixture, 1)?).is_some());
+    assert!(registry.tombstone(key(&fixture, 2)?).is_some());
+    assert_eq!(registry.pending_destruction_requests().count(), 0);
     Ok(())
 }
 
@@ -336,19 +339,10 @@ fn a_pending_destruction_of_another_authorization_is_refused_and_marks_nothing()
     let owner = OwnerIdV1::new(subject_owner_id(fixture.subject)?)?;
     let foreign = KeyDestructionRequestV1::new(
         KeyIdentityV1::new(owner, KeyRoleV1::SubjectDataEncryption, 1),
-        Hash::from_bytes([1; 32]),
+        Hash::from_bytes([7; 32]),
         Hash::from_bytes([9; 32]),
     );
-    let mut store = open_attached(&fixture.store_path())?;
-    let mut registry = store.load_key_registry()?.ok_or("registry")?;
-    registry.register_key(KeyRegistrationV1::new(
-        foreign.identity,
-        foreign.expected_material_digest,
-        None,
-    ))?;
-    store.save_key_registry(&registry)?;
-    store.begin_key_registry_destruction(foreign)?;
-    drop(store);
+    fixture.pend_with_a_mismatched_wrap(fixture.subject)?;
     fixture.install()?;
     let signing = fs::read(fixture.state_leaf().join("owner-signing-key.v1")).ok();
 
