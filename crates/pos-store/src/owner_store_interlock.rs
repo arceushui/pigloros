@@ -17,7 +17,7 @@ use rustix::fd::OwnedFd;
 use rustix::fs::{self, FileType, FlockOperation, Mode, OFlags, ResolveFlags, Stat, StatFs, CWD};
 use rustix::io::{self, Errno};
 
-use crate::owner_store_admission::OwnerStoreOperationV1;
+use crate::owner_store_admission::{OwnerStoreOperationV1, OwnerStoreOwnedOperationV1};
 
 const NAMESPACE: &str = crate::protected_sqlite_namespace::COORDINATION_DIRECTORY;
 pub(crate) const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
@@ -85,6 +85,10 @@ impl<'operation> OwnerStoreFileInterlockV1<'operation> {
         test_database_directory: &Path,
         main_basename: &str,
     ) -> Result<Self, CoreError> {
+        Self::open(test_database_directory, main_basename)
+    }
+
+    fn open(test_database_directory: &Path, main_basename: &str) -> Result<Self, CoreError> {
         CheckedNamespace::open(test_database_directory, main_basename)
             .and_then(|namespace| {
                 open_coordination_directory(&namespace.directory).and_then(|coordination| {
@@ -116,6 +120,63 @@ impl<'operation> OwnerStoreFileInterlockV1<'operation> {
             "/proc/self/fd/{}",
             self.namespace.directory.as_raw_fd()
         ))
+    }
+}
+
+/// An interlock held together with the owned operation that admitted it, for
+/// an operation that spans several calls.
+///
+/// The interlock is released before the operation settles, so the lock is
+/// never held without admission. Dropping it unfinished drops the operation
+/// armed, which quarantines the context.
+#[must_use = "retain the interlock through all lower native work and cleanup"]
+pub struct OwnerStoreOwnedFileInterlockV1<C> {
+    interlock: OwnerStoreFileInterlockV1<'static>,
+    operation: OwnerStoreOwnedOperationV1<C>,
+}
+
+impl<C> fmt::Debug for OwnerStoreOwnedFileInterlockV1<C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OwnerStoreOwnedFileInterlockV1")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C> OwnerStoreOwnedFileInterlockV1<C> {
+    /// Lock the screened main-file candidate as
+    /// [`OwnerStoreFileInterlockV1::try_acquire`] does, keeping `operation`
+    /// with the lock.
+    ///
+    /// # Errors
+    /// Returns the fixed storage refusal of the borrowed form. No lock was
+    /// taken, so the operation is completed cleanly and admission is idle
+    /// again.
+    pub fn try_acquire(
+        operation: OwnerStoreOwnedOperationV1<C>,
+        test_database_directory: &Path,
+        main_basename: &str,
+    ) -> Result<Self, CoreError> {
+        match OwnerStoreFileInterlockV1::open(test_database_directory, main_basename) {
+            Ok(interlock) => Ok(Self {
+                interlock,
+                operation,
+            }),
+            Err(error) => {
+                operation.complete_cleanly();
+                Err(error)
+            }
+        }
+    }
+
+    /// Release the lock, then restore idle admission.
+    pub fn release_cleanly(self) {
+        let Self {
+            interlock,
+            operation,
+        } = self;
+        drop(interlock);
+        operation.complete_cleanly();
     }
 }
 
@@ -441,6 +502,29 @@ mod tests {
                 "gateway-mode.v1.000000000000000a.ffffffffffffffff.lock",
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_owned_acquire_completes_the_operation_cleanly() -> TestResult {
+        use crate::owner_store_admission::OwnerStoreAdmissionV1;
+
+        fn itself(admission: &OwnerStoreAdmissionV1) -> &OwnerStoreAdmissionV1 {
+            admission
+        }
+
+        let directory = private_directory()?;
+        let context = std::sync::Arc::new(OwnerStoreAdmissionV1::new());
+        let operation =
+            OwnerStoreAdmissionV1::try_enter_owned(std::sync::Arc::clone(&context), itself)
+                .map_err(|error| format!("{error:?}"))?;
+        let refused = OwnerStoreOwnedFileInterlockV1::try_acquire(
+            operation,
+            &directory.path().join("missing"),
+            "main",
+        );
+        assert!(refused.is_err());
+        assert!(context.try_enter().is_ok());
         Ok(())
     }
 }
