@@ -61,7 +61,9 @@ fn bind_profile(path: &Path) -> TestResult {
 
 fn plant_pending_row(path: &Path) -> TestResult {
     let text = path.to_str().ok_or("path")?;
-    SqliteStore::open(text)?.conn.execute(
+    let store = SqliteStore::open(text)?;
+    store.plant_consent_lease_generation_for_test(1)?;
+    store.conn.execute(
         "INSERT INTO consent_revocation_journal
          (journal_seq, operation_id, generation, timeline_id, subject_id, grantee_id,
           grant_seq, requested_fence, binding_digest, state)
