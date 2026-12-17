@@ -566,6 +566,10 @@ fn the_destroy_marking_marks_the_owners_keys_in_the_guarded_transaction() -> Tes
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].identity, subject_identity(2, 1)?);
     assert_eq!(requests[0].expected_material_digest, digest(8));
+    assert_eq!(
+        requests[0].authorization_digest,
+        destroy_authorization_digest(&requests[0].identity, &requests[0].expected_material_digest)
+    );
     let pending = store.guarded(pending_key_destructions)??;
     assert_eq!(pending.len(), 2);
     Ok(())
