@@ -248,7 +248,8 @@ fn feed(child: &mut Child, attempt: &CaseAttempt) -> Option<()> {
 ///
 /// The bytes go to files `fill-0`, `fill-1`, ... of at most 1 MiB each, so
 /// that no file reaches the attempt's file-size ceiling and only the area's own
-/// size can refuse.
+/// size can refuse. The attempt's file-size ceiling (ELM1 6) must therefore be
+/// at least 1 MiB, as the evidence guest stages it.
 ///
 /// # Errors
 /// Fails when a file cannot be created.
@@ -305,11 +306,10 @@ impl Filled {
 fn accepted_bytes(file: &mut impl Write, bytes: u64) -> u64 {
     let chunk = [HELD_FILLER; FILL_CHUNK];
     let mut accepted = 0;
-    while let Some(want) = usize::try_from(bytes - accepted)
-        .ok()
-        .map(|remaining| remaining.min(FILL_CHUNK))
-        .filter(|want| *want > 0)
-    {
+    while accepted < bytes {
+        let want = chunk
+            .len()
+            .min(usize::try_from(bytes - accepted).unwrap_or(FILL_CHUNK));
         match file.write(&chunk[..want]) {
             Ok(0) | Err(_) => break,
             Ok(written) => accepted += written as u64,

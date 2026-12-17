@@ -388,6 +388,14 @@ fn verifier_rejects_a_substituted_work_mount() -> Result<(), Box<dyn Error>> {
         )],
         vec![("/work".to_owned(), "size=1000,nosuid,nodev".to_owned())],
         vec![(
+            "/work".to_owned(),
+            "size=1000,nosuid,nodev,noexec".to_owned(),
+        )],
+        vec![(
+            "/work".to_owned(),
+            "mode=0755,size=1000,nosuid,nodev,noexec".to_owned(),
+        )],
+        vec![(
             "/tmp".to_owned(),
             "mode=1777,size=1000,nosuid,nodev,noexec".to_owned(),
         )],
