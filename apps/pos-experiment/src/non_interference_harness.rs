@@ -94,7 +94,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(all(feature = "test-support", target_os = "linux"))]
 pub use air_gapped::{
     air_gapped_slot_for_request_v1, nlq1_for_slot_v1, non_interference_air_gapped_fixture_v1,
-    serve_air_gapped_subject_v1, DEFAULT_AIR_GAPPED_G_OPS_WORKER_V1,
+    serve_air_gapped_subject_v1, AIR_GAPPED_WORK_DIRECTORY_ENV_V1,
+    DEFAULT_AIR_GAPPED_G_OPS_WORKER_V1, DEFAULT_AIR_GAPPED_WORK_DIRECTORY_V1,
 };
 pub use air_gapped::{
     NonInterferenceAirGappedRunnerV1, NonInterferenceSandboxAttemptOutputV1,

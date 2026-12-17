@@ -173,6 +173,14 @@ mod subject {
     /// Default path of the community Plugin worker inside the signed EROFS DDI.
     pub const DEFAULT_AIR_GAPPED_G_OPS_WORKER_V1: &str = "/pos-ni-g-ops-worker";
 
+    /// Default work directory of the subject: the attempt's writable `/work`
+    /// tmpfs. The attempt starts in the read-only image root, so the subject
+    /// cannot use its starting directory.
+    pub const DEFAULT_AIR_GAPPED_WORK_DIRECTORY_V1: &str = "/work";
+
+    /// Names a different work directory for a subject run as a host process.
+    pub const AIR_GAPPED_WORK_DIRECTORY_ENV_V1: &str = "PIGLOROS_NI_WORK_DIRECTORY";
+
     /// Build the canonical Air-Gapped fixture pair for one of the twelve
     /// non-interference rows and one variant.
     ///
@@ -252,12 +260,15 @@ mod subject {
     pub fn air_gapped_slot_for_request_v1(
         request: &super::super::local_process::NonInterferenceLocalRequestV1,
     ) -> Result<u8, NonInterferenceNonExecutedCauseV1> {
-        let fixture = non_interference_air_gapped_fixture_v1(&request.fixture_id, request.variant)
-            .map_err(unsupported)?;
-        let row_index = pos_conformance::NON_INTERFERENCE_FIXTURE_IDS_V1
-            .iter()
-            .position(|row| *row == request.fixture_id)
-            .ok_or(NonInterferenceNonExecutedCauseV1::Unsupported)?;
+        let (fixture, row_index) =
+            non_interference_air_gapped_fixture_v1(&request.fixture_id, request.variant)
+                .ok()
+                .zip(
+                    pos_conformance::NON_INTERFERENCE_FIXTURE_IDS_V1
+                        .iter()
+                        .position(|row| *row == request.fixture_id),
+                )
+                .ok_or(NonInterferenceNonExecutedCauseV1::Unsupported)?;
         let variant_index = match request.variant {
             NonInterferenceVariantV1::Success => 0usize,
             NonInterferenceVariantV1::Denial => 1,
@@ -287,16 +298,16 @@ mod subject {
         NonInterferenceNonExecutedCauseV1,
     > {
         let index = usize::from(slot);
-        let row = pos_conformance::NON_INTERFERENCE_FIXTURE_IDS_V1
-            .get(index / 12)
-            .ok_or(NonInterferenceNonExecutedCauseV1::Unsupported)?;
         let variant = match (index % 12) / 3 {
             0 => NonInterferenceVariantV1::Success,
             1 => NonInterferenceVariantV1::Denial,
             2 => NonInterferenceVariantV1::WarmCache,
             _ => NonInterferenceVariantV1::ColdCache,
         };
-        let fixture = non_interference_air_gapped_fixture_v1(row, variant).map_err(unsupported)?;
+        let fixture = pos_conformance::NON_INTERFERENCE_FIXTURE_IDS_V1
+            .get(index / 12)
+            .and_then(|row| non_interference_air_gapped_fixture_v1(row, variant).ok())
+            .ok_or(NonInterferenceNonExecutedCauseV1::Unsupported)?;
         let unauthorized_value = match index % 3 {
             0 => Vec::new(),
             1 => fixture.control_unauthorized_value,
@@ -342,5 +353,6 @@ mod subject {
 #[cfg(all(feature = "test-support", target_os = "linux"))]
 pub use subject::{
     air_gapped_slot_for_request_v1, nlq1_for_slot_v1, non_interference_air_gapped_fixture_v1,
-    serve_air_gapped_subject_v1, DEFAULT_AIR_GAPPED_G_OPS_WORKER_V1,
+    serve_air_gapped_subject_v1, AIR_GAPPED_WORK_DIRECTORY_ENV_V1,
+    DEFAULT_AIR_GAPPED_G_OPS_WORKER_V1, DEFAULT_AIR_GAPPED_WORK_DIRECTORY_V1,
 };

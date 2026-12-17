@@ -261,16 +261,20 @@ pub fn run_air_gapped_matrix_v1(
 
     for row in NON_INTERFERENCE_FIXTURE_IDS_V1 {
         for variant in VARIANTS {
-            let fixture =
-                non_interference_air_gapped_fixture_v1(row, variant).map_err(err_display)?;
-            let NonInterferenceRunOutcomeV1::Executed(execution) = harness.execute_case(&fixture)
-            else {
-                return Err(format!("case {row} {variant:?} did not execute"));
-            };
-            let bytes = execution.canonical_bytes().to_vec();
-            let address = verify_non_interference_execution_artifact_v1(&bytes, &[public])
-                .map_err(err_display)?;
-            publish_non_interference_execution_v1(out_dir, &execution).map_err(err_display)?;
+            let outcome = non_interference_air_gapped_fixture_v1(row, variant)
+                .ok()
+                .map(|fixture| harness.execute_case(&fixture));
+            let (execution, bytes, address) = outcome
+                .as_ref()
+                .and_then(NonInterferenceRunOutcomeV1::execution)
+                .and_then(|execution| {
+                    let bytes = execution.canonical_bytes().to_vec();
+                    verify_non_interference_execution_artifact_v1(&bytes, &[public])
+                        .ok()
+                        .map(|address| (execution, bytes, address))
+                })
+                .ok_or_else(|| format!("case {row} {variant:?} did not execute"))?;
+            publish_non_interference_execution_v1(out_dir, execution).map_err(err_display)?;
             air_gapped_nia1.insert(
                 format!("{row}-{}-A", variant_letter(variant)),
                 hex(&address),
@@ -282,13 +286,21 @@ pub fn run_air_gapped_matrix_v1(
     let signer = non_interference_fixture_executor_key_v1();
     let report = build_non_interference_report_v1(&all_artifacts, &[public], &signer)
         .map_err(err_display)?;
-    let (published_nir1, report_digest) =
-        publish_non_interference_report_v1(out_dir, &report).map_err(err_display)?;
-    let nir1_all_equal = fs::read(&published_nir1)
+    let (report_digest, nir1_all_equal) = publish_non_interference_report_v1(out_dir, &report)
         .map_err(err_display)
-        .and_then(|nir1_bytes| {
-            verify_non_interference_report_v1(&nir1_bytes, &public, &[public], &all_artifacts)
+        .and_then(|(published_nir1, report_digest)| {
+            fs::read(&published_nir1)
                 .map_err(err_display)
+                .and_then(|nir1_bytes| {
+                    verify_non_interference_report_v1(
+                        &nir1_bytes,
+                        &public,
+                        &[public],
+                        &all_artifacts,
+                    )
+                    .map_err(err_display)
+                })
+                .map(|all_equal| (report_digest, all_equal))
         })?;
     let summary = AirGappedMatrixSummaryV1 {
         air_gapped_nia1,
@@ -312,9 +324,11 @@ fn load_existing_non_air_gapped_nia1(
         let bytes = entry
             .and_then(|item| fs::read(item.path()))
             .map_err(err_display)?;
-        verify_non_interference_execution_artifact_v1(&bytes, &[*public]).map_err(err_display)?;
-        let parsed =
-            NonInterferenceExecutionArtifactV1::from_canonical_cbor(&bytes).map_err(err_display)?;
+        let parsed = verify_non_interference_execution_artifact_v1(&bytes, &[*public])
+            .map_err(err_display)
+            .and_then(|_| {
+                NonInterferenceExecutionArtifactV1::from_canonical_cbor(&bytes).map_err(err_display)
+            })?;
         if parsed.mode != ExecutionModeV1::AirGapped {
             artifacts.push(bytes);
         }
@@ -394,11 +408,21 @@ pub fn air_gapped_corpus_payloads_v1() -> Result<(StagedLimits, Vec<Vec<u8>>), S
     limits.broker[16] = 57_000;
     limits.launch[16] = 57_000;
     limits.watchdog_ms = 57_000;
-    let payloads = (0..NI_SLOT_COUNT)
+    (0..NI_SLOT_COUNT)
         .map(|slot| nlq1_for_slot_v1(slot).and_then(|nlq1| encode(&nlq1)))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(err_debug)?;
-    Ok((limits, payloads))
+        .map(|payloads| (limits, payloads))
+        .map_err(err_debug)
+}
+
+/// The Air-Gapped `StagedLimits` with the installed 144-case corpus.
+fn air_gapped_corpus_v1(
+) -> Result<(StagedLimits, pos_reference::selector_test_support::Corpus), String> {
+    air_gapped_corpus_payloads_v1().and_then(|(limits, payloads)| {
+        air_gapped_corpus_with_payloads(limits.watchdog_ms, limits.budget, &payloads)
+            .map(|corpus| (limits, corpus))
+            .map_err(err_display)
+    })
 }
 
 /// Stage the 144-case Air-Gapped non-interference corpus, export `evaluation`
@@ -417,7 +441,8 @@ pub fn run_stage_cli_with_v1<G>(
         &StagedProvider<'_>,
         &StagedLimits,
         &pos_reference::selector_test_support::Corpus,
-    ) -> Result<(G, PathBuf, EvaluationRequest), String>,
+    ) -> Result<(G, EvaluationRequest), String>,
+    provider_executable: impl FnOnce(&G) -> &Path,
 ) -> Result<(), String> {
     let [image, cert, key_desc, adapter, spi1, key_file, provider_bin, exports_dir] = arguments
     else {
@@ -426,13 +451,11 @@ pub fn run_stage_cli_with_v1<G>(
                 .to_owned(),
         );
     };
-    let key_description = utf8_arg(key_desc)?;
-    let key_file_name = utf8_arg(key_file)?;
-    let [image_bytes, cert_bytes, adapter_bytes, spi1_bytes] =
-        read_files([image, cert, adapter, spi1])?;
-    let (limits, payloads) = air_gapped_corpus_payloads_v1()?;
-    let corpus = air_gapped_corpus_with_payloads(limits.watchdog_ms, limits.budget, &payloads)
-        .map_err(err_display)?;
+    let (key_description, key_file_name) = utf8_arg(key_desc)
+        .and_then(|description| utf8_arg(key_file).map(|file_name| (description, file_name)))?;
+    let ([image_bytes, cert_bytes, adapter_bytes, spi1_bytes], (limits, corpus)) =
+        read_files([image, cert, adapter, spi1])
+            .and_then(|files| air_gapped_corpus_v1().map(|staged| (files, staged)))?;
     let provider = StagedProvider {
         image: StagedImage {
             architecture: pos_reference::sandbox_provider_protocol::SandboxArchitecture::X86_64,
@@ -446,16 +469,21 @@ pub fn run_stage_cli_with_v1<G>(
         installation: &spi1_bytes,
         key_file_name,
     };
-    let (guard, provider_exe, evaluation) = stage(&provider, &limits, &corpus)?;
-    let eval_bytes = evaluation.to_canonical_cbor().map_err(err_debug)?;
-    fs::write(Path::new(exports_dir).join("evaluation"), eval_bytes)
-        .and_then(|()| writeln!(report, "staged\t{}", provider_exe.display()))
-        .and_then(|()| report.flush())
-        .and_then(|()| {
-            let mut drain = Vec::new();
-            control.read_to_end(&mut drain).map(|_| ())
-        })
-        .map_err(err_display)?;
+    let (guard, evaluation) = stage(&provider, &limits, &corpus)?;
+    let provider_exe = provider_executable(&guard);
+    evaluation
+        .to_canonical_cbor()
+        .map_err(err_debug)
+        .and_then(|eval_bytes| {
+            fs::write(Path::new(exports_dir).join("evaluation"), eval_bytes)
+                .and_then(|()| writeln!(report, "staged\t{}", provider_exe.display()))
+                .and_then(|()| report.flush())
+                .and_then(|()| {
+                    let mut drain = Vec::new();
+                    control.read_to_end(&mut drain).map(|_| ())
+                })
+                .map_err(err_display)
+        })?;
     drop(guard);
     Ok(())
 }
@@ -476,12 +504,9 @@ pub fn run_driver_main_v1(
         stderr,
         |provider, limits, corpus| {
             StagedInstallation::stage_provider_corpus(provider, limits, corpus, 1)
-                .map(|(staged, eval)| {
-                    let exe = staged.provider_executable().to_path_buf();
-                    (staged, exe, eval)
-                })
                 .map_err(err_display)
         },
+        StagedInstallation::provider_executable,
     )
 }
 
@@ -495,11 +520,12 @@ pub fn run_driver_main_with_v1<G>(
         &StagedProvider<'_>,
         &StagedLimits,
         &pos_reference::selector_test_support::Corpus,
-    ) -> Result<(G, PathBuf, EvaluationRequest), String>,
+    ) -> Result<(G, EvaluationRequest), String>,
+    provider_executable: impl FnOnce(&G) -> &Path,
 ) -> ExitCode {
     if let Some((first, rest)) = arguments.split_first() {
         if first == "stage" {
-            return match run_stage_cli_with_v1(rest, control, stdout, stage) {
+            return match run_stage_cli_with_v1(rest, control, stdout, stage, provider_executable) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     drop(writeln!(stderr, "pos-ni-air-gapped-driver: {error}"));

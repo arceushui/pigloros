@@ -246,33 +246,34 @@ pub fn build_ordinal_guest_attempt(
     ordinal: u16,
     now_secs: u64,
 ) -> Result<OrdinalGuestAttempt, GuestCommitmentError> {
-    let resolved = admitted
-        .bootstrap()
-        .resolve_installed_case(evaluation, ordinal)
-        .map_err(commitment_refused)?;
-    let mut input = Vec::new();
-    crate::adapter_transport::write_attempt(&mut input, resolved.attempt())
-        .map_err(commitment_refused)?;
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"PiglorOS.SandboxInputBytes.v1\0");
-    hasher.update(&input);
-    let descriptor = PayloadDescriptor {
-        byte_length: input.len() as u64,
-        digest: *hasher.finalize().as_bytes(),
-    };
-
     let [hi, lo] = ordinal.to_be_bytes();
     let nonce_digest = blake3::hash(&[0x4e, 0x49, hi, lo]);
     let mut nonce = [0u8; 16];
     nonce.copy_from_slice(&nonce_digest.as_bytes()[..16]);
 
-    let spx1 = crate::selector_protocol::execute_request_for_case(
-        admitted, evaluation, &resolved, descriptor, ordinal, nonce,
-    )
-    .map_err(commitment_refused)?
-    .to_canonical_cbor()
-    .map_err(commitment_refused)?;
+    let mut input = Vec::new();
+    let spx1 = admitted
+        .bootstrap()
+        .resolve_installed_case(evaluation, ordinal)
+        .ok()
+        .and_then(|resolved| {
+            crate::adapter_transport::write_attempt(&mut input, resolved.attempt())
+                .ok()
+                .map(|()| resolved)
+        })
+        .and_then(|resolved| {
+            crate::selector_protocol::execute_request_for_case(
+                admitted,
+                evaluation,
+                &resolved,
+                sandbox_input_descriptor(&input),
+                ordinal,
+                nonce,
+            )
+            .ok()
+        })
+        .and_then(|request| request.to_canonical_cbor().ok())
+        .ok_or(GuestCommitmentError)?;
     let commitment = GuestProviderClient::commitment(admitted, evaluation, ordinal, now_secs)?;
 
     Ok(OrdinalGuestAttempt {
@@ -280,6 +281,17 @@ pub fn build_ordinal_guest_attempt(
         input,
         commitment,
     })
+}
+
+/// The `SandboxInputBytes` descriptor of the exact `EAI1` input bytes.
+fn sandbox_input_descriptor(input: &[u8]) -> PayloadDescriptor {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"PiglorOS.SandboxInputBytes.v1\0");
+    hasher.update(input);
+    PayloadDescriptor {
+        byte_length: input.len() as u64,
+        digest: *hasher.finalize().as_bytes(),
+    }
 }
 
 /// Verified stdout and kernel-audited evidence from a completed Air-Gapped

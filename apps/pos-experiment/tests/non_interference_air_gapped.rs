@@ -455,13 +455,14 @@ fn publish_non_interference_report_is_content_addressed_and_immutable() -> TestR
 mod linux_subject_dispatch {
     use std::collections::BTreeMap;
     use std::io::Cursor;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use pos_experiment::non_interference_harness::fixture_evidence::non_interference_fixture_executor_key_v1;
     use pos_experiment::non_interference_harness::{
         non_interference_air_gapped_fixture_v1, serve_air_gapped_subject_v1,
-        NonInterferenceLocalRequestV1, NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1,
-        NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1,
+        NonInterferenceLocalRequestV1, AIR_GAPPED_WORK_DIRECTORY_ENV_V1,
+        NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1, NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1,
+        NON_INTERFERENCE_REPORT_PUBLICATION_DIRECTORY_V1,
     };
     use pos_reference::verify_non_interference_execution_artifact_v1;
 
@@ -696,6 +697,7 @@ mod linux_subject_dispatch {
         let empty_out = std::process::Command::new(&subject_bin)
             .current_dir(work.path())
             .env_remove(pos_experiment::non_interference_harness::g_ops::G_OPS_WORKER_ENV_V1)
+            .env_remove(AIR_GAPPED_WORK_DIRECTORY_ENV_V1)
             .stdin(std::process::Stdio::null())
             .output()?;
         assert!(!empty_out.status.success());
@@ -712,8 +714,11 @@ mod linux_subject_dispatch {
             permitted_input: valid_fixture.permitted_input,
             unauthorized_value: valid_fixture.control_unauthorized_value,
         })?;
+        // Like a Sandbox Provider attempt, the subject starts in a directory it
+        // does not write to and works in the directory the variable names.
         let mut child = std::process::Command::new(&subject_bin)
-            .current_dir(work.path())
+            .current_dir("/")
+            .env(AIR_GAPPED_WORK_DIRECTORY_ENV_V1, work.path())
             .env(
                 pos_experiment::non_interference_harness::g_ops::G_OPS_WORKER_ENV_V1,
                 &worker,
@@ -889,6 +894,10 @@ mod linux_subject_dispatch {
         Ok(())
     }
 
+    fn fake_provider_executable(_: &()) -> &Path {
+        Path::new("/fake/provider")
+    }
+
     #[derive(Debug)]
     struct StubExchange {
         succeed: bool,
@@ -1037,11 +1046,7 @@ mod linux_subject_dispatch {
         use pos_experiment::non_interference_harness::sandbox_driver::run_stage_cli_with_v1;
         use pos_reference::provider_admission::test_support::admitted_execution;
 
-        type StageOut = (
-            (),
-            PathBuf,
-            pos_reference::evaluator_protocol::EvaluationRequest,
-        );
+        type StageOut = ((), pos_reference::evaluator_protocol::EvaluationRequest);
         let (evaluation, _) = admitted_execution()?;
         let stage_dir = tempfile::tempdir()?;
         let exports_dir = stage_dir.path().join("exports");
@@ -1063,6 +1068,7 @@ mod linux_subject_dispatch {
             Cursor::new(Vec::<u8>::new()),
             &mut Vec::new(),
             |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+            fake_provider_executable,
         )
         .is_err());
 
@@ -1074,6 +1080,7 @@ mod linux_subject_dispatch {
             Cursor::new(Vec::<u8>::new()),
             &mut Vec::new(),
             |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+            fake_provider_executable,
         )
         .is_err());
         let mut missing_file = stage_args.clone();
@@ -1083,6 +1090,7 @@ mod linux_subject_dispatch {
             Cursor::new(Vec::<u8>::new()),
             &mut Vec::new(),
             |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+            fake_provider_executable,
         )
         .is_err());
 
@@ -1092,6 +1100,7 @@ mod linux_subject_dispatch {
             Cursor::new(Vec::<u8>::new()),
             &mut Vec::new(),
             |_, _, _| Err::<StageOut, String>("stage failed".to_owned()),
+            fake_provider_executable,
         )
         .is_err());
         let mut bad_exports = stage_args;
@@ -1100,7 +1109,8 @@ mod linux_subject_dispatch {
             &bad_exports,
             Cursor::new(Vec::<u8>::new()),
             &mut Vec::new(),
-            |_, _, _| Ok(((), PathBuf::from("/fake/provider"), evaluation)),
+            |_, _, _| Ok(((), evaluation)),
+            fake_provider_executable,
         )
         .is_err());
         Ok(())
@@ -1111,11 +1121,7 @@ mod linux_subject_dispatch {
         use pos_experiment::non_interference_harness::sandbox_driver::run_driver_main_with_v1;
         use pos_reference::provider_admission::test_support::admitted_execution;
 
-        type StageOut = (
-            (),
-            PathBuf,
-            pos_reference::evaluator_protocol::EvaluationRequest,
-        );
+        type StageOut = ((), pos_reference::evaluator_protocol::EvaluationRequest);
         let (evaluation, _) = admitted_execution()?;
         let stage_dir = tempfile::tempdir()?;
         let exports_dir = stage_dir.path().join("exports");
@@ -1142,7 +1148,8 @@ mod linux_subject_dispatch {
                 Cursor::new(Vec::<u8>::new()),
                 &mut main_out,
                 &mut main_err,
-                |_, _, _| Ok(((), PathBuf::from("/fake/provider"), evaluation)),
+                |_, _, _| Ok(((), evaluation)),
+                fake_provider_executable,
             ),
             std::process::ExitCode::SUCCESS
         );
@@ -1155,6 +1162,18 @@ mod linux_subject_dispatch {
                 &mut main_out,
                 &mut main_err,
                 |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+                fake_provider_executable,
+            ),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_driver_main_with_v1(
+                &["not-stage".into()],
+                Cursor::new(Vec::<u8>::new()),
+                &mut main_out,
+                &mut main_err,
+                |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+                fake_provider_executable,
             ),
             std::process::ExitCode::FAILURE
         );
@@ -1165,6 +1184,7 @@ mod linux_subject_dispatch {
                 &mut main_out,
                 &mut main_err,
                 |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+                fake_provider_executable,
             ),
             std::process::ExitCode::FAILURE
         );
@@ -1312,6 +1332,51 @@ mod linux_subject_dispatch {
             expired.execute_attempt(&valid_req),
             Err(NonInterferenceNonExecutedCauseV1::Unavailable)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_driver_matrix_reports_publication_and_summary_failures() -> TestResult {
+        use pos_experiment::non_interference_harness::sandbox_driver::run_air_gapped_matrix_v1;
+
+        let work = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let fixtures_root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
+        // A regular file where the NIR1 directory belongs fails the report publication.
+        let blocked_report = tempfile::tempdir()?;
+        fs::create_dir_all(blocked_report.path().join("non-interference"))?;
+        fs::write(
+            blocked_report
+                .path()
+                .join(NON_INTERFERENCE_REPORT_PUBLICATION_DIRECTORY_V1),
+            b"file",
+        )?;
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(InProcessDispatchExecutor {
+                work_root: work.path().to_path_buf(),
+                worker: worker.clone(),
+                attempt_counter: 0,
+            }),
+            &fixtures_root,
+            blocked_report.path(),
+        )
+        .is_err());
+        assert!(!blocked_report.path().join("summary.json").exists());
+
+        // A directory where summary.json belongs fails the summary write.
+        let blocked_summary = tempfile::tempdir()?;
+        fs::create_dir_all(blocked_summary.path().join("summary.json"))?;
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(InProcessDispatchExecutor {
+                work_root: work.path().to_path_buf(),
+                worker,
+                attempt_counter: 0,
+            }),
+            &fixtures_root,
+            blocked_summary.path(),
+        )
+        .is_err());
         Ok(())
     }
 
