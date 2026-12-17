@@ -59,6 +59,13 @@ fn bind_profile(path: &Path) -> TestResult {
     Ok(())
 }
 
+fn prepared_store(directory: &Path, plant: fn(&Path) -> TestResult) -> TestResult<PathBuf> {
+    let path = create_bound_store(directory)?;
+    plant(&path)?;
+    install_owner_store_namespace_v1(directory, MAIN)?;
+    Ok(path)
+}
+
 fn plant_pending_row(path: &Path) -> TestResult {
     let text = path.to_str().ok_or("path")?;
     let store = SqliteStore::open(text)?;
@@ -109,12 +116,10 @@ impl Fixture {
 
     fn build(plant: fn(&Path) -> TestResult) -> TestResult<Self> {
         let directory = private_directory()?;
-        let path = create_bound_store(directory.path())?;
-        plant(&path)?;
-        install_owner_store_namespace_v1(directory.path(), MAIN)?;
+        let path = prepared_store(directory.path(), plant)?;
         Ok(Self {
-            directory,
             key: identity_of(&path)?,
+            directory,
             sleeps: Arc::default(),
         })
     }
