@@ -204,6 +204,11 @@ fn a_standard_host_closes_over_either_store() -> TestResult {
         ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
     sqlite.close().map_err(|_| "close")?;
+    let gateway = ErasureExecutionHostV1::open_gateway_verified_empty(
+        StoreConfig::Memory,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    gateway.close().map_err(|_| "close")?;
     Ok(())
 }
 
