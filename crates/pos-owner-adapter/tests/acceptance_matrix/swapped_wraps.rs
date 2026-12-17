@@ -1,6 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Two subjects under one human: their keys, wraps, bindings and registry
-//! identities stay apart, and every swap between them is refused (ADR-091).
 
 use pos_core::EntityId;
 use pos_owner_adapter::unlock::{SubjectKeyringEntry, UnlockStore};
@@ -11,7 +9,6 @@ use super::{
     TestResult, OTHER, REGISTRY_REFUSED, SUBJECT, WRAP_REFUSED,
 };
 
-/// A store whose registry identity has the root fingerprint `.0`.
 struct Fingerprint([u8; 32]);
 
 impl UnlockStore for Fingerprint {
@@ -25,7 +22,6 @@ impl UnlockStore for Fingerprint {
     }
 }
 
-/// Unlock `subject` and check that it releases its own root and its own wrap.
 fn unlocks_its_own_key(fixture: &mut Fixture, subject: SubjectId) -> TestResult {
     let wrap = fixture.wrap(subject, 1)?;
     let entry = fixture.unlock(subject, 1, page(subject))??;
@@ -46,7 +42,6 @@ fn two_subjects_under_one_human_hold_distinct_owners_wraps_and_keys() -> TestRes
     }
     assert_ne!(fixture.wrap(SUBJECT, 1)?, fixture.wrap(OTHER, 1)?);
     assert_ne!(fixture.digest(SUBJECT, 1)?, fixture.digest(OTHER, 1)?);
-    // Each subject's SNL1 row carries its own root fingerprint.
     let rows = fixture.ledger_rows()?;
     assert_eq!(rows.len(), 2);
     for subject in [SUBJECT, OTHER] {
@@ -78,7 +73,6 @@ fn swapped_wraps_are_refused_for_both_subjects_and_restoring_them_unlocks() -> T
         let outcome = fixture.unlock(subject, 1, page(subject))?;
         assert_eq!(outcome.err(), Some(REGISTRY_REFUSED));
     }
-    // Neither refused unlock touched a binding.
     assert_eq!(fixture.read(&binding_name(SUBJECT, 1))?, bindings[0]);
     assert_eq!(fixture.read(&binding_name(OTHER, 1))?, bindings[1]);
 
@@ -110,8 +104,6 @@ fn swapped_bindings_are_refused_for_both_subjects_and_restoring_them_unlocks() -
     Ok(())
 }
 
-/// A wrap that names its own subject but carries the other subject's wrapped
-/// root authenticates under neither subject's PRF: no root is released.
 #[test]
 fn swapped_wrapped_roots_fail_to_authenticate_and_release_no_root() -> TestResult {
     let mut fixture = Fixture::enrolled(&[SUBJECT, OTHER])?;
@@ -150,7 +142,6 @@ fn swapped_wrapped_roots_fail_to_authenticate_and_release_no_root() -> TestResul
     Ok(())
 }
 
-/// A subject's root never opens under the other subject's registry identity.
 #[test]
 fn swapped_registry_fingerprints_are_refused_and_the_own_one_unlocks() -> TestResult {
     let fixture = Fixture::enrolled(&[SUBJECT, OTHER])?;

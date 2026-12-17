@@ -1,7 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The matrix's durable store wrapper keeps what the traits leave out of
-//! their calls (the bound file identity and the subject's Timeline) and
-//! refuses what the durable store refuses.
 
 use pos_crypto::subject_nonce_ledger::{SubjectNonceLedgerRowV1, SubjectNonceLedgerV1};
 use pos_owner_adapter::enrollment::{EnrollmentStore, RegistrationError, SubjectKeyRegistration};
@@ -153,14 +150,12 @@ fn a_reopened_store_keeps_its_staging_record_and_registration() -> TestResult {
     );
     drop(first);
 
-    // A restart after P3 step 3 finds the record and no registration.
     let mut second = DurableEnrollmentStore::reopen(path, FILE, timelines)?;
     assert_eq!(second.staging_records()?, [(owner(SUBJECT), 1)]);
     assert!(second.registrations()?.is_empty());
     assert_eq!(second.register(&registration(1)), Ok(()));
     drop(second);
 
-    // A restart after step 6 finds the registration and no record.
     let mut third = DurableEnrollmentStore::reopen(path, FILE, timelines)?;
     assert!(third.staging_records()?.is_empty());
     assert_eq!(

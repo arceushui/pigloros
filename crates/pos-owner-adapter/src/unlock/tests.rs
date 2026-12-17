@@ -1,6 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The binding mutex: a poisoned mutex refuses without running the update,
-//! and a held mutex blocks a second update until it is released.
 
 use std::panic;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -10,9 +8,7 @@ use std::time::Duration;
 
 use super::{serialized, DURABLE_WRITE};
 
-/// Long enough for any healthy step, short enough that a broken run ends.
 const BOUND: Duration = Duration::from_secs(10);
-/// How long the second update is watched for not starting.
 const WATCH: Duration = Duration::from_millis(200);
 
 #[test]
@@ -47,7 +43,6 @@ fn a_held_binding_mutex_blocks_a_second_update_until_it_is_released() {
         let first = scope.spawn(move || {
             serialized(mutex, || {
                 assert!(entered.send(()).is_ok());
-                // Bounded: the update ends even if the release never comes.
                 assert_eq!(released.recv_timeout(BOUND), Ok(()));
                 Ok(())
             })
@@ -59,7 +54,6 @@ fn a_held_binding_mutex_blocks_a_second_update_until_it_is_released() {
                 Ok(())
             })
         });
-        // While the first update holds the mutex, the second cannot start.
         assert_eq!(
             second_ran.recv_timeout(WATCH),
             Err(RecvTimeoutError::Timeout)

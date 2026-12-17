@@ -1,7 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! A credential that a wrap or binding already holds cannot enroll again, for
-//! another subject or for the same one, and leaves no artifact (ADR-091: one
-//! credential and one wrap per subject and epoch).
 
 use pos_owner_bridge::fake::honest::HonestConfig;
 
@@ -9,7 +6,6 @@ use super::{
     artifact_names, binding_name, page, Fixture, TestResult, ALREADY_BOUND, OTHER, SUBJECT,
 };
 
-/// An authenticator that holds the credential of `SUBJECT`.
 fn same_credential() -> HonestConfig {
     page(SUBJECT)
 }
@@ -23,8 +19,6 @@ fn another_subject_cannot_enroll_a_bound_credential() -> TestResult {
     assert_eq!(fixture.ledger_rows()?.len(), 1);
     assert_eq!(fixture.store.registrations()?.len(), 1);
     assert!(fixture.staged()?.is_empty());
-    // The refused enrollment disturbed nothing of the bound subject, and the
-    // other subject enrolls under a credential of its own.
     let entry = fixture.unlock(SUBJECT, 1, page(SUBJECT))??;
     assert_eq!(entry.root_material_digest(), fixture.digest(SUBJECT, 1)?);
     fixture.enroll(OTHER, page(OTHER))??;

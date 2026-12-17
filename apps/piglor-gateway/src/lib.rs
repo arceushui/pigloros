@@ -66,6 +66,8 @@ pub mod operation;
 pub mod owntracks;
 pub mod owntracks_http;
 pub mod problem;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod profile_authority;
 pub mod projection;
 pub mod receipt_maintenance;
 pub mod revision;

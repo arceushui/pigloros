@@ -1,9 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! A wrong owner, subject, epoch or RP ID is refused, at unlock before any
-//! ceremony and at enrollment before anything is staged (ADR-091, ADR-097 §5).
-//!
-//! The wrong-RP case is exercised at unlock only: the codec fixes the RP at
-//! enrollment, and the page-reply `rpIdHash` case is covered at bridge level.
 
 use std::fs;
 
@@ -21,7 +16,6 @@ use super::{
     FakeRandom, Fixture, TestResult, CREDENTIAL_ID, OTHER, REGISTRY_REFUSED, SUBJECT, WRAP_REFUSED,
 };
 
-/// A change to the context that the bridge enrolls under.
 type Edit = fn(&mut EnrollmentContext);
 
 const fn input_of(binding: SubjectCredentialBindingV1<'_>) -> SubjectCredentialBindingInputV1<'_> {
@@ -39,7 +33,6 @@ const fn input_of(binding: SubjectCredentialBindingV1<'_>) -> SubjectCredentialB
     }
 }
 
-/// `bytes`, a binding, re-encoded with `edit` applied to its fields.
 fn edited(
     bytes: &[u8],
     edit: impl FnOnce(&mut SubjectCredentialBindingInputV1<'_>),
@@ -59,7 +52,6 @@ fn edited(
     Ok(buffer[..length].to_vec())
 }
 
-/// Valid `SubjectKeyWrapV1` bytes for `SUBJECT` at epoch 1 under `rp_id`.
 fn wrap_fixture(rp_id: &str) -> TestResult<Vec<u8>> {
     let params = SubjectKeyWrapParamsV1 {
         subject_id: entity(SUBJECT),
@@ -80,9 +72,6 @@ fn wrap_fixture(rp_id: &str) -> TestResult<Vec<u8>> {
     Ok(wrap.to_bytes())
 }
 
-/// An enrolled pair holding `SUBJECT`'s wrap and binding bytes.
-///
-/// Both are read before the case changes anything.
 struct Case {
     fixture: Fixture,
     wrap: Vec<u8>,
@@ -101,14 +90,12 @@ impl Case {
         })
     }
 
-    /// Unlock `SUBJECT` at epoch 1 and require the adapter's refusal.
     fn refused(&mut self) -> TestResult {
         let outcome = self.fixture.unlock(SUBJECT, 1, page(SUBJECT))?;
         assert_eq!(outcome.err(), Some(REGISTRY_REFUSED));
         Ok(())
     }
 
-    /// Put the enrolled wrap and binding back and unlock `SUBJECT` for real.
     fn restored_unlocks(&mut self) -> TestResult {
         self.fixture.put(&wrap_name(SUBJECT, 1), &self.wrap)?;
         self.fixture.put(&binding_name(SUBJECT, 1), &self.binding)?;
@@ -131,7 +118,6 @@ fn another_owners_wrap_and_binding_under_this_owners_names_are_refused() -> Test
     case.fixture.put(&wrap_name(SUBJECT, 1), &foreign[0])?;
     case.fixture.put(&binding_name(SUBJECT, 1), &foreign[1])?;
     case.refused()?;
-    // The other owner's own artifacts were not touched.
     assert_eq!(case.fixture.read(&wrap_name(OTHER, 1))?, foreign[0]);
     assert_eq!(case.fixture.read(&binding_name(OTHER, 1))?, foreign[1]);
     case.restored_unlocks()
@@ -150,18 +136,15 @@ fn a_binding_of_another_subject_is_refused() -> TestResult {
 #[test]
 fn an_unknown_epoch_and_artifacts_of_another_epoch_are_refused() -> TestResult {
     let mut case = Case::new()?;
-    // Epoch zero has no names, and epoch 2 was never enrolled.
     for epoch in [0, 2] {
         let outcome = case.fixture.unlock(SUBJECT, epoch, page(SUBJECT))?;
         assert_eq!(outcome.err(), Some(REGISTRY_REFUSED), "{epoch}");
     }
-    // A binding that names epoch 2 does not serve epoch 1.
     let bytes = edited(&case.binding, |input| input.epoch = 2)?;
     case.fixture.put(&binding_name(SUBJECT, 1), &bytes)?;
     case.refused()?;
     case.fixture.put(&binding_name(SUBJECT, 1), &case.binding)?;
 
-    // Both artifacts moved to epoch 2's names still hold epoch 1 contents.
     for name in [wrap_name, binding_name] {
         fs::rename(
             case.fixture.path(&name(SUBJECT, 1)),
@@ -187,9 +170,6 @@ fn a_wrap_of_another_relying_party_is_refused_before_any_ceremony() -> TestResul
     let foreign = wrap_fixture("example.com")?;
     case.fixture.put(&wrap_name(SUBJECT, 1), &foreign)?;
     case.refused()?;
-    // The same wrap under the one relying party passes the cross-check, so the
-    // RP ID alone was refused: the unlock then reaches the ceremony and fails
-    // to authenticate the unrelated wrap.
     case.fixture
         .put(&wrap_name(SUBJECT, 1), &wrap_fixture("localhost")?)?;
     let outcome = case.fixture.unlock(SUBJECT, 1, page(SUBJECT))?;
@@ -213,7 +193,6 @@ fn an_enrollment_under_another_owner_subject_or_epoch_stages_nothing() -> TestRe
         assert!(fixture.staged()?.is_empty(), "{case}");
         assert!(fixture.store.registrations()?.is_empty(), "{case}");
     }
-    // The adapter's own context enrolls: only the identity was refused.
     fixture.enroll(SUBJECT, page(SUBJECT))??;
     assert_eq!(fixture.names()?, artifact_names(&[SUBJECT]));
     Ok(())

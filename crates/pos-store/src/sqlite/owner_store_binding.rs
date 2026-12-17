@@ -72,13 +72,13 @@ use rusqlite::{Connection, OpenFlags};
 use rustix::fd::OwnedFd;
 
 use super::SqliteStore;
-use crate::owner_store_admission::OwnerStoreOperationV1;
+use crate::owner_store_admission::{OwnerStoreAdmissionV1, OwnerStoreOperationV1};
 use crate::owner_store_binding::{
     claim_identity, is_claimed, release_identity, OwnerStoreBindingErrorV1, OwnerStoreContextV1,
     OwnerStoreWitnessesV1,
 };
 use crate::owner_store_composition::OwnerStoreRootGuardV1;
-use crate::owner_store_interlock::OwnerStoreFileInterlockV1;
+use crate::owner_store_interlock::{OwnerStoreFileInterlockV1, OwnerStoreOwnedFileInterlockV1};
 
 #[cfg(test)]
 use self::retained::Retained;
@@ -167,6 +167,15 @@ pub enum OwnerStoreCloseErrorV1 {
 pub struct ProtectedStoreFileBindingV1<'store> {
     store: &'store mut SqliteStore,
     file_id: SubjectStoreFileIdV1,
+}
+
+/// The admission and interlock of a span of store calls, held until
+/// [`QualifiedSqliteStoreV1::end_span`]. Dropping it unfinished quarantines
+/// the context.
+#[derive(Debug)]
+pub(super) struct OwnerStoreSpanV1 {
+    held: OwnerStoreOwnedFileInterlockV1<OwnerStoreContextV1>,
+    context: Arc<OwnerStoreContextV1>,
 }
 
 /// How a failed step ends: `Refuse` proved native closure or never opened
@@ -306,12 +315,93 @@ impl QualifiedSqliteStoreV1 {
         &mut self,
         operation: impl FnOnce(&mut ProtectedStoreFileBindingV1<'_>) -> Result<T, E>,
     ) -> Result<Result<T, E>, OwnerStoreBindingErrorV1> {
+        let file_id = self.file_id;
+        self.admitted(|native| run_guarded(native, file_id, operation))
+    }
+
+    /// Take admission and the interlock and keep them until
+    /// [`Self::end_span`], after the recheck and the fresh native proof, both
+    /// outside any transaction. The operations run under the hold through
+    /// [`Self::in_span`] and begin their own transactions.
+    ///
+    /// # Errors
+    /// Returns `Admission` before any lower lock, `Unavailable` when the
+    /// interlock is busy, and `Quarantined` when the path, a witness or the
+    /// proof fails; the held guard is then dropped and the context
+    /// quarantined.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn begin_span(&self) -> Result<OwnerStoreSpanV1, OwnerStoreBindingErrorV1> {
+        let operation = OwnerStoreAdmissionV1::try_enter_owned(
+            Arc::clone(&self.context),
+            OwnerStoreContextV1::admission,
+        )
+        .map_err(OwnerStoreBindingErrorV1::Admission)?;
+        let native = &*self.native;
+        let held = OwnerStoreOwnedFileInterlockV1::try_acquire(
+            operation,
+            &native.witnesses.retained_directory_path(),
+            &self.main_basename,
+        )
+        .map_err(|_| OwnerStoreBindingErrorV1::Unavailable)?;
+        native
+            .witnesses
+            .names_directory(&native.canonical_directory)
+            .then_some(())
+            .ok_or(StepV1::Retain)
+            .and_then(|()| prove_outside_transaction(native))
+            .map(|()| OwnerStoreSpanV1 {
+                held,
+                context: Arc::clone(&self.context),
+            })
+            .map_err(|_| OwnerStoreBindingErrorV1::Quarantined)
+    }
+
+    /// Run `operation` on the store under a span's hold, with no further
+    /// admission, interlock or proof.
+    ///
+    /// # Errors
+    /// Returns `Quarantined`, without running `operation`, for a span that
+    /// another store began.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn in_span<T>(
+        &mut self,
+        span: &OwnerStoreSpanV1,
+        operation: impl FnOnce(&mut SqliteStore) -> T,
+    ) -> Result<T, OwnerStoreBindingErrorV1> {
+        Arc::ptr_eq(&span.context, &self.context)
+            .then(|| operation(&mut self.native.store))
+            .ok_or(OwnerStoreBindingErrorV1::Quarantined)
+    }
+
+    /// Release a span's hold once the connection is outside a transaction
+    /// and every witness still holds.
+    ///
+    /// # Errors
+    /// Returns `Quarantined` when the connection is still in a transaction, a
+    /// witness changed or another store began the span; the span is dropped
+    /// and the context quarantined.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn end_span(&self, span: OwnerStoreSpanV1) -> Result<(), OwnerStoreBindingErrorV1> {
+        let native = &*self.native;
+        (Arc::ptr_eq(&span.context, &self.context)
+            && native.store.conn.is_autocommit()
+            && native.witnesses.recheck())
+        .then(|| span.held.release_cleanly())
+        .ok_or(OwnerStoreBindingErrorV1::Quarantined)
+    }
+
+    /// Admission, then the interlock through the retained directory
+    /// descriptor, then the retained-directory check; `step` runs under that
+    /// hold.
+    fn admitted<T>(
+        &mut self,
+        step: impl FnOnce(&mut NativeOwnerV1) -> Result<T, StepV1>,
+    ) -> Result<T, OwnerStoreBindingErrorV1> {
         let context = Arc::clone(&self.context);
         let admitted = context
             .admission()
             .try_enter()
             .map_err(OwnerStoreBindingErrorV1::Admission)?;
-        let file_id = self.file_id;
         let native = &mut *self.native;
         let outcome = OwnerStoreFileInterlockV1::try_acquire(
             &admitted,
@@ -320,7 +410,7 @@ impl QualifiedSqliteStoreV1 {
         )
         .map_err(|_| StepV1::Refuse(OwnerStoreBindingErrorV1::Unavailable))
         .and_then(|interlock| require_namespace(interlock, native))
-        .and_then(|_interlock| run_guarded(native, file_id, operation));
+        .and_then(|_interlock| step(native));
         conclude(admitted, outcome)
     }
 
@@ -665,6 +755,23 @@ fn run_guarded<T, E>(
         })
 }
 
+/// Recheck every retained witness and prove the native owner afresh, with no
+/// transaction open. A failure retains and quarantines.
+fn prove_outside_transaction(native: &NativeOwnerV1) -> Result<(), StepV1> {
+    native
+        .witnesses
+        .recheck()
+        .then_some(())
+        .ok_or(StepV1::Retain)
+        .and_then(|()| {
+            native_diagnostic(&native.store.conn)
+                .ok()
+                .and_then(|filestat| native.witnesses.prove(&filestat))
+                .map(drop)
+                .ok_or(StepV1::Retain)
+        })
+}
+
 /// `COMMIT` or `ROLLBACK`; an unproved finish retains and quarantines.
 fn finish(conn: &Connection, commit: bool) -> Result<(), StepV1> {
     finish_sql(conn, if commit { "COMMIT" } else { "ROLLBACK" }).map_err(|_| StepV1::Retain)
@@ -809,7 +916,6 @@ mod tests {
     use pos_core::{GatewayModeBindingHostV1, GatewayModeProfileRefV1};
 
     use super::*;
-    use crate::owner_store_admission::OwnerStoreAdmissionV1;
     use crate::owner_store_installation::install_owner_store_namespace_v1;
     use crate::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 
@@ -1401,6 +1507,133 @@ mod tests {
         drop(interlock);
         operation.complete_cleanly();
         assert_eq!(fixture.open().err(), Some(QUARANTINED));
+        Ok(())
+    }
+
+    #[test]
+    fn an_operation_under_a_span_begins_its_own_transaction() -> TestResult {
+        let fixture = installed(true)?;
+        let mut store = fixture.open()?;
+        let span = store.begin_span()?;
+        let created = store.in_span(&span, |inner| {
+            assert!(inner.conn.is_autocommit());
+            inner
+                .conn
+                .execute_batch("CREATE TABLE call_probe (value INTEGER)")
+        })?;
+        assert!(created.is_ok());
+        store.end_span(span)?;
+        let span = store.begin_span()?;
+        let tables = store.in_span(&span, |inner| table_names(&inner.conn))??;
+        assert!(tables.iter().any(|name| name == "call_probe"));
+        store.end_span(span)?;
+        assert_eq!(store.guarded(|_| Ok::<(), ()>(()))?, Ok(()));
+        closed(store)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_span_holds_admission_and_the_interlock_until_it_ends() -> TestResult {
+        let fixture = installed(true)?;
+        let mut store = fixture.open()?;
+        let span = store.begin_span()?;
+        assert!(format!("{span:?}").contains("OwnerStoreOwnedFileInterlockV1"));
+        assert_eq!(store.begin_span().err(), Some(ACTIVE));
+        let begun = store.in_span(&span, |inner| inner.conn.execute_batch("BEGIN IMMEDIATE"))?;
+        assert!(begun.is_ok());
+        let tables = store.in_span(&span, |inner| table_names(&inner.conn))??;
+        assert!(!tables.is_empty());
+        store.in_span(&span, |inner| inner.conn.execute_batch("ROLLBACK"))??;
+        store.end_span(span)?;
+        let again = store.begin_span()?;
+        store.end_span(again)?;
+        closed(store)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_span_ended_inside_a_transaction_or_dropped_quarantines() -> TestResult {
+        let fixture = installed(true)?;
+        let mut store = fixture.open()?;
+        let span = store.begin_span()?;
+        store.in_span(&span, |inner| inner.conn.execute_batch("BEGIN IMMEDIATE"))??;
+        assert_eq!(
+            store.end_span(span).err(),
+            Some(OwnerStoreBindingErrorV1::Quarantined)
+        );
+        assert_eq!(store.begin_span().err(), Some(QUARANTINED));
+        let fixture = installed(true)?;
+        let store = fixture.open()?;
+        drop(store.begin_span()?);
+        assert_eq!(store.begin_span().err(), Some(QUARANTINED));
+        Ok(())
+    }
+
+    #[test]
+    fn a_span_refuses_a_busy_interlock_and_quarantines_a_failed_proof_or_swap() -> TestResult {
+        let fixture = installed(true)?;
+        let store = fixture.open()?;
+        let other = OwnerStoreAdmissionV1::new();
+        let operation = other.try_enter().map_err(|error| format!("{error:?}"))?;
+        let interlock =
+            OwnerStoreFileInterlockV1::try_acquire(&operation, fixture.directory.path(), MAIN)?;
+        assert_eq!(
+            store.begin_span().err(),
+            Some(OwnerStoreBindingErrorV1::Unavailable)
+        );
+        drop(interlock);
+        operation.complete_cleanly();
+        let unproved = with_seam(&FAIL_LIMIT_RESTORE, || store.begin_span());
+        assert_eq!(unproved.err(), Some(OwnerStoreBindingErrorV1::Quarantined));
+        let fixture = installed(true)?;
+        let store = fixture.open()?;
+        let original = fixture.directory.path().to_path_buf();
+        let moved = swap_in_decoy(&original)?;
+        assert_eq!(
+            store.begin_span().err(),
+            Some(OwnerStoreBindingErrorV1::Quarantined)
+        );
+        assert_untouched_and_restore(&original, &moved)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_span_refuses_a_replaced_companion_at_its_begin_and_at_its_end() -> TestResult {
+        let fixture = installed(true)?;
+        let store = fixture.open()?;
+        fixture.replace_wal()?;
+        assert_eq!(
+            store.begin_span().err(),
+            Some(OwnerStoreBindingErrorV1::Quarantined)
+        );
+        let fixture = installed(true)?;
+        let store = fixture.open()?;
+        let span = store.begin_span()?;
+        fixture.replace_wal()?;
+        assert_eq!(
+            store.end_span(span).err(),
+            Some(OwnerStoreBindingErrorV1::Quarantined)
+        );
+        assert_eq!(store.begin_span().err(), Some(QUARANTINED));
+        Ok(())
+    }
+
+    #[test]
+    fn a_span_cannot_run_or_end_on_another_store() -> TestResult {
+        let first = installed(true)?;
+        let second = installed(true)?;
+        let owner = first.open()?;
+        let mut other = second.open()?;
+        let span = owner.begin_span()?;
+        let mut ran = false;
+        let refused = other.in_span(&span, |_| ran = true);
+        assert_eq!(refused.err(), Some(OwnerStoreBindingErrorV1::Quarantined));
+        assert!(!ran);
+        assert_eq!(
+            other.end_span(span).err(),
+            Some(OwnerStoreBindingErrorV1::Quarantined)
+        );
+        closed(other)?;
         Ok(())
     }
 

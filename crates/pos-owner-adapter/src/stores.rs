@@ -1,20 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The enrollment and unlock stores over the qualified owner store.
-//!
-//! [`QualifiedOwnerStores`] holds the owner root's qualified store and runs
-//! each store step as one guarded transaction. The registry keys its B6
-//! fence by Timeline while the adapter traits name the subject, so enrollment
-//! reads the subject's root Timeline from the owner rows of the same guarded
-//! transaction; a subject without exactly one root Timeline refuses, including
-//! a subject that also owns an imported root, and unlock needs none. The root
-//! that the epoch step resolved is held until the staging record, which
-//! records it, and until registration, which resolves it again and refuses
-//! unless it is the same Timeline. That refusal comes before any write, so it
-//! is reported as definite. Stores made by [`QualifiedOwnerStores::for_enrollment`]
-//! also require, inside that same registration transaction, the standing that
-//! their [`Enrollment`] names, and refuse the same way otherwise. Every other
-//! store failure becomes the one registry
-//! refusal, because the adapter cannot tell it from an unknown commit.
 
 use pos_core::{error::CoreError, EntityId, Hash, TimelineId};
 use pos_crypto::subject_key::subject_owner_id;
@@ -33,21 +17,12 @@ use crate::unlock::UnlockStore;
 const REGISTRY: OwnerError = OwnerError::new(OwnerErrorKind::Registry);
 const ROOT_CHANGED: &str = "subject timeline changed during enrollment";
 
-/// The standing of the owner's keys that a registration requires inside its
-/// own transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Enrollment {
-    /// The subject's first key: the owner holds no active, retained or pending
-    /// key.
     First,
-    /// A rotation: the key at `active_epoch` is still the owner's active key.
-    Rotation {
-        /// The epoch that the rotation replaces.
-        active_epoch: u64,
-    },
+    Rotation { active_epoch: u64 },
 }
 
-/// The [`EnrollmentStore`] and [`UnlockStore`] of the qualified owner store.
 #[derive(Debug)]
 pub struct QualifiedOwnerStores<'store> {
     store: &'store mut QualifiedSqliteStoreV1,
@@ -56,7 +31,6 @@ pub struct QualifiedOwnerStores<'store> {
 }
 
 impl<'store> QualifiedOwnerStores<'store> {
-    /// The stores over `store`.
     pub const fn new(store: &'store mut QualifiedSqliteStoreV1) -> Self {
         Self {
             store,
@@ -65,8 +39,6 @@ impl<'store> QualifiedOwnerStores<'store> {
         }
     }
 
-    /// The stores over `store` whose registration also requires the standing
-    /// of `enrollment`.
     pub const fn for_enrollment(
         store: &'store mut QualifiedSqliteStoreV1,
         enrollment: Enrollment,
@@ -89,10 +61,6 @@ impl<'store> QualifiedOwnerStores<'store> {
     }
 }
 
-/// `registry_epoch_ceiling` also records the root Timeline it resolved (or
-/// forgets it when the lookup or the read refuses); the staging record and
-/// `register` require that same root. P5 reads the root from the attempt's own
-/// staging record instead, so it works while the subject owns several roots.
 impl EnrollmentStore for QualifiedOwnerStores<'_> {
     fn registry_epoch_ceiling(
         &mut self,
@@ -146,9 +114,6 @@ fn stage_for_root(
         .map(|()| binding.store_file_id())
 }
 
-/// `None` when the root cannot be resolved or is not the expected one, or when
-/// the owner's keys no longer have the standing that the enrollment requires,
-/// before anything is written.
 fn register_for_root(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
     registration: &SubjectKeyRegistration,

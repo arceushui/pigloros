@@ -1,6 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The destruction resume as the last startup step of the owner root.
-
 use super::*;
 
 #[test]
