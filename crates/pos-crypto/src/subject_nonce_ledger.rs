@@ -118,7 +118,7 @@ pub struct SubjectNonceLedgerRowV1 {
 }
 
 /// The SHA-256 of `bytes`, the evidence a destruction receipt records for a
-/// replaced ledger and for an absent file kind.
+/// replaced and read-back ledger.
 #[must_use]
 pub fn sha256_evidence(bytes: &[u8]) -> Vec<u8> {
     let digest: [u8; 32] = Sha256::digest(bytes).into();

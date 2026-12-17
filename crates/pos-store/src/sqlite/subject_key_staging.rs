@@ -23,7 +23,7 @@
 //!   [`SqliteStore::registered_subject_root_material_digest`], the P1 reads
 //!   that P5 and ADR-097 section 5 unlock use;
 //! - [`SqliteStore::pending_subject_key_destructions`], the D4 enumeration of
-//!   subject keys and timeline signing keys.
+//!   subject keys.
 //!
 //! The wrap and binding files, the SNL1 row, the E16 and subject-owner locks
 //! and the order of the readiness steps (R2: P5 before D4) belong to the owner
@@ -178,21 +178,11 @@ impl<'a> SubjectKeyStagingIdentityV1<'a> {
     }
 }
 
-/// The owner id of the owner's own signing identity (ADR-137 D4, amended).
+/// The owner id of the owner's own signing identity.
 pub const OWNER_SIGNING_OWNER_ID: &str = RESERVED_OWNER_PROCESS_OWNER_ID;
 
-/// The registry role of the owner's own signing identity (ADR-137 D4, amended).
+/// The registry role of the owner's own signing identity.
 pub const OWNER_SIGNING_ROLE: KeyRoleV1 = KeyRoleV1::TimelineIntegritySigning;
-
-/// The `DestructionPending` requests that ADR-137 D4 resumes at owner start.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PendingKeyDestructionsV1 {
-    /// Every `SubjectDataEncryption` request, of any subject and epoch.
-    pub subject_keys: Vec<KeyDestructionRequestV1>,
-    /// Every request of the owner's signing identity (`OWNER_SIGNING_OWNER_ID`,
-    /// `OWNER_SIGNING_ROLE`), of any epoch.
-    pub signing_keys: Vec<KeyDestructionRequestV1>,
-}
 
 /// The P1 lifecycle of one `SubjectDataEncryption` identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -964,37 +954,26 @@ impl SqliteStore {
             })
     }
 
-    /// The D4 enumeration: every `DestructionPending` request that startup
-    /// recovery resumes, split by kind.
+    /// The D4 enumeration: every `SubjectDataEncryption` request that is
+    /// `DestructionPending`, of any subject and epoch.
     ///
     /// The owner resumes each at step 3 of D2, idempotently, after SNL1
     /// admission and P5. A failure of one identity leaves it pending and does
-    /// not block the others. Requests of every other role are not listed.
-    ///
-    /// Per ADR-137 D4 (amended by `ADR-137_Amendment_1`) the owner's own
-    /// signing identity is the pair `OWNER_SIGNING_OWNER_ID` and
-    /// `OWNER_SIGNING_ROLE`, of any epoch. `signing_keys` holds only the
-    /// pending requests of that pair.
+    /// not block the others. Requests of every other role, the owner's own
+    /// signing identity included, are not listed.
     ///
     /// # Errors
     /// Fails closed, with a fixed message, for an absent or unreadable
     /// registry and a stale inventory data version.
-    pub fn pending_subject_key_destructions(&self) -> Result<PendingKeyDestructionsV1, CoreError> {
+    pub fn pending_subject_key_destructions(
+        &self,
+    ) -> Result<Vec<KeyDestructionRequestV1>, CoreError> {
         self.read_snapshot(|store| {
             store.available_subject_registry().map(|registry| {
-                let (subject_keys, others): (Vec<_>, Vec<_>) = registry
+                registry
                     .pending_destruction_requests()
-                    .partition(|request| request.identity.role == KeyRoleV1::SubjectDataEncryption);
-                PendingKeyDestructionsV1 {
-                    subject_keys,
-                    signing_keys: others
-                        .into_iter()
-                        .filter(|request| {
-                            request.identity.owner_id.as_str() == OWNER_SIGNING_OWNER_ID
-                                && request.identity.role == OWNER_SIGNING_ROLE
-                        })
-                        .collect(),
-                }
+                    .filter(|request| request.identity.role == KeyRoleV1::SubjectDataEncryption)
+                    .collect()
             })
         })
     }
