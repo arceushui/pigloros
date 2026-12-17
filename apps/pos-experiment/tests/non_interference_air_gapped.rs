@@ -1025,6 +1025,18 @@ mod linux_subject_dispatch {
         // carrying canonical NLQ1 in payload.bytes through serve_air_gapped_subject_v1.
         let (limits, payloads) = air_gapped_corpus_payloads_v1()?;
         assert_eq!(payloads.len(), 144);
+        // The attempt's file-size ceiling is the G-OPS worker's own ceiling
+        // (guest memory plus the largest Component), which the unprivileged
+        // adapter cannot raise past the hard limit it inherits.
+        assert_eq!(
+            pos_experiment::non_interference_harness::sandbox_driver::AIR_GAPPED_FILE_SIZE_BYTES_V1,
+            pos_experiment::non_interference_harness::g_ops::G_OPS_BUDGET_V1.memory_bytes
+                + pos_plugin_supervisor::ipc::MAX_WORKER_COMPONENT_BYTES_V1 as u64
+        );
+        assert_eq!(
+            [limits.broker[6], limits.launch[6]],
+            [pos_experiment::non_interference_harness::sandbox_driver::AIR_GAPPED_FILE_SIZE_BYTES_V1; 2]
+        );
         let corpus = air_gapped_corpus_with_payloads(limits.watchdog_ms, limits.budget, &payloads)?;
         assert!(!corpus.archive.is_empty());
 

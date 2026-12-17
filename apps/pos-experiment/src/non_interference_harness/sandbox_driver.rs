@@ -394,6 +394,17 @@ fn read_files<const N: usize>(paths: [&OsString; N]) -> Result<[Vec<u8>; N], Str
     Ok(files)
 }
 
+/// The Air-Gapped attempt's file-size ceiling (ELM1 6), in bytes.
+///
+/// A G-OPS row's subject launches a community Plugin worker and sets the
+/// worker's `RLIMIT_FSIZE`, as both soft and hard limit, to the guest memory
+/// plus the largest Component. The unprivileged adapter cannot raise the hard
+/// limit it inherits from the attempt, so the attempt's ceiling must cover
+/// the worker's or the launch is refused.
+pub const AIR_GAPPED_FILE_SIZE_BYTES_V1: u64 = super::g_ops::G_OPS_BUDGET_V1
+    .memory_bytes
+    .saturating_add(pos_plugin_supervisor::ipc::MAX_WORKER_COMPONENT_BYTES_V1 as u64);
+
 /// Build the 144 canonical Air-Gapped `NLQ1` payloads (12 rows × 4 variants ×
 /// 3 members) and the matching Air-Gapped `StagedLimits` for guest execution.
 ///
@@ -404,8 +415,8 @@ pub fn air_gapped_corpus_payloads_v1() -> Result<(StagedLimits, Vec<Vec<u8>>), S
         StagedLimits::probing(256 * 1024 * 1024, 64, 57_000, 1024 * 1024, 16 * 1024 * 1024);
     limits.broker[3] = 1_000_000;
     limits.launch[3] = 1_000_000;
-    limits.broker[6] = 16 * 1024 * 1024;
-    limits.launch[6] = 16 * 1024 * 1024;
+    limits.broker[6] = AIR_GAPPED_FILE_SIZE_BYTES_V1;
+    limits.launch[6] = AIR_GAPPED_FILE_SIZE_BYTES_V1;
     limits.broker[16] = 57_000;
     limits.launch[16] = 57_000;
     limits.watchdog_ms = 57_000;
