@@ -167,6 +167,7 @@ _active_stage_pid=""
 printf '%s\n' "${driver_status}" >"${out}/driver-exit-code"
 if [[ ${driver_status} -ne 0 ]]; then
   # The attempt units' exit reasons and any seccomp kills are in the system journal.
+  journalctl --sync || true
   journalctl -b --no-pager -o short-monotonic >"${out}/boot.journal" || true
   printf 'pos-ni-air-gapped-driver failed with exit code %s\n' "${driver_status}" >&2
   cat "${out}/driver.stderr" >&2 || true

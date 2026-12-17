@@ -734,6 +734,7 @@ mod linux_subject_dispatch {
         let ok_out = child.wait_with_output()?;
         assert!(ok_out.status.success());
         assert!(!ok_out.stdout.is_empty());
+        assert!(fs::read_dir(work.path())?.next().is_some());
         Ok(())
     }
 
@@ -1339,11 +1340,16 @@ mod linux_subject_dispatch {
     fn sandbox_driver_matrix_reports_publication_and_summary_failures() -> TestResult {
         use pos_experiment::non_interference_harness::sandbox_driver::run_air_gapped_matrix_v1;
 
-        let work = tempfile::tempdir()?;
         let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
         let fixtures_root =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
-        // A regular file where the NIR1 directory belongs fails the report publication.
+        let published = |out: &Path, directory: &str| -> TestResult<usize> {
+            Ok(fs::read_dir(out.join(directory))?.count())
+        };
+
+        // A regular file where the NIR1 directory belongs fails the report
+        // publication after all 48 NIA1 are published.
+        let report_work = tempfile::tempdir()?;
         let blocked_report = tempfile::tempdir()?;
         fs::create_dir_all(blocked_report.path().join("non-interference"))?;
         fs::write(
@@ -1354,7 +1360,7 @@ mod linux_subject_dispatch {
         )?;
         assert!(run_air_gapped_matrix_v1(
             Box::new(InProcessDispatchExecutor {
-                work_root: work.path().to_path_buf(),
+                work_root: report_work.path().to_path_buf(),
                 worker: worker.clone(),
                 attempt_counter: 0,
             }),
@@ -1362,14 +1368,23 @@ mod linux_subject_dispatch {
             blocked_report.path(),
         )
         .is_err());
+        assert_eq!(
+            published(
+                blocked_report.path(),
+                NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1
+            )?,
+            48
+        );
         assert!(!blocked_report.path().join("summary.json").exists());
 
-        // A directory where summary.json belongs fails the summary write.
+        // A directory where summary.json belongs fails the summary write after
+        // the NIR1 is published.
+        let summary_work = tempfile::tempdir()?;
         let blocked_summary = tempfile::tempdir()?;
         fs::create_dir_all(blocked_summary.path().join("summary.json"))?;
         assert!(run_air_gapped_matrix_v1(
             Box::new(InProcessDispatchExecutor {
-                work_root: work.path().to_path_buf(),
+                work_root: summary_work.path().to_path_buf(),
                 worker,
                 attempt_counter: 0,
             }),
@@ -1377,6 +1392,13 @@ mod linux_subject_dispatch {
             blocked_summary.path(),
         )
         .is_err());
+        assert_eq!(
+            published(
+                blocked_summary.path(),
+                NON_INTERFERENCE_REPORT_PUBLICATION_DIRECTORY_V1
+            )?,
+            1
+        );
         Ok(())
     }
 

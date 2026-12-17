@@ -264,17 +264,18 @@ pub fn run_air_gapped_matrix_v1(
             let outcome = non_interference_air_gapped_fixture_v1(row, variant)
                 .ok()
                 .map(|fixture| harness.execute_case(&fixture));
-            let (execution, bytes, address) = outcome
+            let execution = outcome
                 .as_ref()
                 .and_then(NonInterferenceRunOutcomeV1::execution)
-                .and_then(|execution| {
-                    let bytes = execution.canonical_bytes().to_vec();
-                    verify_non_interference_execution_artifact_v1(&bytes, &[public])
-                        .ok()
-                        .map(|address| (execution, bytes, address))
-                })
                 .ok_or_else(|| format!("case {row} {variant:?} did not execute"))?;
-            publish_non_interference_execution_v1(out_dir, execution).map_err(err_display)?;
+            let bytes = execution.canonical_bytes().to_vec();
+            let address = verify_non_interference_execution_artifact_v1(&bytes, &[public])
+                .map_err(err_display)
+                .and_then(|address| {
+                    publish_non_interference_execution_v1(out_dir, execution)
+                        .map(|_| address)
+                        .map_err(err_display)
+                })?;
             air_gapped_nia1.insert(
                 format!("{row}-{}-A", variant_letter(variant)),
                 hex(&address),
