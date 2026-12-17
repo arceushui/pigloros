@@ -979,7 +979,7 @@ impl SqliteStore {
     }
 }
 
-mod destroy;
+pub(super) mod destroy;
 mod owner_signing;
 
 #[cfg(test)]
