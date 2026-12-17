@@ -311,7 +311,11 @@ fn bind_open_gate(store: &mut SqliteStore) -> TestResult {
 
 /// A handle over an existing store file, attached to the fixture mode with an
 /// open gate.
-pub(crate) fn open_attached(path: &Path) -> TestResult<SqliteStore> {
+///
+/// # Errors
+/// Returns the failure of opening the store, attaching the mode or binding
+/// the gate.
+pub fn open_attached(path: &Path) -> TestResult<SqliteStore> {
     let mut store = open_plain(path)?;
     store.attach_mode_binding(&mode_profile()?)?;
     bind_open_gate(&mut store)?;
