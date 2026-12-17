@@ -109,6 +109,8 @@ pub enum AdapterRunError {
     Escaped = 3,
     #[error("the adapter crashed on purpose")]
     Crashed = 70,
+    #[error("the writable work area accepted no bytes")]
+    WorkAreaUnusable = 5,
 }
 
 impl AdapterRunError {
@@ -128,7 +130,8 @@ pub fn exit_code(result: Result<(), AdapterRunError>) -> ExitCode {
 /// [`AdapterRunError::Wire`] for an attempt that does not decode (a missing,
 /// truncated or extended stream included) and [`AdapterRunError::Output`]
 /// when the observation cannot be encoded or written, and
-/// [`AdapterRunError::Escaped`] or [`AdapterRunError::Crashed`] from a fixture.
+/// [`AdapterRunError::Escaped`], [`AdapterRunError::Crashed`] or
+/// [`AdapterRunError::WorkAreaUnusable`] from a fixture.
 pub fn run(
     arguments: impl IntoIterator<Item = OsString>,
     reader: impl Read,

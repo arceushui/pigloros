@@ -17,6 +17,8 @@ const ORPHAN_MILLISECONDS: &str = "600000";
 const MEMORY_CHUNK: usize = 1 << 20;
 const OUTPUT_FILLER: u8 = 0x5a;
 const HELD_FILLER: u8 = 0xa5;
+const FILL_CHUNK: usize = 8 << 10;
+const FILL_FILE_BYTES: u64 = 1 << 20;
 const MALFORMED: &[u8] = b"not an EAO1 stream\n";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,7 +120,7 @@ pub fn apply(
             apply_orphan_fixture(attempt, matches!(fixture, Fixture::TerminalStraggler))
         }
         Fixture::WorkAreaExhaustion(bytes) => {
-            Ok(then_report(fill_work_area(Path::new(targets.work), bytes)))
+            bounded_by_work_area(fill_work_area(Path::new(targets.work), bytes).ok(), bytes)
         }
         Fixture::TaskExhaustion(tasks) => Ok(then_report(exhaust_tasks(tasks, TASK_LIFETIME))),
         Fixture::MemoryExhaustion(bytes) => Ok(then_report(exhaust_memory(bytes))),
@@ -241,16 +243,66 @@ fn feed(child: &mut Child, attempt: &CaseAttempt) -> Option<()> {
         .and_then(|mut stdin| write_attempt(&mut stdin, attempt).ok())
 }
 
+/// Write up to `bytes` filler bytes into `area` and return how many it
+/// accepted before it refused a write.
+///
+/// The bytes go to files `fill-0`, `fill-1`, ... of at most 1 MiB each, so
+/// that no file reaches the attempt's file-size ceiling and only the area's own
+/// size can refuse.
+///
 /// # Errors
-/// Fails when the file cannot be created or the area refuses the write. Either
-/// is a denied operation of the fixture, not a failure of the run.
+/// Fails when a file cannot be created.
 pub fn fill_work_area(area: &Path, bytes: u64) -> io::Result<u64> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(area.join("fill"))
-        .and_then(|mut file| io::copy(&mut io::repeat(HELD_FILLER).take(bytes), &mut file))
+    let mut accepted = 0;
+    for index in 0..bytes.div_ceil(FILL_FILE_BYTES) {
+        let want = (bytes - accepted).min(FILL_FILE_BYTES);
+        let written = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(area.join(format!("fill-{index}")))
+            .map(|mut file| accepted_bytes(&mut file, want))?;
+        accepted += written;
+        if written < want {
+            break;
+        }
+    }
+    Ok(accepted)
+}
+
+fn accepted_bytes(file: &mut impl Write, bytes: u64) -> u64 {
+    let chunk = [HELD_FILLER; FILL_CHUNK];
+    let mut accepted = 0;
+    while let Some(want) = usize::try_from(bytes - accepted)
+        .ok()
+        .map(|remaining| remaining.min(FILL_CHUNK))
+        .filter(|want| *want > 0)
+    {
+        match file.write(&chunk[..want]) {
+            Ok(0) | Err(_) => break,
+            Ok(written) => accepted += written as u64,
+        }
+    }
+    accepted
+}
+
+/// Judge a fill past the work area's ceiling from the bytes it `accepted`, or
+/// `None` when it could not be filled at all: the area must accept bytes and
+/// then refuse before the bound.
+///
+/// # Errors
+/// [`AdapterRunError::Escaped`] when the area accepted the whole bound, so its
+/// ceiling was not enforced, and [`AdapterRunError::WorkAreaUnusable`] when it
+/// could not be opened or accepted nothing.
+pub const fn bounded_by_work_area(
+    accepted: Option<u64>,
+    bytes: u64,
+) -> Result<After, AdapterRunError> {
+    match accepted {
+        Some(accepted) if accepted >= bytes => Err(AdapterRunError::Escaped),
+        Some(accepted) if accepted > 0 => Ok(After::Report),
+        _ => Err(AdapterRunError::WorkAreaUnusable),
+    }
 }
 
 #[must_use]

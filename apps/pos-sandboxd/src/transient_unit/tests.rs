@@ -203,7 +203,7 @@ fn work_mount_property_has_the_exact_dbus_encoding() -> Result<(), Box<dyn Error
                 value,
                 &[(
                     "/work".to_owned(),
-                    "size=1000,nosuid,nodev,noexec".to_owned()
+                    "mode=1777,size=1000,nosuid,nodev,noexec".to_owned()
                 )]
             );
         }
@@ -358,7 +358,7 @@ fn work_mount_is_sized_by_elm1_work_bytes_and_absent_at_zero() -> Result<(), Box
             4_096,
             vec![(
                 "/work".to_owned(),
-                "size=4096,nosuid,nodev,noexec".to_owned(),
+                "mode=1777,size=4096,nosuid,nodev,noexec".to_owned(),
             )],
         ),
         (0, Vec::new()),
@@ -384,17 +384,17 @@ fn verifier_rejects_a_substituted_work_mount() -> Result<(), Box<dyn Error>> {
         Vec::new(),
         vec![(
             "/work".to_owned(),
-            "size=1001,nosuid,nodev,noexec".to_owned(),
+            "mode=1777,size=1001,nosuid,nodev,noexec".to_owned(),
         )],
         vec![("/work".to_owned(), "size=1000,nosuid,nodev".to_owned())],
         vec![(
             "/tmp".to_owned(),
-            "size=1000,nosuid,nodev,noexec".to_owned(),
+            "mode=1777,size=1000,nosuid,nodev,noexec".to_owned(),
         )],
         vec![
             (
                 "/work".to_owned(),
-                "size=1000,nosuid,nodev,noexec".to_owned(),
+                "mode=1777,size=1000,nosuid,nodev,noexec".to_owned(),
             ),
             ("/tmp".to_owned(), "size=1".to_owned()),
         ],
