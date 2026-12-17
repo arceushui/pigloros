@@ -1,6 +1,9 @@
 //! Owner application entry point.
 
-#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
+#![cfg_attr(
+    all(coverage_nightly, any(test, feature = "test-support")),
+    feature(coverage_attribute)
+)]
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod app;
@@ -23,7 +26,7 @@ pub mod session;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject;
 #[cfg(target_os = "linux")]
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod test_support;
 
