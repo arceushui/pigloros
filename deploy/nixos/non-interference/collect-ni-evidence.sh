@@ -151,6 +151,13 @@ fi
 # Execute all 48 Air-Gapped cases through pos-sandboxd, verify all 48 NIA1,
 # build and verify host-signed NIR1 over all 192 NIA1, and publish under $out.
 driver_status=0
+# DIAGNOSTIC (diag/1235-ni-syscalls only, never merged): the staged SCS1 allows every syscall and
+# the kernel audit log records each syscall of the dynamic users (the attempt units: subject and
+# G-OPS worker), so one run shows every syscall the 48 Air-Gapped cases need.
+auditctl -D >"${out}/audit-rule-status" 2>&1 || true
+auditctl -b 262144 -r 0 >>"${out}/audit-rule-status" 2>&1 || true
+auditctl -a always,exit -F arch=b64 -S all -F uid\>=61184 -F uid\<=65519 \
+  >>"${out}/audit-rule-status" 2>&1 || true
 "${PIGLOR_NI_DRIVER}" \
   "${exports}" \
   "${main_pid}" \
@@ -165,6 +172,12 @@ wait "${_active_stage_pid}" 2>/dev/null || true
 _active_stage_pid=""
 
 printf '%s\n' "${driver_status}" >"${out}/driver-exit-code"
+auditctl -D >>"${out}/audit-rule-status" 2>&1 || true
+journalctl --sync || true
+journalctl --boot --no-pager --output=short-monotonic _TRANSPORT=audit >"${out}/audit-all" || true
+{ grep -oE 'syscall=[0-9]+ .*comm="[^"]*"' "${out}/audit-all" || true; } \
+  | sed -E 's/syscall=([0-9]+) .*comm="([^"]*)"/\1 \2/' | sort -u >"${out}/audit-syscalls"
+journalctl -b --no-pager -o short-monotonic >"${out}/boot.journal" || true
 if [[ ${driver_status} -ne 0 ]]; then
   # The attempt units' exit reasons and any seccomp kills are in the system journal.
   journalctl --sync || true

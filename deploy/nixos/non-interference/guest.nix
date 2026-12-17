@@ -136,9 +136,11 @@ let
     name = "piglor-collect-ni-evidence";
     runtimeInputs = [
       config.systemd.package
+      pkgs.audit
       pkgs.binutils-unwrapped
       pkgs.coreutils
       pkgs.gnugrep
+      pkgs.gnused
     ];
     text = ''
       export PIGLOR_NI_DDI=${lib.escapeShellArg "${niDdi}"}
