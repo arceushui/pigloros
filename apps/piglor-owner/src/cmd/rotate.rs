@@ -9,7 +9,7 @@ use crate::env::Env;
 use crate::error::CliError;
 use crate::host;
 use crate::session::Session;
-use crate::subject;
+use crate::subject::{self, Standing};
 
 /// Rotate the subject's data key: enroll a new credential at the next epoch.
 ///
@@ -20,15 +20,16 @@ use crate::subject;
 ///
 /// # Errors
 /// Returns `SubjectUnavailable` unless the subject owns exactly one root,
-/// `NotEnrolled` or `DestructionRetryLater` without an active data key, the
+/// `RegistryRefused` for an unreadable registry, `NotEnrolled`,
+/// `DestructionRetryLater` or, for a destruction pending under
+/// another authorization, `DestructionConflict` without an active data key, the
 /// refusal of the confirmation, and the refusal of the store, the registry or
 /// the ceremony; no key is registered then.
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     Session::with(env, request, |env, session| {
         subject::root_timeline(session, request.subject)?;
-        let standing = subject::standing(session, request.subject);
-        let active_epoch = standing
-            .require_active()
+        let active_epoch = subject::standing(session, request.subject)
+            .and_then(Standing::require_active)
             .and_then(|()| subject::active_epoch(session, request.subject))?;
         confirm_subject(env, request)?;
         let mut seams = session.root().seams();
