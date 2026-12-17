@@ -1,11 +1,3 @@
-//! The community Plugin host member (ADR-061 revision 7 decision 10, #584).
-//!
-//! [`CommunityMemberV1`] wraps the Driver's [`CommunityPluginHandleV1`] and holds what the
-//! composition supplies for that member: the release source, the bundle address, the trust
-//! material source and the expectation (the Plugin ID and the release pair). It implements
-//! pos-runtime's `CommunityPluginMemberV1`, so `CommunityPluginHostV1` can gate, offer and
-//! close each member's pass without knowing the Driver.
-
 use pos_core::PluginId;
 use pos_plugin_release::{BundleAddressV1, ReleaseSourceV1};
 use pos_runtime::community_plugin_host::{
@@ -16,13 +8,6 @@ use pos_runtime::{PluginRegistry, RuntimeError};
 
 use crate::adapter::CommunityPluginHandleV1;
 
-/// One member of the host pass seam.
-///
-/// The composition builds it from the handle that `CommunityDriverV1::new` returned for the
-/// Driver it registered with `register_community_driver`. The Driver config keeps no expected
-/// Plugin ID (`from_gated` only checks the one passed to it), so the expectation given here is
-/// the one the gate uses on every pass: a member copy that differs from the closure at the
-/// address fails closed as `ArtifactTrustDenied{NotActive}`.
 pub struct CommunityMemberV1 {
     handle: CommunityPluginHandleV1,
     source: Box<dyn ReleaseSourceV1>,
@@ -32,10 +17,6 @@ pub struct CommunityMemberV1 {
 }
 
 impl CommunityMemberV1 {
-    /// A member for `handle`, whose closure the composition re-supplies at `address` in
-    /// `source`, whose trust material comes from `material`, and which is expected to hold what
-    /// `expectation` says: the Plugin ID and, when a Driver was built, the release pair (the
-    /// complete-PMF1 and release digests the Driver was built for).
     #[must_use]
     pub const fn new(
         handle: CommunityPluginHandleV1,
