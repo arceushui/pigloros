@@ -183,7 +183,7 @@ const TEMPORARILY_UNAVAILABLE: FailureAnswerV1 = FailureAnswerV1::Code {
 pub enum StepFailureV1 {
     /// Retry up to the worker's retry bound, then end the member with `then`.
     ///
-    /// An admission `InvalidationConflict` restarts the attempt from the
+    /// A retried admission `InvalidationConflict` restarts the attempt from the
     /// guarded read with a new [`MemberExecutionV1`]: fresh epochs, a new dry
     /// run, publication and admission. Every other `Retry` calls the same step
     /// again; from [`resolve_pending`] it means the commit is known not to have
