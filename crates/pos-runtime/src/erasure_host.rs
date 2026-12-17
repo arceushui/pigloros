@@ -2308,7 +2308,10 @@ impl ErasureExecutionHostV1 {
         host.world_replay_verifier = composition.world_replay_verifier();
         host.local_submission
             .clone_from(&composition.local_submission);
-        host.install_inventory_from_coordinator_with_limits(limits)?;
+        if let Err(error) = host.install_inventory_from_coordinator_with_limits(limits) {
+            host.close().ok();
+            return Err(error);
+        }
         Ok(host)
     }
 
@@ -7254,6 +7257,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FaultModeV1 {
         StoreBusy,
+        CreateBusy,
         CloseRetained,
         BeginProtectedEffect,
         FinishProtectedEffect,
@@ -7911,6 +7915,8 @@ mod tests {
         ) -> Result<Timeline, CoreError> {
             if self.fault == FaultModeV1::EventStore {
                 Err(CoreError::Storage("fault create".to_owned()))
+            } else if self.fault == FaultModeV1::CreateBusy {
+                Err(CoreError::StoreBusy)
             } else {
                 let timeline = self
                     .inner
@@ -8370,8 +8376,10 @@ mod tests {
                     maximum_requests,
                 );
             }
-            let fail_after_recovery = matches!(self.fault, FaultModeV1::NonemptyInventory)
-                && self.inventory_snapshot_calls > 1;
+            let fail_after_recovery = matches!(
+                self.fault,
+                FaultModeV1::NonemptyInventory | FaultModeV1::StoreBusy
+            ) && self.inventory_snapshot_calls > 1;
             self.inventory_snapshot_calls += 1;
             if fail_after_recovery {
                 return Err(ErasureErrorV1::ProvenanceMissing);
@@ -14735,6 +14743,22 @@ mod tests {
         });
         assert_eq!(refused, Err(ErasureHostErrorV1::RecoveryUnavailable));
         assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+    }
+
+    #[test]
+    fn a_topology_change_refused_before_it_began_leaves_the_host_ready() {
+        for fault in [FaultModeV1::StoreBusy, FaultModeV1::CreateBusy] {
+            let mut host =
+                ErasureExecutionHostV1::recover_verified_empty(Box::new(fault_store(fault)), 4)
+                    .unwrap_or_else(|error| {
+                        std::panic::resume_unwind(Box::new(format!("{error:?}")))
+                    });
+            let refused = host
+                .command_sender()
+                .and_then(|mut sender| sender.create_timeline("alpha"));
+            assert_eq!(refused.err(), Some(ErasureHostErrorV1::RecoveryUnavailable));
+            assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+        }
     }
 
     #[test]

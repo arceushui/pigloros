@@ -13,7 +13,7 @@ use pos_core::{
 };
 use pos_core::{
     ConsentAuthority, ConsentAuthorityOriginV1, ConsentLeaseGenerationV1, ErasureHostErrorV1,
-    ErasureProtectedOperationV1, ErasureRecoveryLimitsV1, GatewayModeBindingHostV1,
+    ErasureProtectedOperationV1, ErasureRecoveryLimitsV1, EventStore, GatewayModeBindingHostV1,
     GatewayModeBindingPortV1, GatewayModeProfileRefV1,
 };
 use pos_store::memory::MemoryStore;
@@ -37,10 +37,51 @@ use super::super::{
     fence_ready::ErasureFenceReadyPortV1, ErasureCoordinatorCompositionV1, ErasureExecutionHostV1,
     ErasureHostCloseErrorV1, ErasureHostStatusV1,
 };
+use super::QualifiedStorePortV1;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const MAIN: &str = "store.db";
+
+fn private_directory() -> TestResult<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?)
+}
+
+fn prepared_store(directory: &Path, plant: fn(&Path) -> TestResult) -> TestResult {
+    let path = directory.join(MAIN);
+    bind_profile(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    plant(&path)?;
+    install_owner_store_namespace_v1(directory, MAIN)?;
+    Ok(())
+}
+
+fn bind_profile(path: &Path) -> TestResult {
+    let profile = GatewayModeProfileRefV1::try_new("qualified-store-test", [9; 32])?;
+    let text = path.to_str().ok_or("path")?;
+    SqliteStore::open(text)?
+        .bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
+    Ok(())
+}
+
+fn plant_pending_row(path: &Path) -> TestResult {
+    let text = path.to_str().ok_or("path")?;
+    SqliteStore::open(text)?.plant_consent_lease_generation_for_test(1)?;
+    rusqlite::Connection::open(path)?.execute(
+        "INSERT INTO consent_revocation_journal
+         (journal_seq, operation_id, generation, timeline_id, subject_id, grantee_id,
+          grant_seq, requested_fence, binding_digest, state)
+         VALUES (1, zeroblob(16), 1, ?1, ?2, ?3, 1, 2, zeroblob(32), 1)",
+        rusqlite::params![
+            TimelineId::new().to_string(),
+            EntityId::new().to_string(),
+            EntityId::new().to_string()
+        ],
+    )?;
+    Ok(())
+}
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -54,15 +95,16 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> TestResult<Self> {
-        let directory = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let path = directory.path().join(MAIN);
-        let profile = GatewayModeProfileRefV1::try_new("qualified-store-test", [9; 32])?;
-        SqliteStore::open(path.to_str().ok_or("path")?)?
-            .bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        install_owner_store_namespace_v1(directory.path(), MAIN)?;
+        Self::build(|_| Ok(()))
+    }
+
+    fn with_pending_row() -> TestResult<Self> {
+        Self::build(plant_pending_row)
+    }
+
+    fn build(plant: fn(&Path) -> TestResult) -> TestResult<Self> {
+        let directory = private_directory()?;
+        prepared_store(directory.path(), plant)?;
         Ok(Self { directory })
     }
 
@@ -291,6 +333,55 @@ fn the_view_serves_the_journal_writers_directly() -> TestResult {
         )?
         .is_none()
     );
+    view.close().map_err(|_| "close")?;
+    Ok(())
+}
+
+#[test]
+fn a_busy_refusal_is_reported_once_and_a_quarantine_never() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    view.refuse_from_call_for_test(1, StoreRefusalV1::Busy);
+    assert!(view.list_timelines().is_err());
+    assert!(QualifiedStorePortV1::take_store_busy(&view));
+    assert!(!QualifiedStorePortV1::take_store_busy(&view));
+    view.refuse_from_call_for_test(1, StoreRefusalV1::Quarantined);
+    assert!(view.list_timelines().is_err());
+    assert!(!QualifiedStorePortV1::take_store_busy(&view));
+    view.close().map_err(|_| "close")?;
+    Ok(())
+}
+
+#[test]
+fn a_consent_fence_outside_an_open_transaction_is_refused() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    assert!(ConsentSnapshotPortV1::require_consent_in_open_transaction(&view, &authority).is_err());
+    view.close().map_err(|_| "close")?;
+    Ok(())
+}
+
+#[test]
+fn the_journal_port_restamps_a_pending_row_and_fences_a_stale_generation() -> TestResult {
+    let fixture = Fixture::with_pending_row()?;
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("a leased composition carries a generation")?;
+    let later = ConsentLeaseGenerationV1::new(generation.get() + 1).ok_or("generation")?;
+    assert!(
+        ConsentRevocationJournalStoreV1::verify_consent_revocation_journal(
+            &view,
+            later,
+            &mut no_sleep
+        )
+        .is_err()
+    );
+    let restamped = ConsentRevocationJournalStoreV1::restamp_pending_consent_revocation(
+        &view,
+        generation,
+        &mut no_sleep,
+    )?;
+    assert_eq!(restamped.map(|(_, _, fence)| fence), Some(2));
     view.close().map_err(|_| "close")?;
     Ok(())
 }
