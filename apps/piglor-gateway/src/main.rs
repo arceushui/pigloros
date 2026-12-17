@@ -134,7 +134,7 @@ fn run_with_args_and_shutdown_with_environment(
     shutdown: ShutdownFuture,
     environment: LedgerEnvironment,
 ) -> Result<(), RunError> {
-    migrate_mode_command(args).unwrap_or_else(|| {
+    store_command(args).unwrap_or_else(|| {
         run_with_args_and_shutdown_with_environment_and_credentials(
             args,
             shutdown,
@@ -261,10 +261,20 @@ fn provision_local_erasure_command(
     }
 }
 
-/// `migrate-mode <sqlite-path> --from <profile> --to <profile>` (ADR-134 §8),
-/// or `None` for every other command.
-fn migrate_mode_command(args: &[String]) -> Option<Result<(), RunError>> {
-    (args.get(1).map(String::as_str) == Some("migrate-mode")).then(|| migrate_mode(&args[2..]))
+/// `migrate-mode <sqlite-path> --from <profile> --to <profile>`
+/// or `install-owner-store <sqlite-path>`, the commands that hold the store
+/// lock exclusively, or `None` for every other command.
+fn store_command(args: &[String]) -> Option<Result<(), RunError>> {
+    match args.get(1).map(String::as_str) {
+        Some("migrate-mode") => Some(migrate_mode(&args[2..])),
+        #[cfg(all(target_os = "linux", feature = "test-support"))]
+        Some("install-owner-store") => Some(
+            piglor_gateway::store_installation::execute(&args[2..])
+                .map(|output| output_stdout!("{output}"))
+                .map_err(Into::into),
+        ),
+        _ => None,
+    }
 }
 
 fn migrate_mode(args: &[String]) -> Result<(), RunError> {
@@ -874,6 +884,50 @@ mod coverage_tests {
         )
         .is_err());
         assert!(finish_run(Ok::<(), std::io::Error>(()), Ok::<(), std::io::Error>(()),).is_ok());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn install_owner_store_is_dispatched_to_the_installation_command(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use std::os::unix::fs::PermissionsExt;
+        let run = |arguments: &[&str]| {
+            let mut args = vec![
+                "piglor-gateway".to_owned(),
+                "install-owner-store".to_owned(),
+            ];
+            args.extend(arguments.iter().map(ToString::to_string));
+            super::run_with_args(&args)
+        };
+        let usage = run(&[]).err().ok_or("a missing path was accepted")?;
+        assert_eq!(
+            usage.to_string(),
+            "Usage: piglor-gateway install-owner-store <sqlite-path>"
+        );
+        let directory = tempfile::tempdir()?;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+        let main = directory.path().join("main.db");
+        let path = main.to_string_lossy().into_owned();
+        let refused = run(&[path.as_str()])
+            .err()
+            .ok_or("a missing main file was installed")?;
+        assert_eq!(
+            refused.to_string(),
+            "storage error: protected store installation unavailable"
+        );
+        drop(pos_store::sqlite::SqliteStore::open(&path)?);
+        for name in ["main.db", "main.db-wal", "main.db-shm"] {
+            let file = directory.path().join(name);
+            if file.exists() {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        run(&[path.as_str()])?;
+        assert!(directory
+            .path()
+            .join(".pigloros-store-namespace-v1")
+            .is_dir());
+        Ok(())
     }
 
     #[test]
@@ -2478,9 +2532,7 @@ mod erasure_gate_coverage_tests {
             .ok_or("migrate-mode accepted misnamed flags")?;
             assert_eq!(misnamed.to_string(), MIGRATE_MODE_USAGE);
         }
-        assert!(
-            migrate_mode_command(&["piglor-gateway".to_owned(), "version".to_owned()]).is_none()
-        );
+        assert!(store_command(&["piglor-gateway".to_owned(), "version".to_owned()]).is_none());
         Ok(())
     }
 
