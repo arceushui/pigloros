@@ -156,8 +156,14 @@ driver_status=0
 # G-OPS worker), so one run shows every syscall the 48 Air-Gapped cases need.
 auditctl -D >"${out}/audit-rule-status" 2>&1 || true
 auditctl -b 262144 -r 0 >>"${out}/audit-rule-status" 2>&1 || true
-auditctl -a always,exit -F arch=b64 -S all -F uid\>=61184 -F uid\<=65519 \
-  >>"${out}/audit-rule-status" 2>&1 || true
+auditctl -e 1 >>"${out}/audit-rule-status" 2>&1 || true
+# Only the syscalls outside the reviewed guest list are audited, one rule each, so the log
+# stays small across all 144 attempts and each name appears on first use.
+for name in _sysctl accept acct add_key adjtimex afs_syscall alarm bpf chmod chown chroot clock_adjtime clock_settime copy_file_range creat create_module delete_module epoll_create epoll_ctl_old epoll_pwait2 epoll_wait_old eventfd fadvise64 fallocate fanotify_init fanotify_mark fchown fchownat fdatasync fgetxattr finit_module flistxattr fork fremovexattr fsconfig fsetxattr fsmount fsopen fspick fstatfs fsync futimesat get_kernel_syms get_mempolicy getcpu getitimer getpmsg getpriority getrusage getxattr init_module inotify_add_watch inotify_init inotify_init1 inotify_rm_watch io_cancel io_destroy io_getevents io_pgetevents io_setup io_submit io_uring_enter io_uring_register io_uring_setup ioperm iopl ioprio_get ioprio_set kcmp kexec_file_load kexec_load lchown lgetxattr link linkat listxattr llistxattr lookup_dcookie lremovexattr lsetxattr mbind memfd_secret migrate_pages mincore mkdir mknod mknodat mlock mlock2 mlockall modify_ldt mount mount_setattr move_mount move_pages mq_getsetattr mq_notify mq_open mq_timedreceive mq_timedsend mq_unlink msgctl msgget msgrcv msgsnd msync munlock munlockall name_to_handle_at nfsservctl open_by_handle_at open_tree perf_event_open pidfd_getfd pidfd_send_signal pivot_root pkey_alloc pkey_free pkey_mprotect preadv preadv2 process_madvise process_mrelease process_vm_readv process_vm_writev ptrace putpmsg pwritev pwritev2 query_module quotactl quotactl_fd readahead reboot recvmmsg remap_file_pages removexattr rename renameat renameat2 request_key rmdir rt_sigpending rt_sigqueueinfo rt_sigsuspend rt_sigtimedwait rt_tgsigqueueinfo sched_get_priority_max sched_get_priority_min sched_getattr sched_getparam sched_getscheduler sched_rr_get_interval sched_setaffinity sched_setattr sched_setparam sched_setscheduler security semctl semget semop semtimedop sendfile sendmmsg set_mempolicy setdomainname setfsgid setfsuid setgid setgroups sethostname setitimer setns setpgid setpriority setregid setresgid setrlimit setsid settimeofday setuid setxattr shmat shmctl shmdt shmget signalfd signalfd4 splice statfs swapoff swapon symlink symlinkat sync sync_file_range syncfs sysfs syslog tee timer_create timer_delete timer_getoverrun timer_gettime timer_settime timerfd_create timerfd_gettime timerfd_settime times tkill truncate tuxcall umount2 unshare uselib userfaultfd ustat utime utimensat utimes vfork vhangup vmsplice vserver waitid; do
+  auditctl -a always,exit -F arch=b64 -S "${name}" -F uid\>=61184 -F uid\<=65519 \
+    >>"${out}/audit-rule-status" 2>&1 || printf 'rule refused: %s\n' "${name}" >>"${out}/audit-rule-status"
+done
+auditctl -l >"${out}/audit-rules" 2>&1 || true
 "${PIGLOR_NI_DRIVER}" \
   "${exports}" \
   "${main_pid}" \
@@ -174,7 +180,8 @@ _active_stage_pid=""
 printf '%s\n' "${driver_status}" >"${out}/driver-exit-code"
 auditctl -D >>"${out}/audit-rule-status" 2>&1 || true
 journalctl --sync || true
-journalctl --boot --no-pager --output=short-monotonic _TRANSPORT=audit >"${out}/audit-all" || true
+auditctl -s >>"${out}/audit-rule-status" 2>&1 || true
+journalctl --boot --no-pager --output=short-monotonic >"${out}/audit-all" || true
 { grep -oE 'syscall=[0-9]+ .*comm="[^"]*"' "${out}/audit-all" || true; } \
   | sed -E 's/syscall=([0-9]+) .*comm="([^"]*)"/\1 \2/' | sort -u >"${out}/audit-syscalls"
 journalctl -b --no-pager -o short-monotonic >"${out}/boot.journal" || true

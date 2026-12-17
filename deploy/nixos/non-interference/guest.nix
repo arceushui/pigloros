@@ -204,7 +204,7 @@ in
       ExecStart = "${lib.getExe collector} /tmp/xchg/guest";
       StandardOutput = "journal+console";
       StandardError = "journal+console";
-      TimeoutStartSec = "30min";
+      TimeoutStartSec = "125min";
     };
   };
 }
