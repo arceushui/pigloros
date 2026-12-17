@@ -208,7 +208,7 @@ boot() {
 
   sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups -- \
     env -i PATH="${PATH}" HOME="${HOME}" TMPDIR="${_boot_work}" USE_TMPDIR=1 \
-    timeout --kill-after=60 2700 \
+    timeout --kill-after=60 6000 \
     bash -c 'printf "%s\n" "$$" >"$1" && exec "$2"' launcher "${_boot_work}/qemu.pid" "${runner}" \
     </dev/null >"${out}/host/serial-console.log" 2>&1 &
   _boot_launcher=$!

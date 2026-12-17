@@ -6,6 +6,7 @@ brk
 capget
 capset
 chdir
+chmod
 clock_getres
 clock_gettime
 clock_nanosleep
@@ -34,6 +35,7 @@ fchmodat
 fcntl
 flock
 fstat
+fsync
 ftruncate
 futex
 futex_waitv
@@ -75,6 +77,7 @@ lstat
 madvise
 membarrier
 memfd_create
+mkdir
 mkdirat
 mmap
 mprotect
@@ -135,6 +138,7 @@ uname
 unlink
 unlinkat
 uretprobe
+utimensat
 wait4
 write
 writev
