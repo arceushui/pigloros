@@ -627,7 +627,6 @@ fn a_panic_under_an_open_span_quarantines_and_retains_the_connection() -> TestRe
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
     let authority = authority();
-    view.begin_protected_effect_interval()?;
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         view.in_consent_snapshot(&authority, &mut |_| {}, &mut |_| {
             std::panic::resume_unwind(Box::new("read panicked"))
