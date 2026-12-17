@@ -1,7 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The owner root: the startup order, the reports, the closed store, the
-//! nonce ledger seam and the signing identity registrar.
-
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 
@@ -28,7 +25,6 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const MAIN: &str = "store.db";
 const LEDGER: &str = "subject-nonce-ledger.v1";
 
-/// `N` bytes derived one-way from `label`, so no literal key material is used.
 fn derived<const N: usize>(label: &str) -> [u8; N] {
     std::array::from_fn(|index| {
         let mut hasher = Sha256::new();
@@ -81,7 +77,6 @@ fn bind_if(store: &mut SqliteStore, bind: bool) -> TestResult {
     Ok(())
 }
 
-/// A new store at `MAIN`, optionally bound to a mode, made private.
 fn create_store(directory: &Path, bind: bool) -> TestResult {
     let path = directory.join(MAIN);
     let mut store = open_new(&path)?;
@@ -570,8 +565,6 @@ fn seed_fence_rows(fixture: &Fixture, statements: &str) -> TestResult {
     Ok(())
 }
 
-/// An installed store whose fence table received `statements` before the
-/// namespace install.
 fn installed_with_fence_rows(statements: &str) -> TestResult<Fixture> {
     let fixture = uninstalled(true)?;
     seed_fence_rows(&fixture, statements)?;

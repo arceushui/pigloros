@@ -1,13 +1,3 @@
-//! Custody of the owner's signing key in the E16 state directory leaf.
-//!
-//! The key is a 32-byte Ed25519 seed in a `0600` file next to the append-MAC
-//! key. It is created at first use, only while the registry holds no owner
-//! signing identity, and loaded on later runs. A file of any other shape is
-//! refused and never replaced, and a lost file is never recreated once an
-//! identity is registered, because a replacement key could not match it. The
-//! seed is filled and read in place in one heap buffer and never returned by
-//! value.
-
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -22,7 +12,6 @@ use zeroize::Zeroizing;
 
 use super::{report, OwnerRootErrorV1, OwnerRootV1, OwnerStoreCompositionErrorV1};
 
-/// The file in the state directory leaf that holds the owner signing seed.
 pub(super) const SIGNING_KEY_FILE_NAME: &str = "owner-signing-key.v1";
 const NEW_FILE_NAME: &str = "owner-signing-key.v1.new";
 const SEED_FILE_LEN: u64 = 32;
@@ -36,22 +25,10 @@ const OPEN_FLAGS: i32 = OFlags::NOFOLLOW
 type Seed = Box<Zeroizing<[u8; 32]>>;
 
 impl OwnerRootV1 {
-    /// Load the owner signing key, creating it at first use, and register it
-    /// at `epoch` under the fixed owner id and role.
-    ///
-    /// A key is created only while the registry holds no epoch of the owner
-    /// signing identity.
-    ///
     /// # Errors
-    /// Returns `InterfaceUnavailable` when the key file cannot be read or
-    /// created, or is not a regular `0600` file with one link, owned by the
-    /// effective user and exactly 32 bytes long; such a file is left in
-    /// place. Returns `SigningIdentityRefused` when the key file is missing
-    /// although an owner signing identity is registered (no file is
-    /// written), and when the registry refuses the key, including a key that
-    /// differs from the identity registered at the epoch. When the guarded
-    /// read of the registry did not run, returns the store's reported
-    /// refusal, and `InterfaceUnavailable` when that read failed.
+    /// Returns `InterfaceUnavailable` on key-file I/O, permission, or guarded-read failures,
+    /// `SigningIdentityRefused` if the key is missing or mismatches the registered identity,
+    /// or the store refusal if the guarded operation did not run.
     pub fn load_or_create_signing_identity(
         &mut self,
         epoch: u64,
@@ -102,7 +79,6 @@ fn admitted(metadata: &fs::Metadata) -> bool {
     )
 }
 
-/// Read the seed into `seed`, refusing symlinks, devices and every wrong shape.
 fn read_seed(path: &Path, seed: &mut Seed) -> io::Result<()> {
     OpenOptions::new()
         .read(true)
@@ -119,10 +95,6 @@ fn read_seed(path: &Path, seed: &mut Seed) -> io::Result<()> {
         })
 }
 
-/// Fill `seed` and publish it under the reserved name without replacing an
-/// existing entry. The temporary name is unlinked on every outcome, and a
-/// stale one is removed by the next load, so a partial or abandoned seed never
-/// stays behind.
 fn create_seed(leaf: &Path, path: &Path, seed: &mut Seed) -> io::Result<()> {
     let temporary = leaf.join(NEW_FILE_NAME);
     let published = SysRng
