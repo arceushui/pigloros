@@ -253,21 +253,53 @@ fn feed(child: &mut Child, attempt: &CaseAttempt) -> Option<()> {
 /// # Errors
 /// Fails when a file cannot be created.
 pub fn fill_work_area(area: &Path, bytes: u64) -> io::Result<u64> {
-    let mut accepted = 0;
-    for index in 0..bytes.div_ceil(FILL_FILE_BYTES) {
-        let want = (bytes - accepted).min(FILL_FILE_BYTES);
-        let written = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(area.join(format!("fill-{index}")))
-            .map(|mut file| accepted_bytes(&mut file, want))?;
-        accepted += written;
-        if written < want {
-            break;
+    (0..bytes.div_ceil(FILL_FILE_BYTES))
+        .try_fold(Filled::Open(0), |filled, index| {
+            filled.fill(area, index, bytes)
+        })
+        .map(Filled::accepted)
+}
+
+/// The bytes a work-area fill has placed so far, and whether the area still
+/// accepts more.
+#[derive(Clone, Copy)]
+enum Filled {
+    Open(u64),
+    Refused(u64),
+}
+
+impl Filled {
+    /// Fill file `index` with the next share of `bytes`, unless the area has
+    /// already refused a write.
+    fn fill(self, area: &Path, index: u64, bytes: u64) -> io::Result<Self> {
+        match self {
+            Self::Refused(_) => Ok(self),
+            Self::Open(accepted) => {
+                let want = (bytes - accepted).min(FILL_FILE_BYTES);
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(area.join(format!("fill-{index}")))
+                    .map(|mut file| accepted_bytes(&mut file, want))
+                    .map(|written| Self::after(accepted + written, written < want))
+            }
         }
     }
-    Ok(accepted)
+
+    const fn after(accepted: u64, refused: bool) -> Self {
+        if refused {
+            Self::Refused(accepted)
+        } else {
+            Self::Open(accepted)
+        }
+    }
+
+    const fn accepted(self) -> u64 {
+        match self {
+            Self::Open(accepted) | Self::Refused(accepted) => accepted,
+        }
+    }
 }
 
 fn accepted_bytes(file: &mut impl Write, bytes: u64) -> u64 {
