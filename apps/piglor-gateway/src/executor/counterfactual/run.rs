@@ -7,7 +7,11 @@
 //! inside one lending of the erasure host's counterfactual store, so none holds
 //! a fence, worker or claim record. The dry run of the first generation
 //! ([`MemberExecutionV1::declare`]) only reads and writes nothing, so it takes
-//! any port that reads. Each engine outcome maps to one [`StepFailureV1`].
+//! a port bounded by the three read traits of [`DeclarationReadPortsV1`]; its
+//! helpers take only the traits they read. The recorded-graph check takes the
+//! published digest from the Fork's persisted basis, so a resumed run needs no
+//! new dry run. Each engine outcome maps to one [`StepFailureV1`]: `Retry`
+//! repeats the same step, `Restart` starts a new attempt from the guarded read.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
@@ -181,16 +185,22 @@ const TEMPORARILY_UNAVAILABLE: FailureAnswerV1 = FailureAnswerV1::Code {
 /// Why a step stopped, and what the worker does next.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StepFailureV1 {
-    /// Retry up to the worker's retry bound, then end the member with `then`.
+    /// Call the same step again, up to the worker's retry bound, then end the
+    /// member with `then`.
     ///
-    /// A retried admission `InvalidationConflict` restarts the attempt from the
-    /// guarded read with a new [`MemberExecutionV1`]: fresh epochs, a new dry
-    /// run, publication and admission. Every other `Retry` calls the same step
-    /// again; from [`resolve_pending`] it means the commit is known not to have
-    /// landed, or another writer committed that generation first, so the
-    /// worker repeats the admission. Only [`Self::ResolvePending`] repeats the
-    /// resolve.
+    /// From [`resolve_pending`] it means the commit is known not to have
+    /// landed, so the worker repeats the admission. Only
+    /// [`Self::ResolvePending`] repeats the resolve.
     Retry {
+        /// The answer after the last attempt.
+        then: FailureAnswerV1,
+    },
+    /// Start a new attempt from the guarded read, up to the worker's retry
+    /// bound, then end the member with `then`.
+    ///
+    /// The attempt is a new [`MemberExecutionV1`]: fresh epochs, a new dry run,
+    /// publication and admission.
+    Restart {
         /// The answer after the last attempt.
         then: FailureAnswerV1,
     },
@@ -349,7 +359,7 @@ impl From<CounterfactualAdmissionErrorV1> for StepFailureV1 {
             CounterfactualAdmissionErrorV1::InvalidationConflict(
                 InvalidationConflictV1::DependencyGraphDigest,
             ) => Self::Terminal(INCOMPLETE),
-            CounterfactualAdmissionErrorV1::InvalidationConflict(conflict) => Self::Retry {
+            CounterfactualAdmissionErrorV1::InvalidationConflict(conflict) => Self::Restart {
                 then: conflict_answer(conflict),
             },
             CounterfactualAdmissionErrorV1::CommitOutcomeUnknown(pending) => Self::ResolvePending {
@@ -448,6 +458,9 @@ impl FailedSuffixV1 {
 }
 
 /// The ports the dry run reads: Events, the factual prefix and dependency rows.
+///
+/// [`MemberExecutionV1::declare`] takes a port bounded by exactly these three
+/// read traits.
 pub trait DeclarationReadPortsV1:
     CounterfactualEventReadPortV1 + FactualPrefixReadPortV1 + CounterfactualDependencyReadPortV1
 {
@@ -461,6 +474,7 @@ impl<T> DeclarationReadPortsV1 for T where
 {
 }
 
+/// Shows only the dependency read trait of the port it wraps.
 struct ReadView<'a, P: ?Sized>(&'a P);
 
 impl<P: CounterfactualDependencyReadPortV1 + ?Sized> CounterfactualDependencyReadPortV1
@@ -721,16 +735,29 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     }
 
     /// Check that the generation's recorded dependency graph still has the
-    /// published digest, once the suffix has sealed a `Completed` result.
+    /// digest the Fork's persisted basis published, once the suffix has sealed
+    /// a `Completed` result.
     ///
     /// # Errors
-    /// Returns the step failure of a store error, and
-    /// `counterfactual-incomplete` for any other error of the recorded read or
-    /// when the recorded digest differs from the published one.
-    pub fn verify_recorded_graph<P: CounterfactualDependencyReadPortV1 + ?Sized>(
+    /// Returns the step failure of a store error of the basis read or the
+    /// recorded read, and `counterfactual-incomplete` for any other error of
+    /// the recorded read or when the recorded digest differs from the
+    /// published one.
+    pub fn verify_recorded_graph<
+        P: CounterfactualStorePortV1 + CounterfactualDependencyReadPortV1 + ?Sized,
+    >(
         &self,
         ports: &P,
-        declared: &DeclaredGenerationV1,
+    ) -> Result<(), StepFailureV1> {
+        let basis =
+            CounterfactualStorePortV1::current_counterfactual_basis(ports, self.request.fork)?;
+        self.verify_digest(ports, basis.facts.dependency_graph_digest)
+    }
+
+    fn verify_digest<P: CounterfactualDependencyReadPortV1 + ?Sized>(
+        &self,
+        ports: &P,
+        published: Hash,
     ) -> Result<(), StepFailureV1> {
         let recorded = RecordedFrontierSourceV1::new(
             ReadView(ports),
@@ -739,7 +766,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         )
         .recorded_graph_digest(self.request.plan)
         .map_err(|error| recorded_read_failure(&error))?;
-        if Hash::from_bytes(recorded) == declared.facts.dependency_graph_digest {
+        if Hash::from_bytes(recorded) == published {
             Ok(())
         } else {
             Err(StepFailureV1::Terminal(INCOMPLETE))

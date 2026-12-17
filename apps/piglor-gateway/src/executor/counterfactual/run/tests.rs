@@ -652,9 +652,8 @@ fn finish(
 fn verify(
     lab: &mut Lab,
     run: &MemberExecutionV1<'_, Decides>,
-    declared: &DeclaredGenerationV1,
 ) -> TestResult<Result<(), StepFailureV1>> {
-    lab.lend(|ports, _| run.verify_recorded_graph(&*ports, declared))
+    lab.lend(|ports, _| run.verify_recorded_graph(&*ports))
 }
 
 struct FailingReads(CounterfactualStoreErrorV1);
@@ -750,7 +749,7 @@ fn a_pending_commit_resolves_to_the_committed_receipt() -> TestResult {
 }
 
 #[test]
-fn a_pending_commit_another_writer_beat_retries_the_admission() -> TestResult {
+fn a_pending_commit_another_writer_beat_restarts_the_attempt() -> TestResult {
     let (inputs, mut lab) = standard()?;
     let run = inputs.execution(lab.fork, &ALLOW);
     let admitted = admit_all(&mut lab, &run)?;
@@ -761,7 +760,7 @@ fn a_pending_commit_another_writer_beat_retries_the_admission() -> TestResult {
     let resolved = lab.lend(|ports, _| resolve_pending(ports, pending))?;
     assert_eq!(
         resolved.err(),
-        Some(retry(code_answer(FailureCodeV1::AppendConflict, true)))
+        Some(restart(code_answer(FailureCodeV1::AppendConflict, true)))
     );
     Ok(())
 }
@@ -1078,6 +1077,10 @@ fn retry(then: FailureAnswerV1) -> StepFailureV1 {
     StepFailureV1::Retry { then }
 }
 
+fn restart(then: FailureAnswerV1) -> StepFailureV1 {
+    StepFailureV1::Restart { then }
+}
+
 fn code_answer(code: FailureCodeV1, retryable: bool) -> FailureAnswerV1 {
     FailureAnswerV1::Code { code, retryable }
 }
@@ -1294,22 +1297,22 @@ fn the_remaining_admission_errors_are_internal() {
 }
 
 #[test]
-fn admission_conflicts_retry_with_an_answer_by_cause() {
+fn admission_conflicts_restart_with_an_answer_by_cause() {
     use InvalidationConflictV1 as Conflict;
     let append = code_answer(FailureCodeV1::AppendConflict, true);
     assert_all(vec![
         (
             conflict(Conflict::ErasureEpoch),
-            retry(code_answer(FailureCodeV1::InputDeleted, false)),
+            restart(code_answer(FailureCodeV1::InputDeleted, false)),
         ),
         (
             conflict(Conflict::TrustEpoch),
-            retry(code_answer(FailureCodeV1::IncompatibleProfile, false)),
+            restart(code_answer(FailureCodeV1::IncompatibleProfile, false)),
         ),
-        (conflict(Conflict::LogicalHead), retry(append)),
-        (conflict(Conflict::PlanDigest), retry(append)),
-        (conflict(Conflict::PriorGeneration), retry(append)),
-        (conflict(Conflict::RevocationEpoch), retry(append)),
+        (conflict(Conflict::LogicalHead), restart(append)),
+        (conflict(Conflict::PlanDigest), restart(append)),
+        (conflict(Conflict::PriorGeneration), restart(append)),
+        (conflict(Conflict::RevocationEpoch), restart(append)),
     ]);
 }
 
@@ -1532,7 +1535,7 @@ fn the_recorded_graph_of_a_completed_run_has_the_published_digest() -> TestResul
     let run = inputs.execution(lab.fork, &ALLOW);
     let admitted = admit_all(&mut lab, &run)?;
     finish(&mut lab, &run, admitted.receipt)?;
-    assert_eq!(verify(&mut lab, &run, &admitted.declared)?, Ok(()));
+    assert_eq!(verify(&mut lab, &run)?, Ok(()));
     Ok(())
 }
 
@@ -1542,20 +1545,31 @@ fn a_recorded_graph_that_differs_from_the_published_digest_ends_incomplete() -> 
     let run = inputs.execution(lab.fork, &ALLOW);
     let admitted = admit_all(&mut lab, &run)?;
     finish(&mut lab, &run, admitted.receipt)?;
-    let mut declared = admitted.declared;
-    declared.facts.dependency_graph_digest = Hash::from_bytes([0xee; 32]);
+    let other = Hash::from_bytes([0xee; 32]);
     assert_eq!(
-        verify(&mut lab, &run, &declared)?,
+        lab.lend(|ports, _| run.verify_digest(&*ports, other))?,
         Err(terminal(FailureCodeV1::CounterfactualIncomplete))
     );
     Ok(())
 }
 
 #[test]
-fn a_store_error_of_the_recorded_read_maps_like_any_store_error() -> TestResult {
+fn a_fork_without_a_published_basis_cannot_verify_its_graph() -> TestResult {
     let (inputs, mut lab) = standard()?;
     let run = inputs.execution(lab.fork, &ALLOW);
-    let declared = declare_settled(&mut lab, &run)?;
+    assert_eq!(
+        verify(&mut lab, &run)?,
+        Err(StepFailureV1::Terminal(
+            FailureAnswerV1::InputDeletedIfErased
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_store_error_of_the_recorded_read_maps_like_any_store_error() -> TestResult {
+    let (inputs, lab) = standard()?;
+    let run = inputs.execution(lab.fork, &ALLOW);
     let cases = [
         (
             CounterfactualStoreErrorV1::StorageFailure,
@@ -1568,7 +1582,10 @@ fn a_store_error_of_the_recorded_read_maps_like_any_store_error() -> TestResult 
     ];
     for (error, expected) in cases {
         let ports = FailingReads(error);
-        assert_eq!(run.verify_recorded_graph(&ports, &declared), Err(expected));
+        assert_eq!(
+            run.verify_digest(&ports, Hash::from_bytes([0; 32])),
+            Err(expected)
+        );
     }
     Ok(())
 }
