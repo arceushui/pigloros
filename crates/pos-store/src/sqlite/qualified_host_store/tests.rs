@@ -3,6 +3,7 @@
 //! spans, quarantine and the managed close.
 
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +38,51 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const MAIN: &str = "store.db";
 
+fn private_directory() -> TestResult<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?)
+}
+
+fn create_bound_store(directory: &Path) -> TestResult<PathBuf> {
+    let path = directory.join(MAIN);
+    bind_profile(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(path)
+}
+
+fn bind_profile(path: &Path) -> TestResult {
+    let profile = GatewayModeProfileRefV1::try_new("qualified-host-store-test", [9; 32])?;
+    let text = path.to_str().ok_or("path")?;
+    SqliteStore::open(text)?
+        .bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
+    Ok(())
+}
+
+fn plant_pending_row(path: &Path) -> TestResult {
+    let text = path.to_str().ok_or("path")?;
+    SqliteStore::open(text)?.conn.execute(
+        "INSERT INTO consent_revocation_journal
+         (journal_seq, operation_id, generation, timeline_id, subject_id, grantee_id,
+          grant_seq, requested_fence, binding_digest, state)
+         VALUES (1, zeroblob(16), 1, ?1, ?2, ?3, 1, 2, zeroblob(32), 1)",
+        rusqlite::params![
+            TimelineId::new().to_string(),
+            EntityId::new().to_string(),
+            EntityId::new().to_string()
+        ],
+    )?;
+    Ok(())
+}
+
+fn identity_of(path: &Path) -> TestResult<[u64; 2]> {
+    let metadata = std::fs::metadata(path)?;
+    Ok([
+        std::os::unix::fs::MetadataExt::dev(&metadata),
+        std::os::unix::fs::MetadataExt::ino(&metadata),
+    ])
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     key: [u64; 2],
@@ -52,21 +98,21 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> TestResult<Self> {
-        let directory = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let path = directory.path().join(MAIN);
-        let profile = GatewayModeProfileRefV1::try_new("qualified-host-store-test", [9; 32])?;
-        SqliteStore::open(path.to_str().ok_or("path")?)?
-            .bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        Self::build(|_| Ok(()))
+    }
+
+    fn with_pending_row() -> TestResult<Self> {
+        Self::build(plant_pending_row)
+    }
+
+    fn build(plant: fn(&Path) -> TestResult) -> TestResult<Self> {
+        let directory = private_directory()?;
+        let path = create_bound_store(directory.path())?;
+        plant(&path)?;
         install_owner_store_namespace_v1(directory.path(), MAIN)?;
-        let metadata = std::fs::metadata(&path)?;
-        let key = std::os::unix::fs::MetadataExt::dev(&metadata);
-        let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
         Ok(Self {
             directory,
-            key: [key, inode],
+            key: identity_of(&path)?,
             sleeps: Arc::default(),
         })
     }
@@ -452,6 +498,17 @@ fn a_refused_interval_open_releases_its_hold() -> TestResult {
     let mut budget = ForkReplayReadBudgetV1::new(limits, start, &mut clock)?;
     assert!(view.begin_fork_replay_read_interval(&mut budget).is_err());
     assert!(fixture.while_busy(|| ()).is_ok());
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_pending_journal_row_is_restamped_to_the_lease_generation() -> TestResult {
+    let fixture = Fixture::with_pending_row()?;
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("leased composition carries a generation")?;
+    let restamped = view.restamp_pending_consent_revocation(generation, &mut |_| {})?;
+    assert_eq!(restamped.map(|(_, _, fence)| fence), Some(2));
     view.close()?;
     Ok(())
 }
