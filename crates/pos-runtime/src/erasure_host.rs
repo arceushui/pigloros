@@ -8413,8 +8413,10 @@ mod tests {
                     limits,
                 );
             }
-            let fail_after_recovery = matches!(self.fault, FaultModeV1::NonemptyInventory)
-                && self.inventory_snapshot_calls > 1;
+            let fail_after_recovery = matches!(
+                self.fault,
+                FaultModeV1::NonemptyInventory | FaultModeV1::StoreBusy
+            ) && self.inventory_snapshot_calls > 1;
             self.inventory_snapshot_calls += 1;
             if fail_after_recovery {
                 return Err(ErasureErrorV1::ProvenanceMissing);

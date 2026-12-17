@@ -355,8 +355,9 @@ fn a_busy_refusal_is_reported_once_and_a_quarantine_never() -> TestResult {
 #[test]
 fn a_consent_fence_outside_an_open_transaction_is_refused() -> TestResult {
     let fixture = Fixture::new()?;
-    let (view, _) = fixture.view()?;
-    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("a leased composition carries a generation")?;
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Leased(generation));
     assert!(ConsentSnapshotPortV1::require_consent_in_open_transaction(&view, &authority).is_err());
     view.close().map_err(|_| "close")?;
     Ok(())
