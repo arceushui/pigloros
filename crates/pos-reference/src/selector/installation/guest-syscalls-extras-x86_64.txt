@@ -1,7 +1,7 @@
 accept4 # untrimmed pending lane trial: no listening socket in the launcher; the adapter may accept
 access # systemd executor path check before exec (x86_64); untrimmed pending lane trial
 bind # untrimmed pending lane trial: no listening socket in the launcher; the adapter may bind
-chmod # the non-interference subject sets the staged NI-ARCHIVE-009 archive entries' modes by path (g_archive set_permissions); observed in the NI lane audit, run 50044470625 (x86_64)
+chmod # the non-interference subject sets the modes of the staged NI-ARCHIVE-009 archive entries by path (g_archive set_permissions); observed in the NI lane audit, run 50044470625 (x86_64)
 clone # untrimmed pending lane trial: the launcher is single-threaded; the adapter may create threads
 clone3 # untrimmed pending lane trial: the launcher is single-threaded; the adapter may create threads (glibc 2.34+)
 close_range # untrimmed pending lane trial: the launcher scans /proc/self/fd and closes by number
@@ -21,7 +21,7 @@ fchdir # untrimmed pending lane trial: no chdir by descriptor in the launcher
 fchmod # untrimmed pending lane trial: no mode change is named
 fchmodat # untrimmed pending lane trial: no mode change is named
 flock # untrimmed pending lane trial: no file lock is named
-fsync # the non-interference subject's SQLite store commits (G-OPS cache) sync their files; observed in the NI lane audit, run 50044470625
+fsync # the non-interference subject's G-OPS SQLite cache store syncs its database and WAL files (store-executor thread); observed in the NI lane audit, run 50044470625 (x86_64)
 ftruncate # untrimmed pending lane trial: the adapter writes /work files; the launcher does not truncate
 getcwd # untrimmed pending lane trial: the launcher does not read its working directory
 getdents # launcher descriptor scan of /proc/self/fd on libc without getdents64 (x86_64); untrimmed pending lane trial
@@ -33,7 +33,7 @@ listen # untrimmed pending lane trial: no listening socket in the launcher; the 
 lstat # untrimmed pending lane trial: the launcher walks with O_NOFOLLOW openat, not lstat
 madvise # allocator of the static launcher and adapter (musl/glibc malloc); untrimmed pending lane trial
 memfd_create # Wasmtime 51.0.1 copy-on-write linear memory initialization in pos-plugin-worker
-mkdir # the non-interference subject creates per-run directories under /work (create_dir_all; static musl uses mkdir on x86_64); observed in the NI lane audit, run 50044470625
+mkdir # the non-interference subject creates per-run directories under /work (create_dir_all; static musl uses mkdir on x86_64); observed in the NI lane audit, run 50044470625 (x86_64)
 mkdirat # untrimmed pending lane trial: the launcher and adapter create no directory
 mremap # allocator of the static launcher and adapter (realloc of large blocks); untrimmed pending lane trial
 newfstatat # fstatat/stat of the adapter path on aarch64 and glibc/musl stat of a path; untrimmed pending lane trial
@@ -63,6 +63,6 @@ umask # untrimmed pending lane trial: the unit sets UMask, the launcher does not
 uname # untrimmed pending lane trial: the static adapter and glibc startup may call it
 unlink # untrimmed pending lane trial: the launcher and adapter remove no file (x86_64)
 unlinkat # untrimmed pending lane trial: the launcher and adapter remove no file
-utimensat # the non-interference subject sets the staged NI-ARCHIVE-009 archive entries' modification times (g_archive set_times); observed in the NI lane audit, run 50044470625
+utimensat # the non-interference subject sets the modification times of the staged NI-ARCHIVE-009 archive entries (g_archive File::set_times, the futimens form); observed in the NI lane audit, run 50044470625 (x86_64)
 wait4 # untrimmed pending lane trial: the launcher creates no process; the adapter may wait for children
 writev # untrimmed pending lane trial: the launcher writes with write(2)

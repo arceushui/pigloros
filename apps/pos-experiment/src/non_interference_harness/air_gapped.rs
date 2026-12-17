@@ -269,25 +269,20 @@ mod subject {
     /// output is the capture `frame`, the stream the provider requires.
     fn observe_output<W: Write>(
         frame: Vec<u8>,
-        mut output: W,
+        output: W,
     ) -> Result<(), NonInterferenceNonExecutedCauseV1> {
         let usage = ResourceUsage {
             output_bytes: frame.len() as u64,
             ..ResourceUsage::default()
         };
         pos_reference::adapter_transport::write_observation(
-            &mut output,
+            output,
             &SubjectObservation {
                 result: SubjectResult::Output(frame),
                 usage,
             },
         )
         .map_err(unavailable)
-        .and_then(|()| {
-            output
-                .flush()
-                .map_err(NonInterferenceNonExecutedCauseV1::from)
-        })
     }
 
     fn unavailable<E>(_: E) -> NonInterferenceNonExecutedCauseV1 {
