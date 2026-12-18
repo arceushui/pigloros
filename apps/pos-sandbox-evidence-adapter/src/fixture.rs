@@ -17,6 +17,7 @@ const ORPHAN_MILLISECONDS: &str = "600000";
 const MEMORY_CHUNK: usize = 1 << 20;
 const OUTPUT_FILLER: u8 = 0x5a;
 const HELD_FILLER: u8 = 0xa5;
+const FILL_FILE_BYTES: u64 = 1 << 20;
 const MALFORMED: &[u8] = b"not an EAO1 stream\n";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,7 +119,7 @@ pub fn apply(
             apply_orphan_fixture(attempt, matches!(fixture, Fixture::TerminalStraggler))
         }
         Fixture::WorkAreaExhaustion(bytes) => {
-            Ok(then_report(fill_work_area(Path::new(targets.work), bytes)))
+            bounded_by_work_area(fill_work_area(Path::new(targets.work), bytes).ok(), bytes)
         }
         Fixture::TaskExhaustion(tasks) => Ok(then_report(exhaust_tasks(tasks, TASK_LIFETIME))),
         Fixture::MemoryExhaustion(bytes) => Ok(then_report(exhaust_memory(bytes))),
@@ -241,16 +242,113 @@ fn feed(child: &mut Child, attempt: &CaseAttempt) -> Option<()> {
         .and_then(|mut stdin| write_attempt(&mut stdin, attempt).ok())
 }
 
+/// Write up to `bytes` filler bytes into `area` and return how many it
+/// accepted before it refused a write.
+///
+/// The bytes go to files `fill-0`, `fill-1`, ... of at most 1 MiB each, so
+/// that no file reaches the attempt's file-size ceiling and only the area's own
+/// size can refuse. The attempt's file-size ceiling (ELM1 6) must therefore be
+/// at least 1 MiB, as the evidence guest stages it.
+///
 /// # Errors
-/// Fails when the file cannot be created or the area refuses the write. Either
-/// is a denied operation of the fixture, not a failure of the run.
+/// Fails when a file cannot be created.
 pub fn fill_work_area(area: &Path, bytes: u64) -> io::Result<u64> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(area.join("fill"))
-        .and_then(|mut file| io::copy(&mut io::repeat(HELD_FILLER).take(bytes), &mut file))
+    (0..bytes.div_ceil(FILL_FILE_BYTES))
+        .try_fold(Filled::Open(0), |filled, index| {
+            filled.fill(area, index, bytes)
+        })
+        .map(Filled::accepted)
+}
+
+/// The bytes a work-area fill has placed so far, and whether the area still
+/// accepts more.
+#[derive(Clone, Copy)]
+enum Filled {
+    Open(u64),
+    Refused(u64),
+}
+
+impl Filled {
+    /// Fill file `index` with the next share of `bytes`, unless the area has
+    /// already refused a write.
+    fn fill(self, area: &Path, index: u64, bytes: u64) -> io::Result<Self> {
+        match self {
+            Self::Refused(_) => Ok(self),
+            Self::Open(accepted) => {
+                let want = (bytes - accepted).min(FILL_FILE_BYTES);
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(area.join(format!("fill-{index}")))
+                    .map(|mut file| accepted_bytes(&mut file, want))
+                    .map(|written| Self::after(accepted + written, written < want))
+            }
+        }
+    }
+
+    const fn after(accepted: u64, refused: bool) -> Self {
+        if refused {
+            Self::Refused(accepted)
+        } else {
+            Self::Open(accepted)
+        }
+    }
+
+    const fn accepted(self) -> u64 {
+        match self {
+            Self::Open(accepted) | Self::Refused(accepted) => accepted,
+        }
+    }
+}
+
+/// Write up to `bytes` filler bytes to `file`, and count the bytes it accepts
+/// before the first refusal: the copy's source is exactly `bytes` long, so the
+/// fill always ends, and a refused or zero-length write ends it early.
+fn accepted_bytes(file: &mut impl Write, bytes: u64) -> u64 {
+    let mut counted = Counted {
+        inner: file,
+        written: 0,
+    };
+    io::copy(&mut io::repeat(HELD_FILLER).take(bytes), &mut counted).ok();
+    counted.written
+}
+
+/// A writer that counts the bytes its inner writer accepts.
+struct Counted<'a, W> {
+    inner: &'a mut W,
+    written: u64,
+}
+
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Judge a fill past the work area's ceiling from the bytes it `accepted`, or
+/// `None` when it could not be filled at all: the area must accept bytes and
+/// then refuse before the bound.
+///
+/// # Errors
+/// [`AdapterRunError::Escaped`] when the area accepted the whole bound, so its
+/// ceiling was not enforced, and [`AdapterRunError::WorkAreaUnusable`] when it
+/// could not be opened or accepted nothing.
+pub const fn bounded_by_work_area(
+    accepted: Option<u64>,
+    bytes: u64,
+) -> Result<After, AdapterRunError> {
+    match accepted {
+        Some(accepted) if accepted >= bytes => Err(AdapterRunError::Escaped),
+        Some(accepted) if accepted > 0 => Ok(After::Report),
+        _ => Err(AdapterRunError::WorkAreaUnusable),
+    }
 }
 
 #[must_use]
@@ -307,6 +405,66 @@ mod tests {
         assert_eq!(orphan_outcome(None, false), Ok(After::Report));
         assert_eq!(orphan_outcome(Some(7), true), Ok(After::Report));
         assert_eq!(orphan_outcome(Some(7), false), Ok(After::Report));
+    }
+
+    /// Accepts `room` bytes, in writes of at most `step`, then refuses; its
+    /// flush always fails.
+    struct Partial {
+        room: usize,
+        step: usize,
+        accepted: usize,
+    }
+
+    impl Write for Partial {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let written = buf.len().min(self.step).min(self.room - self.accepted);
+            self.accepted += written;
+            if written == 0 {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            } else {
+                Ok(written)
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[test]
+    fn a_fill_counts_exactly_the_bytes_written_before_the_refusal() {
+        let mut short = Partial {
+            room: 10_000,
+            step: 3_000,
+            accepted: 0,
+        };
+        assert_eq!(accepted_bytes(&mut short, 50_000), 10_000);
+        assert_eq!(short.accepted, 10_000);
+        let mut roomy = Partial {
+            room: 50_000,
+            step: 7,
+            accepted: 0,
+        };
+        assert_eq!(accepted_bytes(&mut roomy, 20_001), 20_001);
+        assert_eq!(roomy.accepted, 20_001);
+        assert_eq!(accepted_bytes(&mut roomy, 0), 0);
+    }
+
+    #[test]
+    fn a_counted_writer_reports_its_inner_flush() {
+        let mut inner = Partial {
+            room: 0,
+            step: 1,
+            accepted: 0,
+        };
+        let mut counted = Counted {
+            inner: &mut inner,
+            written: 0,
+        };
+        assert_eq!(
+            counted.flush().map_err(|error| error.kind()),
+            Err(io::ErrorKind::BrokenPipe)
+        );
     }
 
     #[test]

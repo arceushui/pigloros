@@ -1,13 +1,3 @@
-//! The ADR-119 composition boundary transaction and chain at its public API (#667 and #668,
-//! ADR-119 section 6 cases 1-3 and 6-15), on the shared signed-release test world of
-//! `pos-plugin-publisher` and the supervisor's pass harness.
-//!
-//! Every vector publishes and installs real signed releases, composes the community slots
-//! through the restart composer, declares a policy through the runtime `declare`, and runs
-//! whole passes through `CommunityPluginHostV1::run_pass` over the probe worker, whose
-//! Component bytes name its behaviour (`draft:<type>` stages one Event, `fuel` exhausts its
-//! fuel). Every vector runs on `MemoryStore` and on a file-backed `SqliteStore`, because the
-//! composition fallback registry needs the WAL journal.
 #![cfg(target_os = "linux")]
 
 use std::cell::RefCell;
@@ -72,35 +62,22 @@ type Error = CommunityPluginHostErrorV1;
 type Outcomes = Result<Vec<Outcome>, BoundaryError>;
 
 const PROBE: &str = env!("CARGO_BIN_EXE_pos-plugin-worker-probe");
-/// A generous watchdog for invocations that should finish promptly.
 const PROMPT: Duration = Duration::from_mins(1);
-/// The Driver interval of every implementation.
 const INTERVAL: Duration = Duration::from_millis(100);
-/// The trusted second of every sample, in microseconds.
 const UTC_MICROS: u64 = UTC.unsigned_abs() * 1_000_000;
-/// The Plugin IDs the world's PTR1 grants besides the default `plugin-a`.
 const GRANTED: &[&str] = &["plugin-b", "plugin-c", "plugin-d"];
 const SCOPE: &str = "cbt.fallback";
-/// The one declared entry.
 const ENTRY: &str = "forecast";
-/// The undeclared sibling slot.
 const SIBLING_SLOT: &str = "sibling";
 const ROLE: &str = "forecaster";
-/// The role of the undeclared sibling.
 const SIBLING_ROLE: &str = "sibling";
-/// The registry's mirror of an available Plugin.
 const AVAILABLE: Option<PluginAvailabilityV1> = Some(PluginAvailabilityV1::Available);
-/// The version label of every implementation, which the probe Plugins report.
 const VERSION: &str = "0.1.0";
-/// The Stable passing-profile digest every release holds (rule 7).
 const STABLE: Hash = Hash::from_bytes([0x5a; 32]);
 const PUBLISHER: &str = "acme";
-/// A probe Component that stages one Event of the declared entry's type.
 const DRAFT: &[u8] = b"draft:community.alpha";
-/// A probe Component whose worker exhausts its fuel.
 const FUEL: &[u8] = b"fuel";
 
-/// One release: its Plugin ID, the Event type it owns and its probe behaviour.
 #[derive(Clone, Copy)]
 struct Spec {
     plugin_id: &'static str,
@@ -120,7 +97,6 @@ impl Spec {
     }
 }
 
-/// The behaviour of the entry's primary, first candidate and second candidate.
 #[derive(Clone, Copy)]
 struct Behaviour {
     primary: &'static [u8],
@@ -128,19 +104,16 @@ struct Behaviour {
     next: &'static [u8],
 }
 
-/// A failing primary in front of two healthy candidates.
 const FAILING: Behaviour = Behaviour {
     primary: FUEL,
     candidate: DRAFT,
     next: DRAFT,
 };
-/// A healthy primary and healthy candidates.
 const HEALTHY: Behaviour = Behaviour {
     primary: DRAFT,
     ..FAILING
 };
 
-/// A material source the test swaps between passes; a clone shares the material.
 #[derive(Clone)]
 struct Swap(Rc<RefCell<Option<CommunityPluginTrustMaterialV1>>>);
 
@@ -157,7 +130,6 @@ impl PluginTrustMaterialSourceV1 for Swap {
     }
 }
 
-/// The signed world's current trust material.
 fn material_of(world: &SignedWorld) -> BoxResult<CommunityPluginTrustMaterialV1> {
     let material = world.material()?;
     Ok(CommunityPluginTrustMaterialV1::new(
@@ -169,12 +141,10 @@ fn material_of(world: &SignedWorld) -> BoxResult<CommunityPluginTrustMaterialV1>
     ))
 }
 
-/// A trusted wall clock with enough samples for one boundary transaction.
 fn clock() -> ScriptedTrustedWallSourceV1 {
     ScriptedTrustedWallSourceV1::from_micros([UTC_MICROS; 8])
 }
 
-/// A probe Plugin with a configurable version label.
 struct Versioned {
     id: PluginId,
     name: &'static str,
@@ -204,7 +174,6 @@ impl Plugin for Versioned {
     }
 }
 
-/// One published and installed release.
 #[derive(Clone)]
 struct Release {
     spec: Spec,
@@ -233,12 +202,10 @@ impl Release {
     }
 }
 
-/// Publish and install `spec` as the active release, and gate it once for its PMF1 facts.
 fn publish(signed: &mut SignedWorld, spec: Spec, tag: u8, swap: &Swap) -> BoxResult<Release> {
     publish_shape(signed, spec, spec.shape(), tag, swap)
 }
 
-/// As [`publish`], for an explicit release `shape` of `spec`.
 fn publish_shape(
     signed: &mut SignedWorld,
     spec: Spec,
@@ -270,7 +237,6 @@ fn publish_shape(
     })
 }
 
-/// The host facts of a release: one publisher and the Stable profile.
 fn host_facts(active: Option<Hash>) -> FallbackHostFactsV1 {
     FallbackHostFactsV1 {
         active_release_digest: active,
@@ -280,7 +246,6 @@ fn host_facts(active: Option<Hash>) -> FallbackHostFactsV1 {
     }
 }
 
-/// The facts of `release` under the run-local `id`, as the host supplies them at declaration.
 fn facts_of(release: &Release, id: PluginId) -> BoxResult<FallbackCandidateFactsV1> {
     let plugin = release.plugin(id, VERSION);
     let settings = FallbackDriverSettingsV1 {
@@ -295,20 +260,14 @@ fn facts_of(release: &Release, id: PluginId) -> BoxResult<FallbackCandidateFacts
     )?)
 }
 
-/// How the supply builds one implementation wrongly (ADR-119 section 6 case 15).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Tamper {
-    /// The Plugin reports another version label than its IMK1.
     Version,
-    /// The Plugin takes the run-local ID of the entry's live Plugin.
     SameId(PluginId),
-    /// The Driver settings name another Plugin.
     ForeignSettings,
-    /// The host ABI does not overlap the release's.
     IncompatibleAbi,
 }
 
-/// The test host's supply of releases and reference facts.
 struct Supply {
     root: PathBuf,
     releases: Vec<Release>,
@@ -319,12 +278,10 @@ struct Supply {
     tamper: Option<(&'static str, Tamper)>,
     numbering: u8,
     built: Vec<(PluginId, &'static str)>,
-    /// Closure addresses that replace a release's own, by Plugin ID text.
     addresses: Vec<(&'static str, BundleAddressV1)>,
 }
 
 impl Supply {
-    /// A supply of `releases` from `signed`'s closure store, with the material of `swap`.
     fn new(signed: &SignedWorld, releases: Vec<Release>, swap: Swap) -> Self {
         Self {
             root: signed.root.path().to_path_buf(),
@@ -340,7 +297,6 @@ impl Supply {
         }
     }
 
-    /// The inputs of `release`, built as `tamper` says.
     fn input(
         &mut self,
         release: &Release,
@@ -423,10 +379,8 @@ impl FallbackReleaseSupplyV1 for Supply {
     }
 }
 
-/// The number of temporary databases this process opened.
 static DATABASES: AtomicU64 = AtomicU64::new(0);
 
-/// A temporary `SQLite` database file, removed with its journals on drop.
 struct TempDb(PathBuf);
 
 impl TempDb {
@@ -450,7 +404,6 @@ impl Drop for TempDb {
     }
 }
 
-/// A fresh store of `kind` with the composition fallback registry provisioned.
 fn store_of(kind: StoreKind) -> BoxResult<(Box<dyn PassStoreV1>, Option<TempDb>)> {
     let (mut store, db): (Box<dyn PassStoreV1>, _) = match kind {
         StoreKind::Memory => (Box::new(MemoryStore::new()), None),
@@ -463,8 +416,6 @@ fn store_of(kind: StoreKind) -> BoxResult<(Box<dyn PassStoreV1>, Option<TempDb>)
     Ok((store, db))
 }
 
-/// The signed world, the pass world over a provisioned store, the supply, and the composition
-/// of one declared entry and one undeclared sibling slot.
 struct Rig {
     signed: SignedWorld,
     pass: PassWorld,
@@ -481,8 +432,6 @@ struct Rig {
 }
 
 impl Rig {
-    /// A rig on `kind` whose entry's implementations behave as `behaviour`, composed but not
-    /// declared.
     fn composed(kind: StoreKind, behaviour: Behaviour) -> BoxResult<Self> {
         let mut signed = SignedWorld::with_config(Config {
             extra_plugin_ids: GRANTED,
@@ -501,7 +450,6 @@ impl Rig {
         ];
         let mut releases = Vec::new();
         for (tag, (plugin_id, event_type, component)) in (1..).zip(specs) {
-            // Roles are exclusive across registered Plugins: the sibling holds its own.
             let role = if plugin_id == "plugin-d" {
                 SIBLING_ROLE
             } else {
@@ -543,7 +491,6 @@ impl Rig {
         Ok(rig)
     }
 
-    /// As [`Self::composed`], with the entry declared over both candidates.
     fn declared(kind: StoreKind, behaviour: Behaviour, plan: Plan) -> BoxResult<Self> {
         let mut rig = Self::composed(kind, behaviour)?;
         let candidates = [rig.candidate.clone(), rig.next.clone()];
@@ -559,7 +506,6 @@ impl Rig {
         }
     }
 
-    /// The composer's recipe: the declared entry's slot, then the undeclared sibling's.
     fn slots(&self) -> [FallbackRestartSlotV1; 2] {
         let slots = [self.primary.slot(ENTRY), self.sibling.slot(SIBLING_SLOT)];
         slots.map(|(entry_key, base)| FallbackRestartSlotV1 {
@@ -568,7 +514,6 @@ impl Rig {
         })
     }
 
-    /// Compose every slot through the restart composer, in recipe order.
     fn compose(&mut self) -> Result<Vec<Outcome>, BoundaryError> {
         let slots = self.slots();
         let target = self.target();
@@ -587,14 +532,12 @@ impl Rig {
         Ok(restart.outcomes)
     }
 
-    /// Restart: a fresh registry and host composed from the fold of the same store.
     fn restart(&mut self) -> Result<Vec<Outcome>, BoundaryError> {
         let gate: Arc<dyn ErasureGate> = self.pass.gate.clone();
         self.pass.registry = PluginRegistry::new().with_erasure_gate(gate);
         self.compose()
     }
 
-    /// Declare `primary` with `candidates` as the entry's policy, the successor of the last.
     fn declare(&mut self, primary: &Release, candidates: &[Release], plan: Plan) -> TestResult {
         let primary_facts = facts_of(primary, PluginId::new())?;
         let required = required_plugin_v1(primary_facts.registry.plugin_id(), &primary_facts.pin)?;
@@ -631,7 +574,6 @@ impl Rig {
         Ok(())
     }
 
-    /// Withdraw the policy: a successor with no entries.
     fn withdraw(&mut self) -> TestResult {
         let reference = self.supply.reference.clone().ok_or("nothing declared")?;
         let policy = DomainFallbackPolicyV1::new(SCOPE.to_owned(), Vec::new(), self.policy)?;
@@ -641,7 +583,6 @@ impl Rig {
         self.commit_declaration(&declaration)
     }
 
-    /// The declaration of `policy`, while the entry runs `running`, without facts.
     fn declaration(
         &self,
         policy: &DomainFallbackPolicyV1,
@@ -671,14 +612,12 @@ impl Rig {
         Ok(())
     }
 
-    /// One pass at the world's Tick.
     fn pass(&mut self) -> BoxResult<CommunityPassOutcomeV1> {
         let mut wall = clock();
         let trust = &self.signed.registry;
         Ok(self.pass.run(&mut self.host, trust, &mut wall, TICK)?)
     }
 
-    /// One pass whose commit acknowledgement is lost, so the registry holds it in doubt.
     fn lost_pass(&mut self) -> BoxResult<CommunityPassOutcomeV1> {
         let mut wall = clock();
         let prepared = self.pass.prepare()?;
@@ -690,7 +629,6 @@ impl Rig {
             .run_pass(&mut self.pass.registry, trust, &mut wall, request))
     }
 
-    /// The composition boundary transaction after `outcome`.
     fn boundary(&mut self, outcome: &CommunityPassOutcomeV1) -> Outcomes {
         let mut wall = clock();
         let mut context = FallbackBoundaryContextV1 {
@@ -705,8 +643,6 @@ impl Rig {
             .run_boundary_v1(&mut context, &mut self.host, outcome)
     }
 
-    /// An owner activation of `target` for the declared entry, with the activate grant when
-    /// `granted`.
     fn owner(
         &mut self,
         target: &ImplementationKeyV1,
@@ -715,7 +651,6 @@ impl Rig {
         self.owner_at(ENTRY, target, granted)
     }
 
-    /// An owner activation of `target` for `entry_key`.
     fn owner_at(
         &mut self,
         entry_key: &str,
@@ -741,14 +676,11 @@ impl Rig {
             .owner_activate_v1(&mut context, host, &held, entry_key, target)
     }
 
-    /// Make every member and candidate follow the signed world's current material.
     fn follow(&self) -> TestResult {
         self.supply.material.set(Some(material_of(&self.signed)?));
         Ok(())
     }
 
-    /// Publish and install a newer release of the primary's Plugin ID, so the declared
-    /// primary release is no longer the admitted one.
     fn supersede_primary(&mut self) -> BoxResult<Release> {
         let spec = Spec {
             component: b"draft:community.alpha.next",
@@ -762,15 +694,12 @@ impl Rig {
         publish_shape(&mut self.signed, spec, shape, 20, &self.supply.material)
     }
 
-    /// Revoke `release` and follow the new material.
     fn revoke(&mut self, release: &Release) -> TestResult {
         self.signed
             .advance_revoking_artifacts(&[release.digest])??;
         self.follow()
     }
 
-    /// The Plugin ID text of the entry's live implementation: the Plugin the boundary binds,
-    /// which must be registered and have a host member.
     fn running(&self) -> BoxResult<&'static str> {
         let bound = self
             .boundary
@@ -784,12 +713,10 @@ impl Rig {
         Ok(built.ok_or("the bound Plugin was not built")?.1)
     }
 
-    /// Every Event on the pass Timeline.
     fn event_count(&self) -> usize {
         self.pass.events().len()
     }
 
-    /// The decoded payload of the last Event, which must be an activation.
     fn last_activation(&self) -> BoxResult<FallbackActivatedInputV1> {
         let events = self.pass.events();
         let event = events.last().ok_or("no Event")?;
@@ -800,7 +727,6 @@ impl Rig {
     }
 }
 
-/// The declared entry's trigger list, mode and number of candidates.
 #[derive(Clone, Copy)]
 struct Plan {
     triggers: &'static [Code],
@@ -808,8 +734,6 @@ struct Plan {
     candidates: usize,
 }
 
-/// An automatic entry over both candidates that activates on a missing implementation, a
-/// resource limit or a revocation.
 const AUTOMATIC: Plan = Plan {
     triggers: &[
         Code::MissingImplementation,
@@ -819,32 +743,27 @@ const AUTOMATIC: Plan = Plan {
     mode: FallbackActivationModeV1::Automatic,
     candidates: 2,
 };
-/// As [`AUTOMATIC`], with one candidate.
 const ONE_CANDIDATE: Plan = Plan {
     candidates: 1,
     ..AUTOMATIC
 };
-/// As [`AUTOMATIC`], in manual mode.
 const MANUAL: Plan = Plan {
     mode: FallbackActivationModeV1::Manual,
     ..AUTOMATIC
 };
 
-/// The host-native grants holding `grant` alone.
 fn grants(grant: &str) -> FallbackHostGrantsV1 {
     FallbackHostGrantsV1 {
         grants: BTreeSet::from([grant.to_owned()]),
     }
 }
 
-/// The skip reasons of `skipped`, in order.
 fn reasons(skipped: &[FallbackSkippedCandidateV1]) -> String {
     let name = |skipped: &FallbackSkippedCandidateV1| format!("{:?}", skipped.reason);
     let names: Vec<String> = skipped.iter().map(name).collect();
     names.join(",")
 }
 
-/// A short description of one entry outcome.
 fn describe(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Activated { to, skipped, .. } => {
@@ -856,7 +775,6 @@ fn describe(outcome: &Outcome) -> String {
     }
 }
 
-/// A short description of one boundary transaction's result.
 fn described(outcomes: &Outcomes) -> Vec<String> {
     match outcomes {
         Ok(outcomes) => outcomes.iter().map(describe).collect(),
@@ -864,7 +782,6 @@ fn described(outcomes: &Outcomes) -> Vec<String> {
     }
 }
 
-/// How a pass ended, with the number of committed Events.
 fn result_of(outcome: &CommunityPassOutcomeV1) -> String {
     match &outcome.result {
         PassResultV1::Committed(Some(receipt)) => {
@@ -877,7 +794,6 @@ fn result_of(outcome: &CommunityPassOutcomeV1) -> String {
     }
 }
 
-/// A refused pass whose only member, `plugin`, exhausted its fuel.
 fn fuel_outcome(plugin: PluginId) -> CommunityPassOutcomeV1 {
     CommunityPassOutcomeV1 {
         tick: TICK,
@@ -895,7 +811,6 @@ fn fuel_outcome(plugin: PluginId) -> CommunityPassOutcomeV1 {
     }
 }
 
-/// Run `vector` on every store kind.
 fn on_every_store(vector: fn(StoreKind) -> TestResult) -> TestResult {
     for kind in StoreKind::ALL {
         vector(kind).map_err(|error| format!("{}: {error}", kind.tag()))?;
@@ -903,14 +818,12 @@ fn on_every_store(vector: fn(StoreKind) -> TestResult) -> TestResult {
     Ok(())
 }
 
-/// The description of one owner action's result.
 fn described_one(outcome: &Result<Outcome, BoundaryError>) -> String {
     outcome
         .as_ref()
         .map_or_else(|error| format!("error:{error:?}"), describe)
 }
 
-/// The run-local Plugin the declared entry runs.
 fn bound(rig: &Rig) -> BoxResult<PluginId> {
     Ok(rig
         .boundary
@@ -918,10 +831,6 @@ fn bound(rig: &Rig) -> BoxResult<PluginId> {
         .ok_or("the entry is not bound")?)
 }
 
-/// Case 1 and case 2 (code 3, `Failed`): the failed pass is discarded; the boundary appends
-/// one activation Event and one ledger row at the pass's Tick, swaps the registry entry and the
-/// host member, and the next pass gates and commits the candidate beside the untouched sibling,
-/// with every member synced.
 #[test]
 fn a_resource_limit_activates_the_candidate_at_the_tick_boundary() -> TestResult {
     on_every_store(resource_limit)
@@ -961,7 +870,6 @@ fn resource_limit(kind: StoreKind) -> TestResult {
     assert_eq!(rig.running()?, "plugin-b");
     assert!(!rig.pass.registry.contains(&primary));
     assert_eq!(rig.host.member_index(primary), None);
-    // The sibling keeps its registration, its host member and its availability.
     assert_eq!(rig.boundary.binding(SIBLING_SLOT), Some(sibling));
     assert_eq!(rig.host.member_index(sibling), sibling_index);
     assert_eq!(rig.pass.registry.availability(sibling), AVAILABLE);
@@ -982,10 +890,6 @@ fn resource_limit(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// Case 2 (code 4, `Refused`) and case 13: a revoked primary refuses the pass at its gate; the
-/// boundary activates the candidate, so the next pass commits (relief from the revision 7
-/// deadlock), and an owner return to the revoked primary is refused at the trust gate with
-/// nothing committed.
 #[test]
 fn a_revoked_primary_is_replaced_and_refused_on_return() -> TestResult {
     on_every_store(revoked_primary)
@@ -1012,9 +916,6 @@ fn revoked_primary(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// Case 2 (code 1): at restart a missing effective implementation activates the first later
-/// candidate that validates, which is installed fresh in its place; a later restart composes
-/// the activated candidate.
 #[test]
 fn a_missing_implementation_activates_at_restart_composition() -> TestResult {
     on_every_store(restart_activation)
@@ -1042,9 +943,6 @@ fn restart_activation(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// A restart fails closed when a slot cannot be composed: an undeclared slot, an exhausted
-/// chain, a refused restart activation, a cause other than a missing implementation, and an
-/// implementation key that does not bind.
 #[test]
 fn a_restart_fails_closed_when_no_implementation_composes() -> TestResult {
     on_every_store(restart_refusals)
@@ -1070,7 +968,6 @@ fn restart_refusals(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// The trigger reader reads only a `Failed` or `Refused` pass's `launch_failure` of the member.
 #[test]
 fn only_a_failed_or_refused_pass_triggers() {
     let plugin = PluginId::new();
@@ -1090,9 +987,6 @@ fn only_a_failed_or_refused_pass_triggers() {
     assert_eq!(fallback_trigger_cause_v1(&outcome, plugin), None);
 }
 
-/// Case 3: nothing activates without a policy, after a committed pass, for a never-eligible
-/// cause, or for an in-doubt pass; and while the pass is in doubt every candidate is skipped
-/// before the commit (case 15).
 #[test]
 fn ineligible_and_in_doubt_passes_activate_nothing() -> TestResult {
     on_every_store(ineligible)
@@ -1126,8 +1020,6 @@ fn ineligible(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// Case 8: a revoked candidate is recorded in `skipped`, exhausting the chain fails closed,
-/// and the chain never moves back to the primary.
 #[test]
 fn the_chain_skips_revoked_candidates_and_fails_closed() -> TestResult {
     on_every_store(chain)
@@ -1177,10 +1069,6 @@ fn chain(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// Case 11 and case 9: a manual entry records the observation and waits; a later
-/// `ImplementationUnavailable` is never a source; the owner needs the grant, may activate a
-/// non-adjacent candidate, and may return to the primary, which records the closing tenure's
-/// code; every other owner request is refused.
 #[test]
 fn manual_mode_waits_for_the_owner() -> TestResult {
     on_every_store(manual)
@@ -1239,8 +1127,6 @@ fn manual(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// Case 9: an owner activation whose observed code the entry does not declare is refused, and
-/// an undeclared code never activates automatically.
 #[test]
 fn an_undeclared_code_activates_nothing() -> TestResult {
     on_every_store(undeclared_code)
@@ -1261,7 +1147,6 @@ fn undeclared_code(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// Case 12: a refused erasure-guarded append leaves the old composition in force.
 #[test]
 fn a_refused_guarded_append_leaves_the_composition_in_force() -> TestResult {
     on_every_store(erasure)
@@ -1273,9 +1158,6 @@ fn erasure(kind: StoreKind) -> TestResult {
     let primary = bound(&rig)?;
     rig.pass.gate.block_timeline(rig.pass.timeline);
     let outcomes = described(&rig.boundary(&failed));
-    // The erasure gate refuses reads and appends alike, so the blocked Timeline is refused at
-    // the pre-commit prefix read or at the guarded append. The commit-path refusal itself is
-    // covered at store level (slice 2) and by the commit-step unit tests of `src/fallback`.
     let refused = outcomes.len() == 1
         && (outcomes[0].starts_with("not-committed:")
             || outcomes[0] == "exhausted:[SwapRefused,SwapRefused]");
@@ -1285,7 +1167,6 @@ fn erasure(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// The outcome of the boundary after a failed pass when the rig is changed by `change`.
 fn refused_with(kind: StoreKind, change: Change) -> BoxResult<String> {
     let mut rig = Rig::declared(kind, FAILING, AUTOMATIC)?;
     let failed = rig.pass()?;
@@ -1327,10 +1208,8 @@ fn no_host_member(rig: &mut Rig) {
     rig.host = CommunityPluginHostV1::new(Vec::new());
 }
 
-/// One change to a rig before its boundary transaction.
 type Change = fn(&mut Rig);
 
-/// Every case-15 change and the outcome it leads to.
 const PRE_COMMIT: [(Change, &str); 7] = [
     (source_missing, "activated:plugin-c:[SourceUnavailable]"),
     (reference_missing, "exhausted:[FactsMismatch,FactsMismatch]"),
@@ -1341,9 +1220,6 @@ const PRE_COMMIT: [(Change, &str); 7] = [
     (no_host_member, "exhausted:[SwapRefused,SwapRefused]"),
 ];
 
-/// Case 15: each pre-commit refusal skips its candidate, which is torn down; the next candidate
-/// activates with the skip recorded, or nothing is committed. An owner return whose primary
-/// reports another version label than its IMK1 is refused by the host-level `validate_swap`.
 #[test]
 fn pre_commit_refusals_skip_the_candidate() -> TestResult {
     on_every_store(pre_commit)
@@ -1364,8 +1240,6 @@ fn pre_commit(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// Case 14 (behaviour): a re-base in a candidate tenure continues the tenure with the new
-/// candidates, and after a withdrawal nothing activates.
 #[test]
 fn a_rebase_continues_and_a_withdrawal_stops_the_chain() -> TestResult {
     on_every_store(rebase_and_withdrawal)
@@ -1400,21 +1274,16 @@ fn rebase_and_withdrawal(kind: StoreKind) -> TestResult {
         Vec::<String>::new()
     );
     assert_eq!(withdrawn.running()?, "plugin-b");
-    // A restart composes the entry the withdrawal froze on its frozen implementation (#668).
     assert_eq!(described(&withdrawn.restart()), Vec::<String>::new());
     assert_eq!(withdrawn.running()?, "plugin-b");
     Ok(())
 }
 
-/// The Plugin ID text of each tenure's implementation, in order.
 fn implementations(tenures: &[FallbackTenureV1]) -> Vec<&str> {
     let keys = tenures.iter().map(|tenure| &tenure.implementation);
     keys.map(ImplementationKeyV1::plugin_id).collect()
 }
 
-/// Case 10 and case 6: a Fork cut after an activation composes the candidate from its
-/// inherited Events; an owner return on the Fork and one on the parent close the same tenure
-/// without colliding; and the Fork's tenures close from its Events alone.
 #[test]
 fn a_fork_after_an_activation_composes_the_candidate() -> TestResult {
     on_every_store(fork_after_activation)
@@ -1449,8 +1318,6 @@ fn fork_after_activation(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// Case 7 and section 4.7: a boundary whose live registry differs from the effective
-/// composition faults, and the fault latches.
 #[test]
 fn a_diverged_live_registry_faults_and_the_fault_latches() -> TestResult {
     on_every_store(diverged)
@@ -1474,7 +1341,6 @@ fn diverged(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// Case 7 (end to end): an unprovisioned registry refuses the restart and the boundary.
 #[test]
 fn an_unprovisioned_registry_refuses_the_restart_and_the_boundary() -> TestResult {
     let signed = SignedWorld::new()?;
@@ -1505,10 +1371,6 @@ fn an_unprovisioned_registry_refuses_the_restart_and_the_boundary() -> TestResul
     Ok(())
 }
 
-/// Case 2 at restart (ADR-119 section 4.4, "Crash and restart"): a revoked effective release
-/// is not a missing implementation. The restart takes the gate's `ArtifactRevoked` as the
-/// first gate's observation and activates the next candidate with code 4 when the entry
-/// declares it, and fails closed when it does not; nothing is activated with code 1.
 #[test]
 fn a_revoked_effective_release_is_code_four_at_restart() -> TestResult {
     on_every_store(revoked_at_restart)
@@ -1541,9 +1403,6 @@ fn revoked_at_restart(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// Case 2 (code 1) at restart: a declared primary whose release is no longer the admitted one
-/// is missing, whether its old address is refused as not active or its address now holds the
-/// newer admitted release.
 #[test]
 fn a_superseded_primary_release_is_missing_at_restart() -> TestResult {
     on_every_store(superseded_at_restart)
@@ -1566,7 +1425,6 @@ fn superseded_at_restart(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// A restart activation whose Logical Head cannot be read commits nothing.
 #[test]
 fn an_unreadable_head_refuses_the_restart_activation() -> TestResult {
     on_every_store(unreadable_head)
@@ -1583,8 +1441,6 @@ fn unreadable_head(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// Section 4.2: a later committed pass drops a held observation, and so does an abandoned
-/// basis, so an owner activation of a candidate is then refused.
 #[test]
 fn a_committed_pass_or_an_abandoned_basis_drops_the_observation() -> TestResult {
     on_every_store(dropped_observation)
@@ -1615,8 +1471,6 @@ fn dropped_observation(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// An owner return whose Timeline Events cannot be read is refused with `StoreUnavailable`
-/// before anything is built, and nothing is committed.
 #[test]
 fn an_unreadable_timeline_refuses_the_owner_return() -> TestResult {
     on_every_store(unreadable_return)
@@ -1636,8 +1490,6 @@ fn unreadable_return(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// A restart faults when a declared entry's registry state and its Events disagree: an
-/// activation Event the port never folded names a later tenure than the registry's row.
 #[test]
 fn a_registry_that_disagrees_with_its_events_faults_the_restart() -> TestResult {
     on_every_store(disagreeing)

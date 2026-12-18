@@ -1,5 +1,3 @@
-//! Observe logical cleanup while the State value and allocation are still live.
-
 use std::cell::Cell;
 
 use super::*;

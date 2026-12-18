@@ -20,7 +20,7 @@ use pos_reference::evaluator::{
 use pos_reference::evaluator_domain::{ClaimLayer, ExecutionMode, FixtureFamily};
 use pos_reference::profile::DeterministicBudget;
 use pos_sandbox_evidence_adapter::fixture::{
-    exhaust_memory, exhaust_tasks, fill_work_area, judge, leave_orphan,
+    bounded_by_work_area, exhaust_memory, exhaust_tasks, fill_work_area, judge, leave_orphan,
 };
 use pos_sandbox_evidence_adapter::probe::{
     self, connect_tcp, connect_unix, contained, create_directory, create_file, create_socket,
@@ -359,6 +359,7 @@ fn a_zero_bound_is_refused_by_every_bounded_fixture_itself() {
 fn the_crash_and_escape_failures_have_their_own_codes() {
     assert_eq!(AdapterRunError::Escaped.code(), 3);
     assert_eq!(AdapterRunError::Crashed.code(), 70);
+    assert_eq!(AdapterRunError::WorkAreaUnusable.code(), 5);
     assert_eq!(exit_code(Err(AdapterRunError::Crashed)), ExitCode::from(70));
     assert_ne!(
         AdapterRunError::Escaped.to_string(),
@@ -513,7 +514,6 @@ fn apply_runs_each_effect_and_says_who_writes_the_output() -> TestResult {
         (Fixture::Idle(1), After::Report),
         (Fixture::TaskExhaustion(2), After::Report),
         (Fixture::MemoryExhaustion(1), After::Report),
-        (Fixture::WorkAreaExhaustion(1), After::Report),
         (Fixture::MalformedOutput, After::Written),
         (Fixture::OversizedOutput(3), After::Written),
     ] {
@@ -524,7 +524,30 @@ fn apply_runs_each_effect_and_says_who_writes_the_output() -> TestResult {
             "{fixture:?}"
         );
     }
-    assert_eq!(fs::metadata(dir.path().join("fill"))?.len(), 1);
+    // An unbounded area takes the whole bound: its ceiling was not enforced.
+    assert_eq!(
+        apply(
+            Fixture::WorkAreaExhaustion(1),
+            &attempt,
+            &targets,
+            &mut Vec::new()
+        ),
+        Err(AdapterRunError::Escaped)
+    );
+    assert_eq!(fs::metadata(dir.path().join("fill-0"))?.len(), 1);
+    // An area that accepts bytes and then refuses is a bounded area.
+    let bounded = tempfile::tempdir()?;
+    symlink("/dev/full", bounded.path().join("fill-1"))?;
+    let bounded_targets = aimed_at(bounded.path().to_str().ok_or("path")?, tcp, udp);
+    assert_eq!(
+        apply(
+            Fixture::WorkAreaExhaustion(3 << 20),
+            &attempt,
+            &bounded_targets,
+            &mut Vec::new()
+        ),
+        Ok(After::Report)
+    );
     let refused = aimed_at("/nonexistent/work", tcp, udp);
     assert_eq!(
         apply(
@@ -533,7 +556,7 @@ fn apply_runs_each_effect_and_says_who_writes_the_output() -> TestResult {
             &refused,
             &mut Vec::new()
         ),
-        Ok(After::Report)
+        Err(AdapterRunError::WorkAreaUnusable)
     );
     assert!(!Path::new("/nonexistent/work").exists());
     let mut output = Vec::new();
@@ -591,18 +614,51 @@ fn a_broken_output_stream_is_an_output_failure_for_the_fixtures_that_own_it() ->
 fn the_work_area_fixture_writes_its_bound_and_stops_at_a_full_area() -> TestResult {
     let dir = tempfile::tempdir()?;
     assert_eq!(fill_work_area(dir.path(), 200_000)?, 200_000);
-    assert_eq!(fs::metadata(dir.path().join("fill"))?.len(), 200_000);
+    assert_eq!(fs::metadata(dir.path().join("fill-0"))?.len(), 200_000);
     assert_eq!(fill_work_area(dir.path(), 10)?, 10);
-    assert_eq!(fs::metadata(dir.path().join("fill"))?.len(), 10);
+    assert_eq!(fs::metadata(dir.path().join("fill-0"))?.len(), 10);
+
+    let spread = tempfile::tempdir()?;
+    assert_eq!(fill_work_area(spread.path(), (5 << 20) / 2)?, (5 << 20) / 2);
+    let lengths = ["fill-0", "fill-1", "fill-2"]
+        .map(|name| fs::metadata(spread.path().join(name)).map(|metadata| metadata.len()));
+    assert_eq!(
+        lengths.map(Result::ok),
+        [Some(1 << 20), Some(1 << 20), Some(1 << 19)]
+    );
+    assert!(!spread.path().join("fill-3").exists());
 
     let full = tempfile::tempdir()?;
-    symlink("/dev/full", full.path().join("fill"))?;
-    assert!(fill_work_area(full.path(), 1 << 20).is_err());
+    symlink("/dev/full", full.path().join("fill-0"))?;
+    assert_eq!(fill_work_area(full.path(), 1 << 20)?, 0);
+
+    let refuses_later = tempfile::tempdir()?;
+    symlink("/dev/full", refuses_later.path().join("fill-1"))?;
+    assert_eq!(fill_work_area(refuses_later.path(), 3 << 20)?, 1 << 20);
+    assert!(!refuses_later.path().join("fill-2").exists());
 
     let missing = dir.path().join("missing");
     assert!(fill_work_area(&missing, 10).is_err());
     assert!(!missing.exists());
     Ok(())
+}
+
+#[test]
+fn the_work_area_must_accept_bytes_and_refuse_before_the_bound() {
+    assert_eq!(bounded_by_work_area(Some(5), 10), Ok(After::Report));
+    assert_eq!(bounded_by_work_area(Some(9), 10), Ok(After::Report));
+    assert_eq!(
+        bounded_by_work_area(Some(10), 10),
+        Err(AdapterRunError::Escaped)
+    );
+    assert_eq!(
+        bounded_by_work_area(Some(0), 10),
+        Err(AdapterRunError::WorkAreaUnusable)
+    );
+    assert_eq!(
+        bounded_by_work_area(None, 10),
+        Err(AdapterRunError::WorkAreaUnusable)
+    );
 }
 
 #[test]
