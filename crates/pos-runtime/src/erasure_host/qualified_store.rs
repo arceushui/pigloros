@@ -46,6 +46,10 @@ pub enum ErasureHostCloseErrorV1 {
 
 /// Why the baseline question was refused before it was answered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    not(all(target_os = "linux", any(test, feature = "test-support"))),
+    allow(dead_code)
+)]
 pub(super) enum BaselineRefusalV1 {
     /// The store was held by another participant.
     Busy,
@@ -100,7 +104,9 @@ impl QualifiedStorePortV1 for QualifiedHostStoreV1 {
     fn inventory_baseline_moved(&self) -> Result<bool, BaselineRefusalV1> {
         Self::inventory_baseline_moved(self).map_err(|refusal| match refusal {
             StoreRefusalV1::Busy => BaselineRefusalV1::Busy,
-            StoreRefusalV1::Quarantined => BaselineRefusalV1::Quarantined,
+            StoreRefusalV1::Quarantined | StoreRefusalV1::WrongSpan => {
+                BaselineRefusalV1::Quarantined
+            }
         })
     }
 

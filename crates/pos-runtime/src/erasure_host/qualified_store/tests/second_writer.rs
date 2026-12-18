@@ -1,3 +1,4 @@
+#![cfg(any(test, feature = "test-support"))]
 //! A second process commits to the installed store through the owner's real
 //! composition path; the host stays Ready and its senders keep working.
 //!
