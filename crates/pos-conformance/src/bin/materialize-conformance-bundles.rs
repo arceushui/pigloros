@@ -1,6 +1,9 @@
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 use ed25519_dalek::SigningKey;
+use pos_conformance::atomic_tree_publication::{
+    publish_tree_v1, AtomicPublicationErrorV1, AtomicTreeParentV1, TreeFileV1,
+};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_release_admission_bytes_v1,
     draft_trust_policy_snapshot_bytes_v1, expected_result_member_path, fixture_input_member_path,
@@ -21,9 +24,6 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error as ThisError;
-
-#[cfg(target_os = "linux")]
-include!("materialize-conformance-bundles/atomic_publication.rs");
 
 const MATERIALIZATION_METADATA_PATH: &str = "MATERIALIZATION-METADATA.json";
 const OUTPUT_CHECKSUM_INVENTORY_PATH: &str = "SHA256SUMS";
@@ -59,27 +59,22 @@ enum MaterializationCommand {
 }
 
 enum PreparedMaterializationCommand {
-    Publish(PublicationParent),
+    Publish(AtomicTreeParentV1),
     Fingerprint,
 }
 
 #[derive(Debug, ThisError)]
 enum MaterializationError {
-    #[cfg(target_os = "linux")]
     #[error("destination already exists")]
     DestinationExists,
-    #[cfg(target_os = "linux")]
     #[error("untrusted output directory")]
     UntrustedOutputDirectory,
-    #[cfg(target_os = "linux")]
     #[error("symbolic link detected in output path")]
     SymlinkDetected,
     #[error("atomic publication is unsupported")]
     AtomicPublicationUnsupported,
-    #[cfg(target_os = "linux")]
     #[error("durability synchronization failed")]
     DurabilitySyncFailed,
-    #[cfg(target_os = "linux")]
     #[error("staged archive digest mismatch")]
     ArchiveDigestMismatch,
     #[error("destination is not addressed by the source inventory digest")]
@@ -518,16 +513,29 @@ fn prepare_command(
     }
 }
 
-fn open_publication_parent(destination: &Path) -> Result<PublicationParent, MaterializationError> {
+impl From<AtomicPublicationErrorV1> for MaterializationError {
+    fn from(error: AtomicPublicationErrorV1) -> Self {
+        match error {
+            AtomicPublicationErrorV1::DestinationExists => Self::DestinationExists,
+            AtomicPublicationErrorV1::UntrustedDirectory
+            | AtomicPublicationErrorV1::InvalidRelativePath => Self::UntrustedOutputDirectory,
+            AtomicPublicationErrorV1::SymlinkDetected => Self::SymlinkDetected,
+            AtomicPublicationErrorV1::Unsupported
+            | AtomicPublicationErrorV1::InvalidDestination => Self::AtomicPublicationUnsupported,
+            AtomicPublicationErrorV1::DurabilitySyncFailed => Self::DurabilitySyncFailed,
+            AtomicPublicationErrorV1::ContentMismatch => Self::ArchiveDigestMismatch,
+        }
+    }
+}
+
+fn open_publication_parent(destination: &Path) -> Result<AtomicTreeParentV1, MaterializationError> {
     let expected = pos_conformance::hex_digest(&SOURCE_INVENTORY_DIGEST);
     if destination
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == expected)
     {
-        CString::new(expected)
-            .map_err(|_| MaterializationError::AtomicPublicationUnsupported)
-            .and_then(|destination_name| PublicationParent::open(destination, destination_name))
+        AtomicTreeParentV1::open(destination).map_err(Into::into)
     } else {
         Err(MaterializationError::SourceInventoryAddressMismatch)
     }
@@ -539,7 +547,14 @@ fn execute_command(
 ) -> Result<(), Box<dyn Error>> {
     match command {
         PreparedMaterializationCommand::Publish(parent) => {
-            publish_materialized_tree(parent, outputs).map_err(Into::into)
+            let files: Vec<TreeFileV1<'_>> = outputs
+                .iter()
+                .map(|output| TreeFileV1 {
+                    relative_path: Path::new(&output.relative_path),
+                    bytes: &output.bytes,
+                })
+                .collect();
+            publish_tree_v1(parent, &files).map_err(Into::into)
         }
         PreparedMaterializationCommand::Fingerprint => {
             let fingerprint = format!(
@@ -1445,7 +1460,7 @@ fn verify_public_archive(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod command_order_tests {
-    use super::{run, MaterializationError};
+    use super::{run, AtomicPublicationErrorV1, MaterializationError};
     use std::cell::Cell;
     use std::ffi::OsString;
 
@@ -1473,6 +1488,34 @@ mod command_order_tests {
             Some(MaterializationError::SourceInventoryAddressMismatch)
         ));
         assert!(!materialized.get());
+    }
+
+    #[test]
+    fn publication_refusals_keep_their_materialization_errors() {
+        let mapped = [
+            AtomicPublicationErrorV1::DestinationExists,
+            AtomicPublicationErrorV1::UntrustedDirectory,
+            AtomicPublicationErrorV1::InvalidRelativePath,
+            AtomicPublicationErrorV1::SymlinkDetected,
+            AtomicPublicationErrorV1::Unsupported,
+            AtomicPublicationErrorV1::InvalidDestination,
+            AtomicPublicationErrorV1::DurabilitySyncFailed,
+            AtomicPublicationErrorV1::ContentMismatch,
+        ]
+        .map(|error| MaterializationError::from(error).to_string());
+        assert_eq!(
+            mapped,
+            [
+                "destination already exists",
+                "untrusted output directory",
+                "untrusted output directory",
+                "symbolic link detected in output path",
+                "atomic publication is unsupported",
+                "atomic publication is unsupported",
+                "durability synchronization failed",
+                "staged archive digest mismatch",
+            ]
+        );
     }
 }
 
