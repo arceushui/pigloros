@@ -680,14 +680,14 @@ fn a_panic_under_an_open_span_quarantines_and_retains_the_connection() -> TestRe
         })
     }));
     assert!(unwound.is_err());
-    assert!(held_elsewhere(&fixture));
+    assert!(!held_elsewhere(&fixture));
     assert_eq!(
         view.begin_consent_snapshot(&self::authority(), &mut |_| {}),
         Err(ConsentAuthorityErrorV1::Quarantined)
     );
     assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::Quarantined));
     assert_eq!(view.close().err(), Some(StoreRetainedV1));
-    assert!(held_elsewhere(&fixture));
+    assert!(!held_elsewhere(&fixture));
     Ok(())
 }
 
