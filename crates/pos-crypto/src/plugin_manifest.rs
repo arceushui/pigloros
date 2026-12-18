@@ -1,18 +1,3 @@
-//! Strict PMF1 V1 decoding and OCI closure binding (ADR-061 revision 3).
-//!
-//! The only input is one verified ADR-102 release closure. Its `pmf1` member
-//! is decoded under the strict deterministic CBOR profile, the descriptors it
-//! carries are proved equal to the closure's members, every inner BLAKE3
-//! digest is recomputed from the verified blob bytes, and the unsigned
-//! manifest and release digests are recomputed before the ADR-103 release
-//! projection exists. Artifact content (WIT archive, in-toto, SPDX, licence
-//! text, schema JSON) is not validated here, and decoding never checks field
-//! 26's signature. The `encode` child module is the matching producer; both
-//! share the digest helpers below, so there is one formula for every PMF1
-//! digest.
-//! The `signature` child module re-decodes a closure and verifies field 26
-//! under a key resolved by the ADR-103 trust authorization.
-
 mod encode;
 mod signature;
 
@@ -42,20 +27,13 @@ use crate::strict_cbor::{Reader, StrictCborError};
 
 type Digest = [u8; 32];
 type Pmf1Reader<'a> = Reader<'a, PluginManifestErrorV1>;
-/// `(capability_id, operation, resource_pattern, purpose, audience)`.
 type CapabilityKey<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
-/// Field 14: capability descriptors and field 15: the deterministic budget.
 type ExecutionBounds<'a> = (Vec<Capability<'a>>, DeterministicBudgetV1);
-/// `(dependency_id, release_digest32)`.
 type Dependency<'a> = (&'a str, Digest);
-/// Fields 17-20: dependency release digests, provenance and SBOM, licences.
 type SupplyChain = (Vec<Digest>, [Artifact; 2], Vec<Artifact>);
-/// An artifact with its position in PMF1 field order.
 type Positioned = (usize, Artifact);
 
-/// Maximum complete PMF1 size in bytes.
 const MAX_PMF1_BYTES: usize = 1024 * 1024;
-/// Error ordinal of the whole PMF1 document or its outer framing.
 const DOCUMENT: u8 = 28;
 const FIELD_COUNT: u64 = 28;
 const MAX_ID_BYTES: usize = 128;
@@ -75,12 +53,8 @@ const MAGIC: &str = "PMF1";
 const WORLD: &str = COMMUNITY_PLUGIN_WORLD_V1;
 const MANIFEST_DOMAIN: &[u8] = b"PiglorOS.Plugin.Manifest.v1\0";
 const RELEASE_DOMAIN: &[u8] = b"PiglorOS.Plugin.Release.v1\0";
-/// Canonical head of the 25-element unsigned array of fields 0-24. The outer
-/// 28-element head has the same two-byte width, so the unsigned encoding is
-/// the complete PMF1 prefix through field 24 with this head substituted.
 const UNSIGNED_HEAD: [u8; 2] = [0x98, 0x19];
 const HEX: &[u8; 16] = b"0123456789abcdef";
-/// `DeterministicBudgetV1` member bounds after `memory_bytes`, in field order.
 const BUDGET: [(u64, u64); 7] = [
     (
         DeterministicBudgetV1::MINIMA.fuel,
@@ -112,55 +86,22 @@ const BUDGET: [(u64, u64); 7] = [
     ),
 ];
 
-/// A closed PMF1 V1 projection failure (ADR-061 revision 3, section 8).
-///
-/// `ordinal` is the outermost PMF1 field (0-27); ordinal 28 denotes the whole
-/// document or its outer framing. No variant carries text, bytes, or paths.
-/// Decoding reports the first failure in pass order, then the closure, inner
-/// digest, and manifest/release digest phases run in that order.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum PluginManifestErrorV1 {
-    /// Truncated, non-shortest, indefinite, wrongly typed, or wrongly shaped
-    /// CBOR, an out-of-range signed integer, or trailing bytes.
     #[error("invalid PMF1 encoding at field {ordinal}")]
-    InvalidEncoding {
-        /// Outermost PMF1 field, or 28 for the document.
-        ordinal: u8,
-    },
-    /// A collection count, text length, or artifact byte length exceeds its
-    /// V1 maximum, or the document exceeds 1 MiB.
+    InvalidEncoding { ordinal: u8 },
     #[error("PMF1 field {ordinal} exceeds a V1 bound")]
-    BoundsExceeded {
-        /// Outermost PMF1 field, or 28 for the document.
-        ordinal: u8,
-    },
-    /// A well-typed value is outside its allowed value, grammar, range,
-    /// order, or cross-field relation.
+    BoundsExceeded { ordinal: u8 },
     #[error("invalid PMF1 field {ordinal}")]
-    InvalidField {
-        /// Outermost PMF1 field.
-        ordinal: u8,
-    },
-    /// Field 1 names a PMF1 version other than 1.
+    InvalidField { ordinal: u8 },
     #[error("unsupported PMF1 version")]
     UnsupportedVersion,
-    /// The PMF1-derived member list first differs from the verified closure
-    /// at `index`, or one list is a strict prefix of the other.
     #[error("PMF1 closure differs from the release bundle at member {index}")]
-    ClosureMismatch {
-        /// Index into the PMF1-derived non-`pmf1` member list.
-        index: usize,
-    },
-    /// A recomputed inner BLAKE3 digest differs from its descriptor.
+    ClosureMismatch { index: usize },
     #[error("PMF1 field {ordinal} artifact digest differs from its bytes")]
-    ArtifactDigestMismatch {
-        /// Outermost PMF1 field holding the descriptor.
-        ordinal: u8,
-    },
-    /// Field 25 differs from the recomputed unsigned manifest digest.
+    ArtifactDigestMismatch { ordinal: u8 },
     #[error("PMF1 unsigned manifest digest differs")]
     UnsignedManifestDigestMismatch,
-    /// Field 27 differs from the recomputed release digest.
     #[error("PMF1 release digest differs")]
     ReleaseDigestMismatch,
 }
@@ -175,17 +116,12 @@ impl StrictCborError for PluginManifestErrorV1 {
     }
 }
 
-/// One ADR-102 member role carried by an `ArtifactDescriptorV1`.
 struct Role {
-    /// Exact OCI member annotation, or its prefix when `suffixed`.
     annotation: &'static str,
-    /// Whether the annotation ends in the lowercase SHA-256 hex.
     suffixed: bool,
     media_type: &'static str,
     max_bytes: u64,
-    /// Inner BLAKE3 domain, including its terminal NUL.
     domain: &'static [u8],
-    /// ADR-102 layer rank.
     rank: u8,
 }
 
@@ -238,7 +174,6 @@ static LICENCE: Role = Role {
     rank: 6,
 };
 
-/// One decoded dual-digest `ArtifactDescriptorV1`.
 #[derive(Clone, Copy)]
 struct Artifact {
     ordinal: u8,
@@ -249,13 +184,10 @@ struct Artifact {
 }
 
 impl Artifact {
-    /// The ADR-102 `sha256:<hex>` digest of the described blob.
     fn oci_digest(&self) -> String {
         format!("sha256:{}", lower_hex(&self.sha256))
     }
 
-    /// Whether `member` has this descriptor's annotation, media type, size,
-    /// and digest.
     fn matches(&self, member: &BundleMemberV1) -> bool {
         let annotation = if self.role.suffixed {
             format!("{}{}", self.role.annotation, lower_hex(&self.sha256))
@@ -279,17 +211,14 @@ impl Artifact {
     }
 }
 
-/// One decoded `SchemaDescriptorV1`.
 struct Schema {
     id: u64,
     artifact: Artifact,
 }
 
-/// One decoded `CapabilityDescriptorV1` borrowing its texts from PMF1.
 struct Capability<'a> {
     key: CapabilityKey<'a>,
     required: bool,
-    /// `max_calls`, `max_request_bytes`, `max_response_bytes`.
     limits: [u64; 3],
 }
 
@@ -311,24 +240,19 @@ impl Capability<'_> {
     }
 }
 
-/// Fields 21-27 of a decoded PMF1.
 struct SignedFields {
     owner: OwnerIdV1,
     not_before: i64,
     not_after: i64,
     previous: Option<Digest>,
-    /// Offset just after field 24.
     unsigned_end: usize,
     manifest_digest: Digest,
     role: u64,
     epoch: u64,
-    /// Field 26's 64-byte signature. It is reachable only through the
-    /// signature verification module, never through a projection.
     signature: [u8; 64],
     release_digest: Digest,
 }
 
-/// A PMF1 V1 that passed pass 1 decoding.
 struct Pmf1<'a> {
     plugin_id: &'a str,
     abi: PluginAbiRequirementV1,
@@ -344,30 +268,24 @@ struct Pmf1<'a> {
     signed: SignedFields,
 }
 
-/// Decode, bind, and project the `pmf1` member of one verified closure.
 pub(crate) fn project_verified_bundle(
     bundle: &VerifiedReleaseBundleV1,
 ) -> Result<ValidatedPluginManifestProjectionV1, PluginManifestErrorV1> {
     validate_bundle(bundle).map(release_projection)
 }
 
-/// Run the same validation and keep the execution requirements instead.
 pub(crate) fn project_execution(
     bundle: &VerifiedReleaseBundleV1,
 ) -> Result<PluginExecutionProjectionV1, PluginManifestErrorV1> {
     validate_bundle(bundle).map(execution_projection)
 }
 
-/// One PMF1 that passed every phase, with the values both projections bind.
 struct ValidatedPmf1<'a> {
     pmf1: Pmf1<'a>,
-    /// The PMF1-derived member list `E` in ADR-102 layer order.
     expected: Vec<Positioned>,
-    /// Unkeyed BLAKE3-256 of the complete PMF1 bytes.
     pmf1_digest: Digest,
 }
 
-/// Every phase of one verified closure, in ADR-061 revision 3 order.
 fn validate_bundle(
     bundle: &VerifiedReleaseBundleV1,
 ) -> Result<ValidatedPmf1<'_>, PluginManifestErrorV1> {
@@ -385,7 +303,6 @@ fn validate_bundle(
     })
 }
 
-/// The ADR-103 release projection of one validated PMF1.
 fn release_projection(validated: ValidatedPmf1<'_>) -> ValidatedPluginManifestProjectionV1 {
     let ValidatedPmf1 {
         pmf1,
@@ -413,7 +330,6 @@ fn release_projection(validated: ValidatedPmf1<'_>) -> ValidatedPluginManifestPr
     }
 }
 
-/// The execution projection of one validated PMF1.
 fn execution_projection(validated: ValidatedPmf1<'_>) -> PluginExecutionProjectionV1 {
     let pmf1 = validated.pmf1;
     PluginExecutionProjectionV1 {
@@ -430,13 +346,10 @@ fn execution_projection(validated: ValidatedPmf1<'_>) -> PluginExecutionProjecti
     }
 }
 
-/// The ADR-061 ID grammar: `[a-z0-9][a-z0-9._/-]*`, 1-128 bytes.
 pub(crate) fn valid_id_text(value: &str) -> bool {
     pos_core::community_lifecycle::is_valid_community_id_v1(value)
 }
 
-/// `<version core>[-<pre-release>]` from Semantic Versioning 2.0.0, without
-/// build metadata.
 fn valid_semver(value: &str) -> bool {
     let (core, pre_release) = value
         .split_once('-')
@@ -505,7 +418,6 @@ fn id_text<'a>(reader: &mut Pmf1Reader<'a>) -> Result<&'a str, PluginManifestErr
     Ok(value)
 }
 
-/// Non-empty UTF-8 without a C0 or C1 control code point.
 fn label<'a>(reader: &mut Pmf1Reader<'a>, max: usize) -> Result<&'a str, PluginManifestErrorV1> {
     let value = reader.text(max)?;
     let valid = !value.is_empty() && !value.chars().any(char::is_control);
@@ -513,7 +425,6 @@ fn label<'a>(reader: &mut Pmf1Reader<'a>, max: usize) -> Result<&'a str, PluginM
     Ok(value)
 }
 
-/// Read an array of at most `max` items strictly increasing by `key`.
 fn read_increasing<'a, T, K: Ord>(
     reader: &mut Pmf1Reader<'a>,
     max: usize,
@@ -557,7 +468,6 @@ fn read_artifact(
     })
 }
 
-/// Fields 0-1 and the outer array header (pass 1a).
 fn read_header(reader: &mut Pmf1Reader<'_>) -> Result<(), PluginManifestErrorV1> {
     reader.at(DOCUMENT);
     let (major, count) = reader.head()?;
@@ -577,7 +487,6 @@ fn read_header(reader: &mut Pmf1Reader<'_>) -> Result<(), PluginManifestErrorV1>
     Ok(())
 }
 
-/// Fields 2-8: Plugin ID, release, world, and ABI requirements.
 fn read_compatibility<'a>(
     reader: &mut Pmf1Reader<'a>,
 ) -> Result<(&'a str, PluginAbiRequirementV1), PluginManifestErrorV1> {
@@ -605,7 +514,6 @@ fn read_compatibility<'a>(
     Ok((plugin_id, abi))
 }
 
-/// An unsigned `u16` ABI value in `minimum..=maximum`, else `InvalidField`.
 fn abi_u16_in(
     reader: &mut Pmf1Reader<'_>,
     minimum: u16,
@@ -629,7 +537,6 @@ fn read_schema(reader: &mut Pmf1Reader<'_>) -> Result<Schema, PluginManifestErro
     Ok(Schema { id, artifact })
 }
 
-/// Fields 11-13 in traversal order.
 fn read_schemas(reader: &mut Pmf1Reader<'_>) -> Result<Vec<Schema>, PluginManifestErrorV1> {
     reader.at(11);
     let mut schemas = read_increasing(reader, MAX_LIST, read_schema, |schema| schema.id)?;
@@ -666,7 +573,6 @@ fn read_capability<'a>(
     })
 }
 
-/// Fields 14-16: capabilities, deterministic budget, and migrations.
 fn read_execution_bounds<'a>(
     reader: &mut Pmf1Reader<'a>,
 ) -> Result<ExecutionBounds<'a>, PluginManifestErrorV1> {
@@ -681,7 +587,6 @@ fn read_execution_bounds<'a>(
     Ok((capabilities, budget))
 }
 
-/// Field 15: one `DeterministicBudgetV1` within its PMF1 V1 member bounds.
 fn read_budget(
     reader: &mut Pmf1Reader<'_>,
 ) -> Result<DeterministicBudgetV1, PluginManifestErrorV1> {
@@ -725,7 +630,6 @@ fn read_dependency<'a>(
     Ok((id, release_digest))
 }
 
-/// Fields 17-20: dependencies, provenance, SBOM, and licences.
 fn read_supply_chain(reader: &mut Pmf1Reader<'_>) -> Result<SupplyChain, PluginManifestErrorV1> {
     reader.at(17);
     let dependencies = read_increasing(reader, MAX_LIST, read_dependency, |entry| entry.0)?;
@@ -745,7 +649,6 @@ fn read_supply_chain(reader: &mut Pmf1Reader<'_>) -> Result<SupplyChain, PluginM
     Ok((dependency_digests, [provenance, sbom], licences))
 }
 
-/// Fields 21-27 and the end of the document.
 fn read_signed_fields(reader: &mut Pmf1Reader<'_>) -> Result<SignedFields, PluginManifestErrorV1> {
     reader.at(21);
     let invalid_owner = PluginManifestErrorV1::InvalidField {
@@ -787,7 +690,6 @@ fn read_signed_fields(reader: &mut Pmf1Reader<'_>) -> Result<SignedFields, Plugi
     })
 }
 
-/// Phase 1 passes 1a and 1b: every field and intra-field rule in order.
 fn decode(bytes: &[u8]) -> Result<Pmf1<'_>, PluginManifestErrorV1> {
     if bytes.len() > MAX_PMF1_BYTES {
         return Err(PluginManifestErrorV1::BoundsExceeded { ordinal: DOCUMENT });
@@ -819,7 +721,6 @@ fn decode(bytes: &[u8]) -> Result<Pmf1<'_>, PluginManifestErrorV1> {
     })
 }
 
-/// Phase 1 pass 2: cross-field relations in ordinal order 11-13, 17, 24.
 fn check_relations(pmf1: &Pmf1<'_>) -> Result<(), PluginManifestErrorV1> {
     let mut ids = BTreeSet::new();
     let mut digests = BTreeSet::new();
@@ -840,7 +741,6 @@ fn check_relations(pmf1: &Pmf1<'_>) -> Result<(), PluginManifestErrorV1> {
     Ok(())
 }
 
-/// Every artifact descriptor in PMF1 order: 9, 10, 11-13, 18, 19, 20.
 fn field_order(pmf1: &Pmf1<'_>) -> Vec<Artifact> {
     let mut artifacts = vec![pmf1.component, pmf1.wit];
     artifacts.extend(pmf1.schemas.iter().map(|schema| schema.artifact));
@@ -849,15 +749,12 @@ fn field_order(pmf1: &Pmf1<'_>) -> Vec<Artifact> {
     artifacts
 }
 
-/// The PMF1-derived member list `E` in ADR-102 layer order: role rank, then
-/// digest order for repeated roles.
 fn closure_order(artifacts: &[Artifact]) -> Vec<Positioned> {
     let mut expected = artifacts.iter().copied().enumerate().collect::<Vec<_>>();
     expected.sort_by_key(|(_, artifact)| (artifact.role.rank, artifact.sha256));
     expected
 }
 
-/// Phase 2: `E` equals the non-`pmf1` members.
 fn check_closure(
     expected: &[Positioned],
     members: &[BundleMemberV1],
@@ -876,7 +773,6 @@ fn check_closure(
     }
 }
 
-/// `BLAKE3(domain || u64be(len) || bytes)`.
 fn role_digest(domain: &[u8], bytes: &[u8]) -> Digest {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
@@ -885,18 +781,11 @@ fn role_digest(domain: &[u8], bytes: &[u8]) -> Digest {
     *hasher.finalize().as_bytes()
 }
 
-/// The inner BLAKE3 digest of Component bytes: `BLAKE3("PiglorOS.Plugin.Component.v1\0" ||
-/// u64be(length) || bytes)` (ADR-061 revision 3, "Hash bytes and domain separation").
-///
-/// It is the digest PMF1 field 9 records for the `component` layer, computed from the bytes
-/// alone, so a caller can check the exact bytes it hands out.
 #[must_use]
 pub fn component_digest_v1(bytes: &[u8]) -> [u8; 32] {
     role_digest(COMPONENT.domain, bytes)
 }
 
-/// Phase 3: every inner BLAKE3 digest; the first mismatch in PMF1 field and
-/// position order is reported. Phase 2 proved `E` equal to the layers.
 fn check_inner_digests(
     expected: &[Positioned],
     bundle: &VerifiedReleaseBundleV1,
@@ -914,9 +803,6 @@ fn check_inner_digests(
         })
 }
 
-/// Field 25: `BLAKE3(manifest domain || u64be(len) || unsigned)` where
-/// `unsigned` is the concatenation of `parts`, the canonical 25-element array
-/// of fields 0-24.
 fn unsigned_manifest_digest(parts: &[&[u8]]) -> Digest {
     let length = parts.iter().fold(0, |total, part| total + part.len());
     let mut hasher = blake3::Hasher::new();
@@ -928,8 +814,6 @@ fn unsigned_manifest_digest(parts: &[&[u8]]) -> Digest {
     *hasher.finalize().as_bytes()
 }
 
-/// Field 27: `BLAKE3(release domain || unsigned digest || component BLAKE3 ||
-/// WIT BLAKE3)`.
 fn release_digest(unsigned: &Digest, component: &Digest, wit: &Digest) -> Digest {
     let mut hasher = blake3::Hasher::new();
     hasher.update(RELEASE_DOMAIN);
@@ -939,7 +823,6 @@ fn release_digest(unsigned: &Digest, component: &Digest, wit: &Digest) -> Digest
     *hasher.finalize().as_bytes()
 }
 
-/// Phase 4: field 25, then field 27.
 fn check_signed_digests(bytes: &[u8], pmf1: &Pmf1<'_>) -> Result<(), PluginManifestErrorV1> {
     let end = pmf1.signed.unsigned_end;
     let unsigned = unsigned_manifest_digest(&[&UNSIGNED_HEAD, &bytes[UNSIGNED_HEAD.len()..end]]);
