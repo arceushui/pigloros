@@ -134,9 +134,7 @@ pub fn release_retired_roots_in(directory: &Path) {
 
 /// Close every native connection a test process parked instead of retaining
 /// until exit, for test processes only.
-pub fn reclaim_retained_connections_for_test() {
-    crate::sqlite::owner_store_binding::reclaim_retained_connections();
-}
+pub use crate::sqlite::owner_store_binding::reclaim_retained_connections as reclaim_retained_connections_for_test;
 
 /// One admitted place in the retirement slot, given back when the guard drops.
 struct SlotReservationV1 {
