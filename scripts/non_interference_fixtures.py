@@ -44,7 +44,7 @@ EXECUTED_ROWS_FILE = HERE / "non_interference_executed_rows.json"
 
 # (matrix letter, serde name, #181 code)
 VARIANTS = (("S", "success", 0), ("D", "denial", 1), ("W", "warm_cache", 2), ("C", "cold_cache", 3))
-EXECUTABLE_MODES = (("L", "local"), ("R", "replay"), ("F", "fork"))
+EXECUTABLE_MODES = (("L", "local"), ("A", "air_gapped"), ("R", "replay"), ("F", "fork"))
 NORMALIZATION_VERSION = 1
 MAX_SURFACE_BYTES = 1024 * 1024
 
@@ -194,13 +194,13 @@ def result_digest(
 
 
 def executed_rows() -> tuple[str, ...]:
-    """The rows whose verifier-accepted L, R and F cases may be flipped."""
+    """The rows whose verifier-accepted L, A, R and F cases may be flipped."""
     declared = json.loads(EXECUTED_ROWS_FILE.read_text(encoding="utf-8"))
     rows = declared.get("rows")
     if not isinstance(rows, list) or not all(isinstance(row, str) for row in rows):
         raise SystemExit(f"{EXECUTED_ROWS_FILE.name} declares no row list")
     if declared.get("modes") != [letter for letter, _ in EXECUTABLE_MODES]:
-        raise SystemExit(f"{EXECUTED_ROWS_FILE.name} declares other modes than L, R and F")
+        raise SystemExit(f"{EXECUTED_ROWS_FILE.name} declares other modes than L, A, R and F")
     return tuple(rows)
 
 
