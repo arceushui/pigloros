@@ -96,6 +96,7 @@ pub struct CounterfactualQuotaV1 {
     windows: BTreeMap<Ulid, (Instant, u32)>,
     claims: BTreeMap<Ulid, OpenClaim>,
     corrupt: BTreeSet<Ulid>,
+    stray: BTreeSet<Ulid>,
 }
 
 impl CounterfactualQuotaV1 {
@@ -108,6 +109,7 @@ impl CounterfactualQuotaV1 {
             windows: BTreeMap::new(),
             claims: BTreeMap::new(),
             corrupt: BTreeSet::new(),
+            stray: BTreeSet::new(),
         }
     }
 
@@ -216,6 +218,13 @@ impl CounterfactualQuotaV1 {
         !self.claims.contains_key(&claim_event_id) && self.corrupt.insert(claim_event_id)
     }
 
+    /// Record a host-Timeline Event that is no claim and no first marker; it takes one slot.
+    ///
+    /// False and no change for a known id.
+    pub fn restore_stray(&mut self, event_id: Ulid) -> bool {
+        self.stray.insert(event_id)
+    }
+
     /// Record that one member of a claim wrote its result; a repeat changes nothing.
     pub fn member_ended(&mut self, claim_event_id: Ulid, member: u8) {
         if let Some(claim) = self.claims.get_mut(&claim_event_id) {
@@ -274,7 +283,8 @@ impl CounterfactualQuotaV1 {
     }
 
     fn check_host_ceiling(&self) -> Result<(), QuotaRefusalV1> {
-        if self.claims.len() + self.corrupt.len() >= self.limits.requests {
+        let claims = self.claims.len() + self.corrupt.len();
+        if 2 * (claims + 1) + self.stray.len() > 2 * self.limits.requests {
             return Err(QuotaRefusalV1::HostCeiling);
         }
         Ok(())

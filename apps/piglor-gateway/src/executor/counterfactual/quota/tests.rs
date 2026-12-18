@@ -511,3 +511,72 @@ fn an_existing_actor_root_skips_the_root_ceiling() {
     );
     assert_eq!(result, Ok(()));
 }
+
+fn with_strays(claims: usize, strays: usize) -> CounterfactualQuotaV1 {
+    let mut ledger = CounterfactualQuotaV1::new(limits(2, 3, 4));
+    for index in 0..claims {
+        ledger.restore_corrupt(Ulid::from(u128::try_from(index + 1).unwrap_or(0)));
+    }
+    for index in 0..strays {
+        ledger.restore_stray(Ulid::from(u128::try_from(index + 100).unwrap_or(0)));
+    }
+    ledger
+}
+
+#[test]
+fn strays_take_one_slot_each_of_the_two_per_claim() {
+    assert_eq!(with_strays(3, 0).check_host_ceiling(), Ok(()));
+    assert_eq!(
+        with_strays(4, 0).check_host_ceiling(),
+        Err(QuotaRefusalV1::HostCeiling)
+    );
+    assert_eq!(
+        with_strays(3, 1).check_host_ceiling(),
+        Err(QuotaRefusalV1::HostCeiling)
+    );
+    assert_eq!(with_strays(2, 2).check_host_ceiling(), Ok(()));
+    assert_eq!(
+        with_strays(2, 3).check_host_ceiling(),
+        Err(QuotaRefusalV1::HostCeiling)
+    );
+    assert_eq!(with_strays(0, 6).check_host_ceiling(), Ok(()));
+    assert_eq!(
+        with_strays(0, 7).check_host_ceiling(),
+        Err(QuotaRefusalV1::HostCeiling)
+    );
+}
+
+#[test]
+fn a_known_stray_id_is_a_no_op() {
+    let mut ledger = with_strays(1, 1);
+    let before = ledger.clone();
+    assert!(!ledger.restore_stray(Ulid::from(100_u128)));
+    assert_eq!(ledger, before);
+    assert!(ledger.restore_stray(Ulid::from(7_u128)));
+    assert_ne!(ledger, before);
+}
+
+#[test]
+fn a_stray_changes_no_running_or_actor_root_answer() {
+    let now = Instant::now();
+    let mut ledger = CounterfactualQuotaV1::new(limits(2, 1, 100));
+    ledger.restore_stray(Ulid::from(1_u128));
+    assert_eq!(commit(&ledger, 1, 2, now), Ok(()));
+    assert_eq!(commit(&ledger, 2, ROOMY, now), Err(QuotaRefusalV1::Running));
+    assert_eq!(commit(&ledger, 1, 1, now), Err(QuotaRefusalV1::ActorRoot));
+}
+
+#[test]
+fn check_commit_answers_the_host_ceiling_between_running_and_the_root() {
+    let now = Instant::now();
+    let ledger = with_strays(2, 2);
+    let full = with_strays(2, 3);
+    assert_eq!(commit(&ledger, 1, ROOMY, now), Ok(()));
+    assert_eq!(
+        commit(&full, 1, ROOMY, now),
+        Err(QuotaRefusalV1::HostCeiling)
+    );
+    let result = full.check_commit(ulid(PRINCIPAL), ulid(ACTOR), 1, 0, now, || false);
+    assert_eq!(result, Err(QuotaRefusalV1::HostCeiling));
+    assert_eq!(commit(&full, 4, ROOMY, now), Err(QuotaRefusalV1::Running));
+}
