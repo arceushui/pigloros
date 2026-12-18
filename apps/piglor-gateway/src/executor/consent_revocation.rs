@@ -5,9 +5,9 @@ use super::revocation_command::{
     refusal_to_core, request_of, revocation_draft, unjournaled, RevocationAppend,
 };
 use super::{
-    await_command_result, host_command_rejected, host_error_to_core, send_store_result,
-    CommandLifecycle, ExecutorState, ExecutorStore, StoreExecutor, StoreExecutorError,
-    WorkerCommandV1, CONSENT_REVOCATION_ALREADY_RECORDED as ALREADY_RECORDED,
+    await_command_result, host_error_to_core, send_store_result, CommandLifecycle, ExecutorState,
+    ExecutorStore, StoreExecutor, StoreExecutorError, WorkerCommandV1,
+    CONSENT_REVOCATION_ALREADY_RECORDED as ALREADY_RECORDED,
 };
 use crate::authorization::ExclusiveFence;
 use crate::consent_read::history_entries;
@@ -327,11 +327,14 @@ pub(super) fn journaled_revocation(
         .origin()
         .generation()
         .ok_or_else(unjournaled)?;
-    let ExecutorStore::Host(host, _) = store else {
-        return Err(unjournaled());
-    };
-    journal_of(host).map_err(|_| unjournaled())?;
-    run_on_host(host, append, generation)
+    match store {
+        ExecutorStore::Host(host, _) => {
+            journal_of(host).map_err(|_| unjournaled())?;
+            run_on_host(host, append, generation)
+        }
+        #[cfg(test)]
+        ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => Err(unjournaled()),
+    }
 }
 
 fn recover(
@@ -358,7 +361,10 @@ impl WorkerCommandV1 for RecoverConsentRevocationCommand {
         let Self { authority, reply } = *self;
         let recovered = match &mut state.store {
             ExecutorStore::Host(host, _) => recover(host, &authority),
-            ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => Err(host_command_rejected()),
+            #[cfg(test)]
+            ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => {
+                Err(super::host_command_rejected())
+            }
         };
         send_store_result(reply, recovered);
     }

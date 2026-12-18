@@ -34,7 +34,7 @@ pub(super) struct RevocationAppend<'a> {
     pub(super) permit: ConsentAppendPermit,
     pub(super) cleanup_scope: AppendDedupScope,
     pub(super) authority: &'a ConsentAuthority,
-    #[cfg(all(target_os = "linux", test))]
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
     pub(super) reservation: &'a RefCell<ConsentRevocationReservation>,
 }
 
@@ -90,6 +90,8 @@ pub(super) const fn authority_error(error: StoreAuthorityError) -> ConsentAuthor
 pub(super) fn refusal_to_core(refusal: Refusal) -> CoreError {
     match refusal {
         Refusal::Authority(error) => CoreError::ConsentAuthority(authority_error(error)),
+        Refusal::RetryBoundExhausted => CoreError::StoreBusy,
+        Refusal::ContainmentUnavailable => CoreError::ErasureContainmentUnavailable,
         other => CoreError::Storage(other.to_string()),
     }
 }
@@ -253,9 +255,9 @@ pub(super) fn revoke_on_store(
     append: &RevocationAppend<'_>,
 ) -> Result<Event, CoreError> {
     if append.authority.origin().generation().is_some() {
-        #[cfg(all(target_os = "linux", test))]
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
         return super::consent_revocation::journaled_revocation(store, append);
-        #[cfg(not(all(target_os = "linux", test)))]
+        #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
         return Err(unjournaled());
     }
     unshared_revocation(store, append)
@@ -347,7 +349,7 @@ impl WorkerCommandV1 for RevokeConsentCommand {
                 permit,
                 cleanup_scope,
                 authority: &authority,
-                #[cfg(all(target_os = "linux", test))]
+                #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
                 reservation: &reservation,
             },
         );

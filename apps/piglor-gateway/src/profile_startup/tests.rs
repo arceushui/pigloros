@@ -1,0 +1,316 @@
+use super::*;
+use crate::consent_read::fixtures::{grant_payload, new_ledger, policy, signer, Signer, OWNER};
+use crate::profile_authority::leased_consent_authority;
+use pos_core::{
+    ConsentAuthorityOriginV1, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, EntityId,
+    ErasureRecoveryLimitsV1, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+};
+use pos_store::{
+    sqlite::{
+        consent_revocation_types::{ConsentRevocationPublishedStateV1, ConsentRevocationRequestV1},
+        SqliteStore,
+    },
+    StoreConfig,
+};
+
+type Check = Result<(), Box<dyn std::error::Error>>;
+
+const GATEWAY: &str = "gateway-signer";
+const LEASE: u32 = 3;
+
+struct World {
+    path: String,
+    _directory: tempfile::TempDir,
+    timeline: TimelineId,
+    subject: EntityId,
+    grantee: EntityId,
+    gateway: Signer,
+}
+
+fn generation(value: u32) -> Result<ConsentLeaseGenerationV1, &'static str> {
+    ConsentLeaseGenerationV1::new(u64::from(value)).ok_or("a lease generation is never zero")
+}
+
+fn world() -> Result<World, Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory
+        .path()
+        .join("startup.sqlite")
+        .to_str()
+        .ok_or("path")?
+        .to_owned();
+    let store = SqliteStore::open(&path)?;
+    store.plant_consent_lease_generation_for_test(LEASE)?;
+    let (owner, gateway) = (signer(OWNER, 1), signer(GATEWAY, 1));
+    let mut ledger = new_ledger(store, &[&owner, &gateway])?;
+    let (subject, grantee) = (EntityId::new(), EntityId::new());
+    let payload = grant_payload(policy(subject, grantee, 1))?;
+    ledger.append(&owner, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
+    Ok(World {
+        path,
+        _directory: directory,
+        timeline: ledger.timeline,
+        subject,
+        grantee,
+        gateway,
+    })
+}
+
+impl World {
+    fn host(&self) -> Result<ErasureExecutionHostV1, Box<dyn std::error::Error>> {
+        Ok(ErasureExecutionHostV1::open_verified_empty(
+            StoreConfig::Sqlite {
+                path: self.path.clone(),
+            },
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        )?)
+    }
+
+    fn plant_pending(&self, host: &mut ErasureExecutionHostV1) -> Check {
+        let request = ConsentRevocationRequestV1 {
+            timeline: self.timeline,
+            subject_id: self.subject,
+            grantee_id: self.grantee,
+            grant_seq: 1,
+        };
+        host.command_sender()?
+            .consent_revocation_journal()?
+            .ok_or("the host has no journal")?
+            .begin_intent(
+                &request,
+                generation(LEASE)?,
+                ConsentRevocationPublishedStateV1::Active,
+                &mut |_| {},
+            )?;
+        Ok(())
+    }
+
+    fn inputs(&self, authority: ConsentAuthority) -> ProfileStartupInputsV1 {
+        ProfileStartupInputsV1 {
+            signer: self.gateway.revocation_signer(),
+            authority,
+            authorization: Arc::new(crate::authorization::test_authorization_for(EntityId::new())),
+        }
+    }
+
+    fn count(&self, sql: &str) -> Result<i64, Box<dyn std::error::Error>> {
+        let connection = rusqlite::Connection::open(&self.path)?;
+        Ok(connection.query_row(sql, [], |row| row.get(0))?)
+    }
+}
+
+async fn start(
+    world: &World,
+    host: ErasureExecutionHostV1,
+    authority: ConsentAuthority,
+) -> Result<Gateway, ProfileStartupErrorV1> {
+    start_profile_gateway(host, world.inputs(authority), |authority| {
+        Ok(PluginRegistry::new().with_consent_authority(authority))
+    })
+    .await
+}
+
+const REVOKED: &str = "SELECT count(*) FROM events WHERE event_type = 'consent.revoked.v1'";
+const COMMITTED_ROWS: &str = "SELECT count(*) FROM consent_revocation_journal WHERE state = 2";
+
+async fn refusal(
+    world: &World,
+    host: ErasureExecutionHostV1,
+    authority: ConsentAuthority,
+) -> Option<ProfileStartupErrorV1> {
+    start(world, host, authority).await.err()
+}
+
+#[tokio::test]
+async fn startup_redrives_the_pending_revocation_and_closes_the_store() -> Check {
+    let world = world()?;
+    let mut host = world.host()?;
+    world.plant_pending(&mut host)?;
+    let authority = leased_consent_authority(generation(LEASE)?);
+    let gateway = start(&world, host, authority.clone()).await?;
+    gateway.shutdown().await?;
+    drop(gateway);
+    assert_eq!(world.count(REVOKED)?, 1);
+    assert_eq!(world.count(COMMITTED_ROWS)?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_over_an_empty_journal_writes_nothing() -> Check {
+    let world = world()?;
+    let authority = leased_consent_authority(generation(LEASE)?);
+    let gateway = start(&world, world.host()?, authority).await?;
+    gateway.shutdown().await?;
+    drop(gateway);
+    assert_eq!(world.count(REVOKED)?, 0);
+    assert_eq!(world.count(COMMITTED_ROWS)?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_host_without_reconciled_fence_rows_does_not_start() -> Check {
+    let world = world()?;
+    let host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    let authority = leased_consent_authority(generation(LEASE)?);
+    let started = refusal(&world, host, authority).await;
+    assert!(matches!(
+        started,
+        Some(ProfileStartupErrorV1::HostNotReconciled)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_authority_that_is_not_serving_and_leased_does_not_start() -> Check {
+    let world = world()?;
+    let quarantined = leased_consent_authority(generation(LEASE)?);
+    quarantined.quarantine(ConsentQuarantineCauseV1::Unknown);
+    let refused = refusal(&world, world.host()?, quarantined).await;
+    assert!(matches!(refused, Some(ProfileStartupErrorV1::Authority(_))));
+    let unshared = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let refused = refusal(&world, world.host()?, unshared).await;
+    assert!(matches!(
+        refused,
+        Some(ProfileStartupErrorV1::Binding(
+            LeasedAuthorityBindingErrorV1::NotLeased
+        ))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_registry_that_cannot_be_built_stops_the_startup() -> Check {
+    let world = world()?;
+    let authority = leased_consent_authority(generation(LEASE)?);
+    let refused = start_profile_gateway(world.host()?, world.inputs(authority), |_| {
+        Err(pos_runtime::RuntimeError::UnknownEventType("x".to_owned()))
+    })
+    .await
+    .err();
+    assert!(matches!(
+        refused,
+        Some(ProfileStartupErrorV1::Construction(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fenced_lease_fails_the_recovery_and_quarantines_the_authority() -> Check {
+    let world = world()?;
+    let mut host = world.host()?;
+    world.plant_pending(&mut host)?;
+    let authority = leased_consent_authority(generation(LEASE - 1)?);
+    let refused = refusal(&world, host, authority.clone()).await;
+    assert!(matches!(refused, Some(ProfileStartupErrorV1::Recovery(_))));
+    assert!(matches!(
+        authority.state(),
+        pos_core::ConsentAuthorityStateV1::Quarantined(_)
+    ));
+    assert_eq!(world.count(REVOKED)?, 0);
+    Ok(())
+}
+
+#[test]
+fn every_startup_refusal_has_a_fixed_text() {
+    assert_eq!(
+        ProfileStartupErrorV1::HostNotReconciled.to_string(),
+        "the erasure host is not ready with reconciled fence rows"
+    );
+    assert_eq!(
+        ProfileStartupErrorV1::Recovery(GatewayError::StoreExecutorUnhealthy).to_string(),
+        format!(
+            "consent revocation recovery failed: {}",
+            GatewayError::StoreExecutorUnhealthy
+        )
+    );
+}
+
+mod composed {
+    use super::*;
+    use pos_core::{GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1};
+    use pos_runtime::ErasureCoordinatorCompositionV1;
+    use pos_store::{
+        owner_store_binding::OwnerStoreContextV1,
+        owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1},
+        owner_store_installation::install_owner_store_namespace_v1,
+        sqlite::qualified_host_store::QualifiedHostStoreV1,
+    };
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
+
+    const MAIN: &str = "store.db";
+
+    struct Release(PathBuf);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            release_retired_roots_in(&self.0);
+        }
+    }
+
+    fn installed_directory() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let path = directory.path().join(MAIN);
+        let profile = GatewayModeProfileRefV1::try_new("profile-startup-test", [9; 32])?;
+        SqliteStore::open(path.to_str().ok_or("path")?)?
+            .bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        install_owner_store_namespace_v1(directory.path(), MAIN)?;
+        Ok(directory)
+    }
+
+    async fn composed_gateway(directory: &Path) -> Result<Gateway, Box<dyn std::error::Error>> {
+        let composed = OwnerStoreRootGuardV1::lock_leased(directory, MAIN)?
+            .open(Arc::new(OwnerStoreContextV1::default()))?;
+        let generation = composed.generation.ok_or("no lease generation")?;
+        let host = ErasureExecutionHostV1::open_qualified_with_authority(
+            QualifiedHostStoreV1::new(composed.store, |_| {}),
+            &ErasureCoordinatorCompositionV1::closed(),
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        )?;
+        let inputs = ProfileStartupInputsV1 {
+            signer: signer(GATEWAY, 1).revocation_signer(),
+            authority: leased_consent_authority(generation),
+            authorization: Arc::new(crate::authorization::test_authorization_for(EntityId::new())),
+        };
+        Ok(start_profile_gateway(host, inputs, |authority| {
+            Ok(PluginRegistry::new().with_consent_authority(authority))
+        })
+        .await?)
+    }
+
+    #[tokio::test]
+    async fn a_clean_shutdown_ends_the_view_with_one_managed_close() -> Check {
+        let directory = installed_directory()?;
+        let _release = Release(directory.path().to_owned());
+        let gateway = composed_gateway(directory.path()).await?;
+        gateway.shutdown().await?;
+        drop(gateway);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_managed_close_fails_the_shutdown() -> Check {
+        let directory = installed_directory()?;
+        let _release = Release(directory.path().to_owned());
+        let gateway = composed_gateway(directory.path()).await?;
+        let wal = directory.path().join(format!("{MAIN}-wal"));
+        std::fs::rename(&wal, directory.path().join("moved"))?;
+        std::fs::File::create_new(&wal)?;
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o600))?;
+        assert!(gateway.create_timeline("alpha", None).await.is_err());
+        assert!(matches!(
+            gateway.shutdown().await,
+            Err(GatewayError::StoreExecutorUnhealthy)
+        ));
+        drop(gateway);
+        Ok(())
+    }
+}
