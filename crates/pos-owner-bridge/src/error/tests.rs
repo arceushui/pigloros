@@ -1,5 +1,3 @@
-//! The verification-reason mapping and the security-event classification.
-
 use pos_owner_bridge_codec::VerificationReason as Reason;
 
 use crate::{BridgeError, ProtocolCode, RejectedCode, UnavailableCode};
