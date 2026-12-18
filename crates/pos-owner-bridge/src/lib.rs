@@ -1,10 +1,3 @@
-//! The ADR-110 owner bridge: loopback listener, ceremony state machine, owner ports and cleanup.
-//!
-//! This crate is the portable, `forbid(unsafe_code)` core. A platform adapter implements
-//! [`OwnerWebSurface`]; the ADR-091 owner adapter implements the enrollment and unlock ports.
-//! Behind the `test-support` feature, `fake` supplies a scripted page, `FakeSurface` and
-//! deterministic ports so full flows run without a `WebView`.
-
 pub mod authenticator;
 pub mod bridge;
 pub mod ceremony;
