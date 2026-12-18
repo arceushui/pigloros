@@ -1,3 +1,5 @@
+#![cfg(any(test, feature = "test-support"))]
+#![cfg(test)]
 use super::*;
 use crate::consent_read::fixtures::{grant_payload, new_ledger, policy, signer, Signer, OWNER};
 use crate::profile_authority::leased_consent_authority;
