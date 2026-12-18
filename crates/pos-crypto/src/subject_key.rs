@@ -1,21 +1,3 @@
-//! ADR-091 subject owner and key custody: the `SubjectKeyWrapV1` (SKW1)
-//! record, its `WebAuthn`-PRF wrapping key, and the data and consent-bootstrap
-//! subkeys (ADR-097 revision 3, section 1).
-//!
-//! This module is pure cryptography. Randomness, PRF evaluation, durable
-//! storage, registry authorization and destruction belong to the trusted
-//! owner adapter that calls it.
-//!
-//! The root, PRF output, wrapping key and subkeys held by this module are
-//! wiped on drop. The HKDF pseudorandom key and HMAC state inside
-//! `hkdf 0.13.0` are not: that release has no `zeroize` support, and this
-//! crate does not clear them.
-//!
-//! The RP ID grammar reads ADR-091's "strict subset of the `WebAuthn` valid
-//! domain string" with the WHATWG host parser's rule: a last label that is
-//! all decimal digits, or `0x` followed by hexadecimal digits, is an IPv4
-//! number, so the RP ID is an IPv4 literal and is rejected.
-
 use std::fmt;
 
 use pos_core::{EntityId, Hash};
@@ -27,13 +9,9 @@ use crate::key_roles::key_material_digest;
 use crate::strict_cbor::{Reader, StrictCborError};
 use crate::subject_cbor::{self, ROLE, VERSION};
 
-/// The ASCII prefix of every subject key owner (ADR-091).
 pub const SUBJECT_OWNER_PREFIX: &str = "subject:";
-/// The exact byte length of a subject key owner: the prefix and 32 hex digits.
 pub const SUBJECT_OWNER_BYTES: usize = 40;
-/// The longest accepted RP ID, in bytes.
 pub const MAX_SUBJECT_RP_ID_BYTES: usize = 253;
-/// The longest accepted `WebAuthn` credential ID, in bytes.
 pub const MAX_SUBJECT_CREDENTIAL_ID_BYTES: usize = 1024;
 
 const MAGIC: [u8; 4] = *b"SKW1";
@@ -41,48 +19,20 @@ const WRAP_LABEL: &[u8] = b"pigloros.subject.wrap.v1\0";
 const DATA_LABEL: &[u8] = b"pigloros.subject.data.v1\0";
 const BOOTSTRAP_LABEL: &[u8] = b"pigloros.subject.bootstrap.v1\0";
 const HEX: &[u8; 16] = b"0123456789abcdef";
-/// The error ordinal of the whole SKW1 record and its outer framing.
 const DOCUMENT: u8 = 13;
 
-/// A closed `SubjectKeyWrapV1` failure.
-///
-/// `ordinal` is the SKW1 field (0-12): 0 magic, 2 owner, 3 subject, 4 role,
-/// 5 epoch, 6 RP ID, 7 credential ID, 8 PRF input, 9 wrapping salt, 10 subkey
-/// salt, 11 wrap nonce and 12 wrapped root. Ordinal 13 is the whole record.
-/// No variant carries text, bytes, or key material.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum SubjectKeyWrapErrorV1 {
-    /// Truncated, non-shortest, indefinite, or wrongly typed CBOR, a wrong
-    /// array cardinality or fixed byte length, or trailing bytes.
     #[error("invalid SKW1 encoding at field {ordinal}")]
-    InvalidEncoding {
-        /// SKW1 field, or 13 for the record.
-        ordinal: u8,
-    },
-    /// A text or byte string longer than its V1 maximum.
+    InvalidEncoding { ordinal: u8 },
     #[error("SKW1 field {ordinal} exceeds a V1 bound")]
-    BoundsExceeded {
-        /// SKW1 field.
-        ordinal: u8,
-    },
-    /// A well-typed value outside its allowed value or grammar, including a
-    /// wrong magic, a nil subject, an owner that is not the subject's owner,
-    /// a role other than `SubjectDataEncryption`, and epoch zero.
+    BoundsExceeded { ordinal: u8 },
     #[error("invalid SKW1 field {ordinal}")]
-    InvalidField {
-        /// SKW1 field.
-        ordinal: u8,
-    },
-    /// Field 1 names a version other than 1.
+    InvalidField { ordinal: u8 },
     #[error("unsupported SKW1 version")]
     UnsupportedVersion,
-    /// AES-256-GCM authentication of the wrapped root failed; no root is
-    /// released.
     #[error("SKW1 wrapped root failed authentication")]
     AuthenticationFailed,
-    /// HKDF-SHA-256 or AES-256-GCM refused its input lengths. The fixed V1
-    /// lengths make this unreachable; it is reported, never replaced by a
-    /// zero key or tag.
     #[error("SKW1 key derivation or sealing refused its input")]
     PrimitiveRefused,
 }
@@ -97,9 +47,6 @@ impl StrictCborError for SubjectKeyWrapErrorV1 {
     }
 }
 
-/// Derive the dedicated ADR-091 subject key owner: `subject:` followed by the
-/// 32 lowercase hexadecimal digits of the subject's 16 ULID bytes.
-///
 /// # Errors
 /// Returns [`SubjectKeyWrapErrorV1::InvalidField`] at ordinal 3 for the nil
 /// subject.
@@ -112,12 +59,6 @@ pub fn subject_owner_id(subject_id: EntityId) -> Result<String, SubjectKeyWrapEr
     }
 }
 
-/// Parse an exact ADR-091 subject key owner back to its subject.
-///
-/// The owner must be the 40-byte string `subject:` followed by the 32
-/// lowercase hexadecimal digits of a non-nil subject, exactly as
-/// [`subject_owner_id`] spells it.
-///
 /// # Errors
 /// Returns [`SubjectKeyWrapErrorV1::InvalidField`] at ordinal 2 for a wrong
 /// prefix or length, a non-hexadecimal or uppercase digit, or the nil
@@ -132,7 +73,6 @@ pub fn parse_subject_owner_id(owner: &str) -> Result<EntityId, SubjectKeyWrapErr
         .ok_or(SubjectKeyWrapErrorV1::InvalidField { ordinal: 2 })
 }
 
-/// The owner string of non-nil subject bytes.
 pub(crate) fn owner_string(subject: &[u8; 16]) -> String {
     let mut owner = String::with_capacity(SUBJECT_OWNER_BYTES);
     owner.push_str(SUBJECT_OWNER_PREFIX);
@@ -143,16 +83,11 @@ pub(crate) fn owner_string(subject: &[u8; 16]) -> String {
     owner
 }
 
-/// The 32-byte random subject root key for one subject epoch.
-///
-/// The bytes are never observable, cloneable, or printed, and they are wiped
-/// on drop.
 pub struct SubjectRootKeyV1 {
     bytes: Zeroizing<[u8; 32]>,
 }
 
 impl SubjectRootKeyV1 {
-    /// Take ownership of freshly generated root bytes.
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self {
@@ -160,8 +95,6 @@ impl SubjectRootKeyV1 {
         }
     }
 
-    /// The ADR-091 registry fingerprint
-    /// `BLAKE3("pigloros/key-material/v1" || root32)`.
     #[must_use]
     pub fn material_digest(&self) -> Hash {
         key_material_digest(&self.bytes)
@@ -174,16 +107,11 @@ impl fmt::Debug for SubjectRootKeyV1 {
     }
 }
 
-/// The 32-byte `WebAuthn` PRF output that keys one wrap.
-///
-/// The bytes are never observable, cloneable, or printed, and they are wiped
-/// on drop.
 pub struct SubjectPrfOutputV1 {
     bytes: Zeroizing<[u8; 32]>,
 }
 
 impl SubjectPrfOutputV1 {
-    /// Take ownership of a verified PRF result.
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self {
@@ -198,17 +126,13 @@ impl fmt::Debug for SubjectPrfOutputV1 {
     }
 }
 
-/// Which ADR-091 subkey a ciphertext uses (ADR-097 `use` code).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubjectKeyUseV1 {
-    /// `use = 0`: the subject data subkey.
     Data,
-    /// `use = 1`: the consent-bootstrap subkey.
     Bootstrap,
 }
 
 impl SubjectKeyUseV1 {
-    /// The stable wire code.
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -217,7 +141,6 @@ impl SubjectKeyUseV1 {
         }
     }
 
-    /// The use for a wire code, or `None` for an unknown code.
     #[must_use]
     pub const fn from_code(code: u64) -> Option<Self> {
         match code {
@@ -235,10 +158,6 @@ impl SubjectKeyUseV1 {
     }
 }
 
-/// One derived ADR-091 subkey and the exact identity it serves.
-///
-/// The key bytes are never observable, cloneable, or printed, and they are
-/// wiped on drop. Debug output shows only the identity.
 pub struct SubjectSubkeyV1 {
     key: Zeroizing<[u8; 32]>,
     subject_id: EntityId,
@@ -247,19 +166,16 @@ pub struct SubjectSubkeyV1 {
 }
 
 impl SubjectSubkeyV1 {
-    /// The subject this subkey encrypts for.
     #[must_use]
     pub const fn subject_id(&self) -> EntityId {
         self.subject_id
     }
 
-    /// The `SubjectDataEncryption` epoch this subkey belongs to.
     #[must_use]
     pub const fn epoch(&self) -> u64 {
         self.epoch
     }
 
-    /// Whether this is the data or the consent-bootstrap subkey.
     #[must_use]
     pub const fn key_use(&self) -> SubjectKeyUseV1 {
         self.key_use
@@ -281,32 +197,18 @@ impl fmt::Debug for SubjectSubkeyV1 {
     }
 }
 
-/// The public inputs of one wrap. The owner adapter generates the PRF input,
-/// both salts, and the nonce independently from a CSPRNG for every record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectKeyWrapParamsV1 {
-    /// The subject; its owner is derived, never supplied.
     pub subject_id: EntityId,
-    /// The positive `SubjectDataEncryption` epoch.
     pub epoch: u64,
-    /// The exact registration RP ID in the ADR-091 canonical domain form.
     pub rp_id: String,
-    /// The 1-1024-byte `WebAuthn` credential ID.
     pub credential_id: Vec<u8>,
-    /// The exact 32-byte PRF evaluation input.
     pub prf_input: [u8; 32],
-    /// The wrapping-key HKDF salt.
     pub wrap_salt: [u8; 32],
-    /// The data and bootstrap subkey HKDF salt.
     pub subkey_salt: [u8; 32],
-    /// The single-use AES-256-GCM nonce for the wrapped root.
     pub wrap_nonce: [u8; 12],
 }
 
-/// The ADR-091 `SubjectKeyWrapV1` record: a deterministic-CBOR 13-element
-/// array whose last field is the AES-256-GCM-wrapped root and its tag.
-///
-/// Every field is public data; the record holds no key material.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectKeyWrapV1 {
     params: SubjectKeyWrapParamsV1,
@@ -314,8 +216,6 @@ pub struct SubjectKeyWrapV1 {
 }
 
 impl SubjectKeyWrapV1 {
-    /// Wrap `root` under the key derived from `prf`.
-    ///
     /// # Errors
     /// Returns [`SubjectKeyWrapErrorV1::InvalidField`] for a nil subject
     /// (3), epoch zero (5), an RP ID outside the canonical domain grammar (6),
@@ -347,8 +247,6 @@ impl SubjectKeyWrapV1 {
         })
     }
 
-    /// Authenticate and unwrap the root under the key derived from `prf`.
-    ///
     /// # Errors
     /// Returns [`SubjectKeyWrapErrorV1::AuthenticationFailed`] for a wrong
     /// PRF output or any changed field; no root is released.
@@ -375,11 +273,6 @@ impl SubjectKeyWrapV1 {
         })
     }
 
-    /// Derive the data or consent-bootstrap subkey of this wrap's root.
-    ///
-    /// The caller passes the root that [`Self::open`] or enrollment produced
-    /// for this exact record.
-    ///
     /// # Errors
     /// Returns [`SubjectKeyWrapErrorV1::PrimitiveRefused`] if HKDF refuses
     /// the fixed 32-byte output, which it never does.
@@ -403,8 +296,6 @@ impl SubjectKeyWrapV1 {
             })
     }
 
-    /// Decode exactly one canonical SKW1 record.
-    ///
     /// # Errors
     /// Returns the [`SubjectKeyWrapErrorV1`] of the first malformed,
     /// noncanonical, unsupported, or invalid field.
@@ -422,7 +313,6 @@ impl SubjectKeyWrapV1 {
         })
     }
 
-    /// The canonical 13-element SKW1 encoding.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut output = associated_data(&self.params);
@@ -431,41 +321,32 @@ impl SubjectKeyWrapV1 {
         output
     }
 
-    /// The AES-GCM associated data: the standalone deterministic-CBOR array
-    /// of the 12 fields through `wrap_nonce`.
     #[must_use]
     pub fn associated_data(&self) -> Vec<u8> {
         associated_data(&self.params)
     }
 
-    /// The deterministic-CBOR wrapping-key HKDF context
-    /// `[owner, subject, epoch, rp_id, credential_id]`.
     #[must_use]
     pub fn wrap_context(&self) -> Vec<u8> {
         wrap_context(&self.params)
     }
 
-    /// The public wrap inputs.
     #[must_use]
     pub const fn params(&self) -> &SubjectKeyWrapParamsV1 {
         &self.params
     }
 
-    /// The subject's derived owner.
     #[must_use]
     pub fn owner_id(&self) -> String {
         owner_string(&self.params.subject_id.inner().to_bytes())
     }
 
-    /// The 32-byte wrapped root followed by its 16-byte tag.
     #[must_use]
     pub const fn wrapped_root(&self) -> &[u8; 48] {
         &self.wrapped_root
     }
 }
 
-/// Fields 0-5: the framing, magic, version, owner, subject, role and epoch,
-/// each validated as soon as it is read.
 fn read_identity(
     reader: &mut Reader<'_, SubjectKeyWrapErrorV1>,
 ) -> Result<(EntityId, u64), SubjectKeyWrapErrorV1> {
@@ -495,7 +376,6 @@ fn read_identity(
     Ok((subject, epoch))
 }
 
-/// Fields 6-11: the RP ID, credential ID, PRF input, salts and nonce.
 fn read_credential(
     reader: &mut Reader<'_, SubjectKeyWrapErrorV1>,
     subject_id: EntityId,
@@ -614,14 +494,6 @@ const fn check_credential_id(credential_id: &[u8]) -> Result<(), SubjectKeyWrapE
     }
 }
 
-/// The ADR-091 project canonical RP ID: lower-case ASCII A-label labels of
-/// 1-63 bytes from `a`-`z`, `0`-`9` and interior `-`, separated by dots, with
-/// no trailing dot. IPv6 literals and Unicode fail the character rule.
-///
-/// The canonical form is a strict subset of the WHATWG valid domain that
-/// `WebAuthn` requires, so a last label that the host parser reads as an IPv4
-/// number (all decimal digits, or `0x` followed by hexadecimal digits) makes
-/// the string an IPv4 address literal and is rejected.
 fn is_canonical_rp_id(rp_id: &str) -> bool {
     let last = rp_id.rsplit_once('.').map_or(rp_id, |(_, last)| last);
     let ipv4_number = last.bytes().all(|byte| byte.is_ascii_digit())

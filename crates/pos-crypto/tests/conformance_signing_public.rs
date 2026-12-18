@@ -1,7 +1,4 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-//! ADR-062 Revision 8 section 5.2 (K-A, #1237): the two conformance signing roles sign DSSE
-//! envelopes through `KeyRegistrySigningPortV1` and nothing else, and no other role signs a
-//! DSSE envelope.
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_core::{
@@ -33,7 +30,6 @@ const OTHER_ROLES: [KeyRoleV1; 5] = [
 
 const PAYLOAD: &[u8] = b"{\"_type\":\"https://in-toto.io/Statement/v1\"}";
 
-/// A registry holding `role` epoch 1 for the key with `seed`, and that key's material.
 fn registered(
     role: KeyRoleV1,
     seed: u8,
@@ -71,7 +67,6 @@ fn each_conformance_role_signs_a_dsse_envelope_through_the_registry() -> TestRes
         let (mut registry, material, identity) = registered(role, seed)?;
         let signing_key = SigningKey::from_bytes(&[seed; 32]);
         let envelope = dsse(&mut registry, &material, identity)?;
-        // Exactly the plain DSSE signature of the registered key over the PAE.
         assert_eq!(
             envelope,
             DsseEnvelopeV1::sign(IN_TOTO_PAYLOAD_TYPE_V1, PAYLOAD.to_vec(), &signing_key)
@@ -79,7 +74,6 @@ fn each_conformance_role_signs_a_dsse_envelope_through_the_registry() -> TestRes
         assert_eq!(envelope.key_id(), &key_id_v1(&signing_key.verifying_key()));
         assert_eq!(envelope.payload(), PAYLOAD);
         assert_eq!(envelope.verify(&signing_key.verifying_key()), Ok(()));
-        // The signature is over the DSSE PAE, without the ADR-065 role framing.
         let pae = pae_v1(IN_TOTO_PAYLOAD_TYPE_V1, PAYLOAD);
         let reference = DsseEnvelopeV1::from_canonical_json(&envelope.to_canonical_json(), 4096)?;
         assert_eq!(reference.verify(&signing_key.verifying_key()), Ok(()));
@@ -102,7 +96,6 @@ fn dsse_signing_needs_an_active_registered_matching_conformance_key() -> TestRes
         ),
         Err(KeyRegistryErrorV1::InvalidEpoch)
     );
-    // Another conformance role of the same owner is not registered.
     assert_eq!(
         dsse(
             &mut registry,
@@ -115,14 +108,12 @@ fn dsse_signing_needs_an_active_registered_matching_conformance_key() -> TestRes
         ),
         Err(KeyRegistryErrorV1::NotFound)
     );
-    // A key that is not the registered material.
     let other = SigningKeyMaterial::new(SigningKey::from_bytes(&[51; 32]));
     assert_eq!(
         dsse(&mut registry, &other, identity),
         Err(KeyRegistryErrorV1::SigningKeyMismatch)
     );
 
-    // Destroyed material signs nothing.
     let mut destroyed = material;
     let request = KeyDestructionRequestV1::new(
         identity,
@@ -155,23 +146,19 @@ fn conformance_roles_are_refused_for_other_roles_purposes() -> TestResult {
     let payload = CanonicalBytes::from_vec(PAYLOAD.to_vec());
     for (seed, role) in (70..).zip(CONFORMANCE_ROLES) {
         let (mut registry, material, identity) = registered(role, seed)?;
-        // No role-bound (ADR-065) signature.
         assert_eq!(
             sign_for_registered_role(&mut registry, &material, identity, &payload),
             Err(KeyRegistryErrorV1::SigningPurposeMismatch)
         );
-        // No encryption authorization.
         let encryption = EncryptionKeyMaterial::new([seed; 32]);
         assert_eq!(
             with_registered_encryption_authorization(&mut registry, &encryption, identity, |_| ()),
             Err(KeyRegistryErrorV1::EncryptionRoleRequired)
         );
-        // No historical decryption.
         assert_eq!(
             identity.validate_historical_decryption(),
             Err(KeyRegistryErrorV1::HistoricalDecryptionRoleRequired)
         );
-        // A role-bound signature in the ADR-065 framing never verifies for a conformance role.
         let signing_key = SigningKey::from_bytes(&[seed; 32]);
         let owner = identity.owner_id.as_str();
         let mut message = b"pigloros/role-signature/v1".to_vec();
@@ -184,7 +171,6 @@ fn conformance_roles_are_refused_for_other_roles_purposes() -> TestResult {
         assert!(
             verify_for_role(&signing_key.verifying_key(), identity, &payload, &signature).is_err()
         );
-        // The same framing verifies for a role that does sign role-bound payloads.
         let mut plugin = b"pigloros/role-signature/v1".to_vec();
         plugin.extend_from_slice(&u32::try_from(owner.len())?.to_be_bytes());
         plugin.extend_from_slice(owner.as_bytes());

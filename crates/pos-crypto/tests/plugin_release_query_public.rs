@@ -1,14 +1,3 @@
-//! ADR-103 release-query tests.
-//!
-//! Most manifest projections come from the `test-support` fixture, which
-//! models a caller-fabricated projection, so this target declares
-//! `required-features = ["test-support"]` in `Cargo.toml` (the hosted test,
-//! Clippy, and coverage gates run with `--all-features`). The golden tests
-//! compare the real `from_verified_bundle` projection of the independently
-//! generated golden closure with a fixture holding the generator's facts.
-//! Tests that need no fixture stay in `plugin_trust_public.rs` and
-//! `plugin_manifest_public.rs` and always run.
-
 use std::collections::BTreeMap;
 
 use pos_core::OwnerIdV1;
@@ -75,7 +64,6 @@ fn revoked_artifact(digest: [u8; 32], tick: u64) -> Value {
     ])
 }
 
-/// Verify the default PTR1 with one PRV1 (effective Tick 5) at UTC 50.
 fn verified(
     keys: Vec<Value>,
     artifacts: Vec<Value>,
@@ -353,8 +341,6 @@ fn full_future_effective_artifact_collection_exhausts_release_capacity() -> Test
 
 #[test]
 fn full_future_effective_key_collection_exhausts_release_capacity() -> TestResult {
-    // A PTR1 can name 256 publisher keys. Sixteen linked PTR1 records make
-    // 4096 distinct future-effective PRV1 key entries known to the verifier.
     let mut roots = Vec::new();
     let mut revoked_keys = Vec::new();
     let mut previous = None;
@@ -404,7 +390,6 @@ fn golden_digest(hex: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     Ok(hex_bytes(hex)?.as_slice().try_into()?)
 }
 
-/// The generator's golden closure, verified by the ADR-102 transport verifier.
 fn golden_bundle() -> Result<VerifiedReleaseBundleV1, Box<dyn std::error::Error>> {
     let manifest = GOLDEN_OCI_MANIFEST.as_bytes().to_vec();
     let address = BundleAddressV1::new(
@@ -418,7 +403,6 @@ fn golden_bundle() -> Result<VerifiedReleaseBundleV1, Box<dyn std::error::Error>
     Ok(verify_oci_closure_v1(address, manifest, blobs)?)
 }
 
-/// Every projection fact of the golden PMF1, as computed by the generator.
 fn golden_fixture() -> Result<PluginManifestProjectionFixtureV1, Box<dyn std::error::Error>> {
     Ok(PluginManifestProjectionFixtureV1 {
         pmf1_digest: golden_digest(GOLDEN_PMF1_DIGEST_HEX)?,
@@ -509,7 +493,6 @@ fn golden_digests_deny_the_real_but_not_a_fabricated_partial_projection() -> Tes
     Ok(())
 }
 
-/// One golden capability descriptor with the generator's shared members.
 fn golden_capability(
     operation: &str,
     purpose: &str,
@@ -529,7 +512,6 @@ fn golden_capability(
     }
 }
 
-/// The generator's golden ABI, capability and budget facts.
 fn golden_execution() -> Result<PluginExecutionProjectionFixtureV1, Box<dyn std::error::Error>> {
     Ok(PluginExecutionProjectionFixtureV1 {
         pmf1_digest: golden_digest(GOLDEN_PMF1_DIGEST_HEX)?,

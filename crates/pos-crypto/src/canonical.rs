@@ -1,20 +1,8 @@
-//! Canonical CBOR encoding: RFC 8949 §4.2.1 deterministic profile.
-//!
-//! `ciborium::into_writer` on serde-derived types does NOT produce canonical CBOR
-//! because it preserves struct field declaration order (not sorted by key length/lex).
-//! This module produces canonical CBOR by going through `ciborium::Value` and
-//! sorting map keys before serialization.
-
 use ciborium::value::Value;
 use pos_core::{CanonicalBytes, CoreError};
 use serde::Serialize;
 use std::io::Write;
 
-/// Encode `value` as canonical (deterministic) CBOR bytes.
-///
-/// Canonical means: map keys are sorted by (byte-length, lexicographic) order per RFC 8949 §4.2.1.
-/// This is required for the hash chain to be tamper-evident regardless of struct field order.
-///
 /// # Errors
 /// Returns [`CoreError::CanonicalCborSerialization`] if the value cannot be
 /// converted to JSON or written as CBOR, or
@@ -35,7 +23,6 @@ fn encode_result(
     }
 }
 
-/// Non-generic encode path so map/array helpers are not re-monomorphized per `T`.
 fn encode_json(json: serde_json::Value) -> Result<CanonicalBytes, CoreError> {
     json_value_to_cbor(json)
         .and_then(sort_map_keys)
@@ -45,8 +32,6 @@ fn encode_json(json: serde_json::Value) -> Result<CanonicalBytes, CoreError> {
         })
 }
 
-/// Decode canonical CBOR bytes back to `T`.
-///
 /// # Errors
 /// Returns [`CoreError::Serialization`] if the bytes cannot be decoded into `T`.
 pub fn decode<T: serde::de::DeserializeOwned>(bytes: &CanonicalBytes) -> Result<T, CoreError> {
@@ -58,7 +43,6 @@ pub fn decode<T: serde::de::DeserializeOwned>(bytes: &CanonicalBytes) -> Result<
     }
 }
 
-/// Convert a JSON value into its CBOR representation.
 fn json_value_to_cbor(json: serde_json::Value) -> Result<Value, CoreError> {
     use serde_json::Value as J;
     match json {
@@ -94,7 +78,6 @@ fn cbor_float(value: Option<f64>) -> Result<Value, CoreError> {
     )
 }
 
-/// Sort map keys recursively per RFC 8949 §4.2.1: sort by (`key_length`, `key_bytes`) ascending.
 fn sort_map_keys(value: Value) -> Result<Value, CoreError> {
     match value {
         Value::Map(pairs) => pairs
@@ -131,7 +114,6 @@ fn compare_cbor_key_bytes(a_bytes: &[u8], b_bytes: &[u8]) -> std::cmp::Ordering 
     }
 }
 
-/// Get the canonical CBOR encoding of a map key for sorting purposes.
 fn cbor_key_bytes(key: &Value) -> Result<Vec<u8>, CoreError> {
     let mut buf = Vec::new();
     write_cbor(key, &mut buf).map(|()| buf)

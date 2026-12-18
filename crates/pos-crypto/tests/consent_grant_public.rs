@@ -1,5 +1,3 @@
-//! CGV1 tests use literal vectors and independent ciborium encoding.
-
 use ciborium::Value;
 use pos_core::{ConsentGrantPolicyV1, EntityId};
 use pos_crypto::consent_grant::{
@@ -12,7 +10,6 @@ use ulid::Ulid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-// Literal consent-purpose SDC1 vector and header; the purpose is "demo".
 const CIPHERTEXT: &str = concat!(
     "9044534443310178287375626a6563743a3030303130323033303430353036303730",
     "38303930613062306330643065306650000102030405060708090a0b0c0d0e0f00",
@@ -47,8 +44,6 @@ fn encode(values: &[Value]) -> TestResult<Vec<u8>> {
 }
 
 fn outer() -> TestResult<Vec<Value>> {
-    // Insert ciphertext between the grantee and policy, independently of
-    // the production encoder. No encryption or key is needed to read policy.
     let mut values: Vec<Value> = ciborium::de::from_reader(hex(HEADER)?.as_slice())?;
     values.insert(5, Value::Bytes(hex(CIPHERTEXT)?));
     Ok(values)
@@ -268,7 +263,6 @@ fn rejects_wrong_types_truncation_trailing_and_noncanonical_encodings() -> TestR
 #[test]
 fn bounds_purpose_and_complete_payload_before_consumer_access() -> TestResult {
     let mut values = inner()?;
-    // Even empty CBOR text (0x60) needs one plaintext byte before the tag.
     values[15] = Value::Bytes(vec![0; 16]);
     assert_eq!(
         ConsentGrantPayloadV1::new(
@@ -309,8 +303,6 @@ fn bounds_purpose_and_complete_payload_before_consumer_access() -> TestResult {
         ),
         Err(ConsentGrantErrorV1::BoundsExceeded)
     );
-    // Trailing data is malformed within the transport budget. Only a
-    // buffer above that budget is oversized, before its contents are read.
     let mut padded_grant = encode(&outer()?)?;
     padded_grant.resize(MAX_CONSENT_GRANT_BYTES, 0);
     assert_eq!(padded_grant.len(), MAX_CONSENT_GRANT_BYTES);
@@ -324,7 +316,6 @@ fn bounds_purpose_and_complete_payload_before_consumer_access() -> TestResult {
         ConsentGrantPayloadV1::from_bytes(&padded_grant),
         Err(ConsentGrantErrorV1::BoundsExceeded)
     );
-    // An oversized declared byte-string length is refused before allocation.
     let mut bytes = encode(&outer()?)?;
     let purpose_offset = 1 + 5 + 1 + 17 + 17 + 34;
     bytes.truncate(purpose_offset);

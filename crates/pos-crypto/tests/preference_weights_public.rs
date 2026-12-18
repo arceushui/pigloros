@@ -1,8 +1,3 @@
-//! ADR-097 B4 `persona.preference_weights` plaintext grammar at its public seam.
-//!
-//! Every vector is literal CBOR written byte by byte, independently of the
-//! grammar's encoder.
-
 use pos_crypto::preference_weights::{
     validate_preference_weights, PreferenceWeightV1 as Weight, PreferenceWeightsErrorV1 as Error,
     PreferenceWeightsV1 as Weights, MAX_PREFERENCE_DIMENSIONS, MAX_PREFERENCE_DIMENSION_NAME_BYTES,
@@ -16,7 +11,6 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const HALF_HALF: [u8; 3] = [0xf9, 0x38, 0x00];
 const HALF_ONE: [u8; 3] = [0xf9, 0x3c, 0x00];
 
-/// A one-entry map `{"a": [score, confidence]}` of raw float items.
 fn single(score: &[u8], confidence: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0xa1, 0x61, b'a', 0x82];
     bytes.extend_from_slice(score);
@@ -24,7 +18,6 @@ fn single(score: &[u8], confidence: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// A definite text head and body for a name of at most 255 bytes.
 fn text(name: &str) -> Vec<u8> {
     let length = u8::try_from(name.len()).unwrap_or(u8::MAX);
     let mut bytes = if length < 24 {
@@ -36,7 +29,6 @@ fn text(name: &str) -> Vec<u8> {
     bytes
 }
 
-/// A map head for at most 255 entries.
 fn map(entries: usize) -> Vec<u8> {
     let count = u8::try_from(entries).unwrap_or(u8::MAX);
     if count < 24 {
@@ -46,7 +38,6 @@ fn map(entries: usize) -> Vec<u8> {
     }
 }
 
-/// A map of `names`, in the given order, each holding `[0.5, 1.0]`.
 fn named(names: &[&str]) -> Vec<u8> {
     let mut bytes = map(names.len());
     for name in names {
@@ -64,7 +55,6 @@ fn double(value: f64) -> Vec<u8> {
     bytes
 }
 
-/// The `index`th of 64 sorted 64-byte names.
 fn long_name(index: usize) -> String {
     format!(
         "{}{index:02}",
@@ -86,31 +76,25 @@ fn rejected(plaintext: &[u8]) -> Option<Error> {
 fn every_float_rule_rejects_its_vector() {
     let weight_error = Some(Error::Weight);
     for (score, confidence) in [
-        // Not the shortest precision that holds the value: 0.5 as single and
-        // double, 0.0 as single, 2^-24 as single, 0.1f32 and 2^-149 as double.
         (&[0xfa, 0x3f, 0x00, 0x00, 0x00][..], &HALF_ONE[..]),
         (&double(0.5)[..], &HALF_ONE[..]),
         (&HALF_HALF[..], &[0xfa, 0x00, 0x00, 0x00, 0x00][..]),
         (&HALF_HALF[..], &[0xfa, 0x33, 0x80, 0x00, 0x00][..]),
         (&double(f64::from(0.1_f32))[..], &HALF_ONE[..]),
         (&HALF_HALF[..], &double(2_f64.powi(-149))[..]),
-        // Negative zero, in either position.
         (&[0xf9, 0x80, 0x00][..], &HALF_ONE[..]),
         (&HALF_HALF[..], &[0xf9, 0x80, 0x00][..]),
-        // NaN and the infinities, in half and double precision.
         (&[0xf9, 0x7e, 0x00][..], &HALF_ONE[..]),
         (&double(f64::NAN)[..], &HALF_ONE[..]),
         (&[0xf9, 0x7c, 0x00][..], &HALF_ONE[..]),
         (&[0xf9, 0xfc, 0x00][..], &HALF_ONE[..]),
         (&HALF_HALF[..], &double(f64::INFINITY)[..]),
-        // An integer, null, false or a tag where a float belongs.
         (&[0x01][..], &HALF_ONE[..]),
         (&[0x20][..], &HALF_ONE[..]),
         (&HALF_HALF[..], &[0x01][..]),
         (&[0xf6][..], &HALF_ONE[..]),
         (&HALF_HALF[..], &[0xf4][..]),
         (&[0xc1, 0xf9, 0x38, 0x00][..], &HALF_ONE[..]),
-        // Out of range: score below -1 or above 1, confidence below 0 or above 1.
         (&[0xf9, 0xbe, 0x00][..], &HALF_ONE[..]),
         (&[0xf9, 0x3e, 0x00][..], &HALF_ONE[..]),
         (&double(1.0 + f64::EPSILON)[..], &HALF_ONE[..]),
@@ -126,16 +110,13 @@ fn every_float_rule_rejects_its_vector() {
 #[test]
 fn every_value_shape_rule_rejects_its_vector() {
     for value in [
-        // An integer, a float or a map instead of the array.
         &[0x01][..],
         &HALF_HALF[..],
         &[0xa0][..],
-        // One or three members, a tagged array, and an indefinite array.
         &[0x81, 0xf9, 0x38, 0x00][..],
         &[0x83, 0xf9, 0x38, 0x00, 0xf9, 0x38, 0x00, 0xf9, 0x38, 0x00][..],
         &[0xc1, 0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00][..],
         &[0x9f, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00, 0xff][..],
-        // Truncated before or inside each float.
         &[0x82][..],
         &[0x82, 0xf9, 0x38][..],
         &[0x82, 0xf9, 0x38, 0x00][..],
@@ -155,8 +136,6 @@ fn every_key_rule_rejects_its_vector() {
     }
     let weight = [0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00];
     for key in [
-        // An integer, a byte string, invalid UTF-8, an indefinite text and
-        // a non-shortest text head; then a key cut short.
         &[0x01][..],
         &[0x41, b'a'][..],
         &[0x61, 0xff][..],
@@ -177,8 +156,6 @@ fn keys_must_be_unique_and_sorted_by_their_encoding() {
     let key_order = Some(Error::KeyOrder);
     let short = "a".repeat(23);
     let long = "a".repeat(24);
-    // Unsorted bytes, unsorted length, a duplicate, and an encoding-order
-    // pair across the one-byte to two-byte text head.
     assert_eq!(rejected(&named(&["b", "a"])), key_order);
     assert_eq!(rejected(&named(&["ab", "b"])), key_order);
     assert_eq!(rejected(&named(&["a", "a"])), key_order);
@@ -230,8 +207,6 @@ fn entry_count_and_structure_rules_reject_their_vectors() {
         assert_eq!(rejected(&plaintext), Some(Error::Encoding));
     }
 
-    // The 8 KiB bound comes first: one byte over it is too large, and a
-    // plaintext of exactly 8 KiB is read and fails only on its trailing bytes.
     let mut exact = valid;
     exact.resize(MAX_PREFERENCE_WEIGHTS_PLAINTEXT_BYTES, 0);
     assert_eq!(MAX_PREFERENCE_WEIGHTS_PLAINTEXT_BYTES, 8_192);
@@ -248,14 +223,12 @@ fn boundary_floats_and_names_are_accepted_bit_for_bit() -> TestResult {
         assert_eq!(validate_preference_weights(&named(&[name])), Ok(()));
     }
     for (score, confidence, value) in [
-        // The domain's ends in half precision.
         (
             &[0xf9, 0xbc, 0x00][..],
             &[0xf9, 0x00, 0x00][..],
             weight(-1.0, 0.0),
         ),
         (&HALF_ONE[..], &HALF_ONE[..], weight(1.0, 1.0)),
-        // Half subnormal, normal and eleven significant bits.
         (
             &[0xf9, 0x80, 0x01][..],
             &[0xf9, 0x03, 0xff][..],
@@ -266,8 +239,6 @@ fn boundary_floats_and_names_are_accepted_bit_for_bit() -> TestResult {
             &[0xf9, 0x38, 0x01][..],
             weight(2_f64.powi(-14), 0.5 + 2_f64.powi(-11)),
         ),
-        // Single precision: twelve significant bits, below half range,
-        // 0.1f32, the smallest normal and the smallest subnormal.
         (
             &[0xfa, 0x3f, 0x00, 0x10, 0x00][..],
             &[0xfa, 0x33, 0x00, 0x00, 0x00][..],
@@ -283,7 +254,6 @@ fn boundary_floats_and_names_are_accepted_bit_for_bit() -> TestResult {
             &[0xfa, 0x00, 0x00, 0x00, 0x01][..],
             weight(-(2_f64.powi(-149)), 2_f64.powi(-149)),
         ),
-        // Double precision: 0.1, below single range, and a double subnormal.
         (
             &double(0.1)[..],
             &double(2_f64.powi(-150))[..],
