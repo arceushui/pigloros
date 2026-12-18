@@ -7310,6 +7310,7 @@ mod tests {
         snapshots_until_refusal: std::sync::atomic::AtomicUsize,
         busy: std::sync::atomic::AtomicBool,
         add_timeline: std::sync::atomic::AtomicBool,
+        second_writer_root: TimelineId,
     }
 
     impl Default for CurrencyControlV1 {
@@ -7322,6 +7323,7 @@ mod tests {
                 snapshots_until_refusal: std::sync::atomic::AtomicUsize::new(usize::MAX),
                 busy: std::sync::atomic::AtomicBool::new(false),
                 add_timeline: std::sync::atomic::AtomicBool::new(false),
+                second_writer_root: TimelineId::new(),
             }
         }
     }
@@ -7611,7 +7613,7 @@ mod tests {
     impl FaultStoreV1 {
         /// Refuse the snapshot the control says to refuse, and otherwise let a
         /// snapshot absorb what the second writer did.
-        fn observe_second_writer(&mut self) -> Result<(), ErasureErrorV1> {
+        fn observe_second_writer(&self) -> Result<(), ErasureErrorV1> {
             let remaining = &self.currency.snapshots_until_refusal;
             if remaining
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -7621,13 +7623,27 @@ mod tests {
             {
                 return Err(ErasureErrorV1::ProvenanceMissing);
             }
-            if self.currency.add_timeline.swap(false, Ordering::SeqCst) {
-                self.inner
-                    .create_timeline("second-writer-root")
-                    .map_err(|_| ErasureErrorV1::ProvenanceMissing)?;
-            }
             self.currency.moved.store(false, Ordering::SeqCst);
             Ok(())
+        }
+
+        /// Report the root the second writer added, once it did.
+        fn with_second_writer_root(
+            &self,
+            snapshot: ErasurePersistenceInventorySnapshotV1,
+            limits: ErasureRecoveryLimitsV1,
+        ) -> Result<ErasurePersistenceInventorySnapshotV1, ErasureErrorV1> {
+            if !self.currency.add_timeline.load(Ordering::SeqCst) {
+                return Ok(snapshot);
+            }
+            let mut topology = snapshot.topology().to_vec();
+            topology.push(self.currency.second_writer_root);
+            topology.sort_unstable();
+            ErasurePersistenceInventorySnapshotV1::new_with_limits(
+                snapshot.request_heads().to_vec(),
+                topology,
+                limits,
+            )
         }
 
         fn counterfactual_outcome_is_unknown(&self) -> bool {
@@ -8497,7 +8513,7 @@ mod tests {
             {
                 Err(ErasureErrorV1::ProvenanceMissing)
             } else {
-                Ok(snapshot)
+                self.with_second_writer_root(snapshot, limits)
             }
         }
     }

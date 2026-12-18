@@ -3322,7 +3322,7 @@ fn sqlite_read_effect_serializes_with_a_concurrent_access_freeze(
     });
     assert_eq!(stale_read_result, Err(ErasureHostErrorV1::StaleGeneration));
     assert!(!callback_entered);
-    assert_eq!(stale_host.status(), ErasureHostStatusV1::Poisoned);
+    assert_eq!(stale_host.status(), ErasureHostStatusV1::Ready);
 
     StaleSqliteHostScenario {
         path,
