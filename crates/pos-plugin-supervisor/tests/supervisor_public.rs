@@ -1,10 +1,3 @@
-//! Black-box tests of the community Plugin worker supervisor (ADR-061 r4).
-//!
-//! Every test drives the public supervisor API against the `test-support`
-//! probe worker, which runs the real worker process checks and then reports
-//! its own process state from the inside or misbehaves in one named way. The
-//! Component worker itself is tested in `apps/pos-plugin-worker`.
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -33,11 +26,8 @@ type Described = Result<InvocationReportV1<PluginDescriptorV1>, Error>;
 
 const PROBE: &str = env!("CARGO_BIN_EXE_pos-plugin-worker-probe");
 const ARGV_PROBE: &str = env!("CARGO_BIN_EXE_pos-plugin-worker-argv-probe");
-/// A generous watchdog for invocations that should finish promptly.
 const PROMPT: Duration = Duration::from_mins(1);
-/// A short watchdog for invocations that must be stopped.
 const SHORT: Duration = Duration::from_secs(1);
-/// Well below the probe's 60-second linger, well above the short watchdog.
 const STOPPED_WITHIN: Duration = Duration::from_secs(30);
 const EXIT_HELPER: &str = "POS_PLUGIN_SUPERVISOR_EXIT_HELPER";
 const INPUTS: HostInputs = HostInputs { simulation_time: 7 };
@@ -46,12 +36,10 @@ fn negotiated() -> NegotiatedCommunityPluginV1 {
     negotiated_with("plugin-a", SMALL_BUDGET, Vec::new())
 }
 
-/// The fixture invocation, bound to the fixture authorization and record.
 fn invocation() -> PluginInvocationV1 {
     test_support::invocation_for(b"observation", &negotiated())
 }
 
-/// The one-shot authorization of the fixture release holding `component`.
 fn authorization(component: &[u8]) -> CommunityPassAuthorizationV1 {
     test_support::authorization_for(&negotiated(), component)
 }
@@ -93,8 +81,6 @@ fn drive_on(
     )
 }
 
-/// A supervisor whose worker does not exist: any launch ends `WorkerCrashed`, so a refusal shows
-/// that no worker was started.
 fn unlaunchable() -> CommunityPluginSupervisorV1 {
     supervisor("/nonexistent/pos-plugin-worker", PROMPT)
 }
@@ -105,7 +91,6 @@ fn supervisor(program: &str, watchdog: Duration) -> CommunityPluginSupervisorV1 
         .unwrap_or_else(|| std::panic::resume_unwind(Box::new("invalid supervisor")))
 }
 
-/// `reduce` against the probe, whose behaviour `mode` names.
 fn reduce_with(watchdog: Duration, mode: &[u8]) -> Produced {
     reduce_on(&supervisor(PROBE, watchdog), mode, &invocation())
 }
@@ -114,7 +99,6 @@ fn reduce(mode: &[u8]) -> Produced {
     reduce_with(PROMPT, mode)
 }
 
-/// The probe's `name=value` report of its own process state.
 fn report() -> BTreeMap<String, String> {
     let report = ok(reduce(b"report"));
     let output = ok(report.result);
@@ -148,7 +132,6 @@ fn the_worker_sees_a_scrubbed_environment_and_only_its_pipes() {
     assert_eq!(field(&report, "ppid"), std::process::id().to_string());
 }
 
-/// Assert the worker's own report of each `(name, ceiling)` rlimit.
 fn assert_rlimits(report: &BTreeMap<String, String>, expected: &[(&str, u64)]) {
     for (name, value) in expected {
         assert_eq!(field(report, name), format!("{value}:{value}"), "{name}");
@@ -176,11 +159,9 @@ fn the_worker_runs_under_its_rlimit_ceilings() {
             ("core", ceilings.core_bytes),
         ],
     );
-    // Allocating 1 GiB exceeds the data ceiling, so the worker aborts.
     assert_eq!(reduce(b"allocate"), Err(Error::WorkerCrashed));
 }
 
-/// An AddressSanitizer build lifts only the data ceiling (see build.rs).
 #[cfg(asan_build)]
 #[test]
 fn the_worker_runs_under_its_rlimit_ceilings_except_data() {
@@ -207,9 +188,6 @@ fn every_invocation_gets_a_fresh_worker_process() {
     assert_eq!(field(&first, "ppid"), field(&second, "ppid"));
 }
 
-/// #660: the launch count adds one for every worker that was launched, however its invocation
-/// ended, is shared by clones, and adds nothing for a call refused before the launch or for a
-/// worker that cannot start.
 #[test]
 fn the_launch_count_is_one_per_launched_worker_and_shared_by_clones() {
     let worker = supervisor(PROBE, PROMPT);
@@ -257,7 +235,6 @@ fn returned_values_are_checked_by_the_supervisor() {
         describe(b"foreign-descriptor"),
         Err(Error::InvalidGuestOutput)
     );
-    // A return of the other export's kind is a protocol fault.
     assert_eq!(describe(b"output"), Err(Error::WorkerCrashed));
     assert_eq!(reduce(b"describe"), Err(Error::WorkerCrashed));
 }
@@ -332,7 +309,6 @@ fn the_wall_time_watchdog_is_an_operational_stop() {
     }
 }
 
-/// `(parent, state)` from `/proc/<pid>/stat`, if the process exists.
 fn process_status(pid: u32) -> Option<(u32, char)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
@@ -364,7 +340,6 @@ fn within<T>(limit: Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T>
 #[test]
 fn a_worker_dies_with_its_supervisor() -> TestResult {
     if std::env::var_os(EXIT_HELPER).is_some() {
-        // The helper supervisor: blocks until the outer test kills it.
         drop(reduce(b"hang"));
         return Ok(());
     }
@@ -391,8 +366,6 @@ fn a_worker_dies_with_its_supervisor() -> TestResult {
     Ok(())
 }
 
-/// R7-P6: the argv-recording worker shows that a record of mode M always
-/// launches with exactly the supervisor's process ID and the token for M.
 #[test]
 fn a_record_launches_with_the_token_of_its_mode() {
     let modes = [
@@ -419,13 +392,10 @@ fn a_record_launches_with_the_token_of_its_mode() {
     }
 }
 
-/// The fixture release's authorization fields, for `component`.
 fn fixture_fields(component: &[u8]) -> AuthorizationFields {
     AuthorizationFields::for_release(&negotiated(), component)
 }
 
-/// The refusal (if any) of `describe`, `reduce` and `drive` on `component` by `worker`, each
-/// given its own authorization of `pass` with `fields`.
 fn refusals(
     worker: &CommunityPluginSupervisorV1,
     pass: &CommunityPassV1,
@@ -440,8 +410,6 @@ fn refusals(
     [described.err(), reduced.err(), driven.err()]
 }
 
-/// R7-B4: `describe`, `reduce` and `drive` given `None` refuse with
-/// `TrustStateUnavailable` and start no worker.
 #[test]
 fn a_launch_given_no_authorization_starts_no_worker() {
     let worker = unlaunchable();
@@ -454,8 +422,6 @@ fn a_launch_given_no_authorization_starts_no_worker() {
     assert_eq!(driven, Err(UNAVAILABLE));
 }
 
-/// R7-B1: an authorization of a closed pass is `TrustStateUnavailable`, one of an open pass
-/// launches.
 #[test]
 fn an_authorization_of_a_closed_pass_starts_no_worker() {
     let pass = test_support::open_pass();
@@ -479,8 +445,6 @@ fn reduce_with_fields(fields: &AuthorizationFields, pass: &CommunityPassV1) -> P
     )
 }
 
-/// R7-B2 and R7-C2: an authorization for another release, or for other Component bytes than the
-/// held ones, is `NotActive` before any worker exists.
 #[test]
 fn an_authorization_for_another_release_or_other_bytes_is_not_active() {
     let pass = test_support::open_pass();
@@ -498,7 +462,6 @@ fn an_authorization_for_another_release_or_other_bytes_is_not_active() {
     }
 }
 
-/// R7-B2: with several mismatches at once the order of decision 3 applies.
 #[test]
 fn the_refusals_apply_in_the_order_of_decision_3() {
     let worker = unlaunchable();
@@ -519,8 +482,6 @@ fn the_refusals_apply_in_the_order_of_decision_3() {
     assert_eq!(malformed, Err(Error::InvalidInvocation));
 }
 
-/// R7-B2: a wrong Tick, TPS1 digest or profile digest is `InvalidInvocation` before any worker
-/// exists.
 #[test]
 fn an_invocation_must_carry_the_authorized_bindings() {
     let changes: [fn(&mut PluginInvocationV1); 3] = [
@@ -538,8 +499,6 @@ fn an_invocation_must_carry_the_authorized_bindings() {
     }
 }
 
-/// R7-B2: a record without a profile digest binds nothing, so every launch with it is
-/// `InvalidInvocation`, even for an invocation whose digest is zero.
 #[test]
 fn a_record_without_a_profile_digest_refuses_every_launch() {
     let profile = test_support::profile_without_digest();
@@ -553,8 +512,6 @@ fn a_record_without_a_profile_digest_refuses_every_launch() {
     assert_eq!(reduced, Err(Error::InvalidInvocation));
 }
 
-/// R7-B2: `describe` has no invocation, so only the authorization and its identity refuse it; the
-/// Tick and the TPS1 digest are not compared.
 #[test]
 fn describe_ignores_the_bindings_of_the_authorization() {
     let pass = test_support::open_pass();

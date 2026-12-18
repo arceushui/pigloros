@@ -1,8 +1,3 @@
-//! ADR-133 `CommunityLifecycleHostV1::open_memory` at its public seam.
-//!
-//! The host hands the installed metadata authority to the real Store
-//! retained-Memory domain, which evaluates it over a `MemoryStore` grant chain.
-
 use pos_core::community_lifecycle::{
     CommunityLifecycleErrorV1 as Error, CommunityMetadataPolicyInputV1, CommunityMetadataPolicyV1,
 };
@@ -25,7 +20,6 @@ use pos_store::memory::MemoryStore;
 use pos_store::MemoryTrustedClockAuthorityV1;
 use ulid::Ulid;
 
-/// The composition-root seal the community owner is installed with.
 static OWNER_SEAL: pos_core::AuthorityTrustRootSealV1 =
     pos_core::AuthorityTrustRootSealV1::for_composition_root();
 
@@ -115,8 +109,6 @@ struct Installation {
 }
 
 impl Installation {
-    /// Persist the grant (optionally revoked) before the store becomes a
-    /// domain, exactly as a trusted composition provisions it.
     fn new(actions: Option<&[&str]>, revoked: bool) -> Fallible<Self> {
         let granted = actions.map(grant).transpose()?;
         let bindings = granted

@@ -1,13 +1,3 @@
-//! Pass-level tests of the community Plugin Driver adapter (ADR-061 r4, #543).
-//!
-//! Every test drives real scheduled passes through the registry, the local
-//! admission host and an in-memory store, with the `test-support` probe worker
-//! standing in for the Component worker. The probe's Component bytes name the
-//! behaviour: `draft:<type>` returns one Event, `chain:<type>` echoes the
-//! prior state into the Event and appends `+` to it. `output` returns no Events
-//! and `next` as the next state. Fault modes are described in
-//! `tests/support/worker_probe.rs`.
-
 use std::time::Duration;
 
 use pos_core::{
@@ -28,16 +18,12 @@ use pos_runtime::{
 type Error = CommunityPluginHostErrorV1;
 
 const PROBE: &str = env!("CARGO_BIN_EXE_pos-plugin-worker-probe");
-/// A generous watchdog for invocations that should finish promptly.
 const PROMPT: Duration = Duration::from_mins(1);
-/// A short watchdog for an invocation that must be stopped.
 const SHORT: Duration = Duration::from_secs(1);
-/// The classification of a typed non-committed pipeline outcome.
 const NOT_ADMITTED: Error = Error::AtomicCommitFailed {
     failure: AtomicCommitFailureV1::DeterministicTypedResult,
 };
 
-/// A pass world whose Drivers launch the probe worker.
 fn new_world() -> World {
     World::new(PROBE)
 }
@@ -68,7 +54,6 @@ fn a_pass_commits_every_draft_atomically_and_only_then_the_state() {
     }
 
     let staged = ok(world.stage());
-    // Staged output commits nothing and adopts no state before the batch.
     assert!(world.events().is_empty());
     assert_eq!(alpha.committed_state(), initial());
     assert_eq!(beta.committed_state(), initial());
@@ -95,14 +80,11 @@ fn a_pass_commits_every_draft_atomically_and_only_then_the_state() {
     assert_eq!(receipts[0].metering, Some(test_support::METERING));
     assert!(receipts[0].output_digest.is_some());
 
-    // The committed state is the prior state of the next invocation.
     let _receipt = ok(world.pass());
     assert_eq!(payloads(&world.events())[2], b"initial+");
     assert_eq!(alpha.committed_state().bytes, b"initial++");
 }
 
-/// ADR-124 gate 1: an empty Event batch may still change Plugin state.
-/// Both stores below are in-memory fixtures; this is not restart-durability evidence.
 #[test]
 fn a_state_only_pass_adopts_state_without_an_event_or_pipeline_receipt() {
     for kind in StoreKind::ALL {
@@ -169,9 +151,6 @@ fn a_failed_peer_discards_a_state_only_members_output() {
     }
 }
 
-/// The store-independent fields of one committed Event.
-///
-/// The Event ID and wall time are left out: every store mints its own.
 #[derive(Debug, PartialEq, Eq)]
 struct CommittedEvent {
     seq: u64,
@@ -183,11 +162,6 @@ struct CommittedEvent {
     correlation_id: Option<CorrelationId>,
 }
 
-/// The store-independent part of one committed pass.
-///
-/// It holds the store-independent fields of each Event, each member's committed state, and the
-/// receipt's attempt, draft batch digest and Event positions. The Timeline ID is left out: every
-/// store mints its own.
 #[derive(Debug, PartialEq, Eq)]
 struct Committed {
     events: Vec<CommittedEvent>,
@@ -197,7 +171,6 @@ struct Committed {
     receipt_seqs: Vec<u64>,
 }
 
-/// Run one two-member pass on a fresh world over `kind`, and keep what it committed.
 fn commit_one_pass(kind: StoreKind) -> Committed {
     let mut world = World::on(kind, PROBE);
     assert_eq!(world.kind(), kind);
@@ -222,8 +195,6 @@ fn commit_one_pass(kind: StoreKind) -> Committed {
         .iter()
         .map(|event| event.seq().as_u64())
         .collect();
-    // Both are store-independent: the attempt ID is the host's `[attempt_count; 16]`, and the
-    // draft batch digest covers only the draft fields, no Timeline, Event or store data.
     Committed {
         events,
         states: [&alpha, &beta]
@@ -247,7 +218,6 @@ fn a_pass_on_sqlite_commits_the_same_events_and_receipt_as_on_memory() {
     assert_eq!(sqlite, memory, "sqlite differs from memory");
 }
 
-/// One failing member in a pass beside one that succeeds.
 struct Failure {
     component: &'static [u8],
     watchdog: Duration,
@@ -268,15 +238,10 @@ const fn failure(
     }
 }
 
-/// Run one pass whose second member fails as `failure` says, and check that
-/// the whole pass is discarded and only that member is marked.
-///
-/// Returns the pass error, so a caller can inspect what the real pass raised.
 fn check_failure(failure: &Failure) -> RuntimeError {
     check_failure_on(StoreKind::Memory, failure)
 }
 
-/// [`check_failure()`] over a world on `kind`.
 fn check_failure_on(kind: StoreKind, failure: &Failure) -> RuntimeError {
     let mut world = World::on(kind, PROBE);
     let alpha = world.add("alpha", "community.alpha", b"draft:community.alpha", PROMPT);
@@ -291,11 +256,9 @@ fn check_failure_on(kind: StoreKind, failure: &Failure) -> RuntimeError {
     let expected = PassFailureV1::Host(failure.error);
     assert_eq!(classify_pass_failure(&error), expected, "{}", failure.error);
 
-    // Nothing committed: not the unaffected Plugin's Event, nor its state.
     assert!(world.events().is_empty(), "{}", failure.error);
     assert_eq!(alpha.committed_state(), initial());
     assert_eq!(dispositions(&alpha), [ReceiptDispositionV1::Discarded]);
-    // The unaffected Plugin is never marked or quarantined.
     assert_eq!(alpha.last_failure(), None);
     assert_eq!(alpha.availability(), PluginAvailabilityV1::Available);
 
@@ -304,7 +267,6 @@ fn check_failure_on(kind: StoreKind, failure: &Failure) -> RuntimeError {
         .quarantine
         .unwrap_or(PluginAvailabilityV1::Available);
     assert_eq!(beta.availability(), quarantine, "{}", failure.error);
-    // The failed invocation keeps its receipt, with the closed failure.
     let receipts = beta.receipts();
     assert_eq!(receipts.len(), 1, "{}", failure.error);
     assert_eq!(receipts[0].failure, Some(failure.error));
@@ -361,9 +323,6 @@ fn an_invalid_output_discards_the_pass_and_only_marks_that_plugin() {
     }
 }
 
-/// ADR-061 r10 4.1 (revision 7 vector R7-F4): under the V1 profile a draft's
-/// dependency digests are the guest's `UnsupportedSchema`, raised before
-/// admission. The pass is discarded and only that Plugin is marked.
 #[test]
 fn a_drafts_dependency_digests_are_the_guests_unsupported_schema() {
     for kind in StoreKind::ALL {
@@ -372,7 +331,6 @@ fn a_drafts_dependency_digests_are_the_guests_unsupported_schema() {
     }
 }
 
-/// Consumed dependencies are refused the same way, not by the registry cap.
 #[test]
 fn consumed_dependencies_are_the_guests_unsupported_schema() {
     for kind in StoreKind::ALL {
@@ -402,8 +360,6 @@ fn a_quarantined_plugin_blocks_passes_in_memory_until_the_host_clears_it() {
     world.sync(&[&alpha, &beta]);
     assert_eq!(alpha.receipts().len(), 1);
 
-    // The registry refuses the pass before any Driver runs: no worker, no
-    // state, no Event, and no new failure.
     let refused = err(world.pass());
     assert!(matches!(
         refused,
@@ -419,7 +375,6 @@ fn a_quarantined_plugin_blocks_passes_in_memory_until_the_host_clears_it() {
     let () = ok(beta.clear_quarantine(&mut world.registry));
     assert_eq!(beta.availability(), PluginAvailabilityV1::Available);
     assert_eq!(beta.last_failure(), None);
-    // Cleared, the Plugin runs again, and fails again.
     let again = err(world.pass());
     assert_eq!(
         classify_pass_failure(&again),
@@ -434,8 +389,6 @@ fn a_typed_non_commit_and_a_store_error_discard_the_pass_and_classify() {
     let alpha = world.add("alpha", "community.alpha", b"chain:community.alpha", PROMPT);
     let beta = world.add("beta", "community.beta", b"draft:community.beta", PROMPT);
 
-    // A typed non-committed outcome: an Event committed after staging moves
-    // the Logical Head, so the store reports an admission conflict.
     let staged = ok(world.stage());
     let _events = ok(world.store.append(
         world.timeline,
@@ -457,8 +410,6 @@ fn a_typed_non_commit_and_a_store_error_discard_the_pass_and_classify() {
     );
     assert_eq!(world.events().len(), 1);
 
-    // A store error: the erasure fence froze the Timeline after staging. A
-    // frozen Timeline cannot be read, so its Events were counted above.
     let staged = ok(world.stage());
     world.gate.freeze_timeline_for_test(world.timeline);
     let frozen = err(world.admit(&staged));
@@ -474,7 +425,6 @@ fn a_typed_non_commit_and_a_store_error_discard_the_pass_and_classify() {
         PassFailureV1::Host(operational)
     );
 
-    // Both discarded every staged Driver output and quarantined nobody.
     for handle in [&alpha, &beta] {
         assert_eq!(handle.committed_state(), initial());
         assert_eq!(
@@ -489,7 +439,6 @@ fn a_typed_non_commit_and_a_store_error_discard_the_pass_and_classify() {
     }
 }
 
-/// Lose the commit acknowledgement of one pass on a fresh world over `kind`, then recover it.
 fn lose_and_recover(kind: StoreKind) {
     let mut world = World::on(kind, PROBE);
     let tag = world.kind().tag();
@@ -501,10 +450,8 @@ fn lose_and_recover(kind: StoreKind) {
         .registry
         .admit_scheduled_pass(&mut LostPort(world.store.as_mut()), &admission));
     assert_eq!(classify_pass_failure(&lost), PassFailureV1::InDoubt);
-    // The lost commit landed, so recovery must find it rather than commit the batch afresh.
     assert_eq!(world.events().len(), 2, "{tag}");
 
-    // Nothing was discarded and nothing adopted: the exact basis is retained.
     for handle in [&alpha, &beta] {
         assert_eq!(handle.committed_state(), initial());
         assert_eq!(dispositions(handle), [ReceiptDispositionV1::Staged]);
@@ -515,14 +462,10 @@ fn lose_and_recover(kind: StoreKind) {
     assert!(matches!(blocked, RuntimeError::PendingDriverStep));
     assert_eq!(alpha.receipts().len(), 1);
 
-    // Recovery resubmits the retained basis: the state commits, no Driver
-    // runs again.
     let recovered = ok(world.registry.recover_scheduled_pass(world.store.as_mut()));
     let receipt = ok(recovered.ok_or("the recovery committed nothing"));
     assert_eq!(receipt.attempt_id(), admission.attempt_id, "{tag}");
 
-    // The receipt names exactly the Events on the Timeline: the lost commit and its recovery
-    // committed the batch once, and nothing is left in doubt.
     let events = world.events();
     let committed: Vec<EventId> = receipt
         .committed_events()
@@ -532,7 +475,6 @@ fn lose_and_recover(kind: StoreKind) {
     let stored: Vec<EventId> = events.iter().map(|event| event.id).collect();
     assert_eq!(stored.len(), 2, "{tag}");
     assert_eq!(committed, stored, "{tag}");
-    // A second recovery finds nothing in doubt and commits nothing more.
     let again = err(world.registry.recover_scheduled_pass(world.store.as_mut()));
     assert!(
         matches!(again, RuntimeError::NoScheduledAdmissionInDoubt),
