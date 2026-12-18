@@ -104,19 +104,21 @@ const ORDER: [QuotaRefusalV1; 5] = [
     QuotaRefusalV1::ActorRoot,
 ];
 
+const TIGHT_ONE: u64 = 1;
+const ROOMY_COUNT: u32 = 1_000;
+const ROOMY_REQUESTS: usize = 1_000;
+
 fn violating(mask: usize, now: Instant) -> Result<(), QuotaRefusalV1> {
-    let loose = |bit: usize, tight: u64| if mask & (1 << bit) == 0 { ROOMY } else { tight };
+    let tight = |bit: usize| mask & (1 << bit) != 0;
     let tight_limits = limits(
-        u32::try_from(loose(0, 1)).unwrap_or(0),
-        loose(1, 1),
-        usize::try_from(loose(2, 1)).unwrap_or(0),
+        if tight(0) { 1 } else { ROOMY_COUNT },
+        if tight(1) { TIGHT_ONE } else { ROOMY },
+        if tight(2) { 1 } else { ROOMY_REQUESTS },
     );
     let mut ledger = CounterfactualQuotaV1::new(tight_limits);
     admit(&mut ledger, CLAIM, 1, now);
-    let root_full = mask & (1 << 3) != 0;
-    ledger.check_commit(ulid(PRINCIPAL), ulid(ACTOR), 1, loose(4, 2), now, || {
-        !root_full
-    })
+    let free = if tight(4) { 2 } else { ROOMY };
+    ledger.check_commit(ulid(PRINCIPAL), ulid(ACTOR), 1, free, now, || !tight(3))
 }
 
 #[test]
@@ -470,4 +472,42 @@ fn a_corrupt_id_is_not_recorded_as_a_decoded_claim() {
     assert!(!admit(&mut ledger, CLAIM, 1, Instant::now()));
     assert_eq!(running(&ledger, 3), Ok(()));
     assert!(ledger.windows.is_empty());
+}
+
+#[test]
+fn ending_a_corrupt_id_leaves_the_ceiling_unchanged() {
+    let mut ledger = CounterfactualQuotaV1::new(limits(2, 3, 1));
+    ledger.restore_corrupt(ulid(CLAIM));
+    let before = ledger.clone();
+    ledger.member_ended(ulid(CLAIM), 0);
+    ledger.claim_ended(ulid(CLAIM));
+    assert_eq!(ledger, before);
+    assert_eq!(
+        ledger.check_host_ceiling(),
+        Err(QuotaRefusalV1::HostCeiling)
+    );
+}
+
+#[test]
+fn a_corrupt_entry_changes_no_running_or_actor_root_answer() {
+    let now = Instant::now();
+    let mut ledger = CounterfactualQuotaV1::new(limits(2, 1, 100));
+    ledger.restore_corrupt(ulid(CLAIM));
+    assert_eq!(commit(&ledger, 1, 2, now), Ok(()));
+    assert_eq!(commit(&ledger, 2, ROOMY, now), Err(QuotaRefusalV1::Running));
+    assert_eq!(commit(&ledger, 1, 1, now), Err(QuotaRefusalV1::ActorRoot));
+}
+
+#[test]
+fn an_existing_actor_root_skips_the_root_ceiling() {
+    let ledger = CounterfactualQuotaV1::new(SMALL);
+    let result = ledger.check_commit(
+        ulid(PRINCIPAL),
+        ulid(ACTOR),
+        1,
+        ROOMY,
+        Instant::now(),
+        || true,
+    );
+    assert_eq!(result, Ok(()));
 }

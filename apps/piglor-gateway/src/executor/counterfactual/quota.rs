@@ -126,21 +126,23 @@ impl CounterfactualQuotaV1 {
 
     /// Give back an in-flight slot of `principal`.
     pub fn end_in_flight(&mut self, principal: Ulid) {
-        let Some(taken) = self.in_flight.get_mut(&principal) else {
+        let Some(taken) = self.in_flight.get(&principal).copied() else {
             return;
         };
-        if *taken == 1 {
-            self.in_flight.remove(&principal);
-        } else {
-            *taken -= 1;
-        }
+        match taken.checked_sub(1).filter(|left| *left > 0) {
+            Some(left) => self.in_flight.insert(principal, left),
+            None => self.in_flight.remove(&principal),
+        };
     }
 
     /// Run every commit check in the order of the admission steps and return the first refusal.
     ///
     /// `root_slot_free` runs only when the earlier checks pass and tells whether
-    /// the store can open one more root Timeline; `free_slots` is the room left
-    /// on the actor root.
+    /// the store can open one more root Timeline; it must return true when the
+    /// actor root already exists, since the root ceiling applies only to an
+    /// absent root. `free_slots` is the room left on the actor root, and `now`
+    /// must never go backwards between calls. Windows are held in memory only
+    /// and start empty after a restart.
     ///
     /// # Errors
     /// The first [`QuotaRefusalV1`] in the order per-minute, running, host
@@ -161,8 +163,7 @@ impl CounterfactualQuotaV1 {
         self.check_actor_root(actor, members, free_slots)
     }
 
-    /// Record a committed claim of `members` open members and count it in the
-    /// window of `principal`; false and no change when the id is already known.
+    /// Record a committed claim and count it in the window; false and no change for a known id.
     pub fn admit_claim(
         &mut self,
         claim_event_id: Ulid,
@@ -180,11 +181,10 @@ impl CounterfactualQuotaV1 {
         true
     }
 
-    /// Record a stored claim at startup; false and no change when the id is
-    /// already known.
+    /// Record a stored claim at startup; false and no change for a known id.
     ///
     /// `ended_members` are the members that wrote a result; a terminal claim
-    /// has no open member at all.
+    /// ignores them and has no open member at all.
     pub fn restore_claim(
         &mut self,
         claim_event_id: Ulid,
@@ -209,9 +209,9 @@ impl CounterfactualQuotaV1 {
         )
     }
 
-    /// Record a stored claim that did not decode: it fills the host Timeline
-    /// and holds no member and no owner. False and no change when the id is
-    /// already known.
+    /// Record a claim that did not decode; it fills the host Timeline only.
+    ///
+    /// False and no change for a known id.
     pub fn restore_corrupt(&mut self, claim_event_id: Ulid) -> bool {
         !self.claims.contains_key(&claim_event_id) && self.corrupt.insert(claim_event_id)
     }
