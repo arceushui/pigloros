@@ -1,11 +1,3 @@
-//! Canonical CBOR of the guest contract types (ADR-061 `contract-v1`).
-//!
-//! Every record is an array of its fields in WIT order. `list<u8>`, including
-//! `digest32` and the 16-byte IDs, is a byte string, and `bounded-text` is
-//! text. A variant is `[case, payload]`, or `[case]` without a payload, and an
-//! `option` is `null` or its value. The decoder enforces each WIT count bound;
-//! semantic validation stays with the engine and the supervisor.
-
 use zeroize::{Zeroize, Zeroizing};
 
 use pos_runtime::community_plugin_host::{
@@ -20,21 +12,13 @@ use super::wire::{
 };
 use super::{WorkerEnvelopeErrorV1, MAX_TEXT_BYTES};
 
-/// WIT bound on one operational log message, in bytes.
 const MAX_LOG_MESSAGE_BYTES: usize = 256;
-/// WIT bound on `record-operational-log` calls.
 const MAX_LOG_CALLS: usize = 64;
-/// WIT bound on `EventDrafts` and on trace annotations.
 const MAX_RECORDS: usize = 1_024;
-/// WIT bound on dependency digests.
 const MAX_DIGESTS: usize = 4_096;
-/// WIT bound on descriptor lists: features and event schema digests.
 const MAX_DESCRIPTOR_ITEMS: usize = 256;
-/// PMF1 V1 bound on all `EventDraft` bytes (`event_bytes`).
 const MAX_EVENT_PAYLOAD_BYTES: usize = 16_777_216;
-/// WIT bound on a `canonical-coordinate`, in bytes.
 const MAX_COORDINATE_BYTES: usize = 128;
-/// Number of `plugin-error-code` cases.
 const ERROR_CASES: usize = 8;
 
 pub(super) fn write_invocation(writer: &mut Writer, invocation: &PluginInvocationV1) {
@@ -203,8 +187,6 @@ pub(super) fn read_output(reader: &mut EnvelopeReader<'_>) -> Decoded<PluginOutp
     })
 }
 
-/// Keep completed private items owned if a later item fails to decode.
-/// The callback reads this envelope's input, not every possible input lifetime.
 fn read_private_list<'input, T: Zeroize>(
     reader: &mut EnvelopeReader<'input>,
     max: usize,

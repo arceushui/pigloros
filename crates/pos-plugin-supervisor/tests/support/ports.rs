@@ -1,5 +1,3 @@
-//! The admission-port wrappers of the pass vectors.
-
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -11,7 +9,6 @@ use pos_core::{
 };
 use pos_runtime::ScheduledAdmissionStoreV1;
 
-/// A port that commits through the real store and then loses the outcome.
 pub struct LostPort<'a>(pub &'a mut dyn ScheduledAdmissionStoreV1);
 
 impl PipelineAdmissionPortV1 for LostPort<'_> {
@@ -108,7 +105,6 @@ impl FactualPrefixReadPortV1 for LostPort<'_> {
     }
 }
 
-/// A port whose admission fails with a deterministic store error, not an unknown outcome.
 pub struct FailingPort<'a>(pub &'a mut dyn ScheduledAdmissionStoreV1);
 
 impl PipelineAdmissionPortV1 for FailingPort<'_> {
@@ -201,12 +197,6 @@ impl FactualPrefixReadPortV1 for FailingPort<'_> {
     }
 }
 
-/// A port that stamps every admit call from a shared clock and then delegates.
-///
-/// The stamp is `fetch_add(1) + 1` of the clock, so it is ordered against every other recorder
-/// that shares the clock (the spy registry of the signed-release world stamps its evaluations the
-/// same way). It is a wrapper of an admission port, an implementation of a different trait than
-/// the Plugin trust policy registry, and calls no registry.
 pub struct StampedPort<'a> {
     db: &'a mut dyn ScheduledAdmissionStoreV1,
     clock: Arc<AtomicU64>,
@@ -214,7 +204,6 @@ pub struct StampedPort<'a> {
 }
 
 impl<'a> StampedPort<'a> {
-    /// A port over `db` that stamps from `clock`.
     #[must_use]
     pub const fn new(db: &'a mut dyn ScheduledAdmissionStoreV1, clock: Arc<AtomicU64>) -> Self {
         Self {
@@ -224,7 +213,6 @@ impl<'a> StampedPort<'a> {
         }
     }
 
-    /// The stamp of each admit call, in call order.
     #[must_use]
     pub fn stamps(&self) -> &[u64] {
         &self.stamps
@@ -323,13 +311,6 @@ impl FactualPrefixReadPortV1 for StampedPort<'_> {
     }
 }
 
-/// A port that refuses the staged batch at the Tick-Boundary commit with a typed outcome.
-///
-/// It refuses as the store's own approval (the authority and policy check of
-/// `admit_pipeline_batch`) does when the authority is revoked or expired or the policy cannot be
-/// determined: the store commits nothing and the outcome is returned.
-///
-/// Every other call, the prefix reads that build the basis included, goes to the real store.
 pub struct RefusingPort<'a> {
     db: &'a mut dyn ScheduledAdmissionStoreV1,
     outcome: PipelineOutcomeV1,
@@ -337,7 +318,6 @@ pub struct RefusingPort<'a> {
 }
 
 impl<'a> RefusingPort<'a> {
-    /// A port over `db` whose approval refuses every batch with `outcome`.
     #[must_use]
     pub const fn new(
         db: &'a mut dyn ScheduledAdmissionStoreV1,
@@ -350,7 +330,6 @@ impl<'a> RefusingPort<'a> {
         }
     }
 
-    /// How many batches reached the approval, which shows that the refusal was injected.
     #[must_use]
     pub const fn calls(&self) -> usize {
         self.calls
