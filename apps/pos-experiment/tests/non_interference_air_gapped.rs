@@ -1033,6 +1033,19 @@ mod linux_subject_dispatch {
         );
         assert!(limits.launch[6] >= worker.file_size_bytes);
         assert_eq!(limits.broker[6], limits.launch[6]);
+        // The rest of the staged ceilings: 256 MiB memory, 64 tasks, the 57 s
+        // attempt watchdog, 1 MiB output and a 16 MiB `/work`, in the attempt
+        // limits and in the case's deterministic budget alike.
+        for staged in [limits.broker, limits.launch] {
+            assert_eq!(
+                [staged[0], staged[2], staged[4], staged[8], staged[9]],
+                [256 * 1024 * 1024, 64, 57_000, 1024 * 1024, 16 * 1024 * 1024]
+            );
+        }
+        assert_eq!(
+            [limits.budget[0], limits.budget[4], limits.budget[5]],
+            [256 * 1024 * 1024, 1024 * 1024, 16 * 1024 * 1024]
+        );
         let corpus = air_gapped_corpus_with_payloads(limits.watchdog_ms, limits.budget, &payloads)?;
         assert!(!corpus.archive.is_empty());
 
@@ -1257,24 +1270,41 @@ mod linux_subject_dispatch {
         };
         use pos_reference::provider_admission::test_support::admitted_execution;
 
+        // A missing or undecodable evaluation template is reported with the
+        // read error's text and the decode error's debug form.
         let exports = tempfile::tempdir()?;
-        assert!(GuestSandboxExecutorV1::connect_with(
-            exports.path(),
-            NonZeroU64::MIN,
-            || Err("admit".to_owned()),
-            |_, _| Ok(StubExchange { succeed: false }),
-            1_800_000_000,
-        )
-        .is_err());
+        let missing = fs::read(exports.path().join("evaluation"))
+            .err()
+            .map(|error| error.to_string());
+        assert!(missing.is_some());
+        assert_eq!(
+            GuestSandboxExecutorV1::connect_with(
+                exports.path(),
+                NonZeroU64::MIN,
+                || Err("admit".to_owned()),
+                |_, _| Ok(StubExchange { succeed: false }),
+                1_800_000_000,
+            )
+            .err(),
+            missing
+        );
         fs::write(exports.path().join("evaluation"), b"not-cbor")?;
-        assert!(GuestSandboxExecutorV1::connect_with(
-            exports.path(),
-            NonZeroU64::MIN,
-            || Err("admit".to_owned()),
-            |_, _| Ok(StubExchange { succeed: false }),
-            1_800_000_000,
-        )
-        .is_err());
+        let undecodable =
+            pos_reference::evaluator_protocol::EvaluationRequest::from_canonical_cbor(b"not-cbor")
+                .err()
+                .map(|error| format!("{error:?}"));
+        assert!(undecodable.is_some());
+        assert_eq!(
+            GuestSandboxExecutorV1::connect_with(
+                exports.path(),
+                NonZeroU64::MIN,
+                || Err("admit".to_owned()),
+                |_, _| Ok(StubExchange { succeed: false }),
+                1_800_000_000,
+            )
+            .err(),
+            undecodable
+        );
 
         let (evaluation, admitted) = admitted_execution()?;
         fs::write(
