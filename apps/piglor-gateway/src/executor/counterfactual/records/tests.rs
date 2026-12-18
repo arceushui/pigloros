@@ -1825,7 +1825,7 @@ fn head_shape(initial: u8, rest: &[u8]) -> (usize, usize) {
     (1 + extra, skip)
 }
 
-fn head_positions(payload: &[u8]) -> Vec<usize> {
+fn walk(payload: &[u8]) -> (Vec<usize>, usize) {
     let mut positions = Vec::new();
     let mut at = 0;
     while at < payload.len() {
@@ -1833,22 +1833,26 @@ fn head_positions(payload: &[u8]) -> Vec<usize> {
         let (size, skip) = head_shape(payload[at], &payload[at + 1..]);
         at += size + skip;
     }
-    positions
+    (positions, at)
 }
 
-fn is_corrupt_at(payload: &[u8], decoder: Decoder, position: usize) -> bool {
+fn head_positions(payload: &[u8]) -> Vec<usize> {
+    walk(payload).0
+}
+
+fn accepted_byte(payload: &[u8], decoder: Decoder, position: usize) -> Option<u8> {
     let reserved = [0x1c, 0x1d, 0x1e, 0x1f, 0x5c, 0x5d, 0x5e, 0x5f];
-    reserved.iter().all(|byte| {
+    reserved.into_iter().find(|byte| {
         let mut changed = payload.to_vec();
         changed[position] = *byte;
-        decoder(&changed) == CORRUPT
+        decoder(&changed) != CORRUPT
     })
 }
 
-fn first_accepted_head(payload: &[u8], decoder: Decoder) -> Option<usize> {
+fn first_accepted_head(payload: &[u8], decoder: Decoder) -> Option<(usize, u8)> {
     head_positions(payload)
         .into_iter()
-        .find(|position| !is_corrupt_at(payload, decoder, *position))
+        .find_map(|at| accepted_byte(payload, decoder, at).map(|byte| (at, byte)))
 }
 
 fn first_accepted_prefix(payload: &[u8], decoder: Decoder) -> Option<usize> {
@@ -1874,6 +1878,13 @@ fn reserved_head_bytes_in_every_vector_are_corrupt() {
             None,
             "vector {index}"
         );
+    }
+}
+
+#[test]
+fn the_head_walk_ends_exactly_at_the_end_of_every_vector() {
+    for (index, (payload, _)) in vector_entries().into_iter().enumerate() {
+        assert_eq!(walk(&payload).1, payload.len(), "vector {index}");
     }
 }
 
