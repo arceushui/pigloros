@@ -1,10 +1,3 @@
-//! ADR-097 section 3: the exact `subject.data.v1` (SDP1) payload.
-//!
-//! This structural codec supplies the complete clear header for SDC1's
-//! context binding. It does not register a field schema, authenticate an
-//! Event, authorize a key, or activate an encryption consumer. Those checks
-//! remain mandatory at the owner adapter before encryption or decryption.
-
 use pos_core::EntityId;
 use thiserror::Error;
 use ulid::Ulid;
@@ -17,25 +10,18 @@ use crate::subject_ciphertext::{
 };
 use crate::subject_key::SubjectKeyUseV1;
 
-/// The containing Event payload limit, including the outer SDP1 envelope.
 pub const MAX_SUBJECT_DATA_BYTES: usize = 262_144;
-/// The Event type whose payload has the SDP1 schema.
 pub const SUBJECT_DATA_EVENT_TYPE: &str = "subject.data.v1";
 const MAGIC: [u8; 4] = *b"SDP1";
 
-/// A payload-free structural SDP1 failure.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum SubjectDataErrorV1 {
-    /// Wrong CBOR type, noncanonical encoding, cardinality or trailing data.
     #[error("invalid SDP1 encoding")]
     InvalidEncoding,
-    /// The complete payload or field tag exceeds its accepted bound.
     #[error("SDP1 bound exceeded")]
     BoundsExceeded,
-    /// Magic, version, subject, tag or nested schema fields do not match.
     #[error("invalid SDP1 header")]
     InvalidHeader,
-    /// The nested SDC1 envelope is structurally invalid.
     #[error(transparent)]
     Ciphertext(#[from] SubjectCiphertextErrorV1),
 }
@@ -50,11 +36,6 @@ impl StrictCborError for SubjectDataErrorV1 {
     }
 }
 
-/// Encode the exact four-field SDP1 public header before SDC1 encryption.
-///
-/// The caller must independently establish that `field_tag` is registered
-/// for an actual subject field; this validates only its wire grammar.
-///
 /// # Errors
 /// Returns a closed error for a nil subject, an empty/non-ASCII field tag,
 /// or a field tag longer than 128 bytes.
@@ -71,7 +52,6 @@ pub fn subject_data_public_header(
     Ok(encode_header(subject, field_tag))
 }
 
-/// A structurally validated SDP1 payload, retaining its exact canonical bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectDataV1 {
     ciphertext: SubjectCiphertextV1,
@@ -79,8 +59,6 @@ pub struct SubjectDataV1 {
 }
 
 impl SubjectDataV1 {
-    /// Wrap a data-use SDC1 envelope in its exact containing Event payload.
-    ///
     /// # Errors
     /// Rejects a wrong SDC1 use, Event type or schema, or a payload above
     /// 256 KiB including outer framing. No allocation of that payload occurs
@@ -104,9 +82,6 @@ impl SubjectDataV1 {
         Ok(Self { ciphertext, bytes })
     }
 
-    /// Decode exactly one bounded canonical payload and compare every field
-    /// duplicated in SDC1. This does not verify its authentication tag.
-    ///
     /// # Errors
     /// Returns a closed error for framing, bounds, invalid nested ciphertext,
     /// or a mismatch between the outer subject/tag and the nested envelope.
@@ -130,20 +105,16 @@ impl SubjectDataV1 {
         Self::new(ciphertext)
     }
 
-    /// The exact canonical containing Event payload.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// The complete four-field public header, excluding only ciphertext.
     #[must_use]
     pub fn public_header(&self) -> Vec<u8> {
         encode_header(self.ciphertext.subject_id(), self.ciphertext.field_tag())
     }
 
-    /// The nested ciphertext. Authentication still requires a verified
-    /// committed Event, this payload's complete header and the registered tag.
     #[must_use]
     pub const fn ciphertext(&self) -> &SubjectCiphertextV1 {
         &self.ciphertext

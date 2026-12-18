@@ -1,9 +1,3 @@
-//! Mathematical signing helpers for the portable ADR-099 `FSM1` seam.
-//!
-//! These helpers deliberately do not publish a sidecar or authorize Replay.
-//! The later local publication authority must hold registry authorization
-//! through its own transaction and must not use this standalone helper.
-
 use ed25519_dalek::VerifyingKey;
 use pos_core::{
     CanonicalBytes, CoreError, ForkAdmissionRecordV1, ForkAttributionCodecErrorV1,
@@ -16,23 +10,14 @@ use crate::{
     signing::verifying_key_from_public_key,
 };
 
-/// Closed errors for admission-bound signature-only construction.
 #[derive(Debug, thiserror::Error)]
 pub enum ForkAttributionSigningErrorV1 {
-    /// The supplied local attribution records do not form a valid construction input.
     #[error(transparent)]
     Codec(#[from] ForkAttributionCodecErrorV1),
-    /// The current key registry rejected the derived attribution identity.
     #[error(transparent)]
     Registry(#[from] KeyRegistryErrorV1),
 }
 
-/// Sign an `FSM1` whose creator and duplicate `FRM1` coordinates match local `FAR1`.
-///
-/// The supplied admission record is structural input only. This helper does
-/// not assert that it is a committed host authority or publish the resulting
-/// record; #452 owns that durable authority boundary.
-///
 /// # Errors
 ///
 /// Returns the precise codec error for invalid construction input, or the
@@ -58,12 +43,6 @@ pub fn sign_local_fork_manifest_from_admission_signature_only<R: KeyRegistrySign
     )
 }
 
-/// Sign an admission-bound `FSM1` for an already held registry identity.
-///
-/// The identity is checked by the same `FSM1` constructor as decoded records,
-/// then bound to the supplied local `FAR1`, before the registry can sign. It
-/// does not grant admission or publication authority.
-///
 /// # Errors
 ///
 /// Returns [`ForkAttributionCodecErrorV1::FieldOutOfBounds`] for a zero epoch
@@ -89,11 +68,6 @@ pub fn sign_local_fork_manifest_for_identity_signature_only<R: KeyRegistrySignin
     Ok(unsigned.with_signature(signature))
 }
 
-/// Verify only the mathematical ADR-065 role signature in `FSM1`.
-///
-/// Successful output does not prove that a Fork was admitted or that a sidecar
-/// was atomically published; consumers must use the later trusted read seam.
-///
 /// # Errors
 ///
 /// Returns [`CoreError::SignatureVerificationFailed`] for invalid public key,

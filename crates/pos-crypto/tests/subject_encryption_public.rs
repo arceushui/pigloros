@@ -94,9 +94,7 @@ const FIELD_AAD: &str = concat!(
     "52a32b8dde63271248768be2856d3419f22fbf0e8c9092ad6ed0434f4c00000000",
     "0000000000000001",
 );
-/// The consent purpose `"demo"` as a canonical CBOR text string.
 const CONSENT_PLAINTEXT: &[u8] = b"\x64demo";
-/// The subject field value: the CBOR byte string `h'0102'`.
 const FIELD_PLAINTEXT: &[u8] = b"\x42\x01\x02";
 
 fn hex(text: &str) -> Vec<u8> {
@@ -117,7 +115,6 @@ fn fixed<const N: usize>(bytes: &[u8]) -> [u8; N] {
     std::array::from_fn(|index| bytes[index])
 }
 
-/// `N` ascending bytes starting at `start`.
 fn ascending<const N: usize>(start: u8) -> [u8; N] {
     let mut out = [0; N];
     let mut value = start;
@@ -199,26 +196,22 @@ fn params() -> SubjectKeyWrapParamsV1 {
     }
 }
 
-/// The golden wrap inputs after `edit`.
 fn params_with(edit: impl FnOnce(&mut SubjectKeyWrapParamsV1)) -> SubjectKeyWrapParamsV1 {
     let mut params = params();
     edit(&mut params);
     params
 }
 
-/// The golden root and PRF sealed over the golden inputs after `edit`.
 fn seal_with(
     edit: impl FnOnce(&mut SubjectKeyWrapParamsV1),
 ) -> Result<SubjectKeyWrapV1, SubjectKeyWrapErrorV1> {
     SubjectKeyWrapV1::seal(params_with(edit), &root(), &prf())
 }
 
-/// The golden wrap, sealed through the public API.
 fn golden_wrap() -> Result<SubjectKeyWrapV1, SubjectKeyWrapErrorV1> {
     seal_with(|_| ())
 }
 
-/// The fingerprint of the root that `wrap` releases to `prf`.
 fn opened(
     wrap: &SubjectKeyWrapV1,
     prf: &SubjectPrfOutputV1,
@@ -226,7 +219,6 @@ fn opened(
     wrap.open(prf).map(|root| root.material_digest())
 }
 
-/// The SKW1 record `bytes` with its wrapped root replaced by `wrapped_root`.
 fn transplanted(
     bytes: &[u8],
     wrapped_root: &[u8],
@@ -255,7 +247,6 @@ fn wrap_items() -> Vec<Vec<u8>> {
     ]
 }
 
-/// The golden root's subkey for `key_use`, unwrapped from the golden wrap.
 fn golden_subkey(key_use: SubjectKeyUseV1) -> Result<SubjectSubkeyV1, SubjectKeyWrapErrorV1> {
     let wrap = SubjectKeyWrapV1::from_bytes(&hex(WRAP))?;
     let root = wrap.open(&prf())?;
@@ -285,7 +276,6 @@ fn field_event() -> TimelineEventEnvelopeInputV1 {
     event(0x40, 2, "subject.data.v1")
 }
 
-/// The consent vector's Event after `edit`.
 fn consent_with(
     edit: impl FnOnce(&mut TimelineEventEnvelopeInputV1),
 ) -> TimelineEventEnvelopeInputV1 {
@@ -294,7 +284,6 @@ fn consent_with(
     event
 }
 
-/// The subject-field vector's Event after `edit`.
 fn field_with(
     edit: impl FnOnce(&mut TimelineEventEnvelopeInputV1),
 ) -> TimelineEventEnvelopeInputV1 {
@@ -303,7 +292,6 @@ fn field_with(
     event
 }
 
-/// The golden consent ciphertext, encrypted through the public API.
 fn consent_ciphertext() -> Result<SubjectCiphertextV1, Box<dyn std::error::Error>> {
     let subkey = golden_subkey(SubjectKeyUseV1::Bootstrap)?;
     let header = hex(CONSENT_HEADER);
@@ -318,7 +306,6 @@ fn consent_ciphertext() -> Result<SubjectCiphertextV1, Box<dyn std::error::Error
     )?)
 }
 
-/// The plaintext length that `ciphertext` releases, or the refusal.
 fn released(
     ciphertext: &SubjectCiphertextV1,
     subkey: &SubjectSubkeyV1,
@@ -357,14 +344,12 @@ fn nonce(counter: u64) -> [u8; 12] {
     nonce
 }
 
-/// The V1 nonce of `counter` with the fixed field `fixed_field` instead.
 fn prefixed_nonce(fixed_field: u32, counter: u64) -> [u8; 12] {
     let [_, _, _, _, nonce @ ..] =
         ((u128::from(fixed_field) << 64) | u128::from(counter)).to_be_bytes();
     nonce
 }
 
-/// AES-256-GCM computed with the `aes-gcm` crate directly.
 fn reference_seal(key: &str, nonce: &[u8], aad: &str, plaintext: &[u8]) -> Option<Vec<u8>> {
     let key: [u8; 32] = fixed(&hex(key));
     let nonce: [u8; 12] = fixed(nonce);
@@ -402,9 +387,6 @@ fn golden_wrap_decodes_opens_and_round_trips() -> TestResult {
 
 #[test]
 fn published_derived_keys_produce_the_published_ciphertexts() {
-    // The crate never exposes a derived key. These reference encryptions
-    // under the published wrapping key and subkeys produce exactly the bytes
-    // that the crate produces in the vector tests, binding each published key.
     let wrap_nonce = hex("000000000000000000000001");
     let wrapped = reference_seal(WRAPPING_KEY, &wrap_nonce, WRAP_AAD, &ascending::<32>(0));
     assert_eq!(wrapped, Some(hex(WRAPPED_ROOT)));
@@ -663,7 +645,6 @@ fn rp_id_grammar_rejects_everything_else() {
 
 #[test]
 fn integer_heads_use_shortest_forms_at_every_boundary() -> TestResult {
-    // Field 5 (epoch) starts at byte 67 of the record.
     let cases: [(u64, &[u8]); 10] = [
         (1, &[0x01]),
         (23, &[0x17]),
@@ -686,7 +667,6 @@ fn integer_heads_use_shortest_forms_at_every_boundary() -> TestResult {
         assert_eq!(SubjectKeyWrapV1::from_bytes(&bytes)?, wrap);
         assert_eq!(opened(&wrap, &prf()), Ok(root().material_digest()));
     }
-    // Field 7 (credential ID) starts at byte 78 when the epoch is 1.
     let long = seal_with(|params| params.credential_id = vec![3; 300])?;
     let bytes = long.to_bytes();
     assert_eq!(&bytes[78..81], &[0x59, 0x01, 0x2c]);
@@ -1327,7 +1307,6 @@ fn the_encoding_limit_holds_at_its_exact_bound() -> TestResult {
         SubjectCiphertextV1::encrypt(&subkey, 1, &event, &header, "value", plaintext)
     };
     let probe = encrypt(FIELD_PLAINTEXT)?;
-    // A sealed field of at least 64 KiB has a five-byte byte-string head.
     let largest = MAX_SUBJECT_CIPHERTEXT_BYTES - probe.associated_data().len() - 5 - 16;
     let exact = encrypt(&vec![7; largest])?;
     assert_eq!(exact.as_bytes().len(), MAX_SUBJECT_CIPHERTEXT_BYTES);

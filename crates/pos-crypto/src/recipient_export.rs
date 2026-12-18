@@ -1,8 +1,3 @@
-//! TEP1 plaintext snapshots and TRX1 HPKE recipient envelopes.
-//!
-//! This module is deliberately a codec boundary.  It neither authorizes an
-//! export nor imports a decrypted candidate into an `EventStore`.
-
 use ciborium::Value;
 use hpke::{
     aead::ChaCha20Poly1305,
@@ -42,32 +37,24 @@ const MAX_ENVELOPE_BYTES: usize = MAX_PAYLOAD_BYTES + MAX_CHUNKS * TAG_BYTES + 1
 const HEADER_DOMAIN: &[u8] = b"pigloros/timeline-recipient-export-header/v1\0";
 const PAYLOAD_DOMAIN: &[u8] = b"pigloros/timeline-export-payload/v1\0";
 const RECIPIENT_OWNER_PREFIX: &str = "recipient:";
-/// TRX1 has eight scalar fields, a ten-field header, and at most
-/// `MAX_CHUNKS` ciphertext byte strings.
 const TRX_CBOR_LIMITS: CborLimits = CborLimits {
     items: MAX_CHUNKS + 32,
     array_items: MAX_CHUNKS,
     string_bytes: CHUNK_BYTES + TAG_BYTES,
 };
-/// TEP1 has twelve top-level items plus at most thirteen items per Event.
 const TEP_CBOR_LIMITS: CborLimits = CborLimits {
     items: MAX_EVENTS * 13 + 12,
     array_items: MAX_EVENTS,
     string_bytes: MAX_EVENT_PAYLOAD_BYTES,
 };
 
-/// Bounds enforced by the CBOR preflight before general decoding.
 #[derive(Clone, Copy)]
 struct CborLimits {
-    /// Maximum total data items, including nested items.
     items: usize,
-    /// Maximum declared length of any one array.
     array_items: usize,
-    /// Maximum declared length of any one byte or text string.
     string_bytes: usize,
 }
 
-/// Closed failures for the recipient export codec.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum RecipientExportErrorV1 {
     #[error("recipient export encoding is invalid")]
@@ -86,7 +73,6 @@ pub enum RecipientExportErrorV1 {
     EncryptionFailed,
 }
 
-/// Public routing metadata authenticated by the TRX1 HPKE context.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecipientExportHeaderV1 {
     pub export_id: [u8; 16],
@@ -98,7 +84,6 @@ pub struct RecipientExportHeaderV1 {
     pub chunk_count: u32,
 }
 
-/// An exact TRX1 envelope.  Its bytes are deterministic after HPKE encapsulation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecipientTimelineExportV1 {
     pub header: RecipientExportHeaderV1,
@@ -106,7 +91,6 @@ pub struct RecipientTimelineExportV1 {
     pub ciphertext_chunks: Vec<Vec<u8>>,
 }
 
-/// A complete encrypted recipient export and its private TEP1 identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EncryptedTimelineExportV1 {
     pub envelope: RecipientTimelineExportV1,
@@ -114,14 +98,12 @@ pub struct EncryptedTimelineExportV1 {
 }
 
 impl EncryptedTimelineExportV1 {
-    /// Return the exact deterministic CBOR TRX1 envelope bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         self.envelope.encode()
     }
 }
 
-/// An authenticated candidate export and its private TEP1 identity.
 #[derive(Clone, Debug)]
 pub struct DecryptedTimelineExportV1 {
     pub export: TimelineExport,
@@ -129,8 +111,6 @@ pub struct DecryptedTimelineExportV1 {
 }
 
 impl RecipientTimelineExportV1 {
-    /// Decode an exact canonical TRX1 envelope without accessing private material.
-    ///
     /// # Errors
     /// Returns an encoding or bounds error for any invalid envelope.
     pub fn decode(encoded: &[u8]) -> Result<Self, RecipientExportErrorV1> {
@@ -171,7 +151,6 @@ impl RecipientTimelineExportV1 {
         Ok(envelope)
     }
 
-    /// Return the exact deterministic CBOR envelope bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -218,11 +197,6 @@ const fn validate_envelope_length(length: usize) -> Result<(), RecipientExportEr
     Ok(())
 }
 
-/// Encrypt one complete TEP1 own-segment export into a new TRX1 envelope.
-///
-/// `export_id` is host supplied so the host can create and reserve it inside
-/// its publication transaction. It must be fresh and nonzero.
-///
 /// # Errors
 /// Returns a structural, bounds, identity, or encryption error before
 /// constructing a partial result.
@@ -286,8 +260,6 @@ pub fn encrypt_timeline_export_v1(
     })
 }
 
-/// Authenticate and decode TRX1, returning a structural candidate export.
-///
 /// # Errors
 /// Returns an encoding, identity, or authentication error without exposing
 /// plaintext when the envelope cannot be verified.
@@ -347,7 +319,6 @@ pub fn decrypt_timeline_export_v1(
     })
 }
 
-/// Return the private, local idempotency digest for exact TEP1 bytes.
 #[must_use]
 pub fn timeline_export_payload_digest_v1(payload: &[u8]) -> Hash {
     digest(PAYLOAD_DOMAIN, payload)
@@ -513,11 +484,6 @@ fn validate_export(export: &TimelineExport) -> Result<(), RecipientExportErrorV1
     Ok(())
 }
 
-/// Rebuild each Event's first-commit origin from the export's own coordinates.
-///
-/// Only `decode_payload` output reaches this function, and its
-/// `validate_export` pass has already rejected any `inherited_prefix + seq`
-/// overflow, so the saturating sum is always the exact sum.
 fn reconstruct_event_origins(export: &mut TimelineExport) {
     let origin_timeline_id = export.timeline.id();
     let inherited_prefix = export
@@ -718,11 +684,6 @@ fn chunk_aad(header_digest: Hash, index: u32, is_final: bool) -> Vec<u8> {
     out.push(if is_final { 0xf5 } else { 0xf4 });
     out
 }
-/// Rebuild the exact RKP1 descriptor named by TRX1 header fields 4, 6, and 7.
-///
-/// The V1 owner is `recipient:` plus the grantee's lowercase 32-digit
-/// hexadecimal `EntityId`. Re-deriving it through the grantee-bound
-/// constructor and requiring exact owner equality rejects every other spelling.
 fn decode_recipient(
     owner: &str,
     epoch: u64,
@@ -858,10 +819,6 @@ fn head(out: &mut Vec<u8>, major: u8, value: u64) {
     }
 }
 
-/// Reject unbounded CBOR before the general-purpose decoder can materialise it.
-///
-/// The structural decoders below enforce the fixed schemas. This pass only
-/// permits the primitive forms used by TEP1/TRX1 and caps depth and items.
 fn preflight_cbor(bytes: &[u8], limits: CborLimits) -> Result<(), RecipientExportErrorV1> {
     let mut position = 0;
     let mut items = 0;
@@ -1138,7 +1095,6 @@ mod tests {
         })
     }
 
-    /// Seal `payload` with a caller-chosen AAD final bit for each chunk.
     fn encrypt_payload_marking_final(
         payload: &[u8],
         recipient: RecipientKeyDescriptorV1,
@@ -1322,7 +1278,6 @@ mod tests {
         Ok(())
     }
 
-    /// A payload and the final-bit marker its chunks are sealed with.
     type FinalBitCase<'a> = (&'a [u8], fn(usize, usize) -> bool);
 
     #[test]
@@ -1334,11 +1289,8 @@ mod tests {
         assert_eq!(double.len().div_ceil(CHUNK_BYTES), 2);
         let mut rng = StdRng::from_seed([24; 32]);
         let cases: [FinalBitCase<'_>; 3] = [
-            // A sole chunk sealed as non-final.
             (&single, |_, _| false),
-            // The last of two chunks sealed as non-final.
             (&double, |_, _| false),
-            // A non-final chunk sealed as final.
             (&double, |_, _| true),
         ];
         for (payload, is_final) in cases {
@@ -1673,7 +1625,6 @@ mod tests {
                 Err(RecipientExportErrorV1::InvalidEncoding)
             );
         }
-        // 65,553 string bytes and 16,385 array items exceed their preflight caps.
         for encoded in [vec![0x5a, 0, 1, 0, 17], vec![0x9a, 0, 0, 0x40, 1]] {
             assert_eq!(
                 RecipientTimelineExportV1::decode(&encoded),

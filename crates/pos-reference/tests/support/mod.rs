@@ -833,6 +833,9 @@ struct CorpusOptions<'a> {
     fixture_budgets: &'a [[u64; 8]; 7],
     /// The checked-in members of a real provider, which replace the test provider's.
     real: Option<&'a RealProviderFixtures>,
+    /// Optional additional family-0 payloads appended after the 7 standard
+    /// family fixtures (indexed at ordinals `7..7 + payloads.len()`).
+    extra_payloads: Option<&'a [Vec<u8>]>,
 }
 
 impl CorpusOptions<'_> {
@@ -877,6 +880,7 @@ impl Default for CorpusOptions<'_> {
             trust_mutation: None,
             fixture_budgets: &DEFAULT_FIXTURE_BUDGETS,
             real: None,
+            extra_payloads: None,
         }
     }
 }
@@ -958,6 +962,25 @@ pub fn air_gapped_corpus_with_limits(watchdog_ms: u64, budget: [u64; 8]) -> Test
         mode: 1,
         watchdog_ms,
         fixture_budgets: &[budget; 7],
+        ..CorpusOptions::default()
+    })
+}
+
+/// Build an Air-Gapped corpus with `watchdog_ms` and `budget` plus
+/// caller-supplied `extra_payloads` appended at ordinals `7..7 + extra_payloads.len()`.
+///
+/// # Errors
+/// Returns an error if canonical encoding or fixture construction fails.
+pub fn air_gapped_corpus_with_payloads(
+    watchdog_ms: u64,
+    budget: [u64; 8],
+    extra_payloads: &[Vec<u8>],
+) -> TestResult<Corpus> {
+    corpus_for_options(CorpusOptions {
+        mode: 1,
+        watchdog_ms,
+        fixture_budgets: &[budget; 7],
+        extra_payloads: Some(extra_payloads),
         ..CorpusOptions::default()
     })
 }
@@ -1219,6 +1242,7 @@ fn corpus_for_options(options: CorpusOptions<'_>) -> TestResult<Corpus> {
         trust_mutation,
         fixture_budgets,
         real: _,
+        extra_payloads: _,
     } = options;
     let signing_key = SigningKey::from_bytes(&[9; 32]);
     let execution_profile = execution_profile(profile_mutation, budget_maximum(fixture_budgets))?;
@@ -1949,7 +1973,7 @@ fn fixtures(
     options: CorpusOptions<'_>,
 ) -> TestResult<Vec<Value>> {
     let identity = options.identity();
-    (0_u64..=6)
+    let mut all_fixtures: Vec<Value> = (0_u64..=6)
         .map(|family| -> TestResult<Value> {
             let case_id = options.case_id(family)?;
             let real = options
@@ -1961,6 +1985,12 @@ fn fixtures(
             let evidence_path = format!("fixtures/case-{family}.evidence");
             let output_path = format!("fixtures/case-{family}.expected");
             insert_family_members(members, family, real, expected, options)?;
+            if let Some(payload) = options
+                .extra_payloads
+                .and_then(|payloads| payloads.get(usize::try_from(family).ok()?))
+            {
+                members.insert(payload_path.clone(), (payload.clone(), 0));
+            }
             let provider = identity.key();
             let (transition, trust_binding, release_binding) = downgrade_bindings(
                 members,
@@ -2027,7 +2057,100 @@ fn fixtures(
             fixture.push(bytes(&digest));
             Ok(array(fixture))
         })
-        .collect()
+        .collect::<TestResult<Vec<Value>>>()?;
+    if let Some(extra_payloads) = options.extra_payloads {
+        append_extra_provider_fixtures(
+            &mut all_fixtures,
+            members,
+            signing_key,
+            [execution, trust],
+            options,
+            extra_payloads,
+        )?;
+    }
+    Ok(all_fixtures)
+}
+
+fn append_extra_provider_fixtures(
+    all_fixtures: &mut Vec<Value>,
+    members: &mut BTreeMap<String, (Vec<u8>, u8)>,
+    signing_key: &SigningKey,
+    [execution, trust]: [[u8; 32]; 2],
+    options: CorpusOptions<'_>,
+    extra_payloads: &[Vec<u8>],
+) -> TestResult<()> {
+    let base = options.identity();
+    let provider_count = extra_payloads.len().div_ceil(7).max(1);
+    let capabilities = vec![text(TEST_CAPABILITY)];
+    for provider_index in 1..provider_count {
+        let provider_id = format!("{}-{provider_index:02}", base.id);
+        let identity = ProviderIdentity {
+            id: &provider_id,
+            version: base.version,
+            abi_major: base.abi_major,
+            abi_minor: base.abi_minor,
+        };
+        for family in 0_u64..=6 {
+            let slot = provider_index * 7 + usize::try_from(family)?;
+            let case_id = format!("case-{provider_index:02}-{family}");
+            let payload_path = format!("fixtures/{case_id}.input");
+            let payload = extra_payloads
+                .get(slot)
+                .cloned()
+                .unwrap_or_else(|| vec![u8::try_from(family).unwrap_or(0)]);
+            members.insert(payload_path.clone(), (payload, 0));
+            let (transition, trust_binding, release_binding) = downgrade_bindings_for_identity(
+                members,
+                signing_key,
+                (&case_id, family),
+                [execution, trust],
+                identity,
+                options,
+            )?;
+            let expectation = fixture_expectation(
+                members,
+                &format!("fixtures/case-{family}.evidence"),
+                &format!("fixtures/case-{family}.expected"),
+                oracle_mode(options),
+                options.failure_outcome,
+                family,
+            )?;
+            let replay_claim = failure_replay_claim(family, options.failure_redaction_state);
+            let budget = options.fixture_budgets[usize::try_from(family)?];
+            let mut fixture = vec![
+                text(&case_id),
+                Value::Bool(true),
+                uint(options.claim_layer),
+                uint(family),
+                identity.key(),
+                uint(adapter_code(options.subject_adapter)),
+                bytes(&execution),
+                array(vec![uint(0), uint(1)]),
+                descriptor(
+                    members,
+                    &format!("providers/test-provider/schema-{family}.json"),
+                )?,
+                descriptor(members, &payload_path)?,
+                expectation.auxiliary,
+                expectation.oracle,
+                expectation.expected_outcome,
+                expectation.expected_error,
+                uint(u64::from(replay_claim)),
+                uint(u64::from(replay_claim)),
+                budget_value(budget),
+                array(vec![uint(options.watchdog_ms)]),
+                array(vec![Value::Bool(false), array(capabilities.clone())]),
+                trust_binding,
+                release_binding,
+                provenance(),
+                transition,
+            ];
+            let digest = hash_contract("PiglorOS.Conformance.Fixture.v1", &array(fixture.clone()))?;
+            fixture.push(bytes(&digest));
+            all_fixtures.push(array(fixture));
+        }
+    }
+    Ok(())
 }
 
 /// Insert the payload, evidence-status and oracle members of `family`.
@@ -2064,10 +2187,27 @@ fn downgrade_bindings(
     [execution, trust]: [[u8; 32]; 2],
     options: CorpusOptions<'_>,
 ) -> TestResult<(Value, Value, Value)> {
+    downgrade_bindings_for_identity(
+        members,
+        signing_key,
+        (case_id, family),
+        [execution, trust],
+        options.identity(),
+        options,
+    )
+}
+
+fn downgrade_bindings_for_identity(
+    members: &mut BTreeMap<String, (Vec<u8>, u8)>,
+    signing_key: &SigningKey,
+    (case_id, family): (&str, u64),
+    [execution, trust]: [[u8; 32]; 2],
+    identity: ProviderIdentity<'_>,
+    options: CorpusOptions<'_>,
+) -> TestResult<(Value, Value, Value)> {
     if family != 5 {
         return Ok((Value::Null, Value::Null, Value::Null));
     }
-    let identity = options.identity();
     let pinned = if matches!(
         options.release_mutation,
         Some(ReleaseMutation::PinnedSnapshot)
@@ -2076,7 +2216,14 @@ fn downgrade_bindings(
     } else {
         trust
     };
-    let release = release_binding(members, signing_key, case_id, [execution, pinned], options)?;
+    let release = release_binding_for_identity(
+        members,
+        signing_key,
+        case_id,
+        [execution, pinned],
+        identity,
+        options,
+    )?;
     Ok((
         array(vec![identity.newer_key(), identity.key()]),
         bytes(&pinned),
@@ -2129,14 +2276,14 @@ fn real_fixture_expectation(
     })
 }
 
-fn release_binding(
+fn release_binding_for_identity(
     members: &mut BTreeMap<String, (Vec<u8>, u8)>,
     signing_key: &SigningKey,
     case_id: &str,
     [execution, trust]: [[u8; 32]; 2],
+    identity: ProviderIdentity<'_>,
     options: CorpusOptions<'_>,
 ) -> TestResult<Value> {
-    let identity = options.identity();
     let admission = release_admission(
         signing_key,
         case_id,
@@ -2388,7 +2535,43 @@ fn add_provider_contracts(
     };
     members.insert(package_path.to_owned(), (package_bytes, 13));
 
-    add_provider_registry(members, package_path, options)
+    let mut extra_packages = Vec::new();
+    if let Some(extra_payloads) = options.extra_payloads {
+        let base = options.identity();
+        let provider_count = extra_payloads.len().div_ceil(7).max(1);
+        for provider_index in 1..provider_count {
+            let provider_id = format!("{}-{provider_index:02}", base.id);
+            let identity = ProviderIdentity {
+                id: &provider_id,
+                version: base.version,
+                abi_major: base.abi_major,
+                abi_minor: base.abi_minor,
+            };
+            let mut extra_fields = vec![
+                text("FPP1"),
+                uint(1),
+                identity.key(),
+                uint(options.claim_layer),
+                uint(adapter_code(options.subject_adapter)),
+                array(provider_schemas(members)?),
+                descriptor(members, "providers/test-provider/LICENSE")?,
+                descriptor(members, "providers/test-provider/NOTICE")?,
+                descriptor(members, "providers/test-provider/sbom.json")?,
+                descriptor(members, "providers/test-provider/provenance.json")?,
+                descriptor(members, "providers/test-provider/limitations.md")?,
+            ];
+            let digest = hash_contract(
+                "PiglorOS.Conformance.ProviderPackage.v1",
+                &array(extra_fields.clone()),
+            )?;
+            extra_fields.push(bytes(&digest));
+            let extra_path = format!("providers/{provider_id}/package.cbor");
+            members.insert(extra_path.clone(), (canonical(&array(extra_fields))?, 13));
+            extra_packages.push((provider_id, extra_path));
+        }
+    }
+
+    add_provider_registry(members, package_path, &extra_packages, options)
 }
 
 fn add_provider_artifacts(
@@ -2451,23 +2634,32 @@ fn provider_schemas(members: &BTreeMap<String, (Vec<u8>, u8)>) -> TestResult<Vec
 fn add_provider_registry(
     members: &mut BTreeMap<String, (Vec<u8>, u8)>,
     package_path: &str,
+    extra_packages: &[(String, String)],
     options: CorpusOptions<'_>,
 ) -> TestResult<()> {
     let mutation = options.profile_mutation;
     let identity = options.identity();
-    let mut registry_fields = vec![
-        text("FPR1"),
-        uint(1),
-        array(vec![array(vec![
-            text(identity.id),
+    let mut entries = vec![array(vec![
+        text(identity.id),
+        text(identity.version),
+        uint(identity.abi_major),
+        uint(identity.abi_minor),
+        uint(options.claim_layer),
+        uint(adapter_code(options.subject_adapter)),
+        descriptor_with_media(members, package_path, "application/cbor")?,
+    ])];
+    for (provider_id, extra_path) in extra_packages {
+        entries.push(array(vec![
+            text(provider_id),
             text(identity.version),
             uint(identity.abi_major),
             uint(identity.abi_minor),
             uint(options.claim_layer),
             uint(adapter_code(options.subject_adapter)),
-            descriptor_with_media(members, package_path, "application/cbor")?,
-        ])]),
-    ];
+            descriptor_with_media(members, extra_path, "application/cbor")?,
+        ]));
+    }
+    let mut registry_fields = vec![text("FPR1"), uint(1), array(entries)];
     if let Some(mutation) = mutation {
         mutate_provider_registry(&mut registry_fields, mutation);
     }
@@ -2646,6 +2838,27 @@ fn mutate_provider_registry(fields: &mut [Value], mutation: ProfileMutation) {
     }
 }
 
+fn required_provider_keys(options: CorpusOptions<'_>) -> Vec<Value> {
+    let base = options.identity();
+    let mut keys = vec![base.key()];
+    if let Some(extra_payloads) = options.extra_payloads {
+        let provider_count = extra_payloads.len().div_ceil(7).max(1);
+        for provider_index in 1..provider_count {
+            let provider_id = format!("{}-{provider_index:02}", base.id);
+            keys.push(
+                ProviderIdentity {
+                    id: &provider_id,
+                    version: base.version,
+                    abi_major: base.abi_major,
+                    abi_minor: base.abi_minor,
+                }
+                .key(),
+            );
+        }
+    }
+    keys
+}
+
 fn profile(
     members: &BTreeMap<String, (Vec<u8>, u8)>,
     fixtures: Vec<Value>,
@@ -2668,7 +2881,7 @@ fn profile(
                 "authority/fixture-provider-registry.cbor",
                 "application/cbor",
             )?,
-            array(vec![options.identity().key()]),
+            array(required_provider_keys(options)),
         ]),
         array(fixtures),
         if options.mixed_oracles {
@@ -3376,7 +3589,7 @@ fn archive(
             ])
         })
         .collect();
-    let expected = (0_u64..=6)
+    let mut expected = (0_u64..=6)
         .map(|family| -> TestResult<((String, Vec<u8>), Value)> {
             let case_id = options.case_id(family)?;
             let path = format!("fixtures/case-{family}.expected");
@@ -3395,7 +3608,28 @@ fn archive(
             Ok(((case_id, canonical(&value)?), value))
         })
         .collect::<TestResult<Vec<_>>>()?;
-    let mut expected = expected;
+    if let Some(extra_payloads) = options.extra_payloads {
+        let provider_count = extra_payloads.len().div_ceil(7).max(1);
+        for provider_index in 1..provider_count {
+            for family in 0_u64..=6 {
+                let case_id = format!("case-{provider_index:02}-{family}");
+                let path = format!("fixtures/case-{family}.expected");
+                let value = array(vec![
+                    text(&case_id),
+                    uint(claim_layer),
+                    bytes(&execution),
+                    uint(mode),
+                    text(&path),
+                    bytes(
+                        &members
+                            .get(&path)
+                            .map_or(expected_output_digest, |(member, _)| hash(member)),
+                    ),
+                ]);
+                expected.push(((case_id, canonical(&value)?), value));
+            }
+        }
+    }
     // CFB1 orders expected results by case ID text, then the rest of the key; the
     // canonical CBOR bytes alone would order a shorter case ID first.
     expected.sort_by(|left, right| left.0.cmp(&right.0));

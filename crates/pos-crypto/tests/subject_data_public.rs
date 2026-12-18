@@ -1,6 +1,3 @@
-//! Accepted ADR-097 revision 3 SDP1 format at the public crypto seam.
-//! Test CBOR is produced independently with ciborium, not the SDP1 encoder.
-
 use ciborium::Value;
 use pos_core::EntityId;
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
@@ -13,7 +10,6 @@ use ulid::Ulid;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const SUBJECT: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-// Literal SDC1 bytes from ADR-097 section 6, subject-field vector.
 const CIPHERTEXT: &str = concat!(
     "9044534443310178287375626a6563743a3030303130323033303430353036303730",
     "38303930613062306330643065306650000102030405060708090a0b0c0d0e0f00",

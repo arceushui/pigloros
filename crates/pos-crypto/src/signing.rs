@@ -1,12 +1,9 @@
-//! Ed25519 sign/verify for events.
-
 #[cfg(test)]
 use ed25519_dalek::Signer;
 use ed25519_dalek::{SigningKey, Verifier, VerifyingKey};
 use pos_core::{CanonicalBytes, CoreError, PublicKey, Signature};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 
-/// Generate a new Ed25519 signing key pair.
 #[must_use]
 pub fn generate_keypair() -> (SigningKey, VerifyingKey) {
     let mut csprng = UnwrapErr(SysRng);
@@ -15,15 +12,12 @@ pub fn generate_keypair() -> (SigningKey, VerifyingKey) {
     (signing_key, verifying_key)
 }
 
-/// Sign a canonical payload for tests of the unbound verification primitive.
 #[cfg(test)]
 fn sign_for_verification_test(signing_key: &SigningKey, payload: &CanonicalBytes) -> Signature {
     let sig = signing_key.sign(payload.as_slice());
     Signature::from_bytes(sig.to_bytes())
 }
 
-/// Verify a signature against the canonical payload using a verifying key.
-///
 /// # Errors
 /// Returns [`CoreError::SignatureVerificationFailed`] if the signature is invalid.
 pub fn verify(
@@ -37,15 +31,12 @@ pub fn verify(
         .map_err(|_| CoreError::SignatureVerificationFailed)
 }
 
-/// Convert a core `PublicKey` to an `ed25519_dalek::VerifyingKey`.
-///
 /// # Errors
 /// Returns [`CoreError::SignatureVerificationFailed`] if the bytes are not a valid compressed Ed25519 point.
 pub fn verifying_key_from_public_key(pk: &PublicKey) -> Result<VerifyingKey, CoreError> {
     VerifyingKey::from_bytes(pk.as_bytes()).map_err(|_| CoreError::SignatureVerificationFailed)
 }
 
-/// Convert a `VerifyingKey` to a core `PublicKey`.
 #[must_use]
 pub fn public_key_from_verifying_key(vk: &VerifyingKey) -> PublicKey {
     PublicKey::from_bytes(vk.to_bytes())

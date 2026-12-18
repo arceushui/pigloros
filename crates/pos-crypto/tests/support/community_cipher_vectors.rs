@@ -1,5 +1,3 @@
-//! Published, readable AES-GCM-SIV known-answer corpus shared by both seams.
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -15,12 +13,9 @@ pub(super) struct KnownAnswer {
     pub(super) ciphertext_and_tag: Vec<u8>,
 }
 
-/// Pin the independent values, exact case inventory and upstream provenance.
-/// The corpus is test input, never a production key/nonce configuration.
 pub(super) fn load() -> Result<[KnownAnswer; 3], Box<dyn std::error::Error>> {
     let encoded = include_bytes!("../vectors/community-aes-gcm-siv.json");
     let cases: [KnownAnswer; 3] = serde_json::from_slice(encoded)?;
-    // Pin values independently of JSON whitespace or formatting.
     let canonical = serde_json::to_vec(&cases)?;
     let digest: [u8; 32] = Sha256::digest(&canonical).into();
     assert_eq!(

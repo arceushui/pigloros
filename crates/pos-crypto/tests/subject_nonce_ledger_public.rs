@@ -1,6 +1,3 @@
-//! Accepted ADR-110 E16 SNL1 at its public artifact seam.
-//! Ciborium and a literal vector supply independent encoding oracles.
-
 use ciborium::Value;
 use pos_crypto::subject_key::SubjectKeyUseV1;
 use pos_crypto::subject_nonce_ledger::{
@@ -455,7 +452,6 @@ fn rejects_wrong_outer_format_and_untrusted_declared_counts() -> TestResult {
     for count in [1_048_576_u64, 1_048_577, u64::MAX] {
         let mut bytes = b"\x83\x44SNL1\x01\x9b".to_vec();
         bytes.extend_from_slice(&count.to_be_bytes());
-        // The first two counts deliberately need a shortest-form u32 head.
         if count != u64::MAX {
             bytes.truncate(8);
             bytes[7] = 0x9a;
@@ -480,7 +476,6 @@ fn rejects_every_truncated_prefix_trailing_data_and_noncanonical_items() -> Test
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert_eq!(Ledger::from_bytes(&trailing), Err(Error::InvalidEncoding));
-    // Outer array, magic bstr, version, rows array, row array and owner text.
     for (offset, replacement) in [
         (0, 0x9f),
         (1, 0x5f),
@@ -493,7 +488,6 @@ fn rejects_every_truncated_prefix_trailing_data_and_noncanonical_items() -> Test
         bad[offset] = replacement;
         assert!(Ledger::from_bytes(&bad).is_err(), "offset {offset}");
     }
-    // Replace each shortest-form header or unsigned scalar by an overlong form.
     for (offset, width, replacement) in [
         (0, 1, vec![0x98, 3]),
         (1, 1, vec![0x58, 4]),
@@ -532,7 +526,6 @@ fn whole_file_bound_includes_every_header_and_accepts_exactly_one_mib() -> TestR
     assert_eq!(MAX_SUBJECT_NONCE_LEDGER_BYTES, 1_048_576);
     let mut rows = minimal_full_ledger_rows();
     let last = &mut rows[12_335];
-    // Integer widths add exactly 2 + 4 bytes to reach the accepted byte bound.
     last.store_file_id = SubjectStoreFileIdV1::Linux {
         device: 256,
         inode: 65_536,
@@ -570,7 +563,6 @@ fn errors_are_closed_and_payload_free() {
 }
 
 fn minimal_full_ledger_rows() -> Vec<Row> {
-    // A minimal row is 85 bytes. The complete header for 12,336 rows is 10.
     (1..=12_336)
         .map(|id| Row {
             owner_id: format!("subject:{id:032x}"),

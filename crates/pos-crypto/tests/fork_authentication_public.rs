@@ -24,12 +24,10 @@ type TestResult = Result<(), Box<dyn Error>>;
 const INVALID_RECORD: ForkAuthenticationSignatureErrorV1 =
     ForkAuthenticationSignatureErrorV1::InvalidRecord;
 
-/// RFC 8032 section 7.1 TEST 1 secret key.
 const ADAPTER_SEED: [u8; 32] = [
     0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
     0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
 ];
-/// RFC 8032 section 7.1 TEST 1 public key.
 const RFC8032_PUBLIC_KEY: [u8; 32] = [
     0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
     0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
@@ -137,8 +135,6 @@ fn recovery_fields(marker: &str, kind: u64) -> Vec<Value> {
     ]
 }
 
-/// POC1/FCC1 fields 0..=6: marker, version, store, session, operation, and
-/// the evidence (5) and Principal (6) digests bound to `evidence`.
 fn command_prefix(
     marker: &str,
     evidence: &VerifiedAuthenticatedPrincipalEvidenceV1,
@@ -181,8 +177,6 @@ fn fork_command_fields(
     Ok(fields)
 }
 
-/// Verify with `ed25519_dalek` directly over `literal_domain || parts...`,
-/// independent of the crate's private preimage construction.
 fn verify_literal_preimage(
     public_key: [u8; 32],
     literal_domain: &[u8],
@@ -255,8 +249,6 @@ fn policy_verification_rejects_missing_adapter_assurance_binding_and_signature()
 fn adapter_rejects_non_decompressible_key_and_invalid_record() -> TestResult {
     let adapter = ForkAuthenticationAdapterSigningKeyV1::from_seed(ADAPTER_SEED)?;
     let evidence = adapter.sign_authenticated_principal(record()?)?;
-    // Compressed Edwards y = 2 with sign bit 0: (y^2 - 1) / (d*y^2 + 1) is not
-    // a square mod 2^255 - 19, so no curve point has this encoding.
     let mut not_on_curve = [0; 32];
     not_on_curve[0] = 2;
     assert!(VerifyingKey::from_bytes(&not_on_curve).is_err());
@@ -275,11 +267,8 @@ fn adapter_rejects_non_decompressible_key_and_invalid_record() -> TestResult {
 
 #[test]
 fn adapter_policy_rejects_small_order_key_universal_forgery() -> TestResult {
-    // Compressed Edwards identity: a valid point encoding of order one.
     let mut identity = [0; 32];
     identity[0] = 1;
-    // R = identity, S = 0 satisfies the cofactorless equation for any message
-    // under the identity key, so non-strict verification would accept it.
     let mut forged = [0; 64];
     forged[0] = 1;
     let evidence = AuthenticatedPrincipalEvidenceV1::new(record()?, forged)?;
@@ -405,7 +394,6 @@ fn host_signing_rejects_commands_with_mismatched_evidence_or_principal_digests()
         owner_command_fields(&evidence, "owner")?,
         fork_command_fields(&evidence)?,
     ] {
-        // Field 5 is the FAE1 evidence digest and field 6 the Principal digest.
         for digest in [5, 6] {
             let mut mismatched = fields.clone();
             mismatched[digest] = bytes(4, 32);
@@ -486,7 +474,6 @@ fn host_signing_rejects_canonical_invalid_fields_and_noncanonical_forms() -> Tes
     let mut trailing = valid_owner_command.clone();
     trailing.push(0);
     assert_eq!(host.sign_command(&trailing, &evidence), Err(INVALID_RECORD));
-    // Re-encode version 1 as the non-minimal `0x18 0x01`.
     let mut noncanonical = valid_owner_command;
     noncanonical[6] = 0x18;
     noncanonical.insert(7, 1);

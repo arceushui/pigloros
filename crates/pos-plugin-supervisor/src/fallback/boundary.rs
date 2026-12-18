@@ -1,6 +1,3 @@
-//! The mid-run composition boundary transaction and the owner actions (ADR-119 sections 4.3
-//! and 4.4).
-
 use pos_core::trusted_clock::PluginTrustWallSourceV1;
 use pos_core::{
     CompositionPinV1, Event, FallbackActivatedPayloadV1, FallbackActivationModeV1,
@@ -27,42 +24,32 @@ use super::{
     FallbackEntryOutcomeV1 as Outcome, Host, ObservationV1, COMPOSITION_FALLBACK_ACTIVATE_GRANT_V1,
 };
 
-/// A validated target and its pin, or the reason it is skipped and its pin.
 type AttemptV1<'p> = Result<(SwapV1, &'p CompositionPinV1), (Skip, &'p CompositionPinV1)>;
 
-/// The live registry does not run the effective composition (ADR-119 section 4.7).
 const LIVE_DIVERGED: Error =
     Error::InvariantFault("the live registry differs from the effective composition");
-/// A step after the commit failed (ADR-119 section 4.4, "After the commit").
 const SWAP_FAILED: Error = Error::InvariantFault("a step after the activation commit failed");
-/// The activation that opened the closing tenure cannot be read back.
 const TENURE_UNRESOLVED: Error =
     Error::InvariantFault("the activation that opened the tenure is not readable");
 
-/// The trigger an activation records: the code and its `trigger_basis`.
 #[derive(Clone, Copy)]
 struct TriggerV1 {
     code: FallbackTriggerCodeV1,
     basis: FallbackTriggerBasisV1,
 }
 
-/// A candidate that passed the host-level `validate_swap` (ADR-119 section 4.4 step 3).
 struct SwapV1 {
     built: BuiltV1,
-    /// The host schedule index of the primary's member.
     index: usize,
-    /// The pre-commit prefix, read and validated.
     prefix: PrefixV1,
 }
 
-/// The state the automatic transaction folds over the entries.
 struct FoldedV1 {
     revision: u64,
     outcomes: Vec<Outcome>,
 }
 
 impl FoldedV1 {
-    /// Record `reaction`; a committed activation advances the expected state revision.
     fn push(mut self, reaction: Option<Outcome>) -> Self {
         if let Some(Outcome::Activated { row, .. }) = &reaction {
             self.revision = row.state_revision();
@@ -73,27 +60,9 @@ impl FoldedV1 {
 }
 
 impl CompositionBoundaryV1 {
-    /// Run the composition boundary transaction after the pass `outcome` returned (ADR-119
-    /// section 4.4).
-    ///
-    /// It re-derives the effective composition and requires the live registry to run it. For
-    /// each declared entry whose member failed with an eligible cause in a `Failed` or
-    /// `Refused` pass, it keeps the observation for owner actions. When the entry declares
-    /// the code: a manual entry waits for its owner, and an automatic entry walks forward
-    /// along its chain, skipping each candidate that fails steps 2-3, and commits and swaps
-    /// the first that passes. Entries are handled in policy order, each at the state revision
-    /// the previous one left. A `Committed` pass first drops every held observation: the
-    /// observed implementations have since run successfully.
-    ///
     /// # Errors
-    /// Returns [`Error::Faulted`] after an earlier invariant fault, the registry's refusal of
-    /// the derivation, and an invariant fault, which latches, when the live registry differs
-    /// from the effective composition or a step after a commit failed. On an error no
-    /// outcome is returned: activations that an earlier entry of the same transaction
-    /// committed stay committed in the store and their ledger rows, and since the boundary
-    /// has faulted, the host recomposes from the fold at restart ([`compose_restart_v1`]).
-    ///
-    /// [`compose_restart_v1`]: super::compose_restart_v1
+    /// Returns [`Error::Faulted`] after an earlier invariant fault, a registry refusal,
+    /// or a latched invariant fault if live state diverges or a post-commit step fails.
     pub fn run_boundary_v1<S, T, W>(
         &mut self,
         context: Context<'_, '_, S, T, W>,
@@ -120,25 +89,10 @@ impl CompositionBoundaryV1 {
         folded.map(|folded| folded.outcomes)
     }
 
-    /// Activate the implementation `target` of `entry_key` on the owner's behalf (ADR-119
-    /// section 4.3, "Chain and owner actions").
-    ///
-    /// A candidate, adjacent or not, needs a current eligible observation of the effective
-    /// implementation whose code the entry declares; the activation records that code with
-    /// `origin=owner`. The entry's declared primary is the bounded return: it is allowed only
-    /// from a candidate tenure and needs no observation. It re-runs the trust gate (with
-    /// `evaluate_current_release`) and the implementation-key check, skips the section 4.1
-    /// facts re-check (the declared primary is the reference itself), still runs the
-    /// host-level `validate_swap`, and records the code and cause of the activation that
-    /// opened the closing tenure with `origin=owner`. A target that fails steps 2-3 is
-    /// reported as [`Outcome::Exhausted`] and nothing is committed.
-    ///
     /// # Errors
-    /// Returns [`Error::NotGranted`] without the `composition.fallback.activate` grant, the
-    /// derivation's errors, [`Error::UnknownEntry`], [`Error::InvalidTarget`] for a target that
-    /// is not another listed implementation, [`Error::NoObservation`] or
-    /// [`Error::TriggerNotDeclared`] for a candidate, [`Error::StoreUnavailable`] when a
-    /// return cannot read the Timeline's Events, and the invariant faults of the commit.
+    /// Returns [`Error::NotGranted`] without the activation grant, derivation errors,
+    /// [`Error::UnknownEntry`], [`Error::InvalidTarget`], [`Error::NoObservation`],
+    /// [`Error::TriggerNotDeclared`], [`Error::StoreUnavailable`], or commit invariant faults.
     pub fn owner_activate_v1<S, T, W>(
         &mut self,
         context: Context<'_, '_, S, T, W>,
@@ -167,8 +121,6 @@ impl CompositionBoundaryV1 {
         })
     }
 
-    /// The trigger an owner activation of chain position `position` records: the closing
-    /// tenure's for the return to the primary, the held observation's for a candidate.
     fn owner_trigger<S: FallbackBoundaryStoreV1 + ?Sized>(
         &self,
         store: &S,
@@ -182,7 +134,6 @@ impl CompositionBoundaryV1 {
         }
     }
 
-    /// Derive the effective composition and require the live registry to run it.
     fn checked<S: FallbackBoundaryStoreV1 + ?Sized>(
         &mut self,
         store: &S,
@@ -201,8 +152,6 @@ impl CompositionBoundaryV1 {
         live.then_some(composition).ok_or(LIVE_DIVERGED)
     }
 
-    /// Whether the Plugin bound to `effective`'s entry is registered as its effective
-    /// implementation: the IMK1 version label and release digest.
     fn runs(&self, plugins: &[RegisteredPlugin], effective: &FallbackEffectiveEntryV1) -> bool {
         let bound = self.binding(effective.entry.entry_key());
         let registered = bound.and_then(|id| plugins.iter().find(|plugin| plugin.id == id));
@@ -212,7 +161,6 @@ impl CompositionBoundaryV1 {
         })
     }
 
-    /// The eligible observation of `effective`'s member in `outcome`, if any.
     fn observe(
         &self,
         effective: &FallbackEffectiveEntryV1,
@@ -229,7 +177,6 @@ impl CompositionBoundaryV1 {
         })
     }
 
-    /// Handle one entry of the automatic transaction.
     fn step<S, T, W>(
         &mut self,
         context: Context<'_, '_, S, T, W>,
@@ -255,8 +202,6 @@ impl CompositionBoundaryV1 {
         }
     }
 
-    /// React to an eligible observation: nothing for an undeclared code, wait for the owner
-    /// in manual mode, otherwise walk the chain.
     fn react<S, T, W>(
         &mut self,
         context: Context<'_, '_, S, T, W>,
@@ -288,8 +233,6 @@ impl CompositionBoundaryV1 {
             .map(Some)
     }
 
-    /// Walk forward along the chain from the effective implementation and activate the first
-    /// candidate that passes steps 2-3, or report every skipped candidate.
     fn advance<S, T, W>(
         &mut self,
         context: Context<'_, '_, S, T, W>,
@@ -326,7 +269,6 @@ impl CompositionBoundaryV1 {
         })
     }
 
-    /// Commit and swap a validated target, or report it skipped (an owner action).
     fn settle<S, T, W>(
         &mut self,
         context: Context<'_, '_, S, T, W>,
@@ -359,7 +301,6 @@ impl CompositionBoundaryV1 {
         }
     }
 
-    /// Steps 2 and 3 for `pin`: build the candidate and run the host-level `validate_swap`.
     fn attempt<'p, S, T, W>(
         &self,
         context: Context<'_, '_, S, T, W>,
@@ -391,8 +332,6 @@ impl CompositionBoundaryV1 {
         swap.map(|swap| (swap, pin)).map_err(|reason| (reason, pin))
     }
 
-    /// Steps 4-6: commit the activation, then swap and restore, which cannot fail after a
-    /// valid dry run; any failure after the commit is the latched invariant fault.
     fn commit_and_swap<S, T, W>(
         &mut self,
         context: Context<'_, '_, S, T, W>,
@@ -409,12 +348,6 @@ impl CompositionBoundaryV1 {
         committed.map_or_else(Ok, |row| self.activated(context, host, swap, request, row))
     }
 
-    /// Steps 5-6 after a commit: the fault latches unless both succeed.
-    ///
-    /// The port's receipt names the activation Event only by its identity, so the boundary
-    /// reads that one Event back by its sequence (the only store read after the commit) to
-    /// extend the prefix, and requires it to activate the requested target. A failed read,
-    /// swap, member replacement or restore latches the section 4.7 invariant fault.
     fn activated<S, T, W>(
         &mut self,
         context: Context<'_, '_, S, T, W>,
@@ -452,8 +385,6 @@ impl CompositionBoundaryV1 {
         activated.ok_or(SWAP_FAILED)
     }
 
-    /// The owner's candidate trigger: the current eligible observation of the effective
-    /// implementation, whose code the entry must declare.
     fn observed(&self, effective: &FallbackEffectiveEntryV1) -> Result<TriggerV1, Error> {
         let digest = effective.effective.implementation().digest();
         let observation = self
@@ -469,13 +400,6 @@ impl CompositionBoundaryV1 {
         declared.then_some(trigger).ok_or(Error::TriggerNotDeclared)
     }
 
-    /// The owner's return trigger: the code and cause of the activation that opened the
-    /// closing tenure, with `origin=owner`.
-    ///
-    /// The activation is found among the Timeline's Events, inherited ones included, not in
-    /// its ledger: on a Fork the tenure may have been opened by the parent before the cut
-    /// (ADR-119 section 4.6). Like the pre-commit prefix read, this is O(history) (section
-    /// 5); a Timeline that cannot be read refuses the return with nothing built.
     fn returning<S: FallbackBoundaryStoreV1 + ?Sized>(
         &self,
         store: &S,
@@ -502,7 +426,6 @@ impl CompositionBoundaryV1 {
     }
 }
 
-/// What one activation commits.
 struct CommitV1<'e> {
     effective: &'e FallbackEffectiveEntryV1,
     pin: &'e CompositionPinV1,
@@ -512,7 +435,6 @@ struct CommitV1<'e> {
 }
 
 impl CommitV1<'_> {
-    /// The port request: close the current tenure on the effective implementation.
     fn request(
         self,
         boundary: &CompositionBoundaryV1,
@@ -536,8 +458,6 @@ impl CommitV1<'_> {
     }
 }
 
-/// The chain position of `target` in `effective`'s entry, which must be another listed
-/// implementation than the effective one.
 fn target_position(
     effective: &FallbackEffectiveEntryV1,
     target: &ImplementationKeyV1,
@@ -552,13 +472,6 @@ fn target_position(
         .ok_or(Error::InvalidTarget)
 }
 
-/// The host-level `validate_swap(entry_key, prepared, k, prefix)` (ADR-119 section 4.4 step 3).
-///
-/// It checks the implementation key (`Plugin::version()` and the pin's configuration digest
-/// against IMK1), finds the primary's host member `k` by `member.plugin() == primary_id` in
-/// host schedule order, reads the pre-commit prefix and validates it as every restore does,
-/// and finally runs the registry's dry run with its capacity reservation. Any failure skips
-/// the candidate (`SwapRefused`) with nothing changed.
 fn validate_swap<S: FallbackBoundaryStoreV1 + ?Sized>(
     registry: &mut PluginRegistry,
     host: &Host,
@@ -588,7 +501,6 @@ fn validate_swap<S: FallbackBoundaryStoreV1 + ?Sized>(
     })
 }
 
-/// The pre-commit prefix if it was read and passes the check every restore runs.
 pub(super) fn checked_prefix(
     read: Result<PrefixV1, pos_core::CoreError>,
 ) -> Result<PrefixV1, Skip> {
@@ -598,9 +510,6 @@ pub(super) fn checked_prefix(
     read.ok().filter(valid).ok_or(Skip::SwapRefused)
 }
 
-/// Commit the activation (step 4). After a refusal, a committed activation of the same tenure
-/// is adopted only when the commit outcome was unknown (`StorageIndeterminate`); otherwise the
-/// refusal stands, nothing changed, and the entry's outcome is `NotCommitted`.
 pub(super) fn commit_activation<S: FallbackBoundaryStoreV1 + ?Sized>(
     store: &mut S,
     request: &FallbackActivateRequestV1,
@@ -615,8 +524,6 @@ pub(super) fn commit_activation<S: FallbackBoundaryStoreV1 + ?Sized>(
     })
 }
 
-/// The activation the port recorded for the request's tenure, adopted after an unknown commit
-/// outcome; `error` otherwise, or when the lookup finds nothing.
 fn adopt<S: FallbackBoundaryStoreV1 + ?Sized>(
     store: &S,
     request: &FallbackActivateRequestV1,
@@ -629,7 +536,6 @@ fn adopt<S: FallbackBoundaryStoreV1 + ?Sized>(
     found.ok().flatten().filter(|_| unknown).ok_or(error)
 }
 
-/// The committed Event of `row`.
 fn read_event<S: FallbackBoundaryStoreV1 + ?Sized>(
     store: &S,
     timeline: TimelineId,
@@ -643,13 +549,10 @@ fn read_event<S: FallbackBoundaryStoreV1 + ?Sized>(
     events.find(|event| event.id == identity.event_id())
 }
 
-/// The decoded activation payload of `event`.
 fn decoded_activation(event: &Event) -> Option<FallbackActivatedPayloadV1> {
     FallbackActivatedPayloadV1::from_canonical_cbor(event.payload.as_slice()).ok()
 }
 
-/// The activation of `scope` among `events` that closed tenure `closing` of `entry_key`, and
-/// so opened the entry's next tenure.
 fn opening_activation(
     events: &[Event],
     scope: &str,
@@ -665,7 +568,6 @@ fn opening_activation(
     })
 }
 
-/// The activation Event the commit returned, which must activate the request's target.
 fn activation_event<S: FallbackBoundaryStoreV1 + ?Sized>(
     store: &S,
     timeline: TimelineId,
@@ -681,8 +583,6 @@ fn activation_event<S: FallbackBoundaryStoreV1 + ?Sized>(
     })
 }
 
-/// Steps 5 and 6: swap the registry entry and the host member, then restore the candidate's
-/// entry from the prefix extended by the activation Event. `None` when any step fails.
 fn apply(
     registry: &mut PluginRegistry,
     host: &mut Host,
