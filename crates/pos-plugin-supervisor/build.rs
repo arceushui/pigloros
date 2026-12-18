@@ -1,25 +1,10 @@
-//! Detects an `AddressSanitizer` build, for the worker data-ceiling allowance.
-//!
-//! The sanitizer's shadow memory is writable private address space, which
-//! `RLIMIT_DATA` charges, so an instrumented worker cannot start under the
-//! data ceiling. `src/launch.rs` lifts only that one ceiling when this script
-//! sets `asan_build`; every other ceiling stays. Cargo passes the sanitizer
-//! flag to this script through `CARGO_ENCODED_RUSTFLAGS`.
-//!
-//! The cfg reflects only the flags this package was built with, so the
-//! supervisor and its worker must be built together with the same flags: a
-//! sanitized worker under an unsanitized supervisor cannot start under the
-//! data ceiling.
-
 use std::io::Write;
 
-/// Whether the `\x1f`-separated `flags` enable `AddressSanitizer`.
-///
-/// Whole flags are matched, in the two spellings `RUSTFLAGS` uses
-/// (`-Z sanitizer=address` and `-Zsanitizer=address`), so that an unrelated
-/// flag that merely contains the text cannot silently lift the data ceiling.
-/// A combined spelling such as `-Zsanitizer=address,leak` is deliberately not
-/// matched: the ceiling then stays and the worker fails closed.
+// `AddressSanitizer` shadow memory is charged against `RLIMIT_DATA`, so
+// `src/launch.rs` lifts only that ceiling when `asan_build` is set. Match exact
+// single-sanitizer spellings so unrelated or combined flags (such as
+// `-Zsanitizer=address,leak`) fail closed. Supervisor and worker binaries must
+// be built with the same flags so both agree on `asan_build`.
 fn sanitizes_address(flags: &str) -> bool {
     let flags: Vec<&str> = flags.split('\x1f').collect();
     flags.contains(&"-Zsanitizer=address")

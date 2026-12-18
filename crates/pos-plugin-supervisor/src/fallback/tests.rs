@@ -1,6 +1,3 @@
-//! Unit tests of the composition boundary's pure steps. The transaction itself is exercised
-//! end to end in `tests/composition_fallback_public.rs`.
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -30,7 +27,6 @@ use super::{
 };
 use crate::test_support::ok;
 
-/// Every boundary error, one per variant.
 const ERRORS: [Error; 10] = [
     Error::Faulted,
     Error::InvariantFault("diverged"),
@@ -44,7 +40,6 @@ const ERRORS: [Error; 10] = [
     Error::StoreUnavailable,
 ];
 
-/// A Fork of `parent` at `at`.
 fn forked(parent: &TimelineMeta, at: u64) -> TimelineMeta {
     TimelineMeta {
         fork_point: Some((parent.id, Seq::from_u64(at))),
@@ -52,7 +47,6 @@ fn forked(parent: &TimelineMeta, at: u64) -> TimelineMeta {
     }
 }
 
-/// An empty prefix whose only segment runs through `through`.
 fn empty_prefix(through: u64) -> PrefixV1 {
     let segment = TimelineHistorySegment::new(TimelineId::new(), Seq::from_u64(through));
     PrefixV1 {
@@ -62,8 +56,6 @@ fn empty_prefix(through: u64) -> PrefixV1 {
     }
 }
 
-/// Each ancestor runs through its child's Fork point, the Timeline through its head, and the
-/// segments run root first.
 #[test]
 fn segments_run_root_first_through_each_fork_point() {
     let root = TimelineMeta::root("root");
@@ -76,7 +68,6 @@ fn segments_run_root_first_through_each_fork_point() {
     assert_eq!(segments, expected);
 }
 
-/// A root Timeline is one segment through its head.
 #[test]
 fn a_root_timeline_is_one_segment() {
     let root = TimelineMeta::root("root");
@@ -84,8 +75,6 @@ fn a_root_timeline_is_one_segment() {
     assert_eq!(segments, [TimelineHistorySegment::new(root.id, Seq::ZERO)]);
 }
 
-/// A prefix that was not read, or that fails the restore check, skips the candidate
-/// (`SwapRefused`); an empty Timeline's prefix passes.
 #[test]
 fn an_unreadable_or_invalid_prefix_refuses_the_swap() {
     let refused = Err(FallbackSkipReasonV1::SwapRefused);
@@ -100,7 +89,6 @@ fn an_unreadable_or_invalid_prefix_refuses_the_swap() {
     assert_eq!(empty.map(|prefix| prefix.head), Ok(Seq::ZERO));
 }
 
-/// Every boundary error has a distinct message, and the value types compare and print.
 #[test]
 fn errors_and_outcomes_print_and_compare() {
     let messages: std::collections::BTreeSet<String> =
@@ -126,7 +114,6 @@ fn errors_and_outcomes_print_and_compare() {
     assert!(format!("{outcomes:?}").contains("StaleState"));
 }
 
-/// A fresh boundary binds what it was given, holds no observation and has not faulted.
 #[test]
 fn a_fresh_boundary_holds_its_bindings() {
     let target = CompositionFallbackTargetV1 {
@@ -147,7 +134,6 @@ fn a_fresh_boundary_holds_its_bindings() {
     assert_eq!(format!("{copy:?}"), format!("{empty:?}"));
 }
 
-/// The implementation key of `plugin_id` on the release `byte`.
 fn key(plugin_id: &str, byte: u8) -> ImplementationKeyV1 {
     let digest = Hash::from_bytes([byte; 32]);
     ok(ImplementationKeyV1::new(
@@ -157,7 +143,6 @@ fn key(plugin_id: &str, byte: u8) -> ImplementationKeyV1 {
     ))
 }
 
-/// Declare, on `target` of `store`, one entry whose primary has one candidate.
 fn declared(target: CompositionFallbackTargetV1, store: &mut MemoryStore) {
     let pin = |plugin_id, byte| {
         ok(pos_core::CompositionPinV1::new(
@@ -191,7 +176,6 @@ fn declared(target: CompositionFallbackTargetV1, store: &mut MemoryStore) {
     let _declared = ok(store.declare(&request));
 }
 
-/// An open store on a fresh Timeline, and its target.
 fn store() -> (MemoryStore, CompositionFallbackTargetV1) {
     let mut store = MemoryStore::new();
     let gate = Arc::new(pos_core::ErasureContainmentGateV1::new_test_open());
@@ -205,7 +189,6 @@ fn store() -> (MemoryStore, CompositionFallbackTargetV1) {
     (store, target)
 }
 
-/// The automatic activation of the entry's candidate at `revision` and `tick`.
 fn activation(
     target: CompositionFallbackTargetV1,
     revision: u64,
@@ -230,7 +213,6 @@ fn activation(
     }
 }
 
-/// The refusal a commit reported, by its registry error.
 fn refusal(
     committed: &Result<FallbackLedgerRowV1, Outcome>,
 ) -> Option<CompositionFallbackRegistryErrorV1> {
@@ -240,8 +222,6 @@ fn refusal(
     }
 }
 
-/// A commit returns its ledger row. Another request for the same tenure is a `Conflict` and a
-/// stale revision is `StaleState`: neither is adopted, even though the lookup finds the first.
 #[test]
 fn a_refused_commit_is_not_adopted() {
     let (mut store, target) = store();
@@ -264,7 +244,6 @@ fn a_refused_commit_is_not_adopted() {
     );
 }
 
-/// The owner's return of the entry from the candidate tenure 1 to its primary.
 fn returning(
     target: CompositionFallbackTargetV1,
     revision: u64,
@@ -279,9 +258,6 @@ fn returning(
     request
 }
 
-/// Case 10 (registry side): a Fork with no row of its own derives the effective composition
-/// at its cut from its inherited Events, so a Fork after an activation runs the candidate;
-/// the Fork's activations and the parent's do not collide.
 #[test]
 fn a_fork_derives_its_composition_from_the_inherited_prefix() {
     let (mut store, target) = store();
@@ -317,13 +293,11 @@ fn a_fork_derives_its_composition_from_the_inherited_prefix() {
     assert_eq!(tenure, Some(2));
 }
 
-/// The pin of `plugin_id` on the release `byte`, in the entry's role.
 fn pin(plugin_id: &str, byte: u8) -> CompositionPinV1 {
     let roles = vec!["role".to_owned()];
     ok(CompositionPinV1::new(key(plugin_id, byte), roles))
 }
 
-/// The composer's slot of the declared entry, on its primary.
 fn slot() -> FallbackRestartSlotV1 {
     FallbackRestartSlotV1 {
         entry_key: "entry".to_owned(),
@@ -331,7 +305,6 @@ fn slot() -> FallbackRestartSlotV1 {
     }
 }
 
-/// Append one Event of `event_type` carrying `payload` to `timeline`.
 fn append(
     store: &mut MemoryStore,
     timeline: TimelineId,
@@ -344,12 +317,10 @@ fn append(
     ok(appended.into_iter().next().ok_or("nothing appended"))
 }
 
-/// Every Event of `timeline`, inherited ones included.
 fn events_of(store: &MemoryStore, timeline: TimelineId) -> Vec<Event> {
     ok(EventStore::read(store, timeline, SeqRange::all()))
 }
 
-/// A `release-activated` payload of `key`'s release in the trust `scope`.
 fn release_activated(scope: &str, key: &ImplementationKeyV1) -> Vec<u8> {
     let mut payload = Vec::new();
     cbor::array(&mut payload, 4);
@@ -360,9 +331,6 @@ fn release_activated(scope: &str, key: &ImplementationKeyV1) -> Vec<u8> {
     payload
 }
 
-/// Case 6: the tenures close from the Events alone, with no policy bytes. Each later tenure
-/// is named by the activation Event that opened it; tenure 0 runs the base and resolves to the
-/// admitted release whose digest it names, among several releases of its Plugin ID.
 #[test]
 fn tenures_close_from_the_events_alone() {
     let (mut store, target) = store();
@@ -410,17 +378,14 @@ fn tenures_close_from_the_events_alone() {
     assert_eq!(unknown, None);
     let few = &admissions[..3];
     assert_eq!(tenures.admitted_release_v1("entry", "trust", few), None);
-    // Another release digest of the same Plugin ID in the trust scope is not tenure 0's.
     let wrong_digest = &admissions[1..2];
     let found = tenures.admitted_release_v1("entry", "trust", wrong_digest);
     assert_eq!(found, None);
-    // The tenure-0 release admitted in another trust scope is not the composer's evidence.
     let wrong_scope = &admissions[2..3];
     let found = tenures.admitted_release_v1("entry", "trust", wrong_scope);
     assert_eq!(found, None);
 }
 
-/// One activation payload of `scope` for `entry_key` that closes tenure `closing` on `from`.
 fn activation_payload(
     scope: &str,
     entry_key: &str,
@@ -446,8 +411,6 @@ fn activation_payload(
     payload.to_canonical_cbor()
 }
 
-/// The number of tenures the closure derives for the declared entry's slot over a store that
-/// holds only `payloads`, as activation Events.
 fn closed_over(payloads: Vec<Vec<u8>>) -> Result<usize, FallbackClosureErrorV1> {
     let (mut store, target) = store();
     let activated = COMPOSITION_FALLBACK_ACTIVATED_EVENT_TYPE_V1;
@@ -459,9 +422,6 @@ fn closed_over(payloads: Vec<Vec<u8>>) -> Result<usize, FallbackClosureErrorV1> 
     tenures.map(|tenures| tenures.tenures("entry").len())
 }
 
-/// Another scope's activation is not folded. An activation of the scope for a key outside the
-/// recipe, one that does not close the entry's current tenure on its implementation, or one
-/// that does not decode refuses the closure.
 #[test]
 fn a_discontinuous_or_undecodable_activation_refuses_the_closure() {
     let primary = key("acme.primary", 1);
@@ -489,9 +449,6 @@ fn a_discontinuous_or_undecodable_activation_refuses_the_closure() {
     assert!(format!("{errors:?}").contains("Discontinuous"));
 }
 
-/// Case 6: Replay never runs a boundary step; the entry restore of step 6 is refused with
-/// `ModeMismatch` before it reads anything.
-// The ADR-119 section 6 case 6 conformance anchor of slice 7 (#668).
 #[test]
 fn replay_refuses_the_boundary_restore() {
     let mut replay = PluginRegistry::new_replay();

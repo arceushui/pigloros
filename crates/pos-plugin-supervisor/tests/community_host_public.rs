@@ -1,11 +1,3 @@
-//! The host pass API on the shared signed-release test world of `pos-plugin-publisher`
-//! and the supervisor's pass harness.
-//!
-//! Every vector installs real signed releases into the world's Memory registry, builds each
-//! Driver from the release the gate accepted, and runs whole passes through
-//! `CommunityPluginHostV1::run_pass` over the probe worker. The probe's Component bytes name its
-//! behaviour (`draft:<type>` stages one Event, `fuel` fails). The world's evidence is built at
-//! second 50 and Tick 5.
 #![cfg(target_os = "linux")]
 
 use std::cell::RefCell;
@@ -47,21 +39,14 @@ use pos_store::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1 as Reg;
 
 type Error = CommunityPluginHostErrorV1;
 type TestResult = BoxResult<()>;
-/// The coordinates, predecessor TPS1 digest and evidence of a policy advance.
 type Advance = (Coordinates, Option<[u8; 32]>, Material);
 
 const PROBE: &str = env!("CARGO_BIN_EXE_pos-plugin-worker-probe");
-/// A generous watchdog for invocations that should finish promptly.
 const PROMPT: Duration = Duration::from_mins(1);
-/// The Plugin IDs the world's PTR1 grants besides the default `plugin-a`.
 const GRANTED: &[&str] = &["plugin-b", "plugin-c"];
-/// A release digest that no fixture release has.
 const UNRELATED: [u8; 32] = [0x77; 32];
-/// A sample second that differs from the second the world's evidence is built at.
 const SAMPLE: i64 = 55;
-/// The registry's mirror of an available Plugin.
 const AVAILABLE: Option<Availability> = Some(Availability::Available);
-/// The registry's mirror of a revoked Plugin.
 const REVOKED: Option<Availability> = Some(Availability::Revoked);
 
 const TSU: Error = Error::ArtifactTrustDenied {
@@ -80,17 +65,12 @@ const KEY: Error = Error::ArtifactRevoked {
     basis: RevocationBasisV1::PublisherKey,
 };
 const INVALID: Error = Error::InvalidInvocation;
-/// The classification of a store error at admission.
 const COMMIT_FAILED: Error = Error::AtomicCommitFailed {
     failure: AtomicCommitFailureV1::Operational,
 };
-/// The classification of an approval failure at the commit: a typed refusal of the batch.
 const NOT_APPROVED: Error = Error::AtomicCommitFailed {
     failure: AtomicCommitFailureV1::DeterministicTypedResult,
 };
-/// The typed approval refusals of a staged batch at the Tick-Boundary commit: the approval
-/// rejects it, or the store's authority and policy check finds the authority revoked or expired
-/// or the policy indeterminate.
 const APPROVAL_REFUSALS: [PipelineOutcomeV1; 4] = [
     PipelineOutcomeV1::Rejected,
     PipelineOutcomeV1::AuthorityRevoked,
@@ -98,8 +78,6 @@ const APPROVAL_REFUSALS: [PipelineOutcomeV1; 4] = [
     PipelineOutcomeV1::PolicyIndeterminate,
 ];
 
-/// One member of a rig: the Plugin ID, the Event type it owns, the probe behaviour, and whether
-/// its Driver misbehaves or stays out of the registry.
 #[derive(Clone, Copy)]
 struct Spec {
     plugin_id: &'static str,
@@ -110,7 +88,6 @@ struct Spec {
 }
 
 impl Spec {
-    /// The release shape that publishes this member's Plugin and probe behaviour.
     const fn shape(&self) -> Shape {
         Shape {
             plugin_id: self.plugin_id,
@@ -140,28 +117,23 @@ const GAMMA: Spec = Spec {
     component: b"draft:community.gamma",
     ..ALPHA
 };
-/// A first member whose worker exhausts its fuel.
 const FUEL_ALPHA: Spec = Spec {
     component: b"fuel",
     ..ALPHA
 };
-/// A first member that echoes its state, to tell a committed state from a staged one.
 const CHAIN_ALPHA: Spec = Spec {
     component: b"chain:community.alpha",
     ..ALPHA
 };
-/// A first member whose invocation source panics.
 const PANIC_ALPHA: Spec = Spec {
     panics: true,
     ..ALPHA
 };
-/// A second member whose Driver is built but never registered.
 const UNREGISTERED_BETA: Spec = Spec {
     registered: false,
     ..BETA
 };
 
-/// A material source the test swaps between passes; a clone shares the material.
 #[derive(Clone)]
 struct Swap(Rc<RefCell<Option<CommunityPluginTrustMaterialV1>>>);
 
@@ -192,7 +164,6 @@ fn trust_material(world: &SignedWorld, material: &Material) -> CommunityPluginTr
     )
 }
 
-/// What the rig keeps of one member.
 struct Part {
     handle: CommunityPluginHandleV1,
     supervisor: CommunityPluginSupervisorV1,
@@ -202,7 +173,6 @@ struct Part {
     release: [u8; 32],
 }
 
-/// The signed-release world, the pass world, and a host over one member per spec.
 struct Rig {
     signed: SignedWorld,
     pass: PassWorld,
@@ -212,7 +182,6 @@ struct Rig {
     refuse: Arc<AtomicBool>,
 }
 
-/// The source of the Driver of `spec`.
 fn source_for(
     spec: &Spec,
     number: u8,
@@ -225,8 +194,6 @@ fn source_for(
     }
 }
 
-/// Publish and install the release of `spec`, gate it once, and build its Driver from the gated
-/// release. The gate here only supplies the Driver's release, so its calls are not a pass's.
 fn add_member(
     signed: &mut SignedWorld,
     pass: &mut PassWorld,
@@ -307,8 +274,6 @@ impl Rig {
         Ok(rig)
     }
 
-    /// The members the composition builds for `addresses`, one per member in order, each over a
-    /// freshly opened source of the same store, as after a restart.
     fn members_at(&self, addresses: &[BundleAddressV1]) -> BoxResult<Vec<CommunityMemberV1>> {
         let member = |(part, address): (&Part, &BundleAddressV1)| -> BoxResult<CommunityMemberV1> {
             Ok(CommunityMemberV1::new(
@@ -327,7 +292,6 @@ impl Rig {
         self.parts.iter().map(address).collect()
     }
 
-    /// Replace the host by one over members re-supplied from the same addresses.
     fn restart(&mut self) -> TestResult {
         let members = self.members_at(&self.addresses())?;
         self.host = CommunityPluginHostV1::new(members);
@@ -342,7 +306,6 @@ impl Rig {
         &self.parts[index].swap
     }
 
-    /// Feed every member the world's current material again, after a fixture changed it.
     fn sync_material(&mut self) -> TestResult {
         self.material = trust_material(&self.signed, &self.signed.material()?);
         for part in &self.parts {
@@ -360,7 +323,6 @@ impl Rig {
         self.run_clocked(&mut clock, tick)
     }
 
-    /// One pass at `tick` that samples `clock`.
     fn run_clocked(
         &mut self,
         clock: &mut ScriptedTrustedWallSourceV1,
@@ -370,7 +332,6 @@ impl Rig {
         Ok(self.pass.run(&mut self.host, registry, clock, tick)?)
     }
 
-    /// One pass whose admission goes through a port stamped from `clock`, and the stamps.
     fn run_stamped(
         &mut self,
         clock: &Arc<AtomicU64>,
@@ -385,13 +346,11 @@ impl Rig {
         Ok((outcome, port.stamps().to_vec()))
     }
 
-    /// Whether no member launched a worker in the pass.
     fn nothing_launched(&self) -> bool {
         let idle = |part: &Part| part.handle.receipts().is_empty();
         self.parts.iter().all(idle)
     }
 
-    /// Whether every member's last failure is `error`.
     fn every_failure_is(&self, error: Error) -> bool {
         let marked = |part: &Part| part.handle.last_failure() == Some(error);
         self.parts.iter().all(marked)
@@ -401,14 +360,11 @@ impl Rig {
         self.parts.iter().all(|part| slot_is_empty(&part.handle))
     }
 
-    /// The registry's mirror of the availability of member `index`.
     fn registry_availability(&self, index: usize) -> Option<Availability> {
         let plugin = self.handle(index).plugin_id();
         self.pass.registry.availability(plugin)
     }
 
-    /// Adopt the policy advance through the host's policy refresh at `tick`, and make the signed
-    /// world's current evidence follow it, as `advance_to` does for a fixture adoption.
     fn adopt(&mut self, advance: Advance, tick: u64) -> TestResult {
         let (coordinates, previous, material) = advance;
         let supplied = trust_material(&self.signed, &material);
@@ -422,7 +378,6 @@ impl Rig {
     }
 }
 
-/// Whether the slot of `handle` is empty: an offer into it succeeds, and is then withdrawn.
 fn slot_is_empty(handle: &CommunityPluginHandleV1) -> bool {
     let record = test_support::negotiated();
     let authorization = test_support::authorization_for(&record, b"slot");
@@ -449,7 +404,6 @@ fn invocation_ids(outcome: &CommunityPassOutcomeV1) -> Vec<Option<[u8; 16]>> {
     outcome.gates.iter().map(id).collect()
 }
 
-/// The number of Events the pass committed, if it committed.
 fn committed_events(outcome: &CommunityPassOutcomeV1) -> Option<usize> {
     match &outcome.result {
         PassResultV1::Committed(Some(receipt)) => Some(receipt.committed_events().len()),
@@ -470,13 +424,10 @@ fn dispositions(handle: &CommunityPluginHandleV1) -> Vec<ReceiptDispositionV1> {
     receipts.iter().map(|receipt| receipt.disposition).collect()
 }
 
-/// A wall source with no sample, which fails.
 fn silent() -> ScriptedTrustedWallSourceV1 {
     ScriptedTrustedWallSourceV1::from_micros(Vec::<u64>::new())
 }
 
-/// R7-S1: the sample is proved before every gate by value flow, and every gate is ordered before
-/// admission by the shared clock.
 #[test]
 fn the_sample_precedes_every_gate_and_every_gate_precedes_admission() -> TestResult {
     let clock = Arc::new(AtomicU64::new(0));
@@ -485,7 +436,6 @@ fn the_sample_precedes_every_gate_and_every_gate_precedes_admission() -> TestRes
     let mut wall = ScriptedTrustedWallSourceV1::from_micros([55_700_000, 60_000_000]);
     let (outcome, admits) = rig.run_stamped(&clock, &mut wall)?;
 
-    // One sample, floored to its second; the pass carries the explicit Tick.
     assert_eq!(wall.remaining(), 1);
     assert_eq!((outcome.utc, outcome.tick), (Some(SAMPLE), TICK));
     assert_eq!(committed_events(&outcome), Some(2), "{outcome:?}");
@@ -501,11 +451,9 @@ fn the_sample_precedes_every_gate_and_every_gate_precedes_admission() -> TestRes
     assert_eq!(evaluations.len(), 2, "{calls:?}");
     let at_the_sample = |(_, utc, tick): &(u64, i64, u64)| (*utc, *tick) == (SAMPLE, TICK);
     assert!(evaluations.iter().all(at_the_sample));
-    // Every gate stamp is below the one stamp of the admission.
     assert_eq!(admits.len(), 1);
     assert!(evaluations.iter().all(|(stamp, _, _)| *stamp < admits[0]));
 
-    // Close and sync, as post-conditions: every slot is empty, the registry is mirrored.
     assert!(rig.all_slots_empty());
     assert_eq!(rig.registry_availability(0), AVAILABLE);
     assert_eq!(rig.registry_availability(1), AVAILABLE);
@@ -513,7 +461,6 @@ fn the_sample_precedes_every_gate_and_every_gate_precedes_admission() -> TestRes
     Ok(())
 }
 
-/// R7-S1: a refused pass has no admit stamp.
 #[test]
 fn a_refused_pass_makes_no_admission_call() -> TestResult {
     let clock = Arc::new(AtomicU64::new(0));
@@ -526,7 +473,6 @@ fn a_refused_pass_makes_no_admission_call() -> TestResult {
     Ok(())
 }
 
-/// R7-S1: the plain anchored stage call, which takes no committed prefix, commits the pass too.
 #[test]
 fn the_plain_anchored_stage_call_commits_the_pass() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA])?;
@@ -540,8 +486,6 @@ fn the_plain_anchored_stage_call_commits_the_pass() -> TestResult {
     Ok(())
 }
 
-/// R7-S2: one refused gate refuses the whole pass of three members, launches nothing, stages
-/// nothing, reports every gate, records the refusal and gates again at the next pass.
 #[test]
 fn a_gate_refusal_of_one_member_refuses_the_whole_pass() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA, GAMMA])?;
@@ -551,16 +495,13 @@ fn a_gate_refusal_of_one_member_refuses_the_whole_pass() -> TestResult {
     assert_eq!(gate_errors(&outcome), [None, Some(TSU), None]);
     assert_eq!(launch_failures(&outcome), [None, Some(TSU), None]);
     assert!(outcome.gates[0].gate.is_ok());
-    // No worker was launched and nothing was staged.
     assert!(rig.nothing_launched());
     assert!(rig.pass.events().is_empty());
-    // The refusal was recorded for the refused member only.
     assert_eq!(rig.handle(1).last_failure(), Some(TSU));
     assert_eq!(rig.handle(0).last_failure(), None);
     assert_eq!(rig.handle(2).last_failure(), None);
     assert!(rig.all_slots_empty());
 
-    // The next pass gates again, and now commits.
     rig.swap(1).set(Some(rig.material.clone()));
     let next = rig.run()?;
     assert_eq!(committed_events(&next), Some(3), "{next:?}");
@@ -568,10 +509,7 @@ fn a_gate_refusal_of_one_member_refuses_the_whole_pass() -> TestResult {
     Ok(())
 }
 
-/// Supply a signed malformed release while simulating a pre-rule registry result.
 fn use_historical_malformed_release(rig: &mut Rig) -> TestResult {
-    // Obtain the simulated historical result from the actual registry's valid
-    // admitted release; the spy supplies no signature or content proof.
     let historical = rig.signed.evaluate_at(&rig.parts[0].address, UTC, TICK)??;
     let mut content = FixtureContent::new(ALPHA.component);
     content.corrupt_provenance();
@@ -580,14 +518,11 @@ fn use_historical_malformed_release(rig: &mut Rig) -> TestResult {
         .registry
         .simulate_historical_evaluation(historical);
     rig.parts[0].address = malformed.address().clone();
-    // A restarted composition can know the Plugin ID without pinning the old
-    // Driver identity; the gate must still reject before an offer or launch.
     rig.parts[0].expected.release = None;
     rig.restart()?;
     Ok(())
 }
 
-/// A pre-rule registry result cannot make a signed malformed bundle launch in a pass.
 #[test]
 fn historical_admission_of_malformed_content_refuses_before_worker_launch() -> TestResult {
     let mut rig = Rig::new(&[ALPHA])?;
@@ -629,8 +564,6 @@ fn historical_admission_of_malformed_content_refuses_before_worker_launch() -> T
     Ok(())
 }
 
-/// R7-S3: material that differs from the retained state is `PolicyMismatch` until the host
-/// refreshes the policy, which calls `advance_policy`.
 #[test]
 fn unadopted_material_is_a_mismatch_until_the_policy_is_refreshed() -> TestResult {
     let mut rig = Rig::new(&[ALPHA])?;
@@ -649,8 +582,6 @@ fn unadopted_material_is_a_mismatch_until_the_policy_is_refreshed() -> TestResul
     Ok(())
 }
 
-/// R7-S3: a clock failure and a record that does not verify are returned before the registry is
-/// touched.
 #[test]
 fn a_policy_refresh_fails_on_the_clock_and_on_unverifiable_records() -> TestResult {
     let mut rig = Rig::new(&[ALPHA])?;
@@ -659,7 +590,6 @@ fn a_policy_refresh_fails_on_the_clock_and_on_unverifiable_records() -> TestResu
     let host = &mut rig.host;
     let clockless = host.refresh_policy(registry, &supplied, &mut silent(), TICK);
     assert!(matches!(clockless, Err(Reg::TrustedTimeUnavailable)));
-    // The PTR1 and PRV1 records expire at second 100.
     let mut late = wall(150)?;
     let expired = host.refresh_policy(registry, &supplied, &mut late, TICK);
     assert!(matches!(expired, Err(Reg::Trust(_))));
@@ -682,7 +612,6 @@ fn a_revoked_plugin_refuses_every_later_pass_until_the_deadlock_is_resolved() ->
         assert_eq!(rig.handle(0).availability(), Availability::Revoked);
         assert_eq!(rig.registry_availability(0), REVOKED);
     }
-    // The healthy sibling never ran again.
     assert_eq!(rig.handle(1).receipts().len(), 1);
 
     let alpha = rig.handle(0).clone();
@@ -695,27 +624,22 @@ fn a_revoked_plugin_refuses_every_later_pass_until_the_deadlock_is_resolved() ->
     Ok(())
 }
 
-/// R7-S5: nothing is usable after a pass, on success and on each refusal path.
 #[test]
 fn every_slot_is_empty_after_a_success_and_after_a_refusal() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA])?;
     let committed = rig.run()?;
     assert_eq!(committed_events(&committed), Some(2), "{committed:?}");
     assert!(rig.all_slots_empty());
-    // A gate refusal.
     rig.swap(0).set(None);
     let refused = rig.run()?;
     assert!(is_refused(&refused), "{refused:?}");
     assert!(rig.all_slots_empty());
-    // A sample failure.
     let unsampled = rig.run_clocked(&mut silent(), TICK)?;
     assert!(is_refused(&unsampled), "{unsampled:?}");
     assert!(rig.all_slots_empty());
     Ok(())
 }
 
-/// R7-S5: a failure while staging: the first member exhausts its fuel, so the second never runs
-/// and its authorization is unconsumed until the pass closes.
 #[test]
 fn every_slot_is_empty_after_a_failure_while_staging() -> TestResult {
     let mut rig = Rig::new(&[FUEL_ALPHA, BETA])?;
@@ -733,8 +657,6 @@ fn every_slot_is_empty_after_a_failure_while_staging() -> TestResult {
     Ok(())
 }
 
-/// R7-S5: a Driver whose source panics is caught by the registry; the pass fails and every slot
-/// is empty.
 #[test]
 fn every_slot_is_empty_after_a_driver_panics() -> TestResult {
     let mut rig = Rig::new(&[PANIC_ALPHA, BETA])?;
@@ -747,23 +669,16 @@ fn every_slot_is_empty_after_a_driver_panics() -> TestResult {
     Ok(())
 }
 
-/// How a probe member treats the authorization offered to it.
 #[derive(Clone, Copy)]
 enum Mode {
-    /// Offer it to the real member.
     Forward,
-    /// Keep it in the stash and leave the member's slot empty.
     Stash,
-    /// Panic instead of offering it.
     PanicOffer,
-    /// Offer it, and panic when the member's invocation ID is read.
     PanicId,
 }
 
-/// The authorizations that probe members kept.
 type Stash = Rc<RefCell<Vec<CommunityPassAuthorizationV1>>>;
 
-/// A member that delegates to a real one, except as its mode says.
 struct Probe {
     inner: CommunityMemberV1,
     mode: Mode,
@@ -830,7 +745,6 @@ impl CommunityPluginMemberV1 for Probe {
 }
 
 impl Rig {
-    /// A host over probe members, one per mode in order, and the stash they share.
     fn probes(&self, modes: &[Mode]) -> BoxResult<(CommunityPluginHostV1<Probe>, Stash)> {
         let stash = Stash::default();
         let members = self.members_at(&self.addresses())?;
@@ -843,7 +757,6 @@ impl Rig {
         Ok((CommunityPluginHostV1::new(probes), stash))
     }
 
-    /// One pass of `host` at the rig's second and Tick; a panic out of `run_pass` is the error.
     fn run_probes(
         &mut self,
         host: &mut CommunityPluginHostV1<Probe>,
@@ -859,19 +772,16 @@ impl Rig {
     }
 }
 
-/// Whether every authorization the probes kept reports its pass closed.
 fn stash_is_closed(stash: &Stash) -> bool {
     let kept = stash.borrow();
     !kept.is_empty() && kept.iter().all(|held| !held.is_pass_open())
 }
 
-/// R7-S5: the pass-open flag is closed when `run_pass` returns normally.
 #[test]
 fn a_pass_closes_the_authorizations_it_issued() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA])?;
     let (mut host, stash) = rig.probes(&[Mode::Stash, Mode::Stash])?;
     let outcome = rig.run_probes(&mut host)?;
-    // The slots stayed empty, so the Drivers could not launch.
     let failed = matches!(
         outcome.result,
         PassResultV1::Failed {
@@ -885,7 +795,6 @@ fn a_pass_closes_the_authorizations_it_issued() -> TestResult {
     Ok(())
 }
 
-/// R7-S5: a panic that unwinds out of a member still closes the pass-open flag and the slots.
 #[test]
 fn a_panic_out_of_a_member_still_closes_the_pass() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA])?;
@@ -897,8 +806,6 @@ fn a_panic_out_of_a_member_still_closes_the_pass() -> TestResult {
     Ok(())
 }
 
-/// R7-S5: a panic in the second member's offer leaves the first member's slot occupied at the
-/// unwind, and the guard empties it.
 #[test]
 fn a_panic_in_an_offer_leaves_no_slot_occupied() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA])?;
@@ -910,7 +817,6 @@ fn a_panic_in_an_offer_leaves_no_slot_occupied() -> TestResult {
     Ok(())
 }
 
-/// One pass whose admission loses the commit acknowledgement.
 fn lost_commit(rig: &mut Rig) -> BoxResult<CommunityPassOutcomeV1> {
     let mut clock = wall(UTC)?;
     let prepared = rig.pass.prepare()?;
@@ -921,8 +827,6 @@ fn lost_commit(rig: &mut Rig) -> BoxResult<CommunityPassOutcomeV1> {
     Ok(host.run_pass(&mut rig.pass.registry, registry, &mut clock, request))
 }
 
-/// R7-S5: a lost commit acknowledgement is reported `InDoubt` and keeps the staged state for
-/// `recover_scheduled_pass`.
 #[test]
 fn a_lost_commit_is_in_doubt_and_keeps_the_staged_state() -> TestResult {
     for kind in [StoreKind::Memory, StoreKind::Sqlite] {
@@ -977,8 +881,6 @@ fn lost_commit_keeps_the_staged_state_on(kind: StoreKind) -> TestResult {
     Ok(())
 }
 
-/// R7-S5: a deterministic admission failure is a failed pass, not in doubt; the staged state is
-/// discarded and every slot is empty.
 #[test]
 fn a_failed_admission_discards_the_pass_and_empties_every_slot() -> TestResult {
     let mut rig = Rig::new(&[CHAIN_ALPHA, BETA])?;
@@ -1005,8 +907,6 @@ fn a_failed_admission_discards_the_pass_and_empties_every_slot() -> TestResult {
     Ok(())
 }
 
-/// One pass whose approval at the commit refuses the staged batch with `refusal`, and whether
-/// the refusal was injected exactly once.
 fn approval_refused(
     rig: &mut Rig,
     refusal: PipelineOutcomeV1,
@@ -1072,12 +972,10 @@ fn an_approval_failure_at_the_commit_discards_the_pass_and_empties_every_slot() 
     Ok(())
 }
 
-/// Whether `shown` mentions every word.
 fn mentions(shown: &str, words: &[&str]) -> bool {
     words.iter().all(|word| shown.contains(word))
 }
 
-/// Every result and the stage call format, so that a failed assertion can show them.
 #[test]
 fn outcomes_and_stage_calls_format() -> TestResult {
     let mut committed = Rig::new(&[ALPHA, BETA])?;
@@ -1106,7 +1004,6 @@ fn outcomes_and_stage_calls_format() -> TestResult {
     Ok(())
 }
 
-/// R7-S6: one UTC second per pass, however many members and gates.
 #[test]
 fn a_pass_takes_exactly_one_sample() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA, GAMMA])?;
@@ -1117,7 +1014,6 @@ fn a_pass_takes_exactly_one_sample() -> TestResult {
     Ok(())
 }
 
-/// R7-S6: a failing sample refuses every member, records each refusal, and calls no registry.
 #[test]
 fn a_failing_sample_refuses_every_member_without_a_registry_call() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA, GAMMA])?;
@@ -1133,7 +1029,6 @@ fn a_failing_sample_refuses_every_member_without_a_registry_call() -> TestResult
     Ok(())
 }
 
-/// A rig whose first pass committed both members.
 fn after_a_committed_pass() -> BoxResult<Rig> {
     let mut rig = Rig::new(&[ALPHA, BETA])?;
     let first = rig.run()?;
@@ -1142,7 +1037,6 @@ fn after_a_committed_pass() -> BoxResult<Rig> {
     Ok(rig)
 }
 
-/// R7-S7: a sibling refuses the gate in the next pass; nothing of the first pass is carried.
 #[test]
 fn a_sibling_gate_refusal_leaves_no_stale_attribution() -> TestResult {
     let mut rig = after_a_committed_pass()?;
@@ -1154,7 +1048,6 @@ fn a_sibling_gate_refusal_leaves_no_stale_attribution() -> TestResult {
     Ok(())
 }
 
-/// R7-S7: a quarantined member has no launch failure and no invocation ID: it was not run.
 #[test]
 fn a_quarantined_member_is_not_run_and_carries_nothing() -> TestResult {
     let mut rig = after_a_committed_pass()?;
@@ -1172,8 +1065,6 @@ fn a_quarantined_member_is_not_run_and_carries_nothing() -> TestResult {
     Ok(())
 }
 
-/// R7-S7: a context source that fails in the next pass leaves the member without an invocation
-/// ID, and its failure is this pass's.
 #[test]
 fn a_failing_context_source_leaves_no_invocation_id() -> TestResult {
     let mut rig = after_a_committed_pass()?;
@@ -1192,7 +1083,6 @@ fn a_failing_context_source_leaves_no_invocation_id() -> TestResult {
     Ok(())
 }
 
-/// R7-S8: an occupied slot fails the offer and refuses the whole pass.
 #[test]
 fn an_occupied_slot_refuses_the_whole_pass() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA, GAMMA])?;
@@ -1207,15 +1097,12 @@ fn an_occupied_slot_refuses_the_whole_pass() -> TestResult {
         .iter()
         .all(|entry| entry.content_validation == ContentValidationV1::BasicPackageV1));
     assert_eq!(launch_failures(&outcome), [None, Some(INVALID), None]);
-    // Nothing was launched or staged, and the earlier offer was dropped with the held one.
     assert!(rig.nothing_launched());
     assert!(rig.pass.events().is_empty());
     assert!(rig.all_slots_empty());
     Ok(())
 }
 
-/// A member whose Driver is not registered still gets its slot closed, and its failed sync is
-/// reported in its entry without changing the result.
 #[test]
 fn a_failed_sync_is_reported_in_the_entry_and_not_in_the_result() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, UNREGISTERED_BETA])?;
@@ -1227,7 +1114,6 @@ fn a_failed_sync_is_reported_in_the_entry_and_not_in_the_result() -> TestResult 
     Ok(())
 }
 
-/// R7-B3: a gate-time denial only marks the Plugin and the next pass gates it again.
 #[test]
 fn a_denial_only_marks_the_plugin_and_the_next_pass_gates_it_again() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA])?;
@@ -1243,8 +1129,6 @@ fn a_denial_only_marks_the_plugin_and_the_next_pass_gates_it_again() -> TestResu
     Ok(())
 }
 
-/// R7-B3: a gate-time revocation recorded through `record_refusal` quarantines the Plugin
-/// `Revoked`, and the sync mirrors it into the registry.
 #[test]
 fn a_revocation_quarantines_the_plugin_and_the_sync_mirrors_it() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA])?;
@@ -1259,9 +1143,6 @@ fn a_revocation_quarantines_the_plugin_and_the_sync_mirrors_it() -> TestResult {
     Ok(())
 }
 
-/// R7-B7: an authorization in a member slot does not survive a policy refresh; one held outside
-/// a slot stays valid until its creator closes its pass; a gate after the refresh reflects the
-/// new policy.
 #[test]
 fn a_policy_refresh_empties_slots_and_leaves_held_authorizations() -> TestResult {
     let mut rig = Rig::new(&[ALPHA])?;
@@ -1270,7 +1151,6 @@ fn a_policy_refresh_empties_slots_and_leaves_held_authorizations() -> TestResult
     let offered = test_support::authorization_for(&record, b"offered");
     rig.handle(0).offer_authorization(offered)?;
 
-    // A pass the test opens and holds an authorization of.
     let expected = CommunityPluginExpectationV1 {
         plugin_id: ALPHA.plugin_id.to_owned(),
         release: None,
@@ -1292,16 +1172,13 @@ fn a_policy_refresh_empties_slots_and_leaves_held_authorizations() -> TestResult
     let host = &mut rig.host;
     let _outcome = host.refresh_policy(registry, &new_material, &mut clock, TICK)?;
 
-    // The slot is empty: the Driver's launch is `TrustStateUnavailable`.
     let launch = err(rig.pass.stage_offered());
     let refused = matches!(launch, RuntimeError::CommunityPlugin(TSU));
     assert!(refused, "{launch:?}");
-    // The held authorization stays valid until its creator closes the pass.
     assert!(held.is_pass_open());
     open.close_for_test();
     assert!(!held.is_pass_open());
 
-    // A new gate reflects the new policy: the old material no longer matches the retained TPS1.
     let fresh = CommunityPassV1::open_at_for_test(u32::try_from(UTC)?, TICK)?;
     let regate = |material: &CommunityPluginTrustMaterialV1| {
         let source = Swap::of(material.clone());
@@ -1320,14 +1197,12 @@ fn a_policy_refresh_empties_slots_and_leaves_held_authorizations() -> TestResult
     Ok(())
 }
 
-/// R7-G5c: the revocation sequence of R7-G5a, with every adoption through `refresh_policy`.
 #[test]
 fn a_revocation_adopted_through_the_host_refuses_from_its_tick() -> TestResult {
     let mut rig = Rig::new(&[ALPHA])?;
     let effective = TICK + 4;
     let release = rig.parts[0].release;
 
-    // The `e+1` record carries Tick `T` and is adopted at `T - 1`.
     let signed = &rig.signed;
     let first = signed.unadopted_advance(&[release], effective, effective - 1)?;
     rig.adopt(first, effective - 1)?;
@@ -1336,7 +1211,6 @@ fn a_revocation_adopted_through_the_host_refuses_from_its_tick() -> TestResult {
     let at = rig.run_at(effective)?;
     assert_eq!(gate_errors(&at), [Some(MISMATCH)], "{at:?}");
 
-    // The `e+2` record repeats the set at a Tick of at least `T`, and its TPS1 lists the denial.
     let second = rig.signed.unadopted_advance(&[], effective, effective)?;
     rig.adopt(second, effective)?;
     let refused = rig.run_at(effective)?;
@@ -1344,8 +1218,6 @@ fn a_revocation_adopted_through_the_host_refuses_from_its_tick() -> TestResult {
     Ok(())
 }
 
-/// R7-C1b: the composition's re-supplied pairs after a simulated restart are the ones `run_pass`
-/// uses; an address that holds another release, another Plugin or nothing is refused.
 #[test]
 fn the_resupplied_pairs_after_a_restart_are_the_ones_the_pass_uses() -> TestResult {
     let mut rig = Rig::new(&[ALPHA, BETA])?;
@@ -1353,16 +1225,13 @@ fn the_resupplied_pairs_after_a_restart_are_the_ones_the_pass_uses() -> TestResu
     let restarted = rig.run()?;
     assert_eq!(committed_events(&restarted), Some(2), "{restarted:?}");
 
-    // A different release of the same Plugin ID, published but never installed.
     let successor = Shape {
         version: "2.0.0",
         previous: Some(rig.parts[0].release),
         ..ALPHA.shape()
     };
     let successor = rig.signed.publish(successor)?;
-    // A release of another Plugin ID.
     let foreign = rig.signed.publish(GAMMA.shape())?;
-    // An address that holds nothing in this store.
     let mut elsewhere = SignedWorld::new()?;
     let absent = elsewhere.publish(Shape::first())?;
 
@@ -1380,7 +1249,6 @@ fn the_resupplied_pairs_after_a_restart_are_the_ones_the_pass_uses() -> TestResu
         let after = rig.signed.registry.calls.borrow().len();
         assert!(is_refused(&refused), "{refused:?}");
         assert_eq!(gate_errors(&refused), [Some(expected), None]);
-        // Only the second member, at its own address, reached the registry.
         assert_eq!(after - before, 1);
     }
     Ok(())

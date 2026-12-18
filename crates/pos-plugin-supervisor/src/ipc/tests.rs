@@ -11,8 +11,6 @@ thread_local! {
     static CALL_ERASURE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-// Observe the still-live value at the actual destructor boundary. No test
-// reads freed memory or treats this logical observation as physical wipe proof.
 pub(super) fn observe_call_erasure(call: &WorkerCallV1) {
     let erased = match call {
         WorkerCallV1::Describe => true,
@@ -38,7 +36,6 @@ fn dropping_each_owned_worker_call_reaches_erasure_before_releasing_its_payloads
     }
 }
 
-/// An invocation whose numbers need every CBOR head width.
 fn wide_invocation() -> PluginInvocationV1 {
     let mut wide = invocation(b"observation");
     wide.timeline_position.seq = 70_000;
@@ -268,7 +265,6 @@ fn the_decoder_enforces_the_bounds_the_encoder_leaves_to_validation() {
     assert_eq!(decoded, bad);
 }
 
-/// The encoded request with the call replaced by `call`.
 fn with_call(call: &[u8]) -> Vec<u8> {
     let bytes = ok(encode_worker_request_v1(&request(WorkerCallV1::Describe)));
     [&bytes[..bytes.len() - 2], call].concat()
@@ -299,7 +295,6 @@ fn malformed_requests_are_envelope_faults() {
     wrong_version[6] = 0x02;
     let mut wrong_count = valid.clone();
     wrong_count[0] = 0x86;
-    // The mode is the only `0x00` directly before the eight-limit array.
     let mode_at = valid
         .windows(2)
         .position(|pair| pair == [0x00, 0x88])
@@ -559,7 +554,6 @@ fn malformed_responses_are_envelope_faults() {
     assert!(decode_worker_response_v1(&unit).is_ok());
 }
 
-/// Every request shape: each call, a required capability, features, Air-Gapped.
 fn request_samples() -> Vec<WorkerRequestV1> {
     let mut rich = request(WorkerCallV1::Describe);
     rich.negotiation.mode = CommunityPluginModeV1::AirGapped;
@@ -634,7 +628,6 @@ fn every_truncated_response_is_an_envelope_fault() {
     }
 }
 
-/// `bytes` with the first occurrence of `from` replaced by `to`.
 fn spliced(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     let at = bytes
         .windows(from.len())
@@ -645,14 +638,12 @@ fn spliced(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 
 #[test]
 fn integers_beyond_their_field_width_are_envelope_faults() {
-    // `abi_major` 65,535 as a `u16`, then as 65,536 (a `u32`-sized head).
     let mut abi = request(WorkerCallV1::Describe);
     abi.negotiation.abi_major = u16::MAX;
     let bytes = ok(encode_worker_request_v1(&abi));
     assert_eq!(decode_worker_request_v1(&bytes), Ok(abi));
     let wide = spliced(&bytes, &[0x19, 0xff, 0xff], &[0x1a, 0x00, 0x01, 0x00, 0x00]);
     assert_eq!(decode_worker_request_v1(&wide), Err(WorkerEnvelopeErrorV1));
-    // `scheduler_position` 2^32 - 1 as a `u32`, then as 2^32.
     let mut position = invocation(b"observation");
     position.timeline_position.scheduler_position = u32::MAX;
     let bytes = ok(encode_worker_request_v1(&request(WorkerCallV1::Reduce(

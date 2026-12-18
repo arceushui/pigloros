@@ -1,16 +1,3 @@
-//! The supervised invoker of the durable community pass.
-//!
-//! [`CommunitySupervisedInvokerV1`] implements the runtime's member invoker
-//! over one worker supervisor. Each invocation runs the member's `drive`
-//! export in one fresh supervised worker. Members are addressed by roster
-//! index, and a member's Component, negotiated release and expected binding
-//! digest are fixed when it is built from a gated release.
-//!
-//! Every launch consumes the member's one-shot pass authorization, which the
-//! host offers before the pass runs and clears when the pass ends. The
-//! supervisor's wall-time watchdog is the only stop it applies: the epoch
-//! count of the invocation options does not cross the worker IPC.
-
 use pos_core::Hash;
 use pos_runtime::community_plugin_host::{
     CommunityMemberInvokerV1, CommunityPassAuthorizationV1, CommunityPluginExecutionProfileV1,
@@ -23,7 +10,6 @@ use crate::supervisor::{negotiate_expected, CommunityPluginSupervisorV1};
 
 type Error = CommunityPluginHostErrorV1;
 
-/// One member of the durable pass, built only from a gated release.
 #[derive(Debug)]
 pub struct CommunityDurableMemberV1 {
     binding_digest: Hash,
@@ -33,13 +19,9 @@ pub struct CommunityDurableMemberV1 {
 }
 
 impl CommunityDurableMemberV1 {
-    /// Negotiate `gated` and keep its Component bytes for the member whose
-    /// binding digest is `binding_digest`.
-    ///
     /// # Errors
-    /// Returns `ArtifactTrustDenied{NotActive}` when the gated release is for
-    /// another Plugin ID than `expected_plugin_id`, then the negotiation
-    /// refusals.
+    /// Returns `ArtifactTrustDenied { NotActive }` if the gated release does not match
+    /// `expected_plugin_id`, or any negotiation refusal.
     pub fn from_gated(
         gated: GatedCommunityReleaseV1,
         host_abi: &CommunityPluginHostAbiV1,
@@ -57,14 +39,12 @@ impl CommunityDurableMemberV1 {
     }
 }
 
-/// A member invoker that runs each invocation in a supervised worker.
 pub struct CommunitySupervisedInvokerV1 {
     supervisor: CommunityPluginSupervisorV1,
     members: Vec<CommunityDurableMemberV1>,
 }
 
 impl CommunitySupervisedInvokerV1 {
-    /// An invoker over `members`, whose roster indexes are their positions.
     #[must_use]
     pub const fn new(
         supervisor: CommunityPluginSupervisorV1,
@@ -76,13 +56,8 @@ impl CommunitySupervisedInvokerV1 {
         }
     }
 
-    /// Offer the one-shot authorization of the pass for the member at
-    /// `roster_index`.
-    ///
     /// # Errors
-    /// Returns `InvalidInvocation` for an index that is not a member's, or
-    /// when an earlier authorization still occupies the member's slot; the
-    /// offered authorization is dropped.
+    /// Returns `InvalidInvocation` for an out-of-range index or an already-occupied slot.
     pub fn offer_authorization(
         &mut self,
         roster_index: usize,
@@ -97,7 +72,6 @@ impl CommunitySupervisedInvokerV1 {
         Ok(())
     }
 
-    /// End the pass: drop every authorization that no launch consumed.
     pub fn close_pass(&mut self) {
         self.members
             .iter_mut()
