@@ -1347,3 +1347,168 @@ fn an_admission_that_fails_for_another_reason_has_no_code() {
         );
     }
 }
+
+#[test]
+fn build_ordinal_guest_attempt_binds_ordinal_and_unique_nonce() -> TestResult {
+    let (evaluation, admitted) = admitted_execution().map_err(|error| error.to_string())?;
+    let first = build_ordinal_guest_attempt(&admitted, &evaluation, 0, 1_800_000_000)?;
+    let second = build_ordinal_guest_attempt(&admitted, &evaluation, 1, 1_800_000_000)?;
+    assert_ne!(first.spx1, second.spx1);
+    assert!(!first.input.is_empty());
+    // The request nonce is drawn fresh, so the same case built twice is two
+    // distinct requests over the same input.
+    let again = build_ordinal_guest_attempt(&admitted, &evaluation, 0, 1_800_000_000)?;
+    assert_ne!(again.spx1, first.spx1);
+    assert_eq!(again.input, first.input);
+
+    assert!(build_ordinal_guest_attempt(&admitted, &evaluation, 999, 1_800_000_000).is_err());
+    assert!(build_ordinal_guest_attempt(&admitted, &evaluation, 0, 0).is_err());
+
+    assert!(is_completed_air_gapped(
+        crate::sandbox_provider_protocol::SandboxTerminalOutcome::Completed,
+        [1; 32],
+        true,
+    ));
+    assert!(!is_completed_air_gapped(
+        crate::sandbox_provider_protocol::SandboxTerminalOutcome::Cancelled,
+        [1; 32],
+        true,
+    ));
+    assert!(!is_completed_air_gapped(
+        crate::sandbox_provider_protocol::SandboxTerminalOutcome::Completed,
+        [0; 32],
+        true,
+    ));
+    assert!(!is_completed_air_gapped(
+        crate::sandbox_provider_protocol::SandboxTerminalOutcome::Completed,
+        [1; 32],
+        false,
+    ));
+    Ok(())
+}
+
+#[test]
+fn completed_air_gapped_output_checks_records_and_reads_verified_stdout() -> TestResult {
+    use ed25519_dalek::Signer as _;
+
+    let fixture = authenticated_transport_fixture()?;
+    let mut bad = test_execution(b"bad", b"bad");
+    assert_eq!(bad.completed_air_gapped_output(), Err(GuestReportError));
+    let mut bad_spr1 = test_execution(b"bad", &fixture.spy1);
+    assert_eq!(
+        bad_spr1.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
+
+    let dir = tempfile::tempdir()?;
+    let write_only = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dir.path().join("out"))?;
+    let mut unreadable = execution_with_output(write_only, 1)?;
+    assert_eq!(
+        unreadable.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
+
+    let parsed_result = SandboxProviderResult::from_canonical_cbor(&fixture.spy1)?;
+    let cancelled_fields = crate::sandbox_provider_protocol::SandboxProviderResultFields {
+        request_id: parsed_result.request_id,
+        attempt_id: parsed_result.attempt_id,
+        outcome: crate::sandbox_provider_protocol::SandboxTerminalOutcome::Cancelled,
+        agr1_digest: parsed_result.agr1_digest,
+        spr1_digest: parsed_result.spr1_digest,
+        output: None,
+        operational_events: vec![1],
+        runtime_attestation_key_id: parsed_result.runtime_attestation_key_id,
+    };
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let digested = SandboxProviderResult::self_digested(cancelled_fields)?;
+    let signature = signing_key.sign(&digested.signature_message()).to_bytes();
+    let verified = digested.verify(signature, &signing_key.verifying_key())?;
+    let cancelled_result = SandboxProviderResult::new(verified, &signing_key.verifying_key())?;
+    let cancelled_bytes = cancelled_result.to_canonical_cbor()?;
+    let mut cancelled = test_execution(&fixture.spr1, &cancelled_bytes);
+    assert_eq!(
+        cancelled.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
+
+    let mut no_output = test_execution(&fixture.spr1, &fixture.spy1);
+    assert_eq!(
+        no_output.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
+
+    let served = serve_execution(&fixture)?;
+    let terminal = served.client.execute(
+        &fixture.provider,
+        &fixture.commitment,
+        &fixture.evaluation,
+        &fixture.spx1,
+        &mut std::io::Cursor::new(b"input".to_vec()),
+        Duration::from_secs(5),
+    )?;
+    join(served)?;
+    let GuestTerminal::Execution(mut execution) = terminal else {
+        return Err("expected execution".into());
+    };
+    // The served output is raw bytes, not an EAO1 observation.
+    assert_eq!(
+        execution.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
+
+    let observed = |result: crate::evaluator::SubjectResult| -> TestResult<GuestExecution> {
+        let mut stream = Vec::new();
+        crate::adapter_transport::write_observation(
+            &mut stream,
+            &crate::evaluator::SubjectObservation {
+                result,
+                usage: crate::evaluator::ResourceUsage::default(),
+            },
+        )?;
+        let mut file = tempfile::tempfile()?;
+        std::io::Write::write_all(&mut file, &stream)?;
+        execution_with_output(file, stream.len() as u64)
+    };
+    let mut captured = observed(crate::evaluator::SubjectResult::Output(b"capture".to_vec()))?;
+    let output = captured.completed_air_gapped_output()?;
+    assert_eq!(output.stdout, b"capture");
+    assert_ne!(output.receipt_digest, [0; 32]);
+    assert_ne!(output.agr1_digest, [0; 32]);
+    let mut unavailable = observed(crate::evaluator::SubjectResult::Unavailable)?;
+    assert_eq!(
+        unavailable.completed_air_gapped_output(),
+        Err(GuestReportError)
+    );
+    Ok(())
+}
+
+#[test]
+fn air_gapped_corpus_with_144_payloads_verifies_and_preserves_ordinals() -> TestResult {
+    let payloads: Vec<Vec<u8>> = (0u8..144).map(|slot| vec![0x4e, 0x49, slot]).collect();
+    let corpus = crate::selector_test_support::air_gapped_corpus_with_payloads(
+        57_000,
+        [100_000; 8],
+        &payloads,
+    )?;
+    let request = EvaluationRequest::from_canonical_cbor(&corpus.request)?;
+    let operator = crate::selector_test_support::trust_policy_operator()?;
+    let mut reader = std::io::Cursor::new(&corpus.archive);
+    let verified = crate::signed_bundle::verify_signed_bundle_reader(
+        &mut reader,
+        &corpus.trust_policy,
+        &operator,
+        &request,
+    )?;
+    let profile = crate::profile::Profile::from_bundle(&verified, &request)?;
+    let selected = profile.selected_fixtures(&request);
+    assert_eq!(selected.len(), 147);
+    assert_eq!(selected[0].case_id, "case-0");
+    assert_eq!(selected[6].case_id, "case-6");
+    assert_eq!(selected[7].case_id, "case-01-0");
+    assert_eq!(selected[143].case_id, "case-20-3");
+    Ok(())
+}
