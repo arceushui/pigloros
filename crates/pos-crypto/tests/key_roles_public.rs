@@ -17,7 +17,6 @@ struct FailingDestruction(&'static str);
 
 #[test]
 fn public_key_fingerprint_preserves_ordinary_blake3_identity() {
-    // Public synthetic inputs: this oracle checks identity, not erasure.
     for material in (u8::MIN..=u8::MAX).map(|value| [value; 32]).chain([
         *b"0123456789abcdefghijklmnopqrstuv",
         *b"vutsrqponmlkjihgfedcba9876543210",
@@ -61,7 +60,6 @@ fn public_role_verification_preserves_independent_contiguous_framing(
                     Some(public_key),
                 ))?;
                 for bytes in &payloads {
-                    // Independent ADR-065 framing, not the production helper.
                     let mut message = b"pigloros/role-signature/v1".to_vec();
                     message.extend_from_slice(&u32::try_from(owner.len())?.to_be_bytes());
                     message.extend_from_slice(owner.as_bytes());

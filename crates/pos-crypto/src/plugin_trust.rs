@@ -1,5 +1,3 @@
-//! Bounded, stateless PTR1 and PRV1 verification (ADR-103).
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -10,85 +8,57 @@ use thiserror::Error;
 use crate::plugin_manifest::{self, PluginManifestErrorV1};
 use crate::strict_cbor::StrictCborError;
 
-/// PTR1 and PRV1 report no field ordinal.
 type Reader<'a> = crate::strict_cbor::Reader<'a, PluginTrustErrorV1>;
 
 const ROOT_KEY_DOMAIN: &[u8] = b"pigloros/plugin-root-key-id/v1\0";
 const ROOT_SIGNATURE_DOMAIN: &[u8] = b"pigloros/plugin-trust-root/v1\0";
 const REVOCATION_SIGNATURE_DOMAIN: &[u8] = b"pigloros/plugin-revocation/v1\0";
 
-/// Maximum complete canonical PTR1 or PRV1 record size in bytes.
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
-/// Maximum UTF-8 bytes in a policy scope, owner, or Plugin ID text field.
 const MAX_TEXT_BYTES: usize = 128;
-/// Maximum root keys, and therefore root threshold, in one PTR1.
 const MAX_ROOT_KEYS: usize = 32;
-/// Maximum publisher keys or exact Plugin ID grants in one PTR1.
 const MAX_PUBLISHER_ENTRIES: usize = 256;
-/// Maximum root-key signatures carried by one PTR1 or PRV1.
 const MAX_SIGNATURES: usize = 64;
-/// Maximum entries in either cumulative PRV1 revocation collection.
 const MAX_REVOCATION_ENTRIES: usize = 4096;
-/// V1 lifetime ceiling on complete PTR1 records in one verified history.
 const MAX_ROOT_HISTORY: usize = 64;
-/// V1 lifetime ceiling on complete PRV1 records in one verified history.
 const MAX_REVOCATION_HISTORY: usize = 256;
 
-/// A closed failure from the stateless Plugin trust verifier.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum PluginTrustErrorV1 {
-    /// CBOR type, width, canonical form, or record schema is invalid.
     #[error("invalid Plugin trust record encoding")]
     InvalidEncoding,
-    /// A record exceeds a V1 per-record bound.
     #[error("Plugin trust record exceeds a V1 bound")]
     BoundsExceeded,
-    /// A signature or public key is invalid.
     #[error("invalid Plugin trust record signature")]
     InvalidSignature,
-    /// A signature names no root key authorized by the relevant PTR1 record.
     #[error("Plugin trust record signature names an unknown root key")]
     UnknownRootKey,
-    /// Too few authorized, distinct root keys signed.
     #[error("Plugin trust root threshold is not met")]
     ThresholdNotMet,
-    /// The supplied genesis does not match the operator-pinned anchor.
     #[error("Plugin trust genesis anchor differs")]
     AnchorMismatch,
-    /// A chain link or cumulative set is invalid.
     #[error("Plugin trust chain is discontinuous")]
     ChainDiscontinuity,
-    /// An authenticated complete-record digest does not match its required link.
     #[error("Plugin trust record digest link differs")]
     DigestMismatch,
-    /// Terminal signed metadata is not valid at the supplied UTC second.
     #[error("terminal Plugin trust metadata is expired or not yet valid")]
     Expired,
-    /// V1 accepts at most 64 complete PTR1 records.
     #[error("Plugin root history capacity exceeded")]
     RootHistoryCapacityExceeded,
-    /// V1 accepts at most 256 complete PRV1 records.
     #[error("Plugin revocation history capacity exceeded")]
     RevocationHistoryCapacityExceeded,
-    /// A cumulative revocation set cannot grow beyond 4096 entries.
     #[error("Plugin revocation capacity exhausted")]
     RevocationCapacityExhausted,
-    /// The PMF1 projection is not a complete, canonical V1 projection.
     #[error("Plugin manifest projection is incomplete or invalid")]
     IncompleteManifestProjection,
-    /// The PMF1 validity interval does not contain the evidence UTC second.
     #[error("Plugin manifest is expired or not yet valid")]
     ManifestExpired,
-    /// The terminal PTR1 names no publisher key for the PMF1 owner/role/epoch.
     #[error("Plugin manifest publisher key is unknown")]
     UnknownPublisherKey,
-    /// The terminal PTR1 grants the exact PMF1 Plugin ID to no matching owner.
     #[error("Plugin manifest Plugin ID is not granted to its publisher")]
     PluginIdNotGranted,
-    /// The resolved publisher key is effectively revoked at the evidence Tick.
     #[error("Plugin manifest publisher key is revoked")]
     PublisherKeyRevoked,
-    /// The release digest or a descriptor digest is effectively revoked.
     #[error("Plugin manifest artifact is revoked")]
     ArtifactRevoked,
 }
@@ -103,7 +73,6 @@ impl StrictCborError for PluginTrustErrorV1 {
     }
 }
 
-/// A caller-pinned genesis digest and exact policy scope. #424 authenticates its source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrustedPluginRootAnchorV1 {
     scope: String,
@@ -111,8 +80,6 @@ pub struct TrustedPluginRootAnchorV1 {
 }
 
 impl TrustedPluginRootAnchorV1 {
-    /// Construct a pin after validating the exact scope grammar.
-    ///
     /// # Errors
     /// Returns `InvalidEncoding` for an invalid scope.
     pub fn new(scope: &str, genesis_digest: [u8; 32]) -> Result<Self, PluginTrustErrorV1> {
@@ -149,7 +116,6 @@ struct RootSignature {
     bytes: [u8; 64],
 }
 
-/// One exact canonical PTR1 record. The stateless verifier authenticates its chain.
 #[derive(Clone, Debug)]
 pub struct PluginTrustRootRecordV1 {
     scope: String,
@@ -182,7 +148,6 @@ struct RevokedArtifact {
     replacement: Option<[u8; 32]>,
 }
 
-/// One exact canonical PRV1 record. The stateless verifier authenticates its chain.
 #[derive(Clone, Debug)]
 pub struct PluginRevocationRecordV1 {
     scope: String,
@@ -199,7 +164,6 @@ pub struct PluginRevocationRecordV1 {
     digest: [u8; 32],
 }
 
-/// Facts authenticated at one explicit UTC second and host Tick.
 #[derive(Clone, Debug)]
 pub struct VerifiedPluginTrustEvidenceV1 {
     scope: String,
@@ -223,55 +187,43 @@ pub struct VerifiedPluginTrustEvidenceV1 {
 }
 
 impl VerifiedPluginTrustEvidenceV1 {
-    /// The exact policy scope verified from the pinned genesis.
     #[must_use]
     pub fn policy_scope(&self) -> &str {
         &self.scope
     }
 
-    /// Every authenticated PTR1 version and complete-record digest, from
-    /// pinned genesis through the verified terminal root.
     pub fn verified_root_history(&self) -> impl Iterator<Item = (u64, [u8; 32])> + '_ {
         self.root_history.iter().copied()
     }
 
-    /// Every authenticated PRV1 epoch and complete-record digest, from
-    /// genesis through the verified terminal revocation record.
     pub fn verified_revocation_history(&self) -> impl Iterator<Item = (u64, [u8; 32])> + '_ {
         self.revocation_history.iter().copied()
     }
 
-    /// Terminal PTR1 version and complete-record digest.
     #[must_use]
     pub const fn terminal_root(&self) -> (u64, [u8; 32]) {
         (self.root_version, self.root_digest)
     }
 
-    /// Terminal PRV1 epoch and complete-record digest.
     #[must_use]
     pub const fn terminal_revocation(&self) -> (u64, [u8; 32]) {
         (self.policy_epoch, self.revocation_digest)
     }
 
-    /// The caller-supplied UTC second and host Tick bound to these facts.
     #[must_use]
     pub const fn evaluation_coordinates(&self) -> (i64, u64) {
         (self.evaluation_utc_second, self.evaluation_tick)
     }
 
-    /// Terminal signed UTC validity intervals.
     #[must_use]
     pub const fn terminal_validity(&self) -> ((i64, i64), (i64, i64)) {
         (self.root_validity, self.revocation_validity)
     }
 
-    /// Root key IDs and public keys in the verified terminal PTR1, ordered by
-    /// canonical root key ID.
     pub fn terminal_root_keys(&self) -> impl Iterator<Item = ([u8; 32], [u8; 32])> + '_ {
         self.root_keys.iter().map(|key| (key.id, key.public))
     }
 
-    /// Effective publisher-key denials at the bound Tick.
     pub fn effective_key_revocations(
         &self,
     ) -> impl Iterator<Item = (OwnerIdV1, u64, [u8; 32])> + '_ {
@@ -280,25 +232,10 @@ impl VerifiedPluginTrustEvidenceV1 {
             .map(|key| (key.owner, key.epoch, key.public))
     }
 
-    /// Effective artifact-digest denials at the bound Tick.
     pub fn effective_artifact_revocations(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
         self.revoked_artifacts.iter().copied()
     }
 
-    /// Resolve one complete PMF1 projection against this terminal evidence.
-    ///
-    /// ADR-103 makes this the only release query. It succeeds only when the
-    /// terminal PTR1 has exactly one publisher key for the PMF1 owner, role 3,
-    /// and epoch; exactly one exact Plugin-ID grant to that owner; the PMF1
-    /// interval contains the bound UTC second; and neither that key, the
-    /// release digest, nor any descriptor digest is effective at the bound
-    /// Tick. PTR1 decoding already rejects duplicate publisher identities and
-    /// duplicate Plugin IDs, so a single match is the exactly-one match.
-    ///
-    /// The returned fact resolves the key for #401's PMF1 signature check. It
-    /// does not verify that signature, authenticate TPS1, persist a floor,
-    /// admit a release, or activate a Plugin.
-    ///
     /// # Errors
     /// Returns `RevocationCapacityExhausted` when either terminal cumulative
     /// PRV1 collection is full (including future-effective entries), because
@@ -360,15 +297,6 @@ impl VerifiedPluginTrustEvidenceV1 {
     }
 }
 
-/// The complete ADR-103 release projection of one canonical PMF1 manifest.
-///
-/// The only production constructor is [`Self::from_verified_bundle`], which
-/// strictly decodes the complete PMF1 V1 member of one verified OCI release
-/// closure, proves that closure equal to the PMF1 descriptors, recomputes
-/// every inner, manifest, and release digest, and derives the descriptor
-/// digest set from the PMF1 structure (ADR-061 revision 3). Its fields are
-/// crate-private and only that decoder constructs it, so callers cannot supply
-/// an arbitrary interval or a partial digest list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValidatedPluginManifestProjectionV1 {
     pub(crate) pmf1_digest: [u8; 32],
@@ -384,17 +312,8 @@ pub struct ValidatedPluginManifestProjectionV1 {
 }
 
 impl ValidatedPluginManifestProjectionV1 {
-    /// Construct the complete projection from one verified OCI release closure.
-    ///
-    /// The PMF1 bytes are the closure's `pmf1` member, so a caller supplies no
-    /// PMF1 bytes, IDs, or digests. The projection binds the complete-PMF1
-    /// BLAKE3 digest, the Plugin ID, the publisher owner, role, and epoch, the
-    /// release interval, the release digest, and both digests of every
-    /// artifact descriptor plus every dependency release digest. It does not
-    /// verify the PMF1 signature or validate artifact content.
-    ///
     /// # Errors
-    /// Returns the first ADR-061 revision 3 decode, closure, inner-digest, or
+    /// Returns the first decode, closure, inner-digest, or
     /// manifest/release-digest failure, and no projection.
     pub fn from_verified_bundle(
         bundle: &VerifiedReleaseBundleV1,
@@ -402,7 +321,6 @@ impl ValidatedPluginManifestProjectionV1 {
         plugin_manifest::project_verified_bundle(bundle)
     }
 
-    /// BLAKE3-256 of the complete canonical PMF1 bytes the projection binds.
     #[must_use]
     pub const fn pmf1_digest(&self) -> [u8; 32] {
         self.pmf1_digest
@@ -421,36 +339,18 @@ impl ValidatedPluginManifestProjectionV1 {
     }
 }
 
-/// Raw, unchecked projection fields for public-seam test fixtures only.
-///
-/// This type exists only with the `test-support` feature, which
-/// `scripts/check_test_support_features.py` keeps out of deployable dependency
-/// graphs. It represents a caller-fabricated projection, so tests can reach
-/// the incomplete-projection checks that a projection built by
-/// [`ValidatedPluginManifestProjectionV1::from_verified_bundle`] never fails;
-/// it is not a PMF1 parser and establishes no release authority.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginManifestProjectionFixtureV1 {
-    /// BLAKE3-256 of the complete canonical PMF1 bytes.
     pub pmf1_digest: [u8; 32],
-    /// Exact PMF1 field 2 Plugin ID text.
     pub plugin_id: String,
-    /// PMF1 publisher owner.
     pub owner: OwnerIdV1,
-    /// PMF1 publisher role code; V1 requires 3.
     pub role: u64,
-    /// PMF1 publisher key epoch.
     pub epoch: u64,
-    /// First UTC second at which the release is valid.
     pub not_before: i64,
-    /// First UTC second at which the release is no longer valid.
     pub not_after: i64,
-    /// PMF1 release digest.
     pub release_digest: [u8; 32],
-    /// PMF1 field 24: the previous release digest, or `None` when it is null.
     pub previous_release_digest: Option<[u8; 32]>,
-    /// Every reachable descriptor digest, strictly sorted.
     pub descriptor_digests: Vec<[u8; 32]>,
 }
 
@@ -472,12 +372,6 @@ impl From<PluginManifestProjectionFixtureV1> for ValidatedPluginManifestProjecti
     }
 }
 
-/// The ADR-103 trust-authorization fact for one complete PMF1 projection.
-///
-/// It binds the resolved publisher key to the complete-PMF1 digest, the
-/// terminal PTR1/PRV1 coordinates, and the evaluation UTC second and Tick of
-/// the evidence that produced it. It is not a PMF1 signature verification,
-/// TPS1 authentication, release admission, or activation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedPluginTrustAuthorizationV1 {
     public_key: [u8; 32],
@@ -493,56 +387,46 @@ pub struct ResolvedPluginTrustAuthorizationV1 {
 }
 
 impl ResolvedPluginTrustAuthorizationV1 {
-    /// The exact terminal PTR1 publisher key #401 uses to verify PMF1.
     #[must_use]
     pub const fn resolved_public_key(&self) -> [u8; 32] {
         self.public_key
     }
 
-    /// BLAKE3-256 of the complete canonical PMF1 bytes bound to this fact.
     #[must_use]
     pub const fn pmf1_digest(&self) -> [u8; 32] {
         self.pmf1_digest
     }
 
-    /// The exact PMF1 field 2 Plugin ID text matched against the grant.
     #[must_use]
     pub fn plugin_id(&self) -> &str {
         &self.plugin_id
     }
 
-    /// The PMF1 field 27 release digest that `authorize_release` checked.
     #[must_use]
     pub const fn release_digest(&self) -> [u8; 32] {
         self.release_digest
     }
 
-    /// The complete strictly sorted descriptor digest list that
-    /// `authorize_release` checked against the artifact denials.
     #[must_use]
     pub fn descriptor_digests(&self) -> &[[u8; 32]] {
         &self.descriptor_digests
     }
 
-    /// PMF1 field 24: the previous release digest, or `None` when it is null.
     #[must_use]
     pub const fn previous_release_digest(&self) -> Option<[u8; 32]> {
         self.previous_release_digest
     }
 
-    /// Terminal PTR1 version and complete-record digest of the evidence.
     #[must_use]
     pub const fn terminal_root(&self) -> (u64, [u8; 32]) {
         self.terminal_root
     }
 
-    /// Terminal PRV1 epoch and complete-record digest of the evidence.
     #[must_use]
     pub const fn terminal_revocation(&self) -> (u64, [u8; 32]) {
         self.terminal_revocation
     }
 
-    /// The evidence UTC second and host Tick bound to this fact.
     #[must_use]
     pub const fn evaluation_coordinates(&self) -> (i64, u64) {
         (self.evaluation_utc_second, self.evaluation_tick)
@@ -729,8 +613,6 @@ fn read_grants(
 }
 
 impl PluginTrustRootRecordV1 {
-    /// Decode one exact, bounded PTR1 record.
-    ///
     /// # Errors
     /// Rejects any noncanonical or structurally invalid field.
     pub fn decode(bytes: &[u8]) -> Result<Self, PluginTrustErrorV1> {
@@ -768,7 +650,6 @@ impl PluginTrustRootRecordV1 {
         })
     }
 
-    /// BLAKE3-256 of the complete canonical record including signatures.
     #[must_use]
     pub const fn digest(&self) -> [u8; 32] {
         self.digest
@@ -872,8 +753,6 @@ fn read_revoked_artifacts(
 }
 
 impl PluginRevocationRecordV1 {
-    /// Decode one exact, bounded PRV1 record.
-    ///
     /// # Errors
     /// Rejects any noncanonical or structurally invalid field.
     pub fn decode(bytes: &[u8]) -> Result<Self, PluginTrustErrorV1> {
@@ -911,7 +790,6 @@ impl PluginRevocationRecordV1 {
         })
     }
 
-    /// BLAKE3-256 of the complete canonical record including signatures.
     #[must_use]
     pub const fn digest(&self) -> [u8; 32] {
         self.digest
@@ -1132,8 +1010,6 @@ fn verify_revocation_history(
     Ok(revocations)
 }
 
-/// Verify complete genesis-anchored PTR1 and PRV1 histories at explicit coordinates.
-///
 /// # Errors
 /// Returns no evidence when any bound, anchor, signature, chain, or expiry check fails.
 pub fn verify_plugin_trust_v1(
