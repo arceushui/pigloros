@@ -44,6 +44,7 @@ const PLAN_ID_CONTEXT: &str = "PiglorOS Gateway CounterfactualPlanId v1";
 const RESULT_ID_CONTEXT: &str = "PiglorOS Gateway CounterfactualResultId v1";
 const FRONTIER_ID_CONTEXT: &str = "PiglorOS Gateway RecomputationFrontierId v1";
 const INVALIDATION_ID_CONTEXT: &str = "PiglorOS Gateway SuffixInvalidationId v1";
+const FORK_OPERATION_CONTEXT: &str = "PiglorOS Gateway CounterfactualFork v1";
 const ADMISSION_PROVENANCE_CONTEXT: &str = "PiglorOS Gateway CounterfactualAdmissionProvenance v1";
 const FORK_REQUEST_TAG: u8 = 0x01;
 const ENSEMBLE_REQUEST_TAG: u8 = 0x02;
@@ -1403,6 +1404,12 @@ fn truncated(key: [u8; 32]) -> [u8; 16] {
 #[must_use]
 pub fn plan_id(request_entity: Ulid, member: u8) -> [u8; 16] {
     truncated(derive_material(PLAN_ID_CONTEXT, request_entity, member))
+}
+
+/// The Fork admission operation digest of one member of a claim.
+#[must_use]
+pub fn fork_operation(claim_event_id: Ulid, member: u8) -> [u8; 32] {
+    derive_material(FORK_OPERATION_CONTEXT, claim_event_id, member)
 }
 
 /// The identities the worker passes to the engine for one member.
