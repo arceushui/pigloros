@@ -1,7 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The real enrollment adapter behind `OwnerBridge::enroll` (ADR-110 §8 E1-E5,
-//! ADR-137 P3), driven by `FakeSurface`, the fixture signer and a test
-//! directory under the E16 encryptor lock.
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, DirBuilder, Permissions};
@@ -37,10 +34,6 @@ use pos_owner_bridge_codec::{decode_subject_credential_binding, SubjectId};
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
-/// `N` bytes derived one-way from `label`, so no literal key material is used.
-///
-/// Byte `i` comes from `SHA-256(label || block)` with `block = i / 32`. The block counter
-/// saturates, which no caller reaches because every caller asks for at most 32 bytes.
 fn derived<const N: usize>(label: &str) -> [u8; N] {
     std::array::from_fn(|index| {
         let mut hasher = Sha256::new();
@@ -69,7 +62,6 @@ const REGISTRY: BridgeError = BridgeError::Owner(OwnerError::new(OwnerErrorKind:
 const DURABLE_WRITE: OwnerError = OwnerError::new(OwnerErrorKind::DurableWrite);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// A private test directory, removed when dropped.
 struct Sandbox(PathBuf);
 
 impl Sandbox {
@@ -95,7 +87,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes).and_then(|()| fs::set_permissions(path, Permissions::from_mode(0o600)))
 }
 
-/// A held encryptor lock over a fresh test directory with an empty SNL1 ledger.
 struct Fixture {
     lock: SubjectEncryptorLock,
     sandbox: Sandbox,
@@ -132,7 +123,6 @@ impl Fixture {
         Ok(ledger.rows().cloned().collect())
     }
 
-    /// Write a private file into `subject-keys.v1`, admitting it first.
     fn put(&self, name: &str, bytes: &[u8]) -> TestResult {
         self.lock.list_and_read_subject_key_artifacts()?;
         Ok(write_private(&self.keys().join(name), bytes)?)
@@ -187,7 +177,6 @@ fn row(subject: SubjectId, epoch: u64) -> SubjectNonceLedgerRowV1 {
     }
 }
 
-/// Valid `SubjectKeyWrapV1` bytes for a fixture identity.
 fn wrap_fixture(subject: SubjectId, epoch: u64, credential_id: &[u8]) -> TestResult<Vec<u8>> {
     let params = SubjectKeyWrapParamsV1 {
         subject_id: entity(subject),
@@ -212,7 +201,6 @@ fn honest() -> HonestConfig {
     HonestConfig::standard(&CREDENTIAL_ID)
 }
 
-/// An owner bridge over `FakeSurface` and the honest fixture page.
 fn bridge(page: HonestConfig) -> TestResult<Bridge> {
     let clock = FakeClock::start();
     let loopback = FakeLoopback::default();
@@ -234,7 +222,6 @@ fn bridge(page: HonestConfig) -> TestResult<Bridge> {
     ))
 }
 
-/// Run one enrollment of `port` with `context`, and return its outcome.
 fn enroll(
     page: HonestConfig,
     context: &pos_owner_bridge::EnrollmentContext,
@@ -243,7 +230,6 @@ fn enroll(
     Ok(bridge(page)?.enroll(context, port))
 }
 
-/// Open an adapter over `store` and run one honest enrollment through it.
 fn enroll_subject<S: EnrollmentStore>(
     fixture: &Fixture,
     subject: SubjectId,
@@ -254,8 +240,6 @@ fn enroll_subject<S: EnrollmentStore>(
     enroll(honest(), &context, &mut adapter)
 }
 
-/// A port that forwards to `port`, runs `before_commit` first in `commit`,
-/// and commits through `committer` when one is given.
 struct Interposed<'a, P> {
     port: &'a mut P,
     committer: Option<&'a mut P>,
@@ -302,7 +286,6 @@ impl<P: EnrollmentPort> EnrollmentPort for Interposed<'_, P> {
     }
 }
 
-/// Which store step a [`FaultyStore`] fails.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Fail {
     Nothing,
@@ -321,10 +304,6 @@ impl Fail {
     }
 }
 
-/// A volatile store that runs `on_staging` as step 3 begins and can fail
-/// step 3 or step 6 with `DurableWrite`, step 6 as a definite refusal or not.
-/// The P1 ceiling read of the P5 deletion of a failed attempt can be replaced
-/// by `cleanup_ceiling`.
 struct FaultyStore<'a> {
     inner: VolatileEnrollmentStore,
     on_staging: Box<dyn FnMut() + 'a>,
@@ -398,10 +377,8 @@ fn staged(store: &VolatileEnrollmentStore) -> Vec<(String, u64)> {
 #[test]
 fn enrollment_stages_the_wrap_binding_and_row_and_registers_the_opened_epoch() -> TestResult {
     let fixture = Fixture::new()?;
-    // Rows of a lower and a higher owner force the new row into the middle.
     let lower = SubjectId::from_bytes([0x05; 16]);
     fixture.write_ledger(&[row(lower, 1), row(OTHER, 8)])?;
-    // A file of another name that parses as neither codec is ignored.
     fixture.put("notes", b"not a subject key")?;
     let mut store = VolatileEnrollmentStore::new(FILE);
     store.record_epoch(&owner(SUBJECT), 2);
@@ -412,7 +389,6 @@ fn enrollment_stages_the_wrap_binding_and_row_and_registers_the_opened_epoch() -
         (owner(SUBJECT).as_str(), SUBJECT, 3)
     );
     assert_eq!(context.owner_window, None);
-    // The exclusive owner lock is held for the whole enrollment.
     assert!(fixture
         .lock
         .try_lock_subject_owner_shared(&owner(SUBJECT))
@@ -441,7 +417,6 @@ fn enrollment_stages_the_wrap_binding_and_row_and_registers_the_opened_epoch() -
     );
     assert_eq!(params.rp_id, "localhost");
     assert_eq!(params.credential_id, CREDENTIAL_ID);
-    // The wrap opens under the fixture authenticator's PRF of its PRF input.
     let mut prf = Sha256::new();
     prf.update(honest().prf_secret);
     prf.update(params.prf_input);
@@ -538,7 +513,6 @@ fn a_credential_that_any_wrap_or_binding_holds_is_already_bound() -> TestResult 
     );
     assert_eq!(store.registrations().len(), 1);
 
-    // An unregistered wrap alone, under any name, also holds its credential.
     let fixture = Fixture::new()?;
     fixture.put("orphan", &wrap_fixture(OTHER, 1, &CREDENTIAL_ID)?)?;
     let mut store = VolatileEnrollmentStore::new(FILE);
@@ -552,7 +526,6 @@ fn a_credential_that_any_wrap_or_binding_holds_is_already_bound() -> TestResult 
 
 #[test]
 fn unrecognized_or_unreadable_inventories_refuse_opening() -> TestResult {
-    // A reserved name whose file parses as neither codec.
     let fixture = Fixture::new()?;
     fixture.put(&format!("{}.tmp", binding_name(OTHER, 1)), b"torn")?;
     let store = VolatileEnrollmentStore::new(FILE);
@@ -561,7 +534,6 @@ fn unrecognized_or_unreadable_inventories_refuse_opening() -> TestResult {
         Some(REGISTRY)
     );
 
-    // An entry that is not a regular file.
     let fixture = Fixture::new()?;
     fixture.put("notes", b"ignored")?;
     fs::create_dir(fixture.keys().join("nested"))?;
@@ -571,7 +543,6 @@ fn unrecognized_or_unreadable_inventories_refuse_opening() -> TestResult {
         Some(REGISTRY)
     );
 
-    // A directory that cannot be admitted.
     let fixture = Fixture::new()?;
     fixture.put("notes", b"ignored")?;
     fs::set_permissions(fixture.keys(), Permissions::from_mode(0o755))?;
@@ -598,7 +569,6 @@ fn an_entry_that_appears_after_opening_refuses_the_unbound_check() -> TestResult
 
 #[test]
 fn the_epoch_is_above_every_epoch_an_artifact_names_for_the_owner() -> TestResult {
-    // A file of any name counts through its parsed contents.
     let fixture = Fixture::new()?;
     fixture.put("copy", &wrap_fixture(SUBJECT, 6, &[1])?)?;
     fixture.put("foreign", &wrap_fixture(OTHER, 20, &[2])?)?;
@@ -609,8 +579,6 @@ fn the_epoch_is_above_every_epoch_an_artifact_names_for_the_owner() -> TestResul
     );
     assert_eq!(opened?.context().epoch, 7);
 
-    // A reserved name counts through its name, here a staging name above
-    // the epoch its contents carry.
     let fixture = Fixture::new()?;
     fixture.put(
         &format!("{}.tmp", wrap_name(SUBJECT, 9)),
@@ -717,7 +685,6 @@ fn commit_refuses_an_epoch_that_no_longer_follows_p3_step_2() -> TestResult {
     let mut adapter = fixture.open(SUBJECT, &mut store, FakeRandom::seeded(5))?;
     let context = adapter.context().clone();
     assert_eq!(context.epoch, 1);
-    // A later artifact of this owner moves P3 step 2 on to epoch 5.
     fixture.put("late", &wrap_fixture(SUBJECT, 4, &[9])?)?;
     assert_eq!(enroll(honest(), &context, &mut adapter)?, Err(REGISTRY));
     drop(adapter);
@@ -779,12 +746,6 @@ fn commit_refuses_an_inventory_or_ledger_that_became_unusable() -> TestResult {
     Ok(())
 }
 
-/// Rows of `OTHER` that fill the SNL1 ledger so closely to its 1 MiB bound
-/// that no further row fits.
-///
-/// Each row encodes to 105 bytes (an epoch of 5 bytes and the widest store
-/// file identity) after a 10-byte header: 9,986 rows take 1,048,540 bytes,
-/// leaving 36, below the 85 bytes of the smallest row `SUBJECT` can add.
 fn full_ledger() -> Vec<SubjectNonceLedgerRowV1> {
     (0..9_986)
         .map(|index| SubjectNonceLedgerRowV1 {
@@ -875,8 +836,6 @@ fn a_failed_staging_record_stages_nothing() -> TestResult {
 
 #[test]
 fn a_failed_wrap_or_binding_write_deletes_the_attempt_at_once() -> TestResult {
-    // The blocking entry sits at the canonical name, so the rename refuses
-    // it; P5 then deletes every reserved name of the attempt by name.
     for blocked in [
         wrap_name(SUBJECT, 1),
         binding_name(SUBJECT, 1),
@@ -895,7 +854,6 @@ fn a_failed_wrap_or_binding_write_deletes_the_attempt_at_once() -> TestResult {
         assert!(fixture.ledger_rows()?.is_empty());
         assert!(staged(&store.inner).is_empty());
         assert!(store.inner.registrations().is_empty());
-        // Step 2 at open and commit, then P5's own P1 read.
         assert_eq!(store.ceiling_reads, 3);
     }
     Ok(())
@@ -904,8 +862,6 @@ fn a_failed_wrap_or_binding_write_deletes_the_attempt_at_once() -> TestResult {
 #[test]
 fn a_failed_ledger_row_deletes_the_staged_files_and_the_record() -> TestResult {
     let fixture = Fixture::new()?;
-    // Rows of this owner at another epoch and of another owner at this
-    // epoch, both of another store, are not this attempt's row.
     let mut unrelated = [row(SUBJECT, 7), row(OTHER, 1)];
     for row in &mut unrelated {
         row.store_file_id = FOREIGN;
@@ -945,8 +901,6 @@ fn an_unreadable_ledger_keeps_the_whole_attempt_for_p5_recovery() -> TestResult 
     Ok(())
 }
 
-/// The staged row of `SUBJECT` at epoch 1 with `store_file_id`, as a
-/// competing writer would leave it at P3 step 3.
 fn competing_row(store_file_id: SubjectStoreFileIdV1) -> SubjectNonceLedgerRowV1 {
     SubjectNonceLedgerRowV1 {
         store_file_id,
@@ -959,7 +913,6 @@ fn this_stores_row_for_the_attempt_is_removed_with_its_files() -> TestResult {
     let fixture = Fixture::new()?;
     let rows = [row(SUBJECT, 0x0f), row(OTHER, 1)];
     let mut store = FaultyStore::new(Fail::Nothing, || {
-        // The row already exists, so adding it at step 5 refuses.
         let staged = [competing_row(FILE), rows[0].clone(), rows[1].clone()];
         assert!(fixture.write_ledger(&staged).is_ok());
     });
@@ -983,7 +936,6 @@ fn a_row_of_another_store_keeps_the_files_and_the_row() -> TestResult {
         enroll_subject(&fixture, SUBJECT, &mut store)?,
         Err(BridgeError::Owner(DURABLE_WRITE))
     );
-    // The files may serve the other store; only this store's record goes.
     assert_eq!(
         fixture.names()?,
         [binding_name(SUBJECT, 1), wrap_name(SUBJECT, 1)]
@@ -1016,8 +968,6 @@ fn a_refused_file_deletion_keeps_the_row_and_the_record() -> TestResult {
     let fixture = Fixture::new()?;
     let keys = fixture.keys();
     let mut store = FaultyStore::new(Fail::Nothing, || {
-        // A directory at the binding's staging name blocks both its staging
-        // and its deletion; the wrap's names are deleted first.
         assert!(fs::create_dir(keys.join(format!("{}.tmp", binding_name(SUBJECT, 1)))).is_ok());
         assert!(fixture.write_ledger(&[competing_row(FILE)]).is_ok());
     });
@@ -1036,7 +986,6 @@ fn a_refused_file_deletion_keeps_the_row_and_the_record() -> TestResult {
 
 #[test]
 fn nothing_is_deleted_while_p1_is_unreadable_or_may_hold_the_identity() -> TestResult {
-    // A ceiling at the attempt's epoch may mean a registered identity.
     for answer in [Err(OwnerError::new(OwnerErrorKind::Registry)), Ok(1), Ok(2)] {
         let fixture = Fixture::new()?;
         let blocker = fixture.state().join("subject-nonce-ledger.v1.tmp");
@@ -1058,9 +1007,6 @@ fn nothing_is_deleted_while_p1_is_unreadable_or_may_hold_the_identity() -> TestR
     Ok(())
 }
 
-/// A store that refuses step 6 before it writes anything has a definite
-/// outcome: P5 runs at once and removes the staged files, the SNL1 row and the
-/// staging record, as for a failed step 4 or 5.
 #[test]
 fn a_definite_registration_refusal_deletes_the_attempt_at_once() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1077,8 +1023,6 @@ fn a_definite_registration_refusal_deletes_the_attempt_at_once() -> TestResult {
     Ok(())
 }
 
-/// A definite refusal keeps the attempt for P5 recovery while P1 may hold the
-/// identity.
 #[test]
 fn a_definite_registration_refusal_keeps_the_attempt_while_p1_may_hold_it() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1096,8 +1040,6 @@ fn a_definite_registration_refusal_keeps_the_attempt_while_p1_may_hold_it() -> T
     Ok(())
 }
 
-/// Step 6 may fail with an unknown commit outcome, which is not definite:
-/// nothing is deleted, and P5 recovery reads the registry at restart.
 #[test]
 fn a_failed_registration_leaves_every_artifact_staged() -> TestResult {
     let fixture = Fixture::new()?;

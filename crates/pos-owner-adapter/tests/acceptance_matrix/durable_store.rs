@@ -1,16 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The matrix's bound store: the durable subject key staging store (ADR-137
-//! P1, P3, P3a and P5) behind the owner adapter's store traits.
-//!
-//! `DurableEnrollmentStore` implements [`EnrollmentStore`] and [`UnlockStore`]
-//! over the plain-value methods of `SqliteStore`. It holds what those traits
-//! leave out of their calls: the bound store's file identity, which
-//! `commit_staging_record` returns and the store takes as input, and the
-//! Timeline of each subject, which keys the B6 fence in the store while the
-//! traits key it by subject. The wrapper for the owner executable is part of
-//! the activation (#1438); this one exists for the acceptance matrix only.
-//! The type itself lives in the matrix root, whose lints admit no `pub` item
-//! in a private module.
 
 use pos_core::{
     error::CoreError, ids::TimelineId, EntityId, EventStore, Hash, KeyRegistryStateV1, KeyRoleV1,
@@ -28,7 +16,6 @@ use super::{BoundStoreFile, DurableEnrollmentStore, Registered};
 const REGISTRY: OwnerError = OwnerError::new(OwnerErrorKind::Registry);
 
 impl DurableEnrollmentStore {
-    /// A store bound to `file`, with the Timeline of each subject.
     pub(super) fn new(
         file: BoundStoreFile,
         timelines: impl IntoIterator<Item = (EntityId, TimelineId)>,
@@ -42,8 +29,6 @@ impl DurableEnrollmentStore {
             .map(|store| Self::over(store, file, timelines))
     }
 
-    /// A store bound to `file` over the already provisioned `SQLite` file at
-    /// `path`, as an owner restart reopens it.
     pub(super) fn reopen(
         path: &str,
         file: BoundStoreFile,
@@ -52,8 +37,6 @@ impl DurableEnrollmentStore {
         SqliteStore::open(path).map(|store| Self::over(store, file, timelines))
     }
 
-    /// A store bound to `file` over a durable file that holds an empty P1
-    /// registry.
     pub(super) fn create(
         path: &str,
         file: BoundStoreFile,
@@ -80,8 +63,6 @@ impl DurableEnrollmentStore {
         }
     }
 
-    /// The `(owner_id, epoch)` records bound to this store, in order.
-    /// The read-only store snapshot preserves foreign and settled rows for P5.
     pub(super) fn staging_records(&self) -> Result<Vec<(String, u64)>, CoreError> {
         self.store
             .read_subject_key_staging_records()
@@ -94,7 +75,6 @@ impl DurableEnrollmentStore {
             })
     }
 
-    /// The live `SubjectDataEncryption` identities of the registry.
     pub(super) fn registrations(&self) -> Result<Vec<Registered>, CoreError> {
         self.store.load_key_registry().map(|registry| {
             registry
@@ -127,14 +107,11 @@ impl DurableEnrollmentStore {
         .map(|()| self.file.id)
     }
 
-    /// The Timeline of `subject`; an unknown subject refuses.
     fn timeline(&self, subject_id: EntityId) -> Result<TimelineId, OwnerError> {
         self.timelines.get(&subject_id).copied().ok_or(REGISTRY)
     }
 }
 
-/// Every store failure becomes the one registry refusal, as the volatile
-/// store's: the adapter cannot tell a definite refusal from an unknown commit.
 fn sealed<T>(result: Result<T, CoreError>) -> Result<T, OwnerError> {
     result.map_err(|_| REGISTRY)
 }

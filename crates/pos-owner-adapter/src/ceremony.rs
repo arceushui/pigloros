@@ -1,9 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Enrollment and unlock ceremonies run over the seams of a composed owner root.
-//!
-//! The ceremony functions open the adapter, build the ceremony bridge with a
-//! caller-supplied builder only after the adapter opened, and run the
-//! ceremony.
 
 use pos_owner_bridge::{BridgeError, CeremonyHost, MonotonicClock, OwnerBridge, SecureRandom};
 use pos_owner_bridge_codec::SubjectId;
@@ -13,15 +8,8 @@ use crate::root::OwnerRootSeamsV1;
 use crate::stores::{Enrollment, QualifiedOwnerStores};
 use crate::unlock::{OwnerUnlockAdapter, SubjectKeyringEntry};
 
-/// Enroll `subject` through a ceremony bridge from `bridge`.
-///
-/// The enrollment is opened first, and `bridge` runs only when it opened. The
-/// registration refuses inside its own transaction unless the owner's keys
-/// still have the standing that `enrollment` requires.
-///
 /// # Errors
-/// Returns the refusal of opening the enrollment, of building the bridge or of
-/// the ceremony.
+/// Returns any failure from opening enrollment, building the bridge, or running the ceremony.
 pub fn enroll_subject<H, R, C, S, E>(
     seams: &mut OwnerRootSeamsV1<'_>,
     subject: SubjectId,
@@ -48,14 +36,8 @@ where
     owner_bridge.enroll(&context, &mut adapter).map_err(E::from)
 }
 
-/// Unlock the key of `subject` at `epoch` through a ceremony bridge from
-/// `bridge`.
-///
-/// The unlock is opened first, and `bridge` runs only when it opened.
-///
 /// # Errors
-/// Returns the refusal of opening the unlock, of building the bridge or of the
-/// ceremony.
+/// Returns any failure from opening unlock, building the bridge, or running the ceremony.
 pub fn unlock_subject<H, R, C, E>(
     seams: &mut OwnerRootSeamsV1<'_>,
     subject: SubjectId,

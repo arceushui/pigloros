@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Enrollment through the qualified stores while a second root appears.
 
 use std::cell::Cell;
 
@@ -25,13 +24,8 @@ use crate::enrollment::OwnerEnrollmentAdapter;
 const CREDENTIAL_ID: [u8; 2] = [0x80, 0x81];
 const OTHER_CREDENTIAL_ID: [u8; 2] = [0x82, 0x83];
 
-/// A change that a concurrent writer makes to the store; it returns whether
-/// the change applied.
 type Race = fn(&mut QualifiedSqliteStoreV1, EntityId) -> bool;
 
-/// The qualified stores, with `race` applied for the subject right after the
-/// staging record commits, as a concurrent Gateway writer would. `injected`
-/// records whether the change applied.
 struct RacingStores<'a> {
     inner: QualifiedOwnerStores<'a>,
     race: Option<Race>,
@@ -94,7 +88,6 @@ fn destroy_first_key(store: &mut QualifiedSqliteStoreV1, subject: EntityId) -> b
     })
 }
 
-/// A concurrent enrollment or rotation that registers `EPOCH` for the subject.
 fn register_epoch<const EPOCH: u64>(store: &mut QualifiedSqliteStoreV1, subject: EntityId) -> bool {
     subject_owner_id(subject).is_ok_and(|owner| {
         applied(store, |binding| {
@@ -133,8 +126,6 @@ fn reset_ledger(lock: &SubjectEncryptorLock) -> TestResult {
         .map_err(|_| "ledger".into())
 }
 
-/// One enrollment ceremony: what it requires, the credential it enrolls and
-/// the seed of its randomness.
 #[derive(Clone, Copy)]
 struct Attempt {
     enrollment: Enrollment,
@@ -213,8 +204,6 @@ fn store_state(
         .ok_or("guard")?)
 }
 
-/// The artifact count, SNL1 row count and staging record count that remain,
-/// and the lifecycle of the enrolled epoch.
 fn leftovers(
     root: &mut OwnerRootV1,
     owner_id: &str,
