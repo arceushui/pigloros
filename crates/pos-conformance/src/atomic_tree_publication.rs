@@ -170,9 +170,9 @@ mod linux {
         ///
         /// # Errors
         ///
-        /// Returns [`AtomicPublicationErrorV1::InvalidDestination`] when the destination has no final
-        /// component, and an untrusted-directory, symbolic-link or unsupported refusal when the
-        /// parent cannot be opened as a private directory of the effective user.
+        /// Returns [`super::AtomicPublicationErrorV1::InvalidDestination`] when the destination
+        /// has no final component, and an untrusted-directory, symbolic-link or unsupported
+        /// refusal when the parent cannot be opened as a private directory of the effective user.
         pub fn open(destination: &Path) -> Result<Self, PublicationError> {
             destination
                 .file_name()
