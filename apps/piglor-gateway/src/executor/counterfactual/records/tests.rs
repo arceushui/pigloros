@@ -1825,7 +1825,12 @@ fn head_shape(initial: u8, rest: &[u8]) -> (usize, usize) {
     (1 + extra, skip)
 }
 
-fn walk(payload: &[u8]) -> (Vec<usize>, usize) {
+struct Walk {
+    positions: Vec<usize>,
+    end: usize,
+}
+
+fn walk(payload: &[u8]) -> Walk {
     let mut positions = Vec::new();
     let mut at = 0;
     while at < payload.len() {
@@ -1833,11 +1838,11 @@ fn walk(payload: &[u8]) -> (Vec<usize>, usize) {
         let (size, skip) = head_shape(payload[at], &payload[at + 1..]);
         at += size + skip;
     }
-    (positions, at)
+    Walk { positions, end: at }
 }
 
 fn head_positions(payload: &[u8]) -> Vec<usize> {
-    walk(payload).0
+    walk(payload).positions
 }
 
 fn accepted_byte(payload: &[u8], decoder: Decoder, position: usize) -> Option<u8> {
@@ -1884,7 +1889,13 @@ fn reserved_head_bytes_in_every_vector_are_corrupt() {
 #[test]
 fn the_head_walk_ends_exactly_at_the_end_of_every_vector() {
     for (index, (payload, _)) in vector_entries().into_iter().enumerate() {
-        assert_eq!(walk(&payload).1, payload.len(), "vector {index}");
+        let walked = walk(&payload);
+        let (end, length) = (walked.end, payload.len());
+        assert_eq!(
+            end, length,
+            "vector {index}: walk ended at {end} of {length}, heads {:?}",
+            walked.positions
+        );
     }
 }
 
