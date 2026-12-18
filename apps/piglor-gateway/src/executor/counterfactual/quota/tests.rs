@@ -15,13 +15,10 @@ const SMALL: QuotaLimitsV1 = QuotaLimitsV1 {
     running: 3,
     requests: 2,
 };
+const ROOMY: u64 = 1_000;
 
 fn ulid(text: &str) -> Ulid {
     Ulid::from_string(text).unwrap_or_default()
-}
-
-fn ledger() -> CounterfactualQuotaV1 {
-    CounterfactualQuotaV1::new(SMALL)
 }
 
 fn record(principal: &str, actor: &str, members: u8) -> ClaimRecordV1 {
@@ -56,8 +53,70 @@ fn record(principal: &str, actor: &str, members: u8) -> ClaimRecordV1 {
     }
 }
 
-fn admit(ledger: &mut CounterfactualQuotaV1, claim: &str, members: u8, now: Instant) {
-    ledger.admit_claim(ulid(claim), ulid(PRINCIPAL), ulid(ACTOR), members, now);
+fn admit(ledger: &mut CounterfactualQuotaV1, claim: &str, members: u8, now: Instant) -> bool {
+    ledger.admit_claim(ulid(claim), ulid(PRINCIPAL), ulid(ACTOR), members, now)
+}
+
+fn commit(
+    ledger: &CounterfactualQuotaV1,
+    members: u8,
+    free_slots: u64,
+    now: Instant,
+) -> Result<(), QuotaRefusalV1> {
+    ledger.check_commit(
+        ulid(PRINCIPAL),
+        ulid(ACTOR),
+        members,
+        free_slots,
+        now,
+        || true,
+    )
+}
+
+fn running(ledger: &CounterfactualQuotaV1, members: u8) -> Result<(), QuotaRefusalV1> {
+    ledger.check_running(ulid(PRINCIPAL), members)
+}
+
+fn actor_root(
+    ledger: &CounterfactualQuotaV1,
+    members: u8,
+    free: u64,
+) -> Result<(), QuotaRefusalV1> {
+    ledger.check_actor_root(ulid(ACTOR), members, free)
+}
+
+fn limits(per_minute: u32, running: u64, requests: usize) -> QuotaLimitsV1 {
+    QuotaLimitsV1 {
+        in_flight: 2,
+        per_minute,
+        running,
+        requests,
+    }
+}
+
+const ORDER: [QuotaRefusalV1; 5] = [
+    QuotaRefusalV1::PerMinute {
+        retry_after: Duration::from_mins(1),
+    },
+    QuotaRefusalV1::Running,
+    QuotaRefusalV1::HostCeiling,
+    QuotaRefusalV1::RootTimelines,
+    QuotaRefusalV1::ActorRoot,
+];
+
+fn violating(mask: usize, now: Instant) -> Result<(), QuotaRefusalV1> {
+    let loose = |bit: usize, tight: u64| if mask & (1 << bit) == 0 { ROOMY } else { tight };
+    let tight_limits = limits(
+        u32::try_from(loose(0, 1)).unwrap_or(0),
+        loose(1, 1),
+        usize::try_from(loose(2, 1)).unwrap_or(0),
+    );
+    let mut ledger = CounterfactualQuotaV1::new(tight_limits);
+    admit(&mut ledger, CLAIM, 1, now);
+    let root_full = mask & (1 << 3) != 0;
+    ledger.check_commit(ulid(PRINCIPAL), ulid(ACTOR), 1, loose(4, 2), now, || {
+        !root_full
+    })
 }
 
 #[test]
@@ -75,7 +134,7 @@ fn served_limits_are_the_documented_bounds() {
 
 #[test]
 fn in_flight_slots_run_out_and_come_back() {
-    let mut ledger = ledger();
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
     assert_eq!(ledger.begin_in_flight(ulid(PRINCIPAL)), Ok(()));
     assert_eq!(ledger.begin_in_flight(ulid(PRINCIPAL)), Ok(()));
     assert_eq!(
@@ -88,47 +147,53 @@ fn in_flight_slots_run_out_and_come_back() {
 }
 
 #[test]
-fn ending_an_unknown_in_flight_slot_leaves_none_taken() {
-    let mut ledger = ledger();
+fn ending_an_unknown_in_flight_slot_inserts_nothing() {
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
     ledger.end_in_flight(ulid(PRINCIPAL));
+    assert_eq!(ledger, CounterfactualQuotaV1::new(SMALL));
+}
+
+#[test]
+fn a_released_in_flight_entry_is_removed() {
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
     assert_eq!(ledger.begin_in_flight(ulid(PRINCIPAL)), Ok(()));
     assert_eq!(ledger.begin_in_flight(ulid(PRINCIPAL)), Ok(()));
-    assert_eq!(
-        ledger.begin_in_flight(ulid(PRINCIPAL)),
-        Err(QuotaRefusalV1::InFlight)
-    );
+    ledger.end_in_flight(ulid(PRINCIPAL));
+    assert_ne!(ledger, CounterfactualQuotaV1::new(SMALL));
+    ledger.end_in_flight(ulid(PRINCIPAL));
+    assert_eq!(ledger, CounterfactualQuotaV1::new(SMALL));
 }
 
 #[test]
 fn the_window_counts_only_admitted_claims() {
-    let mut ledger = ledger();
+    let mut ledger = CounterfactualQuotaV1::new(limits(2, 3, 100));
     let start = Instant::now();
-    assert_eq!(ledger.check_per_minute(ulid(PRINCIPAL), start), Ok(()));
-    assert_eq!(ledger.check_per_minute(ulid(PRINCIPAL), start), Ok(()));
+    assert_eq!(commit(&ledger, 1, ROOMY, start), Ok(()));
+    assert_eq!(commit(&ledger, 1, ROOMY, start), Ok(()));
     admit(&mut ledger, CLAIM, 1, start);
-    assert_eq!(ledger.check_per_minute(ulid(PRINCIPAL), start), Ok(()));
+    assert_eq!(commit(&ledger, 1, ROOMY, start), Ok(()));
     admit(&mut ledger, OTHER_CLAIM, 1, start);
-    assert_eq!(
-        ledger.check_per_minute(ulid(PRINCIPAL), start),
-        Err(QuotaRefusalV1::PerMinute {
-            retry_after: Duration::from_mins(1)
-        })
+    assert_eq!(commit(&ledger, 1, ROOMY, start), Err(ORDER[0]));
+    let other = ledger.check_commit(
+        ulid(OTHER_PRINCIPAL),
+        ulid(OTHER_ACTOR),
+        1,
+        ROOMY,
+        start,
+        || true,
     );
-    assert_eq!(
-        ledger.check_per_minute(ulid(OTHER_PRINCIPAL), start),
-        Ok(())
-    );
+    assert_eq!(other, Ok(()));
 }
 
 #[test]
 fn a_full_window_reports_the_time_left() {
-    let mut ledger = ledger();
+    let mut ledger = CounterfactualQuotaV1::new(limits(2, ROOMY, 100));
     let start = Instant::now();
     admit(&mut ledger, CLAIM, 1, start);
     admit(&mut ledger, OTHER_CLAIM, 1, start);
     let later = start + Duration::from_secs(45);
     assert_eq!(
-        ledger.check_per_minute(ulid(PRINCIPAL), later),
+        commit(&ledger, 1, ROOMY, later),
         Err(QuotaRefusalV1::PerMinute {
             retry_after: Duration::from_secs(15)
         })
@@ -137,72 +202,154 @@ fn a_full_window_reports_the_time_left() {
 
 #[test]
 fn the_window_reopens_exactly_when_it_closes() {
-    let mut ledger = ledger();
+    let mut ledger = CounterfactualQuotaV1::new(limits(2, ROOMY, 100));
     let start = Instant::now();
     admit(&mut ledger, CLAIM, 1, start);
     admit(&mut ledger, OTHER_CLAIM, 1, start);
     let almost = start + Duration::from_secs(59);
-    assert!(ledger.check_per_minute(ulid(PRINCIPAL), almost).is_err());
+    assert!(commit(&ledger, 1, ROOMY, almost).is_err());
     let closed = start + Duration::from_mins(1);
-    assert_eq!(ledger.check_per_minute(ulid(PRINCIPAL), closed), Ok(()));
+    assert_eq!(commit(&ledger, 1, ROOMY, closed), Ok(()));
     admit(&mut ledger, "01JFMMMMMMMMMMMMMMMMMMMMMM", 1, closed);
-    assert_eq!(ledger.check_per_minute(ulid(PRINCIPAL), closed), Ok(()));
+    assert_eq!(commit(&ledger, 1, ROOMY, closed), Ok(()));
+}
+
+#[test]
+fn an_expired_window_is_pruned_when_the_next_claim_is_admitted() {
+    let mut ledger = CounterfactualQuotaV1::new(limits(5, ROOMY, 100));
+    let start = Instant::now();
+    ledger.admit_claim(
+        ulid(CLAIM),
+        ulid(OTHER_PRINCIPAL),
+        ulid(OTHER_ACTOR),
+        1,
+        start,
+    );
+    admit(&mut ledger, OTHER_CLAIM, 1, start + Duration::from_mins(2));
+    assert_eq!(ledger.windows.len(), 1);
+    assert!(ledger.windows.contains_key(&ulid(PRINCIPAL)));
+}
+
+#[test]
+fn a_live_window_survives_another_principals_admission() {
+    let mut ledger = CounterfactualQuotaV1::new(limits(5, ROOMY, 100));
+    let start = Instant::now();
+    ledger.admit_claim(
+        ulid(CLAIM),
+        ulid(OTHER_PRINCIPAL),
+        ulid(OTHER_ACTOR),
+        1,
+        start,
+    );
+    admit(&mut ledger, OTHER_CLAIM, 1, start + Duration::from_secs(30));
+    assert_eq!(ledger.windows.len(), 2);
+}
+
+#[test]
+fn a_refused_check_leaves_the_ledger_unchanged() {
+    let mut ledger = CounterfactualQuotaV1::new(limits(1, ROOMY, 100));
+    let now = Instant::now();
+    admit(&mut ledger, CLAIM, 1, now);
+    let before = ledger.clone();
+    assert!(commit(&ledger, 1, ROOMY, now).is_err());
+    assert!(commit(&ledger, 1, ROOMY, now).is_err());
+    assert_eq!(ledger, before);
+}
+
+#[test]
+fn checks_run_in_order_and_return_the_first_refusal() {
+    let now = Instant::now();
+    assert_eq!(violating(0, now), Ok(()));
+    for mask in 1_usize..32 {
+        let first = mask.trailing_zeros();
+        let expected = ORDER[usize::try_from(first).unwrap_or(0)];
+        assert_eq!(violating(mask, now), Err(expected), "mask {mask:#b}");
+    }
+}
+
+#[test]
+fn the_root_check_runs_only_after_the_earlier_checks_pass() {
+    let mut ledger = CounterfactualQuotaV1::new(limits(1, ROOMY, 100));
+    let now = Instant::now();
+    admit(&mut ledger, CLAIM, 1, now);
+    let called = std::cell::Cell::new(false);
+    let result = ledger.check_commit(ulid(PRINCIPAL), ulid(ACTOR), 1, ROOMY, now, || {
+        called.set(true);
+        true
+    });
+    assert_eq!(result, Err(ORDER[0]));
+    assert!(!called.get());
 }
 
 #[test]
 fn running_members_are_summed_per_principal() {
-    let mut ledger = ledger();
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
     let now = Instant::now();
-    assert_eq!(ledger.check_running(ulid(PRINCIPAL), 3), Ok(()));
-    assert_eq!(
-        ledger.check_running(ulid(PRINCIPAL), 4),
-        Err(QuotaRefusalV1::Running)
-    );
+    assert_eq!(running(&ledger, 3), Ok(()));
+    assert_eq!(running(&ledger, 4), Err(QuotaRefusalV1::Running));
     admit(&mut ledger, CLAIM, 2, now);
-    assert_eq!(ledger.check_running(ulid(PRINCIPAL), 1), Ok(()));
-    assert_eq!(
-        ledger.check_running(ulid(PRINCIPAL), 2),
-        Err(QuotaRefusalV1::Running)
-    );
+    assert_eq!(running(&ledger, 1), Ok(()));
+    assert_eq!(running(&ledger, 2), Err(QuotaRefusalV1::Running));
     assert_eq!(ledger.check_running(ulid(OTHER_PRINCIPAL), 3), Ok(()));
 }
 
 #[test]
 fn an_ended_member_and_an_ended_claim_free_their_slots() {
-    let mut ledger = ledger();
-    let now = Instant::now();
-    admit(&mut ledger, CLAIM, 3, now);
-    assert!(ledger.check_running(ulid(PRINCIPAL), 1).is_err());
-    ledger.member_ended(ulid(CLAIM));
-    assert_eq!(ledger.check_running(ulid(PRINCIPAL), 1), Ok(()));
-    assert!(ledger.check_running(ulid(PRINCIPAL), 2).is_err());
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    admit(&mut ledger, CLAIM, 3, Instant::now());
+    assert!(running(&ledger, 1).is_err());
+    ledger.member_ended(ulid(CLAIM), 0);
+    assert_eq!(running(&ledger, 1), Ok(()));
+    assert!(running(&ledger, 2).is_err());
     ledger.claim_ended(ulid(CLAIM));
-    assert_eq!(ledger.check_running(ulid(PRINCIPAL), 3), Ok(()));
+    assert_eq!(running(&ledger, 3), Ok(()));
 }
 
 #[test]
-fn ending_an_unknown_claim_changes_nothing() {
-    let mut ledger = ledger();
-    let now = Instant::now();
-    admit(&mut ledger, CLAIM, 2, now);
-    ledger.member_ended(ulid(OTHER_CLAIM));
+fn a_member_ending_twice_frees_one_slot() {
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    admit(&mut ledger, CLAIM, 3, Instant::now());
+    ledger.member_ended(ulid(CLAIM), 1);
+    ledger.member_ended(ulid(CLAIM), 1);
+    assert_eq!(running(&ledger, 1), Ok(()));
+    assert!(running(&ledger, 2).is_err());
+}
+
+#[test]
+fn each_member_has_its_own_bit() {
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    admit(&mut ledger, CLAIM, 3, Instant::now());
+    ledger.member_ended(ulid(CLAIM), 0);
+    ledger.member_ended(ulid(CLAIM), 2);
+    assert_eq!(running(&ledger, 2), Ok(()));
+    assert!(running(&ledger, 3).is_err());
+}
+
+#[test]
+fn ending_an_unknown_claim_or_member_changes_nothing() {
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    admit(&mut ledger, CLAIM, 2, Instant::now());
+    ledger.member_ended(ulid(OTHER_CLAIM), 0);
     ledger.claim_ended(ulid(OTHER_CLAIM));
-    assert!(ledger.check_running(ulid(PRINCIPAL), 2).is_err());
-    assert_eq!(ledger.check_running(ulid(PRINCIPAL), 1), Ok(()));
+    ledger.member_ended(ulid(CLAIM), 2);
+    ledger.member_ended(ulid(CLAIM), 200);
+    assert!(running(&ledger, 2).is_err());
+    assert_eq!(running(&ledger, 1), Ok(()));
 }
 
 #[test]
-fn ending_more_members_than_open_stops_at_zero() {
-    let mut ledger = ledger();
-    admit(&mut ledger, CLAIM, 1, Instant::now());
-    ledger.member_ended(ulid(CLAIM));
-    ledger.member_ended(ulid(CLAIM));
-    assert_eq!(ledger.check_running(ulid(PRINCIPAL), 3), Ok(()));
+fn a_member_count_beyond_the_word_opens_every_bit() {
+    assert_eq!(all_members(0), 0);
+    assert_eq!(all_members(16), 0xffff);
+    assert_eq!(all_members(63), u64::MAX >> 1);
+    assert_eq!(all_members(64), u64::MAX);
+    assert_eq!(member_bit(63), 1 << 63);
+    assert_eq!(member_bit(64), 0);
 }
 
 #[test]
 fn the_host_ceiling_counts_every_claim_even_a_finished_one() {
-    let mut ledger = ledger();
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
     let now = Instant::now();
     assert_eq!(ledger.check_host_ceiling(), Ok(()));
     admit(&mut ledger, CLAIM, 1, now);
@@ -217,54 +364,110 @@ fn the_host_ceiling_counts_every_claim_even_a_finished_one() {
 
 #[test]
 fn the_actor_root_must_hold_the_request_and_every_unwritten_result() {
-    let mut ledger = ledger();
-    let now = Instant::now();
-    assert_eq!(ledger.check_actor_root(ulid(ACTOR), 2, 3), Ok(()));
-    assert_eq!(
-        ledger.check_actor_root(ulid(ACTOR), 2, 2),
-        Err(QuotaRefusalV1::ActorRoot)
-    );
-    admit(&mut ledger, CLAIM, 2, now);
-    assert_eq!(ledger.check_actor_root(ulid(ACTOR), 2, 5), Ok(()));
-    assert_eq!(
-        ledger.check_actor_root(ulid(ACTOR), 2, 4),
-        Err(QuotaRefusalV1::ActorRoot)
-    );
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    assert_eq!(actor_root(&ledger, 2, 3), Ok(()));
+    assert_eq!(actor_root(&ledger, 2, 2), Err(QuotaRefusalV1::ActorRoot));
+    admit(&mut ledger, CLAIM, 2, Instant::now());
+    assert_eq!(actor_root(&ledger, 2, 5), Ok(()));
+    assert_eq!(actor_root(&ledger, 2, 4), Err(QuotaRefusalV1::ActorRoot));
     assert_eq!(ledger.check_actor_root(ulid(OTHER_ACTOR), 2, 3), Ok(()));
 }
 
 #[test]
 fn a_written_result_lowers_the_actor_reservation() {
-    let mut ledger = ledger();
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
     admit(&mut ledger, CLAIM, 2, Instant::now());
-    ledger.member_ended(ulid(CLAIM));
-    assert_eq!(ledger.check_actor_root(ulid(ACTOR), 1, 3), Ok(()));
-    assert!(ledger.check_actor_root(ulid(ACTOR), 1, 2).is_err());
+    ledger.member_ended(ulid(CLAIM), 0);
+    assert_eq!(actor_root(&ledger, 1, 3), Ok(()));
+    assert!(actor_root(&ledger, 1, 2).is_err());
+}
+
+#[test]
+fn a_known_claim_id_is_not_admitted_or_counted_twice() {
+    let mut ledger = CounterfactualQuotaV1::new(limits(2, ROOMY, 100));
+    let now = Instant::now();
+    assert!(admit(&mut ledger, CLAIM, 1, now));
+    let before = ledger.clone();
+    assert!(!admit(&mut ledger, CLAIM, 2, now));
+    assert_eq!(ledger, before);
+    assert_eq!(commit(&ledger, 1, ROOMY, now), Ok(()));
 }
 
 #[test]
 fn restoring_a_claim_counts_its_unwritten_members() {
-    let mut ledger = ledger();
-    ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 3), 1, false);
-    assert_eq!(ledger.check_running(ulid(PRINCIPAL), 1), Ok(()));
-    assert!(ledger.check_running(ulid(PRINCIPAL), 2).is_err());
-    assert_eq!(ledger.check_actor_root(ulid(ACTOR), 1, 4), Ok(()));
-    assert!(ledger.check_actor_root(ulid(ACTOR), 1, 3).is_err());
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    assert!(ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 3), &[1], false));
+    assert_eq!(running(&ledger, 1), Ok(()));
+    assert!(running(&ledger, 2).is_err());
+    assert_eq!(actor_root(&ledger, 1, 4), Ok(()));
+    assert!(actor_root(&ledger, 1, 3).is_err());
+    assert!(ledger.windows.is_empty());
 }
 
 #[test]
 fn restoring_a_terminal_claim_holds_no_member_but_still_fills_the_host() {
-    let mut ledger = ledger();
-    ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 3), 0, true);
-    assert_eq!(ledger.check_running(ulid(PRINCIPAL), 3), Ok(()));
-    assert_eq!(ledger.check_actor_root(ulid(ACTOR), 1, 2), Ok(()));
-    ledger.restore_claim(ulid(OTHER_CLAIM), &record(PRINCIPAL, ACTOR, 1), 0, true);
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    assert!(ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 3), &[], true));
+    assert_eq!(running(&ledger, 3), Ok(()));
+    assert_eq!(actor_root(&ledger, 1, 2), Ok(()));
+    ledger.restore_claim(ulid(OTHER_CLAIM), &record(PRINCIPAL, ACTOR, 1), &[], true);
     assert!(ledger.check_host_ceiling().is_err());
 }
 
 #[test]
-fn restoring_more_results_than_members_leaves_none_open() {
-    let mut ledger = ledger();
-    ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 2), 5, false);
-    assert_eq!(ledger.check_running(ulid(PRINCIPAL), 3), Ok(()));
+fn restoring_every_member_ended_leaves_none_open() {
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 2), &[0, 1, 1], false);
+    assert_eq!(running(&ledger, 3), Ok(()));
+}
+
+#[test]
+fn restoring_a_known_claim_id_is_a_no_op() {
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    assert!(ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 1), &[], false));
+    let before = ledger.clone();
+    assert!(!ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 3), &[], true));
+    assert_eq!(ledger, before);
+}
+
+#[test]
+fn corrupt_claims_fill_the_host_and_nothing_else() {
+    let mut ledger = CounterfactualQuotaV1::new(limits(2, 3, 3));
+    ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 1), &[], false);
+    assert_eq!(ledger.check_host_ceiling(), Ok(()));
+    assert!(ledger.restore_corrupt(ulid("01JFPPPPPPPPPPPPPPPPPPPPPP")));
+    assert_eq!(ledger.check_host_ceiling(), Ok(()));
+    assert!(ledger.restore_corrupt(ulid("01JFQQQQQQQQQQQQQQQQQQQQQQ")));
+    assert_eq!(
+        ledger.check_host_ceiling(),
+        Err(QuotaRefusalV1::HostCeiling)
+    );
+    assert_eq!(running(&ledger, 2), Ok(()));
+    assert!(running(&ledger, 3).is_err());
+    assert_eq!(actor_root(&ledger, 1, 3), Ok(()));
+    assert!(actor_root(&ledger, 1, 2).is_err());
+    assert!(ledger.windows.is_empty());
+}
+
+#[test]
+fn a_repeated_or_decoded_id_is_not_recorded_as_corrupt() {
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    assert!(ledger.restore_corrupt(ulid(OTHER_CLAIM)));
+    assert!(!ledger.restore_corrupt(ulid(OTHER_CLAIM)));
+    ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 1), &[], false);
+    assert!(!ledger.restore_corrupt(ulid(CLAIM)));
+    assert_eq!(
+        ledger.check_host_ceiling(),
+        Err(QuotaRefusalV1::HostCeiling)
+    );
+}
+
+#[test]
+fn a_corrupt_id_is_not_recorded_as_a_decoded_claim() {
+    let mut ledger = CounterfactualQuotaV1::new(SMALL);
+    assert!(ledger.restore_corrupt(ulid(CLAIM)));
+    assert!(!ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 1), &[], false));
+    assert!(!admit(&mut ledger, CLAIM, 1, Instant::now()));
+    assert_eq!(running(&ledger, 3), Ok(()));
+    assert!(ledger.windows.is_empty());
 }

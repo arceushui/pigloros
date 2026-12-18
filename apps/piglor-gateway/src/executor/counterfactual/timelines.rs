@@ -10,17 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use pos_core::{ErasureReferenceV1, TimelineId};
 use ulid::Ulid;
 
-use super::records::{fork_operation, ClaimRecordV1};
+use super::records::{fork_operation, truncated, ClaimRecordV1, MAX_MEMBERS};
 
 const ACTOR_ROOT_CONTEXT: &str = "pigloros gateway counterfactual results v1";
-const CORRUPT_CLAIM_MEMBERS: u8 = 16;
 
 /// The `counterfactual-results` root Timeline of one actor.
 #[must_use]
 pub fn actor_results_root(actor: Ulid) -> TimelineId {
     let key = blake3::derive_key(ACTOR_ROOT_CONTEXT, &actor.to_bytes());
-    let bytes = key.first_chunk().copied().unwrap_or_default();
-    TimelineId::from_ulid(Ulid::from_bytes(bytes))
+    TimelineId::from_ulid(Ulid::from_bytes(truncated(key)))
 }
 
 /// One stored claim as the startup rebuild reads it.
@@ -48,7 +46,7 @@ impl RebuildClaimV1 {
         Self {
             claim_event_id,
             actor: None,
-            members: CORRUPT_CLAIM_MEMBERS,
+            members: MAX_MEMBERS,
         }
     }
 }
@@ -58,6 +56,7 @@ impl RebuildClaimV1 {
 pub struct CounterfactualTimelinesV1 {
     actor_roots: BTreeSet<TimelineId>,
     members: BTreeMap<(Ulid, u8), TimelineId>,
+    // Indexed by id so a client route answers in logarithmic time.
     children: BTreeSet<TimelineId>,
 }
 

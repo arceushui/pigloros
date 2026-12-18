@@ -4,9 +4,10 @@
 //! per-minute window, and, per claim, the members that have not yet ended.
 //! The running-member quota and the actor-root reservation are both sums over
 //! those open members, so a claim that ends frees both at once. A claim with a
-//! terminal marker or one that did not decode holds no open member.
+//! terminal marker holds no open member, and a claim that did not decode holds
+//! none and no owner, yet still fills the host Timeline.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use ulid::Ulid;
@@ -23,7 +24,7 @@ pub struct QuotaLimitsV1 {
     /// The most new claims of one Principal per window.
     pub per_minute: u32,
     /// The most members of one Principal running at once.
-    pub running: usize,
+    pub running: u64,
     /// The most claims on the host Timeline.
     pub requests: usize,
 }
@@ -52,6 +53,8 @@ pub enum QuotaRefusalV1 {
     Running,
     /// The host Timeline holds as many claims as it may.
     HostCeiling,
+    /// The store has no room for another root Timeline.
+    RootTimelines,
     /// The actor root has no room for the request and its unwritten results.
     ActorRoot,
 }
@@ -60,16 +63,39 @@ pub enum QuotaRefusalV1 {
 struct OpenClaim {
     principal: Ulid,
     actor: Ulid,
-    open: u8,
+    open: u64,
+}
+
+impl OpenClaim {
+    fn open_members(&self) -> u64 {
+        u64::from(self.open.count_ones())
+    }
+}
+
+fn member_bit(member: u8) -> u64 {
+    1_u64.checked_shl(u32::from(member)).unwrap_or(0)
+}
+
+fn all_members(members: u8) -> u64 {
+    1_u64
+        .checked_shl(u32::from(members))
+        .map_or(u64::MAX, |bit| bit - 1)
+}
+
+fn is_live(opened: Instant, now: Instant) -> bool {
+    now < opened + WINDOW
 }
 
 /// The ledger of in-flight requests, windows and open members.
+///
+/// Checks never change it; only the recording calls do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CounterfactualQuotaV1 {
     limits: QuotaLimitsV1,
     in_flight: BTreeMap<Ulid, usize>,
     windows: BTreeMap<Ulid, (Instant, u32)>,
     claims: BTreeMap<Ulid, OpenClaim>,
+    corrupt: BTreeSet<Ulid>,
 }
 
 impl CounterfactualQuotaV1 {
@@ -81,91 +107,62 @@ impl CounterfactualQuotaV1 {
             in_flight: BTreeMap::new(),
             windows: BTreeMap::new(),
             claims: BTreeMap::new(),
+            corrupt: BTreeSet::new(),
         }
     }
 
-    /// Take an in-flight slot of `principal`.
+    /// Take an in-flight slot of `principal`; pair it with `end_in_flight` on every exit path.
     ///
     /// # Errors
     /// [`QuotaRefusalV1::InFlight`] when every slot is taken.
     pub fn begin_in_flight(&mut self, principal: Ulid) -> Result<(), QuotaRefusalV1> {
-        let taken = self.in_flight.entry(principal).or_default();
-        if *taken >= self.limits.in_flight {
+        let taken = self.in_flight.get(&principal).copied().unwrap_or(0);
+        if taken >= self.limits.in_flight {
             return Err(QuotaRefusalV1::InFlight);
         }
-        *taken += 1;
+        self.in_flight.insert(principal, taken + 1);
         Ok(())
     }
 
     /// Give back an in-flight slot of `principal`.
     pub fn end_in_flight(&mut self, principal: Ulid) {
-        let taken = self.in_flight.entry(principal).or_default();
-        *taken = taken.saturating_sub(1);
-    }
-
-    /// Whether `principal` may commit a new claim at `now`.
-    ///
-    /// # Errors
-    /// [`QuotaRefusalV1::PerMinute`] when the window is full.
-    pub fn check_per_minute(
-        &mut self,
-        principal: Ulid,
-        now: Instant,
-    ) -> Result<(), QuotaRefusalV1> {
-        let (opened, count) = *self.window(principal, now);
-        if count < self.limits.per_minute {
-            return Ok(());
+        let Some(taken) = self.in_flight.get_mut(&principal) else {
+            return;
+        };
+        if *taken == 1 {
+            self.in_flight.remove(&principal);
+        } else {
+            *taken -= 1;
         }
-        Err(QuotaRefusalV1::PerMinute {
-            retry_after: (opened + WINDOW).saturating_duration_since(now),
-        })
     }
 
-    /// Whether `principal` may start `members` more members.
+    /// Run every commit check in the order of the admission steps and return the first refusal.
+    ///
+    /// `root_slot_free` runs only when the earlier checks pass and tells whether
+    /// the store can open one more root Timeline; `free_slots` is the room left
+    /// on the actor root.
     ///
     /// # Errors
-    /// [`QuotaRefusalV1::Running`] when that exceeds the running bound.
-    pub fn check_running(&self, principal: Ulid, members: u8) -> Result<(), QuotaRefusalV1> {
-        let running = self.open_where(|claim| claim.principal == principal);
-        if running + usize::from(members) > self.limits.running {
-            return Err(QuotaRefusalV1::Running);
-        }
-        Ok(())
-    }
-
-    /// Whether the host Timeline may take one more claim.
-    ///
-    /// # Errors
-    /// [`QuotaRefusalV1::HostCeiling`] when it holds as many as it may.
-    pub fn check_host_ceiling(&self) -> Result<(), QuotaRefusalV1> {
-        if self.claims.len() >= self.limits.requests {
-            return Err(QuotaRefusalV1::HostCeiling);
-        }
-        Ok(())
-    }
-
-    /// Whether the actor root, with `free_slots` Events of room, can take the
-    /// content Event and `members` result Events of a new request beside the
-    /// results every unfinished request of `actor` has yet to write.
-    ///
-    /// # Errors
-    /// [`QuotaRefusalV1::ActorRoot`] when it cannot.
-    pub fn check_actor_root(
+    /// The first [`QuotaRefusalV1`] in the order per-minute, running, host
+    /// ceiling, root Timelines, actor root.
+    pub fn check_commit(
         &self,
+        principal: Ulid,
         actor: Ulid,
         members: u8,
         free_slots: u64,
+        now: Instant,
+        root_slot_free: impl FnOnce() -> bool,
     ) -> Result<(), QuotaRefusalV1> {
-        let unwritten = self.open_where(|claim| claim.actor == actor);
-        let needed = 1 + u64::from(members) + u64::try_from(unwritten).unwrap_or(u64::MAX);
-        if free_slots < needed {
-            return Err(QuotaRefusalV1::ActorRoot);
+        self.check_request(principal, members, now)?;
+        if !root_slot_free() {
+            return Err(QuotaRefusalV1::RootTimelines);
         }
-        Ok(())
+        self.check_actor_root(actor, members, free_slots)
     }
 
-    /// Record a committed claim of `members` open members, and count it in the
-    /// window of `principal`.
+    /// Record a committed claim of `members` open members and count it in the
+    /// window of `principal`; false and no change when the id is already known.
     pub fn admit_claim(
         &mut self,
         claim_event_id: Ulid,
@@ -173,48 +170,56 @@ impl CounterfactualQuotaV1 {
         actor: Ulid,
         members: u8,
         now: Instant,
-    ) {
-        self.window(principal, now).1 += 1;
-        self.claims.insert(
-            claim_event_id,
-            OpenClaim {
-                principal,
-                actor,
-                open: members,
-            },
-        );
+    ) -> bool {
+        let open = all_members(members);
+        if !self.insert(claim_event_id, principal, actor, open) {
+            return false;
+        }
+        self.windows.retain(|_, (opened, _)| is_live(*opened, now));
+        self.windows.entry(principal).or_insert((now, 0)).1 += 1;
+        true
     }
 
-    /// Record a stored claim at startup.
+    /// Record a stored claim at startup; false and no change when the id is
+    /// already known.
     ///
-    /// The claim has `results_written` member results, and no open member at
-    /// all once it has a terminal marker.
+    /// `ended_members` are the members that wrote a result; a terminal claim
+    /// has no open member at all.
     pub fn restore_claim(
         &mut self,
         claim_event_id: Ulid,
         record: &ClaimRecordV1,
-        results_written: u8,
+        ended_members: &[u8],
         terminal: bool,
-    ) {
+    ) -> bool {
         let open = if terminal {
             0
         } else {
-            record.member_count.saturating_sub(results_written)
+            ended_members
+                .iter()
+                .fold(all_members(record.member_count), |open, member| {
+                    open & !member_bit(*member)
+                })
         };
-        self.claims.insert(
+        self.insert(
             claim_event_id,
-            OpenClaim {
-                principal: record.principal_id,
-                actor: record.actor_entity_id,
-                open,
-            },
-        );
+            record.principal_id,
+            record.actor_entity_id,
+            open,
+        )
     }
 
-    /// Record that one member of a claim wrote its result.
-    pub fn member_ended(&mut self, claim_event_id: Ulid) {
+    /// Record a stored claim that did not decode: it fills the host Timeline
+    /// and holds no member and no owner. False and no change when the id is
+    /// already known.
+    pub fn restore_corrupt(&mut self, claim_event_id: Ulid) -> bool {
+        !self.claims.contains_key(&claim_event_id) && self.corrupt.insert(claim_event_id)
+    }
+
+    /// Record that one member of a claim wrote its result; a repeat changes nothing.
+    pub fn member_ended(&mut self, claim_event_id: Ulid, member: u8) {
         if let Some(claim) = self.claims.get_mut(&claim_event_id) {
-            claim.open = claim.open.saturating_sub(1);
+            claim.open &= !member_bit(member);
         }
     }
 
@@ -225,20 +230,75 @@ impl CounterfactualQuotaV1 {
         }
     }
 
-    fn open_where(&self, keep: impl Fn(&OpenClaim) -> bool) -> usize {
+    fn insert(&mut self, claim_event_id: Ulid, principal: Ulid, actor: Ulid, open: u64) -> bool {
+        if self.claims.contains_key(&claim_event_id) || self.corrupt.contains(&claim_event_id) {
+            return false;
+        }
+        let claim = OpenClaim {
+            principal,
+            actor,
+            open,
+        };
+        self.claims.insert(claim_event_id, claim);
+        true
+    }
+
+    fn check_request(
+        &self,
+        principal: Ulid,
+        members: u8,
+        now: Instant,
+    ) -> Result<(), QuotaRefusalV1> {
+        self.check_per_minute(principal, now)?;
+        self.check_running(principal, members)?;
+        self.check_host_ceiling()
+    }
+
+    fn check_per_minute(&self, principal: Ulid, now: Instant) -> Result<(), QuotaRefusalV1> {
+        match self.windows.get(&principal) {
+            Some(&(opened, count)) if is_live(opened, now) && count >= self.limits.per_minute => {
+                Err(QuotaRefusalV1::PerMinute {
+                    retry_after: opened + WINDOW - now,
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_running(&self, principal: Ulid, members: u8) -> Result<(), QuotaRefusalV1> {
+        let running = self.open_where(|claim| claim.principal == principal);
+        if running + u64::from(members) > self.limits.running {
+            return Err(QuotaRefusalV1::Running);
+        }
+        Ok(())
+    }
+
+    fn check_host_ceiling(&self) -> Result<(), QuotaRefusalV1> {
+        if self.claims.len() + self.corrupt.len() >= self.limits.requests {
+            return Err(QuotaRefusalV1::HostCeiling);
+        }
+        Ok(())
+    }
+
+    fn check_actor_root(
+        &self,
+        actor: Ulid,
+        members: u8,
+        free_slots: u64,
+    ) -> Result<(), QuotaRefusalV1> {
+        let unwritten = self.open_where(|claim| claim.actor == actor);
+        if free_slots < 1 + u64::from(members) + unwritten {
+            return Err(QuotaRefusalV1::ActorRoot);
+        }
+        Ok(())
+    }
+
+    fn open_where(&self, keep: impl Fn(&OpenClaim) -> bool) -> u64 {
         self.claims
             .values()
             .filter(|claim| keep(claim))
-            .map(|claim| usize::from(claim.open))
+            .map(OpenClaim::open_members)
             .sum()
-    }
-
-    fn window(&mut self, principal: Ulid, now: Instant) -> &mut (Instant, u32) {
-        let window = self.windows.entry(principal).or_insert((now, 0));
-        if now >= window.0 + WINDOW {
-            *window = (now, 0);
-        }
-        window
     }
 }
 
