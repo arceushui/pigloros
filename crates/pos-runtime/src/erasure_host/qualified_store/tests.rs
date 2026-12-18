@@ -357,6 +357,9 @@ fn a_busy_refusal_is_reported_once_and_a_quarantine_never() -> TestResult {
     assert!(view.list_timelines().is_err());
     assert!(QualifiedStorePortV1::take_store_busy(&view));
     assert!(!QualifiedStorePortV1::take_store_busy(&view));
+    view.refuse_from_call_for_test(1, StoreRefusalV1::WrongSpan);
+    assert!(view.list_timelines().is_err());
+    assert!(QualifiedStorePortV1::take_store_busy(&view));
     view.refuse_from_call_for_test(1, StoreRefusalV1::Quarantined);
     assert!(view.list_timelines().is_err());
     assert!(!QualifiedStorePortV1::take_store_busy(&view));
