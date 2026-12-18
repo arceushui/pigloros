@@ -530,36 +530,79 @@ fn held_elsewhere(fixture: &Fixture) -> bool {
     fixture.while_busy(|| ()).is_err()
 }
 
+fn interval_refusal() -> ErasureErrorV1 {
+    ErasureErrorV1::refused(StoreRefusalV1::Quarantined)
+}
+
+fn refused_while_snapshot_is_open(view: &QualifiedHostStoreV1) {
+    assert_eq!(
+        view.begin_protected_effect_interval(),
+        Err(interval_refusal())
+    );
+    assert_eq!(
+        view.finish_protected_effect_interval(
+            ErasureProtectedEffectIntervalV1::Owned,
+            ErasureProtectedEffectDispositionV1::Rollback,
+        ),
+        Err(interval_refusal())
+    );
+}
+
+fn refused_while_interval_is_open(view: &QualifiedHostStoreV1) {
+    assert_eq!(
+        view.begin_consent_snapshot(&authority(), &mut |_| {}),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
+    assert_eq!(
+        view.end_consent_snapshot(&authority()),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
+}
+
 #[test]
-fn a_nested_snapshot_does_not_release_the_interval_span_it_runs_under() -> TestResult {
+fn a_nested_snapshot_is_refused_and_leaves_the_interval_span_intact() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let authority = authority();
     let interval = view.begin_protected_effect_interval()?;
     assert_eq!(interval, ErasureProtectedEffectIntervalV1::Owned);
     assert!(held_elsewhere(&fixture));
-    view.begin_consent_snapshot(&authority, &mut |_| {}).ok();
-    view.end_consent_snapshot(&authority).ok();
+    refused_while_interval_is_open(&view);
     assert!(held_elsewhere(&fixture));
-    view.close().ok();
+    view.finish_protected_effect_interval(interval, ErasureProtectedEffectDispositionV1::Rollback)?;
+    assert!(!held_elsewhere(&fixture));
+    view.close()?;
     Ok(())
 }
 
 #[test]
-fn a_nested_interval_finish_does_not_release_the_snapshot_span() -> TestResult {
+fn a_nested_interval_call_is_refused_and_leaves_the_snapshot_span_intact() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let authority = authority();
-    view.begin_consent_snapshot(&authority, &mut |_| {})?;
-    view.finish_protected_effect_interval(
-        ErasureProtectedEffectIntervalV1::Owned,
-        ErasureProtectedEffectDispositionV1::Rollback,
-    )
-    .ok();
+    let outer = authority();
+    view.begin_consent_snapshot(&outer, &mut |_| {})?;
+    refused_while_snapshot_is_open(&view);
     assert!(held_elsewhere(&fixture));
-    view.end_consent_snapshot(&authority).ok();
+    view.end_consent_snapshot(&outer)?;
     assert!(!held_elsewhere(&fixture));
-    view.close().ok();
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_span_kind_follows_the_span_that_is_open() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let outer = authority();
+    view.begin_consent_snapshot(&outer, &mut |_| {})?;
+    view.end_consent_snapshot(&outer)?;
+    let interval = view.begin_protected_effect_interval()?;
+    refused_while_interval_is_open(&view);
+    view.finish_protected_effect_interval(interval, ErasureProtectedEffectDispositionV1::Rollback)?;
+    view.begin_consent_snapshot(&outer, &mut |_| {})?;
+    refused_while_snapshot_is_open(&view);
+    view.end_consent_snapshot(&outer)?;
+    assert!(!held_elsewhere(&fixture));
+    view.close()?;
     Ok(())
 }
 

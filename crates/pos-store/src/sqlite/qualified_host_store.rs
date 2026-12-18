@@ -132,7 +132,7 @@ const fn refusal_of(error: OwnerStoreBindingErrorV1) -> StoreRefusalV1 {
 
 impl ViewStateV1 {
     /// Take the hold of one call, retrying a busy hold on the backoff
-    /// schedule. No guard is held while sleeping.
+    /// schedule. The span guard of the call is not held while sleeping.
     fn acquire(
         &mut self,
         sleep: &mut dyn FnMut(Duration),
@@ -188,7 +188,11 @@ impl ViewStateV1 {
         keeps: impl FnOnce(&T) -> bool,
     ) -> Result<T, StoreRefusalV1> {
         if self.span.is_some() {
-            return self.run(sleep, operation);
+            return if self.span_kind == kind {
+                self.run(sleep, operation)
+            } else {
+                Err(StoreRefusalV1::Quarantined)
+            };
         }
         let held = self.acquire(sleep)?;
         self.store
@@ -205,8 +209,8 @@ impl ViewStateV1 {
             })
     }
 
-    /// Like [`Self::run`], and release the open span afterwards when `ends`
-    /// and the span was opened by `kind`.
+    /// Like [`Self::run`], and release the open span afterwards when `ends`.
+    /// A span opened by another kind refuses the call before it runs.
     fn run_closing<T>(
         &mut self,
         kind: SpanKindV1,
@@ -214,9 +218,11 @@ impl ViewStateV1 {
         operation: impl FnOnce(&mut SqliteStore, &mut dyn FnMut(Duration)) -> T,
         ends: bool,
     ) -> Result<T, StoreRefusalV1> {
+        if self.span.is_some() && self.span_kind != kind {
+            return Err(StoreRefusalV1::Quarantined);
+        }
         let value = self.run(sleep, operation)?;
-        let opened_by = self.span_kind;
-        match self.span.take_if(|_| ends && opened_by == kind) {
+        match self.span.take_if(|_| ends) {
             Some(open) => self.release(open, value),
             None => Ok(value),
         }
