@@ -728,3 +728,74 @@ fn every_port_error_type_maps_each_refusal_kind_as_pinned() {
         assert_eq!(mapped, pinned);
     }
 }
+
+fn set_inventory_baseline(
+    view: &QualifiedHostStoreV1,
+    bound: bool,
+    baseline: Option<i64>,
+) -> TestResult {
+    let mut state = view.state.lock().map_err(|_| "view lock")?;
+    let held = state.store.begin_span().map_err(|e| format!("{e:?}"))?;
+    state
+        .store
+        .in_span(&held, |store| {
+            store.erasure_gate_bound = bound;
+            store.erasure_inventory_data_version = match baseline {
+                Some(version) => version,
+                None => crate::sqlite::sqlite_data_version(&store.conn).unwrap_or(-1),
+            };
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    let ended = state.store.end_span(held).map_err(|e| format!("{e:?}"));
+    drop(state);
+    Ok(ended?)
+}
+
+#[test]
+fn a_store_without_an_installed_baseline_never_reports_it_moved() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    set_inventory_baseline(&view, false, Some(-1))?;
+    assert_eq!(view.inventory_baseline_moved(), Ok(false));
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_baseline_question_compares_the_change_counter_with_the_saved_one() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    set_inventory_baseline(&view, true, None)?;
+    assert_eq!(view.inventory_baseline_moved(), Ok(false));
+    set_inventory_baseline(&view, true, Some(-1))?;
+    assert_eq!(view.inventory_baseline_moved(), Ok(true));
+    assert_eq!(view.take_store_refusal(), None);
+    assert!(fixture.slept().is_empty());
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_baseline_question_is_refused_as_busy_after_the_backoff_schedule() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let refused = fixture.while_busy(|| view.inventory_baseline_moved())?;
+    assert_eq!(refused, Err(StoreRefusalV1::Busy));
+    assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::Busy));
+    assert_eq!(fixture.slept(), backoff());
+    assert_eq!(view.inventory_baseline_moved(), Ok(false));
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_baseline_question_of_a_quarantined_view_is_quarantined() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    fixture.replace_wal()?;
+    assert_eq!(
+        view.inventory_baseline_moved(),
+        Err(StoreRefusalV1::Quarantined)
+    );
+    Ok(())
+}

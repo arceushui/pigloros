@@ -44,8 +44,21 @@ pub enum ErasureHostCloseErrorV1 {
     Retained,
 }
 
+/// Why the baseline question was refused before it was answered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BaselineRefusalV1 {
+    /// The store was held by another participant.
+    Busy,
+    /// The store could not be checked and is not trusted.
+    Quarantined,
+}
+
 /// What the host asks of a store that can refuse a call before it began.
 pub(super) trait QualifiedStorePortV1 {
+    /// Whether another participant committed since the host's inventory was
+    /// installed. A store with no other participant answers `false`.
+    fn inventory_baseline_moved(&self) -> Result<bool, BaselineRefusalV1>;
+
     /// Whether the last call was refused before its operation began because
     /// the store was held by another participant. Reading it clears it.
     fn take_store_busy(&self) -> bool;
@@ -55,6 +68,10 @@ pub(super) trait QualifiedStorePortV1 {
 }
 
 impl QualifiedStorePortV1 for SqliteStore {
+    fn inventory_baseline_moved(&self) -> Result<bool, BaselineRefusalV1> {
+        Ok(false)
+    }
+
     fn take_store_busy(&self) -> bool {
         false
     }
@@ -65,6 +82,10 @@ impl QualifiedStorePortV1 for SqliteStore {
 }
 
 impl QualifiedStorePortV1 for MemoryStore {
+    fn inventory_baseline_moved(&self) -> Result<bool, BaselineRefusalV1> {
+        Ok(false)
+    }
+
     fn take_store_busy(&self) -> bool {
         false
     }
@@ -76,6 +97,13 @@ impl QualifiedStorePortV1 for MemoryStore {
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 impl QualifiedStorePortV1 for QualifiedHostStoreV1 {
+    fn inventory_baseline_moved(&self) -> Result<bool, BaselineRefusalV1> {
+        Self::inventory_baseline_moved(self).map_err(|refusal| match refusal {
+            StoreRefusalV1::Busy => BaselineRefusalV1::Busy,
+            StoreRefusalV1::Quarantined => BaselineRefusalV1::Quarantined,
+        })
+    }
+
     fn take_store_busy(&self) -> bool {
         self.take_store_refusal() == Some(StoreRefusalV1::Busy)
     }

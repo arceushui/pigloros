@@ -6,6 +6,7 @@ mod consent_snapshot_sender;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod fence_frozen;
 mod fence_ready;
+mod inventory_currency;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use consent_revocation::{
     ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
@@ -2962,7 +2963,9 @@ impl ErasureExecutionHostV1 {
             .verified_inventory_with_limits(limits)
             .and_then(|inventory| self.verify_ready_inventory(inventory, limits))
         else {
-            self.poison();
+            if !self.store.host_store().take_store_busy() {
+                self.poison();
+            }
             return Err(ErasureHostErrorV1::RecoveryUnavailable);
         };
         self.publish_inventory_with_limits(inventory, limits)
@@ -3038,6 +3041,7 @@ impl ErasureExecutionHostV1 {
     /// # Errors
     /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed.
     pub fn command_sender(&mut self) -> Result<ErasureCommandSenderV1<'_>, ErasureHostErrorV1> {
+        self.refresh_inventory_if_moved()?;
         let generation = self.ready_generation()?;
         Ok(ErasureCommandSenderV1 {
             host: self,
@@ -3052,6 +3056,7 @@ impl ErasureExecutionHostV1 {
     /// # Errors
     /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed.
     pub fn read_sender(&mut self) -> Result<ErasureReadSenderV1<'_>, ErasureHostErrorV1> {
+        self.refresh_inventory_if_moved()?;
         let generation = self.ready_generation()?;
         Ok(ErasureReadSenderV1 {
             host: self,
@@ -6407,7 +6412,9 @@ fn with_sender_protected_effect_fence<S: ProtectedEffectSender>(
 ) -> Result<(), ErasureHostErrorV1> {
     let generation = sender.generation();
     sender.host().ensure_generation(generation)?;
-    let interval = begin_protected_effect_interval(sender.host())?;
+    let interval = sender
+        .host()
+        .begin_current_protected_effect_interval(generation)?;
     let gate = Arc::clone(&sender.host().gate);
     let fence_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut fenced_effect = || effect(sender);
@@ -6435,21 +6442,6 @@ fn with_sender_protected_effect_fence<S: ProtectedEffectSender>(
     fence_result?;
     let generation = sender.generation();
     sender.host().ensure_generation(generation)
-}
-
-fn begin_protected_effect_interval(
-    host: &mut ErasureExecutionHostV1,
-) -> Result<ErasureProtectedEffectIntervalV1, ErasureHostErrorV1> {
-    match host.store.host_store().begin_protected_effect_interval() {
-        Ok(owns_interval) => Ok(owns_interval),
-        Err(_) if host.store.host_store().take_store_busy() => {
-            Err(ErasureHostErrorV1::RecoveryUnavailable)
-        }
-        Err(error) => {
-            host.poison();
-            Err(map_erasure_error(error))
-        }
-    }
 }
 
 fn finish_protected_effect_interval(
@@ -6566,6 +6558,7 @@ mod tests {
     };
 
     use pos_store::memory::MemoryStore;
+    use std::sync::atomic::Ordering;
     use std::{cell::Cell, time::Duration};
     const fn reference(seed: u8) -> ErasureReferenceV1 {
         ErasureReferenceV1::from_digest([seed; 32])
@@ -7304,9 +7297,39 @@ mod tests {
 
     type TimelineCreatedHookV1 = Arc<dyn Fn(TimelineId) + Send + Sync>;
 
+    /// What a second writer did to the store, as the host's store port reports it.
+    struct CurrencyControlV1 {
+        moved: std::sync::atomic::AtomicBool,
+        probe: std::sync::atomic::AtomicU8,
+        stale_begins: std::sync::atomic::AtomicUsize,
+        fail_begin_after_stale: std::sync::atomic::AtomicBool,
+        snapshots_until_refusal: std::sync::atomic::AtomicUsize,
+        busy: std::sync::atomic::AtomicBool,
+        add_timeline: std::sync::atomic::AtomicBool,
+    }
+
+    impl Default for CurrencyControlV1 {
+        fn default() -> Self {
+            Self {
+                moved: std::sync::atomic::AtomicBool::new(false),
+                probe: std::sync::atomic::AtomicU8::new(PROBE_ANSWERS),
+                stale_begins: std::sync::atomic::AtomicUsize::new(0),
+                fail_begin_after_stale: std::sync::atomic::AtomicBool::new(false),
+                snapshots_until_refusal: std::sync::atomic::AtomicUsize::new(usize::MAX),
+                busy: std::sync::atomic::AtomicBool::new(false),
+                add_timeline: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    const PROBE_ANSWERS: u8 = 0;
+    const PROBE_BUSY: u8 = 1;
+    const PROBE_QUARANTINED: u8 = 2;
+
     struct FaultStoreV1 {
         inner: MemoryStore,
         fault: FaultModeV1,
+        currency: Arc<CurrencyControlV1>,
         resolve_control: Arc<ResolveStateControlV1>,
         timeline_created_hook: Option<TimelineCreatedHookV1>,
         transition_lookup_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -7582,6 +7605,27 @@ mod tests {
     }
 
     impl FaultStoreV1 {
+        /// Refuse the snapshot the control says to refuse, and otherwise let a
+        /// snapshot absorb what the second writer did.
+        fn observe_second_writer(&mut self) -> Result<(), ErasureErrorV1> {
+            let remaining = &self.currency.snapshots_until_refusal;
+            if remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_err()
+            {
+                return Err(ErasureErrorV1::ProvenanceMissing);
+            }
+            if self.currency.add_timeline.swap(false, Ordering::SeqCst) {
+                self.inner
+                    .create_timeline("second-writer-root")
+                    .map_err(|_| ErasureErrorV1::ProvenanceMissing)?;
+            }
+            self.currency.moved.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
         fn counterfactual_outcome_is_unknown(&self) -> bool {
             self.fault == FaultModeV1::CounterfactualOutcomeUnknown
         }
@@ -8151,8 +8195,18 @@ mod tests {
     }
 
     impl super::qualified_store::QualifiedStorePortV1 for FaultStoreV1 {
+        fn inventory_baseline_moved(
+            &self,
+        ) -> Result<bool, super::qualified_store::BaselineRefusalV1> {
+            match self.currency.probe.load(Ordering::SeqCst) {
+                PROBE_BUSY => Err(super::qualified_store::BaselineRefusalV1::Busy),
+                PROBE_QUARANTINED => Err(super::qualified_store::BaselineRefusalV1::Quarantined),
+                _ => Ok(self.currency.moved.load(Ordering::SeqCst)),
+            }
+        }
+
         fn take_store_busy(&self) -> bool {
-            self.fault == FaultModeV1::StoreBusy
+            self.fault == FaultModeV1::StoreBusy || self.currency.busy.load(Ordering::SeqCst)
         }
 
         fn close_store(self: Box<Self>) -> Result<(), super::ErasureHostCloseErrorV1> {
@@ -8338,10 +8392,21 @@ mod tests {
         fn begin_protected_effect_interval(
             &self,
         ) -> Result<ErasureProtectedEffectIntervalV1, ErasureErrorV1> {
+            if self
+                .currency
+                .stale_begins
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(ErasureErrorV1::StaleGeneration);
+            }
             if matches!(
                 self.fault,
                 FaultModeV1::BeginProtectedEffect | FaultModeV1::StoreBusy
-            ) {
+            ) || self.currency.fail_begin_after_stale.load(Ordering::SeqCst)
+            {
                 Err(ErasureErrorV1::ReceiptCommitFailed)
             } else {
                 Ok(ErasureProtectedEffectIntervalV1::Unowned)
@@ -8403,6 +8468,7 @@ mod tests {
             if self.fault == FaultModeV1::InventorySnapshot {
                 return Err(ErasureErrorV1::ProvenanceMissing);
             }
+            self.observe_second_writer()?;
             if self.fault == FaultModeV1::NonemptyRequestInventory {
                 return ErasurePersistenceInventorySnapshotV1::new_with_limits(
                     vec![(
@@ -11002,6 +11068,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod registry_delegation;
 
+    mod inventory_currency;
+
     type SnapshotReadV1 = Result<bool, ConsentSnapshotReadErrorV1<()>>;
 
     fn ignore_sleep(_: Duration) {}
@@ -11102,6 +11170,7 @@ mod tests {
             FaultStoreV1 {
                 inner: MemoryStore::new().without_erasure_gate(),
                 fault,
+                currency: Arc::default(),
                 resolve_control: Arc::clone(&resolve_control),
                 timeline_created_hook: None,
                 transition_lookup_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

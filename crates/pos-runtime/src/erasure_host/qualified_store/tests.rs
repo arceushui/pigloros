@@ -39,6 +39,8 @@ use super::super::{
 };
 use super::QualifiedStorePortV1;
 
+mod second_writer;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const MAIN: &str = "store.db";

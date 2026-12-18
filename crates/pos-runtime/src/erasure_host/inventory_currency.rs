@@ -1,0 +1,93 @@
+//! Keeping the installed inventory current when another process commits to the store.
+
+use super::qualified_store::BaselineRefusalV1;
+use super::{map_erasure_error, ErasureExecutionHostV1, ErasureHostErrorV1, HostStateV1};
+use pos_core::{ErasureErrorV1, ErasureProtectedEffectIntervalV1, ErasureReferenceV1};
+
+impl ErasureExecutionHostV1 {
+    /// Re-install the inventory when another participant moved the store's
+    /// baseline, or when an earlier re-install was refused as busy and left
+    /// the host closed with its authority.
+    ///
+    /// # Errors
+    /// Returns `RecoveryUnavailable` for a refusal before the question or the
+    /// re-install began, which leaves the host as it was, and the failure of a
+    /// re-install that poisoned the host.
+    pub(super) fn refresh_inventory_if_moved(&mut self) -> Result<(), ErasureHostErrorV1> {
+        match self.state {
+            HostStateV1::Closed if self.authority.is_some() => self.reinstall_inventory(),
+            HostStateV1::Poisoned | HostStateV1::Closed => Ok(()),
+            HostStateV1::Ready { .. } => match self.store.host_store().inventory_baseline_moved() {
+                Ok(false) => Ok(()),
+                Ok(true) => self.reinstall_inventory(),
+                Err(BaselineRefusalV1::Busy) => Err(ErasureHostErrorV1::RecoveryUnavailable),
+                Err(BaselineRefusalV1::Quarantined) => {
+                    self.poison();
+                    Err(ErasureHostErrorV1::RecoveryUnavailable)
+                }
+            },
+        }
+    }
+
+    fn reinstall_inventory(&mut self) -> Result<(), ErasureHostErrorV1> {
+        let Err(error) = self.install_inventory_from_coordinator_with_limits(self.recovery_limits)
+        else {
+            return Ok(());
+        };
+        match self.state {
+            HostStateV1::Poisoned => Err(error),
+            HostStateV1::Closed => Err(ErasureHostErrorV1::RecoveryUnavailable),
+            HostStateV1::Ready { .. } if self.store.host_store().take_store_busy() => {
+                self.state = HostStateV1::Closed;
+                self.inventory = None;
+                Err(ErasureHostErrorV1::RecoveryUnavailable)
+            }
+            HostStateV1::Ready { .. } => {
+                self.poison();
+                Err(error)
+            }
+        }
+    }
+
+    /// Begin a protected-effect interval for a sender holding `generation`.
+    ///
+    /// A begin that finds the baseline moved re-installs the inventory and is
+    /// retried once, only when the re-installed generation is the sender's.
+    ///
+    /// # Errors
+    /// Returns `StaleGeneration` when the generation changed or the retried
+    /// begin is stale again, which leaves the host ready.
+    pub(super) fn begin_current_protected_effect_interval(
+        &mut self,
+        generation: ErasureReferenceV1,
+    ) -> Result<ErasureProtectedEffectIntervalV1, ErasureHostErrorV1> {
+        match self.store.host_store().begin_protected_effect_interval() {
+            Ok(interval) => Ok(interval),
+            Err(ErasureErrorV1::StaleGeneration) => self.begin_after_stale_baseline(generation),
+            Err(error) => Err(self.refuse_begin(error)),
+        }
+    }
+
+    fn begin_after_stale_baseline(
+        &mut self,
+        generation: ErasureReferenceV1,
+    ) -> Result<ErasureProtectedEffectIntervalV1, ErasureHostErrorV1> {
+        self.reinstall_inventory()?;
+        if self.ready_generation()? != generation {
+            return Err(ErasureHostErrorV1::StaleGeneration);
+        }
+        match self.store.host_store().begin_protected_effect_interval() {
+            Ok(interval) => Ok(interval),
+            Err(ErasureErrorV1::StaleGeneration) => Err(ErasureHostErrorV1::StaleGeneration),
+            Err(error) => Err(self.refuse_begin(error)),
+        }
+    }
+
+    fn refuse_begin(&mut self, error: ErasureErrorV1) -> ErasureHostErrorV1 {
+        if self.store.host_store().take_store_busy() {
+            return ErasureHostErrorV1::RecoveryUnavailable;
+        }
+        self.poison();
+        map_erasure_error(error)
+    }
+}
