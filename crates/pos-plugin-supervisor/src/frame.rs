@@ -1,9 +1,3 @@
-//! Bounded, length-prefixed worker IPC frames (ADR-061 revision 4, decision 4).
-//!
-//! A frame is a four-byte big-endian length, from 1 to the frame limit,
-//! followed by exactly that many bytes holding one canonical CBOR envelope. A
-//! length above the limit is rejected before any body byte is read.
-
 use std::io::{self, Read, Write};
 use zeroize::Zeroizing;
 
@@ -14,53 +8,29 @@ use pos_runtime::community_plugin_host::{
 
 use crate::ipc::MAX_WORKER_COMPONENT_BYTES_V1;
 
-/// One mebibyte: the unit of the envelope allowances and the worker ceilings.
 pub(crate) const MIB: usize = 1_048_576;
-/// Request envelope bytes beyond the Component, observation and prior state.
-///
-/// The negotiation record (at most 256 features and 256 capabilities) and
-/// the invocation's other fields fit well within 1 MiB.
 const REQUEST_ENVELOPE_BYTES: usize = MIB;
-/// Response envelope bytes beyond the Event, state, log and trace budgets.
 const RESPONSE_ENVELOPE_BYTES: u64 = MIB as u64;
 
-/// Why a frame could not be read or written.
-///
-/// Public so the worker-side helpers can return it; the supervisor and the
-/// worker only ever map it to a crash, so no caller inspects the variants.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameFaultV1 {
-    /// The stream ended before the complete frame.
     Truncated,
-    /// The length is zero or above the frame limit.
     OutOfBounds,
-    /// Bytes follow the single expected frame.
     Trailing,
-    /// The stream failed.
     Io,
 }
 
-/// The frame limits of one invocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WorkerFrameLimitsV1 {
     response_bytes: usize,
 }
 
 impl WorkerFrameLimitsV1 {
-    /// The largest request frame: the largest Component and invocation.
-    ///
-    /// The worker reads its request before it knows the invocation's limits,
-    /// so the request limit is the same for every invocation.
     pub const REQUEST_BYTES: usize = MAX_WORKER_COMPONENT_BYTES_V1
         + MAX_OBSERVATION_BYTES_V1
         + MAX_STATE_BYTES_V1
         + REQUEST_ENVELOPE_BYTES;
 
-    /// The frame limits derived from the effective execution-profile limits.
-    ///
-    /// The response may hold the effective Event, state and log bytes, the
-    /// 1 MiB of trace annotations ADR-061 revision 6 allows, and 1 MiB of
-    /// envelope and record structure.
     #[must_use]
     pub fn for_limits(limits: &DeterministicBudgetV1) -> Self {
         let response = limits
@@ -74,18 +44,14 @@ impl WorkerFrameLimitsV1 {
         }
     }
 
-    /// The largest response frame body, in bytes.
     #[must_use]
     pub const fn response_bytes(&self) -> usize {
         self.response_bytes
     }
 }
 
-/// Write one frame of 1 to `limit` bytes and flush it.
-///
 /// # Errors
-/// Returns `OutOfBounds` for an empty or over-limit body, before writing
-/// anything, and `Io` when the stream fails.
+/// Returns `OutOfBounds` for an empty or over-limit body, or `Io` on stream failure.
 pub fn write_frame(
     writer: &mut impl Write,
     bytes: &[u8],
@@ -103,14 +69,8 @@ pub fn write_frame(
         .map_err(|_| FrameFaultV1::Io)
 }
 
-/// Read one frame of 1 to `limit` bytes.
-/// Its single pre-sized body allocation is zeroizing on success and on partial
-/// read failure; callers keep that ownership while decoding or transferring it.
-///
 /// # Errors
-/// Returns `Truncated` when the stream ends inside the prefix or body,
-/// `OutOfBounds` for a zero or over-limit length (no body byte is read), and
-/// `Io` when the stream fails.
+/// Returns `Truncated`, `OutOfBounds` for a zero or over-limit length, or `Io`.
 pub fn read_frame(
     reader: &mut impl Read,
     limit: usize,
@@ -125,11 +85,8 @@ pub fn read_frame(
     read_exactly(reader, &mut bytes).map(|()| bytes)
 }
 
-/// Require the stream to end right after the frame.
-///
 /// # Errors
-/// Returns `Trailing` when another byte follows and `Io` when the stream
-/// fails.
+/// Returns `Trailing` if unread bytes remain, or `Io` on stream failure.
 pub fn require_end(reader: &mut impl Read) -> Result<(), FrameFaultV1> {
     let mut byte = [0];
     match reader.read(&mut byte) {
@@ -172,7 +129,6 @@ mod tests {
         }
     }
 
-    /// Accepts writes but fails to flush.
     struct Unflushable(Vec<u8>);
 
     impl Write for Unflushable {

@@ -1,5 +1,3 @@
-//! Owned adapter State cleanup; independent copies retain their own contents.
-
 use pos_plugin_supervisor::CommunityStateV1;
 use zeroize::Zeroize;
 

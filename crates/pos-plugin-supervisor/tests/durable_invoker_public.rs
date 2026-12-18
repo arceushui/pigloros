@@ -1,8 +1,3 @@
-//! Black-box tests of the supervised invoker of the durable community pass.
-//!
-//! The members' Components are the probe worker's mode tokens, so each test
-//! picks what its worker does by the bytes it gives the member.
-
 use std::path::PathBuf;
 use std::time::Duration;
 
