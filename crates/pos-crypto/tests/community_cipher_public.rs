@@ -1,5 +1,3 @@
-//! Unqualified primitive tests; no native vault, owner or authority is implied.
-
 #[path = "support/community_cipher_vectors.rs"]
 pub mod known_answers;
 
