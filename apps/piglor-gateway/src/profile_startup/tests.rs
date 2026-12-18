@@ -280,10 +280,11 @@ mod composed {
             authority: leased_consent_authority(generation),
             authorization: Arc::new(crate::authorization::test_authorization_for(EntityId::new())),
         };
-        Ok(start_profile_gateway(host, inputs, |authority| {
+        let started = start_profile_gateway(host, inputs, |authority| {
             Ok(PluginRegistry::new().with_consent_authority(authority))
         })
-        .await?)
+        .await;
+        Ok(started?)
     }
 
     #[tokio::test]
