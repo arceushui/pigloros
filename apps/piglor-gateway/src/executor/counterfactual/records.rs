@@ -183,8 +183,9 @@ impl MemberStateV1 {
     }
 }
 
-/// A sticky-failure reader: every read after a failure is inert, and the
-/// caller checks `ok` once after the last field.
+/// A reader whose reads after a failure are inert.
+///
+/// The caller checks `ok` once after the last field.
 struct Reader<'a> {
     rest: &'a [u8],
     ok: bool,
@@ -266,11 +267,7 @@ impl<'a> Reader<'a> {
     fn array_in(&mut self, min: u64, max: u64) -> usize {
         let count = self.head(4);
         self.require((min..=max).contains(&count));
-        if self.ok {
-            usize::try_from(count).unwrap_or_default()
-        } else {
-            0
-        }
+        usize::try_from(count).unwrap_or_default()
     }
 
     fn text(&mut self) -> &'a str {
@@ -973,15 +970,19 @@ fn digest_of(preimage: &[u8]) -> [u8; 32] {
     *blake3::hash(preimage).as_bytes()
 }
 
-/// Whether a Fork request of `request_len` canonical bytes fits one content
-/// Event with the longest claim text.
+/// Whether a Fork request fits one content Event.
+///
+/// `request_len` is its canonical byte length, checked against the longest
+/// claim text.
 #[must_use]
 pub const fn fork_request_fits(request_len: usize) -> bool {
     request_len.saturating_add(FORK_CONTENT_OVERHEAD) <= MAX_CONTENT_BYTES
 }
 
-/// Whether an Ensemble request of `request_len` canonical bytes with
-/// `members` members fits one content Event with the longest claim text.
+/// Whether an Ensemble request fits one content Event.
+///
+/// `request_len` is its canonical byte length and `members` its member count,
+/// checked against the longest claim text.
 #[must_use]
 pub const fn ensemble_request_fits(request_len: usize, members: usize) -> bool {
     request_len
@@ -1328,8 +1329,9 @@ impl Record for TerminalMarkerV1 {
 
 payload_methods!(TerminalMarkerV1);
 
-/// The authorization digest of a value shared by Interventions: the digest of
-/// the sorted set of their distinct consent decision digests.
+/// The authorization digest of a value shared by Interventions.
+///
+/// It hashes the sorted set of their distinct consent decision digests.
 #[must_use]
 pub fn authorization_digest(decisions: impl IntoIterator<Item = [u8; 32]>) -> [u8; 32] {
     let decisions: BTreeSet<[u8; 32]> = decisions.into_iter().collect();
@@ -1345,8 +1347,9 @@ fn authorization_preimage(decisions: &BTreeSet<[u8; 32]>) -> Vec<u8> {
     out
 }
 
-/// The frozen value descriptors of one plan, one per distinct value digest in
-/// ascending digest order.
+/// The frozen value descriptors of one plan.
+///
+/// There is one per distinct value digest, in ascending digest order.
 ///
 /// `values` pairs the value digest of each Intervention with its consent
 /// decision digest, and `request_digest` is the digest of the content record
@@ -1371,8 +1374,9 @@ pub fn value_descriptors(
         .collect()
 }
 
-/// The digest of an Ensemble's member plan digests and conditions in ordinal
-/// order.
+/// The digest of an Ensemble's member plan digests and conditions.
+///
+/// Members are taken in ordinal order.
 #[must_use]
 pub fn ensemble_plan_digest(members: &[([u8; 32], ConditionV1)]) -> [u8; 32] {
     digest_of(&ensemble_plan_preimage(members))
@@ -1422,8 +1426,9 @@ pub struct WorkerIdentitiesV1 {
     pub provenance_digest: [u8; 32],
 }
 
-/// Derive the worker identities of one member of a claim, so a restarted
-/// worker passes the same values.
+/// Derive the worker identities of one member of a claim.
+///
+/// A restarted worker derives the same values.
 #[must_use]
 pub fn worker_identities(claim_event_id: Ulid, member: u8) -> WorkerIdentitiesV1 {
     let derive = |context| derive_material(context, claim_event_id, member);

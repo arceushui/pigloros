@@ -1682,14 +1682,6 @@ fn worker_material_is_the_claim_bytes_and_the_member() {
 }
 
 #[test]
-fn worker_context_strings_have_the_documented_lengths() {
-    assert_eq!(RESULT_ID_CONTEXT.len(), 42);
-    assert_eq!(FRONTIER_ID_CONTEXT.len(), 43);
-    assert_eq!(INVALIDATION_ID_CONTEXT.len(), 40);
-    assert_eq!(ADMISSION_PROVENANCE_CONTEXT.len(), 53);
-}
-
-#[test]
 fn worker_identities_have_known_answers_for_member_zero() {
     let ids = worker_identities(ulid(CLAIM), 0);
     assert_eq!(ids.result_id.to_vec(), unhex(RESULT_ID_0));
@@ -1724,4 +1716,61 @@ fn worker_identities_are_deterministic_distinct_and_non_zero() {
     assert_ne!(sixteen[0], sixteen[2]);
     assert_ne!(ids.result_id, [0; 16]);
     assert_ne!(ids.provenance_digest, [0; 32]);
+}
+
+fn content_of_size(target: usize) -> ForkContentV1 {
+    let long = "a".repeat(128);
+    let mut content = edited(fork_content(), |content| {
+        content.request.interventions = vec![intervention(0, &long, 0, None); 1_024];
+    });
+    let mut deficit = target - write_bytes(&content).len();
+    let mut index = 0;
+    while deficit > 0 {
+        let change = if deficit == 153 {
+            100
+        } else {
+            deficit.min(129)
+        };
+        let length = if change < 24 { change } else { change - 1 };
+        content.request.interventions[index].rationale = Some("a".repeat(length));
+        deficit -= change;
+        index += 1;
+    }
+    content
+}
+
+#[test]
+fn content_of_exactly_the_maximum_size_is_accepted() {
+    let content = content_of_size(MAX_CONTENT_BYTES);
+    assert_eq!(write_bytes(&content).len(), MAX_CONTENT_BYTES);
+    assert_eq!(
+        content.to_payload().map(|bytes| bytes.len()),
+        Ok(MAX_CONTENT_BYTES)
+    );
+    assert!(accepted(&content));
+    let over = edited(content, |content| {
+        content.request.label = "calm2".to_owned();
+    });
+    assert_eq!(refusal(&over), TOO_LARGE);
+}
+
+#[test]
+fn fork_provenance_with_distinct_fields_round_trips() {
+    let distinct = ForkProvenanceV1 {
+        descriptor_hash: digest(0x01),
+        parent_logical_head_seq: 7,
+        parent_logical_head_digest: digest(0x02),
+        tick_boundary_seq: 9,
+        scheduler_seed: digest(0x03),
+        plugin_composition_hash: digest(0x04),
+    };
+    let result = edited(complete_result(), |result| {
+        result.fork_provenance = Some(distinct.clone());
+    });
+    let payload = result.to_payload().unwrap_or_default();
+    let back = MemberResultV1::from_payload(&payload);
+    assert_eq!(
+        back.map(|result| result.fork_provenance),
+        Ok(Some(distinct))
+    );
 }
