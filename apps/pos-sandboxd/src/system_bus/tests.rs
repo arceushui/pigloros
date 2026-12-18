@@ -496,7 +496,7 @@ impl RecordingService {
             service_limits: [134_217_728, 0, 16, 500_000, 5_000_000, 64, 4_096],
             temporary_file_system: vec![(
                 "/work".to_owned(),
-                "size=1000,nosuid,nodev,noexec".to_owned(),
+                "mode=1777,size=1000,nosuid,nodev,noexec".to_owned(),
             )],
             exec_start: expected_exec_commands(0).unwrap_or_default(),
             exec_stop_post: expected_exec_commands(1).unwrap_or_default(),
