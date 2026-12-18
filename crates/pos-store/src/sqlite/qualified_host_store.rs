@@ -182,6 +182,21 @@ impl ViewStateV1 {
             .and_then(|value| self.release(held, value))
     }
 
+    /// Like [`Self::run`], but a span opened by another kind refuses the call
+    /// as `WrongSpan` before it runs: nothing is written and the span stays
+    /// intact.
+    fn run_as<T>(
+        &mut self,
+        kind: SpanKindV1,
+        sleep: &mut dyn FnMut(Duration),
+        operation: impl FnOnce(&mut SqliteStore, &mut dyn FnMut(Duration)) -> T,
+    ) -> Result<T, StoreRefusalV1> {
+        if self.span.is_some() && self.span_kind != kind {
+            return Err(StoreRefusalV1::WrongSpan);
+        }
+        self.run(sleep, operation)
+    }
+
     /// Like [`Self::run`], and keep the hold open as the span when `keeps`
     /// says the operation began a transaction that a later call ends.
     fn run_opening<T>(
@@ -192,11 +207,7 @@ impl ViewStateV1 {
         keeps: impl FnOnce(&T) -> bool,
     ) -> Result<T, StoreRefusalV1> {
         if self.span.is_some() {
-            return if self.span_kind == kind {
-                self.run(sleep, operation)
-            } else {
-                Err(StoreRefusalV1::WrongSpan)
-            };
+            return self.run_as(kind, sleep, operation);
         }
         let held = self.acquire(sleep)?;
         self.store
@@ -223,10 +234,7 @@ impl ViewStateV1 {
         operation: impl FnOnce(&mut SqliteStore, &mut dyn FnMut(Duration)) -> T,
         ends: bool,
     ) -> Result<T, StoreRefusalV1> {
-        if self.span.is_some() && self.span_kind != kind {
-            return Err(StoreRefusalV1::WrongSpan);
-        }
-        let value = self.run(sleep, operation)?;
+        let value = self.run_as(kind, sleep, operation)?;
         match self.span.take_if(|_| ends) {
             Some(open) => self.release(open, value),
             None => Ok(value),
@@ -381,7 +389,8 @@ fn authority_refusal(
 
 impl QualifiedHostStoreV1 {
     /// Run `read` once in the authority's fenced consent snapshot, or refuse
-    /// without running it.
+    /// without running it. An open protected-effect interval refuses the call
+    /// as `Busy`.
     ///
     /// # Errors
     /// Returns the refusals of the fenced snapshot, and `Busy` or
@@ -393,7 +402,7 @@ impl QualifiedHostStoreV1 {
         read: &mut dyn FnMut(&dyn EventStore),
     ) -> Result<(), ConsentAuthorityErrorV1> {
         self.locked(|state| {
-            state.run(sleep, |store, sleep| {
+            state.run_as(SpanKindV1::Snapshot, sleep, |store, sleep| {
                 let store: &SqliteStore = store;
                 read_in_consent_snapshot(store, authority, sleep, |_| {
                     read(store);

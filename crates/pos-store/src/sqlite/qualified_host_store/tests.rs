@@ -680,8 +680,50 @@ fn a_panic_under_an_open_span_quarantines_and_retains_the_connection() -> TestRe
         })
     }));
     assert!(unwound.is_err());
+    assert!(held_elsewhere(&fixture));
+    assert_eq!(
+        view.begin_consent_snapshot(&self::authority(), &mut |_| {}),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
     assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::Quarantined));
     assert_eq!(view.close().err(), Some(StoreRetainedV1));
+    assert!(held_elsewhere(&fixture));
+    Ok(())
+}
+
+#[test]
+fn a_same_kind_nested_snapshot_begin_leaves_the_span_open_until_its_end() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let outer = authority();
+    view.begin_consent_snapshot(&outer, &mut |_| {})?;
+    assert!(held_elsewhere(&fixture));
+    view.begin_consent_snapshot(&outer, &mut |_| {}).ok();
+    assert!(held_elsewhere(&fixture));
+    view.end_consent_snapshot(&outer).ok();
+    assert!(!held_elsewhere(&fixture));
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_read_under_an_interval_is_refused_without_running() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let asking = authority();
+    let interval = view.begin_protected_effect_interval()?;
+    let mut ran = false;
+    assert_eq!(
+        view.in_consent_snapshot(&asking, &mut |_| {}, &mut |_| ran = true),
+        Err(ConsentAuthorityErrorV1::Busy)
+    );
+    assert!(!ran);
+    assert!(asking.require_serving().is_ok());
+    assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::WrongSpan));
+    assert!(held_elsewhere(&fixture));
+    view.finish_protected_effect_interval(interval, ErasureProtectedEffectDispositionV1::Rollback)?;
+    assert!(!held_elsewhere(&fixture));
+    view.close()?;
     Ok(())
 }
 
