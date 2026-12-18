@@ -191,7 +191,7 @@ impl ViewStateV1 {
             return if self.span_kind == kind {
                 self.run(sleep, operation)
             } else {
-                Err(StoreRefusalV1::Quarantined)
+                Err(StoreRefusalV1::Busy)
             };
         }
         let held = self.acquire(sleep)?;
@@ -210,7 +210,8 @@ impl ViewStateV1 {
     }
 
     /// Like [`Self::run`], and release the open span afterwards when `ends`.
-    /// A span opened by another kind refuses the call before it runs.
+    /// A span opened by another kind refuses the call as `Busy` before it
+    /// runs: nothing is written and the open span stays intact.
     fn run_closing<T>(
         &mut self,
         kind: SpanKindV1,
@@ -219,7 +220,7 @@ impl ViewStateV1 {
         ends: bool,
     ) -> Result<T, StoreRefusalV1> {
         if self.span.is_some() && self.span_kind != kind {
-            return Err(StoreRefusalV1::Quarantined);
+            return Err(StoreRefusalV1::Busy);
         }
         let value = self.run(sleep, operation)?;
         match self.span.take_if(|_| ends) {

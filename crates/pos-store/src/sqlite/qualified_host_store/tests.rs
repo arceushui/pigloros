@@ -531,7 +531,7 @@ fn held_elsewhere(fixture: &Fixture) -> bool {
 }
 
 fn interval_refusal() -> ErasureErrorV1 {
-    ErasureErrorV1::refused(StoreRefusalV1::Quarantined)
+    ErasureErrorV1::refused(StoreRefusalV1::Busy)
 }
 
 fn refused_while_snapshot_is_open(view: &QualifiedHostStoreV1) {
@@ -546,17 +546,21 @@ fn refused_while_snapshot_is_open(view: &QualifiedHostStoreV1) {
         ),
         Err(interval_refusal())
     );
+    assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::Busy));
 }
 
 fn refused_while_interval_is_open(view: &QualifiedHostStoreV1) {
+    let asking = authority();
     assert_eq!(
-        view.begin_consent_snapshot(&authority(), &mut |_| {}),
-        Err(ConsentAuthorityErrorV1::Quarantined)
+        view.begin_consent_snapshot(&asking, &mut |_| {}),
+        Err(ConsentAuthorityErrorV1::Busy)
     );
     assert_eq!(
-        view.end_consent_snapshot(&authority()),
-        Err(ConsentAuthorityErrorV1::Quarantined)
+        view.end_consent_snapshot(&asking),
+        Err(ConsentAuthorityErrorV1::Busy)
     );
+    assert!(asking.require_serving().is_ok());
+    assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::Busy));
 }
 
 #[test]
@@ -615,7 +619,7 @@ fn a_snapshot_begun_under_an_interval_with_a_quarantined_authority_is_refused() 
     quarantined.quarantine(ConsentQuarantineCauseV1::Unknown);
     assert_eq!(
         view.begin_consent_snapshot(&quarantined, &mut |_| {}),
-        Err(ConsentAuthorityErrorV1::Quarantined)
+        Err(ConsentAuthorityErrorV1::Busy)
     );
     assert!(held_elsewhere(&fixture));
     view.finish_protected_effect_interval(interval, ErasureProtectedEffectDispositionV1::Rollback)?;
