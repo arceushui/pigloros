@@ -1,12 +1,6 @@
-//! BLAKE3-256 tamper-evident hash chain.
-//!
-//! Each event's hash covers: `previous_hash` || `event_id` || `payload_bytes`
-//! A tampered payload causes its hash to differ, which then invalidates all subsequent hashes.
-
 use blake3::Hasher as Blake3;
 use pos_core::{CanonicalBytes, Hash};
 
-/// Default BLAKE3-256 hasher implementing [`pos_core::Hasher`].
 #[derive(Clone, Copy, Default)]
 pub struct Blake3Hasher;
 
@@ -29,9 +23,6 @@ impl pos_core::Hasher for Blake3Hasher {
     }
 }
 
-/// Compute the BLAKE3 hash for a single event's entry in the chain.
-///
-/// Input: `previous_hash || event_id_bytes || payload_bytes`
 pub fn hash_event(previous_hash: &Hash, event_id_bytes: &[u8], payload: &CanonicalBytes) -> Hash {
     let mut hasher = Blake3::new();
     hasher.update(previous_hash.as_bytes());
@@ -41,16 +32,11 @@ pub fn hash_event(previous_hash: &Hash, event_id_bytes: &[u8], payload: &Canonic
     Hash::from_bytes(*result.as_bytes())
 }
 
-/// Compute the hash of just a payload (for `Event.payload_hash`).
 pub fn hash_payload(payload: &CanonicalBytes) -> Hash {
     let result = blake3::hash(payload.as_slice());
     Hash::from_bytes(*result.as_bytes())
 }
 
-/// Verify a chain of (`previous_hash`, `event_id_bytes`, payload) tuples.
-///
-/// Returns `Ok(final_hash)` if the chain is intact.
-///
 /// # Errors
 /// Returns `Err(broken_index)` if the computed hash at `broken_index` does not match the stored hash.
 pub fn verify_chain<'a>(
@@ -68,7 +54,6 @@ pub fn verify_chain<'a>(
     Ok(prev)
 }
 
-/// An all-zeros genesis hash for the start of a new timeline.
 #[must_use]
 pub const fn genesis_hash() -> Hash {
     Hash::zero()
@@ -160,7 +145,6 @@ mod tests {
         let h1 = hash_event(&g, &eid1, &p1);
         let h2 = hash_event(&h1, &eid2, &p2);
 
-        // Tamper: change p1 after the hash was computed
         let p1_tampered = payload(b"TAMPERED");
         let entries: Vec<(&[u8], &CanonicalBytes, &Hash)> = vec![
             (&eid1, &p1_tampered, &h1), // hash is stale — won't match tampered payload
@@ -183,7 +167,6 @@ mod tests {
             hashes.push(h);
         }
 
-        // Tamper event at index 2
         let tampered = payload(b"bad");
         let entries: Vec<(&[u8], &CanonicalBytes, &Hash)> = vec![
             (&eids[0], &payloads[0], &hashes[1]),
@@ -225,7 +208,6 @@ mod tests {
             let p1 = payload(&data);
             let mut modified = data;
             modified.push(extra);
-            // Only skip if extra makes them identical (same content)
             let p2 = payload(&modified);
             if p1.as_slice() != p2.as_slice() {
                 assert_ne!(hash_event(&prev, &eid, &p1), hash_event(&prev, &eid, &p2));

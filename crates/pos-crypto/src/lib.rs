@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
-
-//! `pos-crypto` — canonical CBOR encoding, BLAKE3 hash chain, Ed25519 sign/verify.
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 pub mod canonical;

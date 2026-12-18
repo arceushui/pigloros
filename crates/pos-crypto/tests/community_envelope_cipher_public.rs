@@ -1,5 +1,3 @@
-//! Real codec/AEAD composition; this does not qualify a native owner or vault.
-
 use pos_core::community_lifecycle::{
     CommunityArtifactChildrenV1 as Children, CommunityArtifactHeaderInputV1 as Input,
     CommunityArtifactHeaderV1 as Header, CommunityArtifactKindV1 as Kind,
@@ -83,7 +81,6 @@ fn metadata_policy_authenticates_before_schema_validation_without_granting_servi
     );
     assert_eq!(cipher.remaining_encryptions(), 0);
 
-    // A closed framing label is not an authenticated schema/body validator.
     let relabeled = Metadata::new(MetadataSchema::Cob1, &scope_bytes, &envelope_bytes)?;
     assert_ne!(relabeled.address(), metadata.address());
     assert!(Owner::from_canonical_cbor(&staging).is_err());
@@ -135,8 +132,6 @@ fn protected_object_authenticates_state_and_its_bound_classification_proof(
     )?;
     let envelope_bytes = envelope.to_canonical_cbor();
 
-    // Independent accepted owner-commitment preimage, kept in private staging.
-    // These fixtures are data, not a qualified host authority or extractor.
     let mut preimage = Zeroizing::new(Vec::with_capacity(state_bytes.len() + 64));
     preimage.extend_from_slice(b"PiglorOS.Community.OwnerPlaintext.v1\0");
     preimage.extend_from_slice(&0_u16.to_be_bytes());

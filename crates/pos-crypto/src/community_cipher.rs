@@ -1,20 +1,9 @@
-//! Bounded ADR-128 AES-256-GCM-SIV primitive, not a qualified artifact owner.
-//!
-//! The owner supplies already staged OS-random key material, admits its exact
-//! operation/purpose identity and budget, and validates COH1/schema/current
-//! authority before any use or release. This module authenticates bytes; it
-//! cannot establish those facts, install a key vault or issue a guest permit.
-//! The qualified owner must also enforce the accepted CPU/native profile and
-//! inventory actual primitive copies. Zeroizing owned buffers is not proof of
-//! physical memory sanitization or completed owner qualification.
-
 use aes_gcm_siv::{AeadInOut, Aes256GcmSiv, KeyInit};
 use pos_core::Hash;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
 pub use pos_core::community_lifecycle::MAX_COMMUNITY_ENVELOPE_PLAINTEXT_BYTES_V1;
-/// Maximum primitive encryptions per staged operation/purpose key.
 pub const MAX_COMMUNITY_KEY_ENCRYPTIONS_V1: u32 = 65_536;
 const TAG_BYTES: usize = 16;
 
@@ -27,58 +16,39 @@ type SealPrimitive = fn(
     &mut [u8],
 ) -> std::result::Result<[u8; TAG_BYTES], aes_gcm_siv::Error>;
 
-/// Closed primitive errors; none contains key, identity or guest bytes.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum CommunityCipherErrorV1 {
-    /// A staged key must admit 1..65536 encryptions under its owner's policy.
     #[error("invalid community encryption budget")]
     InvalidBudget,
-    /// Input exceeds 3 MiB or ciphertext omits its 16-byte tag.
     #[error("community envelope bounds exceeded")]
     BoundsExceeded,
-    /// Retained, sealed, exhausted or faulted keys cannot encrypt again.
     #[error("community encryption is closed")]
     EncryptionClosed,
-    /// Fresh OS entropy was unavailable; further encryption is closed.
     #[error("community encryption entropy unavailable")]
     EntropyUnavailable,
-    /// The primitive refused encryption; further encryption is closed.
     #[error("community encryption failed")]
     EncryptionFailed,
-    /// No staged plaintext is returned after authentication failure.
     #[error("community envelope authentication failed")]
     AuthenticationFailed,
 }
 
-/// Unqualified AEAD parts, to be framed in the owner's exact COE1 record.
-///
-/// Deliberately has no `Debug`, `Clone`, Serde or plaintext representation.
 pub struct CommunityCiphertextV1 {
     nonce: [u8; 12],
     ciphertext_and_tag: Zeroizing<Vec<u8>>,
 }
 
 impl CommunityCiphertextV1 {
-    /// Borrow the fresh OS-selected nonce.
     #[must_use]
     pub const fn nonce(&self) -> &[u8; 12] {
         &self.nonce
     }
 
-    /// Borrow encrypted bytes followed by the exact 16-byte authentication tag.
     #[must_use]
     pub fn ciphertext_and_tag(&self) -> &[u8] {
         &self.ciphertext_and_tag
     }
 }
 
-/// Non-cloneable primitive material, with no private-byte getter or reset API.
-///
-/// This is not the qualified material handle. Constructing it proves neither
-/// native custody nor current permission. A qualified owner only admits staged
-/// material for its original creation intent; retained material is decryption
-/// only, including after restarting that owner. Lower limits require the
-/// owner's identity-bound admitted policy, never a guest-selected override.
 pub struct CommunityArtifactCipherV1 {
     material: Box<Zeroizing<[u8; 32]>>,
     material_digest: Hash,
@@ -86,11 +56,6 @@ pub struct CommunityArtifactCipherV1 {
 }
 
 impl CommunityArtifactCipherV1 {
-    /// Move staged material into a bounded, unqualified encryption primitive.
-    ///
-    /// The actual owner creates and persists fresh material under its native
-    /// intent/custody protocol before constructing an executable context.
-    ///
     /// # Errors
     /// Rejects a zero budget or one above the accepted 65536-call ceiling.
     pub fn from_staged_material(
@@ -105,7 +70,6 @@ impl CommunityArtifactCipherV1 {
         Ok(cipher)
     }
 
-    /// Move retained material into a permanently decryption-only primitive.
     #[must_use]
     pub fn from_retained_material(material: Box<Zeroizing<[u8; 32]>>) -> Self {
         let material_digest = crate::key_roles::key_material_digest(&material);
@@ -116,28 +80,20 @@ impl CommunityArtifactCipherV1 {
         }
     }
 
-    /// Return the unchanged cross-role/epoch reuse fingerprint.
     #[must_use]
     pub const fn material_digest(&self) -> Hash {
         self.material_digest
     }
 
-    /// Return remaining primitive calls, not an authorization grant.
     #[must_use]
     pub const fn remaining_encryptions(&self) -> u32 {
         self.remaining_encryptions
     }
 
-    /// Irreversibly close new encryption when the owner seals/terminates.
     pub const fn close_encryption(&mut self) {
         self.remaining_encryptions = 0;
     }
 
-    /// Encrypt a bounded record using a fresh OS nonce and 32-byte context AAD.
-    ///
-    /// The owner computes AAD from exact canonical COH1. This primitive does
-    /// not authenticate a caller-supplied header, schema, role or authority.
-    ///
     /// # Errors
     /// Rejects closed keys and oversized input before copying plaintext.
     /// Entropy/primitive failure closes further encryption and returns no
@@ -150,11 +106,6 @@ impl CommunityArtifactCipherV1 {
         self.seal_with(plaintext, associated_data, getrandom::fill, aes_seal)
     }
 
-    /// Authenticate into private zeroizing staging, including for retained keys.
-    ///
-    /// The owner must still validate its exact record/schema/current authority
-    /// before publishing or delivering this staging to any consumer.
-    ///
     /// # Errors
     /// Rejects short/oversized ciphertext or authentication failure. No bytes
     /// from a failed decryption escape its zeroizing allocation.

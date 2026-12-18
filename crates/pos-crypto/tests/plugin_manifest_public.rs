@@ -1,15 +1,3 @@
-//! ADR-061 revision 3 PMF1 V1 projection tests at the public seams.
-//!
-//! Every PMF1 here is encoded with `ciborium` and digested by this file's own
-//! BLAKE3 and SHA-256 helpers, then published in an OCI release closure that
-//! `pos_plugin_release::verify_oci_closure_v1` verifies. The only route to a
-//! `ValidatedPluginManifestProjectionV1` is `from_verified_bundle`. The
-//! independently generated golden closure is exercised by
-//! `plugin_release_query_public.rs` and, with its Ed25519 signature, by the
-//! encoder and signature-verification tests at the end of this file. Those
-//! compare the encoder with the independent `Release` builder and the Python
-//! generator, never with itself.
-
 use std::collections::BTreeMap;
 
 use pos_core::OwnerIdV1;
@@ -56,7 +44,6 @@ const CONFIGURATION_SCHEMA: &[u8] = br#"{"$id":"configuration"}"#;
 const PROVENANCE_BYTES: &[u8] = b"in-toto provenance";
 const SBOM_BYTES: &[u8] = b"spdx sbom";
 const LICENCE_BYTES: &[u8] = b"licence text";
-/// Budget members with one-, two-, four-, and eight-byte CBOR heads.
 const DEFAULT_BUDGET: [u64; 8] = [65_536, 1 << 40, 256, 24, 4_096, 4_096, 24, 256];
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -109,7 +96,6 @@ impl Role {
     }
 }
 
-/// One non-`pmf1` OCI layer.
 #[derive(Clone)]
 struct Member {
     role: Role,
@@ -125,7 +111,6 @@ impl Member {
     }
 }
 
-/// A PMF1 as 28 separately encoded fields plus its closure members.
 #[derive(Clone)]
 struct Release {
     fields: Vec<Vec<u8>>,
@@ -133,8 +118,6 @@ struct Release {
 }
 
 impl Release {
-    /// A complete valid release: `plugin-a` by `publisher`, epoch 1, valid
-    /// for UTC seconds 40..60.
     fn new() -> BoxResult<Self> {
         let fields = default_fields()
             .iter()
@@ -160,28 +143,24 @@ impl Release {
         Ok(release)
     }
 
-    /// A default release with one field replaced and not resealed.
     fn with(ordinal: usize, value: &Value) -> BoxResult<Self> {
         let mut release = Self::new()?;
         release.fields[ordinal] = encode(value)?;
         Ok(release)
     }
 
-    /// A default release with one field replaced by raw bytes.
     fn with_raw(ordinal: usize, raw: &[u8]) -> BoxResult<Self> {
         let mut release = Self::new()?;
         raw.clone_into(&mut release.fields[ordinal]);
         Ok(release)
     }
 
-    /// A default release with one field replaced, then resealed.
     fn sealed_with(ordinal: usize, value: &Value) -> BoxResult<Self> {
         let mut release = Self::with(ordinal, value)?;
         release.seal()?;
         Ok(release)
     }
 
-    /// Recompute fields 25 and 27 from fields 0-24, 9, and 10.
     fn seal(&mut self) -> TestResult {
         let mut unsigned = vec![0x98, 0x19];
         unsigned.extend(self.fields[..25].concat());
@@ -246,7 +225,6 @@ fn oci_digest(bytes: &[u8]) -> String {
     digest
 }
 
-/// `BLAKE3(domain || u64be(len) || bytes)`.
 fn domain_digest(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
@@ -265,7 +243,6 @@ fn descriptor_blake3(field: &[u8]) -> BoxResult<[u8; 32]> {
     Ok(digest.as_slice().try_into()?)
 }
 
-/// `[media_type, byte_length, blake3_digest32, sha256_32]` for `bytes`.
 fn descriptor(role: Role, bytes: &[u8]) -> Value {
     artifact(
         role.media_type(),
@@ -367,7 +344,6 @@ fn default_fields() -> Vec<Value> {
     ]
 }
 
-/// Publish `pmf1` and `members` in ADR-102 layer order and verify the closure.
 fn closure(pmf1: Vec<u8>, members: &[Member]) -> BoxResult<Bundle> {
     let mut ordered = members
         .iter()
@@ -415,7 +391,6 @@ fn project_bytes(pmf1: Vec<u8>, members: &[Member]) -> BoxResult<Projection> {
     Ok(projection)
 }
 
-/// The index into the PMF1-derived member list of one member.
 fn closure_index(members: &[Member], role: Role, document: &[u8]) -> BoxResult<usize> {
     let mut ordered = members
         .iter()
@@ -455,15 +430,12 @@ fn accepted(release: &Release) -> TestResult {
     Ok(())
 }
 
-/// `count` distinct sorted ID-grammar texts of `width` bytes.
 fn ids(count: usize, width: usize) -> Vec<Value> {
     (0..count)
         .map(|index| text(&format!("{index:0width$}")))
         .collect()
 }
 
-/// Evidence over `root()` (`plugin-a` granted to `publisher`, epoch 1) and
-/// one PRV1 whose entries take effect at Tick 5, evaluated at UTC 50.
 fn evidence(
     keys: Vec<Value>,
     artifacts: Vec<Value>,
@@ -492,7 +464,6 @@ fn authorize(
         .map(|fact| fact.resolved_public_key()))
 }
 
-/// Project raw PMF1 bytes published with the default closure members.
 fn project_raw(pmf1: Vec<u8>) -> BoxResult<Projection> {
     project_bytes(pmf1, &Release::new()?.members)
 }
@@ -531,8 +502,6 @@ fn every_descriptor_and_dependency_digest_is_revocable() -> TestResult {
     Ok(())
 }
 
-/// The projection's `pmf1_digest` is the unkeyed BLAKE3-256 of the complete
-/// PMF1 bytes, recomputed independently for two different releases.
 #[test]
 fn the_projection_pmf1_digest_is_the_blake3_of_the_complete_pmf1() -> TestResult {
     for release in [
@@ -655,7 +624,6 @@ fn manifest_interval_is_half_open_at_the_evidence_second() -> TestResult {
     Ok(())
 }
 
-/// A PRV1 revocation of the default publisher key, effective at Tick 5.
 fn key() -> Vec<Value> {
     vec![list(vec![
         text("publisher"),
@@ -971,7 +939,6 @@ fn required_feature_ids_are_bounded_strictly_increasing_ids() -> TestResult {
     Ok(())
 }
 
-/// A descriptor of `role`'s media type with explicit size and digests.
 fn fake(role: Role, byte_length: u64) -> Value {
     artifact(role.media_type(), unsigned(byte_length), [1; 32], [2; 32])
 }
@@ -1032,7 +999,6 @@ fn a_component_at_the_32_mib_blob_cap_projects() -> TestResult {
     accepted(&release)
 }
 
-/// A schema descriptor with explicit members around an artifact.
 fn schema_with(id: u64, version: u64, artifact: Value, max_bytes: u64) -> Value {
     list(vec![
         unsigned(id),
@@ -1052,7 +1018,6 @@ fn schema_descriptors_bound_ids_versions_artifacts_and_sizes() -> TestResult {
     ] {
         accepted(&Release::sealed_with(11, &list(vec![valid]))?)?;
     }
-    // The fabricated SHA-256 sorts before both real schema digests.
     let at_cap = schema_with(1, 1, fake(Role::Schema, 1_048_576), 1);
     expect(&Release::with(11, &list(vec![at_cap]))?, mismatch(2))?;
     let above_cap = schema_with(1, 1, fake(Role::Schema, 1_048_577), 1);
@@ -1120,7 +1085,6 @@ fn state_and_configuration_schemas_have_exact_shapes() -> TestResult {
 
 const CAPABILITY: [&str; 5] = ["kv", "read", "state/*", "purpose", "plugin"];
 
-/// A capability descriptor with explicit members.
 fn capability_with(texts: [&str; 5], required: Value, limits: [u64; 3]) -> Value {
     let mut members = texts.into_iter().map(text).collect::<Vec<_>>();
     members.push(required);
@@ -1128,7 +1092,6 @@ fn capability_with(texts: [&str; 5], required: Value, limits: [u64; 3]) -> Value
     list(members)
 }
 
-/// `CAPABILITY` with member `index` replaced by `value`.
 fn capability_text(index: usize, value: &str) -> Value {
     let mut texts = CAPABILITY;
     texts[index] = value;
@@ -1278,7 +1241,6 @@ fn pmf1_v1_declares_no_migration() -> TestResult {
     Ok(())
 }
 
-/// The default dependency with member `index` replaced by `value`.
 fn dependency_with(index: usize, value: Value) -> Value {
     let mut changed = dependency("dep", DEPENDENCY_RELEASE);
     if let Value::Array(members) = &mut changed {
@@ -1358,7 +1320,6 @@ fn dependencies_are_bounded_and_unique_by_dependency_id() -> TestResult {
     Ok(())
 }
 
-/// A field 20 value describing `licences` in the given order.
 fn licence_list(licences: &[Vec<u8>]) -> Value {
     let descriptors = licences
         .iter()
@@ -1405,7 +1366,6 @@ fn publisher_owner_is_one_to_128_bytes() -> TestResult {
     Ok(())
 }
 
-/// A default release with fields 22 and 23 replaced.
 fn interval(not_before: i64, not_after: i64) -> BoxResult<Release> {
     let mut release = Release::with(22, &signed(not_before))?;
     release.fields[23] = encode(&signed(not_after))?;
@@ -1571,7 +1531,6 @@ fn a_changed_or_duplicated_descriptor_breaks_closure_equality() -> TestResult {
     Ok(())
 }
 
-/// A descriptor whose BLAKE3 value uses the reserved migration-fixture domain.
 fn wrong_blake3(role: Role, blob: &[u8]) -> Value {
     artifact(
         role.media_type(),
@@ -1671,7 +1630,6 @@ fn inner_digest_mismatches_follow_pmf1_field_order_not_layer_order() -> TestResu
     expect(&release, digest_mismatch(11))
 }
 
-/// The verified OCI closure of the independently generated golden release.
 fn golden_bundle() -> BoxResult<VerifiedReleaseBundleV1> {
     let manifest = GOLDEN_OCI_MANIFEST.as_bytes().to_vec();
     let size = u64::try_from(manifest.len())?;
@@ -1687,7 +1645,6 @@ fn golden_digest(hex: &str) -> BoxResult<[u8; 32]> {
     Ok(hex_bytes(hex)?.as_slice().try_into()?)
 }
 
-/// Authorize `projection` (`alpha/plugin`, epoch 9) with one revoked digest.
 fn authorize_with_revoked(
     ptr1: &[u8],
     projection: &ValidatedPluginManifestProjectionV1,
@@ -1737,7 +1694,6 @@ fn independent_golden_closure_projects_and_binds_its_digests() -> TestResult {
     Ok(())
 }
 
-/// The projected form of `capability_with(texts, required, limits)`.
 fn projected_capability(
     texts: [&str; 5],
     required: bool,
@@ -1756,7 +1712,6 @@ fn projected_capability(
     }
 }
 
-/// The projected form of `budget(members)`.
 const fn projected_budget(members: [u64; 8]) -> DeterministicBudgetV1 {
     DeterministicBudgetV1 {
         memory_bytes: members[0],
@@ -1905,7 +1860,6 @@ fn exported_bounds_and_id_grammar_are_the_codec_rules() -> TestResult {
     Ok(())
 }
 
-/// The eight members of `budget` in field 15 order.
 const fn budget_members(budget: DeterministicBudgetV1) -> [u64; 8] {
     [
         budget.memory_bytes,
@@ -1918,8 +1872,6 @@ const fn budget_members(budget: DeterministicBudgetV1) -> [u64; 8] {
         budget.log_bytes,
     ]
 }
-
-// --- PMF1 V1 encoder -------------------------------------------------------
 
 type Draft<'a> = PluginReleaseDraftV1<'a>;
 type Encoded = Result<Vec<u8>, PluginManifestErrorV1>;
@@ -1984,7 +1936,6 @@ fn dependency_input(id: &str) -> PluginDependencyInputV1 {
     }
 }
 
-/// The draft of the independent builder's default release (`Release::new`).
 fn default_draft<'a>() -> BoxResult<Draft<'a>> {
     Ok(PluginReleaseDraftV1 {
         plugin_id: "plugin-a".to_owned(),
@@ -2182,7 +2133,6 @@ fn encoded_release_decodes_projects_and_binds_the_draft() -> TestResult {
     Ok(())
 }
 
-/// Assert that `change` makes the encoder fail exactly as the decoder would.
 fn rejected(change: impl FnOnce(&mut Draft<'_>), error: PluginManifestErrorV1) -> TestResult {
     let mut draft = default_draft()?;
     change(&mut draft);
@@ -2190,7 +2140,6 @@ fn rejected(change: impl FnOnce(&mut Draft<'_>), error: PluginManifestErrorV1) -
     Ok(())
 }
 
-/// Assert that `change` leaves a draft the encoder accepts.
 fn accepted_draft(change: impl FnOnce(&mut Draft<'_>)) -> TestResult {
     let mut draft = default_draft()?;
     change(&mut draft);
@@ -2395,8 +2344,6 @@ fn encoder_bounds_collections_texts_and_artifact_sizes_exactly() -> TestResult {
     Ok(())
 }
 
-// --- Independent golden signing vectors ------------------------------------
-
 fn golden_signature() -> BoxResult<[u8; 64]> {
     hex_bytes(GOLDEN_SIGNATURE_HEX)?
         .try_into()
@@ -2419,7 +2366,6 @@ fn golden_capability(
     capability
 }
 
-/// The golden draft with licences in the given order, over `blobs`.
 fn golden_draft<'a>(
     blobs: &'a BTreeMap<&'static str, Vec<u8>>,
     licences: [&str; 2],
@@ -2511,7 +2457,6 @@ fn the_golden_signature_is_the_adr_065_message_signed_by_the_golden_key() -> Tes
     Ok(())
 }
 
-/// Evidence granting `plugin` to `publisher` under exactly `epoch` and `key`.
 fn trust_for(plugin: &str, epoch: u64, key: [u8; 32]) -> BoxResult<VerifiedPluginTrustEvidenceV1> {
     let publishers = vec![publisher_entry("publisher", epoch, key)];
     let fields = root_fields(1, None, publishers, vec![grant(plugin, "publisher")]);
@@ -2550,9 +2495,6 @@ fn the_golden_release_signature_verifies_under_its_resolved_key() -> TestResult 
     Ok(())
 }
 
-// --- Release-signature verification ----------------------------------------
-
-/// The ADR-065 preimage written out byte by byte from the ADR text.
 fn role_message(owner: &str, role: u8, epoch: u64, payload: &[u8]) -> BoxResult<Vec<u8>> {
     let mut message = b"pigloros/role-signature/v1".to_vec();
     message.extend_from_slice(&u32::try_from(owner.len())?.to_be_bytes());
@@ -2563,13 +2505,11 @@ fn role_message(owner: &str, role: u8, epoch: u64, payload: &[u8]) -> BoxResult<
     Ok(message)
 }
 
-/// An Ed25519 signature by the key whose seed is `[seed; 32]`.
 fn ed25519(seed: u8, message: &[u8]) -> [u8; 64] {
     SigningKey::from_bytes(&[seed; 32]).sign(message).to_bytes()
 }
 
 impl Release {
-    /// This release with field 26 set to `[1, 3, epoch, signature]`.
     fn signed_as(&self, epoch: u64, signature: &[u8]) -> BoxResult<Self> {
         let mut release = self.clone();
         let field = list(vec![
@@ -2582,7 +2522,6 @@ impl Release {
         Ok(release)
     }
 
-    /// This release honestly signed by the publisher key at `epoch`.
     fn honest(&self, epoch: u64) -> BoxResult<Self> {
         let payload = self.release_digest()?;
         let message = role_message("publisher", 3, epoch, &payload)?;
@@ -2590,7 +2529,6 @@ impl Release {
     }
 }
 
-/// Verify `release` under a fact resolved for that same release.
 fn verify_own(
     release: &Release,
     evidence: &VerifiedPluginTrustEvidenceV1,
@@ -2600,7 +2538,6 @@ fn verify_own(
     Ok(verify_plugin_release_signature_v1(&bundle, &fact))
 }
 
-/// Verify `release` under a fact resolved for `authorized`.
 fn verify_against(
     release: &Release,
     authorized: &Release,
@@ -2663,12 +2600,10 @@ fn the_signature_claim_decodes_from_the_closure_alone() -> TestResult {
     assert_eq!(claim.owner(), OwnerIdV1::new("publisher")?);
     assert_eq!(claim.epoch(), 5);
     assert_eq!(claim.signature(), signature);
-    // A claim is not a verification: a wrong signature still decodes.
     let wrong = unsigned.with_signature(5, [0; 64])?;
     let wrong_claim =
         decode_plugin_release_signature_claim_v1(&closure(wrong, &release.members)??)?;
     assert_eq!(wrong_claim.signature(), [0; 64]);
-    // A tampered release digest (the last byte of field 27) is a decode error.
     let mut tampered = pmf1;
     let last = tampered.len() - 1;
     tampered[last] ^= 1;
@@ -2744,7 +2679,6 @@ fn any_change_to_the_signed_message_fails_verification() -> TestResult {
     Ok(())
 }
 
-/// The content of byte-string field `ordinal` of `release`.
 fn byte_string_field(release: &Release, ordinal: usize) -> BoxResult<Vec<u8>> {
     let value: Value = ciborium::from_reader(release.fields[ordinal].as_slice())?;
     Ok(value.as_bytes().ok_or("not a byte string")?.clone())

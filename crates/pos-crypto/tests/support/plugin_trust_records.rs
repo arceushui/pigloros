@@ -1,8 +1,3 @@
-// Shared PTR1/PRV1 record builders for the plugin trust integration tests.
-//
-// `tests/plugin_trust_public.rs` and `tests/plugin_release_query_public.rs`
-// textually `include!` this file so both targets build records the same way
-// without a crate-visible fixture API. It is not a test target itself.
 use ciborium::value::Value;
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -20,7 +15,6 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
 
-/// ADR-103 root key ID, recomputed independently of the crate internals.
 fn root_key_id(public: [u8; 32]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"pigloros/plugin-root-key-id/v1\0");
@@ -42,7 +36,6 @@ fn encode(value: &Value) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(encoded)
 }
 
-/// Sign the exact 11-field unsigned prefix and append the signature array.
 fn signed_record(
     mut fields: Vec<Value>,
     domain: &[u8],
@@ -82,7 +75,6 @@ fn grant(plugin_id: &str, owner: &str) -> Value {
     ])
 }
 
-/// PTR1 fields 0-10 for scope `scope`, valid for UTC seconds 0..100.
 fn root_fields(
     version: u64,
     previous: Option<[u8; 32]>,
@@ -108,7 +100,6 @@ fn root_fields(
     ]
 }
 
-/// A PTR1 granting `plugin-a` to `publisher`, epoch 1.
 fn root(version: u64, previous: Option<[u8; 32]>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     signed_record(
         root_fields(
@@ -122,7 +113,6 @@ fn root(version: u64, previous: Option<[u8; 32]>) -> Result<Vec<u8>, Box<dyn std
     )
 }
 
-/// PRV1 fields 0-10 for scope `scope`, valid for UTC seconds 0..100.
 fn revocation_fields(
     root_digest: [u8; 32],
     epoch: u64,
@@ -146,7 +136,6 @@ fn revocation_fields(
     ]
 }
 
-/// An empty PRV1 with effective Tick 5.
 fn revocation(
     root_digest: [u8; 32],
     epoch: u64,

@@ -1,21 +1,10 @@
-//! Shared strict deterministic CBOR reader (ADR-103 profile, ADR-061 PMF1 V1).
-//!
-//! Every reader accepts only definite-length, shortest-form items. Callers
-//! map failures onto their own closed error through `StrictCborError`; a
-//! reader reports each failure at the record field ordinal last selected with
-//! `Reader::at`, so records without per-field errors simply ignore it.
-
 use std::marker::PhantomData;
 
-/// Maps one reader failure at a record field onto a caller's closed error.
 pub trait StrictCborError {
-    /// A truncated, non-shortest, indefinite, or wrongly typed item.
     fn invalid_encoding(ordinal: u8) -> Self;
-    /// A collection count or text length above its maximum.
     fn bounds_exceeded(ordinal: u8) -> Self;
 }
 
-/// A strict reader over one complete canonical record.
 pub struct Reader<'a, E> {
     bytes: &'a [u8],
     offset: usize,
@@ -24,7 +13,6 @@ pub struct Reader<'a, E> {
 }
 
 impl<'a, E: StrictCborError> Reader<'a, E> {
-    /// A reader over `bytes`, reporting failures at ordinal 0.
     #[must_use]
     pub const fn new(bytes: &'a [u8]) -> Self {
         Self {
@@ -35,30 +23,25 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         }
     }
 
-    /// Report later failures at record field `ordinal`.
     pub const fn at(&mut self, ordinal: u8) {
         self.ordinal = ordinal;
     }
 
-    /// The record field ordinal that failures are reported at.
     #[must_use]
     pub const fn ordinal(&self) -> u8 {
         self.ordinal
     }
 
-    /// The number of bytes consumed so far.
     #[must_use]
     pub const fn offset(&self) -> usize {
         self.offset
     }
 
-    /// The invalid-encoding error at the current ordinal.
     #[must_use]
     pub fn invalid(&self) -> E {
         E::invalid_encoding(self.ordinal)
     }
 
-    /// The bounds-exceeded error at the current ordinal.
     #[must_use]
     pub fn exceeded(&self) -> E {
         E::bounds_exceeded(self.ordinal)
@@ -82,8 +65,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         Ok(bytes)
     }
 
-    /// Read one shortest-form item head as `(major type, argument)`.
-    ///
     /// # Errors
     /// Returns the invalid-encoding error for a truncated head, a reserved or
     /// indefinite additional-information value, or an argument that is not in
@@ -115,8 +96,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
             .ok_or_else(|| self.exceeded())
     }
 
-    /// Read a definite array header whose count is at most `max`.
-    ///
     /// # Errors
     /// Returns the invalid-encoding error for an item that is not a definite
     /// array, and the bounds error for a count above `max`.
@@ -128,8 +107,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         self.bounded(count, max)
     }
 
-    /// Read a definite array header with exactly `members` members.
-    ///
     /// # Errors
     /// Returns the invalid-encoding error for an item that is not a definite
     /// array of exactly `members` members.
@@ -141,8 +118,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         }
     }
 
-    /// Read an unsigned integer.
-    ///
     /// # Errors
     /// Returns the invalid-encoding error for an item that is not an unsigned
     /// integer.
@@ -154,8 +129,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         Ok(value)
     }
 
-    /// Read a signed integer that fits `i64`.
-    ///
     /// # Errors
     /// Returns the invalid-encoding error for an item that is not an integer
     /// or does not fit `i64`.
@@ -170,8 +143,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         }
     }
 
-    /// Read valid UTF-8 text of at most `max` bytes.
-    ///
     /// # Errors
     /// Returns the invalid-encoding error for an item that is not text, a
     /// truncated body or invalid UTF-8, and the bounds error for a length
@@ -185,11 +156,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         std::str::from_utf8(self.take(length)?).map_err(|_| self.invalid())
     }
 
-    /// Read text and report whether it is exactly `expected`.
-    ///
-    /// A different length is a different value: it is never a bound failure
-    /// and the bytes are not read.
-    ///
     /// # Errors
     /// Returns the invalid-encoding error for an item that is not text, or a
     /// body that is cut short.
@@ -204,8 +170,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         Ok(self.take(expected.len())? == expected.as_bytes())
     }
 
-    /// Read a byte string of at most `max` bytes.
-    ///
     /// # Errors
     /// Returns the invalid-encoding error for an item that is not a byte
     /// string or a body that is cut short, and the bounds error for a length
@@ -219,8 +183,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         self.take(length)
     }
 
-    /// Read a byte string of exactly `N` bytes.
-    ///
     /// # Errors
     /// Returns the invalid-encoding error for an item that is not a byte
     /// string of exactly `N` bytes.
@@ -232,15 +194,12 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         self.fixed()
     }
 
-    /// Consume a CBOR `null` when it is the next item.
     pub fn null(&mut self) -> bool {
         let null = self.bytes.get(self.offset) == Some(&0xf6);
         self.offset += usize::from(null);
         null
     }
 
-    /// Read CBOR `null` or a byte string of exactly `N` bytes.
-    ///
     /// # Errors
     /// As [`Self::bytes`], when the item is not `null`.
     pub fn optional_bytes<const N: usize>(&mut self) -> Result<Option<[u8; N]>, E> {
@@ -251,8 +210,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         }
     }
 
-    /// Read CBOR `false` (`0xf4`) or `true` (`0xf5`).
-    ///
     /// # Errors
     /// Returns the invalid-encoding error for an item that is neither `false`
     /// nor `true`.
@@ -269,9 +226,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
             .map(|bytes| std::array::from_fn(|index| bytes[index]))
     }
 
-    /// Read a half, single or double precision float in the shortest of the
-    /// three that holds its value bit for bit.
-    ///
     /// # Errors
     /// Returns the invalid-encoding error for an item that is not a float, a
     /// truncated argument, or a float that a narrower precision holds.
@@ -296,8 +250,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
         })
     }
 
-    /// Require that every byte was consumed.
-    ///
     /// # Errors
     /// Returns the invalid-encoding error when bytes remain after the last
     /// item.
@@ -310,12 +262,6 @@ impl<'a, E: StrictCborError> Reader<'a, E> {
     }
 }
 
-/// The binary64 value of half-precision `bits` with a finite exponent.
-///
-/// An all-ones exponent (an infinity or a NaN) decodes as the finite value
-/// `(1024 + fraction) * 2^6`, at least 65,536. No half holds that value, so the
-/// shortest-form check in [`Reader::float`] refuses it, as it refuses every
-/// infinity and NaN.
 fn half(bits: u16) -> f64 {
     let fraction = f64::from(bits & 0x3ff);
     let exponent = i32::from((bits >> 10) & 0x1f);
@@ -331,17 +277,8 @@ fn half(bits: u16) -> f64 {
     }
 }
 
-/// The 52 fraction bits of an IEEE 754 binary64 value.
 const DOUBLE_FRACTION: u64 = (1 << 52) - 1;
 
-/// The bits of the binary64 value `double` in the narrower IEEE 754 format with
-/// `exponent_bits` and `fraction_bits`, or `None` when that format cannot hold
-/// the value bit for bit.
-///
-/// A normal binary64 value narrows to a normal value when its exponent fits
-/// and its dropped fraction bits are zero, or to a subnormal value when the
-/// shifted-out significand bits are zero. Zero keeps its sign. Infinities,
-/// NaNs and binary64 subnormals never narrow.
 fn narrowed(double: u64, exponent_bits: u64, fraction_bits: u64) -> Option<u64> {
     let bias = (1 << (exponent_bits - 1)) - 1;
     let exponent = (double >> 52) & 0x7ff;
@@ -366,11 +303,6 @@ fn narrowed(double: u64, exponent_bits: u64, fraction_bits: u64) -> Option<u64> 
     })
 }
 
-/// The initial byte, argument width and argument of the shortest of half,
-/// single or double precision that holds `value` bit for bit.
-///
-/// [`Reader::float`] accepts only this form, and the subject CBOR writer
-/// produces it.
 pub(crate) fn shortest_float(value: f64) -> (u8, usize, u64) {
     let bits = value.to_bits();
     narrowed(bits, 5, 10)
