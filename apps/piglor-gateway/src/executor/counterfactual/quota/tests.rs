@@ -590,7 +590,10 @@ fn a_huge_ceiling_never_overflows() {
     ledger.restore_corrupt(Ulid::from(1_u128));
     ledger.restore_stray(Ulid::from(STRAY_BASE));
     assert_eq!(ledger.check_host_ceiling(), Ok(()));
-    let half = CounterfactualQuotaV1::new(limits(2, 3, usize::MAX / 2 + 1));
+    let mut half = CounterfactualQuotaV1::new(limits(2, 3, usize::MAX / 2 + 1));
+    assert_eq!(half.check_host_ceiling(), Ok(()));
+    half.restore_corrupt(Ulid::from(1_u128));
+    half.restore_stray(Ulid::from(STRAY_BASE));
     assert_eq!(half.check_host_ceiling(), Ok(()));
 }
 

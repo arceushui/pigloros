@@ -283,8 +283,10 @@ impl CounterfactualQuotaV1 {
     }
 
     fn check_host_ceiling(&self) -> Result<(), QuotaRefusalV1> {
-        let claims = self.claims.len() + self.corrupt.len();
-        let used = claims
+        let used = self
+            .claims
+            .len()
+            .saturating_add(self.corrupt.len())
             .saturating_add(1)
             .saturating_mul(2)
             .saturating_add(self.stray.len());
