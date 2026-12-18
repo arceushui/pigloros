@@ -1,0 +1,128 @@
+name: non-interference-qemu
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/non-interference-qemu.yml
+      - deploy/nixos/flake.nix
+      - deploy/nixos/flake.lock
+      - deploy/nixos/modules/mountfsd-activation.nix
+      - deploy/nixos/dev-trust/**
+      - deploy/nixos/non-interference/**
+      - deploy/sysctl.d/**
+      - Cargo.lock
+      - Cargo.toml
+      - apps/pos-experiment/**
+      - apps/pos-sandboxd/**
+      - crates/pos-conformance/**
+      - crates/pos-core/**
+      - crates/pos-crypto/**
+      - crates/pos-plugin-supervisor/**
+      - crates/pos-reference/**
+      - crates/pos-runtime/**
+      - crates/pos-state/**
+      - crates/pos-store/**
+      - fixtures/conformance/non-interference/**
+      - scripts/qemu-non-interference.sh
+      - scripts/check_non_interference_qemu.py
+      - scripts/test_check_non_interference_qemu.py
+      - scripts/install-pinned-nix.sh
+      - scripts/qemu-kernel-cache.sh
+      - scripts/qemu_qmp_query_kvm.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: non-interference-qemu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the non-interference QEMU checker
+        run: python scripts/test_check_non_interference_qemu.py
+
+  evidence:
+    name: evidence (${{ matrix.architecture }})
+    needs: policy
+    if: ${{ github.event_name == 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: x86_64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      EVIDENCE_ARCHITECTURE: ${{ matrix.architecture }}
+      EVIDENCE_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reclaim unused SDK headroom
+        if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          ci_root_device="$(stat -c '%d' -- /)"
+          for ci_sdk_path in /usr/local/lib/android/sdk /usr/share/dotnet/sdk; do
+            if [[ ! -e "${ci_sdk_path}" && ! -L "${ci_sdk_path}" ]]; then
+              continue
+            fi
+            test -d "${ci_sdk_path}"
+            test ! -L "${ci_sdk_path}"
+            test "$(readlink -e -- "${ci_sdk_path}")" = "${ci_sdk_path}"
+            test "$(stat -c '%d' -- "${ci_sdk_path}")" = "${ci_root_device}"
+            sudo rm -rf --one-file-system -- "${ci_sdk_path}"
+          done
+      - name: Install the hash-pinned Nix release
+        run: bash scripts/install-pinned-nix.sh
+      - name: Fetch the signed kernel built on main
+        id: kernel-cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! bash scripts/qemu-kernel-cache.sh fetch "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/qemu-kernel-cache" >>"${GITHUB_OUTPUT}"; then
+            echo '::warning::qemu-kernel-cache fetch failed: building the kernel from source.'
+            echo 'hit=false' >>"${GITHUB_OUTPUT}"
+          fi
+      - name: Import the signed kernel
+        if: ${{ steps.kernel-cache.outputs.hit == 'true' }}
+        run: |
+          if ! bash scripts/qemu-kernel-cache.sh import "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/qemu-kernel-cache"; then
+            echo '::warning::qemu-kernel-cache refused: building the kernel from source.'
+          fi
+      - name: Build the pinned guest and record its store identities
+        run: bash scripts/qemu-non-interference.sh build "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/non-interference-qemu"
+      - name: Boot the guest under QEMU TCG without network
+        run: bash scripts/qemu-non-interference.sh boot "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/non-interference-qemu"
+      - name: Check the recorded evidence
+        run: >
+          python scripts/check_non_interference_qemu.py
+          --architecture "${EVIDENCE_ARCHITECTURE}"
+          "${RUNNER_TEMP}/non-interference-qemu"
+      - name: Hash every evidence file
+        run: bash scripts/qemu-non-interference.sh seal "${RUNNER_TEMP}/non-interference-qemu"
+      - name: Publish the hashed evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: non-interference-qemu-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/non-interference-qemu/
+          if-no-files-found: error
+          retention-days: 90
+      - name: Retain failed-run diagnostics, which are not evidence
+        if: ${{ !success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: non-interference-qemu-diagnostics-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/non-interference-qemu/
+          if-no-files-found: ignore
+          retention-days: 7

@@ -126,15 +126,18 @@ impl SystemdServiceLimits {
     /// The requested `TemporaryFileSystem` entries: the `/work` tmpfs sized by
     /// ELM1 `WorkBytes`, or none when that ceiling is zero.
     ///
-    /// A zero ceiling is a literal zero-capacity limit, and tmpfs reads
-    /// `size=0` as unbounded, so no writable mount is requested at all.
+    /// systemd mounts the tmpfs as root with `mode=0755` unless the options
+    /// name a mode, which leaves it read-only to the dynamic user; `mode=1777`
+    /// makes it writable to the adapter, the only unprivileged user in the
+    /// attempt's mount namespace. A zero ceiling is a literal zero-capacity limit, and tmpfs
+    /// reads `size=0` as unbounded, so no writable mount is requested at all.
     fn temporary_file_systems(&self) -> Vec<(String, String)> {
         if self.work_bytes == 0 {
             Vec::new()
         } else {
             vec![(
                 WORK_MOUNT_PATH.to_owned(),
-                format!("size={},nosuid,nodev,noexec", self.work_bytes),
+                format!("mode=1777,size={},nosuid,nodev,noexec", self.work_bytes),
             )]
         }
     }

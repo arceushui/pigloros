@@ -455,13 +455,14 @@ fn publish_non_interference_report_is_content_addressed_and_immutable() -> TestR
 mod linux_subject_dispatch {
     use std::collections::BTreeMap;
     use std::io::Cursor;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use pos_experiment::non_interference_harness::fixture_evidence::non_interference_fixture_executor_key_v1;
     use pos_experiment::non_interference_harness::{
         non_interference_air_gapped_fixture_v1, serve_air_gapped_subject_v1,
-        NonInterferenceLocalRequestV1, NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1,
-        NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1,
+        NonInterferenceLocalRequestV1, AIR_GAPPED_WORK_DIRECTORY_ENV_V1,
+        NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1, NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1,
+        NON_INTERFERENCE_REPORT_PUBLICATION_DIRECTORY_V1,
     };
     use pos_reference::verify_non_interference_execution_artifact_v1;
 
@@ -696,6 +697,7 @@ mod linux_subject_dispatch {
         let empty_out = std::process::Command::new(&subject_bin)
             .current_dir(work.path())
             .env_remove(pos_experiment::non_interference_harness::g_ops::G_OPS_WORKER_ENV_V1)
+            .env_remove(AIR_GAPPED_WORK_DIRECTORY_ENV_V1)
             .stdin(std::process::Stdio::null())
             .output()?;
         assert!(!empty_out.status.success());
@@ -712,8 +714,11 @@ mod linux_subject_dispatch {
             permitted_input: valid_fixture.permitted_input,
             unauthorized_value: valid_fixture.control_unauthorized_value,
         })?;
+        // Like a Sandbox Provider attempt, the subject starts in a directory it
+        // does not write to and works in the directory the variable names.
         let mut child = std::process::Command::new(&subject_bin)
-            .current_dir(work.path())
+            .current_dir("/")
+            .env(AIR_GAPPED_WORK_DIRECTORY_ENV_V1, work.path())
             .env(
                 pos_experiment::non_interference_harness::g_ops::G_OPS_WORKER_ENV_V1,
                 &worker,
@@ -729,6 +734,831 @@ mod linux_subject_dispatch {
         let ok_out = child.wait_with_output()?;
         assert!(ok_out.status.success());
         assert!(!ok_out.stdout.is_empty());
+        assert!(fs::read_dir(work.path())?.next().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn air_gapped_matrix_driver_produces_48_nia1_and_verified_192_nir1() -> TestResult {
+        use pos_experiment::non_interference_harness::sandbox_driver::{
+            extract_attempt_output_v1, run_air_gapped_matrix_v1, run_driver_cli_v1,
+        };
+        use pos_reference::provider_transport::guest::GuestExecution;
+
+        let work = tempfile::tempdir()?;
+        let out = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let fixtures_root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
+
+        let executor = InProcessDispatchExecutor {
+            work_root: work.path().to_path_buf(),
+            worker,
+            attempt_counter: 0,
+        };
+        let summary = run_air_gapped_matrix_v1(Box::new(executor), &fixtures_root, out.path())?;
+        assert_eq!(summary.air_gapped_nia1.len(), 48);
+        assert_eq!(summary.total_nia1_count, 192);
+        assert!(summary.nir1_all_equal);
+        assert!(out.path().join("summary.json").is_file());
+
+        // Exercise extract_attempt_output_v1 malformed frame error path.
+        let mut bad_exec =
+            GuestExecution::from_frames_for_test(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(
+            extract_attempt_output_v1(&mut bad_exec),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+
+        // Exercise CLI validation paths and binary entrypoint.
+        assert!(run_driver_cli_v1(&[]).is_err());
+        assert!(run_driver_cli_v1(&[
+            work.path().as_os_str().to_os_string(),
+            "not-a-pid".into(),
+            fixtures_root.as_os_str().to_os_string(),
+            out.path().as_os_str().to_os_string(),
+        ])
+        .is_err());
+        assert!(run_driver_cli_v1(&[
+            work.path().as_os_str().to_os_string(),
+            "1".into(),
+            fixtures_root.as_os_str().to_os_string(),
+            out.path().as_os_str().to_os_string(),
+        ])
+        .is_err());
+
+        let driver_bin = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-air-gapped-driver"));
+        let bad_cli = std::process::Command::new(&driver_bin).output()?;
+        assert!(!bad_cli.status.success());
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_driver_validation_and_exit_status_cover_all_paths() -> TestResult {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        use pos_experiment::non_interference_harness::sandbox_driver::{
+            exit_status_v1, run_air_gapped_matrix_v1, run_driver_cli_v1, AirGappedMatrixSummaryV1,
+        };
+
+        #[derive(Debug)]
+        struct DivergingExecutor(InProcessDispatchExecutor);
+        impl NonInterferenceSandboxExecutorV1 for DivergingExecutor {
+            fn execute_attempt(
+                &mut self,
+                request_bytes: &[u8],
+            ) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1>
+            {
+                let mut output = self.0.execute_attempt(request_bytes)?;
+                if self.0.attempt_counter % 2 == 1 {
+                    output.unexpected_network_accesses = 1;
+                }
+                Ok(output)
+            }
+        }
+
+        // exit_status_v1 both Ok and Err branches.
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let summary = AirGappedMatrixSummaryV1 {
+            air_gapped_nia1: BTreeMap::new(),
+            total_nia1_count: 192,
+            nir1_report_digest: "a".repeat(64),
+            nir1_all_equal: true,
+        };
+        assert_eq!(
+            exit_status_v1(Ok(summary), &mut stdout, &mut stderr),
+            std::process::ExitCode::SUCCESS
+        );
+        assert!(!stdout.is_empty());
+        assert_eq!(
+            exit_status_v1(Err("boom".to_owned()), &mut stdout, &mut stderr),
+            std::process::ExitCode::FAILURE
+        );
+        assert!(!stderr.is_empty());
+
+        // Non-UTF-8 MAIN_PID is rejected cleanly.
+        assert!(run_driver_cli_v1(&[
+            "a".into(),
+            std::ffi::OsString::from_vec(vec![0xff]),
+            "c".into(),
+            "d".into(),
+        ])
+        .is_err());
+
+        // Diverging Air-Gapped case (unexpected_network_accesses > 0) is rejected.
+        let work = tempfile::tempdir()?;
+        let out = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let fixtures_root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
+
+        // Cover attempt_output_from_completed_v1 and run_driver_cli_with_v1 Ok path.
+        let completed = pos_experiment::non_interference_harness::sandbox_driver::attempt_output_from_completed_v1(
+            pos_reference::provider_transport::guest::CompletedAirGappedOutput {
+                stdout: b"ok".to_vec(),
+                receipt_digest: [0x11; 32],
+                agr1_digest: [0x22; 32],
+            },
+        );
+        assert!(completed.kernel_audited && completed.network_denied);
+
+        let cli_out = tempfile::tempdir()?;
+        let cli_summary =
+            pos_experiment::non_interference_harness::sandbox_driver::run_driver_cli_with_v1(
+                &[
+                    work.path().as_os_str().to_os_string(),
+                    "1".into(),
+                    fixtures_root.as_os_str().to_os_string(),
+                    cli_out.path().as_os_str().to_os_string(),
+                ],
+                |_, _| {
+                    Ok(InProcessDispatchExecutor {
+                        work_root: work.path().to_path_buf(),
+                        worker: worker.clone(),
+                        attempt_counter: 0,
+                    })
+                },
+            )?;
+        assert_eq!(cli_summary.total_nia1_count, 192);
+
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(DivergingExecutor(InProcessDispatchExecutor {
+                work_root: work.path().to_path_buf(),
+                worker,
+                attempt_counter: 0,
+            })),
+            &fixtures_root,
+            out.path(),
+        )
+        .is_err());
+        Ok(())
+    }
+
+    struct BrokenWrite;
+    impl std::io::Write for BrokenWrite {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn fake_provider_executable(_: &()) -> &Path {
+        Path::new("/fake/provider")
+    }
+
+    #[derive(Debug)]
+    struct StubExchange {
+        succeed: bool,
+    }
+
+    impl pos_reference::provider_transport::guest::GuestExchange for StubExchange {
+        fn execute_observing_grant(
+            &self,
+            _admitted: &pos_reference::sandbox_provider_protocol::AdmittedSandboxProvider,
+            _grant: &pos_reference::provider_transport::guest::GuestCommitment,
+            _job: &pos_reference::provider_transport::guest::GuestExecuteJob<'_>,
+            _input: &mut (impl std::io::Read + std::io::Seek),
+            _wait: (
+                &impl pos_reference::provider_transport::guest::GuestClock,
+                std::time::Duration,
+            ),
+            _granted: impl FnMut([u8; 32]),
+        ) -> Result<
+            pos_reference::provider_transport::guest::GuestExecution,
+            pos_reference::provider_transport::guest::GuestWaitError,
+        > {
+            if self.succeed {
+                Ok(
+                    pos_reference::provider_transport::guest::GuestExecution::from_frames_for_test(
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                )
+            } else {
+                Err(pos_reference::provider_transport::guest::GuestWaitError::Refused(None))
+            }
+        }
+
+        fn cancel(
+            &self,
+            _: &pos_reference::sandbox_provider_protocol::AdmittedSandboxProvider,
+            _: &pos_reference::sandbox_provider_protocol::SandboxCancelRequest,
+            _: &[u8],
+            _: Option<[u8; 32]>,
+            _: std::time::Duration,
+            _: (impl FnOnce(), impl FnOnce()),
+        ) -> Result<
+            pos_reference::sandbox_provider_protocol::AuthenticatedCancellation,
+            pos_reference::provider_transport::guest::GuestControlError,
+        > {
+            Err(
+                pos_reference::provider_transport::guest::GuestControlError::Unreachable(
+                    pos_reference::selector::SelectorBoundaryError::ArtifactInvalid,
+                ),
+            )
+        }
+
+        fn revoke(
+            &self,
+            _: &pos_reference::sandbox_provider_protocol::AdmittedSandboxProvider,
+            _: &pos_reference::provider_admission::test_support::ProviderRevocation,
+            _: std::time::Duration,
+        ) -> Result<
+            pos_reference::provider_transport::guest::GuestAcknowledgement,
+            pos_reference::provider_transport::guest::GuestRevocationError,
+        > {
+            Err(
+                pos_reference::provider_transport::guest::GuestRevocationError::Unreachable(
+                    pos_reference::selector::SelectorBoundaryError::ArtifactInvalid,
+                ),
+            )
+        }
+
+        fn describe(
+            &self,
+            _: &pos_reference::sandbox_provider_protocol::AdmittedSandboxProvider,
+            _: [u8; 16],
+            _: [u8; 16],
+            _: std::time::Duration,
+        ) -> Result<Vec<u8>, pos_reference::selector::SelectorBoundaryError> {
+            Err(pos_reference::selector::SelectorBoundaryError::ArtifactInvalid)
+        }
+    }
+
+    #[test]
+    fn slotted_eai1_roundtrips_all_144_slots_and_dispatches_subject() -> TestResult {
+        use pos_experiment::non_interference_harness::sandbox_driver::air_gapped_corpus_payloads_v1;
+        use pos_experiment::non_interference_harness::{
+            air_gapped_slot_for_request_v1, nlq1_for_slot_v1,
+        };
+        use pos_reference::provider_admission::test_support::admitted_execution;
+        use pos_reference::selector_test_support::air_gapped_corpus_with_payloads;
+
+        for slot in 0u8..144 {
+            let nlq1 = nlq1_for_slot_v1(slot)?;
+            assert_eq!(air_gapped_slot_for_request_v1(&nlq1)?, slot);
+        }
+        assert_eq!(
+            nlq1_for_slot_v1(144),
+            Err(NonInterferenceNonExecutedCauseV1::Unsupported)
+        );
+
+        let mut unknown_row = nlq1_for_slot_v1(0)?;
+        unknown_row.fixture_id = "NI-UNKNOWN-999".to_owned();
+        assert_eq!(
+            air_gapped_slot_for_request_v1(&unknown_row),
+            Err(NonInterferenceNonExecutedCauseV1::Unsupported)
+        );
+        let mut wrong_unauth = nlq1_for_slot_v1(1)?;
+        wrong_unauth.unauthorized_value = b"not-control-or-canary".to_vec();
+        assert_eq!(
+            air_gapped_slot_for_request_v1(&wrong_unauth),
+            Err(NonInterferenceNonExecutedCauseV1::Unsupported)
+        );
+
+        // Build the 144-payload Air-Gapped corpus and dispatch an EAI1 attempt
+        // carrying canonical NLQ1 in payload.bytes through serve_air_gapped_subject_v1.
+        let (limits, payloads) = air_gapped_corpus_payloads_v1()?;
+        assert_eq!(payloads.len(), 144);
+        // The attempt's file-size ceiling covers the G-OPS worker's own, which
+        // the unprivileged adapter cannot raise past the hard limit it inherits.
+        let worker = pos_plugin_supervisor::WorkerResourceCeilingsV1::for_invocation(
+            &pos_experiment::non_interference_harness::g_ops::G_OPS_BUDGET_V1,
+            pos_experiment::non_interference_harness::g_ops::G_OPS_SUBJECT_WATCHDOG_V1,
+        );
+        assert!(limits.launch[6] >= worker.file_size_bytes);
+        assert_eq!(limits.broker[6], limits.launch[6]);
+        // The rest of the staged ceilings: 256 MiB memory, 64 tasks, the 57 s
+        // attempt watchdog, 1 MiB output and a 16 MiB `/work`, in the attempt
+        // limits and in the case's deterministic budget alike.
+        for staged in [limits.broker, limits.launch] {
+            assert_eq!(
+                [staged[0], staged[2], staged[4], staged[8], staged[9]],
+                [256 * 1024 * 1024, 64, 57_000, 1024 * 1024, 16 * 1024 * 1024]
+            );
+        }
+        assert_eq!(
+            [limits.budget[0], limits.budget[4], limits.budget[5]],
+            [256 * 1024 * 1024, 1024 * 1024, 16 * 1024 * 1024]
+        );
+        let corpus = air_gapped_corpus_with_payloads(limits.watchdog_ms, limits.budget, &payloads)?;
+        assert!(!corpus.archive.is_empty());
+
+        let (evaluation, admitted) = admitted_execution()?;
+        let ordinal_attempt =
+            pos_reference::provider_transport::guest::build_ordinal_guest_attempt(
+                &admitted,
+                &evaluation,
+                0,
+                1_800_000_000,
+            )?;
+        let mut attempt =
+            pos_reference::adapter_transport::read_attempt(Cursor::new(&ordinal_attempt.input))?;
+        attempt.payload.bytes.clone_from(&payloads[0]);
+        attempt.payload.digest = *blake3::hash(&attempt.payload.bytes).as_bytes();
+        let mut eai1 = Vec::new();
+        pos_reference::adapter_transport::write_attempt(&mut eai1, &attempt)?;
+        let work = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let mut stdout = Vec::new();
+        serve_air_gapped_subject_v1(Cursor::new(&eai1), &mut stdout, work.path(), &worker)?;
+        // An attempt is answered with an EAO1 observation of the capture frame.
+        let observation =
+            pos_reference::adapter_transport::read_observation(Cursor::new(&stdout), 1 << 20)?;
+        let pos_reference::evaluator::SubjectResult::Output(frame) = observation.result else {
+            return Err("expected an output observation".into());
+        };
+        assert_eq!(observation.usage.output_bytes, frame.len() as u64);
+        // The frame is the capture the same request yields served directly.
+        let direct = tempfile::tempdir()?;
+        let mut direct_frame = Vec::new();
+        serve_air_gapped_subject_v1(
+            Cursor::new(&payloads[0]),
+            &mut direct_frame,
+            direct.path(),
+            &worker,
+        )?;
+        assert_eq!(frame, direct_frame);
+
+        // A broken output stream is an unavailable attempt.
+        let broken = tempfile::tempdir()?;
+        assert_eq!(
+            serve_air_gapped_subject_v1(Cursor::new(&eai1), BrokenWrite, broken.path(), &worker),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_driver_stage_cli_and_main_cover_all_paths() -> TestResult {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        use pos_experiment::non_interference_harness::sandbox_driver::run_stage_cli_with_v1;
+        use pos_reference::provider_admission::test_support::admitted_execution;
+
+        type StageOut = ((), pos_reference::evaluator_protocol::EvaluationRequest);
+        let (evaluation, _) = admitted_execution()?;
+        let stage_dir = tempfile::tempdir()?;
+        let exports_dir = stage_dir.path().join("exports");
+        fs::create_dir_all(&exports_dir)?;
+        let dummy = stage_dir.path().join("dummy");
+        fs::write(&dummy, b"stub")?;
+        let stage_args = vec![
+            dummy.as_os_str().to_os_string(),
+            dummy.as_os_str().to_os_string(),
+            "key-desc".into(),
+            dummy.as_os_str().to_os_string(),
+            dummy.as_os_str().to_os_string(),
+            "key.ed25519".into(),
+            dummy.as_os_str().to_os_string(),
+            exports_dir.as_os_str().to_os_string(),
+        ];
+        assert!(run_stage_cli_with_v1(
+            &[],
+            Cursor::new(Vec::<u8>::new()),
+            &mut Vec::new(),
+            |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+            fake_provider_executable,
+        )
+        .is_err());
+
+        // Non-UTF-8 KEY_DESC and missing file errors.
+        let mut bad_utf8 = stage_args.clone();
+        bad_utf8[2] = std::ffi::OsString::from_vec(vec![0xff]);
+        assert!(run_stage_cli_with_v1(
+            &bad_utf8,
+            Cursor::new(Vec::<u8>::new()),
+            &mut Vec::new(),
+            |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+            fake_provider_executable,
+        )
+        .is_err());
+        let mut missing_file = stage_args.clone();
+        missing_file[0] = stage_dir.path().join("missing").into_os_string();
+        assert!(run_stage_cli_with_v1(
+            &missing_file,
+            Cursor::new(Vec::<u8>::new()),
+            &mut Vec::new(),
+            |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+            fake_provider_executable,
+        )
+        .is_err());
+
+        // Stage callback Err and unwritable exports_dir Err.
+        assert!(run_stage_cli_with_v1(
+            &stage_args,
+            Cursor::new(Vec::<u8>::new()),
+            &mut Vec::new(),
+            |_, _, _| Err::<StageOut, String>("stage failed".to_owned()),
+            fake_provider_executable,
+        )
+        .is_err());
+        let mut bad_exports = stage_args;
+        bad_exports[7] = dummy.as_os_str().to_os_string();
+        assert!(run_stage_cli_with_v1(
+            &bad_exports,
+            Cursor::new(Vec::<u8>::new()),
+            &mut Vec::new(),
+            |_, _, _| Ok(((), evaluation)),
+            fake_provider_executable,
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_driver_main_dispatches_stage_and_execute() -> TestResult {
+        use pos_experiment::non_interference_harness::sandbox_driver::run_driver_main_with_v1;
+        use pos_reference::provider_admission::test_support::admitted_execution;
+
+        type StageOut = ((), pos_reference::evaluator_protocol::EvaluationRequest);
+        let (evaluation, _) = admitted_execution()?;
+        let stage_dir = tempfile::tempdir()?;
+        let exports_dir = stage_dir.path().join("exports");
+        fs::create_dir_all(&exports_dir)?;
+        let dummy = stage_dir.path().join("dummy");
+        fs::write(&dummy, b"stub")?;
+        let main_stage_args: Vec<std::ffi::OsString> = vec![
+            "stage".into(),
+            dummy.as_os_str().to_os_string(),
+            dummy.as_os_str().to_os_string(),
+            "key-desc".into(),
+            dummy.as_os_str().to_os_string(),
+            dummy.as_os_str().to_os_string(),
+            "key.ed25519".into(),
+            dummy.as_os_str().to_os_string(),
+            exports_dir.as_os_str().to_os_string(),
+        ];
+
+        let mut main_out = Vec::new();
+        let mut main_err = Vec::new();
+        assert_eq!(
+            run_driver_main_with_v1(
+                &main_stage_args,
+                Cursor::new(Vec::<u8>::new()),
+                &mut main_out,
+                &mut main_err,
+                |_, _, _| Ok(((), evaluation)),
+                fake_provider_executable,
+            ),
+            std::process::ExitCode::SUCCESS
+        );
+        assert!(String::from_utf8_lossy(&main_out).starts_with("staged\t/fake/provider\n"));
+        assert!(exports_dir.join("evaluation").is_file());
+        assert_eq!(
+            run_driver_main_with_v1(
+                &["stage".into()],
+                Cursor::new(Vec::<u8>::new()),
+                &mut main_out,
+                &mut main_err,
+                |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+                fake_provider_executable,
+            ),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_driver_main_with_v1(
+                &["not-stage".into()],
+                Cursor::new(Vec::<u8>::new()),
+                &mut main_out,
+                &mut main_err,
+                |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+                fake_provider_executable,
+            ),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_driver_main_with_v1(
+                &[],
+                Cursor::new(Vec::<u8>::new()),
+                &mut main_out,
+                &mut main_err,
+                |_, _, _| Err::<StageOut, String>("unused".to_owned()),
+                fake_provider_executable,
+            ),
+            std::process::ExitCode::FAILURE
+        );
+
+        // The production staging closure refuses the stub image and certificate.
+        let real_dir = tempfile::tempdir()?;
+        let real_exports = real_dir.path().join("exports");
+        fs::create_dir_all(&real_exports)?;
+        let mut real_args = main_stage_args;
+        real_args[8] = real_exports.as_os_str().to_os_string();
+        let real_exit =
+            pos_experiment::non_interference_harness::sandbox_driver::run_driver_main_v1(
+                &real_args,
+                Cursor::new(Vec::<u8>::new()),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+        assert_eq!(real_exit, std::process::ExitCode::FAILURE);
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_driver_connect_with_and_matrix_error_paths() -> TestResult {
+        use std::num::NonZeroU64;
+
+        use pos_experiment::non_interference_harness::sandbox_driver::{
+            bind_provider_socket, GuestSandboxExecutorV1,
+        };
+        use pos_reference::provider_admission::test_support::admitted_execution;
+
+        // A missing or undecodable evaluation template is reported with the
+        // read error's text and the decode error's debug form.
+        let exports = tempfile::tempdir()?;
+        let missing = fs::read(exports.path().join("evaluation"))
+            .err()
+            .map(|error| error.to_string());
+        assert!(missing.is_some());
+        assert_eq!(
+            GuestSandboxExecutorV1::connect_with(
+                exports.path(),
+                NonZeroU64::MIN,
+                || Err("admit".to_owned()),
+                |_, _| Ok(StubExchange { succeed: false }),
+                1_800_000_000,
+            )
+            .err(),
+            missing
+        );
+        fs::write(exports.path().join("evaluation"), b"not-cbor")?;
+        let undecodable =
+            pos_reference::evaluator_protocol::EvaluationRequest::from_canonical_cbor(b"not-cbor")
+                .err()
+                .map(|error| format!("{error:?}"));
+        assert!(undecodable.is_some());
+        assert_eq!(
+            GuestSandboxExecutorV1::connect_with(
+                exports.path(),
+                NonZeroU64::MIN,
+                || Err("admit".to_owned()),
+                |_, _| Ok(StubExchange { succeed: false }),
+                1_800_000_000,
+            )
+            .err(),
+            undecodable
+        );
+
+        let (evaluation, admitted) = admitted_execution()?;
+        fs::write(
+            exports.path().join("evaluation"),
+            evaluation.to_canonical_cbor()?,
+        )?;
+        assert!(GuestSandboxExecutorV1::connect_with(
+            exports.path(),
+            NonZeroU64::MIN,
+            || Err("admit".to_owned()),
+            |_, _| Ok(StubExchange { succeed: false }),
+            1_800_000_000,
+        )
+        .is_err());
+        assert!(GuestSandboxExecutorV1::connect_with(
+            exports.path(),
+            NonZeroU64::MIN,
+            || Ok(admitted_execution().map_err(|err| err.to_string())?.1),
+            |_, _| Err::<StubExchange, String>("bind".to_owned()),
+            1_800_000_000,
+        )
+        .is_err());
+        assert!(bind_provider_socket(&admitted, NonZeroU64::MIN).is_err());
+        assert!(
+            pos_experiment::non_interference_harness::sandbox_driver::run_driver_cli_v1(&[
+                exports.path().as_os_str().to_os_string(),
+                "1".into(),
+                exports.path().as_os_str().to_os_string(),
+                exports.path().as_os_str().to_os_string(),
+            ])
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_driver_execute_attempt_maps_every_failure_to_a_typed_cause() -> TestResult {
+        use std::num::NonZeroU64;
+
+        use pos_experiment::non_interference_harness::nlq1_for_slot_v1;
+        use pos_experiment::non_interference_harness::sandbox_driver::GuestSandboxExecutorV1;
+        use pos_reference::provider_admission::test_support::admitted_execution;
+
+        let (evaluation, admitted) = admitted_execution()?;
+        let exports = tempfile::tempdir()?;
+        fs::write(
+            exports.path().join("evaluation"),
+            evaluation.to_canonical_cbor()?,
+        )?;
+        let valid_req = encode_cbor(&nlq1_for_slot_v1(0)?)?;
+        let mut unknown_nlq1 = nlq1_for_slot_v1(0)?;
+        unknown_nlq1.fixture_id = "NI-UNKNOWN-999".to_owned();
+        let unknown_req = encode_cbor(&unknown_nlq1)?;
+
+        let mut refusing = GuestSandboxExecutorV1::connect_with(
+            exports.path(),
+            NonZeroU64::MIN,
+            || Ok(admitted),
+            |_, _| Ok(StubExchange { succeed: false }),
+            1_800_000_000,
+        )?;
+        assert_eq!(
+            refusing.execute_attempt(b"not-nlq1"),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+        assert_eq!(
+            refusing.execute_attempt(&unknown_req),
+            Err(NonInterferenceNonExecutedCauseV1::Unsupported)
+        );
+        assert_eq!(
+            refusing.execute_attempt(&valid_req),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+
+        let (_, admitted_ok) = admitted_execution()?;
+        let mut ok_exec = GuestSandboxExecutorV1::connect_with(
+            exports.path(),
+            NonZeroU64::MIN,
+            || Ok(admitted_ok),
+            |_, _| Ok(StubExchange { succeed: true }),
+            1_800_000_000,
+        )?;
+        assert_eq!(
+            ok_exec.execute_attempt(&valid_req),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+
+        let (_, admitted_bad_time) = admitted_execution()?;
+        let mut expired = GuestSandboxExecutorV1::connect_with(
+            exports.path(),
+            NonZeroU64::MIN,
+            || Ok(admitted_bad_time),
+            |_, _| Ok(StubExchange { succeed: false }),
+            0,
+        )?;
+        assert_eq!(
+            expired.execute_attempt(&valid_req),
+            Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_driver_matrix_reports_publication_and_summary_failures() -> TestResult {
+        use pos_experiment::non_interference_harness::sandbox_driver::run_air_gapped_matrix_v1;
+
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let fixtures_root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
+        let published = |out: &Path, directory: &str| -> TestResult<usize> {
+            Ok(fs::read_dir(out.join(directory))?.count())
+        };
+
+        // A regular file where the NIR1 directory belongs fails the report
+        // publication after all 48 NIA1 are published.
+        let report_work = tempfile::tempdir()?;
+        let blocked_report = tempfile::tempdir()?;
+        fs::create_dir_all(blocked_report.path().join("non-interference"))?;
+        fs::write(
+            blocked_report
+                .path()
+                .join(NON_INTERFERENCE_REPORT_PUBLICATION_DIRECTORY_V1),
+            b"file",
+        )?;
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(InProcessDispatchExecutor {
+                work_root: report_work.path().to_path_buf(),
+                worker: worker.clone(),
+                attempt_counter: 0,
+            }),
+            &fixtures_root,
+            blocked_report.path(),
+        )
+        .is_err());
+        assert_eq!(
+            published(
+                blocked_report.path(),
+                NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1
+            )?,
+            48
+        );
+        assert!(!blocked_report.path().join("summary.json").exists());
+
+        // A directory where summary.json belongs fails the summary write after
+        // the NIR1 is published.
+        let summary_work = tempfile::tempdir()?;
+        let blocked_summary = tempfile::tempdir()?;
+        fs::create_dir_all(blocked_summary.path().join("summary.json"))?;
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(InProcessDispatchExecutor {
+                work_root: summary_work.path().to_path_buf(),
+                worker,
+                attempt_counter: 0,
+            }),
+            &fixtures_root,
+            blocked_summary.path(),
+        )
+        .is_err());
+        assert_eq!(
+            published(
+                blocked_summary.path(),
+                NON_INTERFERENCE_REPORT_PUBLICATION_DIRECTORY_V1
+            )?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_driver_matrix_skips_existing_air_gapped_and_rejects_failures() -> TestResult {
+        use pos_experiment::non_interference_harness::sandbox_driver::run_air_gapped_matrix_v1;
+
+        let work = tempfile::tempdir()?;
+        let out = tempfile::tempdir()?;
+        let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
+        let fixtures_root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
+        let _ = run_air_gapped_matrix_v1(
+            Box::new(InProcessDispatchExecutor {
+                work_root: work.path().to_path_buf(),
+                worker: worker.clone(),
+                attempt_counter: 0,
+            }),
+            &fixtures_root,
+            out.path(),
+        )?;
+        let out_skip = tempfile::tempdir()?;
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(InProcessDispatchExecutor {
+                work_root: work.path().to_path_buf(),
+                worker: worker.clone(),
+                attempt_counter: 0,
+            }),
+            out.path(),
+            out_skip.path(),
+        )
+        .is_err());
+
+        // Unwritable out_dir (regular file) fails publish.
+        let blocked_out = work.path().join("blocked-out");
+        fs::write(&blocked_out, b"file")?;
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(InProcessDispatchExecutor {
+                work_root: work.path().to_path_buf(),
+                worker,
+                attempt_counter: 0,
+            }),
+            &fixtures_root,
+            &blocked_out,
+        )
+        .is_err());
+
+        // Corrupt existing NIA1 and unreadable subdirectory in fixtures_root.
+        let corrupt_root = tempfile::tempdir()?;
+        let corrupt_dir = corrupt_root
+            .path()
+            .join(NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1);
+        fs::create_dir_all(&corrupt_dir)?;
+        fs::write(corrupt_dir.join("bad.nia1"), b"not-cbor")?;
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(StaticSandboxExecutor {
+                outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
+            }),
+            corrupt_root.path(),
+            out.path(),
+        )
+        .is_err());
+        fs::remove_file(corrupt_dir.join("bad.nia1"))?;
+        fs::create_dir_all(corrupt_dir.join("nested-dir"))?;
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(StaticSandboxExecutor {
+                outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
+            }),
+            corrupt_root.path(),
+            out.path(),
+        )
+        .is_err());
+
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(StaticSandboxExecutor {
+                outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
+            }),
+            &fixtures_root,
+            out.path(),
+        )
+        .is_err());
+        assert!(run_air_gapped_matrix_v1(
+            Box::new(StaticSandboxExecutor {
+                outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
+            }),
+            &out.path().join("missing-fixtures"),
+            out.path(),
+        )
+        .is_err());
         Ok(())
     }
 }
