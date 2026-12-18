@@ -1,5 +1,3 @@
-//! Public-seam tests for ADR-105 `FAE1` issuer signature verification.
-
 use ed25519_dalek::{Signer, SigningKey};
 use pos_core::{
     CanonicalBytes, EntityId, EventId, ForkAttributionAuthorityEnvelopeInputV1,
@@ -20,13 +18,11 @@ use ulid::Ulid;
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// A compressed point that fails Ed25519 decompression.
 const INVALID_POINT: [u8; 32] = {
     let mut bytes = [0; 32];
     bytes[31] = 0xff;
     bytes
 };
-/// The identity point: a valid encoding of small order.
 const WEAK_POINT: [u8; 32] = {
     let mut bytes = [0; 32];
     bytes[0] = 1;
@@ -93,7 +89,6 @@ fn fork(local_head: u64) -> Fallible<ForkTimelineImportV1> {
     })?)
 }
 
-/// Two Events, one intervention, a classifier, and a destroyed source key.
 fn input(issuer: ForkAttributionIssuerV1) -> Fallible<ForkAttributionAuthorityEnvelopeInputV1> {
     Ok(ForkAttributionAuthorityEnvelopeInputV1 {
         import_operation_id: hash(0x11),
@@ -182,7 +177,6 @@ fn issuer_signature_verifies_over_the_exact_unsigned_preimage() -> Fallible<()> 
     Ok(())
 }
 
-/// One input per signed field 2–21; fields 5 and 6 are derived from these.
 fn field_mutations() -> Fallible<Vec<ForkAttributionAuthorityEnvelopeInputV1>> {
     let base = valid_input()?;
     let mut mutations = Vec::new();
