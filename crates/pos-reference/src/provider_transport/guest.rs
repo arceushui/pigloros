@@ -221,6 +221,145 @@ impl GuestProviderClient {
     }
 }
 
+/// An independently verifiable `SPX1`, `EAI1`, and grant commitment for one
+/// installed case `ordinal` of `evaluation`.
+#[derive(Debug)]
+pub struct OrdinalGuestAttempt {
+    /// Canonical `SPX1` bytes bound to the resolved `EAI1` input.
+    pub spx1: Vec<u8>,
+    /// Canonical `EAI1` input bytes for `pos-sandboxd`.
+    pub input: Vec<u8>,
+    /// The selector grant commitment and attempt watchdog.
+    pub commitment: GuestCommitment,
+}
+
+/// Build an independently verifiable attempt for installed case `ordinal` of
+/// `admitted` and `evaluation`: a fresh random request nonce, `SPX1`, `EAI1`,
+/// and the grant commitment.
+///
+/// # Errors
+/// Returns [`GuestCommitmentError`] when encoding, case resolution, or
+/// commitment derivation fails.
+pub fn build_ordinal_guest_attempt(
+    admitted: &AdmittedSelectorProvider,
+    evaluation: &EvaluationRequest,
+    ordinal: u16,
+    now_secs: u64,
+) -> Result<OrdinalGuestAttempt, GuestCommitmentError> {
+    let mut input = Vec::new();
+    let spx1 = crate::selector::installation::authority::fresh_selector_id()
+        .ok()
+        .zip(
+            admitted
+                .bootstrap()
+                .resolve_installed_case(evaluation, ordinal)
+                .ok(),
+        )
+        .and_then(|(nonce, resolved)| {
+            crate::adapter_transport::write_attempt(&mut input, resolved.attempt())
+                .ok()
+                .map(|()| (nonce, resolved))
+        })
+        .and_then(|(nonce, resolved)| {
+            crate::selector_protocol::execute_request_for_case(
+                admitted,
+                evaluation,
+                &resolved,
+                sandbox_input_descriptor(&input),
+                ordinal,
+                nonce,
+            )
+            .ok()
+        })
+        .and_then(|request| request.to_canonical_cbor().ok())
+        .ok_or(GuestCommitmentError)?;
+    let commitment = GuestProviderClient::commitment(admitted, evaluation, ordinal, now_secs)?;
+
+    Ok(OrdinalGuestAttempt {
+        spx1,
+        input,
+        commitment,
+    })
+}
+
+/// The `SandboxInputBytes` descriptor of the exact `EAI1` input bytes.
+fn sandbox_input_descriptor(input: &[u8]) -> PayloadDescriptor {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"PiglorOS.SandboxInputBytes.v1\0");
+    hasher.update(input);
+    PayloadDescriptor {
+        byte_length: input.len() as u64,
+        digest: *hasher.finalize().as_bytes(),
+    }
+}
+
+/// Verified stdout and kernel-audited evidence from a completed Air-Gapped
+/// [`GuestExecution`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompletedAirGappedOutput {
+    /// The output bytes of the confined adapter's verified `EAO1` observation.
+    pub stdout: Vec<u8>,
+    /// BLAKE3 digest of the signed `SPR1` receipt.
+    pub receipt_digest: [u8; 32],
+    /// Self-digest of the authenticated `AGR1` admission grant.
+    pub agr1_digest: [u8; 32],
+}
+
+impl GuestExecution {
+    /// Extract verified stdout and kernel-audited evidence from a completed
+    /// Air-Gapped execution (requires `Completed` outcome, non-zero `KOE1`
+    /// digest, empty network transcripts, and a verified output that is an
+    /// `EAO1` observation of output bytes).
+    ///
+    /// # Errors
+    /// Returns [`GuestReportError`] when any record fails to decode or any
+    /// Air-Gapped kernel-audit invariant is not met.
+    pub fn completed_air_gapped_output(
+        &mut self,
+    ) -> Result<CompletedAirGappedOutput, GuestReportError> {
+        let result =
+            SandboxProviderResult::from_canonical_cbor(self.spy1_bytes()).map_err(unreportable)?;
+        let receipt =
+            SandboxProviderReceipt::from_canonical_cbor(self.spr1_bytes()).map_err(unreportable)?;
+        if !is_completed_air_gapped(
+            result.outcome,
+            receipt.kernel_observation_evidence,
+            receipt.network_transcript_digests.is_empty(),
+        ) {
+            return Err(GuestReportError);
+        }
+        let stdout = self
+            .with_verified_output(|_, reader| {
+                crate::adapter_transport::read_observation(
+                    reader,
+                    crate::adapter_transport::MAX_OUTPUT_BYTES,
+                )
+                .map_err(super::io_error)
+            })
+            .map_err(unreportable)?
+            .and_then(|observation| match observation.result {
+                crate::evaluator::SubjectResult::Output(bytes) => Some(bytes),
+                _ => None,
+            })
+            .ok_or(GuestReportError)?;
+        Ok(CompletedAirGappedOutput {
+            stdout,
+            receipt_digest: *blake3::hash(self.spr1_bytes()).as_bytes(),
+            agr1_digest: self.agr1_digest(),
+        })
+    }
+}
+
+fn is_completed_air_gapped(
+    outcome: crate::sandbox_provider_protocol::SandboxTerminalOutcome,
+    kernel_observation_evidence: [u8; 32],
+    network_transcripts_empty: bool,
+) -> bool {
+    outcome == crate::sandbox_provider_protocol::SandboxTerminalOutcome::Completed
+        && kernel_observation_evidence != [0; 32]
+        && network_transcripts_empty
+}
+
 /// The selector-side calls of one guest exchange, which a test can stand in for.
 ///
 /// [`GuestProviderClient`] is the only implementation outside tests.

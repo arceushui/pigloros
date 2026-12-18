@@ -1,36 +1,3 @@
-//! Worker IPC envelopes (ADR-061 revision 4 decision 4, revision 6).
-//!
-//! The supervisor sends one request envelope to a fresh worker and reads back
-//! one response envelope, each in one frame ([`crate::frame`]). Both are
-//! canonical CBOR arrays read with `pos-crypto`'s strict reader. Any fault in
-//! an envelope is the single closed [`WorkerEnvelopeErrorV1`], which the
-//! supervisor reports as the operational `WorkerCrashed`.
-//!
-//! The request is `["PWQ1", 1, component, negotiation, watchdog_millis,
-//! simulation_time, call]`:
-//! - `negotiation` is the supervisor's negotiated record, `[world, plugin_id,
-//!   pmf1_digest, release_digest, abi_major, abi_minor, [declared_min,
-//!   declared_max], [feature...], [capability...], mode, [limit x 8],
-//!   [profile_digest?]]`. A capability is its nine PMF1 fields in order;
-//!   `mode` is 0 for Local and 1 for Air-Gapped; the limits are the
-//!   `DeterministicBudgetV1` members in PMF1 order; the execution profile
-//!   digest is an array of zero items (the record has no digest) or one
-//!   32-byte string;
-//! - `call` is `[0]` for `describe`, or `[1, invocation]` for `reduce` and
-//!   `[2, invocation]` for `drive`.
-//!
-//! The response is `["PWR1", 1, outcome]`, where `outcome` is one of:
-//! - `[0, return, metering, log]`: `describe` completed, and `return` is
-//!   `[0, descriptor]` or `[1, plugin_error]`;
-//! - `[1, return, metering, log]`: `reduce` or `drive` completed, and
-//!   `return` is `[0, output]` or `[1, plugin_error]`;
-//! - `[2, failure]`: a closed engine failure, by its position in
-//!   [`WORKER_FAILURES_V1`];
-//! - `[3, trap_class]`: `ComponentTrap`, by the class's position in
-//!   [`WORKER_TRAP_CLASSES_V1`], always unverified.
-//!
-//! The contract records are encoded as in `contract` (WIT field order).
-
 mod contract;
 mod wire;
 
@@ -54,13 +21,9 @@ use self::wire::{
     EnvelopeReader, Writer,
 };
 
-/// Magic text of a worker request envelope.
 pub const WORKER_REQUEST_MAGIC_V1: &str = "PWQ1";
-/// Magic text of a worker response envelope.
 pub const WORKER_RESPONSE_MAGIC_V1: &str = "PWR1";
-/// Largest Component a request carries: the 32 MiB PMF1 V1 field 9 bound.
 pub const MAX_WORKER_COMPONENT_BYTES_V1: usize = 33_554_432;
-/// The closed engine failures a response carries, in wire-code order.
 pub const WORKER_FAILURES_V1: [CommunityPluginHostErrorV1; 8] = [
     CommunityPluginHostErrorV1::InvalidInvocation,
     CommunityPluginHostErrorV1::IncompatibleAbi,
@@ -71,7 +34,6 @@ pub const WORKER_FAILURES_V1: [CommunityPluginHostErrorV1; 8] = [
     CommunityPluginHostErrorV1::OutputLimitExceeded,
     CommunityPluginHostErrorV1::OperationalWatchdogStop,
 ];
-/// The canonical trap classes a response carries, in wire-code order.
 pub const WORKER_TRAP_CLASSES_V1: [ComponentTrapClassV1; 7] = [
     ComponentTrapClassV1::Unreachable,
     ComponentTrapClassV1::MemoryOutOfBounds,
@@ -83,32 +45,18 @@ pub const WORKER_TRAP_CLASSES_V1: [ComponentTrapClassV1; 7] = [
 ];
 
 const VERSION: u64 = 1;
-/// WIT bound on IDs and other bounded text, in bytes.
 const MAX_TEXT_BYTES: usize = 128;
 const MAX_PATTERN_BYTES: usize = 512;
 const MAX_LIST: usize = 256;
 
-/// A malformed, non-canonical, truncated, out-of-bounds or unencodable
-/// worker envelope.
-///
-/// Public so the worker-side helpers can return it; every caller maps it to a
-/// crash, so nothing inspects it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("malformed community Plugin worker envelope")]
 pub struct WorkerEnvelopeErrorV1;
 
-/// The export one worker invokes, with its input.
-///
-/// `migrate-state` has no call: a V1 host never invokes it.
-/// Every owned `reduce`/`drive` input is erased on drop, including a decoded
-/// input rejected by a later envelope check.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerCallV1 {
-    /// `describe`.
     Describe,
-    /// `reduce` with its invocation.
     Reduce(PluginInvocationV1),
-    /// `drive` with its invocation.
     Drive(PluginInvocationV1),
 }
 
@@ -129,45 +77,25 @@ impl Drop for WorkerCallV1 {
     }
 }
 
-/// One invocation request from the supervisor to a fresh worker.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkerRequestV1 {
-    /// The verified Component bytes, erased when their owned staging is dropped.
     pub component: Zeroizing<Vec<u8>>,
-    /// The supervisor's negotiated record.
     pub negotiation: NegotiatedTransportV1,
-    /// The supervisor's wall-time watchdog, in milliseconds.
     pub watchdog_millis: u64,
-    /// Deterministic `host-v1` values.
     pub host_inputs: HostInputs,
-    /// The export and its input.
     pub call: WorkerCallV1,
 }
 
-/// What a completed call returned.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerReturnV1 {
-    /// `describe` returned.
     Described(InvocationReportV1<PluginDescriptorV1>),
-    /// `reduce` or `drive` returned.
     Produced(InvocationReportV1<PluginOutputV1>),
 }
 
-/// What one worker reports for its single invocation.
 pub type WorkerOutcomeV1 = Result<WorkerReturnV1, CommunityPluginHostErrorV1>;
 
-/// Encode one request envelope.
-///
-/// The encoder checks the Component size and counts the complete frame before
-/// allocating its zeroizing output. Every other field bound holds by construction: the negotiated record
-/// comes from negotiation, the invocation from `PluginInvocationV1::validate`,
-/// and the fixed-size fields from their types. The worker's decoder enforces
-/// all of them again, so a value that broke one would be a protocol fault at
-/// the worker (`WorkerCrashed`), never a committed result. Encoding does not
-/// decode the output back; the tests round-trip values at each bound.
-///
 /// # Errors
-/// Returns [`WorkerEnvelopeErrorV1`] when the Component exceeds
+/// Returns [`WorkerEnvelopeErrorV1`] if the component exceeds
 /// [`MAX_WORKER_COMPONENT_BYTES_V1`] or the encoded request exceeds the frame bound.
 pub fn encode_worker_request_v1(
     request: &WorkerRequestV1,
@@ -205,11 +133,8 @@ fn write_request(writer: &mut Writer, request: &WorkerRequestV1) {
     }
 }
 
-/// Decode one complete request envelope.
-///
 /// # Errors
-/// Returns [`WorkerEnvelopeErrorV1`] for any malformed, non-canonical,
-/// truncated, trailing or out-of-bounds content.
+/// Returns [`WorkerEnvelopeErrorV1`] for malformed, non-canonical, or out-of-bounds input.
 pub fn decode_worker_request_v1(bytes: &[u8]) -> Result<WorkerRequestV1, WorkerEnvelopeErrorV1> {
     let mut reader = EnvelopeReader::new(bytes);
     reader.fixed_array(7)?;
@@ -320,17 +245,14 @@ fn read_negotiation(reader: &mut EnvelopeReader<'_>) -> Decoded<NegotiatedTransp
     })
 }
 
-/// The mode, by its wire code.
 fn read_mode(reader: &mut EnvelopeReader<'_>) -> Decoded<CommunityPluginModeV1> {
     Ok(MODES[read_code(reader, MODES.len())?])
 }
 
-/// The optional profile digest: an array of zero items or one digest.
 fn read_profile_digest(reader: &mut EnvelopeReader<'_>) -> Decoded<Option<[u8; 32]>> {
     Ok(read_digests(reader, 1)?.into_iter().next())
 }
 
-/// The limits and the profile digest that follow them.
 fn read_limits_and_digest(
     reader: &mut EnvelopeReader<'_>,
 ) -> Decoded<(DeterministicBudgetV1, Option<[u8; 32]>)> {
@@ -366,16 +288,9 @@ fn read_limits(reader: &mut EnvelopeReader<'_>) -> Decoded<DeterministicBudgetV1
     })
 }
 
-/// Encode one response envelope.
-///
-/// As for the request, the encoder does not re-decode its output: the engine
-/// has validated the value, and the supervisor's decoder enforces every bound.
-///
 /// # Errors
-/// Returns [`WorkerEnvelopeErrorV1`] for an error the wire cannot carry (one
-/// outside [`WORKER_FAILURES_V1`], or a reproduced trap), or an encoding above
-/// the maximum response-frame allowance. The output is sized before copying
-/// and stays zeroizing through its worker/supervisor handoff.
+/// Returns [`WorkerEnvelopeErrorV1`] for errors outside [`WORKER_FAILURES_V1`],
+/// reproduced traps, or encodings above the maximum response-frame bound.
 pub fn encode_worker_response_v1(
     outcome: &WorkerOutcomeV1,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, WorkerEnvelopeErrorV1> {
@@ -443,11 +358,8 @@ fn write_error(
     Ok(())
 }
 
-/// Decode one complete response envelope.
-///
 /// # Errors
-/// Returns [`WorkerEnvelopeErrorV1`] for any malformed, non-canonical,
-/// truncated, trailing, out-of-bounds or unknown content.
+/// Returns [`WorkerEnvelopeErrorV1`] for malformed, non-canonical, unknown, or out-of-bounds input.
 pub fn decode_worker_response_v1(bytes: &[u8]) -> Result<WorkerOutcomeV1, WorkerEnvelopeErrorV1> {
     let mut reader = EnvelopeReader::new(bytes);
     reader.fixed_array(3)?;
@@ -490,7 +402,6 @@ fn read_report<T>(
     })
 }
 
-/// The magic text and version that open every envelope.
 fn header(reader: &mut EnvelopeReader<'_>, magic: &str) -> Decoded<()> {
     let valid = reader.exact_text(magic)? && reader.unsigned()? == VERSION;
     require(valid)

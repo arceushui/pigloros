@@ -1,6 +1,3 @@
-//! Unit tests of the outcome assembler. The end-to-end vectors are in the worker's
-//! `tests/handoff_public.rs`.
-
 use pos_core::PluginId;
 use pos_runtime::community_plugin_host::{
     AtomicCommitFailureV1, CommunityPluginCeilingsV1, CommunityPluginExecutionProfileV1,
@@ -151,8 +148,6 @@ fn a_receipt_without_failure_gives_its_disposition() {
     assert_eq!(dropped.pmf1_digest, Some([1; 32]));
 }
 
-/// ADR-068 R4 test 2: `assemble` copies the receipt's output usage into `Staged` and
-/// `Committed`, as it is (`None` stays `None`); every other result carries none.
 #[test]
 fn the_output_usage_is_copied_into_staged_and_committed_only() {
     let usage_of = |result: Verdict| match result {
