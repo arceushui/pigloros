@@ -31,7 +31,7 @@ mod ownership;
 
 const HOST_SERVICE: &str = "piglor-host-service-v1";
 const RELEASE: &str = "piglor-release-v1";
-const WORK: &str = "size=4096,nosuid,nodev,noexec";
+const WORK: &str = "mode=1777,size=4096,nosuid,nodev,noexec";
 const GENEROUS_WATCHDOG_MS: u64 = 30_000;
 
 #[derive(Debug, thiserror::Error)]

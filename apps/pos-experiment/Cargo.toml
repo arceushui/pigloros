@@ -16,6 +16,7 @@ publish.workspace = true
 # the community Plugin supervisor and worker.
 test-support = [
   "pos-core/test-support",
+  "pos-reference/test-support",
   "pos-runtime/test-support",
   "pos-store/test-support",
   "dep:pos-plugin-supervisor",
@@ -85,6 +86,14 @@ required-features = ["test-support"]
 [[bin]]
 name = "pos-ni-air-gapped-subject"
 path = "src/bin/pos-ni-air-gapped-subject.rs"
+required-features = ["test-support"]
+
+# The in-guest driver that runs all 48 mode-A non-interference cases through
+# the Sandbox Provider, signs 48 NIA1, and builds and verifies NIR1 over 192
+# NIA1; compiled only with `test-support` and runs only on Linux.
+[[bin]]
+name = "pos-ni-air-gapped-driver"
+path = "src/bin/pos-ni-air-gapped-driver.rs"
 required-features = ["test-support"]
 
 [dependencies]
