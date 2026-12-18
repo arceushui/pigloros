@@ -1,6 +1,3 @@
-//! Unit tests of the adapter's mapping, staging, receipts and
-//! registration. The pass-level tests are in `tests/community_pass.rs`.
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -20,8 +17,6 @@ use super::*;
 use crate::launch::WorkerProgramV1;
 use crate::test_support::{self, community_pin, err, ok, pin_of, DriverPlugin, METERING};
 
-/// The usage of a staged `output(vec![draft(_, b"payload")])`: one draft, 7 payload bytes and
-/// the 4-byte next state `next`.
 const ONE_DRAFT_USAGE: OutputUsageV1 = OutputUsageV1 {
     event_count: 1,
     event_payload_bytes: 7,
@@ -37,7 +32,6 @@ fn plugin(id: PluginId, has_driver: bool) -> DriverPlugin {
     }
 }
 
-/// A context source that counts its calls and answers with a fixed result.
 struct FixedSource {
     calls: Arc<AtomicUsize>,
     refusal: Option<Error>,
@@ -76,7 +70,6 @@ fn draft(event_type: &str, payload: &[u8]) -> EventDraftV1 {
     }
 }
 
-/// A valid output echoing the fixture invocation, with one annotation.
 fn output(drafts: Vec<EventDraftV1>) -> PluginOutputV1 {
     let mut output = PluginOutputV1 {
         invocation_id: test_support::invocation(b"observation").invocation_id,
@@ -168,14 +161,11 @@ fn fixture(
     (driver, handle, calls)
 }
 
-/// Offer the authorization of the Driver's own release and bytes for a pass.
 fn offer(driver: &CommunityDriverV1, handle: &CommunityPluginHandleV1) {
     let authorization = test_support::authorization_for(&driver.negotiated, &driver.component);
     let () = ok(handle.offer_authorization(authorization));
 }
 
-/// ADR-061 r9: an output whose annotation declares `[9; 32]` and whose draft
-/// and consumed lists are empty (revision 10), re-digested after the edit.
 fn annotated_output() -> PluginOutputV1 {
     let mut annotated = output(vec![draft("community.event", b"payload")]);
     annotated.trace_annotations[0].dependency_digests = vec![[9; 32]];
@@ -201,8 +191,6 @@ fn a_draft_maps_to_an_event_draft_or_is_rejected() {
     }
 }
 
-/// ADR-061 r10 4.1: under the V1 profile a draft's dependency digests are the
-/// guest's `UnsupportedSchema`, after the event type check.
 #[test]
 fn a_drafts_dependency_digests_are_unsupported_after_the_event_type_check() {
     let with_dependencies = EventDraftV1 {
@@ -217,7 +205,6 @@ fn a_drafts_dependency_digests_are_unsupported_after_the_event_type_check() {
     assert_eq!(map_draft(&malformed), Err(Error::InvalidGuestOutput));
 }
 
-/// The refusal is draft by draft in the guest's order.
 #[test]
 fn the_first_draft_with_digests_decides_before_a_later_bad_draft_is_reached() {
     let ordered = output(vec![
@@ -258,7 +245,6 @@ fn consumed_dependencies_are_unsupported_after_the_drafts_and_the_limit() {
     assert!(plain.outputs[0].direct_inputs.is_empty());
 }
 
-/// ADR-061 r9 test 1: an annotation's dependency digests are declared nowhere.
 #[test]
 fn annotation_dependency_digests_are_declared_nowhere() {
     let annotated = annotated_output();
@@ -276,7 +262,6 @@ fn drafts_are_mapped_in_the_guests_order_within_the_event_bytes_limit() {
     let payloads: Vec<&[u8]> = drafts.iter().map(|d| d.draft.payload.as_slice()).collect();
     assert_eq!(payloads, [&b"one"[..], &b"two"[..]]);
     assert_eq!(mapped_drafts(&two, 5), Err(Error::OutputLimitExceeded));
-    // Nothing above the limit is mapped partly; a bad draft stops the vector.
     let unmappable = output(vec![draft("a.b", b"one"), draft("BAD", b"two")]);
     assert_eq!(
         mapped_drafts(&unmappable, 100),
@@ -299,7 +284,6 @@ fn a_valid_output_is_staged_with_a_receipt_until_the_batch_commits() {
             bytes: b"next".to_vec()
         })
     );
-    // The next state is not adopted before the batch commits.
     assert_eq!(handle.committed_state(), initial());
     let receipts = handle.receipts();
     assert_eq!(receipts.len(), 1);
@@ -323,15 +307,11 @@ fn a_valid_output_is_staged_with_a_receipt_until_the_batch_commits() {
         handle.receipts()[0].disposition,
         ReceiptDispositionV1::Committed
     );
-    // A committed receipt keeps its output usage.
     assert_eq!(handle.receipts()[0].output_usage, Some(ONE_DRAFT_USAGE));
-    // A second commit has nothing staged and changes nothing.
     driver.commit_step();
     assert_eq!(handle.committed_state().bytes, b"next");
 }
 
-/// ADR-049 r9 test 1, extended by ADR-068 R4 test 1: the operational log, the metering and the
-/// output usage reach no step output.
 #[test]
 fn the_operational_log_metering_and_output_usage_reach_no_step_output() {
     let (mut driver, handle, _) = fixture(None);
@@ -357,8 +337,6 @@ fn the_operational_log_metering_and_output_usage_reach_no_step_output() {
     assert_eq!(receipts[0].output_digest, Some(digest));
 }
 
-/// ADR-068 R4 test 1: a staged output's receipt carries the host-measured output usage; a
-/// guest-declared failure, an output over the limit and a worker failure carry none.
 #[test]
 fn only_a_staged_receipt_carries_the_output_usage() {
     let (mut driver, handle, _) = fixture(None);
@@ -400,7 +378,6 @@ fn only_a_staged_receipt_carries_the_output_usage() {
         driver.accept([3; 16], report(over)).err(),
         Some(Error::OutputLimitExceeded)
     );
-    // The fixture's worker program does not exist: the launch fails.
     let (mut crashing, crashed, _) = fixture(None);
     offer(&crashing, &crashed);
     assert!(crashing
@@ -419,7 +396,6 @@ fn only_a_staged_receipt_carries_the_output_usage() {
     }
 }
 
-/// ADR-061 r9 test 2: the adapter's output carries nothing from the annotation.
 #[test]
 fn an_accepted_output_carries_nothing_from_its_annotation() {
     let (mut driver, handle, _) = fixture(None);
@@ -449,9 +425,7 @@ fn an_abort_discards_the_staged_state_and_receipt() {
         handle.receipts()[0].disposition,
         ReceiptDispositionV1::Discarded
     );
-    // A discarded receipt carries no output usage.
     assert_eq!(handle.receipts()[0].output_usage, None);
-    // A discarded receipt is never committed afterwards.
     driver.commit_step();
     assert_eq!(
         handle.receipts()[0].disposition,
@@ -490,7 +464,6 @@ fn an_unmappable_or_declared_failure_stages_nothing_and_keeps_its_receipt() {
     assert_eq!(receipts[0].output_digest, Some(digest));
     assert_eq!(receipts[0].failure, Some(Error::InvalidGuestOutput));
     assert_eq!(receipts[0].dropped_trace_annotations, 1);
-    // The guest's exact plugin-error, with its field ordinal, is kept.
     assert_eq!(receipts[1].output_digest, None);
     assert_eq!(receipts[1].failure, Some(Error::GuestDeclaredFailure));
     assert_eq!(receipts[1].guest_error, Some(guest));
@@ -545,7 +518,6 @@ fn driver_receipt(driver: &CommunityDriverV1) -> CommunityInvocationReceiptV1 {
     }
 }
 
-/// Every closed error with the availability its failure puts a Plugin in.
 fn every_error() -> Vec<(Error, Option<PluginAvailabilityV1>)> {
     use PluginAvailabilityV1 as Availability;
     let trap = Error::ComponentTrap {
@@ -628,7 +600,6 @@ fn a_quarantined_adapter_refuses_to_run_until_it_is_cleared() {
             availability: PluginAvailabilityV1::ResourceExhausted,
         }) if plugin_id == handle.plugin_id()
     ));
-    // The refusal never reached the context source and is not a new failure.
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     let mut registry = PluginRegistry::new();
@@ -654,7 +625,6 @@ fn a_quarantined_adapter_refuses_to_run_until_it_is_cleared() {
     );
     assert_eq!(handle.availability(), PluginAvailabilityV1::Available);
     assert_eq!(handle.last_failure(), None);
-    // Cleared, the adapter runs again and reaches its source.
     assert!(driver
         .step(TimelineId::new(), ObservationView::empty())
         .is_err());
@@ -729,7 +699,6 @@ fn registration_is_pinned_community_and_non_participant() {
     assert_eq!(registry.driver_count(), 1);
 }
 
-/// R8-W4: the production pin is accepted, and is the governed community pin.
 #[test]
 fn registration_accepts_the_production_community_pin() {
     let (driver, handle, _) = fixture(None);

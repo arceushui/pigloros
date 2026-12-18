@@ -1,13 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Argument-recording worker for the supervisor's mode token tests.
-//!
-//! Built only with the `test-support` feature, from `tests/` so that no
-//! production coverage or cargo-crap gate counts it. It reads one real request
-//! and answers a `drive` call with a state that is its own arguments after the
-//! program name, joined by single spaces, so a test can see exactly what the
-//! supervisor passed. It never runs a Component and checks no process state.
-
 use std::process::ExitCode;
 
 use pos_plugin_supervisor::test_support::METERING;
@@ -16,11 +8,8 @@ use pos_runtime::community_plugin_host::{
     plugin_output_digest_v1, InvocationReportV1, PluginOutputV1,
 };
 
-/// The request could not be read.
 const BAD_REQUEST: u8 = 2;
-/// The call was not `drive`.
 const NOT_DRIVE: u8 = 3;
-/// The response could not be written.
 const WRITE_FAILED: u8 = 5;
 
 fn main() -> ExitCode {
