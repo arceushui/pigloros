@@ -1355,6 +1355,11 @@ fn build_ordinal_guest_attempt_binds_ordinal_and_unique_nonce() -> TestResult {
     let second = build_ordinal_guest_attempt(&admitted, &evaluation, 1, 1_800_000_000)?;
     assert_ne!(first.spx1, second.spx1);
     assert!(!first.input.is_empty());
+    // The request nonce is drawn fresh, so the same case built twice is two
+    // distinct requests over the same input.
+    let again = build_ordinal_guest_attempt(&admitted, &evaluation, 0, 1_800_000_000)?;
+    assert_ne!(again.spx1, first.spx1);
+    assert_eq!(again.input, first.input);
 
     assert!(build_ordinal_guest_attempt(&admitted, &evaluation, 999, 1_800_000_000).is_err());
     assert!(build_ordinal_guest_attempt(&admitted, &evaluation, 0, 0).is_err());

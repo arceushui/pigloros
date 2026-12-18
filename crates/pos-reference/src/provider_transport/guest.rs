@@ -234,8 +234,8 @@ pub struct OrdinalGuestAttempt {
 }
 
 /// Build an independently verifiable attempt for installed case `ordinal` of
-/// `admitted` and `evaluation`, deriving a unique nonce, `SPX1`, `EAI1`, and
-/// grant commitment.
+/// `admitted` and `evaluation`: a fresh random request nonce, `SPX1`, `EAI1`,
+/// and the grant commitment.
 ///
 /// # Errors
 /// Returns [`GuestCommitmentError`] when encoding, case resolution, or
@@ -246,22 +246,21 @@ pub fn build_ordinal_guest_attempt(
     ordinal: u16,
     now_secs: u64,
 ) -> Result<OrdinalGuestAttempt, GuestCommitmentError> {
-    let [hi, lo] = ordinal.to_be_bytes();
-    let nonce_digest = blake3::hash(&[0x4e, 0x49, hi, lo]);
-    let mut nonce = [0u8; 16];
-    nonce.copy_from_slice(&nonce_digest.as_bytes()[..16]);
-
     let mut input = Vec::new();
-    let spx1 = admitted
-        .bootstrap()
-        .resolve_installed_case(evaluation, ordinal)
+    let spx1 = crate::selector::installation::authority::fresh_selector_id()
         .ok()
-        .and_then(|resolved| {
+        .zip(
+            admitted
+                .bootstrap()
+                .resolve_installed_case(evaluation, ordinal)
+                .ok(),
+        )
+        .and_then(|(nonce, resolved)| {
             crate::adapter_transport::write_attempt(&mut input, resolved.attempt())
                 .ok()
-                .map(|()| resolved)
+                .map(|()| (nonce, resolved))
         })
-        .and_then(|resolved| {
+        .and_then(|(nonce, resolved)| {
             crate::selector_protocol::execute_request_for_case(
                 admitted,
                 evaluation,
