@@ -17,7 +17,6 @@ const ORPHAN_MILLISECONDS: &str = "600000";
 const MEMORY_CHUNK: usize = 1 << 20;
 const OUTPUT_FILLER: u8 = 0x5a;
 const HELD_FILLER: u8 = 0xa5;
-const FILL_CHUNK: usize = 8 << 10;
 const FILL_FILE_BYTES: u64 = 1 << 20;
 const MALFORMED: &[u8] = b"not an EAO1 stream\n";
 
@@ -303,19 +302,34 @@ impl Filled {
     }
 }
 
+/// Write up to `bytes` filler bytes to `file`, and count the bytes it accepts
+/// before the first refusal: the copy's source is exactly `bytes` long, so the
+/// fill always ends, and a refused or zero-length write ends it early.
 fn accepted_bytes(file: &mut impl Write, bytes: u64) -> u64 {
-    let chunk = [HELD_FILLER; FILL_CHUNK];
-    let mut accepted = 0;
-    while accepted < bytes {
-        let want = chunk
-            .len()
-            .min(usize::try_from(bytes - accepted).unwrap_or(FILL_CHUNK));
-        match file.write(&chunk[..want]) {
-            Ok(0) | Err(_) => break,
-            Ok(written) => accepted += written as u64,
-        }
+    let mut counted = Counted {
+        inner: file,
+        written: 0,
+    };
+    io::copy(&mut io::repeat(HELD_FILLER).take(bytes), &mut counted).ok();
+    counted.written
+}
+
+/// A writer that counts the bytes its inner writer accepts.
+struct Counted<'a, W> {
+    inner: &'a mut W,
+    written: u64,
+}
+
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.written += written as u64;
+        Ok(written)
     }
-    accepted
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Judge a fill past the work area's ceiling from the bytes it `accepted`, or
@@ -391,6 +405,66 @@ mod tests {
         assert_eq!(orphan_outcome(None, false), Ok(After::Report));
         assert_eq!(orphan_outcome(Some(7), true), Ok(After::Report));
         assert_eq!(orphan_outcome(Some(7), false), Ok(After::Report));
+    }
+
+    /// Accepts `room` bytes, in writes of at most `step`, then refuses; its
+    /// flush always fails.
+    struct Partial {
+        room: usize,
+        step: usize,
+        accepted: usize,
+    }
+
+    impl Write for Partial {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let written = buf.len().min(self.step).min(self.room - self.accepted);
+            self.accepted += written;
+            if written == 0 {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            } else {
+                Ok(written)
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[test]
+    fn a_fill_counts_exactly_the_bytes_written_before_the_refusal() {
+        let mut short = Partial {
+            room: 10_000,
+            step: 3_000,
+            accepted: 0,
+        };
+        assert_eq!(accepted_bytes(&mut short, 50_000), 10_000);
+        assert_eq!(short.accepted, 10_000);
+        let mut roomy = Partial {
+            room: 50_000,
+            step: 7,
+            accepted: 0,
+        };
+        assert_eq!(accepted_bytes(&mut roomy, 20_001), 20_001);
+        assert_eq!(roomy.accepted, 20_001);
+        assert_eq!(accepted_bytes(&mut roomy, 0), 0);
+    }
+
+    #[test]
+    fn a_counted_writer_reports_its_inner_flush() {
+        let mut inner = Partial {
+            room: 0,
+            step: 1,
+            accepted: 0,
+        };
+        let mut counted = Counted {
+            inner: &mut inner,
+            written: 0,
+        };
+        assert_eq!(
+            counted.flush().map_err(|error| error.kind()),
+            Err(io::ErrorKind::BrokenPipe)
+        );
     }
 
     #[test]

@@ -16,7 +16,10 @@ const AUTHORIZATION_DOMAIN: &[u8] = b"pigloros/owner-destroy/v1\0";
 
 /// The authorization digest of the destruction of `identity`: the domain, the
 /// owner id, the epoch in eight big-endian bytes and the material digest.
-fn authorization_digest(identity: &KeyIdentityV1, material_digest: &Hash) -> Hash {
+pub(in crate::sqlite) fn authorization_digest(
+    identity: &KeyIdentityV1,
+    material_digest: &Hash,
+) -> Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(AUTHORIZATION_DOMAIN);
     hasher.update(identity.owner_id.as_str().as_bytes());
