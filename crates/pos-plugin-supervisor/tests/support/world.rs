@@ -1,6 +1,3 @@
-//! The pass world: a registry over an in-memory store (`MemoryStore` or `SQLite`), with community
-//! Drivers on the probe or the real worker.
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -37,7 +34,6 @@ use crate::{
 
 type Error = CommunityPluginHostErrorV1;
 
-/// The Plugin state before a Driver's first committed step.
 #[must_use]
 pub fn initial() -> CommunityStateV1 {
     CommunityStateV1 {
@@ -46,8 +42,6 @@ pub fn initial() -> CommunityStateV1 {
     }
 }
 
-/// The host ABI that the signed-release world's PMF1 requires: ABI 0.0 to 0.1 and the `clock`
-/// feature.
 fn host_abi() -> CommunityPluginHostAbiV1 {
     ok(CommunityPluginHostAbiV1::new(
         0,
@@ -56,9 +50,6 @@ fn host_abi() -> CommunityPluginHostAbiV1 {
     ))
 }
 
-/// The host's invocation inputs, one distinct invocation ID per member.
-///
-/// A source built with [`Self::switched`] refuses with `InvalidInvocation` while its flag is set.
 #[derive(Debug)]
 pub struct Source {
     invocation_id: [u8; 16],
@@ -66,7 +57,6 @@ pub struct Source {
 }
 
 impl Source {
-    /// A source whose invocation ID is `byte` repeated.
     #[must_use]
     pub const fn numbered(byte: u8) -> Self {
         Self {
@@ -75,7 +65,6 @@ impl Source {
         }
     }
 
-    /// As [`Self::numbered`], refusing every context while `refuse` is set.
     #[must_use]
     pub const fn switched(byte: u8, refuse: Arc<AtomicBool>) -> Self {
         Self {
@@ -112,9 +101,6 @@ impl InvocationContextSourceV1 for Source {
     }
 }
 
-/// A source that panics while the Driver builds its invocation.
-///
-/// It unwinds with `std::panic::resume_unwind`, since `clippy::panic` is denied.
 #[derive(Debug)]
 pub struct PanickingSource;
 
@@ -129,26 +115,19 @@ impl InvocationContextSourceV1 for PanickingSource {
     }
 }
 
-/// A store a pass world commits to: the scheduled-admission store, which also hosts the ADR-119
-/// composition fallback registry on its connection.
 pub trait PassStoreV1: ScheduledAdmissionStoreV1 + CompositionFallbackRegistryV1 {}
 
 impl<T: ScheduledAdmissionStoreV1 + CompositionFallbackRegistryV1 + ?Sized> PassStoreV1 for T {}
 
-/// The Event store a pass world commits to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreKind {
-    /// `MemoryStore`.
     Memory,
-    /// `SqliteStore` on an in-memory database.
     Sqlite,
 }
 
 impl StoreKind {
-    /// Every store kind, `MemoryStore` first.
     pub const ALL: [Self; 2] = [Self::Memory, Self::Sqlite];
 
-    /// The store's tag: `memory` or `sqlite`.
     #[must_use]
     pub const fn tag(self) -> &'static str {
         match self {
@@ -157,7 +136,6 @@ impl StoreKind {
         }
     }
 
-    /// A fresh, empty store of this kind.
     fn open(self) -> Box<dyn PassStoreV1> {
         match self {
             Self::Memory => Box::new(MemoryStore::new()),
@@ -166,21 +144,18 @@ impl StoreKind {
     }
 }
 
-/// One staged scheduled pass and the host inputs of its commit.
 #[derive(Debug)]
 pub struct Staged {
     head: Seq,
     revisions: PipelineSecurityRevisionsV1,
 }
 
-/// One registered member and what its pass authorization is for.
 struct Member {
     handle: CommunityPluginHandleV1,
     negotiated: NegotiatedCommunityPluginV1,
     component: Vec<u8>,
 }
 
-/// What a pass observed before it is staged.
 struct Observed {
     revisions: PipelineSecurityRevisionsV1,
     head: Seq,
@@ -188,7 +163,6 @@ struct Observed {
     chain: Vec<TimelineMeta>,
 }
 
-/// The inputs of one `run_pass`, which its request borrows.
 #[derive(Debug)]
 pub struct Prepared {
     timeline: TimelineId,
@@ -199,7 +173,6 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// The request of a pass at `tick` that commits through `port`.
     #[must_use]
     pub fn request<'a>(
         &'a self,
@@ -217,7 +190,6 @@ impl Prepared {
         }
     }
 
-    /// As [`Self::request`], with the plain anchored stage call, which takes no committed prefix.
     #[must_use]
     pub fn anchored_request<'a>(
         &'a self,
@@ -231,70 +203,46 @@ impl Prepared {
     }
 }
 
-/// A Driver built from a gated release.
 pub struct GatedSpec {
-    /// The Plugin's diagnostic name.
     pub name: &'static str,
-    /// The one Event type the Plugin owns.
     pub event_type: &'static str,
-    /// The gated release the Driver is built from; its Component bytes name the probe's
-    /// behaviour.
     pub gated: GatedCommunityReleaseV1,
-    /// The host profile the Driver negotiates under: the fixture profile for the probe worker,
-    /// or the profile of the real worker's pinned runtime and the wanted mode.
     pub profile: CommunityPluginExecutionProfileV1,
-    /// The worker watchdog.
     pub watchdog: Duration,
-    /// The source of the Driver's invocations.
     pub source: Box<dyn InvocationContextSourceV1>,
-    /// Whether to register the Driver in the registry; an unregistered Driver cannot be synced.
     pub register: bool,
 }
 
-/// What the composition keeps of a Driver built from a gated release.
 #[derive(Debug)]
 pub struct GatedMember {
-    /// The Driver's handle.
     pub handle: CommunityPluginHandleV1,
-    /// The Plugin ID text and release pair the Driver was built for.
     pub expected: CommunityPluginExpectationV1,
-    /// Shared supervisor counter for observing actual worker launches.
     pub supervisor: CommunityPluginSupervisorV1,
 }
 
-/// A registry over an in-memory store, and the Drivers registered in it.
 pub struct World {
     program: PathBuf,
     fixture_members: Vec<Member>,
     kind: StoreKind,
-    /// The store the passes commit to; borrow it as a port with `store.as_mut()`.
     pub store: Box<dyn PassStoreV1>,
-    /// The registry the Drivers are registered in.
     pub registry: PluginRegistry,
-    /// The open erasure gate.
     pub gate: Arc<ErasureContainmentGateV1>,
-    /// The Timeline the passes run on.
     pub timeline: TimelineId,
     member_count: u8,
     attempt_count: u8,
 }
 
 impl World {
-    /// A world on `MemoryStore` whose Drivers launch the worker at `program`.
     #[must_use]
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Self::on(StoreKind::Memory, program)
     }
 
-    /// A world on a fresh store of `kind` whose Drivers launch the worker at `program`.
     #[must_use]
     pub fn on(kind: StoreKind, program: impl Into<PathBuf>) -> Self {
         Self::with_store(kind, kind.open(), program)
     }
 
-    /// A world on `store`, a fresh store of `kind` (for example a file-backed `SQLite` store,
-    /// which the composition fallback registry needs for WAL), whose Drivers launch the worker
-    /// at `program`.
     #[must_use]
     pub fn with_store(
         kind: StoreKind,
@@ -302,8 +250,6 @@ impl World {
         program: impl Into<PathBuf>,
     ) -> Self {
         let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
-        // The registry takes the trait object, so this clone must unsize: `Arc::clone(&gate)`
-        // would infer the trait object as the clone's type and fail to type-check.
         let shared: Arc<dyn ErasureGate> = gate.clone();
         let () = ok(store.bind_erasure_gate(Arc::clone(&gate)));
         let timeline = ok(store.create_timeline("community-pass")).id();
@@ -320,7 +266,6 @@ impl World {
         }
     }
 
-    /// The kind of store this world commits to.
     #[must_use]
     pub const fn kind(&self) -> StoreKind {
         self.kind
@@ -332,7 +277,6 @@ impl World {
         supervisor.unwrap_or_else(|| std::panic::resume_unwind(Box::new("invalid supervisor")))
     }
 
-    /// The settings of a Driver of `plugin` over `source`, on this world's worker.
     fn settings_for(
         &self,
         plugin: &DriverPlugin,
@@ -350,7 +294,6 @@ impl World {
         }
     }
 
-    /// Register `driver` of `plugin` under the pin of the member added last.
     fn register(&mut self, plugin: &DriverPlugin, driver: CommunityDriverV1) {
         let pin = community_pin(self.member_count, &format!("community-{}", plugin.name));
         let () = ok(register_community_driver(
@@ -361,10 +304,6 @@ impl World {
         ));
     }
 
-    /// Register one community Plugin whose Component bytes name the probe's behaviour.
-    ///
-    /// The Driver is built from the `test-support` fixtures: nothing was gated, and its
-    /// authorizations come from `offer_all`.
     pub fn add(
         &mut self,
         name: &'static str,
@@ -392,10 +331,8 @@ impl World {
         handle
     }
 
-    /// Build a Driver from a gated release, and register it when `spec.register` says so.
-    ///
     /// # Errors
-    /// Returns the refusal of `CommunityDriverConfigV1::from_gated`.
+    /// Returns any refusal from `CommunityDriverConfigV1::from_gated`.
     pub fn add_gated(&mut self, spec: GatedSpec) -> Result<GatedMember, Error> {
         let GatedSpec {
             name,
@@ -438,8 +375,6 @@ impl World {
         })
     }
 
-    /// Start a pass for every member added by [`Self::add`]: drop what the last pass left in its
-    /// slot and offer a fresh test authorization.
     pub fn offer_all(&self) {
         for member in &self.fixture_members {
             member.handle.close_pass();
@@ -449,8 +384,6 @@ impl World {
         }
     }
 
-    /// Observe the Timeline: the admission fence revisions, the Logical Head, the committed prefix
-    /// and the Fork ancestry.
     fn observe(&mut self) -> Result<Observed, RuntimeError> {
         let revisions = LocalScheduledAdmissionHostV1::shared(
             &pos_core::AuthorityTrustRootSealV1::for_composition_root(),
@@ -467,21 +400,15 @@ impl World {
         })
     }
 
-    /// Observe, then stage one anchored pass over the committed prefix, with a fresh test
-    /// authorization offered to every member added by [`Self::add`].
-    ///
     /// # Errors
-    /// Returns the registry's observation or staging error.
+    /// Returns any registry observation or staging error.
     pub fn stage(&mut self) -> Result<Staged, RuntimeError> {
         self.offer_all();
         self.stage_offered()
     }
 
-    /// As [`Self::stage`], without offering: the Drivers find in their slots whatever the caller
-    /// left there.
-    ///
     /// # Errors
-    /// Returns the registry's observation or staging error.
+    /// Returns any registry observation or staging error.
     pub fn stage_offered(&mut self) -> Result<Staged, RuntimeError> {
         let Observed {
             revisions,
@@ -494,7 +421,6 @@ impl World {
             .map(|_| Staged { head, revisions })
     }
 
-    /// The host's admission inputs for a pass observed at `head`, fresh each time.
     fn admission_at(
         &mut self,
         revisions: PipelineSecurityRevisionsV1,
@@ -519,15 +445,12 @@ impl World {
         }
     }
 
-    /// The host's admission inputs for the staged pass, fresh each time.
     pub fn admission(&mut self, staged: &Staged) -> ScheduledPassAdmissionV1 {
         self.admission_at(staged.revisions, staged.head)
     }
 
-    /// Admit the staged pass.
-    ///
     /// # Errors
-    /// Returns the registry's admission error.
+    /// Returns any registry admission error.
     pub fn admit(
         &mut self,
         staged: &Staged,
@@ -537,20 +460,15 @@ impl World {
             .admit_scheduled_pass(self.store.as_mut(), &admission)
     }
 
-    /// Stage and atomically admit one whole pass.
-    ///
     /// # Errors
-    /// Returns the registry's staging or admission error.
+    /// Returns any registry staging or admission error.
     pub fn pass(&mut self) -> Result<Option<PipelineCommitReceiptV1>, RuntimeError> {
         let staged = self.stage()?;
         self.admit(&staged)
     }
 
-    /// Observe the Timeline and prepare the inputs of one `run_pass` that the caller builds the
-    /// request of with [`Prepared::request`], so that it can pick the admission port.
-    ///
     /// # Errors
-    /// Returns the registry's observation error.
+    /// Returns any registry observation error.
     pub fn prepare(&mut self) -> Result<Prepared, RuntimeError> {
         let observed = self.observe()?;
         let admission = self.admission_at(observed.revisions, observed.head);
@@ -563,10 +481,8 @@ impl World {
         })
     }
 
-    /// Run one host pass at `tick` that commits to this world's store.
-    ///
     /// # Errors
-    /// Returns the registry's observation error; the pass's own failures are in the outcome.
+    /// Returns any registry observation error; pass failures are reported in the outcome.
     pub fn run<M: CommunityPluginMemberV1>(
         &mut self,
         host: &mut CommunityPluginHostV1<M>,
@@ -579,13 +495,11 @@ impl World {
         Ok(host.run_pass(&mut self.registry, trust, wall, request))
     }
 
-    /// Every Event on the world's Timeline.
     #[must_use]
     pub fn events(&self) -> Vec<Event> {
         ok(self.store.read(self.timeline, SeqRange::all()))
     }
 
-    /// Mirror each handle's availability into the registry.
     pub fn sync(&mut self, handles: &[&CommunityPluginHandleV1]) {
         for handle in handles {
             let () = ok(handle.sync_registry(&mut self.registry));

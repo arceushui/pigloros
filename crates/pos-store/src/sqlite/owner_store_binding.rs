@@ -905,11 +905,7 @@ pub(super) mod retained {
 
 /// Close every connection a test build parked instead of retaining.
 #[cfg(any(test, feature = "test-support"))]
-#[allow(
-    clippy::redundant_pub_crate,
-    reason = "the crate root re-exports it through the composition module"
-)]
-pub(crate) fn reclaim_retained_connections() {
+pub fn reclaim_retained_connections() {
     retained::reclaim();
 }
 

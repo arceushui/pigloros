@@ -1,16 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Fault-injection worker for the supervisor's black-box tests.
-//!
-//! Built only with the `test-support` feature, from `tests/` so that no
-//! production coverage or cargo-crap gate counts it: the supervisor's black-box
-//! tests drive it, and its abort and hang behaviours cannot flush a coverage
-//! profile. It runs the same worker
-//! process checks as the Component worker, reads one real request, and then
-//! behaves as the request's Component bytes name: it reports its own process
-//! state, returns a chosen guest value or failure, or misbehaves in one
-//! specific way. It never runs a Component.
-
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -28,9 +17,7 @@ use pos_runtime::community_plugin_host::{
 use rustix::process::{getpid, getppid, getrlimit, Pid, Resource};
 use rustix::stdio::dup2_stdout;
 
-/// Longest a misbehaving probe stays alive, so no test can hang forever.
 const LINGER: Duration = Duration::from_mins(1);
-/// The canonical `FuelExhausted` response envelope.
 const FUEL: [u8; 10] = [0x83, 0x64, b'P', b'W', b'R', b'1', 0x01, 0x82, 0x02, 0x03];
 
 fn main() -> ExitCode {
@@ -65,15 +52,10 @@ fn serve(request: &WorkerRequestV1) -> ExitCode {
         b"hang" => linger(),
         b"garbage" => raw(&[&[0_u8, 0, 0, 1][..], &[0xff][..]]),
         b"noncanonical" => {
-            // The version 1 in a two-byte head instead of its shortest form.
             let bytes = [&FUEL[..6], &[0x18, 0x01], &FUEL[7..]].concat();
             raw(&[&frame_prefix(bytes.len()), &bytes])
         }
         b"truncated" => raw(&[&frame_prefix(FUEL.len()), &FUEL[..FUEL.len() - 1]]),
-        // `oversize` and `trailing` end in `linger()`, not in an exit: the
-        // supervisor sees the fault before the pipe closes and kills the probe
-        // at once, and a coverage-instrumented probe killed while it writes its
-        // profile at exit leaves a corrupt `.profraw` that fails the whole run.
         b"oversize" => {
             let limits = request.negotiation.limits;
             let limit = WorkerFrameLimitsV1::for_limits(&limits).response_bytes();
@@ -94,15 +76,12 @@ fn serve(request: &WorkerRequestV1) -> ExitCode {
         }
         b"close-then-linger" => {
             reply(&Err(CommunityPluginHostErrorV1::FuelExhausted));
-            // Replace stdout by /dev/null: the supervisor sees the end of the
-            // output while this process keeps running.
             let closed = std::fs::File::open("/dev/null")
                 .ok()
                 .and_then(|null| dup2_stdout(&null).ok());
             closed.map_or_else(|| ExitCode::from(6), |()| linger())
         }
         b"allocate" => {
-            // One GiB: more than the data ceiling of a 64 KiB-memory invocation.
             let allocation = std::hint::black_box(vec![0_u8; 1 << 30]);
             reply(&Ok(produced(request, &allocation[..1], false)))
         }
@@ -110,19 +89,10 @@ fn serve(request: &WorkerRequestV1) -> ExitCode {
     }
 }
 
-/// A `drive` return with one `EventDraft` whose shape the Component bytes name.
-///
-/// The bytes are `<mode>:<event type>`. `draft` carries the event type as its
-/// payload and `next` as the next state. `chain` carries the prior state as
-/// its payload and the prior state plus `+` as the next state, so the state
-/// the host feeds back is visible in the committed Event. `deps` adds a
-/// dependency digest, and `consumed` consumes one; the host refuses both as
-/// `UnsupportedSchema` under the V1 profile.
 fn serve_draft(request: &WorkerRequestV1) -> Option<ExitCode> {
     let mut parts = request.component.splitn(2, |byte| *byte == b':');
     let mode = parts.next()?;
     let event_type = String::from_utf8_lossy(parts.next()?).into_owned();
-    // A describe call (and an unknown mode) takes the shared `None` path.
     let (WorkerCallV1::Reduce(invocation) | WorkerCallV1::Drive(invocation)) = &request.call else {
         return None;
     };
@@ -166,7 +136,6 @@ fn serve_draft(request: &WorkerRequestV1) -> Option<ExitCode> {
     }))))
 }
 
-/// A `drive` return carrying the guest's own `plugin-error`.
 const fn guest_error() -> WorkerReturnV1 {
     WorkerReturnV1::Produced(InvocationReportV1 {
         result: Err(GuestPluginErrorV1 {
@@ -179,7 +148,6 @@ const fn guest_error() -> WorkerReturnV1 {
     })
 }
 
-/// The export the request calls and the simulation time it carries, as `export:time`.
 fn echoed_call(request: &WorkerRequestV1) -> String {
     let export = match &request.call {
         WorkerCallV1::Reduce(_) => "reduce",
@@ -189,7 +157,6 @@ fn echoed_call(request: &WorkerRequestV1) -> String {
     format!("{export}:{}", request.host_inputs.simulation_time)
 }
 
-/// A `reduce` or `drive` return carrying `state`, whatever the call was.
 fn produced(request: &WorkerRequestV1, state: &[u8], tampered: bool) -> WorkerReturnV1 {
     let invocation_id = match &request.call {
         WorkerCallV1::Reduce(invocation) | WorkerCallV1::Drive(invocation) => {
@@ -215,7 +182,6 @@ fn produced(request: &WorkerRequestV1, state: &[u8], tampered: bool) -> WorkerRe
     })
 }
 
-/// The descriptor of the transported release, or of another Plugin.
 fn described(request: &WorkerRequestV1, foreign: bool) -> WorkerReturnV1 {
     let negotiation = &request.negotiation;
     let plugin_id = if foreign {
@@ -266,7 +232,6 @@ fn linger() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `name=value` lines describing this process from the inside.
 fn report() -> String {
     let environment: Vec<String> = std::env::vars_os()
         .map(|(name, _)| name.to_string_lossy().into_owned())
