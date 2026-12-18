@@ -18,7 +18,9 @@ use pos_core::{
 };
 use pos_store::memory::MemoryStore;
 use pos_store::owner_store_binding::OwnerStoreContextV1;
-use pos_store::owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1};
+use pos_store::owner_store_composition::{
+    reclaim_retained_connections_for_test, release_retired_roots_in, OwnerStoreRootGuardV1,
+};
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::qualified_host_store::{QualifiedHostStoreV1, StoreRefusalV1};
 use pos_store::sqlite::{
@@ -67,8 +69,17 @@ fn bind_profile(path: &Path) -> TestResult {
 }
 
 fn plant_pending_row(path: &Path) -> TestResult {
+    plant_lease_generation(path)?;
+    insert_pending_row(path)
+}
+
+fn plant_lease_generation(path: &Path) -> TestResult {
     let text = path.to_str().ok_or("path")?;
     SqliteStore::open(text)?.plant_consent_lease_generation_for_test(1)?;
+    Ok(())
+}
+
+fn insert_pending_row(path: &Path) -> TestResult {
     rusqlite::Connection::open(path)?.execute(
         "INSERT INTO consent_revocation_journal
          (journal_seq, operation_id, generation, timeline_id, subject_id, grantee_id,
@@ -89,6 +100,7 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        reclaim_retained_connections_for_test();
         release_retired_roots_in(self.directory.path());
     }
 }
