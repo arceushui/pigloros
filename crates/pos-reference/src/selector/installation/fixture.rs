@@ -1294,8 +1294,8 @@ mod tests {
         for (text, count, digest) in [
             (
                 GUEST_SYSCALLS_X86_64,
-                140,
-                "e5c6a308948e24ccc2c7afa09f3aa562c6579fc201978160a2e1db1f293df5cf",
+                144,
+                "e3a0f604b1af9040126cf2e7ec765b7a2ad694f276790ceac8ca9f8b59937cd3",
             ),
             (
                 GUEST_SYSCALLS_AARCH64,
