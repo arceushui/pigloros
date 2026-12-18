@@ -1,5 +1,3 @@
-//! Public type/ownership witnesses, not protected-store adapter conformance.
-
 use pos_core::{CanonicalBytes, EntityId, FieldStateV1, TimelineId};
 use pos_crypto::subject_field_read::{
     SubjectFieldOwnerReadErrorV1 as OuterError, SubjectFieldOwnerReadPortV1,
@@ -40,8 +38,6 @@ impl SubjectFieldOwnerReadPortV1 for RefusalWitness {
     }
 }
 
-// Exhaustive client handling proves the public closed names/classifications are
-// expressible. It does not prove a real adapter's delivery or quarantine behavior.
 const fn delivery_occurred(error: OuterError) -> bool {
     match error {
         OuterError::ContextQuarantined
@@ -68,7 +64,6 @@ fn dyn_port_transfers_all_five_outcomes_and_exact_selection() {
         Err(FieldError::NoValue),
     ];
     for outcome in outcomes {
-        // This expected clone is a test oracle, released before consuming wipe.
         let expected = outcome.clone();
         let mut witness = OutcomeWitness {
             outcome,

@@ -1,9 +1,3 @@
-//! Purpose-limited Ed25519 operations for ADR-106 Fork authentication.
-//!
-//! This module performs portable cryptographic validation only. Credential
-//! custody, trusted authentication production, and durable Fork-admission
-//! orchestration remain owned by the Gateway and store adapters.
-
 use std::{io::Cursor, ops::RangeInclusive};
 
 use ciborium::value::Value;
@@ -32,12 +26,10 @@ const OPEN_DOMAIN: &[u8] = b"pigloros/fork-admission-host-open/v1";
 const COMMAND_DOMAIN: &[u8] = b"pigloros/fork-admission-host-command/v1";
 const RECOVERY_DOMAIN: &[u8] = b"pigloros/fork-admission-recovery/v1";
 
-// ADR-106 field positions. Every record starts with marker (0) and version (1).
 const FIRST_PAYLOAD_FIELD: usize = 2;
 const FAI1_FIELDS: usize = 6;
 const FAI1_HOST_KEY: usize = 4;
 const FAO1_FIELDS: usize = 5;
-// POC1 and FCC1 share fields 2..=6: store, session, operation, and digests.
 const COMMAND_EVIDENCE_DIGEST: usize = 5;
 const COMMAND_PRINCIPAL_DIGEST: usize = 6;
 const POC1_FIELDS: usize = 8;
@@ -54,7 +46,6 @@ const FRC1_FIELDS: usize = 6;
 const FRC1_OPERATION_KIND: usize = 4;
 const FRC1_OPERATION_ID: usize = 5;
 
-/// Closed failures for Fork-authentication signatures and typed host proofs.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ForkAuthenticationSignatureErrorV1 {
     #[error("Fork authentication signing seed is invalid")]
@@ -69,26 +60,16 @@ pub enum ForkAuthenticationSignatureErrorV1 {
     InvalidRecord,
 }
 
-/// A verified FAE1 whose policy provenance has been checked.
-///
-/// The host signing API requires this type so a caller cannot substitute a
-/// merely decodable FAE1 for policy-verified authentication evidence.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedAuthenticatedPrincipalEvidenceV1(AuthenticatedPrincipalEvidenceV1);
 
 impl VerifiedAuthenticatedPrincipalEvidenceV1 {
-    /// Return the exact policy-verified FAE1.
     #[must_use]
     pub const fn evidence(&self) -> &AuthenticatedPrincipalEvidenceV1 {
         &self.0
     }
 }
 
-/// Verify FAE1 against the selected FAP1 adapter policy.
-///
-/// This verifies only the exact ADR-106 adapter signature and policy facts. It
-/// does not resolve an Owner, check expiry, or grant durable authority.
-///
 /// # Errors
 /// Rejects missing or insufficient adapter policy, a malformed or small-order
 /// (weak) verification key, and any signature that is not a strict Ed25519
@@ -125,11 +106,6 @@ pub fn verify_authenticated_principal_evidence_v1(
         .map(|()| VerifiedAuthenticatedPrincipalEvidenceV1(evidence))
 }
 
-/// Verify the one-use FAI1 proof under the host key named by its challenge.
-///
-/// This verifies the signature only. The store must still consume its own
-/// outstanding challenge and atomically decide whether FAH1 may be inserted.
-///
 /// # Errors
 /// Rejects invalid canonical encoding, host key, or signature.
 pub fn verify_fork_admission_initialize_v1(
@@ -148,11 +124,6 @@ pub fn verify_fork_admission_initialize_v1(
         })
 }
 
-/// Verify a fresh FAO1 proof against the exact persisted FAH1 identity.
-///
-/// This does not grant a session: the store must compare and consume its own
-/// outstanding open challenge after loading the unique durable FAH1 row.
-///
 /// # Errors
 /// Rejects unequal store or policy binding, invalid canonical encoding, host
 /// key, or signature.
@@ -180,12 +151,6 @@ pub fn verify_fork_admission_open_v1(
     })
 }
 
-/// Verify FAC1 under the durable Fork-admission host key.
-///
-/// This checks only the exact command-purpose signature preimage. The store
-/// still owns session, policy, evidence provenance, expiry, and durable-state
-/// checks.
-///
 /// # Errors
 /// Rejects an invalid host key or a signature that was produced for another
 /// purpose, command, or authentication evidence.
@@ -205,11 +170,6 @@ pub fn verify_fork_admission_host_command_v1(
         })
 }
 
-/// Verify FRP1 under the durable Fork-admission host key.
-///
-/// This is purpose-limited to lookup-only recovery and cannot validate FAC1.
-/// Store code must still bind the proof to its current authority session.
-///
 /// # Errors
 /// Rejects an invalid host key or a signature made for another domain or
 /// recovery command.
@@ -229,8 +189,6 @@ pub fn verify_fork_admission_recovery_proof_v1(
         })
 }
 
-/// Non-cloneable nonzero-seed Ed25519 material shared by the purpose-limited
-/// public signing keys. It never exposes the raw seed or a generic signer.
 struct SeedSigningKeyV1 {
     signing_key: Box<SigningKey>,
     public_key: [u8; 32],
@@ -255,28 +213,20 @@ impl SeedSigningKeyV1 {
     }
 }
 
-/// Non-cloneable Ed25519 material that can sign only a typed APR1.
 pub struct ForkAuthenticationAdapterSigningKeyV1(SeedSigningKeyV1);
 
 impl ForkAuthenticationAdapterSigningKeyV1 {
-    /// Construct adapter signing material from one nonzero Ed25519 seed.
-    ///
-    /// The local seed copy is zeroized after the signing key has been built.
-    ///
     /// # Errors
-    /// Rejects the all-zero seed required to fail closed by ADR-107.
+    /// Rejects the all-zero seed.
     pub fn from_seed(seed: [u8; 32]) -> Result<Self, ForkAuthenticationSignatureErrorV1> {
         SeedSigningKeyV1::from_seed(seed).map(Self)
     }
 
-    /// Return the corresponding public verification key.
     #[must_use]
     pub const fn public_key(&self) -> [u8; 32] {
         self.0.public_key
     }
 
-    /// Sign exactly one validated APR1 into FAE1.
-    ///
     /// # Errors
     /// Rejects an APR1 that fails its core structural validation.
     pub fn sign_authenticated_principal(
@@ -299,30 +249,20 @@ impl ForkAuthenticationAdapterSigningKeyV1 {
     }
 }
 
-/// Non-cloneable Ed25519 material for ADR-106 host proofs.
-///
-/// It offers no generic signing operation and never exposes the raw seed.
 pub struct ForkHostSigningKeyV1(SeedSigningKeyV1);
 
 impl ForkHostSigningKeyV1 {
-    /// Construct host signing material from one nonzero Ed25519 seed.
-    ///
-    /// The local seed copy is zeroized after the signing key has been built.
-    ///
     /// # Errors
-    /// Rejects the all-zero seed required to fail closed by ADR-107.
+    /// Rejects the all-zero seed.
     pub fn from_seed(seed: [u8; 32]) -> Result<Self, ForkAuthenticationSignatureErrorV1> {
         SeedSigningKeyV1::from_seed(seed).map(Self)
     }
 
-    /// Return the corresponding public verification key.
     #[must_use]
     pub const fn public_key(&self) -> [u8; 32] {
         self.0.public_key
     }
 
-    /// Sign one exact canonical FAI1 initialize challenge.
-    ///
     /// # Errors
     /// Rejects a noncanonical or structurally invalid FAI1 payload.
     pub fn sign_initialize(
@@ -333,8 +273,6 @@ impl ForkHostSigningKeyV1 {
             .map(|()| self.0.sign(INITIALIZE_DOMAIN, &[challenge]))
     }
 
-    /// Sign one exact canonical FAO1 open challenge.
-    ///
     /// # Errors
     /// Rejects a noncanonical or structurally invalid FAO1 payload.
     pub fn sign_open(
@@ -344,8 +282,6 @@ impl ForkHostSigningKeyV1 {
         validate_fao1(challenge).map(|()| self.0.sign(OPEN_DOMAIN, &[challenge]))
     }
 
-    /// Sign one exact POC1 or FCC1 plus policy-verified FAE1.
-    ///
     /// # Errors
     /// Rejects malformed/noncanonical command bytes. The typed evidence cannot
     /// be constructed without an earlier FAP1 policy and Ed25519 check.
@@ -364,8 +300,6 @@ impl ForkHostSigningKeyV1 {
             .map(|evidence_bytes| self.0.sign(COMMAND_DOMAIN, &[command, &evidence_bytes]))
     }
 
-    /// Sign one exact canonical FRC1 recovery command.
-    ///
     /// # Errors
     /// Rejects a noncanonical or structurally invalid FRC1 payload.
     pub fn sign_recovery(
@@ -376,7 +310,6 @@ impl ForkHostSigningKeyV1 {
     }
 }
 
-/// Build the ADR-106 signature preimage `domain || parts...`.
 fn preimage(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     let mut preimage =
         Vec::with_capacity(domain.len() + parts.iter().map(|part| part.len()).sum::<usize>());
@@ -415,8 +348,6 @@ const fn require(valid: bool) -> Result<(), ForkAuthenticationSignatureErrorV1> 
     }
 }
 
-/// Strictly decode one canonical `[marker, 1, ...]` array whose complete
-/// encoding length lies in `lengths`.
 fn canonical_array(
     bytes: &[u8],
     lengths: &RangeInclusive<usize>,
@@ -487,7 +418,6 @@ fn validate_fao1(bytes: &[u8]) -> Result<(), ForkAuthenticationSignatureErrorV1>
         .and_then(|values| require(all_fixed_nonzero(&values[FIRST_PAYLOAD_FIELD..])))
 }
 
-/// Validate POC1 or FCC1 structure first, then bind it to the verified FAE1.
 fn validate_command(
     bytes: &[u8],
     evidence: &VerifiedAuthenticatedPrincipalEvidenceV1,
