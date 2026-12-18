@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! First-ledger creation through public test APIs.
 #![cfg(target_os = "linux")]
 
 use std::fs;
