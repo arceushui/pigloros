@@ -1,20 +1,3 @@
-//! The worker side of the Local relaxation (ADR-061 revision 4, decision 1).
-//!
-//! A worker program calls [`prepare_worker_process`] before it reads anything.
-//! It refuses to run, and exits without a response, unless:
-//! 1. its only arguments are a process ID and a mode token, exactly `local` or
-//!    `air-gapped` (lowercase ASCII), and binding the parent-death signal
-//!    leaves that process as its parent. `PR_SET_PDEATHSIG` with `SIGKILL`
-//!    kills the worker when the supervisor exits; the parent check closes the
-//!    race in which the supervisor exited before the signal was bound;
-//! 2. its environment holds only [`FORWARDED_ENVIRONMENT`] names and the
-//!    [`RUNTIME_ENVIRONMENT`] names its own coverage runtime sets;
-//! 3. its open descriptors are exactly standard input, output and error.
-//!
-//! These calls are safe `rustix` wrappers; the worker needs no `unsafe` code.
-//! The worker then reads exactly one request frame and writes exactly one
-//! response frame.
-
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -30,34 +13,18 @@ use crate::ipc::{
 };
 use crate::launch::{mode_from_token, FORWARDED_ENVIRONMENT, RUNTIME_ENVIRONMENT};
 
-/// Why a worker process refused to serve its invocation.
-///
-/// Public so the worker programs can return it; they only turn it into an
-/// unsuccessful exit, which the supervisor reports as `WorkerCrashed`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkerProcessErrorV1 {
-    /// The arguments are not exactly a supervisor process ID and a mode token.
     Arguments,
-    /// The parent-death signal could not be bound to the supervisor.
     Parent,
-    /// The environment holds a name the supervisor does not forward.
     Environment,
-    /// A descriptor other than standard input, output and error is open.
     Descriptors,
-    /// The request frame or envelope is malformed.
     Request,
-    /// The response frame could not be written.
     Response,
 }
 
-/// Check the worker process before it reads its request.
-///
-/// `arguments` are the process arguments, program name first. On success the
-/// result is the mode the supervisor's token names: the only mode this worker
-/// serves.
-///
 /// # Errors
-/// Returns the first failed check, in the order the module lists them.
+/// Returns the first failed process-hardening, environment, or descriptor check.
 pub fn prepare_worker_process(
     arguments: impl IntoIterator<Item = OsString>,
 ) -> Result<CommunityPluginModeV1, WorkerProcessErrorV1> {
@@ -70,8 +37,6 @@ pub fn prepare_worker_process(
         .ok_or(WorkerProcessErrorV1::Descriptors)
 }
 
-/// The supervisor process ID and the mode: the two arguments after the
-/// program name, and nothing else.
 fn worker_arguments(
     arguments: impl IntoIterator<Item = OsString>,
 ) -> Result<(Pid, CommunityPluginModeV1), WorkerProcessErrorV1> {
@@ -83,7 +48,6 @@ fn worker_arguments(
         .ok_or(WorkerProcessErrorV1::Arguments)
 }
 
-/// A positive process ID in decimal.
 fn parent_pid(argument: OsString) -> Option<Pid> {
     argument
         .into_string()
@@ -93,7 +57,6 @@ fn parent_pid(argument: OsString) -> Option<Pid> {
         .and_then(Pid::from_raw)
 }
 
-/// The mode of a UTF-8 token that is exactly `local` or `air-gapped`.
 fn mode_argument(argument: OsString) -> Option<CommunityPluginModeV1> {
     argument
         .into_string()
@@ -101,7 +64,6 @@ fn mode_argument(argument: OsString) -> Option<CommunityPluginModeV1> {
         .and_then(|token| mode_from_token(&token))
 }
 
-/// Die with `SIGKILL` when the supervisor exits, which must not have happened.
 fn bind_to_parent(parent: Pid) -> Result<(), WorkerProcessErrorV1> {
     set_parent_process_death_signal(Some(Signal::KILL))
         .ok()
@@ -109,7 +71,6 @@ fn bind_to_parent(parent: Pid) -> Result<(), WorkerProcessErrorV1> {
         .ok_or(WorkerProcessErrorV1::Parent)
 }
 
-/// Every environment name must be forwarded or set by the worker's runtime.
 fn verify_environment(
     mut names: impl Iterator<Item = OsString>,
 ) -> Result<(), WorkerProcessErrorV1> {
@@ -124,9 +85,6 @@ fn verify_environment(
         .ok_or(WorkerProcessErrorV1::Environment)
 }
 
-/// The descriptors open in this process, ascending, except the listing's own.
-///
-/// `None` when the listing cannot be opened or read.
 #[must_use]
 pub fn open_descriptors() -> Option<Vec<i32>> {
     File::open("/proc/self/fd")
@@ -140,10 +98,6 @@ pub fn open_descriptors() -> Option<Vec<i32>> {
         })
 }
 
-/// The numeric entry names of `entries`, ascending, without `own`.
-///
-/// A non-numeric name (`.` and `..`) is skipped; an unreadable entry fails the
-/// whole listing.
 fn descriptor_numbers(entries: Dir, own: i32) -> Option<Vec<i32>> {
     let names: Result<Vec<Option<i32>>, _> = entries
         .map(|entry| {
@@ -167,11 +121,8 @@ fn descriptor_numbers(entries: Dir, own: i32) -> Option<Vec<i32>> {
     })
 }
 
-/// Read and decode the single request frame.
-///
 /// # Errors
-/// Returns `Request` for a truncated, over-limit or malformed frame or
-/// envelope, or for any byte after the frame.
+/// Returns `Request` for a truncated, over-limit, malformed, or trailing-byte frame.
 pub fn read_request(reader: &mut impl Read) -> Result<WorkerRequestV1, WorkerProcessErrorV1> {
     read_frame(reader, WorkerFrameLimitsV1::REQUEST_BYTES)
         .ok()
@@ -180,11 +131,8 @@ pub fn read_request(reader: &mut impl Read) -> Result<WorkerRequestV1, WorkerPro
         .ok_or(WorkerProcessErrorV1::Request)
 }
 
-/// Encode and write the single response frame.
-///
 /// # Errors
-/// Returns `Response` when the outcome cannot be encoded or the frame cannot
-/// be written.
+/// Returns `Response` if encoding the outcome or writing the frame fails.
 pub fn write_response(
     writer: &mut impl Write,
     outcome: &WorkerOutcomeV1,
@@ -217,7 +165,6 @@ mod tests {
         std::os::unix::ffi::OsStringExt::from_vec(vec![0xff])
     }
 
-    /// R7-P2: exactly `<pid> local` or `<pid> air-gapped` is accepted.
     #[test]
     fn the_arguments_are_a_positive_process_id_and_a_mode_token() {
         assert_eq!(
@@ -284,16 +231,11 @@ mod tests {
 
     #[test]
     fn preparation_checks_the_parent_and_then_the_environment() {
-        // Binding the parent-death signal to a process that is not our parent
-        // is refused. The signal stays bound to our real parent, which is the
-        // test runner that outlives this test.
         let other = std::process::id().to_string();
         assert_eq!(
             prepare_worker_process(arguments(&["worker", &other, "local"])),
             Err(WorkerProcessErrorV1::Parent)
         );
-        // With the real parent the test process still fails: its environment
-        // is not a worker's scrubbed one.
         let parent = getppid().map(|parent| parent.as_raw_nonzero().to_string());
         let parent = parent.unwrap_or_default();
         assert_eq!(
@@ -314,7 +256,6 @@ mod tests {
         );
     }
 
-    /// The profile runtime's own marker is accepted only in a coverage build.
     #[cfg(coverage)]
     #[test]
     fn a_coverage_build_accepts_the_profile_runtime_marker() {

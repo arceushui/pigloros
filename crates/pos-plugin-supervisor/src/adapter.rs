@@ -1,70 +1,3 @@
-//! The community Plugin Driver adapter (ADR-061 revision 4, #543).
-//!
-//! [`CommunityDriverV1`] implements pos-runtime's [`Driver`] trait. Each
-//! `step` runs the Plugin's `drive` export in one fresh supervised worker,
-//! maps the guest's output to the pipeline's `EventDraft`s, and stages them in
-//! the registry's usual pending step. Nothing is committed by `step`: the
-//! registry validates every draft (host-owned types, ownership, output
-//! admission, schema) and commits the whole pass atomically through
-//! `PluginRegistry::admit_scheduled_pass`, or discards every staged Driver
-//! output. That host validation is the only approval. The guest never commits,
-//! there is no `approve` export, the adapter has no approver of its own, and a
-//! failed pass is never retried implicitly.
-//!
-//! Registration goes through [`register_community_driver()`]: the local-pinned
-//! path (`register_pinned_generated` with a `GovernedCommunity` pin) and the
-//! non-participant scheduled profile. Trust-derived admission is #544.
-//!
-//! # Non-durable state
-//! The next Plugin state, the invocation receipts, the last failure and the
-//! quarantine live in process memory only. They are lost on restart, fabricate
-//! no Event, and are not recorded in a `ReproManifest` or commit receipt: that
-//! needs a storage decision and belongs to the follow-up #560.
-//! - The next state is held in the adapter and adopted through
-//!   [`Driver::commit_step()`] only after the whole batch commits. An abort
-//!   discards it, and a store outcome that is unknown keeps it staged for
-//!   `recover_scheduled_pass`.
-//! - Under the V1 profile no guest is shown a node digest, so a non-empty
-//!   draft `dependency_digests` or output `consumed_dependencies` is the
-//!   guest's `UnsupportedSchema` (ADR-061 revision 10): the pass is discarded,
-//!   only that Plugin is marked and nothing is quarantined. A community
-//!   Driver's `StepOutput` declares no inputs.
-//! - Trace annotations are validated by the engine and the supervisor and
-//!   then dropped; only their count survives, in the receipt.
-//! - The output usage of a staged output (Event count, payload bytes and
-//!   state bytes, ADR-068 R4) is measured here, not by the worker, and kept
-//!   only in the receipt.
-//!
-//! # Quarantine
-//! A failure quarantines the failing Plugin and nobody else; see
-//! [`quarantine_for()`](pos_runtime::community_plugin_host::quarantine_for).
-//! The adapter refuses to run while quarantined, and the host mirrors the
-//! quarantine into the registry with
-//! [`CommunityPluginHandleV1::sync_registry()`]. The registry's pass-time
-//! check is registry-wide: while any selected Driver is quarantined, the
-//! registry refuses the whole pass before any Driver runs, so a quarantined
-//! Plugin stops every Plugin's passes until the host calls
-//! [`CommunityPluginHandleV1::clear_quarantine()`]. A refused pass stages
-//! nothing and adds no new failure.
-//!
-//! # Authorization
-//! Every launch consumes the one-shot
-//! [`CommunityPassAuthorizationV1`](pos_runtime::community_plugin_host::CommunityPassAuthorizationV1)
-//! that the host offered with [`CommunityPluginHandleV1::offer_authorization()`]
-//! for the pass. A `step` peeks at it, derives the [`InvocationBindingV1`] the
-//! context source copies into the invocation, calls the source, and only then
-//! takes it for the launch; a step that fails before the launch leaves it in
-//! the slot until [`CommunityPluginHandleV1::close_pass()`] drops it. A second
-//! step in the same pass finds the slot empty and is refused with
-//! `ArtifactTrustDenied{TrustStateUnavailable}` before the source runs.
-//!
-//! # Classification of a failed pass
-//! The host passes the error of a failed pass to
-//! [`classify_pass_failure()`](pos_runtime::community_plugin_host::classify_pass_failure).
-//! A commit failure has no failing Plugin, so no handle is marked by it; a
-//! host error raised while staging was already recorded by the failing
-//! adapter's own `step`, so there is no separate recording call.
-
 mod output;
 mod state;
 
@@ -96,51 +29,20 @@ use crate::supervisor::{negotiate_expected, CommunityPluginSupervisorV1, UNAVAIL
 
 type Error = CommunityPluginHostErrorV1;
 
-/// The host-built inputs of one invocation.
-///
-/// `Driver::step` carries no invocation ID, artifact reference, profile digest
-/// or provenance root, so the host builds them and hands them over here.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InvocationContextV1 {
-    /// The invocation. Its `prior_state_schema` and `prior_state_bytes` are
-    /// ignored and overwritten: the adapter always substitutes the Plugin
-    /// state it holds (the initial state, then each committed next state), so
-    /// the host cannot feed a different state through the context.
     pub invocation: PluginInvocationV1,
-    /// The deterministic `host-v1` values.
     pub host_inputs: HostInputs,
 }
 
-/// The values the Driver binds every invocation to (ADR-061 revision 7
-/// decision 8).
-///
-/// The Driver derives them from its authorization (Tick and TPS1 digest) and
-/// from its negotiated record (profile digest) before it calls the source. The
-/// source copies them into the invocation and chooses none of them; the
-/// supervisor refuses an invocation that carries other values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvocationBindingV1 {
-    /// The Tick of the pass: the invocation's `timeline_position.tick`.
     pub tick: u64,
-    /// The authenticated TPS1 digest: the invocation's
-    /// `trust_policy_snapshot_digest`.
     pub tps1_digest: [u8; 32],
-    /// The negotiated record's profile digest, or `None` when it carries none.
-    /// The invocation's field is a bare `[u8; 32]`, so for `None` the source
-    /// writes zeros and the supervisor refuses the launch with
-    /// `InvalidInvocation`.
     pub execution_profile_digest: Option<[u8; 32]>,
 }
 
-/// A host-supplied source of invocation contexts, one per `step`.
-///
-/// It runs inside the Driver step with the Timeline and the Driver's own
-/// scoped observation view. A refusal is a closed host error, for example
-/// `ArtifactRevoked` from the host's trust evidence: it discards the pass and
-/// quarantines or marks the Plugin like any other failure of its class.
 pub trait InvocationContextSourceV1: Send + Sync {
-    /// Build the next invocation's context, copying `binding` into it.
-    ///
     /// # Errors
     /// Returns the closed host error that refuses the invocation.
     fn context(
@@ -151,31 +53,20 @@ pub trait InvocationContextSourceV1: Send + Sync {
     ) -> Result<InvocationContextV1, CommunityPluginHostErrorV1>;
 }
 
-/// What the host supplies, besides the gated release, to build one community
-/// Driver adapter.
 pub struct CommunityDriverSettingsV1 {
-    /// The Plugin this Driver belongs to.
     pub plugin_id: PluginId,
-    /// The Driver's diagnostic name.
     pub name: &'static str,
-    /// Minimum interval between ticks.
     pub tick_interval: Duration,
-    /// The projection states the Driver observes.
     pub subscriptions: Vec<ProjectionKey>,
-    /// The supervisor that launches each worker.
     pub supervisor: CommunityPluginSupervisorV1,
-    /// The source of every invocation's host-built inputs.
     pub source: Box<dyn InvocationContextSourceV1>,
-    /// The Plugin state before the first committed step (non-durable).
     pub initial_state: CommunityStateV1,
 }
 
-/// What builds one community Driver adapter.
+/// Configuration for one community Driver adapter.
 ///
-/// It has no public constructor but [`Self::from_gated()`]: the negotiated
-/// release and the Component bytes are private and come only from a
-/// [`GatedCommunityReleaseV1`], so a Driver cannot be built around bytes the
-/// trust gate did not hand out.
+/// Only [`Self::from_gated()`] constructs this type; its negotiated release and
+/// Component bytes are private so external crates cannot bypass the trust gate:
 ///
 /// ```compile_fail,E0451
 /// use pos_plugin_supervisor::CommunityDriverConfigV1;
@@ -211,19 +102,9 @@ pub struct CommunityDriverConfigV1 {
 }
 
 impl CommunityDriverConfigV1 {
-    /// Negotiate `gated` and keep its Component bytes (ADR-061 revision 7
-    /// decisions 2 and 8).
-    ///
-    /// It takes the gated release by value because it owns the Component bytes
-    /// (up to 33 MiB). The release authorizes execution only at its own UTC
-    /// second and Tick; each launch needs its pass authorization.
-    /// `expected_plugin_id` is the PMF1 Plugin ID text the member expects; the
-    /// config does not keep it.
-    ///
     /// # Errors
-    /// Returns `ArtifactTrustDenied{NotActive}` when the gated release is for
-    /// another Plugin ID, then the negotiation refusals (`IncompatibleAbi`,
-    /// `MissingFeature`, `CapabilityDenied`).
+    /// Returns `ArtifactTrustDenied { NotActive }` for a mismatched plugin ID, or a
+    /// negotiation refusal (`IncompatibleAbi`, `MissingFeature`, `CapabilityDenied`).
     pub fn from_gated(
         gated: GatedCommunityReleaseV1,
         host_abi: &CommunityPluginHostAbiV1,
@@ -241,7 +122,6 @@ impl CommunityDriverConfigV1 {
     }
 }
 
-/// A community Plugin's [`Driver`], running `drive` in supervised workers.
 pub struct CommunityDriverV1 {
     name: &'static str,
     tick_interval: Duration,
@@ -252,12 +132,10 @@ pub struct CommunityDriverV1 {
     content_validation: ContentValidationV1,
     source: Box<dyn InvocationContextSourceV1>,
     shared: Arc<Shared>,
-    /// The next state staged by the pending step, adopted only on commit.
     staged: Option<CommunityStateV1>,
 }
 
 impl CommunityDriverV1 {
-    /// Build the adapter and the host's handle on its in-memory state.
     #[must_use]
     pub fn new(config: CommunityDriverConfigV1) -> (Self, CommunityPluginHandleV1) {
         let CommunityDriverConfigV1 {
@@ -283,7 +161,6 @@ impl CommunityDriverV1 {
         (driver, handle)
     }
 
-    /// Refuse to run while quarantined (or otherwise not available).
     fn ensure_available(&self) -> Result<(), RuntimeError> {
         match self.shared.availability() {
             PluginAvailabilityV1::Available => Ok(()),
@@ -297,9 +174,6 @@ impl CommunityDriverV1 {
         }
     }
 
-    /// The bindings of the offered authorization, read without taking it.
-    ///
-    /// An empty slot is `TrustStateUnavailable`, before the source runs.
     fn binding(&self) -> Result<InvocationBindingV1, Error> {
         let profile = self.negotiated.execution_profile_digest();
         self.shared
@@ -311,11 +185,6 @@ impl CommunityDriverV1 {
             .ok_or(UNAVAILABLE)
     }
 
-    /// Run one `drive` and stage its result.
-    ///
-    /// The authorization is peeked before the source runs and taken only after
-    /// it answered, so a step that fails before the launch leaves it in the
-    /// slot until the host closes the pass.
     fn invoke(
         &mut self,
         timeline: TimelineId,
@@ -340,9 +209,6 @@ impl CommunityDriverV1 {
         self.accept(id, report)
     }
 
-    /// Record the receipt of a returned report and stage a valid output.
-    ///
-    /// The output usage is measured only when the output is staged.
     fn accept(
         &mut self,
         invocation_id: [u8; 16],
@@ -380,7 +246,6 @@ impl CommunityDriverV1 {
         }
     }
 
-    /// Map every draft, then hold the next state until commit.
     fn stage(&mut self, output: &PluginOutputV1) -> Result<StepOutput, Error> {
         let event_bytes = self.negotiated.limits().values().event_bytes;
         mapped_output(output, event_bytes).inspect(|_| {
@@ -407,7 +272,6 @@ impl CommunityDriverV1 {
     }
 }
 
-/// The variable part of one receipt.
 struct ReceiptParts {
     output_digest: Option<[u8; 32]>,
     metering: Option<MeteringV1>,
@@ -419,7 +283,6 @@ struct ReceiptParts {
 }
 
 impl ReceiptParts {
-    /// An invocation that ended in `failure` with nothing staged.
     const fn failed(failure: Error) -> Self {
         Self {
             output_digest: None,
@@ -433,7 +296,6 @@ impl ReceiptParts {
     }
 }
 
-/// `invocation` with the Plugin state the adapter holds.
 fn with_prior_state(
     invocation: PluginInvocationV1,
     mut state: CommunityStateV1,
@@ -478,35 +340,21 @@ impl Driver for CommunityDriverV1 {
         &self.subscriptions
     }
 
-    /// Adopt the staged next state: the whole batch committed.
     fn commit_step(&mut self) {
         if let Some(state) = self.staged.take() {
             self.shared.commit(state);
         }
     }
 
-    /// Discard the staged next state with the pass.
     fn abort_step(&mut self) {
         self.staged = None;
         self.shared.discard();
     }
 }
 
-/// Register a community Plugin's Driver on the local-pinned path.
-///
-/// The Plugin's metadata is the host-supplied output policy
-/// (`register_pinned_generated`): the registry still applies its host-owned
-/// type, ownership and output-admission validation to every draft. The
-/// Driver is assigned the non-participant scheduled profile, so it is never
-/// mixed with participant-bound Drivers in a pass.
-///
-/// The profile assignment requires every Driver already registered to be
-/// assigned too, and registration is not undone if it fails.
-///
 /// # Errors
-/// Returns a pin that is not a `GovernedCommunity` Plugin as an
-/// `IncompatibleImplementation`, then the registry's registration and
-/// profile-composition errors.
+/// Returns `IncompatibleImplementation` if the pin is not a governed community plugin,
+/// or the registry registration and profile-composition errors.
 pub fn register_community_driver(
     registry: &mut PluginRegistry,
     plugin: &dyn Plugin,
@@ -529,7 +377,6 @@ pub fn register_community_driver(
         })
 }
 
-/// The pin must be a community Plugin's.
 fn require_community_pin(plugin_id: PluginId, pin: &PluginPinV1) -> Result<(), RuntimeError> {
     let field = if pin.implementation_kind() != DomainImplementationKindV1::Plugin {
         Some(PluginPinFieldV1::ImplementationKind)
