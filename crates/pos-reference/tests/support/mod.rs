@@ -1627,13 +1627,60 @@ fn mutate_matrix_predicate(
     Ok(())
 }
 
-/// The first row's unexecuted Air-Gapped case: `NI-TOOL-001-S-A`.
+/// The first row's Air-Gapped case: `NI-TOOL-001-S-A`. The checked-in matrix executes it, so
+/// every mutation of it starts from `open_matrix_case`.
 const OPEN_CASE: usize = 1;
+
+fn open_matrix_case(root: &mut serde_json::Map<String, serde_json::Value>) -> TestResult<()> {
+    set_nested_json(
+        root,
+        "cases",
+        OPEN_CASE,
+        "executed",
+        serde_json::json!(false),
+    )?;
+    set_nested_json(
+        root,
+        "cases",
+        OPEN_CASE,
+        "expected_result",
+        serde_json::Value::Null,
+    )?;
+    set_nested_json(
+        root,
+        "cases",
+        OPEN_CASE,
+        "expected_result_digest",
+        serde_json::Value::Null,
+    )?;
+    let count = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| io::Error::other("matrix has no executed case count"))
+    };
+    let row = count(
+        root.get("rows")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("executed_case_count")),
+    )?;
+    set_nested_json(
+        root,
+        "rows",
+        0,
+        "executed_case_count",
+        serde_json::json!(row - 1),
+    )?;
+    let executed = count(root.get("executed_case_count"))?;
+    set_json(root, "executed_case_count", serde_json::json!(executed - 1));
+    Ok(())
+}
 
 fn mutate_matrix_case(
     root: &mut serde_json::Map<String, serde_json::Value>,
     index: u8,
 ) -> TestResult<()> {
+    open_matrix_case(root)?;
     match index {
         0 => set_json_array_value(root, "cases", OPEN_CASE, serde_json::Value::Null)?,
         1 => drop_nested_json_field(root, "cases", OPEN_CASE, "case_id")?,
@@ -1754,9 +1801,10 @@ fn set_executed_case(
 fn make_first_matrix_case_executed(
     root: &mut serde_json::Map<String, serde_json::Value>,
 ) -> TestResult<()> {
+    open_matrix_case(root)?;
     set_executed_case(root, serde_json::json!("0".repeat(64)))?;
-    // One more executed case than the checked-in matrix records, in the open
-    // case's row and in total.
+    // The case is executed again, in its row and in total, so the counts are the checked-in
+    // matrix's.
     let count = |value: Option<&serde_json::Value>| {
         value
             .and_then(serde_json::Value::as_u64)
