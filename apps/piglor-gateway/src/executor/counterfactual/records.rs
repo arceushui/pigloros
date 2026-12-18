@@ -196,17 +196,12 @@ impl<'a> Reader<'a> {
         Self { rest: payload, ok }
     }
 
-    const fn fail(&mut self) {
-        self.ok = false;
-    }
-
     const fn require(&mut self, condition: bool) {
         self.ok &= condition;
     }
 
     const fn take(&mut self, count: usize) -> &'a [u8] {
         let Some((taken, rest)) = self.rest.split_at_checked(count) else {
-            self.fail();
             return &[];
         };
         self.rest = rest;
@@ -219,10 +214,7 @@ impl<'a> Reader<'a> {
         match initial & 0x1f {
             info @ 0..=23 => u64::from(info),
             info @ 24..=27 => self.number(1 << (info - 24)),
-            _ => {
-                self.fail();
-                0
-            }
+            _ => 0,
         }
     }
 
@@ -465,7 +457,7 @@ fn hex_digest(text: &str) -> Option<[u8; 32]> {
         .collect::<Option<Vec<u8>>>()?;
     let bytes = nibbles
         .chunks_exact(2)
-        .map(|pair| pair.iter().fold(0, |acc, nibble| (acc << 4) | nibble))
+        .map(|pair| pair.iter().fold(0, |acc, nibble| acc * 16 + nibble))
         .collect::<Vec<u8>>();
     bytes.try_into().ok()
 }
