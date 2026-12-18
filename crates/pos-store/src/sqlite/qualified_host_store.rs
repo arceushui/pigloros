@@ -55,6 +55,9 @@ pub enum StoreRefusalV1 {
     Busy,
     /// The context is quarantined or was quarantined by this call.
     Quarantined,
+    /// The call belongs to another span kind than the span that is open: it
+    /// was refused before it ran, nothing was written and the span is intact.
+    WrongSpan,
 }
 
 /// The connection was not closed: it stays retained until process exit.
@@ -191,7 +194,7 @@ impl ViewStateV1 {
             return if self.span_kind == kind {
                 self.run(sleep, operation)
             } else {
-                Err(StoreRefusalV1::Busy)
+                Err(StoreRefusalV1::WrongSpan)
             };
         }
         let held = self.acquire(sleep)?;
@@ -210,7 +213,7 @@ impl ViewStateV1 {
     }
 
     /// Like [`Self::run`], and release the open span afterwards when `ends`.
-    /// A span opened by another kind refuses the call as `Busy` before it
+    /// A span opened by another kind refuses the call as `WrongSpan` before it
     /// runs: nothing is written and the open span stays intact.
     fn run_closing<T>(
         &mut self,
@@ -220,7 +223,7 @@ impl ViewStateV1 {
         ends: bool,
     ) -> Result<T, StoreRefusalV1> {
         if self.span.is_some() && self.span_kind != kind {
-            return Err(StoreRefusalV1::Busy);
+            return Err(StoreRefusalV1::WrongSpan);
         }
         let value = self.run(sleep, operation)?;
         match self.span.take_if(|_| ends) {
@@ -367,7 +370,7 @@ fn authority_refusal(
     kind: StoreRefusalV1,
 ) -> ConsentAuthorityErrorV1 {
     match kind {
-        StoreRefusalV1::Busy => ConsentAuthorityErrorV1::Busy,
+        StoreRefusalV1::Busy | StoreRefusalV1::WrongSpan => ConsentAuthorityErrorV1::Busy,
         StoreRefusalV1::Quarantined => {
             authority.quarantine(ConsentQuarantineCauseV1::Unknown);
             ConsentAuthorityErrorV1::Quarantined
@@ -593,7 +596,7 @@ macro_rules! refused_by_kind {
         impl RefusedV1 for $ty {
             fn refused(kind: StoreRefusalV1) -> Self {
                 match kind {
-                    StoreRefusalV1::Busy => $busy,
+                    StoreRefusalV1::Busy | StoreRefusalV1::WrongSpan => $busy,
                     StoreRefusalV1::Quarantined => $quarantined,
                 }
             }

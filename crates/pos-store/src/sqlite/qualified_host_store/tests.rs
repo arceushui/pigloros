@@ -531,7 +531,7 @@ fn held_elsewhere(fixture: &Fixture) -> bool {
 }
 
 fn interval_refusal() -> ErasureErrorV1 {
-    ErasureErrorV1::refused(StoreRefusalV1::Busy)
+    ErasureErrorV1::refused(StoreRefusalV1::WrongSpan)
 }
 
 fn refused_while_snapshot_is_open(view: &QualifiedHostStoreV1) {
@@ -546,7 +546,7 @@ fn refused_while_snapshot_is_open(view: &QualifiedHostStoreV1) {
         ),
         Err(interval_refusal())
     );
-    assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::Busy));
+    assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::WrongSpan));
 }
 
 fn refused_while_interval_is_open(view: &QualifiedHostStoreV1) {
@@ -560,7 +560,7 @@ fn refused_while_interval_is_open(view: &QualifiedHostStoreV1) {
         Err(ConsentAuthorityErrorV1::Busy)
     );
     assert!(asking.require_serving().is_ok());
-    assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::Busy));
+    assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::WrongSpan));
 }
 
 #[test]
@@ -692,6 +692,7 @@ fn pinned<T: RefusedV1 + std::fmt::Debug>(kind: StoreRefusalV1, expected: &T) ->
 fn both<T: RefusedV1 + std::fmt::Debug>(busy: &T, quarantined: &T) -> Vec<(String, String)> {
     vec![
         pinned::<T>(StoreRefusalV1::Busy, busy),
+        pinned::<T>(StoreRefusalV1::WrongSpan, busy),
         pinned::<T>(StoreRefusalV1::Quarantined, quarantined),
     ]
 }
