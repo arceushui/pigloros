@@ -1,9 +1,3 @@
-//! ADR-103 R7 slice 1: the `test-support` release-signature token fixture.
-//!
-//! The fixture exists only with the `test-support` feature, so this target
-//! declares `required-features = ["test-support"]` in `Cargo.toml`; a build
-//! without the feature cannot name the type.
-
 use pos_core::OwnerIdV1;
 use pos_crypto::plugin_manifest::{
     PluginReleaseSignatureFixtureV1, VerifiedPluginReleaseSignatureV1,

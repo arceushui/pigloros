@@ -1,5 +1,3 @@
-//! Narrow primitive/entropy fault injection and independent RFC8452 vectors.
-
 #[path = "../../tests/support/community_cipher_vectors.rs"]
 mod known_answers;
 

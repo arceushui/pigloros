@@ -2191,10 +2191,14 @@ impl ErasureExecutionHostV1 {
 
     fn new_closed_store(mut store: OwnedErasureStoreV1) -> Result<Self, ErasureHostErrorV1> {
         let gate = Arc::new(ErasureContainmentGateV1::new_fail_closed());
-        store
+        if store
             .host_store()
             .bind_erasure_gate(Arc::clone(&gate))
-            .map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
+            .is_err()
+        {
+            store.close().ok();
+            return Err(ErasureHostErrorV1::AdapterFailure);
+        }
         Ok(Self {
             store,
             gate,

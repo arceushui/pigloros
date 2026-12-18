@@ -1,5 +1,3 @@
-//! Owner-scoped role/epoch-bound cryptographic operations for the key-registry boundary.
-
 use std::fmt;
 
 use ed25519_dalek::ed25519::signature::MultipartVerifier;
@@ -17,12 +15,6 @@ use crate::dsse::DsseEnvelopeV1;
 const KEY_MATERIAL_DOMAIN: &[u8; 24] = b"pigloros/key-material/v1";
 const ROLE_SIGNATURE_DOMAIN: &[u8] = b"pigloros/role-signature/v1";
 
-/// An application-owned Ed25519 signing key and its immutable registry facts.
-///
-/// The wrapper deliberately does not implement `Clone` or expose the private
-/// seed. `ed25519-dalek` zeroizes the seed when the wrapped key is dropped.
-/// The cached digest and public key avoid creating another private-byte copy
-/// for every authorization check.
 pub struct SigningKeyMaterial {
     signing_key: Option<Box<SigningKey>>,
     material_digest: Hash,
@@ -30,7 +22,6 @@ pub struct SigningKeyMaterial {
 }
 
 impl SigningKeyMaterial {
-    /// Take ownership of a signing key at an application boundary.
     #[must_use]
     pub fn new(signing_key: SigningKey) -> Self {
         let mut private_bytes = signing_key.to_bytes();
@@ -45,31 +36,21 @@ impl SigningKeyMaterial {
         }
     }
 
-    /// Take ownership of the signing key a 32-byte Ed25519 seed derives.
     #[must_use]
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         Self::new(SigningKey::from_bytes(seed))
     }
 
-    /// Return whether this material has been destroyed.
     #[must_use]
     pub const fn is_destroyed(&self) -> bool {
         self.signing_key.is_none()
     }
 
-    /// Return the material fingerprint used by the registry contract.
-    ///
-    /// The fingerprint is retained after destruction so an exact replay can
-    /// be checked without retaining or restoring private material.
     #[must_use]
     pub const fn material_digest(&self) -> Hash {
         self.material_digest
     }
 
-    /// Return the public verification key corresponding to the private key.
-    ///
-    /// The public key is retained after destruction for historical signature
-    /// verification.
     #[must_use]
     pub const fn public_verification_key(&self) -> pos_core::PublicKey {
         self.public_verification_key
@@ -87,18 +68,12 @@ impl SigningKeyMaterial {
     }
 }
 
-/// An application-owned key for one encryption role/epoch.
-///
-/// The key bytes are not cloneable or observable. The wrapper is intentionally
-/// limited to registry authorization in this ticket; encryption algorithms and
-/// ciphertext formats belong to the consuming storage boundary.
 pub struct EncryptionKeyMaterial {
     private_material: Option<Zeroizing<[u8; 32]>>,
     material_digest: Hash,
 }
 
 impl EncryptionKeyMaterial {
-    /// Take ownership of encryption key material.
     #[must_use]
     pub fn new(key: [u8; 32]) -> Self {
         let material_digest = key_material_digest(&key);
@@ -108,16 +83,11 @@ impl EncryptionKeyMaterial {
         }
     }
 
-    /// Return whether this material has been destroyed.
     #[must_use]
     pub const fn is_destroyed(&self) -> bool {
         self.private_material.is_none()
     }
 
-    /// Return the material fingerprint used by the registry contract.
-    ///
-    /// The fingerprint is retained after destruction so an exact replay can
-    /// be checked without retaining or restoring private material.
     #[must_use]
     pub const fn material_digest(&self) -> Hash {
         self.material_digest
@@ -131,13 +101,9 @@ impl EncryptionKeyMaterial {
     }
 }
 
-/// Failure while atomically committing a key tombstone and destroying its
-/// owned private material.
 #[derive(Debug, Eq, PartialEq)]
 pub enum KeyMaterialDestructionError<E> {
-    /// The request did not identify this owned material.
     MaterialDigestMismatch,
-    /// The registry commit failed; the material remains available.
     Commit(E),
 }
 
@@ -154,18 +120,9 @@ impl<E: fmt::Display> fmt::Display for KeyMaterialDestructionError<E> {
 
 impl<E: std::error::Error + 'static> std::error::Error for KeyMaterialDestructionError<E> {}
 
-/// Persistence boundary used by the private-material destruction helpers.
-///
-/// Implementations must make `begin` durable before returning and must make
-/// `complete` durable only after the caller has destroyed its private
-/// material. Keeping both phases on one mutable object prevents callers from
-/// accidentally constructing two callbacks that borrow the same registry.
 pub trait KeyDestructionPersistence {
-    /// Error returned by the persistence boundary.
     type Error;
 
-    /// Persist the pending-destruction state.
-    ///
     /// # Errors
     ///
     /// Returns the persistence boundary's error when the pending state cannot
@@ -175,8 +132,6 @@ pub trait KeyDestructionPersistence {
         request: KeyDestructionRequestV1,
     ) -> Result<KeyDestructionBeginOutcomeV1, Self::Error>;
 
-    /// Persist the final tombstone after private material has been destroyed.
-    ///
     /// # Errors
     ///
     /// Returns the persistence boundary's error when the final tombstone
@@ -207,14 +162,6 @@ impl KeyDestructionPersistence for pos_core::KeyRegistryStateV1 {
     }
 }
 
-/// Record pending destruction, destroy the corresponding owned signing key,
-/// and then commit the final tombstone.
-///
-/// The first callback must durably persist `DestructionPending` before
-/// returning. The second callback must durably persist the final tombstone
-/// only after the deletion receipt is available. If either callback fails, the
-/// error is returned and the pending state remains the recovery boundary.
-///
 /// # Errors
 /// Returns [`KeyMaterialDestructionError::MaterialDigestMismatch`]
 /// when the request does not identify this key, or
@@ -242,9 +189,6 @@ pub fn destroy_registered_signing_key<P: KeyDestructionPersistence>(
         .map_err(KeyMaterialDestructionError::Commit)
 }
 
-/// Record pending destruction, destroy the corresponding owned encryption key,
-/// and then commit the final tombstone.
-///
 /// # Errors
 /// Returns [`KeyMaterialDestructionError::MaterialDigestMismatch`]
 /// when the request does not identify this key, or
@@ -272,12 +216,6 @@ pub fn destroy_registered_encryption_key<P: KeyDestructionPersistence>(
         .map_err(KeyMaterialDestructionError::Commit)
 }
 
-/// Fingerprint private key material without retaining the material in core.
-///
-/// The fingerprint intentionally does not include role or epoch.  That makes
-/// the core registry able to detect one private key being registered for two
-/// roles or two epochs. Owner, role, and epoch are bound separately by the
-/// registry identity and by [`sign_for_registered_role`].
 #[must_use]
 pub fn key_material_digest(private_material: &[u8; 32]) -> Hash {
     let mut hasher = Zeroizing::new(blake3::Hasher::new());
@@ -300,17 +238,6 @@ fn sign_for_role_unchecked(
     Signature::from_bytes(signing_key.sign(&message).to_bytes())
 }
 
-/// Sign an owner-scoped role/epoch-bound payload under the registry's atomic
-/// authorization.
-///
-/// The registry adapter validates that the identity is active and that the
-/// supplied signing key matches its registered public key and private-material
-/// digest. It must hold its transaction or lock through the signing callback,
-/// so destruction and signing have a defined ordering.
-///
-/// The conformance signing roles sign only DSSE envelopes
-/// ([`sign_dsse_for_registered_role`]) and are refused here.
-///
 /// # Errors
 ///
 /// Returns a closed [`KeyRegistryErrorV1`] when the identity is invalid,
@@ -334,18 +261,6 @@ pub fn sign_for_registered_role<R: KeyRegistrySigningPortV1>(
     })
 }
 
-/// Sign one DSSE envelope with a conformance signing key under the registry's
-/// atomic authorization (ADR-062 Revision 8 section 5.2, K-A).
-///
-/// The DSSE signature covers the pre-authentication encoding, which carries no
-/// owner, role or epoch framing. Only the two conformance roles
-/// (`ConformanceEvaluatorSigning`, `ConformanceReportSigning`) may therefore
-/// sign a DSSE envelope, and [`sign_for_registered_role`] refuses them. A
-/// caller that signs for one of the two purposes pins the matching role, as
-/// `sign_report_attestation_v1` does; the G5 evaluator-release signer must
-/// likewise pin `ConformanceEvaluatorSigning` at its call site. The envelope's
-/// key id is the BLAKE3 digest of the registered verification key.
-///
 /// # Errors
 ///
 /// Returns [`KeyRegistryErrorV1::InvalidEpoch`] for epoch zero,
@@ -374,7 +289,6 @@ pub fn sign_dsse_for_registered_role<R: KeyRegistrySigningPortV1>(
     )
 }
 
-/// Failure at the dedicated Timeline signing boundary.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 pub enum TimelineEventSigningErrorV1 {
     #[error(transparent)]
@@ -383,11 +297,6 @@ pub enum TimelineEventSigningErrorV1 {
     Authorization(#[from] KeyRegistryErrorV1),
 }
 
-/// Sign exactly the finalized ADR-065 envelope inside registry authorization.
-///
-/// The production append adapter must hold its store transaction through this
-/// operation and insertion; this standalone primitive never commits an Event.
-///
 /// # Errors
 /// Rejects mismatched payload bytes, a destroyed or inactive signing identity,
 /// or key material that differs from the registry record.
@@ -409,12 +318,6 @@ pub fn sign_timeline_event_for_registered_role<R: KeyRegistrySigningPortV1>(
         .map_err(Into::into)
 }
 
-/// Verify pure Ed25519 over the exact canonical Timeline envelope bytes.
-///
-/// The caller must resolve the public key for the complete owner/role/epoch
-/// identity before treating success as trusted Timeline integrity. This
-/// operation makes no `ReplayClaim` and does not consult mutable registry state.
-///
 /// # Errors
 /// Rejects a different identity, mismatched payload, or invalid signature.
 pub fn verify_timeline_event_for_role(
@@ -434,12 +337,6 @@ pub fn verify_timeline_event_for_role(
         .map_err(|_| TimelineEventEnvelopeErrorV1::InvalidSignature)
 }
 
-/// Verify one retained committed Event against its exact registry identity and
-/// an independently selected owner/role/epoch trust anchor.
-///
-/// The registry may contain an inactive or destroyed identity as long as its
-/// public verification key remains retained. This checks one Event only; it
-/// does not establish a contiguous signed range or make a `ReplayClaim`.
 #[must_use]
 pub fn verify_committed_timeline_event_v1(
     event: &pos_core::Event,
@@ -493,13 +390,6 @@ pub fn verify_committed_timeline_event_v1(
     }
 }
 
-/// Authorize one encryption operation under an active registry identity.
-///
-/// The callback is the adapter-owned encryption operation and receives a
-/// temporary borrow of the private material. The borrow cannot escape the
-/// call, and the material is never cloned. Destruction and the callback are
-/// ordered by the registry adapter's serialization boundary.
-///
 /// # Errors
 ///
 /// Returns a closed [`KeyRegistryErrorV1`] when the identity is invalid,
@@ -527,16 +417,6 @@ where
     registry.with_encryption_authorization(identity, digest, || operation(material))
 }
 
-/// Verify an owner-scoped role/epoch-bound signature.
-///
-/// The signed preimage is exactly ADR-065's role-signature format: the
-/// domain, the owner's UTF-8 byte length as a four-byte big-endian integer,
-/// the exact owner bytes, the role code, the epoch as a big-endian integer,
-/// and the canonical payload bytes.
-///
-/// The conformance signing roles create no role-bound signatures, so no
-/// signature verifies for them.
-///
 /// # Errors
 ///
 /// Returns [`pos_core::CoreError::SignatureVerificationFailed`] if the owner,
@@ -562,9 +442,6 @@ fn role_bound_message(identity: KeyIdentityV1, payload: &CanonicalBytes) -> Vec<
     RoleMessageParts::new(&identity, payload).slices().concat()
 }
 
-/// One framing owner for contiguous signing and allocation-free verification.
-/// Multipart verification uses the same pure Ed25519 primitive as `verify`;
-/// it neither prehashes the payload nor changes the signed message.
 struct RoleMessageParts<'a> {
     owner_length: [u8; 4],
     owner: &'a [u8],

@@ -75,7 +75,6 @@ fn the_bound_is_checked_before_parsing_and_is_inclusive() {
         DsseEnvelopeV1::from_canonical_json(&bytes, bytes.len() - 1),
         Err(DsseParseErrorV1::Oversized)
     );
-    // Not even JSON: refused by length alone.
     assert_eq!(
         DsseEnvelopeV1::from_canonical_json(&[0xff; 9], 8),
         Err(DsseParseErrorV1::Oversized)

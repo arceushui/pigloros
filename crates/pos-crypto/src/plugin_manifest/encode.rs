@@ -1,16 +1,3 @@
-//! PMF1 V1 encoding (ADR-061 revision 3).
-//!
-//! The encoder builds the canonical 25-element array of fields 0-24 from one
-//! typed draft, computes the dual-digest `ArtifactDescriptorV1` of every
-//! artifact, the unsigned manifest digest (field 25), and the release digest
-//! (field 27), and assembles the complete 28-field PMF1 once a signature over
-//! the release digest exists. It uses the decoder's digest helpers and role
-//! table, and every document it returns has first passed the strict decoder's
-//! field, relation, and digest checks, so an encoder/decoder disagreement is a
-//! closed [`PluginManifestErrorV1`] and never an accepted release. Closure
-//! equality and artifact content are checked later against a verified OCI
-//! bundle; no signature is created or verified here.
-
 use pos_core::OwnerIdV1;
 
 use super::{
@@ -22,133 +9,66 @@ use crate::plugin_execution::{
     DeterministicBudgetV1, PluginAbiRequirementV1, PluginCapabilityDescriptorV1,
 };
 
-/// Field 26's `algorithm`: pure Ed25519.
 const ALGORITHM_ED25519: u64 = 1;
-/// Field 26's `role_code`: `PluginReleaseSigning`.
 const ROLE_CODE: u64 = 3;
-/// Elements of the unsigned array of fields 0-24.
 const UNSIGNED_FIELDS: usize = 25;
-/// Elements of the complete PMF1 array.
 const COMPLETE_FIELDS: usize = 28;
-/// Epoch of the throwaway field 26 used only to validate a draft.
 const VALIDATION_ONLY_EPOCH: u64 = 1;
-/// The PMF1 version written to field 1.
 const PMF1_VERSION: u64 = 1;
-/// Field 16: PMF1 V1 declares no migration, so it is the empty array.
 const NO_MIGRATIONS: usize = 0;
-/// The only ABI major a dependency descriptor may name in V1.
 const DEPENDENCY_ABI_MAJOR: u64 = 0;
-/// Elements of field 26, `[algorithm, role_code, epoch, signature]`.
 const SIGNATURE_FIELDS: usize = 4;
-/// Elements of an `ArtifactDescriptorV1` and of a `SchemaDescriptorV1`.
 const DESCRIPTOR_FIELDS: usize = 4;
-/// Upper bound of bytes that fields 25-27 add after the unsigned array: the 34-byte field 25 and
-/// field 27, and the field 26 array with its epoch in a 9-byte head.
 const SIGNED_TAIL_MAX: usize = 146;
 
-/// The exact bytes of one artifact and the raw SHA-256 of those bytes.
-///
-/// The ADR-102 closure layer digest is that SHA-256, which `pos-crypto` does
-/// not compute, so the caller supplies it. A wrong value cannot produce an
-/// accepted release: the decoder proves every descriptor against the verified
-/// OCI closure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PluginArtifactInputV1<'a> {
-    /// The exact artifact bytes.
     pub bytes: &'a [u8],
-    /// The raw SHA-256 of `bytes` (`sha256_32`).
     pub sha256: Digest,
 }
 
-/// One `SchemaDescriptorV1` (fields 11-13).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PluginSchemaInputV1<'a> {
-    /// The schema ID.
     pub id: u32,
-    /// The schema version, at least 1.
     pub version: u32,
-    /// The schema JSON document.
     pub artifact: PluginArtifactInputV1<'a>,
-    /// The maximum accepted instance size, 1 to 1,048,576.
     pub max_bytes: u32,
 }
 
-/// One `DependencyDescriptorV1` (field 17), fixed to the V1 world and ABI
-/// major.
-///
-/// Members are raw primitives on purpose: the strict decoder, which runs on
-/// every draft before it can be signed, is the single validator of their
-/// grammar and ranges.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginDependencyInputV1 {
-    /// The ID-grammar dependency ID.
     pub dependency_id: String,
-    /// The dependency's release digest.
     pub release_digest: Digest,
-    /// The lowest acceptable dependency ABI minor.
     pub min_minor: u16,
-    /// The highest acceptable dependency ABI minor.
     pub max_minor: u16,
-    /// Strictly increasing required feature IDs.
     pub required_features: Vec<String>,
-    /// Strictly increasing capability IDs.
     pub capability_ids: Vec<String>,
-    /// The dependency class in WIT enum order, 0 to 4.
     pub class: u8,
 }
 
-/// The typed content of PMF1 fields 2-24.
-///
-/// Fields 0, 1, 4 and 16 are fixed by V1 and not draft members. Lists other
-/// than licences must be given in PMF1 order; licences are sorted by
-/// `sha256_32` because that order is derived from the artifact digests.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginReleaseDraftV1<'a> {
-    /// Field 2: the Plugin ID.
     pub plugin_id: String,
-    /// Field 3: the release version.
     pub release_version: String,
-    /// Fields 5-8: the ABI requirement.
     pub abi: PluginAbiRequirementV1,
-    /// Field 9: the Component.
     pub component: PluginArtifactInputV1<'a>,
-    /// Field 10: the WIT archive.
     pub wit: PluginArtifactInputV1<'a>,
-    /// Field 11: the event schemas.
     pub event_schemas: Vec<PluginSchemaInputV1<'a>>,
-    /// Field 12: the state schema.
     pub state_schema: PluginSchemaInputV1<'a>,
-    /// Field 13: the optional configuration schema.
     pub configuration_schema: Option<PluginSchemaInputV1<'a>>,
-    /// Field 14: the capability descriptors.
     pub capabilities: Vec<PluginCapabilityDescriptorV1>,
-    /// Field 15: the deterministic budget.
     pub budget: DeterministicBudgetV1,
-    /// Field 17: the dependency descriptors.
     pub dependencies: Vec<PluginDependencyInputV1>,
-    /// Field 18: the source provenance.
     pub provenance: PluginArtifactInputV1<'a>,
-    /// Field 19: the SBOM.
     pub sbom: PluginArtifactInputV1<'a>,
-    /// Field 20: the licence texts.
     pub licences: Vec<PluginArtifactInputV1<'a>>,
-    /// Field 21: the publisher owner.
     pub owner: OwnerIdV1,
-    /// Field 22: the first valid UTC second.
     pub not_before: i64,
-    /// Field 23: the first UTC second at which the release is no longer valid.
     pub not_after: i64,
-    /// Field 24: the previous release digest.
     pub previous_release_digest: Option<Digest>,
 }
 
 impl PluginReleaseDraftV1<'_> {
-    /// Encode fields 0-24 and compute the unsigned manifest and release
-    /// digests.
-    ///
-    /// The returned value's [`UnsignedPluginReleaseV1::release_digest()`] is the
-    /// exact 32-byte payload the publisher signs under ADR-065.
-    ///
     /// # Errors
     /// Returns the strict decoder's first field, relation, or digest failure
     /// when the draft would not form a valid PMF1, so no invalid draft
@@ -183,7 +103,6 @@ impl PluginReleaseDraftV1<'_> {
         Ok(unsigned)
     }
 
-    /// Fields 5-8.
     fn write_abi(&self, out: &mut Out) {
         out.unsigned(u64::from(self.abi.major));
         out.unsigned(u64::from(self.abi.min_minor));
@@ -191,7 +110,6 @@ impl PluginReleaseDraftV1<'_> {
         out.texts(&self.abi.required_features);
     }
 
-    /// Fields 11-13.
     fn write_schemas(&self, out: &mut Out) {
         out.array(self.event_schemas.len());
         for schema in &self.event_schemas {
@@ -205,7 +123,6 @@ impl PluginReleaseDraftV1<'_> {
         out.schema(schema);
     }
 
-    /// Fields 14-16.
     fn write_execution_bounds(&self, out: &mut Out) {
         out.array(self.capabilities.len());
         for capability in &self.capabilities {
@@ -215,7 +132,6 @@ impl PluginReleaseDraftV1<'_> {
         out.array(NO_MIGRATIONS);
     }
 
-    /// Fields 17-20.
     fn write_supply_chain(&self, out: &mut Out) {
         out.array(self.dependencies.len());
         for dependency in &self.dependencies {
@@ -232,8 +148,6 @@ impl PluginReleaseDraftV1<'_> {
     }
 }
 
-/// Fields 0-24 of a PMF1 with its field 25 and field 27 digests, awaiting a
-/// signature over the release digest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnsignedPluginReleaseV1 {
     unsigned: Vec<u8>,
@@ -243,42 +157,31 @@ pub struct UnsignedPluginReleaseV1 {
 }
 
 impl UnsignedPluginReleaseV1 {
-    /// Field 27: the 32-byte payload the publisher signs.
     #[must_use]
     pub const fn release_digest(&self) -> Digest {
         self.release_digest
     }
 
-    /// Field 25: the unsigned manifest digest, stable across re-signing.
     #[must_use]
     pub const fn unsigned_manifest_digest(&self) -> Digest {
         self.manifest_digest
     }
 
-    /// The publisher owner (field 21) that signs under the registry identity.
     #[must_use]
     pub const fn owner(&self) -> OwnerIdV1 {
         self.owner
     }
 
-    /// The canonical 25-element array of fields 0-24.
     #[must_use]
     pub fn unsigned_bytes(&self) -> &[u8] {
         &self.unsigned
     }
 
-    /// Run the decoder over this document with a throwaway signature.
-    ///
-    /// Decoding checks structure, relations, and digests only and never a
-    /// signature, so any well-formed field 26 stands in for the real one.
     fn validate(&self) -> Result<(), PluginManifestErrorV1> {
         self.with_signature(VALIDATION_ONLY_EPOCH, [0; 64])
             .map(drop)
     }
 
-    /// Assemble the complete 28-field PMF1 with field 26
-    /// `[1, 3, epoch, signature]`.
-    ///
     /// # Errors
     /// Returns the strict decoder's failure when `epoch` is zero or the
     /// document is otherwise not a valid PMF1.
@@ -305,21 +208,15 @@ impl UnsignedPluginReleaseV1 {
     }
 }
 
-/// The decoder's field, relation, and digest checks over one complete PMF1.
 fn accept(bytes: &[u8]) -> Result<(), PluginManifestErrorV1> {
     let pmf1 = decode(bytes)?;
     check_relations(&pmf1)?;
     check_signed_digests(bytes, &pmf1)
 }
 
-/// A canonical CBOR writer for the PMF1 V1 subset.
-///
-/// Lengths convert with `as u64`: `usize` is at most 64 bits on every target
-/// this repository supports, so the cast never truncates.
 struct Out(Vec<u8>);
 
 impl Out {
-    /// One shortest-form head.
     fn head(&mut self, major: u8, value: u64) {
         let base = major << 5;
         let bytes = value.to_be_bytes();
@@ -386,8 +283,6 @@ impl Out {
         }
     }
 
-    /// `[media_type, byte_length, blake3_digest32, sha256_32]`; returns the
-    /// inner BLAKE3 digest.
     fn artifact(&mut self, role: &Role, input: &PluginArtifactInputV1<'_>) -> Digest {
         let blake3 = role_digest(role.domain, input.bytes);
         self.array(DESCRIPTOR_FIELDS);
@@ -398,7 +293,6 @@ impl Out {
         blake3
     }
 
-    /// `[schema_id, schema_version, artifact, max_bytes]`.
     fn schema(&mut self, schema: &PluginSchemaInputV1<'_>) {
         self.array(DESCRIPTOR_FIELDS);
         self.unsigned(u64::from(schema.id));
@@ -461,7 +355,6 @@ mod tests {
         out.0
     }
 
-    /// RFC 8949 appendix A heads at every width boundary.
     #[test]
     fn unsigned_heads_are_shortest_form_at_every_width_boundary() {
         let cases: [(u64, &[u8]); 11] = [

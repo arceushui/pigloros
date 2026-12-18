@@ -1,11 +1,3 @@
-//! The CGV1 consent grant payload and its complete clear-policy header.
-//!
-//! A structurally decoded payload is not an authenticated grant. The host
-//! must verify its committed Event and coordinates before restoring policy,
-//! and authorize the exact key before reading purpose. This codec neither
-//! issues capabilities nor decrypts purpose; locked or destroyed purpose
-//! cannot change the clear policy it represents.
-
 use pos_core::{consent::MAX_PURPOSE_BYTES, ConsentGrantPolicyV1, EntityId};
 use thiserror::Error;
 use ulid::Ulid;
@@ -17,9 +9,7 @@ use crate::subject_ciphertext::{
 };
 use crate::subject_key::SubjectKeyUseV1;
 
-/// The complete containing Event payload bound.
 pub const MAX_CONSENT_GRANT_BYTES: usize = 262_144;
-/// The Event type whose exact payload is CGV1.
 pub const CONSENT_GRANTED_V1_EVENT_TYPE: &str = "consent.granted.v1";
 const MAGIC: [u8; 4] = *b"CGV1";
 const PURPOSE_DIGEST_CONTEXT: &str = "pigloros/consent-grant-purpose/v1";
@@ -27,19 +17,14 @@ const PURPOSE_DIGEST_CONTEXT: &str = "pigloros/consent-grant-purpose/v1";
 // string head; AES-GCM appends its full 16-byte tag.
 const MAX_SEALED_PURPOSE_BYTES: usize = MAX_PURPOSE_BYTES + 2 + 16;
 
-/// A closed, payload-free CGV1 failure.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ConsentGrantErrorV1 {
-    /// Wrong type, noncanonical CBOR, cardinality or trailing bytes.
     #[error("invalid CGV1 encoding")]
     InvalidEncoding,
-    /// The payload or encrypted purpose exceeds its schema bound.
     #[error("CGV1 bound exceeded")]
     BoundsExceeded,
-    /// Wrong magic/version, invalid policy, or inconsistent SDC1 context.
     #[error("invalid CGV1 policy or context")]
     InvalidPolicy,
-    /// The nested SDC1 envelope is structurally invalid.
     #[error(transparent)]
     Ciphertext(#[from] SubjectCiphertextErrorV1),
 }
@@ -54,9 +39,6 @@ impl StrictCborError for ConsentGrantErrorV1 {
     }
 }
 
-/// Encode all twelve clear fields of `policy`, omitting only encrypted purpose.
-/// Use these exact bytes as SDC1's public header before encryption.
-///
 /// # Errors
 /// Rejects nil IDs, unknown modality bits, an unsupported geographic
 /// floor, or a zero grant sequence.
@@ -72,7 +54,6 @@ fn validate_policy(policy: &ConsentGrantPolicyV1) -> Result<(), ConsentGrantErro
         .map_err(|_| ConsentGrantErrorV1::InvalidPolicy)
 }
 
-/// One canonical CGV1 grant payload and its structurally valid SDC1 purpose.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConsentGrantPayloadV1 {
     policy: ConsentGrantPolicyV1,
@@ -81,10 +62,6 @@ pub struct ConsentGrantPayloadV1 {
 }
 
 impl ConsentGrantPayloadV1 {
-    /// Construct the exact payload from validated clear policy and ciphertext.
-    /// Purpose plaintext must separately be a canonical CBOR text string of
-    /// at most 128 UTF-8 bytes; this checks the possible ciphertext length.
-    ///
     /// # Errors
     /// Rejects invalid policy, a purpose too short to contain even an empty
     /// CBOR text value, oversized purpose, and a mismatch with the SDC1
@@ -118,9 +95,6 @@ impl ConsentGrantPayloadV1 {
         })
     }
 
-    /// Decode exactly one canonical payload without keys or authority access.
-    /// No allocation of attacker-selected bytes precedes the payload bound.
-    ///
     /// # Errors
     /// Rejects malformed, noncanonical, oversized or inconsistent CGV1/SDC1
     /// fields. Event authentication and purpose plaintext validation remain
@@ -159,26 +133,21 @@ impl ConsentGrantPayloadV1 {
         Self::new(policy, purpose)
     }
 
-    /// The exact canonical containing Event payload.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// Every clear field as a twelve-field definite array.
     #[must_use]
     pub fn public_header(&self) -> Vec<u8> {
         encode_header(&self.policy)
     }
 
-    /// The clear policy, which is independent of purpose availability.
     #[must_use]
     pub const fn policy(&self) -> &ConsentGrantPolicyV1 {
         &self.policy
     }
 
-    /// The structurally parsed purpose envelope. This access authenticates
-    /// neither the Event nor the purpose and releases no plaintext.
     #[must_use]
     pub const fn encrypted_purpose(&self) -> &SubjectCiphertextV1 {
         &self.purpose
@@ -210,9 +179,6 @@ fn encode_permissions(bytes: &mut Vec<u8>, policy: &ConsentGrantPolicyV1) {
     subject_cbor::unsigned(bytes, policy.grant_seq);
 }
 
-/// The canonical CBOR text string of `purpose`, the exact plaintext that
-/// SDC1 encrypts for a grant.
-///
 /// # Errors
 /// Rejects a purpose over the 128 UTF-8 byte bound.
 pub fn consent_purpose_plaintext(purpose: &str) -> Result<Vec<u8>, ConsentGrantErrorV1> {
@@ -224,12 +190,6 @@ pub fn consent_purpose_plaintext(purpose: &str) -> Result<Vec<u8>, ConsentGrantE
     Ok(bytes)
 }
 
-/// The clear digest of a grant's purpose plaintext.
-///
-/// It is BLAKE3 key derivation over the subject, the grantee and the
-/// canonical CBOR text string of the purpose. It is unkeyed, so a reader of
-/// the store can test guessed purposes against it; a reader that decrypts the
-/// purpose recomputes it and treats a mismatch as an integrity failure.
 #[must_use]
 pub fn consent_purpose_digest(
     subject_id: EntityId,

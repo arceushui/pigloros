@@ -105,7 +105,10 @@ impl QualifiedStorePortV1 for QualifiedHostStoreV1 {
     }
 
     fn take_store_busy(&self) -> bool {
-        self.take_store_refusal() == Some(StoreRefusalV1::Busy)
+        matches!(
+            self.take_store_refusal(),
+            Some(StoreRefusalV1::Busy | StoreRefusalV1::WrongSpan)
+        )
     }
 
     fn close_store(self: Box<Self>) -> Result<(), ErasureHostCloseErrorV1> {

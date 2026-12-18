@@ -10,7 +10,7 @@ use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 
 use super::*;
 use crate::command::Command;
-use crate::subject::Standing;
+use crate::subject::{Pending, Standing};
 use crate::test_support::{Installed, SoftEnv, TestResult};
 
 const PROMPT: &[u8] = b"Type the subject ID to confirm: ";
@@ -79,7 +79,7 @@ fn key(fixture: &Installed, epoch: u64) -> TestResult<KeyIdentityV1> {
 fn standing_of(fixture: &Installed) -> Result<Standing, CliError> {
     let request = fixture.request(Command::Destroy, None);
     Session::with(&mut fixture.env(), &request, |_, session| {
-        Ok(subject::standing(session, fixture.subject))
+        subject::standing(session, fixture.subject)
     })
 }
 
@@ -93,11 +93,11 @@ fn registry_snapshot(fixture: &Installed) -> Result<KeyRegistryStateV1, CliError
     })
 }
 
-const fn standing(active: bool, retained: bool, pending: bool) -> Standing {
+fn standing(active: bool, retained: bool, pending: bool) -> Standing {
     Standing {
         active,
         retained,
-        pending,
+        pending: [Pending::None, Pending::Own][usize::from(pending)],
     }
 }
 
