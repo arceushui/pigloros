@@ -512,13 +512,15 @@ fn an_existing_actor_root_skips_the_root_ceiling() {
     assert_eq!(result, Ok(()));
 }
 
-fn with_strays(claims: usize, strays: usize) -> CounterfactualQuotaV1 {
+const STRAY_BASE: u128 = 1_000;
+
+fn with_strays(claims: u128, strays: u128) -> CounterfactualQuotaV1 {
     let mut ledger = CounterfactualQuotaV1::new(limits(2, 3, 4));
-    for index in 0..claims {
-        ledger.restore_corrupt(Ulid::from(u128::try_from(index + 1).unwrap_or(0)));
+    for id in 1..=claims {
+        ledger.restore_corrupt(Ulid::from(id));
     }
-    for index in 0..strays {
-        ledger.restore_stray(Ulid::from(u128::try_from(index + 100).unwrap_or(0)));
+    for id in STRAY_BASE..STRAY_BASE + strays {
+        ledger.restore_stray(Ulid::from(id));
     }
     ledger
 }
@@ -550,7 +552,7 @@ fn strays_take_one_slot_each_of_the_two_per_claim() {
 fn a_known_stray_id_is_a_no_op() {
     let mut ledger = with_strays(1, 1);
     let before = ledger.clone();
-    assert!(!ledger.restore_stray(Ulid::from(100_u128)));
+    assert!(!ledger.restore_stray(Ulid::from(STRAY_BASE)));
     assert_eq!(ledger, before);
     assert!(ledger.restore_stray(Ulid::from(7_u128)));
     assert_ne!(ledger, before);
@@ -579,4 +581,40 @@ fn check_commit_answers_the_host_ceiling_between_running_and_the_root() {
     let result = full.check_commit(ulid(PRINCIPAL), ulid(ACTOR), 1, 0, now, || false);
     assert_eq!(result, Err(QuotaRefusalV1::HostCeiling));
     assert_eq!(commit(&full, 4, ROOMY, now), Err(QuotaRefusalV1::Running));
+}
+
+#[test]
+fn a_huge_ceiling_never_overflows() {
+    let mut ledger = CounterfactualQuotaV1::new(limits(2, 3, usize::MAX));
+    assert_eq!(ledger.check_host_ceiling(), Ok(()));
+    ledger.restore_corrupt(Ulid::from(1_u128));
+    ledger.restore_stray(Ulid::from(STRAY_BASE));
+    assert_eq!(ledger.check_host_ceiling(), Ok(()));
+    let half = CounterfactualQuotaV1::new(limits(2, 3, usize::MAX / 2 + 1));
+    assert_eq!(half.check_host_ceiling(), Ok(()));
+}
+
+#[test]
+fn an_empty_ceiling_refuses_even_an_empty_ledger() {
+    let ledger = CounterfactualQuotaV1::new(limits(2, 3, 0));
+    assert_eq!(
+        ledger.check_host_ceiling(),
+        Err(QuotaRefusalV1::HostCeiling)
+    );
+}
+
+#[test]
+fn decoded_corrupt_and_stray_entries_share_one_boundary() {
+    let mut ledger = CounterfactualQuotaV1::new(limits(2, 3, 4));
+    ledger.restore_claim(ulid(CLAIM), &record(PRINCIPAL, ACTOR, 1), &[], false);
+    ledger.restore_corrupt(ulid(OTHER_CLAIM));
+    ledger.restore_stray(Ulid::from(STRAY_BASE));
+    assert_eq!(ledger.check_host_ceiling(), Ok(()));
+    ledger.restore_stray(Ulid::from(STRAY_BASE + 1));
+    assert_eq!(ledger.check_host_ceiling(), Ok(()));
+    ledger.restore_stray(Ulid::from(STRAY_BASE + 2));
+    assert_eq!(
+        ledger.check_host_ceiling(),
+        Err(QuotaRefusalV1::HostCeiling)
+    );
 }

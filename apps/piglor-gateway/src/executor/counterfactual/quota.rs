@@ -220,7 +220,7 @@ impl CounterfactualQuotaV1 {
 
     /// Record a host-Timeline Event that is no claim and no first marker; it takes one slot.
     ///
-    /// False and no change for a known id.
+    /// False and no change for an id already recorded as stray.
     pub fn restore_stray(&mut self, event_id: Ulid) -> bool {
         self.stray.insert(event_id)
     }
@@ -284,7 +284,11 @@ impl CounterfactualQuotaV1 {
 
     fn check_host_ceiling(&self) -> Result<(), QuotaRefusalV1> {
         let claims = self.claims.len() + self.corrupt.len();
-        if 2 * (claims + 1) + self.stray.len() > 2 * self.limits.requests {
+        let used = claims
+            .saturating_add(1)
+            .saturating_mul(2)
+            .saturating_add(self.stray.len());
+        if used > self.limits.requests.saturating_mul(2) {
             return Err(QuotaRefusalV1::HostCeiling);
         }
         Ok(())
