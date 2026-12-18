@@ -94,7 +94,7 @@ zeroize = { workspace = true }
 # (#911, owner decision 2026-11-09): MIT, no unsafe code, and Linux-only
 # netfilter constants. Socket I/O stays on rustix; netlink-sys, rtnetlink and
 # netlink-proto are not used.
-netlink-packet-core = "=0.9.0"
+netlink-packet-core = "=1.0.0"
 netlink-packet-netfilter = "=0.4.0"
 netlink-packet-route = "=0.34.0"
 
