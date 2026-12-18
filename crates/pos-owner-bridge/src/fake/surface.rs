@@ -1,5 +1,3 @@
-//! `FakeSurface`: an `OwnerWebSurface` over in-memory buffers and a scripted page.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -12,105 +10,65 @@ use crate::{
     ProtocolCode, ReplyImage, RequestImage, SurfaceError, SurfaceEvent, SurfaceSpec,
 };
 
-/// A host operation a page model may observe or race.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostOp {
-    /// The host loads the reply state word.
     Load {
-        /// The pair index.
         pair: usize,
     },
-    /// The host compare-exchanges the reply state word; `won` is `None` before the exchange.
     Cas {
-        /// The pair index.
         pair: usize,
-        /// The expected value.
         current: u32,
-        /// The new value.
         new: u32,
-        /// The outcome, known only after the exchange.
         won: Option<bool>,
     },
-    /// The host copies the reply buffer; `count` is 1 for copy A and 2 for copy B.
     Copy {
-        /// The pair index.
         pair: usize,
-        /// Which copy.
         count: u32,
     },
-    /// The host zeroes and closes the pair.
     ZeroClose {
-        /// The pair index.
         pair: usize,
     },
 }
 
-/// Whether a hook runs before or after the host operation takes effect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HookPhase {
-    /// Before the operation.
     Before,
-    /// After the operation.
     After,
 }
 
-/// The scripted page behind a [`FakeSurface`].
 pub trait PageModel {
-    /// The page script starts at `at` (shortly after the document loads).
     fn on_script_start(&mut self, buffers: &mut Buffers, at: Duration);
 
-    /// The host posted `pair` (request, then reply) at `now`.
     fn on_post(&mut self, buffers: &mut Buffers, now: Duration, pair: usize);
 
-    /// Let the page act for every moment up to `now`.
     fn advance(&mut self, buffers: &mut Buffers, now: Duration);
 
-    /// The earliest moment at which the page has something scheduled, if any.
     fn next_activity(&self) -> Option<Duration>;
 
-    /// The host is performing `op`; scripted races may fire here.
     fn on_host_op(&mut self, buffers: &mut Buffers, now: Duration, op: HostOp, phase: HookPhase);
 }
 
-/// Failures a test can make individual surface calls return.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SurfaceFaults {
-    /// `open` fails.
     pub open: Option<BridgeError>,
-    /// `navigate` fails.
     pub navigate: Option<BridgeError>,
-    /// `create_and_write` fails.
     pub create: Option<BridgeError>,
-    /// `post` fails.
     pub post: Option<BridgeError>,
-    /// Every state-word load, exchange and copy fails.
     pub state: Option<BridgeError>,
-    /// Only compare-exchanges fail.
     pub exchange: Option<BridgeError>,
-    /// Only reply copies fail.
     pub copy: Option<BridgeError>,
-    /// `zero_close_buffers` fails.
     pub zero_close: bool,
-    /// `close_controller` fails.
     pub close_controller: bool,
-    /// `finish` fails.
     pub finish: bool,
 }
 
-/// How the fake surface behaves.
 #[derive(Clone, Copy, Debug)]
 pub struct SurfaceConfig {
-    /// Time from `navigate` to `DOMContentLoaded`.
     pub load_delay: Duration,
-    /// Time from `close_controller` to `BrowserExited`; `None` means the browser never exits.
     pub exit_delay: Option<Duration>,
-    /// The browser process identity.
     pub identity: ProcessIdentity,
-    /// The served count the listener reports once the document loaded.
     pub served_completions: u32,
-    /// The integrity verdict the listener reports once the document loaded.
     pub served_integrity_ok: bool,
-    /// Scripted call failures.
     pub faults: SurfaceFaults,
 }
 
@@ -376,19 +334,16 @@ impl Inner {
     }
 }
 
-/// An `OwnerWebSurface` over in-memory buffers and a scripted [`PageModel`].
 pub struct FakeSurface {
     inner: Rc<RefCell<Inner>>,
 }
 
-/// A shared view of a [`FakeSurface`] for scripting and inspection after it moved into a bridge.
 #[derive(Clone)]
 pub struct FakeSurfaceHandle {
     inner: Rc<RefCell<Inner>>,
 }
 
 impl FakeSurface {
-    /// Create a surface running `page`, reporting served counts through `loopback`.
     #[must_use]
     pub fn new(
         clock: FakeClock,
@@ -418,7 +373,6 @@ impl FakeSurface {
         Self { inner }
     }
 
-    /// A shared view of this surface.
     #[must_use]
     pub fn handle(&self) -> FakeSurfaceHandle {
         FakeSurfaceHandle {
@@ -428,52 +382,43 @@ impl FakeSurface {
 }
 
 impl FakeSurfaceHandle {
-    /// A copy of the operation log.
     #[must_use]
     pub fn log(&self) -> Vec<LogEntry> {
         self.inner.borrow().buffers.log.clone()
     }
 
-    /// The number of pairs created so far.
     #[must_use]
     pub fn pair_count(&self) -> usize {
         self.inner.borrow().buffers.pairs.len()
     }
 
-    /// Run `inspect` over the buffers.
     pub fn with_buffers<T>(&self, inspect: impl FnOnce(&mut Buffers) -> T) -> T {
         inspect(&mut self.inner.borrow_mut().buffers)
     }
 
-    /// Schedule a lifecycle event.
     pub fn schedule(&self, at: Duration, event: SurfaceEvent) {
         self.inner.borrow_mut().buffers.schedule(at, event);
     }
 
-    /// Replace the scripted call failures.
     pub fn set_faults(&self, faults: SurfaceFaults) {
         self.inner.borrow_mut().config.faults = faults;
     }
 
-    /// Replace the listener verdict the next navigation reports.
     pub fn set_served(&self, completions: u32, integrity_ok: bool) {
         let mut inner = self.inner.borrow_mut();
         inner.config.served_completions = completions;
         inner.config.served_integrity_ok = integrity_ok;
     }
 
-    /// The user-data folder of the latest `open`.
     #[must_use]
     pub fn folder(&self) -> Option<String> {
         self.inner.borrow().folder.clone()
     }
 
-    /// Let the page act for every moment up to the current fake time.
     pub fn settle(&self) {
         self.inner.borrow_mut().tick();
     }
 
-    /// How many times `finish` succeeded.
     #[must_use]
     pub fn finished(&self) -> u32 {
         self.inner.borrow().finished

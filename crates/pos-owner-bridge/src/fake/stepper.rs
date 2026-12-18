@@ -1,8 +1,3 @@
-//! The test stepper and the test host: step a driver and advance the fake clock between steps.
-//!
-//! A production host owns this loop on its surface thread (ADR-110 §6); the portable core never
-//! sleeps.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -18,13 +13,10 @@ use crate::{
     BridgeError, CeremonyHost, CeremonyReply, ProtocolCode, QuarantineKeeper, QuarantinePoll,
 };
 
-/// The most steps one ceremony may take under the default limit. A legitimate ceremony ends in a
-/// few thousand: the longest wait is the two-minute interaction bound at a 50 ms cadence.
 pub const DEFAULT_STEP_LIMIT: u32 = 100_000;
 
 const STUCK: BridgeError = BridgeError::Protocol(ProtocolCode::UnexpectedState);
 
-/// A stepper that steps the driver, then moves the fake clock to the driver's next wake.
 #[derive(Clone)]
 pub struct FakeStepper {
     clock: FakeClock,
@@ -33,7 +25,6 @@ pub struct FakeStepper {
 }
 
 impl FakeStepper {
-    /// A stepper over `clock` with the default step limit.
     #[must_use]
     pub fn new(clock: FakeClock) -> Self {
         Self {
@@ -43,27 +34,22 @@ impl FakeStepper {
         }
     }
 
-    /// Give up after `limit` steps per run, so a stuck driver fails a test instead of hanging it.
     #[must_use]
     pub const fn with_step_limit(mut self, limit: u32) -> Self {
         self.limit = limit;
         self
     }
 
-    /// How many steps this stepper has taken in total.
     #[must_use]
     pub fn steps(&self) -> u32 {
         self.steps.get()
     }
 
-    /// A shared view of the step count, readable after the stepper moved into a host.
     #[must_use]
     pub fn steps_counter(&self) -> Rc<Cell<u32>> {
         Rc::clone(&self.steps)
     }
 
-    /// Step until the driver finishes.
-    ///
     /// # Errors
     ///
     /// Returns the ceremony's failure, or `Protocol(UnexpectedState)` when the step limit is
@@ -85,8 +71,6 @@ impl FakeStepper {
     }
 }
 
-/// A host that owns a `FakeSurface` and the host ports and runs every ceremony on the calling
-/// thread, with the fake clock advanced by a [`FakeStepper`].
 pub struct FakeHost {
     surface: FakeSurface,
     loopback: FakeLoopback,
@@ -98,7 +82,6 @@ pub struct FakeHost {
 }
 
 impl FakeHost {
-    /// A host over `surface`, `loopback` and `store`, all driven by `clock`.
     #[must_use]
     pub fn new(
         clock: FakeClock,
@@ -117,9 +100,6 @@ impl FakeHost {
         }
     }
 
-    /// Serve the surface thread's half of the hand-off until the owner side goes away: take each
-    /// command, run it here, and reply. Build the host on the thread that calls this, because the
-    /// fakes are not `Send`.
     pub fn serve(mut self, endpoint: &SurfaceEndpoint) {
         loop {
             let next = endpoint.recv();
@@ -136,13 +116,11 @@ impl FakeHost {
         }
     }
 
-    /// A shared view of the stepper's step count.
     #[must_use]
     pub fn steps_counter(&self) -> Rc<Cell<u32>> {
         self.stepper.steps_counter()
     }
 
-    /// A shared log of each ceremony's T0, as an offset from the clock's start.
     #[must_use]
     pub fn t0_log(&self) -> Rc<RefCell<Vec<Duration>>> {
         Rc::clone(&self.t0s)
