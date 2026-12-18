@@ -3047,6 +3047,95 @@ fn sqlite_stale_fork_refreshes_host_inventory_before_protected_reads(
 }
 
 #[test]
+fn sqlite_inventory_accepts_a_root_committed_while_a_request_is_pending(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::temp_dir().join(format!(
+        "pigloros-erasure-pending-root-{}.sqlite",
+        TimelineId::new()
+    ));
+    let path_text = path.to_string_lossy().into_owned();
+    let authority = Arc::new(TestAuthority::default());
+    let authority_plugin: Arc<dyn ErasureCoordinatorAuthorityV1> = authority.clone();
+    let mut stale_host = test_stage(
+        "open pending-request host",
+        open_with_authority(
+            StoreConfig::Sqlite {
+                path: path_text.clone(),
+            },
+            authority_plugin,
+            reference(30),
+            ERASURE_MAX_INVENTORY_REQUESTS,
+        ),
+    )?;
+    let parent = {
+        let mut commands = test_stage("open pending-request sender", stale_host.command_sender())?;
+        let parent = test_stage(
+            "create pending-request parent",
+            commands.create_timeline("pending-parent"),
+        )?;
+        test_stage(
+            "publish pending-request topology",
+            authority.set_timeline(parent.id()),
+        )?;
+        let request = test_stage("construct pending request", persistence_request())?;
+        let request_reference = request.reference();
+        let request_provenance = request.provenance();
+        test_stage(
+            "submit pending request",
+            commands.submit_erasure_request(request, request_provenance),
+        )?;
+        test_stage(
+            "authorize pending request",
+            commands.authorize_erasure_request(request_reference, reference(32)),
+        )?;
+        parent.id()
+    };
+    let authority_plugin: Arc<dyn ErasureCoordinatorAuthorityV1> = authority.clone();
+    let mut owner_host = test_stage(
+        "open committing host",
+        open_with_authority(
+            StoreConfig::Sqlite {
+                path: path_text.clone(),
+            },
+            authority_plugin,
+            reference(30),
+            ERASURE_MAX_INVENTORY_REQUESTS,
+        ),
+    )?;
+    let root = {
+        let mut commands = test_stage("open committing sender", owner_host.command_sender())?;
+        let root = test_stage(
+            "commit a root while the request is pending",
+            commands.create_timeline("late-root"),
+        )?;
+        test_stage("publish the late root", authority.set_timeline(root.id()))?;
+        root.id()
+    };
+    {
+        let mut commands = test_stage("open stale sender", stale_host.command_sender())?;
+        assert_eq!(
+            commands.fork_timeline_identified(
+                reference(47),
+                parent,
+                pos_core::Seq::ZERO,
+                "pending-fork",
+            ),
+            Err(ErasureHostErrorV1::StaleGeneration)
+        );
+    }
+    assert_eq!(stale_host.status(), ErasureHostStatusV1::Ready);
+    {
+        let mut reads = test_stage("open refreshed reader", stale_host.read_sender())?;
+        let timelines = test_stage("list the refreshed topology", reads.timelines())?;
+        assert!(timelines.iter().any(|timeline| timeline.id() == root));
+    }
+    drop(owner_host);
+    drop(stale_host);
+    remove_sqlite_store_files(path, &path_text)?;
+    Ok(())
+}
+
+#[test]
 fn sqlite_stale_root_rejects_a_changed_empty_inventory_generation(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::temp_dir().join(format!(
