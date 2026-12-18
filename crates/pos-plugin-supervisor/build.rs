@@ -1,5 +1,10 @@
 use std::io::Write;
 
+// `AddressSanitizer` shadow memory is charged against `RLIMIT_DATA`, so
+// `src/launch.rs` lifts only that ceiling when `asan_build` is set. Match exact
+// single-sanitizer spellings so unrelated or combined flags (such as
+// `-Zsanitizer=address,leak`) fail closed. Supervisor and worker binaries must
+// be built with the same flags so both agree on `asan_build`.
 fn sanitizes_address(flags: &str) -> bool {
     let flags: Vec<&str> = flags.split('\x1f').collect();
     flags.contains(&"-Zsanitizer=address")

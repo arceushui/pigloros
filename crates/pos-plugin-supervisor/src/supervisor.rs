@@ -46,6 +46,22 @@ pub(crate) fn negotiate_expected(
     negotiate_community_plugin_v1(gated, host_abi, profile)
 }
 
+/// Launches one fresh worker per invocation under a wall-time watchdog.
+///
+/// # Calling thread
+/// The worker binds `PR_SET_PDEATHSIG(SIGKILL)`, which Linux delivers when the
+/// *thread* that spawned it exits, not when the process does. Call the
+/// supervisor from a thread that outlives the call (not from a short-lived
+/// pool or `spawn_blocking` thread), or a live invocation is killed and
+/// reported as `WorkerCrashed`.
+///
+/// # Process-wide effect
+/// Before every launch the supervisor marks close-on-exec every descriptor,
+/// from 3 upwards, that the host process inherited without that flag. This
+/// guarantees the worker inherits nothing but its pipes, and mutates the host
+/// process rather than only the child: an application that relies on a
+/// descriptor surviving an `exec` of its own must set the flag again after the
+/// call.
 #[derive(Clone, Debug)]
 pub struct CommunityPluginSupervisorV1 {
     program: WorkerProgramV1,

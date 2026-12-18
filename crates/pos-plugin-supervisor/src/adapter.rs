@@ -63,6 +63,37 @@ pub struct CommunityDriverSettingsV1 {
     pub initial_state: CommunityStateV1,
 }
 
+/// Configuration for one community Driver adapter.
+///
+/// Only [`Self::from_gated()`] constructs this type; its negotiated release and
+/// Component bytes are private so external crates cannot bypass the trust gate:
+///
+/// ```compile_fail,E0451
+/// use pos_plugin_supervisor::CommunityDriverConfigV1;
+///
+/// let _config = CommunityDriverConfigV1 {
+///     settings: todo!(),
+///     negotiated: todo!(),
+///     component: Vec::new(),
+///     content_validation: todo!(),
+/// };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use pos_plugin_supervisor::CommunityDriverConfigV1;
+///
+/// fn read(config: &CommunityDriverConfigV1) {
+///     let _negotiated = &config.negotiated;
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use pos_plugin_supervisor::CommunityDriverConfigV1;
+///
+/// fn read(config: &CommunityDriverConfigV1) {
+///     let _component = &config.component;
+/// }
+/// ```
 pub struct CommunityDriverConfigV1 {
     settings: CommunityDriverSettingsV1,
     negotiated: NegotiatedCommunityPluginV1,

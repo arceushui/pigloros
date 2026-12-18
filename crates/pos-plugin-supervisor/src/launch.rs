@@ -64,11 +64,18 @@ impl WorkerProgramV1 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WorkerResourceCeilingsV1 {
     pub cpu_seconds: u64,
+    /// `RLIMIT_DATA`, in bytes. Linux charges writable private mappings (including
+    /// committed linear memory) against this ceiling without blocking Wasmtime's
+    /// inaccessible guard-region reservations, which `RLIMIT_AS` would refuse.
     pub data_bytes: u64,
     pub file_size_bytes: u64,
     pub core_bytes: u64,
 }
 
+// `AddressSanitizer` shadow memory is charged against `RLIMIT_DATA`, so
+// `asan_build` (set by `build.rs`) lifts only this ceiling (`u64::MAX` maps to
+// `RLIM_INFINITY`). Supervisor and worker binaries must share the same build
+// flags; every other ceiling remains enforced.
 #[cfg(asan_build)]
 const fn data_ceiling(_memory_bytes: u64) -> u64 {
     u64::MAX
