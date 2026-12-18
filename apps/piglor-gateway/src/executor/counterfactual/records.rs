@@ -183,9 +183,9 @@ impl MemberStateV1 {
     }
 }
 
-/// A reader whose reads after a failure are inert.
+/// A reader that records failed bound checks in `ok`.
 ///
-/// The caller checks `ok` once after the last field.
+/// Truncated or malformed input is left to the re-encode comparison.
 struct Reader<'a> {
     rest: &'a [u8],
     ok: bool,
