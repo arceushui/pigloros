@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Private commit/recovery stage boundaries and process-crash witnesses.
 
 #[cfg(test)]
 mod cases {
@@ -300,7 +299,7 @@ mod cases {
             .ok_or("missing probe input")?
             .write_all(b"x")?;
         assert!(wait_exit(&mut process, Instant::now() + Duration::from_secs(30))?.success());
-        assert_eq!(fs::read(root.0.join("acknowledged"))?, b"committed");
+        assert_eq!(fs::read(root.join("acknowledged"))?, b"committed");
         let guard = SubjectEncryptorLock::acquire(&root.0)?;
         assert_eq!(guard.read_nonce_ledger_bytes()?, image(13)?);
         Ok(())
