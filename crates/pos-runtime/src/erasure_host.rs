@@ -8199,12 +8199,10 @@ mod tests {
     }
 
     impl super::qualified_store::QualifiedStorePortV1 for FaultStoreV1 {
-        fn inventory_baseline_moved(
-            &self,
-        ) -> Result<bool, super::qualified_store::BaselineRefusalV1> {
+        fn inventory_baseline_moved(&self) -> Result<bool, ErasureHostErrorV1> {
             match self.currency.probe.load(Ordering::SeqCst) {
-                PROBE_BUSY => Err(super::qualified_store::BaselineRefusalV1::Busy),
-                PROBE_QUARANTINED => Err(super::qualified_store::BaselineRefusalV1::Quarantined),
+                PROBE_BUSY => Err(ErasureHostErrorV1::RecoveryUnavailable),
+                PROBE_QUARANTINED => Err(ErasureHostErrorV1::AdapterFailure),
                 _ => Ok(self.currency.moved.load(Ordering::SeqCst)),
             }
         }

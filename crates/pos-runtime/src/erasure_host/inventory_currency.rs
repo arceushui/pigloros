@@ -1,6 +1,5 @@
 //! Keeping the installed inventory current when another process commits to the store.
 
-use super::qualified_store::BaselineRefusalV1;
 use super::{map_erasure_error, ErasureExecutionHostV1, ErasureHostErrorV1, HostStateV1};
 use pos_core::{ErasureErrorV1, ErasureProtectedEffectIntervalV1, ErasureReferenceV1};
 
@@ -20,8 +19,10 @@ impl ErasureExecutionHostV1 {
             HostStateV1::Ready { .. } => match self.store.host_store().inventory_baseline_moved() {
                 Ok(false) => Ok(()),
                 Ok(true) => self.reinstall_inventory(),
-                Err(BaselineRefusalV1::Busy) => Err(ErasureHostErrorV1::RecoveryUnavailable),
-                Err(BaselineRefusalV1::Quarantined) => {
+                Err(ErasureHostErrorV1::RecoveryUnavailable) => {
+                    Err(ErasureHostErrorV1::RecoveryUnavailable)
+                }
+                Err(_) => {
                     self.poison();
                     Err(ErasureHostErrorV1::RecoveryUnavailable)
                 }
