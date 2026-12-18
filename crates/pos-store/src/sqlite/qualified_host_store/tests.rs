@@ -698,9 +698,20 @@ fn a_same_kind_nested_snapshot_begin_leaves_the_span_open_until_its_end() -> Tes
     let outer = authority();
     view.begin_consent_snapshot(&outer, &mut |_| {})?;
     assert!(held_elsewhere(&fixture));
-    view.begin_consent_snapshot(&outer, &mut |_| {}).ok();
+    assert_eq!(
+        view.begin_consent_snapshot(&outer, &mut |_| {}),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
+    assert_eq!(view.take_store_refusal(), None);
+    assert_eq!(
+        outer.require_serving(),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
     assert!(held_elsewhere(&fixture));
-    view.end_consent_snapshot(&outer).ok();
+    assert_eq!(
+        view.end_consent_snapshot(&outer),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
     assert!(!held_elsewhere(&fixture));
     view.close()?;
     Ok(())
