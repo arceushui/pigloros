@@ -1,48 +1,26 @@
-//! DSSE (the in-toto Envelope) with exactly one Ed25519 signature over the PAE.
-//!
-//! The ADR-062 Revision 8 report attestation uses it (section 5.1, slice G1, #1236).
-//!
-//! The envelope is the RFC 8785 canonical JSON object
-//! `{"payload":…,"payloadType":…,"signatures":[{"keyid":…,"sig":…}]}`. `payload` and `sig` are
-//! padded standard base64, and `keyid` is the lowercase hexadecimal BLAKE3 digest of the 32-byte
-//! Ed25519 verifying key. The signature covers
-//! `PAE(type, body) = "DSSEv1" SP LEN(type) SP type SP LEN(body) SP body`, with `LEN` the ASCII
-//! decimal byte length. The reader is bounded before any allocation and accepts only the exact
-//! canonical encoding of one single-signature envelope. The key id is an unauthenticated hint:
-//! trust admission resolves it to a key, and [`DsseEnvelopeV1::verify`] checks that the key
-//! matches it before verifying the signature.
-
 use crate::jcs::JsonV1;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 
-/// The DSSE `payloadType` of an in-toto Statement.
 pub const IN_TOTO_PAYLOAD_TYPE_V1: &str = "application/vnd.in-toto+json";
 
-/// Why an envelope was refused by the bounded reader.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DsseParseErrorV1 {
-    /// The envelope is longer than the caller's bound; nothing was parsed.
     #[error("DSSE envelope exceeds its byte bound")]
     Oversized,
-    /// The envelope is not the canonical encoding of one single-signature envelope.
     #[error("DSSE envelope is not one canonical single-signature envelope")]
     Malformed,
 }
 
-/// Why an envelope signature was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DsseSignatureErrorV1 {
-    /// The key id is not the BLAKE3 digest of the verifying key.
     #[error("DSSE key id does not name the verifying key")]
     KeyIdMismatch,
-    /// The signature does not verify over the PAE.
     #[error("DSSE signature does not verify over the PAE")]
     InvalidSignature,
 }
 
-/// The DSSE pre-authentication encoding of `payload` under `payload_type`.
 #[must_use]
 pub fn pae_v1(payload_type: &str, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -57,13 +35,11 @@ pub fn pae_v1(payload_type: &str, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The key id of `key`: the BLAKE3 digest of its 32 bytes.
 #[must_use]
 pub fn key_id_v1(key: &VerifyingKey) -> [u8; 32] {
     *blake3::hash(key.as_bytes()).as_bytes()
 }
 
-/// One DSSE envelope with exactly one signature.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DsseEnvelopeV1 {
     payload_type: String,
@@ -73,7 +49,6 @@ pub struct DsseEnvelopeV1 {
 }
 
 impl DsseEnvelopeV1 {
-    /// Sign `payload` under `payload_type` with `key`.
     #[must_use]
     pub fn sign(payload_type: &str, payload: Vec<u8>, key: &SigningKey) -> Self {
         let signature = key.sign(&pae_v1(payload_type, &payload)).to_bytes();
@@ -85,7 +60,6 @@ impl DsseEnvelopeV1 {
         }
     }
 
-    /// The canonical JSON bytes of the envelope.
     #[must_use]
     pub fn to_canonical_json(&self) -> Vec<u8> {
         JsonV1::object([
@@ -105,8 +79,6 @@ impl DsseEnvelopeV1 {
         .canonical()
     }
 
-    /// Read one canonical envelope of at most `max_bytes` bytes.
-    ///
     /// # Errors
     /// Returns [`DsseParseErrorV1::Oversized`] before parsing when `bytes` is longer than
     /// `max_bytes`, and [`DsseParseErrorV1::Malformed`] for any other envelope that is not the
@@ -134,26 +106,21 @@ impl DsseEnvelopeV1 {
         })
     }
 
-    /// Whether the envelope's `payloadType` is exactly `payload_type`.
     #[must_use]
     pub fn has_payload_type(&self, payload_type: &str) -> bool {
         self.payload_type == payload_type
     }
 
-    /// The signed payload bytes.
     #[must_use]
     pub const fn payload(&self) -> &[u8] {
         self.payload.as_slice()
     }
 
-    /// The key id the envelope names.
     #[must_use]
     pub const fn key_id(&self) -> &[u8; 32] {
         &self.key_id
     }
 
-    /// Verify the signature with `key`, which must be the key the key id names.
-    ///
     /// # Errors
     /// Returns [`DsseSignatureErrorV1::KeyIdMismatch`] when the key id is not the BLAKE3 digest
     /// of `key`, and [`DsseSignatureErrorV1::InvalidSignature`] when the signature does not
