@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use pos_core::{
     ConsentAuthority, ConsentAuthorityOriginV1, CoreError, EntityId, ErasureProtectedOperationV1,
-    Hash, PublicKey, TimelineId,
+    Hash, PublicKey,
 };
 use pos_store::owner_store_binding::OwnerStoreContextV1;
 use pos_store::owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1};
@@ -130,6 +130,7 @@ fn a_commit_that_leaves_the_inventory_unchanged_moves_the_baseline_without_harmi
     let (view, generation) = fixture.view()?;
     let generation = generation.ok_or("a leased composition carries a generation")?;
     let mut host = open(view)?;
+    let fenced = host.command_sender()?.create_timeline("fenced")?.id();
     let inventory = host.ready_generation()?;
     assert_eq!(baseline_moved(&host), Ok(false));
 
@@ -139,7 +140,7 @@ fn a_commit_that_leaves_the_inventory_unchanged_moves_the_baseline_without_harmi
         let mut sender = host.command_sender()?;
         let mut ran = false;
         sender.with_protected_effect_fence(
-            TimelineId::new(),
+            fenced,
             ErasureProtectedOperationV1::Read,
             &mut |_| ran = true,
         )?;
@@ -155,7 +156,7 @@ fn a_commit_that_leaves_the_inventory_unchanged_moves_the_baseline_without_harmi
         let seen = sender.read_in_consent_snapshot(&authority, &mut no_sleep, |store| {
             store.list_timelines().map(|rows| rows.len())
         });
-        assert!(matches!(seen, Ok(0)));
+        assert!(matches!(seen, Ok(1)));
     }
 
     run_second_writer(fixture.directory.path(), "register-3")?;

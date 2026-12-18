@@ -3371,7 +3371,11 @@ fn sqlite_stale_host_cannot_append_or_enter_a_protected_effect_callback(
         );
     }
     assert!(!callback_entered);
-    assert_eq!(scenario.stale_host.status(), ErasureHostStatusV1::Poisoned);
+    assert_eq!(scenario.stale_host.status(), ErasureHostStatusV1::Ready);
+    test_stage(
+        "open re-installed stale host sender",
+        scenario.stale_host.command_sender(),
+    )?;
     assert_eq!(scenario.current_host.status(), ErasureHostStatusV1::Ready);
     {
         let mut reads = test_stage(
