@@ -1816,10 +1816,12 @@ fn head_shape(initial: u8, rest: &[u8]) -> (usize, usize) {
         24..=27 => 1_usize << (info - 24),
         _ => 0,
     };
-    let argument = rest[..extra]
+    let bytes = rest.get(..extra).unwrap_or_default();
+    let wide = bytes
         .iter()
         .fold(0_usize, |acc, byte| acc * 256 + usize::from(*byte));
-    let skip = if initial >> 5 == 3 { argument } else { 0 };
+    let value = if extra == 0 { usize::from(info) } else { wide };
+    let skip = if initial >> 5 == 3 { value } else { 0 };
     (1 + extra, skip)
 }
 
@@ -1834,29 +1836,57 @@ fn head_positions(payload: &[u8]) -> Vec<usize> {
     positions
 }
 
-fn reserved_heads_are_corrupt(payload: &[u8], decoder: Decoder) -> bool {
+fn is_corrupt_at(payload: &[u8], decoder: Decoder, position: usize) -> bool {
     let reserved = [0x1c, 0x1d, 0x1e, 0x1f, 0x5c, 0x5d, 0x5e, 0x5f];
-    head_positions(payload).iter().all(|position| {
-        reserved.iter().all(|byte| {
-            let mut changed = payload.to_vec();
-            changed[*position] = *byte;
-            decoder(&changed) == CORRUPT
-        })
+    reserved.iter().all(|byte| {
+        let mut changed = payload.to_vec();
+        changed[position] = *byte;
+        decoder(&changed) == CORRUPT
     })
+}
+
+fn first_accepted_head(payload: &[u8], decoder: Decoder) -> Option<usize> {
+    head_positions(payload)
+        .into_iter()
+        .find(|position| !is_corrupt_at(payload, decoder, *position))
+}
+
+fn first_accepted_prefix(payload: &[u8], decoder: Decoder) -> Option<usize> {
+    (0..payload.len()).find(|end| decoder(&payload[..*end]) != CORRUPT)
 }
 
 #[test]
 fn every_strict_prefix_of_every_vector_is_corrupt() {
-    for (payload, decoder) in vector_entries() {
-        assert!((0..payload.len()).all(|end| decoder(&payload[..end]) == CORRUPT));
+    for (index, (payload, decoder)) in vector_entries().into_iter().enumerate() {
+        assert_eq!(
+            first_accepted_prefix(&payload, decoder),
+            None,
+            "vector {index}"
+        );
     }
 }
 
 #[test]
 fn reserved_head_bytes_in_every_vector_are_corrupt() {
-    for (payload, decoder) in vector_entries() {
-        assert!(reserved_heads_are_corrupt(&payload, decoder));
+    for (index, (payload, decoder)) in vector_entries().into_iter().enumerate() {
+        assert_eq!(
+            first_accepted_head(&payload, decoder),
+            None,
+            "vector {index}"
+        );
     }
+}
+
+#[test]
+fn head_positions_skip_text_bodies() {
+    let payload = unhex(V9_MARKER_NORMAL);
+    assert_eq!(head_positions(&payload), vec![0, 1, 6, 7, 35, 44]);
+    let request = unhex(V3_FORK_REQUEST);
+    let expected = vec![
+        0, 1, 29, 30, 58, 60, 61, 84, 89, 90, 91, 92, 93, 121, 126, 131, 132, 133, 134, 135, 163,
+        170, 175,
+    ];
+    assert_eq!(head_positions(&request), expected);
 }
 
 #[test]
