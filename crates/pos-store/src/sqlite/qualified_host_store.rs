@@ -55,6 +55,9 @@ pub enum StoreRefusalV1 {
     Busy,
     /// The context is quarantined or was quarantined by this call.
     Quarantined,
+    /// The call belongs to another span kind than the span that is open: it
+    /// was refused before it ran, nothing was written and the span is intact.
+    WrongSpan,
 }
 
 /// The connection was not closed: it stays retained until process exit.
@@ -132,7 +135,7 @@ const fn refusal_of(error: OwnerStoreBindingErrorV1) -> StoreRefusalV1 {
 
 impl ViewStateV1 {
     /// Take the hold of one call, retrying a busy hold on the backoff
-    /// schedule. No guard is held while sleeping.
+    /// schedule. The span guard of the call is not held while sleeping.
     fn acquire(
         &mut self,
         sleep: &mut dyn FnMut(Duration),
@@ -188,7 +191,11 @@ impl ViewStateV1 {
         keeps: impl FnOnce(&T) -> bool,
     ) -> Result<T, StoreRefusalV1> {
         if self.span.is_some() {
-            return self.run(sleep, operation);
+            return if self.span_kind == kind {
+                self.run(sleep, operation)
+            } else {
+                Err(StoreRefusalV1::WrongSpan)
+            };
         }
         let held = self.acquire(sleep)?;
         self.store
@@ -205,8 +212,9 @@ impl ViewStateV1 {
             })
     }
 
-    /// Like [`Self::run`], and release the open span afterwards when `ends`
-    /// and the span was opened by `kind`.
+    /// Like [`Self::run`], and release the open span afterwards when `ends`.
+    /// A span opened by another kind refuses the call as `WrongSpan` before it
+    /// runs: nothing is written and the open span stays intact.
     fn run_closing<T>(
         &mut self,
         kind: SpanKindV1,
@@ -214,9 +222,11 @@ impl ViewStateV1 {
         operation: impl FnOnce(&mut SqliteStore, &mut dyn FnMut(Duration)) -> T,
         ends: bool,
     ) -> Result<T, StoreRefusalV1> {
+        if self.span.is_some() && self.span_kind != kind {
+            return Err(StoreRefusalV1::WrongSpan);
+        }
         let value = self.run(sleep, operation)?;
-        let opened_by = self.span_kind;
-        match self.span.take_if(|_| ends && opened_by == kind) {
+        match self.span.take_if(|_| ends) {
             Some(open) => self.release(open, value),
             None => Ok(value),
         }
@@ -360,7 +370,7 @@ fn authority_refusal(
     kind: StoreRefusalV1,
 ) -> ConsentAuthorityErrorV1 {
     match kind {
-        StoreRefusalV1::Busy => ConsentAuthorityErrorV1::Busy,
+        StoreRefusalV1::Busy | StoreRefusalV1::WrongSpan => ConsentAuthorityErrorV1::Busy,
         StoreRefusalV1::Quarantined => {
             authority.quarantine(ConsentQuarantineCauseV1::Unknown);
             ConsentAuthorityErrorV1::Quarantined
@@ -586,7 +596,7 @@ macro_rules! refused_by_kind {
         impl RefusedV1 for $ty {
             fn refused(kind: StoreRefusalV1) -> Self {
                 match kind {
-                    StoreRefusalV1::Busy => $busy,
+                    StoreRefusalV1::Busy | StoreRefusalV1::WrongSpan => $busy,
                     StoreRefusalV1::Quarantined => $quarantined,
                 }
             }

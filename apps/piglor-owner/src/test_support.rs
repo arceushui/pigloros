@@ -30,6 +30,7 @@ use pos_owner_ctap::{
     CtapAuthenticator, Drbg, MemoryHid, Notice, PinBuffer, PinPrompt, SoftAuthenticator,
 };
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
+use pos_store::sqlite::owner_store_adapters::destroy_authorization_digest;
 use pos_store::sqlite::subject_key_deletion::SubjectKeyDeletionArtifactV1;
 use pos_store::sqlite::SqliteStore;
 use zeroize::Zeroizing;
@@ -548,20 +549,33 @@ impl Installed {
     /// # Errors
     /// Returns the failure of the store, the registry or the file.
     pub fn pend_with_a_mismatched_wrap(&self, subject: EntityId) -> TestResult {
+        self.pend_mismatched(subject, false)
+    }
+
+    /// The same as [`Self::pend_with_a_mismatched_wrap`], with the destruction
+    /// recorded under the owner destroy authorization.
+    ///
+    /// # Errors
+    /// Returns the failure of the store, the registry or the file.
+    pub fn pend_under_own_authorization(&self, subject: EntityId) -> TestResult {
+        self.pend_mismatched(subject, true)
+    }
+
+    fn pend_mismatched(&self, subject: EntityId, own: bool) -> TestResult {
         let owner = subject_owner_id(subject)?;
         let identity = KeyIdentityV1::new(
             OwnerIdV1::new(owner.clone())?,
             KeyRoleV1::SubjectDataEncryption,
             1,
         );
-        self.pend_key(identity)?;
+        self.pend_key(identity, own)?;
         let name = format!("wrap.{}.1.skw1", owner.trim_start_matches("subject:"));
         self.write_wrap(subject, &name)
     }
 
-    fn pend_key(&self, identity: KeyIdentityV1) -> TestResult {
+    fn pend_key(&self, identity: KeyIdentityV1, own: bool) -> TestResult {
         let digest = Hash::from_bytes([7; 32]);
-        let request = KeyDestructionRequestV1::new(identity, digest, Hash::from_bytes([9; 32]));
+        let request = KeyDestructionRequestV1::new(identity, digest, authorization(&identity, own));
         let mut store = open_attached(&self.store_path())?;
         register_key(&mut store, identity, digest)?;
         store.begin_key_registry_destruction(request)?;
@@ -638,5 +652,13 @@ impl Installed {
             store: self.store_path(),
             tag: tag.map(str::to_owned),
         }
+    }
+}
+
+fn authorization(identity: &KeyIdentityV1, own: bool) -> Hash {
+    if own {
+        destroy_authorization_digest(identity, &Hash::from_bytes([7; 32]))
+    } else {
+        Hash::from_bytes([9; 32])
     }
 }

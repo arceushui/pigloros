@@ -1,9 +1,3 @@
-//! Erasure-aware Timeline verification and ADR-060 `ReplayClaim` reporting.
-//!
-//! Artifact availability comes from the host-owned erasure record. This
-//! module retains no Event bytes and never treats a structural commitment as
-//! cryptographic verification.
-
 use pos_core::{
     ArtifactClaimInputV1, ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1,
     ErasureArtifactClassV1, ErasureErrorV1, ErasureReplayClaimV1, Event, KeyIdentityV1,
@@ -14,14 +8,6 @@ use crate::{
     key_roles::verify_committed_timeline_event_v1, signing::verifying_key_from_public_key,
 };
 
-/// Host-owned evidence for one Event's two required artifacts.
-///
-/// The payload and signed-context inputs must be distinct required
-/// `TimelineReplay` registrations fixed before erasure. The context artifact
-/// covers availability of the signature, public key, trust anchor, and every
-/// signed metadata field; the exact trust anchor is still supplied separately.
-/// An originally absent optional ID is authenticated null. Loss of an
-/// originally present ID requires a missing context state.
 #[derive(Clone, Copy)]
 pub struct TimelineEventErasureInputV1<'a> {
     pub event: Option<&'a Event>,
@@ -32,7 +18,6 @@ pub struct TimelineEventErasureInputV1<'a> {
     pub signed_context_artifact: ArtifactClaimInputV1,
 }
 
-/// Separate cryptographic and artifact-level outcomes for one Timeline Event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimelineEventErasureReportV1 {
     verification: TimelineEventVerificationV1,
@@ -40,13 +25,11 @@ pub struct TimelineEventErasureReportV1 {
 }
 
 impl TimelineEventErasureReportV1 {
-    /// Exact per-Event cryptographic result; this never claims range completeness.
     #[must_use]
     pub const fn verification(self) -> TimelineEventVerificationV1 {
         self.verification
     }
 
-    /// ADR-060 claim after required-artifact evaluation and conservative caps.
     #[must_use]
     pub const fn replay_claim(self) -> ErasureReplayClaimV1 {
         self.replay_claim
@@ -103,15 +86,6 @@ fn retained_context(
     RetainedContext::Present
 }
 
-/// Evaluate erasure without upgrading either cryptographic or `ReplayClaim` evidence.
-///
-/// If payload bytes are unavailable but signed context and exact trust remain,
-/// the cryptographic result is `MissingRequiredContext` and the `ReplayClaim` is
-/// at most `StructuralOnly`. Loss of signed context, public key, or trust anchor
-/// caps the `ReplayClaim` at `UnverifiableArtifactsMissing`. A present invalid
-/// signature remains `Invalid`; its artifact-level claim is reported separately.
-/// No field is retained solely for this report.
-///
 /// # Errors
 /// Returns a closed erasure policy error for an optional or wrong-class input,
 /// duplicate registration, or an invalid artifact evaluation.

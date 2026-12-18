@@ -313,7 +313,6 @@ fn public_fac1_verifier_rejects_immutable_fork_intent_and_wrong_host_key(
     ] {
         assert_fac1_rejected(host_key, &tamper_fac1_command(&fac1, field, replacement)?)?;
     }
-    // Fold and tick must stay equal to decode, so they are tampered together.
     let retimed = tamper_fac1_command(&fac1, 8, Value::Integer(6.into()))?;
     assert_fac1_rejected(
         host_key,
