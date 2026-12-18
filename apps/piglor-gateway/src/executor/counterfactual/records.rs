@@ -352,7 +352,7 @@ trait Record: Wire {
 fn decode<T: Record>(payload: &[u8]) -> Result<T, RecordErrorV1> {
     let mut reader = Reader::new(payload, payload.len() <= T::MAX_BYTES);
     let value = T::read(&mut reader);
-    let canonical = reader.ok && reader.rest.is_empty() && write_bytes(&value) == payload;
+    let canonical = reader.ok && write_bytes(&value) == payload;
     canonical.then_some(value).ok_or(RecordErrorV1::Corrupt)
 }
 

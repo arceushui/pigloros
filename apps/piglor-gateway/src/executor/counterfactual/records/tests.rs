@@ -1774,3 +1774,95 @@ fn fork_provenance_with_distinct_fields_round_trips() {
         Ok(Some(distinct))
     );
 }
+
+type Decoder = fn(&[u8]) -> Option<RecordErrorV1>;
+
+fn entry(vector: &str, decoder: Decoder) -> (Vec<u8>, Decoder) {
+    (unhex(vector), decoder)
+}
+
+fn vector_entries() -> Vec<(Vec<u8>, Decoder)> {
+    vec![
+        entry(V1_FORK_CLAIM, |p| ClaimRecordV1::from_payload(p).err()),
+        entry(V2_ENSEMBLE_CLAIM, |p| ClaimRecordV1::from_payload(p).err()),
+        entry(V3_FORK_REQUEST, |p| ForkRequestV1::from_bytes(p).err()),
+        entry(V3_FORK_CONTENT, |p| ForkContentV1::from_payload(p).err()),
+        entry(V4_ENSEMBLE_REQUEST, |p| {
+            EnsembleRequestV1::from_bytes(p).err()
+        }),
+        entry(V4_ENSEMBLE_CONTENT, |p| {
+            EnsembleContentV1::from_payload(p).err()
+        }),
+        entry(V5_COMPLETE, |p| MemberResultV1::from_payload(p).err()),
+        entry(V6_FAILED, |p| MemberResultV1::from_payload(p).err()),
+        entry(V7_INCOMPLETE_SEALED, |p| {
+            MemberResultV1::from_payload(p).err()
+        }),
+        entry(V8_MARKER_ERASED, |p| {
+            TerminalMarkerV1::from_payload(p).err()
+        }),
+        entry(V9_MARKER_NORMAL, |p| {
+            TerminalMarkerV1::from_payload(p).err()
+        }),
+        entry(V10_CLOSED_COMPOSITION, |p| {
+            MemberResultV1::from_payload(p).err()
+        }),
+    ]
+}
+
+fn head_shape(initial: u8, rest: &[u8]) -> (usize, usize) {
+    let info = initial & 0x1f;
+    let extra = match info {
+        24..=27 => 1_usize << (info - 24),
+        _ => 0,
+    };
+    let argument = rest[..extra]
+        .iter()
+        .fold(0_usize, |acc, byte| acc * 256 + usize::from(*byte));
+    let skip = if initial >> 5 == 3 { argument } else { 0 };
+    (1 + extra, skip)
+}
+
+fn head_positions(payload: &[u8]) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let mut at = 0;
+    while at < payload.len() {
+        positions.push(at);
+        let (size, skip) = head_shape(payload[at], &payload[at + 1..]);
+        at += size + skip;
+    }
+    positions
+}
+
+fn reserved_heads_are_corrupt(payload: &[u8], decoder: Decoder) -> bool {
+    let reserved = [0x1c, 0x1d, 0x1e, 0x1f, 0x5c, 0x5d, 0x5e, 0x5f];
+    head_positions(payload).iter().all(|position| {
+        reserved.iter().all(|byte| {
+            let mut changed = payload.to_vec();
+            changed[*position] = *byte;
+            decoder(&changed) == CORRUPT
+        })
+    })
+}
+
+#[test]
+fn every_strict_prefix_of_every_vector_is_corrupt() {
+    for (payload, decoder) in vector_entries() {
+        assert!((0..payload.len()).all(|end| decoder(&payload[..end]) == CORRUPT));
+    }
+}
+
+#[test]
+fn reserved_head_bytes_in_every_vector_are_corrupt() {
+    for (payload, decoder) in vector_entries() {
+        assert!(reserved_heads_are_corrupt(&payload, decoder));
+    }
+}
+
+#[test]
+fn hex_digest_reads_each_nibble_exactly() {
+    let text = format!("a50f1080{}", "00".repeat(28));
+    let mut expected = [0_u8; 32];
+    expected[..4].copy_from_slice(&[0xa5, 0x0f, 0x10, 0x80]);
+    assert_eq!(hex_digest(&text), Some(expected));
+}
