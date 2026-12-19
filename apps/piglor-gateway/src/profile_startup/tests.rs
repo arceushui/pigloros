@@ -247,8 +247,10 @@ mod composed {
     use pos_core::{GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1};
     use pos_runtime::ErasureCoordinatorCompositionV1;
     use pos_store::{
-        owner_store_binding::OwnerStoreContextV1,
-        owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1},
+        owner_store_binding::{release_claimed_identity_for_test, OwnerStoreContextV1},
+        owner_store_composition::{
+            reclaim_retained_connections_for_test, release_retired_roots_in, OwnerStoreRootGuardV1,
+        },
         owner_store_installation::install_owner_store_namespace_v1,
         sqlite::qualified_host_store::QualifiedHostStoreV1,
     };
@@ -263,7 +265,14 @@ mod composed {
 
     impl Drop for Release {
         fn drop(&mut self) {
+            reclaim_retained_connections_for_test();
             release_retired_roots_in(&self.0);
+            if let Ok(metadata) = std::fs::metadata(self.0.join(MAIN)) {
+                release_claimed_identity_for_test([
+                    std::os::unix::fs::MetadataExt::dev(&metadata),
+                    std::os::unix::fs::MetadataExt::ino(&metadata),
+                ]);
+            }
         }
     }
 
