@@ -387,9 +387,12 @@ mod tests {
             expected_material_digest: signer(3).material_digest(),
             authorization_digest: Hash::from_bytes([9; 32]),
         };
+        let mut sqlite = SqliteStore::open(&store.path())?;
         registry.begin_key_destruction(request)?;
+        sqlite.save_key_registry(&registry)?;
         registry.complete_key_destruction(request, deletion_receipt(&request))?;
-        SqliteStore::open(&store.path())?.save_key_registry(&registry)?;
+        sqlite.save_key_registry(&registry)?;
+        drop(sqlite);
         let Err(GatewayStoreInstallationErrorV1::Registry(KeyRegistryErrorV1::StaleEpoch {
             requested,
             active,
