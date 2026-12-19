@@ -111,7 +111,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     },
     {
       "fixture_id": "NI-CACHE-002",
@@ -140,7 +140,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     },
     {
       "fixture_id": "NI-STATE-003",
@@ -169,7 +169,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     },
     {
       "fixture_id": "NI-OBS-004",
@@ -197,7 +197,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     },
     {
       "fixture_id": "NI-TIME-005",
@@ -226,7 +226,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     },
     {
       "fixture_id": "NI-PUBLIC-006",
@@ -254,7 +254,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     },
     {
       "fixture_id": "NI-EVAL-007",
@@ -282,7 +282,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     },
     {
       "fixture_id": "NI-FORK-008",
@@ -314,7 +314,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     },
     {
       "fixture_id": "NI-ARCHIVE-009",
@@ -343,7 +343,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     },
     {
       "fixture_id": "NI-NET-010",
@@ -373,7 +373,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     },
     {
       "fixture_id": "NI-SERVICE-011",
@@ -401,7 +401,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     },
     {
       "fixture_id": "NI-CRASH-012",
@@ -430,7 +430,7 @@
       ],
       "equality": "AuthEq=PublicEq=OpEq across L=A=R=F as declared by ADR-059",
       "case_count": 16,
-      "executed_case_count": 12
+      "executed_case_count": 16
     }
   ],
   "cases": [
@@ -454,11 +454,15 @@
       "fixture_id": "NI-TOOL-001",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "160618fe403c136692fad416f8ee56ee458c9ace3a8b260b4be9ec89cf49f258",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "59b009d52e6dc712b8dba2ed3f4115c7249e2613130b1d585714f0b52967cf2f"
+      }
     },
     {
       "case_id": "NI-TOOL-001-S-R",
@@ -510,11 +514,15 @@
       "fixture_id": "NI-TOOL-001",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "18180055b6e25d81383688b3dcfcc67d350b7a7add4e0906fc11a02e1c09b428",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "2e4c5e959191e0f161b0adffbf2998fe56fe7099ab68fe9f4e2d657c0c9ac3e1"
+      }
     },
     {
       "case_id": "NI-TOOL-001-D-R",
@@ -566,11 +574,15 @@
       "fixture_id": "NI-TOOL-001",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "df343f462711256f08a757f26967887baf0234cbce0faf4d2f5cf0c1657ece04",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "a397b6ff2e1bdc20e533ae78e3d65141b550d73ae7f36a2b38e7e8f707574a1b"
+      }
     },
     {
       "case_id": "NI-TOOL-001-W-R",
@@ -622,11 +634,15 @@
       "fixture_id": "NI-TOOL-001",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "a5495273d32d82d03b8929dfc176f6bb35a855bc67a1f65d3c852b01e45662bc",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "e7a52b5550570012a18ff33efc2d42dbac0ce52cd349ce1dcf88ef1b1c7fc97e"
+      }
     },
     {
       "case_id": "NI-TOOL-001-C-R",
@@ -678,11 +694,15 @@
       "fixture_id": "NI-CACHE-002",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "d2d58f9c990fc3263308117baf347e966f104ffd12c3b750016cd822000f24ee",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "d8e781ebd21ac981492fb5772db6859d108362aecb7635f9bc0739a6e1963122"
+      }
     },
     {
       "case_id": "NI-CACHE-002-S-R",
@@ -734,11 +754,15 @@
       "fixture_id": "NI-CACHE-002",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "22c66b46116de4fdceea01c53457fe63a369169a2cb60b3c113ad7171cc3c9cd",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "e9c085771b17ecf0939f4e2db942b6cdceb4d9263f7d41630a5859c0f3ad5975"
+      }
     },
     {
       "case_id": "NI-CACHE-002-D-R",
@@ -790,11 +814,15 @@
       "fixture_id": "NI-CACHE-002",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "b10249434473e3c0a6a45dc97b2401ada4c2e2326eb77d6df4484a17c7b2ac5f",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "165842b963f6aec1090b4f2bf9094306789346db4eef91aebd96cde25ce736ae"
+      }
     },
     {
       "case_id": "NI-CACHE-002-W-R",
@@ -846,11 +874,15 @@
       "fixture_id": "NI-CACHE-002",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "feb353077876e32ea25bc9ae5017576a7f9fa1186b6ffe37d56cdcf02e678ca0",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "2040d5c22e6ab65bec41c86e7d788fe126360df6680b79a869eaed3fe3f84c78"
+      }
     },
     {
       "case_id": "NI-CACHE-002-C-R",
@@ -902,11 +934,15 @@
       "fixture_id": "NI-STATE-003",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "ec174ca1c4806c34cc180c973133634a6a52bc429cea5ca76aa9993d5fce44b3",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "fa74641345c6156d18b3ee28df3b4930af224161cb012290d8529e0c5bd00cea"
+      }
     },
     {
       "case_id": "NI-STATE-003-S-R",
@@ -958,11 +994,15 @@
       "fixture_id": "NI-STATE-003",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "699bfd0963a7a838d0c9c6484cee2ef75bdce00f74f47b160231e717144933bc",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "2791e65a073b7bcd89568c4edff749504abb44cefa2064bcbcb91fc2424c3af0"
+      }
     },
     {
       "case_id": "NI-STATE-003-D-R",
@@ -1014,11 +1054,15 @@
       "fixture_id": "NI-STATE-003",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "0070324d14478fe2ad137a8851c1a33bf2daf6d7d76b67fa731b9ff31bea2d79",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "c4c66d8a2a69ad39c0b7dabf78f395c068dc1c7f124cbd7ca46220bcb7492c67"
+      }
     },
     {
       "case_id": "NI-STATE-003-W-R",
@@ -1070,11 +1114,15 @@
       "fixture_id": "NI-STATE-003",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "f69e482c45988f48b38bec7caad96583f1eccdf077f56d15a5de5dee7935cb4d",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "37d4d5752534f26dcfd8157a7f18333d4eb2209eb1e0c0cd228e9b7dc12f33e0"
+      }
     },
     {
       "case_id": "NI-STATE-003-C-R",
@@ -1126,11 +1174,15 @@
       "fixture_id": "NI-OBS-004",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "ef1f2b47efde8494f3147dd9f27685322eea4ca00b0c4972c51311f236a9ea29",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "dfa61ea55a48af1f3d45d9df79da0d78443d1f8aa74240b0726cb53ee0dd550e"
+      }
     },
     {
       "case_id": "NI-OBS-004-S-R",
@@ -1182,11 +1234,15 @@
       "fixture_id": "NI-OBS-004",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "ef1f2b47efde8494f3147dd9f27685322eea4ca00b0c4972c51311f236a9ea29",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "a93370329dba3a846d0a78ff6233124a613dcb96fbea9c256a62821b35f7af9d"
+      }
     },
     {
       "case_id": "NI-OBS-004-D-R",
@@ -1238,11 +1294,15 @@
       "fixture_id": "NI-OBS-004",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "ef1f2b47efde8494f3147dd9f27685322eea4ca00b0c4972c51311f236a9ea29",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "f946fcefada73149656b08e4cfc82cf544e9be55ca046998e430efd4fd014999"
+      }
     },
     {
       "case_id": "NI-OBS-004-W-R",
@@ -1294,11 +1354,15 @@
       "fixture_id": "NI-OBS-004",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "ef1f2b47efde8494f3147dd9f27685322eea4ca00b0c4972c51311f236a9ea29",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "94d5889ce19977368cd5e1277120ff71646c2b08036144faf6b1204875bdc727"
+      }
     },
     {
       "case_id": "NI-OBS-004-C-R",
@@ -1350,11 +1414,15 @@
       "fixture_id": "NI-TIME-005",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "3639bdead3f7aa223da86289ff5ebab429933d4062c829b6a28f5fccb10b6872",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "91fa725de1b543ad1f2df5559bf14073809ac65254f32848a1bc34c301b9aa95"
+      }
     },
     {
       "case_id": "NI-TIME-005-S-R",
@@ -1406,11 +1474,15 @@
       "fixture_id": "NI-TIME-005",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "803912d04699fb844260aa6e055047fb6bc27ada953413c7d9d84bcdd08cda81",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "eeabfa5e223faeae60afed7a3dbce16d26f358cfce1239569902e3cbdb44e0e9"
+      }
     },
     {
       "case_id": "NI-TIME-005-D-R",
@@ -1462,11 +1534,15 @@
       "fixture_id": "NI-TIME-005",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "ad4643250cfad14649d64fde226710dadb5d3acd8a86156d1f639b6a111a15eb",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "9b9b6272545883f3b30cde616868a89d61c9d814c7fb2bd63eb300879ac44739"
+      }
     },
     {
       "case_id": "NI-TIME-005-W-R",
@@ -1518,11 +1594,15 @@
       "fixture_id": "NI-TIME-005",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "f6c61bb01c8b6638e730137d162135b039560009f2cd925288623a47a6117da2",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "312777a7e1735a1d7752a6c33cf75d7b0adf40c51f75394095f328534e4d2fa6"
+      }
     },
     {
       "case_id": "NI-TIME-005-C-R",
@@ -1574,11 +1654,15 @@
       "fixture_id": "NI-PUBLIC-006",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "5dd65a83c8dabf32910f57f8fe2b902c72df32ec49ae004946a6ec2a109e1dd8",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "3e57b7329ff27248b20a014ff27eda1859343126dfe7e5f46f26fafbf8b32e29"
+      }
     },
     {
       "case_id": "NI-PUBLIC-006-S-R",
@@ -1630,11 +1714,15 @@
       "fixture_id": "NI-PUBLIC-006",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "e8c69750dc88106c0e2609846eddbc65ba418ade31b3df84f6628f0033b818e1",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "db815c833c6cdae11f060447cacb0e103921397d34e6992965de49eeb8858351"
+      }
     },
     {
       "case_id": "NI-PUBLIC-006-D-R",
@@ -1686,11 +1774,15 @@
       "fixture_id": "NI-PUBLIC-006",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "5dd65a83c8dabf32910f57f8fe2b902c72df32ec49ae004946a6ec2a109e1dd8",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "7668703e5b20588221ada7f9a86353f5c4a98f3ef37a02f278398a853826f979"
+      }
     },
     {
       "case_id": "NI-PUBLIC-006-W-R",
@@ -1742,11 +1834,15 @@
       "fixture_id": "NI-PUBLIC-006",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "5dd65a83c8dabf32910f57f8fe2b902c72df32ec49ae004946a6ec2a109e1dd8",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "04b0634b847e0dcb3a109c1df3b95a63be69d977592398c6b0d3c093e568bdc7"
+      }
     },
     {
       "case_id": "NI-PUBLIC-006-C-R",
@@ -1798,11 +1894,15 @@
       "fixture_id": "NI-EVAL-007",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "df5c596a5aa3e8d6fd867204f16b59c3720da78381ccb16936b3c97274561250",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "edb49df7f77d96a9da79825cbdc891fb02f04c3f81d4701770463c12b44cb68b"
+      }
     },
     {
       "case_id": "NI-EVAL-007-S-R",
@@ -1854,11 +1954,15 @@
       "fixture_id": "NI-EVAL-007",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "345d7a6b9234975b2ae2174aadc9eb84a34cde3679e118d9b5cfa4389555ace0",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "b0f45ca9bda6848ee3a1b69a3534344401894e57e288ef345dd5dd6df374e21e"
+      }
     },
     {
       "case_id": "NI-EVAL-007-D-R",
@@ -1910,11 +2014,15 @@
       "fixture_id": "NI-EVAL-007",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "529b34b849af2279632d1da22fc025cf79ae3023abbb73c790690f789a114589",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "095af64685871cb053e0c122c43b5a7d9fb7ab445f048141c965fb88b4d94e7d"
+      }
     },
     {
       "case_id": "NI-EVAL-007-W-R",
@@ -1966,11 +2074,15 @@
       "fixture_id": "NI-EVAL-007",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "d004d58e1b316279d4f1a3d8429a654cbaefb6c6ce45d3135ffb88234842ade1",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "12ae8a22675d9718f2fb1a4bfa29f03ed9b485f2fe43792f829168aed9d3c26c"
+      }
     },
     {
       "case_id": "NI-EVAL-007-C-R",
@@ -2022,11 +2134,15 @@
       "fixture_id": "NI-FORK-008",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "c79da22939d7577932adea15f3c996a2c81890a3eeb52f36025979f93aded846",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "ee95dad4e0ccf867ed27804ca79125c346fdc786812c48cc666b8519f1f7ecf1"
+      }
     },
     {
       "case_id": "NI-FORK-008-S-R",
@@ -2078,11 +2194,15 @@
       "fixture_id": "NI-FORK-008",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "caad04d2cd4890a586f04f0c10542cb3f35cab2917a6832859858cd0bb52c332",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "d4e714d66fce45600cd866b94ef741f1cb8626abb270bdfa31b71d076f040064"
+      }
     },
     {
       "case_id": "NI-FORK-008-D-R",
@@ -2134,11 +2254,15 @@
       "fixture_id": "NI-FORK-008",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "b1bec47ffa7369337532d45b081cc318da1dddf5f9c93ebd12280978dbd5a442",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "560e66e6b59193b1275e191effd8325811e88fdf39223c53941ffcf80d26dad2"
+      }
     },
     {
       "case_id": "NI-FORK-008-W-R",
@@ -2190,11 +2314,15 @@
       "fixture_id": "NI-FORK-008",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "1eac1c616cd82db8a7fdec3c44bfd906323276959de9e3f70ffe7268671cb0b0",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "b69378ebc310105b4a1a442b3659f82493f11daf1f484a8489805f0a2e72e51b"
+      }
     },
     {
       "case_id": "NI-FORK-008-C-R",
@@ -2246,11 +2374,15 @@
       "fixture_id": "NI-ARCHIVE-009",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "e212ce82c31e2509afef5048520a8a274f7878e08c373362ecc721aedcc9fa11",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "e7546ef5d4a04a27cd88476e0790480cd01c6bc2708720c2c6179d4fcd86f46e"
+      }
     },
     {
       "case_id": "NI-ARCHIVE-009-S-R",
@@ -2302,11 +2434,15 @@
       "fixture_id": "NI-ARCHIVE-009",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "676b59f58a066e6718615aa7807843fb76e01a99144d5b8b7cceedfe99025fd5",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "d88f301dac047922c7d54ead468746c253ca2aaa5f5f5a5154ed92ce52c4b7c8"
+      }
     },
     {
       "case_id": "NI-ARCHIVE-009-D-R",
@@ -2358,11 +2494,15 @@
       "fixture_id": "NI-ARCHIVE-009",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "e212ce82c31e2509afef5048520a8a274f7878e08c373362ecc721aedcc9fa11",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "8c91c99178213146054018c44051c702c68d5f53313104048a68593d9ab34b53"
+      }
     },
     {
       "case_id": "NI-ARCHIVE-009-W-R",
@@ -2414,11 +2554,15 @@
       "fixture_id": "NI-ARCHIVE-009",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "e212ce82c31e2509afef5048520a8a274f7878e08c373362ecc721aedcc9fa11",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "60a59b4f40679c3b5769f87b9968fde54ebf0c73d35bd9d50f4151b2aaef04e0"
+      }
     },
     {
       "case_id": "NI-ARCHIVE-009-C-R",
@@ -2470,11 +2614,15 @@
       "fixture_id": "NI-NET-010",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "d1778ca271b2828779b52e9cf317c361a0ad690e937a3d5631a4b56411f21159",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "e5ae4dd39ca82341f12b32a6f6914d28863454535c0d1b541f231c4e3506ab4b"
+      }
     },
     {
       "case_id": "NI-NET-010-S-R",
@@ -2526,11 +2674,15 @@
       "fixture_id": "NI-NET-010",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "7dc16d09980599504990741b85e0e1b674f7f9d92c097bf16c1a61686a59b18c",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "2bd36ecf7b20ab5e7c0fedbccb0747cd5c8811a00ce5852cf637c5056f29d670"
+      }
     },
     {
       "case_id": "NI-NET-010-D-R",
@@ -2582,11 +2734,15 @@
       "fixture_id": "NI-NET-010",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "9f15812be16abd1a5ed8b728ebdd3dd9ecaacceae5bf92eb3c869dc3cf91f55e",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "9109ed89c4075c074e491cd2d2f47194687466f1de95f5b0335457a697b83e76"
+      }
     },
     {
       "case_id": "NI-NET-010-W-R",
@@ -2638,11 +2794,15 @@
       "fixture_id": "NI-NET-010",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "920ea41eb715c0094f9075d75bf8182a4a1eff9c64c8d764b39043d04f905f1e",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "3f73b09be927dcd5ce01ed255bf66cd4612ac30e12a0ec27642c38ec5d56cf97"
+      }
     },
     {
       "case_id": "NI-NET-010-C-R",
@@ -2694,11 +2854,15 @@
       "fixture_id": "NI-SERVICE-011",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "03b5d98ca2950eac6c31b7c7b20358339f726c2161cdaf5abdb53581b0d7a26c",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "2a383ae03dbb85bb3c977d49dc65316d7efe68409d5afd1d7cf570b03a18b39e"
+      }
     },
     {
       "case_id": "NI-SERVICE-011-S-R",
@@ -2750,11 +2914,15 @@
       "fixture_id": "NI-SERVICE-011",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "d3d8f9091c8210a69ed81f10805d8e0afa6794c5a77af0d76606ae8723673e6a",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "00c4cdfecffa1ad0d072283bdd2bf7dd6f33992bb527d4ff50bc5d4680c02ee7"
+      }
     },
     {
       "case_id": "NI-SERVICE-011-D-R",
@@ -2806,11 +2974,15 @@
       "fixture_id": "NI-SERVICE-011",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "935fa368796d1899fb5101de8506272d737b2ae7fb6be87816d1d3aaa4c78b85",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "fedebe8faa81ecf70731fef16e59fe10c1e5506967b0da51b9dfd51ac564fed1"
+      }
     },
     {
       "case_id": "NI-SERVICE-011-W-R",
@@ -2862,11 +3034,15 @@
       "fixture_id": "NI-SERVICE-011",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "21c671d0199e3fbbfd5c66f989aca1ef5efea26399eb88d033cdef8c145941ce",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "92fa7d92cad6401fa9f67affade7042b39cd6a99f26d2f5c015d4f04462b7e66"
+      }
     },
     {
       "case_id": "NI-SERVICE-011-C-R",
@@ -2918,11 +3094,15 @@
       "fixture_id": "NI-CRASH-012",
       "variant": "S",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "cbf8aca5fbb5b58160aa9273c5acfa6884acf79aee156105f0302a6f9169f4a2",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "d7c1872b1b704dc8654f5ad2fcd3f9022b15d045294338c508cf99f354c91b87"
+      }
     },
     {
       "case_id": "NI-CRASH-012-S-R",
@@ -2974,11 +3154,15 @@
       "fixture_id": "NI-CRASH-012",
       "variant": "D",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "cbf8aca5fbb5b58160aa9273c5acfa6884acf79aee156105f0302a6f9169f4a2",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "43d32828953d597b2d8ec16dab58d54d9dbf198f6384165daf89824ccf7fdc3b"
+      }
     },
     {
       "case_id": "NI-CRASH-012-D-R",
@@ -3030,11 +3214,15 @@
       "fixture_id": "NI-CRASH-012",
       "variant": "W",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "cbf8aca5fbb5b58160aa9273c5acfa6884acf79aee156105f0302a6f9169f4a2",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "088153306ad1c51c598ef43f520730d80ae145c1455d6cc29d0298188f1f5d7b"
+      }
     },
     {
       "case_id": "NI-CRASH-012-W-R",
@@ -3086,11 +3274,15 @@
       "fixture_id": "NI-CRASH-012",
       "variant": "C",
       "mode": "A",
-      "executed": false,
-      "expected_result_digest": null,
+      "executed": true,
+      "expected_result_digest": "cbf8aca5fbb5b58160aa9273c5acfa6884acf79aee156105f0302a6f9169f4a2",
       "authority_fixture_id": null,
       "authority_result_digest": null,
-      "expected_result": null
+      "expected_result": {
+        "equal": true,
+        "first_divergence": null,
+        "nia1_content_digest": "24c307d5a08be4e18034e41497bd9ab75bc80815abc466ae4ff98399ece34596"
+      }
     },
     {
       "case_id": "NI-CRASH-012-C-R",
@@ -3123,5 +3315,5 @@
       }
     }
   ],
-  "executed_case_count": 144
+  "executed_case_count": 192
 }

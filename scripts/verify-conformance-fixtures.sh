@@ -195,7 +195,7 @@ esac
 # The rows and modes whose cases may be marked executed are declared once in
 # scripts/non_interference_executed_rows.json.
 executed_rows_declaration="$(dirname -- "${BASH_SOURCE[0]}")/non_interference_executed_rows.json"
-jq -e '(.rows | type == "array" and all(type == "string")) and .modes == ["L", "R", "F"]' \
+jq -e '(.rows | type == "array" and all(type == "string")) and .modes == ["L", "A", "R", "F"]' \
   "${executed_rows_declaration}" >/dev/null || {
   echo "invalid non-interference executed-row declaration" >&2
   exit 1

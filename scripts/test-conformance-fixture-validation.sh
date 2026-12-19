@@ -279,32 +279,20 @@ case_opaque_auxiliary() {
 }
 
 case_non_interference_matrix_flips() {
-  # ADR-062 Revision 8 slice N1 (#1229): only a verifier-backed G-PUB case in mode L, R or F is
-  # flipped, and every checked-in NIA1 is named by its content address.
-  local air_gapped_flip_root fork_air_gapped_flip_root archive_air_gapped_flip_root
-  air_gapped_flip_root="$(new_fixture_copy air-gapped-matrix-flip)"
-  replace_json "${air_gapped_flip_root}/matrix/execution-matrix.json" \
-    '(.cases[] | select(.case_id == "NI-PUBLIC-006-S-A")) |= (
-       .executed = true | .expected_result_digest = ("0" * 64) |
-       .expected_result = {equal: true, first_divergence: null, nia1_content_digest: ("0" * 64)})'
-  expect_rejection "${air_gapped_flip_root}" "invalid ADR-059 matrix inventory"
+  # ADR-062 Revision 8 slices N1 to N7: every case of every declared row and mode is flipped over
+  # its checked-in NIA1, so a case with a malformed digest, or one un-flipped without its counts,
+  # is refused.
+  local malformed_digest_root unflipped_root
+  malformed_digest_root="$(new_fixture_copy air-gapped-malformed-digest)"
+  replace_json "${malformed_digest_root}/matrix/execution-matrix.json" \
+    '(.cases[] | select(.case_id == "NI-PUBLIC-006-S-A")) |= (.expected_result_digest = ("Z" * 64))'
+  expect_rejection "${malformed_digest_root}" "invalid ADR-059 matrix inventory"
 
-  # ADR-062 Revision 8 slice N4 (#1232): a G-FORK Air-Gapped case stays non-executed until N7.
-  fork_air_gapped_flip_root="$(new_fixture_copy fork-air-gapped-matrix-flip)"
-  replace_json "${fork_air_gapped_flip_root}/matrix/execution-matrix.json" \
+  unflipped_root="$(new_fixture_copy air-gapped-unflipped)"
+  replace_json "${unflipped_root}/matrix/execution-matrix.json" \
     '(.cases[] | select(.case_id == "NI-FORK-008-W-A")) |= (
-       .executed = true | .expected_result_digest = ("0" * 64) |
-       .expected_result = {equal: true, first_divergence: null, nia1_content_digest: ("0" * 64)})'
-  expect_rejection "${fork_air_gapped_flip_root}" "invalid ADR-059 matrix inventory"
-
-  # ADR-062 Revision 8 slice N1b (#1284): an NI-ARCHIVE-009 Air-Gapped case stays non-executed
-  # until N7.
-  archive_air_gapped_flip_root="$(new_fixture_copy archive-air-gapped-matrix-flip)"
-  replace_json "${archive_air_gapped_flip_root}/matrix/execution-matrix.json" \
-    '(.cases[] | select(.case_id == "NI-ARCHIVE-009-C-A")) |= (
-       .executed = true | .expected_result_digest = ("0" * 64) |
-       .expected_result = {equal: true, first_divergence: null, nia1_content_digest: ("0" * 64)})'
-  expect_rejection "${archive_air_gapped_flip_root}" "invalid ADR-059 matrix inventory"
+       .executed = false | .expected_result_digest = null | .expected_result = null)'
+  expect_rejection "${unflipped_root}" "invalid ADR-059 matrix inventory"
 }
 
 case_non_interference_inventories() {
