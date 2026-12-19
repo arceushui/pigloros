@@ -554,7 +554,8 @@ fn execute_command(
                     bytes: &output.bytes,
                 })
                 .collect();
-            publish_tree_v1(parent, &files).map_err(Into::into)
+            publish_tree_v1(parent, &files)
+                .map_err(|error| MaterializationError::from(error).into())
         }
         PreparedMaterializationCommand::Fingerprint => {
             let fingerprint = format!(
