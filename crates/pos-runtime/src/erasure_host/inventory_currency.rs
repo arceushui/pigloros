@@ -9,9 +9,10 @@ impl ErasureExecutionHostV1 {
     /// the host closed with its authority.
     ///
     /// # Errors
-    /// Returns `RecoveryUnavailable` for a refusal before the question or the
-    /// re-install began, which leaves the host as it was, and the failure of a
-    /// re-install that poisoned the host.
+    /// Returns `RecoveryUnavailable` for a baseline question refused as busy,
+    /// which leaves the host ready, and for a re-install refused as busy, which
+    /// leaves it closed for the next sender to retry. Any other failure of the
+    /// question or the re-install poisons the host.
     pub(super) fn refresh_inventory_if_moved(&mut self) -> Result<(), ErasureHostErrorV1> {
         match self.state {
             HostStateV1::Closed if self.authority.is_some() => self.reinstall_inventory(),
@@ -46,23 +47,34 @@ impl ErasureExecutionHostV1 {
     }
 
     fn reinstall_inventory(&mut self) -> Result<(), ErasureHostErrorV1> {
-        let Err(error) = self.install_inventory_from_coordinator_with_limits(self.recovery_limits)
-        else {
-            return Ok(());
-        };
-        match self.state {
-            HostStateV1::Poisoned => Err(error),
-            HostStateV1::Closed => Err(ErasureHostErrorV1::RecoveryUnavailable),
-            HostStateV1::Ready { .. } if self.store.host_store().take_store_busy() => {
-                self.state = HostStateV1::Closed;
-                self.inventory = None;
-                Err(ErasureHostErrorV1::RecoveryUnavailable)
-            }
-            HostStateV1::Ready { .. } => {
-                self.poison();
-                Err(error)
-            }
+        let limits = self.recovery_limits;
+        let inventory = self
+            .read_coordinator_inventory(limits)
+            .map_err(|error| self.refuse_reinstall(error))?;
+        let mut query = super::SingleUseVerifiedInventoryQueryV1(Some(inventory));
+        self.install_inventory_with_limits(&mut query, limits)
+            .map(drop)
+            .map_err(|error| self.settle_failed_install(error))
+    }
+
+    fn refuse_reinstall(&mut self, error: ErasureHostErrorV1) -> ErasureHostErrorV1 {
+        if self.state == HostStateV1::Poisoned {
+            return error;
         }
+        if self.store.host_store().take_store_busy() {
+            self.state = HostStateV1::Closed;
+            self.inventory = None;
+            return ErasureHostErrorV1::RecoveryUnavailable;
+        }
+        self.poison();
+        error
+    }
+
+    fn settle_failed_install(&mut self, error: ErasureHostErrorV1) -> ErasureHostErrorV1 {
+        if matches!(self.state, HostStateV1::Ready { .. }) {
+            self.poison();
+        }
+        error
     }
 
     /// Begin a protected-effect interval for a sender holding `generation`.

@@ -151,6 +151,25 @@ fn a_reinstall_that_fails_poisons_the_host_wherever_it_fails() {
 }
 
 #[test]
+fn a_closed_host_whose_retry_fails_otherwise_is_poisoned() {
+    for refused_after in [0, 1] {
+        let (mut host, control, _) = host_with_control();
+        control.moved.store(true, Ordering::SeqCst);
+        control.busy.store(true, Ordering::SeqCst);
+        control.snapshots_until_refusal.store(0, Ordering::SeqCst);
+        assert!(host.command_sender().is_err());
+        assert_eq!(host.status(), ErasureHostStatusV1::Closed);
+
+        control.busy.store(false, Ordering::SeqCst);
+        control
+            .snapshots_until_refusal
+            .store(refused_after, Ordering::SeqCst);
+        assert!(host.command_sender().is_err());
+        assert_eq!(host.status(), ErasureHostStatusV1::Poisoned);
+    }
+}
+
+#[test]
 fn a_reinstall_refused_as_busy_leaves_the_host_closed_until_the_next_sender() {
     for refused_after in [0, 1] {
         let (mut host, control, timeline) = host_with_control();

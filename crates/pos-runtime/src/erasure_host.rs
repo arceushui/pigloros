@@ -2992,6 +2992,15 @@ impl ErasureExecutionHostV1 {
         &mut self,
         limits: ErasureRecoveryLimitsV1,
     ) -> Result<ErasureReferenceV1, ErasureHostErrorV1> {
+        let inventory = self.read_coordinator_inventory(limits)?;
+        let mut query = SingleUseVerifiedInventoryQueryV1(Some(inventory));
+        self.install_inventory_with_limits(&mut query, limits)
+    }
+
+    fn read_coordinator_inventory(
+        &mut self,
+        limits: ErasureRecoveryLimitsV1,
+    ) -> Result<ErasureVerifiedInventoryV1, ErasureHostErrorV1> {
         let authority = self
             .authority
             .clone()
@@ -2999,16 +3008,12 @@ impl ErasureExecutionHostV1 {
         let coordinator = self
             .coordinator
             .ok_or(ErasureHostErrorV1::AuthorizationDenied)?;
-        let inventory = {
-            let port =
-                HostedCoordinatorPortV1::new(self.store.host_store(), authority.as_ref(), limits);
-            let mut state_machine = ErasureCoordinatorStateMachineV1::new(port, coordinator);
-            state_machine
-                .verified_inventory_with_limits(limits)
-                .map_err(map_erasure_error)?
-        };
-        let mut query = SingleUseVerifiedInventoryQueryV1(Some(inventory));
-        self.install_inventory_with_limits(&mut query, limits)
+        let port =
+            HostedCoordinatorPortV1::new(self.store.host_store(), authority.as_ref(), limits);
+        let mut state_machine = ErasureCoordinatorStateMachineV1::new(port, coordinator);
+        state_machine
+            .verified_inventory_with_limits(limits)
+            .map_err(map_erasure_error)
     }
 
     fn verify_current_inventory(
@@ -3041,8 +3046,12 @@ impl ErasureExecutionHostV1 {
 
     /// Borrow the mutation-capable sender for the installed generation.
     ///
+    /// A moved store baseline is re-installed first.
+    ///
     /// # Errors
-    /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed.
+    /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed without a
+    /// re-install to make, when the re-install or the baseline question is
+    /// refused as busy, and after a failure that poisoned the host.
     pub fn command_sender(&mut self) -> Result<ErasureCommandSenderV1<'_>, ErasureHostErrorV1> {
         let generation = self.current_generation()?;
         Ok(ErasureCommandSenderV1 {
@@ -3055,8 +3064,12 @@ impl ErasureExecutionHostV1 {
 
     /// Borrow the read-only sender for the installed generation.
     ///
+    /// A moved store baseline is re-installed first.
+    ///
     /// # Errors
-    /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed.
+    /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed without a
+    /// re-install to make, when the re-install or the baseline question is
+    /// refused as busy, and after a failure that poisoned the host.
     pub fn read_sender(&mut self) -> Result<ErasureReadSenderV1<'_>, ErasureHostErrorV1> {
         let generation = self.current_generation()?;
         Ok(ErasureReadSenderV1 {
@@ -6574,7 +6587,7 @@ mod tests {
     };
 
     use pos_store::memory::MemoryStore;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
     use std::{cell::Cell, time::Duration};
     const fn reference(seed: u8) -> ErasureReferenceV1 {
         ErasureReferenceV1::from_digest([seed; 32])
@@ -7315,26 +7328,26 @@ mod tests {
 
     /// What a second writer did to the store, as the host's store port reports it.
     struct CurrencyControlV1 {
-        moved: std::sync::atomic::AtomicBool,
-        probe: std::sync::atomic::AtomicU8,
-        stale_begins: std::sync::atomic::AtomicUsize,
-        fail_begin_after_stale: std::sync::atomic::AtomicBool,
-        snapshots_until_refusal: std::sync::atomic::AtomicUsize,
-        busy: std::sync::atomic::AtomicBool,
-        add_timeline: std::sync::atomic::AtomicBool,
+        moved: AtomicBool,
+        probe: AtomicU8,
+        stale_begins: AtomicUsize,
+        fail_begin_after_stale: AtomicBool,
+        snapshots_until_refusal: AtomicUsize,
+        busy: AtomicBool,
+        add_timeline: AtomicBool,
         second_writer_root: TimelineId,
     }
 
     impl Default for CurrencyControlV1 {
         fn default() -> Self {
             Self {
-                moved: std::sync::atomic::AtomicBool::new(false),
-                probe: std::sync::atomic::AtomicU8::new(PROBE_ANSWERS),
-                stale_begins: std::sync::atomic::AtomicUsize::new(0),
-                fail_begin_after_stale: std::sync::atomic::AtomicBool::new(false),
-                snapshots_until_refusal: std::sync::atomic::AtomicUsize::new(usize::MAX),
-                busy: std::sync::atomic::AtomicBool::new(false),
-                add_timeline: std::sync::atomic::AtomicBool::new(false),
+                moved: AtomicBool::new(false),
+                probe: AtomicU8::new(PROBE_ANSWERS),
+                stale_begins: AtomicUsize::new(0),
+                fail_begin_after_stale: AtomicBool::new(false),
+                snapshots_until_refusal: AtomicUsize::new(usize::MAX),
+                busy: AtomicBool::new(false),
+                add_timeline: AtomicBool::new(false),
                 second_writer_root: TimelineId::new(),
             }
         }
