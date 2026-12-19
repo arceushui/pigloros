@@ -71,6 +71,10 @@ fn prepared_store(directory: &Path, plant: fn(&Path) -> TestResult) -> TestResul
     Ok(path)
 }
 
+fn planted_timeline() -> TimelineId {
+    TimelineId::from_ulid(ulid::Ulid::from_bytes([0x5a; 16]))
+}
+
 fn plant_pending_row(path: &Path) -> TestResult {
     let text = path.to_str().ok_or("path")?;
     let store = SqliteStore::open(text)?;
@@ -81,7 +85,7 @@ fn plant_pending_row(path: &Path) -> TestResult {
           grant_seq, requested_fence, binding_digest, state)
          VALUES (1, zeroblob(16), 1, ?1, ?2, ?3, 1, 2, zeroblob(32), 1)",
         rusqlite::params![
-            TimelineId::new().to_string(),
+            planted_timeline().to_string(),
             EntityId::new().to_string(),
             EntityId::new().to_string()
         ],
@@ -350,7 +354,7 @@ fn the_timeline_a_journal_row_names_is_listed() -> TestResult {
     let (view, generation) = fixture.view()?;
     let generation = generation.ok_or("leased composition carries a generation")?;
     let listed = view.consent_revocation_journal_timelines(generation, &mut |_| {})?;
-    assert_eq!(listed.len(), 1);
+    assert_eq!(listed, vec![planted_timeline()]);
     view.close()?;
     Ok(())
 }

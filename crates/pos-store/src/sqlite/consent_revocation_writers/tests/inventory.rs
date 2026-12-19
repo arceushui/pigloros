@@ -591,3 +591,21 @@ fn a_stale_generation_is_fenced_from_the_listing() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_third_row_fails_the_listing_closed() -> TestResult {
+    let (mut world, _) = World::revoked()?;
+    world.add_pending()?;
+    assert_eq!(world.journal_timelines(), Ok(vec![world.timeline]));
+    world.raw(
+        "INSERT INTO consent_revocation_journal (journal_seq, operation_id, generation,
+             timeline_id, subject_id, grantee_id, grant_seq, requested_fence,
+             binding_digest, state, abort_reason, event_id)
+         SELECT journal_seq + 10, randomblob(16), generation, timeline_id,
+             subject_id, grantee_id, grant_seq, requested_fence, binding_digest, state,
+             abort_reason, event_id
+         FROM consent_revocation_journal LIMIT 1",
+    )?;
+    assert_eq!(world.journal_timelines(), Err(Refusal::Corrupt));
+    Ok(())
+}

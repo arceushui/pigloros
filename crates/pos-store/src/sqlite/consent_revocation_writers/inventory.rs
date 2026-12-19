@@ -338,7 +338,7 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Returns `Authority(LeaseFenced)` for a stale lease generation,
-    /// `Corrupt` for a row that does not decode or a malformed B6 row, and
+    /// `Corrupt` for a row that does not decode, a third row or a malformed B6 row, and
     /// `RetryBoundExhausted` or `Indeterminate` for a transaction that never
     /// began or whose outcome is unknown.
     pub fn consent_revocation_journal_timelines(
@@ -350,7 +350,10 @@ impl SqliteStore {
             run_transaction(&self.conn, |conn| {
                 fence(conn, generation)
                     .and_then(|()| all_rows(conn))
-                    .and_then(|rows| unfrozen_row_timelines(conn, &rows))
+                    .and_then(|rows| {
+                        require(rows.len() <= MAX_ROWS, Refusal::Corrupt)
+                            .and_then(|()| unfrozen_row_timelines(conn, &rows))
+                    })
             })
         })
     }

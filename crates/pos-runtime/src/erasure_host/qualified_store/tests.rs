@@ -79,6 +79,10 @@ fn plant_lease_generation(path: &Path) -> TestResult {
     Ok(())
 }
 
+fn planted_timeline() -> TimelineId {
+    TimelineId::from_ulid(ulid::Ulid::from_bytes([0x5a; 16]))
+}
+
 fn insert_pending_row(path: &Path) -> TestResult {
     rusqlite::Connection::open(path)?.execute(
         "INSERT INTO consent_revocation_journal
@@ -86,7 +90,7 @@ fn insert_pending_row(path: &Path) -> TestResult {
           grant_seq, requested_fence, binding_digest, state)
          VALUES (1, zeroblob(16), 1, ?1, ?2, ?3, 1, 2, zeroblob(32), 1)",
         rusqlite::params![
-            TimelineId::new().to_string(),
+            planted_timeline().to_string(),
             EntityId::new().to_string(),
             EntityId::new().to_string()
         ],
@@ -432,7 +436,7 @@ fn the_journal_port_lists_the_row_timelines_and_fences_a_stale_generation() -> T
         generation,
         &mut no_sleep,
     )?;
-    assert_eq!(listed.len(), 1);
+    assert_eq!(listed, vec![planted_timeline()]);
     view.close().map_err(|_| "close")?;
     Ok(())
 }
