@@ -96,6 +96,28 @@ fn insert_pending_row(path: &Path) -> TestResult {
     Ok(())
 }
 
+static OCCUPIED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static VACATED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn occupy() {
+    let mut occupied = OCCUPIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *occupied {
+        occupied = VACATED
+            .wait(occupied)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    *occupied = true;
+}
+
+fn vacate() {
+    *OCCUPIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    VACATED.notify_one();
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     key: [u64; 2],
@@ -114,6 +136,7 @@ impl Drop for Fixture {
         reclaim_retained_connections_for_test();
         release_retired_roots_in(self.directory.path());
         release_claimed_identity_for_test(self.key);
+        vacate();
     }
 }
 
@@ -127,10 +150,16 @@ impl Fixture {
     }
 
     fn build(plant: fn(&Path) -> TestResult) -> TestResult<Self> {
-        let directory = private_directory()?;
-        prepared_store(directory.path(), plant)?;
-        let key = identity_of(&directory.path().join(MAIN))?;
-        Ok(Self { directory, key })
+        occupy();
+        let built = private_directory().and_then(|directory| {
+            prepared_store(directory.path(), plant)?;
+            let key = identity_of(&directory.path().join(MAIN))?;
+            Ok(Self { directory, key })
+        });
+        if built.is_err() {
+            vacate();
+        }
+        built
     }
 
     fn view(&self) -> TestResult<(QualifiedHostStoreV1, Option<ConsentLeaseGenerationV1>)> {
