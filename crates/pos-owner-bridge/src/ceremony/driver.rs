@@ -744,7 +744,7 @@ impl CeremonyDriver {
         Ok(verified)
     }
 
-    fn finish_success(&mut self, env: &mut StepEnv<'_>, now: Instant, verified: Verified) -> Step {
+    fn finish_success(&mut self, env: &StepEnv<'_>, now: Instant, verified: Verified) -> Step {
         match release_loop(env.surface, ControlState::Consuming, ReleaseMode::Terminal) {
             Ok(_) => {
                 self.outcome = Ok(verified);
