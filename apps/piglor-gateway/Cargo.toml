@@ -14,6 +14,7 @@ description = "Wave 6 local-first HTTP gateway (ADR-014 / #69; WS follow-up)"
 # store that no ungated participant could open (ADR-123 G13).
 test-support = [
   "pos-store/test-support",
+  "pos-runtime/test-support",
   "pos-local-erasure-loader/test-support",
 ]
 

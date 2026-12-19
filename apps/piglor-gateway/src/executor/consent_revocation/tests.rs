@@ -882,6 +882,18 @@ fn refusals_map_to_core_errors() {
 }
 
 #[test]
+fn refusals_that_began_nothing_keep_their_meaning() {
+    assert!(matches!(
+        refusal_to_core(Refusal::RetryBoundExhausted),
+        CoreError::StoreBusy
+    ));
+    assert!(matches!(
+        refusal_to_core(Refusal::ContainmentUnavailable),
+        CoreError::ErasureContainmentUnavailable
+    ));
+}
+
+#[test]
 fn a_containment_refusal_of_the_catch_up_passes_through() {
     assert_eq!(
         Refusal::from(CoreError::ErasureContainmentUnavailable),
