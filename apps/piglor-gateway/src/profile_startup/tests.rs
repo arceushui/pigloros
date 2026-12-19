@@ -21,6 +21,7 @@ const REVOKED: &str = "SELECT count(*) FROM events WHERE event_type = 'consent.r
 const COMMITTED_ROWS: &str = "SELECT count(*) FROM consent_revocation_journal WHERE state = 2";
 
 fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+    assert!(result.is_ok(), "{:?}", result.as_ref().err());
     result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
 }
 
