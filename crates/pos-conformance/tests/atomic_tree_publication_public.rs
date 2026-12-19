@@ -142,6 +142,17 @@ fn a_sticky_parent_writable_by_others_is_trusted() -> TestResult {
 }
 
 #[test]
+fn a_parent_that_loses_its_trust_after_opening_is_refused_and_untouched() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let parent = AtomicTreeParentV1::open(&sandbox.destination())?;
+    fs::set_permissions(&sandbox.root, fs::Permissions::from_mode(0o777))?;
+    let error = publish_tree_v1(parent, &[file("a.txt", b"a")]).err();
+    assert_eq!(error, Some(AtomicPublicationErrorV1::UntrustedDirectory));
+    assert_eq!(fs::read_dir(&sandbox.root)?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn a_parent_the_owner_cannot_write_is_untrusted() -> TestResult {
     let sandbox = Sandbox::new()?;
     fs::set_permissions(&sandbox.root, fs::Permissions::from_mode(0o500))?;

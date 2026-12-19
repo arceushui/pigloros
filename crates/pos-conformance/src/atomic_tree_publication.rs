@@ -47,28 +47,36 @@ pub struct TreeFileV1<'a> {
 }
 
 /// The validated parent directory of a publication destination.
-#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct AtomicTreeParentV1 {
+    #[cfg(target_os = "linux")]
     parent: std::os::fd::OwnedFd,
+    #[cfg(target_os = "linux")]
     destination_name: std::ffi::CString,
+    #[cfg(target_os = "linux")]
     parent_identity: linux::DirectoryIdentity,
 }
 
-/// The validated parent directory of a publication destination.
-#[cfg(not(target_os = "linux"))]
-#[derive(Debug)]
-pub enum AtomicTreeParentV1 {}
-
-#[cfg(not(target_os = "linux"))]
 impl AtomicTreeParentV1 {
-    /// Opens the parent of `destination`.
+    /// Opens and validates the parent of `destination` before any output is computed, so that an
+    /// unusable destination is rejected early.
     ///
     /// # Errors
     ///
-    /// Always [`AtomicPublicationErrorV1::Unsupported`] on this target.
-    pub fn open(_destination: &Path) -> Result<Self, AtomicPublicationErrorV1> {
-        Err(AtomicPublicationErrorV1::Unsupported)
+    /// Returns [`AtomicPublicationErrorV1::InvalidDestination`] when the destination has no final
+    /// component, and an untrusted-directory, symbolic-link or unsupported refusal when the parent
+    /// cannot be opened as a private directory of the effective user. Always
+    /// [`AtomicPublicationErrorV1::Unsupported`] on targets other than Linux.
+    pub fn open(destination: &Path) -> Result<Self, AtomicPublicationErrorV1> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::open_parent(destination)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = destination;
+            Err(AtomicPublicationErrorV1::Unsupported)
+        }
     }
 }
 
@@ -78,25 +86,19 @@ impl AtomicTreeParentV1 {
 ///
 /// Returns the refusal that stopped the publication. On every error nothing is left at the
 /// destination and the staging directory is removed.
-#[cfg(target_os = "linux")]
 pub fn publish_tree_v1(
     parent: AtomicTreeParentV1,
     files: &[TreeFileV1<'_>],
 ) -> Result<(), AtomicPublicationErrorV1> {
-    linux::publish_tree(parent, files)
-}
-
-/// Publishes `files` as the new directory named by the destination of `parent`.
-///
-/// # Errors
-///
-/// Never returns on this target, because a parent cannot be opened.
-#[cfg(not(target_os = "linux"))]
-pub fn publish_tree_v1(
-    parent: AtomicTreeParentV1,
-    _files: &[TreeFileV1<'_>],
-) -> Result<(), AtomicPublicationErrorV1> {
-    match parent {}
+    #[cfg(target_os = "linux")]
+    {
+        linux::publish_tree(parent, files)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (parent, files);
+        Err(AtomicPublicationErrorV1::Unsupported)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -164,35 +166,27 @@ mod linux {
         files: &'f [ValidatedFile<'a>],
     }
 
-    impl AtomicTreeParentV1 {
-        /// Opens and validates the parent of `destination` before any output is computed, so that an
-        /// unusable destination is rejected early.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`super::AtomicPublicationErrorV1::InvalidDestination`] when the destination
-        /// has no final component, and an untrusted-directory, symbolic-link or unsupported
-        /// refusal when the parent cannot be opened as a private directory of the effective user.
-        pub fn open(destination: &Path) -> Result<Self, PublicationError> {
-            destination
-                .file_name()
-                .and_then(|name| CString::new(name.as_bytes()).ok())
-                .ok_or(PublicationError::InvalidDestination)
-                .and_then(|destination_name| {
-                    let parent_path = destination
-                        .parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."));
-                    open_trusted_parent(parent_path, effective_uid()).map(
-                        |(parent, parent_identity)| Self {
-                            parent,
-                            destination_name,
-                            parent_identity,
-                        },
-                    )
-                })
-        }
+    pub(super) fn open_parent(destination: &Path) -> Result<AtomicTreeParentV1, PublicationError> {
+        destination
+            .file_name()
+            .and_then(|name| CString::new(name.as_bytes()).ok())
+            .ok_or(PublicationError::InvalidDestination)
+            .and_then(|destination_name| {
+                let parent_path = destination
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                open_trusted_parent(parent_path, effective_uid()).map(
+                    |(parent, parent_identity)| AtomicTreeParentV1 {
+                        parent,
+                        destination_name,
+                        parent_identity,
+                    },
+                )
+            })
+    }
 
+    impl AtomicTreeParentV1 {
         fn stage(self) -> Result<AtomicPublication, PublicationError> {
             let Self {
                 parent,
@@ -753,11 +747,16 @@ mod linux {
     ) -> Result<DirectoryIdentity, PublicationError> {
         let mode = Mode::from_raw_mode(metadata.st_mode);
         let writable_by_others = mode.intersects(Mode::WGRP.union(Mode::WOTH));
-        if FileType::from_raw_mode(metadata.st_mode) != FileType::Directory
-            || metadata.st_uid != effective_uid
-            || !mode.contains(Mode::WUSR.union(Mode::XUSR))
-            || (writable_by_others && !mode.contains(Mode::SVTX))
-        {
+        if FileType::from_raw_mode(metadata.st_mode) != FileType::Directory {
+            return Err(PublicationError::UntrustedDirectory);
+        }
+        if metadata.st_uid != effective_uid {
+            return Err(PublicationError::UntrustedDirectory);
+        }
+        if !mode.contains(Mode::WUSR.union(Mode::XUSR)) {
+            return Err(PublicationError::UntrustedDirectory);
+        }
+        if writable_by_others && !mode.contains(Mode::SVTX) {
             return Err(PublicationError::UntrustedDirectory);
         }
         Ok(directory_identity(metadata))
