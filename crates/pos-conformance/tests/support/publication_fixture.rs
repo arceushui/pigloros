@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
@@ -280,7 +281,7 @@ impl Inputs {
         Self::build(LIMITATIONS, 7, |_| {})
     }
 
-    /// The shared archives and snapshot every test signs over.
+    /// The report of `edit`, signed by the key with `signer_seed`, with its byte inputs.
     ///
     /// # Errors
     /// Returns the error of the first step that fails.
@@ -319,7 +320,6 @@ impl Inputs {
     }
 
     /// Run `use_bundle` over the trust bundle of these inputs.
-    #[must_use]
     pub fn with_bundle<R>(&self, use_bundle: impl FnOnce(&ConformanceTrustBundleV1<'_>) -> R) -> R {
         let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
         use_bundle(&ConformanceTrustBundleV1 {
@@ -329,7 +329,7 @@ impl Inputs {
         })
     }
 
-    /// The shared archives and snapshot every test signs over.
+    /// Publish these inputs to `publisher` with their own trust bundle.
     ///
     /// # Errors
     /// Returns the error of the first step that fails.
@@ -361,7 +361,7 @@ pub struct Sandbox {
 static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 impl Sandbox {
-    /// The shared archives and snapshot every test signs over.
+    /// A new private temporary directory.
     ///
     /// # Errors
     /// Returns the error of the first step that fails.
@@ -467,7 +467,7 @@ pub fn hex(bytes: &[u8; 32]) -> String {
 pub struct FailNth {
     inner: FilesystemPublicationStoreV1,
     fail_at: usize,
-    calls: Cell<usize>,
+    calls: Rc<Cell<usize>>,
 }
 
 impl FailNth {
@@ -525,7 +525,8 @@ impl ConformancePublicationStorePortV1 for FailNth {
 /// Returns the error of a failing setup or fixture step.
 ///
 /// # Panics
-/// Panics when a run ends in another error than the injected one, or makes no port call.
+/// Panics when a run ends in another error than the injected one, makes no port call, or
+/// swallows the injected failure.
 pub fn sweep(
     setup: impl Fn(&Sandbox, &mut ConformancePublisherV1<FilesystemPublicationStoreV1>) -> TestResult,
     run: impl Fn(&mut ConformancePublisherV1<FailNth>) -> Result<(), ConformancePublicationErrorV1>,
@@ -533,14 +534,19 @@ pub fn sweep(
     for fail_at in 0.. {
         let sandbox = Sandbox::new()?;
         setup(&sandbox, &mut sandbox.publisher()?)?;
+        let calls = Rc::new(Cell::new(0));
         let mut publisher = ConformancePublisherV1::new(FailNth {
             inner: FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?,
             fail_at,
-            calls: Cell::new(0),
+            calls: Rc::clone(&calls),
         });
         match run(&mut publisher) {
             Ok(()) => {
                 assert!(fail_at > 0, "the run made no port call");
+                assert!(
+                    calls.get() <= fail_at,
+                    "the failure at port call {fail_at} was swallowed"
+                );
                 break;
             }
             Err(error) => assert_eq!(

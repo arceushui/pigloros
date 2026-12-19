@@ -290,7 +290,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         Ok(removal)
     }
 
-    /// The first indexed report that names `object`.
+    /// The first indexed report that names `object`. Every index is read, so an undecodable
+    /// index of any report refuses the call.
     fn referencing_report(
         &self,
         object: PublishedObjectV1,

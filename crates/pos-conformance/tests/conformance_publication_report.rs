@@ -821,8 +821,9 @@ fn an_index_field_of_the_wrong_type_is_refused() -> TestResult {
     let canonical = index.to_canonical_cbor()?;
     for position in 2..=14 {
         let altered = with_item(&canonical, position, Value::Text("x".to_owned()))?;
-        assert!(
-            ConformancePublicationIndexV1::from_canonical_cbor(&altered).is_err(),
+        assert_eq!(
+            ConformancePublicationIndexV1::from_canonical_cbor(&altered).err(),
+            Some(ConformanceGovernanceErrorV1::InvalidEncoding),
             "field {position}"
         );
     }
@@ -832,7 +833,10 @@ fn an_index_field_of_the_wrong_type_is_refused() -> TestResult {
             position,
             Value::Array(vec![Value::Text("x".to_owned())]),
         )?;
-        assert!(ConformancePublicationIndexV1::from_canonical_cbor(&altered).is_err());
+        assert_eq!(
+            ConformancePublicationIndexV1::from_canonical_cbor(&altered).err(),
+            Some(ConformanceGovernanceErrorV1::InvalidEncoding)
+        );
     }
     Ok(())
 }
