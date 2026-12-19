@@ -54,26 +54,15 @@ impl ErasureExecutionHostV1 {
         let mut query = super::SingleUseVerifiedInventoryQueryV1(Some(inventory));
         self.install_inventory_with_limits(&mut query, limits)
             .map(drop)
-            .map_err(|error| self.settle_failed_install(error))
     }
 
     fn refuse_reinstall(&mut self, error: ErasureHostErrorV1) -> ErasureHostErrorV1 {
-        if self.state == HostStateV1::Poisoned {
-            return error;
-        }
         if self.store.host_store().take_store_busy() {
             self.state = HostStateV1::Closed;
             self.inventory = None;
             return ErasureHostErrorV1::RecoveryUnavailable;
         }
         self.poison();
-        error
-    }
-
-    fn settle_failed_install(&mut self, error: ErasureHostErrorV1) -> ErasureHostErrorV1 {
-        if matches!(self.state, HostStateV1::Ready { .. }) {
-            self.poison();
-        }
         error
     }
 
@@ -101,7 +90,7 @@ impl ErasureExecutionHostV1 {
         generation: ErasureReferenceV1,
     ) -> Result<ErasureProtectedEffectIntervalV1, ErasureHostErrorV1> {
         self.reinstall_inventory()?;
-        if self.ready_generation()? != generation {
+        if self.ready_generation() != Ok(generation) {
             return Err(ErasureHostErrorV1::StaleGeneration);
         }
         match self.store.host_store().begin_protected_effect_interval() {
