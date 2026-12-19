@@ -1405,6 +1405,16 @@ mod tests {
     }
 
     #[test]
+    fn reclaiming_parked_connections_closes_them() -> TestResult {
+        let fixture = installed(true)?;
+        drop(fixture.open()?);
+        assert!(fixture.path("-wal").exists());
+        reclaim_retained_connections();
+        assert!(!fixture.path("-wal").exists());
+        Ok(())
+    }
+
+    #[test]
     fn a_failed_check_or_validation_refuses_after_closing_the_connection() -> TestResult {
         for fixture in [installed_foreign()?, installed_utf16()?] {
             assert_eq!(

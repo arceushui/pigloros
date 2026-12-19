@@ -14,8 +14,8 @@ contract in `apps/pos-experiment/src/non_interference_harness/g_plug.rs`:
 - each row's closed records (tool registry, migrate-state refusal, network absence, frozen
   request digests and projections).
 The digests then follow the #181 capture profile and the harness result domain
-(`non_interference_fixtures.py`). Air-Gapped stays non-executed until N7 (#1235), and the
-NI-STATE-003 migration-only canary until PMF1 v2 (#621).
+(`non_interference_fixtures.py`). Its Air-Gapped cases are flipped from the guest
+lane; the NI-STATE-003 migration-only canary waits for PMF1 v2 (#621).
 """
 
 from __future__ import annotations

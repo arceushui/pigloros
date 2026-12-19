@@ -32,7 +32,7 @@ use pos_reference::{
 use serde::{de::IgnoredAny, Deserialize};
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
-use zlink::{Call, Connection};
+use zlink::{Call, Connection, Fd};
 
 use self::{reply::ExpectedRoot, socket::SealedUnixSocket};
 
@@ -229,7 +229,7 @@ impl MountfsdImageActivator {
         let outcome: Result<MountImageOutcome, tokio::time::error::Elapsed> = tokio::time::timeout(
             deadline,
             self.connection
-                .call_method(&mount_image_call(), vec![descriptor]),
+                .call_method(&mount_image_call(), [Fd::from(descriptor)]),
         )
         .await;
         outcome
