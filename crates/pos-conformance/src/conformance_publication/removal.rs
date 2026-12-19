@@ -12,8 +12,9 @@
 //! wire value of the conformance records.
 
 use super::{
-    ConformancePublicationErrorV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
-    PublishedObjectKindV1, PublishedObjectV1, RemovalRequestV1, StoreEntryV1,
+    ConformancePublicationErrorV1, ConformancePublicationIndexV1,
+    ConformancePublicationStorePortV1, ConformancePublisherV1, PublishedObjectKindV1,
+    PublishedObjectV1, RemovalRequestV1, StoreEntryV1,
 };
 use crate::{
     ConformanceArtifactKindV1, ConformanceGovernanceErrorV1 as Error,
@@ -150,7 +151,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// bounds are met, and return the tombstone that was published first.
     ///
     /// A removal that stopped after its tombstone is completed by calling this again: the
-    /// existing tombstone is returned and every entry already gone counts as removed.
+    /// existing tombstone is returned and every entry already gone counts as removed. Once a
+    /// report's tombstone exists the report no longer verifies.
     ///
     /// # Errors
     /// Returns `RetentionRecordNotPublished` unless the latest history of the profile names the
@@ -205,18 +207,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             None => self.publish_tombstone(request, &retention, &target)?,
         };
         let entries = match target {
-            Target::Report(report_digest) => self
-                .read_index(&report_digest)?
-                .map(|index| {
-                    vec![
-                        StoreEntryV1::Object(PublishedObjectV1 {
-                            kind: PublishedObjectKindV1::ReportAttestation,
-                            name: index.attestation_object,
-                        }),
-                        StoreEntryV1::ReportIndex(report_digest),
-                    ]
-                })
-                .unwrap_or_default(),
+            Target::Report(report_digest) => self.report_entries(&report_digest)?,
             Target::Object(object) => vec![StoreEntryV1::Object(object)],
         };
         for entry in &entries {
@@ -226,6 +217,33 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             }
         }
         Ok(removal)
+    }
+
+    /// The entries of a report to delete, the index last as the commit point. An index that
+    /// does not decode is deleted without its attestation, whose name it cannot give, and an
+    /// index that is already gone is still listed so that a leftover staging directory is
+    /// cleaned.
+    fn report_entries(
+        &self,
+        report_digest: &[u8; 32],
+    ) -> Result<Vec<StoreEntryV1>, ConformancePublicationErrorV1> {
+        let attestation = self
+            .store
+            .read(
+                &StoreEntryV1::ReportIndex(*report_digest),
+                MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
+            )?
+            .and_then(|bytes| ConformancePublicationIndexV1::from_canonical_cbor(&bytes).ok())
+            .map(|index| {
+                StoreEntryV1::Object(PublishedObjectV1 {
+                    kind: PublishedObjectKindV1::ReportAttestation,
+                    name: index.attestation_object,
+                })
+            });
+        Ok(attestation
+            .into_iter()
+            .chain([StoreEntryV1::ReportIndex(*report_digest)])
+            .collect())
     }
 
     /// Check that nothing still needs the artifact and publish its tombstone.

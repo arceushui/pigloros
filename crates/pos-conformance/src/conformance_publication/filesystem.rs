@@ -1,9 +1,10 @@
 //! The filesystem adapter of the publication store.
 //!
 //! Every entry is an immutable directory created atomically with its single file by the atomic
-//! tree writer. Reads refuse symbolic links and non-regular entries at every path component:
-//! directories are checked with `lstat`, and the file is opened without following a link or
-//! blocking and must be a regular file.
+//! tree writer. Reads refuse a symbolic link or non-directory at every directory component
+//! (`UnsafeEntry`). On Linux the file itself is opened without following a link or blocking and
+//! must be a regular file: a link in the last component fails the open (`StoreRead`) and a
+//! special file is `UnsafeEntry`; other targets open the file plainly.
 //! Creation needs a Linux target, where the atomic writer is available; elsewhere the writer
 //! refuses with `Unsupported`.
 
@@ -23,29 +24,30 @@ const MARKER_FILE: &str = "STORE";
 const CATEGORY_FILE: &str = "CATEGORY";
 const MAX_HISTORY_POSITION: u16 = 4096;
 
-/// Every category directory of a store, each holding a `CATEGORY` file from the start.
-const CATEGORIES: [&str; 21] = [
-    "objects/attestation",
-    "objects/subject",
-    "objects/profile",
-    "objects/fixture-bundle",
-    "objects/evaluator",
-    "objects/limitations",
-    "objects/trust-policy",
-    "objects/trust-snapshot",
-    "records/cwv1",
-    "records/ccf1",
-    "records/ccr1",
-    "records/cia1",
-    "records/cwd1",
-    "records/crt1",
-    "records/cpr1",
-    "reports",
-    "history",
-    "removals/1",
-    "removals/2",
-    "removals/6",
-    "removals/7",
+/// Every category directory of a store with the name its `CATEGORY` file holds, present from
+/// the start.
+const CATEGORIES: [(&str, &str); 21] = [
+    ("objects/attestation", "attestation"),
+    ("objects/subject", "subject"),
+    ("objects/profile", "profile"),
+    ("objects/fixture-bundle", "fixture-bundle"),
+    ("objects/evaluator", "evaluator"),
+    ("objects/limitations", "limitations"),
+    ("objects/trust-policy", "trust-policy"),
+    ("objects/trust-snapshot", "trust-snapshot"),
+    ("records/cwv1", "cwv1"),
+    ("records/ccf1", "ccf1"),
+    ("records/ccr1", "ccr1"),
+    ("records/cia1", "cia1"),
+    ("records/cwd1", "cwd1"),
+    ("records/crt1", "crt1"),
+    ("records/cpr1", "cpr1"),
+    ("reports", "reports"),
+    ("history", "history"),
+    ("removals/1", "1"),
+    ("removals/2", "2"),
+    ("removals/6", "6"),
+    ("removals/7", "7"),
 ];
 
 /// A publication store in a directory of the local filesystem.
@@ -61,8 +63,7 @@ impl FilesystemPublicationStoreV1 {
     /// # Errors
     /// Returns the refusal of the atomic writer, including `DestinationExists`.
     pub fn init_v1(root: &Path) -> Result<Self, ConformancePublicationErrorV1> {
-        let categories = CATEGORIES.map(|category| {
-            let name = category.rsplit('/').next().unwrap_or(category);
+        let categories = CATEGORIES.map(|(category, name)| {
             (
                 Path::new(category).join(CATEGORY_FILE),
                 format!("{name}\n").into_bytes(),
@@ -201,13 +202,18 @@ impl FilesystemPublicationStoreV1 {
         };
         fs::read_dir(path)
             .map_err(io_error)?
-            .map(|entry| {
-                entry
-                    .map_err(io_error)
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            })
+            .map(entry_name)
             .collect()
     }
+}
+
+/// The file name of a directory entry.
+fn entry_name(
+    entry: std::io::Result<fs::DirEntry>,
+) -> Result<String, ConformancePublicationErrorV1> {
+    entry
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .map_err(io_error)
 }
 
 impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {

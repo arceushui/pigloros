@@ -21,7 +21,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// the profile is replayed.
     ///
     /// # Errors
-    /// Returns the first refusal: an unpublished report, a missing, removed, unsafe or altered
+    /// Returns the first refusal: an unpublished report, a report whose removal has started
+    /// (`ReportRemoved`), a missing, removed, unsafe or altered
     /// object, a trust or attestation failure, an index mismatch, a label violation, or a
     /// history that does not replay or replays to Stable.
     pub fn verify_published_report_v1(
@@ -80,6 +81,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         index: &ConformancePublicationIndexV1,
         trust: &ConformanceTrustBundleV1<'_>,
     ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
+        self.ensure_report_not_removed(&index.report_digest)?;
         let object =
             |kind, name, max_bytes| self.read_object(PublishedObjectV1 { kind, name }, max_bytes);
         let envelope = object(

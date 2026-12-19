@@ -121,8 +121,9 @@ pub trait ConformancePublicationStorePortV1 {
     /// The bytes of `entry`, or `None` when it does not exist.
     ///
     /// # Errors
-    /// Returns `UnsafeEntry` for a symbolic link or non-regular entry, `InputTooLarge` for
-    /// more than `max_bytes`, and `StoreRead` when the store cannot be read.
+    /// Returns `UnsafeEntry` for a non-regular entry or a link in a directory component,
+    /// `InputTooLarge` for more than `max_bytes`, and `StoreRead` when the store cannot be read,
+    /// which includes a link in the last component on Linux.
     fn read(
         &self,
         entry: &StoreEntryV1,
@@ -842,26 +843,43 @@ fn check_labels(
     })
 }
 
-/// `text` with every run of whitespace collapsed to one space, so a wrapped sentence matches.
-fn normalized(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// A text with every run of whitespace collapsed to one space, so a wrapped sentence matches,
+/// and the offsets at which its non-blank lines start.
+struct NormalizedText {
+    text: String,
+    line_starts: Vec<usize>,
 }
 
-/// Whether normalized `text` holds the layer's label sentence at a sentence boundary: at the
-/// start, or after a space that follows the end of a sentence, a colon or a list or heading
-/// marker, so that it cannot sit inside a negation.
-fn labelled(text: &str, layer: ClaimLayerV1) -> bool {
+fn normalized(text: &str) -> NormalizedText {
+    let mut normalized = NormalizedText {
+        text: String::new(),
+        line_starts: Vec::new(),
+    };
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        if !normalized.text.is_empty() {
+            normalized.text.push(' ');
+        }
+        normalized.line_starts.push(normalized.text.len());
+        normalized
+            .text
+            .push_str(&line.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    normalized
+}
+
+/// Whether the text holds the layer's label sentence where a sentence can start: at the start of
+/// the text or of a line, or after a space that follows `.`, `!` or `?`. A line break inside
+/// the sentence is not a boundary, and a sentence inside a negation does not match.
+fn labelled(text: &NormalizedText, layer: ClaimLayerV1) -> bool {
     let label = format!(
         "For the {} layer: results are Local-relaxation engineering evidence, not hosted conformance.",
         layer.catalog_name()
     );
-    text.match_indices(&label).any(|(at, _)| {
-        let before = &text[..at];
-        before.is_empty()
-            || (before.ends_with(' ')
-                && before
-                    .trim_end()
-                    .ends_with(['.', '!', '?', ':', '-', '*', '#', '>']))
+    text.text.match_indices(&label).any(|(at, _)| {
+        let before = &text.text[..at];
+        at == 0
+            || text.line_starts.contains(&at)
+            || (before.ends_with(' ') && before.trim_end().ends_with(['.', '!', '?']))
     })
 }
 
@@ -877,11 +895,13 @@ mod tests {
     }
 
     #[test]
-    fn a_wrapped_sentence_matches_at_the_start_or_after_a_boundary() {
+    fn a_wrapped_sentence_matches_at_a_text_line_or_sentence_start() {
         let layer = ClaimLayerV1::ArtifactIntegrity;
         assert!(holds(WRAPPED, layer));
         assert!(holds(&format!("Intro.\n\n{WRAPPED}"), layer));
-        assert!(holds(&format!("- {WRAPPED}"), layer));
+        assert!(holds(&format!("Heading\n{WRAPPED}"), layer));
+        assert!(holds(&format!("Intro. {WRAPPED}"), layer));
+        assert!(holds(&format!("Really! {WRAPPED}"), layer));
     }
 
     #[test]
@@ -889,6 +909,8 @@ mod tests {
         let layer = ClaimLayerV1::ArtifactIntegrity;
         assert!(!holds(&format!("It is not true that {WRAPPED}"), layer));
         assert!(!holds(&format!("x{WRAPPED}"), layer));
+        assert!(!holds(&format!("Do not read: {WRAPPED}"), layer));
+        assert!(!holds(&format!("- {WRAPPED}"), layer));
         assert!(!holds(WRAPPED, ClaimLayerV1::ReplayConformance));
     }
 

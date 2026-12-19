@@ -347,6 +347,135 @@ fn a_stopped_report_removal_resumes_over_entries_already_gone() -> TestResult {
     Ok(())
 }
 
+/// A published report whose removal wrote its tombstone and then stopped after `allowed`
+/// deletions.
+fn stopped_report_removal(allowed: usize) -> TestResult<(Sandbox, Inputs, ConformanceRetentionV1)> {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = failing(&sandbox, allowed)?;
+    let inputs = Inputs::new()?;
+    inputs.publish(&mut publisher)?;
+    let report = inputs.report.report_digest;
+    let profile = inputs.report.profile_digest;
+    let (record, _) = retire(
+        &mut publisher,
+        &inputs,
+        profile,
+        ArtifactKind::Report,
+        report,
+    )?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&record, profile, "2027-01-01", 2))
+            .err(),
+        Some(Error::StoreRead)
+    );
+    Ok((sandbox, inputs, record))
+}
+
+fn resume_publisher(sandbox: &Sandbox) -> TestResult<Publisher> {
+    Ok(ConformancePublisherV1::new(
+        FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?,
+    ))
+}
+
+#[test]
+fn a_report_whose_removal_started_no_longer_verifies() -> TestResult {
+    let (sandbox, inputs, _) = stopped_report_removal(0)?;
+    let report = inputs.report.report_digest;
+    assert!(sandbox
+        .path("store")
+        .join("reports")
+        .join(hex(&report))
+        .exists());
+    let publisher = resume_publisher(&sandbox)?;
+    assert_eq!(
+        publisher
+            .verify_published_report_v1(&report, inputs.pins)
+            .err(),
+        Some(Error::ReportRemoved(report))
+    );
+    assert_eq!(
+        inputs
+            .with_bundle(|trust| publisher.verify_published_report_with_trust_v1(&report, trust))
+            .err(),
+        Some(Error::ReportRemoved(report))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_report_with_an_undecodable_index_can_still_be_removed() -> TestResult {
+    let (sandbox, inputs, record) = stopped_report_removal(0)?;
+    let report = inputs.report.report_digest;
+    let reports = sandbox.path("store").join("reports").join(hex(&report));
+    fs::write(reports.join("index.cpi1"), b"garbage")?;
+    resume_publisher(&sandbox)?.remove_retired_v1(&request(
+        &record,
+        inputs.report.profile_digest,
+        "2027-01-01",
+        2,
+    ))?;
+    assert!(!reports.exists());
+    Ok(())
+}
+
+#[test]
+fn a_leftover_report_staging_directory_is_cleaned_after_the_index_is_gone() -> TestResult {
+    let (sandbox, inputs, record) = stopped_report_removal(1)?;
+    let report = inputs.report.report_digest;
+    let reports = sandbox.path("store").join("reports");
+    let staging = reports.join(format!(".removing-reports-{}", hex(&report)));
+    fs::rename(reports.join(hex(&report)), &staging)?;
+    resume_publisher(&sandbox)?.remove_retired_v1(&request(
+        &record,
+        inputs.report.profile_digest,
+        "2027-01-01",
+        2,
+    ))?;
+    assert!(!staging.exists());
+    Ok(())
+}
+
+#[test]
+fn resuming_before_the_bounds_deletes_nothing() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = failing(&sandbox, 0)?;
+    let inputs = Inputs::new()?;
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let (record, _) = retire(
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::FixtureBundle,
+        name,
+    )?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 2))
+            .err(),
+        Some(Error::StoreRead)
+    );
+    let mut resumed = resume_publisher(&sandbox)?;
+    let early = Some(Error::Governance(
+        ConformanceGovernanceErrorV1::RemovalTooEarly,
+    ));
+    assert_eq!(
+        resumed
+            .remove_retired_v1(&request(&record, PROFILE, "2026-12-31", 2))
+            .err(),
+        early
+    );
+    assert_eq!(
+        resumed
+            .remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 1))
+            .err(),
+        early
+    );
+    assert!(object_dir(&sandbox, "fixture-bundle", &name).exists());
+    Ok(())
+}
+
 #[test]
 fn a_tombstone_under_another_retention_record_is_a_conflict() -> TestResult {
     let (_sandbox, mut publisher, inputs, mut store) = empty()?;
