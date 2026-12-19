@@ -6,7 +6,6 @@ mod consent_snapshot_sender;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 mod fence_frozen;
 mod fence_ready;
-mod inventory_currency;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use consent_revocation::{
     ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
@@ -2125,6 +2124,8 @@ pub struct ErasureExecutionHostV1 {
     #[cfg(test)]
     fail_inventory_publication: bool,
 }
+
+mod inventory_currency;
 
 impl ErasureExecutionHostV1 {
     /// Convert a legacy request-only ceiling into bounded recovery limits.
