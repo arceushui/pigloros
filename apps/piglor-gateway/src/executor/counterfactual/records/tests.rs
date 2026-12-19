@@ -1918,3 +1918,20 @@ fn hex_digest_reads_each_nibble_exactly() {
     expected[..4].copy_from_slice(&[0xa5, 0x0f, 0x10, 0x80]);
     assert_eq!(hex_digest(&text), Some(expected));
 }
+
+#[test]
+fn fork_operation_hashes_the_claim_and_member_under_its_context() {
+    let mut material = ulid(CLAIM).to_bytes().to_vec();
+    material.push(3);
+    assert_eq!(
+        fork_operation(ulid(CLAIM), 3),
+        blake3::derive_key("PiglorOS Gateway CounterfactualFork v1", &material)
+    );
+}
+
+#[test]
+fn fork_operation_differs_by_member_and_claim() {
+    let first = fork_operation(ulid(CLAIM), 0);
+    assert_ne!(first, fork_operation(ulid(CLAIM), 1));
+    assert_ne!(first, fork_operation(ulid(CONTENT_EVENT), 0));
+}

@@ -29,7 +29,8 @@ const MAX_ORDINAL: u64 = 1_023;
 const MAX_LABEL_BYTES: usize = 128;
 const MAX_CODE_BYTES: usize = 64;
 const MAX_PROFILE_ID_BYTES: usize = 64;
-const MAX_MEMBERS: u64 = 16;
+/// The most members of one Ensemble claim.
+pub const MAX_MEMBERS: u8 = 16;
 const MODE_PROFILE_NAMESPACE: &str = "gateway-mode-";
 const CLOSED_COMPOSITION_CODE: &str = "temporarily-unavailable";
 const NULL: u8 = 0xf6;
@@ -44,6 +45,7 @@ const PLAN_ID_CONTEXT: &str = "PiglorOS Gateway CounterfactualPlanId v1";
 const RESULT_ID_CONTEXT: &str = "PiglorOS Gateway CounterfactualResultId v1";
 const FRONTIER_ID_CONTEXT: &str = "PiglorOS Gateway RecomputationFrontierId v1";
 const INVALIDATION_ID_CONTEXT: &str = "PiglorOS Gateway SuffixInvalidationId v1";
+const FORK_OPERATION_CONTEXT: &str = "PiglorOS Gateway CounterfactualFork v1";
 const ADMISSION_PROVENANCE_CONTEXT: &str = "PiglorOS Gateway CounterfactualAdmissionProvenance v1";
 const FORK_REQUEST_TAG: u8 = 0x01;
 const ENSEMBLE_REQUEST_TAG: u8 = 0x02;
@@ -675,10 +677,10 @@ pub struct ClaimRecordV1 {
 }
 
 impl CounterfactualKindV1 {
-    const fn member_range(self) -> (u64, u64) {
+    fn member_range(self) -> (u64, u64) {
         match self {
             Self::Fork => (1, 1),
-            Self::Ensemble => (2, MAX_MEMBERS),
+            Self::Ensemble => (2, u64::from(MAX_MEMBERS)),
         }
     }
 }
@@ -909,7 +911,7 @@ impl Wire for EnsembleRequestV1 {
             parent_cut: ParentCutV1::read(reader),
             horizon_ticks: reader.horizon(),
             profile_id: reader.profile_id(),
-            forks: reader.list(2, MAX_MEMBERS),
+            forks: reader.list(2, u64::from(MAX_MEMBERS)),
         }
     }
 
@@ -1057,7 +1059,7 @@ impl Wire for EnsembleContentV1 {
         let request = EnsembleRequestV1::read(reader);
         let request_digest = reader.digest();
         let ensemble_plan_digest = reader.digest();
-        let plan_digests = reader.list(2, MAX_MEMBERS);
+        let plan_digests = reader.list(2, u64::from(MAX_MEMBERS));
         reader.require(plan_digests.len() == request.forks.len());
         Self {
             request,
@@ -1240,7 +1242,7 @@ impl Wire for MemberResultV1 {
         reader.magic("CMR1");
         let result = Self {
             claim_event_id: reader.ulid(),
-            member: small(reader.uint_in(0, MAX_MEMBERS - 1)),
+            member: small(reader.uint_in(0, u64::from(MAX_MEMBERS) - 1)),
             state: reader.choice(),
             timeline_id: reader.opt(Reader::ulid),
             fork_generation: reader.opt(|reader| reader.safe_uint(1)),
@@ -1395,7 +1397,7 @@ fn worker_material(entity: Ulid, member: u8) -> [u8; 17] {
     material
 }
 
-fn truncated(key: [u8; 32]) -> [u8; 16] {
+pub(super) fn truncated(key: [u8; 32]) -> [u8; 16] {
     key.first_chunk().copied().unwrap_or_default()
 }
 
@@ -1403,6 +1405,12 @@ fn truncated(key: [u8; 32]) -> [u8; 16] {
 #[must_use]
 pub fn plan_id(request_entity: Ulid, member: u8) -> [u8; 16] {
     truncated(derive_material(PLAN_ID_CONTEXT, request_entity, member))
+}
+
+/// The Fork admission operation digest of one member of a claim.
+#[must_use]
+pub fn fork_operation(claim_event_id: Ulid, member: u8) -> [u8; 32] {
+    derive_material(FORK_OPERATION_CONTEXT, claim_event_id, member)
 }
 
 /// The identities the worker passes to the engine for one member.
