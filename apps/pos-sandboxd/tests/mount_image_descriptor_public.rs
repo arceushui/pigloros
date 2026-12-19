@@ -12,7 +12,7 @@ use rustix::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
-use zlink::{tokio::unix::Stream, Connection, Reply};
+use zlink::{tokio::unix::Stream, Connection, Fd, Reply};
 
 #[zlink::proxy("io.systemd.MountFileSystem")]
 trait MountImageProxy {
@@ -79,7 +79,7 @@ async fn descriptor_round_trip() -> Result<(), Box<dyn Error + Send + Sync>> {
             &Reply::new(Some(json!({
                 "partitions": [{"designator": "root", "mountFileDescriptor": 0}]
             }))),
-            vec![OwnedFd::from(root)],
+            [Fd::from(root)],
         )
         .await?;
         Ok::<(), Box<dyn Error + Send + Sync>>(())

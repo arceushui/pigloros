@@ -16,7 +16,7 @@ The authoritative and public facets are the same records; the digests follow the
 profile and the harness result domain (`non_interference_fixtures.py`). Operational facets are
 not part of the result digest.
 
-Air-Gapped stays non-executed until N7 (#1235): none of its cases is ever flipped.
+Its Air-Gapped cases are flipped from the guest lane and carry the same digest as the Local case.
 `scripts/generate_non_interference_fixtures.py` plugs this oracle into the evidence binder.
 """
 
