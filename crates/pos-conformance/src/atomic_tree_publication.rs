@@ -1227,6 +1227,7 @@ mod linux {
         fn a_destination_without_a_directory_part_resolves_in_the_working_directory() {
             let bare = open_parent(Path::new("out")).map(|parent| parent.parent_identity);
             let dotted = open_parent(Path::new("./out")).map(|parent| parent.parent_identity);
+            assert!(bare.is_ok());
             assert_eq!(bare, dotted);
         }
 
