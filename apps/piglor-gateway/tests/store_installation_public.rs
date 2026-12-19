@@ -10,11 +10,16 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
 
+    use piglor_gateway::gateway_signer::gateway_revocation_signer_identity_v1;
     use piglor_gateway::mode_profile::{GatewayModeErrorV1, GatewayModeStoreLockV1};
     use piglor_gateway::store_installation::{
         execute, install_gateway_store_v1, GatewayStoreInstallationCommandErrorV1,
         GatewayStoreInstallationErrorV1, OwnerStoreInstallationV1,
     };
+    use pos_core::{EventStore, KeyRegistrationV1, KeyRegistryErrorV1, KeyRegistryStateV1};
+    use pos_crypto::key_roles::SigningKeyMaterial;
+    use pos_local_erasure_loader::credentials::CredentialErrorV1;
+    use pos_local_erasure_loader::revocation_signer::GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME;
     use pos_store::sqlite::SqliteStore;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -54,6 +59,39 @@ mod tests {
         }
     }
 
+    fn signer(label: u8) -> SigningKeyMaterial {
+        SigningKeyMaterial::from_seed(&[label; 32])
+    }
+
+    fn registration(epoch: u64, label: u8) -> KeyRegistrationV1 {
+        let key = signer(label);
+        KeyRegistrationV1::new(
+            gateway_revocation_signer_identity_v1(epoch),
+            key.material_digest(),
+            Some(key.public_verification_key()),
+        )
+    }
+
+    /// The key registry of a store whose child has been removed again.
+    fn registry_after_removing_child(
+        store: &Store,
+    ) -> Result<KeyRegistryStateV1, Box<dyn std::error::Error>> {
+        if store.child().exists() {
+            fs::remove_dir_all(store.child())?;
+        }
+        Ok(SqliteStore::open(&store.path())?
+            .load_key_registry()?
+            .ok_or("no registry")?)
+    }
+
+    fn registered(registry: &KeyRegistryStateV1, epoch: u64, label: u8) -> bool {
+        registry
+            .key_record(gateway_revocation_signer_identity_v1(epoch))
+            .is_some_and(|record| {
+                record.private_material_digest == Some(signer(label).material_digest())
+            })
+    }
+
     fn lock_refused(result: &Result<OwnerStoreInstallationV1, GatewayStoreInstallationErrorV1>) {
         assert!(matches!(
             result,
@@ -77,14 +115,14 @@ mod tests {
     fn a_store_is_installed_once_and_the_sibling_lock_is_released() -> TestResult {
         let store = Store::new()?;
         assert_eq!(
-            install_gateway_store_v1(&store.path())?,
+            install_gateway_store_v1(&store.path(), &signer(1))?,
             OwnerStoreInstallationV1::Installed
         );
         assert!(store.child().is_dir());
         assert_eq!(fs::read_dir(store.child())?.count(), 3);
         drop(GatewayModeStoreLockV1::exclusive(&store.path())?);
         assert_eq!(
-            install_gateway_store_v1(&store.path())?,
+            install_gateway_store_v1(&store.path(), &signer(1))?,
             OwnerStoreInstallationV1::AlreadyInstalled
         );
         drop(GatewayModeStoreLockV1::exclusive(&store.path())?);
@@ -95,14 +133,14 @@ mod tests {
     fn a_held_sibling_lock_refuses_installation_before_the_child() -> TestResult {
         let store = Store::new()?;
         let serving = GatewayModeStoreLockV1::shared(&store.path())?;
-        lock_refused(&install_gateway_store_v1(&store.path()));
+        lock_refused(&install_gateway_store_v1(&store.path(), &signer(1)));
         drop(serving);
         let migrating = GatewayModeStoreLockV1::exclusive(&store.path())?;
-        lock_refused(&install_gateway_store_v1(&store.path()));
+        lock_refused(&install_gateway_store_v1(&store.path(), &signer(1)));
         drop(migrating);
         assert!(!store.child().exists());
         assert_eq!(
-            install_gateway_store_v1(&store.path())?,
+            install_gateway_store_v1(&store.path(), &signer(1))?,
             OwnerStoreInstallationV1::Installed
         );
         Ok(())
@@ -113,7 +151,7 @@ mod tests {
         let store = Store::new()?;
         let main = store.directory.path().join("main.db");
         fs::set_permissions(&main, fs::Permissions::from_mode(0o640))?;
-        store_refused(install_gateway_store_v1(&store.path()));
+        store_refused(install_gateway_store_v1(&store.path(), &signer(1)));
         assert!(!store.child().exists());
         drop(GatewayModeStoreLockV1::exclusive(&store.path())?);
 
@@ -122,19 +160,25 @@ mod tests {
         fs::set_permissions(&main, fs::Permissions::from_mode(0o600))?;
         let alias = store.directory.path().join("alias.db");
         symlink(&main, &alias)?;
-        store_refused(install_gateway_store_v1(&alias.to_string_lossy()));
+        store_refused(install_gateway_store_v1(
+            &alias.to_string_lossy(),
+            &signer(1),
+        ));
         assert!(!store.child().exists());
 
         // A trailing slash after the main file takes its lock but names no
         // main basename.
-        store_refused(install_gateway_store_v1(&format!("{}/", store.path())));
+        store_refused(install_gateway_store_v1(
+            &format!("{}/", store.path()),
+            &signer(1),
+        ));
         assert!(!store.child().exists());
 
         // A directory path names no store, so it has no sibling lock.
-        lock_refused(&install_gateway_store_v1(&format!(
-            "{}/",
-            store.directory.path().to_string_lossy()
-        )));
+        lock_refused(&install_gateway_store_v1(
+            &format!("{}/", store.directory.path().to_string_lossy()),
+            &signer(1),
+        ));
         assert!(!store.child().exists());
         Ok(())
     }
@@ -143,7 +187,7 @@ mod tests {
     fn an_ordinary_open_of_an_installed_store_is_refused_under_the_sibling_lock() -> TestResult {
         let store = Store::new()?;
         assert_eq!(
-            install_gateway_store_v1(&store.path())?,
+            install_gateway_store_v1(&store.path(), &signer(1))?,
             OwnerStoreInstallationV1::Installed
         );
         // The shared sibling lock models a Gateway composed without the
@@ -157,8 +201,21 @@ mod tests {
         Ok(())
     }
 
+    fn credentials(bytes: &[u8]) -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+        let directory = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let file = directory
+            .path()
+            .join(GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME);
+        fs::write(&file, bytes)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400))?;
+        Ok(directory)
+    }
+
     fn command(path: &str) -> Result<String, GatewayStoreInstallationCommandErrorV1> {
-        execute(&[path.to_owned()])
+        let directory = credentials(&[1; 32]).map_err(|_| CredentialErrorV1::Unavailable)?;
+        execute(&[path.to_owned()], Some(directory.path()))
     }
 
     #[test]
@@ -196,7 +253,7 @@ mod tests {
     fn the_command_takes_exactly_one_path() {
         for arguments in [vec![], vec!["a".to_owned(), "b".to_owned()]] {
             assert!(matches!(
-                execute(&arguments),
+                execute(&arguments, None),
                 Err(GatewayStoreInstallationCommandErrorV1::Usage)
             ));
         }
@@ -204,5 +261,140 @@ mod tests {
             GatewayStoreInstallationCommandErrorV1::Usage.to_string(),
             "Usage: piglor-gateway install-owner-store <sqlite-path>"
         );
+    }
+
+    #[test]
+    fn installation_registers_the_gateway_signer_at_epoch_one() -> TestResult {
+        let store = Store::new()?;
+        install_gateway_store_v1(&store.path(), &signer(1))?;
+        let registry = registry_after_removing_child(&store)?;
+        assert!(registered(&registry, 1, 1));
+        assert_eq!(
+            registry
+                .active_key(
+                    &gateway_revocation_signer_identity_v1(1).owner_id,
+                    gateway_revocation_signer_identity_v1(1).role
+                )
+                .map(|record| record.identity),
+            Some(gateway_revocation_signer_identity_v1(1))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_rerun_on_an_installed_store_registers_nothing() -> TestResult {
+        let store = Store::new()?;
+        install_gateway_store_v1(&store.path(), &signer(1))?;
+        assert_eq!(
+            install_gateway_store_v1(&store.path(), &signer(2))?,
+            OwnerStoreInstallationV1::AlreadyInstalled
+        );
+        let registry = registry_after_removing_child(&store)?;
+        assert!(registered(&registry, 1, 1));
+        assert!(!registered(&registry, 1, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_after_registration_leaves_a_safe_rerun() -> TestResult {
+        let store = Store::new()?;
+        let main = store.directory.path().join("main.db");
+        fs::set_permissions(&main, fs::Permissions::from_mode(0o640))?;
+        store_refused(install_gateway_store_v1(&store.path(), &signer(1)));
+        assert!(!store.child().exists());
+        fs::set_permissions(&main, fs::Permissions::from_mode(0o600))?;
+        assert!(matches!(
+            install_gateway_store_v1(&store.path(), &signer(2)),
+            Err(GatewayStoreInstallationErrorV1::Registry(
+                KeyRegistryErrorV1::IdentityConflict
+            ))
+        ));
+        assert!(!store.child().exists());
+        assert_eq!(
+            install_gateway_store_v1(&store.path(), &signer(1))?,
+            OwnerStoreInstallationV1::Installed
+        );
+        assert!(registered(&registry_after_removing_child(&store)?, 1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_higher_registered_epoch_refuses_the_installed_signer() -> TestResult {
+        let store = Store::new()?;
+        let mut registry = KeyRegistryStateV1::new();
+        registry.register_key(registration(2, 3))?;
+        SqliteStore::open(&store.path())?.save_key_registry(&registry)?;
+        for (key, expected) in [(1, "stale"), (3, "stale")] {
+            let Err(GatewayStoreInstallationErrorV1::Registry(KeyRegistryErrorV1::StaleEpoch {
+                requested,
+                active,
+                ..
+            })) = install_gateway_store_v1(&store.path(), &signer(key))
+            else {
+                std::panic::resume_unwind(Box::new(expected));
+            };
+            assert_eq!((requested, active), (1, 2));
+        }
+        assert!(!store.child().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_main_file_is_never_created_by_registration() -> TestResult {
+        let store = Store::new()?;
+        let missing = store.directory.path().join("missing.db");
+        store_refused(install_gateway_store_v1(
+            &missing.to_string_lossy(),
+            &signer(1),
+        ));
+        assert!(!missing.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn the_command_refuses_an_unusable_signer_credential_before_the_store() -> TestResult {
+        let store = Store::new()?;
+        let arguments = [store.path()];
+        assert!(matches!(
+            execute(&arguments, None),
+            Err(GatewayStoreInstallationCommandErrorV1::Credential(
+                CredentialErrorV1::Unavailable
+            ))
+        ));
+        let empty = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        assert!(matches!(
+            execute(&arguments, Some(empty.path())),
+            Err(GatewayStoreInstallationCommandErrorV1::Credential(
+                CredentialErrorV1::Invalid
+            ))
+        ));
+        let oversized = credentials(&[1; 33])?;
+        assert!(matches!(
+            execute(&arguments, Some(oversized.path())),
+            Err(GatewayStoreInstallationCommandErrorV1::Credential(
+                CredentialErrorV1::Invalid
+            ))
+        ));
+        let short = credentials(&[1; 31])?;
+        assert!(matches!(
+            execute(&arguments, Some(short.path())),
+            Err(GatewayStoreInstallationCommandErrorV1::SignerSeed)
+        ));
+        assert!(!store.child().exists());
+        assert_eq!(
+            GatewayStoreInstallationCommandErrorV1::SignerSeed.to_string(),
+            "the Gateway signer credential is not a 32-byte seed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_gateway_signer_identity_is_compiled_in() {
+        let identity = gateway_revocation_signer_identity_v1(7);
+        assert_eq!(identity.owner_id.as_str(), "piglor-gateway");
+        assert_eq!(identity.epoch, 7);
+        assert_eq!(identity.role, pos_core::KeyRoleV1::TimelineIntegritySigning);
     }
 }
