@@ -281,7 +281,7 @@ mod composed {
         std::fs::Permissions::from_mode(bits)
     }
 
-    fn bound_store(path: &Path) {
+    fn bound_store(path: &Path) -> ConsentRevocationRequestV1 {
         let profile = ok(GatewayModeProfileRefV1::try_new(
             "profile-startup-test",
             [9; 32],
@@ -289,15 +289,30 @@ mod composed {
         let text = ok(path.to_str().ok_or("path"));
         let mut store = ok(SqliteStore::open(text));
         ok(store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile)));
+        let (owner, gateway) = (signer(OWNER, 1), signer(GATEWAY, 1));
+        let mut ledger = ok(new_ledger(store, &[&owner, &gateway]));
+        let (subject, grantee) = (EntityId::new(), EntityId::new());
+        let payload = ok(grant_payload(policy(subject, grantee, 1)));
+        ok(ledger.append(&owner, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload));
+        ConsentRevocationRequestV1 {
+            timeline: ledger.timeline,
+            subject_id: subject,
+            grantee_id: grantee,
+            grant_seq: 1,
+        }
+    }
+
+    fn installed_with_grant() -> (tempfile::TempDir, ConsentRevocationRequestV1) {
+        let directory = ok(tempfile::Builder::new().permissions(mode(0o700)).tempdir());
+        let path = directory.path().join(MAIN);
+        let request = bound_store(&path);
+        ok(std::fs::set_permissions(&path, mode(0o600)));
+        ok(install_owner_store_namespace_v1(directory.path(), MAIN));
+        (directory, request)
     }
 
     fn installed_directory() -> tempfile::TempDir {
-        let directory = ok(tempfile::Builder::new().permissions(mode(0o700)).tempdir());
-        let path = directory.path().join(MAIN);
-        bound_store(&path);
-        ok(std::fs::set_permissions(&path, mode(0o600)));
-        ok(install_owner_store_namespace_v1(directory.path(), MAIN));
-        directory
+        installed_with_grant().0
     }
 
     fn composed_host(directory: &Path) -> (ErasureExecutionHostV1, ConsentLeaseGenerationV1) {
@@ -333,17 +348,15 @@ mod composed {
         ok(std::fs::set_permissions(&wal, mode(0o600)));
     }
 
-    fn plant_pending_on(host: &mut ErasureExecutionHostV1, generation: ConsentLeaseGenerationV1) {
-        let request = ConsentRevocationRequestV1 {
-            timeline: TimelineId::new(),
-            subject_id: EntityId::new(),
-            grantee_id: EntityId::new(),
-            grant_seq: 1,
-        };
+    fn plant_pending_on(
+        host: &mut ErasureExecutionHostV1,
+        request: &ConsentRevocationRequestV1,
+        generation: ConsentLeaseGenerationV1,
+    ) {
         let sender = ok(host.command_sender());
         let journal = ok(ok(sender.consent_revocation_journal()).ok_or("no journal"));
         ok(journal.begin_intent(
-            &request,
+            request,
             generation,
             ConsentRevocationPublishedStateV1::Active,
             &mut |_| {},
@@ -352,10 +365,10 @@ mod composed {
 
     #[tokio::test]
     async fn a_failed_recovery_closes_the_store_and_frees_the_claim() {
-        let directory = installed_directory();
+        let (directory, request) = installed_with_grant();
         let _release = Release(directory.path().to_owned());
         let (mut host, generation) = composed_host(directory.path());
-        plant_pending_on(&mut host, generation);
+        plant_pending_on(&mut host, &request, generation);
         let stale = ok(ConsentLeaseGenerationV1::new(generation.get() + 1).ok_or("generation"));
         let inputs = ProfileStartupInputsV1 {
             signer: signer(GATEWAY, 1).revocation_signer(),
