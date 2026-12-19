@@ -10,7 +10,7 @@ use wasmtime::Trap;
 
 use crate::lift::widen;
 
-pub const WASMTIME_VERSION: &str = "51.0.1";
+pub const WASMTIME_VERSION: &str = "51.0.2";
 
 pub const MAX_WASM_STACK_BYTES: usize = 512 * 1024;
 
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn the_runtime_records_the_pin_features_and_engine_config() {
         let runtime = ok(derived_runtime());
-        assert_eq!(runtime.wasmtime_version(), "51.0.1");
+        assert_eq!(runtime.wasmtime_version(), "51.0.2");
         assert_eq!(runtime.resolved_features(), RESOLVED_WASMTIME_FEATURES);
         assert_eq!(
             runtime.engine(),
