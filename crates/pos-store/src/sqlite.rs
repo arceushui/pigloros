@@ -230,6 +230,8 @@ mod plugin_trust_registry;
 mod plugin_trust_registry_rows;
 #[cfg(target_os = "linux")]
 mod plugin_trust_registry_schema;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod qualified_host_store;
 mod registry_durability;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_append_receipts;
