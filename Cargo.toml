@@ -121,7 +121,7 @@ indexmap = "2"
 num-traits = "0.2"
 
 # SQLite
-rusqlite = { version = "0.43", features = ["bundled", "hooks", "functions"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks", "functions"] }
 
 # Community Plugin Component host: an exact pin with default features off.
 # `runtime` is the feature that lets the
