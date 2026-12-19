@@ -30,6 +30,21 @@ impl ErasureExecutionHostV1 {
         }
     }
 
+    /// The generation of the installed inventory, current with the store.
+    ///
+    /// # Errors
+    /// Returns the refusal of the refresh, or `RecoveryUnavailable` while closed.
+    pub(super) fn current_generation(&mut self) -> Result<ErasureReferenceV1, ErasureHostErrorV1> {
+        self.refresh_inventory_if_moved()
+            .and_then(|()| self.ready_generation())
+    }
+
+    pub(super) fn poison_unless_busy(&mut self) {
+        if !self.store.host_store().take_store_busy() {
+            self.poison();
+        }
+    }
+
     fn reinstall_inventory(&mut self) -> Result<(), ErasureHostErrorV1> {
         let Err(error) = self.install_inventory_from_coordinator_with_limits(self.recovery_limits)
         else {

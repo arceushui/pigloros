@@ -2967,9 +2967,7 @@ impl ErasureExecutionHostV1 {
             .verified_inventory_with_limits(limits)
             .and_then(|inventory| self.verify_ready_inventory(inventory, limits))
         else {
-            if !self.store.host_store().take_store_busy() {
-                self.poison();
-            }
+            self.poison_unless_busy();
             return Err(ErasureHostErrorV1::RecoveryUnavailable);
         };
         self.publish_inventory_with_limits(inventory, limits)
@@ -3045,8 +3043,7 @@ impl ErasureExecutionHostV1 {
     /// # Errors
     /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed.
     pub fn command_sender(&mut self) -> Result<ErasureCommandSenderV1<'_>, ErasureHostErrorV1> {
-        self.refresh_inventory_if_moved()?;
-        let generation = self.ready_generation()?;
+        let generation = self.current_generation()?;
         Ok(ErasureCommandSenderV1 {
             host: self,
             generation,
@@ -3060,8 +3057,7 @@ impl ErasureExecutionHostV1 {
     /// # Errors
     /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed.
     pub fn read_sender(&mut self) -> Result<ErasureReadSenderV1<'_>, ErasureHostErrorV1> {
-        self.refresh_inventory_if_moved()?;
-        let generation = self.ready_generation()?;
+        let generation = self.current_generation()?;
         Ok(ErasureReadSenderV1 {
             host: self,
             generation,

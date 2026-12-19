@@ -15,7 +15,9 @@ use pos_core::{
     ConsentAuthority, ConsentAuthorityOriginV1, CoreError, EntityId, ErasureProtectedOperationV1,
     Hash, PublicKey,
 };
-use pos_store::owner_store_binding::OwnerStoreContextV1;
+use pos_store::owner_store_binding::{
+    OwnerStoreContextV1, ProtectedStoreFileBindingV1, QualifiedSqliteStoreV1,
+};
 use pos_store::owner_store_composition::{release_retired_roots_in, OwnerStoreRootGuardV1};
 use pos_store::owner_store_mode_lock::OwnerStoreModeLockKindV1;
 use pos_store::sqlite::owner_store_adapters::{
@@ -52,6 +54,7 @@ fn child_entry() -> TestResult {
     commit(&PathBuf::from(std::env::var(DIRECTORY)?), &role)
 }
 
+#[derive(Clone, Copy)]
 enum WriteV1 {
     Root,
     Register(u64),
@@ -69,27 +72,44 @@ fn parse(role: &str) -> Result<WriteV1, String> {
 
 fn commit(directory: &Path, role: &str) -> TestResult {
     let write = parse(role)?;
-    let composed =
-        OwnerStoreRootGuardV1::lock_lease_free(directory, MAIN, OwnerStoreModeLockKindV1::Shared)
-            .map_err(refused)?
-            .open(Arc::new(OwnerStoreContextV1::default()))
-            .map_err(refused)?;
-    let mut store = composed.store;
+    let mut store = open_store(directory)?;
+    apply(&mut store, write)?;
+    finish(store, directory)
+}
+
+fn open_store(directory: &Path) -> Result<QualifiedSqliteStoreV1, String> {
+    OwnerStoreRootGuardV1::lock_lease_free(directory, MAIN, OwnerStoreModeLockKindV1::Shared)
+        .map_err(refused)?
+        .open(Arc::new(OwnerStoreContextV1::default()))
+        .map(|composed| composed.store)
+        .map_err(refused)
+}
+
+fn write_once(
+    binding: &mut ProtectedStoreFileBindingV1<'_>,
+    write: WriteV1,
+) -> Result<(), CoreError> {
+    match write {
+        WriteV1::Root => add_owned_root_timeline(binding, EntityId::new()).map(drop),
+        WriteV1::Register(epoch) => register_owner_signing_key(
+            binding,
+            epoch,
+            Hash::from_bytes(derived::<32>(&format!("second-writer-material-{epoch}"))),
+            PublicKey::from_bytes(derived::<32>(&format!("second-writer-public-{epoch}"))),
+        )
+        .map(drop),
+    }
+}
+
+fn apply(store: &mut QualifiedSqliteStoreV1, write: WriteV1) -> TestResult {
     store
-        .guarded(|binding| -> Result<(), CoreError> {
-            match write {
-                WriteV1::Root => add_owned_root_timeline(binding, EntityId::new()).map(drop),
-                WriteV1::Register(epoch) => register_owner_signing_key(
-                    binding,
-                    epoch,
-                    Hash::from_bytes(derived::<32>(&format!("second-writer-material-{epoch}"))),
-                    PublicKey::from_bytes(derived::<32>(&format!("second-writer-public-{epoch}"))),
-                )
-                .map(drop),
-            }
-        })
+        .guarded(|binding| write_once(binding, write))
         .map_err(refused)?
         .map_err(refused)?;
+    Ok(())
+}
+
+fn finish(store: QualifiedSqliteStoreV1, directory: &Path) -> TestResult {
     store.close().map_err(refused)?;
     release_retired_roots_in(directory);
     Ok(())
