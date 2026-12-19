@@ -80,7 +80,7 @@ pub fn install_gateway_store_v1(
     if owner_store_namespace_absent_v1(directory, main)? {
         register_gateway_signer(sqlite_path, signer)?;
     }
-    Ok(install_owner_store_namespace_v1(directory, main)?)
+    install_owner_store_namespace_v1(directory, main).map_err(GatewayStoreInstallationErrorV1::from)
 }
 
 /// The epoch of the active Gateway signer, or the first epoch when none is
@@ -98,16 +98,28 @@ fn register_gateway_signer(
     sqlite_path: &str,
     signer: &SigningKeyMaterial,
 ) -> Result<(), GatewayStoreInstallationErrorV1> {
-    let mut store = SqliteStore::open(sqlite_path)?;
-    let mut registry = store
-        .load_key_registry()?
-        .unwrap_or_else(KeyRegistryStateV1::new);
-    registry.register_key(KeyRegistrationV1::new(
-        gateway_revocation_signer_identity_v1(active_signer_epoch(&registry)),
-        signer.material_digest(),
-        Some(signer.public_verification_key()),
-    ))?;
-    Ok(store.save_key_registry(&registry)?)
+    SqliteStore::open(sqlite_path)
+        .map_err(GatewayStoreInstallationErrorV1::from)
+        .and_then(|mut store| {
+            store
+                .load_key_registry()
+                .map_err(GatewayStoreInstallationErrorV1::from)
+                .and_then(|registry| {
+                    let mut registry = registry.unwrap_or_else(KeyRegistryStateV1::new);
+                    registry
+                        .register_key(KeyRegistrationV1::new(
+                            gateway_revocation_signer_identity_v1(active_signer_epoch(&registry)),
+                            signer.material_digest(),
+                            Some(signer.public_verification_key()),
+                        ))
+                        .map_err(GatewayStoreInstallationErrorV1::from)
+                        .and_then(|_| {
+                            store
+                                .save_key_registry(&registry)
+                                .map_err(GatewayStoreInstallationErrorV1::from)
+                        })
+                })
+        })
 }
 
 /// Closed failures of one `install-owner-store` command.
