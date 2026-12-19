@@ -17,7 +17,7 @@ use pos_core::{
     GatewayModeBindingPortV1, GatewayModeProfileRefV1,
 };
 use pos_store::memory::MemoryStore;
-use pos_store::owner_store_binding::OwnerStoreContextV1;
+use pos_store::owner_store_binding::{release_claimed_identity_for_test, OwnerStoreContextV1};
 use pos_store::owner_store_composition::{
     reclaim_retained_connections_for_test, release_retired_roots_in, OwnerStoreRootGuardV1,
 };
@@ -98,12 +98,22 @@ fn insert_pending_row(path: &Path) -> TestResult {
 
 struct Fixture {
     directory: tempfile::TempDir,
+    key: [u64; 2],
+}
+
+fn identity_of(path: &Path) -> TestResult<[u64; 2]> {
+    let metadata = std::fs::metadata(path)?;
+    Ok([
+        std::os::unix::fs::MetadataExt::dev(&metadata),
+        std::os::unix::fs::MetadataExt::ino(&metadata),
+    ])
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
         reclaim_retained_connections_for_test();
         release_retired_roots_in(self.directory.path());
+        release_claimed_identity_for_test(self.key);
     }
 }
 
@@ -119,7 +129,8 @@ impl Fixture {
     fn build(plant: fn(&Path) -> TestResult) -> TestResult<Self> {
         let directory = private_directory()?;
         prepared_store(directory.path(), plant)?;
-        Ok(Self { directory })
+        let key = identity_of(&directory.path().join(MAIN))?;
+        Ok(Self { directory, key })
     }
 
     fn view(&self) -> TestResult<(QualifiedHostStoreV1, Option<ConsentLeaseGenerationV1>)> {
