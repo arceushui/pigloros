@@ -332,6 +332,45 @@ mod composed {
         ok(std::fs::set_permissions(&wal, mode(0o600)));
     }
 
+    fn plant_pending_on(host: &mut ErasureExecutionHostV1, generation: ConsentLeaseGenerationV1) {
+        let request = ConsentRevocationRequestV1 {
+            timeline: TimelineId::new(),
+            subject_id: EntityId::new(),
+            grantee_id: EntityId::new(),
+            grant_seq: 1,
+        };
+        let sender = ok(host.command_sender());
+        let journal = ok(ok(sender.consent_revocation_journal()).ok_or("no journal"));
+        ok(journal.begin_intent(
+            &request,
+            generation,
+            ConsentRevocationPublishedStateV1::Active,
+            &mut |_| {},
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_recovery_closes_the_store_and_frees_the_claim() {
+        let directory = installed_directory();
+        let _release = Release(directory.path().to_owned());
+        let (mut host, generation) = composed_host(directory.path());
+        plant_pending_on(&mut host, generation);
+        let stale = ok(ConsentLeaseGenerationV1::new(generation.get() + 1).ok_or("generation"));
+        let inputs = ProfileStartupInputsV1 {
+            signer: signer(GATEWAY, 1).revocation_signer(),
+            authority: leased_consent_authority(stale),
+            authorization: authorization(),
+        };
+        let refused = start_profile_gateway(host, inputs, |authority| {
+            Ok(PluginRegistry::new().with_consent_authority(authority))
+        })
+        .await
+        .err();
+        assert!(matches!(refused, Some(ProfileStartupErrorV1::Recovery(_))));
+        let (reopened, _) = composed_host(directory.path());
+        ok(reopened.close());
+    }
+
     #[tokio::test]
     async fn a_clean_shutdown_ends_the_view_with_one_managed_close() {
         let directory = installed_directory();

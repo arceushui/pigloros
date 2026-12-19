@@ -102,6 +102,15 @@ fn unproved_refusal(refusal: Refusal) -> CoreError {
     }
 }
 
+/// A busy store may have committed the unshared append, so it is never
+/// reported as a refusal that began nothing.
+fn unshared_failure(error: CoreError) -> CoreError {
+    match error {
+        CoreError::StoreBusy => CoreError::Storage(CoreError::StoreBusy.to_string()),
+        other => other,
+    }
+}
+
 const NOTHING_WRITTEN: ConsentRevocationAppendV1 = ConsentRevocationAppendV1::Receipt(
     ConsentRevocationReceiptV1::Aborted(ConsentRevocationAbortV1::SessionResolved),
 );
@@ -190,9 +199,13 @@ impl UnsharedPort<'_> {
         self,
         outcome: Result<ConsentRevocationResolutionV1, Refusal>,
     ) -> Result<Event, CoreError> {
-        self.outcome.unwrap_or_else(|| {
-            Err(outcome.map_or_else(refusal_to_core, |_| CoreError::Storage(NO_EVENT.to_owned())))
-        })
+        self.outcome.map_or_else(
+            || {
+                Err(outcome
+                    .map_or_else(refusal_to_core, |_| CoreError::Storage(NO_EVENT.to_owned())))
+            },
+            |result| result.map_err(unshared_failure),
+        )
     }
 }
 
