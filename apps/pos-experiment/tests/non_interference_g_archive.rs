@@ -193,7 +193,7 @@ fn every_archive_coordinate_executes_or_stays_typed_non_executed_and_matches_its
     let executed = execute_every_coordinate(work.path())?;
     assert_eq!(executed.len(), 12);
     let checked_in = checked_in()?;
-    assert_eq!(checked_in.len(), 12);
+    assert_eq!(checked_in.len(), 16);
     for ((variant, mode), execution) in &executed {
         let id = case_id(*variant, *mode);
         let artifact = execution.artifact();
@@ -234,6 +234,30 @@ fn every_archive_coordinate_executes_or_stays_typed_non_executed_and_matches_its
         assert_eq!(
             case["expected_result"]["nia1_content_digest"],
             json!(name.trim_end_matches(".nia1"))
+        );
+    }
+    // The Air-Gapped NIA1 are recorded by the guest lane: each is equal, carries the Local
+    // result and is the one the matrix names.
+    for variant in VARIANTS {
+        let id = case_id(variant, ExecutionModeV1::AirGapped);
+        let (name, recorded) = checked_in
+            .get(&(variant, ExecutionModeV1::AirGapped))
+            .ok_or_else(|| format!("no checked-in NIA1 for {id}"))?;
+        let local = executed
+            .get(&(variant, ExecutionModeV1::Local))
+            .ok_or("no Local execution")?;
+        assert!(recorded.equal, "{id}");
+        assert_eq!(
+            recorded.result_digest,
+            local.artifact().result_digest,
+            "{id}"
+        );
+        let case = matrix_case(&id)?;
+        assert_eq!(case["executed"], json!(true), "{id}");
+        assert_eq!(
+            case["expected_result"]["nia1_content_digest"],
+            json!(name.trim_end_matches(".nia1")),
+            "{id}"
         );
     }
     // Three cold variants of two runs and one warm case per runner, and no

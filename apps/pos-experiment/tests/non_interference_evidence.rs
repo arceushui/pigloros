@@ -119,7 +119,7 @@ fn the_checked_in_evidence_is_verifier_accepted_and_flips_exactly_its_cases() ->
         accepted.insert(id, (hex(&address), artifact.result_digest));
     }
     let (rows, modes) = declared()?;
-    assert_eq!(modes, ["L", "R", "F"]);
+    assert_eq!(modes, ["L", "A", "R", "F"]);
     let mut expected = BTreeSet::new();
     for row in &rows {
         for variant in VARIANTS {
