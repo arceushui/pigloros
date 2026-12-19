@@ -381,6 +381,8 @@ mod composed {
         .await
         .err();
         assert!(matches!(refused, Some(ProfileStartupErrorV1::Recovery(_))));
+        reclaim_retained_connections_for_test();
+        release_retired_roots_in(directory.path());
         let (reopened, _) = composed_host(directory.path());
         ok(reopened.close());
     }
