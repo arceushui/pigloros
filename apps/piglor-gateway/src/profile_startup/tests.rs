@@ -475,6 +475,10 @@ mod composed {
     }
 
     fn phase_one_store(provision: &LocalPrincipalProvisionV1) -> tempfile::TempDir {
+        installed_store(Some(provision))
+    }
+
+    fn installed_store(phase_one: Option<&LocalPrincipalProvisionV1>) -> tempfile::TempDir {
         let directory = ok(tempfile::Builder::new().permissions(mode(0o700)).tempdir());
         let path = directory.path().join(MAIN);
         let text = ok(path.to_str().ok_or("path"));
@@ -482,10 +486,12 @@ mod composed {
             &mut ok(SqliteStore::open(text)),
             crate::mode_profile::GatewayModeProfileIdV1::Local,
         ));
-        ok(provision_on_host(&mut standard_host(text), provision));
-        ok(crate::local_principal::owner_seed::seed_owner_grants(
-            text, provision,
-        ));
+        if let Some(provision) = phase_one {
+            ok(provision_on_host(&mut standard_host(text), provision));
+            ok(crate::local_principal::owner_seed::seed_owner_grants(
+                text, provision,
+            ));
+        }
         let mut store = ok(SqliteStore::open(text));
         let mut registry = ok(store.load_key_registry()).unwrap_or_default();
         ok(registry.register_key_for_fixture(signer(GATEWAY, 1).registration()));
@@ -507,16 +513,25 @@ mod composed {
     }
 
     fn consented_chains_of(directory: &Path) -> usize {
+        recorded_of(directory).1
+    }
+
+    fn recorded_of(directory: &Path) -> (bool, usize) {
         reclaim_retained_connections_for_test();
         release_retired_roots_in(directory);
         let (mut host, _) = composed_host(directory);
         let mut sender = ok(host.command_sender());
-        let chains = ok(ok(sender.with_scheduled_admission(|ports| {
-            crate::local_principal::owner_seed::recorded_consented_chains(&*ports)
+        let recorded = ok(ok(sender.with_scheduled_admission(|ports| {
+            crate::local_principal::owner_seed::recorded_consented_chains(&*ports).and_then(
+                |chains| {
+                    crate::local_principal::load_local_principal(&*ports)
+                        .map(|principal| (principal.is_some(), chains))
+                },
+            )
         })));
         drop(sender);
         ok(host.close());
-        chains
+        recorded
     }
 
     fn leased_inputs(generation: ConsentLeaseGenerationV1) -> ProfileStartupInputsV1 {
@@ -574,5 +589,48 @@ mod composed {
             ))
         ));
         assert_eq!(consented_chains_of(directory.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn provisioning_again_with_the_same_document_changes_nothing() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = phase_one_store(&provision);
+        let _release = Release(directory.path().to_owned());
+        for _ in 0..2 {
+            let (host, generation) = composed_host(directory.path());
+            ok(provision_local_principal_under_profile(
+                host,
+                leased_inputs(generation),
+                provision.clone(),
+            )
+            .await);
+            assert_eq!(consented_chains_of(directory.path()), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_that_skipped_the_first_phase_gets_only_the_root_grant() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = installed_store(None);
+        let _release = Release(directory.path().to_owned());
+        let (host, generation) = composed_host(directory.path());
+        ok(
+            provision_local_principal_under_profile(host, leased_inputs(generation), provision)
+                .await,
+        );
+        assert_eq!(recorded_of(directory.path()), (true, 0));
+    }
+
+    #[tokio::test]
+    async fn a_refused_managed_close_is_reported() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = phase_one_store(&provision);
+        let _release = Release(directory.path().to_owned());
+        let (host, generation) = composed_host(directory.path());
+        tamper_with_the_wal(directory.path());
+        let refused =
+            provision_local_principal_under_profile(host, leased_inputs(generation), provision)
+                .await;
+        assert!(refused.is_err());
     }
 }
