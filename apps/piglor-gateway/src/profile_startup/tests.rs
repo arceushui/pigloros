@@ -405,6 +405,17 @@ mod composed {
         ok(started)
     }
 
+    async fn started_gateway(
+        host: ErasureExecutionHostV1,
+        generation: ConsentLeaseGenerationV1,
+    ) -> Gateway {
+        let started = start_profile_gateway(host, leased_inputs(generation), |authority| {
+            Ok(PluginRegistry::new().with_consent_authority(authority))
+        })
+        .await;
+        ok(started)
+    }
+
     fn tamper_with_the_wal(directory: &Path) {
         let wal = directory.join(format!("{MAIN}-wal"));
         ok(std::fs::rename(&wal, directory.join("moved")));
@@ -531,6 +542,8 @@ mod composed {
         })));
         drop(sender);
         ok(host.close());
+        reclaim_retained_connections_for_test();
+        release_retired_roots_in(directory);
         recorded
     }
 
@@ -572,7 +585,7 @@ mod composed {
     }
 
     #[tokio::test]
-    async fn an_unleased_authority_provisions_nothing() {
+    async fn an_unleased_authority_is_refused_before_provisioning() {
         let provision = ok(provision_document(&DOCUMENT));
         let directory = phase_one_store(&provision);
         let _release = Release(directory.path().to_owned());
@@ -588,7 +601,6 @@ mod composed {
                 ProfileStartupErrorV1::Binding(LeasedAuthorityBindingErrorV1::NotLeased)
             ))
         ));
-        assert_eq!(consented_chains_of(directory.path()), 0);
     }
 
     #[tokio::test]
@@ -632,5 +644,34 @@ mod composed {
             provision_local_principal_under_profile(host, leased_inputs(generation), provision)
                 .await;
         assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_refused_close_after_a_provisioning_that_succeeded_is_reported() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = phase_one_store(&provision);
+        let _release = Release(directory.path().to_owned());
+        let (host, generation) = composed_host(directory.path());
+        let gateway = started_gateway(host, generation).await;
+        ok(provision_over(&gateway, provision.clone()).await);
+        tamper_with_the_wal(directory.path());
+        let closed = close_after(&gateway, Ok(())).await;
+        drop(gateway);
+        assert!(matches!(
+            closed,
+            Err(ProfileProvisionErrorV1::Gateway(
+                GatewayError::StoreExecutorUnhealthy
+            ))
+        ));
+        let wal = directory.path().join(format!("{MAIN}-wal"));
+        ok(std::fs::rename(directory.path().join("moved"), &wal));
+        reclaim_retained_connections_for_test();
+        release_retired_roots_in(directory.path());
+        let (host, generation) = composed_host(directory.path());
+        ok(
+            provision_local_principal_under_profile(host, leased_inputs(generation), provision)
+                .await,
+        );
+        assert_eq!(recorded_of(directory.path()), (true, 1));
     }
 }

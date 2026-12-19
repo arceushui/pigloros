@@ -189,10 +189,18 @@ pub async fn provision_local_principal_under_profile(
     })
     .await?;
     let provisioned = provision_over(&gateway, provision).await;
+    let closed = close_after(&gateway, provisioned).await;
+    drop(gateway);
+    closed
+}
+
+async fn close_after(
+    gateway: &Gateway,
+    provisioned: Result<(), ProfileProvisionErrorV1>,
+) -> Result<(), ProfileProvisionErrorV1> {
     let closed = gateway
         .shutdown()
         .await
         .map_err(ProfileProvisionErrorV1::from);
-    drop(gateway);
     provisioned.and(closed)
 }
