@@ -204,10 +204,8 @@ immutable bundle manifest must declare.
 
 The Draft `matrix/execution-matrix.json` records twelve non-interference rows
 and 192 Local/Air-Gapped/Replay/Fork cases, with row-specific
-AuthEq/PublicEq/OpEq predicates. Each row currently records 12 executed cases
-for Local, Replay and Fork. Its four Air-Gapped cases remain unexecuted because
-the current harness returns `Unavailable` in that mode; they have no result
-digest or execution artifact.
+AuthEq/PublicEq/OpEq predicates. Each row records 16 executed cases: 12 for
+Local, Replay and Fork, and 4 for Air-Gapped, run under the Sandbox Provider.
 
 The checked-in NIA1 evidence covers the 24 cases of `NI-PUBLIC-006` and
 `NI-EVAL-007` in Local, Replay and Fork modes.
@@ -224,8 +222,8 @@ The checked-in NIA1 evidence covers the 24 cases of `NI-PUBLIC-006` and
 - The rows that may be flipped are declared once in
   `scripts/non_interference_executed_rows.json`, which the binder, the fixture
   verify script and the Plugin conformance checker read.
-- Air-Gapped cases remain unexecuted because the harness returns `Unavailable`
-  in that mode.
+- The Air-Gapped cases are flipped the same way; their evidence is described
+  below.
 
 The checked-in NIA1 evidence covers the 12 cases of `NI-FORK-008` in Local,
 Replay and Fork modes over the records-form Fork artifacts. Expected result digests are derived by
@@ -253,6 +251,15 @@ canonical RVA1 run-evidence archive of the G-PUB subject's export. Their expecte
 result digests are derived by `scripts/generate_non_interference_g_archive_fixtures.py`,
 which writes every archive byte with the shared ustar encoder `scripts/ustar.py`.
 Archive bytes are not checked in: each NIA1 result digest binds them.
+
+The checked-in NIA1 evidence covers all 48 Air-Gapped cases (4 variants of each of
+the 12 rows). They were produced by the `non-interference-qemu` lane, which runs
+every case as a Sandbox Provider attempt in a guest and accepts the NIA1 only
+over a verified Provider observation and an empty network transcript. They are
+signed with the same test-fixture-only executor key, and each carries the oracle's
+`result_digest` of the row's Local case, so Local and Air-Gapped share one
+authoritative expected result. They are engineering evidence from an emulated
+guest, not an attestation.
 `expected-authority/inventory.json` records eleven authority handoff slots. Its
 `expected_outcome` values are planned authority targets, not observed results.
 Every slot is `materialized`: its
