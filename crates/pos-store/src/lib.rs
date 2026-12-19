@@ -33,7 +33,7 @@
 //! | `sqlite` | ✅ on | `rusqlite` (WAL; encryption / `SQLCipher` deferred) |
 //!
 //! Disable `SQLite` entirely: `--no-default-features`
-#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 // Test-only. The shared `FAE1` fixture under `tests/support` names this crate
 // `pos_store` in both the integration tests and these unit tests; the alias

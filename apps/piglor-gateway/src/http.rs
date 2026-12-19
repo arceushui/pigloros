@@ -977,7 +977,7 @@ async fn register_prediction(
 
 impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
-        let retry_after = retry_after_seconds(&self);
+        let retry_after = retry_hint(&self);
         let stale = matches!(self, Self::Store(CoreError::ModeBindingStale));
         mark_mode_binding_stale(
             with_retry_after(ProblemV1::from(self).into_response(), retry_after),
@@ -1002,6 +1002,15 @@ fn with_retry_after(mut response: Response, retry_after: Option<u64>) -> Respons
             .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
     }
     response
+}
+
+const REVOCATION_RETRY_AFTER_SECONDS: u64 = 2;
+
+const fn retry_hint(error: &GatewayError) -> Option<u64> {
+    match error {
+        GatewayError::ConsentRevocationNotInEffect => Some(REVOCATION_RETRY_AFTER_SECONDS),
+        other => retry_after_seconds(other),
+    }
 }
 
 const fn retry_after_seconds(error: &GatewayError) -> Option<u64> {
@@ -1114,6 +1123,7 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         | GatewayError::OwnTracksOwnerKeyUnavailable
         | GatewayError::ConsentAuthority(_)
         | GatewayError::ConsentRevocationAlreadyRecorded
+        | GatewayError::ConsentRevocationNotInEffect
         | GatewayError::ActionAdmissionUnavailable
         | GatewayError::AuthorizationEvidenceUnavailable => UNAVAILABLE,
         GatewayError::Consent(_) => (Code::ConsentInvalid, StatusCode::FORBIDDEN, false),
@@ -2393,7 +2403,7 @@ osf_link = \"https://osf.io/example\"\n";
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn problem_cases() -> [(GatewayError, &'static str, bool); 18] {
+    fn problem_cases() -> [(GatewayError, &'static str, bool); 19] {
         [
             (
                 GatewayError::DependencySetExhausted,
@@ -2422,6 +2432,11 @@ osf_link = \"https://osf.io/example\"\n";
             ),
             (
                 GatewayError::ConsentRevocationAlreadyRecorded,
+                "temporarily-unavailable",
+                true,
+            ),
+            (
+                GatewayError::ConsentRevocationNotInEffect,
                 "temporarily-unavailable",
                 true,
             ),
@@ -3385,6 +3400,23 @@ osf_link = \"https://osf.io/example\"\n";
         ))
         .into_response();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn a_revocation_that_is_not_in_effect_asks_for_a_retry() {
+        use axum::response::IntoResponse;
+        let response = GatewayError::ConsentRevocationNotInEffect.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+        assert_eq!(
+            GatewayError::ConsentRevocationNotInEffect.to_string(),
+            "Revocation is not in effect; retry."
+        );
+        let quarantined =
+            GatewayError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::Quarantined)
+                .into_response();
+        assert_eq!(quarantined.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(quarantined.headers().get(header::RETRY_AFTER).is_none());
     }
 
     #[test]
