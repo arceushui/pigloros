@@ -1,8 +1,3 @@
-//! A fixture authenticator: signs synthetic ceremonies with test-only P-256 scalars.
-//!
-//! The fixture scalar is `d = 1`, whose public key is the P-256 base point. It must never be
-//! accepted outside tests.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -16,17 +11,14 @@ use sha2::{Digest, Sha256};
 
 use super::prf_item::{replace_prf, PRF_NULL};
 
-/// The test-only scalar `d = 1`.
 pub const FIXTURE_SCALAR: [u8; 32] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
 ];
 
-/// A second scalar whose signatures never verify under the fixture public key.
 pub const OTHER_SCALAR: [u8; 32] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
 ];
 
-/// The canonical COSE ES256 encoding of the public key of [`FIXTURE_SCALAR`].
 pub const FIXTURE_COSE_KEY: [u8; 77] = [
     0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20, 0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c,
     0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb,
@@ -41,10 +33,8 @@ type Scalars = ([u8; 32], [u8; 32]);
 type KeyPair = (SigningKey, SigningKey);
 
 thread_local! {
-    /// Signing is deterministic, so identical ceremonies reuse their signed payload.
     static PAYLOADS: RefCell<HashMap<String, Vec<u8>>> = RefCell::new(HashMap::new());
 
-    /// Deriving a signing key costs a scalar multiplication, so each key pair is built once.
     static KEYS: RefCell<HashMap<Scalars, KeyPair>> = RefCell::new(HashMap::new());
 }
 
@@ -78,7 +68,6 @@ fn cached(
     Ok(payload)
 }
 
-/// Encode `bytes` as unpadded base64url.
 #[must_use]
 pub fn base64url(bytes: &[u8]) -> String {
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -94,42 +83,26 @@ pub fn base64url(bytes: &[u8]) -> String {
     encoded
 }
 
-/// The backup flags a fixture authenticator reports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Backup {
-    /// Neither backup-eligible nor backed up.
     None,
-    /// Backup-eligible but not backed up.
     Eligible,
-    /// Backup-eligible and backed up.
     Synced,
 }
 
-/// What a fixture reply says, so tests can make it honest or deviant.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplyShape {
-    /// The authenticator signature counter.
     pub sign_count: u32,
-    /// The PRF `first` result, when the authenticator returns one. A Get reply without one is
-    /// encoded the way the packaged page encodes an absent PRF: as CBOR `null`.
     pub prf: Option<[u8; 32]>,
-    /// A raw CBOR item that replaces the PRF item of the encoded reply, to model a page that
-    /// reports a malformed PRF.
     pub prf_item: Option<Vec<u8>>,
-    /// The Create `prf.enabled` flag.
     pub prf_enabled: bool,
-    /// The backup flags.
     pub backup: Backup,
-    /// The user handle reported in an assertion.
     pub user_handle: Option<OwnerUserHandle>,
-    /// A credential ID that replaces the real one in the reply `rawId`.
     pub raw_id: Option<Vec<u8>>,
-    /// Sign with a key that does not match the credential.
     pub wrong_key: bool,
 }
 
 impl ReplyShape {
-    /// An honest reply with `sign_count` and `prf`.
     #[must_use]
     pub const fn honest(sign_count: u32, prf: Option<[u8; 32]>) -> Self {
         Self {
@@ -145,7 +118,6 @@ impl ReplyShape {
     }
 }
 
-/// A fixture authenticator holding one credential.
 pub struct FixtureSigner {
     key: SigningKey,
     other: SigningKey,
@@ -153,13 +125,11 @@ pub struct FixtureSigner {
     credential_id: Vec<u8>,
 }
 
-/// Replace the PRF item of an encoded reply with the raw CBOR `item`, when there is one.
 fn patch_prf(encoded: Vec<u8>, item: Option<&[u8]>) -> Vec<u8> {
     item.and_then(|item| replace_prf(&encoded, item))
         .unwrap_or(encoded)
 }
 
-/// Append a CBOR byte-string header for a length of at least 24.
 fn bstr_header(output: &mut Vec<u8>, length: usize) {
     if length < 256 {
         output.extend_from_slice(&[0x58, u8::try_from(length).unwrap_or(0)]);
@@ -171,8 +141,6 @@ fn bstr_header(output: &mut Vec<u8>, length: usize) {
 }
 
 impl FixtureSigner {
-    /// Create the authenticator for `credential_id` under the fixture scalar.
-    ///
     /// # Errors
     ///
     /// Returns `InvalidPayload` if a scalar is not a valid P-256 scalar.
@@ -180,8 +148,6 @@ impl FixtureSigner {
         Self::with_scalars(&FIXTURE_SCALAR, &OTHER_SCALAR, credential_id)
     }
 
-    /// Create an authenticator from explicit scalars.
-    ///
     /// # Errors
     ///
     /// Returns `InvalidPayload` if a scalar is not a valid P-256 scalar.
@@ -200,7 +166,6 @@ impl FixtureSigner {
         })
     }
 
-    /// The credential ID this authenticator holds.
     #[must_use]
     pub fn credential_id(&self) -> &[u8] {
         &self.credential_id
@@ -272,8 +237,6 @@ impl FixtureSigner {
         object
     }
 
-    /// Encode the `AttestationReplyV1` payload of a Create ceremony.
-    ///
     /// # Errors
     ///
     /// Returns the codec failure if a field exceeds its closed bound.
@@ -318,8 +281,6 @@ impl FixtureSigner {
         Ok(patch_prf(buffer, shape.prf_item.as_deref()))
     }
 
-    /// Encode the `AssertionReplyV1` payload of a Get ceremony.
-    ///
     /// # Errors
     ///
     /// Returns the codec failure if a field exceeds its closed bound.

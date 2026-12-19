@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Private commit/recovery stage boundaries and process-crash witnesses.
 
 #[cfg(test)]
 mod cases {

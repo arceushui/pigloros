@@ -1,5 +1,3 @@
-//! The loopback listener over real sockets, through its public seam only.
-
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -16,7 +14,6 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const OWNER_REQUEST: &[u8] = b"GET /owner.html HTTP/1.1\r\nHost: localhost:49291\r\n\
 Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\n\r\n";
 
-/// The packaged page, read from the crate's assets rather than from the listener's internals.
 const OWNER_PAGE: &[u8] = include_bytes!("../assets/owner.html");
 
 fn start(config: ListenerConfig) -> Result<LoopbackListener, pos_owner_bridge::BridgeError> {
@@ -32,8 +29,6 @@ fn exchange(address: SocketAddr, request: &[u8]) -> io::Result<Vec<u8>> {
     Ok(response)
 }
 
-/// Whether `response` is the pinned owner response: the pinned digest of head and body, and the
-/// packaged page as its body.
 fn is_the_pinned_owner_response(response: &[u8]) -> bool {
     let digest: [u8; 32] = Sha256::digest(response).into();
     digest == *ListenerConfig::adr().expected_digest() && response.ends_with(OWNER_PAGE)
@@ -117,8 +112,6 @@ Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\n\r\n",
 #[test]
 fn serves_over_ipv6_when_the_ipv6_loopback_is_held() -> TestResult {
     let listener = start(ListenerConfig::adr())?;
-    // This only exercises the IPv6 serve path on a host that has an IPv6 loopback; the held-v6
-    // path is also covered in `listener/tests.rs`.
     if let Some(v6) = listener.v6_addr() {
         assert!(is_the_pinned_owner_response(&exchange(v6, OWNER_REQUEST)?));
         assert_eq!(listener.served().count, 1);
@@ -176,8 +169,6 @@ fn a_silent_connection_is_closed_after_the_first_byte_timeout_without_a_response
     let response = exchange(listener.v4_addr(), b"")?;
     assert!(response.is_empty());
     assert_eq!(listener.received_request_count(), 0);
-    // Only the lower bound is deterministic. A loaded runner may take longer, and the client's
-    // own ten-second read timeout turns a hung listener into a failure.
     assert!(started.elapsed() >= Duration::from_millis(900));
     Ok(())
 }
@@ -249,8 +240,6 @@ fn silent_preconnect_sockets_cannot_starve_a_real_navigation() -> TestResult {
     let response = exchange(address, OWNER_REQUEST)?;
     assert!(is_the_pinned_owner_response(&response));
     assert_eq!(listener.received_request_count(), 1);
-    // The three silent sockets hold every slot until their first-byte deadline, so the real
-    // request cannot have been answered earlier. There is no upper bound: see above.
     assert!(started.elapsed() >= Duration::from_millis(900));
     assert_eq!(listener.served().count, 1);
     drop(silent);
@@ -343,8 +332,6 @@ fn a_request_written_in_two_segments_is_served() -> TestResult {
     let (first, second) = OWNER_REQUEST.split_at(20);
     stream.write_all(first)?;
     stream.flush()?;
-    // Whether the listener reads the segments apart or together, the request must be served.
-    // Reading them apart is tested deterministically against a scripted reader in the crate.
     stream.write_all(second)?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response)?;

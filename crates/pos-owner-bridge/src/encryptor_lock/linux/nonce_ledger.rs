@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Bounded ledger byte storage; no parsing, identity or reservation authority.
 
 use std::io::{self, Read as _};
 
@@ -14,21 +13,6 @@ const TEMPORARY_NAME: &str = "subject-nonce-ledger.v1.tmp";
 const MAX_LEDGER_BYTES: usize = 1_048_576;
 
 impl SubjectEncryptorLock {
-    /// Read at most 1 MiB from the existing ledger in the held test directory.
-    ///
-    /// Opens relative to the directory descriptor retained at acquisition,
-    /// without creating a missing file. The ledger receives the lock file's
-    /// ownership, exact 0600 mode, single-link, no-symlink, nonblocking exclusive
-    /// lock and post-lock path-identity checks. Its descriptor closes after the
-    /// read; the process-lifetime encryptor lock remains held, even on failure.
-    /// Retaining the directory anchors this read; it does not detect directory
-    /// replacement or prevent a second lock inode in a recreated leaf.
-    ///
-    /// These are untrusted bytes. The caller must separately validate SNL1 and
-    /// establish registry, root and store identity. This operation never writes,
-    /// initializes or repairs state, cleans temporary files, or reserves a nonce.
-    /// The remaining ADR-097/E15 owner and production activation gates apply.
-    ///
     /// # Errors
     /// Returns `Unavailable(InterfaceUnavailable)` for a missing or unsafe file,
     /// contention, an oversized file, or any I/O failure. No partial bytes, path

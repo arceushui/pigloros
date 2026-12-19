@@ -1,5 +1,3 @@
-//! The codec-error mapping.
-
 use pos_owner_bridge_codec::{OwnerBridgeCodecError, VerificationReason};
 
 use super::{protocol_from_codec, reply_error_from_codec};

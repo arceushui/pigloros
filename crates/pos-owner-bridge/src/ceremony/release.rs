@@ -1,21 +1,15 @@
-//! The bounded release CAS loop and its legal-successor rule (ADR-110 §5.7).
-
 use pos_owner_bridge_codec::ControlState;
 
 use crate::{BridgeError, OwnerWebSurface, ProtocolCode, SurfaceError};
 
-/// Which failures may be void because the page has already advanced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReleaseMode {
-    /// A timing failure: a state past `EMPTY` voids the failure instead of being overwritten.
     Timing,
-    /// Every other failure and every end of ceremony: always continue to `RELEASE_REQUESTED`.
     Terminal,
 }
 
 const UNEXPECTED_STATE: BridgeError = BridgeError::Protocol(ProtocolCode::UnexpectedState);
 
-/// Whether an honest page can move from `from` to `to` in one or more transitions.
 #[must_use]
 pub(super) const fn reachable(from: ControlState, to: ControlState) -> bool {
     use ControlState::{Empty, Failed, Ready, Received, Writing};
@@ -27,8 +21,6 @@ pub(super) const fn reachable(from: ControlState, to: ControlState) -> bool {
     }
 }
 
-/// Load and decode the reply state word. An undecodable value is `UnexpectedState`.
-///
 /// # Errors
 ///
 /// Returns the surface's classified failure, or `Protocol(UnexpectedState)` for a value
@@ -38,7 +30,6 @@ pub(super) fn read_state(surface: &dyn OwnerWebSurface) -> Result<ControlState, 
     ControlState::try_from(word).or(Err(UNEXPECTED_STATE))
 }
 
-/// One attempt of the release loop: `None` means the CAS lost and the loop continues.
 fn attempt(
     surface: &dyn OwnerWebSurface,
     previous: &mut ControlState,
@@ -70,18 +61,6 @@ fn attempt(
     }
 }
 
-/// Move the reply state to `RELEASE_REQUESTED` with a strong-CAS loop.
-///
-/// `known` is the freshest state the host has observed. Returns `Ok(None)` once the CAS won,
-/// and `Ok(Some(state))` in [`ReleaseMode::Timing`] when the page had already advanced to
-/// `state`. The first read must equal or be reachable from `known`; every re-read after a failed
-/// CAS must be strictly reachable from the previous observation.
-///
-/// The loop needs no attempt counter. The legal-successor rule orders the states
-/// (`EMPTY`, `RECEIVED`, `WRITING`, then `READY` or `FAILED`), so every further attempt moves
-/// strictly up that order and a legal sequence of reads ends within four attempts, while any
-/// other read, such as a renderer storing arbitrary values, ends the loop at once with an error.
-///
 /// # Errors
 ///
 /// Returns `Protocol(UnexpectedState)` on an illegal observation, or the surface's classified
