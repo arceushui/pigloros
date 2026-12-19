@@ -1,0 +1,737 @@
+#![cfg(target_os = "linux")]
+//! Public-interface tests for corrections, withdrawals and history publication: a report is
+//! never rewritten, and every governance record enters through the append-only history.
+
+pub mod support;
+
+use pos_conformance::conformance_publication::{
+    ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
+    ConformancePublicationStorePortV1, ConformancePublisherV1, CreateOutcomeV1, EvidenceClassV1,
+    FilesystemPublicationStoreV1, GovernancePublicationV1, LifecycleCeilingV1,
+    PublicationOutcomeV1, PublishedHistoryV1, PublishedObjectKindV1, PublishedObjectV1,
+    StoreEntryV1,
+};
+use pos_conformance::ReportAttestationErrorV1;
+use pos_conformance::{
+    ClaimLayerV1, ConformanceAffectedReportV1, ConformanceArtifactKindV1,
+    ConformanceCorrectionReasonV1, ConformanceCorrectionV1, ConformanceGovernanceErrorV1,
+    ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1, ConformanceImpactAnalysisV1,
+    ConformanceImpactEffectV1, ConformanceKeyRefusalV1, ConformancePromotionReportsV1,
+    ConformancePromotionV1, ConformanceWithdrawalReasonV1, ConformanceWithdrawalSourceKindV1,
+    ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1, ImplementationIdentityV1,
+    ProfileLifecycleV1,
+};
+use support::publication_fixture::{signer_key_id, sweep, tree_snapshot, Inputs, Sandbox};
+use support::TestResult;
+
+type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
+
+/// A publisher over a new store holding the standard report.
+fn published() -> TestResult<(Sandbox, Publisher, Inputs)> {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    inputs.publish(&mut publisher)?;
+    Ok((sandbox, publisher, inputs))
+}
+
+fn governance<S: ConformancePublicationStorePortV1>(
+    publisher: &mut ConformancePublisherV1<S>,
+    inputs: &Inputs,
+    history: &ConformanceHistoryV1,
+    records: &[&[u8]],
+) -> TestResult<Result<PublishedHistoryV1, Error>> {
+    let history = history.to_canonical_cbor()?;
+    Ok(inputs.with_bundle(|trust| {
+        publisher.publish_governance_v1(&GovernancePublicationV1 {
+            history: &history,
+            records,
+            trust: *trust,
+        })
+    }))
+}
+
+fn history_of(
+    profile: [u8; 32],
+    records: &[(Kind, [u8; 32])],
+) -> Result<ConformanceHistoryV1, ConformanceGovernanceErrorV1> {
+    records.iter().try_fold(
+        ConformanceHistoryV1::new(profile),
+        |history, (kind, digest)| history.append(*kind, *digest),
+    )
+}
+
+fn withdrawal(
+    report: [u8; 32],
+    reason: ConformanceWithdrawalReasonV1,
+    source: Option<ConformanceWithdrawalSourceV1>,
+    epoch: u64,
+    signer: [u8; 32],
+) -> ConformanceWithdrawalV1 {
+    let mut record = ConformanceWithdrawalV1 {
+        withdrawn_report_digest: report,
+        withdrawn_claim_layers: vec![ClaimLayerV1::ArtifactIntegrity],
+        reason,
+        source,
+        epoch,
+        signer_key_id: signer,
+        record_digest: [0; 32],
+    };
+    record.record_digest = record.computed_record_digest();
+    record
+}
+
+fn request_withdrawal(report: [u8; 32], epoch: u64) -> ConformanceWithdrawalV1 {
+    withdrawal(
+        report,
+        ConformanceWithdrawalReasonV1::SubmitterRequest,
+        None,
+        epoch,
+        signer_key_id(),
+    )
+}
+
+/// A correction of `old` with its impact analysis listing `affected`, bound to each other.
+fn correction(
+    old: [u8; 32],
+    affected: Vec<ConformanceAffectedReportV1>,
+) -> (ConformanceCorrectionV1, ConformanceImpactAnalysisV1) {
+    let mut correction = ConformanceCorrectionV1 {
+        corrected_artifact_kind: ConformanceArtifactKindV1::FixtureBundle,
+        old_digest: old,
+        replacement_digest: [0x77; 32],
+        impact_analysis_digest: [0; 32],
+        reason: ConformanceCorrectionReasonV1::FixtureDefect,
+        approver_ids: vec!["approver".to_owned()],
+        epoch: 1,
+        record_digest: [0; 32],
+    };
+    let mut impact = ConformanceImpactAnalysisV1 {
+        correction_subject_digest: correction.correction_subject_digest(),
+        affected_reports: affected,
+        record_digest: [0; 32],
+    };
+    impact.record_digest = impact.computed_record_digest();
+    correction.impact_analysis_digest = impact.record_digest;
+    correction.record_digest = correction.computed_record_digest();
+    (correction, impact)
+}
+
+fn promotion(
+    profile: [u8; 32],
+    from: ProfileLifecycleV1,
+    to: ProfileLifecycleV1,
+) -> ConformancePromotionV1 {
+    let identity = ImplementationIdentityV1 {
+        implementation_id: "independent".to_owned(),
+        source_digest: [10; 32],
+        build_digest: [11; 32],
+        binary_digest: [12; 32],
+        public_contract_digest: [13; 32],
+        organization_id: None,
+    };
+    let mut record = ConformancePromotionV1 {
+        profile_digest: profile,
+        from_lifecycle: from,
+        to_lifecycle: to,
+        first_reports: ConformancePromotionReportsV1 {
+            local_report_digest: [1; 32],
+            air_gapped_report_digest: [2; 32],
+        },
+        second_reports: ConformancePromotionReportsV1 {
+            local_report_digest: [3; 32],
+            air_gapped_report_digest: [4; 32],
+        },
+        first_implementation: identity.clone(),
+        second_implementation: identity,
+        shared_code_audit_digest: [8; 32],
+        waiver_conflict_snapshot_digest: [9; 32],
+        approver_ids: vec!["approver".to_owned()],
+        epoch: 1,
+        record_digest: [0; 32],
+    };
+    record.record_digest = record.computed_record_digest();
+    record
+}
+
+#[test]
+fn a_correction_with_its_withdrawal_leaves_the_report_untouched_and_flags_it() -> TestResult {
+    let (sandbox, mut publisher, inputs) = published()?;
+    let report = inputs.report.report_digest;
+    let (correction, impact) = correction(
+        inputs.report.fixture_bundle_digest,
+        vec![ConformanceAffectedReportV1 {
+            report_digest: report,
+            effect: ConformanceImpactEffectV1::Withdrawn,
+        }],
+    );
+    let withdrawn = withdrawal(
+        report,
+        ConformanceWithdrawalReasonV1::Corrected,
+        Some(ConformanceWithdrawalSourceV1 {
+            kind: ConformanceWithdrawalSourceKindV1::Correction,
+            record_digest: correction.record_digest,
+        }),
+        1,
+        signer_key_id(),
+    );
+    let history = history_of(
+        inputs.report.profile_digest,
+        &[
+            (Kind::Correction, correction.record_digest),
+            (Kind::ImpactAnalysis, impact.record_digest),
+            (Kind::Withdrawal, withdrawn.record_digest),
+        ],
+    )?;
+    let records = [
+        correction.to_canonical_cbor()?,
+        impact.to_canonical_cbor()?,
+        withdrawn.to_canonical_cbor()?,
+    ];
+    let record_refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let before = tree_snapshot(&sandbox.path("store"))?;
+    let receipt = governance(&mut publisher, &inputs, &history, &record_refs)??;
+    assert_eq!(receipt.position, 3);
+    assert_eq!(receipt.profile_digest, inputs.report.profile_digest);
+    assert_eq!(receipt.outcome, PublicationOutcomeV1::Published);
+    let after = tree_snapshot(&sandbox.path("store"))?;
+    for (path, entry) in &before {
+        if path.starts_with("objects") || path.starts_with("reports") {
+            assert_eq!(after.get(path), Some(entry), "{path} changed");
+        }
+    }
+    let verified = publisher.verify_published_report_v1(&report, inputs.pins)?;
+    assert_eq!(verified.withdrawals.len(), 1);
+    assert_eq!(verified.withdrawals[0].report, inputs.report);
+    assert_eq!(
+        verified.withdrawals[0].withdrawn_claim_layers,
+        [ClaimLayerV1::ArtifactIntegrity]
+    );
+    assert_eq!(
+        verified.withdrawals[0].withdrawal_digest,
+        withdrawn.record_digest
+    );
+    let again = governance(&mut publisher, &inputs, &history, &record_refs)??;
+    assert_eq!(again.outcome, PublicationOutcomeV1::AlreadyPublished);
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, after);
+    Ok(())
+}
+
+#[test]
+fn a_history_grows_by_appending_and_flags_every_withdrawal() -> TestResult {
+    let (_sandbox, mut publisher, inputs) = published()?;
+    let report = inputs.report.report_digest;
+    let profile = inputs.report.profile_digest;
+    let (first, second) = (request_withdrawal(report, 1), request_withdrawal(report, 2));
+    let first_history = history_of(profile, &[(Kind::Withdrawal, first.record_digest)])?;
+    let first_bytes = first.to_canonical_cbor()?;
+    let receipt = governance(&mut publisher, &inputs, &first_history, &[&first_bytes])??;
+    assert_eq!(receipt.position, 1);
+    let second_history = first_history.append(Kind::Withdrawal, second.record_digest)?;
+    let second_bytes = second.to_canonical_cbor()?;
+    let receipt = governance(&mut publisher, &inputs, &second_history, &[&second_bytes])??;
+    assert_eq!(receipt.position, 2);
+    assert_eq!(receipt.outcome, PublicationOutcomeV1::Published);
+    let verified = publisher.verify_published_report_v1(&report, inputs.pins)?;
+    assert_eq!(verified.withdrawals.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_correction_needs_its_impact_analysis_and_every_naming_report() -> TestResult {
+    let (_sandbox, mut publisher, inputs) = published()?;
+    let report = inputs.report.report_digest;
+    let old = inputs.report.fixture_bundle_digest;
+    let profile = inputs.report.profile_digest;
+
+    let (alone, _) = correction(old, Vec::new());
+    let history = history_of(profile, &[(Kind::Correction, alone.record_digest)])?;
+    let alone_bytes = alone.to_canonical_cbor()?;
+    assert_eq!(
+        governance(&mut publisher, &inputs, &history, &[&alone_bytes])?.err(),
+        Some(Error::CorrectionWithoutImpactAnalysis)
+    );
+
+    let (correction_without_report, impact_without_report) = correction(old, Vec::new());
+    let history = history_of(
+        profile,
+        &[
+            (Kind::Correction, correction_without_report.record_digest),
+            (Kind::ImpactAnalysis, impact_without_report.record_digest),
+        ],
+    )?;
+    let records = [
+        correction_without_report.to_canonical_cbor()?,
+        impact_without_report.to_canonical_cbor()?,
+    ];
+    assert_eq!(
+        governance(
+            &mut publisher,
+            &inputs,
+            &history,
+            &[&records[0], &records[1]]
+        )?
+        .err(),
+        Some(Error::Governance(
+            ConformanceGovernanceErrorV1::AffectedReportMissing
+        ))
+    );
+
+    let (correction, impact) = correction(
+        old,
+        vec![ConformanceAffectedReportV1 {
+            report_digest: report,
+            effect: ConformanceImpactEffectV1::Withdrawn,
+        }],
+    );
+    let history = history_of(
+        profile,
+        &[
+            (Kind::Correction, correction.record_digest),
+            (Kind::ImpactAnalysis, impact.record_digest),
+        ],
+    )?;
+    let records = [correction.to_canonical_cbor()?, impact.to_canonical_cbor()?];
+    assert_eq!(
+        governance(
+            &mut publisher,
+            &inputs,
+            &history,
+            &[&records[0], &records[1]]
+        )?
+        .err(),
+        Some(Error::WithdrawalMissing(report))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_withdrawal_needs_an_indexed_report_and_an_admitted_signer() -> TestResult {
+    let (_sandbox, mut publisher, inputs) = published()?;
+    let profile = inputs.report.profile_digest;
+    let unindexed = request_withdrawal([9; 32], 1);
+    let history = history_of(profile, &[(Kind::Withdrawal, unindexed.record_digest)])?;
+    let bytes = unindexed.to_canonical_cbor()?;
+    assert_eq!(
+        governance(&mut publisher, &inputs, &history, &[&bytes])?.err(),
+        Some(Error::ReportNotPublished([9; 32]))
+    );
+
+    let unadmitted = withdrawal(
+        inputs.report.report_digest,
+        ConformanceWithdrawalReasonV1::SubmitterRequest,
+        None,
+        1,
+        [3; 32],
+    );
+    let history = history_of(profile, &[(Kind::Withdrawal, unadmitted.record_digest)])?;
+    let bytes = unadmitted.to_canonical_cbor()?;
+    assert_eq!(
+        governance(&mut publisher, &inputs, &history, &[&bytes])?.err(),
+        Some(Error::WithdrawalSignerNotAdmitted(
+            ConformanceKeyRefusalV1::UnknownRoot
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_history_must_extend_the_published_one_and_bring_exactly_its_records() -> TestResult {
+    let (_sandbox, mut publisher, inputs) = published()?;
+    let report = inputs.report.report_digest;
+    let profile = inputs.report.profile_digest;
+    let withdrawals: Vec<ConformanceWithdrawalV1> = (1..=3)
+        .map(|epoch| request_withdrawal(report, epoch))
+        .collect();
+    let bytes = withdrawals
+        .iter()
+        .map(ConformanceWithdrawalV1::to_canonical_cbor)
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = history_of(profile, &[(Kind::Withdrawal, withdrawals[0].record_digest)])?;
+    governance(&mut publisher, &inputs, &first, &[&bytes[0]])??;
+
+    let fork = history_of(profile, &[(Kind::Withdrawal, withdrawals[1].record_digest)])?;
+    assert_eq!(
+        governance(&mut publisher, &inputs, &fork, &[&bytes[1]])?.err(),
+        Some(Error::Governance(
+            ConformanceGovernanceErrorV1::HistoryNotAppendOnly
+        ))
+    );
+
+    let third = first
+        .append(Kind::Withdrawal, withdrawals[1].record_digest)?
+        .append(Kind::Withdrawal, withdrawals[2].record_digest)?;
+    let mismatch = || Some(Error::HistoryRecordsMismatch);
+    assert_eq!(
+        governance(
+            &mut publisher,
+            &inputs,
+            &third,
+            &[&bytes[0], &bytes[1], &bytes[2]]
+        )?
+        .err(),
+        mismatch()
+    );
+    assert_eq!(
+        governance(&mut publisher, &inputs, &third, &[&bytes[2]])?.err(),
+        mismatch()
+    );
+    assert_eq!(
+        governance(&mut publisher, &inputs, &first, &[])?.err(),
+        mismatch()
+    );
+    Ok(())
+}
+
+/// A store whose view of the latest history is stale, as for a publisher that lost a race.
+struct StaleLatest(FilesystemPublicationStoreV1);
+
+impl ConformancePublicationStorePortV1 for StaleLatest {
+    fn read(&self, entry: &StoreEntryV1, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
+        self.0.read(entry, max_bytes)
+    }
+
+    fn create(&mut self, entry: &StoreEntryV1, bytes: &[u8]) -> Result<CreateOutcomeV1, Error> {
+        self.0.create(entry, bytes)
+    }
+
+    fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), Error> {
+        self.0.remove(entry)
+    }
+
+    fn report_digests(&self) -> Result<Vec<[u8; 32]>, Error> {
+        self.0.report_digests()
+    }
+
+    fn latest_history_position(&self, _: &[u8; 32]) -> Result<Option<u16>, Error> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_position_taken_with_other_bytes_is_a_conflict() -> TestResult {
+    let (sandbox, mut publisher, inputs) = published()?;
+    let report = inputs.report.report_digest;
+    let profile = inputs.report.profile_digest;
+    let (first, rival) = (request_withdrawal(report, 1), request_withdrawal(report, 2));
+    let first_history = history_of(profile, &[(Kind::Withdrawal, first.record_digest)])?;
+    governance(
+        &mut publisher,
+        &inputs,
+        &first_history,
+        &[&first.to_canonical_cbor()?],
+    )??;
+    let rival_history = history_of(profile, &[(Kind::Withdrawal, rival.record_digest)])?;
+    let mut racer = ConformancePublisherV1::new(StaleLatest(
+        FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?,
+    ));
+    assert_eq!(
+        governance(
+            &mut racer,
+            &inputs,
+            &rival_history,
+            &[&rival.to_canonical_cbor()?]
+        )?
+        .err(),
+        Some(Error::HistoryPositionConflict)
+    );
+    let same = governance(
+        &mut racer,
+        &inputs,
+        &first_history,
+        &[&first.to_canonical_cbor()?],
+    )??;
+    assert_eq!(same.outcome, PublicationOutcomeV1::AlreadyPublished);
+    Ok(())
+}
+
+#[test]
+fn a_profile_is_never_published_as_stable() -> TestResult {
+    let (sandbox, mut publisher, inputs) = published()?;
+    let profile = inputs.report.profile_digest;
+    let to_candidate = promotion(
+        profile,
+        ProfileLifecycleV1::Draft,
+        ProfileLifecycleV1::Candidate,
+    );
+    let to_stable = promotion(
+        profile,
+        ProfileLifecycleV1::Candidate,
+        ProfileLifecycleV1::Stable,
+    );
+    let candidate_bytes = to_candidate.to_canonical_cbor()?;
+    let stable_bytes = to_stable.to_canonical_cbor()?;
+    let both = history_of(
+        profile,
+        &[
+            (Kind::Promotion, to_candidate.record_digest),
+            (Kind::Promotion, to_stable.record_digest),
+        ],
+    )?;
+    assert_eq!(
+        governance(
+            &mut publisher,
+            &inputs,
+            &both,
+            &[&candidate_bytes, &stable_bytes]
+        )?
+        .err(),
+        Some(Error::StableLifecycleRefused)
+    );
+
+    let candidate = history_of(profile, &[(Kind::Promotion, to_candidate.record_digest)])?;
+    governance(&mut publisher, &inputs, &candidate, &[&candidate_bytes])??;
+    let verified =
+        publisher.verify_published_report_v1(&inputs.report.report_digest, inputs.pins)?;
+    assert_eq!(verified.lifecycle, ProfileLifecycleV1::Candidate);
+
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    store.create(
+        &StoreEntryV1::Record(Kind::Promotion, to_stable.record_digest),
+        &stable_bytes,
+    )?;
+    store.create(
+        &StoreEntryV1::History {
+            profile_digest: profile,
+            position: 2,
+        },
+        &both.to_canonical_cbor()?,
+    )?;
+    assert_eq!(
+        publisher
+            .verify_published_report_v1(&inputs.report.report_digest, inputs.pins)
+            .err(),
+        Some(Error::StableLifecycleRefused)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_indexed_attestation_that_is_not_a_statement_cannot_be_withdrawn() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    let garbage: &[u8] = b"not an attestation";
+    let attestation = *blake3::hash(garbage).as_bytes();
+    let report = [0x42; 32];
+    let mut index = ConformancePublicationIndexV1 {
+        report_digest: report,
+        attestation_object: attestation,
+        subject_object: [1; 32],
+        profile_digest: [2; 32],
+        fixture_bundle_object: [3; 32],
+        evaluator_object: [4; 32],
+        limitations_object: [5; 32],
+        trust_policy_objects: vec![[6; 32]],
+        trust_snapshot_object: [7; 32],
+        signer_key_id: signer_key_id(),
+        claim_layers: vec![ClaimLayerV1::ArtifactIntegrity],
+        evidence_class: EvidenceClassV1::LocalRelaxationEngineeringEvidence,
+        lifecycle_ceiling: LifecycleCeilingV1::Candidate,
+        record_digest: [0; 32],
+    };
+    index.record_digest = index.computed_record_digest();
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    store.create(
+        &StoreEntryV1::Object(PublishedObjectV1 {
+            kind: PublishedObjectKindV1::ReportAttestation,
+            name: attestation,
+        }),
+        garbage,
+    )?;
+    store.create(
+        &StoreEntryV1::ReportIndex(report),
+        &index.to_canonical_cbor()?,
+    )?;
+    let record = request_withdrawal(report, 1);
+    let history = history_of([9; 32], &[(Kind::Withdrawal, record.record_digest)])?;
+    assert_eq!(
+        governance(
+            &mut publisher,
+            &inputs,
+            &history,
+            &[&record.to_canonical_cbor()?]
+        )?
+        .err(),
+        Some(Error::Attestation(ReportAttestationErrorV1::StatementShape))
+    );
+    Ok(())
+}
+
+/// A correction of the standard report's fixture bundle with its impact analysis and withdrawal.
+fn correction_history(
+    inputs: &Inputs,
+) -> TestResult<(ConformanceHistoryV1, Vec<Vec<u8>>, [u8; 32])> {
+    let report = inputs.report.report_digest;
+    let (correction, impact) = correction(
+        inputs.report.fixture_bundle_digest,
+        vec![ConformanceAffectedReportV1 {
+            report_digest: report,
+            effect: ConformanceImpactEffectV1::Withdrawn,
+        }],
+    );
+    let withdrawn = withdrawal(
+        report,
+        ConformanceWithdrawalReasonV1::Corrected,
+        Some(ConformanceWithdrawalSourceV1 {
+            kind: ConformanceWithdrawalSourceKindV1::Correction,
+            record_digest: correction.record_digest,
+        }),
+        1,
+        signer_key_id(),
+    );
+    let history = history_of(
+        inputs.report.profile_digest,
+        &[
+            (Kind::Correction, correction.record_digest),
+            (Kind::ImpactAnalysis, impact.record_digest),
+            (Kind::Withdrawal, withdrawn.record_digest),
+        ],
+    )?;
+    let records = vec![
+        correction.to_canonical_cbor()?,
+        impact.to_canonical_cbor()?,
+        withdrawn.to_canonical_cbor()?,
+    ];
+    Ok((history, records, withdrawn.record_digest))
+}
+
+#[test]
+fn every_port_failure_while_publishing_governance_is_refused() -> TestResult {
+    let inputs = Inputs::new()?;
+    let (history, records, _) = correction_history(&inputs)?;
+    let history = history.to_canonical_cbor()?;
+    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let digest = inputs.report.report_digest;
+    sweep(
+        |_, publisher| {
+            inputs.publish(publisher)?;
+            Ok(())
+        },
+        |publisher| {
+            for _ in 0..2 {
+                inputs.with_bundle(|trust| {
+                    publisher.publish_governance_v1(&GovernancePublicationV1 {
+                        history: &history,
+                        records: &refs,
+                        trust: *trust,
+                    })
+                })?;
+            }
+            publisher.verify_published_report_v1(&digest, inputs.pins)?;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn governance_with_untrusted_pins_or_bad_bytes_is_refused() -> TestResult {
+    let (_sandbox, mut publisher, mut inputs) = published()?;
+    let (history, records, _) = correction_history(&inputs)?;
+    let history_bytes = history.to_canonical_cbor()?;
+    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let mut publish = |inputs: &Inputs, history: &[u8], records: &[&[u8]]| {
+        inputs.with_bundle(|trust| {
+            publisher
+                .publish_governance_v1(&GovernancePublicationV1 {
+                    history,
+                    records,
+                    trust: *trust,
+                })
+                .err()
+        })
+    };
+    assert_eq!(
+        publish(&inputs, b"not a history", &refs),
+        Some(Error::Governance(
+            ConformanceGovernanceErrorV1::InvalidEncoding
+        ))
+    );
+    let other = withdrawal(
+        inputs.report.report_digest,
+        ConformanceWithdrawalReasonV1::SubmitterRequest,
+        None,
+        9,
+        signer_key_id(),
+    );
+    let swapped = [
+        records[0].as_slice(),
+        records[1].as_slice(),
+        &other.to_canonical_cbor()?,
+    ];
+    assert!(matches!(
+        publish(&inputs, &history_bytes, &swapped),
+        Some(Error::Governance(_))
+    ));
+    inputs.pins.operator_public_key = [1; 32];
+    assert!(matches!(
+        publish(&inputs, &history_bytes, &refs),
+        Some(Error::TrustBundle(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_withdrawal_through_an_index_of_another_report_is_refused() -> TestResult {
+    let (sandbox, mut publisher, inputs) = published()?;
+    let report = inputs.report.report_digest;
+    let fake = [0x43; 32];
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let stored = store
+        .read(&StoreEntryV1::ReportIndex(report), 1 << 20)?
+        .ok_or("no index")?;
+    let mut index = ConformancePublicationIndexV1::from_canonical_cbor(&stored)?;
+    index.report_digest = fake;
+    index.record_digest = index.computed_record_digest();
+    store.create(
+        &StoreEntryV1::ReportIndex(fake),
+        &index.to_canonical_cbor()?,
+    )?;
+    let record = request_withdrawal(fake, 1);
+    let history = history_of(
+        inputs.report.profile_digest,
+        &[(Kind::Withdrawal, record.record_digest)],
+    )?;
+    assert_eq!(
+        governance(
+            &mut publisher,
+            &inputs,
+            &history,
+            &[&record.to_canonical_cbor()?]
+        )?
+        .err(),
+        Some(Error::Governance(
+            ConformanceGovernanceErrorV1::ReportMismatch
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stored_history_whose_record_does_not_replay_fails_verification() -> TestResult {
+    let (sandbox, publisher, inputs) = published()?;
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let record = request_withdrawal(inputs.report.report_digest, 1);
+    let history = history_of(
+        inputs.report.profile_digest,
+        &[(Kind::Withdrawal, record.record_digest)],
+    )?;
+    store.create(
+        &StoreEntryV1::Record(Kind::Withdrawal, record.record_digest),
+        b"other bytes",
+    )?;
+    store.create(
+        &StoreEntryV1::History {
+            profile_digest: inputs.report.profile_digest,
+            position: 1,
+        },
+        &history.to_canonical_cbor()?,
+    )?;
+    assert!(matches!(
+        publisher
+            .verify_published_report_v1(&inputs.report.report_digest, inputs.pins)
+            .err(),
+        Some(Error::Governance(_))
+    ));
+    Ok(())
+}

@@ -15,8 +15,8 @@
 //! the in-repo validator; release tooling enforces it at the first release (G5, #1240).
 
 use crate::{
-    ConformanceArtifactKindV1, ConformanceGovernanceErrorV1 as Error, GovernanceEncoder,
-    GovernanceRecordV1,
+    calendar_date, days_in_month, ConformanceArtifactKindV1, ConformanceGovernanceErrorV1 as Error,
+    GovernanceEncoder, GovernanceRecordV1,
 };
 use ciborium::value::Value;
 
@@ -182,33 +182,4 @@ fn removal_bounds(retirement_date: &str, last_stable_major: u64) -> Result<(Stri
         format!("{removal_year:04}-{month:02}-{removal_day:02}"),
         removal_major,
     ))
-}
-
-/// `(year, month, day)` of an exact `YYYY-MM-DD` Gregorian date in years 0001-9999.
-fn calendar_date(value: &str) -> Option<(u32, u32, u32)> {
-    let number = |start: usize, end: usize| {
-        value
-            .get(start..end)
-            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|digits| digits.parse::<u32>().ok())
-    };
-    let separated =
-        value.len() == 10 && value.get(4..5) == Some("-") && value.get(7..8) == Some("-");
-    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
-    (separated
-        && year >= 1
-        && (1..=12).contains(&month)
-        && (1..=days_in_month(year, month)).contains(&day))
-    .then_some((year, month, day))
-}
-
-const fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
-            29
-        }
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
 }

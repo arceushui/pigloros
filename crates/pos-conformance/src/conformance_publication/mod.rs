@@ -1,0 +1,926 @@
+//! The immutable publication store of signed conformance reports.
+//!
+//! A store holds content-addressed objects, one index entry per report (CPI1, the commit point
+//! of a report), governance records, one CHS1 history per profile and CRM1 removal tombstones.
+//! Nothing is rewritten: a correction or withdrawal is a new record, and the only way to delete
+//! anything is [`ConformancePublisherV1::remove_retired_v1`], which first checks the CRT1
+//! retention bounds. Every report is Local-relaxation engineering evidence, at most Candidate,
+//! and never organizationally independent. Publication and verification work from bytes only;
+//! nothing here uses the network. A store has one writer at a time: publication and removal
+//! check and then act, so concurrent writers must be serialised by the caller.
+
+mod filesystem;
+mod index;
+mod removal;
+mod verify;
+
+use crate::atomic_tree_publication::AtomicPublicationErrorV1;
+use crate::ConformanceWithdrawnReportV1;
+use crate::{
+    verify_report_attestation_v1, ClaimLayerV1, ConformanceArtifactKindV1, ConformanceCorrectionV1,
+    ConformanceGovernanceErrorV1, ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1,
+    ConformanceImpactAnalysisV1, ConformanceImpactEffectV1, ConformanceKeyRefusalV1,
+    ConformanceProfileV1, ConformanceReportV1, ConformanceTrustAdmissionErrorV1,
+    ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1, ConformanceTrustAnchorV1,
+    ConformanceTrustRoleV1, ConformanceWithdrawalReasonV1, ConformanceWithdrawalSourceKindV1,
+    ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1, ProfileLifecycleV1,
+    ReportAttestationArtifactsV1, ReportAttestationErrorV1, VerifiedReportAttestationV1,
+    MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
+    MAX_REPORT_ATTESTATION_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use pos_crypto::dsse::DsseEnvelopeV1;
+use std::collections::BTreeSet;
+
+pub use filesystem::FilesystemPublicationStoreV1;
+pub use index::{
+    ConformancePublicationIndexV1, EvidenceClassV1, LifecycleCeilingV1,
+    CONFORMANCE_PUBLICATION_INDEX_MAGIC_V1,
+};
+pub use removal::{ConformanceRemovalV1, CONFORMANCE_REMOVAL_MAGIC_V1};
+
+/// The content of the `STORE` file that marks a directory as a publication store.
+pub const CONFORMANCE_PUBLICATION_STORE_MARKER_V1: &[u8] =
+    b"PiglorOS.ConformancePublicationStore.v1\n";
+/// The largest published object (1 GiB, inclusive), except for the bounded kinds below it.
+pub const MAX_PUBLISHED_OBJECT_BYTES_V1: usize = 1 << 30;
+/// The most CTP1 policies of one report's trust chain.
+pub const MAX_PUBLISHED_TRUST_POLICIES_V1: usize = 64;
+
+/// The kind of a content-addressed object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum PublishedObjectKindV1 {
+    /// A report attestation envelope, named by the BLAKE3 digest of its bytes.
+    ReportAttestation,
+    /// The subject artifact, named by its BLAKE3 digest.
+    SubjectArtifact,
+    /// A CPF1 profile, named by its profile digest.
+    Profile,
+    /// A CFB1 fixture bundle, named by its BLAKE3 digest.
+    FixtureBundle,
+    /// An evaluator binary, named by its BLAKE3 digest.
+    EvaluatorBinary,
+    /// A limitations text, named by its BLAKE3 digest.
+    Limitations,
+    /// A CTP1 trust policy, named by the BLAKE3 digest of its bytes.
+    TrustPolicy,
+    /// A TPS1 trust policy snapshot, named by the BLAKE3 digest of its bytes.
+    TrustSnapshot,
+}
+
+impl PublishedObjectKindV1 {
+    /// The artifact kind of a removable object kind.
+    pub(crate) const fn removal_kind(self) -> Option<ConformanceArtifactKindV1> {
+        match self {
+            Self::Profile => Some(ConformanceArtifactKindV1::ConformanceProfile),
+            Self::FixtureBundle => Some(ConformanceArtifactKindV1::FixtureBundle),
+            Self::EvaluatorBinary => Some(ConformanceArtifactKindV1::EvaluatorBinary),
+            _ => None,
+        }
+    }
+}
+
+/// One content-addressed object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct PublishedObjectV1 {
+    pub kind: PublishedObjectKindV1,
+    pub name: [u8; 32],
+}
+
+/// One addressable entry of a store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreEntryV1 {
+    /// A content-addressed object.
+    Object(PublishedObjectV1),
+    /// A governance record, by kind and record digest.
+    Record(Kind, [u8; 32]),
+    /// The CPI1 index entry of a report, by CNR1 report digest.
+    ReportIndex([u8; 32]),
+    /// The CHS1 history of a profile with exactly `position` entries.
+    History {
+        profile_digest: [u8; 32],
+        position: u16,
+    },
+    /// The CRM1 tombstone of a removed artifact.
+    Removal {
+        artifact_kind: ConformanceArtifactKindV1,
+        artifact_digest: [u8; 32],
+    },
+}
+
+/// Whether `create` wrote the entry or found it already present.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreateOutcomeV1 {
+    Created,
+    AlreadyExists,
+}
+
+/// The storage a publisher runs over.
+pub trait ConformancePublicationStorePortV1 {
+    /// The bytes of `entry`, or `None` when it does not exist.
+    ///
+    /// # Errors
+    /// Returns `UnsafeEntry` for a non-regular entry or a link in a directory component,
+    /// `InputTooLarge` for more than `max_bytes`, and `StoreRead` when the store cannot be read,
+    /// which includes a link in the last component on Linux.
+    fn read(
+        &self,
+        entry: &StoreEntryV1,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, ConformancePublicationErrorV1>;
+
+    /// Atomically create `entry`; an existing entry is left untouched.
+    ///
+    /// # Errors
+    /// Returns the refusal of the store writer.
+    fn create(
+        &mut self,
+        entry: &StoreEntryV1,
+        bytes: &[u8],
+    ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1>;
+
+    /// Delete an object or a report index. Every other entry is permanent.
+    ///
+    /// # Errors
+    /// Returns `RemovalForbidden` for a permanent entry and `ObjectMissing` for an absent one.
+    fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), ConformancePublicationErrorV1>;
+
+    /// The CNR1 digests of every indexed report, ascending.
+    ///
+    /// # Errors
+    /// Returns `StoreRead` or `UnsafeEntry` when the store cannot be listed.
+    fn report_digests(&self) -> Result<Vec<[u8; 32]>, ConformancePublicationErrorV1>;
+
+    /// The most entries of any stored history of the profile.
+    ///
+    /// # Errors
+    /// Returns `StoreRead` or `UnsafeEntry` when the store cannot be listed.
+    fn latest_history_position(
+        &self,
+        profile_digest: &[u8; 32],
+    ) -> Result<Option<u16>, ConformancePublicationErrorV1>;
+}
+
+/// Why a publication, verification or removal was refused.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ConformancePublicationErrorV1 {
+    #[error("the store writer refused: {0}")]
+    Writer(AtomicPublicationErrorV1),
+    #[error("a store entry could not be read")]
+    StoreRead,
+    #[error("the directory is not a conformance publication store")]
+    NotAStore,
+    #[error("a store entry is a symbolic link or not a regular file")]
+    UnsafeEntry,
+    #[error("an input or stored entry exceeds its size bound")]
+    InputTooLarge,
+    #[error("the trust bundle is invalid: {0}")]
+    TrustBundle(ConformanceTrustAdmissionErrorV1),
+    #[error("the report attestation is refused: {0}")]
+    Attestation(ReportAttestationErrorV1),
+    #[error("a report index entry is invalid: {0}")]
+    IndexInvalid(ConformanceGovernanceErrorV1),
+    #[error("a governance record is refused: {0}")]
+    Governance(ConformanceGovernanceErrorV1),
+    #[error("the report claims organizational independence")]
+    OrganizationalIndependenceClaimed,
+    #[error("the limitations text is not the one the report commits to")]
+    LimitationsMismatch,
+    #[error("the limitations text lacks the Local-relaxation label of the {0:?} layer")]
+    LocalRelaxationLabelMissing(ClaimLayerV1),
+    #[error("a profile cannot be published as Stable")]
+    StableLifecycleRefused,
+    #[error("a different entry already exists: {0:?}")]
+    DigestConflict(StoreEntryV1),
+    #[error("a store entry is missing: {0:?}")]
+    ObjectMissing(StoreEntryV1),
+    #[error("a stored object does not match its name: {0:?}")]
+    ObjectDigestMismatch(StoreEntryV1),
+    #[error("an object was removed: {0:?}")]
+    ObjectRemoved(PublishedObjectV1),
+    #[error("the report was removed: {0:?}")]
+    ReportRemoved([u8; 32]),
+    #[error("no report with this digest is published: {0:?}")]
+    ReportNotPublished([u8; 32]),
+    #[error("the report index entry does not match the report")]
+    IndexMismatch,
+    #[error("the supplied records are not the records the history adds")]
+    HistoryRecordsMismatch,
+    #[error("another history already holds this position")]
+    HistoryPositionConflict,
+    #[error("a correction was supplied without its impact analysis")]
+    CorrectionWithoutImpactAnalysis,
+    #[error("a withdrawn report has no withdrawal: {0:?}")]
+    WithdrawalMissing([u8; 32]),
+    #[error("the withdrawal signer is not admitted: {0:?}")]
+    WithdrawalSignerNotAdmitted(ConformanceKeyRefusalV1),
+    #[error("the retention record is not named by the latest history of the profile")]
+    RetentionRecordNotPublished,
+    #[error("artifacts of this kind are not stored: {0:?}")]
+    NotStoredKind(ConformanceArtifactKindV1),
+    #[error("a published report still names the object: {0:?}")]
+    StillReferenced([u8; 32]),
+    #[error("this store entry can never be removed")]
+    RemovalForbidden,
+}
+
+/// The caller-pinned inputs of CTP1 trust: the operator key, the anti-rollback anchor and the
+/// trusted UTC second.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConformanceTrustPinsV1 {
+    pub operator_public_key: [u8; 32],
+    pub anchor: ConformanceTrustAnchorV1,
+    pub trusted_utc_second: i64,
+}
+
+/// A CTP1 chain (oldest first), the TPS1 snapshot its current policy extends and the pins.
+#[derive(Clone, Copy, Debug)]
+pub struct ConformanceTrustBundleV1<'a> {
+    pub policy_chain: &'a [&'a [u8]],
+    pub trust_policy_snapshot: &'a [u8],
+    pub pins: ConformanceTrustPinsV1,
+}
+
+/// The exact bytes of one report publication.
+#[derive(Clone, Copy, Debug)]
+pub struct ReportPublicationV1<'a> {
+    pub envelope: &'a [u8],
+    pub artifacts: ReportAttestationArtifactsV1<'a>,
+    pub limitations: &'a [u8],
+    pub trust: ConformanceTrustBundleV1<'a>,
+}
+
+/// Whether a publication wrote new entries or every entry was already published.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublicationOutcomeV1 {
+    Published,
+    AlreadyPublished,
+}
+
+/// A published report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublishedReportV1 {
+    pub report_digest: [u8; 32],
+    /// The CPI1 record digest.
+    pub index_digest: [u8; 32],
+    pub outcome: PublicationOutcomeV1,
+}
+
+/// A CHS1 history and the governance records it adds to the published history.
+#[derive(Clone, Copy, Debug)]
+pub struct GovernancePublicationV1<'a> {
+    pub history: &'a [u8],
+    /// The records of the last `records.len()` entries of `history`, in order.
+    pub records: &'a [&'a [u8]],
+    /// The trust that admits the signer of every withdrawal.
+    pub trust: ConformanceTrustBundleV1<'a>,
+}
+
+/// A published history position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublishedHistoryV1 {
+    pub profile_digest: [u8; 32],
+    /// The entry count of the history.
+    pub position: u16,
+    pub outcome: PublicationOutcomeV1,
+}
+
+/// A request to remove a retired artifact under a published CRT1 record.
+#[derive(Clone, Copy, Debug)]
+pub struct RemovalRequestV1<'a> {
+    pub retention_record_digest: [u8; 32],
+    pub profile_digest: [u8; 32],
+    /// The UTC calendar date `YYYY-MM-DD` of the removal.
+    pub today: &'a str,
+    pub current_stable_major: u64,
+}
+
+/// A report verified from published bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedPublishedReportV1 {
+    pub attestation: VerifiedReportAttestationV1,
+    pub index: ConformancePublicationIndexV1,
+    /// The lifecycle the latest history of the profile replays to.
+    pub lifecycle: ProfileLifecycleV1,
+    /// The withdrawals of the latest history that name this report.
+    pub withdrawals: Vec<ConformanceWithdrawnReportV1>,
+}
+
+/// Publishes to, verifies from and removes from a store.
+#[derive(Debug)]
+pub struct ConformancePublisherV1<S> {
+    store: S,
+}
+
+impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
+    /// A publisher over `store`.
+    #[must_use]
+    pub const fn new(store: S) -> Self {
+        Self { store }
+    }
+
+    /// Verify a signed report fully, then publish its objects and last its index entry.
+    ///
+    /// # Errors
+    /// Returns the first refusal: a size bound, the trust bundle, the attestation, a label
+    /// rule, a removed object or report, or a conflicting entry already in the store.
+    pub fn publish_report_v1(
+        &mut self,
+        input: &ReportPublicationV1<'_>,
+    ) -> Result<PublishedReportV1, ConformancePublicationErrorV1> {
+        if !within_bounds(input) {
+            return Err(ConformancePublicationErrorV1::InputTooLarge);
+        }
+        let admission = admission(&input.trust)?;
+        let verified = verify_report_attestation_v1(input.envelope, &admission, input.artifacts)
+            .map_err(ConformancePublicationErrorV1::Attestation)?;
+        let report = verified.report();
+        check_labels(report, input.limitations)?;
+        let mut index = ConformancePublicationIndexV1 {
+            report_digest: report.report_digest,
+            attestation_object: *blake3::hash(input.envelope).as_bytes(),
+            subject_object: report.subject_artifact_digest,
+            profile_digest: report.profile_digest,
+            fixture_bundle_object: report.fixture_bundle_digest,
+            evaluator_object: report.evaluator_binary_digest,
+            limitations_object: report.limitations_digest,
+            trust_policy_objects: input
+                .trust
+                .policy_chain
+                .iter()
+                .map(|policy| *blake3::hash(policy).as_bytes())
+                .collect(),
+            trust_snapshot_object: *blake3::hash(input.trust.trust_policy_snapshot).as_bytes(),
+            signer_key_id: *verified.key_id(),
+            claim_layers: claim_layers(report),
+            evidence_class: EvidenceClassV1::LocalRelaxationEngineeringEvidence,
+            lifecycle_ceiling: LifecycleCeilingV1::Candidate,
+            record_digest: [0; 32],
+        };
+        index.record_digest = index.computed_record_digest();
+        let index_bytes = index
+            .to_canonical_cbor()
+            .map_err(ConformancePublicationErrorV1::IndexInvalid)?;
+        self.ensure_report_not_removed(&index.report_digest)?;
+        let existing = self.store.read(
+            &StoreEntryV1::ReportIndex(index.report_digest),
+            MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
+        )?;
+        if existing.is_some_and(|stored| stored != index_bytes) {
+            return Err(ConformancePublicationErrorV1::DigestConflict(
+                StoreEntryV1::ReportIndex(index.report_digest),
+            ));
+        }
+        let artifacts = input.artifacts;
+        let bytes = [
+            input.envelope,
+            artifacts.subject_artifact,
+            artifacts.profile_cpf1,
+            artifacts.fixture_bundle,
+            artifacts.evaluator_binary,
+            input.limitations,
+        ]
+        .into_iter()
+        .chain(input.trust.policy_chain.iter().copied())
+        .chain([input.trust.trust_policy_snapshot]);
+        let objects = index.objects();
+        for object in &objects {
+            self.ensure_not_removed(*object)?;
+        }
+        for (object, bytes) in objects.into_iter().zip(bytes) {
+            self.put(StoreEntryV1::Object(object), bytes)?;
+        }
+        let outcome = self.put(StoreEntryV1::ReportIndex(index.report_digest), &index_bytes)?;
+        Ok(PublishedReportV1 {
+            report_digest: index.report_digest,
+            index_digest: index.record_digest,
+            outcome: match outcome {
+                CreateOutcomeV1::Created => PublicationOutcomeV1::Published,
+                CreateOutcomeV1::AlreadyExists => PublicationOutcomeV1::AlreadyPublished,
+            },
+        })
+    }
+
+    /// Publish a history position and the records it adds, in append-only order.
+    ///
+    /// # Errors
+    /// Returns the first refusal: the trust bundle, a record or history rule, a missing
+    /// impact analysis or withdrawal, an unpublished or unadmitted withdrawal, a Stable
+    /// lifecycle, or another history already at the position.
+    pub fn publish_governance_v1(
+        &mut self,
+        input: &GovernancePublicationV1<'_>,
+    ) -> Result<PublishedHistoryV1, ConformancePublicationErrorV1> {
+        let admission = admission(&input.trust)?;
+        let history = ConformanceHistoryV1::from_canonical_cbor(input.history)
+            .map_err(ConformancePublicationErrorV1::Governance)?;
+        let published_len = history.entries.len();
+        let count = input.records.len();
+        if count == 0 || count > published_len {
+            return Err(ConformancePublicationErrorV1::HistoryRecordsMismatch);
+        }
+        let base_len = published_len - count;
+        let latest = self.latest_history(&history.profile_digest)?;
+        let latest_len = latest.as_ref().map_or(0, |latest| latest.entries.len());
+        if let Some(latest) = &latest {
+            history
+                .extends(&latest.head_digest())
+                .map_err(ConformancePublicationErrorV1::Governance)?;
+        }
+        if latest_len != base_len && latest_len != published_len {
+            return Err(ConformancePublicationErrorV1::HistoryRecordsMismatch);
+        }
+        let mut records = self.stored_records(&history.entries[..base_len])?;
+        records.extend(input.records.iter().copied().map(<[u8]>::to_vec));
+        let record_refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let state = history
+            .replay(&record_refs)
+            .map_err(ConformancePublicationErrorV1::Governance)?;
+        if state.lifecycle() == ProfileLifecycleV1::Stable {
+            return Err(ConformancePublicationErrorV1::StableLifecycleRefused);
+        }
+        let added: Vec<(Kind, &[u8])> = history.entries[base_len..]
+            .iter()
+            .map(|entry| entry.record_kind)
+            .zip(input.records.iter().copied())
+            .collect();
+        self.check_corrections(&added)?;
+        self.check_withdrawals(&added, &admission)?;
+        for (entry, bytes) in history.entries[base_len..].iter().zip(input.records) {
+            self.put(
+                StoreEntryV1::Record(entry.record_kind, entry.record_digest),
+                bytes,
+            )?;
+        }
+        let position = u16::try_from(published_len)
+            .or(Err(ConformancePublicationErrorV1::HistoryRecordsMismatch))?;
+        let entry = StoreEntryV1::History {
+            profile_digest: history.profile_digest,
+            position,
+        };
+        let outcome = match self.store.create(&entry, input.history)? {
+            CreateOutcomeV1::Created => PublicationOutcomeV1::Published,
+            CreateOutcomeV1::AlreadyExists => {
+                let stored = self
+                    .store
+                    .read(&entry, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?;
+                if stored.as_deref() == Some(input.history) {
+                    PublicationOutcomeV1::AlreadyPublished
+                } else {
+                    return Err(ConformancePublicationErrorV1::HistoryPositionConflict);
+                }
+            }
+        };
+        Ok(PublishedHistoryV1 {
+            profile_digest: history.profile_digest,
+            position,
+            outcome,
+        })
+    }
+
+    fn check_corrections(
+        &self,
+        added: &[(Kind, &[u8])],
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        let corrections = decode_added(
+            added,
+            Kind::Correction,
+            ConformanceCorrectionV1::from_canonical_cbor,
+        );
+        let impacts = decode_added(
+            added,
+            Kind::ImpactAnalysis,
+            ConformanceImpactAnalysisV1::from_canonical_cbor,
+        );
+        let withdrawals = decode_added(
+            added,
+            Kind::Withdrawal,
+            ConformanceWithdrawalV1::from_canonical_cbor,
+        );
+        for correction in &corrections {
+            let impact = impacts
+                .iter()
+                .find(|impact| impact.record_digest == correction.impact_analysis_digest)
+                .ok_or(ConformancePublicationErrorV1::CorrectionWithoutImpactAnalysis)?;
+            impact
+                .validate_for(correction, &self.reports_naming(&correction.old_digest)?)
+                .map_err(ConformancePublicationErrorV1::Governance)?;
+            let source = ConformanceWithdrawalSourceV1 {
+                kind: ConformanceWithdrawalSourceKindV1::Correction,
+                record_digest: correction.record_digest,
+            };
+            for affected in impact
+                .affected_reports
+                .iter()
+                .filter(|affected| affected.effect == ConformanceImpactEffectV1::Withdrawn)
+            {
+                if !withdrawals.iter().any(|withdrawal| {
+                    withdrawal.withdrawn_report_digest == affected.report_digest
+                        && withdrawal.reason == ConformanceWithdrawalReasonV1::Corrected
+                        && withdrawal.source == Some(source)
+                }) {
+                    return Err(ConformancePublicationErrorV1::WithdrawalMissing(
+                        affected.report_digest,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_withdrawals(
+        &self,
+        added: &[(Kind, &[u8])],
+        admission: &ConformanceTrustAdmissionV1,
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        let withdrawals = decode_added(
+            added,
+            Kind::Withdrawal,
+            ConformanceWithdrawalV1::from_canonical_cbor,
+        );
+        for withdrawal in &withdrawals {
+            let index = self.require_index(&withdrawal.withdrawn_report_digest)?;
+            withdrawal
+                .flag(&self.report_cnr1(&index)?)
+                .map_err(ConformancePublicationErrorV1::Governance)?;
+            admission
+                .admit_key(
+                    ConformanceTrustRoleV1::ReportSigning,
+                    &withdrawal.signer_key_id,
+                )
+                .map_err(ConformancePublicationErrorV1::WithdrawalSignerNotAdmitted)?;
+        }
+        Ok(())
+    }
+
+    /// The digests of every indexed report whose CNR1 contains `digest`.
+    fn reports_naming(
+        &self,
+        digest: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, ConformancePublicationErrorV1> {
+        let mut naming = Vec::new();
+        for report in self.store.report_digests()? {
+            let cnr1 = self.report_cnr1(&self.require_index(&report)?)?;
+            let names = cnr1.windows(32).any(|window| window == digest.as_slice());
+            naming.extend(names.then_some(report));
+        }
+        Ok(naming)
+    }
+
+    /// The exact CNR1 bytes embedded in the stored attestation of a report.
+    fn report_cnr1(
+        &self,
+        index: &ConformancePublicationIndexV1,
+    ) -> Result<Vec<u8>, ConformancePublicationErrorV1> {
+        let envelope = self.read_object(
+            PublishedObjectV1 {
+                kind: PublishedObjectKindV1::ReportAttestation,
+                name: index.attestation_object,
+            },
+            MAX_REPORT_ATTESTATION_BYTES_V1,
+        )?;
+        DsseEnvelopeV1::from_canonical_json(&envelope, MAX_REPORT_ATTESTATION_BYTES_V1)
+            .ok()
+            .and_then(|envelope| {
+                serde_json::from_slice::<serde_json::Value>(envelope.payload()).ok()
+            })
+            .and_then(|statement| {
+                statement
+                    .pointer("/predicate/report_cnr1")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|encoded| STANDARD.decode(encoded).ok())
+            })
+            .ok_or(ConformancePublicationErrorV1::Attestation(
+                ReportAttestationErrorV1::StatementShape,
+            ))
+    }
+
+    /// Create `entry`, accepting an existing entry only when its bytes are identical.
+    fn put(
+        &mut self,
+        entry: StoreEntryV1,
+        bytes: &[u8],
+    ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
+        let outcome = self.store.create(&entry, bytes)?;
+        if outcome == CreateOutcomeV1::AlreadyExists
+            && self
+                .store
+                .read(&entry, MAX_PUBLISHED_OBJECT_BYTES_V1)?
+                .as_deref()
+                != Some(bytes)
+        {
+            return Err(ConformancePublicationErrorV1::DigestConflict(entry));
+        }
+        Ok(outcome)
+    }
+
+    fn read_required(
+        &self,
+        entry: &StoreEntryV1,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ConformancePublicationErrorV1> {
+        self.store
+            .read(entry, max_bytes)?
+            .ok_or(ConformancePublicationErrorV1::ObjectMissing(*entry))
+    }
+
+    /// An object's bytes, checked against its name and the removal tombstones.
+    fn read_object(
+        &self,
+        object: PublishedObjectV1,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ConformancePublicationErrorV1> {
+        self.ensure_not_removed(object)?;
+        let entry = StoreEntryV1::Object(object);
+        let bytes = self.read_required(&entry, max_bytes)?;
+        let digest = match object.kind {
+            PublishedObjectKindV1::Profile => ConformanceProfileV1::from_canonical_cbor(&bytes)
+                .ok()
+                .map(|profile| profile.profile_digest),
+            _ => Some(*blake3::hash(&bytes).as_bytes()),
+        };
+        if digest == Some(object.name) {
+            Ok(bytes)
+        } else {
+            Err(ConformancePublicationErrorV1::ObjectDigestMismatch(entry))
+        }
+    }
+
+    fn ensure_not_removed(
+        &self,
+        object: PublishedObjectV1,
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        let Some(artifact_kind) = object.kind.removal_kind() else {
+            return Ok(());
+        };
+        let tombstone = StoreEntryV1::Removal {
+            artifact_kind,
+            artifact_digest: object.name,
+        };
+        if self
+            .store
+            .read(&tombstone, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
+            .is_some()
+        {
+            Err(ConformancePublicationErrorV1::ObjectRemoved(object))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn ensure_report_not_removed(
+        &self,
+        report_digest: &[u8; 32],
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        let tombstone = StoreEntryV1::Removal {
+            artifact_kind: ConformanceArtifactKindV1::Report,
+            artifact_digest: *report_digest,
+        };
+        if self
+            .store
+            .read(&tombstone, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
+            .is_some()
+        {
+            Err(ConformancePublicationErrorV1::ReportRemoved(*report_digest))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The CPI1 entry of a report, or `None` when it is not indexed.
+    fn read_index(
+        &self,
+        report_digest: &[u8; 32],
+    ) -> Result<Option<ConformancePublicationIndexV1>, ConformancePublicationErrorV1> {
+        self.store
+            .read(
+                &StoreEntryV1::ReportIndex(*report_digest),
+                MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
+            )?
+            .map(|bytes| {
+                ConformancePublicationIndexV1::from_canonical_cbor(&bytes)
+                    .map_err(ConformancePublicationErrorV1::IndexInvalid)
+                    .and_then(|index| {
+                        if index.report_digest == *report_digest {
+                            Ok(index)
+                        } else {
+                            Err(ConformancePublicationErrorV1::IndexMismatch)
+                        }
+                    })
+            })
+            .transpose()
+    }
+
+    fn require_index(
+        &self,
+        report_digest: &[u8; 32],
+    ) -> Result<ConformancePublicationIndexV1, ConformancePublicationErrorV1> {
+        self.read_index(report_digest)?
+            .ok_or(ConformancePublicationErrorV1::ReportNotPublished(
+                *report_digest,
+            ))
+    }
+
+    /// The highest stored CHS1 history of a profile.
+    fn latest_history(
+        &self,
+        profile_digest: &[u8; 32],
+    ) -> Result<Option<ConformanceHistoryV1>, ConformancePublicationErrorV1> {
+        self.store
+            .latest_history_position(profile_digest)?
+            .map(|position| {
+                self.read_required(
+                    &StoreEntryV1::History {
+                        profile_digest: *profile_digest,
+                        position,
+                    },
+                    MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
+                )
+                .and_then(|bytes| {
+                    ConformanceHistoryV1::from_canonical_cbor(&bytes)
+                        .map_err(ConformancePublicationErrorV1::Governance)
+                })
+            })
+            .transpose()
+    }
+
+    /// The stored record of each history entry, in order.
+    fn stored_records(
+        &self,
+        entries: &[crate::ConformanceHistoryEntryV1],
+    ) -> Result<Vec<Vec<u8>>, ConformancePublicationErrorV1> {
+        entries
+            .iter()
+            .map(|entry| {
+                self.read_required(
+                    &StoreEntryV1::Record(entry.record_kind, entry.record_digest),
+                    MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
+                )
+            })
+            .collect()
+    }
+}
+
+/// Decode every added record of `kind`. The history replay has already validated every record,
+/// so a record that does not decode cannot occur here and is skipped.
+fn decode_added<T>(
+    added: &[(Kind, &[u8])],
+    kind: Kind,
+    decode: impl Fn(&[u8]) -> Result<T, ConformanceGovernanceErrorV1>,
+) -> Vec<T> {
+    added
+        .iter()
+        .filter(|(added_kind, _)| *added_kind == kind)
+        .flat_map(|(_, bytes)| decode(bytes))
+        .collect()
+}
+
+fn admission(
+    trust: &ConformanceTrustBundleV1<'_>,
+) -> Result<ConformanceTrustAdmissionV1, ConformancePublicationErrorV1> {
+    ConformanceTrustAdmissionV1::from_chain_v1(
+        trust.policy_chain,
+        trust.trust_policy_snapshot,
+        &trust.pins.operator_public_key,
+        trust.pins.anchor,
+        trust.pins.trusted_utc_second,
+    )
+    .map_err(ConformancePublicationErrorV1::TrustBundle)
+}
+
+fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
+    let artifacts = &input.artifacts;
+    let chain = input.trust.policy_chain;
+    chain.len() <= MAX_PUBLISHED_TRUST_POLICIES_V1
+        && input.envelope.len() <= MAX_REPORT_ATTESTATION_BYTES_V1
+        && input.trust.trust_policy_snapshot.len() <= MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1
+        && chain
+            .iter()
+            .all(|policy| policy.len() <= MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1)
+        && [
+            artifacts.subject_artifact,
+            artifacts.profile_cpf1,
+            artifacts.fixture_bundle,
+            artifacts.evaluator_binary,
+            input.limitations,
+        ]
+        .iter()
+        .all(|bytes| bytes.len() <= MAX_PUBLISHED_OBJECT_BYTES_V1)
+}
+
+/// The sorted, distinct claim layers of a report's cases.
+fn claim_layers(report: &ConformanceReportV1) -> Vec<ClaimLayerV1> {
+    report
+        .cases
+        .iter()
+        .map(|case| case.claim_layer)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The label rules every published report must meet.
+fn check_labels(
+    report: &ConformanceReportV1,
+    limitations: &[u8],
+) -> Result<(), ConformancePublicationErrorV1> {
+    if report.independence.organizational_independent {
+        return Err(ConformancePublicationErrorV1::OrganizationalIndependenceClaimed);
+    }
+    if *blake3::hash(limitations).as_bytes() != report.limitations_digest {
+        return Err(ConformancePublicationErrorV1::LimitationsMismatch);
+    }
+    let text = normalized(std::str::from_utf8(limitations).unwrap_or_default());
+    claim_layers(report).into_iter().try_for_each(|layer| {
+        if labelled(&text, layer) {
+            Ok(())
+        } else {
+            Err(ConformancePublicationErrorV1::LocalRelaxationLabelMissing(
+                layer,
+            ))
+        }
+    })
+}
+
+/// A text with every run of whitespace collapsed to one space, so a wrapped sentence matches,
+/// and the offsets at which its non-blank lines start.
+struct NormalizedText {
+    text: String,
+    line_starts: Vec<usize>,
+}
+
+fn normalized(text: &str) -> NormalizedText {
+    let mut normalized = NormalizedText {
+        text: String::new(),
+        line_starts: Vec::new(),
+    };
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        if !normalized.text.is_empty() {
+            normalized.text.push(' ');
+        }
+        normalized.line_starts.push(normalized.text.len());
+        normalized
+            .text
+            .push_str(&line.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    normalized
+}
+
+/// Whether the text holds the layer's label sentence where a sentence can start: at the start of
+/// the text or of a line, or after a space that follows `.`, `!` or `?`. A line break inside
+/// the sentence is not a boundary. A hard-wrapped sentence is matched at any non-blank line
+/// start, so a negation that is itself wrapped onto the previous line is not detected: the
+/// limitations text is bound by digest to the signed report, so this is a heuristic over
+/// trusted text.
+fn labelled(text: &NormalizedText, layer: ClaimLayerV1) -> bool {
+    let label = format!(
+        "For the {} layer: results are Local-relaxation engineering evidence, not hosted conformance.",
+        layer.catalog_name()
+    );
+    text.text.match_indices(&label).any(|(at, _)| {
+        let before = &text.text[..at];
+        text.line_starts.contains(&at)
+            || (before.ends_with(' ') && before.trim_end().ends_with(['.', '!', '?']))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{labelled, normalized};
+    use crate::ClaimLayerV1;
+
+    const WRAPPED: &str = "For the artifact-integrity layer: results are Local-relaxation\n  engineering evidence,\nnot hosted conformance.\n";
+
+    fn holds(text: &str, layer: ClaimLayerV1) -> bool {
+        labelled(&normalized(text), layer)
+    }
+
+    #[test]
+    fn a_wrapped_sentence_matches_at_a_text_line_or_sentence_start() {
+        let layer = ClaimLayerV1::ArtifactIntegrity;
+        assert!(holds(WRAPPED, layer));
+        assert!(holds(&format!("Intro.\n\n{WRAPPED}"), layer));
+        assert!(holds(&format!("Heading\n{WRAPPED}"), layer));
+        assert!(holds(&format!("Intro. {WRAPPED}"), layer));
+        assert!(holds(&format!("Really! {WRAPPED}"), layer));
+    }
+
+    #[test]
+    fn a_sentence_inside_another_is_not_a_label() {
+        let layer = ClaimLayerV1::ArtifactIntegrity;
+        assert!(!holds(&format!("It is not true that {WRAPPED}"), layer));
+        assert!(!holds(&format!("x{WRAPPED}"), layer));
+        assert!(!holds(&format!("Do not read: {WRAPPED}"), layer));
+        assert!(!holds(&format!("- {WRAPPED}"), layer));
+        assert!(!holds(WRAPPED, ClaimLayerV1::ReplayConformance));
+    }
+
+    #[test]
+    fn the_shipped_limitations_label_the_layers_they_name() {
+        let text = include_str!("../../../../fixtures/conformance/support/limitations.md");
+        assert!(holds(text, ClaimLayerV1::ReplayConformance));
+        assert!(holds(text, ClaimLayerV1::GatewayClientConformance));
+        assert!(!holds(text, ClaimLayerV1::PluginConformance));
+    }
+}
