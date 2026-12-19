@@ -437,6 +437,46 @@ fn a_leftover_report_staging_directory_is_cleaned_after_the_index_is_gone() -> T
 }
 
 #[test]
+fn an_index_naming_another_report_never_removes_that_reports_attestation() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = failing(&sandbox, 0)?;
+    let first = Inputs::new()?;
+    let second = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])?;
+    first.publish(&mut publisher)?;
+    second.publish(&mut publisher)?;
+    let report = first.report.report_digest;
+    let profile = first.report.profile_digest;
+    let (record, _) = retire(
+        &mut publisher,
+        &first,
+        profile,
+        ArtifactKind::Report,
+        report,
+    )?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&record, profile, "2027-01-01", 2))
+            .err(),
+        Some(Error::StoreRead)
+    );
+    let reports = sandbox.path("store").join("reports");
+    fs::copy(
+        reports
+            .join(hex(&second.report.report_digest))
+            .join("index.cpi1"),
+        reports.join(hex(&report)).join("index.cpi1"),
+    )?;
+    let mut resumed = resume_publisher(&sandbox)?;
+    resumed.remove_retired_v1(&request(&record, profile, "2027-01-01", 2))?;
+    assert!(!reports.join(hex(&report)).exists());
+    assert!(object_dir(&sandbox, "attestation", &blake3_of(&second.envelope)).exists());
+    assert!(resumed
+        .verify_published_report_v1(&second.report.report_digest, second.pins)
+        .is_ok());
+    Ok(())
+}
+
+#[test]
 fn resuming_before_the_bounds_deletes_nothing() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = failing(&sandbox, 0)?;

@@ -30,7 +30,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         report_digest: &[u8; 32],
         pins: ConformanceTrustPinsV1,
     ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
-        let index = self.require_index(report_digest)?;
+        let index = self.live_index(report_digest)?;
         let policies = index
             .trust_policy_objects
             .iter()
@@ -72,8 +72,18 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         report_digest: &[u8; 32],
         trust: &ConformanceTrustBundleV1<'_>,
     ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
-        let index = self.require_index(report_digest)?;
+        let index = self.live_index(report_digest)?;
         self.verify_indexed(&index, trust)
+    }
+
+    /// The index of a report whose removal has not started.
+    fn live_index(
+        &self,
+        report_digest: &[u8; 32],
+    ) -> Result<ConformancePublicationIndexV1, ConformancePublicationErrorV1> {
+        let index = self.require_index(report_digest)?;
+        self.ensure_report_not_removed(report_digest)?;
+        Ok(index)
     }
 
     fn verify_indexed(
@@ -81,7 +91,6 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         index: &ConformancePublicationIndexV1,
         trust: &ConformanceTrustBundleV1<'_>,
     ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
-        self.ensure_report_not_removed(&index.report_digest)?;
         let object =
             |kind, name, max_bytes| self.read_object(PublishedObjectV1 { kind, name }, max_bytes);
         let envelope = object(

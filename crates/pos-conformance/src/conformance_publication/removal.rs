@@ -220,7 +220,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     }
 
     /// The entries of a report to delete, the index last as the commit point. An index that
-    /// does not decode is deleted without its attestation, whose name it cannot give, and an
+    /// does not decode, or that names another report, is deleted without an attestation, whose
+    /// name it cannot give for this report, and an
     /// index that is already gone is still listed so that a leftover staging directory is
     /// cleaned.
     fn report_entries(
@@ -234,6 +235,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                 MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
             )?
             .and_then(|bytes| ConformancePublicationIndexV1::from_canonical_cbor(&bytes).ok())
+            .filter(|index| index.report_digest == *report_digest)
             .map(|index| {
                 StoreEntryV1::Object(PublishedObjectV1 {
                     kind: PublishedObjectKindV1::ReportAttestation,

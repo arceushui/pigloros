@@ -869,7 +869,10 @@ fn normalized(text: &str) -> NormalizedText {
 
 /// Whether the text holds the layer's label sentence where a sentence can start: at the start of
 /// the text or of a line, or after a space that follows `.`, `!` or `?`. A line break inside
-/// the sentence is not a boundary, and a sentence inside a negation does not match.
+/// the sentence is not a boundary. A hard-wrapped sentence is matched at any non-blank line
+/// start, so a negation that is itself wrapped onto the previous line is not detected: the
+/// limitations text is bound by digest to the signed report, so this is a heuristic over
+/// trusted text.
 fn labelled(text: &NormalizedText, layer: ClaimLayerV1) -> bool {
     let label = format!(
         "For the {} layer: results are Local-relaxation engineering evidence, not hosted conformance.",
@@ -877,8 +880,7 @@ fn labelled(text: &NormalizedText, layer: ClaimLayerV1) -> bool {
     );
     text.text.match_indices(&label).any(|(at, _)| {
         let before = &text.text[..at];
-        at == 0
-            || text.line_starts.contains(&at)
+        text.line_starts.contains(&at)
             || (before.ends_with(' ') && before.trim_end().ends_with(['.', '!', '?']))
     })
 }
