@@ -25,8 +25,8 @@ from pathlib import Path
 
 CRATE = "wasmtime"
 HOST_PACKAGE = "pos-plugin-host"
-VERSION = "51.0.1"
-REQUIREMENT = "=51.0.1"
+VERSION = "51.0.2"
+REQUIREMENT = "=51.0.2"
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 REQUESTED_FEATURES = ["component-model", "cranelift", "runtime"]
 RESOLVED_FEATURES = [
