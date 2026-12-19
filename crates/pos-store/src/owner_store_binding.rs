@@ -991,4 +991,13 @@ mod tests {
         assert!(!witnesses.recheck());
         Ok(())
     }
+
+    #[test]
+    fn a_released_identity_is_no_longer_claimed() {
+        let key = [u64::MAX - 3, u64::MAX - 11];
+        claim_identity(key);
+        assert!(is_claimed(key));
+        release_claimed_identity_for_test(key);
+        assert!(!is_claimed(key));
+    }
 }
