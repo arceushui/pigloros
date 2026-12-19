@@ -3347,10 +3347,7 @@ impl ErasureExecutionHostV1 {
                 *candidate_verification = CandidateInventoryVerificationV1::Verified;
                 candidate
             }
-            Err(_) if self.store.host_store().take_store_busy() => {
-                return Err(UnaffectedTopologyTransitionError::NeverBegan);
-            }
-            Err(error) => return Err(UnaffectedTopologyTransitionError::Erasure(error)),
+            Err(error) => return Err(self.verification_failure(error)),
         };
         current_inventory
             .validate_frozen_membership_successor(&candidate)
@@ -3366,17 +3363,7 @@ impl ErasureExecutionHostV1 {
         }
         let transition = match change(permit, self.store.host_store(), &candidate_timeline) {
             Ok(transition) => transition,
-            Err(CoreError::StoreBusy) => {
-                return Err(UnaffectedTopologyTransitionError::NeverBegan);
-            }
-            Err(error) if is_uncertain_persistence_error(&error) => {
-                return Err(UnaffectedTopologyTransitionError::UncertainPersistence);
-            }
-            Err(error) => {
-                return Err(UnaffectedTopologyTransitionError::Host(
-                    ErasureHostErrorV1::from(&error),
-                ));
-            }
+            Err(error) => return Err(change_failure(&error)),
         };
         if transition.timeline.meta != candidate_timeline.meta {
             return Err(UnaffectedTopologyTransitionError::UncertainPersistence);
@@ -3449,8 +3436,11 @@ impl ErasureExecutionHostV1 {
                     &mut candidate_verification,
                 ) {
                 Ok(result) => Ok(result),
-                Err(UnaffectedTopologyTransitionError::Host(error)) => {
-                    transition_failure = Some(UnaffectedTopologyTransitionError::Host(error));
+                Err(
+                    failure @ (UnaffectedTopologyTransitionError::Host(_)
+                    | UnaffectedTopologyTransitionError::NeverBegan),
+                ) => {
+                    transition_failure = Some(failure);
                     Err(ErasureErrorV1::ProvenanceMissing)
                 }
                 Err(UnaffectedTopologyTransitionError::Erasure(error)) => {
@@ -3466,10 +3456,6 @@ impl ErasureExecutionHostV1 {
                     transition_failure =
                         Some(UnaffectedTopologyTransitionError::UncertainPersistence);
                     Err(ErasureErrorV1::ReceiptCommitFailed)
-                }
-                Err(UnaffectedTopologyTransitionError::NeverBegan) => {
-                    transition_failure = Some(UnaffectedTopologyTransitionError::NeverBegan);
-                    Err(ErasureErrorV1::ProvenanceMissing)
                 }
                 #[cfg(test)]
                 Err(UnaffectedTopologyTransitionError::RollbackFailed) => {
@@ -3495,12 +3481,10 @@ impl ErasureExecutionHostV1 {
                     }
                     Err(error)
                 }
-                Some(UnaffectedTopologyTransitionError::RejectedAsAffected) => {
-                    Err(ErasureHostErrorV1::Conflict)
-                }
-                Some(UnaffectedTopologyTransitionError::NeverBegan) => {
-                    Err(ErasureHostErrorV1::RecoveryUnavailable)
-                }
+                Some(
+                    failure @ (UnaffectedTopologyTransitionError::RejectedAsAffected
+                    | UnaffectedTopologyTransitionError::NeverBegan),
+                ) => Err(definite_refusal(failure)),
                 Some(UnaffectedTopologyTransitionError::UncertainPersistence) => {
                     self.poison();
                     Err(ErasureHostErrorV1::AdapterFailure)
@@ -6441,18 +6425,51 @@ fn with_sender_protected_effect_fence<S: ProtectedEffectSender>(
     sender.host().ensure_generation(generation)
 }
 
+impl ErasureExecutionHostV1 {
+    fn refuse_begin(&mut self, error: ErasureErrorV1) -> ErasureHostErrorV1 {
+        if self.store.host_store().take_store_busy() {
+            return ErasureHostErrorV1::RecoveryUnavailable;
+        }
+        self.poison();
+        map_erasure_error(error)
+    }
+
+    fn verification_failure(&mut self, error: ErasureErrorV1) -> UnaffectedTopologyTransitionError {
+        if self.store.host_store().take_store_busy() {
+            UnaffectedTopologyTransitionError::NeverBegan
+        } else {
+            UnaffectedTopologyTransitionError::Erasure(error)
+        }
+    }
+}
+
+fn change_failure(error: &CoreError) -> UnaffectedTopologyTransitionError {
+    if matches!(error, CoreError::StoreBusy) {
+        UnaffectedTopologyTransitionError::NeverBegan
+    } else if is_uncertain_persistence_error(error) {
+        UnaffectedTopologyTransitionError::UncertainPersistence
+    } else {
+        UnaffectedTopologyTransitionError::Host(ErasureHostErrorV1::from(error))
+    }
+}
+
+const fn definite_refusal(failure: UnaffectedTopologyTransitionError) -> ErasureHostErrorV1 {
+    if matches!(
+        failure,
+        UnaffectedTopologyTransitionError::RejectedAsAffected
+    ) {
+        ErasureHostErrorV1::Conflict
+    } else {
+        ErasureHostErrorV1::RecoveryUnavailable
+    }
+}
+
 fn begin_protected_effect_interval(
     host: &mut ErasureExecutionHostV1,
 ) -> Result<ErasureProtectedEffectIntervalV1, ErasureHostErrorV1> {
     match host.store.host_store().begin_protected_effect_interval() {
         Ok(owns_interval) => Ok(owns_interval),
-        Err(_) if host.store.host_store().take_store_busy() => {
-            Err(ErasureHostErrorV1::RecoveryUnavailable)
-        }
-        Err(error) => {
-            host.poison();
-            Err(map_erasure_error(error))
-        }
+        Err(error) => Err(host.refuse_begin(error)),
     }
 }
 
