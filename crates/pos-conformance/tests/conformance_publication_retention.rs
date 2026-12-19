@@ -1,0 +1,469 @@
+#![cfg(target_os = "linux")]
+//! Public-interface tests for retention-checked removal: nothing is deleted before both CRT1
+//! bounds are met, and a removed artifact can never be published again.
+
+pub mod support;
+
+use pos_conformance::conformance_publication::{
+    ConformancePublicationErrorV1 as Error, ConformancePublicationStorePortV1,
+    ConformancePublisherV1, ConformanceRemovalV1, FilesystemPublicationStoreV1,
+    GovernancePublicationV1, PublishedHistoryV1, PublishedObjectKindV1, PublishedObjectV1,
+    RemovalRequestV1, StoreEntryV1,
+};
+use pos_conformance::{
+    ConformanceArtifactKindV1 as ArtifactKind, ConformanceGovernanceErrorV1,
+    ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1, ConformancePromotionReportsV1,
+    ConformancePromotionV1, ConformanceRetentionV1, ImplementationIdentityV1, ProfileLifecycleV1,
+};
+use std::path::PathBuf;
+use support::publication_fixture::{hex, tree_snapshot, Inputs, Sandbox, LIMITATIONS};
+use support::TestResult;
+
+type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
+
+const PROFILE: [u8; 32] = [5; 32];
+
+const fn object(kind: PublishedObjectKindV1, name: [u8; 32]) -> PublishedObjectV1 {
+    PublishedObjectV1 { kind, name }
+}
+
+fn object_dir(sandbox: &Sandbox, directory: &str, name: &[u8; 32]) -> PathBuf {
+    sandbox
+        .path("store")
+        .join("objects")
+        .join(directory)
+        .join(hex(name))
+}
+
+fn retention(kind: ArtifactKind, digest: [u8; 32]) -> TestResult<ConformanceRetentionV1> {
+    Ok(ConformanceRetentionV1::new(digest, kind, "2025-01-01", 0)?)
+}
+
+fn publish_records(
+    publisher: &mut Publisher,
+    inputs: &Inputs,
+    history: &ConformanceHistoryV1,
+    records: &[&[u8]],
+) -> TestResult<PublishedHistoryV1> {
+    let history = history.to_canonical_cbor()?;
+    Ok(inputs.with_bundle(|trust| {
+        publisher.publish_governance_v1(&GovernancePublicationV1 {
+            history: &history,
+            records,
+            trust: *trust,
+        })
+    })?)
+}
+
+/// Publish a history of one CRT1 record of `kind` and `digest`; returns the record and history.
+fn retire(
+    publisher: &mut Publisher,
+    inputs: &Inputs,
+    profile: [u8; 32],
+    kind: ArtifactKind,
+    digest: [u8; 32],
+) -> TestResult<(ConformanceRetentionV1, ConformanceHistoryV1)> {
+    let record = retention(kind, digest)?;
+    let history =
+        ConformanceHistoryV1::new(profile).append(Kind::Retention, record.record_digest)?;
+    publish_records(publisher, inputs, &history, &[&record.to_canonical_cbor()?])?;
+    Ok((record, history))
+}
+
+const fn request<'a>(
+    record: &ConformanceRetentionV1,
+    profile: [u8; 32],
+    today: &'a str,
+    major: u64,
+) -> RemovalRequestV1<'a> {
+    RemovalRequestV1 {
+        retention_record_digest: record.record_digest,
+        profile_digest: profile,
+        today,
+        current_stable_major: major,
+    }
+}
+
+/// A publisher over a new store, the standard inputs (for their trust) and a second handle.
+fn empty() -> TestResult<(Sandbox, Publisher, Inputs, FilesystemPublicationStoreV1)> {
+    let sandbox = Sandbox::new()?;
+    let publisher = sandbox.publisher()?;
+    let store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    Ok((sandbox, publisher, Inputs::new()?, store))
+}
+
+fn orphan_fixture_bundle(
+    store: &mut FilesystemPublicationStoreV1,
+    bytes: &[u8],
+) -> TestResult<[u8; 32]> {
+    let name = *blake3::hash(bytes).as_bytes();
+    store.create(
+        &StoreEntryV1::Object(object(PublishedObjectKindV1::FixtureBundle, name)),
+        bytes,
+    )?;
+    Ok(name)
+}
+
+#[test]
+fn a_retired_report_and_then_its_evaluator_are_removed_after_both_bounds() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    inputs.publish(&mut publisher)?;
+    let report = inputs.report.report_digest;
+    let profile = inputs.report.profile_digest;
+    let evaluator = inputs.report.evaluator_binary_digest;
+    let (retired_report, history) = retire(
+        &mut publisher,
+        &inputs,
+        profile,
+        ArtifactKind::Report,
+        report,
+    )?;
+    let removal =
+        publisher.remove_retired_v1(&request(&retired_report, profile, "2027-01-01", 2))?;
+    assert_eq!(removal.artifact_kind, ArtifactKind::Report);
+    assert_eq!(removal.artifact_digest, report);
+    assert_eq!(removal.removal_date, "2027-01-01");
+    let store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let tombstone = StoreEntryV1::Removal {
+        artifact_kind: ArtifactKind::Report,
+        artifact_digest: report,
+    };
+    assert_eq!(
+        store.read(&tombstone, 1 << 20)?,
+        Some(removal.to_canonical_cbor()?)
+    );
+    assert!(!sandbox
+        .path("store")
+        .join("reports")
+        .join(hex(&report))
+        .exists());
+    assert!(!object_dir(&sandbox, "attestation", &blake3_of(&inputs.envelope)).exists());
+    assert_eq!(
+        publisher
+            .verify_published_report_v1(&report, inputs.pins)
+            .err(),
+        Some(Error::ReportNotPublished(report))
+    );
+    assert_eq!(
+        inputs.publish(&mut publisher).err(),
+        Some(Error::ReportRemoved(report))
+    );
+
+    let retired_evaluator = retention(ArtifactKind::EvaluatorBinary, evaluator)?;
+    let history = history.append(Kind::Retention, retired_evaluator.record_digest)?;
+    publish_records(
+        &mut publisher,
+        &inputs,
+        &history,
+        &[&retired_evaluator.to_canonical_cbor()?],
+    )?;
+    publisher.remove_retired_v1(&request(&retired_evaluator, profile, "2027-01-01", 2))?;
+    assert!(!object_dir(&sandbox, "evaluator", &evaluator).exists());
+    let other = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])?;
+    assert_eq!(
+        other.publish(&mut publisher).err(),
+        Some(Error::ObjectRemoved(object(
+            PublishedObjectKindV1::EvaluatorBinary,
+            evaluator
+        )))
+    );
+    Ok(())
+}
+
+fn blake3_of(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
+}
+
+#[test]
+fn a_removal_before_either_bound_is_refused_and_changes_nothing() -> TestResult {
+    let (sandbox, mut publisher, inputs, mut store) = empty()?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let (record, _) = retire(
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::FixtureBundle,
+        name,
+    )?;
+    let before = tree_snapshot(&sandbox.path("store"))?;
+    let too_early = Some(Error::Governance(
+        ConformanceGovernanceErrorV1::RemovalTooEarly,
+    ));
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&record, PROFILE, "2026-12-31", 2))
+            .err(),
+        too_early
+    );
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 1))
+            .err(),
+        too_early
+    );
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+    Ok(())
+}
+
+#[test]
+fn a_removed_object_is_gone_and_cannot_be_removed_again() -> TestResult {
+    let (sandbox, mut publisher, inputs, mut store) = empty()?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let (record, _) = retire(
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::FixtureBundle,
+        name,
+    )?;
+    let removal = publisher.remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 2))?;
+    assert_eq!(removal.artifact_kind, ArtifactKind::FixtureBundle);
+    assert!(!object_dir(&sandbox, "fixture-bundle", &name).exists());
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 2))
+            .err(),
+        Some(Error::ObjectMissing(StoreEntryV1::Object(object(
+            PublishedObjectKindV1::FixtureBundle,
+            name
+        ))))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_retention_record_the_latest_history_does_not_name_is_refused() -> TestResult {
+    let (_sandbox, mut publisher, inputs, _store) = empty()?;
+    let unpublished = retention(ArtifactKind::FixtureBundle, [1; 32])?;
+    let not_published = Some(Error::RetentionRecordNotPublished);
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&unpublished, PROFILE, "2027-01-01", 2))
+            .err(),
+        not_published
+    );
+    let (receipt, _) = retire(
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::FixtureBundle,
+        [2; 32],
+    )?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&unpublished, PROFILE, "2027-01-01", 2))
+            .err(),
+        not_published
+    );
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&receipt, [6; 32], "2027-01-01", 2))
+            .err(),
+        not_published
+    );
+    Ok(())
+}
+
+#[test]
+fn artifact_kinds_the_store_does_not_hold_are_refused() -> TestResult {
+    let (_sandbox, mut publisher, inputs, _store) = empty()?;
+    let (record, _) = retire(
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::NormativeSpec,
+        [1; 32],
+    )?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 2))
+            .err(),
+        Some(Error::NotStoredKind(ArtifactKind::NormativeSpec))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unpublished_report_cannot_be_removed() -> TestResult {
+    let (_sandbox, mut publisher, inputs, _store) = empty()?;
+    let (record, _) = retire(
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::Report,
+        [4; 32],
+    )?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 2))
+            .err(),
+        Some(Error::ReportNotPublished([4; 32]))
+    );
+    Ok(())
+}
+
+#[test]
+fn objects_a_published_report_names_are_still_referenced() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    inputs.publish(&mut publisher)?;
+    let report = inputs.report.report_digest;
+    let profile = inputs.report.profile_digest;
+    let (evaluator, _) = retire(
+        &mut publisher,
+        &inputs,
+        profile,
+        ArtifactKind::EvaluatorBinary,
+        inputs.report.evaluator_binary_digest,
+    )?;
+    let before = tree_snapshot(&sandbox.path("store"))?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&evaluator, profile, "2027-01-01", 2))
+            .err(),
+        Some(Error::StillReferenced(report))
+    );
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    inputs.publish(&mut publisher)?;
+    let identity = ImplementationIdentityV1 {
+        implementation_id: "independent".to_owned(),
+        source_digest: [10; 32],
+        build_digest: [11; 32],
+        binary_digest: [12; 32],
+        public_contract_digest: [13; 32],
+        organization_id: None,
+    };
+    let mut promotion = ConformancePromotionV1 {
+        profile_digest: profile,
+        from_lifecycle: ProfileLifecycleV1::Draft,
+        to_lifecycle: ProfileLifecycleV1::Candidate,
+        first_reports: ConformancePromotionReportsV1 {
+            local_report_digest: [1; 32],
+            air_gapped_report_digest: [2; 32],
+        },
+        second_reports: ConformancePromotionReportsV1 {
+            local_report_digest: [3; 32],
+            air_gapped_report_digest: [4; 32],
+        },
+        first_implementation: identity.clone(),
+        second_implementation: identity,
+        shared_code_audit_digest: [8; 32],
+        waiver_conflict_snapshot_digest: [9; 32],
+        approver_ids: vec!["approver".to_owned()],
+        epoch: 1,
+        record_digest: [0; 32],
+    };
+    promotion.record_digest = promotion.computed_record_digest();
+    let retired_profile = retention(ArtifactKind::ConformanceProfile, profile)?;
+    let history = ConformanceHistoryV1::new(profile)
+        .append(Kind::Promotion, promotion.record_digest)?
+        .append(Kind::Retention, retired_profile.record_digest)?;
+    publish_records(
+        &mut publisher,
+        &inputs,
+        &history,
+        &[
+            &promotion.to_canonical_cbor()?,
+            &retired_profile.to_canonical_cbor()?,
+        ],
+    )?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&retired_profile, profile, "2027-01-01", 2))
+            .err(),
+        Some(Error::StillReferenced(report))
+    );
+    Ok(())
+}
+
+#[test]
+fn permanent_entries_have_no_removal() -> TestResult {
+    let (_sandbox, mut publisher, inputs, mut store) = empty()?;
+    let (record, _) = retire(
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::NormativeSpec,
+        [1; 32],
+    )?;
+    let missing = StoreEntryV1::Object(object(PublishedObjectKindV1::Limitations, [1; 32]));
+    for permanent in [
+        StoreEntryV1::Record(Kind::Retention, record.record_digest),
+        StoreEntryV1::History {
+            profile_digest: PROFILE,
+            position: 1,
+        },
+        StoreEntryV1::Removal {
+            artifact_kind: ArtifactKind::Report,
+            artifact_digest: [1; 32],
+        },
+    ] {
+        assert_eq!(
+            store.remove(&permanent).err(),
+            Some(Error::RemovalForbidden)
+        );
+    }
+    assert_eq!(
+        store.remove(&missing).err(),
+        Some(Error::ObjectMissing(missing))
+    );
+    Ok(())
+}
+
+#[test]
+fn the_tombstone_codec_is_canonical_and_bounded() -> TestResult {
+    let mut removal = ConformanceRemovalV1 {
+        artifact_kind: ArtifactKind::Report,
+        artifact_digest: [1; 32],
+        retention_record_digest: [2; 32],
+        profile_digest: [3; 32],
+        removal_date: "2027-01-01".to_owned(),
+        current_stable_major: 2,
+        record_digest: [0; 32],
+    };
+    removal.record_digest = removal.computed_record_digest();
+    let canonical = removal.to_canonical_cbor()?;
+    assert_eq!(
+        ConformanceRemovalV1::from_canonical_cbor(&canonical)?,
+        removal
+    );
+    assert_eq!(removal.validate(), Ok(()));
+    let mut trailing = canonical.clone();
+    trailing.push(0);
+    assert!(ConformanceRemovalV1::from_canonical_cbor(&trailing).is_err());
+    let mut altered = canonical;
+    let last = altered.len() - 1;
+    altered[last] ^= 1;
+    assert_eq!(
+        ConformanceRemovalV1::from_canonical_cbor(&altered).err(),
+        Some(ConformanceGovernanceErrorV1::RecordDigestMismatch)
+    );
+    let out_of_bounds = Some(ConformanceGovernanceErrorV1::FieldOutOfBounds);
+    for edit in [
+        (|removal: &mut ConformanceRemovalV1| removal.artifact_kind = ArtifactKind::NormativeSpec)
+            as fn(&mut ConformanceRemovalV1),
+        |removal| removal.removal_date = "2027-02-30".to_owned(),
+    ] {
+        let mut edited = removal.clone();
+        edit(&mut edited);
+        edited.record_digest = edited.computed_record_digest();
+        assert_eq!(edited.to_canonical_cbor().err(), out_of_bounds);
+    }
+    for kind in [
+        ArtifactKind::ConformanceProfile,
+        ArtifactKind::FixtureBundle,
+        ArtifactKind::EvaluatorBinary,
+    ] {
+        let mut stored = removal.clone();
+        stored.artifact_kind = kind;
+        stored.record_digest = stored.computed_record_digest();
+        assert_eq!(stored.validate(), Ok(()));
+    }
+    Ok(())
+}

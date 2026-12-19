@@ -1,0 +1,343 @@
+//! Publishes, verifies and retires signed conformance reports in a publication store.
+//!
+//! ```text
+//! publish-conformance-report init <STORE>
+//! publish-conformance-report publish-report <STORE> --envelope F --subject F --profile F
+//!     --fixture-bundle F --evaluator F --limitations F --trust-policy F [--trust-policy F]...
+//!     --trust-snapshot F <PINS>
+//! publish-conformance-report verify <STORE> --report-digest HEX <PINS>
+//!     [--trust-policy F... --trust-snapshot F]
+//! publish-conformance-report publish-governance <STORE> --history F [--record F]...
+//!     --trust-policy F... --trust-snapshot F <PINS>
+//! publish-conformance-report remove <STORE> --retention-record HEX --profile-digest HEX
+//!     --today YYYY-MM-DD --current-stable-major N
+//! <PINS> = --operator-key HEX --anchor-epoch N --anchor-digest HEX --at YYYY-MM-DDTHH:MM:SSZ
+//! ```
+//!
+//! One line goes to stdout on success (exit 0). A refusal prints `refused: <reason>` to stderr
+//! (exit 1) and bad usage prints `usage: <reason>` to stderr (exit 2).
+
+use pos_conformance::conformance_publication::{
+    ConformancePublicationErrorV1, ConformancePublisherV1, ConformanceTrustBundleV1,
+    ConformanceTrustPinsV1, FilesystemPublicationStoreV1, GovernancePublicationV1,
+    PublicationOutcomeV1, RemovalRequestV1, ReportPublicationV1,
+};
+use pos_conformance::{
+    decode_hex_digest, hex_digest, parse_offline_valid_through_v1, ConformanceTrustAnchorV1,
+    ReportAttestationArtifactsV1,
+};
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
+use std::path::Path;
+use std::process::ExitCode;
+use std::str::FromStr;
+
+enum Failure {
+    Usage(String),
+    Refused(String),
+    Publication(ConformancePublicationErrorV1),
+}
+
+type Outcome = Result<String, Failure>;
+
+fn main() -> ExitCode {
+    match run(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+        Ok(line) => {
+            drop(writeln!(std::io::stdout().lock(), "{line}"));
+            ExitCode::SUCCESS
+        }
+        Err(Failure::Refused(message)) => refused(&message),
+        Err(Failure::Publication(error)) => refused(&error.to_string()),
+        Err(Failure::Usage(message)) => {
+            drop(writeln!(std::io::stderr().lock(), "usage: {message}"));
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn refused(message: &str) -> ExitCode {
+    drop(writeln!(std::io::stderr().lock(), "refused: {message}"));
+    ExitCode::from(1)
+}
+
+fn run(arguments: &[OsString]) -> Outcome {
+    let (Some(command), Some(store)) = (arguments.first(), arguments.get(1)) else {
+        return Err(usage(
+            "publish-conformance-report <command> <STORE> [flags]",
+        ));
+    };
+    let store = Path::new(store);
+    let rest = &arguments[2..];
+    let with_pins = |names: &[&str]| {
+        let pins = ["operator-key", "anchor-epoch", "anchor-digest", "at"];
+        Flags::parse(rest, &[names, &pins[..]].concat())
+    };
+    match command.to_str() {
+        Some("init") => {
+            Flags::parse(rest, &[])?;
+            FilesystemPublicationStoreV1::init_v1(store)
+                .map(|_| "initialized".to_owned())
+                .map_err(refuse)
+        }
+        Some("publish-report") => publish_report(
+            store,
+            &with_pins(&[
+                "envelope",
+                "subject",
+                "profile",
+                "fixture-bundle",
+                "evaluator",
+                "limitations",
+                "trust-policy",
+                "trust-snapshot",
+            ])?,
+        ),
+        Some("verify") => verify(
+            store,
+            &with_pins(&["report-digest", "trust-policy", "trust-snapshot"])?,
+        ),
+        Some("publish-governance") => publish_governance(
+            store,
+            &with_pins(&["history", "record", "trust-policy", "trust-snapshot"])?,
+        ),
+        Some("remove") => remove(
+            store,
+            &Flags::parse(
+                rest,
+                &[
+                    "retention-record",
+                    "profile-digest",
+                    "today",
+                    "current-stable-major",
+                ],
+            )?,
+        ),
+        _ => Err(usage("unknown command")),
+    }
+}
+
+fn publish_report(store: &Path, flags: &Flags) -> Outcome {
+    let envelope = flags.file("envelope")?;
+    let subject = flags.file("subject")?;
+    let profile = flags.file("profile")?;
+    let fixture_bundle = flags.file("fixture-bundle")?;
+    let evaluator = flags.file("evaluator")?;
+    let limitations = flags.file("limitations")?;
+    let trust = TrustFiles::load(flags)?;
+    let mut publisher = ConformancePublisherV1::new(open(store)?);
+    trust
+        .with(|trust| {
+            publisher.publish_report_v1(&ReportPublicationV1 {
+                envelope: &envelope,
+                artifacts: ReportAttestationArtifactsV1 {
+                    subject_artifact: &subject,
+                    profile_cpf1: &profile,
+                    fixture_bundle: &fixture_bundle,
+                    evaluator_binary: &evaluator,
+                },
+                limitations: &limitations,
+                trust: *trust,
+            })
+        })
+        .map_err(refuse)
+        .map(|published| {
+            format!(
+                "{} {}",
+                hex_digest(&published.report_digest),
+                outcome_word(published.outcome)
+            )
+        })
+}
+
+fn verify(store: &Path, flags: &Flags) -> Outcome {
+    let digest = flags.hex("report-digest")?;
+    let pins = flags.pins()?;
+    let publisher = ConformancePublisherV1::new(open(store)?);
+    let result = if flags.has("trust-snapshot") {
+        TrustFiles::load(flags)?
+            .with(|trust| publisher.verify_published_report_with_trust_v1(&digest, trust))
+    } else {
+        publisher.verify_published_report_v1(&digest, pins)
+    };
+    let verified = result.map_err(refuse)?;
+    let withdrawn = if verified.withdrawals.is_empty() {
+        ""
+    } else {
+        " withdrawn"
+    };
+    Ok(format!("{} verified{withdrawn}", hex_digest(&digest)))
+}
+
+fn publish_governance(store: &Path, flags: &Flags) -> Outcome {
+    let history = flags.file("history")?;
+    let records = flags
+        .all("record")
+        .into_iter()
+        .map(read)
+        .collect::<Result<Vec<_>, _>>()?;
+    let record_refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let trust = TrustFiles::load(flags)?;
+    let mut publisher = ConformancePublisherV1::new(open(store)?);
+    trust
+        .with(|trust| {
+            publisher.publish_governance_v1(&GovernancePublicationV1 {
+                history: &history,
+                records: &record_refs,
+                trust: *trust,
+            })
+        })
+        .map_err(refuse)
+        .map(|published| {
+            format!(
+                "{} {} {}",
+                hex_digest(&published.profile_digest),
+                published.position,
+                outcome_word(published.outcome)
+            )
+        })
+}
+
+fn remove(store: &Path, flags: &Flags) -> Outcome {
+    let retention_record_digest = flags.hex("retention-record")?;
+    let profile_digest = flags.hex("profile-digest")?;
+    let today = flags.text("today")?;
+    let current_stable_major = flags.number("current-stable-major")?;
+    ConformancePublisherV1::new(open(store)?)
+        .remove_retired_v1(&RemovalRequestV1 {
+            retention_record_digest,
+            profile_digest,
+            today: &today,
+            current_stable_major,
+        })
+        .map_err(refuse)
+        .map(|removal| format!("{} removed", hex_digest(&removal.artifact_digest)))
+}
+
+fn open(store: &Path) -> Result<FilesystemPublicationStoreV1, Failure> {
+    FilesystemPublicationStoreV1::open_v1(store).map_err(refuse)
+}
+
+const fn outcome_word(outcome: PublicationOutcomeV1) -> &'static str {
+    match outcome {
+        PublicationOutcomeV1::Published => "published",
+        PublicationOutcomeV1::AlreadyPublished => "already-published",
+    }
+}
+
+fn usage(message: &str) -> Failure {
+    Failure::Usage(message.to_owned())
+}
+
+const fn refuse(error: ConformancePublicationErrorV1) -> Failure {
+    Failure::Publication(error)
+}
+
+fn read(path: &OsStr) -> Result<Vec<u8>, Failure> {
+    std::fs::read(path).map_err(|error| {
+        Failure::Refused(format!("cannot read {}: {error}", path.to_string_lossy()))
+    })
+}
+
+/// The `--name value` pairs of a command line.
+struct Flags(Vec<(String, OsString)>);
+
+impl Flags {
+    fn parse(arguments: &[OsString], allowed: &[&str]) -> Result<Self, Failure> {
+        arguments
+            .chunks(2)
+            .map(|pair| -> Result<(String, OsString), Failure> {
+                let name = pair[0]
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("--"))
+                    .filter(|name| allowed.contains(name))
+                    .ok_or_else(|| usage("unknown flag"))?;
+                let value = pair.get(1).ok_or_else(|| usage("a flag has no value"))?;
+                Ok((name.to_owned(), value.clone()))
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    fn all(&self, name: &str) -> Vec<&OsStr> {
+        self.0
+            .iter()
+            .filter(|(flag, _)| flag == name)
+            .map(|(_, value)| value.as_os_str())
+            .collect()
+    }
+
+    fn has(&self, name: &str) -> bool {
+        !self.all(name).is_empty()
+    }
+
+    fn one(&self, name: &str) -> Result<&OsStr, Failure> {
+        match self.all(name).as_slice() {
+            [value] => Ok(*value),
+            _ => Err(Failure::Usage(format!("--{name} is required exactly once"))),
+        }
+    }
+
+    fn file(&self, name: &str) -> Result<Vec<u8>, Failure> {
+        read(self.one(name)?)
+    }
+
+    fn text(&self, name: &str) -> Result<String, Failure> {
+        self.one(name)?
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Failure::Usage(format!("--{name} is not UTF-8")))
+    }
+
+    fn hex(&self, name: &str) -> Result<[u8; 32], Failure> {
+        decode_hex_digest(&self.text(name)?)
+            .ok_or_else(|| Failure::Usage(format!("--{name} is not 64 lowercase hex digits")))
+    }
+
+    fn number<T: FromStr>(&self, name: &str) -> Result<T, Failure> {
+        self.text(name)?
+            .parse()
+            .map_err(|_| Failure::Usage(format!("--{name} is not a number")))
+    }
+
+    fn pins(&self) -> Result<ConformanceTrustPinsV1, Failure> {
+        Ok(ConformanceTrustPinsV1 {
+            operator_public_key: self.hex("operator-key")?,
+            anchor: ConformanceTrustAnchorV1 {
+                epoch: self.number("anchor-epoch")?,
+                policy_digest: self.hex("anchor-digest")?,
+            },
+            trusted_utc_second: parse_offline_valid_through_v1(&self.text("at")?)
+                .map_err(|_| Failure::Usage("--at is not YYYY-MM-DDTHH:MM:SSZ".to_owned()))?,
+        })
+    }
+}
+
+/// The CTP1 chain and TPS1 snapshot files with the pins.
+struct TrustFiles {
+    chain: Vec<Vec<u8>>,
+    snapshot: Vec<u8>,
+    pins: ConformanceTrustPinsV1,
+}
+
+impl TrustFiles {
+    fn load(flags: &Flags) -> Result<Self, Failure> {
+        Ok(Self {
+            chain: flags
+                .all("trust-policy")
+                .into_iter()
+                .map(read)
+                .collect::<Result<_, _>>()?,
+            snapshot: flags.file("trust-snapshot")?,
+            pins: flags.pins()?,
+        })
+    }
+
+    fn with<R>(&self, use_bundle: impl FnOnce(&ConformanceTrustBundleV1<'_>) -> R) -> R {
+        let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
+        use_bundle(&ConformanceTrustBundleV1 {
+            policy_chain: &chain,
+            trust_policy_snapshot: &self.snapshot,
+            pins: self.pins,
+        })
+    }
+}

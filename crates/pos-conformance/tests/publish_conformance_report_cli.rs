@@ -1,0 +1,329 @@
+#![cfg(target_os = "linux")]
+//! Process tests of the `publish-conformance-report` command line over a real store.
+
+pub mod support;
+
+use pos_conformance::{
+    ClaimLayerV1, ConformanceArtifactKindV1, ConformanceHistoryRecordKindV1 as Kind,
+    ConformanceHistoryV1, ConformanceRetentionV1, ConformanceWithdrawalReasonV1,
+    ConformanceWithdrawalV1,
+};
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::process::Command;
+use support::publication_fixture::{copy_tree, hex, operator, signer_key_id, Inputs, Sandbox};
+use support::TestResult;
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn run<S: AsRef<OsStr>>(arguments: &[S]) -> TestResult<Run> {
+    let output = Command::new(env!("CARGO_BIN_EXE_publish-conformance-report"))
+        .args(arguments)
+        .output()?;
+    Ok(Run {
+        code: output.status.code(),
+        stdout: String::from_utf8(output.stdout)?,
+        stderr: String::from_utf8(output.stderr)?,
+    })
+}
+
+fn strings(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|part| (*part).to_owned()).collect()
+}
+
+/// The inputs of one report, written as files in a sandbox.
+struct Cli {
+    sandbox: Sandbox,
+    inputs: Inputs,
+}
+
+impl Cli {
+    fn new() -> TestResult<Self> {
+        let sandbox = Sandbox::new()?;
+        let inputs = Inputs::new()?;
+        let files: [(&str, &[u8]); 8] = [
+            ("envelope.json", &inputs.envelope),
+            ("subject.bin", &inputs.subject),
+            ("profile.cpf1", &inputs.profile),
+            ("bundle.cfb1", &inputs.fixture_bundle),
+            ("evaluator.bin", &inputs.evaluator),
+            ("limitations.md", &inputs.limitations),
+            ("policy.ctp1", &inputs.chain[0]),
+            ("snapshot.tps1", &inputs.snapshot),
+        ];
+        for (name, bytes) in files {
+            fs::write(sandbox.path(name), bytes)?;
+        }
+        Ok(Self { sandbox, inputs })
+    }
+
+    fn file(&self, name: &str) -> String {
+        self.sandbox.path(name).to_string_lossy().into_owned()
+    }
+
+    fn pins(&self) -> Vec<String> {
+        strings(&[
+            "--operator-key",
+            &hex(&operator().verifying_key().to_bytes()),
+            "--anchor-epoch",
+            "1",
+            "--anchor-digest",
+            &hex(&self.inputs.pins.anchor.policy_digest),
+            "--at",
+            "2027-01-15T08:00:00Z",
+        ])
+    }
+
+    fn trust_files(&self) -> Vec<String> {
+        vec![
+            "--trust-policy".to_owned(),
+            self.file("policy.ctp1"),
+            "--trust-snapshot".to_owned(),
+            self.file("snapshot.tps1"),
+        ]
+    }
+
+    fn publish_report(&self, store: &str) -> TestResult<Run> {
+        let mut arguments = strings(&["publish-report", store]);
+        for (flag, name) in [
+            ("--envelope", "envelope.json"),
+            ("--subject", "subject.bin"),
+            ("--profile", "profile.cpf1"),
+            ("--fixture-bundle", "bundle.cfb1"),
+            ("--evaluator", "evaluator.bin"),
+            ("--limitations", "limitations.md"),
+        ] {
+            arguments.extend([flag.to_owned(), self.file(name)]);
+        }
+        arguments.extend(self.trust_files());
+        arguments.extend(self.pins());
+        run(&arguments)
+    }
+
+    fn verify(&self, store: &str, with_trust: bool) -> TestResult<Run> {
+        let mut arguments = strings(&[
+            "verify",
+            store,
+            "--report-digest",
+            &hex(&self.inputs.report.report_digest),
+        ]);
+        arguments.extend(self.pins());
+        if with_trust {
+            arguments.extend(self.trust_files());
+        }
+        run(&arguments)
+    }
+
+    /// Publish `history` and `record`, written as files, and return the command's result.
+    fn publish_governance(
+        &self,
+        store: &str,
+        history: &ConformanceHistoryV1,
+        record: &[u8],
+    ) -> TestResult<Run> {
+        fs::write(
+            self.sandbox.path("history.chs1"),
+            history.to_canonical_cbor()?,
+        )?;
+        fs::write(self.sandbox.path("record.cbor"), record)?;
+        let mut arguments = strings(&["publish-governance", store]);
+        arguments.extend([
+            "--history".to_owned(),
+            self.file("history.chs1"),
+            "--record".to_owned(),
+            self.file("record.cbor"),
+        ]);
+        arguments.extend(self.trust_files());
+        arguments.extend(self.pins());
+        run(&arguments)
+    }
+}
+
+#[test]
+fn every_command_succeeds_with_one_line_of_output() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    let report = hex(&cli.inputs.report.report_digest);
+    let profile = hex(&cli.inputs.report.profile_digest);
+
+    let init = run(&["init", &store])?;
+    assert_eq!(
+        (init.code, init.stdout.as_str()),
+        (Some(0), "initialized\n")
+    );
+
+    let published = cli.publish_report(&store)?;
+    assert_eq!(published.code, Some(0), "{}", published.stderr);
+    assert_eq!(published.stdout, format!("{report} published\n"));
+    let again = cli.publish_report(&store)?;
+    assert_eq!(again.stdout, format!("{report} already-published\n"));
+
+    let verified = cli.verify(&store, false)?;
+    assert_eq!(verified.code, Some(0), "{}", verified.stderr);
+    assert_eq!(verified.stdout, format!("{report} verified\n"));
+
+    let copy = cli.file("copy");
+    copy_tree(&cli.sandbox.path("store"), &cli.sandbox.path("copy"))?;
+    let air_gapped = cli.verify(&copy, true)?;
+    assert_eq!(air_gapped.code, Some(0), "{}", air_gapped.stderr);
+    assert_eq!(air_gapped.stdout, format!("{report} verified\n"));
+
+    let withdrawal = {
+        let mut record = ConformanceWithdrawalV1 {
+            withdrawn_report_digest: cli.inputs.report.report_digest,
+            withdrawn_claim_layers: vec![ClaimLayerV1::ArtifactIntegrity],
+            reason: ConformanceWithdrawalReasonV1::SubmitterRequest,
+            source: None,
+            epoch: 1,
+            signer_key_id: signer_key_id(),
+            record_digest: [0; 32],
+        };
+        record.record_digest = record.computed_record_digest();
+        record
+    };
+    let first = ConformanceHistoryV1::new(cli.inputs.report.profile_digest)
+        .append(Kind::Withdrawal, withdrawal.record_digest)?;
+    let governed = cli.publish_governance(&store, &first, &withdrawal.to_canonical_cbor()?)?;
+    assert_eq!(governed.code, Some(0), "{}", governed.stderr);
+    assert_eq!(governed.stdout, format!("{profile} 1 published\n"));
+    let flagged = cli.verify(&store, false)?;
+    assert_eq!(flagged.stdout, format!("{report} verified withdrawn\n"));
+
+    let retention = ConformanceRetentionV1::new(
+        cli.inputs.report.report_digest,
+        ConformanceArtifactKindV1::Report,
+        "2025-01-01",
+        0,
+    )?;
+    let second = first.append(Kind::Retention, retention.record_digest)?;
+    let governed = cli.publish_governance(&store, &second, &retention.to_canonical_cbor()?)?;
+    assert_eq!(governed.stdout, format!("{profile} 2 published\n"));
+    let removed = run(&strings(&[
+        "remove",
+        &store,
+        "--retention-record",
+        &hex(&retention.record_digest),
+        "--profile-digest",
+        &profile,
+        "--today",
+        "2027-01-01",
+        "--current-stable-major",
+        "2",
+    ]))?;
+    assert_eq!(removed.code, Some(0), "{}", removed.stderr);
+    assert_eq!(removed.stdout, format!("{report} removed\n"));
+
+    let gone = cli.verify(&store, false)?;
+    assert_eq!(gone.code, Some(1));
+    assert!(gone.stdout.is_empty());
+    assert!(gone.stderr.starts_with("refused: "), "{}", gone.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_refusal_is_one_line_on_stderr_with_exit_one() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    run(&["init", &store])?;
+    let existing = run(&["init", &store])?;
+    assert_eq!(existing.code, Some(1));
+    assert!(
+        existing.stderr.starts_with("refused: "),
+        "{}",
+        existing.stderr
+    );
+    assert!(existing.stdout.is_empty());
+
+    let missing_store = cli.verify(&cli.file("missing"), false)?;
+    assert_eq!(missing_store.code, Some(1));
+    assert!(missing_store.stderr.starts_with("refused: "));
+
+    let unreadable = run(&strings(&[
+        "publish-report",
+        &store,
+        "--envelope",
+        &cli.file("nothing"),
+    ]))?;
+    assert_eq!(unreadable.code, Some(1));
+    assert!(unreadable.stderr.starts_with("refused: cannot read "));
+    Ok(())
+}
+
+#[test]
+fn bad_usage_exits_two_with_a_usage_line() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    let digest = hex(&cli.inputs.report.report_digest);
+    let operator_key = hex(&operator().verifying_key().to_bytes());
+    let anchor = hex(&cli.inputs.pins.anchor.policy_digest);
+    let verify = |digest: &str, key: &str, epoch: &str, at: &str| {
+        strings(&[
+            "verify",
+            &store,
+            "--report-digest",
+            digest,
+            "--operator-key",
+            key,
+            "--anchor-epoch",
+            epoch,
+            "--anchor-digest",
+            &anchor,
+            "--at",
+            at,
+        ])
+    };
+    let at = "2027-01-15T08:00:00Z";
+    let with_pins = |mut arguments: Vec<String>| {
+        arguments.extend(cli.pins());
+        arguments
+    };
+    let cases: Vec<Vec<String>> = vec![
+        Vec::new(),
+        strings(&["init"]),
+        strings(&["bogus", &store]),
+        strings(&["init", &store, "--unexpected", "1"]),
+        strings(&["verify", &store, "--report-digest"]),
+        with_pins(strings(&["verify", &store])),
+        with_pins(strings(&[
+            "verify",
+            &store,
+            "--report-digest",
+            &digest,
+            "--report-digest",
+            &digest,
+        ])),
+        verify("not-hex", &operator_key, "1", at),
+        verify(&digest, "00", "1", at),
+        verify(&digest, &operator_key, "x", at),
+        verify(&digest, &operator_key, "1", "yesterday"),
+        strings(&["verify", &store, "--report-digest", &digest]),
+        strings(&["remove", &store, "--retention-record", "zz"]),
+    ];
+    for arguments in cases {
+        let result = run(&arguments)?;
+        assert_eq!(result.code, Some(2), "{arguments:?}: {}", result.stderr);
+        assert!(result.stderr.starts_with("usage: "), "{}", result.stderr);
+        assert!(result.stdout.is_empty());
+    }
+    let not_utf8 = Command::new(env!("CARGO_BIN_EXE_publish-conformance-report"))
+        .args([
+            OsStr::new("remove"),
+            OsStr::new(&store),
+            OsStr::new("--retention-record"),
+            OsStr::new(&digest),
+            OsStr::new("--profile-digest"),
+            OsStr::new(&digest),
+            OsStr::new("--today"),
+            OsStr::from_bytes(&[0xff]),
+            OsStr::new("--current-stable-major"),
+            OsStr::new("2"),
+        ])
+        .output()?;
+    assert_eq!(not_utf8.status.code(), Some(2));
+    Ok(())
+}

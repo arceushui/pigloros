@@ -522,3 +522,32 @@ pub(crate) fn governance_approvers(
         Err(ConformanceGovernanceErrorV1::NonCanonicalOrder)
     }
 }
+
+/// `(year, month, day)` of an exact `YYYY-MM-DD` Gregorian date in years 0001-9999.
+pub(crate) fn calendar_date(value: &str) -> Option<(u32, u32, u32)> {
+    let number = |start: usize, end: usize| {
+        value
+            .get(start..end)
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u32>().ok())
+    };
+    let separated =
+        value.len() == 10 && value.get(4..5) == Some("-") && value.get(7..8) == Some("-");
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    (separated
+        && year >= 1
+        && (1..=12).contains(&month)
+        && (1..=days_in_month(year, month)).contains(&day))
+    .then_some((year, month, day))
+}
+
+pub(crate) const fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}

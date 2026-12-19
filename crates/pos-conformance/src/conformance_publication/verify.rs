@@ -1,0 +1,181 @@
+//! Verification of a report from the bytes of a store alone.
+
+use super::{
+    admission, check_labels, claim_layers, ConformancePublicationErrorV1,
+    ConformancePublicationIndexV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
+    ConformanceTrustBundleV1, ConformanceTrustPinsV1, PublishedObjectKindV1, PublishedObjectV1,
+    VerifiedPublishedReportV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
+};
+use crate::{
+    verify_report_attestation_v1, ConformanceHistoryRecordKindV1 as Kind, ConformanceWithdrawalV1,
+    ConformanceWithdrawnReportV1, ProfileLifecycleV1, ReportAttestationArtifactsV1,
+    MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_REPORT_ATTESTATION_BYTES_V1,
+    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+};
+
+impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
+    /// Verify a published report with the trust the store holds for it and the caller's pins.
+    ///
+    /// Every named object is read back and checked against its name, the G1 attestation order
+    /// runs, the index entry and the label rules are checked again, and the latest history of
+    /// the profile is replayed.
+    ///
+    /// # Errors
+    /// Returns the first refusal: an unpublished report, a missing, removed, unsafe or altered
+    /// object, a trust or attestation failure, an index mismatch, a label violation, or a
+    /// history that does not replay or replays to Stable.
+    pub fn verify_published_report_v1(
+        &self,
+        report_digest: &[u8; 32],
+        pins: ConformanceTrustPinsV1,
+    ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
+        let index = self.require_index(report_digest)?;
+        let policies = index
+            .trust_policy_objects
+            .iter()
+            .map(|name| {
+                self.read_object(
+                    PublishedObjectV1 {
+                        kind: PublishedObjectKindV1::TrustPolicy,
+                        name: *name,
+                    },
+                    MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let snapshot = self.read_object(
+            PublishedObjectV1 {
+                kind: PublishedObjectKindV1::TrustSnapshot,
+                name: index.trust_snapshot_object,
+            },
+            MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+        )?;
+        let chain: Vec<&[u8]> = policies.iter().map(Vec::as_slice).collect();
+        self.verify_indexed(
+            &index,
+            &ConformanceTrustBundleV1 {
+                policy_chain: &chain,
+                trust_policy_snapshot: &snapshot,
+                pins,
+            },
+        )
+    }
+
+    /// Verify a published report with a caller-supplied trust bundle, such as a newer CTP1
+    /// chain that revokes a key or the report after it was published.
+    ///
+    /// # Errors
+    /// Returns the same refusals as [`Self::verify_published_report_v1`].
+    pub fn verify_published_report_with_trust_v1(
+        &self,
+        report_digest: &[u8; 32],
+        trust: &ConformanceTrustBundleV1<'_>,
+    ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
+        let index = self.require_index(report_digest)?;
+        self.verify_indexed(&index, trust)
+    }
+
+    fn verify_indexed(
+        &self,
+        index: &ConformancePublicationIndexV1,
+        trust: &ConformanceTrustBundleV1<'_>,
+    ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
+        let object =
+            |kind, name, max_bytes| self.read_object(PublishedObjectV1 { kind, name }, max_bytes);
+        let envelope = object(
+            PublishedObjectKindV1::ReportAttestation,
+            index.attestation_object,
+            MAX_REPORT_ATTESTATION_BYTES_V1,
+        )?;
+        let subject = object(
+            PublishedObjectKindV1::SubjectArtifact,
+            index.subject_object,
+            MAX_PUBLISHED_OBJECT_BYTES_V1,
+        )?;
+        let profile = object(
+            PublishedObjectKindV1::Profile,
+            index.profile_digest,
+            MAX_PUBLISHED_OBJECT_BYTES_V1,
+        )?;
+        let fixture_bundle = object(
+            PublishedObjectKindV1::FixtureBundle,
+            index.fixture_bundle_object,
+            MAX_PUBLISHED_OBJECT_BYTES_V1,
+        )?;
+        let evaluator_binary = object(
+            PublishedObjectKindV1::EvaluatorBinary,
+            index.evaluator_object,
+            MAX_PUBLISHED_OBJECT_BYTES_V1,
+        )?;
+        let limitations = object(
+            PublishedObjectKindV1::Limitations,
+            index.limitations_object,
+            MAX_PUBLISHED_OBJECT_BYTES_V1,
+        )?;
+        let attestation = verify_report_attestation_v1(
+            &envelope,
+            &admission(trust)?,
+            ReportAttestationArtifactsV1 {
+                subject_artifact: &subject,
+                profile_cpf1: &profile,
+                fixture_bundle: &fixture_bundle,
+                evaluator_binary: &evaluator_binary,
+            },
+        )
+        .map_err(ConformancePublicationErrorV1::Attestation)?;
+        let report = attestation.report();
+        if index.signer_key_id != *attestation.key_id()
+            || index.claim_layers != claim_layers(report)
+        {
+            return Err(ConformancePublicationErrorV1::IndexMismatch);
+        }
+        check_labels(report, &limitations)?;
+        let (lifecycle, withdrawals) = self.history_state(
+            &report.profile_digest,
+            &report.report_digest,
+            &self.report_cnr1(index)?,
+        )?;
+        Ok(VerifiedPublishedReportV1 {
+            attestation,
+            index: index.clone(),
+            lifecycle,
+            withdrawals,
+        })
+    }
+
+    /// Replay the latest history of a profile: its lifecycle and the withdrawals naming the
+    /// report with CNR1 bytes `cnr1`.
+    fn history_state(
+        &self,
+        profile_digest: &[u8; 32],
+        report_digest: &[u8; 32],
+        cnr1: &[u8],
+    ) -> Result<
+        (ProfileLifecycleV1, Vec<ConformanceWithdrawnReportV1>),
+        ConformancePublicationErrorV1,
+    > {
+        let Some(history) = self.latest_history(profile_digest)? else {
+            return Ok((ProfileLifecycleV1::Draft, Vec::new()));
+        };
+        let records = self.stored_records(&history.entries)?;
+        let record_refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let lifecycle = history
+            .replay(&record_refs)
+            .map_err(ConformancePublicationErrorV1::Governance)?
+            .lifecycle();
+        if lifecycle == ProfileLifecycleV1::Stable {
+            return Err(ConformancePublicationErrorV1::StableLifecycleRefused);
+        }
+        let withdrawals = history
+            .entries
+            .iter()
+            .zip(&records)
+            .filter(|(entry, _)| entry.record_kind == Kind::Withdrawal)
+            .filter_map(|(_, bytes)| ConformanceWithdrawalV1::from_canonical_cbor(bytes).ok())
+            .filter(|withdrawal| withdrawal.withdrawn_report_digest == *report_digest)
+            .map(|withdrawal| withdrawal.flag(cnr1))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ConformancePublicationErrorV1::Governance)?;
+        Ok((lifecycle, withdrawals))
+    }
+}
