@@ -16,16 +16,18 @@ use pos_local_erasure_loader::credentials::{open_exact_credentials, CredentialEr
 use pos_local_erasure_loader::revocation_signer::{
     GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME, GATEWAY_REVOCATION_SIGNER_SEED_BYTES,
 };
-use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 pub use pos_store::owner_store_installation::OwnerStoreInstallationV1;
-use pos_store::protected_sqlite_namespace::refuse_reserved_path;
+use pos_store::owner_store_installation::{
+    install_owner_store_namespace_v1, owner_store_namespace_absent_v1,
+};
 use pos_store::sqlite::SqliteStore;
+use zeroize::Zeroizing;
 
 use crate::gateway_signer::gateway_revocation_signer_identity_v1;
 use crate::mode_profile::{GatewayModeErrorV1, GatewayModeStoreLockV1};
 
-/// The epoch the installation registers the Gateway signer under.
-const INSTALLED_SIGNER_EPOCH: u64 = 1;
+/// The epoch of the first Gateway signer registration.
+const FIRST_SIGNER_EPOCH: u64 = 1;
 
 /// Closed failures of the Gateway store installation command.
 #[derive(Debug, thiserror::Error)]
@@ -42,13 +44,15 @@ pub enum GatewayStoreInstallationErrorV1 {
 }
 
 /// Install the store at `sqlite_path` for profile composition and register
-/// `signer` as the Gateway revocation signer at epoch 1.
+/// `signer` as the Gateway revocation signer at the registry's active epoch,
+/// epoch 1 for a registry without one.
 ///
-/// The signer is registered before the namespace is created, because an
-/// ordinary open is refused afterwards. A rerun on an installed store reports
-/// "already installed" and registers nothing; a wrong signer there is caught
-/// when the Gateway loads its signer. A refusal after the registration leaves
-/// the registered signer, and a rerun with it registers again unchanged.
+/// The installation preconditions are checked first, then the signer is
+/// registered, then the namespace is created: an ordinary open is refused
+/// afterwards. A rerun on an installed store reports "already installed" and
+/// registers nothing; a wrong signer there is caught when the Gateway loads
+/// its signer. A failure after the registration leaves the registered signer,
+/// and a rerun with it registers again unchanged.
 ///
 /// The operator asserts that no participant or ordinary process has the store
 /// open. `sqlite_path` names the main file directly, in an absolute private
@@ -72,23 +76,24 @@ pub fn install_gateway_store_v1(
     // A path without a directory gives an empty one, which the installation
     // refuses as not absolute.
     let (directory, main) = sqlite_path.rsplit_once('/').unwrap_or(("", sqlite_path));
-    if awaits_registration(sqlite_path) {
+    let directory = Path::new(directory);
+    if owner_store_namespace_absent_v1(directory, main)? {
         register_gateway_signer(sqlite_path, signer)?;
     }
-    Ok(install_owner_store_namespace_v1(
-        Path::new(directory),
-        main,
-    )?)
+    Ok(install_owner_store_namespace_v1(directory, main)?)
 }
 
-/// Whether `sqlite_path` is an existing file whose store has no protected
-/// namespace yet, the only state in which an ordinary open can register.
-fn awaits_registration(sqlite_path: &str) -> bool {
-    let path = Path::new(sqlite_path);
-    path.is_file() && refuse_reserved_path(path).is_ok()
+/// The epoch of the active Gateway signer, or the first epoch when none is
+/// registered.
+fn active_signer_epoch(registry: &KeyRegistryStateV1) -> u64 {
+    let identity = gateway_revocation_signer_identity_v1(FIRST_SIGNER_EPOCH);
+    registry
+        .active_key(&identity.owner_id, identity.role)
+        .map_or(FIRST_SIGNER_EPOCH, |record| record.identity.epoch)
 }
 
-/// Register `signer` in the store key registry under the Gateway identity.
+/// Register `signer` in the store key registry under the Gateway identity at
+/// the registry's active epoch.
 fn register_gateway_signer(
     sqlite_path: &str,
     signer: &SigningKeyMaterial,
@@ -98,7 +103,7 @@ fn register_gateway_signer(
         .load_key_registry()?
         .unwrap_or_else(KeyRegistryStateV1::new);
     registry.register_key(KeyRegistrationV1::new(
-        gateway_revocation_signer_identity_v1(INSTALLED_SIGNER_EPOCH),
+        gateway_revocation_signer_identity_v1(active_signer_epoch(&registry)),
         signer.material_digest(),
         Some(signer.public_verification_key()),
     ))?;
@@ -125,8 +130,8 @@ pub enum GatewayStoreInstallationCommandErrorV1 {
 /// Execute one `install-owner-store <sqlite-path>` command and return its
 /// terminal output.
 ///
-/// `credential_directory`, when present, holds exactly the signer credential, which is read
-/// and checked before the store is touched.
+/// `credential_directory`, when present, holds exactly the signer
+/// credential, which is read and checked before the store is touched.
 ///
 /// # Errors
 /// Returns [`GatewayStoreInstallationCommandErrorV1::Usage`] for any other
@@ -163,6 +168,7 @@ fn signer_from_credential(
         GATEWAY_REVOCATION_SIGNER_SEED_BYTES,
     )?;
     <[u8; GATEWAY_REVOCATION_SIGNER_SEED_BYTES]>::try_from(seed.as_slice())
+        .map(Zeroizing::new)
         .map(|seed| SigningKeyMaterial::from_seed(&seed))
         .map_err(|_| GatewayStoreInstallationCommandErrorV1::SignerSeed)
 }

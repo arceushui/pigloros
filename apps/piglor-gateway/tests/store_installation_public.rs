@@ -16,7 +16,10 @@ mod tests {
         execute, install_gateway_store_v1, GatewayStoreInstallationCommandErrorV1,
         GatewayStoreInstallationErrorV1, OwnerStoreInstallationV1,
     };
-    use pos_core::{EventStore, KeyRegistrationV1, KeyRegistryErrorV1, KeyRegistryStateV1};
+    use pos_core::{
+        deletion_receipt, EventStore, Hash, KeyDestructionRequestV1, KeyRegistrationV1,
+        KeyRegistryErrorV1, KeyRegistryStateV1,
+    };
     use pos_crypto::key_roles::SigningKeyMaterial;
     use pos_local_erasure_loader::credentials::CredentialErrorV1;
     use pos_local_erasure_loader::revocation_signer::GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME;
@@ -92,6 +95,13 @@ mod tests {
             })
     }
 
+    /// Whether the store holds no key registry yet.
+    fn registry_untouched(store: &Store) -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(SqliteStore::open(&store.path())?
+            .load_key_registry()?
+            .is_none())
+    }
+
     fn lock_refused(result: &Result<OwnerStoreInstallationV1, GatewayStoreInstallationErrorV1>) {
         assert!(matches!(
             result,
@@ -153,6 +163,7 @@ mod tests {
         fs::set_permissions(&main, fs::Permissions::from_mode(0o640))?;
         store_refused(install_gateway_store_v1(&store.path(), &signer(1)));
         assert!(!store.child().exists());
+        assert!(registry_untouched(&store)?);
         drop(GatewayModeStoreLockV1::exclusive(&store.path())?);
 
         // A symlinked main path shares the store's sibling lock, but the
@@ -165,6 +176,7 @@ mod tests {
             &signer(1),
         ));
         assert!(!store.child().exists());
+        assert!(registry_untouched(&store)?);
 
         // A trailing slash after the main file takes its lock but names no
         // main basename.
@@ -296,13 +308,18 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_after_registration_leaves_a_safe_rerun() -> TestResult {
+    fn a_failed_precondition_registers_nothing_and_a_rerun_is_safe() -> TestResult {
         let store = Store::new()?;
         let main = store.directory.path().join("main.db");
         fs::set_permissions(&main, fs::Permissions::from_mode(0o640))?;
         store_refused(install_gateway_store_v1(&store.path(), &signer(1)));
-        assert!(!store.child().exists());
+        assert!(registry_untouched(&store)?);
         fs::set_permissions(&main, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(
+            install_gateway_store_v1(&store.path(), &signer(1))?,
+            OwnerStoreInstallationV1::Installed
+        );
+        assert!(registered(&registry_after_removing_child(&store)?, 1, 1));
         assert!(matches!(
             install_gateway_store_v1(&store.path(), &signer(2)),
             Err(GatewayStoreInstallationErrorV1::Registry(
@@ -314,27 +331,74 @@ mod tests {
             install_gateway_store_v1(&store.path(), &signer(1))?,
             OwnerStoreInstallationV1::Installed
         );
-        assert!(registered(&registry_after_removing_child(&store)?, 1, 1));
         Ok(())
     }
 
     #[test]
-    fn a_higher_registered_epoch_refuses_the_installed_signer() -> TestResult {
+    fn a_non_wal_main_file_registers_nothing() -> TestResult {
         let store = Store::new()?;
+        let connection = rusqlite::Connection::open(store.path())?;
+        connection.pragma_update(None, "journal_mode", "DELETE")?;
+        drop(connection);
+        store_refused(install_gateway_store_v1(&store.path(), &signer(1)));
+        assert!(registry_untouched(&store)?);
+        Ok(())
+    }
+
+    fn seeded_registry(
+        store: &Store,
+        epoch: u64,
+        label: u8,
+    ) -> Result<KeyRegistryStateV1, Box<dyn std::error::Error>> {
         let mut registry = KeyRegistryStateV1::new();
-        registry.register_key(registration(2, 3))?;
+        registry.register_key(registration(epoch, label))?;
         SqliteStore::open(&store.path())?.save_key_registry(&registry)?;
-        for (key, expected) in [(1, "stale"), (3, "stale")] {
-            let Err(GatewayStoreInstallationErrorV1::Registry(KeyRegistryErrorV1::StaleEpoch {
-                requested,
-                active,
-                ..
-            })) = install_gateway_store_v1(&store.path(), &signer(key))
-            else {
-                std::panic::resume_unwind(Box::new(expected));
-            };
-            assert_eq!((requested, active), (1, 2));
-        }
+        Ok(registry)
+    }
+
+    #[test]
+    fn the_signer_registers_at_the_active_epoch() -> TestResult {
+        let store = Store::new()?;
+        seeded_registry(&store, 2, 3)?;
+        assert!(matches!(
+            install_gateway_store_v1(&store.path(), &signer(1)),
+            Err(GatewayStoreInstallationErrorV1::Registry(
+                KeyRegistryErrorV1::IdentityConflict
+            ))
+        ));
+        assert_eq!(
+            install_gateway_store_v1(&store.path(), &signer(3))?,
+            OwnerStoreInstallationV1::Installed
+        );
+        let registry = registry_after_removing_child(&store)?;
+        assert!(registered(&registry, 2, 3));
+        assert!(registry
+            .key_record(gateway_revocation_signer_identity_v1(1))
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_destroyed_active_epoch_refuses_a_stale_registration() -> TestResult {
+        let store = Store::new()?;
+        let mut registry = seeded_registry(&store, 2, 3)?;
+        let request = KeyDestructionRequestV1 {
+            identity: gateway_revocation_signer_identity_v1(2),
+            expected_material_digest: signer(3).material_digest(),
+            authorization_digest: Hash::from_bytes([9; 32]),
+        };
+        registry.begin_key_destruction(request)?;
+        registry.complete_key_destruction(request, deletion_receipt(&request))?;
+        SqliteStore::open(&store.path())?.save_key_registry(&registry)?;
+        let Err(GatewayStoreInstallationErrorV1::Registry(KeyRegistryErrorV1::StaleEpoch {
+            requested,
+            active,
+            ..
+        })) = install_gateway_store_v1(&store.path(), &signer(1))
+        else {
+            std::panic::resume_unwind(Box::new("expected the stale epoch refusal"));
+        };
+        assert_eq!((requested, active), (1, 2));
         assert!(!store.child().exists());
         Ok(())
     }
