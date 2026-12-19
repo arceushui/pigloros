@@ -331,25 +331,25 @@ const fn record_directory(kind: Kind) -> &'static str {
     }
 }
 
-/// Open `path` read-only without following a link or blocking on a special file.
+/// The open flags that refuse a link in the last component and never block on a special file.
 #[cfg(target_os = "linux")]
-fn open_file(path: &Path) -> Result<fs::File, ConformancePublicationErrorV1> {
-    rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .map(fs::File::from)
-    .map_err(io_error)
-}
+const READ_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
+    .union(rustix::fs::OFlags::NOFOLLOW)
+    .union(rustix::fs::OFlags::NONBLOCK)
+    .union(rustix::fs::OFlags::CLOEXEC);
 
-/// Open `path` read-only; stores can only be written on Linux, where the open is stricter.
-#[cfg(not(target_os = "linux"))]
+/// Open `path` read-only; on Linux without following a link or blocking on a special file.
 fn open_file(path: &Path) -> Result<fs::File, ConformancePublicationErrorV1> {
-    fs::File::open(path).map_err(io_error)
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::open(path, READ_FLAGS, rustix::fs::Mode::empty())
+            .map(fs::File::from)
+            .map_err(io_error)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        fs::File::open(path).map_err(io_error)
+    }
 }
 
 /// The metadata of `path` without following a link, or `None` when it does not exist.

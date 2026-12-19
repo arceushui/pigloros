@@ -34,16 +34,12 @@ pub enum EvidenceClassV1 {
 impl EvidenceClassV1 {
     const fn from_wire_code(code: u64) -> Option<Self> {
         match code {
-            0 => Some(Self::LocalRelaxationEngineeringEvidence),
+            Self::WIRE_CODE => Some(Self::LocalRelaxationEngineeringEvidence),
             _ => None,
         }
     }
 
-    const fn wire_code(self) -> u64 {
-        match self {
-            Self::LocalRelaxationEngineeringEvidence => 0,
-        }
-    }
+    const WIRE_CODE: u64 = 0;
 }
 
 /// The highest lifecycle a published report can support.
@@ -56,16 +52,12 @@ pub enum LifecycleCeilingV1 {
 impl LifecycleCeilingV1 {
     const fn from_wire_code(code: u64) -> Option<Self> {
         match code {
-            0 => Some(Self::Candidate),
+            Self::WIRE_CODE => Some(Self::Candidate),
             _ => None,
         }
     }
 
-    const fn wire_code(self) -> u64 {
-        match self {
-            Self::Candidate => 0,
-        }
-    }
+    const WIRE_CODE: u64 = 0;
 }
 
 /// One CPI1 report index entry.
@@ -173,8 +165,8 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
         for layer in &self.claim_layers {
             encoder.uint(u64::from(layer.wire_code()));
         }
-        encoder.uint(self.evidence_class.wire_code());
-        encoder.uint(self.lifecycle_ceiling.wire_code());
+        encoder.uint(EvidenceClassV1::WIRE_CODE);
+        encoder.uint(LifecycleCeilingV1::WIRE_CODE);
     }
 
     fn decode_body(body: Vec<Value>, record_digest: [u8; 32]) -> Result<Self, Error> {

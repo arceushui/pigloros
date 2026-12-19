@@ -496,7 +496,21 @@ fn the_index_codec_is_canonical_and_bounded() -> TestResult {
         }),
         out_of_bounds
     );
+    assert_eq!(
+        edited(|index| {
+            index.trust_policy_objects = vec![[1; 32]; MAX_PUBLISHED_TRUST_POLICIES_V1];
+        }),
+        None
+    );
     assert_eq!(edited(|index| index.claim_layers.clear()), out_of_bounds);
+    assert_eq!(index.validate(), Ok(()));
+    let mut invalid = index.clone();
+    invalid.claim_layers.clear();
+    invalid.record_digest = invalid.computed_record_digest();
+    assert_eq!(
+        invalid.validate(),
+        Err(ConformanceGovernanceErrorV1::FieldOutOfBounds)
+    );
     let unordered = Some(ConformanceGovernanceErrorV1::NonCanonicalOrder);
     assert_eq!(
         edited(|index| {
@@ -780,6 +794,7 @@ fn a_store_whose_directory_is_gone_refuses_every_operation() -> TestResult {
 fn every_record_kind_has_its_own_directory() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut store = sandbox.store()?;
+    let directories = ["cwv1", "ccf1", "ccr1", "cia1", "cwd1", "crt1", "cpr1"];
     for (number, kind) in [
         ConformanceHistoryRecordKindV1::Waiver,
         ConformanceHistoryRecordKindV1::Conflict,
@@ -792,10 +807,45 @@ fn every_record_kind_has_its_own_directory() -> TestResult {
     .into_iter()
     .enumerate()
     {
-        let entry = StoreEntryV1::Record(kind, [u8::try_from(number)?; 32]);
+        let digest = [u8::try_from(number)?; 32];
+        let entry = StoreEntryV1::Record(kind, digest);
         store.create(&entry, b"record")?;
         assert_eq!(store.read(&entry, 64)?, Some(b"record".to_vec()));
+        assert_eq!(
+            fs::read(
+                sandbox
+                    .path("store/records")
+                    .join(directories[number])
+                    .join(hex(&digest))
+                    .join("record.cbor")
+            )?,
+            b"record"
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn only_canonical_history_positions_in_range_count_as_the_latest() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut store = sandbox.store()?;
+    let profile = [4; 32];
+    assert_eq!(store.latest_history_position(&profile)?, None);
+    store.create(
+        &StoreEntryV1::History {
+            profile_digest: profile,
+            position: 1,
+        },
+        b"history",
+    )?;
+    assert_eq!(store.latest_history_position(&profile)?, Some(1));
+    let directory = sandbox.path("store/history").join(hex(&profile));
+    for name in ["0", "02", "4097", "x", "65536"] {
+        fs::create_dir(directory.join(name))?;
+        assert_eq!(store.latest_history_position(&profile)?, Some(1), "{name}");
+    }
+    fs::create_dir(directory.join("4096"))?;
+    assert_eq!(store.latest_history_position(&profile)?, Some(4096));
     Ok(())
 }
 

@@ -3,6 +3,7 @@
 
 pub mod support;
 
+use pos_conformance::conformance_publication::ConformancePublicationErrorV1;
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactKindV1, ConformanceHistoryRecordKindV1 as Kind,
     ConformanceHistoryV1, ConformanceRetentionV1, ConformanceWithdrawalReasonV1,
@@ -482,6 +483,29 @@ fn an_unreadable_input_or_missing_store_is_refused_at_its_own_step() -> TestResu
         "2",
     ]))?;
     assert_eq!(remove.code, Some(1));
+    Ok(())
+}
+
+#[test]
+fn an_input_file_is_refused_only_beyond_its_size_bound() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    run(&["init", &store])?;
+    let too_large = format!(
+        "refused: {}\n",
+        ConformancePublicationErrorV1::InputTooLarge
+    );
+    fs::write(cli.sandbox.path("snapshot.tps1"), vec![0_u8; 1024 * 1024])?;
+    let at_bound = cli.publish_report(&store)?;
+    assert_eq!(at_bound.code, Some(1));
+    assert_ne!(at_bound.stderr, too_large);
+    fs::write(
+        cli.sandbox.path("snapshot.tps1"),
+        vec![0_u8; 1024 * 1024 + 1],
+    )?;
+    let beyond = cli.publish_report(&store)?;
+    assert_eq!(beyond.code, Some(1));
+    assert_eq!(beyond.stderr, too_large);
     Ok(())
 }
 

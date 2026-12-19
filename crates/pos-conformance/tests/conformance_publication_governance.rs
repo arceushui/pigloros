@@ -21,7 +21,9 @@ use pos_conformance::{
     ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1, ImplementationIdentityV1,
     ProfileLifecycleV1,
 };
-use support::publication_fixture::{signer_key_id, sweep, tree_snapshot, Inputs, Sandbox};
+use support::publication_fixture::{
+    signer_key_id, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS,
+};
 use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
@@ -302,6 +304,84 @@ fn a_correction_needs_its_impact_analysis_and_every_naming_report() -> TestResul
         .err(),
         Some(Error::WithdrawalMissing(report))
     );
+    Ok(())
+}
+
+#[test]
+fn a_withdrawal_of_another_report_does_not_satisfy_a_correction() -> TestResult {
+    let (_sandbox, mut publisher, inputs) = published()?;
+    let other = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])?;
+    other.publish(&mut publisher)?;
+    let (first, second) = (inputs.report.report_digest, other.report.report_digest);
+    let mut affected = vec![
+        ConformanceAffectedReportV1 {
+            report_digest: first,
+            effect: ConformanceImpactEffectV1::Withdrawn,
+        },
+        ConformanceAffectedReportV1 {
+            report_digest: second,
+            effect: ConformanceImpactEffectV1::Unaffected,
+        },
+    ];
+    affected.sort_by_key(|entry| entry.report_digest);
+    let (correction, impact) = correction(inputs.report.fixture_bundle_digest, affected);
+    let source = ConformanceWithdrawalSourceV1 {
+        kind: ConformanceWithdrawalSourceKindV1::Correction,
+        record_digest: correction.record_digest,
+    };
+    let foreign_source = ConformanceWithdrawalSourceV1 {
+        kind: ConformanceWithdrawalSourceKindV1::Correction,
+        record_digest: [0x42; 32],
+    };
+    for (report, source) in [(second, source), (first, foreign_source)] {
+        let withdrawn = withdrawal(
+            report,
+            ConformanceWithdrawalReasonV1::Corrected,
+            Some(source),
+            1,
+            signer_key_id(),
+        );
+        let history = history_of(
+            inputs.report.profile_digest,
+            &[
+                (Kind::Correction, correction.record_digest),
+                (Kind::ImpactAnalysis, impact.record_digest),
+                (Kind::Withdrawal, withdrawn.record_digest),
+            ],
+        )?;
+        let records = [
+            correction.to_canonical_cbor()?,
+            impact.to_canonical_cbor()?,
+            withdrawn.to_canonical_cbor()?,
+        ];
+        let record_refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            governance(&mut publisher, &inputs, &history, &record_refs)?.err(),
+            Some(Error::WithdrawalMissing(first))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_correction_of_a_digest_no_report_names_needs_no_affected_report() -> TestResult {
+    let (_sandbox, mut publisher, inputs) = published()?;
+    let (correction, impact) = correction([0x99; 32], Vec::new());
+    let history = history_of(
+        inputs.report.profile_digest,
+        &[
+            (Kind::Correction, correction.record_digest),
+            (Kind::ImpactAnalysis, impact.record_digest),
+        ],
+    )?;
+    let records = [correction.to_canonical_cbor()?, impact.to_canonical_cbor()?];
+    let receipt = governance(
+        &mut publisher,
+        &inputs,
+        &history,
+        &[&records[0], &records[1]],
+    )??;
+    assert_eq!(receipt.outcome, PublicationOutcomeV1::Published);
     Ok(())
 }
 
