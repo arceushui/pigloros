@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use pos_core::{
-    ConsentLeaseGenerationV1, ErasureContainmentGateV1, ErasureProtectedOperationV1,
+    ConsentLeaseGenerationV1, ErasureContainmentGateV1, ErasureProtectedOperationV1, TimelineId,
     EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -250,6 +250,25 @@ fn reject_extra_rows(
     })
 }
 
+/// The Timelines the rows name that have no B6 row, each once, in row order.
+fn unfrozen_row_timelines(
+    conn: &Connection,
+    rows: &[JournalRow],
+) -> Result<Vec<TimelineId>, Refusal> {
+    rows.iter().try_fold(Vec::new(), |mut named, row| {
+        let timeline = row.request.timeline;
+        if named.contains(&timeline) {
+            return Ok(named);
+        }
+        timeline_is_frozen(conn, row).map(|frozen| {
+            if !frozen {
+                named.push(timeline);
+            }
+            named
+        })
+    })
+}
+
 /// One I5 readback transaction body.
 fn inventory(
     conn: &Connection,
@@ -309,6 +328,30 @@ impl SqliteStore {
                 .and_then(|gate| {
                     run_transaction(&self.conn, |conn| self.readback(conn, &gate, generation))
                 })
+        })
+    }
+
+    /// The Timelines the journal rows name, except frozen ones, each once, in row order.
+    ///
+    /// Every row counts, whatever its state. A Timeline with a B6 row is
+    /// frozen and left out.
+    ///
+    /// # Errors
+    /// Returns `Authority(LeaseFenced)` for a stale lease generation,
+    /// `Corrupt` for a row that does not decode or a malformed B6 row, and
+    /// `RetryBoundExhausted` or `Indeterminate` for a transaction that never
+    /// began or whose outcome is unknown.
+    pub fn consent_revocation_journal_timelines(
+        &self,
+        generation: ConsentLeaseGenerationV1,
+        sleep: &mut dyn FnMut(Duration),
+    ) -> Result<Vec<TimelineId>, Refusal> {
+        with_begin_retry(sleep, || {
+            run_transaction(&self.conn, |conn| {
+                fence(conn, generation)
+                    .and_then(|()| all_rows(conn))
+                    .and_then(|rows| unfrozen_row_timelines(conn, &rows))
+            })
         })
     }
 }

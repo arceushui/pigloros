@@ -326,6 +326,36 @@ fn the_journal_retries_its_hold_on_the_callers_schedule() -> TestResult {
 }
 
 #[test]
+fn the_journal_timelines_are_listed_on_the_callers_schedule() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("leased composition carries a generation")?;
+    let mut slept = Vec::new();
+    let refused = fixture.while_busy(|| {
+        view.consent_revocation_journal_timelines(generation, &mut |wait| slept.push(wait))
+    })?;
+    assert_eq!(refused, Err(Refusal::RetryBoundExhausted));
+    assert_eq!(slept, backoff());
+    assert_eq!(
+        view.consent_revocation_journal_timelines(generation, &mut |_| {}),
+        Ok(Vec::new())
+    );
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_timeline_a_journal_row_names_is_listed() -> TestResult {
+    let fixture = Fixture::with_pending_row()?;
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("leased composition carries a generation")?;
+    let listed = view.consent_revocation_journal_timelines(generation, &mut |_| {})?;
+    assert_eq!(listed.len(), 1);
+    view.close()?;
+    Ok(())
+}
+
+#[test]
 fn a_scheduled_refusal_reaches_a_call_inside_a_longer_command() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;

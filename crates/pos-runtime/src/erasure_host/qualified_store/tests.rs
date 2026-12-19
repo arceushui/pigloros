@@ -412,3 +412,27 @@ fn the_journal_port_restamps_a_pending_row_and_fences_a_stale_generation() -> Te
     view.close().map_err(|_| "close")?;
     Ok(())
 }
+
+#[test]
+fn the_journal_port_lists_the_row_timelines_and_fences_a_stale_generation() -> TestResult {
+    let fixture = Fixture::with_pending_row()?;
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("a leased composition carries a generation")?;
+    let later = ConsentLeaseGenerationV1::new(generation.get() + 1).ok_or("generation")?;
+    assert!(
+        ConsentRevocationJournalStoreV1::consent_revocation_journal_timelines(
+            &view,
+            later,
+            &mut no_sleep
+        )
+        .is_err()
+    );
+    let listed = ConsentRevocationJournalStoreV1::consent_revocation_journal_timelines(
+        &view,
+        generation,
+        &mut no_sleep,
+    )?;
+    assert_eq!(listed.len(), 1);
+    view.close().map_err(|_| "close")?;
+    Ok(())
+}

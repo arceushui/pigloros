@@ -8,7 +8,7 @@ pub use journal::{
 };
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-use pos_core::ConsentLeaseGenerationV1;
+use pos_core::{ConsentLeaseGenerationV1, TimelineId};
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 use pos_store::sqlite::{
     consent_revocation_signing::ConsentRevocationSigningV1,
@@ -56,6 +56,13 @@ pub(super) trait ConsentRevocationJournalStoreV1 {
         generation: ConsentLeaseGenerationV1,
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<(), Refusal>;
+
+    /// The Timelines the journal rows name, except frozen ones, each once.
+    fn consent_revocation_journal_timelines(
+        &self,
+        generation: ConsentLeaseGenerationV1,
+        sleep: &mut dyn FnMut(Duration),
+    ) -> Result<Vec<TimelineId>, Refusal>;
 }
 
 /// The store side of the revocation journal.
@@ -101,6 +108,14 @@ impl ConsentRevocationJournalStoreV1 for pos_store::sqlite::SqliteStore {
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<(), Refusal> {
         Self::verify_consent_revocation_journal(self, generation, sleep)
+    }
+
+    fn consent_revocation_journal_timelines(
+        &self,
+        generation: ConsentLeaseGenerationV1,
+        sleep: &mut dyn FnMut(Duration),
+    ) -> Result<Vec<TimelineId>, Refusal> {
+        Self::consent_revocation_journal_timelines(self, generation, sleep)
     }
 }
 
