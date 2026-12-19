@@ -106,7 +106,7 @@ macro_rules! submit {
     }};
 }
 
-#[cfg(all(target_os = "linux", test))]
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod consent_revocation;
 pub mod decision_preview;
 pub mod erasure;
@@ -3118,6 +3118,29 @@ async fn worker_loop_async(
         }
     }
     drop(pending);
+    close_store_after_drain(state.store, lifecycle_state.as_ref());
+}
+
+/// End the host's store after a clean drain. A refused close leaves the
+/// connection retained until the process exits and marks the executor
+/// unhealthy.
+fn close_store_after_drain(store: ExecutorStore, lifecycle_state: &Mutex<LifecycleState>) {
+    let closed = match store {
+        ExecutorStore::Host(host, slot) => {
+            drop(slot);
+            host.close().is_ok()
+        }
+        #[cfg(test)]
+        ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => true,
+    };
+    if !closed {
+        set_lifecycle_state(
+            lifecycle_state,
+            LifecycleState::Unhealthy {
+                retryable_shutdown: false,
+            },
+        );
+    }
 }
 
 enum QueueDrainOutcome {
