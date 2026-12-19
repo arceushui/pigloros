@@ -977,7 +977,7 @@ async fn register_prediction(
 
 impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
-        let retry_after = retry_after_seconds(&self);
+        let retry_after = retry_hint(&self);
         let stale = matches!(self, Self::Store(CoreError::ModeBindingStale));
         mark_mode_binding_stale(
             with_retry_after(ProblemV1::from(self).into_response(), retry_after),
@@ -1006,13 +1006,21 @@ fn with_retry_after(mut response: Response, retry_after: Option<u64>) -> Respons
 
 const REVOCATION_RETRY_AFTER_SECONDS: u64 = 2;
 
-const fn retry_after_seconds(error: &GatewayError) -> Option<u64> {
+const fn retry_hint(error: &GatewayError) -> Option<u64> {
     match error {
-        GatewayError::DenialRecordLimitReached {
-            retry_after_seconds,
-        } => Some(*retry_after_seconds),
         GatewayError::ConsentRevocationNotInEffect => Some(REVOCATION_RETRY_AFTER_SECONDS),
-        _ => None,
+        other => retry_after_seconds(other),
+    }
+}
+
+const fn retry_after_seconds(error: &GatewayError) -> Option<u64> {
+    if let GatewayError::DenialRecordLimitReached {
+        retry_after_seconds,
+    } = error
+    {
+        Some(*retry_after_seconds)
+    } else {
+        None
     }
 }
 

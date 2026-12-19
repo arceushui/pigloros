@@ -327,13 +327,19 @@ pub(super) fn journaled_revocation(
         .origin()
         .generation()
         .ok_or_else(unjournaled)?;
+    let host = journaled_host(store).ok_or_else(unjournaled)?;
+    run_on_host(host, append, generation)
+}
+
+fn journaled_host(store: &mut ExecutorStore) -> Option<&mut ErasureExecutionHostV1> {
     match store {
         ExecutorStore::Host(host, _) => {
-            journal_of(host).map_err(|_| unjournaled())?;
-            run_on_host(host, append, generation)
+            let host = host.as_mut();
+            let opened = journal_of(host).is_ok();
+            opened.then_some(host)
         }
         #[cfg(test)]
-        ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => Err(unjournaled()),
+        ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => None,
     }
 }
 

@@ -2463,10 +2463,16 @@ impl Gateway {
             {
                 GatewayError::ConsentRevocationAlreadyRecorded
             }
+            other => self.fence_consent_append_failure(other),
+        }
+    }
+
+    fn revocation_failure(&self, error: executor::StoreExecutorError) -> GatewayError {
+        match error {
             executor::StoreExecutorError::Store(
                 CoreError::StoreBusy | CoreError::ErasureContainmentUnavailable,
             ) => GatewayError::ConsentRevocationNotInEffect,
-            other => self.fence_consent_append_failure(other),
+            other => self.revocation_append_failure(other),
         }
     }
 
@@ -3350,7 +3356,7 @@ impl Gateway {
             .await
         {
             Ok(event) => event,
-            Err(error) => return Err(self.revocation_append_failure(error)),
+            Err(error) => return Err(self.revocation_failure(error)),
         };
         self.enqueue_consent_cleanup(scope).await;
         #[cfg(not(test))]
@@ -7046,7 +7052,7 @@ mod tests {
             CoreError::ErasureContainmentUnavailable,
         ] {
             assert!(matches!(
-                gateway.revocation_append_failure(executor::StoreExecutorError::Store(refusal)),
+                gateway.revocation_failure(executor::StoreExecutorError::Store(refusal)),
                 GatewayError::ConsentRevocationNotInEffect
             ));
         }

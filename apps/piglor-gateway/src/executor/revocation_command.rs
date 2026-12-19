@@ -90,6 +90,12 @@ pub(super) const fn authority_error(error: StoreAuthorityError) -> ConsentAuthor
 pub(super) fn refusal_to_core(refusal: Refusal) -> CoreError {
     match refusal {
         Refusal::Authority(error) => CoreError::ConsentAuthority(authority_error(error)),
+        other => unproved_refusal(other),
+    }
+}
+
+fn unproved_refusal(refusal: Refusal) -> CoreError {
+    match refusal {
         Refusal::RetryBoundExhausted => CoreError::StoreBusy,
         Refusal::ContainmentUnavailable => CoreError::ErasureContainmentUnavailable,
         other => CoreError::Storage(other.to_string()),
