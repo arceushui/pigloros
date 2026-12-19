@@ -228,8 +228,8 @@ mod linux {
                     staged
                         .write_all(file.file.bytes)
                         .map_err(|_| PublicationError::DurabilitySyncFailed)
-                        .and_then(|()| sync_fd(&staged))
-                        .and_then(|()| sync_fd(&directory))
+                        .and_then(|()| fs::fsync(&staged).map_err(sync_error))
+                        .and_then(|()| fs::fsync(&directory).map_err(sync_error))
                 })
             })
         }
@@ -244,7 +244,7 @@ mod linux {
 
         fn verify_and_sync(&self, files: &[ValidatedFile<'_>]) -> Result<(), PublicationError> {
             verify_directory_closure(&self.staging, &ExpectedDirectory::from_files(files))
-                .and_then(|()| sync_fd(&self.staging))
+                .and_then(|()| fs::fsync(&self.staging).map_err(sync_error))
         }
 
         fn abort(&mut self) -> Result<(), PublicationError> {
@@ -284,7 +284,7 @@ mod linux {
                     .map_err(map_publish_error)
                     .and_then(|()| {
                         publication.staging_present = false;
-                        sync_fd(&publication.parent)
+                        fs::fsync(&publication.parent).map_err(sync_error)
                     })
                 });
             match result {
@@ -386,7 +386,7 @@ mod linux {
         open_directory(parent, staging_name).and_then(|staging| {
             fs::fchmod(&staging, Mode::from_raw_mode(0o700))
                 .map_err(|_| PublicationError::DurabilitySyncFailed)
-                .and_then(|()| sync_fd(&staging))
+                .and_then(|()| fs::fsync(&staging).map_err(sync_error))
                 .and_then(|()| {
                     staging_identity(
                         parent,
@@ -696,7 +696,9 @@ mod linux {
             Ok(()) | Err(Errno::EXIST) => {}
             Err(error) => return Err(map_open_error(error)),
         }
-        sync_fd(parent).and_then(|()| open_directory(parent, name))
+        fs::fsync(parent)
+            .map_err(sync_error)
+            .and_then(|()| open_directory(parent, name))
     }
 
     fn open_directory<PathArg: rustix::path::Arg>(
@@ -747,19 +749,15 @@ mod linux {
     ) -> Result<DirectoryIdentity, PublicationError> {
         let mode = Mode::from_raw_mode(metadata.st_mode);
         let writable_by_others = mode.intersects(Mode::WGRP.union(Mode::WOTH));
-        if FileType::from_raw_mode(metadata.st_mode) != FileType::Directory {
-            return Err(PublicationError::UntrustedDirectory);
+        let owned_directory = (FileType::from_raw_mode(metadata.st_mode), metadata.st_uid)
+            == (FileType::Directory, effective_uid);
+        let owner_usable = mode.contains(Mode::WUSR.union(Mode::XUSR));
+        let others_confined = !writable_by_others || mode.contains(Mode::SVTX);
+        if owned_directory && owner_usable && others_confined {
+            Ok(directory_identity(metadata))
+        } else {
+            Err(PublicationError::UntrustedDirectory)
         }
-        if metadata.st_uid != effective_uid {
-            return Err(PublicationError::UntrustedDirectory);
-        }
-        if !mode.contains(Mode::WUSR.union(Mode::XUSR)) {
-            return Err(PublicationError::UntrustedDirectory);
-        }
-        if writable_by_others && !mode.contains(Mode::SVTX) {
-            return Err(PublicationError::UntrustedDirectory);
-        }
-        Ok(directory_identity(metadata))
     }
 
     const fn directory_identity(metadata: rustix::fs::Stat) -> DirectoryIdentity {
@@ -867,7 +865,7 @@ mod linux {
     fn unlink_empty_directory(parent: &OwnedFd, name: &CStr) -> Result<(), PublicationError> {
         fs::unlinkat(parent, name, AtFlags::REMOVEDIR)
             .map_err(map_open_error)
-            .and_then(|()| sync_fd(parent))
+            .and_then(|()| fs::fsync(parent).map_err(sync_error))
     }
 
     fn remove_directory_contents(directory: &OwnedFd) -> Result<(), PublicationError> {
@@ -895,7 +893,7 @@ mod linux {
                             fs::unlinkat(directory, name, AtFlags::REMOVEDIR)
                                 .map_err(map_open_error)
                         })
-                        .and_then(|()| sync_fd(directory))
+                        .and_then(|()| fs::fsync(directory).map_err(sync_error))
                 }),
                 FileType::RegularFile => open_at2(
                     directory,
@@ -915,7 +913,7 @@ mod linux {
                             {
                                 fs::unlinkat(directory, name, AtFlags::empty())
                                     .map_err(map_open_error)
-                                    .and_then(|()| sync_fd(directory))
+                                    .and_then(|()| fs::fsync(directory).map_err(sync_error))
                             } else {
                                 Err(PublicationError::UntrustedDirectory)
                             }
@@ -926,8 +924,8 @@ mod linux {
             })
     }
 
-    fn sync_fd<Fd: std::os::fd::AsFd>(fd: Fd) -> Result<(), PublicationError> {
-        fs::fsync(fd).map_err(|_| PublicationError::DurabilitySyncFailed)
+    const fn sync_error(_: Errno) -> PublicationError {
+        PublicationError::DurabilitySyncFailed
     }
 
     const fn map_open_error(error: Errno) -> PublicationError {
@@ -1084,6 +1082,325 @@ mod linux {
                 open_or_create_directory(&parent, OsStr::new("child")),
                 Err(PublicationError::UntrustedDirectory)
             ));
+            Ok(())
+        }
+
+        type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+        struct Scratch {
+            root: std::path::PathBuf,
+        }
+
+        impl Scratch {
+            fn new() -> Result<Self, std::io::Error> {
+                use std::os::unix::fs::DirBuilderExt as _;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+                let root = std::env::temp_dir().join(format!(
+                    "pigloros-atomic-unit-{}-{}",
+                    std::process::id(),
+                    SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                ));
+                std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+                Ok(Self { root })
+            }
+
+            fn path(&self) -> &Path {
+                &self.root
+            }
+
+            fn open(&self) -> Result<OwnedFd, PublicationError> {
+                fs::open(
+                    &self.root,
+                    OFlags::RDONLY
+                        .union(OFlags::DIRECTORY)
+                        .union(OFlags::CLOEXEC),
+                    Mode::empty(),
+                )
+                .map_err(map_open_error)
+            }
+
+            fn private_directory(&self, name: &str) -> Result<std::path::PathBuf, std::io::Error> {
+                let path = self.root.join(name);
+                std::fs::create_dir(&path)?;
+                set_mode(&path, 0o700)?;
+                Ok(path)
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                drop(set_mode(&self.root, 0o700));
+                drop(std::fs::remove_dir_all(&self.root));
+            }
+        }
+
+        fn set_mode(path: &Path, mode: u32) -> Result<(), std::io::Error> {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        }
+
+        fn entry_count(path: &Path) -> Result<usize, std::io::Error> {
+            Ok(std::fs::read_dir(path)?.count())
+        }
+
+        fn directory_stat() -> Result<rustix::fs::Stat, PublicationError> {
+            let mut stat =
+                fs::statat(CWD, Path::new("."), AtFlags::empty()).map_err(map_open_error)?;
+            stat.st_mode = FileType::Directory.as_raw_mode() | 0o700;
+            Ok(stat)
+        }
+
+        #[test]
+        fn private_staging_requires_every_property() -> TestResult {
+            let stat = directory_stat()?;
+            let parent = directory_identity(stat);
+            let uid = stat.st_uid;
+            assert_eq!(validate_private_staging(stat, parent, uid)?, parent);
+
+            let mut not_a_directory = stat;
+            not_a_directory.st_mode = FileType::RegularFile.as_raw_mode() | 0o700;
+            let mut not_private = stat;
+            not_private.st_mode = FileType::Directory.as_raw_mode() | 0o755;
+            let other_device = DirectoryIdentity {
+                device: parent.device.wrapping_add(1),
+                inode: parent.inode,
+            };
+            let refused = [
+                validate_private_staging(not_a_directory, parent, uid),
+                validate_private_staging(not_private, parent, uid),
+                validate_private_staging(stat, parent, uid.wrapping_add(1)),
+                validate_private_staging(stat, other_device, uid),
+            ];
+            for result in refused {
+                assert_eq!(result, Err(PublicationError::UntrustedDirectory));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn a_trusted_parent_is_an_owned_directory_with_usable_modes() -> TestResult {
+            let stat = directory_stat()?;
+            let uid = stat.st_uid;
+            let with_mode = |mode: u32| {
+                let mut stat = stat;
+                stat.st_mode = FileType::Directory.as_raw_mode() | mode;
+                stat
+            };
+            for mode in [0o700, 0o755, 0o1777] {
+                assert_eq!(
+                    validate_trusted_parent(with_mode(mode), uid)?,
+                    directory_identity(stat),
+                    "{mode:o}"
+                );
+            }
+            for mode in [0o500, 0o600, 0o770, 0o707, 0o777] {
+                assert_eq!(
+                    validate_trusted_parent(with_mode(mode), uid),
+                    Err(PublicationError::UntrustedDirectory),
+                    "{mode:o}"
+                );
+            }
+            let mut regular = stat;
+            regular.st_mode = FileType::RegularFile.as_raw_mode() | 0o700;
+            assert_eq!(
+                validate_trusted_parent(regular, uid),
+                Err(PublicationError::UntrustedDirectory)
+            );
+            assert_eq!(
+                validate_trusted_parent(stat, uid.wrapping_add(1)),
+                Err(PublicationError::UntrustedDirectory)
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn identities_must_match() {
+            assert_eq!(require_unchanged_identity(&1_u8, &1), Ok(()));
+            assert_eq!(
+                require_unchanged_identity(&1_u8, &2),
+                Err(PublicationError::UntrustedDirectory)
+            );
+        }
+
+        #[test]
+        fn a_destination_without_a_directory_part_resolves_in_the_working_directory() {
+            let bare = open_parent(Path::new("out")).map(|parent| parent.parent_identity);
+            let dotted = open_parent(Path::new("./out")).map(|parent| parent.parent_identity);
+            assert_eq!(bare, dotted);
+        }
+
+        fn expected_file(name: &'static str, bytes: &'static [u8]) -> TreeFileV1<'static> {
+            TreeFileV1 {
+                relative_path: Path::new(name),
+                bytes,
+            }
+        }
+
+        fn expected_tree() -> ExpectedDirectory<'static> {
+            let mut nested = ExpectedDirectory::default();
+            nested
+                .files
+                .insert(b"g".to_vec(), expected_file("d/g", b"xy"));
+            let mut expected = ExpectedDirectory::default();
+            expected
+                .files
+                .insert(b"f".to_vec(), expected_file("f", b"abc"));
+            expected.directories.insert(b"d".to_vec(), nested);
+            expected
+        }
+
+        fn matching_tree(scratch: &Scratch) -> Result<(), std::io::Error> {
+            std::fs::write(scratch.path().join("f"), b"abc")?;
+            let nested = scratch.private_directory("d")?;
+            std::fs::write(nested.join("g"), b"xy")
+        }
+
+        fn closure(scratch: &Scratch) -> Result<(), PublicationError> {
+            verify_directory_closure(&scratch.open()?, &expected_tree())
+        }
+
+        #[test]
+        fn a_tree_that_matches_is_verified() -> TestResult {
+            let scratch = Scratch::new()?;
+            matching_tree(&scratch)?;
+            closure(&scratch)?;
+            Ok(())
+        }
+
+        fn tamper(label: &str, scratch: &Scratch) -> Result<(), std::io::Error> {
+            let path = |name: &str| scratch.path().join(name);
+            match label {
+                "extra nested file" => std::fs::write(path("d/extra"), b""),
+                "missing file" => std::fs::remove_file(path("f")),
+                "same size, other bytes" => std::fs::write(path("f"), b"abd"),
+                "other size" => std::fs::write(path("f"), b"abcd"),
+                "directory in place of a file" => {
+                    std::fs::remove_file(path("f"))?;
+                    scratch.private_directory("f").map(drop)
+                }
+                "file in place of a directory" => {
+                    std::fs::remove_dir_all(path("d"))?;
+                    std::fs::write(path("d"), b"")
+                }
+                "directory that is not private" => set_mode(&path("d"), 0o755),
+                _ => {
+                    std::fs::remove_file(path("f"))?;
+                    std::os::unix::fs::symlink("g", path("f"))
+                }
+            }
+        }
+
+        #[test]
+        fn a_tree_that_differs_is_refused() -> TestResult {
+            let cases = [
+                ("extra nested file", PublicationError::UntrustedDirectory),
+                ("missing file", PublicationError::UntrustedDirectory),
+                ("same size, other bytes", PublicationError::ContentMismatch),
+                ("other size", PublicationError::ContentMismatch),
+                (
+                    "directory in place of a file",
+                    PublicationError::UntrustedDirectory,
+                ),
+                (
+                    "file in place of a directory",
+                    PublicationError::UntrustedDirectory,
+                ),
+                (
+                    "directory that is not private",
+                    PublicationError::UntrustedDirectory,
+                ),
+                (
+                    "symbolic link in place of a file",
+                    PublicationError::SymlinkDetected,
+                ),
+            ];
+            for (label, error) in cases {
+                let scratch = Scratch::new()?;
+                matching_tree(&scratch)?;
+                tamper(label, &scratch)?;
+                assert_eq!(closure(&scratch), Err(error), "{label}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn every_expected_entry_must_be_seen_by_name() {
+            let mut expected = ExpectedDirectory::default();
+            expected
+                .files
+                .insert(b"f".to_vec(), expected_file("f", b""));
+            expected
+                .directories
+                .insert(b"d".to_vec(), ExpectedDirectory::default());
+            let seen = |names: &[&[u8]]| {
+                let set = names.iter().map(|name| name.to_vec()).collect();
+                verify_all_expected_entries_seen(&expected, &set).is_ok()
+            };
+            assert!(seen(&[b"d", b"f"]));
+            assert!(!seen(&[b"d", b"x"]));
+            assert!(!seen(&[b"f", b"x"]));
+            assert!(!seen(&[b"d", b"f", b"x"]));
+            assert!(!seen(&[b"d"]));
+        }
+
+        fn staged(scratch: &Scratch) -> Result<AtomicPublication, PublicationError> {
+            AtomicTreeParentV1::open(&scratch.path().join("out"))?.stage()
+        }
+
+        fn staging_path(scratch: &Scratch, publication: &AtomicPublication) -> std::path::PathBuf {
+            scratch
+                .path()
+                .join(OsStr::from_bytes(publication.staging_name.to_bytes()))
+        }
+
+        #[test]
+        fn a_staged_publication_that_is_dropped_removes_its_staging_directory() -> TestResult {
+            let scratch = Scratch::new()?;
+            let publication = staged(&scratch)?;
+            assert_eq!(entry_count(scratch.path())?, 1);
+            drop(publication);
+            assert_eq!(entry_count(scratch.path())?, 0);
+            Ok(())
+        }
+
+        #[test]
+        fn verification_refuses_a_staging_tree_that_gained_an_entry() -> TestResult {
+            let scratch = Scratch::new()?;
+            let publication = staged(&scratch)?;
+            let files = vec![ValidatedFile {
+                path: relative_file_path(Path::new("a"))?,
+                file: expected_file("a", b"abc"),
+            }];
+            files
+                .iter()
+                .try_for_each(|file| publication.write_file(file))?;
+            publication.verify_and_sync(&files)?;
+            std::fs::write(staging_path(&scratch, &publication).join("extra"), b"")?;
+            assert_eq!(
+                publication.verify_and_sync(&files),
+                Err(PublicationError::UntrustedDirectory)
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn publishing_revalidates_the_parent_and_the_staging_directory() -> TestResult {
+            let scratch = Scratch::new()?;
+            let publication = staged(&scratch)?;
+            publication.revalidate_for_publish()?;
+            set_mode(scratch.path(), 0o777)?;
+            assert_eq!(
+                publication.revalidate_for_publish(),
+                Err(PublicationError::UntrustedDirectory)
+            );
+            set_mode(scratch.path(), 0o700)?;
+            publication.revalidate_for_publish()?;
+            set_mode(&staging_path(&scratch, &publication), 0o755)?;
+            assert_eq!(
+                publication.revalidate_for_publish(),
+                Err(PublicationError::UntrustedDirectory)
+            );
             Ok(())
         }
     }
