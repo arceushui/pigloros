@@ -3051,7 +3051,8 @@ impl ErasureExecutionHostV1 {
     /// # Errors
     /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed without a
     /// re-install to make, when the re-install or the baseline question is
-    /// refused as busy, and after a failure that poisoned the host.
+    /// refused as busy, and after a failure that poisoned the host. The call
+    /// whose re-install failed returns the error of that failure.
     pub fn command_sender(&mut self) -> Result<ErasureCommandSenderV1<'_>, ErasureHostErrorV1> {
         let generation = self.current_generation()?;
         Ok(ErasureCommandSenderV1 {
@@ -3069,7 +3070,8 @@ impl ErasureExecutionHostV1 {
     /// # Errors
     /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed without a
     /// re-install to make, when the re-install or the baseline question is
-    /// refused as busy, and after a failure that poisoned the host.
+    /// refused as busy, and after a failure that poisoned the host. The call
+    /// whose re-install failed returns the error of that failure.
     pub fn read_sender(&mut self) -> Result<ErasureReadSenderV1<'_>, ErasureHostErrorV1> {
         let generation = self.current_generation()?;
         Ok(ErasureReadSenderV1 {
