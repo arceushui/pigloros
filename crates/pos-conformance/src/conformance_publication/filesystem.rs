@@ -1,7 +1,9 @@
 //! The filesystem adapter of the publication store.
 //!
 //! Every entry is an immutable directory created atomically with its single file by the atomic
-//! tree writer. Reads refuse symbolic links and non-regular entries at every path component.
+//! tree writer. Reads refuse symbolic links and non-regular entries at every path component:
+//! directories are checked with `lstat`, and the file is opened without following a link or
+//! blocking and must be a regular file.
 //! Creation needs a Linux target, where the atomic writer is available; elsewhere the writer
 //! refuses with `Unsupported`.
 
@@ -144,7 +146,8 @@ impl FilesystemPublicationStoreV1 {
     }
 
     /// The entry directory below `root`, or `None` when a component does not exist. Every
-    /// component must be a real directory (and the last one a regular file for `file`).
+    /// component must be a real directory, except the last one for `file`, which only has to
+    /// exist and is checked when it is opened.
     fn resolve(
         &self,
         components: &[String],
@@ -161,7 +164,7 @@ impl FilesystemPublicationStoreV1 {
                 return Ok(None);
             };
             let last_file = file && position + 1 == components.len();
-            if (last_file && !metadata.is_file()) || (!last_file && !metadata.is_dir()) {
+            if !last_file && !metadata.is_dir() {
                 return Err(ConformancePublicationErrorV1::UnsafeEntry);
             }
         }
@@ -176,9 +179,13 @@ impl FilesystemPublicationStoreV1 {
         let Some(path) = self.resolve(components, true)? else {
             return Ok(None);
         };
+        let file = open_file(&path)?;
+        if !file.metadata().map_err(io_error)?.is_file() {
+            return Err(ConformancePublicationErrorV1::UnsafeEntry);
+        }
         let mut bytes = Vec::new();
-        fs::File::open(path)
-            .and_then(|file| file.take(max_bytes as u64 + 1).read_to_end(&mut bytes))
+        file.take(max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
             .map_err(io_error)?;
         if bytes.len() > max_bytes {
             Err(ConformancePublicationErrorV1::InputTooLarge)
@@ -252,10 +259,16 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
             return Err(ConformancePublicationErrorV1::RemovalForbidden);
         }
         let components = Self::directory(entry);
+        let staging = self
+            .root
+            .join(components[..components.len() - 1].join("/"))
+            .join(format!(".removing-{}", components.join("-")));
+        if lstat(&staging)?.is_some() {
+            fs::remove_dir_all(&staging).map_err(io_error)?;
+        }
         let path = self
             .resolve(&components, false)?
             .ok_or(ConformancePublicationErrorV1::ObjectMissing(*entry))?;
-        let staging = path.with_file_name(format!(".removing-{}", components.join("-")));
         fs::rename(&path, &staging).map_err(io_error)?;
         fs::remove_dir_all(&staging).map_err(io_error)
     }
@@ -312,6 +325,27 @@ const fn record_directory(kind: Kind) -> &'static str {
     }
 }
 
+/// Open `path` read-only without following a link or blocking on a special file.
+#[cfg(target_os = "linux")]
+fn open_file(path: &Path) -> Result<fs::File, ConformancePublicationErrorV1> {
+    rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(io_error)
+}
+
+/// Open `path` read-only; stores can only be written on Linux, where the open is stricter.
+#[cfg(not(target_os = "linux"))]
+fn open_file(path: &Path) -> Result<fs::File, ConformancePublicationErrorV1> {
+    fs::File::open(path).map_err(io_error)
+}
+
 /// The metadata of `path` without following a link, or `None` when it does not exist.
 fn lstat(path: &Path) -> Result<Option<fs::Metadata>, ConformancePublicationErrorV1> {
     match fs::symlink_metadata(path) {
@@ -321,6 +355,6 @@ fn lstat(path: &Path) -> Result<Option<fs::Metadata>, ConformancePublicationErro
     }
 }
 
-fn io_error(_: std::io::Error) -> ConformancePublicationErrorV1 {
+fn io_error<E>(_: E) -> ConformancePublicationErrorV1 {
     ConformancePublicationErrorV1::StoreRead
 }

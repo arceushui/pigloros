@@ -1,7 +1,7 @@
 //! Verification of a report from the bytes of a store alone.
 
 use super::{
-    admission, check_labels, claim_layers, ConformancePublicationErrorV1,
+    admission, check_labels, claim_layers, decode_added, ConformancePublicationErrorV1,
     ConformancePublicationIndexV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
     ConformanceTrustBundleV1, ConformanceTrustPinsV1, PublishedObjectKindV1, PublishedObjectV1,
     VerifiedPublishedReportV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
@@ -124,7 +124,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         )
         .map_err(ConformancePublicationErrorV1::Attestation)?;
         let report = attestation.report();
-        if index.signer_key_id != *attestation.key_id()
+        if index.report_digest != report.report_digest
+            || index.signer_key_id != *attestation.key_id()
             || index.claim_layers != claim_layers(report)
         {
             return Err(ConformancePublicationErrorV1::IndexMismatch);
@@ -166,16 +167,22 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         if lifecycle == ProfileLifecycleV1::Stable {
             return Err(ConformancePublicationErrorV1::StableLifecycleRefused);
         }
-        let withdrawals = history
+        let added: Vec<(Kind, &[u8])> = history
             .entries
             .iter()
-            .zip(&records)
-            .filter(|(entry, _)| entry.record_kind == Kind::Withdrawal)
-            .filter_map(|(_, bytes)| ConformanceWithdrawalV1::from_canonical_cbor(bytes).ok())
-            .filter(|withdrawal| withdrawal.withdrawn_report_digest == *report_digest)
-            .map(|withdrawal| withdrawal.flag(cnr1))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(ConformancePublicationErrorV1::Governance)?;
+            .map(|entry| entry.record_kind)
+            .zip(record_refs.iter().copied())
+            .collect();
+        let withdrawals = decode_added(
+            &added,
+            Kind::Withdrawal,
+            ConformanceWithdrawalV1::from_canonical_cbor,
+        )?
+        .into_iter()
+        .filter(|withdrawal| withdrawal.withdrawn_report_digest == *report_digest)
+        .map(|withdrawal| withdrawal.flag(cnr1))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ConformancePublicationErrorV1::Governance)?;
         Ok((lifecycle, withdrawals))
     }
 }

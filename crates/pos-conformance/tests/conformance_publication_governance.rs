@@ -5,10 +5,13 @@
 pub mod support;
 
 use pos_conformance::conformance_publication::{
-    ConformancePublicationErrorV1 as Error, ConformancePublicationStorePortV1,
-    ConformancePublisherV1, CreateOutcomeV1, FilesystemPublicationStoreV1, GovernancePublicationV1,
-    PublicationOutcomeV1, PublishedHistoryV1, StoreEntryV1,
+    ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
+    ConformancePublicationStorePortV1, ConformancePublisherV1, CreateOutcomeV1, EvidenceClassV1,
+    FilesystemPublicationStoreV1, GovernancePublicationV1, LifecycleCeilingV1,
+    PublicationOutcomeV1, PublishedHistoryV1, PublishedObjectKindV1, PublishedObjectV1,
+    StoreEntryV1,
 };
+use pos_conformance::ReportAttestationErrorV1;
 use pos_conformance::{
     ClaimLayerV1, ConformanceAffectedReportV1, ConformanceArtifactKindV1,
     ConformanceCorrectionReasonV1, ConformanceCorrectionV1, ConformanceGovernanceErrorV1,
@@ -499,6 +502,58 @@ fn a_profile_is_never_published_as_stable() -> TestResult {
             .verify_published_report_v1(&inputs.report.report_digest, inputs.pins)
             .err(),
         Some(Error::StableLifecycleRefused)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_indexed_attestation_that_is_not_a_statement_cannot_be_withdrawn() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    let garbage: &[u8] = b"not an attestation";
+    let attestation = *blake3::hash(garbage).as_bytes();
+    let report = [0x42; 32];
+    let mut index = ConformancePublicationIndexV1 {
+        report_digest: report,
+        attestation_object: attestation,
+        subject_object: [1; 32],
+        profile_digest: [2; 32],
+        fixture_bundle_object: [3; 32],
+        evaluator_object: [4; 32],
+        limitations_object: [5; 32],
+        trust_policy_objects: vec![[6; 32]],
+        trust_snapshot_object: [7; 32],
+        signer_key_id: signer_key_id(),
+        claim_layers: vec![ClaimLayerV1::ArtifactIntegrity],
+        evidence_class: EvidenceClassV1::LocalRelaxationEngineeringEvidence,
+        lifecycle_ceiling: LifecycleCeilingV1::Candidate,
+        record_digest: [0; 32],
+    };
+    index.record_digest = index.computed_record_digest();
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    store.create(
+        &StoreEntryV1::Object(PublishedObjectV1 {
+            kind: PublishedObjectKindV1::ReportAttestation,
+            name: attestation,
+        }),
+        garbage,
+    )?;
+    store.create(
+        &StoreEntryV1::ReportIndex(report),
+        &index.to_canonical_cbor()?,
+    )?;
+    let record = request_withdrawal(report, 1);
+    let history = history_of([9; 32], &[(Kind::Withdrawal, record.record_digest)])?;
+    assert_eq!(
+        governance(
+            &mut publisher,
+            &inputs,
+            &history,
+            &[&record.to_canonical_cbor()?]
+        )?
+        .err(),
+        Some(Error::Attestation(ReportAttestationErrorV1::StatementShape))
     );
     Ok(())
 }

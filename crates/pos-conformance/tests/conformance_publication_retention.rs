@@ -6,7 +6,7 @@ pub mod support;
 
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationStorePortV1,
-    ConformancePublisherV1, ConformanceRemovalV1, FilesystemPublicationStoreV1,
+    ConformancePublisherV1, ConformanceRemovalV1, CreateOutcomeV1, FilesystemPublicationStoreV1,
     GovernancePublicationV1, PublishedHistoryV1, PublishedObjectKindV1, PublishedObjectV1,
     RemovalRequestV1, StoreEntryV1,
 };
@@ -15,6 +15,7 @@ use pos_conformance::{
     ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1, ConformancePromotionReportsV1,
     ConformancePromotionV1, ConformanceRetentionV1, ImplementationIdentityV1, ProfileLifecycleV1,
 };
+use std::fs;
 use std::path::PathBuf;
 use support::publication_fixture::{hex, tree_snapshot, Inputs, Sandbox, LIMITATIONS};
 use support::TestResult;
@@ -39,8 +40,8 @@ fn retention(kind: ArtifactKind, digest: [u8; 32]) -> TestResult<ConformanceRete
     Ok(ConformanceRetentionV1::new(digest, kind, "2025-01-01", 0)?)
 }
 
-fn publish_records(
-    publisher: &mut Publisher,
+fn publish_records<S: ConformancePublicationStorePortV1>(
+    publisher: &mut ConformancePublisherV1<S>,
     inputs: &Inputs,
     history: &ConformanceHistoryV1,
     records: &[&[u8]],
@@ -56,8 +57,8 @@ fn publish_records(
 }
 
 /// Publish a history of one CRT1 record of `kind` and `digest`; returns the record and history.
-fn retire(
-    publisher: &mut Publisher,
+fn retire<S: ConformancePublicationStorePortV1>(
+    publisher: &mut ConformancePublisherV1<S>,
     inputs: &Inputs,
     profile: [u8; 32],
     kind: ArtifactKind,
@@ -208,7 +209,7 @@ fn a_removal_before_either_bound_is_refused_and_changes_nothing() -> TestResult 
 }
 
 #[test]
-fn a_removed_object_is_gone_and_cannot_be_removed_again() -> TestResult {
+fn a_removed_object_is_gone_and_a_repeat_changes_nothing() -> TestResult {
     let (sandbox, mut publisher, inputs, mut store) = empty()?;
     let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
     let (record, _) = retire(
@@ -221,15 +222,180 @@ fn a_removed_object_is_gone_and_cannot_be_removed_again() -> TestResult {
     let removal = publisher.remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 2))?;
     assert_eq!(removal.artifact_kind, ArtifactKind::FixtureBundle);
     assert!(!object_dir(&sandbox, "fixture-bundle", &name).exists());
+    let after = tree_snapshot(&sandbox.path("store"))?;
+    let repeated = publisher.remove_retired_v1(&request(&record, PROFILE, "2028-03-04", 3))?;
+    assert_eq!(repeated, removal);
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, after);
+    Ok(())
+}
+
+/// A store whose removals fail once `allowed` of them have succeeded.
+struct FailingRemovals {
+    inner: FilesystemPublicationStoreV1,
+    allowed: usize,
+}
+
+impl ConformancePublicationStorePortV1 for FailingRemovals {
+    fn read(&self, entry: &StoreEntryV1, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
+        self.inner.read(entry, max_bytes)
+    }
+
+    fn create(&mut self, entry: &StoreEntryV1, bytes: &[u8]) -> Result<CreateOutcomeV1, Error> {
+        self.inner.create(entry, bytes)
+    }
+
+    fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), Error> {
+        if self.allowed == 0 {
+            return Err(Error::StoreRead);
+        }
+        self.allowed -= 1;
+        self.inner.remove(entry)
+    }
+
+    fn report_digests(&self) -> Result<Vec<[u8; 32]>, Error> {
+        self.inner.report_digests()
+    }
+
+    fn latest_history_position(&self, profile: &[u8; 32]) -> Result<Option<u16>, Error> {
+        self.inner.latest_history_position(profile)
+    }
+}
+
+fn failing(
+    sandbox: &Sandbox,
+    allowed: usize,
+) -> TestResult<ConformancePublisherV1<FailingRemovals>> {
+    Ok(ConformancePublisherV1::new(FailingRemovals {
+        inner: sandbox.store()?,
+        allowed,
+    }))
+}
+
+#[test]
+fn a_stopped_object_removal_is_completed_by_repeating_it() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = failing(&sandbox, 0)?;
+    let inputs = Inputs::new()?;
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let (record, _) = retire(
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::FixtureBundle,
+        name,
+    )?;
     assert_eq!(
         publisher
             .remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 2))
             .err(),
-        Some(Error::ObjectMissing(StoreEntryV1::Object(object(
-            PublishedObjectKindV1::FixtureBundle,
-            name
-        ))))
+        Some(Error::StoreRead)
     );
+    let tombstone = StoreEntryV1::Removal {
+        artifact_kind: ArtifactKind::FixtureBundle,
+        artifact_digest: name,
+    };
+    assert!(store.read(&tombstone, 1 << 20)?.is_some());
+    assert!(object_dir(&sandbox, "fixture-bundle", &name).exists());
+
+    let mut resumed = ConformancePublisherV1::new(store.clone());
+    let removal = resumed.remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 2))?;
+    assert_eq!(
+        store.read(&tombstone, 1 << 20)?,
+        Some(removal.to_canonical_cbor()?)
+    );
+    assert!(!object_dir(&sandbox, "fixture-bundle", &name).exists());
+    Ok(())
+}
+
+#[test]
+fn a_stopped_report_removal_resumes_over_entries_already_gone() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = failing(&sandbox, 1)?;
+    let inputs = Inputs::new()?;
+    inputs.publish(&mut publisher)?;
+    let report = inputs.report.report_digest;
+    let profile = inputs.report.profile_digest;
+    let (record, _) = retire(
+        &mut publisher,
+        &inputs,
+        profile,
+        ArtifactKind::Report,
+        report,
+    )?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&record, profile, "2027-01-01", 2))
+            .err(),
+        Some(Error::StoreRead)
+    );
+    let reports = sandbox.path("store").join("reports").join(hex(&report));
+    assert!(reports.exists());
+    assert!(!object_dir(&sandbox, "attestation", &blake3_of(&inputs.envelope)).exists());
+
+    let mut resumed = ConformancePublisherV1::new(FilesystemPublicationStoreV1::open_v1(
+        &sandbox.path("store"),
+    )?);
+    resumed.remove_retired_v1(&request(&record, profile, "2027-01-01", 2))?;
+    assert!(!reports.exists());
+    assert_eq!(
+        resumed
+            .verify_published_report_v1(&report, inputs.pins)
+            .err(),
+        Some(Error::ReportNotPublished(report))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_tombstone_under_another_retention_record_is_a_conflict() -> TestResult {
+    let (_sandbox, mut publisher, inputs, mut store) = empty()?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let first = retention(ArtifactKind::FixtureBundle, name)?;
+    let second = ConformanceRetentionV1::new(name, ArtifactKind::FixtureBundle, "2025-06-01", 0)?;
+    let history = ConformanceHistoryV1::new(PROFILE)
+        .append(Kind::Retention, first.record_digest)?
+        .append(Kind::Retention, second.record_digest)?;
+    publish_records(
+        &mut publisher,
+        &inputs,
+        &history,
+        &[&first.to_canonical_cbor()?, &second.to_canonical_cbor()?],
+    )?;
+    publisher.remove_retired_v1(&request(&first, PROFILE, "2027-06-01", 2))?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&second, PROFILE, "2027-06-01", 2))
+            .err(),
+        Some(Error::DigestConflict(StoreEntryV1::Removal {
+            artifact_kind: ArtifactKind::FixtureBundle,
+            artifact_digest: name,
+        }))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_leftover_staging_directory_is_cleaned_by_the_next_removal() -> TestResult {
+    let (sandbox, _publisher, _inputs, mut store) = empty()?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let entry = StoreEntryV1::Object(object(PublishedObjectKindV1::FixtureBundle, name));
+    let staging = sandbox
+        .path("store")
+        .join("objects/fixture-bundle")
+        .join(format!(".removing-objects-fixture-bundle-{}", hex(&name)));
+    fs::create_dir(&staging)?;
+    fs::write(staging.join("bundle.cfb1"), b"stale")?;
+    store.remove(&entry)?;
+    assert!(!staging.exists());
+    assert!(!object_dir(&sandbox, "fixture-bundle", &name).exists());
+
+    fs::create_dir(&staging)?;
+    assert_eq!(
+        store.remove(&entry).err(),
+        Some(Error::ObjectMissing(entry))
+    );
+    assert!(!staging.exists());
     Ok(())
 }
 

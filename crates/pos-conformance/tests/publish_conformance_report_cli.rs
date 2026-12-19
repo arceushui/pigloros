@@ -251,6 +251,15 @@ fn a_refusal_is_one_line_on_stderr_with_exit_one() -> TestResult {
     ]))?;
     assert_eq!(unreadable.code, Some(1));
     assert!(unreadable.stderr.starts_with("refused: cannot read "));
+
+    let endless = run(&strings(&[
+        "publish-report",
+        &store,
+        "--envelope",
+        "/dev/zero",
+    ]))?;
+    assert_eq!(endless.code, Some(1));
+    assert!(endless.stderr.contains("size bound"), "{}", endless.stderr);
     Ok(())
 }
 
@@ -282,7 +291,39 @@ fn bad_usage_exits_two_with_a_usage_line() -> TestResult {
         arguments.extend(cli.pins());
         arguments
     };
+    let policy_only = with_pins(strings(&[
+        "verify",
+        &store,
+        "--report-digest",
+        &digest,
+        "--trust-policy",
+        &cli.file("policy.ctp1"),
+    ]));
+    let snapshot_only = with_pins(strings(&[
+        "verify",
+        &store,
+        "--report-digest",
+        &digest,
+        "--trust-snapshot",
+        &cli.file("snapshot.tps1"),
+    ]));
+    let mut no_snapshot = strings(&["publish-report", &store]);
+    for (flag, name) in [
+        ("--envelope", "envelope.json"),
+        ("--subject", "subject.bin"),
+        ("--profile", "profile.cpf1"),
+        ("--fixture-bundle", "bundle.cfb1"),
+        ("--evaluator", "evaluator.bin"),
+        ("--limitations", "limitations.md"),
+        ("--trust-policy", "policy.ctp1"),
+    ] {
+        no_snapshot.extend([flag.to_owned(), cli.file(name)]);
+    }
+    no_snapshot.extend(cli.pins());
     let cases: Vec<Vec<String>> = vec![
+        policy_only,
+        snapshot_only,
+        no_snapshot,
         Vec::new(),
         strings(&["init"]),
         strings(&["bogus", &store]),
@@ -310,6 +351,14 @@ fn bad_usage_exits_two_with_a_usage_line() -> TestResult {
         assert!(result.stderr.starts_with("usage: "), "{}", result.stderr);
         assert!(result.stdout.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn a_non_utf8_argument_exits_two() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    let digest = hex(&cli.inputs.report.report_digest);
     let not_utf8 = Command::new(env!("CARGO_BIN_EXE_publish-conformance-report"))
         .args([
             OsStr::new("remove"),

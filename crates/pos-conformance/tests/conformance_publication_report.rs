@@ -356,12 +356,14 @@ fn a_second_key_over_the_same_report_conflicts_at_the_index() -> TestResult {
     inputs.publish(&mut publisher)?;
     let second_signer = Inputs::build(LIMITATIONS, 8, |_| {})?;
     assert_eq!(second_signer.report, inputs.report);
+    let before = tree_snapshot(&sandbox.path("store"))?;
     assert_eq!(
         second_signer.publish(&mut publisher).err(),
         Some(Error::DigestConflict(StoreEntryV1::ReportIndex(
             inputs.report.report_digest
         )))
     );
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
     Ok(())
 }
 
@@ -607,5 +609,101 @@ fn a_chain_of_two_policies_is_stored_and_verified() -> TestResult {
     inputs.publish(&mut publisher)?;
     let verified = verify(&publisher, &inputs)?;
     assert_eq!(verified.index.trust_policy_objects.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn an_index_naming_another_attestation_is_a_mismatch() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    let other = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])?;
+    inputs.publish(&mut publisher)?;
+    other.publish(&mut publisher)?;
+    let other_index = ConformancePublicationIndexV1::from_canonical_cbor(&fs::read(index_path(
+        &sandbox,
+        &other.report.report_digest,
+    ))?)?;
+    rewrite_index(&sandbox, &inputs.report.report_digest, |index| {
+        index.attestation_object = other_index.attestation_object;
+    })?;
+    assert_eq!(
+        verify(&publisher, &inputs).err(),
+        Some(Error::IndexMismatch)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_wrapped_label_counts_and_a_negated_one_does_not() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let wrapped = Inputs::build(
+        b"Intro.\n\nFor the artifact-integrity layer: results are Local-relaxation\n  \
+          engineering evidence,\nnot hosted conformance.\n",
+        7,
+        |_| {},
+    )?;
+    wrapped.publish(&mut publisher)?;
+    assert!(verify(&publisher, &wrapped).is_ok());
+
+    let negation = Inputs::build(
+        b"Not For the artifact-integrity layer: results are Local-relaxation engineering \
+          evidence, not hosted conformance.\n",
+        7,
+        |_| {},
+    )?;
+    assert_eq!(
+        negation.publish(&mut publisher).err(),
+        Some(Error::LocalRelaxationLabelMissing(
+            ClaimLayerV1::ArtifactIntegrity
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_profile_object_that_does_not_decode_is_a_digest_mismatch() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    inputs.publish(&mut publisher)?;
+    let name = inputs.report.profile_digest;
+    fs::write(
+        object_dir(&sandbox, "profile", &name).join("profile.cpf1"),
+        b"not a profile",
+    )?;
+    assert_eq!(
+        verify(&publisher, &inputs).err(),
+        Some(Error::ObjectDigestMismatch(StoreEntryV1::Object(object(
+            PublishedObjectKindV1::Profile,
+            name
+        ))))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stored_file_must_be_a_regular_file_that_is_not_a_link() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    inputs.publish(&mut publisher)?;
+    let file = object_dir(
+        &sandbox,
+        "evaluator",
+        &inputs.report.evaluator_binary_digest,
+    )
+    .join("evaluator.bin");
+    let kept = sandbox.path("kept");
+    fs::rename(&file, &kept)?;
+    symlink(&kept, &file)?;
+    assert_eq!(verify(&publisher, &inputs).err(), Some(Error::StoreRead));
+    fs::remove_file(&file)?;
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&file)
+        .status()?
+        .success());
+    assert_eq!(verify(&publisher, &inputs).err(), Some(Error::UnsafeEntry));
     Ok(())
 }

@@ -15,18 +15,23 @@
 //! ```
 //!
 //! One line goes to stdout on success (exit 0). A refusal prints `refused: <reason>` to stderr
-//! (exit 1) and bad usage prints `usage: <reason>` to stderr (exit 2).
+//! (exit 1) and bad usage prints `usage: <reason>` to stderr (exit 2). Every input file is read
+//! up to its size bound and refused beyond it. A store has one writer at a time: run publication
+//! and removal commands one after another, never concurrently.
 
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1, ConformancePublisherV1, ConformanceTrustBundleV1,
     ConformanceTrustPinsV1, FilesystemPublicationStoreV1, GovernancePublicationV1,
-    PublicationOutcomeV1, RemovalRequestV1, ReportPublicationV1,
+    PublicationOutcomeV1, RemovalRequestV1, ReportPublicationV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
 };
 use pos_conformance::{
     decode_hex_digest, hex_digest, parse_offline_valid_through_v1, ConformanceTrustAnchorV1,
-    ReportAttestationArtifactsV1,
+    ReportAttestationArtifactsV1, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
+    MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_REPORT_ATTESTATION_BYTES_V1,
+    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use std::ffi::{OsStr, OsString};
+use std::io::Read as _;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -117,12 +122,12 @@ fn run(arguments: &[OsString]) -> Outcome {
 }
 
 fn publish_report(store: &Path, flags: &Flags) -> Outcome {
-    let envelope = flags.file("envelope")?;
-    let subject = flags.file("subject")?;
-    let profile = flags.file("profile")?;
-    let fixture_bundle = flags.file("fixture-bundle")?;
-    let evaluator = flags.file("evaluator")?;
-    let limitations = flags.file("limitations")?;
+    let envelope = flags.file("envelope", MAX_REPORT_ATTESTATION_BYTES_V1)?;
+    let subject = flags.file("subject", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
+    let profile = flags.file("profile", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
+    let fixture_bundle = flags.file("fixture-bundle", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
+    let evaluator = flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
+    let limitations = flags.file("limitations", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
     let trust = TrustFiles::load(flags)?;
     let mut publisher = ConformancePublisherV1::new(open(store)?);
     trust
@@ -152,6 +157,11 @@ fn publish_report(store: &Path, flags: &Flags) -> Outcome {
 fn verify(store: &Path, flags: &Flags) -> Outcome {
     let digest = flags.hex("report-digest")?;
     let pins = flags.pins()?;
+    if flags.has("trust-policy") != flags.has("trust-snapshot") {
+        return Err(usage(
+            "--trust-policy and --trust-snapshot are given together or not at all",
+        ));
+    }
     let publisher = ConformancePublisherV1::new(open(store)?);
     let result = if flags.has("trust-snapshot") {
         TrustFiles::load(flags)?
@@ -169,11 +179,11 @@ fn verify(store: &Path, flags: &Flags) -> Outcome {
 }
 
 fn publish_governance(store: &Path, flags: &Flags) -> Outcome {
-    let history = flags.file("history")?;
+    let history = flags.file("history", MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?;
     let records = flags
         .all("record")
         .into_iter()
-        .map(read)
+        .map(|path| read(path, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1))
         .collect::<Result<Vec<_>, _>>()?;
     let record_refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
     let trust = TrustFiles::load(flags)?;
@@ -232,10 +242,17 @@ const fn refuse(error: ConformancePublicationErrorV1) -> Failure {
     Failure::Publication(error)
 }
 
-fn read(path: &OsStr) -> Result<Vec<u8>, Failure> {
-    std::fs::read(path).map_err(|error| {
-        Failure::Refused(format!("cannot read {}: {error}", path.to_string_lossy()))
-    })
+fn read(path: &OsStr, max_bytes: usize) -> Result<Vec<u8>, Failure> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(max_bytes as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| {
+            Failure::Refused(format!("cannot read {}: {error}", path.to_string_lossy()))
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(refuse(ConformancePublicationErrorV1::InputTooLarge));
+    }
+    Ok(bytes)
 }
 
 /// The `--name value` pairs of a command line.
@@ -277,8 +294,8 @@ impl Flags {
         }
     }
 
-    fn file(&self, name: &str) -> Result<Vec<u8>, Failure> {
-        read(self.one(name)?)
+    fn file(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, Failure> {
+        read(self.one(name)?, max_bytes)
     }
 
     fn text(&self, name: &str) -> Result<String, Failure> {
@@ -325,9 +342,9 @@ impl TrustFiles {
             chain: flags
                 .all("trust-policy")
                 .into_iter()
-                .map(read)
+                .map(|path| read(path, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1))
                 .collect::<Result<_, _>>()?,
-            snapshot: flags.file("trust-snapshot")?,
+            snapshot: flags.file("trust-snapshot", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?,
             pins: flags.pins()?,
         })
     }

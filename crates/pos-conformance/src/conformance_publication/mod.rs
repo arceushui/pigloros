@@ -6,7 +6,8 @@
 //! anything is [`ConformancePublisherV1::remove_retired_v1`], which first checks the CRT1
 //! retention bounds. Every report is Local-relaxation engineering evidence, at most Candidate,
 //! and never organizationally independent. Publication and verification work from bytes only;
-//! nothing here uses the network.
+//! nothing here uses the network. A store has one writer at a time: publication and removal
+//! check and then act, so concurrent writers must be serialised by the caller.
 
 mod filesystem;
 mod index;
@@ -361,6 +362,15 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .to_canonical_cbor()
             .map_err(ConformancePublicationErrorV1::IndexInvalid)?;
         self.ensure_report_not_removed(&index.report_digest)?;
+        let existing = self.store.read(
+            &StoreEntryV1::ReportIndex(index.report_digest),
+            MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
+        )?;
+        if existing.is_some_and(|stored| stored != index_bytes) {
+            return Err(ConformancePublicationErrorV1::DigestConflict(
+                StoreEntryV1::ReportIndex(index.report_digest),
+            ));
+        }
         let artifacts = input.artifacts;
         let bytes = [
             input.envelope,
@@ -442,7 +452,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                 bytes,
             )?;
         }
-        let position = u16::try_from(published_len).unwrap_or(u16::MAX);
+        let position = u16::try_from(published_len)
+            .or(Err(ConformancePublicationErrorV1::HistoryRecordsMismatch))?;
         let entry = StoreEntryV1::History {
             profile_digest: history.profile_digest,
             position,
@@ -819,13 +830,9 @@ fn check_labels(
     if *blake3::hash(limitations).as_bytes() != report.limitations_digest {
         return Err(ConformancePublicationErrorV1::LimitationsMismatch);
     }
-    let text = std::str::from_utf8(limitations).unwrap_or_default();
+    let text = normalized(std::str::from_utf8(limitations).unwrap_or_default());
     claim_layers(report).into_iter().try_for_each(|layer| {
-        let label = format!(
-            "For the {} layer: results are Local-relaxation engineering evidence, not hosted conformance.",
-            layer.catalog_name()
-        );
-        if text.contains(&label) {
+        if labelled(&text, layer) {
             Ok(())
         } else {
             Err(ConformancePublicationErrorV1::LocalRelaxationLabelMissing(
@@ -833,4 +840,63 @@ fn check_labels(
             ))
         }
     })
+}
+
+/// `text` with every run of whitespace collapsed to one space, so a wrapped sentence matches.
+fn normalized(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether normalized `text` holds the layer's label sentence at a sentence boundary: at the
+/// start, or after a space that follows the end of a sentence, a colon or a list or heading
+/// marker, so that it cannot sit inside a negation.
+fn labelled(text: &str, layer: ClaimLayerV1) -> bool {
+    let label = format!(
+        "For the {} layer: results are Local-relaxation engineering evidence, not hosted conformance.",
+        layer.catalog_name()
+    );
+    text.match_indices(&label).any(|(at, _)| {
+        let before = &text[..at];
+        before.is_empty()
+            || (before.ends_with(' ')
+                && before
+                    .trim_end()
+                    .ends_with(['.', '!', '?', ':', '-', '*', '#', '>']))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{labelled, normalized};
+    use crate::ClaimLayerV1;
+
+    const WRAPPED: &str = "For the artifact-integrity layer: results are Local-relaxation\n  engineering evidence,\nnot hosted conformance.\n";
+
+    fn holds(text: &str, layer: ClaimLayerV1) -> bool {
+        labelled(&normalized(text), layer)
+    }
+
+    #[test]
+    fn a_wrapped_sentence_matches_at_the_start_or_after_a_boundary() {
+        let layer = ClaimLayerV1::ArtifactIntegrity;
+        assert!(holds(WRAPPED, layer));
+        assert!(holds(&format!("Intro.\n\n{WRAPPED}"), layer));
+        assert!(holds(&format!("- {WRAPPED}"), layer));
+    }
+
+    #[test]
+    fn a_sentence_inside_another_is_not_a_label() {
+        let layer = ClaimLayerV1::ArtifactIntegrity;
+        assert!(!holds(&format!("It is not true that {WRAPPED}"), layer));
+        assert!(!holds(&format!("x{WRAPPED}"), layer));
+        assert!(!holds(WRAPPED, ClaimLayerV1::ReplayConformance));
+    }
+
+    #[test]
+    fn the_shipped_limitations_label_the_layers_they_name() {
+        let text = include_str!("../../../../fixtures/conformance/support/limitations.md");
+        assert!(holds(text, ClaimLayerV1::ReplayConformance));
+        assert!(holds(text, ClaimLayerV1::GatewayClientConformance));
+        assert!(!holds(text, ClaimLayerV1::PluginConformance));
+    }
 }
