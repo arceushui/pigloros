@@ -58,7 +58,7 @@
 //! The store is never initialized, so a store without them fails closed.
 
 use std::fmt;
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 use std::mem::ManuallyDrop as Retained;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -80,7 +80,7 @@ use crate::owner_store_binding::{
 use crate::owner_store_composition::OwnerStoreRootGuardV1;
 use crate::owner_store_interlock::{OwnerStoreFileInterlockV1, OwnerStoreOwnedFileInterlockV1};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use self::retained::Retained;
 
 /// The native string-length bound while the fixed diagnostic runs (ADR-123 §5).
@@ -823,14 +823,14 @@ fn managed_close(conn: Connection, safe: bool) -> Result<(), Box<(Connection, ru
 
 /// Retain a native owner until process exit: no destructor runs, so
 /// `SQLite` never checkpoints or deletes a companion outside the interlock.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const fn retain<T>(value: T) -> Retained<T> {
     Retained::new(value)
 }
 
 /// Test builds hand the value to the reclaim list instead of leaking it, so
 /// the fixture closes the connection after its assertions.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn retain<T: 'static>(value: T) -> Retained<T> {
     Retained::new(value)
 }
@@ -840,7 +840,7 @@ fn retain<T: 'static>(value: T) -> Retained<T> {
 /// Dropping it parks the value on a thread-local list, which the test fixture
 /// reclaims once every assertion ran. Production keeps `ManuallyDrop` and
 /// never runs the destructor.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) mod retained {
     use std::any::Any;
@@ -901,6 +901,12 @@ pub(super) mod retained {
             drop(batch);
         }
     }
+}
+
+/// Close every connection a test build parked instead of retaining.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reclaim_retained_connections() {
+    retained::reclaim();
 }
 
 #[cfg(test)]
@@ -1395,6 +1401,16 @@ mod tests {
             fixture.open_fresh_context().err(),
             Some(OwnerStoreBindingErrorV1::Unavailable)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reclaiming_parked_connections_closes_them() -> TestResult {
+        let fixture = installed(true)?;
+        drop(fixture.open()?);
+        assert!(fixture.path("-wal").exists());
+        reclaim_retained_connections();
+        assert!(!fixture.path("-wal").exists());
         Ok(())
     }
 

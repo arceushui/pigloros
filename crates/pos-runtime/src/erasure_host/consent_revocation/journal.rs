@@ -2,6 +2,7 @@
 //! The Gateway's consent revocation journal through the host store.
 
 use super::super::{ErasureCommandSenderV1, ErasureExecutionHostV1, ErasureHostErrorV1};
+use super::ConsentRevocationJournalStoreV1;
 use pos_core::{
     CanonicalBytes, ConsentLeaseGenerationV1, CoreError, Hash, KeyIdentityV1, KeyRegistryErrorV1,
     KeyRegistryStateV1, PublicKey, Signature, TimelineEventEnvelopeV1,
@@ -15,7 +16,6 @@ use pos_store::sqlite::consent_revocation_types::{
     ConsentRevocationRequestV1,
 };
 use pos_store::sqlite::consent_revocation_writers::ConsentRevocationAppendRequestV1;
-use pos_store::sqlite::SqliteStore;
 use std::time::Duration;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -119,7 +119,7 @@ impl GatewayRevocationSignerV1 {
 
 /// The journal writers of the host's store, bound to the current host generation.
 pub struct ConsentRevocationJournalV1<'host> {
-    store: &'host SqliteStore,
+    store: &'host dyn ConsentRevocationJournalStoreV1,
     signer: Option<&'host GatewayRevocationSignerV1>,
 }
 
