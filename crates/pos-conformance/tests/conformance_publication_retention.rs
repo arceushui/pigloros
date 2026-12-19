@@ -4,6 +4,7 @@
 
 pub mod support;
 
+use ciborium::value::Value;
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationStorePortV1,
     ConformancePublisherV1, ConformanceRemovalV1, CreateOutcomeV1, FilesystemPublicationStoreV1,
@@ -17,7 +18,7 @@ use pos_conformance::{
 };
 use std::fs;
 use std::path::PathBuf;
-use support::publication_fixture::{hex, tree_snapshot, Inputs, Sandbox, LIMITATIONS};
+use support::publication_fixture::{hex, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS};
 use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
@@ -799,6 +800,132 @@ fn the_tombstone_codec_is_canonical_and_bounded() -> TestResult {
         stored.artifact_kind = kind;
         stored.record_digest = stored.computed_record_digest();
         assert_eq!(stored.validate(), Ok(()));
+    }
+    Ok(())
+}
+
+#[test]
+fn every_port_failure_while_removing_is_refused() -> TestResult {
+    let inputs = Inputs::new()?;
+    let report = inputs.report.report_digest;
+    let profile = inputs.report.profile_digest;
+    let bundle = *blake3::hash(b"fixture bundle").as_bytes();
+    let of_report = retention(ArtifactKind::Report, report)?;
+    let of_bundle = retention(ArtifactKind::FixtureBundle, bundle)?;
+    sweep(
+        |sandbox, publisher| {
+            inputs.publish(publisher)?;
+            let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+            orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+            let history = ConformanceHistoryV1::new(profile)
+                .append(Kind::Retention, of_report.record_digest)?
+                .append(Kind::Retention, of_bundle.record_digest)?;
+            publish_records(
+                publisher,
+                &inputs,
+                &history,
+                &[
+                    &of_report.to_canonical_cbor()?,
+                    &of_bundle.to_canonical_cbor()?,
+                ],
+            )?;
+            Ok(())
+        },
+        |publisher| {
+            for _ in 0..2 {
+                publisher.remove_retired_v1(&request(&of_bundle, profile, "2027-01-01", 2))?;
+                publisher.remove_retired_v1(&request(&of_report, profile, "2027-01-01", 2))?;
+            }
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_history_naming_a_retention_record_that_is_not_stored_is_refused() -> TestResult {
+    let (_sandbox, mut publisher, _inputs, mut store) = empty()?;
+    let record = retention(ArtifactKind::FixtureBundle, [1; 32])?;
+    let history =
+        ConformanceHistoryV1::new(PROFILE).append(Kind::Retention, record.record_digest)?;
+    store.create(
+        &StoreEntryV1::History {
+            profile_digest: PROFILE,
+            position: 1,
+        },
+        &history.to_canonical_cbor()?,
+    )?;
+    let ask = request(&record, PROFILE, "2027-01-01", 2);
+    assert_eq!(
+        publisher.remove_retired_v1(&ask).err(),
+        Some(Error::RetentionRecordNotPublished)
+    );
+    store.create(
+        &StoreEntryV1::Record(Kind::Retention, record.record_digest),
+        b"not a record",
+    )?;
+    assert!(matches!(
+        publisher.remove_retired_v1(&ask).err(),
+        Some(Error::Governance(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_tombstone_that_does_not_decode_is_refused() -> TestResult {
+    let (_sandbox, mut publisher, inputs, mut store) = empty()?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let (record, _) = retire(
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::FixtureBundle,
+        name,
+    )?;
+    store.create(
+        &StoreEntryV1::Removal {
+            artifact_kind: ArtifactKind::FixtureBundle,
+            artifact_digest: name,
+        },
+        b"not a tombstone",
+    )?;
+    assert!(matches!(
+        publisher
+            .remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 2))
+            .err(),
+        Some(Error::Governance(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_tombstone_field_of_the_wrong_type_is_refused() -> TestResult {
+    let mut removal = ConformanceRemovalV1 {
+        artifact_kind: ArtifactKind::Report,
+        artifact_digest: [1; 32],
+        retention_record_digest: [2; 32],
+        profile_digest: [3; 32],
+        removal_date: "2027-01-01".to_owned(),
+        current_stable_major: 2,
+        record_digest: [0; 32],
+    };
+    removal.record_digest = removal.computed_record_digest();
+    let canonical = removal.to_canonical_cbor()?;
+    for position in 2..=7 {
+        let Value::Array(mut items) = ciborium::from_reader::<Value, _>(canonical.as_slice())?
+        else {
+            return Err("not an array".into());
+        };
+        items[position] = if position == 6 {
+            Value::Bytes(vec![1])
+        } else {
+            Value::Text("x".to_owned())
+        };
+        let mut altered = Vec::new();
+        ciborium::into_writer(&Value::Array(items), &mut altered)?;
+        assert!(
+            ConformanceRemovalV1::from_canonical_cbor(&altered).is_err(),
+            "{position}"
+        );
     }
     Ok(())
 }

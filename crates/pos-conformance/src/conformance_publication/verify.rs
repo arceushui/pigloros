@@ -7,10 +7,10 @@ use super::{
     VerifiedPublishedReportV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
 };
 use crate::{
-    verify_report_attestation_v1, ConformanceHistoryRecordKindV1 as Kind, ConformanceWithdrawalV1,
-    ConformanceWithdrawnReportV1, ProfileLifecycleV1, ReportAttestationArtifactsV1,
-    MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_REPORT_ATTESTATION_BYTES_V1,
-    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+    verify_report_attestation_v1, ConformanceHistoryRecordKindV1 as Kind, ConformanceReportV1,
+    ConformanceWithdrawalV1, ConformanceWithdrawnReportV1, ProfileLifecycleV1,
+    ReportAttestationArtifactsV1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
+    MAX_REPORT_ATTESTATION_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 
 impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
@@ -142,11 +142,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             return Err(ConformancePublicationErrorV1::IndexMismatch);
         }
         check_labels(report, &limitations)?;
-        let (lifecycle, withdrawals) = self.history_state(
-            &report.profile_digest,
-            &report.report_digest,
-            &self.report_cnr1(index)?,
-        )?;
+        let (lifecycle, withdrawals) = self.history_state(report)?;
         Ok(VerifiedPublishedReportV1 {
             attestation,
             index: index.clone(),
@@ -155,18 +151,16 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         })
     }
 
-    /// Replay the latest history of a profile: its lifecycle and the withdrawals naming the
-    /// report with CNR1 bytes `cnr1`.
+    /// Replay the latest history of the report's profile: its lifecycle and the withdrawals
+    /// naming the report.
     fn history_state(
         &self,
-        profile_digest: &[u8; 32],
-        report_digest: &[u8; 32],
-        cnr1: &[u8],
+        report: &ConformanceReportV1,
     ) -> Result<
         (ProfileLifecycleV1, Vec<ConformanceWithdrawnReportV1>),
         ConformancePublicationErrorV1,
     > {
-        let Some(history) = self.latest_history(profile_digest)? else {
+        let Some(history) = self.latest_history(&report.profile_digest)? else {
             return Ok((ProfileLifecycleV1::Draft, Vec::new()));
         };
         let records = self.stored_records(&history.entries)?;
@@ -188,12 +182,15 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             &added,
             Kind::Withdrawal,
             ConformanceWithdrawalV1::from_canonical_cbor,
-        )?
+        )
         .into_iter()
-        .filter(|withdrawal| withdrawal.withdrawn_report_digest == *report_digest)
-        .map(|withdrawal| withdrawal.flag(cnr1))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(ConformancePublicationErrorV1::Governance)?;
+        .filter(|withdrawal| withdrawal.withdrawn_report_digest == report.report_digest)
+        .map(|withdrawal| ConformanceWithdrawnReportV1 {
+            report: report.clone(),
+            withdrawn_claim_layers: withdrawal.withdrawn_claim_layers,
+            withdrawal_digest: withdrawal.record_digest,
+        })
+        .collect();
         Ok((lifecycle, withdrawals))
     }
 }

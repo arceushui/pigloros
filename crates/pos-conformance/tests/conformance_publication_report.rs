@@ -4,6 +4,7 @@
 
 pub mod support;
 
+use ciborium::value::Value;
 use pos_conformance::atomic_tree_publication::AtomicPublicationErrorV1;
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
@@ -13,8 +14,8 @@ use pos_conformance::conformance_publication::{
 };
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactRefusalV1, ConformanceGovernanceErrorV1,
-    ConformanceKeyRefusalV1, ConformanceTrustPolicyV1, ProfileLifecycleV1,
-    ReportAttestationErrorV1, MAX_REPORT_ATTESTATION_BYTES_V1,
+    ConformanceHistoryRecordKindV1, ConformanceKeyRefusalV1, ConformanceTrustPolicyV1,
+    ProfileLifecycleV1, ReportAttestationErrorV1, MAX_REPORT_ATTESTATION_BYTES_V1,
 };
 use std::ffi::OsStr;
 use std::fs;
@@ -22,8 +23,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, DirBuilderExt};
 use std::path::{Path, PathBuf};
 use support::publication_fixture::{
-    copy_tree, hex, other_signer, pins, policy_bytes, signer_key_id, tree_snapshot, Inputs,
-    Sandbox, LIMITATIONS, TRUSTED_UTC_SECOND,
+    copy_tree, forge_publish, hex, other_signer, pins, policy_bytes, signer_key_id, sweep,
+    tree_snapshot, Inputs, Sandbox, LIMITATIONS, TRUSTED_UTC_SECOND,
 };
 use support::TestResult;
 
@@ -705,5 +706,133 @@ fn a_stored_file_must_be_a_regular_file_that_is_not_a_link() -> TestResult {
         .status()?
         .success());
     assert_eq!(verify(&publisher, &inputs).err(), Some(Error::UnsafeEntry));
+    Ok(())
+}
+
+#[test]
+fn every_port_failure_while_publishing_and_verifying_is_refused() -> TestResult {
+    let inputs = Inputs::new()?;
+    let digest = inputs.report.report_digest;
+    sweep(
+        |_, _| Ok(()),
+        |publisher| {
+            inputs.publish(publisher)?;
+            inputs.publish(publisher)?;
+            publisher.verify_published_report_v1(&digest, inputs.pins)?;
+            inputs.with_bundle(|trust| {
+                publisher.verify_published_report_with_trust_v1(&digest, trust)
+            })?;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_verification_with_pins_the_operator_did_not_sign_is_refused() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let mut inputs = Inputs::new()?;
+    inputs.publish(&mut publisher)?;
+    inputs.pins.operator_public_key = other_signer().verifying_key().to_bytes();
+    assert!(matches!(
+        verify(&publisher, &inputs).err(),
+        Some(Error::TrustBundle(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_stored_report_without_its_label_does_not_verify() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let publisher = sandbox.publisher()?;
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let unlabelled = Inputs::build(b"These fixtures prove nothing.\n", 7, |_| {})?;
+    forge_publish(&mut store, &unlabelled)?;
+    assert_eq!(
+        verify(&publisher, &unlabelled).err(),
+        Some(Error::LocalRelaxationLabelMissing(
+            ClaimLayerV1::ArtifactIntegrity
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_store_whose_directory_is_gone_refuses_every_operation() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut store = sandbox.store()?;
+    fs::remove_dir_all(sandbox.path("store"))?;
+    let not_a_store = Some(Error::NotAStore);
+    let entry = StoreEntryV1::Object(object(PublishedObjectKindV1::Limitations, [1; 32]));
+    let history = StoreEntryV1::History {
+        profile_digest: [2; 32],
+        position: 1,
+    };
+    assert_eq!(store.read(&entry, 8).err(), not_a_store);
+    assert_eq!(store.create(&history, b"x").err(), not_a_store);
+    assert_eq!(store.remove(&entry).err(), not_a_store);
+    assert_eq!(store.report_digests().err(), not_a_store);
+    assert_eq!(store.latest_history_position(&[2; 32]).err(), not_a_store);
+    Ok(())
+}
+
+#[test]
+fn every_record_kind_has_its_own_directory() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut store = sandbox.store()?;
+    for (number, kind) in [
+        ConformanceHistoryRecordKindV1::Waiver,
+        ConformanceHistoryRecordKindV1::Conflict,
+        ConformanceHistoryRecordKindV1::Correction,
+        ConformanceHistoryRecordKindV1::ImpactAnalysis,
+        ConformanceHistoryRecordKindV1::Withdrawal,
+        ConformanceHistoryRecordKindV1::Retention,
+        ConformanceHistoryRecordKindV1::Promotion,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = StoreEntryV1::Record(kind, [u8::try_from(number)?; 32]);
+        store.create(&entry, b"record")?;
+        assert_eq!(store.read(&entry, 64)?, Some(b"record".to_vec()));
+    }
+    Ok(())
+}
+
+/// The canonical bytes of a record with item `position` replaced by `value`.
+fn with_item(bytes: &[u8], position: usize, value: Value) -> TestResult<Vec<u8>> {
+    let Value::Array(mut items) = ciborium::from_reader::<Value, _>(bytes)? else {
+        return Err("not an array".into());
+    };
+    items[position] = value;
+    let mut out = Vec::new();
+    ciborium::into_writer(&Value::Array(items), &mut out)?;
+    Ok(out)
+}
+
+#[test]
+fn an_index_field_of_the_wrong_type_is_refused() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    inputs.publish(&mut publisher)?;
+    let index = verify(&publisher, &inputs)?.index;
+    assert_eq!(index.validate(), Ok(()));
+    let canonical = index.to_canonical_cbor()?;
+    for position in 2..=14 {
+        let altered = with_item(&canonical, position, Value::Text("x".to_owned()))?;
+        assert!(
+            ConformancePublicationIndexV1::from_canonical_cbor(&altered).is_err(),
+            "field {position}"
+        );
+    }
+    for position in [9, 12] {
+        let altered = with_item(
+            &canonical,
+            position,
+            Value::Array(vec![Value::Text("x".to_owned())]),
+        )?;
+        assert!(ConformancePublicationIndexV1::from_canonical_cbor(&altered).is_err());
+    }
     Ok(())
 }

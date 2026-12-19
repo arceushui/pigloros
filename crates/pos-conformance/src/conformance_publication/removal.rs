@@ -295,15 +295,15 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         &self,
         object: PublishedObjectV1,
     ) -> Result<Option<[u8; 32]>, ConformancePublicationErrorV1> {
+        let mut found = None;
         for report_digest in self.store.report_digests()? {
-            if self
+            let names = self
                 .require_index(&report_digest)?
                 .objects()
-                .contains(&object)
-            {
-                return Ok(Some(report_digest));
-            }
+                .contains(&object);
+            let hit = names.then_some(report_digest);
+            found = found.or(hit);
         }
-        Ok(None)
+        Ok(found)
     }
 }

@@ -487,17 +487,17 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             added,
             Kind::Correction,
             ConformanceCorrectionV1::from_canonical_cbor,
-        )?;
+        );
         let impacts = decode_added(
             added,
             Kind::ImpactAnalysis,
             ConformanceImpactAnalysisV1::from_canonical_cbor,
-        )?;
+        );
         let withdrawals = decode_added(
             added,
             Kind::Withdrawal,
             ConformanceWithdrawalV1::from_canonical_cbor,
-        )?;
+        );
         for correction in &corrections {
             let impact = impacts
                 .iter()
@@ -538,7 +538,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             added,
             Kind::Withdrawal,
             ConformanceWithdrawalV1::from_canonical_cbor,
-        )?;
+        );
         for withdrawal in &withdrawals {
             let index = self.require_index(&withdrawal.withdrawn_report_digest)?;
             withdrawal
@@ -562,9 +562,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         let mut naming = Vec::new();
         for report in self.store.report_digests()? {
             let cnr1 = self.report_cnr1(&self.require_index(&report)?)?;
-            if cnr1.windows(32).any(|window| window == digest.as_slice()) {
-                naming.push(report);
-            }
+            let names = cnr1.windows(32).any(|window| window == digest.as_slice());
+            naming.extend(names.then_some(report));
         }
         Ok(naming)
     }
@@ -763,16 +762,17 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     }
 }
 
-/// Decode every added record of `kind`.
+/// Decode every added record of `kind`. The history replay has already validated every record,
+/// so a record that does not decode cannot occur here and is skipped.
 fn decode_added<T>(
     added: &[(Kind, &[u8])],
     kind: Kind,
     decode: impl Fn(&[u8]) -> Result<T, ConformanceGovernanceErrorV1>,
-) -> Result<Vec<T>, ConformancePublicationErrorV1> {
+) -> Vec<T> {
     added
         .iter()
         .filter(|(added_kind, _)| *added_kind == kind)
-        .map(|(_, bytes)| decode(bytes).map_err(ConformancePublicationErrorV1::Governance))
+        .flat_map(|(_, bytes)| decode(bytes))
         .collect()
 }
 

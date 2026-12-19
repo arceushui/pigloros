@@ -8,7 +8,7 @@ use pos_conformance::{
     ConformanceHistoryV1, ConformanceRetentionV1, ConformanceWithdrawalReasonV1,
     ConformanceWithdrawalV1,
 };
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
@@ -374,5 +374,193 @@ fn a_non_utf8_argument_exits_two() -> TestResult {
         ])
         .output()?;
     assert_eq!(not_utf8.status.code(), Some(2));
+    Ok(())
+}
+
+fn files_for(cli: &Cli, store: &str, replaced: Option<&str>) -> Vec<String> {
+    let mut arguments = strings(&["publish-report", store]);
+    for (flag, name) in [
+        ("--envelope", "envelope.json"),
+        ("--subject", "subject.bin"),
+        ("--profile", "profile.cpf1"),
+        ("--fixture-bundle", "bundle.cfb1"),
+        ("--evaluator", "evaluator.bin"),
+        ("--limitations", "limitations.md"),
+        ("--trust-policy", "policy.ctp1"),
+        ("--trust-snapshot", "snapshot.tps1"),
+    ] {
+        let path = if replaced == Some(flag) {
+            cli.file("absent")
+        } else {
+            cli.file(name)
+        };
+        arguments.extend([flag.to_owned(), path]);
+    }
+    arguments.extend(cli.pins());
+    arguments
+}
+
+#[test]
+fn an_unreadable_input_or_missing_store_is_refused_at_its_own_step() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    run(&["init", &store])?;
+    for flag in [
+        "--envelope",
+        "--subject",
+        "--profile",
+        "--fixture-bundle",
+        "--evaluator",
+        "--limitations",
+        "--trust-policy",
+        "--trust-snapshot",
+    ] {
+        let result = run(&files_for(&cli, &store, Some(flag)))?;
+        assert_eq!(result.code, Some(1), "{flag}: {}", result.stderr);
+        assert!(result.stderr.starts_with("refused: cannot read "));
+    }
+    let missing_store = run(&files_for(&cli, &cli.file("missing"), None))?;
+    assert_eq!(missing_store.code, Some(1));
+
+    fs::write(cli.sandbox.path("junk"), b"x")?;
+    let junk = cli.file("junk");
+    let governance = |history: &str, record: &str, policy: &str, snapshot: &str, store: &str| {
+        let mut arguments = strings(&[
+            "publish-governance",
+            store,
+            "--history",
+            history,
+            "--record",
+            record,
+            "--trust-policy",
+            policy,
+            "--trust-snapshot",
+            snapshot,
+        ]);
+        arguments.extend(cli.pins());
+        arguments
+    };
+    let absent = cli.file("absent");
+    let policy = cli.file("policy.ctp1");
+    let snapshot = cli.file("snapshot.tps1");
+    for arguments in [
+        governance(&absent, &junk, &policy, &snapshot, &store),
+        governance(&junk, &absent, &policy, &snapshot, &store),
+        governance(&junk, &junk, &absent, &snapshot, &store),
+        governance(&junk, &junk, &policy, &snapshot, &cli.file("missing")),
+    ] {
+        let result = run(&arguments)?;
+        assert_eq!(result.code, Some(1), "{arguments:?}: {}", result.stderr);
+    }
+    let mut verify = cli.verify(&store, false)?;
+    assert_eq!(verify.code, Some(1));
+    verify = run(&{
+        let mut arguments = strings(&[
+            "verify",
+            &store,
+            "--report-digest",
+            &hex(&cli.inputs.report.report_digest),
+            "--trust-policy",
+            &absent,
+            "--trust-snapshot",
+            &snapshot,
+        ]);
+        arguments.extend(cli.pins());
+        arguments
+    })?;
+    assert_eq!(verify.code, Some(1));
+    let remove = run(&strings(&[
+        "remove",
+        &cli.file("missing"),
+        "--retention-record",
+        &hex(&[1; 32]),
+        "--profile-digest",
+        &hex(&[2; 32]),
+        "--today",
+        "2027-01-01",
+        "--current-stable-major",
+        "2",
+    ]))?;
+    assert_eq!(remove.code, Some(1));
+    Ok(())
+}
+
+#[test]
+fn a_flag_that_cannot_be_read_is_a_usage_error_at_its_own_step() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    let mut bad_at = files_for(&cli, &store, None);
+    let at = bad_at.len() - 1;
+    bad_at[at] = "tomorrow".to_owned();
+    let mut cases = vec![bad_at];
+    for command in ["publish-report", "publish-governance", "remove"] {
+        cases.push(strings(&[command, &store, "--bogus", "1"]));
+    }
+    cases.push(strings(&[
+        "remove",
+        &store,
+        "--retention-record",
+        &hex(&[1; 32]),
+        "--profile-digest",
+        "zz",
+    ]));
+    cases.push(strings(&[
+        "remove",
+        &store,
+        "--retention-record",
+        &hex(&[1; 32]),
+        "--profile-digest",
+        &hex(&[2; 32]),
+        "--today",
+        "2027-01-01",
+        "--current-stable-major",
+        "many",
+    ]));
+    let mut anchor = strings(&["verify", &store, "--report-digest", &hex(&[1; 32])]);
+    anchor.extend(strings(&[
+        "--operator-key",
+        &hex(&[1; 32]),
+        "--anchor-epoch",
+        "1",
+        "--anchor-digest",
+        "zz",
+        "--at",
+        "2027-01-15T08:00:00Z",
+    ]));
+    cases.push(anchor);
+    for arguments in cases {
+        let result = run(&arguments)?;
+        assert_eq!(result.code, Some(2), "{arguments:?}: {}", result.stderr);
+    }
+    let digest = hex(&[1; 32]);
+    let mut raw: Vec<OsString> = ["verify", &store, "--report-digest", &digest]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    raw.extend(
+        [
+            "--operator-key",
+            &digest,
+            "--anchor-epoch",
+            "1",
+            "--anchor-digest",
+            &digest,
+        ]
+        .iter()
+        .map(OsString::from),
+    );
+    raw.extend([
+        OsString::from("--at"),
+        OsStr::from_bytes(&[0xff]).to_owned(),
+    ]);
+    assert_eq!(run(&raw)?.code, Some(2));
+    let mut epoch = raw[..4].to_vec();
+    epoch.extend([
+        OsString::from("--operator-key"),
+        OsString::from(&digest),
+        OsString::from("--anchor-epoch"),
+        OsStr::from_bytes(&[0xff]).to_owned(),
+    ]);
+    assert_eq!(run(&epoch)?.code, Some(2));
     Ok(())
 }

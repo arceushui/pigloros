@@ -2,14 +2,14 @@
 //!
 //! Keys are repository test keys: seeds 7 and 8 are admitted for report signing, seed 6 is not.
 
-#![allow(clippy::missing_errors_doc, clippy::must_use_candidate)]
-
 use super::{current_archives, TestResult};
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::conformance_publication::{
-    ConformancePublicationErrorV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
-    ConformanceTrustBundleV1, ConformanceTrustPinsV1, FilesystemPublicationStoreV1,
-    PublishedReportV1, ReportPublicationV1,
+    ConformancePublicationErrorV1, ConformancePublicationIndexV1,
+    ConformancePublicationStorePortV1, ConformancePublisherV1, ConformanceTrustBundleV1,
+    ConformanceTrustPinsV1, CreateOutcomeV1, EvidenceClassV1, FilesystemPublicationStoreV1,
+    LifecycleCeilingV1, PublishedObjectKindV1, PublishedObjectV1, PublishedReportV1,
+    ReportPublicationV1, StoreEntryV1,
 };
 use pos_conformance::{
     sign_report_attestation_v1, BundleMemberRoleV1, BundleModeV1, CaseOutcomeStatusV1,
@@ -21,6 +21,7 @@ use pos_core::{KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1};
 use pos_crypto::dsse::key_id_v1;
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::signing::public_key_from_verifying_key;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -77,6 +78,10 @@ fn materialize() -> TestResult<Fixture> {
     })
 }
 
+/// The shared archives and snapshot every test signs over.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
 pub fn fixture() -> TestResult<&'static Fixture> {
     FIXTURE
         .get_or_init(|| materialize().map_err(|error| error.to_string()))
@@ -84,25 +89,35 @@ pub fn fixture() -> TestResult<&'static Fixture> {
         .map_err(|error| error.clone().into())
 }
 
+/// The first admitted report signing key.
+#[must_use]
 pub fn signer() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])
 }
 
+/// The second admitted report signing key.
+#[must_use]
 pub fn other_signer() -> SigningKey {
     SigningKey::from_bytes(&[8; 32])
 }
 
+/// The operator key that signs trust policies.
+#[must_use]
 pub fn operator() -> SigningKey {
     SigningKey::from_bytes(&[15; 32])
 }
 
 /// The key id of the report signer with seed 7.
+#[must_use]
 pub fn signer_key_id() -> [u8; 32] {
     key_id_v1(&signer().verifying_key())
 }
 
 /// A CTP1 policy (epoch 1, no predecessor) over the fixture TPS1 snapshot that admits seeds 7
 /// and 8 for report signing, after `edit` and an operator signature.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
 pub fn policy_bytes(edit: impl FnOnce(&mut ConformanceTrustPolicyV1)) -> TestResult<Vec<u8>> {
     let mut roots = vec![
         signer().verifying_key().to_bytes(),
@@ -131,6 +146,9 @@ pub fn policy_bytes(edit: impl FnOnce(&mut ConformanceTrustPolicyV1)) -> TestRes
 }
 
 /// The high-water mark pinning the policy with these exact bytes.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
 pub fn anchor(bytes: &[u8]) -> TestResult<ConformanceTrustAnchorV1> {
     Ok(ConformanceTrustAnchorV1 {
         epoch: ConformanceTrustPolicyV1::from_canonical_cbor(bytes)?.epoch,
@@ -139,6 +157,9 @@ pub fn anchor(bytes: &[u8]) -> TestResult<ConformanceTrustAnchorV1> {
 }
 
 /// The pins of a chain whose oldest policy is `oldest`, at `trusted_utc_second`.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
 pub fn pins(oldest: &[u8], trusted_utc_second: i64) -> TestResult<ConformanceTrustPinsV1> {
     Ok(ConformanceTrustPinsV1 {
         operator_public_key: operator().verifying_key().to_bytes(),
@@ -166,6 +187,9 @@ fn registered(
 }
 
 /// A valid CNR1 report bound to the fixture subjects, after `edit` and a fresh self digest.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
 pub fn report_with(
     limitations: &[u8],
     edit: impl FnOnce(&mut ConformanceReportV1),
@@ -249,10 +273,17 @@ pub struct Inputs {
 
 impl Inputs {
     /// The standard passing report signed by the first admitted key.
+    ///
+    /// # Errors
+    /// Returns the error of the first step that fails.
     pub fn new() -> TestResult<Self> {
         Self::build(LIMITATIONS, 7, |_| {})
     }
 
+    /// The shared archives and snapshot every test signs over.
+    ///
+    /// # Errors
+    /// Returns the error of the first step that fails.
     pub fn build(
         limitations: &[u8],
         signer_seed: u8,
@@ -288,6 +319,7 @@ impl Inputs {
     }
 
     /// Run `use_bundle` over the trust bundle of these inputs.
+    #[must_use]
     pub fn with_bundle<R>(&self, use_bundle: impl FnOnce(&ConformanceTrustBundleV1<'_>) -> R) -> R {
         let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
         use_bundle(&ConformanceTrustBundleV1 {
@@ -297,6 +329,10 @@ impl Inputs {
         })
     }
 
+    /// The shared archives and snapshot every test signs over.
+    ///
+    /// # Errors
+    /// Returns the error of the first step that fails.
     pub fn publish<S: ConformancePublicationStorePortV1>(
         &self,
         publisher: &mut ConformancePublisherV1<S>,
@@ -325,6 +361,10 @@ pub struct Sandbox {
 static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 impl Sandbox {
+    /// The shared archives and snapshot every test signs over.
+    ///
+    /// # Errors
+    /// Returns the error of the first step that fails.
     pub fn new() -> TestResult<Self> {
         let root = std::env::temp_dir().join(format!(
             "pigloros-publication-{}-{}",
@@ -335,16 +375,24 @@ impl Sandbox {
         Ok(Self { root })
     }
 
+    /// A path below the sandbox.
+    #[must_use]
     pub fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
 
     /// A new store named `store` in the sandbox.
+    ///
+    /// # Errors
+    /// Returns the error of the first step that fails.
     pub fn store(&self) -> TestResult<FilesystemPublicationStoreV1> {
         Ok(FilesystemPublicationStoreV1::init_v1(&self.path("store"))?)
     }
 
     /// A publisher over a new store.
+    ///
+    /// # Errors
+    /// Returns the error of the first step that fails.
     pub fn publisher(&self) -> TestResult<ConformancePublisherV1<FilesystemPublicationStoreV1>> {
         Ok(ConformancePublisherV1::new(self.store()?))
     }
@@ -364,6 +412,9 @@ impl Drop for Sandbox {
 pub type TreeSnapshot = BTreeMap<String, (u64, Option<Vec<u8>>)>;
 
 /// Every path below `root` with its inode, and the bytes of every file.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
 pub fn tree_snapshot(root: &Path) -> TestResult<TreeSnapshot> {
     fn walk(
         root: &Path,
@@ -389,6 +440,9 @@ pub fn tree_snapshot(root: &Path) -> TestResult<TreeSnapshot> {
 }
 
 /// Copy a directory tree into a new directory.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
 pub fn copy_tree(from: &Path, to: &Path) -> TestResult {
     fs::create_dir(to)?;
     for entry in fs::read_dir(from)? {
@@ -403,6 +457,179 @@ pub fn copy_tree(from: &Path, to: &Path) -> TestResult {
     Ok(())
 }
 
+/// Lowercase hex of a digest.
+#[must_use]
 pub fn hex(bytes: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*bytes).to_hex().to_string()
+}
+
+/// A store whose `fail_at`-th port call, counting from zero, fails with `StoreRead`.
+pub struct FailNth {
+    inner: FilesystemPublicationStoreV1,
+    fail_at: usize,
+    calls: Cell<usize>,
+}
+
+impl FailNth {
+    fn tick(&self) -> Result<(), ConformancePublicationErrorV1> {
+        let call = self.calls.get();
+        self.calls.set(call + 1);
+        if call == self.fail_at {
+            Err(ConformancePublicationErrorV1::StoreRead)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ConformancePublicationStorePortV1 for FailNth {
+    fn read(
+        &self,
+        entry: &StoreEntryV1,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, ConformancePublicationErrorV1> {
+        self.tick().and_then(|()| self.inner.read(entry, max_bytes))
+    }
+
+    fn create(
+        &mut self,
+        entry: &StoreEntryV1,
+        bytes: &[u8],
+    ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
+        self.tick()?;
+        self.inner.create(entry, bytes)
+    }
+
+    fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), ConformancePublicationErrorV1> {
+        self.tick()?;
+        self.inner.remove(entry)
+    }
+
+    fn report_digests(&self) -> Result<Vec<[u8; 32]>, ConformancePublicationErrorV1> {
+        self.tick().and_then(|()| self.inner.report_digests())
+    }
+
+    fn latest_history_position(
+        &self,
+        profile_digest: &[u8; 32],
+    ) -> Result<Option<u16>, ConformancePublicationErrorV1> {
+        self.tick()
+            .and_then(|()| self.inner.latest_history_position(profile_digest))
+    }
+}
+
+/// Run `run` on a new store prepared by `setup`, failing each port call of `run` in turn: every
+/// run must end in `StoreRead` until the first one that is not reached by any failure.
+///
+/// # Errors
+/// Returns the error of a failing setup or fixture step.
+///
+/// # Panics
+/// Panics when a run ends in another error than the injected one, or makes no port call.
+pub fn sweep(
+    setup: impl Fn(&Sandbox, &mut ConformancePublisherV1<FilesystemPublicationStoreV1>) -> TestResult,
+    run: impl Fn(&mut ConformancePublisherV1<FailNth>) -> Result<(), ConformancePublicationErrorV1>,
+) -> TestResult {
+    for fail_at in 0.. {
+        let sandbox = Sandbox::new()?;
+        setup(&sandbox, &mut sandbox.publisher()?)?;
+        let mut publisher = ConformancePublisherV1::new(FailNth {
+            inner: FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?,
+            fail_at,
+            calls: Cell::new(0),
+        });
+        match run(&mut publisher) {
+            Ok(()) => {
+                assert!(fail_at > 0, "the run made no port call");
+                break;
+            }
+            Err(error) => assert_eq!(
+                error,
+                ConformancePublicationErrorV1::StoreRead,
+                "port call {fail_at}"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Write every object and the index of a report to the store without any check.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
+pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) -> TestResult {
+    let report = &inputs.report;
+    let name = |bytes: &[u8]| *blake3::hash(bytes).as_bytes();
+    let mut objects = vec![
+        (
+            PublishedObjectKindV1::ReportAttestation,
+            name(&inputs.envelope),
+            &inputs.envelope,
+        ),
+        (
+            PublishedObjectKindV1::SubjectArtifact,
+            report.subject_artifact_digest,
+            &inputs.subject,
+        ),
+        (
+            PublishedObjectKindV1::Profile,
+            report.profile_digest,
+            &inputs.profile,
+        ),
+        (
+            PublishedObjectKindV1::FixtureBundle,
+            report.fixture_bundle_digest,
+            &inputs.fixture_bundle,
+        ),
+        (
+            PublishedObjectKindV1::EvaluatorBinary,
+            report.evaluator_binary_digest,
+            &inputs.evaluator,
+        ),
+        (
+            PublishedObjectKindV1::Limitations,
+            report.limitations_digest,
+            &inputs.limitations,
+        ),
+        (
+            PublishedObjectKindV1::TrustSnapshot,
+            name(&inputs.snapshot),
+            &inputs.snapshot,
+        ),
+    ];
+    let policies: Vec<[u8; 32]> = inputs.chain.iter().map(|policy| name(policy)).collect();
+    objects.extend(
+        policies
+            .iter()
+            .zip(&inputs.chain)
+            .map(|(digest, policy)| (PublishedObjectKindV1::TrustPolicy, *digest, policy)),
+    );
+    for (kind, digest, bytes) in objects {
+        store.create(
+            &StoreEntryV1::Object(PublishedObjectV1 { kind, name: digest }),
+            bytes,
+        )?;
+    }
+    let mut index = ConformancePublicationIndexV1 {
+        report_digest: report.report_digest,
+        attestation_object: name(&inputs.envelope),
+        subject_object: report.subject_artifact_digest,
+        profile_digest: report.profile_digest,
+        fixture_bundle_object: report.fixture_bundle_digest,
+        evaluator_object: report.evaluator_binary_digest,
+        limitations_object: report.limitations_digest,
+        trust_policy_objects: policies,
+        trust_snapshot_object: name(&inputs.snapshot),
+        signer_key_id: signer_key_id(),
+        claim_layers: vec![ClaimLayerV1::ArtifactIntegrity],
+        evidence_class: EvidenceClassV1::LocalRelaxationEngineeringEvidence,
+        lifecycle_ceiling: LifecycleCeilingV1::Candidate,
+        record_digest: [0; 32],
+    };
+    index.record_digest = index.computed_record_digest();
+    store.create(
+        &StoreEntryV1::ReportIndex(report.report_digest),
+        &index.to_canonical_cbor()?,
+    )?;
+    Ok(())
 }

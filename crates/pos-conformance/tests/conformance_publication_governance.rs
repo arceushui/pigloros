@@ -21,7 +21,7 @@ use pos_conformance::{
     ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1, ImplementationIdentityV1,
     ProfileLifecycleV1,
 };
-use support::publication_fixture::{signer_key_id, tree_snapshot, Inputs, Sandbox};
+use support::publication_fixture::{signer_key_id, sweep, tree_snapshot, Inputs, Sandbox};
 use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
@@ -555,5 +555,183 @@ fn an_indexed_attestation_that_is_not_a_statement_cannot_be_withdrawn() -> TestR
         .err(),
         Some(Error::Attestation(ReportAttestationErrorV1::StatementShape))
     );
+    Ok(())
+}
+
+/// A correction of the standard report's fixture bundle with its impact analysis and withdrawal.
+fn correction_history(
+    inputs: &Inputs,
+) -> TestResult<(ConformanceHistoryV1, Vec<Vec<u8>>, [u8; 32])> {
+    let report = inputs.report.report_digest;
+    let (correction, impact) = correction(
+        inputs.report.fixture_bundle_digest,
+        vec![ConformanceAffectedReportV1 {
+            report_digest: report,
+            effect: ConformanceImpactEffectV1::Withdrawn,
+        }],
+    );
+    let withdrawn = withdrawal(
+        report,
+        ConformanceWithdrawalReasonV1::Corrected,
+        Some(ConformanceWithdrawalSourceV1 {
+            kind: ConformanceWithdrawalSourceKindV1::Correction,
+            record_digest: correction.record_digest,
+        }),
+        1,
+        signer_key_id(),
+    );
+    let history = history_of(
+        inputs.report.profile_digest,
+        &[
+            (Kind::Correction, correction.record_digest),
+            (Kind::ImpactAnalysis, impact.record_digest),
+            (Kind::Withdrawal, withdrawn.record_digest),
+        ],
+    )?;
+    let records = vec![
+        correction.to_canonical_cbor()?,
+        impact.to_canonical_cbor()?,
+        withdrawn.to_canonical_cbor()?,
+    ];
+    Ok((history, records, withdrawn.record_digest))
+}
+
+#[test]
+fn every_port_failure_while_publishing_governance_is_refused() -> TestResult {
+    let inputs = Inputs::new()?;
+    let (history, records, _) = correction_history(&inputs)?;
+    let history = history.to_canonical_cbor()?;
+    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let digest = inputs.report.report_digest;
+    sweep(
+        |_, publisher| {
+            inputs.publish(publisher)?;
+            Ok(())
+        },
+        |publisher| {
+            for _ in 0..2 {
+                inputs.with_bundle(|trust| {
+                    publisher.publish_governance_v1(&GovernancePublicationV1 {
+                        history: &history,
+                        records: &refs,
+                        trust: *trust,
+                    })
+                })?;
+            }
+            publisher.verify_published_report_v1(&digest, inputs.pins)?;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn governance_with_untrusted_pins_or_bad_bytes_is_refused() -> TestResult {
+    let (_sandbox, mut publisher, mut inputs) = published()?;
+    let (history, records, _) = correction_history(&inputs)?;
+    let history_bytes = history.to_canonical_cbor()?;
+    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let mut publish = |inputs: &Inputs, history: &[u8], records: &[&[u8]]| {
+        inputs.with_bundle(|trust| {
+            publisher
+                .publish_governance_v1(&GovernancePublicationV1 {
+                    history,
+                    records,
+                    trust: *trust,
+                })
+                .err()
+        })
+    };
+    assert_eq!(
+        publish(&inputs, b"not a history", &refs),
+        Some(Error::Governance(
+            ConformanceGovernanceErrorV1::InvalidEncoding
+        ))
+    );
+    let other = withdrawal(
+        inputs.report.report_digest,
+        ConformanceWithdrawalReasonV1::SubmitterRequest,
+        None,
+        9,
+        signer_key_id(),
+    );
+    let swapped = [
+        records[0].as_slice(),
+        records[1].as_slice(),
+        &other.to_canonical_cbor()?,
+    ];
+    assert!(matches!(
+        publish(&inputs, &history_bytes, &swapped),
+        Some(Error::Governance(_))
+    ));
+    inputs.pins.operator_public_key = [1; 32];
+    assert!(matches!(
+        publish(&inputs, &history_bytes, &refs),
+        Some(Error::TrustBundle(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_withdrawal_through_an_index_of_another_report_is_refused() -> TestResult {
+    let (sandbox, mut publisher, inputs) = published()?;
+    let report = inputs.report.report_digest;
+    let fake = [0x43; 32];
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let stored = store
+        .read(&StoreEntryV1::ReportIndex(report), 1 << 20)?
+        .ok_or("no index")?;
+    let mut index = ConformancePublicationIndexV1::from_canonical_cbor(&stored)?;
+    index.report_digest = fake;
+    index.record_digest = index.computed_record_digest();
+    store.create(
+        &StoreEntryV1::ReportIndex(fake),
+        &index.to_canonical_cbor()?,
+    )?;
+    let record = request_withdrawal(fake, 1);
+    let history = history_of(
+        inputs.report.profile_digest,
+        &[(Kind::Withdrawal, record.record_digest)],
+    )?;
+    assert_eq!(
+        governance(
+            &mut publisher,
+            &inputs,
+            &history,
+            &[&record.to_canonical_cbor()?]
+        )?
+        .err(),
+        Some(Error::Governance(
+            ConformanceGovernanceErrorV1::ReportMismatch
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stored_history_whose_record_does_not_replay_fails_verification() -> TestResult {
+    let (sandbox, publisher, inputs) = published()?;
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let record = request_withdrawal(inputs.report.report_digest, 1);
+    let history = history_of(
+        inputs.report.profile_digest,
+        &[(Kind::Withdrawal, record.record_digest)],
+    )?;
+    store.create(
+        &StoreEntryV1::Record(Kind::Withdrawal, record.record_digest),
+        b"other bytes",
+    )?;
+    store.create(
+        &StoreEntryV1::History {
+            profile_digest: inputs.report.profile_digest,
+            position: 1,
+        },
+        &history.to_canonical_cbor()?,
+    )?;
+    assert!(matches!(
+        publisher
+            .verify_published_report_v1(&inputs.report.report_digest, inputs.pins)
+            .err(),
+        Some(Error::Governance(_))
+    ));
     Ok(())
 }
