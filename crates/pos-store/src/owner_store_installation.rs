@@ -264,14 +264,13 @@ mod tests {
         let directory = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
+        let mut header = [0_u8; 100];
+        header[..16].copy_from_slice(SQLITE_MAGIC);
+        header[18] = 2;
+        header[19] = 2;
         let main = directory.path().join("main.db");
-        drop(crate::sqlite::SqliteStore::open(&main.to_string_lossy())?);
-        for name in ["main.db", "main.db-wal", "main.db-shm"] {
-            let file = directory.path().join(name);
-            if file.exists() {
-                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
-            }
-        }
+        std::fs::write(&main, header)?;
+        std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o600))?;
         Ok(directory)
     }
 

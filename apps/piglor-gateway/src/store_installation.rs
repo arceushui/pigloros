@@ -21,7 +21,6 @@ use pos_store::owner_store_installation::{
     install_owner_store_namespace_v1, owner_store_namespace_absent_v1,
 };
 use pos_store::sqlite::SqliteStore;
-use zeroize::Zeroizing;
 
 use crate::gateway_signer::gateway_revocation_signer_identity_v1;
 use crate::mode_profile::{GatewayModeErrorV1, GatewayModeStoreLockV1};
@@ -65,7 +64,8 @@ pub enum GatewayStoreInstallationErrorV1 {
 /// Returns [`GatewayStoreInstallationErrorV1::ModeLock`] while any other
 /// holder has the sibling mode lock or when it cannot be taken, and
 /// [`GatewayStoreInstallationErrorV1::Store`] with the fixed pos-store
-/// refusal for any failed installation precondition or step, and
+/// refusal for any failed installation precondition or step, or the store's
+/// own error when the signer registry cannot be opened, read or written, and
 /// [`GatewayStoreInstallationErrorV1::Registry`] when the registry refuses the
 /// signer.
 pub fn install_gateway_store_v1(
@@ -200,8 +200,7 @@ fn signer_from_credential(
         GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME,
         GATEWAY_REVOCATION_SIGNER_SEED_BYTES,
     )?;
-    <[u8; GATEWAY_REVOCATION_SIGNER_SEED_BYTES]>::try_from(seed.as_slice())
-        .map(Zeroizing::new)
-        .map(|seed| SigningKeyMaterial::from_seed(&seed))
+    <&[u8; GATEWAY_REVOCATION_SIGNER_SEED_BYTES]>::try_from(seed.as_slice())
+        .map(SigningKeyMaterial::from_seed)
         .map_err(|_| GatewayStoreInstallationCommandErrorV1::SignerSeed)
 }
