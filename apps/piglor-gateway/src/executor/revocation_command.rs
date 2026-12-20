@@ -34,7 +34,7 @@ pub(super) struct RevocationAppend<'a> {
     pub(super) permit: ConsentAppendPermit,
     pub(super) cleanup_scope: AppendDedupScope,
     pub(super) authority: &'a ConsentAuthority,
-    #[cfg(all(target_os = "linux", test))]
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
     pub(super) reservation: &'a RefCell<ConsentRevocationReservation>,
 }
 
@@ -90,7 +90,24 @@ pub(super) const fn authority_error(error: StoreAuthorityError) -> ConsentAuthor
 pub(super) fn refusal_to_core(refusal: Refusal) -> CoreError {
     match refusal {
         Refusal::Authority(error) => CoreError::ConsentAuthority(authority_error(error)),
+        other => unproved_refusal(other),
+    }
+}
+
+fn unproved_refusal(refusal: Refusal) -> CoreError {
+    match refusal {
+        Refusal::RetryBoundExhausted => CoreError::StoreBusy,
+        Refusal::ContainmentUnavailable => CoreError::ErasureContainmentUnavailable,
         other => CoreError::Storage(other.to_string()),
+    }
+}
+
+/// A busy store may have committed the unshared append, so it is never
+/// reported as a refusal that began nothing.
+fn unshared_failure(error: CoreError) -> CoreError {
+    match error {
+        CoreError::StoreBusy => CoreError::Storage(CoreError::StoreBusy.to_string()),
+        other => other,
     }
 }
 
@@ -182,9 +199,13 @@ impl UnsharedPort<'_> {
         self,
         outcome: Result<ConsentRevocationResolutionV1, Refusal>,
     ) -> Result<Event, CoreError> {
-        self.outcome.unwrap_or_else(|| {
-            Err(outcome.map_or_else(refusal_to_core, |_| CoreError::Storage(NO_EVENT.to_owned())))
-        })
+        self.outcome.map_or_else(
+            || {
+                Err(outcome
+                    .map_or_else(refusal_to_core, |_| CoreError::Storage(NO_EVENT.to_owned())))
+            },
+            |result| result.map_err(unshared_failure),
+        )
     }
 }
 
@@ -253,9 +274,9 @@ pub(super) fn revoke_on_store(
     append: &RevocationAppend<'_>,
 ) -> Result<Event, CoreError> {
     if append.authority.origin().generation().is_some() {
-        #[cfg(all(target_os = "linux", test))]
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
         return super::consent_revocation::journaled_revocation(store, append);
-        #[cfg(not(all(target_os = "linux", test)))]
+        #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
         return Err(unjournaled());
     }
     unshared_revocation(store, append)
@@ -347,7 +368,7 @@ impl WorkerCommandV1 for RevokeConsentCommand {
                 permit,
                 cleanup_scope,
                 authority: &authority,
-                #[cfg(all(target_os = "linux", test))]
+                #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
                 reservation: &reservation,
             },
         );

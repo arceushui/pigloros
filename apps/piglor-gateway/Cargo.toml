@@ -12,7 +12,7 @@ description = "Wave 6 local-first HTTP gateway (ADR-014 / #69; WS follow-up)"
 # for test fixtures. Never enabled in deployable builds
 # (scripts/check_test_support_features.py): no deployable build may install a
 # store that no ungated participant could open (ADR-123 G13).
-test-support = ["pos-store/test-support"]
+test-support = ["pos-store/test-support", "pos-runtime/test-support"]
 
 [[bin]]
 name = "piglor-gateway"
