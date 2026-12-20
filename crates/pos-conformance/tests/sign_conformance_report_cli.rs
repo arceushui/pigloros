@@ -299,6 +299,7 @@ fn a_trust_policy_root_is_a_valid_public_key_given_as_lowercase_hex() -> TestRes
     let (seven, nine) = (public_hex(7), public_hex(9));
     let out = files.file("out");
     let invalid_hex = "usage: --report-key is not 64 lowercase hex digits\n";
+    assert_ne!(seven.to_uppercase(), seven);
     for key in [seven.to_uppercase(), seven[1..].to_owned()] {
         refused(
             &run(&files.policy_arguments(&[key], std::slice::from_ref(&nine), &out))?,
@@ -509,7 +510,7 @@ fn a_key_file_is_64_lowercase_hex_digits_and_at_most_one_final_line_feed() -> Te
         (format!("{digits}\n\n"), 2, invalid),
         (format!("{digits}\r\nxx"), 2, invalid),
         (digits[1..].to_owned(), 2, invalid),
-        (digits.to_uppercase(), 2, invalid),
+        (hex(&[0xab; 32]).to_uppercase(), 2, invalid),
         (String::new(), 2, invalid),
     ];
     for (index, (text, code, stderr)) in cases.into_iter().enumerate() {
