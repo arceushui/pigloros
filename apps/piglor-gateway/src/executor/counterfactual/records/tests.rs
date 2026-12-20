@@ -1942,6 +1942,23 @@ fn hex_digest_reads_each_nibble_exactly() {
 }
 
 #[test]
+fn fork_operation_hashes_the_claim_and_member_under_its_context() {
+    let mut material = ulid(CLAIM).to_bytes().to_vec();
+    material.push(3);
+    assert_eq!(
+        fork_operation(ulid(CLAIM), 3),
+        blake3::derive_key("PiglorOS Gateway CounterfactualFork v1", &material)
+    );
+}
+
+#[test]
+fn fork_operation_differs_by_member_and_claim() {
+    let first = fork_operation(ulid(CLAIM), 0);
+    assert_ne!(first, fork_operation(ulid(CLAIM), 1));
+    assert_ne!(first, fork_operation(ulid(CONTENT_EVENT), 0));
+}
+
+#[test]
 fn hex_digest_needs_exactly_sixty_four_digits() {
     assert_eq!(hex_digest(&"a".repeat(63)), None);
     assert_eq!(hex_digest(&"ab".repeat(32)), Some([0xab; 32]));
