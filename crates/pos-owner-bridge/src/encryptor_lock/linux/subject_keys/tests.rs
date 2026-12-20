@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Reserved-name grammar, stage interruption boundaries and the read recheck.
 
 use std::fs;
 use std::io;
@@ -184,7 +183,6 @@ fn stage_interruptions_leave_only_states_that_p5_recovers() -> TestResult {
         assert_eq!(result, Err(UNAVAILABLE));
         let canonical = directory.join(staged.canonical());
         if matches!(stop, CommitStage::Renamed | CommitStage::DirectorySynced) {
-            // The outcome is unconfirmed; P5 deletes canonical names it staged.
             assert_eq!(fs::read(&canonical)?, b"binding");
         } else {
             assert!(!canonical.exists());

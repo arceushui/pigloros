@@ -1,9 +1,3 @@
-//! A well-behaved page, with configurable timing, delivery order, abort behaviour and tampering.
-//!
-//! It follows ADR-110 §5.5: it polls for its listener, matches buffers by generation, moves the
-//! state word only by compare-exchange, aborts a pending `WebAuthn` call before releasing, and
-//! releases everything when the host asks or the page deadline passes.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -22,92 +16,57 @@ use super::surface::{HookPhase, HostOp, PageModel};
 use crate::ceremony::timing::INTERACTION;
 use crate::{MonotonicClock, OwnerAuthenticatorPort, ReplyImage, RequestImage};
 
-/// The page polls the state word at this interval.
 pub const POLL: Duration = Duration::from_millis(20);
 
-/// The longest the page waits for its abort handler.
 pub const ABORT_WAIT: Duration = Duration::from_millis(500);
 
-/// The single page deadline, from script start.
 pub const DEADLINE: Duration = Duration::from_secs(155);
 
-/// The longest the page polls for `chrome.webview`.
 pub const LISTENER_LIMIT: Duration = Duration::from_secs(5);
 
-/// How buffers reach the page after each post.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Delivery {
-    /// Request, then reply.
     Normal,
-    /// Reply, then request.
     ReplyFirst,
-    /// Only the request.
     RequestOnly,
-    /// The request twice, then the reply.
     DuplicateRequest,
-    /// The request now; the reply after the next post (two pairs interleave).
     HoldReply,
-    /// Both buffers after the next post (a retired pair arrives after its successor).
     HoldPair,
 }
 
-/// What the page's abort handler does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AbortBehavior {
-    /// The handler runs at once; its compare-exchange loses; then the page releases.
     Runs,
-    /// The platform ignores `abort()`: the page releases after the bounded wait.
     Ignored,
-    /// The handler runs only after the bounded wait, finding the buffer detached.
     Late,
-    /// A control page that releases before its handler runs.
     ReleaseFirst,
-    /// A hostile page that ignores every release request and its own deadline. The host must
-    /// still finish its cleanup on timers alone.
     NeverRelease,
 }
 
-/// A deviation applied to the published reply.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Tamper {
-    /// No deviation.
     None,
-    /// The payload carries another ceremony ID.
     PayloadId,
-    /// The header carries another ceremony ID.
     HeaderId,
-    /// The header carries another generation.
     HeaderGeneration,
-    /// The header carries another kind.
     HeaderKind,
-    /// The header carries another role byte.
     HeaderRole,
-    /// The payload length is zero.
     LengthZero,
-    /// The payload length exceeds the capacity.
     LengthHuge,
-    /// The payload is replaced by these raw bytes.
     Raw(Vec<u8>),
 }
 
-/// A native authenticator client that answers in place of the fixture signer.
-///
-/// It lets one authenticator enroll through the buffer protocol and unlock through
-/// `CeremonyDriver::run_direct`, so a test can show both paths reach `parse_and_verify` with the
-/// same reply (ADR-110 E20 LE).
 pub struct PageAuthenticator {
     port: Rc<RefCell<dyn OwnerAuthenticatorPort>>,
     clock: FakeClock,
 }
 
 impl PageAuthenticator {
-    /// Answer every ceremony with `port`, giving it the interaction bound on `clock`.
     #[must_use]
     pub const fn new(port: Rc<RefCell<dyn OwnerAuthenticatorPort>>, clock: FakeClock) -> Self {
         Self { port, clock }
     }
 
-    /// The reply payload `port` writes for the request buffer bytes `request`.
     fn answer(&self, kind: CeremonyKind, request: &[u8]) -> Option<Vec<u8>> {
         let mut image = RequestImage::zeroed();
         image
@@ -127,43 +86,26 @@ impl PageAuthenticator {
     }
 }
 
-/// Everything configurable about the honest page.
 #[derive(Clone, Debug)]
 pub struct HonestConfig {
-    /// The credential ID the fixture authenticator holds.
     pub credential_id: Vec<u8>,
-    /// How long after script start the `chrome.webview` listener registers.
     pub listener_delay: Duration,
-    /// How long after `RECEIVED` the `WebAuthn` call resolves; `None` means it never does.
     pub respond_after: Option<Duration>,
-    /// Report a cancel (`FAILED`) instead of a result.
     pub cancel: bool,
-    /// The authenticator secret the PRF derives from.
     pub prf_secret: [u8; 32],
-    /// What Create reports about the PRF extension.
     pub create_prf: CreatePrf,
-    /// A PRF value that replaces the derived one in every Get.
     pub substitute_get_prf: Option<[u8; 32]>,
-    /// The first signature counter value minus one.
     pub start_counter: u32,
-    /// Counter values for successive Get ceremonies; later Gets count up from the last one.
     pub get_counters: Vec<u32>,
-    /// Report counter zero in every assertion.
     pub zero_counter: bool,
-    /// The user handle reported in assertions.
     pub assertion_user_handle: Option<OwnerUserHandle>,
-    /// A hook that changes every reply shape before it is encoded.
     pub tweak: Option<fn(&mut ReplyShape)>,
-    /// A deviation applied to the published reply.
     pub tamper: Tamper,
-    /// How buffers reach the page.
     pub delivery: Delivery,
-    /// What the abort handler does.
     pub abort: AbortBehavior,
 }
 
 impl HonestConfig {
-    /// A page that registers its listener after 20 ms and approves after 300 ms.
     #[must_use]
     pub fn standard(credential_id: &[u8]) -> Self {
         Self {
@@ -204,14 +146,10 @@ const fn withheld(delivery: Delivery) -> &'static [Role] {
     }
 }
 
-/// What Create reports about the PRF extension.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CreatePrf {
-    /// `enabled` with a `first` result.
     Returned,
-    /// `enabled` without a result, so enrollment needs a restricted assertion.
     EnabledOnly,
-    /// Not enabled: the authenticator has no PRF.
     Unsupported,
 }
 
@@ -251,7 +189,6 @@ struct Active {
     done: bool,
 }
 
-/// The honest page model.
 pub struct HonestPage {
     config: HonestConfig,
     signer: FixtureSigner,
@@ -269,8 +206,6 @@ pub struct HonestPage {
 }
 
 impl HonestPage {
-    /// Create the page and its fixture authenticator.
-    ///
     /// # Errors
     ///
     /// Returns `InvalidPayload` when the fixture scalars are invalid.
@@ -294,7 +229,6 @@ impl HonestPage {
         })
     }
 
-    /// Answer every ceremony with `authenticator` instead of the fixture signer.
     #[must_use]
     pub fn with_authenticator(self, authenticator: PageAuthenticator) -> Self {
         Self {
@@ -429,7 +363,6 @@ impl HonestPage {
         entry
     }
 
-    /// The `WebAuthn` call a complete, valid, still-empty pair would start.
     fn pair_facts(buffers: &Buffers, request_pair: usize, reply_pair: usize) -> Option<Active> {
         let request = Self::header(buffers, request_pair, Role::Request)?;
         let matching = Self::header(buffers, reply_pair, Role::Reply).is_some_and(|reply| {
@@ -509,7 +442,6 @@ impl HonestPage {
         hasher.finalize().into()
     }
 
-    /// The reply payload: the native authenticator's, when one answers, else the fixture's.
     fn reply_payload(&mut self, active: &Active) -> Option<Vec<u8>> {
         if let Some(authenticator) = &self.authenticator {
             return authenticator.answer(active.kind, &active.request);

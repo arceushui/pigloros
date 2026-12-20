@@ -1,5 +1,3 @@
-//! The 10,000-seed deterministic oracle (ADR-110 appendix §15, invariants I1 to I15).
-
 use std::time::Duration;
 
 use pos_owner_bridge::ceremony::plan::Verified;
@@ -23,7 +21,6 @@ use super::{
 
 const SEED_BASE: u64 = 0x0A11_0B21_D6E0_0000;
 const SEEDS: u64 = 10_000;
-/// The most steps one seed may take: three ceremonies at the stepper's own per-run limit.
 const STEP_BUDGET: u32 = 300_000;
 const WINDOWS_MS: [u64; 8] = [250, 250, 500, 500, 1_000, 1_000, 2_000, 2_000];
 
@@ -314,7 +311,6 @@ fn scenario(seed: u64) -> Result<Scenario, AnyError> {
     })
 }
 
-/// Everything the invariants look at after one run.
 struct Evidence {
     log: Vec<LogEntry>,
     pairs: Vec<Pair>,
@@ -485,7 +481,6 @@ fn slices(log: &[LogEntry]) -> Vec<&[LogEntry]> {
         .collect()
 }
 
-/// Whether the page follows the protocol under `hook`: it never plain-stores over the host.
 const fn quiet_state_hook(hook: &Hook) -> bool {
     !matches!(
         hook,
@@ -493,7 +488,6 @@ const fn quiet_state_hook(hook: &Hook) -> bool {
     )
 }
 
-/// I13 and the bookkeeping that every protocol-following run must satisfy.
 fn check_discipline(ev: &Evidence, sc: &Scenario) -> Failure {
     if let Some(LogEntry::Violation(text)) = ev
         .log
@@ -537,7 +531,6 @@ fn check_discipline(ev: &Evidence, sc: &Scenario) -> Failure {
     Ok(())
 }
 
-/// I2: each ceremony ID is used by one ceremony and consumed at most once.
 fn check_ids(ev: &Evidence) -> Failure {
     let mut seen: Vec<[u8; 16]> = Vec::new();
     for pair in &ev.pairs {
@@ -577,7 +570,6 @@ fn check_ids(ev: &Evidence) -> Failure {
     Ok(())
 }
 
-/// I3: every pair is zeroed and closed, and every environment closes its controller.
 fn check_cleanup(ev: &Evidence, sc: &Scenario) -> Failure {
     if !sc.surface.faults.zero_close && ev.pairs.iter().any(|pair| !pair.host_closed) {
         return fail("I3 open buffers", "a pair was never closed");
@@ -615,7 +607,6 @@ fn check_cleanup(ev: &Evidence, sc: &Scenario) -> Failure {
     Ok(())
 }
 
-/// I4, I5 and I10: copies, posts and re-posts.
 fn check_posts(ev: &Evidence, sc: &Scenario) -> Failure {
     let mut last_post: Option<usize> = None;
     for (index, entry) in ev.log.iter().enumerate() {
@@ -652,7 +643,6 @@ fn check_posts(ev: &Evidence, sc: &Scenario) -> Failure {
     check_repost_payloads(&ev.pairs)
 }
 
-/// I10: a re-post changes only its generation, never the ceremony ID, challenge or options.
 fn check_repost_payloads(pairs: &[Pair]) -> Failure {
     if pairs.iter().any(|pair| pair.payload.is_empty()) {
         return fail(
@@ -746,7 +736,6 @@ fn check_slice_posts(slice: &[LogEntry]) -> Failure {
     Ok(())
 }
 
-/// I11: once the host moved a reply away from `EMPTY` it never reads `EMPTY` again.
 fn check_aba(ev: &Evidence, sc: &Scenario) -> Failure {
     if !quiet_state_hook(&sc.hook) {
         return Ok(());
@@ -786,7 +775,6 @@ fn expected_release(abort: AbortBehavior, at: Duration) -> Duration {
     }
 }
 
-/// The pair the host posted last in `slice`: the one its ceremony ended with.
 fn active_pair(slice: &[LogEntry]) -> Option<usize> {
     slice.iter().rev().find_map(|entry| match entry {
         LogEntry::Post { pair, .. } => Some(*pair),
@@ -794,18 +782,12 @@ fn active_pair(slice: &[LogEntry]) -> Option<usize> {
     })
 }
 
-/// Whether the page released a buffer of `pair` no later than `limit`.
 fn released_by(slice: &[LogEntry], pair: usize, limit: Duration) -> bool {
     slice.iter().any(|entry| {
         matches!(entry, LogEntry::PageReleased { pair: p, at, .. } if *p == pair && *at <= limit)
     })
 }
 
-/// I14 for the active pair: a host that reached cleanup with a page that holds the pair asks it
-/// to release (the host's winning CAS to `ReleaseRequested`) or the page already released it, and
-/// the page releases before the test's `settle()` advance, not only at its own deadline. A
-/// retired or never-activated pair, a held-back delivery, a hostile state hook or a state fault
-/// is not the host's release request, so those are not held to it.
 fn check_release_request(ev: &Evidence, sc: &Scenario, slice: &[LogEntry]) -> Failure {
     let Some(active) = active_pair(slice) else {
         return Ok(());
@@ -848,8 +830,6 @@ fn check_release_request(ev: &Evidence, sc: &Scenario, slice: &[LogEntry]) -> Fa
     Ok(())
 }
 
-/// I12 and I14 retention: every buffer of every ceremony is released, and each page releases
-/// everything it held within 500 ms after its deadline fired.
 fn check_retention(ev: &Evidence, sc: &Scenario) -> Failure {
     if sc.page.abort == AbortBehavior::NeverRelease {
         return Ok(());
@@ -904,7 +884,6 @@ fn check_retention(ev: &Evidence, sc: &Scenario) -> Failure {
     Ok(())
 }
 
-/// I12: the page calls `WebAuthn` only for a complete, valid pair whose `EMPTY -> RECEIVED` won.
 fn check_activation(ev: &Evidence, sc: &Scenario) -> Failure {
     let activations: Vec<(usize, usize)> = ev
         .log
@@ -953,7 +932,6 @@ fn check_activation(ev: &Evidence, sc: &Scenario) -> Failure {
     Ok(())
 }
 
-/// I13: a timing failure never overwrites a pair whose page has advanced.
 fn check_overwrite(ev: &Evidence, sc: &Scenario) -> Failure {
     if !quiet_state_hook(&sc.hook) {
         return Ok(());
@@ -973,7 +951,6 @@ fn check_overwrite(ev: &Evidence, sc: &Scenario) -> Failure {
             else {
                 continue;
             };
-            // A retirement is a release that a later post follows.
             let retired = slice
                 .iter()
                 .skip(position)
@@ -989,8 +966,6 @@ fn check_overwrite(ev: &Evidence, sc: &Scenario) -> Failure {
     Ok(())
 }
 
-/// I10: no pair is posted after the ceremony's own T0 plus the readiness bound, whichever
-/// environment it was posted in, so a re-post never restarts the clock.
 fn check_t0(ev: &Evidence) -> Failure {
     for slice in slices(&ev.log) {
         let Some(opened) = slice.iter().find_map(|entry| match entry {
@@ -1020,7 +995,6 @@ fn check_t0(ev: &Evidence) -> Failure {
     Ok(())
 }
 
-/// I14: with no `WebAuthn` call pending, the page releases at its next poll, with no abort wait.
 fn check_no_call_pending(ev: &Evidence, sc: &Scenario) -> Failure {
     if !quiet_state_hook(&sc.hook) || sc.page.abort == AbortBehavior::NeverRelease {
         return Ok(());
@@ -1066,7 +1040,6 @@ fn check_no_call_pending(ev: &Evidence, sc: &Scenario) -> Failure {
     Ok(())
 }
 
-/// A lifecycle violation after `RECEIVED` while the call is pending makes the page abort.
 fn check_lifecycle_abort(ev: &Evidence, sc: &Scenario) -> Failure {
     let Hook::LifecycleAfterReceived(_) = sc.hook else {
         return Ok(());
@@ -1094,10 +1067,6 @@ fn check_lifecycle_abort(ev: &Evidence, sc: &Scenario) -> Failure {
     Ok(())
 }
 
-/// Whether the page deadline fired while the host was still working: the host stalled past it.
-///
-/// After a normal ceremony the deadline only fires once the settle step lets the fake clock run
-/// on, which is after the host closed its controller.
 fn stalled_past_the_deadline(ev: &Evidence) -> bool {
     let deadline = ev
         .log
@@ -1112,7 +1081,6 @@ fn stalled_past_the_deadline(ev: &Evidence) -> bool {
         .is_some_and(|(deadline, closed)| deadline < closed)
 }
 
-/// A bounded number of steps per seed: a deterministic stand-in for the wall-clock bound.
 fn check_steps(ev: &Evidence) -> Failure {
     if ev.steps > STEP_BUDGET {
         return fail("bounded steps", format!("{} steps", ev.steps));
@@ -1120,7 +1088,6 @@ fn check_steps(ev: &Evidence) -> Failure {
     Ok(())
 }
 
-/// I12 and I14: the page's abort ordering holds.
 fn check_page(ev: &Evidence, sc: &Scenario) -> Failure {
     let type_errors = ev
         .log
@@ -1192,7 +1159,6 @@ fn check_page(ev: &Evidence, sc: &Scenario) -> Failure {
     Ok(())
 }
 
-/// I15: the release CAS loop never exceeds eight attempts, and an honest page costs at most four.
 fn check_loop(ev: &Evidence, sc: &Scenario) -> Failure {
     let limit = if quiet_state_hook(&sc.hook) { 4 } else { 8 };
     let mut attempts = 0;
@@ -1221,7 +1187,6 @@ fn check_loop(ev: &Evidence, sc: &Scenario) -> Failure {
     Ok(())
 }
 
-/// I1, I7, I8 and I9 on the owner ports.
 fn check_ports(ev: &Evidence, sc: &Scenario) -> Failure {
     if ev
         .port_at_calls
@@ -1239,8 +1204,6 @@ fn check_ports(ev: &Evidence, sc: &Scenario) -> Failure {
             "a quarantined bridge accepted a new ceremony",
         );
     }
-    // An unlock that fails in its ceremony (anything but an owner-port failure) never reaches the
-    // port: an illegal observation or a second completion after verification discards the result.
     let ceremony_failed = ev
         .error
         .is_some_and(|error| !matches!(error, BridgeError::Owner(_)));
@@ -1260,8 +1223,6 @@ fn check_ports(ev: &Evidence, sc: &Scenario) -> Failure {
         .iter()
         .filter(|call| matches!(call, Call::Abandon))
         .count();
-    // `abandon` takes a candidate: exactly one call when a sealed candidate did not commit, and
-    // none when there was no candidate or `commit` consumed it.
     if ev.ok != committed || abandons != usize::from(sealed && !committed) {
         return fail(
             "I7 commit/abandon",
@@ -1280,7 +1241,6 @@ fn check_ports(ev: &Evidence, sc: &Scenario) -> Failure {
     Ok(())
 }
 
-/// Every reason this scenario must fail, in the order they are checked.
 fn must_fail_reasons(sc: &Scenario) -> Vec<&'static str> {
     let creates = matches!(sc.kind, Kind::Create | Kind::Enroll);
     let reasons = [
@@ -1344,7 +1304,6 @@ fn is_clean(sc: &Scenario) -> bool {
         && is_clean_apart_from_tweak(sc)
 }
 
-/// No noise but, possibly, a reply tweak and a stored counter.
 fn is_clean_apart_from_tweak(sc: &Scenario) -> bool {
     sc.events.is_empty()
         && matches!(sc.hook, Hook::None)
@@ -1362,10 +1321,6 @@ fn is_clean_apart_from_tweak(sc: &Scenario) -> bool {
             .is_some_and(|delay| delay <= EXIT_WINDOW.saturating_sub(Duration::from_millis(100)))
 }
 
-/// The one ADR-110 §11 error a scenario must report when a reply tweak is its only defect.
-///
-/// The signature is verified before the backup flags, user handle and counter, so a wrong key is
-/// `Signature` whatever the stored counter is, and the other tweaks are authenticated defects.
 fn expected_tweak_error(sc: &Scenario) -> Option<BridgeError> {
     let only_tweak = must_fail_reasons(sc) == ["tweak"] && is_clean_apart_from_tweak(sc);
     let rejected = |code| Some(BridgeError::Rejected(code));
@@ -1396,8 +1351,6 @@ fn check_outcome(ev: &Evidence, sc: &Scenario) -> Failure {
         }
     }
     let unexpected = ev.error == Some(BridgeError::Protocol(ProtocolCode::UnexpectedState));
-    // A stalled host (`SlowSecondCopy`) can outlast the page deadline, whose release then stores
-    // `RELEASING` over `CONSUMING`; that is a host fault, not an honest-page skip.
     let stalled = matches!(sc.hook, Hook::SlowSecondCopy(_)) && stalled_past_the_deadline(ev);
     if unexpected && quiet_state_hook(&sc.hook) && !stalled {
         return fail(
@@ -1413,7 +1366,6 @@ fn check_outcome(ev: &Evidence, sc: &Scenario) -> Failure {
     Ok(())
 }
 
-/// How many seeds of each kind ran and completed.
 #[derive(Debug, Default)]
 struct Tally {
     seeds: [u32; 4],
@@ -1469,8 +1421,6 @@ fn ten_thousand_seeded_interleavings_hold_every_invariant() -> TestResult {
     for index in 0..SEEDS {
         run_seed(index, &mut tally)?;
     }
-    // The bound is deterministic: each seed is held to `STEP_BUDGET` steps, and every kind of
-    // ceremony must both run and complete. The CI job timeout is the wall-clock guard.
     assert!(tally.seeds.iter().all(|seeds| *seeds > 0), "{tally:?}");
     assert!(
         tally.completed.iter().all(|completed| *completed > 0),
@@ -1479,7 +1429,6 @@ fn ten_thousand_seeded_interleavings_hold_every_invariant() -> TestResult {
     Ok(())
 }
 
-/// A scenario whose page follows the protocol: Normal delivery, a handler that runs, no hook.
 fn followed_scenario() -> Result<Scenario, AnyError> {
     for index in 0..1_000 {
         let sc = scenario(SEED_BASE + index)?;
@@ -1494,8 +1443,6 @@ fn followed_scenario() -> Result<Scenario, AnyError> {
     Err("no scenario with a protocol-following page".into())
 }
 
-/// The evidence of a host that posted pair 0, whose page received it, and that cleaned up at
-/// 10 s; `release_request` and `page_release` add the host's CAS and the page's release.
 fn cleaned_up(release_request: bool, page_release: Option<Duration>) -> Evidence {
     let at = Duration::from_secs(1);
     let mut log = vec![
@@ -1558,7 +1505,6 @@ fn the_retention_check_catches_a_host_that_never_asks_the_page_to_release() -> T
         matches!(&silent, Err(message) if message.contains("without ever asking")),
         "{silent:?}"
     );
-    // A page that released on its own before the host finished is not the host's fault.
     let own = check_retention(&cleaned_up(false, Some(Duration::from_secs(5))), &sc);
     assert_eq!(own, Ok(()));
     Ok(())

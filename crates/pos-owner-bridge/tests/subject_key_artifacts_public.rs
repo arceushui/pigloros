@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-137 P4 `subject-keys.v1` admission, staging, replacement and inventory.
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, Permissions};
@@ -472,12 +471,9 @@ fn deletion_removes_both_names_of_exactly_one_artifact_and_repeats() -> TestResu
             later.temporary().into_bytes(),
         ]
     );
-    // Absent from the start: an idempotent success that changes nothing.
     guard.delete_subject_key_artifact(&owner, &wrap)?;
     assert_eq!(entry_names(&guard)?, remaining);
-    // Only the `.tmp` name present.
     guard.delete_subject_key_artifact(&owner, &later)?;
-    // Only the canonical name present.
     guard.delete_subject_key_artifact(&owner, &binding)?;
     remaining = entry_names(&guard)?;
     assert_eq!(remaining, [b"notes".to_vec()]);

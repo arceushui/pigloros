@@ -1,16 +1,12 @@
-//! The CBOR item scanner that finds a reply's PRF item.
-
 use std::ops::Range;
 
 use super::{head, prf_span, replace_prf, skip_item, PRF_NULL};
 
-/// A 32-byte byte string of zeros.
 const PRF_PLACEHOLDER: [u8; 34] = [
     0x58, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0,
 ];
 
-/// A CBOR head for `major` and `value`, in its shortest form.
 fn head_bytes(major: u8, value: usize) -> Vec<u8> {
     let major = major << 5;
     let low = u8::try_from(value).unwrap_or(u8::MAX);
@@ -27,7 +23,6 @@ fn head_bytes(major: u8, value: usize) -> Vec<u8> {
     }
 }
 
-/// `payload` with its first byte replaced.
 fn with_first(payload: &[u8], first: u8) -> Vec<u8> {
     [vec![first], payload.get(1..).unwrap_or_default().to_vec()].concat()
 }
@@ -36,7 +31,6 @@ fn bstr(length: usize) -> Vec<u8> {
     [head_bytes(2, length), vec![7; length]].concat()
 }
 
-/// A ten-item reply whose first eight items are byte strings of `length` bytes.
 fn reply(length: usize, prf_item: &[u8]) -> (Vec<u8>, Range<usize>) {
     let mut payload = vec![0x8a];
     for _ in 0..8 {

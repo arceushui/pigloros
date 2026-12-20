@@ -1,5 +1,3 @@
-//! The preallocated slots wipe exactly what each wipe promises, and a plan hides its secrets.
-
 use std::time::Instant;
 
 use pos_owner_bridge_codec::{

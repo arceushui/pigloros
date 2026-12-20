@@ -1,6 +1,3 @@
-//! The ADR-110 E20 LS3 direct-ceremony seam: `run_direct`, `DirectHost` and the page hook that
-//! lets one authenticator answer both the buffer protocol and the direct path.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -34,7 +31,6 @@ use super::{
 const MALFORMED: BridgeError = BridgeError::Protocol(ProtocolCode::Malformed);
 const OUT_OF_BOUNDS: BridgeError = BridgeError::Protocol(ProtocolCode::LengthOutOfBounds);
 
-/// The Linux `CeremonyHost` shape (Redmine #1438): every ceremony runs through `run_direct`.
 struct DirectHost<P: OwnerAuthenticatorPort, C: MonotonicClock> {
     port: P,
     clock: C,
@@ -60,7 +56,6 @@ impl<P: OwnerAuthenticatorPort, C: MonotonicClock> CeremonyHost for DirectHost<P
     }
 }
 
-/// The secret the fixture port's PRF derives from.
 fn prf_secret() -> [u8; 32] {
     bytes32(0xa0)
 }
@@ -72,8 +67,6 @@ fn derived_prf(prf_input: &[u8; 32]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// A fixture authenticator client: it decodes the request image and answers like a native
-/// client would, with no PRF result at Create (ADR-110 E20 LP3).
 struct FixturePort {
     signer: FixtureSigner,
     counter: u32,
@@ -139,7 +132,6 @@ impl OwnerAuthenticatorPort for FixturePort {
     }
 }
 
-/// One fixture port shared by a host and the test that inspects it.
 #[derive(Clone)]
 struct Shared(Rc<RefCell<FixturePort>>);
 
@@ -155,7 +147,6 @@ impl OwnerAuthenticatorPort for Shared {
     }
 }
 
-/// A clock that moves forward by `step` every time it is read.
 struct SteppingClock {
     base: Instant,
     step: Duration,
@@ -379,7 +370,6 @@ fn the_direct_host_never_holds_a_quarantined_ceremony() -> TestResult {
 
 type BufferBridge = OwnerBridge<FakeHost, FakeRandom, FakeClock>;
 
-/// A bridge over the fake buffer protocol whose page answers with `port`, and its clock.
 fn buffer_bridge(port: &Shared) -> Result<(BufferBridge, FakeClock), Box<dyn std::error::Error>> {
     let clock = FakeClock::start();
     let loopback = FakeLoopback::default();
@@ -413,8 +403,6 @@ fn a_buffer_enrollment_unlocks_through_run_direct_with_the_same_prf() -> TestRes
     let binding = committed.binding().boxed()?;
     let deadlines = port.0.borrow().deadlines.clone();
     assert_eq!(deadlines.len(), 3);
-    // The page hands the port its clock's time at the call plus the interaction bound, so on
-    // that clock each deadline lies between INTERACTION and the whole fake time spent plus it.
     let latest = page_clock.elapsed() + INTERACTION;
     let offsets: Vec<Duration> = deadlines
         .iter()

@@ -1,5 +1,3 @@
-//! The generation and served-count rules in isolation.
-
 use super::{check_served, next_generation};
 use crate::{BridgeError, ProtocolCode, ServedSnapshot, UnavailableCode};
 
