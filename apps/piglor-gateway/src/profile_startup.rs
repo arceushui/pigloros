@@ -6,13 +6,15 @@
 //! is installed, the leased consent authority is bound, and the interrupted
 //! revocation is re-driven under the exclusive authority fence before the
 //! Gateway is handed back. Any failure ends the startup, so the caller exits
-//! instead of serving with consent routes refused. This module is available
-//! only in tests and `test-support` builds.
+//! instead of serving with consent routes refused. Local Principal
+//! provisioning runs the same steps under its own lease and opens no route.
+//! This module is available only in tests and `test-support` builds.
 
 use crate::{
     authorization::GatewayAuthorization,
     bind_action_registry_erasure_gate,
     executor::StoreExecutor,
+    local_principal::{provision_on_host, LocalPrincipalProvisionV1},
     profile_authority::{bind_leased_consent_authority, LeasedAuthorityBindingErrorV1},
     Gateway, GatewayError, GatewayLimits, GatewayProtection, EVENT_BUS_CAPACITY,
 };
@@ -84,6 +86,18 @@ async fn recover(
         .map_err(|error| ProfileStartupErrorV1::Recovery(error.into()))
 }
 
+fn prepare_host(
+    host: &mut ErasureExecutionHostV1,
+    signer: GatewayRevocationSignerV1,
+    authority: &ConsentAuthority,
+) -> Result<ConsentAppendPermit, ProfileStartupErrorV1> {
+    ensure_reconciled(host)?;
+    let permit = authority.serving_append_permit()?;
+    host.install_consent_revocation_signer(signer);
+    bind_leased_consent_authority(host, authority)?;
+    Ok(permit)
+}
+
 fn build_gateway(
     host: ErasureExecutionHostV1,
     permit: ConsentAppendPermit,
@@ -110,22 +124,25 @@ fn build_gateway(
 /// `registry` builds the action registry from the Gateway's authority.
 ///
 /// # Errors
-/// Returns the first failing step. After the Gateway was built, a failure
-/// drains and closes it before returning.
+/// Returns the first failing step. A refusal before the Gateway is built
+/// closes the host; after it was built, a failure drains and closes it.
 pub async fn start_profile_gateway(
     mut host: ErasureExecutionHostV1,
     inputs: ProfileStartupInputsV1,
     registry: impl FnOnce(ConsentAuthority) -> Result<PluginRegistry, pos_runtime::RuntimeError>,
 ) -> Result<Gateway, ProfileStartupErrorV1> {
-    ensure_reconciled(&host)?;
     let ProfileStartupInputsV1 {
         signer,
         authority,
         authorization,
     } = inputs;
-    let permit = authority.serving_append_permit()?;
-    host.install_consent_revocation_signer(signer);
-    bind_leased_consent_authority(&mut host, &authority)?;
+    let permit = match prepare_host(&mut host, signer, &authority) {
+        Ok(permit) => permit,
+        Err(refused) => {
+            let _closed = host.close();
+            return Err(refused);
+        }
+    };
     let gateway = build_gateway(host, permit, &authority, &authorization, registry)
         .map_err(ProfileStartupErrorV1::Construction)?;
     let recovered = recover(&gateway, &authority, &authorization).await;
@@ -136,4 +153,69 @@ pub async fn start_profile_gateway(
             Err(error)
         }
     }
+}
+
+/// Why the Local Principal could not be provisioned under the profile.
+#[derive(Debug, thiserror::Error)]
+pub enum ProfileProvisionErrorV1 {
+    /// The startup steps failed before anything was provisioned.
+    #[error(transparent)]
+    Startup(#[from] ProfileStartupErrorV1),
+    /// The Gateway could not run the provisioning or could not be closed.
+    #[error(transparent)]
+    Gateway(#[from] GatewayError),
+    /// The Gateway's store has no erasure host to provision into.
+    #[error("the gateway has no erasure host to provision into")]
+    NoHost,
+    /// The host refused the provisioning.
+    #[error("the local principal could not be provisioned: {0}")]
+    Provision(std::io::Error),
+}
+
+async fn provision_over(
+    gateway: &Gateway,
+    provision: LocalPrincipalProvisionV1,
+) -> Result<(), ProfileProvisionErrorV1> {
+    gateway
+        .store
+        .run_on_host(move |host| provision_on_host(host, &provision))
+        .await
+        .map_err(GatewayError::from)?
+        .ok_or(ProfileProvisionErrorV1::NoHost)?
+        .map_err(ProfileProvisionErrorV1::Provision)
+}
+
+/// Provision `provision` into the store of `host` under the held lease.
+///
+/// It runs the startup steps of [`start_profile_gateway`] with no route, then
+/// the next phase of the provisioning, then drains and closes the Gateway.
+/// A document with consents commits its consent-bound grants here, after the
+/// owner recorded its grants on the installed store.
+///
+/// # Errors
+/// Returns the first failing step; the Gateway is closed after it was built.
+pub async fn provision_local_principal_under_profile(
+    host: ErasureExecutionHostV1,
+    inputs: ProfileStartupInputsV1,
+    provision: LocalPrincipalProvisionV1,
+) -> Result<(), ProfileProvisionErrorV1> {
+    let gateway = start_profile_gateway(host, inputs, |authority| {
+        Ok(PluginRegistry::new().with_consent_authority(authority))
+    })
+    .await?;
+    let provisioned = provision_over(&gateway, provision).await;
+    let closed = close_after(&gateway, provisioned).await;
+    drop(gateway);
+    closed
+}
+
+async fn close_after(
+    gateway: &Gateway,
+    provisioned: Result<(), ProfileProvisionErrorV1>,
+) -> Result<(), ProfileProvisionErrorV1> {
+    let closed = gateway
+        .shutdown()
+        .await
+        .map_err(ProfileProvisionErrorV1::from);
+    provisioned.and(closed)
 }

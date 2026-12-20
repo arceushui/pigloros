@@ -2721,27 +2721,24 @@ impl StoreExecutor {
     }
 }
 
-/// Test-only: a closure over the host store's erasure host.
-#[cfg(test)]
-#[cfg(target_os = "linux")]
+/// A closure over the host store's erasure host.
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 type HostProbeV1<T> = Box<dyn FnOnce(&mut ErasureExecutionHostV1) -> T + Send>;
 
-/// Test-only: run a closure on the host store's erasure host.
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-struct HostProbeForTestV1<T> {
+/// Run a closure on the host store's erasure host.
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+struct HostCommandV1<T> {
     probe: HostProbeV1<T>,
     reply: oneshot::Sender<Result<Option<T>, StoreExecutorError>>,
 }
 
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-#[cfg_attr(coverage_nightly, coverage(off))]
-impl<T: Send + 'static> WorkerCommandV1 for HostProbeForTestV1<T> {
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+impl<T: Send + 'static> WorkerCommandV1 for HostCommandV1<T> {
     fn run_on_worker(self: Box<Self>, state: &mut ExecutorState) {
         let Self { probe, reply } = *self;
         let probed = match &mut state.store {
             ExecutorStore::Host(host, _) => Some(probe(host.as_mut())),
+            #[cfg(test)]
             ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => None,
         };
         drop(reply.send(Ok(probed)));
@@ -2752,22 +2749,18 @@ impl<T: Send + 'static> WorkerCommandV1 for HostProbeForTestV1<T> {
     }
 }
 
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 impl StoreExecutor {
     /// Run `probe` on the host store's erasure host as one command; `None`
     /// for a store without one.
-    pub(crate) async fn probe_host_for_test<T: Send + 'static>(
+    pub(crate) async fn run_on_host<T: Send + 'static>(
         &self,
         probe: impl FnOnce(&mut ErasureExecutionHostV1) -> T + Send + 'static,
     ) -> Result<Option<T>, StoreExecutorError> {
-        submit!(self, |reply| Command::Action(Box::new(
-            HostProbeForTestV1 {
-                probe: Box::new(probe),
-                reply,
-            }
-        )))
+        submit!(self, |reply| Command::Action(Box::new(HostCommandV1 {
+            probe: Box::new(probe),
+            reply,
+        })))
     }
 }
 

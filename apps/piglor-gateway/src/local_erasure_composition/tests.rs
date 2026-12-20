@@ -591,7 +591,7 @@ async fn lifecycle(
 ) -> TestResult<Option<ErasureLifecycleV1>> {
     Ok(gateway
         .store
-        .probe_host_for_test(move |host| {
+        .run_on_host(move |host| {
             host.read_sender()
                 .and_then(|mut reads| reads.erasure_state(request))
                 .ok()
