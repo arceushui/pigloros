@@ -633,10 +633,14 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         bytes: &[u8],
     ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
         let outcome = self.store.create(&entry, bytes)?;
-        if outcome == CreateOutcomeV1::AlreadyExists
-            && self.store.read(&entry, bytes.len() + 1)?.as_deref() != Some(bytes)
-        {
-            return Err(ConformancePublicationErrorV1::DigestConflict(entry));
+        if outcome == CreateOutcomeV1::AlreadyExists {
+            match self.store.read(&entry, bytes.len()) {
+                Ok(Some(stored)) if stored == bytes => {}
+                Ok(_) | Err(ConformancePublicationErrorV1::InputTooLarge) => {
+                    return Err(ConformancePublicationErrorV1::DigestConflict(entry));
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(outcome)
     }

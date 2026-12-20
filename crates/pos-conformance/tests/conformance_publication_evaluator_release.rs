@@ -891,15 +891,14 @@ fn republishing_is_a_no_op_and_another_release_conflicts_at_the_index() -> TestR
 fn a_stored_release_of_another_length_conflicts_on_republication() -> TestResult {
     let inputs = Inputs::new()?;
     let name = *blake3::hash(&inputs.evaluator_release).as_bytes();
+    let release = &inputs.evaluator_release;
+    let mut flipped = release.clone();
+    flipped[0] ^= 1;
     for (label, altered) in [
-        (
-            "longer",
-            [inputs.evaluator_release.clone(), vec![b' ']].concat(),
-        ),
-        (
-            "shorter",
-            inputs.evaluator_release[..inputs.evaluator_release.len() - 1].to_vec(),
-        ),
+        ("one longer", [release.clone(), vec![b' ']].concat()),
+        ("two longer", [release.clone(), vec![b' '; 2]].concat()),
+        ("shorter", release[..release.len() - 1].to_vec()),
+        ("same length", flipped),
     ] {
         let sandbox = Sandbox::new()?;
         let mut publisher = sandbox.publisher()?;
