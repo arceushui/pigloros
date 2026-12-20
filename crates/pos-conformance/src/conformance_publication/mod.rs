@@ -5,10 +5,14 @@
 //! Nothing is rewritten: a correction or withdrawal is a new record, and the only way to delete
 //! anything is [`ConformancePublisherV1::remove_retired_v1`], which first checks the CRT1
 //! retention bounds. Every report is Local-relaxation engineering evidence, at most Candidate,
-//! and never organizationally independent. Publication and verification work from bytes only;
+//! and never organizationally independent. A report is published only with the signed release
+//! statement of its evaluator binary, stored as an object beside the binary; the statement must
+//! be admitted by the trust policy, repeat the evaluator digests of the report and carry a
+//! protocol version not below the policy minimum. Publication and verification work from bytes only;
 //! nothing here uses the network. A store has one writer at a time: publication and removal
 //! check and then act, so concurrent writers must be serialised by the caller.
 
+mod evaluator_release;
 mod filesystem;
 mod index;
 mod removal;
@@ -30,9 +34,16 @@ use crate::{
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use evaluator_release::verify_release_for_report;
 use pos_crypto::dsse::DsseEnvelopeV1;
 use std::collections::BTreeSet;
 
+pub use evaluator_release::{
+    sign_evaluator_release_v1, verify_evaluator_release_v1, EvaluatorReleaseErrorV1,
+    EvaluatorReleaseV1, VerifiedEvaluatorReleaseV1, EVALUATOR_RELEASE_PREDICATE_SCHEMA_V1,
+    EVALUATOR_RELEASE_PREDICATE_TYPE_V1, EVALUATOR_RELEASE_SUBJECT_NAME_V1,
+    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+};
 pub use filesystem::FilesystemPublicationStoreV1;
 pub use index::{
     ConformancePublicationIndexV1, EvidenceClassV1, LifecycleCeilingV1,
@@ -61,6 +72,9 @@ pub enum PublishedObjectKindV1 {
     FixtureBundle,
     /// An evaluator binary, named by its BLAKE3 digest.
     EvaluatorBinary,
+    /// The evaluator-release envelope of an evaluator binary, named by the BLAKE3 digest of its
+    /// bytes.
+    EvaluatorRelease,
     /// A limitations text, named by its BLAKE3 digest.
     Limitations,
     /// A CTP1 trust policy, named by the BLAKE3 digest of its bytes.
@@ -179,6 +193,12 @@ pub enum ConformancePublicationErrorV1 {
     TrustBundle(ConformanceTrustAdmissionErrorV1),
     #[error("the report attestation is refused: {0}")]
     Attestation(ReportAttestationErrorV1),
+    #[error("the evaluator release is refused: {0}")]
+    EvaluatorRelease(EvaluatorReleaseErrorV1),
+    #[error("the evaluator release does not describe the evaluator the report names")]
+    EvaluatorReleaseMismatch,
+    #[error("the evaluator protocol version is below the trust policy minimum")]
+    EvaluatorProtocolBelowMinimum,
     #[error("a report index entry is invalid: {0}")]
     IndexInvalid(ConformanceGovernanceErrorV1),
     #[error("a governance record is refused: {0}")]
@@ -246,6 +266,8 @@ pub struct ConformanceTrustBundleV1<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct ReportPublicationV1<'a> {
     pub envelope: &'a [u8],
+    /// The evaluator-release envelope of `artifacts.evaluator_binary`.
+    pub evaluator_release: &'a [u8],
     pub artifacts: ReportAttestationArtifactsV1<'a>,
     pub limitations: &'a [u8],
     pub trust: ConformanceTrustBundleV1<'a>,
@@ -323,8 +345,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// Verify a signed report fully, then publish its objects and last its index entry.
     ///
     /// # Errors
-    /// Returns the first refusal: a size bound, the trust bundle, the attestation, a label
-    /// rule, a removed object or report, or a conflicting entry already in the store.
+    /// Returns the first refusal: a size bound, the trust bundle, the attestation, the
+    /// evaluator release, a label rule, a removed object or report, or a conflicting entry already in the store.
     pub fn publish_report_v1(
         &mut self,
         input: &ReportPublicationV1<'_>,
@@ -336,6 +358,12 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         let verified = verify_report_attestation_v1(input.envelope, &admission, input.artifacts)
             .map_err(ConformancePublicationErrorV1::Attestation)?;
         let report = verified.report();
+        verify_release_for_report(
+            input.evaluator_release,
+            &admission,
+            input.artifacts.evaluator_binary,
+            report,
+        )?;
         check_labels(report, input.limitations)?;
         let mut index = ConformancePublicationIndexV1 {
             report_digest: report.report_digest,
@@ -344,6 +372,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             profile_digest: report.profile_digest,
             fixture_bundle_object: report.fixture_bundle_digest,
             evaluator_object: report.evaluator_binary_digest,
+            evaluator_release_object: *blake3::hash(input.evaluator_release).as_bytes(),
             limitations_object: report.limitations_digest,
             trust_policy_objects: input
                 .trust
@@ -379,6 +408,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             artifacts.profile_cpf1,
             artifacts.fixture_bundle,
             artifacts.evaluator_binary,
+            input.evaluator_release,
             input.limitations,
         ]
         .into_iter()
@@ -803,6 +833,7 @@ fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
     let chain = input.trust.policy_chain;
     chain.len() <= MAX_PUBLISHED_TRUST_POLICIES_V1
         && input.envelope.len() <= MAX_REPORT_ATTESTATION_BYTES_V1
+        && input.evaluator_release.len() <= MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1
         && input.trust.trust_policy_snapshot.len() <= MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1
         && chain
             .iter()

@@ -1,10 +1,12 @@
 //! Verification of a report from the bytes of a store alone.
 
+use super::evaluator_release::verify_release_for_report;
 use super::{
     admission, check_labels, claim_layers, decode_added, ConformancePublicationErrorV1,
     ConformancePublicationIndexV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
     ConformanceTrustBundleV1, ConformanceTrustPinsV1, PublishedObjectKindV1, PublishedObjectV1,
-    VerifiedPublishedReportV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
+    VerifiedPublishedReportV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+    MAX_PUBLISHED_OBJECT_BYTES_V1,
 };
 use crate::{
     verify_report_attestation_v1, ConformanceHistoryRecordKindV1 as Kind, ConformanceReportV1,
@@ -118,14 +120,20 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             index.evaluator_object,
             MAX_PUBLISHED_OBJECT_BYTES_V1,
         )?;
+        let evaluator_release = object(
+            PublishedObjectKindV1::EvaluatorRelease,
+            index.evaluator_release_object,
+            MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+        )?;
         let limitations = object(
             PublishedObjectKindV1::Limitations,
             index.limitations_object,
             MAX_PUBLISHED_OBJECT_BYTES_V1,
         )?;
+        let admission = admission(trust)?;
         let attestation = verify_report_attestation_v1(
             &envelope,
-            &admission(trust)?,
+            &admission,
             ReportAttestationArtifactsV1 {
                 subject_artifact: &subject,
                 profile_cpf1: &profile,
@@ -135,6 +143,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         )
         .map_err(ConformancePublicationErrorV1::Attestation)?;
         let report = attestation.report();
+        verify_release_for_report(&evaluator_release, &admission, &evaluator_binary, report)?;
         if index.report_digest != report.report_digest
             || index.signer_key_id != *attestation.key_id()
             || index.claim_layers != claim_layers(report)

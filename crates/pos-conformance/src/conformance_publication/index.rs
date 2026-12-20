@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! [ "CPI1", 1, report_digest, attestation_object, subject_object, profile_digest,
-//!   fixture_bundle_object, evaluator_object, limitations_object, [trust_policy_object, ...],
+//!   fixture_bundle_object, evaluator_object, evaluator_release_object, limitations_object,
+//!   [trust_policy_object, ...],
 //!   trust_snapshot_object, signer_key_id, [claim_layer, ...], evidence_class,
 //!   lifecycle_ceiling, record_digest ]
 //! ```
@@ -69,6 +70,7 @@ pub struct ConformancePublicationIndexV1 {
     pub profile_digest: [u8; 32],
     pub fixture_bundle_object: [u8; 32],
     pub evaluator_object: [u8; 32],
+    pub evaluator_release_object: [u8; 32],
     pub limitations_object: [u8; 32],
     pub trust_policy_objects: Vec<[u8; 32]>,
     pub trust_snapshot_object: [u8; 32],
@@ -111,7 +113,7 @@ impl ConformancePublicationIndexV1 {
     }
 
     /// Every object the entry names, in publication order: the attestation, the four bound
-    /// subjects, the limitations, the CTP1 chain and the TPS1 snapshot.
+    /// subjects, the evaluator release, the limitations, the CTP1 chain and the TPS1 snapshot.
     pub(crate) fn objects(&self) -> Vec<PublishedObjectV1> {
         let object = |kind, name| PublishedObjectV1 { kind, name };
         [
@@ -128,6 +130,10 @@ impl ConformancePublicationIndexV1 {
             object(
                 PublishedObjectKindV1::EvaluatorBinary,
                 self.evaluator_object,
+            ),
+            object(
+                PublishedObjectKindV1::EvaluatorRelease,
+                self.evaluator_release_object,
             ),
             object(PublishedObjectKindV1::Limitations, self.limitations_object),
         ]
@@ -148,7 +154,7 @@ impl ConformancePublicationIndexV1 {
 impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
     const MAGIC: &'static str = CONFORMANCE_PUBLICATION_INDEX_MAGIC_V1;
     const DOMAIN: &'static [u8] = b"PiglorOS.ConformancePublicationIndex.v1";
-    const BODY_FIELDS: u64 = 13;
+    const BODY_FIELDS: u64 = 14;
 
     fn encode_body(&self, encoder: &mut GovernanceEncoder) {
         encoder.bytes(&self.report_digest);
@@ -157,6 +163,7 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
         encoder.bytes(&self.profile_digest);
         encoder.bytes(&self.fixture_bundle_object);
         encoder.bytes(&self.evaluator_object);
+        encoder.bytes(&self.evaluator_release_object);
         encoder.bytes(&self.limitations_object);
         encoder.digests(&self.trust_policy_objects);
         encoder.bytes(&self.trust_snapshot_object);
@@ -170,9 +177,9 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
     }
 
     fn decode_body(body: Vec<Value>, record_digest: [u8; 32]) -> Result<Self, Error> {
-        let [report, attestation, subject, profile, bundle, evaluator, limitations, rest @ ..] =
-            crate::governance_fields::<13>(body)?;
-        let [policies, snapshot, signer, layers, class, ceiling] = rest;
+        let [report, attestation, subject, profile, bundle, evaluator, rest @ ..] =
+            crate::governance_fields::<14>(body)?;
+        let [release, limitations, policies, snapshot, signer, layers, class, ceiling] = rest;
         Ok(Self {
             report_digest: crate::governance_fixed(report)?,
             attestation_object: crate::governance_fixed(attestation)?,
@@ -180,6 +187,7 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
             profile_digest: crate::governance_fixed(profile)?,
             fixture_bundle_object: crate::governance_fixed(bundle)?,
             evaluator_object: crate::governance_fixed(evaluator)?,
+            evaluator_release_object: crate::governance_fixed(release)?,
             limitations_object: crate::governance_fixed(limitations)?,
             trust_policy_objects: crate::governance_digests(policies)?,
             trust_snapshot_object: crate::governance_fixed(snapshot)?,

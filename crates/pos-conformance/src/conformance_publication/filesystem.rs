@@ -26,12 +26,13 @@ const MAX_HISTORY_POSITION: u16 = 4096;
 
 /// Every category directory of a store with the name its `CATEGORY` file holds, present from
 /// the start.
-const CATEGORIES: [(&str, &str); 21] = [
+const CATEGORIES: [(&str, &str); 22] = [
     ("objects/attestation", "attestation"),
     ("objects/subject", "subject"),
     ("objects/profile", "profile"),
     ("objects/fixture-bundle", "fixture-bundle"),
     ("objects/evaluator", "evaluator"),
+    ("objects/evaluator-release", "evaluator-release"),
     ("objects/limitations", "limitations"),
     ("objects/trust-policy", "trust-policy"),
     ("objects/trust-snapshot", "trust-snapshot"),
@@ -313,6 +314,7 @@ const fn object_names(kind: PublishedObjectKindV1) -> (&'static str, &'static st
         PublishedObjectKindV1::Profile => ("profile", "profile.cpf1"),
         PublishedObjectKindV1::FixtureBundle => ("fixture-bundle", "bundle.cfb1"),
         PublishedObjectKindV1::EvaluatorBinary => ("evaluator", "evaluator.bin"),
+        PublishedObjectKindV1::EvaluatorRelease => ("evaluator-release", "release.json"),
         PublishedObjectKindV1::Limitations => ("limitations", "limitations.md"),
         PublishedObjectKindV1::TrustPolicy => ("trust-policy", "policy.ctp1"),
         PublishedObjectKindV1::TrustSnapshot => ("trust-snapshot", "snapshot.tps1"),
