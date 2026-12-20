@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Existing-ledger reads through the public lock, with isolated private fixtures.
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, Permissions};
@@ -33,7 +32,6 @@ fn existing_canonical_bytes_compose_with_the_separate_snl1_codec() -> TestResult
         owner_id: "subject:00000000000000000000000000000001".to_owned(),
         epoch: 1,
         root_material_digest: [9; 32],
-        // Deliberately fixture metadata, never an established store binding.
         store_file_id: SubjectStoreFileIdV1::Linux {
             device: 7,
             inode: 11,
@@ -162,7 +160,6 @@ fn ledger_contention_is_nonblocking_and_a_later_read_succeeds() -> TestResult {
     assert_eq!(fs::read(&path)?, b"unchanged bytes");
     drop(contender);
     assert_eq!(guard.read_nonce_ledger_bytes()?, b"unchanged bytes");
-    // The per-read ledger descriptor is closed, while the global guard survives.
     let successor = fs::OpenOptions::new().read(true).write(true).open(path)?;
     flock(&successor, FlockOperation::NonBlockingLockExclusive)?;
     assert_guard_retained(&root.0);
@@ -193,8 +190,6 @@ fn held_directory_is_close_on_exec_and_cannot_be_redirected_by_leaf_replacement(
     }
     assert_eq!(found, 1);
     write_private(&leaf.join(LEDGER), b"held directory")?;
-    // This probes read anchoring only. A recreated leaf can admit another lock
-    // inode; this fixture does not establish production binding or exclusivity.
     let retained = root.0.join("retained");
     fs::rename(&leaf, &retained)?;
     private_directory(&leaf)?;

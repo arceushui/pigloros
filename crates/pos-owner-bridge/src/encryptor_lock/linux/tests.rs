@@ -1,7 +1,3 @@
-//! Narrow policy/fault tests for kernel facts unavailable to unprivileged CI:
-//! foreign ownership, NFS, replaced device identity and an invalid parent fd.
-//! Real acquisition, contention and filesystem layout use the public process tests.
-
 use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

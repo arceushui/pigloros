@@ -1,5 +1,3 @@
-//! The loopback binder, the listener's serving internals and the pinned assets, in isolation.
-
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -40,7 +38,6 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const NO_PROBE_ERROR: i32 = 0;
 
-/// A scripted binder: IPv4 and IPv6 results are fixed, and the probe error is shared and mutable.
 struct ScriptedBinder {
     v4: Result<(), BindError>,
     v6: Result<(), BindError>,
@@ -175,8 +172,6 @@ fn the_listener_refuses_to_start_when_binding_fails() {
     assert_eq!(started.err(), Some(PORT_UNAVAILABLE));
 }
 
-/// The error values that mean "no IPv6 loopback" on this platform, and values that mean it only
-/// on another platform and so must not be taken for absence here.
 #[cfg(target_os = "linux")]
 const ABSENT: [i32; 2] = [97, 99];
 #[cfg(target_os = "linux")]
@@ -226,7 +221,6 @@ fn the_std_binder_binds_ephemeral_ports_and_reports_a_conflict() -> TestResult {
     Ok(())
 }
 
-/// A writer that accepts a few bytes at a time, then fails the way a closed peer does.
 struct Flaky {
     accepted: Vec<u8>,
     chunk: usize,
@@ -403,7 +397,6 @@ fn base64_standard(bytes: &[u8]) -> String {
 const OWNER_REQUEST: &[u8] = b"GET /owner.html HTTP/1.1\r\nHost: localhost:49291\r\n\
 Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\n\r\n";
 
-/// A reader that delivers scripted chunks and records the limit given before each read.
 struct Scripted {
     chunks: VecDeque<io::Result<Vec<u8>>>,
     limits: Vec<Duration>,

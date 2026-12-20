@@ -1,23 +1,3 @@
-//! The ceremony state machine (ADR-110 §6): one non-blocking `step` per timer tick or event.
-//!
-//! The driver never sleeps and never loops waiting. It is an owned, `Send` value: the bridge builds
-//! it on the owner thread and hands it to the host, whose surface thread owns it, calls `step`
-//! from its `WM_TIMER` and `WebView2` callbacks, and sleeps until `next_wake` (ADR-110 §1a, §6;
-//! see `CeremonyHost`). Secrets cross threads only inside its preallocated `Box<Slots>`. Every
-//! phase has a timer, so a driver that is stepped on a monotonic clock always finishes:
-//!
-//! | Phase                     | Ends by                                                        |
-//! | ------------------------- | -------------------------------------------------------------- |
-//! | opening, awaiting load    | the page load, or `READINESS` from T0 (`ReadinessTimeout`)     |
-//! | posted, awaiting receipt  | a state past `EMPTY`, or the readiness bound / eight posts     |
-//! | posted, past `EMPTY`      | `READY` or `FAILED`, or `INTERACTION` after the first advance  |
-//! | releasing                 | `RELEASING` observed, or `RELEASE_WINDOW`                      |
-//! | awaiting exit             | the browser exit, or `EXIT_WINDOW` (`CleanupTimeout`)          |
-//!
-//! The 300 s enrollment budget is checked at the start of each opening, loading or posted step.
-//! A consuming step that starts within budget is not interrupted by its expiry (ADR-110 E5).
-//! The budget is not checked while releasing or awaiting exit, and `next_wake` ignores it then.
-
 use std::task::Poll;
 use std::time::Instant;
 
@@ -52,8 +32,6 @@ const fn lifecycle(code: LifecycleCode) -> BridgeError {
     BridgeError::Lifecycle(code)
 }
 
-/// The next host generation after `current`.
-///
 /// # Errors
 ///
 /// Returns `Unavailable(GenerationExhausted)` when the next value would reach `u32::MAX`.
@@ -66,8 +44,6 @@ const fn next_generation(current: u32) -> Result<u32, BridgeError> {
     }
 }
 
-/// The served-count rule: exactly one verified completion for the current navigation.
-///
 /// # Errors
 ///
 /// Returns `Unavailable(AssetIntegrity)` for a digest mismatch or no completion, and
@@ -82,27 +58,17 @@ const fn check_served(served: ServedSnapshot) -> Result<(), BridgeError> {
     }
 }
 
-/// The collaborators one `step` may use.
 pub struct StepEnv<'a> {
-    /// The platform surface.
     pub surface: &'a mut dyn OwnerWebSurface,
-    /// The monotonic clock.
     pub clock: &'a dyn MonotonicClock,
-    /// The loopback listener view.
     pub loopback: &'a mut dyn LoopbackPort,
-    /// The cleanup-record store.
     pub store: &'a mut dyn CleanupStore,
 }
 
-/// The result of one `step`.
 #[derive(Debug)]
 pub enum Step {
-    /// The ceremony continues; step again on the next tick or event.
     Pending,
-    /// The ceremony ended (`Completed(ok|err)`) or entered quarantine.
     Finished(Result<Verified, BridgeError>),
-    /// The ceremony had already finished: there is nothing left to step, so a host that loops until
-    /// `Finished` must also stop on `Done`.
     Done,
 }
 
@@ -118,7 +84,6 @@ enum Phase {
     Done,
 }
 
-/// One ceremony from `Idle` to `Completed` or `Quarantined`.
 pub struct CeremonyDriver {
     plan: CeremonyPlan,
     slots: Box<Slots>,
@@ -141,7 +106,6 @@ pub struct CeremonyDriver {
 }
 
 impl CeremonyDriver {
-    /// Start a ceremony from `plan`, using the preallocated `slots`.
     #[must_use]
     pub(crate) const fn new(plan: CeremonyPlan, slots: Box<Slots>) -> Self {
         let (generation, t0) = (plan.generation, plan.t0);
@@ -167,74 +131,58 @@ impl CeremonyDriver {
         }
     }
 
-    /// The current host generation.
     #[must_use]
     pub const fn generation(&self) -> u32 {
         self.generation
     }
 
-    /// The number of pairs posted so far.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub const fn posts(&self) -> u8 {
         self.posts
     }
 
-    /// The first reply-state advance accepted from `EMPTY` on the owned pair.
-    /// Retained after request wiping and cleanup for native readiness evidence.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub const fn first_receipt_at(&self) -> Option<Instant> {
         self.first_past_empty
     }
 
-    /// Whether the request image is all zero.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn request_clear(&self) -> bool {
         self.slots.request.as_bytes().iter().all(|byte| *byte == 0)
     }
 
-    /// Whether the plan's challenge, user handle and PRF input are all zero.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn plan_secrets_clear(&self) -> bool {
         self.plan.secrets_clear()
     }
 
-    /// The ceremony's T0.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub const fn t0(&self) -> Instant {
         self.plan.t0
     }
 
-    /// Start a ceremony from `plan` with freshly allocated slots.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn for_test(plan: CeremonyPlan) -> Self {
         Self::new(plan, Slots::allocate())
     }
 
-    /// Return the preallocated slots once the ceremony is over.
     #[must_use]
     pub fn into_slots(self) -> Box<Slots> {
         self.slots
     }
 
-    /// The PRF result of the latest verified ceremony.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn prf(&self) -> &[u8; 32] {
         &self.slots.prf
     }
 
-    /// Advance the ceremony without waiting for a surface completion.
-    ///
-    /// A host calls this from its timer and from each surface event until it returns
-    /// `Finished`; after that it returns `Done`, which a host that loops must also stop on. A
-    /// host that finished a ceremony in quarantine keeps the driver (see `QuarantineKeeper`) and
-    /// calls `poll_cleanup` until the browser exit and `finish()` are done.
     pub fn step(&mut self, env: &mut StepEnv<'_>) -> Step {
         let now = env.clock.now();
         self.watch_served(env);
@@ -257,9 +205,6 @@ impl CeremonyDriver {
         }
     }
 
-    /// After the reply was consumed, a second document completion in this generation still fails
-    /// the ceremony (ADR-110 §4): the verified result is discarded, so no port method follows, and
-    /// the release and exit phases carry on with their timers.
     fn watch_served(&mut self, env: &StepEnv<'_>) {
         let consumed = matches!(
             self.phase,
@@ -271,9 +216,6 @@ impl CeremonyDriver {
         }
     }
 
-    /// The next instant at which the ceremony itself needs attention, if any.
-    ///
-    /// A host may sleep until then; surface events still need polling at the timer interval.
     #[must_use]
     pub fn next_wake(&self) -> Option<Instant> {
         let phase = match self.phase {
@@ -360,7 +302,7 @@ impl CeremonyDriver {
         if self.pre_release() {
             return Some(lifecycle(LifecycleCode::RendererFailed));
         }
-        // A browser exit consumes the ceremony (ADR-110 §6). An exit before release fails the
+        // A browser exit consumes the ceremony. An exit before release fails the
         // ceremony and `step` bumps the generation there; an exit after release bumps it here.
         // Saturating keeps a verified result: a generation at the limit refuses the next
         // ceremony with `GenerationExhausted` instead.
@@ -498,10 +440,6 @@ impl CeremonyDriver {
         self.post_pair(env, navigation)
     }
 
-    /// Whether a served count of zero may still be the benign race with the listener thread.
-    ///
-    /// A zero with a clean digest is re-read until `SERVED_SETTLE` after the first zero; a bad
-    /// digest is never a race and a persisting zero is judged by `post_pair`.
     fn served_settling(&mut self, served: ServedSnapshot, now: Instant) -> bool {
         if !served.integrity_ok || served.count != 0 {
             return false;
@@ -583,7 +521,7 @@ impl CeremonyDriver {
     }
 
     fn post_written(&mut self, env: &mut StepEnv<'_>, navigation: NavigationId) -> Step {
-        // ADR-110 §5.5 step 3: the served count is read again immediately before the post, after
+        // The served count is read again immediately before the post, after
         // the buffers were written, so a completion that arrived meanwhile cannot be posted over.
         let served = env.loopback.served();
         if let Err(error) = check_served(served) {
@@ -687,7 +625,6 @@ impl CeremonyDriver {
         Step::Pending
     }
 
-    /// Whether the interaction window, which ends at the `READY -> CONSUMING` CAS, has run out.
     fn interaction_over(&self, now: Instant) -> bool {
         self.first_past_empty
             .is_some_and(|first| expired(now, first, INTERACTION))
@@ -930,16 +867,6 @@ impl CeremonyDriver {
         Step::Finished(Err(error))
     }
 
-    /// Run the whole ceremony through a native authenticator client (ADR-110 E20 LS3).
-    ///
-    /// The reply takes the same `parse_and_verify` path as the buffer protocol. There is no
-    /// surface, listener, generation or cleanup record, so neither the §6 readiness, receipt,
-    /// release and exit windows nor the §5.5 states apply. The challenge time to live, the
-    /// enrollment budget and the interaction bound do: the interaction bound starts here, at
-    /// the first CTAP command, and the port must cancel the authenticator by the deadline it is
-    /// given. A driver runs once: a second call is refused and changes nothing; any other
-    /// failure wipes the ceremony slots.
-    ///
     /// # Errors
     ///
     /// Returns `Protocol(UnexpectedState)` for a driver that already ran, the enrollment budget
@@ -1000,7 +927,6 @@ impl CeremonyDriver {
         Ok(verified)
     }
 
-    /// Poll a quarantined ceremony for its browser exit. Returns `true` once cleanup finished.
     pub fn poll_cleanup(&mut self, env: &mut StepEnv<'_>) -> bool {
         self.drain_events(env.surface);
         if self.phase != Phase::Quarantined || !self.exit_seen || !self.cleanup(env) {
