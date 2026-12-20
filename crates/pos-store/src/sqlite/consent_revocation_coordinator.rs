@@ -94,6 +94,12 @@ pub trait ConsentRevocationPortV1 {
     /// Promote or release the installed reservation.
     fn settle_reservation(&mut self, settlement: ConsentReservationV1);
 
+    /// Catch up, from its origin, every unfrozen Timeline a journal row names.
+    ///
+    /// # Errors
+    /// Returns the refusal of the listing or of a catch-up.
+    fn catch_up_journal_timelines(&mut self) -> Result<(), Refusal>;
+
     /// Verify every `Committed` row and reject extra rows.
     ///
     /// # Errors
@@ -233,7 +239,8 @@ pub fn run_consent_revocation(
     }
 }
 
-/// Read the journal back, resolve the `Pending` row and publish.
+/// Catch up the Timelines the journal names, read it back, resolve the
+/// `Pending` row and publish.
 ///
 /// Any failure of the readback or of the re-driven append keeps the authority
 /// quarantined, and the authority is published only once no `Pending` row is
@@ -247,7 +254,8 @@ pub fn recover_consent_revocation(
     port: &mut dyn ConsentRevocationPortV1,
 ) -> Result<Option<ConsentRevocationResolutionV1>, Refusal> {
     let pending = port
-        .verify_journal()
+        .catch_up_journal_timelines()
+        .and_then(|()| port.verify_journal())
         .and_then(|()| port.restamp_pending())
         .map_err(|refusal| quarantine(port, cause_of(refusal)))?;
     let resolution = pending

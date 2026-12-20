@@ -5,8 +5,9 @@ use crate::consent_read::fixtures::{grant_payload, new_ledger, policy, signer, S
 use crate::local_principal::{LocalConsentDraftV1, LocalConsentGrantDraftV1};
 use crate::profile_authority::leased_consent_authority;
 use pos_core::{
-    ConsentAuthorityOriginV1, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, EntityId,
-    ErasureRecoveryLimitsV1, PrincipalRefV1, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    ConsentAuthorityOriginV1, ConsentError, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
+    ConsentRevokedV1, EntityId, ErasureRecoveryLimitsV1, PrincipalRefV1, TimelineId,
+    EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_store::{
     sqlite::{
@@ -154,6 +155,27 @@ async fn startup_redrives_the_pending_revocation_and_closes_the_store() {
     world.plant_pending(&mut host);
     let authority = leased_consent_authority(generation(LEASE));
     start_and_finish(&world, host, authority, 1).await;
+}
+
+#[tokio::test]
+async fn startup_catches_up_the_timeline_a_committed_row_names() {
+    let world = world();
+    let mut host = world.host();
+    world.plant_pending(&mut host);
+    let first = leased_consent_authority(generation(LEASE));
+    start_and_finish(&world, host, first, 1).await;
+    let authority = leased_consent_authority(generation(LEASE));
+    let probe = ConsentRevokedV1 {
+        subject_id: world.subject,
+        grantee_id: world.grantee,
+        grant_seq: 1,
+        fence_seq: 99,
+    };
+    let before = authority.begin_revocation_on_timeline(world.timeline, &probe);
+    assert_eq!(before.err(), Some(ConsentError::NoConsent));
+    start_and_finish(&world, world.host(), authority.clone(), 1).await;
+    let after = authority.begin_revocation_on_timeline(world.timeline, &probe);
+    assert_eq!(after.err(), Some(ConsentError::Revoked));
 }
 
 #[tokio::test]
