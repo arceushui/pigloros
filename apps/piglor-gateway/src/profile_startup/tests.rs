@@ -671,7 +671,7 @@ mod composed {
     }
 
     #[tokio::test]
-    async fn a_refused_managed_close_is_reported() {
+    async fn a_refused_close_on_a_startup_refusal_does_not_hide_the_error() {
         let provision = ok(provision_document(&DOCUMENT));
         let directory = phase_one_store(&provision);
         let _release = Release(directory.path().to_owned());
@@ -680,7 +680,56 @@ mod composed {
         let refused =
             provision_local_principal_under_profile(host, leased_inputs(generation), provision)
                 .await;
-        assert!(refused.is_err());
+        assert!(matches!(
+            refused,
+            Err(ProfileProvisionErrorV1::Startup(
+                ProfileStartupErrorV1::Binding(_)
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_cannot_be_built_closes_the_store() {
+        let (directory, _) = installed_with_grant();
+        let _release = Release(directory.path().to_owned());
+        let (host, generation) = composed_host(directory.path());
+        let refused = start_profile_gateway(host, leased_inputs(generation), |_| {
+            Err(pos_runtime::RuntimeError::UnknownEventType("x".to_owned()))
+        })
+        .await
+        .err();
+        assert!(matches!(
+            refused,
+            Some(ProfileStartupErrorV1::Construction(
+                GatewayError::ActionRegistry(_)
+            ))
+        ));
+        reclaim_retained_connections_for_test();
+        release_retired_roots_in(directory.path());
+        let (reopened, _) = composed_host(directory.path());
+        ok(reopened.close());
+    }
+
+    #[test]
+    fn a_host_that_cannot_take_the_executor_permit_is_closed() {
+        let (directory, _) = installed_with_grant();
+        let _release = Release(directory.path().to_owned());
+        let (mut host, generation) = composed_host(directory.path());
+        ok(bind_leased_consent_authority(
+            &mut host,
+            &leased_consent_authority(generation),
+        ));
+        let other = leased_consent_authority(generation);
+        let refused = crate::executor::StoreExecutor::new_with_erasure_host(
+            host,
+            ok(other.serving_append_permit()),
+        )
+        .err();
+        assert!(refused.is_some());
+        reclaim_retained_connections_for_test();
+        release_retired_roots_in(directory.path());
+        let (reopened, _) = composed_host(directory.path());
+        ok(reopened.close());
     }
 
     /// No reopen follows: a refused managed close retains the connection until

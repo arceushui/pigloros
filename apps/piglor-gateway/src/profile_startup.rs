@@ -105,14 +105,23 @@ fn build_gateway(
     authorization: &Arc<GatewayAuthorization>,
     registry: impl FnOnce(ConsentAuthority) -> Result<PluginRegistry, pos_runtime::RuntimeError>,
 ) -> Result<Gateway, GatewayError> {
-    let gate = host.containment_gate();
+    let registry =
+        bind_action_registry_erasure_gate(registry(authority.clone()), host.containment_gate());
+    let registry = match registry {
+        Ok(registry) => registry,
+        Err(refused) => {
+            let _closed = host.close();
+            return Err(GatewayError::ActionRegistry(refused));
+        }
+    };
     let store = StoreExecutor::new_with_erasure_host(host, permit)?;
+    let bus = broadcast::channel(EVENT_BUS_CAPACITY).0;
     Gateway::from_host_components(
         store,
-        broadcast::channel(EVENT_BUS_CAPACITY).0,
+        bus,
         GatewayLimits::LOCAL_DEFAULT,
         false,
-        bind_action_registry_erasure_gate(registry(authority.clone()), gate),
+        Ok(registry),
         authority.clone(),
         GatewayProtection::Required(Some(Arc::clone(authorization))),
     )
