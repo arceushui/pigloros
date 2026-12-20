@@ -1,5 +1,3 @@
-//! Fake listener view, cleanup store and process probe.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -20,14 +18,12 @@ struct LoopbackState {
     probes: u32,
 }
 
-/// A fake loopback listener whose served count and probe verdict the test scripts.
 #[derive(Clone, Debug)]
 pub struct FakeLoopback {
     state: Rc<RefCell<LoopbackState>>,
 }
 
 impl FakeLoopback {
-    /// Script the served count and integrity verdict.
     pub fn set_served(&self, count: u32, integrity_ok: bool) {
         self.state.borrow_mut().served = ServedSnapshot {
             count,
@@ -35,27 +31,21 @@ impl FakeLoopback {
         };
     }
 
-    /// Script what successive reads of the served count return, counting from the next
-    /// navigation: read `n` returns `script[n]`, and the last entry repeats. An empty script
-    /// returns the value last given to [`FakeLoopback::set_served`] instead.
     pub fn script_served(&self, script: &[ServedSnapshot]) {
         let mut state = self.state.borrow_mut();
         state.script = script.to_vec();
         state.reads.set(0);
     }
 
-    /// Make the IPv6-absence probe fail from its `n`-th run on (1-based); `None` never fails.
     pub fn fail_probes_from(&self, n: Option<u32>) {
         self.state.borrow_mut().fail_probes_from = n;
     }
 
-    /// How many navigations began.
     #[must_use]
     pub fn resets(&self) -> u32 {
         self.state.borrow().resets
     }
 
-    /// How many IPv6 probes ran.
     #[must_use]
     pub fn probes(&self) -> u32 {
         self.state.borrow().probes
@@ -63,7 +53,6 @@ impl FakeLoopback {
 }
 
 impl Default for FakeLoopback {
-    /// A listener that has served nothing and whose IPv6 probe succeeds.
     fn default() -> Self {
         Self {
             state: Rc::new(RefCell::new(LoopbackState {
@@ -118,18 +107,12 @@ impl LoopbackPort for FakeLoopback {
     }
 }
 
-/// A cleanup-store operation a test can make fail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreOp {
-    /// `write_record`.
     Write,
-    /// `delete_record`.
     Delete,
-    /// `records`.
     List,
-    /// `remove_folder`.
     Remove,
-    /// `folders`.
     Folders,
 }
 
@@ -142,47 +125,38 @@ struct StoreState {
     strict_missing: bool,
 }
 
-/// An in-memory cleanup store with scripted failures.
 #[derive(Clone, Debug, Default)]
 pub struct FakeStore {
     state: Rc<RefCell<StoreState>>,
 }
 
 impl FakeStore {
-    /// Make `remove_folder` fail for a folder that does not exist, as a store that violates the
-    /// idempotence contract would.
     pub fn fail_on_missing_folders(&self, strict: bool) {
         self.state.borrow_mut().strict_missing = strict;
     }
 
-    /// Make exactly the operations in `ops` fail.
     pub fn set_failing(&self, ops: &[StoreOp]) {
         self.state.borrow_mut().failing = ops.to_vec();
     }
 
-    /// Pre-load an encoded record, as left by a crashed run.
     pub fn preload(&self, record: Vec<u8>) {
         self.state.borrow_mut().records.push(record);
     }
 
-    /// Pre-create a user-data folder, as left by a crashed run.
     pub fn preload_folder(&self, name: &str) {
         self.state.borrow_mut().folders.push(name.to_owned());
     }
 
-    /// The user-data folders that still exist.
     #[must_use]
     pub fn folders_now(&self) -> Vec<String> {
         self.state.borrow().folders.clone()
     }
 
-    /// The encoded records still stored.
     #[must_use]
     pub fn records_now(&self) -> Vec<Vec<u8>> {
         self.state.borrow().records.clone()
     }
 
-    /// The folder names removed so far.
     #[must_use]
     pub fn removed_folders(&self) -> Vec<String> {
         self.state.borrow().removed.clone()
@@ -241,7 +215,6 @@ impl CleanupStore for FakeStore {
     }
 }
 
-/// A process probe that replays a script, then repeats its last verdict.
 #[derive(Clone, Debug)]
 pub struct FakeProbe {
     script: Vec<ProbeResult>,
@@ -249,13 +222,11 @@ pub struct FakeProbe {
 }
 
 impl FakeProbe {
-    /// Replay `script`; an empty script always answers `Absent`.
     #[must_use]
     pub const fn new(script: Vec<ProbeResult>) -> Self {
         Self { script, calls: 0 }
     }
 
-    /// How many probes ran.
     #[must_use]
     pub const fn calls(&self) -> usize {
         self.calls
