@@ -14,15 +14,15 @@
 //! A key file holds one Ed25519 seed as 64 lowercase hex digits and an optional final `\n`; any
 //! other content is a usage error. The root keys of `trust-policy` are public keys given as 64
 //! lowercase hex digits, at least one of each kind. A flag value may not start with `--`. The
-//! output file must not exist: it is written to `.<name>.tmp` beside it, synced and linked into
+//! output file must not exist: it is written to a unique `.<name>.<pid>.<nanos>.tmp` beside it, synced and linked into
 //! place, so a failed write leaves nothing; an existing temporary file is never touched.
 //!
 //! One line goes to stdout on success (exit 0): `signed <key id>` for the two signing commands
 //! and `written <blake3 of the output>` for the others. If that write fails the output file
 //! stays and the exit is 1 with a stderr diagnostic. A refusal prints `refused: <reason>` to
 //! stderr (exit 1) and bad usage prints `usage: <reason>` to stderr (exit 2); every flag, key
-//! file and hex or text value is checked before any input file is read. The keys in the repository under `fixtures/conformance/trust` are test
-//! fixtures only and carry no authority.
+//! file and hex or text value is checked before any input file is read. The keys in the
+//! repository under `fixtures/conformance/trust` are test fixtures only and carry no authority.
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::conformance_publication::{
@@ -228,14 +228,14 @@ fn sign_release(flags: &Flags) -> Outcome {
 }
 
 fn trust_policy(flags: &Flags) -> Outcome {
-    flags.require(&["snapshot", "out"])?;
+    flags.require(&["snapshot", "operator-key", "out"])?;
     let policy_id = flags.text("policy-id")?;
     let minimum_version = flags.text("minimum-protocol-version")?;
     let valid_through = flags.text("valid-through")?;
-    let operator = SigningKey::from_bytes(&flags.seed("operator-key")?);
-    let operator_public = operator.verifying_key().to_bytes();
     let evaluator_roots = flags.roots("evaluator-key")?;
     let report_roots = flags.roots("report-key")?;
+    let operator = SigningKey::from_bytes(&flags.seed("operator-key")?);
+    let operator_public = operator.verifying_key().to_bytes();
     let snapshot = flags.file("snapshot", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?;
     TrustPolicySnapshotV1::from_canonical_cbor(&snapshot).map_err(refuse)?;
     for (name, roots) in [
@@ -428,7 +428,11 @@ impl Flags {
     fn create(&self, name: &str, bytes: &[u8]) -> Result<(), Failure> {
         let path = Path::new(self.one(name)?);
         let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-        let temporary = path.with_file_name(format!(".{file_name}.tmp"));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let temporary =
+            path.with_file_name(format!(".{file_name}.{}.{nanos}.tmp", std::process::id()));
         let failed = |error: std::io::Error| {
             Failure::Refused(format!("cannot write {}: {error}", path.display()))
         };

@@ -339,9 +339,8 @@ fn a_trust_policy_root_is_a_valid_public_key_given_as_lowercase_hex() -> TestRes
         arguments[at + 1] = OsStr::from_bytes(&[0xff; 64]).to_owned();
         refused(&run(&arguments)?, 2, message);
     }
-    let not_a_key = (1..=u8::MAX)
-        .find(|byte| ed25519_dalek::VerifyingKey::from_bytes(&[*byte; 32]).is_err())
-        .ok_or("every repeated byte is a point")?;
+    let not_a_key = 0x02;
+    assert!(ed25519_dalek::VerifyingKey::from_bytes(&[not_a_key; 32]).is_err());
     refused(
         &run(&files.policy_arguments(&[hex(&[not_a_key; 32])], &[nine], &out))?,
         1,
@@ -420,14 +419,30 @@ fn no_command_replaces_an_existing_output_file_or_leaves_a_temporary() -> TestRe
 }
 
 #[test]
-fn an_existing_temporary_file_survives_a_refused_write() -> TestResult {
+fn an_unrelated_temporary_file_survives_a_write() -> TestResult {
     let files = Files::new()?;
-    fs::write(files.sandbox.path(".envelope.json.tmp"), b"mine")?;
+    fs::write(files.sandbox.path(".envelope.json.1.1.tmp"), b"stale")?;
     let result = run(&files.report_arguments("seed7", "envelope.json"))?;
-    assert_eq!(result.code, Some(1));
-    assert!(result.stderr.starts_with("refused: cannot write "));
-    assert_eq!(files.written(".envelope.json.tmp")?, b"mine");
-    assert!(!files.sandbox.path("envelope.json").exists());
+    assert_eq!(result.code, Some(0));
+    assert_eq!(files.written(".envelope.json.1.1.tmp")?, b"stale");
+    assert_eq!(files.written("envelope.json")?, files.inputs.envelope);
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_operator_key_does_not_mask_a_malformed_root() -> TestResult {
+    let files = Files::new()?;
+    let mut arguments = files.policy_arguments(&["nothex".to_owned()], &[public_hex(9)], "out");
+    let at = arguments
+        .iter()
+        .position(|argument| argument == "--operator-key")
+        .ok_or("no operator flag")?;
+    arguments[at + 1] = files.file("missing-operator");
+    refused(
+        &run(&arguments)?,
+        2,
+        "usage: --report-key is not 64 lowercase hex digits\n",
+    );
     Ok(())
 }
 
@@ -575,14 +590,17 @@ fn a_flag_value_that_is_not_utf8_is_a_usage_error() -> TestResult {
 fn a_failed_stdout_write_is_not_a_success() -> TestResult {
     let sandbox = Sandbox::new()?;
     let out = sandbox.path("snapshot.tps1");
-    let status = Command::new(env!("CARGO_BIN_EXE_sign-conformance-report"))
+    let output = Command::new(env!("CARGO_BIN_EXE_sign-conformance-report"))
         .args(["draft-snapshot", "--out"])
         .arg(&out)
         .stdout(Stdio::from(
             fs::OpenOptions::new().write(true).open("/dev/full")?,
         ))
-        .status()?;
-    assert_eq!(status.code(), Some(1));
+        .output()?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8(output.stderr)?
+        .starts_with("refused: cannot write the result to stdout:"));
+    assert_eq!(fs::read(&out)?, draft_trust_policy_snapshot_bytes_v1()?);
     Ok(())
 }
 
