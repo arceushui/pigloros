@@ -76,6 +76,10 @@ fn member_bit(member: u8) -> u64 {
     1_u64.checked_shl(u32::from(member)).unwrap_or(0)
 }
 
+fn counted_members(members: u8) -> u64 {
+    u64::from(all_members(members).count_ones())
+}
+
 fn all_members(members: u8) -> u64 {
     1_u64
         .checked_shl(u32::from(members))
@@ -264,19 +268,23 @@ impl CounterfactualQuotaV1 {
     }
 
     fn check_per_minute(&self, principal: Ulid, now: Instant) -> Result<(), QuotaRefusalV1> {
-        match self.windows.get(&principal) {
-            Some(&(opened, count)) if is_live(opened, now) && count >= self.limits.per_minute => {
-                Err(QuotaRefusalV1::PerMinute {
-                    retry_after: opened + WINDOW - now,
-                })
-            }
-            _ => Ok(()),
+        let live = self
+            .windows
+            .get(&principal)
+            .copied()
+            .filter(|(opened, _)| is_live(*opened, now));
+        let (opened, count) = live.unwrap_or((now, 0));
+        if count < self.limits.per_minute {
+            return Ok(());
         }
+        Err(QuotaRefusalV1::PerMinute {
+            retry_after: opened + WINDOW - now,
+        })
     }
 
     fn check_running(&self, principal: Ulid, members: u8) -> Result<(), QuotaRefusalV1> {
         let running = self.open_where(|claim| claim.principal == principal);
-        if running + u64::from(members) > self.limits.running {
+        if running + counted_members(members) > self.limits.running {
             return Err(QuotaRefusalV1::Running);
         }
         Ok(())
@@ -303,7 +311,7 @@ impl CounterfactualQuotaV1 {
         free_slots: u64,
     ) -> Result<(), QuotaRefusalV1> {
         let unwritten = self.open_where(|claim| claim.actor == actor);
-        if free_slots < 1 + u64::from(members) + unwritten {
+        if free_slots < 1 + counted_members(members) + unwritten {
             return Err(QuotaRefusalV1::ActorRoot);
         }
         Ok(())
