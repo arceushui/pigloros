@@ -861,6 +861,19 @@ const _: () = assert!(HOST_ERROR_TO_CORE.len() == ErasureHostErrorV1::COUNT);
 
 /// The store error of `error`; a host error past the table fails closed as
 /// unavailable containment.
+fn close_on_refusal<T>(
+    host: ErasureExecutionHostV1,
+    bound: Result<T, ErasureHostErrorV1>,
+) -> Result<(Box<ErasureExecutionHostV1>, T), ErasureHostErrorV1> {
+    match bound {
+        Ok(value) => Ok((Box::new(host), value)),
+        Err(refused) => {
+            let _closed = host.close();
+            Err(refused)
+        }
+    }
+}
+
 fn host_error_to_core(error: ErasureHostErrorV1) -> CoreError {
     HOST_ERROR_TO_CORE
         .get(error as usize)
@@ -1227,10 +1240,10 @@ impl StoreExecutor {
         mut host: ErasureExecutionHostV1,
         permit: ConsentAppendPermit,
     ) -> Result<(Box<ErasureExecutionHostV1>, HostTimelinesV1), CoreError> {
-        host.bind_consent_authority(permit)
-            .and_then(|()| HostTimelinesV1::of_host(&mut host))
-            .map_err(host_error_to_core)
-            .map(|host_timelines| (Box::new(host), host_timelines))
+        let bound = host
+            .bind_consent_authority(permit)
+            .and_then(|()| HostTimelinesV1::of_host(&mut host));
+        close_on_refusal(host, bound).map_err(host_error_to_core)
     }
 
     #[cfg(test)]
@@ -2721,30 +2734,27 @@ impl StoreExecutor {
     }
 }
 
-/// Test-only: a closure over the host store's erasure host.
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-type HostProbeV1<T> = Box<dyn FnOnce(&mut ErasureExecutionHostV1) -> T + Send>;
+/// An operation on the host store's erasure host.
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+type HostOperationV1<T> = Box<dyn FnOnce(&mut ErasureExecutionHostV1) -> T + Send>;
 
-/// Test-only: run a closure on the host store's erasure host.
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-struct HostProbeForTestV1<T> {
-    probe: HostProbeV1<T>,
+/// Runs an operation on the host store's erasure host.
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+struct HostCommandV1<T> {
+    operation: HostOperationV1<T>,
     reply: oneshot::Sender<Result<Option<T>, StoreExecutorError>>,
 }
 
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-#[cfg_attr(coverage_nightly, coverage(off))]
-impl<T: Send + 'static> WorkerCommandV1 for HostProbeForTestV1<T> {
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+impl<T: Send + 'static> WorkerCommandV1 for HostCommandV1<T> {
     fn run_on_worker(self: Box<Self>, state: &mut ExecutorState) {
-        let Self { probe, reply } = *self;
-        let probed = match &mut state.store {
-            ExecutorStore::Host(host, _) => Some(probe(host.as_mut())),
+        let Self { operation, reply } = *self;
+        let ran = match &mut state.store {
+            ExecutorStore::Host(host, _) => Some(operation(host.as_mut())),
+            #[cfg(test)]
             ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => None,
         };
-        drop(reply.send(Ok(probed)));
+        drop(reply.send(Ok(ran)));
     }
 
     fn expire_unrun(self: Box<Self>) {
@@ -2752,22 +2762,18 @@ impl<T: Send + 'static> WorkerCommandV1 for HostProbeForTestV1<T> {
     }
 }
 
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 impl StoreExecutor {
-    /// Run `probe` on the host store's erasure host as one command; `None`
+    /// Run `operation` on the host store's erasure host as one command; `None`
     /// for a store without one.
-    pub(crate) async fn probe_host_for_test<T: Send + 'static>(
+    pub(crate) async fn run_on_host<T: Send + 'static>(
         &self,
-        probe: impl FnOnce(&mut ErasureExecutionHostV1) -> T + Send + 'static,
+        operation: impl FnOnce(&mut ErasureExecutionHostV1) -> T + Send + 'static,
     ) -> Result<Option<T>, StoreExecutorError> {
-        submit!(self, |reply| Command::Action(Box::new(
-            HostProbeForTestV1 {
-                probe: Box::new(probe),
-                reply,
-            }
-        )))
+        submit!(self, |reply| Command::Action(Box::new(HostCommandV1 {
+            operation: Box::new(operation),
+            reply,
+        })))
     }
 }
 
