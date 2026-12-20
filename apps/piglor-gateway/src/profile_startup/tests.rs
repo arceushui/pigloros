@@ -2,10 +2,12 @@
 #![cfg(test)]
 use super::*;
 use crate::consent_read::fixtures::{grant_payload, new_ledger, policy, signer, Signer, OWNER};
+use crate::local_principal::{LocalConsentDraftV1, LocalConsentGrantDraftV1};
 use crate::profile_authority::leased_consent_authority;
 use pos_core::{
     ConsentAuthorityOriginV1, ConsentError, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
-    ConsentRevokedV1, EntityId, ErasureRecoveryLimitsV1, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    ConsentRevokedV1, EntityId, ErasureRecoveryLimitsV1, PrincipalRefV1, TimelineId,
+    EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_store::{
     sqlite::{
@@ -14,6 +16,7 @@ use pos_store::{
     },
     StoreConfig,
 };
+use ulid::Ulid;
 
 const GATEWAY: &str = "gateway-signer";
 const LEASE: u32 = 3;
@@ -249,6 +252,80 @@ async fn a_fenced_lease_fails_the_recovery_and_quarantines_the_authority() {
     assert_eq!(world.count(REVOKED), 0);
 }
 
+#[tokio::test]
+async fn a_store_without_an_erasure_host_cannot_be_provisioned() {
+    let gateway = Gateway::new(Box::new(pos_store::memory::MemoryStore::new()));
+    let refused = provision_over(&gateway, ok(provision_document(&DOCUMENT))).await;
+    drop(gateway);
+    assert!(matches!(refused, Err(ProfileProvisionErrorV1::NoHost)));
+}
+
+#[tokio::test]
+async fn a_closed_gateway_cannot_be_provisioned() {
+    let gateway = Gateway::new(Box::new(pos_store::memory::MemoryStore::new()));
+    ok(gateway.shutdown().await);
+    let refused = provision_over(&gateway, ok(provision_document(&DOCUMENT))).await;
+    drop(gateway);
+    assert!(matches!(
+        refused,
+        Err(ProfileProvisionErrorV1::Gateway(
+            GatewayError::StoreExecutorClosed
+        ))
+    ));
+}
+
+#[test]
+fn every_provisioning_refusal_has_a_fixed_text() {
+    assert_eq!(
+        ProfileProvisionErrorV1::NoHost.to_string(),
+        "the gateway has no erasure host to provision into"
+    );
+    assert_eq!(
+        ProfileProvisionErrorV1::Provision(std::io::Error::other("refused")).to_string(),
+        "the local principal could not be provisioned: refused"
+    );
+    assert_eq!(
+        ProfileProvisionErrorV1::from(ProfileStartupErrorV1::HostNotReconciled).to_string(),
+        ProfileStartupErrorV1::HostNotReconciled.to_string()
+    );
+    assert_eq!(
+        ProfileProvisionErrorV1::from(GatewayError::StoreExecutorUnhealthy).to_string(),
+        GatewayError::StoreExecutorUnhealthy.to_string()
+    );
+}
+
+const DOCUMENT: [crate::GatewayOperationV1; 3] = [
+    crate::GatewayOperationV1::CREATE_TIMELINE,
+    crate::GatewayOperationV1::READ_SESSION,
+    crate::GatewayOperationV1::REVOKE_CONSENT,
+];
+
+fn provision_document(
+    operations: &[crate::GatewayOperationV1],
+) -> Result<LocalPrincipalProvisionV1, Box<dyn std::error::Error>> {
+    let actor = EntityId::from_ulid(Ulid::from_string("01JC0GATEWAYQ0CA1ACT0R0000")?);
+    let principal = PrincipalRefV1::try_new(
+        Ulid::from_string("01JC0GATEWAYQ0CA1PR1NC1PA1")?.to_bytes(),
+        "local",
+    )?;
+    let consent = LocalConsentDraftV1 {
+        subject: actor,
+        grantee: actor,
+        grants: vec![LocalConsentGrantDraftV1 {
+            purpose: "operation".to_owned(),
+            data_categories: vec!["timeline".to_owned()],
+            export_permitted: false,
+            fork_permitted: false,
+        }],
+    };
+    Ok(LocalPrincipalProvisionV1::try_new_with_consent(
+        &principal,
+        [actor],
+        operations.iter().copied(),
+        Some(&consent),
+    )?)
+}
+
 #[test]
 fn every_startup_refusal_has_a_fixed_text() {
     assert_eq!(
@@ -266,6 +343,8 @@ fn every_startup_refusal_has_a_fixed_text() {
 
 mod composed {
     use super::*;
+    use crate::local_principal::provision_on_host;
+    use pos_core::store::EventStore;
     use pos_core::{GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1};
     use pos_runtime::ErasureCoordinatorCompositionV1;
     use pos_store::{
@@ -362,6 +441,17 @@ mod composed {
         ok(started)
     }
 
+    async fn started_gateway(
+        host: ErasureExecutionHostV1,
+        generation: ConsentLeaseGenerationV1,
+    ) -> Gateway {
+        let started = start_profile_gateway(host, leased_inputs(generation), |authority| {
+            Ok(PluginRegistry::new().with_consent_authority(authority))
+        })
+        .await;
+        ok(started)
+    }
+
     fn tamper_with_the_wal(directory: &Path) {
         let wal = directory.join(format!("{MAIN}-wal"));
         ok(std::fs::rename(&wal, directory.join("moved")));
@@ -429,5 +519,237 @@ mod composed {
             Err(GatewayError::StoreExecutorUnhealthy)
         ));
         drop(gateway);
+    }
+
+    fn phase_one_store(provision: &LocalPrincipalProvisionV1) -> tempfile::TempDir {
+        installed_store(Some(provision))
+    }
+
+    fn installed_store(phase_one: Option<&LocalPrincipalProvisionV1>) -> tempfile::TempDir {
+        let directory = ok(tempfile::Builder::new().permissions(mode(0o700)).tempdir());
+        let path = directory.path().join(MAIN);
+        let text = ok(path.to_str().ok_or("path"));
+        ok(crate::mode_profile::bind_test_store(
+            &mut ok(SqliteStore::open(text)),
+            crate::mode_profile::GatewayModeProfileIdV1::Local,
+        ));
+        if let Some(provision) = phase_one {
+            ok(provision_on_host(&mut standard_host(text), provision));
+            ok(crate::local_principal::owner_seed::seed_owner_grants(
+                text, provision,
+            ));
+        }
+        let mut store = ok(SqliteStore::open(text));
+        let mut registry = ok(store.load_key_registry()).unwrap_or_default();
+        ok(registry.register_key_for_fixture(signer(GATEWAY, 1).registration()));
+        ok(store.save_key_registry(&registry));
+        drop(store);
+        ok(std::fs::set_permissions(&path, mode(0o600)));
+        ok(install_owner_store_namespace_v1(directory.path(), MAIN));
+        directory
+    }
+
+    fn standard_host(path: &str) -> ErasureExecutionHostV1 {
+        ok(crate::startup::open_recovered_erasure_host(
+            StoreConfig::Sqlite {
+                path: path.to_owned(),
+            },
+            crate::startup::GatewayHostStoreV1::Standard,
+            &ErasureCoordinatorCompositionV1::closed(),
+        ))
+    }
+
+    fn consented_chains_of(directory: &Path) -> usize {
+        recorded_of(directory).1
+    }
+
+    fn recorded_of(directory: &Path) -> (bool, usize) {
+        reclaim_retained_connections_for_test();
+        release_retired_roots_in(directory);
+        let (mut host, _) = composed_host(directory);
+        let mut sender = ok(host.command_sender());
+        let recorded = ok(ok(sender.with_scheduled_admission(|ports| {
+            crate::local_principal::owner_seed::recorded_consented_chains(&*ports).and_then(
+                |chains| {
+                    crate::local_principal::load_local_principal(&*ports)
+                        .map(|principal| (principal.is_some(), chains))
+                },
+            )
+        })));
+        drop(sender);
+        ok(host.close());
+        reclaim_retained_connections_for_test();
+        release_retired_roots_in(directory);
+        recorded
+    }
+
+    fn leased_inputs(generation: ConsentLeaseGenerationV1) -> ProfileStartupInputsV1 {
+        ProfileStartupInputsV1 {
+            signer: signer(GATEWAY, 1).revocation_signer(),
+            authority: leased_consent_authority(generation),
+            authorization: authorization(),
+        }
+    }
+
+    #[tokio::test]
+    async fn provisioning_under_the_lease_commits_the_consent_bound_grants() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = phase_one_store(&provision);
+        let _release = Release(directory.path().to_owned());
+        let (host, generation) = composed_host(directory.path());
+        ok(
+            provision_local_principal_under_profile(host, leased_inputs(generation), provision)
+                .await,
+        );
+        assert_eq!(consented_chains_of(directory.path()), 1);
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_document_is_refused_and_the_store_is_closed() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = phase_one_store(&provision);
+        let _release = Release(directory.path().to_owned());
+        let (host, generation) = composed_host(directory.path());
+        let other = ok(provision_document(&DOCUMENT[..2]));
+        let refused =
+            provision_local_principal_under_profile(host, leased_inputs(generation), other).await;
+        assert!(matches!(
+            refused,
+            Err(ProfileProvisionErrorV1::Provision(_))
+        ));
+        assert_eq!(consented_chains_of(directory.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unleased_authority_is_refused_before_provisioning() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = phase_one_store(&provision);
+        let _release = Release(directory.path().to_owned());
+        let (host, _) = composed_host(directory.path());
+        let inputs = ProfileStartupInputsV1 {
+            authority: ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared),
+            ..leased_inputs(generation(LEASE))
+        };
+        let refused = provision_local_principal_under_profile(host, inputs, provision).await;
+        assert!(matches!(
+            refused,
+            Err(ProfileProvisionErrorV1::Startup(
+                ProfileStartupErrorV1::Binding(LeasedAuthorityBindingErrorV1::NotLeased)
+            ))
+        ));
+        assert_eq!(consented_chains_of(directory.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn provisioning_again_with_the_same_document_changes_nothing() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = phase_one_store(&provision);
+        let _release = Release(directory.path().to_owned());
+        for _ in 0..2 {
+            let (host, generation) = composed_host(directory.path());
+            ok(provision_local_principal_under_profile(
+                host,
+                leased_inputs(generation),
+                provision.clone(),
+            )
+            .await);
+            assert_eq!(consented_chains_of(directory.path()), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_that_skipped_the_first_phase_gets_only_the_root_grant() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = installed_store(None);
+        let _release = Release(directory.path().to_owned());
+        let (host, generation) = composed_host(directory.path());
+        ok(
+            provision_local_principal_under_profile(host, leased_inputs(generation), provision)
+                .await,
+        );
+        assert_eq!(recorded_of(directory.path()), (true, 0));
+    }
+
+    #[tokio::test]
+    async fn a_refused_close_on_a_startup_refusal_does_not_hide_the_error() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = phase_one_store(&provision);
+        let _release = Release(directory.path().to_owned());
+        let (host, generation) = composed_host(directory.path());
+        tamper_with_the_wal(directory.path());
+        let refused =
+            provision_local_principal_under_profile(host, leased_inputs(generation), provision)
+                .await;
+        assert!(matches!(
+            refused,
+            Err(ProfileProvisionErrorV1::Startup(
+                ProfileStartupErrorV1::Binding(_)
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_cannot_be_built_closes_the_store() {
+        let (directory, _) = installed_with_grant();
+        let _release = Release(directory.path().to_owned());
+        let (host, generation) = composed_host(directory.path());
+        let refused = start_profile_gateway(host, leased_inputs(generation), |_| {
+            Err(pos_runtime::RuntimeError::UnknownEventType("x".to_owned()))
+        })
+        .await
+        .err();
+        assert!(matches!(
+            refused,
+            Some(ProfileStartupErrorV1::Construction(
+                GatewayError::ActionRegistry(_)
+            ))
+        ));
+        reclaim_retained_connections_for_test();
+        release_retired_roots_in(directory.path());
+        let (reopened, _) = composed_host(directory.path());
+        ok(reopened.close());
+    }
+
+    #[test]
+    fn a_host_that_cannot_take_the_executor_permit_is_closed() {
+        let (directory, _) = installed_with_grant();
+        let _release = Release(directory.path().to_owned());
+        let (mut host, generation) = composed_host(directory.path());
+        ok(bind_leased_consent_authority(
+            &mut host,
+            &leased_consent_authority(generation),
+        ));
+        let other = leased_consent_authority(generation);
+        let refused = crate::executor::StoreExecutor::new_with_erasure_host(
+            host,
+            ok(other.serving_append_permit()),
+        )
+        .err();
+        assert!(refused.is_some());
+        reclaim_retained_connections_for_test();
+        release_retired_roots_in(directory.path());
+        let (reopened, _) = composed_host(directory.path());
+        ok(reopened.close());
+    }
+
+    /// No reopen follows: a refused managed close retains the connection until
+    /// the process exits.
+    #[tokio::test]
+    async fn a_refused_close_after_a_provisioning_that_succeeded_is_reported() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = phase_one_store(&provision);
+        let _release = Release(directory.path().to_owned());
+        let (host, generation) = composed_host(directory.path());
+        let gateway = started_gateway(host, generation).await;
+        ok(provision_over(&gateway, provision).await);
+        tamper_with_the_wal(directory.path());
+        let closed = close_after(&gateway, Ok(())).await;
+        drop(gateway);
+        assert!(matches!(
+            closed,
+            Err(ProfileProvisionErrorV1::Gateway(
+                GatewayError::StoreExecutorUnhealthy
+            ))
+        ));
     }
 }

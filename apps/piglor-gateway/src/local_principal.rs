@@ -1868,6 +1868,14 @@ pub mod owner_seed {
         Ok(())
     }
 
+    /// How many consent-bound chains `store` records.
+    pub(crate) fn recorded_consented_chains<S>(store: &S) -> Result<usize, LocalPrincipalErrorV1>
+    where
+        S: AuthorityPersistencePortV1 + ?Sized,
+    {
+        consented_chains(store).map(|chains| chains.len())
+    }
+
     /// Record the documented grants of `provision`, signed by the owner; a
     /// document without consents records none.
     pub(crate) fn seed_owner_grants(
