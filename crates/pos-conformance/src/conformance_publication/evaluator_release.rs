@@ -288,9 +288,6 @@ fn parse_statement(payload: &[u8]) -> Option<([[u8; 32]; 2], EvaluatorReleaseV1)
     let fixed = statement_type == JsonV1::text(IN_TOTO_STATEMENT_TYPE_V1)
         && predicate_type == JsonV1::text(EVALUATOR_RELEASE_PREDICATE_TYPE_V1)
         && schema == JsonV1::text(EVALUATOR_RELEASE_PREDICATE_SCHEMA_V1);
-    let version = protocol_version
-        .into_text()
-        .filter(|text| valid_version(text));
     if !fixed {
         return None;
     }
@@ -304,7 +301,9 @@ fn parse_statement(payload: &[u8]) -> Option<([[u8; 32]; 2], EvaluatorReleaseV1)
         [hex_value(blake3_hex)?, hex_value(sha256_hex)?],
         EvaluatorReleaseV1 {
             protocol_digest: hex_value(protocol_digest)?,
-            protocol_version: version?,
+            protocol_version: protocol_version
+                .into_text()
+                .filter(|text| valid_version(text))?,
             source_digest: hex_value(source)?,
             build_provenance_digest: hex_value(provenance)?,
         },
