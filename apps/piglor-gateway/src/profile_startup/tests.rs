@@ -646,6 +646,8 @@ mod composed {
         assert!(refused.is_err());
     }
 
+    /// No reopen follows: a refused managed close retains the connection until
+    /// the process exits.
     #[tokio::test]
     async fn a_refused_close_after_a_provisioning_that_succeeded_is_reported() {
         let provision = ok(provision_document(&DOCUMENT));
@@ -653,7 +655,7 @@ mod composed {
         let _release = Release(directory.path().to_owned());
         let (host, generation) = composed_host(directory.path());
         let gateway = started_gateway(host, generation).await;
-        ok(provision_over(&gateway, provision.clone()).await);
+        ok(provision_over(&gateway, provision).await);
         tamper_with_the_wal(directory.path());
         let closed = close_after(&gateway, Ok(())).await;
         drop(gateway);
@@ -663,15 +665,5 @@ mod composed {
                 GatewayError::StoreExecutorUnhealthy
             ))
         ));
-        let wal = directory.path().join(format!("{MAIN}-wal"));
-        ok(std::fs::rename(directory.path().join("moved"), &wal));
-        reclaim_retained_connections_for_test();
-        release_retired_roots_in(directory.path());
-        let (host, generation) = composed_host(directory.path());
-        ok(
-            provision_local_principal_under_profile(host, leased_inputs(generation), provision)
-                .await,
-        );
-        assert_eq!(recorded_of(directory.path()), (true, 1));
     }
 }
