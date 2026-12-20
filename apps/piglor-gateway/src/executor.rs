@@ -861,6 +861,19 @@ const _: () = assert!(HOST_ERROR_TO_CORE.len() == ErasureHostErrorV1::COUNT);
 
 /// The store error of `error`; a host error past the table fails closed as
 /// unavailable containment.
+fn close_on_refusal<T>(
+    host: ErasureExecutionHostV1,
+    bound: Result<T, ErasureHostErrorV1>,
+) -> Result<(Box<ErasureExecutionHostV1>, T), ErasureHostErrorV1> {
+    match bound {
+        Ok(value) => Ok((Box::new(host), value)),
+        Err(refused) => {
+            let _closed = host.close();
+            Err(refused)
+        }
+    }
+}
+
 fn host_error_to_core(error: ErasureHostErrorV1) -> CoreError {
     HOST_ERROR_TO_CORE
         .get(error as usize)
@@ -1230,13 +1243,7 @@ impl StoreExecutor {
         let bound = host
             .bind_consent_authority(permit)
             .and_then(|()| HostTimelinesV1::of_host(&mut host));
-        match bound {
-            Ok(host_timelines) => Ok((Box::new(host), host_timelines)),
-            Err(refused) => {
-                let _closed = host.close();
-                Err(host_error_to_core(refused))
-            }
-        }
+        close_on_refusal(host, bound).map_err(host_error_to_core)
     }
 
     #[cfg(test)]

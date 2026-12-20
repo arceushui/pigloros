@@ -107,13 +107,29 @@ fn build_gateway(
 ) -> Result<Gateway, GatewayError> {
     let registry =
         bind_action_registry_erasure_gate(registry(authority.clone()), host.containment_gate());
-    let registry = match registry {
-        Ok(registry) => registry,
+    registry_or_close(host, registry)
+        .and_then(|(host, registry)| assemble(host, registry, permit, (authority, authorization)))
+}
+
+fn registry_or_close(
+    host: ErasureExecutionHostV1,
+    registry: Result<Arc<PluginRegistry>, pos_runtime::RuntimeError>,
+) -> Result<(ErasureExecutionHostV1, Arc<PluginRegistry>), GatewayError> {
+    match registry {
+        Ok(registry) => Ok((host, registry)),
         Err(refused) => {
             let _closed = host.close();
-            return Err(GatewayError::ActionRegistry(refused));
+            Err(GatewayError::ActionRegistry(refused))
         }
-    };
+    }
+}
+
+fn assemble(
+    host: ErasureExecutionHostV1,
+    registry: Arc<PluginRegistry>,
+    permit: ConsentAppendPermit,
+    (authority, authorization): (&ConsentAuthority, &Arc<GatewayAuthorization>),
+) -> Result<Gateway, GatewayError> {
     let store = StoreExecutor::new_with_erasure_host(host, permit)?;
     let bus = broadcast::channel(EVENT_BUS_CAPACITY).0;
     Gateway::from_host_components(
