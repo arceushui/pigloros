@@ -869,7 +869,7 @@ fn an_index_field_of_the_wrong_type_is_refused() -> TestResult {
     let index = verify(&publisher, &inputs)?.index;
     assert_eq!(index.validate(), Ok(()));
     let canonical = index.to_canonical_cbor()?;
-    for position in 2..=14 {
+    for position in 2..=15 {
         let altered = with_item(&canonical, position, Value::Text("x".to_owned()))?;
         assert_eq!(
             ConformancePublicationIndexV1::from_canonical_cbor(&altered).err(),
@@ -877,7 +877,7 @@ fn an_index_field_of_the_wrong_type_is_refused() -> TestResult {
             "field {position}"
         );
     }
-    for position in [9, 12] {
+    for position in [10, 13] {
         let altered = with_item(
             &canonical,
             position,

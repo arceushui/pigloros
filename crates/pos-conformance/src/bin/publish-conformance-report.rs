@@ -3,8 +3,8 @@
 //! ```text
 //! publish-conformance-report init <STORE>
 //! publish-conformance-report publish-report <STORE> --envelope F --subject F --profile F
-//!     --fixture-bundle F --evaluator F --limitations F --trust-policy F [--trust-policy F]...
-//!     --trust-snapshot F <PINS>
+//!     --fixture-bundle F --evaluator F --evaluator-release F --limitations F --trust-policy F
+//!     [--trust-policy F]... --trust-snapshot F <PINS>
 //! publish-conformance-report verify <STORE> --report-digest HEX <PINS>
 //!     [--trust-policy F... --trust-snapshot F]
 //! publish-conformance-report publish-governance <STORE> --history F [--record F]...
@@ -22,7 +22,8 @@
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1, ConformancePublisherV1, ConformanceTrustBundleV1,
     ConformanceTrustPinsV1, FilesystemPublicationStoreV1, GovernancePublicationV1,
-    PublicationOutcomeV1, RemovalRequestV1, ReportPublicationV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
+    PublicationOutcomeV1, RemovalRequestV1, ReportPublicationV1,
+    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, MAX_PUBLISHED_OBJECT_BYTES_V1,
 };
 use pos_conformance::{
     decode_hex_digest, hex_digest, parse_offline_valid_through_v1, ConformanceTrustAnchorV1,
@@ -92,6 +93,7 @@ fn run(arguments: &[OsString]) -> Outcome {
                 "profile",
                 "fixture-bundle",
                 "evaluator",
+                "evaluator-release",
                 "limitations",
                 "trust-policy",
                 "trust-snapshot",
@@ -127,6 +129,10 @@ fn publish_report(store: &Path, flags: &Flags) -> Outcome {
     let profile = flags.file("profile", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
     let fixture_bundle = flags.file("fixture-bundle", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
     let evaluator = flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
+    let evaluator_release = flags.file(
+        "evaluator-release",
+        MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+    )?;
     let limitations = flags.file("limitations", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
     let trust = TrustFiles::load(flags)?;
     let mut publisher = ConformancePublisherV1::new(open(store)?);
@@ -134,6 +140,7 @@ fn publish_report(store: &Path, flags: &Flags) -> Outcome {
         .with(|trust| {
             publisher.publish_report_v1(&ReportPublicationV1 {
                 envelope: &envelope,
+                evaluator_release: &evaluator_release,
                 artifacts: ReportAttestationArtifactsV1 {
                     subject_artifact: &subject,
                     profile_cpf1: &profile,

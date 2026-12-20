@@ -601,6 +601,7 @@ fn an_indexed_attestation_that_is_not_a_statement_cannot_be_withdrawn() -> TestR
         profile_digest: [2; 32],
         fixture_bundle_object: [3; 32],
         evaluator_object: [4; 32],
+        evaluator_release_object: [8; 32],
         limitations_object: [5; 32],
         trust_policy_objects: vec![[6; 32]],
         trust_snapshot_object: [7; 32],
