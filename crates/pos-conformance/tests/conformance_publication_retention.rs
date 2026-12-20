@@ -628,6 +628,39 @@ fn a_stored_retention_record_that_no_history_names_is_not_a_removal_authority() 
     Ok(())
 }
 
+fn candidate_promotion(profile: [u8; 32]) -> ConformancePromotionV1 {
+    let identity = ImplementationIdentityV1 {
+        implementation_id: "independent".to_owned(),
+        source_digest: [10; 32],
+        build_digest: [11; 32],
+        binary_digest: [12; 32],
+        public_contract_digest: [13; 32],
+        organization_id: None,
+    };
+    let mut promotion = ConformancePromotionV1 {
+        profile_digest: profile,
+        from_lifecycle: ProfileLifecycleV1::Draft,
+        to_lifecycle: ProfileLifecycleV1::Candidate,
+        first_reports: ConformancePromotionReportsV1 {
+            local_report_digest: [1; 32],
+            air_gapped_report_digest: [2; 32],
+        },
+        second_reports: ConformancePromotionReportsV1 {
+            local_report_digest: [3; 32],
+            air_gapped_report_digest: [4; 32],
+        },
+        first_implementation: identity.clone(),
+        second_implementation: identity,
+        shared_code_audit_digest: [8; 32],
+        waiver_conflict_snapshot_digest: [9; 32],
+        approver_ids: vec!["approver".to_owned()],
+        epoch: 1,
+        record_digest: [0; 32],
+    };
+    promotion.record_digest = promotion.computed_record_digest();
+    promotion
+}
+
 #[test]
 fn a_removed_fixture_bundle_or_profile_cannot_be_published_again() -> TestResult {
     let sandbox = Sandbox::new()?;
@@ -635,12 +668,19 @@ fn a_removed_fixture_bundle_or_profile_cannot_be_published_again() -> TestResult
     let inputs = Inputs::new()?;
     inputs.publish(&mut publisher)?;
     let profile = inputs.report.profile_digest;
-    let (retired_report, mut history) = retire(
+    let promotion = candidate_promotion(profile);
+    let retired_report = retention(ArtifactKind::Report, inputs.report.report_digest)?;
+    let mut history = ConformanceHistoryV1::new(profile)
+        .append(Kind::Promotion, promotion.record_digest)?
+        .append(Kind::Retention, retired_report.record_digest)?;
+    publish_records(
         &mut publisher,
         &inputs,
-        profile,
-        ArtifactKind::Report,
-        inputs.report.report_digest,
+        &history,
+        &[
+            &promotion.to_canonical_cbor()?,
+            &retired_report.to_canonical_cbor()?,
+        ],
     )?;
     publisher.remove_retired_v1(&request(&retired_report, profile, "2027-01-01", 2))?;
     let other = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])?;

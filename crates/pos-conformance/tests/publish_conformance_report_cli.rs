@@ -6,8 +6,9 @@ pub mod support;
 use pos_conformance::conformance_publication::ConformancePublicationErrorV1;
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactKindV1, ConformanceHistoryRecordKindV1 as Kind,
-    ConformanceHistoryV1, ConformanceRetentionV1, ConformanceWithdrawalReasonV1,
-    ConformanceWithdrawalV1,
+    ConformanceHistoryV1, ConformanceRetentionV1, ConformanceTrustAdmissionErrorV1,
+    ConformanceWithdrawalReasonV1, ConformanceWithdrawalV1, TrustPolicySnapshotV1,
+    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -495,13 +496,20 @@ fn an_input_file_is_refused_only_beyond_its_size_bound() -> TestResult {
         "refused: {}\n",
         ConformancePublicationErrorV1::InputTooLarge
     );
-    fs::write(cli.sandbox.path("snapshot.tps1"), vec![0_u8; 1024 * 1024])?;
+    let at_bound_bytes = vec![0_u8; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1];
+    fs::write(cli.sandbox.path("snapshot.tps1"), &at_bound_bytes)?;
+    let invalid_snapshot =
+        ConformancePublicationErrorV1::TrustBundle(ConformanceTrustAdmissionErrorV1::Snapshot(
+            TrustPolicySnapshotV1::from_canonical_cbor(&at_bound_bytes)
+                .err()
+                .ok_or("a zero-filled snapshot decoded")?,
+        ));
     let at_bound = cli.publish_report(&store)?;
     assert_eq!(at_bound.code, Some(1));
-    assert_ne!(at_bound.stderr, too_large);
+    assert_eq!(at_bound.stderr, format!("refused: {invalid_snapshot}\n"));
     fs::write(
         cli.sandbox.path("snapshot.tps1"),
-        vec![0_u8; 1024 * 1024 + 1],
+        vec![0_u8; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 + 1],
     )?;
     let beyond = cli.publish_report(&store)?;
     assert_eq!(beyond.code, Some(1));
