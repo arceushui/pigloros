@@ -54,7 +54,9 @@ an `NIA1` artifact. A non-executed case has no artifact and makes no claim. The 
 - **Local** starts a fresh subject process for each run under a host timeout.
 - **Replay** rebuilds projection state from recorded Events.
 - **Fork** runs the subject in a Fork cut at a Tick Boundary.
-- **Air-Gapped** currently returns `Unavailable`; it produces no execution artifact.
+- **Air-Gapped** returns `Unavailable` unless `with_air_gapped_runner` installs a
+  `NonInterferenceAirGappedRunnerV1`. The `pos-ni-air-gapped-driver` binary installs one that runs
+  each case as a Sandbox Provider attempt in the `non-interference-qemu` lane.
 
 The checked-in capture adapters cover the G-PUB, G-ARCHIVE, G-PLUG, G-OPS, and G-FORK cases. The
 G-OPS and G-FORK modules are Linux-only. The `NI-STATE-003` migration-only canary returns

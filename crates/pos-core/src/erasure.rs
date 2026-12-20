@@ -376,7 +376,9 @@ impl From<&crate::CoreError> for ErasureHostErrorV1 {
     fn from(error: &crate::CoreError) -> Self {
         match error {
             crate::CoreError::ErasureAccessFrozen => Self::AccessFrozen,
-            crate::CoreError::ErasureContainmentUnavailable => Self::RecoveryUnavailable,
+            crate::CoreError::ErasureContainmentUnavailable | crate::CoreError::StoreBusy => {
+                Self::RecoveryUnavailable
+            }
             crate::CoreError::ModeBindingStale => Self::ModeBindingStale,
             _ => Self::AdapterFailure,
         }

@@ -12,12 +12,14 @@ pub use consent_revocation::{
 };
 pub use consent_snapshot::ConsentSnapshotReadErrorV1;
 pub use pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1;
+pub use qualified_store::ErasureHostCloseErrorV1;
 #[cfg(target_os = "linux")]
 mod local_lifecycle;
 #[cfg(target_os = "linux")]
 mod local_owner;
 #[cfg(target_os = "linux")]
 mod local_projection;
+mod qualified_store;
 mod revision_fence;
 mod signed_range_read;
 mod subject_export_reads;
@@ -167,6 +169,7 @@ enum UnaffectedTopologyTransitionError {
     Erasure(ErasureErrorV1),
     RejectedAsAffected,
     UncertainPersistence,
+    NeverBegan,
     #[cfg(test)]
     RollbackFailed,
 }
@@ -228,6 +231,7 @@ trait ErasureHostStore:
     + fence_ready::ErasureFenceReadyPortV1
     + consent_snapshot::ConsentSnapshotPortV1
     + consent_revocation::ConsentRevocationJournalPortV1
+    + qualified_store::QualifiedStorePortV1
     + CounterfactualHostPortsV1
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
@@ -257,6 +261,7 @@ where
         + fence_ready::ErasureFenceReadyPortV1
         + consent_snapshot::ConsentSnapshotPortV1
         + consent_revocation::ConsentRevocationJournalPortV1
+        + qualified_store::QualifiedStorePortV1
         + CounterfactualHostPortsV1,
 {
     fn initialize_timeline_with_key_registry_for_host_transition_result_with_meta(
@@ -2025,6 +2030,13 @@ impl OwnedErasureStoreV1 {
         }
     }
 
+    fn close(self) -> Result<(), ErasureHostCloseErrorV1> {
+        match self {
+            Self::Standard(store) => store.close_store(),
+            Self::Gateway(store) => store.close_store(),
+        }
+    }
+
     fn gateway_store(&mut self) -> Result<&mut dyn ErasureGatewayHostStore, ErasureHostErrorV1> {
         match self {
             Self::Gateway(store) => Ok(store.as_mut()),
@@ -2113,6 +2125,8 @@ pub struct ErasureExecutionHostV1 {
     fail_inventory_publication: bool,
 }
 
+mod inventory_currency;
+
 impl ErasureExecutionHostV1 {
     /// Convert a legacy request-only ceiling into bounded recovery limits.
     ///
@@ -2178,10 +2192,14 @@ impl ErasureExecutionHostV1 {
 
     fn new_closed_store(mut store: OwnedErasureStoreV1) -> Result<Self, ErasureHostErrorV1> {
         let gate = Arc::new(ErasureContainmentGateV1::new_fail_closed());
-        store
+        if store
             .host_store()
             .bind_erasure_gate(Arc::clone(&gate))
-            .map_err(|_| ErasureHostErrorV1::AdapterFailure)?;
+            .is_err()
+        {
+            store.close().ok();
+            return Err(ErasureHostErrorV1::AdapterFailure);
+        }
         Ok(Self {
             store,
             gate,
@@ -2296,7 +2314,10 @@ impl ErasureExecutionHostV1 {
         host.world_replay_verifier = composition.world_replay_verifier();
         host.local_submission
             .clone_from(&composition.local_submission);
-        host.install_inventory_from_coordinator_with_limits(limits)?;
+        if let Err(error) = host.install_inventory_from_coordinator_with_limits(limits) {
+            host.close().ok();
+            return Err(error);
+        }
         Ok(host)
     }
 
@@ -2947,7 +2968,7 @@ impl ErasureExecutionHostV1 {
             .verified_inventory_with_limits(limits)
             .and_then(|inventory| self.verify_ready_inventory(inventory, limits))
         else {
-            self.poison();
+            self.poison_unless_busy();
             return Err(ErasureHostErrorV1::RecoveryUnavailable);
         };
         self.publish_inventory_with_limits(inventory, limits)
@@ -2971,6 +2992,15 @@ impl ErasureExecutionHostV1 {
         &mut self,
         limits: ErasureRecoveryLimitsV1,
     ) -> Result<ErasureReferenceV1, ErasureHostErrorV1> {
+        let inventory = self.read_coordinator_inventory(limits)?;
+        let mut query = SingleUseVerifiedInventoryQueryV1(Some(inventory));
+        self.install_inventory_with_limits(&mut query, limits)
+    }
+
+    fn read_coordinator_inventory(
+        &mut self,
+        limits: ErasureRecoveryLimitsV1,
+    ) -> Result<ErasureVerifiedInventoryV1, ErasureHostErrorV1> {
         let authority = self
             .authority
             .clone()
@@ -2978,16 +3008,12 @@ impl ErasureExecutionHostV1 {
         let coordinator = self
             .coordinator
             .ok_or(ErasureHostErrorV1::AuthorizationDenied)?;
-        let inventory = {
-            let port =
-                HostedCoordinatorPortV1::new(self.store.host_store(), authority.as_ref(), limits);
-            let mut state_machine = ErasureCoordinatorStateMachineV1::new(port, coordinator);
-            state_machine
-                .verified_inventory_with_limits(limits)
-                .map_err(map_erasure_error)?
-        };
-        let mut query = SingleUseVerifiedInventoryQueryV1(Some(inventory));
-        self.install_inventory_with_limits(&mut query, limits)
+        let port =
+            HostedCoordinatorPortV1::new(self.store.host_store(), authority.as_ref(), limits);
+        let mut state_machine = ErasureCoordinatorStateMachineV1::new(port, coordinator);
+        state_machine
+            .verified_inventory_with_limits(limits)
+            .map_err(map_erasure_error)
     }
 
     fn verify_current_inventory(
@@ -3020,10 +3046,15 @@ impl ErasureExecutionHostV1 {
 
     /// Borrow the mutation-capable sender for the installed generation.
     ///
+    /// A moved store baseline is re-installed first.
+    ///
     /// # Errors
-    /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed.
+    /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed without a
+    /// re-install to make, when the re-install or the baseline question is
+    /// refused as busy, and after a failure that poisoned the host. The call
+    /// whose re-install failed returns the error of that failure.
     pub fn command_sender(&mut self) -> Result<ErasureCommandSenderV1<'_>, ErasureHostErrorV1> {
-        let generation = self.ready_generation()?;
+        let generation = self.current_generation()?;
         Ok(ErasureCommandSenderV1 {
             host: self,
             generation,
@@ -3034,10 +3065,15 @@ impl ErasureExecutionHostV1 {
 
     /// Borrow the read-only sender for the installed generation.
     ///
+    /// A moved store baseline is re-installed first.
+    ///
     /// # Errors
-    /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed.
+    /// Returns [`ErasureHostErrorV1::RecoveryUnavailable`] while closed without a
+    /// re-install to make, when the re-install or the baseline question is
+    /// refused as busy, and after a failure that poisoned the host. The call
+    /// whose re-install failed returns the error of that failure.
     pub fn read_sender(&mut self) -> Result<ErasureReadSenderV1<'_>, ErasureHostErrorV1> {
-        let generation = self.ready_generation()?;
+        let generation = self.current_generation()?;
         Ok(ErasureReadSenderV1 {
             host: self,
             generation,
@@ -3328,7 +3364,7 @@ impl ErasureExecutionHostV1 {
                 *candidate_verification = CandidateInventoryVerificationV1::Verified;
                 candidate
             }
-            Err(error) => return Err(UnaffectedTopologyTransitionError::Erasure(error)),
+            Err(error) => return Err(self.verification_failure(error)),
         };
         current_inventory
             .validate_frozen_membership_successor(&candidate)
@@ -3344,14 +3380,7 @@ impl ErasureExecutionHostV1 {
         }
         let transition = match change(permit, self.store.host_store(), &candidate_timeline) {
             Ok(transition) => transition,
-            Err(error) if is_uncertain_persistence_error(&error) => {
-                return Err(UnaffectedTopologyTransitionError::UncertainPersistence);
-            }
-            Err(error) => {
-                return Err(UnaffectedTopologyTransitionError::Host(
-                    ErasureHostErrorV1::from(&error),
-                ));
-            }
+            Err(error) => return Err(change_failure(&error)),
         };
         if transition.timeline.meta != candidate_timeline.meta {
             return Err(UnaffectedTopologyTransitionError::UncertainPersistence);
@@ -3424,8 +3453,11 @@ impl ErasureExecutionHostV1 {
                     &mut candidate_verification,
                 ) {
                 Ok(result) => Ok(result),
-                Err(UnaffectedTopologyTransitionError::Host(error)) => {
-                    transition_failure = Some(UnaffectedTopologyTransitionError::Host(error));
+                Err(
+                    failure @ (UnaffectedTopologyTransitionError::Host(_)
+                    | UnaffectedTopologyTransitionError::NeverBegan),
+                ) => {
+                    transition_failure = Some(failure);
                     Err(ErasureErrorV1::ProvenanceMissing)
                 }
                 Err(UnaffectedTopologyTransitionError::Erasure(error)) => {
@@ -3466,9 +3498,10 @@ impl ErasureExecutionHostV1 {
                     }
                     Err(error)
                 }
-                Some(UnaffectedTopologyTransitionError::RejectedAsAffected) => {
-                    Err(ErasureHostErrorV1::Conflict)
-                }
+                Some(
+                    failure @ (UnaffectedTopologyTransitionError::RejectedAsAffected
+                    | UnaffectedTopologyTransitionError::NeverBegan),
+                ) => Err(definite_refusal(failure)),
                 Some(UnaffectedTopologyTransitionError::UncertainPersistence) => {
                     self.poison();
                     Err(ErasureHostErrorV1::AdapterFailure)
@@ -6379,7 +6412,9 @@ fn with_sender_protected_effect_fence<S: ProtectedEffectSender>(
 ) -> Result<(), ErasureHostErrorV1> {
     let generation = sender.generation();
     sender.host().ensure_generation(generation)?;
-    let interval = begin_protected_effect_interval(sender.host())?;
+    let interval = sender
+        .host()
+        .begin_current_protected_effect_interval(generation)?;
     let gate = Arc::clone(&sender.host().gate);
     let fence_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut fenced_effect = || effect(sender);
@@ -6409,15 +6444,34 @@ fn with_sender_protected_effect_fence<S: ProtectedEffectSender>(
     sender.host().ensure_generation(generation)
 }
 
-fn begin_protected_effect_interval(
-    host: &mut ErasureExecutionHostV1,
-) -> Result<ErasureProtectedEffectIntervalV1, ErasureHostErrorV1> {
-    match host.store.host_store().begin_protected_effect_interval() {
-        Ok(owns_interval) => Ok(owns_interval),
-        Err(error) => {
-            host.poison();
-            Err(map_erasure_error(error))
+impl ErasureExecutionHostV1 {
+    fn verification_failure(&mut self, error: ErasureErrorV1) -> UnaffectedTopologyTransitionError {
+        if self.store.host_store().take_store_busy() {
+            UnaffectedTopologyTransitionError::NeverBegan
+        } else {
+            UnaffectedTopologyTransitionError::Erasure(error)
         }
+    }
+}
+
+fn change_failure(error: &CoreError) -> UnaffectedTopologyTransitionError {
+    if matches!(error, CoreError::StoreBusy) {
+        UnaffectedTopologyTransitionError::NeverBegan
+    } else if is_uncertain_persistence_error(error) {
+        UnaffectedTopologyTransitionError::UncertainPersistence
+    } else {
+        UnaffectedTopologyTransitionError::Host(ErasureHostErrorV1::from(error))
+    }
+}
+
+const fn definite_refusal(failure: UnaffectedTopologyTransitionError) -> ErasureHostErrorV1 {
+    if matches!(
+        failure,
+        UnaffectedTopologyTransitionError::RejectedAsAffected
+    ) {
+        ErasureHostErrorV1::Conflict
+    } else {
+        ErasureHostErrorV1::RecoveryUnavailable
     }
 }
 
@@ -6535,6 +6589,7 @@ mod tests {
     };
 
     use pos_store::memory::MemoryStore;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
     use std::{cell::Cell, time::Duration};
     const fn reference(seed: u8) -> ErasureReferenceV1 {
         ErasureReferenceV1::from_digest([seed; 32])
@@ -7225,6 +7280,9 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FaultModeV1 {
+        StoreBusy,
+        CreateBusy,
+        CloseRetained,
         BeginProtectedEffect,
         FinishProtectedEffect,
         BindGate,
@@ -7270,9 +7328,41 @@ mod tests {
 
     type TimelineCreatedHookV1 = Arc<dyn Fn(TimelineId) + Send + Sync>;
 
+    /// What a second writer did to the store, as the host's store port reports it.
+    struct CurrencyControlV1 {
+        moved: AtomicBool,
+        probe: AtomicU8,
+        stale_begins: AtomicUsize,
+        fail_begin_after_stale: AtomicBool,
+        snapshots_until_refusal: AtomicUsize,
+        busy: AtomicBool,
+        add_timeline: AtomicBool,
+        second_writer_root: TimelineId,
+    }
+
+    impl Default for CurrencyControlV1 {
+        fn default() -> Self {
+            Self {
+                moved: AtomicBool::new(false),
+                probe: AtomicU8::new(PROBE_ANSWERS),
+                stale_begins: AtomicUsize::new(0),
+                fail_begin_after_stale: AtomicBool::new(false),
+                snapshots_until_refusal: AtomicUsize::new(usize::MAX),
+                busy: AtomicBool::new(false),
+                add_timeline: AtomicBool::new(false),
+                second_writer_root: TimelineId::new(),
+            }
+        }
+    }
+
+    const PROBE_ANSWERS: u8 = 0;
+    const PROBE_BUSY: u8 = 1;
+    const PROBE_QUARANTINED: u8 = 2;
+
     struct FaultStoreV1 {
         inner: MemoryStore,
         fault: FaultModeV1,
+        currency: Arc<CurrencyControlV1>,
         resolve_control: Arc<ResolveStateControlV1>,
         timeline_created_hook: Option<TimelineCreatedHookV1>,
         transition_lookup_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -7548,6 +7638,41 @@ mod tests {
     }
 
     impl FaultStoreV1 {
+        /// Refuse the snapshot the control says to refuse, and otherwise let a
+        /// snapshot absorb what the second writer did.
+        fn observe_second_writer(&self) -> Result<(), ErasureErrorV1> {
+            let remaining = &self.currency.snapshots_until_refusal;
+            if remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_err()
+            {
+                return Err(ErasureErrorV1::ProvenanceMissing);
+            }
+            self.currency.moved.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        /// Report the root the second writer added, once it did.
+        fn with_second_writer_root(
+            &self,
+            snapshot: ErasurePersistenceInventorySnapshotV1,
+            limits: ErasureRecoveryLimitsV1,
+        ) -> Result<ErasurePersistenceInventorySnapshotV1, ErasureErrorV1> {
+            if !self.currency.add_timeline.load(Ordering::SeqCst) {
+                return Ok(snapshot);
+            }
+            let mut topology = snapshot.topology().to_vec();
+            topology.push(self.currency.second_writer_root);
+            topology.sort_unstable();
+            ErasurePersistenceInventorySnapshotV1::new_with_limits(
+                snapshot.request_heads().to_vec(),
+                topology,
+                limits,
+            )
+        }
+
         fn counterfactual_outcome_is_unknown(&self) -> bool {
             self.fault == FaultModeV1::CounterfactualOutcomeUnknown
         }
@@ -7881,6 +8006,8 @@ mod tests {
         ) -> Result<Timeline, CoreError> {
             if self.fault == FaultModeV1::EventStore {
                 Err(CoreError::Storage("fault create".to_owned()))
+            } else if self.fault == FaultModeV1::CreateBusy {
+                Err(CoreError::StoreBusy)
             } else {
                 let timeline = self
                     .inner
@@ -8114,9 +8241,33 @@ mod tests {
         }
     }
 
+    impl super::qualified_store::QualifiedStorePortV1 for FaultStoreV1 {
+        fn inventory_baseline_moved(&self) -> Result<bool, ErasureHostErrorV1> {
+            match self.currency.probe.load(Ordering::SeqCst) {
+                PROBE_BUSY => Err(ErasureHostErrorV1::RecoveryUnavailable),
+                PROBE_QUARANTINED => Err(ErasureHostErrorV1::AdapterFailure),
+                _ => Ok(self.currency.moved.load(Ordering::SeqCst)),
+            }
+        }
+
+        fn take_store_busy(&self) -> bool {
+            self.fault == FaultModeV1::StoreBusy || self.currency.busy.load(Ordering::SeqCst)
+        }
+
+        fn close_store(self: Box<Self>) -> Result<(), super::ErasureHostCloseErrorV1> {
+            if self.fault == FaultModeV1::CloseRetained {
+                Err(super::ErasureHostCloseErrorV1::Retained)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
     impl super::consent_revocation::ConsentRevocationJournalPortV1 for FaultStoreV1 {
         #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-        fn consent_journal_store(&self) -> Option<&pos_store::sqlite::SqliteStore> {
+        fn consent_journal_store(
+            &self,
+        ) -> Option<&dyn super::consent_revocation::ConsentRevocationJournalStoreV1> {
             None
         }
     }
@@ -8286,7 +8437,21 @@ mod tests {
         fn begin_protected_effect_interval(
             &self,
         ) -> Result<ErasureProtectedEffectIntervalV1, ErasureErrorV1> {
-            if self.fault == FaultModeV1::BeginProtectedEffect {
+            if self
+                .currency
+                .stale_begins
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(ErasureErrorV1::StaleGeneration);
+            }
+            if matches!(
+                self.fault,
+                FaultModeV1::BeginProtectedEffect | FaultModeV1::StoreBusy
+            ) || self.currency.fail_begin_after_stale.load(Ordering::SeqCst)
+            {
                 Err(ErasureErrorV1::ReceiptCommitFailed)
             } else {
                 Ok(ErasureProtectedEffectIntervalV1::Unowned)
@@ -8321,8 +8486,10 @@ mod tests {
                     maximum_requests,
                 );
             }
-            let fail_after_recovery = matches!(self.fault, FaultModeV1::NonemptyInventory)
-                && self.inventory_snapshot_calls > 1;
+            let fail_after_recovery = matches!(
+                self.fault,
+                FaultModeV1::NonemptyInventory | FaultModeV1::StoreBusy
+            ) && self.inventory_snapshot_calls > 1;
             self.inventory_snapshot_calls += 1;
             if fail_after_recovery {
                 return Err(ErasureErrorV1::ProvenanceMissing);
@@ -8346,6 +8513,7 @@ mod tests {
             if self.fault == FaultModeV1::InventorySnapshot {
                 return Err(ErasureErrorV1::ProvenanceMissing);
             }
+            self.observe_second_writer()?;
             if self.fault == FaultModeV1::NonemptyRequestInventory {
                 return ErasurePersistenceInventorySnapshotV1::new_with_limits(
                     vec![(
@@ -8356,8 +8524,10 @@ mod tests {
                     limits,
                 );
             }
-            let fail_after_recovery = matches!(self.fault, FaultModeV1::NonemptyInventory)
-                && self.inventory_snapshot_calls > 1;
+            let fail_after_recovery = matches!(
+                self.fault,
+                FaultModeV1::NonemptyInventory | FaultModeV1::StoreBusy
+            ) && self.inventory_snapshot_calls > 1;
             self.inventory_snapshot_calls += 1;
             if fail_after_recovery {
                 return Err(ErasureErrorV1::ProvenanceMissing);
@@ -8370,7 +8540,7 @@ mod tests {
             {
                 Err(ErasureErrorV1::ProvenanceMissing)
             } else {
-                Ok(snapshot)
+                self.with_second_writer_root(snapshot, limits)
             }
         }
     }
@@ -10943,6 +11113,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod registry_delegation;
 
+    mod inventory_currency;
+
     type SnapshotReadV1 = Result<bool, ConsentSnapshotReadErrorV1<()>>;
 
     fn ignore_sleep(_: Duration) {}
@@ -11043,6 +11215,7 @@ mod tests {
             FaultStoreV1 {
                 inner: MemoryStore::new().without_erasure_gate(),
                 fault,
+                currency: Arc::default(),
                 resolve_control: Arc::clone(&resolve_control),
                 timeline_created_hook: None,
                 transition_lookup_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -14667,6 +14840,58 @@ mod tests {
                 Err(ErasureHostErrorV1::AdapterFailure)
             );
             assert_eq!(read_host.status(), ErasureHostStatusV1::Poisoned);
+        }
+    }
+
+    #[test]
+    fn a_protected_effect_refused_before_it_began_leaves_the_host_ready() {
+        let mut host = ErasureExecutionHostV1::recover_verified_empty(
+            Box::new(fault_store(FaultModeV1::StoreBusy)),
+            4,
+        )
+        .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
+        let refused = host.command_sender().and_then(|mut sender| {
+            sender.with_protected_effect_fence(
+                TimelineId::new(),
+                ErasureProtectedOperationV1::Read,
+                &mut |_| {},
+            )
+        });
+        assert_eq!(refused, Err(ErasureHostErrorV1::RecoveryUnavailable));
+        assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+    }
+
+    #[test]
+    fn a_topology_change_refused_before_it_began_leaves_the_host_ready() {
+        for fault in [FaultModeV1::StoreBusy, FaultModeV1::CreateBusy] {
+            let mut host =
+                ErasureExecutionHostV1::recover_verified_empty(Box::new(fault_store(fault)), 4)
+                    .unwrap_or_else(|error| {
+                        std::panic::resume_unwind(Box::new(format!("{error:?}")))
+                    });
+            let refused = host
+                .command_sender()
+                .and_then(|mut sender| sender.create_timeline("alpha"));
+            assert_eq!(refused.err(), Some(ErasureHostErrorV1::RecoveryUnavailable));
+            assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+        }
+    }
+
+    #[test]
+    fn closing_a_host_reports_whether_its_store_was_retained() {
+        for (fault, closed) in [
+            (FaultModeV1::Passthrough, Ok(())),
+            (
+                FaultModeV1::CloseRetained,
+                Err(ErasureHostCloseErrorV1::Retained),
+            ),
+        ] {
+            let host =
+                ErasureExecutionHostV1::recover_verified_empty(Box::new(fault_store(fault)), 4)
+                    .unwrap_or_else(|error| {
+                        std::panic::resume_unwind(Box::new(format!("{error:?}")))
+                    });
+            assert_eq!(host.close(), closed);
         }
     }
 
