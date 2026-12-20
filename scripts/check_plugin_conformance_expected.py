@@ -114,13 +114,13 @@ def profile_errors(root: Path) -> list[str]:
 
 
 def executed_row_case_errors(label: str, case: dict[str, object]) -> list[str]:
-    """The faults of one case of an executed non-interference row: only an L, R or F case may be
+    """The faults of one case of an executed non-interference row: only an L, A, R or F case may be
     executed, and then with a 64-hex expected result digest; every other case stays open."""
     faults = []
     if case.get("authority_result_digest") is not None:
         faults.append(f"{label}: authority_result_digest is not null")
     digest = case.get("expected_result_digest")
-    if case.get("executed") is True and case.get("mode") in ("L", "R", "F"):
+    if case.get("executed") is True and case.get("mode") in ("L", "A", "R", "F"):
         if not (isinstance(digest, str) and len(digest) == 64 and all(c in HEX for c in digest)):
             faults.append(f"{label}: expected_result_digest is not 64 lowercase hex digits")
         return faults
