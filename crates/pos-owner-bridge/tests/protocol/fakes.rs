@@ -1,5 +1,3 @@
-//! Contract tests for the shared types and the fakes other crates reuse.
-
 use std::time::{Duration, Instant};
 
 use pos_owner_bridge::ceremony::driver::CeremonyDriver;
@@ -114,8 +112,6 @@ fn aligning_a_clock_moves_its_origin_and_keeps_the_elapsed_time() {
 
 #[test]
 fn a_host_starts_every_run_at_the_t0_the_owner_thread_drew() -> TestResult {
-    // T0 comes from a clock with another origin, 1,000 seconds before this one's: the bounds of
-    // the ceremony must run from T0, not from where this clock happens to start.
     let clock = FakeClock::start();
     let t0 = clock
         .now()
@@ -161,7 +157,6 @@ fn the_fake_stepper_counts_its_steps_and_gives_up_at_its_limit() -> TestResult {
     let mut stepper = FakeStepper::new(rig.clock.clone());
     assert!(stepper.run(&mut driver, &mut rig.env()).is_ok());
     assert!(stepper.steps() > 0 && stepper.steps() < DEFAULT_STEP_LIMIT);
-    // A driver that already finished cannot be stepped again.
     assert_eq!(
         stepper.run(&mut driver, &mut rig.env()).err(),
         Some(BridgeError::Protocol(ProtocolCode::UnexpectedState))
@@ -297,8 +292,6 @@ fn base64url_matches_the_golden_challenge_and_the_signer_is_cached_and_validated
         signer.assertion_payload(id, &challenge, &wrong).boxed()?,
         first
     );
-    // A missing PRF is encoded the way the packaged page does it: as CBOR null, so the closed
-    // decoder refuses the payload and the bridge classifies it.
     let missing = ReplyShape { prf: None, ..shape };
     let absent = signer.assertion_payload(id, &challenge, &missing).boxed()?;
     assert!(decode_assertion_reply(&absent).is_err());

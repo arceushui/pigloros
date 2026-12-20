@@ -1,5 +1,3 @@
-//! Opening and durable writes count inside the existing readiness/budget window.
-
 use super::{create_plan, honest, new_driver, DriverRig, TestResult};
 use pos_owner_bridge::ceremony::driver::{Step, StepEnv};
 use pos_owner_bridge::ceremony::plan::Budget;
@@ -247,12 +245,10 @@ fn pending_open_and_navigation_return_control_and_preserve_early_load() -> TestR
         assert_eq!(rig.handle.pair_count(), 0);
         assert_eq!(rig.clock.now(), started);
     }
-    // Opening finishes once; navigation has started but its ID is still withheld.
     assert!(matches!(driver.step(&mut env), Step::Pending));
     let record = rig.store.records_now();
     assert_eq!(record.len(), 1);
     assert_eq!(rig.loopback.resets(), 1);
-    // DOMContentLoaded is already queued before navigate returns Ready.
     assert!(matches!(driver.step(&mut env), Step::Pending));
     assert!(matches!(driver.step(&mut env), Step::Pending));
     assert_eq!(rig.store.records_now(), record);
@@ -350,8 +346,6 @@ fn late_open_results_do_not_resurrect_a_cancelled_or_timed_out_driver() -> TestR
                     let result = FakeStepper::new(rig.clock.clone()).run(&mut driver, &mut env);
                     assert_eq!(result.err(), Some(BridgeError::Lifecycle(expected)));
                 }
-                // Supply a modeled late port result only after the caller has
-                // finished. Native handler custody is tested at the Windows seam.
                 surface.open_pending = 0;
                 rig.handle.set_faults(SurfaceFaults {
                     open: failed.then_some(BridgeError::Unavailable(

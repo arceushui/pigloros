@@ -1,15 +1,3 @@
-//! Reply consumption: A/B copies, header and payload checks, and verification (ADR-110 §5.6).
-//!
-//! The codec decoder and verifier report one `VerificationReason` per failure, and
-//! `BridgeError::from_verification_reason` maps each to its ADR-110 §11 code. A decode failure
-//! of the user handle or of a PRF field carries its reason too. An absent, unsupported or
-//! malformed required PRF is `Unavailable(PrfUnsupported)` (ADR-110 §1 and §7).
-//!
-//! Precedence: the decoder rejects a malformed PRF field before the verifier looks at anything
-//! else, so a reply with a bad PRF is `PrfUnsupported` even when its ceremony ID or signature
-//! would not have verified. A structural defect that comes earlier in the payload, or a
-//! non-canonical encoding of the PRF item itself, still reports its own protocol error.
-
 use pos_owner_bridge_codec::{
     decode_assertion_reply, decode_attestation_reply, verify_assertion_reply,
     verify_attestation_reply, AssertionReplyV1, AssertionVerificationContext, AttestationReplyV1,
@@ -24,8 +12,6 @@ use crate::{BridgeError, OwnerWebSurface, ProtocolCode, RejectedCode, ReplyImage
 
 const HEADER: usize = CONTROL_HEADER_BYTES;
 
-/// Copy the full reply capacity and require the state word to still be `CONSUMING`.
-///
 /// # Errors
 ///
 /// Returns the surface failure, or `Protocol(CopyMismatch)` when the state changed.
@@ -46,9 +32,6 @@ fn same_range(initial: &[u8; HEADER], header: &[u8; HEADER], from: usize, to: us
     initial.get(from..to) == header.get(from..to)
 }
 
-/// Check every reply-header byte except `payload_len` and `state` against the initialised
-/// header, then bound `payload_len`. Returns the payload length.
-///
 /// # Errors
 ///
 /// Returns `CeremonyIdMismatch`, `GenerationMismatch`, `KindMismatch`, `HeaderTampered` or
@@ -135,11 +118,9 @@ fn assertion_from(
     })
 }
 
-/// Decode, check and verify the payload held in copy A, writing the PRF into `prf`.
-///
 /// # Errors
 ///
-/// Returns the decode failure, or the verification failure, as its ADR-110 §11 error.
+/// Returns the decode failure or the verification failure.
 pub(super) fn parse_and_verify(
     plan: &CeremonyPlan,
     payload: &[u8],

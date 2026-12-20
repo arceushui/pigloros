@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! E16 replacement in an already admitted test directory.
 
 use std::io;
 
@@ -9,19 +8,6 @@ use super::{SubjectEncryptorLock, LEDGER_NAME, MAX_LEDGER_BYTES, TEMPORARY_NAME}
 use crate::{BridgeError, UnavailableCode};
 
 impl SubjectEncryptorLock {
-    /// Durably replace the existing ledger's bytes in the held test directory.
-    ///
-    /// The caller must supply canonical SNL1 and separately establish registry,
-    /// root and store identity. This is bounded byte storage, not validation,
-    /// initialization or nonce reservation. A missing ledger is never created.
-    ///
-    /// Both the old file and the exclusive temporary file receive the strict
-    /// E16 file checks and nonblocking locks. The temporary is written and
-    /// synchronized, both names are rechecked, then rename and directory sync
-    /// complete the replacement. Success is returned only after directory sync.
-    /// The global guard remains held on failure. Directory anchoring does not
-    /// prevent replacement of the directory or prove global exclusivity.
-    ///
     /// # Errors
     /// Returns `Unavailable(InterfaceUnavailable)` on input above 1 MiB, missing
     /// or unsafe state, contention, or any I/O failure. An error may follow

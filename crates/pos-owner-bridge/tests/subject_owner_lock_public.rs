@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-091 subject-owner session/inventory locks through the public encryptor lock.
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -60,7 +59,6 @@ fn the_exclusive_lock_refuses_every_other_holder_and_refusals_leave_no_hold() ->
         Some(UNAVAILABLE)
     );
     drop(exclusive);
-    // Neither refusal left a shared or exclusive hold behind.
     drop(lock.try_lock_subject_owner_exclusive(OWNER)?);
     let shared = lock.try_lock_subject_owner_shared(OWNER)?;
     drop(shared);

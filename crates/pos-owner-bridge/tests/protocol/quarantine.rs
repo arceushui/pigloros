@@ -1,5 +1,3 @@
-//! Restart check and recovery of stale cleanup records (ADR-110 §16).
-
 use std::time::Duration;
 
 use pos_owner_bridge::fake::clock::FakeRandom;
@@ -34,7 +32,6 @@ fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
     Rig::new(honest(0), FakeRandom::seeded(3))
 }
 
-/// Run a restart check to its end: start it, then poll at each wake the way a host timer would.
 fn restart(rig: &mut Rig, probe: &mut FakeProbe) -> Result<usize, BridgeError> {
     let first = rig.bridge.start_restart_check(&mut rig.store, probe)?;
     restart_rest(rig, probe, first)
@@ -80,7 +77,6 @@ fn a_present_process_is_probed_every_second_until_it_exits() -> TestResult {
         rig.bridge.status(),
         BridgeStatus::Quarantined(QuarantineCode::StaleProcessPresent)
     );
-    // Polling before the wake neither probes nor changes the wake.
     assert_eq!(
         rig.bridge.poll_restart_check(&mut rig.store, &mut probe)?,
         first
@@ -94,7 +90,6 @@ fn a_present_process_is_probed_every_second_until_it_exits() -> TestResult {
     Ok(())
 }
 
-/// Continue a restart check that already has a first `progress`.
 fn restart_rest(
     rig: &mut Rig,
     probe: &mut FakeProbe,
@@ -125,7 +120,6 @@ fn a_process_that_stays_present_leaves_the_surface_quarantined() -> TestResult {
             wake: rig.clock.now() + interval
         })
     );
-    // Use the contract's fixed repeat count as the independent termination oracle.
     for _ in 1..30 {
         rig.clock.advance(interval);
         assert_eq!(
@@ -141,7 +135,6 @@ fn a_process_that_stays_present_leaves_the_surface_quarantined() -> TestResult {
         outcome,
         Err(BridgeError::Quarantine(QuarantineCode::StaleProcessPresent))
     );
-    // One probe at start and thirty repeats, one second apart.
     assert_eq!(probe.calls(), 31);
     assert_eq!(rig.clock.elapsed(), Duration::from_secs(30));
     assert_eq!(
@@ -149,7 +142,6 @@ fn a_process_that_stays_present_leaves_the_surface_quarantined() -> TestResult {
         BridgeStatus::Quarantined(QuarantineCode::StaleProcessPresent)
     );
     assert_eq!(rig.store.records_now(), [bytes]);
-    // The check has ended: nothing is pending any more, and the status still refuses.
     assert_eq!(
         rig.bridge.poll_restart_check(&mut rig.store, &mut probe),
         Err(BridgeError::Quarantine(QuarantineCode::StaleProcessPresent))
@@ -208,7 +200,6 @@ fn an_undecodable_record_fails_closed_and_stays_in_the_store() -> TestResult {
         rig.bridge.status(),
         BridgeStatus::Quarantined(QuarantineCode::StaleProcessPresent)
     );
-    // Nothing is probed or removed before every record is known to be trustworthy.
     assert_eq!(rig.store.records_now(), [vec![0xff, 0x00], bytes]);
     assert!(rig.store.removed_folders().is_empty());
     assert_eq!(probe.calls(), 0);
@@ -257,7 +248,6 @@ fn a_ceremony_quarantine_or_latch_is_not_a_restart_check_failure() -> TestResult
     let quarantine = BridgeError::Quarantine(QuarantineCode::CleanupTimeout);
     assert_eq!(held.bridge.enroll(&context(), &mut port), Err(quarantine));
     let mut probe = FakeProbe::new(Vec::new());
-    // The status refuses ceremonies, but no restart check failed: the poll has nothing to report.
     assert_eq!(
         held.bridge.poll_restart_check(&mut held.store, &mut probe),
         Ok(RestartProgress::Done { deferred: 0 })
@@ -347,7 +337,6 @@ fn a_folder_that_a_record_names_is_left_to_its_record() -> TestResult {
     assert!(matches!(first, RestartProgress::Waiting { .. }));
     assert_eq!(rig.store.folders_now(), std::slice::from_ref(&name));
     assert!(rig.store.removed_folders().is_empty());
-    // Once the process is gone, the record removes its folder exactly once.
     let mut probe = FakeProbe::new(vec![ProbeResult::Absent]);
     assert_eq!(restart(&mut rig, &mut probe), Ok(0));
     assert_eq!(rig.store.removed_folders(), [name]);

@@ -1,6 +1,3 @@
-//! Reply consumption: decoding failures are classified, and a required PRF that is absent or
-//! malformed fails closed as `Unavailable(PrfUnsupported)` (ADR-110 §1 and §7).
-
 use pos_owner_bridge_codec::{
     encode_assertion_reply, encode_attestation_reply, AssertionReplyV1, AttestationReplyV1,
     CeremonyId, CeremonyKind, CoseEs256PublicKey, OwnerBridgeCodecError, OwnerUserHandle,
@@ -17,9 +14,6 @@ use crate::{BridgeError, MonotonicClock, ProtocolCode, RejectedCode, Unavailable
 
 type TestResult = Result<(), String>;
 
-/// The independently generated `assertion_reply_without_prf` vector of
-/// `scripts/owner_bridge_vectors.py`: an assertion reply the way the packaged page encodes an
-/// absent PRF result, with CBOR `null` where the closed decoder wants 32 bytes.
 const ASSET_SHAPED_WITHOUT_PRF: &str = concat!(
     "8a44574153310150000102030405060708090a0b0c0d0e0f428081427b7d582500",
     "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021",
