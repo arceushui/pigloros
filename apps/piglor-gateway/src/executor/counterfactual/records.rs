@@ -753,6 +753,17 @@ impl Record for ClaimRecordV1 {
 
 payload_methods!(ClaimRecordV1);
 
+const REPLAY_CLAIM_MAGIC: &str = "RRQ1";
+
+/// Whether `payload` is an array whose first field is the Replay claim magic.
+#[must_use]
+pub fn is_replay_claim(payload: &[u8]) -> bool {
+    let mut reader = Reader::new(payload);
+    reader.head(4);
+    let magic = reader.text();
+    reader.ok && magic == REPLAY_CLAIM_MAGIC
+}
+
 /// One requested Intervention of a canonical request array.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterventionRequestV1 {
