@@ -269,6 +269,8 @@ fn store_command(
     args: &[String],
     credential_directory: Option<&Path>,
 ) -> Option<Result<(), RunError>> {
+    #[cfg(not(all(target_os = "linux", feature = "test-support")))]
+    drop(credential_directory);
     match args.get(1).map(String::as_str) {
         Some("migrate-mode") => Some(migrate_mode(&args[2..])),
         #[cfg(all(target_os = "linux", feature = "test-support"))]

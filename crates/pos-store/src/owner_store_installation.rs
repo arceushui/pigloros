@@ -266,6 +266,7 @@ mod tests {
             .tempdir()?;
         let mut header = [0_u8; 100];
         header[..16].copy_from_slice(SQLITE_MAGIC);
+        header[16] = 0x10;
         header[18] = 2;
         header[19] = 2;
         let main = directory.path().join("main.db");
