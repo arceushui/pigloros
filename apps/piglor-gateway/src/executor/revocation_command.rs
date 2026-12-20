@@ -237,6 +237,10 @@ impl ConsentRevocationPortV1 for UnsharedPort<'_> {
 
     fn settle_reservation(&mut self, _settlement: ConsentReservationV1) {}
 
+    fn catch_up_journal_timelines(&mut self) -> Result<(), Refusal> {
+        Ok(())
+    }
+
     fn verify_journal(&mut self) -> Result<(), Refusal> {
         Ok(())
     }

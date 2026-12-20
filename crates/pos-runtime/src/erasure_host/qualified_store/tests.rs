@@ -81,6 +81,10 @@ fn plant_lease_generation(path: &Path) -> TestResult {
     Ok(())
 }
 
+fn planted_timeline() -> TimelineId {
+    TimelineId::from_ulid(ulid::Ulid::from_bytes([0x5a; 16]))
+}
+
 fn insert_pending_row(path: &Path) -> TestResult {
     rusqlite::Connection::open(path)?.execute(
         "INSERT INTO consent_revocation_journal
@@ -88,7 +92,7 @@ fn insert_pending_row(path: &Path) -> TestResult {
           grant_seq, requested_fence, binding_digest, state)
          VALUES (1, zeroblob(16), 1, ?1, ?2, ?3, 1, 2, zeroblob(32), 1)",
         rusqlite::params![
-            TimelineId::new().to_string(),
+            planted_timeline().to_string(),
             EntityId::new().to_string(),
             EntityId::new().to_string()
         ],
@@ -440,6 +444,30 @@ fn the_journal_port_restamps_a_pending_row_and_fences_a_stale_generation() -> Te
         &mut no_sleep,
     )?;
     assert_eq!(restamped.map(|(_, _, fence)| fence), Some(2));
+    view.close().map_err(|_| "close")?;
+    Ok(())
+}
+
+#[test]
+fn the_journal_port_lists_the_row_timelines_and_fences_a_stale_generation() -> TestResult {
+    let fixture = Fixture::with_pending_row()?;
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("a leased composition carries a generation")?;
+    let later = ConsentLeaseGenerationV1::new(generation.get() + 1).ok_or("generation")?;
+    assert!(
+        ConsentRevocationJournalStoreV1::consent_revocation_journal_timelines(
+            &view,
+            later,
+            &mut no_sleep
+        )
+        .is_err()
+    );
+    let listed = ConsentRevocationJournalStoreV1::consent_revocation_journal_timelines(
+        &view,
+        generation,
+        &mut no_sleep,
+    )?;
+    assert_eq!(listed, vec![planted_timeline()]);
     view.close().map_err(|_| "close")?;
     Ok(())
 }

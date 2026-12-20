@@ -214,6 +214,14 @@ impl ConsentRevocationJournalStoreV1 for QualifiedHostStoreV1 {
     ) -> Result<(), Refusal> {
         Self::verify_consent_revocation_journal(self, generation, sleep)
     }
+
+    fn consent_revocation_journal_timelines(
+        &self,
+        generation: ConsentLeaseGenerationV1,
+        sleep: &mut dyn FnMut(Duration),
+    ) -> Result<Vec<TimelineId>, Refusal> {
+        Self::consent_revocation_journal_timelines(self, generation, sleep)
+    }
 }
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
