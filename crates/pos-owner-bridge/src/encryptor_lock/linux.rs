@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Linux E16 primitives under the test/test-support boundary until E15 activation.
 
 use std::path::Path;
 
@@ -29,14 +28,6 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC);
 
-/// A non-cloneable descriptor holding a nonblocking lock in a test directory.
-///
-/// Retain this value for the owner-process lifetime, including quarantine and
-/// recovery. Dropping it closes the descriptor. The lock file is never unlinked.
-/// This primitive creates no owner adapter, store binding or nonce reservation.
-/// It owns the process-local ADR-091 subject-owner locks, so they are always
-/// taken after it and released before it. The remaining ADR-097 activation
-/// gates still apply.
 #[derive(Debug)]
 #[must_use = "retain the encryptor lock for the owner-process lifetime"]
 pub struct SubjectEncryptorLock {
@@ -46,18 +37,6 @@ pub struct SubjectEncryptorLock {
 }
 
 impl SubjectEncryptorLock {
-    /// Acquire the test-directory lock without waiting for another holder.
-    ///
-    /// E15 requires this explicit directory; no `XDG_STATE_HOME` or `HOME` is
-    /// read and no production per-user location is selected. The absolute test
-    /// directory must exist. Its symlinks may be followed, but the appended
-    /// `pigloros` leaf and lock file are opened without following symlinks.
-    /// The leaf must be owned by the effective UID with exactly mode 0700; the
-    /// lock must be a singly linked regular file with the same owner and 0600.
-    /// NFS is refused. Other filesystems receive no durability qualification.
-    /// After locking, a safe orphan in the reserved ledger staging slot is
-    /// removed and its directory synchronized. An unsafe or busy slot is refused.
-    ///
     /// # Errors
     /// Returns the closed `Unavailable(InterfaceUnavailable)` on invalid paths,
     /// ownership, modes, links, filesystem, contention, changed path identity,
@@ -66,19 +45,6 @@ impl SubjectEncryptorLock {
         Self::acquire_beneath(test_directory, &[])
     }
 
-    /// Acquire the lock in the XDG fallback directory `<home>/.local/state/pigloros`.
-    ///
-    /// `home` must be an existing absolute directory; its own symlinks are
-    /// followed as same-user authority. `.local`, `state` and the `pigloros`
-    /// leaf are each opened with `O_NOFOLLOW`, one component at a time, and a
-    /// missing component is created with mode 0700. A symlink at any of the
-    /// three is refused. The leaf and lock checks of [`Self::acquire`] apply.
-    /// The parents `.local` and `state` are only checked not to be symlinks
-    /// and to be directories; their owner and mode are not validated, only the
-    /// leaf's. Creation honours the process umask, so a mask that clears any
-    /// owner bit makes the created leaf fail the exact-0700 check and the
-    /// call fails closed.
-    ///
     /// # Errors
     /// Returns the closed `Unavailable(InterfaceUnavailable)` on the failures
     /// listed for [`Self::acquire`] and on a symlinked or non-directory

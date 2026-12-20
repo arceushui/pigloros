@@ -1,5 +1,3 @@
-//! `OwnerBridge` (ADR-110 §10): enroll with D2 confirmation, unlock, status and quarantine.
-
 mod restart;
 
 use std::time::Instant;
@@ -22,12 +20,8 @@ use crate::{
     UnlockPort,
 };
 
-/// The failure when the slots are not in the bridge's hands: a host dropped the driver.
 const SLOTS_HELD: BridgeError = BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable);
 
-/// Bridge construction options.
-///
-/// The ceremony generation starts at the ADR-110 §6 value of 1; only tests can start it elsewhere.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BridgeConfig {
     start_generation: u32,
@@ -35,7 +29,6 @@ pub struct BridgeConfig {
 }
 
 impl BridgeConfig {
-    /// Options for a bridge whose unlock ceremonies are owned by `owner_window`.
     #[must_use]
     pub const fn new(owner_window: Option<u64>) -> Self {
         Self {
@@ -44,7 +37,6 @@ impl BridgeConfig {
         }
     }
 
-    /// Start the per-process generation at `generation`, so tests can reach its limit.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub const fn with_start_generation(self, generation: u32) -> Self {
@@ -56,33 +48,17 @@ impl BridgeConfig {
 }
 
 impl Default for BridgeConfig {
-    /// No owner window, and the generation starting at 1.
     fn default() -> Self {
         Self::new(None)
     }
 }
 
-/// The progress of a restart check (ADR-110 §16).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RestartProgress {
-    /// Every recorded process is gone.
-    Done {
-        /// Records of absent processes whose folder or record could not be removed yet.
-        deferred: usize,
-    },
-    /// A recorded process is still present: poll again at `wake`.
-    Waiting {
-        /// When the next probe is due.
-        wake: Instant,
-    },
+    Done { deferred: usize },
+    Waiting { wake: Instant },
 }
 
-/// The owner bridge: draws each ceremony's randomness on the owner thread, hands the driver to
-/// the host that owns the surface, and runs the enrollment and unlock flows around the result.
-///
-/// ADR-110 §10 writes this type as generic over the surface. ADR §1a and §6 put the surface and
-/// the driver on the host's surface thread, so the bridge here is generic over the
-/// [`CeremonyHost`] that owns them instead.
 pub struct OwnerBridge<H: CeremonyHost, R: SecureRandom, C: MonotonicClock> {
     host: H,
     random: R,
@@ -97,7 +73,6 @@ pub struct OwnerBridge<H: CeremonyHost, R: SecureRandom, C: MonotonicClock> {
     restart_failure: Option<BridgeError>,
 }
 
-/// An enrollment failure and the candidate that still needs `abandon`.
 struct EnrollFailure<C> {
     error: BridgeError,
     candidate: Option<C>,
@@ -112,7 +87,6 @@ impl<C> From<BridgeError> for EnrollFailure<C> {
     }
 }
 
-/// The fixed inputs of one Create ceremony that later steps reuse.
 struct CreatedCredential {
     registration: Registration,
     user_handle: OwnerUserHandle,
@@ -141,7 +115,6 @@ fn stored_from_registration(
 }
 
 impl<H: CeremonyHost, R: SecureRandom, C: MonotonicClock> OwnerBridge<H, R, C> {
-    /// Allocate the bridge and its preallocated ceremony buffers.
     #[must_use]
     pub fn new(host: H, random: R, clock: C, config: BridgeConfig) -> Self {
         Self {
@@ -159,22 +132,17 @@ impl<H: CeremonyHost, R: SecureRandom, C: MonotonicClock> OwnerBridge<H, R, C> {
         }
     }
 
-    /// The current status.
     #[must_use]
     pub const fn status(&self) -> BridgeStatus {
         self.status
     }
 
-    /// Whether the request image and both PRF slots are zero; `true` while a quarantined driver
-    /// holds the slots.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn secret_slots_clear(&self) -> bool {
         self.slots.as_deref().is_none_or(Slots::secrets_clear)
     }
 
-    /// Poll the quarantined ceremonies for their browser exit; the status clears once the last
-    /// quarantined driver the host holds has finished its cleanup.
     pub fn poll_quarantine(&mut self) -> BridgeStatus {
         if self.quarantined {
             let polled = self.host.poll_quarantine();
@@ -191,22 +159,12 @@ impl<H: CeremonyHost, R: SecureRandom, C: MonotonicClock> OwnerBridge<H, R, C> {
         self.status
     }
 
-    /// Probe stale cleanup records at process start (ADR-110 §16): the first pass.
-    ///
-    /// While a recorded browser process is still present the status is
-    /// `Quarantined(StaleProcessPresent)` and the result is `Waiting`: the host calls
-    /// [`OwnerBridge::poll_restart_check`] at the instant it names, once a second for 30 s. The
-    /// portable core never sleeps.
-    ///
-    /// It must run before any ceremony: its orphan-folder sweep would remove the folder of a live
-    /// ceremony. A bridge that ever started a ceremony refuses it.
-    ///
     /// # Errors
     ///
     /// Returns `Unavailable(InterfaceUnavailable)` when a ceremony was ever started or the store
     /// cannot list its records or a probe is indeterminate. Returns `Quarantine(StaleProcessPresent)`
     /// when a record cannot be decoded, does not name its ceremony ID's derived folder, or repeats
-    /// another record's folder (ADR-125). A failed check holds the bridge in that status until a
+    /// another record's folder. A failed check holds the bridge in that status until a
     /// fresh check succeeds; unproven records/folders remain stored.
     pub fn start_restart_check(
         &mut self,
@@ -223,18 +181,12 @@ impl<H: CeremonyHost, R: SecureRandom, C: MonotonicClock> OwnerBridge<H, R, C> {
         self.settle_restart(outcome)
     }
 
-    /// Probe again if the next probe is due; call it at the instant [`RestartProgress::Waiting`]
-    /// named. Without a pending check it reports `Done` with nothing deferred, unless the last
-    /// restart check ended in a failure: then it returns that failure again. A ceremony's
-    /// quarantine or a latched `Unavailable` status is not a restart-check failure and is not
-    /// reported here; [`OwnerBridge::status`] is authoritative.
-    ///
     /// # Errors
     ///
     /// Returns `Quarantine(StaleProcessPresent)` once a recorded process is still present after
     /// 30 repeats; the surface then stays quarantined, and so does every later poll until a new
     /// check succeeds. An indeterminate probe returns `Unavailable(InterfaceUnavailable)` and
-    /// similarly latches that failure without processing any later entries (ADR-125).
+    /// similarly latches that failure without processing any later entries.
     pub fn poll_restart_check(
         &mut self,
         store: &mut dyn CleanupStore,
@@ -285,18 +237,12 @@ impl<H: CeremonyHost, R: SecureRandom, C: MonotonicClock> OwnerBridge<H, R, C> {
         self.status = BridgeStatus::after(result.as_ref().err().copied());
     }
 
-    /// Zero the slots the bridge holds. While a driver holds them, or a host dropped it, there is
-    /// nothing to wipe and nothing is allocated.
     fn wipe_slots(&mut self) {
         if let Some(slots) = self.slots.as_deref_mut() {
             slots.wipe_all();
         }
     }
 
-    /// Run `operation` on the slots the bridge holds. They are absent while a quarantined driver
-    /// holds them, or when a host broke its contract and dropped the driver without a quarantine;
-    /// `begin` admits the second case, and the bridge then fails each call with `SLOTS_HELD`
-    /// rather than allocate new slots (ADR-110 §5.6 allocates once, at construction).
     fn with_slots<T>(&mut self, operation: impl FnOnce(&mut Slots) -> T) -> Result<T, BridgeError> {
         self.slots.as_deref_mut().map(operation).ok_or(SLOTS_HELD)
     }
@@ -392,9 +338,6 @@ impl<H: CeremonyHost, R: SecureRandom, C: MonotonicClock> OwnerBridge<H, R, C> {
         self.run_ceremony(plan).and_then(Verified::into_assertion)
     }
 
-    /// Run enrollment E1 to E5 (ADR-110 §8). A failure after `seal_candidate` returned a candidate
-    /// and before `commit` calls `abandon` once; no other failure does.
-    ///
     /// # Errors
     ///
     /// Returns the ceremony, verification, budget or owner-port failure that ended enrollment.
@@ -521,8 +464,6 @@ impl<H: CeremonyHost, R: SecureRandom, C: MonotonicClock> OwnerBridge<H, R, C> {
         }
     }
 
-    /// Unlock with a Get ceremony, then open, persist and release (ADR-110 §8).
-    ///
     /// # Errors
     ///
     /// Returns the ceremony, verification or owner-port failure; a failed binding update
@@ -572,7 +513,6 @@ impl<H: CeremonyHost, R: SecureRandom, C: MonotonicClock> OwnerBridge<H, R, C> {
     }
 }
 
-/// Everything E4 and E5 reuse from E1 and E2.
 struct EnrollmentRun<'a> {
     context: &'a EnrollmentContext,
     created: CreatedCredential,
@@ -580,7 +520,6 @@ struct EnrollmentRun<'a> {
     budget: Budget,
 }
 
-/// What `draw_plan` needs to know about the ceremony it plans.
 struct PlanRequest {
     kind: CeremonyKind,
     stored: Option<StoredGet>,

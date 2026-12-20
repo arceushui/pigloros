@@ -1,5 +1,3 @@
-//! Unlock: Get ceremony, wait for exit, open, persist the binding update, then release.
-
 use super::{
     bytes32, eligible, expected_prf, honest, unlock_binding as binding, Call, FakeUnlock, Hook,
     Moment, Rig, TestResult,
@@ -98,7 +96,6 @@ fn an_illegal_observation_after_verification_discards_the_result_and_calls_no_po
         outcome.err(),
         Some(BridgeError::Protocol(ProtocolCode::UnexpectedState))
     );
-    // The reply was consumed and its copies compared before the illegal word appeared.
     let log = rig.surface.log();
     assert!(log
         .iter()

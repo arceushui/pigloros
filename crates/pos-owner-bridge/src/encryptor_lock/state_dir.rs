@@ -1,24 +1,12 @@
-//! Pure resolver for the owner state directory.
-//!
-//! Implements the ADR-110 E16 base directory (used by E20 LC1 step 3) and the
-//! XDG Base Directory Specification `XDG_STATE_HOME` default. The resolver maps
-//! two environment values to a path. It reads no environment, touches no
-//! filesystem and constructs nothing, so it is not an activation surface
-//! (ADR-110 E15). The result is only a path: the `.local` and `state`
-//! components are opened separately later (E16).
-
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-/// The environment variable that supplied a rejected value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StateDirVariable {
-    /// `XDG_STATE_HOME`.
     XdgStateHome,
-    /// `HOME`.
     Home,
 }
 
@@ -31,25 +19,14 @@ impl fmt::Display for StateDirVariable {
     }
 }
 
-/// Why no owner state directory could be resolved.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum StateDirError {
-    /// Neither a non-empty `XDG_STATE_HOME` nor `HOME` is set.
     #[error("neither a non-empty XDG_STATE_HOME nor HOME is set")]
     Unset,
-    /// The selected variable is not an absolute path (an empty `HOME` counts).
     #[error("{0} is not an absolute path")]
     NotAbsolute(StateDirVariable),
 }
 
-/// Resolve the owner state directory from the two environment values.
-///
-/// `XDG_STATE_HOME` selects `<value>/pigloros`; otherwise `HOME` selects
-/// `<value>/.local/state/pigloros`. A set but empty `XDG_STATE_HOME` counts as
-/// unset. A relative one fails closed without falling back (ADR-110 E16,
-/// stricter than the XDG rule). The value is joined unchanged, with no
-/// canonicalisation.
-///
 /// # Errors
 /// `Unset` when neither a non-empty `XDG_STATE_HOME` nor `HOME` is given;
 /// `NotAbsolute` when the selected value is relative or `HOME` is empty.

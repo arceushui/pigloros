@@ -1,6 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Deletion interruption points, the pre-unlink identity recheck and the
-//! confirmed absence.
 
 use std::fs;
 use std::io;
@@ -25,7 +23,6 @@ const STAGES: [DeletionStage; 3] = [
     DeletionStage::DirectorySynced,
 ];
 
-/// A held lock with an admitted, empty `subject-keys.v1`, and its path.
 fn admitted() -> Result<(Sandbox, SubjectEncryptorLock, PathBuf), Box<dyn std::error::Error>> {
     let root = Sandbox::new()?;
     let lock = SubjectEncryptorLock::acquire(&root.0)?;
@@ -84,7 +81,6 @@ fn every_interruption_leaves_a_state_that_a_repeated_deletion_completes() -> Tes
             delete_observing(&lock, &owner, &name, fail_at(stop)),
             Err(UNAVAILABLE)
         );
-        // Every check precedes the first unlink.
         let untouched = stop == DeletionStage::Checked;
         assert_eq!(canonical.exists(), untouched, "{stop:?}");
         assert_eq!(temporary.exists(), untouched, "{stop:?}");

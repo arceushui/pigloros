@@ -1,21 +1,3 @@
-//! The loopback asset listener (ADR-110 §4): exclusive loopback sockets serving one digest-pinned
-//! document with bounded concurrency, a first-byte timeout, and a served-exactly-once ledger.
-//!
-//! # Accepted residual risk
-//!
-//! At most three connections are served at once and the rest wait in the kernel backlog. A local
-//! process that holds three connections open, or keeps reconnecting, can therefore delay the
-//! owner page's own request for as long as it does so, until each held connection reaches its
-//! first-byte (1 s), header (2 s) or write-idle (30 s) deadline. The ceremony's 15 s readiness
-//! bound turns a delay that long into `Lifecycle(ReadinessTimeout)`, which the user may retry.
-//! The attack cannot make the host accept a wrong document, because only the pinned bytes are
-//! ever served and the served-once ledger counts completed responses; it can only deny service.
-//!
-//! A response still in flight from the previous navigation can raise the next navigation's
-//! served count after the ledger was reset. That fails closed: the ceremony sees a spurious
-//! `DuplicateDocumentLoad` and ends, and the host never accepts a wrong document.
-
-// The seam is `bind` (the `LoopbackBinder` a platform shim implements) and the listener below.
 mod assets;
 pub mod bind;
 mod ledger;
@@ -43,37 +25,25 @@ use bind::{bind_loopback, check_ipv6_absent, Ipv6Mode, LoopbackBinder};
 use ledger::ServedLedger;
 use serve::{serve_connection, ServeContext};
 
-/// At most this many connections are served at once; the rest wait in the kernel backlog.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 3;
 
-/// How long an accept thread sleeps when it has no free slot or nothing to accept. The sockets
-/// are non-blocking so that `shutdown` can stop the threads; a new connection therefore waits a
-/// few milliseconds at most, and an idle listener costs a wake-up every 2 ms per socket.
 const ACCEPT_POLL: Duration = Duration::from_millis(2);
 
-/// Placeholder for an address that cannot be read back from a bound socket.
 const UNBOUND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
-/// The three connection deadlines of ADR-110 §4.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ListenerTimeouts {
-    /// Close a connection that sends no byte within this time of `accept`.
     pub first_byte: Duration,
-    /// Time allowed from the first byte to the complete header block.
     pub header: Duration,
-    /// Write idle limit for the response.
     pub idle: Duration,
 }
 
-/// The ADR-110 deadlines: 1 s first byte, 2 s header block, 30 s idle.
 const ADR_TIMEOUTS: ListenerTimeouts = ListenerTimeouts {
     first_byte: Duration::from_secs(1),
     header: Duration::from_secs(2),
     idle: Duration::from_secs(30),
 };
 
-/// Listener tuning. Production code can only build [`ListenerConfig::adr`], the ADR-110 deadlines
-/// and the pinned response digest; other values exist for tests behind `test-support`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ListenerConfig {
     timeouts: ListenerTimeouts,
@@ -82,7 +52,6 @@ pub struct ListenerConfig {
 }
 
 impl ListenerConfig {
-    /// The ADR-110 deadlines and the pinned response digest.
     #[must_use]
     pub const fn adr() -> Self {
         Self {
@@ -92,7 +61,6 @@ impl ListenerConfig {
         }
     }
 
-    /// Other deadlines or another digest, so tests can reach the failure paths quickly.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub const fn new(timeouts: ListenerTimeouts, expected_digest: [u8; 32]) -> Self {
@@ -103,8 +71,6 @@ impl ListenerConfig {
         }
     }
 
-    /// Select immutable qualification bytes, headers and digest together.
-    /// This never changes the production host's asset selection.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub const fn fixture(profile: FixtureProfile) -> Self {
@@ -116,40 +82,28 @@ impl ListenerConfig {
         }
     }
 
-    /// The connection deadlines.
     #[must_use]
     pub const fn timeouts(&self) -> ListenerTimeouts {
         self.timeouts
     }
 
-    /// The digest each completed owner response must match.
     #[must_use]
     pub const fn expected_digest(&self) -> &[u8; 32] {
         &self.expected_digest
     }
 }
 
-/// Aggregate diagnostic counters across the shared listener, not per navigation.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ListenerObservation {
-    /// Accepted connections.
     pub accepted: usize,
-    /// Accepted connections still holding a slot.
     pub handling: usize,
-    /// Slots reserved, including transient accept-loop reservations.
     pub reserved: usize,
-    /// Connections ending without a complete header.
     pub silent: usize,
-    /// Silent reads ended by EOF.
     pub silent_eof: usize,
-    /// Silent reads ended by timeout or would-block.
     pub silent_timeout: usize,
-    /// Silent reads ended by another I/O failure.
     pub silent_error: usize,
-    /// Connections with a complete header.
     pub complete: usize,
-    /// Connections whose header filled the buffer.
     pub too_large: usize,
 }
 
@@ -166,7 +120,6 @@ struct Observations {
     too_large: AtomicUsize,
 }
 
-/// State shared by the accept threads.
 #[derive(Debug, Default)]
 struct Shared {
     stop: AtomicBool,
@@ -189,8 +142,6 @@ impl Shared {
     }
 }
 
-/// One of the concurrency slots. Dropping it frees the slot, also when the worker that holds it
-/// panics or could not be spawned.
 struct SlotGuard {
     shared: Arc<Shared>,
     #[cfg(feature = "test-support")]
@@ -206,7 +157,6 @@ impl SlotGuard {
         })
     }
 
-    /// Stop counting an accepted connection as being handled.
     #[cfg(feature = "test-support")]
     fn finish_handling(&self) {
         if self.accepted {
@@ -226,11 +176,8 @@ impl Drop for SlotGuard {
     }
 }
 
-/// The work of one connection, ready to run on a thread.
 type Work = Box<dyn FnOnce() + Send>;
 
-/// Serve `stream` on a thread made by `spawn`. When `spawn` fails (resource exhaustion), the work
-/// it was given is dropped, which closes the stream and frees the slot.
 fn dispatch(
     stream: TcpStream,
     accepted_at: Instant,
@@ -257,9 +204,6 @@ fn spawn_thread_handle(work: Work) -> io::Result<JoinHandle<()>> {
     thread::Builder::new().spawn(work)
 }
 
-/// Put each socket in its accepting mode, then start its accept thread. When a socket cannot be
-/// configured or a thread cannot be spawned, the threads already started are stopped and joined,
-/// so a listener never runs with only some of its sockets served.
 fn start_accept_threads(
     sockets: impl IntoIterator<Item = TcpListener>,
     context: &Arc<ServeContext>,
@@ -322,7 +266,6 @@ fn accept_loop(
     }
 }
 
-/// The running loopback listener. Dropping it stops the accept threads.
 pub struct LoopbackListener {
     ledger: Arc<ServedLedger>,
     #[cfg(feature = "test-support")]
@@ -336,8 +279,6 @@ pub struct LoopbackListener {
 }
 
 impl LoopbackListener {
-    /// Bind the loopback sockets and start serving.
-    ///
     /// # Errors
     ///
     /// Returns `Unavailable(PortUnavailable)` or `Unavailable(LoopbackChanged)` as
@@ -388,22 +329,17 @@ impl LoopbackListener {
         })
     }
 
-    /// The bound IPv4 loopback address.
     #[must_use]
     pub const fn v4_addr(&self) -> SocketAddr {
         self.v4_addr
     }
 
-    /// Count connections that supplied any request byte, including incomplete
-    /// requests or responses. Silent speculative preconnects are excluded.
-    /// This cumulative test observation is not reset by navigation.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn received_request_count(&self) -> u64 {
         self.received.load(Ordering::SeqCst)
     }
 
-    /// Aggregate test observations; snapshots may race connection transitions.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn observation(&self) -> ListenerObservation {
@@ -421,25 +357,21 @@ impl LoopbackListener {
         }
     }
 
-    /// The bound IPv6 loopback address, when IPv6 is held.
     #[must_use]
     pub const fn v6_addr(&self) -> Option<SocketAddr> {
         self.v6_addr
     }
 
-    /// Whether IPv6 is held or provably absent.
     #[must_use]
     pub const fn mode(&self) -> Ipv6Mode {
         self.mode
     }
 
-    /// Whether the accept threads still run: `true` from `start` until the first `shutdown`.
     #[must_use]
     pub const fn is_running(&self) -> bool {
         !self.workers.is_empty()
     }
 
-    /// Stop accepting and join the accept threads. Connections already served finish on their own.
     pub fn shutdown(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         for worker in self.workers.drain(..) {
