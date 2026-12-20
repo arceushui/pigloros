@@ -1977,3 +1977,26 @@ fn payloads_over_the_record_maximum_are_corrupt() {
         Err(RecordErrorV1::Corrupt)
     );
 }
+
+#[test]
+fn a_replay_claim_is_an_array_that_starts_with_its_magic() {
+    let replay = [0x82, 0x64, b'R', b'R', b'Q', b'1', 0x00];
+    let longer = [0x8f, 0x64, b'R', b'R', b'Q', b'1'];
+    assert!(is_replay_claim(&replay));
+    assert!(is_replay_claim(&longer));
+}
+
+#[test]
+fn anything_else_is_not_a_replay_claim() {
+    let other_magic = [0x82, 0x64, b'F', b'R', b'Q', b'1', 0x00];
+    let map = [0xa1, 0x64, b'R', b'R', b'Q', b'1', 0x00];
+    let bytes = [0x82, 0x44, b'R', b'R', b'Q', b'1', 0x00];
+    let short = [0x82, 0x63, b'R', b'R', b'Q'];
+    let fork = fork_claim().to_payload().unwrap_or_default();
+    assert!(!is_replay_claim(&other_magic));
+    assert!(!is_replay_claim(&map));
+    assert!(!is_replay_claim(&bytes));
+    assert!(!is_replay_claim(&short));
+    assert!(!is_replay_claim(&fork));
+    assert!(!is_replay_claim(&[]));
+}
