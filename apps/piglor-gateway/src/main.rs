@@ -268,13 +268,24 @@ fn store_command(args: &[String]) -> Option<Result<(), RunError>> {
     match args.get(1).map(String::as_str) {
         Some("migrate-mode") => Some(migrate_mode(&args[2..])),
         #[cfg(all(target_os = "linux", feature = "test-support"))]
-        Some("install-owner-store") => Some(
-            piglor_gateway::store_installation::execute(&args[2..])
-                .map(|output| output_stdout!("{output}"))
-                .map_err(Into::into),
-        ),
+        Some("install-owner-store") => Some(install_owner_store(
+            &args[2..],
+            std::env::var_os("CREDENTIALS_DIRECTORY")
+                .as_deref()
+                .map(Path::new),
+        )),
         _ => None,
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+fn install_owner_store(
+    arguments: &[String],
+    credential_directory: Option<&Path>,
+) -> Result<(), RunError> {
+    piglor_gateway::store_installation::execute(arguments, credential_directory)
+        .map(|output| output_stdout!("{output}"))
+        .map_err(Into::into)
 }
 
 fn migrate_mode(args: &[String]) -> Result<(), RunError> {
@@ -891,14 +902,32 @@ mod coverage_tests {
     fn install_owner_store_is_dispatched_to_the_installation_command(
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use std::os::unix::fs::PermissionsExt;
+        let credentials = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let seed = credentials
+            .path()
+            .join("pigloros.gateway-revocation-signer");
+        std::fs::write(&seed, [7_u8; 32])?;
+        std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o400))?;
         let run = |arguments: &[&str]| {
             let mut args = vec![
                 "piglor-gateway".to_owned(),
                 "install-owner-store".to_owned(),
             ];
             args.extend(arguments.iter().map(ToString::to_string));
-            super::run_with_args(&args)
+            super::install_owner_store(&args[2..], Some(credentials.path()))
         };
+        let dispatched = super::run_with_args(&[
+            "piglor-gateway".to_owned(),
+            "install-owner-store".to_owned(),
+        ])
+        .err()
+        .ok_or("a missing path was dispatched")?;
+        assert_eq!(
+            dispatched.to_string(),
+            "Usage: piglor-gateway install-owner-store <sqlite-path>"
+        );
         let usage = run(&[]).err().ok_or("a missing path was accepted")?;
         assert_eq!(
             usage.to_string(),
@@ -915,6 +944,7 @@ mod coverage_tests {
             refused.to_string(),
             "storage error: protected store installation unavailable"
         );
+        assert!(!main.exists());
         drop(pos_store::sqlite::SqliteStore::open(&path)?);
         for name in ["main.db", "main.db-wal", "main.db-shm"] {
             let file = directory.path().join(name);
@@ -927,6 +957,10 @@ mod coverage_tests {
             .path()
             .join(".pigloros-store-namespace-v1")
             .is_dir());
+        let unavailable = super::install_owner_store(&[path], None)
+            .err()
+            .ok_or("a missing credential directory was accepted")?;
+        assert_eq!(unavailable.to_string(), "credential unavailable");
         Ok(())
     }
 

@@ -12,7 +12,7 @@ use std::path::Path;
 
 use pos_core::CoreError;
 use rustix::fd::OwnedFd;
-use rustix::fs::{self, Mode, OFlags};
+use rustix::fs::{self, AtFlags, Mode, OFlags};
 use rustix::io::{self, Errno};
 
 use crate::owner_store_interlock::{
@@ -73,11 +73,9 @@ pub fn install_owner_store_namespace_v1(
     test_database_directory: &Path,
     main_basename: &str,
 ) -> Result<OwnerStoreInstallationV1, CoreError> {
-    CheckedNamespace::open(test_database_directory, main_basename)
+    checked_namespace(test_database_directory, main_basename)
         .and_then(|namespace| {
-            check_wal_database(&namespace, main_basename)
-                .and_then(|()| install_child(&namespace))
-                .and_then(|created| namespace.recheck().map(|()| created))
+            install_child(&namespace).and_then(|created| namespace.recheck().map(|()| created))
         })
         .map(|created| {
             if created {
@@ -86,7 +84,48 @@ pub fn install_owner_store_namespace_v1(
                 OwnerStoreInstallationV1::AlreadyInstalled
             }
         })
-        .map_err(|_| CoreError::Storage("protected store installation unavailable".to_owned()))
+        .map_err(|_| refusal())
+}
+
+/// Check the preconditions of [`install_owner_store_namespace_v1`] that need
+/// no write, and report whether the coordination child is still absent.
+///
+/// The caller holds the same exclusive sibling lock and asserts the same
+/// quiescence as for the installation. `Ok(true)` means the preconditions
+/// hold and no child exists, so a following installation creates it;
+/// `Ok(false)` means they hold and a child entry already exists. An
+/// uncertain lookup of the child refuses instead of reporting either.
+///
+/// # Errors
+/// Returns the same fixed storage refusal as the installation for a failed
+/// precondition or an uncertain lookup. Nothing is created.
+pub fn owner_store_namespace_absent_v1(
+    test_database_directory: &Path,
+    main_basename: &str,
+) -> Result<bool, CoreError> {
+    checked_namespace(test_database_directory, main_basename)
+        .and_then(|namespace| child_absent(&namespace))
+        .map_err(|_| refusal())
+}
+
+fn refusal() -> CoreError {
+    CoreError::Storage("protected store installation unavailable".to_owned())
+}
+
+/// Open the directory and main file and require a WAL `SQLite` header.
+fn checked_namespace(directory: &Path, main_basename: &str) -> io::Result<CheckedNamespace> {
+    CheckedNamespace::open(directory, main_basename)
+        .and_then(|namespace| check_wal_database(&namespace, main_basename).map(|()| namespace))
+}
+
+/// Whether the child entry is definitely missing; any other lookup failure is
+/// an error.
+fn child_absent(namespace: &CheckedNamespace) -> io::Result<bool> {
+    match fs::statat(&namespace.directory, NAMESPACE, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(false),
+        Err(Errno::NOENT) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// Require a `SQLite` 3 header whose write and read versions select WAL.
@@ -219,6 +258,53 @@ mod tests {
         assert!(!wal_header(&header(SQLITE_MAGIC, 2, 1)));
         assert!(!wal_header(&header(SQLITE_MAGIC, 1, 2)));
         assert!(!wal_header(&header(b"SQLite format 2\0", 2, 2)));
+    }
+
+    fn private_store() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let main = directory.path().join("main.db");
+        drop(crate::sqlite::SqliteStore::open(&main.to_string_lossy())?);
+        for name in ["main.db", "main.db-wal", "main.db-shm"] {
+            let file = directory.path().join(name);
+            if file.exists() {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Ok(directory)
+    }
+
+    #[test]
+    fn the_child_is_reported_absent_until_it_is_installed() -> TestResult {
+        let directory = private_store()?;
+        assert!(owner_store_namespace_absent_v1(
+            directory.path(),
+            "main.db"
+        )?);
+        assert_eq!(
+            install_owner_store_namespace_v1(directory.path(), "main.db")?,
+            OwnerStoreInstallationV1::Installed
+        );
+        assert!(!owner_store_namespace_absent_v1(
+            directory.path(),
+            "main.db"
+        )?);
+        assert!(owner_store_namespace_absent_v1(directory.path(), "missing.db").is_err());
+        assert!(!directory.path().join("missing.db").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_uncertain_child_lookup_refuses_instead_of_reporting_absence() -> TestResult {
+        let directory = private_store()?;
+        let namespace = checked_namespace(directory.path(), "main.db")?;
+        assert_eq!(child_absent(&namespace), Ok(true));
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o000))?;
+        let uncertain = child_absent(&namespace);
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+        assert_eq!(uncertain, Err(Errno::ACCESS));
+        Ok(())
     }
 
     #[test]
