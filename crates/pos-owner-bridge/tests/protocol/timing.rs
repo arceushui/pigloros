@@ -1,6 +1,3 @@
-//! The ADR-110 section 6 bounds and the host polling cadence, checked as plain values and over a
-//! manually stepped ceremony.
-
 use std::time::{Duration, Instant};
 
 use pos_owner_bridge::ceremony::plan::Budget;
@@ -149,8 +146,6 @@ fn the_driver_reports_the_next_instant_it_needs_attention() -> TestResult {
     Ok(())
 }
 
-/// Run a ceremony whose page answers one second after `RECEIVED`, jump the clock by `jump` right
-/// after the first state past `EMPTY` was observed, and report the result.
 fn consumed_after_jump(jump: Duration) -> Result<bool, Box<dyn std::error::Error>> {
     let page = HonestConfig {
         respond_after: Some(Duration::from_secs(1)),
@@ -254,7 +249,6 @@ fn every_phase_of_a_ceremony_ends_by_its_own_timer() -> TestResult {
         respond_after: None,
         ..honest(0)
     };
-    // Loading: the document never loads, so the readiness bound ends the ceremony.
     let never_loads = SurfaceConfig {
         load_delay: Duration::from_mins(10),
         ..SurfaceConfig::default()
@@ -265,21 +259,18 @@ fn every_phase_of_a_ceremony_ends_by_its_own_timer() -> TestResult {
         BridgeError::Lifecycle(LifecycleCode::ReadinessTimeout)
     );
     assert!(elapsed >= READINESS && elapsed < READINESS + Duration::from_secs(1));
-    // Awaiting receipt: the page's listener never registers, so eight posts and the bound end it.
     let (error, elapsed) = finished_by_timers(honest(6_000), SurfaceConfig::default())?;
     assert_eq!(
         error,
         BridgeError::Lifecycle(LifecycleCode::ReadinessTimeout)
     );
     assert!(elapsed < READINESS + Duration::from_secs(1));
-    // Interaction: the page receives the pair and then stays silent.
     let (error, elapsed) = finished_by_timers(silent.clone(), SurfaceConfig::default())?;
     assert_eq!(
         error,
         BridgeError::Lifecycle(LifecycleCode::InteractionTimeout)
     );
     assert!(elapsed >= INTERACTION && elapsed < INTERACTION + Duration::from_secs(1));
-    // Release: the page ignores the release request, so the two-second window ends it.
     let hostile = HonestConfig {
         abort: AbortBehavior::NeverRelease,
         ..silent
@@ -291,7 +282,6 @@ fn every_phase_of_a_ceremony_ends_by_its_own_timer() -> TestResult {
     );
     let released = INTERACTION + RELEASE_WINDOW;
     assert!(elapsed >= released && elapsed < released + Duration::from_secs(2));
-    // Exit: the browser never exits, so the fifteen-second window quarantines the surface.
     let never_exits = SurfaceConfig {
         exit_delay: None,
         ..SurfaceConfig::default()

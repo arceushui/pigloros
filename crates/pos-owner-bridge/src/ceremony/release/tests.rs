@@ -1,5 +1,3 @@
-//! The bounded release CAS loop and its legal-successor rule (ADR-110 §5.7, invariant I15).
-
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
@@ -12,7 +10,6 @@ use pos_owner_bridge_codec::ControlState;
 
 const UNEXPECTED: BridgeError = BridgeError::Protocol(ProtocolCode::UnexpectedState);
 
-/// A surface whose state word replays scripted loads and compare-exchange outcomes.
 struct StateWord {
     loads: RefCell<VecDeque<u32>>,
     outcomes: RefCell<VecDeque<bool>>,

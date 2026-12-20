@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! The E16 temporary-file commit shared by the ledger and subject-key artifacts.
 
 use std::fs::File;
 use std::io::{self, Write as _};
@@ -18,12 +17,6 @@ pub(super) enum CommitStage {
     DirectorySynced,
 }
 
-/// An exclusively created, locked temporary file awaiting its commit.
-///
-/// When replacing, the existing target is opened and locked first and its
-/// path identity is rechecked before the rename. When creating, the rename
-/// refuses any existing target entry. Dropping an uncommitted value unlinks
-/// the temporary name only while it still names this owner's inode.
 pub(super) struct StagedFile<'a> {
     directory: &'a OwnedFd,
     target: &'a str,

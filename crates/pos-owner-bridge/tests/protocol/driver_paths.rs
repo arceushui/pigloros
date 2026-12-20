@@ -1,5 +1,3 @@
-//! Every path of the ceremony state machine, with `FakeSurface` and the honest page.
-
 use std::time::Duration;
 
 use pos_owner_bridge::ceremony::driver::Step;
@@ -126,7 +124,6 @@ fn a_late_listener_makes_the_host_retire_and_repost_under_a_new_generation() -> 
     let (result, driver) = rig.run(plan);
     result?;
     assert!(driver.posts() >= 2);
-    // One bump per re-post, and one when the browser exit consumes the finished ceremony.
     assert_eq!(driver.generation(), u32::from(driver.posts()) + 1);
     let log = rig.handle.log();
     let retired = log
@@ -366,7 +363,6 @@ fn every_verification_failure_is_classified() -> TestResult {
 #[test]
 fn an_absent_or_malformed_required_prf_is_prf_unsupported_end_to_end() -> TestResult {
     let unsupported = BridgeError::Unavailable(UnavailableCode::PrfUnsupported);
-    // A Create may omit the PRF (the source assertion then supplies it), but not malform it.
     let cases: [(Tweak, bool); 2] = [(no_prf, true), (malformed_prf, false)];
     for (tweak, create_registers) in cases {
         let page = HonestConfig {
@@ -500,7 +496,6 @@ fn lifecycle_events_consume_the_ceremony_and_bump_the_generation() -> TestResult
         let plan = create_plan(&rig.clock);
         let (result, driver) = rig.run(plan);
         assert_eq!(failure(&result)?, lifecycle(code), "{event:?}");
-        // The event consumes the ceremony and the browser exit that follows consumes it once more.
         let bumps = 3;
         assert_eq!(driver.generation(), bumps, "{event:?}");
     }
@@ -963,8 +958,6 @@ fn a_late_exit_dispatched_on_the_deadline_step_cannot_win_over_expiry() -> TestR
         }
         assert!(controller_closed(&rig));
         assert_eq!(driver.next_wake(), Some(rig.clock.now() + EXIT_WINDOW));
-        // No intermediate polling: the matching exit and elapsed deadline are
-        // first visible together in one public driver step.
         rig.handle.schedule(
             rig.clock.elapsed() + delay,
             SurfaceEvent::BrowserExited { browser_pid: 4242 },
@@ -978,8 +971,6 @@ fn a_late_exit_dispatched_on_the_deadline_step_cannot_win_over_expiry() -> TestR
                 failure(&result)?,
                 BridgeError::Quarantine(QuarantineCode::CleanupTimeout)
             );
-            // Quarantine wipes the live plan immediately. A successful driver
-            // retains its Zeroizing plan until the driver is consumed/dropped.
             assert!(driver.plan_secrets_clear());
             assert_eq!(rig.store.records_now().len(), 1);
             assert!(driver.poll_cleanup(&mut rig.env()));
@@ -1346,7 +1337,6 @@ fn a_late_second_completion_is_caught_before_the_reply_is_consumed() -> TestResu
         assert_eq!(*driver.prf(), [0; 32]);
         assert!(driver.request_clear());
         let log = rig.handle.log();
-        // It surfaced while the page was still working: the reply never became ready.
         assert!(
             !log.iter().any(|entry| matches!(
                 entry,
@@ -1369,7 +1359,6 @@ fn a_late_second_completion_is_caught_before_the_reply_is_consumed() -> TestResu
 #[test]
 fn a_completion_that_arrives_between_the_writes_and_the_post_stops_the_post() -> TestResult {
     let mut rig = DriverRig::new(honest(0), SurfaceConfig::default())?;
-    // Reads: the settle check, the check before the writes, then the one just before the post.
     rig.loopback
         .script_served(&[served(1), served(1), served(2)]);
     let plan = create_plan(&rig.clock);
@@ -1441,7 +1430,6 @@ fn a_late_second_completion_surfaces_at_the_next_step_while_the_page_is_still_wo
         failure(&result)?,
         protocol(ProtocolCode::DuplicateDocumentLoad)
     );
-    // The page was still waiting to answer, so the reply never became ready.
     assert!(!rig.handle.log().iter().any(|entry| matches!(
         entry,
         LogEntry::Cas {

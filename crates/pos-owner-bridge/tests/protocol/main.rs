@@ -1,6 +1,3 @@
-//! The owner-port seam on Linux: state machine, timing bounds, D2 call order, quarantine and
-//! the 10,000-seed oracle, all driven by `FakeSurface` and fake owner ports.
-
 mod channel;
 mod direct;
 mod driver_paths;
@@ -43,7 +40,6 @@ use sha2::{Digest, Sha256};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// A codec failure made into a std error for test `?` chains.
 #[derive(Debug)]
 struct CodecFailure(pub OwnerBridgeCodecError);
 
@@ -55,7 +51,6 @@ impl std::fmt::Display for CodecFailure {
 
 impl Error for CodecFailure {}
 
-/// Make a codec result usable with `?` in a boxed-error test.
 trait Boxed<T> {
     fn boxed(self) -> Result<T, Box<dyn Error>>;
 }
@@ -133,7 +128,6 @@ fn unlock_binding(
     .boxed()
 }
 
-/// Reply tweaks the tests share: each makes one thing about a fixture reply wrong.
 const fn wrong_key(shape: &mut ReplyShape) {
     shape.wrong_key = true;
 }
@@ -169,7 +163,6 @@ fn new_driver(plan: CeremonyPlan) -> CeremonyDriver {
     CeremonyDriver::for_test(plan)
 }
 
-/// A fake surface rig for driving one `CeremonyDriver` directly.
 struct DriverRig {
     clock: FakeClock,
     loopback: FakeLoopback,
@@ -222,14 +215,12 @@ impl DriverRig {
         }
     }
 
-    /// Run `plan` to completion and return its result and the finished driver.
     fn run(&mut self, plan: CeremonyPlan) -> (Result<Verified, BridgeError>, CeremonyDriver) {
         let mut driver = new_driver(plan);
         let result = self.step_to_end(&mut driver);
         (result, driver)
     }
 
-    /// Step `driver` to the end with the fake stepper.
     fn step_to_end(&mut self, driver: &mut CeremonyDriver) -> Result<Verified, BridgeError> {
         let mut stepper = FakeStepper::new(self.clock.clone());
         let result = stepper.run(driver, &mut self.env());
@@ -245,7 +236,6 @@ fn honest(prf_listener_delay_ms: u64) -> HonestConfig {
     }
 }
 
-/// A full bridge rig: the owner-thread bridge over a fake host that owns the surface.
 struct Rig {
     clock: FakeClock,
     loopback: FakeLoopback,
@@ -312,7 +302,6 @@ fn context() -> EnrollmentContext {
     }
 }
 
-/// One call an owner port received, in order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Call {
     Unbound,
@@ -325,7 +314,6 @@ enum Call {
     Release,
 }
 
-/// The in-memory root and wrap of the fake owner adapter.
 struct Candidate {
     sealed_with: [u8; 32],
     root: [u8; 32],
@@ -335,7 +323,6 @@ fn fingerprint(root: &[u8; 32]) -> RootFingerprint {
     RootFingerprint::from_bytes(Sha256::digest(root).into())
 }
 
-/// A fake ADR-091 owner adapter that checks the D2 contract the real one must honour.
 struct FakeEnrollment {
     calls: Vec<Call>,
     already_bound: bool,
@@ -344,13 +331,11 @@ struct FakeEnrollment {
     commit_error: Option<OwnerError>,
     lie_in_confirm: bool,
     seal_prf: Option<[u8; 32]>,
-    /// The credential ID, PRF input and context `seal_candidate` received.
     sealed_over: Option<(Vec<u8>, PrfInput, EnrollmentContext)>,
     confirm_prf: Option<[u8; 32]>,
     committed: Option<ConfirmedBinding>,
     surface: Option<FakeSurfaceHandle>,
     seal_delay: Option<(FakeClock, Duration)>,
-    /// `(environments opened, environments finished)` at each PRF-bearing call.
     at_calls: Vec<(usize, usize)>,
 }
 
@@ -459,7 +444,6 @@ impl EnrollmentPort for FakeEnrollment {
     }
 }
 
-/// A fake unlock adapter.
 struct FakeUnlock {
     calls: Vec<Call>,
     open_error: Option<OwnerError>,
@@ -518,58 +502,30 @@ impl UnlockPort for FakeUnlock {
     }
 }
 
-/// A deviation injected at a host operation, on top of the honest page.
 #[derive(Clone, Debug)]
 enum Hook {
     None,
-    /// The page rewrites a payload byte between the host's two copies.
     TearBetweenCopies,
-    /// The page stores this state word right after the host's first copy.
     StateAfterFirstCopy(u32),
-    /// Time passes during the host's second copy.
     SlowSecondCopy(Duration),
-    /// The page moves the state word from `EMPTY` just before the host's retirement CAS.
     RaceRetire(u32),
-    /// The page tries `EMPTY -> RECEIVED` right after the host's retirement CAS won.
     AfterRetire,
-    /// Once the host first tries the release CAS, the page stores these values, one per access.
     Storm(Vec<u32>),
-    /// The page writes into the read-only request buffer when the pair is posted.
     RequestWrite,
-    /// The page moves the state word from `EMPTY` just before the host's `nth` retirement CAS.
-    RaceNthRetire {
-        nth: u32,
-        value: u32,
-    },
-    /// The page stores this value just before the host's `READY -> CONSUMING` CAS.
+    RaceNthRetire { nth: u32, value: u32 },
     RaceConsume(u32),
-    /// Just before the host's end-of-ceremony release CAS from a state past `EMPTY`, the page's
-    /// own compare-exchange `from -> to` lands.
-    RaceEnd {
-        from: u32,
-        to: u32,
-    },
-    /// A lifecycle event reaches the surface after the selected host CAS wins.
-    LifecycleAfterCas {
-        event: SurfaceEvent,
-        new: u32,
-    },
-    /// This lifecycle event surfaces right after the page starts its `WebAuthn` call.
+    RaceEnd { from: u32, to: u32 },
+    LifecycleAfterCas { event: SurfaceEvent, new: u32 },
     LifecycleAfterReceived(SurfaceEvent),
-    /// The listener reports a second document completion at this moment.
     SecondCompletion(Moment),
 }
 
-/// When a second document completion reaches the listener.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Moment {
-    /// Right after the host won the consuming compare-exchange: the release phase sees it.
     Consumed,
-    /// Right before the host zeroes and closes the buffers: the exit phase sees it.
     Closing,
 }
 
-/// The honest page plus one scripted deviation.
 struct Wrapped {
     inner: HonestPage,
     hook: Hook,
@@ -604,7 +560,6 @@ impl Wrapped {
         })
     }
 
-    /// Queue one lifecycle event after the selected successful host CAS.
     fn queue_lifecycle_after_cas(
         &mut self,
         buffers: &mut Buffers,

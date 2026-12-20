@@ -1,5 +1,3 @@
-//! Enrollment with D2 confirmation: call order, abandonment, budget and status (ADR-110 §8).
-
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -72,8 +70,6 @@ fn a_create_without_a_prf_needs_a_restricted_assertion_as_the_source() -> TestRe
     assert_eq!(port.at_calls, [(2, 2), (3, 3)]);
     assert!(port.seal_prf.is_some());
     assert_eq!(port.seal_prf, port.confirm_prf);
-    // The restricted source assertion and the confirmation evaluate the PRF
-    // input the wrap is sealed over.
     let (_, sealed_input, _) = port.sealed_over.clone().ok_or("nothing was sealed")?;
     let requested: Vec<_> = rig
         .surface
@@ -393,7 +389,6 @@ fn an_rng_failure_at_a_later_ceremony_abandons_the_enrollment() -> TestResult {
     Ok(())
 }
 
-/// A random source that records how many bytes each draw asked for.
 struct Recording {
     inner: FakeRandom,
     lengths: Rc<RefCell<Vec<usize>>>,

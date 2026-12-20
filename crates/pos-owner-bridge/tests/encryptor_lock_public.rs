@@ -1,6 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! E16 admission through the real public constructor, isolated per subprocess.
-//! No test changes the test runner's environment or umask.
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, Permissions};
@@ -25,9 +23,6 @@ const MARKER: &str = "ENCRYPTOR_LOCK_PROBE_EXECUTED";
 const UNAVAILABLE: BridgeError = BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable);
 const COMPONENTS: [&str; 3] = [".local", "state", "pigloros"];
 
-/// A child spawned while another thread holds a lock inherits its descriptor
-/// until `exec`, so a lock released in that window is still held. Spawning and
-/// releasing a lock for reacquisition therefore never overlap.
 static SPAWN: Mutex<()> = Mutex::new(());
 
 fn spawn(command: &mut Command) -> io::Result<Child> {
@@ -132,8 +127,6 @@ fn lock_probe() -> TestResult {
                 .then(|| rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o777)));
             let acquired = SubjectEncryptorLock::acquire(&directory);
             if let Some(previous) = previous {
-                // Preserve the lock file permission assertion and restore the
-                // mask before the instrumented runtime writes its exit profile.
                 rustix::process::umask(previous);
             }
             assert_eq!(

@@ -44,6 +44,7 @@ use crate::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1;
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 
 mod delegations;
+mod inventory_baseline;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
@@ -584,6 +585,20 @@ impl QualifiedHostStoreV1 {
     ) -> Result<(), Refusal> {
         self.call_with(sleep, |store, sleep| {
             store.verify_consent_revocation_journal(generation, sleep)
+        })
+    }
+
+    /// The Timelines the journal rows name, except frozen ones, each once.
+    ///
+    /// # Errors
+    /// As [`Self::begin_consent_revocation_intent`].
+    pub fn consent_revocation_journal_timelines(
+        &self,
+        generation: ConsentLeaseGenerationV1,
+        sleep: &mut dyn FnMut(Duration),
+    ) -> Result<Vec<TimelineId>, Refusal> {
+        self.call_with(sleep, |store, sleep| {
+            store.consent_revocation_journal_timelines(generation, sleep)
         })
     }
 }

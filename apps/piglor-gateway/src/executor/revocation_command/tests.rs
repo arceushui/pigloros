@@ -25,6 +25,10 @@ fn frozen() -> Result<Vec<Event>, CoreError> {
     Err(CoreError::ErasureAccessFrozen)
 }
 
+fn busy() -> Result<Vec<Event>, CoreError> {
+    Err(CoreError::StoreBusy)
+}
+
 fn panics() -> Result<Vec<Event>, CoreError> {
     std::panic::resume_unwind(Box::new("injected panic"))
 }
@@ -265,6 +269,21 @@ fn a_refusal_before_any_write_keeps_the_authority_serving_and_releases_the_fence
     assert_eq!(rig.authority.state(), ConsentAuthorityStateV1::Serving);
     assert!(rig.is_valid());
     assert_eq!(rig.head()?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_busy_store_on_the_unshared_path_is_not_reported_as_a_refusal() -> TestResult {
+    let mut rig = rig(Some(busy))?;
+    let result = rig.run(1)?;
+    assert!(matches!(
+        result,
+        Err(StoreExecutorError::Store(CoreError::Storage(_)))
+    ));
+    assert_eq!(
+        rig.authority.state(),
+        ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+    );
     Ok(())
 }
 
