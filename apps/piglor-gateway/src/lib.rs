@@ -68,6 +68,8 @@ pub mod owntracks_http;
 pub mod problem;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod profile_authority;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod profile_startup;
 pub mod projection;
 pub mod receipt_maintenance;
 pub mod revision;
@@ -2007,6 +2009,9 @@ pub enum GatewayError {
     /// Another revocation of the same consent is already recorded.
     #[error("consent revocation already recorded")]
     ConsentRevocationAlreadyRecorded,
+    /// The revocation was refused before it began, so it is not in effect.
+    #[error("Revocation is not in effect; retry.")]
+    ConsentRevocationNotInEffect,
     /// The production action registry could not be bound to its declared policy.
     #[error("action registry initialization failed: {0}")]
     ActionRegistry(#[from] pos_runtime::RuntimeError),
@@ -2459,6 +2464,15 @@ impl Gateway {
                 GatewayError::ConsentRevocationAlreadyRecorded
             }
             other => self.fence_consent_append_failure(other),
+        }
+    }
+
+    fn revocation_failure(&self, error: executor::StoreExecutorError) -> GatewayError {
+        match error {
+            executor::StoreExecutorError::Store(
+                CoreError::StoreBusy | CoreError::ErasureContainmentUnavailable,
+            ) => GatewayError::ConsentRevocationNotInEffect,
+            other => self.revocation_append_failure(other),
         }
     }
 
@@ -3342,7 +3356,7 @@ impl Gateway {
             .await
         {
             Ok(event) => event,
-            Err(error) => return Err(self.revocation_append_failure(error)),
+            Err(error) => return Err(self.revocation_failure(error)),
         };
         self.enqueue_consent_cleanup(scope).await;
         #[cfg(not(test))]
@@ -7026,6 +7040,22 @@ mod tests {
                 pos_core::ConsentQuarantineCauseV1::Unknown
             )
         );
+        drop(gateway);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn a_revocation_refused_before_it_began_is_not_in_effect() {
+        let gateway = Gateway::new(open_store(StoreConfig::Memory).test_ok());
+        for refusal in [
+            CoreError::StoreBusy,
+            CoreError::ErasureContainmentUnavailable,
+        ] {
+            assert!(matches!(
+                gateway.revocation_failure(executor::StoreExecutorError::Store(refusal)),
+                GatewayError::ConsentRevocationNotInEffect
+            ));
+        }
         drop(gateway);
     }
 

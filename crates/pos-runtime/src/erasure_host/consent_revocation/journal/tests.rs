@@ -394,3 +394,16 @@ fn only_a_signing_role_at_a_positive_epoch_can_build_the_signer() {
         Some(KeyRegistryErrorV1::InvalidEpoch)
     );
 }
+
+#[test]
+fn the_sqlite_journal_lists_the_timelines_its_rows_name_and_fences_the_generation() {
+    let planted = request();
+    let (_directory, path) = prepared(Some(&planted));
+    let mut host = sqlite_host(path);
+    let journal = journal_of(&mut host);
+    assert_eq!(journal.timelines(generation(4), &mut no_sleep), Err(FENCED));
+    assert_eq!(
+        journal.timelines(generation(3), &mut no_sleep),
+        Ok(vec![planted.timeline])
+    );
+}

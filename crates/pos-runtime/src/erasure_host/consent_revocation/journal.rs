@@ -2,9 +2,10 @@
 //! The Gateway's consent revocation journal through the host store.
 
 use super::super::{ErasureCommandSenderV1, ErasureExecutionHostV1, ErasureHostErrorV1};
+use super::ConsentRevocationJournalStoreV1;
 use pos_core::{
     CanonicalBytes, ConsentLeaseGenerationV1, CoreError, Hash, KeyIdentityV1, KeyRegistryErrorV1,
-    KeyRegistryStateV1, PublicKey, Signature, TimelineEventEnvelopeV1,
+    KeyRegistryStateV1, PublicKey, Signature, TimelineEventEnvelopeV1, TimelineId,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_store::sqlite::consent_revocation_coordinator::PendingConsentRevocationV1;
@@ -15,7 +16,6 @@ use pos_store::sqlite::consent_revocation_types::{
     ConsentRevocationRequestV1,
 };
 use pos_store::sqlite::consent_revocation_writers::ConsentRevocationAppendRequestV1;
-use pos_store::sqlite::SqliteStore;
 use std::time::Duration;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -119,7 +119,7 @@ impl GatewayRevocationSignerV1 {
 
 /// The journal writers of the host's store, bound to the current host generation.
 pub struct ConsentRevocationJournalV1<'host> {
-    store: &'host SqliteStore,
+    store: &'host dyn ConsentRevocationJournalStoreV1,
     signer: Option<&'host GatewayRevocationSignerV1>,
 }
 
@@ -191,6 +191,19 @@ impl ConsentRevocationJournalV1<'_> {
     ) -> Result<(), Refusal> {
         self.store
             .verify_consent_revocation_journal(generation, sleep)
+    }
+
+    /// The Timelines the journal rows name, except frozen ones, each once.
+    ///
+    /// # Errors
+    /// Returns the journal refusal of the read.
+    pub fn timelines(
+        &self,
+        generation: ConsentLeaseGenerationV1,
+        sleep: &mut dyn FnMut(Duration),
+    ) -> Result<Vec<TimelineId>, Refusal> {
+        self.store
+            .consent_revocation_journal_timelines(generation, sleep)
     }
 }
 

@@ -66,6 +66,12 @@ pub(crate) fn release_identity(key: RegistryKeyV1) {
     claimed().remove(&key);
 }
 
+/// Forget the claim on the device and inode `key` of a main file whose
+/// connection the test already closed or reclaimed, for test processes only.
+pub fn release_claimed_identity_for_test(key: [u64; 2]) {
+    release_identity(key);
+}
+
 /// Whether a native connection to `key` is live or retained in this process.
 pub(crate) fn is_claimed(key: RegistryKeyV1) -> bool {
     claimed().contains(&key)
@@ -984,5 +990,14 @@ mod tests {
         )?;
         assert!(!witnesses.recheck());
         Ok(())
+    }
+
+    #[test]
+    fn a_released_identity_is_no_longer_claimed() {
+        let key = [u64::MAX - 3, u64::MAX - 11];
+        claim_identity(key);
+        assert!(is_claimed(key));
+        release_claimed_identity_for_test(key);
+        assert!(!is_claimed(key));
     }
 }

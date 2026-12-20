@@ -64,6 +64,11 @@ impl World {
         ))
     }
 
+    fn journal_timelines(&self) -> Result<Vec<TimelineId>, Refusal> {
+        self.store
+            .consent_revocation_journal_timelines(self.g1, &mut no_sleep)
+    }
+
     fn own_timeline(&self) -> String {
         self.timeline.to_string()
     }
@@ -519,5 +524,88 @@ fn a_stale_generation_is_fenced() -> TestResult {
             .verify_consent_revocation_journal(generation(2)?, &mut no_sleep),
         Err(super::LEASED)
     );
+    Ok(())
+}
+
+#[test]
+fn an_empty_journal_names_no_timeline() -> TestResult {
+    let world = World::new()?;
+    assert_eq!(world.journal_timelines(), Ok(Vec::new()));
+    Ok(())
+}
+
+#[test]
+fn rows_on_one_timeline_name_it_once() -> TestResult {
+    let (mut world, _) = World::revoked()?;
+    world.add_pending()?;
+    assert_eq!(world.rows()?.len(), 2);
+    assert_eq!(world.journal_timelines(), Ok(vec![world.timeline]));
+    Ok(())
+}
+
+#[test]
+fn rows_on_two_timelines_name_both_in_row_order() -> TestResult {
+    let mut world = World::new()?;
+    let (child, first) = world.fork_child()?;
+    assert!(World::committed(
+        &world.revoke(&world.request_on(child, first))?
+    ));
+    let grant_seq = world.grant()?;
+    world.intent(&world.request(grant_seq))?;
+    assert_eq!(world.journal_timelines(), Ok(vec![child, world.timeline]));
+    Ok(())
+}
+
+#[test]
+fn a_frozen_timeline_is_not_named() -> TestResult {
+    let mut world = World::new()?;
+    let (child, first) = world.fork_child()?;
+    assert!(World::committed(
+        &world.revoke(&world.request_on(child, first))?
+    ));
+    let grant_seq = world.grant()?;
+    world.intent(&world.request(grant_seq))?;
+    world.freeze(&child.to_string(), 2)?;
+    assert_eq!(world.journal_timelines(), Ok(vec![world.timeline]));
+    world.freeze(&world.own_timeline(), 2)?;
+    assert_eq!(world.journal_timelines(), Ok(Vec::new()));
+    Ok(())
+}
+
+#[test]
+fn a_malformed_b6_row_fails_the_listing_closed() -> TestResult {
+    let (world, _) = World::revoked()?;
+    world.freeze_out_of_range(&world.own_timeline(), 7)?;
+    assert_eq!(world.journal_timelines(), Err(Refusal::Corrupt));
+    Ok(())
+}
+
+#[test]
+fn a_stale_generation_is_fenced_from_the_listing() -> TestResult {
+    let (world, _) = World::revoked()?;
+    assert_eq!(
+        world
+            .store
+            .consent_revocation_journal_timelines(generation(2)?, &mut no_sleep),
+        Err(super::LEASED)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_third_row_fails_the_listing_closed() -> TestResult {
+    let (mut world, _) = World::revoked()?;
+    world.add_pending()?;
+    assert_eq!(world.journal_timelines(), Ok(vec![world.timeline]));
+    world.raw(
+        "INSERT INTO consent_revocation_journal (journal_seq, operation_id, generation,
+             timeline_id, subject_id, grantee_id, grant_seq, requested_fence,
+             binding_digest, state, abort_reason, event_id)
+         SELECT journal_seq + 10, randomblob(16), generation, timeline_id,
+             subject_id, grantee_id, grant_seq, requested_fence, binding_digest, state,
+             abort_reason, event_id
+         FROM consent_revocation_journal LIMIT 1",
+    )?;
+    assert_eq!(world.journal_timelines(), Err(Refusal::Corrupt));
     Ok(())
 }

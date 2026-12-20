@@ -30,6 +30,7 @@ enum Call {
     CatchUp(Operation, u64),
     Install(u64),
     Settle(Settle),
+    CatchUpJournal,
     Verify,
     Restamp,
     Publish,
@@ -40,6 +41,7 @@ struct Fake {
     intent: Result<ConsentRevocationIntentV1, Refusal>,
     appends: VecDeque<Result<Append, Refusal>>,
     catch_up: Result<(), Refusal>,
+    journal_catch_up: Result<(), Refusal>,
     verify: Result<(), Refusal>,
     restamp: Result<Option<Pending>, Refusal>,
     calls: Vec<Call>,
@@ -51,6 +53,7 @@ impl Fake {
             intent: Ok(recorded(1, 5)),
             appends: VecDeque::new(),
             catch_up: Ok(()),
+            journal_catch_up: Ok(()),
             verify: Ok(()),
             restamp: Ok(None),
             calls: Vec::new(),
@@ -100,6 +103,11 @@ impl ConsentRevocationPortV1 for Fake {
 
     fn settle_reservation(&mut self, settlement: Settle) {
         self.calls.push(Call::Settle(settlement));
+    }
+
+    fn catch_up_journal_timelines(&mut self) -> Result<(), Refusal> {
+        self.calls.push(Call::CatchUpJournal);
+        self.journal_catch_up
     }
 
     fn verify_journal(&mut self) -> Result<(), Refusal> {
@@ -409,7 +417,15 @@ fn a_receipt_that_contradicts_the_row_quarantines() {
 fn recovery_with_no_pending_row_publishes() {
     let mut fake = Fake::new();
     assert_eq!(recover_consent_revocation(&mut fake), Ok(None));
-    assert_eq!(fake.calls, vec![Call::Verify, Call::Restamp, Call::Publish]);
+    assert_eq!(
+        fake.calls,
+        vec![
+            Call::CatchUpJournal,
+            Call::Verify,
+            Call::Restamp,
+            Call::Publish
+        ]
+    );
 }
 
 #[test]
@@ -424,6 +440,7 @@ fn recovery_redrives_the_pending_row_before_it_publishes() {
     assert_eq!(
         fake.calls,
         vec![
+            Call::CatchUpJournal,
             Call::Verify,
             Call::Restamp,
             Call::Install(9),
@@ -458,11 +475,29 @@ fn recovery_resolves_a_session_that_is_already_revoked() {
 }
 
 #[test]
+fn a_failed_journal_catch_up_quarantines_before_the_readback() {
+    let mut fake = Fake::new();
+    fake.journal_catch_up = Err(Refusal::RetryBoundExhausted);
+    assert_eq!(recover_consent_revocation(&mut fake), Err(QUARANTINED));
+    assert_eq!(
+        fake.calls,
+        vec![Call::CatchUpJournal, quarantined(Cause::RetryExhausted)]
+    );
+}
+
+#[test]
 fn a_failed_readback_quarantines_and_never_publishes() {
     let mut fake = Fake::new();
     fake.verify = Err(Refusal::InventoryIncomplete);
     assert_eq!(recover_consent_revocation(&mut fake), Err(QUARANTINED));
-    assert_eq!(fake.calls, vec![Call::Verify, quarantined(Cause::Unknown)]);
+    assert_eq!(
+        fake.calls,
+        vec![
+            Call::CatchUpJournal,
+            Call::Verify,
+            quarantined(Cause::Unknown)
+        ]
+    );
 }
 
 #[test]
@@ -481,6 +516,7 @@ fn a_failed_restamp_quarantines_and_never_publishes() {
     assert_eq!(
         fake.calls,
         vec![
+            Call::CatchUpJournal,
             Call::Verify,
             Call::Restamp,
             quarantined(Cause::RetryExhausted)
