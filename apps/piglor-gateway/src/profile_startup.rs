@@ -86,6 +86,18 @@ async fn recover(
         .map_err(|error| ProfileStartupErrorV1::Recovery(error.into()))
 }
 
+fn prepare_host(
+    host: &mut ErasureExecutionHostV1,
+    signer: GatewayRevocationSignerV1,
+    authority: &ConsentAuthority,
+) -> Result<ConsentAppendPermit, ProfileStartupErrorV1> {
+    ensure_reconciled(host)?;
+    let permit = authority.serving_append_permit()?;
+    host.install_consent_revocation_signer(signer);
+    bind_leased_consent_authority(host, authority)?;
+    Ok(permit)
+}
+
 fn build_gateway(
     host: ErasureExecutionHostV1,
     permit: ConsentAppendPermit,
@@ -112,22 +124,25 @@ fn build_gateway(
 /// `registry` builds the action registry from the Gateway's authority.
 ///
 /// # Errors
-/// Returns the first failing step. After the Gateway was built, a failure
-/// drains and closes it before returning.
+/// Returns the first failing step. A refusal before the Gateway is built
+/// closes the host; after it was built, a failure drains and closes it.
 pub async fn start_profile_gateway(
     mut host: ErasureExecutionHostV1,
     inputs: ProfileStartupInputsV1,
     registry: impl FnOnce(ConsentAuthority) -> Result<PluginRegistry, pos_runtime::RuntimeError>,
 ) -> Result<Gateway, ProfileStartupErrorV1> {
-    ensure_reconciled(&host)?;
     let ProfileStartupInputsV1 {
         signer,
         authority,
         authorization,
     } = inputs;
-    let permit = authority.serving_append_permit()?;
-    host.install_consent_revocation_signer(signer);
-    bind_leased_consent_authority(&mut host, &authority)?;
+    let permit = match prepare_host(&mut host, signer, &authority) {
+        Ok(permit) => permit,
+        Err(refused) => {
+            let _closed = host.close();
+            return Err(refused);
+        }
+    };
     let gateway = build_gateway(host, permit, &authority, &authorization, registry)
         .map_err(ProfileStartupErrorV1::Construction)?;
     let recovered = recover(&gateway, &authority, &authorization).await;

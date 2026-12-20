@@ -615,6 +615,7 @@ mod composed {
                 ProfileStartupErrorV1::Binding(LeasedAuthorityBindingErrorV1::NotLeased)
             ))
         ));
+        assert_eq!(consented_chains_of(directory.path()), 0);
     }
 
     #[tokio::test]
