@@ -260,8 +260,7 @@ mod tests {
         assert!(!wal_header(&header(b"SQLite format 2\0", 2, 2)));
     }
 
-    #[test]
-    fn an_uncertain_child_lookup_refuses_instead_of_reporting_absence() -> TestResult {
+    fn private_store() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
         let directory = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
@@ -273,6 +272,32 @@ mod tests {
                 std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
             }
         }
+        Ok(directory)
+    }
+
+    #[test]
+    fn the_child_is_reported_absent_until_it_is_installed() -> TestResult {
+        let directory = private_store()?;
+        assert!(owner_store_namespace_absent_v1(
+            directory.path(),
+            "main.db"
+        )?);
+        assert_eq!(
+            install_owner_store_namespace_v1(directory.path(), "main.db")?,
+            OwnerStoreInstallationV1::Installed
+        );
+        assert!(!owner_store_namespace_absent_v1(
+            directory.path(),
+            "main.db"
+        )?);
+        assert!(owner_store_namespace_absent_v1(directory.path(), "missing.db").is_err());
+        assert!(!directory.path().join("missing.db").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_uncertain_child_lookup_refuses_instead_of_reporting_absence() -> TestResult {
+        let directory = private_store()?;
         let namespace = checked_namespace(directory.path(), "main.db")?;
         assert_eq!(child_absent(&namespace), Ok(true));
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o000))?;
