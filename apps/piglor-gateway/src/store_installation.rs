@@ -76,7 +76,16 @@ pub fn install_gateway_store_v1(
     // A path without a directory gives an empty one, which the installation
     // refuses as not absolute.
     let (directory, main) = sqlite_path.rsplit_once('/').unwrap_or(("", sqlite_path));
-    let directory = Path::new(directory);
+    register_then_install(sqlite_path, Path::new(directory), main, signer)
+}
+
+/// Register the signer when the namespace is absent, then install it.
+fn register_then_install(
+    sqlite_path: &str,
+    directory: &Path,
+    main: &str,
+    signer: &SigningKeyMaterial,
+) -> Result<OwnerStoreInstallationV1, GatewayStoreInstallationErrorV1> {
     if owner_store_namespace_absent_v1(directory, main)? {
         register_gateway_signer(sqlite_path, signer)?;
     }
@@ -156,14 +165,26 @@ pub fn execute(
     let [sqlite_path] = arguments else {
         return Err(GatewayStoreInstallationCommandErrorV1::Usage);
     };
-    let signer =
-        signer_from_credential(credential_directory.ok_or(CredentialErrorV1::Unavailable)?)?;
-    let installation = install_gateway_store_v1(sqlite_path, &signer)?;
+    let installation = signed_installation(sqlite_path, credential_directory)?;
     Ok(match installation {
         OwnerStoreInstallationV1::Installed => "Owner store installed",
         OwnerStoreInstallationV1::AlreadyInstalled => "Owner store already installed",
     }
     .to_owned())
+}
+
+/// Install the store with the signer read from `credential_directory`.
+fn signed_installation(
+    sqlite_path: &str,
+    credential_directory: Option<&Path>,
+) -> Result<OwnerStoreInstallationV1, GatewayStoreInstallationCommandErrorV1> {
+    credential_directory
+        .ok_or_else(|| GatewayStoreInstallationCommandErrorV1::from(CredentialErrorV1::Unavailable))
+        .and_then(signer_from_credential)
+        .and_then(|signer| {
+            install_gateway_store_v1(sqlite_path, &signer)
+                .map_err(GatewayStoreInstallationCommandErrorV1::from)
+        })
 }
 
 /// The signing key of the one credential in `credential_directory`.
