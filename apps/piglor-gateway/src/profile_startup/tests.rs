@@ -238,6 +238,20 @@ async fn a_store_without_an_erasure_host_cannot_be_provisioned() {
     assert!(matches!(refused, Err(ProfileProvisionErrorV1::NoHost)));
 }
 
+#[tokio::test]
+async fn a_closed_gateway_cannot_be_provisioned() {
+    let gateway = Gateway::new(Box::new(pos_store::memory::MemoryStore::new()));
+    ok(gateway.shutdown().await);
+    let refused = provision_over(&gateway, ok(provision_document(&DOCUMENT))).await;
+    drop(gateway);
+    assert!(matches!(
+        refused,
+        Err(ProfileProvisionErrorV1::Gateway(
+            GatewayError::StoreExecutorClosed
+        ))
+    ));
+}
+
 #[test]
 fn every_provisioning_refusal_has_a_fixed_text() {
     assert_eq!(
