@@ -192,8 +192,11 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    const fn new(payload: &'a [u8], ok: bool) -> Self {
-        Self { rest: payload, ok }
+    const fn new(payload: &'a [u8]) -> Self {
+        Self {
+            rest: payload,
+            ok: true,
+        }
     }
 
     const fn require(&mut self, condition: bool) {
@@ -350,7 +353,10 @@ trait Record: Wire {
 }
 
 fn decode<T: Record>(payload: &[u8]) -> Result<T, RecordErrorV1> {
-    let mut reader = Reader::new(payload, payload.len() <= T::MAX_BYTES);
+    if payload.len() > T::MAX_BYTES {
+        return Err(RecordErrorV1::Corrupt);
+    }
+    let mut reader = Reader::new(payload);
     let value = T::read(&mut reader);
     let canonical = reader.ok && write_bytes(&value) == payload;
     canonical.then_some(value).ok_or(RecordErrorV1::Corrupt)
@@ -455,6 +461,9 @@ fn hex_digest(text: &str) -> Option<[u8; 32]> {
         .map(|byte| char::from(byte).to_digit(16))
         .map(|digit| digit.map(|nibble| u8::try_from(nibble).unwrap_or_default()))
         .collect::<Option<Vec<u8>>>()?;
+    if nibbles.len() != 64 {
+        return None;
+    }
     let bytes = nibbles
         .chunks_exact(2)
         .map(|pair| pair.iter().fold(0, |acc, nibble| acc * 16 + nibble))

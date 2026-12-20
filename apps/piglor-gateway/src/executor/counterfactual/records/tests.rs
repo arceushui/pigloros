@@ -1155,6 +1155,7 @@ fn profile_identifiers_are_checked() {
     assert!(claim_ok(|claim| claim.profile_id = profile_of(64)));
     assert!(claim_ok(|claim| claim.profile_id = "a-b-v10".to_owned()));
     assert!(claim_ok(|claim| claim.profile_id = "a1-b2-v1".to_owned()));
+    assert!(claim_ok(|claim| claim.profile_id = "a-1-v1".to_owned()));
     assert_eq!(
         claim_refusal(|claim| claim.profile_id = profile_of(65)),
         BOUNDS
@@ -1238,7 +1239,15 @@ fn labels_and_rationales_are_bounded_texts() {
         |item| item.rationale = Some(widest)
     )));
     let (long, wide) = ("a".repeat(129), "é".repeat(65));
-    for label in ["", "\u{1f}", "\u{7f}", "a\tb", long.as_str(), wide.as_str()] {
+    for label in [
+        "",
+        "\u{0}",
+        "\u{1f}",
+        "\u{7f}",
+        "a\tb",
+        long.as_str(),
+        wide.as_str(),
+    ] {
         let edit = |request: &mut ForkRequestV1| request.label = label.to_owned();
         assert_eq!(request_refusal(edit), BOUNDS);
     }
@@ -1261,12 +1270,20 @@ fn request_cut_and_horizon_are_bounded() {
     );
 }
 
+fn member_interventions(count: usize) -> EnsembleRequestV1 {
+    edited(ensemble_request(), |request| {
+        request.forks[0].interventions = vec![intervention(0, "mood", 0, None); count];
+    })
+}
+
 #[test]
 fn ensemble_member_counts_are_bounded() {
     assert!(accepted(&ensemble_of(2)));
     assert!(accepted(&ensemble_of(16)));
     assert_eq!(refusal(&ensemble_of(1)), BOUNDS);
     assert_eq!(refusal(&ensemble_of(17)), BOUNDS);
+    assert!(accepted(&member_interventions(1_024)));
+    assert_eq!(refusal(&member_interventions(1_025)), BOUNDS);
     let empty = edited(ensemble_request(), |request| {
         request.forks[0].interventions.clear();
     });
@@ -1415,6 +1432,8 @@ fn failure_codes_are_kebab_case_of_bounded_length() {
     assert!(accepted(&edited(failed_result(), widest)));
     let slug = |result: &mut MemberResultV1| result.failure = Some(failure("a1-b2-c3", true));
     assert!(accepted(&edited(failed_result(), slug)));
+    let digit = |result: &mut MemberResultV1| result.failure = Some(failure("a-1", true));
+    assert!(accepted(&edited(failed_result(), digit)));
 }
 
 #[test]
@@ -1846,7 +1865,10 @@ fn head_positions(payload: &[u8]) -> Vec<usize> {
 }
 
 fn accepted_byte(payload: &[u8], decoder: Decoder, position: usize) -> Option<u8> {
-    let reserved = [0x1c, 0x1d, 0x1e, 0x1f, 0x5c, 0x5d, 0x5e, 0x5f];
+    let reserved = [
+        0x1c, 0x1d, 0x1e, 0x1f, 0x3c, 0x3d, 0x3e, 0x3f, 0x5c, 0x5d, 0x5e, 0x5f, 0x9c, 0x9d, 0x9e,
+        0x9f,
+    ];
     reserved.into_iter().find(|byte| {
         let mut changed = payload.to_vec();
         changed[position] = *byte;
@@ -1917,4 +1939,24 @@ fn hex_digest_reads_each_nibble_exactly() {
     let mut expected = [0_u8; 32];
     expected[..4].copy_from_slice(&[0xa5, 0x0f, 0x10, 0x80]);
     assert_eq!(hex_digest(&text), Some(expected));
+}
+
+#[test]
+fn hex_digest_needs_exactly_sixty_four_digits() {
+    assert_eq!(hex_digest(&"a".repeat(63)), None);
+    assert_eq!(hex_digest(&"ab".repeat(32)), Some([0xab; 32]));
+    assert_eq!(hex_digest(&"a".repeat(65)), None);
+}
+
+#[test]
+fn payloads_over_the_record_maximum_are_corrupt() {
+    let over = edited(content_of_size(MAX_CONTENT_BYTES), |content| {
+        content.request.label = "calm2".to_owned();
+    });
+    let payload = write_bytes(&over);
+    assert_eq!(payload.len(), MAX_CONTENT_BYTES + 1);
+    assert_eq!(
+        ForkContentV1::from_payload(&payload),
+        Err(RecordErrorV1::Corrupt)
+    );
 }
