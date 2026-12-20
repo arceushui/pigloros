@@ -159,7 +159,12 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// stored CRT1, `NotStoredKind` for an artifact kind the store does not hold, the
     /// `RemovalTooEarly` governance error before both bounds, `ReportNotPublished` for an
     /// unindexed report, `StillReferenced` for an object a published report names, and
-    /// `DigestConflict` when the tombstone was published under another CRT1 record.
+    /// `DigestConflict` when the stored CRT1 has another digest than the requested one or when
+    /// the stored tombstone disagrees with the CRT1 or the request in its artifact kind,
+    /// artifact digest, retention record digest or profile digest.
+    ///
+    /// A CRT1 belongs to the profile whose latest history names it and whose tombstone records
+    /// that profile, so a removal resumed through another profile is refused.
     pub fn remove_retired_v1(
         &mut self,
         request: &RemovalRequestV1<'_>,

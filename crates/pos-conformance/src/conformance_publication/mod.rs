@@ -741,6 +741,15 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                     ConformanceHistoryV1::from_canonical_cbor(&bytes)
                         .map_err(ConformancePublicationErrorV1::Governance)
                 })
+                .and_then(|history| {
+                    if history.profile_digest == *profile_digest {
+                        Ok(history)
+                    } else {
+                        Err(ConformancePublicationErrorV1::Governance(
+                            ConformanceGovernanceErrorV1::ProfileMismatch,
+                        ))
+                    }
+                })
             })
             .transpose()
     }

@@ -546,6 +546,61 @@ fn a_tombstone_under_another_retention_record_is_a_conflict() -> TestResult {
 }
 
 #[test]
+fn a_swapped_retention_record_is_refused_before_its_kind_is_judged() -> TestResult {
+    let (sandbox, mut publisher, inputs, mut store) = empty()?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let (named, _) = retire(
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::FixtureBundle,
+        name,
+    )?;
+    let swapped =
+        ConformanceRetentionV1::new([1; 32], ArtifactKind::NormativeSpec, "2025-01-01", 0)?;
+    fs::write(
+        sandbox
+            .path("store/records/crt1")
+            .join(hex(&named.record_digest))
+            .join("record.cbor"),
+        swapped.to_canonical_cbor()?,
+    )?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&named, PROFILE, "2027-01-01", 2))
+            .err(),
+        Some(Error::DigestConflict(StoreEntryV1::Record(
+            Kind::Retention,
+            named.record_digest
+        )))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_history_stored_under_another_profile_is_refused() -> TestResult {
+    let (_sandbox, mut publisher, _inputs, mut store) = empty()?;
+    let other = ConformanceHistoryV1::new([6; 32]).append(Kind::Retention, [1; 32])?;
+    store.create(
+        &StoreEntryV1::History {
+            profile_digest: PROFILE,
+            position: 1,
+        },
+        &other.to_canonical_cbor()?,
+    )?;
+    let record = retention(ArtifactKind::FixtureBundle, [1; 32])?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 2))
+            .err(),
+        Some(Error::Governance(
+            ConformanceGovernanceErrorV1::ProfileMismatch
+        ))
+    );
+    Ok(())
+}
+
+#[test]
 fn a_stored_retention_record_under_another_digest_is_refused() -> TestResult {
     let (sandbox, mut publisher, inputs, mut store) = empty()?;
     let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
@@ -583,7 +638,8 @@ fn a_stored_retention_record_under_another_digest_is_refused() -> TestResult {
 #[test]
 fn a_tombstone_that_disagrees_with_its_retention_record_is_refused_before_deleting() -> TestResult {
     type Edit = fn(&mut ConformanceRemovalV1);
-    let edits: [Edit; 3] = [
+    let edits: [Edit; 4] = [
+        |removal| removal.retention_record_digest = [3; 32],
         |removal| removal.artifact_digest = [9; 32],
         |removal| removal.artifact_kind = ArtifactKind::ConformanceProfile,
         |removal| removal.profile_digest = [6; 32],
