@@ -753,15 +753,31 @@ impl Record for ClaimRecordV1 {
 
 payload_methods!(ClaimRecordV1);
 
-const REPLAY_CLAIM_MAGIC: &str = "RRQ1";
+const REPLAY_TEXT_HEAD: [u8; 5] = [0x64, b'R', b'R', b'Q', b'1'];
 
-/// Whether `payload` is an array whose first field is the Replay claim magic.
+fn array_head_tail(payload: &[u8]) -> Option<&[u8]> {
+    let (first, rest) = payload.split_first()?;
+    match *first {
+        0x80..=0x97 => Some(rest),
+        0x98 => wide_head_tail(rest, 1, 24),
+        0x99 => wide_head_tail(rest, 2, 256),
+        _ => None,
+    }
+}
+
+fn wide_head_tail(rest: &[u8], width: usize, least: u64) -> Option<&[u8]> {
+    let (count, tail) = rest.split_at_checked(width)?;
+    let value = count
+        .iter()
+        .fold(0_u64, |acc, byte| (acc << 8) | u64::from(*byte));
+    (value >= least).then_some(tail)
+}
+
+/// Whether `payload` is a record-sized array in shortest form whose first field is the text `RRQ1`.
 #[must_use]
 pub fn is_replay_claim(payload: &[u8]) -> bool {
-    let mut reader = Reader::new(payload);
-    reader.head(4);
-    let magic = reader.text();
-    reader.ok && magic == REPLAY_CLAIM_MAGIC
+    payload.len() <= MAX_RECORD_BYTES
+        && array_head_tail(payload).is_some_and(|tail| tail.starts_with(&REPLAY_TEXT_HEAD))
 }
 
 /// One requested Intervention of a canonical request array.

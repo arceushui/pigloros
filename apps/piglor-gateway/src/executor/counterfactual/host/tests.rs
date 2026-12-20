@@ -153,6 +153,16 @@ fn the_first_of_two_stored_markers_is_the_existing_one() {
 }
 
 #[test]
+fn a_retry_on_a_full_timeline_finds_the_existing_marker() {
+    let (mut host, claim) = opened_with_claim();
+    let first = append_marker(&mut host, &marker_of(&claim));
+    let count = u64::try_from(event_ids(&mut host).len()).unwrap_or_default();
+    let retry = must(append_terminal_marker(&mut host, &marker_of(&claim), count));
+    assert_eq!(outcome(&retry), (false, outcome(&first).1));
+    assert_eq!(event_ids(&mut host).len(), 2);
+}
+
+#[test]
 fn another_claims_marker_does_not_end_this_claim() {
     let (mut host, claim) = opened_with_claim();
     let other = append_event(&mut host, REQUEST_EVENT_TYPE, vec![0xff], None);

@@ -83,6 +83,8 @@ const fn read_bounds() -> EventReadBounds {
 
 /// Read the host Timeline by its identity; a store that does not record it holds no claim.
 ///
+/// An Event over the record bounds refuses the whole read.
+///
 /// # Errors
 /// A host or read failure, including an Event over the record bounds.
 pub fn scan_requests(host: &mut ErasureExecutionHostV1) -> Result<RequestsScanV1, RequestsErrorV1> {
