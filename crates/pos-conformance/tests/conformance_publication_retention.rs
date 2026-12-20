@@ -546,6 +546,88 @@ fn a_tombstone_under_another_retention_record_is_a_conflict() -> TestResult {
 }
 
 #[test]
+fn a_stored_retention_record_under_another_digest_is_refused() -> TestResult {
+    let (sandbox, mut publisher, inputs, mut store) = empty()?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let (named, _) = retire(
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::FixtureBundle,
+        name,
+    )?;
+    let swapped = ConformanceRetentionV1::new(name, ArtifactKind::FixtureBundle, "2025-06-01", 0)?;
+    assert_ne!(named.record_digest, swapped.record_digest);
+    fs::write(
+        sandbox
+            .path("store/records/crt1")
+            .join(hex(&named.record_digest))
+            .join("record.cbor"),
+        swapped.to_canonical_cbor()?,
+    )?;
+    let before = tree_snapshot(&sandbox.path("store"))?;
+    assert_eq!(
+        publisher
+            .remove_retired_v1(&request(&named, PROFILE, "2027-01-01", 2))
+            .err(),
+        Some(Error::DigestConflict(StoreEntryV1::Record(
+            Kind::Retention,
+            named.record_digest
+        )))
+    );
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+    assert!(object_dir(&sandbox, "fixture-bundle", &name).exists());
+    Ok(())
+}
+
+#[test]
+fn a_tombstone_that_disagrees_with_its_retention_record_is_refused_before_deleting() -> TestResult {
+    type Edit = fn(&mut ConformanceRemovalV1);
+    let edits: [Edit; 3] = [
+        |removal| removal.artifact_digest = [9; 32],
+        |removal| removal.artifact_kind = ArtifactKind::ConformanceProfile,
+        |removal| removal.profile_digest = [6; 32],
+    ];
+    for edit in edits {
+        let (sandbox, mut publisher, inputs, mut store) = empty()?;
+        let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+        let (record, _) = retire(
+            &mut publisher,
+            &inputs,
+            PROFILE,
+            ArtifactKind::FixtureBundle,
+            name,
+        )?;
+        let mut forged = ConformanceRemovalV1 {
+            artifact_kind: ArtifactKind::FixtureBundle,
+            artifact_digest: name,
+            retention_record_digest: record.record_digest,
+            profile_digest: PROFILE,
+            removal_date: "2027-01-01".to_owned(),
+            current_stable_major: 2,
+            record_digest: [0; 32],
+        };
+        edit(&mut forged);
+        forged.record_digest = forged.computed_record_digest();
+        let tombstone = StoreEntryV1::Removal {
+            artifact_kind: ArtifactKind::FixtureBundle,
+            artifact_digest: name,
+        };
+        store.create(&tombstone, &forged.to_canonical_cbor()?)?;
+        let before = tree_snapshot(&sandbox.path("store"))?;
+        assert_eq!(
+            publisher
+                .remove_retired_v1(&request(&record, PROFILE, "2027-01-01", 2))
+                .err(),
+            Some(Error::DigestConflict(tombstone))
+        );
+        assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+        assert!(object_dir(&sandbox, "fixture-bundle", &name).exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_leftover_staging_directory_is_cleaned_by_the_next_removal() -> TestResult {
     let (sandbox, _publisher, _inputs, mut store) = empty()?;
     let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
@@ -779,35 +861,7 @@ fn objects_a_published_report_names_are_still_referenced() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     inputs.publish(&mut publisher)?;
-    let identity = ImplementationIdentityV1 {
-        implementation_id: "independent".to_owned(),
-        source_digest: [10; 32],
-        build_digest: [11; 32],
-        binary_digest: [12; 32],
-        public_contract_digest: [13; 32],
-        organization_id: None,
-    };
-    let mut promotion = ConformancePromotionV1 {
-        profile_digest: profile,
-        from_lifecycle: ProfileLifecycleV1::Draft,
-        to_lifecycle: ProfileLifecycleV1::Candidate,
-        first_reports: ConformancePromotionReportsV1 {
-            local_report_digest: [1; 32],
-            air_gapped_report_digest: [2; 32],
-        },
-        second_reports: ConformancePromotionReportsV1 {
-            local_report_digest: [3; 32],
-            air_gapped_report_digest: [4; 32],
-        },
-        first_implementation: identity.clone(),
-        second_implementation: identity,
-        shared_code_audit_digest: [8; 32],
-        waiver_conflict_snapshot_digest: [9; 32],
-        approver_ids: vec!["approver".to_owned()],
-        epoch: 1,
-        record_digest: [0; 32],
-    };
-    promotion.record_digest = promotion.computed_record_digest();
+    let promotion = candidate_promotion(profile);
     let retired_profile = retention(ArtifactKind::ConformanceProfile, profile)?;
     let history = ConformanceHistoryV1::new(profile)
         .append(Kind::Promotion, promotion.record_digest)?

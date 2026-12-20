@@ -184,6 +184,11 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .ok_or(ConformancePublicationErrorV1::RetentionRecordNotPublished)?;
         let retention = ConformanceRetentionV1::from_canonical_cbor(&retention_bytes)
             .map_err(ConformancePublicationErrorV1::Governance)?;
+        if retention.record_digest != request.retention_record_digest {
+            return Err(ConformancePublicationErrorV1::DigestConflict(
+                StoreEntryV1::Record(Kind::Retention, request.retention_record_digest),
+            ));
+        }
         let target = Target::of(&retention)?;
         retention
             .check_removal(request.today, request.current_stable_major)
@@ -199,7 +204,19 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             Some(stored) => {
                 let removal = ConformanceRemovalV1::from_canonical_cbor(&stored)
                     .map_err(ConformancePublicationErrorV1::Governance)?;
-                if removal.retention_record_digest != request.retention_record_digest {
+                let expected = (
+                    retention.retired_artifact_kind,
+                    retention.retired_artifact_digest,
+                    request.retention_record_digest,
+                    request.profile_digest,
+                );
+                let stored = (
+                    removal.artifact_kind,
+                    removal.artifact_digest,
+                    removal.retention_record_digest,
+                    removal.profile_digest,
+                );
+                if stored != expected {
                     return Err(ConformancePublicationErrorV1::DigestConflict(tombstone));
                 }
                 removal
