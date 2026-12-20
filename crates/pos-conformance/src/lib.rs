@@ -31,6 +31,7 @@ mod conformance_history;
 mod conformance_impact_analysis;
 mod conformance_promotion;
 mod conformance_promotion_gate;
+pub mod conformance_publication;
 mod conformance_retention;
 mod conformance_trust_admission;
 mod conformance_trust_policy;
