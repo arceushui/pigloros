@@ -5,7 +5,7 @@ pub mod support;
 
 use ed25519_dalek::SigningKey;
 use pos_conformance::draft_trust_policy_snapshot_bytes_v1;
-use pos_conformance::MAX_REPORT_ATTESTATION_BYTES_V1;
+use pos_conformance::{MAX_REPORT_ATTESTATION_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1};
 use pos_core::KeyRoleV1;
 use pos_crypto::dsse::{key_id_v1, DsseEnvelopeV1};
 use std::ffi::OsStr;
@@ -465,6 +465,46 @@ fn an_unreadable_input_is_refused_with_its_path() -> TestResult {
     assert!(result
         .stderr
         .starts_with(&format!("refused: cannot read {missing}: ")));
+    Ok(())
+}
+
+#[test]
+fn an_oversized_or_missing_file_is_refused() -> TestResult {
+    let files = Files::new()?;
+    let oversized = MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 + 1;
+    fs::write(files.sandbox.path("snapshot.tps1"), vec![0; oversized])?;
+    refused(
+        &run(&files.standard_policy_arguments(&files.file("out")))?,
+        1,
+        &format!(
+            "refused: {} is larger than {MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1} bytes\n",
+            files.file("snapshot.tps1")
+        ),
+    );
+    let result = run(&files.report_arguments("missing-key", "envelope.json"))?;
+    assert_eq!(result.code, Some(1));
+    assert!(result.stderr.starts_with(&format!(
+        "refused: cannot read {}: ",
+        files.file("missing-key")
+    )));
+    Ok(())
+}
+
+#[test]
+fn a_flag_value_that_is_not_utf8_is_a_usage_error() -> TestResult {
+    use std::os::unix::ffi::OsStrExt as _;
+    let files = Files::new()?;
+    let mut arguments: Vec<std::ffi::OsString> = files
+        .standard_policy_arguments(&files.file("out"))
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    let at = arguments
+        .iter()
+        .position(|argument| argument == "conformance-trust")
+        .ok_or("no policy id")?;
+    arguments[at] = OsStr::from_bytes(&[0xff, 0xfe]).to_owned();
+    refused(&run(&arguments)?, 2, "usage: --policy-id is not UTF-8\n");
     Ok(())
 }
 

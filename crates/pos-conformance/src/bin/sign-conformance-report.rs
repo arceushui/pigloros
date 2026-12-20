@@ -113,8 +113,7 @@ fn run(arguments: &[OsString]) -> Outcome {
         )?),
         Some("draft-snapshot") => {
             let flags = Flags::parse(rest, &["out"])?;
-            let snapshot = draft_trust_policy_snapshot_bytes_v1()
-                .map_err(|error| Failure::Refused(error.to_string()))?;
+            let snapshot = draft_trust_policy_snapshot_bytes_v1().map_err(refuse)?;
             written(&flags, &snapshot)
         }
         _ => Err(usage("unknown command")),
@@ -147,7 +146,7 @@ fn sign_report(flags: &Flags) -> Outcome {
         &material,
         identity,
     )
-    .map_err(|error| Failure::Refused(error.to_string()))?;
+    .map_err(refuse)?;
     flags.create("out", &envelope)?;
     Ok(format!("signed {}", hex_digest(&key_id)))
 }
@@ -200,15 +199,14 @@ fn sign_release(flags: &Flags) -> Outcome {
         registered(&flags.seed("key")?, KeyRoleV1::ConformanceEvaluatorSigning)?;
     let envelope =
         sign_evaluator_release_v1(&evaluator, &release, &mut registry, &material, identity)
-            .map_err(|error| Failure::Refused(error.to_string()))?;
+            .map_err(refuse)?;
     flags.create("out", &envelope)?;
     Ok(format!("signed {}", hex_digest(&key_id)))
 }
 
 fn trust_policy(flags: &Flags) -> Outcome {
     let snapshot = flags.file("snapshot", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?;
-    TrustPolicySnapshotV1::from_canonical_cbor(&snapshot)
-        .map_err(|error| Failure::Refused(error.to_string()))?;
+    TrustPolicySnapshotV1::from_canonical_cbor(&snapshot).map_err(refuse)?;
     let operator = flags.seed("operator-key")?;
     let operator_public = SigningKey::from_bytes(&operator).verifying_key().to_bytes();
     let evaluator_roots = flags.roots("evaluator-key")?;
@@ -242,13 +240,9 @@ fn trust_policy(flags: &Flags) -> Outcome {
         offline_valid_through: flags.text("valid-through")?,
         operator_signature: [0; 64],
     };
-    let message = policy
-        .operator_signature_message_v1()
-        .map_err(|error| Failure::Refused(error.to_string()))?;
+    let message = policy.operator_signature_message_v1().map_err(refuse)?;
     policy.operator_signature = SigningKey::from_bytes(&operator).sign(&message).to_bytes();
-    let bytes = policy
-        .to_canonical_cbor()
-        .map_err(|error| Failure::Refused(error.to_string()))?;
+    let bytes = policy.to_canonical_cbor().map_err(refuse)?;
     written(flags, &bytes)
 }
 
@@ -280,8 +274,12 @@ fn registered(seed: &[u8; 32], role: KeyRoleV1) -> Result<Registered, Failure> {
             material.material_digest(),
             Some(public_key),
         ))
-        .map_err(|error| Failure::Refused(error.to_string()))?;
+        .map_err(refuse)?;
     Ok((registry, material, identity, key_id))
+}
+
+fn refuse(error: impl std::fmt::Display) -> Failure {
+    Failure::Refused(error.to_string())
 }
 
 fn usage(message: &str) -> Failure {
