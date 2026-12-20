@@ -71,6 +71,10 @@ fn prepared_store(directory: &Path, plant: fn(&Path) -> TestResult) -> TestResul
     Ok(path)
 }
 
+fn planted_timeline() -> TimelineId {
+    TimelineId::from_ulid(ulid::Ulid::from_bytes([0x5a; 16]))
+}
+
 fn plant_pending_row(path: &Path) -> TestResult {
     let text = path.to_str().ok_or("path")?;
     let store = SqliteStore::open(text)?;
@@ -81,7 +85,7 @@ fn plant_pending_row(path: &Path) -> TestResult {
           grant_seq, requested_fence, binding_digest, state)
          VALUES (1, zeroblob(16), 1, ?1, ?2, ?3, 1, 2, zeroblob(32), 1)",
         rusqlite::params![
-            TimelineId::new().to_string(),
+            planted_timeline().to_string(),
             EntityId::new().to_string(),
             EntityId::new().to_string()
         ],
@@ -321,6 +325,36 @@ fn the_journal_retries_its_hold_on_the_callers_schedule() -> TestResult {
             .map(|row| row.is_none()),
         Ok(true)
     );
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_journal_timelines_are_listed_on_the_callers_schedule() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("leased composition carries a generation")?;
+    let mut slept = Vec::new();
+    let refused = fixture.while_busy(|| {
+        view.consent_revocation_journal_timelines(generation, &mut |wait| slept.push(wait))
+    })?;
+    assert_eq!(refused, Err(Refusal::RetryBoundExhausted));
+    assert_eq!(slept, backoff());
+    assert_eq!(
+        view.consent_revocation_journal_timelines(generation, &mut |_| {}),
+        Ok(Vec::new())
+    );
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_timeline_a_journal_row_names_is_listed() -> TestResult {
+    let fixture = Fixture::with_pending_row()?;
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("leased composition carries a generation")?;
+    let listed = view.consent_revocation_journal_timelines(generation, &mut |_| {})?;
+    assert_eq!(listed, vec![planted_timeline()]);
     view.close()?;
     Ok(())
 }

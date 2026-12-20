@@ -246,6 +246,17 @@ impl ConsentRevocationPortV1 for HostPort<'_> {
         self.settled = Some(settlement);
     }
 
+    fn catch_up_journal_timelines(&mut self) -> Result<(), Refusal> {
+        self.with_journal(|journal, generation| {
+            journal.timelines(generation, &mut std::thread::sleep)
+        })
+        .and_then(|timelines| {
+            timelines
+                .into_iter()
+                .try_for_each(|timeline| self.catch_up_timeline(timeline, None))
+        })
+    }
+
     fn verify_journal(&mut self) -> Result<(), Refusal> {
         self.with_journal(|journal, generation| journal.verify(generation, &mut std::thread::sleep))
     }
