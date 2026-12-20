@@ -1,6 +1,6 @@
 //! The host over the qualified owner-store view, and the managed close.
 
-use super::ErasureExecutionHostV1;
+use super::{ErasureExecutionHostV1, ErasureHostErrorV1};
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -8,7 +8,7 @@ use super::{
     consent_revocation::{ConsentRevocationJournalPortV1, ConsentRevocationJournalStoreV1},
     consent_snapshot::ConsentSnapshotPortV1,
     fence_ready::ErasureFenceReadyPortV1,
-    ErasureCoordinatorCompositionV1, ErasureHostErrorV1,
+    ErasureCoordinatorCompositionV1,
 };
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 use pos_core::{
@@ -46,6 +46,12 @@ pub enum ErasureHostCloseErrorV1 {
 
 /// What the host asks of a store that can refuse a call before it began.
 pub(super) trait QualifiedStorePortV1 {
+    /// Whether another participant committed since the host's inventory was
+    /// installed. A store with no other participant answers `false`. A call
+    /// refused as busy is `RecoveryUnavailable`; any other refusal is an
+    /// untrusted store.
+    fn inventory_baseline_moved(&self) -> Result<bool, ErasureHostErrorV1>;
+
     /// Whether the last call was refused before its operation began because
     /// the store was held by another participant. Reading it clears it.
     fn take_store_busy(&self) -> bool;
@@ -55,6 +61,10 @@ pub(super) trait QualifiedStorePortV1 {
 }
 
 impl QualifiedStorePortV1 for SqliteStore {
+    fn inventory_baseline_moved(&self) -> Result<bool, ErasureHostErrorV1> {
+        Ok(false)
+    }
+
     fn take_store_busy(&self) -> bool {
         false
     }
@@ -65,6 +75,10 @@ impl QualifiedStorePortV1 for SqliteStore {
 }
 
 impl QualifiedStorePortV1 for MemoryStore {
+    fn inventory_baseline_moved(&self) -> Result<bool, ErasureHostErrorV1> {
+        Ok(false)
+    }
+
     fn take_store_busy(&self) -> bool {
         false
     }
@@ -76,6 +90,15 @@ impl QualifiedStorePortV1 for MemoryStore {
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 impl QualifiedStorePortV1 for QualifiedHostStoreV1 {
+    fn inventory_baseline_moved(&self) -> Result<bool, ErasureHostErrorV1> {
+        Self::inventory_baseline_moved(self).map_err(|refusal| match refusal {
+            StoreRefusalV1::Busy => ErasureHostErrorV1::RecoveryUnavailable,
+            StoreRefusalV1::Quarantined | StoreRefusalV1::WrongSpan => {
+                ErasureHostErrorV1::AdapterFailure
+            }
+        })
+    }
+
     fn take_store_busy(&self) -> bool {
         matches!(
             self.take_store_refusal(),
@@ -190,6 +213,14 @@ impl ConsentRevocationJournalStoreV1 for QualifiedHostStoreV1 {
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<(), Refusal> {
         Self::verify_consent_revocation_journal(self, generation, sleep)
+    }
+
+    fn consent_revocation_journal_timelines(
+        &self,
+        generation: ConsentLeaseGenerationV1,
+        sleep: &mut dyn FnMut(Duration),
+    ) -> Result<Vec<TimelineId>, Refusal> {
+        Self::consent_revocation_journal_timelines(self, generation, sleep)
     }
 }
 

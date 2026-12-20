@@ -1,5 +1,3 @@
-//! Public restart-cleanup uncertainty and collection ownership contracts (ADR-125).
-
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -30,7 +28,6 @@ enum Operation {
 
 type Log = Rc<RefCell<Vec<Operation>>>;
 
-// Observe only public port calls; store semantics and probe scripts use the normal fakes.
 struct ObservedStore {
     inner: FakeStore,
     log: Log,
@@ -428,7 +425,6 @@ fn duplicate_folders_are_refused_before_any_probe_or_orphan_cleanup() -> TestRes
         );
         assert!(log.borrow().is_empty());
 
-        // The host corrects the collection through the public store, then explicitly retries.
         store.delete_record(&records[0])?;
         if records[1] != records[0] {
             store.delete_record(&records[1])?;

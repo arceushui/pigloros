@@ -1,6 +1,3 @@
-//! The owner-thread and surface-thread hand-off: the driver moves as an owned `Send` value, the
-//! owner thread blocks on the reply, and every way the channel can fail is a clean error.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::TryRecvError;
@@ -28,12 +25,10 @@ const UNAVAILABLE: BridgeError = BridgeError::Unavailable(UnavailableCode::Inter
 
 const PRF_UNSUPPORTED: BridgeError = BridgeError::Unavailable(UnavailableCode::PrfUnsupported);
 
-/// A surface thread that vanished after accepting a driver: its browser may still be alive.
 const ABANDONED: BridgeError = BridgeError::Quarantine(QuarantineCode::CleanupTimeout);
 
 const fn assert_send<T: Send>() {}
 
-/// Serve the surface half on its own thread, with a fake surface built on that thread.
 fn spawn_surface(
     page: HonestConfig,
     config: SurfaceConfig,
@@ -84,7 +79,6 @@ fn an_enrollment_runs_across_two_threads_and_the_prf_never_leaves_the_driver() -
     );
     assert_eq!(bridge.status(), BridgeStatus::Ready);
     drop(bridge);
-    // Two ceremonies opened two environments on the surface thread.
     assert_eq!(
         surface.join().map_err(|_| "the surface thread panicked")?,
         Ok(2)
@@ -187,8 +181,6 @@ fn the_endpoint_can_poll_without_blocking_and_notices_a_missing_owner() {
         let polled = matches!(request, Some(SurfaceRequest::PollQuarantine));
         let delivered = endpoint.reply_poll(QuarantinePoll::default());
         let end = endpoint.recv();
-        // The owner drops its request sender before its reply receiver, so one reply may still
-        // be buffered; the second one cannot be, and fails once the receiver is gone.
         let buffered = endpoint.reply_poll(QuarantinePoll::default());
         let delivered_last = endpoint.reply_poll(QuarantinePoll::default());
         (polled, delivered, end.is_none(), buffered && delivered_last)
@@ -258,8 +250,6 @@ fn a_surface_thread_that_vanishes_mid_ceremony_leaves_the_bridge_quarantined() -
     Ok(())
 }
 
-/// A host that reports a quarantine and also hands the driver back, which a correct host never
-/// does; the bridge must still be able to clear the quarantine through `poll_quarantine`.
 struct ConfusedHost {
     release: Rc<RefCell<Option<CeremonyDriver>>>,
 }
@@ -332,7 +322,6 @@ fn a_second_quarantine_keeps_both_drivers_until_each_is_cleaned() {
     let later = CeremonyDriver::for_test(create_plan(&FakeClock::start()).with_generation(5));
     let second = keeper.finish(later, Err(ABANDONED));
     assert!(second.driver.is_none());
-    // Only the second driver reports its cleanup done: the first stays held.
     let cleaned = keeper.poll(|held| held.generation() == 5);
     assert!(cleaned.remaining);
     assert_eq!(cleaned.driver.map(|held| held.generation()), Some(5));
@@ -344,8 +333,6 @@ fn a_second_quarantine_keeps_both_drivers_until_each_is_cleaned() {
     assert!(keeper.poll(|_| true).driver.is_none());
 }
 
-/// A host over a keeper the test shares, so it can add a second quarantined driver and choose
-/// which one reports its cleanup done.
 struct SharedKeeperHost {
     keeper: Rc<RefCell<QuarantineKeeper>>,
     clean_the_extra: Rc<Cell<bool>>,
@@ -384,7 +371,6 @@ fn the_bridge_stays_quarantined_until_the_host_holds_no_quarantined_driver() -> 
         bridge.unlock(&binding, &bytes32(0x60), &mut port).err(),
         Some(ABANDONED)
     );
-    // A second quarantined driver is a host bug, but its browser may be alive.
     let extra = CeremonyDriver::for_test(create_plan(&FakeClock::start()).with_generation(5));
     assert!(keeper
         .borrow_mut()
@@ -392,7 +378,6 @@ fn the_bridge_stays_quarantined_until_the_host_holds_no_quarantined_driver() -> 
         .driver
         .is_none());
     let quarantined = BridgeStatus::Quarantined(QuarantineCode::CleanupTimeout);
-    // The bridge's own driver is cleaned first: the extra one is still held.
     assert_eq!(bridge.poll_quarantine(), quarantined);
     assert_eq!(bridge.poll_quarantine(), quarantined);
     clean_the_extra.set(true);
@@ -400,8 +385,6 @@ fn the_bridge_stays_quarantined_until_the_host_holds_no_quarantined_driver() -> 
     Ok(())
 }
 
-/// A host that breaks the contract by dropping the driver without a quarantine: after one reply
-/// the bridge no longer holds its slots.
 struct DroppingHost {
     inner: FakeHost,
     fail_first: Option<BridgeError>,
@@ -448,7 +431,6 @@ fn dropping_bridge(
 #[test]
 fn a_failed_ceremony_with_a_dropped_driver_leaves_no_slots_for_later_calls() -> TestResult {
     let mut port = FakeEnrollment::new();
-    // The ceremony fails and the host keeps no driver: the next calls have no slots.
     let mut failed = dropping_bridge(Some(PRF_UNSUPPORTED))?;
     assert_eq!(failed.enroll(&context(), &mut port), Err(PRF_UNSUPPORTED));
     assert_eq!(failed.status(), BridgeStatus::Ready);
@@ -468,8 +450,6 @@ fn a_successful_ceremony_with_a_dropped_driver_fails_enrollment_at_the_slots() -
     let mut late = dropping_bridge(None)?;
     assert_eq!(late.enroll(&context(), &mut port), Err(UNAVAILABLE));
     assert_eq!(late.status(), BridgeStatus::Ready);
-    // The create ceremony ran and the registration was checked as unbound; the failure then
-    // came from the slots (`with_slots`), before any seal, abandon or commit.
     assert_eq!(port.calls, [Call::Unbound]);
     Ok(())
 }

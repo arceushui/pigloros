@@ -764,6 +764,10 @@ fn a_port_over_a_host_without_a_journal_is_indeterminate() {
         Err(Refusal::Indeterminate)
     );
     assert_eq!(port.verify_journal(), Err(Refusal::Indeterminate));
+    assert_eq!(
+        port.catch_up_journal_timelines(),
+        Err(Refusal::Indeterminate)
+    );
 }
 
 const FENCED: Refusal = Refusal::Authority(StoreAuthorityError::LeaseFenced);
@@ -778,6 +782,7 @@ fn a_stale_lease_generation_fences_the_readback() {
     let mut port = host_port(&mut host, &authority, stale, (permit, None));
     assert_eq!(port.verify_journal(), Err(FENCED));
     assert_eq!(port.restamp_pending().err(), Some(FENCED));
+    assert_eq!(port.catch_up_journal_timelines(), Err(FENCED));
 }
 
 #[test]
@@ -963,6 +968,33 @@ async fn recovery_redrives_the_pending_row_once() {
     drop(executor);
     assert_eq!(world.revoked_events(), 1);
     assert_eq!(world.journal_rows(2), 1);
+}
+
+#[tokio::test]
+async fn recovery_catches_up_the_timeline_a_committed_row_names() {
+    let fence = held_fence().await;
+    let world = world();
+    let authority = leased();
+    let executor = recover(&world, &authority, true);
+    let first = executor
+        .recover_consent_revocation(authority.clone(), &fence)
+        .await;
+    assert!(matches!(
+        first,
+        Ok(Some(ConsentRevocationResolutionV1::Committed { .. }))
+    ));
+    ok(authority.restore_from_history_entries(world.timeline, &[]));
+    let forgotten = authority.begin_revocation_on_timeline(world.timeline, &world.revocation(99));
+    assert_eq!(forgotten.err(), Some(ConsentError::NoConsent));
+    let second = executor
+        .recover_consent_revocation(authority.clone(), &fence)
+        .await;
+    drop(fence);
+    assert!(matches!(second, Ok(None)));
+    let restored = authority.begin_revocation_on_timeline(world.timeline, &world.revocation(99));
+    assert_eq!(restored.err(), Some(ConsentError::Revoked));
+    assert!(executor.shutdown().await.is_ok());
+    drop(executor);
 }
 
 #[tokio::test]

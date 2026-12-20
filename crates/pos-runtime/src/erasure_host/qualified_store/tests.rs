@@ -41,6 +41,8 @@ use super::super::{
 };
 use super::QualifiedStorePortV1;
 
+mod second_writer;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const MAIN: &str = "store.db";
@@ -79,6 +81,10 @@ fn plant_lease_generation(path: &Path) -> TestResult {
     Ok(())
 }
 
+fn planted_timeline() -> TimelineId {
+    TimelineId::from_ulid(ulid::Ulid::from_bytes([0x5a; 16]))
+}
+
 fn insert_pending_row(path: &Path) -> TestResult {
     rusqlite::Connection::open(path)?.execute(
         "INSERT INTO consent_revocation_journal
@@ -86,12 +92,34 @@ fn insert_pending_row(path: &Path) -> TestResult {
           grant_seq, requested_fence, binding_digest, state)
          VALUES (1, zeroblob(16), 1, ?1, ?2, ?3, 1, 2, zeroblob(32), 1)",
         rusqlite::params![
-            TimelineId::new().to_string(),
+            planted_timeline().to_string(),
             EntityId::new().to_string(),
             EntityId::new().to_string()
         ],
     )?;
     Ok(())
+}
+
+static OCCUPIED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static VACATED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn occupy() {
+    let mut occupied = OCCUPIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *occupied {
+        occupied = VACATED
+            .wait(occupied)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    *occupied = true;
+}
+
+fn vacate() {
+    *OCCUPIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    VACATED.notify_one();
 }
 
 struct Fixture {
@@ -112,6 +140,7 @@ impl Drop for Fixture {
         reclaim_retained_connections_for_test();
         release_retired_roots_in(self.directory.path());
         release_claimed_identity_for_test(self.key);
+        vacate();
     }
 }
 
@@ -125,10 +154,16 @@ impl Fixture {
     }
 
     fn build(plant: fn(&Path) -> TestResult) -> TestResult<Self> {
-        let directory = private_directory()?;
-        prepared_store(directory.path(), plant)?;
-        let key = identity_of(&directory.path().join(MAIN))?;
-        Ok(Self { directory, key })
+        occupy();
+        let built = private_directory().and_then(|directory| {
+            prepared_store(directory.path(), plant)?;
+            let key = identity_of(&directory.path().join(MAIN))?;
+            Ok(Self { directory, key })
+        });
+        if built.is_err() {
+            vacate();
+        }
+        built
     }
 
     fn view(&self) -> TestResult<(QualifiedHostStoreV1, Option<ConsentLeaseGenerationV1>)> {
@@ -409,6 +444,30 @@ fn the_journal_port_restamps_a_pending_row_and_fences_a_stale_generation() -> Te
         &mut no_sleep,
     )?;
     assert_eq!(restamped.map(|(_, _, fence)| fence), Some(2));
+    view.close().map_err(|_| "close")?;
+    Ok(())
+}
+
+#[test]
+fn the_journal_port_lists_the_row_timelines_and_fences_a_stale_generation() -> TestResult {
+    let fixture = Fixture::with_pending_row()?;
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("a leased composition carries a generation")?;
+    let later = ConsentLeaseGenerationV1::new(generation.get() + 1).ok_or("generation")?;
+    assert!(
+        ConsentRevocationJournalStoreV1::consent_revocation_journal_timelines(
+            &view,
+            later,
+            &mut no_sleep
+        )
+        .is_err()
+    );
+    let listed = ConsentRevocationJournalStoreV1::consent_revocation_journal_timelines(
+        &view,
+        generation,
+        &mut no_sleep,
+    )?;
+    assert_eq!(listed, vec![planted_timeline()]);
     view.close().map_err(|_| "close")?;
     Ok(())
 }
