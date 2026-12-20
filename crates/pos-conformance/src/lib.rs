@@ -20,6 +20,7 @@ pub(crate) const TPS1_MAX_TRUST_ROOTS: usize = 64;
 pub(crate) const TPS1_MAX_REVOKED_KEYS: usize = 4_096;
 pub(crate) const TPS1_MAX_REVOKED_ARTIFACTS: usize = 4_096;
 
+pub mod atomic_tree_publication;
 pub mod authoritative_comparison;
 mod bundle_contract;
 #[cfg(test)]
