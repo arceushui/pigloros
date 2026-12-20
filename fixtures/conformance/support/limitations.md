@@ -90,9 +90,7 @@ exists: once the Gateway owns its erasure host, no Gateway API or route runs an
 erasure command.
 
 For the artifact-integrity layer: results are Local-relaxation engineering
-evidence, not hosted conformance. They are produced by running the public
-fixtures against an artifact built from the repository and signed with
-repository test keys; no production release authority stands behind them.
+evidence, not hosted conformance.
 
 For the plugin-conformance layer: results are Local-relaxation engineering
 evidence, not hosted conformance. This includes the runs in the dual-architecture
@@ -100,14 +98,10 @@ QEMU TCG dev/test lane described above: they are test evidence, not Tier-1
 production release authority or Stable promotion.
 
 For the knowledge-non-interference layer: results are Local-relaxation
-engineering evidence, not hosted conformance. The non-interference cases run
-against the in-repository Experiment host and its fixture adapters, signed with
-repository test keys.
+engineering evidence, not hosted conformance.
 
 For the metric-conformance layer: results are Local-relaxation engineering
-evidence, not hosted conformance. They are recomputed from public fixture inputs
-by the repository evaluator and signed with repository test keys.
+evidence, not hosted conformance.
 
 For the empirical-evaluation layer: results are Local-relaxation engineering
-evidence, not hosted conformance. No empirical claim is made beyond the public
-fixture coordinates.
+evidence, not hosted conformance.

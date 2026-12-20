@@ -266,14 +266,6 @@ fn a_trust_policy_that_cannot_be_built_is_refused_with_its_reason() -> TestResul
     let one = |key: &str| vec![key.to_owned()];
     let cases = [
         (
-            files.policy_arguments(&[], &one(&nine), "out"),
-            "refused: --report-key is required at least once\n",
-        ),
-        (
-            files.policy_arguments(&one(&seven), &[], "out"),
-            "refused: --evaluator-key is required at least once\n",
-        ),
-        (
             files.policy_arguments(&one(&operator), &one(&nine), "out"),
             "refused: the operator key is also a --report-key root\n",
         ),
@@ -296,6 +288,65 @@ fn a_trust_policy_that_cannot_be_built_is_refused_with_its_reason() -> TestResul
         arguments[at] = files.file("out");
         refused(&run(&arguments)?, 1, stderr);
     }
+    assert!(!files.sandbox.path("out").exists());
+    Ok(())
+}
+
+#[test]
+fn a_trust_policy_root_is_a_valid_public_key_given_as_lowercase_hex() -> TestResult {
+    use std::os::unix::ffi::OsStrExt as _;
+    let files = Files::new()?;
+    let (seven, nine) = (public_hex(7), public_hex(9));
+    let out = files.file("out");
+    let invalid_hex = "usage: --report-key is not 64 lowercase hex digits\n";
+    for key in [seven.to_uppercase(), seven[1..].to_owned()] {
+        refused(
+            &run(&files.policy_arguments(&[key], std::slice::from_ref(&nine), &out))?,
+            2,
+            invalid_hex,
+        );
+    }
+    refused(
+        &run(&files.policy_arguments(&[], std::slice::from_ref(&nine), &out))?,
+        2,
+        "usage: --report-key is required at least once\n",
+    );
+    refused(
+        &run(&files.policy_arguments(std::slice::from_ref(&seven), &[], &out))?,
+        2,
+        "usage: --evaluator-key is required at least once\n",
+    );
+    for (flag, message) in [
+        ("--report-key", invalid_hex),
+        (
+            "--evaluator-key",
+            "usage: --evaluator-key is not 64 lowercase hex digits\n",
+        ),
+    ] {
+        let mut arguments: Vec<std::ffi::OsString> = files
+            .policy_arguments(
+                std::slice::from_ref(&seven),
+                std::slice::from_ref(&nine),
+                &out,
+            )
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let at = arguments
+            .iter()
+            .position(|argument| argument == flag)
+            .ok_or("no key flag")?;
+        arguments[at + 1] = OsStr::from_bytes(&[0xff; 64]).to_owned();
+        refused(&run(&arguments)?, 2, message);
+    }
+    let not_a_key = (1..=u8::MAX)
+        .find(|byte| ed25519_dalek::VerifyingKey::from_bytes(&[*byte; 32]).is_err())
+        .ok_or("every repeated byte is a point")?;
+    refused(
+        &run(&files.policy_arguments(&[hex(&[not_a_key; 32])], &[nine], &out))?,
+        1,
+        "refused: CTP1 conformance trust policy field is out of bounds\n",
+    );
     assert!(!files.sandbox.path("out").exists());
     Ok(())
 }
@@ -369,6 +420,18 @@ fn no_command_replaces_an_existing_output_file_or_leaves_a_temporary() -> TestRe
 }
 
 #[test]
+fn an_existing_temporary_file_survives_a_refused_write() -> TestResult {
+    let files = Files::new()?;
+    fs::write(files.sandbox.path(".envelope.json.tmp"), b"mine")?;
+    let result = run(&files.report_arguments("seed7", "envelope.json"))?;
+    assert_eq!(result.code, Some(1));
+    assert!(result.stderr.starts_with("refused: cannot write "));
+    assert_eq!(files.written(".envelope.json.tmp")?, b"mine");
+    assert!(!files.sandbox.path("envelope.json").exists());
+    Ok(())
+}
+
+#[test]
 fn an_embedded_report_that_is_not_cnr1_is_refused() -> TestResult {
     let files = Files::new()?;
     fs::write(files.sandbox.path("report.cnr1"), b"not cbor")?;
@@ -422,7 +485,7 @@ fn artifacts_that_do_not_match_the_report_are_refused_before_signing() -> TestRe
 fn a_key_file_is_64_lowercase_hex_digits_and_at_most_one_final_line_feed() -> TestResult {
     let files = Files::new()?;
     let digits = hex(&[7; 32]);
-    let invalid = "usage: --key is not a 64-digit hex seed file\n";
+    let invalid = "usage: --key is not 64 lowercase hex digits with an optional final line feed\n";
     let cases = [
         (digits.clone(), 0, ""),
         (format!("{digits}\n"), 0, ""),
@@ -551,6 +614,14 @@ fn bad_usage_exits_two_and_names_the_problem() -> TestResult {
         &run(&["draft-snapshot"])?,
         2,
         "usage: --out is required exactly once\n",
+    );
+    let mut broken = files.report_arguments("seed7", "envelope.json");
+    broken.extend(strings(&["--diagnostics-digest", "zz"]));
+    fs::remove_file(files.sandbox.path("subject.bin"))?;
+    refused(
+        &run(&broken)?,
+        2,
+        "usage: --diagnostics-digest is not 64 lowercase hex digits\n",
     );
     let mut twice = files.report_arguments("seed7", "envelope.json");
     twice.extend(strings(&["--key", &files.file("seed8")]));

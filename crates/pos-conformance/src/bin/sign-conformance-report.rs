@@ -13,11 +13,15 @@
 //!
 //! A key file holds one Ed25519 seed as 64 lowercase hex digits and an optional final `\n`; any
 //! other content is a usage error. The root keys of `trust-policy` are public keys given as 64
-//! lowercase hex digits, at least one of each kind. The output file must not exist: it is
-//! written under a temporary name and linked into place, so a failed write leaves nothing. One line goes to stdout on success (exit 0): `signed <key id>`
-//! for the two signing commands and `written <blake3 of the output>` for the others. A refusal
-//! prints `refused: <reason>` to stderr (exit 1) and bad usage prints `usage: <reason>` to
-//! stderr (exit 2). The keys in the repository under `fixtures/conformance/trust` are test
+//! lowercase hex digits, at least one of each kind. A flag value may not start with `--`. The
+//! output file must not exist: it is written to `.<name>.tmp` beside it, synced and linked into
+//! place, so a failed write leaves nothing; an existing temporary file is never touched.
+//!
+//! One line goes to stdout on success (exit 0): `signed <key id>` for the two signing commands
+//! and `written <blake3 of the output>` for the others. If that write fails the output file
+//! stays and the exit is 1 with a stderr diagnostic. A refusal prints `refused: <reason>` to
+//! stderr (exit 1) and bad usage prints `usage: <reason>` to stderr (exit 2); every flag, key
+//! file and hex or text value is checked before any input file is read. The keys in the repository under `fixtures/conformance/trust` are test
 //! fixtures only and carry no authority.
 
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -54,7 +58,13 @@ fn main() -> ExitCode {
     match run(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(line) => match writeln!(std::io::stdout().lock(), "{line}") {
             Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::from(1),
+            Err(error) => {
+                drop(writeln!(
+                    std::io::stderr().lock(),
+                    "refused: cannot write the result to stdout: {error}"
+                ));
+                ExitCode::from(1)
+            }
         },
         Err(Failure::Refused(message)) => {
             drop(writeln!(std::io::stderr().lock(), "refused: {message}"));
@@ -113,6 +123,7 @@ fn run(arguments: &[OsString]) -> Outcome {
         )?),
         Some("draft-snapshot") => {
             let flags = Flags::parse(rest, &["out"])?;
+            flags.require(&["out"])?;
             let snapshot = draft_trust_policy_snapshot_bytes_v1().map_err(refuse)?;
             written(&flags, &snapshot)
         }
@@ -121,18 +132,28 @@ fn run(arguments: &[OsString]) -> Outcome {
 }
 
 fn sign_report(flags: &Flags) -> Outcome {
+    flags.require(&[
+        "cnr1",
+        "subject",
+        "profile",
+        "fixture-bundle",
+        "evaluator",
+        "key",
+        "out",
+    ])?;
+    let diagnostics = flags
+        .has("diagnostics-digest")
+        .then(|| flags.hex("diagnostics-digest"))
+        .transpose()?;
+    let seed = flags.seed("key")?;
     let cnr1 = flags.file("cnr1", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
     let subject = flags.file("subject", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
     let profile = flags.file("profile", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
     let fixture_bundle = flags.file("fixture-bundle", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
     let evaluator = flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
-    let diagnostics = flags
-        .has("diagnostics-digest")
-        .then(|| flags.hex("diagnostics-digest"))
-        .transpose()?;
     check_subjects(&cnr1, &subject, &profile, &fixture_bundle, &evaluator)?;
     let (mut registry, material, identity, key_id) =
-        registered(&flags.seed("key")?, KeyRoleV1::ConformanceReportSigning)?;
+        registered(&seed, KeyRoleV1::ConformanceReportSigning)?;
     let envelope = sign_report_attestation_v1(
         &cnr1,
         ReportAttestationArtifactsV1 {
@@ -188,15 +209,17 @@ fn check_subjects(
 }
 
 fn sign_release(flags: &Flags) -> Outcome {
-    let evaluator = flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
+    flags.require(&["evaluator", "key", "out"])?;
     let release = EvaluatorReleaseV1 {
         protocol_digest: flags.hex("protocol-digest")?,
         protocol_version: flags.text("protocol-version")?,
         source_digest: flags.hex("source-digest")?,
         build_provenance_digest: flags.hex("provenance-digest")?,
     };
+    let seed = flags.seed("key")?;
+    let evaluator = flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
     let (mut registry, material, identity, key_id) =
-        registered(&flags.seed("key")?, KeyRoleV1::ConformanceEvaluatorSigning)?;
+        registered(&seed, KeyRoleV1::ConformanceEvaluatorSigning)?;
     let envelope =
         sign_evaluator_release_v1(&evaluator, &release, &mut registry, &material, identity)
             .map_err(refuse)?;
@@ -205,21 +228,20 @@ fn sign_release(flags: &Flags) -> Outcome {
 }
 
 fn trust_policy(flags: &Flags) -> Outcome {
-    let snapshot = flags.file("snapshot", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?;
-    TrustPolicySnapshotV1::from_canonical_cbor(&snapshot).map_err(refuse)?;
-    let operator = flags.seed("operator-key")?;
-    let operator_public = SigningKey::from_bytes(&operator).verifying_key().to_bytes();
+    flags.require(&["snapshot", "out"])?;
+    let policy_id = flags.text("policy-id")?;
+    let minimum_version = flags.text("minimum-protocol-version")?;
+    let valid_through = flags.text("valid-through")?;
+    let operator = SigningKey::from_bytes(&flags.seed("operator-key")?);
+    let operator_public = operator.verifying_key().to_bytes();
     let evaluator_roots = flags.roots("evaluator-key")?;
     let report_roots = flags.roots("report-key")?;
+    let snapshot = flags.file("snapshot", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?;
+    TrustPolicySnapshotV1::from_canonical_cbor(&snapshot).map_err(refuse)?;
     for (name, roots) in [
         ("--report-key", &report_roots),
         ("--evaluator-key", &evaluator_roots),
     ] {
-        if roots.is_empty() {
-            return Err(Failure::Refused(format!(
-                "{name} is required at least once"
-            )));
-        }
         if roots.contains(&operator_public) {
             return Err(Failure::Refused(format!(
                 "the operator key is also a {name} root"
@@ -227,7 +249,7 @@ fn trust_policy(flags: &Flags) -> Outcome {
         }
     }
     let mut policy = ConformanceTrustPolicyV1 {
-        policy_id: flags.text("policy-id")?,
+        policy_id,
         epoch: 1,
         previous_policy_digest: None,
         trust_policy_snapshot_digest: *blake3::hash(&snapshot).as_bytes(),
@@ -236,12 +258,12 @@ fn trust_policy(flags: &Flags) -> Outcome {
         revoked_key_ids: Vec::new(),
         revoked_evaluator_binary_digests: Vec::new(),
         revoked_report_digests: Vec::new(),
-        minimum_evaluator_protocol_version: flags.text("minimum-protocol-version")?,
-        offline_valid_through: flags.text("valid-through")?,
+        minimum_evaluator_protocol_version: minimum_version,
+        offline_valid_through: valid_through,
         operator_signature: [0; 64],
     };
     let message = policy.operator_signature_message_v1().map_err(refuse)?;
-    policy.operator_signature = SigningKey::from_bytes(&operator).sign(&message).to_bytes();
+    policy.operator_signature = operator.sign(&message).to_bytes();
     let bytes = policy.to_canonical_cbor().map_err(refuse)?;
     written(flags, &bytes)
 }
@@ -344,6 +366,10 @@ impl Flags {
         }
     }
 
+    fn require(&self, names: &[&str]) -> Result<(), Failure> {
+        names.iter().try_for_each(|name| self.one(name).map(drop))
+    }
+
     fn file(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, Failure> {
         read(self.one(name)?, max_bytes)
     }
@@ -371,8 +397,11 @@ impl Flags {
             .map_err(|error| {
                 Failure::Refused(format!("cannot read {}: {error}", path.to_string_lossy()))
             })?;
-        seed_from_file(&bytes)
-            .ok_or_else(|| Failure::Usage(format!("--{name} is not a 64-digit hex seed file")))
+        seed_from_file(&bytes).ok_or_else(|| {
+            Failure::Usage(format!(
+                "--{name} is not 64 lowercase hex digits with an optional final line feed"
+            ))
+        })
     }
 
     /// The sorted public keys given as hex for `name`.
@@ -386,6 +415,11 @@ impl Flags {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if roots.is_empty() {
+            return Err(Failure::Usage(format!(
+                "--{name} is required at least once"
+            )));
+        }
         roots.sort_unstable();
         Ok(roots)
     }
@@ -394,16 +428,21 @@ impl Flags {
     fn create(&self, name: &str, bytes: &[u8]) -> Result<(), Failure> {
         let path = Path::new(self.one(name)?);
         let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-        let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-        let result = std::fs::OpenOptions::new()
+        let temporary = path.with_file_name(format!(".{file_name}.tmp"));
+        let failed = |error: std::io::Error| {
+            Failure::Refused(format!("cannot write {}: {error}", path.display()))
+        };
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)
-            .and_then(|mut file| file.write_all(bytes))
+            .map_err(failed)?;
+        let result = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
             .and_then(|()| std::fs::hard_link(&temporary, path));
         drop(std::fs::remove_file(&temporary));
-        result
-            .map_err(|error| Failure::Refused(format!("cannot write {}: {error}", path.display())))
+        result.map_err(failed)
     }
 }
 
