@@ -8,9 +8,10 @@ use pos_conformance::conformance_publication::{
     ConformanceTrustBundleV1, ConformanceTrustPinsV1, PublicationOutcomeV1, ReportPublicationV1,
 };
 use pos_conformance::{
-    draft_trust_policy_snapshot_bytes_v1, sign_report_attestation_v1, ConformanceKeyRefusalV1,
-    ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1, ConformanceTrustAnchorV1,
-    ConformanceTrustPolicyV1, ConformanceTrustRoleV1, ReportAttestationArtifactsV1,
+    draft_trust_policy_snapshot_bytes_v1, hex_digest, sign_report_attestation_v1,
+    ConformanceKeyRefusalV1, ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1,
+    ConformanceTrustAnchorV1, ConformanceTrustPolicyV1, ConformanceTrustRoleV1,
+    ReportAttestationArtifactsV1,
 };
 use pos_core::KeyRoleV1;
 use pos_crypto::dsse::key_id_v1;
@@ -121,16 +122,29 @@ fn each_key_is_admitted_for_its_own_role_only() -> TestResult {
     assert!(admission
         .admit_key(ConformanceTrustRoleV1::EvaluatorRelease, &release)
         .is_ok());
-    for (role, id) in [
-        (ConformanceTrustRoleV1::EvaluatorRelease, report),
-        (ConformanceTrustRoleV1::ReportSigning, release),
-        (ConformanceTrustRoleV1::ReportSigning, operator),
-        (ConformanceTrustRoleV1::EvaluatorRelease, operator),
+    for (role, id, refusal) in [
+        (
+            ConformanceTrustRoleV1::EvaluatorRelease,
+            report,
+            ConformanceKeyRefusalV1::RoleMismatch,
+        ),
+        (
+            ConformanceTrustRoleV1::ReportSigning,
+            release,
+            ConformanceKeyRefusalV1::RoleMismatch,
+        ),
+        (
+            ConformanceTrustRoleV1::ReportSigning,
+            operator,
+            ConformanceKeyRefusalV1::UnknownRoot,
+        ),
+        (
+            ConformanceTrustRoleV1::EvaluatorRelease,
+            operator,
+            ConformanceKeyRefusalV1::UnknownRoot,
+        ),
     ] {
-        assert_eq!(
-            admission.admit_key(role, &id).err(),
-            Some(ConformanceKeyRefusalV1::UnknownRoot)
-        );
+        assert_eq!(admission.admit_key(role, &id).err(), Some(refusal));
     }
     Ok(())
 }
@@ -188,13 +202,10 @@ fn a_report_signed_with_the_fixture_keys_publishes_with_the_shipped_limitations(
 #[test]
 fn the_checked_in_records_are_what_the_driver_generates_from_the_seeds() -> TestResult {
     let sandbox = Sandbox::new()?;
-    for (name, text) in [
-        ("report", REPORT_SEED),
-        ("release", RELEASE_SEED),
-        ("operator", OPERATOR_SEED),
-    ] {
-        fs::write(sandbox.path(name), text)?;
-    }
+    fs::write(sandbox.path("operator"), OPERATOR_SEED)?;
+    let public = |seed: &str| -> TestResult<String> {
+        Ok(hex_digest(&key(seed)?.verifying_key().to_bytes()))
+    };
     let path = |name: &str| sandbox.path(name).to_string_lossy().into_owned();
     let driver = |arguments: &[&str]| -> TestResult {
         let output = Command::new(env!("CARGO_BIN_EXE_sign-conformance-report"))
@@ -215,9 +226,9 @@ fn the_checked_in_records_are_what_the_driver_generates_from_the_seeds() -> Test
         "--operator-key",
         &path("operator"),
         "--report-key",
-        &path("report"),
+        &public(REPORT_SEED)?,
         "--evaluator-key",
-        &path("release"),
+        &public(RELEASE_SEED)?,
         "--policy-id",
         "conformance-test-only",
         "--minimum-protocol-version",

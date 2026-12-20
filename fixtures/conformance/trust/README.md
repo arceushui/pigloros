@@ -14,19 +14,21 @@ report is Local-relaxation engineering evidence, Candidate-only.
   operator seed. The policy and the snapshot are valid through 2030-01-01T00:00:00Z, so a
   publication or verification pins a time before that.
 
-The `conformance_trust_fixtures` test of `pos-conformance`
-rebuilds both records from the seeds and fails when a checked-in byte differs. To regenerate,
-run from the repository root:
+The `conformance_trust_fixtures` test of `pos-conformance` rebuilds both records from the
+seeds and fails when a checked-in byte differs. To regenerate, run from this directory (the
+root keys are the public keys of the report-signing and evaluator-release seeds, so the
+operator seed is the only private key the command reads):
 
 ```text
 sign-conformance-report draft-snapshot --out conformance-test-only.tps1
 sign-conformance-report trust-policy --snapshot conformance-test-only.tps1 \
-  --operator-key operator.seed --report-key report-signing.seed \
-  --evaluator-key evaluator-release.seed --policy-id conformance-test-only \
-  --minimum-protocol-version 1.0.0 --valid-through 2030-01-01T00:00:00Z \
-  --out conformance-test-only.ctp1
+  --operator-key operator.seed \
+  --report-key d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737 \
+  --evaluator-key a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0 \
+  --policy-id conformance-test-only --minimum-protocol-version 1.0.0 \
+  --valid-through 2030-01-01T00:00:00Z --out conformance-test-only.ctp1
 ```
 
-Sign a report with `sign-conformance-report report ... --key report-signing.seed` and an
-evaluator release with `sign-conformance-report evaluator-release ... --key
-evaluator-release.seed`.
+The command refuses to overwrite an existing output file. Sign a report with
+`sign-conformance-report report ... --key report-signing.seed` and an evaluator release with
+`sign-conformance-report evaluator-release ... --key evaluator-release.seed`.

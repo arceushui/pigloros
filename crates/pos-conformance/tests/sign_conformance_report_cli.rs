@@ -3,14 +3,17 @@
 
 pub mod support;
 
+use ed25519_dalek::SigningKey;
 use pos_conformance::draft_trust_policy_snapshot_bytes_v1;
+use pos_conformance::MAX_REPORT_ATTESTATION_BYTES_V1;
 use pos_core::KeyRoleV1;
+use pos_crypto::dsse::{key_id_v1, DsseEnvelopeV1};
 use std::ffi::OsStr;
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use support::publication_fixture::{
-    fixture, hex, policy_bytes, release_envelope, signer_key_id, standard_release, Inputs, Sandbox,
-    EVALUATOR_BINARY, VALID_THROUGH,
+    fixture, hex, policy_bytes, release_envelope, report_with, signer_key_id, standard_release,
+    Inputs, Sandbox, EVALUATOR_BINARY, LIMITATIONS, VALID_THROUGH,
 };
 use support::TestResult;
 
@@ -39,6 +42,12 @@ fn seed_text(seed: u8) -> String {
     format!("{}\n", hex(&[seed; 32]))
 }
 
+fn public_hex(seed: u8) -> String {
+    hex(&SigningKey::from_bytes(&[seed; 32])
+        .verifying_key()
+        .to_bytes())
+}
+
 /// A sandbox holding the inputs of the standard report as files and the seed files 7 to 9 and
 /// 15.
 struct Files {
@@ -50,12 +59,13 @@ impl Files {
     fn new() -> TestResult<Self> {
         let sandbox = Sandbox::new()?;
         let inputs = Inputs::new()?;
-        let files: [(&str, &[u8]); 5] = [
+        let files: [(&str, &[u8]); 6] = [
             ("report.cnr1", &inputs.cnr1),
             ("subject.bin", &inputs.subject),
             ("profile.cpf1", &inputs.profile),
             ("bundle.cfb1", &inputs.fixture_bundle),
             ("evaluator.bin", &inputs.evaluator),
+            ("snapshot.tps1", &fixture()?.snapshot),
         ];
         for (name, bytes) in files {
             fs::write(sandbox.path(name), bytes)?;
@@ -112,7 +122,12 @@ impl Files {
         arguments
     }
 
-    fn policy_arguments(&self, out: &str) -> Vec<String> {
+    fn policy_arguments(
+        &self,
+        report_keys: &[String],
+        evaluator_keys: &[String],
+        out: &str,
+    ) -> Vec<String> {
         let mut arguments = strings(&[
             "trust-policy",
             "--policy-id",
@@ -122,10 +137,13 @@ impl Files {
             "--valid-through",
             VALID_THROUGH,
         ]);
+        for key in report_keys {
+            arguments.extend(["--report-key".to_owned(), key.clone()]);
+        }
+        for key in evaluator_keys {
+            arguments.extend(["--evaluator-key".to_owned(), key.clone()]);
+        }
         for (flag, name) in [
-            ("--report-key", "seed8"),
-            ("--report-key", "seed7"),
-            ("--evaluator-key", "seed9"),
             ("--operator-key", "seed15"),
             ("--snapshot", "snapshot.tps1"),
             ("--out", out),
@@ -134,12 +152,21 @@ impl Files {
         }
         arguments
     }
+
+    fn standard_policy_arguments(&self, out: &str) -> Vec<String> {
+        self.policy_arguments(&[public_hex(8), public_hex(7)], &[public_hex(9)], out)
+    }
 }
 
 fn refused(run: &Run, code: i32, stderr: &str) {
     assert_eq!(run.code, Some(code));
     assert_eq!(run.stdout, "");
     assert_eq!(run.stderr, stderr);
+}
+
+fn statement(envelope: &[u8]) -> TestResult<serde_json::Value> {
+    let envelope = DsseEnvelopeV1::from_canonical_json(envelope, MAX_REPORT_ATTESTATION_BYTES_V1)?;
+    Ok(serde_json::from_slice(envelope.payload())?)
 }
 
 #[test]
@@ -150,6 +177,10 @@ fn a_report_is_signed_byte_for_byte_like_the_library_signs_it() -> TestResult {
     assert_eq!(result.stdout, format!("signed {}\n", hex(&signer_key_id())));
     assert_eq!(result.stderr, "");
     assert_eq!(files.written("envelope.json")?, files.inputs.envelope);
+    assert_eq!(
+        statement(&files.inputs.envelope)?["predicate"]["diagnostics_digest_or_null"],
+        serde_json::Value::Null
+    );
     Ok(())
 }
 
@@ -159,8 +190,10 @@ fn a_diagnostics_digest_is_bound_into_the_statement() -> TestResult {
     let mut arguments = files.report_arguments("seed7", "envelope.json");
     arguments.extend(strings(&["--diagnostics-digest", &hex(&[21; 32])]));
     assert_eq!(run(&arguments)?.code, Some(0));
-    let with_digest = files.written("envelope.json")?;
-    assert_ne!(with_digest, files.inputs.envelope);
+    assert_eq!(
+        statement(&files.written("envelope.json")?)?["predicate"]["diagnostics_digest_or_null"],
+        serde_json::Value::String(hex(&[21; 32]))
+    );
     let mut bad = files.report_arguments("seed7", "other.json");
     bad.extend(strings(&["--diagnostics-digest", "zz"]));
     refused(
@@ -175,9 +208,7 @@ fn a_diagnostics_digest_is_bound_into_the_statement() -> TestResult {
 fn an_evaluator_release_is_signed_like_the_library_signs_it() -> TestResult {
     let files = Files::new()?;
     let result = run(&files.release_arguments("release.json"))?;
-    let evaluator_key_id = pos_crypto::dsse::key_id_v1(
-        &ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key(),
-    );
+    let evaluator_key_id = key_id_v1(&SigningKey::from_bytes(&[9; 32]).verifying_key());
     assert_eq!(result.code, Some(0));
     assert_eq!(
         result.stdout,
@@ -216,8 +247,7 @@ fn a_release_with_a_malformed_version_is_refused() -> TestResult {
 #[test]
 fn a_trust_policy_is_the_operator_signed_policy_over_the_snapshot() -> TestResult {
     let files = Files::new()?;
-    fs::write(files.sandbox.path("snapshot.tps1"), &fixture()?.snapshot)?;
-    let result = run(&files.policy_arguments("policy.ctp1"))?;
+    let result = run(&files.standard_policy_arguments("policy.ctp1"))?;
     let expected = policy_bytes(|_| {})?;
     assert_eq!(result.code, Some(0));
     assert_eq!(
@@ -229,15 +259,64 @@ fn a_trust_policy_is_the_operator_signed_policy_over_the_snapshot() -> TestResul
 }
 
 #[test]
-fn a_trust_policy_that_fails_validation_is_refused() -> TestResult {
+fn a_trust_policy_that_cannot_be_built_is_refused_with_its_reason() -> TestResult {
     let files = Files::new()?;
-    fs::write(files.sandbox.path("snapshot.tps1"), &fixture()?.snapshot)?;
-    let mut arguments = files.policy_arguments("policy.ctp1");
-    arguments.extend(strings(&["--report-key", &files.file("seed9")]));
-    let result = run(&arguments)?;
-    assert_eq!(result.code, Some(1));
-    assert!(result.stderr.starts_with("refused: "));
-    assert!(!files.sandbox.path("policy.ctp1").exists());
+    let (seven, eight, nine, operator) =
+        (public_hex(7), public_hex(8), public_hex(9), public_hex(15));
+    let one = |key: &str| vec![key.to_owned()];
+    let cases = [
+        (
+            files.policy_arguments(&[], &one(&nine), "out"),
+            "refused: --report-key is required at least once\n",
+        ),
+        (
+            files.policy_arguments(&one(&seven), &[], "out"),
+            "refused: --evaluator-key is required at least once\n",
+        ),
+        (
+            files.policy_arguments(&one(&operator), &one(&nine), "out"),
+            "refused: the operator key is also a --report-key root\n",
+        ),
+        (
+            files.policy_arguments(&one(&seven), &one(&operator), "out"),
+            "refused: the operator key is also a --evaluator-key root\n",
+        ),
+        (
+            files.policy_arguments(&[seven.clone(), eight], &one(&seven), "out"),
+            "refused: CTP1 conformance trust policy key is a root of both roles\n",
+        ),
+        (
+            files.policy_arguments(&[seven.clone(), seven.clone()], &one(&nine), "out"),
+            "refused: CTP1 conformance trust policy lists are not canonical\n",
+        ),
+    ];
+    for (arguments, stderr) in cases {
+        let mut arguments = arguments;
+        let at = arguments.len() - 1;
+        arguments[at] = files.file("out");
+        refused(&run(&arguments)?, 1, stderr);
+    }
+    assert!(!files.sandbox.path("out").exists());
+    Ok(())
+}
+
+#[test]
+fn a_trust_policy_needs_a_tps1_snapshot_and_hex_public_keys() -> TestResult {
+    let files = Files::new()?;
+    fs::write(files.sandbox.path("snapshot.tps1"), b"not tps1")?;
+    refused(
+        &run(&files.standard_policy_arguments(&files.file("out")))?,
+        1,
+        "refused: invalid TPS1 trust-policy snapshot encoding\n",
+    );
+    let arguments =
+        files.policy_arguments(&["nothex".to_owned()], &[public_hex(9)], &files.file("out"));
+    refused(
+        &run(&arguments)?,
+        2,
+        "usage: --report-key is not 64 lowercase hex digits\n",
+    );
+    assert!(!files.sandbox.path("out").exists());
     Ok(())
 }
 
@@ -258,17 +337,34 @@ fn the_draft_snapshot_is_written_as_the_library_builds_it() -> TestResult {
 }
 
 #[test]
-fn an_existing_output_file_is_never_overwritten() -> TestResult {
+fn no_command_replaces_an_existing_output_file_or_leaves_a_temporary() -> TestResult {
     let files = Files::new()?;
-    fs::write(files.sandbox.path("envelope.json"), b"kept")?;
-    let result = run(&files.report_arguments("seed7", "envelope.json"))?;
-    assert_eq!(result.code, Some(1));
-    assert_eq!(result.stdout, "");
-    assert!(result.stderr.starts_with(&format!(
-        "refused: cannot write {}: ",
-        files.file("envelope.json")
-    )));
-    assert_eq!(files.written("envelope.json")?, b"kept");
+    let out = files.file("exists");
+    let commands = [
+        files.report_arguments("seed7", &out),
+        files.release_arguments(&out),
+        files.standard_policy_arguments(&out),
+        strings(&["draft-snapshot", "--out", &out]),
+    ];
+    for arguments in commands {
+        fs::write(files.sandbox.path("exists"), b"kept")?;
+        let result = run(&arguments)?;
+        assert_eq!(result.code, Some(1), "{}", arguments[0]);
+        assert_eq!(result.stdout, "");
+        assert!(
+            result
+                .stderr
+                .starts_with(&format!("refused: cannot write {out}: ")),
+            "{}",
+            result.stderr
+        );
+        assert_eq!(files.written("exists")?, b"kept");
+        let leftovers = fs::read_dir(&files.sandbox.root)?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
     Ok(())
 }
 
@@ -285,43 +381,71 @@ fn an_embedded_report_that_is_not_cnr1_is_refused() -> TestResult {
 }
 
 #[test]
-fn a_key_file_is_one_lowercase_hex_seed_with_an_optional_line_end() -> TestResult {
+fn artifacts_that_do_not_match_the_report_are_refused_before_signing() -> TestResult {
     let files = Files::new()?;
-    let bare = hex(&[7; 32]);
-    let uppercase = bare.to_uppercase();
-    let padded = format!("{bare}\n\n");
-    let oversized = format!("{bare}\r\nxx");
-    for (name, text, code, stderr) in [
-        ("bare", bare.as_str(), 0, ""),
-        (
-            "uppercase",
-            uppercase.as_str(),
-            2,
-            "usage: --key is not a 64-digit hex seed file\n",
-        ),
-        (
-            "padded",
-            padded.as_str(),
-            2,
-            "usage: --key is not a 64-digit hex seed file\n",
-        ),
+    for (flag, name) in [
+        ("--subject", "subject.bin"),
+        ("--fixture-bundle", "bundle.cfb1"),
+        ("--evaluator", "evaluator.bin"),
     ] {
-        fs::write(files.sandbox.path(name), text)?;
-        let result = run(&files.report_arguments(name, &format!("{name}.json")))?;
-        assert_eq!(result.code, Some(code), "{name}");
-        assert_eq!(result.stderr, stderr, "{name}");
+        let original = files.written(name)?;
+        fs::write(files.sandbox.path(name), b"other bytes")?;
+        refused(
+            &run(&files.report_arguments("seed7", "envelope.json"))?,
+            1,
+            &format!("refused: {flag} does not match the report\n"),
+        );
+        fs::write(files.sandbox.path(name), original)?;
     }
-    fs::write(files.sandbox.path("oversized"), &oversized)?;
-    let result = run(&files.report_arguments("oversized", "oversized.json"))?;
-    assert_eq!(result.code, Some(1));
-    assert_eq!(
-        result.stderr,
-        format!(
-            "refused: {} is larger than 65 bytes\n",
-            files.file("oversized")
-        )
+    fs::write(files.sandbox.path("profile.cpf1"), b"not cpf1")?;
+    refused(
+        &run(&files.report_arguments("seed7", "envelope.json"))?,
+        1,
+        "refused: --profile is not a valid CPF1 profile\n",
     );
-    assert_eq!(files.written("bare.json")?, files.inputs.envelope);
+    fs::write(files.sandbox.path("profile.cpf1"), &files.inputs.profile)?;
+    let other = report_with(LIMITATIONS, |report| report.profile_digest = [1; 32])?;
+    fs::write(
+        files.sandbox.path("report.cnr1"),
+        other.to_canonical_cbor()?,
+    )?;
+    refused(
+        &run(&files.report_arguments("seed7", "envelope.json"))?,
+        1,
+        "refused: --profile does not match the report\n",
+    );
+    assert!(!files.sandbox.path("envelope.json").exists());
+    Ok(())
+}
+
+#[test]
+fn a_key_file_is_64_lowercase_hex_digits_and_at_most_one_final_line_feed() -> TestResult {
+    let files = Files::new()?;
+    let digits = hex(&[7; 32]);
+    let invalid = "usage: --key is not a 64-digit hex seed file\n";
+    let cases = [
+        (digits.clone(), 0, ""),
+        (format!("{digits}\n"), 0, ""),
+        (format!("{digits}\r\n"), 2, invalid),
+        (format!("{digits}\r"), 2, invalid),
+        (format!("{digits}\n\n"), 2, invalid),
+        (format!("{digits}\r\nxx"), 2, invalid),
+        (digits[1..].to_owned(), 2, invalid),
+        (digits.to_uppercase(), 2, invalid),
+        (String::new(), 2, invalid),
+    ];
+    for (index, (text, code, stderr)) in cases.into_iter().enumerate() {
+        fs::write(files.sandbox.path("key"), &text)?;
+        let result = run(&files.report_arguments("key", &format!("out{index}.json")))?;
+        assert_eq!(result.code, Some(code), "case {index}");
+        assert_eq!(result.stderr, stderr, "case {index}");
+        if code == 0 {
+            assert_eq!(
+                files.written(&format!("out{index}.json"))?,
+                files.inputs.envelope
+            );
+        }
+    }
     Ok(())
 }
 
@@ -329,10 +453,11 @@ fn a_key_file_is_one_lowercase_hex_seed_with_an_optional_line_end() -> TestResul
 fn an_unreadable_input_is_refused_with_its_path() -> TestResult {
     let files = Files::new()?;
     let missing = files.file("missing");
+    let subject = files.file("subject.bin");
     let mut arguments = files.report_arguments("seed7", "envelope.json");
     let at = arguments
         .iter()
-        .position(|argument| *argument == files.file("subject.bin"))
+        .position(|argument| *argument == subject)
         .ok_or("no subject")?;
     arguments[at].clone_from(&missing);
     let result = run(&arguments)?;
@@ -340,6 +465,21 @@ fn an_unreadable_input_is_refused_with_its_path() -> TestResult {
     assert!(result
         .stderr
         .starts_with(&format!("refused: cannot read {missing}: ")));
+    Ok(())
+}
+
+#[test]
+fn a_failed_stdout_write_is_not_a_success() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let out = sandbox.path("snapshot.tps1");
+    let status = Command::new(env!("CARGO_BIN_EXE_sign-conformance-report"))
+        .args(["draft-snapshot", "--out"])
+        .arg(&out)
+        .stdout(Stdio::from(
+            fs::OpenOptions::new().write(true).open("/dev/full")?,
+        ))
+        .status()?;
+    assert_eq!(status.code(), Some(1));
     Ok(())
 }
 
@@ -359,6 +499,11 @@ fn bad_usage_exits_two_and_names_the_problem() -> TestResult {
     );
     refused(
         &run(&["draft-snapshot", "--out"])?,
+        2,
+        "usage: a flag has no value\n",
+    );
+    refused(
+        &run(&["draft-snapshot", "--out", "--bogus"])?,
         2,
         "usage: a flag has no value\n",
     );
