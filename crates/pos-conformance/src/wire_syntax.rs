@@ -209,6 +209,8 @@ pub(crate) fn semantic_version(
         && identifiers(build, false)
 }
 
+/// The precedence of two semantic versions. Both inputs must already be valid semantic versions;
+/// build metadata is ignored.
 pub(crate) fn semantic_version_precedence(left: &str, right: &str) -> std::cmp::Ordering {
     let left_without_build = left.split_once('+').map_or(left, |(version, _)| version);
     let right_without_build = right.split_once('+').map_or(right, |(version, _)| version);

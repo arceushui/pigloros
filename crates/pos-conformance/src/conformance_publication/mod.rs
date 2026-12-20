@@ -634,11 +634,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
         let outcome = self.store.create(&entry, bytes)?;
         if outcome == CreateOutcomeV1::AlreadyExists
-            && self
-                .store
-                .read(&entry, MAX_PUBLISHED_OBJECT_BYTES_V1)?
-                .as_deref()
-                != Some(bytes)
+            && self.store.read(&entry, bytes.len() + 1)?.as_deref() != Some(bytes)
         {
             return Err(ConformancePublicationErrorV1::DigestConflict(entry));
         }

@@ -8,11 +8,12 @@ use ed25519_dalek::SigningKey;
 use pos_conformance::conformance_publication::{
     sign_evaluator_release_v1, verify_evaluator_release_v1, ConformancePublicationErrorV1 as Error,
     ConformancePublicationIndexV1, ConformancePublicationStorePortV1, EvaluatorReleaseErrorV1,
-    EvaluatorReleaseV1, FilesystemPublicationStoreV1, PublishedObjectKindV1, PublishedObjectV1,
-    StoreEntryV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+    EvaluatorReleaseV1, FilesystemPublicationStoreV1, PublicationOutcomeV1, PublishedObjectKindV1,
+    PublishedObjectV1, StoreEntryV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
 };
 use pos_conformance::{
-    ConformanceKeyRefusalV1, ConformanceTrustAdmissionV1, IN_TOTO_STATEMENT_TYPE_V1,
+    ConformanceKeyRefusalV1, ConformanceTrustAdmissionV1, ReportAttestationErrorV1,
+    IN_TOTO_STATEMENT_TYPE_V1,
 };
 use pos_core::{KeyRegistryErrorV1, KeyRoleV1};
 use pos_crypto::dsse::{
@@ -269,11 +270,30 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 type Edit = (&'static str, fn(&mut Value));
 
-#[test]
-fn every_statement_shape_violation_is_refused() -> TestResult {
+/// Re-sign each edited standard statement with the evaluator key and require a shape refusal.
+fn assert_shape_refused(edits: &[Edit]) -> TestResult {
     let inputs = Inputs::new()?;
     let statement = statement_of(&standard_release_envelope()?)?;
-    let edits: [Edit; 20] = [
+    for (name, edit) in edits {
+        let mut edited = statement.clone();
+        edit(&mut edited);
+        assert_eq!(
+            verify(
+                &inputs,
+                &resigned_by(&edited, &evaluator_key())?,
+                EVALUATOR_BINARY
+            )?
+            .err(),
+            Some(EvaluatorReleaseErrorV1::StatementShape),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn every_statement_structure_violation_is_refused() -> TestResult {
+    assert_shape_refused(&[
         ("_type", |value| {
             value["_type"] = json!("other");
         }),
@@ -339,31 +359,109 @@ fn every_statement_shape_violation_is_refused() -> TestResult {
         ("sha256 not hex", |value| {
             value["subject"][0]["digest"]["sha256"] = json!("zz");
         }),
+        ("missing subject digest", |value| {
+            if let Some(object) = value["subject"][0].as_object_mut() {
+                drop(object.remove("digest"));
+            }
+        }),
+        ("missing subject name", |value| {
+            if let Some(object) = value["subject"][0].as_object_mut() {
+                drop(object.remove("name"));
+            }
+        }),
+        ("missing blake3", |value| {
+            if let Some(object) = value["subject"][0]["digest"].as_object_mut() {
+                drop(object.remove("blake3"));
+            }
+        }),
+        ("missing sha256", |value| {
+            if let Some(object) = value["subject"][0]["digest"].as_object_mut() {
+                drop(object.remove("sha256"));
+            }
+        }),
+    ])
+}
+
+#[test]
+fn every_statement_value_violation_is_refused() -> TestResult {
+    assert_shape_refused(&[
+        ("uppercase digest", |value| {
+            value["predicate"]["evaluator_source_digest"] = json!(hex(&[0xab; 32]).to_uppercase());
+        }),
+        ("63 hex characters", |value| {
+            value["predicate"]["evaluator_source_digest"] = json!("a".repeat(63));
+        }),
+        ("65 hex characters", |value| {
+            value["predicate"]["evaluator_source_digest"] = json!("a".repeat(65));
+        }),
+        ("63 hex characters in the subject", |value| {
+            value["subject"][0]["digest"]["blake3"] = json!("a".repeat(63));
+        }),
+        ("65 hex characters in the subject", |value| {
+            value["subject"][0]["digest"]["sha256"] = json!("a".repeat(65));
+        }),
+        ("leading zero", |value| {
+            value["predicate"]["evaluator_protocol_version"] = json!("01.0.0");
+        }),
+        ("numeric prerelease with a leading zero", |value| {
+            value["predicate"]["evaluator_protocol_version"] = json!("1.0.0-01");
+        }),
+        ("two build parts", |value| {
+            value["predicate"]["evaluator_protocol_version"] = json!("1.0.0+a+b");
+        }),
+        ("empty build", |value| {
+            value["predicate"]["evaluator_protocol_version"] = json!("1.0.0+");
+        }),
+    ])
+}
+
+#[test]
+fn a_statement_that_is_not_canonical_json_is_refused() -> TestResult {
+    let inputs = Inputs::new()?;
+    let envelope = standard_release_envelope()?;
+    let parsed =
+        DsseEnvelopeV1::from_canonical_json(&envelope, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1)?;
+    let canonical = String::from_utf8(parsed.payload().to_vec())?;
+    let type_member = "\"_type\":\"https://in-toto.io/Statement/v1\"";
+    let without_type = canonical
+        .strip_prefix(&format!("{{{type_member},"))
+        .and_then(|rest| rest.strip_suffix('}'))
+        .ok_or("the canonical statement starts with its type")?;
+    let sign = |payload: &[u8]| {
+        DsseEnvelopeV1::sign(IN_TOTO_PAYLOAD_TYPE_V1, payload.to_vec(), &evaluator_key())
+            .to_canonical_json()
+    };
+    let pretty = serde_json::to_vec_pretty(&statement_of(&envelope)?)?;
+    let variants = [
+        ("pretty printed", pretty),
+        (
+            "unsorted keys",
+            format!("{{{without_type},{type_member}}}").into_bytes(),
+        ),
+        (
+            "duplicate key",
+            format!("{{{type_member},{type_member},{without_type}}}").into_bytes(),
+        ),
+        (
+            "non-minimal escape",
+            canonical
+                .replace("evaluator-binary", "evaluator\\u002dbinary")
+                .into_bytes(),
+        ),
+        ("trailing newline", format!("{canonical}\n").into_bytes()),
+        ("not json", b"not json".to_vec()),
     ];
-    let not_json = DsseEnvelopeV1::sign(
-        IN_TOTO_PAYLOAD_TYPE_V1,
-        b"not json".to_vec(),
-        &evaluator_key(),
-    )
-    .to_canonical_json();
-    assert_eq!(
-        verify(&inputs, &not_json, EVALUATOR_BINARY)?.err(),
-        Some(EvaluatorReleaseErrorV1::StatementShape)
-    );
-    for (name, edit) in edits {
-        let mut edited = statement.clone();
-        edit(&mut edited);
+    for (name, payload) in variants {
         assert_eq!(
-            verify(
-                &inputs,
-                &resigned_by(&edited, &evaluator_key())?,
-                EVALUATOR_BINARY
-            )?
-            .err(),
+            verify(&inputs, &sign(&payload), EVALUATOR_BINARY)?.err(),
             Some(EvaluatorReleaseErrorV1::StatementShape),
             "{name}"
         );
     }
+    assert_eq!(
+        verify(&inputs, &sign(canonical.as_bytes()), EVALUATOR_BINARY)?,
+        Ok(standard_release())
+    );
     Ok(())
 }
 
@@ -533,6 +631,19 @@ fn the_protocol_version_must_not_be_below_the_policy_minimum() -> TestResult {
         ("1.2.3", "1.2.3-rc.1", false),
         ("1.2.3-rc.1", "1.2.3", true),
         ("2.0.0", "1.99.99", false),
+        ("1.2.3+build.1", "1.2.3", true),
+        ("1.2.3", "1.2.3+build.1", true),
+        ("1.2.3+build.1", "1.2.3+build.2", true),
+        ("1.2.3+build.2", "1.2.3+build.1", true),
+        ("1.0.0-alpha+b", "1.0.0-alpha.1", true),
+        ("1.0.0-alpha.1", "1.0.0-alpha+b", false),
+        ("1.0.0-rc.1", "1.0.0-rc.1", true),
+        ("1.0.0-rc.10", "1.0.0-rc.2", false),
+        ("1.0.0-rc.2", "1.0.0-rc.10", true),
+        ("1.0.0-rc.a", "1.0.0-rc.1", false),
+        ("1.0.0-rc.1", "1.0.0-rc.a", true),
+        ("1.0.0-rc.1", "1.0.0-rc", false),
+        ("1.0.0-rc", "1.0.0-rc.1", true),
     ];
     for (minimum, version, accepted) in cases {
         let inputs = with_release(
@@ -644,25 +755,175 @@ fn verification_rechecks_the_stored_release() -> TestResult {
         ))
     );
 
-    let mismatched = with_release(
-        &inputs,
-        &release_with(|release| release.source_digest = [1; 32]),
-    )?;
-    let other = *blake3::hash(&mismatched.evaluator_release).as_bytes();
+    Ok(())
+}
+
+/// Replace the release a published report names by `release` without any check.
+fn forge_release(sandbox: &Sandbox, inputs: &Inputs, release: &[u8]) -> TestResult {
+    let other = *blake3::hash(release).as_bytes();
     let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
-    store.create(
-        &StoreEntryV1::Object(release_object(other)),
-        &mismatched.evaluator_release,
-    )?;
-    rewrite_index(&sandbox, &inputs, |index| {
+    store.create(&StoreEntryV1::Object(release_object(other)), release)?;
+    rewrite_index(sandbox, inputs, |index| {
         index.evaluator_release_object = other;
-    })?;
+    })
+}
+
+#[test]
+fn a_forged_index_naming_another_release_is_refused_on_verification() -> TestResult {
+    let inputs = Inputs::new()?;
+    let digest = |edit: fn(&mut EvaluatorReleaseV1)| -> TestResult<Vec<u8>> {
+        Ok(with_release(&inputs, &release_with(edit))?.evaluator_release)
+    };
+    let statement = statement_of(&inputs.evaluator_release)?;
+    let cases = [
+        (
+            digest(|release| release.protocol_digest = [1; 32])?,
+            Error::EvaluatorReleaseMismatch,
+        ),
+        (
+            digest(|release| release.source_digest = [1; 32])?,
+            Error::EvaluatorReleaseMismatch,
+        ),
+        (
+            digest(|release| release.build_provenance_digest = [1; 32])?,
+            Error::EvaluatorReleaseMismatch,
+        ),
+        (
+            release_envelope(
+                b"another evaluator",
+                &standard_release(),
+                KeyRoleV1::ConformanceEvaluatorSigning,
+                9,
+            )?,
+            Error::EvaluatorRelease(EvaluatorReleaseErrorV1::SubjectDigest),
+        ),
+        (
+            resigned_by(&statement, &signer())?,
+            Error::EvaluatorRelease(EvaluatorReleaseErrorV1::KeyAdmission(
+                ConformanceKeyRefusalV1::RoleMismatch,
+            )),
+        ),
+    ];
+    for (release, error) in cases {
+        let sandbox = Sandbox::new()?;
+        let mut publisher = sandbox.publisher()?;
+        inputs.publish(&mut publisher)?;
+        forge_release(&sandbox, &inputs, &release)?;
+        assert_eq!(
+            publisher
+                .verify_published_report_v1(&inputs.report.report_digest, inputs.pins)
+                .err(),
+            Some(error)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stale_or_rolled_back_trust_refuses_the_release_and_the_report() -> TestResult {
+    let inputs = Inputs::new()?;
+    let envelope = &inputs.evaluator_release;
+    let stale = pins(&inputs.chain[0], TRUSTED_UTC_SECOND + 1)?;
+    let mut unpinned = inputs.pins;
+    unpinned.anchor.epoch += 1;
+    for (name, pins, refusal) in [
+        ("stale", stale, ConformanceKeyRefusalV1::SnapshotStale),
+        ("rolled back", unpinned, ConformanceKeyRefusalV1::RolledBack),
+    ] {
+        let trust = inputs.with_bundle(|bundle| {
+            ConformanceTrustAdmissionV1::from_chain_v1(
+                bundle.policy_chain,
+                bundle.trust_policy_snapshot,
+                &pins.operator_public_key,
+                pins.anchor,
+                pins.trusted_utc_second,
+            )
+        })?;
+        assert_eq!(
+            verify_evaluator_release_v1(envelope, &trust, EVALUATOR_BINARY).err(),
+            Some(EvaluatorReleaseErrorV1::KeyAdmission(refusal)),
+            "{name}"
+        );
+        let sandbox = Sandbox::new()?;
+        let mut publisher = sandbox.publisher()?;
+        inputs.publish(&mut publisher)?;
+        assert_eq!(
+            publisher
+                .verify_published_report_v1(&inputs.report.report_digest, pins)
+                .err(),
+            Some(Error::Attestation(ReportAttestationErrorV1::KeyAdmission(
+                refusal
+            ))),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn republishing_is_a_no_op_and_another_release_conflicts_at_the_index() -> TestResult {
+    let inputs = Inputs::new()?;
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    inputs.publish(&mut publisher)?;
+    let before = tree_snapshot(&sandbox.path("store"))?;
     assert_eq!(
-        publisher
-            .verify_published_report_v1(&inputs.report.report_digest, inputs.pins)
-            .err(),
-        Some(Error::EvaluatorReleaseMismatch)
+        inputs.publish(&mut publisher)?.outcome,
+        PublicationOutcomeV1::AlreadyPublished
     );
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+
+    let newer = with_release(
+        &inputs,
+        &release_with(|release| "1.0.1".clone_into(&mut release.protocol_version)),
+    )?;
+    assert_eq!(
+        newer.publish(&mut publisher).err(),
+        Some(Error::DigestConflict(StoreEntryV1::ReportIndex(
+            inputs.report.report_digest
+        )))
+    );
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+    Ok(())
+}
+
+#[test]
+fn a_stored_release_of_another_length_conflicts_on_republication() -> TestResult {
+    let inputs = Inputs::new()?;
+    let name = *blake3::hash(&inputs.evaluator_release).as_bytes();
+    for (label, altered) in [
+        (
+            "longer",
+            [inputs.evaluator_release.clone(), vec![b' ']].concat(),
+        ),
+        (
+            "shorter",
+            inputs.evaluator_release[..inputs.evaluator_release.len() - 1].to_vec(),
+        ),
+    ] {
+        let sandbox = Sandbox::new()?;
+        let mut publisher = sandbox.publisher()?;
+        inputs.publish(&mut publisher)?;
+        fs::write(
+            sandbox
+                .path("store/objects/evaluator-release")
+                .join(hex(&name))
+                .join("release.json"),
+            altered,
+        )?;
+        fs::remove_dir_all(
+            sandbox
+                .path("store/reports")
+                .join(hex(&inputs.report.report_digest)),
+        )?;
+        assert_eq!(
+            inputs.publish(&mut publisher).err(),
+            Some(Error::DigestConflict(StoreEntryV1::Object(release_object(
+                name
+            )))),
+            "{label}"
+        );
+    }
     Ok(())
 }
 
