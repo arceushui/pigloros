@@ -29,12 +29,11 @@ use std::{convert::Infallible, future::Future, marker::PhantomData, sync::Arc};
 
 use axum::{extract::FromRequestParts, http::request::Parts};
 use pos_core::{EntityId, Hash, TimelineId, WallTime};
-use tokio::sync::OwnedRwLockReadGuard;
 
 use crate::{
-    Gateway, GatewayAuthorityRecordV1, GatewayAuthorization, GatewayAuthorizationDecision,
-    GatewayAuthorizationError, GatewayAuthorizationRequest, GatewayConsentRecordV1, GatewayError,
-    GatewayOperationV1,
+    authorization::SharedFence, Gateway, GatewayAuthorityRecordV1, GatewayAuthorization,
+    GatewayAuthorizationDecision, GatewayAuthorizationError, GatewayAuthorizationRequest,
+    GatewayConsentRecordV1, GatewayError, GatewayOperationV1,
 };
 
 /// The header that names the acting entity of a protected operation.
@@ -377,7 +376,7 @@ impl<O: OperationSpecV1> OperationAuthority<O> {
 /// The authority commit fence held over one protected decision, taken after
 /// the host brought its pinned authority current with its store.
 pub(crate) struct AuthorityFence {
-    _guard: OwnedRwLockReadGuard<()>,
+    _guard: SharedFence,
     stale: bool,
 }
 
