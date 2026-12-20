@@ -1,5 +1,3 @@
-//! One loopback connection: bounded read, closed admission, fixed responses (ADR-110 §4).
-
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::num::NonZeroUsize;
@@ -14,40 +12,27 @@ use super::ledger::ServedLedger;
 use super::ListenerTimeouts;
 use crate::{MonotonicClock, SystemClock};
 
-/// The stack buffer of every connection and the header block limit.
 pub(super) const REQUEST_BUFFER_BYTES: usize = 8_192;
 
-/// What every connection shares.
 #[derive(Debug)]
 pub(super) struct ServeContext {
-    /// The served-count ledger.
     pub(super) ledger: Arc<ServedLedger>,
-    /// The connection deadlines.
     pub(super) timeouts: ListenerTimeouts,
-    /// The digest every completed owner response must match.
     pub(super) expected_digest: [u8; 32],
-    /// One immutable compiled response; never supplied by network input.
     pub(super) response: &'static Response,
-    /// Test-only count of connections that supplied at least one request byte.
     #[cfg(feature = "test-support")]
     pub(super) received: Arc<std::sync::atomic::AtomicU64>,
-    /// Aggregate test-only connection outcomes.
     #[cfg(feature = "test-support")]
     pub(super) observations: Arc<super::Observations>,
 }
 
-/// How reading one request ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReadOutcome {
-    /// A complete header block of this many bytes is buffered.
     Complete(usize),
-    /// The header block did not fit the buffer.
     TooLarge,
-    /// The peer sent nothing in time, closed, or failed: close without a response.
     Silent,
 }
 
-/// Closed diagnostic categories; all retain the same silent production outcome.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SilentReason {
@@ -56,7 +41,6 @@ pub(super) enum SilentReason {
     Other,
 }
 
-/// The remaining time until `deadline`, or `None` when it has passed.
 fn remaining(deadline: Instant, clock: &impl MonotonicClock) -> Option<Duration> {
     deadline
         .checked_duration_since(clock.now())
@@ -67,10 +51,7 @@ fn header_end(buffered: &[u8]) -> bool {
     buffered.windows(4).any(|window| window == b"\r\n\r\n")
 }
 
-/// A byte source whose next read can be given a time limit; a `TcpStream` is one, and a scripted
-/// reader is another in the tests.
 pub(super) trait TimedRead: Read {
-    /// Fail the next read that is still blocked after `limit`.
     fn limit_next_read(&mut self, limit: Duration) -> io::Result<()>;
 }
 
@@ -80,8 +61,6 @@ impl TimedRead for TcpStream {
     }
 }
 
-/// One deadline-limited read. `None` is the silent outcome: end of stream
-/// or a failed read. A receipt is never empty, so the caller always advances.
 fn read_step<S: TimedRead>(
     stream: &mut S,
     room: &mut [u8],
@@ -111,7 +90,6 @@ fn read_step<S: TimedRead>(
     }
 }
 
-/// Read one request head with the first-byte and header deadlines.
 pub(super) fn read_request<S: TimedRead>(
     stream: &mut S,
     buffer: &mut [u8; REQUEST_BUFFER_BYTES],
@@ -161,7 +139,6 @@ pub(super) fn read_request<S: TimedRead>(
     }
 }
 
-/// Write `bytes`, hashing exactly what the writer accepted. Returns whether all bytes went out.
 pub(super) fn write_hashed<W: Write>(writer: &mut W, bytes: &[u8], hasher: &mut Sha256) -> bool {
     let mut remaining_bytes = bytes;
     while !remaining_bytes.is_empty() {
@@ -176,19 +153,12 @@ pub(super) fn write_hashed<W: Write>(writer: &mut W, bytes: &[u8], hasher: &mut 
     true
 }
 
-/// The result of writing the owner response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum OwnerWrite {
-    /// The connection failed before the whole response was accepted.
     Incomplete,
-    /// The whole response was accepted; `digest_ok` says whether it matched the pinned digest.
-    Complete {
-        /// Whether the digest of the accepted bytes equals the expected digest.
-        digest_ok: bool,
-    },
+    Complete { digest_ok: bool },
 }
 
-/// Write the full owner response and compare the digest of the accepted bytes.
 pub(super) fn write_owner_response<W: Write>(
     writer: &mut W,
     expected_digest: &[u8; 32],
@@ -205,10 +175,6 @@ pub(super) fn write_owner_response<W: Write>(
     }
 }
 
-/// Answer one read request on `writer`: the owner document, the fixed `404`, or the fixed `400`.
-///
-/// `admitted` is `None` for a malformed request. A completed owner response is recorded in
-/// the served ledger; a failed one is not.
 pub(super) fn respond<W: Write>(
     writer: &mut W,
     admitted: Option<LoopbackRequestDisposition>,
@@ -231,7 +197,6 @@ pub(super) fn respond<W: Write>(
     }
 }
 
-/// Count why one read ended without a complete header.
 #[cfg(feature = "test-support")]
 fn observe_silent(context: &ServeContext, reason: SilentReason) {
     use std::sync::atomic::Ordering;
@@ -244,7 +209,6 @@ fn observe_silent(context: &ServeContext, reason: SilentReason) {
     counter.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Count how reading one request ended.
 #[cfg(feature = "test-support")]
 fn observe_outcome(context: &ServeContext, outcome: ReadOutcome) {
     let counter = match outcome {
@@ -255,7 +219,6 @@ fn observe_outcome(context: &ServeContext, outcome: ReadOutcome) {
     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Serve one accepted connection to completion, then close it.
 pub(super) fn serve_connection(
     mut stream: TcpStream,
     accepted_at: Instant,

@@ -1,13 +1,9 @@
-//! Deterministic time and randomness.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::{MonotonicClock, SecureRandom, UnavailableCode};
 
-/// Reports the earliest moment, as an offset from clock start, at which something outside the
-/// ceremony (a scheduled surface event or a page task) will happen.
 pub type ActivitySource = Box<dyn Fn() -> Option<Duration>>;
 
 struct ClockState {
@@ -16,14 +12,12 @@ struct ClockState {
     activity: RefCell<Option<ActivitySource>>,
 }
 
-/// A shared fake monotonic clock that only moves when a test or the fake stepper advances it.
 #[derive(Clone)]
 pub struct FakeClock {
     state: Rc<ClockState>,
 }
 
 impl FakeClock {
-    /// Start a clock at offset zero.
     #[must_use]
     pub fn start() -> Self {
         Self {
@@ -35,23 +29,14 @@ impl FakeClock {
         }
     }
 
-    /// Install the source of the next outside activity that `skip` must not jump over.
     pub fn set_activity_source(&self, source: ActivitySource) {
         *self.state.activity.borrow_mut() = Some(source);
     }
 
-    /// Advance the clock by `duration`.
     pub fn advance(&self, duration: Duration) {
         self.state.offset.set(self.state.offset.get() + duration);
     }
 
-    /// Shift the clock's origin so that its current time is exactly `instant`, keeping the elapsed
-    /// time (and so every scheduled offset) unchanged. A host calls this with a ceremony's T0
-    /// when the owner thread drew it from another clock, so the ceremony's bounds do not depend on
-    /// how the two clocks' origins happen to be scheduled.
-    ///
-    /// An `Instant` cannot go back past the platform's epoch, so for an instant closer to it than
-    /// the elapsed time the origin becomes the instant itself.
     pub fn align_to(&self, instant: Instant) {
         let origin = instant
             .checked_sub(self.state.offset.get())
@@ -59,13 +44,11 @@ impl FakeClock {
         self.state.base.set(origin);
     }
 
-    /// How far `instant` is from the clock's start (zero for an earlier instant).
     #[must_use]
     pub fn offset_of(&self, instant: Instant) -> Duration {
         instant.saturating_duration_since(self.state.base.get())
     }
 
-    /// The time elapsed since the clock started.
     #[must_use]
     pub fn elapsed(&self) -> Duration {
         self.state.offset.get()
@@ -73,8 +56,6 @@ impl FakeClock {
 }
 
 impl FakeClock {
-    /// Move time forward by one timer interval, or skip dead time up to the next instant at which
-    /// anything can happen: the driver's `wake` or the next scheduled surface or page activity.
     pub fn skip(&self, interval: Duration, wake: Option<Instant>) {
         let now = self.state.base.get() + self.state.offset.get();
         let until_wake = wake.map(|instant| instant.saturating_duration_since(now));
@@ -94,7 +75,6 @@ impl MonotonicClock for FakeClock {
     }
 }
 
-/// A deterministic random source: `SplitMix64` bytes, optionally failing after some fills.
 #[derive(Clone, Debug)]
 pub struct FakeRandom {
     state: u64,
@@ -102,7 +82,6 @@ pub struct FakeRandom {
 }
 
 impl FakeRandom {
-    /// A source that never fails, seeded with `seed`.
     #[must_use]
     pub const fn seeded(seed: u64) -> Self {
         Self {
@@ -111,7 +90,6 @@ impl FakeRandom {
         }
     }
 
-    /// A source that fails every fill after `fills` successful ones.
     #[must_use]
     pub const fn failing_after(seed: u64, fills: u32) -> Self {
         Self {

@@ -1,5 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! Existing-ledger replacement and orphan recovery through public test APIs.
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, Permissions};
@@ -97,7 +96,6 @@ fn raw_byte_bound_is_exact_and_over_limit_does_not_touch_the_existing_file() -> 
     let leaf = root.0.join("pigloros");
     let path = leaf.join(LEDGER);
     write_private(&path, ledger()?.0.as_bytes())?;
-    // This measures transport bytes, not SNL1 grammar or reservation authority.
     let mut bytes = vec![0x5a; MAX_SUBJECT_NONCE_LEDGER_BYTES];
     guard.replace_nonce_ledger_bytes(&bytes)?;
     assert_eq!(guard.read_nonce_ledger_bytes()?, bytes);
@@ -270,6 +268,5 @@ fn replacement_stays_anchored_to_the_held_directory() -> TestResult {
     guard.replace_nonce_ledger_bytes(candidate.as_bytes())?;
     assert_eq!(fs::read(retained.join(LEDGER))?, candidate.as_bytes());
     assert_eq!(fs::read(leaf.join(LEDGER))?, b"replacement directory");
-    // This does not prove global exclusivity after replacing the directory.
     Ok(())
 }

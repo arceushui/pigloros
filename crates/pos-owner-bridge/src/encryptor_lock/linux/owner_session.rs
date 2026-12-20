@@ -1,8 +1,4 @@
 #![cfg(any(test, feature = "test-support"))]
-//! ADR-091 subject-owner session/inventory locks inside the held encryptor lock.
-//!
-//! The E16 lifetime lock already makes this the only owner process of the OS
-//! user, so these locks are process-local and keyed by the exact subject owner.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
@@ -14,7 +10,6 @@ const OWNER_PREFIX: &str = "subject:";
 const OWNER_HEX_LENGTH: usize = 32;
 const REFUSED: BridgeError = BridgeError::Unavailable(UnavailableCode::InterfaceUnavailable);
 
-/// The holders of every subject owner's lock in one encryptor lock.
 #[derive(Debug, Default)]
 pub(super) struct SubjectOwnerLocks {
     holders: Mutex<Holders>,
@@ -26,12 +21,6 @@ struct Holders {
     exclusive: BTreeSet<String>,
 }
 
-/// A held ADR-091 subject-owner **shared** session/inventory lock.
-///
-/// Encryption, decryption and unlock hold this before the nonce ledger and
-/// the registry serialization boundary (ADR-091; ADR-097 §4 step 2). Several
-/// shared holders of one owner may coexist. Dropping the guard releases it.
-/// The borrow keeps it inside the E16 lifetime lock it was taken from.
 #[derive(Debug)]
 #[must_use = "dropping the guard releases the subject-owner lock"]
 pub struct SubjectOwnerSharedGuard<'lock> {
@@ -39,12 +28,6 @@ pub struct SubjectOwnerSharedGuard<'lock> {
     owner_id: String,
 }
 
-/// A held ADR-091 subject-owner **exclusive** session/inventory lock.
-///
-/// Enrollment, rotation (ADR-110 §8, ADR-137 P3) and destruction (ADR-137 D2)
-/// hold this throughout. It exists only once every earlier shared holder of
-/// the owner has released, which is the D2 step 1 drain. Dropping the guard
-/// releases it. The borrow keeps it inside the E16 lifetime lock.
 #[derive(Debug)]
 #[must_use = "dropping the guard releases the subject-owner lock"]
 pub struct SubjectOwnerExclusiveGuard<'lock> {
@@ -53,13 +36,6 @@ pub struct SubjectOwnerExclusiveGuard<'lock> {
 }
 
 impl SubjectEncryptorLock {
-    /// Take one subject owner's shared session/inventory lock without waiting.
-    ///
-    /// `owner_id` must be the exact ADR-091 owner: `subject:` followed by the
-    /// 32 lowercase hex digits of a non-nil subject. The lock is held in this
-    /// process only; it creates no file and touches no ledger, wrap or
-    /// registry state. Other owners are unaffected.
-    ///
     /// # Errors
     /// Returns `Unavailable(InterfaceUnavailable)` for any other owner
     /// spelling, while the owner's exclusive lock is held, or after a panic
@@ -81,17 +57,6 @@ impl SubjectEncryptorLock {
         })
     }
 
-    /// Take one subject owner's exclusive session/inventory lock without
-    /// waiting.
-    ///
-    /// The owner is checked as for the shared lock. The lock is granted only
-    /// when no shared or exclusive holder of this owner remains; it never
-    /// waits for one to drain (ADR-123 §6: every lock is nonblocking), and a
-    /// refused attempt does not fence out later shared holders. The caller
-    /// retries, as D2's `DestructionRetryLater` does. ADR-110 §1a gives the
-    /// ADR-091 owner locks to the one owner thread, so a shared hold ends with
-    /// its operation and cannot keep the exclusive lock away indefinitely.
-    ///
     /// # Errors
     /// Returns `Unavailable(InterfaceUnavailable)` for any other owner
     /// spelling, while any holder of this owner remains, or after a panic
@@ -134,7 +99,6 @@ impl SubjectOwnerLocks {
 }
 
 impl SubjectOwnerSharedGuard<'_> {
-    /// The exact subject owner this guard holds.
     #[must_use]
     pub fn owner_id(&self) -> &str {
         &self.owner_id
@@ -142,13 +106,11 @@ impl SubjectOwnerSharedGuard<'_> {
 }
 
 impl SubjectOwnerExclusiveGuard<'_> {
-    /// The exact subject owner this guard holds.
     #[must_use]
     pub fn owner_id(&self) -> &str {
         &self.owner_id
     }
 
-    /// Whether this guard holds `owner_id` in `lock`'s own lock table.
     pub(super) fn holds(&self, lock: &SubjectEncryptorLock, owner_id: &str) -> bool {
         std::ptr::eq(self.locks, &raw const lock.subject_owners) && self.owner_id == owner_id
     }
@@ -175,7 +137,6 @@ impl Drop for SubjectOwnerExclusiveGuard<'_> {
     }
 }
 
-/// ADR-091: exactly `subject:` and 32 lowercase hex digits of a non-nil subject.
 fn is_subject_owner(owner_id: &str) -> bool {
     owner_id.strip_prefix(OWNER_PREFIX).is_some_and(|digits| {
         digits.len() == OWNER_HEX_LENGTH
