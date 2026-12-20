@@ -44,6 +44,7 @@ use crate::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1;
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 
 mod delegations;
+mod inventory_baseline;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
