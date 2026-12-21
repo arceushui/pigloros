@@ -6,6 +6,7 @@
 //! of the worker module, and returns the member's result record unwritten.
 
 use std::future::Future;
+use std::pin::Pin;
 
 use pos_conformance::counterfactual::result::CounterfactualResultV1;
 use pos_core::{CounterfactualStoreErrorV1, ErasureHostErrorV1, ForkGenerationV1};
@@ -392,12 +393,20 @@ impl<B: BackoffV1> Ctl<'_, B> {
     }
 }
 
-async fn repeat<T, B: BackoffV1>(
+type StepFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Failure>> + Send + 'a>>;
+
+fn boxed<'a, T>(step: impl Future<Output = Result<T, Failure>> + Send + 'a) -> StepFuture<'a, T> {
+    Box::pin(step)
+}
+
+async fn repeat<P: Send, C: Sync, T, B: BackoffV1>(
+    ports: &mut P,
+    context: &C,
     ctl: &mut Ctl<'_, B>,
-    mut call: impl AsyncFnMut() -> Result<T, Failure>,
+    mut call: impl for<'a> FnMut(&'a mut P, &'a C) -> StepFuture<'a, T> + Send,
 ) -> Result<T, Flow> {
     loop {
-        let outcome = call().await;
+        let outcome = call(&mut *ports, context).await;
         let failure = match outcome {
             Ok(value) => return Ok(value),
             Err(failure) => failure,
@@ -499,8 +508,10 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
     }
 
     async fn create_fork(&mut self) -> Result<Ulid, Flow> {
-        let ports = &mut *self.ports;
-        let timeline = repeat(&mut self.ctl, async || fork_call(&mut *ports).await).await?;
+        let timeline = repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
+            boxed(fork_call(ports))
+        })
+        .await?;
         self.ctl.timeline = Some(timeline);
         Ok(timeline)
     }
@@ -517,23 +528,34 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
 
     async fn prepare(&mut self) -> Result<(P::Declared, u64), Flow> {
         let restarted = self.ctl.next_attempt();
-        let ports = &mut *self.ports;
-        let read = repeat(&mut self.ctl, async || {
-            ports
-                .guarded_read(restarted)
-                .await
-                .and_then(|read| checked(read, restarted))
-                .map_err(plain)
+        let read = repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
+            boxed(async move {
+                ports
+                    .guarded_read(restarted)
+                    .await
+                    .and_then(|read| checked(read, restarted))
+                    .map_err(plain)
+            })
         })
         .await?;
         let epoch = read.revocation_epoch;
-        let declared = repeat(&mut self.ctl, async || {
-            ports.declare(&read.snapshot).await.map_err(plain_step)
-        })
+        let declared = repeat(
+            &mut *self.ports,
+            &read.snapshot,
+            &mut self.ctl,
+            |ports, snapshot| {
+                boxed(async move { ports.declare(snapshot).await.map_err(plain_step) })
+            },
+        )
         .await?;
-        repeat(&mut self.ctl, async || {
-            ports.publish(&declared, epoch).await.map_err(restartable)
-        })
+        repeat(
+            &mut *self.ports,
+            &declared,
+            &mut self.ctl,
+            |ports, declared| {
+                boxed(async move { ports.publish(declared, epoch).await.map_err(restartable) })
+            },
+        )
         .await?;
         Ok((declared, epoch))
     }
@@ -554,10 +576,14 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
     }
 
     async fn admit(&mut self, declared: &P::Declared, epoch: u64) -> Result<AdmittedV1, Flow> {
-        let ports = &mut *self.ports;
-        let admitted = repeat(&mut self.ctl, async || {
-            ports.admit(declared, epoch).await.map_err(admission)
-        })
+        let admitted = repeat(
+            &mut *self.ports,
+            declared,
+            &mut self.ctl,
+            |ports, declared| {
+                boxed(async move { ports.admit(declared, epoch).await.map_err(admission) })
+            },
+        )
         .await;
         match admitted {
             Err(Flow::Resolve(pending)) => self.resolve(pending).await,
@@ -570,12 +596,13 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
         mut pending: CounterfactualPendingCommitV1,
     ) -> Result<AdmittedV1, Flow> {
         loop {
-            let ports = &mut *self.ports;
-            let resolved = repeat(&mut self.ctl, async || {
-                ports
-                    .resolve_pending(pending)
-                    .await
-                    .map_err(|failure| guard_failure(failure, ADMISSION, Some(pending)))
+            let resolved = repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
+                boxed(async move {
+                    ports
+                        .resolve_pending(pending)
+                        .await
+                        .map_err(|failure| guard_failure(failure, ADMISSION, Some(pending)))
+                })
             })
             .await;
             match resolved {
@@ -588,16 +615,15 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
     async fn suffix(&mut self, generation: &CommittedGenerationV1, first_tick: u64) -> Finished {
         let mut tick = first_tick;
         loop {
-            let ports = &mut *self.ports;
-            let outcome = repeat(&mut self.ctl, async || {
-                ports.suffix_step().await.map_err(plain)
+            let outcome = repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
+                boxed(async move { ports.suffix_step().await.map_err(plain) })
             })
             .await?;
             match outcome {
                 SuffixOutcomeV1::Paused {
                     committed_through_tick,
                 } => {
-                    tick = committed_through_tick;
+                    tick = Self::advanced(tick, committed_through_tick)?;
                     self.ctl.progress(generation, tick, None);
                 }
                 SuffixOutcomeV1::Completed(result) => {
@@ -609,6 +635,14 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
                         .await?;
                 }
             }
+        }
+    }
+
+    const fn advanced(tick: u64, reported: u64) -> Result<u64, Flow> {
+        if reported > tick {
+            Ok(reported)
+        } else {
+            Err(Flow::Exit(Exit::End(INTERNAL)))
         }
     }
 
@@ -641,9 +675,8 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
             .progress(generation, tick, Some(result.result_digest));
         let record = complete_result(self.ctl.claim, self.ctl.member, generation, result)
             .map_err(|_| Flow::Exit(Exit::End(INTERNAL)))?;
-        let ports = &mut *self.ports;
-        repeat(&mut self.ctl, async || {
-            ports.verify_recorded_graph().await.map_err(plain)
+        repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
+            boxed(async move { ports.verify_recorded_graph().await.map_err(plain) })
         })
         .await?;
         Ok(record)

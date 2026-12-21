@@ -971,3 +971,115 @@ async fn a_restart_or_resolve_reaching_the_conclusion_ends_internal() {
         assert_eq!(outcome, ended(failed(None, "internal-safe-failure", false)));
     }
 }
+
+fn plain_resolve() -> StepFailureV1 {
+    StepFailureV1::ResolvePending {
+        pending: pending(0x11),
+        then: UNAVAILABLE,
+    }
+}
+
+fn fork_case() -> (Double, MemberOutcomeV1) {
+    let mut double = Double::happy();
+    double.forks = queue([Err(ForkRefusalV1::Guard(step(plain_resolve())))]);
+    (double, ended(failed(None, "internal-safe-failure", false)))
+}
+
+fn read_case() -> (Double, MemberOutcomeV1) {
+    let mut double = Double::happy();
+    double.reads = queue([Err(step(plain_resolve()))]);
+    (double, internal_failed())
+}
+
+fn declare_case() -> (Double, MemberOutcomeV1) {
+    let mut double = Double::happy();
+    double.declares = queue([Err(plain_resolve())]);
+    (double, internal_failed())
+}
+
+fn suffix_case() -> (Double, MemberOutcomeV1) {
+    let mut double = Double::happy();
+    double.suffixes = queue([Err(step(plain_resolve()))]);
+    let expected = ended(incomplete(1, None, "internal-safe-failure", false));
+    (double, expected)
+}
+
+fn verify_case() -> (Double, MemberOutcomeV1) {
+    let mut double = Double::happy();
+    double.verifies = queue([Err(step(plain_resolve()))]);
+    let expected = ended(incomplete(
+        9,
+        Some([14; 32]),
+        "internal-safe-failure",
+        false,
+    ));
+    (double, expected)
+}
+
+#[tokio::test]
+async fn a_resolve_asked_by_a_plain_step_ends_internal_without_a_pause() {
+    let cases = [
+        fork_case(),
+        read_case(),
+        declare_case(),
+        suffix_case(),
+        verify_case(),
+    ];
+    for (mut double, expected) in cases {
+        let (outcome, pauses) = run(&mut double).await;
+        assert_eq!(outcome, expected);
+        assert!(pauses.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_paused_suffix_that_does_not_advance_ends_internal_at_the_last_tick() {
+    for reported in [1, 0] {
+        let mut double = Double::happy();
+        double.suffixes = queue([Ok(paused(reported))]);
+        let (outcome, pauses) = run(&mut double).await;
+        assert_eq!(
+            outcome,
+            ended(incomplete(1, None, "internal-safe-failure", false))
+        );
+        assert!(pauses.is_empty());
+        assert_eq!(count(&double, "suffix"), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_paused_suffix_that_falls_back_ends_internal_at_the_highest_tick() {
+    let mut double = Double::happy();
+    double.suffixes = queue([Ok(paused(4)), Ok(paused(3))]);
+    let (outcome, _) = run(&mut double).await;
+    assert_eq!(
+        outcome,
+        ended(incomplete(4, None, "internal-safe-failure", false))
+    );
+}
+
+#[tokio::test]
+async fn a_paused_suffix_that_advances_by_one_goes_on() {
+    let mut double = Double::happy();
+    double.suffixes = queue([
+        Ok(paused(2)),
+        Ok(SuffixOutcomeV1::Completed(sealed(Some(9)))),
+    ]);
+    let (outcome, _) = run(&mut double).await;
+    assert_eq!(outcome, ended(complete()));
+    assert_eq!(count(&double, "suffix"), 2);
+}
+
+fn assert_send<T: Send>(_: T) {}
+
+fn generic_run_is_send<P: MemberPortsV1, B: BackoffV1>(ports: &mut P, backoff: &mut B) {
+    assert_send(run_member(ports, backoff, claim(), 2));
+}
+
+#[test]
+fn the_run_future_is_send_for_any_ports() {
+    let mut double = Double::happy();
+    let mut pauses = Pauses::default();
+    assert_send(run_member(&mut double, &mut pauses, claim(), 2));
+    generic_run_is_send(&mut double, &mut pauses);
+}
