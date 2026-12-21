@@ -10,12 +10,14 @@ use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
     ConformancePublicationStorePortV1, ConformancePublisherV1, EvidenceClassV1,
     FilesystemPublicationStoreV1, LifecycleCeilingV1, PublicationOutcomeV1, PublishedObjectKindV1,
-    PublishedObjectV1, StoreEntryV1, VerifiedPublishedReportV1, MAX_PUBLISHED_TRUST_POLICIES_V1,
+    PublishedObjectV1, StoreEntryV1, VerifiedPublishedReportV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
+    MAX_PUBLISHED_TRUST_POLICIES_V1,
 };
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactRefusalV1, ConformanceGovernanceErrorV1,
     ConformanceHistoryRecordKindV1, ConformanceKeyRefusalV1, ConformanceTrustAdmissionErrorV1,
-    ConformanceTrustPolicyV1, ProfileLifecycleV1, ReportAttestationErrorV1, TrustPolicySnapshotV1,
+    ConformanceTrustPolicyContractErrorV1, ConformanceTrustPolicyV1, ProfileLifecycleV1,
+    ReportAttestationErrorV1, TrustPolicySnapshotContractErrorV1,
     MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_REPORT_ATTESTATION_BYTES_V1,
     MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
@@ -926,13 +928,12 @@ fn every_publication_input_has_its_own_size_gate() -> TestResult {
         )))
     );
     let policy_at_bound = vec![0_u8; MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1];
-    let invalid_policy = ConformanceTrustPolicyV1::from_canonical_cbor(&policy_at_bound)
-        .err()
-        .ok_or("a zero-filled policy decoded")?;
     assert_eq!(
         refused(&|inputs| inputs.chain[0].clone_from(&policy_at_bound))?,
         Some(Error::TrustBundle(
-            ConformanceTrustAdmissionErrorV1::Policy(invalid_policy)
+            ConformanceTrustAdmissionErrorV1::Policy(
+                ConformanceTrustPolicyContractErrorV1::InvalidEncoding
+            )
         ))
     );
     assert_eq!(
@@ -942,15 +943,12 @@ fn every_publication_input_has_its_own_size_gate() -> TestResult {
         too_large
     );
     let at_bound = vec![0_u8; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1];
-    let invalid = TrustPolicySnapshotV1::from_canonical_cbor(&at_bound)
-        .err()
-        .ok_or("a zero-filled snapshot decoded")?;
     assert_eq!(
-        refused(&|inputs| {
-            inputs.snapshot.clone_from(&at_bound);
-        })?,
+        refused(&|inputs| inputs.snapshot.clone_from(&at_bound))?,
         Some(Error::TrustBundle(
-            ConformanceTrustAdmissionErrorV1::Snapshot(invalid)
+            ConformanceTrustAdmissionErrorV1::Snapshot(
+                TrustPolicySnapshotContractErrorV1::InvalidEncoding
+            )
         ))
     );
     assert_eq!(
@@ -1029,10 +1027,9 @@ const fn position(kind: PublishedObjectKindV1) -> usize {
 #[test]
 fn every_object_kind_is_stored_under_its_own_directory_and_file() -> TestResult {
     let kinds = PublishedObjectKindV1::ALL;
-    assert_eq!(
-        kinds.len(),
-        position(PublishedObjectKindV1::TrustSnapshot) + 1
-    );
+    let mut positions: Vec<usize> = kinds.into_iter().map(position).collect();
+    positions.sort_unstable();
+    assert_eq!(positions, (0..kinds.len()).collect::<Vec<_>>());
     let sandbox = Sandbox::new()?;
     let mut store = sandbox.store()?;
     for (number, kind) in kinds.into_iter().enumerate() {
@@ -1046,5 +1043,18 @@ fn every_object_kind_is_stored_under_its_own_directory_and_file() -> TestResult 
         assert_eq!(fs::read(path)?, bytes, "{kind:?}");
         assert_eq!(store.read(&entry, 16)?, Some(bytes.to_vec()), "{kind:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn an_object_beyond_the_published_bound_is_refused_before_anything_is_hashed() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let mut inputs = Inputs::new()?;
+    inputs.subject = vec![0; MAX_PUBLISHED_OBJECT_BYTES_V1 + 1];
+    assert_eq!(
+        inputs.publish(&mut publisher).err(),
+        Some(Error::InputTooLarge)
+    );
     Ok(())
 }
