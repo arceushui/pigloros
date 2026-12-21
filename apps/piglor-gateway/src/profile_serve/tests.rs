@@ -93,27 +93,34 @@ fn registration((epoch, label): (u64, u8)) -> KeyRegistrationV1 {
     )
 }
 
-fn destroy(registry: &mut KeyRegistryStateV1, (epoch, label): (u64, u8)) -> TestResult {
+fn destroy(
+    store: &mut SqliteStore,
+    registry: &mut KeyRegistryStateV1,
+    (epoch, label): (u64, u8),
+) -> TestResult {
     let request = KeyDestructionRequestV1 {
         identity: gateway_revocation_signer_identity_v1(epoch),
         expected_material_digest: SigningKeyMaterial::from_seed(&[label; 32]).material_digest(),
         authorization_digest: Hash::from_bytes([5; 32]),
     };
     registry.begin_key_destruction(request)?;
+    store.save_key_registry(registry)?;
     registry.complete_key_destruction(request, deletion_receipt(&request))?;
+    store.save_key_registry(registry)?;
     Ok(())
 }
 
 fn register(store: &mut SqliteStore, options: &Options) -> TestResult {
+    if options.registered.is_empty() {
+        return Ok(());
+    }
     let mut registry = KeyRegistryStateV1::new();
     for registered in &options.registered {
         registry.register_key(registration(*registered))?;
     }
+    store.save_key_registry(&registry)?;
     if let Some(last) = options.registered.last().filter(|_| options.destroyed) {
-        destroy(&mut registry, *last)?;
-    }
-    if !options.registered.is_empty() {
-        store.save_key_registry(&registry)?;
+        destroy(store, &mut registry, *last)?;
     }
     Ok(())
 }
