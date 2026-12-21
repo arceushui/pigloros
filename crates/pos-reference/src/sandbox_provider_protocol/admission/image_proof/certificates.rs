@@ -1,5 +1,3 @@
-//! Bounded signer selection and explicit certificate checks around webpki.
-
 use std::{collections::BTreeSet, time::Duration};
 
 use cms::{
