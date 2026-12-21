@@ -10,13 +10,17 @@ use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
     ConformancePublicationStorePortV1, ConformancePublisherV1, EvidenceClassV1,
     FilesystemPublicationStoreV1, LifecycleCeilingV1, PublicationOutcomeV1, PublishedObjectKindV1,
-    PublishedObjectV1, StoreEntryV1, VerifiedPublishedReportV1, MAX_PUBLISHED_TRUST_POLICIES_V1,
+    PublishedObjectV1, StoreEntryV1, VerifiedPublishedReportV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
+    MAX_PUBLISHED_TRUST_POLICIES_V1,
 };
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactRefusalV1, ConformanceGovernanceErrorV1,
-    ConformanceHistoryRecordKindV1, ConformanceKeyRefusalV1, ConformanceTrustPolicyV1,
-    ProfileLifecycleV1, ReportAttestationErrorV1, MAX_REPORT_ATTESTATION_BYTES_V1,
+    ConformanceHistoryRecordKindV1, ConformanceKeyRefusalV1, ConformanceTrustAdmissionErrorV1,
+    ConformanceTrustPolicyV1, ProfileLifecycleV1, ReportAttestationErrorV1, TrustPolicySnapshotV1,
+    MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_REPORT_ATTESTATION_BYTES_V1,
+    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
+use pos_crypto::dsse::DsseParseErrorV1;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -887,6 +891,149 @@ fn an_index_field_of_the_wrong_type_is_refused() -> TestResult {
             ConformancePublicationIndexV1::from_canonical_cbor(&altered).err(),
             Some(ConformanceGovernanceErrorV1::InvalidEncoding)
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn every_publication_input_has_its_own_size_gate() -> TestResult {
+    let refused = |edit: &dyn Fn(&mut Inputs)| -> TestResult<Option<Error>> {
+        let sandbox = Sandbox::new()?;
+        let mut publisher = sandbox.publisher()?;
+        let mut inputs = Inputs::new()?;
+        edit(&mut inputs);
+        Ok(inputs.publish(&mut publisher).err())
+    };
+    let too_large = Some(Error::InputTooLarge);
+    let oversized = MAX_PUBLISHED_OBJECT_BYTES_V1 + 1;
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.subject = vec![0; oversized];
+        })?,
+        too_large
+    );
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.profile = vec![0; oversized];
+        })?,
+        too_large
+    );
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.fixture_bundle = vec![0; oversized];
+        })?,
+        too_large
+    );
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.evaluator = vec![0; oversized];
+        })?,
+        too_large
+    );
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.limitations = vec![0; oversized];
+        })?,
+        too_large
+    );
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.chain = vec![inputs.chain[0].clone(); MAX_PUBLISHED_TRUST_POLICIES_V1 + 1];
+        })?,
+        too_large
+    );
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.chain[0] = vec![0; MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1 + 1];
+        })?,
+        too_large
+    );
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.snapshot = vec![0; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 + 1];
+        })?,
+        too_large
+    );
+    let at_bound = vec![0_u8; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1];
+    let invalid = TrustPolicySnapshotV1::from_canonical_cbor(&at_bound)
+        .err()
+        .ok_or("a zero-filled snapshot decoded")?;
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.snapshot.clone_from(&at_bound);
+        })?,
+        Some(Error::TrustBundle(
+            ConformanceTrustAdmissionErrorV1::Snapshot(invalid)
+        ))
+    );
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.envelope = vec![0; MAX_REPORT_ATTESTATION_BYTES_V1];
+        })?,
+        Some(Error::Attestation(ReportAttestationErrorV1::BoundedParse(
+            DsseParseErrorV1::Malformed
+        )))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_index_digest_field_of_the_wrong_length_is_refused() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    inputs.publish(&mut publisher)?;
+    let canonical = verify(&publisher, &inputs)?.index.to_canonical_cbor()?;
+    for position in 2..=9 {
+        for length in [31, 33] {
+            let altered = with_item(&canonical, position, Value::Bytes(vec![1; length]))?;
+            assert_eq!(
+                ConformancePublicationIndexV1::from_canonical_cbor(&altered).err(),
+                Some(ConformanceGovernanceErrorV1::InvalidEncoding),
+                "field {position}, {length} bytes"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The directory and file name of each kind, spelled out and exhaustive over the kinds.
+const fn expected_names(kind: PublishedObjectKindV1) -> (&'static str, &'static str) {
+    match kind {
+        PublishedObjectKindV1::ReportAttestation => ("attestation", "envelope.json"),
+        PublishedObjectKindV1::SubjectArtifact => ("subject", "subject.bin"),
+        PublishedObjectKindV1::Profile => ("profile", "profile.cpf1"),
+        PublishedObjectKindV1::FixtureBundle => ("fixture-bundle", "bundle.cfb1"),
+        PublishedObjectKindV1::EvaluatorBinary => ("evaluator", "evaluator.bin"),
+        PublishedObjectKindV1::EvaluatorRelease => ("evaluator-release", "release.json"),
+        PublishedObjectKindV1::Limitations => ("limitations", "limitations.md"),
+        PublishedObjectKindV1::TrustPolicy => ("trust-policy", "policy.ctp1"),
+        PublishedObjectKindV1::TrustSnapshot => ("trust-snapshot", "snapshot.tps1"),
+    }
+}
+
+#[test]
+fn every_object_kind_is_stored_under_its_own_directory_and_file() -> TestResult {
+    let kinds = [
+        PublishedObjectKindV1::ReportAttestation,
+        PublishedObjectKindV1::SubjectArtifact,
+        PublishedObjectKindV1::Profile,
+        PublishedObjectKindV1::FixtureBundle,
+        PublishedObjectKindV1::EvaluatorBinary,
+        PublishedObjectKindV1::EvaluatorRelease,
+        PublishedObjectKindV1::Limitations,
+        PublishedObjectKindV1::TrustPolicy,
+        PublishedObjectKindV1::TrustSnapshot,
+    ];
+    let sandbox = Sandbox::new()?;
+    let mut store = sandbox.store()?;
+    for (number, kind) in kinds.into_iter().enumerate() {
+        let (directory, file) = expected_names(kind);
+        let name = [u8::try_from(number)? + 1; 32];
+        let bytes = [u8::try_from(number)?];
+        store.create(&StoreEntryV1::Object(object(kind, name)), &bytes)?;
+        let path = object_dir(&sandbox, directory, &name).join(file);
+        assert_eq!(fs::read(path)?, bytes, "{kind:?}");
     }
     Ok(())
 }

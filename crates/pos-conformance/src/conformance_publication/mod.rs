@@ -59,7 +59,8 @@ pub const MAX_PUBLISHED_OBJECT_BYTES_V1: usize = 1 << 30;
 /// The most CTP1 policies of one report's trust chain.
 pub const MAX_PUBLISHED_TRUST_POLICIES_V1: usize = 64;
 
-/// The kind of a content-addressed object.
+/// The kind of a content-addressed object. The declaration order is load-bearing: the
+/// filesystem adapter indexes its directory and file name table by it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum PublishedObjectKindV1 {
     /// A report attestation envelope, named by the BLAKE3 digest of its bytes.
