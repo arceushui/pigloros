@@ -112,7 +112,9 @@ fn register(store: &mut SqliteStore, options: &Options) -> TestResult {
     if let Some(last) = options.registered.last().filter(|_| options.destroyed) {
         destroy(&mut registry, *last)?;
     }
-    store.save_key_registry(&registry)?;
+    if !options.registered.is_empty() {
+        store.save_key_registry(&registry)?;
+    }
     Ok(())
 }
 
@@ -358,14 +360,14 @@ async fn a_store_without_a_local_principal_refuses_and_is_closed() -> TestResult
 }
 
 #[tokio::test]
-async fn a_destroyed_active_signer_refuses_and_is_closed() -> TestResult {
+async fn a_destroyed_signer_leaves_no_active_signer_and_the_store_is_closed() -> TestResult {
     let fixture = fixture(&Options {
         destroyed: true,
         ..Options::complete()
     })?;
     assert!(matches!(
         refusal(&fixture).await?,
-        ProfileServeErrorV1::Signer(_)
+        ProfileServeErrorV1::NoActiveSigner
     ));
     reopens(&fixture)
 }
@@ -403,6 +405,7 @@ fn an_unreadable_registry_is_not_an_absent_signer() -> TestResult {
         load_signer(&view, &credentials),
         Err(ProfileServeErrorV1::RegistryUnavailable)
     ));
+    let _closed = view.close();
     Ok(())
 }
 
