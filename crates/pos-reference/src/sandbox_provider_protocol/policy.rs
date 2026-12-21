@@ -1,32 +1,19 @@
-//! Administrator-signed selection of exact provider and admission artifacts.
-
 use super::codec::{
     bounded_array, decode_document, digest32, key_id, require_canonical_order, signed, uint,
     verify_digest, verify_signature,
 };
 use super::{SandboxRevocationSnapshot, SandboxTrustError, SandboxTrustRole, SandboxTrustSnapshot};
 
-/// Exact immutable artifacts selected by an authenticated APT1.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxPolicySelection {
-    /// Selected SPM1 self-digest.
     pub provider_manifest: [u8; 32],
-    /// Exact provider executable digest.
     pub provider_binary: [u8; 32],
-    /// Independently installed provider hard caps.
     pub broker_hard_caps: [u8; 32],
-    /// Required PCF1 conformance profile.
     pub conformance_profile: [u8; 32],
-    /// Independently signed PCR1 report.
     pub conformance_report: [u8; 32],
-    /// Exact architecture-qualified SCS1 policy.
     pub syscall_set: [u8; 32],
 }
 
-/// APT1 verified against its exact TRS1 and RVS1 snapshots.
-///
-/// This record authorizes artifact identities. Actual artifact verification,
-/// architecture agreement and host admission remain separate requirements.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxAdministratorPolicy {
     policy_epoch: u64,
@@ -37,8 +24,6 @@ pub struct SandboxAdministratorPolicy {
 }
 
 impl SandboxAdministratorPolicy {
-    /// Authenticate an APT1 and its exact trust/revocation authority bindings.
-    ///
     /// # Errors
     /// Rejects malformed records, invalid or revoked policy signers, mismatched
     /// snapshot digests/epochs, and an explicitly revoked selected provider.
@@ -56,13 +41,6 @@ impl SandboxAdministratorPolicy {
         Ok(policy)
     }
 
-    /// Authenticates APT1 authority and snapshot bindings for installed state.
-    ///
-    /// A selected provider may be revoked in a valid successor installation.
-    /// This method therefore authenticates the policy record without granting
-    /// provider execution authority; [`Self::authenticate`] remains the
-    /// admission-oriented entry point that rejects such a selection.
-    ///
     /// # Errors
     ///
     /// Rejects malformed records, invalid or revoked policy signers, and
@@ -75,12 +53,6 @@ impl SandboxAdministratorPolicy {
         Self::authenticate_record(bytes, trust, revocation).map(|(policy, _)| policy)
     }
 
-    /// Validate a signed, strictly revocation-only APT1 successor.
-    ///
-    /// Unlike execution admission, this accepts revoking the selected provider.
-    /// The returned policy proves the successor record identity but grants no
-    /// execution authority under that revoked state.
-    ///
     /// # Errors
     /// Rejects forged or unbound policies, non-successor revocation epochs,
     /// changed selection, non-increasing policy epochs, and unauthorized signer rotation.
@@ -171,33 +143,26 @@ impl SandboxAdministratorPolicy {
         ))
     }
 
-    /// Administrator policy epoch, independent of trust and revocation epochs.
     #[must_use]
     pub const fn policy_epoch(&self) -> u64 {
         self.policy_epoch
     }
 
-    /// Exact APT1 self-digest.
     #[must_use]
     pub const fn policy_digest(&self) -> [u8; 32] {
         self.policy_digest
     }
 
-    /// Immutable selected artifact identities.
     #[must_use]
     pub const fn selection(&self) -> &SandboxPolicySelection {
         &self.selection
     }
 
-    /// Whether this APT1 authorizes an exact LPS1 digest.
     #[must_use]
     pub fn accepts_launch_policy(&self, digest: &[u8; 32]) -> bool {
         self.accepted_launch_policies.binary_search(digest).is_ok()
     }
 
-    /// Whether this APT1 authorizes an exact SIM1 digest.
-    ///
-    /// Current revocation and image-byte verification must still pass.
     #[must_use]
     pub fn accepts_image(&self, digest: &[u8; 32]) -> bool {
         self.accepted_images.binary_search(digest).is_ok()
