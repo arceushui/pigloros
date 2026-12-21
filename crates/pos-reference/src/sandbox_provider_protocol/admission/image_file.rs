@@ -1,5 +1,3 @@
-//! Stream image content checks from the selector's retained SIC1 descriptors.
-
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 
