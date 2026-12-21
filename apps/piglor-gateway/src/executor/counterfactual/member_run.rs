@@ -1,0 +1,516 @@
+//! The run of one counterfactual member over ports, with bounded repeats.
+//!
+//! The ports hide the guarded steps: each port call authenticates, takes the
+//! shared fence, checks both claimed consents, runs one step and releases the
+//! fence. The run decides only what follows a failure, using the pure answers
+//! of the worker module, and returns the member's result record unwritten.
+
+use std::future::Future;
+
+use pos_conformance::counterfactual::result::CounterfactualResultV1;
+use pos_core::{CounterfactualStoreErrorV1, ErasureHostErrorV1, ForkGenerationV1};
+use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
+use ulid::Ulid;
+
+use super::{
+    records::{FailureV1, ForkProvenanceV1, MemberResultV1},
+    run::{FailureAnswerV1, FailureCodeV1, StepFailureV1},
+    worker::{
+        answer_failure, complete_result, creation_failure, failed_result, first_generation_free,
+        incomplete_result, lending_failure, next_step, resolve_lending_failure, stale_pin,
+        AttemptLedgerV1, CommittedGenerationV1, ConsentStopV1, NextStepV1, WorkerFailureV1,
+    },
+};
+
+const INTERNAL: FailureAnswerV1 = FailureAnswerV1::Code {
+    code: FailureCodeV1::InternalSafeFailure,
+    retryable: false,
+};
+
+/// Why a guarded step did not run its work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuardFailureV1 {
+    /// The step ran and failed.
+    Step(StepFailureV1),
+    /// A claimed consent was revoked or is no longer found.
+    Consent(ConsentStopV1),
+    /// The lending of the Fork's store was refused.
+    Lending(ErasureHostErrorV1),
+    /// The authority could not be brought current.
+    StalePin,
+}
+
+/// Why the pre-Fork check and Fork Timeline creation did not finish.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForkRefusalV1 {
+    /// The guard refused the step.
+    Guard(GuardFailureV1),
+    /// The pre-Fork check ended the member with this answer.
+    Check(FailureAnswerV1),
+    /// The host refused the Fork Timeline.
+    Create(ErasureHostErrorV1),
+}
+
+/// What one guarded read returns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardedReadV1<S> {
+    /// The inputs of the dry run, owned so the run holds no fence.
+    pub snapshot: S,
+    /// The host revocation epoch the read saw.
+    pub revocation_epoch: u64,
+    /// The Fork's committed generation, read only by a restarted attempt.
+    pub generation: Option<Result<ForkGenerationV1, CounterfactualStoreErrorV1>>,
+}
+
+/// The generation an admission committed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdmittedV1 {
+    /// The committed Fork generation.
+    pub fork_generation: u64,
+    /// The provenance of that generation.
+    pub provenance: ForkProvenanceV1,
+    /// The last Tick the admission committed.
+    pub committed_through_tick: u64,
+}
+
+/// What one bounded suffix step did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SuffixOutcomeV1 {
+    /// The budget ran out before the horizon.
+    Paused {
+        /// The last Tick committed so far.
+        committed_through_tick: u64,
+    },
+    /// The suffix sealed a `Completed` result.
+    Completed(CounterfactualResultV1),
+    /// The suffix sealed a result that records a failed Tick.
+    Failed {
+        /// The step failure of that Tick.
+        failure: StepFailureV1,
+        /// The sealed result.
+        result: CounterfactualResultV1,
+    },
+}
+
+/// The guarded steps of one member's run.
+///
+/// An implementation keeps the member's state between calls.
+pub trait MemberPortsV1: Send {
+    /// The owned inputs of the dry run.
+    type Snapshot: Send + Sync;
+    /// The declared first generation.
+    type Declared: Send + Sync;
+
+    /// Check the rebuilt plan and create the Fork Timeline in one guarded step.
+    fn fork_step(&mut self) -> impl Future<Output = Result<Ulid, ForkRefusalV1>> + Send;
+
+    /// Whether the host's probe read also fails as unavailable.
+    fn host_poisoned(&mut self) -> impl Future<Output = bool> + Send;
+
+    /// Whether the member's Fork Timeline or parent is erased.
+    fn input_erased(&mut self) -> impl Future<Output = bool> + Send;
+
+    /// Read the dry run's inputs and the host epochs in one guarded step.
+    fn guarded_read(
+        &mut self,
+        restarted: bool,
+    ) -> impl Future<Output = Result<GuardedReadV1<Self::Snapshot>, GuardFailureV1>> + Send;
+
+    /// Dry-run the first generation outside any fence.
+    fn declare(
+        &mut self,
+        snapshot: &Self::Snapshot,
+    ) -> impl Future<Output = Result<Self::Declared, StepFailureV1>> + Send;
+
+    /// Publish the declared facts after re-reading the epoch against `read_epoch`.
+    fn publish(
+        &mut self,
+        declared: &Self::Declared,
+        read_epoch: u64,
+    ) -> impl Future<Output = Result<(), GuardFailureV1>> + Send;
+
+    /// Admit the declared generation after re-reading the epoch against `read_epoch`.
+    fn admit(
+        &mut self,
+        declared: &Self::Declared,
+        read_epoch: u64,
+    ) -> impl Future<Output = Result<AdmittedV1, GuardFailureV1>> + Send;
+
+    /// Resolve an admission whose commit outcome was unknown.
+    fn resolve_pending(
+        &mut self,
+        pending: CounterfactualPendingCommitV1,
+    ) -> impl Future<Output = Result<AdmittedV1, GuardFailureV1>> + Send;
+
+    /// Commit the next bounded batch of Ticks.
+    fn suffix_step(
+        &mut self,
+    ) -> impl Future<Output = Result<SuffixOutcomeV1, GuardFailureV1>> + Send;
+
+    /// Check the recorded dependency graph of the sealed generation.
+    fn verify_recorded_graph(&mut self) -> impl Future<Output = Result<(), GuardFailureV1>> + Send;
+}
+
+/// The wait before a repeat.
+pub trait BackoffV1: Send {
+    /// Wait before the `repeats`-th repeat of the run.
+    fn pause(&mut self, repeats: u32) -> impl Future<Output = ()> + Send;
+}
+
+/// How a member's run ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MemberOutcomeV1 {
+    /// The member ended; its result record is not yet written.
+    Ended(MemberResultV1),
+    /// A claimed consent stopped the run; the current member's result is kept.
+    ConsentStopped {
+        /// Why the consent stopped the run.
+        cause: ConsentStopV1,
+        /// The current member's result record.
+        result: MemberResultV1,
+    },
+    /// The store's mode binding is stale: write nothing and stop the process.
+    StaleStopped,
+    /// The host is poisoned: write nothing and stop every member.
+    PoisonedStopped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Exit {
+    End(FailureAnswerV1),
+    Consent(ConsentStopV1),
+    Stale,
+    Poisoned,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Flow {
+    Restart,
+    Resolve(CounterfactualPendingCommitV1),
+    Exit(Exit),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Decision {
+    Again,
+    Flow(Flow),
+}
+
+struct Committed {
+    generation: CommittedGenerationV1,
+    tick: u64,
+    cfr1_digest: Option<[u8; 32]>,
+}
+
+type Finished = Result<MemberResultV1, Flow>;
+
+macro_rules! guarded {
+    ($call:expr_2021; $failure:ident => $handler:expr_2021) => {
+        loop {
+            let outcome = $call.await;
+            match outcome {
+                Ok(value) => break value,
+                Err($failure) => {
+                    let decision = $handler.await;
+                    match decision {
+                        Decision::Again => {}
+                        Decision::Flow(flow) => return Err(flow),
+                    }
+                }
+            }
+        }
+    };
+}
+
+struct Run<'a, P, B> {
+    ports: &'a mut P,
+    backoff: &'a mut B,
+    ledger: AttemptLedgerV1,
+    repeats: u32,
+    attempts: u32,
+    claim: Ulid,
+    member: u8,
+    timeline: Option<Ulid>,
+    committed: Option<Committed>,
+}
+
+/// Run one member's steps and return how it ended.
+pub async fn run_member<P: MemberPortsV1, B: BackoffV1>(
+    ports: &mut P,
+    backoff: &mut B,
+    claim: Ulid,
+    member: u8,
+) -> MemberOutcomeV1 {
+    Run {
+        ports,
+        backoff,
+        ledger: AttemptLedgerV1::default(),
+        repeats: 0,
+        attempts: 0,
+        claim,
+        member,
+        timeline: None,
+        committed: None,
+    }
+    .execute()
+    .await
+}
+
+fn checked<S>(read: GuardedReadV1<S>) -> Result<GuardedReadV1<S>, GuardFailureV1> {
+    if let Some(generation) = read.generation {
+        first_generation_free(generation).map_err(GuardFailureV1::Step)?;
+    }
+    Ok(read)
+}
+
+fn lending_step(
+    error: ErasureHostErrorV1,
+    pending: Option<CounterfactualPendingCommitV1>,
+) -> StepFailureV1 {
+    pending.map_or_else(
+        || lending_failure(error),
+        |pending| resolve_lending_failure(error, pending),
+    )
+}
+
+impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
+    async fn execute(&mut self) -> MemberOutcomeV1 {
+        let forked = self.create_fork().await;
+        let finished = match forked {
+            Ok(timeline) => self.attempts(timeline).await,
+            Err(flow) => Err(flow),
+        };
+        self.conclude(finished).await
+    }
+
+    async fn conclude(&mut self, finished: Finished) -> MemberOutcomeV1 {
+        match finished {
+            Ok(result) => MemberOutcomeV1::Ended(result),
+            Err(Flow::Exit(exit)) => self.exit(exit).await,
+            Err(Flow::Restart | Flow::Resolve(_)) => self.exit(Exit::End(INTERNAL)).await,
+        }
+    }
+
+    async fn exit(&mut self, exit: Exit) -> MemberOutcomeV1 {
+        match exit {
+            Exit::End(answer) => {
+                let failure = self.failure_for(answer).await;
+                MemberOutcomeV1::Ended(self.failure_result(failure))
+            }
+            Exit::Consent(cause) => MemberOutcomeV1::ConsentStopped {
+                cause,
+                result: self.failure_result(cause.failure()),
+            },
+            Exit::Stale => MemberOutcomeV1::StaleStopped,
+            Exit::Poisoned => MemberOutcomeV1::PoisonedStopped,
+        }
+    }
+
+    async fn failure_for(&mut self, answer: FailureAnswerV1) -> FailureV1 {
+        let erased =
+            answer == FailureAnswerV1::InputDeletedIfErased && self.ports.input_erased().await;
+        answer_failure(answer, erased)
+    }
+
+    fn failure_result(&self, failure: FailureV1) -> MemberResultV1 {
+        match &self.committed {
+            Some(committed) => incomplete_result(
+                self.claim,
+                self.member,
+                &committed.generation,
+                committed.tick,
+                committed.cfr1_digest,
+                failure,
+            ),
+            None => failed_result(self.claim, self.member, self.timeline, failure),
+        }
+    }
+
+    async fn pause(&mut self, decision: Decision) -> Decision {
+        self.repeats += 1;
+        self.backoff.pause(self.repeats).await;
+        decision
+    }
+
+    async fn decide(&mut self, failure: StepFailureV1) -> Decision {
+        match next_step(failure, &mut self.ledger) {
+            NextStepV1::RepeatStep => self.pause(Decision::Again).await,
+            NextStepV1::NewAttempt => self.pause(Decision::Flow(Flow::Restart)).await,
+            NextStepV1::ResolveAgain(pending) => {
+                self.pause(Decision::Flow(Flow::Resolve(pending))).await
+            }
+            NextStepV1::Stop => Decision::Flow(Flow::Exit(Exit::Stale)),
+            NextStepV1::End(answer) => Decision::Flow(Flow::Exit(Exit::End(answer))),
+        }
+    }
+
+    async fn guard_decision(
+        &mut self,
+        failure: GuardFailureV1,
+        pending: Option<CounterfactualPendingCommitV1>,
+    ) -> Decision {
+        match failure {
+            GuardFailureV1::Consent(cause) => Decision::Flow(Flow::Exit(Exit::Consent(cause))),
+            GuardFailureV1::Step(step) => self.decide(step).await,
+            GuardFailureV1::StalePin => self.decide(stale_pin()).await,
+            GuardFailureV1::Lending(error) => self.decide(lending_step(error, pending)).await,
+        }
+    }
+
+    async fn fork_decision(&mut self, refusal: ForkRefusalV1) -> Decision {
+        match refusal {
+            ForkRefusalV1::Guard(failure) => self.guard_decision(failure, None).await,
+            ForkRefusalV1::Check(answer) => Decision::Flow(Flow::Exit(Exit::End(answer))),
+            ForkRefusalV1::Create(error) => self.creation_decision(error).await,
+        }
+    }
+
+    async fn creation_decision(&mut self, error: ErasureHostErrorV1) -> Decision {
+        let poisoned =
+            error == ErasureHostErrorV1::RecoveryUnavailable && self.ports.host_poisoned().await;
+        match creation_failure(error, || poisoned) {
+            WorkerFailureV1::Step(step) => self.decide(step).await,
+            WorkerFailureV1::PoisonedStop => Decision::Flow(Flow::Exit(Exit::Poisoned)),
+        }
+    }
+
+    async fn create_fork(&mut self) -> Result<Ulid, Flow> {
+        let timeline = guarded!(self.ports.fork_step(); refusal => self.fork_decision(refusal));
+        self.timeline = Some(timeline);
+        Ok(timeline)
+    }
+
+    async fn attempts(&mut self, timeline: Ulid) -> Finished {
+        loop {
+            let finished = self.attempt(timeline).await;
+            match finished {
+                Err(Flow::Restart) => {}
+                finished => return finished,
+            }
+        }
+    }
+
+    async fn prepare(&mut self) -> Result<(P::Declared, u64), Flow> {
+        let restarted = self.attempts > 0;
+        self.attempts += 1;
+        let read = guarded!(
+            async { self.ports.guarded_read(restarted).await.and_then(checked) };
+            failure => self.guard_decision(failure, None)
+        );
+        let declared = guarded!(
+            self.ports.declare(&read.snapshot); failure => self.decide(failure)
+        );
+        guarded!(
+            self.ports.publish(&declared, read.revocation_epoch);
+            failure => self.guard_decision(failure, None)
+        );
+        Ok((declared, read.revocation_epoch))
+    }
+
+    async fn attempt(&mut self, timeline: Ulid) -> Finished {
+        let (declared, epoch) = self.prepare().await?;
+        let admitted = self.admit(&declared, epoch).await?;
+        drop(declared);
+        let generation = CommittedGenerationV1 {
+            timeline_id: timeline,
+            fork_generation: admitted.fork_generation,
+            provenance: admitted.provenance,
+        };
+        self.progress(&generation, admitted.committed_through_tick, None);
+        self.suffix(&generation, admitted.committed_through_tick)
+            .await
+    }
+
+    async fn admit(&mut self, declared: &P::Declared, epoch: u64) -> Result<AdmittedV1, Flow> {
+        let admitted = self.admit_once(declared, epoch).await;
+        match admitted {
+            Err(Flow::Resolve(pending)) => self.resolve(pending).await,
+            finished => finished,
+        }
+    }
+
+    async fn admit_once(&mut self, declared: &P::Declared, epoch: u64) -> Result<AdmittedV1, Flow> {
+        Ok(guarded!(
+            self.ports.admit(declared, epoch); failure => self.guard_decision(failure, None)
+        ))
+    }
+
+    async fn resolve(
+        &mut self,
+        mut pending: CounterfactualPendingCommitV1,
+    ) -> Result<AdmittedV1, Flow> {
+        loop {
+            let outcome = self.ports.resolve_pending(pending).await;
+            let failure = match outcome {
+                Ok(admitted) => return Ok(admitted),
+                Err(failure) => failure,
+            };
+            let decision = self.guard_decision(failure, Some(pending)).await;
+            match decision {
+                Decision::Flow(Flow::Resolve(next)) => pending = next,
+                Decision::Again => {}
+                Decision::Flow(flow) => return Err(flow),
+            }
+        }
+    }
+
+    fn progress(
+        &mut self,
+        generation: &CommittedGenerationV1,
+        tick: u64,
+        cfr1_digest: Option<[u8; 32]>,
+    ) {
+        self.committed = Some(Committed {
+            generation: generation.clone(),
+            tick,
+            cfr1_digest,
+        });
+    }
+
+    async fn suffix(&mut self, generation: &CommittedGenerationV1, first_tick: u64) -> Finished {
+        let mut tick = first_tick;
+        loop {
+            let outcome = guarded!(
+                self.ports.suffix_step(); failure => self.guard_decision(failure, None)
+            );
+            match outcome {
+                SuffixOutcomeV1::Paused {
+                    committed_through_tick,
+                } => {
+                    tick = committed_through_tick;
+                    self.progress(generation, tick, None);
+                }
+                SuffixOutcomeV1::Completed(result) => {
+                    return self.complete(generation, tick, &result).await;
+                }
+                SuffixOutcomeV1::Failed { failure, result } => {
+                    tick = result.committed_through_tick.unwrap_or(tick);
+                    self.progress(generation, tick, Some(result.result_digest));
+                    let decision = self.decide(failure).await;
+                    if let Decision::Flow(flow) = decision {
+                        return Err(flow);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn complete(
+        &mut self,
+        generation: &CommittedGenerationV1,
+        tick: u64,
+        result: &CounterfactualResultV1,
+    ) -> Finished {
+        let tick = result.committed_through_tick.unwrap_or(tick);
+        self.progress(generation, tick, Some(result.result_digest));
+        guarded!(
+            self.ports.verify_recorded_graph(); failure => self.guard_decision(failure, None)
+        );
+        complete_result(self.claim, self.member, generation, result)
+            .map_err(|_| Flow::Exit(Exit::End(INTERNAL)))
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
