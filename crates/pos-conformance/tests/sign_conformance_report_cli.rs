@@ -576,14 +576,15 @@ fn a_file_of_exactly_the_size_bound_passes_the_size_gate() -> TestResult {
         files.sandbox.path("snapshot.tps1"),
         vec![0; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1],
     )?;
-    let result = run(&files.standard_policy_arguments(&files.file("out")))?;
+    let out = files.file("out");
+    let result = run(&files.standard_policy_arguments(&out))?;
     assert_eq!(result.code, Some(1));
-    assert!(result.stderr.starts_with("refused: "));
-    assert!(
-        !result.stderr.contains("is larger than"),
-        "{}",
-        result.stderr
+    assert_eq!(result.stdout, "");
+    assert_eq!(
+        result.stderr,
+        "refused: invalid TPS1 trust-policy snapshot encoding\n"
     );
+    assert!(!std::path::Path::new(&out).exists());
     Ok(())
 }
 
