@@ -1,8 +1,3 @@
-//! Authentication of RCC1, RCU1, and RCA1 revocation-update records.
-//!
-//! The root selector owns durable update state and lifecycle transitions; this
-//! module validates the exact records and authority context crossing that seam.
-
 use ciborium::value::Value;
 
 use super::codec::{
@@ -16,40 +11,27 @@ use super::{
     SelfDigested, Verified,
 };
 
-/// Closed selector-side revocation-update failures.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SandboxRevocationUpdateError {
-    /// A request or acknowledgement violates its wire contract.
     #[error(transparent)]
     Protocol(#[from] SandboxProviderProtocolError),
-    /// A signer or authority snapshot is invalid.
     #[error(transparent)]
     Trust(#[from] SandboxTrustError),
-    /// RCA1 does not acknowledge the exact pending update and cancellation set.
     #[error("sandbox revocation acknowledgement does not match the pending update")]
     AcknowledgementMismatch,
 }
 
-/// Root-channel-only RCC1 binding for one exact committed SIR1 transaction.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveryCancellationContext {
-    /// Exact committed SIR1 self-digest.
     pub sir1_digest: [u8; 32],
-    /// Domain-separated digest of the exact previous-provider binding in SIR1.
     pub previous_provider_binding_digest: [u8; 32],
-    /// Domain-separated digest of the exact RCU1 bytes.
     pub rcu1_wire_digest: [u8; 32],
-    /// Complete fenced attempt snapshot for the previous runtime.
     pub previous_live_attempt_ids: Vec<[u8; 16]>,
-    /// Exact affected subset that RCA1 must report cancelled.
     pub required_cancelled_attempt_ids: Vec<[u8; 16]>,
-    /// Exact RCC1 self-digest.
     pub context_digest: [u8; 32],
 }
 
 impl RecoveryCancellationContext {
-    /// Construct exact RCC1 from one committed SIR1 and an authenticated RCU1.
-    ///
     /// # Errors
     /// Rejects zero identities, malformed attempt sets, a non-subset cancellation
     /// set, or an invalid RCU1 document.
@@ -78,8 +60,6 @@ impl RecoveryCancellationContext {
         })
     }
 
-    /// Decode one exact preferred-deterministic RCC1.
-    ///
     /// # Errors
     /// Rejects malformed, legacy, reordered, inconsistent, or digest-invalid records.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, SandboxRevocationUpdateError> {
@@ -99,8 +79,6 @@ impl RecoveryCancellationContext {
             })
     }
 
-    /// Encode the exact RCC1 wrapper sent immediately before RCU1.
-    ///
     /// # Errors
     /// Rejects an internally altered context.
     pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, SandboxRevocationUpdateError> {
@@ -113,8 +91,6 @@ impl RecoveryCancellationContext {
         })
     }
 
-    /// Whether this context binds the exact bytes of `rcu1`: its
-    /// `rcu1-wire-digest` is `BLAKE3-256("PiglorOS.RCU1.Wire.v1\0" || RCU1)`.
     #[must_use]
     pub fn binds(&self, rcu1: &RevocationUpdateRequest) -> bool {
         self.rcu1_wire_digest == wire_digest(rcu1.exact_bytes())
@@ -165,20 +141,13 @@ impl RecoveryCancellationContext {
     }
 }
 
-/// Administrator-authenticated RCU1 request and its next RVS1 snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RevocationUpdateRequest {
-    /// Stable idempotency identity.
     pub request_id: [u8; 16],
-    /// RVS1 that was current when this update began.
     pub previous_revocation_digest: [u8; 32],
-    /// Authenticated immediate-successor RVS1.
     pub next_revocation: SandboxRevocationSnapshot,
-    /// Fresh selector nonce.
     pub selector_nonce: [u8; 16],
-    /// Administrator-policy signer.
     pub policy_signer_key_id: String,
-    /// Exact RCU1 self-digest.
     pub request_digest: [u8; 32],
     signature: [u8; 64],
     exact_bytes: Vec<u8>,
@@ -186,8 +155,6 @@ pub struct RevocationUpdateRequest {
 }
 
 impl RevocationUpdateRequest {
-    /// Authenticate one RCU1 against the selector's current trust and revocation state.
-    ///
     /// # Errors
     /// Rejects malformed, forged, stale, skipped, or internally inconsistent updates.
     pub fn authenticate(
@@ -219,10 +186,6 @@ impl RevocationUpdateRequest {
             })
     }
 
-    /// The previous and next RVS1 digests that RCU1 `bytes` claim, before
-    /// any authentication: they only select which installed authority may
-    /// authenticate it.
-    ///
     /// # Errors
     /// Rejects bytes that are not an RCU1 wrapper.
     pub(crate) fn claimed_revocation_digests(
@@ -238,13 +201,11 @@ impl RevocationUpdateRequest {
             .map_err(SandboxRevocationUpdateError::from)
     }
 
-    /// Exact authenticated canonical RCU1 bytes.
     #[must_use]
     pub fn exact_bytes(&self) -> &[u8] {
         &self.exact_bytes
     }
 
-    /// Exact authenticated canonical successor RVS1 bytes embedded in RCU1.
     #[must_use]
     pub fn next_revocation_bytes(&self) -> &[u8] {
         &self.next_revocation_bytes
@@ -292,27 +253,18 @@ impl RevocationUpdateRequest {
     }
 }
 
-/// Runtime-authenticated RCA1 acknowledgement.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RevocationAcknowledgement {
-    /// RCU1 request identity.
     pub request_id: [u8; 16],
-    /// Newly installed RVS1 digest.
     pub revocation_digest: [u8; 32],
-    /// Exact committed SIR1 identity.
     pub sir1_digest: [u8; 32],
-    /// Exact previous provider/runtime binding committed by SIR1.
     pub previous_provider_binding_digest: [u8; 32],
-    /// Canonically ordered attempts cancelled before acknowledgement.
     pub cancelled_attempt_ids: Vec<[u8; 16]>,
-    /// Runtime-attestation signer.
     pub runtime_attestation_key_id: String,
-    /// Exact RCA1 self-digest.
     pub acknowledgement_digest: [u8; 32],
     signature: [u8; 64],
 }
 
-/// RCA1 authenticated against one exact previous runtime and committed RCC1.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthenticatedRevocationAcknowledgement {
     request_id: [u8; 16],
@@ -324,13 +276,11 @@ pub struct AuthenticatedRevocationAcknowledgement {
 }
 
 impl AuthenticatedRevocationAcknowledgement {
-    /// Exact authenticated RCA1 self-digest.
     #[must_use]
     pub const fn acknowledgement_digest(&self) -> [u8; 32] {
         self.acknowledgement_digest
     }
 
-    /// The cancelled-attempt set the authenticated RCA1 echoes.
     #[must_use]
     pub fn cancelled_attempt_ids(&self) -> &[[u8; 16]] {
         &self.cancelled_attempt_ids
@@ -350,31 +300,17 @@ impl AuthenticatedRevocationAcknowledgement {
     }
 }
 
-/// The signed body of an RCA1 before its digest and signature exist.
-///
-/// Its `remaining-matching-attempts` is always 0: the provider acknowledges
-/// only a fenced snapshot in which every attempt proved its cleanup
-/// (ADR-069 R11 D8).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RevocationAcknowledgementFields {
-    /// RCU1 request identity.
     pub request_id: [u8; 16],
-    /// Self-digest of the next RVS1.
     pub revocation_digest: [u8; 32],
-    /// Exact committed SIR1 identity, as RCC1 names it.
     pub sir1_digest: [u8; 32],
-    /// Exact previous provider/runtime binding, as RCC1 names it.
     pub previous_provider_binding_digest: [u8; 32],
-    /// The RCC1 required set, in canonical order.
     pub cancelled_attempt_ids: Vec<[u8; 16]>,
-    /// Runtime-attestation signer.
     pub runtime_attestation_key_id: String,
 }
 
 impl RevocationAcknowledgement {
-    /// Validate the fields and self-digest them: the only input the
-    /// runtime-attestation signer accepts for an RCA1 (ADR-069 R9 §5).
-    ///
     /// # Errors
     /// Rejects a zero identity or digest, a malformed attempt set and an
     /// invalid key ID.
@@ -403,9 +339,6 @@ impl RevocationAcknowledgement {
             .map_err(SandboxRevocationUpdateError::from)
     }
 
-    /// The signed record of a signature that verified under `key`, the
-    /// admitted runtime-attestation key.
-    ///
     /// # Errors
     /// `SignatureInvalid` when the signature verified under another key.
     pub fn new(
@@ -429,8 +362,6 @@ impl RevocationAcknowledgement {
         }
     }
 
-    /// Exact canonical RCA1 bytes.
-    ///
     /// # Errors
     /// Returns an encoding error if the record cannot be serialized.
     pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, SandboxRevocationUpdateError> {
@@ -450,11 +381,6 @@ impl RevocationAcknowledgement {
         .map_err(SandboxRevocationUpdateError::from)
     }
 
-    /// Authenticate one RCA1 against its exact previous-runtime authority.
-    ///
-    /// Relationship checks against the committed SIR1 and RCC1 remain the
-    /// root selector's responsibility.
-    ///
     /// # Errors
     /// Rejects malformed, forged, noncanonical, nonterminal, or foreign-key
     /// acknowledgements.
@@ -523,8 +449,6 @@ impl RevocationAcknowledgement {
             })
     }
 
-    /// Authenticate RCA1 and bind it to the exact committed update context.
-    ///
     /// # Errors
     /// Rejects a forged runtime signature or any request, RVS1, SIR1, provider,
     /// cancellation-set, or remaining-count mismatch.
