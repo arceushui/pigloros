@@ -124,8 +124,9 @@ fn run(arguments: &[OsString]) -> Outcome {
         Some("draft-snapshot") => {
             let flags = Flags::parse(rest, &["out"])?;
             flags.require(&["out"])?;
-            let snapshot = draft_trust_policy_snapshot_bytes_v1().map_err(refuse)?;
-            written(&flags, &snapshot)
+            draft_trust_policy_snapshot_bytes_v1()
+                .map_err(refuse)
+                .and_then(|snapshot| written(&flags, &snapshot))
         }
         _ => Err(usage("unknown command")),
     }
@@ -152,24 +153,26 @@ fn sign_report(flags: &Flags) -> Outcome {
     let fixture_bundle = flags.file("fixture-bundle", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
     let evaluator = flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
     check_subjects(&cnr1, &subject, &profile, &fixture_bundle, &evaluator)?;
-    let (mut registry, material, identity, key_id) =
-        registered(&seed, KeyRoleV1::ConformanceReportSigning)?;
-    let envelope = sign_report_attestation_v1(
-        &cnr1,
-        ReportAttestationArtifactsV1 {
-            subject_artifact: &subject,
-            profile_cpf1: &profile,
-            fixture_bundle: &fixture_bundle,
-            evaluator_binary: &evaluator,
+    registered(&seed, KeyRoleV1::ConformanceReportSigning).and_then(
+        |(mut registry, material, identity, key_id)| {
+            sign_report_attestation_v1(
+                &cnr1,
+                ReportAttestationArtifactsV1 {
+                    subject_artifact: &subject,
+                    profile_cpf1: &profile,
+                    fixture_bundle: &fixture_bundle,
+                    evaluator_binary: &evaluator,
+                },
+                diagnostics,
+                &mut registry,
+                &material,
+                identity,
+            )
+            .map_err(refuse)
+            .and_then(|envelope| flags.create("out", &envelope))
+            .map(|()| format!("signed {}", hex_digest(&key_id)))
         },
-        diagnostics,
-        &mut registry,
-        &material,
-        identity,
     )
-    .map_err(refuse)?;
-    flags.create("out", &envelope)?;
-    Ok(format!("signed {}", hex_digest(&key_id)))
 }
 
 fn check_subjects(
@@ -218,13 +221,14 @@ fn sign_release(flags: &Flags) -> Outcome {
     };
     let seed = flags.seed("key")?;
     let evaluator = flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
-    let (mut registry, material, identity, key_id) =
-        registered(&seed, KeyRoleV1::ConformanceEvaluatorSigning)?;
-    let envelope =
-        sign_evaluator_release_v1(&evaluator, &release, &mut registry, &material, identity)
-            .map_err(refuse)?;
-    flags.create("out", &envelope)?;
-    Ok(format!("signed {}", hex_digest(&key_id)))
+    registered(&seed, KeyRoleV1::ConformanceEvaluatorSigning).and_then(
+        |(mut registry, material, identity, key_id)| {
+            sign_evaluator_release_v1(&evaluator, &release, &mut registry, &material, identity)
+                .map_err(refuse)
+                .and_then(|envelope| flags.create("out", &envelope))
+                .map(|()| format!("signed {}", hex_digest(&key_id)))
+        },
+    )
 }
 
 fn trust_policy(flags: &Flags) -> Outcome {
@@ -264,8 +268,10 @@ fn trust_policy(flags: &Flags) -> Outcome {
     };
     let message = policy.operator_signature_message_v1().map_err(refuse)?;
     policy.operator_signature = operator.sign(&message).to_bytes();
-    let bytes = policy.to_canonical_cbor().map_err(refuse)?;
-    written(flags, &bytes)
+    policy
+        .to_canonical_cbor()
+        .map_err(refuse)
+        .and_then(|bytes| written(flags, &bytes))
 }
 
 fn written(flags: &Flags, bytes: &[u8]) -> Outcome {
@@ -296,8 +302,8 @@ fn registered(seed: &[u8; 32], role: KeyRoleV1) -> Result<Registered, Failure> {
             material.material_digest(),
             Some(public_key),
         ))
-        .map_err(refuse)?;
-    Ok((registry, material, identity, key_id))
+        .map_err(refuse)
+        .map(|_| (registry, material, identity, key_id))
 }
 
 fn refuse(error: impl std::fmt::Display) -> Failure {
@@ -370,8 +376,13 @@ impl Flags {
         names.iter().try_for_each(|name| self.one(name).map(drop))
     }
 
+    /// The first value of a flag that `require` has already checked.
+    fn value(&self, name: &str) -> &OsStr {
+        self.all(name).first().copied().unwrap_or_default()
+    }
+
     fn file(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, Failure> {
-        read(self.one(name)?, max_bytes)
+        read(self.value(name), max_bytes)
     }
 
     fn text(&self, name: &str) -> Result<String, Failure> {
@@ -387,7 +398,7 @@ impl Flags {
     }
 
     fn seed(&self, name: &str) -> Result<[u8; 32], Failure> {
-        let path = self.one(name)?;
+        let path = self.value(name);
         let mut bytes = Vec::new();
         std::fs::File::open(path)
             .and_then(|file| {
@@ -426,7 +437,7 @@ impl Flags {
 
     /// Write `bytes` to the new file named by the `name` flag, never replacing a file.
     fn create(&self, name: &str, bytes: &[u8]) -> Result<(), Failure> {
-        let path = Path::new(self.one(name)?);
+        let path = Path::new(self.value(name));
         let file_name = path.file_name().unwrap_or_default().to_string_lossy();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -1025,7 +1025,7 @@ mod tests {
         let layers = (0..=u8::MAX).filter_map(ClaimLayerV1::from_wire_code);
         assert_eq!(layers.clone().count(), 7);
         for layer in layers {
-            assert!(holds(text, layer), "{}", layer.catalog_name());
+            assert!(holds(text, layer));
         }
     }
 

@@ -587,6 +587,145 @@ fn a_flag_value_that_is_not_utf8_is_a_usage_error() -> TestResult {
     Ok(())
 }
 
+/// `arguments` without the flag `name` and its value.
+fn without(arguments: &[String], name: &str) -> Vec<String> {
+    let mut kept = arguments.to_vec();
+    if let Some(at) = kept.iter().position(|argument| argument == name) {
+        kept.drain(at..=at + 1);
+    }
+    kept
+}
+
+/// `arguments` with the value of the flag `name` replaced.
+fn with_value(arguments: &[String], name: &str, value: &OsStr) -> Vec<std::ffi::OsString> {
+    let mut changed: Vec<std::ffi::OsString> = arguments.iter().map(Into::into).collect();
+    if let Some(at) = arguments.iter().position(|argument| argument == name) {
+        value.clone_into(&mut changed[at + 1]);
+    }
+    changed
+}
+
+fn cannot_read(run: &Run) {
+    assert_eq!(run.code, Some(1));
+    assert!(
+        run.stderr.starts_with("refused: cannot read "),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn every_command_refuses_an_unknown_flag() -> TestResult {
+    for command in ["report", "evaluator-release", "trust-policy"] {
+        refused(
+            &run(&[command, "--bogus", "x"])?,
+            2,
+            "usage: unknown flag\n",
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_input_file_of_each_report_flag_is_refused() -> TestResult {
+    let files = Files::new()?;
+    let missing = OsStr::new("/nonexistent/input");
+    let arguments = files.report_arguments("seed7", "envelope.json");
+    for flag in ["--cnr1", "--profile", "--fixture-bundle", "--evaluator"] {
+        cannot_read(&run(&with_value(&arguments, flag, missing))?);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_release_needs_every_flag_and_valid_values() -> TestResult {
+    use std::os::unix::ffi::OsStrExt as _;
+    let files = Files::new()?;
+    let arguments = files.release_arguments("release.json");
+    for flag in [
+        "--evaluator",
+        "--key",
+        "--out",
+        "--protocol-digest",
+        "--protocol-version",
+        "--source-digest",
+        "--provenance-digest",
+    ] {
+        refused(
+            &run(&without(&arguments, flag))?,
+            2,
+            &format!("usage: {flag} is required exactly once\n"),
+        );
+    }
+    for flag in ["--source-digest", "--provenance-digest"] {
+        refused(
+            &run(&with_value(&arguments, flag, OsStr::new("zz")))?,
+            2,
+            &format!("usage: {flag} is not 64 lowercase hex digits\n"),
+        );
+    }
+    refused(
+        &run(&with_value(
+            &arguments,
+            "--protocol-version",
+            OsStr::from_bytes(&[0xff]),
+        ))?,
+        2,
+        "usage: --protocol-version is not UTF-8\n",
+    );
+    cannot_read(&run(&with_value(
+        &arguments,
+        "--evaluator",
+        OsStr::new("/nonexistent/input"),
+    ))?);
+    fs::write(files.sandbox.path("seed9"), b"short\n")?;
+    refused(
+        &run(&arguments)?,
+        2,
+        "usage: --key is not 64 lowercase hex digits with an optional final line feed\n",
+    );
+    fs::write(files.sandbox.path("seed9"), [0xff; 65])?;
+    refused(
+        &run(&arguments)?,
+        2,
+        "usage: --key is not 64 lowercase hex digits with an optional final line feed\n",
+    );
+    Ok(())
+}
+
+#[test]
+fn a_trust_policy_needs_every_flag_and_a_writable_destination() -> TestResult {
+    let files = Files::new()?;
+    let arguments = files.standard_policy_arguments("out");
+    for flag in [
+        "--snapshot",
+        "--operator-key",
+        "--out",
+        "--policy-id",
+        "--minimum-protocol-version",
+        "--valid-through",
+    ] {
+        refused(
+            &run(&without(&arguments, flag))?,
+            2,
+            &format!("usage: {flag} is required exactly once\n"),
+        );
+    }
+    fs::write(files.sandbox.path("seed15"), b"short\n")?;
+    refused(
+        &run(&arguments)?,
+        2,
+        "usage: --operator-key is not 64 lowercase hex digits with an optional final line feed\n",
+    );
+    fs::write(files.sandbox.path("seed15"), seed_text(15))?;
+    let result = run(&files.standard_policy_arguments("/nonexistent/dir/out"))?;
+    assert_eq!(result.code, Some(1));
+    assert!(result
+        .stderr
+        .starts_with("refused: cannot write /nonexistent/dir/out: "));
+    Ok(())
+}
+
 #[test]
 fn a_failed_stdout_write_is_not_a_success() -> TestResult {
     let sandbox = Sandbox::new()?;
