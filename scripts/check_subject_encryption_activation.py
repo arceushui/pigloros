@@ -46,7 +46,13 @@ TYPES = (
     "OwnerStoreRootGuardV1",
     # The only registration path of the reserved owner id.
     "register_owner_process_key",
+    # The leased open of the owner store: the root guard behind one call.
+    "open_leased_owner_store_v1",
 )
+# The one deployable-app file that may name the leased open outside test
+# support. Remove this allowance when the activation slice lands.
+LEASED_OPEN = "open_leased_owner_store_v1"
+LEASED_OPEN_APP_ALLOWANCE = ("apps/piglor-gateway/src/profile_serve.rs",)
 PORTS = ("EnrollmentPort", "UnlockPort")
 PRODUCTION_ALLOWLIST: tuple[str, ...] = ()
 PRODUCTION_APP_PREFIX = "apps/piglor-owner/"
@@ -109,6 +115,8 @@ def check_source(
         return []
     scanned = scan(text)
     code = scanned.code
+    if relative in LEASED_OPEN_APP_ALLOWANCE:
+        code = re.sub(rf"\b{LEASED_OPEN}\b", " " * len(LEASED_OPEN), code)
     errors = []
     if ALIAS.search(code) or TYPE_ALIAS.search(code):
         errors.append("activation type or owner port is hidden by an alias")

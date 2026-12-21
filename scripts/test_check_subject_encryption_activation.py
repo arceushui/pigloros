@@ -94,6 +94,17 @@ class ActivationPolicyTests(unittest.TestCase):
             self.assertEqual(check_source("apps/x/src/test.rs", GATE + source), [])
         self.assertEqual(check_source("apps/x/src/test.rs", GATE + "#[cfg(test)] use owner::SubjectEncryptorLock;"), [])
 
+    def test_the_leased_open_is_allowed_in_one_gateway_file_only(self):
+        call = "fn open() { open_leased_owner_store_v1(dir, main, context); }"
+        allowed = "apps/piglor-gateway/src/profile_serve.rs"
+        self.assertEqual(check_source(allowed, call), [])
+        self.assertTrue(check_source("apps/piglor-gateway/src/main.rs", call))
+        self.assertTrue(check_source("apps/piglor-gateway/src/profile_serve/other.rs", call))
+        self.assertTrue(check_source("crates/x/src/lib.rs", call))
+        self.assertEqual(check_source("crates/x/src/lib.rs", GATE + call), [])
+        self.assertTrue(check_source(allowed, call + " fn g() { SubjectEncryptorLock::acquire(); }"))
+        self.assertTrue(check_source(allowed, call + " fn g() { OwnerStoreRootGuardV1::lock_leased(); }"))
+
     def test_comments_literals_and_real_protocol_fakes(self):
         for text in ["// " + LOCK, "/* outer /* nested */ " + OWNER + " */", 'const TEXT: &str = r#"' + LOCK + '"#;', "fn validation(_: TargetOs) {}"]:
             self.assertEqual(check_source("apps/x/src/main.rs", text), [])
