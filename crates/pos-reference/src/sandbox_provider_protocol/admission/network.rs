@@ -1,5 +1,3 @@
-//! Binding of Local network inputs to authenticated admission evidence.
-
 use std::collections::BTreeMap;
 
 use super::{AuthenticatedAdmissionGrant, SelectorGrantCommitment, MAX_NETWORK_PLANS};
@@ -12,26 +10,13 @@ use crate::sandbox_provider_protocol::{
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod fixture;
 
-/// Exact selector-derived ELM1 ceilings owned by the Local proxy.
-///
-/// Byte ceilings are cumulative for the attempt, not renewed per exchange.
-/// Zero remains zero capacity. The active runtime owns counters and the
-/// monotonic deadline; broker admission controls 13–15 are separate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NetworkProxyLimits {
-    /// ELM1 limit 10, total NXQ1 request payload bytes.
     pub request_bytes: u64,
-    /// ELM1 limit 11, total NXY1 response payload bytes.
     pub response_bytes: u64,
-    /// ELM1 limit 12, monotonic proxy deadline in milliseconds.
     pub milliseconds: u64,
 }
 
-/// Immutable Local plans, exact endpoints and limits bound to one signed AGR1.
-///
-/// This retains admission evidence, not live connection authority. The provider
-/// must separately bind it to its active attempt, current authority heads,
-/// namespace/firewall and FD3 ownership before any connection can open.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalNetworkAdmission {
     grant: AuthenticatedAdmissionGrant,
@@ -40,12 +25,6 @@ pub struct LocalNetworkAdmission {
 }
 
 impl AuthenticatedAdmissionGrant {
-    /// Bind exact Local policy and ordered plans to this grant and its ELM1.
-    ///
-    /// Canonical LPS1 is decoded again so mutable public policy fields cannot
-    /// substitute an endpoint behind an unchanged digest. Neither provider
-    /// input nor the caller supplies an independent numeric limit override.
-    ///
     /// # Errors
     /// Rejects non-Local or foreign policy, mismatched selector commitments,
     /// reordered/missing/substituted plans, ambiguous capability IDs, unsupported
@@ -80,10 +59,6 @@ impl AuthenticatedAdmissionGrant {
 }
 
 impl AuthenticatedAdmissionGrant {
-    /// [`Self::bind_local_network`] when `canonical_policy` is a Local launch
-    /// policy, and `None` for every other execution mode, which has no
-    /// network to plan.
-    ///
     /// # Errors
     /// Rejects an undecodable policy, and every refusal of
     /// [`Self::bind_local_network`] for a Local one.
@@ -102,7 +77,6 @@ impl AuthenticatedAdmissionGrant {
 }
 
 impl LocalNetworkAdmission {
-    /// Distinct exact endpoints of the authenticated exchange plan, in canonical form.
     #[must_use]
     pub fn planned_endpoints(&self) -> Vec<std::net::SocketAddr> {
         self.exchanges()
@@ -126,13 +100,11 @@ impl LocalNetworkAdmission {
             .collect()
     }
 
-    /// Original authenticated grant retained for the active-attempt binding.
     #[must_use]
     pub const fn grant(&self) -> &AuthenticatedAdmissionGrant {
         &self.grant
     }
 
-    /// Plans and their unique exact endpoints, in the authenticated caller order.
     #[must_use]
     pub fn exchanges(
         &self,
@@ -142,7 +114,6 @@ impl LocalNetworkAdmission {
             .map(|(plan, endpoint)| (plan, endpoint))
     }
 
-    /// Immutable snapshot of the selector-derived cumulative proxy ceilings.
     #[must_use]
     pub const fn limits(&self) -> NetworkProxyLimits {
         self.limits

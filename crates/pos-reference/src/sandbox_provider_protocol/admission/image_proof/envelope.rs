@@ -1,8 +1,3 @@
-//! Borrowed CMS envelope bounds before eager collection decoding.
-//!
-//! DER's `SetOfVec` sorts its decoded elements. Reject excess collections,
-//! forbidden attributes and noncanonical ordering before that work occurs.
-
 use der::{asn1::AnyRef, Any, Decode, Reader, SliceReader, Tag, TagNumber, Tagged};
 
 use super::SandboxImageProofError as Error;
