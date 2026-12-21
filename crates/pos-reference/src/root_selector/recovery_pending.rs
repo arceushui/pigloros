@@ -1,19 +1,3 @@
-//! The selector's `RecoveryPending` state (ADR-069 R12 §8).
-//!
-//! The selector enters this state at activation with a SIR1 found, or when a
-//! live update fails after its SIR1 commit (the overdue path). While a SIR1
-//! is pending the selector exposes no evaluator pathname. Its
-//! administrative listener stays bound and answers each root connection with
-//! the mode-1 challenge of the pending transaction. Any SIU1 other than the
-//! byte-identical pending one is rejected and changes nothing.
-//!
-//! The byte-identical SIU1 runs one new recovery operation with its own
-//! 100 ms exchange (R12 §6, m6). It begins by loading SIR1 again. After its
-//! durable completion the connection receives the exact RCA1 and server EOF,
-//! and the selector opens normally from the next SIC1. Any failure closes the
-//! connection without a reply, keeps SIR1 and stays in `RecoveryPending`; no
-//! operation is retried automatically.
-
 use std::io::Write as _;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -35,18 +19,14 @@ use crate::selector::recovery::{
 use crate::selector::runtime_lifecycle::ProviderLifecyclePort;
 use crate::selector::{InstallationError, SelectorBoundaryError};
 
-/// Reopens the installation for a new recovery operation.
 type InstallationOpener = Box<dyn Fn() -> Result<FixedInstallation, InstallationError> + Send>;
 
-/// Where each closed failure kind is reported: standard error in production.
 pub(super) type DiagnosticSink = Mutex<Box<dyn std::io::Write + Send>>;
 
-/// Standard error, the production sink.
 pub(super) fn stderr_diagnostics() -> DiagnosticSink {
     Mutex::new(Box::new(std::io::stderr()))
 }
 
-/// One pending transaction and how the selector serves it.
 pub(super) struct PendingRecovery {
     target: PendingRecoveryTarget,
     peer_uid: u32,
@@ -58,8 +38,6 @@ pub(super) struct PendingRecovery {
 }
 
 impl PendingRecovery {
-    /// The production state: root peers only, the fixed installation, and
-    /// the termination authority over the selector's one lifecycle port.
     pub(super) fn fixed(target: PendingRecoveryTarget, opening: NormalOpen) -> Self {
         Self {
             target,
@@ -72,10 +50,6 @@ impl PendingRecovery {
         }
     }
 
-    /// Serves the administrative listener until one recovery operation
-    /// completed durably, and returns the next state. Nothing is admitted
-    /// meanwhile.
-    ///
     /// # Errors
     /// Returns the listener's error when its pathname identity is lost or
     /// its accept loop fails.
@@ -90,7 +64,6 @@ impl PendingRecovery {
         }
     }
 
-    /// Normal open from the next state of a completed recovery.
     pub(super) fn open(
         &self,
         administrator: &OwnedAdministratorListener,
@@ -99,9 +72,6 @@ impl PendingRecovery {
         self.opening.open(administrator, bootstrap)
     }
 
-    /// One poll of the administrative listener: answers a waiting connection,
-    /// or sleeps briefly when none is waiting.
-    ///
     /// # Errors
     /// Returns the listener's error when its pathname identity is lost or
     /// accepting fails. A connection's own failure never ends serving.
@@ -129,9 +99,6 @@ impl PendingRecovery {
             })
     }
 
-    /// One administrative connection: the mode-1 challenge, then at most one
-    /// framed SIU1 and client write EOF.
-    ///
     /// # Errors
     /// A foreign peer, malformed framing, an expired challenge, or a SIU1
     /// other than the pending one is [`SelectorBoundaryError::ArtifactInvalid`]
@@ -178,12 +145,6 @@ impl PendingRecovery {
             })
     }
 
-    /// Runs one new recovery operation. The evaluator pathname must still
-    /// be absent (R12 §8 M4, I13: checked at each transition). The operation
-    /// reloads SIR1 from the installation, which must still name the pending
-    /// transaction, and draws a fresh operation ID (R12 §4.1). A failure is
-    /// reported on standard error by its closed kind.
-    ///
     /// # Errors
     /// Returns [`SelectorBoundaryError::ArtifactInvalid`] when an evaluator
     /// node exists, or SIR1 is gone, fails authentication or names another
@@ -215,15 +176,11 @@ impl PendingRecovery {
             .map_err(SelectorBoundaryError::from)
     }
 
-    /// One diagnostic line with the closed failure kind; it names no
-    /// secret. A sink that cannot be written changes nothing.
     fn report(&self, what: &str, error: &impl std::fmt::Display) {
         report_diagnostic(&self.diagnostics, what, error);
     }
 }
 
-/// One diagnostic line with the closed failure kind; it names no secret. A
-/// sink that cannot be written changes nothing.
 pub(super) fn report_diagnostic(sink: &DiagnosticSink, what: &str, error: &impl std::fmt::Display) {
     writeln!(
         sink.lock().unwrap_or_else(PoisonError::into_inner),
@@ -259,11 +216,8 @@ mod tests {
 
     const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 
-    /// The selector's result, the challenge the client read, and its reply.
     type Exchanged = (Result<(), SelectorBoundaryError>, Vec<u8>, Vec<u8>);
 
-    /// A recovery directory, an empty cgroup2 stand-in and the diagnostic
-    /// lines for one test.
     struct Directories {
         recovery: tempfile::TempDir,
         cgroups: tempfile::TempDir,
@@ -282,7 +236,6 @@ mod tests {
         }
     }
 
-    /// The diagnostic lines a selector wrote, in place of standard error.
     #[derive(Clone, Default)]
     struct Captured(Arc<Mutex<Vec<u8>>>);
 
@@ -307,7 +260,6 @@ mod tests {
         }
     }
 
-    /// A port whose every recovery operation fails at its first step.
     fn refusing() -> Script {
         Script {
             terminate: Reply::Refuse(ProviderLifecycleError::Unavailable),
@@ -368,14 +320,9 @@ mod tests {
         Ok(fs::metadata(path)?.uid())
     }
 
-    /// Runs one connection: the client reads the challenge, sends `update`
-    /// (if any) and write EOF, then reads everything the selector sent after
-    /// the challenge.
     fn exchange(recovery: &PendingRecovery, update: Option<&[u8]>) -> TestResult<Exchanged> {
         let (mut client, server) = UnixStream::pair()?;
         let update = update.map(<[u8]>::to_vec);
-        // A selector that closes early may reset the client, so the client
-        // records what it received and ignores its own send failures.
         let client_thread = std::thread::spawn(move || {
             let challenge = control_framing::read_frame(&mut client, FRAME_LIMIT)
                 .ok()
@@ -412,7 +359,6 @@ mod tests {
         assert_eq!(uint(&array(&challenge, 5)?[4])?, 1);
         assert!(fixture.path().join(RECOVERY_NAME).exists());
 
-        // An exact retry is again a new operation, never a stale success.
         let (result, _, reply) = exchange(&recovery, Some(&request))?;
         assert_eq!(result, Err(SelectorBoundaryError::SelectorUnavailable));
         assert!(reply.is_empty());
@@ -450,9 +396,6 @@ mod tests {
         Ok(())
     }
 
-    /// Each poll waits when no client is queued, answers a queued client, and
-    /// stops once the listener's pathname is gone. Driving `serve_once`
-    /// directly covers every branch without racing the loop in `serve`.
     #[test]
     fn each_poll_waits_answers_or_stops_serving() -> TestResult {
         let fixture = UpdateFixture::new()?;
@@ -470,7 +413,6 @@ mod tests {
 
         assert!(recovery.serve_once(&listener)?.is_none());
 
-        // The client queues its whole request first, so one thread suffices.
         let mut client = UnixStream::connect(&socket)?;
         control_framing::write_frame(&mut client, &request, FRAME_LIMIT)
             .map_err(|_| "the client could not send its update")?;
@@ -484,8 +426,6 @@ mod tests {
         let mut reply = Vec::new();
         client.read_to_end(&mut reply)?;
         assert!(reply.is_empty());
-        // The failed operation and the closed connection are each reported
-        // by their closed kind.
         assert_eq!(
             directories.diagnostics.text(),
             format!(
@@ -515,7 +455,6 @@ mod tests {
         let (result, _, _) = exchange(&recovery, Some(&request))?;
         assert_eq!(result, Err(SelectorBoundaryError::ArtifactInvalid));
 
-        // Another transaction over the same previous SIC1.
         fixture.commit_pending_update(Vec::new(), Vec::new(), SuccessorRevocation::Nothing)?;
         let (result, _, _) = exchange(&recovery, Some(&request))?;
         assert_eq!(result, Err(SelectorBoundaryError::ArtifactInvalid));
@@ -528,9 +467,6 @@ mod tests {
         Ok(())
     }
 
-    /// R12 §8 and I13: the byte-identical SIU1 runs one operation; only after
-    /// its durable completion does the client receive the exact RCA1 and
-    /// server EOF. A retry after completion is stale.
     #[test]
     fn the_pending_update_completes_recovery_and_receives_the_exact_rca1() -> TestResult {
         let fixture = UpdateFixture::new()?;
@@ -563,9 +499,6 @@ mod tests {
         Ok(())
     }
 
-    /// Serving stops at the first durable completion, and the selector then
-    /// opens normally from the next state; here that open fails closed, since
-    /// the port cannot start a runtime.
     #[test]
     fn serving_ends_at_completion_and_opens_from_the_next_state() -> TestResult {
         let fixture = UpdateFixture::new()?;
@@ -616,9 +549,6 @@ mod tests {
         Ok(())
     }
 
-    /// R12 §8 M4 and I13: every new operation first requires the evaluator
-    /// pathname absent; a node there stops it before any port call, and
-    /// the node is kept.
     #[test]
     fn an_evaluator_node_stops_each_new_operation_before_it_starts() -> TestResult {
         let fixture = UpdateFixture::new()?;
@@ -637,7 +567,6 @@ mod tests {
         assert!(reply.is_empty());
         assert!(recovery.evaluator.exists());
         assert!(fixture.path().join(RECOVERY_NAME).exists());
-        // Once the node is gone, the same SIU1 completes recovery.
         fs::remove_file(&recovery.evaluator)?;
         let (result, _, reply) = exchange(&recovery, Some(&request))?;
         assert_eq!(result, Ok(()));

@@ -118,7 +118,6 @@ fn scy1(fixture: &TransportAdmissionFixture) -> TestResult<Vec<u8>> {
     )
 }
 
-/// An SPE1 `code` answering the reconcile request of retry `index`.
 fn spe1(fixture: &TransportAdmissionFixture, index: u8, code: u64) -> TestResult<Vec<u8>> {
     let (request, _) = fixture.provider.reconcile_request(
         derive(
@@ -158,8 +157,6 @@ struct Provider {
     _directory: tempfile::TempDir,
 }
 
-/// A provider that serves one connection per scripted answer; `None` closes
-/// the connection without answering. It returns every request it read.
 fn provider(answers: Vec<Option<Vec<u8>>>) -> TestResult<Provider> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("execute.sock");
@@ -270,8 +267,6 @@ fn a_contradicting_digest_is_reported_and_not_retried() -> TestResult {
     Ok(())
 }
 
-// Unlike the `retrying`-level tests, this one sleeps for real (about 0.2 s):
-// `reconcile` pauses between the refusals.
 #[test]
 fn a_busy_provider_gets_the_next_distinct_request_and_then_succeeds() -> TestResult {
     let fixture = authenticated_transport_fixture()?;
@@ -290,8 +285,6 @@ fn a_busy_provider_gets_the_next_distinct_request_and_then_succeeds() -> TestRes
     Ok(())
 }
 
-// Sleeps for real (about 0.3 s) between the four requests, unlike the
-// `retrying`-level tests.
 #[test]
 fn retryable_refusals_stop_at_four_distinct_requests() -> TestResult {
     let fixture = authenticated_transport_fixture()?;
@@ -436,8 +429,6 @@ fn a_cancel_budget_adds_the_time_the_attempt_may_still_run() -> TestResult {
     Ok(())
 }
 
-/// How `retrying` behaved for a failure that never ends: the calls made, the
-/// result, and the pauses it asked for (none are slept).
 struct Run {
     calls: usize,
     result: Result<(), ProviderControlError>,
@@ -448,7 +439,6 @@ fn count_calls(budget: Duration, failure: impl Fn() -> ProviderControlError) -> 
     count_calls_after_work(budget, Duration::ZERO, failure)
 }
 
-/// As [`count_calls`], with each call taking `work` of real time first.
 fn count_calls_after_work(
     budget: Duration,
     work: Duration,
@@ -485,7 +475,6 @@ fn a_retryable_refusal_is_sent_exactly_four_distinct_times_with_a_pause_between(
         });
         assert_eq!(run.calls, usize::from(MAX_DISTINCT_REQUESTS));
         assert_eq!(run.result, Err(ProviderControlError::Refused(refusal)));
-        // One pause follows each of the three refusals that are asked again.
         assert_eq!(run.paused, [RETRY_PAUSE; 3]);
     }
 }
@@ -507,8 +496,6 @@ fn a_permanent_refusal_is_sent_once_without_a_pause() {
 
 #[test]
 fn the_pause_is_cut_to_what_remains_of_the_budget_after_the_work() {
-    // The first request takes 20 ms of a 60 ms budget, so at most 40 ms
-    // remain for the pause, below the 100 ms the pause would otherwise be.
     let budget = Duration::from_millis(60);
     let work = Duration::from_millis(20);
     let run = count_calls_after_work(budget, work, || {
