@@ -103,33 +103,23 @@ pub const fn stale_pin() -> StepFailureV1 {
     }
 }
 
-const CODE_TEXTS: [&str; FailureCodeV1::COUNT] = [
-    "counterfactual-incomplete",
-    "dependency-graph-incomplete",
-    "incompatible-profile",
-    "artifact-missing",
-    "artifact-untrusted",
-    "replay-claim-insufficient",
-    "append-conflict",
-    "input-deleted",
-    "unauthorized",
-    "consent-invalid",
-    "temporarily-unavailable",
-    "internal-safe-failure",
-];
-
-const INTERNAL_TEXT: &str = "internal-safe-failure";
-
 /// The `failure.code` text of a closed code.
-///
-/// The texts are indexed by the code's discriminant; an index past the table
-/// answers `internal-safe-failure`.
 #[must_use]
-pub fn failure_code_text(code: FailureCodeV1) -> &'static str {
-    CODE_TEXTS
-        .get(code as usize)
-        .copied()
-        .unwrap_or(INTERNAL_TEXT)
+pub const fn failure_code_text(code: FailureCodeV1) -> &'static str {
+    match code {
+        FailureCodeV1::CounterfactualIncomplete => "counterfactual-incomplete",
+        FailureCodeV1::DependencyGraphIncomplete => "dependency-graph-incomplete",
+        FailureCodeV1::IncompatibleProfile => "incompatible-profile",
+        FailureCodeV1::ArtifactMissing => "artifact-missing",
+        FailureCodeV1::ArtifactUntrusted => "artifact-untrusted",
+        FailureCodeV1::ReplayClaimInsufficient => "replay-claim-insufficient",
+        FailureCodeV1::AppendConflict => "append-conflict",
+        FailureCodeV1::InputDeleted => "input-deleted",
+        FailureCodeV1::Unauthorized => "unauthorized",
+        FailureCodeV1::ConsentInvalid => "consent-invalid",
+        FailureCodeV1::TemporarilyUnavailable => "temporarily-unavailable",
+        FailureCodeV1::InternalSafeFailure => "internal-safe-failure",
+    }
 }
 
 /// The failure a member records for `answer`.

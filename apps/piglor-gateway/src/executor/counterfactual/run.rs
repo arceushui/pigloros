@@ -123,40 +123,33 @@ impl ConsentGate for ForkConsentGateV1 {
 }
 
 /// The closed `failure.code` values a member run can end with.
-///
-/// The discriminants are append-only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailureCodeV1 {
     /// The staged run differs from the declared one, or the engine could not
     /// complete the generation.
-    CounterfactualIncomplete = 0,
+    CounterfactualIncomplete,
     /// A step node declares no input under the reject policy.
-    DependencyGraphIncomplete = 1,
+    DependencyGraphIncomplete,
     /// The profile, trust policy or composition changed.
-    IncompatibleProfile = 2,
+    IncompatibleProfile,
     /// A frozen artifact is unavailable.
-    ArtifactMissing = 3,
+    ArtifactMissing,
     /// A frozen artifact is not the plan's.
-    ArtifactUntrusted = 4,
+    ArtifactUntrusted,
     /// The plan asks for a stronger replay claim than the host holds.
-    ReplayClaimInsufficient = 5,
+    ReplayClaimInsufficient,
     /// A persisted fact moved while the step ran.
-    AppendConflict = 6,
+    AppendConflict,
     /// An input was erased.
-    InputDeleted = 7,
+    InputDeleted,
     /// The Principal or capability is not authorized.
-    Unauthorized = 8,
+    Unauthorized,
     /// The consent decision is invalid.
-    ConsentInvalid = 9,
+    ConsentInvalid,
     /// The store is temporarily unavailable.
-    TemporarilyUnavailable = 10,
+    TemporarilyUnavailable,
     /// A failure with no more specific closed code.
-    InternalSafeFailure = 11,
-}
-
-impl FailureCodeV1 {
-    /// The number of codes, one past the last discriminant.
-    pub const COUNT: usize = Self::InternalSafeFailure as usize + 1;
+    InternalSafeFailure,
 }
 
 /// How a member ends once a step cannot continue.
