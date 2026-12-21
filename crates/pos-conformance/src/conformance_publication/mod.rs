@@ -59,8 +59,7 @@ pub const MAX_PUBLISHED_OBJECT_BYTES_V1: usize = 1 << 30;
 /// The most CTP1 policies of one report's trust chain.
 pub const MAX_PUBLISHED_TRUST_POLICIES_V1: usize = 64;
 
-/// The kind of a content-addressed object. The declaration order is load-bearing: the
-/// filesystem adapter indexes its directory and file name table by it.
+/// The kind of a content-addressed object.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum PublishedObjectKindV1 {
     /// A report attestation envelope, named by the BLAKE3 digest of its bytes.
@@ -85,6 +84,34 @@ pub enum PublishedObjectKindV1 {
 }
 
 impl PublishedObjectKindV1 {
+    /// Every kind.
+    pub const ALL: [Self; 9] = [
+        Self::ReportAttestation,
+        Self::SubjectArtifact,
+        Self::Profile,
+        Self::FixtureBundle,
+        Self::EvaluatorBinary,
+        Self::EvaluatorRelease,
+        Self::Limitations,
+        Self::TrustPolicy,
+        Self::TrustSnapshot,
+    ];
+
+    /// The store directory and file name of the kind.
+    pub(crate) const fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ReportAttestation => ("attestation", "envelope.json"),
+            Self::SubjectArtifact => ("subject", "subject.bin"),
+            Self::Profile => ("profile", "profile.cpf1"),
+            Self::FixtureBundle => ("fixture-bundle", "bundle.cfb1"),
+            Self::EvaluatorBinary => ("evaluator", "evaluator.bin"),
+            Self::EvaluatorRelease => ("evaluator-release", "release.json"),
+            Self::Limitations => ("limitations", "limitations.md"),
+            Self::TrustPolicy => ("trust-policy", "policy.ctp1"),
+            Self::TrustSnapshot => ("trust-snapshot", "snapshot.tps1"),
+        }
+    }
+
     /// The artifact kind of a removable object kind.
     pub(crate) const fn removal_kind(self) -> Option<ConformanceArtifactKindV1> {
         match self {
@@ -832,6 +859,10 @@ fn admission(
 }
 
 fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
+    within_bounds_with(input, MAX_PUBLISHED_OBJECT_BYTES_V1)
+}
+
+fn within_bounds_with(input: &ReportPublicationV1<'_>, max_object_bytes: usize) -> bool {
     let artifacts = &input.artifacts;
     let chain = input.trust.policy_chain;
     chain.len() <= MAX_PUBLISHED_TRUST_POLICIES_V1
@@ -859,7 +890,7 @@ fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
             input.limitations,
         ]
         .iter()
-        .all(|bytes| bytes.len() <= MAX_PUBLISHED_OBJECT_BYTES_V1)
+        .all(|bytes| bytes.len() <= max_object_bytes)
 }
 
 /// The evaluator release and label rules every published report must meet.
@@ -955,8 +986,12 @@ fn labelled(text: &NormalizedText, layer: ClaimLayerV1) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{labelled, normalized};
-    use crate::ClaimLayerV1;
+    use super::{
+        labelled, normalized, within_bounds, within_bounds_with, ConformanceTrustBundleV1,
+        ConformanceTrustPinsV1, ReportPublicationV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+        MAX_PUBLISHED_OBJECT_BYTES_V1, MAX_PUBLISHED_TRUST_POLICIES_V1,
+    };
+    use crate::{ClaimLayerV1, ConformanceTrustAnchorV1, ReportAttestationArtifactsV1};
 
     const WRAPPED: &str = "For the artifact-integrity layer: results are Local-relaxation\n  engineering evidence,\nnot hosted conformance.\n";
 
@@ -990,5 +1025,61 @@ mod tests {
         assert!(holds(text, ClaimLayerV1::ReplayConformance));
         assert!(holds(text, ClaimLayerV1::GatewayClientConformance));
         assert!(!holds(text, ClaimLayerV1::PluginConformance));
+    }
+
+    fn input(objects: [&[u8]; 5]) -> ReportPublicationV1<'_> {
+        let [subject_artifact, profile_cpf1, fixture_bundle, evaluator_binary, limitations] =
+            objects;
+        ReportPublicationV1 {
+            envelope: &[],
+            evaluator_release: &[],
+            artifacts: ReportAttestationArtifactsV1 {
+                subject_artifact,
+                profile_cpf1,
+                fixture_bundle,
+                evaluator_binary,
+            },
+            limitations,
+            trust: ConformanceTrustBundleV1 {
+                policy_chain: &[],
+                trust_policy_snapshot: &[],
+                pins: ConformanceTrustPinsV1 {
+                    operator_public_key: [0; 32],
+                    anchor: ConformanceTrustAnchorV1 {
+                        epoch: 0,
+                        policy_digest: [0; 32],
+                    },
+                    trusted_utc_second: 0,
+                },
+            },
+        }
+    }
+
+    /// Five empty objects except for `bytes` at `position`.
+    fn only(position: usize, bytes: &[u8]) -> [&[u8]; 5] {
+        std::array::from_fn(|index| if index == position { bytes } else { &[] })
+    }
+
+    #[test]
+    fn each_object_has_its_own_size_bound() {
+        const MAX: usize = 16;
+        for position in 0..5 {
+            assert!(
+                within_bounds_with(&input(only(position, &[0; MAX])), MAX),
+                "{position} at"
+            );
+            assert!(
+                !within_bounds_with(&input(only(position, &[0; MAX + 1])), MAX),
+                "{position} beyond"
+            );
+        }
+    }
+
+    #[test]
+    fn the_published_bounds_are_the_documented_ones() {
+        assert_eq!(MAX_PUBLISHED_OBJECT_BYTES_V1, 1 << 30);
+        assert_eq!(MAX_PUBLISHED_TRUST_POLICIES_V1, 64);
+        assert_eq!(MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, 65_536);
+        assert!(within_bounds(&input([&[]; 5])));
     }
 }

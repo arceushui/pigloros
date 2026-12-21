@@ -10,8 +10,7 @@ use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
     ConformancePublicationStorePortV1, ConformancePublisherV1, EvidenceClassV1,
     FilesystemPublicationStoreV1, LifecycleCeilingV1, PublicationOutcomeV1, PublishedObjectKindV1,
-    PublishedObjectV1, StoreEntryV1, VerifiedPublishedReportV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
-    MAX_PUBLISHED_TRUST_POLICIES_V1,
+    PublishedObjectV1, StoreEntryV1, VerifiedPublishedReportV1, MAX_PUBLISHED_TRUST_POLICIES_V1,
 };
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactRefusalV1, ConformanceGovernanceErrorV1,
@@ -905,37 +904,6 @@ fn every_publication_input_has_its_own_size_gate() -> TestResult {
         Ok(inputs.publish(&mut publisher).err())
     };
     let too_large = Some(Error::InputTooLarge);
-    let oversized = MAX_PUBLISHED_OBJECT_BYTES_V1 + 1;
-    assert_eq!(
-        refused(&|inputs| {
-            inputs.subject = vec![0; oversized];
-        })?,
-        too_large
-    );
-    assert_eq!(
-        refused(&|inputs| {
-            inputs.profile = vec![0; oversized];
-        })?,
-        too_large
-    );
-    assert_eq!(
-        refused(&|inputs| {
-            inputs.fixture_bundle = vec![0; oversized];
-        })?,
-        too_large
-    );
-    assert_eq!(
-        refused(&|inputs| {
-            inputs.evaluator = vec![0; oversized];
-        })?,
-        too_large
-    );
-    assert_eq!(
-        refused(&|inputs| {
-            inputs.limitations = vec![0; oversized];
-        })?,
-        too_large
-    );
     assert_eq!(
         refused(&|inputs| {
             inputs.chain = vec![inputs.chain[0].clone(); MAX_PUBLISHED_TRUST_POLICIES_V1 + 1];
@@ -947,6 +915,25 @@ fn every_publication_input_has_its_own_size_gate() -> TestResult {
             inputs.chain[0] = vec![0; MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1 + 1];
         })?,
         too_large
+    );
+    let full_chain = refused(&|inputs| {
+        inputs.chain = vec![inputs.chain[0].clone(); MAX_PUBLISHED_TRUST_POLICIES_V1];
+    })?;
+    assert_eq!(
+        full_chain,
+        Some(Error::Attestation(ReportAttestationErrorV1::KeyAdmission(
+            ConformanceKeyRefusalV1::RolledBack
+        )))
+    );
+    let policy_at_bound = vec![0_u8; MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1];
+    let invalid_policy = ConformanceTrustPolicyV1::from_canonical_cbor(&policy_at_bound)
+        .err()
+        .ok_or("a zero-filled policy decoded")?;
+    assert_eq!(
+        refused(&|inputs| inputs.chain[0].clone_from(&policy_at_bound))?,
+        Some(Error::TrustBundle(
+            ConformanceTrustAdmissionErrorV1::Policy(invalid_policy)
+        ))
     );
     assert_eq!(
         refused(&|inputs| {
@@ -984,7 +971,7 @@ fn an_index_digest_field_of_the_wrong_length_is_refused() -> TestResult {
     let inputs = Inputs::new()?;
     inputs.publish(&mut publisher)?;
     let canonical = verify(&publisher, &inputs)?.index.to_canonical_cbor()?;
-    for position in 2..=9 {
+    for position in [2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 16] {
         for length in [31, 33] {
             let altered = with_item(&canonical, position, Value::Bytes(vec![1; length]))?;
             assert_eq!(
@@ -993,6 +980,18 @@ fn an_index_digest_field_of_the_wrong_length_is_refused() -> TestResult {
                 "field {position}, {length} bytes"
             );
         }
+    }
+    for length in [31, 33] {
+        let altered = with_item(
+            &canonical,
+            10,
+            Value::Array(vec![Value::Bytes(vec![1; length])]),
+        )?;
+        assert_eq!(
+            ConformancePublicationIndexV1::from_canonical_cbor(&altered).err(),
+            Some(ConformanceGovernanceErrorV1::InvalidEncoding),
+            "policy element, {length} bytes"
+        );
     }
     Ok(())
 }
@@ -1012,28 +1011,40 @@ const fn expected_names(kind: PublishedObjectKindV1) -> (&'static str, &'static 
     }
 }
 
+/// The position of each kind in [`PublishedObjectKindV1::ALL`], exhaustive over the kinds.
+const fn position(kind: PublishedObjectKindV1) -> usize {
+    match kind {
+        PublishedObjectKindV1::ReportAttestation => 0,
+        PublishedObjectKindV1::SubjectArtifact => 1,
+        PublishedObjectKindV1::Profile => 2,
+        PublishedObjectKindV1::FixtureBundle => 3,
+        PublishedObjectKindV1::EvaluatorBinary => 4,
+        PublishedObjectKindV1::EvaluatorRelease => 5,
+        PublishedObjectKindV1::Limitations => 6,
+        PublishedObjectKindV1::TrustPolicy => 7,
+        PublishedObjectKindV1::TrustSnapshot => 8,
+    }
+}
+
 #[test]
 fn every_object_kind_is_stored_under_its_own_directory_and_file() -> TestResult {
-    let kinds = [
-        PublishedObjectKindV1::ReportAttestation,
-        PublishedObjectKindV1::SubjectArtifact,
-        PublishedObjectKindV1::Profile,
-        PublishedObjectKindV1::FixtureBundle,
-        PublishedObjectKindV1::EvaluatorBinary,
-        PublishedObjectKindV1::EvaluatorRelease,
-        PublishedObjectKindV1::Limitations,
-        PublishedObjectKindV1::TrustPolicy,
-        PublishedObjectKindV1::TrustSnapshot,
-    ];
+    let kinds = PublishedObjectKindV1::ALL;
+    assert_eq!(
+        kinds.len(),
+        position(PublishedObjectKindV1::TrustSnapshot) + 1
+    );
     let sandbox = Sandbox::new()?;
     let mut store = sandbox.store()?;
     for (number, kind) in kinds.into_iter().enumerate() {
+        assert_eq!(position(kind), number, "{kind:?}");
         let (directory, file) = expected_names(kind);
         let name = [u8::try_from(number)? + 1; 32];
         let bytes = [u8::try_from(number)?];
-        store.create(&StoreEntryV1::Object(object(kind, name)), &bytes)?;
+        let entry = StoreEntryV1::Object(object(kind, name));
+        store.create(&entry, &bytes)?;
         let path = object_dir(&sandbox, directory, &name).join(file);
         assert_eq!(fs::read(path)?, bytes, "{kind:?}");
+        assert_eq!(store.read(&entry, 16)?, Some(bytes.to_vec()), "{kind:?}");
     }
     Ok(())
 }

@@ -306,22 +306,9 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
     }
 }
 
-/// The object directory and file name of each kind, in declaration order of the kinds.
-const OBJECT_NAMES: [(&str, &str); 9] = [
-    ("attestation", "envelope.json"),
-    ("subject", "subject.bin"),
-    ("profile", "profile.cpf1"),
-    ("fixture-bundle", "bundle.cfb1"),
-    ("evaluator", "evaluator.bin"),
-    ("evaluator-release", "release.json"),
-    ("limitations", "limitations.md"),
-    ("trust-policy", "policy.ctp1"),
-    ("trust-snapshot", "snapshot.tps1"),
-];
-
 /// The object directory and file name of a kind.
 const fn object_names(kind: PublishedObjectKindV1) -> (&'static str, &'static str) {
-    OBJECT_NAMES[kind as usize]
+    kind.names()
 }
 
 const fn record_directory(kind: Kind) -> &'static str {
