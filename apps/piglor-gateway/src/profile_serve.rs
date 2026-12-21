@@ -26,7 +26,9 @@ use pos_runtime::{
 };
 use pos_store::{
     owner_store_binding::OwnerStoreContextV1,
-    owner_store_composition::{OwnerStoreCompositionErrorV1, OwnerStoreRootGuardV1},
+    owner_store_composition::{
+        open_leased_owner_store_v1, OwnerStoreCompositionErrorV1, OwnerStoreCompositionV1,
+    },
     sqlite::qualified_host_store::QualifiedHostStoreV1,
 };
 
@@ -63,6 +65,9 @@ pub enum ProfileServeErrorV1 {
     /// The store opened without a lease generation.
     #[error("the owner store opened without a consent lease generation")]
     NoLeaseGeneration,
+    /// The store's key registry cannot be read.
+    #[error("the owner store key registry cannot be read")]
+    RegistryUnavailable,
     /// The store's key registry holds no active Gateway signer.
     #[error("the owner store has no active Gateway revocation signer")]
     NoActiveSigner,
@@ -130,22 +135,33 @@ fn split_store_path(sqlite_path: &str) -> Result<(&Path, &str), ProfileServeErro
         .ok_or(ProfileServeErrorV1::StorePath)
 }
 
+/// The host view of a lease holder's store and its lease generation. A
+/// composition without a generation is closed.
+fn leased_view(
+    composed: OwnerStoreCompositionV1,
+) -> Result<(QualifiedHostStoreV1, ConsentLeaseGenerationV1), ProfileServeErrorV1> {
+    let OwnerStoreCompositionV1 { store, generation } = composed;
+    if let Some(generation) = generation {
+        return Ok((
+            QualifiedHostStoreV1::new(store, std::thread::sleep),
+            generation,
+        ));
+    }
+    let _closed = store.close();
+    Err(ProfileServeErrorV1::NoLeaseGeneration)
+}
+
 /// Take the lock and the lease, commit the lease generation and wrap the
 /// qualified store in the host view.
 fn open_view(
     directory: &Path,
     main: &str,
 ) -> Result<(QualifiedHostStoreV1, ConsentLeaseGenerationV1), ProfileServeErrorV1> {
-    let composed = OwnerStoreRootGuardV1::lock_leased(directory, main)?
-        .open(Arc::new(OwnerStoreContextV1::default()))
-        .map_err(|refusal| refusal.error)?;
-    let generation = composed
-        .generation
-        .ok_or(ProfileServeErrorV1::NoLeaseGeneration)?;
-    Ok((
-        QualifiedHostStoreV1::new(composed.store, std::thread::sleep),
-        generation,
-    ))
+    leased_view(open_leased_owner_store_v1(
+        directory,
+        main,
+        Arc::new(OwnerStoreContextV1::default()),
+    )?)
 }
 
 /// The signer of the registry's active Gateway identity.
@@ -153,10 +169,10 @@ fn load_signer(
     view: &QualifiedHostStoreV1,
     credentials: &ExactCredentialsV1,
 ) -> Result<GatewayRevocationSignerV1, ProfileServeErrorV1> {
-    let epoch = view
+    let registry = view
         .load_key_registry()
-        .ok()
-        .flatten()
+        .map_err(|_| ProfileServeErrorV1::RegistryUnavailable)?;
+    let epoch = registry
         .as_ref()
         .and_then(active_gateway_signer_epoch_v1)
         .ok_or(ProfileServeErrorV1::NoActiveSigner)?;

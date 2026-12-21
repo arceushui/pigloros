@@ -1,3 +1,5 @@
+#![cfg(any(test, feature = "test-support"))]
+#![cfg(test)]
 use super::*;
 use piglor_gateway::{
     local_principal::{provision_local_principal, LocalPrincipalProvisionV1},

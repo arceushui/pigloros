@@ -1,3 +1,4 @@
+#![cfg(any(test, feature = "test-support"))]
 #![cfg(test)]
 use super::*;
 use crate::{
@@ -5,13 +6,19 @@ use crate::{
     mode_profile::bind_test_store,
     GatewayOperationV1,
 };
-use pos_core::{EntityId, KeyRegistrationV1, KeyRegistryStateV1, PrincipalRefV1};
+use pos_core::{
+    deletion_receipt, EntityId, Hash, KeyDestructionRequestV1, KeyRegistrationV1,
+    KeyRegistryStateV1, PrincipalRefV1,
+};
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_store::{
     owner_store_binding::release_claimed_identity_for_test,
-    owner_store_composition::{reclaim_retained_connections_for_test, release_retired_roots_in},
+    owner_store_composition::{
+        reclaim_retained_connections_for_test, release_retired_roots_in, OwnerStoreRootGuardV1,
+    },
     owner_store_installation::install_owner_store_namespace_v1,
-    sqlite::SqliteStore,
+    owner_store_mode_lock::OwnerStoreModeLockKindV1,
+    sqlite::{qualified_host_store::StoreRefusalV1, SqliteStore},
 };
 use std::{
     collections::BTreeSet,
@@ -29,16 +36,18 @@ const SEED: u8 = 7;
 struct Options {
     bound: Option<GatewayModeProfileIdV1>,
     principal: bool,
-    registered: Option<(u64, u8)>,
+    registered: Vec<(u64, u8)>,
+    destroyed: bool,
     credential: Option<u8>,
 }
 
 impl Options {
-    const fn complete() -> Self {
+    fn complete() -> Self {
         Self {
             bound: Some(GatewayModeProfileIdV1::Local),
             principal: true,
-            registered: Some((1, SEED)),
+            registered: vec![(1, SEED)],
+            destroyed: false,
             credential: Some(SEED),
         }
     }
@@ -75,16 +84,34 @@ fn private_directory() -> TestResult<tempfile::TempDir> {
         .tempdir()?)
 }
 
-fn register(store: &mut SqliteStore, (epoch, label): (u64, u8)) -> TestResult {
+fn registration((epoch, label): (u64, u8)) -> KeyRegistrationV1 {
     let key = SigningKeyMaterial::from_seed(&[label; 32]);
-    let mut registry = store
-        .load_key_registry()?
-        .unwrap_or_else(KeyRegistryStateV1::new);
-    registry.register_key(KeyRegistrationV1::new(
+    KeyRegistrationV1::new(
         gateway_revocation_signer_identity_v1(epoch),
         key.material_digest(),
         Some(key.public_verification_key()),
-    ))?;
+    )
+}
+
+fn destroy(registry: &mut KeyRegistryStateV1, (epoch, label): (u64, u8)) -> TestResult {
+    let request = KeyDestructionRequestV1 {
+        identity: gateway_revocation_signer_identity_v1(epoch),
+        expected_material_digest: SigningKeyMaterial::from_seed(&[label; 32]).material_digest(),
+        authorization_digest: Hash::from_bytes([5; 32]),
+    };
+    registry.begin_key_destruction(request)?;
+    registry.complete_key_destruction(request, deletion_receipt(&request))?;
+    Ok(())
+}
+
+fn register(store: &mut SqliteStore, options: &Options) -> TestResult {
+    let mut registry = KeyRegistryStateV1::new();
+    for registered in &options.registered {
+        registry.register_key(registration(*registered))?;
+    }
+    if let Some(last) = options.registered.last().filter(|_| options.destroyed) {
+        destroy(&mut registry, *last)?;
+    }
     store.save_key_registry(&registry)?;
     Ok(())
 }
@@ -115,9 +142,7 @@ fn fixture(options: &Options) -> TestResult<Fixture> {
             )?,
         )?;
     }
-    if let Some(registered) = options.registered {
-        register(&mut store, registered)?;
-    }
+    register(&mut store, options)?;
     drop(store);
     for name in [MAIN, "store.db-wal", "store.db-shm"] {
         let file = directory.path().join(name);
@@ -203,7 +228,7 @@ async fn a_complete_store_starts_and_a_clean_shutdown_releases_it() -> TestResul
 #[tokio::test]
 async fn the_signer_epoch_is_the_registrys_active_epoch() -> TestResult {
     let fixture = fixture(&Options {
-        registered: Some((7, SEED)),
+        registered: vec![(7, SEED)],
         ..Options::complete()
     })?;
     serve_and_shutdown(&fixture).await?;
@@ -283,7 +308,7 @@ async fn an_unbound_store_does_not_open() -> TestResult {
 #[tokio::test]
 async fn a_store_without_an_active_signer_refuses_and_is_closed() -> TestResult {
     let fixture = fixture(&Options {
-        registered: None,
+        registered: Vec::new(),
         ..Options::complete()
     })?;
     assert!(matches!(
@@ -332,6 +357,73 @@ async fn a_store_without_a_local_principal_refuses_and_is_closed() -> TestResult
     reopens(&fixture)
 }
 
+#[tokio::test]
+async fn a_destroyed_active_signer_refuses_and_is_closed() -> TestResult {
+    let fixture = fixture(&Options {
+        destroyed: true,
+        ..Options::complete()
+    })?;
+    assert!(matches!(
+        refusal(&fixture).await?,
+        ProfileServeErrorV1::Signer(_)
+    ));
+    reopens(&fixture)
+}
+
+#[tokio::test]
+async fn a_seed_of_an_inactive_epoch_refuses_and_is_closed() -> TestResult {
+    let fixture = fixture(&Options {
+        registered: vec![(1, SEED), (2, SEED + 1)],
+        ..Options::complete()
+    })?;
+    assert!(matches!(
+        refusal(&fixture).await?,
+        ProfileServeErrorV1::Signer(_)
+    ));
+    reopens(&fixture)
+}
+
+#[test]
+fn an_unreadable_registry_is_not_an_absent_signer() -> TestResult {
+    let fixture = fixture(&Options::complete())?;
+    let composed = open_leased_owner_store_v1(
+        fixture.directory.path(),
+        MAIN,
+        Arc::new(OwnerStoreContextV1::default()),
+    )
+    .map_err(|error| error.to_string())?;
+    let (view, _) = leased_view(composed).map_err(|error| error.to_string())?;
+    let credentials = open_exact_credentials(
+        fixture.credentials.path(),
+        &[GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME],
+        rustix::process::geteuid().as_raw(),
+    )?;
+    view.refuse_from_call_for_test(1, StoreRefusalV1::Quarantined);
+    assert!(matches!(
+        load_signer(&view, &credentials),
+        Err(ProfileServeErrorV1::RegistryUnavailable)
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_composition_without_a_lease_generation_is_closed() -> TestResult {
+    let fixture = fixture(&Options::complete())?;
+    let composed = OwnerStoreRootGuardV1::lock_lease_free(
+        fixture.directory.path(),
+        MAIN,
+        OwnerStoreModeLockKindV1::Shared,
+    )
+    .map_err(|error| error.to_string())?
+    .open(Arc::new(OwnerStoreContextV1::default()))
+    .map_err(|refusal| refusal.to_string())?;
+    assert!(matches!(
+        leased_view(composed).err(),
+        Some(ProfileServeErrorV1::NoLeaseGeneration)
+    ));
+    reopens(&fixture)
+}
+
 #[test]
 fn every_refusal_has_a_fixed_text() {
     for (error, text) in [
@@ -342,6 +434,10 @@ fn every_refusal_has_a_fixed_text() {
         (
             ProfileServeErrorV1::NoLeaseGeneration,
             "the owner store opened without a consent lease generation",
+        ),
+        (
+            ProfileServeErrorV1::RegistryUnavailable,
+            "the owner store key registry cannot be read",
         ),
         (
             ProfileServeErrorV1::NoActiveSigner,
