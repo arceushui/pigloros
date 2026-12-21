@@ -151,6 +151,15 @@ impl ConformancePublicationIndexV1 {
     }
 }
 
+/// Each value as a 32-byte digest.
+fn fixed_digests<const N: usize>(values: [Value; N]) -> Result<[[u8; 32]; N], Error> {
+    let mut digests = [[0; 32]; N];
+    for (slot, value) in digests.iter_mut().zip(values) {
+        *slot = crate::governance_fixed(value)?;
+    }
+    Ok(digests)
+}
+
 impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
     const MAGIC: &'static str = CONFORMANCE_PUBLICATION_INDEX_MAGIC_V1;
     const DOMAIN: &'static [u8] = b"PiglorOS.ConformancePublicationIndex.v1";
@@ -180,15 +189,26 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
         let [report, attestation, subject, profile, bundle, evaluator, rest @ ..] =
             crate::governance_fields::<14>(body)?;
         let [release, limitations, policies, snapshot, signer, layers, class, ceiling] = rest;
+        let [report_digest, attestation_object, subject_object, profile_digest, fixture_bundle_object, evaluator_object, evaluator_release_object, limitations_object] =
+            fixed_digests([
+                report,
+                attestation,
+                subject,
+                profile,
+                bundle,
+                evaluator,
+                release,
+                limitations,
+            ])?;
         Ok(Self {
-            report_digest: crate::governance_fixed(report)?,
-            attestation_object: crate::governance_fixed(attestation)?,
-            subject_object: crate::governance_fixed(subject)?,
-            profile_digest: crate::governance_fixed(profile)?,
-            fixture_bundle_object: crate::governance_fixed(bundle)?,
-            evaluator_object: crate::governance_fixed(evaluator)?,
-            evaluator_release_object: crate::governance_fixed(release)?,
-            limitations_object: crate::governance_fixed(limitations)?,
+            report_digest,
+            attestation_object,
+            subject_object,
+            profile_digest,
+            fixture_bundle_object,
+            evaluator_object,
+            evaluator_release_object,
+            limitations_object,
             trust_policy_objects: crate::governance_digests(policies)?,
             trust_snapshot_object: crate::governance_fixed(snapshot)?,
             signer_key_id: crate::governance_fixed(signer)?,

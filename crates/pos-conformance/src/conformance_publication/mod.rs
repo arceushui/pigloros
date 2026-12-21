@@ -358,13 +358,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         let verified = verify_report_attestation_v1(input.envelope, &admission, input.artifacts)
             .map_err(ConformancePublicationErrorV1::Attestation)?;
         let report = verified.report();
-        verify_release_for_report(
-            input.evaluator_release,
-            &admission,
-            input.artifacts.evaluator_binary,
-            report,
-        )?;
-        check_labels(report, input.limitations)?;
+        check_release_and_labels(input, &admission, report)?;
         let mut index = ConformancePublicationIndexV1 {
             report_digest: report.report_digest,
             attestation_object: *blake3::hash(input.envelope).as_bytes(),
@@ -633,16 +627,24 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         bytes: &[u8],
     ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
         let outcome = self.store.create(&entry, bytes)?;
-        if outcome == CreateOutcomeV1::AlreadyExists {
-            match self.store.read(&entry, bytes.len()) {
-                Ok(Some(stored)) if stored == bytes => {}
-                Ok(_) | Err(ConformancePublicationErrorV1::InputTooLarge) => {
-                    return Err(ConformancePublicationErrorV1::DigestConflict(entry));
-                }
-                Err(error) => return Err(error),
-            }
+        if outcome == CreateOutcomeV1::AlreadyExists && !self.holds_exactly(&entry, bytes)? {
+            return Err(ConformancePublicationErrorV1::DigestConflict(entry));
         }
         Ok(outcome)
+    }
+
+    /// Whether the stored entry has exactly these bytes. A stored entry longer than `bytes`
+    /// differs.
+    fn holds_exactly(
+        &self,
+        entry: &StoreEntryV1,
+        bytes: &[u8],
+    ) -> Result<bool, ConformancePublicationErrorV1> {
+        match self.store.read(entry, bytes.len()) {
+            Ok(stored) => Ok(stored.as_deref() == Some(bytes)),
+            Err(ConformancePublicationErrorV1::InputTooLarge) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn read_required(
@@ -832,9 +834,19 @@ fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
     let artifacts = &input.artifacts;
     let chain = input.trust.policy_chain;
     chain.len() <= MAX_PUBLISHED_TRUST_POLICIES_V1
-        && input.envelope.len() <= MAX_REPORT_ATTESTATION_BYTES_V1
-        && input.evaluator_release.len() <= MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1
-        && input.trust.trust_policy_snapshot.len() <= MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1
+        && [
+            (input.envelope.len(), MAX_REPORT_ATTESTATION_BYTES_V1),
+            (
+                input.evaluator_release.len(),
+                MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+            ),
+            (
+                input.trust.trust_policy_snapshot.len(),
+                MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+            ),
+        ]
+        .iter()
+        .all(|(length, maximum)| length <= maximum)
         && chain
             .iter()
             .all(|policy| policy.len() <= MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1)
@@ -847,6 +859,21 @@ fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
         ]
         .iter()
         .all(|bytes| bytes.len() <= MAX_PUBLISHED_OBJECT_BYTES_V1)
+}
+
+/// The evaluator release and label rules every published report must meet.
+fn check_release_and_labels(
+    input: &ReportPublicationV1<'_>,
+    admission: &ConformanceTrustAdmissionV1,
+    report: &ConformanceReportV1,
+) -> Result<(), ConformancePublicationErrorV1> {
+    verify_release_for_report(
+        input.evaluator_release,
+        admission,
+        input.artifacts.evaluator_binary,
+        report,
+    )?;
+    check_labels(report, input.limitations)
 }
 
 /// The sorted, distinct claim layers of a report's cases.
