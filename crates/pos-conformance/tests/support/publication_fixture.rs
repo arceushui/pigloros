@@ -5,11 +5,11 @@
 use super::{current_archives, TestResult};
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::conformance_publication::{
-    ConformancePublicationErrorV1, ConformancePublicationIndexV1,
+    sign_evaluator_release_v1, ConformancePublicationErrorV1, ConformancePublicationIndexV1,
     ConformancePublicationStorePortV1, ConformancePublisherV1, ConformanceTrustBundleV1,
-    ConformanceTrustPinsV1, CreateOutcomeV1, EvidenceClassV1, FilesystemPublicationStoreV1,
-    LifecycleCeilingV1, PublishedObjectKindV1, PublishedObjectV1, PublishedReportV1,
-    ReportPublicationV1, StoreEntryV1,
+    ConformanceTrustPinsV1, CreateOutcomeV1, EvaluatorReleaseV1, EvidenceClassV1,
+    FilesystemPublicationStoreV1, LifecycleCeilingV1, PublishedObjectKindV1, PublishedObjectV1,
+    PublishedReportV1, ReportPublicationV1, StoreEntryV1,
 };
 use pos_conformance::{
     sign_report_attestation_v1, BundleMemberRoleV1, BundleModeV1, CaseOutcomeStatusV1,
@@ -170,7 +170,10 @@ pub fn pins(oldest: &[u8], trusted_utc_second: i64) -> TestResult<ConformanceTru
 }
 
 /// A registry holding `role` epoch 1 for the key with `seed`, that key's material and identity.
-fn registered(
+///
+/// # Errors
+/// Returns the error of the first step that fails.
+pub fn registered(
     role: KeyRoleV1,
     seed: u8,
 ) -> TestResult<(KeyRegistryStateV1, SigningKeyMaterial, KeyIdentityV1)> {
@@ -185,6 +188,53 @@ fn registered(
         Some(public_key),
     ))?;
     Ok((registry, material, identity))
+}
+
+/// The standard evaluator release.
+///
+/// Its digests are those of [`report_with`] and its protocol version 1.0.0 equals the minimum of
+/// [`policy_bytes`].
+#[must_use]
+pub fn standard_release() -> EvaluatorReleaseV1 {
+    EvaluatorReleaseV1 {
+        protocol_digest: [9; 32],
+        protocol_version: "1.0.0".to_owned(),
+        source_digest: [7; 32],
+        build_provenance_digest: [17; 32],
+    }
+}
+
+/// The release envelope of `binary` signed by the key with `seed` under `role`.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
+pub fn release_envelope(
+    binary: &[u8],
+    release: &EvaluatorReleaseV1,
+    role: KeyRoleV1,
+    seed: u8,
+) -> TestResult<Vec<u8>> {
+    let (mut registry, material, identity) = registered(role, seed)?;
+    Ok(sign_evaluator_release_v1(
+        binary,
+        release,
+        &mut registry,
+        &material,
+        identity,
+    )?)
+}
+
+/// The standard release of [`EVALUATOR_BINARY`] signed by the admitted evaluator key.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
+pub fn standard_release_envelope() -> TestResult<Vec<u8>> {
+    release_envelope(
+        EVALUATOR_BINARY,
+        &standard_release(),
+        KeyRoleV1::ConformanceEvaluatorSigning,
+        9,
+    )
 }
 
 /// A valid CNR1 report bound to the fixture subjects, after `edit` and a fresh self digest.
@@ -266,6 +316,7 @@ pub struct Inputs {
     pub profile: Vec<u8>,
     pub fixture_bundle: Vec<u8>,
     pub evaluator: Vec<u8>,
+    pub evaluator_release: Vec<u8>,
     pub limitations: Vec<u8>,
     pub chain: Vec<Vec<u8>>,
     pub snapshot: Vec<u8>,
@@ -312,6 +363,7 @@ impl Inputs {
             profile: fixture.profile.clone(),
             fixture_bundle: fixture.archive.clone(),
             evaluator: EVALUATOR_BINARY.to_vec(),
+            evaluator_release: standard_release_envelope()?,
             limitations: limitations.to_vec(),
             snapshot: fixture.snapshot.clone(),
             pins: pins(&policy, TRUSTED_UTC_SECOND)?,
@@ -340,6 +392,7 @@ impl Inputs {
         self.with_bundle(|trust| {
             publisher.publish_report_v1(&ReportPublicationV1 {
                 envelope: &self.envelope,
+                evaluator_release: &self.evaluator_release,
                 artifacts: ReportAttestationArtifactsV1 {
                     subject_artifact: &self.subject,
                     profile_cpf1: &self.profile,
@@ -593,6 +646,11 @@ pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) 
             &inputs.evaluator,
         ),
         (
+            PublishedObjectKindV1::EvaluatorRelease,
+            name(&inputs.evaluator_release),
+            &inputs.evaluator_release,
+        ),
+        (
             PublishedObjectKindV1::Limitations,
             report.limitations_digest,
             &inputs.limitations,
@@ -623,6 +681,7 @@ pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) 
         profile_digest: report.profile_digest,
         fixture_bundle_object: report.fixture_bundle_digest,
         evaluator_object: report.evaluator_binary_digest,
+        evaluator_release_object: name(&inputs.evaluator_release),
         limitations_object: report.limitations_digest,
         trust_policy_objects: policies,
         trust_snapshot_object: name(&inputs.snapshot),
