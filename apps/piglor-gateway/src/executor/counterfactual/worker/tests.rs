@@ -205,6 +205,68 @@ fn each_kind_of_repeat_has_its_own_budget() {
     );
 }
 
+fn exhaust(ledger: &mut AttemptLedgerV1, failure: StepFailureV1, then: FailureAnswerV1) {
+    spend(ledger, failure, 3);
+    assert_eq!(next_step(failure, ledger), NextStepV1::End(then));
+}
+
+#[test]
+fn an_exhausted_restart_budget_leaves_the_resolve_and_retry_budgets_whole() {
+    let then = code(FailureCodeV1::AppendConflict, true);
+    let mut ledger = AttemptLedgerV1::default();
+    exhaust(&mut ledger, StepFailureV1::Restart { then }, then);
+    let resolve = StepFailureV1::ResolvePending {
+        pending: pending(),
+        then,
+    };
+    assert_eq!(
+        spend(&mut ledger, resolve, 3),
+        vec![NextStepV1::ResolveAgain(pending()); 3]
+    );
+    assert_eq!(
+        spend(&mut ledger, StepFailureV1::Retry { then }, 3),
+        vec![NextStepV1::RepeatStep; 3]
+    );
+}
+
+#[test]
+fn an_exhausted_resolve_budget_leaves_the_restart_and_retry_budgets_whole() {
+    let then = code(FailureCodeV1::TemporarilyUnavailable, true);
+    let mut ledger = AttemptLedgerV1::default();
+    let resolve = StepFailureV1::ResolvePending {
+        pending: pending(),
+        then,
+    };
+    exhaust(&mut ledger, resolve, then);
+    assert_eq!(
+        spend(&mut ledger, StepFailureV1::Restart { then }, 3),
+        vec![NextStepV1::NewAttempt; 3]
+    );
+    assert_eq!(
+        spend(&mut ledger, StepFailureV1::Retry { then }, 3),
+        vec![NextStepV1::RepeatStep; 3]
+    );
+}
+
+#[test]
+fn an_exhausted_retry_budget_leaves_the_restart_and_resolve_budgets_whole() {
+    let then = code(FailureCodeV1::InternalSafeFailure, false);
+    let mut ledger = AttemptLedgerV1::default();
+    exhaust(&mut ledger, StepFailureV1::Retry { then }, then);
+    assert_eq!(
+        spend(&mut ledger, StepFailureV1::Restart { then }, 3),
+        vec![NextStepV1::NewAttempt; 3]
+    );
+    let resolve = StepFailureV1::ResolvePending {
+        pending: pending(),
+        then,
+    };
+    assert_eq!(
+        spend(&mut ledger, resolve, 3),
+        vec![NextStepV1::ResolveAgain(pending()); 3]
+    );
+}
+
 #[test]
 fn a_stale_binding_stops_and_a_terminal_answer_ends_without_spending() {
     let mut ledger = AttemptLedgerV1::default();
@@ -232,7 +294,8 @@ fn a_stale_pin_retries_and_ends_temporarily_unavailable() {
 
 #[test]
 fn every_closed_code_has_its_wire_text() {
-    for (closed, text) in ALL_CODES {
+    for (index, (closed, text)) in ALL_CODES.into_iter().enumerate() {
+        assert_eq!(closed as usize, index);
         assert_eq!(failure_code_text(closed), text);
     }
 }
@@ -570,6 +633,23 @@ fn a_sealed_result_without_a_committed_tick_is_an_internal_failure() {
 }
 
 #[test]
+fn a_result_that_did_not_complete_is_an_internal_failure_even_with_a_tick() {
+    for terminal_state in [
+        CounterfactualTerminalStateV1::Failed,
+        CounterfactualTerminalStateV1::SafeStopped,
+    ] {
+        let result = CounterfactualResultV1 {
+            terminal_state,
+            ..sealed(Some(TICK))
+        };
+        assert_eq!(
+            complete_result(claim(), 0, &committed(), &result),
+            Err(terminal(FailureCodeV1::InternalSafeFailure))
+        );
+    }
+}
+
+#[test]
 fn an_ensemble_is_complete_only_when_every_member_is() {
     use MemberStateV1::{Complete, Failed, Incomplete};
     assert_eq!(ensemble_state(&[Complete, Complete]), Complete);
@@ -577,6 +657,12 @@ fn an_ensemble_is_complete_only_when_every_member_is() {
     assert_eq!(ensemble_state(&[Complete, Failed]), Incomplete);
     assert_eq!(ensemble_state(&[Complete, Incomplete]), Incomplete);
     assert_eq!(ensemble_state(&[Failed, Incomplete]), Incomplete);
+    assert_eq!(ensemble_state(&[Incomplete]), Incomplete);
+}
+
+#[test]
+fn an_ensemble_without_members_is_failed() {
+    assert_eq!(ensemble_state(&[]), MemberStateV1::Failed);
 }
 
 fn marker(end: ClaimEndV1) -> (MemberStateV1, Option<String>) {
@@ -598,14 +684,14 @@ fn a_settled_claim_carries_its_state_and_no_code() {
 }
 
 #[test]
-fn a_consent_stop_carries_its_state_and_cause() {
-    let stopped = |state, cause| ClaimEndV1::ConsentStopped { state, cause };
+fn a_consent_stop_is_failed_before_a_commit_and_incomplete_after() {
+    let stopped = |cause, committed| ClaimEndV1::ConsentStopped { cause, committed };
     assert_eq!(
-        marker(stopped(MemberStateV1::Failed, ConsentStopV1::Revoked)),
+        marker(stopped(ConsentStopV1::Revoked, false)),
         (MemberStateV1::Failed, Some("revoked".to_owned()))
     );
     assert_eq!(
-        marker(stopped(MemberStateV1::Incomplete, ConsentStopV1::NotFound)),
+        marker(stopped(ConsentStopV1::NotFound, true)),
         (
             MemberStateV1::Incomplete,
             Some("consent-invalid".to_owned())
@@ -632,9 +718,15 @@ fn an_erased_or_corrupt_claim_ends_failed_with_its_code() {
 fn every_marker_encodes_and_decodes() -> TestResult {
     let ends = [
         ClaimEndV1::Settled(MemberStateV1::Complete),
+        ClaimEndV1::Settled(MemberStateV1::Incomplete),
+        ClaimEndV1::Settled(MemberStateV1::Failed),
         ClaimEndV1::ConsentStopped {
-            state: MemberStateV1::Incomplete,
             cause: ConsentStopV1::Revoked,
+            committed: true,
+        },
+        ClaimEndV1::ConsentStopped {
+            cause: ConsentStopV1::NotFound,
+            committed: false,
         },
         ClaimEndV1::InputDeleted,
         ClaimEndV1::Corrupt,

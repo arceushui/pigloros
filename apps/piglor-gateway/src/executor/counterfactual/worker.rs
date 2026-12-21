@@ -5,7 +5,9 @@
 //! host epoch or a Fork generation moved, whether the rebuilt plan still
 //! matches, and which result and marker records end a member or a claim.
 
-use pos_conformance::counterfactual::result::CounterfactualResultV1;
+use pos_conformance::counterfactual::result::{
+    CounterfactualResultV1, CounterfactualTerminalStateV1,
+};
 use pos_core::{CounterfactualStoreErrorV1, ErasureHostErrorV1, ForkGenerationV1};
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 use ulid::Ulid;
@@ -101,35 +103,28 @@ pub const fn stale_pin() -> StepFailureV1 {
     }
 }
 
-const fn other_text(code: FailureCodeV1) -> &'static str {
-    match code {
-        FailureCodeV1::Unauthorized => "unauthorized",
-        FailureCodeV1::ConsentInvalid => "consent-invalid",
-        FailureCodeV1::TemporarilyUnavailable => "temporarily-unavailable",
-        _ => "internal-safe-failure",
-    }
-}
-
-const fn conflict_text(code: FailureCodeV1) -> &'static str {
-    match code {
-        FailureCodeV1::ArtifactUntrusted => "artifact-untrusted",
-        FailureCodeV1::ReplayClaimInsufficient => "replay-claim-insufficient",
-        FailureCodeV1::AppendConflict => "append-conflict",
-        FailureCodeV1::InputDeleted => "input-deleted",
-        _ => other_text(code),
-    }
-}
+const CODE_TEXTS: [&str; 12] = [
+    "counterfactual-incomplete",
+    "dependency-graph-incomplete",
+    "incompatible-profile",
+    "artifact-missing",
+    "artifact-untrusted",
+    "replay-claim-insufficient",
+    "append-conflict",
+    "input-deleted",
+    "unauthorized",
+    "consent-invalid",
+    "temporarily-unavailable",
+    "internal-safe-failure",
+];
 
 /// The `failure.code` text of a closed code.
+///
+/// The texts are indexed by the code's declaration order, which a test pins
+/// for every code.
 #[must_use]
 pub const fn failure_code_text(code: FailureCodeV1) -> &'static str {
-    match code {
-        FailureCodeV1::CounterfactualIncomplete => "counterfactual-incomplete",
-        FailureCodeV1::DependencyGraphIncomplete => "dependency-graph-incomplete",
-        FailureCodeV1::IncompatibleProfile => "incompatible-profile",
-        FailureCodeV1::ArtifactMissing => "artifact-missing",
-        _ => conflict_text(code),
-    }
+    CODE_TEXTS[code as usize]
 }
 
 /// The failure a member records for `answer`.
@@ -185,21 +180,31 @@ pub enum WorkerFailureV1 {
     PoisonedStop,
 }
 
+const fn refusal_failure(error: ErasureHostErrorV1, transient: StepFailureV1) -> StepFailureV1 {
+    match error {
+        ErasureHostErrorV1::AuthorizationDenied => StepFailureV1::Terminal(UNAVAILABLE_FINAL),
+        ErasureHostErrorV1::Conflict => StepFailureV1::Terminal(INTERNAL),
+        _ => transient,
+    }
+}
+
 /// Map a host error with the answer its transient arms take.
+///
+/// The transient arms are `RecoveryUnavailable`, `StaleGeneration` and
+/// `AdapterFailure`.
 #[must_use]
 pub const fn host_failure(error: ErasureHostErrorV1, transient: StepFailureV1) -> StepFailureV1 {
     match error {
         ErasureHostErrorV1::AccessFrozen => StepFailureV1::Terminal(INPUT_DELETED),
         ErasureHostErrorV1::ModeBindingStale => StepFailureV1::StaleStop,
-        ErasureHostErrorV1::AuthorizationDenied => StepFailureV1::Terminal(UNAVAILABLE_FINAL),
-        ErasureHostErrorV1::Conflict => StepFailureV1::Terminal(INTERNAL),
-        ErasureHostErrorV1::RecoveryUnavailable
-        | ErasureHostErrorV1::StaleGeneration
-        | ErasureHostErrorV1::AdapterFailure => transient,
+        _ => refusal_failure(error, transient),
     }
 }
 
 /// Map a refused lending of a publish, admit or suffix step.
+///
+/// An unavailable recovery here is transient: only Fork Timeline creation
+/// probes the host for poison.
 #[must_use]
 pub const fn lending_failure(error: ErasureHostErrorV1) -> StepFailureV1 {
     host_failure(error, stale_pin())
@@ -368,13 +373,17 @@ pub fn sealed_tick(result: &CounterfactualResultV1) -> Result<u64, StepFailureV1
 /// The result of a member whose suffix sealed a `Completed` result.
 ///
 /// # Errors
-/// An internal failure for a result that committed no Tick.
+/// An internal failure for a result that is not `Completed` or committed no
+/// Tick.
 pub fn complete_result(
     claim_event_id: Ulid,
     member: u8,
     committed: &CommittedGenerationV1,
     result: &CounterfactualResultV1,
 ) -> Result<MemberResultV1, StepFailureV1> {
+    if result.terminal_state != CounterfactualTerminalStateV1::Completed {
+        return Err(StepFailureV1::Terminal(INTERNAL));
+    }
     Ok(MemberResultV1 {
         claim_event_id,
         member,
@@ -394,12 +403,12 @@ pub fn complete_result(
 pub enum ClaimEndV1 {
     /// Every member ended on its own; the marker carries no code.
     Settled(MemberStateV1),
-    /// A claimed consent stopped the run in `state`.
+    /// A claimed consent stopped the run.
     ConsentStopped {
-        /// The terminal state of the claim.
-        state: MemberStateV1,
         /// Why the consent stopped it.
         cause: ConsentStopV1,
+        /// Whether any member committed a generation.
+        committed: bool,
     },
     /// The actor root, the content Event or the parent is erased.
     InputDeleted,
@@ -408,17 +417,27 @@ pub enum ClaimEndV1 {
 }
 
 /// The terminal state of an Ensemble whose members all ended.
+///
+/// No member at all counts as `Failed`: nothing completed.
 #[must_use]
 pub fn ensemble_state(members: &[MemberStateV1]) -> MemberStateV1 {
-    if members
+    if members.iter().all(|state| *state == MemberStateV1::Failed) {
+        MemberStateV1::Failed
+    } else if members
         .iter()
         .all(|state| *state == MemberStateV1::Complete)
     {
         MemberStateV1::Complete
-    } else if members.iter().all(|state| *state == MemberStateV1::Failed) {
-        MemberStateV1::Failed
     } else {
         MemberStateV1::Incomplete
+    }
+}
+
+const fn stopped_state(committed: bool) -> MemberStateV1 {
+    if committed {
+        MemberStateV1::Incomplete
+    } else {
+        MemberStateV1::Failed
     }
 }
 
@@ -427,7 +446,9 @@ pub fn ensemble_state(members: &[MemberStateV1]) -> MemberStateV1 {
 pub fn terminal_marker(claim_event_id: Ulid, end: ClaimEndV1) -> TerminalMarkerV1 {
     let (state, code) = match end {
         ClaimEndV1::Settled(state) => (state, None),
-        ClaimEndV1::ConsentStopped { state, cause } => (state, Some(cause.code())),
+        ClaimEndV1::ConsentStopped { cause, committed } => {
+            (stopped_state(committed), Some(cause.code()))
+        }
         ClaimEndV1::InputDeleted => (MemberStateV1::Failed, Some("input-deleted")),
         ClaimEndV1::Corrupt => (MemberStateV1::Failed, Some("internal-safe-failure")),
     };
