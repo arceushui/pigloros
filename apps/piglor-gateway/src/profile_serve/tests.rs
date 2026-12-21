@@ -435,6 +435,16 @@ fn a_composition_without_a_lease_generation_is_closed() -> TestResult {
 }
 
 #[test]
+fn a_host_refusal_keeps_its_own_text() {
+    let host = ProfileServeErrorV1::from(ErasureHostErrorV1::AdapterFailure);
+    assert!(matches!(host, ProfileServeErrorV1::Host(_)));
+    assert_eq!(
+        host.to_string(),
+        ErasureHostErrorV1::AdapterFailure.to_string()
+    );
+}
+
+#[test]
 fn every_refusal_has_a_fixed_text() {
     for (error, text) in [
         (
@@ -460,6 +470,10 @@ fn every_refusal_has_a_fixed_text() {
         (
             ProfileServeErrorV1::LocalPrincipal(io::Error::other("closed")),
             "the local principal could not be loaded: closed",
+        ),
+        (
+            ProfileServeErrorV1::Startup(ProfileStartupErrorV1::HostNotReconciled),
+            "the erasure host is not ready with reconciled fence rows",
         ),
     ] {
         assert_eq!(error.to_string(), text);

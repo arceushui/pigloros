@@ -16,7 +16,7 @@ use pos_core::{ConsentLeaseGenerationV1, ErasureHostErrorV1, ErasureRecoveryLimi
 use pos_local_erasure_loader::{
     credentials::{open_exact_credentials, CredentialErrorV1, ExactCredentialsV1},
     revocation_signer::{
-        load_gateway_revocation_signer, GatewayRevocationSignerLoadErrorV1,
+        load_registered_gateway_revocation_signer, GatewayRevocationSignerLoadErrorV1,
         GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME,
     },
 };
@@ -41,7 +41,9 @@ use crate::{
         GatewayServeCompositionV1,
     },
     profile_authority::leased_consent_authority,
-    profile_startup::{start_profile_gateway, ProfileStartupErrorV1, ProfileStartupInputsV1},
+    profile_startup::{
+        ensure_reconciled, start_profile_gateway, ProfileStartupErrorV1, ProfileStartupInputsV1,
+    },
     Gateway,
 };
 
@@ -171,14 +173,13 @@ fn load_signer(
 ) -> Result<GatewayRevocationSignerV1, ProfileServeErrorV1> {
     let registry = view
         .load_key_registry()
-        .map_err(|_| ProfileServeErrorV1::RegistryUnavailable)?;
-    let epoch = registry
-        .as_ref()
-        .and_then(active_gateway_signer_epoch_v1)
+        .map_err(|_| ProfileServeErrorV1::RegistryUnavailable)?
         .ok_or(ProfileServeErrorV1::NoActiveSigner)?;
-    load_gateway_revocation_signer(
+    let epoch =
+        active_gateway_signer_epoch_v1(&registry).ok_or(ProfileServeErrorV1::NoActiveSigner)?;
+    load_registered_gateway_revocation_signer(
         credentials,
-        view,
+        &registry,
         gateway_revocation_signer_identity_v1(epoch),
     )
     .map_err(ProfileServeErrorV1::Signer)
@@ -198,8 +199,19 @@ fn signer_or_close(
     }
 }
 
-/// The store's execution-mode binding and Local Principal over `host`.
+/// The store's execution-mode binding and Local Principal over `host`, once
+/// its fence rows are reconciled.
 fn mode_and_principal(
+    host: &mut ErasureExecutionHostV1,
+    profile: GatewayModeProfileIdV1,
+    composition: GatewayServeCompositionV1,
+) -> Result<(GatewayModeBindingV1, GatewayAuthorization), ProfileServeErrorV1> {
+    ensure_reconciled(host)
+        .map_err(ProfileServeErrorV1::Startup)
+        .and_then(|()| bound_principal(host, profile, composition))
+}
+
+fn bound_principal(
     host: &mut ErasureExecutionHostV1,
     profile: GatewayModeProfileIdV1,
     composition: GatewayServeCompositionV1,

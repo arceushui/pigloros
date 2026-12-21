@@ -875,5 +875,6 @@ fn the_leased_open_commits_the_generation_and_refuses_a_held_lease() -> TestResu
         open_leased_owner_store_v1(fixture.path(), MAIN, fixture.context()).err(),
         Some(LEASE_HELD)
     );
+    release_retired_roots_in(fixture.path());
     Ok(())
 }

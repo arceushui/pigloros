@@ -419,12 +419,13 @@ fn boolean_serve_flag<'a>(
     }
 }
 
-/// The `--owner-store` flag when this build composes the owner store.
+/// The `--owner-store` flag, which every build recognizes and only a build that
+/// composes the owner store accepts.
 fn owner_store_flag<'a>(
     flags: &'a mut ServeFlags,
     arg: &str,
 ) -> Option<(&'a mut bool, &'static str)> {
-    (OWNER_STORE_COMPILED && arg == "--owner-store").then_some((
+    (arg == "--owner-store").then_some((
         &mut flags.owner_store,
         "Owner store option may be specified once",
     ))
@@ -498,11 +499,16 @@ const fn other_store_composition(flags: &ServeFlags) -> bool {
 
 /// The error of `--owner-store` given without an `SQLite` path or together
 /// with another store composition.
-fn owner_store_refusal(flags: &ServeFlags, has_sqlite_path: bool) -> Option<&'static str> {
+fn owner_store_refusal(
+    flags: &ServeFlags,
+    has_sqlite_path: bool,
+    compiled: bool,
+) -> Option<&'static str> {
     if !flags.owner_store {
         return None;
     }
     [
+        (!compiled, "--owner-store is not available in this build"),
         (!has_sqlite_path, "--owner-store requires an SQLite path"),
         (
             other_store_composition(flags),
@@ -518,7 +524,7 @@ fn owner_store_refusal(flags: &ServeFlags, has_sqlite_path: bool) -> Option<&'st
 fn sqlite_refusal(flags: &ServeFlags, has_sqlite_path: bool) -> Option<&'static str> {
     sqlite_requirement(flags)
         .filter(|_| !has_sqlite_path)
-        .or_else(|| owner_store_refusal(flags, has_sqlite_path))
+        .or_else(|| owner_store_refusal(flags, has_sqlite_path, OWNER_STORE_COMPILED))
 }
 
 fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
@@ -705,7 +711,7 @@ async fn serve_sibling_store(
     served
 }
 
-/// The owner-store serve: the nonce ledger loads first, before the store's
+/// The owner-store serve: the Prediction Ledger loads first, before the store's
 /// lock and lease, then the Gateway starts over the installed store and
 /// serves once its consent recovery is done.
 #[cfg(all(target_os = "linux", feature = "test-support"))]
@@ -1156,6 +1162,31 @@ mod owner_store_tests;
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn a_build_without_the_owner_store_refuses_its_flag_as_an_argument_error() {
+        let flags = ServeFlags {
+            positional: Vec::new(),
+            owner_key: None,
+            require_local_fork_authority: false,
+            require_local_erasure: false,
+            owner_store: true,
+        };
+        assert_eq!(
+            owner_store_refusal(&flags, true, false),
+            Some("--owner-store is not available in this build")
+        );
+        assert_eq!(owner_store_refusal(&flags, true, true), None);
+        let absent = ServeFlags {
+            owner_store: false,
+            ..flags
+        };
+        assert_eq!(owner_store_refusal(&absent, true, false), None);
+        let parsed =
+            parse_serve_flags(&["--owner-store".to_owned()]).map(|parsed| parsed.positional);
+        assert!(matches!(parsed.as_deref(), Ok([])));
+    }
+
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
