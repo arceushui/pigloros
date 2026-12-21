@@ -323,30 +323,48 @@ fn unusable_triggers_between_usable_ones_are_ignored_and_not_declared() -> TestR
     Ok(())
 }
 
+const TINY_NEGATIVE: f64 = -5e-324;
+
+fn reaction_of(
+    area: SocietyArea,
+    event_type: &str,
+    value: f64,
+) -> TestResult<(u64, Vec<DirectInputRefV1>)> {
+    let events = [signal_event(event_type, 1, value)];
+    let output = step(area, &events)?;
+    let only = only_output(&output);
+    Ok((
+        signal_of(&only.draft)?.value.to_bits(),
+        only.direct_inputs.clone(),
+    ))
+}
+
 #[test]
-fn a_negative_zero_or_underflowing_product_is_emitted_as_positive_zero() -> TestResult {
-    let tiny_negative = -5e-324_f64;
-    assert_eq!(tiny_negative.to_bits(), 0x8000_0000_0000_0001);
-    for value in [-0.0_f64, tiny_negative] {
-        let from_a = [signal_event(EVENT_TYPE_SIGNAL_AREA_A, 1, value)];
-        let b = step(SocietyArea::B, &from_a)?;
-        assert_signal(&only_output(&b).draft, SocietyDimension::Opinion, 0.0)?;
-        assert_eq!(only_output(&b).direct_inputs, committed(&[1]));
-    }
-    let from_b = [signal_event(EVENT_TYPE_SIGNAL_AREA_B, 2, -0.0)];
-    let c = step(SocietyArea::C, &from_b)?;
-    assert_signal(&only_output(&c).draft, SocietyDimension::Economy, 0.0)?;
-    assert_eq!(only_output(&c).direct_inputs, committed(&[2]));
+fn area_b_emits_positive_zero_for_a_negative_zero_trigger() -> TestResult {
+    let reaction = reaction_of(SocietyArea::B, EVENT_TYPE_SIGNAL_AREA_A, -0.0)?;
+    assert_eq!(reaction, (0.0_f64.to_bits(), committed(&[1])));
     Ok(())
 }
 
 #[test]
-fn a_nonzero_underflow_result_is_kept_exactly() -> TestResult {
-    let tiny_negative = -5e-324_f64;
-    let from_b = [signal_event(EVENT_TYPE_SIGNAL_AREA_B, 2, tiny_negative)];
-    let c = step(SocietyArea::C, &from_b)?;
-    let signal = signal_of(&only_output(&c).draft)?;
-    assert_eq!(signal.value.to_bits(), tiny_negative.to_bits());
+fn area_b_emits_positive_zero_when_the_product_underflows_to_negative_zero() -> TestResult {
+    assert_eq!(TINY_NEGATIVE.to_bits(), 0x8000_0000_0000_0001);
+    let reaction = reaction_of(SocietyArea::B, EVENT_TYPE_SIGNAL_AREA_A, TINY_NEGATIVE)?;
+    assert_eq!(reaction, (0.0_f64.to_bits(), committed(&[1])));
+    Ok(())
+}
+
+#[test]
+fn area_c_emits_positive_zero_for_a_negative_zero_trigger() -> TestResult {
+    let reaction = reaction_of(SocietyArea::C, EVENT_TYPE_SIGNAL_AREA_B, -0.0)?;
+    assert_eq!(reaction, (0.0_f64.to_bits(), committed(&[1])));
+    Ok(())
+}
+
+#[test]
+fn area_c_keeps_the_rounded_gradual_underflow_value_of_a_tiny_negative_trigger() -> TestResult {
+    let reaction = reaction_of(SocietyArea::C, EVENT_TYPE_SIGNAL_AREA_B, TINY_NEGATIVE)?;
+    assert_eq!(reaction, (TINY_NEGATIVE.to_bits(), committed(&[1])));
     Ok(())
 }
 
