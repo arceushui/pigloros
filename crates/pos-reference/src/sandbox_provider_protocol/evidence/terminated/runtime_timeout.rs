@@ -11,22 +11,14 @@ use crate::sandbox_provider_protocol::{
     SandboxProviderProtocolError, ServiceFacts, STOP_TIMEOUT_NS, WATCHDOG_GRACE_NS,
 };
 
-/// The manager observations that distinguish a runtime timeout from a stop timeout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuntimeTimeoutProof {
-    /// The invocation observed in both reads.
     pub invocation_id: [u8; 16],
-    /// Monotonic nanoseconds immediately before the running observation began.
     pub running_started_at: NonZeroU64,
-    /// Monotonic nanoseconds after the last read of the running observation.
     pub running_checked_at: NonZeroU64,
-    /// Monotonic nanoseconds after the last read of the stop-post observation.
     pub stop_post_checked_at: NonZeroU64,
-    /// The verified stop-post control process ID in the host namespace.
     pub control_pid: NonZeroU32,
-    /// The manager's result and main exit status before the helper retired.
     pub stop_post_service: ServiceFacts,
-    /// The invocation's active-exit timestamp in monotonic nanoseconds.
     pub active_exit: NonZeroU64,
 }
 
@@ -116,7 +108,6 @@ const REQUIRED_PROFILE: (&str, &str, &str, &str, u64, &str, bool, bool) = (
     false,
 );
 
-/// The effective service settings required for the timer ordering inference.
 fn profile() -> Value {
     let (
         service_type,

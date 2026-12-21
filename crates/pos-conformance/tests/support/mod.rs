@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 pub mod plugin_composite;
+#[cfg(unix)]
+pub mod publication_fixture;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

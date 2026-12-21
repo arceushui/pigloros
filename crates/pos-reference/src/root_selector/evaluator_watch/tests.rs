@@ -17,12 +17,10 @@ fn no_wait() -> Timespec {
     }
 }
 
-/// A diagnostics sink that discards everything.
 fn quiet() -> DiagnosticSink {
     Mutex::new(Box::new(std::io::sink()))
 }
 
-/// A diagnostics sink whose lines the test can read back.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
 
@@ -50,8 +48,6 @@ impl Write for Capture {
     }
 }
 
-/// Wait until a watcher blocks on the grant, so the caller can be sure the
-/// watcher reached `wait_for_running_grant` before the execute ends.
 fn wait_for_watcher(in_flight: &InFlightAttempt) {
     let deadline = Instant::now() + Duration::from_secs(10);
     // The condition is read once per turn and kept, so a spurious wake-up of
@@ -68,9 +64,6 @@ fn wait_for_watcher(in_flight: &InFlightAttempt) {
     assert!(arrived, "no watcher arrived");
 }
 
-/// Whether `run` finished within ten seconds. A watcher that is never woken
-/// would keep it from finishing, so a missing wake fails the test instead of
-/// hanging it.
 fn finishes(run: impl FnOnce() + Send + 'static) -> bool {
     let (done, finished) = mpsc::channel();
     thread::spawn(move || {
@@ -106,8 +99,6 @@ fn a_peer_that_closed_its_end_has_hung_up() -> TestResult {
     Ok(())
 }
 
-/// The ordering invariant of the module: after the peer's half-close, the
-/// selector's own write shutdown raises the same hang-up as a close.
 #[test]
 fn the_selectors_own_write_shutdown_after_a_half_close_looks_like_a_hang_up() -> TestResult {
     let (evaluator, peer) = UnixStream::pair()?;
@@ -144,7 +135,6 @@ fn the_wake_wins_over_a_hang_up() -> TestResult {
     Ok(())
 }
 
-/// A negative timeout is invalid for `ppoll`.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_poll_is_reported_and_cancels_nothing() -> TestResult {
@@ -174,9 +164,6 @@ fn a_failed_poll_is_reported_and_cancels_nothing() -> TestResult {
     Ok(())
 }
 
-/// The evaluator end, the watcher's wake end, and the end that stays open:
-/// the peer's when the evaluator did not hang up (the wake then ends the
-/// watch), the wake's otherwise.
 fn streams(
     hung_up: bool,
 ) -> Result<(UnixStream, UnixStream, UnixStream), Box<dyn std::error::Error>> {
@@ -186,7 +173,6 @@ fn streams(
     Ok((evaluator, woken, open))
 }
 
-/// An attempt that was granted and finished as scripted.
 fn attempt(granted: bool, finished: bool) -> InFlightAttempt {
     let in_flight = InFlightAttempt::default();
     if granted {
@@ -198,7 +184,6 @@ fn attempt(granted: bool, finished: bool) -> InFlightAttempt {
     in_flight
 }
 
-/// What `watch_evaluator` cancelled, for a scripted evaluator and attempt.
 fn cancelled(
     hung_up: bool,
     granted: bool,
@@ -315,9 +300,6 @@ fn an_execute_with_a_live_evaluator_returns_its_result_and_is_never_cancelled() 
     Ok(())
 }
 
-/// The hazard the module documents: a write shutdown of the selector's own
-/// end, after the peer's half-close, while the watcher runs, cancels the
-/// attempt. That is why the selector shuts down only after the join.
 #[test]
 fn a_write_shutdown_of_the_selectors_end_during_the_watch_cancels_the_attempt() -> TestResult {
     let (evaluator, peer) = UnixStream::pair()?;
@@ -421,7 +403,6 @@ fn an_execute_that_panics_with_a_hung_up_evaluator_still_wakes_the_watcher() -> 
         .is_err();
         outcome.send(panicked).ok();
     });
-    // The panic reaches the caller; a watcher left waiting would hang it.
     assert_eq!(receiver.recv_timeout(Duration::from_secs(10)), Ok(true));
     Ok(())
 }
@@ -455,7 +436,6 @@ fn a_panicking_cancel_discards_the_execute_result_and_unwinds_the_caller() -> Te
                 },
             )
         }));
-        // The scope raised the watcher's panic; no result came back.
         outcome.send(returned.is_err()).ok();
     });
     assert_eq!(receiver.recv_timeout(Duration::from_secs(10)), Ok(true));
