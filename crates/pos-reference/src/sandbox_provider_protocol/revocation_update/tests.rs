@@ -1,6 +1,3 @@
-//! The RCA1 producer (ADR-069 R11 §8.3 step 6), oracled by the selector's
-//! RCA1 authentication.
-
 use ed25519_dalek::{Signer, SigningKey};
 
 use super::{
@@ -22,7 +19,6 @@ fn fields() -> RevocationAcknowledgementFields {
     }
 }
 
-/// Sign `fields` with `key` and verify the signature under `key`.
 fn signed(
     fields: RevocationAcknowledgementFields,
     key: &SigningKey,
@@ -60,7 +56,6 @@ fn a_produced_rca1_authenticates_as_the_selector_reads_it() -> TestResult {
         )
     );
     assert_eq!(read.to_canonical_cbor()?, bytes);
-    // An empty cancelled set is valid.
     let empty = RevocationAcknowledgementFields {
         cancelled_attempt_ids: Vec::new(),
         ..fields()
@@ -129,8 +124,6 @@ fn the_rca1_producer_refuses_invalid_fields_and_a_foreign_key() -> TestResult {
     Ok(())
 }
 
-/// The RCA1 record names the key ID of its fields, which the signer checks
-/// against the admitted key, and it authenticates under that key ID only.
 #[test]
 fn an_rca1_names_and_authenticates_under_its_own_key_id() -> TestResult {
     let seed = blake3::Hasher::new()
