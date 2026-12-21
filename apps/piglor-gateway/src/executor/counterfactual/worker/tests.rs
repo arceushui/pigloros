@@ -267,6 +267,35 @@ fn a_stale_pin_retries_and_ends_temporarily_unavailable() {
     );
 }
 
+fn next_failure_code(code: FailureCodeV1) -> Option<FailureCodeV1> {
+    match code {
+        FailureCodeV1::CounterfactualIncomplete => Some(FailureCodeV1::DependencyGraphIncomplete),
+        FailureCodeV1::DependencyGraphIncomplete => Some(FailureCodeV1::IncompatibleProfile),
+        FailureCodeV1::IncompatibleProfile => Some(FailureCodeV1::ArtifactMissing),
+        FailureCodeV1::ArtifactMissing => Some(FailureCodeV1::ArtifactUntrusted),
+        FailureCodeV1::ArtifactUntrusted => Some(FailureCodeV1::ReplayClaimInsufficient),
+        FailureCodeV1::ReplayClaimInsufficient => Some(FailureCodeV1::AppendConflict),
+        FailureCodeV1::AppendConflict => Some(FailureCodeV1::InputDeleted),
+        FailureCodeV1::InputDeleted => Some(FailureCodeV1::Unauthorized),
+        FailureCodeV1::Unauthorized => Some(FailureCodeV1::ConsentInvalid),
+        FailureCodeV1::ConsentInvalid => Some(FailureCodeV1::TemporarilyUnavailable),
+        FailureCodeV1::TemporarilyUnavailable => Some(FailureCodeV1::InternalSafeFailure),
+        FailureCodeV1::InternalSafeFailure => None,
+    }
+}
+
+#[test]
+fn the_code_table_walks_every_variant_in_declaration_order() {
+    let mut walked = vec![ALL_CODES[0].0];
+    while let Some(next) = next_failure_code(walked[walked.len() - 1]) {
+        assert_eq!(next as usize, walked[walked.len() - 1] as usize + 1);
+        walked.push(next);
+    }
+    assert_eq!(walked.len(), FailureCodeV1::COUNT);
+    assert_eq!(walked[walked.len() - 1] as usize, FailureCodeV1::COUNT - 1);
+    assert_eq!(walked, ALL_CODES.map(|(closed, _)| closed));
+}
+
 #[test]
 fn every_closed_code_has_its_wire_text() {
     for (index, (closed, text)) in ALL_CODES.into_iter().enumerate() {
