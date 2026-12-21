@@ -1,6 +1,3 @@
-//! The immutable SAU1 lifecycle audit chain: its encoder and its
-//! authentication.
-
 use ciborium::value::Value;
 
 use super::codec::{
@@ -13,47 +10,29 @@ use super::{
     SelfDigested, Verified,
 };
 
-/// The signed body of one SAU1 event before its digest and signature exist.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxAuditRecordFields {
-    /// Attempt whose lifecycle produced this event.
     pub attempt_id: [u8; 16],
-    /// Zero-based position in the immutable chain.
     pub sequence: u64,
-    /// Closed ADR-069 event code.
     pub event_code: u8,
-    /// Event-specific authority digests.
     pub authority_digests: Vec<[u8; 32]>,
-    /// Previous SAU1 digest, absent only at sequence zero.
     pub previous_digest: Option<[u8; 32]>,
-    /// Provider runtime-attestation key ID.
     pub runtime_attestation_key_id: String,
 }
 
-/// One authenticated selector-consumed SAU1 event.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxAuditRecord {
-    /// Attempt whose lifecycle produced this event.
     pub attempt_id: [u8; 16],
-    /// Zero-based position in the immutable chain.
     pub sequence: u64,
-    /// Closed ADR-069 event code.
     pub event_code: u8,
-    /// Event-specific authority digests.
     pub authority_digests: Vec<[u8; 32]>,
-    /// Previous SAU1 digest, absent only at sequence zero.
     pub previous_digest: Option<[u8; 32]>,
-    /// Selected provider runtime-attestation signer.
     pub runtime_attestation_key_id: String,
-    /// Exact SAU1 self-digest.
     pub record_digest: [u8; 32],
     signature: [u8; 64],
 }
 
 impl SandboxAuditRecord {
-    /// Validate the fields and self-digest them: the only input the
-    /// runtime-attestation signer accepts for an SAU1 (ADR-069 R9 §5).
-    ///
     /// # Errors
     /// Rejects an unknown event code, an authority-digest count other than
     /// the event's, a zero digest, a chain link inconsistent with the
@@ -71,9 +50,6 @@ impl SandboxAuditRecord {
             .map(|digest| SelfDigested::sealed(fields, digest))
     }
 
-    /// The signed record of a signature that verified under `key`, the
-    /// admitted runtime-attestation key.
-    ///
     /// # Errors
     /// `SignatureInvalid` when the signature verified under another key.
     pub fn new(
@@ -97,8 +73,6 @@ impl SandboxAuditRecord {
         }
     }
 
-    /// Exact canonical SAU1 bytes.
-    ///
     /// # Errors
     /// Returns a closed error when the fields no longer match the
     /// self-digest, and an encoding error if they cannot be serialized.
@@ -113,8 +87,6 @@ impl SandboxAuditRecord {
         })
     }
 
-    /// Decode and validate one exact canonical SAU1 record.
-    ///
     /// # Errors
     /// Rejects malformed records, invalid event shapes, or incorrect self-digests.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, SandboxProviderProtocolError> {
@@ -164,8 +136,6 @@ impl SandboxAuditRecord {
     }
 }
 
-/// The SAU1 event shapes: the authority-digest count of each closed event
-/// code, nonzero digests and a link present exactly after sequence zero.
 fn validate_audit_fields(
     fields: &SandboxAuditRecordFields,
 ) -> Result<(), SandboxProviderProtocolError> {

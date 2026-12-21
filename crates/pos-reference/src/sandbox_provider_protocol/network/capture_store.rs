@@ -1,13 +1,3 @@
-//! Durable, content-addressed NXT1 capture retention and offline Replay lookup.
-//!
-//! The store keeps two private directories below one provider-owned root:
-//! `responses/<hex response artifact digest>` holds the exact response bytes,
-//! and `transcripts/<hex transcript digest>` holds the canonical NXT1 record.
-//! NRP1 version 1 retains every accepted artifact indefinitely, so this store
-//! has no deletion, expiry or replacement operation. Only the unpublished
-//! temporaries a crash left are removed, by the restart sweep
-//! ([`NetworkCaptureStore::sweep_unpublished`]).
-
 use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -37,30 +27,20 @@ const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_XDEV);
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// Closed failures at the durable network capture boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkCaptureStoreError {
-    /// The root or a retention directory is not a private directory of this user.
     #[error("unsafe network capture store")]
     UnsafeStore,
-    /// Only a validated Captured NXY1 reply can become retained evidence.
     #[error("network reply has no captured response")]
     NotCaptured,
-    /// A retained record under the same digest does not hold the same bytes.
     #[error("retained network capture differs from the new capture")]
     RetainedMismatch,
-    /// The exact capture is missing, unreadable or does not match its authority.
     #[error("captured network exchange is unavailable for Replay")]
     ReplayUnavailable,
-    /// An operating-system operation failed; no durable capture is claimed.
     #[error("network capture store I/O failed")]
     Io(#[source] io::Error),
 }
 
-/// Content-addressed NXT1 evidence retained under one provider-owned directory.
-///
-/// Holding the directory descriptors keeps later lookups bound to the opened
-/// directories, not to a pathname. The store grants no network authority.
 #[derive(Debug)]
 pub struct NetworkCaptureStore {
     responses: File,
@@ -68,14 +48,6 @@ pub struct NetworkCaptureStore {
 }
 
 impl NetworkCaptureStore {
-    /// Open the retention directories below a provider-owned root directory.
-    ///
-    /// The root must be a directory owned by the effective user and must not be
-    /// writable by its group or others. Missing `responses` and `transcripts`
-    /// directories are created with mode `0700`; existing ones must have exactly
-    /// that mode and owner. Symbolic links and mount crossings are rejected.
-    /// The root is synchronized so newly created directories are durable.
-    ///
     /// # Errors
     /// Returns [`NetworkCaptureStoreError::UnsafeStore`] for an unsafe root or
     /// retention directory and [`NetworkCaptureStoreError::Io`] when a directory
@@ -90,7 +62,6 @@ impl NetworkCaptureStore {
                     })
                 })
             })
-            // Make newly created retention directories durable before any capture.
             .and_then(|store| {
                 root.sync_all()
                     .map(|()| store)
@@ -98,14 +69,6 @@ impl NetworkCaptureStore {
             })
     }
 
-    /// Durably retain a Captured reply's response bytes and NXT1 record.
-    ///
-    /// Call this before writing the Captured reply to the adapter. Each record
-    /// is written to a unique temporary file, synchronized, published without
-    /// replacement and read back after its directory is synchronized. A record
-    /// already retained under the same digest is accepted only when it holds
-    /// exactly the same bytes, so repeated identical responses share one artifact.
-    ///
     /// # Errors
     /// Rejects a failure reply and a conflicting retained record. An I/O error
     /// means the capture must not be released; a record may still have been
@@ -131,18 +94,6 @@ impl NetworkCaptureStore {
             })
     }
 
-    /// Remove the unpublished temporaries a crash left in either retention
-    /// directory, keep every published record, and refuse anything else
-    /// (ADR-069 R11 Amendment 1 §5.4).
-    ///
-    /// A temporary is a regular file named `.partial-<64 lowercase hex>-<32
-    /// lowercase hex>`: it was never evidence, and no Captured reply was
-    /// released for it. A published record is a regular file that `owner`
-    /// owns (UID 0 for the provider runtime), of mode `0400` and link count
-    /// 1, named by its 64 lowercase hexadecimal digest; its bytes are not
-    /// read, since Replay verifies them on every lookup. Entries are visited
-    /// through the held directory descriptors.
-    ///
     /// # Errors
     /// [`NetworkCaptureStoreError::UnsafeStore`] for any other entry, which is
     /// kept, and [`NetworkCaptureStoreError::Io`] when a directory cannot be
@@ -152,14 +103,6 @@ impl NetworkCaptureStore {
         sweep(&self.responses, owner).and_then(|()| sweep(&self.transcripts, owner))
     }
 
-    /// Resolve one retained exchange for offline Replay, without network I/O.
-    ///
-    /// The authorized report supplies the attempt, its exact NXP1 occurrence and
-    /// the NXT1 digest it recorded; retained bytes cannot choose their own
-    /// lookup authority. The response is found by the plan's expected response
-    /// digest and the transcript by the reported digest. Both must match the
-    /// exact plan, attempt and digest.
-    ///
     /// # Errors
     /// Returns [`NetworkCaptureStoreError::ReplayUnavailable`] when either record
     /// is missing or unreadable, or the retained capture does not match.
@@ -196,9 +139,6 @@ impl NetworkCaptureStore {
     }
 }
 
-/// One retained exchange verified for Replay against its authorized identity.
-///
-/// Private fields keep the verified transcript and response bytes together.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplayedNetworkExchange {
     transcript: NetworkExchangeTranscript,
@@ -206,13 +146,11 @@ pub struct ReplayedNetworkExchange {
 }
 
 impl ReplayedNetworkExchange {
-    /// The retained NXT1 transcript, equal to the authorized report's digest.
     #[must_use]
     pub const fn transcript(&self) -> &NetworkExchangeTranscript {
         &self.transcript
     }
 
-    /// The captured response bytes, verified against the transcript and plan.
     #[must_use]
     pub fn response_bytes(&self) -> &[u8] {
         &self.response
@@ -248,8 +186,6 @@ fn sweep(directory: &File, owner: u32) -> Result<(), NetworkCaptureStoreError> {
         })
 }
 
-/// Unlink `name` if it is an unpublished temporary, keep it if it is a
-/// published record of `owner`, and refuse it otherwise.
 fn sweep_entry(directory: &File, name: &CStr, owner: u32) -> Result<(), NetworkCaptureStoreError> {
     statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(io::Error::from)
@@ -274,14 +210,12 @@ fn sweep_entry(directory: &File, name: &CStr, owner: u32) -> Result<(), NetworkC
         })
 }
 
-/// Whether `name` is `.partial-<64 lowercase hex>-<32 lowercase hex>`.
 fn temporary_name(name: &[u8]) -> bool {
     name.strip_prefix(b".partial-")
         .filter(|rest| rest.len() == 64 + 1 + 32 && rest[64] == b'-')
         .is_some_and(|rest| lower_hex(&rest[..64], 64) && lower_hex(&rest[65..], 32))
 }
 
-/// Whether `name` is exactly `length` lowercase hexadecimal digits.
 fn lower_hex(name: &[u8], length: usize) -> bool {
     name.len() == length
         && name
@@ -301,8 +235,8 @@ fn retention_directory(root: &File, name: &str) -> Result<File, NetworkCaptureSt
         RESOLVE,
     )
     .and_then(|directory| {
-        // The umask may strip bits from a new directory; restore exactly 0700
-        // (ADR-069 R11 Amendment 1 §5.4). An existing one is only checked.
+        // The umask may strip bits from a new directory; restore 0700.
+        // An existing one is only checked.
         if created {
             fchmod(&directory, Mode::RWXU).map(|()| directory)
         } else {
@@ -337,7 +271,6 @@ fn retain(
                 .or_else(|errno| (errno == Errno::EXIST).then_some(()).ok_or(errno))
                 .map_err(io::Error::from)
             });
-            // After a successful rename this name no longer exists.
             unlinkat(directory, temporary.as_str(), AtFlags::empty()).ok();
             published.and_then(|()| directory.sync_all())
         })
@@ -365,7 +298,6 @@ fn write_new(directory: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
     .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
 }
 
-/// Read at most one byte more than `maximum`, so an overlong record is visible.
 fn read_bounded(directory: &File, name: &str, maximum: u64) -> io::Result<Vec<u8>> {
     openat2(
         directory,
