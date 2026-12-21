@@ -8,8 +8,8 @@ use pos_core::{
     Plugin,
 };
 use pos_plugin_society::{
-    area_a_signal_value, decode_signal, SocietyArea, SocietyAreaDriver, SocietyAreaPlugin,
-    SocietyDimension, SocietySignal, AREA_A_ADVERSARIAL_INTERVENTION_DIGEST,
+    area_a_signal_value, decode_signal, draft_signal, SocietyArea, SocietyAreaDriver,
+    SocietyAreaPlugin, SocietyDimension, SocietySignal, AREA_A_ADVERSARIAL_INTERVENTION_DIGEST,
     AREA_A_ADVERSARIAL_VALUE, AREA_A_INTERVENTION_FIELD, AREA_A_INTERVENTION_SCHEMA_ID,
     AREA_A_MODERATE_INTERVENTION_DIGEST, AREA_A_MODERATE_VALUE, AREA_B_REACTION_VALUE,
     AREA_C_REACTION_VALUE, EVENT_TYPE_SIGNAL_AREA_A, EVENT_TYPE_SIGNAL_AREA_B,
@@ -44,6 +44,20 @@ fn event(event_type: &str, seq: u64) -> Event {
     }
 }
 
+fn signal_event(event_type: &str, seq: u64, value: f64) -> Event {
+    let signal = expected_signal(SocietyDimension::Polarization, value);
+    let mut triggered = event(event_type, seq);
+    triggered.payload = draft_signal(entity(), &signal).payload;
+    triggered
+}
+
+fn emitted_event(output: &StepOutput, seq: u64) -> Event {
+    let draft = &only_output(output).draft;
+    let mut emitted = event(draft.event_type.as_str(), seq);
+    emitted.payload = draft.payload.clone();
+    emitted
+}
+
 fn step(area: SocietyArea, events: &[Event]) -> TestResult<StepOutput> {
     let mut driver = SocietyAreaDriver::new(area, entity());
     Ok(driver.step(TimelineId::new(), ObservationView::from_events(events))?)
@@ -57,6 +71,15 @@ fn only_output(output: &StepOutput) -> &DeclaredOutputV1 {
 
 fn signal_of(draft: &EventDraft) -> TestResult<SocietySignal> {
     Ok(decode_signal(draft.payload.as_slice())?)
+}
+
+fn assert_signal(draft: &EventDraft, dimension: SocietyDimension, value: f64) -> TestResult {
+    let signal = signal_of(draft)?;
+    assert_eq!(signal.dimension, dimension);
+    assert_eq!(signal.value.to_bits(), value.to_bits());
+    assert_eq!(signal.subject, None);
+    assert_eq!(signal.object, None);
+    Ok(())
 }
 
 const fn expected_signal(dimension: SocietyDimension, value: f64) -> SocietySignal {
@@ -165,15 +188,16 @@ fn drivers_keep_the_default_cadence_and_need_no_verified_prefix() {
 
 #[test]
 fn area_a_table_maps_known_digests_and_ignores_unknown_ones() {
+    let bits = |digest| area_a_signal_value(digest).map(f64::to_bits);
     assert_eq!(
-        area_a_signal_value(AREA_A_MODERATE_INTERVENTION_DIGEST),
-        Some(0.25)
+        bits(AREA_A_MODERATE_INTERVENTION_DIGEST),
+        Some(0.25_f64.to_bits())
     );
     assert_eq!(
-        area_a_signal_value(AREA_A_ADVERSARIAL_INTERVENTION_DIGEST),
-        Some(0.75)
+        bits(AREA_A_ADVERSARIAL_INTERVENTION_DIGEST),
+        Some(0.75_f64.to_bits())
     );
-    assert_eq!(area_a_signal_value(Hash::from_bytes([0xA3; 32])), None);
+    assert_eq!(bits(Hash::from_bytes([0xA3; 32])), None);
     assert_eq!(
         AREA_A_MODERATE_INTERVENTION_DIGEST,
         Hash::from_bytes([0xA1; 32])
@@ -182,10 +206,10 @@ fn area_a_table_maps_known_digests_and_ignores_unknown_ones() {
         AREA_A_ADVERSARIAL_INTERVENTION_DIGEST,
         Hash::from_bytes([0xA2; 32])
     );
-    assert_eq!(Some(AREA_A_MODERATE_VALUE), Some(0.25));
-    assert_eq!(Some(AREA_A_ADVERSARIAL_VALUE), Some(0.75));
-    assert_eq!(Some(AREA_B_REACTION_VALUE), Some(0.5));
-    assert_eq!(Some(AREA_C_REACTION_VALUE), Some(0.75));
+    assert_eq!(AREA_A_MODERATE_VALUE.to_bits(), 0.25_f64.to_bits());
+    assert_eq!(AREA_A_ADVERSARIAL_VALUE.to_bits(), 0.75_f64.to_bits());
+    assert_eq!(AREA_B_REACTION_VALUE.to_bits(), 0.5_f64.to_bits());
+    assert_eq!(AREA_C_REACTION_VALUE.to_bits(), 0.75_f64.to_bits());
 }
 
 #[test]
@@ -197,10 +221,7 @@ fn area_a_without_an_intervention_emits_a_zero_trust_signal() -> TestResult {
     let output = step(SocietyArea::A, &events)?;
     let only = only_output(&output);
     assert_eq!(only.draft.event_type.as_str(), "society.signal.area_a");
-    assert_eq!(
-        signal_of(&only.draft)?,
-        expected_signal(SocietyDimension::Trust, 0.0)
-    );
+    assert_signal(&only.draft, SocietyDimension::Trust, 0.0)?;
     assert_eq!(only.direct_inputs, Vec::new());
     Ok(())
 }
@@ -214,23 +235,17 @@ fn area_b_reacts_only_to_area_a_events() -> TestResult {
     let output = step(SocietyArea::B, &calm)?;
     let only = only_output(&output);
     assert_eq!(only.draft.event_type.as_str(), "society.signal.area_b");
-    assert_eq!(
-        signal_of(&only.draft)?,
-        expected_signal(SocietyDimension::Opinion, 0.0)
-    );
+    assert_signal(&only.draft, SocietyDimension::Opinion, 0.0)?;
     assert_eq!(only.direct_inputs, Vec::new());
 
     let triggered = [
-        event(EVENT_TYPE_SIGNAL_AREA_A, 3),
-        event(EVENT_TYPE_SIGNAL_AREA_C, 4),
-        event(EVENT_TYPE_SIGNAL_AREA_A, 5),
+        signal_event(EVENT_TYPE_SIGNAL_AREA_A, 3, 0.5),
+        signal_event(EVENT_TYPE_SIGNAL_AREA_C, 4, 0.9),
+        signal_event(EVENT_TYPE_SIGNAL_AREA_A, 5, 0.25),
     ];
     let output = step(SocietyArea::B, &triggered)?;
     let only = only_output(&output);
-    assert_eq!(
-        signal_of(&only.draft)?,
-        expected_signal(SocietyDimension::Opinion, 0.5)
-    );
+    assert_signal(&only.draft, SocietyDimension::Opinion, 0.125)?;
     assert_eq!(only.direct_inputs, committed(&[3, 5]));
     Ok(())
 }
@@ -244,29 +259,80 @@ fn area_c_reacts_only_to_area_b_events() -> TestResult {
     let output = step(SocietyArea::C, &calm)?;
     let only = only_output(&output);
     assert_eq!(only.draft.event_type.as_str(), "society.signal.area_c");
-    assert_eq!(
-        signal_of(&only.draft)?,
-        expected_signal(SocietyDimension::Economy, 0.0)
-    );
+    assert_signal(&only.draft, SocietyDimension::Economy, 0.0)?;
     assert_eq!(only.direct_inputs, Vec::new());
 
     let triggered = [
-        event(EVENT_TYPE_SIGNAL_AREA_A, 3),
-        event(EVENT_TYPE_SIGNAL_AREA_B, 4),
+        signal_event(EVENT_TYPE_SIGNAL_AREA_A, 3, 0.9),
+        signal_event(EVENT_TYPE_SIGNAL_AREA_B, 4, 0.5),
+        signal_event(EVENT_TYPE_SIGNAL_AREA_B, 6, 0.25),
     ];
     let output = step(SocietyArea::C, &triggered)?;
     let only = only_output(&output);
-    assert_eq!(
-        signal_of(&only.draft)?,
-        expected_signal(SocietyDimension::Economy, 0.75)
-    );
-    assert_eq!(only.direct_inputs, committed(&[4]));
+    assert_signal(&only.draft, SocietyDimension::Economy, 0.1875)?;
+    assert_eq!(only.direct_inputs, committed(&[4, 6]));
+    Ok(())
+}
+
+#[test]
+fn a_zero_valued_trigger_makes_the_reaction_zero() -> TestResult {
+    let a_event = [signal_event(EVENT_TYPE_SIGNAL_AREA_A, 1, 0.0)];
+    let output = step(SocietyArea::B, &a_event)?;
+    assert_signal(&only_output(&output).draft, SocietyDimension::Opinion, 0.0)?;
+    assert_eq!(only_output(&output).direct_inputs, committed(&[1]));
+    let b_event = [signal_event(EVENT_TYPE_SIGNAL_AREA_B, 2, 0.0)];
+    let output = step(SocietyArea::C, &b_event)?;
+    assert_signal(&only_output(&output).draft, SocietyDimension::Economy, 0.0)?;
+    assert_eq!(only_output(&output).direct_inputs, committed(&[2]));
+    Ok(())
+}
+
+#[test]
+fn a_trigger_that_does_not_decode_or_is_not_finite_is_unusable() -> TestResult {
+    let events = [
+        signal_event(EVENT_TYPE_SIGNAL_AREA_A, 1, 0.5),
+        event(EVENT_TYPE_SIGNAL_AREA_A, 2),
+        signal_event(EVENT_TYPE_SIGNAL_AREA_A, 3, f64::NAN),
+        signal_event(EVENT_TYPE_SIGNAL_AREA_A, 4, f64::INFINITY),
+    ];
+    let output = step(SocietyArea::B, &events)?;
+    let only = only_output(&output);
+    assert_signal(&only.draft, SocietyDimension::Opinion, 0.25)?;
+    assert_eq!(only.direct_inputs, committed(&[1]));
+
+    let output = step(SocietyArea::B, &events[1..])?;
+    let only = only_output(&output);
+    assert_signal(&only.draft, SocietyDimension::Opinion, 0.0)?;
+    assert_eq!(only.direct_inputs, Vec::new());
+    Ok(())
+}
+
+fn chain(a_value: f64) -> TestResult<[StepOutput; 2]> {
+    let from_a = [signal_event(EVENT_TYPE_SIGNAL_AREA_A, 1, a_value)];
+    let b = step(SocietyArea::B, &from_a)?;
+    let from_b = [emitted_event(&b, 2)];
+    let c = step(SocietyArea::C, &from_b)?;
+    Ok([b, c])
+}
+
+#[test]
+fn the_cascade_scales_through_b_and_c_for_each_area_a_value() -> TestResult {
+    let rows = [
+        (0.0, 0.0, 0.0),
+        (0.25, 0.125, 0.09375),
+        (0.75, 0.375, 0.28125),
+    ];
+    for (a_value, b_value, c_value) in rows {
+        let [b, c] = chain(a_value)?;
+        assert_signal(&only_output(&b).draft, SocietyDimension::Opinion, b_value)?;
+        assert_signal(&only_output(&c).draft, SocietyDimension::Economy, c_value)?;
+    }
     Ok(())
 }
 
 #[test]
 fn a_driver_step_is_deterministic_and_targets_its_entity() -> TestResult {
-    let events = [event(EVENT_TYPE_SIGNAL_AREA_A, 7)];
+    let events = [signal_event(EVENT_TYPE_SIGNAL_AREA_A, 7, 0.5)];
     let target = entity();
     let run = || -> TestResult<StepOutput> {
         let mut driver = SocietyAreaDriver::new(SocietyArea::B, target);
@@ -336,28 +402,46 @@ mod registry {
         Ok((store, root))
     }
 
-    fn fork_step(interventions: &[InterventionV1]) -> TestResult<Vec<StepOutput>> {
-        let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
-        let (mut store, root) = seeded_store(&gate)?;
-        let mut registry = area_registry(&gate)?;
+    fn restore_at_head(
+        registry: &mut PluginRegistry,
+        store: &MemoryStore,
+        root: TimelineId,
+    ) -> TestResult<(Seq, Vec<Event>)> {
         let cut = store.logical_head(root)?;
         let events = store.read(root, SeqRange::bounded(Seq::from_u64(1), cut))?;
         registry.restore_driver_state(&[TimelineHistorySegment::new(root, cut)], &events)?;
+        Ok((cut, events))
+    }
+
+    fn fork_and_step(
+        registry: &mut PluginRegistry,
+        store: &mut MemoryStore,
+        root: TimelineId,
+        interventions: &[InterventionV1],
+    ) -> TestResult<Vec<StepOutput>> {
+        let (cut, events) = restore_at_head(registry, store, root)?;
         let fork = registry
-            .fork_restored_timeline(&mut store, root, cut, "fork")?
+            .fork_restored_timeline(store, root, cut, "fork")?
             .id();
-        let ancestry = fork_ancestry(&store, fork)?;
+        let ancestry = fork_ancestry(&*store, fork)?;
         let steps = registry.step_fork_drivers(fork, &ancestry, cut, &events, interventions)?;
         Ok(steps.into_iter().map(|step| step.output).collect())
     }
 
-    fn area_a_signal(interventions: &[InterventionV1]) -> TestResult<(f64, Vec<DirectInputRefV1>)> {
+    fn fork_step(interventions: &[InterventionV1]) -> TestResult<Vec<StepOutput>> {
+        let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+        let (mut store, root) = seeded_store(&gate)?;
+        let mut registry = area_registry(&gate)?;
+        fork_and_step(&mut registry, &mut store, root, interventions)
+    }
+
+    fn area_a_signal(interventions: &[InterventionV1]) -> TestResult<(u64, Vec<DirectInputRefV1>)> {
         let outputs = fork_step(interventions)?;
         assert_eq!(outputs.len(), 3);
         let only = only_output(&outputs[0]);
         let signal = signal_of(&only.draft)?;
         assert_eq!(signal.dimension, SocietyDimension::Trust);
-        Ok((signal.value, only.direct_inputs.clone()))
+        Ok((signal.value.to_bits(), only.direct_inputs.clone()))
     }
 
     fn node(intervention: &InterventionV1) -> TestResult<DirectInputRefV1> {
@@ -379,7 +463,7 @@ mod registry {
         for (output, (event_type, dimension)) in outputs.iter().zip(expected) {
             let only = only_output(output);
             assert_eq!(only.draft.event_type.as_str(), event_type);
-            assert_eq!(signal_of(&only.draft)?, expected_signal(dimension, 0.0));
+            assert_signal(&only.draft, dimension, 0.0)?;
             assert_eq!(only.direct_inputs, Vec::new());
         }
         Ok(())
@@ -390,7 +474,7 @@ mod registry {
         let moderate = intervention(1, [0xA1; 32], 7001, "signal");
         assert_eq!(
             area_a_signal(std::slice::from_ref(&moderate))?,
-            (0.25, vec![node(&moderate)?])
+            (0.25_f64.to_bits(), vec![node(&moderate)?])
         );
         Ok(())
     }
@@ -400,7 +484,7 @@ mod registry {
         let adversarial = intervention(2, [0xA2; 32], 7001, "signal");
         assert_eq!(
             area_a_signal(std::slice::from_ref(&adversarial))?,
-            (0.75, vec![node(&adversarial)?])
+            (0.75_f64.to_bits(), vec![node(&adversarial)?])
         );
         Ok(())
     }
@@ -408,7 +492,7 @@ mod registry {
     #[test]
     fn area_a_does_not_react_to_an_unknown_digest() -> TestResult {
         let unknown = intervention(3, [0xA3; 32], 7001, "signal");
-        assert_eq!(area_a_signal(&[unknown])?, (0.0, Vec::new()));
+        assert_eq!(area_a_signal(&[unknown])?, (0.0_f64.to_bits(), Vec::new()));
         Ok(())
     }
 
@@ -418,7 +502,7 @@ mod registry {
         let other_schema = intervention(5, [0xA1; 32], 7002, "signal");
         assert_eq!(
             area_a_signal(&[other_field, other_schema])?,
-            (0.0, Vec::new())
+            (0.0_f64.to_bits(), Vec::new())
         );
         Ok(())
     }
@@ -430,7 +514,7 @@ mod registry {
         let last = intervention(8, [0xA1; 32], 7001, "signal");
         assert_eq!(
             area_a_signal(&[first.clone(), skipped, last.clone()])?,
-            (0.25, vec![node(&first)?, node(&last)?])
+            (0.25_f64.to_bits(), vec![node(&first)?, node(&last)?])
         );
         Ok(())
     }

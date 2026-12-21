@@ -1,4 +1,5 @@
 use pos_core::{
+    clock::Seq,
     crypto::Hash,
     event::{Event, Kind},
     ids::{EntityId, PluginId, TimelineId},
@@ -9,7 +10,7 @@ use pos_runtime::{
     DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, RuntimeError, StepOutput,
 };
 
-use crate::{draft_signal_of_type, SocietyDimension, SocietySignal};
+use crate::{decode_signal, draft_signal_of_type, SocietyDimension, SocietySignal};
 
 /// Event type owned by area A.
 pub const EVENT_TYPE_SIGNAL_AREA_A: &str = "society.signal.area_a";
@@ -27,9 +28,13 @@ pub const AREA_A_INTERVENTION_SCHEMA_ID: u32 = 7001;
 pub const AREA_A_INTERVENTION_FIELD: &str = "signal";
 
 /// Value digest of the moderate Intervention that area A recognises.
+///
+/// The scenario builder must use exactly this digest.
 pub const AREA_A_MODERATE_INTERVENTION_DIGEST: Hash = Hash::from_bytes([0xA1; 32]);
 
 /// Value digest of the adversarial Intervention that area A recognises.
+///
+/// The scenario builder must use exactly this digest.
 pub const AREA_A_ADVERSARIAL_INTERVENTION_DIGEST: Hash = Hash::from_bytes([0xA2; 32]);
 
 /// Signal value area A emits for the moderate Intervention.
@@ -38,10 +43,10 @@ pub const AREA_A_MODERATE_VALUE: f64 = 0.25;
 /// Signal value area A emits for the adversarial Intervention.
 pub const AREA_A_ADVERSARIAL_VALUE: f64 = 0.75;
 
-/// Signal value area B emits when it observes an area A Event.
+/// Factor area B applies to the value of the last area A Event it observes.
 pub const AREA_B_REACTION_VALUE: f64 = 0.5;
 
-/// Signal value area C emits when it observes an area B Event.
+/// Factor area C applies to the value of the last area B Event it observes.
 pub const AREA_C_REACTION_VALUE: f64 = 0.75;
 
 const AREA_A_TABLE: [(Hash, f64); 2] = [
@@ -119,7 +124,7 @@ impl SocietyArea {
         }
     }
 
-    /// Area whose Events trigger this area and the value it then emits.
+    /// Area whose Events trigger this area and the factor it applies to their value.
     #[must_use]
     pub const fn reaction(self) -> Option<(Self, f64)> {
         match self {
@@ -193,21 +198,30 @@ impl SocietyAreaDriver {
     }
 }
 
-fn event_reaction(
-    trigger: SocietyArea,
-    reaction_value: f64,
-    events: &[Event],
-) -> (f64, Vec<DirectInputRefV1>) {
-    let inputs: Vec<DirectInputRefV1> = events
+fn usable_triggers(trigger: SocietyArea, events: &[Event]) -> Vec<(Seq, f64)> {
+    events
         .iter()
         .filter(|event| event.event_type.as_str() == trigger.event_type())
-        .map(|event| DirectInputRefV1::CommittedEvent { seq: event.seq })
+        .filter_map(|event| {
+            decode_signal(event.payload.as_slice())
+                .ok()
+                .filter(|signal| signal.value.is_finite())
+                .map(|signal| (event.seq, signal.value))
+        })
+        .collect()
+}
+
+fn event_reaction(
+    trigger: SocietyArea,
+    factor: f64,
+    events: &[Event],
+) -> (f64, Vec<DirectInputRefV1>) {
+    let usable = usable_triggers(trigger, events);
+    let value = usable.last().map_or(0.0, |(_, value)| factor * value);
+    let inputs = usable
+        .iter()
+        .map(|(seq, _)| DirectInputRefV1::CommittedEvent { seq: *seq })
         .collect();
-    let value = if inputs.is_empty() {
-        0.0
-    } else {
-        reaction_value
-    };
     (value, inputs)
 }
 
