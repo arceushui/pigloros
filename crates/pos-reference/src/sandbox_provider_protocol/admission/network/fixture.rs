@@ -1,12 +1,3 @@
-//! Fixture-only Local admission for provider tests in other crates.
-//!
-//! The authenticated selector chain that normally yields a
-//! [`LocalNetworkAdmission`] cannot be assembled outside this crate's own
-//! tests, yet provider composition tests need one to bind to an attempt. This
-//! module builds it directly from the fields a provider binds against. The
-//! fixture signs and authenticates nothing, so it is compiled only for tests
-//! and the `test-support` feature, which never reaches a deployable graph.
-
 use ciborium::value::Value;
 
 use super::{AuthenticatedAdmissionGrant, LocalNetworkAdmission, NetworkProxyLimits};
@@ -30,8 +21,6 @@ fn content_digest(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
 }
 
 impl NetworkExchangePlan {
-    /// A sealed NXP1 plan for one exact request and response, for tests only.
-    ///
     /// # Errors
     /// Returns a protocol error if the plan digest cannot be encoded.
     pub fn fixture(
@@ -72,8 +61,6 @@ impl NetworkExchangePlan {
 }
 
 impl AdmissionAuthority {
-    /// An authority block of thirteen distinct filler digests, `[1; 32]` to
-    /// `[13; 32]` in field order, for tests only.
     #[must_use]
     pub const fn fixture() -> Self {
         Self {
@@ -95,12 +82,6 @@ impl AdmissionAuthority {
 }
 
 impl LocalNetworkAdmission {
-    /// A Local admission over `exchanges` and `limits` bound to a grant that
-    /// names `attempt_id`, `authority` and the three epochs (trust,
-    /// revocation, policy), for tests only.
-    ///
-    /// Nothing is authenticated: the grant carries filler digests and a zero
-    /// signature, and no plan is checked against an endpoint.
     #[must_use]
     pub fn fixture(
         attempt_id: [u8; 16],
@@ -137,15 +118,12 @@ impl LocalNetworkAdmission {
 }
 
 impl LocalNetworkAdmission {
-    /// The same fixture admission for another request, for tests only.
     #[must_use]
     pub const fn with_request_id(mut self, request_id: [u8; 16]) -> Self {
         self.grant.0.request_id = request_id;
         self
     }
 
-    /// The same fixture admission expecting another launch policy digest, for
-    /// tests only.
     #[must_use]
     pub const fn with_expected_launch_policy_digest(mut self, digest: [u8; 32]) -> Self {
         self.grant.0.expected_launch_policy_digest = digest;
