@@ -1,13 +1,3 @@
-//! KOE1 `network-readback`: the canonical Local network readback of
-//! ADR-069 R14 §3.1, and the R14 §3.5 rule 4 checks.
-//!
-//! The record alone decides the types, bounds and order, that the attempt
-//! namespace is neither the unit's nor the provider's network namespace, the
-//! veth cross-links, and that the link names and addresses are one slot's.
-//! The routes, the chains and the egress lists follow the planned endpoints,
-//! which only a verifier holding AGR1, its plans and LPS1 knows
-//! ([`LocalNetworkReadback::planned`]).
-
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::RangeInclusive;
@@ -22,26 +12,19 @@ use crate::sandbox_provider_protocol::codec::{
 };
 use crate::sandbox_provider_protocol::SandboxProviderProtocolError;
 
-/// The largest `NETNSA_NSID` and interface index: both are positive `s32`.
 const MAX_KERNEL_ID: u32 = 2_147_483_647;
 const MAX_CHAIN_NAME_BYTES: usize = 64;
-/// The prefix of every slot link name, before `n` or `h` and the slot.
 const LINK_PREFIX: &str = "piglor-";
 const INNER_LINK_PREFIX: &str = "piglor-n";
 const HOST_LINK_PREFIX: &str = "piglor-h";
 const IPV4_SLOT_LENGTH: u8 = 30;
 const IPV6_SLOT_LENGTH: u8 = 127;
-/// The solicited-node multicast range the namespace sends neighbour
-/// discovery to: `ff02::1:ff00:0/104`.
 const SOLICITED_NODE: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 1, 0xff00, 0);
 const SOLICITED_NODE_LENGTH: u8 = 104;
 
-/// An address with its prefix length, in network byte order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ReadbackPrefix {
-    /// The address.
     pub address: IpAddr,
-    /// The prefix length, at most the address width.
     pub length: u8,
 }
 
@@ -65,18 +48,11 @@ impl ReadbackPrefix {
     }
 }
 
-/// One end of the attempt's veth pair.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadbackVethEnd {
-    /// Its interface index.
     pub index: u32,
-    /// Its name, `piglor-n<slot>` inside the namespace or `piglor-h<slot>`
-    /// in the host namespace.
     pub name: String,
-    /// The other end's interface index.
     pub peer_index: u32,
-    /// The NSID, as this end's namespace names it, of the other end's
-    /// namespace.
     pub peer_netnsid: u32,
 }
 
@@ -101,12 +77,9 @@ impl ReadbackVethEnd {
     }
 }
 
-/// One main-table route of the attempt namespace.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ReadbackRoute {
-    /// The destination.
     pub destination: ReadbackPrefix,
-    /// The next hop; `None` for a connected route.
     pub gateway: Option<IpAddr>,
 }
 
@@ -127,42 +100,29 @@ impl ReadbackRoute {
     }
 }
 
-/// The netfilter hook of a base chain.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum ReadbackFirewallHook {
-    /// 0: packets addressed to the namespace.
     Input = 0,
-    /// 1: packets routed through the namespace.
     Forward = 1,
-    /// 2: packets the namespace sends.
     Output = 2,
 }
 
-/// The policy of a base chain.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum ReadbackFirewallPolicy {
-    /// 0: accept a packet no rule decides.
     Accept = 0,
-    /// 1: drop a packet no rule decides.
     Drop = 1,
 }
 
-/// The hook, priority and policy of a base chain.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ReadbackFirewallBase {
-    /// Where the chain is attached.
     pub hook: ReadbackFirewallHook,
-    /// Its priority at that hook.
     pub priority: i32,
-    /// Its policy.
     pub policy: ReadbackFirewallPolicy,
 }
 
 impl ReadbackFirewallBase {
-    /// A priority 0 base chain that drops what no rule accepts, as every
-    /// attempt-namespace chain is.
     const fn dropping(hook: ReadbackFirewallHook) -> Self {
         Self {
             hook,
@@ -191,22 +151,11 @@ impl ReadbackFirewallBase {
     }
 }
 
-/// One rule of the attempt namespace's firewall: kinds 0 to 3, the
-/// provider's `FirewallRule` variants in declaration order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ReadbackFirewallRule {
-    /// 0: accept return traffic of a connection the namespace opened.
     AcceptEstablished,
-    /// 1: accept neighbour discovery arriving on the veth.
     AcceptNeighbourDiscovery,
-    /// 2: send neighbour discovery only to `destination/length`.
-    SendNeighbourDiscovery {
-        /// The destination network.
-        destination: Ipv6Addr,
-        /// Its prefix length, at most 128.
-        length: u8,
-    },
-    /// 3: accept TCP to exactly this endpoint.
+    SendNeighbourDiscovery { destination: Ipv6Addr, length: u8 },
     AcceptTcp(SocketAddr),
 }
 
@@ -249,15 +198,10 @@ impl ReadbackFirewallRule {
     }
 }
 
-/// One nftables chain of the attempt namespace.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ReadbackFirewallChain {
-    /// The chain name, 1 to 64 bytes.
     pub name: String,
-    /// The hook, priority and policy of a base chain; `None` for a regular
-    /// chain.
     pub base: Option<ReadbackFirewallBase>,
-    /// The rules, in kernel evaluation order.
     pub rules: Vec<ReadbackFirewallRule>,
 }
 
@@ -286,7 +230,6 @@ impl ReadbackFirewallChain {
         })
     }
 
-    /// A priority 0 dropping base chain named `name` at `hook`.
     fn dropping(name: &str, hook: ReadbackFirewallHook, rules: Vec<ReadbackFirewallRule>) -> Self {
         Self {
             name: name.to_owned(),
@@ -296,44 +239,23 @@ impl ReadbackFirewallChain {
     }
 }
 
-/// KOE1 `network-readback`: the canonical readback of a Local attempt's
-/// provider-side network namespace and of its slice of the host table
-/// (ADR-069 R14 §3.1).
-///
-/// The address, route, chain and egress lists are sorted and unique in
-/// canonical encoding order; each chain's rules keep kernel evaluation
-/// order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalNetworkReadback {
-    /// The nsfs identity of the attempt namespace.
     pub namespace: NamespaceIdentity,
-    /// The host's NSID for the attempt namespace.
     pub namespace_netnsid: u32,
-    /// The attempt namespace's NSID for the host.
     pub host_netnsid: u32,
-    /// The attempt namespace's loopback interface index.
     pub loopback_index: u32,
-    /// The veth end inside the attempt namespace.
     pub inner: ReadbackVethEnd,
-    /// The veth end in the host namespace.
     pub host: ReadbackVethEnd,
-    /// The inner end's IPv4 and IPv6 addresses.
     pub inner_addresses: Vec<ReadbackPrefix>,
-    /// The host end's IPv4 and IPv6 addresses.
     pub host_addresses: Vec<ReadbackPrefix>,
-    /// The attempt namespace's main-table routes.
     pub routes: Vec<ReadbackRoute>,
-    /// The attempt namespace's `NFTA_GEN_ID`.
     pub firewall_generation: u32,
-    /// The attempt namespace's three base chains.
     pub chains: Vec<ReadbackFirewallChain>,
-    /// The endpoints this attempt's host-table chain accepts.
     pub egress_allowed: Vec<SocketAddr>,
-    /// The endpoints this attempt's host-table postrouting masquerades.
     pub egress_masqueraded: Vec<SocketAddr>,
 }
 
-/// One slot's IPv4 network `N` and IPv6 network `M`.
 #[derive(Clone, Copy)]
 struct Slot {
     ipv4: Ipv4Addr,
@@ -341,7 +263,6 @@ struct Slot {
 }
 
 impl Slot {
-    /// The address `offset` above the IPv4 network, as a `/30` prefix.
     fn ipv4(self, offset: u32) -> ReadbackPrefix {
         ReadbackPrefix::new(
             IpAddr::V4(Ipv4Addr::from(u32::from(self.ipv4).wrapping_add(offset))),
@@ -349,7 +270,6 @@ impl Slot {
         )
     }
 
-    /// The address `offset` above the IPv6 network, as a `/127` prefix.
     fn ipv6(self, offset: u128) -> ReadbackPrefix {
         ReadbackPrefix::new(
             IpAddr::V6(Ipv6Addr::from(u128::from(self.ipv6).wrapping_add(offset))),
@@ -357,8 +277,6 @@ impl Slot {
         )
     }
 
-    /// A 4-aligned IPv4 network in one RFC 1918 block and a 2-aligned IPv6
-    /// network in `fc00::/7`.
     fn allocatable(self) -> bool {
         u32::from(self.ipv4) % 4 == 0
             && self.ipv4.is_private()
@@ -368,9 +286,6 @@ impl Slot {
 }
 
 impl LocalNetworkReadback {
-    /// The readback with every list in canonical encoding order (R9 §4.1
-    /// bytewise order, so text is length-first): the order the decoder
-    /// requires. Each chain's rules keep kernel evaluation order.
     #[must_use]
     pub fn canonicalized(mut self) -> Self {
         // A value that cannot be encoded sorts first; the decoder then
@@ -410,8 +325,6 @@ impl LocalNetworkReadback {
         ])
     }
 
-    /// Decode, and apply the rule 4 checks the record alone decides
-    /// against the unit's and the provider's network namespaces.
     pub(super) fn decode(
         value: &Value,
         unit_network: NamespaceIdentity,
@@ -444,7 +357,6 @@ impl LocalNetworkReadback {
         Ok(readback)
     }
 
-    /// Each veth end names the other and the other's namespace.
     const fn cross_linked(&self) -> bool {
         self.inner.peer_index == self.host.index
             && self.host.peer_index == self.inner.index
@@ -452,7 +364,6 @@ impl LocalNetworkReadback {
             && self.host.peer_netnsid == self.namespace_netnsid
     }
 
-    /// The links are `piglor-n<k>` and `piglor-h<k>` for one `k`.
     fn slot_named(&self) -> bool {
         self.inner
             .name
@@ -460,9 +371,6 @@ impl LocalNetworkReadback {
             .is_some_and(|slot| self.host.name.strip_prefix(HOST_LINK_PREFIX) == Some(slot))
     }
 
-    /// The slot the host end's addresses name, when they and the inner
-    /// end's addresses are exactly one allocatable slot's: host `N+1/30`
-    /// and `M/127`, inner `N+2/30` and `M+1/127`.
     fn slot(&self) -> Option<Slot> {
         let [ReadbackPrefix {
             address: IpAddr::V4(host_ipv4),
@@ -481,15 +389,6 @@ impl LocalNetworkReadback {
         (slot.allocatable() && self.inner_addresses == [slot.ipv4(2), slot.ipv6(1)]).then_some(slot)
     }
 
-    /// The rule 4 checks that follow the planned endpoints: the endpoints
-    /// of the LPS1 `network-capability` records the AGR1-bound plans name,
-    /// in any order. IPv4-mapped addresses are mapped and duplicates
-    /// dropped.
-    ///
-    /// The routes are the two connected routes and one host route per
-    /// endpoint; the chains are exactly `input`, `forward` and `output`,
-    /// whose rules end with one TCP accept per endpoint in endpoint order;
-    /// and both egress lists are the IPv4 endpoints.
     pub(in crate::sandbox_provider_protocol::evidence) fn planned(
         &self,
         endpoints: &[SocketAddr],
@@ -514,8 +413,6 @@ impl LocalNetworkReadback {
     }
 }
 
-/// The two connected routes, and a host route per endpoint via the host
-/// end: `/32` via `N+1`, or `/128` via `M`.
 fn routes(slot: Slot, endpoints: &BTreeSet<SocketAddr>) -> BTreeSet<ReadbackRoute> {
     let connected = [slot.ipv4(0), slot.ipv6(0)].map(|destination| ReadbackRoute {
         destination,
@@ -534,9 +431,6 @@ fn routes(slot: Slot, endpoints: &BTreeSet<SocketAddr>) -> BTreeSet<ReadbackRout
     connected.into_iter().chain(hosts).collect()
 }
 
-/// `input` accepts return traffic and neighbour discovery, `forward`
-/// accepts nothing, and `output` sends neighbour discovery and opens TCP to
-/// each endpoint, all priority 0 and dropping.
 fn chains(slot: Slot, endpoints: &BTreeSet<SocketAddr>) -> [ReadbackFirewallChain; 3] {
     let neighbour = |destination, length| ReadbackFirewallRule::SendNeighbourDiscovery {
         destination,
@@ -568,7 +462,6 @@ fn chains(slot: Slot, endpoints: &BTreeSet<SocketAddr>) -> [ReadbackFirewallChai
     ]
 }
 
-/// An array whose length is within `count`.
 fn items(value: &Value, count: RangeInclusive<usize>) -> Result<&[Value]> {
     let Value::Array(items) = value else {
         return Err(SandboxProviderProtocolError::InvalidEncoding);
@@ -580,8 +473,6 @@ fn items(value: &Value, count: RangeInclusive<usize>) -> Result<&[Value]> {
     }
 }
 
-/// A list of `count` entries, each decoded, strictly increasing in
-/// canonical encoding order.
 fn sorted<T>(
     value: &Value,
     count: RangeInclusive<usize>,
@@ -596,7 +487,6 @@ fn list_value<T>(items: &[T], value: impl Fn(&T) -> Value) -> Value {
     Value::Array(items.iter().map(value).collect())
 }
 
-/// A four- or sixteen-byte address.
 fn ip_address(value: &Value) -> Result<IpAddr> {
     let bytes = byte_string(value)?;
     <[u8; 4]>::try_from(bytes)
@@ -635,7 +525,6 @@ fn endpoint_value(endpoint: SocketAddr) -> Value {
     ])
 }
 
-/// A small unsigned integer of at most `maximum`.
 fn u8_in(value: &Value, maximum: u8) -> Result<u8> {
     uint(value).and_then(|number| {
         u8::try_from(number)
@@ -645,7 +534,6 @@ fn u8_in(value: &Value, maximum: u8) -> Result<u8> {
     })
 }
 
-/// Any CBOR integer, signed or not.
 fn integer(value: &Value) -> Result<i128> {
     let Value::Integer(number) = value else {
         return Err(SandboxProviderProtocolError::InvalidEncoding);
@@ -653,8 +541,6 @@ fn integer(value: &Value) -> Result<i128> {
     Ok(i128::from(*number))
 }
 
-/// An assigned `NETNSA_NSID`, `0..=2147483647`; a negative one is out of
-/// bounds.
 fn netnsid(value: &Value) -> Result<u32> {
     integer(value).and_then(|number| {
         u32::try_from(number)
@@ -668,8 +554,6 @@ fn interface_index(value: &Value) -> Result<u32> {
     u32_in(value, 1..=MAX_KERNEL_ID)
 }
 
-/// `piglor-n<k>` or `piglor-h<k>`, where `k` is `0` or up to five digits
-/// without a leading zero.
 fn link_name(value: &Value) -> Result<String> {
     let name = text(value)?;
     let slot = name
