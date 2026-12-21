@@ -1,5 +1,3 @@
-//! Independent verification of the closed ADR-087 SIM1 CMS profile.
-
 mod certificates;
 mod envelope;
 
@@ -18,31 +16,22 @@ const SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.
 const RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 const RSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
 
-/// Bounded failures from independent SIM1 proof verification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SandboxImageProofError {
-    /// The proof or a certificate is not one complete canonical DER value.
     #[error("malformed image proof")]
     Malformed,
-    /// The CMS or certificate algorithm/profile is unsupported.
     #[error("unsupported image proof profile")]
     UnsupportedProfile,
-    /// No unique signer matches the authenticated SIM1 certificate pin.
     #[error("unauthorized image proof signer")]
     UnauthorizedSigner,
-    /// The detached signature or certificate self-signature is invalid.
     #[error("invalid image proof signature")]
     InvalidSignature,
-    /// The bounded certificate set cannot form the required valid path.
     #[error("invalid image proof certificate path")]
     InvalidPath,
-    /// Certificate validity is incoherent or excludes the supplied admission time.
     #[error("invalid image proof certificate time")]
     CertificateTime,
-    /// The image is not authorized by this provider's authenticated snapshots.
     #[error("image proof authority mismatch")]
     AuthorityMismatch,
-    /// The proof exceeds the accepted certificate resource limits.
     #[error("image proof resource limit")]
     ResourceLimit,
 }
