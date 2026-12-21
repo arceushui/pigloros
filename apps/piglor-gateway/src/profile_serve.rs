@@ -205,8 +205,9 @@ fn mode_and_principal(
     composition: GatewayServeCompositionV1,
 ) -> Result<(GatewayModeBindingV1, GatewayAuthorization), ProfileServeErrorV1> {
     let mode = bind_gateway_mode_v1(profile, composition, host)?;
-    let authorization =
-        load_host_local_principal(host, &mode)?.ok_or(ProfileServeErrorV1::NoLocalPrincipal)?;
+    let authorization = load_host_local_principal(host, &mode)
+        .map_err(ProfileServeErrorV1::LocalPrincipal)
+        .and_then(|loaded| loaded.ok_or(ProfileServeErrorV1::NoLocalPrincipal))?;
     Ok((mode, authorization))
 }
 
@@ -216,11 +217,20 @@ fn recovered_host(
     view: QualifiedHostStoreV1,
     inputs: ProfileServeInputsV1<'_>,
 ) -> Result<RecoveredHostV1, ProfileServeErrorV1> {
-    let mut host = ErasureExecutionHostV1::open_qualified_with_authority(
+    ErasureExecutionHostV1::open_qualified_with_authority(
         view,
         &ErasureCoordinatorCompositionV1::closed(),
         ErasureRecoveryLimitsV1::compiled_maximum(),
-    )?;
+    )
+    .map_err(ProfileServeErrorV1::Host)
+    .and_then(|host| checked_host(host, inputs))
+}
+
+/// Check the mode and Local Principal of `host`, closing it when either refuses.
+fn checked_host(
+    mut host: ErasureExecutionHostV1,
+    inputs: ProfileServeInputsV1<'_>,
+) -> Result<RecoveredHostV1, ProfileServeErrorV1> {
     match mode_and_principal(&mut host, inputs.profile, inputs.composition) {
         Ok((mode, authorization)) => Ok((host, mode, authorization)),
         Err(refused) => {
@@ -266,9 +276,10 @@ pub async fn start_owner_store_gateway(
         mode,
         startup,
     } = prepare_host(inputs)?;
-    let gateway = start_profile_gateway(host, startup, |authority| {
+    start_profile_gateway(host, startup, |authority| {
         Ok(PluginRegistry::new().with_consent_authority(authority))
     })
-    .await?;
-    Ok(ProfileServedV1 { gateway, mode })
+    .await
+    .map_err(ProfileServeErrorV1::Startup)
+    .map(|gateway| ProfileServedV1 { gateway, mode })
 }

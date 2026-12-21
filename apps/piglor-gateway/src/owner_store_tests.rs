@@ -245,6 +245,18 @@ async fn the_owner_store_serve_admits_its_principal_and_ends_with_a_clean_close(
     reopens(&store)
 }
 
+#[tokio::test]
+async fn a_taken_listen_address_ends_the_owner_store_serve_with_a_clean_close() -> TestResult {
+    let store = owner_store().await?;
+    let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let request = owner_store_request(&store, taken.local_addr()?);
+    let credentials = store.credentials.path().to_owned();
+    let refusal = serve_refusal(&request, Some(&credentials)).await?;
+    assert!(!refusal.is_empty());
+    drop(taken);
+    reopens(&store)
+}
+
 async fn serve_refusal(request: &ServeRequest, credentials: Option<&Path>) -> TestResult<String> {
     serve_request(
         request,
