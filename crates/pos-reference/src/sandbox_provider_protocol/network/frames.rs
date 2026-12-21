@@ -1,5 +1,3 @@
-//! Closed NXQ1/NXY1 framing. These values grant no connection authority.
-
 use std::io::{Read, Write};
 
 use ciborium::value::Value;
@@ -16,11 +14,6 @@ use crate::{
     },
 };
 
-/// A complete NXQ1 verified against one independently authorized NXP1 occurrence.
-///
-/// Fields are private so the verified bytes and their plan cannot diverge.
-/// This is a content check, not permission to connect: the provider's active
-/// attempt must independently bind the endpoint, FD 3 and effective limits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkExchangeRequest {
     plan: NetworkExchangePlan,
@@ -28,8 +21,6 @@ pub struct NetworkExchangeRequest {
 }
 
 impl NetworkExchangeRequest {
-    /// Prepare the exact adapter request for one planned occurrence.
-    ///
     /// # Errors
     /// Rejects invalid plans, unsupported retention, unequal request identity,
     /// or an NXQ1 that cannot fit the 16 MiB encoded control-document ceiling.
@@ -58,11 +49,6 @@ impl NetworkExchangeRequest {
         })
     }
 
-    /// Read exactly one bounded, four-byte-length-prefixed NXQ1.
-    ///
-    /// The session supplies its deadline-aware reader and next ordered plan.
-    /// Subsequent frames belong to subsequent calls; EOF is not an empty query.
-    ///
     /// # Errors
     /// Rejects incomplete/oversized framing, noncanonical CBOR, wrong direction,
     /// and any field or content that differs from the expected occurrence.
@@ -73,7 +59,6 @@ impl NetworkExchangeRequest {
         read_document(reader).and_then(|document| Self::from_document(&document, plan))
     }
 
-    /// Read the next NXQ1, or `None` at a clean EOF before any frame byte.
     pub(super) fn read_next(
         reader: &mut impl Read,
         plan: &NetworkExchangePlan,
@@ -98,25 +83,17 @@ impl NetworkExchangeRequest {
         })
     }
 
-    /// Write the exact NXQ1 frame to the host-service channel.
-    ///
     /// # Errors
     /// Rejects a writer that cannot accept the complete bounded frame.
     pub fn write_to(&self, writer: &mut impl Write) -> Result<(), SandboxProviderProtocolError> {
         write_document(writer, &self.document())
     }
 
-    /// Bytes verified before the provider may create its one destination socket.
     #[must_use]
     pub fn request_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// Validate a successful response and construct its closed Captured reply.
-    ///
-    /// The provider must durably store the response and returned NXT1 before
-    /// writing this reply. This method does not perform or attest persistence.
-    ///
     /// # Errors
     /// Rejects a zero attempt, response mismatch, or encoded-size breach.
     pub fn capture(
@@ -143,7 +120,6 @@ impl NetworkExchangeRequest {
         })
     }
 
-    /// A terminal failed exchange, with no response bytes or transcript evidence.
     #[must_use]
     pub const fn failed(&self, failure: NetworkExchangeFailure) -> NetworkExchangeReply {
         NetworkExchangeReply {
@@ -165,12 +141,9 @@ impl NetworkExchangeRequest {
     }
 }
 
-/// NXY1's two terminal failure statuses. Neither can become capture evidence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NetworkExchangeFailure {
-    /// The single remote exchange could not complete within its required bounds.
     RemoteUnavailable,
-    /// The complete response did not match the planned response identity.
     DigestMismatch,
 }
 
@@ -183,7 +156,6 @@ enum ReplyOutcome {
     Failed(NetworkExchangeFailure),
 }
 
-/// A closed NXY1 reply. Captured responses always retain their matching NXT1.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetworkExchangeReply {
     exchange_id: [u8; 16],
@@ -192,11 +164,6 @@ pub struct NetworkExchangeReply {
 }
 
 impl NetworkExchangeReply {
-    /// Read one NXY1 for the exact independently authorized attempt and plan.
-    ///
-    /// This validates capture identity but does not authenticate the peer or
-    /// attest storage durability. The provider lifecycle owns those checks.
-    ///
     /// # Errors
     /// Rejects framing/encoding errors, unknown status, inconsistent failure
     /// fields, or captured bytes/transcript digest that differ from the plan.
@@ -240,15 +207,12 @@ impl NetworkExchangeReply {
         })
     }
 
-    /// Write one exact, bounded NXY1 frame.
-    ///
     /// # Errors
     /// Rejects a writer that cannot accept the complete bounded frame.
     pub fn write_to(&self, writer: &mut impl Write) -> Result<(), SandboxProviderProtocolError> {
         write_document(writer, &self.document())
     }
 
-    /// Return validated capture bytes, or no bytes for either terminal failure.
     #[must_use]
     pub fn response_bytes(&self) -> Option<&[u8]> {
         match &self.outcome {
@@ -257,7 +221,6 @@ impl NetworkExchangeReply {
         }
     }
 
-    /// Return the exact transcript that must be persisted before Captured is sent.
     #[must_use]
     pub const fn transcript(&self) -> Option<&NetworkExchangeTranscript> {
         match &self.outcome {
@@ -266,7 +229,6 @@ impl NetworkExchangeReply {
         }
     }
 
-    /// Return the terminal failure, if this reply contains no capture.
     #[must_use]
     pub const fn failure(&self) -> Option<NetworkExchangeFailure> {
         match self.outcome {

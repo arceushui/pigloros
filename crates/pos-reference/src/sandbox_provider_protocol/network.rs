@@ -1,5 +1,3 @@
-//! ADR-069 captured network evidence and offline Replay validation.
-
 #[cfg(target_os = "linux")]
 mod capture_store;
 mod frames;
@@ -28,19 +26,12 @@ const REQUEST_DOMAIN: &[u8] = b"PiglorOS.NetworkRequestBytes.v1\0";
 const RESPONSE_DOMAIN: &[u8] = b"PiglorOS.NetworkResponseBytes.v1\0";
 const TRANSCRIPT_DOMAIN: &[u8] = b"PiglorOS.NetworkExchangeTranscript.v1\0";
 
-/// The single accepted NRP1 policy: retain captured response artifacts indefinitely.
-///
-/// This record identifies the policy. Durable storage must independently fulfill
-/// it; constructing the record neither persists nor authorizes access to bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NetworkRetentionPolicy {
-    /// NRP1 mode 0; no deletion or expiry is permitted by this version.
     RetainIndefinitely,
 }
 
 impl NetworkRetentionPolicy {
-    /// Decode the exact canonical NRP1 indefinite-retention record.
-    ///
     /// # Errors
     /// Rejects every different mode, encoding, version, shape, or digest.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, SandboxProviderProtocolError> {
@@ -55,8 +46,6 @@ impl NetworkRetentionPolicy {
             })
     }
 
-    /// Return the canonical NRP1 bytes for the one accepted policy.
-    ///
     /// # Errors
     /// Returns a protocol error if CBOR serialization fails.
     pub fn to_canonical_cbor(self) -> Result<Vec<u8>, SandboxProviderProtocolError> {
@@ -64,8 +53,6 @@ impl NetworkRetentionPolicy {
             .and_then(|digest| encode(&Value::Array(vec![self.unsigned(), bytes_value(&digest)])))
     }
 
-    /// Return NRP1's self-digest, used by plans and transcripts.
-    ///
     /// # Errors
     /// Returns a protocol error if CBOR serialization fails.
     pub fn digest(self) -> Result<[u8; 32], SandboxProviderProtocolError> {
@@ -81,11 +68,6 @@ impl NetworkRetentionPolicy {
     }
 }
 
-/// One NXT1 transcript bound to a specific attempt, planned occurrence and capture.
-///
-/// Private fields prevent mutation after validation. This is content evidence,
-/// not provider admission, a signed receipt, storage durability, or permission
-/// to read an artifact. The caller must supply an independently authorized plan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetworkExchangeTranscript {
     unsigned: Value,
@@ -93,11 +75,6 @@ pub struct NetworkExchangeTranscript {
 }
 
 impl NetworkExchangeTranscript {
-    /// Validate the complete capture before releasing response bytes as evidence.
-    ///
-    /// Does no network or storage I/O. The proxy must separately validate the
-    /// request before forwarding it; this final capture check is not that gate.
-    ///
     /// # Errors
     /// Rejects an invalid plan, unsupported retention, zero attempt, or unequal
     /// request/response length or digest. A failed exchange has no transcript.
@@ -117,13 +94,6 @@ impl NetworkExchangeTranscript {
         })
     }
 
-    /// Resolve an exact NXT1 and captured artifact for offline Replay.
-    ///
-    /// The authorized report must supply `attempt_id` and `plan`; the stored
-    /// transcript cannot choose its own lookup authority. This method checks all
-    /// canonical transcript fields and the captured artifact without live I/O.
-    /// Missing captures must be reported unavailable by the storage caller.
-    ///
     /// # Errors
     /// Rejects malformed, noncanonical or substituted records, foreign attempts
     /// or occurrences, invalid plans, and missing/mismatched artifact bytes.
@@ -146,15 +116,12 @@ impl NetworkExchangeTranscript {
         })
     }
 
-    /// Return the complete canonical NXT1 wrapper.
-    ///
     /// # Errors
     /// Returns a protocol error if CBOR serialization fails.
     pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, SandboxProviderProtocolError> {
         encode(&self.document())
     }
 
-    /// The semantic transcript digest for the signed provider receipt.
     #[must_use]
     pub const fn digest(&self) -> [u8; 32] {
         self.digest

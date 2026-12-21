@@ -1,13 +1,3 @@
-//! Provider-neutral Local FD 3 proxy: one exact-endpoint TCP exchange per NXQ1.
-//!
-//! The proxy serves the adapter's host-service channel. For each authenticated
-//! NXP1 occurrence, in caller order, it verifies the complete request before
-//! any connection exists. It then connects once to the admitted endpoint,
-//! writes exactly those bytes, shuts down its write side and reads to TCP EOF
-//! within the response bound and the attempt's monotonic network deadline. A
-//! response becomes a Captured reply only after its capture is durably retained.
-//! Only one NXQ1 may be outstanding; an early second request fails closed.
-
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::ops::ControlFlow;
@@ -27,42 +17,21 @@ use crate::sandbox_provider_protocol::{
     LocalNetworkAdmission, NetworkCapability, NetworkExchangePlan, SandboxProviderProtocolError,
 };
 
-/// Opens the one outbound TCP connection of an exchange to an admitted endpoint.
-///
-/// The provider implements this port where its namespace and firewall policy
-/// apply, so provider-specific socket creation stays outside the proxy. The
-/// proxy chooses the endpoint and rejects a connection to any other peer.
 pub trait NetworkEndpointConnector {
-    /// Connect to exactly `endpoint` within `timeout`.
-    ///
     /// # Errors
     /// Any failure makes the exchange `RemoteUnavailable`.
     fn connect(&mut self, endpoint: SocketAddr, timeout: Duration) -> io::Result<TcpStream>;
 }
 
-/// Why a proxy session ended before its host-service channel closed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalNetworkTermination {
-    /// An NXY1 `RemoteUnavailable` reply was written; the attempt terminates.
     RemoteUnavailable,
-    /// An NXY1 `DigestMismatch` reply was written; the attempt terminates.
     DigestMismatch,
-    /// A zero, oversized, truncated, malformed, unplanned or mismatched frame
-    /// arrived, or another frame was already waiting behind an unanswered
-    /// NXQ1. No reply was written.
     ProtocolFailure,
-    /// A verified capture could not be durably retained. No reply was written.
     CaptureFailure,
-    /// A reply could not be written to the host-service channel.
     ChannelFailure,
 }
 
-/// The ordered captures of one proxy session and how the session ended.
-///
-/// Transcripts are an in-order prefix of the admitted plans; each was retained
-/// before its Captured reply was written. A `None` termination means the
-/// adapter closed the channel at a frame boundary. Classifying the attempt and
-/// signing evidence remain the provider lifecycle's responsibility.
 #[derive(Clone, Debug, PartialEq)]
 #[must_use]
 pub struct LocalNetworkSession {
@@ -71,20 +40,16 @@ pub struct LocalNetworkSession {
 }
 
 impl LocalNetworkSession {
-    /// The retained transcripts, in admitted plan order.
     #[must_use]
     pub fn transcripts(&self) -> &[NetworkExchangeTranscript] {
         &self.transcripts
     }
 
-    /// The terminal condition, or `None` after a clean channel close.
     #[must_use]
     pub const fn termination(&self) -> Option<LocalNetworkTermination> {
         self.termination
     }
 
-    /// A session with no transcripts that ended with `termination`, for
-    /// tests of the provider's terminal records.
     #[cfg(any(test, feature = "test-support"))]
     pub const fn fixture(termination: Option<LocalNetworkTermination>) -> Self {
         Self {
@@ -94,39 +59,12 @@ impl LocalNetworkSession {
     }
 }
 
-/// One Local attempt's admission and FD 3 channel, bound by the provider.
-///
-/// The provider implements this for a type it alone can mint, from the checks
-/// of its admitted attempt: they prove the attempt, the admitted authority
-/// heads, the namespace and firewall, and ownership of FD 3. [`serve_proxy`]
-/// accepts only a provider-supplied binding, so a bare admission and an
-/// arbitrary channel are not served by the provider. This crate cannot verify
-/// those proofs itself, because they live in the provider crate; an
-/// implementation that does not check them is a provider defect.
 pub trait LocalProxyBinding {
-    /// The host-service stream, which must be a stream socket.
     type Channel: Read + Write + AsFd;
 
-    /// The bound admission and the exact channel it may serve.
     fn parts(&mut self) -> (&LocalNetworkAdmission, &mut Self::Channel);
 }
 
-/// Serve a bound attempt's FD 3 host-service channel until it closes or ends.
-///
-/// The ELM1 network deadline starts when this call starts. Cumulative ELM1
-/// request and response byte ceilings apply across all exchanges. The binding
-/// carries the provider's proof that the admission belongs to its active
-/// attempt, current authority heads, namespace and firewall, and FD 3; the
-/// channel itself is bounded by the attempt watchdog, not by the network
-/// deadline.
-///
-/// Only one NXQ1 may be outstanding: the proxy peeks without blocking before
-/// forwarding each request and again before retaining or releasing its
-/// response. A byte already queued at either point means a second NXQ1 was
-/// sent before the reply, and the session fails closed as
-/// [`LocalNetworkTermination::ProtocolFailure`] with no reply; so does a
-/// channel whose queue cannot be inspected. Bytes that arrive after the second
-/// peek are read only after the reply.
 pub fn serve_proxy(
     binding: &mut impl LocalProxyBinding,
     connector: &mut impl NetworkEndpointConnector,
@@ -157,7 +95,6 @@ pub fn serve_proxy(
     });
     let termination = match served {
         ControlFlow::Break(termination) => termination,
-        // Every plan was served: only a clean close may follow.
         ControlFlow::Continue(()) => {
             (control_framing::read_frame(&mut *channel, MAX_DOCUMENT_BYTES) != Ok(None))
                 .then_some(LocalNetworkTermination::ProtocolFailure)
@@ -178,7 +115,6 @@ struct Proxy {
 }
 
 impl Proxy {
-    /// Serve one verified request; `Break` ends the session with that outcome.
     fn exchange(
         &mut self,
         request: &NetworkExchangeRequest,
@@ -223,7 +159,6 @@ impl Proxy {
         }
     }
 
-    /// Perform the single remote exchange and validate its complete response.
     fn forward(
         &self,
         request: &NetworkExchangeRequest,
@@ -276,7 +211,6 @@ fn endpoint_address(endpoint: &NetworkCapability) -> SocketAddr {
     SocketAddr::new(ip, endpoint.destination_port)
 }
 
-/// Write the request, end the write side, then read at most `limit + 1` bytes.
 fn exchange_bytes(
     stream: &TcpStream,
     deadline: Instant,
@@ -294,7 +228,6 @@ fn exchange_bytes(
         })
 }
 
-/// Write every request byte, applying the remaining deadline to each write.
 fn send(stream: &TcpStream, deadline: Instant, request: &[u8]) -> io::Result<()> {
     let mut writer = stream;
     let mut sent = 0;
@@ -306,7 +239,6 @@ fn send(stream: &TcpStream, deadline: Instant, request: &[u8]) -> io::Result<()>
     Ok(())
 }
 
-/// Applies the remaining attempt deadline before every response read.
 struct DeadlineReader<'a> {
     stream: &'a TcpStream,
     deadline: Instant,
@@ -320,8 +252,6 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
-/// Whether bytes already wait behind the request just read. A channel that
-/// cannot be peeked counts as pending, so the check fails closed.
 fn request_pending(channel: &impl AsFd) -> bool {
     let mut byte = [0_u8; 1];
     recv(
