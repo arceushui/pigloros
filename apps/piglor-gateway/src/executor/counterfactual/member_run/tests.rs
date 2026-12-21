@@ -14,6 +14,10 @@ const UNAVAILABLE: FailureAnswerV1 = FailureAnswerV1::Code {
     code: FailureCodeV1::TemporarilyUnavailable,
     retryable: true,
 };
+const APPEND_CONFLICT: FailureAnswerV1 = FailureAnswerV1::Code {
+    code: FailureCodeV1::AppendConflict,
+    retryable: true,
+};
 const INCOMPLETE: FailureAnswerV1 = FailureAnswerV1::Code {
     code: FailureCodeV1::CounterfactualIncomplete,
     retryable: false,
@@ -27,14 +31,28 @@ fn timeline() -> Ulid {
     Ulid::from(TIMELINE)
 }
 
-fn pending() -> CounterfactualPendingCommitV1 {
+fn pending(digest: u8) -> CounterfactualPendingCommitV1 {
     CounterfactualPendingCommitV1 {
         generation: ForkGenerationV1 {
             fork: TimelineId::from_ulid(timeline()),
             generation: 1,
         },
-        invalidation_digest: Hash::from_bytes([0x11; 32]),
+        invalidation_digest: Hash::from_bytes([digest; 32]),
     }
+}
+
+fn sealed_failed(committed_through_tick: Option<u64>) -> CounterfactualResultV1 {
+    CounterfactualResultV1 {
+        terminal_state: CounterfactualTerminalStateV1::Failed,
+        ..sealed(committed_through_tick)
+    }
+}
+
+const fn resolve_failure(pending: CounterfactualPendingCommitV1) -> GuardFailureV1 {
+    GuardFailureV1::Step(StepFailureV1::ResolvePending {
+        pending,
+        then: UNAVAILABLE,
+    })
 }
 
 fn provenance() -> ForkProvenanceV1 {
@@ -122,7 +140,12 @@ fn failed(timeline_id: Option<Ulid>, code: &str, retryable: bool) -> MemberResul
     }
 }
 
-fn incomplete(tick: u64, cfr1_digest: Option<[u8; 32]>, code: &str) -> MemberResultV1 {
+fn incomplete(
+    tick: u64,
+    cfr1_digest: Option<[u8; 32]>,
+    code: &str,
+    retryable: bool,
+) -> MemberResultV1 {
     MemberResultV1 {
         claim_event_id: claim(),
         member: 2,
@@ -132,7 +155,7 @@ fn incomplete(tick: u64, cfr1_digest: Option<[u8; 32]>, code: &str) -> MemberRes
         committed_through_tick: Some(tick),
         suffix_digest: None,
         cfr1_digest,
-        failure: Some(failure(code, false)),
+        failure: Some(failure(code, retryable)),
         fork_provenance: Some(provenance()),
     }
 }
@@ -171,6 +194,7 @@ struct Double {
     publishes: VecDeque<Result<(), GuardFailureV1>>,
     admits: VecDeque<Result<AdmittedV1, GuardFailureV1>>,
     resolves: VecDeque<Result<AdmittedV1, GuardFailureV1>>,
+    pendings: Vec<CounterfactualPendingCommitV1>,
     suffixes: VecDeque<Result<SuffixOutcomeV1, GuardFailureV1>>,
     verifies: VecDeque<Result<(), GuardFailureV1>>,
     poisoned: bool,
@@ -187,6 +211,7 @@ impl Double {
             publishes: queue([Ok(())]),
             admits: queue([Ok(admitted())]),
             resolves: VecDeque::new(),
+            pendings: Vec::new(),
             suffixes: queue([Ok(SuffixOutcomeV1::Completed(sealed(Some(9))))]),
             verifies: queue([Ok(())]),
             poisoned: false,
@@ -255,9 +280,10 @@ impl MemberPortsV1 for Double {
 
     async fn resolve_pending(
         &mut self,
-        _pending: CounterfactualPendingCommitV1,
+        pending: CounterfactualPendingCommitV1,
     ) -> Result<AdmittedV1, GuardFailureV1> {
         self.log("resolve");
+        self.pendings.push(pending);
         self.resolves
             .pop_front()
             .unwrap_or(Err(GuardFailureV1::StalePin))
@@ -297,17 +323,54 @@ fn count(double: &Double, call: &str) -> usize {
     double.calls.iter().filter(|logged| *logged == call).count()
 }
 
+fn restarted_read() -> GuardedReadV1<()> {
+    read(Some(Ok(generation(0))))
+}
+
+fn reads_after_restarts(restarts: usize) -> VecDeque<Result<GuardedReadV1<()>, GuardFailureV1>> {
+    let mut reads = queue([Ok(read(None))]);
+    reads.extend((0..restarts).map(|_| Ok(restarted_read())));
+    reads
+}
+
+fn declares(count: usize) -> VecDeque<Result<(), StepFailureV1>> {
+    (0..count).map(|_| Ok(())).collect()
+}
+
+fn ended(result: MemberResultV1) -> MemberOutcomeV1 {
+    MemberOutcomeV1::Ended(result)
+}
+
+fn unavailable_failed() -> MemberOutcomeV1 {
+    ended(failed(Some(timeline()), "temporarily-unavailable", true))
+}
+
+fn internal_failed() -> MemberOutcomeV1 {
+    ended(failed(Some(timeline()), "internal-safe-failure", false))
+}
+
+fn paused(tick: u64) -> SuffixOutcomeV1 {
+    SuffixOutcomeV1::Paused {
+        committed_through_tick: tick,
+    }
+}
+
+fn sealed_failure(failure: StepFailureV1, tick: u64) -> SuffixOutcomeV1 {
+    SuffixOutcomeV1::Failed {
+        failure,
+        result: sealed_failed(Some(tick)),
+    }
+}
+
 #[tokio::test]
 async fn a_run_without_failure_completes_in_the_guarded_order() {
     let mut double = Double::happy();
     double.suffixes = queue([
-        Ok(SuffixOutcomeV1::Paused {
-            committed_through_tick: 4,
-        }),
+        Ok(paused(4)),
         Ok(SuffixOutcomeV1::Completed(sealed(Some(9)))),
     ]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::Ended(complete()));
+    assert_eq!(outcome, ended(complete()));
     assert!(pauses.is_empty());
     assert_eq!(
         double.calls,
@@ -329,7 +392,7 @@ async fn a_failed_step_repeats_after_a_pause() {
     let mut double = Double::happy();
     double.publishes = queue([Err(step(retry())), Ok(())]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::Ended(complete()));
+    assert_eq!(outcome, ended(complete()));
     assert_eq!(pauses, [1]);
     assert_eq!(count(&double, "publish:5"), 2);
     assert_eq!(count(&double, "read:false"), 1);
@@ -345,10 +408,7 @@ async fn a_step_that_keeps_failing_ends_the_member_with_its_answer() {
         Err(step(retry())),
     ]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(
-        outcome,
-        MemberOutcomeV1::Ended(failed(Some(timeline()), "temporarily-unavailable", true))
-    );
+    assert_eq!(outcome, unavailable_failed());
     assert_eq!(pauses, [1, 2, 3]);
     assert_eq!(count(&double, "publish:5"), 4);
 }
@@ -356,28 +416,34 @@ async fn a_step_that_keeps_failing_ends_the_member_with_its_answer() {
 #[tokio::test]
 async fn a_restart_reads_again_and_marks_the_read_restarted() {
     let mut double = Double::happy();
-    double.reads = queue([Ok(read(None)), Ok(read(Some(Ok(generation(0)))))]);
+    double.reads = reads_after_restarts(1);
+    double.declares = declares(2);
     double.publishes = queue([Err(step(restart())), Ok(())]);
-    double.declares = queue([Ok(()), Ok(())]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::Ended(complete()));
+    assert_eq!(outcome, ended(complete()));
     assert_eq!(pauses, [1]);
-    assert_eq!(count(&double, "read:false"), 1);
-    assert_eq!(count(&double, "read:true"), 1);
-    assert_eq!(count(&double, "declare"), 2);
-    assert_eq!(count(&double, "fork"), 1);
+    assert_eq!(
+        double.calls,
+        [
+            "fork",
+            "read:false",
+            "declare",
+            "publish:5",
+            "read:true",
+            "declare",
+            "publish:5",
+            "admit:5",
+            "suffix",
+            "verify"
+        ]
+    );
 }
 
 #[tokio::test]
 async fn restarts_are_bounded_and_end_with_their_answer() {
     let mut double = Double::happy();
-    double.reads = queue([
-        Ok(read(None)),
-        Ok(read(None)),
-        Ok(read(None)),
-        Ok(read(None)),
-    ]);
-    double.declares = queue([Ok(()), Ok(()), Ok(()), Ok(())]);
+    double.reads = reads_after_restarts(3);
+    double.declares = declares(4);
     double.publishes = queue([
         Err(step(restart())),
         Err(step(restart())),
@@ -385,10 +451,7 @@ async fn restarts_are_bounded_and_end_with_their_answer() {
         Err(step(restart())),
     ]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(
-        outcome,
-        MemberOutcomeV1::Ended(failed(Some(timeline()), "temporarily-unavailable", true))
-    );
+    assert_eq!(outcome, unavailable_failed());
     assert_eq!(pauses, [1, 2, 3]);
     assert_eq!(count(&double, "read:true"), 3);
 }
@@ -397,14 +460,24 @@ async fn restarts_are_bounded_and_end_with_their_answer() {
 async fn a_restart_that_finds_a_committed_generation_ends_append_conflict() {
     let mut double = Double::happy();
     double.reads = queue([Ok(read(None)), Ok(read(Some(Ok(generation(1)))))]);
-    double.declares = queue([Ok(())]);
     double.publishes = queue([Err(step(restart()))]);
     let (outcome, _) = run(&mut double).await;
     assert_eq!(
         outcome,
-        MemberOutcomeV1::Ended(failed(Some(timeline()), "append-conflict", true))
+        ended(failed(Some(timeline()), "append-conflict", true))
     );
     assert_eq!(count(&double, "publish:5"), 1);
+}
+
+#[tokio::test]
+async fn a_restarted_read_without_a_generation_fails_closed() {
+    let mut double = Double::happy();
+    double.reads = queue([Ok(read(None)), Ok(read(None))]);
+    double.publishes = queue([Err(step(restart()))]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(outcome, internal_failed());
+    assert_eq!(pauses, [1]);
+    assert_eq!(count(&double, "read:true"), 1);
 }
 
 #[tokio::test]
@@ -415,67 +488,101 @@ async fn a_generation_read_that_fails_repeats_the_read_and_a_missing_fork_goes_o
         Ok(read(Some(Err(CounterfactualStoreErrorV1::StorageFailure)))),
         Ok(read(Some(Err(CounterfactualStoreErrorV1::ForkNotFound)))),
     ]);
-    double.declares = queue([Ok(()), Ok(())]);
+    double.declares = declares(2);
     double.publishes = queue([Err(step(restart())), Ok(())]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::Ended(complete()));
+    assert_eq!(outcome, ended(complete()));
     assert_eq!(pauses, [1, 2]);
     assert_eq!(count(&double, "read:true"), 2);
 }
 
 #[tokio::test]
-async fn an_unknown_commit_resolves_and_never_admits_again() {
+async fn a_restart_from_the_admission_starts_a_new_attempt() {
     let mut double = Double::happy();
-    double.admits = queue([Err(step(StepFailureV1::ResolvePending {
-        pending: pending(),
-        then: UNAVAILABLE,
-    }))]);
+    double.reads = reads_after_restarts(1);
+    double.declares = declares(2);
+    double.publishes = queue([Ok(()), Ok(())]);
+    double.admits = queue([Err(step(restart())), Ok(admitted())]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(outcome, ended(complete()));
+    assert_eq!(pauses, [1]);
+    assert_eq!(count(&double, "admit:5"), 2);
+}
+
+#[tokio::test]
+async fn an_unknown_commit_resolves_within_one_budget_and_never_admits_again() {
+    let mut double = Double::happy();
+    double.admits = queue([Err(resolve_failure(pending(0x11)))]);
     double.resolves = queue([
         Err(GuardFailureV1::Lending(ErasureHostErrorV1::AdapterFailure)),
         Err(step(retry())),
         Ok(admitted()),
     ]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::Ended(complete()));
+    assert_eq!(outcome, ended(complete()));
     assert_eq!(pauses, [1, 2, 3]);
     assert_eq!(count(&double, "admit:5"), 1);
+    assert_eq!(double.pendings, [pending(0x11); 3]);
+}
+
+#[tokio::test]
+async fn a_stale_pin_and_failed_lendings_spend_the_resolve_budget_only() {
+    let mut double = Double::happy();
+    double.admits = queue([Err(resolve_failure(pending(0x11)))]);
+    double.resolves = queue([
+        Err(GuardFailureV1::Lending(ErasureHostErrorV1::AdapterFailure)),
+        Err(GuardFailureV1::StalePin),
+        Err(GuardFailureV1::Lending(ErasureHostErrorV1::StaleGeneration)),
+    ]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(outcome, unavailable_failed());
+    assert_eq!(pauses, [1, 2, 3]);
     assert_eq!(count(&double, "resolve"), 3);
 }
 
 #[tokio::test]
-async fn a_resolve_that_keeps_failing_ends_the_member_with_its_answer() {
+async fn a_pending_commit_the_resolve_returns_is_the_one_resolved_next() {
     let mut double = Double::happy();
-    double.admits = queue([Err(step(StepFailureV1::ResolvePending {
-        pending: pending(),
-        then: UNAVAILABLE,
-    }))]);
-    double.resolves = queue([
-        Err(GuardFailureV1::Lending(ErasureHostErrorV1::AdapterFailure)),
-        Err(GuardFailureV1::Lending(ErasureHostErrorV1::AdapterFailure)),
-        Err(GuardFailureV1::Lending(ErasureHostErrorV1::AdapterFailure)),
-        Err(GuardFailureV1::Lending(ErasureHostErrorV1::AdapterFailure)),
+    double.admits = queue([Err(resolve_failure(pending(0x11)))]);
+    double.resolves = queue([Err(resolve_failure(pending(0x22))), Ok(admitted())]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(outcome, ended(complete()));
+    assert_eq!(pauses, [1, 2]);
+    assert_eq!(double.pendings, [pending(0x11), pending(0x22)]);
+}
+
+#[tokio::test]
+async fn a_commit_known_not_to_have_landed_restarts_the_attempt() {
+    let mut double = Double::happy();
+    double.reads = queue([
+        Ok(read(None)),
+        Ok(read(Some(Err(CounterfactualStoreErrorV1::ForkNotFound)))),
     ]);
+    double.declares = declares(2);
+    double.publishes = queue([Ok(()), Ok(())]);
+    double.admits = queue([Err(resolve_failure(pending(0x11))), Ok(admitted())]);
+    double.resolves = queue([Err(step(restart()))]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(outcome, ended(complete()));
+    assert_eq!(pauses, [1, 2]);
+    assert_eq!(count(&double, "admit:5"), 2);
+    assert_eq!(count(&double, "resolve"), 1);
+}
+
+#[tokio::test]
+async fn a_commit_another_writer_won_restarts_and_the_new_attempt_ends_append_conflict() {
+    let mut double = Double::happy();
+    double.reads = queue([Ok(read(None)), Ok(read(Some(Ok(generation(1)))))]);
+    double.admits = queue([Err(resolve_failure(pending(0x11)))]);
+    double.resolves = queue([Err(step(StepFailureV1::Restart {
+        then: APPEND_CONFLICT,
+    }))]);
     let (outcome, pauses) = run(&mut double).await;
     assert_eq!(
         outcome,
-        MemberOutcomeV1::Ended(failed(Some(timeline()), "temporarily-unavailable", true))
+        ended(failed(Some(timeline()), "append-conflict", true))
     );
-    assert_eq!(pauses, [1, 2, 3]);
-    assert_eq!(count(&double, "resolve"), 3);
-}
-
-#[tokio::test]
-async fn a_resolve_outside_admission_ends_internal() {
-    let mut double = Double::happy();
-    double.publishes = queue([Err(step(StepFailureV1::ResolvePending {
-        pending: pending(),
-        then: UNAVAILABLE,
-    }))]);
-    let (outcome, _) = run(&mut double).await;
-    assert_eq!(
-        outcome,
-        MemberOutcomeV1::Ended(failed(Some(timeline()), "internal-safe-failure", false))
-    );
+    assert_eq!(pauses, [1, 2]);
 }
 
 #[tokio::test]
@@ -487,9 +594,60 @@ async fn a_refused_lending_of_the_admission_maps_its_host_error() {
     let (outcome, pauses) = run(&mut double).await;
     assert_eq!(
         outcome,
-        MemberOutcomeV1::Ended(failed(Some(timeline()), "input-deleted", false))
+        ended(failed(Some(timeline()), "input-deleted", false))
     );
     assert!(pauses.is_empty());
+}
+
+#[tokio::test]
+async fn a_restart_asked_before_the_publish_step_ends_internal_without_a_pause() {
+    let mut double = Double::happy();
+    double.declares = queue([Err(restart())]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(outcome, internal_failed());
+    assert!(pauses.is_empty());
+    assert_eq!(count(&double, "publish:5"), 0);
+}
+
+#[tokio::test]
+async fn a_resolve_asked_outside_the_admission_ends_internal_without_a_pause() {
+    let mut double = Double::happy();
+    double.publishes = queue([Err(resolve_failure(pending(0x11)))]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(outcome, internal_failed());
+    assert!(pauses.is_empty());
+    assert_eq!(count(&double, "admit:5"), 0);
+}
+
+#[tokio::test]
+async fn a_restart_asked_by_the_suffix_ends_incomplete_without_a_pause() {
+    let mut double = Double::happy();
+    double.suffixes = queue([Err(step(restart()))]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(
+        outcome,
+        ended(incomplete(1, None, "internal-safe-failure", false))
+    );
+    assert!(pauses.is_empty());
+    assert_eq!(count(&double, "read:true"), 0);
+}
+
+#[tokio::test]
+async fn a_restart_asked_by_the_graph_check_ends_incomplete_without_a_pause() {
+    let mut double = Double::happy();
+    double.verifies = queue([Err(step(restart()))]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(
+        outcome,
+        ended(incomplete(
+            9,
+            Some([14; 32]),
+            "internal-safe-failure",
+            false
+        ))
+    );
+    assert!(pauses.is_empty());
+    assert_eq!(count(&double, "read:true"), 0);
 }
 
 #[tokio::test]
@@ -511,9 +669,7 @@ async fn a_consent_stop_before_admission_keeps_the_fork_timeline() {
 async fn a_consent_stop_after_admission_ends_incomplete_at_the_last_tick() {
     let mut double = Double::happy();
     double.suffixes = queue([
-        Ok(SuffixOutcomeV1::Paused {
-            committed_through_tick: 4,
-        }),
+        Ok(paused(4)),
         Err(GuardFailureV1::Consent(ConsentStopV1::NotFound)),
     ]);
     let (outcome, _) = run(&mut double).await;
@@ -521,7 +677,7 @@ async fn a_consent_stop_after_admission_ends_incomplete_at_the_last_tick() {
         outcome,
         MemberOutcomeV1::ConsentStopped {
             cause: ConsentStopV1::NotFound,
-            result: incomplete(4, None, "consent-invalid"),
+            result: incomplete(4, None, "consent-invalid", false),
         }
     );
 }
@@ -531,20 +687,31 @@ async fn a_stale_pin_that_never_clears_ends_temporarily_unavailable() {
     let mut double = Double::happy();
     double.reads = VecDeque::new();
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(
-        outcome,
-        MemberOutcomeV1::Ended(failed(Some(timeline()), "temporarily-unavailable", true))
-    );
+    assert_eq!(outcome, unavailable_failed());
     assert_eq!(pauses, [1, 2, 3]);
     assert_eq!(count(&double, "read:false"), 4);
+}
+
+#[tokio::test]
+async fn a_stale_pin_after_admission_ends_incomplete() {
+    let mut double = Double::happy();
+    double.suffixes = VecDeque::new();
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(
+        outcome,
+        ended(incomplete(1, None, "temporarily-unavailable", true))
+    );
+    assert_eq!(pauses, [1, 2, 3]);
+    assert_eq!(count(&double, "suffix"), 4);
 }
 
 #[tokio::test]
 async fn a_stale_binding_stops_the_process_without_a_result() {
     let mut double = Double::happy();
     double.declares = queue([Err(StepFailureV1::StaleStop)]);
-    let (outcome, _) = run(&mut double).await;
+    let (outcome, pauses) = run(&mut double).await;
     assert_eq!(outcome, MemberOutcomeV1::StaleStopped);
+    assert!(pauses.is_empty());
     assert_eq!(count(&double, "publish:5"), 0);
 }
 
@@ -564,25 +731,15 @@ async fn a_poisoned_host_stops_every_member() {
 #[tokio::test]
 async fn an_unavailable_recovery_on_a_healthy_host_retries_then_ends_internal() {
     let mut double = Double::happy();
-    double.forks = queue([
-        Err(ForkRefusalV1::Create(
-            ErasureHostErrorV1::RecoveryUnavailable,
-        )),
-        Err(ForkRefusalV1::Create(
-            ErasureHostErrorV1::RecoveryUnavailable,
-        )),
-        Err(ForkRefusalV1::Create(
-            ErasureHostErrorV1::RecoveryUnavailable,
-        )),
-        Err(ForkRefusalV1::Create(
-            ErasureHostErrorV1::RecoveryUnavailable,
-        )),
-    ]);
+    double.forks = (0..4)
+        .map(|_| {
+            Err(ForkRefusalV1::Create(
+                ErasureHostErrorV1::RecoveryUnavailable,
+            ))
+        })
+        .collect();
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(
-        outcome,
-        MemberOutcomeV1::Ended(failed(None, "internal-safe-failure", false))
-    );
+    assert_eq!(outcome, ended(failed(None, "internal-safe-failure", false)));
     assert_eq!(pauses, [1, 2, 3]);
     assert_eq!(count(&double, "poisoned"), 4);
 }
@@ -592,10 +749,7 @@ async fn a_frozen_fork_creation_ends_input_deleted_without_asking_the_probe() {
     let mut double = Double::happy();
     double.forks = queue([Err(ForkRefusalV1::Create(ErasureHostErrorV1::AccessFrozen))]);
     let (outcome, _) = run(&mut double).await;
-    assert_eq!(
-        outcome,
-        MemberOutcomeV1::Ended(failed(None, "input-deleted", false))
-    );
+    assert_eq!(outcome, ended(failed(None, "input-deleted", false)));
     assert_eq!(double.calls, ["fork"]);
 }
 
@@ -607,10 +761,7 @@ async fn a_failed_pre_fork_check_ends_the_member_before_any_fork() {
         retryable: false,
     }))]);
     let (outcome, _) = run(&mut double).await;
-    assert_eq!(
-        outcome,
-        MemberOutcomeV1::Ended(failed(None, "incompatible-profile", false))
-    );
+    assert_eq!(outcome, ended(failed(None, "incompatible-profile", false)));
     assert_eq!(double.calls, ["fork"]);
 }
 
@@ -618,27 +769,26 @@ async fn a_failed_pre_fork_check_ends_the_member_before_any_fork() {
 async fn a_consent_stop_before_the_fork_has_no_timeline() {
     let mut double = Double::happy();
     double.forks = queue([Err(ForkRefusalV1::Guard(GuardFailureV1::Consent(
-        ConsentStopV1::NotFound,
+        ConsentStopV1::Revoked,
     )))]);
     let (outcome, _) = run(&mut double).await;
     assert_eq!(
         outcome,
         MemberOutcomeV1::ConsentStopped {
-            cause: ConsentStopV1::NotFound,
-            result: failed(None, "consent-invalid", false),
+            cause: ConsentStopV1::Revoked,
+            result: failed(None, "revoked", false),
         }
     );
 }
 
 #[tokio::test]
-async fn a_restart_asked_before_the_fork_exists_ends_internal() {
+async fn a_restart_asked_before_the_fork_exists_ends_internal_without_a_pause() {
     let mut double = Double::happy();
     double.forks = queue([Err(ForkRefusalV1::Guard(step(restart())))]);
-    let (outcome, _) = run(&mut double).await;
-    assert_eq!(
-        outcome,
-        MemberOutcomeV1::Ended(failed(None, "internal-safe-failure", false))
-    );
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(outcome, ended(failed(None, "internal-safe-failure", false)));
+    assert!(pauses.is_empty());
+    assert_eq!(double.calls, ["fork"]);
 }
 
 #[tokio::test]
@@ -649,30 +799,40 @@ async fn an_erased_input_is_asked_only_for_the_answer_that_depends_on_it() {
         double.erased = is_erased;
         double.declares = queue([Err(StepFailureV1::Terminal(erased))]);
         let (outcome, _) = run(&mut double).await;
-        assert_eq!(
-            outcome,
-            MemberOutcomeV1::Ended(failed(Some(timeline()), code, false))
-        );
+        assert_eq!(outcome, ended(failed(Some(timeline()), code, false)));
         assert_eq!(count(&double, "erased"), 1);
     }
+}
+
+#[tokio::test]
+async fn another_answer_never_probes_the_erasure() {
+    let mut double = Double::happy();
+    double.erased = true;
+    double.declares = queue([Err(StepFailureV1::Terminal(INCOMPLETE))]);
+    let (outcome, _) = run(&mut double).await;
+    assert_eq!(
+        outcome,
+        ended(failed(Some(timeline()), "counterfactual-incomplete", false))
+    );
+    assert_eq!(count(&double, "erased"), 0);
 }
 
 #[tokio::test]
 async fn a_sealed_failed_tick_ends_incomplete_with_the_sealed_digest() {
     let mut double = Double::happy();
     double.suffixes = queue([
-        Ok(SuffixOutcomeV1::Paused {
-            committed_through_tick: 4,
-        }),
-        Ok(SuffixOutcomeV1::Failed {
-            failure: StepFailureV1::Terminal(INCOMPLETE),
-            result: sealed(Some(7)),
-        }),
+        Ok(paused(4)),
+        Ok(sealed_failure(StepFailureV1::Terminal(INCOMPLETE), 7)),
     ]);
     let (outcome, _) = run(&mut double).await;
     assert_eq!(
         outcome,
-        MemberOutcomeV1::Ended(incomplete(7, Some([14; 32]), "counterfactual-incomplete"))
+        ended(incomplete(
+            7,
+            Some([14; 32]),
+            "counterfactual-incomplete",
+            false
+        ))
     );
 }
 
@@ -680,16 +840,47 @@ async fn a_sealed_failed_tick_ends_incomplete_with_the_sealed_digest() {
 async fn a_sealed_failed_tick_that_retries_calls_the_suffix_again() {
     let mut double = Double::happy();
     double.suffixes = queue([
-        Ok(SuffixOutcomeV1::Failed {
-            failure: retry(),
-            result: sealed(Some(2)),
-        }),
+        Ok(sealed_failure(retry(), 2)),
         Ok(SuffixOutcomeV1::Completed(sealed(Some(9)))),
     ]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::Ended(complete()));
+    assert_eq!(outcome, ended(complete()));
     assert_eq!(pauses, [1]);
     assert_eq!(count(&double, "suffix"), 2);
+}
+
+#[tokio::test]
+async fn a_sealed_failed_tick_that_keeps_retrying_ends_with_its_answer_and_digest() {
+    let mut double = Double::happy();
+    double.suffixes = (0..4).map(|_| Ok(sealed_failure(retry(), 2))).collect();
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(
+        outcome,
+        ended(incomplete(
+            2,
+            Some([14; 32]),
+            "temporarily-unavailable",
+            true
+        ))
+    );
+    assert_eq!(pauses, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn a_retried_sealed_failure_leaves_no_digest_for_a_later_stop() {
+    let mut double = Double::happy();
+    double.suffixes = queue([
+        Ok(sealed_failure(retry(), 2)),
+        Err(GuardFailureV1::StalePin),
+        Err(GuardFailureV1::StalePin),
+        Err(GuardFailureV1::StalePin),
+    ]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(
+        outcome,
+        ended(incomplete(2, None, "temporarily-unavailable", true))
+    );
+    assert_eq!(pauses, [1, 2, 3]);
 }
 
 #[tokio::test]
@@ -699,17 +890,84 @@ async fn a_recorded_graph_that_differs_ends_incomplete_with_the_sealed_digest() 
     let (outcome, _) = run(&mut double).await;
     assert_eq!(
         outcome,
-        MemberOutcomeV1::Ended(incomplete(9, Some([14; 32]), "counterfactual-incomplete"))
+        ended(incomplete(
+            9,
+            Some([14; 32]),
+            "counterfactual-incomplete",
+            false
+        ))
     );
 }
 
 #[tokio::test]
-async fn a_completed_result_without_a_tick_ends_internal() {
+async fn a_completed_result_without_a_tick_ends_internal_before_the_graph_check() {
     let mut double = Double::happy();
     double.suffixes = queue([Ok(SuffixOutcomeV1::Completed(sealed(None)))]);
     let (outcome, _) = run(&mut double).await;
     assert_eq!(
         outcome,
-        MemberOutcomeV1::Ended(incomplete(1, Some([14; 32]), "internal-safe-failure"))
+        ended(incomplete(
+            1,
+            Some([14; 32]),
+            "internal-safe-failure",
+            false
+        ))
     );
+    assert_eq!(count(&double, "verify"), 0);
+}
+
+#[tokio::test]
+async fn a_completed_result_that_is_not_completed_ends_internal_before_the_graph_check() {
+    let mut double = Double::happy();
+    double.suffixes = queue([Ok(SuffixOutcomeV1::Completed(sealed_failed(Some(9))))]);
+    let (outcome, _) = run(&mut double).await;
+    assert_eq!(
+        outcome,
+        ended(incomplete(
+            9,
+            Some([14; 32]),
+            "internal-safe-failure",
+            false
+        ))
+    );
+    assert_eq!(count(&double, "verify"), 0);
+}
+
+#[tokio::test]
+async fn the_last_paused_tick_is_the_tick_of_a_later_tickless_result() {
+    let mut double = Double::happy();
+    double.suffixes = queue([Ok(paused(4)), Ok(SuffixOutcomeV1::Completed(sealed(None)))]);
+    let (outcome, _) = run(&mut double).await;
+    assert_eq!(
+        outcome,
+        ended(incomplete(
+            4,
+            Some([14; 32]),
+            "internal-safe-failure",
+            false
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_restart_or_resolve_reaching_the_conclusion_ends_internal() {
+    for flow in [Flow::Restart, Flow::Resolve(pending(0x11))] {
+        let mut double = Double::happy();
+        let mut pauses = Pauses::default();
+        let mut run = Run {
+            ports: &mut double,
+            ctl: Ctl {
+                backoff: &mut pauses,
+                ledger: AttemptLedgerV1::default(),
+                repeats: 0,
+                attempts: 0,
+                claim: claim(),
+                member: 2,
+                timeline: None,
+                committed: None,
+            },
+        };
+        let outcome = run.conclude(Err(flow)).await;
+        assert_eq!(outcome, ended(failed(None, "internal-safe-failure", false)));
+    }
 }

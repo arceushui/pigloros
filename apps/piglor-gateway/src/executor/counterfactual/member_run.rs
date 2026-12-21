@@ -196,6 +196,43 @@ enum Decision {
     Flow(Flow),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Failure {
+    Step(StepFailureV1),
+    Consent(ConsentStopV1),
+    Poisoned,
+    End(FailureAnswerV1),
+}
+
+#[derive(Clone, Copy)]
+struct Scope {
+    restart: bool,
+    resolve: bool,
+}
+
+const PLAIN: Scope = Scope {
+    restart: false,
+    resolve: false,
+};
+const RESTARTABLE: Scope = Scope {
+    restart: true,
+    resolve: false,
+};
+const ADMISSION: Scope = Scope {
+    restart: true,
+    resolve: true,
+};
+
+impl Scope {
+    const fn allows(self, step: StepFailureV1) -> bool {
+        match step {
+            StepFailureV1::Restart { .. } => self.restart,
+            StepFailureV1::ResolvePending { .. } => self.resolve,
+            _ => true,
+        }
+    }
+}
+
 struct Committed {
     generation: CommittedGenerationV1,
     tick: u64,
@@ -204,26 +241,85 @@ struct Committed {
 
 type Finished = Result<MemberResultV1, Flow>;
 
-macro_rules! guarded {
-    ($call:expr_2021; $failure:ident => $handler:expr_2021) => {
-        loop {
-            let outcome = $call.await;
-            match outcome {
-                Ok(value) => break value,
-                Err($failure) => {
-                    let decision = $handler.await;
-                    match decision {
-                        Decision::Again => {}
-                        Decision::Flow(flow) => return Err(flow),
-                    }
-                }
-            }
-        }
-    };
+const fn confine(step: StepFailureV1, scope: Scope) -> Failure {
+    if scope.allows(step) {
+        Failure::Step(step)
+    } else {
+        Failure::End(INTERNAL)
+    }
 }
 
-struct Run<'a, P, B> {
-    ports: &'a mut P,
+const fn resolution(
+    step: StepFailureV1,
+    pending: Option<CounterfactualPendingCommitV1>,
+) -> StepFailureV1 {
+    match (step, pending) {
+        (StepFailureV1::Retry { then }, Some(pending)) => {
+            StepFailureV1::ResolvePending { pending, then }
+        }
+        _ => step,
+    }
+}
+
+fn lending_step(
+    error: ErasureHostErrorV1,
+    pending: Option<CounterfactualPendingCommitV1>,
+) -> StepFailureV1 {
+    pending.map_or_else(
+        || lending_failure(error),
+        |pending| resolve_lending_failure(error, pending),
+    )
+}
+
+fn guard_step(
+    failure: GuardFailureV1,
+    pending: Option<CounterfactualPendingCommitV1>,
+) -> Result<StepFailureV1, ConsentStopV1> {
+    match failure {
+        GuardFailureV1::Consent(cause) => Err(cause),
+        GuardFailureV1::Step(step) => Ok(step),
+        GuardFailureV1::StalePin => Ok(stale_pin()),
+        GuardFailureV1::Lending(error) => Ok(lending_step(error, pending)),
+    }
+}
+
+fn guard_failure(
+    failure: GuardFailureV1,
+    scope: Scope,
+    pending: Option<CounterfactualPendingCommitV1>,
+) -> Failure {
+    match guard_step(failure, pending) {
+        Ok(step) => confine(resolution(step, pending), scope),
+        Err(cause) => Failure::Consent(cause),
+    }
+}
+
+fn plain(failure: GuardFailureV1) -> Failure {
+    guard_failure(failure, PLAIN, None)
+}
+
+fn restartable(failure: GuardFailureV1) -> Failure {
+    guard_failure(failure, RESTARTABLE, None)
+}
+
+fn admission(failure: GuardFailureV1) -> Failure {
+    guard_failure(failure, ADMISSION, None)
+}
+
+const fn plain_step(failure: StepFailureV1) -> Failure {
+    confine(failure, PLAIN)
+}
+
+fn checked<S>(read: GuardedReadV1<S>, restarted: bool) -> Result<GuardedReadV1<S>, GuardFailureV1> {
+    match read.generation {
+        Some(generation) => first_generation_free(generation).map_err(GuardFailureV1::Step)?,
+        None if restarted => return Err(GuardFailureV1::Step(StepFailureV1::Terminal(INTERNAL))),
+        None => {}
+    }
+    Ok(read)
+}
+
+struct Ctl<'a, B> {
     backoff: &'a mut B,
     ledger: AttemptLedgerV1,
     repeats: u32,
@@ -232,6 +328,111 @@ struct Run<'a, P, B> {
     member: u8,
     timeline: Option<Ulid>,
     committed: Option<Committed>,
+}
+
+impl<B: BackoffV1> Ctl<'_, B> {
+    async fn pause(&mut self, decision: Decision) -> Decision {
+        self.repeats += 1;
+        self.backoff.pause(self.repeats).await;
+        decision
+    }
+
+    async fn decide(&mut self, failure: StepFailureV1) -> Decision {
+        match next_step(failure, &mut self.ledger) {
+            NextStepV1::RepeatStep => self.pause(Decision::Again).await,
+            NextStepV1::NewAttempt => self.pause(Decision::Flow(Flow::Restart)).await,
+            NextStepV1::ResolveAgain(pending) => {
+                self.pause(Decision::Flow(Flow::Resolve(pending))).await
+            }
+            NextStepV1::Stop => Decision::Flow(Flow::Exit(Exit::Stale)),
+            NextStepV1::End(answer) => Decision::Flow(Flow::Exit(Exit::End(answer))),
+        }
+    }
+
+    async fn settle(&mut self, failure: Failure) -> Decision {
+        match failure {
+            Failure::Step(step) => self.decide(step).await,
+            Failure::Consent(cause) => Decision::Flow(Flow::Exit(Exit::Consent(cause))),
+            Failure::Poisoned => Decision::Flow(Flow::Exit(Exit::Poisoned)),
+            Failure::End(answer) => Decision::Flow(Flow::Exit(Exit::End(answer))),
+        }
+    }
+
+    const fn next_attempt(&mut self) -> bool {
+        let restarted = self.attempts > 0;
+        self.attempts += 1;
+        restarted
+    }
+
+    fn progress(
+        &mut self,
+        generation: &CommittedGenerationV1,
+        tick: u64,
+        cfr1_digest: Option<[u8; 32]>,
+    ) {
+        self.committed = Some(Committed {
+            generation: generation.clone(),
+            tick,
+            cfr1_digest,
+        });
+    }
+
+    fn failure_result(&self, failure: FailureV1) -> MemberResultV1 {
+        match &self.committed {
+            Some(committed) => incomplete_result(
+                self.claim,
+                self.member,
+                &committed.generation,
+                committed.tick,
+                committed.cfr1_digest,
+                failure,
+            ),
+            None => failed_result(self.claim, self.member, self.timeline, failure),
+        }
+    }
+}
+
+async fn repeat<T, B: BackoffV1>(
+    ctl: &mut Ctl<'_, B>,
+    mut call: impl AsyncFnMut() -> Result<T, Failure>,
+) -> Result<T, Flow> {
+    loop {
+        let outcome = call().await;
+        let failure = match outcome {
+            Ok(value) => return Ok(value),
+            Err(failure) => failure,
+        };
+        let decision = ctl.settle(failure).await;
+        if let Decision::Flow(flow) = decision {
+            return Err(flow);
+        }
+    }
+}
+
+async fn creation_failure_of<P: MemberPortsV1>(
+    ports: &mut P,
+    error: ErasureHostErrorV1,
+) -> Failure {
+    let poisoned = error == ErasureHostErrorV1::RecoveryUnavailable && ports.host_poisoned().await;
+    match creation_failure(error, || poisoned) {
+        WorkerFailureV1::Step(step) => confine(step, PLAIN),
+        WorkerFailureV1::PoisonedStop => Failure::Poisoned,
+    }
+}
+
+async fn fork_call<P: MemberPortsV1>(ports: &mut P) -> Result<Ulid, Failure> {
+    let outcome = ports.fork_step().await;
+    match outcome {
+        Ok(timeline) => Ok(timeline),
+        Err(ForkRefusalV1::Guard(failure)) => Err(plain(failure)),
+        Err(ForkRefusalV1::Check(answer)) => Err(Failure::End(answer)),
+        Err(ForkRefusalV1::Create(error)) => Err(creation_failure_of(ports, error).await),
+    }
+}
+
+struct Run<'a, P, B> {
+    ports: &'a mut P,
+    ctl: Ctl<'a, B>,
 }
 
 /// Run one member's steps and return how it ended.
@@ -243,34 +444,19 @@ pub async fn run_member<P: MemberPortsV1, B: BackoffV1>(
 ) -> MemberOutcomeV1 {
     Run {
         ports,
-        backoff,
-        ledger: AttemptLedgerV1::default(),
-        repeats: 0,
-        attempts: 0,
-        claim,
-        member,
-        timeline: None,
-        committed: None,
+        ctl: Ctl {
+            backoff,
+            ledger: AttemptLedgerV1::default(),
+            repeats: 0,
+            attempts: 0,
+            claim,
+            member,
+            timeline: None,
+            committed: None,
+        },
     }
     .execute()
     .await
-}
-
-fn checked<S>(read: GuardedReadV1<S>) -> Result<GuardedReadV1<S>, GuardFailureV1> {
-    if let Some(generation) = read.generation {
-        first_generation_free(generation).map_err(GuardFailureV1::Step)?;
-    }
-    Ok(read)
-}
-
-fn lending_step(
-    error: ErasureHostErrorV1,
-    pending: Option<CounterfactualPendingCommitV1>,
-) -> StepFailureV1 {
-    pending.map_or_else(
-        || lending_failure(error),
-        |pending| resolve_lending_failure(error, pending),
-    )
 }
 
 impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
@@ -295,11 +481,11 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
         match exit {
             Exit::End(answer) => {
                 let failure = self.failure_for(answer).await;
-                MemberOutcomeV1::Ended(self.failure_result(failure))
+                MemberOutcomeV1::Ended(self.ctl.failure_result(failure))
             }
             Exit::Consent(cause) => MemberOutcomeV1::ConsentStopped {
                 cause,
-                result: self.failure_result(cause.failure()),
+                result: self.ctl.failure_result(cause.failure()),
             },
             Exit::Stale => MemberOutcomeV1::StaleStopped,
             Exit::Poisoned => MemberOutcomeV1::PoisonedStopped,
@@ -312,71 +498,10 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
         answer_failure(answer, erased)
     }
 
-    fn failure_result(&self, failure: FailureV1) -> MemberResultV1 {
-        match &self.committed {
-            Some(committed) => incomplete_result(
-                self.claim,
-                self.member,
-                &committed.generation,
-                committed.tick,
-                committed.cfr1_digest,
-                failure,
-            ),
-            None => failed_result(self.claim, self.member, self.timeline, failure),
-        }
-    }
-
-    async fn pause(&mut self, decision: Decision) -> Decision {
-        self.repeats += 1;
-        self.backoff.pause(self.repeats).await;
-        decision
-    }
-
-    async fn decide(&mut self, failure: StepFailureV1) -> Decision {
-        match next_step(failure, &mut self.ledger) {
-            NextStepV1::RepeatStep => self.pause(Decision::Again).await,
-            NextStepV1::NewAttempt => self.pause(Decision::Flow(Flow::Restart)).await,
-            NextStepV1::ResolveAgain(pending) => {
-                self.pause(Decision::Flow(Flow::Resolve(pending))).await
-            }
-            NextStepV1::Stop => Decision::Flow(Flow::Exit(Exit::Stale)),
-            NextStepV1::End(answer) => Decision::Flow(Flow::Exit(Exit::End(answer))),
-        }
-    }
-
-    async fn guard_decision(
-        &mut self,
-        failure: GuardFailureV1,
-        pending: Option<CounterfactualPendingCommitV1>,
-    ) -> Decision {
-        match failure {
-            GuardFailureV1::Consent(cause) => Decision::Flow(Flow::Exit(Exit::Consent(cause))),
-            GuardFailureV1::Step(step) => self.decide(step).await,
-            GuardFailureV1::StalePin => self.decide(stale_pin()).await,
-            GuardFailureV1::Lending(error) => self.decide(lending_step(error, pending)).await,
-        }
-    }
-
-    async fn fork_decision(&mut self, refusal: ForkRefusalV1) -> Decision {
-        match refusal {
-            ForkRefusalV1::Guard(failure) => self.guard_decision(failure, None).await,
-            ForkRefusalV1::Check(answer) => Decision::Flow(Flow::Exit(Exit::End(answer))),
-            ForkRefusalV1::Create(error) => self.creation_decision(error).await,
-        }
-    }
-
-    async fn creation_decision(&mut self, error: ErasureHostErrorV1) -> Decision {
-        let poisoned =
-            error == ErasureHostErrorV1::RecoveryUnavailable && self.ports.host_poisoned().await;
-        match creation_failure(error, || poisoned) {
-            WorkerFailureV1::Step(step) => self.decide(step).await,
-            WorkerFailureV1::PoisonedStop => Decision::Flow(Flow::Exit(Exit::Poisoned)),
-        }
-    }
-
     async fn create_fork(&mut self) -> Result<Ulid, Flow> {
-        let timeline = guarded!(self.ports.fork_step(); refusal => self.fork_decision(refusal));
-        self.timeline = Some(timeline);
+        let ports = &mut *self.ports;
+        let timeline = repeat(&mut self.ctl, async || fork_call(&mut *ports).await).await?;
+        self.ctl.timeline = Some(timeline);
         Ok(timeline)
     }
 
@@ -391,20 +516,26 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
     }
 
     async fn prepare(&mut self) -> Result<(P::Declared, u64), Flow> {
-        let restarted = self.attempts > 0;
-        self.attempts += 1;
-        let read = guarded!(
-            async { self.ports.guarded_read(restarted).await.and_then(checked) };
-            failure => self.guard_decision(failure, None)
-        );
-        let declared = guarded!(
-            self.ports.declare(&read.snapshot); failure => self.decide(failure)
-        );
-        guarded!(
-            self.ports.publish(&declared, read.revocation_epoch);
-            failure => self.guard_decision(failure, None)
-        );
-        Ok((declared, read.revocation_epoch))
+        let restarted = self.ctl.next_attempt();
+        let ports = &mut *self.ports;
+        let read = repeat(&mut self.ctl, async || {
+            ports
+                .guarded_read(restarted)
+                .await
+                .and_then(|read| checked(read, restarted))
+                .map_err(plain)
+        })
+        .await?;
+        let epoch = read.revocation_epoch;
+        let declared = repeat(&mut self.ctl, async || {
+            ports.declare(&read.snapshot).await.map_err(plain_step)
+        })
+        .await?;
+        repeat(&mut self.ctl, async || {
+            ports.publish(&declared, epoch).await.map_err(restartable)
+        })
+        .await?;
+        Ok((declared, epoch))
     }
 
     async fn attempt(&mut self, timeline: Ulid) -> Finished {
@@ -416,23 +547,22 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
             fork_generation: admitted.fork_generation,
             provenance: admitted.provenance,
         };
-        self.progress(&generation, admitted.committed_through_tick, None);
+        self.ctl
+            .progress(&generation, admitted.committed_through_tick, None);
         self.suffix(&generation, admitted.committed_through_tick)
             .await
     }
 
     async fn admit(&mut self, declared: &P::Declared, epoch: u64) -> Result<AdmittedV1, Flow> {
-        let admitted = self.admit_once(declared, epoch).await;
+        let ports = &mut *self.ports;
+        let admitted = repeat(&mut self.ctl, async || {
+            ports.admit(declared, epoch).await.map_err(admission)
+        })
+        .await;
         match admitted {
             Err(Flow::Resolve(pending)) => self.resolve(pending).await,
-            finished => finished,
+            other => other,
         }
-    }
-
-    async fn admit_once(&mut self, declared: &P::Declared, epoch: u64) -> Result<AdmittedV1, Flow> {
-        Ok(guarded!(
-            self.ports.admit(declared, epoch); failure => self.guard_decision(failure, None)
-        ))
     }
 
     async fn resolve(
@@ -440,59 +570,64 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
         mut pending: CounterfactualPendingCommitV1,
     ) -> Result<AdmittedV1, Flow> {
         loop {
-            let outcome = self.ports.resolve_pending(pending).await;
-            let failure = match outcome {
-                Ok(admitted) => return Ok(admitted),
-                Err(failure) => failure,
-            };
-            let decision = self.guard_decision(failure, Some(pending)).await;
-            match decision {
-                Decision::Flow(Flow::Resolve(next)) => pending = next,
-                Decision::Again => {}
-                Decision::Flow(flow) => return Err(flow),
+            let ports = &mut *self.ports;
+            let resolved = repeat(&mut self.ctl, async || {
+                ports
+                    .resolve_pending(pending)
+                    .await
+                    .map_err(|failure| guard_failure(failure, ADMISSION, Some(pending)))
+            })
+            .await;
+            match resolved {
+                Err(Flow::Resolve(next)) => pending = next,
+                other => return other,
             }
         }
-    }
-
-    fn progress(
-        &mut self,
-        generation: &CommittedGenerationV1,
-        tick: u64,
-        cfr1_digest: Option<[u8; 32]>,
-    ) {
-        self.committed = Some(Committed {
-            generation: generation.clone(),
-            tick,
-            cfr1_digest,
-        });
     }
 
     async fn suffix(&mut self, generation: &CommittedGenerationV1, first_tick: u64) -> Finished {
         let mut tick = first_tick;
         loop {
-            let outcome = guarded!(
-                self.ports.suffix_step(); failure => self.guard_decision(failure, None)
-            );
+            let ports = &mut *self.ports;
+            let outcome = repeat(&mut self.ctl, async || {
+                ports.suffix_step().await.map_err(plain)
+            })
+            .await?;
             match outcome {
                 SuffixOutcomeV1::Paused {
                     committed_through_tick,
                 } => {
                     tick = committed_through_tick;
-                    self.progress(generation, tick, None);
+                    self.ctl.progress(generation, tick, None);
                 }
                 SuffixOutcomeV1::Completed(result) => {
                     return self.complete(generation, tick, &result).await;
                 }
                 SuffixOutcomeV1::Failed { failure, result } => {
-                    tick = result.committed_through_tick.unwrap_or(tick);
-                    self.progress(generation, tick, Some(result.result_digest));
-                    let decision = self.decide(failure).await;
-                    if let Decision::Flow(flow) = decision {
-                        return Err(flow);
-                    }
+                    tick = self
+                        .sealed_failure(generation, tick, failure, &result)
+                        .await?;
                 }
             }
         }
+    }
+
+    async fn sealed_failure(
+        &mut self,
+        generation: &CommittedGenerationV1,
+        tick: u64,
+        failure: StepFailureV1,
+        result: &CounterfactualResultV1,
+    ) -> Result<u64, Flow> {
+        let tick = result.committed_through_tick.unwrap_or(tick);
+        self.ctl
+            .progress(generation, tick, Some(result.result_digest));
+        let decision = self.ctl.settle(plain_step(failure)).await;
+        if let Decision::Flow(flow) = decision {
+            return Err(flow);
+        }
+        self.ctl.progress(generation, tick, None);
+        Ok(tick)
     }
 
     async fn complete(
@@ -502,12 +637,16 @@ impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
         result: &CounterfactualResultV1,
     ) -> Finished {
         let tick = result.committed_through_tick.unwrap_or(tick);
-        self.progress(generation, tick, Some(result.result_digest));
-        guarded!(
-            self.ports.verify_recorded_graph(); failure => self.guard_decision(failure, None)
-        );
-        complete_result(self.claim, self.member, generation, result)
-            .map_err(|_| Flow::Exit(Exit::End(INTERNAL)))
+        self.ctl
+            .progress(generation, tick, Some(result.result_digest));
+        let record = complete_result(self.ctl.claim, self.ctl.member, generation, result)
+            .map_err(|_| Flow::Exit(Exit::End(INTERNAL)))?;
+        let ports = &mut *self.ports;
+        repeat(&mut self.ctl, async || {
+            ports.verify_recorded_graph().await.map_err(plain)
+        })
+        .await?;
+        Ok(record)
     }
 }
 
