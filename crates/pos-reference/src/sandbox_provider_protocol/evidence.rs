@@ -1,32 +1,3 @@
-//! The ADR-069 R9 V1 attempt evidence records and their verifier, as R10
-//! extends them with the provider stdio channels and the stdin feed, and R14
-//! with the Local network readback and the network and replay setup
-//! failures.
-//!
-//! Three closed, unsigned, self-digested records carry the evidence that the
-//! runtime-signed SPR1, SAU1 and RLS1 bind by digest (R9 §4):
-//!
-//! * [`RequestedConfigurationEvidence`] (RQE1): the transient unit's
-//!   requested properties and the typed readback that verified them;
-//! * [`KernelObservationEvidence`] (KOE1): the kernel observation of the
-//!   released unit. Its self-digest *is* `observed_state_digest`;
-//! * [`TerminationEvidence`] (TME2): everything the terminal code depends on,
-//!   with the cgroup counter sources as read.
-//!
-//! Each record has one encoder and one strict decoder, and the encoder
-//! validates by decoding what it encoded, so both directions apply the same
-//! rules. A decoded record satisfies every R9 §6 rule that the record alone
-//! can decide. [`AttemptEvidence::verify`] applies the rules that need the
-//! three records together with their grant, ELM1 limits and `ReadyV1`,
-//! [`AttemptEvidence::verify_receipt`] binds them to SPR1, and
-//! [`AttemptEvidence::verify_response`] authenticates the complete signed
-//! response that binds them: AGR1, the SAU1 chain, SPR1, SPY1 and the
-//! `ReleaseV1` sent.
-//!
-//! The negative-probe digest is not a record: SPR1 ordinal 21 is the admitted
-//! HCP1's ordinal 7, which [`super::AdmittedSandboxProvider`] enforces when
-//! it authenticates a receipt (R9 §4.5).
-
 mod counters;
 mod observed;
 mod requested;
@@ -72,17 +43,11 @@ type Result<T> = std::result::Result<T, SandboxProviderProtocolError>;
 
 const TERMINAL_HOLD_SERVICE_TYPE: &str = "exec";
 
-/// ELM1 limit IDs the verifier reads (ADR-069 §8).
 const OUTPUT_BYTES_LIMIT: u8 = 8;
 const WORK_BYTES_LIMIT: u8 = 9;
 const LIVE_ATTEMPTS_LIMIT: u8 = 13;
 const INCOMPLETE_INPUTS_LIMIT: u8 = 14;
 
-/// The tmpfs block size (`f_bsize`, the page size) of an admitted
-/// architecture: `/work` capacity is ELM1 limit 9 rounded up to a multiple
-/// of it (R9 §4.4). `x86_64` has one page size. An `aarch64` kernel may use
-/// any of three, and no admitted record (HCP1, SCS1 or the policy) pins
-/// one, so each of them is a candidate.
 const fn work_block_bytes(architecture: SandboxArchitecture) -> &'static [u64] {
     match architecture {
         SandboxArchitecture::X86_64 => &[4096],
@@ -90,7 +55,6 @@ const fn work_block_bytes(architecture: SandboxArchitecture) -> &'static [u64] {
     }
 }
 
-/// Each closed code is its R9 number, and every other number is rejected.
 macro_rules! closed_codes {
     ($($name:ident: [$($variant:ident),+ $(,)?];)+) => {$(
         impl TryFrom<u8> for $name {
@@ -151,7 +115,6 @@ closed_codes! {
     ReadbackFirewallPolicy: [Accept, Drop];
 }
 
-/// One closed code field.
 fn code<T>(value: &Value) -> Result<T>
 where
     T: TryFrom<u8, Error = SandboxProviderProtocolError>,
@@ -167,7 +130,6 @@ fn code_value<T: Into<u8>>(code: T) -> Value {
     uint_value(u64::from(code.into()))
 }
 
-/// A nullable field: `null`, or a value `decode` accepts.
 fn optional<T>(value: &Value, decode: impl FnOnce(&Value) -> Result<T>) -> Result<Option<T>> {
     if value == &Value::Null {
         Ok(None)
@@ -180,7 +142,6 @@ fn optional_value<T>(value: Option<T>, encode: impl FnOnce(T) -> Value) -> Value
     value.map_or(Value::Null, encode)
 }
 
-/// An unsigned integer within `range`.
 fn uint_in(value: &Value, range: RangeInclusive<u64>) -> Result<u64> {
     uint(value).and_then(|number| {
         if range.contains(&number) {
@@ -191,7 +152,6 @@ fn uint_in(value: &Value, range: RangeInclusive<u64>) -> Result<u64> {
     })
 }
 
-/// An unsigned integer within `range`, as a `u32`.
 fn u32_in(value: &Value, range: RangeInclusive<u32>) -> Result<u32> {
     uint(value).and_then(|number| {
         u32::try_from(number)
@@ -201,7 +161,6 @@ fn u32_in(value: &Value, range: RangeInclusive<u32>) -> Result<u32> {
     })
 }
 
-/// A `digest32`, which is never 32 zero bytes (R9 §4.1).
 fn digest(value: &Value) -> Result<[u8; 32]> {
     digest32(value).and_then(|digest| {
         if digest == [0; 32] {
@@ -216,15 +175,12 @@ fn digest_value(digest: &[u8; 32]) -> Value {
     bytes_value(digest)
 }
 
-/// The canonical bytes of the self-digested wrapper `[unsigned, digest]`.
 fn seal(magic: &str, unsigned: Vec<Value>) -> Result<Vec<u8>> {
     let unsigned = Value::Array(unsigned);
     record_digest(magic, &unsigned)
         .and_then(|digest| encode(&Value::Array(vec![unsigned, bytes_value(&digest)])))
 }
 
-/// Decode one complete self-digested record of at most `max_bytes`: its
-/// fields first, then its self-digest.
 fn open<T, const N: usize>(
     bytes: &[u8],
     magic: &str,
@@ -249,52 +205,28 @@ const fn consistent(holds: bool) -> Result<()> {
     }
 }
 
-/// What a verifier holds besides the three records of one attempt.
 #[derive(Clone, Copy, Debug)]
 pub struct AttemptEvidenceContext<'a> {
-    /// AGR1 `attempt-id`.
     pub attempt_id: [u8; 16],
-    /// The AGR1 self-digest.
     pub agr1_digest: [u8; 32],
-    /// AGR1 `elm1-digest`.
     pub elm1_digest: [u8; 32],
-    /// The ELM1 record, which must digest to `elm1_digest`.
     pub limits: EffectiveLimitRecord<'a>,
-    /// The admitted execution mode.
     pub mode: SandboxExecutionMode,
-    /// The admitted host architecture (HCP1 and SCS1), which fixes the
-    /// `/work` block size.
     pub architecture: SandboxArchitecture,
-    /// The exact selected SCS1 used to verify the `SystemCallFilter` readback.
     pub syscall_set: &'a SandboxSyscallSet,
-    /// The accepted `ReadyV1`; `None` when none was accepted.
     pub ready: Option<&'a LauncherReady>,
-    /// The provider's own namespaces, retained once for the runtime.
     pub provider_namespaces: &'a [NamespaceIdentity; 6],
-    /// The endpoints of the LPS1 `network-capability` records that the
-    /// AGR1-bound NXP1 plans name, in any order (R14 §3.5 rule 4). The
-    /// verifier maps IPv4-mapped addresses and drops duplicates. Empty
-    /// for a mode other than Local, and in V1.
     pub planned_endpoints: &'a [SocketAddr],
 }
 
-/// The ELM1 a verifier holds: its limits and the other fields its
-/// self-digest commits to.
 #[derive(Clone, Copy, Debug)]
 pub struct EffectiveLimitRecord<'a> {
-    /// The effective limits.
     pub limits: &'a [SandboxLimit],
-    /// The broker hard-caps digest.
     pub broker_caps_digest: [u8; 32],
-    /// The APT1 digest.
     pub apt1_digest: [u8; 32],
-    /// The LPS1 digest.
     pub lps1_digest: [u8; 32],
-    /// The execution-profile digest.
     pub execution_profile_digest: [u8; 32],
-    /// The fixture digest.
     pub fixture_digest: [u8; 32],
-    /// The runtime-attestation key ID.
     pub runtime_attestation_key_id: &'a str,
 }
 
@@ -312,7 +244,6 @@ impl EffectiveLimitRecord<'_> {
     }
 }
 
-/// The RQE1, KOE1 and TME2 of one attempt, verified together.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttemptEvidence {
     requested: RequestedConfigurationEvidence,
@@ -322,9 +253,6 @@ pub struct AttemptEvidence {
 
 #[cfg(any(test, feature = "test-support"))]
 impl AttemptEvidence {
-    /// Records a test already holds as verified, so that it can
-    /// authenticate the response that binds them with
-    /// [`AttemptEvidence::verify_response`].
     #[must_use]
     pub const fn fixture(
         requested: RequestedConfigurationEvidence,
@@ -340,16 +268,6 @@ impl AttemptEvidence {
 }
 
 impl AttemptEvidence {
-    /// Verify the three records of one attempt against what the verifier
-    /// holds. `previous` is the verified evidence whose termination the new
-    /// record succeeds, if it is a successor.
-    ///
-    /// The rules check the KOE1 bindings to RQE1, `ReadyV1` and the runtime;
-    /// every attempt and grant binding; the nullability that follows the mode
-    /// and ELM1; the terminal-hold configuration and runtime-timeout proof
-    /// invariants; the admission ledger and the output ceiling; the recomputed
-    /// contradiction and terminal code; and the successor copy rule.
-    ///
     /// # Errors
     /// `InconsistentFields` when any rule fails.
     pub fn verify(
@@ -401,13 +319,6 @@ impl AttemptEvidence {
         )
     }
 
-    /// Verify that SPR1 binds these records (R9 §6 rules 5 and 6): the
-    /// attempt, grant and ELM1; ordinals 19, 20 and 22; the `ReadyV1` digest
-    /// that KOE1 binds; and a `ReleaseV1` exactly when TME2 progress is 2.
-    ///
-    /// Ordinal 21 is checked against the admitted HCP1 when the receipt is
-    /// authenticated.
-    ///
     /// # Errors
     /// `InconsistentFields` when a binding fails.
     pub fn verify_receipt(&self, receipt: &SandboxProviderReceipt) -> Result<()> {
@@ -431,21 +342,6 @@ impl AttemptEvidence {
         )
     }
 
-    /// Authenticate the complete signed response of this attempt under
-    /// `key`, the admitted runtime-attestation key (R9 §6 rules 5, 6, 8 and
-    /// 10, with ADR-069 §4).
-    ///
-    /// Every signed record must verify under `key`. AGR1 must be the grant
-    /// SPR1 and SPY1 name, with its request, attempt, ELM1, authority and
-    /// epochs. SPR1 must bind these records and copy
-    /// `negative_probe_evidence`, the admitted HCP1 ordinal 7. The SAU1 chain
-    /// must be complete and bind KOE1 (events 11 to 13) and TME2 (events 0
-    /// to 10). SPY1's outcome and its terminal event must be TME2's terminal
-    /// code, and a `ReleaseV1` exists exactly when SPR1 names one: it binds
-    /// the KOE1 digest, which must then have status 0. A `Completed` SPY1's
-    /// output descriptor must be exactly as long as TME2
-    /// `output-capture.accepted-bytes` (R10 I6).
-    ///
     /// # Errors
     /// The decoders' closed errors, `SignatureInvalid` for a signature that
     /// does not verify under `key`, and `InconsistentFields` when a binding
@@ -473,10 +369,6 @@ impl AttemptEvidence {
         self.released(response.release, &receipt, key)
     }
 
-    /// Rule 8: SPY1's outcome is the one TME2's code selects, and its last
-    /// event is that code; `Completed` has no terminal event, and code 0
-    /// never occurs. A `Completed` output descriptor is exactly as long as
-    /// the captured output TME2 records.
     fn reported(&self, result: &SandboxProviderResult) -> bool {
         let termination = self.termination.fields();
         let code = termination.terminal_code;
@@ -494,9 +386,6 @@ impl AttemptEvidence {
             })
     }
 
-    /// Rule 6's RLS1 binding: a `ReleaseV1` exactly when SPR1 names one,
-    /// signed under `key`, for this attempt and `ReadyV1`, under SPR1's
-    /// authority, with the KOE1 digest of a status 0 observation.
     fn released(
         &self,
         release: Option<&[u8]>,
@@ -540,9 +429,6 @@ impl AttemptEvidence {
         }
     }
 
-    /// Rule 5, and rule 6's RQE1 binding: one attempt and grant throughout,
-    /// TME2 binds KOE1 and ELM1, KOE1 binds RQE1, and RQE1 is
-    /// `NotRequested` exactly when TME2 progress is 0.
     fn bound(&self, context: &AttemptEvidenceContext<'_>) -> bool {
         let (requested, observed, termination) = (
             self.requested.fields(),
@@ -573,9 +459,6 @@ impl AttemptEvidence {
                 == (termination.progress == AttemptProgressCode::NotStarted)
     }
 
-    /// Rule 4: KOE1 binds exactly the accepted `ReadyV1`, and an observation
-    /// agrees with it, with the runtime's namespaces, with ELM1 limit 9 and,
-    /// by R14 rules 2 and 4, with the mode and the planned endpoints.
     fn observation_bound(&self, context: &AttemptEvidenceContext<'_>, work_limit: u64) -> bool {
         match (&self.observed.fields().status, context.ready) {
             (KernelObservationStatus::NotReached, None) => true,
@@ -597,9 +480,6 @@ impl AttemptEvidence {
         }
     }
 
-    /// Rule 2's nullability that follows the mode and ELM1 limit 9
-    /// (R9 §4.6.3): `local-network` and `work-after`; and R14 rule 2's
-    /// modes of `launch-failure` 6 (Local) and 7 (Replay).
     fn termination_shaped(&self, mode: SandboxExecutionMode, work_limit: u64) -> bool {
         let termination = self.termination.fields();
         let released = termination.progress == AttemptProgressCode::Released;
@@ -613,8 +493,6 @@ impl AttemptEvidence {
             }
     }
 
-    /// `work-after` follows ELM1 limit 9 and KOE1, and `launch-failure` 6
-    /// is Local's and 7 is Replay's (R14 rule 2).
     fn setup_shaped(&self, mode: SandboxExecutionMode, work_limit: u64) -> bool {
         self.work_after_shaped(work_limit)
             && match self.termination.fields().launch_failure {
@@ -624,13 +502,6 @@ impl AttemptEvidence {
             }
     }
 
-    /// `work-after` may be present only when ELM1 limit 9 is nonzero and
-    /// KOE1 has status 0: `/work` is read only through the handle that
-    /// observation opened. Any null `work-after` passes this shape check;
-    /// whether one was required is left to the classifier, which selects a
-    /// null after a status-0 KOE1 with `/work` as missing evidence (code 2).
-    /// After a failed KOE1 (status 1 or 2) a null one is valid (owner
-    /// decision 2026-11-19, R9 amendment review).
     const fn work_after_shaped(&self, work_limit: u64) -> bool {
         let observed = matches!(
             self.observed.fields().status,
@@ -639,9 +510,6 @@ impl AttemptEvidence {
         self.termination.fields().work_after.is_none() || (work_limit != 0 && observed)
     }
 
-    /// Rule 9: the admission ledger is within ELM1 IDs 13 and 14, and the
-    /// output capture accepts at most ELM1 ID 8 bytes and reaches the
-    /// ceiling only at exactly that many (R10 §4.6).
     fn ledger_within(&self, limits: Limits) -> bool {
         let termination = self.termination.fields();
         termination.admission.active_attempts <= limits.live_attempts
@@ -652,8 +520,6 @@ impl AttemptEvidence {
             })
     }
 
-    /// Rule 7: the recorded contradiction and terminal code are the ones
-    /// R9 §4.6.4 and §4.6.5 select.
     fn classified(&self) -> bool {
         let classification = self
             .termination
@@ -664,8 +530,6 @@ impl AttemptEvidence {
             && classification.code() == termination.terminal_code
     }
 
-    /// Rule 7's chain: a first record names no predecessor, and a successor
-    /// names the verified first termination record it copies (R9 §4.7).
     fn chained(&self, previous: Option<&Self>) -> bool {
         match (
             self.termination.fields().previous_termination_digest,
@@ -681,24 +545,15 @@ impl AttemptEvidence {
     }
 }
 
-/// One complete post-admission `execute` response, without its output
-/// SBC1 records, and the `ReleaseV1` the provider sent (ADR-069 §4).
 #[derive(Clone, Copy, Debug)]
 pub struct AttemptResponse<'a> {
-    /// The AGR1 bytes.
     pub grant: &'a [u8],
-    /// The SAU1 chain, from sequence zero.
     pub audit: &'a [Vec<u8>],
-    /// The SPR1 bytes.
     pub receipt: &'a [u8],
-    /// The SPY1 bytes.
     pub result: &'a [u8],
-    /// The `ReleaseV1` bytes; `None` when none was sent.
     pub release: Option<&'a [u8]>,
 }
 
-/// AGR1 is the grant that SPR1 and SPY1 name: its request, attempt, ELM1,
-/// key, the authority digests both records carry, and the epochs.
 fn granted(
     grant: &AdmissionGrant,
     receipt: &SandboxProviderReceipt,
@@ -748,7 +603,6 @@ fn granted(
     by_grant == by_records
 }
 
-/// The ELM1 limits the verifier reads.
 #[derive(Clone, Copy)]
 struct Limits {
     output: u64,
@@ -758,7 +612,6 @@ struct Limits {
 }
 
 impl Limits {
-    /// The limits of `record`, once it digests to `elm1_digest`.
     fn of(record: &EffectiveLimitRecord<'_>, elm1_digest: [u8; 32]) -> Result<Self> {
         consistent(record.digest()? == elm1_digest)?;
         let limit = |id| {
@@ -778,8 +631,6 @@ impl Limits {
     }
 }
 
-/// A status-0 observation's `/work` capacity follows ELM1 limit 9 and the
-/// architecture, and its network readback the mode and plans.
 fn observation_planned(
     observation: &ObservedKernelState,
     work_limit: u64,
@@ -792,8 +643,6 @@ fn observation_planned(
     ) && network_readback_planned(observation.network_readback.as_ref(), context)
 }
 
-/// R14 rules 2 and 4: a status-0 KOE1 has a network readback exactly in
-/// Local mode, and a readback follows the planned endpoints.
 fn network_readback_planned(
     readback: Option<&LocalNetworkReadback>,
     context: &AttemptEvidenceContext<'_>,
@@ -804,8 +653,6 @@ fn network_readback_planned(
     })
 }
 
-/// KOE1 `work` is null exactly when ELM1 limit 9 is zero, and otherwise its
-/// capacity is exactly the limit rounded up to one of `blocks`.
 fn work_capacity_matches(work: Option<super::WorkMountFacts>, limit: u64, blocks: &[u64]) -> bool {
     work.map_or(limit == 0, |work| {
         limit != 0

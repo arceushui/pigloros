@@ -1,22 +1,3 @@
-//! The selector side of starting one provider runtime (ADR-069 R11 §5.0).
-//!
-//! With no SIR1 pending, the selector:
-//!
-//! 1. has the port stop every stale runtime and recovery unit (step 2);
-//! 2. removes a stale endpoint leaf only when it is a root-owned mode-0600
-//!    socket that refuses connections, re-checking its parent and its device
-//!    and inode before `unlinkat` (step 3, owner decision O3);
-//! 3. allocates the runtime slot before any provider process exists (step 4);
-//! 4. has the port start the slot's unit and wait for readiness (steps 5, 6);
-//! 5. checks the reported main process against the kernel: its start ticks,
-//!    its cgroup, and the BLAKE3 digest of its executable against the SIC1
-//!    kind-11 digest (step 7);
-//! 6. connects, requires every peer to be that main process, sends `describe`
-//!    and binds the slot to the process (step 8).
-//!
-//! Every failure keeps admission closed. Nothing here creates a process:
-//! systemd starts the runtime when the port asks it to (ADR-087 A.3).
-
 use std::ffi::OsString;
 use std::fs::File;
 use std::num::NonZeroU64;
@@ -43,21 +24,11 @@ use crate::selector::runtime_lifecycle::{
 };
 use crate::selector::SelectorBoundaryError;
 
-/// The bound of the whole stale-unit termination: ADR-069 §9's 10 s restart
-/// bound. The adapter's fixed per-unit stop phases fit inside §9's 5 s
-/// forced-cleanup ceiling (owner reading, 2026-11-15).
 const STALE_TERMINATION_BOUND: Duration = Duration::from_secs(10);
-/// systemd fails the start job after the unit's 30 s `TimeoutStartUSec`; the
-/// selector waits 2 s longer, so the manager's own timeout ends the job first
-/// (owner decision, 2026-11-15).
 const RUNTIME_START_BOUND: Duration = Duration::from_secs(32);
 
-/// The BLAKE3 digest of a process's executable, read at most `length + 1`
-/// bytes deep. Production uses
-/// [`crate::selector::runtime_lifecycle::proc_executable_digest`].
 pub(super) type ExecutableDigest = fn(NonZeroU64, u64) -> Result<[u8; 32], SelectorBoundaryError>;
 
-/// Start the selected provider's runtime and admit exactly its main process.
 pub(super) fn start_provider_runtime(
     port: &dyn ProviderLifecyclePort,
     admitted: &AdmittedSelectorProvider,
@@ -102,14 +73,6 @@ fn terminate_stale_runtimes(
     })
 }
 
-/// R11 §5.0 steps 5 to 8 for one allocated slot.
-///
-/// Once the port reports the unit started, every later failure (a wrong
-/// echo, a kernel check, the connection or `describe`) stops it again
-/// through `terminate_stale_runtimes`, the only stop operation (R11 §8.6),
-/// under a fresh 10 s bound: what remains of the start deadline may already
-/// be spent (a `describe` that hangs for its whole I/O timeout). The original
-/// failure is returned whatever that stop reports.
 fn start_and_admit(
     port: &dyn ProviderLifecyclePort,
     admitted: &AdmittedSelectorProvider,
@@ -138,15 +101,12 @@ fn start_and_admit(
         })
 }
 
-/// Stop a started but unadmitted runtime within a fresh 10 s bound (R11 §8.6
-/// "within 10 s"); its own failure changes nothing.
 pub(super) fn stop_unadmitted_runtime(port: &dyn ProviderLifecyclePort) {
     deadline_after(STALE_TERMINATION_BOUND)
         .and_then(|deadline| terminate_stale_runtimes(port, deadline))
         .ok();
 }
 
-/// R11 §5.0 step 7: the observed main process, as the kernel reports it.
 fn verify_started_process(
     observed: &StartedRuntimeObservation,
     binary: &AdmittedProviderBinary,
@@ -172,7 +132,6 @@ pub(super) fn remove_stale_endpoints(
         .and_then(|()| remove_stale_endpoint(Path::new("/"), control, ROOT_UID))
 }
 
-/// R11 §5.0 step 3: remove one stale endpoint leaf, or prove none exists.
 fn remove_stale_endpoint(
     ancestry_root: &Path,
     endpoint: &Path,
@@ -215,8 +174,6 @@ fn remove_stale_endpoint(
         })
 }
 
-/// `None` when the leaf is absent; otherwise its identity, which must be a
-/// socket with the expected owner and mode `0600`.
 fn stale_socket(
     parent: &File,
     leaf: &OsString,
@@ -228,7 +185,6 @@ fn stale_socket(
     }
 }
 
-/// R11 §5.0 step 8: only the observed main process may answer.
 fn admit_started_runtime(
     admitted: &AdmittedSelectorProvider,
     slot: ProviderRuntimeSlot,
@@ -341,7 +297,6 @@ mod tests {
             }
         }
 
-        // Normal open never runs a recovery operation.
         fn terminate_previous_runtime(
             &self,
             _target: &crate::selector::recovery::PreviousRuntimeTarget<'_>,
@@ -425,15 +380,10 @@ mod tests {
         Ok(())
     }
 
-    /// Every failure after the port reported a started unit stops it again
-    /// under a fresh 10 s bound, never the 32 s start deadline; a refused
-    /// start stops nothing.
     #[test]
     fn a_started_but_unadmitted_runtime_is_stopped_again() -> TestResult {
         let (admitted, _, binary) = fixture()?;
         for (stale, start, digest, expected) in [
-            // A wrong echo fails before any kernel check: the failing digest
-            // is never reached.
             (
                 Reply::Echo,
                 Reply::WrongChallenge,
@@ -452,8 +402,6 @@ mod tests {
                 OTHER_DIGEST,
                 SelectorBoundaryError::ArtifactInvalid,
             ),
-            // Every kernel check passes, but the endpoints are absent, so
-            // the transport is refused; a failing stop keeps that error.
             (
                 Reply::Refuse,
                 Reply::Echo,
