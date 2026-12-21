@@ -294,6 +294,7 @@ fn a_trigger_that_does_not_decode_or_is_not_finite_is_unusable() -> TestResult {
         event(EVENT_TYPE_SIGNAL_AREA_A, 2),
         signal_event(EVENT_TYPE_SIGNAL_AREA_A, 3, f64::NAN),
         signal_event(EVENT_TYPE_SIGNAL_AREA_A, 4, f64::INFINITY),
+        signal_event(EVENT_TYPE_SIGNAL_AREA_A, 5, f64::NEG_INFINITY),
     ];
     let output = step(SocietyArea::B, &events)?;
     let only = only_output(&output);
@@ -307,6 +308,48 @@ fn a_trigger_that_does_not_decode_or_is_not_finite_is_unusable() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn unusable_triggers_between_usable_ones_are_ignored_and_not_declared() -> TestResult {
+    let events = [
+        signal_event(EVENT_TYPE_SIGNAL_AREA_A, 1, 0.5),
+        event(EVENT_TYPE_SIGNAL_AREA_A, 2),
+        signal_event(EVENT_TYPE_SIGNAL_AREA_A, 3, f64::NAN),
+        signal_event(EVENT_TYPE_SIGNAL_AREA_A, 4, 0.25),
+    ];
+    let output = step(SocietyArea::B, &events)?;
+    let only = only_output(&output);
+    assert_signal(&only.draft, SocietyDimension::Opinion, 0.125)?;
+    assert_eq!(only.direct_inputs, committed(&[1, 4]));
+    Ok(())
+}
+
+#[test]
+fn a_negative_zero_or_underflowing_product_is_emitted_as_positive_zero() -> TestResult {
+    let tiny_negative = -5e-324_f64;
+    assert_eq!(tiny_negative.to_bits(), 0x8000_0000_0000_0001);
+    for value in [-0.0_f64, tiny_negative] {
+        let from_a = [signal_event(EVENT_TYPE_SIGNAL_AREA_A, 1, value)];
+        let b = step(SocietyArea::B, &from_a)?;
+        assert_signal(&only_output(&b).draft, SocietyDimension::Opinion, 0.0)?;
+        assert_eq!(only_output(&b).direct_inputs, committed(&[1]));
+    }
+    let from_b = [signal_event(EVENT_TYPE_SIGNAL_AREA_B, 2, -0.0)];
+    let c = step(SocietyArea::C, &from_b)?;
+    assert_signal(&only_output(&c).draft, SocietyDimension::Economy, 0.0)?;
+    assert_eq!(only_output(&c).direct_inputs, committed(&[2]));
+    Ok(())
+}
+
+#[test]
+fn a_nonzero_underflow_result_is_kept_exactly() -> TestResult {
+    let tiny_negative = -5e-324_f64;
+    let from_b = [signal_event(EVENT_TYPE_SIGNAL_AREA_B, 2, tiny_negative)];
+    let c = step(SocietyArea::C, &from_b)?;
+    let signal = signal_of(&only_output(&c).draft)?;
+    assert_eq!(signal.value.to_bits(), tiny_negative.to_bits());
+    Ok(())
+}
+
 fn chain(a_value: f64) -> TestResult<[StepOutput; 2]> {
     let from_a = [signal_event(EVENT_TYPE_SIGNAL_AREA_A, 1, a_value)];
     let b = step(SocietyArea::B, &from_a)?;
@@ -316,7 +359,7 @@ fn chain(a_value: f64) -> TestResult<[StepOutput; 2]> {
 }
 
 #[test]
-fn the_cascade_scales_through_b_and_c_for_each_area_a_value() -> TestResult {
+fn chaining_b_then_c_through_from_events_scales_each_area_a_value() -> TestResult {
     let rows = [
         (0.0, 0.0, 0.0),
         (0.25, 0.125, 0.09375),
@@ -326,6 +369,8 @@ fn the_cascade_scales_through_b_and_c_for_each_area_a_value() -> TestResult {
         let [b, c] = chain(a_value)?;
         assert_signal(&only_output(&b).draft, SocietyDimension::Opinion, b_value)?;
         assert_signal(&only_output(&c).draft, SocietyDimension::Economy, c_value)?;
+        assert_eq!(only_output(&b).direct_inputs, committed(&[1]));
+        assert_eq!(only_output(&c).direct_inputs, committed(&[2]));
     }
     Ok(())
 }

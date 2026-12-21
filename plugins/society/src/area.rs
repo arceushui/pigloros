@@ -211,13 +211,23 @@ fn usable_triggers(trigger: SocietyArea, events: &[Event]) -> Vec<(Seq, f64)> {
         .collect()
 }
 
+fn without_negative_zero(value: f64) -> f64 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
 fn event_reaction(
     trigger: SocietyArea,
     factor: f64,
     events: &[Event],
 ) -> (f64, Vec<DirectInputRefV1>) {
     let usable = usable_triggers(trigger, events);
-    let value = usable.last().map_or(0.0, |(_, value)| factor * value);
+    let value = usable
+        .last()
+        .map_or(0.0, |(_, value)| without_negative_zero(factor * value));
     let inputs = usable
         .iter()
         .map(|(seq, _)| DirectInputRefV1::CommittedEvent { seq: *seq })
@@ -249,7 +259,7 @@ impl Driver for SocietyAreaDriver {
         observations: ObservationView<'_>,
     ) -> Result<StepOutput, RuntimeError> {
         let (value, direct_inputs) = match self.area.reaction() {
-            Some((trigger, value)) => event_reaction(trigger, value, observations.events()),
+            Some((trigger, factor)) => event_reaction(trigger, factor, observations.events()),
             None => intervention_reaction(observations.interventions()),
         };
         let signal = SocietySignal {
