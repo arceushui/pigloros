@@ -381,8 +381,13 @@ struct ServeArgs {
 
 impl ServeArgs {
     /// Whether the serve reads the serve unit's systemd credentials.
-    const fn uses_credentials(&self) -> bool {
-        self.require_local_fork_authority || self.require_local_erasure || self.owner_store
+    fn uses_credentials(&self) -> bool {
+        [
+            self.require_local_fork_authority,
+            self.require_local_erasure,
+            self.owner_store,
+        ]
+        .contains(&true)
     }
 }
 
@@ -410,12 +415,19 @@ fn boolean_serve_flag<'a>(
             &mut flags.require_local_erasure,
             "Local erasure option may be specified once",
         )),
-        "--owner-store" if OWNER_STORE_COMPILED => Some((
-            &mut flags.owner_store,
-            "Owner store option may be specified once",
-        )),
-        _ => None,
+        _ => owner_store_flag(flags, arg),
     }
+}
+
+/// The `--owner-store` flag when this build composes the owner store.
+fn owner_store_flag<'a>(
+    flags: &'a mut ServeFlags,
+    arg: &str,
+) -> Option<(&'a mut bool, &'static str)> {
+    (OWNER_STORE_COMPILED && arg == "--owner-store").then_some((
+        &mut flags.owner_store,
+        "Owner store option may be specified once",
+    ))
 }
 
 /// Set a boolean `serve` flag that may be given once.
@@ -501,6 +513,14 @@ fn owner_store_refusal(flags: &ServeFlags, has_sqlite_path: bool) -> Option<&'st
     .find_map(|(refused, text)| refused.then_some(text))
 }
 
+/// The error of a serve composition that needs an `SQLite` path it was not given
+/// or that mixes the owner store with another store composition.
+fn sqlite_refusal(flags: &ServeFlags, has_sqlite_path: bool) -> Option<&'static str> {
+    sqlite_requirement(flags)
+        .filter(|_| !has_sqlite_path)
+        .or_else(|| owner_store_refusal(flags, has_sqlite_path))
+}
+
 fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
     let flags = parse_serve_flags(args)?;
     if flags.positional.len() > 2 {
@@ -511,11 +531,8 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
         .first()
         .map_or(Ok("127.0.0.1:8080".parse()?), |value| value.parse())?;
     let sqlite_path = flags.positional.get(1).cloned();
-    if let Some(requirement) = sqlite_requirement(&flags).filter(|_| sqlite_path.is_none()) {
+    if let Some(requirement) = sqlite_refusal(&flags, sqlite_path.is_some()) {
         return Err(requirement.into());
-    }
-    if let Some(refusal) = owner_store_refusal(&flags, sqlite_path.is_some()) {
-        return Err(refusal.into());
     }
     Ok(ServeArgs {
         addr,
@@ -652,6 +669,18 @@ async fn serve_request(
                 .await;
         }
     }
+    serve_sibling_store(request, composition, credentials, shutdown, environment).await
+}
+
+/// The serve over the sibling store composition: the shared mode lock is held
+/// for the whole serve.
+async fn serve_sibling_store(
+    request: &ServeRequest,
+    composition: GatewayServeCompositionV1,
+    credentials: Option<&Path>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    environment: LedgerEnvironment,
+) -> Result<(), RunError> {
     let lock = request
         .args
         .sqlite_path
