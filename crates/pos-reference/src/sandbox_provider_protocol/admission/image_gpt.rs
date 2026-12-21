@@ -1,8 +1,3 @@
-//! Read-only GPT/SIM1 comparison; no dissection, repair or activation authority.
-//!
-//! Layout and CRC fields follow UEFI 2.10 chapter 5. Sector probing follows
-//! systemd v260.2's `probe_sector_size`, including ambiguous-header rejection.
-
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 
@@ -304,7 +299,6 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-    // Only the length and partition table are read by GPT admission.
     fn layout_manifest(
         architecture: SandboxArchitecture,
         image: &[u8],
@@ -352,7 +346,6 @@ mod tests {
         Ok(())
     }
 
-    // GPT header field offsets (UEFI 2.10 table 5.21).
     const SECTOR: usize = 512;
     const FIRST_USABLE: usize = 40;
     const LAST_USABLE: usize = 48;
@@ -361,8 +354,6 @@ mod tests {
     const ENTRY_COUNT: usize = 80;
     const ENTRY_SIZE: usize = 84;
 
-    /// One GPT edit: its description, whether admission accepts it, and the
-    /// edit itself. `GptImage::finish` repairs every CRC afterwards.
     type GptCase = (&'static str, bool, fn(&mut GptImage) -> TestResult);
 
     #[test]
@@ -378,7 +369,6 @@ mod tests {
             entries: 2,
             crc: 0,
         };
-        // Every other bound holds with room to spare for both headers.
         assert_eq!(header(100, 100).validate_bounds(512, 3287, true), Ok(()));
         assert_eq!(
             header(100, 50).validate_bounds(512, 3287, true),
@@ -392,8 +382,6 @@ mod tests {
 
     #[test]
     fn gpt_header_bounds_follow_both_systemd_repart_layouts() -> TestResult {
-        // Each edit applies to both headers unless it names one, so only the
-        // header bound under test differs from the unchanged fixture geometry.
         let cases: [GptCase; 11] = [
             ("zero disk GUID", false, |gpt| {
                 gpt.set(DISK_GUID, &[0; 16]);
@@ -468,8 +456,6 @@ mod tests {
 
     #[test]
     fn gpt_entry_bounds_follow_both_systemd_repart_layouts() -> TestResult {
-        // Partition tables and signed extents stay unchanged unless an edit
-        // names them; equal usable bounds admit the edge partitions.
         let cases: [GptCase; 7] = [
             (
                 "256-byte entries put a partition in an extension",
@@ -528,9 +514,6 @@ mod tests {
         Ok(())
     }
 
-    /// Run every case through `verify` on both architectures' systemd-repart
-    /// DDI and describe each case whose outcome differs or whose edit fails,
-    /// so a failure names every affected architecture and case.
     fn gpt_mismatches(cases: &[GptCase]) -> TestResult<Vec<String>> {
         let mut mismatches = Vec::new();
         for (name, architecture) in [
@@ -555,7 +538,6 @@ mod tests {
         Ok(mismatches)
     }
 
-    /// Apply one edit to a copy of the fixture and verify it as a file.
     fn run_case(
         original: &[u8],
         partitions: &[crate::sandbox_provider_protocol::PartitionDescriptor; 3],
@@ -569,11 +551,6 @@ mod tests {
         Ok(verify(&file, manifest))
     }
 
-    /// Both fixtures have a last LBA of 3287 and 128 entries of 128 bytes (32
-    /// sectors) at LBAs 2 and 3255 with usable LBAs 34..=3254, so every
-    /// reserved area is exactly full and each case's literal LBAs move one
-    /// bound. Partitions span LBAs 35..=3253 at most, leaving the free sector
-    /// the accept cases and the signature shift rely on.
     fn assert_tight_gpt(
         image: &[u8],
         partitions: &[crate::sandbox_provider_protocol::PartitionDescriptor; 3],
@@ -604,7 +581,6 @@ mod tests {
         assert!(gpt.last_partition <= 3253, "{architecture}");
     }
 
-    /// A DDI image under edit, with its fixture's partition LBAs.
     struct GptImage {
         image: Vec<u8>,
         first_partition: u64,
@@ -635,14 +611,12 @@ mod tests {
             [SECTOR, self.backup()]
         }
 
-        /// Write one field identically in both headers.
         fn set(&mut self, field: usize, bytes: &[u8]) {
             for header in self.headers() {
                 self.image[header + field..header + field + bytes.len()].copy_from_slice(bytes);
             }
         }
 
-        /// One header's table, as its current LBA, count and size place it.
         fn table_mut(&mut self, header: usize) -> TestResult<&mut [u8]> {
             let start = usize::try_from(le64(&self.image, header + ENTRIES_LBA))? * SECTOR;
             let count = usize::try_from(le32(&self.image, header + ENTRY_COUNT))?;
@@ -650,7 +624,6 @@ mod tests {
             Ok(&mut self.image[start..start + count * size])
         }
 
-        /// Copy one header's table to `lba` and point that header at the copy.
         fn move_table(&mut self, header: usize, lba: u64) -> TestResult {
             let table = self.table_mut(header)?.to_vec();
             let start = usize::try_from(lba)? * SECTOR;
@@ -660,8 +633,6 @@ mod tests {
             Ok(())
         }
 
-        /// Move the signature entry one sector later in both tables, keeping
-        /// its length, so only its start disagrees with the manifest.
         fn shift_signature_entry(&mut self) -> TestResult {
             let signature = self.signature_partition;
             for header in self.headers() {
@@ -676,7 +647,6 @@ mod tests {
             Ok(())
         }
 
-        /// Repair both tables' and headers' CRCs so only the edit differs.
         fn finish(mut self) -> TestResult<Vec<u8>> {
             for header in self.headers() {
                 crate::selector::installation::tests::refresh_table_crc(
