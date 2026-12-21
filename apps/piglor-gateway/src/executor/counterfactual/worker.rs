@@ -103,7 +103,7 @@ pub const fn stale_pin() -> StepFailureV1 {
     }
 }
 
-const CODE_TEXTS: [&str; 12] = [
+const CODE_TEXTS: [&str; FailureCodeV1::COUNT] = [
     "counterfactual-incomplete",
     "dependency-graph-incomplete",
     "incompatible-profile",
@@ -118,13 +118,18 @@ const CODE_TEXTS: [&str; 12] = [
     "internal-safe-failure",
 ];
 
+const INTERNAL_TEXT: &str = "internal-safe-failure";
+
 /// The `failure.code` text of a closed code.
 ///
-/// The texts are indexed by the code's declaration order, which a test pins
-/// for every code.
+/// The texts are indexed by the code's discriminant; an index past the table
+/// answers `internal-safe-failure`.
 #[must_use]
-pub const fn failure_code_text(code: FailureCodeV1) -> &'static str {
-    CODE_TEXTS[code as usize]
+pub fn failure_code_text(code: FailureCodeV1) -> &'static str {
+    CODE_TEXTS
+        .get(code as usize)
+        .copied()
+        .unwrap_or(INTERNAL_TEXT)
 }
 
 /// The failure a member records for `answer`.
@@ -180,25 +185,29 @@ pub enum WorkerFailureV1 {
     PoisonedStop,
 }
 
-const fn refusal_failure(error: ErasureHostErrorV1, transient: StepFailureV1) -> StepFailureV1 {
-    match error {
-        ErasureHostErrorV1::AuthorizationDenied => StepFailureV1::Terminal(UNAVAILABLE_FINAL),
-        ErasureHostErrorV1::Conflict => StepFailureV1::Terminal(INTERNAL),
-        _ => transient,
-    }
-}
+const FAIL_CLOSED: StepFailureV1 = StepFailureV1::Terminal(INTERNAL);
+
+const HOST_FAILURES: [Option<StepFailureV1>; ErasureHostErrorV1::COUNT] = [
+    None,
+    Some(StepFailureV1::Terminal(INPUT_DELETED)),
+    None,
+    Some(StepFailureV1::Terminal(UNAVAILABLE_FINAL)),
+    Some(StepFailureV1::Terminal(INTERNAL)),
+    None,
+    Some(StepFailureV1::StaleStop),
+];
 
 /// Map a host error with the answer its transient arms take.
 ///
-/// The transient arms are `RecoveryUnavailable`, `StaleGeneration` and
-/// `AdapterFailure`.
+/// The table is indexed by the error's discriminant: `RecoveryUnavailable`,
+/// `StaleGeneration` and `AdapterFailure` take `transient`, and an index past
+/// the table fails closed to `internal-safe-failure`.
 #[must_use]
-pub const fn host_failure(error: ErasureHostErrorV1, transient: StepFailureV1) -> StepFailureV1 {
-    match error {
-        ErasureHostErrorV1::AccessFrozen => StepFailureV1::Terminal(INPUT_DELETED),
-        ErasureHostErrorV1::ModeBindingStale => StepFailureV1::StaleStop,
-        _ => refusal_failure(error, transient),
-    }
+pub fn host_failure(error: ErasureHostErrorV1, transient: StepFailureV1) -> StepFailureV1 {
+    HOST_FAILURES
+        .get(error as usize)
+        .copied()
+        .map_or(FAIL_CLOSED, |mapped| mapped.unwrap_or(transient))
 }
 
 /// Map a refused lending of a publish, admit or suffix step.
@@ -206,13 +215,13 @@ pub const fn host_failure(error: ErasureHostErrorV1, transient: StepFailureV1) -
 /// An unavailable recovery here is transient: only Fork Timeline creation
 /// probes the host for poison.
 #[must_use]
-pub const fn lending_failure(error: ErasureHostErrorV1) -> StepFailureV1 {
+pub fn lending_failure(error: ErasureHostErrorV1) -> StepFailureV1 {
     host_failure(error, stale_pin())
 }
 
 /// Map a refused lending around `resolve_pending`, keeping its pending commit.
 #[must_use]
-pub const fn resolve_lending_failure(
+pub fn resolve_lending_failure(
     error: ErasureHostErrorV1,
     pending: CounterfactualPendingCommitV1,
 ) -> StepFailureV1 {

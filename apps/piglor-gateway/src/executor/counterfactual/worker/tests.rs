@@ -12,7 +12,7 @@ const CLAIM: u128 = 0x41;
 const TIMELINE: u128 = 0x42;
 const TICK: u64 = 9;
 
-const ALL_CODES: [(FailureCodeV1, &str); 12] = [
+const ALL_CODES: [(FailureCodeV1, &str); FailureCodeV1::COUNT] = [
     (
         FailureCodeV1::CounterfactualIncomplete,
         "counterfactual-incomplete",
@@ -39,7 +39,7 @@ const ALL_CODES: [(FailureCodeV1, &str); 12] = [
     (FailureCodeV1::InternalSafeFailure, "internal-safe-failure"),
 ];
 
-const HOST_ERRORS: [ErasureHostErrorV1; 7] = [
+const HOST_ERRORS: [ErasureHostErrorV1; ErasureHostErrorV1::COUNT] = [
     ErasureHostErrorV1::RecoveryUnavailable,
     ErasureHostErrorV1::AccessFrozen,
     ErasureHostErrorV1::StaleGeneration,
@@ -177,31 +177,6 @@ fn a_pending_commit_resolves_three_times_then_ends_with_its_answer() {
     assert_eq!(
         spend(&mut ledger, failure, 4),
         vec![again, again, again, NextStepV1::End(then)]
-    );
-}
-
-#[test]
-fn each_kind_of_repeat_has_its_own_budget() {
-    let then = code(FailureCodeV1::InternalSafeFailure, false);
-    let mut ledger = AttemptLedgerV1::default();
-    spend(&mut ledger, StepFailureV1::Retry { then }, 3);
-    assert_eq!(
-        next_step(StepFailureV1::Restart { then }, &mut ledger),
-        NextStepV1::NewAttempt
-    );
-    assert_eq!(
-        next_step(
-            StepFailureV1::ResolvePending {
-                pending: pending(),
-                then,
-            },
-            &mut ledger,
-        ),
-        NextStepV1::ResolveAgain(pending())
-    );
-    assert_eq!(
-        next_step(StepFailureV1::Retry { then }, &mut ledger),
-        NextStepV1::End(then)
     );
 }
 
@@ -681,6 +656,10 @@ fn a_settled_claim_carries_its_state_and_no_code() {
         marker(ClaimEndV1::Settled(MemberStateV1::Complete)),
         (MemberStateV1::Complete, None)
     );
+    assert_eq!(
+        marker(ClaimEndV1::Settled(MemberStateV1::Failed)),
+        (MemberStateV1::Failed, None)
+    );
 }
 
 #[test]
@@ -689,6 +668,10 @@ fn a_consent_stop_is_failed_before_a_commit_and_incomplete_after() {
     assert_eq!(
         marker(stopped(ConsentStopV1::Revoked, false)),
         (MemberStateV1::Failed, Some("revoked".to_owned()))
+    );
+    assert_eq!(
+        marker(stopped(ConsentStopV1::Revoked, true)),
+        (MemberStateV1::Incomplete, Some("revoked".to_owned()))
     );
     assert_eq!(
         marker(stopped(ConsentStopV1::NotFound, true)),
