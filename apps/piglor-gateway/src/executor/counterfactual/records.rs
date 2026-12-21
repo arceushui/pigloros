@@ -759,18 +759,20 @@ fn array_head_tail(payload: &[u8]) -> Option<&[u8]> {
     let (first, rest) = payload.split_first()?;
     match *first {
         0x80..=0x97 => Some(rest),
-        0x98 => wide_head_tail(rest, 1, 24),
-        0x99 => wide_head_tail(rest, 2, 256),
+        0x98 => one_byte_head_tail(rest),
+        0x99 => two_byte_head_tail(rest),
         _ => None,
     }
 }
 
-fn wide_head_tail(rest: &[u8], width: usize, least: u64) -> Option<&[u8]> {
-    let (count, tail) = rest.split_at_checked(width)?;
-    let value = count
-        .iter()
-        .fold(0_u64, |acc, byte| (acc << 8) | u64::from(*byte));
-    (value >= least).then_some(tail)
+fn one_byte_head_tail(rest: &[u8]) -> Option<&[u8]> {
+    let (count, tail) = rest.split_first()?;
+    (*count >= 24).then_some(tail)
+}
+
+fn two_byte_head_tail(rest: &[u8]) -> Option<&[u8]> {
+    let (count, tail) = rest.split_first_chunk::<2>()?;
+    (u16::from_be_bytes(*count) >= 256).then_some(tail)
 }
 
 /// Whether `payload` is a record-sized array in shortest form whose first field is the text `RRQ1`.
