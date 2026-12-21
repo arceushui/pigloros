@@ -13,8 +13,6 @@ use crate::selector::InstallationError;
 
 const SECTOR: usize = 512;
 
-/// A public-seam case: its description, whether admission accepts it, and an
-/// edit of the image given the signature partition's first LBA.
 type ImageCase = (&'static str, bool, ImageEdit);
 type ImageEdit = fn(&mut [u8], u64) -> TestResult;
 
@@ -85,9 +83,6 @@ fn snapshot_open_enforces_gpt_bounds_on_both_architectures() -> TestResult {
     ) {
         return Ok(());
     }
-    // `image_gpt` unit tests cover each bound; this proves the public open
-    // seam itself enforces one header and one entry bound on both signed
-    // architectures, after the unchanged image is admitted end to end.
     let mut mismatches = Vec::new();
     for architecture in ["x86-64", "arm64"] {
         let (original, partitions) = ddi_fixture(architecture)?;
@@ -107,7 +102,6 @@ fn snapshot_open_enforces_gpt_bounds_on_both_architectures() -> TestResult {
                     let backup = image.len() - SECTOR;
                     for header in [SECTOR, backup] {
                         let table = usize::try_from(little_u64(image, header + 72)?)? * SECTOR;
-                        // Both fixtures hold 128 entries of 128 bytes.
                         for entry in image[table..table + 128 * 128].chunks_exact_mut(128) {
                             if little_u64(entry, 32)? == signature {
                                 let last = little_u64(entry, 40)?;
@@ -141,9 +135,6 @@ fn snapshot_open_enforces_gpt_bounds_on_both_architectures() -> TestResult {
     Ok(())
 }
 
-/// Edit a copy of one architecture's DDI, repair both GPT copies' CRCs, and
-/// open it through the public snapshot seam. An accepted snapshot must also
-/// pass held-image admission.
 fn snapshot_open(
     architecture: &str,
     original: &[u8],
@@ -197,9 +188,6 @@ fn assert_public_admission(
     })
 }
 
-/// Stage `state` at the fixed installation paths, open its snapshot through
-/// the public seam and hand the outcome to `inspect`. The snapshot is a local
-/// moved into `inspect`, so it drops before the installed state and paths.
 fn open_installed<T>(
     state: InstalledSelectorState,
     inspect: impl FnOnce(Result<ProviderImageSnapshot, InstallationError>) -> TestResult<T>,
@@ -211,8 +199,6 @@ fn open_installed<T>(
     inspect(opened)
 }
 
-/// Retain the real root/hash/proof bytes while extending only the NUL suffix
-/// of the signature partition. Both GPT copies and their CRCs stay coherent.
 fn pad_signature_partition(
     mut image: Vec<u8>,
     mut partitions: [PartitionDescriptor; 3],
@@ -235,7 +221,6 @@ fn pad_signature_partition(
         let usable = little_u64(&image, header + 48)? + growth_lbas;
         image[header + 48..header + 56].copy_from_slice(&usable.to_le_bytes());
         let entries = usize::try_from(little_u64(&image, header + 72)?)? * SECTOR;
-        // This source fixture has 128 GPT entries of 128 bytes each.
         let table = &mut image[entries..entries + 128 * 128];
         for entry in table.chunks_exact_mut(128) {
             if little_u64(entry, 32)? == signature.start_bytes / 512 {
