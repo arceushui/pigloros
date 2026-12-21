@@ -265,7 +265,6 @@ fn cancel_recorded_authentication_accepts_only_the_signed_acknowledgement_of_the
             .map(|_| ()),
         Err(SandboxAdmissionError::ConformanceMismatch)
     );
-    // An SCY1 is not an acknowledgement.
     let answer = scy1(&fixture, REQUEST_ID, 1, key_id(&fixture))?;
     assert!(provider
         .authenticate_cancel_recorded(&answer, &request)
@@ -325,7 +324,6 @@ fn reconcile_refuses_a_validly_signed_digest_that_is_not_the_recomputed_one() ->
         provider.authenticate_reconcile_response(&signed, &request, Some(&accepted())),
         Err(contradiction())
     );
-    // Without an accepted terminal response only rule 1 applies (rule 3).
     let verified = provider.authenticate_reconcile_response(&signed, &request, None)?;
     assert_eq!(verified.check(), TerminalEvidenceCheck::Unverified);
     assert_eq!(verified.response().reconciliation_evidence_digest, changed);
@@ -380,7 +378,6 @@ fn reconcile_checks_the_signature_before_the_request_identities() -> TestResult 
         provider.authenticate_reconcile_response(&foreign_request, &request, None),
         Err(contradiction())
     );
-    // A forged signature on a foreign request is a signature failure first.
     assert_eq!(
         provider.authenticate_reconcile_response(&flip_last_byte(foreign_request), &request, None),
         Err(SandboxAdmissionError::Protocol(
@@ -420,7 +417,6 @@ fn a_foreign_key_id_is_refused_before_the_signature_is_verified() -> TestResult 
     Ok(())
 }
 
-/// An SPE1 for `operation` answering `request`, with code 15.
 fn spe1(
     fixture: &TransportAdmissionFixture,
     operation: u64,
@@ -463,7 +459,6 @@ fn an_spe1_must_bind_the_operation_the_request_the_digest_and_the_attempt() -> T
         check(&bound, SandboxProviderOperation::Reconcile),
         Ok(SandboxProviderErrorCode::UnknownAttempt)
     );
-    // The same bytes answer no cancel request.
     assert_eq!(
         check(&bound, SandboxProviderOperation::Cancel),
         Err(contradiction())
