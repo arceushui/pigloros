@@ -2001,6 +2001,7 @@ fn a_replay_claim_is_a_shortest_form_array_that_starts_with_its_magic() {
     assert!(replay_head(&[0x98, 24]));
     assert!(replay_head(&[0x98, 255]));
     assert!(replay_head(&[0x99, 1, 0]));
+    assert!(replay_head(&[0x99, 255, 255]));
 }
 
 #[test]
