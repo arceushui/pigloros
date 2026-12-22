@@ -83,10 +83,26 @@ const WORLD_BODIES_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-world-bodies-provision.service";
 const FORK_ADMISSION_SOCKET: &str = "/run/pigloros/fork-admission.sock";
 const OWNER_STORE_COMPILED: bool = cfg!(all(target_os = "linux", feature = "test-support"));
-const USAGE_SYNOPSIS: &str =
-    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|migrate-mode [--owner-store] <sqlite-path> --from <profile> --to <profile>|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|version>";
-const MIGRATE_MODE_USAGE: &str =
-    "Usage: piglor-gateway migrate-mode [--owner-store] <sqlite-path> --from <profile> --to <profile>";
+/// The `migrate-mode` synopsis, which names `--owner-store` only in a build
+/// that accepts it.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+macro_rules! migrate_mode_synopsis {
+    () => {
+        "migrate-mode [--owner-store] <sqlite-path> --from <profile> --to <profile>"
+    };
+}
+#[cfg(not(all(target_os = "linux", feature = "test-support")))]
+macro_rules! migrate_mode_synopsis {
+    () => {
+        "migrate-mode <sqlite-path> --from <profile> --to <profile>"
+    };
+}
+const USAGE_SYNOPSIS: &str = concat!(
+    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|",
+    migrate_mode_synopsis!(),
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|version>"
+);
+const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
 
 fn handle_run_error(e: &dyn std::error::Error) {
     output_stderr!("Error: {e}");
@@ -1208,6 +1224,9 @@ mod tests {
             Some("--owner-store is not available in this build")
         );
         assert_eq!(owner_store_refusal(&flags, true, true), None);
+        for usage in [USAGE_SYNOPSIS, MIGRATE_MODE_USAGE] {
+            assert_eq!(usage.contains("[--owner-store]"), OWNER_STORE_COMPILED);
+        }
         let selected = ["--owner-store".to_owned(), "gateway.db".to_owned()];
         assert_eq!(
             migrate_mode_form(&selected, false),

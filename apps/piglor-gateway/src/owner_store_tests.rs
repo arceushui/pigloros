@@ -7,9 +7,11 @@ use piglor_gateway::{
     owner_mode_migration::{migrate_owner_store_gateway_mode_v1, OwnerStoreModeMigrationErrorV1},
     GatewayOperationV1,
 };
-use pos_core::{EntityId, PrincipalRefV1};
+use pos_core::{EntityId, GatewayModeBindingErrorV1, PrincipalRefV1};
 use pos_store::{
-    owner_store_binding::{release_claimed_identity_for_test, OwnerStoreContextV1},
+    owner_store_binding::{
+        release_claimed_identity_for_test, OwnerStoreBindingErrorV1, OwnerStoreContextV1,
+    },
     owner_store_composition::{
         reclaim_retained_connections_for_test, release_retired_roots_in,
         OwnerStoreCompositionErrorV1, OwnerStoreRootGuardV1,
@@ -431,7 +433,9 @@ async fn migrate_mode_changes_an_owner_store_binding_only_through_its_flag() -> 
     assert!(
         matches!(
             stale,
-            OwnerStoreModeMigrationErrorV1::Mode(GatewayModeErrorV1::Store(_))
+            OwnerStoreModeMigrationErrorV1::Mode(GatewayModeErrorV1::Store(
+                GatewayModeBindingErrorV1::Mismatch
+            ))
         ),
         "{stale}"
     );
@@ -471,12 +475,35 @@ async fn an_owner_store_with_the_network_capability_stays_out_of_air_gapped() ->
     assert!(
         matches!(
             unchanged,
-            OwnerStoreModeMigrationErrorV1::Mode(GatewayModeErrorV1::Store(_))
+            OwnerStoreModeMigrationErrorV1::Mode(GatewayModeErrorV1::Store(
+                GatewayModeBindingErrorV1::Mismatch
+            ))
         ),
         "{unchanged}"
     );
     store.release.run();
     reopens(&store)
+}
+
+#[test]
+fn a_migration_to_the_bound_profile_is_refused_before_the_store_is_touched() -> TestResult {
+    // A relative path is refused as `StorePath` once the path is looked at, so
+    // the permit refusal comes first.
+    let same = migration_refusal(
+        MAIN,
+        GatewayModeProfileIdV1::Local,
+        GatewayModeProfileIdV1::Local,
+    )?;
+    assert!(
+        matches!(
+            same,
+            OwnerStoreModeMigrationErrorV1::Mode(GatewayModeErrorV1::Store(
+                GatewayModeBindingErrorV1::Mismatch
+            ))
+        ),
+        "{same}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -506,7 +533,12 @@ async fn an_owner_store_migration_needs_a_free_installed_store() -> TestResult {
     restrict(ordinary.path())?;
     let uninstalled = migration_refusal(&ordinary_path, from, to)?;
     assert!(
-        matches!(uninstalled, OwnerStoreModeMigrationErrorV1::Store(_)),
+        matches!(
+            uninstalled,
+            OwnerStoreModeMigrationErrorV1::Store(
+                OwnerStoreCompositionErrorV1::StoreLockUnavailable
+            )
+        ),
         "{uninstalled}"
     );
     assert!(!ordinary
@@ -552,7 +584,9 @@ fn an_unbound_owner_store_is_not_migrated() -> TestResult {
     assert!(
         matches!(
             unbound,
-            OwnerStoreModeMigrationErrorV1::Store(OwnerStoreCompositionErrorV1::Store(_))
+            OwnerStoreModeMigrationErrorV1::Store(OwnerStoreCompositionErrorV1::Store(
+                OwnerStoreBindingErrorV1::ModeBinding(GatewayModeBindingErrorV1::Unbound)
+            ))
         ),
         "{unbound}"
     );

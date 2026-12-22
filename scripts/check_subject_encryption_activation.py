@@ -136,7 +136,7 @@ def check_source(
             errors.append("raw identifier hides an activation type or owner port")
     name = (allowance or {}).get(relative)
     if name and APP_ALLOWANCE_FILE_GATE.match(strip_comments(text)):
-        code = re.sub(rf"\b{name}\b", " " * len(name), code)
+        code = re.sub(rf"\b{re.escape(name)}\b", " " * len(name), code)
     allowed = relative in allowlist
     gated = allowed or FILE_GATE.match(strip_comments(text)) is not None
     nonfake = any(
@@ -183,9 +183,13 @@ def allowlist_errors(root: Path, allowlist: tuple[str, ...]) -> list[str]:
 
 def allowance_errors(root: Path, allowance: dict[str, str]) -> list[str]:
     errors = []
-    for relative in allowance:
+    for relative, name in allowance.items():
         path = root / relative
-        if unvisited(relative) or not path.is_file():
+        if name not in TYPES:
+            errors.append(f"{relative}: app allowance names no activation constructor")
+        elif not relative.startswith("apps/"):
+            errors.append(f"{relative}: app allowance entry is outside apps/")
+        elif unvisited(relative) or not path.is_file():
             errors.append(f"{relative}: app allowance entry does not exist")
         elif not APP_ALLOWANCE_FILE_GATE.match(strip_comments(path.read_text(encoding="utf-8"))):
             errors.append(f"{relative}: app allowance entry lacks its file gate")

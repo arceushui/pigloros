@@ -128,11 +128,25 @@ class ActivationPolicyTests(unittest.TestCase):
         gate = '#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]\n'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "gated.rs").write_text(gate + "fn f() {}")
-            (root / "ungated.rs").write_text("fn f() {}")
-            self.assertEqual(violations(root, (), {"gated.rs": "OwnerStoreRootGuardV1"}), [])
-            self.assertTrue(any("does not exist" in e for e in violations(root, (), {"gone.rs": "OwnerStoreRootGuardV1"})))
-            self.assertTrue(any("lacks its file gate" in e for e in violations(root, (), {"ungated.rs": "OwnerStoreRootGuardV1"})))
+            (root / "apps/x").mkdir(parents=True)
+            (root / "apps/x/gated.rs").write_text(gate + "fn f() {}")
+            (root / "apps/x/ungated.rs").write_text("fn f() {}")
+            self.assertEqual(violations(root, (), {"apps/x/gated.rs": "OwnerStoreRootGuardV1"}), [])
+            self.assertTrue(any("does not exist" in e for e in violations(root, (), {"apps/x/gone.rs": "OwnerStoreRootGuardV1"})))
+            self.assertTrue(any("lacks its file gate" in e for e in violations(root, (), {"apps/x/ungated.rs": "OwnerStoreRootGuardV1"})))
+
+    def test_the_app_allowance_takes_only_activation_constructors_under_apps(self):
+        gate = '#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "apps/x").mkdir(parents=True)
+            (root / "apps/x/gated.rs").write_text(gate + "fn f() {}")
+            (root / "lib.rs").write_text(gate + "fn f() {}")
+            for name in ["EnrollmentPort", "OwnerStoreRootGuard", ".*"]:
+                found = violations(root, (), {"apps/x/gated.rs": name})
+                self.assertTrue(any("no activation constructor" in e for e in found), name)
+            found = violations(root, (), {"lib.rs": "OwnerStoreRootGuardV1"})
+            self.assertTrue(any("outside apps/" in e for e in found))
 
     def test_comments_literals_and_real_protocol_fakes(self):
         for text in ["// " + LOCK, "/* outer /* nested */ " + OWNER + " */", 'const TEXT: &str = r#"' + LOCK + '"#;', "fn validation(_: TargetOs) {}"]:
