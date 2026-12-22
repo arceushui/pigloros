@@ -323,15 +323,14 @@ recognizes it as an `incomplete` result with no `CFR1` digest and the
 non-retryable code `temporarily-unavailable`.
 
 **Which state a member ends in (ADR-146 D7 and D15; not yet implemented).** A
-member ends `failed` when no generation of it committed, and `incomplete` when a
-generation committed and the run stopped. `complete` needs a `Completed`
-`CFR1` through the horizon. A failed recorded-graph check (section 1, step 5)
-stops a run after its `CFR1` is sealed, so that member ends `incomplete`, not
-`complete`. The S3 split amendment (Q7) words this case as `failed` with
-`counterfactual-incomplete`, which conflicts with D7, D15 and the `CMR1` codec
-(a `failed` record carries no generation). The owner decided on 2026-12-22
-that the case ends `incomplete`; the erratum that records this is pending
-publication. For a failure that section 6 describes, the failure code follows section 6; a worker
+member ends `failed` when no generation of it committed. It ends `incomplete`
+when a generation committed and the run stopped, or when the suffix sealed a
+`Completed` `CFR1` that failed the recorded-graph check (section 1, step 5).
+`complete` needs a `Completed` `CFR1` through the horizon whose recorded
+dependency graph passed that check. A dependency-graph digest conflict is never
+retried and ends `counterfactual-incomplete`: `failed` from admission,
+`incomplete` from a suffix step or a failed suffix Tick (ADR-146 erratum on the
+graph digest conflict). For a failure that section 6 describes, the failure code follows section 6; a worker
 stop and the closed-composition end are not such failures.
 
 **Terminal marker (`CTM1`).** The terminal marker of a claim on the host
