@@ -90,6 +90,8 @@ class MemoryStoreBenchmarkCiPolicyTests(unittest.TestCase):
                 "crates/pos-conformance/src/**",
                 "fixtures/conformance/**",
                 "plugins/community/wit/pigloros-plugin.wit",
+                "crates/pos-consent-lease-generation/Cargo.toml",
+                "crates/pos-consent-lease-generation/src/**",
                 "crates/pos-core/Cargo.toml",
                 "crates/pos-core/src/**",
                 "crates/pos-core/tests/support/erasure.rs",

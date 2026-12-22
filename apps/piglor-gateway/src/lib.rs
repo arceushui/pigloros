@@ -9,6 +9,10 @@
 //! The Gateway cannot make a consent lease generation itself: it has no
 //! dependency on the crate that holds the constructor.
 //!
+//! ```
+//! use pos_core::ConsentLeaseGenerationV1;
+//! ```
+//!
 //! ```compile_fail,E0432
 //! use pos_consent_lease_generation::committed_lease_generation;
 //! ```

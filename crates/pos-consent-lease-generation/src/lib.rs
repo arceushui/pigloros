@@ -7,6 +7,16 @@
 //! depend on it, so for every other crate the constructor does not exist:
 //! `scripts/check_consent_lease_generation.py` enforces the dependency list.
 //!
+//! ```
+//! use std::num::NonZeroU64;
+//! use pos_consent_lease_generation::{committed_lease_generation, ConsentLeaseGenerationV1};
+//!
+//! let generation: ConsentLeaseGenerationV1 = committed_lease_generation(NonZeroU64::MIN);
+//! assert_eq!(generation.get(), 1);
+//! ```
+//!
+//! The field is private:
+//!
 //! ```compile_fail,E0423
 //! use std::num::NonZeroU64;
 //! use pos_consent_lease_generation::ConsentLeaseGenerationV1;

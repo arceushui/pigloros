@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - fuzz/**
+      - crates/pos-consent-lease-generation/**
       - crates/pos-core/**
       - apps/piglor-gateway/**
       - Cargo.toml

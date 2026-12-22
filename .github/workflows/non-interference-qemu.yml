@@ -15,6 +15,7 @@ on:
       - apps/pos-experiment/**
       - apps/pos-sandboxd/**
       - crates/pos-conformance/**
+      - crates/pos-consent-lease-generation/**
       - crates/pos-core/**
       - crates/pos-crypto/**
       - crates/pos-plugin-supervisor/**
