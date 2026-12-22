@@ -517,6 +517,8 @@ fn chs1_is_append_only_and_refuses_a_broken_reordered_or_rewritten_link() -> Tes
         assert_eq!(invalid.segments(), Err(Error::BrokenHistoryLink));
         assert_eq!(invalid.extends(&PROFILE), Err(Error::BrokenHistoryLink));
         assert_eq!(invalid.replay(&[]), Err(Error::BrokenHistoryLink));
+        let appended = invalid.clone().append(Kind::Correction, [1; 32]);
+        assert_eq!(appended.validate(), Err(Error::BrokenHistoryLink));
     }
     let mut tampered = only_segment(&history)?;
     tampered.record_digest = [0; 32];

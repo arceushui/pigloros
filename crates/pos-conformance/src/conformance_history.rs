@@ -139,7 +139,8 @@ impl ConformanceHistoryV1 {
 
     /// This history with one more entry, naming `record_digest` of `record_kind`, linked to
     /// the head. Nothing already in the history changes, and the new link is the only one
-    /// added, so the earlier links are not checked again.
+    /// added, so the earlier links are not checked again. An invalid history stays invalid;
+    /// whatever reads it as a chain refuses it.
     #[must_use]
     pub fn append(mut self, record_kind: Kind, record_digest: [u8; 32]) -> Self {
         let previous_digest = self.head_digest();
