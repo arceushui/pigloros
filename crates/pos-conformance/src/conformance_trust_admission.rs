@@ -14,6 +14,7 @@
 
 use crate::conformance_store_manifest::{
     ConformanceManifestKindV1, ConformanceManifestTrieV1, ManifestNodeSourceV1,
+    MAX_STORE_MANIFEST_NODE_BYTES_V1,
 };
 use crate::conformance_trust_policy::{
     ConformanceTrustPolicyContractErrorV1, ConformanceTrustPolicyV1,
@@ -21,6 +22,7 @@ use crate::conformance_trust_policy::{
 use crate::trust_policy_snapshot::{TrustPolicySnapshotContractErrorV1, TrustPolicySnapshotV1};
 use ed25519_dalek::VerifyingKey;
 use pos_crypto::dsse::key_id_v1;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 
@@ -95,6 +97,34 @@ pub enum ConformanceKeyRefusalV1 {
     RevocationSet,
 }
 
+/// Why the trust cannot answer a question about a key or a digest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrustFault {
+    RolledBack,
+    SnapshotStale,
+    RevocationSet,
+}
+
+impl From<TrustFault> for ConformanceKeyRefusalV1 {
+    fn from(fault: TrustFault) -> Self {
+        match fault {
+            TrustFault::RolledBack => Self::RolledBack,
+            TrustFault::SnapshotStale => Self::SnapshotStale,
+            TrustFault::RevocationSet => Self::RevocationSet,
+        }
+    }
+}
+
+impl From<TrustFault> for ConformanceArtifactRefusalV1 {
+    fn from(fault: TrustFault) -> Self {
+        match fault {
+            TrustFault::RolledBack => Self::RolledBack,
+            TrustFault::SnapshotStale => Self::SnapshotStale,
+            TrustFault::RevocationSet => Self::RevocationSet,
+        }
+    }
+}
+
 /// Why an attested artifact was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum ConformanceArtifactRefusalV1 {
@@ -102,8 +132,12 @@ pub enum ConformanceArtifactRefusalV1 {
     RevokedReport,
     /// The evaluator binary digest is revoked.
     RevokedEvaluatorBinary,
-    /// The trust cannot answer: the chain does not stand or its revocation set is unreadable.
-    Trust(ConformanceKeyRefusalV1),
+    /// The policy chain went back to a lower epoch or dropped a revocation.
+    RolledBack,
+    /// The policy is past its offline-valid-through position.
+    SnapshotStale,
+    /// A node a lookup needs in the current revocation set is missing or invalid.
+    RevocationSet,
 }
 
 /// The two trust steps of report-attestation verification.
@@ -187,19 +221,23 @@ pub fn conformance_revoked_key_id_v1(key_id: &[u8; 32]) -> String {
 /// A CTP1 policy and the BLAKE3 digest of its exact bytes.
 type ChainLink = (ConformanceTrustPolicyV1, [u8; 32]);
 
-/// The revocation-set nodes a caller supplies, by the record digest each one ends with.
+/// The revocation-set nodes a caller lends, by the record digest each one ends with.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct RevocationNodes(BTreeMap<[u8; 32], Vec<u8>>);
+struct RevocationNodes<'a>(BTreeMap<[u8; 32], &'a [u8]>);
 
-impl RevocationNodes {
-    /// Index `nodes`, or `None` when two different byte strings carry one digest.
-    fn new(nodes: &[&[u8]]) -> Option<Self> {
+impl<'a> RevocationNodes<'a> {
+    /// Index `nodes`, or `None` when two different byte strings carry one digest. A string
+    /// larger than a node may be is left out.
+    fn new(nodes: &[&'a [u8]]) -> Option<Self> {
         let mut index = BTreeMap::new();
-        for bytes in nodes {
+        for &bytes in nodes {
+            if bytes.len() > MAX_STORE_MANIFEST_NODE_BYTES_V1 {
+                continue;
+            }
             if let Some(digest) = bytes.last_chunk() {
                 if index
-                    .insert(*digest, bytes.to_vec())
-                    .is_some_and(|other| other != *bytes)
+                    .insert(*digest, bytes)
+                    .is_some_and(|other| other != bytes)
                 {
                     return None;
                 }
@@ -216,15 +254,18 @@ impl RevocationNodes {
     }
 }
 
-impl ManifestNodeSourceV1 for RevocationNodes {
+impl ManifestNodeSourceV1 for RevocationNodes<'_> {
     type Error = Infallible;
 
-    fn node(&self, digest: &[u8; 32]) -> Result<Option<Vec<u8>>, Self::Error> {
-        Ok(self.0.get(digest).cloned())
+    fn node(&self, digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, Self::Error> {
+        Ok(self.0.get(digest).map(|bytes| Cow::Borrowed(*bytes)))
     }
 }
 
 /// The CTP1 implementation of [`ConformanceTrustAdmissionPortV1`].
+///
+/// It borrows the revocation nodes. A node is validated when a lookup or the keep rule reads it,
+/// not when the chain is loaded.
 ///
 /// The chain runs from older to newer policies and must contain the caller-pinned
 /// [`ConformanceTrustAnchorV1`] policy at its epoch, so a chain whose newest policy is below the
@@ -248,15 +289,15 @@ impl ManifestNodeSourceV1 for RevocationNodes {
 /// role is [`ConformanceKeyRefusalV1::RoleMismatch`] and any other key is
 /// [`ConformanceKeyRefusalV1::UnknownRoot`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ConformanceTrustAdmissionV1 {
+pub struct ConformanceTrustAdmissionV1<'a> {
     current: ChainLink,
     earlier: Vec<ChainLink>,
-    nodes: RevocationNodes,
+    nodes: RevocationNodes<'a>,
     snapshot_revoked_key_ids: Vec<[u8; 32]>,
-    standing: Result<(), ConformanceKeyRefusalV1>,
+    standing: Result<(), TrustFault>,
 }
 
-impl ConformanceTrustAdmissionV1 {
+impl<'a> ConformanceTrustAdmissionV1<'a> {
     /// Load a CTP1 chain (oldest first, current last), the TPS1 snapshot the current policy
     /// extends and the nodes of the chain's revocation sets, in any order.
     ///
@@ -272,7 +313,7 @@ impl ConformanceTrustAdmissionV1 {
     pub fn from_chain_v1(
         chain: &[&[u8]],
         trust_policy_snapshot: &[u8],
-        revocation_nodes: &[&[u8]],
+        revocation_nodes: &[&'a [u8]],
         operator_public_key: &[u8; 32],
         anchor: ConformanceTrustAnchorV1,
         trusted_utc_second: i64,
@@ -299,12 +340,14 @@ impl ConformanceTrustAdmissionV1 {
         let nodes = RevocationNodes::new(revocation_nodes)
             .ok_or(ConformanceTrustAdmissionErrorV1::RevocationSet)?;
         let mut rolled_back = anchored.is_none();
-        for pair in policies.windows(2) {
-            let change = nodes
-                .sets()
-                .diff(pair[0].0.revocation_set_root, pair[1].0.revocation_set_root)
-                .map_err(|_| ConformanceTrustAdmissionErrorV1::RevocationSet)?;
-            rolled_back |= !change.removed.is_empty();
+        if anchored.is_some() {
+            for pair in policies.windows(2) {
+                let change = nodes
+                    .sets()
+                    .diff(pair[0].0.revocation_set_root, pair[1].0.revocation_set_root)
+                    .map_err(|_| ConformanceTrustAdmissionErrorV1::RevocationSet)?;
+                rolled_back |= !change.removed.is_empty();
+            }
         }
         let current = policies
             .pop()
@@ -320,9 +363,9 @@ impl ConformanceTrustAdmissionV1 {
         let stale =
             !valid(&current.0.offline_valid_through) || !valid(&snapshot.offline_valid_through);
         let standing = if rolled_back {
-            Err(ConformanceKeyRefusalV1::RolledBack)
+            Err(TrustFault::RolledBack)
         } else if stale {
-            Err(ConformanceKeyRefusalV1::SnapshotStale)
+            Err(TrustFault::SnapshotStale)
         } else {
             Ok(())
         };
@@ -384,7 +427,7 @@ impl ConformanceTrustAdmissionV1 {
         checkpoint_digest: &[u8; 32],
     ) -> Result<bool, ConformanceKeyRefusalV1> {
         self.standing?;
-        self.revokes(ConformanceRevocationKindV1::Checkpoint, checkpoint_digest)
+        Ok(self.revokes(ConformanceRevocationKindV1::Checkpoint, checkpoint_digest)?)
     }
 
     /// Look `digest` up in the current revocation set, reading only the nodes on its path.
@@ -392,7 +435,7 @@ impl ConformanceTrustAdmissionV1 {
         &self,
         kind: ConformanceRevocationKindV1,
         digest: &[u8; 32],
-    ) -> Result<bool, ConformanceKeyRefusalV1> {
+    ) -> Result<bool, TrustFault> {
         self.nodes
             .sets()
             .lookup(
@@ -400,7 +443,7 @@ impl ConformanceTrustAdmissionV1 {
                 &conformance_revocation_key_v1(kind, digest),
             )
             .map(|value| value.is_some())
-            .map_err(|_| ConformanceKeyRefusalV1::RevocationSet)
+            .map_err(|_| TrustFault::RevocationSet)
     }
 
     fn admit_root(
@@ -486,10 +529,13 @@ pub fn check_conformance_trust_pins_v1(
         .iter()
         .position(|link| is_anchor(link, anchor))
         .ok_or(ConformanceTrustPinErrorV1::AnchorNotOnChain)?;
-    if !policies[start].0.has_operator_signature(&operator_key) {
-        return Err(ConformanceTrustPinErrorV1::AnchorSignature);
-    }
-    check_signers(&policies, start, &operator_key).map_err(ConformanceTrustPinErrorV1::Signer)
+    check_signers(&policies, start, &operator_key).map_err(|error| {
+        if policies[start].0.has_operator_signature(&operator_key) {
+            ConformanceTrustPinErrorV1::Signer(error)
+        } else {
+            ConformanceTrustPinErrorV1::AnchorSignature
+        }
+    })
 }
 
 fn decode_chain(chain: &[&[u8]]) -> Result<Vec<ChainLink>, ConformanceTrustPolicyContractErrorV1> {
@@ -513,26 +559,24 @@ fn check_signers(
     start: usize,
     operator_key: &VerifyingKey,
 ) -> Result<(), ConformanceTrustAdmissionErrorV1> {
-    let mut signer = Some(*operator_key);
-    let mut next: Option<[u8; 32]> = None;
+    let mut signer = *operator_key.as_bytes();
+    let mut next = None;
     for (index, (policy, _)) in policies.iter().enumerate() {
         if index > start {
-            if let Some(key) = next {
-                signer = VerifyingKey::from_bytes(&key).ok();
-            }
+            signer = next.unwrap_or(signer);
         }
         next = policy.next_operator_public_key;
         if index >= start {
-            if !signer.is_some_and(|key| policy.has_operator_signature(&key)) {
+            if !VerifyingKey::from_bytes(&signer)
+                .is_ok_and(|key| policy.has_operator_signature(&key))
+            {
                 return Err(ConformanceTrustAdmissionErrorV1::OperatorSignature);
             }
-            if next == signer.map(|key| key.to_bytes()) {
+            if next == Some(signer) {
                 return Err(ConformanceTrustAdmissionErrorV1::OperatorHandover);
             }
         }
-        if policy.holds_root(operator_key.as_bytes())
-            || signer.is_some_and(|key| policy.holds_root(key.as_bytes()))
-        {
+        if policy.holds_root(operator_key.as_bytes()) || policy.holds_root(&signer) {
             return Err(ConformanceTrustAdmissionErrorV1::OperatorKeyRoot);
         }
     }
@@ -544,7 +588,7 @@ fn extends((previous, previous_digest): &ChainLink, next: &ConformanceTrustPolic
     next.previous_policy_digest == Some(*previous_digest) && next.epoch > previous.epoch
 }
 
-impl ConformanceTrustAdmissionPortV1 for ConformanceTrustAdmissionV1 {
+impl ConformanceTrustAdmissionPortV1 for ConformanceTrustAdmissionV1<'_> {
     fn admit_key(
         &self,
         role: ConformanceTrustRoleV1,
@@ -559,20 +603,13 @@ impl ConformanceTrustAdmissionPortV1 for ConformanceTrustAdmissionV1 {
         report_digest: &[u8; 32],
         evaluator_binary_digest: &[u8; 32],
     ) -> Result<(), ConformanceArtifactRefusalV1> {
-        let refused = ConformanceArtifactRefusalV1::Trust;
-        self.standing.map_err(refused)?;
-        if self
-            .revokes(ConformanceRevocationKindV1::Report, report_digest)
-            .map_err(refused)?
-        {
+        self.standing?;
+        if self.revokes(ConformanceRevocationKindV1::Report, report_digest)? {
             Err(ConformanceArtifactRefusalV1::RevokedReport)
-        } else if self
-            .revokes(
-                ConformanceRevocationKindV1::EvaluatorBinary,
-                evaluator_binary_digest,
-            )
-            .map_err(refused)?
-        {
+        } else if self.revokes(
+            ConformanceRevocationKindV1::EvaluatorBinary,
+            evaluator_binary_digest,
+        )? {
             Err(ConformanceArtifactRefusalV1::RevokedEvaluatorBinary)
         } else {
             Ok(())

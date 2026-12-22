@@ -56,7 +56,7 @@ fn pins() -> TestResult<ConformanceTrustPinsV1> {
     })
 }
 
-fn admission() -> TestResult<ConformanceTrustAdmissionV1> {
+fn admission() -> TestResult<ConformanceTrustAdmissionV1<'static>> {
     let pins = pins()?;
     Ok(ConformanceTrustAdmissionV1::from_chain_v1(
         &[POLICY],

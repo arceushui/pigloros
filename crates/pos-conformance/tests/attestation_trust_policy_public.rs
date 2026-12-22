@@ -18,6 +18,7 @@ use pos_conformance::{
     ConformanceTrustPolicyV1, ConformanceTrustRoleV1, TrustPolicySnapshotContractErrorV1,
     TrustPolicySnapshotV1, CONFORMANCE_REVOKED_KEY_ID_PREFIX_V1, CONFORMANCE_TRUST_POLICY_MAGIC_V1,
     MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_CONFORMANCE_TRUST_ROOTS_V1,
+    MAX_STORE_MANIFEST_NODE_BYTES_V1,
 };
 use pos_crypto::dsse::key_id_v1;
 use support::revocations::{recorded_nodes, revoke};
@@ -141,17 +142,22 @@ fn load_with(
     tps1: &[u8],
     anchor: ConformanceTrustAnchorV1,
     now: i64,
-) -> Result<ConformanceTrustAdmissionV1, AdmissionError> {
-    let nodes = recorded_nodes();
-    let nodes: Vec<&[u8]> = nodes.iter().map(Vec::as_slice).collect();
-    ConformanceTrustAdmissionV1::from_chain_v1(chain, tps1, &nodes, &operator_key(), anchor, now)
+) -> Result<ConformanceTrustAdmissionV1<'static>, AdmissionError> {
+    ConformanceTrustAdmissionV1::from_chain_v1(
+        chain,
+        tps1,
+        &recorded_nodes(),
+        &operator_key(),
+        anchor,
+        now,
+    )
 }
 
 /// The admission of `chain` over the draft TPS1, pinned at its oldest policy.
 fn load(
     chain: &[&[u8]],
     now: i64,
-) -> TestResult<Result<ConformanceTrustAdmissionV1, AdmissionError>> {
+) -> TestResult<Result<ConformanceTrustAdmissionV1<'static>, AdmissionError>> {
     let anchor = chain
         .first()
         .map_or(UNUSED_MARK, |oldest| pinned(oldest).unwrap_or(UNUSED_MARK));
@@ -1227,7 +1233,7 @@ fn the_pinned_high_water_mark_refuses_older_or_divergent_chains() -> TestResult 
 /// The admission of the default policy bound to the draft TPS1 with these revoked key ids.
 fn with_tps1_revocations(
     mut revoked: Vec<String>,
-) -> TestResult<Result<ConformanceTrustAdmissionV1, AdmissionError>> {
+) -> TestResult<Result<ConformanceTrustAdmissionV1<'static>, AdmissionError>> {
     revoked.sort_unstable();
     let tps1 = snapshot_with(|s| s.revoked_key_ids = revoked)?;
     let policy = with(|p| p.trust_policy_snapshot_digest = *blake3::hash(&tps1).as_bytes())?;
@@ -1508,7 +1514,7 @@ fn a_revocation_node_is_read_only_when_a_lookup_or_the_keep_rule_needs_it() -> T
     for (report, binary) in [([0; 32], [1; 32]), ([2; 32], [3; 32])] {
         assert_eq!(
             trust.check_artifact_revocation(&report, &binary),
-            Err(ConformanceArtifactRefusalV1::Trust(unreadable))
+            Err(ConformanceArtifactRefusalV1::RevocationSet)
         );
     }
     let grown = successor(&first, 2, |p| p.revocation_set_root = Some([0x66; 32]))?;
@@ -1516,32 +1522,42 @@ fn a_revocation_node_is_read_only_when_a_lookup_or_the_keep_rule_needs_it() -> T
         load(&[&first, &grown], NOW)?,
         Err(AdmissionError::RevocationSet)
     );
-    // Equal bytes may repeat, other bytes under one digest may not, and short bytes are ignored.
+    // Equal bytes may repeat, other bytes under one digest may not, and bytes too short or too
+    // long to be a node are left out.
     let root = revoke(&[KEY_30]);
     let policy = with(|p| p.revocation_set_root = root)?;
     let nodes = recorded_nodes();
-    let mut supplied: Vec<&[u8]> = nodes.iter().map(Vec::as_slice).collect();
-    supplied.extend(nodes.iter().map(Vec::as_slice));
-    supplied.push(b"short");
-    let load_supplied = |supplied: &[&[u8]]| -> TestResult<_> {
-        Ok(ConformanceTrustAdmissionV1::from_chain_v1(
-            &[&policy],
-            &snapshot()?,
-            supplied,
-            &operator_key(),
-            pinned(&policy)?,
-            NOW,
-        ))
-    };
-    assert!(load_supplied(&supplied)?.is_ok());
-    let mut other = nodes.first().ok_or("a node")?.clone();
+    let node = *nodes.first().ok_or("a node")?;
+    let mut oversized = vec![0; MAX_STORE_MANIFEST_NODE_BYTES_V1 + 1];
+    oversized.extend_from_slice(node.last_chunk::<32>().ok_or("a digest")?);
+    let mut other = node.to_vec();
     other[0] ^= 1;
+    let mut supplied = [&nodes[..], &nodes[..]].concat();
+    supplied.push(b"short");
+    supplied.push(&oversized);
+    let trust = load_nodes(&policy, &supplied)??;
+    assert_eq!(trust.is_checkpoint_revoked(&[0; 32]), Ok(false));
     supplied.push(&other);
     assert_eq!(
-        load_supplied(&supplied)?,
+        load_nodes(&policy, &supplied)?,
         Err(AdmissionError::RevocationSet)
     );
     Ok(())
+}
+
+/// The admission of `policy` over exactly these revocation nodes.
+fn load_nodes<'a>(
+    policy: &[u8],
+    nodes: &[&'a [u8]],
+) -> TestResult<Result<ConformanceTrustAdmissionV1<'a>, AdmissionError>> {
+    Ok(ConformanceTrustAdmissionV1::from_chain_v1(
+        &[policy],
+        &snapshot()?,
+        nodes,
+        &operator_key(),
+        pinned(policy)?,
+        NOW,
+    ))
 }
 
 #[test]
@@ -1552,7 +1568,16 @@ fn a_chain_that_does_not_stand_answers_no_revocation_question() -> TestResult {
     assert_eq!(trust.is_checkpoint_revoked(&[0; 32]), Err(stale));
     assert_eq!(
         trust.check_artifact_revocation(&[0; 32], &[0; 32]),
-        Err(ConformanceArtifactRefusalV1::Trust(stale))
+        Err(ConformanceArtifactRefusalV1::SnapshotStale)
+    );
+    let rolled_back = load(&[&successor(&policy, 2, |_| {})?, &policy], NOW)??;
+    assert_eq!(
+        rolled_back.is_checkpoint_revoked(&[0; 32]),
+        Err(ConformanceKeyRefusalV1::RolledBack)
+    );
+    assert_eq!(
+        rolled_back.check_artifact_revocation(&[0; 32], &[0; 32]),
+        Err(ConformanceArtifactRefusalV1::RolledBack)
     );
     // A chain without the anchor or with a broken link is rolled back, whoever signed it.
     let first = with(hand_over)?;

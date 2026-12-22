@@ -847,9 +847,9 @@ fn decode_added<T>(
         .collect()
 }
 
-fn admission(
-    trust: &ConformanceTrustBundleV1<'_>,
-) -> Result<ConformanceTrustAdmissionV1, ConformancePublicationErrorV1> {
+fn admission<'a>(
+    trust: &ConformanceTrustBundleV1<'a>,
+) -> Result<ConformanceTrustAdmissionV1<'a>, ConformancePublicationErrorV1> {
     ConformanceTrustAdmissionV1::from_chain_v1(
         trust.policy_chain,
         trust.trust_policy_snapshot,

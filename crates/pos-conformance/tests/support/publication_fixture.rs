@@ -388,7 +388,6 @@ impl Inputs {
     pub fn with_bundle<R>(&self, use_bundle: impl FnOnce(&ConformanceTrustBundleV1<'_>) -> R) -> R {
         let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
         let nodes = recorded_nodes();
-        let nodes: Vec<&[u8]> = nodes.iter().map(Vec::as_slice).collect();
         use_bundle(&ConformanceTrustBundleV1 {
             policy_chain: &chain,
             trust_policy_snapshot: &self.snapshot,

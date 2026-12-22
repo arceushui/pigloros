@@ -5,8 +5,8 @@
 //!     --evaluator F --key F [--diagnostics-digest HEX] --out F
 //! sign-conformance-report evaluator-release --evaluator F --protocol-digest HEX
 //!     --protocol-version V --source-digest HEX --provenance-digest HEX --key F --out F
-//! sign-conformance-report trust-policy --snapshot F --operator-key F --report-key HEX...
-//!     --evaluator-key HEX... --history-key HEX... [--trap-key HEX...] [--ni-evidence-key HEX...]
+//! sign-conformance-report trust-policy --snapshot F --operator-key F [--report-key HEX...]
+//!     [--evaluator-key HEX...] [--history-key HEX...] [--trap-key HEX...] [--ni-evidence-key HEX...]
 //!     [--previous F] [--revoked-key-id HEX...] [--revoked-evaluator HEX...]
 //!     [--revoked-report HEX...] [--revoked-checkpoint HEX...] [--revocations-dir DIR]
 //!     [--next-operator-key HEX] --policy-id ID --minimum-protocol-version V --valid-through TS
@@ -48,6 +48,7 @@ use pos_core::{KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1};
 use pos_crypto::dsse::key_id_v1;
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::signing::public_key_from_verifying_key;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
@@ -336,11 +337,8 @@ fn trust_policy(flags: &Flags) -> Outcome {
     let message = policy.operator_signature_message_v1().map_err(refuse)?;
     policy.operator_signature = operator.sign(&message).to_bytes();
     let bytes = policy.to_canonical_cbor().map_err(refuse)?;
-    check_new_file(Path::new(flags.value("out")))?;
-    for (path, node) in &set.new_files {
-        create_file(path, node)?;
-    }
-    written(flags, &bytes)
+    publish(Path::new(flags.value("out")), &bytes, &set.new_files)?;
+    Ok(written_line(&bytes))
 }
 
 /// Refuse an operator key that does not continue the `previous` record: the key it hands over to,
@@ -363,23 +361,36 @@ fn check_continuity(
     }
 }
 
-/// Refuse an output path that exists or has no directory.
-fn check_new_file(path: &Path) -> Result<(), Failure> {
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let problem = if path.symlink_metadata().is_ok() {
-        "it already exists"
-    } else if !directory.is_dir() {
-        "it has no directory"
+/// Write the new node files and then `out`. A refusal leaves none of them.
+///
+/// `out` is checked and its bytes are staged beside it before any node is written.
+fn publish(out: &Path, bytes: &[u8], nodes: &[(PathBuf, Vec<u8>)]) -> Result<(), Failure> {
+    let problem = if out.symlink_metadata().is_ok() {
+        Some("it already exists")
+    } else if out.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        Some("it names a directory")
     } else {
-        return Ok(());
+        None
     };
-    Err(Failure::Refused(format!(
-        "cannot write {}: {problem}",
-        path.display()
-    )))
+    if let Some(problem) = problem {
+        return Err(Failure::Refused(format!(
+            "cannot write {}: {problem}",
+            out.display()
+        )));
+    }
+    let temporary = stage_file(out, bytes)?;
+    let mut created = Vec::new();
+    let result = nodes
+        .iter()
+        .try_for_each(|(path, node)| create_file(path, node).map(|()| created.push(path)))
+        .and_then(|()| link_file(&temporary, out));
+    drop(std::fs::remove_file(&temporary));
+    if result.is_err() {
+        for path in created {
+            drop(std::fs::remove_file(path));
+        }
+    }
+    result
 }
 
 /// The policy and digest of the `--previous` record, when the flag is given.
@@ -431,7 +442,7 @@ fn extended_set(
     for (digest, bytes) in update.nodes {
         match directory.node(&digest).map_err(refuse)? {
             None => new_files.push((directory.path(&digest), bytes)),
-            Some(existing) if existing == bytes => {}
+            Some(existing) if existing.as_ref() == bytes.as_slice() => {}
             Some(_) => {
                 return Err(Failure::Refused(format!(
                     "{} holds other bytes",
@@ -458,7 +469,7 @@ impl NodeDirectory {
 impl ManifestNodeSourceV1 for NodeDirectory {
     type Error = std::io::Error;
 
-    fn node(&self, digest: &[u8; 32]) -> Result<Option<Vec<u8>>, Self::Error> {
+    fn node(&self, digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, Self::Error> {
         let mut bytes = Vec::new();
         match std::fs::File::open(self.path(digest)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -466,17 +477,18 @@ impl ManifestNodeSourceV1 for NodeDirectory {
             Ok(file) => file
                 .take(MAX_STORE_MANIFEST_NODE_BYTES_V1 as u64 + 1)
                 .read_to_end(&mut bytes)
-                .map(|_| Some(bytes)),
+                .map(|_| Some(Cow::Owned(bytes))),
         }
     }
 }
 
 fn written(flags: &Flags, bytes: &[u8]) -> Outcome {
     flags.create("out", bytes)?;
-    Ok(format!(
-        "written {}",
-        hex_digest(blake3::hash(bytes).as_bytes())
-    ))
+    Ok(written_line(bytes))
+}
+
+fn written_line(bytes: &[u8]) -> String {
+    format!("written {}", hex_digest(blake3::hash(bytes).as_bytes()))
 }
 
 type Registered = (
@@ -635,25 +647,39 @@ impl Flags {
 
 /// Write `bytes` to the new file `path`, never replacing a file.
 fn create_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let temporary = stage_file(path, bytes)?;
+    let result = link_file(&temporary, path);
+    drop(std::fs::remove_file(&temporary));
+    result
+}
+
+fn write_failure(path: &Path, error: &std::io::Error) -> Failure {
+    Failure::Refused(format!("cannot write {}: {error}", path.display()))
+}
+
+/// Write and sync `bytes` in a new temporary file beside `path`.
+fn stage_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, Failure> {
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     let temporary = path.with_file_name(format!(".{file_name}.{}.{nanos}.tmp", std::process::id()));
-    let failed = |error: std::io::Error| {
-        Failure::Refused(format!("cannot write {}: {error}", path.display()))
-    };
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)
-        .map_err(failed)?;
-    let result = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::hard_link(&temporary, path));
-    drop(std::fs::remove_file(&temporary));
-    result.map_err(failed)
+        .map_err(|error| write_failure(path, &error))?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    if let Err(error) = result {
+        drop(std::fs::remove_file(&temporary));
+        return Err(write_failure(path, &error));
+    }
+    Ok(temporary)
+}
+
+/// Link the staged file into place, never replacing a file.
+fn link_file(temporary: &Path, path: &Path) -> Result<(), Failure> {
+    std::fs::hard_link(temporary, path).map_err(|error| write_failure(path, &error))
 }
 
 /// The seed of a key file: 64 lowercase hex digits and an optional final line feed.

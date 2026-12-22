@@ -18,7 +18,7 @@ use support::publication_fixture::{
     fixture, hex, policy_bytes, release_envelope, report_with, signer_key_id, standard_release,
     Inputs, Sandbox, EVALUATOR_BINARY, LIMITATIONS, VALID_THROUGH,
 };
-use support::revocations::revoke;
+use support::revocations::{recorded_nodes, revoke};
 use support::TestResult;
 
 struct Run {
@@ -1206,6 +1206,7 @@ fn a_later_record_is_signed_by_the_key_the_previous_one_continues_with() -> Test
 
 #[test]
 fn no_node_is_written_for_a_record_that_is_refused() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
     let files = Files::new()?;
     let nodes = files.file("nodes");
     fs::create_dir(&nodes)?;
@@ -1215,12 +1216,19 @@ fn no_node_is_written_for_a_record_that_is_refused() -> TestResult {
         ("--revoked-key-id", revoked.as_str()),
     ];
     fs::write(files.sandbox.path("exists"), b"kept")?;
+    std::os::unix::fs::symlink("nowhere", files.sandbox.path("dangling"))?;
+    let readonly = files.sandbox.path("readonly");
+    fs::create_dir(&readonly)?;
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555))?;
     let shared = public_hex(7);
     let mut invalid = flags.to_vec();
     invalid.push(("--trap-key", &shared));
     for arguments in [
         policy_with(&files, "exists", &flags),
         policy_with(&files, "absent/out", &flags),
+        policy_with(&files, "slash/", &flags),
+        policy_with(&files, "dangling", &flags),
+        policy_with(&files, "readonly/out", &flags),
         policy_with(&files, "out", &invalid),
     ] {
         assert_eq!(run(&arguments)?.code, Some(1));
@@ -1240,5 +1248,62 @@ fn no_node_is_written_for_a_record_that_is_refused() -> TestResult {
         &format!("refused: {} holds other bytes\n", node.display()),
     );
     assert_eq!(fs::read(&node)?, b"other");
+    Ok(())
+}
+
+#[test]
+fn a_node_that_cannot_be_written_removes_the_ones_already_written() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let files = Files::new()?;
+    let revoked = [hex(&[1; 32]), hex(&[2; 32])];
+    let root = revoke(&[
+        (ConformanceRevocationKindV1::KeyId, [1; 32]),
+        (ConformanceRevocationKindV1::Report, [2; 32]),
+    ]);
+    assert!(root.is_some());
+    // The set has two nodes, written in digest order; the second meets a dangling link.
+    let mut names = recorded_nodes()
+        .iter()
+        .map(|node| {
+            node.last_chunk::<32>()
+                .map(|digest| format!("{}.csn1", hex(digest)))
+                .ok_or("a node digest")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort_unstable();
+    assert_eq!(names.len(), 2);
+    let nodes = files.file("nodes");
+    fs::create_dir(&nodes)?;
+    std::os::unix::fs::symlink("nowhere", files.sandbox.path("nodes").join(&names[1]))?;
+    let flags = [
+        ("--revocations-dir", nodes.as_str()),
+        ("--revoked-key-id", revoked[0].as_str()),
+        ("--revoked-report", revoked[1].as_str()),
+    ];
+    let result = run(&policy_with(&files, "out", &flags))?;
+    assert_eq!(result.code, Some(1));
+    assert!(
+        result.stderr.starts_with("refused: cannot write "),
+        "{}",
+        result.stderr
+    );
+    let left = fs::read_dir(&nodes)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(left, [std::ffi::OsString::from(&names[1])]);
+    assert!(!files.sandbox.path("out").exists());
+
+    // A directory that cannot be written keeps nothing either.
+    fs::remove_file(files.sandbox.path("nodes").join(&names[1]))?;
+    fs::set_permissions(&nodes, fs::Permissions::from_mode(0o555))?;
+    let result = run(&policy_with(&files, "out", &flags))?;
+    assert_eq!(result.code, Some(1));
+    assert_eq!(fs::read_dir(&nodes)?.count(), 0);
+    assert!(!files.sandbox.path("out").exists());
+    let leftovers = fs::read_dir(&files.sandbox.root)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftovers, 0);
     Ok(())
 }

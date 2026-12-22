@@ -170,14 +170,12 @@ fn pinned(bytes: &[u8]) -> TestResult<ConformanceTrustAnchorV1> {
 fn admission(
     chain: &[&[u8]],
     utc_second: i64,
-) -> TestResult<Result<ConformanceTrustAdmissionV1, ConformanceTrustAdmissionErrorV1>> {
+) -> TestResult<Result<ConformanceTrustAdmissionV1<'static>, ConformanceTrustAdmissionErrorV1>> {
     let oldest = chain.first().ok_or("an empty chain")?;
-    let nodes = recorded_nodes();
-    let nodes: Vec<&[u8]> = nodes.iter().map(Vec::as_slice).collect();
     Ok(ConformanceTrustAdmissionV1::from_chain_v1(
         chain,
         &fixture()?.snapshot,
-        &nodes,
+        &recorded_nodes(),
         &operator().verifying_key().to_bytes(),
         pinned(oldest)?,
         utc_second,
@@ -187,16 +185,16 @@ fn admission(
 /// The standing single-policy admission of `policy_bytes(edit)`.
 fn trust_with(
     edit: impl FnOnce(&mut ConformanceTrustPolicyV1),
-) -> TestResult<ConformanceTrustAdmissionV1> {
+) -> TestResult<ConformanceTrustAdmissionV1<'static>> {
     Ok(admission(&[&policy_bytes(edit)?], TRUSTED_UTC_SECOND)??)
 }
 
-fn trust() -> TestResult<ConformanceTrustAdmissionV1> {
+fn trust() -> TestResult<ConformanceTrustAdmissionV1<'static>> {
     trust_with(|_| {})
 }
 
 /// An admission whose chain rolls back to a lower epoch, so it refuses every key.
-fn rolled_back_trust() -> TestResult<ConformanceTrustAdmissionV1> {
+fn rolled_back_trust() -> TestResult<ConformanceTrustAdmissionV1<'static>> {
     let newer = policy_bytes(|policy| policy.epoch = 2)?;
     let older = policy_bytes(|policy| {
         policy.previous_policy_digest = Some(*blake3::hash(&newer).as_bytes());
