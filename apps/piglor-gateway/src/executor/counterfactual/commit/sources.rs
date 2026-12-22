@@ -27,7 +27,7 @@ pub struct CommitSourcesV1 {
 /// Why the values of a room revision and parent cut were not read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitSourcesErrorV1 {
-    /// No revision of the room has the referenced provenance digest.
+    /// No listed revision of the room has the referenced provenance digest.
     RoomNotFound,
     /// The room revision did not decode.
     RoomUnreadable,

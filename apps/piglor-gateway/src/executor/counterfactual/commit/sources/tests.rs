@@ -225,8 +225,10 @@ fn a_room_read_failure_keeps_its_cause() {
     }
 }
 
+// A frozen Timeline is not listed by name. Only an offline import or a manual
+// database edit can freeze a room, so it reads as a missing one.
 #[test]
-fn a_frozen_room_timeline_is_not_listed() {
+fn a_frozen_room_reads_as_not_found() {
     let mut sources = Sources::over(StoreConfig::Memory);
     sources.host.freeze_timeline_for_test(sources.room_timeline);
     assert_eq!(sources.load(1), Err(CommitSourcesErrorV1::RoomNotFound));
