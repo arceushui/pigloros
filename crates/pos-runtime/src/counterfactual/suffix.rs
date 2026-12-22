@@ -23,8 +23,12 @@
 //!    bind the plan;
 //! 3. recovers the committed suffix from the Event Store alone (see
 //!    **Recovery** below);
-//! 4. commits each remaining Tick through the horizon: it stages the Tick
-//!    through the same [`CounterfactualDeclaringTickStagerV1`] seam and
+//! 4. commits each remaining Tick through the horizon: it compares the
+//!    receipt's Tick basis with the persisted basis, one read, so no Driver
+//!    observes provisional Events under other facts than the admitted ones,
+//!    and requires the provisional window to be within its bounds; it then
+//!    stages the Tick, over that window and the Fork head after the previous
+//!    Tick, through the same [`CounterfactualDeclaringTickStagerV1`] seam and
 //!    staged inputs as the first Tick (the plan's exact frozen
 //!    `ExogenousFrozen` and `FixedPolicy` descriptors and the Interventions
 //!    effective at or before that Tick), validates its declaration as the Tick's
@@ -76,6 +80,22 @@
 //! explicitly incomplete. Calling again recovers the same committed state and
 //! retries that Tick with the same staged inputs; a retry that succeeds
 //! produces the same checkpoints and result as an uninterrupted run.
+//!
+//! # Provisional window
+//!
+//! The Drivers of a later Tick are forwarded the generation's provisional
+//! window: its committed Events after the `SIV1` commit coordinate, checkpoint
+//! Events excluded, in Fork `Seq` order and as stored. The window retains only
+//! Events of a type some Driver subscribes to that a public pass may show, and
+//! holds at most [`pos_core::MAX_FORWARDED_EVENTS_PER_DRIVER_V1`] Events and
+//! [`MAX_PIPELINE_DRAFT_BATCH_BYTES`] payload and Event type bytes; over
+//! either bound the next Tick is
+//! [`CounterfactualSuffixFailureV1::DriverDeclarationRejected`]
+//! (`SetExhausted`) before it is staged. It is filled from Event Store reads
+//! only: the recovery walk retains what it reads, and after each commit the
+//! call reads that Tick's Events once more. A failed read there is
+//! [`CounterfactualSuffixErrorV1::Store`]; the Tick stays committed and the
+//! next call recovers it.
 //!
 //! An append whose outcome is unknown (`OutcomeUnknown`) is resolved with
 //! the port's recovery read, the persisted basis. When it still equals the
@@ -202,7 +222,8 @@
 //!   `committed_invalidation` and before any Tick is staged: `cut_tick_at`
 //!   at the plan's parent cut `Seq` must be a `Boundary` at the plan's
 //!   parent cut Tick, otherwise the error is `ParentCutNotFound`.
-//! - **Terminal codes.** A stale Tick basis is `InvalidationConflict`; a
+//! - **Terminal codes.** A stale Tick basis, found before staging or by the
+//!   append, is `InvalidationConflict`; a full provisional window, a
 //!   stager failure, an empty, malformed, or oversized staged batch, a
 //!   reserved Event type, and a rejected dependency declaration are
 //!   `PluginFailure`, except the `Reject` refusal of an input-free step
@@ -270,9 +291,10 @@ use super::coordinator::{
     stager_observation_digest, ClassifiedSeamV1, CounterfactualAdmissionErrorV1,
     CounterfactualClassifiedSourceResolverV1, CounterfactualCoordinatorV1,
     CounterfactualDeclaringTickStagerV1, CounterfactualForkAppendAuthorityV1, RecordingSeamV1,
-    TickSeamV1, COMMIT_OUTCOME_UNKNOWN, COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
+    TickSeamV1, TickStageV1, COMMIT_OUTCOME_UNKNOWN, COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
 };
 use super::host_ports::CounterfactualEventReadPortV1;
+use super::window::ProvisionalWindowV1;
 
 /// `RCP1` owner of the chained suffix state digest.
 pub const SUFFIX_STATE_OWNER_V1: &str = "counterfactual.suffix";
@@ -588,6 +610,14 @@ struct ProgressV1 {
     checkpoints: Vec<Vec<u8>>,
     refs: Vec<CounterfactualCheckpointRefV1>,
     carry: ProvisionalCarryV1,
+    window: ProvisionalWindowV1,
+}
+
+/// What the stager declares its Drivers observe: the digest the receipt binds
+/// and an empty window that retains their subscribed Events.
+struct StagerDeclarationV1 {
+    digest: Hash,
+    window: ProvisionalWindowV1,
 }
 
 impl ProgressV1 {
@@ -750,17 +780,20 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             + FactualPrefixReadPortV1
             + CounterfactualDependencyReadPortV1,
     {
-        let observation = stager_observation_digest(stager);
+        let declared = StagerDeclarationV1 {
+            digest: stager_observation_digest(stager),
+            window: ProvisionalWindowV1::new(&stager.declared_driver_observations()),
+        };
         match request.fork_append_authority {
             CounterfactualForkAppendAuthorityV1::Generic => self.recompute_suffix_through(
                 request,
                 tick_budget,
                 &mut RecordingSeamV1(stager),
-                observation,
+                declared,
             ),
             CounterfactualForkAppendAuthorityV1::ClassifiedAdmission => {
                 let mut seam = ClassifiedSeamV1::new(stager, resolver, request.plan);
-                self.recompute_suffix_through(request, tick_budget, &mut seam, observation)
+                self.recompute_suffix_through(request, tick_budget, &mut seam, declared)
             }
         }
     }
@@ -772,13 +805,13 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         request: &CounterfactualSuffixRequestV1<'a>,
         tick_budget: u64,
         seam: &mut M,
-        observation: Hash,
+        declared: StagerDeclarationV1,
     ) -> Result<ConcludedV1<'a>, CounterfactualSuffixErrorV1>
     where
         S: CounterfactualDependencyReadPortV1,
     {
         let plan = request.plan;
-        check_request(request).and_then(|()| check_observation(request, observation))?;
+        check_request(request).and_then(|()| check_observation(request, declared.digest))?;
         let (basis, invalidation) = self.checked_invalidation::<M>(request)?;
         let context = SuffixContextV1 {
             plan,
@@ -788,7 +821,12 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             evaluator_identity_digest: request.evaluator_identity_digest,
         };
         let head = basis.fork_logical_head;
-        let mut progress = self.recover(&context, invalidation.commit_seq, head.as_u64())?;
+        let mut progress = self.recover(
+            &context,
+            invalidation.commit_seq,
+            head.as_u64(),
+            declared.window,
+        )?;
         if progress.tick > plan.horizon_tick {
             return Err(CounterfactualSuffixErrorV1::RecoveryMismatch);
         }
@@ -876,6 +914,7 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         context: &SuffixContextV1<'_>,
         commit_seq: u64,
         head: u64,
+        window: ProvisionalWindowV1,
     ) -> Result<ProgressV1, CounterfactualSuffixErrorV1>
     where
         S: CounterfactualDependencyReadPortV1,
@@ -890,8 +929,9 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             checkpoints: Vec::new(),
             refs: Vec::new(),
             carry: ProvisionalCarryV1::default(),
+            window,
         };
-        let first = self.first_checkpoint(context, &progress)?;
+        let first = self.first_checkpoint(context, &mut progress)?;
         let mut starts = BTreeMap::from([(first_tick, commit_seq.saturating_add(1))]);
         progress.advance(first_tick, first_head, first);
         let mut next = first_head.saturating_add(1);
@@ -964,30 +1004,68 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     }
 
     /// Re-derive the first Tick's `RCP1`, whose committed Events follow
-    /// `previous` through the receipt's first-Tick head.
+    /// `previous` through the receipt's first-Tick head, and retain them in its
+    /// window.
     fn first_checkpoint(
         &self,
         context: &SuffixContextV1<'_>,
-        previous: &ProgressV1,
+        previous: &mut ProgressV1,
     ) -> Result<CheckpointV1, CounterfactualSuffixErrorV1> {
         let from = previous.head.saturating_add(1);
         let last_seq = context.receipt.first_tick_head().as_u64();
         let drafts: Vec<EventDraft> = self
             .read_exact(context.fork(), from, last_seq)?
             .into_iter()
+            .inspect(|event| previous.window.retain(event))
             .map(committed_draft)
             .collect();
         let tick = context.receipt.first_tick();
         next_checkpoint(context, previous.state, tick, &drafts, last_seq)
     }
 
+    /// Commit the next Tick, unless it may not be staged.
+    ///
+    /// Returns the failure of a Tick that committed nothing; see
+    /// [`Self::append_tick`] for the errors.
+    fn commit_tick<M: TickSeamV1<S>>(
+        &mut self,
+        context: &SuffixContextV1<'_>,
+        progress: &mut ProgressV1,
+        seam: &mut M,
+    ) -> TickStepV1 {
+        self.refusal_before_staging(context, progress)
+            .and_then(|refusal| {
+                refusal.map_or_else(
+                    || self.stage_and_commit(context, progress, seam),
+                    |failure| Ok(Some(failure)),
+                )
+            })
+    }
+
+    /// Why the next Tick may not be staged: a persisted fact that differs from
+    /// its Tick basis, read once, or else a full provisional window.
+    fn refusal_before_staging(
+        &self,
+        context: &SuffixContextV1<'_>,
+        progress: &ProgressV1,
+    ) -> TickStepV1 {
+        let basis = self
+            .store
+            .current_counterfactual_basis(context.fork())
+            .map_err(CounterfactualSuffixErrorV1::Store)?;
+        let expected = context.receipt.tick_basis(Seq::from_u64(progress.head));
+        Ok(expected
+            .first_conflict(&basis)
+            .map(CounterfactualSuffixFailureV1::InvalidationConflict)
+            .or_else(|| window_refusal(&progress.window)))
+    }
+
     /// Stage, checkpoint, and atomically commit the next Tick under the
     /// generation's Tick basis.
     ///
     /// The seam stages the Tick after the last committed one, so a declared
-    /// node must lie strictly after `progress.tick`. Returns the failure of a
-    /// Tick that committed nothing; see [`Self::append_tick`] for the errors.
-    fn commit_tick<M: TickSeamV1<S>>(
+    /// node must lie strictly after `progress.tick`.
+    fn stage_and_commit<M: TickSeamV1<S>>(
         &mut self,
         context: &SuffixContextV1<'_>,
         progress: &mut ProgressV1,
@@ -997,11 +1075,15 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         let generation = context.receipt.generation();
         let staged = seam.stage(
             self.store,
-            context.plan,
-            generation,
-            tick,
-            progress.tick,
-            &progress.carry,
+            &TickStageV1 {
+                plan: context.plan,
+                generation,
+                tick,
+                after_tick: progress.tick,
+                carry: &progress.carry,
+                observed_through: Seq::from_u64(progress.head),
+                window: progress.window.events(),
+            },
         );
         let (batch, record) = match staged {
             Ok(staged) => staged,
@@ -1068,7 +1150,8 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             {
                 progress.carry.record_committed(record, first_seq);
                 progress.advance(tick, checkpoint_seq, checkpoint);
-                Ok(None)
+                self.retain_committed(context.fork(), progress, first_seq, checkpoint_seq)
+                    .map(|()| None)
             }
             Ok(CounterfactualTickOutcomeV1::Committed { .. }) => {
                 Err(CounterfactualSuffixErrorV1::CommittedHeadMismatch)
@@ -1078,6 +1161,24 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             )),
             Err(error) => self.seam_failure(context.fork(), &expected, error),
         }
+    }
+
+    /// Read the recomputed Events of the Tick just committed, from
+    /// `first_seq` up to its checkpoint Event, once, and retain them in the
+    /// window.
+    fn retain_committed(
+        &self,
+        fork: TimelineId,
+        progress: &mut ProgressV1,
+        first_seq: u64,
+        checkpoint_seq: u64,
+    ) -> Result<(), CounterfactualSuffixErrorV1> {
+        let last_seq = checkpoint_seq.saturating_sub(1);
+        self.read_exact(fork, first_seq, last_seq).map(|events| {
+            for event in &events {
+                progress.window.retain(event);
+            }
+        })
     }
 
     /// Map a failed append: an unknown outcome is resolved with
@@ -1127,6 +1228,15 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     }
 }
 
+/// The refusal of a Tick whose provisional window is over its bounds.
+fn window_refusal(window: &ProvisionalWindowV1) -> Option<CounterfactualSuffixFailureV1> {
+    window
+        .is_full()
+        .then_some(CounterfactualSuffixFailureV1::DriverDeclarationRejected(
+            FactualDependencyErrorV1::SetExhausted,
+        ))
+}
+
 /// Map a parent cut check error: a failed read is the store's, any other
 /// error is the rejected cut.
 ///
@@ -1149,8 +1259,8 @@ struct RecoveryWalkV1<'a> {
 
 impl RecoveryWalkV1<'_> {
     /// Walk the Events of one page, whose first Event is at `first_seq`:
-    /// verify every checkpoint Event against the Tick before it, and buffer
-    /// the recomputed Events between checkpoints.
+    /// retain them in the window, verify every checkpoint Event against the
+    /// Tick before it, and buffer the recomputed Events between checkpoints.
     fn page(
         &mut self,
         context: &SuffixContextV1<'_>,
@@ -1158,6 +1268,7 @@ impl RecoveryWalkV1<'_> {
         page: Vec<Event>,
     ) -> Result<(), CounterfactualSuffixErrorV1> {
         for (seq, event) in (first_seq..).zip(page) {
+            self.progress.window.retain(&event);
             if event.event_type.as_str() == COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1 {
                 let tick = self.progress.next_tick();
                 let drafts = self.tick_events.take();

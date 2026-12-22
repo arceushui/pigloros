@@ -16,6 +16,7 @@ use pos_core::output_policy::{
 use pos_core::{
     factual_history_content_digest, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1,
     FactualEventRefV1, FidelityBudgetV1, PluginCpuReservationV1, WorkloadProfileV1,
+    MAX_FORWARDED_EVENTS_PER_DRIVER_V1,
 };
 
 use super::test_ext::TestValueExt;
@@ -464,7 +465,15 @@ fn a_fork_step_declares_an_ephemeral_output_as_ephemeral() {
     let events = plain_events(1, 1);
     let ancestry = root_ancestry(timeline);
     let steps = registry
-        .step_fork_drivers(timeline, &ancestry, Seq::from_u64(1), &events, &[])
+        .step_fork_drivers(
+            timeline,
+            &ancestry,
+            Seq::from_u64(1),
+            Seq::from_u64(1),
+            &events,
+            &[],
+            &[],
+        )
         .test_ok();
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].output.outputs.len(), 1);
@@ -584,4 +593,87 @@ fn a_restore_on_a_used_registry_resets_the_carried_set_and_the_history() {
     let expected = history_digest(Hash::zero(), 1, 4);
     assert_eq!(pending_content(&registry, id), Some(expected));
     assert_eq!(registry.plugins[&id].event_cursor, Seq::from_u64(4));
+}
+
+/// A registry of `count` Drivers subscribed to `PLAIN`, standing at `cut`.
+#[cfg(target_os = "linux")]
+fn registry_at_cut(count: u64, cut: u64) -> (PluginRegistry, TimelineId) {
+    let (mut registry, timeline, _) = plain_registry(count);
+    for entry in registry.plugins.values_mut() {
+        entry.event_cursor = Seq::from_u64(cut);
+    }
+    (registry, timeline)
+}
+
+/// Step the Fork cut at `1` over a window of `count` Events after it.
+#[cfg(target_os = "linux")]
+fn step_over_window(
+    registry: &mut PluginRegistry,
+    timeline: TimelineId,
+    count: u64,
+) -> Result<usize, RuntimeError> {
+    let prefix = plain_events(1, 1);
+    let window = plain_events(2, count + 1);
+    registry
+        .step_fork_drivers(
+            timeline,
+            &root_ancestry(timeline),
+            Seq::from_u64(1),
+            Seq::from_u64(count + 1),
+            &prefix,
+            &window,
+            &[],
+        )
+        .map(|steps| steps.len())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_pass_that_would_trim_a_forward_plan_is_refused() {
+    let window = MAX_FORWARDED_EVENTS_PER_DRIVER_V1 as u64;
+    // 34 full windows fit the pass's edge budget; 35 do not.
+    let (mut registry, timeline) = registry_at_cut(34, 1);
+    assert_eq!(
+        step_over_window(&mut registry, timeline, window).test_ok(),
+        34
+    );
+    let (mut registry, timeline) = registry_at_cut(35, 1);
+    let refused = step_over_window(&mut registry, timeline, window);
+    assert!(matches!(
+        refused,
+        Err(RuntimeError::ForkPassRefused {
+            reason: "forward plan trimmed",
+            ..
+        })
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_pass_refuses_a_subscribing_driver_with_a_carried_set() {
+    let (mut registry, timeline) = registry_at_cut(1, 1);
+    let id = ids(&registry)[0];
+    registry.plugins[&id].pass_state.carried = carried_set(1, 1);
+    let refused = step_over_window(&mut registry, timeline, 1);
+    assert!(matches!(
+        refused,
+        Err(RuntimeError::ForkPassRefused {
+            reason: "carried set is not empty",
+            ..
+        })
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_pass_refuses_a_cursor_other_than_the_parent_cut() {
+    let (mut registry, timeline) = registry_at_cut(1, 2);
+    let refused = step_over_window(&mut registry, timeline, 1);
+    assert!(matches!(
+        refused,
+        Err(RuntimeError::ForkPassRefused {
+            reason: "event cursor is not the parent cut",
+            ..
+        })
+    ));
 }

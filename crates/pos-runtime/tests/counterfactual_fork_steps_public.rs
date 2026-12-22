@@ -312,7 +312,9 @@ impl World {
             self.fork,
             &self.ancestry,
             self.cut,
+            self.cut,
             &self.events,
+            &[],
             interventions,
         )
     }
@@ -463,7 +465,8 @@ fn stage_with(
         fork: world.fork,
         generation: 1,
     };
-    let inputs = CounterfactualTickInputsV1::new(generation, 5, interventions, &[], &[]);
+    let inputs =
+        CounterfactualTickInputsV1::new(generation, 5, interventions, &[], &[], world.cut, &[]);
     world.stager().stage_tick_with_dependencies(&inputs)
 }
 
@@ -894,5 +897,66 @@ fn a_registry_backed_stager_declares_the_pinned_observation_digest() -> TestResu
     ]
     .concat();
     assert_eq!(digest.as_bytes(), blake3::hash(&preimage).as_bytes());
+    Ok(())
+}
+
+/// A Driver subscribed to the input type, which stages nothing.
+struct Subscriber(Vec<Kind>);
+
+impl Driver for Subscriber {
+    fn name(&self) -> &'static str {
+        "subscriber"
+    }
+
+    fn event_subscriptions(&self) -> &[Kind] {
+        &self.0
+    }
+
+    fn step(&mut self, _: TimelineId, _: ObservationView<'_>) -> Result<StepOutput, RuntimeError> {
+        Ok(StepOutput::empty())
+    }
+}
+
+/// Register `driver` after the registry was restored: its cursor is zero.
+fn add_late(world: &mut World, driver: Box<dyn Driver>) -> TestResult {
+    world.registry.register_driver(driver)?;
+    world.registry.compose_non_participant_drivers()?;
+    Ok(())
+}
+
+fn late_subscriber() -> TestResult<World> {
+    let mut world = world()?;
+    let driver = Subscriber(vec![Kind::new(INPUT_EVENT)]);
+    add_late(&mut world, Box::new(driver))?;
+    Ok(world)
+}
+
+fn assert_refused_at_cut(world: &mut World) -> TestResult {
+    let error = world.step().err().ok_or("the pass must be refused")?;
+    assert!(matches!(
+        error,
+        RuntimeError::ForkPassRefused {
+            ref driver,
+            reason: "event cursor is not the parent cut",
+        } if driver == "subscriber"
+    ));
+    // No Driver ran.
+    assert_eq!(world.lead.lock().anchors, Vec::new());
+    Ok(())
+}
+
+#[test]
+fn a_subscribing_driver_off_the_cut_is_refused_before_any_driver_runs() -> TestResult {
+    let mut world = late_subscriber()?;
+    assert_refused_at_cut(&mut world)?;
+    assert_eq!(stage(&mut world), Err(CounterfactualTickFailureV1));
+    Ok(())
+}
+
+#[test]
+fn a_late_driver_without_subscriptions_stages_normally() -> TestResult {
+    let mut world = world()?;
+    add_late(&mut world, Box::new(SilentDriver))?;
+    assert_eq!(world.step()?.len(), 3);
     Ok(())
 }

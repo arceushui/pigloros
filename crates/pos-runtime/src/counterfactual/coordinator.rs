@@ -48,7 +48,11 @@
 //!     recorded, and assembles their record, all before any store call. The
 //!     digest of the stager's declared Intervention targets and per-Driver
 //!     observation (verified-prefix flag and Event subscriptions) is read
-//!     before the Tick is staged, and the receipt binds it.
+//!     before the Tick is staged, and the receipt binds it. The stager also
+//!     receives the Fork head it observes and the generation's provisional
+//!     window, both empty for the admitted Tick: the window is the committed
+//!     Events of the generation's earlier Ticks as stored, and a staged draft
+//!     whose `causation_id` names one of them is refused.
 //!
 //! Only then does it make exactly one
 //! [`CounterfactualDependencyRecordingPortV1::commit_counterfactual_invalidation_with_dependencies`]
@@ -82,7 +86,7 @@
 //! be retried blindly.
 //!
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use pos_conformance::counterfactual::frontier_artifacts::{
     FrontierArtifactErrorV1, UnknownEdgeCoordinateV1,
@@ -104,7 +108,7 @@ use pos_core::{
     CounterfactualGenerationReceiptV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationInputV1, CounterfactualInvalidationOutcomeV1,
     CounterfactualStoreErrorV1, CounterfactualStorePortV1, CounterfactualTickOutcomeV1,
-    DependencyEdgeRecordV1, DependencyNodeRecordV1, EventDraft, FactualCutV1,
+    DependencyEdgeRecordV1, DependencyNodeRecordV1, Event, EventDraft, EventId, FactualCutV1,
     FactualDependencyErrorV1, FactualOwnerIdV1, FactualPrefixReadPortV1, FactualPriorNodeV1,
     ForkGenerationV1, Hash, InvalidationConflictV1, PipelineContractErrorV1, PipelineDraftBatchV1,
     ProvisionalDriverStepV1, ProvisionalInputV1, ProvisionalOutputV1,
@@ -372,6 +376,8 @@ pub struct CounterfactualTickInputsV1<'a> {
     interventions: &'a [InterventionV1],
     exogenous_descriptors: &'a [FrozenArtifactDescriptorV1],
     fixed_policy_descriptors: &'a [FrozenArtifactDescriptorV1],
+    observed_through: Seq,
+    provisional_events: &'a [Event],
 }
 
 impl<'a> CounterfactualTickInputsV1<'a> {
@@ -405,6 +411,21 @@ impl<'a> CounterfactualTickInputsV1<'a> {
         self.fixed_policy_descriptors
     }
 
+    /// Return the Fork head the Tick observes: the head after the previous
+    /// committed Tick of the generation, or the parent cut for the admitted
+    /// Tick.
+    #[must_use]
+    pub const fn observed_through(&self) -> Seq {
+        self.observed_through
+    }
+
+    /// Borrow the provisional window: the retained committed Events of the
+    /// generation's earlier Ticks, as stored, in `Seq` order.
+    #[must_use]
+    pub const fn provisional_events(&self) -> &'a [Event] {
+        self.provisional_events
+    }
+
     /// Build the inputs of one Tick.
     #[must_use]
     pub const fn new(
@@ -413,6 +434,8 @@ impl<'a> CounterfactualTickInputsV1<'a> {
         interventions: &'a [InterventionV1],
         exogenous_descriptors: &'a [FrozenArtifactDescriptorV1],
         fixed_policy_descriptors: &'a [FrozenArtifactDescriptorV1],
+        observed_through: Seq,
+        provisional_events: &'a [Event],
     ) -> Self {
         Self {
             generation,
@@ -420,6 +443,8 @@ impl<'a> CounterfactualTickInputsV1<'a> {
             interventions,
             exogenous_descriptors,
             fixed_policy_descriptors,
+            observed_through,
+            provisional_events,
         }
     }
 }
@@ -742,11 +767,15 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         };
         let (drafts, record) = seam.stage(
             self.store,
-            plan,
-            generation,
-            tick,
-            plan.parent_cut_tick,
-            &ProvisionalCarryV1::new(&plan.interventions),
+            &TickStageV1 {
+                plan,
+                generation,
+                tick,
+                after_tick: plan.parent_cut_tick,
+                carry: &ProvisionalCarryV1::new(&plan.interventions),
+                observed_through: Seq::from_u64(plan.parent_cut_seq),
+                window: &[],
+            },
         )?;
         // Both records were validated above, so only the command's own
         // bindings can fail here; every store error maps once.
@@ -1299,6 +1328,23 @@ fn digest_set(digests: impl Iterator<Item = [u8; 32]>) -> Vec<Hash> {
         .collect()
 }
 
+/// What one Tick is staged from: the plan, the generation, the Tick after the
+/// last committed one and the generation's provisional state.
+#[derive(Clone, Copy)]
+pub(crate) struct TickStageV1<'a> {
+    pub(crate) plan: &'a CounterfactualPlanV1,
+    pub(crate) generation: ForkGenerationV1,
+    pub(crate) tick: u64,
+    /// A declared node must lie strictly after this Tick.
+    pub(crate) after_tick: u64,
+    /// What the generation's earlier Ticks recorded.
+    pub(crate) carry: &'a ProvisionalCarryV1,
+    /// The Fork head the Tick observes.
+    pub(crate) observed_through: Seq,
+    /// The retained committed Events of the generation's earlier Ticks.
+    pub(crate) window: &'a [Event],
+}
+
 /// How the coordinator stages each Tick and commits it with the Tick's
 /// dependency record.
 ///
@@ -1308,18 +1354,12 @@ fn digest_set(digests: impl Iterator<Item = [u8; 32]>) -> Vec<Hash> {
 /// commits a Generic Fork through the recording port and [`ClassifiedSeamV1`]
 /// a classified Fork through the classified port.
 pub(crate) trait TickSeamV1<S: ?Sized> {
-    /// Stage `tick` of `plan` under `generation` through the shared staging
-    /// seam, reading the Fork's inherited prefix through `store`; a declared
-    /// node must lie strictly after `after_tick`, and `carry` holds what the
-    /// generation's earlier Ticks recorded.
+    /// Stage the Tick of `at` through the shared staging seam, reading the
+    /// Fork's inherited prefix through `store`.
     fn stage(
         &mut self,
         store: &S,
-        plan: &CounterfactualPlanV1,
-        generation: ForkGenerationV1,
-        tick: u64,
-        after_tick: u64,
-        carry: &ProvisionalCarryV1,
+        at: &TickStageV1<'_>,
     ) -> Result<(PipelineDraftBatchV1, TickDependencyRecordV1), CounterfactualAdmissionErrorV1>;
 
     /// Check that the Fork's cut is a counterfactual parent cut of `plan`
@@ -1361,14 +1401,10 @@ where
     fn stage(
         &mut self,
         store: &S,
-        plan: &CounterfactualPlanV1,
-        generation: ForkGenerationV1,
-        tick: u64,
-        after_tick: u64,
-        carry: &ProvisionalCarryV1,
+        at: &TickStageV1<'_>,
     ) -> Result<(PipelineDraftBatchV1, TickDependencyRecordV1), CounterfactualAdmissionErrorV1>
     {
-        stage_declared_tick(self.0, store, plan, generation, tick, after_tick, carry)
+        stage_declared_tick(self.0, store, at)
     }
 
     fn check_parent_cut(
@@ -1437,22 +1473,10 @@ where
     fn stage(
         &mut self,
         store: &S,
-        plan: &CounterfactualPlanV1,
-        generation: ForkGenerationV1,
-        tick: u64,
-        after_tick: u64,
-        carry: &ProvisionalCarryV1,
+        at: &TickStageV1<'_>,
     ) -> Result<(PipelineDraftBatchV1, TickDependencyRecordV1), CounterfactualAdmissionErrorV1>
     {
-        stage_declared_tick(
-            self.stager,
-            store,
-            plan,
-            generation,
-            tick,
-            after_tick,
-            carry,
-        )
+        stage_declared_tick(self.stager, store, at)
     }
 
     fn check_parent_cut(
@@ -1539,6 +1563,9 @@ fn recorded_parent_cut<S: ?Sized + FactualPrefixReadPortV1>(
 /// order, and makes no store write before any of it:
 ///
 /// 1. the stager's own failure ([`CounterfactualAdmissionErrorV1::PluginFailure`]);
+///    then a draft, in either form, whose `causation_id` names an Event of the
+///    Tick's provisional window
+///    (`DependencyDeclarationRejected(BindingMismatch)`);
 /// 2. a staged Tick that mixes the records form and the steps form;
 /// 3. the drafts as one [`PipelineDraftBatchV1`], rejecting any draft of the
 ///    reserved [`COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1`] and an Event type
@@ -1564,23 +1591,46 @@ fn recorded_parent_cut<S: ?Sized + FactualPrefixReadPortV1>(
 pub(super) fn stage_declared_tick<S: ?Sized + FactualPrefixReadPortV1>(
     stager: &mut impl CounterfactualDeclaringTickStagerV1,
     store: &S,
-    plan: &CounterfactualPlanV1,
-    generation: ForkGenerationV1,
-    tick: u64,
-    after_tick: u64,
-    carry: &ProvisionalCarryV1,
+    at: &TickStageV1<'_>,
 ) -> Result<(PipelineDraftBatchV1, TickDependencyRecordV1), CounterfactualAdmissionErrorV1> {
     let declaration = stager
-        .stage_tick_with_dependencies(&tick_inputs(plan, generation, tick))
-        .or(Err(CounterfactualAdmissionErrorV1::PluginFailure))?;
+        .stage_tick_with_dependencies(&tick_inputs(at))
+        .or(Err(CounterfactualAdmissionErrorV1::PluginFailure))
+        .and_then(|declaration| refuse_window_causation(at.window, declaration))?;
     stage_declaration(
         store,
-        plan,
-        generation,
-        (tick, after_tick),
-        carry,
+        at.plan,
+        at.generation,
+        (at.tick, at.after_tick),
+        at.carry,
         declaration,
     )
+}
+
+/// Refuse a draft, of either form, whose causation names a window Event.
+///
+/// Window Event IDs are store-assigned and differ between runs, so such a link
+/// would make the checkpoint chain depend on the run.
+fn refuse_window_causation(
+    window: &[Event],
+    declaration: CounterfactualStagedTickV1,
+) -> Result<CounterfactualStagedTickV1, CounterfactualAdmissionErrorV1> {
+    let ids: HashSet<EventId> = window.iter().map(|event| event.id).collect();
+    let stepped = declaration
+        .steps
+        .iter()
+        .flat_map(|step| step.output.drafts());
+    let names_window = declaration
+        .drafts
+        .iter()
+        .chain(stepped)
+        .filter_map(|draft| draft.causation_id)
+        .any(|id| ids.contains(&id));
+    if names_window {
+        Err(BINDING_MISMATCH)
+    } else {
+        Ok(declaration)
+    }
 }
 
 /// Stage `declaration` in the form it is in.
@@ -2042,20 +2092,19 @@ fn declared_record(
 
 /// The staged inputs of `tick`: the Interventions effective at or before it
 /// and the plan's frozen descriptors.
-fn tick_inputs(
-    plan: &CounterfactualPlanV1,
-    generation: ForkGenerationV1,
-    tick: u64,
-) -> CounterfactualTickInputsV1<'_> {
+fn tick_inputs<'a>(at: &TickStageV1<'a>) -> CounterfactualTickInputsV1<'a> {
+    let plan = at.plan;
     let end = plan
         .interventions
-        .partition_point(|intervention| intervention.effective_tick <= tick);
+        .partition_point(|intervention| intervention.effective_tick <= at.tick);
     CounterfactualTickInputsV1::new(
-        generation,
-        tick,
+        at.generation,
+        at.tick,
         &plan.interventions[..end],
         &plan.exogenous_descriptors,
         &plan.fixed_policy_descriptors,
+        at.observed_through,
+        at.window,
     )
 }
 
