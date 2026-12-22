@@ -6100,46 +6100,6 @@ impl SqliteStore {
             S::screen(events, timeline)
                 .and_then(|()| store.ensure_generic_timeline_visibility(timeline))
                 .and_then(|()| {
-                    let (head_seq, prev_hash, inherited_prefix) = match store.conn.query_row(
-                        "SELECT head_seq, chain_head, fork_seq FROM timelines WHERE id = ?1",
-                        params![timeline.to_string()],
-                        timeline_head_row,
-                    ) {
-                        Ok((n, bytes, fork_seq)) => {
-                            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-                                CoreError::Serialization("bad hash length".to_owned())
-                            })?;
-                            let inherited_prefix = sqlite_fork_prefix(fork_seq)?;
-                            (
-                                Seq::from_u64(u64::try_from(n).unwrap_or(0)),
-                                pos_core::Hash::from_bytes(arr),
-                                inherited_prefix,
-                            )
-                        }
-                        Err(rusqlite::Error::QueryReturnedNoRows) => {
-                            return Err(CoreError::TimelineNotFound(timeline));
-                        }
-                        Err(e) => return Err(CoreError::Storage(e.to_string())),
-                    };
-
-                    let mut ordered = pos_core::store::validate_committed_batch(
-                        head_seq,
-                        events,
-                        &mut |id| {
-                            store
-                                .conn
-                                .query_row(
-                                    "SELECT 1 FROM events WHERE event_id = ?1",
-                                    params![id.to_string()],
-                                    |_| Ok(()),
-                                )
-                                .optional()
-                                .map_or(true, |row| row.is_some()) // treat lookup failure as taken to fail closed
-                        },
-                        &*store.hasher,
-                    )?;
-                    crate::finalize_committed_origins(timeline, inherited_prefix, &mut ordered)?;
-
                     // Join an outer import transaction when present; otherwise own the txn.
                     let own_tx = store.conn.is_autocommit();
                     if own_tx {
@@ -6148,11 +6108,7 @@ impl SqliteStore {
                             .execute_batch(immediate_begin_sql())
                             .map_err(Self::into_storage_error)?;
                     }
-                    let applied = store
-                        .ensure_generic_fork_append_is_rejected(timeline)
-                        .and_then(|()| {
-                            store.write_committed_rows(timeline, head_seq, prev_hash, &ordered)
-                        });
+                    let applied = store.write_committed_batch(timeline, events);
                     if own_tx {
                         match &applied {
                             Ok(()) => store
@@ -6167,6 +6123,58 @@ impl SqliteStore {
                     applied
                 })
         })
+    }
+
+    /// Check `events` against the stored head and write them.
+    ///
+    /// The caller holds the writer lock, so the head, the chain hash and the
+    /// inventory data version read here cannot move before the rows are written.
+    fn write_committed_batch(
+        &self,
+        timeline: TimelineId,
+        events: &[Event],
+    ) -> Result<(), CoreError> {
+        self.validate_erasure_inventory_data_version()?;
+        self.ensure_generic_fork_append_is_rejected(timeline)?;
+        let (head_seq, prev_hash, inherited_prefix) = match self.conn.query_row(
+            "SELECT head_seq, chain_head, fork_seq FROM timelines WHERE id = ?1",
+            params![timeline.to_string()],
+            timeline_head_row,
+        ) {
+            Ok((n, bytes, fork_seq)) => {
+                let arr: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| CoreError::Serialization("bad hash length".to_owned()))?;
+                let inherited_prefix = sqlite_fork_prefix(fork_seq)?;
+                (
+                    Seq::from_u64(u64::try_from(n).unwrap_or(0)),
+                    pos_core::Hash::from_bytes(arr),
+                    inherited_prefix,
+                )
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(CoreError::TimelineNotFound(timeline));
+            }
+            Err(e) => return Err(CoreError::Storage(e.to_string())),
+        };
+
+        let mut ordered = pos_core::store::validate_committed_batch(
+            head_seq,
+            events,
+            &mut |id| {
+                self.conn
+                    .query_row(
+                        "SELECT 1 FROM events WHERE event_id = ?1",
+                        params![id.to_string()],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map_or(true, |row| row.is_some()) // treat lookup failure as taken to fail closed
+            },
+            &*self.hasher,
+        )?;
+        crate::finalize_committed_origins(timeline, inherited_prefix, &mut ordered)?;
+        self.write_committed_rows(timeline, head_seq, prev_hash, &ordered)
     }
 }
 
@@ -24173,6 +24181,32 @@ mod tests {
         // Outer rollback undoes the joined append.
         let events = store.read_own(tl.id(), SeqRange::all()).test_ok();
         assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn append_committed_reads_the_head_under_the_writer_lock() {
+        let dir = tempfile::tempdir().test_ok();
+        let path = dir.path().join("store.sqlite");
+        let path = path.to_str().test_ok();
+        let mut store = open_store_at(path);
+        let tl = store.create_timeline("main").test_ok();
+        let mut ev = store
+            .append(tl.id(), &[make_draft(EntityId::new(), b"x")])
+            .test_ok()
+            .remove(0);
+        ev.id = EventId::new();
+        ev.seq = Seq::from_u64(9);
+        let writer = Connection::open(path).test_ok();
+        writer.execute_batch("BEGIN IMMEDIATE").test_ok();
+        store.conn.busy_timeout(std::time::Duration::ZERO).test_ok();
+
+        // The batch is out of sequence, but the head is not read until the
+        // writer lock is held, so the other writer's hold is what refuses.
+        let err = store.append_committed(tl.id(), &[ev]).test_err();
+
+        assert!(err.to_string().contains("database is locked"));
+        writer.execute_batch("ROLLBACK").test_ok();
     }
 
     #[test]

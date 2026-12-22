@@ -1,0 +1,127 @@
+# ADR-110 E15 cache audit: SQLite EventStore adapter
+
+This records the audit that ADR-110 E15 requires before subject-encryption
+activation (Redmine #1619): every in-memory cache in the SQLite EventStore
+adapter is safe with a second concurrent writer, or is invalidated at the start
+of each transaction. E15 names the head and sequence, the registry snapshot,
+dedup state, consent sessions and erasure state.
+
+Audited source: `origin/main` `8ad70143d` plus the change that adds this file.
+Paths are relative to the repository root. Line numbers are those of this
+change. `sqlite.rs` means `crates/pos-store/src/sqlite.rs`; `sqlite/…` means
+`crates/pos-store/src/sqlite/…`.
+
+## Result
+
+- One stale read across a transaction boundary was found and fixed:
+  `append_committed` read the head and chain hash, and checked the erasure data
+  version, before it took the writer lock.
+- No other state was found that is used to write or to allow a protected
+  operation after another writer's commit without being compared with the store.
+- The checks listed under "Reads before the write transaction" are not caches.
+  Their safety rests on the writer set, not on the transaction.
+
+## Writers
+
+| Writer | How it opens the store | Overlap with another writer |
+|---|---|---|
+| Owner process | `QualifiedSqliteStoreV1` | Excluded per operation |
+| Gateway, profile composition | `QualifiedHostStoreV1` over `QualifiedSqliteStoreV1` | Excluded per operation |
+| Offline commands and the unqualified Gateway | `SqliteStore::open` | Possible |
+
+Every qualified operation takes an exclusive cross-process `flock` interlock and
+keeps it for the whole operation or span
+(`sqlite/owner_store_binding.rs:333`, `:396`;
+`crates/pos-store/src/owner_store_interlock.rs`). So the owner and the profile
+Gateway never commit inside each other's operation. What can go stale between
+them is only what a process keeps *between* operations. A plain
+`SqliteStore` takes no interlock, so the tables below do not rely on it.
+
+## Adapter state (`SqliteStore`, `sqlite.rs:334`)
+
+| State | Holds | Who can change the underlying data | Why safe |
+|---|---|---|---|
+| `conn` (`:335`), SQLite page cache | Database pages | Any writer | SQLite checks the file change counter or WAL index when each transaction starts and drops stale pages. |
+| Prepared statement cache (`:2294`, capacity 128) | Compiled SQL, no rows | Schema changes by any writer | SQLite prepares a statement again after a schema change. |
+| `writer_reservation_connection` (`:339`) | Second connection of a read-only handle | — | Holds no rows. It takes `BEGIN IMMEDIATE` to stop other writers. |
+| `hasher` (`:340`), `clock` (`:341`) | Code, system time | — | No store data. |
+| `consent_permits` (`:342`) | The bound Gateway or owner consent capability | No writer; it is process-local | It is not store data. The lease generation it depends on is read inside each guarded transaction (`sqlite/gateway_consent_lease.rs`, `require_current_consent_lease_generation`). |
+| `erasure_gate` (`:343`), `erasure_gate_bound` (`:346`) | Host-supplied containment gate | The host in this process | The gate is used only with the two values below. |
+| `erasure_inventory_data_version` (`:348`) | `PRAGMA data_version` at the last complete inventory | Any other connection's commit moves the current value | Compared with the current value before each protected operation, again inside each write transaction, and after each fenced read (`:4314`). A moved value refuses (`ErasureContainmentUnavailable`, or `ModeBindingStale`). The host then reinstalls the inventory (`crates/pos-runtime/src/erasure_host/inventory_currency.rs`). |
+| `erasure_inventory_generation` (`:350`) | Generation of that inventory | As above | Compared with the gate in the same check. Cleared after a topology change by this handle. |
+| `erasure_topology_requires_permit` (`:352`), `erasure_topology_store_binding` (`:354`) | What the bound gate requires | The host in this process | Not store data. |
+| `authority_persistence_binding` (`:355`) | Host-issued adapter identity | — | Not store data. Authority records are read per operation. |
+| `fork_admission_authority_enabled` (`:357`) | Whether the clock may be a Fork-authority clock | — | Constructor choice. |
+| `fork_admission_authority_runtime` (`:359`) | Challenges, session identity, host record, last authority time | Another process can write the host record and time | `host` and `last_authority_wall_time` are reread inside an immediate transaction before every authority step (`:12025`). Session checks reread the durable state and add only this handle's session identity (`:1666`). Challenges and session identity belong to this handle. |
+| `counterfactual_write_in_doubt` (`:364`) | This handle's own unsettled transaction | No other writer | Settled from the connection's autocommit state. |
+| `composition_fallback_poisoned` (`:367`), `plugin_trust_poisoned` (`:372`) | A failed durability restore on this handle | No other writer | Only refuses; reopening clears it. Registry rows are read per call. |
+| `recipient_custody` (`:376`) | Claim-checked custody directory handles | Another process can add keys | It holds directory descriptors, not rows. Key inventory and claims are read per operation inside transactions. |
+| `destruction_transaction_hook` (`:378`) | Test-only pause | — | Not in production builds. |
+| `mode_binding_epoch` (`:382`) | Gateway mode-binding epoch at attach | Mode migration or profile rotation | Compared with the stored epoch inside every Event write transaction. A moved epoch refuses `ModeBindingStale`. |
+
+## E15's named items
+
+| Item | Finding |
+|---|---|
+| Head and sequence | Not held by the handle. Append paths read `head_seq` and `chain_head` inside `BEGIN IMMEDIATE` (`:4401`, `:4436`, `:4049`). `append_committed` did not: **fixed** (`:6087`, `:6132`). |
+| Registry snapshot | Not held by the handle. Signing and decryption paths load it inside their transaction (`:15262`). Callers may hold a copy: `save_key_registry` accepts it only if it is a valid replacement of the stored registry, read in the same transaction (`:5787`), and signing paths require equality with the stored one. |
+| Dedup state | Not held. `append_identities`, pipeline receipts, subject-append receipts and geographic dedup rows are read inside the write transaction. |
+| Consent sessions | Not held by the adapter (see `consent_permits`). The Gateway's `ConsentAuthority` sessions are below. |
+| Erasure state | The data version and generation above. Fence rows are read per operation. |
+
+## Wrappers and other in-memory state in `pos-store`
+
+| State | Why safe |
+|---|---|
+| `QualifiedSqliteStoreV1`, `NativeOwnerV1` (`sqlite/owner_store_binding.rs:127`, `:136`) | Retain the connection and the file witnesses. Witnesses are rechecked under the interlock. |
+| `QualifiedHostStoreV1`, `ViewStateV1` (`sqlite/qualified_host_store.rs:81`, `:94`) | Open span, its kind and the last refusal. A span holds the interlock, so no commit by the other qualified writer can happen inside it. |
+| `RefusalScheduleV1` (`sqlite/qualified_host_store.rs:105`) | Refusal injection for tests. |
+| `SubjectKeyringV1` (`crates/pos-store/src/subject_data_consumer.rs:113`) | Unlocked roots and nonce high-water marks. The owner write reads the registry, then requires the same registry inside the append transaction; reads authorize the root digest against the registry read in their transaction, so a destroyed or rotated key is refused. The durable nonce ledger, not the high-water mark, assigns counters. |
+| `HeldRegistryV1` (`sqlite/owner_subject_field_read.rs:276`) | Registry copy that lives inside one guarded write transaction. |
+| `VolatileSubjectNonceLedgerV1` (`subject_data_consumer.rs:277`) | Never durable and independent of the store. Not a production reservation port. |
+| `DurableSubjectNonceReservationV1` (`crates/pos-store/src/subject_nonce_reservation.rs:71`) | Holds the storage port, not ledger bytes; each reservation reads them again. |
+| `GatewayConsentLeaseV1`, `OwnerStoreModeLockV1`, `OwnerStorePreScreenV1` | Held locks and file identity. |
+| `OwnerStoreAdmissionV1`, `OwnerStoreContextV1`, `CLAIMED`, `RETIREMENT_SLOT` (`owner_store_binding.rs:51`, `owner_store_composition.rs:78`) | Process-local admission and lifetime bookkeeping. |
+| `ISSUED_AUTHORITY_ENTROPY` (`fork_admission_authority.rs:39`) | Values already issued by this process. |
+| `RecipientKeyOwnerV1` (`sqlite/recipient_owner.rs:537`) | Directory handle and identity. |
+| `DeploymentTrustPolicyRegistryV1` (`trust_policy_registry.rs:183`) | Its own database file: release anchor, path and inode. The trusted state is read and advanced inside an immediate transaction. |
+| `SqliteTrustedClockAuthorityV1` (`trusted_clock/sqlite.rs:157`) | Two connections, no rows. |
+| Schema validation at open | The handle assumes the schema it validated. Store writers only add missing objects. |
+
+`MemoryStore` and `MemoryTrustedClockAuthorityV1` cannot be shared between
+processes and are out of scope.
+
+## Callers that wrap the adapter
+
+| State | Why safe |
+|---|---|
+| `ConsentAuthority` sessions (`crates/pos-core/src/consent.rs:697`) | The owner process can only add grants. A revocation needs the Gateway permit and lease. A missing new grant refuses access; history is read from the store inside a fenced snapshot. |
+| `ErasureExecutionHostV1` inventory, state, fence readiness (`crates/pos-runtime/src/erasure_host.rs:2116`) | Refreshed when the data version moves (`inventory_currency.rs`). |
+| `AuthorizationCacheV1` (`erasure_host.rs:2111`) | A hit is returned only after a fresh evaluation inside the current host fence. No deployable application calls it. |
+
+## Reads before the write transaction
+
+These are checks, not caches. Between qualified writers the interlock closes the
+window. With a plain `SqliteStore` writer the window exists:
+
+| Check | Read before the transaction | Why acceptable |
+|---|---|---|
+| Append paths and `delete_timeline` | Whether the Timeline holds geographic evidence | Only the Gateway, one process by the consent lease, writes geographic evidence. |
+| `pair_owntracks_enrollment` (`:4531`) | That the Timeline exists | Host-managed stores refuse direct deletion. |
+| `create_timeline_with_meta` (`:6997`) | Parent head, chain hash, duplicate id | A head only grows; the primary key refuses a duplicate. Host-managed stores refuse this path. |
+| Recipient export publication | Parent logical head | Compared again inside the transaction. |
+| Owner subject write | Key registry | Compared again inside the transaction. |
+
+## Evidence
+
+| Claim | Test |
+|---|---|
+| `append_committed` reads the head under the writer lock | `append_committed_reads_the_head_under_the_writer_lock` (`sqlite.rs`) |
+| Head, sequence, batch append, retry identities, registry and erasure baseline across two handles | `crates/pos-store/tests/second_writer_public.rs` |
+| A second process's commit on an installed store is observed by the host | `crates/pos-runtime/src/erasure_host/qualified_store/tests/second_writer.rs` |
+| Moved inventory baseline is reinstalled | `crates/pos-runtime/src/erasure_host/tests/inventory_currency.rs` |
+| Stale mode-binding epoch commits nothing | `a_stale_mode_binding_epoch_commits_no_admitted_batch` (`sqlite/pipeline_admission.rs`) |
+| Cross-process interlock and lease refusals | `crates/pos-store/tests/owner_store_two_process_public.rs` |
+
+No test injects a second writer between two statements of an operation on an
+installed store: the interlock forbids it.
