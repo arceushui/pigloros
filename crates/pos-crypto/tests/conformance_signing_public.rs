@@ -21,12 +21,13 @@ const CONFORMANCE_ROLES: [KeyRoleV1; 3] = [
     KeyRoleV1::ConformanceHistorySigning,
 ];
 
-const OTHER_ROLES: [KeyRoleV1; 5] = [
+const OTHER_ROLES: [KeyRoleV1; 6] = [
     KeyRoleV1::SubjectDataEncryption,
     KeyRoleV1::SubjectAttributionSigning,
     KeyRoleV1::TimelineIntegritySigning,
     KeyRoleV1::PluginReleaseSigning,
     KeyRoleV1::ExportRecipientEncryption,
+    KeyRoleV1::CommunityArtifactEncryption,
 ];
 
 const PAYLOAD: &[u8] = b"{\"_type\":\"https://in-toto.io/Statement/v1\"}";

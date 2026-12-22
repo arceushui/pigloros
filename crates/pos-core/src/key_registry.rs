@@ -1736,7 +1736,7 @@ mod tests {
             assert_eq!(KeyRoleV1::from_code(role.code()), Ok(role));
         }
         assert_eq!(
-            KeyRoleV1::from_code(99),
+            KeyRoleV1::from_code(9),
             Err(KeyRegistryErrorV1::InvalidRoleCode)
         );
     }

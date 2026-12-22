@@ -175,6 +175,7 @@ fn classifications_and_registry_roles_keep_their_exact_wire_codes() -> TestResul
         KeyRoleV1::ConformanceEvaluatorSigning,
         KeyRoleV1::ConformanceReportSigning,
         KeyRoleV1::CommunityArtifactEncryption,
+        KeyRoleV1::ConformanceHistorySigning,
     ];
     for (class_code, data_class) in classes.into_iter().enumerate() {
         for (option_code, optionality) in optionalities.into_iter().enumerate() {
