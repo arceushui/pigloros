@@ -416,18 +416,14 @@ struct DraftExecutionProfile {
 
 #[derive(Clone, Copy, Eq, PartialEq, serde::Deserialize)]
 enum DraftReproducibilityClass {
-    RecordedReplay,
-    ProfileRecomputation,
-    CrossProfileConformance,
+    RecordedReplay = 0,
+    ProfileRecomputation = 1,
+    CrossProfileConformance = 2,
 }
 
 impl DraftReproducibilityClass {
     const fn wire_code(self) -> u64 {
-        match self {
-            Self::RecordedReplay => 0,
-            Self::ProfileRecomputation => 1,
-            Self::CrossProfileConformance => 2,
-        }
+        self as u64
     }
 }
 
@@ -2192,6 +2188,20 @@ fn emit_draft_execution_profiles(
         &declaration.execution_profiles,
         include_policy_constants,
     )?;
+    emit_draft_replay_execution_profiles(
+        generated,
+        source_type,
+        declaration,
+        include_policy_constants,
+    )
+}
+
+fn emit_draft_replay_execution_profiles(
+    generated: &mut String,
+    source_type: &str,
+    declaration: &DraftAuthorityDeclaration,
+    include_policy_constants: bool,
+) -> Result<(), std::fmt::Error> {
     if include_policy_constants {
         emit_execution_profile_table(
             generated,
