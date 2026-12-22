@@ -115,7 +115,7 @@ fn run_with_args(args: &[String]) -> Result<(), RunError> {
 /// Registers the signals that stop `serve`: `SIGINT` and, on Unix, the
 /// `SIGTERM` that `systemctl stop` sends. They are caught from this call on,
 /// inside a runtime; the returned future completes on the first.
-fn process_stop_signals() -> std::io::Result<impl Future<Output = std::io::Result<()>> + Send> {
+fn process_stop_signals() -> std::io::Result<impl Future<Output = ()> + Send> {
     #[cfg(unix)]
     {
         interrupt_or(tokio::signal::unix::SignalKind::terminate())
@@ -123,7 +123,6 @@ fn process_stop_signals() -> std::io::Result<impl Future<Output = std::io::Resul
     #[cfg(not(unix))]
     tokio::signal::windows::ctrl_c().map(|mut interrupt| async move {
         interrupt.recv().await;
-        Ok(())
     })
 }
 
@@ -131,7 +130,7 @@ fn process_stop_signals() -> std::io::Result<impl Future<Output = std::io::Resul
 #[cfg(unix)]
 fn interrupt_or(
     other: tokio::signal::unix::SignalKind,
-) -> std::io::Result<impl Future<Output = std::io::Result<()>> + Send> {
+) -> std::io::Result<impl Future<Output = ()> + Send> {
     use tokio::signal::unix::{signal, SignalKind};
     signal(SignalKind::interrupt())
         .and_then(|interrupt| signal(other).map(|other| (interrupt, other)))
@@ -140,15 +139,14 @@ fn interrupt_or(
                 _ = interrupt.recv() => {}
                 _ = other.recv() => {}
             }
-            Ok(())
         })
 }
 
 /// Completes when `shutdown` does or a stop signal arrives.
-async fn first_stop(shutdown: ShutdownFuture, signals: impl Future<Output = std::io::Result<()>>) {
+async fn first_stop(shutdown: ShutdownFuture, signals: impl Future<Output = ()>) {
     tokio::select! {
         () = shutdown => {}
-        () = shutdown_signal_from(signals) => {}
+        () = signals => {}
     }
 }
 
@@ -690,13 +688,6 @@ fn load_ledger_with_environment(
         environment.write_enabled,
     )
     .load(&piglor_ledger::today_utc())
-}
-
-async fn shutdown_signal_from<F>(signal: F)
-where
-    F: std::future::Future<Output = Result<(), std::io::Error>>,
-{
-    drop(signal.await);
 }
 
 /// ADR-134 §4 composition order: predicates 1 to 4 (pure configuration),
@@ -2475,11 +2466,6 @@ mod tests {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod shutdown_signal_tests {
-    #[tokio::test]
-    async fn completed_signal_is_observed_without_process_signals() {
-        super::shutdown_signal_from(async { Ok(()) }).await;
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn a_signal_that_cannot_be_caught_is_reported() {
