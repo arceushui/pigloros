@@ -1867,25 +1867,61 @@ fn a_key_id_revoked_by_the_snapshot_is_refused_as_revoked() -> TestResult {
     Ok(())
 }
 
+fn minimum(artifact_kind: &str, semantic_version: &str) -> MinimumArtifactVersionV1 {
+    MinimumArtifactVersionV1 {
+        artifact_kind: artifact_kind.to_owned(),
+        semantic_version: semantic_version.to_owned(),
+    }
+}
+
 #[test]
-fn a_successor_keeps_the_minimum_versions_of_the_previous_record() -> TestResult {
+fn a_successor_takes_the_higher_minimum_version_and_drops_none() -> TestResult {
     let files = Files::new()?;
     assert_eq!(run(&files.snapshot_arguments("first.tps1"))?.code, Some(0));
-    let versions = vec![MinimumArtifactVersionV1 {
-        artifact_kind: "kept-kind".to_owned(),
-        semantic_version: "9.0.0".to_owned(),
-    }];
-    let previous = resigned(&files, "first.tps1", "raised.tps1", |snapshot| {
-        snapshot.minimum_versions.clone_from(&versions);
-    })?;
+    let draft = vec![
+        minimum("execution-profile", "1.0.0"),
+        minimum("fixture-provider-package", "1.0.0"),
+    ];
     assert_eq!(
-        run(&successor_arguments(&files, &previous, "second.tps1"))?.code,
-        Some(0)
+        signed_snapshot(&files, "first.tps1")?.minimum_versions,
+        draft
     );
-    assert_eq!(
-        signed_snapshot(&files, "second.tps1")?.minimum_versions,
-        versions
-    );
+    let cases = [
+        // The Draft version is higher; one kind is only in the Draft list, one only before.
+        (
+            vec![
+                minimum("execution-profile", "1.0.0-rc.1"),
+                minimum("kept-kind", "0.1.0"),
+            ],
+            vec![
+                draft[0].clone(),
+                draft[1].clone(),
+                minimum("kept-kind", "0.1.0"),
+            ],
+        ),
+        // The previous version is higher, or of equal precedence with another string.
+        (
+            vec![
+                minimum("execution-profile", "2.0.0"),
+                minimum("fixture-provider-package", "1.0.0+held"),
+            ],
+            vec![
+                minimum("execution-profile", "2.0.0"),
+                minimum("fixture-provider-package", "1.0.0+held"),
+            ],
+        ),
+    ];
+    for (index, (held, expected)) in cases.into_iter().enumerate() {
+        let previous = resigned(&files, "first.tps1", &format!("held{index}"), |snapshot| {
+            snapshot.minimum_versions = held;
+        })?;
+        let out = format!("next{index}");
+        assert_eq!(
+            run(&successor_arguments(&files, &previous, &out))?.code,
+            Some(0)
+        );
+        assert_eq!(signed_snapshot(&files, &out)?.minimum_versions, expected);
+    }
     Ok(())
 }
 
@@ -1926,6 +1962,10 @@ fn a_previous_record_with_other_roots_or_no_consistent_predecessor_is_refused() 
         root.public_key = [1; 32];
         snapshot.trust_roots.push(root);
     })?;
+    // Signed by the operator key, but naming another key as its only root.
+    let foreign = resigned(&files, "first.tps1", "foreign.tps1", |snapshot| {
+        snapshot.trust_roots[0].public_key = [1; 32];
+    })?;
     let linked_first = resigned(&files, "first.tps1", "linked.tps1", |snapshot| {
         snapshot.previous_snapshot_digest = Some([1; 32]);
     })?;
@@ -1934,7 +1974,12 @@ fn a_previous_record_with_other_roots_or_no_consistent_predecessor_is_refused() 
     })?;
     let roots = "refused: the previous record has other trust roots than its operator key\n";
     let link = "refused: the epoch of the previous record and its predecessor disagree\n";
-    for (previous, stderr) in [(extra, roots), (linked_first, link), (unlinked_later, link)] {
+    for (previous, stderr) in [
+        (extra, roots),
+        (foreign, roots),
+        (linked_first, link),
+        (unlinked_later, link),
+    ] {
         let arguments = successor_arguments(&files, &previous, "out");
         refused(&run(&arguments)?, 1, stderr);
     }
