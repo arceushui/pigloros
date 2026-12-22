@@ -33,29 +33,26 @@ printf 'secret' >/root/secret
 systemd-creds encrypt --name=secret --with-key=host /root/secret /root/secret.cred
 cat >/usr/local/bin/shape <<'SHAPE'
 #!/usr/bin/env bash
-set -euo pipefail
+# Diagnostic: never fail, print everything visible to the caller.
+echo "-- as $(id -un) uid=$(id -u) dir=${CREDENTIALS_DIRECTORY}"
+findmnt -n -o FSTYPE,OPTIONS -T "${CREDENTIALS_DIRECTORY}"
 stat -f -c '%T' "${CREDENTIALS_DIRECTORY}"
-stat -c '%u %a' "${CREDENTIALS_DIRECTORY}" "${CREDENTIALS_DIRECTORY}/secret"
-getfacl -n --omit-header --absolute-names \
-  "${CREDENTIALS_DIRECTORY}" "${CREDENTIALS_DIRECTORY}/secret"
+stat -c '%n %u %g %a' /run/credentials "${CREDENTIALS_DIRECTORY}" "${CREDENTIALS_DIRECTORY}/secret"
+getfacl -n --absolute-names /run/credentials "${CREDENTIALS_DIRECTORY}" "${CREDENTIALS_DIRECTORY}/secret"
+cat "${CREDENTIALS_DIRECTORY}/secret"; echo " <- read rc $?"
+true
 SHAPE
 chmod 755 /usr/local/bin/shape
+id probe
 
-# Print every shape before failing on any mismatch.
-status=0
 for user in probe root; do
-  uid="$(id -u "${user}")"
-  expected="$(printf '%s\n' ramfs "${uid} 500" "${uid} 400" \
-    'user::r-x' 'group::---' 'other::---' '' \
-    'user::r--' 'group::---' 'other::---')"
   for load in LoadCredential=secret:/root/secret \
     LoadCredentialEncrypted=secret:/root/secret.cred; do
-    actual="$(systemd-run --collect --wait --pipe --quiet \
-      -p User="${user}" -p "${load}" /usr/local/bin/shape)"
     echo "== User=${user} ${load%%=*}"
-    echo "${actual}"
-    diff <(echo "${expected}") <(echo "${actual}") || status=1
+    systemd-run --collect --wait --pipe --quiet \
+      -p User="${user}" -p "${load}" -p ExecStartPre=+/usr/local/bin/shape \
+      /usr/local/bin/shape 2>&1 || echo "systemd-run rc $?"
   done
 done
-exit "${status}"
+journalctl --no-pager | grep -iE 'cred|ramfs|acl' | tail -30 || true
 PROBE
