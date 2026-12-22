@@ -17,7 +17,7 @@
 //! A key file holds one Ed25519 seed as 64 lowercase hex digits and an optional final `\n`; any
 //! other content is a usage error. The root keys of `trust-policy` are public keys given as 64
 //! lowercase hex digits; a role the chain does not use has none. A flag value may not start with `--`. The
-//! output file must not exist: it is written to a unique `.<name>.<pid>.<nanos>.tmp` beside it, synced and linked into
+//! output file must not exist: it is written to a unique `.sign-conformance.<pid>.<nanos>.tmp` beside it, synced and linked into
 //! place, so a failed write leaves nothing; an existing temporary file is never touched.
 //!
 //! One line goes to stdout on success (exit 0): `signed <key id>` for the two signing commands
@@ -378,13 +378,12 @@ fn publish(out: &Path, bytes: &[u8], nodes: &[(PathBuf, Vec<u8>)]) -> Result<(),
             out.display()
         )));
     }
-    let (temporary, staged) = stage_file(out, bytes)?;
+    let staged = stage_file(out, bytes)?;
     let mut created = Vec::new();
     let result = nodes
         .iter()
         .try_for_each(|(path, node)| create_file(path, node).map(|()| created.push(path)))
-        .and_then(|()| link_file(&temporary, staged, out));
-    drop(std::fs::remove_file(&temporary));
+        .and_then(|()| link_file(&staged, out));
     if result.is_err() {
         for path in created {
             drop(std::fs::remove_file(path));
@@ -647,39 +646,48 @@ impl Flags {
 
 /// Write `bytes` to the new file `path`, never replacing a file.
 fn create_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let (temporary, staged) = stage_file(path, bytes)?;
-    let result = link_file(&temporary, staged, path);
-    drop(std::fs::remove_file(&temporary));
-    result
+    stage_file(path, bytes).and_then(|staged| link_file(&staged, path))
 }
 
 fn write_failure(path: &Path, error: &std::io::Error) -> Failure {
     Failure::Refused(format!("cannot write {}: {error}", path.display()))
 }
 
+/// A temporary file, removed when dropped.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.0));
+    }
+}
+
 /// Write and sync `bytes` in a new temporary file beside `path`.
-///
-/// Returns that file, which the caller removes, and whether the bytes reached it.
-fn stage_file(path: &Path, bytes: &[u8]) -> Result<(PathBuf, std::io::Result<()>), Failure> {
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+fn stage_file(path: &Path, bytes: &[u8]) -> Result<Staged, Failure> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let temporary = path.with_file_name(format!(".{file_name}.{}.{nanos}.tmp", std::process::id()));
+    // The name does not grow with the name of `path`, which may already be the longest allowed.
+    let temporary = path.with_file_name(format!(
+        ".sign-conformance.{}.{nanos}.tmp",
+        std::process::id()
+    ));
+    let failed = |error: std::io::Error| write_failure(path, &error);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)
-        .map_err(|error| write_failure(path, &error))?;
-    let staged = file.write_all(bytes).and_then(|()| file.sync_all());
-    Ok((temporary, staged))
+        .map_err(failed)?;
+    let staged = Staged(temporary);
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map(move |()| staged)
+        .map_err(failed)
 }
 
 /// Link a staged file into place, never replacing a file.
-fn link_file(temporary: &Path, staged: std::io::Result<()>, path: &Path) -> Result<(), Failure> {
-    staged
-        .and_then(|()| std::fs::hard_link(temporary, path))
-        .map_err(|error| write_failure(path, &error))
+fn link_file(staged: &Staged, path: &Path) -> Result<(), Failure> {
+    std::fs::hard_link(&staged.0, path).map_err(|error| write_failure(path, &error))
 }
 
 /// The seed of a key file: 64 lowercase hex digits and an optional final line feed.

@@ -421,6 +421,19 @@ fn no_command_replaces_an_existing_output_file_or_leaves_a_temporary() -> TestRe
 }
 
 #[test]
+fn an_output_name_of_the_longest_length_is_written() -> TestResult {
+    let files = Files::new()?;
+    let name = "n".repeat(255);
+    let result = run(&["draft-snapshot", "--out", &files.file(&name)])?;
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        files.written(&name)?,
+        draft_trust_policy_snapshot_bytes_v1()?
+    );
+    Ok(())
+}
+
+#[test]
 fn an_unrelated_temporary_file_survives_a_write() -> TestResult {
     let files = Files::new()?;
     fs::write(files.sandbox.path(".envelope.json.1.1.tmp"), b"stale")?;

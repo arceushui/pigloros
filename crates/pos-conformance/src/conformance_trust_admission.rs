@@ -333,7 +333,7 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
                     .all(|pair| extends(&pair[0], &pair[1].0))
             });
         if let Some(start) = anchored {
-            check_signers(&policies, start, &operator_key)?;
+            check_signers(&policies, start, start, &operator_key)?;
         }
         let snapshot = TrustPolicySnapshotV1::from_canonical_cbor(trust_policy_snapshot)
             .map_err(ConformanceTrustAdmissionErrorV1::Snapshot)?;
@@ -529,13 +529,11 @@ pub fn check_conformance_trust_pins_v1(
         .iter()
         .position(|link| is_anchor(link, anchor))
         .ok_or(ConformanceTrustPinErrorV1::AnchorNotOnChain)?;
-    check_signers(&policies, start, &operator_key).map_err(|error| {
-        if policies[start].0.has_operator_signature(&operator_key) {
-            ConformanceTrustPinErrorV1::Signer(error)
-        } else {
-            ConformanceTrustPinErrorV1::AnchorSignature
-        }
-    })
+    if !policies[start].0.has_operator_signature(&operator_key) {
+        return Err(ConformanceTrustPinErrorV1::AnchorSignature);
+    }
+    check_signers(&policies, start, start + 1, &operator_key)
+        .map_err(ConformanceTrustPinErrorV1::Signer)
 }
 
 fn decode_chain(chain: &[&[u8]]) -> Result<Vec<ChainLink>, ConformanceTrustPolicyContractErrorV1> {
@@ -552,11 +550,12 @@ fn is_anchor((policy, digest): &ChainLink, anchor: ConformanceTrustAnchorV1) -> 
     policy.epoch == anchor.epoch && *digest == anchor.policy_digest
 }
 
-/// Check the signature of every record from `start`, which the pinned key signs, and that no
-/// record of the chain lists an operator key as a root.
+/// Check the signer rules from `start`, which the pinned key signs, and that no record of the
+/// chain lists an operator key as a root. Signatures before `verify_from` are already verified.
 fn check_signers(
     policies: &[ChainLink],
     start: usize,
+    verify_from: usize,
     operator_key: &VerifyingKey,
 ) -> Result<(), ConformanceTrustAdmissionErrorV1> {
     let mut signer = *operator_key.as_bytes();
@@ -567,8 +566,9 @@ fn check_signers(
         }
         next = policy.next_operator_public_key;
         if index >= start {
-            if !VerifyingKey::from_bytes(&signer)
-                .is_ok_and(|key| policy.has_operator_signature(&key))
+            if index >= verify_from
+                && !VerifyingKey::from_bytes(&signer)
+                    .is_ok_and(|key| policy.has_operator_signature(&key))
             {
                 return Err(ConformanceTrustAdmissionErrorV1::OperatorSignature);
             }
