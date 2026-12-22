@@ -196,7 +196,7 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
         record
     };
     let first = ConformanceHistoryV1::new(cli.inputs.report.profile_digest)
-        .append(Kind::Withdrawal, withdrawal.record_digest)?;
+        .append(Kind::Withdrawal, withdrawal.record_digest);
     let governed = cli.publish_governance(&store, &first, &withdrawal.to_canonical_cbor()?)?;
     assert_eq!(governed.code, Some(0), "{}", governed.stderr);
     assert_eq!(governed.stdout, format!("{profile} 1 published\n"));
@@ -209,7 +209,7 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
         "2025-01-01",
         0,
     )?;
-    let second = first.append(Kind::Retention, retention.record_digest)?;
+    let second = first.append(Kind::Retention, retention.record_digest);
     let governed = cli.publish_governance(&store, &second, &retention.to_canonical_cbor()?)?;
     assert_eq!(governed.stdout, format!("{profile} 2 published\n"));
     let removed = run(&strings(&[

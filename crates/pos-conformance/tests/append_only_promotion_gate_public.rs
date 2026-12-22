@@ -246,24 +246,21 @@ fn promotion_record(from: ProfileLifecycleV1, to: ProfileLifecycleV1) -> TestRes
 fn history_of(
     profile: [u8; 32],
     records: &[HistoryRecord],
-) -> TestResult<(ConformanceHistoryV1, Vec<Vec<u8>>)> {
-    let mut history = ConformanceHistoryV1::new(profile);
-    for (kind, _, digest) in records {
-        history = history.append(*kind, *digest)?;
-    }
-    Ok((
+) -> (ConformanceHistoryV1, Vec<Vec<u8>>) {
+    let history = records.iter().fold(
+        ConformanceHistoryV1::new(profile),
+        |history, (kind, _, digest)| history.append(*kind, *digest),
+    );
+    (
         history,
         records.iter().map(|(_, bytes, _)| bytes.clone()).collect(),
-    ))
+    )
 }
 
-fn replay(
-    profile: [u8; 32],
-    records: &[HistoryRecord],
-) -> TestResult<Result<ProfileLifecycleV1, Error>> {
-    let (history, bytes) = history_of(profile, records)?;
+fn replay(profile: [u8; 32], records: &[HistoryRecord]) -> Result<ProfileLifecycleV1, Error> {
+    let (history, bytes) = history_of(profile, records);
     let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
-    Ok(history.replay(&slices).map(|state| state.lifecycle()))
+    history.replay(&slices).map(|state| state.lifecycle())
 }
 
 // CHS1 history chain
@@ -274,7 +271,7 @@ fn chs1_round_trips_exactly_and_recomputes_every_digest_independently() -> TestR
         promotion_record(ProfileLifecycleV1::Draft, ProfileLifecycleV1::Candidate)?,
         waiver("case-a", PROFILE, 50)?,
     ];
-    let (history, _) = history_of(PROFILE, &records)?;
+    let (history, _) = history_of(PROFILE, &records);
     assert_eq!(ConformanceHistoryV1::new(PROFILE).head_digest(), PROFILE);
     let segment = only_segment(&history)?;
     let bytes = segment.to_canonical_cbor()?;
@@ -356,7 +353,7 @@ fn edited(history: &ConformanceHistoryV1, path: &[usize], value: Value) -> TestR
 
 #[test]
 fn chs1_refuses_every_malformed_entry() -> TestResult {
-    let (history, _) = history_of(PROFILE, &[correction()?, withdrawal()?])?;
+    let (history, _) = history_of(PROFILE, &[correction()?, withdrawal()?]);
     let entry = |index: usize| -> TestResult<Value> {
         let entry = history.entries.get(index).ok_or("no entry")?;
         Ok(Value::Array(vec![
@@ -445,7 +442,7 @@ fn chs1_refuses_every_malformed_entry() -> TestResult {
 
 #[test]
 fn chs1_refuses_a_malformed_segment_header() -> TestResult {
-    let (history, _) = history_of(PROFILE, &[correction()?, withdrawal()?])?;
+    let (history, _) = history_of(PROFILE, &[correction()?, withdrawal()?]);
     let invalid = Error::InvalidEncoding;
     let cases: Vec<(&str, Vec<u8>, Error)> = vec![
         (
@@ -491,7 +488,7 @@ fn chs1_refuses_a_malformed_segment_header() -> TestResult {
 
 #[test]
 fn chs1_is_append_only_and_refuses_a_broken_reordered_or_rewritten_link() -> TestResult {
-    let (history, _) = history_of(PROFILE, &[correction()?, withdrawal()?, impact_analysis()?])?;
+    let (history, _) = history_of(PROFILE, &[correction()?, withdrawal()?, impact_analysis()?]);
     let heads: Vec<[u8; 32]> = history
         .entries
         .iter()
@@ -500,7 +497,7 @@ fn chs1_is_append_only_and_refuses_a_broken_reordered_or_rewritten_link() -> Tes
     for pinned in std::iter::once(PROFILE).chain(heads.iter().copied()) {
         assert_eq!(history.extends(&pinned), Ok(()));
     }
-    let (rewritten, _) = history_of(PROFILE, &[withdrawal()?, correction()?, impact_analysis()?])?;
+    let (rewritten, _) = history_of(PROFILE, &[withdrawal()?, correction()?, impact_analysis()?]);
     assert_eq!(rewritten.validate(), Ok(()));
     for pinned in &heads {
         assert_eq!(
@@ -520,10 +517,6 @@ fn chs1_is_append_only_and_refuses_a_broken_reordered_or_rewritten_link() -> Tes
         assert_eq!(invalid.segments(), Err(Error::BrokenHistoryLink));
         assert_eq!(invalid.extends(&PROFILE), Err(Error::BrokenHistoryLink));
         assert_eq!(invalid.replay(&[]), Err(Error::BrokenHistoryLink));
-        assert_eq!(
-            invalid.append(Kind::Correction, [1; 32]),
-            Err(Error::BrokenHistoryLink)
-        );
     }
     let mut tampered = only_segment(&history)?;
     tampered.record_digest = [0; 32];
@@ -630,7 +623,7 @@ fn chs1_segments_a_long_history_and_reads_it_back() -> TestResult {
 fn chs1_an_append_replaces_a_partial_segment_and_follows_a_full_one() -> TestResult {
     let partial = long_history(PROFILE, SEGMENT + 1, [1; 32]);
     let before = partial.segments()?;
-    let after = partial.append(Kind::Correction, [2; 32])?.segments()?;
+    let after = partial.append(Kind::Correction, [2; 32]).segments()?;
     assert_eq!(after.len(), 2);
     assert_eq!(after.first(), before.first());
     assert_eq!(
@@ -642,7 +635,7 @@ fn chs1_an_append_replaces_a_partial_segment_and_follows_a_full_one() -> TestRes
 
     let full = long_history(PROFILE, SEGMENT, [1; 32]);
     let before = full.segments()?;
-    let after = full.append(Kind::Correction, [2; 32])?.segments()?;
+    let after = full.clone().append(Kind::Correction, [2; 32]).segments()?;
     assert_eq!(after.len(), 2);
     assert_eq!(after.first(), before.first());
     assert_eq!(
@@ -832,7 +825,7 @@ fn chs1_lifecycle_moves_only_draft_candidate_stable_retired() -> TestResult {
         ),
     ];
     for (name, records, lifecycle) in accepted {
-        assert_eq!(replay(PROFILE, &records)?, Ok(lifecycle), "{name}");
+        assert_eq!(replay(PROFILE, &records), Ok(lifecycle), "{name}");
     }
     let invalid = Error::InvalidLifecycleTransition;
     let refused: [(&str, Vec<HistoryRecord>); 6] = [
@@ -856,7 +849,7 @@ fn chs1_lifecycle_moves_only_draft_candidate_stable_retired() -> TestResult {
         ),
     ];
     for (name, records) in refused {
-        assert_eq!(replay(PROFILE, &records)?, Err(invalid), "{name}");
+        assert_eq!(replay(PROFILE, &records), Err(invalid), "{name}");
     }
     Ok(())
 }
@@ -882,26 +875,26 @@ fn chs1_replay_binds_each_record_to_its_entry_and_profile() -> TestResult {
     let to_candidate = promotion_record(ProfileLifecycleV1::Draft, ProfileLifecycleV1::Candidate)?;
     for (name, record) in mismatch {
         assert_eq!(
-            replay(PROFILE, &[to_candidate.clone(), record])?,
+            replay(PROFILE, &[to_candidate.clone(), record]),
             Err(Error::ProfileMismatch),
             "{name}"
         );
     }
     assert_eq!(
-        replay(other, std::slice::from_ref(&to_candidate))?,
+        replay(other, std::slice::from_ref(&to_candidate)),
         Err(Error::ProfileMismatch),
         "a promotion of another profile"
     );
     let correction = correction()?;
-    let (history, records) = history_of(PROFILE, &[to_candidate.clone(), correction.clone()])?;
+    let (history, records) = history_of(PROFILE, &[to_candidate.clone(), correction.clone()]);
     assert_eq!(
         history.replay(&[records[0].as_slice()]),
         Err(Error::HistoryRecordMismatch),
         "a missing record"
     );
     let misnamed = ConformanceHistoryV1::new(PROFILE)
-        .append(Kind::Promotion, to_candidate.2)?
-        .append(Kind::Withdrawal, correction.2)?;
+        .append(Kind::Promotion, to_candidate.2)
+        .append(Kind::Withdrawal, correction.2);
     assert_eq!(
         misnamed.replay(&[records[0].as_slice(), withdrawal()?.1.as_slice()]),
         Err(Error::HistoryRecordMismatch),
@@ -916,7 +909,7 @@ fn chs1_replay_binds_each_record_to_its_entry_and_profile() -> TestResult {
         Kind::Retention,
         Kind::Promotion,
     ] {
-        let history = ConformanceHistoryV1::new(PROFILE).append(kind, [0x4a; 32])?;
+        let history = ConformanceHistoryV1::new(PROFILE).append(kind, [0x4a; 32]);
         assert_eq!(
             history
                 .replay(&[records[1].as_slice()])
@@ -949,7 +942,7 @@ fn chs1_snapshot_digest_covers_exactly_the_history_waivers_and_conflicts() -> Te
             PROFILE,
         )?,
     ];
-    let (history, bytes) = history_of(PROFILE, &records)?;
+    let (history, bytes) = history_of(PROFILE, &records);
     let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
     let state = history.replay(&slices)?;
     assert_eq!(state.waivers().len(), 2);
@@ -972,7 +965,7 @@ fn chs1_snapshot_digest_covers_exactly_the_history_waivers_and_conflicts() -> Te
             &Value::Array(vec![sorted([0, 2]), sorted([1, 4])]),
         )?
     );
-    let (resolved, bytes) = history_of(PROFILE, &records[..2])?;
+    let (resolved, bytes) = history_of(PROFILE, &records[..2]);
     let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
     assert!(!resolved.replay(&slices)?.has_open_conflict());
     Ok(())
@@ -1347,7 +1340,7 @@ impl Scenario {
             )?);
         }
         records.extend(self.records.iter().cloned());
-        let (history, bytes) = history_of(self.history_profile, &records)?;
+        let (history, bytes) = history_of(self.history_profile, &records);
         let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
         if let Ok(state) = history.replay(&slices) {
             stable.waiver_conflict_snapshot_digest = state.waiver_conflict_snapshot_digest();

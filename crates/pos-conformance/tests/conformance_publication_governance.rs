@@ -53,11 +53,8 @@ fn governance<S: ConformancePublicationStorePortV1>(
     }))
 }
 
-fn history_of(
-    profile: [u8; 32],
-    records: &[(Kind, [u8; 32])],
-) -> Result<ConformanceHistoryV1, ConformanceGovernanceErrorV1> {
-    records.iter().try_fold(
+fn history_of(profile: [u8; 32], records: &[(Kind, [u8; 32])]) -> ConformanceHistoryV1 {
+    records.iter().fold(
         ConformanceHistoryV1::new(profile),
         |history, (kind, digest)| history.append(*kind, *digest),
     )
@@ -184,7 +181,7 @@ fn a_correction_with_its_withdrawal_leaves_the_report_untouched_and_flags_it() -
             (Kind::ImpactAnalysis, impact.record_digest),
             (Kind::Withdrawal, withdrawn.record_digest),
         ],
-    )?;
+    );
     let records = [
         correction.to_canonical_cbor()?,
         impact.to_canonical_cbor()?,
@@ -225,11 +222,11 @@ fn a_history_grows_by_appending_and_flags_every_withdrawal() -> TestResult {
     let report = inputs.report.report_digest;
     let profile = inputs.report.profile_digest;
     let (first, second) = (request_withdrawal(report, 1), request_withdrawal(report, 2));
-    let first_history = history_of(profile, &[(Kind::Withdrawal, first.record_digest)])?;
+    let first_history = history_of(profile, &[(Kind::Withdrawal, first.record_digest)]);
     let first_bytes = first.to_canonical_cbor()?;
     let receipt = governance(&mut publisher, &inputs, &first_history, &[&first_bytes])??;
     assert_eq!(receipt.position, 1);
-    let second_history = first_history.append(Kind::Withdrawal, second.record_digest)?;
+    let second_history = first_history.append(Kind::Withdrawal, second.record_digest);
     let second_bytes = second.to_canonical_cbor()?;
     let receipt = governance(&mut publisher, &inputs, &second_history, &[&second_bytes])??;
     assert_eq!(receipt.position, 2);
@@ -247,7 +244,7 @@ fn a_correction_needs_its_impact_analysis_and_every_naming_report() -> TestResul
     let profile = inputs.report.profile_digest;
 
     let (alone, _) = correction(old, Vec::new());
-    let history = history_of(profile, &[(Kind::Correction, alone.record_digest)])?;
+    let history = history_of(profile, &[(Kind::Correction, alone.record_digest)]);
     let alone_bytes = alone.to_canonical_cbor()?;
     assert_eq!(
         governance(&mut publisher, &inputs, &history, &[&alone_bytes])?.err(),
@@ -261,7 +258,7 @@ fn a_correction_needs_its_impact_analysis_and_every_naming_report() -> TestResul
             (Kind::Correction, correction_without_report.record_digest),
             (Kind::ImpactAnalysis, impact_without_report.record_digest),
         ],
-    )?;
+    );
     let records = [
         correction_without_report.to_canonical_cbor()?,
         impact_without_report.to_canonical_cbor()?,
@@ -292,7 +289,7 @@ fn a_correction_needs_its_impact_analysis_and_every_naming_report() -> TestResul
             (Kind::Correction, correction.record_digest),
             (Kind::ImpactAnalysis, impact.record_digest),
         ],
-    )?;
+    );
     let records = [correction.to_canonical_cbor()?, impact.to_canonical_cbor()?];
     assert_eq!(
         governance(
@@ -348,7 +345,7 @@ fn a_withdrawal_of_another_report_does_not_satisfy_a_correction() -> TestResult 
                 (Kind::ImpactAnalysis, impact.record_digest),
                 (Kind::Withdrawal, withdrawn.record_digest),
             ],
-        )?;
+        );
         let records = [
             correction.to_canonical_cbor()?,
             impact.to_canonical_cbor()?,
@@ -373,7 +370,7 @@ fn a_correction_of_a_digest_no_report_names_needs_no_affected_report() -> TestRe
             (Kind::Correction, correction.record_digest),
             (Kind::ImpactAnalysis, impact.record_digest),
         ],
-    )?;
+    );
     let records = [correction.to_canonical_cbor()?, impact.to_canonical_cbor()?];
     let receipt = governance(
         &mut publisher,
@@ -390,7 +387,7 @@ fn a_withdrawal_needs_an_indexed_report_and_an_admitted_signer() -> TestResult {
     let (_sandbox, mut publisher, inputs) = published()?;
     let profile = inputs.report.profile_digest;
     let unindexed = request_withdrawal([9; 32], 1);
-    let history = history_of(profile, &[(Kind::Withdrawal, unindexed.record_digest)])?;
+    let history = history_of(profile, &[(Kind::Withdrawal, unindexed.record_digest)]);
     let bytes = unindexed.to_canonical_cbor()?;
     assert_eq!(
         governance(&mut publisher, &inputs, &history, &[&bytes])?.err(),
@@ -404,7 +401,7 @@ fn a_withdrawal_needs_an_indexed_report_and_an_admitted_signer() -> TestResult {
         1,
         [3; 32],
     );
-    let history = history_of(profile, &[(Kind::Withdrawal, unadmitted.record_digest)])?;
+    let history = history_of(profile, &[(Kind::Withdrawal, unadmitted.record_digest)]);
     let bytes = unadmitted.to_canonical_cbor()?;
     assert_eq!(
         governance(&mut publisher, &inputs, &history, &[&bytes])?.err(),
@@ -427,10 +424,10 @@ fn a_history_must_extend_the_published_one_and_bring_exactly_its_records() -> Te
         .iter()
         .map(ConformanceWithdrawalV1::to_canonical_cbor)
         .collect::<Result<Vec<_>, _>>()?;
-    let first = history_of(profile, &[(Kind::Withdrawal, withdrawals[0].record_digest)])?;
+    let first = history_of(profile, &[(Kind::Withdrawal, withdrawals[0].record_digest)]);
     governance(&mut publisher, &inputs, &first, &[&bytes[0]])??;
 
-    let fork = history_of(profile, &[(Kind::Withdrawal, withdrawals[1].record_digest)])?;
+    let fork = history_of(profile, &[(Kind::Withdrawal, withdrawals[1].record_digest)]);
     assert_eq!(
         governance(&mut publisher, &inputs, &fork, &[&bytes[1]])?.err(),
         Some(Error::Governance(
@@ -439,8 +436,9 @@ fn a_history_must_extend_the_published_one_and_bring_exactly_its_records() -> Te
     );
 
     let third = first
-        .append(Kind::Withdrawal, withdrawals[1].record_digest)?
-        .append(Kind::Withdrawal, withdrawals[2].record_digest)?;
+        .clone()
+        .append(Kind::Withdrawal, withdrawals[1].record_digest)
+        .append(Kind::Withdrawal, withdrawals[2].record_digest);
     let mismatch = || Some(Error::HistoryRecordsMismatch);
     assert_eq!(
         governance(
@@ -494,14 +492,14 @@ fn a_position_taken_with_other_bytes_is_a_conflict() -> TestResult {
     let report = inputs.report.report_digest;
     let profile = inputs.report.profile_digest;
     let (first, rival) = (request_withdrawal(report, 1), request_withdrawal(report, 2));
-    let first_history = history_of(profile, &[(Kind::Withdrawal, first.record_digest)])?;
+    let first_history = history_of(profile, &[(Kind::Withdrawal, first.record_digest)]);
     governance(
         &mut publisher,
         &inputs,
         &first_history,
         &[&first.to_canonical_cbor()?],
     )??;
-    let rival_history = history_of(profile, &[(Kind::Withdrawal, rival.record_digest)])?;
+    let rival_history = history_of(profile, &[(Kind::Withdrawal, rival.record_digest)]);
     let mut racer = ConformancePublisherV1::new(StaleLatest(
         FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?,
     ));
@@ -547,7 +545,7 @@ fn a_profile_is_never_published_as_stable() -> TestResult {
             (Kind::Promotion, to_candidate.record_digest),
             (Kind::Promotion, to_stable.record_digest),
         ],
-    )?;
+    );
     assert_eq!(
         governance(
             &mut publisher,
@@ -559,7 +557,7 @@ fn a_profile_is_never_published_as_stable() -> TestResult {
         Some(Error::StableLifecycleRefused)
     );
 
-    let candidate = history_of(profile, &[(Kind::Promotion, to_candidate.record_digest)])?;
+    let candidate = history_of(profile, &[(Kind::Promotion, to_candidate.record_digest)]);
     governance(&mut publisher, &inputs, &candidate, &[&candidate_bytes])??;
     let verified =
         publisher.verify_published_report_v1(&inputs.report.report_digest, inputs.pins)?;
@@ -625,7 +623,7 @@ fn an_indexed_attestation_that_is_not_a_statement_cannot_be_withdrawn() -> TestR
         &index.to_canonical_cbor()?,
     )?;
     let record = request_withdrawal(report, 1);
-    let history = history_of([9; 32], &[(Kind::Withdrawal, record.record_digest)])?;
+    let history = history_of([9; 32], &[(Kind::Withdrawal, record.record_digest)]);
     assert_eq!(
         governance(
             &mut publisher,
@@ -668,7 +666,7 @@ fn correction_history(
             (Kind::ImpactAnalysis, impact.record_digest),
             (Kind::Withdrawal, withdrawn.record_digest),
         ],
-    )?;
+    );
     let records = vec![
         correction.to_canonical_cbor()?,
         impact.to_canonical_cbor()?,
@@ -795,7 +793,7 @@ fn a_withdrawal_through_an_index_of_another_report_is_refused() -> TestResult {
     let history = history_of(
         inputs.report.profile_digest,
         &[(Kind::Withdrawal, record.record_digest)],
-    )?;
+    );
     assert_eq!(
         governance(
             &mut publisher,
@@ -819,7 +817,7 @@ fn a_stored_history_whose_record_does_not_replay_fails_verification() -> TestRes
     let history = history_of(
         inputs.report.profile_digest,
         &[(Kind::Withdrawal, record.record_digest)],
-    )?;
+    );
     store.create(
         &StoreEntryV1::Record(Kind::Withdrawal, record.record_digest),
         b"other bytes",

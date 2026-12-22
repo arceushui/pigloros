@@ -138,18 +138,17 @@ impl ConformanceHistoryV1 {
     }
 
     /// This history with one more entry, naming `record_digest` of `record_kind`, linked to
-    /// the head. Nothing already in the history changes.
-    ///
-    /// # Errors
-    /// Returns `BrokenHistoryLink` when this history is invalid.
-    pub fn append(&self, record_kind: Kind, record_digest: [u8; 32]) -> Result<Self, Error> {
-        let mut history = self.clone();
-        history.entries.push(ConformanceHistoryEntryV1 {
-            previous_digest: self.head_digest(),
+    /// the head. Nothing already in the history changes, and the new link is the only one
+    /// added, so the earlier links are not checked again.
+    #[must_use]
+    pub fn append(mut self, record_kind: Kind, record_digest: [u8; 32]) -> Self {
+        let previous_digest = self.head_digest();
+        self.entries.push(ConformanceHistoryEntryV1 {
+            previous_digest,
             record_kind,
             record_digest,
         });
-        history.validate().map(|()| history)
+        self
     }
 
     /// The last entry digest, or the profile digest of an empty history.
