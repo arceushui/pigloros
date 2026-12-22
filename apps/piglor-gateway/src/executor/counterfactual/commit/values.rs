@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use pos_core::{
-    ConsentAuthorityErrorV1, CoreError, ErasureHostErrorV1, Event, EventId, TimelineId,
+    ConsentAuthorityErrorV1, CoreError, EntityId, ErasureHostErrorV1, Event, EventId, TimelineId,
 };
 use pos_runtime::counterfactual::request_plan::{
     intervention_value_cbor_v1, intervention_value_digest_v1,
@@ -54,6 +54,9 @@ impl From<ConsentSnapshotReadErrorV1<ErasureHostErrorV1>> for InterventionValues
 }
 
 /// The Intervention value bytes of one claim, resolved by their digest.
+///
+/// This is a snapshot of one read. Load it for each use and do not keep it
+/// across commands: an erasure after [`Self::load`] is not seen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatewayInterventionValuesV1 {
     values: BTreeMap<[u8; 32], Vec<u8>>,
@@ -62,15 +65,20 @@ pub struct GatewayInterventionValuesV1 {
 impl GatewayInterventionValuesV1 {
     /// Read the values from the content Event the claim names.
     ///
+    /// `entity` is that of the claim Event, which its content Event shares.
+    /// The actor root is looked up first; the content Event is then read in
+    /// one fenced read.
+    ///
     /// # Errors
     /// The [`InterventionValuesErrorV1`] of a content record that is absent,
     /// damaged, erased or refused.
     pub fn load(
         host: &mut ErasureExecutionHostV1,
+        entity: EntityId,
         claim: &ClaimRecordV1,
     ) -> Result<Self, InterventionValuesErrorV1> {
         content_event(host, claim)
-            .and_then(|event| content_record(claim.kind, &event))
+            .and_then(|event| content_record(claim.kind, entity, &event))
             .and_then(|content| Self::from_content(&content))
     }
 
@@ -126,9 +134,10 @@ fn content_event(
 
 fn content_record(
     kind: CounterfactualKindV1,
+    entity: EntityId,
     event: &Event,
 ) -> Result<StoredContentV1, InterventionValuesErrorV1> {
-    (event.event_type.as_str() == CONTENT_EVENT_TYPE)
+    (event.event_type.as_str() == CONTENT_EVENT_TYPE && event.entity == entity)
         .then_some(event.payload.as_slice())
         .and_then(|payload| StoredContentV1::from_payload(kind, payload).ok())
         .ok_or(InterventionValuesErrorV1::Corrupt)

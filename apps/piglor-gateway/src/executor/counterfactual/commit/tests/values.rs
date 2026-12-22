@@ -33,15 +33,17 @@ fn valued_request() -> ForkRequestV1 {
     }
 }
 
-fn load(
+fn refusal_for(
     fixture: &mut Fixture,
+    entity: EntityId,
     claim: &ClaimRecordV1,
-) -> Result<GatewayInterventionValuesV1, InterventionValuesErrorV1> {
-    GatewayInterventionValuesV1::load(&mut fixture.host, claim)
+) -> InterventionValuesErrorV1 {
+    let loaded = GatewayInterventionValuesV1::load(&mut fixture.host, entity, claim);
+    must(loaded.err().ok_or("loaded"))
 }
 
 fn refusal(fixture: &mut Fixture, claim: &ClaimRecordV1) -> InterventionValuesErrorV1 {
-    must(load(fixture, claim).err().ok_or("loaded"))
+    refusal_for(fixture, expected_entity(0x01, "key"), claim)
 }
 
 fn assert_resolves(
@@ -54,7 +56,12 @@ fn assert_resolves(
     answer.schema_ids = schemas;
     let command = command_of("key", request);
     let committed = must(fixture.run(&mut inputs_with(Ok(answer)), &limits(), &command));
-    let loaded = must(load(fixture, &committed.claim));
+    let entity = fixture.claims()[0].entity;
+    let loaded = must(GatewayInterventionValuesV1::load(
+        &mut fixture.host,
+        entity,
+        &committed.claim,
+    ));
     let port: &dyn CounterfactualInterventionValueReadPortV1 = &loaded;
     for value in values {
         assert_eq!(
@@ -166,6 +173,16 @@ fn assert_corrupt_events(fixture: &mut Fixture, committed: &CommittedClaimV1) {
     }
 }
 
+/// A claim of the same actor and kind that names the content of `first`.
+fn assert_other_claim_content(fixture: &mut Fixture, first: &ClaimRecordV1) {
+    let mut second = fixture.commit(&command("other")).claim;
+    second.request_content_ref = first.request_content_ref.clone();
+    assert_eq!(
+        refusal_for(fixture, expected_entity(0x01, "other"), &second),
+        InterventionValuesErrorV1::Corrupt
+    );
+}
+
 fn assert_refusals(mut fixture: Fixture) {
     let unopened = expected_claim(
         CounterfactualKindV1::Fork,
@@ -180,6 +197,7 @@ fn assert_refusals(mut fixture: Fixture) {
     assert_missing(&mut fixture, &committed.claim);
     assert_corrupt_references(&mut fixture, &committed.claim);
     assert_corrupt_events(&mut fixture, &committed);
+    assert_other_claim_content(&mut fixture, &committed.claim);
     fixture
         .host
         .freeze_timeline_for_test(actor_results_root(Ulid::from(ACTOR)));
