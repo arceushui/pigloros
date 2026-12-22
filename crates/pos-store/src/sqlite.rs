@@ -1806,8 +1806,8 @@ impl SqliteStore {
             return Ok(receipt);
         }
         self.validate_erasure_inventory_data_version()
-            .map_err(|error| ForkEventAuthorityErrorV1::from(&error))?;
-        self.insert_fresh_classified_append(&table, &request, draft)
+            .map_err(|error| ForkEventAuthorityErrorV1::from(&error))
+            .and_then(|()| self.insert_fresh_classified_append(&table, &request, draft))
     }
 
     /// Insert one classified Event whose operation has no FOP1 row yet.
@@ -4660,6 +4660,46 @@ impl SqliteStore {
         rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
     }
 
+    /// The fence, consent and inventory a cell admission writes under.
+    fn require_geo_cell_write(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        request: &ValidatedGeographicAdmissionV1,
+    ) -> Result<(), CoreError> {
+        let Some(fence) =
+            Self::geo_cell_fence_in_transaction(tx, request.timeline(), request.entity())?
+        else {
+            return Err(CoreError::GeographicAdmissionValidationFailed);
+        };
+        if !fence.permits(request) {
+            return Err(CoreError::GeographicAdmissionValidationFailed);
+        }
+        let consent_record = Self::geo_cell_consent_in_transaction(
+            tx,
+            request.fence().draft().consent_record_id(),
+            request.fence().draft().consent_revision(),
+        )?;
+        if !consent_record.matches_draft(request.fence().draft()) {
+            return Err(CoreError::GeographicAdmissionValidationFailed);
+        }
+        self.validate_erasure_inventory_data_version()
+    }
+
+    /// The fence, integrity and inventory a location admission writes under.
+    fn require_geographic_write(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        request: &GeoLocationAdmissionRequestV1,
+    ) -> Result<(), CoreError> {
+        if !Self::geographic_fence_permits_in_transaction(tx, request)? {
+            return Err(CoreError::GeographicAdmissionValidationFailed);
+        }
+        if !Self::geographic_admission_integrity_is_intact(tx, request.timeline())? {
+            return Err(CoreError::GeographicAdmissionValidationFailed);
+        }
+        self.validate_erasure_inventory_data_version()
+    }
+
     fn geo_cell_fence_in_transaction(
         tx: &rusqlite::Transaction<'_>,
         timeline: TimelineId,
@@ -5092,23 +5132,7 @@ impl GeographicAdmissionStore for SqliteStore {
         let Ok(tx) = self.begin_immediate_transaction() else {
             return Ok(GeographicAdmissionOutcome::Unavailable);
         };
-        let Some(fence) =
-            Self::geo_cell_fence_in_transaction(&tx, request.timeline(), request.entity())?
-        else {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        };
-        if !fence.permits(&request) {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        }
-        let consent_record = Self::geo_cell_consent_in_transaction(
-            &tx,
-            request.fence().draft().consent_record_id(),
-            request.fence().draft().consent_revision(),
-        )?;
-        if !consent_record.matches_draft(request.fence().draft()) {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        }
-        self.validate_erasure_inventory_data_version()?;
+        self.require_geo_cell_write(&tx, &request)?;
         tx.execute(
             "DELETE FROM geographic_cell_admission_dedup WHERE expires_at <= ?1",
             params![i64::try_from(admitted_at.as_micros()).unwrap_or(i64::MAX)],
@@ -5373,13 +5397,7 @@ impl GeoLocationAdmissionStore for SqliteStore {
         let tx = self
             .begin_immediate_transaction()
             .map_err(|error| CoreError::Storage(error.to_string()))?;
-        if !Self::geographic_fence_permits_in_transaction(&tx, &request)? {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        }
-        if !Self::geographic_admission_integrity_is_intact(&tx, request.timeline())? {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        }
-        self.validate_erasure_inventory_data_version()?;
+        self.require_geographic_write(&tx, &request)?;
 
         if let Some(outcome) = Self::geographic_dedup_outcome(&tx, &request, admitted_at)? {
             return match tx.commit() {
