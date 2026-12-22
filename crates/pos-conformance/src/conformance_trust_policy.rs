@@ -1,22 +1,26 @@
 //! The CTP1 conformance trust policy of ADR-062 Revision 8 section 5.2 (K-B, slice G2, #1237).
 //!
-//! TPS1 trust roots carry no role, so the evaluator-release and report-signing roots of the
-//! conformance trust seam live in a separate record bound to the TPS1 snapshot it extends. TPS1
+//! TPS1 trust roots carry no role, so the role-separated roots of the conformance trust seam live
+//! in a separate record bound to the TPS1 snapshot it extends. TPS1
 //! and the ADR-058 preflight are unchanged. A CTP1 record is the exact deterministic-CBOR array
 //!
 //! ```text
 //! [ "CTP1", 1, policy_id, epoch, previous_policy_digest / null, trust_policy_snapshot_digest,
 //!   [evaluator-release public key, ...], [report-signing public key, ...],
-//!   [revoked key id, ...], [revoked evaluator binary digest, ...], [revoked report digest, ...],
-//!   minimum_evaluator_protocol_version, offline_valid_through, operator_signature ]
+//!   [history-signing public key, ...], [trap-reproduction public key, ...],
+//!   [non-interference-evidence public key, ...], revocation_set_root / null,
+//!   minimum_evaluator_protocol_version, offline_valid_through,
+//!   next_operator_public_key / null, operator_signature ]
 //! ```
 //!
 //! Each root list holds 32-byte Ed25519 verifying keys in strictly ascending byte order, and no
-//! key is a root of both roles. A root's key id is the DSSE key id, the BLAKE3 digest of the key.
-//! Revoked key ids and digests are 32-byte values in strictly ascending order.
+//! key is a root of more than one role. A root's key id is the DSSE key id, the BLAKE3 digest of
+//! the key. The revocations are one CSN1 set, named by its root node and null when nothing is
+//! revoked. `next_operator_public_key`, when present, is the key that signs the next epoch and is
+//! a root of no role.
 //! `offline_valid_through` is exact `YYYY-MM-DDTHH:MM:SSZ` UTC text. The operator signs the
 //! domain `PiglorOS.CTP1.operator-signature.v1\0` followed by the canonical array of the first
-//! thirteen fields.
+//! fifteen fields.
 
 use crate::ConformanceTrustRoleV1;
 use ciborium::value::Value;
@@ -29,15 +33,13 @@ pub const CONFORMANCE_TRUST_POLICY_MAGIC_V1: &str = "CTP1";
 pub const MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1: usize = 1024 * 1024;
 /// Most roots in each role's list.
 pub const MAX_CONFORMANCE_TRUST_ROOTS_V1: usize = crate::TPS1_MAX_TRUST_ROOTS;
-/// Most entries in each revocation list.
-pub const MAX_CONFORMANCE_TRUST_REVOCATIONS_V1: usize = crate::TPS1_MAX_REVOKED_KEYS;
 
-const FIELD_COUNT: u8 = 14;
+const FIELD_COUNT: u8 = 16;
 const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_SEMANTIC_VERSION_BYTES: usize = 64;
 const MAX_NESTING_DEPTH: u8 = 2;
 /// The largest list, checked again by `validate`; a longer one is refused before decoding.
-const MAX_ARRAY_ITEMS: u64 = MAX_CONFORMANCE_TRUST_REVOCATIONS_V1 as u64;
+const MAX_ARRAY_ITEMS: u64 = MAX_CONFORMANCE_TRUST_ROOTS_V1 as u64;
 const OPERATOR_SIGNATURE_DOMAIN_V1: &[u8] = b"PiglorOS.CTP1.operator-signature.v1\0";
 
 /// Closed errors of the CTP1 codec and validator.
@@ -52,11 +54,11 @@ pub enum ConformanceTrustPolicyContractErrorV1 {
     /// A value or the encoded record is outside its bound.
     #[error("CTP1 conformance trust policy field is out of bounds")]
     FieldOutOfBounds,
-    /// A root or revocation list is not strictly ascending.
+    /// A root list is not strictly ascending.
     #[error("CTP1 conformance trust policy lists are not canonical")]
     NonCanonicalOrder,
-    /// One key is a root of both roles.
-    #[error("CTP1 conformance trust policy key is a root of both roles")]
+    /// One key is a root of more than one role.
+    #[error("CTP1 conformance trust policy key is a root of more than one role")]
     RootRoleConflict,
 }
 
@@ -69,14 +71,18 @@ pub struct ConformanceTrustPolicyV1 {
     pub trust_policy_snapshot_digest: [u8; 32],
     pub evaluator_release_roots: Vec<[u8; 32]>,
     pub report_signing_roots: Vec<[u8; 32]>,
-    pub revoked_key_ids: Vec<[u8; 32]>,
-    pub revoked_evaluator_binary_digests: Vec<[u8; 32]>,
-    pub revoked_report_digests: Vec<[u8; 32]>,
+    pub history_signing_roots: Vec<[u8; 32]>,
+    pub trap_reproduction_roots: Vec<[u8; 32]>,
+    pub non_interference_evidence_roots: Vec<[u8; 32]>,
+    /// The root node of the CSN1 revocation set, or `None` when nothing is revoked.
+    pub revocation_set_root: Option<[u8; 32]>,
     /// The lowest admitted evaluator protocol version. The publication store refuses a report
     /// whose signed evaluator release carries a lower protocol version, when publishing and
     /// when verifying. The trust admission port itself receives no version.
     pub minimum_evaluator_protocol_version: String,
     pub offline_valid_through: String,
+    /// The operator key that signs the next epoch, when the operator key is handed over.
+    pub next_operator_public_key: Option<[u8; 32]>,
     pub operator_signature: [u8; 64],
 }
 
@@ -87,6 +93,11 @@ impl ConformanceTrustPolicyV1 {
         match role {
             ConformanceTrustRoleV1::EvaluatorRelease => &self.evaluator_release_roots,
             ConformanceTrustRoleV1::ReportSigning => &self.report_signing_roots,
+            ConformanceTrustRoleV1::HistorySigning => &self.history_signing_roots,
+            ConformanceTrustRoleV1::TrapReproduction => &self.trap_reproduction_roots,
+            ConformanceTrustRoleV1::NonInterferenceEvidence => {
+                &self.non_interference_evidence_roots
+            }
         }
     }
 
@@ -95,24 +106,18 @@ impl ConformanceTrustPolicyV1 {
     /// # Errors
     /// Returns the closed error of the first violation.
     pub fn validate(&self) -> Result<(), ConformanceTrustPolicyContractErrorV1> {
-        let roots = [&self.evaluator_release_roots, &self.report_signing_roots];
-        let revocations = [
-            &self.revoked_key_ids,
-            &self.revoked_evaluator_binary_digests,
-            &self.revoked_report_digests,
-        ];
+        let roots = ConformanceTrustRoleV1::ALL.map(|role| self.roots(role));
+        let next = self.next_operator_public_key;
         if !crate::identifier(&self.policy_id, MAX_IDENTIFIER_BYTES)
             || self.epoch == 0
             || roots
                 .iter()
                 .any(|list| list.len() > MAX_CONFORMANCE_TRUST_ROOTS_V1)
-            || revocations
+            || roots
                 .iter()
-                .any(|list| list.len() > MAX_CONFORMANCE_TRUST_REVOCATIONS_V1)
-            || roots.iter().any(|list| {
-                list.iter()
-                    .any(|key| VerifyingKey::from_bytes(key).is_err())
-            })
+                .flat_map(|list| list.iter())
+                .chain(&next)
+                .any(|key| VerifyingKey::from_bytes(key).is_err())
             || !crate::semantic_version(
                 &self.minimum_evaluator_protocol_version,
                 MAX_SEMANTIC_VERSION_BYTES,
@@ -122,25 +127,31 @@ impl ConformanceTrustPolicyV1 {
         {
             return Err(ConformanceTrustPolicyContractErrorV1::FieldOutOfBounds);
         }
-        if !roots
-            .iter()
-            .chain(&revocations)
-            .all(|list| crate::strictly_ordered(list.as_slice()))
-        {
+        if !roots.iter().all(|list| crate::strictly_ordered(list)) {
             return Err(ConformanceTrustPolicyContractErrorV1::NonCanonicalOrder);
         }
-        if self
-            .evaluator_release_roots
-            .iter()
-            .any(|key| self.report_signing_roots.binary_search(key).is_ok())
-        {
+        let shared = roots.iter().enumerate().any(|(index, list)| {
+            list.iter().any(|key| {
+                roots[index + 1..]
+                    .iter()
+                    .any(|later| later.binary_search(key).is_ok())
+            })
+        });
+        if shared || next.is_some_and(|key| self.holds_root(&key)) {
             return Err(ConformanceTrustPolicyContractErrorV1::RootRoleConflict);
         }
         Ok(())
     }
 
+    /// Whether `key` is a root of any role.
+    pub(crate) fn holds_root(&self, key: &[u8; 32]) -> bool {
+        ConformanceTrustRoleV1::ALL
+            .iter()
+            .any(|role| self.roots(*role).binary_search(key).is_ok())
+    }
+
     /// The exact Ed25519 message the operator signs: the domain, then the canonical array of
-    /// fields 0 through 12.
+    /// fields 0 through 14.
     ///
     /// # Errors
     /// Returns the validation error when the policy is invalid.
@@ -213,29 +224,19 @@ impl ConformanceTrustPolicyV1 {
         head(out, 0, 1);
         text(out, &self.policy_id);
         head(out, 0, self.epoch);
-        out.extend(self.previous_policy_digest.map_or_else(
-            || vec![0xf6],
-            |digest| {
-                let mut item = Vec::new();
-                byte_string(&mut item, &digest);
-                item
-            },
-        ));
+        optional_byte_string(out, self.previous_policy_digest);
         byte_string(out, &self.trust_policy_snapshot_digest);
-        for list in [
-            &self.evaluator_release_roots,
-            &self.report_signing_roots,
-            &self.revoked_key_ids,
-            &self.revoked_evaluator_binary_digests,
-            &self.revoked_report_digests,
-        ] {
+        for role in ConformanceTrustRoleV1::ALL {
+            let list = self.roots(role);
             head(out, 4, list.len() as u64);
             for value in list {
                 byte_string(out, value);
             }
         }
+        optional_byte_string(out, self.revocation_set_root);
         text(out, &self.minimum_evaluator_protocol_version);
         text(out, &self.offline_valid_through);
+        optional_byte_string(out, self.next_operator_public_key);
         if fields == FIELD_COUNT {
             byte_string(out, &self.operator_signature);
         }
@@ -266,6 +267,14 @@ fn byte_string(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+/// Write a 32-byte string, or null when there is none.
+fn optional_byte_string(out: &mut Vec<u8>, value: Option<[u8; 32]>) {
+    match value {
+        Some(value) => byte_string(out, &value),
+        None => out.push(0xf6),
+    }
+}
+
 fn decode_policy(
     value: Value,
 ) -> Result<ConformanceTrustPolicyV1, ConformanceTrustPolicyContractErrorV1> {
@@ -273,28 +282,35 @@ fn decode_policy(
         .try_into()
         .map_err(|_| ConformanceTrustPolicyContractErrorV1::InvalidEncoding)?;
     let [magic, version, policy_id, epoch, previous, rest @ ..] = fields;
-    let [snapshot, evaluator_roots, report_roots, revoked_keys, rest @ ..] = rest;
-    let [revoked_binaries, revoked_reports, minimum_version, valid_through, signature] = rest;
+    let [snapshot, evaluator_roots, report_roots, history_roots, trap_roots, rest @ ..] = rest;
+    let [evidence_roots, revocation_root, minimum_version, valid_through, rest @ ..] = rest;
+    let [next_operator, signature] = rest;
     if into_text(magic)? != CONFORMANCE_TRUST_POLICY_MAGIC_V1 || uint(&version)? != 1 {
         return Err(ConformanceTrustPolicyContractErrorV1::UnsupportedSchemaVersion);
     }
     Ok(ConformanceTrustPolicyV1 {
         policy_id: into_text(policy_id)?,
         epoch: uint(&epoch)?,
-        previous_policy_digest: match previous {
-            Value::Null => None,
-            digest => Some(into_fixed(digest)?),
-        },
+        previous_policy_digest: into_optional(previous)?,
         trust_policy_snapshot_digest: into_fixed(snapshot)?,
         evaluator_release_roots: into_digests(evaluator_roots)?,
         report_signing_roots: into_digests(report_roots)?,
-        revoked_key_ids: into_digests(revoked_keys)?,
-        revoked_evaluator_binary_digests: into_digests(revoked_binaries)?,
-        revoked_report_digests: into_digests(revoked_reports)?,
+        history_signing_roots: into_digests(history_roots)?,
+        trap_reproduction_roots: into_digests(trap_roots)?,
+        non_interference_evidence_roots: into_digests(evidence_roots)?,
+        revocation_set_root: into_optional(revocation_root)?,
         minimum_evaluator_protocol_version: into_text(minimum_version)?,
         offline_valid_through: into_text(valid_through)?,
+        next_operator_public_key: into_optional(next_operator)?,
         operator_signature: into_fixed(signature)?,
     })
+}
+
+fn into_optional(value: Value) -> Result<Option<[u8; 32]>, ConformanceTrustPolicyContractErrorV1> {
+    match value {
+        Value::Null => Ok(None),
+        value => into_fixed(value).map(Some),
+    }
 }
 
 fn into_array(value: Value) -> Result<Vec<Value>, ConformanceTrustPolicyContractErrorV1> {

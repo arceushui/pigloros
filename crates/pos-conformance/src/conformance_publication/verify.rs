@@ -59,6 +59,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             &ConformanceTrustBundleV1 {
                 policy_chain: &chain,
                 trust_policy_snapshot: &snapshot,
+                revocation_nodes: &[],
                 pins,
             },
         )

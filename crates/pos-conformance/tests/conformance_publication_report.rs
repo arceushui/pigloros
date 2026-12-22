@@ -15,11 +15,11 @@ use pos_conformance::conformance_publication::{
 };
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactRefusalV1, ConformanceGovernanceErrorV1,
-    ConformanceHistoryRecordKindV1, ConformanceKeyRefusalV1, ConformanceTrustAdmissionErrorV1,
-    ConformanceTrustPolicyContractErrorV1, ConformanceTrustPolicyV1, ProfileLifecycleV1,
-    ReportAttestationErrorV1, TrustPolicySnapshotContractErrorV1,
-    MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_REPORT_ATTESTATION_BYTES_V1,
-    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+    ConformanceHistoryRecordKindV1, ConformanceKeyRefusalV1, ConformanceRevocationKindV1,
+    ConformanceTrustAdmissionErrorV1, ConformanceTrustPolicyContractErrorV1,
+    ConformanceTrustPolicyV1, ProfileLifecycleV1, ReportAttestationErrorV1,
+    TrustPolicySnapshotContractErrorV1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
+    MAX_REPORT_ATTESTATION_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use pos_crypto::dsse::DsseParseErrorV1;
 use std::ffi::OsStr;
@@ -31,6 +31,7 @@ use support::publication_fixture::{
     copy_tree, forge_publish, hex, other_signer, pins, policy_bytes, signer_key_id, sweep,
     tree_snapshot, Inputs, Sandbox, LIMITATIONS, TRUSTED_UTC_SECOND,
 };
+use support::revocations::revoke;
 use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
@@ -290,7 +291,10 @@ fn a_newer_policy_that_revokes_the_report_is_seen() -> TestResult {
     let inputs = Inputs::new()?;
     inputs.publish(&mut publisher)?;
     let revoked = with_newer_policy(&inputs, |policy| {
-        policy.revoked_report_digests = vec![inputs.report.report_digest];
+        policy.revocation_set_root = revoke(&[(
+            ConformanceRevocationKindV1::Report,
+            inputs.report.report_digest,
+        )]);
     })?;
     assert_eq!(
         verify_with_trust(&publisher, &revoked).err(),

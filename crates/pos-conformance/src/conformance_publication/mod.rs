@@ -287,6 +287,8 @@ pub struct ConformanceTrustPinsV1 {
 pub struct ConformanceTrustBundleV1<'a> {
     pub policy_chain: &'a [&'a [u8]],
     pub trust_policy_snapshot: &'a [u8],
+    /// The nodes of the chain's revocation sets, in any order. The store does not keep them.
+    pub revocation_nodes: &'a [&'a [u8]],
     pub pins: ConformanceTrustPinsV1,
 }
 
@@ -845,12 +847,13 @@ fn decode_added<T>(
         .collect()
 }
 
-fn admission(
-    trust: &ConformanceTrustBundleV1<'_>,
-) -> Result<ConformanceTrustAdmissionV1, ConformancePublicationErrorV1> {
+fn admission<'a>(
+    trust: &ConformanceTrustBundleV1<'a>,
+) -> Result<ConformanceTrustAdmissionV1<'a>, ConformancePublicationErrorV1> {
     ConformanceTrustAdmissionV1::from_chain_v1(
         trust.policy_chain,
         trust.trust_policy_snapshot,
+        trust.revocation_nodes,
         &trust.pins.operator_public_key,
         trust.pins.anchor,
         trust.pins.trusted_utc_second,
@@ -1020,11 +1023,13 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_limitations_label_the_layers_they_name() {
+    fn the_shipped_limitations_label_every_claim_layer() {
         let text = include_str!("../../../../fixtures/conformance/support/limitations.md");
-        assert!(holds(text, ClaimLayerV1::ReplayConformance));
-        assert!(holds(text, ClaimLayerV1::GatewayClientConformance));
-        assert!(!holds(text, ClaimLayerV1::PluginConformance));
+        let layers = (0..=u8::MAX).filter_map(ClaimLayerV1::from_wire_code);
+        assert_eq!(layers.clone().count(), 7);
+        for layer in layers {
+            assert!(holds(text, layer));
+        }
     }
 
     fn input(objects: [&[u8]; 5]) -> ReportPublicationV1<'_> {
@@ -1043,6 +1048,7 @@ mod tests {
             trust: ConformanceTrustBundleV1 {
                 policy_chain: &[],
                 trust_policy_snapshot: &[],
+                revocation_nodes: &[],
                 pins: ConformanceTrustPinsV1 {
                     operator_public_key: [0; 32],
                     anchor: ConformanceTrustAnchorV1 {
