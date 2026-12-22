@@ -12,7 +12,7 @@
 use std::{
     io,
     os::unix::net::{UnixListener, UnixStream},
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, RwLock},
 };
 
 use ciborium::value::Value;
@@ -328,13 +328,14 @@ impl LocalForkAdmissionCoordinatorV1 {
             })
     }
 
+    /// A poisoned set may be incomplete, so it refuses every parent.
     fn refuses_parent(&self, parent: TimelineId) -> bool {
         self.host_timelines.contains(parent)
             || self
                 .counterfactual_timelines
                 .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(parent)
+                .ok()
+                .is_none_or(|set| set.contains(parent))
     }
 
     /// Definite failures before FAC1 cannot retain a live Pending claim.
@@ -2055,6 +2056,28 @@ mod tests {
             assert_eq!(response_code(&refused), 4);
             assert!(refused.claim.is_none());
         }
+        Ok(())
+    }
+
+    /// A set whose writer panicked refuses every parent.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn coordinator_refuses_every_fork_parent_once_the_set_is_poisoned() -> TestResult {
+        let mut fixture = fixture(JournalFault::Passthrough)?;
+        assert_eq!(response_code(&fixture.submit(bind_request(120), 120)?), 0);
+        let parent = lock(&fixture.store).create_timeline("ordinary Fork parent")?;
+        let shape = (40, 0, false);
+        let held = fixture.submit(shaped_fork_request(121, parent.id(), shape), 121)?;
+        assert_eq!(response_code(&held), 6);
+        let poisoner = Arc::clone(&fixture.counterfactual);
+        let writer = std::thread::spawn(move || {
+            let _guard = poisoner.write();
+            std::panic::resume_unwind(Box::new("poison the counterfactual set"));
+        });
+        assert!(writer.join().is_err());
+        let refused = fixture.submit(shaped_fork_request(122, parent.id(), shape), 122)?;
+        assert_eq!(response_code(&refused), 4);
+        assert!(refused.claim.is_none());
         Ok(())
     }
 
