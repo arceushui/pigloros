@@ -382,6 +382,22 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         &self.current.0
     }
 
+    /// The BLAKE3 digest of the current CTP1 policy's exact bytes.
+    #[must_use]
+    pub const fn policy_digest(&self) -> [u8; 32] {
+        self.current.1
+    }
+
+    /// The chain's CTP1 policy whose exact bytes have the BLAKE3 digest `policy_digest`.
+    #[must_use]
+    pub fn policy_at(&self, policy_digest: &[u8; 32]) -> Option<&ConformanceTrustPolicyV1> {
+        self.earlier
+            .iter()
+            .chain([&self.current])
+            .find(|(_, digest)| digest == policy_digest)
+            .map(|(policy, _)| policy)
+    }
+
     /// Admit `key_id` for `role` with the roots of the chain's policy named `policy_digest`, the
     /// BLAKE3 digest of its exact bytes: trust at publication time, revocation now.
     ///
@@ -397,11 +413,8 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         key_id: &[u8; 32],
     ) -> Result<VerifyingKey, ConformanceKeyRefusalV1> {
         self.standing?;
-        let (policy, _) = self
-            .earlier
-            .iter()
-            .chain([&self.current])
-            .find(|(_, digest)| digest == policy_digest)
+        let policy = self
+            .policy_at(policy_digest)
             .ok_or(ConformanceKeyRefusalV1::PolicyNotOnChain)?;
         self.admit_root(policy, role, key_id)
     }

@@ -28,6 +28,7 @@ pub mod catalog_auxiliary;
 mod conformance_conflict;
 mod conformance_correction;
 mod conformance_history;
+mod conformance_history_checkpoint;
 mod conformance_impact_analysis;
 mod conformance_promotion;
 mod conformance_promotion_gate;
@@ -102,6 +103,14 @@ pub use conformance_correction::{ConformanceCorrectionV1, CONFORMANCE_CORRECTION
 pub use conformance_history::{
     ConformanceHistoryEntryV1, ConformanceHistorySegmentV1, ConformanceHistoryStateV1,
     ConformanceHistoryV1, CONFORMANCE_HISTORY_MAGIC_V1,
+};
+pub use conformance_history_checkpoint::{
+    sign_history_checkpoint_v1, verify_history_checkpoint_v1, ConformanceHistoryCheckpointErrorV1,
+    ConformanceHistoryCheckpointRequestV1, ConformanceHistoryCheckpointV1,
+    ConformanceHistoryPredecessorV1, ConformanceHistoryReadModeV1,
+    ConformanceSignedHistoryCheckpointV1, HistorySignerV1, CONFORMANCE_HISTORY_CHECKPOINT_MAGIC_V1,
+    HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1, MAX_HISTORY_CHECKPOINT_BYTES_V1,
+    MAX_HISTORY_CHECKPOINT_VALIDITY_SECONDS_V1,
 };
 pub use conformance_impact_analysis::{
     ConformanceAffectedReportV1, ConformanceImpactAnalysisV1, CONFORMANCE_IMPACT_ANALYSIS_MAGIC_V1,
