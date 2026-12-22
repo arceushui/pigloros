@@ -16,7 +16,7 @@ use pos_core::{
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_owner_bridge::fake::buffers::Buffers;
 use pos_owner_bridge::fake::clock::{FakeClock, FakeRandom};
-use pos_owner_bridge::fake::honest::{HonestConfig, HonestPage};
+use pos_owner_bridge::fake::honest::{CreatePrf, HonestConfig, HonestPage};
 use pos_owner_bridge::fake::host::{FakeLoopback, FakeStore};
 use pos_owner_bridge::fake::stepper::FakeHost;
 use pos_owner_bridge::fake::surface::{FakeSurface, HookPhase, HostOp, PageModel, SurfaceConfig};
@@ -130,18 +130,21 @@ fn create_store(path: &Path, subject: EntityId) -> TestResult {
 }
 
 fn built(credential: &[u8], start_counter: u32) -> Result<Bridge, BridgeError> {
-    built_over(credential, start_counter, |page| Box::new(page))
+    built_over(credential, (start_counter, CreatePrf::Returned), |page| {
+        Box::new(page)
+    })
 }
 
 fn built_over(
     credential: &[u8],
-    start_counter: u32,
+    (start_counter, create_prf): (u32, CreatePrf),
     wrap: impl FnOnce(HonestPage) -> Box<dyn PageModel>,
 ) -> Result<Bridge, BridgeError> {
     let clock = FakeClock::start();
     let loopback = FakeLoopback::default();
     let mut config = HonestConfig::standard(credential);
     config.start_counter = start_counter;
+    config.create_prf = create_prf;
     let page = HonestPage::new(config).ok().ok_or(REGISTRY)?;
     let surface = FakeSurface::new(
         clock.clone(),
@@ -365,9 +368,11 @@ fn an_unlock_whose_authenticator_counter_does_not_advance_returns_no_root() -> T
 fn interlock_free(database: &Path) -> bool {
     let admission = OwnerStoreAdmissionV1::new();
     admission.try_enter().is_ok_and(|operation| {
-        OwnerStoreFileInterlockV1::try_acquire(&operation, database, MAIN)
+        let free = OwnerStoreFileInterlockV1::try_acquire(&operation, database, MAIN)
             .map(drop)
-            .is_ok()
+            .is_ok();
+        operation.complete_cleanly();
+        free
     })
 }
 
@@ -404,16 +409,44 @@ impl PageModel for ProbedPage {
 
 fn probed(
     fixture: &Fixture,
-    start_counter: u32,
+    mode: (u32, CreatePrf),
     seen: &Rc<RefCell<Vec<bool>>>,
 ) -> Result<Bridge, BridgeError> {
     let (database, seen) = (fixture.database.path().to_path_buf(), Rc::clone(seen));
-    built_over(&FIRST, start_counter, move |page| {
+    built_over(&FIRST, mode, move |page| {
         Box::new(ProbedPage {
             page,
             database,
             seen,
         })
+    })
+}
+
+/// Enroll and then unlock under `create_prf`, and require `enrolling` messages
+/// for the enrollment and one for the unlock, each with the interlock free.
+/// `stored_counter` is the signature counter the enrollment leaves.
+fn assert_ceremonies_hold_no_interlock(
+    create_prf: CreatePrf,
+    (enrolling, stored_counter): (usize, u32),
+) -> TestResult {
+    let fixture = Fixture::new()?;
+    let subject = fixture.subject_id();
+    with_root(&fixture, |seams| {
+        let enrolled = Rc::new(RefCell::new(Vec::new()));
+        enroll_subject(
+            seams,
+            subject,
+            Enrollment::First,
+            FakeRandom::seeded(u64::from(FIRST[0])),
+            || probed(&fixture, (0, create_prf), &enrolled),
+        )?;
+        let unlocked = Rc::new(RefCell::new(Vec::new()));
+        unlock_subject(seams, subject, 1, || {
+            probed(&fixture, (stored_counter, create_prf), &unlocked)
+        })?;
+        assert_eq!(*enrolled.borrow(), vec![true; enrolling]);
+        assert_eq!(*unlocked.borrow(), [true]);
+        Ok(())
     })
 }
 
@@ -433,24 +466,12 @@ fn the_probe_sees_a_held_interlock() -> TestResult {
 
 #[test]
 fn no_ceremony_message_is_exchanged_while_the_owner_holds_the_interlock() -> TestResult {
-    let fixture = Fixture::new()?;
-    let subject = fixture.subject_id();
-    with_root(&fixture, |seams| {
-        let enrolling = Rc::new(RefCell::new(Vec::new()));
-        enroll_subject(
-            seams,
-            subject,
-            Enrollment::First,
-            FakeRandom::seeded(u64::from(FIRST[0])),
-            || probed(&fixture, 0, &enrolling),
-        )?;
-        let unlocking = Rc::new(RefCell::new(Vec::new()));
-        unlock_subject(seams, subject, 1, || probed(&fixture, 1, &unlocking))?;
-        for seen in [enrolling, unlocking] {
-            let seen = seen.borrow();
-            assert!(!seen.is_empty());
-            assert!(seen.iter().all(|free| *free), "{seen:?}");
-        }
-        Ok(())
-    })
+    assert_ceremonies_hold_no_interlock(CreatePrf::Returned, (2, 1))
+}
+
+/// The path of an authenticator that only enables the PRF at creation: the
+/// enrollment takes one more assertion to read it.
+#[test]
+fn no_source_assertion_message_is_exchanged_while_the_owner_holds_the_interlock() -> TestResult {
+    assert_ceremonies_hold_no_interlock(CreatePrf::EnabledOnly, (3, 2))
 }
