@@ -103,13 +103,21 @@ pub fn begin_consent_snapshot(
 
 /// Close the snapshot opened by [`begin_consent_snapshot`] by rolling it back.
 ///
+/// A quarantined leased authority still closes its snapshot.
+///
 /// # Errors
 /// [`ConsentAuthorityErrorV1::Quarantined`] when the authority was quarantined
-/// during the read or by the closing rollback.
+/// during the read or by the closing rollback, and
+/// [`ConsentAuthorityErrorV1::LeaseFenced`] for an unshared authority on an
+/// owner store; it is quarantined and the open transaction is left alone.
 pub fn end_consent_snapshot(
     store: &SqliteStore,
     authority: &ConsentAuthority,
 ) -> Result<(), ConsentAuthorityErrorV1> {
+    if !store.consent_permits.accepts(authority.origin()) {
+        authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+        return Err(ConsentAuthorityErrorV1::LeaseFenced);
+    }
     drop(SnapshotGuard {
         conn: &store.conn,
         authority,
@@ -166,7 +174,7 @@ fn require_bound_permit(
     permit: ConsentAppendPermit,
 ) -> Result<(), ConsentAuthorityErrorV1> {
     let permits = &store.consent_permits;
-    if permits.accepts(permit) && permits.gateway().is_none_or(|bound| bound == permit) {
+    if permits.accepts(permit.origin()) && permits.gateway().is_none_or(|bound| bound == permit) {
         return Ok(());
     }
     authority.quarantine(ConsentQuarantineCauseV1::Unknown);

@@ -451,11 +451,18 @@ impl QualifiedHostStoreV1 {
     ///
     /// # Errors
     /// Returns `Quarantined` when the authority was quarantined during the
-    /// read, and `Busy` or `Quarantined` for a call refused before it began.
+    /// read, `LeaseFenced` for an unshared authority, which ends nothing, and
+    /// `Busy` or `Quarantined` for a call refused before it began.
     pub fn end_consent_snapshot(
         &self,
         authority: &ConsentAuthority,
     ) -> Result<(), ConsentAuthorityErrorV1> {
+        // Refused before the span is touched: closing it would release a
+        // snapshot that belongs to a leased authority.
+        if authority.origin().generation().is_none() {
+            authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+            return Err(ConsentAuthorityErrorV1::LeaseFenced);
+        }
         self.locked(|state| {
             state.run_closing(
                 SpanKindV1::Snapshot,
