@@ -1758,6 +1758,31 @@ pub mod tests {
         Ok(())
     }
 
+    #[test]
+    fn every_granted_actors_results_root_is_seeded() -> TestResult {
+        let actors = [fork_test_actor(), pos_core::EntityId::new()];
+        let mut store = pos_store::memory::MemoryStore::new();
+        crate::local_principal::provision_local_principal(
+            &mut store,
+            &crate::local_principal::LocalPrincipalProvisionV1::try_new(
+                &pos_core::PrincipalRefV1::try_new([7; 16], "local")?,
+                actors,
+                [crate::GatewayOperationV1::READ_EVENTS],
+            )?,
+        )?;
+        let authorization = crate::local_principal::load_local_principal(&store)?;
+        let seeded = seeded_counterfactual_timelines(authorization.as_ref());
+        let mut expected = CounterfactualTimelinesV1::default();
+        for actor in actors {
+            expected.insert_actor(actor.inner());
+        }
+        assert_eq!(
+            *seeded.read().map_err(|_| "poisoned counterfactual set")?,
+            expected
+        );
+        Ok(())
+    }
+
     fn assert_single_host_connection_structure() {
         // Everything before the unit-test module, including test-only
         // production helpers such as `map_journal_for_test`, is scanned.
