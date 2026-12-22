@@ -117,15 +117,20 @@ fn run_with_args(args: &[String]) -> Result<(), RunError> {
 async fn process_stop_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut terminate = signal(SignalKind::terminate())?;
-        tokio::select! {
-            interrupted = tokio::signal::ctrl_c() => interrupted,
-            _ = terminate.recv() => Ok(()),
-        }
+        interrupted_or(tokio::signal::unix::SignalKind::terminate()).await
     }
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await
+}
+
+/// Completes on the first `SIGINT` or `other` signal.
+#[cfg(unix)]
+async fn interrupted_or(other: tokio::signal::unix::SignalKind) -> std::io::Result<()> {
+    let mut other = tokio::signal::unix::signal(other)?;
+    tokio::select! {
+        interrupted = tokio::signal::ctrl_c() => interrupted,
+        _ = other.recv() => Ok(()),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2447,6 +2452,13 @@ mod shutdown_signal_tests {
     #[tokio::test]
     async fn completed_signal_is_observed_without_process_signals() {
         super::shutdown_signal_from(async { Ok(()) }).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_signal_that_cannot_be_caught_is_reported() {
+        let kill = tokio::signal::unix::SignalKind::from_raw(9);
+        assert!(super::interrupted_or(kill).await.is_err());
     }
 }
 
