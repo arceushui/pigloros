@@ -4,16 +4,19 @@
 //! publish-conformance-report init <STORE>
 //! publish-conformance-report publish-report <STORE> --envelope F --subject F --profile F
 //!     --fixture-bundle F --evaluator F --evaluator-release F --limitations F --trust-policy F
-//!     [--trust-policy F]... --trust-snapshot F <PINS>
+//!     [--trust-policy F]... --trust-snapshot F [--trust-snapshot F]... <PINS>
 //! publish-conformance-report verify <STORE> --report-digest HEX <PINS>
-//!     [--trust-policy F... --trust-snapshot F]
+//!     [--trust-policy F... --trust-snapshot F...]
 //! publish-conformance-report publish-governance <STORE> --history F [--record F]...
 //!     [--segment F]...
-//!     --trust-policy F... --trust-snapshot F <PINS>
+//!     --trust-policy F... --trust-snapshot F... <PINS>
 //! publish-conformance-report remove <STORE> --retention-record HEX --profile-digest HEX
 //!     --today YYYY-MM-DD --current-stable-major N
 //! <PINS> = --operator-key HEX --anchor-epoch N --anchor-digest HEX --at YYYY-MM-DDTHH:MM:SSZ
 //! ```
+//!
+//! `--trust-snapshot` names the TPS1 records the chain binds, at least one and at most as many as
+//! there are `--trust-policy`.
 //!
 //! One line goes to stdout on success (exit 0). A refusal prints `refused: <reason>` to stderr
 //! (exit 1) and bad usage prints `usage: <reason>` to stderr (exit 2). Every input file is read
@@ -376,28 +379,38 @@ impl Flags {
 /// The CTP1 chain and TPS1 snapshot files with the pins.
 struct TrustFiles {
     chain: Vec<Vec<u8>>,
-    snapshot: Vec<u8>,
+    snapshots: Vec<Vec<u8>>,
     pins: ConformanceTrustPinsV1,
 }
 
 impl TrustFiles {
     fn load(flags: &Flags) -> Result<Self, Failure> {
-        Ok(Self {
-            chain: flags
-                .all("trust-policy")
+        let chain = flags.all("trust-policy");
+        let snapshots = flags.all("trust-snapshot");
+        if snapshots.is_empty() || snapshots.len() > chain.len() {
+            return Err(usage(
+                "give --trust-snapshot at least once and at most as often as --trust-policy",
+            ));
+        }
+        let files = |paths: Vec<&OsStr>, max_bytes| {
+            paths
                 .into_iter()
-                .map(|path| read(path, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1))
-                .collect::<Result<_, _>>()?,
-            snapshot: flags.file("trust-snapshot", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?,
+                .map(|path| read(path, max_bytes))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(Self {
+            chain: files(chain, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1)?,
+            snapshots: files(snapshots, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?,
             pins: flags.pins()?,
         })
     }
 
     fn with<R>(&self, use_bundle: impl FnOnce(&ConformanceTrustBundleV1<'_>) -> R) -> R {
         let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
+        let snapshots: Vec<&[u8]> = self.snapshots.iter().map(Vec::as_slice).collect();
         use_bundle(&ConformanceTrustBundleV1 {
             policy_chain: &chain,
-            trust_policy_snapshot: &self.snapshot,
+            trust_policy_snapshots: &snapshots,
             revocation_nodes: &[],
             pins: self.pins,
         })

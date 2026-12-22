@@ -1091,6 +1091,7 @@ fn a_trust_policy_builds_and_extends_its_revocation_set() -> TestResult {
         "second.ctp1",
         &[
             ("--previous", &previous),
+            ("--previous-snapshot", &files.file("snapshot.tps1")),
             ("--revocations-dir", &nodes),
             ("--revoked-report", &report),
             ("--revoked-checkpoint", &checkpoint),
@@ -1115,7 +1116,7 @@ fn a_trust_policy_builds_and_extends_its_revocation_set() -> TestResult {
     let written: Vec<&[u8]> = written.iter().map(Vec::as_slice).collect();
     let trust = ConformanceTrustAdmissionV1::from_chain_v1(
         &[&first, &second],
-        &fixture()?.snapshot,
+        &[&fixture()?.snapshot],
         &written,
         &SigningKey::from_bytes(&[15; 32]).verifying_key().to_bytes(),
         ConformanceTrustAnchorV1 {
@@ -1134,7 +1135,12 @@ fn a_previous_record_without_revocations_needs_no_node_directory() -> TestResult
     let first = policy_bytes(|_| {})?;
     fs::write(files.sandbox.path("first.ctp1"), &first)?;
     let previous = files.file("first.ctp1");
-    let arguments = policy_with(&files, "second.ctp1", &[("--previous", &previous)]);
+    let snapshot = files.file("snapshot.tps1");
+    let flags = [
+        ("--previous", previous.as_str()),
+        ("--previous-snapshot", snapshot.as_str()),
+    ];
+    let arguments = policy_with(&files, "second.ctp1", &flags);
     assert_eq!(run(&arguments)?.code, Some(0));
     assert_eq!(
         files.written("second.ctp1")?,
@@ -1216,11 +1222,15 @@ fn a_previous_record_or_node_directory_that_cannot_be_used_is_refused() -> TestR
             absent_refusal.as_str(),
         ),
     ];
+    let snapshot = files.file("snapshot.tps1");
     for (flags, stderr) in cases {
-        let flags: Vec<(&str, &str)> = flags
+        let mut flags: Vec<(&str, &str)> = flags
             .iter()
             .map(|(flag, value)| (*flag, value.as_str()))
             .collect();
+        if flags.iter().any(|(flag, _)| *flag == "--previous") {
+            flags.push(("--previous-snapshot", &snapshot));
+        }
         let result = run(&policy_with(&files, "out", &flags))?;
         assert_eq!(result.code, Some(1));
         assert!(result.stderr.starts_with(stderr), "{}", result.stderr);
@@ -1230,7 +1240,11 @@ fn a_previous_record_or_node_directory_that_cannot_be_used_is_refused() -> TestR
         &run(&policy_with(
             &files,
             "out",
-            &[("--previous", &junk), ("--previous", &junk)],
+            &[
+                ("--previous", &junk),
+                ("--previous", &junk),
+                ("--previous-snapshot", &snapshot),
+            ],
         ))?,
         2,
         "usage: --previous is required exactly once\n",
@@ -1270,7 +1284,12 @@ fn a_later_record_is_signed_by_the_key_the_previous_one_continues_with() -> Test
     fs::write(files.sandbox.path("seed20"), seed_text(20))?;
     let signed_by = |previous: &str, seed: &str, out: &str| {
         let previous = files.file(previous);
-        let arguments = policy_with(&files, out, &[("--previous", &previous)]);
+        let snapshot = files.file("snapshot.tps1");
+        let flags = [
+            ("--previous", previous.as_str()),
+            ("--previous-snapshot", snapshot.as_str()),
+        ];
+        let arguments = policy_with(&files, out, &flags);
         with_value(&arguments, "--operator-key", OsStr::new(&files.file(seed)))
     };
     assert_eq!(
@@ -1536,7 +1555,7 @@ fn a_trust_snapshot_is_signed_by_its_only_root_and_a_trust_policy_admits_over_it
     let policy = files.written("policy.ctp1")?;
     let trust = ConformanceTrustAdmissionV1::from_chain_v1(
         &[&policy],
-        &bytes,
+        &[&bytes],
         &[],
         &operator,
         ConformanceTrustAnchorV1 {
@@ -1615,7 +1634,7 @@ fn a_trust_snapshot_that_does_not_follow_is_refused() -> TestResult {
         edited.to_canonical_cbor()?,
     )?;
     let edited = files.file("edited.tps1");
-    // The Draft snapshot has no operator root.
+    // The root of the Draft snapshot is not the operator key.
     let draft = files.file("snapshot.tps1");
     let first = files.file("first.tps1");
     let junk = files.file("junk.tps1");
@@ -1632,13 +1651,13 @@ fn a_trust_snapshot_that_does_not_follow_is_refused() -> TestResult {
             &after_first,
             "--epoch",
             "1",
-            "refused: the epoch is not after that of the previous record\n",
+            "refused: the TPS1 snapshot's epoch is not after that of the previous one\n",
         ),
         (
             &after_first,
             "--policy-id",
             "other",
-            "refused: the previous record has another policy id\n",
+            "refused: the TPS1 snapshot has another policy id than the previous one\n",
         ),
         (
             &after_first,
@@ -1650,13 +1669,13 @@ fn a_trust_snapshot_that_does_not_follow_is_refused() -> TestResult {
             &after_first,
             "--previous",
             edited.as_str(),
-            "refused: the previous record is not signed by the expected operator key\n",
+            "refused: the previous record breaks the single-root rule\n",
         ),
         (
             &after_first,
             "--previous",
             draft.as_str(),
-            "refused: the previous record is not signed by the expected operator key\n",
+            "refused: the previous record's trust root is not the expected operator key\n",
         ),
         (
             &arguments,
@@ -1879,7 +1898,7 @@ fn a_key_id_revoked_by_the_snapshot_is_refused_as_revoked() -> TestResult {
     let snapshot = files.written("made.tps1")?;
     let trust = ConformanceTrustAdmissionV1::from_chain_v1(
         &[&policy],
-        &snapshot,
+        &[&snapshot],
         &[],
         &SigningKey::from_bytes(&[15; 32]).verifying_key().to_bytes(),
         ConformanceTrustAnchorV1 {
@@ -1970,7 +1989,7 @@ fn an_operator_key_change_needs_the_previous_operator_key() -> TestResult {
     refused(
         &run(&arguments)?,
         1,
-        "refused: the previous record is not signed by the expected operator key\n",
+        "refused: the previous record's trust root is not the expected operator key\n",
     );
     arguments.extend([
         "--previous-operator-key".into(),
@@ -2009,16 +2028,13 @@ fn a_previous_record_with_other_roots_or_no_consistent_predecessor_is_refused() 
     let unlinked_later = resigned(&files, "first.tps1", "unlinked.tps1", |snapshot| {
         snapshot.epoch = 2;
     })?;
-    let roots = "refused: the previous record does not have the operator root alone\n";
-    let link = "refused: the epoch of the previous record and its predecessor disagree\n";
-    for (previous, stderr) in [
-        (extra, roots),
-        (foreign, roots),
-        (linked_first, link),
-        (unlinked_later, link),
-    ] {
+    for previous in [extra, foreign, linked_first, unlinked_later] {
         let arguments = successor_arguments(&files, &previous, "out");
-        refused(&run(&arguments)?, 1, stderr);
+        refused(
+            &run(&arguments)?,
+            1,
+            "refused: the previous record breaks the single-root rule\n",
+        );
     }
 
     let last = resigned(&files, "first.tps1", "last.tps1", |snapshot| {
@@ -2029,7 +2045,7 @@ fn a_previous_record_with_other_roots_or_no_consistent_predecessor_is_refused() 
     refused(
         &run(&with_value_os(arguments, "--epoch", &u64::MAX.to_string()))?,
         1,
-        "refused: the epoch is not after that of the previous record\n",
+        "refused: the TPS1 snapshot's epoch is not after that of the previous one\n",
     );
     let oversized = files.file("oversized.tps1");
     fs::write(&oversized, vec![0; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 + 1])?;
@@ -2152,5 +2168,140 @@ fn a_key_that_would_not_be_readable_by_its_owner_is_not_written() -> TestResult 
         .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
         .count();
     assert_eq!(leftovers, 0);
+    Ok(())
+}
+
+#[test]
+fn a_draft_snapshot_is_continued_under_its_own_root_as_the_previous_operator_key() -> TestResult {
+    let files = Files::new()?;
+    let draft = TrustPolicySnapshotV1::from_canonical_cbor(&fixture()?.snapshot)?;
+    let previous = files.file("snapshot.tps1");
+    let arguments = with_value_os(
+        successor_arguments(&files, &previous, "second.tps1"),
+        "--policy-id",
+        &draft.policy_id,
+    );
+    let mut arguments = with_value_os(arguments, "--epoch", &(draft.epoch + 1).to_string());
+    arguments.extend([
+        "--previous-operator-key".into(),
+        std::ffi::OsString::from(hex(&draft.trust_roots[0].public_key)),
+    ]);
+    let result = run(&arguments)?;
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    signed_snapshot(&files, "second.tps1")?;
+    Ok(())
+}
+
+/// The policy arguments writing `out` over the snapshot `snapshot`, after the record
+/// `previous.ctp1` that binds the snapshot `bound`.
+fn following(files: &Files, out: &str, snapshot: &str, bound: &str) -> Vec<std::ffi::OsString> {
+    let previous = files.file("previous.ctp1");
+    let bound = files.file(bound);
+    let flags = [
+        ("--previous", previous.as_str()),
+        ("--previous-snapshot", bound.as_str()),
+    ];
+    let arguments = policy_with(files, out, &flags);
+    with_value(&arguments, "--snapshot", OsStr::new(&files.file(snapshot)))
+}
+
+/// Files with the snapshot `first.tps1`, its successor `second.tps1` and `previous.ctp1`, a
+/// record that binds the first and needs protocol 2.0.0.
+fn chain_files() -> TestResult<Files> {
+    let files = Files::new()?;
+    assert_eq!(run(&files.snapshot_arguments("first.tps1"))?.code, Some(0));
+    let first = files.file("first.tps1");
+    assert_eq!(
+        run(&successor_arguments(&files, &first, "second.tps1"))?.code,
+        Some(0)
+    );
+    let digest = *blake3::hash(&files.written("first.tps1")?).as_bytes();
+    let previous = policy_bytes(|policy| {
+        policy.trust_policy_snapshot_digest = digest;
+        "2.0.0".clone_into(&mut policy.minimum_evaluator_protocol_version);
+    })?;
+    fs::write(files.sandbox.path("previous.ctp1"), previous)?;
+    Ok(files)
+}
+
+#[test]
+fn a_later_trust_policy_binds_the_previous_snapshot_or_its_successor() -> TestResult {
+    let files = chain_files()?;
+    for (out, snapshot) in [("same.ctp1", "first.tps1"), ("next.ctp1", "second.tps1")] {
+        let arguments = with_value_os(
+            following(&files, out, snapshot, "first.tps1"),
+            "--minimum-protocol-version",
+            "2.0.0",
+        );
+        let result = run(&arguments)?;
+        assert_eq!(result.code, Some(0), "{}", result.stderr);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_later_trust_policy_that_readers_would_refuse_is_not_signed() -> TestResult {
+    let files = chain_files()?;
+    resigned(&files, "second.tps1", "roots.tps1", |snapshot| {
+        let mut root = snapshot.trust_roots[0].clone();
+        root.key_id = "plugin-root".to_owned();
+        root.public_key = [1; 32];
+        snapshot.trust_roots.push(root);
+    })?;
+    resigned(&files, "second.tps1", "foreign.tps1", |snapshot| {
+        snapshot.trust_roots[0].public_key = [1; 32];
+    })?;
+    fs::write(files.sandbox.path("junk.tps1"), b"not TPS1")?;
+    let unbound = "refused: the previous record does not bind --previous-snapshot\n";
+    let single_root = "refused: --snapshot breaks the single-root rule\n";
+    for (snapshot, bound, minimum, stderr) in [
+        ("first.tps1", "second.tps1", "2.0.0", unbound),
+        ("first.tps1", "junk.tps1", "2.0.0", unbound),
+        ("roots.tps1", "first.tps1", "2.0.0", single_root),
+        ("foreign.tps1", "first.tps1", "2.0.0", single_root),
+        (
+            "snapshot.tps1",
+            "first.tps1",
+            "2.0.0",
+            "refused: the TPS1 snapshot does not name the previous one as its predecessor\n",
+        ),
+        (
+            "second.tps1",
+            "first.tps1",
+            "1.0.0",
+            "refused: a CTP1 record lowers the minimum evaluator protocol version\n",
+        ),
+    ] {
+        let arguments = with_value_os(
+            following(&files, "out", snapshot, bound),
+            "--minimum-protocol-version",
+            minimum,
+        );
+        refused(&run(&arguments)?, 1, stderr);
+    }
+
+    let previous = files.file("previous.ctp1");
+    let first = files.file("first.tps1");
+    for (flags, stderr) in [
+        (
+            vec![("--previous", previous.as_str())],
+            "usage: --previous and --previous-snapshot go together\n",
+        ),
+        (
+            vec![("--previous-snapshot", first.as_str())],
+            "usage: --previous and --previous-snapshot go together\n",
+        ),
+        (
+            vec![
+                ("--previous", previous.as_str()),
+                ("--previous-snapshot", first.as_str()),
+                ("--previous-snapshot", first.as_str()),
+            ],
+            "usage: --previous-snapshot may be given only once\n",
+        ),
+    ] {
+        refused(&run(&policy_with(&files, "out", &flags))?, 2, stderr);
+    }
+    assert!(!files.sandbox.path("out").exists());
     Ok(())
 }

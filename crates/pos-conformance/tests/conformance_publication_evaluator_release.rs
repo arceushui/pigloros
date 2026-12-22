@@ -43,7 +43,7 @@ fn admission(inputs: &Inputs) -> TestResult<ConformanceTrustAdmissionV1<'static>
         |bundle| -> TestResult<ConformanceTrustAdmissionV1<'static>> {
             Ok(ConformanceTrustAdmissionV1::from_chain_v1(
                 bundle.policy_chain,
-                bundle.trust_policy_snapshot,
+                bundle.trust_policy_snapshots,
                 &recorded_nodes(),
                 &bundle.pins.operator_public_key,
                 bundle.pins.anchor,
@@ -837,7 +837,7 @@ fn a_stale_or_rolled_back_trust_refuses_the_release_and_the_report() -> TestResu
         let trust = inputs.with_bundle(|bundle| {
             ConformanceTrustAdmissionV1::from_chain_v1(
                 bundle.policy_chain,
-                bundle.trust_policy_snapshot,
+                bundle.trust_policy_snapshots,
                 &recorded_nodes(),
                 &pins.operator_public_key,
                 pins.anchor,

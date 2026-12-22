@@ -144,7 +144,7 @@ impl Trust {
         let nodes: Vec<&[u8]> = self.nodes.iter().map(Vec::as_slice).collect();
         ConformanceTrustAdmissionV1::from_chain_v1(
             &chain,
-            &self.snapshot,
+            &[&self.snapshot],
             &nodes,
             &public(OPERATOR),
             ConformanceTrustAnchorV1 {

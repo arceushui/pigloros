@@ -145,7 +145,7 @@ fn load_with(
 ) -> Result<ConformanceTrustAdmissionV1<'static>, AdmissionError> {
     ConformanceTrustAdmissionV1::from_chain_v1(
         chain,
-        tps1,
+        &[tps1],
         &recorded_nodes(),
         &operator_key(),
         anchor,
@@ -1031,7 +1031,7 @@ fn a_chain_that_cannot_be_authenticated_or_bound_is_not_loaded() -> TestResult {
     assert_eq!(
         ConformanceTrustAdmissionV1::from_chain_v1(
             &[&policy],
-            &snapshot,
+            &[&snapshot],
             &[],
             &off_curve,
             pinned(&policy)?,
@@ -1042,7 +1042,7 @@ fn a_chain_that_cannot_be_authenticated_or_bound_is_not_loaded() -> TestResult {
     assert_eq!(
         ConformanceTrustAdmissionV1::from_chain_v1(
             &[&policy],
-            &snapshot,
+            &[&snapshot],
             &[],
             &key(STRANGER).verifying_key().to_bytes(),
             pinned(&policy)?,
@@ -1078,25 +1078,18 @@ fn a_chain_that_cannot_be_authenticated_or_bound_is_not_loaded() -> TestResult {
             TrustPolicySnapshotContractErrorV1::InvalidEncoding
         ))
     );
-    // The current policy must extend this exact TPS1 snapshot; a predecessor need not.
+    // Every policy of the chain needs the TPS1 it binds, a predecessor included.
     let elsewhere = with(|p| p.trust_policy_snapshot_digest = [0x55; 32])?;
     assert_eq!(
         load(&[&elsewhere], NOW)?,
-        Err(AdmissionError::SnapshotBinding)
+        Err(AdmissionError::SnapshotMissing)
     );
     let rebound = successor(&elsewhere, 2, |p| {
         p.trust_policy_snapshot_digest = *blake3::hash(&snapshot).as_bytes();
     })?;
-    assert!(load(&[&elsewhere, &rebound], NOW)?.is_ok());
     assert_eq!(
-        load(
-            &[
-                &rebound,
-                &successor(&rebound, 3, |p| p.trust_policy_snapshot_digest = [0x55; 32])?
-            ],
-            NOW
-        )?,
-        Err(AdmissionError::SnapshotBinding)
+        load(&[&elsewhere, &rebound], NOW)?,
+        Err(AdmissionError::SnapshotMissing)
     );
     Ok(())
 }
@@ -1136,7 +1129,7 @@ fn every_error_names_its_reason() {
         ),
         (
             PinError::AnchorNotOnChain.to_string(),
-            "not at or before the pinned checkpoint",
+            "at or before the pinned checkpoint",
         ),
         (
             PinError::AnchorSignature.to_string(),
@@ -1153,8 +1146,8 @@ fn every_error_names_its_reason() {
         ),
         (AdmissionError::EmptyChain.to_string(), "chain is empty"),
         (
-            AdmissionError::SnapshotBinding.to_string(),
-            "does not extend the TPS1 snapshot",
+            AdmissionError::SnapshotMissing.to_string(),
+            "binds is not supplied",
         ),
         (PolicyError::InvalidEncoding.to_string(), "encoding"),
         (PolicyError::UnsupportedSchemaVersion.to_string(), "version"),
@@ -1563,7 +1556,7 @@ fn load_nodes<'a>(
 ) -> TestResult<Result<ConformanceTrustAdmissionV1<'a>, AdmissionError>> {
     Ok(ConformanceTrustAdmissionV1::from_chain_v1(
         &[policy],
-        &snapshot()?,
+        &[&snapshot()?],
         nodes,
         &operator_key(),
         pinned(policy)?,
@@ -1664,6 +1657,16 @@ fn only_a_listed_checkpoint_digest_is_revoked() -> TestResult {
     Ok(())
 }
 
+/// The pin check over the draft TPS1, with no publication checkpoint yet.
+fn check_pins(
+    chain: &[&[u8]],
+    operator_public_key: &[u8; 32],
+    anchor: ConformanceTrustAnchorV1,
+) -> Result<(), PinError> {
+    let draft = draft_trust_policy_snapshot_bytes_v1().unwrap_or_default();
+    check_conformance_trust_pins_v1(chain, &[&draft], operator_public_key, anchor, None)
+}
+
 #[test]
 fn trust_pins_must_name_an_ancestor_their_key_signs() -> TestResult {
     let first = with(hand_over)?;
@@ -1674,26 +1677,20 @@ fn trust_pins_must_name_an_ancestor_their_key_signs() -> TestResult {
     let old = operator_key();
     let new = public(NEW_OPERATOR);
     // The anchor reached by links, and the checkpoint's own policy.
+    assert_eq!(check_pins(&chain, &old, pinned(&first)?), Ok(()));
+    assert_eq!(check_pins(&chain, &new, pinned(&second)?), Ok(()));
     assert_eq!(
-        check_conformance_trust_pins_v1(&chain, &old, pinned(&first)?),
-        Ok(())
-    );
-    assert_eq!(
-        check_conformance_trust_pins_v1(&chain, &new, pinned(&second)?),
-        Ok(())
-    );
-    assert_eq!(
-        check_conformance_trust_pins_v1(&chain[..1], &old, pinned(&second)?),
+        check_pins(&chain[..1], &old, pinned(&second)?),
         Err(PinError::AnchorNotOnChain)
     );
     assert_eq!(
-        check_conformance_trust_pins_v1(&chain, &new, pinned(&first)?),
+        check_pins(&chain, &new, pinned(&first)?),
         Err(PinError::AnchorSignature)
     );
     // Records after the anchor follow the signer rules too.
     let wrong = successor(&first, 2, |p| p.next_operator_public_key = None)?;
     assert_eq!(
-        check_conformance_trust_pins_v1(&[&first, &wrong], &old, pinned(&first)?),
+        check_pins(&[&first, &wrong], &old, pinned(&first)?),
         Err(PinError::Signer(AdmissionError::OperatorSignature))
     );
     let rooted = successor_by(&first, 2, NEW_OPERATOR, |p| {
@@ -1701,26 +1698,26 @@ fn trust_pins_must_name_an_ancestor_their_key_signs() -> TestResult {
         p.history_signing_roots = vec![operator_key()];
     })?;
     assert_eq!(
-        check_conformance_trust_pins_v1(&[&first, &rooted], &old, pinned(&first)?),
+        check_pins(&[&first, &rooted], &old, pinned(&first)?),
         Err(PinError::Signer(AdmissionError::OperatorKeyRoot))
     );
     let again = successor_by(&first, 2, NEW_OPERATOR, |_| {})?;
     assert_eq!(
-        check_conformance_trust_pins_v1(&[&first, &again], &old, pinned(&first)?),
+        check_pins(&[&first, &again], &old, pinned(&first)?),
         Err(PinError::Signer(AdmissionError::OperatorHandover))
     );
     assert_eq!(
-        check_conformance_trust_pins_v1(&[&second, &first], &old, pinned(&first)?),
+        check_pins(&[&second, &first], &old, pinned(&first)?),
         Err(PinError::BrokenChain)
     );
     assert_eq!(
-        check_conformance_trust_pins_v1(&[b"not CTP1"], &old, pinned(&first)?),
+        check_pins(&[b"not CTP1"], &old, pinned(&first)?),
         Err(PinError::Policy(PolicyError::InvalidEncoding))
     );
     let mut off_curve_key = [0; 32];
     off_curve_key[0] = 2;
     assert_eq!(
-        check_conformance_trust_pins_v1(&chain, &off_curve_key, pinned(&first)?),
+        check_pins(&chain, &off_curve_key, pinned(&first)?),
         Err(PinError::OperatorKey)
     );
     Ok(())

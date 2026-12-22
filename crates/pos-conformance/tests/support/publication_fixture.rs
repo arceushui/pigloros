@@ -343,7 +343,7 @@ pub struct Inputs {
     pub evaluator_release: Vec<u8>,
     pub limitations: Vec<u8>,
     pub chain: Vec<Vec<u8>>,
-    pub snapshot: Vec<u8>,
+    pub snapshots: Vec<Vec<u8>>,
     pub pins: ConformanceTrustPinsV1,
 }
 
@@ -389,7 +389,7 @@ impl Inputs {
             evaluator: EVALUATOR_BINARY.to_vec(),
             evaluator_release: standard_release_envelope()?,
             limitations: limitations.to_vec(),
-            snapshot: fixture.snapshot.clone(),
+            snapshots: vec![fixture.snapshot.clone()],
             pins: pins(&policy, TRUSTED_UTC_SECOND)?,
             chain: vec![policy],
         })
@@ -398,10 +398,11 @@ impl Inputs {
     /// Run `use_bundle` over the trust bundle of these inputs.
     pub fn with_bundle<R>(&self, use_bundle: impl FnOnce(&ConformanceTrustBundleV1<'_>) -> R) -> R {
         let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
+        let snapshots: Vec<&[u8]> = self.snapshots.iter().map(Vec::as_slice).collect();
         let nodes = recorded_nodes();
         use_bundle(&ConformanceTrustBundleV1 {
             policy_chain: &chain,
-            trust_policy_snapshot: &self.snapshot,
+            trust_policy_snapshots: &snapshots,
             revocation_nodes: &nodes,
             pins: self.pins,
         })
@@ -681,11 +682,6 @@ pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) 
             report.limitations_digest,
             &inputs.limitations,
         ),
-        (
-            PublishedObjectKindV1::TrustSnapshot,
-            name(&inputs.snapshot),
-            &inputs.snapshot,
-        ),
     ];
     let policies: Vec<[u8; 32]> = inputs.chain.iter().map(|policy| name(policy)).collect();
     objects.extend(
@@ -693,6 +689,17 @@ pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) 
             .iter()
             .zip(&inputs.chain)
             .map(|(digest, policy)| (PublishedObjectKindV1::TrustPolicy, *digest, policy)),
+    );
+    let snapshots: Vec<[u8; 32]> = inputs
+        .snapshots
+        .iter()
+        .map(|snapshot| name(snapshot))
+        .collect();
+    objects.extend(
+        snapshots
+            .iter()
+            .zip(&inputs.snapshots)
+            .map(|(digest, snapshot)| (PublishedObjectKindV1::TrustSnapshot, *digest, snapshot)),
     );
     for (kind, digest, bytes) in objects {
         store.create(
@@ -710,7 +717,7 @@ pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) 
         evaluator_release_object: name(&inputs.evaluator_release),
         limitations_object: report.limitations_digest,
         trust_policy_objects: policies,
-        trust_snapshot_object: name(&inputs.snapshot),
+        trust_snapshot_objects: snapshots,
         signer_key_id: signer_key_id(),
         claim_layers: vec![ClaimLayerV1::ArtifactIntegrity],
         evidence_class: EvidenceClassV1::LocalRelaxationEngineeringEvidence,

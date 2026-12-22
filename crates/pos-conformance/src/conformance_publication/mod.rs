@@ -296,11 +296,12 @@ pub struct ConformanceTrustPinsV1 {
     pub trusted_utc_second: i64,
 }
 
-/// A CTP1 chain (oldest first), the TPS1 snapshot its current policy extends and the pins.
+/// A CTP1 chain (oldest first), the TPS1 snapshots its policies extend and the pins.
 #[derive(Clone, Copy, Debug)]
 pub struct ConformanceTrustBundleV1<'a> {
     pub policy_chain: &'a [&'a [u8]],
-    pub trust_policy_snapshot: &'a [u8],
+    /// In any order.
+    pub trust_policy_snapshots: &'a [&'a [u8]],
     /// The nodes of the chain's revocation sets, in any order. The store does not keep them.
     pub revocation_nodes: &'a [&'a [u8]],
     pub pins: ConformanceTrustPinsV1,
@@ -406,6 +407,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .map_err(ConformancePublicationErrorV1::Attestation)?;
         let report = verified.report();
         check_release_and_labels(input, &admission, report)?;
+        let snapshots = bound_snapshot_objects(&input.trust, &admission);
         let mut index = ConformancePublicationIndexV1 {
             report_digest: report.report_digest,
             attestation_object: *blake3::hash(input.envelope).as_bytes(),
@@ -421,7 +423,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                 .iter()
                 .map(|policy| *blake3::hash(policy).as_bytes())
                 .collect(),
-            trust_snapshot_object: *blake3::hash(input.trust.trust_policy_snapshot).as_bytes(),
+            trust_snapshot_objects: snapshots.iter().map(|(name, _)| *name).collect(),
             signer_key_id: *verified.key_id(),
             claim_layers: claim_layers(report),
             evidence_class: EvidenceClassV1::LocalRelaxationEngineeringEvidence,
@@ -454,7 +456,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         ]
         .into_iter()
         .chain(input.trust.policy_chain.iter().copied())
-        .chain([input.trust.trust_policy_snapshot]);
+        .chain(snapshots.iter().map(|(_, bytes)| *bytes));
         let objects = index.objects();
         for object in &objects {
             self.ensure_not_removed(*object)?;
@@ -980,13 +982,34 @@ fn admission<'a>(
 ) -> Result<ConformanceTrustAdmissionV1<'a>, ConformancePublicationErrorV1> {
     ConformanceTrustAdmissionV1::from_chain_v1(
         trust.policy_chain,
-        trust.trust_policy_snapshot,
+        trust.trust_policy_snapshots,
         trust.revocation_nodes,
         &trust.pins.operator_public_key,
         trust.pins.anchor,
         trust.pins.trusted_utc_second,
     )
     .map_err(ConformancePublicationErrorV1::TrustBundle)
+}
+
+/// The name and bytes of each distinct TPS1 the admitted chain binds, in chain order.
+///
+/// The admission has already matched every one of them, and no chain it admits returns to an
+/// earlier TPS1.
+fn bound_snapshot_objects<'a>(
+    trust: &ConformanceTrustBundleV1<'a>,
+    admission: &ConformanceTrustAdmissionV1<'_>,
+) -> Vec<([u8; 32], &'a [u8])> {
+    let supplied: BTreeMap<[u8; 32], &'a [u8]> = trust
+        .trust_policy_snapshots
+        .iter()
+        .map(|bytes| (*blake3::hash(bytes).as_bytes(), *bytes))
+        .collect();
+    let mut names = admission.bound_snapshot_digests();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|name| (name, supplied[&name]))
+        .collect()
 }
 
 fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
@@ -996,16 +1019,17 @@ fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
 fn within_bounds_with(input: &ReportPublicationV1<'_>, max_object_bytes: usize) -> bool {
     let artifacts = &input.artifacts;
     let chain = input.trust.policy_chain;
+    let snapshots = input.trust.trust_policy_snapshots;
     chain.len() <= MAX_PUBLISHED_TRUST_POLICIES_V1
+        && snapshots.len() <= chain.len()
+        && snapshots
+            .iter()
+            .all(|snapshot| snapshot.len() <= MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)
         && [
             (input.envelope.len(), MAX_REPORT_ATTESTATION_BYTES_V1),
             (
                 input.evaluator_release.len(),
                 MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
-            ),
-            (
-                input.trust.trust_policy_snapshot.len(),
-                MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
             ),
         ]
         .iter()
@@ -1175,7 +1199,7 @@ mod tests {
             limitations,
             trust: ConformanceTrustBundleV1 {
                 policy_chain: &[],
-                trust_policy_snapshot: &[],
+                trust_policy_snapshots: &[],
                 revocation_nodes: &[],
                 pins: ConformanceTrustPinsV1 {
                     operator_public_key: [0; 32],
