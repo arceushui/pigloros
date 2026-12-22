@@ -33,6 +33,7 @@ mod conformance_promotion;
 mod conformance_promotion_gate;
 pub mod conformance_publication;
 mod conformance_retention;
+mod conformance_store_manifest;
 mod conformance_trust_admission;
 mod conformance_trust_policy;
 mod conformance_waiver;
@@ -114,6 +115,11 @@ pub use conformance_promotion_gate::{
     ConformancePromotionReportEvidenceV1,
 };
 pub use conformance_retention::{ConformanceRetentionV1, CONFORMANCE_RETENTION_MAGIC_V1};
+pub use conformance_store_manifest::{
+    ConformanceManifestDiffV1, ConformanceManifestErrorV1, ConformanceManifestKindV1,
+    ConformanceManifestTrieV1, ConformanceManifestUpdateV1, ManifestNodeSourceV1,
+    MAX_STORE_MANIFEST_NODE_BYTES_V1,
+};
 pub use conformance_trust_admission::{
     conformance_revoked_key_id_v1, ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1,
     ConformanceTrustAdmissionErrorV1, ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1,
