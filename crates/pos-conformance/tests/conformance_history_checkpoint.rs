@@ -434,6 +434,19 @@ fn the_largest_record_is_small() -> TestResult {
 }
 
 #[test]
+fn validate_checks_the_field_rules_and_the_record_digest() -> TestResult {
+    let trust = Trust::standard()?;
+    let mut record = signed_second(&trust)?.checkpoint().clone();
+    assert_eq!(record.validate(), Ok(()));
+    record.sequence += 1;
+    assert_eq!(record.validate(), Err(Record::RecordDigestMismatch));
+    record.store_id.clear();
+    record.record_digest = record.computed_record_digest();
+    assert_eq!(record.validate(), Err(Record::FieldOutOfBounds));
+    Ok(())
+}
+
+#[test]
 fn a_changed_field_without_a_new_record_digest_is_refused() -> TestResult {
     let trust = Trust::standard()?;
     let signed = signed_second(&trust)?;
