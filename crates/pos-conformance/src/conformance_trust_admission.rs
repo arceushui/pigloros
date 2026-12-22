@@ -26,41 +26,48 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 
-/// The purpose a conformance key is admitted for. CTP1 keeps a separate root list per role.
-///
-/// A variant's value is the position of its root list in [`ConformanceTrustRoleV1::ALL`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum ConformanceTrustRoleV1 {
+/// Declares each trust role together with the CTP1 root list it selects, so the role enum,
+/// [`ConformanceTrustRoleV1::ALL`] and [`ConformanceTrustPolicyV1::roots`] cannot drift apart.
+macro_rules! conformance_trust_roles {
+    ($($(#[doc = $doc:literal])+ $role:ident => $roots:ident,)+) => {
+        /// The purpose a conformance key is admitted for. CTP1 keeps a separate root list per
+        /// role.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+        pub enum ConformanceTrustRoleV1 {
+            $($(#[doc = $doc])+ $role,)+
+        }
+
+        impl ConformanceTrustRoleV1 {
+            /// Every role, in the order of the CTP1 root lists.
+            pub const ALL: [Self; [$(Self::$role),+].len()] = [$(Self::$role),+];
+        }
+
+        impl ConformanceTrustPolicyV1 {
+            /// The roots of `role`.
+            #[must_use]
+            pub fn roots(&self, role: ConformanceTrustRoleV1) -> &[[u8; 32]] {
+                // Naming a list twice in this pattern does not compile.
+                let Self { $($roots,)+ .. } = self;
+                match role {
+                    $(ConformanceTrustRoleV1::$role => $roots,)+
+                }
+            }
+        }
+    };
+}
+
+conformance_trust_roles! {
     /// Signs conformance evaluator releases (`KeyRoleV1::ConformanceEvaluatorSigning`).
-    EvaluatorRelease = 0,
+    EvaluatorRelease => evaluator_release_roots,
     /// Signs conformance-report attestations (`KeyRoleV1::ConformanceReportSigning`).
-    ReportSigning = 1,
+    ReportSigning => report_signing_roots,
     /// Signs publication-history checkpoints (`KeyRoleV1::ConformanceHistorySigning`).
-    HistorySigning = 2,
+    HistorySigning => history_signing_roots,
     /// Signs trap-reproduction attestations.
-    TrapReproduction = 3,
+    TrapReproduction => trap_reproduction_roots,
     /// Signs non-interference evidence.
-    NonInterferenceEvidence = 4,
+    NonInterferenceEvidence => non_interference_evidence_roots,
 }
-
-impl ConformanceTrustRoleV1 {
-    /// Every role, in the order of the CTP1 root lists.
-    pub const ALL: [Self; 5] = [
-        Self::EvaluatorRelease,
-        Self::ReportSigning,
-        Self::HistorySigning,
-        Self::TrapReproduction,
-        Self::NonInterferenceEvidence,
-    ];
-}
-
-const _: () = {
-    let mut index = 0;
-    while index < ConformanceTrustRoleV1::ALL.len() {
-        assert!(ConformanceTrustRoleV1::ALL[index] as usize == index);
-        index += 1;
-    }
-};
 
 /// What one entry of a CTP1 revocation set revokes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
