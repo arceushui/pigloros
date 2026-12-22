@@ -129,8 +129,8 @@ fresh_directory "${invoker}"
 sudo install -m 400 -o "${invoker}" "${work}/local-principal.toml" "${directory}/${name}"
 refused 'a 0700 directory the service built itself' provision_by_hand
 
-# Some unsupported hosts mount ramfs for credentials: older systemd releases,
-# and systemd on a kernel without tmpfs noswap (below Linux 6.4). ramfs has no
+# Some unsupported hosts mount ramfs for credentials: systemd below 254, and
+# systemd on a kernel below Linux 6.4, which has no tmpfs noswap. ramfs has no
 # ACLs, so a non-root service gets its credentials by ownership instead, and the
 # deployed binary refuses them at startup. No hosted runner produces that, so
 # both shapes are built here.
