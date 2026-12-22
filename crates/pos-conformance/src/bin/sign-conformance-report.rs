@@ -40,7 +40,8 @@
 //! for the others. If that write fails the output file
 //! stays and the exit is 1 with a stderr diagnostic. A refusal prints `refused: <reason>` to
 //! stderr (exit 1) and bad usage prints `usage: <reason>` to stderr (exit 2); every flag, key
-//! file and hex or text value is checked before any input file is read, except that
+//! file and hex or text value is checked before any input file is read, except that the bounds of a
+//! record's own fields are refusals made when the record is built, and that
 //! `--revocations-dir` is required only once `--previous` is known to need it. `--previous` of
 //! `trust-policy` names the CTP1 record of the epoch before: the new record follows it and keeps
 //! its revocations.
@@ -49,7 +50,7 @@
 //! or else the one that signed it. The keys in the
 //! repository under `fixtures/conformance/trust` are test fixtures only and carry no authority.
 
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use pos_conformance::conformance_publication::{
     sign_evaluator_release_v1, EvaluatorReleaseV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
 };
@@ -191,9 +192,9 @@ fn run(arguments: &[OsString]) -> Outcome {
         #[cfg(unix)]
         Some("generate-key") => generate_key(&Flags::parse(rest, &["out"])?),
         #[cfg(not(unix))]
-        Some("generate-key") => Err(Failure::Refused(
-            "generate-key needs Unix file permissions".to_owned(),
-        )),
+        Some("generate-key") => Flags::parse(rest, &["out"])
+            .and_then(|flags| flags.require(&["out"]))
+            .and_then(|()| Err(refuse("generate-key needs Unix file permissions"))),
         Some("public-key") => public_key(&Flags::parse(rest, &["key"])?),
         _ => Err(usage("unknown command")),
     }
@@ -392,9 +393,14 @@ fn generate_key(flags: &Flags) -> Outcome {
     let out = Path::new(flags.value("out"));
     // No seed reaches the disk for a destination that cannot take it.
     check_destination(out)?;
+    sync_parent(out).map_err(|error| write_failure(out, &error))?;
     let key = pos_crypto::signing::generate_keypair().0;
     let mut seed = key.to_bytes();
-    let mut text = format!("{}\n", hex_digest(&seed)).into_bytes();
+    let mut digits = hex_digest(&seed).into_bytes();
+    let mut text = Vec::with_capacity(SEED_FILE_BYTES);
+    text.extend_from_slice(&digits);
+    text.push(b'\n');
+    wipe(&mut digits);
     let created = create_file(out, &text, SECRET_FILE_MODE);
     wipe(&mut seed);
     wipe(&mut text);
@@ -513,12 +519,12 @@ impl SnapshotRequest {
     }
 }
 
-/// An epoch written as its own decimal digits, with no sign or leading zero.
+/// A positive epoch written as its own decimal digits, with no sign or leading zero.
 fn epoch_number(text: &str) -> Result<u64, Failure> {
     text.parse()
         .ok()
-        .filter(|epoch: &u64| epoch.to_string() == text)
-        .ok_or_else(|| usage("--epoch is not a number"))
+        .filter(|epoch: &u64| *epoch > 0 && epoch.to_string() == text)
+        .ok_or_else(|| usage("--epoch is not a positive number"))
 }
 
 /// The `--previous-operator-key` of a `trust-snapshot` command line, which needs `--previous`.
@@ -531,7 +537,10 @@ fn previous_operator_key(flags: &Flags) -> Result<Option<[u8; 32]>, Failure> {
     if !flags.has("previous") {
         return Err(usage("--previous-operator-key needs --previous"));
     }
-    flags.hex("previous-operator-key").map(Some)
+    let key = flags.hex("previous-operator-key")?;
+    VerifyingKey::from_bytes(&key)
+        .map(|_| Some(key))
+        .map_err(|_| usage("--previous-operator-key is not an Ed25519 public key"))
 }
 
 /// The trust roots of a snapshot: the operator key alone.
@@ -897,7 +906,8 @@ impl Flags {
     /// The signing key of the seed file named by the `name` flag.
     fn signing_key(&self, name: &str) -> Result<SigningKey, Failure> {
         let path = self.value(name);
-        let mut bytes = Vec::new();
+        // Large enough that reading never moves the seed to a second buffer.
+        let mut bytes = Vec::with_capacity(SEED_FILE_BYTES + 1);
         std::fs::File::open(path)
             .and_then(|file| {
                 file.take(SEED_FILE_BYTES as u64 + 1)
@@ -906,14 +916,13 @@ impl Flags {
             .map_err(|error| {
                 Failure::Refused(format!("cannot read {}: {error}", path.to_string_lossy()))
             })?;
-        let seed = seed_from_file(&bytes);
-        wipe(&mut bytes);
-        seed.map(|mut seed| {
+        let key = seed_from_file(&bytes).map(|mut seed| {
             let key = SigningKey::from_bytes(&seed);
             wipe(&mut seed);
             key
-        })
-        .ok_or_else(|| {
+        });
+        wipe(&mut bytes);
+        key.ok_or_else(|| {
             Failure::Usage(format!(
                 "--{name} is not 64 lowercase hex digits with an optional final line feed"
             ))
@@ -950,7 +959,8 @@ impl Flags {
 
     /// Write `bytes` to the new file named by the `name` flag, never replacing a file.
     fn create(&self, name: &str, bytes: &[u8]) -> Result<(), Failure> {
-        create_file(Path::new(self.value(name)), bytes, SHARED_FILE_MODE)
+        let path = Path::new(self.value(name));
+        check_destination(path).and_then(|()| create_file(path, bytes, SHARED_FILE_MODE))
     }
 }
 
@@ -983,6 +993,21 @@ fn new_file_options(mode: u32) -> std::fs::OpenOptions {
     options
 }
 
+/// Refuse a secret file that did not get exactly the permissions it was created with.
+#[cfg(unix)]
+fn check_secret_mode(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    file.metadata().and_then(|metadata| {
+        if mode == SECRET_FILE_MODE && metadata.permissions().mode() & 0o777 != mode {
+            Err(std::io::Error::other(
+                "it cannot be made readable and writable by its owner alone",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+}
+
 /// Write and sync `bytes` in a new temporary file beside `path`.
 fn stage_file(path: &Path, bytes: &[u8], mode: u32) -> Result<Staged, Failure> {
     let nanos = std::time::SystemTime::now()
@@ -996,7 +1021,11 @@ fn stage_file(path: &Path, bytes: &[u8], mode: u32) -> Result<Staged, Failure> {
     let failed = |error: std::io::Error| write_failure(path, &error);
     let mut file = new_file_options(mode).open(&temporary).map_err(failed)?;
     let staged = Staged(temporary);
-    file.write_all(bytes)
+    let ready = Ok(());
+    #[cfg(unix)]
+    let ready = ready.and_then(|()| check_secret_mode(&file, mode));
+    ready
+        .and_then(|()| file.write_all(bytes))
         .and_then(|()| file.sync_all())
         .map(move |()| staged)
         .map_err(failed)

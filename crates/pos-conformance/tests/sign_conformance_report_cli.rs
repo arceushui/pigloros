@@ -1670,7 +1670,7 @@ fn a_trust_snapshot_needs_every_flag_and_valid_values() -> TestResult {
     refused(
         &run(&with_value(&arguments, "--epoch", OsStr::new("one")))?,
         2,
-        "usage: --epoch is not a number\n",
+        "usage: --epoch is not a positive number\n",
     );
     for flag in ["--epoch", "--policy-id", "--valid-through"] {
         refused(
@@ -1759,6 +1759,7 @@ fn a_trust_snapshot_takes_each_optional_flag_once_and_a_plain_epoch() -> TestRes
         "usage: --previous may be given only once\n",
     );
     let public = public_hex(15);
+    let off_curve = hex(&[2; 32]);
     for (extra, stderr) in [
         (
             vec![
@@ -1777,6 +1778,13 @@ fn a_trust_snapshot_takes_each_optional_flag_once_and_a_plain_epoch() -> TestRes
             "usage: --previous-operator-key is not 64 lowercase hex digits\n",
         ),
         (
+            vec![
+                ("--previous", "a"),
+                ("--previous-operator-key", off_curve.as_str()),
+            ],
+            "usage: --previous-operator-key is not an Ed25519 public key\n",
+        ),
+        (
             vec![("--policy-id", "other")],
             "usage: --policy-id is required exactly once\n",
         ),
@@ -1787,11 +1795,11 @@ fn a_trust_snapshot_takes_each_optional_flag_once_and_a_plain_epoch() -> TestRes
     ] {
         refused(&run(&followed_by(arguments.clone(), &extra))?, 2, stderr);
     }
-    for epoch in ["+1", "01", "-1", "18446744073709551616", ""] {
+    for epoch in ["0", "+1", "01", "-1", "18446744073709551616", ""] {
         refused(
             &run(&with_value(&arguments, "--epoch", OsStr::new(epoch)))?,
             2,
-            "usage: --epoch is not a number\n",
+            "usage: --epoch is not a positive number\n",
         );
     }
     assert!(!files.sandbox.path("out").exists());
@@ -1941,16 +1949,6 @@ fn a_previous_record_with_other_roots_or_no_consistent_predecessor_is_refused() 
         1,
         "refused: the epoch is not after that of the previous record\n",
     );
-    refused(
-        &run(&with_value(
-            &files.snapshot_arguments("out"),
-            "--epoch",
-            OsStr::new("0"),
-        ))?,
-        1,
-        "refused: a snapshot without --previous is epoch 1\n",
-    );
-
     let oversized = files.file("oversized.tps1");
     fs::write(&oversized, vec![0; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 + 1])?;
     refused(
@@ -2017,10 +2015,15 @@ fn an_unusable_destination_takes_no_key_or_snapshot() -> TestResult {
         for result in [run(&snapshot)?, run(&key)?] {
             assert_eq!(result.code, Some(1), "{out}");
             assert!(
-                result.stderr.starts_with("refused: cannot write "),
+                result
+                    .stderr
+                    .starts_with(&format!("refused: cannot write {out}: ")),
                 "{}",
                 result.stderr
             );
+            if out.is_empty() {
+                assert_eq!(result.stderr, "refused: cannot write : it names no file\n");
+            }
         }
     }
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755))?;
@@ -2043,5 +2046,29 @@ fn a_key_is_private_under_a_permissive_umask_and_may_be_named_relatively() -> Te
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+    Ok(())
+}
+
+#[test]
+fn a_key_that_would_not_be_readable_by_its_owner_is_not_written() -> TestResult {
+    let files = Files::new()?;
+    let out = files.file("key.seed");
+    let output = Command::new("sh")
+        .args(["-c", "umask 277 && exec \"$0\" generate-key --out \"$1\""])
+        .args([env!("CARGO_BIN_EXE_sign-conformance-report"), out.as_str()])
+        .output()?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stderr)?,
+        format!(
+            "refused: cannot write {out}: it cannot be made readable and writable by its owner alone\n"
+        )
+    );
+    assert!(!files.sandbox.path("key.seed").exists());
+    let leftovers = fs::read_dir(&files.sandbox.root)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftovers, 0);
     Ok(())
 }
