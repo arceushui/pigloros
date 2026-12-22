@@ -1,0 +1,741 @@
+use std::fmt::Debug;
+use std::io::Write as _;
+
+use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
+use pos_conformance::{ReplayClaimV1, UnknownEdgePolicyV1};
+use pos_core::{ErasureRecoveryLimitsV1, EventId};
+use pos_runtime::counterfactual::request_plan::{
+    derive_interventions_v1, derive_plan_v1, InterventionOriginV1, PlanBindingsV1,
+    RequestedInterventionV1,
+};
+use pos_store::StoreConfig;
+
+use super::*;
+use crate::executor::counterfactual::{
+    host::scan_requests,
+    quota::QuotaLimitsV1,
+    records::{
+        ensemble_plan_digest, plan_id, value_descriptors, ConditionV1, CounterfactualKindV1,
+        EnsembleContentV1, EnsembleForkRequestV1, EnsembleRequestV1, ForkContentV1, ForkRequestV1,
+        InterventionRequestV1, ParentCutV1, RequestedClaimV1, RoomRevisionRefV1,
+    },
+};
+
+const PRINCIPAL: [u8; 16] = [0x51; 16];
+const ACTOR: u128 = 0x52;
+const DECISION: [u8; 32] = [0x77; 32];
+
+fn must<T, E: Debug>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|error| {
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "fixture failure: {error:?}"
+        ));
+        std::panic::resume_unwind(Box::new(format!("{error:?}")))
+    })
+}
+
+fn host_over(config: StoreConfig) -> ErasureExecutionHostV1 {
+    must(ErasureExecutionHostV1::open_verified_empty(
+        config,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    ))
+}
+
+fn host() -> ErasureExecutionHostV1 {
+    host_over(StoreConfig::Memory)
+}
+
+struct Inputs {
+    answer: Result<AdmittedInputsV1, CommitErrorV1>,
+    calls: u32,
+}
+
+impl CommitInputsV1 for Inputs {
+    fn admit(
+        &mut self,
+        _host: &mut ErasureExecutionHostV1,
+        _request: &CommitRequestV1,
+    ) -> Result<AdmittedInputsV1, CommitErrorV1> {
+        self.calls += 1;
+        self.answer.clone()
+    }
+}
+
+fn admitted() -> AdmittedInputsV1 {
+    AdmittedInputsV1 {
+        bindings: PlanBindingsV1 {
+            plan_id: [0; 16],
+            room_id: "room-1".to_owned(),
+            room_digest: [0x41; 32],
+            room_max_ticks: 100,
+            intervention_policy: 1,
+            parent_timeline_id: [0x07; 16],
+            parent_cut_seq: 9,
+            parent_cut_tick: 4,
+            parent_cut_digest: [0x42; 32],
+            classification_bundle_digest: [0x43; 32],
+            unknown_edge_policy: UnknownEdgePolicyV1::Reject,
+            execution_profile: PlanExecutionProfileRefV1 {
+                profile_id: "deterministic-local-v1".to_owned(),
+                semantic_version: "1.0.0".to_owned(),
+                profile_digest: [0x44; 32],
+            },
+            trust_policy: PlanTrustPolicyRefV1 {
+                policy_id: "tps-1".to_owned(),
+                epoch: 3,
+                snapshot_digest: [0x45; 32],
+            },
+            plugin_composition_digest: [0x46; 32],
+            scheduler_digest: [0x47; 32],
+            numeric_profile_digest: [0x48; 32],
+            budget_digest: [0x49; 32],
+            failure_policy_digest: [0x4a; 32],
+            replay_claim: ReplayClaimV1::StructuralOnly,
+            exogenous_descriptors: Vec::new(),
+            fixed_policy_descriptors: Vec::new(),
+        },
+        room: RoomRevisionRefV1 {
+            room_id: Ulid::from(8_u128),
+            revision: 2,
+            provenance_digest: [0x4b; 32],
+        },
+        mode_profile_digest: [0x4c; 32],
+        schema_ids: vec![vec![7], vec![7]],
+    }
+}
+
+fn inputs_with(answer: Result<AdmittedInputsV1, CommitErrorV1>) -> Inputs {
+    Inputs { answer, calls: 0 }
+}
+
+fn inputs() -> Inputs {
+    inputs_with(Ok(admitted()))
+}
+
+fn intervention(value_micro: i64) -> InterventionRequestV1 {
+    InterventionRequestV1 {
+        effective_tick: 5,
+        ordinal: 0,
+        target_entity_id: Ulid::from(9_u128),
+        field: "price".to_owned(),
+        value_micro,
+        rationale: None,
+    }
+}
+
+const fn cut() -> ParentCutV1 {
+    ParentCutV1 {
+        timeline_id: Ulid::from_bytes([0x07; 16]),
+        seq: 9,
+    }
+}
+
+fn fork_request(label: &str) -> ForkRequestV1 {
+    ForkRequestV1 {
+        preview_id: Ulid::from(6_u128),
+        parent_cut: cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        label: label.to_owned(),
+        interventions: vec![intervention(1)],
+    }
+}
+
+fn member(condition: ConditionV1, value_micro: i64) -> EnsembleForkRequestV1 {
+    EnsembleForkRequestV1 {
+        label: "member".to_owned(),
+        condition,
+        interventions: vec![intervention(value_micro)],
+    }
+}
+
+fn ensemble_request() -> EnsembleRequestV1 {
+    EnsembleRequestV1 {
+        preview_id: Ulid::from(6_u128),
+        parent_cut: cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        forks: vec![
+            member(ConditionV1::Ordinary, 1),
+            member(ConditionV1::Adversarial, 2),
+        ],
+    }
+}
+
+fn requester(key: &str) -> RequesterV1 {
+    RequesterV1 {
+        principal_id: PRINCIPAL,
+        actor: Ulid::from(ACTOR),
+        pinned: PinnedAuthorityV1 {
+            principal_id: "principal-7".to_owned(),
+            capability: "fork.create".to_owned(),
+            consent_epoch: 42,
+            consent_decision_digest: DECISION,
+        },
+        consent_refs: ConsentRefsV1 {
+            room: Ulid::from(21_u128),
+            grant: Ulid::from(22_u128),
+        },
+        idempotency_key: key.as_bytes().to_vec(),
+    }
+}
+
+fn command_of(key: &str, request: CommitRequestV1) -> CommitCommandV1 {
+    CommitCommandV1 {
+        requester: requester(key),
+        request,
+        now: Instant::now(),
+    }
+}
+
+fn command(key: &str) -> CommitCommandV1 {
+    command_of(key, CommitRequestV1::Fork(fork_request("first")))
+}
+
+fn limits() -> CommitLimitsV1 {
+    CommitLimitsV1 {
+        max_roots: 64,
+        host_roots: vec![counterfactual_requests_timeline()],
+        actor_root_events: 10_000,
+        requests_events: 10_000,
+    }
+}
+
+struct Fixture {
+    host: ErasureExecutionHostV1,
+    quota: CounterfactualQuotaV1,
+    timelines: CounterfactualTimelinesV1,
+}
+
+impl Fixture {
+    fn over(host: ErasureExecutionHostV1, limits: QuotaLimitsV1) -> Self {
+        Self {
+            host,
+            quota: CounterfactualQuotaV1::new(limits),
+            timelines: CounterfactualTimelinesV1::default(),
+        }
+    }
+
+    fn new() -> Self {
+        Self::over(host(), QuotaLimitsV1::SERVED)
+    }
+
+    fn run(
+        &mut self,
+        inputs: &mut Inputs,
+        limits: &CommitLimitsV1,
+        command: &CommitCommandV1,
+    ) -> Result<CommittedClaimV1, CommitErrorV1> {
+        let mut state = CommitStateV1 {
+            quota: &mut self.quota,
+            timelines: &mut self.timelines,
+        };
+        commit_request(&mut self.host, inputs, &mut state, limits, command)
+    }
+
+    fn commit(&mut self, command: &CommitCommandV1) -> CommittedClaimV1 {
+        must(self.run(&mut inputs(), &limits(), command))
+    }
+
+    fn refused(&mut self, limits: &CommitLimitsV1, command: &CommitCommandV1) -> CommitErrorV1 {
+        must(
+            self.run(&mut inputs(), limits, command)
+                .err()
+                .ok_or("committed"),
+        )
+    }
+
+    fn claims(&mut self) -> Vec<Event> {
+        must(scan_requests(&mut self.host)).events
+    }
+
+    fn contents(&mut self) -> Vec<Event> {
+        must(actor_root(&mut self.host, Ulid::from(ACTOR))).events
+    }
+
+    fn counts(&mut self) -> (usize, usize) {
+        (self.claims().len(), self.contents().len())
+    }
+
+    fn opened(&mut self) -> bool {
+        must(scan_requests(&mut self.host)).recorded
+    }
+}
+
+fn expected_entity(tag: u8, key: &str) -> EntityId {
+    let material = [
+        &[tag][..],
+        &PRINCIPAL,
+        &Ulid::from(ACTOR).to_bytes(),
+        key.as_bytes(),
+    ]
+    .concat();
+    let derived = blake3::derive_key("PiglorOS Gateway CounterfactualRequest v1", &material);
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&derived[..16]);
+    EntityId::from_ulid(Ulid::from_bytes(bytes))
+}
+
+fn expected_plan(entity: EntityId, index: u8, value_micro: i64, request: [u8; 32]) -> [u8; 32] {
+    let requested = RequestedInterventionV1 {
+        effective_tick: 5,
+        ordinal: 0,
+        target_schema_id: 7,
+        target_entity_id: Ulid::from(9_u128).to_string(),
+        target_field: "price".to_owned(),
+        value_micro,
+        rationale: None,
+    };
+    let origin = InterventionOriginV1 {
+        request_entity: entity,
+        member: index,
+        principal_id: "principal-7".to_owned(),
+        capability: "fork.create".to_owned(),
+        consent_epoch: 42,
+        consent_decision_digest: DECISION,
+        consent_refs: [Ulid::from(21_u128), Ulid::from(22_u128)],
+    };
+    let interventions = must(derive_interventions_v1(&origin, &[requested]));
+    let values = [(interventions[0].value_digest, DECISION)];
+    let bindings = PlanBindingsV1 {
+        plan_id: plan_id(entity.inner(), index),
+        exogenous_descriptors: value_descriptors(&values, request),
+        ..admitted().bindings
+    };
+    let horizon = std::num::NonZeroU16::MIN.saturating_add(9);
+    must(derive_plan_v1(bindings, horizon, interventions)).plan_digest
+}
+
+fn expected_claim(
+    kind: CounterfactualKindV1,
+    members: u8,
+    content_event: EventId,
+) -> ClaimRecordV1 {
+    ClaimRecordV1 {
+        kind,
+        principal_id: Ulid::from_bytes(PRINCIPAL),
+        actor_entity_id: Ulid::from(ACTOR),
+        preview_id: Ulid::from(6_u128),
+        scenario_room: admitted().room,
+        parent_cut: cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        profile_digest: [0x44; 32],
+        trust_policy_digest: [0x45; 32],
+        consent_refs: requester("k").consent_refs,
+        member_count: members,
+        request_content_ref: EventRefV1 {
+            timeline_id: actor_results_root(Ulid::from(ACTOR)).inner(),
+            event_id: content_event.inner(),
+        },
+        mode_profile_digest: [0x4c; 32],
+    }
+}
+
+fn assert_appended(
+    fixture: &mut Fixture,
+    committed: &CommittedClaimV1,
+    entity: EntityId,
+) -> EventId {
+    let claims = fixture.claims();
+    let contents = fixture.contents();
+    assert_eq!((claims.len(), contents.len()), (1, 1));
+    assert_eq!(claims[0].id.inner(), committed.claim_event_id);
+    assert_eq!((claims[0].entity, contents[0].entity), (entity, entity));
+    assert_eq!(contents[0].event_type.as_str(), CONTENT_EVENT_TYPE);
+    assert_eq!(claims[0].causation_id, None);
+    assert_eq!(
+        claims[0].payload.as_slice(),
+        must(committed.claim.to_payload()).as_slice()
+    );
+    assert_eq!(
+        contents[0].payload.as_slice(),
+        must(committed.content.to_payload()).as_slice()
+    );
+    contents[0].id
+}
+
+fn assert_fork_commit(mut fixture: Fixture) {
+    let command = command("key");
+    let committed = fixture.commit(&command);
+    let entity = expected_entity(0x01, "key");
+    let content_id = assert_appended(&mut fixture, &committed, entity);
+    let request = fork_request("first");
+    let digest = must(request.request_digest());
+    let content = ForkContentV1 {
+        plan_digest: expected_plan(entity, 0, 1, digest),
+        request,
+        request_digest: digest,
+        consent_epoch: 42,
+        consent_decision_digest: DECISION,
+        replay_claim: RequestedClaimV1::StructuralOnly,
+    };
+    assert_eq!(committed.content, StoredContentV1::Fork(content));
+    assert_eq!(
+        committed.claim,
+        expected_claim(CounterfactualKindV1::Fork, 1, content_id)
+    );
+    assert!(!committed.retried);
+    let root = actor_results_root(Ulid::from(ACTOR));
+    assert!(fixture.timelines.contains(root));
+    let mut quota = CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED);
+    let principal = Ulid::from_bytes(PRINCIPAL);
+    quota.admit_claim(
+        committed.claim_event_id,
+        principal,
+        Ulid::from(ACTOR),
+        1,
+        command.now,
+    );
+    assert_eq!(fixture.quota, quota);
+}
+
+#[test]
+fn a_fork_commit_appends_the_content_and_then_the_claim() {
+    assert_fork_commit(Fixture::new());
+}
+
+#[test]
+fn a_fork_commit_over_sqlite_appends_the_same_records() {
+    let directory = must(tempfile::tempdir());
+    let path = directory.path().join("store.db").display().to_string();
+    let host = host_over(StoreConfig::Sqlite { path });
+    assert_fork_commit(Fixture::over(host, QuotaLimitsV1::SERVED));
+}
+
+#[test]
+fn an_ensemble_commit_plans_every_member_in_order() {
+    let mut fixture = Fixture::new();
+    let request = ensemble_request();
+    let command = command_of("key", CommitRequestV1::Ensemble(request.clone()));
+    let committed = fixture.commit(&command);
+    let entity = expected_entity(0x02, "key");
+    let content_id = assert_appended(&mut fixture, &committed, entity);
+    let digest = must(request.request_digest());
+    let plans = vec![
+        expected_plan(entity, 0, 1, digest),
+        expected_plan(entity, 1, 2, digest),
+    ];
+    let content = EnsembleContentV1 {
+        request,
+        request_digest: digest,
+        ensemble_plan_digest: ensemble_plan_digest(&[
+            (plans[0], ConditionV1::Ordinary),
+            (plans[1], ConditionV1::Adversarial),
+        ]),
+        plan_digests: plans,
+        consent_epoch: 42,
+        consent_decision_digest: DECISION,
+        replay_claim: RequestedClaimV1::StructuralOnly,
+    };
+    assert_eq!(committed.content, StoredContentV1::Ensemble(content));
+    assert_eq!(
+        committed.claim,
+        expected_claim(CounterfactualKindV1::Ensemble, 2, content_id)
+    );
+}
+
+#[test]
+fn an_exact_retry_answers_the_claim_without_admitting_again() {
+    let mut fixture = Fixture::new();
+    let command = command("key");
+    let first = fixture.commit(&command);
+    let mut unused = inputs_with(Err(CommitErrorV1::NotFound));
+    let retry = must(fixture.run(&mut unused, &limits(), &command));
+    let expected = CommittedClaimV1 {
+        retried: true,
+        ..first
+    };
+    assert_eq!(retry, expected);
+    assert_eq!(unused.calls, 0);
+    assert_eq!(fixture.counts(), (1, 1));
+}
+
+#[test]
+fn another_body_under_the_same_key_conflicts() {
+    let mut fixture = Fixture::new();
+    fixture.commit(&command("key"));
+    let other = command_of("key", CommitRequestV1::Fork(fork_request("second")));
+    assert_eq!(
+        fixture.refused(&limits(), &other),
+        CommitErrorV1::IdempotencyConflict
+    );
+    assert_eq!(fixture.counts(), (1, 1));
+}
+
+#[test]
+fn another_key_reuses_the_root_without_a_root_slot() {
+    let mut fixture = Fixture::new();
+    fixture.commit(&command("key"));
+    let full = CommitLimitsV1 {
+        max_roots: 0,
+        ..limits()
+    };
+    must(fixture.run(&mut inputs(), &full, &command("other")));
+    assert_eq!(fixture.counts(), (2, 2));
+}
+
+fn without_claim() -> Fixture {
+    let mut fixture = Fixture::new();
+    let no_claim_room = CommitLimitsV1 {
+        requests_events: 0,
+        ..limits()
+    };
+    assert_eq!(
+        fixture.refused(&no_claim_room, &command("key")),
+        CommitErrorV1::Internal
+    );
+    assert_eq!(fixture.counts(), (0, 1));
+    fixture
+}
+
+#[test]
+fn a_retry_after_a_lost_claim_reuses_the_content_event() {
+    let mut fixture = without_claim();
+    let content = fixture.contents()[0].id;
+    let committed = fixture.commit(&command("key"));
+    assert_eq!(
+        committed.claim.request_content_ref.event_id,
+        content.inner()
+    );
+    assert_eq!(fixture.counts(), (1, 1));
+}
+
+#[test]
+fn a_retry_that_builds_another_plan_appends_a_new_content_event() {
+    let mut fixture = without_claim();
+    let orphan = fixture.contents()[0].id;
+    let mut changed = admitted();
+    changed.bindings.budget_digest = [0x50; 32];
+    let committed = must(fixture.run(&mut inputs_with(Ok(changed)), &limits(), &command("key")));
+    let contents = fixture.contents();
+    assert_eq!(contents.len(), 2);
+    assert_ne!(contents[1].id, orphan);
+    assert_eq!(
+        committed.claim.request_content_ref.event_id,
+        contents[1].id.inner()
+    );
+}
+
+fn assert_nothing_opened(
+    mut fixture: Fixture,
+    inputs: &mut Inputs,
+    limits: &CommitLimitsV1,
+    expected: CommitErrorV1,
+) {
+    let answer = fixture.run(inputs, limits, &command("key"));
+    assert_eq!(answer, Err(expected));
+    assert!(!fixture.opened());
+    assert_eq!(fixture.contents(), Vec::new());
+    assert_eq!(fixture.timelines, CounterfactualTimelinesV1::default());
+}
+
+#[test]
+fn an_admission_refusal_opens_nothing() {
+    assert_nothing_opened(
+        Fixture::new(),
+        &mut inputs_with(Err(CommitErrorV1::Rejected)),
+        &limits(),
+        CommitErrorV1::Rejected,
+    );
+}
+
+#[test]
+fn a_room_that_forbids_set_opens_nothing() {
+    let mut forbidding = admitted();
+    forbidding.bindings.intervention_policy = 0;
+    assert_nothing_opened(
+        Fixture::new(),
+        &mut inputs_with(Ok(forbidding)),
+        &limits(),
+        CommitErrorV1::Derivation(DerivationErrorV1::SetNotPermitted),
+    );
+}
+
+#[test]
+fn schemas_that_miss_a_member_or_an_intervention_are_internal() {
+    for schema_ids in [Vec::new(), vec![Vec::new()]] {
+        let answer = AdmittedInputsV1 {
+            schema_ids,
+            ..admitted()
+        };
+        assert_nothing_opened(
+            Fixture::new(),
+            &mut inputs_with(Ok(answer)),
+            &limits(),
+            CommitErrorV1::Internal,
+        );
+    }
+}
+
+#[test]
+fn a_running_quota_refusal_opens_nothing() {
+    let none_running = QuotaLimitsV1 {
+        running: 0,
+        ..QuotaLimitsV1::SERVED
+    };
+    assert_nothing_opened(
+        Fixture::over(host(), none_running),
+        &mut inputs(),
+        &limits(),
+        CommitErrorV1::Quota(QuotaRefusalV1::Running),
+    );
+}
+
+#[test]
+fn an_absent_root_needs_a_root_slot() {
+    let full = CommitLimitsV1 {
+        max_roots: 0,
+        ..limits()
+    };
+    assert_nothing_opened(
+        Fixture::new(),
+        &mut inputs(),
+        &full,
+        CommitErrorV1::Quota(QuotaRefusalV1::RootTimelines),
+    );
+}
+
+#[test]
+fn the_actor_root_needs_room_for_the_content_and_every_result() {
+    let tight = CommitLimitsV1 {
+        actor_root_events: 1,
+        ..limits()
+    };
+    assert_nothing_opened(
+        Fixture::new(),
+        &mut inputs(),
+        &tight,
+        CommitErrorV1::Quota(QuotaRefusalV1::ActorRoot),
+    );
+}
+
+#[test]
+fn a_request_too_large_for_one_content_event_is_refused() {
+    let mut request = ensemble_request();
+    for fork in &mut request.forks {
+        fork.interventions = vec![intervention(1); 1_024];
+    }
+    request.forks = vec![request.forks[0].clone(); 16];
+    let command = command_of("key", CommitRequestV1::Ensemble(request));
+    assert_eq!(
+        Fixture::new().refused(&limits(), &command),
+        CommitErrorV1::Record(RecordErrorV1::TooLarge)
+    );
+}
+
+fn append_claim_event(fixture: &mut Fixture, payload: Vec<u8>) {
+    must(open_requests_timeline(&mut fixture.host));
+    must(append(
+        &mut fixture.host,
+        counterfactual_requests_timeline(),
+        (expected_entity(0x01, "key"), REQUEST_EVENT_TYPE, payload),
+        10,
+    ));
+}
+
+#[test]
+fn a_corrupt_claim_under_the_key_is_internal() {
+    let mut fixture = Fixture::new();
+    append_claim_event(&mut fixture, vec![0xff]);
+    assert_eq!(
+        fixture.refused(&limits(), &command("key")),
+        CommitErrorV1::Internal
+    );
+}
+
+#[test]
+fn a_claim_that_names_no_content_event_is_internal() {
+    let mut fixture = Fixture::new();
+    let claim = expected_claim(
+        CounterfactualKindV1::Fork,
+        1,
+        EventId::from_ulid(Ulid::from(1_u128)),
+    );
+    append_claim_event(&mut fixture, must(claim.to_payload()));
+    assert_eq!(
+        fixture.refused(&limits(), &command("key")),
+        CommitErrorV1::Internal
+    );
+}
+
+#[test]
+fn a_content_record_of_another_kind_is_corrupt() {
+    let mut fixture = Fixture::new();
+    let committed = fixture.commit(&command("key"));
+    let payload = must(committed.content.to_payload());
+    assert_eq!(
+        StoredContentV1::from_payload(CounterfactualKindV1::Ensemble, &payload),
+        Err(RecordErrorV1::Corrupt)
+    );
+    assert_eq!(
+        StoredContentV1::from_payload(CounterfactualKindV1::Fork, &payload),
+        Ok(committed.content)
+    );
+}
+
+#[test]
+fn a_frozen_timeline_reads_as_deleted() {
+    let frozen = ErasureHostErrorV1::AccessFrozen;
+    for error in [
+        RequestsErrorV1::Host(frozen),
+        RequestsErrorV1::Read(ConsentSnapshotReadErrorV1::Host(frozen)),
+        RequestsErrorV1::Read(ConsentSnapshotReadErrorV1::Read(frozen)),
+    ] {
+        assert_eq!(CommitErrorV1::from(error), CommitErrorV1::Deleted);
+    }
+}
+
+#[test]
+fn other_store_refusals_keep_their_cause() {
+    let failed = ErasureHostErrorV1::AdapterFailure;
+    assert_eq!(CommitErrorV1::from(failed), CommitErrorV1::Host(failed));
+    let quarantined = ConsentAuthorityErrorV1::Quarantined;
+    assert_eq!(
+        CommitErrorV1::from(ConsentSnapshotReadErrorV1::<ErasureHostErrorV1>::Authority(
+            quarantined
+        )),
+        CommitErrorV1::Authority(quarantined)
+    );
+    assert_eq!(
+        CommitErrorV1::from(RequestsErrorV1::Full),
+        CommitErrorV1::Internal
+    );
+}
+
+#[test]
+fn every_replay_claim_keeps_its_name_in_the_content() {
+    let claims = [
+        (ReplayClaimV1::Exact, RequestedClaimV1::Exact),
+        (
+            ReplayClaimV1::ExactAuthoritativeWithRedactedViews,
+            RequestedClaimV1::ExactAuthoritativeWithRedactedViews,
+        ),
+        (
+            ReplayClaimV1::StructuralOnly,
+            RequestedClaimV1::StructuralOnly,
+        ),
+        (
+            ReplayClaimV1::UnverifiableArtifactsMissing,
+            RequestedClaimV1::UnverifiableArtifactsMissing,
+        ),
+        (
+            ReplayClaimV1::IncompatibleProfile,
+            RequestedClaimV1::IncompatibleProfile,
+        ),
+    ];
+    let request = CommitRequestV1::Fork(fork_request("first"));
+    for (claim, expected) in claims {
+        assert_eq!(content_claim(&request, claim), expected);
+    }
+}
+
+fn content_claim(request: &CommitRequestV1, claim: ReplayClaimV1) -> RequestedClaimV1 {
+    let mut answer = admitted();
+    answer.bindings.replay_claim = claim;
+    let entity = expected_entity(0x01, "key");
+    let content = must(build_content(request, &requester("key"), &answer, entity));
+    let payload = must(content.to_payload());
+    must(ForkContentV1::from_payload(&payload)).replay_claim
+}
