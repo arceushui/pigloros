@@ -31,13 +31,14 @@ fn role_seven_preserves_existing_codes_and_keeps_unknown_codes_closed() -> TestR
         (5, KeyRoleV1::ConformanceEvaluatorSigning, true),
         (6, KeyRoleV1::ConformanceReportSigning, true),
         (7, KeyRoleV1::CommunityArtifactEncryption, false),
+        (8, KeyRoleV1::ConformanceHistorySigning, true),
     ] {
         assert_eq!(role.code(), code);
         assert_eq!(KeyRoleV1::from_code(code)?, role);
         assert_eq!(role.is_signing(), signing);
         assert_eq!(role.is_encryption(), !signing);
     }
-    for code in [8, 255] {
+    for code in [9, 255] {
         assert_eq!(KeyRoleV1::from_code(code), Err(Error::InvalidRoleCode));
     }
     Ok(())
