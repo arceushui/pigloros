@@ -1729,11 +1729,17 @@ fn cascade_registry(
     Ok(registry)
 }
 
+/// A store bound to `gate`, holding the seeded root.
+fn gated_root(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<(MemoryStore, TimelineId)> {
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::clone(gate))?;
+    let root = seeded_root(&mut store)?;
+    Ok((store, root))
+}
+
 fn cascade_history(names: &Arc<AtomicBool>, clock_reader: bool) -> TestResult<ParentHistory> {
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
-    let mut store = MemoryStore::new();
-    store.bind_erasure_gate(Arc::clone(&gate))?;
-    let root = seeded_root(&mut store)?;
+    let (mut store, root) = gated_root(&gate)?;
     let mut factual = cascade_registry(&gate, names, clock_reader)?;
     run_pass(&mut store, &mut factual, root)?;
     let cut = run_pass(&mut store, &mut factual, root)?;
@@ -1745,20 +1751,24 @@ fn cascade_history(names: &Arc<AtomicBool>, clock_reader: bool) -> TestResult<Pa
     })
 }
 
+/// The cascade registry restored at the cut, with the Fork it created there.
+fn cascade_runtime(
+    parent: &mut ParentHistory,
+    names: &Arc<AtomicBool>,
+    clock_reader: bool,
+) -> TestResult<(PluginRegistry, TimelineId)> {
+    let mut runtime = cascade_registry(&parent.gate, names, clock_reader)?;
+    let (root, through) = (parent.root, parent.cut.last_seq);
+    restore(&parent.store, &mut runtime, root, through)?;
+    let fork = runtime.fork_restored_timeline(&mut parent.store, root, through, "fork")?;
+    Ok((runtime, fork.id()))
+}
+
 fn cascade_lab(clock_reader: bool) -> TestResult<(Inputs, Lab)> {
     let names = Arc::new(AtomicBool::new(true));
     let mut parent = cascade_history(&names, clock_reader)?;
     let inputs = plan_for(parent.root, parent.cut, 0, UnknownEdgePolicyV1::Reject)?;
-    let mut runtime = cascade_registry(&parent.gate, &names, clock_reader)?;
-    restore(
-        &parent.store,
-        &mut runtime,
-        parent.root,
-        parent.cut.last_seq,
-    )?;
-    let fork = runtime
-        .fork_restored_timeline(&mut parent.store, parent.root, parent.cut.last_seq, "fork")?
-        .id();
+    let (runtime, fork) = cascade_runtime(&mut parent, &names, clock_reader)?;
     let lab = lab_over(parent.store, runtime, fork)?;
     Ok((inputs, lab))
 }

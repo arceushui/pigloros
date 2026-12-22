@@ -6398,10 +6398,16 @@ fn assert_fresh_window<B: Backend>(setup: &Setup<B>, log: &EchoLog, before: u64)
     Ok(())
 }
 
-fn a_new_generation_starts_with_an_empty_window<B: RecordingBackend>() -> TestResult {
+/// An echo generation with one Tick committed after its admitted one.
+fn echo_after_one_tick<B: RecordingBackend>() -> TestResult<(PluginRegistry, EchoLog, Setup<B>)> {
     let (mut registry, log) = echo_registry(false, EchoCause::Absent)?;
     let mut setup = echo_setup::<B>(&mut registry)?;
     echo_step(&mut setup, &mut registry, NonZeroU64::MIN)?;
+    Ok((registry, log, setup))
+}
+
+fn a_new_generation_starts_with_an_empty_window<B: RecordingBackend>() -> TestResult {
+    let (mut registry, log, mut setup) = echo_after_one_tick::<B>()?;
     let before = head(&setup)?;
     log.lock().unwrap_or_else(PoisonError::into_inner).clear();
     admit_echo_again(&mut setup, &mut registry)?;
