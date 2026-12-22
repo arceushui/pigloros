@@ -15,6 +15,9 @@ sqlite = ["dep:rusqlite"]
 test-support = ["sqlite", "pos-core/test-support"]
 
 [dependencies]
+# The consent lease generation constructor: the Gateway consent lease is its one
+# caller (scripts/check_consent_lease_generation.py).
+pos-consent-lease-generation = { path = "../pos-consent-lease-generation" }
 # The Memory and SQLite counterfactual adapters mint ADR-064 commit evidence;
 # scripts/check_counterfactual_adapter_seal.py allows only this crate to enable
 # `counterfactual-adapter`.
@@ -22,7 +25,6 @@ test-support = ["sqlite", "pos-core/test-support"]
 # composition root installs it with a `&'static` seal (#1374), and
 # scripts/check_authority_trust_root_seal.py refuses this crate enabling the
 # feature outside `[dev-dependencies]`.
-pos-consent-lease-generation = { path = "../pos-consent-lease-generation" }
 pos-core = { path = "../pos-core", features = ["counterfactual-adapter"] }
 pos-crypto = { path = "../pos-crypto" }
 ciborium = { workspace = true }
