@@ -31,6 +31,7 @@ use crate::{
     local_fork_classifier_profile::ForkClassifierProfileV1,
     local_fork_coordinator::{
         open_fork_admission_session, reconcile_startup, LocalForkAdmissionCoordinatorV1,
+        SharedCounterfactualTimelinesV1,
     },
     local_fork_listener::bind_pathname_listener,
     mode_profile::{
@@ -376,6 +377,8 @@ fn open_with_credentials(
         Box::new(submitter),
         mode.stale_signal(),
         gateway.host_timelines(),
+        // Empty until the startup rebuild and the worker fill it.
+        SharedCounterfactualTimelinesV1::default(),
     );
     Ok((gateway, coordinator))
 }
