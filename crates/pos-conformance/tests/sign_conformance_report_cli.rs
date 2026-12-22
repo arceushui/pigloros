@@ -3,11 +3,11 @@
 
 pub mod support;
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::{
-    conformance_revoked_key_id_v1, draft_trust_policy_snapshot_bytes_v1,
+    conformance_revoked_key_id_v1, draft_trust_policy_snapshot_bytes_v1, ConformanceKeyRefusalV1,
     ConformanceRevocationKindV1, ConformanceTrustAdmissionV1, ConformanceTrustAnchorV1,
-    ConformanceTrustRoleV1, TrustPolicyRootV1, TrustPolicySnapshotV1,
+    ConformanceTrustRoleV1, MinimumArtifactVersionV1, TrustPolicyRootV1, TrustPolicySnapshotV1,
 };
 use pos_conformance::{MAX_REPORT_ATTESTATION_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1};
 use pos_core::KeyRoleV1;
@@ -688,6 +688,18 @@ fn with_value(arguments: &[String], name: &str, value: &OsStr) -> Vec<std::ffi::
         value.clone_into(&mut changed[at + 1]);
     }
     changed
+}
+
+/// `arguments` with the value of the flag `name` replaced.
+fn with_value_os(
+    mut arguments: Vec<std::ffi::OsString>,
+    name: &str,
+    value: &str,
+) -> Vec<std::ffi::OsString> {
+    if let Some(at) = arguments.iter().position(|argument| argument == name) {
+        arguments[at + 1] = value.into();
+    }
+    arguments
 }
 
 fn cannot_read(run: &Run) {
@@ -1586,7 +1598,7 @@ fn a_later_trust_snapshot_links_the_previous_one_and_keeps_its_revocations() -> 
     refused(
         &run(&second)?,
         2,
-        "usage: --previous is required exactly once\n",
+        "usage: --previous may be given only once\n",
     );
     Ok(())
 }
@@ -1638,13 +1650,13 @@ fn a_trust_snapshot_that_does_not_follow_is_refused() -> TestResult {
             &after_first,
             "--previous",
             edited.as_str(),
-            "refused: the previous record is not signed by its operator root\n",
+            "refused: the previous record is not signed by the expected operator key\n",
         ),
         (
             &after_first,
             "--previous",
             draft.as_str(),
-            "refused: the previous record is not signed by its operator root\n",
+            "refused: the previous record is not signed by the expected operator key\n",
         ),
         (
             &arguments,
@@ -1690,7 +1702,7 @@ fn a_trust_snapshot_needs_every_flag_and_valid_values() -> TestResult {
     refused(
         &run(&with_value(&arguments, "--epoch", OsStr::new("one")))?,
         2,
-        "usage: --epoch is not a number\n",
+        "usage: --epoch is not a positive number\n",
     );
     for flag in ["--epoch", "--policy-id", "--valid-through"] {
         refused(
@@ -1708,37 +1720,6 @@ fn a_trust_snapshot_needs_every_flag_and_valid_values() -> TestResult {
         2,
         "usage: --valid-through is not YYYY-MM-DDTHH:MM:SSZ\n",
     );
-    let bare = hex(&[1; 32]);
-    let upper = format!("ckr1-{}", hex(&[0xab; 32]).to_uppercase());
-    for id in [bare.as_str(), "ckr1-short", upper.as_str()] {
-        refused(
-            &run(&followed_by(arguments.clone(), &[("--revoked-key-id", id)]))?,
-            2,
-            "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits\n",
-        );
-    }
-    let twice = [("--previous", "a"), ("--previous", "b")];
-    let mut duplicated = followed_by(arguments.clone(), &twice);
-    let at = duplicated
-        .iter()
-        .position(|argument| argument == "--operator-key")
-        .ok_or("no operator flag")?;
-    duplicated[at + 1] = files.file("missing");
-    refused(
-        &run(&duplicated)?,
-        2,
-        "usage: --previous is required exactly once\n",
-    );
-    let revoking = followed_by(arguments.clone(), &[("--revoked-key-id", "key")]);
-    refused(
-        &run(&with_value(
-            &revoking,
-            "--revoked-key-id",
-            OsStr::from_bytes(&[0xff]),
-        ))?,
-        2,
-        "usage: --revoked-key-id is not UTF-8\n",
-    );
     refused(
         &run(&followed_by(
             arguments.clone(),
@@ -1754,5 +1735,372 @@ fn a_trust_snapshot_needs_every_flag_and_valid_values() -> TestResult {
         "usage: --operator-key is not 64 lowercase hex digits with an optional final line feed\n",
     );
     assert!(!files.sandbox.path("out").exists());
+    Ok(())
+}
+
+#[test]
+fn a_trust_snapshot_takes_a_revoked_key_id_in_its_revoking_form_only() -> TestResult {
+    use std::os::unix::ffi::OsStrExt as _;
+    let files = Files::new()?;
+    let arguments = files.snapshot_arguments("out");
+    let bare = hex(&[1; 32]);
+    let upper = format!("ckr1-{}", hex(&[0xab; 32]).to_uppercase());
+    for id in [bare.as_str(), "ckr1-short", upper.as_str()] {
+        refused(
+            &run(&followed_by(arguments.clone(), &[("--revoked-key-id", id)]))?,
+            2,
+            "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits\n",
+        );
+    }
+    let revoking = followed_by(arguments.clone(), &[("--revoked-key-id", "key")]);
+    refused(
+        &run(&with_value(
+            &revoking,
+            "--revoked-key-id",
+            OsStr::from_bytes(&[0xff]),
+        ))?,
+        2,
+        "usage: --revoked-key-id is not UTF-8\n",
+    );
+    refused(
+        &run(&followed_by(
+            arguments,
+            &[("--revoked-key-id", &format!("pkr1-{}", hex(&[1; 32])))],
+        ))?,
+        2,
+        "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits\n",
+    );
+    assert!(!files.sandbox.path("out").exists());
+    Ok(())
+}
+
+#[test]
+fn a_trust_snapshot_takes_each_optional_flag_once_and_a_plain_epoch() -> TestResult {
+    let files = Files::new()?;
+    let arguments = files.snapshot_arguments("out");
+    let twice = [("--previous", "a"), ("--previous", "b")];
+    let mut duplicated = followed_by(arguments.clone(), &twice);
+    let at = duplicated
+        .iter()
+        .position(|argument| argument == "--operator-key")
+        .ok_or("no operator flag")?;
+    duplicated[at + 1] = files.file("missing");
+    refused(
+        &run(&duplicated)?,
+        2,
+        "usage: --previous may be given only once\n",
+    );
+    let public = public_hex(15);
+    let off_curve = hex(&[2; 32]);
+    for (extra, stderr) in [
+        (
+            vec![
+                ("--previous", "a"),
+                ("--previous-operator-key", public.as_str()),
+                ("--previous-operator-key", public.as_str()),
+            ],
+            "usage: --previous-operator-key may be given only once\n",
+        ),
+        (
+            vec![("--previous-operator-key", public.as_str())],
+            "usage: --previous-operator-key needs --previous\n",
+        ),
+        (
+            vec![("--previous", "a"), ("--previous-operator-key", "zz")],
+            "usage: --previous-operator-key is not 64 lowercase hex digits\n",
+        ),
+        (
+            vec![
+                ("--previous", "a"),
+                ("--previous-operator-key", off_curve.as_str()),
+            ],
+            "usage: --previous-operator-key is not an Ed25519 public key\n",
+        ),
+        (
+            vec![("--policy-id", "other")],
+            "usage: --policy-id is required exactly once\n",
+        ),
+        (
+            vec![("--epoch", "1")],
+            "usage: --epoch is required exactly once\n",
+        ),
+    ] {
+        refused(&run(&followed_by(arguments.clone(), &extra))?, 2, stderr);
+    }
+    for epoch in ["0", "+1", "01", "-1", "18446744073709551616", ""] {
+        refused(
+            &run(&with_value(&arguments, "--epoch", OsStr::new(epoch)))?,
+            2,
+            "usage: --epoch is not a positive number\n",
+        );
+    }
+    assert!(!files.sandbox.path("out").exists());
+    Ok(())
+}
+
+/// Write `name` as the snapshot `from` after `edit`, signed again with the operator seed.
+fn resigned(
+    files: &Files,
+    from: &str,
+    name: &str,
+    edit: impl FnOnce(&mut TrustPolicySnapshotV1),
+) -> TestResult<String> {
+    let mut snapshot = signed_snapshot(files, from)?;
+    edit(&mut snapshot);
+    let message = snapshot.operator_signature_message_v1()?;
+    snapshot.operator_signature = SigningKey::from_bytes(&[15; 32]).sign(&message).to_bytes();
+    fs::write(files.sandbox.path(name), snapshot.to_canonical_cbor()?)?;
+    Ok(files.file(name))
+}
+
+/// The arguments of the epoch 2 snapshot `out` after `previous`.
+fn successor_arguments(files: &Files, previous: &str, out: &str) -> Vec<std::ffi::OsString> {
+    let arguments = followed_by(files.snapshot_arguments(out), &[("--previous", previous)]);
+    with_value(&arguments, "--epoch", OsStr::new("2"))
+}
+
+#[test]
+fn a_key_id_revoked_by_the_snapshot_is_refused_as_revoked() -> TestResult {
+    let files = Files::new()?;
+    let report = SigningKey::from_bytes(&[7; 32]).verifying_key();
+    let revoked = conformance_revoked_key_id_v1(&key_id_v1(&report));
+    let arguments = followed_by(
+        files.snapshot_arguments("made.tps1"),
+        &[("--revoked-key-id", &revoked)],
+    );
+    assert_eq!(run(&arguments)?.code, Some(0));
+    let arguments = with_value(
+        &files.standard_policy_arguments("policy.ctp1"),
+        "--snapshot",
+        OsStr::new(&files.file("made.tps1")),
+    );
+    assert_eq!(run(&arguments)?.code, Some(0));
+    let policy = files.written("policy.ctp1")?;
+    let snapshot = files.written("made.tps1")?;
+    let trust = ConformanceTrustAdmissionV1::from_chain_v1(
+        &[&policy],
+        &snapshot,
+        &[],
+        &SigningKey::from_bytes(&[15; 32]).verifying_key().to_bytes(),
+        ConformanceTrustAnchorV1 {
+            epoch: 1,
+            policy_digest: *blake3::hash(&policy).as_bytes(),
+        },
+        0,
+    )?;
+    assert_eq!(
+        trust.admit_key_at(
+            blake3::hash(&policy).as_bytes(),
+            ConformanceTrustRoleV1::ReportSigning,
+            &key_id_v1(&report),
+        ),
+        Err(ConformanceKeyRefusalV1::Revoked)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_successor_keeps_the_minimum_versions_of_the_previous_record() -> TestResult {
+    let files = Files::new()?;
+    assert_eq!(run(&files.snapshot_arguments("first.tps1"))?.code, Some(0));
+    let versions = vec![MinimumArtifactVersionV1 {
+        artifact_kind: "kept-kind".to_owned(),
+        semantic_version: "9.0.0".to_owned(),
+    }];
+    let previous = resigned(&files, "first.tps1", "raised.tps1", |snapshot| {
+        snapshot.minimum_versions.clone_from(&versions);
+    })?;
+    assert_eq!(
+        run(&successor_arguments(&files, &previous, "second.tps1"))?.code,
+        Some(0)
+    );
+    assert_eq!(
+        signed_snapshot(&files, "second.tps1")?.minimum_versions,
+        versions
+    );
+    Ok(())
+}
+
+#[test]
+fn an_operator_key_change_needs_the_previous_operator_key() -> TestResult {
+    let files = Files::new()?;
+    assert_eq!(run(&files.snapshot_arguments("first.tps1"))?.code, Some(0));
+    let previous = files.file("first.tps1");
+    let mut arguments = with_value_os(
+        successor_arguments(&files, &previous, "second.tps1"),
+        "--operator-key",
+        &files.file("seed8"),
+    );
+    refused(
+        &run(&arguments)?,
+        1,
+        "refused: the previous record is not signed by the expected operator key\n",
+    );
+    arguments.extend([
+        "--previous-operator-key".into(),
+        std::ffi::OsString::from(public_hex(15)),
+    ]);
+    assert_eq!(run(&arguments)?.code, Some(0));
+    let snapshot = TrustPolicySnapshotV1::from_canonical_cbor(&files.written("second.tps1")?)?;
+    let operator = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+    snapshot.verify_operator_signature_v1(&operator, "deployment-operator")?;
+    assert_eq!(snapshot.trust_roots[0].public_key, operator);
+    Ok(())
+}
+
+#[test]
+fn a_previous_record_with_other_roots_or_no_consistent_predecessor_is_refused() -> TestResult {
+    let files = Files::new()?;
+    assert_eq!(run(&files.snapshot_arguments("first.tps1"))?.code, Some(0));
+    let extra = resigned(&files, "first.tps1", "extra.tps1", |snapshot| {
+        let mut root = snapshot.trust_roots[0].clone();
+        root.key_id = "plugin-root".to_owned();
+        root.public_key = [1; 32];
+        snapshot.trust_roots.push(root);
+    })?;
+    let linked_first = resigned(&files, "first.tps1", "linked.tps1", |snapshot| {
+        snapshot.previous_snapshot_digest = Some([1; 32]);
+    })?;
+    let unlinked_later = resigned(&files, "first.tps1", "unlinked.tps1", |snapshot| {
+        snapshot.epoch = 2;
+    })?;
+    let roots = "refused: the previous record has other trust roots than its operator key\n";
+    let link = "refused: the epoch of the previous record and its predecessor disagree\n";
+    for (previous, stderr) in [(extra, roots), (linked_first, link), (unlinked_later, link)] {
+        let arguments = successor_arguments(&files, &previous, "out");
+        refused(&run(&arguments)?, 1, stderr);
+    }
+
+    let last = resigned(&files, "first.tps1", "last.tps1", |snapshot| {
+        snapshot.epoch = u64::MAX;
+        snapshot.previous_snapshot_digest = Some([1; 32]);
+    })?;
+    let arguments = successor_arguments(&files, &last, "out");
+    refused(
+        &run(&with_value_os(arguments, "--epoch", &u64::MAX.to_string()))?,
+        1,
+        "refused: the epoch is not after that of the previous record\n",
+    );
+    let oversized = files.file("oversized.tps1");
+    fs::write(&oversized, vec![0; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 + 1])?;
+    refused(
+        &run(&successor_arguments(&files, &oversized, "out"))?,
+        1,
+        &format!(
+            "refused: {oversized} is larger than {MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1} bytes\n"
+        ),
+    );
+    assert!(!files.sandbox.path("out").exists());
+    Ok(())
+}
+
+#[test]
+fn a_successor_cannot_hold_more_revocations_than_a_record_may() -> TestResult {
+    let files = Files::new()?;
+    assert_eq!(run(&files.snapshot_arguments("first.tps1"))?.code, Some(0));
+    let full = resigned(&files, "first.tps1", "full.tps1", |snapshot| {
+        snapshot.revoked_artifact_digests = (0..4096_u16)
+            .map(|index| {
+                let mut digest = [0; 32];
+                digest[..2].copy_from_slice(&index.to_be_bytes());
+                digest
+            })
+            .collect();
+    })?;
+    assert_eq!(
+        run(&successor_arguments(&files, &full, "same.tps1"))?.code,
+        Some(0)
+    );
+    let mut arguments = successor_arguments(&files, &full, "out");
+    arguments.extend([
+        "--revoked-artifact".into(),
+        std::ffi::OsString::from(hex(&[0xff; 32])),
+    ]);
+    refused(
+        &run(&arguments)?,
+        1,
+        "refused: TPS1 trust-policy snapshot field is out of bounds\n",
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unusable_destination_takes_no_key_or_snapshot() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let files = Files::new()?;
+    std::os::unix::fs::symlink("nowhere", files.sandbox.path("dangling"))?;
+    let readonly = files.sandbox.path("readonly");
+    let unreadable = files.sandbox.path("unreadable");
+    for (directory, mode) in [(&readonly, 0o555), (&unreadable, 0o333)] {
+        fs::create_dir(directory)?;
+        fs::set_permissions(directory, fs::Permissions::from_mode(mode))?;
+    }
+    for out in [
+        files.file("dangling"),
+        files.file("slash/"),
+        String::new(),
+        files.file("readonly/out"),
+        files.file("unreadable/out"),
+    ] {
+        let snapshot = with_value(&files.snapshot_arguments("out"), "--out", OsStr::new(&out));
+        let key = strings(&["generate-key", "--out", &out]);
+        for result in [run(&snapshot)?, run(&key)?] {
+            assert_eq!(result.code, Some(1), "{out}");
+            assert!(
+                result
+                    .stderr
+                    .starts_with(&format!("refused: cannot write {out}: ")),
+                "{}",
+                result.stderr
+            );
+            if out.is_empty() {
+                assert_eq!(result.stderr, "refused: cannot write : it names no file\n");
+            }
+        }
+    }
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(fs::read_dir(&unreadable)?.count(), 0);
+    assert_eq!(fs::read_dir(&readonly)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_key_is_private_under_a_permissive_umask_and_may_be_named_relatively() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let files = Files::new()?;
+    let output = Command::new("sh")
+        .args(["-c", "umask 000 && exec \"$0\" generate-key --out key.seed"])
+        .arg(env!("CARGO_BIN_EXE_sign-conformance-report"))
+        .current_dir(&files.sandbox.root)
+        .output()?;
+    assert_eq!(output.status.code(), Some(0));
+    let mode = fs::metadata(files.sandbox.path("key.seed"))?
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    Ok(())
+}
+
+#[test]
+fn a_key_that_would_not_be_readable_by_its_owner_is_not_written() -> TestResult {
+    let files = Files::new()?;
+    let out = files.file("key.seed");
+    let output = Command::new("sh")
+        .args(["-c", "umask 277 && exec \"$0\" generate-key --out \"$1\""])
+        .args([env!("CARGO_BIN_EXE_sign-conformance-report"), out.as_str()])
+        .output()?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stderr)?,
+        format!(
+            "refused: cannot write {out}: it cannot be made readable and writable by its owner alone\n"
+        )
+    );
+    assert!(!files.sandbox.path("key.seed").exists());
+    let leftovers = fs::read_dir(&files.sandbox.root)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftovers, 0);
     Ok(())
 }
