@@ -690,7 +690,7 @@ fn a_branch_is_bounded_by_the_longest_key_of_the_trie() -> TestResult {
 }
 
 #[test]
-fn a_node_reached_at_another_depth_is_refused() -> TestResult {
+fn a_node_reached_by_another_path_is_refused() -> TestResult {
     let mut first = key(1, 34, 1);
     first[1] = 0;
     let mut second = key(1, 34, 2);
@@ -699,6 +699,11 @@ fn a_node_reached_at_another_depth_is_refused() -> TestResult {
     let pair = vec![leaf(1, &first, 1), leaf(2, &second, 1)];
     let below = node(&mut store, 2, pair)?;
     let root = node(&mut store, 0, vec![branch(1, below)])?;
+    assert_eq!(walk(&trie(&store), root), Err(Error::NodeInvalid));
+
+    // The depth is right, but the leaves start with another second byte.
+    let middle = node(&mut store, 1, vec![branch(3, below)])?;
+    let root = node(&mut store, 0, vec![branch(1, middle)])?;
     assert_eq!(walk(&trie(&store), root), Err(Error::NodeInvalid));
     Ok(())
 }
