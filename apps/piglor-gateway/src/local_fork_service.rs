@@ -1728,39 +1728,58 @@ pub mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn listener_refuses_a_granted_actors_results_root_as_a_fork_parent() -> TestResult {
+    fn world_with_results_roots(roots: [TimelineId; 2]) -> TestResult<World> {
         let (world, _) = provisioned_world(&[])?;
-        let granted = actor_results_root(fork_test_actor().inner());
-        let ungranted = actor_results_root(ulid::Ulid::from_bytes([9; 16]));
-        let mut host = crate::startup::open_recovered_erasure_host(
+        create_results_roots(&world, roots)?;
+        Ok(world)
+    }
+
+    fn open_closed_host(world: &World) -> TestResult<ErasureExecutionHostV1> {
+        Ok(crate::startup::open_recovered_erasure_host(
             pos_store::StoreConfig::Sqlite {
                 path: world.path()?.to_owned(),
             },
             crate::startup::GatewayHostStoreV1::Standard,
             &ErasureCoordinatorCompositionV1::closed(),
-        )?;
-        for root in [granted, ungranted] {
+        )?)
+    }
+
+    fn create_results_roots(world: &World, roots: [TimelineId; 2]) -> TestResult {
+        let mut host = open_closed_host(world)?;
+        for root in roots {
             host.command_sender()?
                 .open_root_timeline(root, "counterfactual-results")?;
         }
-        drop(host);
-        let (gateway, listener) = start(&world, &ErasureCoordinatorCompositionV1::closed())?;
+        Ok(())
+    }
+
+    /// Bind, then ask to Fork each parent in turn and return both responses.
+    fn bind_and_fork(world: &World, parents: [TimelineId; 2]) -> TestResult<[Vec<u8>; 2]> {
         assert_eq!(
             &request(&world.socket, &bind_payload(50), false)?[..10],
             &BIND_OK
         );
-        let refused = request(&world.socket, &fork_payload(51, granted)?, false)?;
+        let first = request(&world.socket, &fork_payload(51, parents[0])?, false)?;
+        let second = request(&world.socket, &fork_payload(52, parents[1])?, false)?;
+        Ok([first, second])
+    }
+
+    #[tokio::test]
+    async fn listener_refuses_a_granted_actors_results_root_as_a_fork_parent() -> TestResult {
+        let granted = actor_results_root(fork_test_actor().inner());
+        let ungranted = actor_results_root(ulid::Ulid::from_bytes([9; 16]));
+        let world = world_with_results_roots([granted, ungranted])?;
+        let (gateway, listener) = start(&world, &ErasureCoordinatorCompositionV1::closed())?;
+        let [refused, admitted] = bind_and_fork(&world, [granted, ungranted])?;
         assert_eq!(refused, rejected(4));
-        let admitted = request(&world.socket, &fork_payload(52, ungranted)?, false)?;
         assert_ne!(fork_result(&admitted)?.0, ungranted);
         stop(&world, gateway, listener).await?;
         Ok(())
     }
 
-    #[test]
-    fn every_granted_actors_results_root_is_seeded() -> TestResult {
-        let actors = [fork_test_actor(), pos_core::EntityId::new()];
+    fn provisioned_actors_store(
+        actors: [pos_core::EntityId; 2],
+    ) -> TestResult<pos_store::memory::MemoryStore> {
         let mut store = pos_store::memory::MemoryStore::new();
         crate::local_principal::provision_local_principal(
             &mut store,
@@ -1770,6 +1789,13 @@ pub mod tests {
                 [crate::GatewayOperationV1::READ_EVENTS],
             )?,
         )?;
+        Ok(store)
+    }
+
+    #[test]
+    fn every_granted_actors_results_root_is_seeded() -> TestResult {
+        let actors = [fork_test_actor(), pos_core::EntityId::new()];
+        let store = provisioned_actors_store(actors)?;
         let authorization = crate::local_principal::load_local_principal(&store)?;
         let seeded = seeded_counterfactual_timelines(authorization.as_ref());
         let mut expected = CounterfactualTimelinesV1::default();

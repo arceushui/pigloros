@@ -2020,6 +2020,50 @@ mod tests {
         Ok(())
     }
 
+    /// Create each Timeline and expect a Fork of it to be held.
+    #[cfg(target_os = "linux")]
+    fn create_fork_parents(fixture: &mut Fixture, parents: [TimelineId; 2]) -> TestResult {
+        for (operation, parent) in (111..).zip(parents) {
+            lock(&fixture.store).create_timeline_with_meta(pos_core::TimelineMeta {
+                id: parent,
+                mode: pos_core::TimelineMode::Live,
+                name: Some("counterfactual Timeline".to_owned()),
+                owner: None,
+                fork_point: None,
+            })?;
+            let request = shaped_fork_request(operation, parent, (40, 0, false));
+            assert_eq!(response_code(&fixture.submit(request, operation)?), 6);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn record_counterfactual_parents(
+        fixture: &Fixture,
+        actor: ulid::Ulid,
+        member: TimelineId,
+    ) -> TestResult {
+        let mut set = fixture
+            .counterfactual
+            .write()
+            .map_err(|_| io::Error::other("counterfactual set poisoned"))?;
+        set.insert_actor(actor);
+        set.insert_member(ulid::Ulid::from_bytes([8; 16]), 0, member);
+        drop(set);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_fork_parents_absent(fixture: &mut Fixture, parents: [TimelineId; 2]) -> TestResult {
+        for (operation, parent) in (113..).zip(parents) {
+            let request = shaped_fork_request(operation, parent, (40, 0, false));
+            let refused = fixture.submit(request, operation)?;
+            assert_eq!(response_code(&refused), 4);
+            assert!(refused.claim.is_none());
+        }
+        Ok(())
+    }
+
     /// A results root or member Timeline is a Fork parent only until the
     /// shared set records it, and is then answered like an absent parent.
     #[test]
@@ -2030,33 +2074,9 @@ mod tests {
         let actor = ulid::Ulid::from_bytes([7; 16]);
         let member = TimelineId::new();
         let parents = [actor_results_root(actor), member];
-        let shape = (40, 0, false);
-        for (operation, parent) in (111..).zip(parents) {
-            lock(&fixture.store).create_timeline_with_meta(pos_core::TimelineMeta {
-                id: parent,
-                mode: pos_core::TimelineMode::Live,
-                name: Some("counterfactual Timeline".to_owned()),
-                owner: None,
-                fork_point: None,
-            })?;
-            let request = shaped_fork_request(operation, parent, shape);
-            assert_eq!(response_code(&fixture.submit(request, operation)?), 6);
-        }
-        {
-            let mut set = fixture
-                .counterfactual
-                .write()
-                .map_err(|_| io::Error::other("counterfactual set poisoned"))?;
-            set.insert_actor(actor);
-            set.insert_member(ulid::Ulid::from_bytes([8; 16]), 0, member);
-        }
-        for (operation, parent) in (113..).zip(parents) {
-            let request = shaped_fork_request(operation, parent, shape);
-            let refused = fixture.submit(request, operation)?;
-            assert_eq!(response_code(&refused), 4);
-            assert!(refused.claim.is_none());
-        }
-        Ok(())
+        create_fork_parents(&mut fixture, parents)?;
+        record_counterfactual_parents(&fixture, actor, member)?;
+        assert_fork_parents_absent(&mut fixture, parents)
     }
 
     /// A set whose writer panicked refuses every parent.
