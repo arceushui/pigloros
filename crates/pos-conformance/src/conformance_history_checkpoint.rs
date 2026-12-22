@@ -413,6 +413,9 @@ fn link(
 /// of its current policy, and the CTP1 policy the checkpoint names must be on its chain. Writer
 /// mode skips only the reader's two checks of the checkpoint's own window.
 ///
+/// The record is decoded before the signature is checked, so a malformed record is `Record`
+/// whoever signed it.
+///
 /// # Errors
 /// Returns the closed [`ConformanceHistoryCheckpointErrorV1`] of the first failing check.
 pub fn verify_history_checkpoint_v1(

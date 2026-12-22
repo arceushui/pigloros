@@ -893,5 +893,9 @@ fn an_expired_snapshot_refuses_under_a_longer_policy() -> TestResult {
         refusal(outcome)?,
         Error::SignerNotAdmitted(Refusal::SnapshotStale)
     );
+    assert_eq!(
+        refusal(sign(&trust, end, request(genesis()))?)?,
+        Error::SignerNotAdmitted(Refusal::SnapshotStale)
+    );
     Ok(())
 }

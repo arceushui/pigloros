@@ -411,7 +411,7 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
     }
 
     /// The CTP1 policy of a standing chain whose exact bytes have the BLAKE3 digest
-    /// `policy_digest`.
+    /// `policy_digest`. Standing is that of the load second; see [`Self::check_standing_at`].
     #[must_use]
     pub fn policy_at(&self, policy_digest: &[u8; 32]) -> Option<&ConformanceTrustPolicyV1> {
         self.standing.ok()?;
