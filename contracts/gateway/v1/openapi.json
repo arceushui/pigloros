@@ -3229,7 +3229,7 @@
             }
           },
           "409": {
-            "description": "`idempotency-conflict` (the key was used for another request) or `incompatible-profile` (`replay-v1`, a `live-*` profile, a profile outside the mode's servable set, or no installed EPF1).",
+            "description": "`idempotency-conflict` (the key was used for another request) or `incompatible-profile` (`replay-v1`, a `live-*` profile, any profile but the mode's `deterministic-*` or recording profile, or one that is not installed).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3370,7 +3370,7 @@
         "tags": [
           "ensemble"
         ],
-        "description": "Draft: Admit an ordered ensemble of Forks including an explicitly labelled adversarial condition under the `ensemble.create` grant. Admission follows the order of `createFork`; one `EnsemblePlan` digest binds the ordered Fork plans and conditions, and every Fork shares the parent cut, profile and horizon. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Draft: Admit an ordered ensemble of Forks including an explicitly labelled adversarial condition under the `ensemble.create` grant. Admission follows the order of `createFork`; one `EnsemblePlan` digest binds the ordered Fork plans and conditions, and every Fork shares the parent cut, profile and horizon. A condition that the Gateway cannot run yet (see `CreateEnsembleRequest`) is `422` right after decode, before the authority decision and the claim. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -3475,7 +3475,7 @@
             }
           },
           "409": {
-            "description": "`idempotency-conflict` (the key was used for another request) or `incompatible-profile` (`replay-v1`, a `live-*` profile, a profile outside the mode's servable set, or no installed EPF1).",
+            "description": "`idempotency-conflict` (the key was used for another request) or `incompatible-profile` (`replay-v1`, a `live-*` profile, any profile but the mode's `deterministic-*` or recording profile, or one that is not installed).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3535,7 +3535,7 @@
             }
           },
           "422": {
-            "description": "`admission-rejected`: an Intervention ordinal that is not contiguous within its effective Tick, an `effective_tick` or horizon out of range, a target that is not intervenable, or a room revision that forbids the request (a reserved `intervention_policy` bit, or `set` not permitted).",
+            "description": "`admission-rejected`: a member of the request the Gateway cannot run yet, a condition list that breaks the rules of `CreateEnsembleRequest`, an Intervention ordinal that is not contiguous within its effective Tick, an `effective_tick` or horizon out of range, a target that is not intervenable, or a room revision that forbids the request (a reserved `intervention_policy` bit, or `set` not permitted).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3852,6 +3852,164 @@
           },
           "404": {
             "description": "`not-found-or-unavailable`: identical for a missing resource and one that belongs to another Principal or actor; it never enumerates.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: the subject erased the resource's parent Timeline, a Fork Timeline, the request content or a source export Timeline; answered only to its subject, before the consent check.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`: the caller or the host reached its denial-record bound; retryable.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable` (retryable): the host cannot vouch for its revocation state, record the denial evidence or read its store.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/v1/ensembles/{ensemble_id}/result": {
+      "get": {
+        "operationId": "getEnsembleResult",
+        "x-pigloros-status": "draft",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "tags": [
+          "ensemble"
+        ],
+        "description": "Draft: Read an ensemble's result under the `ensemble.result.read` grant, in the read order of `getFork`: a malformed ID (`400`), the authority decision, the claim (`404`), erasure (`410`), then both stored consents (`403`). An ensemble that has no result yet is `404`. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/EnsembleId"
+          },
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover it, and it must be the subject of the resource's Timeline or export. Without it the request is `401 unauthenticated`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The ensemble result.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnsembleResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid-request` or `unsupported-version`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`not-found-or-unavailable`: identical for a missing ensemble, one that belongs to another Principal or actor, and one with no result.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -7996,12 +8154,60 @@
           }
         }
       },
+      "CounterfactualTier": {
+        "$id": "urn:pigloros:gateway:v1:schema:counterfactual-tier",
+        "x-pigloros-maturity": "draft",
+        "enum": [
+          "strict",
+          "recorded"
+        ],
+        "description": "The tier the request's `profile_id` fixes: the mode's `deterministic-*` profile is `strict`, its recording profile is `recorded`. No request carries a tier. This set is closed."
+      },
+      "CounterfactualClaim": {
+        "$id": "urn:pigloros:gateway:v1:schema:counterfactual-claim",
+        "x-pigloros-maturity": "draft",
+        "enum": [
+          "profile-recomputation",
+          "recorded-counterfactual"
+        ],
+        "description": "What the result claims, strongest first. `profile-recomputation` is deterministic only under the named model, artifacts and ExecutionProfile. `recorded-counterfactual` is replayable exactly from its records; not recomputable by another party; deterministic claims do not apply. It is separate from `replay_claim`. This set is closed."
+      },
+      "PeopleAfterCut": {
+        "$id": "urn:pigloros:gateway:v1:schema:people-after-cut",
+        "x-pigloros-maturity": "draft",
+        "enum": [
+          "absent",
+          "held-fixed"
+        ],
+        "description": "Whether people's actions after the parent cut are left out or held fixed at their factual Ticks. Only `absent` is produced so far. This set is closed."
+      },
+      "EnsembleMeasure": {
+        "$id": "urn:pigloros:gateway:v1:schema:ensemble-measure",
+        "x-pigloros-maturity": "draft",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "projection",
+          "field"
+        ],
+        "properties": {
+          "projection": {
+            "$ref": "urn:pigloros:gateway:v1:schema:domain-key",
+            "description": "The Projection, named as the `owner` of a `getProjection` entry names it, for example `world`."
+          },
+          "field": {
+            "$ref": "urn:pigloros:gateway:v1:schema:domain-key",
+            "description": "A member of that Projection entry's `value`, read as an integer in micro-units."
+          }
+        },
+        "description": "One measured quantity: a Projection field read at each member's horizon Tick."
+      },
       "CreateForkRequest": {
         "$id": "urn:pigloros:gateway:v1:schema:create-fork-request",
         "x-pigloros-maturity": "draft",
         "type": "object",
         "additionalProperties": false,
-        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` must be the mode's deterministic profile with an installed EPF1; `replay-v1` and every `live-*` profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`.",
+        "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier and, once installed, the mode's recording profile is the recorded tier; `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`.",
         "required": [
           "parent_cut",
           "horizon_ticks",
@@ -8053,7 +8259,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:fork-member",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "The members shared by a Fork and every ensemble Fork, so the two cannot drift. `state` is `admitted` (the claim committed, no Fork Timeline yet), `forking` (the Fork Timeline exists and the run has not finished), `complete` (a Completed result through the horizon), `incomplete` (a generation committed and the run stopped), `failed` (it stopped before any generation committed) or `degraded` (reserved; nothing produces it yet). `timeline_id` and `fork_generation` are null until the Fork Timeline and a generation exist; a stopped member that has a Fork Timeline keeps its `timeline_id`. `suffix_digest` is non-null only when `state` is `complete`: no partial suffix is authoritative. `recomputed_through_tick` is the committed Tick of the current generation, null before one commits. `failure` is non-null exactly when `state` is `failed` or `incomplete`.",
+        "description": "The members shared by a Fork and every ensemble Fork, so the two cannot drift. `state` is `admitted` (the claim committed, no Fork Timeline yet), `forking` (the Fork Timeline exists and the run has not finished), `complete` (a Completed result through the horizon), `incomplete` (a generation committed and the run stopped), `failed` (it stopped before any generation committed) or `degraded` (reserved; nothing produces it yet). `timeline_id` and `fork_generation` are null until the Fork Timeline and a generation exist; a stopped member that has a Fork Timeline keeps its `timeline_id`. `suffix_digest` is non-null only when `state` is `complete`: no partial suffix is authoritative. `recomputed_through_tick` is the committed Tick of the current generation, null before one commits. `failure` is non-null exactly when `state` is `failed` or `incomplete`. `counterfactual_claim` is what this member claims.",
         "required": [
           "label",
           "timeline_id",
@@ -8061,7 +8267,8 @@
           "state",
           "suffix_digest",
           "recomputed_through_tick",
-          "failure"
+          "failure",
+          "counterfactual_claim"
         ],
         "properties": {
           "label": {
@@ -8127,6 +8334,9 @@
                 "type": "null"
               }
             ]
+          },
+          "counterfactual_claim": {
+            "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-claim"
           }
         },
         "allOf": [
@@ -8293,7 +8503,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:fork",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "One generation-isolated Fork of a preview's factual Timeline with complete endogenous suffix recomputation, deterministic only under the named model, artifacts and ExecutionProfile. It composes the shared Fork members. `replay_claim` is the requested claim while `admitted` or `forking`, the result's claim once `complete` or `incomplete` (an `incomplete` Fork's claim is never stronger than `structural-only` when the engine weakened it), and a `degraded` Fork never claims `exact`. `correlation_id` is the bound room's, unchanged. A Fork whose parent Timeline, Fork Timeline or request content the subject erased is `410 deleted`.",
+        "description": "One generation-isolated Fork of a preview's factual Timeline with complete endogenous suffix recomputation, deterministic only under the named model, artifacts and ExecutionProfile; a `recorded-counterfactual` Fork is instead replayable exactly from its records; not recomputable by another party; deterministic claims do not apply. `tier` is derived from the request's `profile_id`. It composes the shared Fork members. `replay_claim` is the requested claim while `admitted` or `forking`, the result's claim once `complete` or `incomplete` (an `incomplete` Fork's claim is never stronger than `structural-only` when the engine weakened it), and a `degraded` Fork never claims `exact`. `correlation_id` is the bound room's, unchanged. A Fork whose parent Timeline, Fork Timeline or request content the subject erased is `410 deleted`.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -8332,7 +8542,9 @@
           "parent_cut",
           "horizon_ticks",
           "replay_claim",
-          "correlation_id"
+          "correlation_id",
+          "tier",
+          "people_after_cut"
         ],
         "properties": {
           "schema_id": {
@@ -8372,6 +8584,12 @@
             "maxLength": 32,
             "pattern": "^(?!0{32})[0-9a-f]{32}$",
             "description": "The bound Scenario Room's `correlation_id`, carried unchanged."
+          },
+          "tier": {
+            "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-tier"
+          },
+          "people_after_cut": {
+            "$ref": "urn:pigloros:gateway:v1:schema:people-after-cut"
           }
         },
         "unevaluatedProperties": false
@@ -8385,7 +8603,8 @@
           "parent_cut",
           "horizon_ticks",
           "profile_id",
-          "forks"
+          "conditions",
+          "measures"
         ],
         "properties": {
           "parent_cut": {
@@ -8414,9 +8633,9 @@
           "profile_id": {
             "$ref": "urn:pigloros:gateway:v1:schema:execution-profile-id"
           },
-          "forks": {
+          "conditions": {
             "type": "array",
-            "minItems": 2,
+            "minItems": 1,
             "maxItems": 16,
             "items": {
               "type": "object",
@@ -8438,31 +8657,52 @@
                 },
                 "interventions": {
                   "type": "array",
-                  "minItems": 1,
+                  "minItems": 0,
                   "maxItems": 1024,
                   "items": {
                     "$ref": "urn:pigloros:gateway:v1:schema:intervention"
                   }
+                },
+                "replicates": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16,
+                  "description": "Seeded replicates of the condition. Absent: the Scenario Room's declared replicate count, or 1 while the room revision has none."
+                },
+                "reissue_content_mode": {
+                  "enum": [
+                    "recorded",
+                    "fresh"
+                  ],
+                  "default": "recorded",
+                  "description": "Whether a re-issued request carries recorded or fresh content."
+                },
+                "min_complete": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16,
+                  "description": "The complete members the condition needs before it has statistics, at most `replicates`. Absent: `replicates`."
                 }
               }
             },
-            "contains": {
-              "properties": {
-                "condition": {
-                  "const": "adversarial"
-                }
-              }
+            "description": "Ordered conditions; at least one is the explicitly labelled adversarial condition."
+          },
+          "measures": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "$ref": "urn:pigloros:gateway:v1:schema:ensemble-measure"
             },
-            "minContains": 1,
-            "description": "Ordered Forks; at least one is the explicitly labelled adversarial condition."
+            "description": "The quantities the ensemble result reports; empty for none."
           }
-        }
+        },
+        "description": "An ordered list of conditions that share one parent cut, horizon and profile. `profile_id` fixes the tier, which no request states. Admission refuses, each as `422 admission-rejected`: `replicates` summing to fewer than 2 or more than 16 members; no `adversarial` condition; more than one condition without Interventions (that one is the control, labelled `ordinary`, with `reissue_content_mode` `recorded`); a condition with `replicates` above 1 and no control; a condition with more `replicates` than the control; `replicates` above the deployment's cap; and `min_complete` above `replicates`. Member ordinals are condition order, then replicate index, contiguous from 0. Until the Gateway records counterfactuals, it also refuses, right after decode and before the key is claimed, a condition without Interventions, a non-empty `measures`, and a condition that carries `replicates`, `reissue_content_mode` or `min_complete`, even with its default value. The canonical request content is at most `counterfactual_request_content_bytes`."
       },
       "Ensemble": {
         "$id": "urn:pigloros:gateway:v1:schema:ensemble",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "An ordered ensemble of generation-isolated Forks with complete endogenous suffix recomputation. Each Fork carries the shared Fork members plus its `ordinal` and `condition`; `condition: adversarial` is a declared adversarial condition, a label with no engine semantics. A Fork that is not `complete` exposes no suffix digest: no partial suffix is authoritative, and a `failed` or `incomplete` Fork names its failure. `state` is derived from the Forks: `admitted` when every Fork is `admitted`, `forking` while any Fork runs or some Forks have not started after another began, `complete` when every Fork is `complete`, `failed` when no Fork runs and every Fork is `failed`, `incomplete` when no Fork runs, some Fork is not `complete` and at least one committed a generation, and `degraded`, which is reserved. A `complete` ensemble has only complete Forks. `replay_claim` is `incompatible-profile` if any Fork's claim is, and otherwise the weakest Fork claim; it cannot be stronger than `structural-only` when any Fork is `incomplete`. Fork ordinals are unique and contiguous from 0 in array order; JSON Schema cannot express that, so the contract check enforces it on every example.",
+        "description": "An ordered ensemble of generation-isolated Forks with complete endogenous suffix recomputation. Each Fork carries the shared Fork members plus its `ordinal`, `condition`, `condition_index`, `replicate_index` and `control_check`; `condition: adversarial` is a declared adversarial condition, a label with no engine semantics. A Fork that is not `complete` exposes no suffix digest: no partial suffix is authoritative, and a `failed` or `incomplete` Fork names its failure. `state` is derived from the Forks: `admitted` when every Fork is `admitted`, `forking` while any Fork runs or some Forks have not started after another began, `complete` when every Fork is `complete`, `failed` when no Fork runs and every Fork is `failed`, `incomplete` when no Fork runs, some Fork is not `complete` and at least one committed a generation, and `degraded`, which is reserved. A `complete` ensemble has only complete Forks. `replay_claim` is `incompatible-profile` if any Fork's claim is, and otherwise the weakest Fork claim; it cannot be stronger than `structural-only` when any Fork is `incomplete`. Fork ordinals are unique and contiguous from 0 in array order; JSON Schema cannot express that, so the contract check enforces it on every example. `tier` is derived from the request's `profile_id`. `counterfactual_claim` is the weakest member claim, `profile-recomputation` being stronger than `recorded-counterfactual`, excluding the `control_check` member. A `recorded-counterfactual` ensemble is replayable exactly from its records; not recomputable by another party; deterministic claims do not apply.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -8565,7 +8805,10 @@
           "parent_cut",
           "horizon_ticks",
           "forks",
-          "replay_claim"
+          "replay_claim",
+          "tier",
+          "counterfactual_claim",
+          "people_after_cut"
         ],
         "properties": {
           "schema_id": {
@@ -8626,7 +8869,10 @@
               ],
               "required": [
                 "ordinal",
-                "condition"
+                "condition",
+                "condition_index",
+                "replicate_index",
+                "control_check"
               ],
               "properties": {
                 "ordinal": {
@@ -8639,6 +8885,39 @@
                     "ordinary",
                     "adversarial"
                   ]
+                },
+                "condition_index": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15,
+                  "description": "The position of the member's condition in the request."
+                },
+                "replicate_index": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15,
+                  "description": "The member's replicate within its condition."
+                },
+                "control_check": {
+                  "type": "boolean",
+                  "description": "True only for the control's replicate 0, which is checked against the factual history."
+                }
+              },
+              "if": {
+                "properties": {
+                  "control_check": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "control_check"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "replicate_index": {
+                    "const": 0
+                  }
                 }
               }
             },
@@ -8653,6 +8932,15 @@
           },
           "replay_claim": {
             "$ref": "urn:pigloros:gateway:v1:schema:replay-claim"
+          },
+          "tier": {
+            "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-tier"
+          },
+          "people_after_cut": {
+            "$ref": "urn:pigloros:gateway:v1:schema:people-after-cut"
+          },
+          "counterfactual_claim": {
+            "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-claim"
           }
         },
         "unevaluatedProperties": false
@@ -9768,6 +10056,523 @@
           }
         },
         "unevaluatedProperties": false
+      },
+      "EnsembleDistribution": {
+        "$id": "urn:pigloros:gateway:v1:schema:ensemble-distribution",
+        "x-pigloros-maturity": "draft",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "count",
+          "minimum_micro",
+          "maximum_micro",
+          "sum_micro",
+          "quantiles"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 16
+          },
+          "minimum_micro": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "maximum_micro": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "sum_micro": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "quantiles": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ppm",
+                "value_micro"
+              ],
+              "properties": {
+                "ppm": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000
+                },
+                "value_micro": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                }
+              }
+            }
+          }
+        },
+        "description": "An integer fixed-point distribution over complete members, with quantiles at declared parts-per-million points."
+      },
+      "EnsembleResult": {
+        "$id": "urn:pigloros:gateway:v1:schema:ensemble-result",
+        "x-pigloros-maturity": "draft",
+        "type": "object",
+        "description": "The result of an ensemble once its members have ended. `id` is the ensemble resource ID. `control_check` is null without a control condition; `control_check_recorded` says the control's replicate 0 ran in the recorded tier inside a strict ensemble. A member that is not `complete` is listed and excluded from every distribution and paired difference. A condition with fewer complete members than its `min_complete` reports `insufficient-members`. `people_withheld` is non-null only when `people_after_cut` is `held-fixed`. All values are integers.",
+        "allOf": [
+          {
+            "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
+          },
+          {
+            "if": {
+              "properties": {
+                "people_after_cut": {
+                  "const": "absent"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "people_withheld": {
+                  "type": "null"
+                }
+              }
+            }
+          }
+        ],
+        "required": [
+          "schema_id",
+          "id",
+          "generation",
+          "provenance",
+          "mode_profile",
+          "execution_profile",
+          "availability",
+          "preview_id",
+          "tier",
+          "control_check_recorded",
+          "people_after_cut",
+          "people_withheld",
+          "control_check",
+          "conditions",
+          "members"
+        ],
+        "properties": {
+          "schema_id": {
+            "const": "urn:pigloros:gateway:v1:schema:ensemble-result"
+          },
+          "preview_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+          },
+          "tier": {
+            "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-tier"
+          },
+          "control_check_recorded": {
+            "type": "boolean"
+          },
+          "people_after_cut": {
+            "$ref": "urn:pigloros:gateway:v1:schema:people-after-cut"
+          },
+          "people_withheld": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "count",
+                  "from_tick"
+                ],
+                "properties": {
+                  "count": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "from_tick": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "control_check": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "through_tick",
+                  "outcomes",
+                  "first_non_hit",
+                  "tainted_residents"
+                ],
+                "properties": {
+                  "through_tick": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "outcomes": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "outcome_type",
+                        "slots"
+                      ],
+                      "properties": {
+                        "outcome_type": {
+                          "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                        },
+                        "slots": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        }
+                      }
+                    }
+                  },
+                  "first_non_hit": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "slot",
+                          "section"
+                        ],
+                        "properties": {
+                          "slot": {
+                            "$ref": "urn:pigloros:gateway:v1:schema:label"
+                          },
+                          "section": {
+                            "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                          }
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "tainted_residents": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "conditions": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "condition_index",
+                "label",
+                "condition",
+                "common_random_numbers",
+                "provider_change",
+                "complete_members",
+                "excluded_members",
+                "exclusion_rate_differs_from_control",
+                "mixed_models",
+                "quantities"
+              ],
+              "properties": {
+                "condition_index": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15
+                },
+                "label": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:label"
+                },
+                "condition": {
+                  "enum": [
+                    "ordinary",
+                    "adversarial"
+                  ]
+                },
+                "common_random_numbers": {
+                  "type": "boolean"
+                },
+                "provider_change": {
+                  "oneOf": [
+                    {
+                      "$ref": "urn:pigloros:gateway:v1:schema:label"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "complete_members": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 16
+                },
+                "excluded_members": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 16
+                },
+                "exclusion_rate_differs_from_control": {
+                  "type": "boolean"
+                },
+                "mixed_models": {
+                  "type": "boolean"
+                },
+                "quantities": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "projection",
+                      "field",
+                      "status",
+                      "distribution",
+                      "paired_differences",
+                      "served_model_distributions"
+                    ],
+                    "properties": {
+                      "projection": {
+                        "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                      },
+                      "field": {
+                        "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                      },
+                      "status": {
+                        "enum": [
+                          "computed",
+                          "insufficient-members"
+                        ]
+                      },
+                      "distribution": {
+                        "oneOf": [
+                          {
+                            "$ref": "urn:pigloros:gateway:v1:schema:ensemble-distribution"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "paired_differences": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "replicate_index",
+                            "difference_micro"
+                          ],
+                          "properties": {
+                            "replicate_index": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 15
+                            },
+                            "difference_micro": {
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991
+                            }
+                          }
+                        },
+                        "description": "The per-replicate paired difference from the control."
+                      },
+                      "served_model_distributions": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "model",
+                            "distribution"
+                          ],
+                          "properties": {
+                            "model": {
+                              "$ref": "urn:pigloros:gateway:v1:schema:label"
+                            },
+                            "distribution": {
+                              "$ref": "urn:pigloros:gateway:v1:schema:ensemble-distribution"
+                            }
+                          }
+                        },
+                        "description": "One per served model when the condition mixed models, otherwise empty."
+                      }
+                    },
+                    "allOf": [
+                      {
+                        "if": {
+                          "properties": {
+                            "status": {
+                              "const": "insufficient-members"
+                            }
+                          }
+                        },
+                        "then": {
+                          "properties": {
+                            "distribution": {
+                              "type": "null"
+                            },
+                            "paired_differences": {
+                              "maxItems": 0
+                            },
+                            "served_model_distributions": {
+                              "maxItems": 0
+                            }
+                          }
+                        },
+                        "else": {
+                          "properties": {
+                            "distribution": {
+                              "$ref": "urn:pigloros:gateway:v1:schema:ensemble-distribution"
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            },
+            "minItems": 1
+          },
+          "members": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ordinal",
+                "condition_index",
+                "replicate_index",
+                "counterfactual_claim",
+                "control_check",
+                "state",
+                "reached_tick",
+                "failure",
+                "stop_reason",
+                "result_digest",
+                "served_models",
+                "horizon_bound_ticks"
+              ],
+              "properties": {
+                "ordinal": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15
+                },
+                "condition_index": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15
+                },
+                "replicate_index": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15
+                },
+                "counterfactual_claim": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-claim"
+                },
+                "control_check": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "enum": [
+                    "complete",
+                    "incomplete",
+                    "failed"
+                  ]
+                },
+                "reached_tick": {
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "failure": {
+                  "oneOf": [
+                    {
+                      "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-failure"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stop_reason": {
+                  "enum": [
+                    null,
+                    "population-member-is-person",
+                    "participant-is-person"
+                  ]
+                },
+                "result_digest": {
+                  "oneOf": [
+                    {
+                      "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "served_models": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "items": {
+                    "$ref": "urn:pigloros:gateway:v1:schema:label"
+                  }
+                },
+                "horizon_bound_ticks": {
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "minItems": 2
+          }
+        },
+        "unevaluatedProperties": false
       }
     },
     "parameters": {
@@ -10107,7 +10912,7 @@
       "enforced_by": {
         "schema": [
           "/components/schemas/CreateForkRequest/properties/interventions/maxItems",
-          "/components/schemas/CreateEnsembleRequest/properties/forks/items/properties/interventions/maxItems"
+          "/components/schemas/CreateEnsembleRequest/properties/conditions/items/properties/interventions/maxItems"
         ]
       }
     },
@@ -10121,8 +10926,69 @@
       "direction": "both",
       "enforced_by": {
         "schema": [
-          "/components/schemas/CreateEnsembleRequest/properties/forks/maxItems",
-          "/components/schemas/Ensemble/properties/forks/maxItems"
+          "/components/schemas/CreateEnsembleRequest/properties/conditions/maxItems",
+          "/components/schemas/Ensemble/properties/forks/maxItems",
+          "/components/schemas/EnsembleResult/properties/conditions/maxItems",
+          "/components/schemas/EnsembleResult/properties/members/maxItems",
+          "/components/schemas/EnsembleResult/properties/conditions/items/properties/quantities/items/properties/paired_differences/maxItems"
+        ]
+      }
+    },
+    "ensemble_measures": {
+      "value": 16,
+      "unit": "items",
+      "scope": "operation-wide",
+      "origin": "new",
+      "source": "Gateway v1 ensemble measured quantity limit",
+      "surface": "draft",
+      "direction": "both",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/CreateEnsembleRequest/properties/measures/maxItems",
+          "/components/schemas/EnsembleResult/properties/conditions/items/properties/quantities/maxItems"
+        ]
+      }
+    },
+    "ensemble_result_quantiles": {
+      "value": 16,
+      "unit": "items",
+      "scope": "operation-wide",
+      "origin": "new",
+      "source": "Gateway v1 ensemble result quantile limit",
+      "surface": "draft",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/EnsembleDistribution/properties/quantiles/maxItems"
+        ]
+      }
+    },
+    "ensemble_result_served_models": {
+      "value": 16,
+      "unit": "items",
+      "scope": "operation-wide",
+      "origin": "new",
+      "source": "Gateway v1 ensemble result served model limit",
+      "surface": "draft",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/EnsembleResult/properties/conditions/items/properties/quantities/items/properties/served_model_distributions/maxItems",
+          "/components/schemas/EnsembleResult/properties/members/items/properties/served_models/maxItems"
+        ]
+      }
+    },
+    "ensemble_result_outcome_types": {
+      "value": 16,
+      "unit": "items",
+      "scope": "operation-wide",
+      "origin": "new",
+      "source": "Gateway v1 ensemble result outcome type limit",
+      "surface": "draft",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/EnsembleResult/properties/control_check/oneOf/0/properties/outcomes/maxItems"
         ]
       }
     },

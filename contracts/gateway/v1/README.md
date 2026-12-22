@@ -412,20 +412,56 @@ demand, and answers one page of the entities of that cut.
 
 `POST /v1/decision-previews/{preview_id}/forks` (`createFork`), `GET /v1/forks/{fork_id}`
 (`getFork`), `POST /v1/decision-previews/{preview_id}/ensembles` (`createEnsemble`),
-`GET /v1/ensembles/{ensemble_id}` (`getEnsemble`), `POST /v1/replays` (`createReplay`) and
+`GET /v1/ensembles/{ensemble_id}` (`getEnsemble`), `GET /v1/ensembles/{ensemble_id}/result`
+(`getEnsembleResult`), `POST /v1/replays` (`createReplay`) and
 `GET /v1/replays/{replay_id}` (`getReplay`) are Draft: no router registers them, their schemas are
 `x-pigloros-maturity: draft` and may still change by direct replacement, and no grant of theirs
 authorizes anything yet. Each has its own grant, `fork.create` and `fork.read`,
-`ensemble.create` and `ensemble.read`, `replay.create` and `replay.read`, with its own resource
-(`fork`, `fork.status`, ...), so a grant of one operation never authorizes another. Every
+`ensemble.create`, `ensemble.read` and `ensemble.result.read`, `replay.create` and
+`replay.read`, with its own resource (`fork`, `fork.status`, ...), so a grant of one operation never authorizes another. Every
 operation is loopback-only. The acting entity is named in `x-piglor-actor-entity`, as for a
 Decision Preview.
 
 - **Resources.** A Fork, an ensemble and a Replay are named by their claim Event ID, which the
   `202` receipt returns in `operation_url`. A Fork is a generation-isolated Fork Timeline of the
   preview's factual Timeline at a Tick boundary; the parent is always that Timeline. An ensemble
-  is 2 to 16 Forks (`ensemble_forks`) that share one parent cut, profile and horizon, and at
-  least one is the declared adversarial condition: a label with no engine semantics.
+  is 2 to 16 member Forks (`ensemble_forks`) that share one parent cut, profile and horizon.
+- **Conditions.** An ensemble request lists 1 to 16 `conditions`, each with a `label`, a
+  `condition` and 0 to 1,024 `interventions`, and optionally `replicates` (1 to 16),
+  `reissue_content_mode` (`recorded`, the default, or `fresh`) and `min_complete` (1 to
+  `replicates`, which is its default). An absent `replicates` is the room's declared replicate
+  count, or 1 while the room revision has none. It also lists `measures`, 0 to 16
+  (`ensemble_measures`) `{projection, field}` pairs: `projection` is named as the `owner` of a
+  `getProjection` entry names it, and `field` is a member of that entry's `value`, read as an
+  integer in micro-units at each member's horizon Tick. Members are ordered by condition, then
+  replicate index, with `ordinal` contiguous from 0. Admission refuses each of these as
+  `422 admission-rejected`: fewer than 2 or more than 16 members; no `adversarial` condition
+  (a declared label with no engine semantics); two conditions without Interventions; a control
+  (the condition without Interventions) labelled `adversarial` or with `fresh`; `replicates`
+  above 1 without a control; a condition with more `replicates` than the control; `replicates`
+  above the deployment cap; and `min_complete` above `replicates`.
+- **Not yet available.** Until the Gateway records counterfactuals, it also answers
+  `422 admission-rejected` to a condition without Interventions, a non-empty `measures`, and a
+  condition that carries `replicates`, `reissue_content_mode` or `min_complete` at all, even
+  with its default value. These refusals run right after decode, before the authority decision
+  and the claim, so such a body is never answered as an exact retry. Every admitted ensemble
+  then has one member per condition, and reports `tier` `strict`, `counterfactual_claim`
+  `profile-recomputation`, `people_after_cut` `absent`, `condition_index` equal to `ordinal`,
+  `replicate_index` 0 and `control_check` false.
+- **Tier and claim.** No request carries a tier: `profile_id` fixes it. A `Fork` and an
+  `Ensemble` require `tier` (`strict` or `recorded`), `counterfactual_claim`
+  (`profile-recomputation` or `recorded-counterfactual`) and `people_after_cut` (`absent` or
+  `held-fixed`). An ensemble item also requires `condition_index`, `replicate_index`,
+  `counterfactual_claim` and `control_check`, which is true only for the control's replicate 0.
+  An ensemble's `counterfactual_claim` is the weakest member claim, `profile-recomputation`
+  being stronger than `recorded-counterfactual`, excluding the `control_check` member. A
+  recorded Fork or ensemble is replayable exactly from its records; it is not recomputable by
+  another party, and deterministic claims do not apply to it.
+- **Result.** `getEnsembleResult` answers the ensemble's result: per member its claim, final
+  state and reached Tick, per condition and measure an integer distribution and the paired
+  differences from the control, and the control's replicate 0 check. Members that are not
+  `complete` are listed and excluded from the statistics. It reads in the order of the other
+  reads; an ensemble with no result yet is `404`.
 - **Admission.** The request records its claim and answers `202`; a worker creates each Fork
   Timeline and recomputes the suffix afterwards. The order is the Decision Preview's: decode
   (`400`, `413`, `415`), the authority decision and the Principal's in-flight slot (`429`), the
@@ -438,8 +474,9 @@ Decision Preview.
   retry re-checks both stored consents and answers `202` with the same bytes. `createReplay` has
   no erasure-composition check and no Intervention check.
 - **Profiles.** A Fork or ensemble accepts only the bound mode's `deterministic-*` profile with
-  an installed EPF1; `replay-v1` folds committed history only and every `live-*` profile is
-  refused, both with `409 incompatible-profile`. A Replay pairs `recorded-replay` with
+  an installed EPF1 (strict tier) and, once installed, the mode's recording profile (recorded
+  tier); `replay-v1` folds committed history only and every `live-*` profile is refused, both
+  with `409 incompatible-profile`. A Replay pairs `recorded-replay` with
   `replay-v1` and `profile-recomputation` with the mode's `deterministic-*` profile;
   `cross-profile-conformance` and every other pairing are `409 incompatible-profile`.
 - **Interventions.** A Fork has 1 to 1,024 Interventions (`interventions_per_fork`). Only `set`
@@ -859,6 +896,9 @@ URL, and the description's revision label is not part of the wire contract. The 
   (to the frozen registry and the frozen `Problem` `code` enumeration) and the golden examples
   of served operations. It never rewrites a frozen keyword, and the append-only check accepts
   exactly those additions. Do not edit `compatibility/` by hand.
+- `--freeze` refuses to serve a Fork or ensemble operation while their Draft schemas lack
+  `tier`, `counterfactual_claim`, `people_after_cut`, the ensemble item members, `conditions` or
+  `measures`, and refuses a served `getEnsemble` without a served `getEnsembleResult`.
 - Parameters are declared on each operation (not on the path item), each with a `schema`.
 - A golden example is `{name, operation_id, request, request_valid, response}`. An example of a
   request no route serves has a null `operation_id` and names its `method` and query-free

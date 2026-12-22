@@ -55,6 +55,32 @@ ENSEMBLES = "/v1/decision-previews/{preview_id}/ensembles"
 PREVIEW_EVIDENCE = "/v1/decision-previews/{preview_id}/evidence"
 
 
+FORK_FAMILY = (
+    "createFork", "getFork", "createEnsemble", "getEnsemble", "getEnsembleResult"
+)
+
+
+def activated(*operation_ids: str) -> dict:
+    """The document with these Draft operations promoted to served."""
+    document = copy.deepcopy(DOCUMENT)
+    for item in document["paths"].values():
+        promote(item, operation_ids)
+    return document
+
+
+def promote(item: dict, operation_ids: tuple[str, ...]) -> None:
+    for operation in item.values():
+        if operation.get("operationId") in operation_ids:
+            operation["x-pigloros-status"] = "served"
+
+
+def document_node(document: dict, name: str, path: tuple[str, ...]) -> dict:
+    node = document["components"]["schemas"][name]
+    for part in path:
+        node = node[part]
+    return node
+
+
 def example(name: str) -> dict:
     loaded = checker.load(checker.EXAMPLES / f"{name}.json")
     if not isinstance(loaded, dict):
@@ -263,7 +289,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         examples = [
             (name, item)
             for name, item in checker.load_examples()
-            if item["operation_id"] not in ("createEnsemble", "getEnsemble")
+            if item["operation_id"] not in FORK_FAMILY[2:]
             or item["response"]["status"] < 400
         ]
         with self.assertRaisesRegex(checker.ContractError, "family ensemble"):
@@ -781,6 +807,69 @@ class CheckGatewayContractTest(unittest.TestCase):
                 item["response"]["body"]["forks"][1]["ordinal"] = 0
         with self.assertRaisesRegex(checker.ContractError, "ordinals"):
             checker.check_examples(contract(), examples)
+
+    def assert_freeze_refused(self, document: dict, message: str) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = Path(directory) / "baseline.json"
+            with self.assertRaisesRegex(checker.ContractError, message):
+                checker.write_baseline(contract(document=document), baseline)
+            self.assertFalse(baseline.exists())
+
+    def test_fork_and_ensemble_freeze_with_their_members(self) -> None:
+        checker.check_freeze_members(contract(document=activated(*FORK_FAMILY)))
+
+    def test_a_freeze_without_a_counterfactual_member_is_refused(self) -> None:
+        for name, path, required, optional in checker.FREEZE_MEMBERS:
+            for member in required + optional:
+                with self.subTest(schema=name, member=member):
+                    document = activated(*FORK_FAMILY)
+                    node = document_node(document, name, path)
+                    del node["properties"][member]
+                    self.assert_freeze_refused(document, f"lacks the member {member}")
+
+    def test_an_optional_disclosure_is_refused_at_freeze(self) -> None:
+        document = activated("getFork")
+        document["components"]["schemas"]["Fork"]["required"].remove("tier")
+        self.assert_freeze_refused(document, "Fork lacks the member tier")
+
+    def test_an_ensemble_is_frozen_with_its_result_route(self) -> None:
+        document = activated("createEnsemble", "getEnsemble")
+        self.assert_freeze_refused(document, "without getEnsembleResult")
+
+    def test_a_draft_fork_family_does_not_hold_back_a_freeze(self) -> None:
+        document = copy.deepcopy(DOCUMENT)
+        del document["components"]["schemas"]["Fork"]["properties"]["tier"]
+        checker.check_freeze_members(contract(document=document))
+
+    def test_no_request_carries_a_tier(self) -> None:
+        subject = contract()
+        for name, schema_name in (
+            ("draft-fork-admitted", "CreateForkRequest"),
+            ("draft-ensemble-admitted", "CreateEnsembleRequest"),
+        ):
+            schema = {"$ref": f"#/components/schemas/{schema_name}"}
+            body = example(name)["request"]["body"]
+            self.assertEqual(subject.schema_errors(body, schema), [])
+            self.assertTrue(subject.schema_errors({**body, "tier": "strict"}, schema))
+
+    def test_only_a_first_replicate_is_the_control_check(self) -> None:
+        subject = contract()
+        schema = {"$ref": "#/components/schemas/Ensemble"}
+        body = example("draft-ensemble-complete")["response"]["body"]
+        body["forks"][0]["control_check"] = True
+        self.assertEqual(subject.schema_errors(body, schema), [])
+        body["forks"][0]["replicate_index"] = 1
+        self.assertTrue(subject.schema_errors(body, schema))
+
+    def test_a_condition_short_of_members_reports_no_statistics(self) -> None:
+        subject = contract()
+        schema = {"$ref": "#/components/schemas/EnsembleResult"}
+        body = example("draft-ensemble-result")["response"]["body"]
+        quantity = body["conditions"][0]["quantities"][0]
+        quantity["status"] = "insufficient-members"
+        self.assertTrue(subject.schema_errors(body, schema))
+        quantity["distribution"] = None
+        self.assertEqual(subject.schema_errors(body, schema), [])
 
     def test_an_exported_export_names_its_repro_manifest(self) -> None:
         subject = contract()

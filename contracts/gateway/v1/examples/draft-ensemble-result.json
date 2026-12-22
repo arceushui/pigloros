@@ -1,0 +1,142 @@
+{
+  "name": "draft-ensemble-result",
+  "operation_id": "getEnsembleResult",
+  "request": {
+    "path": {
+      "ensemble_id": "01JC0GATEWAYW90ENSEMB1E001"
+    },
+    "headers": {}
+  },
+  "request_valid": true,
+  "response": {
+    "status": 200,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:ensemble-result",
+      "id": "01JC0GATEWAYW90ENSEMB1E001",
+      "generation": 2,
+      "provenance": {
+        "digest": "0303030303030303030303030303030303030303030303030303030303030303",
+        "origin": "host-derived"
+      },
+      "mode_profile": {
+        "profile_kind": "gateway-mode-v1",
+        "mode_profile_id": "gateway-mode-local-v1",
+        "mode": "local",
+        "mode_profile_digest": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
+        "binding_epoch": 1
+      },
+      "execution_profile": {
+        "profile_kind": "epf1",
+        "state": "installed",
+        "profile_id": "deterministic-local-v1",
+        "profile_digest": "0101010101010101010101010101010101010101010101010101010101010101"
+      },
+      "availability": {
+        "state": "available",
+        "withheld": []
+      },
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001",
+      "tier": "strict",
+      "control_check_recorded": false,
+      "people_after_cut": "absent",
+      "people_withheld": null,
+      "control_check": null,
+      "conditions": [
+        {
+          "condition_index": 0,
+          "label": "Ordinary alternative",
+          "condition": "ordinary",
+          "common_random_numbers": false,
+          "provider_change": null,
+          "complete_members": 1,
+          "excluded_members": 0,
+          "exclusion_rate_differs_from_control": false,
+          "mixed_models": false,
+          "quantities": [
+            {
+              "projection": "world",
+              "field": "pos_x",
+              "status": "computed",
+              "distribution": {
+                "count": 1,
+                "minimum_micro": 1000000,
+                "maximum_micro": 1000000,
+                "sum_micro": 1000000,
+                "quantiles": [
+                  {
+                    "ppm": 500000,
+                    "value_micro": 1000000
+                  }
+                ]
+              },
+              "paired_differences": [],
+              "served_model_distributions": []
+            }
+          ]
+        },
+        {
+          "condition_index": 1,
+          "label": "Adversarial trust shock",
+          "condition": "adversarial",
+          "common_random_numbers": false,
+          "provider_change": null,
+          "complete_members": 1,
+          "excluded_members": 0,
+          "exclusion_rate_differs_from_control": false,
+          "mixed_models": false,
+          "quantities": [
+            {
+              "projection": "world",
+              "field": "pos_x",
+              "status": "computed",
+              "distribution": {
+                "count": 1,
+                "minimum_micro": 2000000,
+                "maximum_micro": 2000000,
+                "sum_micro": 2000000,
+                "quantiles": [
+                  {
+                    "ppm": 500000,
+                    "value_micro": 2000000
+                  }
+                ]
+              },
+              "paired_differences": [],
+              "served_model_distributions": []
+            }
+          ]
+        }
+      ],
+      "members": [
+        {
+          "ordinal": 0,
+          "condition_index": 0,
+          "replicate_index": 0,
+          "counterfactual_claim": "profile-recomputation",
+          "control_check": false,
+          "state": "complete",
+          "reached_tick": 123,
+          "failure": null,
+          "stop_reason": null,
+          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
+          "served_models": [],
+          "horizon_bound_ticks": null
+        },
+        {
+          "ordinal": 1,
+          "condition_index": 1,
+          "replicate_index": 0,
+          "counterfactual_claim": "profile-recomputation",
+          "control_check": false,
+          "state": "complete",
+          "reached_tick": 123,
+          "failure": null,
+          "stop_reason": null,
+          "result_digest": "1515151515151515151515151515151515151515151515151515151515151515",
+          "served_models": [],
+          "horizon_bound_ticks": null
+        }
+      ]
+    }
+  }
+}

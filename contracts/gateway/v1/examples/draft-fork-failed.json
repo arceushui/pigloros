@@ -51,7 +51,10 @@
         "retryable": false
       },
       "replay_claim": "incompatible-profile",
-      "correlation_id": "0a0b0c0d0e0f10111213141516171819"
+      "correlation_id": "0a0b0c0d0e0f10111213141516171819",
+      "tier": "strict",
+      "counterfactual_claim": "profile-recomputation",
+      "people_after_cut": "absent"
     }
   }
 }
