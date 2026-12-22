@@ -32,8 +32,11 @@
 //!
 //! `trust-snapshot --previous` names the TPS1 record before. That record must be signed by the
 //! operator key, or by `--previous-operator-key` after a key change, and that key must be its only
-//! trust root. The new record has the same policy id, a later epoch, the minimum versions of the
-//! previous one and every revocation of it.
+//! trust root. The new record has the same policy id, a later epoch and every revocation of the
+//! previous one. Minimum versions are matched by artifact kind and compared by semantic version
+//! precedence: the new record keeps every one of the previous record, takes the Draft snapshot's
+//! where that has higher precedence (at equal precedence the previous string stays) and adds the
+//! kinds only the Draft snapshot has.
 //!
 //! One line goes to stdout on success (exit 0): `signed <key id>` for the two signing commands,
 //! `public-key <hex>` for `generate-key` and `public-key`, and `written <blake3 of the output>`
@@ -475,15 +478,16 @@ impl SnapshotRequest {
         previous: Option<(TrustPolicySnapshotV1, [u8; 32])>,
     ) -> Result<Carried, Failure> {
         self.check_follows(previous.as_ref().map(|(record, _)| record))?;
-        match previous {
+        draft_minimum_versions().map(|draft| match previous {
             Some((record, digest)) => {
                 self.revoked_key_ids.extend(record.revoked_key_ids);
                 self.revoked_artifacts
                     .extend(record.revoked_artifact_digests);
-                Ok((Some(digest), record.minimum_versions))
+                let raised = MinimumArtifactVersionV1::raised_v1(record.minimum_versions, draft);
+                (Some(digest), raised)
             }
-            None => draft_minimum_versions().map(|versions| (None, versions)),
-        }
+            None => (None, draft),
+        })
     }
 
     /// The canonical signed TPS1 bytes of this request after `previous`.

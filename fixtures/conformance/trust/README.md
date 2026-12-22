@@ -51,8 +51,9 @@ sign-conformance-report trust-snapshot --operator-key operator.seed \
 ```
 
 A later record adds `--previous` with the record before it and an `--epoch` greater than that
-record's. It keeps the previous record's revocations and minimum versions (only a first record
-takes the Draft list's) and adds any `--revoked-key-id` (`ckr1-` and the 64 lowercase hex digits of
+record's. A first record takes the minimum versions of the Draft list. A later one keeps every minimum
+version and revocation of the previous record, raises a version to the Draft list's where that is
+higher, adds the kinds only the Draft list has, never lowers or drops one, and adds any `--revoked-key-id` (`ckr1-` and the 64 lowercase hex digits of
 the key id) or `--revoked-artifact`. The previous record must be signed by the operator key; after
 an operator key change, name the old public key with `--previous-operator-key`. Never commit a
 production seed.
