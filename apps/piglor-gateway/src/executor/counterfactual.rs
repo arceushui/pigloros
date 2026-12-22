@@ -2,6 +2,7 @@ pub mod claim_consents;
 pub mod claim_records;
 pub mod claim_run;
 pub mod commit;
+pub mod held_member;
 pub mod host;
 pub mod host_inputs;
 pub mod member_run;

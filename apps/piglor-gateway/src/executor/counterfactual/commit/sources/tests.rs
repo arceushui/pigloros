@@ -1,7 +1,10 @@
 use std::fmt::Debug;
 
 use pos_core::{CanonicalBytes, ErasureRecoveryLimitsV1, EventDraft, Kind, TimelineId};
-use pos_runtime::{RoomParticipantKindV1, RoomParticipantV1, RoomPluginRefV1, ScenarioRoomInputV1};
+use pos_runtime::{
+    ErasureCoordinatorCompositionV1, RoomParticipantKindV1, RoomParticipantV1, RoomPluginRefV1,
+    ScenarioRoomInputV1,
+};
 use pos_store::StoreConfig;
 use ulid::Ulid;
 
@@ -17,11 +20,12 @@ use crate::{
 
 const PARENT: u128 = 0x07;
 
-fn must<T, E: Debug>(result: Result<T, E>) -> T {
+pub fn must<T, E: Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
 }
 
-fn parent() -> TimelineId {
+#[must_use]
+pub fn parent() -> TimelineId {
     TimelineId::from_ulid(Ulid::from(PARENT))
 }
 
@@ -86,17 +90,19 @@ fn create_room(host: &mut ErasureExecutionHostV1) -> (RoomRevisionRefV1, [u8; 32
 }
 
 /// A host with a room and a parent Timeline of two Events.
-struct Sources {
-    host: ErasureExecutionHostV1,
-    room: RoomRevisionRefV1,
-    descriptor_hash: [u8; 32],
-    composition_hash: [u8; 32],
+pub struct Sources {
+    pub host: ErasureExecutionHostV1,
+    pub room: RoomRevisionRefV1,
+    pub descriptor_hash: [u8; 32],
+    pub composition_hash: [u8; 32],
 }
 
 impl Sources {
-    fn over(config: StoreConfig) -> Self {
-        let mut host = must(ErasureExecutionHostV1::open_verified_empty(
+    #[must_use]
+    pub fn over(config: StoreConfig) -> Self {
+        let mut host = must(ErasureExecutionHostV1::open_with_authority(
             config,
+            &ErasureCoordinatorCompositionV1::closed(),
             ErasureRecoveryLimitsV1::compiled_maximum(),
         ));
         drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
@@ -117,7 +123,7 @@ impl Sources {
         }
     }
 
-    fn chain_hash(&mut self, seq: u64) -> [u8; 32] {
+    pub fn chain_hash(&mut self, seq: u64) -> [u8; 32] {
         let mut reads = must(self.host.read_sender());
         *must(reads.export_chain_hash_at(parent(), Seq::from_u64(seq))).as_bytes()
     }

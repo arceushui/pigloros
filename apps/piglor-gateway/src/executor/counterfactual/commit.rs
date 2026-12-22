@@ -7,7 +7,7 @@
 //! re-checks both consents before it answers.
 
 mod plan;
-mod sources;
+pub mod sources;
 mod values;
 
 pub use plan::{

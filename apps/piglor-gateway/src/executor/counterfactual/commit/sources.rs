@@ -72,4 +72,4 @@ pub fn load_commit_sources(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub mod tests;
