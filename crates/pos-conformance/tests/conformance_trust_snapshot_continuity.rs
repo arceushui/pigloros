@@ -431,6 +431,14 @@ fn the_pin_check_applies_continuity_to_the_whole_committed_chain() -> TestResult
         pins(&broken, &[&s1, &dropping], &broken[0], Some(&broken[0]))?,
         refusal
     );
+    let outliving = chain_with(&[&s1, &s1], |index, policy| {
+        [VALID_THROUGH, "2029-06-01T00:00:00Z"][index]
+            .clone_into(&mut policy.offline_valid_through);
+    })?;
+    assert_eq!(
+        pins(&outliving, &[&s1], &outliving[0], None)?,
+        Err(PinError::Continuity(AdmissionError::PolicyOutlivesSnapshot))
+    );
     let lowered = chain_with(&[&s1, &s1], |index, policy| {
         ["2.0.0", "1.0.0"][index].clone_into(&mut policy.minimum_evaluator_protocol_version);
     })?;

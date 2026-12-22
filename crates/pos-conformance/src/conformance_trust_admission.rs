@@ -398,12 +398,7 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
             .pop()
             .ok_or(ConformanceTrustAdmissionErrorV1::EmptyChain)?;
         let snapshot = &snapshots[&current.0.trust_policy_snapshot_digest];
-        if outlives(
-            &current.0.offline_valid_through,
-            &snapshot.offline_valid_through,
-        ) {
-            return Err(ConformanceTrustAdmissionErrorV1::PolicyOutlivesSnapshot);
-        }
+        check_outlives(&current.0, snapshot)?;
         let standing = standing_at(
             rolled_back,
             [
@@ -647,7 +642,8 @@ pub enum ConformanceTrustPinErrorV1 {
     /// a root.
     #[error("the CTP1 chain breaks the operator signer rules: {0}")]
     Signer(ConformanceTrustAdmissionErrorV1),
-    /// A policy's TPS1 is missing or invalid, or the chain breaks the continuity rules.
+    /// A policy's TPS1 is missing or invalid, the chain breaks the continuity rules, or the newest
+    /// policy outlives its TPS1.
     #[error("the committed CTP1 chain cannot be continued by readers: {0}")]
     Continuity(ConformanceTrustAdmissionErrorV1),
     /// A bound TPS1 breaks the rule of [`trust_snapshot_single_root_v1`].
@@ -664,7 +660,8 @@ pub enum ConformanceTrustPinErrorV1 {
 /// anchor. Every record from the anchor on must follow the signer and handover rules of
 /// [`ConformanceTrustAdmissionV1::from_chain_v1`], and no record may list an operator key as a
 /// root. The whole chain must meet that function's TPS1 continuity and minimum protocol rules,
-/// and every bound TPS1 the rule of [`trust_snapshot_single_root_v1`].
+/// its newest policy must not outlive its TPS1, and every bound TPS1 must meet the rule of
+/// [`trust_snapshot_single_root_v1`].
 ///
 /// # Errors
 /// Returns the closed [`ConformanceTrustPinErrorV1`] of the first failing check.
@@ -692,6 +689,15 @@ pub fn check_conformance_trust_pins_v1(
         .map_err(ConformanceTrustPinErrorV1::Signer)?;
     let snapshots = bound_snapshots(&policies, trust_policy_snapshots)
         .and_then(|snapshots| check_continuity(&policies, &snapshots).map(|()| snapshots))
+        .and_then(|snapshots| {
+            policies
+                .last()
+                .iter()
+                .try_for_each(|(current, _)| {
+                    check_outlives(current, &snapshots[&current.trust_policy_snapshot_digest])
+                })
+                .map(|()| snapshots)
+        })
         .map_err(ConformanceTrustPinErrorV1::Continuity)?;
     if snapshots
         .values()
@@ -907,6 +913,21 @@ fn rolls_back(
         }
     }
     Ok(rolled_back)
+}
+
+/// Refuse a current policy that outlives the TPS1 snapshot it binds.
+fn check_outlives(
+    policy: &ConformanceTrustPolicyV1,
+    snapshot: &TrustPolicySnapshotV1,
+) -> Result<(), ConformanceTrustAdmissionErrorV1> {
+    if outlives(
+        &policy.offline_valid_through,
+        &snapshot.offline_valid_through,
+    ) {
+        Err(ConformanceTrustAdmissionErrorV1::PolicyOutlivesSnapshot)
+    } else {
+        Ok(())
+    }
 }
 
 /// Whether a policy valid through `policy` outlives a snapshot valid through `snapshot`. An

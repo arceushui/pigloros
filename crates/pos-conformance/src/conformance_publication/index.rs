@@ -232,11 +232,10 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
     }
 
     fn check(&self) -> Result<(), Error> {
-        let unbounded = |objects: &[[u8; 32]]| {
-            objects.is_empty() || objects.len() > MAX_PUBLISHED_TRUST_POLICIES_V1
-        };
-        if unbounded(&self.trust_policy_objects)
-            || unbounded(&self.trust_snapshot_objects)
+        if self.trust_policy_objects.is_empty()
+            || self.trust_policy_objects.len() > MAX_PUBLISHED_TRUST_POLICIES_V1
+            || self.trust_snapshot_objects.is_empty()
+            || self.trust_snapshot_objects.len() > self.trust_policy_objects.len()
             || self.claim_layers.is_empty()
         {
             Err(Error::FieldOutOfBounds)

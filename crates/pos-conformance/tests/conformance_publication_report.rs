@@ -516,15 +516,15 @@ fn the_index_codec_is_canonical_and_bounded() -> TestResult {
         edited(|index| index.trust_snapshot_objects.clear()),
         out_of_bounds
     );
+    // No more snapshots than policies.
     assert_eq!(
-        edited(|index| {
-            index.trust_snapshot_objects = vec![[1; 32]; MAX_PUBLISHED_TRUST_POLICIES_V1 + 1];
-        }),
+        edited(|index| index.trust_snapshot_objects = vec![[1; 32]; 2]),
         out_of_bounds
     );
     assert_eq!(
         edited(|index| {
-            index.trust_snapshot_objects = vec![[1; 32]; MAX_PUBLISHED_TRUST_POLICIES_V1];
+            index.trust_policy_objects = vec![[1; 32]; 2];
+            index.trust_snapshot_objects = vec![[1; 32]; 2];
         }),
         None
     );
