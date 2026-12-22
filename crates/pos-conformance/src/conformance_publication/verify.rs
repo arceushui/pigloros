@@ -1,15 +1,17 @@
 //! Verification of a report from the bytes of a store alone.
 
+use super::evaluator_release::verify_release_for_report;
 use super::{
     admission, check_labels, claim_layers, decode_added, ConformancePublicationErrorV1,
     ConformancePublicationIndexV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
     ConformanceTrustBundleV1, ConformanceTrustPinsV1, PublishedObjectKindV1, PublishedObjectV1,
-    VerifiedPublishedReportV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
+    VerifiedPublishedReportV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+    MAX_PUBLISHED_OBJECT_BYTES_V1,
 };
 use crate::{
     verify_report_attestation_v1, ConformanceHistoryRecordKindV1 as Kind, ConformanceReportV1,
-    ConformanceWithdrawalV1, ConformanceWithdrawnReportV1, ProfileLifecycleV1,
-    ReportAttestationArtifactsV1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
+    ConformanceTrustAdmissionV1, ConformanceWithdrawalV1, ConformanceWithdrawnReportV1,
+    ProfileLifecycleV1, ReportAttestationArtifactsV1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
     MAX_REPORT_ATTESTATION_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 
@@ -123,9 +125,10 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             index.limitations_object,
             MAX_PUBLISHED_OBJECT_BYTES_V1,
         )?;
+        let admission = admission(trust)?;
         let attestation = verify_report_attestation_v1(
             &envelope,
-            &admission(trust)?,
+            &admission,
             ReportAttestationArtifactsV1 {
                 subject_artifact: &subject,
                 profile_cpf1: &profile,
@@ -141,7 +144,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         {
             return Err(ConformancePublicationErrorV1::IndexMismatch);
         }
-        check_labels(report, &limitations)?;
+        self.check_release_and_labels(index, &admission, &evaluator_binary, &limitations, report)?;
         let (lifecycle, withdrawals) = self.history_state(report)?;
         Ok(VerifiedPublishedReportV1 {
             attestation,
@@ -149,6 +152,26 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             lifecycle,
             withdrawals,
         })
+    }
+
+    /// Read the stored evaluator release and check it with the label rules.
+    fn check_release_and_labels(
+        &self,
+        index: &ConformancePublicationIndexV1,
+        admission: &ConformanceTrustAdmissionV1,
+        evaluator_binary: &[u8],
+        limitations: &[u8],
+        report: &ConformanceReportV1,
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        let release = self.read_object(
+            PublishedObjectV1 {
+                kind: PublishedObjectKindV1::EvaluatorRelease,
+                name: index.evaluator_release_object,
+            },
+            MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+        )?;
+        verify_release_for_report(&release, admission, evaluator_binary, report)?;
+        check_labels(report, limitations)
     }
 
     /// Replay the latest history of the report's profile: its lifecycle and the withdrawals

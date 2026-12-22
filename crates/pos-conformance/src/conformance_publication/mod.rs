@@ -5,10 +5,14 @@
 //! Nothing is rewritten: a correction or withdrawal is a new record, and the only way to delete
 //! anything is [`ConformancePublisherV1::remove_retired_v1`], which first checks the CRT1
 //! retention bounds. Every report is Local-relaxation engineering evidence, at most Candidate,
-//! and never organizationally independent. Publication and verification work from bytes only;
+//! and never organizationally independent. A report is published only with the signed release
+//! statement of its evaluator binary, stored as an object beside the binary; the statement must
+//! be admitted by the trust policy, repeat the evaluator digests of the report and carry a
+//! protocol version not below the policy minimum. Publication and verification work from bytes only;
 //! nothing here uses the network. A store has one writer at a time: publication and removal
 //! check and then act, so concurrent writers must be serialised by the caller.
 
+mod evaluator_release;
 mod filesystem;
 mod index;
 mod removal;
@@ -30,9 +34,16 @@ use crate::{
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use evaluator_release::verify_release_for_report;
 use pos_crypto::dsse::DsseEnvelopeV1;
 use std::collections::BTreeSet;
 
+pub use evaluator_release::{
+    sign_evaluator_release_v1, verify_evaluator_release_v1, EvaluatorReleaseErrorV1,
+    EvaluatorReleaseV1, VerifiedEvaluatorReleaseV1, EVALUATOR_RELEASE_PREDICATE_SCHEMA_V1,
+    EVALUATOR_RELEASE_PREDICATE_TYPE_V1, EVALUATOR_RELEASE_SUBJECT_NAME_V1,
+    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+};
 pub use filesystem::FilesystemPublicationStoreV1;
 pub use index::{
     ConformancePublicationIndexV1, EvidenceClassV1, LifecycleCeilingV1,
@@ -61,6 +72,9 @@ pub enum PublishedObjectKindV1 {
     FixtureBundle,
     /// An evaluator binary, named by its BLAKE3 digest.
     EvaluatorBinary,
+    /// The evaluator-release envelope of an evaluator binary, named by the BLAKE3 digest of its
+    /// bytes.
+    EvaluatorRelease,
     /// A limitations text, named by its BLAKE3 digest.
     Limitations,
     /// A CTP1 trust policy, named by the BLAKE3 digest of its bytes.
@@ -70,6 +84,34 @@ pub enum PublishedObjectKindV1 {
 }
 
 impl PublishedObjectKindV1 {
+    /// Every kind.
+    pub const ALL: [Self; 9] = [
+        Self::ReportAttestation,
+        Self::SubjectArtifact,
+        Self::Profile,
+        Self::FixtureBundle,
+        Self::EvaluatorBinary,
+        Self::EvaluatorRelease,
+        Self::Limitations,
+        Self::TrustPolicy,
+        Self::TrustSnapshot,
+    ];
+
+    /// The store directory and file name of the kind.
+    pub(crate) const fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ReportAttestation => ("attestation", "envelope.json"),
+            Self::SubjectArtifact => ("subject", "subject.bin"),
+            Self::Profile => ("profile", "profile.cpf1"),
+            Self::FixtureBundle => ("fixture-bundle", "bundle.cfb1"),
+            Self::EvaluatorBinary => ("evaluator", "evaluator.bin"),
+            Self::EvaluatorRelease => ("evaluator-release", "release.json"),
+            Self::Limitations => ("limitations", "limitations.md"),
+            Self::TrustPolicy => ("trust-policy", "policy.ctp1"),
+            Self::TrustSnapshot => ("trust-snapshot", "snapshot.tps1"),
+        }
+    }
+
     /// The artifact kind of a removable object kind.
     pub(crate) const fn removal_kind(self) -> Option<ConformanceArtifactKindV1> {
         match self {
@@ -179,6 +221,12 @@ pub enum ConformancePublicationErrorV1 {
     TrustBundle(ConformanceTrustAdmissionErrorV1),
     #[error("the report attestation is refused: {0}")]
     Attestation(ReportAttestationErrorV1),
+    #[error("the evaluator release is refused: {0}")]
+    EvaluatorRelease(EvaluatorReleaseErrorV1),
+    #[error("the evaluator release does not describe the evaluator the report names")]
+    EvaluatorReleaseMismatch,
+    #[error("the evaluator protocol version is below the trust policy minimum")]
+    EvaluatorProtocolBelowMinimum,
     #[error("a report index entry is invalid: {0}")]
     IndexInvalid(ConformanceGovernanceErrorV1),
     #[error("a governance record is refused: {0}")]
@@ -246,6 +294,8 @@ pub struct ConformanceTrustBundleV1<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct ReportPublicationV1<'a> {
     pub envelope: &'a [u8],
+    /// The evaluator-release envelope of `artifacts.evaluator_binary`.
+    pub evaluator_release: &'a [u8],
     pub artifacts: ReportAttestationArtifactsV1<'a>,
     pub limitations: &'a [u8],
     pub trust: ConformanceTrustBundleV1<'a>,
@@ -323,8 +373,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// Verify a signed report fully, then publish its objects and last its index entry.
     ///
     /// # Errors
-    /// Returns the first refusal: a size bound, the trust bundle, the attestation, a label
-    /// rule, a removed object or report, or a conflicting entry already in the store.
+    /// Returns the first refusal: a size bound, the trust bundle, the attestation, the
+    /// evaluator release, a label rule, a removed object or report, or a conflicting entry already in the store.
     pub fn publish_report_v1(
         &mut self,
         input: &ReportPublicationV1<'_>,
@@ -336,7 +386,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         let verified = verify_report_attestation_v1(input.envelope, &admission, input.artifacts)
             .map_err(ConformancePublicationErrorV1::Attestation)?;
         let report = verified.report();
-        check_labels(report, input.limitations)?;
+        check_release_and_labels(input, &admission, report)?;
         let mut index = ConformancePublicationIndexV1 {
             report_digest: report.report_digest,
             attestation_object: *blake3::hash(input.envelope).as_bytes(),
@@ -344,6 +394,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             profile_digest: report.profile_digest,
             fixture_bundle_object: report.fixture_bundle_digest,
             evaluator_object: report.evaluator_binary_digest,
+            evaluator_release_object: *blake3::hash(input.evaluator_release).as_bytes(),
             limitations_object: report.limitations_digest,
             trust_policy_objects: input
                 .trust
@@ -379,6 +430,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             artifacts.profile_cpf1,
             artifacts.fixture_bundle,
             artifacts.evaluator_binary,
+            input.evaluator_release,
             input.limitations,
         ]
         .into_iter()
@@ -603,16 +655,24 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         bytes: &[u8],
     ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
         let outcome = self.store.create(&entry, bytes)?;
-        if outcome == CreateOutcomeV1::AlreadyExists
-            && self
-                .store
-                .read(&entry, MAX_PUBLISHED_OBJECT_BYTES_V1)?
-                .as_deref()
-                != Some(bytes)
-        {
+        if outcome == CreateOutcomeV1::AlreadyExists && !self.holds_exactly(&entry, bytes)? {
             return Err(ConformancePublicationErrorV1::DigestConflict(entry));
         }
         Ok(outcome)
+    }
+
+    /// Whether the stored entry has exactly these bytes. A stored entry longer than `bytes`
+    /// differs.
+    fn holds_exactly(
+        &self,
+        entry: &StoreEntryV1,
+        bytes: &[u8],
+    ) -> Result<bool, ConformancePublicationErrorV1> {
+        match self.store.read(entry, bytes.len()) {
+            Ok(stored) => Ok(stored.as_deref() == Some(bytes)),
+            Err(ConformancePublicationErrorV1::InputTooLarge) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn read_required(
@@ -799,11 +859,26 @@ fn admission(
 }
 
 fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
+    within_bounds_with(input, MAX_PUBLISHED_OBJECT_BYTES_V1)
+}
+
+fn within_bounds_with(input: &ReportPublicationV1<'_>, max_object_bytes: usize) -> bool {
     let artifacts = &input.artifacts;
     let chain = input.trust.policy_chain;
     chain.len() <= MAX_PUBLISHED_TRUST_POLICIES_V1
-        && input.envelope.len() <= MAX_REPORT_ATTESTATION_BYTES_V1
-        && input.trust.trust_policy_snapshot.len() <= MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1
+        && [
+            (input.envelope.len(), MAX_REPORT_ATTESTATION_BYTES_V1),
+            (
+                input.evaluator_release.len(),
+                MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+            ),
+            (
+                input.trust.trust_policy_snapshot.len(),
+                MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+            ),
+        ]
+        .iter()
+        .all(|(length, maximum)| length <= maximum)
         && chain
             .iter()
             .all(|policy| policy.len() <= MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1)
@@ -815,7 +890,22 @@ fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
             input.limitations,
         ]
         .iter()
-        .all(|bytes| bytes.len() <= MAX_PUBLISHED_OBJECT_BYTES_V1)
+        .all(|bytes| bytes.len() <= max_object_bytes)
+}
+
+/// The evaluator release and label rules every published report must meet.
+fn check_release_and_labels(
+    input: &ReportPublicationV1<'_>,
+    admission: &ConformanceTrustAdmissionV1,
+    report: &ConformanceReportV1,
+) -> Result<(), ConformancePublicationErrorV1> {
+    verify_release_for_report(
+        input.evaluator_release,
+        admission,
+        input.artifacts.evaluator_binary,
+        report,
+    )?;
+    check_labels(report, input.limitations)
 }
 
 /// The sorted, distinct claim layers of a report's cases.
@@ -896,8 +986,12 @@ fn labelled(text: &NormalizedText, layer: ClaimLayerV1) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{labelled, normalized};
-    use crate::ClaimLayerV1;
+    use super::{
+        labelled, normalized, within_bounds, within_bounds_with, ConformanceTrustBundleV1,
+        ConformanceTrustPinsV1, ReportPublicationV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+        MAX_PUBLISHED_OBJECT_BYTES_V1, MAX_PUBLISHED_TRUST_POLICIES_V1,
+    };
+    use crate::{ClaimLayerV1, ConformanceTrustAnchorV1, ReportAttestationArtifactsV1};
 
     const WRAPPED: &str = "For the artifact-integrity layer: results are Local-relaxation\n  engineering evidence,\nnot hosted conformance.\n";
 
@@ -931,5 +1025,61 @@ mod tests {
         assert!(holds(text, ClaimLayerV1::ReplayConformance));
         assert!(holds(text, ClaimLayerV1::GatewayClientConformance));
         assert!(!holds(text, ClaimLayerV1::PluginConformance));
+    }
+
+    fn input(objects: [&[u8]; 5]) -> ReportPublicationV1<'_> {
+        let [subject_artifact, profile_cpf1, fixture_bundle, evaluator_binary, limitations] =
+            objects;
+        ReportPublicationV1 {
+            envelope: &[],
+            evaluator_release: &[],
+            artifacts: ReportAttestationArtifactsV1 {
+                subject_artifact,
+                profile_cpf1,
+                fixture_bundle,
+                evaluator_binary,
+            },
+            limitations,
+            trust: ConformanceTrustBundleV1 {
+                policy_chain: &[],
+                trust_policy_snapshot: &[],
+                pins: ConformanceTrustPinsV1 {
+                    operator_public_key: [0; 32],
+                    anchor: ConformanceTrustAnchorV1 {
+                        epoch: 0,
+                        policy_digest: [0; 32],
+                    },
+                    trusted_utc_second: 0,
+                },
+            },
+        }
+    }
+
+    /// Five empty objects except for `bytes` at `position`.
+    fn only(position: usize, bytes: &[u8]) -> [&[u8]; 5] {
+        std::array::from_fn(|index| if index == position { bytes } else { &[] })
+    }
+
+    #[test]
+    fn each_object_has_its_own_size_bound() {
+        const MAX: usize = 16;
+        for position in 0..5 {
+            assert!(
+                within_bounds_with(&input(only(position, &[0; MAX])), MAX),
+                "{position} at"
+            );
+            assert!(
+                !within_bounds_with(&input(only(position, &[0; MAX + 1])), MAX),
+                "{position} beyond"
+            );
+        }
+    }
+
+    #[test]
+    fn the_published_bounds_are_the_documented_ones() {
+        assert_eq!(MAX_PUBLISHED_OBJECT_BYTES_V1, 1 << 30);
+        assert_eq!(MAX_PUBLISHED_TRUST_POLICIES_V1, 64);
+        assert_eq!(MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, 65_536);
+        assert!(within_bounds(&input([&[]; 5])));
     }
 }

@@ -1977,3 +1977,69 @@ fn payloads_over_the_record_maximum_are_corrupt() {
         Err(RecordErrorV1::Corrupt)
     );
 }
+
+fn replay_of(head: &[u8], length: usize) -> Vec<u8> {
+    let mut payload = [head, &REPLAY_TEXT].concat();
+    payload.resize(length, 0);
+    payload
+}
+
+fn replay_head(head: &[u8]) -> bool {
+    is_replay_claim(&replay_of(head, 20))
+}
+
+const REPLAY_TEXT: [u8; 5] = [0x64, b'R', b'R', b'Q', b'1'];
+
+#[test]
+fn a_replay_claim_is_a_shortest_form_array_that_starts_with_its_magic() {
+    let full = replay_of(&[0x82], MAX_RECORD_BYTES);
+    assert!(is_replay_claim(&full));
+    assert!(replay_head(&[0x80]));
+    assert!(replay_head(&[0x81]));
+    assert!(replay_head(&[0x82]));
+    assert!(replay_head(&[0x97]));
+    assert!(replay_head(&[0x98, 24]));
+    assert!(replay_head(&[0x98, 255]));
+    assert!(replay_head(&[0x99, 1, 0]));
+    assert!(replay_head(&[0x99, 255, 255]));
+}
+
+#[test]
+fn a_replay_claim_over_the_record_maximum_is_not_one() {
+    let over = replay_of(&[0x82], MAX_RECORD_BYTES + 1);
+    assert!(!is_replay_claim(&over));
+}
+
+#[test]
+fn a_replay_claim_with_a_non_canonical_head_is_not_one() {
+    let indefinite = [0x9f, 0x64, b'R', b'R', b'Q', b'1', 0xff];
+    let wide_text = [0x82, 0x78, 0x04, b'R', b'R', b'Q', b'1', 0x00];
+    assert!(!is_replay_claim(&indefinite));
+    assert!(!is_replay_claim(&wide_text));
+    assert!(!replay_head(&[0x98, 23]));
+    assert!(!replay_head(&[0x99, 0, 255]));
+    assert!(!replay_head(&[0x9a, 0, 1, 0, 0]));
+    assert!(!replay_head(&[0x7f]));
+}
+
+#[test]
+fn a_replay_claim_with_a_truncated_wide_head_is_not_one() {
+    assert!(!is_replay_claim(&[0x98]));
+    assert!(!is_replay_claim(&[0x99]));
+    assert!(!is_replay_claim(&[0x99, 1]));
+}
+
+#[test]
+fn anything_else_is_not_a_replay_claim() {
+    let other_magic = [0x82, 0x64, b'F', b'R', b'Q', b'1', 0x00];
+    let map = [0xa1, 0x64, b'R', b'R', b'Q', b'1', 0x00];
+    let bytes = [0x82, 0x44, b'R', b'R', b'Q', b'1', 0x00];
+    let short = [0x82, 0x63, b'R', b'R', b'Q'];
+    let fork = fork_claim().to_payload().unwrap_or_default();
+    assert!(!is_replay_claim(&other_magic));
+    assert!(!is_replay_claim(&map));
+    assert!(!is_replay_claim(&bytes));
+    assert!(!is_replay_claim(&short));
+    assert!(!is_replay_claim(&fork));
+    assert!(!is_replay_claim(&[]));
+}

@@ -3,18 +3,25 @@
 
 pub mod support;
 
-use pos_conformance::conformance_publication::ConformancePublicationErrorV1;
+use pos_conformance::conformance_publication::{
+    ConformancePublicationErrorV1, EvaluatorReleaseErrorV1,
+    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+};
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactKindV1, ConformanceHistoryRecordKindV1 as Kind,
     ConformanceHistoryV1, ConformanceRetentionV1, ConformanceTrustAdmissionErrorV1,
     ConformanceWithdrawalReasonV1, ConformanceWithdrawalV1, TrustPolicySnapshotV1,
     MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
+use pos_core::KeyRoleV1;
+use pos_crypto::dsse::DsseParseErrorV1;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
-use support::publication_fixture::{copy_tree, hex, operator, signer_key_id, Inputs, Sandbox};
+use support::publication_fixture::{
+    copy_tree, hex, operator, release_envelope, signer_key_id, standard_release, Inputs, Sandbox,
+};
 use support::TestResult;
 
 struct Run {
@@ -48,12 +55,13 @@ impl Cli {
     fn new() -> TestResult<Self> {
         let sandbox = Sandbox::new()?;
         let inputs = Inputs::new()?;
-        let files: [(&str, &[u8]); 8] = [
+        let files: [(&str, &[u8]); 9] = [
             ("envelope.json", &inputs.envelope),
             ("subject.bin", &inputs.subject),
             ("profile.cpf1", &inputs.profile),
             ("bundle.cfb1", &inputs.fixture_bundle),
             ("evaluator.bin", &inputs.evaluator),
+            ("release.json", &inputs.evaluator_release),
             ("limitations.md", &inputs.limitations),
             ("policy.ctp1", &inputs.chain[0]),
             ("snapshot.tps1", &inputs.snapshot),
@@ -98,6 +106,7 @@ impl Cli {
             ("--profile", "profile.cpf1"),
             ("--fixture-bundle", "bundle.cfb1"),
             ("--evaluator", "evaluator.bin"),
+            ("--evaluator-release", "release.json"),
             ("--limitations", "limitations.md"),
         ] {
             arguments.extend([flag.to_owned(), self.file(name)]);
@@ -316,6 +325,7 @@ fn bad_usage_exits_two_with_a_usage_line() -> TestResult {
         ("--profile", "profile.cpf1"),
         ("--fixture-bundle", "bundle.cfb1"),
         ("--evaluator", "evaluator.bin"),
+        ("--evaluator-release", "release.json"),
         ("--limitations", "limitations.md"),
         ("--trust-policy", "policy.ctp1"),
     ] {
@@ -387,6 +397,7 @@ fn files_for(cli: &Cli, store: &str, replaced: Option<&str>) -> Vec<String> {
         ("--profile", "profile.cpf1"),
         ("--fixture-bundle", "bundle.cfb1"),
         ("--evaluator", "evaluator.bin"),
+        ("--evaluator-release", "release.json"),
         ("--limitations", "limitations.md"),
         ("--trust-policy", "policy.ctp1"),
         ("--trust-snapshot", "snapshot.tps1"),
@@ -413,6 +424,7 @@ fn an_unreadable_input_or_missing_store_is_refused_at_its_own_step() -> TestResu
         "--profile",
         "--fixture-bundle",
         "--evaluator",
+        "--evaluator-release",
         "--limitations",
         "--trust-policy",
         "--trust-snapshot",
@@ -514,6 +526,55 @@ fn an_input_file_is_refused_only_beyond_its_size_bound() -> TestResult {
     let beyond = cli.publish_report(&store)?;
     assert_eq!(beyond.code, Some(1));
     assert_eq!(beyond.stderr, too_large);
+    Ok(())
+}
+
+#[test]
+fn a_release_the_evaluator_does_not_have_refuses_the_publication() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    run(&["init", &store])?;
+    let release = cli.sandbox.path("release.json");
+    let malformed = ConformancePublicationErrorV1::EvaluatorRelease(
+        EvaluatorReleaseErrorV1::BoundedParse(DsseParseErrorV1::Malformed),
+    );
+    fs::write(
+        &release,
+        vec![b' '; MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1],
+    )?;
+    let at_bound = cli.publish_report(&store)?;
+    assert_eq!(at_bound.code, Some(1));
+    assert_eq!(at_bound.stderr, format!("refused: {malformed}\n"));
+    fs::write(
+        &release,
+        vec![b' '; MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1 + 1],
+    )?;
+    let beyond = cli.publish_report(&store)?;
+    assert_eq!(beyond.code, Some(1));
+    assert_eq!(
+        beyond.stderr,
+        format!(
+            "refused: {}\n",
+            ConformancePublicationErrorV1::InputTooLarge
+        )
+    );
+    let other = release_envelope(
+        b"another evaluator",
+        &standard_release(),
+        KeyRoleV1::ConformanceEvaluatorSigning,
+        9,
+    )?;
+    fs::write(&release, other)?;
+    let foreign = cli.publish_report(&store)?;
+    assert_eq!(foreign.code, Some(1));
+    assert_eq!(
+        foreign.stderr,
+        format!(
+            "refused: {}\n",
+            ConformancePublicationErrorV1::EvaluatorRelease(EvaluatorReleaseErrorV1::SubjectDigest)
+        )
+    );
+    assert!(foreign.stdout.is_empty());
     Ok(())
 }
 

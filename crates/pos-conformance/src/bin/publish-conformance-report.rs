@@ -3,8 +3,8 @@
 //! ```text
 //! publish-conformance-report init <STORE>
 //! publish-conformance-report publish-report <STORE> --envelope F --subject F --profile F
-//!     --fixture-bundle F --evaluator F --limitations F --trust-policy F [--trust-policy F]...
-//!     --trust-snapshot F <PINS>
+//!     --fixture-bundle F --evaluator F --evaluator-release F --limitations F --trust-policy F
+//!     [--trust-policy F]... --trust-snapshot F <PINS>
 //! publish-conformance-report verify <STORE> --report-digest HEX <PINS>
 //!     [--trust-policy F... --trust-snapshot F]
 //! publish-conformance-report publish-governance <STORE> --history F [--record F]...
@@ -22,7 +22,8 @@
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1, ConformancePublisherV1, ConformanceTrustBundleV1,
     ConformanceTrustPinsV1, FilesystemPublicationStoreV1, GovernancePublicationV1,
-    PublicationOutcomeV1, RemovalRequestV1, ReportPublicationV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
+    PublicationOutcomeV1, RemovalRequestV1, ReportPublicationV1,
+    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, MAX_PUBLISHED_OBJECT_BYTES_V1,
 };
 use pos_conformance::{
     decode_hex_digest, hex_digest, parse_offline_valid_through_v1, ConformanceTrustAnchorV1,
@@ -92,6 +93,7 @@ fn run(arguments: &[OsString]) -> Outcome {
                 "profile",
                 "fixture-bundle",
                 "evaluator",
+                "evaluator-release",
                 "limitations",
                 "trust-policy",
                 "trust-snapshot",
@@ -121,26 +123,50 @@ fn run(arguments: &[OsString]) -> Outcome {
     }
 }
 
+/// The input files of one report publication.
+struct ReportFiles {
+    envelope: Vec<u8>,
+    subject: Vec<u8>,
+    profile: Vec<u8>,
+    fixture_bundle: Vec<u8>,
+    evaluator: Vec<u8>,
+    evaluator_release: Vec<u8>,
+    limitations: Vec<u8>,
+}
+
+impl ReportFiles {
+    fn load(flags: &Flags) -> Result<Self, Failure> {
+        Ok(Self {
+            envelope: flags.file("envelope", MAX_REPORT_ATTESTATION_BYTES_V1)?,
+            subject: flags.file("subject", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
+            profile: flags.file("profile", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
+            fixture_bundle: flags.file("fixture-bundle", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
+            evaluator: flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
+            evaluator_release: flags.file(
+                "evaluator-release",
+                MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+            )?,
+            limitations: flags.file("limitations", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
+        })
+    }
+}
+
 fn publish_report(store: &Path, flags: &Flags) -> Outcome {
-    let envelope = flags.file("envelope", MAX_REPORT_ATTESTATION_BYTES_V1)?;
-    let subject = flags.file("subject", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
-    let profile = flags.file("profile", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
-    let fixture_bundle = flags.file("fixture-bundle", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
-    let evaluator = flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
-    let limitations = flags.file("limitations", MAX_PUBLISHED_OBJECT_BYTES_V1)?;
+    let files = ReportFiles::load(flags)?;
     let trust = TrustFiles::load(flags)?;
     let mut publisher = ConformancePublisherV1::new(open(store)?);
     trust
         .with(|trust| {
             publisher.publish_report_v1(&ReportPublicationV1 {
-                envelope: &envelope,
+                envelope: &files.envelope,
+                evaluator_release: &files.evaluator_release,
                 artifacts: ReportAttestationArtifactsV1 {
-                    subject_artifact: &subject,
-                    profile_cpf1: &profile,
-                    fixture_bundle: &fixture_bundle,
-                    evaluator_binary: &evaluator,
+                    subject_artifact: &files.subject,
+                    profile_cpf1: &files.profile,
+                    fixture_bundle: &files.fixture_bundle,
+                    evaluator_binary: &files.evaluator,
                 },
-                limitations: &limitations,
+                limitations: &files.limitations,
                 trust: *trust,
             })
         })
