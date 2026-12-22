@@ -24,6 +24,10 @@ for _ in $(seq 60); do
 done
 [[ "${state}" == running || "${state}" == degraded ]]
 
+# systemd leaves the root mount private inside a container, so a credential
+# mount would never reach the unit; a booted host has it shared.
+docker exec "${container}" mount --make-rshared /
+
 docker exec --interactive "${container}" bash -s <<'PROBE'
 set -euo pipefail
 systemctl --version | head -n 1
