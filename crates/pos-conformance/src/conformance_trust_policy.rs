@@ -87,20 +87,6 @@ pub struct ConformanceTrustPolicyV1 {
 }
 
 impl ConformanceTrustPolicyV1 {
-    /// The roots of `role`.
-    #[must_use]
-    pub fn roots(&self, role: ConformanceTrustRoleV1) -> &[[u8; 32]] {
-        // Indexed by the role's value, so the lists are in the order of the variants.
-        let lists: [&Vec<[u8; 32]>; ConformanceTrustRoleV1::ALL.len()] = [
-            &self.evaluator_release_roots,
-            &self.report_signing_roots,
-            &self.history_signing_roots,
-            &self.trap_reproduction_roots,
-            &self.non_interference_evidence_roots,
-        ];
-        lists[role as usize]
-    }
-
     /// Validate every bound, list order and the role separation of the roots.
     ///
     /// # Errors
