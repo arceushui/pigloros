@@ -226,27 +226,30 @@ import_cache() {
 
 # Every kernel cache release of every architecture and key, newest first, one
 # "TAG<TAB>STATE<TAB>TIME<TAB>ID<TAB>RUN<TAB>ATTEMPT" line each: a published
-# release holding its fully uploaded asset, timed by that upload, or a draft,
+# release holding its fully uploaded asset, timed by its publication, or a draft,
 # whose upload never finished, timed by its last change. The run id and attempt
-# order releases of the same second. A release without a tag name, a numeric id
-# or a timestamp gets no line, so no field is ever empty and the fields cannot
-# shift.
+# order releases of the same second. A release without a tag name, a positive
+# integer id, a list of assets or a real timestamp gets no line, so no field is
+# ever empty and the fields cannot shift.
 kernel_releases() {
   gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '
     def timestamp: strings
-      | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"));
+      | select(test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z"))
+      | select(. as $text | try (fromdateiso8601 | todateiso8601 == $text) catch false);
     .[]
     | (.tag_name // "") as $tag
     | select($tag | test("^qemu-kernel-.+-[0-9a-z]{32}[.][0-9]+[.][0-9]+$"))
     | ($tag | split(".")) as $parts
-    | (.id | numbers | tostring | select(test("^[0-9]+$"))) as $id
+    | (.id | numbers | select(. > 0 and . == floor) | floor | tostring
+        | select(test("\\A[1-9][0-9]*\\z"))) as $id
     | if .draft then
         ((.updated_at | timestamp) // (.created_at | timestamp)) as $time
         | [$tag, "draft", $time, $id, $parts[-2], $parts[-1]]
       else
-        (.assets // [])[]
+        (.published_at | timestamp) as $time
+        | (.assets | arrays)[]
+        | objects
         | select(.state == "uploaded" and .name == ($parts[:-2] | join(".")) + ".tar")
-        | (.created_at | timestamp) as $time
         | [$tag, "published", $time, $id, $parts[-2], $parts[-1]]
       end
     | @tsv' |
@@ -342,16 +345,16 @@ publish_cache() {
 # lands after a kernel-touching one, the earlier run is no longer the tip and
 # pruning waits for the next kernel-touching push.
 #
-# Of the current kernel the newest release stays, and the ones it superseded go
-# once it is an hour old: a fetch that listed before it was published may still
-# be downloading one of them. A release of another kernel goes only when it is
+# Of the current kernel the newest release stays, and each older one goes once
+# the release that replaced it has been published for an hour: a fetch that
+# listed before that may still be downloading it. A release of another kernel goes only when it is
 # more than a week old and is not the newest of those; that guards a push
 # landing between the tip check and the listing. A draft was never fetchable and
 # goes after a day, longer than any publish.
 prune() {
   local LC_ALL=C
   local current releases tag state created id rest cutoff draft_cutoff superseded_cutoff tip
-  local current_time="" other_kept=false
+  local newer="" superseded other_kept=false
   # A rerun of an older main commit must not prune: the kernel pull requests
   # fetch belongs to main's tip.
   tip="$(gh api "repos/${GH_REPO}/commits/main" --jq .sha)"
@@ -377,10 +380,10 @@ prune() {
       continue
     fi
     if [[ ${tag%.*.*} == "${current}" ]]; then
-      if [[ -z ${current_time} ]]; then
-        current_time="${created}"
-        continue
-      elif ! [[ ${current_time} < "${superseded_cutoff}" ]]; then
+      # Newest first, so the line before is the release that replaced this one.
+      superseded="${newer}"
+      newer="${created}"
+      if [[ -z ${superseded} ]] || ! [[ ${superseded} < "${superseded_cutoff}" ]]; then
         continue
       fi
     elif [[ ${other_kept} == false ]]; then

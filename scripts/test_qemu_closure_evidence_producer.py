@@ -2068,7 +2068,7 @@ esac
                 state: str = "uploaded", release_id: int = 1) -> dict:
         """A release as the REST API lists it, holding one asset."""
         return {"id": release_id, "tag_name": self.tag(asset) if tag is None else tag, "draft": draft,
-                "created_at": created, "updated_at": created,
+                "created_at": created, "updated_at": created, "published_at": created,
                 "assets": [{"name": asset, "state": state, "created_at": created}]}
 
     def stub_gh(self, assets: tuple[tuple[str, str], ...] = (), releases: tuple[dict, ...] = (),
@@ -2327,44 +2327,80 @@ esac
                 self.assertEqual(self.gh_calls()[2:],
                                  [f"gh release delete {superseded} --cleanup-tag --yes"] if deleted else [])
 
+    def test_prune_gates_each_superseded_release_on_the_one_that_replaced_it(self):
+        oldest, middle, newest = (self.tag(self.ASSET, run) for run in (1, 2, 3))
+        self.stub_gh(releases=(
+            self.release(self.ASSET, tag=oldest),
+            self.release(self.ASSET, self.ago(minutes=120), middle),
+            self.release(self.ASSET, self.ago(minutes=5), newest),
+        ))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_calls()[2:], [f"gh release delete {oldest} --cleanup-tag --yes"])
+
+    def test_prune_times_the_grace_from_publication_not_from_the_upload(self):
+        newer = self.release(self.ASSET, tag=self.tag(self.ASSET, 2))
+        newer["published_at"] = self.ago(minutes=5)
+        self.stub_gh(releases=(self.release(self.ASSET), newer))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_calls()[2:], [])
+
+    BAD_TIMES = (None, "", "7", "yesterday", "2026-13-01T00:00:00Z", "2026-02-30T00:00:00Z",
+                 "2026-01-01T00:00:00Z\n", "x2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00", 7, True)
+
     def test_prune_times_a_draft_by_its_last_change_or_else_its_creation(self):
         old, recent = self.OLD, self.ago(minutes=60)
-        cases = ((11, recent, old), (12, old, recent), (13, "", old), (14, None, old), (15, "", recent))
-        drafts = []
-        for release_id, updated, created in cases:
+        cases = [(recent, old, False), (old, recent, True)]
+        cases += [(bad, old, True) for bad in self.BAD_TIMES]
+        cases += [("", recent, False)]
+        drafts, expected = [], []
+        for release_id, (updated, created, deleted) in enumerate(cases, start=11):
             draft = self.release(self.ASSET, draft=True, release_id=release_id)
             draft.update(updated_at=updated, created_at=created)
             drafts.append(draft)
-        absent = self.release(self.ASSET, draft=True, release_id=16)
+            if deleted:
+                expected.append(f"gh api -X DELETE repos/owner/repo/releases/{release_id}")
+        absent = self.release(self.ASSET, draft=True, release_id=99)
         del absent["updated_at"]
         self.stub_gh(releases=(*drafts, absent))
         result = self.run_cache("prune", "x86_64")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sorted(self.gh_calls()[2:]),
-                         [f"gh api -X DELETE repos/owner/repo/releases/{i}" for i in (12, 13, 14, 16)])
+                         sorted([*expected, "gh api -X DELETE repos/owner/repo/releases/99"]))
 
-    def test_prune_deletes_nothing_for_rows_with_empty_or_missing_fields(self):
-        # Every release here is old, so each would be deleted if a missing
-        # field were filled by the one after it.
+    def test_prune_passes_a_whole_number_id_as_plain_digits(self):
+        self.stub_gh(releases=tuple(self.release(self.ASSET, draft=True, release_id=release_id)
+                                    for release_id in (7.0, 1e5, 312345678)))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(self.gh_calls()[2:]), [
+            f"gh api -X DELETE repos/owner/repo/releases/{release_id}"
+            for release_id in (100000, 312345678, 7)
+        ])
+
+    def test_prune_deletes_nothing_for_rows_with_invalid_or_missing_fields(self):
+        # Every release here is old, so each would be deleted if it got a row.
         def broken(asset: str = self.OLD_ASSET, **fields) -> dict:
             release = self.release(asset, draft=fields.pop("draft", False), release_id=7)
             release.update(fields)
             return release
 
-        releases = [broken(draft=True, id=value) for value in (None, "", "7", 7.5, -7)]
-        releases += [broken(draft=True, updated_at=value, created_at=value) for value in (None, "", "7")]
+        ids = (None, "", "7", 0, 7.5, -7, True, False, [7])
+        releases = [broken(draft=draft, id=value) for draft in (True, False) for value in ids]
+        releases += [broken(draft=True, updated_at=value, created_at=value) for value in self.BAD_TIMES]
+        releases += [broken(self.ROTATED, published_at=value) for value in self.BAD_TIMES]
         releases += [broken(tag_name=value) for value in (None, "")]
-        releases += [broken(assets=value) for value in (None, [])]
-        for value in (None, "", "yesterday"):
-            release = broken(self.ROTATED)
-            release["assets"][0]["created_at"] = value
+        releases += [broken(assets=value) for value in (None, [], "asset", 7, True, {"a": {}}, ["asset"])]
+        for field in ("id", "published_at", "assets"):
+            release = broken()
+            del release[field]
             releases.append(release)
-        for release in (broken(draft=True), broken()):
-            del release["id"]
-            releases.append(release)
+        draft = broken(draft=True)
+        del draft["id"]
         # A newest other kernel, so any old release that got a row would go.
-        releases.append(self.release(self.OLD_ASSET.replace("xyz", "xy0"), self.ago(minutes=1)))
-        self.stub_gh(releases=tuple(releases))
+        newest = self.release(self.OLD_ASSET.replace("xyz", "xy0"), self.ago(minutes=1))
+        self.stub_gh(releases=(*releases, draft, newest))
         result = self.run_cache("prune", "x86_64")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.gh_calls(), [self.TIP_CALL, self.LISTING])
