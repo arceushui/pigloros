@@ -928,8 +928,7 @@ fn helper_process(
     }
 }
 
-/// The first file called `name` on `PATH`.
-pub(crate) fn executable_path(name: &str) -> Option<std::path::PathBuf> {
+fn executable_path(name: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|directory| directory.join(name))
