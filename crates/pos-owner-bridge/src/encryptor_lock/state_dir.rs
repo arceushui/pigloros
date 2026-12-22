@@ -40,17 +40,6 @@ pub enum OwnerStateBase {
     Home(PathBuf),
 }
 
-impl OwnerStateBase {
-    /// The owner state leaf.
-    #[must_use]
-    pub fn leaf(&self) -> PathBuf {
-        match self {
-            Self::Directory(directory) => directory.join("pigloros"),
-            Self::Home(home) => home.join(".local/state/pigloros"),
-        }
-    }
-}
-
 /// # Errors
 /// `Unset` when neither a non-empty `XDG_STATE_HOME` nor `HOME` is given;
 /// `NotAbsolute` when the selected value is relative or `HOME` is empty.
@@ -88,7 +77,10 @@ mod tests {
         xdg_state_home: Option<&OsStr>,
         home: Option<&OsStr>,
     ) -> Result<PathBuf, StateDirError> {
-        owner_state_base(xdg_state_home, home).map(|base| base.leaf())
+        owner_state_base(xdg_state_home, home).map(|base| match base {
+            OwnerStateBase::Directory(directory) => directory.join("pigloros"),
+            OwnerStateBase::Home(home) => home.join(".local/state/pigloros"),
+        })
     }
 
     fn os(value: &str) -> &OsStr {

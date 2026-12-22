@@ -1,5 +1,5 @@
 #![cfg(any(test, feature = "test-support"))]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use pos_core::owner_consent_permit::mint_owner_consent_permit;
@@ -84,7 +84,6 @@ pub struct OwnerRootV1 {
     store: QualifiedSqliteStoreV1,
     mac_key: SubjectAppendMacKeyV1,
     permit: OwnerConsentPermitV1,
-    state_leaf: PathBuf,
     // Declared last so the encryptor lock is released after the store.
     lock: SubjectEncryptorLock,
 }
@@ -96,16 +95,14 @@ impl OwnerRootV1 {
     /// `InterfaceUnavailable` if the encryptor lock, seams, or startup admission fails.
     pub fn compose(paths: &OwnerRootPathsV1<'_>) -> Result<Self, OwnerRootErrorV1> {
         let lock = acquire_lock(&paths.state_base).ok_or(OwnerRootErrorV1::InterfaceUnavailable)?;
-        let state_leaf = paths.state_base.leaf();
         let mut store = open_store(paths)?;
-        let bound = bind_seams(&mut store, &state_leaf)
+        let bound = bind_seams(&mut store, &lock.held_leaf())
             .and_then(|sealed| admit_readiness(&mut store, &lock).map(|()| sealed));
         match bound {
             Ok((permit, mac_key)) => Ok(Self {
                 store,
                 mac_key,
                 permit,
-                state_leaf,
                 lock,
             }),
             Err(error) => {

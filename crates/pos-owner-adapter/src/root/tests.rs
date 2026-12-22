@@ -1,6 +1,6 @@
 #![cfg(any(test, feature = "test-support"))]
-use std::fs::{self, Permissions};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 
 use pos_core::{
     EntityId, GatewayModeBindingErrorV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
@@ -156,6 +156,22 @@ fn a_symlinked_component_below_a_home_base_is_refused_and_not_followed() -> Test
         Some(OwnerRootErrorV1::InterfaceUnavailable)
     );
     assert_eq!(fs::read_dir(elsewhere.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn owner_files_stay_in_the_held_leaf_when_its_path_is_replaced() -> TestResult {
+    let fixture = installed(true)?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let moved = fixture.state.path().join("moved");
+    fs::rename(fixture.leaf(), &moved)?;
+    DirBuilder::new().mode(0o700).create(fixture.leaf())?;
+    root.load_or_create_signing_identity(1)?;
+    assert!(moved
+        .join(crate::root::signing_key::SIGNING_KEY_FILE_NAME)
+        .is_file());
+    assert_eq!(fs::read_dir(fixture.leaf())?.count(), 0);
+    root.close()?;
     Ok(())
 }
 

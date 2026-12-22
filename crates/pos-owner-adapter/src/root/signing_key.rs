@@ -38,7 +38,7 @@ impl OwnerRootV1 {
             .map_err(OwnerStoreCompositionErrorV1::Store)
             .map_err(report)
             .and_then(|read| read.ok().ok_or(OwnerRootErrorV1::InterfaceUnavailable))
-            .and_then(|registered| load_or_create(&self.state_leaf, registered))
+            .and_then(|registered| load_or_create(&self.lock.held_leaf(), registered))
             .and_then(|material| {
                 self.register_signing_identity(epoch, &material)
                     .map(|_registered| material)
