@@ -441,3 +441,16 @@ fn home_fallback_refuses_a_file_component_and_a_relative_home() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn the_held_leaf_stays_the_locked_directory_when_its_path_is_replaced() -> TestResult {
+    let root = Sandbox::new()?;
+    let guard = SubjectEncryptorLock::acquire(&root.0)?;
+    let (leaf, moved) = (root.0.join("pigloros"), root.0.join("moved"));
+    fs::rename(&leaf, &moved)?;
+    private_directory(&leaf)?;
+    fs::write(guard.held_leaf().join("marker"), b"held")?;
+    assert_eq!(fs::read(moved.join("marker"))?, b"held");
+    assert!(!leaf.join("marker").exists());
+    Ok(())
+}
