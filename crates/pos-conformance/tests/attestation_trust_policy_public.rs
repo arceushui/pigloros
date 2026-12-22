@@ -1125,6 +1125,10 @@ fn every_error_names_its_reason() {
         ),
         (PinError::BrokenChain.to_string(), "chain is broken"),
         (
+            PinError::Signer(AdmissionError::OperatorSignature).to_string(),
+            "signer rules: a CTP1 operator signature does not verify",
+        ),
+        (
             PinError::AnchorNotOnChain.to_string(),
             "not at or before the pinned checkpoint",
         ),
@@ -1491,30 +1495,81 @@ fn a_record_cannot_hand_over_to_itself_or_list_its_signer_as_a_root() -> TestRes
 }
 
 #[test]
-fn a_missing_or_invalid_revocation_node_is_refused() -> TestResult {
+fn a_revocation_node_is_read_only_when_a_lookup_or_the_keep_rule_needs_it() -> TestResult {
     let first = with(|_| {})?;
     let missing = with(|p| p.revocation_set_root = Some([0x66; 32]))?;
-    assert_eq!(load(&[&missing], NOW)?, Err(AdmissionError::RevocationSet));
+    let trust = load(&[&missing], NOW)??;
+    let unreadable = ConformanceKeyRefusalV1::RevocationSet;
+    assert_eq!(
+        admit(&trust, ConformanceTrustRoleV1::ReportSigning, REPORTER),
+        Err(unreadable)
+    );
+    assert_eq!(trust.is_checkpoint_revoked(&[0; 32]), Err(unreadable));
+    for (report, binary) in [([0; 32], [1; 32]), ([2; 32], [3; 32])] {
+        assert_eq!(
+            trust.check_artifact_revocation(&report, &binary),
+            Err(ConformanceArtifactRefusalV1::Trust(unreadable))
+        );
+    }
     let grown = successor(&first, 2, |p| p.revocation_set_root = Some([0x66; 32]))?;
     assert_eq!(
         load(&[&first, &grown], NOW)?,
         Err(AdmissionError::RevocationSet)
     );
-    // Bytes too short to name a node are ignored.
+    // Equal bytes may repeat, other bytes under one digest may not, and short bytes are ignored.
     let root = revoke(&[KEY_30]);
     let policy = with(|p| p.revocation_set_root = root)?;
     let nodes = recorded_nodes();
     let mut supplied: Vec<&[u8]> = nodes.iter().map(Vec::as_slice).collect();
+    supplied.extend(nodes.iter().map(Vec::as_slice));
     supplied.push(b"short");
-    assert!(ConformanceTrustAdmissionV1::from_chain_v1(
-        &[&policy],
-        &snapshot()?,
-        &supplied,
-        &operator_key(),
-        pinned(&policy)?,
-        NOW,
-    )
-    .is_ok());
+    let load_supplied = |supplied: &[&[u8]]| -> TestResult<_> {
+        Ok(ConformanceTrustAdmissionV1::from_chain_v1(
+            &[&policy],
+            &snapshot()?,
+            supplied,
+            &operator_key(),
+            pinned(&policy)?,
+            NOW,
+        ))
+    };
+    assert!(load_supplied(&supplied)?.is_ok());
+    let mut other = nodes.first().ok_or("a node")?.clone();
+    other[0] ^= 1;
+    supplied.push(&other);
+    assert_eq!(
+        load_supplied(&supplied)?,
+        Err(AdmissionError::RevocationSet)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_chain_that_does_not_stand_answers_no_revocation_question() -> TestResult {
+    let policy = with(|_| {})?;
+    let trust = load(&[&policy], NOW + 1)??;
+    let stale = ConformanceKeyRefusalV1::SnapshotStale;
+    assert_eq!(trust.is_checkpoint_revoked(&[0; 32]), Err(stale));
+    assert_eq!(
+        trust.check_artifact_revocation(&[0; 32], &[0; 32]),
+        Err(ConformanceArtifactRefusalV1::Trust(stale))
+    );
+    // A chain without the anchor or with a broken link is rolled back, whoever signed it.
+    let first = with(hand_over)?;
+    let second = successor_by(&first, 2, NEW_OPERATOR, |p| {
+        p.next_operator_public_key = None;
+    })?;
+    let unlinked = signed_by(base()?, OLD_OPERATOR)?;
+    let elsewhere = successor(&second, 3, |_| {})?;
+    for (chain, anchor) in [
+        (vec![&first[..], &second[..]], &elsewhere),
+        (vec![&first[..], &unlinked[..]], &first),
+    ] {
+        assert_eq!(
+            standing(&chain, anchor)?,
+            Ok(Err(ConformanceKeyRefusalV1::RolledBack))
+        );
+    }
     Ok(())
 }
 
@@ -1568,8 +1623,8 @@ fn only_a_listed_checkpoint_digest_is_revoked() -> TestResult {
             revoke(&[(Kind::Checkpoint, [0x71; 32]), (Kind::Report, [0x72; 32])]);
     })?;
     let trust = load(&[&policy], NOW)??;
-    assert!(trust.is_checkpoint_revoked(&[0x71; 32]));
-    assert!(!trust.is_checkpoint_revoked(&[0x72; 32]));
+    assert_eq!(trust.is_checkpoint_revoked(&[0x71; 32]), Ok(true));
+    assert_eq!(trust.is_checkpoint_revoked(&[0x72; 32]), Ok(false));
     Ok(())
 }
 
@@ -1598,6 +1653,25 @@ fn trust_pins_must_name_an_ancestor_their_key_signs() -> TestResult {
     assert_eq!(
         check_conformance_trust_pins_v1(&chain, &new, pinned(&first)?),
         Err(PinError::AnchorSignature)
+    );
+    // Records after the anchor follow the signer rules too.
+    let wrong = successor(&first, 2, |p| p.next_operator_public_key = None)?;
+    assert_eq!(
+        check_conformance_trust_pins_v1(&[&first, &wrong], &old, pinned(&first)?),
+        Err(PinError::Signer(AdmissionError::OperatorSignature))
+    );
+    let rooted = successor_by(&first, 2, NEW_OPERATOR, |p| {
+        p.next_operator_public_key = None;
+        p.history_signing_roots = vec![operator_key()];
+    })?;
+    assert_eq!(
+        check_conformance_trust_pins_v1(&[&first, &rooted], &old, pinned(&first)?),
+        Err(PinError::Signer(AdmissionError::OperatorKeyRoot))
+    );
+    let again = successor_by(&first, 2, NEW_OPERATOR, |_| {})?;
+    assert_eq!(
+        check_conformance_trust_pins_v1(&[&first, &again], &old, pinned(&first)?),
+        Err(PinError::Signer(AdmissionError::OperatorHandover))
     );
     assert_eq!(
         check_conformance_trust_pins_v1(&[&second, &first], &old, pinned(&first)?),

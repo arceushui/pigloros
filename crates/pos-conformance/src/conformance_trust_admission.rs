@@ -21,7 +21,7 @@ use crate::conformance_trust_policy::{
 use crate::trust_policy_snapshot::{TrustPolicySnapshotContractErrorV1, TrustPolicySnapshotV1};
 use ed25519_dalek::VerifyingKey;
 use pos_crypto::dsse::key_id_v1;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 
 /// The purpose a conformance key is admitted for. CTP1 keeps a separate root list per role.
@@ -91,6 +91,8 @@ pub enum ConformanceKeyRefusalV1 {
     SnapshotStale,
     /// No policy of the chain has the named digest.
     PolicyNotOnChain,
+    /// A node a lookup needs in the current revocation set is missing or invalid.
+    RevocationSet,
 }
 
 /// Why an attested artifact was refused.
@@ -100,6 +102,8 @@ pub enum ConformanceArtifactRefusalV1 {
     RevokedReport,
     /// The evaluator binary digest is revoked.
     RevokedEvaluatorBinary,
+    /// The trust cannot answer: the chain does not stand or its revocation set is unreadable.
+    Trust(ConformanceKeyRefusalV1),
 }
 
 /// The two trust steps of report-attestation verification.
@@ -152,7 +156,7 @@ pub enum ConformanceTrustAdmissionErrorV1 {
     /// The current CTP1 record does not extend the supplied TPS1 snapshot.
     #[error("the current CTP1 record does not extend the TPS1 snapshot")]
     SnapshotBinding,
-    /// A node of a revocation set is missing or invalid.
+    /// Revocation nodes conflict, or one the keep rule reads is missing or invalid.
     #[error("a CTP1 revocation set is missing a node or holds an invalid one")]
     RevocationSet,
 }
@@ -184,13 +188,39 @@ pub fn conformance_revoked_key_id_v1(key_id: &[u8; 32]) -> String {
 type ChainLink = (ConformanceTrustPolicyV1, [u8; 32]);
 
 /// The revocation-set nodes a caller supplies, by the record digest each one ends with.
-struct RevocationNodes<'a>(BTreeMap<[u8; 32], &'a [u8]>);
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RevocationNodes(BTreeMap<[u8; 32], Vec<u8>>);
 
-impl ManifestNodeSourceV1 for RevocationNodes<'_> {
+impl RevocationNodes {
+    /// Index `nodes`, or `None` when two different byte strings carry one digest.
+    fn new(nodes: &[&[u8]]) -> Option<Self> {
+        let mut index = BTreeMap::new();
+        for bytes in nodes {
+            if let Some(digest) = bytes.last_chunk() {
+                if index
+                    .insert(*digest, bytes.to_vec())
+                    .is_some_and(|other| other != *bytes)
+                {
+                    return None;
+                }
+            }
+        }
+        Some(Self(index))
+    }
+
+    const fn sets(&self) -> ConformanceManifestTrieV1<'_, Self> {
+        ConformanceManifestTrieV1 {
+            kind: ConformanceManifestKindV1::RevocationSet,
+            source: self,
+        }
+    }
+}
+
+impl ManifestNodeSourceV1 for RevocationNodes {
     type Error = Infallible;
 
     fn node(&self, digest: &[u8; 32]) -> Result<Option<Vec<u8>>, Self::Error> {
-        Ok(self.0.get(digest).map(|bytes| bytes.to_vec()))
+        Ok(self.0.get(digest).cloned())
     }
 }
 
@@ -205,8 +235,8 @@ impl ManifestNodeSourceV1 for RevocationNodes<'_> {
 ///
 /// The pinned operator key signs the pinned policy. Each later policy is signed by the next key
 /// its predecessor names, or else by its predecessor's key. Policies before the pinned one are
-/// authenticated by those links alone. A chain without the pinned policy is verified from its
-/// first record.
+/// authenticated by those links alone. A chain without the pinned policy, or with a broken link,
+/// refuses every key and its signatures are not examined.
 ///
 /// A CTP1 policy only adds restrictions to the TPS1 snapshot it extends: when the trusted UTC
 /// second is not before the `offline_valid_through` of the current CTP1 policy or of that TPS1,
@@ -221,7 +251,7 @@ impl ManifestNodeSourceV1 for RevocationNodes<'_> {
 pub struct ConformanceTrustAdmissionV1 {
     current: ChainLink,
     earlier: Vec<ChainLink>,
-    revocations: BTreeSet<Vec<u8>>,
+    nodes: RevocationNodes,
     snapshot_revoked_key_ids: Vec<[u8; 32]>,
     standing: Result<(), ConformanceKeyRefusalV1>,
 }
@@ -250,26 +280,31 @@ impl ConformanceTrustAdmissionV1 {
         let operator_key = VerifyingKey::from_bytes(operator_public_key)
             .map_err(|_| ConformanceTrustAdmissionErrorV1::OperatorKey)?;
         let mut policies = decode_chain(chain).map_err(ConformanceTrustAdmissionErrorV1::Policy)?;
-        let anchored = policies.iter().position(|link| is_anchor(link, anchor));
-        check_signers(&policies, anchored.unwrap_or(0), operator_key)?;
+        if policies.is_empty() {
+            return Err(ConformanceTrustAdmissionErrorV1::EmptyChain);
+        }
+        let anchored = policies
+            .iter()
+            .position(|link| is_anchor(link, anchor))
+            .filter(|_| {
+                policies
+                    .windows(2)
+                    .all(|pair| extends(&pair[0], &pair[1].0))
+            });
+        if let Some(start) = anchored {
+            check_signers(&policies, start, &operator_key)?;
+        }
         let snapshot = TrustPolicySnapshotV1::from_canonical_cbor(trust_policy_snapshot)
             .map_err(ConformanceTrustAdmissionErrorV1::Snapshot)?;
-        let source = RevocationNodes(
-            revocation_nodes
-                .iter()
-                .filter_map(|bytes| bytes.last_chunk().map(|digest| (*digest, *bytes)))
-                .collect(),
-        );
-        let sets = ConformanceManifestTrieV1 {
-            kind: ConformanceManifestKindV1::RevocationSet,
-            source: &source,
-        };
+        let nodes = RevocationNodes::new(revocation_nodes)
+            .ok_or(ConformanceTrustAdmissionErrorV1::RevocationSet)?;
         let mut rolled_back = anchored.is_none();
         for pair in policies.windows(2) {
-            let change = sets
+            let change = nodes
+                .sets()
                 .diff(pair[0].0.revocation_set_root, pair[1].0.revocation_set_root)
                 .map_err(|_| ConformanceTrustAdmissionErrorV1::RevocationSet)?;
-            rolled_back |= !extends(&pair[0], &pair[1].0) || !change.removed.is_empty();
+            rolled_back |= !change.removed.is_empty();
         }
         let current = policies
             .pop()
@@ -278,11 +313,6 @@ impl ConformanceTrustAdmissionV1 {
         {
             return Err(ConformanceTrustAdmissionErrorV1::SnapshotBinding);
         }
-        let revocations = sets
-            .enumerate(current.0.revocation_set_root, &[])
-            .map_err(|_| ConformanceTrustAdmissionErrorV1::RevocationSet)?
-            .into_keys()
-            .collect();
         let valid = |offline_valid_through: &str| {
             crate::parse_offline_valid_through_v1(offline_valid_through)
                 .is_ok_and(|valid_through| trusted_utc_second < valid_through)
@@ -308,7 +338,7 @@ impl ConformanceTrustAdmissionV1 {
         Ok(Self {
             current,
             earlier: policies,
-            revocations,
+            nodes,
             snapshot_revoked_key_ids,
             standing,
         })
@@ -345,14 +375,32 @@ impl ConformanceTrustAdmissionV1 {
     }
 
     /// Whether the current revocation set lists the checkpoint with this digest.
-    #[must_use]
-    pub fn is_checkpoint_revoked(&self, checkpoint_digest: &[u8; 32]) -> bool {
+    ///
+    /// # Errors
+    /// Returns the refusal of a chain that does not stand, or
+    /// [`ConformanceKeyRefusalV1::RevocationSet`] when the set cannot be read.
+    pub fn is_checkpoint_revoked(
+        &self,
+        checkpoint_digest: &[u8; 32],
+    ) -> Result<bool, ConformanceKeyRefusalV1> {
+        self.standing?;
         self.revokes(ConformanceRevocationKindV1::Checkpoint, checkpoint_digest)
     }
 
-    fn revokes(&self, kind: ConformanceRevocationKindV1, digest: &[u8; 32]) -> bool {
-        self.revocations
-            .contains(&conformance_revocation_key_v1(kind, digest))
+    /// Look `digest` up in the current revocation set, reading only the nodes on its path.
+    fn revokes(
+        &self,
+        kind: ConformanceRevocationKindV1,
+        digest: &[u8; 32],
+    ) -> Result<bool, ConformanceKeyRefusalV1> {
+        self.nodes
+            .sets()
+            .lookup(
+                self.current.0.revocation_set_root,
+                &conformance_revocation_key_v1(kind, digest),
+            )
+            .map(|value| value.is_some())
+            .map_err(|_| ConformanceKeyRefusalV1::RevocationSet)
     }
 
     fn admit_root(
@@ -361,8 +409,8 @@ impl ConformanceTrustAdmissionV1 {
         role: ConformanceTrustRoleV1,
         key_id: &[u8; 32],
     ) -> Result<VerifyingKey, ConformanceKeyRefusalV1> {
-        if self.revokes(ConformanceRevocationKindV1::KeyId, key_id)
-            || self.snapshot_revoked_key_ids.contains(key_id)
+        if self.snapshot_revoked_key_ids.contains(key_id)
+            || self.revokes(ConformanceRevocationKindV1::KeyId, key_id)?
         {
             return Err(ConformanceKeyRefusalV1::Revoked);
         }
@@ -404,12 +452,19 @@ pub enum ConformanceTrustPinErrorV1 {
     /// The pinned operator key does not sign the anchor policy.
     #[error("the pinned operator key does not sign the CTP1 anchor policy")]
     AnchorSignature,
+    /// A record from the anchor on breaks the signer rules, or a record lists an operator key as
+    /// a root.
+    #[error("the CTP1 chain breaks the operator signer rules: {0}")]
+    Signer(ConformanceTrustAdmissionErrorV1),
 }
 
 /// Check that CTP1 pins may be used with a pinned publication checkpoint.
 ///
 /// `chain` runs oldest first and ends with the policy that checkpoint names. The anchor must be
 /// that policy or an ancestor of it by links, and the pinned operator key must sign the anchor.
+/// Every record from the anchor on must follow the signer and handover rules of
+/// [`ConformanceTrustAdmissionV1::from_chain_v1`], and no record may list an operator key as a
+/// root.
 ///
 /// # Errors
 /// Returns the closed [`ConformanceTrustPinErrorV1`] of the first failing check.
@@ -427,15 +482,14 @@ pub fn check_conformance_trust_pins_v1(
     {
         return Err(ConformanceTrustPinErrorV1::BrokenChain);
     }
-    let (policy, _) = policies
+    let start = policies
         .iter()
-        .find(|link| is_anchor(link, anchor))
+        .position(|link| is_anchor(link, anchor))
         .ok_or(ConformanceTrustPinErrorV1::AnchorNotOnChain)?;
-    if policy.has_operator_signature(&operator_key) {
-        Ok(())
-    } else {
-        Err(ConformanceTrustPinErrorV1::AnchorSignature)
+    if !policies[start].0.has_operator_signature(&operator_key) {
+        return Err(ConformanceTrustPinErrorV1::AnchorSignature);
     }
+    check_signers(&policies, start, &operator_key).map_err(ConformanceTrustPinErrorV1::Signer)
 }
 
 fn decode_chain(chain: &[&[u8]]) -> Result<Vec<ChainLink>, ConformanceTrustPolicyContractErrorV1> {
@@ -457,26 +511,28 @@ fn is_anchor((policy, digest): &ChainLink, anchor: ConformanceTrustAnchorV1) -> 
 fn check_signers(
     policies: &[ChainLink],
     start: usize,
-    operator_key: VerifyingKey,
+    operator_key: &VerifyingKey,
 ) -> Result<(), ConformanceTrustAdmissionErrorV1> {
-    let mut signer = operator_key;
-    let mut next = None;
+    let mut signer = Some(*operator_key);
+    let mut next: Option<[u8; 32]> = None;
     for (index, (policy, _)) in policies.iter().enumerate() {
         if index > start {
-            signer = next
-                .and_then(|key| VerifyingKey::from_bytes(&key).ok())
-                .unwrap_or(signer);
+            if let Some(key) = next {
+                signer = VerifyingKey::from_bytes(&key).ok();
+            }
         }
         next = policy.next_operator_public_key;
         if index >= start {
-            if !policy.has_operator_signature(&signer) {
+            if !signer.is_some_and(|key| policy.has_operator_signature(&key)) {
                 return Err(ConformanceTrustAdmissionErrorV1::OperatorSignature);
             }
-            if next == Some(signer.to_bytes()) {
+            if next == signer.map(|key| key.to_bytes()) {
                 return Err(ConformanceTrustAdmissionErrorV1::OperatorHandover);
             }
         }
-        if policy.holds_root(operator_key.as_bytes()) || policy.holds_root(signer.as_bytes()) {
+        if policy.holds_root(operator_key.as_bytes())
+            || signer.is_some_and(|key| policy.holds_root(key.as_bytes()))
+        {
             return Err(ConformanceTrustAdmissionErrorV1::OperatorKeyRoot);
         }
     }
@@ -503,12 +559,20 @@ impl ConformanceTrustAdmissionPortV1 for ConformanceTrustAdmissionV1 {
         report_digest: &[u8; 32],
         evaluator_binary_digest: &[u8; 32],
     ) -> Result<(), ConformanceArtifactRefusalV1> {
-        if self.revokes(ConformanceRevocationKindV1::Report, report_digest) {
+        let refused = ConformanceArtifactRefusalV1::Trust;
+        self.standing.map_err(refused)?;
+        if self
+            .revokes(ConformanceRevocationKindV1::Report, report_digest)
+            .map_err(refused)?
+        {
             Err(ConformanceArtifactRefusalV1::RevokedReport)
-        } else if self.revokes(
-            ConformanceRevocationKindV1::EvaluatorBinary,
-            evaluator_binary_digest,
-        ) {
+        } else if self
+            .revokes(
+                ConformanceRevocationKindV1::EvaluatorBinary,
+                evaluator_binary_digest,
+            )
+            .map_err(refused)?
+        {
             Err(ConformanceArtifactRefusalV1::RevokedEvaluatorBinary)
         } else {
             Ok(())

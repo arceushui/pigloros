@@ -16,7 +16,7 @@
 //!
 //! A key file holds one Ed25519 seed as 64 lowercase hex digits and an optional final `\n`; any
 //! other content is a usage error. The root keys of `trust-policy` are public keys given as 64
-//! lowercase hex digits, at least one report, evaluator and history key. A flag value may not start with `--`. The
+//! lowercase hex digits; a role the chain does not use has none. A flag value may not start with `--`. The
 //! output file must not exist: it is written to a unique `.<name>.<pid>.<nanos>.tmp` beside it, synced and linked into
 //! place, so a failed write leaves nothing; an existing temporary file is never touched.
 //!
@@ -28,7 +28,8 @@
 //! `--revocations-dir` is required only once `--previous` is known to need it. `--previous` names
 //! the CTP1 record of the epoch before: the new record follows it and keeps its revocations.
 //! `--revocations-dir` holds one `<node digest>.csn1` file per revocation-set node, and the new
-//! nodes are written into it. The keys in the
+//! nodes are written into it. The operator key must be the one the previous record hands over to,
+//! or else the one that signed it. The keys in the
 //! repository under `fixtures/conformance/trust` are test fixtures only and carry no authority.
 
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -256,9 +257,9 @@ fn trust_policy(flags: &Flags) -> Outcome {
     let policy_id = flags.text("policy-id")?;
     let minimum_version = flags.text("minimum-protocol-version")?;
     let valid_through = flags.text("valid-through")?;
-    let evaluator_roots = flags.roots("evaluator-key")?;
-    let report_roots = flags.roots("report-key")?;
-    let history_roots = flags.roots("history-key")?;
+    let evaluator_roots = flags.keys("evaluator-key")?;
+    let report_roots = flags.keys("report-key")?;
+    let history_roots = flags.keys("history-key")?;
     let trap_roots = flags.keys("trap-key")?;
     let evidence_roots = flags.keys("ni-evidence-key")?;
     let next_operator = flags
@@ -305,6 +306,9 @@ fn trust_policy(flags: &Flags) -> Outcome {
         ));
     }
     let previous = previous_policy(flags)?;
+    if let Some((previous, _)) = &previous {
+        check_continuity(previous, &operator)?;
+    }
     let (epoch, previous_digest, previous_root) = previous.map_or(Ok((1, None, None)), |link| {
         link.0
             .epoch
@@ -312,7 +316,7 @@ fn trust_policy(flags: &Flags) -> Outcome {
             .map(|epoch| (epoch, Some(link.1), link.0.revocation_set_root))
             .ok_or_else(|| Failure::Refused("the previous epoch is the last one".to_owned()))
     })?;
-    let revocation_set_root = extended_set(flags, previous_root, &revoked)?;
+    let set = extended_set(flags, previous_root, &revoked)?;
     let mut policy = ConformanceTrustPolicyV1 {
         policy_id,
         epoch,
@@ -323,7 +327,7 @@ fn trust_policy(flags: &Flags) -> Outcome {
         history_signing_roots: history_roots,
         trap_reproduction_roots: trap_roots,
         non_interference_evidence_roots: evidence_roots,
-        revocation_set_root,
+        revocation_set_root: set.root,
         minimum_evaluator_protocol_version: minimum_version,
         offline_valid_through: valid_through,
         next_operator_public_key: next_operator,
@@ -331,10 +335,51 @@ fn trust_policy(flags: &Flags) -> Outcome {
     };
     let message = policy.operator_signature_message_v1().map_err(refuse)?;
     policy.operator_signature = operator.sign(&message).to_bytes();
-    policy
-        .to_canonical_cbor()
-        .map_err(refuse)
-        .and_then(|bytes| written(flags, &bytes))
+    let bytes = policy.to_canonical_cbor().map_err(refuse)?;
+    check_new_file(Path::new(flags.value("out")))?;
+    for (path, node) in &set.new_files {
+        create_file(path, node)?;
+    }
+    written(flags, &bytes)
+}
+
+/// Refuse an operator key that does not continue the `previous` record: the key it hands over to,
+/// or else the key that signed it.
+fn check_continuity(
+    previous: &ConformanceTrustPolicyV1,
+    operator: &SigningKey,
+) -> Result<(), Failure> {
+    let key = operator.verifying_key();
+    let continues = previous.next_operator_public_key.map_or_else(
+        || previous.has_operator_signature(&key),
+        |next| next == key.to_bytes(),
+    );
+    if continues {
+        Ok(())
+    } else {
+        Err(Failure::Refused(
+            "the operator key does not continue the previous record".to_owned(),
+        ))
+    }
+}
+
+/// Refuse an output path that exists or has no directory.
+fn check_new_file(path: &Path) -> Result<(), Failure> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let problem = if path.symlink_metadata().is_ok() {
+        "it already exists"
+    } else if !directory.is_dir() {
+        "it has no directory"
+    } else {
+        return Ok(());
+    };
+    Err(Failure::Refused(format!(
+        "cannot write {}: {problem}",
+        path.display()
+    )))
 }
 
 /// The policy and digest of the `--previous` record, when the flag is given.
@@ -349,31 +394,56 @@ fn previous_policy(flags: &Flags) -> Result<Option<(ConformanceTrustPolicyV1, [u
         .map(|policy| Some((policy, *blake3::hash(&bytes).as_bytes())))
 }
 
-/// The root of the set `previous` plus `added`, after writing its new nodes into
-/// `--revocations-dir`.
+/// A revocation set and the node files it still needs.
+struct RevocationSet {
+    root: Option<[u8; 32]>,
+    new_files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+/// The set `previous` plus `added`, over the node files of `--revocations-dir`. Nothing is
+/// written.
 fn extended_set(
     flags: &Flags,
     previous: Option<[u8; 32]>,
     added: &BTreeMap<Vec<u8>, [u8; 32]>,
-) -> Result<Option<[u8; 32]>, Failure> {
+) -> Result<RevocationSet, Failure> {
     if previous.is_none() && added.is_empty() {
-        return Ok(None);
+        return Ok(RevocationSet {
+            root: None,
+            new_files: Vec::new(),
+        });
     }
     flags.require(&["revocations-dir"])?;
     let directory = NodeDirectory(PathBuf::from(flags.value("revocations-dir")));
+    if !directory.0.is_dir() {
+        return Err(Failure::Refused(format!(
+            "{} is not a directory",
+            directory.0.display()
+        )));
+    }
     let update = ConformanceManifestTrieV1 {
         kind: ConformanceManifestKindV1::RevocationSet,
         source: &directory,
     }
     .apply(previous, added, &BTreeSet::new())
     .map_err(refuse)?;
-    for (digest, bytes) in &update.nodes {
-        let path = directory.path(digest);
-        if !path.exists() {
-            create_file(&path, bytes)?;
+    let mut new_files = Vec::new();
+    for (digest, bytes) in update.nodes {
+        match directory.node(&digest).map_err(refuse)? {
+            None => new_files.push((directory.path(&digest), bytes)),
+            Some(existing) if existing == bytes => {}
+            Some(_) => {
+                return Err(Failure::Refused(format!(
+                    "{} holds other bytes",
+                    directory.path(&digest).display()
+                )))
+            }
         }
     }
-    Ok(update.root)
+    Ok(RevocationSet {
+        root: update.root,
+        new_files,
+    })
 }
 
 /// A directory of revocation-set node files.
@@ -540,17 +610,6 @@ impl Flags {
                 "--{name} is not 64 lowercase hex digits with an optional final line feed"
             ))
         })
-    }
-
-    /// The sorted public keys given as hex for `name`, at least one.
-    fn roots(&self, name: &str) -> Result<Vec<[u8; 32]>, Failure> {
-        let roots = self.keys(name)?;
-        if roots.is_empty() {
-            return Err(Failure::Usage(format!(
-                "--{name} is required at least once"
-            )));
-        }
-        Ok(roots)
     }
 
     /// The sorted 32-byte values given as hex for `name`.
