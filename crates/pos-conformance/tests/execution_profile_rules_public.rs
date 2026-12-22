@@ -554,6 +554,20 @@ fn closed_rows_fix_classes_network_and_first_predecessor() -> TestResult {
 }
 
 #[test]
+fn later_versions_must_name_a_predecessor() -> TestResult {
+    assert_field_rule(Row::ReplayLocal, |edited| {
+        "1.0.1".clone_into(&mut edited.semantic_version);
+    })
+}
+
+#[test]
+fn live_air_gapped_row_fixes_its_classes() -> TestResult {
+    assert_field_rule(Row::LiveAirGapped, |edited| {
+        edited.reproducibility_classes = classes(Row::ReplayLocal);
+    })
+}
+
+#[test]
 fn later_versions_may_name_a_predecessor() -> TestResult {
     let mut later = profile(Row::ReplayLocal);
     "1.0.1".clone_into(&mut later.semantic_version);
@@ -711,9 +725,8 @@ fn wrong_scope_rejects() -> TestResult {
 
 #[test]
 fn replay_rows_must_be_byte_identical() -> TestResult {
-    let table = Table::edited(&[Row::ReplayAirGapped], |p| {
-        "fixed-ticl".clone_into(&mut p.tick_policy);
-    })?;
+    let mut table = Table::new()?;
+    table.0[Row::ReplayAirGapped as usize][10] ^= 1;
     assert_table_error(&table, RuleError::ReplayBytesDiffer);
     Ok(())
 }

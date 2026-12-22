@@ -3,6 +3,8 @@
 //! The codec accepts any non-empty list of unique artifact rules. These pure
 //! functions decide which typed entries each table row carries, derive the
 //! digests a plan binds, and check a whole release table. They install nothing.
+//! The signing key ID and signing root version a dossier names are checked by
+//! the release tooling, not here.
 
 use crate::{
     decode_hex_digest, domain_digest, strictly_ordered, ExecutionProfileContractErrorV1,
@@ -230,7 +232,7 @@ impl ExecutionProfileRowV1 {
         ]
     }
 
-    /// The closed class list, or `None` for the live rows this layer leaves alone.
+    /// The class list of a fully closed row, or `None` for a live row.
     const fn closed_classes(self) -> Option<&'static [ReproducibilityClassV1]> {
         match self {
             Self::LiveLocal | Self::LiveAirGapped => None,
@@ -377,7 +379,7 @@ pub fn evaluator_identity_digest_v1(
 
 fn derived_digest<T: Serialize>(domain: &[u8], fields: &T) -> [u8; 32] {
     let mut encoded = Vec::new();
-    ciborium::into_writer(fields, &mut encoded).unwrap_or_else(|_| std::process::abort());
+    drop(ciborium::into_writer(fields, &mut encoded));
     domain_digest(domain, &encoded)
 }
 
@@ -485,8 +487,8 @@ fn check_closed_fields(
         ExecutionProfileRuleErrorV1::FieldRule,
     )?;
     require(
-        profile.semantic_version != FIRST_SEMANTIC_VERSION
-            || profile.previous_profile_digest.is_none(),
+        (profile.semantic_version == FIRST_SEMANTIC_VERSION)
+            == profile.previous_profile_digest.is_none(),
         ExecutionProfileRuleErrorV1::FieldRule,
     )
 }
@@ -495,6 +497,11 @@ fn check_field_rules(row: ExecutionProfileRowV1, profile: &ExecutionProfileV1) -
     require(
         profile.profile_id == row.profile_id(),
         ExecutionProfileRuleErrorV1::ProfileIdMismatch,
+    )?;
+    require(
+        row != ExecutionProfileRowV1::LiveAirGapped
+            || profile.reproducibility_classes == [ReproducibilityClassV1::LiveUnverified],
+        ExecutionProfileRuleErrorV1::FieldRule,
     )?;
     row.closed_classes()
         .map_or(Ok(()), |classes| check_closed_fields(profile, classes))
