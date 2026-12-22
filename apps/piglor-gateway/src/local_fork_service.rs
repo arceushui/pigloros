@@ -1728,10 +1728,13 @@ pub mod tests {
         Ok(())
     }
 
-    fn world_with_results_roots(roots: [TimelineId; 2]) -> TestResult<World> {
+    fn serving_world_with_results_roots(
+        roots: [TimelineId; 2],
+    ) -> TestResult<(World, Gateway, LocalForkAdmissionListenerV1)> {
         let (world, _) = provisioned_world(&[])?;
         create_results_roots(&world, roots)?;
-        Ok(world)
+        let (gateway, listener) = start(&world, &ErasureCoordinatorCompositionV1::closed())?;
+        Ok((world, gateway, listener))
     }
 
     fn open_closed_host(world: &World) -> TestResult<ErasureExecutionHostV1> {
@@ -1753,14 +1756,19 @@ pub mod tests {
         Ok(())
     }
 
+    fn fork_of(world: &World, operation: u8, parent: TimelineId) -> TestResult<Vec<u8>> {
+        let payload = fork_payload(operation, parent)?;
+        Ok(request(&world.socket, &payload, false)?)
+    }
+
     /// Bind, then ask to Fork each parent in turn and return both responses.
     fn bind_and_fork(world: &World, parents: [TimelineId; 2]) -> TestResult<[Vec<u8>; 2]> {
         assert_eq!(
             &request(&world.socket, &bind_payload(50), false)?[..10],
             &BIND_OK
         );
-        let first = request(&world.socket, &fork_payload(51, parents[0])?, false)?;
-        let second = request(&world.socket, &fork_payload(52, parents[1])?, false)?;
+        let first = fork_of(world, 51, parents[0])?;
+        let second = fork_of(world, 52, parents[1])?;
         Ok([first, second])
     }
 
@@ -1768,8 +1776,7 @@ pub mod tests {
     async fn listener_refuses_a_granted_actors_results_root_as_a_fork_parent() -> TestResult {
         let granted = actor_results_root(fork_test_actor().inner());
         let ungranted = actor_results_root(ulid::Ulid::from_bytes([9; 16]));
-        let world = world_with_results_roots([granted, ungranted])?;
-        let (gateway, listener) = start(&world, &ErasureCoordinatorCompositionV1::closed())?;
+        let (world, gateway, listener) = serving_world_with_results_roots([granted, ungranted])?;
         let [refused, admitted] = bind_and_fork(&world, [granted, ungranted])?;
         assert_eq!(refused, rejected(4));
         assert_ne!(fork_result(&admitted)?.0, ungranted);

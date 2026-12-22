@@ -2079,23 +2079,35 @@ mod tests {
         assert_fork_parents_absent(&mut fixture, parents)
     }
 
-    /// A set whose writer panicked refuses every parent.
-    #[test]
+    /// Create an ordinary Timeline and expect a Fork of it to be held.
     #[cfg(target_os = "linux")]
-    fn coordinator_refuses_every_fork_parent_once_the_set_is_poisoned() -> TestResult {
-        let mut fixture = fixture(JournalFault::Passthrough)?;
-        assert_eq!(response_code(&fixture.submit(bind_request(120), 120)?), 0);
+    fn held_ordinary_parent(fixture: &mut Fixture) -> TestResult<TimelineId> {
         let parent = lock(&fixture.store).create_timeline("ordinary Fork parent")?;
-        let shape = (40, 0, false);
-        let held = fixture.submit(shaped_fork_request(121, parent.id(), shape), 121)?;
-        assert_eq!(response_code(&held), 6);
+        let request = shaped_fork_request(121, parent.id(), (40, 0, false));
+        assert_eq!(response_code(&fixture.submit(request, 121)?), 6);
+        Ok(parent.id())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poison_counterfactual_set(fixture: &Fixture) {
         let poisoner = Arc::clone(&fixture.counterfactual);
         let writer = std::thread::spawn(move || {
             let _guard = poisoner.write();
             std::panic::resume_unwind(Box::new("poison the counterfactual set"));
         });
         assert!(writer.join().is_err());
-        let refused = fixture.submit(shaped_fork_request(122, parent.id(), shape), 122)?;
+    }
+
+    /// A set whose writer panicked refuses every parent.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn coordinator_refuses_every_fork_parent_once_the_set_is_poisoned() -> TestResult {
+        let mut fixture = fixture(JournalFault::Passthrough)?;
+        assert_eq!(response_code(&fixture.submit(bind_request(120), 120)?), 0);
+        let parent = held_ordinary_parent(&mut fixture)?;
+        poison_counterfactual_set(&fixture);
+        let request = shaped_fork_request(122, parent, (40, 0, false));
+        let refused = fixture.submit(request, 122)?;
         assert_eq!(response_code(&refused), 4);
         assert!(refused.claim.is_none());
         Ok(())
