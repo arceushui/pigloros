@@ -4,6 +4,9 @@
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    const BOOTSTRAP: &str = include_str!(
+        "../../../deploy/systemd/owner-store/piglor-gateway-owner-store-bootstrap.service"
+    );
     const SERVE: &str = include_str!("../../../deploy/systemd/owner-store/piglor-gateway.service");
     const INSTALL: &str = include_str!(
         "../../../deploy/systemd/owner-store/piglor-gateway-owner-store-install.service"
@@ -29,7 +32,7 @@ mod tests {
 
     #[test]
     fn every_unit_runs_as_the_operator_over_the_private_owner_store_directory() {
-        for unit in [SERVE, INSTALL, PRINCIPAL] {
+        for unit in [BOOTSTRAP, PRINCIPAL, INSTALL, SERVE] {
             require(
                 unit,
                 &[
@@ -57,7 +60,37 @@ mod tests {
     }
 
     #[test]
-    fn each_one_shot_stops_the_gateway_and_loads_only_its_credential() {
+    fn the_bootstrap_unit_is_an_ordinary_serve_that_never_starts_at_boot() {
+        require(
+            BOOTSTRAP,
+            &[
+                "Type=exec",
+                "Conflicts=piglor-gateway.service",
+                "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros-owner-store/gateway.db",
+            ],
+        );
+        assert!(starting_with(BOOTSTRAP, "LoadCredential").is_empty());
+        assert!(starting_with(BOOTSTRAP, "[Install]").is_empty());
+    }
+
+    #[test]
+    fn each_step_is_ordered_after_the_ones_before_it() {
+        require(
+            PRINCIPAL,
+            &["After=piglor-gateway-owner-store-bootstrap.service"],
+        );
+        require(
+            INSTALL,
+            &["After=piglor-gateway-owner-store-bootstrap.service piglor-gateway-local-principal-provision.service"],
+        );
+        require(
+            SERVE,
+            &["After=network.target piglor-gateway-owner-store-install.service"],
+        );
+    }
+
+    #[test]
+    fn each_one_shot_stops_both_serves_and_loads_only_its_credential() {
         for (unit, command, credential) in [
             (INSTALL, "install-owner-store", SIGNER_CREDENTIAL),
             (PRINCIPAL, "provision-local-principal", PRINCIPAL_CREDENTIAL),
@@ -69,7 +102,7 @@ mod tests {
                 unit,
                 &[
                     "Type=oneshot",
-                    "Conflicts=piglor-gateway.service",
+                    "Conflicts=piglor-gateway-owner-store-bootstrap.service piglor-gateway.service",
                     "Before=piglor-gateway.service",
                     "PrivateNetwork=yes",
                     &exec,

@@ -1,0 +1,20 @@
+[Unit]
+Description=Create and bind the Piglor Gateway owner store before its installation
+After=network.target
+Conflicts=piglor-gateway.service
+
+[Service]
+Type=exec
+User=<operator>
+Group=<operator group>
+UMask=0077
+StateDirectory=pigloros-owner-store
+StateDirectoryMode=0700
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros-owner-store/gateway.db
+NoNewPrivileges=yes
+PrivateMounts=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pigloros-owner-store

@@ -441,40 +441,38 @@ non-loopback listener is spectator-only.
 A deployment with subject-data encryption runs the Gateway and `piglor-owner` as one OS user, the
 one who holds the active local seat: the owner store admits only its owner's user, and the security
 key is reachable only from that seat. A headless host with no such user is not supported, and no
-udev rule is shipped. `install-owner-store` and `serve --owner-store` exist only in `test-support`
-builds on Linux, so these units do not work with a deployable build yet; there
-`install-owner-store` prints the usage and still exits 0.
+udev rule is shipped.
+
+These units do not work yet. `install-owner-store` and `serve --owner-store` exist only in
+`test-support` builds on Linux; a deployable build prints the usage for `install-owner-store` and
+exits 0. And the credential checks require a directory with mode `0700` owned by the service user,
+which systemd does not create, so a unit that loads a credential is refused.
 
 The units are in [`deploy/systemd/owner-store`](../../deploy/systemd/owner-store):
 
-- [`piglor-gateway.service`](../../deploy/systemd/owner-store/piglor-gateway.service) serves the
-  owner store. It keeps the name of the [serve unit](../../deploy/systemd/piglor-gateway.service)
-  because `serve` accepts only that unit's credential directory, so it replaces that unit: a host
-  runs one of the two.
-- [`piglor-gateway-local-principal-provision.service`](../../deploy/systemd/owner-store/piglor-gateway-local-principal-provision.service)
-  provisions the Local Principal. It likewise replaces the unit of the same name.
-- [`piglor-gateway-owner-store-install.service`](../../deploy/systemd/owner-store/piglor-gateway-owner-store-install.service)
-  installs the owner store.
+| Order | Unit | Does |
+| --- | --- | --- |
+| 1 | [`piglor-gateway-owner-store-bootstrap.service`](../../deploy/systemd/owner-store/piglor-gateway-owner-store-bootstrap.service) | An ordinary `serve`, which creates the store and binds its [execution mode](#execution-mode) |
+| 2 | [`piglor-gateway-local-principal-provision.service`](../../deploy/systemd/owner-store/piglor-gateway-local-principal-provision.service) | Provisions the Local Principal |
+| 3 | [`piglor-gateway-owner-store-install.service`](../../deploy/systemd/owner-store/piglor-gateway-owner-store-install.service) | Installs the owner store |
+| 4 | [`piglor-gateway.service`](../../deploy/systemd/owner-store/piglor-gateway.service) | Serves the owner store |
 
-Replace `<operator>` and `<operator group>` with that user and group, install the three units in
+The second and fourth keep the names of the units in `deploy/systemd`, because each command accepts
+only the credential directory of its unit's name. A host installs one set, never both.
+
+Replace `<operator>` and `<operator group>` with the user and group, install the four units in
 `/etc/systemd/system`, and encrypt the two credentials, `pigloros.local-principal` (see
 [Local Principal](#local-principal)) and `pigloros.gateway-revocation-signer` (32 random bytes, an
-Ed25519 seed), into `/etc/credstore.encrypted` as shown there. Then set the store up in this order,
-because an installed store refuses an ordinary open:
+Ed25519 seed), into `/etc/credstore.encrypted` as shown there. Then, in this order, because an
+installed store refuses an ordinary open:
 
-1. Create the store directory and bind the store's [execution mode](#execution-mode) with one
-   ordinary `serve` as the operator; stop it with Ctrl-C once it listens.
-
-   ```bash
-   sudo install -d -m 0700 -o <operator> -g '<operator group>' /var/lib/pigloros-owner-store
-   sudo -u <operator> sh -c 'umask 077 && exec /usr/bin/piglor-gateway serve \
-     --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros-owner-store/gateway.db'
-   ```
-
-2. `systemctl start piglor-gateway-local-principal-provision.service`
-3. Run the `serve` of step 1 again and, as the subject, create the subject's one root Timeline with
-   `POST /v1/timelines`; the owner commands need exactly one. Stop it.
-4. `systemctl start piglor-gateway-owner-store-install.service`
+1. `systemctl start piglor-gateway-owner-store-bootstrap.service`
+2. `systemctl start piglor-gateway-local-principal-provision.service`, which stops the bootstrap
+   unit.
+3. Start the bootstrap unit again and, as the subject, create the subject's one root Timeline with
+   `POST /v1/timelines`; the owner commands need exactly one, and only a provisioned store accepts
+   the request.
+4. `systemctl start piglor-gateway-owner-store-install.service`, which stops the bootstrap unit.
 5. `systemctl enable --now piglor-gateway.service`
 
 `piglor-owner` then runs in the operator's own login session, from a terminal, with the store path

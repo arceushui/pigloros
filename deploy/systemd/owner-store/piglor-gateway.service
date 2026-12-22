@@ -1,6 +1,6 @@
 [Unit]
 Description=Piglor Gateway over the installed owner store
-After=network.target
+After=network.target piglor-gateway-owner-store-install.service
 
 [Service]
 Type=exec
