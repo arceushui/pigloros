@@ -126,6 +126,14 @@ impl Trust {
         Ok(update.root)
     }
 
+    /// The revocation-set root the newest policy names.
+    fn current_revocation_root(&self) -> Option<[u8; 32]> {
+        self.chain
+            .last()
+            .and_then(|bytes| ConformanceTrustPolicyV1::from_canonical_cbor(bytes).ok())
+            .and_then(|policy| policy.revocation_set_root)
+    }
+
     /// The digest of the policy at `index` of the chain.
     fn policy_digest(&self, index: usize) -> [u8; 32] {
         *blake3::hash(&self.chain[index]).as_bytes()
@@ -1009,6 +1017,29 @@ fn a_key_is_admitted_as_issued_by_a_policy_on_a_standing_chain() -> TestResult {
     assert_eq!(issued(first, NEXT), Err(Refusal::UnknownRoot));
     assert_eq!(issued(first, REPORT), Err(Refusal::RoleMismatch));
     assert_eq!(issued([9; 32], HISTORY), Err(Refusal::PolicyNotOnChain));
+    assert_eq!(
+        issued(trust.policy_digest(1), HISTORY),
+        Err(Refusal::UnknownRoot)
+    );
+
+    // The named policy's own set revokes; a current TPS1 listing is not read.
+    let [_, (revoked, _), (listed, _)] = retired()?;
+    let digest = listed.policy_digest(0);
+    let outcome =
+        listed
+            .admission()?
+            .admit_key_issued_v1(&digest, Role::HistorySigning, &key_id(HISTORY));
+    assert_eq!(outcome, Ok(signing_key(HISTORY).verifying_key()));
+    let mut naming = Trust::new(|policy| {
+        policy.revocation_set_root = revoked.current_revocation_root();
+    })?;
+    naming.nodes = revoked.nodes;
+    let digest = naming.policy_digest(0);
+    let outcome =
+        naming
+            .admission()?
+            .admit_key_issued_v1(&digest, Role::HistorySigning, &key_id(HISTORY));
+    assert_eq!(outcome, Err(Refusal::Revoked));
 
     let mut rolled_back = Trust::standard()?;
     rolled_back.push(|policy| policy.previous_policy_digest = None)?;
@@ -1045,5 +1076,10 @@ fn a_current_policy_must_not_outlive_its_snapshot() -> TestResult {
         policy.offline_valid_through = "2030-01-01T00:00:01Z".to_owned();
     })?;
     assert_eq!(longer.load(), Err(AdmissionError::PolicyOutlivesSnapshot));
+
+    // Only the current policy is bound to the supplied snapshot.
+    let mut superseded = longer;
+    superseded.push(|_| {})?;
+    assert!(superseded.load().is_ok());
     Ok(())
 }

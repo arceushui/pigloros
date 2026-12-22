@@ -280,6 +280,20 @@ fn a_trust_policy_may_end_with_its_snapshot_but_not_after_it() -> TestResult {
         1,
         "refused: the trust policy outlives its snapshot\n",
     );
+    let mut snapshot =
+        pos_conformance::TrustPolicySnapshotV1::from_canonical_cbor(&fixture()?.snapshot)?;
+    snapshot.offline_valid_through = "never".to_owned();
+    fs::write(
+        files.sandbox.path("unending.tps1"),
+        snapshot.to_canonical_cbor()?,
+    )?;
+    let unending = files.file("unending.tps1");
+    let arguments = files.standard_policy_arguments("unending.ctp1");
+    refused(
+        &run(&with_value(&arguments, "--snapshot", OsStr::new(&unending)))?,
+        1,
+        "refused: the snapshot's end is not a UTC instant\n",
+    );
     let arguments = files.standard_policy_arguments("equal.ctp1");
     let equal = OsStr::new("2030-01-01T00:00:00Z");
     let result = run(&with_value(&arguments, "--valid-through", equal))?;

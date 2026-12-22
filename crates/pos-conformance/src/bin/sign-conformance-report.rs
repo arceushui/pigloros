@@ -404,16 +404,14 @@ fn previous_policy(flags: &Flags) -> Result<Option<(ConformanceTrustPolicyV1, [u
         .map(|policy| Some((policy, *blake3::hash(&bytes).as_bytes())))
 }
 
-/// Refuse a snapshot that does not decode, or a `valid_through` later than its bound.
+/// Refuse a snapshot without a readable bound, or a `valid_through` later than it.
 fn check_within_snapshot(snapshot: &[u8], valid_through: &str) -> Result<(), Failure> {
     let bound = TrustPolicySnapshotV1::from_canonical_cbor(snapshot)
         .map_err(refuse)?
         .offline_valid_through;
     let instant = |text| pos_conformance::parse_offline_valid_through_v1(text).ok();
-    if instant(valid_through)
-        .zip(instant(&bound))
-        .is_some_and(|(end, bound)| end > bound)
-    {
+    let bound = instant(&bound).ok_or_else(|| refuse("the snapshot's end is not a UTC instant"))?;
+    if instant(valid_through).is_some_and(|end| end > bound) {
         return Err(refuse("the trust policy outlives its snapshot"));
     }
     Ok(())
