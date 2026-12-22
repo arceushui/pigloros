@@ -117,6 +117,7 @@ impl SqliteStore {
     /// Always reports the Linux custody requirement.
     pub fn recover_recipient_exports(
         &mut self,
+        _authority: &ConsentAuthority,
         _owner: &RecipientKeyOwnerV1,
     ) -> Result<(), RecipientExportPublicationErrorV1> {
         Err(RecipientExportPublicationErrorV1::Store(

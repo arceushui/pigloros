@@ -96,7 +96,7 @@ fn recipient_export_publication_public_contract_fails_closed_without_linux_custo
         ))
     ));
     assert!(matches!(
-        store.recover_recipient_exports(&owner),
+        store.recover_recipient_exports(&authority, &owner),
         Err(RecipientExportPublicationErrorV1::Store(
             CoreError::Storage(_)
         ))
