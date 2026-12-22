@@ -60,8 +60,8 @@ use std::{
 
 use ciborium::Value;
 use pos_core::{
-    GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeBindingRecordV1,
-    GatewayModeProfileRefV1,
+    AuthorityPersistencePortV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
+    GatewayModeBindingRecordV1, GatewayModeMigrationPermitV1, GatewayModeProfileRefV1,
 };
 use pos_runtime::ErasureExecutionHostV1;
 
@@ -131,7 +131,9 @@ pub enum GatewayModeErrorV1 {
     #[error("store execution-mode binding failed: {0}")]
     Store(#[from] pos_core::GatewayModeBindingErrorV1),
     /// The store is bound to another execution mode.
-    #[error("store is bound to another execution mode; run migrate-mode")]
+    #[error(
+        "store is bound to another execution mode; run migrate-mode, or migrate-mode --owner-store for a store served with --owner-store"
+    )]
     ModeMismatch,
     /// The store's mode lock is held by another process or cannot be taken.
     #[error("store execution-mode lock is unavailable")]
@@ -1150,14 +1152,76 @@ fn lock_path(sqlite_path: &str) -> Option<PathBuf> {
         })
 }
 
+/// One authorized mode change between two compiled profiles.
+pub(crate) struct GatewayModeMigrationV1 {
+    from: GatewayModeProfileV1,
+    to: GatewayModeProfileV1,
+    permit: GatewayModeMigrationPermitV1,
+}
+
+impl GatewayModeMigrationV1 {
+    /// The permit to migrate from `from` to `to`.
+    ///
+    /// # Errors
+    /// Returns a profile or store permit refusal.
+    pub(crate) fn authorize(
+        from: GatewayModeProfileIdV1,
+        to: GatewayModeProfileIdV1,
+    ) -> Result<Self, GatewayModeErrorV1> {
+        installed_gateway_mode_profile_v1(from)
+            .and_then(|from| installed_gateway_mode_profile_v1(to).map(|to| (from, to)))
+            .and_then(|(from, to)| {
+                from.reference()
+                    .and_then(|from_ref| to.reference().map(|to_ref| (from_ref, to_ref)))
+                    .and_then(|(from_ref, to_ref)| {
+                        GatewayModeBindingHostV1::new()
+                            .authorize_migration(from_ref, to_ref)
+                            .map_err(GatewayModeErrorV1::Store)
+                    })
+                    .map(|permit| Self { from, to, permit })
+            })
+    }
+
+    /// Advance the binding of `store`, whose exclusive mode lock the caller
+    /// holds, and return the operator audit line. A target mode without
+    /// network refuses a store whose Local Principal holds the network
+    /// capability, so the next `serve` never fails on it (ADR-134 §4); a
+    /// store whose authority records cannot be read is refused as
+    /// unavailable, and nothing is written.
+    ///
+    /// # Errors
+    /// Returns the refusal; nothing changes on failure.
+    pub(crate) fn apply<S>(self, store: &mut S) -> Result<String, GatewayModeErrorV1>
+    where
+        S: AuthorityPersistencePortV1 + GatewayModeBindingPortV1,
+    {
+        let Self { from, to, permit } = self;
+        crate::local_principal::names_network_capability(store)
+            .and_then(|names| refuse_principal_network(&to, names))
+            .and_then(|()| {
+                store
+                    .migrate_mode(permit)
+                    .map_err(GatewayModeErrorV1::Store)
+            })
+            .map(|record| {
+                format!(
+                    "migrated gateway execution mode from {} ({}) to {} ({}) at binding epoch {}",
+                    from.id.as_str(),
+                    from.digest.to_hex(),
+                    to.id.as_str(),
+                    to.digest.to_hex(),
+                    record.binding_epoch()
+                )
+            })
+    }
+}
+
 /// Run `migrate-mode <sqlite-path> --from <id> --to <id>`.
 ///
 /// Under the exclusive lock, advance the store's binding from `from` to `to`
 /// (epoch + 1 and a history entry of kind migrate). Returns the operator
 /// audit line. A target mode without network refuses a store whose Local
-/// Principal holds the network capability, so the next `serve` never fails
-/// on it (ADR-134 §4); a store whose authority records cannot be read is
-/// refused as unavailable, and nothing is written.
+/// Principal holds the network capability.
 ///
 /// # Errors
 /// Returns a lock, profile or store refusal; nothing changes on failure.
@@ -1171,41 +1235,13 @@ pub fn migrate_gateway_mode_v1(
         !Path::new(sqlite_path).is_file(),
         GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::Unbound),
     )
-    .and_then(|()| installed_gateway_mode_profile_v1(from))
-    .and_then(|from| installed_gateway_mode_profile_v1(to).map(|to| (from, to)))
-    .and_then(|(from, to)| {
-        from.reference()
-            .and_then(|from_ref| to.reference().map(|to_ref| (from_ref, to_ref)))
-            .and_then(|(from_ref, to_ref)| {
-                GatewayModeBindingHostV1::new()
-                    .authorize_migration(from_ref, to_ref)
-                    .map_err(GatewayModeErrorV1::Store)
+    .and_then(|()| GatewayModeMigrationV1::authorize(from, to))
+    .and_then(|migration| {
+        pos_store::sqlite::SqliteStore::open(sqlite_path)
+            .map_err(|_| {
+                GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::Unavailable)
             })
-            .and_then(|permit| {
-                pos_store::sqlite::SqliteStore::open(sqlite_path)
-                    .map_err(|_| {
-                        GatewayModeErrorV1::Store(pos_core::GatewayModeBindingErrorV1::Unavailable)
-                    })
-                    .and_then(|mut store| {
-                        crate::local_principal::names_network_capability(&store)
-                            .and_then(|names| refuse_principal_network(&to, names))
-                            .and_then(|()| {
-                                store
-                                    .migrate_mode(permit)
-                                    .map_err(GatewayModeErrorV1::Store)
-                            })
-                    })
-            })
-            .map(|record| {
-                format!(
-                    "migrated gateway execution mode from {} ({}) to {} ({}) at binding epoch {}",
-                    from.id.as_str(),
-                    from.digest.to_hex(),
-                    to.id.as_str(),
-                    to.digest.to_hex(),
-                    record.binding_epoch()
-                )
-            })
+            .and_then(|mut store| migration.apply(&mut store))
     });
     drop(lock);
     audit

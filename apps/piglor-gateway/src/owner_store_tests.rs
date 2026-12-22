@@ -3,14 +3,18 @@
 use super::*;
 use piglor_gateway::{
     local_principal::{provision_local_principal, LocalPrincipalProvisionV1},
+    mode_profile::GatewayModeErrorV1,
+    owner_mode_migration::{migrate_owner_store_gateway_mode_v1, OwnerStoreModeMigrationErrorV1},
     GatewayOperationV1,
 };
 use pos_core::{EntityId, PrincipalRefV1};
 use pos_store::{
     owner_store_binding::{release_claimed_identity_for_test, OwnerStoreContextV1},
     owner_store_composition::{
-        reclaim_retained_connections_for_test, release_retired_roots_in, OwnerStoreRootGuardV1,
+        reclaim_retained_connections_for_test, release_retired_roots_in,
+        OwnerStoreCompositionErrorV1, OwnerStoreRootGuardV1,
     },
+    owner_store_mode_lock::OwnerStoreModeLockKindV1,
     sqlite::SqliteStore,
 };
 use std::{
@@ -24,6 +28,8 @@ use std::{
 type TestResult<T = ()> = Result<T, RunError>;
 
 const MAIN: &str = "gateway.db";
+const LOCAL: &str = "gateway-mode-local-v1";
+const AIR_GAPPED: &str = "gateway-mode-air-gapped-v1";
 const SIGNER_CREDENTIAL: &str = "pigloros.gateway-revocation-signer";
 const HEALTH: &str = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 const ANONYMOUS_CREATE: &str = "POST /v1/timelines HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"name\":\"local\"}";
@@ -96,7 +102,7 @@ impl Drop for Release {
 }
 
 struct OwnerStore {
-    _release: Release,
+    release: Release,
     directory: tempfile::TempDir,
     credentials: tempfile::TempDir,
     path: String,
@@ -119,9 +125,27 @@ fn restrict(directory: &Path) -> TestResult {
     Ok(())
 }
 
+/// Install the store at `path` with a fresh signer credential.
+fn install(path: &str) -> TestResult<tempfile::TempDir> {
+    let credentials = private_directory()?;
+    let seed = credentials.path().join(SIGNER_CREDENTIAL);
+    fs::write(&seed, [3_u8; 32])?;
+    fs::set_permissions(&seed, fs::Permissions::from_mode(0o400))?;
+    piglor_gateway::store_installation::execute(&[path.to_owned()], Some(credentials.path()))
+        .map_err(|error| error.to_string())?;
+    Ok(credentials)
+}
+
 /// A store that went through the operator order: bound by a first serve,
 /// provisioned with its Local Principal, then installed with its signer.
 async fn owner_store() -> TestResult<OwnerStore> {
+    owner_store_granting([GatewayOperationV1::CREATE_TIMELINE]).await
+}
+
+/// [`owner_store`] with a Principal granted exactly `operations`.
+async fn owner_store_granting<const N: usize>(
+    operations: [GatewayOperationV1; N],
+) -> TestResult<OwnerStore> {
     let directory = private_directory()?;
     let path = directory.path().join(MAIN).display().to_string();
     serve("127.0.0.1:0".parse()?, Some(path.as_str()), async {}).await?;
@@ -131,22 +155,14 @@ async fn owner_store() -> TestResult<OwnerStore> {
         &LocalPrincipalProvisionV1::try_new(
             &PrincipalRefV1::try_new([9; 16], "local")?,
             [actor],
-            [GatewayOperationV1::CREATE_TIMELINE],
+            operations,
         )?,
     )
     .map_err(|error| error.to_string())?;
     restrict(directory.path())?;
-    let credentials = private_directory()?;
-    let seed = credentials.path().join(SIGNER_CREDENTIAL);
-    fs::write(&seed, [3_u8; 32])?;
-    fs::set_permissions(&seed, fs::Permissions::from_mode(0o400))?;
-    piglor_gateway::store_installation::execute(
-        std::slice::from_ref(&path),
-        Some(credentials.path()),
-    )
-    .map_err(|error| error.to_string())?;
+    let credentials = install(&path)?;
     Ok(OwnerStore {
-        _release: Release(directory.path().to_owned()),
+        release: Release(directory.path().to_owned()),
         directory,
         credentials,
         path,
@@ -352,5 +368,193 @@ fn the_owner_store_serve_reads_the_unit_credentials_before_the_store() -> TestRe
         assert!(error.to_string().contains(text), "{error}");
     }
     assert!(!database.exists());
+    Ok(())
+}
+
+/// Run the `migrate-mode` command line with `form` before the profiles.
+fn migrate(form: &[&str], from: &str, to: &str) -> TestResult {
+    let mut items = vec!["piglor-gateway", "migrate-mode"];
+    items.extend_from_slice(form);
+    items.extend_from_slice(&["--from", from, "--to", to]);
+    run_with_args_and_shutdown_with_environment(
+        &args(&items),
+        Box::pin(async {}),
+        LedgerEnvironment::default(),
+    )
+}
+
+fn migration_refusal(
+    path: &str,
+    from: GatewayModeProfileIdV1,
+    to: GatewayModeProfileIdV1,
+) -> TestResult<OwnerStoreModeMigrationErrorV1> {
+    migrate_owner_store_gateway_mode_v1(path, from, to)
+        .err()
+        .ok_or_else(|| "the mode was migrated".into())
+}
+
+#[tokio::test]
+async fn migrate_mode_changes_an_owner_store_binding_only_through_its_flag() -> TestResult {
+    let store = owner_store().await?;
+    let owner_form = ["--owner-store", store.path.as_str()];
+    // The coordination child alone does not select the owner-store form.
+    assert!(migrate(&[store.path.as_str()], LOCAL, AIR_GAPPED).is_err());
+
+    migrate(&owner_form, LOCAL, AIR_GAPPED)?;
+    // The command keeps the exclusive mode lock until its process exits.
+    let held = migration_refusal(
+        &store.path,
+        GatewayModeProfileIdV1::AirGapped,
+        GatewayModeProfileIdV1::Local,
+    )?;
+    assert!(
+        matches!(
+            held,
+            OwnerStoreModeMigrationErrorV1::Store(
+                OwnerStoreCompositionErrorV1::StoreLockUnavailable
+            )
+        ),
+        "{held}"
+    );
+    store.release.run();
+
+    let request = owner_store_request(&store, "127.0.0.1:0".parse()?);
+    let served = serve_refusal(&request, Some(store.credentials.path())).await?;
+    assert!(served.contains("migrate-mode --owner-store"), "{served}");
+    store.release.run();
+
+    let stale = migration_refusal(
+        &store.path,
+        GatewayModeProfileIdV1::Local,
+        GatewayModeProfileIdV1::AirGapped,
+    )?;
+    assert!(
+        matches!(
+            stale,
+            OwnerStoreModeMigrationErrorV1::Mode(GatewayModeErrorV1::Store(_))
+        ),
+        "{stale}"
+    );
+    store.release.run();
+
+    migrate(&owner_form, AIR_GAPPED, LOCAL)?;
+    store.release.run();
+    reopens(&store)
+}
+
+#[tokio::test]
+async fn an_owner_store_with_the_network_capability_stays_out_of_air_gapped() -> TestResult {
+    let store = owner_store_granting([
+        GatewayOperationV1::CREATE_TIMELINE,
+        GatewayOperationV1::NETWORK,
+    ])
+    .await?;
+    let refused = migration_refusal(
+        &store.path,
+        GatewayModeProfileIdV1::Local,
+        GatewayModeProfileIdV1::AirGapped,
+    )?;
+    assert!(
+        matches!(
+            refused,
+            OwnerStoreModeMigrationErrorV1::Mode(GatewayModeErrorV1::PrincipalNetworkRefused)
+        ),
+        "{refused}"
+    );
+    store.release.run();
+    // Nothing was written: the store is still bound to Local.
+    let unchanged = migration_refusal(
+        &store.path,
+        GatewayModeProfileIdV1::AirGapped,
+        GatewayModeProfileIdV1::Local,
+    )?;
+    assert!(
+        matches!(
+            unchanged,
+            OwnerStoreModeMigrationErrorV1::Mode(GatewayModeErrorV1::Store(_))
+        ),
+        "{unchanged}"
+    );
+    store.release.run();
+    reopens(&store)
+}
+
+#[tokio::test]
+async fn an_owner_store_migration_needs_a_free_installed_store() -> TestResult {
+    let (from, to) = (
+        GatewayModeProfileIdV1::Local,
+        GatewayModeProfileIdV1::AirGapped,
+    );
+    let relative = migration_refusal(MAIN, from, to)?;
+    assert!(
+        matches!(relative, OwnerStoreModeMigrationErrorV1::StorePath),
+        "{relative}"
+    );
+    let usage = migrate_mode(&args(&["--owner-store", "/private/gateway.db"]))
+        .err()
+        .ok_or("migrate-mode accepted a command without profiles")?;
+    assert_eq!(usage.to_string(), MIGRATE_MODE_USAGE);
+
+    let ordinary = private_directory()?;
+    let ordinary_path = ordinary.path().join(MAIN).display().to_string();
+    serve(
+        "127.0.0.1:0".parse()?,
+        Some(ordinary_path.as_str()),
+        async {},
+    )
+    .await?;
+    restrict(ordinary.path())?;
+    let uninstalled = migration_refusal(&ordinary_path, from, to)?;
+    assert!(
+        matches!(uninstalled, OwnerStoreModeMigrationErrorV1::Store(_)),
+        "{uninstalled}"
+    );
+    assert!(!ordinary
+        .path()
+        .join(".pigloros-store-namespace-v1")
+        .exists());
+
+    let store = owner_store().await?;
+    let serving = OwnerStoreRootGuardV1::lock_lease_free(
+        store.directory.path(),
+        MAIN,
+        OwnerStoreModeLockKindV1::Shared,
+    )
+    .map_err(|error| error.to_string())?;
+    let shared = migration_refusal(&store.path, from, to)?;
+    assert!(
+        matches!(
+            shared,
+            OwnerStoreModeMigrationErrorV1::Store(
+                OwnerStoreCompositionErrorV1::StoreLockUnavailable
+            )
+        ),
+        "{shared}"
+    );
+    drop(serving);
+    migrate_owner_store_gateway_mode_v1(&store.path, from, to)?;
+    Ok(())
+}
+
+#[test]
+fn an_unbound_owner_store_is_not_migrated() -> TestResult {
+    let directory = private_directory()?;
+    let _release = Release(directory.path().to_owned());
+    let path = directory.path().join(MAIN).display().to_string();
+    drop(SqliteStore::open(&path)?);
+    restrict(directory.path())?;
+    install(&path)?;
+    let unbound = migration_refusal(
+        &path,
+        GatewayModeProfileIdV1::Local,
+        GatewayModeProfileIdV1::AirGapped,
+    )?;
+    assert!(
+        matches!(
+            unbound,
+            OwnerStoreModeMigrationErrorV1::Store(OwnerStoreCompositionErrorV1::Store(_))
+        ),
+        "{unbound}"
+    );
     Ok(())
 }
