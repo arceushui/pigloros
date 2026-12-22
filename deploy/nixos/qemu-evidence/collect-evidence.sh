@@ -36,6 +36,26 @@ start_time() { # PID
   printf '%s\n' "${state#* }"
 }
 
+# `PID<TAB>command line` for each process still running the straggler's orphan:
+# the attempt's /adapter as "idle 600000" (leave_orphan in the evidence
+# adapter), far longer than the attempt, so only the provider can have ended it.
+# Fails if a live process cannot be read, or if no process was read at all.
+orphan_processes() { # PROC_ROOT
+  local directory cmdline seen=0
+  for directory in "$1"/[0-9]*; do
+    if ! cmdline="$(tr '\0' ' ' <"${directory}/cmdline")"; then
+      [[ ! -e ${directory} ]] || return 1
+      continue
+    fi
+    seen=1
+    cmdline="${cmdline% }"
+    if [[ ${cmdline} =~ (^|/)adapter\ idle\ 600000$ ]]; then
+      printf '%s\t%s\n' "${directory##*/}" "${cmdline}"
+    fi
+  done
+  ((seen))
+}
+
 # The PID, user and mount namespaces of PID.
 namespaces() { # PID
   local ns link
@@ -315,9 +335,9 @@ execute_case() { # DIR EXPORT_DIRECTORY STARTED_SINCE
     rm -rf -- "${qualification:?}"
   fi
   if [[ $1 == daemon/straggler ]]; then
-    # The orphan runs the attempt's /adapter as "idle 600000" (leave_orphan in the evidence adapter),
-    # far longer than the attempt, so only the provider can have ended it.
-    { pgrep -a -f '(^|/)adapter idle 600000$' || true; } >"$1/straggler-processes"
+    local scan=0
+    orphan_processes /proc >"$1/straggler-processes" || scan=$?
+    printf '%s\n' "${scan}" >"$1/straggler-scan-status"
   fi
   journalctl --sync
   # Diagnostics for an attempt that did not complete: everything the guest logged lately.
