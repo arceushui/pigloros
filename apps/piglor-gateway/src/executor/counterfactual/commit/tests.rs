@@ -975,12 +975,15 @@ fn a_frozen_requests_timeline_or_actor_root_is_deleted() {
     }
 }
 
-fn refuse_claim_inserts(path: &str) {
+/// Make the store refuse a claim once the requests Timeline holds an Event.
+fn refuse_later_claim_inserts(path: &str) {
     let connection = must(rusqlite::Connection::open(path));
+    let requests = counterfactual_requests_timeline();
     let trigger = format!(
-        "CREATE TRIGGER refuse_claim BEFORE INSERT ON events WHEN NEW.timeline_id = '{}' \
-         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-        counterfactual_requests_timeline()
+        "CREATE TRIGGER refuse_claim BEFORE INSERT ON events \
+         WHEN NEW.timeline_id = '{requests}' \
+         AND EXISTS (SELECT 1 FROM events WHERE timeline_id = '{requests}') \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;"
     );
     must(connection.execute_batch(&trigger));
 }
@@ -989,11 +992,13 @@ fn refuse_claim_inserts(path: &str) {
 fn a_claim_append_the_store_refuses_fails_after_the_content_event() {
     let directory = must(tempfile::tempdir());
     let path = directory.path().join("store.db").display().to_string();
-    let host = host_over(StoreConfig::Sqlite { path: path.clone() });
-    let mut fixture = Fixture::over(host, QuotaLimitsV1::SERVED);
+    let config = StoreConfig::Sqlite { path: path.clone() };
+    // The trigger goes in before the committing host takes its store baseline.
+    drop(host_over(config.clone()));
+    refuse_later_claim_inserts(&path);
+    let mut fixture = Fixture::over(host_over(config), QuotaLimitsV1::SERVED);
     fixture.commit(&command("first"));
-    let mut inputs = sabotaged(Box::new(move |_| refuse_claim_inserts(&path)));
-    let answer = fixture.run(&mut inputs, &limits(), &command("second"));
+    let answer = fixture.run(&mut inputs(), &limits(), &command("second"));
     let refused = CommitErrorV1::Host(ErasureHostErrorV1::AdapterFailure);
     assert_eq!(answer, Err(refused));
     assert_eq!(fixture.counts(), (1, 2));
