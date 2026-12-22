@@ -5591,6 +5591,7 @@ dependencies = [
  "ciborium",
  "ed25519-dalek",
  "piglor-ledger",
+ "piglor-owner",
  "pos-conformance",
  "pos-core",
  "pos-crypto",

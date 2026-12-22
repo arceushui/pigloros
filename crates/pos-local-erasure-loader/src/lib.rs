@@ -20,7 +20,7 @@ pub mod composition;
 pub mod credentials;
 pub mod deployment_trust;
 pub mod local_principal;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod revocation_signer;
 
 pub const LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME: &str = "pigloros.local-erasure-bundle";

@@ -229,8 +229,7 @@ impl<'host> ErasureCommandSenderV1<'host> {
 }
 
 impl ErasureExecutionHostV1 {
-    /// Install the Gateway signer the revocation append uses, for tests.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Install the Gateway signer the revocation append uses.
     #[doc(hidden)]
     pub fn install_consent_revocation_signer(&mut self, signer: GatewayRevocationSignerV1) {
         self.consent_revocation_signer = Some(signer);

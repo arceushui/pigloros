@@ -91,5 +91,8 @@ tokio = { workspace = true, features = ["test-util"] }
 rusqlite = { workspace = true }
 sha2 = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+piglor-owner = { path = "../piglor-owner" }
+
 [lints]
 workspace = true

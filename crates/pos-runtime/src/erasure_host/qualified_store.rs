@@ -126,6 +126,7 @@ impl ErasureFenceReadyPortV1 for QualifiedHostStoreV1 {
         Self::timeline_has_fence_rows(self, timeline)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn plant_fence_row_for_test(
         &self,
         timeline: TimelineId,
@@ -134,6 +135,7 @@ impl ErasureFenceReadyPortV1 for QualifiedHostStoreV1 {
         Self::plant_fence_row_for_test(self, timeline, lifecycle_code)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn plant_malformed_fence_row_for_test(
         &self,
         timeline: TimelineId,
