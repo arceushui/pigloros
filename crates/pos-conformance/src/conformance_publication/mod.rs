@@ -1020,11 +1020,13 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_limitations_label_the_layers_they_name() {
+    fn the_shipped_limitations_label_every_claim_layer() {
         let text = include_str!("../../../../fixtures/conformance/support/limitations.md");
-        assert!(holds(text, ClaimLayerV1::ReplayConformance));
-        assert!(holds(text, ClaimLayerV1::GatewayClientConformance));
-        assert!(!holds(text, ClaimLayerV1::PluginConformance));
+        let layers = (0..=u8::MAX).filter_map(ClaimLayerV1::from_wire_code);
+        assert_eq!(layers.clone().count(), 7);
+        for layer in layers {
+            assert!(holds(text, layer));
+        }
     }
 
     fn input(objects: [&[u8]; 5]) -> ReportPublicationV1<'_> {

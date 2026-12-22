@@ -9,3 +9,5 @@ fixtures/conformance/inputs/*/*.rcs1 binary
 fixtures/conformance/non-interference/executions/*.nia1 binary
 fixtures/conformance/erasure/requests/*.erq1 binary
 fixtures/conformance/erasure/records/* binary
+fixtures/conformance/trust/*.ctp1 binary
+fixtures/conformance/trust/*.tps1 binary
