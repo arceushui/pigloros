@@ -945,26 +945,28 @@ pub(crate) fn spawn_sleep() -> std::io::Result<(Child, std::fs::Metadata)> {
     let executable = executable_path("sleep").ok_or(std::io::ErrorKind::NotFound)?;
     let metadata = std::fs::metadata(&executable)?;
     let mut child = Command::new(&executable).arg("90").spawn()?;
-    if !runs_executable(child.id(), &metadata) {
+    if !wait_for_executable(&mut child, &metadata) {
         child.kill().ok();
         child.wait().ok();
-        return Err(std::io::ErrorKind::TimedOut.into());
+        return Err(std::io::Error::other("sleep was not seen to exec"));
     }
     Ok((child, metadata))
 }
 
-/// Whether `/proc/<pid>/exe` names the file of `executable` within 10 s.
-fn runs_executable(pid: u32, executable: &std::fs::Metadata) -> bool {
-    let link = format!("/proc/{pid}/exe");
+/// Wait up to 10 s, or until `child` exits, for `/proc/<pid>/exe` to name the
+/// file of `executable`.
+fn wait_for_executable(child: &mut Child, executable: &std::fs::Metadata) -> bool {
+    let link = format!("/proc/{}/exe", child.id());
     let expected = (executable.dev(), executable.ino());
+    let named = || std::fs::metadata(&link).is_ok_and(|seen| (seen.dev(), seen.ino()) == expected);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if std::fs::metadata(&link).is_ok_and(|seen| (seen.dev(), seen.ino()) == expected) {
+    while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+        if named() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    false
+    named()
 }
 
 #[tokio::test]
