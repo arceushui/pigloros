@@ -753,6 +753,35 @@ impl Record for ClaimRecordV1 {
 
 payload_methods!(ClaimRecordV1);
 
+const REPLAY_TEXT_HEAD: [u8; 5] = [0x64, b'R', b'R', b'Q', b'1'];
+
+fn array_head_tail(payload: &[u8]) -> Option<&[u8]> {
+    let (first, rest) = payload.split_first()?;
+    match *first {
+        0x80..=0x97 => Some(rest),
+        0x98 => one_byte_head_tail(rest),
+        0x99 => two_byte_head_tail(rest),
+        _ => None,
+    }
+}
+
+fn one_byte_head_tail(rest: &[u8]) -> Option<&[u8]> {
+    let (count, tail) = rest.split_first()?;
+    (*count >= 24).then_some(tail)
+}
+
+fn two_byte_head_tail(rest: &[u8]) -> Option<&[u8]> {
+    let (count, tail) = rest.split_first_chunk::<2>()?;
+    (u16::from_be_bytes(*count) >= 256).then_some(tail)
+}
+
+/// Whether `payload` is a record-sized array in shortest form whose first field is the text `RRQ1`.
+#[must_use]
+pub fn is_replay_claim(payload: &[u8]) -> bool {
+    payload.len() <= MAX_RECORD_BYTES
+        && array_head_tail(payload).is_some_and(|tail| tail.starts_with(&REPLAY_TEXT_HEAD))
+}
+
 /// One requested Intervention of a canonical request array.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterventionRequestV1 {
