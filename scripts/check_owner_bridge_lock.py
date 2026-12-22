@@ -31,13 +31,13 @@ def check(lock: dict, owner: dict, workspace: dict) -> list[str]:
         for p in selected
         for key, value in [("version", VERSION), ("source", SOURCE), ("checksum", CHECKSUM)]
     ):
-        errors.append("expected exactly rustix 1.1.7 with the ADR-110 E16 source/checksum")
+        errors.append(f"expected exactly rustix {VERSION} with the source/checksum accepted under ADR-110 E19")
     consumers = [p for p in packages if p.get("name") == "pos-owner-bridge"]
     if len(consumers) != 1 or [
         dependency for dependency in consumers[0].get("dependencies", [])
         if dependency.split()[0] == "rustix"
-    ] != ["rustix 1.1.7"]:
-        errors.append("pos-owner-bridge must resolve the pinned rustix 1.1.7")
+    ] != [f"rustix {VERSION}"]:
+        errors.append(f"pos-owner-bridge must resolve the pinned rustix {VERSION}")
     expected = {"workspace": True, "features": ["process"]}
     targets = owner.get("target", {})
     actual = targets.get(TARGET, {}).get("dependencies", {}).get("rustix")
@@ -194,8 +194,8 @@ def check_ctap(lock: dict, ctap: dict, workspace: dict) -> list[str]:
     for consumer in RUSTIX_CONSUMERS:
         for package in (p for p in packages if p.get("name") == consumer):
             edges = [d for d in package.get("dependencies", []) if d.split()[0] == "rustix"]
-            if edges not in ([], ["rustix 1.1.7"]):
-                errors.append(f"{consumer} must resolve only the pinned rustix 1.1.7")
+            if edges not in ([], [f"rustix {VERSION}"]):
+                errors.append(f"{consumer} must resolve only the pinned rustix {VERSION}")
     return errors
 
 
