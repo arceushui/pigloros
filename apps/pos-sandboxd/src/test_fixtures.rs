@@ -60,22 +60,26 @@ pub(crate) fn spawn_sleep() -> io::Result<(Child, std::fs::Metadata)> {
     let executable = executable_path("sleep").ok_or(io::ErrorKind::NotFound)?;
     let metadata = std::fs::metadata(&executable)?;
     let mut child = Command::new(&executable).arg("90").spawn()?;
-    let link = format!("/proc/{}/exe", child.id());
-    let expected = Some((metadata.dev(), metadata.ino()));
+    if !runs_executable(child.id(), &metadata) {
+        child.kill().ok();
+        child.wait().ok();
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok((child, metadata))
+}
+
+/// Whether `/proc/<pid>/exe` names the file of `executable` within 10 s.
+fn runs_executable(pid: u32, executable: &std::fs::Metadata) -> bool {
+    let link = format!("/proc/{pid}/exe");
+    let expected = (executable.dev(), executable.ino());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while std::fs::metadata(&link)
-        .ok()
-        .map(|seen| (seen.dev(), seen.ino()))
-        != expected
-    {
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            return Err(io::ErrorKind::TimedOut.into());
+    while Instant::now() < deadline {
+        if std::fs::metadata(&link).is_ok_and(|seen| (seen.dev(), seen.ino()) == expected) {
+            return true;
         }
         thread::sleep(Duration::from_millis(1));
     }
-    Ok((child, metadata))
+    false
 }
 
 /// A complete recheck token for in-process port tests without a kernel mount.
