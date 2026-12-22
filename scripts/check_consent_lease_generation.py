@@ -15,15 +15,16 @@ permitted mention and refuses all others.
   lease may import the constructor and call it once, in its private
   `next_generation`, which only the lease commit uses. In that file the type is
   named only by its exact import and those functions' signatures, and by the
-  fence read's parameter; its only module is the test module, those two
-  functions declare no items, and no function name repeats. Every other mention
+  fence read's parameter; its only module is the test module, those functions
+  are top-level with a body, those two declare no items, and no function name
+  repeats. Every other mention
   of the crate or constructor is refused.
 - `pos-core`, `pos-store` and the leaf crate have no build script, include only
   Rust files (which are therefore scanned) and use no identifier-building macro.
 
 Comments are ignored, raw identifiers count as their names, and the check is
-textual. It confines which crates use the constructor; inside `pos-core` and
-`pos-store`, further macro and inclusion tricks are left to review.
+textual. It confines which crates use the constructor; anything that needs
+hostile code inside `pos-core` or `pos-store` is left to review.
 """
 
 from __future__ import annotations
@@ -178,13 +179,16 @@ TEST_MODULE = re.compile(
 ITEM = re.compile(
     r"\b(?:fn|struct|enum|union|trait|impl|mod|static|const|type|use|extern|macro_rules)\b"
 )
-STATEMENT = re.compile(r"(?:\bpub(?:\s*\([^)]*\))?\s+)?\b(?:use|extern\s+crate)\b[^;]*;")
+# `use<..>` in a return type is precise capturing, not an import.
+STATEMENT = re.compile(
+    r"(?:\bpub(?:\s*\([^)]*\))?\s+)?\b(?:use\b(?!\s*<)|extern\s+crate\b)[^;]*;"
+)
 FUNCTION = re.compile(
     r"(?P<visibility>\bpub(?:\s*\([^)]*\))?\s+)?"
-    r"(?:\b(?:const|async|unsafe)\s+)*\bfn\s+(?P<name>\w+)(?P<signature>[^{;]*)"
+    r"(?:\b(?:const|async|unsafe|extern)\s+)*\bfn\s+(?P<name>\w+)(?P<signature>[^{;]*)"
 )
 NAME_BUILDERS = re.compile(r"\b(?:paste|pastey|concat_idents)\b")
-BUILDER_PACKAGES = ("paste", "pastey", "concat-idents")
+BUILDER_PACKAGES = ("paste", "pastey", "concat_idents")
 INCLUDE = re.compile(r"\binclude\s*!\s*[(\[{]")
 PATH_ATTRIBUTE = re.compile(r"#!?\[[^\]]*?\bpath\s*=")
 INCLUDED = re.compile(r'\s*(?P<literal>"[^"]*")')
@@ -269,7 +273,7 @@ def check_manifest(relative: str, manifest: dict, shared: dict) -> list[str]:
     errors.extend(
         f"{relative}: may not depend on the name-building {package}"
         for package in dependency_packages(manifest, shared)
-        if package in BUILDER_PACKAGES
+        if package.replace("-", "_") in BUILDER_PACKAGES
     )
     return errors
 
@@ -279,9 +283,19 @@ def normalized(statement: str) -> str:
     return re.sub(r"\{\s*([\w:]+)\s*,?\s*\}", r"\1", text).replace("use ::", "use ")
 
 
+def has_body(code: str, function: re.Match) -> bool:
+    return code.startswith("{", function.end())
+
+
 def body_of(code: str, function: re.Match) -> range:
-    opening = code.find("{", function.end())
-    return range(opening, _group_end(code, opening))
+    """The braces of `function`, empty when it has none of its own."""
+    if not has_body(code, function):
+        return range(0)
+    return range(function.end(), _group_end(code, function.end()))
+
+
+def depth_at(code: str, offset: int) -> int:
+    return code.count("{", 0, offset) - code.count("}", 0, offset)
 
 
 def mentions(code: str, name: str) -> list[int]:
@@ -325,6 +339,8 @@ def check_lease(code: str) -> list[str]:
         match = functions.get(name)
         if match is None:
             continue
+        if not has_body(code, match) or depth_at(code, match.start()) != 0:
+            errors.append(f"{MINT_SITE}: {name} must be a top-level function with a body")
         if "".join((match["visibility"] or "").split()) != visibility:
             errors.append(f"{MINT_SITE}: {name} has the wrong visibility")
         if not returns and TYPE in match["signature"].partition("->")[2]:

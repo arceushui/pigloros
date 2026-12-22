@@ -154,24 +154,23 @@ fn recheck_serving<T, E>(
     }
 }
 
-/// Require the authority's permit to be the permit bound on the store, if one is bound.
+/// Require the authority's permit to be the permit bound on the store, if one is
+/// bound, and leased on an owner store.
 ///
 /// A mismatch (an unshared authority, or another leased one) is a fence
 /// refusal: the authority is quarantined and `LeaseFenced` is returned, as for
-/// a generation mismatch. A store with no bound gateway permit accepts any.
+/// a generation mismatch. Another store with no bound gateway permit accepts any.
 fn require_bound_permit(
     store: &SqliteStore,
     authority: &ConsentAuthority,
     permit: ConsentAppendPermit,
 ) -> Result<(), ConsentAuthorityErrorV1> {
-    store
-        .consent_permits
-        .gateway()
-        .filter(|bound| *bound != permit)
-        .map_or(Ok(()), |_| {
-            authority.quarantine(ConsentQuarantineCauseV1::Unknown);
-            Err(ConsentAuthorityErrorV1::LeaseFenced)
-        })
+    let permits = &store.consent_permits;
+    if permits.accepts(permit) && permits.gateway().is_none_or(|bound| bound == permit) {
+        return Ok(());
+    }
+    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    Err(ConsentAuthorityErrorV1::LeaseFenced)
 }
 
 /// Open the snapshot, fence it and run `read`; the snapshot is closed on return.

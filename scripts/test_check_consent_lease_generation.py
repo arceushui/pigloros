@@ -144,6 +144,26 @@ class ConsentLeaseGenerationPolicyTests(unittest.TestCase):
                 inside = LEASE.replace(opening, body + "\n" + opening)
                 self.assertTrue(check_source(MINT_SITE, inside), (body, opening))
 
+    def test_the_pinned_functions_are_top_level_with_their_own_bodies(self):
+        bodyless = LEASE.replace("Result<" + TY + ", Error> {\n    store", "Result<" + TY + ", Error>;\n    store")
+        self.assertNotEqual(bodyless, LEASE)
+        self.assertTrue(check_source(MINT_SITE, bodyless))
+        start = LEASE.index("fn next_generation")
+        end = LEASE.index("pub fn require_current")
+        for opening in ["impl Store {", "trait Mint {", "mod tests {"]:
+            nested = LEASE[:start] + opening + "\n" + LEASE[start:end] + "}\n" + LEASE[end:]
+            self.assertTrue(check_source(MINT_SITE, nested), opening)
+        for qualified in [
+            f'pub extern "Rust" fn next_generation(',
+            "pub extern fn next_generation(",
+        ]:
+            public = LEASE.replace("fn next_generation(", qualified)
+            self.assertTrue(check_source(MINT_SITE, public), qualified)
+
+    def test_precise_capturing_is_not_an_import(self):
+        capturing = f"fn keys<'a>(x: &'a X) -> impl Iterator + use<'a> {{ x.keys() }}\n"
+        self.assertEqual(check_source(MINT_SITE, LEASE + capturing), [])
+
     def test_the_permitted_sites_must_exist(self):
         for name in [CORE_SITE, MINT_SITE, LEAF_SOURCE]:
             with tempfile.TemporaryDirectory() as directory:
@@ -196,6 +216,8 @@ class ConsentLeaseGenerationPolicyTests(unittest.TestCase):
         self.assertEqual(check_source("apps/x/src/main.rs", source), [])
         store = MANIFESTS["crates/pos-store/Cargo.toml"]
         self.assert_refused("crates/pos-store/Cargo.toml", store + 'paste = "1"\n')
+        for name in ["concat-idents", "concat_idents"]:
+            self.assert_refused("crates/pos-store/Cargo.toml", store + f'{name} = "1"\n')
         with tempfile.TemporaryDirectory() as directory:
             root = tree(directory)
             shared = '[workspace.dependencies]\nglue = { package = "paste", version = "1" }\n'

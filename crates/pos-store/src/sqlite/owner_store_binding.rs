@@ -584,12 +584,10 @@ fn open_native(path: &Path) -> Option<Retained<SqliteStore>> {
     .ok()
     .map(|conn| {
         conn.set_prepared_statement_cache_capacity(super::SQLITE_STATEMENT_CACHE_CAPACITY);
-        Retained::new(SqliteStore::with_connection(
-            conn,
-            None,
-            Box::new(pos_crypto::chain::Blake3Hasher),
-            0,
-        ))
+        let mut store =
+            SqliteStore::with_connection(conn, None, Box::new(pos_crypto::chain::Blake3Hasher), 0);
+        store.consent_permits.require_leased_gateway();
+        Retained::new(store)
     })
 }
 

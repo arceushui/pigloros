@@ -1061,6 +1061,7 @@ impl SqliteStore {
                     ErasureProtectedOperationV1::Export,
                     || {
                         self.publish_recipient_export_under_fences(
+                            authority,
                             owner,
                             request,
                             expected_logical_head,
@@ -1104,29 +1105,72 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// The L6 consent fence of a publication, inside the open transaction. A
+    /// refusal quarantines a leased authority.
+    #[cfg(any(test, feature = "test-support"))]
+    fn require_export_consent_fence(
+        &self,
+        authority: &ConsentAuthority,
+    ) -> Result<(), RecipientExportPublicationErrorV1> {
+        super::consent_authority_fence::require_consent_in_open_transaction(self, authority)
+            .map_err(|refused| {
+                RecipientExportPublicationErrorV1::Store(CoreError::ConsentAuthority(refused))
+            })
+    }
+
+    /// No lease exists in this build, so there is no generation to fence.
+    #[cfg(not(any(test, feature = "test-support")))]
+    const fn require_export_consent_fence(
+        &self,
+        _authority: &ConsentAuthority,
+    ) -> Result<(), RecipientExportPublicationErrorV1> {
+        Ok(())
+    }
+
+    /// Fence a leased authority before the publication writes anything.
+    fn require_export_consent_before_writes(
+        &self,
+        authority: &ConsentAuthority,
+    ) -> Result<(), RecipientExportPublicationErrorV1> {
+        if authority.origin().generation().is_none() {
+            return Ok(());
+        }
+        self.conn
+            .execute_batch(immediate_begin_sql())
+            .map_err(storage_error)?;
+        let fenced = self.require_export_consent_fence(authority);
+        finish_recipient_export_transaction(&self.conn, fenced)
+    }
+
     fn publish_recipient_export_under_fences(
         &mut self,
+        authority: &ConsentAuthority,
         owner: &RecipientKeyOwnerV1,
         request: &RecipientExportRequestV1<'_>,
         expected_logical_head: Seq,
     ) -> Result<PublishedRecipientExportV1, RecipientExportPublicationErrorV1> {
         #[cfg(feature = "test-support")]
         pause_recipient_export_publication_after_fences(request.timeline_id)?;
+        self.require_export_consent_before_writes(authority)?;
         self.recover_recipient_exports_under_writer(owner)?;
         let export_id = self.reserve_recipient_export_id(owner)?;
         self.conn
             .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
-        let (mut registry, identity, registered_digest, logical_head) = match self
-            .pre_authorize_recipient_export_publication(
-                owner,
-                request,
-                export_id,
-                expected_logical_head,
-            ) {
-            Ok(value) => value,
-            Err(error) => return finish_recipient_export_transaction(&self.conn, Err(error)),
-        };
+        // The fence comes first, so the generation is read in the transaction
+        // that records the publication.
+        let (mut registry, identity, registered_digest, logical_head) =
+            match self.require_export_consent_fence(authority).and_then(|()| {
+                self.pre_authorize_recipient_export_publication(
+                    owner,
+                    request,
+                    export_id,
+                    expected_logical_head,
+                )
+            }) {
+                Ok(value) => value,
+                Err(error) => return finish_recipient_export_transaction(&self.conn, Err(error)),
+            };
         let result =
             match registry.with_encryption_authorization(identity, registered_digest, || {
                 // The registry authorization includes the commit itself. The
@@ -3272,12 +3316,12 @@ mod tests {
 
     use pos_core::{
         ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
-        ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
-        ConsentCapabilityToken, ConsentGrantPolicyV1, ErasureArtifactClassV1,
-        ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft,
-        EventId, Hash, Kind, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1,
-        SchemaVersion, Seq, Timeline, TimelineExport, TimelineId, TimelineMeta, TimelineMode,
-        WallTime,
+        ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityErrorV1,
+        ConsentAuthorityOriginV1, ConsentCapabilityToken, ConsentGrantPolicyV1,
+        ConsentLeaseGenerationV1, ErasureArtifactClassV1, ErasureContainmentGateV1,
+        ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, EventId, Hash, Kind,
+        RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, SchemaVersion, Seq,
+        Timeline, TimelineExport, TimelineId, TimelineMeta, TimelineMode, WallTime,
     };
     use pos_crypto::recipient_export::encrypt_timeline_export_v1;
     use rand::{rngs::StdRng, SeedableRng};
@@ -3342,6 +3386,12 @@ mod tests {
 
     pub(super) fn recipient_publication_fixture() -> RecipientTestResult<RecipientPublicationFixture>
     {
+        recipient_publication_fixture_of(ConsentAuthorityOriginV1::Unshared)
+    }
+
+    fn recipient_publication_fixture_of(
+        origin: ConsentAuthorityOriginV1,
+    ) -> RecipientTestResult<RecipientPublicationFixture> {
         let (temporary, mut store, owner) = owner_fixture()?;
         store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
         let subject = EntityId::new();
@@ -3357,7 +3407,7 @@ mod tests {
                 CanonicalBytes::from_static(b"recipient-publication"),
             )],
         )?;
-        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+        let authority = ConsentAuthority::new(origin);
         store.bind_consent_authority(authority.serving_append_permit()?)?;
         let token = authority.record_grant_on_timeline(
             timeline.id(),
@@ -4431,6 +4481,104 @@ mod tests {
         Ok(())
     }
 
+    /// A fixture whose authority is leased at generation `held`, over a store
+    /// that records generation one.
+    fn leased_publication_fixture(held: u64) -> RecipientTestResult<RecipientPublicationFixture> {
+        let held = ConsentLeaseGenerationV1::new(held).ok_or("zero generation")?;
+        let fixture = recipient_publication_fixture_of(ConsentAuthorityOriginV1::Leased(held))?;
+        fixture.store.plant_consent_lease_generation_for_test(1)?;
+        Ok(fixture)
+    }
+
+    fn publish_of(
+        fixture: &mut RecipientPublicationFixture,
+    ) -> Result<PublishedRecipientExportV1, RecipientExportPublicationErrorV1> {
+        let request = recipient_publication_request(
+            fixture.timeline,
+            fixture.descriptor,
+            &fixture.evaluation,
+            &fixture.token,
+        );
+        fixture
+            .store
+            .publish_recipient_export(&fixture.authority, &fixture.owner, &request)
+    }
+
+    /// The rows written so far and the schema objects that exist.
+    fn write_marks(connection: &rusqlite::Connection) -> rusqlite::Result<(i64, i64)> {
+        connection.query_row(
+            "SELECT total_changes(), (SELECT COUNT(*) FROM sqlite_master)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    const fn is_lease_fenced<T>(result: &Result<T, RecipientExportPublicationErrorV1>) -> bool {
+        matches!(
+            result,
+            Err(RecipientExportPublicationErrorV1::Store(
+                CoreError::ConsentAuthority(ConsentAuthorityErrorV1::LeaseFenced)
+            ))
+        )
+    }
+
+    #[test]
+    fn a_leased_authority_of_the_stored_generation_publishes() -> RecipientTestResult {
+        let mut fixture = leased_publication_fixture(1)?;
+        publish_of(&mut fixture)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_generation_is_refused_before_any_write() -> RecipientTestResult {
+        let mut fixture = leased_publication_fixture(2)?;
+        let before = write_marks(&fixture.store.conn)?;
+
+        assert!(is_lease_fenced(&publish_of(&mut fixture)));
+
+        assert_eq!(write_marks(&fixture.store.conn)?, before);
+        assert!(fixture.authority.require_serving().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_generation_of_another_store_is_refused_before_any_write() -> RecipientTestResult {
+        let mut fixture = leased_publication_fixture(1)?;
+        // Same number, but the row now holds another lease's instance.
+        fixture
+            .store
+            .conn
+            .execute_batch("UPDATE gateway_consent_lease SET lease_instance = randomblob(16)")?;
+        let before = write_marks(&fixture.store.conn)?;
+
+        assert!(is_lease_fenced(&publish_of(&mut fixture)));
+
+        assert_eq!(write_marks(&fixture.store.conn)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_generation_superseded_before_the_publication_transaction_is_refused() -> RecipientTestResult
+    {
+        let mut fixture = leased_publication_fixture(1)?;
+        publish_of(&mut fixture)?;
+        // The next lease commits between the reservation and the publication.
+        fixture.store.conn.execute_batch(
+            "CREATE TEMP TRIGGER supersede AFTER INSERT ON recipient_export_pending_v1
+             BEGIN UPDATE gateway_consent_lease SET generation = 2; END",
+        )?;
+
+        assert!(is_lease_fenced(&publish_of(&mut fixture)));
+
+        let published: i64 = fixture.store.conn.query_row(
+            "SELECT COUNT(*) FROM recipient_export_catalog_v1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(published, 1);
+        Ok(())
+    }
+
     #[test]
     fn recipient_publication_rolls_back_stale_source_and_rejects_unknown_artifact(
     ) -> RecipientTestResult {
@@ -4443,6 +4591,7 @@ mod tests {
         );
         assert!(matches!(
             fixture.store.publish_recipient_export_under_fences(
+                &fixture.authority,
                 &fixture.owner,
                 &request,
                 Seq::ZERO,
@@ -4587,6 +4736,7 @@ mod tests {
         );
         assert!(matches!(
             fixture.store.publish_recipient_export_under_fences(
+                &fixture.authority,
                 &fixture.owner,
                 &wrong_owner_request,
                 expected_logical_head,
@@ -4608,6 +4758,7 @@ mod tests {
             .execute("DELETE FROM key_registry WHERE singleton = 1", [])?;
         assert!(matches!(
             fixture.store.publish_recipient_export_under_fences(
+                &fixture.authority,
                 &fixture.owner,
                 &request,
                 expected_logical_head,
@@ -5412,6 +5563,7 @@ mod tests {
             SqliteStore::logical_head_unchecked_on(&fixture.store.conn, fixture.timeline)?;
         assert!(matches!(
             fixture.store.publish_recipient_export_under_fences(
+                &fixture.authority,
                 &fixture.owner,
                 &request,
                 expected_head,
