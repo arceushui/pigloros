@@ -154,7 +154,7 @@ fn await_staged_regular_files(
             .into());
         }
         let files = staged_regular_files(staging)?;
-        let prerequisite_is_present = !files.is_empty()
+        let prerequisite_is_present = files.len() >= required_staged_files(mutation)
             && (!mutation_requires_nested_directory(mutation)
                 || files
                     .iter()
@@ -222,10 +222,44 @@ const fn mutation_requires_nested_directory(mutation: StagingMutation) -> bool {
 
 #[cfg(target_os = "linux")]
 #[cfg_attr(coverage_nightly, coverage(off))]
+const fn required_staged_files(mutation: StagingMutation) -> usize {
+    // The materializer writes one file at a time, so of two staged files at least one
+    // is not the one it is still writing.
+    match mutation {
+        StagingMutation::CorruptFileAtSameLength => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn completely_written_file(writer: u32, files: &[PathBuf]) -> TestResult<&PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    // The writer is stopped, so its descriptors cannot change. A staged file exists from
+    // the moment it is created, but holds all its bytes only once it has been closed.
+    let open = fs::read_dir(format!("/proc/{writer}/fd"))?
+        .map(|entry| {
+            let metadata = fs::metadata(entry?.path())?;
+            Ok((metadata.dev(), metadata.ino()))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for path in files {
+        let metadata = fs::metadata(path)?;
+        if !open.contains(&(metadata.dev(), metadata.ino())) {
+            return Ok(path);
+        }
+    }
+    Err("every staged regular file is still open in the materializer".into())
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn apply_staging_mutation(
     root: &Path,
     staging: &Path,
     staged_files: &[PathBuf],
+    writer: u32,
     mutation: StagingMutation,
 ) -> TestResult {
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -253,9 +287,7 @@ fn apply_staging_mutation(
                 .try_for_each(|path| replace_staged_file(root, path, b"corrupted staged bytes"))?;
         }
         StagingMutation::CorruptFileAtSameLength => {
-            let path = staged_files
-                .first()
-                .ok_or("no staged regular file is available for corruption")?;
+            let path = completely_written_file(writer, staged_files)?;
             let mut bytes = fs::read(path)?;
             let first = bytes
                 .first_mut()
@@ -355,7 +387,8 @@ fn mutate_live_staging(
     signal_process(&child, "STOP")?;
     await_stopped_process(&mut child)?;
 
-    let mutation_result = apply_staging_mutation(&root, &staging, &staged_files, mutation);
+    let mutation_result =
+        apply_staging_mutation(&root, &staging, &staged_files, child.id(), mutation);
     let resume_result = signal_process(&child, "CONT");
     if let Err(error) = mutation_result {
         child.kill()?;
