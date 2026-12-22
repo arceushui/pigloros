@@ -1057,12 +1057,18 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             ClassifiedCounterfactualErrorV1::Provenance(provenance) => Err(
                 CounterfactualSuffixErrorV1::ClassifiedProvenance(provenance),
             ),
-            ClassifiedCounterfactualErrorV1::Store(
-                stale @ CounterfactualStoreErrorV1::ModeBindingStale,
-            ) => Err(CounterfactualSuffixErrorV1::Store(stale)),
-            ClassifiedCounterfactualErrorV1::Store(_) => {
-                Ok(Some(CounterfactualSuffixFailureV1::AtomicCommitFailed))
+            ClassifiedCounterfactualErrorV1::Store(store) => Self::store_failure(store),
+        }
+    }
+
+    /// Stop the call on a stale mode binding; any other store error is a
+    /// Tick that committed nothing.
+    const fn store_failure(error: CounterfactualStoreErrorV1) -> TickStepV1 {
+        match error {
+            stale @ CounterfactualStoreErrorV1::ModeBindingStale => {
+                Err(CounterfactualSuffixErrorV1::Store(stale))
             }
+            _ => Ok(Some(CounterfactualSuffixFailureV1::AtomicCommitFailed)),
         }
     }
 
