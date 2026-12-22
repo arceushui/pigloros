@@ -38,3 +38,18 @@ sign-conformance-report trust-policy --snapshot conformance-test-only.tps1 \
 The command refuses to overwrite an existing output file. Sign a report with
 `sign-conformance-report report ... --key report-signing.seed` and an evaluator release with
 `sign-conformance-report evaluator-release ... --key evaluator-release.seed`.
+
+These fixtures use the Draft snapshot. A production trust record is built offline instead:
+`sign-conformance-report generate-key --out operator.seed` writes a new private seed file and
+prints its public key, `public-key --key F` prints it again, and `trust-snapshot` signs a TPS1
+whose only trust root is the operator key:
+
+```text
+sign-conformance-report trust-snapshot --operator-key operator.seed \
+  --policy-id pigloros-conformance --epoch 1 --valid-through 2028-01-01T00:00:00Z \
+  --out production-e1.tps1
+```
+
+A later epoch adds `--previous` with the record before it; the new record keeps its revocations
+and adds any `--revoked-key-id` (`ckr1-` and the 64 lowercase hex digits of the key id) or
+`--revoked-artifact`. Never commit a production seed.

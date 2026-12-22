@@ -5,9 +5,10 @@
 //! a [`PassFailureV1`], or a restart-composition fact to one
 //! [`FallbackTriggerCauseV1`]. It never reads a pass, handle or registry.
 
+use pos_core::community_lifecycle::CommunityTrapAdjudicationV1;
 use pos_core::{FallbackActivationOriginV1, FallbackTriggerBasisV1, FallbackTriggerCodeV1 as Code};
 
-use crate::community_plugin_host::{CommunityPluginHostErrorV1, PassFailureV1, TrapReproductionV1};
+use crate::community_plugin_host::{CommunityPluginHostErrorV1, PassFailureV1};
 
 use self::FallbackTriggerCauseV1 as Cause;
 
@@ -43,9 +44,9 @@ pub enum FallbackTriggerCauseV1 {
     StateMigrationFailed = 11,
     /// `GuestDeclaredFailure`: never eligible.
     GuestDeclaredFailure = 12,
-    /// `ComponentTrap` with `Unverified` reproduction: not eligible.
+    /// `ComponentTrap` as a host error, with no admitted reproduction: not eligible.
     ComponentTrapUnverified = 13,
-    /// `ComponentTrap` that conformance reproduces: code 2.
+    /// `ComponentTrap` with an admitted reproduction: code 2.
     ComponentTrapReproduced = 14,
     /// `WorkerCrashed`: code 5, which an entry opts into through its triggers.
     WorkerCrashed = 15,
@@ -81,8 +82,8 @@ pub enum FallbackTriggerCauseV1 {
 
 /// The cause of each community host error, keyed by its closed name.
 ///
-/// `ComponentTrap` is listed with its `Unverified` cause; a reproduced trap is
-/// recognized before this table is read.
+/// `ComponentTrap` is listed with its unverified cause: a host error never
+/// claims that a trap was reproduced.
 ///
 /// A table keeps the lookup within the complexity bound: one match arm per
 /// distinct cause would exceed it. This module's public integration test
@@ -183,27 +184,30 @@ impl FallbackTriggerCauseV1 {
 
     /// The cause of one community host error.
     ///
-    /// A `ComponentTrap` is `ComponentTrapReproduced` only when conformance
-    /// reproduces it (`TrapReproductionV1::ReproducedByConformance`). An
-    /// unverified trap remains ineligible.
+    /// Every `ComponentTrap` is `ComponentTrapUnverified`, which is never
+    /// eligible: a host error carries no reproduction evidence.
     #[must_use]
     pub fn from_host_error(error: CommunityPluginHostErrorV1) -> Self {
-        let reproduced = matches!(
-            error,
-            CommunityPluginHostErrorV1::ComponentTrap {
-                reproduction: TrapReproductionV1::ReproducedByConformance,
-                ..
-            }
-        );
-        let cause = HOST_CAUSES
+        HOST_CAUSES
             .iter()
             .find(|(name, _)| *name == error.name())
-            .map_or(Self::Unrelated, |(_, cause)| *cause);
-        if reproduced {
-            Self::ComponentTrapReproduced
-        } else {
-            cause
-        }
+            .map_or(Self::Unrelated, |(_, cause)| *cause)
+    }
+
+    /// The cause to record for a trap the caller has adjudicated:
+    /// `ComponentTrapReproduced`.
+    ///
+    /// This checks nothing and proves nothing. A CTJ1 value shows only that its
+    /// fields are well formed, anyone can construct one, and this cause can
+    /// also be named directly or decoded from its code. Before calling, the
+    /// caller must read the record from the owner store, which may admit it
+    /// only when its re-execution trap class equals the coordinate's, and check
+    /// that it matches the current quarantine revision and is neither withdrawn
+    /// nor consumed. The parameter only makes the call site name the record it
+    /// relies on.
+    #[must_use]
+    pub const fn from_adjudicated_trap(_adjudication: &CommunityTrapAdjudicationV1) -> Self {
+        Self::ComponentTrapReproduced
     }
 
     /// The cause of one classified scheduled-pass failure.

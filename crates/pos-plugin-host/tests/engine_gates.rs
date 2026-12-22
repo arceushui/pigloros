@@ -11,7 +11,7 @@ use pos_plugin_host::{
 };
 use pos_runtime::community_plugin_host::{
     pinned_runtime_v1, CommunityPluginHostAbiV1, CommunityPluginHostErrorV1, ComponentTrapClassV1,
-    PinnedComponentRuntimeV1, TrapReproductionV1, MAX_OBSERVATION_BYTES_V1,
+    PinnedComponentRuntimeV1, MAX_OBSERVATION_BYTES_V1,
 };
 
 type Error = CommunityPluginHostErrorV1;
@@ -48,10 +48,7 @@ fn probe(selector: u64, budget: DeterministicBudgetV1) -> Option<Error> {
 }
 
 const fn trap(class: ComponentTrapClassV1) -> Error {
-    Error::ComponentTrap {
-        class,
-        reproduction: TrapReproductionV1::Unverified,
-    }
+    Error::ComponentTrap { class }
 }
 
 #[test]

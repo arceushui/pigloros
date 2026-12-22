@@ -4,10 +4,14 @@
 //! every `CommunityPluginHostErrorV1` variant stay out of the source
 //! complexity gate.
 
-use pos_core::{FallbackActivationOriginV1, FallbackTriggerCodeV1 as Code};
+use pos_core::community_lifecycle::{
+    CommunityTrapAdjudicationInputV1, CommunityTrapAdjudicationV1,
+    COMPONENT_TRAP_REPRODUCED_CAUSE_V1,
+};
+use pos_core::{FallbackActivationOriginV1, FallbackTriggerCodeV1 as Code, Hash};
 use pos_runtime::community_plugin_host::{
     AtomicCommitFailureV1, BundleContentReasonV1, CommunityPluginHostErrorV1, ComponentTrapClassV1,
-    PassFailureV1, RevocationBasisV1, TrapReproductionV1, TrustDenialBasisV1,
+    PassFailureV1, RevocationBasisV1, TrustDenialBasisV1,
 };
 use pos_runtime::composition_fallback::{
     classify_fallback_trigger_v1, declared_fallback_trigger_v1, FallbackTriggerCauseV1 as Cause,
@@ -17,11 +21,8 @@ type Error = CommunityPluginHostErrorV1;
 
 /// Every community host error variant, with the cause it maps to.
 fn host_table() -> Vec<(Error, Cause)> {
-    let unverified = TrapReproductionV1::Unverified;
-    let reproduced = TrapReproductionV1::ReproducedByConformance;
-    let trap = |reproduction| Error::ComponentTrap {
+    let trap = Error::ComponentTrap {
         class: ComponentTrapClassV1::Unreachable,
-        reproduction,
     };
     let commit = |failure| Error::AtomicCommitFailed { failure };
     let mut table = vec![
@@ -43,8 +44,7 @@ fn host_table() -> Vec<(Error, Cause)> {
         (Error::UnsupportedSchema, Cause::UnsupportedSchema),
         (Error::StateMigrationFailed, Cause::StateMigrationFailed),
         (Error::GuestDeclaredFailure, Cause::GuestDeclaredFailure),
-        (trap(unverified), Cause::ComponentTrapUnverified),
-        (trap(reproduced), Cause::ComponentTrapReproduced),
+        (trap, Cause::ComponentTrapUnverified),
         (Error::WorkerCrashed, Cause::WorkerCrashed),
         (Error::FuelExhausted, Cause::FuelExhausted),
         (Error::MemoryLimitExceeded, Cause::MemoryLimitExceeded),
@@ -136,14 +136,7 @@ const fn expected_cause(error: Error) -> Cause {
         Error::UnsupportedSchema => Cause::UnsupportedSchema,
         Error::StateMigrationFailed => Cause::StateMigrationFailed,
         Error::GuestDeclaredFailure => Cause::GuestDeclaredFailure,
-        Error::ComponentTrap {
-            reproduction: TrapReproductionV1::Unverified,
-            ..
-        } => Cause::ComponentTrapUnverified,
-        Error::ComponentTrap {
-            reproduction: TrapReproductionV1::ReproducedByConformance,
-            ..
-        } => Cause::ComponentTrapReproduced,
+        Error::ComponentTrap { .. } => Cause::ComponentTrapUnverified,
         Error::WorkerCrashed => Cause::WorkerCrashed,
         Error::FuelExhausted => Cause::FuelExhausted,
         Error::MemoryLimitExceeded => Cause::MemoryLimitExceeded,
@@ -236,13 +229,50 @@ fn the_never_eligible_list_is_never_eligible() {
 }
 
 #[test]
-fn an_unverified_trap_waits_for_fu_7() {
+fn a_host_trap_is_never_eligible() {
     let trap = Error::ComponentTrap {
         class: ComponentTrapClassV1::Other,
-        reproduction: TrapReproductionV1::Unverified,
     };
     let cause = Cause::from_host_error(trap);
     assert_eq!(classify_fallback_trigger_v1(cause), None);
+}
+
+#[test]
+fn the_reproduced_trap_cause_code_matches_the_recorded_constant() {
+    assert_eq!(
+        Cause::ComponentTrapReproduced.code(),
+        COMPONENT_TRAP_REPRODUCED_CAUSE_V1
+    );
+}
+
+#[test]
+fn an_adjudication_record_gives_the_reproduced_trap_cause() -> Result<(), Box<dyn std::error::Error>>
+{
+    let link = Hash::from_bytes([1; 32]);
+    let adjudication = CommunityTrapAdjudicationV1::new(CommunityTrapAdjudicationInputV1 {
+        invocation_failure_digest: link,
+        quarantine_key_digest: link,
+        quarantine_revision_digest: link,
+        coordinate_commitment: link,
+        attestation_digest: link,
+        result_digest: link,
+        publication_store_id: "owner".to_owned(),
+        store_nonce: [2; 32],
+        checkpoint_sequence: 1,
+        checkpoint_digest: link,
+        reexecution_trap_class: ComponentTrapClassV1::Other,
+        current_tps1_digest: link,
+        trn1_digest: link,
+        trusted_second: 1,
+        evidence_not_after_micros: 1,
+    })?;
+    let cause = Cause::from_adjudicated_trap(&adjudication);
+    assert_eq!(cause, Cause::ComponentTrapReproduced);
+    assert_eq!(
+        classify_fallback_trigger_v1(cause),
+        Some(Code::ComponentTrap)
+    );
+    Ok(())
 }
 
 #[test]
