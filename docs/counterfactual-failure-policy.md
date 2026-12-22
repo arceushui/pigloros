@@ -329,8 +329,9 @@ generation committed and the run stopped. `complete` needs a `Completed`
 stops a run after its `CFR1` is sealed, so that member ends `incomplete`, not
 `complete`. The S3 split amendment (Q7) words this case as `failed` with
 `counterfactual-incomplete`, which conflicts with D7, D15 and the `CMR1` codec
-(a `failed` record carries no generation) and awaits an owner decision. For a
-failure that section 6 describes, the failure code follows section 6; a worker
+(a `failed` record carries no generation). The owner decided on 2026-12-22
+that the case ends `incomplete`; the erratum that records this is pending
+publication. For a failure that section 6 describes, the failure code follows section 6; a worker
 stop and the closed-composition end are not such failures.
 
 **Terminal marker (`CTM1`).** The terminal marker of a claim on the host
@@ -338,10 +339,12 @@ Timeline holds the claim's Event ID, the terminal state (`complete`,
 `incomplete` or `failed`) and an optional code. The decoder refuses a code on
 a `complete` marker. Under ADR-146 (not yet implemented), the state is the
 member's state for a Fork claim and the state derived from all members for an
-Ensemble claim, except that the marker of an erased claim is `failed` whether or
-not a generation committed. A claim is erased when its actor root or content
-Event is erased, or when the startup rebuild finds its parent erased. A code is
-present only for an erased claim (`input-deleted`), a consent stop (`revoked`
+Ensemble claim, except that the marker of an erased claim, or of a claim with a
+corrupt claim, content or result record, is `failed` whether or not a
+generation committed. A claim is erased when its actor root or content Event is
+erased, or when the startup rebuild finds its parent erased. A corrupt marker
+record also ends its claim, and no second marker is written. A code is present
+only for an erased claim (`input-deleted`), a consent stop (`revoked`
 or `consent-invalid`) or a corrupt record (`internal-safe-failure`). Every
 other end, including a failure of section 6, leaves the code null: a member that
 ends with an `input-deleted` answer while its claim is not erased does not put
