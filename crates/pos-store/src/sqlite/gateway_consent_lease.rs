@@ -34,6 +34,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::num::NonZeroU64;
 
+use pos_consent_lease_generation::committed_lease_generation;
 use pos_core::{ConsentLeaseGenerationV1, CoreError};
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rusqlite::Connection;
@@ -313,7 +314,7 @@ fn next_generation(
                 .map_err(GatewayConsentLeaseErrorV1::from)
                 .map(|_| {
                     // `stored` is never negative here, so this equals `next`.
-                    ConsentLeaseGenerationV1::from_non_zero(
+                    committed_lease_generation(
                         NonZeroU64::MIN.saturating_add(stored.unsigned_abs()),
                     )
                 })

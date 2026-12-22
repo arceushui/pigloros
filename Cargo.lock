@@ -5851,6 +5851,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pos-consent-lease-generation"
+version = "0.1.0"
+
+[[package]]
 name = "pos-core"
 version = "0.1.0"
 dependencies = [
@@ -5858,6 +5862,7 @@ dependencies = [
  "bytes",
  "ciborium",
  "getrandom 0.4.4",
+ "pos-consent-lease-generation",
  "proptest",
  "serde",
  "serde_bytes",
@@ -6443,6 +6448,7 @@ dependencies = [
  "ed25519-dalek",
  "libc",
  "pos-conformance",
+ "pos-consent-lease-generation",
  "pos-core",
  "pos-crypto",
  "pos-plugin-content",

@@ -5,6 +5,13 @@
 //! JSON HTTP envelope; CBOR payloads into [`pos_core::store::EventStore`]. The production serve
 //! composition ([`local_principal::local_gateway`]) requires host-bound Principal authorization
 //! ([`GatewayAuthorization`]) for every protected operation.
+//!
+//! The Gateway cannot make a consent lease generation itself: it has no
+//! dependency on the crate that holds the constructor.
+//!
+//! ```compile_fail,E0432
+//! use pos_consent_lease_generation::committed_lease_generation;
+//! ```
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 #[cfg(test)]
