@@ -1639,7 +1639,9 @@ fn a_trust_snapshot_that_does_not_follow_is_refused() -> TestResult {
     let first = files.file("first.tps1");
     let junk = files.file("junk.tps1");
     let arguments = files.snapshot_arguments("out");
-    let after_first = followed_by(arguments.clone(), &[("--previous", &first)]);
+    let mut after_first = followed_by(arguments.clone(), &[("--previous", &first)]);
+    // A later epoch, so the cases below reach the checks after the epoch one.
+    "2".clone_into(&mut after_first[4]);
     for (arguments, flag, value, stderr) in [
         (
             &arguments,
