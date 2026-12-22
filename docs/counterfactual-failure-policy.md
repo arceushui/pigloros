@@ -95,7 +95,7 @@ Tick, so the suffix stays explicitly incomplete. The failure is reported as a
 `ModeBindingStale` is not a Tick failure: the call returns the call error
 `Store(ModeBindingStale)`, seals no `CFR1` and commits nothing of that Tick,
 and the member step answers `StaleStop` (section 6). Every other store error
-the append returns, whatever its cause (for example `ForkNotFound` or an
+the append returns, except `OutcomeUnknown` (section 2), whatever its cause (for example `ForkNotFound` or an
 erasure fence refusal), is the Tick failure `AtomicCommitFailed`, with a
 sealed `Failed` result, and the member step answers `Retry`, then
 `InputDeletedIfErased`.
