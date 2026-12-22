@@ -608,6 +608,25 @@ fn lease_when(
     }
 }
 
+/// Take the locks and the lease of a lease holder and open the qualified
+/// store with `context` (L4 steps 1 to 5 and the L5 generation).
+///
+/// A refusal that kept an unstarted store closes it when it is dropped here.
+///
+/// # Errors
+/// Returns the closed refusal of the step that failed, as
+/// [`OwnerStoreRootGuardV1::lock_leased`] and [`OwnerStoreRootGuardV1::open`]
+/// do.
+pub fn open_leased_owner_store_v1(
+    test_database_directory: &Path,
+    main_basename: &str,
+    context: Arc<OwnerStoreContextV1>,
+) -> Result<OwnerStoreCompositionV1, OwnerStoreCompositionErrorV1> {
+    OwnerStoreRootGuardV1::lock_leased(test_database_directory, main_basename)?
+        .open(context)
+        .map_err(|refusal| refusal.error)
+}
+
 /// Move a guard into the retirement slot: its locks are never released.
 fn retire(guard: OwnerStoreRootGuardV1) {
     let slot = guard.reservation.slot;
