@@ -327,23 +327,23 @@ fn migrate_mode_form(args: &[String], compiled: bool) -> Result<(bool, &[String]
 fn migrate_mode(args: &[String]) -> Result<(), RunError> {
     migrate_mode_form(args, OWNER_STORE_COMPILED)
         .map_err(RunError::from)
-        .and_then(|(owner_store, rest)| migrate_named_mode(owner_store, rest))
+        .and_then(|(owner_store, rest)| migrate_from_args(owner_store, rest))
 }
 
 /// Read the store path and the two named profiles that follow the selector.
-fn migrate_named_mode(owner_store: bool, args: &[String]) -> Result<(), RunError> {
+fn migrate_from_args(owner_store: bool, args: &[String]) -> Result<(), RunError> {
     match args {
         [sqlite_path, from_flag, from, to_flag, to]
             if from_flag == "--from" && to_flag == "--to" =>
         {
-            migrate_parsed_mode(owner_store, sqlite_path, from, to)
+            migrate_named_profiles(owner_store, sqlite_path, from, to)
         }
         _ => Err(MIGRATE_MODE_USAGE.into()),
     }
 }
 
 /// Migrate between the profiles named `from` and `to` and print the audit line.
-fn migrate_parsed_mode(
+fn migrate_named_profiles(
     owner_store: bool,
     sqlite_path: &str,
     from: &str,
