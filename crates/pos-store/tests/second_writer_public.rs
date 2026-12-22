@@ -75,12 +75,13 @@ const fn identity() -> AppendIdentity {
 fn append_identified(
     store: &mut SqliteStore,
     timeline: TimelineId,
+    retried: &EventDraft,
 ) -> Result<AppendOrDuplicateOutcome, CoreError> {
     store.append_or_duplicate(
         timeline,
         identity(),
         WallTime::from_micros(1_000_000),
-        draft(b"identified"),
+        retried.clone(),
     )
 }
 
@@ -163,11 +164,16 @@ fn a_committed_batch_extends_the_head_the_other_writer_left() -> TestResult {
 #[test]
 fn retry_identities_recorded_and_removed_by_the_other_writer_take_effect() -> TestResult {
     let mut writers = Writers::new()?;
-    let original = appended(append_identified(&mut writers.second, writers.timeline)?)?;
+    let retried = draft(b"identified");
+    let original = appended(append_identified(
+        &mut writers.second,
+        writers.timeline,
+        &retried,
+    )?)?;
     refresh(&mut writers.first)?;
 
     assert!(matches!(
-        append_identified(&mut writers.first, writers.timeline)?,
+        append_identified(&mut writers.first, writers.timeline, &retried)?,
         AppendOrDuplicateOutcome::Duplicate { event_id } if event_id == original
     ));
 
@@ -177,7 +183,11 @@ fn retry_identities_recorded_and_removed_by_the_other_writer_take_effect() -> Te
         1
     );
     refresh(&mut writers.first)?;
-    let again = appended(append_identified(&mut writers.first, writers.timeline)?)?;
+    let again = appended(append_identified(
+        &mut writers.first,
+        writers.timeline,
+        &retried,
+    )?)?;
     assert_ne!(again, original);
     Ok(())
 }
