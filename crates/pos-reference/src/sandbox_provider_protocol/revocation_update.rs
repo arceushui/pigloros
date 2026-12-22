@@ -381,9 +381,6 @@ impl RevocationAcknowledgement {
         .map_err(SandboxRevocationUpdateError::from)
     }
 
-    /// Relationship checks against the committed SIR1 and RCC1 remain the
-    /// root selector's responsibility.
-    ///
     /// # Errors
     /// Rejects malformed, forged, noncanonical, nonterminal, or foreign-key
     /// acknowledgements.
