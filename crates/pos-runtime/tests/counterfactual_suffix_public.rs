@@ -390,6 +390,8 @@ enum Interference {
     LandedUnknown(usize),
     /// Commit the Tick but report a head one `Seq` past the real one.
     MisreportedHead(usize),
+    /// Commit nothing and report a stale mode binding.
+    StaleBinding(usize),
 }
 
 /// A store whose reads and Tick appends are falsified as configured.
@@ -450,6 +452,9 @@ impl<B: Backend> Faulty<B> {
                 self.inner
                     .append(fork, &[event_draft("counterfactual.world", vec![1])])
                     .or(Err(CounterfactualStoreErrorV1::StorageFailure))?;
+            }
+            Interference::StaleBinding(at) if at == now => {
+                return Err(CounterfactualStoreErrorV1::ModeBindingStale.into());
             }
             Interference::LostUnknown(at) if at == now => {
                 return Err(unknown.into());
@@ -2737,6 +2742,25 @@ fn misreported_committed_head_is_rejected<B: RecordingBackend>() -> TestResult {
     Ok(())
 }
 both_backends!(misreported_committed_head_is_rejected);
+
+fn a_stale_binding_append_stops_without_a_result<B: RecordingBackend>() -> TestResult {
+    let reference = reference()?;
+    let setup = prepare::<Faulty<B>>()?;
+    let mut setup = configure(setup, StoreFault::None, Interference::StaleBinding(2))?;
+    let mut stager = Stager::default();
+    assert_eq!(
+        run(&mut setup, &mut stager),
+        Err(SuffixError::Store(
+            CounterfactualStoreErrorV1::ModeBindingStale
+        ))
+    );
+    assert_eq!(stager.ticks(), vec![12, 13]);
+    assert_eq!(head(&setup)?, committed_head(12));
+    let mut setup = configure(setup, StoreFault::None, Interference::None)?;
+    assert_eq!(run(&mut setup, &mut Stager::default())?, reference);
+    Ok(())
+}
+both_backends!(a_stale_binding_append_stops_without_a_result);
 
 #[test]
 fn zero_result_identities_are_rejected_before_staging() -> TestResult {
