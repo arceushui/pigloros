@@ -436,6 +436,52 @@ publishes the container only on the host loopback interface; an intentional
 public Ledger deployment may publish the container port because its
 non-loopback listener is spectator-only.
 
+## Owner store deployment
+
+A deployment with subject-data encryption runs the Gateway and `piglor-owner` as one OS user, the
+one who holds the active local seat: the owner store admits only its owner's user, and the security
+key is reachable only from that seat. A headless host with no such user is not supported, and no
+udev rule is shipped. `install-owner-store` and `serve --owner-store` exist only in `test-support`
+builds on Linux, so these units do not work with a deployable build yet; there
+`install-owner-store` prints the usage and still exits 0.
+
+The units are in [`deploy/systemd/owner-store`](../../deploy/systemd/owner-store):
+
+- [`piglor-gateway.service`](../../deploy/systemd/owner-store/piglor-gateway.service) serves the
+  owner store. It keeps the name of the [serve unit](../../deploy/systemd/piglor-gateway.service)
+  because `serve` accepts only that unit's credential directory, so it replaces that unit: a host
+  runs one of the two.
+- [`piglor-gateway-local-principal-provision.service`](../../deploy/systemd/owner-store/piglor-gateway-local-principal-provision.service)
+  provisions the Local Principal. It likewise replaces the unit of the same name.
+- [`piglor-gateway-owner-store-install.service`](../../deploy/systemd/owner-store/piglor-gateway-owner-store-install.service)
+  installs the owner store.
+
+Replace `<operator>` and `<operator group>` with that user and group, install the three units in
+`/etc/systemd/system`, and encrypt the two credentials, `pigloros.local-principal` (see
+[Local Principal](#local-principal)) and `pigloros.gateway-revocation-signer` (32 random bytes, an
+Ed25519 seed), into `/etc/credstore.encrypted` as shown there. Then set the store up in this order,
+because an installed store refuses an ordinary open:
+
+1. Create the store directory and bind the store's [execution mode](#execution-mode) with one
+   ordinary `serve` as the operator; stop it with Ctrl-C once it listens.
+
+   ```bash
+   sudo install -d -m 0700 -o <operator> -g '<operator group>' /var/lib/pigloros-owner-store
+   sudo -u <operator> sh -c 'umask 077 && exec /usr/bin/piglor-gateway serve \
+     --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros-owner-store/gateway.db'
+   ```
+
+2. `systemctl start piglor-gateway-local-principal-provision.service`
+3. Run the `serve` of step 1 again and, as the subject, create the subject's one root Timeline with
+   `POST /v1/timelines`; the owner commands need exactly one. Stop it.
+4. `systemctl start piglor-gateway-owner-store-install.service`
+5. `systemctl enable --now piglor-gateway.service`
+
+`piglor-owner` then runs in the operator's own login session, from a terminal, with the store path
+as its argument. Every process of that user, including the rest of the desktop session, can read
+the store files and, while a unit runs, its credentials, the revocation signer seed among them.
+Code running as that user is outside the trust boundary.
+
 ## HTTP API
 
 Read the [contract guide](../../contracts/gateway/v1/README.md) first: it is the client
