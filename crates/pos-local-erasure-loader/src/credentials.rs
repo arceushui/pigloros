@@ -634,6 +634,16 @@ mod tests {
             entries[index].1 = permission;
             refused.push((label, entries));
         }
+        for (label, index) in [
+            ("named id on the owner", 0),
+            ("named id on the owning group", 2),
+            ("named id on the mask", 3),
+            ("named id on others", 4),
+        ] {
+            let mut entries = exact.to_vec();
+            entries[index].2 = service;
+            refused.push((label, entries));
+        }
         for (label, extra, at) in [
             ("second named user", (0x02, 0o4, 1002), 2),
             ("named group", (0x08, 0o4, 100), 3),

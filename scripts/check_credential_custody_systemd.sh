@@ -90,28 +90,65 @@ for target in "${directory}" "${directory}/${name}"; do
   provision_by_hand
 done
 
-refused_by_hand() {
-  if output="$(provision_by_hand 2>&1)"; then
-    echo "accepted: $1" >&2
+# refused <what> <command...>: the command must fail the custody check.
+refused() {
+  local what="$1"
+  shift
+  if output="$("$@" 2>&1)"; then
+    echo "accepted: ${what}" >&2
     exit 1
   fi
   grep -F 'credential invalid' <<<"${output}"
+  echo "credential custody refused: ${what}"
+}
+provision_by_hand_as_root() {
+  sudo env CREDENTIALS_DIRECTORY="${directory}" \
+    "${binary}" provision-local-principal "${work}/root/gateway.db"
+}
+
+# fresh_directory <owner>: an empty directory only <owner> may reach.
+fresh_directory() {
+  sudo umount --quiet "${directory}" || true
+  sudo rm -rf "${directory}"
+  sudo install -d -m 700 -o "$1" "${directory}"
+}
+
+# add_credential <owner>: the credential, then take the write bit away.
+add_credential() {
+  sudo install -m 400 -o "$1" "${work}/local-principal.toml" "${directory}/${name}"
+  sudo chmod 500 "${directory}"
 }
 
 sudo setfacl -d -m u:nobody:r "${directory}"
-refused_by_hand 'a default ACL'
+refused 'a default ACL' provision_by_hand
 sudo setfacl -k "${directory}"
+
+# A private directory the service built itself is refused: the deployed binary
+# does not carry the hand-built-credentials feature.
+fresh_directory "${invoker}"
+sudo install -m 400 -o "${invoker}" "${work}/local-principal.toml" "${directory}/${name}"
+refused 'a 0700 directory the service built itself' provision_by_hand
 
 # systemd below 255, and systemd on a kernel without tmpfs noswap (below 6.3),
 # mounts ramfs for credentials. ramfs has no ACLs, so a non-root service gets
 # them by ownership instead. Such hosts are unsupported: the deployed binary
-# refuses that shape at startup. Hosted runners have neither, so it is built here.
-sudo rm -rf "${directory}"
-sudo mkdir -m 700 "${directory}"
+# refuses them at startup. Hosted runners have neither, so both shapes are
+# built here.
+fresh_directory "${invoker}"
 sudo mount -t ramfs -o mode=700 ramfs "${directory}"
-sudo install -m 400 -o "${invoker}" "${work}/local-principal.toml" "${directory}/${name}"
 sudo chown "${invoker}" "${directory}"
-sudo chmod 500 "${directory}"
+add_credential "${invoker}"
 sudo mount -o remount,ro "${directory}"
-refused_by_hand 'the ramfs shape of an unsupported host'
-echo 'credential custody refused: the ramfs shape of an unsupported host'
+refused 'the non-root ramfs shape of an unsupported host' provision_by_hand
+
+# A root service gets the same owner and modes on ramfs as on tmpfs; ramfs is
+# refused because its default ACL cannot be queried.
+fresh_directory root
+add_credential root
+provision_by_hand_as_root
+echo 'credential custody accepted: the root shape on tmpfs'
+fresh_directory root
+sudo mount -t ramfs -o mode=700 ramfs "${directory}"
+add_credential root
+sudo mount -o remount,ro "${directory}"
+refused 'the root ramfs shape of an unsupported host' provision_by_hand_as_root

@@ -573,9 +573,8 @@ The managed service has exactly three separate encrypted systemd credentials:
 one-shot provisioner reads only FACR1 and FAHK1.
 
 Every unit that loads a credential needs systemd 255 or newer on Linux 6.3 or
-newer. Older hosts are unsupported: they give a non-root service its
-credential directory by ownership instead of by ACL, and the Gateway refuses
-that directory at startup.
+newer. Older hosts are unsupported: they mount ramfs for credentials, which has
+no ACLs, and the Gateway refuses that directory at startup.
 
 Create separate envelopes; `host+tpm2` is the production default:
 
