@@ -1126,7 +1126,7 @@ impl SqliteStore {
     ) -> Result<PublishedRecipientExportV1, RecipientExportPublicationErrorV1> {
         #[cfg(feature = "test-support")]
         pause_recipient_export_publication_after_fences(request.timeline_id)?;
-        self.recover_recipient_exports_under_writer(Some(authority), owner)?;
+        self.recover_recipient_exports_under_writer(authority, owner)?;
         let export_id = self.reserve_recipient_export_id(authority, owner)?;
         self.conn
             .execute_batch(immediate_begin_sql())
@@ -1376,11 +1376,9 @@ impl SqliteStore {
         finish_recipient_export_transaction(&self.conn, result)
     }
 
-    /// `authority` is the publication's, and is absent for a recovery that
-    /// no consent authority asked for.
     fn recover_recipient_exports_under_writer(
         &self,
-        authority: Option<&ConsentAuthority>,
+        authority: &ConsentAuthority,
         owner: &RecipientKeyOwnerV1,
     ) -> Result<(), RecipientExportPublicationErrorV1> {
         self.conn
@@ -1388,7 +1386,7 @@ impl SqliteStore {
             .map_err(storage_error)?;
         let result =
             (|| -> Result<RecipientExportRecoveryProgressV1, RecipientExportPublicationErrorV1> {
-                authority.map_or(Ok(()), |held| self.require_export_consent_fence(held))?;
+                self.require_export_consent_fence(authority)?;
                 validate_owner_directory(owner)?;
                 ensure_recipient_custody_tables(&self.conn)?;
                 claim_recipient_custody_directory(&self.conn, owner)?;
@@ -1451,18 +1449,24 @@ impl SqliteStore {
     /// reconstructs an export. The `SQLite` catalog remains the only visibility
     /// marker.
     ///
+    /// Recovery removes files, so it runs under `authority` like the other
+    /// export transactions: a leased authority whose generation the store no
+    /// longer holds removes nothing and is quarantined.
+    ///
     /// # Errors
     ///
     /// Returns a closed error if the durable directory or catalog cannot be
-    /// inspected under the `SQLite` writer reservation. Returns
+    /// inspected under the `SQLite` writer reservation, or if the consent
+    /// fence refuses `authority`. Returns
     /// [`RecipientExportPublicationErrorV1::RecoveryIncomplete`] after committing
     /// a bounded batch when another pass is required.
     pub fn recover_recipient_exports(
         &mut self,
+        authority: &ConsentAuthority,
         owner: &RecipientKeyOwnerV1,
     ) -> Result<(), RecipientExportPublicationErrorV1> {
         let previous_synchronous = ensure_recipient_export_durability(&self.conn)?;
-        let result = self.recover_recipient_exports_under_writer(None, owner);
+        let result = self.recover_recipient_exports_under_writer(authority, owner);
         finish_recipient_export_durability(&self.conn, previous_synchronous, result)
     }
 
@@ -3927,7 +3931,9 @@ mod tests {
         );
 
         set_begin_failure(true);
-        let failed_recovery = fixture.store.recover_recipient_exports(&fixture.owner);
+        let failed_recovery = fixture
+            .store
+            .recover_recipient_exports(&fixture.authority, &fixture.owner);
         set_begin_failure(false);
         assert!(failed_recovery.is_err());
         assert_eq!(
@@ -3935,7 +3941,9 @@ mod tests {
             expected_synchronous
         );
 
-        fixture.store.recover_recipient_exports(&fixture.owner)?;
+        fixture
+            .store
+            .recover_recipient_exports(&fixture.authority, &fixture.owner)?;
         assert_eq!(
             current_sqlite_synchronous_level(&fixture.store.conn)?,
             expected_synchronous
@@ -4574,6 +4582,25 @@ mod tests {
     }
 
     #[test]
+    fn a_public_recovery_under_a_superseded_generation_removes_nothing() -> RecipientTestResult {
+        let mut fixture = interrupted_publication_fixture()?;
+        fixture
+            .store
+            .conn
+            .execute_batch("UPDATE gateway_consent_lease SET generation = 2")?;
+
+        assert!(is_lease_fenced(
+            &fixture
+                .store
+                .recover_recipient_exports(&fixture.authority, &fixture.owner)
+        ));
+
+        assert_eq!(pending_exports(&fixture.store.conn)?, 1);
+        assert!(fixture.authority.require_serving().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_generation_superseded_before_the_reservation_reserves_nothing() -> RecipientTestResult {
         let mut fixture = interrupted_publication_fixture()?;
         // The next lease commits between the recovery and the reservation.
@@ -4678,7 +4705,9 @@ mod tests {
                 .publish_recipient_export(&fixture.authority, &fixture.owner, &request)
                 .is_err());
             clear_fsync_fault();
-            fixture.store.recover_recipient_exports(&fixture.owner)?;
+            fixture
+                .store
+                .recover_recipient_exports(&fixture.authority, &fixture.owner)?;
             assert!(matches!(
                 fixture
                     .store
@@ -4706,7 +4735,9 @@ mod tests {
                 .publish_recipient_export(&fixture.authority, &fixture.owner, &request)
                 .is_err());
             fault(false);
-            fixture.store.recover_recipient_exports(&fixture.owner)?;
+            fixture
+                .store
+                .recover_recipient_exports(&fixture.authority, &fixture.owner)?;
             let entries = std::fs::read_dir(&fixture.owner.directory)?
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
@@ -4730,7 +4761,9 @@ mod tests {
             .publish_recipient_export(&fixture.authority, &fixture.owner, &request)
             .is_err());
         set_random_failure(false);
-        fixture.store.recover_recipient_exports(&fixture.owner)?;
+        fixture
+            .store
+            .recover_recipient_exports(&fixture.authority, &fixture.owner)?;
         assert!(matches!(
             fixture
                 .store
@@ -5007,7 +5040,9 @@ mod tests {
         std::fs::write(&untracked, b"untracked")?;
         std::fs::set_permissions(&untracked, std::fs::Permissions::from_mode(0o600))?;
 
-        fixture.store.recover_recipient_exports(&fixture.owner)?;
+        fixture
+            .store
+            .recover_recipient_exports(&fixture.authority, &fixture.owner)?;
         assert!(!orphan.exists());
         assert!(untracked.exists());
         assert_eq!(
@@ -5024,10 +5059,14 @@ mod tests {
             record_recipient_export_pending(&fixture.store.conn, &fixture.owner, pending)?;
         }
         assert!(matches!(
-            fixture.store.recover_recipient_exports(&fixture.owner),
+            fixture
+                .store
+                .recover_recipient_exports(&fixture.authority, &fixture.owner),
             Err(RecipientExportPublicationErrorV1::RecoveryIncomplete)
         ));
-        fixture.store.recover_recipient_exports(&fixture.owner)?;
+        fixture
+            .store
+            .recover_recipient_exports(&fixture.authority, &fixture.owner)?;
         assert!(untracked.exists());
         Ok(())
     }
@@ -5408,7 +5447,7 @@ mod tests {
         set_random_failure(false);
         entropy_fixture
             .store
-            .recover_recipient_exports(&entropy_fixture.owner)?;
+            .recover_recipient_exports(&entropy_fixture.authority, &entropy_fixture.owner)?;
         Ok(())
     }
 
@@ -5718,7 +5757,7 @@ mod tests {
         set_begin_failure(true);
         let begin_result = fixture
             .store
-            .recover_recipient_exports_under_writer(None, &fixture.owner);
+            .recover_recipient_exports_under_writer(&fixture.authority, &fixture.owner);
         set_begin_failure(false);
         assert!(begin_result.is_err());
 
@@ -5729,7 +5768,7 @@ mod tests {
         )?;
         let directory_result = fixture
             .store
-            .recover_recipient_exports_under_writer(None, &fixture.owner);
+            .recover_recipient_exports_under_writer(&fixture.authority, &fixture.owner);
         std::fs::set_permissions(
             &fixture.owner.directory,
             std::fs::Permissions::from_mode(0o700),
@@ -5747,7 +5786,7 @@ mod tests {
         )?;
         let custody_result = fixture
             .store
-            .recover_recipient_exports_under_writer(None, &fixture.owner);
+            .recover_recipient_exports_under_writer(&fixture.authority, &fixture.owner);
         clear_recipient_export_authorizer(&mut fixture.store.conn)?;
         assert!(custody_result.is_err());
 
@@ -5763,7 +5802,7 @@ mod tests {
         )?;
         let catalog_result = fixture
             .store
-            .recover_recipient_exports_under_writer(None, &fixture.owner);
+            .recover_recipient_exports_under_writer(&fixture.authority, &fixture.owner);
         clear_recipient_export_authorizer(&mut fixture.store.conn)?;
         assert!(catalog_result.is_err());
 
@@ -5773,7 +5812,7 @@ mod tests {
         set_stat_failure(true);
         let object_result = fixture
             .store
-            .recover_recipient_exports_under_writer(None, &fixture.owner);
+            .recover_recipient_exports_under_writer(&fixture.authority, &fixture.owner);
         set_stat_failure(false);
         assert!(object_result.is_err());
         Ok(())
@@ -5788,7 +5827,7 @@ mod tests {
             .execute_batch("PRAGMA journal_mode=DELETE")?;
         assert!(fixture
             .store
-            .recover_recipient_exports(&fixture.owner)
+            .recover_recipient_exports(&fixture.authority, &fixture.owner)
             .is_err());
         Ok(())
     }
