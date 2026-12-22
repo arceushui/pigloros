@@ -1165,7 +1165,9 @@ impl SqliteStore {
         (KeyRegistryStateV1, KeyIdentityV1, pos_core::Hash, Seq),
         RecipientExportPublicationErrorV1,
     > {
-        validate_owner_directory(owner)
+        // The caller's gate check ran before the writer lock was held.
+        self.validate_erasure_inventory_data_version()
+            .and_then(|()| validate_owner_directory(owner))
             .map_err(RecipientExportPublicationErrorV1::Store)
             .and_then(|()| {
                 ensure_recipient_custody_tables(&self.conn)
@@ -3270,6 +3272,7 @@ mod tests {
         time::Duration,
     };
 
+    use crate::sqlite::blocked_write_test_support::{commit_at_next_write, UNRELATED_CHANGE};
     use pos_core::{
         ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
         ArtifactTransitionRuleV1, CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1,
@@ -4428,6 +4431,32 @@ mod tests {
                 KeyRegistryErrorV1::DestructionPending
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn recipient_publication_is_refused_after_a_second_writers_commit() -> RecipientTestResult {
+        let mut fixture = recipient_publication_fixture()?;
+        let path = fixture.store.conn.path().ok_or("unnamed store")?.to_owned();
+        let request = recipient_publication_request(
+            fixture.timeline,
+            fixture.descriptor,
+            &fixture.evaluation,
+            &fixture.token,
+        );
+        commit_at_next_write(&mut fixture.store, &path, UNRELATED_CHANGE)?;
+
+        let published =
+            fixture
+                .store
+                .publish_recipient_export(&fixture.authority, &fixture.owner, &request);
+
+        assert!(matches!(
+            published,
+            Err(RecipientExportPublicationErrorV1::Store(
+                CoreError::ErasureContainmentUnavailable
+            ))
+        ));
         Ok(())
     }
 

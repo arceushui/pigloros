@@ -146,6 +146,9 @@ use crate::{
     ForkManifestPublicationPortV1, ForkManifestPublicationRequestV1, HeldRegistryAuthorizationV1,
 };
 
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod blocked_write_test_support;
 mod composition_fallback_registry;
 mod composition_fallback_registry_rows;
 mod composition_fallback_registry_schema;
@@ -1802,6 +1805,8 @@ impl SqliteStore {
         if let Some(receipt) = self.existing_classified_append(operation_id, request.digest())? {
             return Ok(receipt);
         }
+        self.validate_erasure_inventory_data_version()
+            .map_err(|error| ForkEventAuthorityErrorV1::from(&error))?;
         self.insert_fresh_classified_append(&table, &request, draft)
     }
 
@@ -4533,8 +4538,11 @@ impl OwnTracksEnrollmentStore for SqliteStore {
         request: OwnTracksEnrollmentRequestV1,
     ) -> Result<OwnTracksEnrollmentStatusV1, CoreError> {
         let timeline = request.timeline();
-        let exists = self
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| CoreError::Storage(error.to_string()))?;
+        let exists = tx
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM timelines WHERE id = ?1)",
                 params![timeline.to_string()],
@@ -4544,10 +4552,6 @@ impl OwnTracksEnrollmentStore for SqliteStore {
         if exists != 1 {
             return Err(CoreError::TimelineNotFound(timeline));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| CoreError::Storage(error.to_string()))?;
         let current = Self::enrollment_state_in_transaction(&tx)?;
         let next = current.pair(&request)?;
         Self::write_enrollment_state(&tx, &next)?;
@@ -4650,6 +4654,12 @@ impl SqliteStore {
 }
 
 impl SqliteStore {
+    /// An owned `BEGIN IMMEDIATE` that leaves `self` readable, so the
+    /// inventory data version can be checked under the writer lock.
+    fn begin_immediate_transaction(&self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+    }
+
     fn geo_cell_fence_in_transaction(
         tx: &rusqlite::Transaction<'_>,
         timeline: TimelineId,
@@ -5079,12 +5089,10 @@ impl GeographicAdmissionStore for SqliteStore {
         let Ok(expires_at) = checked_append_identity_expires_at(admitted_at) else {
             return Ok(GeographicAdmissionOutcome::Unavailable);
         };
-        let Ok(tx) = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-        else {
+        let Ok(tx) = self.begin_immediate_transaction() else {
             return Ok(GeographicAdmissionOutcome::Unavailable);
         };
+        self.validate_erasure_inventory_data_version()?;
         let Some(fence) =
             Self::geo_cell_fence_in_transaction(&tx, request.timeline(), request.entity())?
         else {
@@ -5363,9 +5371,9 @@ impl GeoLocationAdmissionStore for SqliteStore {
         let admitted_at = self.clock.now()?;
         let expires_at = checked_append_identity_expires_at(admitted_at)?;
         let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .begin_immediate_transaction()
             .map_err(|error| CoreError::Storage(error.to_string()))?;
+        self.validate_erasure_inventory_data_version()?;
         if !Self::geographic_fence_permits_in_transaction(&tx, &request)? {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
@@ -6123,6 +6131,31 @@ impl SqliteStore {
                     applied
                 })
         })
+    }
+
+    /// Insert the rows of `meta` inside the caller's write transaction.
+    fn insert_timeline_with_meta(&self, meta: &TimelineMeta) -> Result<Timeline, CoreError> {
+        let id = meta.id;
+        // Resolve fork parent before the duplicate-id check so storage failures on the
+        // parent lookup are exercised (and fail closed before INSERT).
+        let chain_head = match meta.fork_point {
+            Some((parent, at_seq)) => {
+                let parent_head = self.logical_head(parent)?;
+                if at_seq > parent_head {
+                    return Err(CoreError::ForkBeyondHead {
+                        fork_seq: at_seq.as_u64(),
+                        head: parent_head.as_u64(),
+                    });
+                }
+                self.compute_chain_hash_at(parent, at_seq)?
+            }
+            None => self.hasher.genesis_hash(),
+        };
+        if self.get_timeline(id)?.is_some() {
+            return Err(CoreError::Storage(format!("timeline already exists: {id}")));
+        }
+        Self::insert_timeline_with_meta_on(&self.conn, meta, chain_head)
+            .map(|()| Timeline::new(meta.clone()))
     }
 
     /// Check `events` against the stored head and write them.
@@ -6996,66 +7029,14 @@ impl EventStore for SqliteStore {
 
     fn create_timeline_with_meta(&mut self, meta: TimelineMeta) -> Result<Timeline, CoreError> {
         self.with_direct_topology_mutation(|store| {
+            // The parent head, the duplicate check and the inventory data
+            // version are read under the writer lock that covers the insert.
             let mut create = |store: &mut Self| {
-            let id = meta.id;
-            // Resolve fork parent before the duplicate-id check so storage failures on the
-            // parent lookup are exercised (and fail closed before INSERT).
-            let chain_head = match meta.fork_point {
-                Some((parent, at_seq)) => {
-                    let parent_head = store.logical_head(parent)?;
-                    if at_seq > parent_head {
-                        return Err(CoreError::ForkBeyondHead {
-                            fork_seq: at_seq.as_u64(),
-                            head: parent_head.as_u64(),
-                        });
-                    }
-                    store.compute_chain_hash_at(parent, at_seq)?
-                }
-                None => store.hasher.genesis_hash(),
-            };
-            if store.get_timeline(id)?.is_some() {
-                return Err(CoreError::Storage(format!("timeline already exists: {id}")));
-            }
-            let (parent_id, fork_seq) = match meta.fork_point {
-                Some((parent, at_seq)) => (Some(parent.to_string()), Some(seq_as_i64(at_seq))),
-                None => (None, None),
-            };
-            let timeline = Timeline::new(meta.clone());
-            let insert_rows = |conn: &Connection| -> Result<(), CoreError> {
-                conn.execute(
-                    "INSERT INTO timelines (id, name, mode, parent_id, fork_seq, head_seq, chain_head)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
-                    params![
-                        timeline.id().to_string(),
-                        timeline.meta.name.as_deref(),
-                        mode_str(timeline.mode()),
-                        parent_id.as_deref(),
-                        fork_seq,
-                        chain_head.as_bytes().as_slice(),
-                    ],
-                )
-                .map_err(|error| CoreError::Storage(error.to_string()))?;
-                if let Some(owner) = timeline.meta.owner {
-                    conn.execute(
-                        "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
-                        params![timeline.id().to_string(), owner.to_string()],
-                    )
-                    .map_err(|error| CoreError::Storage(error.to_string()))?;
-                }
-                Ok(())
-            };
-            if store.conn.is_autocommit() {
-                let tx = store
-                    .conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|error| CoreError::Storage(error.to_string()))?;
-                insert_rows(&tx)?;
-                tx.commit()
-                    .map_err(|error| CoreError::Storage(error.to_string()))?;
-            } else {
-                insert_rows(&store.conn)?;
-            }
-            Ok(timeline)
+                let scope = begin_immediate_scope(&store.conn)?;
+                let result = store
+                    .validate_erasure_inventory_data_version()
+                    .and_then(|()| store.insert_timeline_with_meta(&meta));
+                finish_immediate_scope(&store.conn, scope, result)
             };
             match meta.fork_point {
                 Some((parent, _)) => {
@@ -7088,12 +7069,14 @@ impl EventStore for SqliteStore {
     /// `SQLite` failure, including a failed admission lookup, returns `Storage`.
     fn delete_timeline(&mut self, id: TimelineId) -> Result<(), CoreError> {
         self.with_direct_topology_mutation(|store| {
-            store.ensure_admin_visibility(id).and_then(|()| {
+            let tx = store
+                .begin_immediate_transaction()
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let visible = store
+                .validate_erasure_inventory_data_version()
+                .and_then(|()| store.ensure_admin_visibility(id));
+            visible.and_then(|()| {
                 let id_str = id.to_string();
-                let tx = store
-                    .conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|e| CoreError::Storage(e.to_string()))?;
                 Self::ensure_timeline_deletable(&tx, id)?;
                 tx.execute(
                     "DELETE FROM append_identities
@@ -13005,7 +12988,11 @@ impl SqliteStore {
                 attribution_required,
                 child_name,
                 commitment,
-                containment,
+                // The gate answered before the writer lock was held.
+                containment: containment.and_then(|()| {
+                    self.validate_erasure_inventory_data_version()
+                        .map_err(|_| pos_core::ForkAdmissionErrorV1::ErasureContainmentUnavailable)
+                }),
             }),
         };
         result.and_then(|value| {
@@ -15771,6 +15758,7 @@ use pos_core::geo_cell_admission::{
 mod tests {
     mod local_replay_corruption;
     mod protected_interval_cleanup;
+    mod second_writer;
 
     use super::*;
 

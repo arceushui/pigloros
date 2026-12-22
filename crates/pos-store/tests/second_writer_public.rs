@@ -148,10 +148,10 @@ fn a_committed_batch_extends_the_head_the_other_writer_left() -> TestResult {
     next.seq = Seq::from_u64(2);
     next.origin = None;
 
-    assert!(writers
-        .first
-        .append_committed(writers.timeline, &[stale])
-        .is_err());
+    assert!(matches!(
+        writers.first.append_committed(writers.timeline, &[stale]),
+        Err(CoreError::Storage(refusal)) if refusal.contains("contiguous")
+    ));
     writers.first.append_committed(writers.timeline, &[next])?;
 
     assert_eq!(
@@ -207,7 +207,10 @@ fn a_registry_read_before_the_other_writers_change_cannot_replace_it() -> TestRe
     writers.second.save_key_registry(&registry)?;
     refresh(&mut writers.first)?;
 
-    assert!(writers.first.save_key_registry(&stale).is_err());
+    assert!(matches!(
+        writers.first.save_key_registry(&stale),
+        Err(CoreError::Serialization(_))
+    ));
     assert_eq!(writers.first.load_key_registry()?, Some(registry));
     Ok(())
 }
