@@ -178,8 +178,9 @@ fn entity() -> EntityId {
     EntityId::from_ulid(Ulid::from(9_u128))
 }
 
-/// The three area Plugins, shared by every registry and every run, so each
-/// derives the same owner IDs.
+/// The three area Plugins. Owner IDs derive from policy identity, name and
+/// rank, not `PluginId`, so every registry of the area Drivers derives the same
+/// ones.
 fn area_plugins() -> [SocietyAreaPlugin; 3] {
     SocietyArea::all().map(SocietyAreaPlugin::new)
 }
