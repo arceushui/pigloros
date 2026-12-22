@@ -781,10 +781,15 @@ fn sealed_plans() -> TestResult<Vec<Vec<u8>>> {
 }
 
 /// Recompute one sealed plan on this host, with its own store and registry.
-fn run_sealed(plan: &[u8]) -> TestResult<Authoritative> {
+fn recompute_sealed(plan: &[u8]) -> TestResult<Recomputed> {
     let mut fork = fork::<SqliteStore>(&area_plugins())?;
     let host = host_for(CounterfactualPlanV1::from_canonical_cbor(plan)?)?;
     let (recomputed, _) = recompute(&mut fork, &host)?;
+    Ok(recomputed)
+}
+
+fn run_sealed(plan: &[u8]) -> TestResult<Authoritative> {
+    let recomputed = recompute_sealed(plan)?;
     assert_eq!(recomputed.run.failure, None);
     assert_eq!(recomputed.run.checkpoints.len(), TICKS);
     assert_eq!(recomputed.recorded_graph, recomputed.published_graph);
@@ -805,8 +810,11 @@ fn run_all_sealed(plans: &[Vec<u8>]) -> TestResult<Vec<Authoritative>> {
 fn assert_air_gapped() -> TestResult {
     let status = fs::read_to_string("/proc/self/status")?;
     for expected in [
-        "CapEff:\t0000000000000000",
+        "CapInh:\t0000000000000000",
         "CapPrm:\t0000000000000000",
+        "CapEff:\t0000000000000000",
+        "CapBnd:\t0000000000000000",
+        "CapAmb:\t0000000000000000",
         "NoNewPrivs:\t1",
         "Seccomp:\t2",
     ] {
@@ -820,29 +828,41 @@ fn assert_air_gapped() -> TestResult {
     Ok(())
 }
 
-/// The Air-Gapped child: run the plans the parent sealed.
-fn run_air_gapped_child(exchange: &Path) -> TestResult {
-    assert_air_gapped()?;
-    let plans: Vec<Vec<u8>> = serde_json::from_slice(&fs::read(exchange.join(PLANS_FILE))?)?;
-    let digests = serde_json::to_vec(&run_all_sealed(&plans)?)?;
-    fs::write(exchange.join(DIGESTS_FILE), digests)?;
+fn write_exchange<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> TestResult {
+    fs::write(path, serde_json::to_vec(value)?)?;
     Ok(())
 }
 
-/// Re-execute this test in the Air-Gapped test shape over `plans`.
-fn run_in_air_gapped_namespace(plans: &[Vec<u8>]) -> TestResult<Vec<Authoritative>> {
-    let exchange = tempfile::tempdir()?;
-    fs::write(exchange.path().join(PLANS_FILE), serde_json::to_vec(plans)?)?;
+fn read_exchange<T: serde::de::DeserializeOwned>(path: &Path) -> TestResult<T> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+/// The Air-Gapped child: run the plans the parent sealed.
+fn run_air_gapped_child(exchange: &Path) -> TestResult {
+    assert_air_gapped()?;
+    let plans: Vec<Vec<u8>> = read_exchange(&exchange.join(PLANS_FILE))?;
+    let digests = run_all_sealed(&plans)?;
+    write_exchange(&exchange.join(DIGESTS_FILE), &digests)
+}
+
+/// Re-execute this test in the Air-Gapped test shape over `exchange`.
+fn reexecute_air_gapped(exchange: &Path) -> TestResult {
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/air-gapped-namespace.sh");
     let status = Command::new(script)
         .arg(std::env::current_exe()?)
         .args(["--exact", AIR_GAPPED_TEST, "--nocapture"])
-        .env(EXCHANGE, exchange.path())
+        .env(EXCHANGE, exchange)
         .status()?;
     assert!(status.success(), "the Air-Gapped run failed: {status}");
-    let digests = fs::read(exchange.path().join(DIGESTS_FILE))?;
-    Ok(serde_json::from_slice(&digests)?)
+    Ok(())
+}
+
+fn run_in_air_gapped_namespace(plans: &[Vec<u8>]) -> TestResult<Vec<Authoritative>> {
+    let exchange = tempfile::tempdir()?;
+    write_exchange(&exchange.path().join(PLANS_FILE), plans)?;
+    reexecute_air_gapped(exchange.path())?;
+    read_exchange(&exchange.path().join(DIGESTS_FILE))
 }
 
 fn compare_local_with_air_gapped() -> TestResult {

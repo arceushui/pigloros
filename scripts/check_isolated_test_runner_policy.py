@@ -49,13 +49,13 @@ NAMESPACE_DIGESTS = {
     NAMESPACE_HELPER: "5ac85eff890ffc95977879725d9104e78b997f658f889810d13d67a19dc0890d",
 }
 # The owner accepted this class on 2026-11-16 (#1400, #1422) with these owners, and the two
-# in-crate test sources #1423 needs for the Air-Gapped bind and serve tests. The owner asked
-# on 2026-12-22 (#1810) for the counterfactual Air-Gapped harness, one exact test file.
+# in-crate test sources #1423 needs for the Air-Gapped bind and serve tests.
 NAMESPACE_OWNER_ROOTS = (
     "apps/piglor-gateway/tests/",
     "apps/pos-gateway-conformance-adapter/tests/",
     "apps/piglor-gateway/src/mode_profile/tests.rs",
     "apps/piglor-gateway/src/main.rs",
+    # Compares one sealed counterfactual plan between a Local and an Air-Gapped host.
     "apps/pos-experiment/tests/counterfactual_society_cascade.rs",
 )
 NAMESPACE_SUDO = "exec sudo -n -E unshare --net"
