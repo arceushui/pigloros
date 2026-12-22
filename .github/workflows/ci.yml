@@ -1017,14 +1017,14 @@ jobs:
       - name: Refuse a release build of the hand-built credential feature
         run: |
           set -euo pipefail
-          if output="$(cargo check --release -p pos-local-erasure-loader \
+          if output="$(cargo check --color=never --release -p pos-local-erasure-loader \
             --features hand-built-credentials --locked 2>&1)"; then
             echo "${output}"
             echo 'a release build accepted hand-built-credentials' >&2
             exit 1
           fi
           echo "${output}"
-          grep -F 'hand-built-credentials is for tests and needs debug assertions' <<<"${output}"
+          grep -Fqx 'error: hand-built-credentials is for tests and needs debug assertions' <<<"${output}"
 
   static-launcher:
     name: static-launcher

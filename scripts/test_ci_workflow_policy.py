@@ -2902,14 +2902,14 @@ class CiWorkflowPolicyTests(unittest.TestCase):
              "run": "scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway"},
             {"name": "Refuse a release build of the hand-built credential feature",
              "run": "set -euo pipefail\n"
-                    'if output="$(cargo check --release -p pos-local-erasure-loader \\\n'
+                    'if output="$(cargo check --color=never --release -p pos-local-erasure-loader \\\n'
                     '  --features hand-built-credentials --locked 2>&1)"; then\n'
                     '  echo "${output}"\n'
                     "  echo 'a release build accepted hand-built-credentials' >&2\n"
                     "  exit 1\n"
                     "fi\n"
                     'echo "${output}"\n'
-                    "grep -F 'hand-built-credentials is for tests and needs debug assertions'"
+                    "grep -Fqx 'error: hand-built-credentials is for tests and needs debug assertions'"
                     ' <<<"${output}"\n'},
         ])
 
