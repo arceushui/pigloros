@@ -80,7 +80,9 @@ composition-verified: they are not installed EPF1 profiles and claim no reproduc
   shared non-blocking lock on
   `<sqlite-path>.gateway-mode.lock`; `migrate-mode`, `erasure-admissions close|open` and, in `test-support` builds only,
   `install-owner-store <sqlite-path>` (which installs the owner coordination child of an existing
-  WAL store and never creates the main file) hold it exclusively. Offline writers need a
+  WAL store and never creates the main file) hold it exclusively. `install-owner-store` runs only
+  with the credential directory of its own unit,
+  `/run/credentials/piglor-gateway-owner-store-install.service`. Offline writers need a
   store a first `serve` has bound, and never bind one. An Air-Gapped store refuses `owntracks pair`
   and `rotate`. Only Gateway processes write a bound store; other hosts, such as `pos-experiment`,
   are refused.
