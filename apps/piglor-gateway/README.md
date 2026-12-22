@@ -466,19 +466,22 @@ Replace `<operator>` and `<operator group>` with the user and group, install the
 Ed25519 seed), into `/etc/credstore.encrypted` as shown there. Then, in this order, because an
 installed store refuses an ordinary open:
 
-1. `systemctl start piglor-gateway-owner-store-bootstrap.service`
+1. `systemctl start piglor-gateway-owner-store-bootstrap.service`, then wait until
+   `curl http://127.0.0.1:8080/health` answers `200`: the unit counts as started before `serve` has
+   created and bound the store.
 2. `systemctl start piglor-gateway-local-principal-provision.service`, which stops the bootstrap
    unit.
-3. Start the bootstrap unit again and, as the subject, create the subject's one root Timeline with
-   `POST /v1/timelines`; the owner commands need exactly one, and only a provisioned store accepts
+3. Start the bootstrap unit again, wait for `/health` again and, as the subject, create the
+   subject's one root Timeline with `POST /v1/timelines`; the owner commands need exactly one, and only a provisioned store accepts
    the request.
 4. `systemctl start piglor-gateway-owner-store-install.service`, which stops the bootstrap unit.
 5. `systemctl enable --now piglor-gateway.service`
 
 `piglor-owner` then runs in the operator's own login session, from a terminal, with the store path
-as its argument. Every process of that user, including the rest of the desktop session, can read
-the store files and, while a unit runs, its credentials, the revocation signer seed among them.
-Code running as that user is outside the trust boundary.
+as its argument. The store and the credentials are not isolated from the operator's other
+processes: every process of that user, the rest of the desktop session included, can read the store
+files and, while a unit runs, its credentials, the revocation signer seed among them. The
+deployment trusts all of them.
 
 ## HTTP API
 

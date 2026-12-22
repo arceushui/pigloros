@@ -52,6 +52,7 @@ mod tests {
 
     #[test]
     fn the_serve_unit_serves_the_owner_store_with_only_the_signer() {
+        require(SERVE, &["Type=exec", "WantedBy=multi-user.target"]);
         require(
             SERVE,
             &["ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros-owner-store/gateway.db --owner-store"],
@@ -65,6 +66,7 @@ mod tests {
             BOOTSTRAP,
             &[
                 "Type=exec",
+                "After=network.target",
                 "Conflicts=piglor-gateway.service",
                 "Before=piglor-gateway.service",
                 "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros-owner-store/gateway.db",
