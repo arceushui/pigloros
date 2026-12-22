@@ -816,6 +816,28 @@ fn observation(verified_prefix: bool, kinds: &[&str]) -> DeclaredDriverObservati
     }
 }
 
+/// A Plugin with neither a Driver nor a Reducer.
+struct DriverlessPlugin;
+
+impl Plugin for DriverlessPlugin {
+    fn id(&self) -> PluginId {
+        PluginId::from_ulid(Ulid::from(0x7103_u128))
+    }
+
+    fn name(&self) -> &'static str {
+        "driverless"
+    }
+
+    fn capability(&self) -> Capability {
+        Capability {
+            owned_event_types: vec![Kind::new("agent.stager.driverless")],
+            owned_entity_kinds: Vec::new(),
+            has_driver: false,
+            has_reducer: false,
+        }
+    }
+}
+
 fn stager_over(registry: &mut PluginRegistry) -> RegistryBackedStagerV1<'_> {
     RegistryBackedStagerV1::new(
         registry,
@@ -829,12 +851,7 @@ fn stager_over(registry: &mut PluginRegistry) -> RegistryBackedStagerV1<'_> {
 #[test]
 fn the_stager_declares_each_drivers_observation_in_registration_order() -> TestResult {
     let mut registry = PluginRegistry::new();
-    let plugin = FixturePlugin {
-        id: 0x7103,
-        name: "reducer-only",
-        event_type: LEAD_EVENT,
-    };
-    registry.register_generated(&plugin, None, None)?;
+    registry.register_generated(&DriverlessPlugin, None, None)?;
     registry.register_driver(Box::new(observing_driver(
         true,
         &["society.signal", "world.observation", "society.signal"],

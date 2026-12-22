@@ -4275,7 +4275,8 @@ impl Driver for ObservedDriver {
             draft: event_draft(OBSERVED_EVENT, vec![1]),
             direct_inputs: vec![root_input(11, INTERVENTION_A_ID)],
         };
-        Ok(StepOutput::declared(Vec::new(), vec![output]))
+        let step_inputs = vec![root_input(11, INTERVENTION_A_ID)];
+        Ok(StepOutput::declared(step_inputs, vec![output]))
     }
 
     fn event_subscriptions(&self) -> &[Kind] {
