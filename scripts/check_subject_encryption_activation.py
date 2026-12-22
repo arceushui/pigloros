@@ -46,6 +46,17 @@ TYPES = (
     "OwnerStoreRootGuardV1",
     # The only registration path of the reserved owner id.
     "register_owner_process_key",
+    # The leased open of the owner store: the root guard behind one call.
+    "open_leased_owner_store_v1",
+)
+# The one deployable-app file that may name the leased open outside cfg(test).
+# It must carry the leading Linux test-support file gate below. Remove this
+# allowance when the activation slice lands.
+LEASED_OPEN = "open_leased_owner_store_v1"
+LEASED_OPEN_APP_ALLOWANCE = ("apps/piglor-gateway/src/profile_serve.rs",)
+LEASED_OPEN_FILE_GATE = re.compile(
+    r'\A\s*#!\[\s*cfg\s*\(\s*all\s*\(\s*target_os\s*=\s*"linux"\s*,\s*'
+    r'any\s*\(\s*test\s*,\s*feature\s*=\s*"test-support"\s*\)\s*\)\s*\)\s*\]'
 )
 PORTS = ("EnrollmentPort", "UnlockPort")
 PRODUCTION_ALLOWLIST: tuple[str, ...] = ()
@@ -99,7 +110,10 @@ def without_test_items(code: str) -> str:
 
 
 def check_source(
-    relative: str, text: str, allowlist: tuple[str, ...] = PRODUCTION_ALLOWLIST
+    relative: str,
+    text: str,
+    allowlist: tuple[str, ...] = PRODUCTION_ALLOWLIST,
+    allowance: tuple[str, ...] = (),
 ) -> list[str]:
     """Check real tokens and the actual file-leading gate, not quoted examples.
 
@@ -116,6 +130,8 @@ def check_source(
         identifier = re.match(r"r#(\w+)", text[offset:])
         if identifier and identifier[1] in (*TYPES, *PORTS):
             errors.append("raw identifier hides an activation type or owner port")
+    if relative in allowance and LEASED_OPEN_FILE_GATE.match(strip_comments(text)):
+        code = re.sub(rf"\b{LEASED_OPEN}\b", " " * len(LEASED_OPEN), code)
     allowed = relative in allowlist
     gated = allowed or FILE_GATE.match(strip_comments(text)) is not None
     nonfake = any(
@@ -160,21 +176,38 @@ def allowlist_errors(root: Path, allowlist: tuple[str, ...]) -> list[str]:
     return errors
 
 
-def violations(root: Path, allowlist: tuple[str, ...] = PRODUCTION_ALLOWLIST) -> list[str]:
-    errors = allowlist_errors(root, allowlist)
+def allowance_errors(root: Path, allowance: tuple[str, ...]) -> list[str]:
+    errors = []
+    for relative in allowance:
+        path = root / relative
+        if unvisited(relative) or not path.is_file():
+            errors.append(f"{relative}: leased open allowance entry does not exist")
+        elif not LEASED_OPEN_FILE_GATE.match(strip_comments(path.read_text(encoding="utf-8"))):
+            errors.append(f"{relative}: leased open allowance entry lacks its file gate")
+    return errors
+
+
+def violations(
+    root: Path,
+    allowlist: tuple[str, ...] = PRODUCTION_ALLOWLIST,
+    allowance: tuple[str, ...] = (),
+) -> list[str]:
+    errors = [*allowlist_errors(root, allowlist), *allowance_errors(root, allowance)]
     for path in sorted(root.rglob("*.rs")):
         relative = path.relative_to(root)
         if relative.parts[0] in SKIPPED_PARTS:
             continue
         text = path.read_text(encoding="utf-8")
-        errors.extend(check_source(relative.as_posix(), text, allowlist))
+        errors.extend(check_source(relative.as_posix(), text, allowlist, allowance))
     return errors
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
-    errors = violations(parser.parse_args().root.resolve())
+    errors = violations(
+        parser.parse_args().root.resolve(), allowance=LEASED_OPEN_APP_ALLOWANCE
+    )
     if errors:
         raise SystemExit("\n".join(errors))
     print("subject-encryption activation remains confined to test support")
