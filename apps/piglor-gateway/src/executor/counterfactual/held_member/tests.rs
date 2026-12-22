@@ -166,7 +166,7 @@ impl Fixture {
                     plugin_composition_hash: self.sources.composition_hash,
                 },
             },
-            committed_through_tick: Some(FIRST_TICK),
+            committed_through_tick: FIRST_TICK,
         }
     }
 }
@@ -205,12 +205,12 @@ fn an_erased_fork_is_refused_as_erased() {
 }
 
 #[test]
-fn an_unbound_room_refuses_a_committed_member() {
+fn a_committed_member_with_an_unbound_room_has_lost_it() {
     let mut fixture = Fixture::new();
     let child = fixture.fork(0);
     fixture.commit(child);
     fixture.record.scenario_room.provenance_digest = [9; 32];
-    assert_eq!(fixture.held(0), Err(WriteRefusalV1::Refused));
+    assert_eq!(fixture.held(0), Ok(HeldMemberV1::RoomLost));
 }
 
 /// Commit member 0 in a `SQLite` file, run `sql` on it, then read the member.
@@ -231,8 +231,10 @@ fn held_after(sql: &str) -> (TimelineId, Result<HeldMemberV1, WriteRefusalV1>) {
 #[test]
 fn a_corrupt_generation_or_tick_is_refused() {
     let corruptions = [
-        "UPDATE counterfactual_forks SET generation = -1",
-        "UPDATE counterfactual_generations SET first_tick = -1",
+        "DROP TRIGGER counterfactual_forks_generation_monotonic;
+         UPDATE counterfactual_forks SET generation = -1",
+        "DROP TRIGGER counterfactual_generations_immutable;
+         UPDATE counterfactual_generations SET first_tick = -1",
     ];
     for sql in corruptions {
         assert_eq!(held_after(sql).1, Err(WriteRefusalV1::Refused), "{sql}");
@@ -249,38 +251,41 @@ fn a_generation_without_a_receipt_is_uncommitted() {
 }
 
 #[test]
-fn every_source_failure_has_its_refusal() {
+fn every_source_failure_has_its_answer() {
     let parent = |error| CommitSourcesErrorV1::Parent(ConsentSnapshotReadErrorV1::Read(error));
     let cases = [
         (
             parent(ErasureHostErrorV1::AccessFrozen),
-            WriteRefusalV1::Erased,
+            Err(WriteRefusalV1::Erased),
         ),
         (
             parent(ErasureHostErrorV1::ModeBindingStale),
-            WriteRefusalV1::Stale,
+            Err(WriteRefusalV1::Stale),
         ),
         (
             CommitSourcesErrorV1::Parent(ConsentSnapshotReadErrorV1::Authority(
                 ConsentAuthorityErrorV1::Quarantined,
             )),
-            WriteRefusalV1::Refused,
+            Err(WriteRefusalV1::Refused),
         ),
         (
             CommitSourcesErrorV1::Room(ErasureHostErrorV1::AccessFrozen),
-            WriteRefusalV1::Erased,
+            Err(WriteRefusalV1::Erased),
         ),
         (
             CommitSourcesErrorV1::Room(ErasureHostErrorV1::ModeBindingStale),
-            WriteRefusalV1::Stale,
+            Err(WriteRefusalV1::Stale),
         ),
-        (CommitSourcesErrorV1::RoomNotFound, WriteRefusalV1::Refused),
+        (
+            CommitSourcesErrorV1::RoomNotFound,
+            Ok(HeldMemberV1::RoomLost),
+        ),
         (
             CommitSourcesErrorV1::RoomUnreadable,
-            WriteRefusalV1::Refused,
+            Ok(HeldMemberV1::RoomLost),
         ),
     ];
     for (error, expected) in cases {
-        assert_eq!(sources_refusal(error), expected);
+        assert_eq!(sources_answer(error), expected);
     }
 }

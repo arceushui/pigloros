@@ -6,6 +6,7 @@
 
 use pos_core::{CounterfactualStoreErrorV1, ErasureReferenceV1, ForkGenerationV1, TimelineId};
 use pos_runtime::{CounterfactualHostPortsV1, ErasureExecutionHostV1};
+use ulid::Ulid;
 
 use super::{
     claim_records::{read_refusal, refusal_of, ClaimRefV1},
@@ -46,31 +47,41 @@ fn committed_generation(
         .and_then(|read| read.or(Err(WriteRefusalV1::Refused)))
 }
 
-const fn sources_refusal(error: CommitSourcesErrorV1) -> WriteRefusalV1 {
+/// A room lost for good is an answer; every other failure may pass.
+const fn sources_answer(error: CommitSourcesErrorV1) -> Result<HeldMemberV1, WriteRefusalV1> {
     match error {
-        CommitSourcesErrorV1::Parent(error) => read_refusal(error),
-        CommitSourcesErrorV1::Room(error) => refusal_of(error),
         CommitSourcesErrorV1::RoomNotFound | CommitSourcesErrorV1::RoomUnreadable => {
-            WriteRefusalV1::Refused
+            Ok(HeldMemberV1::RoomLost)
         }
+        CommitSourcesErrorV1::Parent(error) => Err(read_refusal(error)),
+        CommitSourcesErrorV1::Room(error) => Err(refusal_of(error)),
     }
 }
 
-fn provenance_of(
+fn committed_member(
     host: &mut ErasureExecutionHostV1,
     record: &ClaimRecordV1,
-) -> Result<ForkProvenanceV1, WriteRefusalV1> {
+    timeline_id: Ulid,
+    (at, committed_through_tick): CommittedTickV1,
+) -> Result<HeldMemberV1, WriteRefusalV1> {
     let cut = &record.parent_cut;
-    load_commit_sources(host, &record.scenario_room, cut)
-        .map_err(sources_refusal)
-        .map(|sources| ForkProvenanceV1 {
-            descriptor_hash: sources.descriptor_hash,
-            parent_logical_head_seq: cut.seq,
-            parent_logical_head_digest: sources.parent_cut_digest,
-            tick_boundary_seq: cut.seq,
-            scheduler_seed: sources.scheduler_seed,
-            plugin_composition_hash: sources.plugin_composition_hash,
+    load_commit_sources(host, &record.scenario_room, cut).map_or_else(sources_answer, |sources| {
+        Ok(HeldMemberV1::Committed {
+            generation: CommittedGenerationV1 {
+                timeline_id,
+                fork_generation: at.generation,
+                provenance: ForkProvenanceV1 {
+                    descriptor_hash: sources.descriptor_hash,
+                    parent_logical_head_seq: cut.seq,
+                    parent_logical_head_digest: sources.parent_cut_digest,
+                    tick_boundary_seq: cut.seq,
+                    scheduler_seed: sources.scheduler_seed,
+                    plugin_composition_hash: sources.plugin_composition_hash,
+                },
+            },
+            committed_through_tick,
         })
+    })
 }
 
 fn held_child(
@@ -80,16 +91,8 @@ fn held_child(
 ) -> Result<HeldMemberV1, WriteRefusalV1> {
     let timeline_id = child.inner();
     committed_generation(host, child).and_then(|committed| {
-        let Some((at, tick)) = committed else {
-            return Ok(HeldMemberV1::Uncommitted { timeline_id });
-        };
-        provenance_of(host, record).map(|provenance| HeldMemberV1::Committed {
-            generation: CommittedGenerationV1 {
-                timeline_id,
-                fork_generation: at.generation,
-                provenance,
-            },
-            committed_through_tick: Some(tick),
+        committed.map_or(Ok(HeldMemberV1::Uncommitted { timeline_id }), |committed| {
+            committed_member(host, record, timeline_id, committed)
         })
     })
 }

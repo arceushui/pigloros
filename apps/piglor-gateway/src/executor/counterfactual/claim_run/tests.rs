@@ -402,12 +402,12 @@ fn written_complete(member: u8) -> MemberResultV1 {
         suffix_digest: Some([8; 32]),
         cfr1_digest: Some([14; 32]),
         failure: None,
-        ..closed_incomplete(member, Some(9))
+        ..closed_incomplete(member, 9)
     }
 }
 
 fn written_incomplete(member: u8) -> MemberResultV1 {
-    closed_incomplete(member, Some(4))
+    closed_incomplete(member, 4)
 }
 
 #[tokio::test]
@@ -454,7 +454,7 @@ fn holding_children() -> Store {
     let timeline_id = Ulid::from(HELD);
     Store {
         held: BTreeMap::from([
-            (0, committed(Some(7))),
+            (0, committed(7)),
             (1, HeldMemberV1::Uncommitted { timeline_id }),
         ]),
         ..Store::default()
@@ -464,7 +464,7 @@ fn holding_children() -> Store {
 fn stopped_incomplete(member: u8, cause: ConsentStopV1) -> MemberResultV1 {
     MemberResultV1 {
         failure: Some(cause.failure()),
-        ..closed_incomplete(member, Some(7))
+        ..closed_incomplete(member, 7)
     }
 }
 
@@ -519,22 +519,24 @@ async fn a_revocation_during_a_resume_keeps_the_committed_generation() {
     assert_eq!(store.markers, [expected]);
 }
 
-async fn unproven(stop: Option<ConsentStopV1>) {
-    let mut store = Store {
-        held: BTreeMap::from([(0, committed(None))]),
+fn losing_a_room(stop: Option<ConsentStopV1>) -> Store {
+    Store {
+        held: BTreeMap::from([(0, HeldMemberV1::RoomLost)]),
         stops: VecDeque::from([Ok(stop)]),
         ..Store::default()
-    };
-    assert_eq!(run(&mut store, 1).await, (ClaimOutcomeV1::Unread, vec![]));
-    assert_eq!(store.ran, Vec::<u8>::new());
-    assert!(store.results.is_empty());
-    assert!(store.markers.is_empty());
+    }
 }
 
 #[tokio::test]
-async fn a_running_claim_writes_nothing_for_a_tick_it_cannot_prove() {
-    unproven(None).await;
-    unproven(Some(ConsentStopV1::Revoked)).await;
+async fn a_lost_room_ends_the_claim_with_the_marker_only() {
+    let expected = [marker(MemberStateV1::Failed, Some("internal-safe-failure"))];
+    assert_eq!(corrupt_end(losing_a_room(None)).await, expected);
+    let stopped = losing_a_room(Some(ConsentStopV1::Revoked));
+    assert_eq!(corrupt_end(stopped).await, expected);
+    let mut closed = losing_a_room(None);
+    assert_eq!(close(&mut closed, 2).await.0, ClaimOutcomeV1::Marked);
+    assert!(closed.results.is_empty());
+    assert_eq!(closed.markers, expected);
 }
 
 #[tokio::test]
@@ -742,7 +744,7 @@ async fn a_stale_or_poisoned_member_writes_nothing() {
     );
 }
 
-fn committed(tick: Option<u64>) -> HeldMemberV1 {
+fn committed(tick: u64) -> HeldMemberV1 {
     HeldMemberV1::Committed {
         generation: CommittedGenerationV1 {
             timeline_id: timeline(),
@@ -761,12 +763,12 @@ fn closed_failed(member: u8, timeline_id: Option<Ulid>) -> MemberResultV1 {
     failed_result(claim(), member, timeline_id, failure)
 }
 
-fn closed_incomplete(member: u8, tick: Option<u64>) -> MemberResultV1 {
+fn closed_incomplete(member: u8, tick: u64) -> MemberResultV1 {
     MemberResultV1 {
         state: MemberStateV1::Incomplete,
         timeline_id: Some(timeline()),
         fork_generation: Some(2),
-        committed_through_tick: tick,
+        committed_through_tick: Some(tick),
         fork_provenance: Some(provenance()),
         ..closed_failed(member, None)
     }
@@ -779,19 +781,17 @@ async fn the_closed_composition_ends_each_member_from_the_store() {
         held: BTreeMap::from([
             (0, HeldMemberV1::NoChild),
             (1, HeldMemberV1::Uncommitted { timeline_id: held }),
-            (2, committed(None)),
-            (3, committed(Some(7))),
+            (2, committed(7)),
         ]),
         ..Store::default()
     };
-    assert_eq!(close(&mut store, 4).await.0, ClaimOutcomeV1::Marked);
+    assert_eq!(close(&mut store, 3).await.0, ClaimOutcomeV1::Marked);
     assert_eq!(
         store.results,
         [
             closed_failed(0, None),
             closed_failed(1, Some(held)),
-            closed_incomplete(2, None),
-            closed_incomplete(3, Some(7)),
+            closed_incomplete(2, 7),
         ]
     );
     assert!(store
