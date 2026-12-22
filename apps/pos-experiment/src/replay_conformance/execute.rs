@@ -52,13 +52,12 @@ pub(super) const SUBJECT_DRIVER: &str = "replay-subject.driver";
 
 /// The EPF1 records and the TPS1 the adapter's host installs.
 ///
-/// `deterministic-local-v1` and `deterministic-air-gapped-v1` are the
-/// repository Draft authority records. The Draft authority declares no EPF1
-/// for `RecordedReplay` or `LiveUnverified`, so `replay-v1` and
-/// `live-local-v1` are `deterministic-local-v1` restricted to that one class,
-/// and `live-air-gapped-v1` (ADR-135) is `deterministic-air-gapped-v1`
-/// restricted to `LiveUnverified`, each under its own id and digest. The
-/// TPS1 is the bundled Draft snapshot, so its root, revocation and
+/// `deterministic-local-v1`, `deterministic-air-gapped-v1` and `replay-v1` are
+/// the repository Draft authority records. The Draft authority declares
+/// `replay-v1` for `RecordedReplay` and no EPF1 for `LiveUnverified`, so
+/// `live-local-v1` is `deterministic-local-v1` restricted to that one class,
+/// and `live-air-gapped-v1` is `deterministic-air-gapped-v1` restricted to
+/// `LiveUnverified`, each under its own id and digest. The TPS1 is the bundled Draft snapshot, so its root, revocation and
 /// continuity evidence is the host's own. Its
 /// signature evidence is not: the host authenticates the TPS1 operator
 /// signature under its own pin of the Draft authority's deployment-operator
@@ -97,13 +96,9 @@ impl HostV1 {
             .and_then(|bytes| TrustPolicySnapshotV1::from_canonical_cbor(&bytes).ok());
         draft_profile(ProfileV1::Local)
             .zip(draft_profile(ProfileV1::AirGapped))
+            .zip(draft_profile(ProfileV1::Replay))
             .zip(snapshot)
-            .and_then(|((local, air_gapped), snapshot)| {
-                let replay = restricted(
-                    &local,
-                    ProfileV1::Replay,
-                    ReproducibilityClassV1::RecordedReplay,
-                );
+            .and_then(|(((local, air_gapped), replay), snapshot)| {
                 let live = restricted(
                     &local,
                     ProfileV1::Live,
@@ -589,6 +584,17 @@ mod tests {
             assert_eq!(named, profile);
             assert_eq!(host.profile(profile).profile_id, profile.id());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_replay_epf1_is_the_draft_authority_record() -> Result<(), Box<dyn std::error::Error>> {
+        let host = HostV1::install().ok_or("the host installs its EPF1 table")?;
+        let bytes = draft_execution_profile_bytes_v1("replay-v1")?;
+        let declared = ExecutionProfileV1::from_canonical_cbor(&bytes)?;
+        assert_eq!(host.profile(ProfileV1::Replay), &declared);
+        assert_eq!(declared.scheduler_driver_order, ["fold-only-no-drivers"]);
+        assert_eq!(declared.tick_policy, "fold-recorded-ticks-only");
         Ok(())
     }
 }

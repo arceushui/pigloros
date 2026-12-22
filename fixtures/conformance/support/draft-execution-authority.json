@@ -61,5 +61,25 @@
       "previous_profile_digest": null,
       "reproducibility_classes": ["ProfileRecomputation", "CrossProfileConformance"]
     }
+  ],
+  "replay_execution_profiles": [
+    {
+      "profile_id": "replay-v1",
+      "semantic_version": "1.0.0",
+      "network_allowed": false,
+      "capability_ids": [],
+      "architecture_rules": ["checked-u64-integers", "explicit-big-endian-domains", "authoritative-floats-forbidden"],
+      "numeric_rules": ["overflow-fails-closed", "nan-and-infinity-forbidden", "no-implicit-rounding"],
+      "scheduler_driver_order": ["fold-only-no-drivers"],
+      "tick_policy": "fold-recorded-ticks-only",
+      "schemas_and_upcasters": ["cpf1-v1", "fpr1-v1", "fpp1-v1", "no-upcasters"],
+      "artifact_rules": ["exact-length-before-use", "blake3-256-before-use", "closure-only-no-locators"],
+      "deterministic_budgets": [1073741824, 1000000000, 1000000, 1000000, 67108864, 1073741824, 1000000000, 86400000000000],
+      "allowed_operational_differences": ["wall-duration", "host-path", "process-id", "log-timestamp"],
+      "minimum_evaluator_version": "1.0.0",
+      "maximum_evaluator_version": "1.0.0",
+      "previous_profile_digest": null,
+      "reproducibility_classes": ["RecordedReplay"]
+    }
   ]
 }

@@ -374,6 +374,7 @@ struct DraftAuthorityDeclaration {
     minimum_versions: Vec<DraftMinimumVersion>,
     previous_trust_policy_snapshot_digest: Option<String>,
     execution_profiles: Vec<DraftExecutionProfile>,
+    replay_execution_profiles: Vec<DraftExecutionProfile>,
 }
 
 #[derive(serde::Deserialize)]
@@ -415,6 +416,7 @@ struct DraftExecutionProfile {
 
 #[derive(Clone, Copy, Eq, PartialEq, serde::Deserialize)]
 enum DraftReproducibilityClass {
+    RecordedReplay,
     ProfileRecomputation,
     CrossProfileConformance,
 }
@@ -422,6 +424,7 @@ enum DraftReproducibilityClass {
 impl DraftReproducibilityClass {
     const fn wire_code(self) -> u64 {
         match self {
+            Self::RecordedReplay => 0,
             Self::ProfileRecomputation => 1,
             Self::CrossProfileConformance => 2,
         }
@@ -1911,6 +1914,71 @@ fn emit_catalog(profiles: &[ProfilePaths]) -> Result<String, std::fmt::Error> {
     Ok(generated)
 }
 
+const fn draft_profile_identity_is_closed(profile: &DraftExecutionProfile) -> bool {
+    !profile.profile_id.is_empty()
+        && !profile.semantic_version.is_empty()
+        && !profile.network_allowed
+        && profile.capability_ids.is_empty()
+        && profile.previous_profile_digest.is_none()
+}
+
+const fn draft_profile_rules_are_declared(profile: &DraftExecutionProfile) -> bool {
+    !profile.architecture_rules.is_empty()
+        && !profile.numeric_rules.is_empty()
+        && !profile.scheduler_driver_order.is_empty()
+        && !profile.tick_policy.is_empty()
+        && !profile.schemas_and_upcasters.is_empty()
+}
+
+fn draft_profile_limits_are_valid(profile: &DraftExecutionProfile) -> bool {
+    !profile.artifact_rules.is_empty()
+        && profile.deterministic_budgets.iter().all(|limit| *limit > 0)
+        && profile.allowed_operational_differences.len() <= 64
+        && !profile.minimum_evaluator_version.is_empty()
+        && !profile.maximum_evaluator_version.is_empty()
+}
+
+fn draft_profile_is_valid(
+    profile: &DraftExecutionProfile,
+    classes: &[DraftReproducibilityClass],
+) -> bool {
+    draft_profile_identity_is_closed(profile)
+        && draft_profile_rules_are_declared(profile)
+        && draft_profile_limits_are_valid(profile)
+        && profile.reproducibility_classes == classes
+}
+
+fn draft_profile_array_is_valid(
+    profiles: &[DraftExecutionProfile],
+    ids: &[&str],
+    classes: &[DraftReproducibilityClass],
+) -> bool {
+    let declared = profiles
+        .iter()
+        .map(|profile| profile.profile_id.as_str())
+        .collect::<BTreeSet<_>>();
+    profiles.len() == ids.len()
+        && declared == ids.iter().copied().collect()
+        && profiles
+            .iter()
+            .all(|profile| draft_profile_is_valid(profile, classes))
+}
+
+fn draft_profile_arrays_are_valid(declaration: &DraftAuthorityDeclaration) -> bool {
+    draft_profile_array_is_valid(
+        &declaration.execution_profiles,
+        &["deterministic-air-gapped-v1", "deterministic-local-v1"],
+        &[
+            DraftReproducibilityClass::ProfileRecomputation,
+            DraftReproducibilityClass::CrossProfileConformance,
+        ],
+    ) && draft_profile_array_is_valid(
+        &declaration.replay_execution_profiles,
+        &["replay-v1"],
+        &[DraftReproducibilityClass::RecordedReplay],
+    )
+}
+
 fn draft_authority(
     snapshots: &SourceSnapshots,
 ) -> Result<(DraftAuthorityDeclaration, [u8; 32]), io::Error> {
@@ -1922,35 +1990,6 @@ fn draft_authority(
                 "Draft authority declaration is invalid at {relative}: {error}"
             ))
         })?;
-    let declared_profile_ids = declaration
-        .execution_profiles
-        .iter()
-        .map(|profile| profile.profile_id.as_str())
-        .collect::<BTreeSet<_>>();
-    let profiles_are_valid = declared_profile_ids
-        == BTreeSet::from(["deterministic-air-gapped-v1", "deterministic-local-v1"])
-        && declaration.execution_profiles.iter().all(|profile| {
-            !profile.profile_id.is_empty()
-                && !profile.semantic_version.is_empty()
-                && !profile.network_allowed
-                && profile.capability_ids.is_empty()
-                && !profile.architecture_rules.is_empty()
-                && !profile.numeric_rules.is_empty()
-                && !profile.scheduler_driver_order.is_empty()
-                && !profile.tick_policy.is_empty()
-                && !profile.schemas_and_upcasters.is_empty()
-                && !profile.artifact_rules.is_empty()
-                && profile.deterministic_budgets.iter().all(|limit| *limit > 0)
-                && profile.allowed_operational_differences.len() <= 64
-                && !profile.minimum_evaluator_version.is_empty()
-                && !profile.maximum_evaluator_version.is_empty()
-                && profile.previous_profile_digest.is_none()
-                && profile.reproducibility_classes
-                    == [
-                        DraftReproducibilityClass::ProfileRecomputation,
-                        DraftReproducibilityClass::CrossProfileConformance,
-                    ]
-        });
     if declaration.magic != "DFA1"
         || declaration.version != 1
         || declaration.lifecycle != "Draft"
@@ -1973,7 +2012,7 @@ fn draft_authority(
             .iter()
             .any(|minimum| minimum.artifact_kind.is_empty() || minimum.semantic_version.is_empty())
         || declaration.previous_trust_policy_snapshot_digest.is_some()
-        || !profiles_are_valid
+        || !draft_profile_arrays_are_valid(&declaration)
     {
         return Err(invalid_data("Draft authority declaration is inconsistent"));
     }
@@ -2153,6 +2192,15 @@ fn emit_draft_execution_profiles(
         &declaration.execution_profiles,
         include_policy_constants,
     )?;
+    if include_policy_constants {
+        emit_execution_profile_table(
+            generated,
+            "DRAFT_REPLAY_EXECUTION_PROFILES",
+            source_type,
+            &declaration.replay_execution_profiles,
+            include_policy_constants,
+        )?;
+    }
     Ok(())
 }
 
