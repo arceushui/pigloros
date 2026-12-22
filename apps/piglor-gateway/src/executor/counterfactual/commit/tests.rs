@@ -5,6 +5,7 @@ use std::time::Duration;
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
 use pos_conformance::{ReplayClaimV1, UnknownEdgePolicyV1};
 use pos_core::{ErasureRecoveryLimitsV1, EventId};
+use pos_runtime::community_plugin_host::cbor;
 use pos_runtime::counterfactual::request_plan::{
     derive_interventions_v1, derive_plan_v1, InterventionOriginV1, PlanBindingsV1,
     RequestedInterventionV1,
@@ -14,7 +15,6 @@ use pos_store::StoreConfig;
 use super::*;
 use crate::executor::counterfactual::{
     host::{append_terminal_marker, scan_requests},
-    host_inputs::authority::PinnedAuthorityV1,
     quota::QuotaLimitsV1,
     records::{
         ensemble_plan_digest, plan_id, value_descriptors, ConditionV1, CounterfactualKindV1,
@@ -583,6 +583,29 @@ fn command_at(effective_tick: u64, ordinal: u16) -> CommitCommandV1 {
 }
 
 #[test]
+fn a_c1_control_character_in_a_rationale_is_rejected() {
+    for rationale in ["\u{80}", "why\u{9f}"] {
+        let mut request = fork_request("first");
+        request.interventions[0].rationale = Some(rationale.to_owned());
+        let command = command_of("key", CommitRequestV1::Fork(request));
+        assert_eq!(
+            Fixture::new().refused(&limits(), &command),
+            CommitErrorV1::Rejected
+        );
+    }
+}
+
+#[test]
+fn the_horizon_tick_itself_does_not_excuse_a_bad_binding() {
+    let answer = Fixture::new().run(
+        &mut admitted_with(|b| b.room_id = String::new()),
+        &limits(),
+        &command_at(14, 0),
+    );
+    assert_eq!(answer, Err(CommitErrorV1::Internal));
+}
+
+#[test]
 fn a_tick_or_ordinal_the_request_got_wrong_is_rejected() {
     for (effective_tick, ordinal) in [(4, 0), (15, 0), (5, 1)] {
         let command = command_at(effective_tick, ordinal);
@@ -593,19 +616,28 @@ fn a_tick_or_ordinal_the_request_got_wrong_is_rejected() {
     }
 }
 
+fn cbor_bytes(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    cbor::text(&mut bytes, text);
+    bytes
+}
+
 #[test]
-fn the_principal_and_capability_texts_are_fixed() {
-    for (kind, capability) in [
-        (CounterfactualKindV1::Fork, "fork.create"),
-        (CounterfactualKindV1::Ensemble, "ensemble.create"),
-    ] {
-        let expected = PinnedAuthorityV1 {
-            principal_id: PRINCIPAL_TEXT.to_owned(),
-            capability: capability.to_owned(),
-            consent_epoch: 42,
-            consent_decision_digest: DECISION,
-        };
-        assert_eq!(pinned_authority(kind, PRINCIPAL, 42, DECISION), expected);
+fn the_principal_and_capability_texts_match_the_vectors() {
+    let principal = must(Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FAV")).to_bytes();
+    let cases: [(CounterfactualKindV1, &[u8]); 2] = [
+        (CounterfactualKindV1::Fork, b"\x6bfork.create"),
+        (CounterfactualKindV1::Ensemble, b"\x6fensemble.create"),
+    ];
+    for (kind, capability) in cases {
+        let pinned = pinned_authority(kind, principal, 42, DECISION);
+        assert_eq!(
+            cbor_bytes(&pinned.principal_id),
+            b"\x78\x1a01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        );
+        assert_eq!(cbor_bytes(&pinned.capability), capability);
+        assert_eq!(pinned.consent_epoch, 42);
+        assert_eq!(pinned.consent_decision_digest, DECISION);
     }
 }
 

@@ -253,6 +253,7 @@ impl MemberPlanner<'_> {
         if requested.len() != schemas.len() {
             return Err(CommitErrorV1::Internal);
         }
+        check_rationales(requested)?;
         let resolved: Vec<_> = requested
             .iter()
             .zip(schemas)
@@ -370,6 +371,19 @@ fn refusal(error: DerivationErrorV1, past_horizon: bool) -> CommitErrorV1 {
         DerivationErrorV1::InterventionIndex | DerivationErrorV1::Plan(_) => {
             CommitErrorV1::Internal
         }
+    }
+}
+
+/// The request codec lets C1 control characters through, which INT1 refuses.
+fn check_rationales(requested: &[InterventionRequestV1]) -> Result<(), CommitErrorV1> {
+    let control = requested
+        .iter()
+        .filter_map(|item| item.rationale.as_deref())
+        .any(|rationale| rationale.chars().any(char::is_control));
+    if control {
+        Err(CommitErrorV1::Rejected)
+    } else {
+        Ok(())
     }
 }
 
