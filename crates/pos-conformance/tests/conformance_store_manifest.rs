@@ -642,6 +642,10 @@ fn records_breaking_a_rule_are_invalid_under_any_name() -> TestResult {
         fields(0, vec![branch(4, [1; 32])]),
         fields(1, vec![leaf(1, &one, 1)]),
         fields(65, vec![branch(0, [1; 32])]),
+        // Leaves of two spaces share no path below the root.
+        fields(1, vec![leaf(1, &one, 1), leaf(2, &two, 1)]),
+        // No space 1 key is long enough for a branch beside this leaf.
+        fields(33, vec![leaf(1, &one, 1), branch(2, [1; 32])]),
         fields(
             0,
             vec![entry(1, vec![0.into(), value.clone(), 0.into(), 0.into()])],
@@ -667,11 +671,35 @@ fn records_breaking_a_rule_are_invalid_under_any_name() -> TestResult {
 }
 
 #[test]
-fn a_branch_above_the_last_byte_of_the_longest_key_is_a_record() -> TestResult {
-    let (_, record) = sealed(fields(64, vec![branch(0, [1; 32])]))?;
+fn a_branch_is_bounded_by_the_longest_key_of_the_trie() -> TestResult {
     let name = [8; 32];
-    let store = Store(BTreeMap::from([(name, record)]));
-    assert_eq!(walk(&trie(&store), name), Err(Error::NodeMismatch(name)));
+    for (kind, depth, expected) in [
+        (Kind::StoreManifest, 64, Error::NodeMismatch(name)),
+        (Kind::RevocationSet, 32, Error::NodeMismatch(name)),
+        (Kind::RevocationSet, 33, Error::NodeInvalid),
+    ] {
+        let (_, record) = sealed(fields(depth, vec![branch(0, [1; 32])]))?;
+        let store = Store(BTreeMap::from([(name, record)]));
+        let trie = Trie {
+            kind,
+            source: &store,
+        };
+        assert_eq!(walk(&trie, name), Err(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_node_reached_at_another_depth_is_refused() -> TestResult {
+    let mut first = key(1, 34, 1);
+    first[1] = 0;
+    let mut second = key(1, 34, 2);
+    second[1] = 0;
+    let mut store = Store::default();
+    let pair = vec![leaf(1, &first, 1), leaf(2, &second, 1)];
+    let below = node(&mut store, 2, pair)?;
+    let root = node(&mut store, 0, vec![branch(1, below)])?;
+    assert_eq!(walk(&trie(&store), root), Err(Error::NodeInvalid));
     Ok(())
 }
 

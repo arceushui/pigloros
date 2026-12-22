@@ -25,8 +25,6 @@ const DOMAIN: &[u8] = b"PiglorOS.ConformanceStoreManifestNode.v1";
 const MAX_NESTING_DEPTH: u8 = 4;
 /// One entry for every label byte.
 const MAX_ENTRIES: u64 = 256;
-/// The length of a space 3 key, the longest one.
-const LONGEST_KEY: usize = 66;
 
 type Entries = BTreeMap<u8, Child>;
 /// The new value of each changed key, or `None` for a deletion.
@@ -455,6 +453,14 @@ fn parse_node(bytes: &[u8]) -> Option<(usize, Entries)> {
     Some((depth, entries))
 }
 
+/// The length of the longest key a trie of `kind` holds.
+const fn longest_key(kind: ConformanceManifestKindV1) -> usize {
+    match kind {
+        ConformanceManifestKindV1::StoreManifest => 66,
+        ConformanceManifestKindV1::RevocationSet => 34,
+    }
+}
+
 /// The rules a node at `depth` keeps wherever it sits.
 fn keeps_node_rules(kind: ConformanceManifestKindV1, depth: usize, entries: &Entries) -> bool {
     let lone_leaf = depth > 0
@@ -467,6 +473,14 @@ fn keeps_node_rules(kind: ConformanceManifestKindV1, depth: usize, entries: &Ent
         && entries
             .iter()
             .all(|(&label, child)| keeps_entry_rules(kind, depth, label, child))
+        // A leaf tells one path to the node, and every entry has to fit it.
+        && entries
+            .values()
+            .find_map(|child| match child {
+                Child::Leaf(key, _) => Some(&key[..depth]),
+                Child::Node(_) => None,
+            })
+            .is_none_or(|path| fits_path(kind, path, depth, entries))
 }
 
 fn keeps_entry_rules(
@@ -479,7 +493,7 @@ fn keeps_entry_rules(
         // A root label is a space. A child node branches on a key byte, so below the root it is
         // never deeper than the last byte of the longest key.
         Child::Node(_) if depth == 0 => key_length(kind, label).is_some(),
-        Child::Node(_) => depth < LONGEST_KEY - 1,
+        Child::Node(_) => depth < longest_key(kind) - 1,
         Child::Leaf(key, value) => {
             key.first().and_then(|&space| key_length(kind, space)) == Some(key.len())
                 && key.get(depth) == Some(&label)
