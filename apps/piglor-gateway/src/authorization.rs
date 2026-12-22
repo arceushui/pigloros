@@ -1470,8 +1470,10 @@ impl GatewayAuthorization {
     }
 
     /// Acquire the append fence used by the Gateway before a final recheck.
-    pub(crate) async fn commit_fence(&self) -> OwnedRwLockReadGuard<()> {
-        Arc::clone(&self.commit_lock).read_owned().await
+    pub(crate) async fn commit_fence(&self) -> SharedFence {
+        SharedFence {
+            _guard: Arc::clone(&self.commit_lock).read_owned().await,
+        }
     }
 
     /// Whether a writer (a revocation's exclusive fence) is queued behind
@@ -1989,6 +1991,15 @@ fn digest_consent(hasher: &mut blake3::Hasher, consent: &ConsentEvidenceV1) {
             hasher.update(&[3]);
         }
     }
+}
+
+/// Proof that an authorizer's commit fence is held shared.
+///
+/// Only [`GatewayAuthorization::commit_fence`] constructs it; dropping it
+/// releases the fence.
+#[must_use]
+pub(crate) struct SharedFence {
+    _guard: OwnedRwLockReadGuard<()>,
 }
 
 /// Proof that an authorizer's commit fence is held exclusively.

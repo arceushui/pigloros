@@ -1,9 +1,3 @@
-//! KOE1, the kernel-observation evidence of ADR-069 R9 §4.4, with the
-//! R14 §3.1 `network-readback`.
-//!
-//! Its self-digest is `observed_state_digest`: SPR1 ordinal 20, the last
-//! authority digest of SAU1 events 11 to 13, and RLS1 ordinal 12.
-
 mod network_readback;
 
 use ciborium::value::Value;
@@ -25,20 +19,14 @@ use crate::sandbox_provider_protocol::{
 };
 
 const MAGIC: &str = "KOE1";
-/// R14 N3: the readback of up to 256 planned exchanges fits.
 const MAX_RECORD_BYTES: usize = 64 * 1024;
-/// The kernel's device-number bounds: 12 major and 20 minor bits.
 const MAX_MAJOR: u32 = 4095;
 const MAX_MINOR: u32 = 1_048_575;
-/// The kernel's `PID_MAX_LIMIT`.
 const MAX_PID: u32 = 4_194_304;
 
-/// A kernel device number as `[major, minor]`, never a raw `st_dev`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceNumber {
-    /// The major number, `0..=4095`.
     pub major: u32,
-    /// The minor number, `0..=1048575`.
     pub minor: u32,
 }
 
@@ -59,7 +47,6 @@ impl DeviceNumber {
     }
 }
 
-/// A device and a nonzero inode: the identity of a cgroup directory.
 pub(super) fn cgroup_identity(value: &Value) -> Result<CgroupIdentity> {
     let (device, inode) = device_inode(value)?;
     Ok(CgroupIdentity {
@@ -88,14 +75,10 @@ fn device_inode_value(device: DeviceNumber, inode: u64) -> Value {
     Value::Array(vec![device.value(), uint_value(inode)])
 }
 
-/// One namespace: its nsfs device and inode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NamespaceIdentity {
-    /// The nsfs device's major number.
     pub major: u32,
-    /// The nsfs device's minor number.
     pub minor: u32,
-    /// The namespace inode; never zero.
     pub inode: u64,
 }
 
@@ -119,12 +102,9 @@ impl NamespaceIdentity {
     }
 }
 
-/// One block device generation: its device number and disk sequence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockIdentity {
-    /// The device number.
     pub device: DeviceNumber,
-    /// The disk sequence; never zero.
     pub diskseq: u64,
 }
 
@@ -142,12 +122,9 @@ impl BlockIdentity {
     }
 }
 
-/// The attached root mount: its mount ID and device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RootMount {
-    /// The mount ID.
     pub mount_id: u64,
-    /// The mounted device, which is the root mapper's.
     pub device: DeviceNumber,
 }
 
@@ -165,37 +142,20 @@ impl RootMount {
     }
 }
 
-/// The KOE1 `kernel-observation` of one released unit (R9 §4.4).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObservedKernelState {
-    /// The unit's `InvocationID` (RDY1 ordinal 4).
     pub invocation_id: [u8; 16],
-    /// The unit's `MainPID`, `1..=4194304`.
     pub main_pid: u32,
-    /// The target of `/proc/<MainPID>/exe` (RDY1 ordinal 6).
     pub launcher: FdIdentity,
-    /// The adapter beneath the verified root (RDY1 ordinal 9).
     pub adapter: FdIdentity,
-    /// The attached root mount; its device is the mapper's.
     pub root_mount: RootMount,
-    /// The root's device-mapper device.
     pub root_mapper: BlockIdentity,
-    /// The loop device under the mapper.
     pub root_loop: BlockIdentity,
-    /// The bound cgroup.
     pub cgroup: CgroupIdentity,
-    /// The unit's namespaces: mnt, pid, ipc, uts, user and net.
     pub namespaces: [NamespaceIdentity; 6],
-    /// The provider's namespaces of the same types; each differs from the
-    /// unit's.
     pub provider_namespaces: [NamespaceIdentity; 6],
-    /// The observed FDL1 digest (RDY1 ordinals 11 and 12).
     pub observed_fdl1_digest: [u8; 32],
-    /// The `/work` mount and capacity, without its free space; null exactly
-    /// when ELM1 limit 9 is zero.
     pub work: Option<WorkMountFacts>,
-    /// The Local network readback (R14 §3.1); present exactly when the
-    /// AGR1 mode is Local.
     pub network_readback: Option<LocalNetworkReadback>,
 }
 
@@ -239,9 +199,6 @@ impl ObservedKernelState {
             .and_then(|()| state.with_network_readback(&fields[12]))
     }
 
-    /// The state with its decoded `network-readback`, whose attempt
-    /// namespace is neither the unit's nor the provider's network namespace
-    /// (R14 rule 4).
     fn with_network_readback(self, value: &Value) -> Result<Self> {
         optional(value, |readback| {
             LocalNetworkReadback::decode(readback, self.namespaces[5], self.provider_namespaces[5])
@@ -252,7 +209,6 @@ impl ObservedKernelState {
         })
     }
 
-    /// No unit namespace is the provider's namespace of the same type.
     fn isolated(&self) -> bool {
         self.namespaces
             .iter()
@@ -260,8 +216,6 @@ impl ObservedKernelState {
             .all(|(unit, provider)| unit != provider)
     }
 
-    /// The observation agrees with the accepted `ReadyV1` (ordinals 4, 6,
-    /// 9, 11 and 12) and with the runtime's namespaces.
     pub(super) fn matches_ready(
         &self,
         ready: &LauncherReady,
@@ -276,28 +230,19 @@ impl ObservedKernelState {
     }
 }
 
-/// KOE1 `status` with the fields it decides.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum KernelObservationStatus {
-    /// 0: `ReadyV1` was accepted and the unit observed.
     Observed {
-        /// The accepted `ReadyV1`'s digest.
         ready1_digest: [u8; 32],
-        /// The frozen observation.
         observation: Box<ObservedKernelState>,
     },
-    /// 1: no valid `ReadyV1` was accepted.
     NotReached,
-    /// 2: `ReadyV1` was accepted, but no observation was made or the
-    /// provider's checks rejected it.
     ObservationFailed {
-        /// The accepted `ReadyV1`'s digest.
         ready1_digest: [u8; 32],
     },
 }
 
 impl KernelObservationStatus {
-    /// The R9 status code.
     #[must_use]
     pub const fn code(&self) -> u8 {
         match self {
@@ -307,7 +252,6 @@ impl KernelObservationStatus {
         }
     }
 
-    /// The accepted `ReadyV1`'s digest; `None` when none was accepted.
     #[must_use]
     pub const fn ready1_digest(&self) -> Option<[u8; 32]> {
         match self {
@@ -318,7 +262,6 @@ impl KernelObservationStatus {
         }
     }
 
-    /// What the terminal classifier reads of it.
     pub(super) fn facts(&self) -> KernelObservationFacts {
         match self {
             Self::Observed { observation, .. } => KernelObservationFacts::Observed {
@@ -347,16 +290,11 @@ impl KernelObservationStatus {
     }
 }
 
-/// The unsigned fields of one KOE1.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KernelObservationEvidenceFields {
-    /// The attempt.
     pub attempt_id: [u8; 16],
-    /// The AGR1 self-digest.
     pub agr1_digest: [u8; 32],
-    /// The status, with the `ReadyV1` digest and observation it decides.
     pub status: KernelObservationStatus,
-    /// The attempt's RQE1 self-digest, in every status.
     pub requested_configuration_evidence: [u8; 32],
 }
 
@@ -389,7 +327,6 @@ impl KernelObservationEvidenceFields {
     }
 }
 
-/// One KOE1: its validated fields, self-digest and canonical bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KernelObservationEvidence {
     fields: KernelObservationEvidenceFields,
@@ -398,18 +335,14 @@ pub struct KernelObservationEvidence {
 }
 
 impl KernelObservationEvidence {
-    /// Encode and seal `fields`.
-    ///
     /// # Errors
-    /// Any R9 rule the decoded record would fail.
+    /// Returns a closed protocol error if any record validation rule fails.
     pub fn new(fields: &KernelObservationEvidenceFields) -> Result<Self> {
         seal(MAGIC, fields.unsigned()).and_then(|bytes| Self::from_canonical_cbor(&bytes))
     }
 
-    /// Decode and validate exact canonical KOE1 bytes.
-    ///
     /// # Errors
-    /// A closed protocol error for every R9 §6 rule the record alone decides.
+    /// Returns a closed protocol error if any record validation rule fails.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
         open(
             bytes,
@@ -424,26 +357,22 @@ impl KernelObservationEvidence {
         })
     }
 
-    /// The fields.
     #[must_use]
     pub const fn fields(&self) -> &KernelObservationEvidenceFields {
         &self.fields
     }
 
-    /// The self-digest under `PiglorOS.KOE1.v1\0`: `observed_state_digest`.
     #[must_use]
     pub const fn digest(&self) -> [u8; 32] {
         self.digest
     }
 
-    /// The canonical record bytes.
     #[must_use]
     pub fn canonical_bytes(&self) -> &[u8] {
         &self.bytes
     }
 }
 
-/// An `fd-identity` with a nonzero inode.
 fn fd_identity(value: &Value) -> Result<FdIdentity> {
     FdIdentity::decode(value).and_then(|identity| {
         if identity.valid() {
@@ -470,14 +399,11 @@ fn namespaces_value(namespaces: &[NamespaceIdentity; 6]) -> Value {
     Value::Array(namespaces.iter().map(|identity| identity.value()).collect())
 }
 
-/// KOE1 `work`: a mount ID and a nonzero capacity.
 fn work_mount(value: &Value) -> Result<WorkMountFacts> {
     let [mount_id, capacity] = array::<2>(value)?;
     work_mount_parts(mount_id, capacity)
 }
 
-/// A `/work` mount ID and its nonzero capacity, as KOE1 `work` and TME1
-/// `work-after` both begin.
 pub(super) fn work_mount_parts(mount_id: &Value, capacity: &Value) -> Result<WorkMountFacts> {
     Ok(WorkMountFacts {
         mount_id: uint(mount_id)?,

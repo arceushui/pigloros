@@ -683,7 +683,7 @@ mod composed {
         assert!(matches!(
             refused,
             Err(ProfileProvisionErrorV1::Startup(
-                ProfileStartupErrorV1::Binding(_)
+                ProfileStartupErrorV1::Binding(LeasedAuthorityBindingErrorV1::Host(_))
             ))
         ));
     }
@@ -725,7 +725,33 @@ mod composed {
             ok(other.serving_append_permit()),
         )
         .err();
-        assert!(refused.is_some());
+        assert!(matches!(
+            refused,
+            Some(pos_core::CoreError::Storage(message)) if message == "erasure host command rejected"
+        ));
+        reclaim_retained_connections_for_test();
+        release_retired_roots_in(directory.path());
+        let (reopened, _) = composed_host(directory.path());
+        ok(reopened.close());
+    }
+
+    #[test]
+    fn a_registry_refusal_wins_over_a_bind_refusal_and_closes_the_store_once() {
+        let (directory, _) = installed_with_grant();
+        let _release = Release(directory.path().to_owned());
+        let (mut host, generation) = composed_host(directory.path());
+        ok(bind_leased_consent_authority(
+            &mut host,
+            &leased_consent_authority(generation),
+        ));
+        let other = leased_consent_authority(generation);
+        let permit = ok(other.serving_append_permit());
+        let authorization = authorization();
+        let refused = build_gateway(host, permit, &other, &authorization, |_| {
+            Err(pos_runtime::RuntimeError::UnknownEventType("x".to_owned()))
+        })
+        .err();
+        assert!(matches!(refused, Some(GatewayError::ActionRegistry(_))));
         reclaim_retained_connections_for_test();
         release_retired_roots_in(directory.path());
         let (reopened, _) = composed_host(directory.path());

@@ -640,6 +640,14 @@ fn compatibility_window_uses_semantic_version_precedence() -> TestResult {
         ("1.0.0-alpha", "1.0.0", Ok(())),
         ("1.0.0", "1.0.0", Ok(())),
         ("1.0.0+build-a", "1.0.0+build-b", Ok(())),
+        ("1.2.3+build.1", "1.2.3", Ok(())),
+        ("1.2.3", "1.2.3+build.1", Ok(())),
+        ("1.2.3+build.2", "1.2.3+build.1", Ok(())),
+        ("1.0.0-alpha+b", "1.0.0-alpha.1", Ok(())),
+        ("1.0.0-rc.1", "1.0.0-rc.1", Ok(())),
+        ("1.0.0-rc.2", "1.0.0-rc.10", Ok(())),
+        ("1.0.0-rc.1", "1.0.0-rc.a", Ok(())),
+        ("1.0.0-rc", "1.0.0-rc.1", Ok(())),
         (
             "1.0.0-alpha.1",
             "1.0.0-alpha",
@@ -663,6 +671,26 @@ fn compatibility_window_uses_semantic_version_precedence() -> TestResult {
         (
             "2.0.0",
             "1.9.0",
+            Err(ExecutionProfileContractErrorV1::FieldOutOfBounds),
+        ),
+        (
+            "1.0.0-alpha.1",
+            "1.0.0-alpha+b",
+            Err(ExecutionProfileContractErrorV1::FieldOutOfBounds),
+        ),
+        (
+            "1.0.0-rc.10",
+            "1.0.0-rc.2",
+            Err(ExecutionProfileContractErrorV1::FieldOutOfBounds),
+        ),
+        (
+            "1.0.0-rc.a",
+            "1.0.0-rc.1",
+            Err(ExecutionProfileContractErrorV1::FieldOutOfBounds),
+        ),
+        (
+            "1.0.0-rc.1",
+            "1.0.0-rc",
             Err(ExecutionProfileContractErrorV1::FieldOutOfBounds),
         ),
     ] {

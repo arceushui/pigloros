@@ -1,5 +1,3 @@
-//! Administrator-root authentication for provider trust snapshots.
-
 use ciborium::value::Value;
 use ed25519_dalek::VerifyingKey;
 
@@ -9,27 +7,18 @@ use super::codec::{
 };
 use super::SandboxProviderProtocolError;
 
-/// Closed signing-key responsibilities in ADR-069.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SandboxTrustRole {
-    /// Administrator-pinned offline trust root.
     OfflineTrustRoot,
-    /// Administrator policy and revocation signer.
     AdministratorPolicy,
-    /// Provider release manifest signer.
     ProviderRelease,
-    /// Live provider response and receipt signer.
     ProviderRuntimeAttestation,
-    /// Independent provider-conformance reviewer.
     IndependentConformanceReviewer,
-    /// Image project manifest signer.
     ImageProject,
-    /// TPS1 trust-policy operator signer for installed cases (ADR-069 R8).
     DeploymentOperator,
 }
 
 impl SandboxTrustRole {
-    /// Closed role codes in ADR-069 order: the code is the index.
     const BY_CODE: [Self; 7] = [
         Self::OfflineTrustRoot,
         Self::AdministratorPolicy,
@@ -50,16 +39,11 @@ impl SandboxTrustRole {
     }
 }
 
-/// One key record authenticated by the offline root.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxTrustKey {
-    /// Registry identity, distinct from key bytes.
     pub key_id: String,
-    /// Sole authorized signing role.
     pub role: SandboxTrustRole,
-    /// Ed25519 public-key bytes.
     pub public_key: [u8; 32],
-    /// Epoch carried by this key record.
     pub epoch: u64,
 }
 
@@ -75,14 +59,10 @@ impl SandboxTrustKey {
     }
 }
 
-/// Root-authenticated mapping for an image verification certificate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxTrustCertificate {
-    /// SHA-256 fingerprint of the certificate.
     pub fingerprint: [u8; 32],
-    /// Exact kernel key description of this certificate in the built-in keyring.
     pub key_description: String,
-    /// Epoch carried by this certificate record.
     pub epoch: u64,
 }
 
@@ -97,10 +77,6 @@ impl SandboxTrustCertificate {
     }
 }
 
-/// An immutable TRS1 snapshot verified against an external offline root pin.
-///
-/// Authentication establishes the snapshot's signer, not admission or freshness.
-/// The selector must also apply its policy and current revocation snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxTrustSnapshot {
     trust_epoch: u64,
@@ -110,10 +86,6 @@ pub struct SandboxTrustSnapshot {
 }
 
 impl SandboxTrustSnapshot {
-    /// Authenticate canonical TRS1 bytes against an administrator-supplied root.
-    ///
-    /// The root key is never discovered from the untrusted snapshot itself.
-    ///
     /// # Errors
     /// Rejects malformed records, ambiguous identities, incorrect digests,
     /// a different named root, or an invalid signature.
@@ -152,25 +124,21 @@ impl SandboxTrustSnapshot {
         })
     }
 
-    /// Exact epoch authenticated by the root.
     #[must_use]
     pub const fn trust_epoch(&self) -> u64 {
         self.trust_epoch
     }
 
-    /// Exact canonical TRS1 self-digest.
     #[must_use]
     pub const fn snapshot_digest(&self) -> [u8; 32] {
         self.snapshot_digest
     }
 
-    /// Authenticated keys; revocation and role checks still apply at admission.
     #[must_use]
     pub fn keys(&self) -> &[SandboxTrustKey] {
         &self.keys
     }
 
-    /// Authenticated certificate mappings.
     #[must_use]
     pub fn certificates(&self) -> &[SandboxTrustCertificate] {
         &self.certificates
