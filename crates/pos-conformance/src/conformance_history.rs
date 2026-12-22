@@ -23,6 +23,7 @@ use crate::{
     GovernanceRecordV1, GovernanceSegmentV1, ProfileLifecycleV1, GOVERNANCE_SEGMENT_ENTRIES,
 };
 use ciborium::value::Value;
+use std::borrow::Cow;
 
 /// Magic of the CHS1 conformance history record.
 pub const CONFORMANCE_HISTORY_MAGIC_V1: &str = "CHS1";
@@ -369,12 +370,13 @@ impl ConformanceHistorySegmentV1 {
         if self.profile_digest != old.profile_digest {
             return Err(Error::HistoryNotAppendOnly.into());
         }
-        let mut current = self.clone();
+        let mut current = Cow::Borrowed(self);
         while let Some(digest) = current
             .previous_segment_digest
             .filter(|_| current.first_index > old.first_index)
         {
-            current = crate::governance_linked_segment(&current, &digest, &mut load)?;
+            let previous = crate::governance_linked_segment(current.as_ref(), &digest, &mut load)?;
+            current = Cow::Owned(previous);
         }
         let at_old_head = old
             .entries

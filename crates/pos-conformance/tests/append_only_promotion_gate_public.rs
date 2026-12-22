@@ -698,6 +698,15 @@ fn chs1_a_newest_segment_extends_only_a_prefix_of_its_history() -> TestResult {
         );
         assert_eq!(reads, 0, "{name}");
     }
+    let mut walked_to = newest(&long_history(PROFILE, 5_000, [1; 32]))?;
+    walked_to.previous_segment_digest = Some([0x23; 32]);
+    let mut reads = 0;
+    assert_eq!(
+        head.extends(&resealed(walked_to), loader(&chain, &mut reads)),
+        Err(Error::HistoryNotAppendOnly),
+        "another previous segment behind the walk"
+    );
+    assert_eq!(reads, 1);
     let mut reads = 0;
     let old = newest(&long_history(PROFILE, 100, [1; 32]))?;
     assert_eq!(
