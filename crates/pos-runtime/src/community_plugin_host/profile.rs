@@ -13,7 +13,7 @@ use pos_crypto::plugin_execution::{DeterministicBudgetV1, WASM_PAGE_BYTES_V1};
 use crate::composition::PluginExecutionModeV1;
 
 use super::cbor;
-use super::error::{CommunityPluginHostErrorV1, ComponentTrapClassV1, TrapReproductionV1};
+use super::error::{CommunityPluginHostErrorV1, ComponentTrapClassV1};
 
 mod pinned;
 
@@ -251,15 +251,10 @@ impl TrapOutcomeV1 {
     }
 
     /// The closed host error this outcome reports.
-    ///
-    /// A trap is `Unverified`: only conformance establishes reproduction.
     #[must_use]
     pub const fn error(self) -> CommunityPluginHostErrorV1 {
         match self {
-            Self::Trap(class) => CommunityPluginHostErrorV1::ComponentTrap {
-                class,
-                reproduction: TrapReproductionV1::Unverified,
-            },
+            Self::Trap(class) => CommunityPluginHostErrorV1::ComponentTrap { class },
             Self::FuelExhausted => CommunityPluginHostErrorV1::FuelExhausted,
             Self::WatchdogStop => CommunityPluginHostErrorV1::OperationalWatchdogStop,
         }

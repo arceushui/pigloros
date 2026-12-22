@@ -2,7 +2,7 @@ use pos_core::PluginId;
 use pos_runtime::community_plugin_host::{
     AtomicCommitFailureV1, CommunityPluginCeilingsV1, CommunityPluginExecutionProfileV1,
     ComponentTrapClassV1, GateSummaryV1, NegotiatedCommunityPluginV1, RevocationBasisV1,
-    TrapReproductionV1, TrustDenialBasisV1,
+    TrustDenialBasisV1,
 };
 
 use super::*;
@@ -241,7 +241,6 @@ fn a_receipt_outranks_the_launch_failure() {
 fn without_a_receipt_the_launch_failure_or_not_run_decides() {
     let trap = Error::ComponentTrap {
         class: ComponentTrapClassV1::Other,
-        reproduction: TrapReproductionV1::Unverified,
     };
     let pre = without_receipt(Ok(summary()), Some(Error::InvalidInvocation));
     let expected = Verdict::Refused {

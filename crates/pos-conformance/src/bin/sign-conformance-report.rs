@@ -1,4 +1,4 @@
-//! Signs conformance reports and evaluator releases, and generates the trust-policy fixtures.
+//! Signs conformance reports and evaluator releases, and builds keys and trust records.
 //!
 //! ```text
 //! sign-conformance-report report --cnr1 F --subject F --profile F --fixture-bundle F
@@ -12,6 +12,11 @@
 //!     [--next-operator-key HEX] --policy-id ID --minimum-protocol-version V --valid-through TS
 //!     --out F
 //! sign-conformance-report draft-snapshot --out F
+//! sign-conformance-report trust-snapshot --operator-key F --policy-id ID --epoch N
+//!     [--revoked-key-id ID...] [--revoked-artifact HEX...] --valid-through TS [--previous F]
+//!     --out F
+//! sign-conformance-report generate-key --out F
+//! sign-conformance-report public-key --key F
 //! ```
 //!
 //! A key file holds one Ed25519 seed as 64 lowercase hex digits and an optional final `\n`; any
@@ -20,8 +25,16 @@
 //! output file must not exist: it is written to a unique `.sign-conformance.<pid>.<nanos>.tmp` beside it, synced and linked into
 //! place, so a failed write leaves nothing; an existing temporary file is never touched.
 //!
-//! One line goes to stdout on success (exit 0): `signed <key id>` for the two signing commands
-//! and `written <blake3 of the output>` for the others. If that write fails the output file
+//! `generate-key` writes a new key file that, on Unix, only its owner may read or write.
+//! `trust-snapshot` builds a TPS1 record whose only trust root is the operator key, with the minimum
+//! versions of the Draft snapshot. Its `--revoked-key-id` is `ckr1-` and the 64 lowercase hex
+//! digits of the key id. Without `--previous` its epoch is 1. With it, the previous record must be
+//! signed by its operator root, and the new record has the same policy id, a later epoch and every
+//! revocation of the previous one.
+//!
+//! One line goes to stdout on success (exit 0): `signed <key id>` for the two signing commands,
+//! `public-key <hex>` for `generate-key` and `public-key`, and `written <blake3 of the output>`
+//! for the others. If that write fails the output file
 //! stays and the exit is 1 with a stderr diagnostic. A refusal prints `refused: <reason>` to
 //! stderr (exit 1) and bad usage prints `usage: <reason>` to stderr (exit 2); every flag, key
 //! file and hex or text value is checked before any input file is read, except that
@@ -37,17 +50,19 @@ use pos_conformance::conformance_publication::{
     sign_evaluator_release_v1, EvaluatorReleaseV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
 };
 use pos_conformance::{
-    conformance_revocation_key_v1, decode_hex_digest, draft_trust_policy_snapshot_bytes_v1,
-    hex_digest, sign_report_attestation_v1, ConformanceManifestKindV1, ConformanceManifestTrieV1,
+    conformance_revocation_key_v1, conformance_revoked_key_id_v1, decode_hex_digest,
+    draft_trust_policy_snapshot_bytes_v1, hex_digest, parse_offline_valid_through_v1,
+    sign_report_attestation_v1, ConformanceManifestKindV1, ConformanceManifestTrieV1,
     ConformanceProfileV1, ConformanceReportV1, ConformanceRevocationKindV1,
-    ConformanceTrustPolicyV1, ManifestNodeSourceV1, ReportAttestationArtifactsV1,
-    ReportAttestationErrorV1, TrustPolicySnapshotV1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
-    MAX_STORE_MANIFEST_NODE_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+    ConformanceTrustPolicyV1, ManifestNodeSourceV1, MinimumArtifactVersionV1,
+    ReportAttestationArtifactsV1, ReportAttestationErrorV1, TrustPolicyRootV1,
+    TrustPolicySnapshotV1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_STORE_MANIFEST_NODE_BYTES_V1,
+    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use pos_core::{KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1};
 use pos_crypto::dsse::key_id_v1;
 use pos_crypto::key_roles::SigningKeyMaterial;
-use pos_crypto::signing::public_key_from_verifying_key;
+use pos_crypto::signing::{generate_keypair, public_key_from_verifying_key};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -58,6 +73,10 @@ use std::process::ExitCode;
 const SIGNER_NAME: &str = "conformance-signer";
 const SIGNER_EPOCH: u64 = 1;
 const SEED_FILE_BYTES: usize = 65;
+/// The role of the operator key, and its key id as the trust root of a snapshot.
+const OPERATOR_ROLE: &str = "deployment-operator";
+const SHARED_FILE_MODE: u32 = 0o666;
+const SECRET_FILE_MODE: u32 = 0o600;
 
 enum Failure {
     Usage(String),
@@ -150,6 +169,21 @@ fn run(arguments: &[OsString]) -> Outcome {
                 .map_err(refuse)
                 .and_then(|snapshot| written(&flags, &snapshot))
         }
+        Some("trust-snapshot") => trust_snapshot(&Flags::parse(
+            rest,
+            &[
+                "operator-key",
+                "policy-id",
+                "epoch",
+                "revoked-key-id",
+                "revoked-artifact",
+                "valid-through",
+                "previous",
+                "out",
+            ],
+        )?),
+        Some("generate-key") => generate_key(&Flags::parse(rest, &["out"])?),
+        Some("public-key") => public_key(&Flags::parse(rest, &["key"])?),
         _ => Err(usage("unknown command")),
     }
 }
@@ -341,6 +375,181 @@ fn trust_policy(flags: &Flags) -> Outcome {
     Ok(written_line(&bytes))
 }
 
+fn generate_key(flags: &Flags) -> Outcome {
+    flags.require(&["out"])?;
+    let out = Path::new(flags.value("out"));
+    // No seed reaches the disk for a destination that cannot take it.
+    check_destination(out)?;
+    let seed = generate_keypair().0.to_bytes();
+    let text = format!("{}\n", hex_digest(&seed));
+    create_file(out, text.as_bytes(), SECRET_FILE_MODE).map(|()| public_key_line(&seed))
+}
+
+fn public_key(flags: &Flags) -> Outcome {
+    flags.require(&["key"])?;
+    flags.seed("key").map(|seed| public_key_line(&seed))
+}
+
+fn public_key_line(seed: &[u8; 32]) -> String {
+    let public = SigningKey::from_bytes(seed).verifying_key().to_bytes();
+    format!("public-key {}", hex_digest(&public))
+}
+
+/// The values of a `trust-snapshot` command line.
+struct SnapshotRequest {
+    policy_id: String,
+    epoch: u64,
+    revoked_key_ids: BTreeSet<String>,
+    revoked_artifacts: BTreeSet<[u8; 32]>,
+    valid_through: String,
+}
+
+impl SnapshotRequest {
+    fn parse(flags: &Flags) -> Result<Self, Failure> {
+        let policy_id = flags.text("policy-id")?;
+        let epoch = flags
+            .text("epoch")?
+            .parse()
+            .map_err(|_| usage("--epoch is not a number"))?;
+        let revoked_key_ids = revoked_key_ids(flags)?;
+        let revoked_artifacts = flags.keys("revoked-artifact")?.into_iter().collect();
+        let valid_through = flags.text("valid-through")?;
+        parse_offline_valid_through_v1(&valid_through)
+            .map_err(|_| usage("--valid-through is not YYYY-MM-DDTHH:MM:SSZ"))?;
+        if flags.has("previous") {
+            flags.require(&["previous"])?;
+        }
+        Ok(Self {
+            policy_id,
+            epoch,
+            revoked_key_ids,
+            revoked_artifacts,
+            valid_through,
+        })
+    }
+
+    /// Refuse a record that does not follow `previous`, or that needs one and has none.
+    fn check_follows(&self, previous: Option<&TrustPolicySnapshotV1>) -> Result<(), Failure> {
+        let problem = match previous {
+            None if self.epoch != 1 => "a snapshot without --previous is epoch 1",
+            Some(previous) if previous.policy_id != self.policy_id => {
+                "the previous record has another policy id"
+            }
+            Some(previous) if previous.epoch >= self.epoch => {
+                "the epoch is not after that of the previous record"
+            }
+            _ => return Ok(()),
+        };
+        Err(Failure::Refused(problem.to_owned()))
+    }
+
+    /// The canonical signed TPS1 bytes of this request after `previous`.
+    fn sign(
+        mut self,
+        previous: Option<(TrustPolicySnapshotV1, [u8; 32])>,
+        minimum_versions: Vec<MinimumArtifactVersionV1>,
+        operator: &SigningKey,
+    ) -> Result<Vec<u8>, Failure> {
+        self.check_follows(previous.as_ref().map(|(record, _)| record))?;
+        let previous_snapshot_digest = previous.map(|(record, digest)| {
+            self.revoked_key_ids.extend(record.revoked_key_ids);
+            self.revoked_artifacts
+                .extend(record.revoked_artifact_digests);
+            digest
+        });
+        let public = operator.verifying_key().to_bytes();
+        let mut snapshot = TrustPolicySnapshotV1 {
+            policy_id: self.policy_id,
+            epoch: self.epoch,
+            effective_timeline_position: 0,
+            trust_roots: vec![TrustPolicyRootV1 {
+                key_id: OPERATOR_ROLE.to_owned(),
+                root_version: 1,
+                algorithm: "Ed25519".to_owned(),
+                public_key: public,
+            }],
+            revoked_key_ids: self.revoked_key_ids.into_iter().collect(),
+            revoked_artifact_digests: self.revoked_artifacts.into_iter().collect(),
+            minimum_versions,
+            offline_valid_through: self.valid_through,
+            previous_snapshot_digest,
+            operator_signature: [0; 64],
+        };
+        snapshot
+            .operator_signature_message_v1()
+            .map_err(refuse)
+            .and_then(|message| {
+                snapshot.operator_signature = operator.sign(&message).to_bytes();
+                snapshot
+                    .verify_operator_signature_v1(&public, OPERATOR_ROLE)
+                    .map_err(refuse)
+            })
+            .and_then(|()| snapshot.to_canonical_cbor().map_err(refuse))
+    }
+}
+
+/// The `--revoked-key-id` values, each in the only form that revokes a conformance key.
+fn revoked_key_ids(flags: &Flags) -> Result<BTreeSet<String>, Failure> {
+    let ids = flags.texts("revoked-key-id")?;
+    let revokes = |id: &String| {
+        id.strip_prefix("ckr1-")
+            .and_then(decode_hex_digest)
+            .is_some_and(|key_id| conformance_revoked_key_id_v1(&key_id) == *id)
+    };
+    if ids.iter().all(revokes) {
+        Ok(ids.into_iter().collect())
+    } else {
+        Err(usage(
+            "--revoked-key-id is not ckr1- and 64 lowercase hex digits",
+        ))
+    }
+}
+
+fn trust_snapshot(flags: &Flags) -> Outcome {
+    flags.require(&["operator-key", "out"])?;
+    let request = SnapshotRequest::parse(flags)?;
+    let operator = SigningKey::from_bytes(&flags.seed("operator-key")?);
+    let previous = previous_snapshot(flags)?;
+    draft_minimum_versions()
+        .and_then(|versions| request.sign(previous, versions, &operator))
+        .and_then(|bytes| written(flags, &bytes))
+}
+
+/// The record and digest of the `--previous` snapshot, when the flag is given.
+fn previous_snapshot(flags: &Flags) -> Result<Option<(TrustPolicySnapshotV1, [u8; 32])>, Failure> {
+    if !flags.has("previous") {
+        return Ok(None);
+    }
+    let bytes = flags.file("previous", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?;
+    let record = TrustPolicySnapshotV1::from_canonical_cbor(&bytes).map_err(refuse)?;
+    check_signed_by_its_root(&record)?;
+    Ok(Some((record, *blake3::hash(&bytes).as_bytes())))
+}
+
+/// Refuse a record whose operator root did not sign it. The root may be an earlier operator key.
+fn check_signed_by_its_root(record: &TrustPolicySnapshotV1) -> Result<(), Failure> {
+    let signed = record.trust_roots.iter().any(|root| {
+        root.key_id == OPERATOR_ROLE
+            && record
+                .verify_operator_signature_v1(&root.public_key, OPERATOR_ROLE)
+                .is_ok()
+    });
+    if signed {
+        Ok(())
+    } else {
+        Err(Failure::Refused(
+            "the previous record is not signed by its operator root".to_owned(),
+        ))
+    }
+}
+
+fn draft_minimum_versions() -> Result<Vec<MinimumArtifactVersionV1>, Failure> {
+    draft_trust_policy_snapshot_bytes_v1()
+        .map_err(refuse)
+        .and_then(|bytes| TrustPolicySnapshotV1::from_canonical_cbor(&bytes).map_err(refuse))
+        .map(|draft| draft.minimum_versions)
+}
+
 /// Refuse an operator key that does not continue the `previous` record: the key it hands over to,
 /// or else the key that signed it.
 fn check_continuity(
@@ -365,24 +574,14 @@ fn check_continuity(
 ///
 /// `out` is checked and its bytes are staged beside it before any node is written.
 fn publish(out: &Path, bytes: &[u8], nodes: &[(PathBuf, Vec<u8>)]) -> Result<(), Failure> {
-    let problem = if out.symlink_metadata().is_ok() {
-        Some("it already exists")
-    } else if out.as_os_str().as_encoded_bytes().ends_with(b"/") {
-        Some("it names a directory")
-    } else {
-        None
-    };
-    if let Some(problem) = problem {
-        return Err(Failure::Refused(format!(
-            "cannot write {}: {problem}",
-            out.display()
-        )));
-    }
-    let staged = stage_file(out, bytes)?;
+    check_destination(out)?;
+    let staged = stage_file(out, bytes, SHARED_FILE_MODE)?;
     let mut created = Vec::new();
     let result = nodes
         .iter()
-        .try_for_each(|(path, node)| create_file(path, node).map(|()| created.push(path)))
+        .try_for_each(|(path, node)| {
+            create_file(path, node, SHARED_FILE_MODE).map(|()| created.push(path))
+        })
         .and_then(|()| link_file(&staged, out));
     if result.is_err() {
         for path in created {
@@ -390,6 +589,23 @@ fn publish(out: &Path, bytes: &[u8], nodes: &[(PathBuf, Vec<u8>)]) -> Result<(),
         }
     }
     result
+}
+
+/// Refuse a destination that exists or names a directory.
+fn check_destination(out: &Path) -> Result<(), Failure> {
+    let problem = if out.symlink_metadata().is_ok() {
+        Some("it already exists")
+    } else if out.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        Some("it names a directory")
+    } else {
+        None
+    };
+    problem.map_or(Ok(()), |problem| {
+        Err(Failure::Refused(format!(
+            "cannot write {}: {problem}",
+            out.display()
+        )))
+    })
 }
 
 /// The policy and digest of the `--previous` record, when the flag is given.
@@ -623,6 +839,19 @@ impl Flags {
         })
     }
 
+    /// Every value given for `name`, as text.
+    fn texts(&self, name: &str) -> Result<Vec<String>, Failure> {
+        self.all(name)
+            .into_iter()
+            .map(|value| {
+                value
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| Failure::Usage(format!("--{name} is not UTF-8")))
+            })
+            .collect()
+    }
+
     /// The sorted 32-byte values given as hex for `name`.
     fn keys(&self, name: &str) -> Result<Vec<[u8; 32]>, Failure> {
         let mut keys = self
@@ -640,13 +869,13 @@ impl Flags {
 
     /// Write `bytes` to the new file named by the `name` flag, never replacing a file.
     fn create(&self, name: &str, bytes: &[u8]) -> Result<(), Failure> {
-        create_file(Path::new(self.value(name)), bytes)
+        create_file(Path::new(self.value(name)), bytes, SHARED_FILE_MODE)
     }
 }
 
 /// Write `bytes` to the new file `path`, never replacing a file.
-fn create_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    stage_file(path, bytes).and_then(|staged| link_file(&staged, path))
+fn create_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Failure> {
+    stage_file(path, bytes, mode).and_then(|staged| link_file(&staged, path))
 }
 
 fn write_failure(path: &Path, error: &std::io::Error) -> Failure {
@@ -662,8 +891,19 @@ impl Drop for Staged {
     }
 }
 
+/// Options that create a new file with at most the permissions `mode`.
+fn new_file_options(mode: u32) -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    options
+}
+
 /// Write and sync `bytes` in a new temporary file beside `path`.
-fn stage_file(path: &Path, bytes: &[u8]) -> Result<Staged, Failure> {
+fn stage_file(path: &Path, bytes: &[u8], mode: u32) -> Result<Staged, Failure> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
@@ -673,11 +913,7 @@ fn stage_file(path: &Path, bytes: &[u8]) -> Result<Staged, Failure> {
         std::process::id()
     ));
     let failed = |error: std::io::Error| write_failure(path, &error);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(failed)?;
+    let mut file = new_file_options(mode).open(&temporary).map_err(failed)?;
     let staged = Staged(temporary);
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
