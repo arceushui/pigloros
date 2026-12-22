@@ -297,18 +297,30 @@ fn install_owner_store(
     credential_directory: Option<&Path>,
     unit_directory: &str,
 ) -> Result<(), RunError> {
-    // Only one path installs anything, so a wrong argument count reports the
-    // usage without needing the unit's credentials.
-    let pinned = match arguments {
-        [_] => Some(credential_directory_from(
+    install_credential_directory(arguments, credential_directory, unit_directory)
+        .and_then(|pinned| {
+            piglor_gateway::store_installation::execute(arguments, pinned.as_deref())
+                .map_err(Into::into)
+        })
+        .map(|output| output_stdout!("{output}"))
+}
+
+/// The installer unit's credential directory, or `None` for a wrong argument
+/// count, which reports the usage without needing the unit's credentials.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+fn install_credential_directory(
+    arguments: &[String],
+    credential_directory: Option<&Path>,
+    unit_directory: &str,
+) -> Result<Option<PathBuf>, RunError> {
+    match arguments {
+        [_] => credential_directory_from(
             credential_directory.map(|directory| directory.as_os_str().to_owned()),
             unit_directory,
-        )?),
-        _ => None,
-    };
-    piglor_gateway::store_installation::execute(arguments, pinned.as_deref())
-        .map(|output| output_stdout!("{output}"))
-        .map_err(Into::into)
+        )
+        .map(Some),
+        _ => Ok(None),
+    }
 }
 
 fn migrate_mode(args: &[String]) -> Result<(), RunError> {
