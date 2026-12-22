@@ -1451,9 +1451,9 @@ fn a_public_key_needs_a_readable_seed_file() -> TestResult {
 #[test]
 fn a_trust_snapshot_is_signed_by_its_only_root_and_a_trust_policy_admits_over_it() -> TestResult {
     let files = Files::new()?;
-    let result = run(&files.snapshot_arguments("snapshot.tps1"))?;
+    let result = run(&files.snapshot_arguments("made.tps1"))?;
     assert_eq!(result.code, Some(0), "{}", result.stderr);
-    let bytes = files.written("snapshot.tps1")?;
+    let bytes = files.written("made.tps1")?;
     assert_eq!(
         result.stdout,
         format!("written {}\n", hex(blake3::hash(&bytes).as_bytes()))
@@ -1461,7 +1461,7 @@ fn a_trust_snapshot_is_signed_by_its_only_root_and_a_trust_policy_admits_over_it
     let operator = SigningKey::from_bytes(&[15; 32]).verifying_key().to_bytes();
     let draft =
         TrustPolicySnapshotV1::from_canonical_cbor(&draft_trust_policy_snapshot_bytes_v1()?)?;
-    let snapshot = signed_snapshot(&files, "snapshot.tps1")?;
+    let snapshot = signed_snapshot(&files, "made.tps1")?;
     assert_eq!(
         snapshot,
         TrustPolicySnapshotV1 {
@@ -1483,10 +1483,12 @@ fn a_trust_snapshot_is_signed_by_its_only_root_and_a_trust_policy_admits_over_it
         }
     );
 
-    assert_eq!(
-        run(&files.standard_policy_arguments(&files.file("policy.ctp1")))?.code,
-        Some(0)
+    let arguments = with_value(
+        &files.standard_policy_arguments("policy.ctp1"),
+        "--snapshot",
+        OsStr::new(&files.file("made.tps1")),
     );
+    assert_eq!(run(&arguments)?.code, Some(0));
     let policy = files.written("policy.ctp1")?;
     let trust = ConformanceTrustAdmissionV1::from_chain_v1(
         &[&policy],
@@ -1562,6 +1564,15 @@ fn a_trust_snapshot_that_does_not_follow_is_refused() -> TestResult {
     let files = Files::new()?;
     assert_eq!(run(&files.snapshot_arguments("first.tps1"))?.code, Some(0));
     fs::write(files.sandbox.path("junk.tps1"), b"not TPS1")?;
+    let mut edited = signed_snapshot(&files, "first.tps1")?;
+    edited.offline_valid_through = "2030-01-01T00:00:00Z".to_owned();
+    fs::write(
+        files.sandbox.path("edited.tps1"),
+        edited.to_canonical_cbor()?,
+    )?;
+    let edited = files.file("edited.tps1");
+    // The Draft snapshot has no operator root.
+    let draft = files.file("snapshot.tps1");
     let first = files.file("first.tps1");
     let junk = files.file("junk.tps1");
     let arguments = files.snapshot_arguments("out");
@@ -1592,16 +1603,22 @@ fn a_trust_snapshot_that_does_not_follow_is_refused() -> TestResult {
             "refused: invalid TPS1 trust-policy snapshot encoding\n",
         ),
         (
+            &after_first,
+            "--previous",
+            edited.as_str(),
+            "refused: the previous record is not signed by its operator root\n",
+        ),
+        (
+            &after_first,
+            "--previous",
+            draft.as_str(),
+            "refused: the previous record is not signed by its operator root\n",
+        ),
+        (
             &arguments,
             "--policy-id",
             "not an id",
             "refused: TPS1 trust-policy snapshot field is out of bounds\n",
-        ),
-        (
-            &arguments,
-            "--valid-through",
-            "tomorrow",
-            "refused: TPS1 offline_valid_through is not exact UTC text\n",
         ),
     ] {
         refused(
@@ -1650,6 +1667,36 @@ fn a_trust_snapshot_needs_every_flag_and_valid_values() -> TestResult {
             &format!("usage: {flag} is not UTF-8\n"),
         );
     }
+    refused(
+        &run(&with_value(
+            &arguments,
+            "--valid-through",
+            OsStr::new("tomorrow"),
+        ))?,
+        2,
+        "usage: --valid-through is not YYYY-MM-DDTHH:MM:SSZ\n",
+    );
+    let bare = hex(&[1; 32]);
+    let upper = format!("ckr1-{}", hex(&[0xab; 32]).to_uppercase());
+    for id in [bare.as_str(), "ckr1-short", upper.as_str()] {
+        refused(
+            &run(&followed_by(arguments.clone(), &[("--revoked-key-id", id)]))?,
+            2,
+            "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits\n",
+        );
+    }
+    let twice = [("--previous", "a"), ("--previous", "b")];
+    let mut duplicated = followed_by(arguments.clone(), &twice);
+    let at = duplicated
+        .iter()
+        .position(|argument| argument == "--operator-key")
+        .ok_or("no operator flag")?;
+    duplicated[at + 1] = files.file("missing");
+    refused(
+        &run(&duplicated)?,
+        2,
+        "usage: --previous is required exactly once\n",
+    );
     let revoking = followed_by(arguments.clone(), &[("--revoked-key-id", "key")]);
     refused(
         &run(&with_value(

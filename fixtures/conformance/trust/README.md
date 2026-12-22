@@ -51,4 +51,5 @@ sign-conformance-report trust-snapshot --operator-key operator.seed \
 ```
 
 A later epoch adds `--previous` with the record before it; the new record keeps its revocations
-and adds any `--revoked-key-id` or `--revoked-artifact`. Never commit a production seed.
+and adds any `--revoked-key-id` (`ckr1-` and the 64 lowercase hex digits of the key id) or
+`--revoked-artifact`. Never commit a production seed.
