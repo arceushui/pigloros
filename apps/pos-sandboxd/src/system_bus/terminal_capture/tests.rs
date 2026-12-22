@@ -1,7 +1,6 @@
 use super::*;
 use crate::test_fixtures::{
-    authority, executable_path, peer_connections, spawn_sleep, TestResult, ATTEMPT, RUNTIME_KEY_ID,
-    RUNTIME_SEED,
+    authority, peer_connections, TestResult, ATTEMPT, RUNTIME_KEY_ID, RUNTIME_SEED,
 };
 use crate::{
     AdmittedRuntimeKey, AttemptLimitEventSource, CgroupRoot, KeyFileRuntimeSigner, ObservedUnit,
@@ -927,6 +926,46 @@ fn helper_process(
         let (helper, metadata) = spawn_sleep()?;
         Ok((Sleeper(helper), None, metadata))
     }
+}
+
+/// The first file called `name` on `PATH`.
+pub(crate) fn executable_path(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(name))
+        .find(|path| path.is_file())
+}
+
+/// Spawn `sleep 90` and return it, with the metadata of its executable, once
+/// `/proc/<pid>/exe` names that executable.
+///
+/// `spawn` can return while `/proc/<pid>/exe` still names this test binary,
+/// because `exec` releases the parent before the child has its new address
+/// space. Facts read from that link too early describe the wrong file.
+pub(crate) fn spawn_sleep() -> std::io::Result<(Child, std::fs::Metadata)> {
+    let executable = executable_path("sleep").ok_or(std::io::ErrorKind::NotFound)?;
+    let metadata = std::fs::metadata(&executable)?;
+    let mut child = Command::new(&executable).arg("90").spawn()?;
+    if !runs_executable(child.id(), &metadata) {
+        child.kill().ok();
+        child.wait().ok();
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok((child, metadata))
+}
+
+/// Whether `/proc/<pid>/exe` names the file of `executable` within 10 s.
+fn runs_executable(pid: u32, executable: &std::fs::Metadata) -> bool {
+    let link = format!("/proc/{pid}/exe");
+    let expected = (executable.dev(), executable.ino());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if std::fs::metadata(&link).is_ok_and(|seen| (seen.dev(), seen.ino()) == expected) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
 }
 
 #[tokio::test]

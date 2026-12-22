@@ -59,7 +59,8 @@ async fn wait_until_exited(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::test_fixtures::{spawn_sleep, TestResult};
+    use crate::terminal_capture::custody_tests::spawn_sleep;
+    use crate::test_fixtures::TestResult;
     use std::os::unix::fs::MetadataExt;
 
     #[test]

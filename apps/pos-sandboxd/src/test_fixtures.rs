@@ -7,8 +7,6 @@ use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     os::unix::fs::MetadataExt,
-    path::PathBuf,
-    process::{Child, Command},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -41,46 +39,6 @@ pub use crate::root_attachment::{
 pub use crate::system_bus::{
     peer_connections, TeardownFixture, TeardownManagerCalls, TeardownReset, TeardownStop,
 };
-
-/// The first file called `name` on `PATH`.
-pub(crate) fn executable_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|directory| directory.join(name))
-        .find(|path| path.is_file())
-}
-
-/// Spawn `sleep 90` and return it, with the metadata of its executable, once
-/// `/proc/<pid>/exe` names that executable.
-///
-/// `spawn` can return while `/proc/<pid>/exe` still names this test binary,
-/// because `exec` releases the parent before the child has its new address
-/// space. Facts read from that link too early describe the wrong file.
-pub(crate) fn spawn_sleep() -> io::Result<(Child, std::fs::Metadata)> {
-    let executable = executable_path("sleep").ok_or(io::ErrorKind::NotFound)?;
-    let metadata = std::fs::metadata(&executable)?;
-    let mut child = Command::new(&executable).arg("90").spawn()?;
-    if !runs_executable(child.id(), &metadata) {
-        child.kill().ok();
-        child.wait().ok();
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    Ok((child, metadata))
-}
-
-/// Whether `/proc/<pid>/exe` names the file of `executable` within 10 s.
-fn runs_executable(pid: u32, executable: &std::fs::Metadata) -> bool {
-    let link = format!("/proc/{pid}/exe");
-    let expected = (executable.dev(), executable.ino());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if std::fs::metadata(&link).is_ok_and(|seen| (seen.dev(), seen.ino()) == expected) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    false
-}
 
 /// A complete recheck token for in-process port tests without a kernel mount.
 pub(crate) fn checked_root(attempt: &AdmittedAttempt) -> crate::CheckedRoot {
