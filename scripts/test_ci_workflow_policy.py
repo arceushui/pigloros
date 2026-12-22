@@ -2889,6 +2889,10 @@ class CiWorkflowPolicyTests(unittest.TestCase):
     def test_credential_custody_runs_the_built_gateway_under_systemd(self) -> None:
         jobs = load_workflow(CI_WORKFLOW_PATH)["jobs"]
         self.assertIn("credential-custody", jobs["ci-gate"]["needs"])
+        self.assertEqual(
+            jobs["ci-gate"]["steps"][0]["env"].get("CREDENTIAL_CUSTODY_RESULT"),
+            "${{ needs.credential-custody.result }}",
+        )
         job = jobs["credential-custody"]
         self.assertNotIn("continue-on-error", job)
         self.assertEqual(job["steps"][-2:], [
