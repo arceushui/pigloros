@@ -2,53 +2,115 @@
 """Keep the consent lease generation constructor inside the consent lease.
 
 `pos-consent-lease-generation` holds `ConsentLeaseGenerationV1` and the one
-production constructor, `committed_lease_generation`. A crate can call it only
-with a direct dependency on that crate, so:
+production constructor, `committed_lease_generation`. A crate can name it only
+through a dependency on that crate. This check is an allowlist: it lists every
+permitted mention and refuses all others.
 
-- only `crates/pos-core` (for the type) and `crates/pos-store` (for the
-  constructor) may depend on the package, and only under its own name;
-- outside that crate, Rust code names it only in the two imports of
-  `ALLOWED_IMPORTS`: `pos-core` re-exports the type, and the consent lease
-  imports the constructor. Any other mention is refused, which covers
-  re-exports, aliases, globs, wrappers by path and macro arguments;
-- the constructor is otherwise named only by its one call, inside the consent
-  lease's private `next_generation`, which only the lease commit calls;
-- in the consent lease file the only functions returning the type are those
-  two, the commit staying `pub(crate)`;
-- `pos-core` and `pos-store` use no identifier-building macro, which could
-  spell these names without writing them.
+- Manifests: each mention of the package, in any table, key or value, must be
+  one of `MANIFEST_MENTIONS` exactly. That refuses every other dependant,
+  renames, `package =` aliases, workspace dependencies and patches.
+- The leaf crate: only its manifest and `src/lib.rs`, whose code is pinned, so
+  no second constructor, derive or trait implementation can appear unreviewed.
+- Rust sources: only `pos-core` may re-export the type, and only the consent
+  lease may import the constructor and call it once, in its private
+  `next_generation`, which only the lease commit uses. In that file the type is
+  named only by its import and those functions' signatures, and by the fence
+  read's parameter. Every other mention of the crate or constructor is refused.
+- `pos-core`, `pos-store` and the leaf crate have no build script, include only
+  Rust files (which are therefore scanned) and use no identifier-building macro.
 
-Comments and literals are ignored. The check is textual.
+Comments are ignored, raw identifiers count as their names, and the check is
+textual.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
+import json
 import re
 import tomllib
 from pathlib import Path
 
 from check_owner_bridge_unsafe_policy import _group_end, scan
-from check_trusted_clock_port_impls import SKIPPED_PARTS
+from check_trusted_clock_port_impls import strip_comments
 
 PACKAGE = "pos-consent-lease-generation"
-HOME = "crates/pos-consent-lease-generation"
+CRATE = "pos_consent_lease_generation"
+HOME = f"crates/{PACKAGE}"
 DEPENDANTS = ("crates/pos-core", "crates/pos-store")
+AUDITED = (*DEPENDANTS, HOME)
 CORE_SITE = "crates/pos-core/src/consent_authority.rs"
 MINT_SITE = "crates/pos-store/src/sqlite/gateway_consent_lease.rs"
-CRATE = "pos_consent_lease_generation"
 TYPE = "ConsentLeaseGenerationV1"
 CONSTRUCTOR = "committed_lease_generation"
 MINTER = "next_generation"
 COMMIT = "commit_gateway_consent_lease_generation"
+FENCE = "require_current_consent_lease_generation"
+# The visibility of each function whose signature may name the type, and whether
+# it may return it.
+SIGNATURES = {MINTER: ("", True), COMMIT: ("pub(crate)", True), FENCE: ("pub", False)}
+
+PATH_SPEC = {"path": f"../{PACKAGE}"}
+# Every permitted mention of the package in a manifest: the table path and the
+# exact value. A list value permits that one list member.
+MANIFEST_MENTIONS = {
+    "Cargo.toml": [(("workspace", "members"), [HOME])],
+    "crates/pos-core/Cargo.toml": [
+        (("dependencies", PACKAGE), PATH_SPEC),
+        (("dev-dependencies", PACKAGE), {**PATH_SPEC, "features": ["test-support"]}),
+        (("features", "test-support"), [f"{PACKAGE}/test-support"]),
+    ],
+    "crates/pos-store/Cargo.toml": [(("dependencies", PACKAGE), PATH_SPEC)],
+    f"{HOME}/Cargo.toml": [(("package", "name"), PACKAGE)],
+}
+LEAF_MANIFEST_TABLES = {"package", "features", "lints"}
+LEAF_SOURCE = f"{HOME}/src/lib.rs"
+LEAF_CODE = """
+#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
+use std::num::NonZeroU64;
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ConsentLeaseGenerationV1(NonZeroU64);
+impl ConsentLeaseGenerationV1 {
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub const fn new(value: u64) -> Option<Self> {
+        match NonZeroU64::new(value) {
+            Some(generation) => Some(Self(generation)),
+            None => None,
+        }
+    }
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+#[must_use]
+pub const fn committed_lease_generation(value: NonZeroU64) -> ConsentLeaseGenerationV1 {
+    ConsentLeaseGenerationV1(value)
+}
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_generation_is_never_zero() {
+        assert_eq!(ConsentLeaseGenerationV1::new(0), None);
+        assert_eq!(
+            ConsentLeaseGenerationV1::new(7).map(ConsentLeaseGenerationV1::get),
+            Some(7)
+        );
+        assert_eq!(committed_lease_generation(NonZeroU64::MIN).get(), 1);
+    }
+}
+"""
+
 # The one statement of each file that may name the crate, with any single
 # braces of the imported name removed.
 ALLOWED_IMPORTS = {
     CORE_SITE: f"pub use {CRATE}::{TYPE}",
     MINT_SITE: f"use {CRATE}::{CONSTRUCTOR}",
 }
-# The visibility each function of the lease file that returns the type has.
-RETURNING = {MINTER: "", COMMIT: "pub(crate)"}
 STATEMENT = re.compile(r"(?:\bpub(?:\s*\([^)]*\))?\s+)?\b(?:use|extern\s+crate)\b[^;]*;")
 FUNCTION = re.compile(
     r"(?P<visibility>\bpub(?:\s*\([^)]*\))?\s+)?"
@@ -56,36 +118,82 @@ FUNCTION = re.compile(
 )
 NAME_BUILDERS = re.compile(r"\b(?:paste|pastey|concat_idents)\b")
 BUILDER_PACKAGES = ("paste", "pastey", "concat-idents")
+INCLUDE = re.compile(r"\binclude\s*!\s*[(\[{]\s*(?P<literal>\"[^\"]*\")?")
+PATH_ATTRIBUTE = re.compile(r"#!?\[[^\]]*?\bpath\s*=\s*(?P<literal>\"[^\"]*\")?")
+RUST_LITERAL = re.compile(r'"(?:(?!target/)[^"\\])*\.rs"')
+DEPENDENCY_KINDS = (
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+)
+SKIPPED_ROOTS = (("target",), (".git",), (".trunk",), ("node_modules",), ("fuzz", "target"))
 
 
-def dependency_tables(manifest: dict) -> list[dict]:
-    tables = [manifest, *manifest.get("target", {}).values()]
+def within(relative: str, crates: tuple[str, ...]) -> bool:
+    return relative.startswith(tuple(f"{crate}/" for crate in crates))
+
+
+def files(root: Path, pattern: str) -> list[tuple[str, Path]]:
+    """Every file matching `pattern` outside the top-level build and tool trees."""
+    found = []
+    for path in sorted(root.rglob(pattern)):
+        parts = path.relative_to(root).parts
+        if not any(parts[: len(skipped)] == skipped for skipped in SKIPPED_ROOTS):
+            found.append(("/".join(parts), path))
+    return found
+
+
+def dependency_packages(manifest: dict) -> list[str]:
+    tables = [manifest, *manifest.get("target", {}).values(), manifest.get("workspace", {})]
     return [
-        table.get(kind, {})
-        for table in [*tables, manifest.get("workspace", {})]
-        for kind in ("dependencies", "dev-dependencies", "build-dependencies")
+        spec.get("package", name) if isinstance(spec, dict) else name
+        for table in tables
+        for kind in DEPENDENCY_KINDS
+        for name, spec in table.get(kind, {}).items()
     ]
 
 
-def dependencies(manifest: dict) -> list[tuple[str, str]]:
-    """Every dependency of `manifest` as its local name and package name."""
-    return [
-        (name, spec.get("package", name) if isinstance(spec, dict) else name)
-        for table in dependency_tables(manifest)
-        for name, spec in table.items()
-    ]
+def remove_mention(manifest: dict, keys: tuple[str, ...], value: object) -> None:
+    """Drop one permitted mention, only where it has exactly the given value."""
+    table = manifest
+    for key in keys[:-1]:
+        table = table.get(key, {})
+    current = table.get(keys[-1])
+    if isinstance(value, list) and isinstance(current, list):
+        for member in value:
+            if member in current:
+                current.remove(member)
+    elif current == value:
+        del table[keys[-1]]
 
 
 def check_manifest(relative: str, manifest: dict) -> list[str]:
     errors = []
+    remaining = copy.deepcopy(manifest)
+    for keys, value in MANIFEST_MENTIONS.get(relative, []):
+        remove_mention(remaining, keys, value)
+    text = json.dumps(remaining, default=str)
+    if PACKAGE.removeprefix("pos-") in text or CRATE.removeprefix("pos_") in text:
+        errors.append(f"{relative}: mention of {PACKAGE} that is not permitted")
     crate = relative.removesuffix("/Cargo.toml")
-    for name, package in dependencies(manifest):
-        if package == PACKAGE and crate not in DEPENDANTS:
-            errors.append(f"{relative}: may not depend on {PACKAGE}")
-        elif package == PACKAGE and name != PACKAGE:
-            errors.append(f"{relative}: renames {PACKAGE}")
-        if crate in DEPENDANTS and package in BUILDER_PACKAGES:
-            errors.append(f"{relative}: may not depend on the name-building {package}")
+    if crate == HOME and set(manifest) - LEAF_MANIFEST_TABLES:
+        errors.append(f"{relative}: the leaf crate manifest may hold only its package")
+    if crate not in AUDITED:
+        return errors
+    if "build" in manifest.get("package", {}):
+        errors.append(f"{relative}: may not name a build script")
+    targets = [manifest.get("lib", {})]
+    for kind in ("bin", "test", "bench", "example"):
+        targets.extend(manifest.get(kind, []))
+    if any(not target.get("path", "x.rs").endswith(".rs") for target in targets):
+        errors.append(f"{relative}: target path is not a Rust file")
+    errors.extend(
+        f"{relative}: may not depend on the name-building {package}"
+        for package in dependency_packages(manifest)
+        if package in BUILDER_PACKAGES
+    )
     return errors
 
 
@@ -94,88 +202,133 @@ def normalized(statement: str) -> str:
     return re.sub(r"\{\s*([\w:]+)\s*,?\s*\}", r"\1", text).replace("use ::", "use ")
 
 
-def without_allowed_import(relative: str, code: str) -> str:
-    """Blank the one import `relative` may have, keeping offsets."""
-    for match in STATEMENT.finditer(code):
-        if normalized(match[0]) == ALLOWED_IMPORTS.get(relative):
-            blank = " " * (match.end() - match.start())
-            return code[: match.start()] + blank + code[match.end() :]
-    return code
-
-
 def body_of(code: str, function: re.Match) -> range:
     opening = code.find("{", function.end())
     return range(opening, _group_end(code, opening))
 
 
+def mentions(code: str, name: str) -> list[int]:
+    return [found.start() for found in re.finditer(rf"\b{name}\b", code)]
+
+
 def check_lease(code: str) -> list[str]:
-    """Hold the one call and the two functions that hand out the type."""
+    """Hold the one call, and the only places that may name the type."""
     errors = []
     functions = {match["name"]: match for match in FUNCTION.finditer(code)}
+    permitted = []
+    for match in STATEMENT.finditer(code):
+        if match[0].startswith("pub"):
+            errors.append(f"{MINT_SITE}: may not re-export anything")
+        else:
+            permitted.append(range(match.start(), match.end()))
     for match in FUNCTION.finditer(code):
-        returned = match["signature"].partition("->")[2]
-        visibility = "".join((match["visibility"] or "").split())
-        if TYPE in returned and RETURNING.get(match["name"]) != visibility:
+        expected = SIGNATURES.get(match["name"])
+        if expected is None:
+            continue
+        visibility, returns = expected
+        if "".join((match["visibility"] or "").split()) != visibility:
+            errors.append(f"{MINT_SITE}: {match['name']} has the wrong visibility")
+        if not returns and TYPE in match["signature"].partition("->")[2]:
             errors.append(f"{MINT_SITE}: {match['name']} may not return {TYPE}")
-    uses = [found.start() for found in re.finditer(rf"\b{CONSTRUCTOR}\b", code)]
+        permitted.append(range(match.start(), match.end()))
+    if any(not any(at in span for span in permitted) for at in mentions(code, TYPE)):
+        errors.append(f"{MINT_SITE}: names {TYPE} outside its permitted places")
     calls = [found.start() for found in re.finditer(rf"\b{CONSTRUCTOR}\s*\(", code)]
-    minter = functions.get(MINTER)
-    inside = minter is not None and all(use in body_of(code, minter) for use in uses)
-    if uses and (uses != calls or len(uses) != 1 or not inside):
-        errors.append(f"{MINT_SITE}: {CONSTRUCTOR} is only called once, in {MINTER}")
-    callers = [
-        found.start()
-        for found in re.finditer(rf"\b{MINTER}\b", code)
-        if not code[: found.start()].rstrip().endswith("fn")
+    imported = [
+        at
+        for at in mentions(code, CONSTRUCTOR)
+        if not any(at in span for span in permitted if code[span.start :].startswith("use"))
     ]
+    minter = functions.get(MINTER)
+    if minter is None or imported != calls or len(calls) != 1 or calls[0] not in body_of(code, minter):
+        errors.append(f"{MINT_SITE}: {CONSTRUCTOR} must be called exactly once, in {MINTER}")
     commit = functions.get(COMMIT)
-    if callers and (commit is None or not all(at in body_of(code, commit) for at in callers)):
+    used = [at for at in mentions(code, MINTER) if not code[:at].rstrip().endswith("fn")]
+    if commit is None or any(at not in body_of(code, commit) for at in used):
         errors.append(f"{MINT_SITE}: only {COMMIT} may use {MINTER}")
-    declaration = r"\btype\s+\w+[^;=]*=|\b(?:static|const)\s+(?!fn\b)\w+\s*:"
-    if re.search(rf"(?:{declaration})[^;{{]*\b{TYPE}\b", code):
-        errors.append(f"{MINT_SITE}: may not alias or store {TYPE}")
     return errors
 
 
-def check_source(relative: str, text: str) -> list[str]:
-    if relative.startswith(f"{HOME}/"):
-        return []
-    dependant = relative.startswith(tuple(f"{crate}/" for crate in DEPENDANTS))
-    watched = (CRATE, CONSTRUCTOR, "paste", "concat_idents") if dependant else (CRATE, CONSTRUCTOR)
-    if not any(token in text for token in watched):
-        return []
-    scanned = scan(text)
-    errors = [
-        f"{relative}: raw identifier hides a consent lease generation name"
-        for offset in scanned.raw_identifiers
-        if re.match(rf"r#(?:{CRATE}|{CONSTRUCTOR})\b", text[offset:])
+def check_inclusions(relative: str, text: str) -> list[str]:
+    """Every included or redirected source file must be a scanned Rust file."""
+    code = strip_comments(text)
+    return [
+        f"{relative}: includes a file that is not a scanned Rust source"
+        for pattern in (INCLUDE, PATH_ATTRIBUTE)
+        for match in pattern.finditer(code)
+        if not (match["literal"] and RUST_LITERAL.fullmatch(match["literal"]))
     ]
-    code = without_allowed_import(relative, scanned.code)
-    if re.search(rf"\b{CRATE}\b", code):
+
+
+def check_source(relative: str, text: str) -> list[str]:
+    if within(relative, (HOME,)):
+        return []
+    dependant = within(relative, DEPENDANTS)
+    # Raw identifiers name the same items as plain ones.
+    plain = re.sub(r"\br#(?=[A-Za-z_])", "  ", text)
+    errors = check_inclusions(relative, plain) if dependant else []
+    watched = [CRATE, CONSTRUCTOR, *(["paste", "concat_idents"] if dependant else [])]
+    if relative not in ALLOWED_IMPORTS and not any(token in plain for token in watched):
+        return errors
+    code = scan(plain).code
+    rest = code
+    if relative in ALLOWED_IMPORTS:
+        allowed = [
+            match
+            for match in STATEMENT.finditer(code)
+            if normalized(match[0]) == ALLOWED_IMPORTS[relative]
+        ]
+        if len(allowed) != 1:
+            errors.append(f"{relative}: must hold exactly one `{ALLOWED_IMPORTS[relative]};`")
+        for match in allowed[:1]:
+            rest = code[: match.start()] + " " * len(match[0]) + code[match.end() :]
+    if mentions(rest, CRATE):
         errors.append(f"{relative}: names the consent lease generation crate")
     if relative == MINT_SITE:
         errors.extend(check_lease(code))
-    elif re.search(rf"\b{CONSTRUCTOR}\b", code):
+    elif mentions(rest, CONSTRUCTOR):
         errors.append(f"{relative}: names the consent lease generation constructor")
     if dependant and NAME_BUILDERS.search(code):
         errors.append(f"{relative}: builds identifiers with a macro")
     return errors
 
 
+def code_of(text: str) -> str:
+    return " ".join(strip_comments(text).split())
+
+
+def check_required(root: Path) -> list[str]:
+    """The sites exist, and the leaf crate is exactly the pinned code."""
+    errors = [
+        f"{site}: the permitted site is missing"
+        for site in (CORE_SITE, MINT_SITE, LEAF_SOURCE)
+        if not (root / site).is_file()
+    ]
+    leaf = sorted(
+        path.relative_to(root / HOME).as_posix()
+        for path in (root / HOME).rglob("*")
+        if path.is_file()
+    )
+    if leaf != ["Cargo.toml", "src/lib.rs"]:
+        errors.append(f"{HOME}: may hold only Cargo.toml and src/lib.rs")
+    source = root / LEAF_SOURCE
+    if source.is_file() and code_of(source.read_text(encoding="utf-8")) != code_of(LEAF_CODE):
+        errors.append(f"{LEAF_SOURCE}: differs from the pinned code")
+    errors.extend(
+        f"{crate}/build.rs: build scripts are refused"
+        for crate in AUDITED
+        if (root / crate / "build.rs").exists()
+    )
+    return errors
+
+
 def violations(root: Path) -> list[str]:
-    errors = []
-    for path in sorted(root.rglob("Cargo.toml")):
-        relative = path.relative_to(root)
-        if SKIPPED_PARTS.intersection(relative.parts):
-            continue
+    errors = check_required(root)
+    for relative, path in files(root, "Cargo.toml"):
         manifest = tomllib.loads(path.read_text(encoding="utf-8"))
-        errors.extend(check_manifest(relative.as_posix(), manifest))
-    for path in sorted(root.rglob("*.rs")):
-        relative = path.relative_to(root)
-        if relative.parts[0] in SKIPPED_PARTS:
-            continue
-        text = path.read_text(encoding="utf-8")
-        errors.extend(check_source(relative.as_posix(), text))
+        errors.extend(check_manifest(relative, manifest))
+    for relative, path in files(root, "*.rs"):
+        errors.extend(check_source(relative, path.read_text(encoding="utf-8")))
     return errors
 
 

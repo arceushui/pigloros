@@ -5,111 +5,204 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_consent_lease_generation import CORE_SITE, MINT_SITE, check_source, violations
+from check_consent_lease_generation import (
+    CORE_SITE,
+    HOME,
+    LEAF_CODE,
+    LEAF_SOURCE,
+    MINT_SITE,
+    check_source,
+    violations,
+)
 
-IMPORT = "use pos_consent_lease_generation::committed_lease_generation;\n"
-REEXPORT = "pub use pos_consent_lease_generation::ConsentLeaseGenerationV1;\n"
-LEASE = IMPORT + """
+TY = "ConsentLeaseGenerationV1"
+CRATE = "pos_consent_lease_generation"
+REEXPORT = f"pub use {CRATE}::{TY};\n"
+IMPORT = f"use {CRATE}::committed_lease_generation;\n"
+LEASE = IMPORT + f"""use pos_core::{{{TY}, CoreError}};
+
 pub(crate) fn commit_gateway_consent_lease_generation(
     lease: &Lease,
-) -> Result<ConsentLeaseGenerationV1, Error> {
+) -> Result<{TY}, Error> {{
     next_generation(lease)
-}
+}}
 
-fn next_generation(lease: &Lease) -> Result<ConsentLeaseGenerationV1, Error> {
+fn next_generation(lease: &Lease) -> Result<{TY}, Error> {{
     store(lease).map(|next| committed_lease_generation(next))
-}
+}}
 
-pub const fn key(&self) -> Key {
+pub fn require_current_consent_lease_generation(expected: {TY}) -> Result<(), Error> {{}}
+
+pub const fn key(&self) -> Key {{
     self.key
+}}
+"""
+OWN = 'pos-consent-lease-generation = { path = "../pos-consent-lease-generation" }\n'
+MANIFESTS = {
+    "Cargo.toml": f'[workspace]\nmembers = ["{HOME}"]\n',
+    "crates/pos-core/Cargo.toml": "[dependencies]\n" + OWN,
+    "crates/pos-store/Cargo.toml": "[dependencies]\n" + OWN,
+    f"{HOME}/Cargo.toml": '[package]\nname = "pos-consent-lease-generation"\n',
 }
 
-pub fn require(expected: ConsentLeaseGenerationV1) -> Result<(), Error> {}
-"""
+
+def tree(directory: str) -> Path:
+    """A minimal tree that passes."""
+    root = Path(directory)
+    contents = {**MANIFESTS, CORE_SITE: REEXPORT, MINT_SITE: LEASE, LEAF_SOURCE: LEAF_CODE}
+    for name, text in contents.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    return root
 
 
 class ConsentLeaseGenerationPolicyTests(unittest.TestCase):
+    def assert_refused(self, name: str, text: str) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = tree(directory)
+            self.assertEqual(violations(root), [])
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+            self.assertTrue(violations(root), (name, text))
+
     def test_the_two_allowed_files_pass(self):
         self.assertEqual(check_source(MINT_SITE, LEASE), [])
         self.assertEqual(check_source(CORE_SITE, REEXPORT), [])
-        braced = "pub use pos_consent_lease_generation::{ConsentLeaseGenerationV1};"
+        braced = f"pub use {CRATE}::{{{TY}}};"
         self.assertEqual(check_source(CORE_SITE, braced), [])
-        self.assertEqual(check_source(CORE_SITE, "/// " + IMPORT), [])
-        self.assertEqual(check_source(CORE_SITE, 'const DOC: &str = "committed_lease_generation";'), [])
+        self.assertEqual(check_source(CORE_SITE, "/// " + IMPORT + REEXPORT), [])
+        documented = REEXPORT + 'const DOC: &str = "committed_lease_generation";'
+        self.assertEqual(check_source(CORE_SITE, documented), [])
 
     def test_no_other_file_names_the_constructor_or_the_crate(self):
         call = "fn f() { committed_lease_generation(value); }"
-        for other in [CORE_SITE, "crates/pos-store/src/lib.rs", "apps/x/src/main.rs"]:
-            for source in [call, IMPORT, REEXPORT.replace("pub use", "use")]:
+        for other in ["crates/pos-store/src/lib.rs", "apps/x/src/main.rs", "a/target/x.rs"]:
+            for source in [call, IMPORT, f"use {CRATE}::{TY};"]:
                 self.assertTrue(check_source(other, source), (other, source))
             self.assertEqual(check_source(other, "// " + call), [], other)
 
-    def test_reexports_wrappers_and_aliases_are_refused(self):
+    def test_every_route_to_a_reexport_is_refused(self):
         for source in [
-            "pub use pos_consent_lease_generation::*;",
-            "pub use ::pos_consent_lease_generation as lease;",
-            "pub use {pos_consent_lease_generation::committed_lease_generation};",
-            "pub(crate) use pos_consent_lease_generation::{ConsentLeaseGenerationV1, x as y};",
-            "use pos_consent_lease_generation::committed_lease_generation as mint;",
-            "pub extern crate pos_consent_lease_generation;",
-            "forward!(pos_consent_lease_generation);",
+            f"pub use {CRATE}::*;",
+            f"use {CRATE} as g; pub use g::*;",
+            f"extern crate {CRATE} as g; pub use g;",
+            f"pub extern crate {CRATE};",
+            f"pub use ::{CRATE} as lease;",
+            f"pub use {{{CRATE}::committed_lease_generation}};",
+            f"pub use {{std::fmt, {CRATE}::{{self as g}}}};",
+            f"pub(crate) use {CRATE}::{{{TY}, committed_lease_generation as mint}};",
+            f"use r#{CRATE}::r#committed_lease_generation;",
+            f"forward!({CRATE});",
             "fn f() { r#committed_lease_generation(value); }",
         ]:
-            for site in [CORE_SITE, MINT_SITE]:
-                self.assertTrue(check_source(site, source), (site, source))
+            self.assertTrue(check_source(CORE_SITE, REEXPORT + source), source)
+            self.assertTrue(check_source(MINT_SITE, LEASE + source), source)
+            self.assertTrue(check_source("crates/pos-store/src/lib.rs", source), source)
 
     def test_the_lease_file_hands_the_type_out_only_from_the_commit(self):
-        ty = "ConsentLeaseGenerationV1"
         for extra in [
-            f"pub fn mint(v: NonZeroU64) -> {ty} {{ committed_lease_generation(v) }}",
-            f"pub fn mint(conn: &Connection) -> Result<{ty}, Error> {{ next_generation(conn) }}",
-            f"pub(crate) fn mint(v: NonZeroU64) -> {ty} {{ other(v) }}",
-            f"impl Mint for X {{ fn mint() -> {ty} {{ other() }} }}",
+            f"pub fn mint(v: NonZeroU64) -> {TY} {{ committed_lease_generation(v) }}",
+            f"pub fn mint(conn: &Connection) -> Result<{TY}, Error> {{ next_generation(conn) }}",
+            f"pub(crate) fn mint(v: NonZeroU64) -> {TY} {{ other(v) }}",
+            f"impl Mint for X {{ fn mint() -> {TY} {{ other() }} }}",
+            f"impl Mint for X {{ type Out = {TY}; }}",
+            f"pub struct Wrap(pub {TY});",
+            f"pub type Minted = {TY};",
+            f"pub static HELD: Option<{TY}> = None;",
+            "pub use self::commit_gateway_consent_lease_generation as mint;",
+            "pub use self::*;",
             "pub static MINT: fn(NonZeroU64) -> u8 = committed_lease_generation;",
             "fn leak() { let _mint = committed_lease_generation; }",
             "pub fn leak() { let _ = next_generation; }",
-            f"pub type Minted = {ty};",
-            f"pub static HELD: Option<{ty}> = None;",
         ]:
             self.assertTrue(check_source(MINT_SITE, LEASE + extra), extra)
         for before, after in [
             ("pub(crate) fn commit", "pub fn commit"),
             ("fn next_generation(lease: &Lease)", "pub(crate) fn next_generation(lease: &Lease)"),
+            ("-> Result<(), Error> {}", f"-> {TY} {{}}"),
+            ("committed_lease_generation(next))", "other(next))"),
         ]:
             self.assertTrue(check_source(MINT_SITE, LEASE.replace(before, after)), after)
+
+    def test_the_permitted_sites_must_exist(self):
+        for name in [CORE_SITE, MINT_SITE, LEAF_SOURCE]:
+            with tempfile.TemporaryDirectory() as directory:
+                root = tree(directory)
+                (root / name).unlink()
+                self.assertTrue(violations(root), name)
+        self.assert_refused(MINT_SITE, "fn nothing() {}")
+        self.assert_refused(CORE_SITE, "fn nothing() {}")
+
+    def test_the_leaf_crate_is_pinned(self):
+        for extra in [
+            f"impl Default for {TY} {{ fn default() -> Self {{ todo() }} }}",
+            f"impl From<NonZeroU64> for {TY} {{ fn from(v: NonZeroU64) -> Self {{ Self(v) }} }}",
+            f"pub fn second(v: NonZeroU64) -> {TY} {{ {TY}(v) }}",
+        ]:
+            self.assert_refused(LEAF_SOURCE, LEAF_CODE + extra)
+        derived = LEAF_CODE.replace("PartialOrd)]", "PartialOrd, serde::Deserialize)]")
+        self.assert_refused(LEAF_SOURCE, derived)
+        self.assert_refused(f"{HOME}/src/extra.rs", "")
+        self.assert_refused(f"{HOME}/build.rs", "fn main() {}")
+        manifest = MANIFESTS[f"{HOME}/Cargo.toml"]
+        self.assert_refused(f"{HOME}/Cargo.toml", manifest + '[dependencies]\nserde = "1"\n')
+        self.assert_refused(f"{HOME}/Cargo.toml", manifest + '[lib]\npath = "x.in"\n')
+
+    def test_the_dependants_include_only_scanned_rust(self):
+        lib = "crates/pos-store/src/lib.rs"
+        for source in [
+            'include!("generated.inc");',
+            'include!(concat!(env!("OUT_DIR"), "/x.rs"));',
+            '#[path = "other.txt"]\nmod other;',
+            '#[cfg_attr(unix, path = "../../../target/x.rs")]\nmod other;',
+        ]:
+            self.assertTrue(check_source(lib, source), source)
+            self.assertEqual(check_source("apps/x/src/main.rs", source), [], source)
+        self.assertEqual(check_source(lib, 'include!("a/b.rs");\n#[path = "c.rs"]\nmod c;'), [])
+        self.assert_refused("crates/pos-core/build.rs", "fn main() {}")
+        core = MANIFESTS["crates/pos-core/Cargo.toml"]
+        self.assert_refused("crates/pos-core/Cargo.toml", '[package]\nbuild = "x.rs"\n' + core)
 
     def test_identifier_building_macros_are_refused_in_the_dependants(self):
         source = "paste::paste! { fn f() { [<committed_ lease_generation>](v); } }"
         self.assertTrue(check_source("crates/pos-store/src/lib.rs", source))
-        self.assertTrue(check_source(CORE_SITE, "concat_idents!(committed_, lease_generation)(v);"))
+        joined = "concat_idents!(committed_, lease_generation)(v);"
+        self.assertTrue(check_source("crates/pos-core/src/lib.rs", joined))
         self.assertEqual(check_source("apps/x/src/main.rs", source), [])
+        store = MANIFESTS["crates/pos-store/Cargo.toml"]
+        self.assert_refused("crates/pos-store/Cargo.toml", store + 'paste = "1"\n')
 
-    def test_only_the_core_and_the_store_depend_on_the_crate(self):
+    def test_every_other_manifest_mention_is_refused(self):
+        renamed = 'lease = { package = "pos-consent-lease-generation", path = "x" }\n'
+        for text in [
+            "[dependencies]\n" + OWN,
+            "[dev-dependencies]\n" + renamed,
+            "[dev_dependencies]\n" + OWN,
+            "[build_dependencies]\n" + OWN,
+            "[target.'cfg(unix)'.dev_dependencies]\n" + OWN,
+            "[target.'cfg(unix)'.build_dependencies]\n" + renamed,
+            '[features]\nx = ["pos-consent-lease-generation/test-support"]\n',
+            '[patch.crates-io]\nx = { path = "../../crates/pos-consent-lease-generation" }\n',
+        ]:
+            self.assert_refused("apps/x/Cargo.toml", text)
+            self.assert_refused("plugins/target/Cargo.toml", text)
+        root = MANIFESTS["Cargo.toml"]
+        self.assert_refused("Cargo.toml", root + "[workspace.dependencies]\n" + renamed)
+        for text in [
+            "[dependencies]\n" + renamed,
+            "[dependencies]\n" + OWN + "[dev_dependencies]\n" + OWN,
+            '[dependencies]\npos-consent-lease-generation = { path = "../pos-consent-lease-generation", features = ["test-support"] }\n',
+        ]:
+            self.assert_refused("crates/pos-store/Cargo.toml", text)
+
+    def test_only_top_level_and_fuzz_build_trees_are_skipped(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            own = '[dependencies]\npos-consent-lease-generation = { path = "x" }\n'
-            for name in ["crates/pos-core", "crates/pos-store"]:
-                (root / name).mkdir(parents=True)
-                (root / name / "Cargo.toml").write_text(own)
+            root = tree(directory)
+            for name in ["target/x.rs", "fuzz/target/x.rs"]:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(IMPORT)
             self.assertEqual(violations(root), [])
-            (root / "apps/x").mkdir(parents=True)
-            manifest = root / "apps/x/Cargo.toml"
-            for text in [
-                own,
-                '[dev-dependencies]\nlease = { package = "pos-consent-lease-generation", path = "x" }\n',
-                "[target.'cfg(unix)'.build-dependencies]\npos-consent-lease-generation = { path = \"x\" }\n",
-                '[workspace.dependencies]\npos-consent-lease-generation = { path = "x" }\n',
-            ]:
-                manifest.write_text(text)
-                self.assertEqual(len(violations(root)), 1, text)
-            manifest.unlink()
-            store = root / "crates/pos-store/Cargo.toml"
-            for text in [
-                '[dependencies]\nlease = { package = "pos-consent-lease-generation", path = "x" }\n',
-                own + 'paste = "1"\n',
-            ]:
-                store.write_text(text)
-                self.assertEqual(len(violations(root)), 1, text)
+        self.assert_refused("crates/x/src/target/hidden.rs", IMPORT)
 
 
 if __name__ == "__main__":

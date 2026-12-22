@@ -17,6 +17,7 @@ on:
       - apps/pos-sandboxd/**
       - apps/pos-root-selector/**
       - crates/pos-conformance/**
+      - crates/pos-consent-lease-generation/**
       - crates/pos-core/**
       - crates/pos-crypto/**
       - crates/pos-plugin-content/**
