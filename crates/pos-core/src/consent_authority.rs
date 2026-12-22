@@ -37,13 +37,16 @@ use crate::consent::{ConsentAppendPermit, ConsentAuthority};
 /// let _ = ConsentLeaseGenerationV1::from_non_zero(NonZeroU64::MIN);
 /// ```
 ///
-/// The field is private:
+/// The fields are private:
 ///
-/// ```compile_fail,E0423
+/// ```compile_fail,E0451
 /// use std::num::NonZeroU64;
 /// use pos_core::ConsentLeaseGenerationV1;
 ///
-/// let _ = ConsentLeaseGenerationV1(NonZeroU64::MIN);
+/// let _ = ConsentLeaseGenerationV1 {
+///     number: NonZeroU64::MIN,
+///     instance: [7; 16],
+/// };
 /// ```
 pub use pos_consent_lease_generation::ConsentLeaseGenerationV1;
 

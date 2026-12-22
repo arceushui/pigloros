@@ -690,8 +690,8 @@ fn the_lease_fence_holds_exactly_the_stored_generation() -> TestResult {
             "no generation row is stored yet"
         );
         binding.store().conn.execute_batch(
-            "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
-             VALUES (1, 1, 4)",
+            "INSERT INTO gateway_consent_lease (singleton, format_version, generation, lease_instance)
+             VALUES (1, 2, 4, zeroblob(16))",
         )?;
         assert_eq!(require_lease_generation(binding, generation(4)?), Ok(()));
         assert_eq!(

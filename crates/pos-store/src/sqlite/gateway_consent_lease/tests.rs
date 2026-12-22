@@ -95,13 +95,18 @@ impl Fixture {
 
 /// Run the L5 decision in one `BEGIN IMMEDIATE`, as the guarded transaction does,
 /// committing on success and rolling back on a refusal.
-fn generation(store: &SqliteStore) -> Result<u64, Refusal> {
+fn commit(store: &SqliteStore) -> Result<ConsentLeaseGenerationV1, Refusal> {
     store.conn.execute_batch("BEGIN IMMEDIATE")?;
     let next = next_generation(&store.conn);
     store
         .conn
         .execute_batch(if next.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
-    next.map(ConsentLeaseGenerationV1::get)
+    next
+}
+
+/// The number of the generation that [`commit`] stores.
+fn generation(store: &SqliteStore) -> Result<u64, Refusal> {
+    commit(store).map(ConsentLeaseGenerationV1::get)
 }
 
 fn stored(store: &SqliteStore) -> rusqlite::Result<Vec<(i64, i64, i64)>> {
@@ -129,7 +134,8 @@ fn insert_unchecked(store: &SqliteStore, values: &str) -> rusqlite::Result<()> {
         .execute_batch("PRAGMA ignore_check_constraints = ON")?;
     let _reset = ConstraintsIgnored(&store.conn);
     store.conn.execute_batch(&format!(
-        "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
+        "INSERT INTO gateway_consent_lease
+             (singleton, format_version, generation, lease_instance)
          VALUES {values}"
     ))
 }
@@ -243,7 +249,7 @@ fn the_lease_is_keyed_on_the_pre_screen_and_commits_nothing() -> TestResult {
 fn the_first_generation_is_one() -> TestResult {
     let store = store_with_empty_journal()?;
     assert_eq!(generation(&store), Ok(1));
-    assert_eq!(stored(&store)?, vec![(1, 1, 1)]);
+    assert_eq!(stored(&store)?, vec![(1, 2, 1)]);
     assert!(store.conn.is_autocommit());
     Ok(())
 }
@@ -254,7 +260,7 @@ fn each_generation_increments_the_stored_one() -> TestResult {
     assert_eq!(generation(&store), Ok(1));
     assert_eq!(generation(&store), Ok(2));
     assert_eq!(generation(&store), Ok(3));
-    assert_eq!(stored(&store)?, vec![(1, 1, 3)]);
+    assert_eq!(stored(&store)?, vec![(1, 2, 3)]);
     Ok(())
 }
 
@@ -351,7 +357,7 @@ fn a_missing_row_needs_a_readable_journal() -> TestResult {
 #[test]
 fn a_present_row_ignores_the_journal() -> TestResult {
     let store = SqliteStore::open_in_memory()?;
-    insert_unchecked(&store, "(1, 1, 4)")?;
+    insert_unchecked(&store, "(1, 2, 4, zeroblob(16))")?;
     stub_journal(&store, true)?;
     assert_eq!(generation(&store), Ok(5));
     store
@@ -364,13 +370,15 @@ fn a_present_row_ignores_the_journal() -> TestResult {
 #[test]
 fn anything_but_one_valid_row_is_corrupt() -> TestResult {
     let cases = [
-        ("(1, 2, 1)", 1),
-        ("(1, 1, 0)", 1),
-        ("(1, 1, -5)", 1),
-        ("(2, 1, 1)", 1),
-        ("(1, 1, 'x')", 1),
-        ("(1, 'x', 1)", 1),
-        ("(1, 1, 1), (2, 1, 1)", 2),
+        ("(1, 1, 1, zeroblob(16))", 1),
+        ("(1, 2, 0, zeroblob(16))", 1),
+        ("(1, 2, -5, zeroblob(16))", 1),
+        ("(2, 2, 1, zeroblob(16))", 1),
+        ("(1, 2, 'x', zeroblob(16))", 1),
+        ("(1, 'x', 1, zeroblob(16))", 1),
+        ("(1, 2, 1, zeroblob(15))", 1),
+        ("(1, 2, 1, '0123456789abcdef')", 1),
+        ("(1, 2, 1, zeroblob(16)), (2, 2, 1, zeroblob(16))", 2),
     ];
     for (values, rows) in cases {
         let store = SqliteStore::open_in_memory()?;
@@ -405,31 +413,70 @@ fn an_unreadable_table_is_corrupt() -> TestResult {
 #[test]
 fn the_last_representable_generation_is_the_limit() -> TestResult {
     let store = SqliteStore::open_in_memory()?;
-    insert_unchecked(&store, &format!("(1, 1, {})", i64::MAX - 1))?;
+    let near_limit = format!("(1, 2, {}, zeroblob(16))", i64::MAX - 1);
+    insert_unchecked(&store, &near_limit)?;
     assert_eq!(generation(&store), Ok(i64::MAX.unsigned_abs()));
     assert_eq!(generation(&store), Err(Refusal::GenerationExhausted));
-    assert_eq!(stored(&store)?, vec![(1, 1, i64::MAX)]);
+    assert_eq!(stored(&store)?, vec![(1, 2, i64::MAX)]);
     Ok(())
 }
 
-fn fenced(store: &SqliteStore, expected: u64) -> Result<(), Refusal> {
-    let generation = ConsentLeaseGenerationV1::new(expected).ok_or(Refusal::LeaseFenced)?;
+fn fenced(store: &SqliteStore, expected: ConsentLeaseGenerationV1) -> Result<(), Refusal> {
     store.conn.execute_batch("BEGIN").ok();
-    let result = require_current_consent_lease_generation(&store.conn, generation);
+    let result = require_current_consent_lease_generation(&store.conn, expected);
     store.conn.execute_batch("ROLLBACK").ok();
     result
 }
 
+/// A generation no lease committed, with the all-zero instance.
+fn made_up(value: u64) -> Result<ConsentLeaseGenerationV1, Refusal> {
+    ConsentLeaseGenerationV1::new(value).ok_or(Refusal::LeaseFenced)
+}
+
 #[test]
-fn the_fence_accepts_exactly_the_stored_generation() -> TestResult {
+fn the_fence_accepts_exactly_the_committed_generation() -> TestResult {
     let store = store_with_empty_journal()?;
-    let current = generation(&store)?;
+    let current = commit(&store)?;
     assert_eq!(fenced(&store, current), Ok(()));
-    assert_eq!(fenced(&store, current + 1), Err(Refusal::LeaseFenced));
-    assert_eq!(fenced(&store, u64::MAX), Err(Refusal::LeaseFenced));
-    assert_eq!(generation(&store), Ok(2));
+    for forged in [current.get(), current.get() + 1, u64::MAX] {
+        assert_eq!(
+            fenced(&store, made_up(forged)?),
+            Err(Refusal::LeaseFenced),
+            "{forged}"
+        );
+    }
+    let next = commit(&store)?;
+    assert_eq!(next.get(), 2);
     assert_eq!(fenced(&store, current), Err(Refusal::LeaseFenced));
-    assert_eq!(fenced(&store, 2), Ok(()));
+    assert_eq!(fenced(&store, next), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_generation_of_another_store_is_refused_at_the_same_number() -> TestResult {
+    let store = store_with_empty_journal()?;
+    let other = store_with_empty_journal()?;
+    let here = commit(&store)?;
+    let there = commit(&other)?;
+    assert_eq!(here.get(), there.get());
+    assert_ne!(here, there);
+    assert_eq!(fenced(&store, there), Err(Refusal::LeaseFenced));
+    assert_eq!(fenced(&other, here), Err(Refusal::LeaseFenced));
+    assert_eq!(fenced(&store, here), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_generation_of_an_earlier_run_of_a_recreated_store_is_refused() -> TestResult {
+    let store = store_with_empty_journal()?;
+    let before = commit(&store)?;
+    store
+        .conn
+        .execute_batch("DELETE FROM gateway_consent_lease")?;
+    let after = commit(&store)?;
+    assert_eq!(after.get(), before.get());
+    assert_eq!(fenced(&store, before), Err(Refusal::LeaseFenced));
+    assert_eq!(fenced(&store, after), Ok(()));
     Ok(())
 }
 
@@ -447,13 +494,14 @@ fn the_fence_needs_a_transaction() -> TestResult {
 #[test]
 fn the_fence_refuses_a_missing_corrupt_or_unreadable_row() -> TestResult {
     let store = SqliteStore::open_in_memory()?;
-    assert_eq!(fenced(&store, 1), Err(Refusal::LeaseFenced));
-    insert_unchecked(&store, "(1, 2, 1)")?;
-    assert_eq!(fenced(&store, 1), Err(Refusal::LeaseFenced));
+    let expected = made_up(1)?;
+    assert_eq!(fenced(&store, expected), Err(Refusal::LeaseFenced));
+    insert_unchecked(&store, "(1, 1, 1, zeroblob(16))")?;
+    assert_eq!(fenced(&store, expected), Err(Refusal::LeaseFenced));
     store
         .conn
         .execute_batch("DROP TABLE gateway_consent_lease")?;
-    assert_eq!(fenced(&store, 1), Err(Refusal::LeaseFenced));
+    assert_eq!(fenced(&store, expected), Err(Refusal::LeaseFenced));
     Ok(())
 }
 
@@ -461,19 +509,22 @@ fn the_fence_refuses_a_missing_corrupt_or_unreadable_row() -> TestResult {
 fn the_real_table_rejects_a_zero_generation_and_a_foreign_format() -> TestResult {
     let store = SqliteStore::open_in_memory()?;
     for values in [
-        "(1, 1, 0)",
-        "(1, 2, 1)",
-        "(2, 1, 1)",
-        "(1, 1, -1)",
-        "(1, 'x', 1)",
-        "(1, 1, 'x')",
-        "('x', 1, 1)",
+        "(1, 2, 0, zeroblob(16))",
+        "(1, 1, 1, zeroblob(16))",
+        "(2, 2, 1, zeroblob(16))",
+        "(1, 2, -1, zeroblob(16))",
+        "(1, 'x', 1, zeroblob(16))",
+        "(1, 2, 'x', zeroblob(16))",
+        "('x', 2, 1, zeroblob(16))",
+        "(1, 2, 1, zeroblob(15))",
+        "(1, 2, 1, '0123456789abcdef')",
     ] {
         assert!(
             store
                 .conn
                 .execute_batch(&format!(
-                    "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
+                    "INSERT INTO gateway_consent_lease
+                         (singleton, format_version, generation, lease_instance)
                      VALUES {values}"
                 ))
                 .is_err(),

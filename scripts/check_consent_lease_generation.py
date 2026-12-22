@@ -71,26 +71,54 @@ LEAF_MANIFEST_TABLES = {"package", "features", "lints"}
 LEAF_SOURCE = f"{HOME}/src/lib.rs"
 LEAF_CODE = """
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ConsentLeaseGenerationV1(NonZeroU64);
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ConsentLeaseGenerationV1 {
+    number: NonZeroU64,
+    instance: [u8; 16],
+}
 impl ConsentLeaseGenerationV1 {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn new(value: u64) -> Option<Self> {
         match NonZeroU64::new(value) {
-            Some(generation) => Some(Self(generation)),
+            Some(number) => Some(Self {
+                number,
+                instance: [0; 16],
+            }),
             None => None,
         }
     }
     #[must_use]
     pub const fn get(self) -> u64 {
-        self.0.get()
+        self.number.get()
+    }
+    #[must_use]
+    pub fn is_record(self, number: u64, instance: [u8; 16]) -> bool {
+        self.number.get() == number && self.instance == instance
+    }
+}
+impl fmt::Debug for ConsentLeaseGenerationV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("ConsentLeaseGenerationV1")
+            .field(&self.number)
+            .finish()
+    }
+}
+impl Hash for ConsentLeaseGenerationV1 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.number.hash(state);
     }
 }
 #[must_use]
-pub const fn committed_lease_generation(value: NonZeroU64) -> ConsentLeaseGenerationV1 {
-    ConsentLeaseGenerationV1(value)
+pub const fn committed_lease_generation(
+    number: NonZeroU64,
+    instance: [u8; 16],
+) -> ConsentLeaseGenerationV1 {
+    ConsentLeaseGenerationV1 { number, instance }
 }
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -103,7 +131,35 @@ mod tests {
             ConsentLeaseGenerationV1::new(7).map(ConsentLeaseGenerationV1::get),
             Some(7)
         );
-        assert_eq!(committed_lease_generation(NonZeroU64::MIN).get(), 1);
+        assert_eq!(
+            committed_lease_generation(NonZeroU64::MIN, [7; 16]).get(),
+            1
+        );
+    }
+    #[test]
+    fn a_generation_is_its_number_and_its_instance() {
+        let committed = committed_lease_generation(NonZeroU64::MIN, [7; 16]);
+        assert!(committed.is_record(1, [7; 16]));
+        assert!(!committed.is_record(2, [7; 16]));
+        assert!(!committed.is_record(1, [8; 16]));
+        assert_ne!(
+            committed,
+            committed_lease_generation(NonZeroU64::MIN, [8; 16])
+        );
+        assert_eq!(format!("{committed:?}"), "ConsentLeaseGenerationV1(1)");
+    }
+    #[test]
+    fn a_hash_covers_the_number_only() {
+        use std::hash::DefaultHasher;
+        let digest = |generation: ConsentLeaseGenerationV1| {
+            let mut hasher = DefaultHasher::new();
+            generation.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(
+            digest(committed_lease_generation(NonZeroU64::MIN, [7; 16])),
+            digest(committed_lease_generation(NonZeroU64::MIN, [8; 16]))
+        );
     }
 }
 """
