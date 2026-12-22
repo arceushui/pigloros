@@ -66,8 +66,9 @@
 //! re-emitted.
 //!
 //! The first failed Tick stops the call. A Tick that fails to stage, is
-//! stale, or whose append the store rejects commits nothing, because its
-//! only write is the one atomic append, and it is reported as
+//! stale, or whose append the store rejects, other than for a stale mode
+//! binding (below), commits nothing, because its only write is the one
+//! atomic append, and it is reported as
 //! [`CounterfactualSuffixRunV1::failure`] with a `Failed` `CFR1` whose
 //! committed range ends at the last committed Tick, so the suffix stays
 //! explicitly incomplete. Calling again recovers the same committed state and
@@ -94,9 +95,9 @@
 //! nothing and is [`CounterfactualSuffixErrorV1::Store`] with
 //! [`CounterfactualStoreErrorV1::ModeBindingStale`], without a `CFR1`, because
 //! a stale writer must not seal a result. Those errors may follow Ticks this
-//! call already committed, which stay committed and are recovered by the next call; every
-//! other [`CounterfactualSuffixErrorV1`] is detected before any Tick is
-//! staged and commits nothing.
+//! call already committed, which stay committed and are recovered by the
+//! next call; every other [`CounterfactualSuffixErrorV1`] is detected before
+//! any Tick is staged and commits nothing.
 //!
 //! # Generation fencing and checkpoint records
 //!

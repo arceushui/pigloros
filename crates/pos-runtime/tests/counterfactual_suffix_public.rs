@@ -394,6 +394,31 @@ enum Interference {
     StaleBinding(usize),
 }
 
+impl Interference {
+    /// The later Tick append this interference happens at.
+    const fn at(self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::Republish(at, _)
+            | Self::ForeignAppend(at)
+            | Self::LostUnknown(at)
+            | Self::UnreadableUnknown(at)
+            | Self::LandedUnknown(at)
+            | Self::MisreportedHead(at)
+            | Self::StaleBinding(at) => Some(at),
+        }
+    }
+
+    /// This interference at its own append, and none at any other.
+    fn due(self, now: usize) -> Self {
+        if self.at() == Some(now) {
+            self
+        } else {
+            Self::None
+        }
+    }
+}
+
 /// A store whose reads and Tick appends are falsified as configured.
 struct Faulty<B> {
     inner: B,
@@ -440,39 +465,59 @@ impl<B: Backend> Faulty<B> {
         append: impl FnOnce(&mut B) -> Result<CounterfactualTickOutcomeV1, E>,
     ) -> Result<CounterfactualTickOutcomeV1, E> {
         self.appends += 1;
-        let now = self.appends;
-        let unknown = CounterfactualStoreErrorV1::OutcomeUnknown;
-        match self.interference {
-            Interference::Republish(at, change) if at == now => {
-                let mut facts = self.inner.current_counterfactual_basis(fork)?.facts;
-                change(&mut facts);
-                self.inner.publish_counterfactual_facts(fork, facts)?;
+        let due = self.interference.due(self.appends);
+        match due {
+            Interference::LandedUnknown(_) => {
+                let unknown = CounterfactualStoreErrorV1::OutcomeUnknown;
+                append(&mut self.inner).and(Err(unknown.into()))
             }
-            Interference::ForeignAppend(at) if at == now => {
-                self.inner
-                    .append(fork, &[event_draft("counterfactual.world", vec![1])])
-                    .or(Err(CounterfactualStoreErrorV1::StorageFailure))?;
+            Interference::MisreportedHead(_) => append(&mut self.inner)
+                .and_then(|outcome| misreported(expected, outcome).map_err(E::from)),
+            _ => {
+                self.interfere_before(fork, due)?;
+                append(&mut self.inner)
             }
-            Interference::StaleBinding(at) if at == now => {
-                return Err(CounterfactualStoreErrorV1::ModeBindingStale.into());
-            }
-            Interference::LostUnknown(at) if at == now => {
-                return Err(unknown.into());
-            }
-            Interference::UnreadableUnknown(at) if at == now => {
-                self.in_doubt = true;
-                return Err(unknown.into());
-            }
-            Interference::LandedUnknown(at) if at == now => {
-                return append(&mut self.inner).and(Err(unknown.into()));
-            }
-            Interference::MisreportedHead(at) if at == now => {
-                let outcome = append(&mut self.inner)?;
-                return misreported(expected, outcome).map_err(E::from);
-            }
-            _ => {}
         }
-        append(&mut self.inner)
+    }
+
+    /// Change the store as `due` does before an append, or fail that append.
+    fn interfere_before(
+        &mut self,
+        fork: TimelineId,
+        due: Interference,
+    ) -> Result<(), CounterfactualStoreErrorV1> {
+        match due {
+            Interference::Republish(_, change) => self.republish(fork, change),
+            Interference::ForeignAppend(_) => self
+                .inner
+                .append(fork, &[event_draft("counterfactual.world", vec![1])])
+                .map(drop)
+                .or(Err(CounterfactualStoreErrorV1::StorageFailure)),
+            _ => self.refuse(due),
+        }
+    }
+
+    fn republish(
+        &mut self,
+        fork: TimelineId,
+        change: FactsChange,
+    ) -> Result<(), CounterfactualStoreErrorV1> {
+        let mut facts = self.inner.current_counterfactual_basis(fork)?.facts;
+        change(&mut facts);
+        self.inner.publish_counterfactual_facts(fork, facts)?;
+        Ok(())
+    }
+
+    /// Fail the append without making it, if `due` is such an interference.
+    const fn refuse(&mut self, due: Interference) -> Result<(), CounterfactualStoreErrorV1> {
+        self.in_doubt |= matches!(due, Interference::UnreadableUnknown(_));
+        match due {
+            Interference::StaleBinding(_) => Err(CounterfactualStoreErrorV1::ModeBindingStale),
+            Interference::LostUnknown(_) | Interference::UnreadableUnknown(_) => {
+                Err(CounterfactualStoreErrorV1::OutcomeUnknown)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -3576,6 +3621,30 @@ fn a_refused_lend_stops_the_suffix_without_a_result<B: ClassifiedBackend>() -> T
     assert_classified_provenance(store.host_ref(), world.fork, &expected)
 }
 both_backends!(a_refused_lend_stops_the_suffix_without_a_result);
+
+fn a_stale_binding_classified_append_stops_without_a_result<B: ClassifiedBackend>() -> TestResult {
+    let mut world = setup_classified::<Faulty<B>>(false)?;
+    world.setup.store.interference = Interference::StaleBinding(2);
+    let mut lender = Lender::new(&world.authority, &world.permit);
+    let mut stager = Stager::default();
+    assert_eq!(
+        run_classified(&mut world.setup, &mut stager, &mut lender),
+        Err(SuffixError::Store(
+            CounterfactualStoreErrorV1::ModeBindingStale
+        ))
+    );
+    assert_eq!(stager.ticks(), vec![12, 13]);
+    assert_eq!(classified_head(&world)?, committed_head(12));
+    world.setup.store.interference = Interference::None;
+    let mut stager = Stager::default();
+    let run = run_classified(&mut world.setup, &mut stager, &mut lender)?;
+    assert_eq!(run.failure, None);
+    assert_eq!(stager.ticks(), (13..=HORIZON_TICK).collect::<Vec<_>>());
+    let expected = suffix_operation_ids(&world.setup.fixture, HORIZON_TICK);
+    let store = &world.setup.store;
+    assert_classified_provenance(store.host_ref(), world.fork, &expected)
+}
+both_backends!(a_stale_binding_classified_append_stops_without_a_result);
 
 fn a_non_internal_permit_is_an_invalid_request<B: ClassifiedBackend>() -> TestResult {
     let mut world = setup_classified::<B>(false)?;
