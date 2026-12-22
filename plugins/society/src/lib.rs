@@ -10,8 +10,18 @@ use pos_core::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "installed-factory")]
+mod area;
 mod reducer;
 
+#[cfg(feature = "installed-factory")]
+pub use area::{
+    area_a_signal_value, SocietyArea, SocietyAreaDriver, SocietyAreaPlugin,
+    AREA_A_ADVERSARIAL_INTERVENTION_DIGEST, AREA_A_ADVERSARIAL_VALUE, AREA_A_INTERVENTION_FIELD,
+    AREA_A_INTERVENTION_SCHEMA_ID, AREA_A_MODERATE_INTERVENTION_DIGEST, AREA_A_MODERATE_VALUE,
+    AREA_B_REACTION_VALUE, AREA_C_REACTION_VALUE, EVENT_TYPE_SIGNAL_AREA_A,
+    EVENT_TYPE_SIGNAL_AREA_B, EVENT_TYPE_SIGNAL_AREA_C,
+};
 pub use reducer::SocietyReducer;
 
 pub const ENTITY_KIND: &str = "society-aggregate";
@@ -181,13 +191,17 @@ impl Plugin for SocietySignalProjectionPlugin {
 /// Never panics in practice — CBOR encode to `Vec<u8>` is infallible for this payload.
 #[must_use]
 pub fn draft_signal(entity: EntityId, signal: &SocietySignal) -> EventDraft {
+    draft_signal_of_type(entity, EVENT_TYPE_SIGNAL, signal)
+}
+
+pub(crate) fn draft_signal_of_type(
+    entity: EntityId,
+    event_type: &str,
+    signal: &SocietySignal,
+) -> EventDraft {
     let mut buf = Vec::new();
     assert!(ciborium::into_writer(signal, &mut buf).is_ok());
-    EventDraft::new(
-        entity,
-        Kind::new(EVENT_TYPE_SIGNAL),
-        CanonicalBytes::from_vec(buf),
-    )
+    EventDraft::new(entity, Kind::new(event_type), CanonicalBytes::from_vec(buf))
 }
 
 #[cfg(test)]
