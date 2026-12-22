@@ -6,7 +6,7 @@ adapter is safe with a second concurrent writer, or is invalidated at the start
 of each transaction. E15 names the head and sequence, the registry snapshot,
 dedup state, consent sessions and erasure state.
 
-Audited source: `origin/main` `8ad70143d` plus the change that adds this file.
+Audited source: `origin/main` `b2dc52f76` plus the change that adds this file.
 Paths are relative to the repository root. Line numbers are those of this
 change. A bare line number such as `:123` refers to
 `crates/pos-store/src/sqlite.rs`.
