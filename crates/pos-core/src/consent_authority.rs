@@ -9,46 +9,29 @@
 //! `serving_append_permit` is the only way to obtain one.
 
 use std::fmt;
-use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::consent::{ConsentAppendPermit, ConsentAuthority};
 
-/// A non-zero lease generation, the `G` of ADR-137 L5.
+/// The `G` of a held Gateway consent lease.
 ///
-/// The intended source is a held Gateway consent lease, whose constructor
-/// lives in a test-support-gated `pos-store` module until activation. The
-/// constructors here are test-support gated too, so outside test-support
-/// builds no code can name a generation and a `Leased` origin cannot be
-/// forged.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ConsentLeaseGenerationV1(NonZeroU64);
-
-impl ConsentLeaseGenerationV1 {
-    /// The generation `value`, or `None` for zero.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub const fn new(value: u64) -> Option<Self> {
-        match NonZeroU64::new(value) {
-            Some(generation) => Some(Self(generation)),
-            None => None,
-        }
-    }
-
-    /// The generation `value`, which is never zero.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub const fn from_non_zero(value: NonZeroU64) -> Self {
-        Self(value)
-    }
-
-    /// The generation as an integer, always at least one.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-}
+/// Only the consent lease can produce one outside test builds. The type has no
+/// constructor here, so code that depends on this crate cannot forge a
+/// `Leased` origin:
+///
+/// ```compile_fail,E0599
+/// /// use pos_core::ConsentLeaseGenerationV1;
+///
+/// let _ = ConsentLeaseGenerationV1::from_non_zero(NonZeroU64::MIN);
+/// ```
+///
+/// ```compile_fail,E0423
+/// /// use pos_core::ConsentLeaseGenerationV1;
+///
+/// let _ = ConsentLeaseGenerationV1(NonZeroU64::MIN);
+/// ```
+pub use pos_consent_lease_generation::ConsentLeaseGenerationV1;
 
 /// Where a [`ConsentAuthority`] got its authority (ADR-137 L8).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -214,22 +197,10 @@ mod tests {
     use super::*;
 
     fn leased(extra: u64) -> ConsentAuthorityOriginV1 {
-        ConsentAuthorityOriginV1::Leased(ConsentLeaseGenerationV1::from_non_zero(
-            NonZeroU64::MIN.saturating_add(extra),
-        ))
-    }
-
-    #[test]
-    fn a_generation_is_never_zero() {
-        assert_eq!(ConsentLeaseGenerationV1::new(0), None);
-        assert_eq!(
-            ConsentLeaseGenerationV1::new(7).map(ConsentLeaseGenerationV1::get),
-            Some(7)
-        );
-        assert_eq!(
-            ConsentLeaseGenerationV1::from_non_zero(NonZeroU64::MIN).get(),
-            1
-        );
+        ConsentLeaseGenerationV1::new(1_u64.saturating_add(extra)).map_or(
+            ConsentAuthorityOriginV1::Unshared,
+            ConsentAuthorityOriginV1::Leased,
+        )
     }
 
     #[test]
