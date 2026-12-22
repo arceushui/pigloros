@@ -12,10 +12,8 @@ use pos_runtime::{
     ConsentSnapshotReadErrorV1, CounterfactualInterventionValueReadPortV1, ErasureExecutionHostV1,
 };
 
-use super::{content_root, StoredContentV1, CONTENT_EVENT_TYPE};
-use crate::executor::counterfactual::records::{
-    ClaimRecordV1, CounterfactualKindV1, InterventionRequestV1,
-};
+use super::{bound_content, content_root, StoredContentV1};
+use crate::executor::counterfactual::records::{ClaimRecordV1, InterventionRequestV1};
 
 /// Why the Intervention values of a claim could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +76,10 @@ impl GatewayInterventionValuesV1 {
         claim: &ClaimRecordV1,
     ) -> Result<Self, InterventionValuesErrorV1> {
         content_event(host, claim)
-            .and_then(|event| content_record(claim.kind, entity, &event))
+            .and_then(|event| {
+                bound_content(claim.kind, entity, &event)
+                    .map_err(|_| InterventionValuesErrorV1::Corrupt)
+            })
             .and_then(|content| Self::from_content(&content))
     }
 
@@ -130,17 +131,6 @@ fn content_event(
                 .map_err(InterventionValuesErrorV1::from)
         })
         .and_then(|event| event.ok_or(InterventionValuesErrorV1::Missing))
-}
-
-fn content_record(
-    kind: CounterfactualKindV1,
-    entity: EntityId,
-    event: &Event,
-) -> Result<StoredContentV1, InterventionValuesErrorV1> {
-    (event.event_type.as_str() == CONTENT_EVENT_TYPE && event.entity == entity)
-        .then_some(event.payload.as_slice())
-        .and_then(|payload| StoredContentV1::from_payload(kind, payload).ok())
-        .ok_or(InterventionValuesErrorV1::Corrupt)
 }
 
 /// The Interventions of a record whose request still has its stored digest.
