@@ -386,14 +386,21 @@ impl From<CounterfactualSuffixErrorV1> for StepFailureV1 {
                 Self::Terminal(conflict_answer(conflict))
             }
             CounterfactualSuffixErrorV1::Store(store) => Self::from(store),
-            CounterfactualSuffixErrorV1::DeclaredObservationMismatch => {
-                Self::Terminal(FailureAnswerV1::code(FailureCodeV1::IncompatibleProfile))
-            }
-            CounterfactualSuffixErrorV1::TickOutcomeUnknown => Self::Retry {
-                then: TEMPORARILY_UNAVAILABLE,
-            },
-            _ => Self::Terminal(INTERNAL),
+            other => suffix_fault(other),
         }
+    }
+}
+
+/// The disposition of a suffix error that carries no store or basis answer.
+const fn suffix_fault(error: CounterfactualSuffixErrorV1) -> StepFailureV1 {
+    match error {
+        CounterfactualSuffixErrorV1::DeclaredObservationMismatch => {
+            StepFailureV1::Terminal(FailureAnswerV1::code(FailureCodeV1::IncompatibleProfile))
+        }
+        CounterfactualSuffixErrorV1::TickOutcomeUnknown => StepFailureV1::Retry {
+            then: TEMPORARILY_UNAVAILABLE,
+        },
+        _ => StepFailureV1::Terminal(INTERNAL),
     }
 }
 
