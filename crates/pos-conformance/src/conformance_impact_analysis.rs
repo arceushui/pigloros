@@ -123,22 +123,49 @@ impl ConformanceImpactAnalysisV1 {
         reports_naming_old_digest: &[[u8; 32]],
         mut load: impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
     ) -> Result<Vec<ConformanceAffectedReportV1>, E> {
-        self.validate().and_then(|()| correction.validate())?;
-        if self.correction_subject_digest != correction.correction_subject_digest()
-            || correction.impact_analysis_digest != self.record_digest
-        {
-            return Err(Error::CorrectionMismatch.into());
-        }
+        self.check_binding(correction)?;
         let affected = self.walk(&mut load)?;
-        if reports_naming_old_digest.iter().all(|digest| {
-            affected
-                .binary_search_by(|entry| entry.report_digest.cmp(digest))
-                .is_ok()
-        }) {
-            Ok(affected)
+        check_naming(&affected, reports_naming_old_digest)?;
+        Ok(affected)
+    }
+
+    /// [`Self::validate_for`] over the affected reports the caller already walked.
+    pub(crate) fn validate_listed(
+        &self,
+        correction: &ConformanceCorrectionV1,
+        affected: &[ConformanceAffectedReportV1],
+        reports_naming_old_digest: &[[u8; 32]],
+    ) -> Result<(), Error> {
+        self.check_binding(correction)
+            .and_then(|()| check_naming(affected, reports_naming_old_digest))
+    }
+
+    /// Refuse unless both records are valid and name each other.
+    fn check_binding(&self, correction: &ConformanceCorrectionV1) -> Result<(), Error> {
+        self.validate().and_then(|()| correction.validate())?;
+        if self.correction_subject_digest == correction.correction_subject_digest()
+            && correction.impact_analysis_digest == self.record_digest
+        {
+            Ok(())
         } else {
-            Err(Error::AffectedReportMissing.into())
+            Err(Error::CorrectionMismatch)
         }
+    }
+}
+
+/// Every report naming the corrected old digest must have an entry.
+fn check_naming(
+    affected: &[ConformanceAffectedReportV1],
+    reports_naming_old_digest: &[[u8; 32]],
+) -> Result<(), Error> {
+    if reports_naming_old_digest.iter().all(|digest| {
+        affected
+            .binary_search_by(|entry| entry.report_digest.cmp(digest))
+            .is_ok()
+    }) {
+        Ok(())
+    } else {
+        Err(Error::AffectedReportMissing)
     }
 }
 
