@@ -7,6 +7,7 @@ use pos_core::{KeyRegistrationOutcomeV1, OwnerConsentPermitV1};
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
+use pos_owner_bridge::encryptor_lock::state_dir::OwnerStateBase;
 use pos_store::owner_store_binding::{
     OwnerStoreBindingErrorV1, OwnerStoreContextV1, QualifiedSqliteStoreV1,
 };
@@ -25,13 +26,11 @@ use crate::destruction::{resume_destructions, DestructionFailureV1, DestructionR
 use crate::enrollment::read_ledger;
 use crate::orphan_recovery::recover_orphans;
 
-const STATE_LEAF: &str = "pigloros";
-
 mod signing_key;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct OwnerRootPathsV1<'a> {
-    pub state_directory: &'a Path,
+    pub state_base: OwnerStateBase,
     pub database_directory: &'a Path,
     pub main_basename: &'a str,
 }
@@ -96,18 +95,17 @@ impl OwnerRootV1 {
     /// `ErasureFenceUnreadable` if the erasure fence table cannot be read, or
     /// `InterfaceUnavailable` if the encryptor lock, seams, or startup admission fails.
     pub fn compose(paths: &OwnerRootPathsV1<'_>) -> Result<Self, OwnerRootErrorV1> {
-        let lock = SubjectEncryptorLock::acquire(paths.state_directory)
-            .ok()
-            .ok_or(OwnerRootErrorV1::InterfaceUnavailable)?;
+        let lock = acquire_lock(&paths.state_base).ok_or(OwnerRootErrorV1::InterfaceUnavailable)?;
+        let state_leaf = paths.state_base.leaf();
         let mut store = open_store(paths)?;
-        let bound = bind_seams(&mut store, paths.state_directory)
+        let bound = bind_seams(&mut store, &state_leaf)
             .and_then(|sealed| admit_readiness(&mut store, &lock).map(|()| sealed));
         match bound {
             Ok((permit, mac_key)) => Ok(Self {
                 store,
                 mac_key,
                 permit,
-                state_leaf: paths.state_directory.join(STATE_LEAF),
+                state_leaf,
                 lock,
             }),
             Err(error) => {
@@ -171,6 +169,14 @@ impl OwnerRootV1 {
     }
 }
 
+fn acquire_lock(base: &OwnerStateBase) -> Option<SubjectEncryptorLock> {
+    match base {
+        OwnerStateBase::Directory(directory) => SubjectEncryptorLock::acquire(directory),
+        OwnerStateBase::Home(home) => SubjectEncryptorLock::acquire_under_home(home),
+    }
+    .ok()
+}
+
 fn open_store(paths: &OwnerRootPathsV1<'_>) -> Result<QualifiedSqliteStoreV1, OwnerRootErrorV1> {
     OwnerStoreRootGuardV1::lock_lease_free(
         paths.database_directory,
@@ -188,7 +194,7 @@ fn open_store(paths: &OwnerRootPathsV1<'_>) -> Result<QualifiedSqliteStoreV1, Ow
 
 fn bind_seams(
     store: &mut QualifiedSqliteStoreV1,
-    state_directory: &Path,
+    state_leaf: &Path,
 ) -> Result<(OwnerConsentPermitV1, SubjectAppendMacKeyV1), OwnerRootErrorV1> {
     mint_owner_consent_permit()
         .ok()
@@ -200,7 +206,7 @@ fn bind_seams(
                 .map_err(report)
         })
         .and_then(|permit| {
-            SubjectAppendMacKeyV1::load_or_create(&state_directory.join(STATE_LEAF))
+            SubjectAppendMacKeyV1::load_or_create(state_leaf)
                 .ok()
                 .ok_or(OwnerRootErrorV1::InterfaceUnavailable)
                 .map(|mac_key| (permit, mac_key))

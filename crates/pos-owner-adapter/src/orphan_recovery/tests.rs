@@ -14,6 +14,7 @@ use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
     SubjectRootKeyV1,
 };
+use pos_owner_bridge::encryptor_lock::state_dir::OwnerStateBase;
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::owner_store_adapters::{
     commit_key_staging_record, read_key_staging_records,
@@ -216,7 +217,7 @@ impl World {
         let state = private_directory()?;
         let database = database(registry, seed)?;
         let root = OwnerRootV1::compose(&OwnerRootPathsV1 {
-            state_directory: state.path(),
+            state_base: OwnerStateBase::Directory(state.path().to_path_buf()),
             database_directory: database.path(),
             main_basename: MAIN,
         })?;
@@ -233,7 +234,7 @@ impl World {
 
     fn paths(&self) -> OwnerRootPathsV1<'_> {
         OwnerRootPathsV1 {
-            state_directory: self.state.path(),
+            state_base: OwnerStateBase::Directory(self.state.path().to_path_buf()),
             database_directory: self.database.path(),
             main_basename: MAIN,
         }

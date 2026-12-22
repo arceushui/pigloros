@@ -27,10 +27,10 @@ impl Session {
         request: &Request,
         operation: impl FnOnce(&mut E, &mut Self) -> Result<T, CliError>,
     ) -> Result<T, CliError> {
-        let state = env.state_directory()?;
+        let state_base = env.state_base()?;
         let (directory, name) = store_location(&request.store)?;
         let root = OwnerRootV1::compose(&OwnerRootPathsV1 {
-            state_directory: &state,
+            state_base,
             database_directory: &directory,
             main_basename: name,
         })?;

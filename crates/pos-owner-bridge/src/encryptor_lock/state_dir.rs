@@ -27,23 +27,43 @@ pub enum StateDirError {
     NotAbsolute(StateDirVariable),
 }
 
+/// The directory the owner state leaf `pigloros` is resolved from.
+///
+/// The two cases are opened differently: a given directory is followed as it
+/// is, and only the leaf is opened without following a symlink; below a home
+/// directory, `.local`, `state` and the leaf are each opened that way.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OwnerStateBase {
+    /// A state directory, which holds the leaf.
+    Directory(PathBuf),
+    /// A home directory, which holds `.local/state` and the leaf below it.
+    Home(PathBuf),
+}
+
+impl OwnerStateBase {
+    /// The owner state leaf.
+    #[must_use]
+    pub fn leaf(&self) -> PathBuf {
+        match self {
+            Self::Directory(directory) => directory.join("pigloros"),
+            Self::Home(home) => home.join(".local/state/pigloros"),
+        }
+    }
+}
+
 /// # Errors
 /// `Unset` when neither a non-empty `XDG_STATE_HOME` nor `HOME` is given;
 /// `NotAbsolute` when the selected value is relative or `HOME` is empty.
-pub fn owner_state_dir(
+pub fn owner_state_base(
     xdg_state_home: Option<&OsStr>,
     home: Option<&OsStr>,
-) -> Result<PathBuf, StateDirError> {
+) -> Result<OwnerStateBase, StateDirError> {
     let xdg = xdg_state_home.filter(|value| !value.is_empty());
     match (xdg, home) {
-        (Some(xdg), _) => {
-            let base = absolute(xdg, StateDirVariable::XdgStateHome);
-            base.map(|path| path.join("pigloros"))
-        }
-        (None, Some(home)) => {
-            let base = absolute(home, StateDirVariable::Home);
-            base.map(|path| path.join(".local/state/pigloros"))
-        }
+        (Some(xdg), _) => absolute(xdg, StateDirVariable::XdgStateHome)
+            .map(|path| OwnerStateBase::Directory(path.to_path_buf())),
+        (None, Some(home)) => absolute(home, StateDirVariable::Home)
+            .map(|path| OwnerStateBase::Home(path.to_path_buf())),
         (None, None) => Err(StateDirError::Unset),
     }
 }
@@ -59,10 +79,17 @@ fn absolute(value: &OsStr, variable: StateDirVariable) -> Result<&Path, StateDir
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{owner_state_dir, StateDirError, StateDirVariable};
+    use super::{owner_state_base, OwnerStateBase, StateDirError, StateDirVariable};
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
+
+    fn owner_state_dir(
+        xdg_state_home: Option<&OsStr>,
+        home: Option<&OsStr>,
+    ) -> Result<PathBuf, StateDirError> {
+        owner_state_base(xdg_state_home, home).map(|base| base.leaf())
+    }
 
     fn os(value: &str) -> &OsStr {
         OsStr::new(value)
@@ -101,6 +128,18 @@ mod tests {
         assert_eq!(
             owner_state_dir(None, Some(os("/home/u/"))),
             Ok(PathBuf::from("/home/u/.local/state/pigloros"))
+        );
+    }
+
+    #[test]
+    fn the_variable_that_resolves_the_state_selects_how_it_is_opened() {
+        assert_eq!(
+            owner_state_base(Some(os("/x/state")), Some(os("/home/u"))),
+            Ok(OwnerStateBase::Directory(PathBuf::from("/x/state")))
+        );
+        assert_eq!(
+            owner_state_base(Some(os("")), Some(os("/home/u"))),
+            Ok(OwnerStateBase::Home(PathBuf::from("/home/u")))
         );
     }
 

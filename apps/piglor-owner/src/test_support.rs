@@ -24,6 +24,7 @@ use pos_crypto::subject_key::{
 };
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
+use pos_owner_bridge::encryptor_lock::state_dir::OwnerStateBase;
 use pos_owner_bridge::fake::clock::{FakeClock, FakeRandom};
 use pos_owner_bridge::{BridgeError, MonotonicClock, UnavailableCode};
 use pos_owner_ctap::{
@@ -230,9 +231,10 @@ impl Env for SoftEnv {
         self.stderr.extend_from_slice(bytes);
     }
 
-    fn state_directory(&self) -> Result<PathBuf, CliError> {
+    fn state_base(&self) -> Result<OwnerStateBase, CliError> {
         self.state
             .clone()
+            .map(OwnerStateBase::Directory)
             .ok_or(CliError::StateDirectoryUnavailable)
     }
 

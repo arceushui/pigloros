@@ -7,6 +7,7 @@ use pos_core::{
     ErasureContainmentGateV1, EventStore, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
     GatewayModeProfileRefV1, KeyRegistryStateV1, TimelineMeta,
 };
+use pos_owner_bridge::encryptor_lock::state_dir::OwnerStateBase;
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::owner_store_adapters::commit_key_staging_record;
 
@@ -32,7 +33,7 @@ struct Fixture {
 impl Fixture {
     fn paths(&self) -> OwnerRootPathsV1<'_> {
         OwnerRootPathsV1 {
-            state_directory: self.state.path(),
+            state_base: OwnerStateBase::Directory(self.state.path().to_path_buf()),
             database_directory: self.database.path(),
             main_basename: MAIN,
         }
