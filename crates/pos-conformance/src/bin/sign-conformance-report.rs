@@ -196,12 +196,7 @@ fn run(arguments: &[OsString]) -> Outcome {
                 "out",
             ],
         )?),
-        #[cfg(unix)]
         Some("generate-key") => generate_key(&Flags::parse(rest, &["out"])?),
-        #[cfg(not(unix))]
-        Some("generate-key") => Flags::parse(rest, &["out"])
-            .and_then(|flags| flags.require(&["out"]))
-            .and_then(|()| Err(refuse("generate-key needs Unix file permissions"))),
         Some("public-key") => public_key(&Flags::parse(rest, &["key"])?),
         _ => Err(usage("unknown command")),
     }
@@ -394,24 +389,30 @@ fn trust_policy(flags: &Flags) -> Outcome {
     Ok(written_line(&bytes))
 }
 
-#[cfg(unix)]
 fn generate_key(flags: &Flags) -> Outcome {
     flags.require(&["out"])?;
-    let out = Path::new(flags.value("out"));
-    // No seed reaches the disk for a destination that cannot take it.
-    check_destination(out)?;
-    sync_parent(out).map_err(|error| write_failure(out, &error))?;
-    let key = pos_crypto::signing::generate_keypair().0;
-    let mut seed = key.to_bytes();
-    let mut digits = hex_digest(&seed).into_bytes();
-    let mut text = Vec::with_capacity(SEED_FILE_BYTES);
-    text.extend_from_slice(&digits);
-    text.push(b'\n');
-    wipe(&mut digits);
-    let created = create_file(out, &text, SECRET_FILE_MODE);
-    wipe(&mut seed);
-    wipe(&mut text);
-    created.map(|()| public_key_line(&key))
+    #[cfg(unix)]
+    {
+        let out = Path::new(flags.value("out"));
+        // No seed reaches the disk for a destination that cannot take it.
+        check_destination(out)?;
+        sync_parent(out).map_err(|error| write_failure(out, &error))?;
+        let key = pos_crypto::signing::generate_keypair().0;
+        let mut seed = key.to_bytes();
+        let mut digits = hex_digest(&seed).into_bytes();
+        let mut text = Vec::with_capacity(SEED_FILE_BYTES);
+        text.extend_from_slice(&digits);
+        text.push(b'\n');
+        wipe(&mut digits);
+        let created = create_file(out, &text, SECRET_FILE_MODE);
+        wipe(&mut seed);
+        wipe(&mut text);
+        created.map(|()| public_key_line(&key))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(refuse("generate-key needs Unix file permissions"))
+    }
 }
 
 /// Overwrite a copy of secret bytes.
