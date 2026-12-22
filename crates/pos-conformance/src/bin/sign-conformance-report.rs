@@ -6,8 +6,8 @@
 //! sign-conformance-report evaluator-release --evaluator F --protocol-digest HEX
 //!     --protocol-version V --source-digest HEX --provenance-digest HEX --key F --out F
 //! sign-conformance-report trust-policy --snapshot F --operator-key F --report-key HEX...
-//!     --evaluator-key HEX... --policy-id ID --minimum-protocol-version V --valid-through TS
-//!     --out F
+//!     --evaluator-key HEX... --history-key HEX... --policy-id ID
+//!     --minimum-protocol-version V --valid-through TS --out F
 //! sign-conformance-report draft-snapshot --out F
 //! ```
 //!
@@ -115,6 +115,7 @@ fn run(arguments: &[OsString]) -> Outcome {
                 "operator-key",
                 "report-key",
                 "evaluator-key",
+                "history-key",
                 "policy-id",
                 "minimum-protocol-version",
                 "valid-through",
@@ -238,6 +239,7 @@ fn trust_policy(flags: &Flags) -> Outcome {
     let valid_through = flags.text("valid-through")?;
     let evaluator_roots = flags.roots("evaluator-key")?;
     let report_roots = flags.roots("report-key")?;
+    let history_roots = flags.roots("history-key")?;
     let operator = SigningKey::from_bytes(&flags.seed("operator-key")?);
     let operator_public = operator.verifying_key().to_bytes();
     let snapshot = flags.file("snapshot", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?;
@@ -245,6 +247,7 @@ fn trust_policy(flags: &Flags) -> Outcome {
     for (name, roots) in [
         ("--report-key", &report_roots),
         ("--evaluator-key", &evaluator_roots),
+        ("--history-key", &history_roots),
     ] {
         if roots.contains(&operator_public) {
             return Err(Failure::Refused(format!(
@@ -259,6 +262,7 @@ fn trust_policy(flags: &Flags) -> Outcome {
         trust_policy_snapshot_digest: *blake3::hash(&snapshot).as_bytes(),
         evaluator_release_roots: evaluator_roots,
         report_signing_roots: report_roots,
+        history_signing_roots: history_roots,
         revoked_key_ids: Vec::new(),
         revoked_evaluator_binary_digests: Vec::new(),
         revoked_report_digests: Vec::new(),

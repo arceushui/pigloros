@@ -102,6 +102,12 @@ pub fn other_signer() -> SigningKey {
     SigningKey::from_bytes(&[8; 32])
 }
 
+/// The admitted history signing key.
+#[must_use]
+pub fn history_signer() -> SigningKey {
+    SigningKey::from_bytes(&[10; 32])
+}
+
 /// The operator key that signs trust policies.
 #[must_use]
 pub fn operator() -> SigningKey {
@@ -115,7 +121,7 @@ pub fn signer_key_id() -> [u8; 32] {
 }
 
 /// A CTP1 policy (epoch 1, no predecessor) over the fixture TPS1 snapshot that admits seeds 7
-/// and 8 for report signing, after `edit` and an operator signature.
+/// and 8 for report signing and seed 10 for history signing, after `edit` and an operator signature.
 ///
 /// # Errors
 /// Returns the error of the first step that fails.
@@ -132,6 +138,7 @@ pub fn policy_bytes(edit: impl FnOnce(&mut ConformanceTrustPolicyV1)) -> TestRes
         trust_policy_snapshot_digest: *blake3::hash(&fixture()?.snapshot).as_bytes(),
         evaluator_release_roots: vec![SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes()],
         report_signing_roots: roots,
+        history_signing_roots: vec![history_signer().verifying_key().to_bytes()],
         revoked_key_ids: Vec::new(),
         revoked_evaluator_binary_digests: Vec::new(),
         revoked_report_digests: Vec::new(),

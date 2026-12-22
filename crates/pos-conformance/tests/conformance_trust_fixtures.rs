@@ -32,6 +32,7 @@ const SNAPSHOT: &[u8] =
 const REPORT_SEED: &str = include_str!("../../../fixtures/conformance/trust/report-signing.seed");
 const RELEASE_SEED: &str =
     include_str!("../../../fixtures/conformance/trust/evaluator-release.seed");
+const HISTORY_SEED: &str = include_str!("../../../fixtures/conformance/trust/history-signing.seed");
 const OPERATOR_SEED: &str = include_str!("../../../fixtures/conformance/trust/operator.seed");
 
 fn key(seed_file: &str) -> TestResult<SigningKey> {
@@ -70,6 +71,7 @@ fn the_seeds_are_the_documented_repeated_bytes() -> TestResult {
         (REPORT_SEED, 0x11),
         (RELEASE_SEED, 0x22),
         (OPERATOR_SEED, 0x33),
+        (HISTORY_SEED, 0x44),
     ] {
         assert_eq!(key(text)?.to_bytes(), [byte; 32]);
     }
@@ -84,7 +86,7 @@ fn the_snapshot_is_the_draft_snapshot_of_the_bundles() -> TestResult {
 }
 
 #[test]
-fn the_policy_names_the_snapshot_and_admits_exactly_the_two_keys() -> TestResult {
+fn the_policy_names_the_snapshot_and_admits_exactly_the_three_keys() -> TestResult {
     let policy = ConformanceTrustPolicyV1::from_canonical_cbor(POLICY)?;
     assert_eq!(policy.policy_id, "conformance-test-only");
     assert_eq!(policy.epoch, 1);
@@ -101,6 +103,10 @@ fn the_policy_names_the_snapshot_and_admits_exactly_the_two_keys() -> TestResult
         policy.evaluator_release_roots,
         [key(RELEASE_SEED)?.verifying_key().to_bytes()]
     );
+    assert_eq!(
+        policy.history_signing_roots,
+        [key(HISTORY_SEED)?.verifying_key().to_bytes()]
+    );
     assert!(policy.revoked_key_ids.is_empty());
     assert!(policy.revoked_evaluator_binary_digests.is_empty());
     assert!(policy.revoked_report_digests.is_empty());
@@ -112,15 +118,18 @@ fn the_policy_names_the_snapshot_and_admits_exactly_the_two_keys() -> TestResult
 #[test]
 fn each_key_is_admitted_for_its_own_role_only() -> TestResult {
     let admission = admission()?;
-    let ids = [REPORT_SEED, RELEASE_SEED, OPERATOR_SEED]
+    let ids = [REPORT_SEED, RELEASE_SEED, HISTORY_SEED, OPERATOR_SEED]
         .map(|seed| key(seed).map(|key| key_id_v1(&key.verifying_key())));
-    let [report, release, operator] = ids;
-    let (report, release, operator) = (report?, release?, operator?);
+    let [report, release, history, operator] = ids;
+    let (report, release, history, operator) = (report?, release?, history?, operator?);
     assert!(admission
         .admit_key(ConformanceTrustRoleV1::ReportSigning, &report)
         .is_ok());
     assert!(admission
         .admit_key(ConformanceTrustRoleV1::EvaluatorRelease, &release)
+        .is_ok());
+    assert!(admission
+        .admit_key(ConformanceTrustRoleV1::HistorySigning, &history)
         .is_ok());
     for (role, id, refusal) in [
         (
@@ -140,6 +149,21 @@ fn each_key_is_admitted_for_its_own_role_only() -> TestResult {
         ),
         (
             ConformanceTrustRoleV1::EvaluatorRelease,
+            operator,
+            ConformanceKeyRefusalV1::UnknownRoot,
+        ),
+        (
+            ConformanceTrustRoleV1::HistorySigning,
+            report,
+            ConformanceKeyRefusalV1::RoleMismatch,
+        ),
+        (
+            ConformanceTrustRoleV1::ReportSigning,
+            history,
+            ConformanceKeyRefusalV1::RoleMismatch,
+        ),
+        (
+            ConformanceTrustRoleV1::HistorySigning,
             operator,
             ConformanceKeyRefusalV1::UnknownRoot,
         ),
@@ -229,6 +253,8 @@ fn the_checked_in_records_are_what_the_driver_generates_from_the_seeds() -> Test
         &public(REPORT_SEED)?,
         "--evaluator-key",
         &public(RELEASE_SEED)?,
+        "--history-key",
+        &public(HISTORY_SEED)?,
         "--policy-id",
         "conformance-test-only",
         "--minimum-protocol-version",

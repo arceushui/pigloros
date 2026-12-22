@@ -941,6 +941,9 @@ impl ConformanceTrustAdmissionPortV1 for Trust {
         let (own, other) = match role {
             ConformanceTrustRoleV1::ReportSigning => (REPORT_KEY, EVALUATOR_KEY),
             ConformanceTrustRoleV1::EvaluatorRelease => (EVALUATOR_KEY, REPORT_KEY),
+            ConformanceTrustRoleV1::HistorySigning => {
+                return Err(ConformanceKeyRefusalV1::UnknownRoot)
+            }
         };
         if *key_id == REVOKED_KEY {
             Err(ConformanceKeyRefusalV1::Revoked)

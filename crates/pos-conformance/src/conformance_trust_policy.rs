@@ -1,22 +1,23 @@
 //! The CTP1 conformance trust policy of ADR-062 Revision 8 section 5.2 (K-B, slice G2, #1237).
 //!
-//! TPS1 trust roots carry no role, so the evaluator-release and report-signing roots of the
-//! conformance trust seam live in a separate record bound to the TPS1 snapshot it extends. TPS1
+//! TPS1 trust roots carry no role, so the evaluator-release, report-signing and history-signing
+//! roots of the conformance trust seam live in a separate record bound to the TPS1 snapshot it extends. TPS1
 //! and the ADR-058 preflight are unchanged. A CTP1 record is the exact deterministic-CBOR array
 //!
 //! ```text
 //! [ "CTP1", 1, policy_id, epoch, previous_policy_digest / null, trust_policy_snapshot_digest,
 //!   [evaluator-release public key, ...], [report-signing public key, ...],
+//!   [history-signing public key, ...],
 //!   [revoked key id, ...], [revoked evaluator binary digest, ...], [revoked report digest, ...],
 //!   minimum_evaluator_protocol_version, offline_valid_through, operator_signature ]
 //! ```
 //!
 //! Each root list holds 32-byte Ed25519 verifying keys in strictly ascending byte order, and no
-//! key is a root of both roles. A root's key id is the DSSE key id, the BLAKE3 digest of the key.
+//! key is a root of more than one role. A root's key id is the DSSE key id, the BLAKE3 digest of the key.
 //! Revoked key ids and digests are 32-byte values in strictly ascending order.
 //! `offline_valid_through` is exact `YYYY-MM-DDTHH:MM:SSZ` UTC text. The operator signs the
 //! domain `PiglorOS.CTP1.operator-signature.v1\0` followed by the canonical array of the first
-//! thirteen fields.
+//! fourteen fields.
 
 use crate::ConformanceTrustRoleV1;
 use ciborium::value::Value;
@@ -32,7 +33,7 @@ pub const MAX_CONFORMANCE_TRUST_ROOTS_V1: usize = crate::TPS1_MAX_TRUST_ROOTS;
 /// Most entries in each revocation list.
 pub const MAX_CONFORMANCE_TRUST_REVOCATIONS_V1: usize = crate::TPS1_MAX_REVOKED_KEYS;
 
-const FIELD_COUNT: u8 = 14;
+const FIELD_COUNT: u8 = 15;
 const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_SEMANTIC_VERSION_BYTES: usize = 64;
 const MAX_NESTING_DEPTH: u8 = 2;
@@ -55,8 +56,8 @@ pub enum ConformanceTrustPolicyContractErrorV1 {
     /// A root or revocation list is not strictly ascending.
     #[error("CTP1 conformance trust policy lists are not canonical")]
     NonCanonicalOrder,
-    /// One key is a root of both roles.
-    #[error("CTP1 conformance trust policy key is a root of both roles")]
+    /// One key is a root of more than one role.
+    #[error("CTP1 conformance trust policy key is a root of more than one role")]
     RootRoleConflict,
 }
 
@@ -69,6 +70,7 @@ pub struct ConformanceTrustPolicyV1 {
     pub trust_policy_snapshot_digest: [u8; 32],
     pub evaluator_release_roots: Vec<[u8; 32]>,
     pub report_signing_roots: Vec<[u8; 32]>,
+    pub history_signing_roots: Vec<[u8; 32]>,
     pub revoked_key_ids: Vec<[u8; 32]>,
     pub revoked_evaluator_binary_digests: Vec<[u8; 32]>,
     pub revoked_report_digests: Vec<[u8; 32]>,
@@ -87,6 +89,7 @@ impl ConformanceTrustPolicyV1 {
         match role {
             ConformanceTrustRoleV1::EvaluatorRelease => &self.evaluator_release_roots,
             ConformanceTrustRoleV1::ReportSigning => &self.report_signing_roots,
+            ConformanceTrustRoleV1::HistorySigning => &self.history_signing_roots,
         }
     }
 
@@ -95,7 +98,11 @@ impl ConformanceTrustPolicyV1 {
     /// # Errors
     /// Returns the closed error of the first violation.
     pub fn validate(&self) -> Result<(), ConformanceTrustPolicyContractErrorV1> {
-        let roots = [&self.evaluator_release_roots, &self.report_signing_roots];
+        let roots = [
+            &self.evaluator_release_roots,
+            &self.report_signing_roots,
+            &self.history_signing_roots,
+        ];
         let revocations = [
             &self.revoked_key_ids,
             &self.revoked_evaluator_binary_digests,
@@ -129,18 +136,20 @@ impl ConformanceTrustPolicyV1 {
         {
             return Err(ConformanceTrustPolicyContractErrorV1::NonCanonicalOrder);
         }
-        if self
-            .evaluator_release_roots
-            .iter()
-            .any(|key| self.report_signing_roots.binary_search(key).is_ok())
-        {
+        if roots.iter().enumerate().any(|(index, list)| {
+            list.iter().any(|key| {
+                roots[index + 1..]
+                    .iter()
+                    .any(|later| later.binary_search(key).is_ok())
+            })
+        }) {
             return Err(ConformanceTrustPolicyContractErrorV1::RootRoleConflict);
         }
         Ok(())
     }
 
     /// The exact Ed25519 message the operator signs: the domain, then the canonical array of
-    /// fields 0 through 12.
+    /// fields 0 through 13.
     ///
     /// # Errors
     /// Returns the validation error when the policy is invalid.
@@ -225,6 +234,7 @@ impl ConformanceTrustPolicyV1 {
         for list in [
             &self.evaluator_release_roots,
             &self.report_signing_roots,
+            &self.history_signing_roots,
             &self.revoked_key_ids,
             &self.revoked_evaluator_binary_digests,
             &self.revoked_report_digests,
@@ -273,8 +283,9 @@ fn decode_policy(
         .try_into()
         .map_err(|_| ConformanceTrustPolicyContractErrorV1::InvalidEncoding)?;
     let [magic, version, policy_id, epoch, previous, rest @ ..] = fields;
-    let [snapshot, evaluator_roots, report_roots, revoked_keys, rest @ ..] = rest;
-    let [revoked_binaries, revoked_reports, minimum_version, valid_through, signature] = rest;
+    let [snapshot, evaluator_roots, report_roots, history_roots, rest @ ..] = rest;
+    let [revoked_keys, revoked_binaries, revoked_reports, rest @ ..] = rest;
+    let [minimum_version, valid_through, signature] = rest;
     if into_text(magic)? != CONFORMANCE_TRUST_POLICY_MAGIC_V1 || uint(&version)? != 1 {
         return Err(ConformanceTrustPolicyContractErrorV1::UnsupportedSchemaVersion);
     }
@@ -288,6 +299,7 @@ fn decode_policy(
         trust_policy_snapshot_digest: into_fixed(snapshot)?,
         evaluator_release_roots: into_digests(evaluator_roots)?,
         report_signing_roots: into_digests(report_roots)?,
+        history_signing_roots: into_digests(history_roots)?,
         revoked_key_ids: into_digests(revoked_keys)?,
         revoked_evaluator_binary_digests: into_digests(revoked_binaries)?,
         revoked_report_digests: into_digests(revoked_reports)?,

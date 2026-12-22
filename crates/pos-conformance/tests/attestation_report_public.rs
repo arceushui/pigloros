@@ -129,8 +129,8 @@ fn operator() -> SigningKey {
 }
 
 /// The CTP1 policy (epoch 1, no predecessor) bound to the fixture TPS1 snapshot that admits
-/// `signer()` for report signing and `evaluator_signer()` for evaluator releases, after `edit`
-/// and an operator signature.
+/// `signer()` for report signing, `evaluator_signer()` for evaluator releases and seed 10 for
+/// history signing, after `edit` and an operator signature.
 fn policy_bytes(edit: impl FnOnce(&mut ConformanceTrustPolicyV1)) -> TestResult<Vec<u8>> {
     let mut policy = ConformanceTrustPolicyV1 {
         policy_id: "conformance-trust".to_owned(),
@@ -139,6 +139,7 @@ fn policy_bytes(edit: impl FnOnce(&mut ConformanceTrustPolicyV1)) -> TestResult<
         trust_policy_snapshot_digest: *blake3::hash(&fixture()?.snapshot).as_bytes(),
         evaluator_release_roots: vec![evaluator_signer().verifying_key().to_bytes()],
         report_signing_roots: vec![signer().verifying_key().to_bytes()],
+        history_signing_roots: vec![SigningKey::from_bytes(&[10; 32]).verifying_key().to_bytes()],
         revoked_key_ids: Vec::new(),
         revoked_evaluator_binary_digests: Vec::new(),
         revoked_report_digests: Vec::new(),

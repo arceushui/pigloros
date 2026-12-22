@@ -25,6 +25,8 @@ pub enum ConformanceTrustRoleV1 {
     EvaluatorRelease,
     /// Signs conformance-report attestations (`KeyRoleV1::ConformanceReportSigning`).
     ReportSigning,
+    /// Signs publication-history checkpoints (`KeyRoleV1::ConformanceHistorySigning`).
+    HistorySigning,
 }
 
 /// Why a conformance signing key was not admitted.
@@ -135,7 +137,7 @@ pub fn conformance_revoked_key_id_v1(key_id: &[u8; 32]) -> String {
 /// id is in the TPS1 `revoked_key_ids` as [`conformance_revoked_key_id_v1`] writes it
 /// (`ckr1-` plus 64 lowercase hexadecimal characters) is refused as
 /// [`ConformanceKeyRefusalV1::Revoked`] like a key id the CTP1 revokes, even when the CTP1 lists
-/// it as a root. Among the other keys of a standing policy, a root of the other role is
+/// it as a root. Among the other keys of a standing policy, a root of another role is
 /// [`ConformanceKeyRefusalV1::RoleMismatch`] and any other key is
 /// [`ConformanceKeyRefusalV1::UnknownRoot`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -273,12 +275,13 @@ impl ConformanceTrustAdmissionPortV1 for ConformanceTrustAdmissionV1 {
                 .filter_map(|key| VerifyingKey::from_bytes(key).ok())
                 .find(|key| key_id_v1(key) == *key_id)
         };
-        let other_role = match role {
-            ConformanceTrustRoleV1::EvaluatorRelease => ConformanceTrustRoleV1::ReportSigning,
-            ConformanceTrustRoleV1::ReportSigning => ConformanceTrustRoleV1::EvaluatorRelease,
-        };
         root(role).ok_or_else(|| {
-            if root(other_role).is_some() {
+            let any_role = [
+                ConformanceTrustRoleV1::EvaluatorRelease,
+                ConformanceTrustRoleV1::ReportSigning,
+                ConformanceTrustRoleV1::HistorySigning,
+            ];
+            if any_role.into_iter().any(|other| root(other).is_some()) {
                 ConformanceKeyRefusalV1::RoleMismatch
             } else {
                 ConformanceKeyRefusalV1::UnknownRoot

@@ -65,6 +65,7 @@ fn snapshot() -> TestResult<Vec<u8>> {
 const EVALUATOR: u8 = 1;
 const REPORTER: u8 = 2;
 const STRANGER: u8 = 3;
+const HISTORIAN: u8 = 4;
 
 /// An unsigned epoch-1 policy over the draft TPS1 with one root per role.
 fn base() -> TestResult<ConformanceTrustPolicyV1> {
@@ -75,6 +76,7 @@ fn base() -> TestResult<ConformanceTrustPolicyV1> {
         trust_policy_snapshot_digest: *blake3::hash(&snapshot()?).as_bytes(),
         evaluator_release_roots: vec![public(EVALUATOR)],
         report_signing_roots: vec![public(REPORTER)],
+        history_signing_roots: vec![public(HISTORIAN)],
         revoked_key_ids: Vec::new(),
         revoked_evaluator_binary_digests: Vec::new(),
         revoked_report_digests: Vec::new(),
@@ -208,6 +210,7 @@ fn ctp1_round_trips_its_exact_canonical_bytes() -> TestResult {
         digest(*blake3::hash(&snapshot()?).as_bytes()),
         list(&[public(EVALUATOR)]),
         list(&[public(REPORTER)]),
+        list(&[public(HISTORIAN)]),
         list(&[[1; 32], [2; 32]]),
         list(&[[3; 32]]),
         list(&[[4; 32]]),
@@ -232,6 +235,10 @@ fn ctp1_round_trips_its_exact_canonical_bytes() -> TestResult {
         policy.roots(ConformanceTrustRoleV1::ReportSigning),
         &[public(REPORTER)]
     );
+    assert_eq!(
+        policy.roots(ConformanceTrustRoleV1::HistorySigning),
+        &[public(HISTORIAN)]
+    );
     assert!(policy.has_operator_signature(&operator().verifying_key()));
     assert!(!policy.has_operator_signature(&key(STRANGER).verifying_key()));
 
@@ -239,6 +246,7 @@ fn ctp1_round_trips_its_exact_canonical_bytes() -> TestResult {
     let mut empty = base()?;
     empty.evaluator_release_roots.clear();
     empty.report_signing_roots.clear();
+    empty.history_signing_roots.clear();
     let empty = bytes(empty)?;
     assert_eq!(fields(&empty)?[4], Value::Null);
     assert_eq!(decoded(&empty)?.to_canonical_cbor()?, empty);
@@ -355,7 +363,7 @@ fn unknown_trailing_missing_map_tag_float_and_indefinite_encodings_are_refused()
         (
             "too many list items",
             rebuilt(&|fields| {
-                fields[8] =
+                fields[9] =
                     Value::Array(vec![Value::Null; MAX_CONFORMANCE_TRUST_REVOCATIONS_V1 + 2]);
             })?,
             PolicyError::FieldOutOfBounds,
@@ -372,7 +380,7 @@ fn every_field_of_the_wrong_type_is_refused() -> TestResult {
     let original = fields(&with(|_| {})?)?;
     let digest = Value::Bytes(vec![0; 32]);
     // For each field: a value of another CBOR type, and one more wrong value of a close type.
-    let wrong: [(usize, Vec<Value>); 14] = [
+    let wrong: [(usize, Vec<Value>); 15] = [
         (0, vec![Value::Integer(0.into())]),
         (
             1,
@@ -387,12 +395,13 @@ fn every_field_of_the_wrong_type_is_refused() -> TestResult {
             vec![digest, Value::Array(vec![Value::Bytes(vec![0; 31])])],
         ),
         (7, vec![Value::Null, Value::Array(vec![Value::Null])]),
-        (8, vec![Value::Text(String::new())]),
-        (9, vec![Value::Bool(true)]),
-        (10, vec![Value::Integer(0.into())]),
-        (11, vec![Value::Integer(1.into())]),
-        (12, vec![Value::Null]),
-        (13, vec![Value::Bytes(vec![0; 63]), Value::Null]),
+        (8, vec![Value::Bytes(Vec::new())]),
+        (9, vec![Value::Text(String::new())]),
+        (10, vec![Value::Bool(true)]),
+        (11, vec![Value::Integer(0.into())]),
+        (12, vec![Value::Integer(1.into())]),
+        (13, vec![Value::Null]),
+        (14, vec![Value::Bytes(vec![0; 63]), Value::Null]),
     ];
     for (index, values) in wrong {
         for replacement in values {
@@ -431,12 +440,18 @@ fn root_and_revocation_lists_must_be_strictly_sorted() -> TestResult {
     let mut roots = [public(10), public(11)];
     roots.sort_unstable();
     let [low, high] = roots;
-    let unsorted: [(&str, Reorder); 10] = [
+    let unsorted: [(&str, Reorder); 12] = [
         ("evaluator roots descending", |p, low, high| {
             p.evaluator_release_roots = vec![high, low];
         }),
         ("evaluator roots duplicate", |p, low, _| {
             p.evaluator_release_roots = vec![low, low];
+        }),
+        ("history roots descending", |p, low, high| {
+            p.history_signing_roots = vec![high, low];
+        }),
+        ("history roots duplicate", |p, low, _| {
+            p.history_signing_roots = vec![low, low];
         }),
         ("report roots descending", |p, low, high| {
             p.report_signing_roots = vec![high, low];
@@ -493,9 +508,10 @@ fn root_and_revocation_lists_must_be_strictly_sorted() -> TestResult {
         };
         wire[6] = list(&policy.evaluator_release_roots);
         wire[7] = list(&policy.report_signing_roots);
-        wire[8] = list(&policy.revoked_key_ids);
-        wire[9] = list(&policy.revoked_evaluator_binary_digests);
-        wire[10] = list(&policy.revoked_report_digests);
+        wire[8] = list(&policy.history_signing_roots);
+        wire[9] = list(&policy.revoked_key_ids);
+        wire[10] = list(&policy.revoked_evaluator_binary_digests);
+        wire[11] = list(&policy.revoked_report_digests);
         assert_eq!(
             decoded(&encode(&Value::Array(wire))?),
             Err(PolicyError::NonCanonicalOrder),
@@ -513,7 +529,7 @@ fn root_and_revocation_lists_must_be_strictly_sorted() -> TestResult {
 }
 
 #[test]
-fn a_key_cannot_be_a_root_of_both_roles() -> TestResult {
+fn a_key_cannot_be_a_root_of_two_roles() -> TestResult {
     let mut policy = base()?;
     policy.evaluator_release_roots = vec![public(REPORTER)];
     assert_eq!(policy.validate(), Err(PolicyError::RootRoleConflict));
@@ -523,6 +539,11 @@ fn a_key_cannot_be_a_root_of_both_roles() -> TestResult {
         decoded(&encode(&Value::Array(wire))?),
         Err(PolicyError::RootRoleConflict)
     );
+    for shared in [EVALUATOR, REPORTER] {
+        let mut policy = base()?;
+        policy.history_signing_roots = vec![public(shared)];
+        assert_eq!(policy.validate(), Err(PolicyError::RootRoleConflict));
+    }
     // A shared key among other roots of each role is still a conflict.
     let mut roots = [public(EVALUATOR), public(REPORTER), public(STRANGER)];
     roots.sort_unstable();
@@ -584,6 +605,18 @@ fn every_out_of_bounds_field_is_refused() -> TestResult {
                 p.report_signing_roots = roots(OVER_ROOTS);
                 p.evaluator_release_roots.clear();
             }),
+        ),
+        (
+            "too many history roots",
+            boxed(|p| {
+                p.history_signing_roots = roots(OVER_ROOTS);
+                p.evaluator_release_roots.clear();
+                p.report_signing_roots.clear();
+            }),
+        ),
+        (
+            "history root off curve",
+            boxed(|p| p.history_signing_roots = vec![off_curve()]),
         ),
         (
             "too many revoked keys",
@@ -669,7 +702,7 @@ fn a_record_exactly_at_every_limit_is_valid() -> TestResult {
     assert_eq!(policy.policy_id.len(), 128);
     // One revocation over the limit on the wire is refused by the decoder too.
     let mut wire = fields(&at_limit)?;
-    wire[9] = Value::Array(
+    wire[10] = Value::Array(
         revocations(OVER_REVOCATIONS)
             .into_iter()
             .map(|digest| Value::Bytes(digest.to_vec()))
@@ -693,6 +726,21 @@ fn a_standing_policy_admits_each_role_only_its_own_roots() -> TestResult {
         admit(&trust, ConformanceTrustRoleV1::ReportSigning, REPORTER),
         Ok(public(REPORTER))
     );
+    assert_eq!(
+        admit(&trust, ConformanceTrustRoleV1::HistorySigning, HISTORIAN),
+        Ok(public(HISTORIAN))
+    );
+    for (role, seed) in [
+        (ConformanceTrustRoleV1::HistorySigning, EVALUATOR),
+        (ConformanceTrustRoleV1::HistorySigning, REPORTER),
+        (ConformanceTrustRoleV1::EvaluatorRelease, HISTORIAN),
+        (ConformanceTrustRoleV1::ReportSigning, HISTORIAN),
+    ] {
+        assert_eq!(
+            admit(&trust, role, seed),
+            Err(ConformanceKeyRefusalV1::RoleMismatch)
+        );
+    }
     // An evaluator key used for a report, and the reverse.
     assert_eq!(
         admit(&trust, ConformanceTrustRoleV1::ReportSigning, EVALUATOR),
@@ -705,6 +753,7 @@ fn a_standing_policy_admits_each_role_only_its_own_roots() -> TestResult {
     for role in [
         ConformanceTrustRoleV1::EvaluatorRelease,
         ConformanceTrustRoleV1::ReportSigning,
+        ConformanceTrustRoleV1::HistorySigning,
     ] {
         assert_eq!(
             admit(&trust, role, STRANGER),
@@ -726,6 +775,7 @@ fn a_revoked_key_id_is_refused_for_every_role() -> TestResult {
     for role in [
         ConformanceTrustRoleV1::EvaluatorRelease,
         ConformanceTrustRoleV1::ReportSigning,
+        ConformanceTrustRoleV1::HistorySigning,
     ] {
         assert_eq!(
             admit(&trust, role, REPORTER),
@@ -1002,7 +1052,7 @@ fn every_error_names_its_reason() {
         ),
         (
             AdmissionError::Policy(PolicyError::RootRoleConflict).to_string(),
-            "CTP1 record is invalid: CTP1 conformance trust policy key is a root of both roles",
+            "CTP1 record is invalid: CTP1 conformance trust policy key is a root of more than one role",
         ),
         (
             AdmissionError::OperatorSignature.to_string(),

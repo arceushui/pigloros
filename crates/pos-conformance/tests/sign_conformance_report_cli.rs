@@ -143,6 +143,7 @@ impl Files {
         for key in evaluator_keys {
             arguments.extend(["--evaluator-key".to_owned(), key.clone()]);
         }
+        arguments.extend(["--history-key".to_owned(), public_hex(10)]);
         for (flag, name) in [
             ("--operator-key", "seed15"),
             ("--snapshot", "snapshot.tps1"),
@@ -275,7 +276,7 @@ fn a_trust_policy_that_cannot_be_built_is_refused_with_its_reason() -> TestResul
         ),
         (
             files.policy_arguments(&[seven.clone(), eight], &one(&seven), "out"),
-            "refused: CTP1 conformance trust policy key is a root of both roles\n",
+            "refused: CTP1 conformance trust policy key is a root of more than one role\n",
         ),
         (
             files.policy_arguments(&[seven.clone(), seven.clone()], &one(&nine), "out"),
@@ -814,5 +815,46 @@ fn bad_usage_exits_two_and_names_the_problem() -> TestResult {
         2,
         "usage: --protocol-digest is not 64 lowercase hex digits\n",
     );
+    Ok(())
+}
+
+#[test]
+fn a_trust_policy_needs_a_history_key_that_is_a_root_of_no_other_role() -> TestResult {
+    use std::os::unix::ffi::OsStrExt as _;
+    let files = Files::new()?;
+    let arguments = files.standard_policy_arguments(&files.file("out"));
+    refused(
+        &run(&without(&arguments, "--history-key"))?,
+        2,
+        "usage: --history-key is required at least once\n",
+    );
+    for value in [OsStr::new("nothex"), OsStr::from_bytes(&[0xff; 64])] {
+        refused(
+            &run(&with_value(&arguments, "--history-key", value))?,
+            2,
+            "usage: --history-key is not 64 lowercase hex digits\n",
+        );
+    }
+    for (key, stderr) in [
+        (
+            public_hex(15),
+            "refused: the operator key is also a --history-key root\n",
+        ),
+        (
+            public_hex(7),
+            "refused: CTP1 conformance trust policy key is a root of more than one role\n",
+        ),
+        (
+            public_hex(9),
+            "refused: CTP1 conformance trust policy key is a root of more than one role\n",
+        ),
+    ] {
+        refused(
+            &run(&with_value(&arguments, "--history-key", OsStr::new(&key)))?,
+            1,
+            stderr,
+        );
+    }
+    assert!(!files.sandbox.path("out").exists());
     Ok(())
 }
