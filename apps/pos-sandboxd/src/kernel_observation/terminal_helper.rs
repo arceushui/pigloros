@@ -115,21 +115,30 @@ mod tests {
     /// A child known to have completed `exec`: just after `spawn`, its `/proc/<pid>/exe` can
     /// still name this test binary.
     fn echoed_helper() -> TestResult<std::process::Child> {
-        use std::io::{Read as _, Write as _};
         use std::process::Stdio;
 
         let mut child = std::process::Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
+        if let Err(error) = await_echo(&mut child) {
+            child.kill().ok();
+            child.wait()?;
+            return Err(error.into());
+        }
+        Ok(child)
+    }
+
+    fn await_echo(child: &mut std::process::Child) -> std::io::Result<()> {
+        use std::io::{Read as _, Write as _};
+
         let (stdin, stdout) = child
             .stdin
             .as_mut()
             .zip(child.stdout.as_mut())
-            .ok_or("the helper's stdio was not piped")?;
+            .ok_or_else(|| std::io::Error::other("the helper's stdio was not piped"))?;
         stdin.write_all(b"\n")?;
-        stdout.read_exact(&mut [0])?;
-        Ok(child)
+        stdout.read_exact(&mut [0])
     }
 
     fn dead_helper() -> TestResult<MainProcess> {
