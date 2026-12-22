@@ -1535,11 +1535,7 @@ impl ConsentPermitBinding {
     }
 
     /// Refuse every Gateway permit without a lease generation from now on.
-    #[cfg(all(
-        feature = "sqlite",
-        target_os = "linux",
-        any(test, feature = "test-support")
-    ))]
+    #[cfg(all(feature = "sqlite", target_os = "linux"))]
     pub(crate) const fn require_leased_gateway(&mut self) {
         self.leased_only = true;
     }

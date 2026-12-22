@@ -1107,7 +1107,6 @@ impl SqliteStore {
 
     /// The L6 consent fence of a publication, inside the open transaction. A
     /// refusal quarantines a leased authority.
-    #[cfg(any(test, feature = "test-support"))]
     fn require_export_consent_fence(
         &self,
         authority: &ConsentAuthority,
@@ -1116,15 +1115,6 @@ impl SqliteStore {
             .map_err(|refused| {
                 RecipientExportPublicationErrorV1::Store(CoreError::ConsentAuthority(refused))
             })
-    }
-
-    /// No lease exists in this build, so there is no generation to fence.
-    #[cfg(not(any(test, feature = "test-support")))]
-    const fn require_export_consent_fence(
-        &self,
-        _authority: &ConsentAuthority,
-    ) -> Result<(), RecipientExportPublicationErrorV1> {
-        Ok(())
     }
 
     /// Fence a leased authority before the publication writes anything.
