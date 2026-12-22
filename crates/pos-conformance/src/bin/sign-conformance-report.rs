@@ -469,14 +469,9 @@ impl ManifestNodeSourceV1 for NodeDirectory {
     type Error = std::io::Error;
 
     fn node(&self, digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, Self::Error> {
-        let mut bytes = Vec::new();
-        match std::fs::File::open(self.path(digest)) {
+        match read_bounded(&self.path(digest), MAX_STORE_MANIFEST_NODE_BYTES_V1) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-            Ok(file) => file
-                .take(MAX_STORE_MANIFEST_NODE_BYTES_V1 as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map(|_| Some(Cow::Owned(bytes))),
+            read => read.map(|bytes| Some(Cow::Owned(bytes))),
         }
     }
 }
@@ -522,13 +517,18 @@ fn usage(message: &str) -> Failure {
     Failure::Usage(message.to_owned())
 }
 
-fn read(path: &OsStr, max_bytes: usize) -> Result<Vec<u8>, Failure> {
+/// At most one byte more than `max_bytes` of the file, so that an oversized one shows.
+fn read_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(max_bytes as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|error| {
-            Failure::Refused(format!("cannot read {}: {error}", path.to_string_lossy()))
-        })?;
+        .map(|_| bytes)
+}
+
+fn read(path: &OsStr, max_bytes: usize) -> Result<Vec<u8>, Failure> {
+    let bytes = read_bounded(Path::new(path), max_bytes).map_err(|error| {
+        Failure::Refused(format!("cannot read {}: {error}", path.to_string_lossy()))
+    })?;
     if bytes.len() > max_bytes {
         return Err(Failure::Refused(format!(
             "{} is larger than {max_bytes} bytes",
