@@ -1329,6 +1329,7 @@ impl SqliteStore {
             .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let result = (|| -> Result<[u8; 16], RecipientExportPublicationErrorV1> {
+            self.validate_erasure_inventory_data_version()?;
             validate_owner_directory(owner)?;
             ensure_recipient_custody_tables(&self.conn)?;
             claim_recipient_custody_directory(&self.conn, owner)?;
@@ -1367,6 +1368,7 @@ impl SqliteStore {
             .map_err(storage_error)?;
         let result =
             (|| -> Result<RecipientExportRecoveryProgressV1, RecipientExportPublicationErrorV1> {
+                self.validate_erasure_inventory_data_version()?;
                 validate_owner_directory(owner)?;
                 ensure_recipient_custody_tables(&self.conn)?;
                 claim_recipient_custody_directory(&self.conn, owner)?;
@@ -4457,6 +4459,67 @@ mod tests {
                 CoreError::ErasureContainmentUnavailable
             ))
         ));
+        assert_eq!(recipient_export_table_count(&fixture.store.conn)?, 0);
+        Ok(())
+    }
+
+    /// The export catalog and pending tables, which the first export write creates.
+    fn recipient_export_table_count(connection: &rusqlite::Connection) -> rusqlite::Result<i64> {
+        connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE name IN ('recipient_export_catalog_v1', 'recipient_export_pending_v1')",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    #[test]
+    fn recipient_export_reservation_is_refused_after_a_second_writers_commit() -> RecipientTestResult
+    {
+        let mut fixture = recipient_publication_fixture()?;
+        let path = fixture.store.conn.path().ok_or("unnamed store")?.to_owned();
+        commit_at_next_write(&mut fixture.store, &path, UNRELATED_CHANGE)?;
+
+        let reserved = fixture.store.reserve_recipient_export_id(&fixture.owner);
+
+        assert!(matches!(
+            reserved,
+            Err(RecipientExportPublicationErrorV1::Store(
+                CoreError::ErasureContainmentUnavailable
+            ))
+        ));
+        assert_eq!(recipient_export_table_count(&fixture.store.conn)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn recipient_export_pre_authorization_is_refused_with_a_stale_inventory() -> RecipientTestResult
+    {
+        let fixture = recipient_publication_fixture()?;
+        let path = fixture.store.conn.path().ok_or("unnamed store")?.to_owned();
+        let request = recipient_publication_request(
+            fixture.timeline,
+            fixture.descriptor,
+            &fixture.evaluation,
+            &fixture.token,
+        );
+        rusqlite::Connection::open(path)?.execute_batch(UNRELATED_CHANGE)?;
+        fixture.store.conn.execute_batch("BEGIN IMMEDIATE")?;
+
+        let authorized = fixture.store.pre_authorize_recipient_export_publication(
+            &fixture.owner,
+            &request,
+            TEST_EXPORT_ID,
+            Seq::from_u64(1),
+        );
+
+        assert!(matches!(
+            authorized,
+            Err(RecipientExportPublicationErrorV1::Store(
+                CoreError::ErasureContainmentUnavailable
+            ))
+        ));
+        fixture.store.conn.execute_batch("ROLLBACK")?;
         Ok(())
     }
 

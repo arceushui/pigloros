@@ -211,3 +211,22 @@ fn a_classified_append_is_refused_after_a_second_writers_commit() -> TestResult 
     assert_eq!(world.event_count()?, before);
     Ok(())
 }
+
+#[test]
+fn a_classified_append_rereads_the_session_under_the_writer_lock() -> TestResult {
+    let mut world = World::new()?;
+    let authority = Authority::open(&mut world.store)?;
+    let fork = authority.admit(&mut world.store, 5)?;
+    let permit = authority.host_permit(&world.store, fork)?;
+    world.commit_at_next_write("DELETE FROM fork_admission_authority")?;
+
+    let appended = world.store.append_classified(
+        &authority.session,
+        &permit,
+        hash(0x71),
+        draft(30, TICK_KIND),
+    );
+
+    assert_eq!(appended, Err(ForkEventAuthorityErrorV1::Unauthenticated));
+    Ok(())
+}

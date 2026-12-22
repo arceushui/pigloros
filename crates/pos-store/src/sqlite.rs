@@ -5756,6 +5756,26 @@ impl SqliteStore {
         finish_immediate_scope(&self.conn, scope, result)
     }
 
+    fn require_unused_timeline_id(
+        connection: &Connection,
+        id: TimelineId,
+    ) -> Result<(), CoreError> {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM timelines WHERE id = ?1)",
+                params![id.to_string()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| CoreError::Storage(error.to_string()))
+            .and_then(|used| {
+                if used {
+                    Err(CoreError::Storage(format!("timeline already exists: {id}")))
+                } else {
+                    Ok(())
+                }
+            })
+    }
+
     fn create_timeline_with_meta_in_transaction(
         connection: &Connection,
         hasher: &dyn Hasher,
@@ -5774,19 +5794,7 @@ impl SqliteStore {
             }
             None => hasher.genesis_hash(),
         };
-        let already_exists = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM timelines WHERE id = ?1)",
-                params![meta.id.to_string()],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(|error| CoreError::Storage(error.to_string()))?;
-        if already_exists {
-            return Err(CoreError::Storage(format!(
-                "timeline already exists: {}",
-                meta.id
-            )));
-        }
+        Self::require_unused_timeline_id(connection, meta.id)?;
         let timeline = Timeline::new(meta.clone());
         Self::insert_timeline_with_meta_on(connection, meta, chain_head)?;
         Ok(timeline)
@@ -6135,7 +6143,6 @@ impl SqliteStore {
 
     /// Insert the rows of `meta` inside the caller's write transaction.
     fn insert_timeline_with_meta(&self, meta: &TimelineMeta) -> Result<Timeline, CoreError> {
-        let id = meta.id;
         // Resolve fork parent before the duplicate-id check so storage failures on the
         // parent lookup are exercised (and fail closed before INSERT).
         let chain_head = match meta.fork_point {
@@ -6151,9 +6158,7 @@ impl SqliteStore {
             }
             None => self.hasher.genesis_hash(),
         };
-        if self.get_timeline(id)?.is_some() {
-            return Err(CoreError::Storage(format!("timeline already exists: {id}")));
-        }
+        Self::require_unused_timeline_id(&self.conn, meta.id)?;
         Self::insert_timeline_with_meta_on(&self.conn, meta, chain_head)
             .map(|()| Timeline::new(meta.clone()))
     }
@@ -7038,12 +7043,13 @@ impl EventStore for SqliteStore {
                     .and_then(|()| store.insert_timeline_with_meta(&meta));
                 finish_immediate_scope(&store.conn, scope, result)
             };
-            match meta.fork_point {
-                Some((parent, _)) => {
-                    store.with_erasure_fence(parent, ErasureProtectedOperationV1::Fork, &mut create)
-                }
-                None => create(store),
-            }
+            // The gate fence is taken before the writer lock: the parent's
+            // for a Fork, else the new Timeline's own.
+            let (fenced, operation) = meta.fork_point.map_or(
+                (meta.id, ErasureProtectedOperationV1::Read),
+                |(parent, _)| (parent, ErasureProtectedOperationV1::Fork),
+            );
+            store.with_erasure_fence(fenced, operation, &mut create)
         })
     }
 
@@ -12523,14 +12529,16 @@ impl ForkEventProvenanceAuthorityPortV1 for SqliteStore {
         if !permit.is_live_for(session) {
             return Err(ForkEventAuthorityErrorV1::Unauthenticated);
         }
-        self.require_live_fork_event_session(session)
+        self.conn
+            .execute_batch(immediate_begin_sql())
+            .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)
             .and_then(|()| {
-                self.conn
-                    .execute_batch(immediate_begin_sql())
-                    .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)
-            })
-            .and_then(|()| {
-                let result = self.append_classified_in_transaction(permit, operation_id, draft);
+                // The durable session state is read under the writer lock.
+                let result = self
+                    .require_live_fork_event_session(session)
+                    .and_then(|()| {
+                        self.append_classified_in_transaction(permit, operation_id, draft)
+                    });
                 finish_fork_event_transaction(&self.conn, result)
             })
     }
