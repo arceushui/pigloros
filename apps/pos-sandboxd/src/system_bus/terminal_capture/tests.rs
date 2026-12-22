@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_fixtures::{
-    authority, peer_connections, TestResult, ATTEMPT, RUNTIME_KEY_ID, RUNTIME_SEED,
+    authority, executable_path, peer_connections, spawn_sleep, TestResult, ATTEMPT, RUNTIME_KEY_ID,
+    RUNTIME_SEED,
 };
 use crate::{
     AdmittedRuntimeKey, AttemptLimitEventSource, CgroupRoot, KeyFileRuntimeSigner, ObservedUnit,
@@ -923,17 +924,9 @@ fn helper_process(
         let gate = child.stdin.take().ok_or("helper stdin was not piped")?;
         Ok((Sleeper(child), Some(gate), std::fs::metadata(executable)?))
     } else {
-        let helper = Sleeper(Command::new("sleep").arg("90").spawn()?);
-        let metadata = std::fs::metadata(format!("/proc/{}/exe", helper.0.id()))?;
-        Ok((helper, None, metadata))
+        let (helper, metadata) = spawn_sleep()?;
+        Ok((Sleeper(helper), None, metadata))
     }
-}
-
-fn executable_path(name: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|directory| directory.join(name))
-        .find(|path| path.is_file())
 }
 
 #[tokio::test]
