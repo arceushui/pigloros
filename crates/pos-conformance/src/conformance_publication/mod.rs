@@ -1012,7 +1012,7 @@ fn bound_snapshot_objects<'a>(
         .collect()
 }
 
-/// Whether the chain and its snapshots are within their counts and record sizes.
+/// Whether the chain and its snapshots are within their maximum counts and record sizes.
 fn trust_within_bounds(trust: &ConformanceTrustBundleV1<'_>) -> bool {
     let chain = trust.policy_chain;
     let snapshots = trust.trust_policy_snapshots;

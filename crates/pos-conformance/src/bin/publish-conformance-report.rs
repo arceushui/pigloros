@@ -402,8 +402,8 @@ fn read_trust_records(flags: &Flags) -> Result<(RecordFiles, RecordFiles), Failu
 
 /// The CTP1 chain and TPS1 snapshot files with the pins.
 struct TrustFiles {
-    chain: Vec<Vec<u8>>,
-    snapshots: Vec<Vec<u8>>,
+    chain: RecordFiles,
+    snapshots: RecordFiles,
     pins: ConformanceTrustPinsV1,
 }
 
