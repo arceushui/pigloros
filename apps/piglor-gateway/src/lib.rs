@@ -70,6 +70,8 @@ pub mod problem;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod profile_authority;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod profile_serve;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod profile_startup;
 pub mod projection;
 pub mod receipt_maintenance;

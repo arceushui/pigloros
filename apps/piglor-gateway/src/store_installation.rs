@@ -22,7 +22,9 @@ use pos_store::owner_store_installation::{
 };
 use pos_store::sqlite::SqliteStore;
 
-use crate::gateway_signer::gateway_revocation_signer_identity_v1;
+use crate::gateway_signer::{
+    active_gateway_signer_epoch_v1, gateway_revocation_signer_identity_v1,
+};
 use crate::mode_profile::{GatewayModeErrorV1, GatewayModeStoreLockV1};
 
 /// The epoch of the first Gateway signer registration.
@@ -95,10 +97,7 @@ fn register_then_install(
 /// The epoch of the active Gateway signer, or the first epoch when none is
 /// registered.
 fn active_signer_epoch(registry: &KeyRegistryStateV1) -> u64 {
-    let identity = gateway_revocation_signer_identity_v1(FIRST_SIGNER_EPOCH);
-    registry
-        .active_key(&identity.owner_id, identity.role)
-        .map_or(FIRST_SIGNER_EPOCH, |record| record.identity.epoch)
+    active_gateway_signer_epoch_v1(registry).unwrap_or(FIRST_SIGNER_EPOCH)
 }
 
 /// Register `signer` in the store key registry under the Gateway identity at

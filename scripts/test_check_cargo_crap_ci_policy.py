@@ -80,6 +80,8 @@ EXPECTED_SANDBOX_EXECUTION_TEST_EXCLUSIONS = (
     "src/community/initialize/tests.rs",
     "src/community/extractor/tests.rs",
     "src/community/quarantine/tests.rs",
+    "src/owner_store_tests.rs",
+    "src/profile_serve/tests.rs",
 )
 EXPECTED_OWNER_NATIVE_TEST_EXCLUSIONS = (
     "src/adapter/native_tests.rs",
