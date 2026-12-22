@@ -1,3 +1,4 @@
+pub mod claim_consents;
 pub mod claim_records;
 pub mod claim_run;
 pub mod commit;
