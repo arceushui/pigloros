@@ -2895,11 +2895,22 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         )
         job = jobs["credential-custody"]
         self.assertNotIn("continue-on-error", job)
-        self.assertEqual(job["steps"][-2:], [
+        self.assertEqual(job["steps"][-3:], [
             {"name": "Build the Gateway as deployed",
              "run": "cargo build -p piglor-gateway --locked"},
             {"name": "Load credentials through systemd as a non-root user and as root",
              "run": "scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway"},
+            {"name": "Refuse a release build of the hand-built credential feature",
+             "run": "set -euo pipefail\n"
+                    'if output="$(cargo check --release -p pos-local-erasure-loader \\\n'
+                    '  --features hand-built-credentials --locked 2>&1)"; then\n'
+                    '  echo "${output}"\n'
+                    "  echo 'a release build accepted hand-built-credentials' >&2\n"
+                    "  exit 1\n"
+                    "fi\n"
+                    'echo "${output}"\n'
+                    "grep -F 'hand-built-credentials is for tests and needs debug assertions'"
+                    ' <<<"${output}"\n'},
         ])
 
     def test_owner_uhid_lane_runs_beside_core_and_blocks_only_its_consumers(self) -> None:

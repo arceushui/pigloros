@@ -14,7 +14,8 @@ test-support = ["pos-runtime/test-support"]
 # Also accepts a credential directory the service built for itself (mode 0700,
 # files 0400), for tests that cannot create the root-owned inodes systemd does.
 # Only dev-dependencies and the conformance adapter's `test-support` may enable
-# it (scripts/check_hand_built_credentials_feature.py).
+# it, and a build without debug assertions refuses it
+# (scripts/check_hand_built_credentials_feature.py).
 hand-built-credentials = []
 
 [dependencies]

@@ -1014,6 +1014,17 @@ jobs:
         run: cargo build -p piglor-gateway --locked
       - name: Load credentials through systemd as a non-root user and as root
         run: scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway
+      - name: Refuse a release build of the hand-built credential feature
+        run: |
+          set -euo pipefail
+          if output="$(cargo check --release -p pos-local-erasure-loader \
+            --features hand-built-credentials --locked 2>&1)"; then
+            echo "${output}"
+            echo 'a release build accepted hand-built-credentials' >&2
+            exit 1
+          fi
+          echo "${output}"
+          grep -F 'hand-built-credentials is for tests and needs debug assertions' <<<"${output}"
 
   static-launcher:
     name: static-launcher

@@ -28,20 +28,22 @@ name = "pos-gateway-conformance-adapter"
 test-support = ["pos-local-erasure-loader/hand-built-credentials"]
 """
 
-NIX_PACKAGE = """
-  a = rustPlatform.buildRustPackage {
-    cargoBuildFlags = [ "--package" "pos-sandboxd" "--bin" "pos-sandboxd" ];
-    buildFeatures = [ "test-support" ];
-    doCheck = false;
-  };
-"""
+GUARD = (
+    '#[cfg(all(feature = "hand-built-credentials", not(debug_assertions)))]\n'
+    'compile_error!("tests only");\n'
+)
+LOADER_MANIFEST = "crates/loader/Cargo.toml"
+LOADER_ROOT = "crates/loader/src/lib.rs"
 
 ALLOWED = {
-    "release image build": {
-        "Dockerfile": "RUN cargo build --locked --release --bin piglor-gateway\n"
+    "guarded loader": {LOADER_MANIFEST: LOADER, LOADER_ROOT: GUARD},
+    "dev and test debug assertions": {
+        "Cargo.toml": "[profile.dev]\ndebug-assertions = true\n"
+        "[profile.test]\ndebug-assertions = true\n"
     },
-    "another crate's test-support package": {"deploy/nixos/guest.nix": NIX_PACKAGE},
-    "unrelated --all flag": {"deploy/collect.sh": "systemctl list-units --all --plain\n"},
+    "release without debug assertions": {
+        "Cargo.toml": "[profile.release]\nlto = true\ndebug-assertions = false\n"
+    },
     "renamed unrelated dependency": {
         "Cargo.toml": '[dependencies]\nalias = { package = "pos-core", path = "x" }\n'
     },
@@ -105,36 +107,30 @@ REJECTED = {
     "adapter default forwards": {
         "Cargo.toml": ADAPTER + 'default = ["pos-local-erasure-loader/hand-built-credentials"]\n'
     },
-    "image build names it": {"Dockerfile": "RUN cargo build --features hand-built-credentials\n"},
-    "image build enables everything": {"Dockerfile": "RUN cargo build --all-features\n"},
-    "deployment build": {"deploy/nixos/flake.nix": 'cargoExtraArgs = "--all-features";\n'},
-    "deploy workflow": {
-        ".github/workflows/deploy.yml": "run: cargo build --features x/hand-built-credentials\n"
+    "loader without the guard": {LOADER_MANIFEST: LOADER, LOADER_ROOT: "//! loader\n"},
+    "commented-out guard": {
+        LOADER_MANIFEST: LOADER,
+        LOADER_ROOT: "".join(f"// {line}\n" for line in GUARD.splitlines()),
     },
-    "release build of every target": {
-        "Dockerfile": "RUN cargo build --release --all-targets\n"
+    "guard for another feature": {
+        LOADER_MANIFEST: LOADER,
+        LOADER_ROOT: GUARD.replace("hand-built-credentials", "test-support"),
     },
-    "release build of the tests": {"Dockerfile": "RUN cargo build --release --tests\n"},
-    "one test target": {"Dockerfile": "RUN cargo build --release --test=store\n"},
-    "benchmarks": {"Dockerfile": "RUN cargo build --release --benches\n"},
-    "examples": {"deploy/build.sh": "cargo build --release --examples\n"},
-    "cargo test": {".github/workflows/deploy.yml": "run: cargo test --release\n"},
-    "cargo nextest": {"deploy/build.sh": "cargo +1.97.1 nextest run\n"},
-    "adapter test-support": {
-        "Dockerfile": "RUN cargo build -p pos-gateway-conformance-adapter "
-        "--features test-support\n"
+    "release debug assertions": {
+        "Cargo.toml": "[profile.release]\ndebug-assertions = true\n"
     },
-    "adapter Nix package": {
-        "deploy/nixos/guest.nix": NIX_PACKAGE.replace(
-            "pos-sandboxd", "pos-gateway-conformance-adapter"
-        )
+    "bench debug assertions": {
+        "Cargo.toml": "[profile.bench]\ndebug-assertions = true\n"
     },
-    "Nix package that runs its tests": {
-        "deploy/nixos/guest.nix": NIX_PACKAGE.replace("    doCheck = false;\n", "")
+    "custom profile debug assertions": {
+        "Cargo.toml": '[profile.dist]\ninherits = "release"\ndebug-assertions = true\n'
     },
-    "second Nix package that runs its tests": {
-        "deploy/nixos/guest.nix": NIX_PACKAGE
-        + NIX_PACKAGE.replace("doCheck = false;", "doCheck = true;")
+    "release package override": {
+        "Cargo.toml": "[profile.release.package.pos-local-erasure-loader]\n"
+        "debug-assertions = true\n"
+    },
+    "cargo config profile": {
+        ".cargo/config.toml": "[profile.release]\ndebug-assertions = true\n"
     },
 }
 
