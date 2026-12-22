@@ -86,7 +86,7 @@ mod tests {
     async fn helper_retirement_observes_the_held_pidfd() -> TestResult {
         use std::os::unix::process::ExitStatusExt as _;
 
-        let mut child = std::process::Command::new("sleep").arg("90").spawn()?;
+        let mut child = echoed_helper()?;
         let observed = async {
             let pid = NonZeroU32::new(child.id()).ok_or("the helper has no PID")?;
             let file = std::fs::File::open(format!("/proc/{pid}/exe"))?;
@@ -110,6 +110,26 @@ mod tests {
         // The pidfd still names the retired process, even after it was reaped.
         observed?.retire_helper()?;
         Ok(())
+    }
+
+    /// A child known to have completed `exec`: just after `spawn`, its `/proc/<pid>/exe` can
+    /// still name this test binary.
+    fn echoed_helper() -> TestResult<std::process::Child> {
+        use std::io::{Read as _, Write as _};
+        use std::process::Stdio;
+
+        let mut child = std::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let (stdin, stdout) = child
+            .stdin
+            .as_mut()
+            .zip(child.stdout.as_mut())
+            .ok_or("the helper's stdio was not piped")?;
+        stdin.write_all(b"\n")?;
+        stdout.read_exact(&mut [0])?;
+        Ok(child)
     }
 
     fn dead_helper() -> TestResult<MainProcess> {

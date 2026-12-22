@@ -913,18 +913,19 @@ pub(crate) async fn terminal_fixture_with_delayed_helper_exec(
 fn helper_process(
     delay_exec: bool,
 ) -> TestResult<(Sleeper, Option<std::process::ChildStdin>, std::fs::Metadata)> {
+    // Not read from `/proc/<pid>/exe`: just after `spawn` it can still name this test binary.
+    let executable = executable_path("sleep").ok_or("sleep is not on PATH")?;
+    let metadata = std::fs::metadata(&executable)?;
     if delay_exec {
-        let executable = executable_path("sleep").ok_or("sleep is not on PATH")?;
         let mut child = Command::new("sh")
             .args(["-c", "read -r _; exec \"$1\" 90", "terminal-helper"])
             .arg(&executable)
             .stdin(Stdio::piped())
             .spawn()?;
         let gate = child.stdin.take().ok_or("helper stdin was not piped")?;
-        Ok((Sleeper(child), Some(gate), std::fs::metadata(executable)?))
+        Ok((Sleeper(child), Some(gate), metadata))
     } else {
-        let helper = Sleeper(Command::new("sleep").arg("90").spawn()?);
-        let metadata = std::fs::metadata(format!("/proc/{}/exe", helper.0.id()))?;
+        let helper = Sleeper(Command::new(executable).arg("90").spawn()?);
         Ok((helper, None, metadata))
     }
 }
