@@ -149,6 +149,10 @@ impl MemberPortsV1 for MemberDouble {
         Err(GuardFailureV1::StalePin)
     }
 
+    async fn load_receipt(&mut self, _: u64) -> Result<(), GuardFailureV1> {
+        Ok(())
+    }
+
     async fn suffix_step(&mut self) -> Result<SuffixOutcomeV1, GuardFailureV1> {
         self.0.suffix.clone()
     }
@@ -457,48 +461,88 @@ fn holding_children() -> Store {
     }
 }
 
+fn stopped_incomplete(member: u8, cause: ConsentStopV1) -> MemberResultV1 {
+    MemberResultV1 {
+        failure: Some(cause.failure()),
+        ..closed_incomplete(member, Some(7))
+    }
+}
+
 #[tokio::test]
 async fn a_stop_keeps_the_fork_and_generation_a_member_holds() {
     let store = resumed_stop(holding_children(), ConsentStopV1::NotFound, 3).await;
-    let held = Some(Ulid::from(HELD));
-    let kept = MemberResultV1 {
+    let uncommitted = MemberResultV1 {
         failure: Some(ConsentStopV1::NotFound.failure()),
-        ..closed_incomplete(0, Some(7))
+        ..closed_failed(1, Some(Ulid::from(HELD)))
     };
-    assert_eq!(store.results.first(), Some(&kept));
-    assert_eq!(
-        summaries(&store).split_off(1),
-        [failed(1, held, "consent-invalid"), unstarted(2)]
-    );
+    let never_started = MemberResultV1 {
+        failure: Some(ConsentStopV1::Revoked.failure()),
+        ..closed_failed(2, None)
+    };
+    let kept = stopped_incomplete(0, ConsentStopV1::NotFound);
+    assert_eq!(store.results, [kept, uncommitted, never_started]);
+    assert!(store.results.iter().all(encodes));
     let expected = marker(MemberStateV1::Incomplete, Some("consent-invalid"));
     assert_eq!(store.markers, [expected]);
 }
 
-#[tokio::test]
-async fn a_rerun_ends_a_committed_member_without_running_it() {
-    let mut store = holding_children();
-    run(&mut store, 2).await;
-    assert_eq!(store.ran, [1]);
-    let conflict = MemberResultV1 {
-        failure: Some(FailureV1 {
-            code: "append-conflict".to_owned(),
-            retryable: true,
-        }),
-        ..closed_incomplete(0, Some(7))
-    };
-    assert_eq!(store.results.first(), Some(&conflict));
-    assert!(conflict.to_payload().is_ok());
+fn encodes(result: &MemberResultV1) -> bool {
+    result.to_payload().is_ok()
 }
 
 #[tokio::test]
-async fn a_committed_member_without_a_proven_tick_records_the_closed_failure() {
+async fn a_committed_member_is_resumed_and_an_uncommitted_one_runs() {
+    let mut store = holding_children();
+    assert_eq!(run(&mut store, 2).await.0, ClaimOutcomeV1::Marked);
+    assert_eq!(store.ran, [0, 1]);
+    let fresh = MemberResultV1 {
+        fork_generation: Some(1),
+        ..written_complete(1)
+    };
+    assert_eq!(store.results, [written_complete(0), fresh]);
+    assert_eq!(store.markers, [marker(MemberStateV1::Complete, None)]);
+}
+
+#[tokio::test]
+async fn a_revocation_during_a_resume_keeps_the_committed_generation() {
+    let mut store = holding_children();
+    store.scripts = BTreeMap::from([(0, revoked_after_commit())]);
+    run(&mut store, 2).await;
+    assert_eq!(store.ran, [0]);
+    let kept = stopped_incomplete(0, ConsentStopV1::Revoked);
+    let later = MemberResultV1 {
+        failure: Some(ConsentStopV1::Revoked.failure()),
+        ..closed_failed(1, Some(Ulid::from(HELD)))
+    };
+    assert_eq!(store.results, [kept, later]);
+    let expected = marker(MemberStateV1::Incomplete, Some("revoked"));
+    assert_eq!(store.markers, [expected]);
+}
+
+async fn unproven(stop: Option<ConsentStopV1>) {
     let mut store = Store {
         held: BTreeMap::from([(0, committed(None))]),
+        stops: VecDeque::from([Ok(stop)]),
         ..Store::default()
     };
-    run(&mut store, 1).await;
-    assert_eq!(store.results, [closed_incomplete(0, None)]);
-    assert!(closed_incomplete(0, None).to_payload().is_ok());
+    assert_eq!(run(&mut store, 1).await, (ClaimOutcomeV1::Unread, vec![]));
+    assert_eq!(store.ran, Vec::<u8>::new());
+    assert!(store.results.is_empty());
+    assert!(store.markers.is_empty());
+}
+
+#[tokio::test]
+async fn a_running_claim_writes_nothing_for_a_tick_it_cannot_prove() {
+    unproven(None).await;
+    unproven(Some(ConsentStopV1::Revoked)).await;
+}
+
+#[tokio::test]
+async fn members_that_ended_on_their_own_ignore_a_later_revocation() {
+    let ended = holding([written(0, "incompatible-profile"), written_complete(1)]);
+    let ended = resumed_stop(ended, ConsentStopV1::Revoked, 2).await;
+    assert!(ended.results.is_empty());
+    assert_eq!(ended.markers, [marker(MemberStateV1::Incomplete, None)]);
 }
 
 async fn corrupt_end(mut store: Store) -> Vec<TerminalMarkerV1> {

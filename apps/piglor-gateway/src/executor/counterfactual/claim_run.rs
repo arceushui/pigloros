@@ -5,7 +5,8 @@
 //! gets the marker only. A read or write that keeps being refused ends the run
 //! with no marker, so a later start resumes the claim from what the store holds:
 //! its written results, each open member's Fork Timeline and generation, and
-//! the two claimed consents.
+//! the two claimed consents. A committed generation is resumed, never admitted
+//! again.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -13,23 +14,19 @@ use std::future::Future;
 use ulid::Ulid;
 
 use super::{
-    member_run::{run_member, BackoffV1, MemberOutcomeV1, MemberPortsV1},
+    member_run::{resume_member, run_member, BackoffV1, MemberOutcomeV1, MemberPortsV1},
     records::{FailureV1, MemberResultV1, MemberStateV1, TerminalMarkerV1},
     run::{FailureAnswerV1, FailureCodeV1, StepFailureV1},
     worker::{
-        answer_failure, ensemble_state, failed_result, failure_code_text, incomplete_result,
-        next_step, terminal_marker, AttemptLedgerV1, ClaimEndV1, CommittedGenerationV1,
-        ConsentStopV1, NextStepV1,
+        ensemble_state, failed_result, failure_code_text, incomplete_result, next_step,
+        terminal_marker, AttemptLedgerV1, ClaimEndV1, CommittedGenerationV1, ConsentStopV1,
+        NextStepV1,
     },
 };
 
 const INTERNAL: FailureAnswerV1 = FailureAnswerV1::Code {
     code: FailureCodeV1::InternalSafeFailure,
     retryable: false,
-};
-const APPEND_CONFLICT: FailureAnswerV1 = FailureAnswerV1::Code {
-    code: FailureCodeV1::AppendConflict,
-    retryable: true,
 };
 const CLOSED_CODE: FailureCodeV1 = FailureCodeV1::TemporarilyUnavailable;
 
@@ -88,6 +85,10 @@ pub trait ClaimStorePortsV1: Send {
     ) -> impl Future<Output = Result<Vec<MemberResultV1>, WriteRefusalV1>> + Send;
 
     /// Check both claimed consents and answer how they stop the claim.
+    ///
+    /// The read runs under the held authority fence, from the pinned
+    /// authority. A pin that stays stale answers refused, so after the bound
+    /// the run ends unread with nothing written and a later start checks again.
     fn consent_stop(
         &mut self,
     ) -> impl Future<Output = Result<Option<ConsentStopV1>, WriteRefusalV1>> + Send;
@@ -333,9 +334,6 @@ fn closed_failure() -> FailureV1 {
 }
 
 /// The result of a member that ends on what the store holds of it.
-///
-/// A committed generation whose last Tick cannot be proven records the one
-/// failure that may omit the Tick.
 fn held_result(claim: Ulid, member: u8, held: HeldMemberV1, failure: FailureV1) -> MemberResultV1 {
     match held {
         HeldMemberV1::NoChild => failed_result(claim, member, None, failure),
@@ -345,14 +343,32 @@ fn held_result(claim: Ulid, member: u8, held: HeldMemberV1, failure: FailureV1) 
         HeldMemberV1::Committed {
             generation,
             committed_through_tick,
-        } => {
-            let failure = committed_through_tick.map_or_else(closed_failure, |_| failure);
-            MemberResultV1 {
-                committed_through_tick,
-                ..incomplete_result(claim, member, &generation, 0, None, failure)
-            }
-        }
+        } => MemberResultV1 {
+            committed_through_tick,
+            ..incomplete_result(claim, member, &generation, 0, None, failure)
+        },
     }
+}
+
+/// Refuse a committed generation whose last Tick cannot be proven.
+///
+/// Only the closed composition may record such a member.
+const fn prove_tick(held: &HeldMemberV1) -> Result<(), Halt> {
+    match held {
+        HeldMemberV1::Committed {
+            committed_through_tick: None,
+            ..
+        } => Err(Halt::Stop(ClaimOutcomeV1::Unread)),
+        _ => Ok(()),
+    }
+}
+
+fn carries_stop(result: &MemberResultV1) -> bool {
+    result.failure.as_ref().is_some_and(|failure| {
+        [ConsentStopV1::Revoked, ConsentStopV1::NotFound]
+            .into_iter()
+            .any(|cause| cause.failure().code == failure.code)
+    })
 }
 
 struct Claim<'a, P, B> {
@@ -393,22 +409,23 @@ impl<'a, P: ClaimStorePortsV1, B: BackoffV1> Claim<'a, P, B> {
             .collect()
     }
 
-    /// How the claim ends once every member has a result.
+    /// Whether a consent stop found on resume still applies to the claim.
     ///
-    /// A consent stop does not apply to a claim whose members all completed:
-    /// there was nothing left to stop.
+    /// It does not when every member had already ended on its own.
+    fn stop_applies(&self) -> bool {
+        !self.open_members().is_empty() || self.results.values().any(carries_stop)
+    }
+
     fn end(&self) -> ClaimEndV1 {
         let states: Vec<MemberStateV1> = self.results.values().map(|result| result.state).collect();
-        let state = ensemble_state(&states);
         let committed = self
             .results
             .values()
             .any(|result| result.fork_generation.is_some());
-        self.stop
-            .filter(|_| state != MemberStateV1::Complete)
-            .map_or(ClaimEndV1::Settled(state), |cause| {
-                ClaimEndV1::ConsentStopped { cause, committed }
-            })
+        self.stop.map_or_else(
+            || ClaimEndV1::Settled(ensemble_state(&states)),
+            |cause| ClaimEndV1::ConsentStopped { cause, committed },
+        )
     }
 
     async fn record(&mut self, result: MemberResultV1) -> Result<(), Halt> {
@@ -450,7 +467,8 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
         self.gate().await?;
         let written = persist!(self, Unread, self.ports.written_results())?;
         self.adopt(written)?;
-        self.stop = persist!(self, Unread, self.ports.consent_stop())?;
+        let stop = persist!(self, Unread, self.ports.consent_stop())?;
+        self.stop = stop.filter(|_| self.stop_applies());
         Ok(())
     }
 
@@ -476,28 +494,38 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
 
     async fn result_of(&mut self, member: u8) -> Result<MemberResultV1, Halt> {
         let held = persist!(self, Unread, self.ports.held_member(member))?;
-        match self.ending(&held) {
-            Some(failure) => Ok(held_result(self.id, member, held, failure)),
-            None => self.run_one(member).await,
+        prove_tick(&held)?;
+        match self.stop {
+            Some(cause) => Ok(self.stopped(member, held, cause)),
+            None => self.drive(member, held).await,
         }
     }
 
-    /// The failure ending a member that must not run.
-    ///
-    /// A stopped claim runs no member. A committed generation is never
-    /// admitted again.
-    fn ending(&self, held: &HeldMemberV1) -> Option<FailureV1> {
-        match (self.stop, held) {
-            (Some(_), HeldMemberV1::NoChild) => Some(ConsentStopV1::Revoked.failure()),
-            (Some(cause), _) => Some(cause.failure()),
-            (None, HeldMemberV1::Committed { .. }) => Some(answer_failure(APPEND_CONFLICT, false)),
-            (None, _) => None,
-        }
+    /// The result of a member a consent stop keeps from running.
+    fn stopped(&self, member: u8, held: HeldMemberV1, cause: ConsentStopV1) -> MemberResultV1 {
+        let failure = match held {
+            HeldMemberV1::NoChild => ConsentStopV1::Revoked.failure(),
+            _ => cause.failure(),
+        };
+        held_result(self.id, member, held, failure)
     }
 
-    async fn run_one(&mut self, member: u8) -> Result<MemberResultV1, Halt> {
+    async fn drive(&mut self, member: u8, held: HeldMemberV1) -> Result<MemberResultV1, Halt> {
         let mut ports = self.ports.member_ports(member);
-        let outcome = run_member(&mut ports, &mut *self.backoff, self.id, member).await;
+        let outcome = match held {
+            HeldMemberV1::Committed {
+                generation,
+                committed_through_tick: Some(tick),
+            } => {
+                let backoff = &mut *self.backoff;
+                resume_member(&mut ports, backoff, self.id, member, &generation, tick).await
+            }
+            _ => run_member(&mut ports, &mut *self.backoff, self.id, member).await,
+        };
+        self.absorb(outcome)
+    }
+
+    fn absorb(&mut self, outcome: MemberOutcomeV1) -> Result<MemberResultV1, Halt> {
         match outcome {
             MemberOutcomeV1::Ended(result) => Ok(result),
             MemberOutcomeV1::ConsentStopped { cause, result } => {
