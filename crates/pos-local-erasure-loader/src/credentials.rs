@@ -2,7 +2,7 @@ use std::{
     fs::File,
     io::Read,
     os::{fd::AsFd, unix::fs::MetadataExt as _},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use rustix::fs::{fgetxattr, fgetxattr_query, open, openat, Dir, Mode, OFlags};
@@ -160,10 +160,16 @@ impl CredentialDirectoryV1 {
     /// path and [`CredentialErrorV1::Invalid`] for anything but a directory
     /// owned by root with no default ACL and either mode 0500, for a root
     /// service, or mode 0550 and an access ACL naming the non-root service
-    /// alone.
+    /// alone. A path with a trailing or doubled separator, or a `.`
+    /// component, is [`CredentialErrorV1::Invalid`].
     pub fn open(directory: &Path, service_uid: u32) -> Result<Self, CredentialErrorV1> {
         if !directory.is_absolute() {
             return Err(CredentialErrorV1::Unavailable);
+        }
+        // A trailing separator or `.` would follow a symlinked final component
+        // despite `NOFOLLOW`.
+        if directory.components().collect::<PathBuf>().as_os_str() != directory.as_os_str() {
+            return Err(CredentialErrorV1::Invalid);
         }
         open(
             directory,
@@ -753,6 +759,29 @@ mod tests {
             directory_open_error(Errno::NOENT),
             CredentialErrorV1::Unavailable
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_that_would_follow_a_symlinked_directory_is_refused() -> TestResult {
+        let directory = directory(&[])?;
+        let real = directory.path().join("real");
+        fs::create_dir(&real)?;
+        chmod(&real, 0o700)?;
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&real, &link)?;
+        assert!(CredentialDirectoryV1::open(&real, uid()).is_ok());
+        for suffix in ["/", "/.", "//", "/./"] {
+            for target in [&link, &real] {
+                let mut path = target.clone().into_os_string();
+                path.push(suffix);
+                assert_eq!(
+                    CredentialDirectoryV1::open(Path::new(&path), uid()).err(),
+                    Some(CredentialErrorV1::Invalid),
+                    "{path:?}"
+                );
+            }
+        }
         Ok(())
     }
 

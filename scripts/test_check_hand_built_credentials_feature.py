@@ -28,7 +28,23 @@ name = "pos-gateway-conformance-adapter"
 test-support = ["pos-local-erasure-loader/hand-built-credentials"]
 """
 
+NIX_PACKAGE = """
+  a = rustPlatform.buildRustPackage {
+    cargoBuildFlags = [ "--package" "pos-sandboxd" "--bin" "pos-sandboxd" ];
+    buildFeatures = [ "test-support" ];
+    doCheck = false;
+  };
+"""
+
 ALLOWED = {
+    "release image build": {
+        "Dockerfile": "RUN cargo build --locked --release --bin piglor-gateway\n"
+    },
+    "another crate's test-support package": {"deploy/nixos/guest.nix": NIX_PACKAGE},
+    "unrelated --all flag": {"deploy/collect.sh": "systemctl list-units --all --plain\n"},
+    "renamed unrelated dependency": {
+        "Cargo.toml": '[dependencies]\nalias = { package = "pos-core", path = "x" }\n'
+    },
     "loader declaration": {"Cargo.toml": LOADER},
     "adapter test-support": {"Cargo.toml": ADAPTER},
     "dev dependency": {
@@ -54,6 +70,17 @@ REJECTED = {
     },
     "adapter dependency": {
         "Cargo.toml": '[dependencies]\npos-gateway-conformance-adapter = { path = "x" }\n'
+    },
+    "renamed adapter dependency": {
+        "Cargo.toml": "[dependencies]\n"
+        'fixture = { package = "pos-gateway-conformance-adapter", path = "x" }\n'
+    },
+    "renamed adapter workspace dependency": {
+        "Cargo.toml": "[workspace.dependencies]\n"
+        'fixture = { package = "pos-gateway-conformance-adapter", path = "x" }\n'
+    },
+    "adapter feature forwards test-support": {
+        "Cargo.toml": ADAPTER + 'fixtures = ["test-support"]\n'
     },
     "loader default": {
         "Cargo.toml": LOADER + 'default = ["hand-built-credentials"]\n'
@@ -83,6 +110,31 @@ REJECTED = {
     "deployment build": {"deploy/nixos/flake.nix": 'cargoExtraArgs = "--all-features";\n'},
     "deploy workflow": {
         ".github/workflows/deploy.yml": "run: cargo build --features x/hand-built-credentials\n"
+    },
+    "release build of every target": {
+        "Dockerfile": "RUN cargo build --release --all-targets\n"
+    },
+    "release build of the tests": {"Dockerfile": "RUN cargo build --release --tests\n"},
+    "one test target": {"Dockerfile": "RUN cargo build --release --test=store\n"},
+    "benchmarks": {"Dockerfile": "RUN cargo build --release --benches\n"},
+    "examples": {"deploy/build.sh": "cargo build --release --examples\n"},
+    "cargo test": {".github/workflows/deploy.yml": "run: cargo test --release\n"},
+    "cargo nextest": {"deploy/build.sh": "cargo +1.97.1 nextest run\n"},
+    "adapter test-support": {
+        "Dockerfile": "RUN cargo build -p pos-gateway-conformance-adapter "
+        "--features test-support\n"
+    },
+    "adapter Nix package": {
+        "deploy/nixos/guest.nix": NIX_PACKAGE.replace(
+            "pos-sandboxd", "pos-gateway-conformance-adapter"
+        )
+    },
+    "Nix package that runs its tests": {
+        "deploy/nixos/guest.nix": NIX_PACKAGE.replace("    doCheck = false;\n", "")
+    },
+    "second Nix package that runs its tests": {
+        "deploy/nixos/guest.nix": NIX_PACKAGE
+        + NIX_PACKAGE.replace("doCheck = false;", "doCheck = true;")
     },
 }
 
