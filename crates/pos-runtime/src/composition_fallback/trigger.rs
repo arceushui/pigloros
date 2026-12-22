@@ -200,9 +200,10 @@ impl FallbackTriggerCauseV1 {
     /// This checks nothing and proves nothing. A CTJ1 value shows only that its
     /// fields are well formed, anyone can construct one, and this cause can
     /// also be named directly or decoded from its code. Before calling, the
-    /// caller must read the record from the owner store and check that it
-    /// matches the current quarantine revision and is neither withdrawn nor
-    /// consumed. The parameter only makes the call site name the record it
+    /// caller must read the record from the owner store, which may admit it
+    /// only when its re-execution trap class equals the coordinate's, and check
+    /// that it matches the current quarantine revision and is neither withdrawn
+    /// nor consumed. The parameter only makes the call site name the record it
     /// relies on.
     #[must_use]
     pub const fn from_adjudicated_trap(_adjudication: &CommunityTrapAdjudicationV1) -> Self {

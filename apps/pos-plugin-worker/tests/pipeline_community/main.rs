@@ -257,22 +257,102 @@ fn pch1_the_pin_is_the_sha256_of_the_manifest() -> TestResult {
     Ok(())
 }
 
-/// A captured host error names its variant and every payload it carries.
-#[test]
-fn pch1_a_host_refusal_is_rendered_with_every_payload() {
+/// Every basis of the three host errors that carry one, with its rendering.
+const fn basis_renderings() -> [(
+    pos_runtime::community_plugin_host::CommunityPluginHostErrorV1,
+    &'static str,
+); 12] {
     use pos_runtime::community_plugin_host::{
-        AtomicCommitFailureV1 as Atomic, CommunityPluginHostErrorV1 as Host,
-        ComponentTrapClassV1 as Trap, TrustDenialBasisV1 as Denial,
+        BundleContentReasonV1 as Content, CommunityPluginHostErrorV1 as Host,
+        RevocationBasisV1 as Revocation, TrustDenialBasisV1 as Denial,
     };
 
-    for (host, rendering) in [
-        (Host::FuelExhausted, "FuelExhausted"),
+    [
+        (
+            Host::InvalidBundleContent {
+                reason: Content::BoundsExceeded,
+            },
+            "InvalidBundleContent basis=BoundsExceeded",
+        ),
+        (
+            Host::InvalidBundleContent {
+                reason: Content::UnsupportedFormat,
+            },
+            "InvalidBundleContent basis=UnsupportedFormat",
+        ),
+        (
+            Host::InvalidBundleContent {
+                reason: Content::Malformed,
+            },
+            "InvalidBundleContent basis=Malformed",
+        ),
+        (
+            Host::InvalidBundleContent {
+                reason: Content::ReferenceMismatch,
+            },
+            "InvalidBundleContent basis=ReferenceMismatch",
+        ),
         (
             Host::ArtifactTrustDenied {
                 basis: Denial::Expired,
             },
             "ArtifactTrustDenied basis=Expired",
         ),
+        (
+            Host::ArtifactTrustDenied {
+                basis: Denial::NotActive,
+            },
+            "ArtifactTrustDenied basis=NotActive",
+        ),
+        (
+            Host::ArtifactTrustDenied {
+                basis: Denial::Untrusted,
+            },
+            "ArtifactTrustDenied basis=Untrusted",
+        ),
+        (
+            Host::ArtifactTrustDenied {
+                basis: Denial::PolicyMismatch,
+            },
+            "ArtifactTrustDenied basis=PolicyMismatch",
+        ),
+        (
+            Host::ArtifactTrustDenied {
+                basis: Denial::TrustStateUnavailable,
+            },
+            "ArtifactTrustDenied basis=TrustStateUnavailable",
+        ),
+        (
+            Host::ArtifactRevoked {
+                basis: Revocation::PublisherKey,
+            },
+            "ArtifactRevoked basis=PublisherKey",
+        ),
+        (
+            Host::ArtifactRevoked {
+                basis: Revocation::Artifact,
+            },
+            "ArtifactRevoked basis=Artifact",
+        ),
+        (
+            Host::ArtifactRevoked {
+                basis: Revocation::OperatorDenial,
+            },
+            "ArtifactRevoked basis=OperatorDenial",
+        ),
+    ]
+}
+
+/// A captured host error names its variant and every payload it carries.
+#[test]
+fn pch1_a_host_refusal_is_rendered_with_every_payload() {
+    use pos_runtime::community_plugin_host::{
+        AtomicCommitFailureV1 as Atomic, CommunityPluginHostErrorV1 as Host,
+        ComponentTrapClassV1 as Trap,
+    };
+
+    for (host, rendering) in [
+        (Host::FuelExhausted, "FuelExhausted"),
         (
             Host::ComponentTrap {
                 class: Trap::Unreachable,
@@ -296,7 +376,10 @@ fn pch1_a_host_refusal_is_rendered_with_every_payload() {
             },
             "AtomicCommitFailed failure=Operational",
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(basis_renderings())
+    {
         assert_eq!(authority::host_rendering(host), rendering);
     }
 }

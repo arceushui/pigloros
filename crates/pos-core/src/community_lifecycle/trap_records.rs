@@ -68,7 +68,8 @@ impl CommunityTrapAdjudicationV1 {
     ///
     /// # Errors
     /// Returns `InvalidBinding` for a zero digest, a bad store identifier or a
-    /// zero sequence; `BoundsExceeded` for an out-of-range second or horizon.
+    /// zero sequence; `BoundsExceeded` for an over-long store identifier or an
+    /// out-of-range second or horizon.
     pub fn new(input: CommunityTrapAdjudicationInputV1) -> Result<Self> {
         require_digests(&[
             input.invocation_failure_digest,
@@ -373,8 +374,9 @@ impl TrapCaptureExportV1 {
     /// Check the links and the destination label.
     ///
     /// # Errors
-    /// Returns `InvalidBinding` for a zero digest, or a label that is empty,
-    /// longer than 128 bytes or holds a control character.
+    /// Returns `InvalidBinding` for a zero digest, or a label that is empty or
+    /// holds a control character; `BoundsExceeded` for a label longer than 128
+    /// bytes.
     pub fn new(input: TrapCaptureExportInputV1) -> Result<Self> {
         require_digests(&[
             input.coordinate_commitment,
@@ -383,8 +385,8 @@ impl TrapCaptureExportV1 {
         ])?;
         let label = input.destination_label.as_str();
         let control = |c| matches!(c, '\0'..='\u{1f}' | '\u{80}'..='\u{9f}');
-        if label.is_empty() || label.len() > MAX_DESTINATION_LABEL_BYTES || label.contains(control)
-        {
+        require_length(label, MAX_DESTINATION_LABEL_BYTES)?;
+        if label.is_empty() || label.contains(control) {
             return Err(Error::InvalidBinding);
         }
         Ok(Self(input))
@@ -460,11 +462,13 @@ impl TrapPublicationPinV1 {
     ///
     /// # Errors
     /// Returns `InvalidBinding` for a bad store identifier, zero sequence or
-    /// digest, or a time that is not an exact UTC calendar second.
+    /// digest, or a time that is not an exact UTC calendar second;
+    /// `BoundsExceeded` for an over-long identifier or time.
     pub fn new(input: TrapPublicationPinInputV1) -> Result<Self> {
         require_store_id(&input.publication_store_id)?;
         require_sequence(input.sequence)?;
         require_digests(&[input.checkpoint_digest])?;
+        require_length(&input.checkpoint_issued_at, ISSUED_AT_BYTES)?;
         if !is_utc_second(&input.checkpoint_issued_at) {
             return Err(Error::InvalidBinding);
         }
@@ -539,7 +543,7 @@ impl CheckpointHighWaterV1 {
     ///
     /// # Errors
     /// Returns `InvalidBinding` for a bad store identifier or a zero sequence
-    /// or digest.
+    /// or digest; `BoundsExceeded` for an over-long identifier.
     pub fn new(input: CheckpointHighWaterInputV1) -> Result<Self> {
         require_store_id(&input.publication_store_id)?;
         require_sequence(input.sequence)?;
@@ -617,12 +621,21 @@ const fn require_sequence(sequence: u64) -> Result<()> {
     }
 }
 
+/// Over-long text is the same error whether it is built or decoded.
+const fn require_length(text: &str, maximum: usize) -> Result<()> {
+    if text.len() > maximum {
+        Err(Error::BoundsExceeded)
+    } else {
+        Ok(())
+    }
+}
+
 /// The publication store identifier rule: 1 to 128 bytes of `[a-z0-9._/-]`,
 /// starting with a letter or digit.
 fn require_store_id(id: &str) -> Result<()> {
     let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    if id.len() <= MAX_STORE_ID_BYTES
-        && id.bytes().next().is_some_and(plain)
+    require_length(id, MAX_STORE_ID_BYTES)?;
+    if id.bytes().next().is_some_and(plain)
         && id
             .bytes()
             .all(|byte| plain(byte) || b"._/-".contains(&byte))

@@ -78,10 +78,7 @@ fn heads(encoded: &[u8]) -> Vec<(usize, u8, u8, usize)> {
 /// Every head written one width longer than preferred is refused.
 fn assert_preferred_heads<T>(golden: &[u8], decode: impl Fn(&[u8]) -> Result<T, Error>) {
     for (at, major, argument, length) in heads(golden) {
-        // Major type 7 is the null simple value, which has no argument.
-        if major == 7 {
-            continue;
-        }
+        // Major type 7 is null, whose long form is `0xf8 0x16`.
         let wider = if length == 1 {
             vec![(major << 5) | 0x18, argument]
         } else {
@@ -89,7 +86,8 @@ fn assert_preferred_heads<T>(golden: &[u8], decode: impl Fn(&[u8]) -> Result<T, 
         };
         let mut changed = golden.to_vec();
         changed.splice(at..at + length, wider);
-        assert!(decode(&changed).is_err(), "head at {at}");
+        let refused = decode(&changed).err();
+        assert_eq!(refused, Some(Error::InvalidEncoding), "head at {at}");
     }
 }
 
@@ -401,9 +399,8 @@ fn adjudication_input() -> AdjudicationInput {
     }
 }
 
-#[test]
-fn ctj1_has_one_exact_strict_encoding() -> TestResult {
-    let golden = record(
+fn adjudication_record(store_id: &str, second: u64, horizon: u64) -> Fallible<Vec<u8>> {
+    record(
         b"CTJ1",
         vec![
             digest_value(1),
@@ -412,17 +409,22 @@ fn ctj1_has_one_exact_strict_encoding() -> TestResult {
             digest_value(4),
             digest_value(5),
             digest_value(6),
-            text("owner"),
+            text(store_id),
             digest_value(7),
             uint(8),
             digest_value(9),
             uint(4),
             digest_value(10),
             digest_value(11),
-            uint(12),
-            uint(13),
+            uint(second),
+            uint(horizon),
         ],
-    )?;
+    )
+}
+
+#[test]
+fn ctj1_has_one_exact_strict_encoding() -> TestResult {
+    let golden = adjudication_record("owner", 12, 13)?;
     let adjudication = Adjudication::new(adjudication_input())?;
     assert_eq!(*adjudication.to_canonical_cbor(), golden);
     assert_eq!(adjudication.digest(), domain_hash("CTJ1", &golden));
@@ -654,17 +656,11 @@ fn tre1_bounds_its_label_and_requires_its_links() -> TestResult {
     with_label(&"a".repeat(128))?;
     with_label("\u{7f}\u{a0}")?;
     with_label("a ")?;
-    for label in [
-        "",
-        "a\n",
-        "a\0",
-        "a\u{1f}",
-        "a\u{80}",
-        "a\u{9f}",
-        &"a".repeat(129),
-    ] {
+    for label in ["", "a\n", "a\0", "a\u{1f}", "a\u{80}", "a\u{9f}"] {
         assert_eq!(with_label(label).err(), Some(Error::InvalidBinding));
     }
+    let long = with_label(&"a".repeat(129)).err();
+    assert_eq!(long, Some(Error::BoundsExceeded));
     let zeroed: [Change; 3] = [
         |input| input.coordinate_commitment = Hash::zero(),
         |input| input.trn1_digest = Hash::zero(),
@@ -723,20 +719,12 @@ fn store_identifiers_follow_the_governance_rule() -> TestResult {
         with_id(id)?;
     }
     for id in [
-        "",
-        "A",
-        "-a",
-        ".a",
-        "_a",
-        "/a",
-        "a b",
-        "aB",
-        "a:",
-        "a\u{e9}",
-        &"a".repeat(129),
+        "", "A", "-a", ".a", "_a", "/a", "a b", "aB", "a:", "a\u{e9}",
     ] {
         assert_eq!(with_id(id).err(), Some(Error::InvalidBinding), "{id:?}");
     }
+    let long = with_id(&"a".repeat(129)).err();
+    assert_eq!(long, Some(Error::BoundsExceeded));
     let mut input = high_water_input();
     input.sequence = 0;
     assert_eq!(HighWater::new(input).err(), Some(Error::InvalidBinding));
@@ -771,7 +759,6 @@ fn a_pin_time_is_an_exact_utc_second() -> TestResult {
         "2026-12/22T23:59:59Z",
         "2026-12-22T23.59:59Z",
         "2026-12-22T23:59.59Z",
-        "2026-12-22T23:59:59Z0",
         "+026-12-22T23:59:59Z",
         "2026-12-22T23:59:5aZ",
         "2023-02-29T00:00:00Z",
@@ -786,6 +773,8 @@ fn a_pin_time_is_an_exact_utc_second() -> TestResult {
     ] {
         assert_eq!(with_time(time).err(), Some(Error::InvalidBinding), "{time}");
     }
+    let long = with_time("2026-12-22T23:59:59Z0").err();
+    assert_eq!(long, Some(Error::BoundsExceeded));
     let mut input = pin_input();
     input.sequence = 0;
     assert_eq!(Pin::new(input).err(), Some(Error::InvalidBinding));
@@ -814,7 +803,10 @@ fn ctj1_times_stop_at_the_signed_maximum() -> TestResult {
         assert_eq!(decoded.as_input().evidence_not_after_micros, horizon);
     }
     for (second, horizon) in [(MAXIMUM + 1, 1), (0, MAXIMUM + 1), (0, 0)] {
-        assert_eq!(at(second, horizon).err(), Some(Error::BoundsExceeded));
+        let bounds = Some(Error::BoundsExceeded);
+        assert_eq!(at(second, horizon).err(), bounds);
+        let encoded = adjudication_record("owner", second, horizon)?;
+        assert_eq!(Adjudication::from_canonical_cbor(&encoded).err(), bounds);
     }
     Ok(())
 }
@@ -842,8 +834,9 @@ fn twm1_decodes_no_partly_null_form() -> TestResult {
                 ],
             )?;
             let admitted = present == if basis == 1 { 0 } else { 7 };
-            let decoded = Marker::from_canonical_cbor(&encoded);
-            assert_eq!(decoded.is_ok(), admitted, "{basis} {present}");
+            let expected = (!admitted).then_some(Error::InvalidEncoding);
+            let refused = Marker::from_canonical_cbor(&encoded).err();
+            assert_eq!(refused, expected, "{basis} {present}");
         }
     }
     Ok(())
@@ -886,5 +879,37 @@ fn over_long_texts_are_refused_when_decoding() -> TestResult {
     )?;
     let refused = Pin::from_canonical_cbor(&long_time).err();
     assert_eq!(refused, Some(Error::BoundsExceeded));
+    Ok(())
+}
+
+#[test]
+fn every_record_with_a_store_identifier_applies_its_rule() -> TestResult {
+    let long = "a".repeat(129);
+    for (id, expected) in [
+        ("A", Error::InvalidBinding),
+        (long.as_str(), Error::BoundsExceeded),
+    ] {
+        let mut adjudication = adjudication_input();
+        adjudication.publication_store_id = id.to_owned();
+        assert_eq!(Adjudication::new(adjudication).err(), Some(expected));
+        let mut pin = pin_input();
+        pin.publication_store_id = id.to_owned();
+        assert_eq!(Pin::new(pin).err(), Some(expected));
+
+        let encoded = adjudication_record(id, 12, 13)?;
+        let refused = Adjudication::from_canonical_cbor(&encoded).err();
+        assert_eq!(refused, Some(expected));
+        let encoded = record(
+            b"TPN1",
+            vec![
+                text(id),
+                digest_value(4),
+                uint(7),
+                digest_value(5),
+                text("2026-12-22T23:59:59Z"),
+            ],
+        )?;
+        assert_eq!(Pin::from_canonical_cbor(&encoded).err(), Some(expected));
+    }
     Ok(())
 }

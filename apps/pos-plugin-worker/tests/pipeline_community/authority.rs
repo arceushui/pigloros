@@ -157,29 +157,40 @@ pub fn pass_refusal(result: &PassResultV1) -> String {
 /// so a change of the Rust type does not change conformance data.
 #[must_use]
 pub fn host_rendering(host: CommunityPluginHostErrorV1) -> String {
-    let mut rendering = host.name().to_owned();
-    if let Some(basis) = host.basis_name() {
-        rendering.push_str(" basis=");
-        rendering.push_str(basis);
-    }
-    if let CommunityPluginHostErrorV1::ComponentTrap { class } = host {
-        rendering.push_str(" class=");
-        rendering.push_str(class.name());
-    }
-    if let CommunityPluginHostErrorV1::MissingFeature { index }
-    | CommunityPluginHostErrorV1::CapabilityDenied { index } = host
-    {
-        rendering.push_str(" index=");
-        rendering.push_str(&index.to_string());
-    }
-    if let CommunityPluginHostErrorV1::AtomicCommitFailed { failure } = host {
-        rendering.push_str(" failure=");
-        rendering.push_str(match failure {
-            AtomicCommitFailureV1::DeterministicTypedResult => "DeterministicTypedResult",
-            AtomicCommitFailureV1::Operational => "Operational",
-        });
-    }
-    rendering
+    use CommunityPluginHostErrorV1 as Host;
+
+    let detail = match host {
+        Host::InvalidBundleContent { .. }
+        | Host::ArtifactTrustDenied { .. }
+        | Host::ArtifactRevoked { .. } => host
+            .basis_name()
+            .map_or_else(String::new, |basis| format!(" basis={basis}")),
+        Host::ComponentTrap { class } => format!(" class={}", class.name()),
+        Host::MissingFeature { index } | Host::CapabilityDenied { index } => {
+            format!(" index={index}")
+        }
+        Host::AtomicCommitFailed { failure } => match failure {
+            AtomicCommitFailureV1::DeterministicTypedResult => {
+                " failure=DeterministicTypedResult".to_owned()
+            }
+            AtomicCommitFailureV1::Operational => " failure=Operational".to_owned(),
+        },
+        Host::InvalidManifest
+        | Host::IncompatibleAbi
+        | Host::InvalidInvocation
+        | Host::InvalidGuestOutput
+        | Host::UnsupportedSchema
+        | Host::StateMigrationFailed
+        | Host::GuestDeclaredFailure
+        | Host::WorkerCrashed
+        | Host::FuelExhausted
+        | Host::MemoryLimitExceeded
+        | Host::HostCallLimitExceeded
+        | Host::OutputLimitExceeded
+        | Host::DeterministicDeadlineExceeded
+        | Host::OperationalWatchdogStop => String::new(),
+    };
+    format!("{}{detail}", host.name())
 }
 
 /// The typed refusal of a registration `claim`, or `accepted`.
