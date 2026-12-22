@@ -40,17 +40,19 @@ these steps, each of which may fail:
 
 ## 2 What a failure leaves committed
 
-- **Admission is one write.** Admission makes exactly one store call, which
+- **Admission is one write.** Admission makes exactly one store write, which
   commits `RCF1`, `SIV1`, one generation increment, the invalid-artifact
   index, the eviction set and the first Tick as one transaction. Every
-  rejection before that call commits nothing. The store rechecks the Fork
+  rejection before that write commits nothing. The store rechecks the Fork
   head, plan digest, dependency-graph digest, prior generation and the trust,
   revocation and erasure epochs inside the transaction; a mismatch is
   `InvalidationConflict` and commits nothing.
 - **Each later Tick is one write.** A later Tick's Events, its checkpoint
   Event (the Tick's `RCP1`) and its dependency record are appended as one
   atomic batch. A Tick that fails to stage, is stale or whose append the store
-  rejects commits nothing. Ticks committed before it stay committed.
+  rejects commits nothing. Ticks committed before it stay committed. The
+  first Tick, committed by admission, has no checkpoint Event; its `RCP1` is
+  re-derived from its committed Events on every call.
 - **Unknown outcomes are resolved by reading, never by guessing.**
   - At admission, an `OutcomeUnknown` commit is resolved by the store's
     recovery read of the generation receipt: this command's receipt is
@@ -64,9 +66,9 @@ these steps, each of which may fail:
     fails as `AtomicCommitFailed`. Otherwise the Tick may have committed: the
     call returns `TickOutcomeUnknown` and seals no `CFR1`.
 - **A later call recovers from the Event Store alone.** Recovery walks the
-  committed Ticks after the `SIV1` commit coordinate, verifies each Tick's
-  chained state against its committed `RCP1`, and resumes after the last
-  checkpoint. A retry that succeeds produces the same checkpoints and result
+  committed Ticks after the `SIV1` commit coordinate, re-derives the first
+  Tick's `RCP1`, verifies each later Tick's chained state against its
+  committed `RCP1`, and resumes after the last checkpoint. A retry that succeeds produces the same checkpoints and result
   as an uninterrupted run. A committed range that does not match the
   generation is `RecoveryMismatch`.
 
@@ -80,14 +82,19 @@ Tick, so the suffix stays explicitly incomplete. The failure is reported as a
 | Tick failure | `CFR1` terminal code |
 |---|---|
 | `InvalidationConflict` (stale Tick basis: newer generation, moved Fork head or changed published fact) | `InvalidationConflict` |
-| `AtomicCommitFailed` (the store rejected or failed the append, or its unknown outcome is proven uncommitted) | `AtomicCommitFailed` |
-| `DependencyGraphIncomplete` (under the `Reject` policy a staged step node declares no input) | `DependencyGraphIncomplete` |
+| `AtomicCommitFailed` (the store rejected or failed the append for a reason other than a stale mode binding, or its unknown outcome is proven uncommitted) | `AtomicCommitFailed` |
+| `DependencyGraphIncomplete` (under the `Reject` policy a step node of a steps-form Tick declares no input) | `DependencyGraphIncomplete` |
 | `PluginFailure` (the stager failed) | `PluginFailure` |
 | `StagedTickRejected` (empty, malformed or oversized staged batch) | `PluginFailure` |
 | `ReservedEventType` (a staged draft uses the checkpoint Event type) | `PluginFailure` |
 | `DependencyDeclarationRejected` | `PluginFailure` |
 | `DriverDeclarationRejected` | `PluginFailure` |
-| `FrontierBindingMismatch` (an Intervention no declared node consumes) | `PluginFailure` |
+| `FrontierBindingMismatch` (a steps-form Tick records an Intervention no declared node consumes) | `PluginFailure` |
+
+**Stale mode binding.** A later-Tick append that the store refuses because
+its mode binding is stale is not a Tick failure. The call seals no `CFR1`,
+commits nothing of that Tick, and the member step answers `StaleStop`
+(section 6).
 
 The failing coordinate is the first uncommitted Tick at scheduler position
 `0`, without an artifact digest, except for `DependencyGraphIncomplete`, which
@@ -105,9 +112,9 @@ stops without a sealed result (section 4).
 ## 4 Call errors: no sealed result
 
 A suffix call that returns a `CounterfactualSuffixErrorV1` seals no `CFR1`.
-`TickOutcomeUnknown`, `CommittedHeadMismatch`, `ClassifiedProvenance` and a
-`Store` fault while a later Tick is staged may follow Ticks the same call
-already committed; those Ticks stay committed and the next call recovers
+`TickOutcomeUnknown`, `CommittedHeadMismatch`, `ClassifiedProvenance`, a stale
+mode binding on a later-Tick append and a `Store` fault while a later Tick is
+staged may follow Ticks the same call already committed; those Ticks stay committed and the next call recovers
 them. Every other suffix error is detected before any Tick is staged and
 commits nothing:
 
@@ -124,18 +131,22 @@ commits nothing:
 An admission error (`CounterfactualAdmissionErrorV1`) commits nothing, except
 `CommitOutcomeUnknown`, whose outcome is open until the recovery read
 answers. Admission checks run in a fixed order and return the first failure:
-plan, append authority, Intervention authority and consent, execution profile
-and trust policy, Scenario Room, Plugin composition, frozen artifacts, replay
-claim, Fork basis and parent cut, plan digest and epochs, dependency graph and
-frontier, invalidation, first-Tick staging, and then the one commit.
+plan, Intervention authority and consent, execution profile and trust policy,
+Scenario Room, Plugin composition, frozen artifacts, replay claim, Fork basis
+and parent cut, plan digest and epochs, dependency graph and frontier,
+invalidation, first-Tick staging, and then the one commit. The Fork's append
+authority is not a check: it selects whether that commit goes through the
+generic or the classified store seam, and a member's Fork is always generic.
 
 ## 5 Unknown dependency edges
 
 The plan's `unknown_edge_policy` decides how an unresolvable dependency edge
 is handled:
 
-- **`Reject`**: a staged step node that declares no input refuses the Tick
-  as `DependencyGraphIncomplete`, at admission and in every later Tick. The
+- **`Reject`**: in a steps-form Tick, a step node that declares no input
+  refuses the Tick as `DependencyGraphIncomplete`, at admission and in every
+  later Tick. At admission, a required direct dependency edge missing from the
+  dependency graph is also `DependencyGraphIncomplete`. The
   global frontier must lie between the plan's first Tick and the earliest
   Intervention's effective Tick; otherwise admission is `FrontierOutOfRange`.
 - **`FullSuffixFromCut`**: the global frontier must be the plan's first Tick
@@ -165,18 +176,39 @@ An answer is a closed failure code with a `retryable` flag, or
 Timeline or parent is erased and `internal-safe-failure` otherwise. Every
 code below is non-retryable unless marked retryable.
 
-**Store and read errors.**
+**Store errors** (`CounterfactualStoreErrorV1`, from the engine or from the
+member step's own store calls).
 
 | Error | Step answer |
 |---|---|
-| store `StorageFailure` or `OutcomeUnknown` | `Retry`, then `TemporarilyUnavailable` (retryable) |
-| store `ModeBindingStale`, core `ModeBindingStale` | `StaleStop` |
-| store `ForkNotFound`, core `TimelineNotFound` | `Terminal(InputDeletedIfErased)` |
-| core `ErasureAccessFrozen` | `Terminal(InputDeleted)` |
-| core `Storage`, `StorageOutcomeUnknown`, `ErasureContainmentUnavailable` | `Retry`, then `TemporarilyUnavailable` (retryable) |
-| core read-bound errors (`PayloadTooLarge`, `EventMetadataTooLarge`, `ReadBytesTooLarge`, `ReadTimeTooLarge`, `ForkDepthTooLarge`) | `Terminal(CounterfactualIncomplete)` |
-| any other store or core error | `Terminal(InternalSafeFailure)` |
+| `StorageFailure` or `OutcomeUnknown` | `Retry`, then `TemporarilyUnavailable` (retryable) |
+| `ModeBindingStale` | `StaleStop` |
+| `ForkNotFound` | `Terminal(InputDeletedIfErased)` |
+| any other store error | `Terminal(InternalSafeFailure)` |
 | a sealed `CFR1` that does not decode | `Terminal(InternalSafeFailure)` |
+
+**Core read errors that reach the member step directly.** Only the member
+step's own reads return a `CoreError` to it: the Fork ancestry read and the
+parent-prefix read, made each time the step builds its stager (dry run,
+admission and every suffix step).
+
+| Error | Step answer |
+|---|---|
+| `ModeBindingStale` | `StaleStop` |
+| `TimelineNotFound` | `Terminal(InputDeletedIfErased)` |
+| `ErasureAccessFrozen` | `Terminal(InputDeleted)` |
+| `Storage`, `StorageOutcomeUnknown`, `ErasureContainmentUnavailable` | `Retry`, then `TemporarilyUnavailable` (retryable) |
+| read-bound errors (`PayloadTooLarge`, `EventMetadataTooLarge`, `ReadBytesTooLarge`, `ReadTimeTooLarge`, `ForkDepthTooLarge`) | `Terminal(CounterfactualIncomplete)` |
+| any other core error | `Terminal(InternalSafeFailure)` |
+
+A parent-prefix read that returns fewer Events than the plan's parent cut
+`Seq` ends `Terminal(CounterfactualIncomplete)`.
+
+The engine's own Event and dependency reads (recovery pages, the Fork's
+parent cut, and the stored rows read while a Tick is staged) turn every
+`CoreError` into store `StorageFailure`, so they answer `Retry`, then
+`TemporarilyUnavailable` (retryable), whatever the core error was. A single
+Event larger than one recovery page is such a failed read.
 
 **Invalidation conflicts** (`conflict_answer`): `ErasureEpoch` is
 `InputDeleted`; `TrustEpoch` is `IncompatibleProfile`;
@@ -215,6 +247,7 @@ landed (`Store(StorageFailure)`) with `Restart`, then
 | `InvalidationConflict` | `Terminal`, the conflict's answer |
 | `Store` | as the store error above |
 | `TickOutcomeUnknown` | `Retry`, then `TemporarilyUnavailable` (retryable) |
+| a stale mode binding on a later-Tick append | `StaleStop` |
 | any other suffix error | `Terminal(InternalSafeFailure)` |
 
 **Tick failures of a sealed `Failed` result.**
@@ -231,6 +264,15 @@ landed (`Store(StorageFailure)`) with `Restart`, then
 the Tick it declared. The recorded-graph check maps a store error of its reads
 as above, and ends `CounterfactualIncomplete` for any other error of the
 recorded read or when the recorded digest differs from the published one.
+
+**Consent.** The Drivers of a member stage drafts through the Fork's consent
+gate (`ForkConsentGateV1`). It permits a draft only for an entity in its
+permitted set, and refuses every draft once the worker records that either
+claimed consent no longer stands. A refused draft fails the Drivers' step, so
+the stager fails: in the dry run or at admission this is the admission error
+`PluginFailure`, and in a later Tick it is the Tick failure `PluginFailure`
+with a sealed `Failed` result. Both answer
+`Terminal(CounterfactualIncomplete)`.
 
 ## 7 How a member's end is recorded
 
@@ -254,6 +296,13 @@ no code.
 
 ## 8 What this document does not fix
 
-- The worker's retry bound and backoff durations.
+- The worker's retry bound, how attempts are counted against it, and backoff
+  durations.
+- Stops decided by the worker around the member step rather than by the
+  engine or the member step, for example: failures to lend the store or create
+  the Fork, a restart when the revocation epoch moved, an append conflict on
+  the first generation, the profile and plan check before the Fork is
+  created, the consent codes a claim ends with when consent is revoked or
+  invalid, and a claim that ends `input-deleted` or as corrupt.
 - The wire spelling of each failure code. Section 6 names the codes by their
   `FailureCodeV1` variants.
