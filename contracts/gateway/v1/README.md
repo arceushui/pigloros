@@ -431,9 +431,9 @@ Decision Preview.
   `reissue_content_mode` (`recorded`, the default, or `fresh`) and `min_complete` (1 to
   `replicates`, which is its default). An absent `replicates` is the room's declared replicate
   count, or 1 while the room revision has none. It also lists `measures`, 0 to 16
-  (`ensemble_measures`) `{projection, field}` pairs: `projection` is named as the `owner` of a
-  `getProjection` entry names it, and `field` is a member of that entry's `value`, read as an
-  integer in micro-units at each member's horizon Tick. Members are ordered by condition, then
+  (`ensemble_measures`) `{projection, entity_id, field}` triples: `projection` is named as the `owner` of a
+  `getProjection` entry names it, `entity_id` is that entry's entity, and `field` is a member of
+  its `value`, read as an integer in micro-units at each member's horizon Tick. Members are ordered by condition, then
   replicate index, with `ordinal` contiguous from 0. Admission refuses each of these as
   `422 admission-rejected`: fewer than 2 or more than 16 members; no `adversarial` condition
   (a declared label with no engine semantics); two conditions without Interventions; a control
@@ -458,9 +458,11 @@ Decision Preview.
   recorded Fork or ensemble is replayable exactly from its records; it is not recomputable by
   another party, and deterministic claims do not apply to it.
 - **Result.** `getEnsembleResult` answers the ensemble's result: per member its claim, final
-  state and reached Tick, per condition and measure an integer distribution and the paired
+  state and reached Tick, per condition and measure (`projection`, `entity_id`, `field`) an integer distribution and the paired
   differences from the control, and the control's replicate 0 check. Members that are not
-  `complete` are listed and excluded from the statistics. It reads in the order of the other
+  `complete` are listed and excluded from the statistics. Statistics labelled strict use only
+  strict-claim members; the recorded control's replicate 0 of a strict ensemble contributes its
+  paired difference under the recorded label only. It reads in the order of the other
   reads; an ensemble with no result yet is `404`.
 - **Admission.** The request records its claim and answers `202`; a worker creates each Fork
   Timeline and recomputes the suffix afterwards. The order is the Decision Preview's: decode

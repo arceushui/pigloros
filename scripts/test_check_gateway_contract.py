@@ -81,6 +81,19 @@ def document_node(document: dict, name: str, path: tuple[str, ...]) -> dict:
     return node
 
 
+def measured_quantity() -> dict:
+    value = {"count": 1, "minimum_micro": 1, "maximum_micro": 1, "sum_micro": 1, "quantiles": []}
+    return {
+        "projection": "world",
+        "entity_id": checker.SAMPLE_ULID,
+        "field": "pos_x",
+        "status": "computed",
+        "distribution": value,
+        "paired_differences": [],
+        "served_model_distributions": [],
+    }
+
+
 def example(name: str) -> dict:
     loaded = checker.load(checker.EXAMPLES / f"{name}.json")
     if not isinstance(loaded, dict):
@@ -861,15 +874,68 @@ class CheckGatewayContractTest(unittest.TestCase):
         body["forks"][0]["replicate_index"] = 1
         self.assertTrue(subject.schema_errors(body, schema))
 
+    def result_errors(self, body: dict) -> list[str]:
+        return contract().schema_errors(body, {"$ref": "#/components/schemas/EnsembleResult"})
+
     def test_a_condition_short_of_members_reports_no_statistics(self) -> None:
-        subject = contract()
-        schema = {"$ref": "#/components/schemas/EnsembleResult"}
         body = example("draft-ensemble-result")["response"]["body"]
-        quantity = body["conditions"][0]["quantities"][0]
+        quantity = measured_quantity()
+        body["conditions"][0]["quantities"] = [quantity]
+        self.assertEqual(self.result_errors(body), [])
         quantity["status"] = "insufficient-members"
-        self.assertTrue(subject.schema_errors(body, schema))
+        self.assertTrue(self.result_errors(body))
         quantity["distribution"] = None
-        self.assertEqual(subject.schema_errors(body, schema), [])
+        self.assertEqual(self.result_errors(body), [])
+
+    def test_a_measured_quantity_names_its_entity(self) -> None:
+        body = example("draft-ensemble-result")["response"]["body"]
+        quantity = measured_quantity()
+        del quantity["entity_id"]
+        body["conditions"][0]["quantities"] = [quantity]
+        self.assertTrue(self.result_errors(body))
+
+    def test_a_sum_of_sixteen_maximal_values_is_a_safe_integer(self) -> None:
+        schema = DOCUMENT["components"]["schemas"]["EnsembleDistribution"]["properties"]
+        self.assertLessEqual(
+            16 * schema["maximum_micro"]["maximum"], schema["sum_micro"]["maximum"]
+        )
+        self.assertLessEqual(schema["sum_micro"]["maximum"], 2**53 - 1)
+
+    def test_people_withheld_follows_people_after_cut(self) -> None:
+        body = example("draft-ensemble-result")["response"]["body"]
+        body["people_after_cut"] = "held-fixed"
+        self.assertTrue(self.result_errors(body))
+        body["people_withheld"] = {"count": 1, "from_tick": 4}
+        self.assertEqual(self.result_errors(body), [])
+        body["people_after_cut"] = "absent"
+        self.assertTrue(self.result_errors(body))
+
+    def test_a_result_member_state_matches_its_digest_and_failure(self) -> None:
+        failure = {"code": "counterfactual-incomplete", "retryable": False}
+        stopped = {"state": "incomplete", "result_digest": None, "failure": failure}
+        for change in (
+            {"result_digest": None},
+            {"failure": failure},
+            {**stopped, "failure": None},
+            {**stopped, "result_digest": "0" * 64},
+        ):
+            with self.subTest(change=change):
+                body = example("draft-ensemble-result")["response"]["body"]
+                body["members"][0].update(change)
+                self.assertTrue(self.result_errors(body))
+        body = example("draft-ensemble-result")["response"]["body"]
+        body["members"][0].update(stopped)
+        self.assertEqual(self.result_errors(body), [])
+
+    def test_a_first_non_hit_may_have_no_section(self) -> None:
+        body = example("draft-ensemble-result")["response"]["body"]
+        body["control_check"] = {
+            "through_tick": 4,
+            "outcomes": [],
+            "first_non_hit": {"slot": "slot", "section": None},
+            "tainted_residents": 0,
+        }
+        self.assertEqual(self.result_errors(body), [])
 
     def test_an_exported_export_names_its_repro_manifest(self) -> None:
         subject = contract()

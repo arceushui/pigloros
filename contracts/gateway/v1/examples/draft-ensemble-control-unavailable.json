@@ -57,6 +57,7 @@
       "measures": [
         {
           "projection": "world",
+          "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
           "field": "pos_x"
         }
       ]

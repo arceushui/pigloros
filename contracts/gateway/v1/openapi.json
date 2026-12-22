@@ -8188,6 +8188,7 @@
         "additionalProperties": false,
         "required": [
           "projection",
+          "entity_id",
           "field"
         ],
         "properties": {
@@ -8195,12 +8196,16 @@
             "$ref": "urn:pigloros:gateway:v1:schema:domain-key",
             "description": "The Projection, named as the `owner` of a `getProjection` entry names it, for example `world`."
           },
+          "entity_id": {
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid",
+            "description": "The entity whose Projection entry is read, as the entry's `entity_id` names it."
+          },
           "field": {
             "$ref": "urn:pigloros:gateway:v1:schema:domain-key",
             "description": "A member of that Projection entry's `value`, read as an integer in micro-units."
           }
         },
-        "description": "One measured quantity: a Projection field read at each member's horizon Tick."
+        "description": "One measured quantity: a field of one entity's Projection entry, read at each member's horizon Tick."
       },
       "CreateForkRequest": {
         "$id": "urn:pigloros:gateway:v1:schema:create-fork-request",
@@ -10077,13 +10082,13 @@
           },
           "minimum_micro": {
             "type": "integer",
-            "minimum": -9007199254740991,
-            "maximum": 9007199254740991
+            "minimum": -562949953421311,
+            "maximum": 562949953421311
           },
           "maximum_micro": {
             "type": "integer",
-            "minimum": -9007199254740991,
-            "maximum": 9007199254740991
+            "minimum": -562949953421311,
+            "maximum": 562949953421311
           },
           "sum_micro": {
             "type": "integer",
@@ -10108,20 +10113,20 @@
                 },
                 "value_micro": {
                   "type": "integer",
-                  "minimum": -9007199254740991,
-                  "maximum": 9007199254740991
+                  "minimum": -562949953421311,
+                  "maximum": 562949953421311
                 }
               }
             }
           }
         },
-        "description": "An integer fixed-point distribution over complete members, with quantiles at declared parts-per-million points."
+        "description": "An integer fixed-point distribution over complete members, with quantiles at declared parts-per-million points. A measured value lies within a sixteenth of the JSON-safe integer range, so the sum over 16 members stays inside it."
       },
       "EnsembleResult": {
         "$id": "urn:pigloros:gateway:v1:schema:ensemble-result",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "The result of an ensemble once its members have ended. `id` is the ensemble resource ID. `control_check` is null without a control condition; `control_check_recorded` says the control's replicate 0 ran in the recorded tier inside a strict ensemble. A member that is not `complete` is listed and excluded from every distribution and paired difference. A condition with fewer complete members than its `min_complete` reports `insufficient-members`. `people_withheld` is non-null only when `people_after_cut` is `held-fixed`. All values are integers.",
+        "description": "The result of an ensemble once its members have ended. `id` is the ensemble resource ID. `control_check` is null without a control condition; `control_check_recorded` says the control's replicate 0 ran in the recorded tier inside a strict ensemble. A member that is not `complete` is listed and excluded from every distribution and paired difference. A condition with fewer complete members than its `min_complete` reports `insufficient-members`. Statistics labelled strict use only strict-claim members; the recorded control's replicate 0 of a strict ensemble contributes its paired difference under the recorded label only. `people_withheld` is non-null exactly when `people_after_cut` is `held-fixed`. All values are integers.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -10138,6 +10143,13 @@
               "properties": {
                 "people_withheld": {
                   "type": "null"
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "people_withheld": {
+                  "type": "object"
                 }
               }
             }
@@ -10256,7 +10268,14 @@
                             "$ref": "urn:pigloros:gateway:v1:schema:label"
                           },
                           "section": {
-                            "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                            "oneOf": [
+                              {
+                                "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
                           }
                         }
                       },
@@ -10347,6 +10366,7 @@
                     "additionalProperties": false,
                     "required": [
                       "projection",
+                      "entity_id",
                       "field",
                       "status",
                       "distribution",
@@ -10356,6 +10376,9 @@
                     "properties": {
                       "projection": {
                         "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                      },
+                      "entity_id": {
+                        "$ref": "urn:pigloros:gateway:v1:schema:ulid"
                       },
                       "field": {
                         "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
@@ -10394,8 +10417,8 @@
                             },
                             "difference_micro": {
                               "type": "integer",
-                              "minimum": -9007199254740991,
-                              "maximum": 9007199254740991
+                              "minimum": -1125899906842622,
+                              "maximum": 1125899906842622
                             }
                           }
                         },
@@ -10567,7 +10590,58 @@
                     }
                   ]
                 }
-              }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "state": {
+                        "const": "complete"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "result_digest": {
+                        "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                      }
+                    }
+                  },
+                  "else": {
+                    "properties": {
+                      "result_digest": {
+                        "type": "null"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "state": {
+                        "enum": [
+                          "failed",
+                          "incomplete"
+                        ]
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "failure": {
+                        "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-failure"
+                      }
+                    }
+                  },
+                  "else": {
+                    "properties": {
+                      "failure": {
+                        "type": "null"
+                      }
+                    }
+                  }
+                }
+              ]
             },
             "minItems": 2
           }

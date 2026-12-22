@@ -52,27 +52,7 @@
           "excluded_members": 0,
           "exclusion_rate_differs_from_control": false,
           "mixed_models": false,
-          "quantities": [
-            {
-              "projection": "world",
-              "field": "pos_x",
-              "status": "computed",
-              "distribution": {
-                "count": 1,
-                "minimum_micro": 1000000,
-                "maximum_micro": 1000000,
-                "sum_micro": 1000000,
-                "quantiles": [
-                  {
-                    "ppm": 500000,
-                    "value_micro": 1000000
-                  }
-                ]
-              },
-              "paired_differences": [],
-              "served_model_distributions": []
-            }
-          ]
+          "quantities": []
         },
         {
           "condition_index": 1,
@@ -84,27 +64,7 @@
           "excluded_members": 0,
           "exclusion_rate_differs_from_control": false,
           "mixed_models": false,
-          "quantities": [
-            {
-              "projection": "world",
-              "field": "pos_x",
-              "status": "computed",
-              "distribution": {
-                "count": 1,
-                "minimum_micro": 2000000,
-                "maximum_micro": 2000000,
-                "sum_micro": 2000000,
-                "quantiles": [
-                  {
-                    "ppm": 500000,
-                    "value_micro": 2000000
-                  }
-                ]
-              },
-              "paired_differences": [],
-              "served_model_distributions": []
-            }
-          ]
+          "quantities": []
         }
       ],
       "members": [

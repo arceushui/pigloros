@@ -1084,6 +1084,7 @@ FREEZE_MEMBERS = (
         ("label", "condition", "interventions"),
         ("replicates", "reissue_content_mode", "min_complete"),
     ),
+    ("EnsembleMeasure", (), ("projection", "entity_id", "field"), ()),
     ("ForkMember", (), ("counterfactual_claim",), ()),
     ("Fork", (), ("tier", "people_after_cut"), ()),
     ("Ensemble", (), ENSEMBLE_DISCLOSED, ()),
