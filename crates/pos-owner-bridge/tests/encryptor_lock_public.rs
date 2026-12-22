@@ -449,7 +449,9 @@ fn the_held_leaf_stays_the_locked_directory_when_its_path_is_replaced() -> TestR
     let (leaf, moved) = (root.0.join("pigloros"), root.0.join("moved"));
     fs::rename(&leaf, &moved)?;
     private_directory(&leaf)?;
-    fs::write(guard.held_leaf().join("marker"), b"held")?;
+    let held = guard.held_leaf();
+    assert!(held.is_absolute());
+    fs::write(held.join("marker"), b"held")?;
     assert_eq!(fs::read(moved.join("marker"))?, b"held");
     assert!(!leaf.join("marker").exists());
     Ok(())
