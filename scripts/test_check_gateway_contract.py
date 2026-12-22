@@ -865,6 +865,31 @@ class CheckGatewayContractTest(unittest.TestCase):
             self.assertEqual(subject.schema_errors(body, schema), [])
             self.assertTrue(subject.schema_errors({**body, "tier": "strict"}, schema))
 
+    def assert_control_characters_refused(
+        self, name: str, body: dict, holder: dict, member: str
+    ) -> None:
+        subject = contract()
+        schema = {"$ref": f"#/components/schemas/{name}"}
+        kept = holder.get(member, "label")
+        for character in ("\x1f", "\x7f", "\x80", "\x9f"):
+            with self.subTest(schema=name, member=member, character=character):
+                holder[member] = f"a{character}b"
+                self.assertTrue(subject.schema_errors(body, schema))
+        holder[member] = kept
+        self.assertEqual(subject.schema_errors(body, schema), [])
+
+    def test_no_fork_or_ensemble_label_holds_a_control_character(self) -> None:
+        fork = example("draft-fork-admitted")["request"]["body"]
+        ensemble = example("draft-ensemble-admitted")["request"]["body"]
+        read = example("draft-fork-complete")["response"]["body"]
+        for name, body, holder, member in (
+            ("CreateForkRequest", fork, fork, "label"),
+            ("CreateForkRequest", fork, fork["interventions"][0], "rationale"),
+            ("CreateEnsembleRequest", ensemble, ensemble["conditions"][0], "label"),
+            ("Fork", read, read, "label"),
+        ):
+            self.assert_control_characters_refused(name, body, holder, member)
+
     def test_only_a_first_replicate_is_the_control_check(self) -> None:
         subject = contract()
         schema = {"$ref": "#/components/schemas/Ensemble"}

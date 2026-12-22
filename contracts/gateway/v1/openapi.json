@@ -6291,6 +6291,15 @@
         "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
         "description": "Participant-authored display text without control characters. Its UTF-8 encoding is at most 128 bytes (`x-pigloros-limits.label_bytes`, enforced at admission); `maxLength` is the coarse character bound that follows from it."
       },
+      "DraftLabel": {
+        "$id": "urn:pigloros:gateway:v1:schema:draft-label",
+        "x-pigloros-maturity": "draft",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+        "description": "Display text without any control character: U+0000 to U+001F and U+007F to U+009F are refused. Its UTF-8 encoding is at most 128 bytes (`x-pigloros-limits.label_bytes`, enforced at admission); `maxLength` is the coarse character bound that follows from it."
+      },
       "ExecutionProfileId": {
         "$id": "urn:pigloros:gateway:v1:schema:execution-profile-id",
         "type": "string",
@@ -8147,7 +8156,7 @@
           "rationale": {
             "allOf": [
               {
-                "$ref": "urn:pigloros:gateway:v1:schema:label"
+                "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
               }
             ],
             "description": "Why the Intervention is made. Optional; the Gateway records `gateway-intervention` when it is absent."
@@ -8248,7 +8257,7 @@
             "$ref": "urn:pigloros:gateway:v1:schema:execution-profile-id"
           },
           "label": {
-            "$ref": "urn:pigloros:gateway:v1:schema:label"
+            "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
           },
           "interventions": {
             "type": "array",
@@ -8277,7 +8286,7 @@
         ],
         "properties": {
           "label": {
-            "$ref": "urn:pigloros:gateway:v1:schema:label"
+            "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
           },
           "timeline_id": {
             "oneOf": [
@@ -8652,7 +8661,7 @@
               ],
               "properties": {
                 "label": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:label"
+                  "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
                 },
                 "condition": {
                   "enum": [
@@ -10265,7 +10274,7 @@
                         ],
                         "properties": {
                           "slot": {
-                            "$ref": "urn:pigloros:gateway:v1:schema:label"
+                            "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
                           },
                           "section": {
                             "oneOf": [
@@ -10321,7 +10330,7 @@
                   "maximum": 15
                 },
                 "label": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:label"
+                  "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
                 },
                 "condition": {
                   "enum": [
@@ -10335,7 +10344,7 @@
                 "provider_change": {
                   "oneOf": [
                     {
-                      "$ref": "urn:pigloros:gateway:v1:schema:label"
+                      "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
                     },
                     {
                       "type": "null"
@@ -10436,7 +10445,7 @@
                           ],
                           "properties": {
                             "model": {
-                              "$ref": "urn:pigloros:gateway:v1:schema:label"
+                              "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
                             },
                             "distribution": {
                               "$ref": "urn:pigloros:gateway:v1:schema:ensemble-distribution"
@@ -10575,7 +10584,7 @@
                   "type": "array",
                   "maxItems": 16,
                   "items": {
-                    "$ref": "urn:pigloros:gateway:v1:schema:label"
+                    "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
                   }
                 },
                 "horizon_bound_ticks": {

@@ -448,6 +448,9 @@ Decision Preview.
   then has one member per condition, and reports `tier` `strict`, `counterfactual_claim`
   `profile-recomputation`, `people_after_cut` `absent`, `condition_index` equal to `ordinal`,
   `replicate_index` 0 and `control_check` false.
+- **Labels.** A label or `rationale` of a Fork or ensemble holds no control character: U+0000
+  to U+001F and U+007F to U+009F are refused with `400 invalid-request` at decode. The labels
+  of the served operations keep their frozen v1 pattern.
 - **Tier and claim.** No request carries a tier: `profile_id` fixes it. A `Fork` and an
   `Ensemble` require `tier` (`strict` or `recorded`), `counterfactual_claim`
   (`profile-recomputation` or `recorded-counterfactual`) and `people_after_cut` (`absent` or
