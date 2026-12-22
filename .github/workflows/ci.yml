@@ -1014,8 +1014,6 @@ jobs:
         run: cargo build -p piglor-gateway --locked
       - name: Load credentials through systemd as a non-root user and as root
         run: scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway
-      - name: Record the credential shapes of systemd 250
-        run: scripts/probe_systemd_250_credentials.sh
 
   static-launcher:
     name: static-launcher

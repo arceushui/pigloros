@@ -2891,13 +2891,11 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("credential-custody", jobs["ci-gate"]["needs"])
         job = jobs["credential-custody"]
         self.assertNotIn("continue-on-error", job)
-        self.assertEqual(job["steps"][-3:], [
+        self.assertEqual(job["steps"][-2:], [
             {"name": "Build the Gateway as deployed",
              "run": "cargo build -p piglor-gateway --locked"},
             {"name": "Load credentials through systemd as a non-root user and as root",
              "run": "scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway"},
-            {"name": "Record the credential shapes of systemd 250",
-             "run": "scripts/probe_systemd_250_credentials.sh"},
         ])
 
     def test_owner_uhid_lane_runs_beside_core_and_blocks_only_its_consumers(self) -> None:

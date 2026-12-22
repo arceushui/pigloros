@@ -2,9 +2,9 @@
 # Run the built Gateway under real systemd, once as the invoking non-root user
 # and once as root, with LoadCredential= and LoadCredentialEncrypted=, so
 # credential custody is checked against the inodes systemd actually creates.
-# Hand-made directories with a wider ACL, a default ACL or an owner other than
-# root must be refused. Needs passwordless sudo and no running unit of the
-# names used here.
+# Hand-made directories with a wider ACL, a default ACL or the shape an
+# unsupported host hands out must be refused. Needs passwordless sudo and no
+# running unit of the names used here.
 set -euo pipefail
 
 binary="$(realpath "${1:?usage: check_credential_custody_systemd.sh <piglor-gateway>}")"
@@ -68,7 +68,7 @@ done
 directory="/run/credentials/${provision}.service"
 sudo mkdir -p /run/credentials
 sudo mkdir -m 500 "${directory}"
-trap 'sudo rm -rf "${directory}"' EXIT
+trap 'sudo umount --quiet "${directory}" || true; sudo rm -rf "${directory}"' EXIT
 sudo install -m 400 "${work}/local-principal.toml" "${directory}/${name}"
 sudo setfacl -m "u:${invoker}:r-x" "${directory}"
 sudo setfacl -m "u:${invoker}:r" "${directory}/${name}"
@@ -102,7 +102,16 @@ sudo setfacl -d -m u:nobody:r "${directory}"
 refused_by_hand 'a default ACL'
 sudo setfacl -k "${directory}"
 
-# A directory the service owns itself is refused by the deployed binary,
-# private as it is.
-sudo chown "${invoker}" "${directory}" "${directory}/${name}"
-refused_by_hand 'a directory the service owns'
+# systemd below 255, and systemd on a kernel without tmpfs noswap (below 6.3),
+# mounts ramfs for credentials. ramfs has no ACLs, so a non-root service gets
+# them by ownership instead. Such hosts are unsupported: the deployed binary
+# refuses that shape at startup. Hosted runners have neither, so it is built here.
+sudo rm -rf "${directory}"
+sudo mkdir -m 700 "${directory}"
+sudo mount -t ramfs -o mode=700 ramfs "${directory}"
+sudo install -m 400 -o "${invoker}" "${work}/local-principal.toml" "${directory}/${name}"
+sudo chown "${invoker}" "${directory}"
+sudo chmod 500 "${directory}"
+sudo mount -o remount,ro "${directory}"
+refused_by_hand 'the ramfs shape of an unsupported host'
+echo 'credential custody refused: the ramfs shape of an unsupported host'
