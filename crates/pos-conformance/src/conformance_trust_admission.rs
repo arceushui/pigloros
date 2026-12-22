@@ -54,10 +54,19 @@ impl ConformanceTrustRoleV1 {
     ];
 }
 
+// `ConformanceTrustPolicyV1::roots` indexes its lists by role value. A new variant does not
+// compile until it is named here, and it must then join `ALL` and those lists.
 const _: () = {
     let mut index = 0;
     while index < ConformanceTrustRoleV1::ALL.len() {
-        assert!(ConformanceTrustRoleV1::ALL[index] as usize == index);
+        let role = ConformanceTrustRoleV1::ALL[index];
+        match role {
+            ConformanceTrustRoleV1::EvaluatorRelease
+            | ConformanceTrustRoleV1::ReportSigning
+            | ConformanceTrustRoleV1::HistorySigning
+            | ConformanceTrustRoleV1::TrapReproduction
+            | ConformanceTrustRoleV1::NonInterferenceEvidence => assert!(role as usize == index),
+        }
         index += 1;
     }
 };
