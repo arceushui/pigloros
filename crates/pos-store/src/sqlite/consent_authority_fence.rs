@@ -341,8 +341,9 @@ impl SqliteStore {
     ) -> Result<(), CoreError> {
         self.conn
             .execute(
-                "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
-                 VALUES (1, 1, ?1)",
+                "INSERT INTO gateway_consent_lease
+                     (singleton, format_version, generation, lease_instance)
+                 VALUES (1, 2, ?1, zeroblob(16))",
                 [i64::from(generation)],
             )
             .map(drop)

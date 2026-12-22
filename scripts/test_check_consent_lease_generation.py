@@ -124,6 +124,26 @@ class ConsentLeaseGenerationPolicyTests(unittest.TestCase):
         ]:
             self.assertTrue(check_source(MINT_SITE, LEASE.replace(before, after)), after)
 
+    def test_the_lease_file_cannot_stand_in_for_the_pinned_names(self):
+        self.assertEqual(check_source(MINT_SITE, LEASE + "#[cfg(test)]\nmod tests;\n"), [])
+        for extra in [
+            f"use pos_core::{TY} as Generation;",
+            f"use pos_core::{{{TY} as Generation, CoreError}};",
+            f"use crate::{TY};",
+            "use self::committed_lease_generation as mint;",
+            "use self::next_generation as other;",
+            "use self::commit_gateway_consent_lease_generation as other;",
+            "mod child;",
+            "mod tests;",
+            "#[cfg(test)]\nmod tests {}",
+            "fn key() {}",
+        ]:
+            self.assertTrue(check_source(MINT_SITE, LEASE + extra), extra)
+        for body in ["fn inner() {}", "struct Inner;", "impl Inner for X {}", "use a::b;"]:
+            for opening in ["    next_generation(lease)", "    store(lease)"]:
+                inside = LEASE.replace(opening, body + "\n" + opening)
+                self.assertTrue(check_source(MINT_SITE, inside), (body, opening))
+
     def test_the_permitted_sites_must_exist(self):
         for name in [CORE_SITE, MINT_SITE, LEAF_SOURCE]:
             with tempfile.TemporaryDirectory() as directory:
@@ -159,6 +179,11 @@ class ConsentLeaseGenerationPolicyTests(unittest.TestCase):
             self.assertTrue(check_source(lib, source), source)
             self.assertEqual(check_source("apps/x/src/main.rs", source), [], source)
         self.assertEqual(check_source(lib, 'include!("a/b.rs");\n#[path = "c.rs"]\nmod c;'), [])
+        self.assertEqual(check_source(lib, 'const DOC: &str = "include!(x)";'), [])
+        store = MANIFESTS["crates/pos-store/Cargo.toml"]
+        for target in ["lib]", "[bin]]", "[test]]"]:
+            text = store + f'[{target}\npath = "x.in"\n'
+            self.assert_refused("crates/pos-store/Cargo.toml", text)
         self.assert_refused("crates/pos-core/build.rs", "fn main() {}")
         core = MANIFESTS["crates/pos-core/Cargo.toml"]
         self.assert_refused("crates/pos-core/Cargo.toml", '[package]\nbuild = "x.rs"\n' + core)
@@ -171,6 +196,13 @@ class ConsentLeaseGenerationPolicyTests(unittest.TestCase):
         self.assertEqual(check_source("apps/x/src/main.rs", source), [])
         store = MANIFESTS["crates/pos-store/Cargo.toml"]
         self.assert_refused("crates/pos-store/Cargo.toml", store + 'paste = "1"\n')
+        with tempfile.TemporaryDirectory() as directory:
+            root = tree(directory)
+            shared = '[workspace.dependencies]\nglue = { package = "paste", version = "1" }\n'
+            (root / "Cargo.toml").write_text(MANIFESTS["Cargo.toml"] + shared)
+            self.assertEqual(violations(root), [])
+            (root / "crates/pos-store/Cargo.toml").write_text(store + "glue = { workspace = true }\n")
+            self.assertTrue(violations(root))
 
     def test_every_other_manifest_mention_is_refused(self):
         renamed = 'lease = { package = "pos-consent-lease-generation", path = "x" }\n'

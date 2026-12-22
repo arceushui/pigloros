@@ -76,14 +76,22 @@ const GATEWAY_CONSENT_LEASE_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSchema
             not_null: true,
             primary_key: false,
         },
+        SqliteSchemaColumn {
+            name: "lease_instance",
+            kind: "BLOB",
+            not_null: true,
+            primary_key: false,
+        },
     ],
     constraints: &[
         "CHECK (typeof(singleton) = 'integer')",
         "CHECK (singleton = 1)",
         "CHECK (typeof(format_version) = 'integer')",
-        "CHECK (format_version = 1)",
+        "CHECK (format_version = 2)",
         "CHECK (typeof(generation) = 'integer')",
         "CHECK (generation >= 1)",
+        "CHECK (typeof(lease_instance) = 'blob')",
+        "CHECK (length(lease_instance) = 16)",
     ],
 }];
 
@@ -95,18 +103,25 @@ const READ_GENERATION_SQL: &str = "SELECT CASE
         WHEN count(*) = 0 THEN 0
         WHEN count(*) = 1
             AND sum(typeof(singleton) = 'integer' AND singleton = 1
-                AND typeof(format_version) = 'integer' AND format_version = 1
-                AND typeof(generation) = 'integer' AND generation >= 1) = 1
+                AND typeof(format_version) = 'integer' AND format_version = 2
+                AND typeof(generation) = 'integer' AND generation >= 1
+                AND typeof(lease_instance) = 'blob' AND length(lease_instance) = 16) = 1
         THEN max(generation)
         ELSE -1
      END
      FROM gateway_consent_lease";
 
-/// Stores the next generation in the singleton row.
+/// Stores the next generation in the singleton row with a fresh random
+/// instance value, and returns that value.
 const WRITE_GENERATION_SQL: &str = "INSERT INTO gateway_consent_lease
-        (singleton, format_version, generation)
-     VALUES (1, 1, ?1)
-     ON CONFLICT (singleton) DO UPDATE SET generation = excluded.generation";
+        (singleton, format_version, generation, lease_instance)
+     VALUES (1, 2, ?1, randomblob(16))
+     ON CONFLICT (singleton) DO UPDATE
+        SET generation = excluded.generation, lease_instance = excluded.lease_instance
+     RETURNING lease_instance";
+
+/// Reads the instance value of the singleton row.
+const READ_INSTANCE_SQL: &str = "SELECT lease_instance FROM gateway_consent_lease";
 
 /// Whether the ADR-137 I6 consent revocation journal holds no row.
 const JOURNAL_EMPTY_SQL: &str = "SELECT NOT EXISTS (SELECT 1 FROM consent_revocation_journal)";
@@ -240,9 +255,10 @@ pub fn require_current_consent_lease_generation(
         return Err(GatewayConsentLeaseErrorV1::NotInTransaction);
     }
     read_generation(conn)
+        .and_then(|stored| read_instance(conn).map(|instance| (stored, instance)))
         .map_err(|_| GatewayConsentLeaseErrorV1::LeaseFenced)
-        .and_then(|stored| {
-            if i64::try_from(expected.get()) == Ok(stored) {
+        .and_then(|(stored, instance)| {
+            if u64::try_from(stored).is_ok_and(|stored| expected.is_record(stored, instance)) {
                 Ok(())
             } else {
                 Err(GatewayConsentLeaseErrorV1::LeaseFenced)
@@ -286,6 +302,11 @@ fn read_generation(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row(READ_GENERATION_SQL, [], |row| row.get::<_, i64>(0))
 }
 
+/// Read the stored instance value of [`READ_INSTANCE_SQL`].
+fn read_instance(conn: &Connection) -> rusqlite::Result<[u8; 16]> {
+    conn.query_row(READ_INSTANCE_SQL, [], |row| row.get::<_, [u8; 16]>(0))
+}
+
 /// Decide and store the next generation inside the open transaction.
 fn next_generation(
     conn: &Connection,
@@ -310,14 +331,17 @@ fn next_generation(
                 .map(|next| (stored, next))
         })
         .and_then(|(stored, next)| {
-            conn.execute(WRITE_GENERATION_SQL, [next])
-                .map_err(GatewayConsentLeaseErrorV1::from)
-                .map(|_| {
-                    // `stored` is never negative here, so this equals `next`.
-                    committed_lease_generation(
-                        NonZeroU64::MIN.saturating_add(stored.unsigned_abs()),
-                    )
-                })
+            conn.query_row(WRITE_GENERATION_SQL, [next], |row| {
+                row.get::<_, [u8; 16]>(0)
+            })
+            .map_err(GatewayConsentLeaseErrorV1::from)
+            .map(|instance| {
+                // `stored` is never negative here, so this equals `next`.
+                committed_lease_generation(
+                    NonZeroU64::MIN.saturating_add(stored.unsigned_abs()),
+                    instance,
+                )
+            })
         })
 }
 

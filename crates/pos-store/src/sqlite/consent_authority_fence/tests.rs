@@ -180,8 +180,8 @@ fn path_in(directory: &tempfile::TempDir) -> Result<String, Box<dyn std::error::
 
 fn seed_lease(store: &SqliteStore, generation: i64) -> TestResult {
     store.conn.execute(
-        "INSERT INTO gateway_consent_lease (singleton, format_version, generation)
-         VALUES (1, 1, ?1)",
+        "INSERT INTO gateway_consent_lease (singleton, format_version, generation, lease_instance)
+         VALUES (1, 2, ?1, zeroblob(16))",
         [generation],
     )?;
     Ok(())
@@ -506,8 +506,9 @@ fn a_stored_value_that_is_not_one_valid_row_fences() -> TestResult {
     let store = SqliteStore::open_in_memory()?;
     store.conn.execute_batch(
         "DROP TABLE gateway_consent_lease;
-         CREATE TABLE gateway_consent_lease (singleton, format_version, generation);
-         INSERT INTO gateway_consent_lease VALUES (1, 1, 'not an integer');",
+         CREATE TABLE gateway_consent_lease
+             (singleton, format_version, generation, lease_instance);
+         INSERT INTO gateway_consent_lease VALUES (1, 2, 'not an integer', zeroblob(16));",
     )?;
     let authority = leased(1)?;
     assert_eq!(
