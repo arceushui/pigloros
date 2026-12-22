@@ -322,20 +322,30 @@ whose generation has committed (ADR-146 D11; not yet implemented). The decoder
 recognizes it as an `incomplete` result with no `CFR1` digest and the
 non-retryable code `temporarily-unavailable`.
 
-**Which state a member ends in (ADR-146 D7; not yet implemented).** A member
-ends `failed` when no generation of it committed, and `incomplete` when a
-generation committed and the suffix stopped. `complete` needs a `Completed`
-`CFR1` through the horizon. The failure code follows section 6.
+**Which state a member ends in (ADR-146 D7 and D15; not yet implemented).** A
+member ends `failed` when no generation of it committed, and `incomplete` when a
+generation committed and the run stopped. `complete` needs a `Completed`
+`CFR1` through the horizon. A failed recorded-graph check (section 1, step 5)
+stops a run after its `CFR1` is sealed, so that member ends `incomplete`, not
+`complete`. The S3 split amendment (Q7) words this case as `failed` with
+`counterfactual-incomplete`, which conflicts with D7, D15 and the `CMR1` codec
+(a `failed` record carries no generation) and awaits an owner decision. For a
+failure that section 6 describes, the failure code follows section 6; a worker
+stop and the closed-composition end are not such failures.
 
 **Terminal marker (`CTM1`).** The terminal marker of a claim on the host
 Timeline holds the claim's Event ID, the terminal state (`complete`,
 `incomplete` or `failed`) and an optional code. The decoder refuses a code on
 a `complete` marker. Under ADR-146 (not yet implemented), the state is the
 member's state for a Fork claim and the state derived from all members for an
-Ensemble claim, and a code is present only for an erased input
-(`input-deleted`), a consent stop (`revoked` or `consent-invalid`) or a corrupt
-record (`internal-safe-failure`). Every other end, including a failure of
-section 6, leaves the code null.
+Ensemble claim, except that the marker of an erased claim is `failed` whether or
+not a generation committed. A claim is erased when its actor root or content
+Event is erased, or when the startup rebuild finds its parent erased. A code is
+present only for an erased claim (`input-deleted`), a consent stop (`revoked`
+or `consent-invalid`) or a corrupt record (`internal-safe-failure`). Every
+other end, including a failure of section 6, leaves the code null: a member that
+ends with an `input-deleted` answer while its claim is not erased does not put
+that code in the marker.
 
 ## 8 What this document does not fix
 
