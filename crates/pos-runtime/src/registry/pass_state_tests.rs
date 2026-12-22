@@ -677,3 +677,77 @@ fn a_fork_pass_refuses_a_cursor_other_than_the_parent_cut() {
         })
     ));
 }
+
+/// A verified-prefix Driver subscribed to the Ephemeral-declared type, which
+/// logs the `seq` of what it is forwarded and of its verified prefix.
+#[cfg(target_os = "linux")]
+struct PrefixReader {
+    subscriptions: Vec<Kind>,
+    forwarded: Seen,
+    verified: Seen,
+}
+
+#[cfg(target_os = "linux")]
+impl Driver for PrefixReader {
+    fn name(&self) -> &'static str {
+        "reader"
+    }
+
+    fn event_subscriptions(&self) -> &[Kind] {
+        &self.subscriptions
+    }
+
+    fn requires_verified_event_prefix(&self) -> bool {
+        true
+    }
+
+    fn step(
+        &mut self,
+        _: TimelineId,
+        observations: ObservationView<'_>,
+    ) -> Result<StepOutput, RuntimeError> {
+        log_seqs(&self.forwarded, observations.events());
+        let verified = observations.verified_prefix_events().unwrap_or_default();
+        log_seqs(&self.verified, verified);
+        Ok(StepOutput::empty())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn log_seqs(seen: &Seen, events: &[Event]) {
+    seen.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(events.iter().map(|event| event.seq.as_u64()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ephemeral_window_event_reaches_only_the_verified_prefix_of_a_fork_pass() {
+    let mut registry = gated_registry();
+    register_ephemeral_producer(&mut registry);
+    let (forwarded, verified) = (Seen::default(), Seen::default());
+    registry.register_test_driver(Box::new(PrefixReader {
+        subscriptions: vec![Kind::new(PLAIN), Kind::new(EPHEMERAL)],
+        forwarded: Arc::clone(&forwarded),
+        verified: Arc::clone(&verified),
+    }));
+    registry.compose_non_participant_drivers().test_ok();
+    for entry in registry.plugins.values_mut() {
+        entry.event_cursor = Seq::from_u64(1);
+    }
+    let timeline = TimelineId::new();
+    let window = [event(2, EPHEMERAL), event(3, PLAIN)];
+    registry
+        .step_fork_drivers(
+            timeline,
+            &root_ancestry(timeline),
+            Seq::from_u64(1),
+            Seq::from_u64(3),
+            &plain_events(1, 1),
+            &window,
+            &[],
+        )
+        .test_ok();
+    assert_eq!(taken(&forwarded), vec![3]);
+    assert_eq!(taken(&verified), vec![1, 2, 3]);
+}

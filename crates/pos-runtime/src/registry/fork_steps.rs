@@ -99,6 +99,10 @@ impl PluginRegistry {
     }
 
     /// Refuse the pass unless every subscribing Driver stands at the cut.
+    ///
+    /// A pass over all Drivers steps every entry that has one, and refuses
+    /// whole when one is unavailable, so the entries checked here are exactly
+    /// the stepped Drivers.
     fn ensure_drivers_at_cut(&self, parent_cut_seq: Seq) -> Result<(), RuntimeError> {
         self.plugins
             .values()
