@@ -133,6 +133,10 @@ tokio = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The key-less store fixture builds its own credential directories.
+pos-local-erasure-loader = { path = "../../crates/pos-local-erasure-loader", features = [
+  "hand-built-credentials",
+] }
 pos-core = { path = "../../crates/pos-core", features = [
   "authority-trust-root",
   "test-support",

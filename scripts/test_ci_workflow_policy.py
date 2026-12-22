@@ -420,6 +420,13 @@ PREFLIGHT_POLICY_STEPS = {
                 "python scripts/test_check_fixture_instant_confinement.py\n"
             ),
         },
+        {
+            "name": "Check hand-built credential feature policy",
+            "run": (
+                "python scripts/check_hand_built_credentials_feature.py\n"
+                "python scripts/test_check_hand_built_credentials_feature.py\n"
+            ),
+        },
     ),
     "owner-bridge-policies": (
         {
@@ -1072,7 +1079,8 @@ _CORE_HOP = (
 )
 GATE_HOP_REFERENCE = {
     **dict.fromkeys(
-        ("fmt", "feature-matrix", "test", "test-shard", "clippy", "static-launcher", "coverage"),
+        ("fmt", "feature-matrix", "test", "test-shard", "clippy", "static-launcher", "coverage",
+         "credential-custody"),
         _PREFLIGHT_HOP,
     ),
     **dict.fromkeys(
@@ -2802,6 +2810,9 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             env["OWNER_UHID_RESULT"] = (
                 "success" if env["EVENT_NAME"] != "pull_request" or env["RUST_SCOPE_RESULT"] == "true"
                 else "skipped")
+        if "CREDENTIAL_CUSTODY_RESULT" not in overrides:
+            env["CREDENTIAL_CUSTODY_RESULT"] = (
+                "skipped" if env["RUST_SCOPE_RESULT"] == "false" else "success")
         return subprocess.run(["bash", "-c", gate["run"]], env=env,
                               capture_output=True, check=False).returncode == 0
 
@@ -2855,6 +2866,39 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                                          OWNER_WINDOWS_RESULT=windows, OWNER_UHID_RESULT=result),
                         result == expected,
                     )
+
+    def test_ci_gate_requires_credential_custody_exactly_when_in_rust_scope(self) -> None:
+        for event, rust, expected in (
+            ("pull_request", "true", "success"),
+            ("pull_request", "false", "skipped"),
+            ("push", "true", "success"),
+        ):
+            mutation = "success" if event == "pull_request" and rust == "true" else "skipped"
+            windows = "success" if event != "pull_request" or rust == "true" else "skipped"
+            for result in ("success", "failure", "cancelled", "skipped", ""):
+                with self.subTest(event=event, rust=rust, result=result):
+                    self.assertEqual(
+                        self.run_ci_gate(EVENT_NAME=event, RUST_SCOPE_RESULT=rust,
+                                         MUTATION_RESULT=mutation,
+                                         CARGO_CRAP_RESULT="skipped" if rust == "false" else "success",
+                                         OWNER_WINDOWS_RESULT=windows,
+                                         CREDENTIAL_CUSTODY_RESULT=result),
+                        result == expected,
+                    )
+
+    def test_credential_custody_runs_the_built_gateway_under_systemd(self) -> None:
+        jobs = load_workflow(CI_WORKFLOW_PATH)["jobs"]
+        self.assertIn("credential-custody", jobs["ci-gate"]["needs"])
+        job = jobs["credential-custody"]
+        self.assertNotIn("continue-on-error", job)
+        self.assertEqual(job["steps"][-3:], [
+            {"name": "Build the Gateway as deployed",
+             "run": "cargo build -p piglor-gateway --locked"},
+            {"name": "Load credentials through systemd as a non-root user and as root",
+             "run": "scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway"},
+            {"name": "Record the credential shapes of systemd 250",
+             "run": "scripts/probe_systemd_250_credentials.sh"},
+        ])
 
     def test_owner_uhid_lane_runs_beside_core_and_blocks_only_its_consumers(self) -> None:
         jobs = load_workflow(CI_WORKFLOW_PATH)["jobs"]
@@ -4081,6 +4125,7 @@ STATIC_LAUNCHER_JOB_SET = ['asan',
  'conformance-non-linux',
  'core-gate',
  'coverage',
+ 'credential-custody',
  'depgraph',
  'docker-build',
  'dynamic-ci',
