@@ -190,7 +190,8 @@ fn commit_generation(store: &SqliteStore, value: u64) -> Result<ConsentLeaseGene
     store.conn.execute(
         "INSERT INTO gateway_consent_lease (singleton, format_version, generation, lease_instance)
          VALUES (1, 2, ?1, zeroblob(16))
-         ON CONFLICT (singleton) DO UPDATE SET generation = excluded.generation",
+         ON CONFLICT (singleton) DO UPDATE
+            SET generation = excluded.generation, lease_instance = excluded.lease_instance",
         [i64::try_from(committed.get())?],
     )?;
     Ok(committed)
