@@ -330,8 +330,9 @@ when a generation committed and the run stopped, or when the suffix sealed a
 dependency graph passed that check. A dependency-graph digest conflict is never
 retried and ends `counterfactual-incomplete`: `failed` from admission,
 `incomplete` from a suffix step or a failed suffix Tick (ADR-146 erratum on the
-graph digest conflict). For a failure that section 6 describes, the failure code follows section 6; a worker
-stop and the closed-composition end are not such failures.
+graph digest conflict). For a failure that section 6 describes, the failure
+code follows section 6; a worker stop and the closed-composition end are not
+such failures.
 
 **Terminal marker (`CTM1`).** The terminal marker of a claim on the host
 Timeline holds the claim's Event ID, the terminal state (`complete`,
