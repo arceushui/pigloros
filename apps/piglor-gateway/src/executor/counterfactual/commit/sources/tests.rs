@@ -1,0 +1,200 @@
+use std::fmt::Debug;
+
+use pos_core::{CanonicalBytes, ErasureRecoveryLimitsV1, EventDraft, Kind, TimelineId};
+use pos_runtime::{RoomParticipantKindV1, RoomParticipantV1, RoomPluginRefV1, ScenarioRoomInputV1};
+use pos_store::StoreConfig;
+use ulid::Ulid;
+
+use super::*;
+use crate::{
+    executor::scenario_room::{
+        run_room_operation, RoomAdmissionV1, RoomClaimV1, RoomOperationV1, RoomOutcomeV1,
+    },
+    host_timelines::HostTimelinesV1,
+    mode_profile::{test_bound_host, GatewayModeProfileIdV1},
+    scenario_room::revision_provenance_digest_v1,
+};
+
+const PARENT: u128 = 0x07;
+
+fn must<T, E: Debug>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+}
+
+fn parent() -> TimelineId {
+    TimelineId::from_ulid(Ulid::from(PARENT))
+}
+
+fn input() -> ScenarioRoomInputV1 {
+    let governance = EntityId::from_ulid(Ulid::from(0x60_u128));
+    ScenarioRoomInputV1 {
+        schema_version: 1,
+        tick_duration_ms: 100,
+        max_ticks: 600,
+        scheduler_seed: [4; 32],
+        scheduler_policy: 0,
+        intervention_policy: 1,
+        plugins: vec![RoomPluginRefV1 {
+            plugin_id: "gateway-world-actions".to_owned(),
+            version: "0.1.0".to_owned(),
+        }],
+        rules: Vec::new(),
+        participants: vec![RoomParticipantV1 {
+            entity_id: EntityId::from_ulid(Ulid::from(0x52_u128)),
+            kind: RoomParticipantKindV1::Persona,
+        }],
+        initial_conditions: Vec::new(),
+        governance_ref: governance,
+        privacy_export_ref: governance,
+    }
+}
+
+/// Commit one room, answering its claim reference and expected values.
+fn create_room(host: &mut ErasureExecutionHostV1) -> (RoomRevisionRefV1, [u8; 32], [u8; 32]) {
+    let input = input();
+    let admission = RoomAdmissionV1 {
+        catalogue: crate::scenario_room::room_catalogue(),
+        governance_record: Some(input.governance_ref),
+        max_events: 16,
+        max_timelines: 16,
+        host_timelines: HostTimelinesV1::new(None),
+    };
+    let operation = RoomOperationV1::Create {
+        claim: RoomClaimV1 {
+            key: [1; 32],
+            request_digest: [0; 32],
+        },
+        input: Box::new(input),
+    };
+    let outcome = must(run_room_operation(host, operation, &admission));
+    let stored = must(match outcome {
+        RoomOutcomeV1::Committed(stored) => Ok(stored),
+        RoomOutcomeV1::Existing(_) => Err("the room existed"),
+    });
+    let provenance =
+        revision_provenance_digest_v1(&stored.descriptor.descriptor_hash(), stored.event_id);
+    let reference = RoomRevisionRefV1 {
+        room_id: stored.descriptor.room_id().inner(),
+        revision: stored.descriptor.revision().get(),
+        provenance_digest: *must(blake3::Hash::from_hex(provenance)).as_bytes(),
+    };
+    (
+        reference,
+        *stored.descriptor.descriptor_hash().as_bytes(),
+        *stored.descriptor.plugin_composition_hash().as_bytes(),
+    )
+}
+
+/// A host with a room and a parent Timeline of two Events.
+struct Sources {
+    host: ErasureExecutionHostV1,
+    room: RoomRevisionRefV1,
+    descriptor_hash: [u8; 32],
+    composition_hash: [u8; 32],
+}
+
+impl Sources {
+    fn over(config: StoreConfig) -> Self {
+        let mut host = must(ErasureExecutionHostV1::open_verified_empty(
+            config,
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        ));
+        drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
+        let (room, descriptor_hash, composition_hash) = create_room(&mut host);
+        let draft = EventDraft::new(
+            EntityId::from_ulid(Ulid::from(0x0e_u128)),
+            Kind::new("world.observed"),
+            CanonicalBytes::from_vec(vec![1]),
+        );
+        let mut commands = must(host.command_sender());
+        must(commands.open_root_timeline(parent(), "parent"));
+        must(commands.append(parent(), &[draft.clone(), draft]));
+        Self {
+            host,
+            room,
+            descriptor_hash,
+            composition_hash,
+        }
+    }
+
+    fn chain_hash(&mut self, seq: u64) -> [u8; 32] {
+        let mut reads = must(self.host.read_sender());
+        *must(reads.export_chain_hash_at(parent(), Seq::from_u64(seq))).as_bytes()
+    }
+
+    fn load(&mut self, seq: u64) -> Result<CommitSourcesV1, CommitSourcesErrorV1> {
+        let cut = ParentCutV1 {
+            timeline_id: Ulid::from(PARENT),
+            seq,
+        };
+        load_commit_sources(&mut self.host, &self.room, &cut)
+    }
+}
+
+fn assert_values(mut sources: Sources) {
+    let first = sources.chain_hash(1);
+    let second = sources.chain_hash(2);
+    assert_ne!(first, second);
+    let expected = CommitSourcesV1 {
+        descriptor_hash: sources.descriptor_hash,
+        scheduler_seed: [4; 32],
+        plugin_composition_hash: sources.composition_hash,
+        parent_cut_digest: first,
+    };
+    assert_eq!(sources.load(1), Ok(expected));
+    let later = CommitSourcesV1 {
+        parent_cut_digest: second,
+        ..expected
+    };
+    assert_eq!(sources.load(2), Ok(later));
+}
+
+#[test]
+fn the_values_come_from_the_room_revision_and_the_cut() {
+    assert_values(Sources::over(StoreConfig::Memory));
+}
+
+#[test]
+fn the_values_read_over_sqlite() {
+    assert_values(Sources::over(StoreConfig::SqliteInMemory));
+}
+
+#[test]
+fn another_digest_revision_or_room_is_not_found() {
+    let mut sources = Sources::over(StoreConfig::Memory);
+    let room = sources.room.clone();
+    let others = [
+        RoomRevisionRefV1 {
+            provenance_digest: [9; 32],
+            ..room.clone()
+        },
+        RoomRevisionRefV1 {
+            revision: 2,
+            ..room.clone()
+        },
+        RoomRevisionRefV1 {
+            room_id: Ulid::from(1_u128),
+            ..room
+        },
+    ];
+    for other in others {
+        sources.room = other;
+        assert_eq!(sources.load(1), Err(CommitSourcesErrorV1::RoomNotFound));
+    }
+}
+
+#[test]
+fn an_erased_parent_keeps_its_cause() {
+    let mut sources = Sources::over(StoreConfig::Memory);
+    sources.host.freeze_timeline_for_test(parent());
+    let frozen = ConsentSnapshotReadErrorV1::Read(ErasureHostErrorV1::AccessFrozen);
+    assert_eq!(sources.load(1), Err(CommitSourcesErrorV1::Parent(frozen)));
+}
+
+#[test]
+fn a_room_that_does_not_read_is_unreadable() {
+    assert_eq!(
+        room_failure(&RoomStoreErrorV1::EventCeiling),
+        CommitSourcesErrorV1::RoomUnreadable
+    );
+}

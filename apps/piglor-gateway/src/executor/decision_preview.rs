@@ -54,13 +54,12 @@ use crate::{
         DECISION_PREVIEWS_TIMELINE_NAME,
     },
     mode_profile::GatewayModeProfileIdV1,
-    scenario_room::revision_provenance_digest_v1,
 };
 
 use super::consent_read::{core_error, FencedReadErrorV1};
 use super::{
     await_command_result, host_error_to_core,
-    scenario_room::{descriptor_of, revision_at, room_revisions, RoomStoreErrorV1},
+    scenario_room::{bound_revision, RoomStoreErrorV1},
     simulated_action::preview_actions,
     CommandLifecycle, ExecutorState, ExecutorStore, StoreExecutor, StoreExecutorError,
     WorkerCommandV1,
@@ -591,17 +590,18 @@ fn bound_room(
     actor: EntityId,
     reference: &PreviewRevisionRefV1,
 ) -> PreviewResult<EntityId> {
-    let (_, revisions) =
-        room_revisions(host, EntityId::from_ulid(reference.id)).map_err(room_error)?;
-    let event = revision_at(&revisions, reference.revision.get())
-        .ok_or(DecisionPreviewErrorV1::NotFound)?;
-    let descriptor = descriptor_of(event).map_err(room_error)?;
-    let provenance = revision_provenance_digest_v1(&descriptor.descriptor_hash(), event.id);
+    let descriptor = bound_revision(
+        host,
+        EntityId::from_ulid(reference.id),
+        reference.revision.get(),
+        reference.digest,
+    )
+    .map_err(room_error)?;
     let input = descriptor.input();
     let persona = input.participants.iter().any(|participant| {
         participant.entity_id == actor && participant.kind == RoomParticipantKindV1::Persona
     });
-    (provenance == hex(reference.digest) && persona)
+    persona
         .then_some(input.privacy_export_ref)
         .ok_or(DecisionPreviewErrorV1::NotFound)
 }
