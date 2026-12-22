@@ -123,8 +123,7 @@ impl ConformanceImpactAnalysisV1 {
         reports_naming_old_digest: &[[u8; 32]],
         mut load: impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
     ) -> Result<Vec<ConformanceAffectedReportV1>, E> {
-        self.validate()?;
-        correction.validate()?;
+        self.validate().and_then(|()| correction.validate())?;
         if self.correction_subject_digest != correction.correction_subject_digest()
             || correction.impact_analysis_digest != self.record_digest
         {
@@ -156,10 +155,11 @@ impl GovernanceRecordV1 for ConformanceImpactAnalysisV1 {
 
     fn decode_body(body: Vec<Value>, record_digest: [u8; 32]) -> Result<Self, Error> {
         let [subject, count, first] = crate::governance_fields::<3>(body)?;
+        let (report_count, first_segment) = crate::governance_list_head_fields(&count, first)?;
         Ok(Self {
             correction_subject_digest: crate::governance_fixed(subject)?,
-            report_count: crate::governance_uint(&count)?,
-            first_segment: crate::governance_optional(first, crate::governance_fixed)?,
+            report_count,
+            first_segment,
             record_digest,
         })
     }

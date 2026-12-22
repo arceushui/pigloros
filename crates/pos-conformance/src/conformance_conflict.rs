@@ -151,11 +151,12 @@ impl GovernanceRecordV1 for ConformanceConflictV1 {
         let [kind, profile, count, first, coordinate, disclosure, raised_by, rest @ ..] =
             crate::governance_fields::<10>(body)?;
         let [epoch, resolution, resolving] = rest;
+        let (report_count, first_segment) = crate::governance_list_head_fields(&count, first)?;
         Ok(Self {
             kind: crate::governance_code(&kind, ConformanceConflictKindV1::from_wire_code)?,
             profile_digest: crate::governance_fixed(profile)?,
-            report_count: crate::governance_uint(&count)?,
-            first_segment: crate::governance_optional(first, crate::governance_fixed)?,
+            report_count,
+            first_segment,
             first_coordinate: crate::governance_optional(coordinate, crate::governance_bytes)?,
             disclosure_digest: crate::governance_fixed(disclosure)?,
             raised_by: crate::governance_text(raised_by)?,

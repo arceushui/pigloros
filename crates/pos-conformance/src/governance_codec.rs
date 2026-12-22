@@ -399,6 +399,17 @@ pub(crate) const fn governance_list_head(
     }
 }
 
+/// The `report_count` and `first_segment` fields of a record that heads a list.
+pub(crate) fn governance_list_head_fields(
+    count: &Value,
+    first_segment: Value,
+) -> Result<(u64, Option<[u8; 32]>), ConformanceGovernanceErrorV1> {
+    Ok((
+        governance_uint(count)?,
+        governance_optional(first_segment, governance_fixed)?,
+    ))
+}
+
 /// The `count` items of the list whose first segment is `first_segment`. The walk stops at
 /// the first segment that cannot belong to such a list, before reading the one it names.
 pub(crate) fn governance_list_items<R, E>(

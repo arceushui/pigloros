@@ -1,7 +1,8 @@
 //! The immutable publication store of signed conformance reports.
 //!
 //! A store holds content-addressed objects, one index entry per report (CPI1, the commit point
-//! of a report), governance records and their list segments, one CHS1 history per profile and CRM1 removal tombstones.
+//! of a report), governance records and their list segments, one CHS1 history per profile and
+//! CRM1 removal tombstones.
 //! Nothing is rewritten: a correction or withdrawal is a new record, and the only way to delete
 //! anything is [`ConformancePublisherV1::remove_retired_v1`], which first checks the CRT1
 //! retention bounds. Every report is Local-relaxation engineering evidence, at most Candidate,
