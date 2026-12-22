@@ -2,6 +2,7 @@
 //! The host store view over an installed store: guarded calls, refusals,
 //! spans, quarantine and the managed close.
 
+use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -105,6 +106,8 @@ struct Fixture {
     directory: tempfile::TempDir,
     key: [u64; 2],
     sleeps: Arc<Mutex<Vec<Duration>>>,
+    /// The generation of the latest [`Fixture::view`].
+    composed: Cell<Option<ConsentLeaseGenerationV1>>,
 }
 
 impl Drop for Fixture {
@@ -130,6 +133,7 @@ impl Fixture {
             key: identity_of(&path)?,
             directory,
             sleeps: Arc::default(),
+            composed: Cell::default(),
         })
     }
 
@@ -142,7 +146,15 @@ impl Fixture {
                 slept.push(wait);
             }
         });
+        self.composed.set(composed.generation);
         Ok((view, composed.generation))
+    }
+
+    /// A serving authority of the latest view's lease generation.
+    fn authority(&self) -> ConsentAuthority {
+        self.composed.get().map_or_else(unshared_authority, |held| {
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Leased(held))
+        })
     }
 
     fn slept(&self) -> Vec<Duration> {
@@ -180,7 +192,7 @@ fn backoff() -> Vec<Duration> {
         .collect()
 }
 
-fn authority() -> ConsentAuthority {
+fn unshared_authority() -> ConsentAuthority {
     ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)
 }
 
@@ -245,7 +257,7 @@ fn a_changed_witness_quarantines_the_view_for_good() -> TestResult {
 fn a_consent_snapshot_holds_the_guard_from_begin_to_end() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let authority = authority();
+    let authority = fixture.authority();
     let mut no_sleep = |_: Duration| {};
     view.begin_consent_snapshot(&authority, &mut no_sleep)?;
     assert!(view.list_timelines().is_ok());
@@ -265,7 +277,7 @@ fn a_consent_snapshot_holds_the_guard_from_begin_to_end() -> TestResult {
 fn closing_with_an_open_span_retains_the_connection() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let authority = authority();
+    let authority = fixture.authority();
     view.begin_consent_snapshot(&authority, &mut |_| {})?;
     assert_eq!(view.close().err(), Some(StoreRetainedV1));
     Ok(())
@@ -275,7 +287,7 @@ fn closing_with_an_open_span_retains_the_connection() -> TestResult {
 fn a_snapshot_read_sees_the_store_and_a_busy_one_never_runs_the_read() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let authority = authority();
+    let authority = fixture.authority();
     let mut seen = Vec::new();
     view.in_consent_snapshot(&authority, &mut |_| {}, &mut |store| {
         seen.push(store.list_timelines().map(|rows| rows.len()).ok());
@@ -294,7 +306,7 @@ fn a_quarantined_call_quarantines_the_authority_that_asked() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
     fixture.replace_wal()?;
-    let authority = authority();
+    let authority = fixture.authority();
     let refused = view.begin_consent_snapshot(&authority, &mut |_| {});
     assert_eq!(refused, Err(ConsentAuthorityErrorV1::Quarantined));
     assert!(matches!(
@@ -376,7 +388,7 @@ fn a_scheduled_refusal_reaches_a_call_inside_a_longer_command() -> TestResult {
 fn a_panic_inside_a_call_poisons_the_view_and_it_never_recovers() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let authority = authority();
+    let authority = fixture.authority();
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         view.in_consent_snapshot(&authority, &mut |_| {}, &mut |_| {
             std::panic::resume_unwind(Box::new("read panicked"))
@@ -432,7 +444,7 @@ fn a_shared_call_with_arguments_and_a_quarantined_authority_are_delegated() -> T
         view.get_timeline(TimelineId::new()),
         Err(CoreError::ErasureContainmentUnavailable)
     ));
-    let quarantined = authority();
+    let quarantined = fixture.authority();
     quarantined.quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
     assert_eq!(
         view.in_consent_snapshot(&quarantined, &mut |_| {}, &mut |_| {}),
@@ -447,7 +459,7 @@ fn a_shared_call_with_arguments_and_a_quarantined_authority_are_delegated() -> T
 fn ending_a_snapshot_that_was_never_begun_waits_on_the_views_own_sleeper() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let authority = authority();
+    let authority = fixture.authority();
     let refused = fixture.while_busy(|| view.end_consent_snapshot(&authority))?;
     assert_eq!(refused, Err(ConsentAuthorityErrorV1::Busy));
     assert_eq!(fixture.slept(), backoff());
@@ -499,7 +511,7 @@ fn the_fence_ports_and_the_journal_writers_reach_the_store() -> TestResult {
             Kind::new("consent.revoked.v1"),
             CanonicalBytes::from_vec(Vec::new()),
         ),
-        permit: authority().serving_append_permit()?,
+        permit: fixture.authority().serving_append_permit()?,
         cleanup_scope: AppendDedupScope::from_keyed_hash([0; 32]),
         operation_id: ConsentRevocationOperationIdV1::fresh(),
     };
@@ -514,7 +526,7 @@ fn the_fence_ports_and_the_journal_writers_reach_the_store() -> TestResult {
 fn an_interval_refused_while_the_interlock_is_held_elsewhere_waits_and_refuses() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let authority = authority();
+    let authority = fixture.authority();
     let begun = fixture.while_busy(|| view.begin_protected_effect_interval())?;
     assert_eq!(begun, Err(ErasureErrorV1::ReceiptCommitFailed));
     let finished = fixture.while_busy(|| {
@@ -583,14 +595,13 @@ fn refused_while_snapshot_is_open(view: &QualifiedHostStoreV1) {
     assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::WrongSpan));
 }
 
-fn refused_while_interval_is_open(view: &QualifiedHostStoreV1) {
-    let asking = authority();
+fn refused_while_interval_is_open(view: &QualifiedHostStoreV1, asking: &ConsentAuthority) {
     assert_eq!(
-        view.begin_consent_snapshot(&asking, &mut |_| {}),
+        view.begin_consent_snapshot(asking, &mut |_| {}),
         Err(ConsentAuthorityErrorV1::Busy)
     );
     assert_eq!(
-        view.end_consent_snapshot(&asking),
+        view.end_consent_snapshot(asking),
         Err(ConsentAuthorityErrorV1::Busy)
     );
     assert!(asking.require_serving().is_ok());
@@ -604,7 +615,7 @@ fn a_nested_snapshot_is_refused_and_leaves_the_interval_span_intact() -> TestRes
     let interval = view.begin_protected_effect_interval()?;
     assert_eq!(interval, ErasureProtectedEffectIntervalV1::Owned);
     assert!(held_elsewhere(&fixture));
-    refused_while_interval_is_open(&view);
+    refused_while_interval_is_open(&view, &fixture.authority());
     assert!(held_elsewhere(&fixture));
     view.finish_protected_effect_interval(interval, ErasureProtectedEffectDispositionV1::Rollback)?;
     assert!(!held_elsewhere(&fixture));
@@ -616,7 +627,7 @@ fn a_nested_snapshot_is_refused_and_leaves_the_interval_span_intact() -> TestRes
 fn a_nested_interval_call_is_refused_and_leaves_the_snapshot_span_intact() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let outer = authority();
+    let outer = fixture.authority();
     view.begin_consent_snapshot(&outer, &mut |_| {})?;
     refused_while_snapshot_is_open(&view);
     assert!(held_elsewhere(&fixture));
@@ -630,11 +641,11 @@ fn a_nested_interval_call_is_refused_and_leaves_the_snapshot_span_intact() -> Te
 fn the_span_kind_follows_the_span_that_is_open() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let outer = authority();
+    let outer = fixture.authority();
     view.begin_consent_snapshot(&outer, &mut |_| {})?;
     view.end_consent_snapshot(&outer)?;
     let interval = view.begin_protected_effect_interval()?;
-    refused_while_interval_is_open(&view);
+    refused_while_interval_is_open(&view, &fixture.authority());
     view.finish_protected_effect_interval(interval, ErasureProtectedEffectDispositionV1::Rollback)?;
     view.begin_consent_snapshot(&outer, &mut |_| {})?;
     refused_while_snapshot_is_open(&view);
@@ -649,7 +660,7 @@ fn a_snapshot_begun_under_an_interval_with_a_quarantined_authority_is_refused() 
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
     let interval = view.begin_protected_effect_interval()?;
-    let quarantined = authority();
+    let quarantined = fixture.authority();
     quarantined.quarantine(ConsentQuarantineCauseV1::Unknown);
     assert_eq!(
         view.begin_consent_snapshot(&quarantined, &mut |_| {}),
@@ -666,7 +677,7 @@ fn a_snapshot_begun_under_an_interval_with_a_quarantined_authority_is_refused() 
 fn ending_a_snapshot_for_a_quarantined_authority_releases_the_hold_anyway() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let authority = authority();
+    let authority = fixture.authority();
     view.begin_consent_snapshot(&authority, &mut |_| {})?;
     authority.quarantine(ConsentQuarantineCauseV1::Unknown);
     assert_eq!(
@@ -707,7 +718,7 @@ fn a_later_success_clears_an_unreported_refusal() -> TestResult {
 fn a_panic_under_an_open_span_quarantines_and_retains_the_connection() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let authority = authority();
+    let authority = fixture.authority();
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         view.in_consent_snapshot(&authority, &mut |_| {}, &mut |_| {
             std::panic::resume_unwind(Box::new("read panicked"))
@@ -716,7 +727,7 @@ fn a_panic_under_an_open_span_quarantines_and_retains_the_connection() -> TestRe
     assert!(unwound.is_err());
     assert!(!held_elsewhere(&fixture));
     assert_eq!(
-        view.begin_consent_snapshot(&self::authority(), &mut |_| {}),
+        view.begin_consent_snapshot(&fixture.authority(), &mut |_| {}),
         Err(ConsentAuthorityErrorV1::Quarantined)
     );
     assert_eq!(view.take_store_refusal(), Some(StoreRefusalV1::Quarantined));
@@ -729,7 +740,7 @@ fn a_panic_under_an_open_span_quarantines_and_retains_the_connection() -> TestRe
 fn a_same_kind_nested_snapshot_begin_leaves_the_span_open_until_its_end() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let outer = authority();
+    let outer = fixture.authority();
     view.begin_consent_snapshot(&outer, &mut |_| {})?;
     assert!(held_elsewhere(&fixture));
     assert_eq!(
@@ -755,7 +766,7 @@ fn a_same_kind_nested_snapshot_begin_leaves_the_span_open_until_its_end() -> Tes
 fn a_snapshot_read_under_an_interval_is_refused_without_running() -> TestResult {
     let fixture = Fixture::new()?;
     let (view, _) = fixture.view()?;
-    let asking = authority();
+    let asking = fixture.authority();
     let interval = view.begin_protected_effect_interval()?;
     let mut ran = false;
     assert_eq!(
@@ -972,6 +983,56 @@ fn the_baseline_question_refuses_a_counter_it_cannot_read() -> TestResult {
     );
     refuse_counter_reads(&view, false)?;
     assert_eq!(view.inventory_baseline_moved(), Ok(true));
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn an_owner_store_refuses_an_unshared_authority_everywhere() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let unshared = unshared_authority();
+    let permit = unshared.serving_append_permit()?;
+    let refused = view
+        .bind_consent_authority(permit)
+        .err()
+        .ok_or("an unshared permit was bound")?;
+    assert!(refused.to_string().contains("only a leased consent permit"));
+    assert!(view
+        .append_unshared_consent_revocation(
+            TimelineId::new(),
+            &[EventDraft::new(
+                EntityId::new(),
+                Kind::new("consent.revoked.v1"),
+                CanonicalBytes::from_vec(Vec::new()),
+            )],
+            permit,
+            AppendDedupScope::from_keyed_hash([0; 32]),
+        )
+        .is_err());
+    // Nothing is bound, and the snapshot still refuses and quarantines.
+    assert!(view
+        .in_consent_snapshot(&unshared, &mut |_| {}, &mut |_| {})
+        .is_err());
+    assert!(matches!(
+        unshared.state(),
+        ConsentAuthorityStateV1::Quarantined(_)
+    ));
+    let leased = fixture.authority();
+    view.bind_consent_authority(leased.serving_append_permit()?)?;
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn an_unshared_authority_opens_no_snapshot_on_an_owner_store() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let unshared = unshared_authority();
+    assert_eq!(
+        view.begin_consent_snapshot(&unshared, &mut |_| {}),
+        Err(ConsentAuthorityErrorV1::LeaseFenced)
+    );
     view.close()?;
     Ok(())
 }

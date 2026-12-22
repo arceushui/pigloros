@@ -201,7 +201,7 @@ fn a_host_over_the_view_serves_its_seams_and_closes() -> TestResult {
     assert_eq!(host.status(), ErasureHostStatusV1::Ready);
     let timeline = host.command_sender()?.create_timeline("alpha")?;
     let id = timeline.id();
-    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Leased(generation));
     {
         let mut sender = host.read_sender()?;
         let seen = sender.read_in_consent_snapshot(&authority, &mut no_sleep, |store| {
@@ -315,7 +315,8 @@ fn a_standard_host_closes_over_either_store() -> TestResult {
 #[test]
 fn the_view_serves_the_fence_and_snapshot_ports_directly() -> TestResult {
     let fixture = Fixture::new()?;
-    let (view, _) = fixture.view()?;
+    let (view, generation) = fixture.view()?;
+    let generation = generation.ok_or("a leased composition carries a generation")?;
     let frozen = TimelineId::new();
     ErasureFenceReadyPortV1::plant_fence_row_for_test(&view, frozen, 2)?;
     assert!(ErasureFenceReadyPortV1::timeline_has_fence_rows(
@@ -324,7 +325,7 @@ fn the_view_serves_the_fence_and_snapshot_ports_directly() -> TestResult {
     let malformed = TimelineId::new();
     ErasureFenceReadyPortV1::plant_malformed_fence_row_for_test(&view, malformed, 9)?;
     assert!(ErasureFenceReadyPortV1::timeline_has_fence_rows(&view, malformed).is_err());
-    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Leased(generation));
     ConsentSnapshotPortV1::begin_consent_snapshot(&view, &authority, &mut no_sleep)?;
     ConsentSnapshotPortV1::require_consent_in_open_transaction(&view, &authority)?;
     ConsentSnapshotPortV1::end_consent_snapshot(&view, &authority)?;

@@ -1537,6 +1537,8 @@ fn resolve_import_event_key(
 pub(crate) struct ConsentPermitBinding {
     gateway: Option<pos_core::ConsentAppendPermit>,
     owner: Option<pos_core::OwnerConsentPermitV1>,
+    /// Set for an owner store, which serves only the profile composition.
+    leased_only: bool,
 }
 
 impl ConsentPermitBinding {
@@ -1555,11 +1557,31 @@ impl ConsentPermitBinding {
         self.owner
     }
 
+    /// Refuse every Gateway permit without a lease generation from now on.
+    #[cfg(all(
+        feature = "sqlite",
+        target_os = "linux",
+        any(test, feature = "test-support")
+    ))]
+    pub(crate) const fn require_leased_gateway(&mut self) {
+        self.leased_only = true;
+    }
+
+    /// Whether this store serves a Gateway permit of `permit`'s origin.
+    pub(crate) const fn accepts(&self, permit: pos_core::ConsentAppendPermit) -> bool {
+        !self.leased_only || permit.origin().generation().is_some()
+    }
+
     /// Bind the Gateway consent permit.
     pub(crate) fn bind_gateway(
         &mut self,
         permit: pos_core::ConsentAppendPermit,
     ) -> Result<(), pos_core::CoreError> {
+        if !self.accepts(permit) {
+            return Err(pos_core::CoreError::Storage(
+                "an owner store binds only a leased consent permit".to_owned(),
+            ));
+        }
         bind_consent_permit_once(
             &mut self.gateway,
             permit,
