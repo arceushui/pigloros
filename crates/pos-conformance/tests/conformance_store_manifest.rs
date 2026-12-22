@@ -580,66 +580,105 @@ fn a_source_that_loops_back_is_refused() -> TestResult {
     Ok(())
 }
 
-/// A node-shaped record of exactly `length` bytes, carrying the record digest `[9; 32]`.
-fn padded_record(length: usize) -> TestResult<Vec<u8>> {
-    let mut record = fields(0, vec![leaf(1, &vec![1; length - 84], 1)]);
-    record.push(bytes(&[9; 32]));
-    let record = cbor(&Value::Array(record))?;
-    assert_eq!(record.len(), length);
-    Ok(record)
+/// Refused as invalid both under the node's own name and under another one.
+fn assert_invalid_under_any_name(own: [u8; 32], raw: &[u8]) {
+    for name in [own, [8; 32]] {
+        let store = Store(BTreeMap::from([(name, raw.to_vec())]));
+        assert_eq!(walk(&trie(&store), name), Err(Error::NodeInvalid));
+    }
+}
+
+/// The record of `fields` with its record digest appended, and that digest.
+fn sealed(fields: Vec<Value>) -> TestResult<([u8; 32], Vec<u8>)> {
+    let mut store = Store::default();
+    let digest = put(&mut store, fields)?;
+    Ok((digest, store.0.remove(&digest).ok_or("node")?))
 }
 
 #[test]
-fn the_size_bound_admits_exactly_the_maximum_length() -> TestResult {
-    let name = [8; 32];
-    for (length, expected) in [
-        (MAX_STORE_MANIFEST_NODE_BYTES_V1, Error::NodeMismatch(name)),
-        (MAX_STORE_MANIFEST_NODE_BYTES_V1 + 1, Error::NodeInvalid),
+fn records_around_the_size_bound_are_invalid() -> TestResult {
+    for length in [
+        MAX_STORE_MANIFEST_NODE_BYTES_V1,
+        MAX_STORE_MANIFEST_NODE_BYTES_V1 + 1,
     ] {
-        let store = Store(BTreeMap::from([(name, padded_record(length)?)]));
-        assert_eq!(walk(&trie(&store), name), Err(expected));
+        // A leaf key pads the record to exactly `length` bytes.
+        let entries = vec![leaf(1, &vec![1; length - 84], 1)];
+        let (digest, record) = sealed(fields(0, entries))?;
+        assert_eq!(record.len(), length);
+        assert_invalid_under_any_name(digest, &record);
     }
     Ok(())
 }
 
 #[test]
-fn bytes_that_are_no_node_record_are_invalid_under_any_name() -> TestResult {
+fn records_breaking_a_rule_are_invalid_under_any_name() -> TestResult {
     let one = key(1, 34, 1);
+    let two = key(2, 34, 2);
     let good = fields(0, vec![leaf(1, &one, 1)]);
     let with = |index: usize, value: Value| {
         let mut changed = good.clone();
         changed[index] = value;
         changed
     };
-    let name = [8; 32];
+    let value = bytes(&[1; 32]);
+    let child = |parts: Vec<Value>| fields(0, vec![entry(1, parts)]);
+    let negative: Value = (-1).into();
+    let mut spare_item = good.clone();
+    spare_item.push(0.into());
     for bad in [
         with(0, "CSN2".into()),
-        with(0, 7.into()),
         with(1, 2.into()),
         with(2, "0".into()),
+        with(2, negative),
+        with(2, u64::MAX.into()),
         with(3, 0.into()),
+        with(3, Value::Array(Vec::new())),
         with(3, Value::Array(vec![0.into()])),
+        fields(0, vec![leaf(2, &two, 1), leaf(1, &one, 1)]),
+        fields(0, vec![leaf(1, &one, 1), leaf(1, &one, 1)]),
+        fields(0, vec![leaf(2, &one, 1)]),
+        fields(0, vec![leaf(1, &key(1, 33, 1), 1)]),
+        fields(0, vec![leaf(4, &key(4, 34, 4), 1)]),
+        fields(0, vec![branch(4, [1; 32])]),
+        fields(1, vec![leaf(1, &one, 1)]),
+        fields(65, vec![branch(0, [1; 32])]),
+        fields(
+            0,
+            vec![entry(1, vec![0.into(), value.clone(), 0.into(), 0.into()])],
+        ),
+        fields(
+            0,
+            vec![Value::Array(vec![
+                1.into(),
+                Value::Array(vec![0.into(), value.clone()]),
+                0.into(),
+            ])],
+        ),
+        child(vec![2.into(), value.clone()]),
+        child(vec![0.into(), bytes(&one), value.clone()]),
+        child(vec![0.into(), bytes(&one), value.clone(), 0.into()]),
+        child(vec![1.into(), bytes(&one), value.clone(), value]),
+        spare_item,
     ] {
-        let mut store = Store::default();
-        let digest = put(&mut store, bad)?;
-        let stored = store.0.remove(&digest).ok_or("node")?;
-        store.0.insert(name, stored);
-        assert_eq!(walk(&trie(&store), name), Err(Error::NodeInvalid));
+        let (digest, record) = sealed(bad)?;
+        assert_invalid_under_any_name(digest, &record);
     }
-
-    let mut short_digest = good;
-    short_digest.push(bytes(&[9; 31]));
-    let store = Store(BTreeMap::from([(name, cbor(&Value::Array(short_digest))?)]));
-    assert_eq!(walk(&trie(&store), name), Err(Error::NodeInvalid));
     Ok(())
 }
 
 #[test]
-fn bytes_outside_the_canonical_form_are_refused() -> TestResult {
+fn a_branch_above_the_last_byte_of_the_longest_key_is_a_record() -> TestResult {
+    let (_, record) = sealed(fields(64, vec![branch(0, [1; 32])]))?;
+    let name = [8; 32];
+    let store = Store(BTreeMap::from([(name, record)]));
+    assert_eq!(walk(&trie(&store), name), Err(Error::NodeMismatch(name)));
+    Ok(())
+}
+
+#[test]
+fn bytes_outside_the_canonical_form_are_invalid_under_any_name() -> TestResult {
     let one = key(1, 34, 1);
-    let mut store = Store::default();
-    let digest = node(&mut store, 0, vec![leaf(1, &one, 1)])?;
-    let good = store.0.get(&digest).ok_or("node")?.clone();
+    let (digest, good) = sealed(fields(0, vec![leaf(1, &one, 1)]))?;
     // The array head, the magic text head and its four bytes, then the one-byte version.
     assert_eq!(good[..7], [0x85, 0x64, b'C', b'S', b'N', b'1', 0x01]);
     let version = |item: &[u8]| [&good[..6], item, &good[7..]].concat();
@@ -651,6 +690,8 @@ fn bytes_outside_the_canonical_form_are_refused() -> TestResult {
     not_utf8[2] = 0xff;
     let mut altered_content = good.clone();
     altered_content[good.len() - 35] ^= 1;
+    let mut altered_digest = good.clone();
+    altered_digest[good.len() - 1] ^= 1;
     let long_array_head = [&[0x98, 0x05][..], &good[1..]].concat();
     // The record digest is the last item: a two-byte head and 32 bytes.
     let (body, digest_item) = good.split_at(good.len() - 34);
@@ -667,12 +708,12 @@ fn bytes_outside_the_canonical_form_are_refused() -> TestResult {
         indefinite,
         not_utf8,
         altered_content,
+        altered_digest,
         long_array_head,
         long_bytes_head,
         nesting,
     ] {
-        store.0.insert(digest, raw);
-        assert_eq!(walk(&trie(&store), digest), Err(Error::NodeInvalid));
+        assert_invalid_under_any_name(digest, &raw);
     }
     Ok(())
 }
@@ -746,10 +787,7 @@ fn malformed_node_bytes_are_refused() -> TestResult {
     let mut wrong_record_digest = encoded.clone();
     *wrong_record_digest.last_mut().ok_or("empty")? ^= 1;
     crafted.0.insert(digest, wrong_record_digest);
-    assert_eq!(
-        walk(&trie(&crafted), digest),
-        Err(Error::NodeMismatch(digest))
-    );
+    assert_eq!(walk(&trie(&crafted), digest), Err(Error::NodeInvalid));
     crafted.0.insert(digest, encoded);
     assert_eq!(walk(&trie(&crafted), digest)?, leaves(&[(one, 1)]));
     Ok(())
