@@ -14,8 +14,8 @@ import sys
 import tomllib
 from pathlib import Path
 
-VERSION = "1.1.6"
-CHECKSUM = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+VERSION = "1.1.7"
+CHECKSUM = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 TARGET = 'cfg(target_os = "linux")'
 
@@ -31,13 +31,13 @@ def check(lock: dict, owner: dict, workspace: dict) -> list[str]:
         for p in selected
         for key, value in [("version", VERSION), ("source", SOURCE), ("checksum", CHECKSUM)]
     ):
-        errors.append("expected exactly rustix 1.1.6 with the ADR-110 E16 source/checksum")
+        errors.append("expected exactly rustix 1.1.7 with the ADR-110 E16 source/checksum")
     consumers = [p for p in packages if p.get("name") == "pos-owner-bridge"]
     if len(consumers) != 1 or [
         dependency for dependency in consumers[0].get("dependencies", [])
         if dependency.split()[0] == "rustix"
-    ] != ["rustix 1.1.6"]:
-        errors.append("pos-owner-bridge must resolve the pinned rustix 1.1.6")
+    ] != ["rustix 1.1.7"]:
+        errors.append("pos-owner-bridge must resolve the pinned rustix 1.1.7")
     expected = {"workspace": True, "features": ["process"]}
     targets = owner.get("target", {})
     actual = targets.get(TARGET, {}).get("dependencies", {}).get("rustix")
@@ -194,8 +194,8 @@ def check_ctap(lock: dict, ctap: dict, workspace: dict) -> list[str]:
     for consumer in RUSTIX_CONSUMERS:
         for package in (p for p in packages if p.get("name") == consumer):
             edges = [d for d in package.get("dependencies", []) if d.split()[0] == "rustix"]
-            if edges not in ([], ["rustix 1.1.6"]):
-                errors.append(f"{consumer} must resolve only the pinned rustix 1.1.6")
+            if edges not in ([], ["rustix 1.1.7"]):
+                errors.append(f"{consumer} must resolve only the pinned rustix 1.1.7")
     return errors
 
 
