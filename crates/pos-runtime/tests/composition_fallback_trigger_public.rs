@@ -246,7 +246,7 @@ fn the_reproduced_trap_cause_code_matches_the_recorded_constant() {
 }
 
 #[test]
-fn an_admitted_adjudication_is_the_route_to_the_trap_code() -> Result<(), Box<dyn std::error::Error>>
+fn an_adjudication_record_gives_the_reproduced_trap_cause() -> Result<(), Box<dyn std::error::Error>>
 {
     let link = Hash::from_bytes([1; 32]);
     let adjudication = CommunityTrapAdjudicationV1::new(CommunityTrapAdjudicationInputV1 {

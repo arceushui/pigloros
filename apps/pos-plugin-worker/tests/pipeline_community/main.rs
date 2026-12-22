@@ -257,6 +257,50 @@ fn pch1_the_pin_is_the_sha256_of_the_manifest() -> TestResult {
     Ok(())
 }
 
+/// A captured host error names its variant and every payload it carries.
+#[test]
+fn pch1_a_host_refusal_is_rendered_with_every_payload() {
+    use pos_runtime::community_plugin_host::{
+        AtomicCommitFailureV1 as Atomic, CommunityPluginHostErrorV1 as Host,
+        ComponentTrapClassV1 as Trap, TrustDenialBasisV1 as Denial,
+    };
+
+    for (host, rendering) in [
+        (Host::FuelExhausted, "FuelExhausted"),
+        (
+            Host::ArtifactTrustDenied {
+                basis: Denial::Expired,
+            },
+            "ArtifactTrustDenied basis=Expired",
+        ),
+        (
+            Host::ComponentTrap {
+                class: Trap::Unreachable,
+            },
+            "ComponentTrap class=unreachable",
+        ),
+        (Host::MissingFeature { index: 2 }, "MissingFeature index=2"),
+        (
+            Host::CapabilityDenied { index: 3 },
+            "CapabilityDenied index=3",
+        ),
+        (
+            Host::AtomicCommitFailed {
+                failure: Atomic::DeterministicTypedResult,
+            },
+            "AtomicCommitFailed failure=DeterministicTypedResult",
+        ),
+        (
+            Host::AtomicCommitFailed {
+                failure: Atomic::Operational,
+            },
+            "AtomicCommitFailed failure=Operational",
+        ),
+    ] {
+        assert_eq!(authority::host_rendering(host), rendering);
+    }
+}
+
 /// The version directory holds exactly the pinned manifest, and it is the only one.
 #[test]
 fn pch1_the_profile_directory_holds_exactly_the_pinned_files() -> TestResult {

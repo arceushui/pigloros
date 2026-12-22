@@ -194,11 +194,16 @@ impl FallbackTriggerCauseV1 {
             .map_or(Self::Unrelated, |(_, cause)| *cause)
     }
 
-    /// The cause of a trap with an admitted adjudication, the only route to
-    /// the reproduced cause.
+    /// The cause to record for a trap the caller has adjudicated:
+    /// `ComponentTrapReproduced`.
     ///
-    /// The caller has already read the record from the owner store and checked
-    /// that it is neither withdrawn nor consumed.
+    /// This checks nothing and proves nothing. A CTJ1 value shows only that its
+    /// fields are well formed, anyone can construct one, and this cause can
+    /// also be named directly or decoded from its code. Before calling, the
+    /// caller must read the record from the owner store and check that it
+    /// matches the current quarantine revision and is neither withdrawn nor
+    /// consumed. The parameter only makes the call site name the record it
+    /// relies on.
     #[must_use]
     pub const fn from_adjudicated_trap(_adjudication: &CommunityTrapAdjudicationV1) -> Self {
         Self::ComponentTrapReproduced

@@ -25,7 +25,7 @@ use pos_plugin_supervisor::{
     CommunityDriverV1, CommunityPluginSupervisorV1, WorkerProgramV1,
 };
 use pos_runtime::community_plugin_host::{
-    classify_pass_failure, CommunityPassOutcomeV1, CommunityPluginHostAbiV1,
+    classify_pass_failure, AtomicCommitFailureV1, CommunityPassOutcomeV1, CommunityPluginHostAbiV1,
     CommunityPluginHostErrorV1, CommunityPluginModeV1 as Mode, PassResultV1,
     PLUGIN_RELEASE_ACTIVATED_EVENT_TYPE_V1,
 };
@@ -153,17 +153,33 @@ pub fn pass_refusal(result: &PassResultV1) -> String {
     format!("{refusal} host={}", host_rendering(*host))
 }
 
-/// The host error in the closed names the profile defines, so a change of the
-/// Rust type does not change conformance data.
-fn host_rendering(host: CommunityPluginHostErrorV1) -> String {
-    let class = match host {
-        CommunityPluginHostErrorV1::ComponentTrap { class } => format!(" class={}", class.name()),
-        _ => String::new(),
-    };
-    let basis = host
-        .basis_name()
-        .map_or_else(String::new, |basis| format!(" basis={basis}"));
-    format!("{}{class}{basis}", host.name())
+/// The host error in the closed names the profile defines, with every payload,
+/// so a change of the Rust type does not change conformance data.
+#[must_use]
+pub fn host_rendering(host: CommunityPluginHostErrorV1) -> String {
+    let mut rendering = host.name().to_owned();
+    if let Some(basis) = host.basis_name() {
+        rendering.push_str(" basis=");
+        rendering.push_str(basis);
+    }
+    if let CommunityPluginHostErrorV1::ComponentTrap { class } = host {
+        rendering.push_str(" class=");
+        rendering.push_str(class.name());
+    }
+    if let CommunityPluginHostErrorV1::MissingFeature { index }
+    | CommunityPluginHostErrorV1::CapabilityDenied { index } = host
+    {
+        rendering.push_str(" index=");
+        rendering.push_str(&index.to_string());
+    }
+    if let CommunityPluginHostErrorV1::AtomicCommitFailed { failure } = host {
+        rendering.push_str(" failure=");
+        rendering.push_str(match failure {
+            AtomicCommitFailureV1::DeterministicTypedResult => "DeterministicTypedResult",
+            AtomicCommitFailureV1::Operational => "Operational",
+        });
+    }
+    rendering
 }
 
 /// The typed refusal of a registration `claim`, or `accepted`.

@@ -54,9 +54,65 @@ fn domain_hash(name: &str, preimage: &[u8]) -> Hash {
     Hash::from_bytes(*blake3::hash(&input).as_bytes())
 }
 
-/// Every proper prefix, a trailing byte, another version and an oversized
-/// input are all refused.
-fn assert_strict<T>(golden: &[u8], decode: impl Fn(&[u8]) -> Result<T, Error>) {
+/// Where each CBOR head starts, its major type and argument, and its length.
+/// Every argument in these records is one byte or less.
+fn heads(encoded: &[u8]) -> Vec<(usize, u8, u8, usize)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < encoded.len() {
+        let (major, info) = (encoded[at] >> 5, encoded[at] & 0x1f);
+        let (argument, length) = if info == 24 {
+            (encoded[at + 1], 2)
+        } else {
+            (info, 1)
+        };
+        found.push((at, major, argument, length));
+        at += length;
+        if major == 2 || major == 3 {
+            at += usize::from(argument);
+        }
+    }
+    found
+}
+
+/// Every head written one width longer than preferred is refused.
+fn assert_preferred_heads<T>(golden: &[u8], decode: impl Fn(&[u8]) -> Result<T, Error>) {
+    for (at, major, argument, length) in heads(golden) {
+        // Major type 7 is the null simple value, which has no argument.
+        if major == 7 {
+            continue;
+        }
+        let wider = if length == 1 {
+            vec![(major << 5) | 0x18, argument]
+        } else {
+            vec![(major << 5) | 0x19, 0, argument]
+        };
+        let mut changed = golden.to_vec();
+        changed.splice(at..at + length, wider);
+        assert!(decode(&changed).is_err(), "head at {at}");
+    }
+}
+
+/// Zeroing any 32-byte value is refused, except the store nonce at `nonce`.
+fn assert_nonzero_digests<T>(
+    golden: &[u8],
+    nonce: Option<usize>,
+    decode: impl Fn(&[u8]) -> Result<T, Error>,
+) {
+    let values = heads(golden)
+        .into_iter()
+        .filter(|&(_, major, argument, _)| major == 2 && argument == 32);
+    for (index, (at, _, _, length)) in values.enumerate() {
+        let mut changed = golden.to_vec();
+        changed[at + length..at + length + 32].fill(0);
+        let expected = (nonce != Some(index)).then_some(Error::InvalidBinding);
+        assert_eq!(decode(&changed).err(), expected, "value {index}");
+    }
+}
+
+/// Every proper prefix, a trailing byte, another version, magic, field count or
+/// head width, and input beyond the record bound are all refused.
+fn assert_strict<T>(golden: &[u8], maximum: usize, decode: impl Fn(&[u8]) -> Result<T, Error>) {
     for length in 0..golden.len() {
         assert!(decode(&golden[..length]).is_err(), "prefix of {length}");
     }
@@ -66,8 +122,24 @@ fn assert_strict<T>(golden: &[u8], decode: impl Fn(&[u8]) -> Result<T, Error>) {
     let mut version = golden.to_vec();
     version[6] = 2;
     assert_eq!(decode(&version).err(), Some(Error::UnsupportedVersion));
-    let oversized = vec![0; 2000];
-    assert_eq!(decode(&oversized).err(), Some(Error::BoundsExceeded));
+    // A changed field count, a changed magic and a text-string magic.
+    for (at, byte) in [
+        (0, golden[0] - 1),
+        (0, golden[0] + 1),
+        (2, golden[2] ^ 1),
+        (1, 0x64),
+    ] {
+        let mut changed = golden.to_vec();
+        changed[at] = byte;
+        let refused = decode(&changed).err();
+        assert_eq!(refused, Some(Error::InvalidEncoding), "byte {at}");
+    }
+    // At the bound the bytes are parsed; one more is refused unread.
+    let at_bound = decode(&vec![0; maximum]).err();
+    assert_eq!(at_bound, Some(Error::InvalidEncoding));
+    let beyond = decode(&vec![0; maximum + 1]).err();
+    assert_eq!(beyond, Some(Error::BoundsExceeded));
+    assert_preferred_heads(golden, decode);
 }
 
 const fn coordinate_input() -> CoordinateInput {
@@ -106,6 +178,14 @@ fn the_coordinate_has_one_exact_encoding() -> TestResult {
 #[test]
 fn the_coordinate_decoder_refuses_every_other_form() -> TestResult {
     let golden = coordinate_bytes()?;
+    assert_preferred_heads(&golden, Coordinate::from_canonical_cbor);
+    // Each of the three digests of the coordinate, zeroed in place.
+    for start in [3, 37, 72] {
+        let mut changed = golden.clone();
+        changed[start..start + 32].fill(0);
+        let refused = Coordinate::from_canonical_cbor(&changed).err();
+        assert_eq!(refused, Some(Error::InvalidBinding), "{start}");
+    }
     for bytes in [&golden[..105], &[golden.clone(), vec![0]].concat()] {
         let refused = Coordinate::from_canonical_cbor(bytes).err();
         assert_eq!(refused, Some(Error::InvalidEncoding));
@@ -348,7 +428,8 @@ fn ctj1_has_one_exact_strict_encoding() -> TestResult {
     assert_eq!(adjudication.digest(), domain_hash("CTJ1", &golden));
     let decoded = Adjudication::from_canonical_cbor(&golden)?;
     assert!(*decoded.as_input() == adjudication_input());
-    assert_strict(&golden, Adjudication::from_canonical_cbor);
+    assert_strict(&golden, 1024, Adjudication::from_canonical_cbor);
+    assert_nonzero_digests(&golden, Some(6), Adjudication::from_canonical_cbor);
     Ok(())
 }
 
@@ -450,7 +531,8 @@ fn twm1_nulls_follow_the_basis() -> TestResult {
         let decoded = Marker::from_canonical_cbor(&golden)?;
         assert_eq!(decoded.coordinate_commitment(), hash(1));
         assert!(decoded.withdrawal() == withdrawal);
-        assert_strict(&golden, Marker::from_canonical_cbor);
+        assert_strict(&golden, 256, Marker::from_canonical_cbor);
+        assert_nonzero_digests(&golden, None, Marker::from_canonical_cbor);
     }
     for basis in [1, 3] {
         let refused = Marker::from_canonical_cbor(&published_marker(basis)?).err();
@@ -504,10 +586,19 @@ fn twf1_has_one_exact_strict_encoding() -> TestResult {
     assert_eq!(completion.digest(), domain_hash("TWF1", &golden));
     let decoded = Completion::from_canonical_cbor(&golden)?;
     assert!(*decoded.as_input() == COMPLETION);
-    assert_strict(&golden, Completion::from_canonical_cbor);
+    assert_strict(&golden, 256, Completion::from_canonical_cbor);
+    assert_nonzero_digests(&golden, None, Completion::from_canonical_cbor);
     for input in [
         CompletionInput {
             twm1_digest: Hash::zero(),
+            ..COMPLETION
+        },
+        CompletionInput {
+            ctw1_digest: Hash::zero(),
+            ..COMPLETION
+        },
+        CompletionInput {
+            checkpoint_digest: Hash::zero(),
             ..COMPLETION
         },
         CompletionInput {
@@ -547,12 +638,14 @@ fn tre1_has_one_exact_strict_encoding() -> TestResult {
     assert_eq!(export.digest(), domain_hash("TRE1", &golden));
     let decoded = Export::from_canonical_cbor(&golden)?;
     assert!(*decoded.as_input() == export_input());
-    assert_strict(&golden, Export::from_canonical_cbor);
+    assert_strict(&golden, 512, Export::from_canonical_cbor);
+    assert_nonzero_digests(&golden, None, Export::from_canonical_cbor);
     Ok(())
 }
 
 #[test]
 fn tre1_bounds_its_label_and_requires_its_links() -> TestResult {
+    type Change = fn(&mut ExportInput);
     let with_label = |label: &str| {
         let mut input = export_input();
         input.destination_label = label.to_owned();
@@ -560,12 +653,28 @@ fn tre1_bounds_its_label_and_requires_its_links() -> TestResult {
     };
     with_label(&"a".repeat(128))?;
     with_label("\u{7f}\u{a0}")?;
-    for label in ["", "a\n", "a\0", "a\u{80}", "a\u{9f}", &"a".repeat(129)] {
+    with_label("a ")?;
+    for label in [
+        "",
+        "a\n",
+        "a\0",
+        "a\u{1f}",
+        "a\u{80}",
+        "a\u{9f}",
+        &"a".repeat(129),
+    ] {
         assert_eq!(with_label(label).err(), Some(Error::InvalidBinding));
     }
-    let mut input = export_input();
-    input.trc1_digest = Hash::zero();
-    assert_eq!(Export::new(input).err(), Some(Error::InvalidBinding));
+    let zeroed: [Change; 3] = [
+        |input| input.coordinate_commitment = Hash::zero(),
+        |input| input.trn1_digest = Hash::zero(),
+        |input| input.trc1_digest = Hash::zero(),
+    ];
+    for change in zeroed {
+        let mut input = export_input();
+        change(&mut input);
+        assert_eq!(Export::new(input).err(), Some(Error::InvalidBinding));
+    }
     Ok(())
 }
 
@@ -586,7 +695,8 @@ fn tpn1_and_chw1_have_exact_strict_encodings() -> TestResult {
     assert_eq!(pin.digest(), domain_hash("TPN1", &golden));
     let decoded = Pin::from_canonical_cbor(&golden)?;
     assert!(*decoded.as_input() == pin_input());
-    assert_strict(&golden, Pin::from_canonical_cbor);
+    assert_strict(&golden, 256, Pin::from_canonical_cbor);
+    assert_nonzero_digests(&golden, Some(0), Pin::from_canonical_cbor);
 
     let golden = record(
         b"CHW1",
@@ -597,7 +707,8 @@ fn tpn1_and_chw1_have_exact_strict_encodings() -> TestResult {
     assert_eq!(high_water.digest(), domain_hash("CHW1", &golden));
     let decoded = HighWater::from_canonical_cbor(&golden)?;
     assert!(*decoded.as_input() == high_water_input());
-    assert_strict(&golden, HighWater::from_canonical_cbor);
+    assert_strict(&golden, 256, HighWater::from_canonical_cbor);
+    assert_nonzero_digests(&golden, Some(0), HighWater::from_canonical_cbor);
     Ok(())
 }
 
@@ -608,9 +719,22 @@ fn store_identifiers_follow_the_governance_rule() -> TestResult {
         input.publication_store_id = id.to_owned();
         HighWater::new(input)
     };
-    with_id("0")?;
-    with_id(&"a".repeat(128))?;
-    for id in ["", "A", "-a", "a b", "aB", &"a".repeat(129)] {
+    for id in ["0", "z9", "a.", "a_", "a/", "a-", &"a".repeat(128)] {
+        with_id(id)?;
+    }
+    for id in [
+        "",
+        "A",
+        "-a",
+        ".a",
+        "_a",
+        "/a",
+        "a b",
+        "aB",
+        "a:",
+        "a\u{e9}",
+        &"a".repeat(129),
+    ] {
         assert_eq!(with_id(id).err(), Some(Error::InvalidBinding), "{id:?}");
     }
     let mut input = high_water_input();
@@ -635,12 +759,20 @@ fn a_pin_time_is_an_exact_utc_second() -> TestResult {
         "2023-02-28T00:00:00Z",
         "2026-04-30T00:00:00Z",
         "2026-01-31T00:00:00Z",
+        "9999-12-31T23:59:59Z",
     ] {
         with_time(time)?;
     }
     for time in [
         "2026-12-22T23:59:59",
         "2026-12-22t23:59:59Z",
+        "2026-12-22T23:59:59z",
+        "2026/12-22T23:59:59Z",
+        "2026-12/22T23:59:59Z",
+        "2026-12-22T23.59:59Z",
+        "2026-12-22T23:59.59Z",
+        "2026-12-22T23:59:59Z0",
+        "+026-12-22T23:59:59Z",
         "2026-12-22T23:59:5aZ",
         "2023-02-29T00:00:00Z",
         "1900-02-29T00:00:00Z",
@@ -663,5 +795,96 @@ fn a_pin_time_is_an_exact_utc_second() -> TestResult {
     let mut input = pin_input();
     input.checkpoint_digest = Hash::zero();
     assert_eq!(Pin::new(input).err(), Some(Error::InvalidBinding));
+    Ok(())
+}
+
+#[test]
+fn ctj1_times_stop_at_the_signed_maximum() -> TestResult {
+    const MAXIMUM: u64 = i64::MAX.unsigned_abs();
+    let at = |second: u64, horizon: u64| {
+        let mut input = adjudication_input();
+        input.trusted_second = second;
+        input.evidence_not_after_micros = horizon;
+        Adjudication::new(input)
+    };
+    for (second, horizon) in [(0, 1), (MAXIMUM, MAXIMUM)] {
+        let encoded = at(second, horizon)?.to_canonical_cbor();
+        let decoded = Adjudication::from_canonical_cbor(&encoded)?;
+        assert_eq!(decoded.as_input().trusted_second, second);
+        assert_eq!(decoded.as_input().evidence_not_after_micros, horizon);
+    }
+    for (second, horizon) in [(MAXIMUM + 1, 1), (0, MAXIMUM + 1), (0, 0)] {
+        assert_eq!(at(second, horizon).err(), Some(Error::BoundsExceeded));
+    }
+    Ok(())
+}
+
+#[test]
+fn twm1_decodes_no_partly_null_form() -> TestResult {
+    let checkpoint = Value::Array(vec![uint(4), digest_value(5)]);
+    for basis in [0, 1, 2] {
+        for present in 0..8_u8 {
+            let field = |bit: u8, value: Value| {
+                if present & bit == 0 {
+                    Value::Null
+                } else {
+                    value
+                }
+            };
+            let encoded = record(
+                b"TWM1",
+                vec![
+                    digest_value(1),
+                    field(1, digest_value(2)),
+                    field(2, digest_value(3)),
+                    uint(basis),
+                    field(4, checkpoint.clone()),
+                ],
+            )?;
+            let admitted = present == if basis == 1 { 0 } else { 7 };
+            let decoded = Marker::from_canonical_cbor(&encoded);
+            assert_eq!(decoded.is_ok(), admitted, "{basis} {present}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn over_long_texts_are_refused_when_decoding() -> TestResult {
+    let long_id = record(
+        b"CHW1",
+        vec![
+            text(&"a".repeat(129)),
+            digest_value(4),
+            uint(8),
+            digest_value(6),
+        ],
+    )?;
+    let refused = HighWater::from_canonical_cbor(&long_id).err();
+    assert_eq!(refused, Some(Error::BoundsExceeded));
+    let long_label = record(
+        b"TRE1",
+        vec![
+            digest_value(1),
+            digest_value(2),
+            digest_value(3),
+            text(&"a".repeat(129)),
+            uint(4),
+        ],
+    )?;
+    let refused = Export::from_canonical_cbor(&long_label).err();
+    assert_eq!(refused, Some(Error::BoundsExceeded));
+    let long_time = record(
+        b"TPN1",
+        vec![
+            text("owner"),
+            digest_value(4),
+            uint(7),
+            digest_value(5),
+            text("2026-12-22T23:59:59Z0"),
+        ],
+    )?;
+    let refused = Pin::from_canonical_cbor(&long_time).err();
+    assert_eq!(refused, Some(Error::BoundsExceeded));
     Ok(())
 }

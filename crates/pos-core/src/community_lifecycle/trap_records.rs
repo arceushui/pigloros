@@ -44,6 +44,10 @@ pub struct CommunityTrapAdjudicationInputV1 {
     /// Digest of the covering checkpoint.
     pub checkpoint_digest: Hash,
     /// Trap class the owner's own re-execution produced.
+    ///
+    /// The record holds only the coordinate's commitment, so comparing this
+    /// with the coordinate's class is the admitting owner's check, not the
+    /// decoder's.
     pub reexecution_trap_class: ComponentTrapClassV1,
     /// Trust policy snapshot the re-execution was gated under.
     pub current_tps1_digest: Hash,

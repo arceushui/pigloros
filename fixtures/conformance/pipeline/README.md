@@ -68,8 +68,7 @@ ownership with `ReservedHostDraft`, the same refusal as the first-party
 proposal of that type, and `classify_pass_failure` classifies both as
 `Unrelated`, so the community host does not take the refusal as its own: the
 whole pass commits nothing, no Plugin is quarantined, the community receipt is
-discarded, and the next pass with the guest unsteered commits both Events. The
-`COMMUNITY-RESERVED-PROPOSAL` exclusion was removed in place.
+discarded, and the next pass with the guest unsteered commits both Events.
 
 `PCF-CPH-005` to `PCF-CPH-009` cover failure containment and fail-closed
 composition. A Driver of either class that fails while it stages (a real guest
@@ -158,7 +157,8 @@ records the same values on each.
 Every `PCH1` case (`PCF-CPH-001` to `PCF-CPH-019`) is mandatory and applicable
 and has exactly one runner, in manifest order; the runner asserts that none is
 skipped. A refusal that the community host takes as its own is captured with the
-host error's closed name and class or basis name, not its Rust `Debug` output.
+host error's closed name and each value it carries (basis, class, index or
+failure), not its Rust `Debug` output.
 
 ### Composition fallback cases
 
@@ -219,8 +219,8 @@ one ledger row, swaps the registry entry and the host member, and the next pass
 commits the candidate's Event. An owner return to the revoked primary is
 refused at the trust gate (`ReleaseNotCurrent`). The case runs in Local and
 Air-Gapped mode on both stores and records whether the Air-Gapped observations
-equal the Local ones. Other cases cover codes 1 and 3,
-the chain, owner actions, manual mode, port refusals and pre-commit refusals in
+equal the Local ones. Other cases cover codes 1 and 3, the chain, owner
+actions, manual mode, port refusals and pre-commit refusals in
 `crates/pos-plugin-supervisor/tests/composition_fallback_public.rs`.
 
 ## `v1/legacy-eval-history.json` (`PLH1`, version 1)
