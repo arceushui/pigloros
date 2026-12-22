@@ -311,6 +311,7 @@ pub struct ConformanceTrustAdmissionV1<'a> {
     earlier: Vec<ChainLink>,
     nodes: RevocationNodes<'a>,
     snapshot_revoked_key_ids: Vec<[u8; 32]>,
+    snapshot_valid_through: String,
     standing: Result<(), TrustFault>,
 }
 
@@ -372,6 +373,7 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
             earlier: policies,
             nodes,
             snapshot_revoked_key_ids,
+            snapshot_valid_through: snapshot.offline_valid_through,
             standing,
         })
     }
@@ -380,6 +382,25 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
     #[must_use]
     pub const fn policy(&self) -> &ConformanceTrustPolicyV1 {
         &self.current.0
+    }
+
+    /// Whether the chain still stands at `trusted_utc_second`, which may be later than the
+    /// second the admission was loaded at.
+    ///
+    /// # Errors
+    /// Returns the refusal of a chain that was rolled back, or
+    /// [`ConformanceKeyRefusalV1::SnapshotStale`] when the second is not before the
+    /// `offline_valid_through` of the current CTP1 policy or of the TPS1 snapshot.
+    pub fn check_standing_at(
+        &self,
+        trusted_utc_second: i64,
+    ) -> Result<(), ConformanceKeyRefusalV1> {
+        self.standing?;
+        let bounds = [
+            self.current.0.offline_valid_through.as_str(),
+            self.snapshot_valid_through.as_str(),
+        ];
+        Ok(standing_at(false, bounds, trusted_utc_second)?)
     }
 
     /// The BLAKE3 digest of the current CTP1 policy's exact bytes.

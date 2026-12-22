@@ -417,11 +417,7 @@ fn a_changed_and_resealed_field_fails_the_old_signature() -> TestResult {
     let fields = fields_of(&signed)?;
     for (index, value) in other_values().into_iter().enumerate().skip(2) {
         let envelope = spliced(&signed, sealed(with(&fields, index, value))?)?;
-        let expected = match index {
-            7 => Error::TrustPolicyNotOnChain,
-            8 => Error::SnapshotBinding,
-            _ => Error::Signature(DsseSignatureErrorV1::InvalidSignature),
-        };
+        let expected = Error::Signature(DsseSignatureErrorV1::InvalidSignature);
         assert_eq!(
             refusal(verify(&trust, &envelope)?)?,
             expected,
@@ -444,7 +440,10 @@ fn a_signed_record_that_breaks_a_rule_is_refused() -> TestResult {
         (5, Value::Null),
         (9, text("2027-01-15 08:00:00Z")),
         (10, text("2027-04-15")),
+        (2, text("Store")),
+        (2, text("-store")),
         (10, text(ISSUED)),
+        (10, text("2027-01-15T07:59:59Z")),
         (10, text("2027-04-15T08:00:01Z")),
     ];
     for (index, value) in out_of_bounds {
@@ -457,11 +456,8 @@ fn a_signed_record_that_breaks_a_rule_is_refused() -> TestResult {
     }
     let mut short = fields.clone();
     short.remove(6);
-    let malformed = [
-        short,
-        with(&fields, 3, Value::Bytes(vec![5; 31])),
-        with(&fields, 6, text("root")),
-    ];
+    let mut malformed = vec![short, with(&fields, 3, Value::Bytes(vec![5; 31]))];
+    malformed.extend((2..11).map(|index| with(&fields, index, Value::Bool(true))));
     for fields in malformed {
         let envelope = envelope_of(sealed(fields)?, HISTORY)?;
         assert_eq!(
@@ -577,6 +573,8 @@ fn a_revoked_checkpoint_is_refused_in_both_modes() -> TestResult {
         let outcome = verify_at(&trust, signed.envelope(), NOW, mode)?;
         assert_eq!(refusal(outcome)?, Error::Revoked);
     }
+    let next = request(Predecessor::After(&signed));
+    assert_eq!(refusal(sign(&trust, NOW, next)?)?, Error::Revoked);
     Ok(())
 }
 
@@ -604,6 +602,11 @@ fn an_unreadable_revocation_set_refuses_the_checkpoint() -> TestResult {
         refusal(verify(&policy_trust, signed.envelope())?)?,
         Error::RevocationLookup(Refusal::RevocationSet)
     );
+    let next = request(Predecessor::After(&signed));
+    assert_eq!(
+        refusal(sign(&policy_trust, NOW, next)?)?,
+        Error::RevocationLookup(Refusal::RevocationSet)
+    );
     Ok(())
 }
 
@@ -626,7 +629,7 @@ fn a_window_that_breaks_a_rule_is_not_signed() -> TestResult {
             "{until}"
         );
     }
-    for second in [i64::MIN, -100_000_000_000, i64::MAX] {
+    for second in [i64::MIN, -100_000_000_000] {
         assert_eq!(
             refusal(sign(&trust, second, request(genesis()))?)?,
             Error::Validity
@@ -761,5 +764,75 @@ fn only_a_reader_refuses_a_future_or_stale_checkpoint() -> TestResult {
     for second in [NOW - 1, UNTIL_SECOND] {
         assert_eq!(verify_at(&trust, envelope, second, Mode::Writer)??, signed);
     }
+    Ok(())
+}
+
+#[test]
+fn a_signed_record_must_name_a_policy_and_its_snapshot_on_the_chain() -> TestResult {
+    let trust = Trust::standard()?;
+    let fields = fields_of(&signed_second(&trust)?)?;
+    for (index, expected) in [
+        (7, Error::TrustPolicyNotOnChain),
+        (8, Error::SnapshotBinding),
+    ] {
+        let envelope = envelope_of(sealed(with(&fields, index, bytes(9)))?, HISTORY)?;
+        assert_eq!(refusal(verify(&trust, &envelope)?)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn bytes_that_are_not_canonical_are_refused() -> TestResult {
+    let trust = Trust::standard()?;
+    let signed = signed_genesis(&trust)?;
+    let mut spaced = signed.envelope().to_vec();
+    spaced.push(b' ');
+    assert_eq!(
+        refusal(verify(&trust, &spaced)?)?,
+        Error::Envelope(DsseParseErrorV1::Malformed)
+    );
+    let mut payload = signed.checkpoint().to_canonical_cbor()?;
+    payload.push(0);
+    let trailing = DsseEnvelopeV1::sign(
+        HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1,
+        payload,
+        &signing_key(HISTORY),
+    )
+    .to_canonical_json();
+    assert_eq!(
+        refusal(verify(&trust, &trailing)?)?,
+        Error::Record(Record::InvalidEncoding)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_admission_that_does_not_stand_refuses_in_both_modes() -> TestResult {
+    let standard = Trust::standard()?;
+    let signed = signed_genesis(&standard)?;
+
+    // 2029-01-01T00:00:00Z, the end of the policy, after the admission was loaded.
+    let end = 1_861_920_000;
+    let stale = Error::SignerNotAdmitted(Refusal::SnapshotStale);
+    for mode in [Mode::Reader, Mode::Writer] {
+        let outcome = verify_at(&standard, signed.envelope(), end, mode)?;
+        assert_eq!(refusal(outcome)?, stale);
+    }
+    for second in [end, i64::MAX] {
+        assert_eq!(
+            refusal(sign(&standard, second, request(genesis()))?)?,
+            stale
+        );
+    }
+
+    // A second epoch that does not link to the first rolls the chain back.
+    let mut rolled_back = standard;
+    rolled_back.push(|policy| policy.previous_policy_digest = None)?;
+    let expected = Error::SignerNotAdmitted(Refusal::RolledBack);
+    assert_eq!(refusal(verify(&rolled_back, signed.envelope())?)?, expected);
+    assert_eq!(
+        refusal(sign(&rolled_back, NOW, request(genesis()))?)?,
+        expected
+    );
     Ok(())
 }
