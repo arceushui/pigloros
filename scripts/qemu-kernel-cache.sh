@@ -12,11 +12,12 @@
 #   fetch ARCH DIR   download ARCH's published cache into DIR; print hit=true,
 #                    or hit=false when nothing is published for this kernel
 #   publish ARCH DIR (main only) publish DIR as a new release for ARCH's kernel
-#   prune ARCH       (main only) delete ARCH's releases for other kernel
+#   prune ARCH       (main only) delete ARCH's superseded releases of the
+#                    current kernel, its releases for other kernel
 #                    derivations once they are a week old, keeping the newest
 #                    of them (so one stale release per architecture stays until
-#                    a newer kernel replaces it), and ARCH's unpublished
-#                    drafts; does nothing unless this run is main's tip
+#                    a newer kernel replaces it), and its drafts once they are
+#                    a day old; does nothing unless this run is main's tip
 #   selftest DIR     (pull requests; needs jq, which the hosted Ubuntu runners
 #                    ship) run the same signing, verifying and import
 #                    code on a throwaway input-addressed path with a throwaway
@@ -223,19 +224,23 @@ import_cache() {
   import_paths "$2" "${paths[@]}"
 }
 
-# Every kernel cache release of every architecture and key, one
-# "TAG<TAB>STATE<TAB>CREATED" line each: a published release holding its fully
-# uploaded asset, or a draft, whose upload never finished.
+# Every kernel cache release of every architecture and key, newest first, one
+# "TAG<TAB>STATE<TAB>TIME<TAB>ID<TAB>RUN<TAB>ATTEMPT" line each: a published
+# release holding its fully uploaded asset, timed by that upload, or a draft,
+# whose upload never finished, timed by its last change. The run id and attempt
+# order releases of the same second. A release without a tag name is not one.
 kernel_releases() {
   gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '.[]
-    | select(.tag_name | test("^qemu-kernel-.+-[0-9a-z]{32}[.][0-9]+[.][0-9]+$"))
-    | .tag_name as $tag
-    | if .draft then [$tag, "draft", .created_at]
+    | (.tag_name // "") as $tag
+    | select($tag | test("^qemu-kernel-.+-[0-9a-z]{32}[.][0-9]+[.][0-9]+$"))
+    | ($tag | split(".")) as $parts
+    | if .draft then [$tag, "draft", (.updated_at // .created_at), .id, $parts[-2], $parts[-1]]
       else (.assets[]
-        | select(.state == "uploaded" and .name == ($tag | sub("[.][0-9]+[.][0-9]+$"; ".tar")))
-        | [$tag, "published", .created_at])
+        | select(.state == "uploaded" and .name == ($parts[:-2] | join(".")) + ".tar")
+        | [$tag, "published", .created_at, .id, $parts[-2], $parts[-1]])
       end
-    | @tsv'
+    | @tsv' |
+    LC_ALL=C sort -t $'\t' -k3,3r -k5,5nr -k6,6nr
 }
 
 # The archive holds only the binary cache's regular files and directories,
@@ -259,7 +264,7 @@ require_cache_archive() {
 }
 
 fetch_cache() {
-  local name releases tag state created newest="" newest_created="" downloads
+  local name releases tag state rest newest="" downloads
   # The directory is emptied before unpacking, so refuse anything but a plain
   # absolute path at least two levels deep, even when nothing is fetched.
   if ! [[ $2 =~ ^(/[A-Za-z0-9._+-]+){2,}$ ]] || [[ /$2/ == */../* || /$2/ == */./* ]]; then
@@ -268,10 +273,11 @@ fetch_cache() {
   fi
   name="$(cache_key "$1")"
   releases="$(kernel_releases)"
-  while IFS=$'\t' read -r tag state created; do
-    if [[ ${tag} == "${name}".* && ${state} == published && ${created} > ${newest_created} ]]; then
+  while IFS=$'\t' read -r tag state rest; do
+    # The tag without its run id and attempt is exactly the key.
+    if [[ ${state} == published && ${tag%.*.*} == "${name}" ]]; then
       newest="${tag}"
-      newest_created="${created}"
+      break
     fi
   done <<<"${releases}"
   name+=.tar
@@ -324,13 +330,16 @@ publish_cache() {
 # prunes nothing, so a rerun of an older commit cannot delete the kernel that
 # pull requests fetch. When a push that touches none of the workflow's paths
 # lands after a kernel-touching one, the earlier run is no longer the tip and
-# pruning waits for the next kernel-touching push. A published release goes
-# only when it is more than a week old and is not the newest release besides
-# the current kernel's; that guards a push landing between the tip check and
-# the listing. A draft was never fetchable, and main runs do not overlap, so a
-# draft left by an interrupted publish goes at once.
+# pruning waits for the next kernel-touching push.
+#
+# Of the current kernel only the newest release stays. A release of another
+# kernel goes only when it is more than a week old and is not the newest of
+# those; that guards a push landing between the tip check and the listing. A
+# draft was never fetchable and goes after a day, longer than any publish.
 prune() {
-  local current releases tag state created cutoff others tip
+  local LC_ALL=C
+  local current releases tag state created id rest cutoff draft_cutoff tip
+  local current_kept=false other_kept=false
   # A rerun of an older main commit must not prune: the kernel pull requests
   # fetch belongs to main's tip.
   tip="$(gh api "repos/${GH_REPO}/commits/main" --jq .sha)"
@@ -340,29 +349,33 @@ prune() {
   fi
   current="$(cache_key "$1")"
   cutoff="$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+  draft_cutoff="$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)"
   releases="$(kernel_releases)"
-  others=""
-  while IFS=$'\t' read -r tag state created; do
-    if [[ ${tag} != qemu-kernel-*-"$1"-* ]]; then
+  while IFS=$'\t' read -r tag state created id rest; do
+    # The architecture is the field right before the derivation hash.
+    if ! [[ ${tag} =~ ^qemu-kernel-.+-$1-[0-9a-z]{32}[.][0-9]+[.][0-9]+$ ]]; then
       continue
     fi
     if [[ ${state} == draft ]]; then
-      # A draft has no tag to clean up.
-      gh release delete "${tag}" --yes
-    elif [[ ${tag} != "${current}".* ]]; then
-      others+="${tag}"$'\t'"${created}"$'\n'
+      # By id: a draft's tag name need not be unique.
+      if [[ ${created} < "${draft_cutoff}" ]]; then
+        gh api -X DELETE "repos/${GH_REPO}/releases/${id}"
+      fi
+      continue
     fi
+    if [[ ${tag%.*.*} == "${current}" ]]; then
+      if [[ ${current_kept} == false ]]; then
+        current_kept=true
+        continue
+      fi
+    elif [[ ${other_kept} == false ]]; then
+      other_kept=true
+      continue
+    elif ! [[ ${created} < "${cutoff}" ]]; then
+      continue
+    fi
+    gh release delete "${tag}" --cleanup-tag --yes
   done <<<"${releases}"
-  if [[ -z ${others} ]]; then
-    return 0
-  fi
-  others="$(printf '%s' "${others}" | sort -t $'\t' -k2,2r)"
-  # The first line is the newest other release, which is kept.
-  while IFS=$'\t' read -r tag created; do
-    if [[ ${created} < "${cutoff}" ]]; then
-      gh release delete "${tag}" --cleanup-tag --yes
-    fi
-  done < <(printf '%s\n' "${others}" | tail -n +2)
 }
 
 # A path the store did not build or substitute from a trusted cache: built
