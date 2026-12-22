@@ -44,7 +44,7 @@ PRODUCER_SHA256 = {
     "scripts/check_owner_runtime_custody_policy.py": "944afcaf83ff40b05c867c1ef59aeae124824b1e2cc3ca605f901cbf0f1a1563",
     "scripts/install-pinned-nix.sh": "f8935b411c586d0fdebf1c24aca650459bd166593ab3025ed0df05e4e2012a72",
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
-    "scripts/qemu-kernel-cache.sh": "535ee403395c71ad9962a8ca25c6aa0b1763e378c6c29e6c2a09407c443022fd",
+    "scripts/qemu-kernel-cache.sh": "a9af604d22ad50a3032abe1a8e8ce5eab3bf4d176dc79b61a4da8ee3d4ec73e7",
     "scripts/qemu-closure-evidence.sh": "a4f61eeeb0ebd9587c986440966695c681217743b41098e3024c1e16fbabca6d",
     "scripts/provider_conformance_report.py": "6a5854b39c984667dfa4c449d85d5ca7c1c1537c2e550a81273d4e03e3c47dec",
     "scripts/provider_records.py": "e3b6366d46054a63d817b64b3139fffc4fbca131d0e62e50dec2ae3795871296",

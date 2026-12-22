@@ -12,8 +12,8 @@
 #   fetch ARCH DIR   download ARCH's published cache into DIR; print hit=true,
 #                    or hit=false when nothing is published for this kernel
 #   publish ARCH DIR (main only) publish DIR as a new release for ARCH's kernel
-#   prune ARCH       (main only) delete ARCH's superseded releases of the
-#                    current kernel, its releases for other kernel
+#   prune ARCH       (main only) delete ARCH's releases of the current kernel
+#                    an hour after a newer one supersedes them, its releases for other kernel
 #                    derivations once they are a week old, keeping the newest
 #                    of them (so one stale release per architecture stays until
 #                    a newer kernel replaces it), and its drafts once they are
@@ -228,16 +228,26 @@ import_cache() {
 # "TAG<TAB>STATE<TAB>TIME<TAB>ID<TAB>RUN<TAB>ATTEMPT" line each: a published
 # release holding its fully uploaded asset, timed by that upload, or a draft,
 # whose upload never finished, timed by its last change. The run id and attempt
-# order releases of the same second. A release without a tag name is not one.
+# order releases of the same second. A release without a tag name, a numeric id
+# or a timestamp gets no line, so no field is ever empty and the fields cannot
+# shift.
 kernel_releases() {
-  gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '.[]
+  gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '
+    def timestamp: strings
+      | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"));
+    .[]
     | (.tag_name // "") as $tag
     | select($tag | test("^qemu-kernel-.+-[0-9a-z]{32}[.][0-9]+[.][0-9]+$"))
     | ($tag | split(".")) as $parts
-    | if .draft then [$tag, "draft", (.updated_at // .created_at), .id, $parts[-2], $parts[-1]]
-      else (.assets[]
+    | (.id | numbers | tostring | select(test("^[0-9]+$"))) as $id
+    | if .draft then
+        ((.updated_at | timestamp) // (.created_at | timestamp)) as $time
+        | [$tag, "draft", $time, $id, $parts[-2], $parts[-1]]
+      else
+        (.assets // [])[]
         | select(.state == "uploaded" and .name == ($parts[:-2] | join(".")) + ".tar")
-        | [$tag, "published", .created_at, .id, $parts[-2], $parts[-1]])
+        | (.created_at | timestamp) as $time
+        | [$tag, "published", $time, $id, $parts[-2], $parts[-1]]
       end
     | @tsv' |
     LC_ALL=C sort -t $'\t' -k3,3r -k5,5nr -k6,6nr
@@ -332,14 +342,16 @@ publish_cache() {
 # lands after a kernel-touching one, the earlier run is no longer the tip and
 # pruning waits for the next kernel-touching push.
 #
-# Of the current kernel only the newest release stays. A release of another
-# kernel goes only when it is more than a week old and is not the newest of
-# those; that guards a push landing between the tip check and the listing. A
-# draft was never fetchable and goes after a day, longer than any publish.
+# Of the current kernel the newest release stays, and the ones it superseded go
+# once it is an hour old: a fetch that listed before it was published may still
+# be downloading one of them. A release of another kernel goes only when it is
+# more than a week old and is not the newest of those; that guards a push
+# landing between the tip check and the listing. A draft was never fetchable and
+# goes after a day, longer than any publish.
 prune() {
   local LC_ALL=C
-  local current releases tag state created id rest cutoff draft_cutoff tip
-  local current_kept=false other_kept=false
+  local current releases tag state created id rest cutoff draft_cutoff superseded_cutoff tip
+  local current_time="" other_kept=false
   # A rerun of an older main commit must not prune: the kernel pull requests
   # fetch belongs to main's tip.
   tip="$(gh api "repos/${GH_REPO}/commits/main" --jq .sha)"
@@ -350,6 +362,7 @@ prune() {
   current="$(cache_key "$1")"
   cutoff="$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)"
   draft_cutoff="$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)"
+  superseded_cutoff="$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)"
   releases="$(kernel_releases)"
   while IFS=$'\t' read -r tag state created id rest; do
     # The architecture is the field right before the derivation hash.
@@ -364,8 +377,10 @@ prune() {
       continue
     fi
     if [[ ${tag%.*.*} == "${current}" ]]; then
-      if [[ ${current_kept} == false ]]; then
-        current_kept=true
+      if [[ -z ${current_time} ]]; then
+        current_time="${created}"
+        continue
+      elif ! [[ ${current_time} < "${superseded_cutoff}" ]]; then
         continue
       fi
     elif [[ ${other_kept} == false ]]; then

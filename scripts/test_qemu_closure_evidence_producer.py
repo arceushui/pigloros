@@ -2058,7 +2058,7 @@ esac
     OLD = "2026-01-01T00:00:00Z"
     TIP = "0123456789abcdef0123456789abcdef01234567"
     TIP_CALL = "gh api repos/owner/repo/commits/main --jq .sha"
-    LISTING = "gh api --paginate repos/owner/repo/releases?per_page=100 --jq .[]"
+    LISTING = "gh api --paginate repos/owner/repo/releases?per_page=100 --jq "
 
     @staticmethod
     def tag(asset: str, run: int = 1, attempt: int = 1) -> str:
@@ -2105,6 +2105,10 @@ case "$1 $2" in
 esac
 """)
         (self.bin / "gh").chmod(0o755)
+
+    @staticmethod
+    def ago(minutes: int = 0) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60 * minutes))
 
     def archive(self, *members: tuple[str, str]) -> pathlib.Path:
         source = self.base / "source"
@@ -2295,7 +2299,7 @@ esac
         ])
 
     def test_prune_deletes_this_architectures_day_old_drafts_by_id(self):
-        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        recent = self.ago()
         self.stub_gh(releases=(
             self.release(self.ASSET, draft=True, state="starter", release_id=11),
             self.release(self.OLD_ASSET, draft=True, release_id=12),
@@ -2309,13 +2313,61 @@ esac
             "gh api -X DELETE repos/owner/repo/releases/12",
         ])
 
-    def test_prune_keeps_only_the_newest_release_of_the_current_kernel(self):
+    def test_prune_deletes_superseded_releases_of_the_current_kernel_after_an_hour(self):
         superseded = self.tag(self.ASSET, 1)
-        self.stub_gh(releases=(self.release(self.ASSET, tag=superseded),
-                               self.release(self.ASSET, tag=self.tag(self.ASSET, 2))))
+        for minutes, deleted in ((5, False), (55, False), (65, True)):
+            with self.subTest(minutes=minutes):
+                self.log.unlink(missing_ok=True)
+                self.stub_gh(releases=(
+                    self.release(self.ASSET, tag=superseded),
+                    self.release(self.ASSET, self.ago(minutes=minutes), self.tag(self.ASSET, 2)),
+                ))
+                result = self.run_cache("prune", "x86_64")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.gh_calls()[2:],
+                                 [f"gh release delete {superseded} --cleanup-tag --yes"] if deleted else [])
+
+    def test_prune_times_a_draft_by_its_last_change_or_else_its_creation(self):
+        old, recent = self.OLD, self.ago(minutes=60)
+        cases = ((11, recent, old), (12, old, recent), (13, "", old), (14, None, old), (15, "", recent))
+        drafts = []
+        for release_id, updated, created in cases:
+            draft = self.release(self.ASSET, draft=True, release_id=release_id)
+            draft.update(updated_at=updated, created_at=created)
+            drafts.append(draft)
+        absent = self.release(self.ASSET, draft=True, release_id=16)
+        del absent["updated_at"]
+        self.stub_gh(releases=(*drafts, absent))
         result = self.run_cache("prune", "x86_64")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.gh_calls()[2:], [f"gh release delete {superseded} --cleanup-tag --yes"])
+        self.assertEqual(sorted(self.gh_calls()[2:]),
+                         [f"gh api -X DELETE repos/owner/repo/releases/{i}" for i in (12, 13, 14, 16)])
+
+    def test_prune_deletes_nothing_for_rows_with_empty_or_missing_fields(self):
+        # Every release here is old, so each would be deleted if a missing
+        # field were filled by the one after it.
+        def broken(asset: str = self.OLD_ASSET, **fields) -> dict:
+            release = self.release(asset, draft=fields.pop("draft", False), release_id=7)
+            release.update(fields)
+            return release
+
+        releases = [broken(draft=True, id=value) for value in (None, "", "7", 7.5, -7)]
+        releases += [broken(draft=True, updated_at=value, created_at=value) for value in (None, "", "7")]
+        releases += [broken(tag_name=value) for value in (None, "")]
+        releases += [broken(assets=value) for value in (None, [])]
+        for value in (None, "", "yesterday"):
+            release = broken(self.ROTATED)
+            release["assets"][0]["created_at"] = value
+            releases.append(release)
+        for release in (broken(draft=True), broken()):
+            del release["id"]
+            releases.append(release)
+        # A newest other kernel, so any old release that got a row would go.
+        releases.append(self.release(self.OLD_ASSET.replace("xyz", "xy0"), self.ago(minutes=1)))
+        self.stub_gh(releases=tuple(releases))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_calls(), [self.TIP_CALL, self.LISTING])
 
     def test_prune_leaves_every_release_that_is_not_this_architectures_kernel(self):
         # Each is old and would be a candidate if it were taken for x86_64.
