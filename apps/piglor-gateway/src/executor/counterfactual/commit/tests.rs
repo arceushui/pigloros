@@ -975,15 +975,28 @@ fn a_frozen_requests_timeline_or_actor_root_is_deleted() {
     }
 }
 
+fn refuse_claim_inserts(path: &str) {
+    let connection = must(rusqlite::Connection::open(path));
+    let trigger = format!(
+        "CREATE TRIGGER refuse_claim BEFORE INSERT ON events WHEN NEW.timeline_id = '{}' \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        counterfactual_requests_timeline()
+    );
+    must(connection.execute_batch(&trigger));
+}
+
 #[test]
-fn a_claim_append_refused_after_the_content_event_is_deleted() {
-    let mut fixture = Fixture::new();
+fn a_claim_append_the_store_refuses_fails_after_the_content_event() {
+    let directory = must(tempfile::tempdir());
+    let path = directory.path().join("store.db").display().to_string();
+    let host = host_over(StoreConfig::Sqlite { path: path.clone() });
+    let mut fixture = Fixture::over(host, QuotaLimitsV1::SERVED);
     fixture.commit(&command("first"));
-    let mut inputs = sabotaged(Box::new(|host| {
-        host.freeze_timeline_for_test(counterfactual_requests_timeline());
-    }));
+    let mut inputs = sabotaged(Box::new(move |_| refuse_claim_inserts(&path)));
     let answer = fixture.run(&mut inputs, &limits(), &command("second"));
-    assert_eq!(answer, Err(CommitErrorV1::Deleted));
+    let refused = CommitErrorV1::Host(ErasureHostErrorV1::AdapterFailure);
+    assert_eq!(answer, Err(refused));
+    assert_eq!(fixture.counts(), (1, 2));
 }
 
 #[test]
@@ -999,7 +1012,8 @@ fn a_store_that_refuses_to_open_the_requests_timeline_fails_the_commit() {
         ));
     }));
     let answer = fixture.run(&mut inputs, &limits(), &command("key"));
-    assert!(matches!(answer, Err(CommitErrorV1::Host(_))));
+    let refused = CommitErrorV1::Host(ErasureHostErrorV1::AdapterFailure);
+    assert_eq!(answer, Err(refused));
 }
 
 #[test]
