@@ -150,6 +150,8 @@ TEST_ONLY_EXCLUSIONS = (
     "src/community/initialize/tests.rs",
     "src/community/extractor/tests.rs",
     "src/community/quarantine/tests.rs",
+    "src/owner_store_tests.rs",
+    "src/profile_serve/tests.rs",
     # The attempt records' test-only submodules.
     "src/attempt_records/tests/**",
     # The Windows owner bridge's #[cfg(test)] native harness; its fixtures

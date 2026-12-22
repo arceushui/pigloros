@@ -5,7 +5,7 @@
 //! the caller opens. The registered identity must be the active, undestroyed signing key of
 //! the store registry for exactly that seed, so a higher active epoch refuses the load.
 
-use pos_core::{EventStore, KeyIdentityV1};
+use pos_core::{EventStore, KeyIdentityV1, KeyRegistryStateV1};
 use pos_runtime::{GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1};
 use thiserror::Error;
 
@@ -43,16 +43,30 @@ pub fn load_gateway_revocation_signer(
         .flatten()
         .ok_or(GatewayRevocationSignerLoadErrorV1::RegistryUnavailable)
         .and_then(|registry| {
-            credentials
-                .read(
-                    GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME,
-                    GATEWAY_REVOCATION_SIGNER_SEED_BYTES,
-                )
-                .map_err(GatewayRevocationSignerLoadErrorV1::Credential)
-                .and_then(|seed| {
-                    GatewayRevocationSignerV1::from_registered_seed(identity, &seed, &registry)
-                        .map_err(GatewayRevocationSignerLoadErrorV1::Signer)
-                })
+            load_registered_gateway_revocation_signer(credentials, &registry, identity)
+        })
+}
+
+/// Build the signer of `identity` from the seed credential in `credentials`, checked
+/// against an already loaded `registry`.
+///
+/// # Errors
+/// Returns `Credential` for a missing, unprotected or oversized credential, and `Signer`
+/// for a seed that is not 32 bytes or that the registry does not authorize for `identity`.
+pub fn load_registered_gateway_revocation_signer(
+    credentials: &ExactCredentialsV1,
+    registry: &KeyRegistryStateV1,
+    identity: KeyIdentityV1,
+) -> Result<GatewayRevocationSignerV1, GatewayRevocationSignerLoadErrorV1> {
+    credentials
+        .read(
+            GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME,
+            GATEWAY_REVOCATION_SIGNER_SEED_BYTES,
+        )
+        .map_err(GatewayRevocationSignerLoadErrorV1::Credential)
+        .and_then(|seed| {
+            GatewayRevocationSignerV1::from_registered_seed(identity, &seed, registry)
+                .map_err(GatewayRevocationSignerLoadErrorV1::Signer)
         })
 }
 
