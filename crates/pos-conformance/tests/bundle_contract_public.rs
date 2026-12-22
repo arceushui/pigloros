@@ -33,6 +33,9 @@ use support::{
 };
 
 #[cfg(target_os = "linux")]
+const STOP_ATTEMPTS: usize = 5;
+
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 enum StagingMutation {
     ReplaceIdentity,
@@ -233,24 +236,71 @@ const fn required_staged_files(mutation: StagingMutation) -> usize {
 
 #[cfg(target_os = "linux")]
 #[cfg_attr(coverage_nightly, coverage(off))]
+fn open_files(process: u32) -> std::io::Result<Vec<(u64, u64, bool)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    fs::read_dir(format!("/proc/{process}/fd"))?
+        .map(|entry| {
+            let descriptor = entry?.path();
+            let file = fs::metadata(&descriptor)?;
+            // The descriptor link carries the write bit only if it is open for writing.
+            let writable = fs::symlink_metadata(&descriptor)?.mode() & 0o200 != 0;
+            Ok((file.dev(), file.ino(), writable))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn completely_written_file(writer: u32, files: &[PathBuf]) -> TestResult<&PathBuf> {
     use std::os::unix::fs::MetadataExt;
 
     // The writer is stopped, so its descriptors cannot change. A staged file exists from
     // the moment it is created, but holds all its bytes only once it has been closed.
-    let open = fs::read_dir(format!("/proc/{writer}/fd"))?
-        .map(|entry| {
-            let metadata = fs::metadata(entry?.path())?;
-            Ok((metadata.dev(), metadata.ino()))
-        })
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let open = open_files(writer)?;
     for path in files {
         let metadata = fs::metadata(path)?;
-        if !open.contains(&(metadata.dev(), metadata.ino())) {
+        let file = (metadata.dev(), metadata.ino());
+        if !open.iter().any(|&(dev, ino, _)| (dev, ino) == file) {
             return Ok(path);
         }
     }
     Err("every staged regular file is still open in the materializer".into())
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn verification_not_started(writer: u32, staging: &Path) -> TestResult<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    fs::symlink_metadata(staging)?;
+    // The checksum inventory is the last file written, and verification follows it.
+    match fs::symlink_metadata(staging.join("SHA256SUMS")) {
+        Ok(metadata) => {
+            let inventory = (metadata.dev(), metadata.ino(), true);
+            Ok(open_files(writer)?.contains(&inventory))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn stop_materializer(
+    parent: &Path,
+    child: &mut std::process::Child,
+    mutation: StagingMutation,
+) -> TestResult<(PathBuf, Vec<PathBuf>)> {
+    let staging = await_staging_directory(parent, child)?;
+    let staged_files = if mutation_requires_staged_files(mutation) {
+        await_staged_regular_files(&staging, child, mutation)?
+    } else {
+        Vec::new()
+    };
+    signal_process(child, "STOP")?;
+    await_stopped_process(child)?;
+    Ok((staging, staged_files))
 }
 
 #[cfg(target_os = "linux")]
@@ -368,6 +418,23 @@ fn mutate_live_staging(
     key: &str,
     mutation: StagingMutation,
 ) -> TestResult<String> {
+    for _ in 0..STOP_ATTEMPTS {
+        if let Some(stderr) = try_mutate_live_staging(materializer, key, mutation)? {
+            return Ok(stderr);
+        }
+    }
+    Err(format!("{mutation:?}: all {STOP_ATTEMPTS} stops came after verification began").into())
+}
+
+/// Returns `None`, without mutating anything, if the materializer was stopped too late
+/// for the mutation to be certain to precede verification.
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn try_mutate_live_staging(
+    materializer: &std::ffi::OsStr,
+    key: &str,
+    mutation: StagingMutation,
+) -> TestResult<Option<String>> {
     let root = temporary_root("materializer-staging-mutation")?;
     let _cleanup = TemporaryOutput(root.clone());
     fs::create_dir_all(&root)?;
@@ -378,14 +445,23 @@ fn mutate_live_staging(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let staging = await_staging_directory(&root, &mut child)?;
-    let staged_files = if mutation_requires_staged_files(mutation) {
-        await_staged_regular_files(&staging, &mut child, mutation)?
-    } else {
-        Vec::new()
+    let stopped = stop_materializer(&root, &mut child, mutation).and_then(|stopped| {
+        let in_time = !destination.exists() && verification_not_started(child.id(), &stopped.0)?;
+        Ok(in_time.then_some(stopped))
+    });
+    let (staging, staged_files) = match stopped {
+        Ok(Some(stopped)) => stopped,
+        not_stopped_in_time => {
+            // An exited child refuses the kill; either way the wait reaps it.
+            drop(child.kill());
+            child.wait()?;
+            return match not_stopped_in_time {
+                // Nothing was mutated yet, so a published tree only shows a late stop.
+                Err(error) if !destination.exists() => Err(error),
+                _ => Ok(None),
+            };
+        }
     };
-    signal_process(&child, "STOP")?;
-    await_stopped_process(&mut child)?;
 
     let mutation_result =
         apply_staging_mutation(&root, &staging, &staged_files, child.id(), mutation);
@@ -425,7 +501,7 @@ fn mutate_live_staging(
             "contaminated staging tree must not be published"
         );
     }
-    Ok(String::from_utf8(output.stderr)?)
+    Ok(Some(String::from_utf8(output.stderr)?))
 }
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
