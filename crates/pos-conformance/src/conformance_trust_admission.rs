@@ -29,25 +29,27 @@ use std::convert::Infallible;
 /// Declares each trust role together with the CTP1 root list it selects, so the role enum,
 /// [`ConformanceTrustRoleV1::ALL`] and [`ConformanceTrustPolicyV1::roots`] cannot drift apart.
 macro_rules! conformance_trust_roles {
-    ($($(#[$doc:meta])+ $role:ident => $roots:ident,)+) => {
+    ($($(#[doc = $doc:literal])+ $role:ident => $roots:ident,)+) => {
         /// The purpose a conformance key is admitted for. CTP1 keeps a separate root list per
         /// role.
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
         pub enum ConformanceTrustRoleV1 {
-            $($(#[$doc])+ $role,)+
+            $($(#[doc = $doc])+ $role,)+
         }
 
         impl ConformanceTrustRoleV1 {
             /// Every role, in the order of the CTP1 root lists.
-            pub const ALL: [Self; [$(ConformanceTrustRoleV1::$role),+].len()] = [$(Self::$role),+];
+            pub const ALL: [Self; [$(Self::$role),+].len()] = [$(Self::$role),+];
         }
 
         impl ConformanceTrustPolicyV1 {
             /// The roots of `role`.
             #[must_use]
             pub fn roots(&self, role: ConformanceTrustRoleV1) -> &[[u8; 32]] {
+                // Naming a list twice in this pattern does not compile.
+                let Self { $($roots,)+ .. } = self;
                 match role {
-                    $(ConformanceTrustRoleV1::$role => &self.$roots,)+
+                    $(ConformanceTrustRoleV1::$role => $roots,)+
                 }
             }
         }
