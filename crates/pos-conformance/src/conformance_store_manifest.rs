@@ -26,6 +26,8 @@ const DOMAIN: &[u8] = b"PiglorOS.ConformanceStoreManifestNode.v1";
 const MAX_NESTING_DEPTH: u8 = 4;
 /// One entry for every label byte.
 const MAX_ENTRIES: u64 = 256;
+/// The length of a space 3 key, the longest one.
+const LONGEST_KEY: usize = 66;
 
 type Entries = BTreeMap<u8, Child>;
 /// The new value of each changed key, or `None` for a deletion.
@@ -66,7 +68,7 @@ pub enum ConformanceManifestErrorV1<E> {
     /// The node source failed.
     #[error("the manifest node source failed: {0}")]
     Source(E),
-    /// A named node is absent, or the bytes under its name carry another record digest.
+    /// A named node is absent, or the record under its name is another well-formed node.
     #[error("a named manifest node is absent or differs")]
     NodeMismatch([u8; 32]),
     /// A node is oversized, does not decode, or breaks a node rule.
@@ -225,13 +227,17 @@ impl<S: ManifestNodeSourceV1> ConformanceManifestTrieV1<'_, S> {
             .node(digest)
             .map_err(ConformanceManifestErrorV1::Source)?
             .ok_or(ConformanceManifestErrorV1::NodeMismatch(*digest))?;
-        let (stored, entries) =
-            parse_node(&bytes).ok_or(ConformanceManifestErrorV1::NodeInvalid)?;
-        // Another node record is reported as such, whatever rules it would break at this path.
-        if stored != *digest {
+        let (found, depth, entries) =
+            decode(self.kind, &bytes).ok_or(ConformanceManifestErrorV1::NodeInvalid)?;
+        // Another node is reported as such, whether or not it would fit this path.
+        if found != *digest {
             return Err(ConformanceManifestErrorV1::NodeMismatch(*digest));
         }
-        check_node(self.kind, path, &bytes, entries).ok_or(ConformanceManifestErrorV1::NodeInvalid)
+        if fits_path(self.kind, path, depth, &entries) {
+            Ok(entries)
+        } else {
+            Err(ConformanceManifestErrorV1::NodeInvalid)
+        }
     }
 
     /// Apply `changes`, whose keys all start with `path`, to the entries of the node there.
@@ -421,51 +427,66 @@ fn seal(
     digest
 }
 
-/// The stored record digest and the entries of node bytes shaped like a node record, before any
-/// rule of the node at a path.
-fn parse_node(bytes: &[u8]) -> Option<([u8; 32], Entries)> {
+/// The record digest, depth and entries of a well-formed node record: the exact canonical bytes
+/// of a node that keeps every rule not depending on where it sits.
+fn decode(kind: ConformanceManifestKindV1, bytes: &[u8]) -> Option<([u8; 32], usize, Entries)> {
+    let (depth, entries) = parse_node(bytes)?;
+    // Re-encoding settles the magic, version, label order, child tags, spare items, record
+    // digest and shortest form in one comparison.
+    let (canonical, digest) = encode(depth, &entries);
+    (canonical == bytes && keeps_node_rules(kind, depth, &entries))
+        .then_some((digest, depth, entries))
+}
+
+/// The depth and entries that node bytes claim, without checking them.
+fn parse_node(bytes: &[u8]) -> Option<(usize, Entries)> {
     if bytes.get(MAX_STORE_MANIFEST_NODE_BYTES_V1).is_some() {
         return None;
     }
     crate::preflight_array_cbor(bytes, MAX_NESTING_DEPTH, MAX_ENTRIES, false).ok()?;
     let value: Value = ciborium::from_reader(bytes).ok()?;
-    let [magic, version, depth, list, digest]: [Value; 5] =
-        value.into_array().ok()?.try_into().ok()?;
-    if magic.as_text() != Some(MAGIC) || version != Value::from(1) || !depth.is_integer() {
-        return None;
-    }
+    let [_, _, depth, list, _]: [Value; 5] = value.into_array().ok()?.try_into().ok()?;
+    let depth = usize::try_from(depth.into_integer().ok()?).ok()?;
     let entries = list
         .into_array()
         .ok()?
         .into_iter()
         .map(parse_entry)
         .collect::<Option<Entries>>()?;
-    Some((parse_digest(digest)?, entries))
+    Some((depth, entries))
 }
 
-/// The entries of the node at `path`, or `None` when they break a rule.
-fn check_node(
-    kind: ConformanceManifestKindV1,
-    path: &[u8],
-    bytes: &[u8],
-    entries: Entries,
-) -> Option<Entries> {
-    let lone_leaf = !path.is_empty()
+/// The rules a node at `depth` keeps wherever it sits.
+fn keeps_node_rules(kind: ConformanceManifestKindV1, depth: usize, entries: &Entries) -> bool {
+    let lone_leaf = depth > 0
         && entries.len() == 1
         && entries
             .values()
             .all(|child| matches!(child, Child::Leaf(..)));
-    if entries.is_empty()
-        || lone_leaf
-        || !entries
+    !entries.is_empty()
+        && !lone_leaf
+        && entries
             .iter()
-            .all(|(&label, child)| entry_allowed(kind, path, label, child))
-    {
-        return None;
+            .all(|(&label, child)| keeps_entry_rules(kind, depth, label, child))
+}
+
+fn keeps_entry_rules(
+    kind: ConformanceManifestKindV1,
+    depth: usize,
+    label: u8,
+    child: &Child,
+) -> bool {
+    match child {
+        // A root label is a space. A child node branches on a key byte, so below the root it is
+        // never deeper than the last byte of the longest key.
+        Child::Node(_) if depth == 0 => key_length(kind, label).is_some(),
+        Child::Node(_) => depth < LONGEST_KEY - 1,
+        Child::Leaf(key, value) => {
+            key.first().and_then(|&space| key_length(kind, space)) == Some(key.len())
+                && key.get(depth) == Some(&label)
+                && value_allowed(kind, value)
+        }
     }
-    // Re-encoding settles the depth, label order, child tags, record digest and canonical form in
-    // one comparison.
-    (encode(path.len(), &entries).0 == bytes).then_some(entries)
 }
 
 fn parse_entry(entry: Value) -> Option<(u8, Child)> {
@@ -483,18 +504,18 @@ fn parse_digest(value: Value) -> Option<[u8; 32]> {
     value.into_bytes().ok()?.try_into().ok()
 }
 
-/// The rules of one entry of the node at `path`.
-fn entry_allowed(kind: ConformanceManifestKindV1, path: &[u8], label: u8, child: &Child) -> bool {
-    let depth = path.len();
-    let space = path.first().copied().unwrap_or(label);
-    key_length(kind, space).is_some_and(|length| match child {
-        // A child node branches on a key byte, so it is never deeper than the last one.
-        Child::Node(_) => depth + 1 < length,
-        Child::Leaf(key, value) => {
-            key.len() == length
-                && key.starts_with(path)
-                && key.get(depth) == Some(&label)
-                && value_allowed(kind, value)
-        }
-    })
+/// Whether a well-formed node at `depth` may sit at `path`.
+fn fits_path(
+    kind: ConformanceManifestKindV1,
+    path: &[u8],
+    depth: usize,
+    entries: &Entries,
+) -> bool {
+    depth == path.len()
+        && path.first().is_none_or(|&space| {
+            entries.values().all(|child| match child {
+                Child::Node(_) => key_length(kind, space).is_some_and(|length| depth + 1 < length),
+                Child::Leaf(key, _) => key.starts_with(path),
+            })
+        })
 }
