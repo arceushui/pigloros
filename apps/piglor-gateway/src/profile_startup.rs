@@ -63,7 +63,10 @@ pub struct ProfileStartupInputsV1 {
 
 /// The host records its readiness only while it is `Ready`, so a closed or
 /// poisoned host fails this check too.
-const fn ensure_reconciled(host: &ErasureExecutionHostV1) -> Result<(), ProfileStartupErrorV1> {
+///
+/// # Errors
+/// Returns `HostNotReconciled` unless the host's fence rows are reconciled.
+pub const fn ensure_reconciled(host: &ErasureExecutionHostV1) -> Result<(), ProfileStartupErrorV1> {
     match host.fence_readiness() {
         Some(ErasureFenceReadyV1::Reconciled) => Ok(()),
         _ => Err(ProfileStartupErrorV1::HostNotReconciled),
