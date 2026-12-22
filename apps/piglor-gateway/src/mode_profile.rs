@@ -1185,7 +1185,7 @@ impl GatewayModeMigrationV1 {
     /// Advance the binding of `store`, whose exclusive mode lock the caller
     /// holds, and return the operator audit line. A target mode without
     /// network refuses a store whose Local Principal holds the network
-    /// capability, so the next `serve` never fails on it (ADR-134 §4); a
+    /// capability, so the next `serve` never fails on it; a
     /// store whose authority records cannot be read is refused as
     /// unavailable, and nothing is written.
     ///
