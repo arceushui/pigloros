@@ -33,7 +33,11 @@ class OwnerBridgeLockTests(unittest.TestCase):
         for field in ["version", "source", "checksum"]:
             lock = copy.deepcopy(self.lock)
             lock["package"][1][field] = "unapproved"
-            self.assertTrue(check(lock, self.owner, self.workspace), field)
+            self.assertIn(
+                "expected exactly rustix 1.1.7 with the source/checksum accepted by ADR-110 E23",
+                check(lock, self.owner, self.workspace),
+                field,
+            )
         for index in [1, 2]:
             for duplicate in [False, True]:
                 lock = copy.deepcopy(self.lock)

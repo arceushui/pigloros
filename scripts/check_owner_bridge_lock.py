@@ -31,7 +31,7 @@ def check(lock: dict, owner: dict, workspace: dict) -> list[str]:
         for p in selected
         for key, value in [("version", VERSION), ("source", SOURCE), ("checksum", CHECKSUM)]
     ):
-        errors.append(f"expected exactly rustix {VERSION} with the source/checksum accepted under ADR-110 E19")
+        errors.append(f"expected exactly rustix {VERSION} with the source/checksum accepted by ADR-110 E23")
     consumers = [p for p in packages if p.get("name") == "pos-owner-bridge"]
     if len(consumers) != 1 or [
         dependency for dependency in consumers[0].get("dependencies", [])
