@@ -386,6 +386,13 @@ PREFLIGHT_POLICY_STEPS = {
             ),
         },
         {
+            "name": "Check consent lease generation policy",
+            "run": (
+                "python scripts/check_consent_lease_generation.py\n"
+                "python scripts/test_check_consent_lease_generation.py\n"
+            ),
+        },
+        {
             "name": "Check authority trust-root seal policy",
             "run": (
                 "python scripts/check_authority_trust_root_seal.py\n"
