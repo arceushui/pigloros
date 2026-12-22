@@ -84,6 +84,8 @@ composition-verified: they are not installed EPF1 profiles and claim no reproduc
   store a first `serve` has bound, and never bind one. An Air-Gapped store refuses `owntracks pair`
   and `rotate`. Only Gateway processes write a bound store; other hosts, such as `pos-experiment`,
   are refused.
+- **Stopping `serve`.** `SIGINT`, or on Unix `SIGTERM` (which `systemctl stop` sends), stops the
+  listener and then closes the store.
 - **A stale process stops.** A write by a process whose binding a migration replaced commits
   nothing, answers `503` `temporarily-unavailable`, and the process exits nonzero. A read that
   finds the store changed underneath it answers the same way, so a stale process can also stop

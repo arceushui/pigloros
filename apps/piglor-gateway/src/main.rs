@@ -109,10 +109,23 @@ fn run_main(args: &[String]) -> Result<(), RunError> {
 }
 
 fn run_with_args(args: &[String]) -> Result<(), RunError> {
-    run_with_args_and_shutdown(
-        args,
-        Box::pin(shutdown_signal_from(tokio::signal::ctrl_c())),
-    )
+    run_with_args_and_shutdown(args, Box::pin(shutdown_signal_from(process_stop_signal())))
+}
+
+/// Completes on the first `SIGINT` or, on Unix, `SIGTERM`, which
+/// `systemctl stop` sends.
+async fn process_stop_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            interrupted = tokio::signal::ctrl_c() => interrupted,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 #[derive(Clone, Debug, Default)]
