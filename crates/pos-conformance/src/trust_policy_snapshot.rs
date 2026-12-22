@@ -99,11 +99,8 @@ impl MinimumArtifactVersionV1 {
     /// canonical order; between versions of equal precedence the one of `kept` stays.
     #[must_use]
     pub fn raised_v1(kept: Vec<Self>, floor: Vec<Self>) -> Vec<Self> {
-        let mut versions: BTreeMap<String, String> = kept
-            .into_iter()
-            .map(|minimum| (minimum.artifact_kind, minimum.semantic_version))
-            .collect();
-        for minimum in floor {
+        let mut versions = BTreeMap::<String, String>::new();
+        for minimum in kept.into_iter().chain(floor) {
             let version = versions
                 .entry(minimum.artifact_kind)
                 .or_insert_with(|| minimum.semantic_version.clone());
