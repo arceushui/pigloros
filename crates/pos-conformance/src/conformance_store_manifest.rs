@@ -25,6 +25,8 @@ const DOMAIN: &[u8] = b"PiglorOS.ConformanceStoreManifestNode.v1";
 const MAX_NESTING_DEPTH: u8 = 4;
 /// One entry for every label byte.
 const MAX_ENTRIES: u64 = 256;
+/// The array head of a node with its record digest: one item more than the digest covers.
+const SEALED_HEAD: u8 = 0x85;
 
 type Entries = BTreeMap<u8, Child>;
 /// The new value of each changed key, or `None` for a deletion.
@@ -65,7 +67,7 @@ pub enum ConformanceManifestErrorV1<E> {
     /// The node source failed.
     #[error("the manifest node source failed: {0}")]
     Source(E),
-    /// A named node is absent, or the bytes under its name are another node.
+    /// A named node is absent, or the bytes under its name carry another record digest.
     #[error("a named manifest node is absent or differs")]
     NodeMismatch([u8; 32]),
     /// A node is oversized, does not decode, or breaks a node rule.
@@ -224,13 +226,12 @@ impl<S: ManifestNodeSourceV1> ConformanceManifestTrieV1<'_, S> {
             .node(digest)
             .map_err(ConformanceManifestErrorV1::Source)?
             .ok_or(ConformanceManifestErrorV1::NodeMismatch(*digest))?;
-        let (entries, found) =
-            decode(self.kind, path, &bytes).ok_or(ConformanceManifestErrorV1::NodeInvalid)?;
-        if found == *digest {
-            Ok(entries)
-        } else {
-            Err(ConformanceManifestErrorV1::NodeMismatch(*digest))
+        let (stored, list) = parse_node(&bytes).ok_or(ConformanceManifestErrorV1::NodeInvalid)?;
+        // Another node is reported as such, whatever rules it would break at this path.
+        if stored != *digest {
+            return Err(ConformanceManifestErrorV1::NodeMismatch(*digest));
         }
+        decode(self.kind, path, &bytes, list).ok_or(ConformanceManifestErrorV1::NodeInvalid)
     }
 
     /// Apply `changes`, whose keys all start with `path`, to the entries of the node there.
@@ -375,9 +376,9 @@ fn value_allowed(kind: ConformanceManifestKindV1, value: &[u8; 32]) -> bool {
     kind == ConformanceManifestKindV1::StoreManifest || *value == [0; 32]
 }
 
-/// The canonical fields of a node, with its record digest when `record_digest` is given.
-fn encode_fields(depth: usize, entries: &Entries, record_digest: Option<&[u8; 32]>) -> Vec<u8> {
-    let mut encoder = crate::GovernanceEncoder::array(4 + u64::from(record_digest.is_some()));
+/// The exact bytes and the digest of a node.
+fn encode(depth: usize, entries: &Entries) -> (Vec<u8>, [u8; 32]) {
+    let mut encoder = crate::GovernanceEncoder::array(4);
     encoder.text(MAGIC);
     encoder.uint(1);
     encoder.uint(depth as u64);
@@ -399,16 +400,10 @@ fn encode_fields(depth: usize, entries: &Entries, record_digest: Option<&[u8; 32
             }
         }
     }
-    if let Some(digest) = record_digest {
-        encoder.bytes(digest);
-    }
-    encoder.out
-}
-
-/// The exact bytes and the digest of a node.
-fn encode(depth: usize, entries: &Entries) -> (Vec<u8>, [u8; 32]) {
-    let digest = crate::domain_digest(DOMAIN, &encode_fields(depth, entries, None));
-    (encode_fields(depth, entries, Some(&digest)), digest)
+    let digest = crate::domain_digest(DOMAIN, &encoder.out);
+    encoder.out[0] = SEALED_HEAD;
+    encoder.bytes(&digest);
+    (encoder.out, digest)
 }
 
 /// Encode a node, keeping its bytes unless it is the node `previous` already names.
@@ -425,17 +420,30 @@ fn seal(
     digest
 }
 
-/// The entries and digest of the node bytes at `path`, or `None` when they break a rule.
-fn decode(
-    kind: ConformanceManifestKindV1,
-    path: &[u8],
-    bytes: &[u8],
-) -> Option<(Entries, [u8; 32])> {
+/// The stored record digest and the entry list of node bytes, before any node rule.
+fn parse_node(bytes: &[u8]) -> Option<([u8; 32], Value)> {
     if bytes.get(MAX_STORE_MANIFEST_NODE_BYTES_V1).is_some() {
         return None;
     }
     crate::preflight_array_cbor(bytes, MAX_NESTING_DEPTH, MAX_ENTRIES, false).ok()?;
-    let entries = parse_entries(bytes)?;
+    let value: Value = ciborium::from_reader(bytes).ok()?;
+    let [_, _, _, list, digest]: [Value; 5] = value.into_array().ok()?.try_into().ok()?;
+    Some((parse_digest(digest)?, list))
+}
+
+/// The entries of the node at `path`, or `None` when they break a rule.
+fn decode(
+    kind: ConformanceManifestKindV1,
+    path: &[u8],
+    bytes: &[u8],
+    list: Value,
+) -> Option<Entries> {
+    let entries = list
+        .into_array()
+        .ok()?
+        .into_iter()
+        .map(parse_entry)
+        .collect::<Option<Entries>>()?;
     let lone_leaf = !path.is_empty()
         && entries.len() == 1
         && entries
@@ -451,20 +459,7 @@ fn decode(
     }
     // Re-encoding settles the magic, version, depth, label order, child tags, record digest and
     // canonical form in one comparison.
-    let (canonical, digest) = encode(path.len(), &entries);
-    (canonical == bytes).then_some((entries, digest))
-}
-
-/// The entry list of a node, without checking any node rule.
-fn parse_entries(bytes: &[u8]) -> Option<Entries> {
-    let value: Value = ciborium::from_reader(bytes).ok()?;
-    let entries = value.into_array().ok()?.into_iter().nth(3)?;
-    entries
-        .into_array()
-        .ok()?
-        .into_iter()
-        .map(parse_entry)
-        .collect()
+    (encode(path.len(), &entries).0 == bytes).then_some(entries)
 }
 
 fn parse_entry(entry: Value) -> Option<(u8, Child)> {

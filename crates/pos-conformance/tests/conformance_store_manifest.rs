@@ -540,6 +540,105 @@ fn a_node_stored_under_another_digest_is_refused() -> TestResult {
     store.0.insert(wrong, stored);
     assert_eq!(walk(&trie(&store), wrong), Err(Error::NodeMismatch(wrong)));
     assert_eq!(walk(&trie(&store), real)?, leaves(&[(one, 1)]));
+
+    // A root node under a child's name breaks the child's rules, and is still reported as
+    // another node.
+    let child = [8; 32];
+    let stored = store.0.get(&real).ok_or("node")?.clone();
+    store.0.insert(child, stored);
+    let root = node(&mut store, 0, vec![branch(1, child)])?;
+    assert_eq!(walk(&trie(&store), root), Err(Error::NodeMismatch(child)));
+    Ok(())
+}
+
+/// A source that answers every name with the same node.
+struct Echo(Vec<u8>);
+
+impl ManifestNodeSourceV1 for Echo {
+    type Error = Infallible;
+
+    fn node(&self, _digest: &[u8; 32]) -> Result<Option<Vec<u8>>, Infallible> {
+        Ok(Some(self.0.clone()))
+    }
+}
+
+#[test]
+fn a_source_that_loops_back_is_refused() -> TestResult {
+    let mut store = Store::default();
+    let root = node(&mut store, 0, vec![branch(1, [7; 32])])?;
+    let echo = Echo(store.0.get(&root).ok_or("node")?.clone());
+    let looping = Trie {
+        kind: Kind::StoreManifest,
+        source: &echo,
+    };
+    let refused = Err(Error::NodeMismatch([7; 32]));
+    assert_eq!(looping.enumerate(Some(root), &[]), refused);
+    assert_eq!(
+        looping.lookup(Some(root), &key(1, 34, 1)),
+        Err(Error::NodeMismatch([7; 32]))
+    );
+    Ok(())
+}
+
+/// A node-shaped record of exactly `length` bytes, carrying the record digest `[9; 32]`.
+fn padded_record(length: usize) -> TestResult<Vec<u8>> {
+    let record = cbor(&Value::Array(vec![
+        "CSN1".into(),
+        1.into(),
+        0.into(),
+        bytes(&vec![0; length - 45]),
+        bytes(&[9; 32]),
+    ]))?;
+    assert_eq!(record.len(), length);
+    Ok(record)
+}
+
+#[test]
+fn a_node_over_the_bound_is_refused_before_it_is_read() -> TestResult {
+    let name = [8; 32];
+    for (length, expected) in [
+        (MAX_STORE_MANIFEST_NODE_BYTES_V1, Error::NodeMismatch(name)),
+        (MAX_STORE_MANIFEST_NODE_BYTES_V1 + 1, Error::NodeInvalid),
+    ] {
+        let store = Store(BTreeMap::from([(name, padded_record(length)?)]));
+        assert_eq!(walk(&trie(&store), name), Err(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn bytes_outside_the_canonical_form_are_refused() -> TestResult {
+    let one = key(1, 34, 1);
+    let mut store = Store::default();
+    let digest = node(&mut store, 0, vec![leaf(1, &one, 1)])?;
+    let good = store.0.get(&digest).ok_or("node")?.clone();
+    // The array head, the magic text head and its four bytes, then the one-byte version.
+    assert_eq!(good[..7], [0x85, 0x64, b'C', b'S', b'N', b'1', 0x01]);
+    let version = |item: &[u8]| [&good[..6], item, &good[7..]].concat();
+
+    let mut indefinite = good.clone();
+    indefinite[0] = 0x9f;
+    indefinite.push(0xff);
+    let mut not_utf8 = good.clone();
+    not_utf8[2] = 0xff;
+    let mut altered_content = good.clone();
+    altered_content[good.len() - 35] ^= 1;
+    let mut nesting = vec![0x81; 60_000];
+    nesting.push(0);
+
+    for raw in [
+        version(&[0x18, 0x01]),
+        version(&[0xf9, 0x3c, 0x00]),
+        version(&[0xc0, 0x01]),
+        version(&[0xa0]),
+        indefinite,
+        not_utf8,
+        altered_content,
+        nesting,
+    ] {
+        store.0.insert(digest, raw);
+        assert_eq!(walk(&trie(&store), digest), Err(Error::NodeInvalid));
+    }
     Ok(())
 }
 
@@ -588,12 +687,9 @@ fn malformed_node_bytes_are_refused() -> TestResult {
     let mut sealed = good.clone();
     sealed.push(bytes(&digest));
     let encoded = cbor(&Value::Array(sealed))?;
-    let mut wrong_record_digest = encoded.clone();
-    *wrong_record_digest.last_mut().ok_or("empty")? ^= 1;
     let mut trailing = encoded.clone();
     trailing.push(0);
     for (index, raw) in [
-        wrong_record_digest,
         trailing,
         encoded[..encoded.len() - 1].to_vec(),
         cbor(&Value::Array(good.clone()))?,
@@ -623,12 +719,14 @@ fn root_entries_follow_the_node_rules() -> TestResult {
     let two = key(2, 34, 2);
     let short = key(1, 33, 1);
     let unknown = key(4, 34, 4);
+    let long = key(1, 35, 1);
     let mut store = Store::default();
     for entries in [
         vec![leaf(2, &two, 1), leaf(1, &one, 1)],
         vec![leaf(1, &one, 1), leaf(1, &one, 1)],
         vec![leaf(2, &one, 1)],
         vec![leaf(1, &short, 1)],
+        vec![leaf(1, &long, 1)],
         vec![leaf(4, &unknown, 0)],
         vec![branch(4, [1; 32])],
     ] {
@@ -638,11 +736,79 @@ fn root_entries_follow_the_node_rules() -> TestResult {
     for (entries, expected) in [
         (vec![leaf(1, &one, 1)], Err(Error::NodeInvalid)),
         (vec![leaf(4, &unknown, 1)], Err(Error::NodeInvalid)),
-        (vec![leaf(4, &unknown, 0)], Ok(leaves(&[(unknown, 0)]))),
+        (
+            vec![leaf(4, &unknown, 0)],
+            Ok(leaves(&[(unknown.clone(), 0)])),
+        ),
     ] {
         let root = node(&mut store, 0, entries)?;
         assert_eq!(walk(&revocations(&store), root), expected);
     }
+
+    let mut last_byte_set = [0; 32];
+    last_byte_set[31] = 1;
+    let parts = vec![1.into(), bytes(&unknown), bytes(&last_byte_set)];
+    let root = node(&mut store, 0, vec![entry(4, parts)])?;
+    assert_eq!(walk(&revocations(&store), root), Err(Error::NodeInvalid));
+    let inserts = Leaves::from([(unknown, last_byte_set)]);
+    assert_eq!(
+        revocations(&store).apply(None, &inserts, &Keys::new()),
+        Err(Error::EntryInvalid)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_leaf_key_extends_every_byte_of_a_deeper_path() -> TestResult {
+    let mut first = key(1, 34, 1);
+    first[1] = 0;
+    let mut second = key(1, 34, 2);
+    second[1] = 0;
+    let mut stray = second.clone();
+    stray[1] = 5;
+    let mut store = Store::default();
+    for (other, expected) in [
+        (
+            &second,
+            Ok(leaves(&[(first.clone(), 1), (second.clone(), 1)])),
+        ),
+        (&stray, Err(Error::NodeInvalid)),
+    ] {
+        let pair = vec![leaf(1, &first, 1), leaf(2, other, 1)];
+        let below = node(&mut store, 2, pair)?;
+        let middle = node(&mut store, 1, vec![branch(0, below)])?;
+        let root = node(&mut store, 0, vec![branch(1, middle)])?;
+        assert_eq!(walk(&trie(&store), root), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn enumeration_skips_a_subtree_that_parts_deep_in_the_key() -> TestResult {
+    let pair = |byte: u8| {
+        let mut first = key(3, 66, 9);
+        first[33] = byte;
+        let mut second = first.clone();
+        second[65] = 1;
+        leaves(&[(first, 1), (second, 2)])
+    };
+    let wanted = pair(7);
+    let other = pair(8);
+    let mut entries = wanted.clone();
+    entries.extend(other.clone());
+    let mut store = Store::default();
+    let root = insert(&mut store, None, &entries)?;
+
+    // Below byte 33 the other pair has the same nodes on its own as in the whole trie.
+    let mut alone = Store::default();
+    insert(&mut alone, None, &other)?;
+    let held = store.0.len();
+    store.0.retain(|digest, _| !alone.0.contains_key(digest));
+    assert_eq!(held - store.0.len(), 32);
+
+    let mut prefix = key(3, 66, 9)[..40].to_vec();
+    prefix[33] = 7;
+    assert_eq!(trie(&store).enumerate(root, &prefix)?, wanted);
     Ok(())
 }
 
