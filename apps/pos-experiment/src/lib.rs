@@ -329,6 +329,7 @@ pub mod erasure_conformance;
 #[cfg(all(feature = "test-support", target_os = "linux"))]
 pub mod fork_artifacts;
 pub mod moat_proof;
+pub mod non_interference_conformance;
 pub mod non_interference_harness;
 pub mod profile_recomputation;
 #[cfg(feature = "test-support")]
