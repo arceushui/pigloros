@@ -29,8 +29,11 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
-/// The CHS1 bytes of a history that fits one segment.
+/// The CHS1 bytes of the newest segment of a history, which are the whole history when it fits
+/// one segment.
 ///
 /// # Errors
 /// Returns the history's validation error, or a refusal of an empty history.
@@ -38,8 +41,6 @@ pub fn chs1(history: &ConformanceHistoryV1) -> TestResult<Vec<u8>> {
     let newest = history.segments()?.pop().ok_or("an empty history")?;
     Ok(newest.to_canonical_cbor()?)
 }
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
 
 pub const SUBJECT_ARTIFACT: &[u8] = b"subject artifact";
 pub const EVALUATOR_BINARY: &[u8] = b"evaluator binary";

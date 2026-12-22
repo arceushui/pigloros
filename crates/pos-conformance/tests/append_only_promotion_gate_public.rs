@@ -668,7 +668,6 @@ fn chs1_a_newest_segment_extends_only_a_prefix_of_its_history() -> TestResult {
         ("longer", long_history(PROFILE, 10_001, [1; 32])),
         ("ahead", long_history(PROFILE, 3 * SEGMENT + 1, [1; 32])),
         ("rewritten", long_history(PROFILE, 5_000, [2; 32])),
-        ("another profile", long_history([0x22; 32], 100, [1; 32])),
     ];
     for (name, old) in refused {
         let old = newest(&old)?;
@@ -678,6 +677,26 @@ fn chs1_a_newest_segment_extends_only_a_prefix_of_its_history() -> TestResult {
             Err(Error::HistoryNotAppendOnly),
             "{name}"
         );
+    }
+    let mut detached = newest(&history)?;
+    detached.previous_segment_digest = Some([0x23; 32]);
+    let detached = resealed(detached);
+    let mut moved = newest(&history)?;
+    moved.profile_digest = [0x22; 32];
+    let moved = resealed(moved);
+    let other = newest(&long_history([0x22; 32], 100, [1; 32]))?;
+    for (name, old) in [
+        ("another previous segment", &detached),
+        ("a later segment of another profile", &moved),
+        ("another profile", &other),
+    ] {
+        let mut reads = 0;
+        assert_eq!(
+            head.extends(old, loader(&chain, &mut reads)),
+            Err(Error::HistoryNotAppendOnly),
+            "{name}"
+        );
+        assert_eq!(reads, 0, "{name}");
     }
     let mut reads = 0;
     let old = newest(&long_history(PROFILE, 100, [1; 32]))?;

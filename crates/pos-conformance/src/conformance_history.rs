@@ -366,6 +366,9 @@ impl ConformanceHistorySegmentV1 {
     ) -> Result<(), E> {
         self.validate()?;
         old.validate()?;
+        if self.profile_digest != old.profile_digest {
+            return Err(Error::HistoryNotAppendOnly.into());
+        }
         let mut current = self.clone();
         while let Some(digest) = current
             .previous_segment_digest
@@ -379,6 +382,7 @@ impl ConformanceHistorySegmentV1 {
             .checked_sub(1)
             .and_then(|index| current.entries.get(index));
         if current.first_index == old.first_index
+            && current.previous_segment_digest == old.previous_segment_digest
             && at_old_head.map(ConformanceHistoryEntryV1::entry_digest)
                 == old
                     .entries
