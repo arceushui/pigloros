@@ -403,15 +403,18 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         Ok(standing_at(false, bounds, trusted_utc_second)?)
     }
 
-    /// The BLAKE3 digest of the current CTP1 policy's exact bytes.
+    /// The BLAKE3 digest of the current CTP1 policy's exact bytes, whether or not the chain
+    /// stands.
     #[must_use]
     pub const fn policy_digest(&self) -> [u8; 32] {
         self.current.1
     }
 
-    /// The chain's CTP1 policy whose exact bytes have the BLAKE3 digest `policy_digest`.
+    /// The CTP1 policy of a standing chain whose exact bytes have the BLAKE3 digest
+    /// `policy_digest`.
     #[must_use]
     pub fn policy_at(&self, policy_digest: &[u8; 32]) -> Option<&ConformanceTrustPolicyV1> {
+        self.standing.ok()?;
         self.earlier
             .iter()
             .chain([&self.current])

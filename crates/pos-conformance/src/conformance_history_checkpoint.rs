@@ -266,15 +266,15 @@ pub struct HistorySignerV1<'a, R: KeyRegistrySigningPortV1> {
 /// `admission`.
 ///
 /// The signer is admitted and every rule is checked before anything is signed. The admission
-/// must still stand at `trusted_second`.
+/// must still stand at `trusted_second`, and a predecessor must pass
+/// [`verify_history_checkpoint_v1`] against it in writer mode.
 ///
 /// # Errors
 /// Returns [`ConformanceHistoryCheckpointErrorV1::Signing`] for an identity of another role or a
 /// refusing registry, `SignerNotAdmitted` for a key that is not a history root or an admission
-/// that does not stand, `TrustPolicyNotOnChain` or `SnapshotBinding` when the predecessor does
-/// not fit the chain, `Revoked` or `RevocationLookup` for the predecessor's revocation,
-/// `Validity` for a window that breaks a rule and `Record` for an invalid `store_id` or an
-/// exhausted sequence.
+/// that does not stand, `Validity` for a window that breaks a rule, `Record` for an invalid
+/// `store_id` or an exhausted sequence, and the error of [`verify_history_checkpoint_v1`] for a
+/// predecessor it refuses.
 pub fn sign_history_checkpoint_v1<R: KeyRegistrySigningPortV1>(
     request: ConformanceHistoryCheckpointRequestV1<'_>,
     admission: &ConformanceTrustAdmissionV1<'_>,
@@ -282,7 +282,7 @@ pub fn sign_history_checkpoint_v1<R: KeyRegistrySigningPortV1>(
     signer: &mut HistorySignerV1<'_, R>,
 ) -> Result<ConformanceSignedHistoryCheckpointV1, Error> {
     admit_signer(admission, trusted_second, signer.identity, signer.key)?;
-    let link = link(request.predecessor, admission)?;
+    let link = link(request.predecessor, admission, trusted_second)?;
     let issued_at = utc_instant(trusted_second);
     check_validity(&request, admission, &issued_at)?;
     let checkpoint = next_checkpoint(&request, admission, link, issued_at);
@@ -378,6 +378,7 @@ type Link = (String, [u8; 32], u64, Option<[u8; 32]>);
 fn link(
     predecessor: ConformanceHistoryPredecessorV1<'_>,
     admission: &ConformanceTrustAdmissionV1<'_>,
+    trusted_second: i64,
 ) -> Result<Link, Error> {
     match predecessor {
         ConformanceHistoryPredecessorV1::Genesis {
@@ -385,9 +386,14 @@ fn link(
             store_nonce,
         } => Ok((store_id.to_owned(), store_nonce, 1, None)),
         ConformanceHistoryPredecessorV1::After(previous) => {
+            // The predecessor may have been verified against another admission.
+            verify_history_checkpoint_v1(
+                &previous.envelope,
+                admission,
+                trusted_second,
+                ConformanceHistoryReadModeV1::Writer,
+            )?;
             let checkpoint = &previous.checkpoint;
-            named_policy(checkpoint, admission)?;
-            check_revocation(previous, admission)?;
             let sequence = checkpoint.sequence.checked_add(1).ok_or(Error::Record(
                 ConformanceGovernanceErrorV1::FieldOutOfBounds,
             ))?;

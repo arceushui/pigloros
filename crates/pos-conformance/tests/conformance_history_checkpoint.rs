@@ -828,11 +828,70 @@ fn an_admission_that_does_not_stand_refuses_in_both_modes() -> TestResult {
     // A second epoch that does not link to the first rolls the chain back.
     let mut rolled_back = standard;
     rolled_back.push(|policy| policy.previous_policy_digest = None)?;
+    let admission = rolled_back.admission()?;
+    assert_eq!(admission.policy_at(&rolled_back.policy_digest(0)), None);
     let expected = Error::SignerNotAdmitted(Refusal::RolledBack);
     assert_eq!(refusal(verify(&rolled_back, signed.envelope())?)?, expected);
     assert_eq!(
         refusal(sign(&rolled_back, NOW, request(genesis()))?)?,
         expected
+    );
+    Ok(())
+}
+
+#[test]
+fn a_predecessor_must_still_verify_under_the_signing_admission() -> TestResult {
+    const NEXT: u8 = 16;
+    let standard = Trust::standard()?;
+    let signed = signed_genesis(&standard)?;
+    let next = request(Predecessor::After(&signed));
+    let role = KeyRoleV1::ConformanceHistorySigning;
+    let mut both = vec![public(HISTORY), public(NEXT)];
+    both.sort_unstable();
+
+    // A planned rotation keeps the old root while the new key takes over.
+    let mut overlap = standard.clone();
+    overlap.push(|policy| policy.history_signing_roots.clone_from(&both))?;
+    assert!(sign_as(&overlap, role, NEXT, NOW, next)?.is_ok());
+
+    let mut dropped = standard.clone();
+    dropped.push(|policy| policy.history_signing_roots = vec![public(NEXT)])?;
+    assert_eq!(
+        refusal(sign_as(&dropped, role, NEXT, NOW, next)?)?,
+        Error::SignerNotAdmitted(Refusal::UnknownRoot)
+    );
+
+    let mut revoked = standard;
+    let root = revoked.revoke(&[(Revocation::KeyId, key_id(HISTORY))])?;
+    revoked.push(|policy| {
+        policy.history_signing_roots = both;
+        policy.revocation_set_root = root;
+    })?;
+    assert_eq!(
+        refusal(sign_as(&revoked, role, NEXT, NOW, next)?)?,
+        Error::SignerNotAdmitted(Refusal::Revoked)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_expired_snapshot_refuses_under_a_longer_policy() -> TestResult {
+    let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(SNAPSHOT)?;
+    snapshot.offline_valid_through = "2027-06-01T00:00:00Z".to_owned();
+    let mut trust = Trust {
+        chain: Vec::new(),
+        snapshot: snapshot.to_canonical_cbor()?,
+        nodes: Vec::new(),
+    };
+    trust.push(|_| {})?;
+    let signed = signed_genesis(&trust)?;
+    let end = 1_811_808_000;
+    let last = verify_at(&trust, signed.envelope(), end - 1, Mode::Writer)?;
+    assert_eq!(last?, signed);
+    let outcome = verify_at(&trust, signed.envelope(), end, Mode::Writer)?;
+    assert_eq!(
+        refusal(outcome)?,
+        Error::SignerNotAdmitted(Refusal::SnapshotStale)
     );
     Ok(())
 }
