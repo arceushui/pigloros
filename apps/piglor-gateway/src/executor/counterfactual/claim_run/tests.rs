@@ -166,7 +166,9 @@ struct Store {
     appends: VecDeque<Result<(), WriteRefusalV1>>,
     marks: VecDeque<Result<(), WriteRefusalV1>>,
     scripts: BTreeMap<u8, Script>,
-    held: BTreeMap<u8, ClosedMemberV1>,
+    stops: VecDeque<Result<Option<ConsentStopV1>, WriteRefusalV1>>,
+    held: BTreeMap<u8, HeldMemberV1>,
+    unheld: VecDeque<WriteRefusalV1>,
     results: Vec<MemberResultV1>,
     markers: Vec<TerminalMarkerV1>,
     ran: Vec<u8>,
@@ -181,6 +183,16 @@ impl ClaimStorePortsV1 for Store {
 
     async fn written_results(&mut self) -> Result<Vec<MemberResultV1>, WriteRefusalV1> {
         self.written.pop_front().unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    async fn consent_stop(&mut self) -> Result<Option<ConsentStopV1>, WriteRefusalV1> {
+        self.stops.pop_front().unwrap_or(Ok(None))
+    }
+
+    async fn held_member(&mut self, member: u8) -> Result<HeldMemberV1, WriteRefusalV1> {
+        let held = self.held.get(&member).cloned();
+        let answer = Ok(held.unwrap_or(HeldMemberV1::NoChild));
+        self.unheld.pop_front().map_or(answer, Err)
     }
 
     async fn append_result(&mut self, result: &MemberResultV1) -> Result<(), WriteRefusalV1> {
@@ -202,16 +214,6 @@ impl ClaimRunPortsV1 for Store {
     fn member_ports(&mut self, member: u8) -> MemberDouble {
         self.ran.push(member);
         MemberDouble(self.scripts.get(&member).cloned().unwrap_or_else(completes))
-    }
-}
-
-impl ClosedClaimPortsV1 for Store {
-    async fn closed_member(&mut self, member: u8) -> Result<ClosedMemberV1, WriteRefusalV1> {
-        self.ran.push(member);
-        self.held
-            .get(&member)
-            .cloned()
-            .ok_or(WriteRefusalV1::Refused)
     }
 }
 
@@ -382,7 +384,7 @@ async fn a_missing_consent_before_any_commit_marks_the_claim_failed() {
 }
 
 #[tokio::test]
-async fn a_member_with_a_written_result_is_not_run_again() {
+async fn written_results_do_not_decide_a_consent_stop() {
     let mut store = holding([written(0, "consent-invalid")]);
     run(&mut store, 2).await;
     assert_eq!(store.ran, [1]);
@@ -390,26 +392,113 @@ async fn a_member_with_a_written_result_is_not_run_again() {
     assert_eq!(store.markers, [marker(MemberStateV1::Incomplete, None)]);
 }
 
+fn written_complete(member: u8) -> MemberResultV1 {
+    MemberResultV1 {
+        state: MemberStateV1::Complete,
+        suffix_digest: Some([8; 32]),
+        cfr1_digest: Some([14; 32]),
+        failure: None,
+        ..closed_incomplete(member, Some(9))
+    }
+}
+
+fn written_incomplete(member: u8) -> MemberResultV1 {
+    closed_incomplete(member, Some(4))
+}
+
 #[tokio::test]
-async fn a_written_revocation_keeps_the_claim_stopped() {
-    let mut store = holding([written(0, "revoked")]);
-    run(&mut store, 2).await;
+async fn a_resume_runs_only_the_members_without_a_result() {
+    let mut store = holding([written_complete(0), written_incomplete(1)]);
+    run(&mut store, 3).await;
+    assert_eq!(store.ran, [2]);
+    assert_eq!(summaries(&store), [done(2)]);
+    assert_eq!(store.markers, [marker(MemberStateV1::Incomplete, None)]);
+}
+
+async fn resumed_stop(mut store: Store, cause: ConsentStopV1, members: u8) -> Store {
+    store.stops = VecDeque::from([Ok(Some(cause))]);
+    run(&mut store, members).await;
     assert_eq!(store.ran, Vec::<u8>::new());
-    assert_eq!(summaries(&store), [unstarted(1)]);
+    store
+}
+
+#[tokio::test]
+async fn a_stopped_claim_runs_no_further_member() {
+    let revoked = resumed_stop(Store::default(), ConsentStopV1::Revoked, 2).await;
+    assert_eq!(summaries(&revoked), [unstarted(0), unstarted(1)]);
     let expected = marker(MemberStateV1::Failed, Some("revoked"));
+    assert_eq!(revoked.markers, [expected]);
+    let written = holding([written_complete(0)]);
+    let missing = resumed_stop(written, ConsentStopV1::NotFound, 2).await;
+    assert_eq!(summaries(&missing), [unstarted(1)]);
+    let expected = marker(MemberStateV1::Incomplete, Some("consent-invalid"));
+    assert_eq!(missing.markers, [expected]);
+}
+
+#[tokio::test]
+async fn consent_is_checked_when_no_member_is_open() {
+    let ended = holding([written(0, "revoked")]);
+    let ended = resumed_stop(ended, ConsentStopV1::NotFound, 1).await;
+    let expected = marker(MemberStateV1::Failed, Some("consent-invalid"));
+    assert_eq!(ended.markers, [expected]);
+    let completed = holding([written_complete(0)]);
+    let completed = resumed_stop(completed, ConsentStopV1::Revoked, 1).await;
+    assert_eq!(completed.markers, [marker(MemberStateV1::Complete, None)]);
+}
+
+fn holding_children() -> Store {
+    let timeline_id = Ulid::from(HELD);
+    Store {
+        held: BTreeMap::from([
+            (0, committed(Some(7))),
+            (1, HeldMemberV1::Uncommitted { timeline_id }),
+        ]),
+        ..Store::default()
+    }
+}
+
+#[tokio::test]
+async fn a_stop_keeps_the_fork_and_generation_a_member_holds() {
+    let store = resumed_stop(holding_children(), ConsentStopV1::NotFound, 3).await;
+    let held = Some(Ulid::from(HELD));
+    let kept = MemberResultV1 {
+        failure: Some(ConsentStopV1::NotFound.failure()),
+        ..closed_incomplete(0, Some(7))
+    };
+    assert_eq!(store.results.first(), Some(&kept));
+    assert_eq!(
+        summaries(&store).split_off(1),
+        [failed(1, held, "consent-invalid"), unstarted(2)]
+    );
+    let expected = marker(MemberStateV1::Incomplete, Some("consent-invalid"));
     assert_eq!(store.markers, [expected]);
 }
 
 #[tokio::test]
-async fn the_first_stop_code_names_the_cause_of_a_written_stop() {
-    let mut store = holding([
-        written(0, "incompatible-profile"),
-        written(1, "consent-invalid"),
-        written(2, "revoked"),
-    ]);
-    run(&mut store, 3).await;
-    let expected = marker(MemberStateV1::Failed, Some("consent-invalid"));
-    assert_eq!(store.markers, [expected]);
+async fn a_rerun_ends_a_committed_member_without_running_it() {
+    let mut store = holding_children();
+    run(&mut store, 2).await;
+    assert_eq!(store.ran, [1]);
+    let conflict = MemberResultV1 {
+        failure: Some(FailureV1 {
+            code: "append-conflict".to_owned(),
+            retryable: true,
+        }),
+        ..closed_incomplete(0, Some(7))
+    };
+    assert_eq!(store.results.first(), Some(&conflict));
+    assert!(conflict.to_payload().is_ok());
+}
+
+#[tokio::test]
+async fn a_committed_member_without_a_proven_tick_records_the_closed_failure() {
+    let mut store = Store {
+        held: BTreeMap::from([(0, committed(None))]),
+        ..Store::default()
+    };
+    run(&mut store, 1).await;
+    assert_eq!(store.results, [closed_incomplete(0, None)]);
+    assert!(closed_incomplete(0, None).to_payload().is_ok());
 }
 
 async fn corrupt_end(mut store: Store) -> Vec<TerminalMarkerV1> {
@@ -503,12 +592,68 @@ async fn refused_reads_are_repeated() {
     let mut store = Store {
         states: VecDeque::from([Err(WriteRefusalV1::Refused)]),
         written: VecDeque::from([Err(WriteRefusalV1::Refused)]),
+        stops: VecDeque::from([Err(WriteRefusalV1::Refused)]),
+        unheld: VecDeque::from([WriteRefusalV1::Refused]),
         ..Store::default()
     };
     assert_eq!(
         run(&mut store, 1).await,
-        (ClaimOutcomeV1::Marked, vec![1, 1])
+        (ClaimOutcomeV1::Marked, vec![1, 1, 1, 1])
     );
+}
+
+/// One store per claim read, each answering that read with `count` refusals.
+fn unreadable(refusal: WriteRefusalV1, count: usize) -> [Store; 4] {
+    let states = (0..count).map(|_| Err(refusal)).collect();
+    let written = (0..count).map(|_| Err(refusal)).collect();
+    let stops = (0..count).map(|_| Err(refusal)).collect();
+    let unheld = (0..count).map(|_| refusal).collect();
+    [
+        Store {
+            states,
+            ..Store::default()
+        },
+        Store {
+            written,
+            ..Store::default()
+        },
+        Store {
+            stops,
+            ..Store::default()
+        },
+        Store {
+            unheld,
+            ..Store::default()
+        },
+    ]
+}
+
+async fn read_refused(mut store: Store) -> (ClaimOutcomeV1, Vec<TerminalMarkerV1>) {
+    let (outcome, _) = run(&mut store, 1).await;
+    assert_eq!(store.ran, Vec::<u8>::new());
+    assert!(store.results.is_empty());
+    (outcome, store.markers)
+}
+
+async fn assert_reads(refusal: WriteRefusalV1, count: usize, outcome: ClaimOutcomeV1) {
+    for store in unreadable(refusal, count) {
+        assert_eq!(read_refused(store).await, (outcome, Vec::new()));
+    }
+}
+
+#[tokio::test]
+async fn a_read_that_stays_refused_or_stale_writes_nothing() {
+    assert_reads(WriteRefusalV1::Refused, 4, ClaimOutcomeV1::Unread).await;
+    assert_reads(WriteRefusalV1::Stale, 1, ClaimOutcomeV1::StaleStopped).await;
+}
+
+#[tokio::test]
+async fn a_read_of_an_erased_scope_writes_the_marker_only() {
+    let expected = marker(MemberStateV1::Failed, Some("input-deleted"));
+    for store in unreadable(WriteRefusalV1::Erased, 1) {
+        let marked = (ClaimOutcomeV1::Marked, vec![expected.clone()]);
+        assert_eq!(read_refused(store).await, marked);
+    }
 }
 
 async fn mark_refused(refusal: VecDeque<Result<(), WriteRefusalV1>>) -> ClaimOutcomeV1 {
@@ -553,8 +698,8 @@ async fn a_stale_or_poisoned_member_writes_nothing() {
     );
 }
 
-fn committed(tick: Option<u64>) -> ClosedMemberV1 {
-    ClosedMemberV1::Committed {
+fn committed(tick: Option<u64>) -> HeldMemberV1 {
+    HeldMemberV1::Committed {
         generation: CommittedGenerationV1 {
             timeline_id: timeline(),
             fork_generation: 2,
@@ -588,8 +733,8 @@ async fn the_closed_composition_ends_each_member_from_the_store() {
     let held = Ulid::from(HELD);
     let mut store = Store {
         held: BTreeMap::from([
-            (0, ClosedMemberV1::NoChild),
-            (1, ClosedMemberV1::Uncommitted { timeline_id: held }),
+            (0, HeldMemberV1::NoChild),
+            (1, HeldMemberV1::Uncommitted { timeline_id: held }),
             (2, committed(None)),
             (3, committed(Some(7))),
         ]),
@@ -613,13 +758,13 @@ async fn the_closed_composition_ends_each_member_from_the_store() {
 }
 
 #[tokio::test]
-async fn the_closed_composition_keeps_written_results_and_stops() {
+async fn the_closed_composition_keeps_written_results_and_reads_no_consent() {
     let mut store = holding([written(0, "revoked")]);
+    store.stops = VecDeque::from([Ok(Some(ConsentStopV1::Revoked))]);
     close(&mut store, 2).await;
-    assert_eq!(store.ran, Vec::<u8>::new());
-    assert_eq!(summaries(&store), [unstarted(1)]);
-    let expected = marker(MemberStateV1::Failed, Some("revoked"));
-    assert_eq!(store.markers, [expected]);
+    assert_eq!(store.results, [closed_failed(1, None)]);
+    assert_eq!(store.stops.len(), 1);
+    assert_eq!(store.markers, [marker(MemberStateV1::Failed, None)]);
 }
 
 #[tokio::test]
@@ -644,20 +789,24 @@ async fn closed_unread(mut store: Store) -> ClaimOutcomeV1 {
 
 #[tokio::test]
 async fn the_closed_composition_does_not_repeat_a_refused_read() {
-    let state = Store {
-        states: VecDeque::from([Err(WriteRefusalV1::Refused)]),
+    let [state, records, _, members] = unreadable(WriteRefusalV1::Refused, 1);
+    assert_eq!(closed_unread(state).await, ClaimOutcomeV1::Unread);
+    assert_eq!(closed_unread(records).await, ClaimOutcomeV1::Unread);
+    assert_eq!(closed_unread(members).await, ClaimOutcomeV1::Unread);
+    let [outdated, ..] = unreadable(WriteRefusalV1::Stale, 1);
+    assert_eq!(closed_unread(outdated).await, ClaimOutcomeV1::StaleStopped);
+}
+
+#[tokio::test]
+async fn a_closed_append_refused_past_the_bound_is_unwritten() {
+    let mut store = Store {
+        appends: refusals(4),
         ..Store::default()
     };
-    assert_eq!(closed_unread(state).await, ClaimOutcomeV1::Unwritten);
-    let records = Store {
-        written: VecDeque::from([Err(WriteRefusalV1::Stale)]),
-        ..Store::default()
-    };
-    assert_eq!(closed_unread(records).await, ClaimOutcomeV1::StaleStopped);
-    assert_eq!(
-        closed_unread(Store::default()).await,
-        ClaimOutcomeV1::Unwritten
-    );
+    let (outcome, pauses) = close(&mut store, 1).await;
+    assert_eq!(outcome, ClaimOutcomeV1::Unwritten);
+    assert_eq!(pauses, [1, 2, 3]);
+    assert!(store.markers.is_empty());
 }
 
 #[tokio::test]
@@ -714,7 +863,7 @@ fn generic_claims_are_send<P, H, B>(
     ports: &mut P,
     backoff: &mut B,
 ) where
-    P: ClaimRunPortsV1 + ClosedClaimPortsV1,
+    P: ClaimRunPortsV1,
     H: ReplayHandlerV1,
     B: BackoffV1,
 {
