@@ -1,5 +1,6 @@
 use std::fmt::Debug;
 use std::io::Write as _;
+use std::time::Duration;
 
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
 use pos_conformance::{ReplayClaimV1, UnknownEdgePolicyV1};
@@ -12,18 +13,21 @@ use pos_store::StoreConfig;
 
 use super::*;
 use crate::executor::counterfactual::{
-    host::scan_requests,
+    host::{append_terminal_marker, scan_requests},
+    host_inputs::authority::PinnedAuthorityV1,
     quota::QuotaLimitsV1,
     records::{
         ensemble_plan_digest, plan_id, value_descriptors, ConditionV1, CounterfactualKindV1,
         EnsembleContentV1, EnsembleForkRequestV1, EnsembleRequestV1, ForkContentV1, ForkRequestV1,
-        InterventionRequestV1, ParentCutV1, RequestedClaimV1, RoomRevisionRefV1,
+        InterventionRequestV1, MemberStateV1, ParentCutV1, RequestedClaimV1, RoomRevisionRefV1,
+        TerminalMarkerV1,
     },
 };
 
 const PRINCIPAL: [u8; 16] = [0x51; 16];
 const ACTOR: u128 = 0x52;
 const DECISION: [u8; 32] = [0x77; 32];
+const PRINCIPAL_TEXT: &str = "2HA58N2MAHA58N2MAHA58N2MAH";
 
 fn must<T, E: Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| {
@@ -167,12 +171,8 @@ fn requester(key: &str) -> RequesterV1 {
     RequesterV1 {
         principal_id: PRINCIPAL,
         actor: Ulid::from(ACTOR),
-        pinned: PinnedAuthorityV1 {
-            principal_id: "principal-7".to_owned(),
-            capability: "fork.create".to_owned(),
-            consent_epoch: 42,
-            consent_decision_digest: DECISION,
-        },
+        consent_epoch: 42,
+        consent_decision_digest: DECISION,
         consent_refs: ConsentRefsV1 {
             room: Ulid::from(21_u128),
             grant: Ulid::from(22_u128),
@@ -277,7 +277,12 @@ fn expected_entity(tag: u8, key: &str) -> EntityId {
     EntityId::from_ulid(Ulid::from_bytes(bytes))
 }
 
-fn expected_plan(entity: EntityId, index: u8, value_micro: i64, request: [u8; 32]) -> [u8; 32] {
+fn expected_plan(
+    entity: EntityId,
+    (index, capability): (u8, &str),
+    value_micro: i64,
+    request: [u8; 32],
+) -> [u8; 32] {
     let requested = RequestedInterventionV1 {
         effective_tick: 5,
         ordinal: 0,
@@ -290,8 +295,8 @@ fn expected_plan(entity: EntityId, index: u8, value_micro: i64, request: [u8; 32
     let origin = InterventionOriginV1 {
         request_entity: entity,
         member: index,
-        principal_id: "principal-7".to_owned(),
-        capability: "fork.create".to_owned(),
+        principal_id: PRINCIPAL_TEXT.to_owned(),
+        capability: capability.to_owned(),
         consent_epoch: 42,
         consent_decision_digest: DECISION,
         consent_refs: [Ulid::from(21_u128), Ulid::from(22_u128)],
@@ -364,7 +369,7 @@ fn assert_fork_commit(mut fixture: Fixture) {
     let request = fork_request("first");
     let digest = must(request.request_digest());
     let content = ForkContentV1 {
-        plan_digest: expected_plan(entity, 0, 1, digest),
+        plan_digest: expected_plan(entity, (0, "fork.create"), 1, digest),
         request,
         request_digest: digest,
         consent_epoch: 42,
@@ -414,8 +419,8 @@ fn an_ensemble_commit_plans_every_member_in_order() {
     let content_id = assert_appended(&mut fixture, &committed, entity);
     let digest = must(request.request_digest());
     let plans = vec![
-        expected_plan(entity, 0, 1, digest),
-        expected_plan(entity, 1, 2, digest),
+        expected_plan(entity, (0, "ensemble.create"), 1, digest),
+        expected_plan(entity, (1, "ensemble.create"), 2, digest),
     ];
     let content = EnsembleContentV1 {
         request,
@@ -535,22 +540,73 @@ fn assert_nothing_opened(
 fn an_admission_refusal_opens_nothing() {
     assert_nothing_opened(
         Fixture::new(),
-        &mut inputs_with(Err(CommitErrorV1::Rejected)),
+        &mut inputs_with(Err(CommitErrorV1::NotFound)),
         &limits(),
-        CommitErrorV1::Rejected,
+        CommitErrorV1::NotFound,
     );
 }
 
+type Change = fn(&mut PlanBindingsV1);
+
+fn admitted_with(change: Change) -> Inputs {
+    let mut answer = admitted();
+    change(&mut answer.bindings);
+    inputs_with(Ok(answer))
+}
+
 #[test]
-fn a_room_that_forbids_set_opens_nothing() {
-    let mut forbidding = admitted();
-    forbidding.bindings.intervention_policy = 0;
-    assert_nothing_opened(
-        Fixture::new(),
-        &mut inputs_with(Ok(forbidding)),
-        &limits(),
-        CommitErrorV1::Derivation(DerivationErrorV1::SetNotPermitted),
-    );
+fn a_room_or_binding_cause_keeps_its_answer_and_opens_nothing() {
+    let cases: [(Change, CommitErrorV1); 4] = [
+        (|b| b.intervention_policy = 0, CommitErrorV1::Rejected),
+        (|b| b.intervention_policy = 3, CommitErrorV1::Rejected),
+        (|b| b.room_max_ticks = 13, CommitErrorV1::Rejected),
+        (|b| b.room_id = String::new(), CommitErrorV1::Internal),
+    ];
+    for (change, expected) in cases {
+        assert_nothing_opened(
+            Fixture::new(),
+            &mut admitted_with(change),
+            &limits(),
+            expected,
+        );
+    }
+}
+
+fn command_at(effective_tick: u64, ordinal: u16) -> CommitCommandV1 {
+    let mut request = fork_request("first");
+    request.interventions = vec![InterventionRequestV1 {
+        effective_tick,
+        ordinal,
+        ..intervention(1)
+    }];
+    command_of("key", CommitRequestV1::Fork(request))
+}
+
+#[test]
+fn a_tick_or_ordinal_the_request_got_wrong_is_rejected() {
+    for (effective_tick, ordinal) in [(4, 0), (15, 0), (5, 1)] {
+        let command = command_at(effective_tick, ordinal);
+        assert_eq!(
+            Fixture::new().refused(&limits(), &command),
+            CommitErrorV1::Rejected
+        );
+    }
+}
+
+#[test]
+fn the_principal_and_capability_texts_are_fixed() {
+    for (kind, capability) in [
+        (CounterfactualKindV1::Fork, "fork.create"),
+        (CounterfactualKindV1::Ensemble, "ensemble.create"),
+    ] {
+        let expected = PinnedAuthorityV1 {
+            principal_id: PRINCIPAL_TEXT.to_owned(),
+            capability: capability.to_owned(),
+            consent_epoch: 42,
+            consent_decision_digest: DECISION,
+        };
+        assert_eq!(pinned_authority(kind, PRINCIPAL, 42, DECISION), expected);
+    }
 }
 
 #[test]
@@ -645,19 +701,133 @@ fn a_corrupt_claim_under_the_key_is_internal() {
     );
 }
 
-#[test]
-fn a_claim_that_names_no_content_event_is_internal() {
+fn forged_claim(content_timeline: Option<Ulid>) -> CommitErrorV1 {
     let mut fixture = Fixture::new();
-    let claim = expected_claim(
+    fixture.commit(&command("other"));
+    let mut claim = expected_claim(
         CounterfactualKindV1::Fork,
         1,
         EventId::from_ulid(Ulid::from(1_u128)),
     );
+    let reference = &mut claim.request_content_ref;
+    reference.timeline_id = content_timeline.unwrap_or(reference.timeline_id);
     append_claim_event(&mut fixture, must(claim.to_payload()));
+    fixture.refused(&limits(), &command("key"))
+}
+
+#[test]
+fn a_claim_that_names_no_content_event_is_internal() {
+    assert_eq!(forged_claim(None), CommitErrorV1::Internal);
+}
+
+#[test]
+fn a_claim_that_names_another_timeline_is_corrupt() {
     assert_eq!(
-        fixture.refused(&limits(), &command("key")),
+        forged_claim(Some(Ulid::from(1_u128))),
         CommitErrorV1::Internal
     );
+}
+
+#[test]
+fn a_retry_of_a_frozen_content_event_is_deleted() {
+    let mut fixture = Fixture::new();
+    fixture.commit(&command("key"));
+    fixture
+        .host
+        .freeze_timeline_for_test(actor_results_root(Ulid::from(ACTOR)));
+    assert_eq!(
+        fixture.refused(&limits(), &command("key")),
+        CommitErrorV1::Deleted
+    );
+}
+
+#[test]
+fn an_ensemble_retry_answers_the_claim_and_another_body_conflicts() {
+    let mut fixture = Fixture::new();
+    let ensemble = command_of("key", CommitRequestV1::Ensemble(ensemble_request()));
+    let first = fixture.commit(&ensemble);
+    let retry = fixture.commit(&ensemble);
+    let expected = CommittedClaimV1 {
+        retried: true,
+        ..first
+    };
+    assert_eq!(retry, expected);
+    let mut changed = ensemble_request();
+    changed.forks.reverse();
+    let other = command_of("key", CommitRequestV1::Ensemble(changed));
+    assert_eq!(
+        fixture.refused(&limits(), &other),
+        CommitErrorV1::IdempotencyConflict
+    );
+    assert_eq!(fixture.counts(), (1, 1));
+}
+
+fn retried_with_empty_ledger(marked: bool) {
+    let mut fixture = Fixture::new();
+    let command = command("key");
+    let committed = fixture.commit(&command);
+    if marked {
+        end_claim(&mut fixture, committed.claim_event_id);
+    }
+    fixture.quota = CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED);
+    fixture.commit(&command);
+    let mut expected = CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED);
+    expected.admit_claim(
+        committed.claim_event_id,
+        Ulid::from_bytes(PRINCIPAL),
+        Ulid::from(ACTOR),
+        1,
+        command.now,
+    );
+    if marked {
+        expected.claim_ended(committed.claim_event_id);
+    }
+    assert_eq!(fixture.quota, expected);
+}
+
+fn end_claim(fixture: &mut Fixture, claim_event_id: Ulid) {
+    let marker = TerminalMarkerV1 {
+        claim_event_id,
+        state: MemberStateV1::Failed,
+        code: None,
+    };
+    must(append_terminal_marker(&mut fixture.host, &marker, 10));
+}
+
+#[test]
+fn a_retry_counts_a_claim_the_ledger_missed() {
+    retried_with_empty_ledger(false);
+    retried_with_empty_ledger(true);
+}
+
+#[test]
+fn a_full_window_and_a_full_host_timeline_open_nothing() {
+    let cases = [
+        (
+            QuotaLimitsV1 {
+                per_minute: 0,
+                ..QuotaLimitsV1::SERVED
+            },
+            QuotaRefusalV1::PerMinute {
+                retry_after: Duration::from_mins(1),
+            },
+        ),
+        (
+            QuotaLimitsV1 {
+                requests: 0,
+                ..QuotaLimitsV1::SERVED
+            },
+            QuotaRefusalV1::HostCeiling,
+        ),
+    ];
+    for (quota, refusal) in cases {
+        assert_nothing_opened(
+            Fixture::over(host(), quota),
+            &mut inputs(),
+            &limits(),
+            CommitErrorV1::Quota(refusal),
+        );
+    }
 }
 
 #[test]

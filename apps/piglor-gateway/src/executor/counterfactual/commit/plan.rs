@@ -2,21 +2,25 @@
 
 use std::num::NonZeroU16;
 
+use pos_conformance::counterfactual::plan::CounterfactualPlanContractErrorV1;
+use pos_conformance::counterfactual::InterventionContractErrorV1;
 use pos_conformance::counterfactual::InterventionV1;
 use pos_conformance::ReplayClaimV1;
 use pos_core::EntityId;
 use pos_runtime::counterfactual::request_plan::{
-    derive_interventions_v1, derive_plan_v1, InterventionOriginV1, PlanBindingsV1,
-    RequestedInterventionV1,
+    derive_interventions_v1, derive_plan_v1, DerivationErrorV1, InterventionOriginV1,
+    PlanBindingsV1, RequestedInterventionV1,
 };
 use ulid::Ulid;
 
-use super::{CommitErrorV1, RequesterV1};
+use super::{internal, CommitErrorV1, RequesterV1};
+use crate::executor::counterfactual::host_inputs::authority::PinnedAuthorityV1;
 use crate::executor::counterfactual::records::{
-    ensemble_plan_digest, plan_id, truncated, value_descriptors, ConditionV1, CounterfactualKindV1,
+    ensemble_plan_digest, plan_id, truncated, value_descriptors, CounterfactualKindV1,
     EnsembleContentV1, EnsembleRequestV1, ForkContentV1, ForkRequestV1, InterventionRequestV1,
     ParentCutV1, RecordErrorV1, RequestedClaimV1, RoomRevisionRefV1,
 };
+use crate::GatewayOperationV1;
 
 const CLAIM_KEY_CONTEXT: &str = "PiglorOS Gateway CounterfactualRequest v1";
 
@@ -43,6 +47,29 @@ pub fn request_entity(
     EntityId::from_ulid(Ulid::from_bytes(truncated(key)))
 }
 
+/// The identity every INT1 record of a claim binds.
+///
+/// The commit and every later plan rebuild must derive it here: the Principal
+/// is its 26-character ULID text and the capability is the operation name.
+#[must_use]
+pub fn pinned_authority(
+    kind: CounterfactualKindV1,
+    principal_id: [u8; 16],
+    consent_epoch: u64,
+    consent_decision_digest: [u8; 32],
+) -> PinnedAuthorityV1 {
+    let operation = match kind {
+        CounterfactualKindV1::Fork => GatewayOperationV1::CREATE_FORK,
+        CounterfactualKindV1::Ensemble => GatewayOperationV1::CREATE_ENSEMBLE,
+    };
+    PinnedAuthorityV1 {
+        principal_id: Ulid::from_bytes(principal_id).to_string(),
+        capability: operation.name().to_owned(),
+        consent_epoch,
+        consent_decision_digest,
+    }
+}
+
 /// The canonical request of a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommitRequestV1 {
@@ -51,8 +78,6 @@ pub enum CommitRequestV1 {
     /// Two to sixteen Forks.
     Ensemble(EnsembleRequestV1),
 }
-
-type MemberRequest<'a> = (&'a [InterventionRequestV1], ConditionV1);
 
 impl CommitRequestV1 {
     /// Whether this is a Fork or an Ensemble.
@@ -103,7 +128,10 @@ impl CommitRequestV1 {
     /// The number of members.
     #[must_use]
     pub fn member_count(&self) -> u8 {
-        u8::try_from(self.members().len()).unwrap_or_default()
+        match self {
+            Self::Fork(_) => 1,
+            Self::Ensemble(request) => u8::try_from(request.forks.len()).unwrap_or_default(),
+        }
     }
 
     /// The digest that binds the whole request.
@@ -114,19 +142,6 @@ impl CommitRequestV1 {
         match self {
             Self::Fork(request) => request.request_digest(),
             Self::Ensemble(request) => request.request_digest(),
-        }
-    }
-
-    fn members(&self) -> Vec<MemberRequest<'_>> {
-        match self {
-            Self::Fork(request) => {
-                vec![(request.interventions.as_slice(), ConditionV1::Ordinary)]
-            }
-            Self::Ensemble(request) => request
-                .forks
-                .iter()
-                .map(|fork| (fork.interventions.as_slice(), fork.condition))
-                .collect(),
         }
     }
 }
@@ -206,6 +221,7 @@ const fn requested_claim(claim: ReplayClaimV1) -> RequestedClaimV1 {
 
 struct MemberPlanner<'a> {
     requester: &'a RequesterV1,
+    pinned: PinnedAuthorityV1,
     inputs: &'a AdmittedInputsV1,
     entity: EntityId,
     request_digest: [u8; 32],
@@ -214,14 +230,13 @@ struct MemberPlanner<'a> {
 
 impl MemberPlanner<'_> {
     fn origin(&self, member: u8) -> InterventionOriginV1 {
-        let pinned = &self.requester.pinned;
         InterventionOriginV1 {
             request_entity: self.entity,
             member,
-            principal_id: pinned.principal_id.clone(),
-            capability: pinned.capability.clone(),
-            consent_epoch: pinned.consent_epoch,
-            consent_decision_digest: pinned.consent_decision_digest,
+            principal_id: self.pinned.principal_id.clone(),
+            capability: self.pinned.capability.clone(),
+            consent_epoch: self.pinned.consent_epoch,
+            consent_decision_digest: self.pinned.consent_decision_digest,
             consent_refs: [
                 self.requester.consent_refs.room,
                 self.requester.consent_refs.grant,
@@ -243,7 +258,7 @@ impl MemberPlanner<'_> {
             .zip(schemas)
             .map(|(item, schema)| resolved_intervention(item, *schema))
             .collect();
-        derive_interventions_v1(&self.origin(member), &resolved).map_err(CommitErrorV1::Derivation)
+        derive_interventions_v1(&self.origin(member), &resolved).map_err(internal)
     }
 
     fn plan_digest(
@@ -260,14 +275,21 @@ impl MemberPlanner<'_> {
             exogenous_descriptors: value_descriptors(&values, self.request_digest),
             ..self.inputs.bindings.clone()
         };
+        let horizon_tick = bindings
+            .parent_cut_tick
+            .saturating_add(u64::from(self.horizon.get()));
+        let past_horizon = interventions
+            .iter()
+            .any(|item| item.effective_tick > horizon_tick);
         derive_plan_v1(bindings, self.horizon, interventions)
             .map(|plan| plan.plan_digest)
-            .map_err(CommitErrorV1::Derivation)
+            .map_err(|error| refusal(error, past_horizon))
     }
 
     fn member_digest(
         &self,
-        (member, (requested, _)): (u8, &MemberRequest<'_>),
+        member: u8,
+        requested: &[InterventionRequestV1],
     ) -> Result<[u8; 32], CommitErrorV1> {
         self.inputs
             .schema_ids
@@ -277,43 +299,76 @@ impl MemberPlanner<'_> {
             .and_then(|interventions| self.plan_digest(member, interventions))
     }
 
-    fn content(
-        &self,
-        request: &CommitRequestV1,
-        plan_digests: Vec<[u8; 32]>,
-    ) -> Result<StoredContentV1, CommitErrorV1> {
-        let pinned = &self.requester.pinned;
-        let replay_claim = requested_claim(self.inputs.bindings.replay_claim);
-        match request {
-            CommitRequestV1::Fork(fork) => plan_digests
-                .first()
-                .map(|plan_digest| {
-                    StoredContentV1::Fork(ForkContentV1 {
-                        request: fork.clone(),
-                        request_digest: self.request_digest,
-                        plan_digest: *plan_digest,
-                        consent_epoch: pinned.consent_epoch,
-                        consent_decision_digest: pinned.consent_decision_digest,
-                        replay_claim,
-                    })
-                })
-                .ok_or(CommitErrorV1::Internal),
-            CommitRequestV1::Ensemble(ensemble) => {
-                let members: Vec<_> = plan_digests
-                    .iter()
-                    .copied()
-                    .zip(ensemble.forks.iter().map(|fork| fork.condition))
-                    .collect();
-                Ok(StoredContentV1::Ensemble(EnsembleContentV1 {
-                    request: ensemble.clone(),
+    const fn replay_claim(&self) -> RequestedClaimV1 {
+        requested_claim(self.inputs.bindings.replay_claim)
+    }
+
+    fn fork_content(&self, request: &ForkRequestV1) -> Result<StoredContentV1, CommitErrorV1> {
+        self.member_digest(0, &request.interventions)
+            .map(|plan_digest| {
+                StoredContentV1::Fork(ForkContentV1 {
+                    request: request.clone(),
                     request_digest: self.request_digest,
-                    ensemble_plan_digest: ensemble_plan_digest(&members),
-                    plan_digests,
-                    consent_epoch: pinned.consent_epoch,
-                    consent_decision_digest: pinned.consent_decision_digest,
-                    replay_claim,
-                }))
-            }
+                    plan_digest,
+                    consent_epoch: self.pinned.consent_epoch,
+                    consent_decision_digest: self.pinned.consent_decision_digest,
+                    replay_claim: self.replay_claim(),
+                })
+            })
+    }
+
+    fn ensemble_content(
+        &self,
+        request: &EnsembleRequestV1,
+    ) -> Result<StoredContentV1, CommitErrorV1> {
+        let plan_digests = (0..)
+            .zip(&request.forks)
+            .map(|(member, fork)| self.member_digest(member, &fork.interventions))
+            .collect::<Result<Vec<_>, _>>()?;
+        let members: Vec<_> = plan_digests
+            .iter()
+            .copied()
+            .zip(request.forks.iter().map(|fork| fork.condition))
+            .collect();
+        Ok(StoredContentV1::Ensemble(EnsembleContentV1 {
+            request: request.clone(),
+            request_digest: self.request_digest,
+            ensemble_plan_digest: ensemble_plan_digest(&members),
+            plan_digests,
+            consent_epoch: self.pinned.consent_epoch,
+            consent_decision_digest: self.pinned.consent_decision_digest,
+            replay_claim: self.replay_claim(),
+        }))
+    }
+}
+
+/// Whether a plan error is one the request or the room revision causes.
+///
+/// `past_horizon` tells a Tick past the window apart from a host binding out
+/// of bounds.
+fn request_caused(error: CounterfactualPlanContractErrorV1, past_horizon: bool) -> bool {
+    matches!(
+        error,
+        CounterfactualPlanContractErrorV1::InterventionBeforeCut
+            | CounterfactualPlanContractErrorV1::Intervention(
+                InterventionContractErrorV1::NonCanonicalOrder
+                    | InterventionContractErrorV1::NonContiguousOrdinal
+            )
+    ) || (past_horizon && error == CounterfactualPlanContractErrorV1::FieldOutOfBounds)
+}
+
+/// A request or room cause is rejected; a host binding or identity fault is internal.
+fn refusal(error: DerivationErrorV1, past_horizon: bool) -> CommitErrorV1 {
+    match error {
+        DerivationErrorV1::ReservedPolicyBit
+        | DerivationErrorV1::SetNotPermitted
+        | DerivationErrorV1::HorizonOverflow
+        | DerivationErrorV1::HorizonBeyondRoom => CommitErrorV1::Rejected,
+        DerivationErrorV1::Plan(plan) if request_caused(plan, past_horizon) => {
+            CommitErrorV1::Rejected
+        }
+        DerivationErrorV1::InterventionIndex | DerivationErrorV1::Plan(_) => {
+            CommitErrorV1::Internal
         }
     }
 }
@@ -345,17 +400,22 @@ pub fn build_content(
     entity: EntityId,
 ) -> Result<StoredContentV1, CommitErrorV1> {
     let request_digest = request.request_digest().map_err(CommitErrorV1::Record)?;
-    let horizon = NonZeroU16::new(request.horizon_ticks()).ok_or(CommitErrorV1::Internal)?;
     let planner = MemberPlanner {
         requester,
+        pinned: pinned_authority(
+            request.kind(),
+            requester.principal_id,
+            requester.consent_epoch,
+            requester.consent_decision_digest,
+        ),
         inputs,
         entity,
         request_digest,
-        horizon,
+        // The request digest has already refused a zero horizon.
+        horizon: NonZeroU16::MIN.saturating_add(request.horizon_ticks().saturating_sub(1)),
     };
-    let plan_digests = (0..)
-        .zip(&request.members())
-        .map(|member| planner.member_digest(member))
-        .collect::<Result<Vec<_>, _>>()?;
-    planner.content(request, plan_digests)
+    match request {
+        CommitRequestV1::Fork(fork) => planner.fork_content(fork),
+        CommitRequestV1::Ensemble(ensemble) => planner.ensemble_content(ensemble),
+    }
 }

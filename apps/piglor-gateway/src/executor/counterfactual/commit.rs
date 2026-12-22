@@ -8,16 +8,18 @@
 
 mod plan;
 
-pub use plan::{build_content, request_entity, AdmittedInputsV1, CommitRequestV1, StoredContentV1};
+pub use plan::{
+    build_content, pinned_authority, request_entity, AdmittedInputsV1, CommitRequestV1,
+    StoredContentV1,
+};
 
 use std::time::Instant;
 
 use pos_core::{
     store::{EventReadBounds, SeqRange},
-    CanonicalBytes, ConsentAuthorityErrorV1, EntityId, ErasureHostErrorV1, Event, EventDraft, Kind,
-    TimelineId,
+    CanonicalBytes, ConsentAuthorityErrorV1, EntityId, ErasureHostErrorV1, Event, EventDraft,
+    EventId, Kind, TimelineId,
 };
-use pos_runtime::counterfactual::request_plan::DerivationErrorV1;
 use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1};
 use ulid::Ulid;
 
@@ -26,8 +28,8 @@ use super::{
         counterfactual_requests_timeline, open_requests_timeline, scan_requests, RequestsErrorV1,
         REQUEST_EVENT_TYPE,
     },
-    host_inputs::authority::PinnedAuthorityV1,
     quota::{CounterfactualQuotaV1, QuotaRefusalV1},
+    rebuild::HostClassificationV1,
     records::{ClaimRecordV1, ConsentRefsV1, EventRefV1, RecordErrorV1, MAX_CONTENT_BYTES},
     timelines::{actor_results_root, CounterfactualTimelinesV1},
 };
@@ -46,10 +48,8 @@ pub enum CommitErrorV1 {
     Deleted,
     /// The preview, room or parent cut is not one the requester may use.
     NotFound,
-    /// The Interventions are refused.
+    /// The Interventions, the room or the horizon give no admissible plan.
     Rejected,
-    /// The room, horizon or Interventions give no valid plan.
-    Derivation(DerivationErrorV1),
     /// A quota or ceiling refused the request.
     Quota(QuotaRefusalV1),
     /// A record cannot be encoded.
@@ -113,8 +113,10 @@ pub struct RequesterV1 {
     pub principal_id: [u8; 16],
     /// The acting entity.
     pub actor: Ulid,
-    /// The authority and consent decision pinned at admission.
-    pub pinned: PinnedAuthorityV1,
+    /// The consent Timeline position of the admission decision.
+    pub consent_epoch: u64,
+    /// The digest of the admission decision.
+    pub consent_decision_digest: [u8; 32],
     /// The room consent and the grant consent.
     pub consent_refs: ConsentRefsV1,
     /// The raw `Idempotency-Key` bytes.
@@ -192,7 +194,7 @@ pub fn commit_request(
         .iter()
         .find(|event| event.event_type.as_str() == REQUEST_EVENT_TYPE && event.entity == entity);
     if let Some(claim) = found {
-        return existing_claim(host, claim, &command.request);
+        return existing_claim(host, state.quota, &scan.events, claim, command);
     }
     commit_fresh(host, inputs, state, limits, command, entity)
 }
@@ -210,34 +212,72 @@ fn read_root(
         .map_err(CommitErrorV1::from)
 }
 
+/// Count a stored claim the ledger missed after an append that persisted but errored.
+fn count_stored(
+    quota: &mut CounterfactualQuotaV1,
+    events: &[Event],
+    claim_event_id: Ulid,
+    claim: &ClaimRecordV1,
+    now: Instant,
+) {
+    quota.admit_claim(
+        claim_event_id,
+        claim.principal_id,
+        claim.actor_entity_id,
+        claim.member_count,
+        now,
+    );
+    if HostClassificationV1::of(events)
+        .marker_of(claim_event_id)
+        .is_some()
+    {
+        quota.claim_ended(claim_event_id);
+    }
+}
+
 fn existing_claim(
     host: &mut ErasureExecutionHostV1,
+    quota: &mut CounterfactualQuotaV1,
+    events: &[Event],
     event: &Event,
-    request: &CommitRequestV1,
+    command: &CommitCommandV1,
 ) -> Result<CommittedClaimV1, CommitErrorV1> {
+    let claim_event_id = event.id.inner();
     let claim = ClaimRecordV1::from_payload(event.payload.as_slice()).map_err(internal)?;
+    count_stored(quota, events, claim_event_id, &claim, command.now);
     let content = stored_content(host, &claim)?;
-    let digest = request.request_digest().map_err(CommitErrorV1::Record)?;
+    let digest = command
+        .request
+        .request_digest()
+        .map_err(CommitErrorV1::Record)?;
     if content.request_digest() != digest {
         return Err(CommitErrorV1::IdempotencyConflict);
     }
     Ok(CommittedClaimV1 {
-        claim_event_id: event.id.inner(),
+        claim_event_id,
         claim,
         content,
         retried: true,
     })
 }
 
+/// A claim names a content Event of its own actor's results root only.
+fn content_root(claim: &ClaimRecordV1) -> Result<TimelineId, CommitErrorV1> {
+    let root = actor_results_root(claim.actor_entity_id);
+    if claim.request_content_ref.timeline_id == root.inner() {
+        Ok(root)
+    } else {
+        Err(CommitErrorV1::Internal)
+    }
+}
+
 fn stored_content(
     host: &mut ErasureExecutionHostV1,
     claim: &ClaimRecordV1,
 ) -> Result<StoredContentV1, CommitErrorV1> {
-    let reference = &claim.request_content_ref;
-    let root = TimelineId::from_ulid(reference.timeline_id);
-    read_root(host, root)?
-        .iter()
-        .find(|event| event.id.inner() == reference.event_id)
+    let root = content_root(claim)?;
+    let id = EventId::from_ulid(claim.request_content_ref.event_id);
+    host.read_fenced(|reads| reads.event_by_id(root, id))?
         .ok_or(CommitErrorV1::Internal)
         .and_then(|event| {
             StoredContentV1::from_payload(claim.kind, event.payload.as_slice()).map_err(internal)
@@ -290,18 +330,20 @@ fn check_quota(
     limits: &CommitLimitsV1,
     command: &CommitCommandV1,
 ) -> Result<(), CommitErrorV1> {
-    let slot_free = root_slot_free(host, root, limits)?;
     let used = u64::try_from(root.events.len()).unwrap_or(u64::MAX);
-    quota
-        .check_commit(
-            Ulid::from_bytes(command.requester.principal_id),
-            command.requester.actor,
-            command.request.member_count(),
-            limits.actor_root_events.saturating_sub(used),
-            command.now,
-            || slot_free,
-        )
-        .map_err(CommitErrorV1::Quota)
+    let mut slot = Ok(true);
+    let checked = quota.check_commit(
+        Ulid::from_bytes(command.requester.principal_id),
+        command.requester.actor,
+        command.request.member_count(),
+        limits.actor_root_events.saturating_sub(used),
+        command.now,
+        || {
+            slot = root_slot_free(host, root, limits);
+            slot == Ok(true)
+        },
+    );
+    slot.and_then(|_| checked.map_err(CommitErrorV1::Quota))
 }
 
 fn open_timelines(
