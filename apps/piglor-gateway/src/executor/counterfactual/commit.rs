@@ -409,6 +409,72 @@ fn append_claim(
     )
 }
 
+/// A request that passed admission and derivation, with nothing written yet.
+struct DerivedRequest {
+    admitted: AdmittedInputsV1,
+    content: StoredContentV1,
+    entity: EntityId,
+}
+
+fn derive_request(
+    host: &mut ErasureExecutionHostV1,
+    inputs: &mut impl CommitInputsV1,
+    command: &CommitCommandV1,
+    entity: EntityId,
+) -> Result<DerivedRequest, CommitErrorV1> {
+    let admitted = inputs.admit(host, &command.request)?;
+    let content = build_content(&command.request, &command.requester, &admitted, entity)?;
+    Ok(DerivedRequest {
+        admitted,
+        content,
+        entity,
+    })
+}
+
+/// Check the quotas, then open the Timelines the appends go to.
+fn reserve(
+    host: &mut ErasureExecutionHostV1,
+    state: &mut CommitStateV1<'_>,
+    limits: &CommitLimitsV1,
+    command: &CommitCommandV1,
+) -> Result<ActorRoot, CommitErrorV1> {
+    let actor = command.requester.actor;
+    let root = actor_root(host, actor)?;
+    check_quota(host, state.quota, &root, limits, command)?;
+    open_timelines(host, &root, actor)?;
+    state.timelines.insert_actor(actor);
+    Ok(root)
+}
+
+/// Append the content Event and then the claim.
+fn record(
+    host: &mut ErasureExecutionHostV1,
+    root: &ActorRoot,
+    limits: &CommitLimitsV1,
+    command: &CommitCommandV1,
+    derived: DerivedRequest,
+) -> Result<CommittedClaimV1, CommitErrorV1> {
+    let DerivedRequest {
+        admitted,
+        content,
+        entity,
+    } = derived;
+    let event_id = content_event(host, root, entity, &content, limits.actor_root_events)?;
+    let content_ref = EventRefV1 {
+        timeline_id: root.id.inner(),
+        event_id,
+    };
+    let claim = claim_record(command, admitted, content_ref);
+    append_claim(host, entity, &claim, limits.requests_events).map(|claim_event_id| {
+        CommittedClaimV1 {
+            claim_event_id,
+            claim,
+            content,
+            retried: false,
+        }
+    })
+}
+
 fn commit_fresh(
     host: &mut ErasureExecutionHostV1,
     inputs: &mut impl CommitInputsV1,
@@ -417,33 +483,17 @@ fn commit_fresh(
     command: &CommitCommandV1,
     entity: EntityId,
 ) -> Result<CommittedClaimV1, CommitErrorV1> {
-    let admitted = inputs.admit(host, &command.request)?;
-    let content = build_content(&command.request, &command.requester, &admitted, entity)?;
-    let actor = command.requester.actor;
-    let root = actor_root(host, actor)?;
-    check_quota(host, state.quota, &root, limits, command)?;
-    open_timelines(host, &root, actor)?;
-    state.timelines.insert_actor(actor);
-    let event_id = content_event(host, &root, entity, &content, limits.actor_root_events)?;
-    let content_ref = EventRefV1 {
-        timeline_id: root.id.inner(),
-        event_id,
-    };
-    let claim = claim_record(command, admitted, content_ref);
-    let claim_event_id = append_claim(host, entity, &claim, limits.requests_events)?;
+    let derived = derive_request(host, inputs, command, entity)?;
+    let root = reserve(host, state, limits, command)?;
+    let committed = record(host, &root, limits, command, derived)?;
     state.quota.admit_claim(
-        claim_event_id,
-        claim.principal_id,
-        actor,
-        claim.member_count,
+        committed.claim_event_id,
+        committed.claim.principal_id,
+        committed.claim.actor_entity_id,
+        committed.claim.member_count,
         command.now,
     );
-    Ok(CommittedClaimV1 {
-        claim_event_id,
-        claim,
-        content,
-        retried: false,
-    })
+    Ok(committed)
 }
 
 #[cfg(test)]
