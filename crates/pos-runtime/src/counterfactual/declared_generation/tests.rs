@@ -17,7 +17,8 @@ use crate::counterfactual::coordinator::{
     CounterfactualDeclaredStepV1, CounterfactualStagedTickV1, CounterfactualTickFailureV1,
     CounterfactualTickInputsV1,
 };
-use crate::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
+use crate::counterfactual::declared_observation::DeclaredDriverObservationV1;
+use crate::driver::{DeclaredOutputV1, DirectInputRefV1, InterventionTargetV1, StepOutput};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -198,6 +199,14 @@ impl CounterfactualDeclaringTickStagerV1 for Chain {
             steps: vec![self.step(inputs.tick())],
             ..CounterfactualStagedTickV1::default()
         })
+    }
+
+    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        Vec::new()
+    }
+
+    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
+        Vec::new()
     }
 }
 

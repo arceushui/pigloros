@@ -14,6 +14,8 @@ use super::coordinator::{
     CounterfactualDeclaringTickStagerV1, CounterfactualStagedTickV1, CounterfactualTickFailureV1,
     CounterfactualTickInputsV1,
 };
+use super::declared_observation::DeclaredDriverObservationV1;
+use crate::driver::InterventionTargetV1;
 use crate::registry::PluginRegistry;
 
 /// Stages every Tick of a Fork as the steps its registered Drivers declare.
@@ -69,5 +71,13 @@ impl CounterfactualDeclaringTickStagerV1 for RegistryBackedStagerV1<'_> {
             steps,
             ..CounterfactualStagedTickV1::default()
         })
+    }
+
+    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        self.registry.declared_intervention_targets()
+    }
+
+    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
+        self.registry.declared_driver_observations()
     }
 }

@@ -41,6 +41,8 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualDeclaringTickStagerV1, CounterfactualStagedTickV1, CounterfactualTickFailureV1,
     CounterfactualTickInputsV1,
 };
+use pos_runtime::counterfactual::declared_observation::DeclaredDriverObservationV1;
+use pos_runtime::driver::InterventionTargetV1;
 use pos_time::counterfactual::dependency_graph::{
     DependencyGraphNodeOriginV1, DependencyGraphNodeV1,
 };
@@ -396,5 +398,13 @@ impl CounterfactualDeclaringTickStagerV1 for RecordsFormStagerV1 {
             edges: declaration.edges,
             steps: Vec::new(),
         })
+    }
+
+    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        Vec::new()
+    }
+
+    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
+        Vec::new()
     }
 }

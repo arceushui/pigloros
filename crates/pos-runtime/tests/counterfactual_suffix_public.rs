@@ -74,13 +74,16 @@ use pos_runtime::counterfactual::coordinator::{
     FrozenArtifactAvailabilityV1, GenericForksOnlyV1, InterventionDecisionV1,
     COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
 };
+use pos_runtime::counterfactual::declared_observation::{
+    declared_observation_digest_v1, DeclaredDriverObservationV1,
+};
 use pos_runtime::counterfactual::host_ports::CounterfactualHostPortsV1;
 use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixErrorV1 as SuffixError, CounterfactualSuffixFailureV1 as Failure,
     CounterfactualSuffixRequestV1, CounterfactualSuffixResumeV1, CounterfactualSuffixRunV1,
     CounterfactualSuffixStepV1, SUFFIX_STATE_OWNER_V1,
 };
-use pos_runtime::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
+use pos_runtime::driver::{DeclaredOutputV1, DirectInputRefV1, InterventionTargetV1, StepOutput};
 use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1};
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -1091,13 +1094,18 @@ struct Seen {
 struct Stager {
     fault: Option<(u64, Fault)>,
     seen: Vec<Seen>,
+    observed: Observed,
 }
+
+/// The Intervention targets and Driver observations a test stager declares.
+type Observed = (Vec<InterventionTargetV1>, Vec<DeclaredDriverObservationV1>);
 
 impl Stager {
     const fn failing(tick: u64, fault: Fault) -> Self {
         Self {
             fault: Some((tick, fault)),
             seen: Vec::new(),
+            observed: (Vec::new(), Vec::new()),
         }
     }
 
@@ -1340,6 +1348,14 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
             steps: Vec::new(),
         })
     }
+
+    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        self.inner.observed.0.clone()
+    }
+
+    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
+        self.inner.observed.1.clone()
+    }
 }
 
 /// Every row of one kind of the admitted generation, page by page.
@@ -1571,10 +1587,27 @@ fn setup_prefixed_in<B: RecordingBackend>(
 /// [`setup_prefixed_in`] over a root of `cut_seq` Events cut at the last
 /// one; `edit` must make the plan's parent cut `Seq` the same.
 fn setup_cut_in<B: RecordingBackend>(
+    store: B,
+    edit: fn(&mut CounterfactualPlanV1),
+    prefix: &[SeededFactualTickV1],
+    cut_seq: u64,
+) -> TestResult<Setup<B>> {
+    setup_admitting(store, edit, prefix, cut_seq, Stager::default())
+}
+
+/// [`prepare`], admitting with a stager that declares `observed`.
+fn setup_observing<B: RecordingBackend>(observed: &Observed) -> TestResult<Setup<B>> {
+    let prefix = boundary_prefix()?;
+    setup_admitting(B::open()?, |_| {}, &prefix, CUT_SEQ, observing(observed))
+}
+
+/// [`setup_cut_in`], admitting the first Tick with `inner`.
+fn setup_admitting<B: RecordingBackend>(
     mut store: B,
     edit: fn(&mut CounterfactualPlanV1),
     prefix: &[SeededFactualTickV1],
     cut_seq: u64,
+    inner: Stager,
 ) -> TestResult<Setup<B>> {
     let Seeded {
         plan,
@@ -1584,7 +1617,7 @@ fn setup_cut_in<B: RecordingBackend>(
         facts,
         mut source,
     } = seed(&mut store, edit, prefix, cut_seq)?;
-    let mut stager = DeclaringStager::new(&source, Stager::default())?;
+    let mut stager = DeclaringStager::new(&source, inner)?;
     let receipt = CounterfactualCoordinatorV1::new(&mut store).admit(
         &admission_request(&plan, &profile, &snapshot, &claim),
         &Authority,
@@ -3995,6 +4028,186 @@ fn recovered_ticks_conform_to_the_suffix_read_and_manifest<B: ClassifiedBackend>
 }
 both_backends!(recovered_ticks_conform_to_the_suffix_read_and_manifest);
 
+fn target(target_schema_id: u32, field: &str) -> InterventionTargetV1 {
+    InterventionTargetV1 {
+        target_schema_id,
+        target_field: field.to_owned(),
+    }
+}
+
+fn observed_driver(prefix: bool, kinds: &[&str]) -> DeclaredDriverObservationV1 {
+    DeclaredDriverObservationV1 {
+        verified_prefix_required: prefix,
+        event_subscriptions: kinds.iter().copied().map(Kind::new).collect(),
+    }
+}
+
+/// Two targets, a subscribing Driver, and a Driver without subscriptions.
+fn admitted_observation() -> Observed {
+    let targets = vec![target(1, "a"), target(2, "b")];
+    let drivers = vec![
+        observed_driver(false, &["society.signal"]),
+        observed_driver(false, &[]),
+    ];
+    (targets, drivers)
+}
+
+/// [`admitted_observation`] with its targets changed by `change`.
+fn with_targets(change: fn(&mut Vec<InterventionTargetV1>)) -> Observed {
+    let mut observed = admitted_observation();
+    change(&mut observed.0);
+    observed
+}
+
+/// [`admitted_observation`] with its Drivers changed by `change`.
+fn with_drivers(change: fn(&mut Vec<DeclaredDriverObservationV1>)) -> Observed {
+    let mut observed = admitted_observation();
+    change(&mut observed.1);
+    observed
+}
+
+/// One observation per way a registry can differ from the admitted one.
+fn other_observations() -> [Observed; 7] {
+    [
+        with_targets(|targets| targets.push(target(3, "c"))),
+        with_targets(|targets| targets.truncate(1)),
+        with_targets(|targets| targets.reverse()),
+        with_drivers(|drivers| {
+            drivers[0]
+                .event_subscriptions
+                .push(Kind::new("world.observation"));
+        }),
+        with_drivers(|drivers| drivers.push(observed_driver(false, &[]))),
+        with_drivers(|drivers| drivers[0].verified_prefix_required = true),
+        with_drivers(|drivers| drivers.reverse()),
+    ]
+}
+
+/// A stager that declares `observed`.
+fn observing(observed: &Observed) -> Stager {
+    Stager {
+        observed: observed.clone(),
+        ..Stager::default()
+    }
+}
+
+/// One bounded step of one Tick with a stager declaring `observed`, which
+/// must be refused before the stager stages anything.
+fn assert_mismatch<B: RecordingBackend>(setup: &mut Setup<B>, observed: &Observed) {
+    let mut stager = observing(observed);
+    assert_eq!(
+        step(setup, &mut stager, budget_of(0)),
+        Err(SuffixError::DeclaredObservationMismatch)
+    );
+    assert!(stager.seen.is_empty());
+}
+
+#[test]
+fn a_records_form_generation_binds_the_empty_observation() -> TestResult {
+    let setup = prepare::<MemoryStore>()?;
+    assert_eq!(
+        setup.fixture.receipt.declared_observation_digest(),
+        declared_observation_digest_v1(&[], &[])
+    );
+    Ok(())
+}
+
+fn a_changed_observation_is_refused_and_the_admitted_one_resumes<B: RecordingBackend>() -> TestResult
+{
+    let reference = reference()?;
+    let admitted = admitted_observation();
+    let mut setup = setup_observing::<B>(&admitted)?;
+    assert_eq!(
+        setup.fixture.receipt.declared_observation_digest(),
+        declared_observation_digest_v1(&admitted.0, &admitted.1)
+    );
+    // The first suffix call is checked too.
+    assert_mismatch(&mut setup, &(Vec::new(), Vec::new()));
+    assert_eq!(
+        step(&mut setup, &mut observing(&admitted), budget_of(0))?,
+        resume_after(FRONTIER_TICK + 1)
+    );
+    let basis = setup.store.current_counterfactual_basis(fork_id())?;
+    let rows = recorded(&setup)?;
+    for other in other_observations() {
+        assert_mismatch(&mut setup, &other);
+    }
+    assert_eq!(setup.store.current_counterfactual_basis(fork_id())?, basis);
+    assert_eq!(recorded(&setup)?, rows);
+    assert_eq!(run(&mut setup, &mut observing(&admitted))?, reference);
+    Ok(())
+}
+both_backends!(a_changed_observation_is_refused_and_the_admitted_one_resumes);
+
+fn a_complete_or_stale_generation_still_refuses_first<B: RecordingBackend>() -> TestResult {
+    let admitted = admitted_observation();
+    let other = with_targets(|targets| targets.truncate(1));
+    let mut setup = setup_observing::<B>(&admitted)?;
+    run(&mut setup, &mut observing(&admitted))?;
+    assert_mismatch(&mut setup, &other);
+    let mut setup = republish(setup, ERASURE_CHANGE)?;
+    assert_mismatch(&mut setup, &other);
+    assert_eq!(
+        run(&mut setup, &mut observing(&admitted)),
+        Err(SuffixError::InvalidationConflict(
+            InvalidationConflictV1::ErasureEpoch
+        ))
+    );
+    Ok(())
+}
+both_backends!(a_complete_or_stale_generation_still_refuses_first);
+
+#[test]
+fn the_observation_check_precedes_every_store_read() -> TestResult {
+    let setup = setup_observing::<Faulty<MemoryStore>>(&admitted_observation())?;
+    let mut setup = configure(setup, StoreFault::Basis, Interference::None)?;
+    assert_mismatch(&mut setup, &(Vec::new(), Vec::new()));
+    Ok(())
+}
+
+#[test]
+fn an_invalid_result_identity_is_reported_before_the_observation() -> TestResult {
+    let mut setup = setup_observing::<MemoryStore>(&admitted_observation())?;
+    let request = CounterfactualSuffixRequestV1 {
+        result_id: [0; 16],
+        ..suffix_request(&setup.fixture)
+    };
+    let mut stager = DeclaringStager::new(&setup.source, Stager::default())?;
+    assert_eq!(
+        CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
+            &request,
+            &mut stager,
+            &mut GenericForksOnlyV1
+        ),
+        Err(SuffixError::InvalidResultIdentity)
+    );
+    Ok(())
+}
+
+fn a_classified_suffix_refuses_a_changed_observation<B: ClassifiedBackend>() -> TestResult {
+    let admitted = admitted_observation();
+    let (mut world, stager) = setup_classified_with::<B, _, _>(false, NO_EDIT, |source| {
+        DeclaringStager::new(source, observing(&admitted_observation()))
+    })?;
+    world.setup.declared = stager.declarations;
+    let mut lender = Lender::new(&world.authority, &world.permit);
+    let mut changed = observing(&with_targets(|targets| targets.push(target(3, "c"))));
+    assert_eq!(
+        run_classified(&mut world.setup, &mut changed, &mut lender),
+        Err(SuffixError::DeclaredObservationMismatch)
+    );
+    assert!(changed.seen.is_empty());
+    assert!(lender.calls.is_empty());
+    let run = run_classified(&mut world.setup, &mut observing(&admitted), &mut lender)?;
+    assert_eq!(run.failure, None);
+    assert_eq!(
+        decoded_checkpoints(&run)?,
+        expected_checkpoints(&world.setup.fixture, HORIZON_TICK)?
+    );
+    Ok(())
+}
+both_backends!(a_classified_suffix_refuses_a_changed_observation);
+
 #[test]
 fn every_error_has_a_distinct_safe_message() {
     let errors = [
@@ -4010,6 +4223,7 @@ fn every_error_has_a_distinct_safe_message() {
         SuffixError::CommittedHeadMismatch,
         SuffixError::ParentCutNotFound,
         SuffixError::ClassifiedProvenance(ClassifiedProvenanceErrorV1::InvalidRequest),
+        SuffixError::DeclaredObservationMismatch,
     ];
     let messages: std::collections::BTreeSet<String> =
         errors.iter().map(ToString::to_string).collect();
@@ -4047,6 +4261,14 @@ impl CounterfactualDeclaringTickStagerV1 for StepsStager {
             edges: Vec::new(),
             steps: (self.shape)(inputs.tick()),
         })
+    }
+
+    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        self.inner.observed.0.clone()
+    }
+
+    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
+        self.inner.observed.1.clone()
     }
 }
 

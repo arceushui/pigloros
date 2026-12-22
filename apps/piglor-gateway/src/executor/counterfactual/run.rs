@@ -386,6 +386,9 @@ impl From<CounterfactualSuffixErrorV1> for StepFailureV1 {
                 Self::Terminal(conflict_answer(conflict))
             }
             CounterfactualSuffixErrorV1::Store(store) => Self::from(store),
+            CounterfactualSuffixErrorV1::DeclaredObservationMismatch => {
+                Self::Terminal(FailureAnswerV1::code(FailureCodeV1::IncompatibleProfile))
+            }
             CounterfactualSuffixErrorV1::TickOutcomeUnknown => Self::Retry {
                 then: TEMPORARILY_UNAVAILABLE,
             },

@@ -48,6 +48,7 @@ use crate::{
         RequiredPluginCompositionV1, RequiredPluginV1, ResolvedPluginCompositionV1,
         ResolvedPluginV1,
     },
+    counterfactual::declared_observation::DeclaredDriverObservationV1,
     driver::{
         CommittedForkHandoff, Driver, DriverRecoveryEvidence, InterventionInputV1,
         InterventionTargetV1, ObservationSnapshot, ProjectionKey, SnapshotAnchor, StepOutput,
@@ -1398,6 +1399,13 @@ impl DriverEventObservation {
             .cursor_subscription_to_consent_sensitive_type()
             .or_else(|| invalid_intervention_targets(&observation.intervention_targets))
             .map_or_else(|| Ok(observation), Err)
+    }
+
+    fn declared(&self) -> DeclaredDriverObservationV1 {
+        DeclaredDriverObservationV1 {
+            verified_prefix_required: self.verified_prefix_required,
+            event_subscriptions: self.event_subscriptions.clone(),
+        }
     }
 
     /// The `interventions` this Driver declared a target for, in plan order.
@@ -4682,6 +4690,17 @@ impl PluginRegistry {
             }
         }
         targets
+    }
+
+    /// What each registered Driver declared it observes, in registration
+    /// order; an entry without a Driver contributes nothing.
+    #[must_use]
+    pub fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
+        self.plugins
+            .values()
+            .filter(|entry| entry.driver.is_some())
+            .map(|entry| entry.event_observation.declared())
+            .collect()
     }
 
     /// Step all plugins that have a driver, collecting their event drafts.
