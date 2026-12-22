@@ -21,14 +21,16 @@ use pos_conformance::{
     ReplayClaimV1, TrustPolicySnapshotV1, UnknownEdgePolicyV1,
 };
 use pos_core::{
-    factual_classification_bundle_digest, fork_ancestry, ArtifactClaimInputV1, ArtifactDataClassV1,
-    ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, AuthorityTrustRootSealV1,
-    CanonicalBytes, CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
+    factual_classification_bundle_digest, fork_ancestry, AppendDedupKey, AppendDedupScope,
+    AppendIdentity, ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1,
+    ArtifactStateV1, ArtifactTransitionRuleV1, AuthorityTrustRootSealV1, CanonicalBytes,
+    CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
     CounterfactualFactsV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     DependencyEdgeRecordV1, DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1,
     EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
     ErasureReplayClaimV1, Event, EventDraft, EventStore, FactualHeadV1, FactualPrefixReadPortV1,
-    ForkGenerationV1, Hash, Kind, RegisteredArtifactV1, ReplayClaimEvaluationV1,
+    ForkGenerationV1, Hash, Kind, PipelineAttemptIdV1, PipelineEvidenceRefV1,
+    PipelineSecurityRevisionsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
     ReplayClaimEvaluatorV1, Seq, SeqRange, TimelineId, TimelineMeta,
 };
 use pos_plugin_society::{
@@ -51,7 +53,7 @@ use pos_runtime::counterfactual::suffix::{
 };
 use pos_runtime::{
     LocalScheduledAdmissionHostV1, PluginRegistry, ScheduledAdmissionStoreV1,
-    TimelineHistorySegment,
+    ScheduledPassAdmissionV1, TimelineHistorySegment,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -205,13 +207,38 @@ fn step_head<B: Backend>(store: &B, registry: &mut PluginRegistry) -> TestResult
     Ok(head)
 }
 
+/// The admission of the pass over `head`, with identities fixed by the head.
+///
+/// Node provenance binds the attempt identity, so hosts that hold the same
+/// factual history must admit it under the same identities.
+fn admission(
+    head: Seq,
+    security_revisions: PipelineSecurityRevisionsV1,
+    authority_grant: Hash,
+) -> TestResult<ScheduledPassAdmissionV1> {
+    let pass = u8::try_from(head.as_u64())?;
+    Ok(ScheduledPassAdmissionV1 {
+        attempt_id: PipelineAttemptIdV1::try_new([pass; 16])?,
+        idempotency: AppendIdentity::new(
+            AppendDedupKey::from_keyed_hash([pass; 32]),
+            AppendDedupScope::from_keyed_hash([1; 32]),
+        ),
+        provider_validation: PipelineEvidenceRefV1::try_new(Hash::from_bytes([pass; 32]))?,
+        security_revisions,
+        authority_grant,
+        commit_head: head,
+        commit_now_secs: 0,
+    })
+}
+
 /// Run one factual Tick of the area Drivers and admit it.
 fn run_pass<B: Backend>(store: &mut B, registry: &mut PluginRegistry) -> TestResult<FactualHeadV1> {
     let host =
         LocalScheduledAdmissionHostV1::shared(&AuthorityTrustRootSealV1::for_composition_root())?;
     let revisions = host.observe(registry, store, root_id())?;
     let head = step_head(store, registry)?;
-    host.admit(registry, store, revisions, head, 0)?;
+    let admission = admission(head, revisions, host.authority_grant())?;
+    registry.admit_scheduled_pass(store, &admission)?;
     store
         .last_committed_factual_tick(root_id())
         .map_err(Into::into)
@@ -705,7 +732,8 @@ fn the_variants_plans_differ_only_in_the_intervention_value() -> TestResult {
 }
 
 /// Two independent hosts, with their own stores, Event IDs and wall times,
-/// reach the same checkpoints, result and graph digests.
+/// that hold the same factual history reach the same checkpoints, result and
+/// graph digests.
 #[test]
 fn independent_hosts_reach_identical_authoritative_digests() -> TestResult {
     let plugins = area_plugins();
