@@ -9,8 +9,7 @@ use pos_core::community_lifecycle::{
     CommunityPassFailureInputV1 as PassInput, CommunityPassFailureV1 as PassFailure,
     CommunityPassKeyV1 as Pass, CommunityPluginHostErrorV1 as Host, ComponentTrapClassV1 as Trap,
     FieldRefV1, GuestPluginErrorV1 as OwnedGuest, PluginErrorCodeV1 as OwnedCode,
-    RevocationBasisV1 as Revocation, TrapReproductionV1 as Reproduction,
-    TrustDenialBasisV1 as Denial,
+    RevocationBasisV1 as Revocation, TrustDenialBasisV1 as Denial,
 };
 use pos_core::{Hash, TimelineId};
 
@@ -141,18 +140,7 @@ fn host_cases() -> Vec<(Host, Value)> {
         (5, Trap::StackExhausted),
         (6, Trap::Other),
     ] {
-        for (reproduction_code, reproduction) in [
-            (0, Reproduction::ReproducedByConformance),
-            (1, Reproduction::Unverified),
-        ] {
-            cases.push((
-                Host::ComponentTrap {
-                    class,
-                    reproduction,
-                },
-                array(&[11, code, reproduction_code]),
-            ));
-        }
+        cases.push((Host::ComponentTrap { class }, array(&[11, code])));
     }
     for (code, failure) in [
         (0, Atomic::DeterministicTypedResult),

@@ -15,10 +15,11 @@ use pos_crypto::signing::public_key_from_verifying_key;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const CONFORMANCE_ROLES: [KeyRoleV1; 3] = [
+const CONFORMANCE_ROLES: [KeyRoleV1; 4] = [
     KeyRoleV1::ConformanceEvaluatorSigning,
     KeyRoleV1::ConformanceReportSigning,
     KeyRoleV1::ConformanceHistorySigning,
+    KeyRoleV1::ConformanceTrapReproductionSigning,
 ];
 
 const OTHER_ROLES: [KeyRoleV1; 6] = [

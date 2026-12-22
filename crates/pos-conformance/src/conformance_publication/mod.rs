@@ -1,7 +1,8 @@
 //! The immutable publication store of signed conformance reports.
 //!
 //! A store holds content-addressed objects, one index entry per report (CPI1, the commit point
-//! of a report), governance records, one CHS1 history per profile and CRM1 removal tombstones.
+//! of a report), governance records and their list segments, one CHS1 history per profile and
+//! CRM1 removal tombstones.
 //! Nothing is rewritten: a correction or withdrawal is a new record, and the only way to delete
 //! anything is [`ConformancePublisherV1::remove_retired_v1`], which first checks the CRT1
 //! retention bounds. Every report is Local-relaxation engineering evidence, at most Candidate,
@@ -21,7 +22,8 @@ mod verify;
 use crate::atomic_tree_publication::AtomicPublicationErrorV1;
 use crate::ConformanceWithdrawnReportV1;
 use crate::{
-    verify_report_attestation_v1, ClaimLayerV1, ConformanceArtifactKindV1, ConformanceCorrectionV1,
+    verify_report_attestation_v1, ClaimLayerV1, ConformanceAffectedReportV1,
+    ConformanceArtifactKindV1, ConformanceConflictV1, ConformanceCorrectionV1,
     ConformanceGovernanceErrorV1, ConformanceHistoryRecordKindV1 as Kind,
     ConformanceHistorySegmentV1, ConformanceHistoryV1, ConformanceImpactAnalysisV1,
     ConformanceImpactEffectV1, ConformanceKeyRefusalV1, ConformanceProfileV1, ConformanceReportV1,
@@ -37,7 +39,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use evaluator_release::verify_release_for_report;
 use pos_crypto::dsse::DsseEnvelopeV1;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use evaluator_release::{
     sign_evaluator_release_v1, verify_evaluator_release_v1, EvaluatorReleaseErrorV1,
@@ -131,13 +133,24 @@ pub struct PublishedObjectV1 {
     pub name: [u8; 32],
 }
 
+/// What a stored governance record is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreRecordKindV1 {
+    /// A record a CHS1 history entry names.
+    History(Kind),
+    /// A CIS1 segment of a CIA1 impact analysis.
+    ImpactSegment,
+    /// A CCS1 segment of a CCF1 conflict.
+    ConflictSegment,
+}
+
 /// One addressable entry of a store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreEntryV1 {
     /// A content-addressed object.
     Object(PublishedObjectV1),
-    /// A governance record, by kind and record digest.
-    Record(Kind, [u8; 32]),
+    /// A governance record or list segment, by kind and record digest.
+    Record(StoreRecordKindV1, [u8; 32]),
     /// The CPI1 index entry of a report, by CNR1 report digest.
     ReportIndex([u8; 32]),
     /// The CHS1 history of a profile with exactly `position` entries.
@@ -231,7 +244,7 @@ pub enum ConformancePublicationErrorV1 {
     #[error("a report index entry is invalid: {0}")]
     IndexInvalid(ConformanceGovernanceErrorV1),
     #[error("a governance record is refused: {0}")]
-    Governance(ConformanceGovernanceErrorV1),
+    Governance(#[from] ConformanceGovernanceErrorV1),
     #[error("the report claims organizational independence")]
     OrganizationalIndependenceClaimed,
     #[error("the limitations text is not the one the report commits to")]
@@ -326,6 +339,9 @@ pub struct GovernancePublicationV1<'a> {
     pub history: &'a [u8],
     /// The records of the last `records.len()` entries of `history`, in order.
     pub records: &'a [&'a [u8]],
+    /// Exactly the CIS1 and CCS1 segments of the CIA1 and CCF1 records in `records`, in any
+    /// order.
+    pub segments: &'a [&'a [u8]],
     /// The trust that admits the signer of every withdrawal.
     pub trust: ConformanceTrustBundleV1<'a>,
 }
@@ -457,10 +473,11 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         })
     }
 
-    /// Publish a history position and the records it adds, in append-only order.
+    /// Publish a history position and the records and segments it adds, in append-only order.
     ///
     /// # Errors
-    /// Returns the first refusal: the trust bundle, a record or history rule, a missing
+    /// Returns the first refusal: the trust bundle, a record, segment or history rule, a
+    /// missing segment (`ObjectMissing`), a segment no added record names, a missing
     /// impact analysis or withdrawal, an unpublished or unadmitted withdrawal, a Stable
     /// lifecycle, or another history already at the position.
     pub fn publish_governance_v1(
@@ -499,14 +516,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .map(|entry| entry.record_kind)
             .zip(input.records.iter().copied())
             .collect();
-        self.check_corrections(&added)?;
-        self.check_withdrawals(&added, &admission)?;
-        for (entry, bytes) in history.entries[base_len..].iter().zip(input.records) {
-            self.put(
-                StoreEntryV1::Record(entry.record_kind, entry.record_digest),
-                bytes,
-            )?;
-        }
+        let segments = self.check_added(&added, input.segments, &admission)?;
+        self.put_records(&history.entries[base_len..], input.records, &segments)?;
         let position = u16::try_from(published_len)
             .or(Err(ConformancePublicationErrorV1::HistoryRecordsMismatch))?;
         let entry = StoreEntryV1::History {
@@ -533,19 +544,52 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         })
     }
 
+    /// Check the added records and return the segments their lists name.
+    fn check_added<'a>(
+        &self,
+        added: &[(Kind, &[u8])],
+        supplied: &'a [&'a [u8]],
+        admission: &ConformanceTrustAdmissionV1,
+    ) -> Result<Vec<(StoreEntryV1, &'a [u8])>, ConformancePublicationErrorV1> {
+        let lists = named_lists(added, &by_record_digest(supplied))?;
+        if !supplied.iter().all(|bytes| {
+            bytes
+                .last_chunk()
+                .and_then(|digest| lists.segments.get(digest))
+                .is_some_and(|(_, named)| named == bytes)
+        }) {
+            return Err(ConformancePublicationErrorV1::HistoryRecordsMismatch);
+        }
+        self.check_corrections(added, &lists.impacts)?;
+        self.check_withdrawals(added, admission)?;
+        Ok(lists.segments.into_values().collect())
+    }
+
+    fn put_records(
+        &mut self,
+        entries: &[crate::ConformanceHistoryEntryV1],
+        records: &[&[u8]],
+        segments: &[(StoreEntryV1, &[u8])],
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        let records = entries
+            .iter()
+            .map(|entry| history_record(entry.record_kind, entry.record_digest))
+            .zip(records.iter().copied());
+        for (entry, bytes) in records.chain(segments.iter().copied()) {
+            self.put(entry, bytes)?;
+        }
+        Ok(())
+    }
+
     fn check_corrections(
         &self,
         added: &[(Kind, &[u8])],
+        impacts: &[ListedImpact],
     ) -> Result<(), ConformancePublicationErrorV1> {
         let corrections = decode_added(
             added,
             Kind::Correction,
             ConformanceCorrectionV1::from_canonical_cbor,
-        );
-        let impacts = decode_added(
-            added,
-            Kind::ImpactAnalysis,
-            ConformanceImpactAnalysisV1::from_canonical_cbor,
         );
         let withdrawals = decode_added(
             added,
@@ -553,19 +597,20 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             ConformanceWithdrawalV1::from_canonical_cbor,
         );
         for correction in &corrections {
-            let impact = impacts
+            let (impact, affected_reports) = impacts
                 .iter()
-                .find(|impact| impact.record_digest == correction.impact_analysis_digest)
+                .find(|(impact, _)| impact.record_digest == correction.impact_analysis_digest)
                 .ok_or(ConformancePublicationErrorV1::CorrectionWithoutImpactAnalysis)?;
-            impact
-                .validate_for(correction, &self.reports_naming(&correction.old_digest)?)
-                .map_err(ConformancePublicationErrorV1::Governance)?;
+            impact.validate_listed(
+                correction,
+                affected_reports,
+                &self.reports_naming(&correction.old_digest)?,
+            )?;
             let source = ConformanceWithdrawalSourceV1 {
                 kind: ConformanceWithdrawalSourceKindV1::Correction,
                 record_digest: correction.record_digest,
             };
-            for affected in impact
-                .affected_reports
+            for affected in affected_reports
                 .iter()
                 .filter(|affected| affected.effect == ConformanceImpactEffectV1::Withdrawn)
             {
@@ -822,12 +867,86 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .iter()
             .map(|entry| {
                 self.read_required(
-                    &StoreEntryV1::Record(entry.record_kind, entry.record_digest),
+                    &history_record(entry.record_kind, entry.record_digest),
                     MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
                 )
             })
             .collect()
     }
+}
+
+const fn history_record(kind: Kind, record_digest: [u8; 32]) -> StoreEntryV1 {
+    StoreEntryV1::Record(StoreRecordKindV1::History(kind), record_digest)
+}
+
+/// The supplied segments by record digest, which is the last field of their bytes.
+type SuppliedSegments<'a> = BTreeMap<[u8; 32], &'a [u8]>;
+
+/// The segments some record names, by record digest, with the entry that stores each.
+type NamedSegments<'a> = BTreeMap<[u8; 32], (StoreEntryV1, &'a [u8])>;
+
+/// An added CIA1 and the affected reports of its segment chain.
+type ListedImpact = (
+    ConformanceImpactAnalysisV1,
+    Vec<ConformanceAffectedReportV1>,
+);
+
+/// The lists of the added records, each walked once.
+struct NamedLists<'a> {
+    segments: NamedSegments<'a>,
+    impacts: Vec<ListedImpact>,
+}
+
+fn by_record_digest<'a>(supplied: &[&'a [u8]]) -> SuppliedSegments<'a> {
+    supplied
+        .iter()
+        .filter_map(|bytes| bytes.last_chunk().map(|digest| (*digest, *bytes)))
+        .collect()
+}
+
+/// A segment loader over `supplied` that notes in `named` each segment it serves.
+fn noting<'a, 'b>(
+    supplied: &'b SuppliedSegments<'a>,
+    kind: StoreRecordKindV1,
+    named: &'b mut NamedSegments<'a>,
+) -> impl FnMut(&[u8; 32]) -> Result<Vec<u8>, ConformancePublicationErrorV1> + use<'a, 'b> {
+    move |digest| {
+        let entry = StoreEntryV1::Record(kind, *digest);
+        supplied
+            .get(digest)
+            .ok_or(ConformancePublicationErrorV1::ObjectMissing(entry))
+            .map(|bytes| {
+                named.insert(*digest, (entry, *bytes));
+                bytes.to_vec()
+            })
+    }
+}
+
+/// Every list the added CCF1 and CIA1 records name, fully checked.
+fn named_lists<'a>(
+    added: &[(Kind, &[u8])],
+    supplied: &SuppliedSegments<'a>,
+) -> Result<NamedLists<'a>, ConformancePublicationErrorV1> {
+    let mut segments = NamedSegments::new();
+    for conflict in decode_added(
+        added,
+        Kind::Conflict,
+        ConformanceConflictV1::from_canonical_cbor,
+    ) {
+        let kind = StoreRecordKindV1::ConflictSegment;
+        conflict.report_digests(noting(supplied, kind, &mut segments))?;
+    }
+    let mut impacts = Vec::new();
+    for impact in decode_added(
+        added,
+        Kind::ImpactAnalysis,
+        ConformanceImpactAnalysisV1::from_canonical_cbor,
+    ) {
+        let kind = StoreRecordKindV1::ImpactSegment;
+        let affected = impact.affected_reports(noting(supplied, kind, &mut segments))?;
+        impacts.push((impact, affected));
+    }
+    Ok(NamedLists { segments, impacts })
 }
 
 /// The history a CHS1 segment holds on its own. The store keeps no earlier segments, so a

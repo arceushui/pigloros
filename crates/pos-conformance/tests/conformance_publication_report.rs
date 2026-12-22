@@ -10,8 +10,8 @@ use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
     ConformancePublicationStorePortV1, ConformancePublisherV1, EvidenceClassV1,
     FilesystemPublicationStoreV1, LifecycleCeilingV1, PublicationOutcomeV1, PublishedObjectKindV1,
-    PublishedObjectV1, StoreEntryV1, VerifiedPublishedReportV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
-    MAX_PUBLISHED_TRUST_POLICIES_V1,
+    PublishedObjectV1, StoreEntryV1, StoreRecordKindV1, VerifiedPublishedReportV1,
+    MAX_PUBLISHED_OBJECT_BYTES_V1, MAX_PUBLISHED_TRUST_POLICIES_V1,
 };
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactRefusalV1, ConformanceGovernanceErrorV1,
@@ -803,15 +803,27 @@ fn a_store_whose_directory_is_gone_refuses_every_operation() -> TestResult {
 fn every_record_kind_has_its_own_directory() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut store = sandbox.store()?;
-    let directories = ["cwv1", "ccf1", "ccr1", "cia1", "cwd1", "crt1", "cpr1"];
+    let directories = [
+        "cwv1",
+        "ccf1",
+        "ccr1",
+        "cia1",
+        "cwd1",
+        "crt1",
+        "cpr1",
+        "impact-segment",
+        "conflict-segment",
+    ];
     for (number, kind) in [
-        ConformanceHistoryRecordKindV1::Waiver,
-        ConformanceHistoryRecordKindV1::Conflict,
-        ConformanceHistoryRecordKindV1::Correction,
-        ConformanceHistoryRecordKindV1::ImpactAnalysis,
-        ConformanceHistoryRecordKindV1::Withdrawal,
-        ConformanceHistoryRecordKindV1::Retention,
-        ConformanceHistoryRecordKindV1::Promotion,
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Waiver),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Conflict),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Correction),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::ImpactAnalysis),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Withdrawal),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Retention),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Promotion),
+        StoreRecordKindV1::ImpactSegment,
+        StoreRecordKindV1::ConflictSegment,
     ]
     .into_iter()
     .enumerate()
