@@ -148,6 +148,23 @@ const fn directory_open_error(error: Errno) -> CredentialErrorV1 {
     }
 }
 
+/// A trailing separator or `.` would follow a symlinked final component
+/// despite `NOFOLLOW`, and `..` names a directory other than the one the path
+/// appears to.
+fn require_plain_absolute_path(directory: &Path) -> Result<(), CredentialErrorV1> {
+    if !directory.is_absolute() {
+        return Err(CredentialErrorV1::Unavailable);
+    }
+    if directory
+        .components()
+        .any(|part| part == Component::ParentDir)
+        || directory.components().collect::<PathBuf>().as_os_str() != directory.as_os_str()
+    {
+        return Err(CredentialErrorV1::Invalid);
+    }
+    Ok(())
+}
+
 pub struct CredentialDirectoryV1 {
     directory: File,
     service_uid: u32,
@@ -163,50 +180,40 @@ impl CredentialDirectoryV1 {
     /// alone. A path with a trailing or doubled separator, or a `.` or `..`
     /// component, is [`CredentialErrorV1::Invalid`].
     pub fn open(directory: &Path, service_uid: u32) -> Result<Self, CredentialErrorV1> {
-        if !directory.is_absolute() {
-            return Err(CredentialErrorV1::Unavailable);
-        }
-        // A trailing separator or `.` would follow a symlinked final component
-        // despite `NOFOLLOW`, and `..` names a directory other than the one
-        // the path appears to.
-        if directory
-            .components()
-            .any(|part| part == Component::ParentDir)
-            || directory.components().collect::<PathBuf>().as_os_str() != directory.as_os_str()
-        {
-            return Err(CredentialErrorV1::Invalid);
-        }
-        open(
-            directory,
-            OFlags::RDONLY
-                .union(OFlags::DIRECTORY)
-                .union(OFlags::NOFOLLOW)
-                .union(OFlags::CLOEXEC),
-            Mode::empty(),
-        )
-        .map(File::from)
-        .map_err(directory_open_error)
-        .and_then(|directory| {
-            directory
-                .metadata()
-                .map_err(|_| CredentialErrorV1::Unavailable)
-                .and_then(|metadata| {
-                    Custody::of_directory(
-                        metadata.uid(),
-                        metadata.mode(),
-                        service_uid,
-                        access_acl(&directory),
-                        has_no_default_acl(&directory),
-                        ACCEPTS_HAND_BUILT,
-                    )
-                    .ok_or(CredentialErrorV1::Invalid)
-                })
-                .map(|custody| Self {
+        require_plain_absolute_path(directory)
+            .and_then(|()| {
+                open(
                     directory,
-                    service_uid,
-                    custody,
-                })
-        })
+                    OFlags::RDONLY
+                        .union(OFlags::DIRECTORY)
+                        .union(OFlags::NOFOLLOW)
+                        .union(OFlags::CLOEXEC),
+                    Mode::empty(),
+                )
+                .map(File::from)
+                .map_err(directory_open_error)
+            })
+            .and_then(|directory| {
+                directory
+                    .metadata()
+                    .map_err(|_| CredentialErrorV1::Unavailable)
+                    .and_then(|metadata| {
+                        Custody::of_directory(
+                            metadata.uid(),
+                            metadata.mode(),
+                            service_uid,
+                            access_acl(&directory),
+                            has_no_default_acl(&directory),
+                            ACCEPTS_HAND_BUILT,
+                        )
+                        .ok_or(CredentialErrorV1::Invalid)
+                    })
+                    .map(|custody| Self {
+                        directory,
+                        service_uid,
+                        custody,
+                    })
+            })
     }
 
     /// # Errors
