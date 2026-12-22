@@ -1,6 +1,6 @@
 //! Immutable EPF1 execution profiles defined by ADR-058.
 
-use crate::{domain_digest, ReproducibilityClassV1};
+use crate::{domain_digest, semantic_version_precedence, ReproducibilityClassV1};
 use ciborium::value::Value;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -241,66 +241,6 @@ fn valid_compatibility(value: &ExecutionProfileCompatibilityV1) -> bool {
             &value.minimum_evaluator_version,
             &value.maximum_evaluator_version,
         ) != Ordering::Greater
-}
-
-fn semantic_version_precedence(left: &str, right: &str) -> Ordering {
-    let left_without_build = left.split_once('+').map_or(left, |(version, _)| version);
-    let right_without_build = right.split_once('+').map_or(right, |(version, _)| version);
-    let (left_core, left_prerelease) = version_core_and_prerelease(left_without_build);
-    let (right_core, right_prerelease) = version_core_and_prerelease(right_without_build);
-    for (left_component, right_component) in left_core.split('.').zip(right_core.split('.')) {
-        let comparison = numeric_identifier_precedence(left_component, right_component);
-        if comparison != Ordering::Equal {
-            return comparison;
-        }
-    }
-    prerelease_precedence(left_prerelease, right_prerelease)
-}
-
-fn version_core_and_prerelease(value: &str) -> (&str, Option<&str>) {
-    value
-        .split_once('-')
-        .map_or((value, None), |(core, prerelease)| (core, Some(prerelease)))
-}
-
-fn prerelease_precedence(left: Option<&str>, right: Option<&str>) -> Ordering {
-    match (left, right) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(left), Some(right)) => {
-            let mut left_identifiers = left.split('.');
-            let mut right_identifiers = right.split('.');
-            loop {
-                match (left_identifiers.next(), right_identifiers.next()) {
-                    (Some(left), Some(right)) => {
-                        let comparison = prerelease_identifier_precedence(left, right);
-                        if comparison != Ordering::Equal {
-                            return comparison;
-                        }
-                    }
-                    (None, None) => return Ordering::Equal,
-                    (None, Some(_)) => return Ordering::Less,
-                    (Some(_), None) => return Ordering::Greater,
-                }
-            }
-        }
-    }
-}
-
-fn prerelease_identifier_precedence(left: &str, right: &str) -> Ordering {
-    let left_is_numeric = left.bytes().all(|byte| byte.is_ascii_digit());
-    let right_is_numeric = right.bytes().all(|byte| byte.is_ascii_digit());
-    match (left_is_numeric, right_is_numeric) {
-        (true, true) => numeric_identifier_precedence(left, right),
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        (false, false) => left.cmp(right),
-    }
-}
-
-fn numeric_identifier_precedence(left: &str, right: &str) -> Ordering {
-    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
 }
 
 fn strictly_ordered<T: Ord>(values: &[T]) -> bool {
