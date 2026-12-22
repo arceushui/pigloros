@@ -57,11 +57,12 @@ pub(super) const SUBJECT_DRIVER: &str = "replay-subject.driver";
 /// `replay-v1` for `RecordedReplay` and no EPF1 for `LiveUnverified`, so
 /// `live-local-v1` is `deterministic-local-v1` restricted to that one class,
 /// and `live-air-gapped-v1` is `deterministic-air-gapped-v1` restricted to
-/// `LiveUnverified`, each under its own id and digest. The TPS1 is the bundled Draft snapshot, so its root, revocation and
-/// continuity evidence is the host's own. Its
-/// signature evidence is not: the host authenticates the TPS1 operator
-/// signature under its own pin of the Draft authority's deployment-operator
-/// key, never a key the snapshot carries, and reports that result.
+/// `LiveUnverified`, each under its own id and digest. The TPS1 is the bundled
+/// Draft snapshot, so its root, revocation and continuity evidence is the
+/// host's own. Its signature evidence is not: the host authenticates the TPS1
+/// operator signature under its own pin of the Draft authority's
+/// deployment-operator key, never a key the snapshot carries, and reports that
+/// result.
 pub(super) struct HostV1 {
     /// The EPF1 of each [`ProfileV1`], indexed by [`ProfileV1::index`].
     profiles: [ExecutionProfileV1; ProfileV1::COUNT],
