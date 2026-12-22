@@ -105,9 +105,9 @@ pub use conformance_history::{
     ConformanceHistoryV1, CONFORMANCE_HISTORY_MAGIC_V1,
 };
 pub use conformance_history_checkpoint::{
-    sign_history_checkpoint_v1, verify_history_checkpoint_v1, ConformanceHistoryCheckpointErrorV1,
-    ConformanceHistoryCheckpointRequestV1, ConformanceHistoryCheckpointV1,
-    ConformanceHistoryPredecessorV1, ConformanceHistoryReadModeV1,
+    sign_history_checkpoint_v1, verify_history_checkpoint_v1, ConformanceCheckpointPositionV1,
+    ConformanceHistoryCheckpointErrorV1, ConformanceHistoryCheckpointRequestV1,
+    ConformanceHistoryCheckpointV1, ConformanceHistoryPredecessorV1, ConformanceHistoryReadModeV1,
     ConformanceSignedHistoryCheckpointV1, HistorySignerV1, CONFORMANCE_HISTORY_CHECKPOINT_MAGIC_V1,
     HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1, MAX_HISTORY_CHECKPOINT_BYTES_V1,
     MAX_HISTORY_CHECKPOINT_VALIDITY_SECONDS_V1,

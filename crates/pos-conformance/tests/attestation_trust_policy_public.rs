@@ -1301,26 +1301,27 @@ fn a_ckr1_key_id_revoked_by_the_bound_tps1_is_refused_even_as_a_ctp1_root() -> T
 
 #[test]
 fn a_bound_tps1_past_offline_valid_through_makes_the_admission_stale() -> TestResult {
-    for (tps1_valid_through, now, expected) in [
-        (VALID_THROUGH, NOW, Ok(public(REPORTER))),
+    let end = VALID_THROUGH;
+    for (tps1_valid_through, ctp1_valid_through, now, expected) in [
+        (end, end, NOW, Ok(public(REPORTER))),
         (
-            VALID_THROUGH,
+            end,
+            end,
             NOW + 1,
             Err(ConformanceKeyRefusalV1::SnapshotStale),
         ),
+        // An unreadable TPS1 bound is stale.
         (
-            "2027-01-15T08:00:00Z",
+            "never",
+            end,
             NOW,
             Err(ConformanceKeyRefusalV1::SnapshotStale),
         ),
-        // An unreadable TPS1 bound is stale.
-        ("never", NOW, Err(ConformanceKeyRefusalV1::SnapshotStale)),
     ] {
         let tps1 = snapshot_with(|s| s.offline_valid_through = tps1_valid_through.to_owned())?;
-        // The CTP1 itself stays valid for years.
         let policy = with(|p| {
             p.trust_policy_snapshot_digest = *blake3::hash(&tps1).as_bytes();
-            p.offline_valid_through = "2030-06-01T00:00:00Z".to_owned();
+            p.offline_valid_through = ctp1_valid_through.to_owned();
         })?;
         let trust = load_with(&[&policy], &tps1, pinned(&policy)?, now)?;
         assert_eq!(
@@ -1329,6 +1330,16 @@ fn a_bound_tps1_past_offline_valid_through_makes_the_admission_stale() -> TestRe
             "{tps1_valid_through} at {now}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_current_policy_that_outlives_its_tps1_is_not_loaded() -> TestResult {
+    let policy = with(|p| p.offline_valid_through = "2030-06-01T00:00:00Z".to_owned())?;
+    assert_eq!(
+        load(&[&policy], NOW)?,
+        Err(AdmissionError::PolicyOutlivesSnapshot)
+    );
     Ok(())
 }
 

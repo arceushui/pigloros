@@ -204,6 +204,9 @@ pub enum ConformanceTrustAdmissionErrorV1 {
     /// The CTP1 chain is empty.
     #[error("the CTP1 chain is empty")]
     EmptyChain,
+    /// The current CTP1 record stays valid for longer than its TPS1 snapshot.
+    #[error("the current CTP1 record outlives its TPS1 snapshot")]
+    PolicyOutlivesSnapshot,
     /// The current CTP1 record does not extend the supplied TPS1 snapshot.
     #[error("the current CTP1 record does not extend the TPS1 snapshot")]
     SnapshotBinding,
@@ -351,6 +354,12 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         {
             return Err(ConformanceTrustAdmissionErrorV1::SnapshotBinding);
         }
+        if outlives(
+            &current.0.offline_valid_through,
+            &snapshot.offline_valid_through,
+        ) {
+            return Err(ConformanceTrustAdmissionErrorV1::PolicyOutlivesSnapshot);
+        }
         let standing = standing_at(
             rolled_back,
             [
@@ -443,6 +452,32 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         self.admit_root(policy, role, key_id)
     }
 
+    /// Admit `key_id` for `role` as it stood when the policy named `policy_digest` was issued:
+    /// a root of that policy that its own revocation set does not list.
+    ///
+    /// Later revocations, including those of the TPS1 snapshot, are not read.
+    ///
+    /// # Errors
+    /// Returns the closed refusal when the key was not admitted, or
+    /// [`ConformanceKeyRefusalV1::PolicyNotOnChain`] for a digest the chain does not hold.
+    pub fn admit_key_issued_v1(
+        &self,
+        policy_digest: &[u8; 32],
+        role: ConformanceTrustRoleV1,
+        key_id: &[u8; 32],
+    ) -> Result<VerifyingKey, ConformanceKeyRefusalV1> {
+        self.standing?;
+        let policy = self
+            .policy_at(policy_digest)
+            .ok_or(ConformanceKeyRefusalV1::PolicyNotOnChain)?;
+        let key = root_of(policy, role, key_id)?;
+        let set = policy.revocation_set_root;
+        if self.listed(set, ConformanceRevocationKindV1::KeyId, key_id)? {
+            return Err(ConformanceKeyRefusalV1::Revoked);
+        }
+        Ok(key)
+    }
+
     /// Whether the current revocation set lists the checkpoint with this digest.
     ///
     /// # Errors
@@ -462,12 +497,19 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         kind: ConformanceRevocationKindV1,
         digest: &[u8; 32],
     ) -> Result<bool, TrustFault> {
+        self.listed(self.current.0.revocation_set_root, kind, digest)
+    }
+
+    /// Look `digest` up in the revocation set with root `set`.
+    fn listed(
+        &self,
+        set: Option<[u8; 32]>,
+        kind: ConformanceRevocationKindV1,
+        digest: &[u8; 32],
+    ) -> Result<bool, TrustFault> {
         self.nodes
             .sets()
-            .lookup(
-                self.current.0.revocation_set_root,
-                &conformance_revocation_key_v1(kind, digest),
-            )
+            .lookup(set, &conformance_revocation_key_v1(kind, digest))
             .map(|value| value.is_some())
             .map_err(|_| TrustFault::RevocationSet)
     }
@@ -497,24 +539,33 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         {
             return Err(ConformanceKeyRefusalV1::Revoked);
         }
-        let root = |role| {
-            policy
-                .roots(role)
-                .iter()
-                .filter_map(|key| VerifyingKey::from_bytes(key).ok())
-                .find(|key| key_id_v1(key) == *key_id)
-        };
-        root(role).ok_or_else(|| {
-            if ConformanceTrustRoleV1::ALL
-                .into_iter()
-                .any(|other| root(other).is_some())
-            {
-                ConformanceKeyRefusalV1::RoleMismatch
-            } else {
-                ConformanceKeyRefusalV1::UnknownRoot
-            }
-        })
+        root_of(policy, role, key_id)
     }
+}
+
+/// The key with `key_id` among the roots `policy` lists for `role`.
+fn root_of(
+    policy: &ConformanceTrustPolicyV1,
+    role: ConformanceTrustRoleV1,
+    key_id: &[u8; 32],
+) -> Result<VerifyingKey, ConformanceKeyRefusalV1> {
+    let root = |role| {
+        policy
+            .roots(role)
+            .iter()
+            .filter_map(|key| VerifyingKey::from_bytes(key).ok())
+            .find(|key| key_id_v1(key) == *key_id)
+    };
+    root(role).ok_or_else(|| {
+        if ConformanceTrustRoleV1::ALL
+            .into_iter()
+            .any(|other| root(other).is_some())
+        {
+            ConformanceKeyRefusalV1::RoleMismatch
+        } else {
+            ConformanceKeyRefusalV1::UnknownRoot
+        }
+    })
 }
 
 /// Why CTP1 pins do not fit the pinned checkpoint's policy chain.
@@ -619,6 +670,15 @@ fn rolls_back(
         }
     }
     Ok(rolled_back)
+}
+
+/// Whether a policy valid through `policy` outlives a snapshot valid through `snapshot`. An
+/// unreadable bound is left to the standing check, which refuses it.
+fn outlives(policy: &str, snapshot: &str) -> bool {
+    let instant = |bound| crate::parse_offline_valid_through_v1(bound).ok();
+    instant(policy)
+        .zip(instant(snapshot))
+        .is_some_and(|(policy, snapshot)| policy > snapshot)
 }
 
 /// The standing of a chain at `trusted_utc_second`, given the offline-valid-through bounds that

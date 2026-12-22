@@ -8,8 +8,8 @@
 //!   issued_at, offline_valid_through, record_digest ]
 //! ```
 //!
-//! It is the payload of one DSSE envelope signed by a `ConformanceHistorySigning` key that the
-//! trust admission holds as a history-signing root. The previous checkpoint digest is the BLAKE3
+//! It is the payload of one DSSE envelope signed by a `ConformanceHistorySigning` key that is a
+//! history-signing root of the CTP1 policy the record names. The previous checkpoint digest is the BLAKE3
 //! digest of that checkpoint's exact envelope bytes, and is null only at sequence 1. The two
 //! trust objects are the BLAKE3 digests of the CTP1 policy and of the TPS1 snapshot it binds.
 //! Times are exact `YYYY-MM-DDTHH:MM:SSZ` UTC text and the window is at most 90 days.
@@ -24,7 +24,6 @@ use crate::conformance_trust_admission::{
 use crate::conformance_trust_policy::ConformanceTrustPolicyV1;
 use crate::{ConformanceGovernanceErrorV1, GovernanceEncoder, GovernanceRecordV1};
 use ciborium::value::Value;
-use ed25519_dalek::VerifyingKey;
 use pos_core::{KeyIdentityV1, KeyRegistryErrorV1, KeyRegistrySigningPortV1, KeyRoleV1};
 use pos_crypto::dsse::{DsseEnvelopeV1, DsseParseErrorV1, DsseSignatureErrorV1};
 use pos_crypto::key_roles::{sign_dsse_for_registered_role, SigningKeyMaterial};
@@ -159,6 +158,9 @@ pub enum ConformanceHistoryCheckpointErrorV1 {
     /// The record is not a valid canonical CHC1 record.
     #[error("history checkpoint record is invalid: {0}")]
     Record(ConformanceGovernanceErrorV1),
+    /// The checkpoint is not the one with the pinned digest.
+    #[error("history checkpoint is not the pinned one")]
+    NotPinned,
     /// The named CTP1 policy is not on the chain of the trust admission.
     #[error("history checkpoint trust policy is not on the trust chain")]
     TrustPolicyNotOnChain,
@@ -205,6 +207,19 @@ pub enum ConformanceHistoryReadModeV1 {
     Writer,
 }
 
+/// Where a checkpoint stands against the caller's history pin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConformanceCheckpointPositionV1 {
+    /// The pin names this checkpoint, so its signer needs only to have been admitted when it
+    /// was issued.
+    Pinned {
+        /// BLAKE3 of the pinned envelope bytes.
+        digest: [u8; 32],
+    },
+    /// The checkpoint is newer than the pin, so the current policy must admit its signer too.
+    AbovePin,
+}
+
 /// A checkpoint together with the envelope bytes that carry it.
 ///
 /// Only [`sign_history_checkpoint_v1`] and [`verify_history_checkpoint_v1`] make one.
@@ -243,7 +258,11 @@ pub enum ConformanceHistoryPredecessorV1<'a> {
         store_nonce: [u8; 32],
     },
     /// The new checkpoint keeps the store of this one and has the next sequence.
-    After(&'a ConformanceSignedHistoryCheckpointV1),
+    After {
+        checkpoint: &'a ConformanceSignedHistoryCheckpointV1,
+        /// The digest the caller's history pin names; a writer builds on nothing else.
+        anchor_digest: [u8; 32],
+    },
 }
 
 /// What the caller chooses for a new checkpoint.
@@ -267,7 +286,7 @@ pub struct HistorySignerV1<'a, R: KeyRegistrySigningPortV1> {
 ///
 /// The signer is admitted and every rule is checked before anything is signed. The admission
 /// must still stand at `trusted_second`, and a predecessor must pass
-/// [`verify_history_checkpoint_v1`] against it in writer mode.
+/// [`verify_history_checkpoint_v1`] against it in writer mode as the pinned checkpoint.
 ///
 /// # Errors
 /// Returns [`ConformanceHistoryCheckpointErrorV1::Signing`] for an identity of another role or a
@@ -311,18 +330,10 @@ fn admit_signer(
         return Err(Error::Signing(KeyRegistryErrorV1::SigningPurposeMismatch));
     }
     let key_id = *blake3::hash(key.public_verification_key().as_bytes()).as_bytes();
-    history_key(admission, trusted_second, &key_id).map(drop)
-}
-
-/// The admitted history-signing key, under a chain that stands at `trusted_second`.
-fn history_key(
-    admission: &ConformanceTrustAdmissionV1<'_>,
-    trusted_second: i64,
-    key_id: &[u8; 32],
-) -> Result<VerifyingKey, Error> {
     admission
         .check_standing_at(trusted_second)
-        .and_then(|()| admission.admit_key(ConformanceTrustRoleV1::HistorySigning, key_id))
+        .and_then(|()| admission.admit_key(ConformanceTrustRoleV1::HistorySigning, &key_id))
+        .map(drop)
         .map_err(Error::SignerNotAdmitted)
 }
 
@@ -336,8 +347,8 @@ fn check_validity(
     // The fixed-width instants order as their text.
     let not_before_predecessor = match request.predecessor {
         ConformanceHistoryPredecessorV1::Genesis { .. } => true,
-        ConformanceHistoryPredecessorV1::After(previous) => {
-            previous.checkpoint.issued_at.as_str() <= issued_at
+        ConformanceHistoryPredecessorV1::After { checkpoint, .. } => {
+            checkpoint.checkpoint.issued_at.as_str() <= issued_at
         }
     };
     if is_window(issued_at, until)
@@ -385,13 +396,19 @@ fn link(
             store_id,
             store_nonce,
         } => Ok((store_id.to_owned(), store_nonce, 1, None)),
-        ConformanceHistoryPredecessorV1::After(previous) => {
-            // The predecessor may have been verified against another admission.
+        ConformanceHistoryPredecessorV1::After {
+            checkpoint: previous,
+            anchor_digest,
+        } => {
+            // The predecessor may have been verified against another admission or pin.
             verify_history_checkpoint_v1(
                 &previous.envelope,
                 admission,
                 trusted_second,
                 ConformanceHistoryReadModeV1::Writer,
+                ConformanceCheckpointPositionV1::Pinned {
+                    digest: anchor_digest,
+                },
             )?;
             let checkpoint = &previous.checkpoint;
             let sequence = checkpoint.sequence.checked_add(1).ok_or(Error::Record(
@@ -409,12 +426,13 @@ fn link(
 
 /// Verify one checkpoint envelope against `admission` at `trusted_second`.
 ///
-/// The admission must still stand at `trusted_second`; the signer and the revocations are those
-/// of its current policy, and the CTP1 policy the checkpoint names must be on its chain. Writer
-/// mode skips only the reader's two checks of the checkpoint's own window.
+/// The admission must stand at `trusted_second` and the CTP1 policy the checkpoint names must be
+/// on its chain. The signer must have been admitted by that policy; above the pin, the current
+/// policy and TPS1 snapshot must admit it too. A listed checkpoint digest is refused at either
+/// position. Writer mode skips only the reader's two checks of the checkpoint's own window.
 ///
-/// The record is decoded before the signature is checked, so a malformed record is `Record`
-/// whoever signed it.
+/// The record is decoded before the signature is checked, because it names the policy whose
+/// roots the signature is checked against.
 ///
 /// # Errors
 /// Returns the closed [`ConformanceHistoryCheckpointErrorV1`] of the first failing check.
@@ -423,20 +441,20 @@ pub fn verify_history_checkpoint_v1(
     admission: &ConformanceTrustAdmissionV1<'_>,
     trusted_second: i64,
     mode: ConformanceHistoryReadModeV1,
+    position: ConformanceCheckpointPositionV1,
 ) -> Result<ConformanceSignedHistoryCheckpointV1, Error> {
-    let parsed = DsseEnvelopeV1::from_canonical_json(envelope, MAX_HISTORY_CHECKPOINT_BYTES_V1)
-        .map_err(Error::Envelope)?;
-    if !parsed.has_payload_type(HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1) {
-        return Err(Error::PayloadType);
-    }
-    let checkpoint = ConformanceHistoryCheckpointV1::from_canonical_cbor(parsed.payload())
-        .map_err(Error::Record)?;
-    check_signature(&parsed, admission, trusted_second)?;
-    let policy = named_policy(&checkpoint, admission)?;
+    let (parsed, checkpoint) = decode_envelope(envelope)?;
     let signed = ConformanceSignedHistoryCheckpointV1 {
         checkpoint,
         envelope: envelope.to_vec(),
     };
+    check_position(&signed, position)?;
+    admission
+        .check_standing_at(trusted_second)
+        .map_err(Error::SignerNotAdmitted)?;
+    let policy = named_policy(&signed.checkpoint, admission)?;
+    check_signature(&parsed, &signed.checkpoint, admission)?;
+    check_admission_now(&parsed, admission, position)?;
     check_revocation(&signed, admission)?;
     if signed.checkpoint.offline_valid_through > policy.offline_valid_through {
         return Err(Error::BeyondTrustPolicy);
@@ -445,6 +463,31 @@ pub fn verify_history_checkpoint_v1(
         check_current(&signed.checkpoint, trusted_second)?;
     }
     Ok(signed)
+}
+
+fn decode_envelope(
+    envelope: &[u8],
+) -> Result<(DsseEnvelopeV1, ConformanceHistoryCheckpointV1), Error> {
+    let parsed = DsseEnvelopeV1::from_canonical_json(envelope, MAX_HISTORY_CHECKPOINT_BYTES_V1)
+        .map_err(Error::Envelope)?;
+    if !parsed.has_payload_type(HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1) {
+        return Err(Error::PayloadType);
+    }
+    let checkpoint = ConformanceHistoryCheckpointV1::from_canonical_cbor(parsed.payload())
+        .map_err(Error::Record)?;
+    Ok((parsed, checkpoint))
+}
+
+fn check_position(
+    signed: &ConformanceSignedHistoryCheckpointV1,
+    position: ConformanceCheckpointPositionV1,
+) -> Result<(), Error> {
+    match position {
+        ConformanceCheckpointPositionV1::Pinned { digest } if digest != signed.digest() => {
+            Err(Error::NotPinned)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The CTP1 policy `checkpoint` names, which must bind the snapshot it names.
@@ -462,13 +505,35 @@ fn named_policy<'a>(
     }
 }
 
+/// Trust at issue: the signer is admitted by the named policy, and the signature verifies.
 fn check_signature(
     envelope: &DsseEnvelopeV1,
+    checkpoint: &ConformanceHistoryCheckpointV1,
     admission: &ConformanceTrustAdmissionV1<'_>,
-    trusted_second: i64,
 ) -> Result<(), Error> {
-    let key = history_key(admission, trusted_second, envelope.key_id())?;
+    let key = admission
+        .admit_key_issued_v1(
+            &checkpoint.current_trust_policy_object,
+            ConformanceTrustRoleV1::HistorySigning,
+            envelope.key_id(),
+        )
+        .map_err(Error::SignerNotAdmitted)?;
     envelope.verify(&key).map_err(Error::Signature)
+}
+
+/// Admission now, which only a checkpoint above the pin needs.
+fn check_admission_now(
+    envelope: &DsseEnvelopeV1,
+    admission: &ConformanceTrustAdmissionV1<'_>,
+    position: ConformanceCheckpointPositionV1,
+) -> Result<(), Error> {
+    match position {
+        ConformanceCheckpointPositionV1::Pinned { .. } => Ok(()),
+        ConformanceCheckpointPositionV1::AbovePin => admission
+            .admit_key(ConformanceTrustRoleV1::HistorySigning, envelope.key_id())
+            .map(drop)
+            .map_err(Error::SignerNotAdmitted),
+    }
 }
 
 fn check_revocation(

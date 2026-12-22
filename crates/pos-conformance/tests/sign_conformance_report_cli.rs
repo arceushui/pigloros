@@ -270,6 +270,24 @@ fn a_trust_policy_is_the_operator_signed_policy_over_the_snapshot() -> TestResul
 }
 
 #[test]
+fn a_trust_policy_may_end_with_its_snapshot_but_not_after_it() -> TestResult {
+    let files = Files::new()?;
+    // The Draft snapshot ends at 2030-01-01T00:00:00Z.
+    let arguments = files.standard_policy_arguments("longer.ctp1");
+    let longer = OsStr::new("2030-01-01T00:00:01Z");
+    refused(
+        &run(&with_value(&arguments, "--valid-through", longer))?,
+        1,
+        "refused: the trust policy outlives its snapshot\n",
+    );
+    let arguments = files.standard_policy_arguments("equal.ctp1");
+    let equal = OsStr::new("2030-01-01T00:00:00Z");
+    let result = run(&with_value(&arguments, "--valid-through", equal))?;
+    assert_eq!(result.code, Some(0));
+    Ok(())
+}
+
+#[test]
 fn a_trust_policy_that_cannot_be_built_is_refused_with_its_reason() -> TestResult {
     let files = Files::new()?;
     let (seven, eight, nine, operator) =

@@ -7,13 +7,14 @@ use ciborium::value::Value;
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::{
     conformance_revocation_key_v1, conformance_revoked_key_id_v1, sign_history_checkpoint_v1,
-    verify_history_checkpoint_v1, ConformanceGovernanceErrorV1 as Record,
-    ConformanceHistoryCheckpointErrorV1 as Error, ConformanceHistoryCheckpointRequestV1 as Request,
-    ConformanceHistoryCheckpointV1 as Checkpoint, ConformanceHistoryPredecessorV1 as Predecessor,
-    ConformanceHistoryReadModeV1 as Mode, ConformanceKeyRefusalV1 as Refusal,
-    ConformanceManifestKindV1, ConformanceManifestTrieV1,
+    verify_history_checkpoint_v1, ConformanceCheckpointPositionV1 as Position,
+    ConformanceGovernanceErrorV1 as Record, ConformanceHistoryCheckpointErrorV1 as Error,
+    ConformanceHistoryCheckpointRequestV1 as Request, ConformanceHistoryCheckpointV1 as Checkpoint,
+    ConformanceHistoryPredecessorV1 as Predecessor, ConformanceHistoryReadModeV1 as Mode,
+    ConformanceKeyRefusalV1 as Refusal, ConformanceManifestKindV1, ConformanceManifestTrieV1,
     ConformanceRevocationKindV1 as Revocation, ConformanceSignedHistoryCheckpointV1 as Signed,
-    ConformanceTrustAdmissionV1, ConformanceTrustAnchorV1, ConformanceTrustPolicyV1,
+    ConformanceTrustAdmissionErrorV1 as AdmissionError, ConformanceTrustAdmissionV1,
+    ConformanceTrustAnchorV1, ConformanceTrustPolicyV1, ConformanceTrustRoleV1 as Role,
     HistorySignerV1, ManifestNodeSourceV1, TrustPolicySnapshotV1,
     HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1, MAX_HISTORY_CHECKPOINT_BYTES_V1,
     MAX_HISTORY_CHECKPOINT_VALIDITY_SECONDS_V1,
@@ -43,6 +44,8 @@ const HISTORY: u8 = 10;
 const REPORT: u8 = 7;
 const EVALUATOR: u8 = 9;
 const OPERATOR: u8 = 15;
+/// The history key that replaces [`HISTORY`].
+const NEXT: u8 = 16;
 
 fn signing_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -128,10 +131,10 @@ impl Trust {
         *blake3::hash(&self.chain[index]).as_bytes()
     }
 
-    fn admission(&self) -> TestResult<ConformanceTrustAdmissionV1<'_>> {
+    fn load(&self) -> Result<ConformanceTrustAdmissionV1<'_>, AdmissionError> {
         let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
         let nodes: Vec<&[u8]> = self.nodes.iter().map(Vec::as_slice).collect();
-        Ok(ConformanceTrustAdmissionV1::from_chain_v1(
+        ConformanceTrustAdmissionV1::from_chain_v1(
             &chain,
             &self.snapshot,
             &nodes,
@@ -141,7 +144,11 @@ impl Trust {
                 policy_digest: self.policy_digest(0),
             },
             NOW,
-        )?)
+        )
+    }
+
+    fn admission(&self) -> TestResult<ConformanceTrustAdmissionV1<'_>> {
+        Ok(self.load()?)
     }
 }
 
@@ -176,6 +183,21 @@ const fn genesis() -> Predecessor<'static> {
     Predecessor::Genesis {
         store_id: "pigloros-conformance",
         store_nonce: [5; 32],
+    }
+}
+
+/// Build on `previous` as the pinned checkpoint.
+fn after(previous: &Signed) -> Predecessor<'_> {
+    Predecessor::After {
+        checkpoint: previous,
+        anchor_digest: previous.digest(),
+    }
+}
+
+/// The position of `envelope` when the history pin names it.
+fn pinned(envelope: &[u8]) -> Position {
+    Position::Pinned {
+        digest: *blake3::hash(envelope).as_bytes(),
     }
 }
 
@@ -223,22 +245,38 @@ fn signed_second(trust: &Trust) -> TestResult<Signed> {
     let first = signed_genesis(trust)?;
     let next = Request {
         manifest_root: Some([6; 32]),
-        ..request(Predecessor::After(&first))
+        ..request(after(&first))
     };
     Ok(sign(trust, NOW, next)??)
 }
 
-fn verify_at(trust: &Trust, envelope: &[u8], second: i64, mode: Mode) -> TestResult<Outcome> {
+fn verify_as(
+    trust: &Trust,
+    envelope: &[u8],
+    second: i64,
+    mode: Mode,
+    position: Position,
+) -> TestResult<Outcome> {
     Ok(verify_history_checkpoint_v1(
         envelope,
         &trust.admission()?,
         second,
         mode,
+        position,
     ))
+}
+
+/// Verify above the pin, where every check applies.
+fn verify_at(trust: &Trust, envelope: &[u8], second: i64, mode: Mode) -> TestResult<Outcome> {
+    verify_as(trust, envelope, second, mode, Position::AbovePin)
 }
 
 fn verify(trust: &Trust, envelope: &[u8]) -> TestResult<Outcome> {
     verify_at(trust, envelope, NOW, Mode::Reader)
+}
+
+fn verify_pinned(trust: &Trust, envelope: &[u8]) -> TestResult<Outcome> {
+    verify_as(trust, envelope, NOW, Mode::Reader, pinned(envelope))
 }
 
 fn refusal(outcome: Outcome) -> TestResult<Error> {
@@ -417,7 +455,11 @@ fn a_changed_and_resealed_field_fails_the_old_signature() -> TestResult {
     let fields = fields_of(&signed)?;
     for (index, value) in other_values().into_iter().enumerate().skip(2) {
         let envelope = spliced(&signed, sealed(with(&fields, index, value))?)?;
-        let expected = Error::Signature(DsseSignatureErrorV1::InvalidSignature);
+        let expected = match index {
+            7 => Error::TrustPolicyNotOnChain,
+            8 => Error::SnapshotBinding,
+            _ => Error::Signature(DsseSignatureErrorV1::InvalidSignature),
+        };
         assert_eq!(
             refusal(verify(&trust, &envelope)?)?,
             expected,
@@ -541,7 +583,7 @@ fn an_identity_of_another_role_or_an_unregistered_key_does_not_sign() -> TestRes
 }
 
 #[test]
-fn a_key_revoked_by_a_later_policy_or_snapshot_is_refused() -> TestResult {
+fn a_later_revocation_refuses_the_signer_above_the_pin_only() -> TestResult {
     let standard = Trust::standard()?;
     let signed = signed_genesis(&standard)?;
 
@@ -558,6 +600,7 @@ fn a_key_revoked_by_a_later_policy_or_snapshot_is_refused() -> TestResult {
     let expected = Error::SignerNotAdmitted(Refusal::Revoked);
     for trust in [by_policy, by_snapshot] {
         assert_eq!(refusal(verify(&trust, signed.envelope())?)?, expected);
+        assert_eq!(verify_pinned(&trust, signed.envelope())??, signed);
         assert_eq!(refusal(sign(&trust, NOW, request(genesis()))?)?, expected);
     }
     Ok(())
@@ -570,10 +613,12 @@ fn a_revoked_checkpoint_is_refused_in_both_modes() -> TestResult {
     let root = trust.revoke(&[(Revocation::Checkpoint, signed.digest())])?;
     trust.push(|policy| policy.revocation_set_root = root)?;
     for mode in [Mode::Reader, Mode::Writer] {
-        let outcome = verify_at(&trust, signed.envelope(), NOW, mode)?;
-        assert_eq!(refusal(outcome)?, Error::Revoked);
+        for position in [pinned(signed.envelope()), Position::AbovePin] {
+            let outcome = verify_as(&trust, signed.envelope(), NOW, mode, position)?;
+            assert_eq!(refusal(outcome)?, Error::Revoked);
+        }
     }
-    let next = request(Predecessor::After(&signed));
+    let next = request(after(&signed));
     assert_eq!(refusal(sign(&trust, NOW, next)?)?, Error::Revoked);
     Ok(())
 }
@@ -602,7 +647,7 @@ fn an_unreadable_revocation_set_refuses_the_checkpoint() -> TestResult {
         refusal(verify(&policy_trust, signed.envelope())?)?,
         Error::RevocationLookup(Refusal::RevocationSet)
     );
-    let next = request(Predecessor::After(&signed));
+    let next = request(after(&signed));
     assert_eq!(
         refusal(sign(&policy_trust, NOW, next)?)?,
         Error::RevocationLookup(Refusal::RevocationSet)
@@ -649,7 +694,7 @@ fn a_window_that_breaks_a_rule_is_not_signed() -> TestResult {
 fn a_checkpoint_is_not_issued_before_its_predecessor() -> TestResult {
     let trust = Trust::standard()?;
     let later = sign(&trust, NOW + 1, request(genesis()))??;
-    let next = request(Predecessor::After(&later));
+    let next = request(after(&later));
     assert_eq!(refusal(sign(&trust, NOW, next)?)?, Error::Validity);
     assert!(sign(&trust, NOW + 1, next)?.is_ok());
     Ok(())
@@ -696,7 +741,7 @@ fn an_unusable_predecessor_or_store_id_is_not_signed() -> TestResult {
     let fields = fields_of(&signed_second(&trust)?)?;
     let last = envelope_of(sealed(with(&fields, 4, uint(u64::MAX)))?, HISTORY)?;
     let last = verify(&trust, &last)??;
-    let next = request(Predecessor::After(&last));
+    let next = request(after(&last));
     assert_eq!(refusal(sign(&trust, NOW, next)?)?, out_of_bounds);
     Ok(())
 }
@@ -710,7 +755,7 @@ fn the_named_policy_must_be_on_the_chain() -> TestResult {
         refusal(verify(&other, signed.envelope())?)?,
         Error::TrustPolicyNotOnChain
     );
-    let next = request(Predecessor::After(&signed));
+    let next = request(after(&signed));
     assert_eq!(
         refusal(sign(&other, NOW, next)?)?,
         Error::TrustPolicyNotOnChain
@@ -726,7 +771,7 @@ fn a_newer_chain_accepts_the_checkpoint_within_its_own_policy_bound() -> TestRes
     let signed = signed_genesis(&trust)?;
     trust.push(|_| {})?;
     assert_eq!(verify(&trust, signed.envelope())??, signed);
-    let next = sign(&trust, NOW, request(Predecessor::After(&signed)))??;
+    let next = sign(&trust, NOW, request(after(&signed)))??;
     assert_eq!(
         next.checkpoint().current_trust_policy_object,
         trust.policy_digest(1)
@@ -840,62 +885,165 @@ fn an_admission_that_does_not_stand_refuses_in_both_modes() -> TestResult {
 }
 
 #[test]
-fn a_predecessor_must_still_verify_under_the_signing_admission() -> TestResult {
-    const NEXT: u8 = 16;
-    let standard = Trust::standard()?;
-    let signed = signed_genesis(&standard)?;
-    let next = request(Predecessor::After(&signed));
-    let role = KeyRoleV1::ConformanceHistorySigning;
-    let mut both = vec![public(HISTORY), public(NEXT)];
-    both.sort_unstable();
+fn a_signer_must_have_been_admitted_by_the_named_policy() -> TestResult {
+    let signed = signed_genesis(&Trust::standard()?)?;
+    let fields = fields_of(&signed)?;
 
-    // A planned rotation keeps the old root while the new key takes over.
-    let mut overlap = standard.clone();
-    overlap.push(|policy| policy.history_signing_roots.clone_from(&both))?;
-    assert!(sign_as(&overlap, role, NEXT, NOW, next)?.is_ok());
-
-    let mut dropped = standard.clone();
-    dropped.push(|policy| policy.history_signing_roots = vec![public(NEXT)])?;
+    let mut revoking = Trust::standard()?;
+    let root = revoking.revoke(&[(Revocation::KeyId, key_id(HISTORY))])?;
+    let mut named = Trust::new(|policy| policy.revocation_set_root = root)?;
+    named.nodes = revoking.nodes;
+    let digest = Value::Bytes(named.policy_digest(0).to_vec());
+    let envelope = envelope_of(sealed(with(&fields, 7, digest))?, HISTORY)?;
     assert_eq!(
-        refusal(sign_as(&dropped, role, NEXT, NOW, next)?)?,
-        Error::SignerNotAdmitted(Refusal::UnknownRoot)
+        refusal(verify_pinned(&named, &envelope)?)?,
+        Error::SignerNotAdmitted(Refusal::Revoked)
     );
 
-    let mut revoked = standard;
+    // A root of a newer epoch only did not exist when the older one was issued.
+    let mut newer = Trust::standard()?;
+    newer.push(|policy| policy.history_signing_roots = history_roots())?;
+    let digest = Value::Bytes(newer.policy_digest(0).to_vec());
+    let envelope = envelope_of(sealed(with(&fields, 7, digest))?, NEXT)?;
+    for position in [pinned(&envelope), Position::AbovePin] {
+        let outcome = verify_as(&newer, &envelope, NOW, Mode::Reader, position)?;
+        assert_eq!(
+            refusal(outcome)?,
+            Error::SignerNotAdmitted(Refusal::UnknownRoot)
+        );
+    }
+    Ok(())
+}
+
+/// The old and the new history key, as a root list.
+fn history_roots() -> Vec<[u8; 32]> {
+    let mut roots = vec![public(HISTORY), public(NEXT)];
+    roots.sort_unstable();
+    roots
+}
+
+/// The standard trust with a second epoch that drops, revokes or lists in its TPS1 the old key.
+fn retired() -> TestResult<[(Trust, Refusal); 3]> {
+    let mut dropped = Trust::standard()?;
+    dropped.push(|policy| policy.history_signing_roots = vec![public(NEXT)])?;
+
+    let mut revoked = Trust::standard()?;
     let root = revoked.revoke(&[(Revocation::KeyId, key_id(HISTORY))])?;
     revoked.push(|policy| {
-        policy.history_signing_roots = both;
+        policy.history_signing_roots = vec![public(NEXT)];
         policy.revocation_set_root = root;
     })?;
+
+    let mut listed = Trust::standard()?;
+    let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(SNAPSHOT)?;
+    snapshot.revoked_key_ids = vec![conformance_revoked_key_id_v1(&key_id(HISTORY))];
+    listed.snapshot = snapshot.to_canonical_cbor()?;
+    listed.push(|policy| policy.history_signing_roots = history_roots())?;
+
+    Ok([
+        (dropped, Refusal::UnknownRoot),
+        (revoked, Refusal::Revoked),
+        (listed, Refusal::Revoked),
+    ])
+}
+
+#[test]
+fn a_pinned_checkpoint_survives_its_signers_retirement_and_renews() -> TestResult {
+    let signed = signed_genesis(&Trust::standard()?)?;
+    let role = KeyRoleV1::ConformanceHistorySigning;
+    for (trust, refused) in retired()? {
+        let above = verify(&trust, signed.envelope())?;
+        assert_eq!(refusal(above)?, Error::SignerNotAdmitted(refused));
+        assert_eq!(verify_pinned(&trust, signed.envelope())??, signed);
+        let next = sign_as(&trust, role, NEXT, NOW, request(after(&signed)))??;
+        assert_eq!(next.checkpoint().sequence, 2);
+        assert_eq!(verify(&trust, next.envelope())??, next);
+    }
+    Ok(())
+}
+
+#[test]
+fn above_the_pin_a_signer_that_the_current_policy_admits_is_accepted() -> TestResult {
+    let mut trust = Trust::standard()?;
+    let signed = signed_genesis(&trust)?;
+    trust.push(|policy| policy.history_signing_roots = history_roots())?;
+    assert_eq!(verify(&trust, signed.envelope())??, signed);
+    Ok(())
+}
+
+#[test]
+fn a_writer_builds_only_on_the_pinned_checkpoint() -> TestResult {
+    let trust = Trust::standard()?;
+    let signed = signed_genesis(&trust)?;
+    let other = Position::Pinned { digest: [9; 32] };
+    let outcome = verify_as(&trust, signed.envelope(), NOW, Mode::Reader, other)?;
+    assert_eq!(refusal(outcome)?, Error::NotPinned);
+    let unpinned = Predecessor::After {
+        checkpoint: &signed,
+        anchor_digest: [9; 32],
+    };
     assert_eq!(
-        refusal(sign_as(&revoked, role, NEXT, NOW, next)?)?,
-        Error::SignerNotAdmitted(Refusal::Revoked)
+        refusal(sign(&trust, NOW, request(unpinned))?)?,
+        Error::NotPinned
     );
     Ok(())
 }
 
 #[test]
-fn an_expired_snapshot_refuses_under_a_longer_policy() -> TestResult {
-    let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(SNAPSHOT)?;
-    snapshot.offline_valid_through = "2027-06-01T00:00:00Z".to_owned();
-    let mut trust = Trust {
-        chain: Vec::new(),
-        snapshot: snapshot.to_canonical_cbor()?,
-        nodes: Vec::new(),
+fn a_key_is_admitted_as_issued_by_a_policy_on_a_standing_chain() -> TestResult {
+    let mut trust = Trust::standard()?;
+    let root = trust.revoke(&[(Revocation::KeyId, key_id(HISTORY))])?;
+    trust.push(|policy| {
+        policy.history_signing_roots = vec![public(NEXT)];
+        policy.revocation_set_root = root;
+    })?;
+    let admission = trust.admission()?;
+    let issued = |policy: [u8; 32], seed| {
+        admission.admit_key_issued_v1(&policy, Role::HistorySigning, &key_id(seed))
     };
-    trust.push(|_| {})?;
-    let signed = signed_genesis(&trust)?;
-    let end = 1_811_808_000;
-    let last = verify_at(&trust, signed.envelope(), end - 1, Mode::Writer)?;
-    assert_eq!(last?, signed);
-    let outcome = verify_at(&trust, signed.envelope(), end, Mode::Writer)?;
+    let first = trust.policy_digest(0);
     assert_eq!(
-        refusal(outcome)?,
-        Error::SignerNotAdmitted(Refusal::SnapshotStale)
+        issued(first, HISTORY),
+        Ok(signing_key(HISTORY).verifying_key())
     );
-    assert_eq!(
-        refusal(sign(&trust, end, request(genesis()))?)?,
-        Error::SignerNotAdmitted(Refusal::SnapshotStale)
+    assert_eq!(issued(first, NEXT), Err(Refusal::UnknownRoot));
+    assert_eq!(issued(first, REPORT), Err(Refusal::RoleMismatch));
+    assert_eq!(issued([9; 32], HISTORY), Err(Refusal::PolicyNotOnChain));
+
+    let mut rolled_back = Trust::standard()?;
+    rolled_back.push(|policy| policy.previous_policy_digest = None)?;
+    let digest = rolled_back.policy_digest(0);
+    let outcome = rolled_back.admission()?.admit_key_issued_v1(
+        &digest,
+        Role::HistorySigning,
+        &key_id(HISTORY),
     );
+    assert_eq!(outcome, Err(Refusal::RolledBack));
+
+    // A node of the named set that the lookup needs is missing.
+    let mut scratch = Trust::standard()?;
+    let root = scratch.revoke(&[(Revocation::KeyId, [1; 32]), (Revocation::KeyId, [2; 32])])?;
+    let unreadable = Trust::new(|policy| policy.revocation_set_root = root)?;
+    let digest = unreadable.policy_digest(0);
+    let outcome = unreadable.admission()?.admit_key_issued_v1(
+        &digest,
+        Role::HistorySigning,
+        &key_id(HISTORY),
+    );
+    assert_eq!(outcome, Err(Refusal::RevocationSet));
+    Ok(())
+}
+
+#[test]
+fn a_current_policy_must_not_outlive_its_snapshot() -> TestResult {
+    // The fixture snapshot ends at 2030-01-01T00:00:00Z.
+    let equal = Trust::new(|policy| {
+        policy.offline_valid_through = "2030-01-01T00:00:00Z".to_owned();
+    })?;
+    assert!(equal.load().is_ok());
+    let longer = Trust::new(|policy| {
+        policy.offline_valid_through = "2030-01-01T00:00:01Z".to_owned();
+    })?;
+    assert_eq!(longer.load(), Err(AdmissionError::PolicyOutlivesSnapshot));
     Ok(())
 }
