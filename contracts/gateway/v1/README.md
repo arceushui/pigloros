@@ -411,16 +411,15 @@ demand, and answers one page of the entities of that cut.
 ## Forks, ensembles and Replays (Draft)
 
 `POST /v1/decision-previews/{preview_id}/forks` (`createFork`), `GET /v1/forks/{fork_id}`
-(`getFork`), `POST /v1/decision-previews/{preview_id}/ensembles` (`createEnsemble`),
-`GET /v1/ensembles/{ensemble_id}` (`getEnsemble`), `GET /v1/ensembles/{ensemble_id}/result`
-(`getEnsembleResult`), `POST /v1/replays` (`createReplay`) and
-`GET /v1/replays/{replay_id}` (`getReplay`) are Draft: no router registers them, their schemas are
-`x-pigloros-maturity: draft` and may still change by direct replacement, and no grant of theirs
-authorizes anything yet. Each has its own grant, `fork.create` and `fork.read`,
-`ensemble.create`, `ensemble.read` and `ensemble.result.read`, `replay.create` and
-`replay.read`, with its own resource (`fork`, `fork.status`, ...), so a grant of one operation
-never authorizes another. Every operation is loopback-only. The acting entity is named in `x-piglor-actor-entity`, as for a
-Decision Preview.
+(`getFork`), `POST /v1/decision-previews/{preview_id}/ensembles` (`createEnsemble`), `GET
+/v1/ensembles/{ensemble_id}` (`getEnsemble`), `GET /v1/ensembles/{ensemble_id}/result`
+(`getEnsembleResult`), `POST /v1/replays` (`createReplay`) and `GET /v1/replays/{replay_id}`
+(`getReplay`) are Draft: no router registers them, their schemas are `x-pigloros-maturity:
+draft` and may still change by direct replacement, and no grant of theirs authorizes anything
+yet. Each has its own grant, `fork.create` and `fork.read`, `ensemble.create`, `ensemble.read`
+and `ensemble.result.read`, `replay.create` and `replay.read`, with its own resource (`fork`,
+`fork.status`, ...), so a grant of one operation never authorizes another. Every operation is
+loopback-only. The acting entity is named in `x-piglor-actor-entity`, as for a Decision Preview.
 
 - **Resources.** A Fork, an ensemble and a Replay are named by their claim Event ID, which the
   `202` receipt returns in `operation_url`. A Fork is a generation-isolated Fork Timeline of the
