@@ -20,7 +20,8 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
 use support::publication_fixture::{
-    copy_tree, hex, operator, release_envelope, signer_key_id, standard_release, Inputs, Sandbox,
+    chs1, copy_tree, hex, operator, release_envelope, signer_key_id, standard_release, Inputs,
+    Sandbox,
 };
 use support::TestResult;
 
@@ -137,10 +138,7 @@ impl Cli {
         history: &ConformanceHistoryV1,
         record: &[u8],
     ) -> TestResult<Run> {
-        fs::write(
-            self.sandbox.path("history.chs1"),
-            history.to_canonical_cbor()?,
-        )?;
+        fs::write(self.sandbox.path("history.chs1"), chs1(history)?)?;
         fs::write(self.sandbox.path("record.cbor"), record)?;
         let mut arguments = strings(&["publish-governance", store]);
         arguments.extend([

@@ -240,6 +240,89 @@ pub(crate) trait GovernanceRecordV1: Sized {
     fn check(&self) -> Result<(), ConformanceGovernanceErrorV1>;
 }
 
+/// Most entries in one segment of a list held as linked records.
+pub(crate) const GOVERNANCE_SEGMENT_ENTRIES: usize = MAX_CONFORMANCE_GOVERNANCE_LIST_ITEMS_V1;
+
+/// A record holding one segment of a list too long for one record, linked to another by its
+/// record digest.
+pub(crate) trait GovernanceSegmentV1: GovernanceRecordV1 {
+    /// The record digest of the segment this one names, or `None` at the end of the chain.
+    fn linked_digest(&self) -> Option<[u8; 32]>;
+    /// Refuse `linked` when it cannot be the segment this one names.
+    fn check_link(&self, linked: &Self) -> Result<(), ConformanceGovernanceErrorV1>;
+}
+
+/// A segment holds at least one entry and at most `GOVERNANCE_SEGMENT_ENTRIES`.
+pub(crate) fn governance_segment_len(len: usize) -> Result<(), ConformanceGovernanceErrorV1> {
+    if (1..=GOVERNANCE_SEGMENT_ENTRIES).contains(&len) {
+        Ok(())
+    } else {
+        Err(ConformanceGovernanceErrorV1::FieldOutOfBounds)
+    }
+}
+
+/// Every segment that another one follows in list order is full.
+pub(crate) const fn governance_full_segment(
+    len: usize,
+) -> Result<(), ConformanceGovernanceErrorV1> {
+    if len == GOVERNANCE_SEGMENT_ENTRIES {
+        Ok(())
+    } else {
+        Err(ConformanceGovernanceErrorV1::FieldOutOfBounds)
+    }
+}
+
+/// Load the segment stored under `digest` and decode it; its record digest must be `digest`.
+pub(crate) fn governance_load_segment<R, E>(
+    digest: &[u8; 32],
+    load: &mut impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
+) -> Result<R, E>
+where
+    R: GovernanceRecordV1,
+    E: From<ConformanceGovernanceErrorV1>,
+{
+    let segment = governance_decode::<R>(&load(digest)?)?;
+    if segment.stored_record_digest() == *digest {
+        Ok(segment)
+    } else {
+        Err(ConformanceGovernanceErrorV1::RecordDigestMismatch.into())
+    }
+}
+
+/// Load the segment `from` names as `digest` and check that the two join.
+pub(crate) fn governance_linked_segment<R, E>(
+    from: &R,
+    digest: &[u8; 32],
+    load: &mut impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
+) -> Result<R, E>
+where
+    R: GovernanceSegmentV1,
+    E: From<ConformanceGovernanceErrorV1>,
+{
+    let linked = governance_load_segment::<R, E>(digest, load)?;
+    from.check_link(&linked)?;
+    Ok(linked)
+}
+
+/// `start`, which the caller has validated, and every segment linked from it, in link order.
+pub(crate) fn governance_segment_chain<R, E>(
+    start: R,
+    load: &mut impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
+) -> Result<Vec<R>, E>
+where
+    R: GovernanceSegmentV1,
+    E: From<ConformanceGovernanceErrorV1>,
+{
+    let mut chain = Vec::new();
+    let mut current = start;
+    while let Some(digest) = current.linked_digest() {
+        let linked = governance_linked_segment(&current, &digest, load)?;
+        chain.push(std::mem::replace(&mut current, linked));
+    }
+    chain.push(current);
+    Ok(chain)
+}
+
 /// An infallible shortest-form encoder of definite-length CBOR.
 pub(crate) struct GovernanceEncoder {
     pub(crate) out: Vec<u8>,

@@ -14,9 +14,10 @@ use pos_conformance::conformance_publication::{
 };
 use pos_conformance::{
     sign_report_attestation_v1, BundleMemberRoleV1, BundleModeV1, CaseOutcomeStatusV1,
-    CaseOutcomeV1, ClaimLayerV1, ConformanceBundleV1, ConformanceProfileV1, ConformanceReportV1,
-    ConformanceTrustAnchorV1, ConformanceTrustPolicyV1, ExecutionModeV1, ImplementationIdentityV1,
-    IndependenceEvidenceV1, RedactionStateV1, ReplayClaimV1, ReportAttestationArtifactsV1,
+    CaseOutcomeV1, ClaimLayerV1, ConformanceBundleV1, ConformanceHistoryV1, ConformanceProfileV1,
+    ConformanceReportV1, ConformanceTrustAnchorV1, ConformanceTrustPolicyV1, ExecutionModeV1,
+    ImplementationIdentityV1, IndependenceEvidenceV1, RedactionStateV1, ReplayClaimV1,
+    ReportAttestationArtifactsV1,
 };
 use pos_core::{KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1};
 use pos_crypto::dsse::key_id_v1;
@@ -28,6 +29,15 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+/// The CHS1 bytes of a history that fits one segment.
+///
+/// # Errors
+/// Returns the history's validation error, or a refusal of an empty history.
+pub fn chs1(history: &ConformanceHistoryV1) -> TestResult<Vec<u8>> {
+    let newest = history.segments()?.pop().ok_or("an empty history")?;
+    Ok(newest.to_canonical_cbor()?)
+}
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 

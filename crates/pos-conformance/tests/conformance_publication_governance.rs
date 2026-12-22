@@ -15,14 +15,14 @@ use pos_conformance::ReportAttestationErrorV1;
 use pos_conformance::{
     ClaimLayerV1, ConformanceAffectedReportV1, ConformanceArtifactKindV1,
     ConformanceCorrectionReasonV1, ConformanceCorrectionV1, ConformanceGovernanceErrorV1,
-    ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1, ConformanceImpactAnalysisV1,
-    ConformanceImpactEffectV1, ConformanceKeyRefusalV1, ConformancePromotionReportsV1,
-    ConformancePromotionV1, ConformanceWithdrawalReasonV1, ConformanceWithdrawalSourceKindV1,
-    ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1, ImplementationIdentityV1,
-    ProfileLifecycleV1,
+    ConformanceHistoryEntryV1, ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1,
+    ConformanceImpactAnalysisV1, ConformanceImpactEffectV1, ConformanceKeyRefusalV1,
+    ConformancePromotionReportsV1, ConformancePromotionV1, ConformanceWithdrawalReasonV1,
+    ConformanceWithdrawalSourceKindV1, ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1,
+    ImplementationIdentityV1, ProfileLifecycleV1,
 };
 use support::publication_fixture::{
-    signer_key_id, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS,
+    chs1, signer_key_id, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS,
 };
 use support::TestResult;
 
@@ -43,7 +43,7 @@ fn governance<S: ConformancePublicationStorePortV1>(
     history: &ConformanceHistoryV1,
     records: &[&[u8]],
 ) -> TestResult<Result<PublishedHistoryV1, Error>> {
-    let history = history.to_canonical_cbor()?;
+    let history = chs1(history)?;
     Ok(inputs.with_bundle(|trust| {
         publisher.publish_governance_v1(&GovernancePublicationV1 {
             history: &history,
@@ -575,7 +575,7 @@ fn a_profile_is_never_published_as_stable() -> TestResult {
             profile_digest: profile,
             position: 2,
         },
-        &both.to_canonical_cbor()?,
+        &chs1(&both)?,
     )?;
     assert_eq!(
         publisher
@@ -681,7 +681,7 @@ fn correction_history(
 fn every_port_failure_while_publishing_governance_is_refused() -> TestResult {
     let inputs = Inputs::new()?;
     let (history, records, _) = correction_history(&inputs)?;
-    let history = history.to_canonical_cbor()?;
+    let history = chs1(&history)?;
     let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
     let digest = inputs.report.report_digest;
     sweep(
@@ -709,7 +709,7 @@ fn every_port_failure_while_publishing_governance_is_refused() -> TestResult {
 fn governance_with_untrusted_pins_or_bad_bytes_is_refused() -> TestResult {
     let (_sandbox, mut publisher, mut inputs) = published()?;
     let (history, records, _) = correction_history(&inputs)?;
-    let history_bytes = history.to_canonical_cbor()?;
+    let history_bytes = chs1(&history)?;
     let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
     let mut publish = |inputs: &Inputs, history: &[u8], records: &[&[u8]]| {
         inputs.with_bundle(|trust| {
@@ -749,6 +749,29 @@ fn governance_with_untrusted_pins_or_bad_bytes_is_refused() -> TestResult {
         publish(&inputs, &history_bytes, &refs),
         Some(Error::TrustBundle(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn governance_with_a_segment_that_names_an_earlier_one_is_refused() -> TestResult {
+    let (_sandbox, mut publisher, inputs) = published()?;
+    let mut history = ConformanceHistoryV1::new(inputs.report.profile_digest);
+    let mut previous_digest = history.profile_digest;
+    for _ in 0..=4096 {
+        let entry = ConformanceHistoryEntryV1 {
+            previous_digest,
+            record_kind: Kind::Withdrawal,
+            record_digest: [1; 32],
+        };
+        previous_digest = entry.entry_digest();
+        history.entries.push(entry);
+    }
+    assert_eq!(
+        governance(&mut publisher, &inputs, &history, &[b"record"])?.err(),
+        Some(Error::Governance(
+            ConformanceGovernanceErrorV1::BrokenHistoryLink
+        ))
+    );
     Ok(())
 }
 
@@ -806,7 +829,7 @@ fn a_stored_history_whose_record_does_not_replay_fails_verification() -> TestRes
             profile_digest: inputs.report.profile_digest,
             position: 1,
         },
-        &history.to_canonical_cbor()?,
+        &chs1(&history)?,
     )?;
     assert!(matches!(
         publisher

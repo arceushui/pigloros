@@ -18,7 +18,7 @@ use pos_conformance::{
 };
 use std::fs;
 use std::path::PathBuf;
-use support::publication_fixture::{hex, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS};
+use support::publication_fixture::{chs1, hex, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS};
 use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
@@ -47,7 +47,7 @@ fn publish_records<S: ConformancePublicationStorePortV1>(
     history: &ConformanceHistoryV1,
     records: &[&[u8]],
 ) -> TestResult<PublishedHistoryV1> {
-    let history = history.to_canonical_cbor()?;
+    let history = chs1(history)?;
     Ok(inputs.with_bundle(|trust| {
         publisher.publish_governance_v1(&GovernancePublicationV1 {
             history: &history,
@@ -586,7 +586,7 @@ fn a_history_stored_under_another_profile_is_refused() -> TestResult {
             profile_digest: PROFILE,
             position: 1,
         },
-        &other.to_canonical_cbor()?,
+        &chs1(&other)?,
     )?;
     let record = retention(ArtifactKind::FixtureBundle, [1; 32])?;
     assert_eq!(
@@ -1078,7 +1078,7 @@ fn a_history_naming_a_retention_record_that_is_not_stored_is_refused() -> TestRe
             profile_digest: PROFILE,
             position: 1,
         },
-        &history.to_canonical_cbor()?,
+        &chs1(&history)?,
     )?;
     let ask = request(&record, PROFILE, "2027-01-01", 2);
     assert_eq!(

@@ -1,23 +1,26 @@
-//! The per-profile CHS1 conformance history of ADR-062 Revision 8 section 5.3 (slice G4, #1239).
+//! The per-profile CHS1 conformance history: a hash-linked log stored as linked segments.
 //!
-//! A CHS1 record is the exact deterministic-CBOR array
+//! A CHS1 record is one segment, the exact deterministic-CBOR array
 //!
 //! ```text
-//! [ "CHS1", 1, profile_digest, [[previous_digest, record_kind, record_digest], ...],
-//!   record_digest ]
+//! [ "CHS1", 1, profile_digest, previous_segment_digest / null, first_index,
+//!   [[previous_digest, record_kind, record_digest], ...], record_digest ]
 //! ```
 //!
-//! The first entry links to the CPF1 profile digest and every later entry to the entry digest of
-//! the entry before it, so a broken, reordered or rewritten link is refused. A valid CPF1
-//! always decodes as Draft: the lifecycle lives only here, replayed from the governance records
-//! the entries name (wiki `ADR-062_R8_Promotion_Gate` sections 2 to 5).
+//! A segment holds 1 to 4,096 entries and `first_index` is a multiple of 4,096. The first
+//! segment has `first_index` 0 and no previous segment; every later one names the record digest
+//! of a full segment whose `first_index` is 4,096 lower. The logical history is the entries of
+//! the chain, oldest first. Its first entry links to the CPF1 profile digest and every later
+//! entry to the entry digest of the entry before it, also across segments, so a broken,
+//! reordered or rewritten link is refused. A valid CPF1 always decodes as Draft: the lifecycle
+//! lives only here, replayed from the governance records the entries name.
 
 use crate::{
     ConformanceArtifactKindV1, ConformanceConflictResolutionV1, ConformanceConflictV1,
     ConformanceCorrectionV1, ConformanceGovernanceErrorV1 as Error,
     ConformanceHistoryRecordKindV1 as Kind, ConformanceImpactAnalysisV1, ConformancePromotionV1,
     ConformanceRetentionV1, ConformanceWaiverV1, ConformanceWithdrawalV1, GovernanceEncoder,
-    GovernanceRecordV1, ProfileLifecycleV1,
+    GovernanceRecordV1, GovernanceSegmentV1, ProfileLifecycleV1, GOVERNANCE_SEGMENT_ENTRIES,
 };
 use ciborium::value::Value;
 
@@ -25,6 +28,7 @@ use ciborium::value::Value;
 pub const CONFORMANCE_HISTORY_MAGIC_V1: &str = "CHS1";
 const ENTRY_DOMAIN: &[u8] = b"PiglorOS.ConformanceHistoryEntry.v1";
 const SNAPSHOT_DOMAIN: &[u8] = b"PiglorOS.ConformanceWaiverConflictSnapshot.v1";
+const SEGMENT_SPAN: u64 = GOVERNANCE_SEGMENT_ENTRIES as u64;
 
 /// One link of a CHS1 history.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,10 +52,21 @@ impl ConformanceHistoryEntryV1 {
     }
 }
 
-/// One CHS1 per-profile conformance history.
+/// The logical conformance history of one profile: every entry of its segment chain.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConformanceHistoryV1 {
     pub profile_digest: [u8; 32],
+    pub entries: Vec<ConformanceHistoryEntryV1>,
+}
+
+/// One CHS1 record: a run of at most 4,096 consecutive entries of a history.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConformanceHistorySegmentV1 {
+    pub profile_digest: [u8; 32],
+    /// The record digest of the segment before this one; `None` for the first segment.
+    pub previous_segment_digest: Option<[u8; 32]>,
+    /// The position of the first entry in the logical history.
+    pub first_index: u64,
     pub entries: Vec<ConformanceHistoryEntryV1>,
     pub record_digest: [u8; 32],
 }
@@ -67,34 +82,72 @@ pub struct ConformanceHistoryStateV1 {
 impl ConformanceHistoryV1 {
     /// The empty history of a profile: a Draft profile with no record.
     #[must_use]
-    pub fn new(profile_digest: [u8; 32]) -> Self {
-        Self::sealed(profile_digest, Vec::new())
+    pub const fn new(profile_digest: [u8; 32]) -> Self {
+        Self {
+            profile_digest,
+            entries: Vec::new(),
+        }
     }
 
-    fn sealed(profile_digest: [u8; 32], entries: Vec<ConformanceHistoryEntryV1>) -> Self {
-        let mut history = Self {
+    /// The history of the chain ending in `newest`. `load` returns the stored bytes of the
+    /// segment with a record digest; every earlier segment is read through it.
+    ///
+    /// # Errors
+    /// Returns the error of `load`, the decode or validation error of a segment,
+    /// `RecordDigestMismatch` for bytes of another segment, or the refusal of a segment that
+    /// does not join the one after it.
+    pub fn from_newest_segment<E: From<Error>>(
+        newest: ConformanceHistorySegmentV1,
+        mut load: impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
+    ) -> Result<Self, E> {
+        newest.validate()?;
+        let profile_digest = newest.profile_digest;
+        let chain = crate::governance_segment_chain(newest, &mut load)?;
+        Ok(Self {
             profile_digest,
-            entries,
-            record_digest: [0; 32],
-        };
-        history.record_digest = history.computed_record_digest();
-        history
+            entries: chain
+                .into_iter()
+                .rev()
+                .flat_map(|segment| segment.entries)
+                .collect(),
+        })
+    }
+
+    /// The segments that store this history, oldest first; an empty history has none. An
+    /// appended entry changes only the last one, or adds one after a full last segment.
+    ///
+    /// # Errors
+    /// Returns the validation error when the history is invalid.
+    pub fn segments(&self) -> Result<Vec<ConformanceHistorySegmentV1>, Error> {
+        self.validate()?;
+        let mut segments: Vec<ConformanceHistorySegmentV1> = Vec::new();
+        let starts = (0_u64..).step_by(GOVERNANCE_SEGMENT_ENTRIES);
+        for (first_index, entries) in starts.zip(self.entries.chunks(GOVERNANCE_SEGMENT_ENTRIES)) {
+            let mut segment = ConformanceHistorySegmentV1 {
+                profile_digest: self.profile_digest,
+                previous_segment_digest: segments.last().map(|previous| previous.record_digest),
+                first_index,
+                entries: entries.to_vec(),
+                record_digest: [0; 32],
+            };
+            segment.record_digest = segment.computed_record_digest();
+            segments.push(segment);
+        }
+        Ok(segments)
     }
 
     /// This history with one more entry, naming `record_digest` of `record_kind`, linked to
     /// the head. Nothing already in the history changes.
     ///
     /// # Errors
-    /// Returns the validation error of the extended history, such as `FieldOutOfBounds` past
-    /// 4,096 entries.
+    /// Returns `BrokenHistoryLink` when this history is invalid.
     pub fn append(&self, record_kind: Kind, record_digest: [u8; 32]) -> Result<Self, Error> {
-        let mut entries = self.entries.clone();
-        entries.push(ConformanceHistoryEntryV1 {
+        let mut history = self.clone();
+        history.entries.push(ConformanceHistoryEntryV1 {
             previous_digest: self.head_digest(),
             record_kind,
             record_digest,
         });
-        let history = Self::sealed(self.profile_digest, entries);
         history.validate().map(|()| history)
     }
 
@@ -106,34 +159,12 @@ impl ConformanceHistoryV1 {
             .map_or(self.profile_digest, ConformanceHistoryEntryV1::entry_digest)
     }
 
-    /// The record digest recomputed over fields 0 through 3.
-    #[must_use]
-    pub fn computed_record_digest(&self) -> [u8; 32] {
-        crate::governance_record_digest(self)
-    }
-
-    /// Validate the bound, every link and the record digest.
+    /// Validate every link.
     ///
     /// # Errors
-    /// Returns the closed error of the first violation.
+    /// Returns `BrokenHistoryLink`.
     pub fn validate(&self) -> Result<(), Error> {
-        crate::governance_validate(self)
-    }
-
-    /// Encode the history as its canonical CHS1 bytes.
-    ///
-    /// # Errors
-    /// Returns the validation error when the history is invalid.
-    pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, Error> {
-        crate::governance_encode(self)
-    }
-
-    /// Decode and validate exact canonical CHS1 bytes.
-    ///
-    /// # Errors
-    /// Returns the closed error for oversized, malformed, non-canonical or invalid records.
-    pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, Error> {
-        crate::governance_decode(bytes)
+        check_links(self.profile_digest, &self.entries)
     }
 
     /// Refuse a history that does not extend the caller-pinned head: the profile digest or
@@ -291,13 +322,87 @@ impl ConformanceHistoryStateV1 {
     }
 }
 
-impl GovernanceRecordV1 for ConformanceHistoryV1 {
+impl ConformanceHistorySegmentV1 {
+    /// The record digest recomputed over every field before it.
+    #[must_use]
+    pub fn computed_record_digest(&self) -> [u8; 32] {
+        crate::governance_record_digest(self)
+    }
+
+    /// Validate the bounds, the links inside the segment and the record digest.
+    ///
+    /// # Errors
+    /// Returns the closed error of the first violation.
+    pub fn validate(&self) -> Result<(), Error> {
+        crate::governance_validate(self)
+    }
+
+    /// Encode the segment as its canonical CHS1 bytes.
+    ///
+    /// # Errors
+    /// Returns the validation error when the segment is invalid.
+    pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, Error> {
+        crate::governance_encode(self)
+    }
+
+    /// Decode and validate exact canonical CHS1 bytes.
+    ///
+    /// # Errors
+    /// Returns the closed error for oversized, malformed, non-canonical or invalid records.
+    pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, Error> {
+        crate::governance_decode(bytes)
+    }
+
+    /// Refuse a newest segment whose history does not keep the history ending in `old` as an
+    /// exact prefix. Only the segments after `old.first_index` are read through `load`.
+    ///
+    /// # Errors
+    /// Returns the validation error of either segment, an error of reading the chain as for
+    /// [`ConformanceHistoryV1::from_newest_segment`], or `HistoryNotAppendOnly`.
+    pub fn extends<E: From<Error>>(
+        &self,
+        old: &Self,
+        mut load: impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
+    ) -> Result<(), E> {
+        self.validate()?;
+        old.validate()?;
+        let mut current = self.clone();
+        while let Some(digest) = current
+            .previous_segment_digest
+            .filter(|_| current.first_index > old.first_index)
+        {
+            current = crate::governance_linked_segment(&current, &digest, &mut load)?;
+        }
+        let at_old_head = old
+            .entries
+            .len()
+            .checked_sub(1)
+            .and_then(|index| current.entries.get(index));
+        if current.first_index == old.first_index
+            && at_old_head.map(ConformanceHistoryEntryV1::entry_digest)
+                == old
+                    .entries
+                    .last()
+                    .map(ConformanceHistoryEntryV1::entry_digest)
+        {
+            Ok(())
+        } else {
+            Err(Error::HistoryNotAppendOnly.into())
+        }
+    }
+}
+
+impl GovernanceRecordV1 for ConformanceHistorySegmentV1 {
     const MAGIC: &'static str = CONFORMANCE_HISTORY_MAGIC_V1;
     const DOMAIN: &'static [u8] = b"PiglorOS.ConformanceHistory.v1";
-    const BODY_FIELDS: u64 = 2;
+    const BODY_FIELDS: u64 = 4;
 
     fn encode_body(&self, encoder: &mut GovernanceEncoder) {
         encoder.bytes(&self.profile_digest);
+        encoder.optional(self.previous_segment_digest, |item, digest| {
+            item.bytes(&digest);
+        });
+        encoder.uint(self.first_index);
         encoder.open_array(self.entries.len());
         for entry in &self.entries {
             encoder.open_array(3);
@@ -308,9 +413,11 @@ impl GovernanceRecordV1 for ConformanceHistoryV1 {
     }
 
     fn decode_body(body: Vec<Value>, record_digest: [u8; 32]) -> Result<Self, Error> {
-        let [profile, entries] = crate::governance_fields::<2>(body)?;
+        let [profile, previous, first_index, entries] = crate::governance_fields::<4>(body)?;
         Ok(Self {
             profile_digest: crate::governance_fixed(profile)?,
+            previous_segment_digest: crate::governance_optional(previous, crate::governance_fixed)?,
+            first_index: crate::governance_uint(&first_index)?,
             entries: crate::governance_array(entries)?
                 .into_iter()
                 .map(decode_entry)
@@ -323,22 +430,59 @@ impl GovernanceRecordV1 for ConformanceHistoryV1 {
         self.record_digest
     }
 
-    /// Only the bound and the links are checked. Duplicate record digests are deliberately
+    /// Only the bounds and the links are checked. Duplicate record digests are deliberately
     /// allowed; a replay applies every occurrence, so a repeated CPR1 is still refused as a
     /// lifecycle step.
     fn check(&self) -> Result<(), Error> {
-        if self.entries.len() > crate::MAX_CONFORMANCE_GOVERNANCE_LIST_ITEMS_V1 {
+        crate::governance_segment_len(self.entries.len())?;
+        if !self.first_index.is_multiple_of(SEGMENT_SPAN) {
             return Err(Error::FieldOutOfBounds);
         }
-        let mut previous = self.profile_digest;
-        for entry in &self.entries {
-            if entry.previous_digest != previous {
-                return Err(Error::BrokenHistoryLink);
-            }
-            previous = entry.entry_digest();
+        if self.previous_segment_digest.is_none() != (self.first_index == 0) {
+            return Err(Error::BrokenHistoryLink);
         }
-        Ok(())
+        // A later segment's first link is checked against its previous segment.
+        let start = match (self.previous_segment_digest, self.entries.first()) {
+            (Some(_), Some(first)) => first.previous_digest,
+            _ => self.profile_digest,
+        };
+        check_links(start, &self.entries)
     }
+}
+
+impl GovernanceSegmentV1 for ConformanceHistorySegmentV1 {
+    fn linked_digest(&self) -> Option<[u8; 32]> {
+        self.previous_segment_digest
+    }
+
+    fn check_link(&self, previous: &Self) -> Result<(), Error> {
+        if previous.profile_digest != self.profile_digest {
+            return Err(Error::ProfileMismatch);
+        }
+        crate::governance_full_segment(previous.entries.len())?;
+        let head = previous
+            .entries
+            .last()
+            .map(ConformanceHistoryEntryV1::entry_digest);
+        if previous.first_index.checked_add(SEGMENT_SPAN) == Some(self.first_index)
+            && self.entries.first().map(|entry| entry.previous_digest) == head
+        {
+            Ok(())
+        } else {
+            Err(Error::BrokenHistoryLink)
+        }
+    }
+}
+
+/// Refuse entries that do not link, one to the next, from `previous`.
+fn check_links(mut previous: [u8; 32], entries: &[ConformanceHistoryEntryV1]) -> Result<(), Error> {
+    for entry in entries {
+        if entry.previous_digest != previous {
+            return Err(Error::BrokenHistoryLink);
+        }
+        previous = entry.entry_digest();
+    }
+    Ok(())
 }
 
 fn decode_entry(value: Value) -> Result<ConformanceHistoryEntryV1, Error> {
