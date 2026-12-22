@@ -1,0 +1,19 @@
+name: diag-systemd-250
+
+on:
+  push:
+    branches: [diag/1619-systemd-250]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record the credential shapes of systemd 250
+        run: scripts/probe_systemd_250_credentials.sh
