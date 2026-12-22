@@ -3,12 +3,12 @@
 This is the failure-policy document of the deterministic execution profiles
 `deterministic-local-v1` and `deterministic-air-gapped-v1`. Under the
 ADR-104 amendment for deterministic EPF1 tuples (D4b), each profile's EPF1
-record names it in one `failure-policy-v1:` entry of `artifact_rules`, whose
-value is the BLAKE3 of this file's exact bytes, with no domain prefix; the
-dossiers of both profiles name this file by path, Git blob ID and BLAKE3; and
-the Air-Gapped bundle carries the same bytes as a closure member. Any change
-to this file, including whitespace, is a new digest and therefore a new EPF1
-for both profiles.
+record will name it in one `failure-policy-v1:` entry of `artifact_rules`,
+whose value is the BLAKE3 of this file's exact bytes, with no domain prefix;
+the dossiers of both profiles will name this file by path, Git blob ID and
+BLAKE3; and the Air-Gapped bundle will carry the same bytes as a closure
+member. From then on any change to this file, including whitespace, is a new
+digest and therefore a new EPF1 for both profiles.
 
 The document states which failures stop a Fork run, what each failure leaves
 committed, and how the failure is recorded. It describes the counterfactual
@@ -25,9 +25,11 @@ One member of a Fork or Ensemble claim is one Fork run. It passes through
 these steps, each of which may fail:
 
 1. **Dry run** (`MemberExecutionV1::declare`): derives the first generation's
-   frontier and facts over the Fork's inherited prefix. It writes nothing.
+   frontier and facts over the Fork's inherited prefix. It stages every Tick
+   from the candidate frontier Tick through the plan horizon with the staging
+   step that admission and the suffix use. It writes nothing.
 2. **Publication** (`MemberExecutionV1::publish`): publishes those facts on
-   the Fork.
+   the Fork, as a store write of its own.
 3. **Admission** (`MemberExecutionV1::admit`): validates the plan and commits
    the generation with its first recomputation Tick.
 4. **Suffix steps** (`MemberExecutionV1::suffix_step`): commit at most a Tick
@@ -40,10 +42,14 @@ these steps, each of which may fail:
 
 ## 2 What a failure leaves committed
 
+- **Publication is its own write.** The member step publishes the facts
+  before it calls admission. If admission then rejects, or a later step fails,
+  the published facts stay on the Fork.
 - **Admission is one write.** Admission makes exactly one store write, which
   commits `RCF1`, `SIV1`, one generation increment, the invalid-artifact
-  index, the eviction set and the first Tick as one transaction. Every
-  rejection before that write commits nothing. The store rechecks the Fork
+  index, the eviction set and the first Tick as one transaction. When the
+  admission call rejects before that write, the call commits nothing. The
+  store rechecks the Fork
   head, plan digest, dependency-graph digest, prior generation and the trust,
   revocation and erasure epochs inside the transaction; a mismatch is
   `InvalidationConflict` and commits nothing.
@@ -65,18 +71,21 @@ these steps, each of which may fail:
     basis. If it still equals the Tick basis, the Tick did not commit and
     fails as `AtomicCommitFailed`. Otherwise the Tick may have committed: the
     call returns `TickOutcomeUnknown` and seals no `CFR1`.
-- **A later call recovers from the Event Store alone.** Recovery walks the
-  committed Ticks after the `SIV1` commit coordinate, re-derives the first
-  Tick's `RCP1`, verifies each later Tick's chained state against its
-  committed `RCP1`, and resumes after the last checkpoint. A retry that succeeds produces the same checkpoints and result
-  as an uninterrupted run. A committed range that does not match the
+- **A later call recovers from committed state alone.** Recovery walks the
+  committed Ticks in the Event Store after the `SIV1` commit coordinate,
+  re-derives the first Tick's `RCP1`, verifies each later Tick's chained state
+  against its committed `RCP1`, rebuilds the generation's carry from its
+  stored dependency rows, and resumes after the last checkpoint. Any of these
+  reads can fail. A retry that succeeds produces the same checkpoints and
+  result as an uninterrupted run. A committed range that does not match the
   generation is `RecoveryMismatch`.
 
 ## 3 Tick failures: sealed `Failed` results
 
 The first failed Tick stops the suffix. The engine seals a `CFR1` with
 terminal state `Failed`, whose committed range ends at the last committed
-Tick, so the suffix stays explicitly incomplete. The failure is reported as a
+Tick, so the suffix stays explicitly incomplete. The engine returns the
+sealed `CFR1` to the caller and does not persist it. The failure is reported as a
 `CounterfactualSuffixFailureV1` with this `CFR1` terminal error code:
 
 | Tick failure | `CFR1` terminal code |
@@ -132,9 +141,10 @@ commits nothing:
   call already committed would stay committed and the next call would recover
   them.
 
-An admission error (`CounterfactualAdmissionErrorV1`) commits nothing, except
-`CommitOutcomeUnknown`, whose outcome is open until the recovery read
-answers. Admission checks run in a fixed order and return the first failure:
+An admission call that returns a `CounterfactualAdmissionErrorV1` commits
+nothing, except `CommitOutcomeUnknown`, whose outcome is open until the
+recovery read answers. The facts published before the call stay on the Fork
+(section 2). Admission checks run in a fixed order and return the first failure:
 plan, Intervention authority and consent, execution profile and trust policy,
 Scenario Room, Plugin composition, frozen artifacts, replay claim, Fork basis
 and parent cut, plan digest and epochs, dependency graph and frontier,
@@ -150,7 +160,9 @@ is handled:
 - **`Reject`**: in a steps-form Tick, a step node that declares no input
   refuses the Tick as `DependencyGraphIncomplete`, at admission and in every
   later Tick. At admission, a required direct dependency edge missing from the
-  dependency graph is also `DependencyGraphIncomplete`. The
+  dependency graph is also `DependencyGraphIncomplete`; the member step gets
+  this one from the dry run, which derives the frontier that admission is then
+  given. The
   global frontier must lie between the plan's first Tick and the earliest
   Intervention's effective Tick; otherwise admission is `FrontierOutOfRange`.
 - **`FullSuffixFromCut`**: the global frontier must be the plan's first Tick
@@ -208,11 +220,13 @@ admission and every suffix step).
 A parent-prefix read that returns fewer Events than the plan's parent cut
 `Seq` ends `Terminal(CounterfactualIncomplete)`.
 
-The engine's own Event and dependency reads (recovery pages, the Fork's
-parent cut, and the stored rows read while a Tick is staged) turn every
-`CoreError` into store `StorageFailure`, so they answer `Retry`, then
-`TemporarilyUnavailable` (retryable), whatever the core error was. A single
-Event larger than one recovery page is such a failed read.
+Some of the engine's own reads turn every `CoreError` into store
+`StorageFailure`, so they answer `Retry`, then `TemporarilyUnavailable`
+(retryable), whatever the core error was: the recovery Event pages, the parent
+cut check, admission's read of the Fork Timeline, and the factual-prefix reads
+made while a Tick is staged. A single Event larger than one recovery page is
+such a failed read. The carry rebuild and the other dependency-page reads keep
+their store error, which answers as in the store error table above.
 
 **Invalidation conflicts** (`conflict_answer`): `ErasureEpoch` is
 `InputDeleted`; `TrustEpoch` is `IncompatibleProfile`;
@@ -278,25 +292,50 @@ the stager fails: in the dry run or at admission this is the admission error
 with a sealed `Failed` result. Both answer
 `Terminal(CounterfactualIncomplete)`.
 
+**Where staging failures surface first.** The dry run stages every Tick through
+the horizon, so a stager failure, a consent refusal or an input-free step node
+under `Reject` that it meets ends the member there, before a generation
+exists, even when the Tick concerned is a late one. Admission and later Ticks
+can still meet such a failure afterwards, for example when a consent stops
+standing.
+
 ## 7 How a member's end is recorded
+
+The records and their codecs exist, but at this head nothing outside tests
+builds a member result or appends a terminal marker. The rules below that name
+ADR-146 are accepted decisions (ADR-146 D7 and D15, and its amendment on the
+record wire layouts) that are not yet implemented.
 
 **Member result (`CMR1`).** Each member's result records one state, and the
 decoder refuses a record whose fields disagree with it:
 
-| State | Present | Absent |
-|---|---|---|
-| `complete` | Fork Timeline, generation, last committed Tick, suffix digest, `CFR1` digest, Fork provenance | failure |
-| `incomplete` | Fork Timeline, generation, failure, Fork provenance; the last committed Tick, except for the closed-composition end | suffix digest |
-| `failed` | failure | generation, last committed Tick, suffix digest, `CFR1` digest, Fork provenance |
+| State | Present | Absent | Optional |
+|---|---|---|---|
+| `complete` | Fork Timeline, generation, last committed Tick, suffix digest, `CFR1` digest, Fork provenance | failure | none |
+| `incomplete` | Fork Timeline, generation, failure, Fork provenance; the last committed Tick, except for the closed-composition end | suffix digest | `CFR1` digest; the last committed Tick of the closed-composition end |
+| `failed` | failure | generation, last committed Tick, suffix digest, `CFR1` digest, Fork provenance | Fork Timeline |
 
 The failure is a lower-case kebab-case code of at most 64 bytes and a
-`retryable` flag. The closed-composition end is an `incomplete` result with no
-`CFR1` digest and the non-retryable code `temporarily-unavailable`.
+`retryable` flag. The closed-composition end is the end that a Gateway running
+without a Local erasure composition gives, at startup, to an unfinished member
+whose generation has committed (ADR-146 D11; not yet implemented). The decoder
+recognizes it as an `incomplete` result with no `CFR1` digest and the
+non-retryable code `temporarily-unavailable`.
+
+**Which state a member ends in (ADR-146 D7; not yet implemented).** A member
+ends `failed` when no generation of it committed, and `incomplete` when a
+generation committed and the suffix stopped. `complete` needs a `Completed`
+`CFR1` through the horizon. The failure code follows section 6.
 
 **Terminal marker (`CTM1`).** The terminal marker of a claim on the host
 Timeline holds the claim's Event ID, the terminal state (`complete`,
-`incomplete` or `failed`) and an optional code. A `complete` marker carries
-no code.
+`incomplete` or `failed`) and an optional code. The decoder refuses a code on
+a `complete` marker. Under ADR-146 (not yet implemented), the state is the
+member's state for a Fork claim and the state derived from all members for an
+Ensemble claim, and a code is present only for an erased input
+(`input-deleted`), a consent stop (`revoked` or `consent-invalid`) or a corrupt
+record (`internal-safe-failure`). Every other end, including a failure of
+section 6, leaves the code null.
 
 ## 8 What this document does not fix
 
@@ -304,8 +343,7 @@ no code.
   durations.
 - Stops decided by the worker around the member step rather than by the
   engine or the member step, for example: failures to lend the store or create
-  the Fork, a restart when the revocation epoch moved, an append conflict on
-  the first generation, the profile and plan check before the Fork is
+  the Fork, a restart when the revocation epoch moved, the profile and plan check before the Fork is
   created, the consent codes a claim ends with when consent is revoked or
   invalid, and a claim that ends `input-deleted` or as corrupt.
 - The wire spelling of each failure code. Section 6 names the codes by their
