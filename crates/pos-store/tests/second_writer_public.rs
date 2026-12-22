@@ -11,7 +11,7 @@ use pos_core::{
     AppendDedupKey, AppendDedupScope, AppendIdentity, AppendOrDuplicateOutcome, CanonicalBytes,
     CoreError, EntityId, ErasureContainmentGateV1, ErasureInventoryPersistencePortV1, Event,
     EventDraft, EventId, EventStore, Hash, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1,
-    KeyRoleV1, Kind, Seq, SeqRange, TimelineId, WallTime,
+    KeyRoleV1, Kind, Seq, SeqRange, TimelineId, TimelineMeta, WallTime,
 };
 use pos_store::sqlite::SqliteStore;
 use tempfile::TempDir;
@@ -128,6 +128,33 @@ fn the_head_and_sequence_follow_the_other_writers_events() -> TestResult {
     assert_eq!(
         writers.first.logical_head(writers.timeline)?,
         Seq::from_u64(3)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_fork_point_is_checked_against_the_head_the_other_writer_left() -> TestResult {
+    let mut writers = Writers::new()?;
+    writers
+        .second
+        .append(writers.timeline, &[draft(b"one"), draft(b"two")])?;
+    refresh(&mut writers.first)?;
+    let fork_at = |at| TimelineMeta {
+        fork_point: Some((writers.timeline, Seq::from_u64(at))),
+        ..TimelineMeta::root("fork")
+    };
+
+    assert!(matches!(
+        writers.first.create_timeline_with_meta(fork_at(3)),
+        Err(CoreError::ForkBeyondHead {
+            fork_seq: 3,
+            head: 2
+        })
+    ));
+    let fork = writers.first.create_timeline_with_meta(fork_at(1))?;
+    assert_eq!(
+        fork.meta.fork_point,
+        Some((writers.timeline, Seq::from_u64(1)))
     );
     Ok(())
 }
