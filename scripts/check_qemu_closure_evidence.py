@@ -1549,6 +1549,13 @@ def has_one_nonzero_digest(values: list[str]) -> bool:
     )
 
 
+def reconciliation_failure(evidence: Evidence, base: str) -> str:
+    """The runtime's last failed-reconciliation line, quoted, or nothing."""
+    lines = [line for line in evidence.text(f"{base}/runtime-log").splitlines()
+             if "restart reconciliation failed" in line]
+    return f"; runtime log: {lines[-1][-400:]!r}" if lines else ""
+
+
 def check_execute(evidence: Evidence, base: str, name: str) -> dict:
     """Bind the case's signed selector outcome and the manager's result to one attempt."""
     execute_case = EXECUTE_CASES[name]
@@ -1565,7 +1572,8 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
     report = evidence.text(f"{base}/execute-report").splitlines()
     if evidence.line(f"{base}/execute-status") != "0" or report[:1] != ["execute\texecuted"]:
         raise EvidenceError(f"the {name} execute exchange did not execute: {report[:1]}; stderr: "
-                            f"{evidence.text(f'{base}/execute-stderr').strip()[:400]!r}")
+                            f"{evidence.text(f'{base}/execute-stderr').strip()[:400]!r}"
+                            f"{reconciliation_failure(evidence, base)}")
     seen = execute_observations(report)
     expected_cancel = ["cancelled-and-cleaned"] if name == "cancelled" else None
     if seen.get(("cancel",)) != expected_cancel:
