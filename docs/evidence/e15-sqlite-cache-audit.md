@@ -41,7 +41,7 @@ under "Callers that wrap the adapter".
 
 Every qualified operation takes an exclusive cross-process `flock` interlock and
 keeps it for the whole operation or span
-(`crates/pos-store/src/sqlite/owner_store_binding.rs:333`, `:396`;
+(`crates/pos-store/src/sqlite/owner_store_binding.rs:333`, `crates/pos-store/src/sqlite/owner_store_binding.rs:396`;
 `crates/pos-store/src/owner_store_interlock.rs`). So the owner and the profile
 Gateway never commit inside each other's operation. What can go stale between
 them is only what a process keeps *between* operations. A plain
@@ -83,8 +83,8 @@ them is only what a process keeps *between* operations. A plain
 
 | State | Why safe |
 |---|---|
-| `QualifiedSqliteStoreV1`, `NativeOwnerV1` (`crates/pos-store/src/sqlite/owner_store_binding.rs:127`, `:136`) | Retain the connection and the file witnesses. Witnesses are rechecked under the interlock. |
-| `QualifiedHostStoreV1`, `ViewStateV1` (`crates/pos-store/src/sqlite/qualified_host_store.rs:81`, `:94`) | Open span, its kind and the last refusal. A span holds the interlock, so no commit by the other qualified writer can happen inside it. |
+| `QualifiedSqliteStoreV1`, `NativeOwnerV1` (`crates/pos-store/src/sqlite/owner_store_binding.rs:127`, `crates/pos-store/src/sqlite/owner_store_binding.rs:136`) | Retain the connection and the file witnesses. Witnesses are rechecked under the interlock. |
+| `QualifiedHostStoreV1`, `ViewStateV1` (`crates/pos-store/src/sqlite/qualified_host_store.rs:81`, `crates/pos-store/src/sqlite/qualified_host_store.rs:94`) | Open span, its kind and the last refusal. A span holds the interlock, so no commit by the other qualified writer can happen inside it. |
 | `RefusalScheduleV1` (`crates/pos-store/src/sqlite/qualified_host_store.rs:105`) | Refusal injection for tests. |
 | `SubjectKeyringV1` (`crates/pos-store/src/subject_data_consumer.rs:113`) | Unlocked roots and nonce high-water marks. The owner write reads the registry, then requires the same registry inside the append transaction; reads authorize the root digest against the registry read in their transaction, so a destroyed or rotated key is refused. The durable nonce ledger, not the high-water mark, assigns counters. |
 | `HeldRegistryV1` (`crates/pos-store/src/sqlite/owner_subject_field_read.rs:276`) | Registry copy that lives inside one guarded write transaction. |
@@ -134,7 +134,7 @@ with no gate bound refuses appends.
 
 | Claim | Test |
 |---|---|
-| Each fixed store path notices a commit made between its check and its write | `crates/pos-store/src/sqlite/tests/second_writer.rs`; `recipient_publication_is_refused_after_a_second_writers_commit` (`crates/pos-store/src/sqlite/recipient_owner.rs`) |
+| Each fixed store path notices a commit made between its check and its write | `crates/pos-store/src/sqlite/tests/second_writer.rs`; `recipient_publication_is_refused_after_a_second_writers_commit`, `recipient_export_reservation_is_refused_after_a_second_writers_commit` and `recipient_export_pre_authorization_is_refused_with_a_stale_inventory` (`crates/pos-store/src/sqlite/recipient_owner.rs`) |
 | A closed host records no fence readiness | `a_reinstall_refused_as_busy_leaves_the_host_closed_until_the_next_sender` |
 | `append_committed` reads the head under the writer lock | `append_committed_reads_the_head_under_the_writer_lock` (`crates/pos-store/src/sqlite.rs`) |
 | Head, sequence, batch append, retry identities, registry and erasure baseline across two handles | `crates/pos-store/tests/second_writer_public.rs` |
