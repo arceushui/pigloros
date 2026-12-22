@@ -475,6 +475,13 @@ fn every_segment_of_an_impact_analysis_must_be_supplied_and_is_stored() -> TestR
         )))
     );
     assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+    let extra = [segments.clone(), vec![b"not a segment".to_vec()]].concat();
+    assert_eq!(
+        governance_with(&mut publisher, &inputs, &history, &record_refs, &extra)?.err(),
+        Some(Error::HistoryRecordsMismatch),
+        "a segment no record names"
+    );
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
     let reversed = [segments[1].clone(), segments[0].clone()];
     governance_with(&mut publisher, &inputs, &history, &record_refs, &reversed)??;
     assert_eq!(

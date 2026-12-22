@@ -95,10 +95,18 @@ impl ConformanceImpactAnalysisV1 {
         mut load: impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
     ) -> Result<Vec<ConformanceAffectedReportV1>, E> {
         self.validate()?;
+        self.walk(&mut load)
+    }
+
+    /// [`Self::affected_reports`] of a record already validated.
+    fn walk<E: From<Error>>(
+        &self,
+        load: &mut impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
+    ) -> Result<Vec<ConformanceAffectedReportV1>, E> {
         crate::governance_list_items::<ConformanceImpactSegmentV1, E>(
             self.report_count,
             self.first_segment,
-            &mut load,
+            load,
         )
     }
 
@@ -113,7 +121,7 @@ impl ConformanceImpactAnalysisV1 {
         &self,
         correction: &ConformanceCorrectionV1,
         reports_naming_old_digest: &[[u8; 32]],
-        load: impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
+        mut load: impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
     ) -> Result<Vec<ConformanceAffectedReportV1>, E> {
         self.validate()?;
         correction.validate()?;
@@ -122,7 +130,7 @@ impl ConformanceImpactAnalysisV1 {
         {
             return Err(Error::CorrectionMismatch.into());
         }
-        let affected = self.affected_reports(load)?;
+        let affected = self.walk(&mut load)?;
         if reports_naming_old_digest.iter().all(|digest| {
             affected
                 .binary_search_by(|entry| entry.report_digest.cmp(digest))

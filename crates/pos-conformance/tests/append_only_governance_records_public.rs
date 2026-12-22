@@ -1428,9 +1428,31 @@ fn a_reader_checks_the_count_the_order_and_the_full_segment_rule() -> TestResult
 
     let short = conflict_segment(vec![numbered(0)], Some(tail.record_digest));
     assert_eq!(
-        walk(2, short.record_digest, &stored(&[short, tail.clone()])?)?,
+        walk(
+            2,
+            short.record_digest,
+            &stored(&[short.clone(), tail.clone()])?
+        )?,
         Err(Error::FieldOutOfBounds),
         "a short segment that is not the last"
+    );
+    assert_eq!(
+        walk(
+            2,
+            short.record_digest,
+            &stored(std::slice::from_ref(&short))?
+        )?,
+        Err(Error::FieldOutOfBounds),
+        "refused before the next segment is read"
+    );
+    assert_eq!(
+        walk(
+            4096,
+            full.record_digest,
+            &stored(std::slice::from_ref(&full))?
+        )?,
+        Err(Error::FieldOutOfBounds),
+        "a chain longer than its count"
     );
 
     for overlap in [4095, 7] {

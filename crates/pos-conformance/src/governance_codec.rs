@@ -342,7 +342,6 @@ impl<R: GovernanceListSegmentV1> GovernanceSegmentV1 for R {
     }
 
     fn check_link(&self, next: &Self) -> Result<(), ConformanceGovernanceErrorV1> {
-        governance_full_segment(self.items().len())?;
         if self.items().last().map(R::item_digest) < next.items().first().map(R::item_digest) {
             Ok(())
         } else {
@@ -400,7 +399,8 @@ pub(crate) const fn governance_list_head(
     }
 }
 
-/// The `count` items of the list whose first segment is `first_segment`.
+/// The `count` items of the list whose first segment is `first_segment`. The walk stops at
+/// the first segment that cannot belong to such a list, before reading the one it names.
 pub(crate) fn governance_list_items<R, E>(
     count: u64,
     first_segment: Option<[u8; 32]>,
@@ -410,14 +410,23 @@ where
     R: GovernanceListSegmentV1,
     E: From<ConformanceGovernanceErrorV1>,
 {
-    let items: Vec<R::Item> = first_segment.map_or_else(
-        || Ok(Vec::new()),
-        |digest| {
-            let first = governance_load_segment::<R, E>(&digest, load)?;
-            let chain = governance_segment_chain(first, load)?;
-            Ok::<_, E>(chain.into_iter().flat_map(R::into_items).collect())
-        },
-    )?;
+    let mut items = Vec::new();
+    let mut following = first_segment
+        .map(|digest| governance_load_segment::<R, E>(&digest, load))
+        .transpose()?;
+    while let Some(current) = following {
+        following = match current.linked_digest() {
+            Some(digest) => {
+                governance_full_segment(current.items().len())?;
+                if (items.len() + current.items().len()) as u64 >= count {
+                    return Err(ConformanceGovernanceErrorV1::FieldOutOfBounds.into());
+                }
+                Some(governance_linked_segment(&current, &digest, load)?)
+            }
+            None => None,
+        };
+        items.extend(current.into_items());
+    }
     if items.len() as u64 == count {
         Ok(items)
     } else {

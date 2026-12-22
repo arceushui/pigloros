@@ -337,7 +337,8 @@ pub struct GovernancePublicationV1<'a> {
     pub history: &'a [u8],
     /// The records of the last `records.len()` entries of `history`, in order.
     pub records: &'a [&'a [u8]],
-    /// The CIS1 and CCS1 segments of the CIA1 and CCF1 records in `records`, in any order.
+    /// Exactly the CIS1 and CCS1 segments of the CIA1 and CCF1 records in `records`, in any
+    /// order.
     pub segments: &'a [&'a [u8]],
     /// The trust that admits the signer of every withdrawal.
     pub trust: ConformanceTrustBundleV1<'a>,
@@ -474,7 +475,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     ///
     /// # Errors
     /// Returns the first refusal: the trust bundle, a record, segment or history rule, a
-    /// missing segment (`ObjectMissing`), impact analysis or withdrawal, an unpublished or unadmitted withdrawal, a Stable
+    /// missing segment (`ObjectMissing`), a segment no added record names, a missing
+    /// impact analysis or withdrawal, an unpublished or unadmitted withdrawal, a Stable
     /// lifecycle, or another history already at the position.
     pub fn publish_governance_v1(
         &mut self,
@@ -548,6 +550,12 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         admission: &ConformanceTrustAdmissionV1,
     ) -> Result<Vec<(StoreEntryV1, &'a [u8])>, ConformancePublicationErrorV1> {
         let segments = named_segments(added, supplied)?;
+        if !supplied
+            .iter()
+            .all(|bytes| segments.iter().any(|(_, named)| named == bytes))
+        {
+            return Err(ConformancePublicationErrorV1::HistoryRecordsMismatch);
+        }
         self.check_corrections(added, supplied)?;
         self.check_withdrawals(added, admission)?;
         Ok(segments)

@@ -959,6 +959,8 @@ fn permanent_entries_have_no_removal() -> TestResult {
             StoreRecordKindV1::History(Kind::Retention),
             record.record_digest,
         ),
+        StoreEntryV1::Record(StoreRecordKindV1::ImpactSegment, [2; 32]),
+        StoreEntryV1::Record(StoreRecordKindV1::ConflictSegment, [3; 32]),
         StoreEntryV1::History {
             profile_digest: PROFILE,
             position: 1,
