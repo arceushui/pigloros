@@ -94,6 +94,9 @@ pub trait ClaimStorePortsV1: Send {
     ) -> impl Future<Output = Result<Option<ConsentStopV1>, WriteRefusalV1>> + Send;
 
     /// Read what the store holds of member `member`.
+    ///
+    /// A committed member's last Tick is null only when it truly cannot be
+    /// proven: under the Local composition that ends the run unread.
     fn held_member(
         &mut self,
         member: u8,
@@ -160,7 +163,8 @@ pub enum HostWorkV1<'a> {
 pub enum ClaimOutcomeV1 {
     /// The claim has its terminal marker.
     Marked,
-    /// A read kept being refused; the claim has no marker.
+    /// A read kept being refused, or it succeeded and held a committed
+    /// member whose last Tick cannot be proven; the claim has no marker.
     Unread,
     /// A record write kept being refused; the claim has no marker.
     Unwritten,

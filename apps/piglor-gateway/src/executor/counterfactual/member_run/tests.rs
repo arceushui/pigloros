@@ -1131,15 +1131,7 @@ impl Chain {
         if last < 9 {
             return paused(last);
         }
-        let bytes: Vec<u8> = self
-            .ticks
-            .iter()
-            .flat_map(|tick| tick.to_le_bytes())
-            .collect();
-        SuffixOutcomeV1::Completed(CounterfactualResultV1 {
-            suffix_digest: *blake3::hash(&bytes).as_bytes(),
-            ..sealed(Some(last))
-        })
+        SuffixOutcomeV1::Completed(sealed(Some(last)))
     }
 }
 
@@ -1155,13 +1147,6 @@ async fn resume(double: &mut Double, tick: u64) -> MemberOutcomeV1 {
     let mut pauses = Pauses::default();
     let generation = held_generation();
     resume_member(double, &mut pauses, claim(), 2, &generation, tick).await
-}
-
-fn suffix_digest(outcome: &MemberOutcomeV1) -> Option<[u8; 32]> {
-    match outcome {
-        MemberOutcomeV1::Ended(result) => result.suffix_digest,
-        _ => None,
-    }
 }
 
 #[tokio::test]
@@ -1187,6 +1172,7 @@ async fn a_resume_whose_fork_check_fails_leaves_the_member_incomplete() {
     double.forks = queue([Err(ForkRefusalV1::Check(INCOMPLETE))]);
     let expected = incomplete(4, None, "counterfactual-incomplete", false);
     assert_eq!(resume(&mut double, 4).await, ended(expected));
+    assert_eq!(double.calls, ["fork"]);
 }
 
 #[tokio::test]
@@ -1195,12 +1181,6 @@ async fn a_resume_must_advance_past_the_held_tick() {
     double.suffixes = queue([Ok(paused(4))]);
     let expected = incomplete(4, None, "internal-safe-failure", false);
     assert_eq!(resume(&mut double, 4).await, ended(expected));
-}
-
-async fn uninterrupted() -> MemberOutcomeV1 {
-    let mut double = Double::happy();
-    double.chain = Some(Chain::after_admission(None));
-    run(&mut double).await.0
 }
 
 /// Stop the process after five committed Ticks and answer what they are.
@@ -1212,7 +1192,7 @@ async fn interrupted() -> Vec<u64> {
 }
 
 #[tokio::test]
-async fn a_restart_mid_suffix_ends_with_the_uninterrupted_suffix_digest() {
+async fn a_resume_after_a_stop_mid_suffix_completes_without_recommitting_ticks() {
     let ticks = interrupted().await;
     assert_eq!(ticks, [1, 2, 3, 4, 5]);
     let mut double = Double::happy();
@@ -1220,8 +1200,19 @@ async fn a_restart_mid_suffix_ends_with_the_uninterrupted_suffix_digest() {
         ticks,
         dies_at: None,
     });
-    let resumed = resume(&mut double, 5).await;
-    let whole = uninterrupted().await;
-    assert!(suffix_digest(&whole).is_some());
-    assert_eq!(suffix_digest(&resumed), suffix_digest(&whole));
+    assert_eq!(resume(&mut double, 5).await, ended(complete()));
+    assert_eq!(
+        double.calls,
+        [
+            "fork",
+            "receipt:1",
+            "suffix",
+            "suffix",
+            "suffix",
+            "suffix",
+            "verify"
+        ]
+    );
+    let committed = double.chain.map(|chain| chain.ticks);
+    assert_eq!(committed, Some((1..=9).collect()));
 }
