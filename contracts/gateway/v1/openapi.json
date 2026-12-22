@@ -10964,6 +10964,7 @@
           "model_keys",
           "differences",
           "count",
+          "excluded",
           "min",
           "max",
           "sum",
@@ -11038,6 +11039,26 @@
             "minimum": 0,
             "maximum": 16
           },
+          "excluded": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "out_of_range",
+              "entity_absent"
+            ],
+            "properties": {
+              "out_of_range": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 16
+              },
+              "entity_absent": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 16
+              }
+            }
+          },
           "min": {
             "type": [
               "integer",
@@ -11109,7 +11130,7 @@
             ]
           }
         },
-        "description": "The per-replicate differences of a condition from the control in one partition, with the same statistics. A pair is `strict` only when both members are, and is formed only when both values are available.",
+        "description": "The per-replicate differences of a condition from the control in one partition, with the same statistics. A pair is `strict` only when both members are, and is formed only when both values are available. `excluded` counts the pairs whose two members are both `complete` and either has no value: each counts once, with the treatment member's reason, otherwise the control's. A pair with a member that is not `complete` is not counted.",
         "if": {
           "properties": {
             "count": {

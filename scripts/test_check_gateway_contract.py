@@ -818,6 +818,14 @@ class CheckGatewayContractTest(unittest.TestCase):
     def test_fork_and_ensemble_freeze_with_their_members(self) -> None:
         checker.check_freeze_members(contract(document=activated(*FORK_FAMILY)))
 
+    def test_the_freeze_requires_the_measure_and_result_members(self) -> None:
+        for row in (
+            ("EnsembleMeasure", (), ("state_schema_id", "entity_id", "field"), ()),
+            ("EnsembleResult", (), ("measures", "measures_outcome"), ()),
+        ):
+            with self.subTest(schema=row[0]):
+                self.assertIn(row, checker.FREEZE_MEMBERS)
+
     def test_a_freeze_without_a_counterfactual_member_is_refused(self) -> None:
         for name, path, required, optional in checker.FREEZE_MEMBERS:
             for member in required + optional:
@@ -959,6 +967,18 @@ class CheckGatewayContractTest(unittest.TestCase):
     def test_an_example_result_integer_is_json_safe(self) -> None:
         self.assertEqual(checker.unsafe_integers({"a": [checker.MAX_SAFE_INTEGER, True]}), [])
         self.assertEqual(len(checker.unsafe_integers({"a": [-checker.MAX_SAFE_INTEGER - 1]})), 1)
+
+    def test_an_unsafe_result_integer_refuses_its_example(self) -> None:
+        name = "draft-ensemble-result-measures"
+        changed = example(name)
+        measured = changed["response"]["body"]["conditions"][0]["measures"][0]
+        measured["distributions"][0]["sum"] = checker.MAX_SAFE_INTEGER + 1
+        self.assert_example_refused(name, changed, "is not a JSON-safe integer")
+
+    def test_a_paired_block_counts_its_excluded_pairs(self) -> None:
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        del body["conditions"][1]["measures"][0]["paired_differences"][0]["excluded"]
+        self.assertTrue(self.result_errors(body))
 
     def test_people_withheld_follows_people_after_cut(self) -> None:
         body = example("draft-ensemble-result")["response"]["body"]

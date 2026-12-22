@@ -158,6 +158,10 @@
                     }
                   ],
                   "count": 1,
+                  "excluded": {
+                    "out_of_range": 1,
+                    "entity_absent": 0
+                  },
                   "min": 700000,
                   "max": 700000,
                   "sum": 700000,
@@ -179,6 +183,10 @@
                     }
                   ],
                   "count": 1,
+                  "excluded": {
+                    "out_of_range": 0,
+                    "entity_absent": 0
+                  },
                   "min": 500000,
                   "max": 500000,
                   "sum": 500000,
