@@ -395,7 +395,14 @@ fn every_field_of_the_wrong_type_is_refused() -> TestResult {
             vec![digest, Value::Array(vec![Value::Bytes(vec![0; 31])])],
         ),
         (7, vec![Value::Null, Value::Array(vec![Value::Null])]),
-        (8, vec![Value::Bytes(Vec::new())]),
+        (
+            8,
+            vec![
+                Value::Bytes(Vec::new()),
+                Value::Array(vec![Value::Null]),
+                Value::Array(vec![Value::Bytes(vec![0; 31])]),
+            ],
+        ),
         (9, vec![Value::Text(String::new())]),
         (10, vec![Value::Bool(true)]),
         (11, vec![Value::Integer(0.into())]),
@@ -539,6 +546,15 @@ fn a_key_cannot_be_a_root_of_two_roles() -> TestResult {
         decoded(&encode(&Value::Array(wire))?),
         Err(PolicyError::RootRoleConflict)
     );
+    for other in [6, 7] {
+        let mut wire = fields(&with(|_| {})?)?;
+        wire[8] = wire[other].clone();
+        assert_eq!(
+            decoded(&encode(&Value::Array(wire))?),
+            Err(PolicyError::RootRoleConflict),
+            "field {other}"
+        );
+    }
     for shared in [EVALUATOR, REPORTER] {
         let mut policy = base()?;
         policy.history_signing_roots = vec![public(shared)];
@@ -1059,6 +1075,10 @@ fn every_error_names_its_reason() {
             "operator signature does not verify",
         ),
         (
+            AdmissionError::OperatorKeyRoot.to_string(),
+            "lists the operator key as a root",
+        ),
+        (
             AdmissionError::Snapshot(TrustPolicySnapshotContractErrorV1::FieldOutOfBounds)
                 .to_string(),
             "TPS1 snapshot is invalid",
@@ -1237,6 +1257,66 @@ fn a_bound_tps1_past_offline_valid_through_makes_the_admission_stale() -> TestRe
             admit(&trust, ConformanceTrustRoleV1::ReportSigning, REPORTER),
             expected,
             "{tps1_valid_through} at {now}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_operator_key_is_not_a_root_of_any_role() -> TestResult {
+    let lists: [fn(&mut ConformanceTrustPolicyV1); 3] = [
+        |p| p.evaluator_release_roots = vec![operator_key()],
+        |p| p.report_signing_roots = vec![operator_key()],
+        |p| p.history_signing_roots = vec![operator_key()],
+    ];
+    for edit in lists {
+        let policy = with(edit)?;
+        assert_eq!(load(&[&policy], NOW)?, Err(AdmissionError::OperatorKeyRoot));
+        // An older record of the chain is refused too.
+        let clean = base()?;
+        let current = successor(&policy, 2, |p| {
+            p.evaluator_release_roots = clean.evaluator_release_roots;
+            p.report_signing_roots = clean.report_signing_roots;
+            p.history_signing_roots = clean.history_signing_roots;
+        })?;
+        assert_eq!(
+            load(&[&policy, &current], NOW)?,
+            Err(AdmissionError::OperatorKeyRoot)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn history_roots_exactly_at_the_limit_are_valid() -> TestResult {
+    let at_limit = with(|policy| {
+        policy.history_signing_roots = roots(MAX_CONFORMANCE_TRUST_ROOTS_V1);
+    })?;
+    assert_eq!(
+        decoded(&at_limit)?.history_signing_roots,
+        roots(MAX_CONFORMANCE_TRUST_ROOTS_V1)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_revoked_history_key_is_refused_by_the_ctp1_and_the_tps1() -> TestResult {
+    let by_policy = load(
+        &[&with(|policy| {
+            policy.revoked_key_ids = vec![key_id(HISTORIAN)];
+        })?],
+        NOW,
+    )??;
+    let by_snapshot =
+        with_tps1_revocations(vec![conformance_revoked_key_id_v1(&key_id(HISTORIAN))])??;
+    for trust in [by_policy, by_snapshot] {
+        assert_eq!(
+            admit(&trust, ConformanceTrustRoleV1::HistorySigning, HISTORIAN),
+            Err(ConformanceKeyRefusalV1::Revoked)
+        );
+        assert_eq!(
+            admit(&trust, ConformanceTrustRoleV1::ReportSigning, REPORTER),
+            Ok(public(REPORTER))
         );
     }
     Ok(())

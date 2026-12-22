@@ -154,6 +154,16 @@ fn each_key_is_admitted_for_its_own_role_only() -> TestResult {
         ),
         (
             ConformanceTrustRoleV1::HistorySigning,
+            release,
+            ConformanceKeyRefusalV1::RoleMismatch,
+        ),
+        (
+            ConformanceTrustRoleV1::EvaluatorRelease,
+            history,
+            ConformanceKeyRefusalV1::RoleMismatch,
+        ),
+        (
+            ConformanceTrustRoleV1::HistorySigning,
             report,
             ConformanceKeyRefusalV1::RoleMismatch,
         ),

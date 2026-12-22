@@ -88,6 +88,9 @@ pub enum ConformanceTrustAdmissionErrorV1 {
     /// A CTP1 operator signature does not verify under the pinned operator key.
     #[error("a CTP1 operator signature does not verify")]
     OperatorSignature,
+    /// A CTP1 record lists the pinned operator key as a root.
+    #[error("a CTP1 record lists the operator key as a root")]
+    OperatorKeyRoot,
     /// The TPS1 snapshot is not a valid canonical record.
     #[error("the TPS1 snapshot is invalid: {0}")]
     Snapshot(TrustPolicySnapshotContractErrorV1),
@@ -121,6 +124,12 @@ pub fn conformance_revoked_key_id_v1(key_id: &[u8; 32]) -> String {
         crate::hex_digest(key_id)
     )
 }
+
+const ROLES: [ConformanceTrustRoleV1; 3] = [
+    ConformanceTrustRoleV1::EvaluatorRelease,
+    ConformanceTrustRoleV1::ReportSigning,
+    ConformanceTrustRoleV1::HistorySigning,
+];
 
 /// The CTP1 implementation of [`ConformanceTrustAdmissionPortV1`].
 ///
@@ -176,10 +185,17 @@ impl ConformanceTrustAdmissionV1 {
                 ConformanceTrustPolicyV1::from_canonical_cbor(bytes)
                     .map_err(ConformanceTrustAdmissionErrorV1::Policy)
                     .and_then(|policy| {
-                        if policy.has_operator_signature(&operator_key) {
-                            Ok((policy, *blake3::hash(bytes).as_bytes()))
-                        } else {
+                        if !policy.has_operator_signature(&operator_key) {
                             Err(ConformanceTrustAdmissionErrorV1::OperatorSignature)
+                        } else if ROLES.into_iter().any(|role| {
+                            policy
+                                .roots(role)
+                                .binary_search(operator_public_key)
+                                .is_ok()
+                        }) {
+                            Err(ConformanceTrustAdmissionErrorV1::OperatorKeyRoot)
+                        } else {
+                            Ok((policy, *blake3::hash(bytes).as_bytes()))
                         }
                     })
             })
@@ -276,12 +292,7 @@ impl ConformanceTrustAdmissionPortV1 for ConformanceTrustAdmissionV1 {
                 .find(|key| key_id_v1(key) == *key_id)
         };
         root(role).ok_or_else(|| {
-            let any_role = [
-                ConformanceTrustRoleV1::EvaluatorRelease,
-                ConformanceTrustRoleV1::ReportSigning,
-                ConformanceTrustRoleV1::HistorySigning,
-            ];
-            if any_role.into_iter().any(|other| root(other).is_some()) {
+            if ROLES.into_iter().any(|other| root(other).is_some()) {
                 ConformanceKeyRefusalV1::RoleMismatch
             } else {
                 ConformanceKeyRefusalV1::UnknownRoot

@@ -609,6 +609,14 @@ fn key_admission_refusals_and_an_unknown_key_id_are_closed() -> TestResult {
             })?,
         ),
         (
+            // The signer is a history-signing root used for a report.
+            ConformanceKeyRefusalV1::RoleMismatch,
+            trust_with(|policy| {
+                policy.report_signing_roots = Vec::new();
+                policy.history_signing_roots = vec![signer_key];
+            })?,
+        ),
+        (
             ConformanceKeyRefusalV1::Revoked,
             trust_with(|policy| {
                 policy.revoked_key_ids = vec![key_id_v1(&signer().verifying_key())];
