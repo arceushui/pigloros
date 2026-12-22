@@ -1296,7 +1296,9 @@ mod tests {
         assert!(load_recipient_export_catalog(&fixture.store.conn, export_id)?.is_none());
         RECIPIENT_RANDOM_OVERRIDE.with(|bytes| *bytes.borrow_mut() = Some(export_id.to_vec()));
         assert!(matches!(
-            fixture.store.reserve_recipient_export_id(&fixture.owner),
+            fixture
+                .store
+                .reserve_recipient_export_id(&fixture.authority, &fixture.owner),
             Err(RecipientExportPublicationErrorV1::IdentifierCollision)
         ));
         Ok(())

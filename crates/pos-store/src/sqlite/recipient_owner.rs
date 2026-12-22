@@ -1118,28 +1118,18 @@ impl SqliteStore {
             })
     }
 
-    /// No lease exists in this build, so there is no generation to fence.
+    /// No lease exists in this build, so a leased authority cannot be fenced
+    /// and is refused.
     #[cfg(not(any(test, feature = "test-support")))]
-    const fn require_export_consent_fence(
-        &self,
-        _authority: &ConsentAuthority,
-    ) -> Result<(), RecipientExportPublicationErrorV1> {
-        Ok(())
-    }
-
-    /// Fence a leased authority before the publication writes anything.
-    fn require_export_consent_before_writes(
+    fn require_export_consent_fence(
         &self,
         authority: &ConsentAuthority,
     ) -> Result<(), RecipientExportPublicationErrorV1> {
-        if authority.origin().generation().is_none() {
-            return Ok(());
-        }
-        self.conn
-            .execute_batch(immediate_begin_sql())
-            .map_err(storage_error)?;
-        let fenced = self.require_export_consent_fence(authority);
-        finish_recipient_export_transaction(&self.conn, fenced)
+        authority.origin().generation().map_or(Ok(()), |_| {
+            Err(RecipientExportPublicationErrorV1::Store(
+                CoreError::ConsentAuthority(pos_core::ConsentAuthorityErrorV1::LeaseFenced),
+            ))
+        })
     }
 
     fn publish_recipient_export_under_fences(
@@ -1151,9 +1141,8 @@ impl SqliteStore {
     ) -> Result<PublishedRecipientExportV1, RecipientExportPublicationErrorV1> {
         #[cfg(feature = "test-support")]
         pause_recipient_export_publication_after_fences(request.timeline_id)?;
-        self.require_export_consent_before_writes(authority)?;
-        self.recover_recipient_exports_under_writer(owner)?;
-        let export_id = self.reserve_recipient_export_id(owner)?;
+        self.recover_recipient_exports_under_writer(Some(authority), owner)?;
+        let export_id = self.reserve_recipient_export_id(authority, owner)?;
         self.conn
             .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
@@ -1365,12 +1354,14 @@ impl SqliteStore {
 
     fn reserve_recipient_export_id(
         &self,
+        authority: &ConsentAuthority,
         owner: &RecipientKeyOwnerV1,
     ) -> Result<[u8; 16], RecipientExportPublicationErrorV1> {
         self.conn
             .execute_batch(immediate_begin_sql())
             .map_err(storage_error)?;
         let result = (|| -> Result<[u8; 16], RecipientExportPublicationErrorV1> {
+            self.require_export_consent_fence(authority)?;
             validate_owner_directory(owner)?;
             ensure_recipient_custody_tables(&self.conn)?;
             claim_recipient_custody_directory(&self.conn, owner)?;
@@ -1400,8 +1391,11 @@ impl SqliteStore {
         finish_recipient_export_transaction(&self.conn, result)
     }
 
+    /// `authority` is the publication's, and is absent for a recovery that
+    /// no consent authority asked for.
     fn recover_recipient_exports_under_writer(
         &self,
+        authority: Option<&ConsentAuthority>,
         owner: &RecipientKeyOwnerV1,
     ) -> Result<(), RecipientExportPublicationErrorV1> {
         self.conn
@@ -1409,6 +1403,7 @@ impl SqliteStore {
             .map_err(storage_error)?;
         let result =
             (|| -> Result<RecipientExportRecoveryProgressV1, RecipientExportPublicationErrorV1> {
+                authority.map_or(Ok(()), |held| self.require_export_consent_fence(held))?;
                 validate_owner_directory(owner)?;
                 ensure_recipient_custody_tables(&self.conn)?;
                 claim_recipient_custody_directory(&self.conn, owner)?;
@@ -1482,7 +1477,7 @@ impl SqliteStore {
         owner: &RecipientKeyOwnerV1,
     ) -> Result<(), RecipientExportPublicationErrorV1> {
         let previous_synchronous = ensure_recipient_export_durability(&self.conn)?;
-        let result = self.recover_recipient_exports_under_writer(owner);
+        let result = self.recover_recipient_exports_under_writer(None, owner);
         finish_recipient_export_durability(&self.conn, previous_synchronous, result)
     }
 
@@ -4554,6 +4549,58 @@ mod tests {
         assert!(is_lease_fenced(&publish_of(&mut fixture)));
 
         assert_eq!(write_marks(&fixture.store.conn)?, before);
+        assert!(fixture.authority.require_serving().is_err());
+        Ok(())
+    }
+
+    /// A leased fixture with one reservation left behind by an interrupted
+    /// publication.
+    fn interrupted_publication_fixture() -> RecipientTestResult<RecipientPublicationFixture> {
+        let mut fixture = leased_publication_fixture(1)?;
+        publish_of(&mut fixture)?;
+        fixture
+            .store
+            .reserve_recipient_export_id(&fixture.authority, &fixture.owner)?;
+        Ok(fixture)
+    }
+
+    fn pending_exports(connection: &rusqlite::Connection) -> rusqlite::Result<i64> {
+        connection.query_row(
+            "SELECT COUNT(*) FROM recipient_export_pending_v1",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    #[test]
+    fn a_generation_superseded_before_recovery_removes_nothing() -> RecipientTestResult {
+        let mut fixture = interrupted_publication_fixture()?;
+        // The next lease commits before this process recovers.
+        fixture
+            .store
+            .conn
+            .execute_batch("UPDATE gateway_consent_lease SET generation = 2")?;
+
+        assert!(is_lease_fenced(&publish_of(&mut fixture)));
+
+        assert_eq!(pending_exports(&fixture.store.conn)?, 1);
+        assert!(fixture.authority.require_serving().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_generation_superseded_before_the_reservation_reserves_nothing() -> RecipientTestResult {
+        let mut fixture = interrupted_publication_fixture()?;
+        // The next lease commits between the recovery and the reservation.
+        fixture.store.conn.execute_batch(
+            "CREATE TEMP TRIGGER supersede AFTER DELETE ON recipient_export_pending_v1
+             BEGIN UPDATE gateway_consent_lease SET generation = 2; END",
+        )?;
+
+        assert!(is_lease_fenced(&publish_of(&mut fixture)));
+
+        assert_eq!(pending_exports(&fixture.store.conn)?, 0);
+        assert!(fixture.authority.require_serving().is_err());
         Ok(())
     }
 
@@ -4576,6 +4623,7 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(published, 1);
+        assert!(fixture.authority.require_serving().is_err());
         Ok(())
     }
 
@@ -5578,98 +5626,9 @@ mod tests {
     fn recipient_export_reservation_maps_begin_and_directory_failures() -> RecipientTestResult {
         let fixture = recipient_publication_fixture()?;
         set_begin_failure(true);
-        let begin_result = fixture.store.reserve_recipient_export_id(&fixture.owner);
-        set_begin_failure(false);
-        assert!(begin_result.is_err());
-
-        let fixture = recipient_publication_fixture()?;
-        std::fs::set_permissions(
-            &fixture.owner.directory,
-            std::fs::Permissions::from_mode(0o755),
-        )?;
-        let directory_result = fixture.store.reserve_recipient_export_id(&fixture.owner);
-        std::fs::set_permissions(
-            &fixture.owner.directory,
-            std::fs::Permissions::from_mode(0o700),
-        )?;
-        assert!(directory_result.is_err());
-
-        let mut fixture = recipient_publication_fixture()?;
-        fixture
-            .store
-            .conn
-            .execute_batch("DROP TABLE recipient_key_inventory_v1")?;
-        deny_recipient_export_sql_action(
-            &mut fixture.store.conn,
-            RecipientExportSqlAction::CreateTable("recipient_key_inventory_v1"),
-        )?;
-        let custody_result = fixture.store.reserve_recipient_export_id(&fixture.owner);
-        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
-        assert!(custody_result.is_err());
-
-        let mut fixture = recipient_publication_fixture()?;
-        deny_recipient_export_sql_action(
-            &mut fixture.store.conn,
-            RecipientExportSqlAction::Read("recipient_custody_directory_claims_v1"),
-        )?;
-        let claim_result = fixture.store.reserve_recipient_export_id(&fixture.owner);
-        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
-        assert!(claim_result.is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn recipient_export_reservation_maps_catalog_and_pending_failures() -> RecipientTestResult {
-        let mut fixture = recipient_publication_fixture()?;
-        ensure_recipient_export_catalog(&fixture.store.conn)?;
-        fixture
-            .store
-            .conn
-            .execute_batch("DROP TABLE recipient_export_catalog_v1")?;
-        deny_recipient_export_sql_action(
-            &mut fixture.store.conn,
-            RecipientExportSqlAction::CreateTable("recipient_export_catalog_v1"),
-        )?;
-        let catalog_setup_result = fixture.store.reserve_recipient_export_id(&fixture.owner);
-        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
-        assert!(catalog_setup_result.is_err());
-
-        let mut fixture = recipient_publication_fixture()?;
-        deny_recipient_export_sql_action(
-            &mut fixture.store.conn,
-            RecipientExportSqlAction::Read("recipient_export_catalog_v1"),
-        )?;
-        let catalog_result = fixture.store.reserve_recipient_export_id(&fixture.owner);
-        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
-        assert!(catalog_result.is_err());
-
-        let mut fixture = recipient_publication_fixture()?;
-        deny_recipient_export_sql_action(
-            &mut fixture.store.conn,
-            RecipientExportSqlAction::Read("recipient_export_pending_v1"),
-        )?;
-        let pending_result = fixture.store.reserve_recipient_export_id(&fixture.owner);
-        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
-        assert!(pending_result.is_err());
-
-        let mut fixture = recipient_publication_fixture()?;
-        deny_recipient_export_sql_action(
-            &mut fixture.store.conn,
-            RecipientExportSqlAction::Insert("recipient_export_pending_v1"),
-        )?;
-        let insert_result = fixture.store.reserve_recipient_export_id(&fixture.owner);
-        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
-        assert!(insert_result.is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn recipient_export_recovery_maps_preflight_and_object_failures() -> RecipientTestResult {
-        let fixture = recipient_publication_fixture()?;
-        set_begin_failure(true);
         let begin_result = fixture
             .store
-            .recover_recipient_exports_under_writer(&fixture.owner);
+            .reserve_recipient_export_id(&fixture.authority, &fixture.owner);
         set_begin_failure(false);
         assert!(begin_result.is_err());
 
@@ -5680,7 +5639,7 @@ mod tests {
         )?;
         let directory_result = fixture
             .store
-            .recover_recipient_exports_under_writer(&fixture.owner);
+            .reserve_recipient_export_id(&fixture.authority, &fixture.owner);
         std::fs::set_permissions(
             &fixture.owner.directory,
             std::fs::Permissions::from_mode(0o700),
@@ -5698,7 +5657,112 @@ mod tests {
         )?;
         let custody_result = fixture
             .store
-            .recover_recipient_exports_under_writer(&fixture.owner);
+            .reserve_recipient_export_id(&fixture.authority, &fixture.owner);
+        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
+        assert!(custody_result.is_err());
+
+        let mut fixture = recipient_publication_fixture()?;
+        deny_recipient_export_sql_action(
+            &mut fixture.store.conn,
+            RecipientExportSqlAction::Read("recipient_custody_directory_claims_v1"),
+        )?;
+        let claim_result = fixture
+            .store
+            .reserve_recipient_export_id(&fixture.authority, &fixture.owner);
+        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
+        assert!(claim_result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn recipient_export_reservation_maps_catalog_and_pending_failures() -> RecipientTestResult {
+        let mut fixture = recipient_publication_fixture()?;
+        ensure_recipient_export_catalog(&fixture.store.conn)?;
+        fixture
+            .store
+            .conn
+            .execute_batch("DROP TABLE recipient_export_catalog_v1")?;
+        deny_recipient_export_sql_action(
+            &mut fixture.store.conn,
+            RecipientExportSqlAction::CreateTable("recipient_export_catalog_v1"),
+        )?;
+        let catalog_setup_result = fixture
+            .store
+            .reserve_recipient_export_id(&fixture.authority, &fixture.owner);
+        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
+        assert!(catalog_setup_result.is_err());
+
+        let mut fixture = recipient_publication_fixture()?;
+        deny_recipient_export_sql_action(
+            &mut fixture.store.conn,
+            RecipientExportSqlAction::Read("recipient_export_catalog_v1"),
+        )?;
+        let catalog_result = fixture
+            .store
+            .reserve_recipient_export_id(&fixture.authority, &fixture.owner);
+        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
+        assert!(catalog_result.is_err());
+
+        let mut fixture = recipient_publication_fixture()?;
+        deny_recipient_export_sql_action(
+            &mut fixture.store.conn,
+            RecipientExportSqlAction::Read("recipient_export_pending_v1"),
+        )?;
+        let pending_result = fixture
+            .store
+            .reserve_recipient_export_id(&fixture.authority, &fixture.owner);
+        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
+        assert!(pending_result.is_err());
+
+        let mut fixture = recipient_publication_fixture()?;
+        deny_recipient_export_sql_action(
+            &mut fixture.store.conn,
+            RecipientExportSqlAction::Insert("recipient_export_pending_v1"),
+        )?;
+        let insert_result = fixture
+            .store
+            .reserve_recipient_export_id(&fixture.authority, &fixture.owner);
+        clear_recipient_export_authorizer(&mut fixture.store.conn)?;
+        assert!(insert_result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn recipient_export_recovery_maps_preflight_and_object_failures() -> RecipientTestResult {
+        let fixture = recipient_publication_fixture()?;
+        set_begin_failure(true);
+        let begin_result = fixture
+            .store
+            .recover_recipient_exports_under_writer(None, &fixture.owner);
+        set_begin_failure(false);
+        assert!(begin_result.is_err());
+
+        let fixture = recipient_publication_fixture()?;
+        std::fs::set_permissions(
+            &fixture.owner.directory,
+            std::fs::Permissions::from_mode(0o755),
+        )?;
+        let directory_result = fixture
+            .store
+            .recover_recipient_exports_under_writer(None, &fixture.owner);
+        std::fs::set_permissions(
+            &fixture.owner.directory,
+            std::fs::Permissions::from_mode(0o700),
+        )?;
+        assert!(directory_result.is_err());
+
+        let mut fixture = recipient_publication_fixture()?;
+        fixture
+            .store
+            .conn
+            .execute_batch("DROP TABLE recipient_key_inventory_v1")?;
+        deny_recipient_export_sql_action(
+            &mut fixture.store.conn,
+            RecipientExportSqlAction::CreateTable("recipient_key_inventory_v1"),
+        )?;
+        let custody_result = fixture
+            .store
+            .recover_recipient_exports_under_writer(None, &fixture.owner);
         clear_recipient_export_authorizer(&mut fixture.store.conn)?;
         assert!(custody_result.is_err());
 
@@ -5714,7 +5778,7 @@ mod tests {
         )?;
         let catalog_result = fixture
             .store
-            .recover_recipient_exports_under_writer(&fixture.owner);
+            .recover_recipient_exports_under_writer(None, &fixture.owner);
         clear_recipient_export_authorizer(&mut fixture.store.conn)?;
         assert!(catalog_result.is_err());
 
@@ -5724,7 +5788,7 @@ mod tests {
         set_stat_failure(true);
         let object_result = fixture
             .store
-            .recover_recipient_exports_under_writer(&fixture.owner);
+            .recover_recipient_exports_under_writer(None, &fixture.owner);
         set_stat_failure(false);
         assert!(object_result.is_err());
         Ok(())
