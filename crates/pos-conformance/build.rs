@@ -734,42 +734,61 @@ fn expected_source_paths(
 }
 
 #[cfg(target_os = "linux")]
-fn inventoried_sources(
+fn check_source_file_count(file_count: usize) -> Result<(), io::Error> {
+    if file_count > MAX_SOURCE_FILE_COUNT {
+        return Err(invalid_data(format!(
+            "SHA-256 source inventory exceeds the {MAX_SOURCE_FILE_COUNT}-file limit: {file_count} files"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_inventoried_source(
+    root: &CatalogRoot,
+    relative: &str,
+) -> Result<(OwnedFd, u64), io::Error> {
+    let opened = open_fixture_relative(root, relative, "SHA-256 inventoried source", false)?;
+    let declared_size = fixture_file_size(&opened, relative, "SHA-256 inventoried source")?;
+    Ok((opened, declared_size))
+}
+
+#[cfg(target_os = "linux")]
+fn bounded_source_total(total_size: u64, declared_size: u64) -> Result<u64, io::Error> {
+    let next_total_size = total_size
+        .checked_add(declared_size)
+        .ok_or_else(|| invalid_data("SHA-256 inventoried source size total overflowed"))?;
+    if next_total_size > MAX_SOURCE_TOTAL_SIZE {
+        return Err(invalid_data(format!(
+            "SHA-256 inventoried sources exceed the {MAX_SOURCE_TOTAL_SIZE}-byte cumulative limit"
+        )));
+    }
+    Ok(next_total_size)
+}
+
+#[cfg(target_os = "linux")]
+fn check_declared_source_sizes(
+    root: &CatalogRoot,
+    entries: &BTreeMap<String, [u8; 32]>,
+) -> Result<(), io::Error> {
+    let mut declared_total_size = 0_u64;
+    for relative in entries.keys() {
+        let (_opened, declared_size) = open_inventoried_source(root, relative)?;
+        declared_total_size = bounded_source_total(declared_total_size, declared_size)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_inventoried_sources(
     root: &CatalogRoot,
     entries: &BTreeMap<String, [u8; 32]>,
 ) -> Result<BTreeMap<String, Vec<u8>>, io::Error> {
-    if entries.len() > MAX_SOURCE_FILE_COUNT {
-        return Err(invalid_data(format!(
-            "SHA-256 source inventory exceeds the {MAX_SOURCE_FILE_COUNT}-file limit: {} files",
-            entries.len()
-        )));
-    }
-    let mut declared_total_size = 0_u64;
-    for relative in entries.keys() {
-        let opened = open_fixture_relative(root, relative, "SHA-256 inventoried source", false)?;
-        let declared_size = fixture_file_size(&opened, relative, "SHA-256 inventoried source")?;
-        declared_total_size = declared_total_size
-            .checked_add(declared_size)
-            .ok_or_else(|| invalid_data("SHA-256 inventoried source size total overflowed"))?;
-        if declared_total_size > MAX_SOURCE_TOTAL_SIZE {
-            return Err(invalid_data(format!(
-                "SHA-256 inventoried sources exceed the {MAX_SOURCE_TOTAL_SIZE}-byte cumulative limit"
-            )));
-        }
-    }
     let mut retained_total_size = 0_u64;
     let mut sources = BTreeMap::new();
     for relative in entries.keys() {
-        let opened = open_fixture_relative(root, relative, "SHA-256 inventoried source", false)?;
-        let declared_size = fixture_file_size(&opened, relative, "SHA-256 inventoried source")?;
-        let next_total_size = retained_total_size
-            .checked_add(declared_size)
-            .ok_or_else(|| invalid_data("SHA-256 inventoried source size total overflowed"))?;
-        if next_total_size > MAX_SOURCE_TOTAL_SIZE {
-            return Err(invalid_data(format!(
-                "SHA-256 inventoried sources exceed the {MAX_SOURCE_TOTAL_SIZE}-byte cumulative limit"
-            )));
-        }
+        let (opened, declared_size) = open_inventoried_source(root, relative)?;
+        let next_total_size = bounded_source_total(retained_total_size, declared_size)?;
         let bytes = read_opened_fixture(
             opened,
             declared_size,
@@ -780,6 +799,16 @@ fn inventoried_sources(
         sources.insert(relative.clone(), bytes);
     }
     Ok(sources)
+}
+
+#[cfg(target_os = "linux")]
+fn inventoried_sources(
+    root: &CatalogRoot,
+    entries: &BTreeMap<String, [u8; 32]>,
+) -> Result<BTreeMap<String, Vec<u8>>, io::Error> {
+    check_source_file_count(entries.len())?;
+    check_declared_source_sizes(root, entries)?;
+    read_inventoried_sources(root, entries)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1468,22 +1497,46 @@ fn profile_paths(
 }
 
 #[cfg(target_os = "linux")]
-fn profile_manifests(root: &CatalogRoot) -> Result<Vec<String>, Box<dyn Error>> {
+fn profile_root_unreadable(error: rustix::io::Errno) -> io::Error {
+    invalid_data(format!("profile root cannot be read: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+fn profile_root_entries(root: &CatalogRoot) -> Result<Dir, io::Error> {
     let profiles_directory = open_fixture_relative(root, "profiles", "profile root", true)?;
+    Dir::read_from(&profiles_directory).map_err(profile_root_unreadable)
+}
+
+#[cfg(target_os = "linux")]
+fn profile_entry_name(entry: &rustix_fs::DirEntry) -> Result<Option<&str>, io::Error> {
+    let entry_name = std::str::from_utf8(entry.file_name().to_bytes())
+        .map_err(|_| invalid_data("profile directory name must be UTF-8"))?;
+    Ok((entry_name != "." && entry_name != "..").then_some(entry_name))
+}
+
+#[cfg(target_os = "linux")]
+fn profile_directory_manifest(root: &CatalogRoot, entry_name: &str) -> Result<String, io::Error> {
+    let directory = format!("profiles/{entry_name}");
+    let _opened_directory = open_fixture_relative(root, &directory, "profile directory", true)?;
+    Ok(format!("{directory}/profile.json"))
+}
+
+#[cfg(target_os = "linux")]
+fn profile_manifest_entry(
+    root: &CatalogRoot,
+    entry: Result<rustix_fs::DirEntry, rustix::io::Errno>,
+) -> Result<Option<String>, io::Error> {
+    let entry = entry.map_err(profile_root_unreadable)?;
+    profile_entry_name(&entry)?
+        .map(|entry_name| profile_directory_manifest(root, entry_name))
+        .transpose()
+}
+
+#[cfg(target_os = "linux")]
+fn profile_manifests(root: &CatalogRoot) -> Result<Vec<String>, Box<dyn Error>> {
     let mut profile_manifests = Vec::new();
-    for entry in Dir::read_from(&profiles_directory)
-        .map_err(|error| invalid_data(format!("profile root cannot be read: {error}")))?
-    {
-        let entry =
-            entry.map_err(|error| invalid_data(format!("profile root cannot be read: {error}")))?;
-        let entry_name = std::str::from_utf8(entry.file_name().to_bytes())
-            .map_err(|_| invalid_data("profile directory name must be UTF-8"))?;
-        if entry_name == "." || entry_name == ".." {
-            continue;
-        }
-        let directory = format!("profiles/{entry_name}");
-        let _opened_directory = open_fixture_relative(root, &directory, "profile directory", true)?;
-        profile_manifests.push(format!("{directory}/profile.json"));
+    for entry in profile_root_entries(root)? {
+        profile_manifests.extend(profile_manifest_entry(root, entry)?);
     }
     Ok(profile_manifests)
 }
