@@ -236,7 +236,10 @@ fn a_leased_composition_commits_l5_and_retires_both_locks() -> TestResult {
 
 #[test]
 fn a_leased_composition_increments_the_stored_generation() -> TestResult {
-    let fixture = fixture(true, "INSERT INTO gateway_consent_lease VALUES (1, 1, 4)")?;
+    let fixture = fixture(
+        true,
+        "INSERT INTO gateway_consent_lease VALUES (1, 2, 4, zeroblob(16))",
+    )?;
     let composed = fixture.leased()?.open(fixture.context())?;
     assert_eq!(
         composed.generation.map(ConsentLeaseGenerationV1::get),
@@ -418,7 +421,8 @@ fn another_constructor_refusal_releases_both_locks() -> TestResult {
     Ok(())
 }
 
-const EXHAUSTED: &str = "INSERT INTO gateway_consent_lease VALUES (1, 1, 9223372036854775807)";
+const EXHAUSTED: &str =
+    "INSERT INTO gateway_consent_lease VALUES (1, 2, 9223372036854775807, zeroblob(16))";
 
 #[test]
 fn a_refused_l5_closes_the_store_and_releases_both_locks() -> TestResult {
