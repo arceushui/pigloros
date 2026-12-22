@@ -10,7 +10,7 @@ publish.workspace = true
 # Enables explicitly named containment fixtures for downstream test targets,
 # and `mint_owner_consent_permit` with its randomness source.
 # This feature is intentionally off in production dependency graphs.
-test-support = ["dep:getrandom"]
+test-support = ["dep:getrandom", "pos-consent-lease-generation/test-support"]
 # Mints `CounterfactualAdapterSealV1`, which builds ADR-064 counterfactual
 # commit evidence. Only `pos-store` (the Memory and SQLite adapters) may enable
 # it outside dev-dependencies; scripts/check_counterfactual_adapter_seal.py
@@ -33,6 +33,8 @@ fixture-instant = []
 authority-trust-root = []
 
 [dependencies]
+# The type only: the constructor is called by `pos-store` alone.
+pos-consent-lease-generation = { path = "../pos-consent-lease-generation" }
 blake3 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -45,6 +47,9 @@ zeroize = { workspace = true }
 getrandom = { workspace = true, optional = true }
 
 [dev-dependencies]
+pos-consent-lease-generation = { path = "../pos-consent-lease-generation", features = [
+  "test-support",
+] }
 getrandom = { workspace = true }
 proptest = { workspace = true }
 sha2 = { workspace = true }

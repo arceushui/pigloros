@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/pos-core",
+  "crates/pos-consent-lease-generation",
   "crates/pos-crypto",
   "crates/pos-store",
   "crates/pos-state",

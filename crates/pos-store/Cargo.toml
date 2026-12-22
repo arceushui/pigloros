@@ -22,6 +22,7 @@ test-support = ["sqlite", "pos-core/test-support"]
 # composition root installs it with a `&'static` seal (#1374), and
 # scripts/check_authority_trust_root_seal.py refuses this crate enabling the
 # feature outside `[dev-dependencies]`.
+pos-consent-lease-generation = { path = "../pos-consent-lease-generation" }
 pos-core = { path = "../pos-core", features = ["counterfactual-adapter"] }
 pos-crypto = { path = "../pos-crypto" }
 ciborium = { workspace = true }
