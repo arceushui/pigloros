@@ -91,10 +91,14 @@ Tick, so the suffix stays explicitly incomplete. The failure is reported as a
 | `DriverDeclarationRejected` | `PluginFailure` |
 | `FrontierBindingMismatch` (a steps-form Tick records an Intervention no declared node consumes) | `PluginFailure` |
 
-**Stale mode binding.** A later-Tick append that the store refuses because
-its mode binding is stale is not a Tick failure. The call seals no `CFR1`,
-commits nothing of that Tick, and the member step answers `StaleStop`
-(section 6).
+**Stale mode binding.** A later-Tick append that the store refuses with
+`ModeBindingStale` is not a Tick failure: the call returns the call error
+`Store(ModeBindingStale)`, seals no `CFR1` and commits nothing of that Tick,
+and the member step answers `StaleStop` (section 6). Every other store error
+the append returns, whatever its cause (for example `ForkNotFound` or an
+erasure fence refusal), is the Tick failure `AtomicCommitFailed`, with a
+sealed `Failed` result, and the member step answers `Retry`, then
+`InputDeletedIfErased`.
 
 The failing coordinate is the first uncommitted Tick at scheduler position
 `0`, without an artifact digest, except for `DependencyGraphIncomplete`, which
@@ -247,7 +251,7 @@ landed (`Store(StorageFailure)`) with `Restart`, then
 | `InvalidationConflict` | `Terminal`, the conflict's answer |
 | `Store` | as the store error above |
 | `TickOutcomeUnknown` | `Retry`, then `TemporarilyUnavailable` (retryable) |
-| a stale mode binding on a later-Tick append | `StaleStop` |
+| `Store(ModeBindingStale)`, including from a later-Tick append | `StaleStop` |
 | any other suffix error | `Terminal(InternalSafeFailure)` |
 
 **Tick failures of a sealed `Failed` result.**
