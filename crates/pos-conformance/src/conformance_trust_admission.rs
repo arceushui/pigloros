@@ -27,18 +27,20 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 
 /// The purpose a conformance key is admitted for. CTP1 keeps a separate root list per role.
+///
+/// A variant's value is the position of its root list in [`ConformanceTrustRoleV1::ALL`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum ConformanceTrustRoleV1 {
     /// Signs conformance evaluator releases (`KeyRoleV1::ConformanceEvaluatorSigning`).
-    EvaluatorRelease,
+    EvaluatorRelease = 0,
     /// Signs conformance-report attestations (`KeyRoleV1::ConformanceReportSigning`).
-    ReportSigning,
+    ReportSigning = 1,
     /// Signs publication-history checkpoints (`KeyRoleV1::ConformanceHistorySigning`).
-    HistorySigning,
+    HistorySigning = 2,
     /// Signs trap-reproduction attestations.
-    TrapReproduction,
+    TrapReproduction = 3,
     /// Signs non-interference evidence.
-    NonInterferenceEvidence,
+    NonInterferenceEvidence = 4,
 }
 
 impl ConformanceTrustRoleV1 {
@@ -51,6 +53,14 @@ impl ConformanceTrustRoleV1 {
         Self::NonInterferenceEvidence,
     ];
 }
+
+const _: () = {
+    let mut index = 0;
+    while index < ConformanceTrustRoleV1::ALL.len() {
+        assert!(ConformanceTrustRoleV1::ALL[index] as usize == index);
+        index += 1;
+    }
+};
 
 /// What one entry of a CTP1 revocation set revokes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
