@@ -1072,8 +1072,9 @@ fn a_chain_that_cannot_be_authenticated_or_bound_is_not_loaded() -> TestResult {
         Err(AdmissionError::Policy(PolicyError::InvalidEncoding))
     );
     assert_eq!(load(&[], NOW)?, Err(AdmissionError::EmptyChain));
+    let junk = with(|p| p.trust_policy_snapshot_digest = *blake3::hash(b"not TPS1").as_bytes())?;
     assert_eq!(
-        load_with(&[&policy], b"not TPS1", pinned(&policy)?, NOW),
+        load_with(&[&junk], b"not TPS1", pinned(&junk)?, NOW),
         Err(AdmissionError::Snapshot(
             TrustPolicySnapshotContractErrorV1::InvalidEncoding
         ))

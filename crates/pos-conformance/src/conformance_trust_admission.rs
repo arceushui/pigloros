@@ -369,7 +369,7 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
     ///
     /// Hosts pin the same deployment-operator key as for TPS1. A TPS1 snapshot is matched by the
     /// BLAKE3 digest of its exact bytes, which a CTP1 names, and then decoded structurally; its
-    /// own signature stays with the ADR-058 preflight. A snapshot no policy binds is ignored.
+    /// own signature is checked by the preflight. A snapshot no policy binds is ignored.
     /// From the current one the admission inherits the revoked key ids and artifact digests and
     /// the `offline_valid_through` bound (an unreadable bound is stale). Nothing is fetched: Air-Gapped hosts pass the bundled
     /// files.

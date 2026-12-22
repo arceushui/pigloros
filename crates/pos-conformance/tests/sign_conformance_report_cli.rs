@@ -2280,6 +2280,26 @@ fn a_later_trust_policy_that_readers_would_refuse_is_not_signed() -> TestResult 
         refused(&run(&arguments)?, 1, stderr);
     }
 
+    let absent = files.file("absent.tps1");
+    let result = run(&following(&files, "out", "first.tps1", "absent.tps1"))?;
+    assert_eq!(result.code, Some(1));
+    assert!(
+        result
+            .stderr
+            .starts_with(&format!("refused: cannot read {absent}")),
+        "{}",
+        result.stderr
+    );
+    // A record that binds bytes which are not a TPS1.
+    let digest = *blake3::hash(b"not TPS1").as_bytes();
+    let binds_junk = policy_bytes(|policy| policy.trust_policy_snapshot_digest = digest)?;
+    fs::write(files.sandbox.path("previous.ctp1"), binds_junk)?;
+    refused(
+        &run(&following(&files, "out", "first.tps1", "junk.tps1"))?,
+        1,
+        "refused: invalid TPS1 trust-policy snapshot encoding\n",
+    );
+
     let previous = files.file("previous.ctp1");
     let first = files.file("first.tps1");
     for (flags, stderr) in [
