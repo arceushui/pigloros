@@ -826,14 +826,18 @@ def children(value: object) -> list | None:
     return value if isinstance(value, list) else None
 
 
-def unsafe_integers(value: object) -> list[str]:
-    """Integers of a body that JSON does not hold exactly."""
-    nested = children(value)
-    if nested is not None:
-        return [error for item in nested for error in unsafe_integers(item)]
+def unsafe_integer(value: object) -> list[str]:
     if type(value) is int and abs(value) > MAX_SAFE_INTEGER:
         return [f"{value} is not a JSON-safe integer"]
     return []
+
+
+def unsafe_integers(value: object) -> list[str]:
+    """Integers of a body that JSON does not hold exactly."""
+    nested = children(value)
+    if nested is None:
+        return unsafe_integer(value)
+    return [error for item in nested for error in unsafe_integers(item)]
 
 
 def result_errors(example: dict) -> list[str]:
