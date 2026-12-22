@@ -55,12 +55,12 @@ const COMMUNITY_VERSION_2: u64 = 2;
 /// The immutable version 1 profile manifest and its pinned SHA-256.
 const MANIFEST: &[u8] =
     include_bytes!("../../../../fixtures/conformance/pipeline/community/v1/manifest.json");
-const MANIFEST_SHA256: &str = "b907f1b9134d141697095581a50f7be3d0cc1ddb0782adc7dd3f492aa6c6f2a1";
+const MANIFEST_SHA256: &str = "3c43f142a434b75645940a3a6fec77a7b686890c2958f30966f4e553ef0b3876";
 
 /// The immutable version 2 profile manifest and its pinned SHA-256.
 const MANIFEST_V2: &[u8] =
     include_bytes!("../../../../fixtures/conformance/pipeline/community/v2/manifest.json");
-const MANIFEST_V2_SHA256: &str = "728e4cca3fa909bdd0f8472e218a8ff1bf2ee966059dd0bc38e58928737f61c8";
+const MANIFEST_V2_SHA256: &str = "52b0313b699a546985d53283727a0142299029194f65609f1ab784f5ae144448";
 
 /// Every runner of profile version 1, by case identifier.
 const RUNNERS: [(&str, Runner); 15] = [

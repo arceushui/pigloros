@@ -2,7 +2,7 @@
 //!
 //! The entry's primary and its one declared candidate are real signed releases of the Rust
 //! guest, composed through the supervisor's restart composer and declared through the runtime
-//! `declare`. A `ComponentTrap` reported as `Unverified` does not activate a candidate. A
+//! `declare`. A `ComponentTrap` host error does not activate a candidate. A
 //! revoked primary refuses the pass at its gate; the boundary then commits the activation,
 //! swaps the registry entry and host member, and the next pass commits the candidate's Event.
 //! Returning to the revoked primary is refused at the trust gate. Each step

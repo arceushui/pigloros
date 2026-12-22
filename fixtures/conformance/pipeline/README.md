@@ -214,13 +214,13 @@ Air-Gapped results are compared only for pass-running cases, including `PCF-CPH-
 transaction of `pos-plugin-supervisor` on the real worker. The entry's primary
 and its candidate are signed releases of the Rust guest, composed through the
 restart composer and declared through the runtime `declare` with the trap and
-revocation codes. A trap the host reports `Unverified` activates nothing until
-FU-7. A revoked primary refuses the pass at its gate (code 4); the boundary
-commits one activation and one ledger row, swaps the registry entry and the
-host member, and the next pass commits the candidate's Event. An owner return
-to the revoked primary is refused at the trust gate (`ReleaseNotCurrent`). The
-case runs in Local and Air-Gapped mode on both stores and records whether the
-Air-Gapped observations equal the Local ones. Other cases cover codes 1 and 3,
+revocation codes. A trap the host reports activates nothing. A revoked primary
+refuses the pass at its gate (code 4); the boundary commits one activation and
+one ledger row, swaps the registry entry and the host member, and the next pass
+commits the candidate's Event. An owner return to the revoked primary is
+refused at the trust gate (`ReleaseNotCurrent`). The case runs in Local and
+Air-Gapped mode on both stores and records whether the Air-Gapped observations
+equal the Local ones. Other cases cover codes 1 and 3,
 the chain, owner actions, manual mode, port refusals and pre-commit refusals in
 `crates/pos-plugin-supervisor/tests/composition_fallback_public.rs`.
 

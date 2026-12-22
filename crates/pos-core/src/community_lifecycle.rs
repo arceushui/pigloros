@@ -150,7 +150,7 @@ pub use guest_error::{
 };
 pub use host_error::{
     AtomicCommitFailureV1, BundleContentReasonV1, CommunityPluginHostErrorV1, ComponentTrapClassV1,
-    HostFailureClassV1, RevocationBasisV1, TrapReproductionV1, TrustDenialBasisV1,
+    HostFailureClassV1, RevocationBasisV1, TrustDenialBasisV1, COMPONENT_TRAP_REPRODUCED_CAUSE_V1,
 };
 pub use initialization::{
     CommunityInitializationProducerInputV1, CommunityInitializationProducerV1,
