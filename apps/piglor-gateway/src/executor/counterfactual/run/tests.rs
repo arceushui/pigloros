@@ -1374,6 +1374,10 @@ fn suffix_errors_map_to_their_dispositions() {
             Suffix::Store(CounterfactualStoreErrorV1::StorageFailure),
             retry(TEMPORARILY_UNAVAILABLE),
         ),
+        (
+            Suffix::Store(CounterfactualStoreErrorV1::ModeBindingStale),
+            StepFailureV1::StaleStop,
+        ),
         (Suffix::TickOutcomeUnknown, retry(TEMPORARILY_UNAVAILABLE)),
         (
             Suffix::Plan(CounterfactualPlanContractErrorV1::FieldOutOfBounds),
