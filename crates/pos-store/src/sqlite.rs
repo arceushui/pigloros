@@ -5092,7 +5092,6 @@ impl GeographicAdmissionStore for SqliteStore {
         let Ok(tx) = self.begin_immediate_transaction() else {
             return Ok(GeographicAdmissionOutcome::Unavailable);
         };
-        self.validate_erasure_inventory_data_version()?;
         let Some(fence) =
             Self::geo_cell_fence_in_transaction(&tx, request.timeline(), request.entity())?
         else {
@@ -5109,6 +5108,7 @@ impl GeographicAdmissionStore for SqliteStore {
         if !consent_record.matches_draft(request.fence().draft()) {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
+        self.validate_erasure_inventory_data_version()?;
         tx.execute(
             "DELETE FROM geographic_cell_admission_dedup WHERE expires_at <= ?1",
             params![i64::try_from(admitted_at.as_micros()).unwrap_or(i64::MAX)],
@@ -5373,13 +5373,13 @@ impl GeoLocationAdmissionStore for SqliteStore {
         let tx = self
             .begin_immediate_transaction()
             .map_err(|error| CoreError::Storage(error.to_string()))?;
-        self.validate_erasure_inventory_data_version()?;
         if !Self::geographic_fence_permits_in_transaction(&tx, &request)? {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
         if !Self::geographic_admission_integrity_is_intact(&tx, request.timeline())? {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
+        self.validate_erasure_inventory_data_version()?;
 
         if let Some(outcome) = Self::geographic_dedup_outcome(&tx, &request, admitted_at)? {
             return match tx.commit() {
@@ -7078,10 +7078,7 @@ impl EventStore for SqliteStore {
             let tx = store
                 .begin_immediate_transaction()
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
-            let visible = store
-                .validate_erasure_inventory_data_version()
-                .and_then(|()| store.ensure_admin_visibility(id));
-            visible.and_then(|()| {
+            store.ensure_admin_visibility(id).and_then(|()| {
                 let id_str = id.to_string();
                 Self::ensure_timeline_deletable(&tx, id)?;
                 tx.execute(
@@ -7155,6 +7152,7 @@ impl EventStore for SqliteStore {
                     if deleted == 0 {
                         return Err(CoreError::TimelineNotFound(id));
                     }
+                    store.validate_erasure_inventory_data_version()?;
                     tx.commit().map_err(|e| CoreError::Storage(e.to_string()))
                 })
             })
