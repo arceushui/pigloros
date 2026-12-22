@@ -4,9 +4,11 @@ This runbook covers the operator steps for the two-process owner store profile a
 records that activation needs. It describes the checked-in source. It does not activate
 anything.
 
-**Status: not activated.** Every command in sections 3 to 7 exists only on Linux in a build
-with the `test-support` Cargo feature, until the activation change (Redmine #1619) removes
-that gate. `test-support` builds are not deployable
+**Status: not activated.** Until the activation change (Redmine #1619) removes the gate,
+`install-owner-store`, `serve --owner-store` and `piglor-owner` on Linux exist only in a
+build with the `test-support` Cargo feature. The other Gateway commands used here (`serve`
+without `--owner-store` and `provision-local-principal`) do not need it. `test-support`
+builds are not deployable
 (`scripts/check_test_support_features.py`). Use them only with a throwaway test store.
 
 `piglor-gateway serve --owner-store` is added by pull request #2203. Sections that use it
@@ -31,7 +33,8 @@ cargo build --locked -p piglor-owner --features test-support
 
 Without the feature:
 
-- `piglor-owner` refuses with `PlatformUnsupported` on Linux.
+- `piglor-owner` on Linux prints `Error: Unavailable(PlatformUnsupported)` and exits
+  nonzero.
 - `piglor-gateway install-owner-store` is not a command. It prints the usage text **and
   exits 0**. Check for the success line in section 5, not only the exit status.
 - `piglor-gateway serve --owner-store` refuses with
@@ -146,9 +149,10 @@ command for an installed store yet (section 10), so leave the table out for this
 ### 5.3 Create the subject's one Timeline
 
 The owner commands need the subject to own **exactly one** root Timeline. Start the same
-`serve` command as in 5.1, then in a second shell:
+`serve` command as in 5.1, then in a second shell, which needs the subject again:
 
 ```bash
+export SUBJECT=01JC0GATEWAYQ0CA1ACT0R0000
 curl -sS -X POST http://127.0.0.1:8080/v1/timelines \
   -H "x-piglor-actor-entity: $SUBJECT" \
   -H 'content-type: application/json' \
@@ -160,8 +164,9 @@ Run it once. A second root for the same subject makes every owner command refuse
 
 ### 5.4 Install the owner store
 
-Stop every process that uses the store first. The installer takes the store's mode lock
-exclusively.
+Stop every process that uses the store first. The installer takes the sibling mode lock
+(`<sqlite-path>.gateway-mode.lock`) exclusively. `serve --owner-store` and `piglor-owner`
+do not take that lock, so the installer does not detect them.
 
 ```bash
 head -c 32 /dev/urandom > "$TEST/signer/pigloros.gateway-revocation-signer"
@@ -175,7 +180,8 @@ Gateway loads its signer.
 
 The installer checks the preconditions, registers the Gateway signer (identity
 `piglor-gateway`, role `TimelineIntegritySigning`, epoch 1 on a new registry), then creates
-the coordination directory. From then on an ordinary open of the store is refused. If it
+the coordination directory. From then on an ordinary open of the store is refused, so
+`migrate-mode` and the other commands that open a store that way no longer work on it. If it
 fails after the registration, rerun it with the same seed.
 
 ## 6. Serve the installed store
@@ -192,10 +198,19 @@ The path must be absolute. `--owner-store` cannot be combined with
 `--require-local-fork-authority`, `--require-local-erasure` or `--owntracks-owner-key`. The
 profile Gateway installs no World catalogue or world bodies.
 
-Startup order: check the credential directory, lock and lease the store, load the signer of
-the registry's active epoch, recover the erasure host, check the execution mode, load the
-Local Principal, then recover any interrupted consent revocation. The first refusal ends
-the startup with a nonzero exit.
+Startup order:
+
+1. Parse the arguments and check that `$CREDENTIALS_DIRECTORY` names the unit path.
+2. Check the execution-mode predicates (listeners, network grants, `LEDGER_SOURCE`, and for
+   Air-Gapped the network namespace).
+3. Load the Prediction Ledger.
+4. Check the credential directory's contents, then lock and lease the store.
+5. Load the signer of the registry's active epoch and recover the erasure host.
+6. Check that the host's fence rows are reconciled, then the store's execution-mode binding,
+   then load the Local Principal.
+7. Start the profile Gateway and recover any interrupted consent revocation.
+
+The first refusal ends the startup with a nonzero exit.
 
 Stop it with Ctrl-C (`SIGINT`), which drains the Gateway and closes the store.
 
@@ -213,7 +228,7 @@ piglor-owner <command> <subject-id> <sqlite-path> [<field-tag>]
 | `enroll` | none | none | enrollment |
 | `write-field` | plaintext on standard input (not a terminal) | none | unlock |
 | `read-field` | none | plaintext on standard output (not a terminal) | unlock |
-| `grant-consent` | policy document on standard input | none | unlock, once per grant |
+| `grant-consent` | policy document on standard input (not a terminal) | none | unlock, once per grant |
 | `rotate` | subject ID typed on the terminal | none | enrollment of a new epoch |
 | `destroy` | subject ID typed on the terminal | none | none |
 
@@ -265,14 +280,20 @@ git rev-parse HEAD                                 # record the commit
 echo "enroll exit=$?"
 
 printf '\xa1\x61a\x82\xf9\x38\x00\xf9\x3c\x00' > "$TEST/weights.cbor"
+# write-field: 1 PIN or UV entry, 1 touch
 "$OWNER" write-field "$SUBJECT" "$DB" persona.preference_weights < "$TEST/weights.cbor"
-echo "write exit=$?"                               # 1 entry, 1 touch
+echo "write exit=$?"
 
+# read-field: 1 PIN or UV entry, 1 touch
 "$OWNER" read-field "$SUBJECT" "$DB" persona.preference_weights > "$TEST/weights.out"
-echo "read exit=$?"                                # 1 entry, 1 touch
+echo "read exit=$?"
 
 cmp "$TEST/weights.cbor" "$TEST/weights.out" && echo "round trip: equal"
 ```
+
+A key with built-in user verification is asked for it first. A rejected verification is
+retried while the key reports retries left; when it is blocked or exhausted the command
+falls back to the PIN.
 
 The proof passes when all three commands exit 0 and `cmp` reports equal files. A second
 `read-field` after unplugging and reinserting the key also checks that the unlock does not
@@ -310,7 +331,7 @@ Result:       PASS / FAIL
 | `Usage: piglor-gateway install-owner-store <sqlite-path>` | Pass exactly one path |
 | `credential unavailable` / `credential invalid` | `CREDENTIALS_DIRECTORY` is unset, missing or fails the checks in section 4 |
 | `the Gateway signer credential is not a 32-byte seed` | Supply exactly 32 bytes |
-| `store execution-mode lock is unavailable` | Another process holds the store. Stop it and rerun |
+| `store execution-mode lock is unavailable` | A `serve` without `--owner-store`, an offline writer or `migrate-mode` holds the sibling lock, or the lock file cannot be opened. Stop it and rerun |
 | `storage error: protected store installation unavailable` | A file or directory precondition in section 3 failed, the file is not a WAL SQLite database, or a `-journal` file exists. Nothing is replaced; correct it and rerun. An entry left without owner permission bits must be removed by hand |
 | `key identity is already registered with different material` (or another key registry text) | The registry, before installation, holds a different signer. Use the original seed |
 
@@ -321,14 +342,17 @@ Result:       PASS / FAIL
 | `--owner-store requires an SQLite path` and the other parse refusals | Fix the arguments |
 | `systemd credentials require CREDENTIALS_DIRECTORY` / `credential directory does not match its systemd unit` | Use the path in section 4 |
 | `the owner store path must be an absolute file path` | Give an absolute path |
-| `credential unavailable` / `credential invalid` | Check the directory holds only the signer, with the modes in section 4 |
-| `protected store mode lock unavailable` | `migrate-mode` or the installer holds the store, or the store is not installed |
+| `credential unavailable` / `credential invalid` | The credential directory: it must pass section 4 and hold only the signer |
+| `the revocation signer credential is unavailable or invalid` | The signer file itself: it must be a regular file, mode `0400`, owned by the effective user, at most 32 bytes |
+| `a composed listener is outside the execution mode's ingress`, `a network-bearing feature requires its --network-grant`, `the execution mode accepts no --network-grant`, `LEDGER_SOURCE must be a local filesystem path`, `air-gapped-no-route refused the Air-Gapped mode: ...` | Execution-mode predicates, checked before the store. See the Gateway README |
+| `protected store mode lock unavailable` | The lock inside the coordination directory is missing or unsafe (the store is not installed) or cannot be taken. The sibling lock of `migrate-mode` and the installer is a different lock |
 | `gateway consent lease held` | Another Gateway serves this store. Run one |
 | `gateway consent lease unavailable` / `protected owner store unavailable` | The store is not installed, or a section 3 precondition fails |
 | `protected owner store mode binding refused` | The store was never bound. Recreate the test store and run 5.1 first |
 | `the owner store has no active Gateway revocation signer` | The registry holds none. Register it with the installer before installation; an installed store has no command for this |
 | `the revocation signing seed is not 32 bytes`, `signing key does not match the registered identity` and other key registry texts | Use the registered seed |
-| `store is bound to another execution mode; run migrate-mode` | Pass the bound `--profile`, or stop everything and run `migrate-mode` |
+| `the erasure host is not ready with reconciled fence rows` | Host recovery did not reconcile the erasure fence rows. Keep the store and report it |
+| `store is bound to another execution mode; run migrate-mode` | Pass the bound `--profile`. `migrate-mode` cannot open an installed store (section 10), despite the text |
 | `the owner store records no local principal` | Provisioning (5.2) was not done before installation |
 | `consent revocation recovery failed: ...` | An interrupted revocation could not be completed. Keep the store and report it |
 
@@ -339,12 +363,16 @@ Result:       PASS / FAIL
 | Text | Meaning and recovery |
 | --- | --- |
 | `store unavailable` | Not installed, locked, or not the qualified store |
-| `owner interface unavailable` | Encryptor lock, state directory or startup checks failed. Check section 3; only one owner command runs at a time |
+| `process hardening failed` | The process could not be made non-dumpable with core dumps off |
+| `erasure fence unreadable` | The store's erasure fence table cannot be read (at startup, or for the subject's Timeline in `destroy`). Keep the store and report it |
+| `owner interface unavailable` | Encryptor lock, state directory, signing key file, unbound store or startup checks failed. Check section 3; only one owner command runs at a time |
+| `owner signing identity refused` | `owner-signing-key.v1` in the state directory is missing while the store has a registered identity, or does not match it. Restore the original state directory |
+| `registry refused` | `write-field`, `grant-consent` or `read-field` before `enroll`; `write-field` or `grant-consent` after `destroy`; or the key registry or key store cannot be read or refused the operation |
 | `state directory unavailable` | Set an absolute `XDG_STATE_HOME` or `HOME` |
 | `subject unavailable` | The subject does not own exactly one root Timeline, or the consent Timeline is missing |
 | `authenticator unavailable` | No terminal, not exactly one FIDO device, or no access to its hidraw node |
-| `ceremony failed` | Wrong or blocked PIN, timeout, missing touch, unplugged key, or an unsupported key. A blocked PIN needs the key to be reset or power-cycled; nothing retries automatically |
-| `already enrolled` / `not enrolled` | Enroll once; rotate only an enrolled subject |
+| `ceremony failed` | Wrong or blocked PIN, timeout, missing touch, unplugged key, or an unsupported key. A blocked PIN needs the key to be reset or power-cycled. A wrong PIN is not retried; only a rejected built-in verification is (section 8) |
+| `already enrolled` / `not enrolled` | Enroll once. `rotate` and `destroy` need an enrolled subject |
 | `destruction pending, retry later` | Run the command again later |
 | `destruction failed` / `destruction pending under another authorization` | Keep the store and report it |
 | `invalid input document`, `invalid field tag`, `standard input is a terminal`, `standard output is a terminal`, `input too large` | Fix the input or redirection |
@@ -369,3 +397,7 @@ These are not specified or not implemented. Do not work around them on a real st
 7. **Consent quarantine** after startup is reported only as HTTP `503`; restart the Gateway.
    No operator surface reports the cause.
 8. **Uninstall and backup/restore** of an installed store have no documented procedure.
+9. **Mode migration of an installed store.** `migrate-mode` opens the store the ordinary
+   way, which an installed store refuses
+   (`store execution-mode binding failed: gateway mode binding is unavailable`), although
+   the serve refusal for a wrong `--profile` says to run it.
