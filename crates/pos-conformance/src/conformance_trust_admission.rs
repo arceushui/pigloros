@@ -350,16 +350,7 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         let current = policies
             .pop()
             .ok_or(ConformanceTrustAdmissionErrorV1::EmptyChain)?;
-        if current.0.trust_policy_snapshot_digest != *blake3::hash(trust_policy_snapshot).as_bytes()
-        {
-            return Err(ConformanceTrustAdmissionErrorV1::SnapshotBinding);
-        }
-        if outlives(
-            &current.0.offline_valid_through,
-            &snapshot.offline_valid_through,
-        ) {
-            return Err(ConformanceTrustAdmissionErrorV1::PolicyOutlivesSnapshot);
-        }
+        check_snapshot(&current.0, trust_policy_snapshot, &snapshot)?;
         let standing = standing_at(
             rolled_back,
             [
@@ -670,6 +661,24 @@ fn rolls_back(
         }
     }
     Ok(rolled_back)
+}
+
+/// Refuse a current policy that does not bind these snapshot bytes, or that outlives them.
+fn check_snapshot(
+    policy: &ConformanceTrustPolicyV1,
+    bytes: &[u8],
+    snapshot: &TrustPolicySnapshotV1,
+) -> Result<(), ConformanceTrustAdmissionErrorV1> {
+    if policy.trust_policy_snapshot_digest != *blake3::hash(bytes).as_bytes() {
+        Err(ConformanceTrustAdmissionErrorV1::SnapshotBinding)
+    } else if outlives(
+        &policy.offline_valid_through,
+        &snapshot.offline_valid_through,
+    ) {
+        Err(ConformanceTrustAdmissionErrorV1::PolicyOutlivesSnapshot)
+    } else {
+        Ok(())
+    }
 }
 
 /// Whether a policy valid through `policy` outlives a snapshot valid through `snapshot`. An
