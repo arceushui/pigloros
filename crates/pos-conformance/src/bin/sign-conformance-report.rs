@@ -378,12 +378,12 @@ fn publish(out: &Path, bytes: &[u8], nodes: &[(PathBuf, Vec<u8>)]) -> Result<(),
             out.display()
         )));
     }
-    let temporary = stage_file(out, bytes)?;
+    let (temporary, staged) = stage_file(out, bytes)?;
     let mut created = Vec::new();
     let result = nodes
         .iter()
         .try_for_each(|(path, node)| create_file(path, node).map(|()| created.push(path)))
-        .and_then(|()| link_file(&temporary, out));
+        .and_then(|()| link_file(&temporary, staged, out));
     drop(std::fs::remove_file(&temporary));
     if result.is_err() {
         for path in created {
@@ -647,8 +647,8 @@ impl Flags {
 
 /// Write `bytes` to the new file `path`, never replacing a file.
 fn create_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let temporary = stage_file(path, bytes)?;
-    let result = link_file(&temporary, path);
+    let (temporary, staged) = stage_file(path, bytes)?;
+    let result = link_file(&temporary, staged, path);
     drop(std::fs::remove_file(&temporary));
     result
 }
@@ -658,7 +658,9 @@ fn write_failure(path: &Path, error: &std::io::Error) -> Failure {
 }
 
 /// Write and sync `bytes` in a new temporary file beside `path`.
-fn stage_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, Failure> {
+///
+/// Returns that file, which the caller removes, and whether the bytes reached it.
+fn stage_file(path: &Path, bytes: &[u8]) -> Result<(PathBuf, std::io::Result<()>), Failure> {
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -669,17 +671,15 @@ fn stage_file(path: &Path, bytes: &[u8]) -> Result<PathBuf, Failure> {
         .create_new(true)
         .open(&temporary)
         .map_err(|error| write_failure(path, &error))?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
-    if let Err(error) = result {
-        drop(std::fs::remove_file(&temporary));
-        return Err(write_failure(path, &error));
-    }
-    Ok(temporary)
+    let staged = file.write_all(bytes).and_then(|()| file.sync_all());
+    Ok((temporary, staged))
 }
 
-/// Link the staged file into place, never replacing a file.
-fn link_file(temporary: &Path, path: &Path) -> Result<(), Failure> {
-    std::fs::hard_link(temporary, path).map_err(|error| write_failure(path, &error))
+/// Link a staged file into place, never replacing a file.
+fn link_file(temporary: &Path, staged: std::io::Result<()>, path: &Path) -> Result<(), Failure> {
+    staged
+        .and_then(|()| std::fs::hard_link(temporary, path))
+        .map_err(|error| write_failure(path, &error))
 }
 
 /// The seed of a key file: 64 lowercase hex digits and an optional final line feed.
