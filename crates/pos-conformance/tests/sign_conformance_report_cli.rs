@@ -1948,7 +1948,12 @@ fn an_operator_key_change_needs_the_previous_operator_key() -> TestResult {
     let snapshot = TrustPolicySnapshotV1::from_canonical_cbor(&files.written("second.tps1")?)?;
     let operator = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
     snapshot.verify_operator_signature_v1(&operator, "deployment-operator")?;
+    assert_eq!(snapshot.trust_roots.len(), 1);
     assert_eq!(snapshot.trust_roots[0].public_key, operator);
+    assert_eq!(
+        snapshot.previous_snapshot_digest,
+        Some(*blake3::hash(&files.written("first.tps1")?).as_bytes())
+    );
     Ok(())
 }
 
@@ -1972,7 +1977,7 @@ fn a_previous_record_with_other_roots_or_no_consistent_predecessor_is_refused() 
     let unlinked_later = resigned(&files, "first.tps1", "unlinked.tps1", |snapshot| {
         snapshot.epoch = 2;
     })?;
-    let roots = "refused: the previous record has other trust roots than its operator key\n";
+    let roots = "refused: the previous record does not have the operator root alone\n";
     let link = "refused: the epoch of the previous record and its predecessor disagree\n";
     for (previous, stderr) in [
         (extra, roots),
