@@ -237,12 +237,14 @@ fn the_commitment_is_keyed_by_the_salt() -> TestResult {
     let coordinate = Coordinate::new(coordinate_input())?;
     let mut preimage = b"PiglorOS.TrapCoordinateCommitment.v1\0".to_vec();
     preimage.extend(coordinate_bytes()?);
-    let expected = blake3::keyed_hash(&[9; 32], &preimage);
-    let commitment = trap_coordinate_commitment_v1(&coordinate, &[9; 32]);
+    let salt: [u8; 32] = blake3::hash(b"commitment salt").into();
+    let other: [u8; 32] = blake3::hash(b"another salt").into();
+    let expected = blake3::keyed_hash(&salt, &preimage);
+    let commitment = trap_coordinate_commitment_v1(&coordinate, &salt);
     assert_eq!(commitment, Hash::from_bytes(*expected.as_bytes()));
     assert_ne!(
         commitment,
-        trap_coordinate_commitment_v1(&coordinate, &[8; 32])
+        trap_coordinate_commitment_v1(&coordinate, &other)
     );
     Ok(())
 }
@@ -311,7 +313,7 @@ fn miss_and_sub_reason_codes_are_stable() {
 fn pin_input() -> PinInput {
     PinInput {
         publication_store_id: "owner/store-1._a".to_owned(),
-        store_nonce: [4; 32],
+        store_nonce: blake3::hash(b"store nonce").into(),
         sequence: 7,
         checkpoint_digest: hash(5),
         checkpoint_issued_at: "2026-12-22T23:59:59Z".to_owned(),
@@ -321,7 +323,7 @@ fn pin_input() -> PinInput {
 fn high_water_input() -> HighWaterInput {
     HighWaterInput {
         publication_store_id: "owner".to_owned(),
-        store_nonce: [4; 32],
+        store_nonce: blake3::hash(b"store nonce").into(),
         sequence: 8,
         checkpoint_digest: hash(6),
     }
