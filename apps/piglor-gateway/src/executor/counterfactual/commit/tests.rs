@@ -50,18 +50,22 @@ fn host() -> ErasureExecutionHostV1 {
     host_over(StoreConfig::Memory)
 }
 
+type During = Box<dyn Fn(&mut ErasureExecutionHostV1)>;
+
 struct Inputs {
     answer: Result<AdmittedInputsV1, CommitErrorV1>,
     calls: u32,
+    during: During,
 }
 
 impl CommitInputsV1 for Inputs {
     fn admit(
         &mut self,
-        _host: &mut ErasureExecutionHostV1,
+        host: &mut ErasureExecutionHostV1,
         _request: &CommitRequestV1,
     ) -> Result<AdmittedInputsV1, CommitErrorV1> {
         self.calls += 1;
+        (self.during)(host);
         self.answer.clone()
     }
 }
@@ -110,7 +114,11 @@ fn admitted() -> AdmittedInputsV1 {
 }
 
 fn inputs_with(answer: Result<AdmittedInputsV1, CommitErrorV1>) -> Inputs {
-    Inputs { answer, calls: 0 }
+    Inputs {
+        answer,
+        calls: 0,
+        during: Box::new(|_| {}),
+    }
 }
 
 fn inputs() -> Inputs {
@@ -940,4 +948,126 @@ fn content_claim(request: &CommitRequestV1, claim: ReplayClaimV1) -> RequestedCl
     let content = must(build_content(request, &requester("key"), &answer, entity));
     let payload = must(content.to_payload());
     must(ForkContentV1::from_payload(&payload)).replay_claim
+}
+
+/// Inputs whose admission also damages the host, so a later step fails.
+fn sabotaged(during: During) -> Inputs {
+    Inputs { during, ..inputs() }
+}
+
+fn frozen_after_a_commit(timeline: TimelineId, key: &str) -> CommitErrorV1 {
+    let mut fixture = Fixture::new();
+    fixture.commit(&command("first"));
+    fixture.host.freeze_timeline_for_test(timeline);
+    fixture.refused(&limits(), &command(key))
+}
+
+#[test]
+fn a_frozen_requests_timeline_or_actor_root_is_deleted() {
+    for timeline in [
+        counterfactual_requests_timeline(),
+        actor_results_root(Ulid::from(ACTOR)),
+    ] {
+        assert_eq!(
+            frozen_after_a_commit(timeline, "second"),
+            CommitErrorV1::Deleted
+        );
+    }
+}
+
+#[test]
+fn a_claim_append_refused_after_the_content_event_is_deleted() {
+    let mut fixture = Fixture::new();
+    fixture.commit(&command("first"));
+    let mut inputs = sabotaged(Box::new(|host| {
+        host.freeze_timeline_for_test(counterfactual_requests_timeline());
+    }));
+    let answer = fixture.run(&mut inputs, &limits(), &command("second"));
+    assert_eq!(answer, Err(CommitErrorV1::Deleted));
+}
+
+#[test]
+fn a_store_that_refuses_to_open_the_requests_timeline_fails_the_commit() {
+    let directory = must(tempfile::tempdir());
+    let path = directory.path().join("store.db").display().to_string();
+    let host = host_over(StoreConfig::Sqlite { path: path.clone() });
+    let mut fixture = Fixture::over(host, QuotaLimitsV1::SERVED);
+    let mut inputs = sabotaged(Box::new(move |host| {
+        *host = must(ErasureExecutionHostV1::open_read_only_verified_empty(
+            &path,
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        ));
+    }));
+    let answer = fixture.run(&mut inputs, &limits(), &command("key"));
+    assert!(matches!(answer, Err(CommitErrorV1::Host(_))));
+}
+
+#[test]
+fn a_retry_with_a_request_outside_its_bounds_is_refused() {
+    let mut fixture = Fixture::new();
+    fixture.commit(&command("key"));
+    let mut request = fork_request("first");
+    request.horizon_ticks = 0;
+    let retry = command_of("key", CommitRequestV1::Fork(request));
+    assert_eq!(
+        fixture.refused(&limits(), &retry),
+        CommitErrorV1::Record(RecordErrorV1::OutOfBounds)
+    );
+}
+
+#[test]
+fn a_bad_member_of_an_ensemble_is_rejected() {
+    let mut request = ensemble_request();
+    request.forks[1].interventions[0].effective_tick = 4;
+    let command = command_of("key", CommitRequestV1::Ensemble(request));
+    assert_eq!(
+        Fixture::new().refused(&limits(), &command),
+        CommitErrorV1::Rejected
+    );
+}
+
+#[test]
+fn a_claim_the_record_cannot_hold_is_refused() {
+    let mut answer = admitted();
+    answer.room.revision = 0;
+    let result = Fixture::new().run(&mut inputs_with(Ok(answer)), &limits(), &command("key"));
+    assert_eq!(
+        result,
+        Err(CommitErrorV1::Record(RecordErrorV1::OutOfBounds))
+    );
+}
+
+/// An ensemble whose request array fits one Event but whose content record does not.
+fn request_that_fills_the_content_event() -> EnsembleRequestV1 {
+    let mut request = ensemble_request();
+    for fork in &mut request.forks {
+        fork.interventions = (0..1_024).map(numbered_intervention).collect();
+    }
+    let bare = must(request.to_bytes()).len();
+    // Each 128-byte rationale adds 129 bytes to the one-byte null it replaces.
+    let rationales = (262_100 - bare) / 129;
+    request
+        .forks
+        .iter_mut()
+        .flat_map(|fork| fork.interventions.iter_mut())
+        .take(rationales)
+        .for_each(|item| item.rationale = Some("r".repeat(128)));
+    request
+}
+
+fn numbered_intervention(ordinal: u16) -> InterventionRequestV1 {
+    InterventionRequestV1 {
+        ordinal,
+        ..intervention(1)
+    }
+}
+
+#[test]
+fn a_content_record_too_large_for_its_event_is_refused() {
+    let mut answer = admitted();
+    answer.schema_ids = vec![vec![7; 1_024]; 2];
+    let request = CommitRequestV1::Ensemble(request_that_fills_the_content_event());
+    let command = command_of("key", request);
+    let result = Fixture::new().run(&mut inputs_with(Ok(answer)), &limits(), &command);
+    assert_eq!(result, Err(CommitErrorV1::Record(RecordErrorV1::TooLarge)));
 }

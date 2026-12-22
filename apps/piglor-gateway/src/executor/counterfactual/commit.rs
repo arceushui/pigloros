@@ -293,19 +293,21 @@ struct ActorRoot {
 
 fn actor_root(host: &mut ErasureExecutionHostV1, actor: Ulid) -> Result<ActorRoot, CommitErrorV1> {
     let id = actor_results_root(actor);
-    let recorded = host
-        .command_sender()
-        .and_then(|mut commands| commands.records_timeline(id))?;
-    let events = if recorded {
-        read_root(host, id)?
-    } else {
-        Vec::new()
-    };
-    Ok(ActorRoot {
-        id,
-        recorded,
-        events,
-    })
+    host.command_sender()
+        .and_then(|mut commands| commands.records_timeline(id))
+        .map_err(CommitErrorV1::from)
+        .and_then(|recorded| {
+            let events = if recorded {
+                read_root(host, id)
+            } else {
+                Ok(Vec::new())
+            };
+            events.map(|events| ActorRoot {
+                id,
+                recorded,
+                events,
+            })
+        })
 }
 
 fn root_slot_free(
