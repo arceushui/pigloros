@@ -1256,6 +1256,29 @@ fn labels_and_rationales_are_bounded_texts() {
 }
 
 #[test]
+fn labels_refuse_every_control_character() {
+    for label in ["\u{7f}", "\u{80}", "\u{9f}"] {
+        let fork = |request: &mut ForkRequestV1| request.label = label.to_owned();
+        assert_eq!(request_refusal(fork), BOUNDS);
+        let member = edited(ensemble_request(), |request| {
+            request.forks[0].label = label.to_owned();
+        });
+        assert_eq!(refusal(&member), BOUNDS);
+        let rationale = with_intervention(|item| item.rationale = Some(label.to_owned()));
+        assert_eq!(refusal(&rationale), BOUNDS);
+    }
+    for label in ["~", "\u{a0}"] {
+        assert!(request_ok(|request| request.label = label.to_owned()));
+        assert!(accepted(&edited(ensemble_request(), |request| {
+            request.forks[0].label = label.to_owned();
+        })));
+        assert!(accepted(&with_intervention(
+            |item| item.rationale = Some(label.to_owned())
+        )));
+    }
+}
+
+#[test]
 fn request_cut_and_horizon_are_bounded() {
     assert!(request_ok(|request| request.parent_cut.seq = LIMIT));
     assert_eq!(
