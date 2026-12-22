@@ -40,6 +40,10 @@ use piglor_gateway::mode_profile::{
     GatewayModeBindingV1, GatewayModeProfileIdV1, GatewayModeStoreLockV1, GatewayNetworkGrantV1,
     GatewayServeCompositionV1,
 };
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+use piglor_gateway::profile_serve::{
+    start_owner_store_gateway, ProfileServeInputsV1, ProfileServedV1,
+};
 use piglor_gateway::receipt_maintenance::{hold_action_admission, spawn_receipt_maintenance};
 use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
@@ -76,6 +80,7 @@ const LOCAL_ERASURE_CREDENTIAL_DIRECTORY: &str =
 const WORLD_BODIES_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-world-bodies-provision.service";
 const FORK_ADMISSION_SOCKET: &str = "/run/pigloros/fork-admission.sock";
+const OWNER_STORE_COMPILED: bool = cfg!(all(target_os = "linux", feature = "test-support"));
 const USAGE_SYNOPSIS: &str =
     "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|migrate-mode <sqlite-path> --from <profile> --to <profile>|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|version>";
 const MIGRATE_MODE_USAGE: &str =
@@ -371,12 +376,18 @@ struct ServeArgs {
     owntracks_owner_key: Option<PathBuf>,
     require_local_fork_authority: bool,
     require_local_erasure: bool,
+    owner_store: bool,
 }
 
 impl ServeArgs {
     /// Whether the serve reads the serve unit's systemd credentials.
-    const fn uses_credentials(&self) -> bool {
-        self.require_local_fork_authority || self.require_local_erasure
+    fn uses_credentials(&self) -> bool {
+        [
+            self.require_local_fork_authority,
+            self.require_local_erasure,
+            self.owner_store,
+        ]
+        .contains(&true)
     }
 }
 
@@ -386,6 +397,7 @@ struct ServeFlags {
     owner_key: Option<PathBuf>,
     require_local_fork_authority: bool,
     require_local_erasure: bool,
+    owner_store: bool,
 }
 
 /// The boolean `serve` flag `arg` names in `flags`, with the error of its
@@ -403,8 +415,20 @@ fn boolean_serve_flag<'a>(
             &mut flags.require_local_erasure,
             "Local erasure option may be specified once",
         )),
-        _ => None,
+        _ => owner_store_flag(flags, arg),
     }
+}
+
+/// The `--owner-store` flag, which every build recognizes and only a build that
+/// composes the owner store accepts.
+fn owner_store_flag<'a>(
+    flags: &'a mut ServeFlags,
+    arg: &str,
+) -> Option<(&'a mut bool, &'static str)> {
+    (arg == "--owner-store").then_some((
+        &mut flags.owner_store,
+        "Owner store option may be specified once",
+    ))
 }
 
 /// Set a boolean `serve` flag that may be given once.
@@ -423,6 +447,7 @@ fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
         owner_key: None,
         require_local_fork_authority: false,
         require_local_erasure: false,
+        owner_store: false,
     };
     let mut index = 0;
     while index < args.len() {
@@ -467,6 +492,41 @@ fn sqlite_requirement(flags: &ServeFlags) -> Option<&'static str> {
     .find_map(|(required, requirement)| required.then_some(requirement))
 }
 
+/// Whether `flags` compose another store opening than the owner store.
+const fn other_store_composition(flags: &ServeFlags) -> bool {
+    flags.owner_key.is_some() || flags.require_local_fork_authority || flags.require_local_erasure
+}
+
+/// The error of `--owner-store` given without an `SQLite` path or together
+/// with another store composition.
+fn owner_store_refusal(
+    flags: &ServeFlags,
+    has_sqlite_path: bool,
+    compiled: bool,
+) -> Option<&'static str> {
+    if !flags.owner_store {
+        return None;
+    }
+    [
+        (!compiled, "--owner-store is not available in this build"),
+        (!has_sqlite_path, "--owner-store requires an SQLite path"),
+        (
+            other_store_composition(flags),
+            "--owner-store cannot be combined with OwnTracks ingress, Fork admission or Local erasure",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(refused, text)| refused.then_some(text))
+}
+
+/// The error of a serve composition that needs an `SQLite` path it was not given
+/// or that mixes the owner store with another store composition.
+fn sqlite_refusal(flags: &ServeFlags, has_sqlite_path: bool) -> Option<&'static str> {
+    sqlite_requirement(flags)
+        .filter(|_| !has_sqlite_path)
+        .or_else(|| owner_store_refusal(flags, has_sqlite_path, OWNER_STORE_COMPILED))
+}
+
 fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
     let flags = parse_serve_flags(args)?;
     if flags.positional.len() > 2 {
@@ -477,7 +537,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
         .first()
         .map_or(Ok("127.0.0.1:8080".parse()?), |value| value.parse())?;
     let sqlite_path = flags.positional.get(1).cloned();
-    if let Some(requirement) = sqlite_requirement(&flags).filter(|_| sqlite_path.is_none()) {
+    if let Some(requirement) = sqlite_refusal(&flags, sqlite_path.is_some()) {
         return Err(requirement.into());
     }
     Ok(ServeArgs {
@@ -486,6 +546,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
         owntracks_owner_key: flags.owner_key,
         require_local_fork_authority: flags.require_local_fork_authority,
         require_local_erasure: flags.require_local_erasure,
+        owner_store: flags.owner_store,
     })
 }
 
@@ -607,6 +668,25 @@ async fn serve_request(
 ) -> Result<(), RunError> {
     let composition = request.composition(&environment);
     verify_gateway_serve_composition_v1(request.profile, &composition)?;
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    {
+        if request.args.owner_store {
+            return serve_owner_store(request, composition, credentials, shutdown, environment)
+                .await;
+        }
+    }
+    serve_sibling_store(request, composition, credentials, shutdown, environment).await
+}
+
+/// The serve over the sibling store composition: the shared mode lock is held
+/// for the whole serve.
+async fn serve_sibling_store(
+    request: &ServeRequest,
+    composition: GatewayServeCompositionV1,
+    credentials: Option<&Path>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    environment: LedgerEnvironment,
+) -> Result<(), RunError> {
     let lock = request
         .args
         .sqlite_path
@@ -629,6 +709,43 @@ async fn serve_request(
     .await;
     drop(lock);
     served
+}
+
+/// The owner-store serve: the Prediction Ledger loads first, before the store's
+/// lock and lease, then the Gateway starts over the installed store and
+/// serves once its consent recovery is done.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+async fn serve_owner_store(
+    request: &ServeRequest,
+    composition: GatewayServeCompositionV1,
+    credentials: Option<&Path>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    environment: LedgerEnvironment,
+) -> Result<(), RunError> {
+    let ledger = load_ledger_with_environment(environment)?;
+    let sqlite_path = request
+        .args
+        .sqlite_path
+        .as_deref()
+        .ok_or("--owner-store requires an SQLite path")?;
+    let credential_directory =
+        credentials.ok_or("systemd credentials require CREDENTIALS_DIRECTORY")?;
+    let ProfileServedV1 { gateway, mode } = start_owner_store_gateway(ProfileServeInputsV1 {
+        sqlite_path,
+        credential_directory,
+        profile: request.profile,
+        composition,
+    })
+    .await?;
+    serve_gateway(
+        gateway,
+        &mode,
+        shutdown,
+        ledger,
+        LocalErasureStartV1::default(),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Serve the Fork-admission deployment when it requires the Local Fork
@@ -1036,11 +1153,40 @@ mod coverage_tests {
     }
 }
 
+#[cfg(all(test, target_os = "linux", feature = "test-support"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod owner_store_tests;
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn a_build_without_the_owner_store_refuses_its_flag_as_an_argument_error() {
+        let flags = ServeFlags {
+            positional: Vec::new(),
+            owner_key: None,
+            require_local_fork_authority: false,
+            require_local_erasure: false,
+            owner_store: true,
+        };
+        assert_eq!(
+            owner_store_refusal(&flags, true, false),
+            Some("--owner-store is not available in this build")
+        );
+        assert_eq!(owner_store_refusal(&flags, true, true), None);
+        let absent = ServeFlags {
+            owner_store: false,
+            ..flags
+        };
+        assert_eq!(owner_store_refusal(&absent, true, false), None);
+        let parsed =
+            parse_serve_flags(&["--owner-store".to_owned()]).map(|parsed| parsed.positional);
+        assert!(matches!(parsed.as_deref(), Ok([])));
+    }
+
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
@@ -2789,6 +2935,7 @@ fn local_request(
             owntracks_owner_key: owner_key.map(Path::to_path_buf),
             require_local_fork_authority: false,
             require_local_erasure: false,
+            owner_store: false,
         },
         profile: GatewayModeProfileIdV1::Local,
         network_grants,
