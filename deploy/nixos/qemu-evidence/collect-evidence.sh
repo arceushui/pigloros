@@ -50,7 +50,7 @@ orphan_processes() { # PROC_ROOT
     seen=1
     cmdline="${cmdline% }"
     if [[ ${cmdline} =~ (^|/)adapter\ idle\ 600000$ ]]; then
-      printf '%s\t%s\n' "${directory##*/}" "${cmdline}"
+      printf '%s\t%s\n' "${directory##*/}" "${cmdline}" || return 1
     fi
   done
   ((seen))

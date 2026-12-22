@@ -369,6 +369,13 @@ class ProducerShellTests(unittest.TestCase):
         (proc / "8" / "cmdline").mkdir(parents=True)
         self.assertEqual(self.orphan_scan(proc).returncode, 1)
 
+    def test_the_orphan_scan_fails_when_it_cannot_write_a_match(self):
+        proc = self.base / "proc"
+        self.proc_entry(proc, 7, "/adapter", "idle", "600000")
+        result = self.shell.run(f'status=0\norphan_processes "{proc}" >/dev/full || status=$?\necho "$status" >&2',
+                                COLLECTOR)
+        self.assertEqual(result.stderr.splitlines()[-1], "1", result.stderr)
+
     def test_the_orphan_scan_fails_when_it_reads_no_process(self):
         self.assertEqual(self.orphan_scan(self.base / "empty").returncode, 1)
 
