@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! I2, I3, I4, I6 and I9: the consent revocation journal writers.
 //!
 //! [`SqliteStore::begin_consent_revocation_intent`] is I2 and
@@ -15,8 +14,6 @@
 //! admitted by the `ErasureProtectedOperationV1::ConsentRevocationAppend`
 //! decision, which lifts the frozen refusal and nothing else: unavailable
 //! containment state still refuses, as a transient failure.
-//!
-//! Everything here stays test-support gated until owner activation.
 
 use std::num::NonZeroU64;
 use std::time::Duration;

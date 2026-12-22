@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The ADR-137 A3-A5 combined owner append over the qualified owner store (#1562).
 //!
 //! One call of [`append_owner_subject_data`] runs, under the store's shared
@@ -38,10 +38,8 @@
 //! field's Events and refuses on a candidate whose SDP1 payload does not
 //! parse, because the latest value cannot then be established.
 //!
-//! A guarded operation that quarantines the owner context (a commit or
-//! rollback whose result is unknown or unproved) answers
-//! `AppendIndeterminate`. Everything here stays test-support gated until
-//! owner activation (#1438).
+//! A guarded operation that quarantines the owner context (a commit or rollback
+//! whose result is unknown or unproved) answers `AppendIndeterminate`.
 
 use std::slice;
 

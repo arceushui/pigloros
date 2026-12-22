@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

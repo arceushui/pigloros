@@ -64,7 +64,6 @@ pub mod manifest_owner_members;
 pub mod manifest_plugin_roster;
 pub mod manifest_roster_comparison;
 pub mod output_policy;
-#[cfg(any(test, feature = "test-support"))]
 pub mod owner_consent_permit;
 pub mod owntracks_enrollment;
 pub mod owntracks_ingress;

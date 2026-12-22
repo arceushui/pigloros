@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! ADR-123 §3b in-child Gateway mode lock.
 //!
 //! Opens the existing `gateway-mode.v1.<dev016x>.<ino016x>.lock` entry of the

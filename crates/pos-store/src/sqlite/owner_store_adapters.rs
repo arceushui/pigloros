@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! Receipt, key-staging and lease-fence operations over the qualified owner
 //! store.
 //!
@@ -10,11 +9,10 @@
 //! transaction: nothing here begins or ends a transaction of its own, and none
 //! of it needs an ordinary store handle that bypasses the qualified open.
 //!
-//! The functions add no checks beyond the ones the operations carry. The
-//! receipt functions still require an open transaction, and the staging
-//! functions run in a savepoint of the guarded transaction, so a failed step
-//! undoes only itself and an `Err` from the caller's operation undoes all of
-//! it. Everything here stays test-support gated until owner activation.
+//! The functions add no checks beyond the ones the operations carry. The receipt
+//! functions still require an open transaction, and the staging functions run in
+//! a savepoint of the guarded transaction, so a failed step undoes only itself
+//! and an `Err` from the caller's operation undoes all of it.
 
 use pos_core::{
     error::CoreError, ids::TimelineId, ConsentLeaseGenerationV1, EntityId, EventId, EventStore,
@@ -44,6 +42,7 @@ use super::subject_key_staging::{
 const SUBJECT_TIMELINE_REFUSED: &str = "subject timeline lookup was refused";
 const SUBJECT_FIELD_REFUSED: &str = "subject field lookup was refused";
 const TIMELINE_READ_REFUSED: &str = "timeline lookup was refused";
+#[cfg(any(test, feature = "test-support"))]
 const TIMELINE_WRITE_REFUSED: &str = "timeline write was refused";
 
 /// Look up the receipt of `operation_key` against the request's digest.
@@ -108,6 +107,7 @@ pub fn subject_root_timeline(
         .ok_or_else(refused)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Add a root Timeline owned by `subject`, as a concurrent Gateway writer would.
 ///
 /// Test support for the enrollment steps that race a second root; the owner
@@ -129,6 +129,7 @@ pub fn add_owned_root_timeline(
     .map_err(|_| CoreError::Storage(TIMELINE_WRITE_REFUSED.to_owned()))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Both rows of an owned root in one savepoint, so a failure leaves neither.
 fn insert_owned_root(
     conn: &mut rusqlite::Connection,

@@ -67,11 +67,11 @@ pub mod operation;
 pub mod owntracks;
 pub mod owntracks_http;
 pub mod problem;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod profile_authority;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod profile_serve;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod profile_startup;
 pub mod projection;
 pub mod receipt_maintenance;
@@ -81,7 +81,7 @@ pub mod scenario_room;
 // `clippy::redundant_pub_crate`, as `host_timelines` above.
 pub mod simulated_action;
 pub mod startup;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod store_installation;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` above.

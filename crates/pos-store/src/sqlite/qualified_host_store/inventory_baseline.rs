@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! The question the host asks before it issues a sender: did another
 //! participant commit since the store saved its inventory baseline.
 

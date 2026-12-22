@@ -1,14 +1,13 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The Gateway's startup recovery in profile composition.
 //!
-//! The steps run over a host that has already recovered over its store: the
-//! host must be `Ready` with its fence rows reconciled, the revocation signer
-//! is installed, the leased consent authority is bound, and the interrupted
+//! The steps run over a host that has already recovered over its store: the host
+//! must be `Ready` with its fence rows reconciled, the revocation signer is
+//! installed, the leased consent authority is bound, and the interrupted
 //! revocation is re-driven under the exclusive authority fence before the
 //! Gateway is handed back. Any failure ends the startup, so the caller exits
-//! instead of serving with consent routes refused. Local Principal
-//! provisioning runs the same steps under its own lease and opens no route.
-//! This module is available only in tests and `test-support` builds.
+//! instead of serving with consent routes refused. Local Principal provisioning
+//! runs the same steps under its own lease and opens no route.
 
 use crate::{
     authorization::GatewayAuthorization,

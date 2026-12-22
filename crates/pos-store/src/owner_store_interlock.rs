@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! ADR-123 filesystem coordination, without a native store constructor.
 //!
 //! This component grants no store, key or consent authority. It only opens the
@@ -51,7 +51,7 @@ impl fmt::Debug for OwnerStoreFileInterlockV1<'_> {
 }
 
 impl<'operation> OwnerStoreFileInterlockV1<'operation> {
-    /// Lock the screened main-file candidate in an explicit private test directory.
+    /// Lock the screened main-file candidate in an explicit private directory.
     ///
     /// The directory must be absolute, euid-owned and exactly 0700. Trusted
     /// directory aliases may resolve to that same actual directory. Relative

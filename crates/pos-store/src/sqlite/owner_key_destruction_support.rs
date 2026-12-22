@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! Test support: put one registered key into the state a destruction leaves.
 //!
 //! The owner never runs a destruction through this module; it lets the owner

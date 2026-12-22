@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! ADR-137 P1, P3, P3a and P5 durable key staging, plus the D4 enumeration.
 //!
 //! Enrolling a subject key stages an attempt in the bound store before any
@@ -33,11 +32,9 @@
 //! `EnrollmentStore` and `UnlockStore` traits.
 //!
 //! Only the owner process writes the table; the Gateway composition has no API
-//! that does. Everything here stays test-support gated until owner activation.
-//! Only a writable open creates the table, so a read-only open
-//! never creates it; the qualified owner open validates its shape. Ungating
-//! must remove both `cfg` gates together, this module's and the writable-open
-//! call in `sqlite.rs`.
+//! that does.  Only a writable open creates the table, so a read-only open never
+//! creates it; the qualified owner open validates its shape. This module's `cfg`
+//! gate and the writable-open call in `sqlite.rs` must match.
 //!
 //! Every failure carries one of two fixed messages, never a path, an OS
 //! diagnostic or a key digest. An unknown commit outcome stays

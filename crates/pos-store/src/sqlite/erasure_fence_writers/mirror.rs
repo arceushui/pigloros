@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! ADR-097 B6 writers: mirror the ADR-060 erasure lifecycle into fence rows.
 //!
 //! [`write_erasure_fence_rows`] runs, through [`super::fenced_effect_cbor`], inside the transaction of
@@ -30,14 +30,12 @@
 //! module adds no index (the table is owned by [`crate::sqlite::erasure_fence_rows`]).
 //!
 //! Requests frozen before these writers existed get no rows from them. The
-//! readiness reconciliation that covers those requests is Redmine #1560, which
-//! blocks the owner activation (#1438).
+//! readiness reconciliation covers those requests.
 //!
-//! Like the table in [`crate::sqlite::erasure_fence_rows`], this module stays
-//! test-support gated until owner activation (#1438). Ungating must remove
-//! the `cfg` gates of both modules and the statements in `erasure_fence_writers.rs` together.
-//! It must also remove the gate of `erasure_fence_ready.rs`, whose closed gate
-//! reports Ready without reconciling the rows.
+//! Like the table in [`crate::sqlite::erasure_fence_rows`], this module is
+//! Linux-only. The `cfg` gates of both modules, of the statements in
+//! `erasure_fence_writers.rs` and of `erasure_fence_ready.rs` must match: a
+//! closed readiness gate reports Ready without reconciling the rows.
 
 use pos_core::{
     ErasureErrorV1, ErasureLifecycleV1, ErasureScopeCommitmentV1, ErasureScopeExtensionV1,

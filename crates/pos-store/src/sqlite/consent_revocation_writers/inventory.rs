@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! The startup readback of the journal rows (steps 3 and 4).
 //!
 //! [`SqliteStore::verify_consent_revocation_journal`] reads every row in one

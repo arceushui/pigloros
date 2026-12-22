@@ -17,11 +17,8 @@ use crate::consent::{ConsentAppendPermit, ConsentAuthority};
 
 /// A non-zero lease generation, the `G` of ADR-137 L5.
 ///
-/// The intended source is a held Gateway consent lease, whose constructor
-/// lives in a test-support-gated `pos-store` module until activation. The
-/// constructors here are test-support gated too, so outside test-support
-/// builds no code can name a generation and a `Leased` origin cannot be
-/// forged.
+/// The intended source is a held Gateway consent lease. The lease builds it with
+/// [`Self::from_non_zero`]; [`Self::new`] exists only in test builds.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ConsentLeaseGenerationV1(NonZeroU64);
 
@@ -37,7 +34,6 @@ impl ConsentLeaseGenerationV1 {
     }
 
     /// The generation `value`, which is never zero.
-    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn from_non_zero(value: NonZeroU64) -> Self {
         Self(value)

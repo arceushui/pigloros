@@ -14,7 +14,6 @@ use super::timing::{
     expired, poll_interval, receipt_window, CHALLENGE_TTL, EXIT_WINDOW, INTERACTION, MAX_POSTS,
     READINESS, RELEASE_WINDOW, SERVED_SETTLE,
 };
-#[cfg(any(test, feature = "test-support"))]
 use crate::OwnerAuthenticatorPort;
 use crate::{
     cleanup_record_bytes, folder_name, BridgeError, CleanupStore, LifecycleCode, LoopbackPort,
@@ -872,7 +871,6 @@ impl CeremonyDriver {
     /// Returns `Protocol(UnexpectedState)` for a driver that already ran, the enrollment budget
     /// or deadline failure, the port's failure, `Protocol(LengthOutOfBounds)` for a reply
     /// length of zero or above the reply capacity, and the decode or verification failure.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn run_direct(
         &mut self,
         port: &mut dyn OwnerAuthenticatorPort,
@@ -891,7 +889,6 @@ impl CeremonyDriver {
         outcome
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     fn direct(
         &mut self,
         port: &mut dyn OwnerAuthenticatorPort,

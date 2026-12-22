@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! ADR-123 §4–§6 qualified owner-store binding (Redmine #1547).
 //!
 //! `QualifiedSqliteStoreV1::open` is the owner's qualified constructor. Under
@@ -14,8 +13,7 @@
 //! operation entry: admission, interlock, witness recheck, `BEGIN IMMEDIATE`
 //! and a fresh native proof before the caller's effect.
 //!
-//! In Wave 9 this stays test-support gated (ADR-123 G13); activation is
-//! #1438. Physical identity grants no key, consent or append authority.
+//! Physical identity grants no key, consent or append authority.
 
 use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
@@ -66,6 +64,7 @@ pub(crate) fn release_identity(key: RegistryKeyV1) {
     claimed().remove(&key);
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Forget the claim on the device and inode `key` of a main file whose
 /// connection the test already closed or reclaimed, for test processes only.
 pub fn release_claimed_identity_for_test(key: [u64; 2]) {

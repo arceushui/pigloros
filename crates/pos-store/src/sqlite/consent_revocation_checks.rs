@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! I1 binding digest and I3 step 5 stitched grant and duplicate checks.
 //!
 //! The checks read only clear Event metadata and payloads, inside the caller's

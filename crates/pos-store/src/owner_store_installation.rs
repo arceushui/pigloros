@@ -1,11 +1,11 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! Quiescent installation of the coordination child.
 //!
-//! This is the one step that creates the coordination child and its
-//! reserved entries; participants such as
+//! This is the one step that creates the coordination child and its reserved
+//! entries; participants such as
 //! [`crate::owner_store_interlock::OwnerStoreFileInterlockV1`] only open them.
-//! This module is available only in tests and `test-support` builds. It grants
-//! no store, key or consent authority and never opens `SQLite`.
+//! This module grants no store, key or consent authority and never opens
+//! `SQLite`.
 
 use std::io::Read;
 use std::path::Path;
@@ -37,7 +37,7 @@ pub enum OwnerStoreInstallationV1 {
 }
 
 /// Install the coordination child of the main file `main_basename` in an
-/// explicit private test database directory.
+/// explicit private database directory.
 ///
 /// The caller is the operator's offline installation step. It asserts that no
 /// participant or ordinary process has the store open, and it must hold the

@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! ADR-137 I1 consent revocation journal table and the `events` lookup index.
 //!
 //! The journal records the Gateway's durable intent for one `consent.revoked.v1`
@@ -10,16 +10,14 @@
 //! This module owns the DDL and its exact-shape validation only. The Gateway
 //! writers (I2, I3, I5, I6), the closed error types (I8) and the ceiling-free
 //! append (I9) are separate slices, and the owner composition has no API that
-//! writes the journal (I7). Everything here stays test-support gated until
-//! owner activation (#1438).
+//! writes the journal (I7).
 //!
-//! The ADR-137 A3 lookup needs `idx_events_entity_type` on
-//! `events(timeline_id, entity_id, event_type, seq)`, so the same writable
-//! open creates it. Only a writable open creates these objects; it and the
-//! qualified owner-store open validate them, and an ordinary read-only open
-//! neither creates nor validates them. Ungating in #1438 must
-//! remove both `cfg` gates together, this module's and the writable-open call
-//! in `sqlite.rs`.
+//! The predecessor lookup needs `idx_events_entity_type` on `events(timeline_id,
+//! entity_id, event_type, seq)`, so the same writable open creates it. Only a
+//! writable open creates these objects; it and the qualified owner-store open
+//! validate them, and an ordinary read-only open neither creates nor validates
+//! them. This module's `cfg` gate and the writable-open call in `sqlite.rs` must
+//! match.
 
 use pos_core::error::CoreError;
 use rusqlite::{params, OptionalExtension};

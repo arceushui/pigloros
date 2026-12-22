@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! The store fence of a Gateway consent write.
 //!
 //! A permit minted by a leased authority carries its lease generation. The
@@ -7,8 +6,6 @@
 //! differs, so no consent Event commits for a Gateway that lost the lease. The
 //! caller quarantines its authority on that refusal. A permit of an unshared
 //! authority carries no generation and is not fenced.
-//!
-//! Everything here stays test-support gated until owner activation.
 
 use pos_core::{ConsentAppendPermit, ConsentAuthorityErrorV1, CoreError};
 

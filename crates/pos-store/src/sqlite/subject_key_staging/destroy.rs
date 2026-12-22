@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! The owner `destroy` marking: every live subject key becomes
 //! `DestructionPending` in one transaction.
 

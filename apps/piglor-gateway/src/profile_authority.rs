@@ -1,11 +1,10 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The Gateway's leased consent authority in profile composition.
 //!
 //! The generation comes from a held consent lease, so an authority built here
-//! carries a `Leased` origin. Binding it to the host refuses every other
-//! origin and a quarantined authority before any effect, so profile
-//! composition never binds an `Unshared` permit. This module is available only
-//! in tests and `test-support` builds.
+//! carries a `Leased` origin. Binding it to the host refuses every other origin
+//! and a quarantined authority before any effect, so profile composition never
+//! binds an `Unshared` permit.
 
 use pos_core::{
     ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentLeaseGenerationV1,

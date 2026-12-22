@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use std::time::Instant;
 
 use crate::{BridgeError, MonotonicClock, ReplyImage, RequestImage};

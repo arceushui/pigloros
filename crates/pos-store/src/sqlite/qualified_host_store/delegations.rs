@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! The one-line delegations of the host store ports: each is one guarded call.
 
 use std::num::NonZeroUsize;

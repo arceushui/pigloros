@@ -1,8 +1,4 @@
-#![cfg(all(
-    feature = "sqlite",
-    target_os = "linux",
-    any(test, feature = "test-support")
-))]
+#![cfg(all(feature = "sqlite", target_os = "linux"))]
 //! The ADR-137 A2-A5 owner write API over the qualified owner store (#1562).
 //!
 //! [`append_owner_subject_field`] is the owner process's only subject-data
@@ -18,11 +14,9 @@
 //! store. Every refusal after the reservation spends its counter (A4).
 //!
 //! An [`SubjectDataConsumerErrorV1::AppendIndeterminate`] means the commit
-//! result is unknown: the store has quarantined the owner's ADR-121/123
-//! context, and the caller restarts the owner and retries with the same retry
-//! identity and the same append-MAC key, which recompute the same operation
-//! identity. Everything here stays test-support gated until owner activation
-//! (#1438).
+//! result is unknown: the store has quarantined the owner's store context,
+//! and the caller restarts the owner and retries with the same retry identity
+//! and the same append-MAC key, which recompute the same operation identity.
 
 use pos_core::{
     CanonicalBytes, EntityId, Event, EventId, Hash, KeyIdentityV1, KeyRecordV1, KeyRegistryStateV1,

@@ -1,11 +1,10 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The key epoch of the latest committed value of a subject field.
 //!
 //! The epoch is read from the clear SDP1 header of the stored Event, on the
 //! guarded transaction of the caller, with the lookup the owner append and the
 //! owner field read use. It is metadata only: nothing is decrypted or verified
 //! here, and the field read re-verifies the Event in its own transaction.
-//! Everything here stays test-support gated until owner activation.
 
 use pos_core::{error::CoreError, ids::TimelineId, EntityId, Event};
 use pos_crypto::subject_data::SubjectDataV1;

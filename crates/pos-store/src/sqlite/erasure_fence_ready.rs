@@ -10,16 +10,14 @@
 //! The entry reports what it did as an [`ErasureFenceReadyV1`]: `Reconciled`
 //! after a repair, `Skipped` when it did not reconcile.
 //!
-//! The reconciliation exists only in test-support builds until owner
-//! activation (#1438); every other build reports `Skipped` without touching
-//! the store, exactly as it never creates the table.
+//! The reconciliation exists only on Linux; every other build reports `Skipped`
+//! without touching the store, exactly as it never creates the table.
 //!
-//! That `Skipped` is fail-open, so this gate must change with the other fence
-//! gates: the `cfg` of `erasure_fence_rows`, `erasure_fence_reconcile` and the
-//! writers in `erasure_fence_writers`, plus their `mod` lines and the schema
-//! call in `sqlite.rs`. Ungating in #1438 removes all of them, this one
-//! included. The `tests` module below fails when any of those gates is
-//! removed or changed alone.
+//! That `Skipped` is fail-open, so this gate must match the other fence gates:
+//! the `cfg` of `erasure_fence_rows`, `erasure_fence_reconcile` and the writers
+//! in `erasure_fence_writers`, plus their `mod` lines and the schema call in
+//! `sqlite.rs`. The `tests` module below fails when any of those gates is
+//! changed alone.
 
 use pos_core::ErasureVerifiedInventoryV1;
 
@@ -49,7 +47,7 @@ impl SqliteStore {
     /// # Errors
     /// Returns [`ErasureFenceNotReadyV1`] when a writable handle's
     /// reconciliation refuses for any reason.
-    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    #[cfg(target_os = "linux")]
     pub fn reconcile_erasure_fence_rows_for_ready(
         &mut self,
         inventory: &ErasureVerifiedInventoryV1,
@@ -67,7 +65,7 @@ impl SqliteStore {
     ///
     /// # Errors
     /// Never fails in this build.
-    #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+    #[cfg(not(target_os = "linux"))]
     pub const fn reconcile_erasure_fence_rows_for_ready(
         &mut self,
         _inventory: &ErasureVerifiedInventoryV1,
@@ -82,11 +80,7 @@ mod tests {
     /// The one predicate every erasure fence gate must spell identically.
     macro_rules! gate {
         ($prefix:literal, $suffix:literal) => {
-            concat!(
-                $prefix,
-                "all(target_os = \"linux\", any(test, feature = \"test-support\"))",
-                $suffix
-            )
+            concat!($prefix, "target_os = \"linux\"", $suffix)
         };
     }
 

@@ -1,12 +1,10 @@
-#![cfg(any(test, feature = "test-support"))]
 //! The registration paths that may use the owner id reserved for the owner
 //! process.
 //!
 //! [`KeyRegistryStateV1::register_key`] refuses that owner id. The owner
 //! process registers its own identity through
 //! [`KeyRegistryStateV1::register_owner_process_key`], and fixtures through
-//! [`KeyRegistryStateV1::register_key_for_fixture`]. Both stay test-support
-//! gated until owner activation.
+//! `register_key_for_fixture`, which exists only in test builds.
 
 use super::{
     KeyRegistrationOutcomeV1, KeyRegistrationV1, KeyRegistryErrorV1, KeyRegistryStateV1,
@@ -39,6 +37,7 @@ impl KeyRegistryStateV1 {
     ///
     /// Returns the refusals of [`Self::register_key`] other than
     /// [`KeyRegistryErrorV1::ReservedOwnerId`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn register_key_for_fixture(
         &mut self,
         registration: KeyRegistrationV1,

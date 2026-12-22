@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use rustix::fd::AsFd;
 use rustix::fs::{self, FileType};
 

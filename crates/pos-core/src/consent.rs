@@ -572,19 +572,18 @@ pub struct ConsentRevocationReservation {
 
 /// Opaque capability of the owner process to append `consent.granted.v1`.
 ///
-/// It is minted once at the owner composition root from fresh randomness and
-/// is not derived from a [`ConsentAuthority`] or the Gateway consent lease.
-/// The root binds it with
+/// It is minted once at the owner composition root from fresh randomness and is
+/// not derived from a [`ConsentAuthority`] or the Gateway consent lease. The
+/// root binds it with
 /// [`EventStore::bind_owner_consent_permit`](crate::EventStore::bind_owner_consent_permit)
-/// before any consumer gets a handle. Until activation, only the test-support
-/// `mint_owner_consent_permit` can mint it.
+/// before any consumer gets a handle. Only `mint_owner_consent_permit` can mint
+/// it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct OwnerConsentPermitV1 {
     nonce: [u8; 32],
 }
 
 impl OwnerConsentPermitV1 {
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) const fn from_nonce(nonce: [u8; 32]) -> Self {
         Self { nonce }
     }
@@ -704,8 +703,8 @@ static NEXT_CONSENT_AUTHORITY_ID: AtomicU64 = AtomicU64::new(1);
 impl ConsentAuthority {
     /// Create a host-owned authority with an explicit origin.
     ///
-    /// A `Leased` origin needs a lease generation, which only test-support
-    /// builds can construct.
+    /// A `Leased` origin needs a lease generation, which only a held Gateway
+    /// consent lease provides.
     #[must_use]
     pub fn new(origin: ConsentAuthorityOriginV1) -> Self {
         Self {

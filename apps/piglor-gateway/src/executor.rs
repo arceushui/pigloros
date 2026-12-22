@@ -106,7 +106,7 @@ macro_rules! submit {
     }};
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod consent_revocation;
 pub mod decision_preview;
 pub mod erasure;
@@ -2737,17 +2737,17 @@ impl StoreExecutor {
 }
 
 /// An operation on the host store's erasure host.
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 type HostOperationV1<T> = Box<dyn FnOnce(&mut ErasureExecutionHostV1) -> T + Send>;
 
 /// Runs an operation on the host store's erasure host.
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 struct HostCommandV1<T> {
     operation: HostOperationV1<T>,
     reply: oneshot::Sender<Result<Option<T>, StoreExecutorError>>,
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 impl<T: Send + 'static> WorkerCommandV1 for HostCommandV1<T> {
     fn run_on_worker(self: Box<Self>, state: &mut ExecutorState) {
         let Self { operation, reply } = *self;
@@ -2764,7 +2764,7 @@ impl<T: Send + 'static> WorkerCommandV1 for HostCommandV1<T> {
     }
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 impl StoreExecutor {
     /// Run `operation` on the host store's erasure host as one command; `None`
     /// for a store without one.

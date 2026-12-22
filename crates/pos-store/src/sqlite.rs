@@ -149,26 +149,26 @@ use crate::{
 mod composition_fallback_registry;
 mod composition_fallback_registry_rows;
 mod composition_fallback_registry_schema;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod consent_authority_fence;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 mod consent_revocation_checks;
 pub mod consent_revocation_coordinator;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 mod consent_revocation_journal;
 pub mod consent_revocation_types;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod consent_revocation_writers;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 mod consent_write_fence;
 mod counterfactual_store;
 mod erasure_admissions;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 mod erasure_fence_frozen;
 pub mod erasure_fence_ready;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod erasure_fence_reconcile;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod erasure_fence_rows;
 mod erasure_fence_writers;
 mod fork_attribution_authority_import;
@@ -192,7 +192,7 @@ mod fork_replay_read;
 mod fork_replay_registry;
 mod fork_replay_row;
 mod fork_replay_suffix;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod gateway_consent_lease;
 mod gateway_mode_binding;
 mod gateway_revision;
@@ -202,21 +202,21 @@ pub mod interval_test_support;
 mod local_cut_owner;
 mod local_erasure;
 mod local_replica_residual;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod owner_consent_append;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod owner_key_destruction_support;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod owner_store_adapters;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub(crate) mod owner_store_binding;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod owner_subject_append;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod owner_subject_field_epoch;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 mod owner_subject_field_lookup;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod owner_subject_field_read;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -230,14 +230,14 @@ mod plugin_trust_registry;
 mod plugin_trust_registry_rows;
 #[cfg(target_os = "linux")]
 mod plugin_trust_registry_schema;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod qualified_host_store;
 mod registry_durability;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod subject_append_receipts;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod subject_key_deletion;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod subject_key_staging;
 
 use fork_code_two_read::{
@@ -2407,17 +2407,17 @@ impl SqliteStore {
                 } else {
                     // Deliberately first: the table is idempotent and harmless
                     // if a later schema fails (test-support builds only).
-                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    #[cfg(target_os = "linux")]
                     self.prepare_erasure_fence_rows_schema()?;
-                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    #[cfg(target_os = "linux")]
                     self.prepare_subject_key_deletion_schema()?;
-                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    #[cfg(target_os = "linux")]
                     self.prepare_consent_revocation_journal_schema()?;
-                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    #[cfg(target_os = "linux")]
                     self.prepare_subject_append_receipts_schema()?;
-                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    #[cfg(target_os = "linux")]
                     self.prepare_gateway_consent_lease_schema()?;
-                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    #[cfg(target_os = "linux")]
                     self.prepare_subject_key_staging_schema()?;
                     self.prepare_authority_schema()
                         .and_then(|()| self.prepare_fork_admission_authority_schema())
@@ -4447,7 +4447,7 @@ impl SqliteStore {
         }
         let scope = begin_immediate_scope(&self.conn)?;
         let result = self.validate_erasure_inventory_data_version().and_then(|()| {
-            #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+            #[cfg(target_os = "linux")]
             self.require_consent_write_fence(permit)?;
             (|| {
                 self.ensure_generic_fork_append_is_rejected(timeline)?;
@@ -11767,7 +11767,7 @@ const fn immediate_begin_sql() -> &'static str {
     "BEGIN IMMEDIATE"
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod consent_revocation_signing;
 
 #[derive(Clone, Copy)]

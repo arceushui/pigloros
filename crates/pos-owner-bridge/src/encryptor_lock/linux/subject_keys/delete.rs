@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use std::io;
 use std::marker::PhantomData;
 

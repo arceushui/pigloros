@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use pos_core::EntityId;
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
@@ -24,13 +22,15 @@ use zeroize::Zeroizing;
 
 mod discard;
 mod store;
+#[cfg(any(test, feature = "test-support"))]
+mod volatile;
 
 use crate::inventory::Inventory;
 use crate::RP_ID;
 use discard::{discard_attempt, Attempt};
-pub use store::{
-    EnrollmentStore, RegistrationError, SubjectKeyRegistration, VolatileEnrollmentStore,
-};
+pub use store::{EnrollmentStore, RegistrationError, SubjectKeyRegistration};
+#[cfg(any(test, feature = "test-support"))]
+pub use volatile::*;
 
 const RANDOM_BYTES: usize = 108;
 const WRAP: OwnerError = OwnerError::new(OwnerErrorKind::Wrap);

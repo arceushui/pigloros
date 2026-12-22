@@ -1,6 +1,6 @@
 use crate::{BridgeError, UnavailableCode};
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod linux;
 pub mod state_dir;
 

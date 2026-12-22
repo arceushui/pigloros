@@ -94,31 +94,30 @@ class ActivationPolicyTests(unittest.TestCase):
             self.assertEqual(check_source("apps/x/src/test.rs", GATE + source), [])
         self.assertEqual(check_source("apps/x/src/test.rs", GATE + "#[cfg(test)] use owner::SubjectEncryptorLock;"), [])
 
-    def test_the_leased_open_is_allowed_in_one_gateway_file_only(self):
-        gate = '#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]\n'
+    def test_the_gateway_profile_serve_may_name_only_the_leased_open(self):
         call = "fn open() { open_leased_owner_store_v1(dir, main, context); }"
         allowed = "apps/piglor-gateway/src/profile_serve.rs"
-        allowance = (allowed,)
-        self.assertEqual(check_source(allowed, gate + call, (), allowance), [])
-        self.assertTrue(check_source(allowed, call, (), allowance))
+        names = {allowed: ("open_leased_owner_store_v1",)}
+        self.assertEqual(check_source(allowed, call, (), names), [])
         self.assertTrue(check_source(allowed, call))
         for other in ["apps/piglor-gateway/src/main.rs", "apps/piglor-gateway/src/profile_serve/other.rs", "crates/x/src/lib.rs"]:
-            self.assertTrue(check_source(other, gate + call, (), allowance), other)
-        self.assertEqual(check_source("crates/x/src/lib.rs", GATE + call, (), allowance), [])
+            self.assertTrue(check_source(other, call, (), names), other)
+        self.assertEqual(check_source("crates/x/src/lib.rs", GATE + call, (), names), [])
         for extra in [" fn g() { SubjectEncryptorLock::acquire(); }", " fn g() { OwnerStoreRootGuardV1::lock_leased(); }"]:
-            self.assertTrue(check_source(allowed, gate + call + extra, (), allowance))
+            self.assertTrue(check_source(allowed, call + extra, (), names))
         for alias in ["use pos_store::open_leased_owner_store_v1 as open;", "type Open = fn() -> open_leased_owner_store_v1;"]:
-            self.assertTrue(check_source(allowed, gate + alias, (), allowance), alias)
+            self.assertTrue(check_source(allowed, alias, (), names), alias)
 
-    def test_the_leased_open_allowance_entries_must_be_live_and_gated(self):
-        gate = '#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]\n'
+    def test_the_production_app_entries_must_be_live(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "gated.rs").write_text(gate + "fn f() {}")
-            (root / "ungated.rs").write_text("fn f() {}")
-            self.assertEqual(violations(root, (), ("gated.rs",)), [])
-            self.assertTrue(any("does not exist" in e for e in violations(root, (), ("gone.rs",))))
-            self.assertTrue(any("lacks its file gate" in e for e in violations(root, (), ("ungated.rs",))))
+            (root / "names.rs").write_text("fn f() { open_leased_owner_store_v1(); }")
+            (root / "stale.rs").write_text("fn f() {}")
+            entry = ("open_leased_owner_store_v1",)
+            live = violations(root, ("names.rs",), {"names.rs": entry})
+            self.assertEqual(live, [])
+            self.assertTrue(any("does not exist" in e for e in violations(root, ("names.rs",), {"gone.rs": entry})))
+            self.assertTrue(any("no longer names" in e for e in violations(root, ("names.rs",), {"stale.rs": entry})))
 
     def test_comments_literals_and_real_protocol_fakes(self):
         for text in ["// " + LOCK, "/* outer /* nested */ " + OWNER + " */", 'const TEXT: &str = r#"' + LOCK + '"#;', "fn validation(_: TargetOs) {}"]:

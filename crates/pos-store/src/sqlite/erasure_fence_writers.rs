@@ -2,14 +2,14 @@
 //! fence-row writers joined to it when they are compiled in.
 //!
 //! The module exists in every build so the caller carries no `cfg` branch. The
-//! writers live in [`mirror`] and stay test-support gated until owner
-//! activation (#1438). Ungating must remove the gates of `mirror`, of
-//! `erasure_fence_rows` and the statements in `fenced_effect_cbor` together.
+//! writers live in [`mirror`] and are Linux-only, like `erasure_fence_rows`. The
+//! gates of `mirror`, of `erasure_fence_rows` and of the statements in
+//! `fenced_effect_cbor` must match.
 
 use pos_core::{ErasureErrorV1, PreparedErasureCasV1};
 use rusqlite::Connection;
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 mod mirror;
 
 /// Write the fence rows when compiled in, then encode the mutation's effect.
@@ -21,9 +21,9 @@ pub(super) fn fenced_effect_cbor(
     conn: &Connection,
     mutation: &PreparedErasureCasV1,
 ) -> Result<Vec<u8>, ErasureErrorV1> {
-    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    #[cfg(target_os = "linux")]
     mirror::write_erasure_fence_rows(conn, mutation)?;
-    #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+    #[cfg(not(target_os = "linux"))]
     let _ = conn;
     mutation.effect().to_canonical_cbor()
 }

@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use pos_crypto::subject_nonce_ledger::{SubjectNonceLedgerV1, SubjectStoreFileIdV1};
 use pos_owner_bridge::encryptor_lock::linux::{
     SubjectEncryptorLock, SubjectKeyArtifactName, SubjectOwnerExclusiveGuard,

@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use pos_owner_bridge::{BridgeError, CeremonyHost, MonotonicClock, OwnerBridge, SecureRandom};
 use pos_owner_bridge_codec::SubjectId;
 

@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! ADR-137 D1-D4 durable subject-key deletion receipts and finalization.
 //!
 //! Key destruction for a `SubjectDataEncryption` identity runs in the owner
@@ -16,13 +16,12 @@
 //!
 //! The file inventory, the unlink, the SNL1 ledger replacement and the D3/D4
 //! recovery decisions belong to the owner process, which calls these methods.
-//! Only the owner process writes the table; the Gateway composition has no
-//! API that does, and may only read it as evidence. Everything here stays
-//! test-support gated until owner activation (#1438).
+//! Only the owner process writes the table; the Gateway composition has no API
+//! that does, and may only read it as evidence.
 //!
 //! Only a writable open creates and validates the table, so a read-only open
-//! never creates it. Ungating in #1438 must remove both `cfg` gates together,
-//! this module's and the writable-open call in `sqlite.rs`.
+//! never creates it. This module's `cfg` gate and the writable-open call in
+//! `sqlite.rs` must match.
 
 use pos_core::{
     deletion_receipt, error::CoreError, EventStore, Hash, KeyDestructionOutcomeV1,

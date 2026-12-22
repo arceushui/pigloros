@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Enforce ADR-110 E15's source boundary before subject-encryption activation.
+"""Enforce ADR-110 E15's source boundary around subject encryption.
 
 `TYPES` lists the activation surface: the activation type `SubjectEncryptorLock`,
-the ADR-137 G2 activation constructors (three functions and one type), the
-ADR-137 L4 root guard `OwnerStoreRootGuardV1`, and the real ADR-091
-enrollment and unlock adapters with their volatile store (E15 item (v), #1484
-and #1485).
-Extend it when another activation constructor lands; pure codecs, role enums and
-the lease, permit and generation types are not activation names. References to
-these names stay in file-gated fixtures, so a function pointer, inferred return
-type or struct literal cannot hide a builder.
+the ADR-137 G2 activation constructors, the ADR-137 L4 root guard
+`OwnerStoreRootGuardV1`, the real ADR-091 enrollment and unlock adapters and the
+volatile test stores. Extend it when another constructor lands; pure codecs,
+role enums and the lease, permit and generation types are not activation names.
+A name may appear in a file gated for tests, or in one of the production files
+listed below, so a function pointer, inferred return type or struct literal
+cannot hide a builder anywhere else.
 Existing protocol-test fakes are exempt from the non-fake
 port rule. The feature-graph checker separately excludes test-support from
-deployable graphs. This source check does not establish activation approval.
+deployable graphs.
 """
 
 from __future__ import annotations
@@ -49,17 +48,39 @@ TYPES = (
     # The leased open of the owner store: the root guard behind one call.
     "open_leased_owner_store_v1",
 )
-# The one deployable-app file that may name the leased open outside cfg(test).
-# It must carry the leading Linux test-support file gate below. Remove this
-# allowance when the activation slice lands.
-LEASED_OPEN = "open_leased_owner_store_v1"
-LEASED_OPEN_APP_ALLOWANCE = ("apps/piglor-gateway/src/profile_serve.rs",)
-LEASED_OPEN_FILE_GATE = re.compile(
-    r'\A\s*#!\[\s*cfg\s*\(\s*all\s*\(\s*target_os\s*=\s*"linux"\s*,\s*'
-    r'any\s*\(\s*test\s*,\s*feature\s*=\s*"test-support"\s*\)\s*\)\s*\)\s*\]'
-)
 PORTS = ("EnrollmentPort", "UnlockPort")
-PRODUCTION_ALLOWLIST: tuple[str, ...] = ()
+# The production files that may name the activation surface without the gate.
+PRODUCTION_ALLOWLIST: tuple[str, ...] = (
+    "crates/pos-core/src/key_registry/owner_process.rs",
+    "crates/pos-core/src/owner_consent_permit.rs",
+    "crates/pos-owner-adapter/src/ceremony.rs",
+    "crates/pos-owner-adapter/src/destruction.rs",
+    "crates/pos-owner-adapter/src/enrollment.rs",
+    "crates/pos-owner-adapter/src/enrollment/discard.rs",
+    "crates/pos-owner-adapter/src/inventory.rs",
+    "crates/pos-owner-adapter/src/orphan_recovery.rs",
+    "crates/pos-owner-adapter/src/root.rs",
+    "crates/pos-owner-adapter/src/unlock.rs",
+    "crates/pos-owner-bridge/src/encryptor_lock/linux.rs",
+    "crates/pos-owner-bridge/src/encryptor_lock/linux/nonce_ledger.rs",
+    "crates/pos-owner-bridge/src/encryptor_lock/linux/nonce_ledger/provision.rs",
+    "crates/pos-owner-bridge/src/encryptor_lock/linux/nonce_ledger/replace.rs",
+    "crates/pos-owner-bridge/src/encryptor_lock/linux/owner_session.rs",
+    "crates/pos-owner-bridge/src/encryptor_lock/linux/subject_keys.rs",
+    "crates/pos-owner-bridge/src/encryptor_lock/linux/subject_keys/delete.rs",
+    "crates/pos-store/src/owner_store_composition.rs",
+    "crates/pos-store/src/sqlite/gateway_consent_lease.rs",
+    "crates/pos-store/src/sqlite/owner_store_adapters.rs",
+    "crates/pos-store/src/sqlite/owner_store_binding.rs",
+    "crates/pos-store/src/sqlite/subject_key_staging.rs",
+    "crates/pos-store/src/sqlite/subject_key_staging/destroy.rs",
+    "crates/pos-store/src/sqlite/subject_key_staging/owner_signing.rs",
+)
+# A deployable composition outside `apps/piglor-owner` may name only the listed
+# names: the Gateway's profile serve opens the owner store under its lease.
+PRODUCTION_APP_NAMES: dict[str, tuple[str, ...]] = {
+    "apps/piglor-gateway/src/profile_serve.rs": ("open_leased_owner_store_v1",),
+}
 PRODUCTION_APP_PREFIX = "apps/piglor-owner/"
 NAMES = "|".join((*TYPES, *PORTS))
 TYPE_NAMES = "|".join(TYPES)
@@ -112,8 +133,8 @@ def without_test_items(code: str) -> str:
 def check_source(
     relative: str,
     text: str,
-    allowlist: tuple[str, ...] = PRODUCTION_ALLOWLIST,
-    allowance: tuple[str, ...] = (),
+    allowlist: tuple[str, ...] = (),
+    app_names: dict[str, tuple[str, ...]] | None = None,
 ) -> list[str]:
     """Check real tokens and the actual file-leading gate, not quoted examples.
 
@@ -130,8 +151,8 @@ def check_source(
         identifier = re.match(r"r#(\w+)", text[offset:])
         if identifier and identifier[1] in (*TYPES, *PORTS):
             errors.append("raw identifier hides an activation type or owner port")
-    if relative in allowance and LEASED_OPEN_FILE_GATE.match(strip_comments(text)):
-        code = re.sub(rf"\b{LEASED_OPEN}\b", " " * len(LEASED_OPEN), code)
+    for name in (app_names or {}).get(relative, ()):
+        code = re.sub(rf"\b{name}\b", " " * len(name), code)
     allowed = relative in allowlist
     gated = allowed or FILE_GATE.match(strip_comments(text)) is not None
     nonfake = any(
@@ -176,29 +197,34 @@ def allowlist_errors(root: Path, allowlist: tuple[str, ...]) -> list[str]:
     return errors
 
 
-def allowance_errors(root: Path, allowance: tuple[str, ...]) -> list[str]:
+def app_name_errors(root: Path, app_names: dict[str, tuple[str, ...]]) -> list[str]:
     errors = []
-    for relative in allowance:
+    for relative, names in app_names.items():
         path = root / relative
         if unvisited(relative) or not path.is_file():
-            errors.append(f"{relative}: leased open allowance entry does not exist")
-        elif not LEASED_OPEN_FILE_GATE.match(strip_comments(path.read_text(encoding="utf-8"))):
-            errors.append(f"{relative}: leased open allowance entry lacks its file gate")
+            errors.append(f"{relative}: production app entry does not exist")
+            continue
+        code = without_test_items(scan(path.read_text(encoding="utf-8")).code)
+        errors.extend(
+            f"{relative}: production app entry no longer names {name}"
+            for name in names
+            if not re.search(rf"\b{name}\b", code)
+        )
     return errors
 
 
 def violations(
     root: Path,
-    allowlist: tuple[str, ...] = PRODUCTION_ALLOWLIST,
-    allowance: tuple[str, ...] = (),
+    allowlist: tuple[str, ...] = (),
+    app_names: dict[str, tuple[str, ...]] | None = None,
 ) -> list[str]:
-    errors = [*allowlist_errors(root, allowlist), *allowance_errors(root, allowance)]
+    errors = [*allowlist_errors(root, allowlist), *app_name_errors(root, app_names or {})]
     for path in sorted(root.rglob("*.rs")):
         relative = path.relative_to(root)
         if relative.parts[0] in SKIPPED_PARTS:
             continue
         text = path.read_text(encoding="utf-8")
-        errors.extend(check_source(relative.as_posix(), text, allowlist, allowance))
+        errors.extend(check_source(relative.as_posix(), text, allowlist, app_names))
     return errors
 
 
@@ -206,11 +232,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     errors = violations(
-        parser.parse_args().root.resolve(), allowance=LEASED_OPEN_APP_ALLOWANCE
+        parser.parse_args().root.resolve(), PRODUCTION_ALLOWLIST, PRODUCTION_APP_NAMES
     )
     if errors:
         raise SystemExit("\n".join(errors))
-    print("subject-encryption activation remains confined to test support")
+    print("the subject-encryption surface is confined to its listed files and tests")
 
 
 if __name__ == "__main__":

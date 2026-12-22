@@ -1,8 +1,4 @@
-#![cfg(all(
-    feature = "sqlite",
-    target_os = "linux",
-    any(test, feature = "test-support")
-))]
+#![cfg(all(feature = "sqlite", target_os = "linux"))]
 //! The shared owner field-read delivery over a [`SubjectKeyringV1`].
 
 use pos_core::{

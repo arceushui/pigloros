@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! Process-local admission selected by ADR-121, without a qualified store constructor.
 //!
 //! A trusted composition root must retain one shared `Arc<OwnerStoreAdmissionV1>`

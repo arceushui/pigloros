@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use std::collections::BTreeSet;
 
 use pos_crypto::subject_nonce_ledger::{

@@ -3,10 +3,10 @@
 mod consent_revocation;
 mod consent_snapshot;
 mod consent_snapshot_sender;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 mod fence_frozen;
 mod fence_ready;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub use consent_revocation::{
     ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
 };
@@ -2119,7 +2119,7 @@ pub struct ErasureExecutionHostV1 {
     fence_readiness: Option<pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1>,
     consent_read_authority: Option<ConsentAuthority>,
     consent_read_required: bool,
-    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    #[cfg(target_os = "linux")]
     consent_revocation_signer: Option<GatewayRevocationSignerV1>,
     #[cfg(test)]
     fail_inventory_publication: bool,
@@ -2214,7 +2214,7 @@ impl ErasureExecutionHostV1 {
             fence_readiness: None,
             consent_read_authority: None,
             consent_read_required: false,
-            #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+            #[cfg(target_os = "linux")]
             consent_revocation_signer: None,
             #[cfg(test)]
             fail_inventory_publication: false,
@@ -8217,7 +8217,7 @@ mod tests {
             Ok(pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1::NoFenceTable)
         }
 
-        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        #[cfg(target_os = "linux")]
         fn timeline_has_fence_rows(&self, _timeline: TimelineId) -> Result<bool, CoreError> {
             Ok(false)
         }
@@ -8264,7 +8264,7 @@ mod tests {
     }
 
     impl super::consent_revocation::ConsentRevocationJournalPortV1 for FaultStoreV1 {
-        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        #[cfg(target_os = "linux")]
         fn consent_journal_store(
             &self,
         ) -> Option<&dyn super::consent_revocation::ConsentRevocationJournalStoreV1> {

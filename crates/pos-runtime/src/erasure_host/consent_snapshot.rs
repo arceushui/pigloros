@@ -50,7 +50,7 @@ pub(super) trait ConsentSnapshotPortV1 {
     ) -> Result<(), ConsentAuthorityErrorV1>;
 }
 
-#[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+#[cfg(not(target_os = "linux"))]
 const fn unused_backoff(_: &mut dyn FnMut(Duration)) {}
 
 impl ConsentSnapshotPortV1 for pos_store::sqlite::SqliteStore {
@@ -60,7 +60,7 @@ impl ConsentSnapshotPortV1 for pos_store::sqlite::SqliteStore {
         sleep: &mut dyn FnMut(Duration),
         read: &mut dyn FnMut(&dyn EventStore),
     ) -> Result<(), ConsentAuthorityErrorV1> {
-        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        #[cfg(target_os = "linux")]
         {
             use pos_store::sqlite::consent_authority_fence::{
                 read_in_consent_snapshot, ConsentSnapshotErrorV1,
@@ -74,7 +74,7 @@ impl ConsentSnapshotPortV1 for pos_store::sqlite::SqliteStore {
                 | ConsentSnapshotErrorV1::Read(refusal) => refusal,
             })
         }
-        #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+        #[cfg(not(target_os = "linux"))]
         {
             unused_backoff(sleep);
             authority.require_serving().map(|()| read(self))
@@ -86,13 +86,13 @@ impl ConsentSnapshotPortV1 for pos_store::sqlite::SqliteStore {
         authority: &ConsentAuthority,
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<(), ConsentAuthorityErrorV1> {
-        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        #[cfg(target_os = "linux")]
         {
             pos_store::sqlite::consent_authority_fence::begin_consent_snapshot(
                 self, authority, sleep,
             )
         }
-        #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+        #[cfg(not(target_os = "linux"))]
         {
             unused_backoff(sleep);
             authority.require_serving()
@@ -103,11 +103,11 @@ impl ConsentSnapshotPortV1 for pos_store::sqlite::SqliteStore {
         &self,
         authority: &ConsentAuthority,
     ) -> Result<(), ConsentAuthorityErrorV1> {
-        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        #[cfg(target_os = "linux")]
         {
             pos_store::sqlite::consent_authority_fence::end_consent_snapshot(self, authority)
         }
-        #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+        #[cfg(not(target_os = "linux"))]
         {
             authority.require_serving()
         }
@@ -117,13 +117,13 @@ impl ConsentSnapshotPortV1 for pos_store::sqlite::SqliteStore {
         &self,
         authority: &ConsentAuthority,
     ) -> Result<(), ConsentAuthorityErrorV1> {
-        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        #[cfg(target_os = "linux")]
         {
             pos_store::sqlite::consent_authority_fence::require_consent_in_open_transaction(
                 self, authority,
             )
         }
-        #[cfg(not(all(target_os = "linux", any(test, feature = "test-support"))))]
+        #[cfg(not(target_os = "linux"))]
         {
             authority.require_serving()
         }

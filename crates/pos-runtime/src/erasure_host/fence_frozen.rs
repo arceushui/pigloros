@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The Gateway's read of the B6 fence rows to tell a frozen Timeline from a failed read.
 
 use super::{ErasureExecutionHostV1, ErasureHostErrorV1, ErasureReadSenderV1, MapStoreErrorV1};

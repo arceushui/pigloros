@@ -96,7 +96,7 @@ pub use erasure_host::{
     LocalErasureSubmissionBindingV1, LocalErasureSubmissionV1, LocalErasureSubmitErrorV1,
     LocalFreezePreparationV1,
 };
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub use erasure_host::{
     ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
 };

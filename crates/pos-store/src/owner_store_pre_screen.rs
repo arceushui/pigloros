@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! ADR-137 L4 step 1: the pre-screen of an installed store's main candidate.
 //!
 //! With no admission or interlock held, the pre-screen opens the database
@@ -10,8 +9,8 @@
 //! the qualified constructor take it from there by reference and never derive
 //! a key from the path again (ADR-137 Amendment 1, ADR-123 Amendment 1).
 //!
-//! The key is coordination state, not key, consent or store authority. This
-//! module creates nothing and stays test-support gated until #1438.
+//! The key is coordination state, not key, consent or store authority. module
+//! creates nothing.
 
 use std::path::Path;
 
@@ -29,7 +28,7 @@ pub struct OwnerStorePreScreenV1 {
 }
 
 impl OwnerStorePreScreenV1 {
-    /// Pre-screen `main_basename` in an explicit private test database
+    /// Pre-screen `main_basename` in an explicit private database
     /// directory, or `None` for bad metadata or a failed lookup.
     pub(crate) fn screen(test_database_directory: &Path, main_basename: &str) -> Option<Self> {
         CheckedNamespace::open(test_database_directory, main_basename)

@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The ADR-121 owner field-read port over the qualified owner store (#1557).
 //!
 //! [`OwnerSubjectFieldReaderV1`] implements
@@ -37,8 +37,6 @@
 //! or a present row refuses as fenced. A connection without a write
 //! transaction, which `guarded` never gives, is an infrastructure failure and
 //! refuses as unavailable.
-//!
-//! Everything here stays test-support gated until owner activation (#1438).
 
 use std::any::Any;
 use std::convert::Infallible;

@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use std::sync::Mutex;
 
 use pos_core::{EntityId, KeyIdentityV1};

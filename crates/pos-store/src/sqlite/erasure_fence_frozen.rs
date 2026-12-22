@@ -1,10 +1,9 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The exact-Timeline read of the B6 erasure fence rows for the Gateway's
 //! consent catch-up.
 //!
 //! A Timeline is frozen when a well-formed row exists for it. The table is
-//! created only in Linux test-support builds, so the read is compiled only
-//! there.
+//! created only on Linux, so the read is compiled only there.
 
 use pos_core::{error::CoreError, ids::TimelineId};
 use rusqlite::params;

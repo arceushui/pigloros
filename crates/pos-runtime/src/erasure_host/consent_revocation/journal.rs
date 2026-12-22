@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The Gateway's consent revocation journal through the host store.
 
 use super::super::{ErasureCommandSenderV1, ErasureExecutionHostV1, ErasureHostErrorV1};

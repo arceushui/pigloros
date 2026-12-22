@@ -1,8 +1,4 @@
-#![cfg(all(
-    feature = "sqlite",
-    target_os = "linux",
-    any(test, feature = "test-support")
-))]
+#![cfg(all(feature = "sqlite", target_os = "linux"))]
 //! The owner write API for one consent grant over the qualified owner store.
 //!
 //! [`append_owner_consent_grant`] is the owner process's only consent grant
@@ -16,9 +12,8 @@
 //! committed at. Every refusal after the reservation spends its counter.
 //!
 //! The retry identity is derived from the subject, the grantee, the grant's
-//! ordinal in its document and the digest of the document bytes, so running
-//! the same command again finds its receipt and a changed document is a new
-//! request. Everything here stays test-support gated until owner activation.
+//! ordinal in its document and the digest of the document bytes, so running the
+//! same command again finds its receipt and a changed document is a new request.
 
 use pos_core::{
     CanonicalBytes, ConsentGrantPolicyV1, EntityId, KeyIdentityV1, KeyRegistryStateV1,

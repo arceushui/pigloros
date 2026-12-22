@@ -1,15 +1,15 @@
 //! The store side of the Gateway's consent revocation journal.
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 mod journal;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub use journal::{
     ConsentRevocationJournalV1, GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1,
 };
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 use pos_core::{ConsentLeaseGenerationV1, TimelineId};
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 use pos_store::sqlite::{
     consent_revocation_signing::ConsentRevocationSigningV1,
     consent_revocation_types::{
@@ -19,11 +19,11 @@ use pos_store::sqlite::{
     },
     consent_revocation_writers::{ConsentRevocationAppendRequestV1, RestampedPendingV1},
 };
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 /// The journal writers a journal-bearing store offers the host.
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub(super) trait ConsentRevocationJournalStoreV1 {
     /// Record the durable intent to revoke one session.
     fn begin_consent_revocation_intent(
@@ -68,11 +68,11 @@ pub(super) trait ConsentRevocationJournalStoreV1 {
 /// The store side of the revocation journal.
 pub(super) trait ConsentRevocationJournalPortV1 {
     /// The journal-bearing store, or `None` for an adapter that has no journal.
-    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    #[cfg(target_os = "linux")]
     fn consent_journal_store(&self) -> Option<&dyn ConsentRevocationJournalStoreV1>;
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 impl ConsentRevocationJournalStoreV1 for pos_store::sqlite::SqliteStore {
     fn begin_consent_revocation_intent(
         &self,
@@ -120,14 +120,14 @@ impl ConsentRevocationJournalStoreV1 for pos_store::sqlite::SqliteStore {
 }
 
 impl ConsentRevocationJournalPortV1 for pos_store::sqlite::SqliteStore {
-    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    #[cfg(target_os = "linux")]
     fn consent_journal_store(&self) -> Option<&dyn ConsentRevocationJournalStoreV1> {
         Some(self)
     }
 }
 
 impl ConsentRevocationJournalPortV1 for pos_store::memory::MemoryStore {
-    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    #[cfg(target_os = "linux")]
     fn consent_journal_store(&self) -> Option<&dyn ConsentRevocationJournalStoreV1> {
         None
     }

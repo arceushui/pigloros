@@ -3,19 +3,19 @@
 use super::{ErasureExecutionHostV1, ErasureHostErrorV1};
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 use super::{
     consent_revocation::{ConsentRevocationJournalPortV1, ConsentRevocationJournalStoreV1},
     consent_snapshot::ConsentSnapshotPortV1,
     fence_ready::ErasureFenceReadyPortV1,
     ErasureCoordinatorCompositionV1,
 };
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 use pos_core::{
     store::EventStore, ConsentAuthority, ConsentAuthorityErrorV1, ConsentLeaseGenerationV1,
     CoreError, ErasureRecoveryLimitsV1, ErasureVerifiedInventoryV1, TimelineId,
 };
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 use pos_store::sqlite::{
     consent_revocation_signing::ConsentRevocationSigningV1,
     consent_revocation_types::{
@@ -27,7 +27,7 @@ use pos_store::sqlite::{
     erasure_fence_ready::{ErasureFenceNotReadyV1, ErasureFenceReadyV1},
     qualified_host_store::{QualifiedHostStoreV1, StoreRefusalV1, StoreRetainedV1},
 };
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -88,7 +88,7 @@ impl QualifiedStorePortV1 for MemoryStore {
     }
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 impl QualifiedStorePortV1 for QualifiedHostStoreV1 {
     fn inventory_baseline_moved(&self) -> Result<bool, ErasureHostErrorV1> {
         Self::inventory_baseline_moved(self).map_err(|refusal| match refusal {
@@ -113,7 +113,7 @@ impl QualifiedStorePortV1 for QualifiedHostStoreV1 {
     }
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 impl ErasureFenceReadyPortV1 for QualifiedHostStoreV1 {
     fn reconcile_fence_rows_for_ready(
         &mut self,
@@ -143,7 +143,7 @@ impl ErasureFenceReadyPortV1 for QualifiedHostStoreV1 {
     }
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 impl ConsentSnapshotPortV1 for QualifiedHostStoreV1 {
     fn in_consent_snapshot(
         &self,
@@ -177,7 +177,7 @@ impl ConsentSnapshotPortV1 for QualifiedHostStoreV1 {
     }
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 impl ConsentRevocationJournalStoreV1 for QualifiedHostStoreV1 {
     fn begin_consent_revocation_intent(
         &self,
@@ -224,14 +224,14 @@ impl ConsentRevocationJournalStoreV1 for QualifiedHostStoreV1 {
     }
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 impl ConsentRevocationJournalPortV1 for QualifiedHostStoreV1 {
     fn consent_journal_store(&self) -> Option<&dyn ConsentRevocationJournalStoreV1> {
         Some(self)
     }
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 impl ErasureExecutionHostV1 {
     /// Recover a host over the qualified owner-store view, with an explicit
     /// authority composition.

@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! ADR-137 L4: the one composition module of the qualified owner store
 //! (Redmine #1565).
 //!
@@ -39,13 +38,12 @@
 //! `ContextQuarantined` is permanent: the guard is retired and no handle is
 //! returned.
 //!
-//! Every step is nonblocking and the first refusal is the result: no later
-//! step runs. Locks are released only in reverse order of acquisition, only
-//! when no connection was opened or after proven disposal. A panic that
-//! unwinds out of step 4, step 5, L5 or the managed close retires every lock
-//! witness before the unwind resumes, because the constructor keeps an
-//! opened connection while it unwinds (ADR-123 §6). Everything here stays
-//! test-support gated until owner activation (#1438).
+//! Every step is nonblocking and the first refusal is the result: no later step
+//! runs. Locks are released only in reverse order of acquisition, only when no
+//! connection was opened or after proven disposal. A panic that unwinds out of
+//! step 4, step 5, L5 or the managed close retires every lock witness before the
+//! unwind resumes, because the constructor keeps an opened connection while it
+//! unwinds.
 
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -111,6 +109,7 @@ impl RetirementSlotV1 {
             .push(guard);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn release_in(&self, directory: &Path) {
         let released = {
             let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
@@ -124,6 +123,7 @@ impl RetirementSlotV1 {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Drop the retired guards of `directory`, for test processes only.
 ///
 /// Their locks and slot places are released, so a test process can open more
@@ -132,6 +132,7 @@ pub fn release_retired_roots_in(directory: &Path) {
     RETIREMENT_SLOT.release_in(directory);
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Close every native connection a test process parked instead of retaining
 /// until exit, for test processes only.
 pub use crate::sqlite::owner_store_binding::reclaim_retained_connections as reclaim_retained_connections_for_test;

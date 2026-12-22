@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use std::fs::File;
 use std::io::{self, Write as _};
 

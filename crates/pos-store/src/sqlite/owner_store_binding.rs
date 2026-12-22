@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! Native half of the ADR-123 qualified owner-store binding (Redmine #1547).
 //!
 //! `SqliteStore` keeps its connection private to this module tree, so the
@@ -35,10 +34,10 @@
 //! object is the screened one and keeps that same interlock through the
 //! recheck, the claim and the native open (ADR-123 §4).
 //!
-//! A failed diagnostic query (`sqlite_filestat` missing, over the length
-//! limit or malformed) always retains and quarantines, never a clean
-//! `Unavailable` with disposal: the connection's native owner is uncertain.
-//! This is conservative and reachable only in test-support builds.
+//! A failed diagnostic query (`sqlite_filestat` missing, over the length limit
+//! or malformed) always retains and quarantines, never a clean `Unavailable`
+//! with disposal: the connection's native owner is uncertain. This is
+//! conservative.
 //!
 //! The constructor takes the root guard of
 //! [`crate::owner_store_composition`] by reference and reads the pre-screen

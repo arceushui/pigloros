@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The Gateway signature on the `consent.revoked.v1` Event the journal append writes.
 //!
 //! The append runs inside the journal transaction, so the signing identity is
@@ -7,8 +7,6 @@
 //! destroyed or pending destruction refuses the append with
 //! [`super::consent_revocation_types::ConsentRevocationJournalErrorV1::SigningIdentityUnavailable`]; the
 //! transaction rolls back and the journal row stays `Pending`.
-//!
-//! Everything here stays test-support gated until owner activation.
 
 use pos_core::{
     CanonicalBytes, CoreError, Event, EventDraft, Hash, KeyIdentityV1, KeyRegistryErrorV1,

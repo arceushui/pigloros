@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! ADR-097 B6 durable erasure fence rows and the owner's exact-Timeline check.
 //!
 //! The Gateway mirrors its ADR-060 erasure lifecycle into one row per subject
@@ -10,8 +10,7 @@
 //! row for the exact Timeline refuses (ADR-097 B6, ADR-121 §3).
 //!
 //! This module owns the table and that read only. The Gateway writers and the
-//! readiness reconciliation are a separate slice. Everything here stays
-//! test-support gated until owner activation (#1438).
+//! readiness reconciliation are a separate slice.
 //!
 //! Only a writable open creates and validates the table. A read-only open
 //! neither creates nor validates it, so a store without the table answers
@@ -21,10 +20,10 @@
 //! - The qualified owner constructor (#1547 P-a1, ADR-123 §4 validate-only)
 //!   must validate this table's exact shape itself, because it opens without
 //!   creating anything.
-//! - Ungating in #1438 must remove both `cfg` gates together, this module's
-//!   and the writable-open call in `sqlite.rs`, and every deployed database
-//!   must be opened writable by the ungated build before the ADR-121 §3a
-//!   install. A store that never gains the table fails closed forever.
+//! - This module's `cfg` gate and the writable-open call in `sqlite.rs` must
+//!   match, and every deployed database must be opened writable by such a build
+//!   before the owner install. A store that never gains the table fails
+//!   closed forever.
 
 use pos_core::{error::CoreError, ids::TimelineId};
 use rusqlite::{params, Connection, OptionalExtension, TransactionState, MAIN_DB};

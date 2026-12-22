@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! ADR-137 L6, L8, L9: the leased consent authority at the store boundary.
 //!
 //! [`read_in_consent_snapshot`] runs a read, such as a token issuance, inside
@@ -15,8 +14,6 @@
 //!
 //! [`SqliteStore::bind_leased_consent_authority`] is the profile-composition
 //! binding: it accepts only a permit whose origin is `Leased`.
-//!
-//! Everything here stays test-support gated until owner activation (#1438).
 
 use std::time::Duration;
 

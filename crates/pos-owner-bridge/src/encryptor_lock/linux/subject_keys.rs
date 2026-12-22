@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read as _};

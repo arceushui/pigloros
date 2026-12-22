@@ -40,7 +40,7 @@ use piglor_gateway::mode_profile::{
     GatewayModeBindingV1, GatewayModeProfileIdV1, GatewayModeStoreLockV1, GatewayNetworkGrantV1,
     GatewayServeCompositionV1,
 };
-#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[cfg(target_os = "linux")]
 use piglor_gateway::profile_serve::{
     start_owner_store_gateway, ProfileServeInputsV1, ProfileServedV1,
 };
@@ -80,7 +80,7 @@ const LOCAL_ERASURE_CREDENTIAL_DIRECTORY: &str =
 const WORLD_BODIES_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-world-bodies-provision.service";
 const FORK_ADMISSION_SOCKET: &str = "/run/pigloros/fork-admission.sock";
-const OWNER_STORE_COMPILED: bool = cfg!(all(target_os = "linux", feature = "test-support"));
+const OWNER_STORE_COMPILED: bool = cfg!(target_os = "linux");
 const USAGE_SYNOPSIS: &str =
     "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|migrate-mode <sqlite-path> --from <profile> --to <profile>|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|version>";
 const MIGRATE_MODE_USAGE: &str =
@@ -274,17 +274,17 @@ fn store_command(
     args: &[String],
     credential_directory: Option<&Path>,
 ) -> Option<Result<(), RunError>> {
-    #[cfg(not(all(target_os = "linux", feature = "test-support")))]
+    #[cfg(not(target_os = "linux"))]
     let _ = credential_directory;
     match args.get(1).map(String::as_str) {
         Some("migrate-mode") => Some(migrate_mode(&args[2..])),
-        #[cfg(all(target_os = "linux", feature = "test-support"))]
+        #[cfg(target_os = "linux")]
         Some("install-owner-store") => Some(install_owner_store(&args[2..], credential_directory)),
         _ => None,
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[cfg(target_os = "linux")]
 fn install_owner_store(
     arguments: &[String],
     credential_directory: Option<&Path>,
@@ -668,7 +668,7 @@ async fn serve_request(
 ) -> Result<(), RunError> {
     let composition = request.composition(&environment);
     verify_gateway_serve_composition_v1(request.profile, &composition)?;
-    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[cfg(target_os = "linux")]
     {
         if request.args.owner_store {
             return serve_owner_store(request, composition, credentials, shutdown, environment)
@@ -714,7 +714,7 @@ async fn serve_sibling_store(
 /// The owner-store serve: the Prediction Ledger loads first, before the store's
 /// lock and lease, then the Gateway starts over the installed store and
 /// serves once its consent recovery is done.
-#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[cfg(target_os = "linux")]
 async fn serve_owner_store(
     request: &ServeRequest,
     composition: GatewayServeCompositionV1,
@@ -1015,7 +1015,7 @@ mod coverage_tests {
         assert!(finish_run(Ok::<(), std::io::Error>(()), Ok::<(), std::io::Error>(()),).is_ok());
     }
 
-    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn install_owner_store_is_dispatched_to_the_installation_command(
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

@@ -1,14 +1,13 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The Gateway's serve composition over an installed owner store.
 //!
 //! The steps run in this order, and the first refusal ends the startup: the
-//! signer credential is opened, the store's in-child mode lock and consent
-//! lease are taken and the lease generation committed, the Gateway's
-//! revocation signer is loaded from the store's key registry, the host
-//! recovers over the qualified store, the store's execution-mode binding is
-//! checked, the Local Principal is loaded, and the profile startup recovers
-//! the interrupted revocation. A refusal after the store was opened closes it.
-//! This module is available only in tests and `test-support` builds.
+//! signer credential is opened, the store's in-child mode lock and consent lease
+//! are taken and the lease generation committed, the Gateway's revocation signer
+//! is loaded from the store's key registry, the host recovers over the qualified
+//! store, the store's execution-mode binding is checked, the Local Principal is
+//! loaded, and the profile startup recovers the interrupted revocation. A
+//! refusal after the store was opened closes it.
 
 use std::{io, path::Path, sync::Arc};
 

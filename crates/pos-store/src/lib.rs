@@ -110,36 +110,25 @@ pub mod fork_event_authority;
 pub mod fork_manifest_publication;
 pub mod fork_replay;
 pub mod memory;
-#[cfg(any(test, feature = "test-support"))]
 pub mod owner_store_admission;
-#[cfg(all(
-    feature = "sqlite",
-    target_os = "linux",
-    any(test, feature = "test-support")
-))]
+#[cfg(all(feature = "sqlite", target_os = "linux"))]
 pub mod owner_store_binding;
-#[cfg(all(
-    feature = "sqlite",
-    target_os = "linux",
-    any(test, feature = "test-support")
-))]
+#[cfg(all(feature = "sqlite", target_os = "linux"))]
 pub mod owner_store_composition;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod owner_store_installation;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod owner_store_interlock;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod owner_store_mode_lock;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod owner_store_pre_screen;
 #[cfg(target_os = "linux")]
 pub mod plugin_trust_registry;
 #[cfg(target_os = "linux")]
 pub mod protected_sqlite_namespace;
 pub mod stitch;
-#[cfg(any(test, feature = "test-support"))]
 pub mod subject_data_consumer;
-#[cfg(any(test, feature = "test-support"))]
 pub mod subject_nonce_reservation;
 mod timeline_range;
 pub mod trusted_clock;
@@ -495,11 +484,7 @@ fn finalize_timeline_signing_event(
 /// Neither check runs a crypto operation; both only fix the identities that
 /// the caller's serialization boundary keeps unchanged through commit. The
 /// caller must already have pinned the signing identity's role.
-#[cfg(all(
-    feature = "sqlite",
-    target_os = "linux",
-    any(test, feature = "test-support")
-))]
+#[cfg(all(feature = "sqlite", target_os = "linux"))]
 fn authorize_prepared_subject_append(
     registry: &mut pos_core::KeyRegistryStateV1,
     authorization: &pos_core::PreparedSubjectAppendAuthorizationV1,
@@ -515,11 +500,7 @@ fn authorize_prepared_subject_append(
 }
 
 /// Authorize the prepared append's signing identity against the registry.
-#[cfg(all(
-    feature = "sqlite",
-    target_os = "linux",
-    any(test, feature = "test-support")
-))]
+#[cfg(all(feature = "sqlite", target_os = "linux"))]
 fn authorize_prepared_timeline_signing(
     registry: &mut pos_core::KeyRegistryStateV1,
     authorization: &pos_core::PreparedSubjectAppendAuthorizationV1,
@@ -1546,11 +1527,7 @@ impl ConsentPermitBinding {
     }
 
     /// The bound owner consent permit, if any.
-    #[cfg(all(
-        feature = "sqlite",
-        target_os = "linux",
-        any(test, feature = "test-support")
-    ))]
+    #[cfg(all(feature = "sqlite", target_os = "linux"))]
     pub(crate) const fn owner(&self) -> Option<pos_core::OwnerConsentPermitV1> {
         self.owner
     }

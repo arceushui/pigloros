@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! Registration of the owner process's own signing identity.
 //!
 //! The identity is the fixed pair `OWNER_SIGNING_OWNER_ID` and

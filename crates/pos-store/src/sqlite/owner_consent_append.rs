@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The owner consent grant append over the qualified owner store.
 //!
 //! One call of [`append_owner_consent_data`] runs, in the store's one guarded

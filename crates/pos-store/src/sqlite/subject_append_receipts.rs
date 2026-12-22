@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! ADR-137 A1-A2 subject-data append receipts and the owner append-MAC key.
 //!
 //! A subject-data append has no durable intent (A1). Exactly-once comes from
@@ -8,17 +8,16 @@
 //! the custody of the owner append-MAC key file `subject-append-mac.v1.key`.
 //!
 //! The gate order of the combined append (A5), the predecessor check (A3) and
-//! the owner write API that calls these functions are other slices. Gate 1,
-//! the `OwnerConsentPermitV1` binding, is already the store's
-//! `bind_owner_consent_permit`. Everything here stays test-support gated
-//! until owner activation (#1438).
+//! the owner write API that calls these functions are other slices. Gate 1, the
+//! `OwnerConsentPermitV1` binding, is already the store's
+//! `bind_owner_consent_permit`.
 //!
-//! Only a writable open creates the table. A read-only open neither creates
-//! nor validates it: when the table is absent a lookup answers
+//! Only a writable open creates the table. A read-only open neither creates nor
+//! validates it: when the table is absent a lookup answers
 //! [`SubjectAppendReceiptRefusalV1::Unreadable`], but when the table exists a
-//! lookup answers from it without validating its shape. The qualified owner
-//! open validates the table shape itself. Ungating must remove both `cfg`
-//! gates (this module's and the writable-open call in `sqlite.rs`) together.
+//! lookup answers from it without validating its shape. The qualified owner open
+//! validates the table shape itself. This module's `cfg` gate and the
+//! writable-open call in `sqlite.rs` must match.
 
 use std::{
     fmt,

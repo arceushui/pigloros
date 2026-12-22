@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 use pos_crypto::subject_key::SubjectKeyWrapV1;
 use pos_owner_bridge::encryptor_lock::linux::{
     SubjectEncryptorLock, SubjectKeyArtifactContent, SubjectKeyArtifactEntry,

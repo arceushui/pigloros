@@ -1,12 +1,11 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! Gateway offline store installation command.
 //!
-//! It takes the sibling mode lock exclusively and nonblocking,
-//! holds it through the step, and runs the pos-store quiescent installation.
-//! A Gateway composed without the profile, or another installer, holds that
-//! lock, so contention refuses before anything is created. It also registers
-//! the Gateway revocation signer from its protected credential. This command
-//! is available only in tests and `test-support` builds.
+//! It takes the sibling mode lock exclusively and nonblocking, holds it through
+//! the step, and runs the pos-store quiescent installation. A Gateway composed
+//! without the profile, or another installer, holds that lock, so contention
+//! refuses before anything is created. It also registers the Gateway revocation
+//! signer from its protected credential.
 
 use std::path::Path;
 

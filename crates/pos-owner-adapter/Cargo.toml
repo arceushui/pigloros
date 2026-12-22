@@ -7,31 +7,23 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Kept behind this feature so deployable dependency graphs do not pull in the
-# gated encryptor lock and owner store adapters.
-test-support = [
-  "pos-owner-bridge/test-support",
-  "dep:pos-store",
-  "pos-store/test-support",
-  "dep:ed25519-dalek",
-  "dep:rand",
-  "dep:rustix",
-]
+# Acceptance fixtures only. Never enable it in a deployable graph.
+test-support = ["pos-owner-bridge/test-support", "pos-store/test-support"]
 
 [dependencies]
 pos-core = { path = "../pos-core" }
 pos-crypto = { path = "../pos-crypto" }
 pos-owner-bridge = { path = "../pos-owner-bridge" }
 pos-owner-bridge-codec = { path = "../pos-owner-bridge-codec" }
-pos-store = { path = "../pos-store", optional = true }
 thiserror = { workspace = true }
 ulid = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ed25519-dalek = { workspace = true, optional = true }
-rand = { workspace = true, optional = true }
-rustix = { workspace = true, optional = true, features = ["process"] }
+ed25519-dalek = { workspace = true }
+pos-store = { path = "../pos-store" }
+rand = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 pos-owner-bridge = { path = "../pos-owner-bridge", features = ["test-support"] }

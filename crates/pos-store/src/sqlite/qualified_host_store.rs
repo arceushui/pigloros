@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! The host's store ports over the qualified owner-store connection.
 //!
 //! Each port call is one guarded operation: admission, the interlock through
@@ -96,9 +95,11 @@ struct ViewStateV1 {
     span: Option<OwnerStoreSpanV1>,
     span_kind: SpanKindV1,
     refusal: Option<StoreRefusalV1>,
+    #[cfg(any(test, feature = "test-support"))]
     schedule: RefusalScheduleV1,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Refuses every guard acquisition from the configured one on, for tests that
 /// must reach a call inside a longer host command.
 #[derive(Default)]
@@ -107,6 +108,7 @@ struct RefusalScheduleV1 {
     calls: u32,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl RefusalScheduleV1 {
     fn next(&mut self) -> Option<StoreRefusalV1> {
         self.calls = self.calls.saturating_add(1);
@@ -141,6 +143,7 @@ impl ViewStateV1 {
         &mut self,
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<OwnerStoreSpanV1, StoreRefusalV1> {
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(kind) = self.schedule.next() {
             return Err(kind);
         }
@@ -268,12 +271,14 @@ impl QualifiedHostStoreV1 {
                 span: None,
                 span_kind: SpanKindV1::Interval,
                 refusal: None,
+                #[cfg(any(test, feature = "test-support"))]
                 schedule: RefusalScheduleV1::default(),
             }),
             sleep: Box::new(sleep),
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Refuse every guard acquisition from the `from_call`th one on with
     /// `kind`, for tests that must reach a call inside a longer command.
     #[doc(hidden)]
@@ -501,6 +506,7 @@ impl QualifiedHostStoreV1 {
         self.call(|store| store.timeline_has_erasure_fence_rows(timeline))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Plant one valid fence row of the exact Timeline for a test.
     ///
     /// # Errors
@@ -513,6 +519,7 @@ impl QualifiedHostStoreV1 {
         self.call(|store| store.plant_erasure_fence_row_for_test(timeline, lifecycle_code))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Plant one malformed fence row of the exact Timeline for a test.
     ///
     /// # Errors

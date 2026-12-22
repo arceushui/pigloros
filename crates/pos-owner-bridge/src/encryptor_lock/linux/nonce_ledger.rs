@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use std::io::{self, Read as _};
 
 use rustix::fd::OwnedFd;

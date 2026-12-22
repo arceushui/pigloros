@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 use std::time::Duration;
 
 use pos_core::error::CoreError;

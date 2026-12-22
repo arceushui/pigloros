@@ -5,25 +5,25 @@
     feature(coverage_attribute)
 )]
 
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod app;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod cmd;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod command;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod confirm;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod env;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod error;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod host;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod linux_env;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod session;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(target_os = "linux")]
 pub mod subject;
 #[cfg(target_os = "linux")]
 #[cfg(any(test, feature = "test-support"))]
@@ -34,7 +34,7 @@ pub mod test_support;
 pub use pos_owner_bridge_windows::owner_startup as run;
 
 /// Run the one-shot owner command named by the process arguments.
-#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[cfg(target_os = "linux")]
 #[must_use]
 pub fn linux_main() -> std::process::ExitCode {
     std::process::ExitCode::from(app::execute(
@@ -48,8 +48,8 @@ pub fn linux_main() -> std::process::ExitCode {
 /// # Errors
 ///
 /// Always returns `Unavailable(PlatformUnsupported)` on targets without a
-/// Windows or an activated Linux owner surface.
-#[cfg(not(any(windows, all(target_os = "linux", feature = "test-support"))))]
+/// Windows or a Linux owner surface.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub const fn run() -> Result<(), pos_owner_bridge::BridgeError> {
     Err(pos_owner_bridge::BridgeError::Unavailable(
         pos_owner_bridge::UnavailableCode::PlatformUnsupported,

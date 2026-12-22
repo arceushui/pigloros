@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use rustix::fs::{self, AtFlags};
 use rustix::io::Errno;
 

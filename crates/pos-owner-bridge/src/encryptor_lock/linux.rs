@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use std::path::Path;
 
 use rustix::fd::{AsFd, OwnedFd};

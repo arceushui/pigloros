@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use std::io;
 
 use super::super::commit::{CommitStage, StagedFile};

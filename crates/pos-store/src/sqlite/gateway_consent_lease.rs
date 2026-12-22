@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! ADR-137 L2-L6: the Gateway consent lease, its store generation and fence.
 //!
 //! In profile composition exactly one Gateway process per store holds a
@@ -27,8 +26,6 @@
 //! `IdentityMismatch` (ADR-137 I8 as amended).
 //! [`require_current_consent_lease_generation`] is the L6 store fence that
 //! every guarded transaction runs first.
-//!
-//! Everything here stays test-support gated until owner activation (#1438).
 //!
 //! A writable open creates and validates the table; the qualified owner-store
 //! open validates it without creating it, so a store without it fails closed.

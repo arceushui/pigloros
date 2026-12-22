@@ -1,4 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
 //! Durable SNL1 subject-nonce reservation over checked ledger storage.
 //!
 //! [`DurableSubjectNonceReservationV1`] implements
@@ -18,8 +17,6 @@
 //! A later call re-reads the ledger and either finds the successor row and
 //! returns the next counter, or finds the old row, whose counter was never
 //! returned.
-//!
-//! Available in unit tests and with the `test-support` feature.
 
 use pos_core::{Hash, KeyIdentityV1, KeyRoleV1};
 use pos_crypto::subject_key::SubjectKeyUseV1;

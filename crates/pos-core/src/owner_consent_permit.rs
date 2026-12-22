@@ -1,9 +1,7 @@
-#![cfg(any(test, feature = "test-support"))]
 //! The owner V2 consent permit mint (ADR-137 L8, G2).
 //!
-//! It stays in this test-support-gated module until activation (#1438):
-//! minting an [`OwnerConsentPermitV1`] outside test support is activation
-//! surface item (viii).
+//! Minting an [`OwnerConsentPermitV1`] is activation surface item (viii): only
+//! the owner composition root does it.
 
 use crate::consent::OwnerConsentPermitV1;
 use crate::CoreError;

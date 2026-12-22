@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! ADR-097 B6 readiness reconciliation of the erasure fence rows.
 //!
 //! The fence rows are written in the erasure CAS transaction, so a crash, an
@@ -31,17 +31,15 @@
 //! recovery cannot be reconciled against a stale view.
 //!
 //! Extra or corrupt rows are refused, not repaired: they need operator repair,
-//! and no repair path exists yet. A follow-up ticket or ADR note must define
-//! one before owner activation (#1438). The table read is bounded to one row
-//! more than the chains require, so a corrupt oversized table is refused
-//! without being loaded whole.
+//! and no repair path exists yet. The table read is bounded to one row more than
+//! the chains require, so a corrupt oversized table is refused without being
+//! loaded whole.
 //!
-//! The Gateway reports Ready only after this returns `Ok`. Like the table
-//! itself, this module stays test-support gated until owner activation
-//! (#1438); ungating removes the `cfg` gates of all three fence modules and
-//! the calls in `sqlite.rs` together, and the gate of
-//! `erasure_fence_ready.rs`: that entry reports `Skipped` without reconciling when
-//! its gate is closed, so forgetting it would leave the host Ready unchecked.
+//! The Gateway reports Ready only after this returns `Ok`. The `cfg` gates of
+//! all three fence modules, of the calls in `sqlite.rs` and of
+//! `erasure_fence_ready.rs` must match: that entry reports `Skipped` without
+//! reconciling when its gate is closed, which would leave the host Ready
+//! unchecked.
 
 use std::collections::{BTreeMap, BTreeSet};
 

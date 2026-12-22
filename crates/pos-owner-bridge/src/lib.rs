@@ -21,7 +21,6 @@ pub mod unlock;
 #[path = "../tests/support/mod.rs"]
 pub mod encryptor_lock_test_support;
 
-#[cfg(any(test, feature = "test-support"))]
 pub use authenticator::OwnerAuthenticatorPort;
 pub use bridge::{BridgeConfig, OwnerBridge, RestartProgress};
 pub use enroll::{

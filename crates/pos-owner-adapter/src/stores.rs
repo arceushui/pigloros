@@ -1,5 +1,3 @@
-#![cfg(any(test, feature = "test-support"))]
-
 use pos_core::{error::CoreError, EntityId, Hash, TimelineId};
 use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;

@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#![cfg(target_os = "linux")]
 //! The one tag-aware lookup of the latest value of a subject field.
 //!
 //! `latest_subject_field_event` finds the latest committed `subject.data.v1`
