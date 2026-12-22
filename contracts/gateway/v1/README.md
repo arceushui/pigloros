@@ -462,15 +462,16 @@ Decision Preview.
   is not `complete` has none. A transient read failure writes no result, and the read is retried
   later. `measures_outcome` is `complete`, or `failed` with `input-deleted` or
   `internal-safe-failure`, never retryable, and then no value or statistic is given.
-- **Statistics.** Per condition and measure the result gives one distribution per label (`strict`
-  or `recorded`) and, when a condition mixed served models, one per model key: `count`,
-  `excluded`, `min`, `max`, `sum` and nearest-rank `quantiles` at 100,000, 250,000, 500,000,
-  750,000 and 900,000 parts per million, all null when `count` is 0. Paired differences from the
-  control give the same statistics per pair label and model keys; a pair is `strict` only when
-  both members are. A paired block's `excluded` counts the pairs whose two members are both
-  `complete` and either has no value, once each, with the treatment member's reason, otherwise
-  the control's; a pair with a member that is not `complete` is not counted. A measure with fewer available values than the condition's `min_complete` is
-  `insufficient-members`. A sum or difference lies within ±(2^53 - 1).
+- **Statistics.** Per condition and measure the result gives one distribution per label
+  (`strict` or `recorded`) and, when a condition mixed served models, one per model key:
+  `count`, `excluded`, `min`, `max`, `sum` and nearest-rank `quantiles` at 100,000, 250,000,
+  500,000, 750,000 and 900,000 parts per million, all null when `count` is 0. Paired differences
+  from the control give the same statistics per pair label and model keys; a pair is `strict`
+  only when both members are. A paired block's `excluded` counts the pairs whose two members are
+  both `complete` and either has no value, once each, with the treatment member's reason,
+  otherwise the control's; a pair with a member that is not `complete` is not counted. A measure
+  with fewer available values than the condition's `min_complete` is `insufficient-members`. A
+  sum or difference lies within ±(2^53 - 1).
 - **Measure admission.** In this order:
 
   | Case | Step | Answer |
