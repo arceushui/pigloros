@@ -265,7 +265,9 @@ fn source_head_race_fails_closed_at_the_public_boundary() -> TestResult {
         export_id,
         artifacts(false, false),
     )?;
-    fixture.store.recover_recipient_exports(&fixture.owner)?;
+    fixture
+        .store
+        .recover_recipient_exports(&fixture.authority, &fixture.owner)?;
     assert_not_public(
         &fixture.store,
         &fixture.owner,
@@ -464,6 +466,7 @@ fn interrupted_publications_stay_hidden_and_recover_after_restart() -> TestResul
             expected_before_recovery,
         )?;
 
+        let authority = fixture.authority.clone();
         let (_temporary, mut restarted, restarted_owner) = restart(fixture)?;
         assert_not_public(
             &restarted,
@@ -471,7 +474,7 @@ fn interrupted_publications_stay_hidden_and_recover_after_restart() -> TestResul
             export_id,
             expected_before_recovery,
         )?;
-        restarted.recover_recipient_exports(&restarted_owner)?;
+        restarted.recover_recipient_exports(&authority, &restarted_owner)?;
         assert_not_public(
             &restarted,
             &restarted_owner,
