@@ -1567,9 +1567,9 @@ impl ConsentPermitBinding {
         self.leased_only = true;
     }
 
-    /// Whether this store serves a Gateway permit of `permit`'s origin.
-    pub(crate) const fn accepts(&self, permit: pos_core::ConsentAppendPermit) -> bool {
-        !self.leased_only || permit.origin().generation().is_some()
+    /// Whether this store serves a Gateway authority of `origin`.
+    pub(crate) const fn accepts(&self, origin: pos_core::ConsentAuthorityOriginV1) -> bool {
+        !self.leased_only || origin.generation().is_some()
     }
 
     /// Bind the Gateway consent permit.
@@ -1577,7 +1577,7 @@ impl ConsentPermitBinding {
         &mut self,
         permit: pos_core::ConsentAppendPermit,
     ) -> Result<(), pos_core::CoreError> {
-        if !self.accepts(permit) {
+        if !self.accepts(permit.origin()) {
             return Err(pos_core::CoreError::Storage(
                 "an owner store binds only a leased consent permit".to_owned(),
             ));

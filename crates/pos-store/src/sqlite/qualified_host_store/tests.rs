@@ -1036,3 +1036,26 @@ fn an_unshared_authority_opens_no_snapshot_on_an_owner_store() -> TestResult {
     view.close()?;
     Ok(())
 }
+
+#[test]
+fn an_unshared_authority_does_not_end_a_leased_snapshot() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (view, _) = fixture.view()?;
+    let leased = fixture.authority();
+    view.begin_consent_snapshot(&leased, &mut |_| {})?;
+    let unshared = unshared_authority();
+    assert_eq!(
+        view.end_consent_snapshot(&unshared),
+        Err(ConsentAuthorityErrorV1::LeaseFenced)
+    );
+    assert!(unshared.require_serving().is_err());
+    // The leased snapshot is still open, and a quarantined holder can close it.
+    view.require_consent_in_open_transaction(&leased)?;
+    leased.quarantine(ConsentQuarantineCauseV1::Unknown);
+    assert_eq!(
+        view.end_consent_snapshot(&leased),
+        Err(ConsentAuthorityErrorV1::Quarantined)
+    );
+    view.close()?;
+    Ok(())
+}

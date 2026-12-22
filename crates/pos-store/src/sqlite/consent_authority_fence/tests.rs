@@ -655,6 +655,23 @@ fn contention_refuses_an_opened_snapshot_as_busy_and_leaves_it_serving() -> Test
 }
 
 #[test]
+fn an_owner_store_refuses_an_unshared_end_and_keeps_the_transaction() -> TestResult {
+    let mut store = store_at(3)?;
+    let authority = leased(3)?;
+    assert_eq!(begin(&store, &authority), Ok(()));
+    store.consent_permits.require_leased_gateway();
+    let unshared = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    assert_eq!(
+        end_consent_snapshot(&store, &unshared),
+        Err(ConsentAuthorityErrorV1::LeaseFenced)
+    );
+    assert_eq!(unshared.state(), QUARANTINED);
+    assert!(!store.conn.is_autocommit());
+    assert_eq!(end_consent_snapshot(&store, &authority), Ok(()));
+    Ok(())
+}
+
+#[test]
 fn ending_a_snapshot_reports_a_quarantine_that_happened_during_the_read() -> TestResult {
     let store = store_at(3)?;
     let authority = leased(3)?;
