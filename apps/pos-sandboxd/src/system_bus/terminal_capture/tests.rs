@@ -966,7 +966,7 @@ fn wait_for_executable(child: &mut Child, executable: &std::fs::Metadata) -> boo
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    named()
+    false
 }
 
 #[tokio::test]
