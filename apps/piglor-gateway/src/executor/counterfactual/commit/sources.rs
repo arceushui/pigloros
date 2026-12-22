@@ -24,25 +24,65 @@ pub struct CommitSourcesV1 {
     pub parent_cut_digest: [u8; 32],
 }
 
+/// The values of one room revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomSourcesV1 {
+    /// The descriptor hash.
+    pub descriptor_hash: [u8; 32],
+    /// The scheduler seed.
+    pub scheduler_seed: [u8; 32],
+    /// The Plugin composition hash.
+    pub plugin_composition_hash: [u8; 32],
+}
+
+/// Why the values of a room revision were not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomSourcesErrorV1 {
+    /// No listed revision of the room has the referenced provenance digest.
+    NotFound,
+    /// The room revision did not decode.
+    Unreadable,
+    /// The host refused or failed the room read.
+    Host(ErasureHostErrorV1),
+}
+
 /// Why the values of a room revision and parent cut were not read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitSourcesErrorV1 {
-    /// No listed revision of the room has the referenced provenance digest.
-    RoomNotFound,
-    /// The room revision did not decode.
-    RoomUnreadable,
-    /// The host refused or failed the room read.
-    Room(ErasureHostErrorV1),
+    /// The room revision was not read.
+    Room(RoomSourcesErrorV1),
     /// The parent Timeline refused the read at the cut.
     Parent(ConsentSnapshotReadErrorV1<ErasureHostErrorV1>),
 }
 
-fn room_failure(error: &RoomStoreErrorV1) -> CommitSourcesErrorV1 {
+fn room_failure(error: &RoomStoreErrorV1) -> RoomSourcesErrorV1 {
     match error {
-        RoomStoreErrorV1::NotFound => CommitSourcesErrorV1::RoomNotFound,
-        RoomStoreErrorV1::Store(error) => CommitSourcesErrorV1::Room(error.into()),
-        _ => CommitSourcesErrorV1::RoomUnreadable,
+        RoomStoreErrorV1::NotFound => RoomSourcesErrorV1::NotFound,
+        RoomStoreErrorV1::Store(error) => RoomSourcesErrorV1::Host(error.into()),
+        _ => RoomSourcesErrorV1::Unreadable,
     }
+}
+
+/// Read the values of the referenced room revision.
+///
+/// # Errors
+/// The [`RoomSourcesErrorV1`] of the read.
+pub fn load_room_sources(
+    host: &mut ErasureExecutionHostV1,
+    room: &RoomRevisionRefV1,
+) -> Result<RoomSourcesV1, RoomSourcesErrorV1> {
+    bound_revision(
+        host,
+        EntityId::from_ulid(room.room_id),
+        room.revision,
+        room.provenance_digest,
+    )
+    .map_err(|error| room_failure(&error))
+    .map(|descriptor| RoomSourcesV1 {
+        descriptor_hash: *descriptor.descriptor_hash().as_bytes(),
+        scheduler_seed: descriptor.input().scheduler_seed,
+        plugin_composition_hash: *descriptor.plugin_composition_hash().as_bytes(),
+    })
 }
 
 /// Read the values of the referenced room revision and parent cut.
@@ -54,21 +94,15 @@ pub fn load_commit_sources(
     room: &RoomRevisionRefV1,
     parent_cut: &ParentCutV1,
 ) -> Result<CommitSourcesV1, CommitSourcesErrorV1> {
-    let descriptor = bound_revision(
-        host,
-        EntityId::from_ulid(room.room_id),
-        room.revision,
-        room.provenance_digest,
-    )
-    .map_err(|error| room_failure(&error))?;
+    let room = load_room_sources(host, room).map_err(CommitSourcesErrorV1::Room)?;
     let parent = TimelineId::from_ulid(parent_cut.timeline_id);
     let seq = Seq::from_u64(parent_cut.seq);
     host.read_fenced(|reads| reads.export_chain_hash_at(parent, seq))
         .map_err(CommitSourcesErrorV1::Parent)
         .map(|digest| CommitSourcesV1 {
-            descriptor_hash: *descriptor.descriptor_hash().as_bytes(),
-            scheduler_seed: descriptor.input().scheduler_seed,
-            plugin_composition_hash: *descriptor.plugin_composition_hash().as_bytes(),
+            descriptor_hash: room.descriptor_hash,
+            scheduler_seed: room.scheduler_seed,
+            plugin_composition_hash: room.plugin_composition_hash,
             parent_cut_digest: *digest.as_bytes(),
         })
 }

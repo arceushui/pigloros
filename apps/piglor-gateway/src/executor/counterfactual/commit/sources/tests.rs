@@ -192,7 +192,10 @@ fn another_digest_revision_or_room_is_not_found() {
     ];
     for other in others {
         sources.room = other;
-        assert_eq!(sources.load(1), Err(CommitSourcesErrorV1::RoomNotFound));
+        assert_eq!(
+            sources.load(1),
+            Err(CommitSourcesErrorV1::Room(RoomSourcesErrorV1::NotFound))
+        );
     }
 }
 
@@ -209,15 +212,15 @@ fn a_room_read_failure_keeps_its_cause() {
     let cases = [
         (
             RoomStoreErrorV1::Store(CoreError::ErasureAccessFrozen),
-            CommitSourcesErrorV1::Room(ErasureHostErrorV1::AccessFrozen),
+            RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen),
         ),
         (
             RoomStoreErrorV1::Store(CoreError::ModeBindingStale),
-            CommitSourcesErrorV1::Room(ErasureHostErrorV1::ModeBindingStale),
+            RoomSourcesErrorV1::Host(ErasureHostErrorV1::ModeBindingStale),
         ),
         (
             RoomStoreErrorV1::EventCeiling,
-            CommitSourcesErrorV1::RoomUnreadable,
+            RoomSourcesErrorV1::Unreadable,
         ),
     ];
     for (error, expected) in cases {
@@ -231,5 +234,8 @@ fn a_room_read_failure_keeps_its_cause() {
 fn a_frozen_room_reads_as_not_found() {
     let mut sources = Sources::over(StoreConfig::Memory);
     sources.host.freeze_timeline_for_test(sources.room_timeline);
-    assert_eq!(sources.load(1), Err(CommitSourcesErrorV1::RoomNotFound));
+    assert_eq!(
+        sources.load(1),
+        Err(CommitSourcesErrorV1::Room(RoomSourcesErrorV1::NotFound))
+    );
 }

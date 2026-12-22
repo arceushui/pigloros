@@ -14,7 +14,10 @@ pub use plan::{
     build_content, pinned_authority, request_entity, AdmittedInputsV1, CommitRequestV1,
     StoredContentV1,
 };
-pub use sources::{load_commit_sources, CommitSourcesErrorV1, CommitSourcesV1};
+pub use sources::{
+    load_commit_sources, load_room_sources, CommitSourcesErrorV1, CommitSourcesV1,
+    RoomSourcesErrorV1, RoomSourcesV1,
+};
 pub use values::{GatewayInterventionValuesV1, InterventionValuesErrorV1};
 
 use std::time::Instant;
@@ -290,7 +293,7 @@ fn bound_content(
         .ok_or(CommitErrorV1::Internal)
 }
 
-fn stored_content(
+pub(super) fn stored_content(
     host: &mut ErasureExecutionHostV1,
     entity: EntityId,
     claim: &ClaimRecordV1,

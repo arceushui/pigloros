@@ -183,6 +183,7 @@ fn frontier_bytes_expose_verified_digests() {
     assert_eq!(frontier.as_bytes(), bytes.as_slice());
     assert_eq!(frontier.digest(), trailing_digest(&bytes));
     assert_eq!(frontier.plan_digest(), hash(5));
+    assert_eq!(frontier.parent_cut_digest(), hash(2));
     assert_eq!(frontier.dependency_graph_digest(), hash(6));
 }
 

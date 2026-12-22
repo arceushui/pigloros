@@ -519,21 +519,21 @@ async fn a_revocation_during_a_resume_keeps_the_committed_generation() {
     assert_eq!(store.markers, [expected]);
 }
 
-fn losing_a_room(stop: Option<ConsentStopV1>) -> Store {
+fn losing_a_record(stop: Option<ConsentStopV1>) -> Store {
     Store {
-        held: BTreeMap::from([(0, HeldMemberV1::RoomLost)]),
+        held: BTreeMap::from([(0, HeldMemberV1::Lost)]),
         stops: VecDeque::from([Ok(stop)]),
         ..Store::default()
     }
 }
 
 #[tokio::test]
-async fn a_lost_room_ends_the_claim_with_the_marker_only() {
+async fn a_lost_record_ends_the_claim_with_the_marker_only() {
     let expected = [marker(MemberStateV1::Failed, Some("internal-safe-failure"))];
-    assert_eq!(corrupt_end(losing_a_room(None)).await, expected);
-    let stopped = losing_a_room(Some(ConsentStopV1::Revoked));
+    assert_eq!(corrupt_end(losing_a_record(None)).await, expected);
+    let stopped = losing_a_record(Some(ConsentStopV1::Revoked));
     assert_eq!(corrupt_end(stopped).await, expected);
-    let mut closed = losing_a_room(None);
+    let mut closed = losing_a_record(None);
     assert_eq!(close(&mut closed, 2).await.0, ClaimOutcomeV1::Marked);
     assert!(closed.results.is_empty());
     assert_eq!(closed.markers, expected);

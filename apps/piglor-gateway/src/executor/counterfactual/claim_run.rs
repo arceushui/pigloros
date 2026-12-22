@@ -69,9 +69,9 @@ pub enum HeldMemberV1 {
         /// The last committed Tick.
         committed_through_tick: u64,
     },
-    /// The member committed a generation and its room revision is missing or
-    /// does not decode, which ends the claim.
-    RoomLost,
+    /// The member committed a generation and a record of it is missing, corrupt
+    /// or not of the claim's plan, which ends the claim.
+    Lost,
 }
 
 /// The reads and record writes of one claim.
@@ -339,9 +339,7 @@ fn closed_failure() -> FailureV1 {
 /// The result of a member that ends on what the store holds of it.
 fn held_result(claim: Ulid, member: u8, held: HeldMemberV1, failure: FailureV1) -> MemberResultV1 {
     match held {
-        HeldMemberV1::NoChild | HeldMemberV1::RoomLost => {
-            failed_result(claim, member, None, failure)
-        }
+        HeldMemberV1::NoChild | HeldMemberV1::Lost => failed_result(claim, member, None, failure),
         HeldMemberV1::Uncommitted { timeline_id } => {
             failed_result(claim, member, Some(timeline_id), failure)
         }
@@ -359,10 +357,10 @@ fn held_result(claim: Ulid, member: u8, held: HeldMemberV1, failure: FailureV1) 
     }
 }
 
-/// A lost room ends the whole claim as a corrupt record does.
-const fn check_room(held: &HeldMemberV1) -> Result<(), Halt> {
+/// A lost record ends the whole claim as a corrupt one does.
+const fn check_lost(held: &HeldMemberV1) -> Result<(), Halt> {
     match held {
-        HeldMemberV1::RoomLost => Err(Halt::Mark(ClaimEndV1::Corrupt)),
+        HeldMemberV1::Lost => Err(Halt::Mark(ClaimEndV1::Corrupt)),
         _ => Ok(()),
     }
 }
@@ -498,7 +496,7 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
 
     async fn result_of(&mut self, member: u8) -> Result<MemberResultV1, Halt> {
         let held = persist!(self, Unread, self.ports.held_member(member))?;
-        check_room(&held)?;
+        check_lost(&held)?;
         match self.stop {
             Some(cause) => Ok(self.stopped(member, held, cause)),
             None => self.drive(member, held).await,
@@ -566,7 +564,7 @@ impl<P: ClaimStorePortsV1, B: BackoffV1> Claim<'_, P, B> {
 
     async fn closed_member(&mut self, member: u8) -> Result<(), Halt> {
         let held = self.ports.held_member(member).await.map_err(unread)?;
-        check_room(&held)?;
+        check_lost(&held)?;
         let result = held_result(self.id, member, held, closed_failure());
         self.record(result).await
     }

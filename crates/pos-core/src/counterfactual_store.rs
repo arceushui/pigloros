@@ -384,6 +384,7 @@ pub struct RecomputationFrontierBytesV1 {
     bytes: Vec<u8>,
     digest: Hash,
     plan_digest: Hash,
+    parent_cut_digest: Hash,
     dependency_graph_digest: Hash,
 }
 
@@ -398,12 +399,13 @@ impl RecomputationFrontierBytesV1 {
     /// `DigestMismatch` when the trailing frontier digest is wrong.
     pub fn try_from_canonical(bytes: Vec<u8>) -> Result<Self, CounterfactualStoreErrorV1> {
         let (fields, digest) = FRONTIER_FRAMING.verify(&bytes)?;
-        let (plan_digest, dependency_graph_digest) =
+        let [plan_digest, parent_cut_digest, dependency_graph_digest] =
             frontier_header(fields).or(Err(CounterfactualStoreErrorV1::InvalidEncoding))?;
         Ok(Self {
             bytes,
             digest,
             plan_digest,
+            parent_cut_digest,
             dependency_graph_digest,
         })
     }
@@ -426,6 +428,12 @@ impl RecomputationFrontierBytesV1 {
         self.plan_digest
     }
 
+    /// Return the digest of the parent cut (field 4).
+    #[must_use]
+    pub const fn parent_cut_digest(&self) -> Hash {
+        self.parent_cut_digest
+    }
+
     /// Return the dependency-graph digest the frontier was derived from (field 5).
     #[must_use]
     pub const fn dependency_graph_digest(&self) -> Hash {
@@ -433,12 +441,12 @@ impl RecomputationFrontierBytesV1 {
     }
 }
 
-fn frontier_header(fields: &[u8]) -> Result<(Hash, Hash), CborReadError> {
+fn frontier_header(fields: &[u8]) -> Result<[Hash; 3], CborReadError> {
     let mut cursor = CborCursor::new(fields);
     read_id(&mut cursor)?;
     let plan_digest = read_hash(&mut cursor)?;
-    read_hash(&mut cursor)?;
-    read_hash(&mut cursor).map(|dependency_graph_digest| (plan_digest, dependency_graph_digest))
+    let parent_cut_digest = read_hash(&mut cursor)?;
+    read_hash(&mut cursor).map(|graph| [plan_digest, parent_cut_digest, graph])
 }
 
 /// Exact `SIV1` bytes whose framing, size, self-digest, header fields, and
