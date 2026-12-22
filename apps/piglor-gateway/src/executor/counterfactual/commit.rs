@@ -7,11 +7,13 @@
 //! re-checks both consents before it answers.
 
 mod plan;
+mod values;
 
 pub use plan::{
     build_content, pinned_authority, request_entity, AdmittedInputsV1, CommitRequestV1,
     StoredContentV1,
 };
+pub use values::{GatewayInterventionValuesV1, InterventionValuesErrorV1};
 
 use std::time::Instant;
 
