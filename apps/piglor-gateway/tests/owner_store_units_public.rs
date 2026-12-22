@@ -66,6 +66,7 @@ mod tests {
             &[
                 "Type=exec",
                 "Conflicts=piglor-gateway.service",
+                "Before=piglor-gateway.service",
                 "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros-owner-store/gateway.db",
             ],
         );

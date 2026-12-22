@@ -2,6 +2,7 @@
 Description=Create and bind the Piglor Gateway owner store before its installation
 After=network.target
 Conflicts=piglor-gateway.service
+Before=piglor-gateway.service
 
 [Service]
 Type=exec
