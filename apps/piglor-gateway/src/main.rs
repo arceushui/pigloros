@@ -2472,6 +2472,18 @@ mod shutdown_signal_tests {
         let kill = tokio::signal::unix::SignalKind::from_raw(9);
         assert!(super::interrupt_or(kill).is_err());
     }
+
+    #[tokio::test]
+    async fn serve_stops_only_when_a_source_completes() {
+        let waiting = super::first_stop(Box::pin(std::future::pending()), std::future::pending());
+        let early = tokio::time::timeout(std::time::Duration::from_millis(50), waiting).await;
+        assert!(
+            early.is_err(),
+            "serve stopped without a shutdown or a signal"
+        );
+        super::first_stop(Box::pin(async {}), std::future::pending()).await;
+        super::first_stop(Box::pin(std::future::pending()), async {}).await;
+    }
 }
 
 #[cfg(test)]
