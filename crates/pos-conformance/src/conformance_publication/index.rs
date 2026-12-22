@@ -113,6 +113,13 @@ impl ConformancePublicationIndexV1 {
         crate::governance_decode(bytes)
     }
 
+    /// Whether it names one to the maximum trust policies, and one to as many trust snapshots.
+    fn has_bounded_trust_objects(&self) -> bool {
+        let policies = self.trust_policy_objects.len();
+        (1..=MAX_PUBLISHED_TRUST_POLICIES_V1).contains(&policies)
+            && (1..=policies).contains(&self.trust_snapshot_objects.len())
+    }
+
     /// Every object the entry names, in publication order: the attestation, the four bound
     /// subjects, the evaluator release, the limitations, the CTP1 chain and its TPS1 snapshots.
     pub(crate) fn objects(&self) -> Vec<PublishedObjectV1> {
@@ -232,12 +239,7 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
     }
 
     fn check(&self) -> Result<(), Error> {
-        if self.trust_policy_objects.is_empty()
-            || self.trust_policy_objects.len() > MAX_PUBLISHED_TRUST_POLICIES_V1
-            || self.trust_snapshot_objects.is_empty()
-            || self.trust_snapshot_objects.len() > self.trust_policy_objects.len()
-            || self.claim_layers.is_empty()
-        {
+        if !self.has_bounded_trust_objects() || self.claim_layers.is_empty() {
             Err(Error::FieldOutOfBounds)
         } else if crate::strictly_ordered(&self.claim_layers) {
             Ok(())

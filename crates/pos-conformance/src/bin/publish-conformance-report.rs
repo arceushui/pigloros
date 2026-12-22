@@ -376,6 +376,30 @@ impl Flags {
     }
 }
 
+/// The bytes of each file of a repeated flag.
+type RecordFiles = Vec<Vec<u8>>;
+
+/// The bytes of the `--trust-policy` files and of the `--trust-snapshot` files.
+fn read_trust_records(flags: &Flags) -> Result<(RecordFiles, RecordFiles), Failure> {
+    let chain = flags.all("trust-policy");
+    let snapshots = flags.all("trust-snapshot");
+    if snapshots.is_empty() || snapshots.len() > chain.len() {
+        return Err(usage(
+            "give --trust-snapshot at least once and at most as often as --trust-policy",
+        ));
+    }
+    let files = |paths: Vec<&OsStr>, max_bytes| {
+        paths
+            .into_iter()
+            .map(|path| read(path, max_bytes))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok((
+        files(chain, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1)?,
+        files(snapshots, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?,
+    ))
+}
+
 /// The CTP1 chain and TPS1 snapshot files with the pins.
 struct TrustFiles {
     chain: Vec<Vec<u8>>,
@@ -385,22 +409,10 @@ struct TrustFiles {
 
 impl TrustFiles {
     fn load(flags: &Flags) -> Result<Self, Failure> {
-        let chain = flags.all("trust-policy");
-        let snapshots = flags.all("trust-snapshot");
-        if snapshots.is_empty() || snapshots.len() > chain.len() {
-            return Err(usage(
-                "give --trust-snapshot at least once and at most as often as --trust-policy",
-            ));
-        }
-        let files = |paths: Vec<&OsStr>, max_bytes| {
-            paths
-                .into_iter()
-                .map(|path| read(path, max_bytes))
-                .collect::<Result<Vec<_>, _>>()
-        };
+        let (chain, snapshots) = read_trust_records(flags)?;
         Ok(Self {
-            chain: files(chain, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1)?,
-            snapshots: files(snapshots, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?,
+            chain,
+            snapshots,
             pins: flags.pins()?,
         })
     }

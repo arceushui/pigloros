@@ -1012,19 +1012,27 @@ fn bound_snapshot_objects<'a>(
         .collect()
 }
 
+/// Whether the chain and its snapshots are within their counts and record sizes.
+fn trust_within_bounds(trust: &ConformanceTrustBundleV1<'_>) -> bool {
+    let chain = trust.policy_chain;
+    let snapshots = trust.trust_policy_snapshots;
+    chain.len() <= MAX_PUBLISHED_TRUST_POLICIES_V1
+        && snapshots.len() <= chain.len()
+        && snapshots
+            .iter()
+            .all(|snapshot| snapshot.len() <= MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)
+        && chain
+            .iter()
+            .all(|policy| policy.len() <= MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1)
+}
+
 fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
     within_bounds_with(input, MAX_PUBLISHED_OBJECT_BYTES_V1)
 }
 
 fn within_bounds_with(input: &ReportPublicationV1<'_>, max_object_bytes: usize) -> bool {
     let artifacts = &input.artifacts;
-    let chain = input.trust.policy_chain;
-    let snapshots = input.trust.trust_policy_snapshots;
-    chain.len() <= MAX_PUBLISHED_TRUST_POLICIES_V1
-        && snapshots.len() <= chain.len()
-        && snapshots
-            .iter()
-            .all(|snapshot| snapshot.len() <= MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)
+    trust_within_bounds(&input.trust)
         && [
             (input.envelope.len(), MAX_REPORT_ATTESTATION_BYTES_V1),
             (
@@ -1034,9 +1042,6 @@ fn within_bounds_with(input: &ReportPublicationV1<'_>, max_object_bytes: usize) 
         ]
         .iter()
         .all(|(length, maximum)| length <= maximum)
-        && chain
-            .iter()
-            .all(|policy| policy.len() <= MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1)
         && [
             artifacts.subject_artifact,
             artifacts.profile_cpf1,
