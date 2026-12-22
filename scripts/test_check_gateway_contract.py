@@ -81,19 +81,6 @@ def document_node(document: dict, name: str, path: tuple[str, ...]) -> dict:
     return node
 
 
-def measured_quantity() -> dict:
-    value = {"count": 1, "minimum_micro": 1, "maximum_micro": 1, "sum_micro": 1, "quantiles": []}
-    return {
-        "projection": "world",
-        "entity_id": checker.SAMPLE_ULID,
-        "field": "pos_x",
-        "status": "computed",
-        "distribution": value,
-        "paired_differences": [],
-        "served_model_distributions": [],
-    }
-
-
 def example(name: str) -> dict:
     loaded = checker.load(checker.EXAMPLES / f"{name}.json")
     if not isinstance(loaded, dict):
@@ -903,28 +890,75 @@ class CheckGatewayContractTest(unittest.TestCase):
         return contract().schema_errors(body, {"$ref": "#/components/schemas/EnsembleResult"})
 
     def test_a_condition_short_of_members_reports_no_statistics(self) -> None:
-        body = example("draft-ensemble-result")["response"]["body"]
-        quantity = measured_quantity()
-        body["conditions"][0]["quantities"] = [quantity]
-        self.assertEqual(self.result_errors(body), [])
-        quantity["status"] = "insufficient-members"
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        measured = body["conditions"][1]["measures"][0]
+        measured["status"] = "insufficient-members"
         self.assertTrue(self.result_errors(body))
-        quantity["distribution"] = None
+        measured.update(distributions=[], paired_differences=[])
         self.assertEqual(self.result_errors(body), [])
 
+    def test_an_empty_partition_has_no_statistics(self) -> None:
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        block = body["conditions"][0]["measures"][0]["distributions"][0]
+        block["count"] = 0
+        self.assertTrue(self.result_errors(body))
+        block.update(min=None, max=None, sum=None, quantiles=None)
+        self.assertEqual(self.result_errors(body), [])
+
+    def test_only_a_complete_member_has_measures(self) -> None:
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        body["members"][1].update(state="failed", result_digest=None,
+                                  failure={"code": "counterfactual-incomplete", "retryable": False})
+        self.assertTrue(self.result_errors(body))
+        body["members"][1]["measures"] = []
+        self.assertEqual(self.result_errors(body), [])
+
+    def test_failed_measures_report_no_values(self) -> None:
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        body["measures_outcome"] = {"state": "failed", "code": "input-deleted", "retryable": False}
+        self.assertTrue(self.result_errors(body))
+        for item in body["conditions"] + body["members"]:
+            item["measures"] = []
+        self.assertEqual(self.result_errors(body), [])
+
+    def test_measures_are_absent_only_when_withheld(self) -> None:
+        body = example("draft-ensemble-result-withheld")["response"]["body"]
+        self.assertEqual(self.result_errors(body), [])
+        body["availability"] = {"state": "available", "withheld": []}
+        self.assertTrue(self.result_errors(body))
+
     def test_a_measured_quantity_names_its_entity(self) -> None:
-        body = example("draft-ensemble-result")["response"]["body"]
-        quantity = measured_quantity()
-        del quantity["entity_id"]
-        body["conditions"][0]["quantities"] = [quantity]
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        del body["measures"][0]["entity_id"]
         self.assertTrue(self.result_errors(body))
 
     def test_a_sum_of_sixteen_maximal_values_is_a_safe_integer(self) -> None:
         schema = DOCUMENT["components"]["schemas"]["EnsembleDistribution"]["properties"]
-        self.assertLessEqual(
-            16 * schema["maximum_micro"]["maximum"], schema["sum_micro"]["maximum"]
-        )
-        self.assertLessEqual(schema["sum_micro"]["maximum"], 2**53 - 1)
+        self.assertEqual(schema["min"]["minimum"], -schema["max"]["maximum"])
+        self.assertLessEqual(16 * schema["max"]["maximum"], schema["sum"]["maximum"])
+        self.assertLessEqual(schema["sum"]["maximum"], checker.MAX_SAFE_INTEGER)
+
+    def assert_example_refused(self, name: str, changed: dict, message: str) -> None:
+        examples = [
+            (file_name, changed if item["name"] == name else item)
+            for file_name, item in checker.load_examples()
+        ]
+        with self.assertRaisesRegex(checker.ContractError, message):
+            checker.check_examples(contract(), examples)
+
+    def test_an_example_measure_is_inside_the_server_invariant(self) -> None:
+        name = "draft-ensemble-measures-admitted"
+        changed = example(name)
+        changed["request"]["body"]["measures"][0]["field"] = "orient_w"
+        self.assert_example_refused(name, changed, "outside the server invariant")
+        name = "draft-ensemble-result-measures"
+        changed = example(name)
+        changed["response"]["body"]["measures"][0]["conversion"] = "measure-micro-v2"
+        self.assert_example_refused(name, changed, "outside the server invariant")
+
+    def test_an_example_result_integer_is_json_safe(self) -> None:
+        self.assertEqual(checker.unsafe_integers({"a": [checker.MAX_SAFE_INTEGER, True]}), [])
+        self.assertEqual(len(checker.unsafe_integers({"a": [-checker.MAX_SAFE_INTEGER - 1]})), 1)
 
     def test_people_withheld_follows_people_after_cut(self) -> None:
         body = example("draft-ensemble-result")["response"]["body"]

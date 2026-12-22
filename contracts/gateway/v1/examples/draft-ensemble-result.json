@@ -52,7 +52,7 @@
           "excluded_members": 0,
           "exclusion_rate_differs_from_control": false,
           "mixed_models": false,
-          "quantities": []
+          "measures": []
         },
         {
           "condition_index": 1,
@@ -64,7 +64,7 @@
           "excluded_members": 0,
           "exclusion_rate_differs_from_control": false,
           "mixed_models": false,
-          "quantities": []
+          "measures": []
         }
       ],
       "members": [
@@ -80,7 +80,8 @@
           "stop_reason": null,
           "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
           "served_models": [],
-          "horizon_bound_ticks": null
+          "horizon_bound_ticks": null,
+          "measures": []
         },
         {
           "ordinal": 1,
@@ -94,9 +95,14 @@
           "stop_reason": null,
           "result_digest": "1515151515151515151515151515151515151515151515151515151515151515",
           "served_models": [],
-          "horizon_bound_ticks": null
+          "horizon_bound_ticks": null,
+          "measures": []
         }
-      ]
+      ],
+      "measures": [],
+      "measures_outcome": {
+        "state": "complete"
+      }
     }
   }
 }

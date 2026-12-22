@@ -56,8 +56,8 @@
       ],
       "measures": [
         {
-          "projection": "world",
-          "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
+          "state_schema_id": "world.body.v1",
+          "entity_id": "01JC0GATEWAYW90B0DY0000001",
           "field": "pos_x"
         }
       ]

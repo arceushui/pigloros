@@ -65,7 +65,9 @@ fixtures disagree:
 merge base of HEAD with `<git-ref>` (CI passes `origin/main`), so a change cannot loosen the
 baseline together with the contract.
 
-Every problem body must use a status its registry entry permits.
+Every problem body must use a status its registry entry permits. Every measure of an accepted
+example request and of an example response is inside the server invariant, and every integer of
+an example ensemble result is JSON-safe.
 
 `--freeze` refuses to serve a Fork or ensemble operation while their Draft contract lacks the
 tier, claim, people-after-cut, condition and measure members: a required member cannot be added
@@ -742,6 +744,7 @@ def check_example(
         errors += fork_ordinal_errors(response["body"])
         errors += mode_profile_errors(response["body"], frozen=frozen)
     errors += contract.header_errors(declared, response.get("headers"))
+    errors += result_errors(example)
     if errors:
         raise ContractError(f"{name}: response invalid: {errors[:3]}")
 
@@ -787,6 +790,57 @@ def check_unrouted_example(contract: Contract, name: str, example: dict) -> None
     )
     if errors:
         raise ContractError(f"{name}: response invalid: {errors[:3]}")
+
+
+# The measures the server accepts, and the identifiers it answers them with.
+MEASURE_INVARIANT = {
+    "state_schema_id": {"world.body.v1"},
+    "field": {"pos_x", "pos_y", "pos_z", "vel_lin_x", "vel_lin_y", "vel_lin_z"},
+    "unit": {"micrometre", "micrometre-per-second"},
+    "conversion": {"measure-micro-v1"},
+}
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def members_of(body: object, name: str) -> list:
+    found = body.get(name) if isinstance(body, dict) else None
+    return found if isinstance(found, list) else []
+
+
+def measure_errors(example: dict) -> list[str]:
+    """Every measure of an accepted request and of a response is inside the server invariant."""
+    measures = list(members_of(example["response"].get("body"), "measures"))
+    if example["response"]["status"] < 400:
+        measures += members_of(example["request"].get("body"), "measures")
+    return [
+        f"measures: {name} {value!r} is outside the server invariant"
+        for measure in measures
+        for name, value in measure.items()
+        if value not in MEASURE_INVARIANT.get(name, {value})
+    ]
+
+
+def children(value: object) -> list | None:
+    if isinstance(value, dict):
+        return list(value.values())
+    return value if isinstance(value, list) else None
+
+
+def unsafe_integers(value: object) -> list[str]:
+    """Integers of a body that JSON does not hold exactly."""
+    nested = children(value)
+    if nested is not None:
+        return [error for item in nested for error in unsafe_integers(item)]
+    if type(value) is int and abs(value) > MAX_SAFE_INTEGER:
+        return [f"{value} is not a JSON-safe integer"]
+    return []
+
+
+def result_errors(example: dict) -> list[str]:
+    errors = measure_errors(example)
+    if example["operation_id"] == "getEnsembleResult":
+        errors += unsafe_integers(example["response"].get("body"))
+    return errors
 
 
 def fork_ordinal_errors(body: object) -> list[str]:
@@ -1084,7 +1138,8 @@ FREEZE_MEMBERS = (
         ("label", "condition", "interventions"),
         ("replicates", "reissue_content_mode", "min_complete"),
     ),
-    ("EnsembleMeasure", (), ("projection", "entity_id", "field"), ()),
+    ("EnsembleMeasure", (), ("state_schema_id", "entity_id", "field"), ()),
+    ("EnsembleResult", (), ("measures", "measures_outcome"), ()),
     ("ForkMember", (), ("counterfactual_claim",), ()),
     ("Fork", (), ("tier", "people_after_cut"), ()),
     ("Ensemble", (), ENSEMBLE_DISCLOSED, ()),
