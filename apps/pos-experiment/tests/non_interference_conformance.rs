@@ -2,6 +2,9 @@
 //! checked-in `knowledge-non-interference` fixtures, evaluated over one `NIR1`
 //! built from the 192 checked-in `NIA1`.
 
+// The checked-in executor key is compiled only with `test-support`.
+#![cfg(feature = "test-support")]
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
