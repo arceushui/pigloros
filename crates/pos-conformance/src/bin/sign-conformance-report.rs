@@ -38,6 +38,10 @@
 //! where that has higher precedence (at equal precedence the previous string stays) and adds the
 //! kinds only the Draft snapshot has.
 //!
+//! `--previous-operator-key` is the operator's own statement: only the CTP1 chain authenticates a
+//! key change. The snapshot bound by the policy epoch that hands the key over still has the old key
+//! as its root, so the flag is first used for the snapshot bound by the epoch after it.
+//!
 //! One line goes to stdout on success (exit 0): `signed <key id>` for the two signing commands,
 //! `public-key <hex>` for `generate-key` and `public-key`, and `written <blake3 of the output>`
 //! for the others. If that write fails the output file
@@ -610,7 +614,7 @@ fn check_previous(record: &TrustPolicySnapshotV1, signer: &[u8; 32]) -> Result<(
     {
         "the previous record is not signed by the expected operator key"
     } else if record.trust_roots != operator_roots(*signer) {
-        "the previous record has other trust roots than its operator key"
+        "the previous record does not have the operator root alone"
     } else if (record.epoch == 1) != record.previous_snapshot_digest.is_none() {
         "the epoch of the previous record and its predecessor disagree"
     } else {
@@ -910,7 +914,7 @@ impl Flags {
     /// The signing key of the seed file named by the `name` flag.
     fn signing_key(&self, name: &str) -> Result<SigningKey, Failure> {
         let path = self.value(name);
-        // Large enough that reading never moves the seed to a second buffer.
+        // Sized for a whole seed file, so that reading does not reallocate and copy the seed.
         let mut bytes = Vec::with_capacity(SEED_FILE_BYTES + 1);
         std::fs::File::open(path)
             .and_then(|file| {
@@ -1039,8 +1043,11 @@ fn stage_file(path: &Path, bytes: &[u8], mode: u32) -> Result<Staged, Failure> {
 fn link_file(staged: &Staged, path: &Path) -> Result<(), Failure> {
     let linked = std::fs::hard_link(&staged.0, path);
     #[cfg(unix)]
-    let linked =
-        linked.and_then(|()| sync_parent(path).inspect_err(|_| drop(std::fs::remove_file(path))));
+    let linked = linked.and_then(|()| {
+        // One sync then covers both the new name and the removal of the temporary one.
+        drop(std::fs::remove_file(&staged.0));
+        sync_parent(path).inspect_err(|_| drop(std::fs::remove_file(path)))
+    });
     linked.map_err(|error| write_failure(path, &error))
 }
 
