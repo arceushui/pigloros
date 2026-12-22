@@ -377,6 +377,7 @@ fn anything_but_one_valid_row_is_corrupt() -> TestResult {
         ("(1, 2, 'x', zeroblob(16))", 1),
         ("(1, 'x', 1, zeroblob(16))", 1),
         ("(1, 2, 1, zeroblob(15))", 1),
+        ("(1, 2, 1, zeroblob(17))", 1),
         ("(1, 2, 1, '0123456789abcdef')", 1),
         ("(1, 2, 1, zeroblob(16)), (2, 2, 1, zeroblob(16))", 2),
     ];
@@ -481,9 +482,53 @@ fn a_generation_of_an_earlier_run_of_a_recreated_store_is_refused() -> TestResul
 }
 
 #[test]
+fn each_commit_replaces_the_stored_instance() -> TestResult {
+    let store = store_with_empty_journal()?;
+    let instance = |store: &SqliteStore| {
+        store.conn.query_row(
+            "SELECT lease_instance FROM gateway_consent_lease",
+            [],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+    };
+    let first = commit(&store)?;
+    let written = instance(&store)?;
+    let second = commit(&store)?;
+    assert_eq!((first.get(), second.get()), (1, 2));
+    assert_ne!(instance(&store)?, written);
+    assert_eq!(fenced(&store, second), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_row_without_an_instance_is_corrupt_and_fenced() -> TestResult {
+    for instance in ["NULL", "zeroblob(17)"] {
+        let store = store_with_empty_journal()?;
+        let current = commit(&store)?;
+        store.conn.execute_batch(&format!(
+            "DROP TABLE gateway_consent_lease;
+             CREATE TABLE gateway_consent_lease
+                 (singleton, format_version, generation, lease_instance);
+             INSERT INTO gateway_consent_lease VALUES (1, 2, 1, {instance});"
+        ))?;
+        assert_eq!(
+            fenced(&store, current),
+            Err(Refusal::LeaseFenced),
+            "{instance}"
+        );
+        assert_eq!(
+            generation(&store),
+            Err(Refusal::LeaseStateCorrupt),
+            "{instance}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn the_fence_needs_a_transaction() -> TestResult {
     let store = store_with_empty_journal()?;
-    let current = ConsentLeaseGenerationV1::new(generation(&store)?).ok_or("zero generation")?;
+    let current = commit(&store)?;
     assert_eq!(
         require_current_consent_lease_generation(&store.conn, current),
         Err(Refusal::NotInTransaction)
@@ -517,6 +562,8 @@ fn the_real_table_rejects_a_zero_generation_and_a_foreign_format() -> TestResult
         "(1, 2, 'x', zeroblob(16))",
         "('x', 2, 1, zeroblob(16))",
         "(1, 2, 1, zeroblob(15))",
+        "(1, 2, 1, zeroblob(17))",
+        "(1, 2, 1, NULL)",
         "(1, 2, 1, '0123456789abcdef')",
     ] {
         assert!(
