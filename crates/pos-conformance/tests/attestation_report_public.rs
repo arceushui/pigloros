@@ -20,11 +20,12 @@ use pos_conformance::{
     sign_report_attestation_v1, verify_report_attestation_v1, BoundSubjectV1, BundleMemberRoleV1,
     BundleModeV1, CaseOutcomeStatusV1, CaseOutcomeV1, ClaimLayerV1, ConformanceArtifactRefusalV1,
     ConformanceBundleV1, ConformanceKeyRefusalV1, ConformanceProfileV1, ConformanceReportV1,
-    ConformanceTrustAdmissionErrorV1, ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1,
-    ConformanceTrustAnchorV1, ConformanceTrustPolicyV1, ConformanceTrustRoleV1, ExecutionModeV1,
-    ImplementationIdentityV1, IndependenceEvidenceV1, RedactionStateV1, ReplayClaimV1,
-    ReportAttestationArtifactsV1, ReportAttestationErrorV1 as Error, SignatureMeaningV1,
-    TrustPolicySnapshotV1, MAX_REPORT_ATTESTATION_BYTES_V1, REPORT_ATTESTATION_SUBJECT_NAMES_V1,
+    ConformanceRevocationKindV1, ConformanceTrustAdmissionErrorV1, ConformanceTrustAdmissionPortV1,
+    ConformanceTrustAdmissionV1, ConformanceTrustAnchorV1, ConformanceTrustPolicyV1,
+    ConformanceTrustRoleV1, ExecutionModeV1, ImplementationIdentityV1, IndependenceEvidenceV1,
+    RedactionStateV1, ReplayClaimV1, ReportAttestationArtifactsV1,
+    ReportAttestationErrorV1 as Error, SignatureMeaningV1, TrustPolicySnapshotV1,
+    MAX_REPORT_ATTESTATION_BYTES_V1, REPORT_ATTESTATION_SUBJECT_NAMES_V1,
 };
 use pos_core::{
     KeyIdentityV1, KeyRegistrationV1, KeyRegistryErrorV1, KeyRegistryStateV1, KeyRoleV1,
@@ -38,6 +39,7 @@ use pos_crypto::signing::public_key_from_verifying_key;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::sync::OnceLock;
+use support::revocations::{recorded_nodes, revoke};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -140,11 +142,12 @@ fn policy_bytes(edit: impl FnOnce(&mut ConformanceTrustPolicyV1)) -> TestResult<
         evaluator_release_roots: vec![evaluator_signer().verifying_key().to_bytes()],
         report_signing_roots: vec![signer().verifying_key().to_bytes()],
         history_signing_roots: vec![SigningKey::from_bytes(&[10; 32]).verifying_key().to_bytes()],
-        revoked_key_ids: Vec::new(),
-        revoked_evaluator_binary_digests: Vec::new(),
-        revoked_report_digests: Vec::new(),
+        trap_reproduction_roots: Vec::new(),
+        non_interference_evidence_roots: Vec::new(),
+        revocation_set_root: None,
         minimum_evaluator_protocol_version: "1.0.0".to_owned(),
         offline_valid_through: VALID_THROUGH.to_owned(),
+        next_operator_public_key: None,
         operator_signature: [0; 64],
     };
     edit(&mut policy);
@@ -169,9 +172,12 @@ fn admission(
     utc_second: i64,
 ) -> TestResult<Result<ConformanceTrustAdmissionV1, ConformanceTrustAdmissionErrorV1>> {
     let oldest = chain.first().ok_or("an empty chain")?;
+    let nodes = recorded_nodes();
+    let nodes: Vec<&[u8]> = nodes.iter().map(Vec::as_slice).collect();
     Ok(ConformanceTrustAdmissionV1::from_chain_v1(
         chain,
         &fixture()?.snapshot,
+        &nodes,
         &operator().verifying_key().to_bytes(),
         pinned(oldest)?,
         utc_second,
@@ -619,7 +625,10 @@ fn key_admission_refusals_and_an_unknown_key_id_are_closed() -> TestResult {
         (
             ConformanceKeyRefusalV1::Revoked,
             trust_with(|policy| {
-                policy.revoked_key_ids = vec![key_id_v1(&signer().verifying_key())];
+                policy.revocation_set_root = revoke(&[(
+                    ConformanceRevocationKindV1::KeyId,
+                    key_id_v1(&signer().verifying_key()),
+                )]);
             })?,
         ),
         (ConformanceKeyRefusalV1::RolledBack, rolled_back_trust()?),
@@ -950,7 +959,10 @@ fn each_bound_subject_must_reproduce_its_cnr1_field() -> TestResult {
     let artifacts = artifacts()?;
     // The fixture evaluator binary is revoked: reaching artifact revocation would refuse it.
     let trust = trust_with(|policy| {
-        policy.revoked_evaluator_binary_digests = vec![*blake3::hash(EVALUATOR_BINARY).as_bytes()];
+        policy.revocation_set_root = revoke(&[(
+            ConformanceRevocationKindV1::EvaluatorBinary,
+            *blake3::hash(EVALUATOR_BINARY).as_bytes(),
+        )]);
     })?;
     let cases: [(BoundSubjectV1, ReportEdit); 4] = [
         (BoundSubjectV1::SubjectArtifact, |report| {
@@ -1019,7 +1031,8 @@ fn revoked_report_or_evaluator_binary_digests_are_refused_after_the_cnr1_parse()
     let envelope = signed(&report.to_canonical_cbor()?)?;
     // The digests come from the parsed CNR1 report.
     let revoked_report = trust_with(|policy| {
-        policy.revoked_report_digests = vec![report.report_digest];
+        policy.revocation_set_root =
+            revoke(&[(ConformanceRevocationKindV1::Report, report.report_digest)]);
     })?;
     assert_eq!(
         verify_report_attestation_v1(&envelope, &revoked_report, artifacts),
@@ -1028,7 +1041,10 @@ fn revoked_report_or_evaluator_binary_digests_are_refused_after_the_cnr1_parse()
         ))
     );
     let revoked_binary = trust_with(|policy| {
-        policy.revoked_evaluator_binary_digests = vec![report.evaluator_binary_digest];
+        policy.revocation_set_root = revoke(&[(
+            ConformanceRevocationKindV1::EvaluatorBinary,
+            report.evaluator_binary_digest,
+        )]);
     })?;
     assert_eq!(
         verify_report_attestation_v1(&envelope, &revoked_binary, artifacts),
@@ -1036,12 +1052,23 @@ fn revoked_report_or_evaluator_binary_digests_are_refused_after_the_cnr1_parse()
             ConformanceArtifactRefusalV1::RevokedEvaluatorBinary
         ))
     );
-    // Each list holds only its own kind of digest.
+    // Each kind revokes only its own kind of digest.
     let crossed = trust_with(|policy| {
-        policy.revoked_report_digests = vec![report.evaluator_binary_digest];
-        policy.revoked_evaluator_binary_digests = vec![report.report_digest];
-        policy.revoked_key_ids = vec![report.report_digest, report.evaluator_binary_digest];
-        policy.revoked_key_ids.sort_unstable();
+        policy.revocation_set_root = revoke(&[
+            (
+                ConformanceRevocationKindV1::Report,
+                report.evaluator_binary_digest,
+            ),
+            (
+                ConformanceRevocationKindV1::EvaluatorBinary,
+                report.report_digest,
+            ),
+            (ConformanceRevocationKindV1::KeyId, report.report_digest),
+            (
+                ConformanceRevocationKindV1::KeyId,
+                report.evaluator_binary_digest,
+            ),
+        ]);
     })?;
     assert!(verify_report_attestation_v1(&envelope, &crossed, artifacts).is_ok());
 
@@ -1103,6 +1130,7 @@ fn air_gapped_verification_uses_the_bundled_ctp1_tps1_pair() -> TestResult {
     let trust = ConformanceTrustAdmissionV1::from_chain_v1(
         &[&ctp1],
         &fixture.snapshot,
+        &[],
         &operator().verifying_key().to_bytes(),
         pinned(&ctp1)?,
         TRUSTED_UTC_SECOND,
@@ -1121,6 +1149,7 @@ fn air_gapped_verification_uses_the_bundled_ctp1_tps1_pair() -> TestResult {
         ConformanceTrustAdmissionV1::from_chain_v1(
             &[&ctp1],
             &other.to_canonical_cbor()?,
+            &[],
             &operator().verifying_key().to_bytes(),
             pinned(&ctp1)?,
             TRUSTED_UTC_SECOND,

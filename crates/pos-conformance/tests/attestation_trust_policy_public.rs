@@ -5,20 +5,22 @@
 //! The file name places this suite next to the report attestation suite, before the slow
 //! `bundle_contract_*` suites in `cargo test`'s alphabetical order.
 
+pub mod support;
+
 use ciborium::value::Value;
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::{
-    conformance_revoked_key_id_v1, draft_trust_policy_snapshot_bytes_v1,
-    ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1,
-    ConformanceTrustAdmissionErrorV1 as AdmissionError, ConformanceTrustAdmissionPortV1,
-    ConformanceTrustAdmissionV1, ConformanceTrustAnchorV1,
-    ConformanceTrustPolicyContractErrorV1 as PolicyError, ConformanceTrustPolicyV1,
-    ConformanceTrustRoleV1, TrustPolicySnapshotContractErrorV1, TrustPolicySnapshotV1,
-    CONFORMANCE_REVOKED_KEY_ID_PREFIX_V1, CONFORMANCE_TRUST_POLICY_MAGIC_V1,
-    MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_CONFORMANCE_TRUST_REVOCATIONS_V1,
-    MAX_CONFORMANCE_TRUST_ROOTS_V1,
+    check_conformance_trust_pins_v1, conformance_revoked_key_id_v1,
+    draft_trust_policy_snapshot_bytes_v1, ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1,
+    ConformanceRevocationKindV1 as Kind, ConformanceTrustAdmissionErrorV1 as AdmissionError,
+    ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1, ConformanceTrustAnchorV1,
+    ConformanceTrustPinErrorV1 as PinError, ConformanceTrustPolicyContractErrorV1 as PolicyError,
+    ConformanceTrustPolicyV1, ConformanceTrustRoleV1, TrustPolicySnapshotContractErrorV1,
+    TrustPolicySnapshotV1, CONFORMANCE_REVOKED_KEY_ID_PREFIX_V1, CONFORMANCE_TRUST_POLICY_MAGIC_V1,
+    MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_CONFORMANCE_TRUST_ROOTS_V1,
 };
 use pos_crypto::dsse::key_id_v1;
+use support::revocations::{recorded_nodes, revoke};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -66,6 +68,8 @@ const EVALUATOR: u8 = 1;
 const REPORTER: u8 = 2;
 const STRANGER: u8 = 3;
 const HISTORIAN: u8 = 4;
+const TRAPPER: u8 = 5;
+const EVIDENCER: u8 = 6;
 
 /// An unsigned epoch-1 policy over the draft TPS1 with one root per role.
 fn base() -> TestResult<ConformanceTrustPolicyV1> {
@@ -77,11 +81,12 @@ fn base() -> TestResult<ConformanceTrustPolicyV1> {
         evaluator_release_roots: vec![public(EVALUATOR)],
         report_signing_roots: vec![public(REPORTER)],
         history_signing_roots: vec![public(HISTORIAN)],
-        revoked_key_ids: Vec::new(),
-        revoked_evaluator_binary_digests: Vec::new(),
-        revoked_report_digests: Vec::new(),
+        trap_reproduction_roots: vec![public(TRAPPER)],
+        non_interference_evidence_roots: vec![public(EVIDENCER)],
+        revocation_set_root: None,
         minimum_evaluator_protocol_version: "1.0.0".to_owned(),
         offline_valid_through: VALID_THROUGH.to_owned(),
+        next_operator_public_key: None,
         operator_signature: [0; 64],
     })
 }
@@ -137,7 +142,9 @@ fn load_with(
     anchor: ConformanceTrustAnchorV1,
     now: i64,
 ) -> Result<ConformanceTrustAdmissionV1, AdmissionError> {
-    ConformanceTrustAdmissionV1::from_chain_v1(chain, tps1, &operator_key(), anchor, now)
+    let nodes = recorded_nodes();
+    let nodes: Vec<&[u8]> = nodes.iter().map(Vec::as_slice).collect();
+    ConformanceTrustAdmissionV1::from_chain_v1(chain, tps1, &nodes, &operator_key(), anchor, now)
 }
 
 /// The admission of `chain` over the draft TPS1, pinned at its oldest policy.
@@ -194,9 +201,8 @@ fn decoded(bytes: &[u8]) -> Result<ConformanceTrustPolicyV1, PolicyError> {
 fn ctp1_round_trips_its_exact_canonical_bytes() -> TestResult {
     let mut policy = base()?;
     policy.previous_policy_digest = Some([0x44; 32]);
-    policy.revoked_key_ids = vec![[1; 32], [2; 32]];
-    policy.revoked_evaluator_binary_digests = vec![[3; 32]];
-    policy.revoked_report_digests = vec![[4; 32]];
+    policy.revocation_set_root = Some([7; 32]);
+    policy.next_operator_public_key = Some(public(STRANGER));
     let policy = signed(policy)?;
     // The record built independently with ciborium, field by field.
     let digest = |value: [u8; 32]| Value::Bytes(value.to_vec());
@@ -211,11 +217,12 @@ fn ctp1_round_trips_its_exact_canonical_bytes() -> TestResult {
         list(&[public(EVALUATOR)]),
         list(&[public(REPORTER)]),
         list(&[public(HISTORIAN)]),
-        list(&[[1; 32], [2; 32]]),
-        list(&[[3; 32]]),
-        list(&[[4; 32]]),
+        list(&[public(TRAPPER)]),
+        list(&[public(EVIDENCER)]),
+        digest([7; 32]),
         Value::Text("1.0.0".to_owned()),
         Value::Text(VALID_THROUGH.to_owned()),
+        digest(public(STRANGER)),
     ];
     let mut message = DOMAIN.to_vec();
     message.extend_from_slice(&encode(&Value::Array(unsigned.clone()))?);
@@ -239,6 +246,14 @@ fn ctp1_round_trips_its_exact_canonical_bytes() -> TestResult {
         policy.roots(ConformanceTrustRoleV1::HistorySigning),
         &[public(HISTORIAN)]
     );
+    assert_eq!(
+        policy.roots(ConformanceTrustRoleV1::TrapReproduction),
+        &[public(TRAPPER)]
+    );
+    assert_eq!(
+        policy.roots(ConformanceTrustRoleV1::NonInterferenceEvidence),
+        &[public(EVIDENCER)]
+    );
     assert!(policy.has_operator_signature(&operator().verifying_key()));
     assert!(!policy.has_operator_signature(&key(STRANGER).verifying_key()));
 
@@ -247,6 +262,8 @@ fn ctp1_round_trips_its_exact_canonical_bytes() -> TestResult {
     empty.evaluator_release_roots.clear();
     empty.report_signing_roots.clear();
     empty.history_signing_roots.clear();
+    empty.trap_reproduction_roots.clear();
+    empty.non_interference_evidence_roots.clear();
     let empty = bytes(empty)?;
     assert_eq!(fields(&empty)?[4], Value::Null);
     assert_eq!(decoded(&empty)?.to_canonical_cbor()?, empty);
@@ -363,8 +380,7 @@ fn unknown_trailing_missing_map_tag_float_and_indefinite_encodings_are_refused()
         (
             "too many list items",
             rebuilt(&|fields| {
-                fields[9] =
-                    Value::Array(vec![Value::Null; MAX_CONFORMANCE_TRUST_REVOCATIONS_V1 + 2]);
+                fields[9] = Value::Array(vec![Value::Null; MAX_CONFORMANCE_TRUST_ROOTS_V1 + 2]);
             })?,
             PolicyError::FieldOutOfBounds,
         ),
@@ -380,7 +396,7 @@ fn every_field_of_the_wrong_type_is_refused() -> TestResult {
     let original = fields(&with(|_| {})?)?;
     let digest = Value::Bytes(vec![0; 32]);
     // For each field: a value of another CBOR type, and one more wrong value of a close type.
-    let wrong: [(usize, Vec<Value>); 15] = [
+    let wrong: [(usize, Vec<Value>); 16] = [
         (0, vec![Value::Integer(0.into())]),
         (
             1,
@@ -405,10 +421,11 @@ fn every_field_of_the_wrong_type_is_refused() -> TestResult {
         ),
         (9, vec![Value::Text(String::new())]),
         (10, vec![Value::Bool(true)]),
-        (11, vec![Value::Integer(0.into())]),
+        (11, vec![Value::Bool(false), Value::Bytes(vec![0; 31])]),
         (12, vec![Value::Integer(1.into())]),
         (13, vec![Value::Null]),
-        (14, vec![Value::Bytes(vec![0; 63]), Value::Null]),
+        (14, vec![Value::Bool(false), Value::Bytes(vec![0; 33])]),
+        (15, vec![Value::Bytes(vec![0; 63]), Value::Null]),
     ];
     for (index, values) in wrong {
         for replacement in values {
@@ -443,11 +460,11 @@ fn oversized_input_is_refused_before_parsing() {
 }
 
 #[test]
-fn root_and_revocation_lists_must_be_strictly_sorted() -> TestResult {
+fn root_lists_must_be_strictly_sorted() -> TestResult {
     let mut roots = [public(10), public(11)];
     roots.sort_unstable();
     let [low, high] = roots;
-    let unsorted: [(&str, Reorder); 12] = [
+    let unsorted: [(&str, Reorder); 10] = [
         ("evaluator roots descending", |p, low, high| {
             p.evaluator_release_roots = vec![high, low];
         }),
@@ -466,23 +483,17 @@ fn root_and_revocation_lists_must_be_strictly_sorted() -> TestResult {
         ("report roots duplicate", |p, _, high| {
             p.report_signing_roots = vec![high, high];
         }),
-        ("revoked keys descending", |p, _, _| {
-            p.revoked_key_ids = vec![[2; 32], [1; 32]];
+        ("trap roots descending", |p, low, high| {
+            p.trap_reproduction_roots = vec![high, low];
         }),
-        ("revoked keys duplicate", |p, _, _| {
-            p.revoked_key_ids = vec![[1; 32], [1; 32]];
+        ("trap roots duplicate", |p, low, _| {
+            p.trap_reproduction_roots = vec![low, low];
         }),
-        ("revoked binaries descending", |p, _, _| {
-            p.revoked_evaluator_binary_digests = vec![[2; 32], [1; 32]];
+        ("evidence roots descending", |p, low, high| {
+            p.non_interference_evidence_roots = vec![high, low];
         }),
-        ("revoked binaries duplicate", |p, _, _| {
-            p.revoked_evaluator_binary_digests = vec![[1; 32], [1; 32]];
-        }),
-        ("revoked reports descending", |p, _, _| {
-            p.revoked_report_digests = vec![[2; 32], [1; 32]];
-        }),
-        ("revoked reports duplicate", |p, _, _| {
-            p.revoked_report_digests = vec![[1; 32], [1; 32]];
+        ("evidence roots duplicate", |p, low, _| {
+            p.non_interference_evidence_roots = vec![low, low];
         }),
     ];
     for (name, edit) in unsorted {
@@ -516,9 +527,8 @@ fn root_and_revocation_lists_must_be_strictly_sorted() -> TestResult {
         wire[6] = list(&policy.evaluator_release_roots);
         wire[7] = list(&policy.report_signing_roots);
         wire[8] = list(&policy.history_signing_roots);
-        wire[9] = list(&policy.revoked_key_ids);
-        wire[10] = list(&policy.revoked_evaluator_binary_digests);
-        wire[11] = list(&policy.revoked_report_digests);
+        wire[9] = list(&policy.trap_reproduction_roots);
+        wire[10] = list(&policy.non_interference_evidence_roots);
         assert_eq!(
             decoded(&encode(&Value::Array(wire))?),
             Err(PolicyError::NonCanonicalOrder),
@@ -529,7 +539,6 @@ fn root_and_revocation_lists_must_be_strictly_sorted() -> TestResult {
     let sorted = with(|policy| {
         policy.evaluator_release_roots = vec![low, high];
         policy.report_signing_roots = vec![public(REPORTER)];
-        policy.revoked_key_ids = vec![[1; 32], [2; 32]];
     })?;
     assert_eq!(decoded(&sorted)?.evaluator_release_roots, vec![low, high]);
     Ok(())
@@ -546,9 +555,9 @@ fn a_key_cannot_be_a_root_of_two_roles() -> TestResult {
         decoded(&encode(&Value::Array(wire))?),
         Err(PolicyError::RootRoleConflict)
     );
-    for other in [6, 7] {
+    for (copy, other) in [(8, 6), (8, 7), (9, 6), (10, 8), (10, 9)] {
         let mut wire = fields(&with(|_| {})?)?;
-        wire[8] = wire[other].clone();
+        wire[copy] = wire[other].clone();
         assert_eq!(
             decoded(&encode(&Value::Array(wire))?),
             Err(PolicyError::RootRoleConflict),
@@ -577,18 +586,6 @@ fn roots(count: usize) -> Vec<[u8; 32]> {
     roots
 }
 
-/// `count` distinct digests in ascending order.
-fn revocations(count: usize) -> Vec<[u8; 32]> {
-    (0_u64..)
-        .take(count)
-        .map(|index| {
-            let mut digest = [0; 32];
-            digest[..8].copy_from_slice(&index.to_be_bytes());
-            digest
-        })
-        .collect()
-}
-
 const fn off_curve() -> [u8; 32] {
     let mut key = [0; 32];
     key[0] = 2;
@@ -596,7 +593,6 @@ const fn off_curve() -> [u8; 32] {
 }
 
 const OVER_ROOTS: usize = MAX_CONFORMANCE_TRUST_ROOTS_V1 + 1;
-const OVER_REVOCATIONS: usize = MAX_CONFORMANCE_TRUST_REVOCATIONS_V1 + 1;
 
 #[test]
 fn every_out_of_bounds_field_is_refused() -> TestResult {
@@ -635,16 +631,24 @@ fn every_out_of_bounds_field_is_refused() -> TestResult {
             boxed(|p| p.history_signing_roots = vec![off_curve()]),
         ),
         (
-            "too many revoked keys",
-            boxed(|p| p.revoked_key_ids = revocations(OVER_REVOCATIONS)),
+            "too many trap roots",
+            boxed(|p| p.trap_reproduction_roots = roots(OVER_ROOTS)),
         ),
         (
-            "too many revoked binaries",
-            boxed(|p| p.revoked_evaluator_binary_digests = revocations(OVER_REVOCATIONS)),
+            "too many evidence roots",
+            boxed(|p| p.non_interference_evidence_roots = roots(OVER_ROOTS)),
         ),
         (
-            "too many revoked reports",
-            boxed(|p| p.revoked_report_digests = revocations(OVER_REVOCATIONS)),
+            "trap root off curve",
+            boxed(|p| p.trap_reproduction_roots = vec![off_curve()]),
+        ),
+        (
+            "evidence root off curve",
+            boxed(|p| p.non_interference_evidence_roots = vec![off_curve()]),
+        ),
+        (
+            "next operator key off curve",
+            boxed(|p| p.next_operator_public_key = Some(off_curve())),
         ),
         (
             "evaluator root off curve",
@@ -698,30 +702,23 @@ fn a_record_exactly_at_every_limit_is_valid() -> TestResult {
         policy.policy_id = "a".repeat(128);
         policy.evaluator_release_roots = roots(MAX_CONFORMANCE_TRUST_ROOTS_V1);
         policy.report_signing_roots = vec![public(REPORTER)];
-        policy.revoked_key_ids = revocations(MAX_CONFORMANCE_TRUST_REVOCATIONS_V1);
-        policy.revoked_evaluator_binary_digests = revocations(MAX_CONFORMANCE_TRUST_REVOCATIONS_V1);
-        policy.revoked_report_digests = revocations(MAX_CONFORMANCE_TRUST_REVOCATIONS_V1);
         policy.minimum_evaluator_protocol_version = format!("1.0.0-{}", "a".repeat(58));
     })?;
-    // The 4096-entry list heads are in their shortest (two-byte) form.
+    // The list heads are in their shortest form.
     assert_eq!(encode(&value(&at_limit)?)?, at_limit);
     let policy = decoded(&at_limit)?;
     assert_eq!(
         policy.evaluator_release_roots.len(),
         MAX_CONFORMANCE_TRUST_ROOTS_V1
     );
-    assert_eq!(
-        policy.revoked_report_digests.len(),
-        MAX_CONFORMANCE_TRUST_REVOCATIONS_V1
-    );
     assert_eq!(policy.minimum_evaluator_protocol_version.len(), 64);
     assert_eq!(policy.policy_id.len(), 128);
-    // One revocation over the limit on the wire is refused by the decoder too.
+    // One root over the limit on the wire is refused by the decoder too.
     let mut wire = fields(&at_limit)?;
-    wire[10] = Value::Array(
-        revocations(OVER_REVOCATIONS)
+    wire[6] = Value::Array(
+        roots(OVER_ROOTS)
             .into_iter()
-            .map(|digest| Value::Bytes(digest.to_vec()))
+            .map(|key| Value::Bytes(key.to_vec()))
             .collect(),
     );
     assert_eq!(
@@ -746,7 +743,21 @@ fn a_standing_policy_admits_each_role_only_its_own_roots() -> TestResult {
         admit(&trust, ConformanceTrustRoleV1::HistorySigning, HISTORIAN),
         Ok(public(HISTORIAN))
     );
+    assert_eq!(
+        admit(&trust, ConformanceTrustRoleV1::TrapReproduction, TRAPPER),
+        Ok(public(TRAPPER))
+    );
+    assert_eq!(
+        admit(
+            &trust,
+            ConformanceTrustRoleV1::NonInterferenceEvidence,
+            EVIDENCER
+        ),
+        Ok(public(EVIDENCER))
+    );
     for (role, seed) in [
+        (ConformanceTrustRoleV1::TrapReproduction, EVIDENCER),
+        (ConformanceTrustRoleV1::NonInterferenceEvidence, TRAPPER),
         (ConformanceTrustRoleV1::HistorySigning, EVALUATOR),
         (ConformanceTrustRoleV1::HistorySigning, REPORTER),
         (ConformanceTrustRoleV1::EvaluatorRelease, HISTORIAN),
@@ -770,6 +781,8 @@ fn a_standing_policy_admits_each_role_only_its_own_roots() -> TestResult {
         ConformanceTrustRoleV1::EvaluatorRelease,
         ConformanceTrustRoleV1::ReportSigning,
         ConformanceTrustRoleV1::HistorySigning,
+        ConformanceTrustRoleV1::TrapReproduction,
+        ConformanceTrustRoleV1::NonInterferenceEvidence,
     ] {
         assert_eq!(
             admit(&trust, role, STRANGER),
@@ -782,10 +795,14 @@ fn a_standing_policy_admits_each_role_only_its_own_roots() -> TestResult {
 
 #[test]
 fn a_revoked_key_id_is_refused_for_every_role() -> TestResult {
-    let mut revoked = [key_id(REPORTER), key_id(STRANGER)];
-    revoked.sort_unstable();
+    let revoked = [
+        (Kind::KeyId, key_id(REPORTER)),
+        (Kind::KeyId, key_id(STRANGER)),
+    ];
     let trust = load(
-        &[&with(|policy| policy.revoked_key_ids = revoked.to_vec())?],
+        &[&with(|policy| {
+            policy.revocation_set_root = revoke(&revoked);
+        })?],
         NOW,
     )??;
     for role in [
@@ -809,7 +826,7 @@ fn a_revoked_key_id_is_refused_for_every_role() -> TestResult {
     // A revoked public key (rather than its key id) revokes nothing.
     let trust = load(
         &[&with(|policy| {
-            policy.revoked_key_ids = vec![public(REPORTER)];
+            policy.revocation_set_root = revoke(&[(Kind::KeyId, public(REPORTER))]);
         })?],
         NOW,
     )??;
@@ -824,8 +841,12 @@ fn a_revoked_key_id_is_refused_for_every_role() -> TestResult {
 fn revoked_report_and_evaluator_binary_digests_are_refused() -> TestResult {
     let trust = load(
         &[&with(|policy| {
-            policy.revoked_report_digests = vec![[0x10; 32], [0x11; 32]];
-            policy.revoked_evaluator_binary_digests = vec![[0x20; 32], [0x21; 32]];
+            policy.revocation_set_root = revoke(&[
+                (Kind::Report, [0x10; 32]),
+                (Kind::Report, [0x11; 32]),
+                (Kind::EvaluatorBinary, [0x20; 32]),
+                (Kind::EvaluatorBinary, [0x21; 32]),
+            ]);
         })?],
         NOW,
     )??;
@@ -859,16 +880,19 @@ fn revoked_report_and_evaluator_binary_digests_are_refused() -> TestResult {
     Ok(())
 }
 
+const KEY_30: (Kind, [u8; 32]) = (Kind::KeyId, [0x30; 32]);
+const BINARY_31: (Kind, [u8; 32]) = (Kind::EvaluatorBinary, [0x31; 32]);
+const REPORT_32: (Kind, [u8; 32]) = (Kind::Report, [0x32; 32]);
+
 #[test]
 fn a_chain_that_rolls_back_refuses_every_key() -> TestResult {
     let first = with(|policy| {
-        policy.revoked_key_ids = vec![[0x30; 32]];
-        policy.revoked_evaluator_binary_digests = vec![[0x31; 32]];
-        policy.revoked_report_digests = vec![[0x32; 32]];
+        policy.revocation_set_root = revoke(&[KEY_30, BINARY_31, REPORT_32]);
     })?;
     let second = successor(&first, 2, |_| {})?;
     let third = successor(&second, 5, |policy| {
-        policy.revoked_report_digests = vec![[0x32; 32], [0x33; 32]];
+        policy.revocation_set_root =
+            revoke(&[KEY_30, BINARY_31, REPORT_32, (Kind::Report, [0x33; 32])]);
     })?;
     // A strictly increasing, linked chain that keeps every revocation stands.
     for chain in [
@@ -889,21 +913,31 @@ fn a_chain_that_rolls_back_refuses_every_key() -> TestResult {
         ("equal epoch", successor(&second, 2, |_| {})?),
         (
             "removed revoked key",
-            successor(&second, 3, |p| p.revoked_key_ids.clear())?,
+            successor(&second, 3, |p| {
+                p.revocation_set_root = revoke(&[BINARY_31, REPORT_32]);
+            })?,
         ),
         (
             "removed revoked binary",
             successor(&second, 3, |p| {
-                p.revoked_evaluator_binary_digests.clear();
+                p.revocation_set_root = revoke(&[KEY_30, REPORT_32]);
             })?,
         ),
         (
             "removed revoked report",
-            successor(&second, 3, |p| p.revoked_report_digests.clear())?,
+            successor(&second, 3, |p| {
+                p.revocation_set_root = revoke(&[KEY_30, BINARY_31]);
+            })?,
+        ),
+        (
+            "removed every revocation",
+            successor(&second, 3, |p| p.revocation_set_root = None)?,
         ),
         (
             "replaced revocation",
-            successor(&second, 3, |p| p.revoked_key_ids = vec![[0x34; 32]])?,
+            successor(&second, 3, |p| {
+                p.revocation_set_root = revoke(&[(Kind::KeyId, [0x34; 32]), BINARY_31, REPORT_32]);
+            })?,
         ),
         (
             "no previous link",
@@ -992,6 +1026,7 @@ fn a_chain_that_cannot_be_authenticated_or_bound_is_not_loaded() -> TestResult {
         ConformanceTrustAdmissionV1::from_chain_v1(
             &[&policy],
             &snapshot,
+            &[],
             &off_curve,
             pinned(&policy)?,
             NOW
@@ -1002,6 +1037,7 @@ fn a_chain_that_cannot_be_authenticated_or_bound_is_not_loaded() -> TestResult {
         ConformanceTrustAdmissionV1::from_chain_v1(
             &[&policy],
             &snapshot,
+            &[],
             &key(STRANGER).verifying_key().to_bytes(),
             pinned(&policy)?,
             NOW
@@ -1075,6 +1111,28 @@ fn every_error_names_its_reason() {
             "operator signature does not verify",
         ),
         (
+            AdmissionError::OperatorHandover.to_string(),
+            "hands the operator key over to itself",
+        ),
+        (
+            AdmissionError::RevocationSet.to_string(),
+            "revocation set is missing a node",
+        ),
+        (PinError::OperatorKey.to_string(), "operator key is invalid"),
+        (
+            PinError::Policy(PolicyError::InvalidEncoding).to_string(),
+            "a CTP1 record is invalid",
+        ),
+        (PinError::BrokenChain.to_string(), "chain is broken"),
+        (
+            PinError::AnchorNotOnChain.to_string(),
+            "not at or before the pinned checkpoint",
+        ),
+        (
+            PinError::AnchorSignature.to_string(),
+            "does not sign the CTP1 anchor",
+        ),
+        (
             AdmissionError::OperatorKeyRoot.to_string(),
             "lists the operator key as a root",
         ),
@@ -1103,7 +1161,9 @@ fn the_pinned_high_water_mark_refuses_older_or_divergent_chains() -> TestResult 
     let second = successor(&first, 2, |_| {})?;
     let third = successor(&second, 3, |_| {})?;
     // Another policy at the pinned epoch, and a chain that links past the pinned policy.
-    let divergent = successor(&first, 2, |p| p.revoked_key_ids = vec![[0x40; 32]])?;
+    let divergent = successor(&first, 2, |p| {
+        p.revocation_set_root = revoke(&[(Kind::KeyId, [0x40; 32])]);
+    })?;
     let after_divergent = successor(&divergent, 3, |_| {})?;
     let skipping = successor(&first, 3, |_| {})?;
     let tps1 = snapshot()?;
@@ -1303,7 +1363,7 @@ fn history_roots_exactly_at_the_limit_are_valid() -> TestResult {
 fn a_revoked_history_key_is_refused_by_the_ctp1_and_the_tps1() -> TestResult {
     let by_policy = load(
         &[&with(|policy| {
-            policy.revoked_key_ids = vec![key_id(HISTORIAN)];
+            policy.revocation_set_root = revoke(&[(Kind::KeyId, key_id(HISTORIAN))]);
         })?],
         NOW,
     )??;
@@ -1319,5 +1379,239 @@ fn a_revoked_history_key_is_refused_by_the_ctp1_and_the_tps1() -> TestResult {
             Ok(public(REPORTER))
         );
     }
+    Ok(())
+}
+
+/// `policy` signed by the key with `seed`.
+fn signed_by(mut policy: ConformanceTrustPolicyV1, seed: u8) -> TestResult<Vec<u8>> {
+    policy.operator_signature = key(seed)
+        .sign(&policy.operator_signature_message_v1()?)
+        .to_bytes();
+    Ok(policy.to_canonical_cbor()?)
+}
+
+/// The successor of `previous` at `epoch`, after `edit`, signed by the key with `seed`.
+fn successor_by(
+    previous: &[u8],
+    epoch: u64,
+    seed: u8,
+    edit: impl FnOnce(&mut ConformanceTrustPolicyV1),
+) -> TestResult<Vec<u8>> {
+    signed_by(decoded(&successor(previous, epoch, edit)?)?, seed)
+}
+
+const NEW_OPERATOR: u8 = 7;
+const OLD_OPERATOR: u8 = 8;
+
+fn hand_over(policy: &mut ConformanceTrustPolicyV1) {
+    policy.next_operator_public_key = Some(public(NEW_OPERATOR));
+}
+
+fn standing(
+    chain: &[&[u8]],
+    anchor: &[u8],
+) -> TestResult<Result<Result<[u8; 32], ConformanceKeyRefusalV1>, AdmissionError>> {
+    Ok(load_with(chain, &snapshot()?, pinned(anchor)?, NOW)
+        .map(|trust| admit(&trust, ConformanceTrustRoleV1::ReportSigning, REPORTER)))
+}
+
+#[test]
+fn a_handover_moves_the_signer_to_the_named_key() -> TestResult {
+    let first = with(hand_over)?;
+    let second = successor_by(&first, 2, NEW_OPERATOR, |p| {
+        p.next_operator_public_key = None;
+    })?;
+    // The signer stays after a handover.
+    let third = successor_by(&second, 3, NEW_OPERATOR, |_| {})?;
+    assert_eq!(
+        standing(&[&first, &second, &third], &first)?,
+        Ok(Ok(public(REPORTER)))
+    );
+    let wrong = successor(&first, 2, |p| {
+        p.next_operator_public_key = None;
+    })?;
+    assert_eq!(
+        standing(&[&first, &wrong], &first)?,
+        Err(AdmissionError::OperatorSignature)
+    );
+    // Without a handover, the next epoch keeps the signer.
+    let plain = with(|_| {})?;
+    let other = successor_by(&plain, 2, NEW_OPERATOR, |_| {})?;
+    assert_eq!(
+        standing(&[&plain, &other], &plain)?,
+        Err(AdmissionError::OperatorSignature)
+    );
+    Ok(())
+}
+
+#[test]
+fn epochs_before_the_anchor_are_accepted_by_links() -> TestResult {
+    let mut unknown = base()?;
+    unknown.history_signing_roots.clear();
+    let first = signed_by(unknown, OLD_OPERATOR)?;
+    let second = successor(&first, 2, |_| {})?;
+    assert_eq!(
+        standing(&[&first, &second], &second)?,
+        Ok(Ok(public(REPORTER)))
+    );
+    // Pinned at the unknown signer's epoch, its signature is checked.
+    assert_eq!(
+        standing(&[&first, &second], &first)?,
+        Err(AdmissionError::OperatorSignature)
+    );
+    // A chain that does not reach the anchor policy refuses every key.
+    let elsewhere = successor(&second, 3, |_| {})?;
+    assert_eq!(
+        standing(&[&second], &elsewhere)?,
+        Ok(Err(ConformanceKeyRefusalV1::RolledBack))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_record_cannot_hand_over_to_itself_or_list_its_signer_as_a_root() -> TestResult {
+    let to_itself = with(|p| p.next_operator_public_key = Some(operator_key()))?;
+    assert_eq!(
+        load(&[&to_itself], NOW)?,
+        Err(AdmissionError::OperatorHandover)
+    );
+    let first = with(hand_over)?;
+    let rooted = successor_by(&first, 2, NEW_OPERATOR, |p| {
+        p.next_operator_public_key = None;
+        p.history_signing_roots = vec![public(NEW_OPERATOR)];
+    })?;
+    assert_eq!(
+        load(&[&first, &rooted], NOW)?,
+        Err(AdmissionError::OperatorKeyRoot)
+    );
+    let mut policy = base()?;
+    policy.next_operator_public_key = Some(public(HISTORIAN));
+    assert_eq!(policy.validate(), Err(PolicyError::RootRoleConflict));
+    Ok(())
+}
+
+#[test]
+fn a_missing_or_invalid_revocation_node_is_refused() -> TestResult {
+    let first = with(|_| {})?;
+    let missing = with(|p| p.revocation_set_root = Some([0x66; 32]))?;
+    assert_eq!(load(&[&missing], NOW)?, Err(AdmissionError::RevocationSet));
+    let grown = successor(&first, 2, |p| p.revocation_set_root = Some([0x66; 32]))?;
+    assert_eq!(
+        load(&[&first, &grown], NOW)?,
+        Err(AdmissionError::RevocationSet)
+    );
+    // Bytes too short to name a node are ignored.
+    let root = revoke(&[KEY_30]);
+    let policy = with(|p| p.revocation_set_root = root)?;
+    let nodes = recorded_nodes();
+    let mut supplied: Vec<&[u8]> = nodes.iter().map(Vec::as_slice).collect();
+    supplied.push(b"short");
+    assert!(ConformanceTrustAdmissionV1::from_chain_v1(
+        &[&policy],
+        &snapshot()?,
+        &supplied,
+        &operator_key(),
+        pinned(&policy)?,
+        NOW,
+    )
+    .is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_key_is_admitted_with_the_roots_of_the_named_policy_and_revoked_now() -> TestResult {
+    let first = with(|_| {})?;
+    let second = successor(&first, 2, |p| p.report_signing_roots.clear())?;
+    let trust = load(&[&first, &second], NOW)??;
+    let at = |trust: &ConformanceTrustAdmissionV1, policy: &[u8], seed: u8| {
+        trust
+            .admit_key_at(
+                blake3::hash(policy).as_bytes(),
+                ConformanceTrustRoleV1::ReportSigning,
+                &key_id(seed),
+            )
+            .map(|key| key.to_bytes())
+    };
+    assert_eq!(
+        admit(&trust, ConformanceTrustRoleV1::ReportSigning, REPORTER),
+        Err(ConformanceKeyRefusalV1::UnknownRoot)
+    );
+    assert_eq!(at(&trust, &first, REPORTER), Ok(public(REPORTER)));
+    assert_eq!(
+        at(&trust, &second, REPORTER),
+        Err(ConformanceKeyRefusalV1::UnknownRoot)
+    );
+    assert_eq!(
+        at(&trust, b"not on the chain", REPORTER),
+        Err(ConformanceKeyRefusalV1::PolicyNotOnChain)
+    );
+    let third = successor(&second, 3, |p| {
+        p.revocation_set_root = revoke(&[(Kind::KeyId, key_id(REPORTER))]);
+    })?;
+    let trust = load(&[&first, &second, &third], NOW)??;
+    assert_eq!(
+        at(&trust, &first, REPORTER),
+        Err(ConformanceKeyRefusalV1::Revoked)
+    );
+    let trust = load(&[&second, &first], NOW)??;
+    assert_eq!(
+        at(&trust, &first, REPORTER),
+        Err(ConformanceKeyRefusalV1::RolledBack)
+    );
+    Ok(())
+}
+
+#[test]
+fn only_a_listed_checkpoint_digest_is_revoked() -> TestResult {
+    let policy = with(|p| {
+        p.revocation_set_root =
+            revoke(&[(Kind::Checkpoint, [0x71; 32]), (Kind::Report, [0x72; 32])]);
+    })?;
+    let trust = load(&[&policy], NOW)??;
+    assert!(trust.is_checkpoint_revoked(&[0x71; 32]));
+    assert!(!trust.is_checkpoint_revoked(&[0x72; 32]));
+    Ok(())
+}
+
+#[test]
+fn trust_pins_must_name_an_ancestor_their_key_signs() -> TestResult {
+    let first = with(hand_over)?;
+    let second = successor_by(&first, 2, NEW_OPERATOR, |p| {
+        p.next_operator_public_key = None;
+    })?;
+    let chain: [&[u8]; 2] = [&first, &second];
+    let old = operator_key();
+    let new = public(NEW_OPERATOR);
+    // The anchor reached by links, and the checkpoint's own policy.
+    assert_eq!(
+        check_conformance_trust_pins_v1(&chain, &old, pinned(&first)?),
+        Ok(())
+    );
+    assert_eq!(
+        check_conformance_trust_pins_v1(&chain, &new, pinned(&second)?),
+        Ok(())
+    );
+    assert_eq!(
+        check_conformance_trust_pins_v1(&chain[..1], &old, pinned(&second)?),
+        Err(PinError::AnchorNotOnChain)
+    );
+    assert_eq!(
+        check_conformance_trust_pins_v1(&chain, &new, pinned(&first)?),
+        Err(PinError::AnchorSignature)
+    );
+    assert_eq!(
+        check_conformance_trust_pins_v1(&[&second, &first], &old, pinned(&first)?),
+        Err(PinError::BrokenChain)
+    );
+    assert_eq!(
+        check_conformance_trust_pins_v1(&[b"not CTP1"], &old, pinned(&first)?),
+        Err(PinError::Policy(PolicyError::InvalidEncoding))
+    );
+    let mut off_curve_key = [0; 32];
+    off_curve_key[0] = 2;
+    assert_eq!(
+        check_conformance_trust_pins_v1(&chain, &off_curve_key, pinned(&first)?),
+        Err(PinError::OperatorKey)
+    );
     Ok(())
 }

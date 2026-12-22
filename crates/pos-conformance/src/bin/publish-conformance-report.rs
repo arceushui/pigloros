@@ -380,6 +380,7 @@ impl TrustFiles {
         use_bundle(&ConformanceTrustBundleV1 {
             policy_chain: &chain,
             trust_policy_snapshot: &self.snapshot,
+            revocation_nodes: &[],
             pins: self.pins,
         })
     }

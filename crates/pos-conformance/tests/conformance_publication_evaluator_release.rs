@@ -12,8 +12,8 @@ use pos_conformance::conformance_publication::{
     PublishedObjectV1, StoreEntryV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
 };
 use pos_conformance::{
-    ConformanceKeyRefusalV1, ConformanceTrustAdmissionV1, ReportAttestationErrorV1,
-    IN_TOTO_STATEMENT_TYPE_V1,
+    ConformanceKeyRefusalV1, ConformanceRevocationKindV1, ConformanceTrustAdmissionV1,
+    ReportAttestationErrorV1, IN_TOTO_STATEMENT_TYPE_V1,
 };
 use pos_core::{KeyRegistryErrorV1, KeyRoleV1};
 use pos_crypto::dsse::{
@@ -28,6 +28,7 @@ use support::publication_fixture::{
     standard_release_envelope, tree_snapshot, Inputs, Sandbox, EVALUATOR_BINARY,
     TRUSTED_UTC_SECOND,
 };
+use support::revocations::revoke;
 use support::TestResult;
 
 const PREDICATE_TYPE: &str =
@@ -42,6 +43,7 @@ fn admission(inputs: &Inputs) -> TestResult<ConformanceTrustAdmissionV1> {
         Ok(ConformanceTrustAdmissionV1::from_chain_v1(
             bundle.policy_chain,
             bundle.trust_policy_snapshot,
+            bundle.revocation_nodes,
             &bundle.pins.operator_public_key,
             bundle.pins.anchor,
             bundle.pins.trusted_utc_second,
@@ -834,6 +836,7 @@ fn a_stale_or_rolled_back_trust_refuses_the_release_and_the_report() -> TestResu
             ConformanceTrustAdmissionV1::from_chain_v1(
                 bundle.policy_chain,
                 bundle.trust_policy_snapshot,
+                bundle.revocation_nodes,
                 &pins.operator_public_key,
                 pins.anchor,
                 pins.trusted_utc_second,
@@ -945,9 +948,9 @@ fn with_newer_trust(
 #[test]
 fn a_revoked_evaluator_release_key_is_not_admitted() -> TestResult {
     let inputs = Inputs::new()?;
-    let revoked = vec![key_id_v1(&evaluator_key().verifying_key())];
+    let revoked = key_id_v1(&evaluator_key().verifying_key());
     let newer = with_newer_trust(&inputs, |policy| {
-        policy.revoked_key_ids.clone_from(&revoked);
+        policy.revocation_set_root = revoke(&[(ConformanceRevocationKindV1::KeyId, revoked)]);
     })?;
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;

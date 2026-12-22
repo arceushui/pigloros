@@ -121,14 +121,15 @@ pub use conformance_store_manifest::{
     MAX_STORE_MANIFEST_NODE_BYTES_V1,
 };
 pub use conformance_trust_admission::{
-    conformance_revoked_key_id_v1, ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1,
+    check_conformance_trust_pins_v1, conformance_revocation_key_v1, conformance_revoked_key_id_v1,
+    ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1, ConformanceRevocationKindV1,
     ConformanceTrustAdmissionErrorV1, ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1,
-    ConformanceTrustAnchorV1, ConformanceTrustRoleV1,
+    ConformanceTrustAnchorV1, ConformanceTrustPinErrorV1, ConformanceTrustRoleV1,
 };
 pub use conformance_trust_policy::{
     ConformanceTrustPolicyContractErrorV1, ConformanceTrustPolicyV1,
     CONFORMANCE_TRUST_POLICY_MAGIC_V1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
-    MAX_CONFORMANCE_TRUST_REVOCATIONS_V1, MAX_CONFORMANCE_TRUST_ROOTS_V1,
+    MAX_CONFORMANCE_TRUST_ROOTS_V1,
 };
 pub use conformance_waiver::{
     ConformanceWaiverEffectV1, ConformanceWaiverV1, CONFORMANCE_WAIVER_MAGIC_V1,

@@ -33,6 +33,8 @@ const REPORT_SEED: &str = include_str!("../../../fixtures/conformance/trust/repo
 const RELEASE_SEED: &str =
     include_str!("../../../fixtures/conformance/trust/evaluator-release.seed");
 const HISTORY_SEED: &str = include_str!("../../../fixtures/conformance/trust/history-signing.seed");
+const TRAP_SEED: &str = include_str!("../../../fixtures/conformance/trust/trap-reproduction.seed");
+const EVIDENCE_SEED: &str = include_str!("../../../fixtures/conformance/trust/ni-evidence.seed");
 const OPERATOR_SEED: &str = include_str!("../../../fixtures/conformance/trust/operator.seed");
 
 fn key(seed_file: &str) -> TestResult<SigningKey> {
@@ -59,6 +61,7 @@ fn admission() -> TestResult<ConformanceTrustAdmissionV1> {
     Ok(ConformanceTrustAdmissionV1::from_chain_v1(
         &[POLICY],
         SNAPSHOT,
+        &[],
         &pins.operator_public_key,
         pins.anchor,
         pins.trusted_utc_second,
@@ -72,6 +75,8 @@ fn the_seeds_are_the_documented_repeated_bytes() -> TestResult {
         (RELEASE_SEED, 0x22),
         (OPERATOR_SEED, 0x33),
         (HISTORY_SEED, 0x44),
+        (TRAP_SEED, 0x55),
+        (EVIDENCE_SEED, 0x66),
     ] {
         assert_eq!(key(text)?.to_bytes(), [byte; 32]);
     }
@@ -86,7 +91,7 @@ fn the_snapshot_is_the_draft_snapshot_of_the_bundles() -> TestResult {
 }
 
 #[test]
-fn the_policy_names_the_snapshot_and_admits_exactly_the_three_keys() -> TestResult {
+fn the_policy_names_the_snapshot_and_admits_exactly_the_five_keys() -> TestResult {
     let policy = ConformanceTrustPolicyV1::from_canonical_cbor(POLICY)?;
     assert_eq!(policy.policy_id, "conformance-test-only");
     assert_eq!(policy.epoch, 1);
@@ -107,9 +112,16 @@ fn the_policy_names_the_snapshot_and_admits_exactly_the_three_keys() -> TestResu
         policy.history_signing_roots,
         [key(HISTORY_SEED)?.verifying_key().to_bytes()]
     );
-    assert!(policy.revoked_key_ids.is_empty());
-    assert!(policy.revoked_evaluator_binary_digests.is_empty());
-    assert!(policy.revoked_report_digests.is_empty());
+    assert_eq!(
+        policy.trap_reproduction_roots,
+        [key(TRAP_SEED)?.verifying_key().to_bytes()]
+    );
+    assert_eq!(
+        policy.non_interference_evidence_roots,
+        [key(EVIDENCE_SEED)?.verifying_key().to_bytes()]
+    );
+    assert_eq!(policy.revocation_set_root, None);
+    assert_eq!(policy.next_operator_public_key, None);
     assert_eq!(policy.minimum_evaluator_protocol_version, "1.0.0");
     assert_eq!(policy.offline_valid_through, "2030-01-01T00:00:00Z");
     Ok(())
@@ -131,6 +143,16 @@ fn each_key_is_admitted_for_its_own_role_only() -> TestResult {
     assert!(admission
         .admit_key(ConformanceTrustRoleV1::HistorySigning, &history)
         .is_ok());
+    for (role, seed) in [
+        (ConformanceTrustRoleV1::TrapReproduction, TRAP_SEED),
+        (
+            ConformanceTrustRoleV1::NonInterferenceEvidence,
+            EVIDENCE_SEED,
+        ),
+    ] {
+        let id = key_id_v1(&key(seed)?.verifying_key());
+        assert!(admission.admit_key(role, &id).is_ok());
+    }
     for (role, id, refusal) in [
         (
             ConformanceTrustRoleV1::EvaluatorRelease,
@@ -224,6 +246,7 @@ fn a_report_signed_with_the_fixture_keys_publishes_with_the_shipped_limitations(
         trust: ConformanceTrustBundleV1 {
             policy_chain: &[POLICY],
             trust_policy_snapshot: SNAPSHOT,
+            revocation_nodes: &[],
             pins,
         },
     })?;
@@ -265,6 +288,10 @@ fn the_checked_in_records_are_what_the_driver_generates_from_the_seeds() -> Test
         &public(RELEASE_SEED)?,
         "--history-key",
         &public(HISTORY_SEED)?,
+        "--trap-key",
+        &public(TRAP_SEED)?,
+        "--ni-evidence-key",
+        &public(EVIDENCE_SEED)?,
         "--policy-id",
         "conformance-test-only",
         "--minimum-protocol-version",
