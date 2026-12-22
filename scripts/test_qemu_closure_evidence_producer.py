@@ -2338,6 +2338,18 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.gh_calls()[2:], [f"gh release delete {oldest} --cleanup-tag --yes"])
 
+    def test_prune_decides_once_for_a_release_listed_twice(self):
+        older, newest = self.tag(self.ASSET, 1), self.tag(self.ASSET, 2)
+        twice = self.release(self.ASSET, self.ago(minutes=120), newest)
+        twice["assets"] *= 2
+        other = self.release(self.OLD_ASSET)
+        other["assets"] *= 2
+        self.stub_gh(releases=(self.release(self.ASSET, tag=older), twice, other))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Neither the newest of the current kernel nor the newest other goes.
+        self.assertEqual(self.gh_calls()[2:], [f"gh release delete {older} --cleanup-tag --yes"])
+
     def test_prune_times_the_grace_from_publication_not_from_the_upload(self):
         newer = self.release(self.ASSET, tag=self.tag(self.ASSET, 2))
         newer["published_at"] = self.ago(minutes=5)

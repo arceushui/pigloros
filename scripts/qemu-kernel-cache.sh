@@ -237,8 +237,8 @@ kernel_releases() {
       | select(test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z"))
       | select(. as $text | try (fromdateiso8601 | todateiso8601 == $text) catch false);
     .[]
-    | (.tag_name // "") as $tag
-    | select($tag | test("^qemu-kernel-.+-[0-9a-z]{32}[.][0-9]+[.][0-9]+$"))
+    | (.tag_name | strings) as $tag
+    | select($tag | test("\\Aqemu-kernel-.+-[0-9a-z]{32}[.][0-9]+[.][0-9]+\\z"))
     | ($tag | split(".")) as $parts
     | (.id | numbers | select(. > 0 and . == floor) | floor | tostring
         | select(test("\\A[1-9][0-9]*\\z"))) as $id
@@ -354,7 +354,7 @@ publish_cache() {
 prune() {
   local LC_ALL=C
   local current releases tag state created id rest cutoff draft_cutoff superseded_cutoff tip
-  local newer="" superseded other_kept=false
+  local newer="" superseded other_kept=false seen=" "
   # A rerun of an older main commit must not prune: the kernel pull requests
   # fetch belongs to main's tip.
   tip="$(gh api "repos/${GH_REPO}/commits/main" --jq .sha)"
@@ -379,6 +379,11 @@ prune() {
       fi
       continue
     fi
+    # One decision a release: a second line would supersede it with itself.
+    if [[ ${seen} == *" ${tag} "* ]]; then
+      continue
+    fi
+    seen+="${tag} "
     if [[ ${tag%.*.*} == "${current}" ]]; then
       # Newest first, so the line before is the release that replaced this one.
       superseded="${newer}"
