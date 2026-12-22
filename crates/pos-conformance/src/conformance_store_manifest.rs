@@ -25,8 +25,6 @@ const DOMAIN: &[u8] = b"PiglorOS.ConformanceStoreManifestNode.v1";
 const MAX_NESTING_DEPTH: u8 = 4;
 /// One entry for every label byte.
 const MAX_ENTRIES: u64 = 256;
-/// The array head of a node with its record digest: one item more than the digest covers.
-const SEALED_HEAD: u8 = 0x85;
 
 type Entries = BTreeMap<u8, Child>;
 /// The new value of each changed key, or `None` for a deletion.
@@ -226,12 +224,13 @@ impl<S: ManifestNodeSourceV1> ConformanceManifestTrieV1<'_, S> {
             .node(digest)
             .map_err(ConformanceManifestErrorV1::Source)?
             .ok_or(ConformanceManifestErrorV1::NodeMismatch(*digest))?;
-        let (stored, list) = parse_node(&bytes).ok_or(ConformanceManifestErrorV1::NodeInvalid)?;
-        // Another node is reported as such, whatever rules it would break at this path.
+        let (stored, entries) =
+            parse_node(&bytes).ok_or(ConformanceManifestErrorV1::NodeInvalid)?;
+        // Another node record is reported as such, whatever rules it would break at this path.
         if stored != *digest {
             return Err(ConformanceManifestErrorV1::NodeMismatch(*digest));
         }
-        decode(self.kind, path, &bytes, list).ok_or(ConformanceManifestErrorV1::NodeInvalid)
+        check_node(self.kind, path, &bytes, entries).ok_or(ConformanceManifestErrorV1::NodeInvalid)
     }
 
     /// Apply `changes`, whose keys all start with `path`, to the entries of the node there.
@@ -401,7 +400,8 @@ fn encode(depth: usize, entries: &Entries) -> (Vec<u8>, [u8; 32]) {
         }
     }
     let digest = crate::domain_digest(DOMAIN, &encoder.out);
-    encoder.out[0] = SEALED_HEAD;
+    // The stored array holds one item more than the digest covers: the digest itself.
+    encoder.out[0] += 1;
     encoder.bytes(&digest);
     (encoder.out, digest)
 }
@@ -420,30 +420,35 @@ fn seal(
     digest
 }
 
-/// The stored record digest and the entry list of node bytes, before any node rule.
-fn parse_node(bytes: &[u8]) -> Option<([u8; 32], Value)> {
+/// The stored record digest and the entries of node bytes shaped like a node record, before any
+/// rule of the node at a path.
+fn parse_node(bytes: &[u8]) -> Option<([u8; 32], Entries)> {
     if bytes.get(MAX_STORE_MANIFEST_NODE_BYTES_V1).is_some() {
         return None;
     }
     crate::preflight_array_cbor(bytes, MAX_NESTING_DEPTH, MAX_ENTRIES, false).ok()?;
     let value: Value = ciborium::from_reader(bytes).ok()?;
-    let [_, _, _, list, digest]: [Value; 5] = value.into_array().ok()?.try_into().ok()?;
-    Some((parse_digest(digest)?, list))
-}
-
-/// The entries of the node at `path`, or `None` when they break a rule.
-fn decode(
-    kind: ConformanceManifestKindV1,
-    path: &[u8],
-    bytes: &[u8],
-    list: Value,
-) -> Option<Entries> {
+    let [magic, version, depth, list, digest]: [Value; 5] =
+        value.into_array().ok()?.try_into().ok()?;
+    if magic.as_text() != Some(MAGIC) || version != Value::from(1) || !depth.is_integer() {
+        return None;
+    }
     let entries = list
         .into_array()
         .ok()?
         .into_iter()
         .map(parse_entry)
         .collect::<Option<Entries>>()?;
+    Some((parse_digest(digest)?, entries))
+}
+
+/// The entries of the node at `path`, or `None` when they break a rule.
+fn check_node(
+    kind: ConformanceManifestKindV1,
+    path: &[u8],
+    bytes: &[u8],
+    entries: Entries,
+) -> Option<Entries> {
     let lone_leaf = !path.is_empty()
         && entries.len() == 1
         && entries
@@ -457,8 +462,8 @@ fn decode(
     {
         return None;
     }
-    // Re-encoding settles the magic, version, depth, label order, child tags, record digest and
-    // canonical form in one comparison.
+    // Re-encoding settles the depth, label order, child tags, record digest and canonical form in
+    // one comparison.
     (encode(path.len(), &entries).0 == bytes).then_some(entries)
 }
 
