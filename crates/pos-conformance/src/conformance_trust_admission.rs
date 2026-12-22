@@ -320,35 +320,12 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
     ) -> Result<Self, ConformanceTrustAdmissionErrorV1> {
         let operator_key = VerifyingKey::from_bytes(operator_public_key)
             .map_err(|_| ConformanceTrustAdmissionErrorV1::OperatorKey)?;
-        let mut policies = decode_chain(chain).map_err(ConformanceTrustAdmissionErrorV1::Policy)?;
-        if policies.is_empty() {
-            return Err(ConformanceTrustAdmissionErrorV1::EmptyChain);
-        }
-        let anchored = policies
-            .iter()
-            .position(|link| is_anchor(link, anchor))
-            .filter(|_| {
-                policies
-                    .windows(2)
-                    .all(|pair| extends(&pair[0], &pair[1].0))
-            });
-        if let Some(start) = anchored {
-            check_signers(&policies, start, start, &operator_key)?;
-        }
+        let (mut policies, anchored) = authenticate(chain, anchor, &operator_key)?;
         let snapshot = TrustPolicySnapshotV1::from_canonical_cbor(trust_policy_snapshot)
             .map_err(ConformanceTrustAdmissionErrorV1::Snapshot)?;
         let nodes = RevocationNodes::new(revocation_nodes)
             .ok_or(ConformanceTrustAdmissionErrorV1::RevocationSet)?;
-        let mut rolled_back = anchored.is_none();
-        if anchored.is_some() {
-            for pair in policies.windows(2) {
-                let change = nodes
-                    .sets()
-                    .diff(pair[0].0.revocation_set_root, pair[1].0.revocation_set_root)
-                    .map_err(|_| ConformanceTrustAdmissionErrorV1::RevocationSet)?;
-                rolled_back |= !change.removed.is_empty();
-            }
-        }
+        let rolled_back = rolls_back(&policies, &nodes, anchored)?;
         let current = policies
             .pop()
             .ok_or(ConformanceTrustAdmissionErrorV1::EmptyChain)?;
@@ -356,19 +333,14 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         {
             return Err(ConformanceTrustAdmissionErrorV1::SnapshotBinding);
         }
-        let valid = |offline_valid_through: &str| {
-            crate::parse_offline_valid_through_v1(offline_valid_through)
-                .is_ok_and(|valid_through| trusted_utc_second < valid_through)
-        };
-        let stale =
-            !valid(&current.0.offline_valid_through) || !valid(&snapshot.offline_valid_through);
-        let standing = if rolled_back {
-            Err(TrustFault::RolledBack)
-        } else if stale {
-            Err(TrustFault::SnapshotStale)
-        } else {
-            Ok(())
-        };
+        let standing = standing_at(
+            rolled_back,
+            [
+                &current.0.offline_valid_through,
+                &snapshot.offline_valid_through,
+            ],
+            trusted_utc_second,
+        );
         let snapshot_revoked_key_ids = snapshot
             .revoked_key_ids
             .iter()
@@ -444,6 +416,20 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
             )
             .map(|value| value.is_some())
             .map_err(|_| TrustFault::RevocationSet)
+    }
+
+    /// Refuse `digest` with `refusal` when the current revocation set holds it.
+    fn refuse_revoked(
+        &self,
+        kind: ConformanceRevocationKindV1,
+        digest: &[u8; 32],
+        refusal: ConformanceArtifactRefusalV1,
+    ) -> Result<(), ConformanceArtifactRefusalV1> {
+        if self.revokes(kind, digest)? {
+            Err(refusal)
+        } else {
+            Ok(())
+        }
     }
 
     fn admit_root(
@@ -536,6 +522,71 @@ pub fn check_conformance_trust_pins_v1(
         .map_err(ConformanceTrustPinErrorV1::Signer)
 }
 
+/// Decode a chain and check the signer rules of one that is linked and holds the anchor, which
+/// the returned flag says.
+fn authenticate(
+    chain: &[&[u8]],
+    anchor: ConformanceTrustAnchorV1,
+    operator_key: &VerifyingKey,
+) -> Result<(Vec<ChainLink>, bool), ConformanceTrustAdmissionErrorV1> {
+    let policies = decode_chain(chain).map_err(ConformanceTrustAdmissionErrorV1::Policy)?;
+    if policies.is_empty() {
+        return Err(ConformanceTrustAdmissionErrorV1::EmptyChain);
+    }
+    let anchored = policies
+        .iter()
+        .position(|link| is_anchor(link, anchor))
+        .filter(|_| {
+            policies
+                .windows(2)
+                .all(|pair| extends(&pair[0], &pair[1].0))
+        });
+    if let Some(start) = anchored {
+        check_signers(&policies, start, start, operator_key)?;
+    }
+    Ok((policies, anchored.is_some()))
+}
+
+/// Whether the chain is rolled back: it is not `anchored`, or a policy drops a revocation of its
+/// predecessor.
+fn rolls_back(
+    policies: &[ChainLink],
+    nodes: &RevocationNodes<'_>,
+    anchored: bool,
+) -> Result<bool, ConformanceTrustAdmissionErrorV1> {
+    let mut rolled_back = !anchored;
+    if anchored {
+        for pair in policies.windows(2) {
+            let change = nodes
+                .sets()
+                .diff(pair[0].0.revocation_set_root, pair[1].0.revocation_set_root)
+                .map_err(|_| ConformanceTrustAdmissionErrorV1::RevocationSet)?;
+            rolled_back |= !change.removed.is_empty();
+        }
+    }
+    Ok(rolled_back)
+}
+
+/// The standing of a chain at `trusted_utc_second`, given the offline-valid-through bounds that
+/// apply to it. An unreadable bound is stale.
+fn standing_at(
+    rolled_back: bool,
+    bounds: [&str; 2],
+    trusted_utc_second: i64,
+) -> Result<(), TrustFault> {
+    let valid = |bound: &str| {
+        crate::parse_offline_valid_through_v1(bound)
+            .is_ok_and(|valid_through| trusted_utc_second < valid_through)
+    };
+    if rolled_back {
+        Err(TrustFault::RolledBack)
+    } else if bounds.into_iter().all(valid) {
+        Ok(())
+    } else {
+        Err(TrustFault::SnapshotStale)
+    }
+}
+
 fn decode_chain(chain: &[&[u8]]) -> Result<Vec<ChainLink>, ConformanceTrustPolicyContractErrorV1> {
     chain
         .iter()
@@ -604,15 +655,15 @@ impl ConformanceTrustAdmissionPortV1 for ConformanceTrustAdmissionV1<'_> {
         evaluator_binary_digest: &[u8; 32],
     ) -> Result<(), ConformanceArtifactRefusalV1> {
         self.standing?;
-        if self.revokes(ConformanceRevocationKindV1::Report, report_digest)? {
-            Err(ConformanceArtifactRefusalV1::RevokedReport)
-        } else if self.revokes(
+        self.refuse_revoked(
+            ConformanceRevocationKindV1::Report,
+            report_digest,
+            ConformanceArtifactRefusalV1::RevokedReport,
+        )?;
+        self.refuse_revoked(
             ConformanceRevocationKindV1::EvaluatorBinary,
             evaluator_binary_digest,
-        )? {
-            Err(ConformanceArtifactRefusalV1::RevokedEvaluatorBinary)
-        } else {
-            Ok(())
-        }
+            ConformanceArtifactRefusalV1::RevokedEvaluatorBinary,
+        )
     }
 }
