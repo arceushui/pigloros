@@ -18,9 +18,9 @@ use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rusqlite::Connection;
 
 use super::{
-    dispose, release_retired_roots_in, DispositionV1, OwnerStoreCompositionErrorV1,
-    OwnerStoreOpenRefusalV1, OwnerStoreRootGuardV1, OwnerStoreUnstartedV1, PendingV1,
-    RetirementSlotV1, RETIREMENT_SLOT,
+    dispose, open_leased_owner_store_v1, release_retired_roots_in, DispositionV1,
+    OwnerStoreCompositionErrorV1, OwnerStoreOpenRefusalV1, OwnerStoreRootGuardV1,
+    OwnerStoreUnstartedV1, PendingV1, RetirementSlotV1, RETIREMENT_SLOT,
 };
 use crate::owner_store_admission::OwnerStoreAdmissionV1;
 use crate::owner_store_binding::{
@@ -859,5 +859,22 @@ fn releasing_through_the_process_slot_lets_the_directory_lock_exclusively() -> T
     assert_eq!(fixture.exclusive(MAIN), Err(Refusal::StoreLockUnavailable));
     release_retired_roots_in(fixture.path());
     assert_eq!(fixture.exclusive(MAIN), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn the_leased_open_commits_the_generation_and_refuses_a_held_lease() -> TestResult {
+    let fixture = installed()?;
+    let composed = open_leased_owner_store_v1(fixture.path(), MAIN, fixture.context())?;
+    assert_eq!(
+        composed.generation.map(ConsentLeaseGenerationV1::get),
+        Some(1)
+    );
+    composed.store.close()?;
+    assert_eq!(
+        open_leased_owner_store_v1(fixture.path(), MAIN, fixture.context()).err(),
+        Some(LEASE_HELD)
+    );
+    release_retired_roots_in(fixture.path());
     Ok(())
 }

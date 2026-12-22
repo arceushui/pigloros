@@ -94,6 +94,32 @@ class ActivationPolicyTests(unittest.TestCase):
             self.assertEqual(check_source("apps/x/src/test.rs", GATE + source), [])
         self.assertEqual(check_source("apps/x/src/test.rs", GATE + "#[cfg(test)] use owner::SubjectEncryptorLock;"), [])
 
+    def test_the_leased_open_is_allowed_in_one_gateway_file_only(self):
+        gate = '#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]\n'
+        call = "fn open() { open_leased_owner_store_v1(dir, main, context); }"
+        allowed = "apps/piglor-gateway/src/profile_serve.rs"
+        allowance = (allowed,)
+        self.assertEqual(check_source(allowed, gate + call, (), allowance), [])
+        self.assertTrue(check_source(allowed, call, (), allowance))
+        self.assertTrue(check_source(allowed, call))
+        for other in ["apps/piglor-gateway/src/main.rs", "apps/piglor-gateway/src/profile_serve/other.rs", "crates/x/src/lib.rs"]:
+            self.assertTrue(check_source(other, gate + call, (), allowance), other)
+        self.assertEqual(check_source("crates/x/src/lib.rs", GATE + call, (), allowance), [])
+        for extra in [" fn g() { SubjectEncryptorLock::acquire(); }", " fn g() { OwnerStoreRootGuardV1::lock_leased(); }"]:
+            self.assertTrue(check_source(allowed, gate + call + extra, (), allowance))
+        for alias in ["use pos_store::open_leased_owner_store_v1 as open;", "type Open = fn() -> open_leased_owner_store_v1;"]:
+            self.assertTrue(check_source(allowed, gate + alias, (), allowance), alias)
+
+    def test_the_leased_open_allowance_entries_must_be_live_and_gated(self):
+        gate = '#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "gated.rs").write_text(gate + "fn f() {}")
+            (root / "ungated.rs").write_text("fn f() {}")
+            self.assertEqual(violations(root, (), ("gated.rs",)), [])
+            self.assertTrue(any("does not exist" in e for e in violations(root, (), ("gone.rs",))))
+            self.assertTrue(any("lacks its file gate" in e for e in violations(root, (), ("ungated.rs",))))
+
     def test_comments_literals_and_real_protocol_fakes(self):
         for text in ["// " + LOCK, "/* outer /* nested */ " + OWNER + " */", 'const TEXT: &str = r#"' + LOCK + '"#;', "fn validation(_: TargetOs) {}"]:
             self.assertEqual(check_source("apps/x/src/main.rs", text), [])
