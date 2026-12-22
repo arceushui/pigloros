@@ -422,9 +422,18 @@ fn probed(
     })
 }
 
-/// Enroll and then unlock under `create_prf`, and require `enrolling` messages
-/// for the enrollment and one for the unlock, each with the interlock free.
-/// `stored_counter` is the signature counter the enrollment leaves.
+/// What the host posts in `ceremonies` ceremonies, all with the interlock free.
+///
+/// Each ceremony takes two posts: the page listens only some time after its
+/// script starts, so the first post is lost and the host posts again when the
+/// receipt window passes.
+fn free_posts(ceremonies: usize) -> Vec<bool> {
+    vec![true; ceremonies * 2]
+}
+
+/// Enroll and then unlock under `create_prf`. The enrollment takes
+/// `enrolling` ceremonies and leaves the signature counter at
+/// `stored_counter`; the unlock takes one.
 fn assert_ceremonies_hold_no_interlock(
     create_prf: CreatePrf,
     (enrolling, stored_counter): (usize, u32),
@@ -444,8 +453,8 @@ fn assert_ceremonies_hold_no_interlock(
         unlock_subject(seams, subject, 1, || {
             probed(&fixture, (stored_counter, create_prf), &unlocked)
         })?;
-        assert_eq!(*enrolled.borrow(), vec![true; enrolling]);
-        assert_eq!(*unlocked.borrow(), [true]);
+        assert_eq!(*enrolled.borrow(), free_posts(enrolling));
+        assert_eq!(*unlocked.borrow(), free_posts(1));
         Ok(())
     })
 }
@@ -466,11 +475,12 @@ fn the_probe_sees_a_held_interlock() -> TestResult {
 
 #[test]
 fn no_ceremony_message_is_exchanged_while_the_owner_holds_the_interlock() -> TestResult {
+    // Creation, then the confirmation assertion.
     assert_ceremonies_hold_no_interlock(CreatePrf::Returned, (2, 1))
 }
 
 /// The path of an authenticator that only enables the PRF at creation: the
-/// enrollment takes one more assertion to read it.
+/// enrollment takes an assertion to read it before the confirmation one.
 #[test]
 fn no_source_assertion_message_is_exchanged_while_the_owner_holds_the_interlock() -> TestResult {
     assert_ceremonies_hold_no_interlock(CreatePrf::EnabledOnly, (3, 2))
