@@ -1079,6 +1079,10 @@ impl<B: CounterfactualStorePortV1> CounterfactualStorePortV1 for Shared<B> {
         self.lock().committed_generation_receipt(at)
     }
 
+    fn last_committed_tick(&self, at: ForkGenerationV1) -> Result<Option<u64>, StoreError> {
+        self.lock().last_committed_tick(at)
+    }
+
     fn read_generation_artifact(
         &self,
         at: ForkGenerationV1,

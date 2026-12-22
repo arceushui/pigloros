@@ -737,6 +737,13 @@ impl<B: Backend> CounterfactualStorePortV1 for Faulty<B> {
         self.inner.committed_generation_receipt(at)
     }
 
+    fn last_committed_tick(
+        &self,
+        at: ForkGenerationV1,
+    ) -> Result<Option<u64>, CounterfactualStoreErrorV1> {
+        self.inner.last_committed_tick(at)
+    }
+
     fn read_generation_artifact(
         &self,
         at: ForkGenerationV1,

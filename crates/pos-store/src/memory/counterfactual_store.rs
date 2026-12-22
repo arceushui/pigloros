@@ -664,6 +664,19 @@ impl CounterfactualStorePortV1 for MemoryStore {
         })
     }
 
+    fn last_committed_tick(
+        &self,
+        at: ForkGenerationV1,
+    ) -> Result<Option<u64>, CounterfactualStoreErrorV1> {
+        let fork = at.fork;
+        let read = self.with_erasure_read_fence(fork, ErasureProtectedOperationV1::Read, |store| {
+            Ok(store
+                .counterfactual_fork(fork)
+                .and_then(|state| state.last_committed_tick(at.generation)))
+        });
+        fenced_result(read)
+    }
+
     fn read_generation_artifact(
         &self,
         at: ForkGenerationV1,

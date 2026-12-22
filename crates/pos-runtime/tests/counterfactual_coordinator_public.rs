@@ -418,6 +418,13 @@ impl<const MODE: u8> CounterfactualStorePortV1 for Rigged<MODE> {
         }
     }
 
+    fn last_committed_tick(
+        &self,
+        at: ForkGenerationV1,
+    ) -> Result<Option<u64>, CounterfactualStoreErrorV1> {
+        self.store.last_committed_tick(at)
+    }
+
     fn read_generation_artifact(
         &self,
         at: ForkGenerationV1,

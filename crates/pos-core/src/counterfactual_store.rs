@@ -1230,7 +1230,8 @@ pub enum CounterfactualInvalidationOutcomeV1 {
 ///   revision 12), which states its own adapter obligations.
 /// - Serve [`Self::current_fork_generation`],
 ///   [`Self::current_counterfactual_basis`],
-///   [`Self::committed_generation_receipt`], and
+///   [`Self::committed_generation_receipt`],
+///   [`Self::last_committed_tick`], and
 ///   [`Self::read_generation_artifact`] through the Fork's erasure read
 ///   fence.
 /// - Route every artifact read through [`ForkGenerationV1::resolve_read`],
@@ -1356,6 +1357,23 @@ pub trait CounterfactualStorePortV1 {
         &self,
         at: ForkGenerationV1,
     ) -> Result<Option<CounterfactualGenerationReceiptV1>, CounterfactualStoreErrorV1>;
+
+    /// Return the last Tick committed in the Fork's current generation `at`.
+    ///
+    /// It is the Tick of the generation's last dependency record, or the
+    /// receipt's first Tick when it has none. Only a record carries a Tick
+    /// number, so a later Tick appended through
+    /// [`Self::append_counterfactual_tick`] is not counted. The result is
+    /// `None` when no invalidation committed the current generation. One
+    /// stored value is read, whatever the suffix length.
+    ///
+    /// # Errors
+    /// Returns `MixedForkGeneration` unless `at` is the current generation,
+    /// `ForkNotFound`, `CorruptState`, or `StorageFailure`.
+    fn last_committed_tick(
+        &self,
+        at: ForkGenerationV1,
+    ) -> Result<Option<u64>, CounterfactualStoreErrorV1>;
 
     /// Read one artifact by digest at an exact Fork generation.
     ///

@@ -1074,6 +1074,11 @@ impl CounterfactualStorePortV1 for FakeStore {
             .transpose()
     }
 
+    fn last_committed_tick(&self, at: ForkGenerationV1) -> Result<Option<u64>, StoreError> {
+        self.committed_generation_receipt(at)
+            .map(|receipt| receipt.map(|receipt| receipt.first_tick()))
+    }
+
     fn read_generation_artifact(
         &self,
         at: ForkGenerationV1,

@@ -7749,6 +7749,13 @@ mod tests {
             pos_core::CounterfactualStorePortV1::committed_generation_receipt(&self.inner, at)
         }
 
+        fn last_committed_tick(
+            &self,
+            at: pos_core::ForkGenerationV1,
+        ) -> Result<Option<u64>, pos_core::CounterfactualStoreErrorV1> {
+            pos_core::CounterfactualStorePortV1::last_committed_tick(&self.inner, at)
+        }
+
         fn read_generation_artifact(
             &self,
             at: pos_core::ForkGenerationV1,

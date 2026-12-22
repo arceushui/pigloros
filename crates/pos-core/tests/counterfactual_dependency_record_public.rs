@@ -1370,6 +1370,10 @@ impl CounterfactualStorePortV1 for FakeStore {
         Ok(None)
     }
 
+    fn last_committed_tick(&self, _at: ForkGenerationV1) -> Result<Option<u64>, StoreError> {
+        Ok(None)
+    }
+
     fn read_generation_artifact(
         &self,
         _at: ForkGenerationV1,

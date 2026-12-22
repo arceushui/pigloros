@@ -3332,3 +3332,69 @@ fn f16_only_a_marked_purge_passes_the_fold_head_guards() {
     let text = path.to_str().unwrap_or_default();
     assert_eq!(open_error(SqliteStore::open(text)), "");
 }
+
+const fn generation_at(fork: TimelineId, generation: u64) -> ForkGenerationV1 {
+    ForkGenerationV1 { fork, generation }
+}
+
+#[test]
+fn the_last_committed_tick_follows_the_generation_records() {
+    let fixture = fixture();
+    let fork = fixture.fork;
+    let mut store = open(&fixture.path);
+    let last = |store: &SqliteStore, generation| {
+        store.last_committed_tick(generation_at(fork, generation))
+    };
+    assert_eq!(last(&store, 0), Ok(None));
+    commit_recorded(&mut store, fork, &sample_record());
+    assert_eq!(last(&store, 1), Ok(Some(17)));
+    assert!(append_record(&mut store, fork, &tick_18_record()).is_ok());
+    assert!(append_record(&mut store, fork, &tick_19_record()).is_ok());
+    drop(store);
+    let store = open(&fixture.path);
+    assert_eq!(last(&store, 1), Ok(Some(19)));
+    for other in [0, 2, u64::MAX] {
+        assert_eq!(last(&store, other), Err(StoreError::MixedForkGeneration));
+    }
+}
+
+#[test]
+fn a_generation_without_a_record_answers_its_first_tick() {
+    let fixture = fixture();
+    let fork = fixture.fork;
+    let mut store = open(&fixture.path);
+    assert_ok(store.commit_counterfactual_invalidation(&Spec::new(fork).command()));
+    assert_eq!(
+        store.last_committed_tick(generation_at(fork, 1)),
+        Ok(Some(17))
+    );
+}
+
+#[test]
+fn the_last_committed_tick_of_a_missing_or_contained_fork_fails_closed() {
+    let fixture = recorded_fixture();
+    let fork = fixture.fork;
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    let store = open_with_gate(&fixture.path, &gate);
+    assert_eq!(
+        store.last_committed_tick(generation_at(fixture.root, 1)),
+        Err(StoreError::ForkNotFound)
+    );
+    gate.block_timeline(fork);
+    assert_eq!(
+        store.last_committed_tick(generation_at(fork, 1)),
+        Err(StoreError::StorageFailure)
+    );
+}
+
+#[test]
+fn a_corrupt_stored_tick_is_not_a_last_committed_tick() {
+    let fixture = recorded_fixture();
+    let fork = fixture.fork;
+    corrupt(&fixture.path, "records", "record_tick = -1", "");
+    let store = open(&fixture.path);
+    assert_eq!(
+        store.last_committed_tick(generation_at(fork, 1)),
+        Err(StoreError::CorruptState)
+    );
+}
