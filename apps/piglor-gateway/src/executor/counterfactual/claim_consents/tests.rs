@@ -67,9 +67,10 @@ fn consent(id: u128, revoked: bool) -> GatewayConsentV1 {
     }
 }
 
-/// The stop of the claim of the room and grant consents, over consents of
-/// `subject` whose room consent, grant consent and third consent are revoked
-/// as `revoked` says.
+/// The stop of a claim naming `claimed` as its room and grant consents.
+///
+/// `subject` holds three consents: the room one, the grant one and a third.
+/// `revoked` says which of them are revoked, in that order.
 fn stop(subject: u128, revoked: [bool; 3], claimed: (u128, u128)) -> Option<ConsentStopV1> {
     let consents = GatewayConsentsV1::new(
         TimelineId::new(),
