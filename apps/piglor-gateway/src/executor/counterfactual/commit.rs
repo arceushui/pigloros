@@ -32,7 +32,10 @@ use super::{
     },
     quota::{CounterfactualQuotaV1, QuotaRefusalV1},
     rebuild::HostClassificationV1,
-    records::{ClaimRecordV1, ConsentRefsV1, EventRefV1, RecordErrorV1, MAX_CONTENT_BYTES},
+    records::{
+        ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EventRefV1, RecordErrorV1,
+        MAX_CONTENT_BYTES,
+    },
     timelines::{actor_results_root, CounterfactualTimelinesV1},
 };
 
@@ -247,7 +250,7 @@ fn existing_claim(
     let claim_event_id = event.id.inner();
     let claim = ClaimRecordV1::from_payload(event.payload.as_slice()).map_err(internal)?;
     count_stored(quota, events, claim_event_id, &claim, command.now);
-    let content = stored_content(host, &claim)?;
+    let content = stored_content(host, event.entity, &claim)?;
     let digest = command
         .request
         .request_digest()
@@ -273,17 +276,28 @@ fn content_root(claim: &ClaimRecordV1) -> Result<TimelineId, CommitErrorV1> {
     }
 }
 
+/// The content record of an Event that is a content Event of the claim's entity.
+fn bound_content(
+    kind: CounterfactualKindV1,
+    entity: EntityId,
+    event: &Event,
+) -> Result<StoredContentV1, CommitErrorV1> {
+    (event.event_type.as_str() == CONTENT_EVENT_TYPE && event.entity == entity)
+        .then_some(event.payload.as_slice())
+        .and_then(|payload| StoredContentV1::from_payload(kind, payload).ok())
+        .ok_or(CommitErrorV1::Internal)
+}
+
 fn stored_content(
     host: &mut ErasureExecutionHostV1,
+    entity: EntityId,
     claim: &ClaimRecordV1,
 ) -> Result<StoredContentV1, CommitErrorV1> {
     let root = content_root(claim)?;
     let id = EventId::from_ulid(claim.request_content_ref.event_id);
     host.read_fenced(|reads| reads.event_by_id(root, id))?
         .ok_or(CommitErrorV1::Internal)
-        .and_then(|event| {
-            StoredContentV1::from_payload(claim.kind, event.payload.as_slice()).map_err(internal)
-        })
+        .and_then(|event| bound_content(claim.kind, entity, &event))
 }
 
 /// The actor root as the commit finds it.

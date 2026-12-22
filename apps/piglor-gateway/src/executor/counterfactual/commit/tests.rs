@@ -770,6 +770,52 @@ fn a_claim_that_names_another_timeline_is_corrupt() {
     );
 }
 
+/// A claim under "key" that names the intact content record of the claim under "other".
+fn retry_of_anothers_content(mut fixture: Fixture) {
+    let other = fixture.commit(&command("other"));
+    append_claim_event(&mut fixture, must(other.claim.to_payload()));
+    assert_eq!(
+        fixture.refused(&limits(), &command("key")),
+        CommitErrorV1::Internal
+    );
+    assert_eq!(fixture.counts(), (2, 1));
+}
+
+#[test]
+fn a_claim_that_names_the_content_of_another_claim_is_internal() {
+    retry_of_anothers_content(Fixture::new());
+}
+
+#[test]
+fn a_claim_that_names_the_content_of_another_claim_is_internal_over_sqlite() {
+    let directory = must(tempfile::tempdir());
+    let path = directory.path().join("store.db").display().to_string();
+    let host = host_over(StoreConfig::Sqlite { path });
+    retry_of_anothers_content(Fixture::over(host, QuotaLimitsV1::SERVED));
+}
+
+/// A claim whose content reference names an intact record under another Event type.
+#[test]
+fn a_claim_that_names_an_event_of_another_type_is_internal() {
+    let mut fixture = Fixture::new();
+    let committed = fixture.commit(&command("other"));
+    let entity = expected_entity(0x01, "key");
+    let root = actor_results_root(Ulid::from(ACTOR));
+    let payload = must(committed.content.to_payload());
+    let mut claim = committed.claim;
+    claim.request_content_ref.event_id = must(append(
+        &mut fixture.host,
+        root,
+        (entity, "other.v1", payload),
+        10,
+    ));
+    append_claim_event(&mut fixture, must(claim.to_payload()));
+    assert_eq!(
+        fixture.refused(&limits(), &command("key")),
+        CommitErrorV1::Internal
+    );
+}
+
 #[test]
 fn a_retry_of_a_frozen_content_event_is_deleted() {
     let mut fixture = Fixture::new();
