@@ -90,15 +90,15 @@ impl ConformanceTrustPolicyV1 {
     /// The roots of `role`.
     #[must_use]
     pub fn roots(&self, role: ConformanceTrustRoleV1) -> &[[u8; 32]] {
-        match role {
-            ConformanceTrustRoleV1::EvaluatorRelease => &self.evaluator_release_roots,
-            ConformanceTrustRoleV1::ReportSigning => &self.report_signing_roots,
-            ConformanceTrustRoleV1::HistorySigning => &self.history_signing_roots,
-            ConformanceTrustRoleV1::TrapReproduction => &self.trap_reproduction_roots,
-            ConformanceTrustRoleV1::NonInterferenceEvidence => {
-                &self.non_interference_evidence_roots
-            }
-        }
+        // The order of the role variants.
+        let lists = [
+            &self.evaluator_release_roots,
+            &self.report_signing_roots,
+            &self.history_signing_roots,
+            &self.trap_reproduction_roots,
+            &self.non_interference_evidence_roots,
+        ];
+        lists[role as usize]
     }
 
     /// Validate every bound, list order and the role separation of the roots.
