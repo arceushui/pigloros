@@ -109,27 +109,46 @@ fn run_main(args: &[String]) -> Result<(), RunError> {
 }
 
 fn run_with_args(args: &[String]) -> Result<(), RunError> {
-    run_with_args_and_shutdown(args, Box::pin(shutdown_signal_from(process_stop_signal())))
+    run_with_args_and_shutdown(args, Box::pin(std::future::pending()))
 }
 
-/// Completes on the first `SIGINT` or, on Unix, `SIGTERM`, which
-/// `systemctl stop` sends.
-async fn process_stop_signal() -> std::io::Result<()> {
+/// Registers the signals that stop `serve`: `SIGINT` and, on Unix, the
+/// `SIGTERM` that `systemctl stop` sends. They are caught from this call on,
+/// inside a runtime; the returned future completes on the first.
+fn process_stop_signals() -> std::io::Result<impl Future<Output = std::io::Result<()>> + Send> {
     #[cfg(unix)]
     {
-        interrupted_or(tokio::signal::unix::SignalKind::terminate()).await
+        interrupt_or(tokio::signal::unix::SignalKind::terminate())
     }
     #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await
+    tokio::signal::windows::ctrl_c().map(|mut interrupt| async move {
+        interrupt.recv().await;
+        Ok(())
+    })
 }
 
-/// Completes on the first `SIGINT` or `other` signal.
+/// Registers `SIGINT` and `other`.
 #[cfg(unix)]
-async fn interrupted_or(other: tokio::signal::unix::SignalKind) -> std::io::Result<()> {
-    let mut other = tokio::signal::unix::signal(other)?;
+fn interrupt_or(
+    other: tokio::signal::unix::SignalKind,
+) -> std::io::Result<impl Future<Output = std::io::Result<()>> + Send> {
+    use tokio::signal::unix::{signal, SignalKind};
+    signal(SignalKind::interrupt())
+        .and_then(|interrupt| signal(other).map(|other| (interrupt, other)))
+        .map(|(mut interrupt, mut other)| async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = other.recv() => {}
+            }
+            Ok(())
+        })
+}
+
+/// Completes when `shutdown` does or a stop signal arrives.
+async fn first_stop(shutdown: ShutdownFuture, signals: impl Future<Output = std::io::Result<()>>) {
     tokio::select! {
-        interrupted = tokio::signal::ctrl_c() => interrupted,
-        _ = other.recv() => Ok(()),
+        () = shutdown => {}
+        () = shutdown_signal_from(signals) => {}
     }
 }
 
@@ -193,12 +212,19 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(serve_request(
-                &request,
-                credentials.as_deref(),
-                shutdown,
-                environment,
-            ))
+            // The signals are caught before the store is opened, so none
+            // ends the process without the managed close.
+            let _context = rt.enter();
+            process_stop_signals()
+                .map_err(RunError::from)
+                .and_then(|signals| {
+                    rt.block_on(serve_request(
+                        &request,
+                        credentials.as_deref(),
+                        first_stop(shutdown, signals),
+                        environment,
+                    ))
+                })
         }
         Some(
             command @ ("provision-local-fork-authority"
@@ -2458,7 +2484,7 @@ mod shutdown_signal_tests {
     #[tokio::test]
     async fn a_signal_that_cannot_be_caught_is_reported() {
         let kill = tokio::signal::unix::SignalKind::from_raw(9);
-        assert!(super::interrupted_or(kill).await.is_err());
+        assert!(super::interrupt_or(kill).is_err());
     }
 }
 
