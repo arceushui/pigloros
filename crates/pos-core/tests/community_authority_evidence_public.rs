@@ -1291,7 +1291,7 @@ fn cav1_rejects_unknown_codes_and_noncanonical_framing() -> TestResult {
     // (field, row, column, replacement): unknown codes and a non-bool latch.
     for (field, row, column, replacement) in [
         (8, Some(0), 3, uint(4)),
-        (11, Some(0), 1, uint(9)),
+        (11, Some(0), 1, uint(10)),
         (11, Some(0), 1, uint(256)),
         (11, Some(0), 4, uint(4)),
         (12, None, 1, uint(1)),

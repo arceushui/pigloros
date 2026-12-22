@@ -4,8 +4,11 @@
 //! every `CommunityPluginHostErrorV1` variant stay out of the source
 //! complexity gate.
 
-use pos_core::community_lifecycle::COMPONENT_TRAP_REPRODUCED_CAUSE_V1;
-use pos_core::{FallbackActivationOriginV1, FallbackTriggerCodeV1 as Code};
+use pos_core::community_lifecycle::{
+    CommunityTrapAdjudicationInputV1, CommunityTrapAdjudicationV1,
+    COMPONENT_TRAP_REPRODUCED_CAUSE_V1,
+};
+use pos_core::{FallbackActivationOriginV1, FallbackTriggerCodeV1 as Code, Hash};
 use pos_runtime::community_plugin_host::{
     AtomicCommitFailureV1, BundleContentReasonV1, CommunityPluginHostErrorV1, ComponentTrapClassV1,
     PassFailureV1, RevocationBasisV1, TrustDenialBasisV1,
@@ -240,6 +243,36 @@ fn the_reproduced_trap_cause_code_matches_the_recorded_constant() {
         Cause::ComponentTrapReproduced.code(),
         COMPONENT_TRAP_REPRODUCED_CAUSE_V1
     );
+}
+
+#[test]
+fn an_admitted_adjudication_is_the_route_to_the_trap_code() -> Result<(), Box<dyn std::error::Error>>
+{
+    let link = Hash::from_bytes([1; 32]);
+    let adjudication = CommunityTrapAdjudicationV1::new(CommunityTrapAdjudicationInputV1 {
+        invocation_failure_digest: link,
+        quarantine_key_digest: link,
+        quarantine_revision_digest: link,
+        coordinate_commitment: link,
+        attestation_digest: link,
+        result_digest: link,
+        publication_store_id: "owner".to_owned(),
+        store_nonce: [2; 32],
+        checkpoint_sequence: 1,
+        checkpoint_digest: link,
+        reexecution_trap_class: ComponentTrapClassV1::Other,
+        current_tps1_digest: link,
+        trn1_digest: link,
+        trusted_second: 1,
+        evidence_not_after_micros: 1,
+    })?;
+    let cause = Cause::from_adjudicated_trap(&adjudication);
+    assert_eq!(cause, Cause::ComponentTrapReproduced);
+    assert_eq!(
+        classify_fallback_trigger_v1(cause),
+        Some(Code::ComponentTrap)
+    );
+    Ok(())
 }
 
 #[test]

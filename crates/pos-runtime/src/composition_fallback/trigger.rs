@@ -5,6 +5,7 @@
 //! a [`PassFailureV1`], or a restart-composition fact to one
 //! [`FallbackTriggerCauseV1`]. It never reads a pass, handle or registry.
 
+use pos_core::community_lifecycle::CommunityTrapAdjudicationV1;
 use pos_core::{FallbackActivationOriginV1, FallbackTriggerBasisV1, FallbackTriggerCodeV1 as Code};
 
 use crate::community_plugin_host::{CommunityPluginHostErrorV1, PassFailureV1};
@@ -191,6 +192,16 @@ impl FallbackTriggerCauseV1 {
             .iter()
             .find(|(name, _)| *name == error.name())
             .map_or(Self::Unrelated, |(_, cause)| *cause)
+    }
+
+    /// The cause of a trap with an admitted adjudication, the only route to
+    /// the reproduced cause.
+    ///
+    /// The caller has already read the record from the owner store and checked
+    /// that it is neither withdrawn nor consumed.
+    #[must_use]
+    pub const fn from_adjudicated_trap(_adjudication: &CommunityTrapAdjudicationV1) -> Self {
+        Self::ComponentTrapReproduced
     }
 
     /// The cause of one classified scheduled-pass failure.

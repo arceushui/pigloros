@@ -1,6 +1,6 @@
 {
   "magic": "PCH1",
-  "version": 1,
+  "version": 3,
   "suite": "pigloros.pipeline-community-host",
   "sources": [
     "#489",
@@ -15,8 +15,11 @@
     "#654",
     "#655",
     "#656",
+    "#661",
+    "#665",
     "ADR-021",
-    "ADR-061 r8"
+    "ADR-061 r8",
+    "ADR-119"
   ],
   "exclusions": [],
   "cases": [
@@ -236,7 +239,7 @@
         "community-fails.availability": "Available,Trapped",
         "community-fails.owner": "",
         "community-fails.follows-host-schedule": "true",
-        "community-fails.refusal": "CommunityPlugin(ComponentTrap) host=ComponentTrap { class: Unreachable }",
+        "community-fails.refusal": "CommunityPlugin(ComponentTrap) host=ComponentTrap class=unreachable",
         "community-recovered.result": "Committed",
         "community-recovered.timeline": "1:parity.first-party,2:prototype.driven",
         "community-recovered.entity": "01040G2081040G2081040G2081,01040G2081040G2081040G2081",
@@ -296,7 +299,7 @@
         "failed.availability": "Trapped,Available",
         "failed.owner": "",
         "failed.follows-host-schedule": "true",
-        "failed.refusal": "CommunityPlugin(ComponentTrap) host=ComponentTrap { class: Unreachable }",
+        "failed.refusal": "CommunityPlugin(ComponentTrap) host=ComponentTrap class=unreachable",
         "quarantined.result": "Failed",
         "quarantined.timeline": "",
         "quarantined.entity": "",
@@ -892,6 +895,212 @@
         "first-party.community-receipts": "none/Discarded,none/Committed",
         "parity.whole-pass-discarded-either-class": "true",
         "parity.next-pass-within-budget-commits": "true"
+      }
+    },
+    {
+      "id": "PCF-CPH-016",
+      "title": "The ADR-119 runtime declaration refuses, before the port changes anything, a principal without the composition.fallback.declare grant, a target that is not the stepped Timeline (TargetNotStepped), DFP1 bytes that break a record rule (an oversized pin or policy, a repeated Plugin ID text), a candidate that breaks a section 4.1 rule (rule 7 over host-supplied Stable passing-profile digest sets, exact digest match) and a tenure-0 primary that is not the composer's base implementation (the runtime PrimaryNotEffective, which names the entry); the port refuses an empty first policy, StalePolicy, EntityMismatch and a primary that is not an entry's effective candidate. A byte-identical declaration retried after its commit is replayed before StalePolicy is checked",
+      "sources": [
+        "#661",
+        "#665",
+        "ADR-119 section 6"
+      ],
+      "mandatory": true,
+      "applicability": {
+        "status": "applicable"
+      },
+      "stores": [
+        "memory",
+        "sqlite"
+      ],
+      "observation_profile": null,
+      "expected": {
+        "rule.identity": "InvalidFallbackPolicy(Identity)",
+        "rule.roles": "InvalidFallbackPolicy(Roles)",
+        "rule.distinctness": "InvalidFallbackPolicy(Distinctness)",
+        "rule.version": "InvalidFallbackPolicy(Version)",
+        "rule.composition": "InvalidFallbackPolicy(Composition)",
+        "rule.event-types": "InvalidFallbackPolicy(EventTypes)",
+        "rule.namespace": "InvalidFallbackPolicy(Namespace)",
+        "rule.capabilities": "InvalidFallbackPolicy(Capabilities)",
+        "rule.subscriptions": "InvalidFallbackPolicy(Subscriptions)",
+        "rule.budgets": "InvalidFallbackPolicy(Budgets)",
+        "rule.driver-interval": "InvalidFallbackPolicy(DriverInterval)",
+        "rule.admission": "InvalidFallbackPolicy(Admission)",
+        "rule.conformance": "InvalidFallbackPolicy(Conformance)",
+        "record.oversized-pin": "InvalidField(Roles)",
+        "record.oversized-policy": "Record(TooLarge)",
+        "record.repeated-plugin-id": "Record(InvalidField(Distinctness))",
+        "not-granted": "NotGranted",
+        "target-not-stepped": "TargetNotStepped",
+        "primary-not-effective.tenure-zero": "PrimaryNotEffective",
+        "empty-first-policy": "Registry(EmptyFirstPolicy)",
+        "refusals.registry-unchanged": "true",
+        "first.outcome": "Committed",
+        "retry-after-indeterminate-commit.outcome": "IdempotentReplay",
+        "stale-policy": "Registry(StalePolicy)",
+        "entity-mismatch": "Registry(EntityMismatch)",
+        "activation.outcome": "Committed",
+        "primary-not-effective.candidate-tenure.runtime": "PrimaryNotEffective",
+        "primary-not-effective.candidate-tenure.port": "Registry(PrimaryNotEffective)"
+      }
+    },
+    {
+      "id": "PCF-CPH-017",
+      "title": "For each ADR-119 reserved type, pigloros.composition.fallback-declared and pigloros.composition.fallback-activated, a community Driver on the real worker whose probe guest drafts the type is refused with the same ReservedHostDraft refusal and failure class as the first-party draft of that type, the whole pass commits nothing and the next pass commits; a claim of the type by either class is refused with ReservedHostEventType before the registry changes",
+      "sources": [
+        "#661",
+        "#665",
+        "ADR-119 section 6"
+      ],
+      "mandatory": true,
+      "applicability": {
+        "status": "applicable"
+      },
+      "stores": [
+        "memory",
+        "sqlite"
+      ],
+      "observation_profile": "non-participant",
+      "expected": {
+        "declared.first-party-reserved.result": "Failed",
+        "declared.first-party-reserved.timeline": "",
+        "declared.first-party-reserved.entity": "",
+        "declared.first-party-reserved.receipt.names-events": "false",
+        "declared.first-party-reserved.steps": "1,1",
+        "declared.first-party-reserved.availability": "Available,Available",
+        "declared.first-party-reserved.owner": "",
+        "declared.first-party-reserved.follows-host-schedule": "true",
+        "declared.first-party-reserved.refusal": "ReservedHostDraft(pigloros.composition.fallback-declared)",
+        "declared.first-party-reserved.pass-failure": "Unrelated",
+        "declared.community-reserved.result": "Failed",
+        "declared.community-reserved.timeline": "",
+        "declared.community-reserved.entity": "",
+        "declared.community-reserved.receipt.names-events": "false",
+        "declared.community-reserved.steps": "1,1",
+        "declared.community-reserved.availability": "Available,Available",
+        "declared.community-reserved.owner": "",
+        "declared.community-reserved.follows-host-schedule": "true",
+        "declared.community-reserved.refusal": "ReservedHostDraft(pigloros.composition.fallback-declared)",
+        "declared.community-reserved.pass-failure": "Unrelated",
+        "declared.community-reserved.gate": "none",
+        "declared.community-reserved.member": "none/Available/none",
+        "declared.community-next.result": "Committed",
+        "declared.community-next.timeline": "1:parity.first-party,2:prototype.driven",
+        "declared.community-next.entity": "01040G2081040G2081040G2081,01040G2081040G2081040G2081",
+        "declared.community-next.receipt.names-events": "true",
+        "declared.community-next.steps": "1,1",
+        "declared.community-next.availability": "Available,Available",
+        "declared.community-next.owner": "parity.first-party=OperatorTrustedNative,prototype.driven=GovernedCommunity",
+        "declared.community-next.follows-host-schedule": "true",
+        "declared.community.community-receipts": "none/Discarded,none/Committed",
+        "declared.parity.first-party-equals-community": "true",
+        "declared.claim.first-party.refusal": "ReservedHostEventType(pigloros.composition.fallback-declared)",
+        "declared.claim.community.refusal": "ReservedHostEventType(pigloros.composition.fallback-declared)",
+        "declared.claim.registry-unchanged": "true",
+        "activated.first-party-reserved.result": "Failed",
+        "activated.first-party-reserved.timeline": "",
+        "activated.first-party-reserved.entity": "",
+        "activated.first-party-reserved.receipt.names-events": "false",
+        "activated.first-party-reserved.steps": "1,1",
+        "activated.first-party-reserved.availability": "Available,Available",
+        "activated.first-party-reserved.owner": "",
+        "activated.first-party-reserved.follows-host-schedule": "true",
+        "activated.first-party-reserved.refusal": "ReservedHostDraft(pigloros.composition.fallback-activated)",
+        "activated.first-party-reserved.pass-failure": "Unrelated",
+        "activated.community-reserved.result": "Failed",
+        "activated.community-reserved.timeline": "",
+        "activated.community-reserved.entity": "",
+        "activated.community-reserved.receipt.names-events": "false",
+        "activated.community-reserved.steps": "1,1",
+        "activated.community-reserved.availability": "Available,Available",
+        "activated.community-reserved.owner": "",
+        "activated.community-reserved.follows-host-schedule": "true",
+        "activated.community-reserved.refusal": "ReservedHostDraft(pigloros.composition.fallback-activated)",
+        "activated.community-reserved.pass-failure": "Unrelated",
+        "activated.community-reserved.gate": "none",
+        "activated.community-reserved.member": "none/Available/none",
+        "activated.community-next.result": "Committed",
+        "activated.community-next.timeline": "1:parity.first-party,2:prototype.driven",
+        "activated.community-next.entity": "01040G2081040G2081040G2081,01040G2081040G2081040G2081",
+        "activated.community-next.receipt.names-events": "true",
+        "activated.community-next.steps": "1,1",
+        "activated.community-next.availability": "Available,Available",
+        "activated.community-next.owner": "parity.first-party=OperatorTrustedNative,prototype.driven=GovernedCommunity",
+        "activated.community-next.follows-host-schedule": "true",
+        "activated.community.community-receipts": "none/Discarded,none/Committed",
+        "activated.parity.first-party-equals-community": "true",
+        "activated.claim.first-party.refusal": "ReservedHostEventType(pigloros.composition.fallback-activated)",
+        "activated.claim.community.refusal": "ReservedHostEventType(pigloros.composition.fallback-activated)",
+        "activated.claim.registry-unchanged": "true"
+      }
+    },
+    {
+      "id": "PCF-CPH-018",
+      "title": "A re-base declared in a candidate tenure promotes the effective candidate: the tenure continues at chain position 0 and the new candidate is the next activation's target. A withdrawal declared in a candidate tenure freezes the effective implementation, nothing activates after it, and the next policy must name the withdrawal's digest as its predecessor (entries are tenure/chain-position/effective implementation)",
+      "sources": [
+        "#661",
+        "#665",
+        "ADR-119 section 6"
+      ],
+      "mandatory": true,
+      "applicability": {
+        "status": "applicable"
+      },
+      "stores": [
+        "memory",
+        "sqlite"
+      ],
+      "observation_profile": null,
+      "expected": {
+        "first.outcome": "Committed",
+        "activation.outcome": "Committed",
+        "activation.entry": "1/1/candidate",
+        "rebase.outcome": "Committed",
+        "rebase.entry": "1/0/candidate",
+        "rebase.next-activation.outcome": "Committed",
+        "rebase.next-activation.entry": "2/1/next",
+        "withdrawal.outcome": "Committed",
+        "withdrawal.entry": "2/0/next",
+        "withdrawal.activation": "UnknownEntry",
+        "successor.naming-the-rebase": "Registry(StalePolicy)",
+        "successor.naming-the-withdrawal": "Committed",
+        "successor.entry": "2/0/next"
+      }
+    },
+    {
+      "id": "PCF-CPH-019",
+      "title": "The ADR-119 composition boundary transaction on the real worker: a trap the host reports activates nothing; a revoked primary refuses the pass at its gate, the boundary commits one activation Event and one ledger row and swaps the entry and the host member, and the next pass commits the candidate's Event (relief from the revision 7 deadlock); an owner return to the revoked primary is refused at the trust gate. Air-Gapped results equal Local ones (activation records are trigger code/cause/origin/closing tenure)",
+      "sources": [
+        "#661",
+        "#667",
+        "ADR-119 section 6"
+      ],
+      "mandatory": true,
+      "applicability": {
+        "status": "applicable"
+      },
+      "stores": [
+        "memory",
+        "sqlite"
+      ],
+      "observation_profile": null,
+      "expected": {
+        "healthy.result": "committed:1",
+        "trap.result": "failed",
+        "trap.failure": "ComponentTrap",
+        "trap.boundary": "none",
+        "revoked.result": "refused",
+        "revoked.failure": "ArtifactRevoked",
+        "revoked.boundary": "activated:plugin-b:none",
+        "revoked.activation": "ArtifactRevoked/Some(ArtifactRevoked)/Automatic/0",
+        "revoked.running": "plugin-b",
+        "ledger.rows": "2",
+        "relief.result": "committed:1",
+        "relief.gate-ok": "Some(true)",
+        "return.revoked-primary": "exhausted:ReleaseNotCurrent",
+        "return.running": "plugin-b",
+        "air-gapped-equals-local": "true"
       }
     }
   ]

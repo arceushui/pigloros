@@ -59,6 +59,8 @@ mod source_closure;
 mod state;
 mod step;
 mod terminal;
+mod trap_records;
+mod trap_reproduction;
 
 pub use annotation_manifest::{
     CommunityAnnotationItemV1, CommunityAnnotationManifestInputV1, CommunityAnnotationManifestV1,
@@ -279,6 +281,19 @@ pub use step::{CommunityInvocationStepInputV1, CommunityInvocationStepV1};
 pub use terminal::{
     CommunityAbortInputV1, CommunityAbortReasonV1, CommunityAbortV1, CommunityCommitInputV1,
     CommunityCommitV1, CommunityFactualRangeV1,
+};
+pub use trap_records::{
+    CheckpointHighWaterInputV1, CheckpointHighWaterV1, CommunityTrapAdjudicationInputV1,
+    CommunityTrapAdjudicationV1, TrapCaptureExportInputV1, TrapCaptureExportV1,
+    TrapPublicationPinInputV1, TrapPublicationPinV1, TrapWithdrawalCompletionInputV1,
+    TrapWithdrawalCompletionV1, TrapWithdrawalMarkerV1, TrapWithdrawalPublicationV1,
+    TrapWithdrawalV1,
+};
+pub use trap_reproduction::{
+    trap_coordinate_commitment_v1, AttestationStepV1, Cfi1Digest, HostArchitectureV1,
+    LookupTrustV1, TrapCoordinateInputV1, TrapCoordinateV1, TrapLookupMissV1, TrapMatchFieldV1,
+    TrapReproductionFindingV1, TrapReproductionLookupPortV1, TrapRevocationBasisV1,
+    TRAP_COORDINATE_BYTES_V1,
 };
 
 use crate::{

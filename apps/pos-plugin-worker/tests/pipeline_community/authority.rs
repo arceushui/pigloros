@@ -150,7 +150,20 @@ pub fn pass_refusal(result: &PassResultV1) -> String {
     let Some(host) = host else {
         return refusal;
     };
-    format!("{refusal} host={host:?}")
+    format!("{refusal} host={}", host_rendering(*host))
+}
+
+/// The host error in the closed names the profile defines, so a change of the
+/// Rust type does not change conformance data.
+fn host_rendering(host: CommunityPluginHostErrorV1) -> String {
+    let class = match host {
+        CommunityPluginHostErrorV1::ComponentTrap { class } => format!(" class={}", class.name()),
+        _ => String::new(),
+    };
+    let basis = host
+        .basis_name()
+        .map_or_else(String::new, |basis| format!(" basis={basis}"));
+    format!("{}{class}{basis}", host.name())
 }
 
 /// The typed refusal of a registration `claim`, or `accepted`.

@@ -479,7 +479,7 @@ const fn revocation_code(basis: RevocationBasisV1) -> u8 {
         RevocationBasisV1::OperatorDenial => 2,
     }
 }
-const fn trap_code(class: ComponentTrapClassV1) -> u8 {
+pub(super) const fn trap_code(class: ComponentTrapClassV1) -> u8 {
     match class {
         ComponentTrapClassV1::Unreachable => 0,
         ComponentTrapClassV1::MemoryOutOfBounds => 1,
@@ -523,7 +523,7 @@ fn read_revocation(cursor: &mut CborCursor<'_>) -> Result<RevocationBasisV1> {
         _ => Err(Error::InvalidEncoding),
     })
 }
-fn read_trap(cursor: &mut CborCursor<'_>) -> Result<ComponentTrapClassV1> {
+pub(super) fn read_trap(cursor: &mut CborCursor<'_>) -> Result<ComponentTrapClassV1> {
     read_head(cursor, 0).and_then(|code| match code {
         0 => Ok(ComponentTrapClassV1::Unreachable),
         1 => Ok(ComponentTrapClassV1::MemoryOutOfBounds),
