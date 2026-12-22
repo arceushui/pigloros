@@ -2211,6 +2211,12 @@ class EvidenceTests(unittest.TestCase):
             self.verdict(change=lambda files: refuse(files, ""))
         self.assertNotIn("runtime log", str(caught.exception))
 
+    def test_a_timing_line_is_not_a_stop_failure(self):
+        path = "guest/daemon/start/runtime-log"
+        line = (f"[ 105.0] {HOST} ab[412]: pos-sandboxd: timing: egress probe connect"
+                " took 5000 ms: connection timed out\n")
+        self.verdict(change=lambda files: files.update({path: files[path] + line}))
+
     def test_execute_fabrication_fails_closed(self):
         base = "guest/daemon/start"
         report, journal = f"{base}/execute-report", f"{base}/attempt-journal"

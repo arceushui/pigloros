@@ -309,6 +309,8 @@ RUNTIME_UNIT_PROPERTIES = {
 RUNTIME_ENDPOINTS = ("provider-execute.sock", "provider-control.sock")
 ENDPOINT_MODE, DIRECTORY_MODE = "600", "700"
 STOP_FAILURES = ("Failed with result", "SIGKILL", "timed out", "Killing process")
+# The runtime's own timing diagnostics quote errors, such as a tolerated connect timeout.
+TIMING_LINE = re.compile(r"^\[[^\]]+\] \S+ \S+: pos-sandboxd: timing: .*$", re.M)
 LOOPBACK_ADDRESSES = {("lo", "inet", "127.0.0.1/8"), ("lo", "inet6", "::1/128")}
 # The modules guest.nix loads, and the fallback device each creates in a new
 # network namespace while the sysctl is 0 (ipip, sit, ip6_tunnel, ip_gre).
@@ -1811,9 +1813,9 @@ def check_daemon_case(evidence: Evidence, name: str) -> dict:
     if evidence.line(f"{base}/runtime-exe") != binary:
         raise EvidenceError(f"the {name} runtime process is not the staged provider binary")
     log = evidence.text(f"{base}/runtime-log")
-    stop_log = log
+    stop_log = TIMING_LINE.sub("", log)
     if name == "provider-death":
-        stop_log = log.replace("piglor-sandbox-runtime.service: Failed with result 'signal'.", "")
+        stop_log = stop_log.replace("piglor-sandbox-runtime.service: Failed with result 'signal'.", "")
     failures = [marker for marker in STOP_FAILURES if marker in stop_log]
     if not RUNTIME_STOPPED.search(log) or failures:
         raise EvidenceError(f"the {name} runtime unit did not stop with Result=success: "
