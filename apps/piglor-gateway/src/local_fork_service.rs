@@ -1816,6 +1816,19 @@ pub mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_mode_the_store_does_not_record_composes_no_gateway() -> TestResult {
+        let (world, _) = provisioned_world(&[])?;
+        let host = crate::mode_profile::test_attach_host(open_closed_host(&world)?, &test_mode());
+        let other = crate::mode_profile::test_binding(GatewayModeProfileIdV1::AirGapped, []);
+        let refused = open_with_credentials(host, current_peer_managed()?, None, &other);
+        assert_eq!(
+            refused.err().map(|error| error.to_string()),
+            Some(crate::mode_profile::GatewayModeErrorV1::ModeMismatch.to_string())
+        );
+        Ok(())
+    }
+
     fn assert_single_host_connection_structure() {
         // Everything before the unit-test module, including test-only
         // production helpers such as `map_journal_for_test`, is scanned.
