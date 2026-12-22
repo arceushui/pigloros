@@ -90,8 +90,8 @@ impl ConformanceTrustPolicyV1 {
     /// The roots of `role`.
     #[must_use]
     pub fn roots(&self, role: ConformanceTrustRoleV1) -> &[[u8; 32]] {
-        // The order of the role variants.
-        let lists = [
+        // Indexed by the role's value, so the lists are in the order of the variants.
+        let lists: [&Vec<[u8; 32]>; ConformanceTrustRoleV1::ALL.len()] = [
             &self.evaluator_release_roots,
             &self.report_signing_roots,
             &self.history_signing_roots,
