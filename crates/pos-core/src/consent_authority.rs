@@ -18,16 +18,30 @@ use crate::consent::{ConsentAppendPermit, ConsentAuthority};
 ///
 /// Only the consent lease can produce one outside test builds. The type has no
 /// constructor here, so code that depends on this crate cannot forge a
-/// `Leased` origin:
+/// `Leased` origin. The imports the two refusals below use do compile:
+///
+/// ```
+/// use std::num::NonZeroU64;
+/// use pos_core::ConsentLeaseGenerationV1;
+///
+/// let none: Option<ConsentLeaseGenerationV1> = None;
+/// assert!(none.is_none() && NonZeroU64::MIN.get() == 1);
+/// ```
+///
+/// There is no constructor from a number:
 ///
 /// ```compile_fail,E0599
-/// /// use pos_core::ConsentLeaseGenerationV1;
+/// use std::num::NonZeroU64;
+/// use pos_core::ConsentLeaseGenerationV1;
 ///
 /// let _ = ConsentLeaseGenerationV1::from_non_zero(NonZeroU64::MIN);
 /// ```
 ///
+/// The field is private:
+///
 /// ```compile_fail,E0423
-/// /// use pos_core::ConsentLeaseGenerationV1;
+/// use std::num::NonZeroU64;
+/// use pos_core::ConsentLeaseGenerationV1;
 ///
 /// let _ = ConsentLeaseGenerationV1(NonZeroU64::MIN);
 /// ```
