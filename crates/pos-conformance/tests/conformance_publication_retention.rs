@@ -9,7 +9,7 @@ use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationStorePortV1,
     ConformancePublisherV1, ConformanceRemovalV1, CreateOutcomeV1, FilesystemPublicationStoreV1,
     GovernancePublicationV1, PublishedHistoryV1, PublishedObjectKindV1, PublishedObjectV1,
-    RemovalRequestV1, StoreEntryV1,
+    RemovalRequestV1, StoreEntryV1, StoreRecordKindV1,
 };
 use pos_conformance::{
     ConformanceArtifactKindV1 as ArtifactKind, ConformanceGovernanceErrorV1,
@@ -50,6 +50,7 @@ fn publish_records<S: ConformancePublicationStorePortV1>(
     let history = chs1(history)?;
     Ok(inputs.with_bundle(|trust| {
         publisher.publish_governance_v1(&GovernancePublicationV1 {
+            segments: &[],
             history: &history,
             records,
             trust: *trust,
@@ -569,7 +570,7 @@ fn a_swapped_retention_record_is_refused_before_its_kind_is_judged() -> TestResu
             .remove_retired_v1(&request(&named, PROFILE, "2027-01-01", 2))
             .err(),
         Some(Error::DigestConflict(StoreEntryV1::Record(
-            Kind::Retention,
+            StoreRecordKindV1::History(Kind::Retention),
             named.record_digest
         )))
     );
@@ -625,7 +626,7 @@ fn a_stored_retention_record_under_another_digest_is_refused() -> TestResult {
             .remove_retired_v1(&request(&named, PROFILE, "2027-01-01", 2))
             .err(),
         Some(Error::DigestConflict(StoreEntryV1::Record(
-            Kind::Retention,
+            StoreRecordKindV1::History(Kind::Retention),
             named.record_digest
         )))
     );
@@ -752,7 +753,10 @@ fn a_stored_retention_record_that_no_history_names_is_not_a_removal_authority() 
     )?;
     let stored_only = retention(ArtifactKind::FixtureBundle, name)?;
     store.create(
-        &StoreEntryV1::Record(Kind::Retention, stored_only.record_digest),
+        &StoreEntryV1::Record(
+            StoreRecordKindV1::History(Kind::Retention),
+            stored_only.record_digest,
+        ),
         &stored_only.to_canonical_cbor()?,
     )?;
     assert_ne!(named.record_digest, stored_only.record_digest);
@@ -951,7 +955,10 @@ fn permanent_entries_have_no_removal() -> TestResult {
     )?;
     let missing = StoreEntryV1::Object(object(PublishedObjectKindV1::Limitations, [1; 32]));
     for permanent in [
-        StoreEntryV1::Record(Kind::Retention, record.record_digest),
+        StoreEntryV1::Record(
+            StoreRecordKindV1::History(Kind::Retention),
+            record.record_digest,
+        ),
         StoreEntryV1::History {
             profile_digest: PROFILE,
             position: 1,
@@ -1084,7 +1091,10 @@ fn a_history_naming_a_retention_record_that_is_not_stored_is_refused() -> TestRe
         Some(Error::RetentionRecordNotPublished)
     );
     store.create(
-        &StoreEntryV1::Record(Kind::Retention, record.record_digest),
+        &StoreEntryV1::Record(
+            StoreRecordKindV1::History(Kind::Retention),
+            record.record_digest,
+        ),
         b"not a record",
     )?;
     assert!(matches!(

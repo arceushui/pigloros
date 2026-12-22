@@ -10,24 +10,24 @@ use ciborium::value::Value;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use pos_conformance::{
     check_stable_promotion_v1, AllowedDivergenceV1, ArtifactDescriptorV1, CapabilityPolicyV1,
-    CaseOutcomeStatusV1, CaseOutcomeV1, ClaimLayerV1, ConformanceAffectedReportV1,
-    ConformanceArtifactKindV1, ConformanceArtifactRefusalV1, ConformanceConflictKindV1,
-    ConformanceConflictResolutionV1, ConformanceConflictV1, ConformanceCorrectionReasonV1,
-    ConformanceCorrectionV1, ConformanceGovernanceErrorV1 as Error, ConformanceHistoryEntryV1,
+    CaseOutcomeStatusV1, CaseOutcomeV1, ClaimLayerV1, ConformanceArtifactKindV1,
+    ConformanceArtifactRefusalV1, ConformanceConflictKindV1, ConformanceConflictResolutionV1,
+    ConformanceConflictV1, ConformanceCorrectionReasonV1, ConformanceCorrectionV1,
+    ConformanceGovernanceErrorV1 as Error, ConformanceHistoryEntryV1,
     ConformanceHistoryRecordKindV1 as Kind, ConformanceHistorySegmentV1, ConformanceHistoryV1,
-    ConformanceImpactAnalysisV1, ConformanceImpactEffectV1, ConformanceKeyRefusalV1,
-    ConformanceProfileV1, ConformancePromotionGateInputV1,
-    ConformancePromotionImplementationEvidenceV1, ConformancePromotionRefusalV1 as Refusal,
-    ConformancePromotionReportEvidenceV1, ConformancePromotionReportsV1, ConformancePromotionV1,
-    ConformanceReportV1, ConformanceRetentionV1, ConformanceTrustAdmissionPortV1,
-    ConformanceTrustRoleV1, ConformanceWaiverReasonV1, ConformanceWaiverV1,
-    ConformanceWithdrawalReasonV1, ConformanceWithdrawalV1, DivergenceMismatchKindV1,
-    EvaluatorHardCapsV1, EvaluatorProtocolV1, ExecutionModeV1, FixtureDescriptorV1,
-    FixtureFamilyV1, FixtureProvenanceV1, FixtureProviderKeyV1, FixtureProviderRegistryBindingV1,
-    ImplementationIdentityV1, IndependenceEvidenceV1, IndependenceRequirementsV1,
-    OperationalSafetyV1, ProfileLifecycleV1, RedactionStateV1, ReplayClaimV1, SafeErrorCodeV1,
-    StrictOracleKindV1, StrictOracleV1, SubjectAdapterKindV1, VerificationOutcomeV1,
-    CONFORMANCE_HISTORY_MAGIC_V1, DETERMINISTIC_BUDGET_HARD_CAPS_V1,
+    ConformanceImpactAnalysisV1, ConformanceKeyRefusalV1, ConformanceProfileV1,
+    ConformancePromotionGateInputV1, ConformancePromotionImplementationEvidenceV1,
+    ConformancePromotionRefusalV1 as Refusal, ConformancePromotionReportEvidenceV1,
+    ConformancePromotionReportsV1, ConformancePromotionV1, ConformanceReportV1,
+    ConformanceRetentionV1, ConformanceTrustAdmissionPortV1, ConformanceTrustRoleV1,
+    ConformanceWaiverReasonV1, ConformanceWaiverV1, ConformanceWithdrawalReasonV1,
+    ConformanceWithdrawalV1, DivergenceMismatchKindV1, EvaluatorHardCapsV1, EvaluatorProtocolV1,
+    ExecutionModeV1, FixtureDescriptorV1, FixtureFamilyV1, FixtureProvenanceV1,
+    FixtureProviderKeyV1, FixtureProviderRegistryBindingV1, ImplementationIdentityV1,
+    IndependenceEvidenceV1, IndependenceRequirementsV1, OperationalSafetyV1, ProfileLifecycleV1,
+    RedactionStateV1, ReplayClaimV1, SafeErrorCodeV1, StrictOracleKindV1, StrictOracleV1,
+    SubjectAdapterKindV1, VerificationOutcomeV1, CONFORMANCE_HISTORY_MAGIC_V1,
+    DETERMINISTIC_BUDGET_HARD_CAPS_V1,
 };
 use std::collections::BTreeMap;
 
@@ -114,7 +114,8 @@ fn conflict(
     let mut record = ConformanceConflictV1 {
         kind,
         profile_digest: profile,
-        report_digests: vec![[1; 32]],
+        report_count: 1,
+        first_segment: Some([1; 32]),
         first_coordinate: None,
         disclosure_digest: [5; 32],
         raised_by: "carol".to_owned(),
@@ -155,10 +156,8 @@ fn correction() -> TestResult<HistoryRecord> {
 fn impact_analysis() -> TestResult<HistoryRecord> {
     let mut record = ConformanceImpactAnalysisV1 {
         correction_subject_digest: [0x34; 32],
-        affected_reports: vec![ConformanceAffectedReportV1 {
-            report_digest: [0x35; 32],
-            effect: ConformanceImpactEffectV1::RerunRequired,
-        }],
+        report_count: 1,
+        first_segment: Some([0x35; 32]),
         record_digest: [0; 32],
     };
     record.record_digest = record.computed_record_digest();

@@ -8,6 +8,7 @@
 //! publish-conformance-report verify <STORE> --report-digest HEX <PINS>
 //!     [--trust-policy F... --trust-snapshot F]
 //! publish-conformance-report publish-governance <STORE> --history F [--record F]...
+//!     [--segment F]...
 //!     --trust-policy F... --trust-snapshot F <PINS>
 //! publish-conformance-report remove <STORE> --retention-record HEX --profile-digest HEX
 //!     --today YYYY-MM-DD --current-stable-major N
@@ -105,7 +106,13 @@ fn run(arguments: &[OsString]) -> Outcome {
         ),
         Some("publish-governance") => publish_governance(
             store,
-            &with_pins(&["history", "record", "trust-policy", "trust-snapshot"])?,
+            &with_pins(&[
+                "history",
+                "record",
+                "segment",
+                "trust-policy",
+                "trust-snapshot",
+            ])?,
         ),
         Some("remove") => remove(
             store,
@@ -204,14 +211,24 @@ fn verify(store: &Path, flags: &Flags) -> Outcome {
     Ok(format!("{} verified{withdrawn}", hex_digest(&digest)))
 }
 
+/// The bytes of every governance record file named by each flag.
+fn record_files(flags: &Flags, names: [&str; 2]) -> Result<[Vec<Vec<u8>>; 2], Failure> {
+    let files = |name| {
+        flags
+            .all(name)
+            .into_iter()
+            .map(|path| read(path, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let [first, second] = names;
+    Ok([files(first)?, files(second)?])
+}
+
 fn publish_governance(store: &Path, flags: &Flags) -> Outcome {
     let history = flags.file("history", MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?;
-    let records = flags
-        .all("record")
-        .into_iter()
-        .map(|path| read(path, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1))
-        .collect::<Result<Vec<_>, _>>()?;
+    let [records, segments] = record_files(flags, ["record", "segment"])?;
     let record_refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let segment_refs: Vec<&[u8]> = segments.iter().map(Vec::as_slice).collect();
     let trust = TrustFiles::load(flags)?;
     let mut publisher = ConformancePublisherV1::new(open(store)?);
     trust
@@ -219,6 +236,7 @@ fn publish_governance(store: &Path, flags: &Flags) -> Outcome {
             publisher.publish_governance_v1(&GovernancePublicationV1 {
                 history: &history,
                 records: &record_refs,
+                segments: &segment_refs,
                 trust: *trust,
             })
         })
