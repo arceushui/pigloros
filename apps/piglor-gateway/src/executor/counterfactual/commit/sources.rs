@@ -29,15 +29,18 @@ pub struct CommitSourcesV1 {
 pub enum CommitSourcesErrorV1 {
     /// No revision of the room has the referenced provenance digest.
     RoomNotFound,
-    /// The room revision did not read or decode.
+    /// The room revision did not decode.
     RoomUnreadable,
+    /// The host refused or failed the room read.
+    Room(ErasureHostErrorV1),
     /// The parent Timeline refused the read at the cut.
     Parent(ConsentSnapshotReadErrorV1<ErasureHostErrorV1>),
 }
 
-const fn room_failure(error: &RoomStoreErrorV1) -> CommitSourcesErrorV1 {
+fn room_failure(error: &RoomStoreErrorV1) -> CommitSourcesErrorV1 {
     match error {
         RoomStoreErrorV1::NotFound => CommitSourcesErrorV1::RoomNotFound,
+        RoomStoreErrorV1::Store(error) => CommitSourcesErrorV1::Room(error.into()),
         _ => CommitSourcesErrorV1::RoomUnreadable,
     }
 }

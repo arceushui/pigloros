@@ -3371,6 +3371,31 @@ fn a_generation_without_a_record_answers_its_first_tick() {
 }
 
 #[test]
+fn a_later_generation_without_a_record_ignores_the_earlier_records() {
+    let fixture = fixture();
+    let fork = fixture.fork;
+    let mut store = open(&fixture.path);
+    commit_recorded(&mut store, fork, &sample_record());
+    assert!(append_record(&mut store, fork, &tick_18_record()).is_ok());
+    let second = Spec {
+        prior: 1,
+        head: 5,
+        frontier_id: 2,
+        first_tick: 40,
+        ..Spec::new(fork)
+    };
+    assert_ok(store.commit_counterfactual_invalidation(&second.command()));
+    assert_eq!(
+        store.last_committed_tick(generation_at(fork, 2)),
+        Ok(Some(40))
+    );
+    assert_eq!(
+        store.last_committed_tick(generation_at(fork, 1)),
+        Err(StoreError::MixedForkGeneration)
+    );
+}
+
+#[test]
 fn the_last_committed_tick_of_a_missing_or_contained_fork_fails_closed() {
     let fixture = recorded_fixture();
     let fork = fixture.fork;

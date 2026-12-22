@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use pos_core::{CanonicalBytes, ErasureRecoveryLimitsV1, EventDraft, Kind, TimelineId};
+use pos_core::{CanonicalBytes, CoreError, ErasureRecoveryLimitsV1, EventDraft, Kind, TimelineId};
 use pos_runtime::{
     ErasureCoordinatorCompositionV1, RoomParticipantKindV1, RoomParticipantV1, RoomPluginRefV1,
     ScenarioRoomInputV1,
@@ -12,6 +12,7 @@ use super::*;
 use crate::{
     executor::scenario_room::{
         run_room_operation, RoomAdmissionV1, RoomClaimV1, RoomOperationV1, RoomOutcomeV1,
+        StoredRoomRevisionV1,
     },
     host_timelines::HostTimelinesV1,
     mode_profile::{test_bound_host, GatewayModeProfileIdV1},
@@ -54,7 +55,9 @@ fn input() -> ScenarioRoomInputV1 {
 }
 
 /// Commit one room, answering its claim reference and expected values.
-fn create_room(host: &mut ErasureExecutionHostV1) -> (RoomRevisionRefV1, [u8; 32], [u8; 32]) {
+fn create_room(
+    host: &mut ErasureExecutionHostV1,
+) -> (RoomRevisionRefV1, Box<StoredRoomRevisionV1>) {
     let input = input();
     let admission = RoomAdmissionV1 {
         catalogue: crate::scenario_room::room_catalogue(),
@@ -82,17 +85,24 @@ fn create_room(host: &mut ErasureExecutionHostV1) -> (RoomRevisionRefV1, [u8; 32
         revision: stored.descriptor.revision().get(),
         provenance_digest: *must(blake3::Hash::from_hex(provenance)).as_bytes(),
     };
-    (
-        reference,
-        *stored.descriptor.descriptor_hash().as_bytes(),
-        *stored.descriptor.plugin_composition_hash().as_bytes(),
-    )
+    (reference, stored)
+}
+
+/// Open or reopen a host over `config`.
+#[must_use]
+pub fn open_host(config: StoreConfig) -> ErasureExecutionHostV1 {
+    must(ErasureExecutionHostV1::open_with_authority(
+        config,
+        &ErasureCoordinatorCompositionV1::closed(),
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    ))
 }
 
 /// A host with a room and a parent Timeline of two Events.
 pub struct Sources {
     pub host: ErasureExecutionHostV1,
     pub room: RoomRevisionRefV1,
+    pub room_timeline: TimelineId,
     pub descriptor_hash: [u8; 32],
     pub composition_hash: [u8; 32],
 }
@@ -100,13 +110,9 @@ pub struct Sources {
 impl Sources {
     #[must_use]
     pub fn over(config: StoreConfig) -> Self {
-        let mut host = must(ErasureExecutionHostV1::open_with_authority(
-            config,
-            &ErasureCoordinatorCompositionV1::closed(),
-            ErasureRecoveryLimitsV1::compiled_maximum(),
-        ));
+        let mut host = open_host(config);
         drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
-        let (room, descriptor_hash, composition_hash) = create_room(&mut host);
+        let (room, stored) = create_room(&mut host);
         let draft = EventDraft::new(
             EntityId::from_ulid(Ulid::from(0x0e_u128)),
             Kind::new("world.observed"),
@@ -118,8 +124,9 @@ impl Sources {
         Self {
             host,
             room,
-            descriptor_hash,
-            composition_hash,
+            room_timeline: stored.timeline,
+            descriptor_hash: *stored.descriptor.descriptor_hash().as_bytes(),
+            composition_hash: *stored.descriptor.plugin_composition_hash().as_bytes(),
         }
     }
 
@@ -198,9 +205,29 @@ fn an_erased_parent_keeps_its_cause() {
 }
 
 #[test]
-fn a_room_that_does_not_read_is_unreadable() {
-    assert_eq!(
-        room_failure(&RoomStoreErrorV1::EventCeiling),
-        CommitSourcesErrorV1::RoomUnreadable
-    );
+fn a_room_read_failure_keeps_its_cause() {
+    let cases = [
+        (
+            RoomStoreErrorV1::Store(CoreError::ErasureAccessFrozen),
+            CommitSourcesErrorV1::Room(ErasureHostErrorV1::AccessFrozen),
+        ),
+        (
+            RoomStoreErrorV1::Store(CoreError::ModeBindingStale),
+            CommitSourcesErrorV1::Room(ErasureHostErrorV1::ModeBindingStale),
+        ),
+        (
+            RoomStoreErrorV1::EventCeiling,
+            CommitSourcesErrorV1::RoomUnreadable,
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(room_failure(&error), expected);
+    }
+}
+
+#[test]
+fn a_frozen_room_timeline_is_not_listed() {
+    let mut sources = Sources::over(StoreConfig::Memory);
+    sources.host.freeze_timeline_for_test(sources.room_timeline);
+    assert_eq!(sources.load(1), Err(CommitSourcesErrorV1::RoomNotFound));
 }

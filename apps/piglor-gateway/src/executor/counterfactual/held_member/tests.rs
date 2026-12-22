@@ -14,7 +14,7 @@ use ulid::Ulid;
 
 use super::*;
 use crate::executor::counterfactual::{
-    commit::sources::tests::{must, parent, Sources},
+    commit::sources::tests::{must, open_host, parent, Sources},
     records::{ConsentRefsV1, CounterfactualKindV1, EventRefV1, ParentCutV1},
 };
 
@@ -213,6 +213,41 @@ fn an_unbound_room_refuses_a_committed_member() {
     assert_eq!(fixture.held(0), Err(WriteRefusalV1::Refused));
 }
 
+/// Commit member 0 in a `SQLite` file, run `sql` on it, then read the member.
+fn held_after(sql: &str) -> (TimelineId, Result<HeldMemberV1, WriteRefusalV1>) {
+    let directory = must(tempfile::tempdir());
+    let path = directory.path().join("held.db");
+    let text = must(path.to_str().ok_or("temporary path is not UTF-8")).to_owned();
+    let mut fixture = Fixture::over(StoreConfig::Sqlite { path: text.clone() });
+    let child = fixture.fork(0);
+    fixture.commit(child);
+    fixture.sources.host = open_host(StoreConfig::Memory);
+    let statements = format!("PRAGMA ignore_check_constraints = ON; {sql};");
+    must(rusqlite::Connection::open(&path).and_then(|file| file.execute_batch(&statements)));
+    fixture.sources.host = open_host(StoreConfig::Sqlite { path: text });
+    (child, fixture.held(0))
+}
+
+#[test]
+fn a_corrupt_generation_or_tick_is_refused() {
+    let corruptions = [
+        "UPDATE counterfactual_forks SET generation = -1",
+        "UPDATE counterfactual_generations SET first_tick = -1",
+    ];
+    for sql in corruptions {
+        assert_eq!(held_after(sql).1, Err(WriteRefusalV1::Refused), "{sql}");
+    }
+}
+
+#[test]
+fn a_generation_without_a_receipt_is_uncommitted() {
+    let (child, held) = held_after("UPDATE counterfactual_forks SET generation = 2");
+    let uncommitted = HeldMemberV1::Uncommitted {
+        timeline_id: child.inner(),
+    };
+    assert_eq!(held, Ok(uncommitted));
+}
+
 #[test]
 fn every_source_failure_has_its_refusal() {
     let parent = |error| CommitSourcesErrorV1::Parent(ConsentSnapshotReadErrorV1::Read(error));
@@ -230,6 +265,14 @@ fn every_source_failure_has_its_refusal() {
                 ConsentAuthorityErrorV1::Quarantined,
             )),
             WriteRefusalV1::Refused,
+        ),
+        (
+            CommitSourcesErrorV1::Room(ErasureHostErrorV1::AccessFrozen),
+            WriteRefusalV1::Erased,
+        ),
+        (
+            CommitSourcesErrorV1::Room(ErasureHostErrorV1::ModeBindingStale),
+            WriteRefusalV1::Stale,
         ),
         (CommitSourcesErrorV1::RoomNotFound, WriteRefusalV1::Refused),
         (

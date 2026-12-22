@@ -16,7 +16,7 @@ use super::{
 };
 
 /// A committed generation and its last committed Tick.
-type CommittedTickV1 = (ForkGenerationV1, Option<u64>);
+type CommittedTickV1 = (ForkGenerationV1, u64);
 
 fn committed_of(
     ports: &dyn CounterfactualHostPortsV1,
@@ -25,7 +25,12 @@ fn committed_of(
     match ports.current_fork_generation(child) {
         Ok(ForkGenerationV1 { generation: 0, .. })
         | Err(CounterfactualStoreErrorV1::ForkNotFound) => Ok(None),
-        read => read.and_then(|at| ports.last_committed_tick(at).map(|tick| Some((at, tick)))),
+        // A generation without a receipt committed no Tick.
+        read => read.and_then(|at| {
+            ports
+                .last_committed_tick(at)
+                .map(|tick| tick.map(|tick| (at, tick)))
+        }),
     }
 }
 
@@ -44,6 +49,7 @@ fn committed_generation(
 const fn sources_refusal(error: CommitSourcesErrorV1) -> WriteRefusalV1 {
     match error {
         CommitSourcesErrorV1::Parent(error) => read_refusal(error),
+        CommitSourcesErrorV1::Room(error) => refusal_of(error),
         CommitSourcesErrorV1::RoomNotFound | CommitSourcesErrorV1::RoomUnreadable => {
             WriteRefusalV1::Refused
         }
@@ -74,7 +80,7 @@ fn held_child(
 ) -> Result<HeldMemberV1, WriteRefusalV1> {
     let timeline_id = child.inner();
     committed_generation(host, child).and_then(|committed| {
-        let Some((at, committed_through_tick)) = committed else {
+        let Some((at, tick)) = committed else {
             return Ok(HeldMemberV1::Uncommitted { timeline_id });
         };
         provenance_of(host, record).map(|provenance| HeldMemberV1::Committed {
@@ -83,7 +89,7 @@ fn held_child(
                 fork_generation: at.generation,
                 provenance,
             },
-            committed_through_tick,
+            committed_through_tick: Some(tick),
         })
     })
 }
