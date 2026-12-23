@@ -1374,6 +1374,10 @@ fn suffix_errors_map_to_their_dispositions() {
             Suffix::Store(CounterfactualStoreErrorV1::StorageFailure),
             retry(TEMPORARILY_UNAVAILABLE),
         ),
+        (
+            Suffix::Store(CounterfactualStoreErrorV1::ModeBindingStale),
+            StepFailureV1::StaleStop,
+        ),
         (Suffix::TickOutcomeUnknown, retry(TEMPORARILY_UNAVAILABLE)),
         (
             Suffix::Plan(CounterfactualPlanContractErrorV1::FieldOutOfBounds),
@@ -1400,6 +1404,10 @@ fn failed_suffix_ticks_map_to_their_dispositions() {
         (
             Tick::InvalidationConflict(InvalidationConflictV1::ErasureEpoch),
             terminal(FailureCodeV1::InputDeleted),
+        ),
+        (
+            Tick::InvalidationConflict(InvalidationConflictV1::DependencyGraphDigest),
+            incomplete,
         ),
         (
             Tick::DependencyGraphIncomplete(edge_gap()),

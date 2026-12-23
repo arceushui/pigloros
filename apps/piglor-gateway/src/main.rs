@@ -41,6 +41,8 @@ use piglor_gateway::mode_profile::{
     GatewayServeCompositionV1,
 };
 #[cfg(all(target_os = "linux", feature = "test-support"))]
+use piglor_gateway::owner_mode_migration::migrate_owner_store_gateway_mode_v1;
+#[cfg(all(target_os = "linux", feature = "test-support"))]
 use piglor_gateway::profile_serve::{
     start_owner_store_gateway, ProfileServeInputsV1, ProfileServedV1,
 };
@@ -79,12 +81,31 @@ const LOCAL_ERASURE_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-local-erasure-provision.service";
 const WORLD_BODIES_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-world-bodies-provision.service";
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+const STORE_INSTALL_CREDENTIAL_DIRECTORY: &str =
+    "/run/credentials/piglor-gateway-owner-store-install.service";
 const FORK_ADMISSION_SOCKET: &str = "/run/pigloros/fork-admission.sock";
 const OWNER_STORE_COMPILED: bool = cfg!(all(target_os = "linux", feature = "test-support"));
-const USAGE_SYNOPSIS: &str =
-    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|migrate-mode <sqlite-path> --from <profile> --to <profile>|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|version>";
-const MIGRATE_MODE_USAGE: &str =
-    "Usage: piglor-gateway migrate-mode <sqlite-path> --from <profile> --to <profile>";
+/// The `migrate-mode` synopsis, which names `--owner-store` only in a build
+/// that accepts it.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+macro_rules! migrate_mode_synopsis {
+    () => {
+        "migrate-mode [--owner-store] <sqlite-path> --from <profile> --to <profile>"
+    };
+}
+#[cfg(not(all(target_os = "linux", feature = "test-support")))]
+macro_rules! migrate_mode_synopsis {
+    () => {
+        "migrate-mode <sqlite-path> --from <profile> --to <profile>"
+    };
+}
+const USAGE_SYNOPSIS: &str = concat!(
+    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|",
+    migrate_mode_synopsis!(),
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|version>"
+);
+const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
 
 fn handle_run_error(e: &dyn std::error::Error) {
     output_stderr!("Error: {e}");
@@ -109,10 +130,45 @@ fn run_main(args: &[String]) -> Result<(), RunError> {
 }
 
 fn run_with_args(args: &[String]) -> Result<(), RunError> {
-    run_with_args_and_shutdown(
-        args,
-        Box::pin(shutdown_signal_from(tokio::signal::ctrl_c())),
-    )
+    run_with_args_and_shutdown(args, Box::pin(std::future::pending()))
+}
+
+/// Registers the signals that stop `serve`: `SIGINT` and, on Unix, the
+/// `SIGTERM` that `systemctl stop` sends. They are caught from this call on,
+/// inside a runtime; the returned future completes on the first.
+fn process_stop_signals() -> std::io::Result<impl Future<Output = ()> + Send> {
+    #[cfg(unix)]
+    {
+        interrupt_or(tokio::signal::unix::SignalKind::terminate())
+    }
+    #[cfg(not(unix))]
+    tokio::signal::windows::ctrl_c().map(|mut interrupt| async move {
+        interrupt.recv().await;
+    })
+}
+
+/// Registers `SIGINT` and `other`.
+#[cfg(unix)]
+fn interrupt_or(
+    other: tokio::signal::unix::SignalKind,
+) -> std::io::Result<impl Future<Output = ()> + Send> {
+    use tokio::signal::unix::{signal, SignalKind};
+    signal(SignalKind::interrupt())
+        .and_then(|interrupt| signal(other).map(|other| (interrupt, other)))
+        .map(|(mut interrupt, mut other)| async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = other.recv() => {}
+            }
+        })
+}
+
+/// Completes when `shutdown` does or a stop signal arrives.
+async fn first_stop(shutdown: ShutdownFuture, signals: impl Future<Output = ()>) {
+    tokio::select! {
+        () = shutdown => {}
+        () = signals => {}
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -175,12 +231,19 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(serve_request(
-                &request,
-                credentials.as_deref(),
-                shutdown,
-                environment,
-            ))
+            // The signals are caught before the store is opened, so none
+            // ends the process without the managed close.
+            let _context = rt.enter();
+            process_stop_signals()
+                .map_err(RunError::from)
+                .and_then(|signals| {
+                    rt.block_on(serve_request(
+                        &request,
+                        credentials.as_deref(),
+                        first_stop(shutdown, signals),
+                        environment,
+                    ))
+                })
         }
         Some(
             command @ ("provision-local-fork-authority"
@@ -267,7 +330,7 @@ fn provision_local_erasure_command(
     }
 }
 
-/// `migrate-mode <sqlite-path> --from <profile> --to <profile>`
+/// `migrate-mode [--owner-store] <sqlite-path> --from <profile> --to <profile>`
 /// or `install-owner-store <sqlite-path>`, the commands that hold the store
 /// lock exclusively, or `None` for every other command.
 fn store_command(
@@ -279,7 +342,11 @@ fn store_command(
     match args.get(1).map(String::as_str) {
         Some("migrate-mode") => Some(migrate_mode(&args[2..])),
         #[cfg(all(target_os = "linux", feature = "test-support"))]
-        Some("install-owner-store") => Some(install_owner_store(&args[2..], credential_directory)),
+        Some("install-owner-store") => Some(install_owner_store(
+            &args[2..],
+            credential_directory,
+            STORE_INSTALL_CREDENTIAL_DIRECTORY,
+        )),
         _ => None,
     }
 }
@@ -288,23 +355,90 @@ fn store_command(
 fn install_owner_store(
     arguments: &[String],
     credential_directory: Option<&Path>,
+    unit_directory: &str,
 ) -> Result<(), RunError> {
-    piglor_gateway::store_installation::execute(arguments, credential_directory)
+    install_credential_directory(arguments, credential_directory, unit_directory)
+        .and_then(|pinned| {
+            piglor_gateway::store_installation::execute(arguments, pinned.as_deref())
+                .map_err(Into::into)
+        })
         .map(|output| output_stdout!("{output}"))
-        .map_err(Into::into)
+}
+
+/// The installer unit's credential directory, or `None` for a wrong argument
+/// count, which reports the usage without needing the unit's credentials.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+fn install_credential_directory(
+    arguments: &[String],
+    credential_directory: Option<&Path>,
+    unit_directory: &str,
+) -> Result<Option<PathBuf>, RunError> {
+    match arguments {
+        [_] => credential_directory_from(
+            credential_directory.map(|directory| directory.as_os_str().to_owned()),
+            unit_directory,
+        )
+        .map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Whether `args` select the owner-store form, which only the explicit
+/// leading `--owner-store` does, and the arguments after that selector. A
+/// build without the owner store refuses the selector.
+fn migrate_mode_form(args: &[String], compiled: bool) -> Result<(bool, &[String]), &'static str> {
+    match args {
+        [flag, rest @ ..] if flag == "--owner-store" => compiled
+            .then_some((true, rest))
+            .ok_or("--owner-store is not available in this build"),
+        _ => Ok((false, args)),
+    }
 }
 
 fn migrate_mode(args: &[String]) -> Result<(), RunError> {
+    migrate_mode_form(args, OWNER_STORE_COMPILED)
+        .map_err(RunError::from)
+        .and_then(|(owner_store, rest)| migrate_from_args(owner_store, rest))
+}
+
+/// Read the store path and the two named profiles that follow the selector.
+fn migrate_from_args(owner_store: bool, args: &[String]) -> Result<(), RunError> {
     match args {
         [sqlite_path, from_flag, from, to_flag, to]
             if from_flag == "--from" && to_flag == "--to" =>
         {
-            let audit = migrate_gateway_mode_v1(sqlite_path, from.parse()?, to.parse()?)?;
-            output_stdout!("{audit}");
-            Ok(())
+            migrate_named_profiles(owner_store, sqlite_path, from, to)
         }
         _ => Err(MIGRATE_MODE_USAGE.into()),
     }
+}
+
+/// Migrate between the profiles named `from` and `to` and print the audit line.
+fn migrate_named_profiles(
+    owner_store: bool,
+    sqlite_path: &str,
+    from: &str,
+    to: &str,
+) -> Result<(), RunError> {
+    let audit = migrate_store_mode(owner_store, sqlite_path, from.parse()?, to.parse()?)?;
+    output_stdout!("{audit}");
+    Ok(())
+}
+
+/// Migrate the store at `sqlite_path` in the selected form.
+fn migrate_store_mode(
+    owner_store: bool,
+    sqlite_path: &str,
+    from: GatewayModeProfileIdV1,
+    to: GatewayModeProfileIdV1,
+) -> Result<String, RunError> {
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    if owner_store {
+        return migrate_owner_store_gateway_mode_v1(sqlite_path, from, to).map_err(Into::into);
+    }
+    #[cfg(not(all(target_os = "linux", feature = "test-support")))]
+    let _ = owner_store;
+    migrate_gateway_mode_v1(sqlite_path, from, to).map_err(Into::into)
 }
 
 /// `provision-local-fork-authority <sqlite-path>`, `provision-local-principal
@@ -646,13 +780,6 @@ fn load_ledger_with_environment(
         environment.write_enabled,
     )
     .load(&piglor_ledger::today_utc())
-}
-
-async fn shutdown_signal_from<F>(signal: F)
-where
-    F: std::future::Future<Output = Result<(), std::io::Error>>,
-{
-    drop(signal.await);
 }
 
 /// ADR-134 §4 composition order: predicates 1 to 4 (pure configuration),
@@ -1028,6 +1155,10 @@ mod coverage_tests {
             .join("pigloros.gateway-revocation-signer");
         std::fs::write(&seed, [7_u8; 32])?;
         std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o400))?;
+        let unit = credentials.path().to_string_lossy().into_owned();
+        let install = |path: &str| {
+            super::install_owner_store(&[path.to_owned()], Some(credentials.path()), &unit)
+        };
         let run = |arguments: &[&str]| {
             let mut args = vec![
                 "piglor-gateway".to_owned(),
@@ -1056,7 +1187,7 @@ mod coverage_tests {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
         let main = directory.path().join("main.db");
         let path = main.to_string_lossy().into_owned();
-        let refused = run(&[path.as_str()])
+        let refused = install(path.as_str())
             .err()
             .ok_or("a missing main file was installed")?;
         assert_eq!(
@@ -1071,22 +1202,40 @@ mod coverage_tests {
                 std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
             }
         }
-        run(&[path.as_str()])?;
+        let foreign = run(&[path.as_str()])
+            .err()
+            .ok_or("another credential directory was accepted")?;
+        assert_eq!(
+            foreign.to_string(),
+            "credential directory does not match its systemd unit"
+        );
+        assert!(!directory
+            .path()
+            .join(".pigloros-store-namespace-v1")
+            .exists());
+        install(path.as_str())?;
         assert!(directory
             .path()
             .join(".pigloros-store-namespace-v1")
             .is_dir());
-        let unavailable = super::store_command(
+        let unset = super::store_command(
             &[
                 "piglor-gateway".to_owned(),
                 "install-owner-store".to_owned(),
-                path,
+                path.clone(),
             ],
             None,
         )
         .ok_or("install-owner-store was not dispatched")?
         .err()
         .ok_or("a missing credential directory was accepted")?;
+        assert_eq!(
+            unset.to_string(),
+            "systemd credentials require CREDENTIALS_DIRECTORY"
+        );
+        let unavailable = piglor_gateway::store_installation::execute(&[path], None)
+            .err()
+            .ok_or("an installation without credentials was accepted")?;
         assert_eq!(unavailable.to_string(), "credential unavailable");
         Ok(())
     }
@@ -1177,6 +1326,22 @@ mod tests {
             Some("--owner-store is not available in this build")
         );
         assert_eq!(owner_store_refusal(&flags, true, true), None);
+        for usage in [USAGE_SYNOPSIS, MIGRATE_MODE_USAGE] {
+            assert_eq!(usage.contains("[--owner-store]"), OWNER_STORE_COMPILED);
+        }
+        let selected = ["--owner-store".to_owned(), "gateway.db".to_owned()];
+        assert_eq!(
+            migrate_mode_form(&selected, false),
+            Err("--owner-store is not available in this build")
+        );
+        assert_eq!(
+            migrate_mode_form(&selected, true),
+            Ok((true, &selected[1..]))
+        );
+        assert_eq!(
+            migrate_mode_form(&selected[1..], false),
+            Ok((false, &selected[1..]))
+        );
         let absent = ServeFlags {
             owner_store: false,
             ..flags
@@ -2431,9 +2596,31 @@ mod tests {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod shutdown_signal_tests {
+    #[cfg(unix)]
     #[tokio::test]
-    async fn completed_signal_is_observed_without_process_signals() {
-        super::shutdown_signal_from(async { Ok(()) }).await;
+    async fn a_signal_that_cannot_be_caught_is_reported() {
+        let kill = tokio::signal::unix::SignalKind::from_raw(9);
+        assert!(super::interrupt_or(kill).is_err());
+    }
+
+    /// Polls `stop` once, so the outcome depends on no clock and never hangs.
+    fn polled_once(stop: impl std::future::Future<Output = ()>) -> std::task::Poll<()> {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        std::future::Future::poll(std::pin::pin!(stop), &mut context)
+    }
+
+    #[test]
+    fn serve_stops_only_when_a_source_completes() {
+        let waiting = super::first_stop(Box::pin(std::future::pending()), std::future::pending());
+        assert_eq!(
+            polled_once(waiting),
+            std::task::Poll::Pending,
+            "serve stopped without a shutdown or a signal"
+        );
+        let shut_down = super::first_stop(Box::pin(async {}), std::future::pending());
+        assert_eq!(polled_once(shut_down), std::task::Poll::Ready(()));
+        let signalled = super::first_stop(Box::pin(std::future::pending()), async {});
+        assert_eq!(polled_once(signalled), std::task::Poll::Ready(()));
     }
 }
 

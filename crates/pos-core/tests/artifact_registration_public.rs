@@ -284,7 +284,7 @@ fn parser_rejects_invalid_nested_owner_role_and_boolean() -> Result<(), Box<dyn 
         ArtifactRegistrationV1::from_canonical_cbor(&empty_owner),
         Err(ArtifactRegistrationErrorV1::FieldOutOfBounds)
     );
-    for code in [8, 23] {
+    for code in [9, 23] {
         let mut unknown_role = canonical.clone();
         unknown_role[80] = code;
         assert_eq!(

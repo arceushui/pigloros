@@ -555,6 +555,7 @@ fn import_trust_anchors_admit_only_timeline_integrity_keys(
         KeyRoleV1::PluginReleaseSigning,
         KeyRoleV1::ConformanceEvaluatorSigning,
         KeyRoleV1::ConformanceReportSigning,
+        KeyRoleV1::ConformanceHistorySigning,
     ] {
         let mut anchors = fixture.anchors.to_vec();
         anchors.push((KeyIdentityV1::new("import-owner", role, 1), key));
