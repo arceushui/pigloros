@@ -315,16 +315,16 @@ fn alter_store(fixture: &Installed, statement: &str) -> TestResult {
 }
 
 /// An installed store that owes the next start a staging recovery and a
-/// destruction, with a stray file that orphan recovery refuses.
+/// destruction, with a stray entry that orphan recovery refuses.
 fn owing_startup_work() -> TestResult<(Installed, PathBuf)> {
     let fixture = Installed::uninstalled()?;
     fixture.leave_startup_work()?;
     fixture.install()?;
     let keys = fixture.state_leaf().join("subject-keys.v1");
     fs::DirBuilder::new().mode(0o700).create(&keys)?;
+    // A stray entry is unrecognized under any name only if it is not a file.
     let stray = keys.join("stray");
-    fs::write(&stray, b"stray")?;
-    fs::set_permissions(&stray, fs::Permissions::from_mode(0o600))?;
+    fs::DirBuilder::new().mode(0o700).create(&stray)?;
     Ok((fixture, stray))
 }
 
@@ -368,11 +368,11 @@ fn the_last_startup_steps_refuse_in_order_and_then_admit() -> TestResult {
     assert_eq!(startup_work(&fixture)?, (1, 1));
     fs::remove_file(&ledger)?;
 
-    // Orphan recovery drops the staging record, then refuses the stray file
+    // Orphan recovery drops the staging record, then refuses the stray entry
     // before any destruction is resumed.
     refuses(&fixture, attended(&fixture), CliError::InterfaceUnavailable);
     assert_eq!(startup_work(&fixture)?, (0, 1));
-    fs::remove_file(stray)?;
+    fs::remove_dir(stray)?;
 
     let (code, env) = plain(&fixture, "enroll");
     assert_eq!((code, env.stderr.is_empty()), (0, true));
