@@ -88,11 +88,15 @@ use self::retained::Retained;
 /// The native string-length bound while the fixed diagnostic runs (ADR-123 §5).
 const DIAGNOSTIC_LENGTH_LIMIT: i32 = 65_536;
 const FILESTAT_SQL: &str = "SELECT sqlite_filestat('main')";
-/// The persisted epoch, and whether it names the `profile_id` of the attached one.
-const FOLLOW_MODE_SQL: &str =
-    "SELECT current.binding_epoch, current.profile_id IS attached.profile_id
+/// The persisted epoch, and whether every binding from the attached epoch up to
+/// it names its `profile_id`.
+const FOLLOW_MODE_SQL: &str = "SELECT current.binding_epoch,
+         current.binding_epoch >= ?1
+         AND (SELECT count(*) FROM gateway_mode_binding_history AS since
+              WHERE since.binding_epoch BETWEEN ?1 AND current.binding_epoch
+                AND since.profile_id = current.profile_id)
+             = current.binding_epoch - ?1 + 1
      FROM gateway_mode_binding AS current
-     LEFT JOIN gateway_mode_binding_history AS attached ON attached.binding_epoch = ?1
      WHERE current.singleton = 1";
 
 #[cfg(test)]
@@ -137,6 +141,19 @@ pub struct QualifiedSqliteStoreV1 {
     main_basename: String,
     file_id: SubjectStoreFileIdV1,
     native: Retained<NativeOwnerV1>,
+    mode_refused: bool,
+}
+
+/// What [`QualifiedSqliteStoreV1::follow_mode_binding`] found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnerModeCheckV1 {
+    /// The writer is attached to the persisted epoch.
+    Current,
+    /// The epoch had moved under the same `profile_id` and the writer
+    /// re-attached.
+    Reattached,
+    /// The binding cannot be followed, or could not be checked.
+    Refused,
 }
 
 /// Everything retained with the native connection. The store is never
@@ -294,6 +311,7 @@ impl QualifiedSqliteStoreV1 {
             context,
             main_basename: main_basename.to_owned(),
             native: Retained::new(native),
+            mode_refused: false,
         })
     }
 
@@ -330,15 +348,36 @@ impl QualifiedSqliteStoreV1 {
     /// Follow the persisted Gateway mode binding, in one guarded operation
     /// whose hold is released on return.
     ///
-    /// A rotation keeps the `profile_id` and re-attaches the writer. Any other
-    /// change detaches it, so every later call returns `false` and every
-    /// append to the still bound store is stale until it is opened again. A binding that cannot
-    /// be read also returns `false` and leaves the writer as it was.
-    pub fn follow_mode_binding(&mut self) -> bool {
-        matches!(
-            self.guarded(|binding| follow_mode(binding.store())),
-            Ok(Ok(true))
-        )
+    /// A rotation keeps the `profile_id` and re-attaches the writer. A missing
+    /// or unreadable binding, or another `profile_id` at any epoch since the
+    /// attached one, refuses the handle: every later operation but
+    /// [`Self::close`] returns `ModeBinding` until the store is opened again.
+    /// A guarded operation that could not run is also `Refused`, without that
+    /// lasting effect.
+    pub fn follow_mode_binding(&mut self) -> OwnerModeCheckV1 {
+        match self.guarded(|binding| follow_mode(binding.store())) {
+            Ok(Ok(Some(false))) => OwnerModeCheckV1::Current,
+            Ok(Ok(Some(true))) => OwnerModeCheckV1::Reattached,
+            Ok(_) => {
+                self.mode_refused = true;
+                OwnerModeCheckV1::Refused
+            }
+            Err(_) => OwnerModeCheckV1::Refused,
+        }
+    }
+
+    /// Whether [`Self::follow_mode_binding`] refused the handle.
+    #[must_use]
+    pub const fn mode_refused(&self) -> bool {
+        self.mode_refused
+    }
+
+    fn require_followed_mode(&self) -> Result<(), OwnerStoreBindingErrorV1> {
+        (!self.mode_refused)
+            .then_some(())
+            .ok_or(OwnerStoreBindingErrorV1::ModeBinding(
+                GatewayModeBindingErrorV1::Mismatch,
+            ))
     }
 
     /// Take admission and the interlock and keep them until
@@ -353,11 +392,13 @@ impl QualifiedSqliteStoreV1 {
     /// quarantined.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn begin_span(&self) -> Result<OwnerStoreSpanV1, OwnerStoreBindingErrorV1> {
-        let operation = OwnerStoreAdmissionV1::try_enter_owned(
-            Arc::clone(&self.context),
-            OwnerStoreContextV1::admission,
-        )
-        .map_err(OwnerStoreBindingErrorV1::Admission)?;
+        let operation = self.require_followed_mode().and_then(|()| {
+            OwnerStoreAdmissionV1::try_enter_owned(
+                Arc::clone(&self.context),
+                OwnerStoreContextV1::admission,
+            )
+            .map_err(OwnerStoreBindingErrorV1::Admission)
+        })?;
         let native = &*self.native;
         let held = OwnerStoreOwnedFileInterlockV1::try_acquire(
             operation,
@@ -420,10 +461,12 @@ impl QualifiedSqliteStoreV1 {
         step: impl FnOnce(&mut NativeOwnerV1) -> Result<T, StepV1>,
     ) -> Result<T, OwnerStoreBindingErrorV1> {
         let context = Arc::clone(&self.context);
-        let admitted = context
-            .admission()
-            .try_enter()
-            .map_err(OwnerStoreBindingErrorV1::Admission)?;
+        let admitted = self.require_followed_mode().and_then(|()| {
+            context
+                .admission()
+                .try_enter()
+                .map_err(OwnerStoreBindingErrorV1::Admission)
+        })?;
         let native = &mut *self.native;
         let outcome = OwnerStoreFileInterlockV1::try_acquire(
             &admitted,
@@ -478,9 +521,9 @@ impl QualifiedSqliteStoreV1 {
     }
 }
 
-/// Move the attached epoch to the persisted one of the same `profile_id`, or
-/// detach; whether the writer is attached afterwards.
-fn follow_mode(store: &mut SqliteStore) -> rusqlite::Result<bool> {
+/// Move the attached epoch to the persisted one of the same `profile_id` and
+/// say whether it moved; `None` when the binding cannot be followed.
+fn follow_mode(store: &mut SqliteStore) -> rusqlite::Result<Option<bool>> {
     let attached = store
         .mode_binding_epoch
         .map(|epoch| sql_integer(epoch.get()));
@@ -493,9 +536,10 @@ fn follow_mode(store: &mut SqliteStore) -> rusqlite::Result<bool> {
             })
         })
         .optional()
-        .map(|followed| {
-            store.mode_binding_epoch = followed.flatten();
-            store.mode_binding_epoch.is_some()
+        .map(|found| {
+            found
+                .flatten()
+                .map(|epoch| store.mode_binding_epoch.replace(epoch) != Some(epoch))
         })
 }
 
@@ -1117,56 +1161,92 @@ mod tests {
         store.guarded(|binding| binding.store().empty_commit_mode_check())
     }
 
+    const REFUSED: OwnerStoreBindingErrorV1 =
+        OwnerStoreBindingErrorV1::ModeBinding(GatewayModeBindingErrorV1::Mismatch);
+
     #[test]
     fn a_rotation_is_followed_after_a_stale_refusal() -> TestResult {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
-        assert!(store.follow_mode_binding());
+        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Current);
         second_writer(&fixture, "rotate")?;
         assert!(matches!(
             commit_check(&mut store),
             Ok(Err(pos_core::error::CoreError::ModeBindingStale))
         ));
-        assert!(store.follow_mode_binding());
+        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Reattached);
+        assert!(!store.mode_refused());
         assert!(matches!(commit_check(&mut store), Ok(Ok(()))));
         store.close()?;
         Ok(())
     }
 
-    #[test]
-    fn a_profile_change_detaches_the_writer_for_good() -> TestResult {
+    /// Run `changes` in another process and require the handle to stay
+    /// refused.
+    fn assert_mode_refused(changes: &[&str]) -> TestResult {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
-        second_writer(&fixture, "migrate")?;
-        assert!(!store.follow_mode_binding());
-        second_writer(&fixture, "migrate-back")?;
-        assert!(!store.follow_mode_binding());
-        assert!(matches!(
-            commit_check(&mut store),
-            Ok(Err(pos_core::error::CoreError::ModeBindingStale))
-        ));
+        changes
+            .iter()
+            .try_for_each(|change| second_writer(&fixture, change))?;
+        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
+        assert!(store.mode_refused());
+        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
+        assert!(matches!(commit_check(&mut store), Err(REFUSED)));
+        assert!(matches!(store.begin_span(), Err(REFUSED)));
         store.close()?;
         Ok(())
     }
 
     #[test]
-    fn a_removed_binding_is_not_followed() -> TestResult {
+    fn a_profile_change_refuses_the_handle() -> TestResult {
+        assert_mode_refused(&["migrate"])
+    }
+
+    #[test]
+    fn a_return_to_the_attached_profile_still_refuses() -> TestResult {
+        assert_mode_refused(&["migrate", "migrate-back"])
+    }
+
+    #[test]
+    fn a_removed_binding_refuses_the_handle() -> TestResult {
+        assert_mode_refused(&["DELETE FROM gateway_mode_binding"])
+    }
+
+    #[test]
+    fn an_epoch_behind_the_attached_one_refuses_the_handle() -> TestResult {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
-        second_writer(&fixture, "DELETE FROM gateway_mode_binding")?;
-        assert!(!store.follow_mode_binding());
-        assert!(matches!(commit_check(&mut store), Ok(Ok(()))));
+        second_writer(&fixture, "rotate")?;
+        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Reattached);
+        second_writer(
+            &fixture,
+            "UPDATE gateway_mode_binding SET binding_epoch = 1",
+        )?;
+        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
+        assert!(store.mode_refused());
         store.close()?;
         Ok(())
     }
 
     #[test]
-    fn an_unreadable_binding_leaves_the_writer_attached() -> TestResult {
+    fn an_unreadable_history_refuses_the_handle() -> TestResult {
+        assert_mode_refused(&["DROP TABLE gateway_mode_binding_history"])
+    }
+
+    #[test]
+    fn a_check_that_cannot_run_refuses_only_that_check() -> TestResult {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
-        second_writer(&fixture, "DROP TABLE gateway_mode_binding_history")?;
-        assert!(!store.follow_mode_binding());
-        assert!(matches!(commit_check(&mut store), Ok(Ok(()))));
+        let admitted = fixture
+            .context
+            .admission()
+            .try_enter()
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
+        admitted.complete_cleanly();
+        assert!(!store.mode_refused());
+        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Current);
         store.close()?;
         Ok(())
     }

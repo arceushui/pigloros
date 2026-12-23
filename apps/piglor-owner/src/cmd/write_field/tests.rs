@@ -10,6 +10,7 @@ use pos_store::subject_data_consumer::PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
 
 use super::*;
 use crate::command::Command;
+use crate::test_support::mode_writer::change_mode_elsewhere;
 use crate::test_support::{software_device, Failure, Installed, SoftEnv, TestResult};
 
 const TAG: &str = PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG;
@@ -453,55 +454,51 @@ fn the_registry_runs_the_command() -> TestResult {
     Ok(())
 }
 
-const WRITER_PATH: &str = "PIGLOROS_TEST_OWNER_WRITER_PATH";
-
-/// Migrate the persisted binding from another process: the native proof
-/// refuses a second connection in this one.
-fn migrate_in_another_process(path: &std::path::Path) -> Result<(), CliError> {
-    std::env::current_exe()
-        .and_then(|executable| {
-            std::process::Command::new(executable)
-                .args(["--exact", "cmd::write_field::tests::second_writer_process"])
-                .env(WRITER_PATH, path)
-                .status()
-        })
-        .ok()
-        .filter(std::process::ExitStatus::success)
-        .map(drop)
-        .ok_or(CliError::InputUnreadable)
-}
-
-/// The child of [`migrate_in_another_process`]; does nothing in an ordinary run.
-#[test]
-fn second_writer_process() -> TestResult {
-    std::env::var_os(WRITER_PATH).map_or(Ok(()), |path| {
-        rusqlite::Connection::open(path)?.execute_batch(
-            "BEGIN IMMEDIATE;
-             INSERT INTO gateway_mode_binding_history
-                 (binding_epoch, profile_id, profile_digest, kind)
-                 VALUES (2, 'owner-commands-other', zeroblob(32), 3);
-             UPDATE gateway_mode_binding
-                 SET binding_epoch = 2, profile_id = 'owner-commands-other';
-             COMMIT;",
-        )?;
-        Ok(())
-    })
-}
-
 #[test]
 fn a_profile_change_refuses_the_write_before_its_ceremony() -> TestResult {
     let fixture = Installed::enrolled()?;
-    let path = fixture.store_path();
     let asked = request(&fixture);
     let mut env = fixture.env();
     env.authenticators_left = Some(0);
     let plaintext = weights("a");
     let field = registered_field(Some(TAG))?;
+    let change = change_mode_elsewhere(&fixture, "migrate");
     let refused = Session::with(&mut env, &asked, |env, session| {
-        migrate_in_another_process(&path)?;
+        change();
         super::write(env, session, asked.subject, (field, &plaintext))
     });
     assert_eq!(refused, Err(CliError::StoreUnavailable));
+    assert_eq!(latest(&fixture)?, None);
+    Ok(())
+}
+
+/// Run a write during whose ceremony another process changes the mode.
+fn write_across(fixture: &Installed, change: &str) -> Result<(), CliError> {
+    let mut env = with_stdin(fixture, &weights("a"));
+    env.before_authenticator = Some(change_mode_elsewhere(fixture, change));
+    run(&mut env, &request(fixture))
+}
+
+#[test]
+fn a_rotation_under_the_ceremony_refuses_the_append_and_a_rerun_writes() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(
+        write_across(&fixture, "rotate"),
+        Err(CliError::StoreUnavailable)
+    );
+    assert_eq!(latest(&fixture)?, None);
+    assert_eq!(write(&fixture, &weights("a")), Ok(()));
+    assert!(latest(&fixture)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_profile_change_under_the_ceremony_refuses_the_append() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    assert_eq!(
+        write_across(&fixture, "migrate"),
+        Err(CliError::StoreUnavailable)
+    );
     assert_eq!(latest(&fixture)?, None);
     Ok(())
 }

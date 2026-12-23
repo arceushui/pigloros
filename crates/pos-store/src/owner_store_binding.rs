@@ -35,7 +35,7 @@ use crate::owner_store_interlock::{
 };
 
 pub use crate::sqlite::owner_store_binding::{
-    OwnerStoreCloseErrorV1, ProtectedStoreFileBindingV1, QualifiedSqliteStoreV1,
+    OwnerModeCheckV1, OwnerStoreCloseErrorV1, ProtectedStoreFileBindingV1, QualifiedSqliteStoreV1,
 };
 
 /// The two companions, in diagnostic order: the WAL, then the SHM file.

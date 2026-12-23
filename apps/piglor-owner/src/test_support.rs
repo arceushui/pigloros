@@ -145,6 +145,9 @@ pub struct SoftEnv {
     pub last_stdin_limit: usize,
     /// The step that fails, if any.
     pub failure: Option<Failure>,
+    /// Run once when the next authenticator opens, which is inside an
+    /// operation, after its checks and before its effect.
+    pub before_authenticator: Option<Box<dyn FnOnce()>>,
     /// How many authenticators open before every later one is unavailable.
     pub authenticators_left: Option<usize>,
     /// The state directory, or none for an unresolvable one.
@@ -176,6 +179,7 @@ impl SoftEnv {
             stderr: Vec::new(),
             last_stdin_limit: 0,
             failure: None,
+            before_authenticator: None,
             authenticators_left: None,
             state: None,
             device: software_device(&clock),
@@ -237,6 +241,10 @@ impl Env for SoftEnv {
     }
 
     fn authenticator(&mut self) -> Result<Self::Port, CliError> {
+        self.before_authenticator
+            .take()
+            .into_iter()
+            .for_each(|run| run());
         let exhausted = self.authenticators_left == Some(0);
         self.authenticators_left = self.authenticators_left.map(|left| left.saturating_sub(1));
         if self.failure == Some(Failure::Authenticator) || exhausted {
@@ -660,5 +668,72 @@ fn authorization(identity: &KeyIdentityV1, own: bool) -> Hash {
         destroy_authorization_digest(identity, &Hash::from_bytes([7; 32]))
     } else {
         Hash::from_bytes([9; 32])
+    }
+}
+
+/// A second process that changes the mode of an installed store: the native
+/// proof refuses a second connection in the owner's own process.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub mod mode_writer {
+    use super::{Installed, TestResult};
+
+    const WRITER_PATH: &str = "PIGLOROS_TEST_OWNER_WRITER_PATH";
+    const WRITER_CHANGE: &str = "PIGLOROS_TEST_OWNER_WRITER_CHANGE";
+
+    /// A step that runs `change`, `rotate` or `migrate`, on the fixture store
+    /// in another process.
+    ///
+    /// # Panics
+    /// The step panics when the other process fails.
+    #[must_use]
+    pub fn change_mode_elsewhere(fixture: &Installed, change: &str) -> Box<dyn FnOnce()> {
+        let path = fixture.store_path();
+        let change = change.to_owned();
+        Box::new(move || {
+            let status = std::env::current_exe().and_then(|executable| {
+                std::process::Command::new(executable)
+                    .args([
+                        "--exact",
+                        "test_support::mode_writer::second_writer_process",
+                    ])
+                    .env(WRITER_PATH, path)
+                    .env(WRITER_CHANGE, change)
+                    .status()
+            });
+            assert!(status.is_ok_and(|status| status.success()));
+        })
+    }
+
+    /// The child of [`change_mode_elsewhere`]; does nothing in an ordinary run.
+    #[test]
+    fn second_writer_process() -> TestResult {
+        std::env::var_os(WRITER_PATH)
+            .zip(std::env::var(WRITER_CHANGE).ok())
+            .map_or(Ok(()), |(path, change)| {
+                write(std::path::Path::new(&path), &change)
+            })
+    }
+
+    /// A rotation keeps the `profile_id` and a migration replaces it; each
+    /// takes the next epoch.
+    fn write(path: &std::path::Path, change: &str) -> TestResult {
+        let (profile_id, kind) = if change == "rotate" {
+            ("owner-commands-test", 2)
+        } else {
+            ("owner-commands-other", 3)
+        };
+        rusqlite::Connection::open(path)?.execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             INSERT INTO gateway_mode_binding_history
+                 (binding_epoch, profile_id, profile_digest, kind)
+                 SELECT binding_epoch + 1, '{profile_id}', zeroblob(32), {kind}
+                 FROM gateway_mode_binding;
+             UPDATE gateway_mode_binding
+                 SET binding_epoch = binding_epoch + 1, profile_id = '{profile_id}',
+                     profile_digest = zeroblob(32);
+             COMMIT;"
+        ))?;
+        Ok(())
     }
 }

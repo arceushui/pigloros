@@ -8,6 +8,7 @@ use pos_store::sqlite::SqliteStore;
 
 use super::*;
 use crate::command::Command;
+use crate::test_support::mode_writer::change_mode_elsewhere;
 use crate::test_support::{
     open_attached, software_device, Failure, Installed, SoftEnv, TestResult, MAIN,
 };
@@ -407,14 +408,18 @@ fn a_corrupt_ledger_refuses_startup_and_writes_nothing() -> TestResult {
 
 /// Change the persisted mode binding, as another process would, in the
 /// transaction that commits the first grant.
-fn change_mode_after_the_first_grant(fixture: &Installed, profile_id: &str) -> TestResult {
+fn change_mode_after_the_first_grant(
+    fixture: &Installed,
+    profile_id: &str,
+    kind: u8,
+) -> TestResult {
     rusqlite::Connection::open(fixture.store_path())?.execute_batch(&format!(
         "CREATE TRIGGER change_mode AFTER INSERT ON gateway_mode_commit_epochs
          WHEN NEW.binding_epoch = 1
          BEGIN
              INSERT INTO gateway_mode_binding_history
                  (binding_epoch, profile_id, profile_digest, kind)
-                 VALUES (2, '{profile_id}', zeroblob(32), 2);
+                 VALUES (2, '{profile_id}', zeroblob(32), {kind});
              UPDATE gateway_mode_binding
                  SET binding_epoch = 2, profile_id = '{profile_id}',
                      profile_digest = zeroblob(32);
@@ -437,7 +442,7 @@ fn commit_epochs(fixture: &Installed) -> TestResult<Vec<i64>> {
 #[test]
 fn a_rotation_between_grants_is_followed() -> TestResult {
     let fixture = Installed::enrolled()?;
-    change_mode_after_the_first_grant(&fixture, "owner-commands-test")?;
+    change_mode_after_the_first_grant(&fixture, "owner-commands-test", 2)?;
     let mut env = fixture.env();
     assert_eq!(
         run_document(&mut env, &fixture, &distinct_document(&fixture, 2)),
@@ -450,7 +455,7 @@ fn a_rotation_between_grants_is_followed() -> TestResult {
 #[test]
 fn a_profile_change_between_grants_refuses_before_the_next_ceremony() -> TestResult {
     let fixture = Installed::enrolled()?;
-    change_mode_after_the_first_grant(&fixture, "owner-commands-other")?;
+    change_mode_after_the_first_grant(&fixture, "owner-commands-other", 3)?;
     let mut env = fixture.env();
     env.authenticators_left = Some(1);
     assert_refused(
@@ -460,5 +465,22 @@ fn a_profile_change_between_grants_refuses_before_the_next_ceremony() -> TestRes
         CliError::StoreUnavailable,
     );
     assert_eq!(commit_epochs(&fixture)?, vec![1]);
+    Ok(())
+}
+
+#[test]
+fn a_rotation_under_a_ceremony_refuses_that_grant_and_a_rerun_writes_it() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let text = distinct_document(&fixture, 2);
+    let mut env = fixture.env();
+    env.before_authenticator = Some(change_mode_elsewhere(&fixture, "rotate"));
+    assert_eq!(
+        run_document(&mut env, &fixture, &text),
+        Err(CliError::StoreUnavailable)
+    );
+    assert_eq!(commit_epochs(&fixture)?, Vec::<i64>::new());
+    let mut rerun = fixture.env();
+    assert_eq!(run_document(&mut rerun, &fixture, &text), Ok(()));
+    assert_eq!(commit_epochs(&fixture)?, vec![2, 2]);
     Ok(())
 }

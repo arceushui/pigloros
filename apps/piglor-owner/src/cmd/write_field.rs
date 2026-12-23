@@ -72,13 +72,14 @@ fn write<E: Env>(
     subject: EntityId,
     ((tag, selector), plaintext): ((&str, SubjectFieldSelectorV1), &[u8]),
 ) -> Result<(), CliError> {
-    let timeline = subject::root_timeline(session, subject)?;
+    let timeline = session
+        .follow_mode_binding()
+        .and_then(|()| subject::root_timeline(session, subject))?;
     let Signer {
         epoch,
         signing,
         mut keys,
-    } = subject::signer(session, subject)
-        .and_then(|signer| session.follow_mode_binding().map(|()| signer))?;
+    } = subject::signer(session, subject)?;
     let mut seams = session.root().seams();
     let entry = unlock_subject(
         &mut seams,
@@ -94,7 +95,8 @@ fn write<E: Env>(
         selector,
         plaintext,
     };
-    append(&mut seams, (entry, &mut keys), &signing, &target).ok_or(CliError::WriteRefused)
+    append(&mut seams, (entry, &mut keys), &signing, &target)
+        .ok_or_else(|| session.refused_append())
 }
 
 /// Install the unlocked key and append the value after the field's latest

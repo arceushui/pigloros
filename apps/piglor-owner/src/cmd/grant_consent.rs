@@ -95,8 +95,8 @@ struct Context {
 /// input, `InvalidDocument` for a document that is not valid, the session's
 /// refusals, `SubjectUnavailable` when the subject does not own exactly one
 /// root Timeline or the consent Timeline does not exist, `RegistryRefused` for
-/// a subject without a key, `StoreUnavailable` once the store's mode profile
-/// changed, `CeremonyFailed` and `WriteRefused` for a grant
+/// a subject without a key, `StoreUnavailable` once the store's mode binding
+/// moved under an append or is refused, `CeremonyFailed` and `WriteRefused` for a grant
 /// that is not written. Grants before a failed one stay written, and running
 /// the same document again skips them.
 ///
@@ -106,7 +106,9 @@ pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     let input = read_input(env, MAX_DOCUMENT_BYTES)?;
     let grants = parse(&input, request.subject)?;
     Session::with(env, request, |env, session| {
-        let mut context = resolve(session, request.subject)?;
+        let mut context = session
+            .follow_mode_binding()
+            .and_then(|()| resolve(session, request.subject))?;
         grants.iter().zip(0_u32..).try_for_each(|(grant, ordinal)| {
             grant_one(
                 env,
@@ -243,7 +245,7 @@ fn grant_one<E: Env>(
         },
     )
     .map(|_| ())
-    .map_err(refused);
+    .map_err(|_| session.refused_append());
     context.keys.lock(context.epoch);
     outcome
 }
@@ -266,7 +268,7 @@ fn unlock<E: Env>(
         .map(drop)
 }
 
-/// Every refusal of the keyring and of the owner write API is one refused write.
+/// Every refusal of the keyring is one refused write.
 const fn refused(_: SubjectDataConsumerErrorV1) -> CliError {
     CliError::WriteRefused
 }

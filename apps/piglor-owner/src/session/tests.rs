@@ -1,5 +1,7 @@
 use super::*;
 use crate::command::Command;
+use crate::subject;
+use crate::test_support::mode_writer::change_mode_elsewhere;
 use crate::test_support::{Installed, SoftEnv, TestResult};
 
 #[test]
@@ -86,5 +88,30 @@ fn a_second_session_cannot_open_while_one_is_held() -> TestResult {
     });
     assert_eq!(nested, Err(CliError::InterfaceUnavailable));
     assert_eq!(Session::with(&mut env, &request, |_, _| Ok(())), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_refused_mode_binding_is_every_later_failure() -> TestResult {
+    let fixture = Installed::new()?;
+    let mut env = fixture.env();
+    let request = fixture.request(Command::Enroll, None);
+    let change = change_mode_elsewhere(&fixture, "migrate");
+    let refused: Result<(), CliError> = Session::with(&mut env, &request, |_, session| {
+        assert_eq!(session.follow_mode_binding(), Ok(()));
+        assert_eq!(session.refused_append(), CliError::WriteRefused);
+        change();
+        assert_eq!(session.refused_append(), CliError::StoreUnavailable);
+        assert_eq!(
+            session.follow_mode_binding(),
+            Err(CliError::StoreUnavailable)
+        );
+        assert_eq!(
+            subject::standing(session, fixture.subject).map(drop),
+            Err(CliError::RegistryRefused)
+        );
+        Err(CliError::RegistryRefused)
+    });
+    assert_eq!(refused, Err(CliError::StoreUnavailable));
     Ok(())
 }
