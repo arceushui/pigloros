@@ -30,17 +30,20 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> TestResult<Self> {
-        let directory = tempfile::tempdir()?;
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
-        let mut store = SqliteStore::open(&text(&directory.path().join("gateway.db")))?;
-        bind_test_store(&mut store, GatewayModeProfileIdV1::Local)?;
-        let timeline = store.create_timeline("fixture")?.id().to_string();
-        drop(store);
+        let directory = private_directory()?;
+        let timeline = bound_store(&text(&directory.path().join("gateway.db")))?;
         fs::write(directory.path().join("consent.toml"), POLICY)?;
         Ok(Self {
             directory,
             timeline,
         })
+    }
+
+    /// A new fixture after `prepare`, when there is one.
+    fn prepared(prepare: Option<Step>) -> TestResult<Self> {
+        let fixture = Self::new()?;
+        prepare.map_or(Ok(()), |step| step(&fixture))?;
+        Ok(fixture)
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -69,27 +72,10 @@ impl Fixture {
     /// Every table definition and row of the store's main database.
     fn rows(&self) -> TestResult<Vec<String>> {
         let connection = rusqlite::Connection::open(self.database())?;
-        let tables = connection
-            .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")?
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
         let mut snapshot = Vec::new();
-        for (table, sql) in tables {
-            let mut statement = connection.prepare(&format!("SELECT * FROM \"{table}\""))?;
-            let columns = statement.column_count();
-            let mut rows = statement
-                .query_map([], |row| {
-                    (0..columns)
-                        .map(|column| row.get::<_, rusqlite::types::Value>(column))
-                        .collect::<Result<Vec<_>, _>>()
-                })?
-                .map(|row| row.map(|values| format!("{table}: {values:?}")))
-                .collect::<Result<Vec<_>, _>>()?;
-            rows.sort_unstable();
+        for (table, sql) in tables(&connection)? {
             snapshot.push(sql);
-            snapshot.append(&mut rows);
+            snapshot.append(&mut table_rows(&connection, &table)?);
         }
         Ok(snapshot)
     }
@@ -122,19 +108,65 @@ impl Fixture {
     fn provision_fork_authority(&self) -> TestResult {
         let credentials = self.file("credentials");
         fs::create_dir(&credentials)?;
-        fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700))?;
-        // Provisioning takes the two key credentials, not the classifier profile.
-        for (name, bytes) in fork_fixtures::managed_credentials_for_test()?
-            .into_iter()
-            .take(2)
-        {
-            let path = credentials.join(name);
-            fs::write(&path, bytes)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
-        }
+        write_key_credentials(&credentials)?;
         provision_local_fork_admission_authority(&self.database(), &credentials)?;
         Ok(())
     }
+}
+
+fn private_directory() -> TestResult<tempfile::TempDir> {
+    let directory = tempfile::tempdir()?;
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+    Ok(directory)
+}
+
+/// Create a mode-bound store at `path` and return its one Timeline.
+fn bound_store(path: &str) -> TestResult<String> {
+    let mut store = SqliteStore::open(path)?;
+    bind_test_store(&mut store, GatewayModeProfileIdV1::Local)?;
+    Ok(store.create_timeline("fixture")?.id().to_string())
+}
+
+fn tables(connection: &rusqlite::Connection) -> TestResult<Vec<(String, String)>> {
+    let mut statement = connection
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
+    let tables = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(tables)
+}
+
+fn table_rows(connection: &rusqlite::Connection, table: &str) -> TestResult<Vec<String>> {
+    let mut statement = connection.prepare(&format!("SELECT * FROM \"{table}\""))?;
+    let columns = statement.column_count();
+    let mut rows = statement
+        .query_map([], |row| {
+            (0..columns)
+                .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                .collect::<Result<Vec<_>, _>>()
+        })?
+        .map(|row| row.map(|values| format!("{table}: {values:?}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.sort_unstable();
+    Ok(rows)
+}
+
+/// Write the two key credentials; provisioning takes no classifier profile.
+fn write_key_credentials(directory: &Path) -> TestResult {
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    for (name, bytes) in fork_fixtures::managed_credentials_for_test()?
+        .into_iter()
+        .take(2)
+    {
+        write_credential(&directory.join(name), &bytes)?;
+    }
+    Ok(())
+}
+
+fn write_credential(path: &Path, bytes: &[u8]) -> TestResult {
+    fs::write(path, bytes)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
+    Ok(())
 }
 
 fn owntracks(arguments: &[&str]) -> TestResult {
@@ -157,23 +189,21 @@ fn refused_once_installed(
     command: Step,
     refusal: &str,
 ) -> TestResult<Fixture> {
-    let prepared = || -> TestResult<Fixture> {
-        let fixture = Fixture::new()?;
-        prepare.map_or(Ok(()), |step| step(&fixture))?;
-        Ok(fixture)
-    };
-    let ordinary = prepared()?;
-    command(&ordinary)?;
-
-    let installed = prepared()?;
+    command(&Fixture::prepared(prepare)?)?;
+    let installed = Fixture::prepared(prepare)?;
     installed.install()?;
+    assert_refused_without_writing(&installed, command, refusal)?;
+    Ok(installed)
+}
+
+fn assert_refused_without_writing(installed: &Fixture, command: Step, refusal: &str) -> TestResult {
     let before = installed.rows()?;
-    let error = command(&installed)
+    let error = command(installed)
         .err()
         .ok_or("the installed store accepted the command")?;
     assert!(error.to_string().contains(refusal), "{error}");
     assert_eq!(installed.rows()?, before);
-    Ok(installed)
+    Ok(())
 }
 
 const ENROLLMENT_REFUSAL: &str = "OwnTracks enrollment state is unavailable";
