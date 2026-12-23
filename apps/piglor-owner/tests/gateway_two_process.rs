@@ -82,6 +82,9 @@ mod tests {
             let deadline = Instant::now() + BOUND;
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err("the Gateway peer sent no such line within the bound".into());
+                }
                 let line = self.lines.recv_timeout(left)?;
                 if line.starts_with(prefix) {
                     return Ok(line);

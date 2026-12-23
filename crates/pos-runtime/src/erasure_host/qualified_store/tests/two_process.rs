@@ -255,15 +255,26 @@ fn receipt_key() -> TestResult<(tempfile::TempDir, SubjectAppendMacKeyV1)> {
     Ok((state, mac_key))
 }
 
+/// One grant through a freshly unlocked keyring.
+fn write_first_grant(
+    (store, permit): (&mut QualifiedSqliteStoreV1, OwnerConsentPermitV1),
+    mac_key: &SubjectAppendMacKeyV1,
+    grantee: EntityId,
+) -> TestResult {
+    let mut keys = unlocked_keyring()?;
+    write_grant(
+        (store, permit),
+        (&mut keys, &mut Counters(0)),
+        mac_key,
+        grantee,
+    )?;
+    Ok(())
+}
+
 fn append_grant(directory: &Path, grantee: EntityId) -> TestResult {
     let (mut store, permit) = owner_store(directory)?;
     let (_state, mac_key) = receipt_key()?;
-    write_grant(
-        (&mut store, permit),
-        (&mut unlocked_keyring()?, &mut Counters(0)),
-        &mac_key,
-        grantee,
-    )?;
+    write_first_grant((&mut store, permit), &mac_key, grantee)?;
     store.close().map_err(refused)?;
     Ok(())
 }
@@ -350,6 +361,9 @@ impl Peer {
         let deadline = Instant::now() + BOUND;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("the second process sent no such line within the bound".into());
+            }
             let line = self.lines.recv_timeout(left)?;
             if line.starts_with(prefix) {
                 return Ok(line);
