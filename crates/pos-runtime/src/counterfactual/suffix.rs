@@ -66,8 +66,9 @@
 //! re-emitted.
 //!
 //! The first failed Tick stops the call. A Tick that fails to stage, is
-//! stale, or whose append the store rejects commits nothing, because its
-//! only write is the one atomic append, and it is reported as
+//! stale, or whose append the store rejects, other than for a stale mode
+//! binding (below), commits nothing, because its only write is the one
+//! atomic append, and it is reported as
 //! [`CounterfactualSuffixRunV1::failure`] with a `Failed` `CFR1` whose
 //! committed range ends at the last committed Tick, so the suffix stays
 //! explicitly incomplete. Calling again recovers the same committed state and
@@ -90,10 +91,13 @@
 //! calling again with a fresh session and resolver resumes the suffix. A failed
 //! read of the Fork's stored rows while a later Tick is staged is
 //! [`CounterfactualSuffixErrorV1::Store`], not a failure of that Tick's
-//! declaration. Those four errors may follow Ticks this call already
-//! committed, which stay committed and are recovered by the next call; every
-//! other [`CounterfactualSuffixErrorV1`] is detected before any Tick is
-//! staged and commits nothing.
+//! declaration. An append that finds the Gateway mode binding stale commits
+//! nothing and is [`CounterfactualSuffixErrorV1::Store`] with
+//! [`CounterfactualStoreErrorV1::ModeBindingStale`], without a `CFR1`, because
+//! a stale writer must not seal a result. Those errors may follow Ticks this
+//! call already committed, which stay committed and are recovered by the
+//! next call; every other [`CounterfactualSuffixErrorV1`] is detected before
+//! any Tick is staged and commits nothing.
 //!
 //! # Generation fencing and checkpoint records
 //!
@@ -384,7 +388,8 @@ impl CounterfactualSuffixFailureV1 {
 ///
 /// Every error except [`Self::TickOutcomeUnknown`],
 /// [`Self::CommittedHeadMismatch`], [`Self::ClassifiedProvenance`] and a
-/// [`Self::Store`] fault of a later Tick's staging reads is detected before
+/// [`Self::Store`] fault of a later Tick's staging reads or a stale mode
+/// binding on its append is detected before
 /// any Tick is staged and commits nothing; those may follow Ticks the call
 /// already committed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -422,7 +427,8 @@ pub enum CounterfactualSuffixErrorV1 {
     #[error("counterfactual suffix artifact could not be encoded")]
     ArtifactEncoding,
     /// The counterfactual store rejected or failed a read, including a read of
-    /// the Fork's stored rows while the carry is rebuilt or a Tick is staged.
+    /// the Fork's stored rows while the carry is rebuilt or a Tick is staged,
+    /// or a Tick append found the Gateway mode binding stale.
     #[error("counterfactual store operation failed")]
     Store(#[source] CounterfactualStoreErrorV1),
     /// A Tick append's outcome is unknown and the persisted basis no longer
@@ -626,8 +632,8 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     /// [`CounterfactualSuffixErrorV1::CommittedHeadMismatch`],
     /// [`CounterfactualSuffixErrorV1::ClassifiedProvenance`], and a
     /// [`CounterfactualSuffixErrorV1::Store`] fault while a later Tick is
-    /// staged, is detected before any Tick is staged and commits nothing;
-    /// after those four, call again to recover what committed. On a
+    /// staged or appended, is detected before any Tick is staged and commits
+    /// nothing; after those, call again to recover what committed. On a
     /// classified Fork, a `resolver`
     /// failure or a provenance rejection by the store is
     /// [`CounterfactualSuffixErrorV1::ClassifiedProvenance`]; a Generic Fork
@@ -982,7 +988,8 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     /// Returns `TickOutcomeUnknown` when the append's outcome is unknown and
     /// the persisted basis does not prove it uncommitted,
     /// `CommittedHeadMismatch` when the store reports a committed head other
-    /// than the checkpoint Event's `Seq`, and `ClassifiedProvenance` when the
+    /// than the checkpoint Event's `Seq`, `Store(ModeBindingStale)` when the
+    /// store's mode binding is stale, and `ClassifiedProvenance` when the
     /// resolver or the store rejects a classified append's provenance; none
     /// of them advances the progress.
     fn append_tick<M: TickSeamV1<S>>(
@@ -1036,8 +1043,9 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     }
 
     /// Map a failed append: an unknown outcome is resolved with
-    /// [`Self::unknown_tick_outcome`], a provenance rejection stops the call
-    /// without a `CFR1`, and any other error is a Tick that committed nothing.
+    /// [`Self::unknown_tick_outcome`], a provenance rejection or a stale mode
+    /// binding stops the call without a `CFR1`, and any other error is a Tick
+    /// that committed nothing.
     fn seam_failure(
         &self,
         fork: TimelineId,
@@ -1049,9 +1057,18 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             ClassifiedCounterfactualErrorV1::Provenance(provenance) => Err(
                 CounterfactualSuffixErrorV1::ClassifiedProvenance(provenance),
             ),
-            ClassifiedCounterfactualErrorV1::Store(_) => {
-                Ok(Some(CounterfactualSuffixFailureV1::AtomicCommitFailed))
+            ClassifiedCounterfactualErrorV1::Store(store) => Self::store_failure(store),
+        }
+    }
+
+    /// Stop the call on a stale mode binding; any other store error is a
+    /// Tick that committed nothing.
+    const fn store_failure(error: CounterfactualStoreErrorV1) -> TickStepV1 {
+        match error {
+            stale @ CounterfactualStoreErrorV1::ModeBindingStale => {
+                Err(CounterfactualSuffixErrorV1::Store(stale))
             }
+            _ => Ok(Some(CounterfactualSuffixFailureV1::AtomicCommitFailed)),
         }
     }
 
