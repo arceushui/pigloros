@@ -982,11 +982,9 @@ fn check_signers(
     let mut signer = *operator_key.as_bytes();
     let mut next = None;
     for (index, (policy, _)) in policies.iter().enumerate() {
-        if index > start {
-            signer = next.unwrap_or(signer);
-        }
-        next = policy.next_operator_public_key;
         if index >= start {
+            signer = next.unwrap_or(signer);
+            next = policy.next_operator_public_key;
             if !VerifyingKey::from_bytes(&signer)
                 .is_ok_and(|key| policy.has_operator_signature(&key))
             {

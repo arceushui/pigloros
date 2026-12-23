@@ -740,9 +740,32 @@ fn a_checkpoint_is_not_issued_before_its_predecessor() -> TestResult {
 
 #[test]
 fn the_issue_instant_is_the_trusted_second_in_utc() -> TestResult {
-    let trust = Trust::standard()?;
+    let until_2200 = "2200-01-01T00:00:00Z";
+    let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(SNAPSHOT)?;
+    snapshot.offline_valid_through = until_2200.to_owned();
+    let mut trust = Trust {
+        chain: Vec::new(),
+        snapshot: snapshot.to_canonical_cbor()?,
+        nodes: Vec::new(),
+    };
+    trust.push(|policy| policy.offline_valid_through = until_2200.to_owned())?;
     for (second, issued, until) in [
         (NOW, ISSUED, UNTIL),
+        // The first day of a 400-year cycle.
+        (951_868_800, "2000-03-01T00:00:00Z", "2000-03-02T00:00:00Z"),
+        // The first of May, with minutes and seconds that differ.
+        (
+            1_809_176_707,
+            "2027-05-01T13:05:07Z",
+            "2027-05-02T00:00:00Z",
+        ),
+        // The last day of a 400-year cycle, and a year after the next skipped leap day.
+        (951_782_400, "2000-02-29T00:00:00Z", "2000-03-01T00:00:00Z"),
+        (
+            4_139_078_400,
+            "2101-03-01T00:00:00Z",
+            "2101-03-02T00:00:00Z",
+        ),
         (
             1_835_481_599,
             "2028-02-29T23:59:59Z",
