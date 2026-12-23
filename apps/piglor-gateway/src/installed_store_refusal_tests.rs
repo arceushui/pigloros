@@ -3,6 +3,7 @@
 //! owner-store form: on an installed store each refuses before writing a row.
 
 use std::{
+    collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -11,7 +12,9 @@ use std::{
 use pos_core::{EntityId, EventStore};
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_local_erasure_loader::deployment_trust::RELEASE_TRUST_CREDENTIAL_NAME;
-use pos_local_erasure_loader::WORLD_BODIES_CREDENTIAL_NAME;
+use pos_local_erasure_loader::{
+    LocalErasureLoadErrorV1, LocalErasureOpenErrorV1, WORLD_BODIES_CREDENTIAL_NAME,
+};
 use pos_runtime::ErasureCoordinatorCompositionV1;
 use pos_store::{sqlite::SqliteStore, StoreConfig};
 
@@ -102,6 +105,21 @@ impl Fixture {
             snapshot.append(&mut table_rows(&connection, &table)?);
         }
         Ok(snapshot)
+    }
+
+    /// Every other file of the fixture: all but the main database, whose rows
+    /// are compared, and the credentials a command step writes itself.
+    fn other_files(&self) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
+        let database =
+            ["gateway.db", "gateway.db-wal", "gateway.db-shm"].map(|name| self.file(name));
+        let credentials = self.file("credentials");
+        let mut found = files(self.directory.path())?;
+        found.retain(|path, _| !database.contains(path) && !path.starts_with(&credentials));
+        Ok(found)
+    }
+
+    fn state(&self) -> TestResult<State> {
+        Ok((self.rows()?, self.other_files()?))
     }
 
     fn pair(&self) -> TestResult {
@@ -272,74 +290,140 @@ fn text(path: &Path) -> String {
 
 type Step = fn(&Fixture) -> TestResult;
 
-/// Show that `command` succeeds on an ordinary store after `prepare`, and on
-/// an installed one refuses with `refusal` and changes no row. Returns the
-/// installed fixture.
-fn refused_once_installed(
-    prepare: Option<Step>,
-    command: Step,
-    refusal: &str,
-) -> TestResult<Fixture> {
-    command(&Fixture::prepared(prepare)?)?;
-    let installed = Fixture::installed(prepare)?;
-    assert_refused_without_writing(&installed, command, refusal)?;
-    Ok(installed)
+/// A store's rows and the other files beside it.
+type State = (Vec<String>, BTreeMap<PathBuf, Vec<u8>>);
+
+/// What a command does to the rows of an ordinary store.
+#[derive(Clone, Copy, PartialEq)]
+enum Effect {
+    Writes,
+    Reads,
 }
 
-fn assert_refused_without_writing(installed: &Fixture, command: Step, refusal: &str) -> TestResult {
-    let before = installed.rows()?;
+/// Every file under `directory`, with its bytes.
+fn files(directory: &Path) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    for path in entries(directory)? {
+        collect(path, &mut found)?;
+    }
+    Ok(found)
+}
+
+fn entries(directory: &Path) -> TestResult<Vec<PathBuf>> {
+    let entries = fs::read_dir(directory)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(entries)
+}
+
+fn collect(path: PathBuf, found: &mut BTreeMap<PathBuf, Vec<u8>>) -> TestResult {
+    if path.is_dir() {
+        found.extend(files(&path)?);
+    } else {
+        let bytes = fs::read(&path)?;
+        found.insert(path, bytes);
+    }
+    Ok(())
+}
+
+/// Show that `command` succeeds on an ordinary store after `prepare` with its
+/// `effect`, and on an installed one refuses with `refusal` and changes no row
+/// and no file. Returns the installed fixture and its refusal.
+fn refused_once_installed(
+    prepare: Option<Step>,
+    (command, effect): (Step, Effect),
+    refusal: &str,
+) -> TestResult<(Fixture, Box<dyn std::error::Error>)> {
+    succeeds_on_an_ordinary_store(prepare, command, effect)?;
+    let installed = Fixture::installed(prepare)?;
+    let error = refused_without_writing(&installed, command)?;
+    assert!(error.to_string().contains(refusal), "{error}");
+    Ok((installed, error))
+}
+
+fn succeeds_on_an_ordinary_store(
+    prepare: Option<Step>,
+    command: Step,
+    effect: Effect,
+) -> TestResult {
+    let ordinary = Fixture::prepared(prepare)?;
+    let before = ordinary.rows()?;
+    command(&ordinary)?;
+    assert_eq!(ordinary.rows()? != before, effect == Effect::Writes);
+    Ok(())
+}
+
+fn refused_without_writing(
+    installed: &Fixture,
+    command: Step,
+) -> TestResult<Box<dyn std::error::Error>> {
+    let before = installed.state()?;
     let error = command(installed)
         .err()
         .ok_or("the installed store accepted the command")?;
-    assert!(error.to_string().contains(refusal), "{error}");
-    assert_eq!(installed.rows()?, before);
-    Ok(())
+    assert_eq!(installed.state()?, before);
+    Ok(error)
 }
 
 const ENROLLMENT_REFUSAL: &str = "OwnTracks enrollment state is unavailable";
 
 #[test]
 fn owntracks_pair_refuses_an_installed_store_before_writing() -> TestResult {
-    let installed = refused_once_installed(None, Fixture::pair, ENROLLMENT_REFUSAL)?;
+    let pair = (Fixture::pair as Step, Effect::Writes);
+    let (installed, _) = refused_once_installed(None, pair, ENROLLMENT_REFUSAL)?;
     assert!(!installed.file("owner.key").exists());
     Ok(())
 }
 
 #[test]
 fn owntracks_status_refuses_an_installed_store_without_writing() -> TestResult {
-    refused_once_installed(Some(Fixture::pair), Fixture::status, ENROLLMENT_REFUSAL)?;
+    let status = (Fixture::status as Step, Effect::Reads);
+    refused_once_installed(Some(Fixture::pair), status, ENROLLMENT_REFUSAL)?;
     Ok(())
 }
 
 #[test]
 fn owntracks_rotate_refuses_an_installed_store_before_writing() -> TestResult {
-    refused_once_installed(Some(Fixture::pair), Fixture::rotate, ENROLLMENT_REFUSAL)?;
+    let rotate = (Fixture::rotate as Step, Effect::Writes);
+    refused_once_installed(Some(Fixture::pair), rotate, ENROLLMENT_REFUSAL)?;
     Ok(())
 }
 
 #[test]
 fn owntracks_revoke_refuses_an_installed_store_before_writing() -> TestResult {
-    refused_once_installed(Some(Fixture::pair), Fixture::revoke, ENROLLMENT_REFUSAL)?;
+    let revoke = (Fixture::revoke as Step, Effect::Writes);
+    refused_once_installed(Some(Fixture::pair), revoke, ENROLLMENT_REFUSAL)?;
     Ok(())
 }
 
 #[test]
 fn local_fork_provisioning_refuses_an_installed_store_before_writing() -> TestResult {
-    refused_once_installed(
-        None,
-        Fixture::provision_fork_authority,
-        "protected namespace",
-    )?;
+    let provision = (Fixture::provision_fork_authority as Step, Effect::Writes);
+    refused_once_installed(None, provision, "protected namespace")?;
     Ok(())
 }
 
+/// The command's error keeps no cause of a failed store open, so the typed
+/// variant is pinned and the open's own refusal is shown beside it.
 #[test]
 fn world_bodies_provisioning_refuses_an_installed_store_before_writing() -> TestResult {
-    refused_once_installed(
-        None,
-        Fixture::provision_world_bodies,
-        "the local erasure store cannot be read",
-    )?;
+    let provision = (Fixture::provision_world_bodies as Step, Effect::Writes);
+    let (installed, error) =
+        refused_once_installed(None, provision, "the local erasure store cannot be read")?;
+    let refusal = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+        .and_then(|inner| inner.downcast_ref::<LocalErasureOpenErrorV1>());
+    assert_eq!(
+        refusal,
+        Some(&LocalErasureOpenErrorV1::Load(
+            LocalErasureLoadErrorV1::StoreUnavailable
+        ))
+    );
+    let open = SqliteStore::open(&installed.database())
+        .err()
+        .ok_or("the installed store opened")?;
+    assert!(open.to_string().contains("protected namespace"), "{open}");
     Ok(())
 }
 
@@ -347,25 +431,24 @@ const ADMISSIONS_REFUSAL: &str = "erasure admissions record is unavailable";
 
 #[test]
 fn erasure_admissions_close_refuses_an_installed_store_before_writing() -> TestResult {
-    refused_once_installed(None, Fixture::close_admissions, ADMISSIONS_REFUSAL)?;
+    let close = (Fixture::close_admissions as Step, Effect::Writes);
+    refused_once_installed(None, close, ADMISSIONS_REFUSAL)?;
     Ok(())
 }
 
 #[test]
 fn erasure_admissions_open_refuses_an_installed_store_before_writing() -> TestResult {
-    refused_once_installed(
-        Some(Fixture::close_admissions),
-        Fixture::open_admissions,
-        ADMISSIONS_REFUSAL,
-    )?;
+    let open = (Fixture::open_admissions as Step, Effect::Writes);
+    refused_once_installed(Some(Fixture::close_admissions), open, ADMISSIONS_REFUSAL)?;
     Ok(())
 }
 
 #[test]
 fn local_erasure_provisioning_refuses_an_installed_store_before_writing() -> TestResult {
-    let installed = refused_once_installed(
+    let provision = (Fixture::provision_local_erasure as Step, Effect::Writes);
+    let (installed, _) = refused_once_installed(
         Some(Fixture::record_principal),
-        Fixture::provision_local_erasure,
+        provision,
         "protected namespace",
     )?;
     assert!(!installed.file("bundle.elb1").exists());
