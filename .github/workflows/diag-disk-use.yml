@@ -1,0 +1,70 @@
+# Diagnostics only: lowest free disk space of the full test, coverage and ASan builds.
+name: diag-disk-use
+
+on:
+  push:
+    branches: [diag/disk-use]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diag-disk-use
+  cancel-in-progress: true
+
+jobs:
+  peak:
+    name: peak (${{ matrix.build }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [test, coverage, asan]
+    env:
+      BUILD: ${{ matrix.build }}
+      RUSTUP_TOOLCHAIN: ${{ matrix.build == 'asan' && 'nightly-2026-07-01' || '1.97.1' }}
+      RUSTC_BOOTSTRAP: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          components: rust-src, llvm-tools-preview
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.146
+          fallback: none
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-llvm-cov
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.build == 'test' && 'test-nextest' || matrix.build == 'coverage' && 'coverage' || 'asan-nightly-2026-07-01' }}
+          save-if: false
+      - name: Record the lowest free space of one build
+        run: |
+          set -euo pipefail
+          free() { df --output=avail -BM / | tail -n 1 | tr -dc 0-9; }
+          start="$(free)"
+          ( low="$start"; while sleep 3; do now="$(free)"; if (( now < low )); then low="$now"; echo "$low" >"$RUNNER_TEMP/low"; fi; done ) &
+          sampler=$!
+          status=0
+          case "$BUILD" in
+            test)
+              cargo nextest run --workspace --all-features --locked --run-ignored all --no-fail-fast >"$RUNNER_TEMP/log" 2>&1 || status=$? ;;
+            coverage)
+              cargo llvm-cov nextest --workspace --all-features --locked --json --output-path "$RUNNER_TEMP/coverage.json" --run-ignored all --no-fail-fast >"$RUNNER_TEMP/log" 2>&1 || status=$? ;;
+            asan)
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$GITHUB_WORKSPACE/scripts/asan/serial-link.sh"
+              RUSTFLAGS="-Z sanitizer=address" cargo nextest archive --workspace --all-features --locked -Z build-std --target x86_64-unknown-linux-gnu --tests --archive-file "$RUNNER_TEMP/asan.tar.zst" >"$RUNNER_TEMP/log" 2>&1 || status=$?
+              echo "RESULT asan archive MiB $(du -m "$RUNNER_TEMP/asan.tar.zst" | cut -f1) unpacked MiB $(zstd -dc "$RUNNER_TEMP/asan.tar.zst" | wc -c | awk '{print int($1/1048576)}')" ;;
+          esac
+          kill "$sampler"
+          echo "RESULT $BUILD exit $status start_free_mib=$start lowest_free_mib=$(cat "$RUNNER_TEMP/low")"
+          grep -E 'Summary|^error' "$RUNNER_TEMP/log" | head -n 5
