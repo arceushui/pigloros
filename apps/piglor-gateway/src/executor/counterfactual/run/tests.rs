@@ -1402,6 +1402,10 @@ fn failed_suffix_ticks_map_to_their_dispositions() {
             terminal(FailureCodeV1::InputDeleted),
         ),
         (
+            Tick::InvalidationConflict(InvalidationConflictV1::DependencyGraphDigest),
+            incomplete,
+        ),
+        (
             Tick::DependencyGraphIncomplete(edge_gap()),
             terminal(FailureCodeV1::DependencyGraphIncomplete),
         ),
