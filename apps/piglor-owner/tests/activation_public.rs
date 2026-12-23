@@ -395,3 +395,28 @@ fn a_destruction_that_cannot_resume_is_refused_before_any_ceremony() -> TestResu
     assert_eq!(startup_work(&fixture)?, (0, 1));
     Ok(())
 }
+
+fn staging_rows(fixture: &Installed) -> TestResult<i64> {
+    Ok(rusqlite::Connection::open(fixture.store_path())?.query_row(
+        "SELECT count(*) FROM subject_key_staging",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+#[test]
+fn an_unreadable_registry_at_the_resume_is_refused_before_any_ceremony() -> TestResult {
+    let fixture = Installed::uninstalled()?;
+    fixture.leave_startup_work()?;
+    fixture.install()?;
+    // Recovery reads a valid registry; dropping its staging record breaks it.
+    alter_store(
+        &fixture,
+        "CREATE TRIGGER corrupt_registry_after_staging AFTER DELETE ON subject_key_staging \
+         BEGIN UPDATE key_registry SET state_cbor = X'01' WHERE singleton = 1; END",
+    )?;
+    assert_eq!(staging_rows(&fixture)?, 1);
+    refuses(&fixture, attended(&fixture), CliError::InterfaceUnavailable);
+    assert_eq!(staging_rows(&fixture)?, 0);
+    Ok(())
+}
