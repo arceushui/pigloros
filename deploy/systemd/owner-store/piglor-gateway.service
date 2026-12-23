@@ -1,0 +1,23 @@
+[Unit]
+Description=Piglor Gateway over the installed owner store
+After=network.target piglor-gateway-owner-store-install.service
+
+[Service]
+Type=exec
+User=<operator>
+Group=<operator group>
+UMask=0077
+StateDirectory=pigloros-owner-store
+StateDirectoryMode=0700
+LoadCredentialEncrypted=pigloros.gateway-revocation-signer:/etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros-owner-store/gateway.db --owner-store
+NoNewPrivileges=yes
+PrivateMounts=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pigloros-owner-store
+
+[Install]
+WantedBy=multi-user.target

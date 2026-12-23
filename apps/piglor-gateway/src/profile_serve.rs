@@ -128,13 +128,12 @@ struct PreparedHostV1 {
     startup: ProfileStartupInputsV1,
 }
 
-/// The directory and file name of the store's main file.
-fn split_store_path(sqlite_path: &str) -> Result<(&Path, &str), ProfileServeErrorV1> {
+/// The absolute directory and the file name of the store's main file.
+pub(crate) fn split_store_path(sqlite_path: &str) -> Option<(&Path, &str)> {
     sqlite_path
         .rsplit_once('/')
         .filter(|(directory, main)| !main.is_empty() && Path::new(directory).is_absolute())
         .map(|(directory, main)| (Path::new(directory), main))
-        .ok_or(ProfileServeErrorV1::StorePath)
 }
 
 /// The host view of a lease holder's store and its lease generation. A
@@ -259,7 +258,8 @@ fn prepare_host(inputs: ProfileServeInputsV1<'_>) -> Result<PreparedHostV1, Prof
         &[GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME],
         rustix::process::geteuid().as_raw(),
     )?;
-    let (directory, main) = split_store_path(inputs.sqlite_path)?;
+    let (directory, main) =
+        split_store_path(inputs.sqlite_path).ok_or(ProfileServeErrorV1::StorePath)?;
     let (view, generation) = open_view(directory, main)?;
     let (view, signer) = signer_or_close(view, &credentials)?;
     let (host, mode, authorization) = recovered_host(view, inputs)?;
