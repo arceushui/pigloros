@@ -166,6 +166,34 @@ async fn a_revocation_on_a_frozen_timeline_reports_the_freeze() -> TestResult {
 }
 
 #[tokio::test]
+async fn an_unshared_revocation_of_a_fenced_grant_is_already_recorded() -> TestResult {
+    let frozen = frozen_gateway(FROZEN_ROW)?;
+    let grantee = EntityId::new();
+    let held = policy(frozen.subject, grantee, 1);
+    let _token = frozen.gateway.record_grant_for_test(frozen.timeline, &held);
+    frozen
+        .gateway
+        .restore_consent_history_locked(frozen.timeline)
+        .await?;
+    let revocation = ConsentRevokedV1 {
+        subject_id: frozen.subject,
+        grantee_id: grantee,
+        grant_seq: 1,
+        fence_seq: 2,
+    };
+    let refused = frozen
+        .gateway
+        .issue_consent_revocation(&frozen.timeline.to_string(), revocation)
+        .await;
+    assert!(matches!(
+        refused,
+        Err(GatewayError::ConsentRevocationAlreadyRecorded)
+    ));
+    drop(frozen);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_grant_held_in_memory_is_fenced_when_its_timeline_is_found_frozen() -> TestResult {
     let frozen = frozen_gateway(FROZEN_ROW)?;
     let held = policy(frozen.subject, EntityId::new(), 1);

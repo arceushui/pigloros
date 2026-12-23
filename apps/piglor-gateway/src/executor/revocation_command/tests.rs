@@ -36,6 +36,7 @@ fn panics() -> Result<Vec<Event>, CoreError> {
 struct FaultStore {
     inner: MemoryStore,
     fault: Fault,
+    frozen_head: bool,
 }
 
 impl EventStore for FaultStore {
@@ -94,6 +95,9 @@ impl EventStore for FaultStore {
     }
 
     fn logical_head(&self, timeline: TimelineId) -> Result<Seq, CoreError> {
+        if self.frozen_head {
+            return Err(CoreError::ErasureAccessFrozen);
+        }
         self.inner.logical_head(timeline)
     }
 }
@@ -130,9 +134,14 @@ struct Rig {
 }
 
 fn rig(fault: Fault) -> Result<Rig, String> {
+    rig_over(fault, false)
+}
+
+fn rig_over(fault: Fault, frozen_head: bool) -> Result<Rig, String> {
     let mut store = FaultStore {
         inner: MemoryStore::new(),
         fault,
+        frozen_head,
     };
     store
         .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
@@ -269,6 +278,19 @@ fn a_refusal_before_any_write_keeps_the_authority_serving_and_releases_the_fence
     assert_eq!(rig.authority.state(), ConsentAuthorityStateV1::Serving);
     assert!(rig.is_valid());
     assert_eq!(rig.head()?, 0);
+    Ok(())
+}
+
+#[test]
+fn an_unshared_authority_stops_at_a_frozen_head_read() -> TestResult {
+    let mut rig = rig_over(None, true)?;
+    let result = rig.run(1)?;
+    assert!(matches!(
+        result,
+        Err(StoreExecutorError::Store(CoreError::ErasureAccessFrozen))
+    ));
+    assert_eq!(rig.authority.state(), ConsentAuthorityStateV1::Serving);
+    assert!(rig.is_valid());
     Ok(())
 }
 
