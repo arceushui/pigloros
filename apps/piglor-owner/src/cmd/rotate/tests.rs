@@ -1,3 +1,6 @@
+#![cfg(any(test, feature = "test-support"))]
+#![cfg(test)]
+
 use std::fs;
 
 use pos_core::{
