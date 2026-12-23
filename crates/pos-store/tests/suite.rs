@@ -93,6 +93,7 @@ mod recipient_export_publication_faults_public;
 mod recipient_export_publication_public;
 mod recipient_export_withdrawal_public;
 mod recipient_key_owner_public;
+mod second_writer_public;
 mod sqlite_native_build_public;
 #[cfg(feature = "test-support")]
 mod subject_data_consumer_public;
