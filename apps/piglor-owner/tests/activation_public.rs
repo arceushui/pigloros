@@ -384,12 +384,14 @@ fn the_last_startup_steps_refuse_in_order_and_then_admit() -> TestResult {
 fn a_destruction_that_cannot_resume_is_refused_before_any_ceremony() -> TestResult {
     let fixture = Installed::uninstalled()?;
     fixture.pend_under_own_authorization(fixture.subject)?;
+    fixture.leave_startup_work()?;
     fixture.install()?;
     refuses(
         &fixture,
         attended(&fixture),
         CliError::DestructionRetryLater,
     );
+    // The start resumed the unrelated destruction and left this one pending.
     assert_eq!(startup_work(&fixture)?, (0, 1));
     Ok(())
 }

@@ -642,7 +642,7 @@ impl Installed {
             KeyRoleV1::SubjectDataEncryption,
             1,
         );
-        let digest = Hash::from_bytes([7; 32]);
+        let digest = Hash::from_bytes([11; 32]);
         let request =
             KeyDestructionRequestV1::new(identity, digest, authorization(&identity, false));
         let staged = subject_owner_id(EntityId::new())?;
