@@ -27,7 +27,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKFLOW = ".github/workflows/qemu-closure-evidence.yml"
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 UPLOAD = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
-# Only the steps that read or write the kernel cache release get a token.
+# Only the steps that read or write the kernel cache releases get a token.
 RELEASE_ENV = {"GH_TOKEN": "${{ github.token }}", "GH_REPO": "${{ github.repository }}"}
 KERNEL_CACHE_DIR = '"${RUNNER_TEMP}/qemu-kernel-cache"'
 EVIDENCE = '"${RUNNER_TEMP}/qemu-closure-evidence"'
@@ -44,19 +44,19 @@ PRODUCER_SHA256 = {
     "scripts/check_owner_runtime_custody_policy.py": "944afcaf83ff40b05c867c1ef59aeae124824b1e2cc3ca605f901cbf0f1a1563",
     "scripts/install-pinned-nix.sh": "f8935b411c586d0fdebf1c24aca650459bd166593ab3025ed0df05e4e2012a72",
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
-    "scripts/qemu-kernel-cache.sh": "9fabec0f9d07827bdf60ae6ea2ca245c24637929590c2256fb14a264aef78eb9",
+    "scripts/qemu-kernel-cache.sh": "b68d5f15083e4c270c14fdc7753d136265531ae353bd7616db5d74b63301a151",
     "scripts/qemu-closure-evidence.sh": "a4f61eeeb0ebd9587c986440966695c681217743b41098e3024c1e16fbabca6d",
     "scripts/provider_conformance_report.py": "6a5854b39c984667dfa4c449d85d5ca7c1c1537c2e550a81273d4e03e3c47dec",
     "scripts/provider_records.py": "e3b6366d46054a63d817b64b3139fffc4fbca131d0e62e50dec2ae3795871296",
     "scripts/generate_pmf1_golden_vectors.py": "9db51b0b079ee38715ea536dc589cd55cd06254e997c419321529c98f77ecf3e",
     "scripts/check_provider_conformance.py": "2fce695ef7c992a59aa13bd3c6595015c9b29d1c8a910e4991091efc9b5680a5",
     "crates/pos-conformance/tests/vectors/provider-cases-v1.json": "954d3e30e87faba855862b2553551b212de04c9fa8e37f568ad883c77a08c5fb",
-    "scripts/check_qemu_closure_evidence.py": "c65614105e7ead9943475c0a1ba67987b507308862ef970617514171b02645d3",
+    "scripts/check_qemu_closure_evidence.py": "d50b1ea5710e12b1e0ae51f41172fae18f683ef49a6bdc4b6c3582fcab737340",
     "deploy/nixos/flake.nix": "4604af398e730e5390b9f5ba1f21a3f8463794bca22b7b41d7896efe8ff8903e",
     "deploy/nixos/flake.lock": "a60c3aa0dd11024e8e1beedfb9ff6ddd8198ff93fbb58be15da7d604c32ecc68",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
     "deploy/nixos/qemu-evidence/guest.nix": "403e1d3e16680afd235ffa0417a21472d4d5e2bfaf84995e299daec1d8e513b0",
-    "deploy/nixos/qemu-evidence/collect-evidence.sh": "eda390bdb267fa2629e07760884ea34c35ec486ca7d7b99c69edeb853c9cea56",
+    "deploy/nixos/qemu-evidence/collect-evidence.sh": "3ba78b461f2781a963c78900b6f6330a44a73fef0be40b7b5e19ec9f78b68637",
     "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",
     "deploy/nixos/dev-trust/root-hash-dev-test.crt": "418702f8e3af31e90ec317776153beeeda4be61e489366379cab3a4a76455896",
     "deploy/nixos/dev-trust/root-hash-dev-test.key": "ca6cdbcf2f58cc20de6e45e63e387be37fc9d46e21d0e6e1212e6c9a0cd0dcd8",

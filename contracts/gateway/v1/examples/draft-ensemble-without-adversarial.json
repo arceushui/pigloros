@@ -16,7 +16,7 @@
       },
       "horizon_ticks": 120,
       "profile_id": "deterministic-local-v1",
-      "forks": [
+      "conditions": [
         {
           "label": "Ordinary alternative",
           "condition": "ordinary",
@@ -45,19 +45,20 @@
             }
           ]
         }
-      ]
+      ],
+      "measures": []
     }
   },
-  "request_valid": false,
+  "request_valid": true,
   "response": {
-    "status": 400,
+    "status": 422,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:invalid-request",
-      "title": "Invalid request",
-      "status": 400,
+      "type": "urn:pigloros:gateway:v1:problem:admission-rejected",
+      "title": "Admission rejected",
+      "status": 422,
       "detail": "an adversarial condition is required",
       "instance": "/v1/decision-previews/{preview_id}/ensembles",
-      "code": "invalid-request",
+      "code": "admission-rejected",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
       "retryable": false
     }

@@ -2,9 +2,14 @@ use std::fs;
 use std::path::PathBuf;
 
 use pos_core::{
-    CanonicalBytes, EventDraft, EventStore, KeyIdentityV1, KeyRoleV1, Kind, OwnerIdV1, Timeline,
+    CanonicalBytes, Event, EventDraft, EventStore, Hash, KeyIdentityV1, KeyRegistryStateV1,
+    KeyRoleV1, Kind, OwnerIdV1, SeqRange, Timeline, TimelineEventEnvelopeV1,
+    TimelineEventVerificationV1,
 };
-use pos_crypto::subject_data::SUBJECT_DATA_EVENT_TYPE;
+use pos_crypto::key_roles::{
+    sign_timeline_event_for_registered_role, verify_committed_timeline_event_v1, SigningKeyMaterial,
+};
+use pos_crypto::subject_data::{SubjectDataV1, SUBJECT_DATA_EVENT_TYPE};
 use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_store::sqlite::owner_key_destruction_support::record_key_destruction;
@@ -336,5 +341,117 @@ fn a_value_under_a_destroyed_epoch_is_refused_before_any_ceremony() -> TestResul
 fn a_destruction_of_an_unregistered_epoch_is_refused() -> TestResult {
     let fixture = seeded()?;
     assert!(record_destruction(&fixture, 9, false).is_err());
+    Ok(())
+}
+
+/// `payload` with only the epoch of its clear header changed.
+fn with_header_epoch(payload: &[u8], from: u8, to: u8) -> TestResult<Vec<u8>> {
+    (0..payload.len())
+        .filter(|index| payload[*index] == from)
+        .map(|index| {
+            let mut candidate = payload.to_vec();
+            candidate[index] = to;
+            candidate
+        })
+        .find(|candidate| {
+            SubjectDataV1::from_bytes(candidate)
+                .is_ok_and(|data| data.ciphertext().epoch() == u64::from(to))
+        })
+        .ok_or_else(|| "no header epoch".into())
+}
+
+fn owner_signing(fixture: &Installed) -> Result<SigningKeyMaterial, CliError> {
+    Session::with(&mut fixture.env(), &request(fixture), |_, session| {
+        subject::signer(session, fixture.subject).map(|signer| signer.signing)
+    })
+}
+
+/// An ordinary handle on a copy of the store, which the installed namespace
+/// does not protect, with the directory that holds it.
+fn copied_store(fixture: &Installed) -> TestResult<(SqliteStore, tempfile::TempDir)> {
+    let directory = tempfile::tempdir()?;
+    let source = fixture.store_path();
+    let name = source.file_name().ok_or("name")?.to_string_lossy();
+    [name.to_string(), format!("{name}-wal")]
+        .iter()
+        .map(|file| (source.with_file_name(file), directory.path().join(file)))
+        .filter(|(from, _)| from.exists())
+        .try_for_each(|(from, to)| fs::copy(from, to).map(drop))?;
+    open_attached(&directory.path().join(name.as_ref())).map(|store| (store, directory))
+}
+
+fn value_event(store: &SqliteStore, subject: EntityId) -> TestResult<Event> {
+    let timeline = owned_timeline(store, subject)?;
+    store
+        .read(timeline, SeqRange::all())?
+        .into_iter()
+        .find(|event| event.event_type == Kind::new(SUBJECT_DATA_EVENT_TYPE))
+        .ok_or_else(|| "no value".into())
+}
+
+/// The one stored value and the registry that verifies it.
+fn stored_value(fixture: &Installed) -> TestResult<(Event, KeyRegistryStateV1)> {
+    let (store, _copy) = copied_store(fixture)?;
+    let event = value_event(&store, fixture.subject)?;
+    let registry = store.load_key_registry()?.ok_or("registry")?;
+    Ok((event, registry))
+}
+
+/// Put `payload` in the Event, sign it as `signing` and check it verifies.
+fn sign_again(
+    event: &mut Event,
+    registry: &mut KeyRegistryStateV1,
+    signing: &SigningKeyMaterial,
+    payload: Vec<u8>,
+) -> TestResult {
+    event.payload_hash = Hash::from_bytes(*blake3::hash(&payload).as_bytes());
+    event.payload = CanonicalBytes::from_vec(payload);
+    let envelope = TimelineEventEnvelopeV1::from_committed_event(event)?;
+    let signature =
+        sign_timeline_event_for_registered_role(registry, signing, &envelope, &event.payload)?;
+    event.signature = Some(signature);
+    let anchor = (envelope.identity(), signing.public_verification_key());
+    assert_eq!(
+        verify_committed_timeline_event_v1(event, Some(registry), Some(anchor)),
+        TimelineEventVerificationV1::Verified
+    );
+    Ok(())
+}
+
+fn overwrite_value(fixture: &Installed, event: &Event) -> TestResult {
+    let signature = event.signature.ok_or("signature")?;
+    rusqlite::Connection::open(fixture.store_path())?.execute(
+        "UPDATE events SET payload = ?1, payload_hash = ?2, signature = ?3 WHERE event_type = ?4",
+        rusqlite::params![
+            event.payload.as_slice(),
+            event.payload_hash.as_bytes().as_slice(),
+            signature.as_bytes().as_slice(),
+            SUBJECT_DATA_EVENT_TYPE
+        ],
+    )?;
+    Ok(())
+}
+
+/// Set the header epoch of the one stored value and sign its Event again, so
+/// that the Event still verifies.
+fn resign_with_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult {
+    let signing = owner_signing(fixture)?;
+    let (mut event, mut registry) = stored_value(fixture)?;
+    let payload = with_header_epoch(event.payload.as_slice(), from, to)?;
+    sign_again(&mut event, &mut registry, &signing, payload)?;
+    overwrite_value(fixture, &event)
+}
+
+#[test]
+fn a_header_epoch_that_is_not_the_values_key_is_refused_by_the_read() -> TestResult {
+    let (fixture, _) = rotated()?;
+    resign_with_header_epoch(&fixture, 1, 1)?;
+    touches(&fixture)?;
+    resign_with_header_epoch(&fixture, 1, 2)?;
+    let before = requests(&fixture);
+    let mut env = fixture.env();
+    let asked = request(&fixture);
+    assert_refused(&mut env, &fixture, &asked, CliError::ReadRefused);
+    assert!(requests(&fixture) > before);
     Ok(())
 }
