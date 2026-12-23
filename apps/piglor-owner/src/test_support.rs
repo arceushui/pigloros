@@ -469,6 +469,18 @@ impl Installed {
         self.write_state_leaf()
     }
 
+    /// A store bound to no execution mode, without the namespace installation.
+    ///
+    /// # Errors
+    /// Returns the failure of creating the directories or the store.
+    pub fn unbound_uninstalled() -> TestResult<Self> {
+        let fixture = Self::empty()?;
+        drop(open_new(&fixture.store_path(), false)?);
+        fs::set_permissions(fixture.store_path(), Permissions::from_mode(0o600))?;
+        fixture.write_state_leaf()?;
+        Ok(fixture)
+    }
+
     /// The same store without the namespace installation the Gateway performs.
     ///
     /// # Errors
