@@ -85,7 +85,7 @@ fn signer_registration(identity: KeyIdentityV1, key: &SigningKeyMaterial) -> Key
 
 fn registry() -> TestResult<KeyRegistryStateV1> {
     let mut registry = KeyRegistryStateV1::new();
-    registry.register_key(signer_registration(owner_identity(), &owner_signing()))?;
+    registry.register_owner_process_key(signer_registration(owner_identity(), &owner_signing()))?;
     registry.register_key(signer_registration(
         gateway_identity(),
         &signing("race-gateway-signer"),
