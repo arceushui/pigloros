@@ -35,6 +35,15 @@ fn a_timing_line_names_the_step_its_duration_and_how_it_ended() {
 }
 
 #[test]
+fn an_error_of_several_lines_is_told_on_one() {
+    let outcome = Err(Refused(io::Error::other("timed\r\nout")));
+    assert_eq!(
+        line(&outcome),
+        "pos-sandboxd: timing: step took 5001 ms: probe refused: timed  out\n"
+    );
+}
+
+#[test]
 fn a_timed_step_keeps_its_outcome() {
     assert!(matches!(timed("step", || Ok::<_, Refused>(1)), Ok(1)));
     assert!(timed("step", || Err::<(), _>(refused())).is_err());

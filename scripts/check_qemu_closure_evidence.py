@@ -309,7 +309,7 @@ RUNTIME_UNIT_PROPERTIES = {
 RUNTIME_ENDPOINTS = ("provider-execute.sock", "provider-control.sock")
 ENDPOINT_MODE, DIRECTORY_MODE = "600", "700"
 STOP_FAILURES = ("Failed with result", "SIGKILL", "timed out", "Killing process")
-# The runtime's own timing diagnostics quote errors, such as a tolerated connect timeout.
+# The runtime's own timing diagnostics, one line each, quote errors such as a tolerated connect timeout.
 TIMING_LINE = re.compile(r"^\[[^\]]+\] \S+ \S+: pos-sandboxd: timing: .*$", re.M)
 LOOPBACK_ADDRESSES = {("lo", "inet", "127.0.0.1/8"), ("lo", "inet6", "::1/128")}
 # The modules guest.nix loads, and the fallback device each creates in a new
@@ -1555,7 +1555,7 @@ def reconciliation_failure(evidence: Evidence, base: str) -> str:
     """The runtime's last failed-reconciliation line, quoted, or nothing."""
     lines = [line for line in evidence.text(f"{base}/runtime-log").splitlines()
              if "restart reconciliation failed" in line]
-    return f"; runtime log: {lines[-1][-400:]!r}" if lines else ""
+    return f"; runtime log: {lines[-1][:400]!r}" if lines else ""
 
 
 def check_execute(evidence: Evidence, base: str, name: str) -> dict:

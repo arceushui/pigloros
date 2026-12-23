@@ -2204,6 +2204,10 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(checker.EvidenceError, "did not execute") as caught:
             self.verdict(change=lambda files: refuse(files, ""))
         self.assertNotIn("runtime log", str(caught.exception))
+        # A long cause chain is cut at its end, keeping the error itself.
+        with self.assertRaisesRegex(checker.EvidenceError, f"runtime log: '{line}: a") as caught:
+            self.verdict(change=lambda files: refuse(files, f"{line}: {'a' * 500}: last\n"))
+        self.assertNotIn("last", str(caught.exception))
 
     def test_a_timing_line_is_not_a_stop_failure(self):
         path = "guest/daemon/start/runtime-log"

@@ -1,12 +1,26 @@
 //! One line on standard error per timed step of restart reconciliation, so
 //! that a slow or failed one can be diagnosed from the runtime's log.
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::error::Error;
 use std::future::Future;
 use std::io::Write;
 use std::time::Duration;
 
 use tokio::time::Instant;
+
+#[cfg(test)]
+thread_local! {
+    static STEPS: RefCell<Vec<(&'static str, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The steps this thread has timed since the last call: each one's name, and
+/// whether it ended well.
+#[cfg(test)]
+pub(crate) fn take_steps() -> Vec<(&'static str, bool)> {
+    STEPS.take()
+}
 
 /// `error` and each of its causes, joined with `": "`.
 pub(crate) fn with_causes(error: &impl Error) -> String {
@@ -15,25 +29,38 @@ pub(crate) fn with_causes(error: &impl Error) -> String {
 }
 
 /// Run `work`, and report how long it took and how it ended.
-pub(crate) fn timed<T, E: Error>(what: &str, work: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+pub(crate) fn timed<T, E: Error>(
+    what: &'static str,
+    work: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     let started = Instant::now();
     let outcome = work();
-    report(&mut std::io::stderr(), what, started.elapsed(), &outcome);
+    emit(what, started.elapsed(), &outcome);
     outcome
 }
 
 /// [`timed`] for a future. A future dropped before it ends reports nothing.
 pub(crate) async fn timed_async<T, E: Error>(
-    what: &str,
+    what: &'static str,
     work: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
     let started = Instant::now();
     let outcome = work.await;
-    report(&mut std::io::stderr(), what, started.elapsed(), &outcome);
+    emit(what, started.elapsed(), &outcome);
     outcome
 }
 
-/// Write the timing line of one step to `sink`.
+/// Report one step on standard error. Tests also record it, since what is
+/// written there cannot be read back.
+fn emit<T, E: Error>(what: &'static str, elapsed: Duration, outcome: &Result<T, E>) {
+    #[cfg(test)]
+    STEPS.with_borrow_mut(|steps| steps.push((what, outcome.is_ok())));
+    report(&mut std::io::stderr(), what, elapsed, outcome);
+}
+
+/// Write the timing line of one step to `sink`. It is always a single line:
+/// the journal would otherwise hold the rest of an error as entries of their
+/// own, which do not say that they are timing diagnostics.
 fn report<T, E: Error>(
     sink: &mut impl Write,
     what: &str,
@@ -42,7 +69,8 @@ fn report<T, E: Error>(
 ) {
     let ended = outcome
         .as_ref()
-        .map_or_else(with_causes, |_| "ok".to_owned());
+        .map_or_else(with_causes, |_| "ok".to_owned())
+        .replace(['\n', '\r'], " ");
     let millis = elapsed.as_millis();
     writeln!(
         sink,
