@@ -251,6 +251,20 @@ impl ProtectedStoreFileBindingV1<'_> {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl SqliteStore {
+    /// A second writer on the file at `path`, past the reserved-namespace
+    /// refusal of the public constructors, for two-process tests.
+    ///
+    /// # Errors
+    /// Returns the failure of opening the connection.
+    pub fn open_second_writer_for_test(path: &Path) -> rusqlite::Result<Self> {
+        Connection::open(path).map(|conn| {
+            Self::with_connection(conn, None, Box::new(pos_crypto::chain::Blake3Hasher), 0)
+        })
+    }
+}
+
 impl QualifiedSqliteStoreV1 {
     /// Bind the installed store that the root guard `witnesses` pre-screened
     /// (ADR-123 §4–§6, ADR-110 E20 LC1 step 5).
@@ -428,6 +442,27 @@ impl QualifiedSqliteStoreV1 {
                 context: Arc::clone(&self.context),
             })
             .map_err(|_| OwnerStoreBindingErrorV1::Quarantined)
+    }
+
+    /// Begin a span and end it at once, for tests of the refusal.
+    ///
+    /// # Errors
+    /// Returns what beginning or ending the span returns.
+    #[cfg(feature = "test-support")]
+    pub fn span_check(&self) -> Result<(), OwnerStoreBindingErrorV1> {
+        self.begin_span().and_then(|span| self.end_span(span))
+    }
+
+    /// The mode check of a commit that writes no Event, under one guarded
+    /// operation, for tests of its exact refusal.
+    ///
+    /// # Errors
+    /// Returns what [`Self::guarded`] returns; the inner result is the check's.
+    #[cfg(feature = "test-support")]
+    pub fn commit_mode_check(
+        &mut self,
+    ) -> Result<Result<(), pos_core::error::CoreError>, OwnerStoreBindingErrorV1> {
+        self.guarded(|binding| binding.store().empty_commit_mode_check())
     }
 
     /// Run `operation` on the store under a span's hold, with no further
@@ -1112,117 +1147,6 @@ mod tests {
                 .open(self.path("-wal"))?;
             Ok(())
         }
-    }
-
-    /// Persist `change` as another writer would, leaving the handle's
-    /// attached epoch. It uses the handle's own connection: the native proof
-    /// refuses a second one in this process, and a child process would
-    /// inherit the `flock`s of tests running beside this one.
-    fn change_mode(store: &mut QualifiedSqliteStoreV1, change: &str) -> TestResult {
-        let writer: &mut SqliteStore = &mut store.native.store;
-        let attached = writer.mode_binding_epoch;
-        let rotated = GatewayModeProfileRefV1::try_new("owner-store-binding-test", [8; 32])?;
-        let other = GatewayModeProfileRefV1::try_new("owner-store-binding-other", [9; 32])?;
-        let host = GatewayModeBindingHostV1::new();
-        match change {
-            "rotate" => {
-                writer.rotate_mode(host.authorize_rotation(profile()?, rotated)?)?;
-            }
-            "migrate" => {
-                writer.migrate_mode(host.authorize_migration(profile()?, other)?)?;
-            }
-            "migrate-back" => {
-                writer.migrate_mode(host.authorize_migration(other, profile()?)?)?;
-            }
-            sql => writer.conn.execute_batch(sql)?,
-        }
-        writer.mode_binding_epoch = attached;
-        Ok(())
-    }
-
-    fn commit_check(
-        store: &mut QualifiedSqliteStoreV1,
-    ) -> Result<Result<(), pos_core::error::CoreError>, OwnerStoreBindingErrorV1> {
-        store.guarded(|binding| binding.store().empty_commit_mode_check())
-    }
-
-    const REFUSED: OwnerStoreBindingErrorV1 =
-        OwnerStoreBindingErrorV1::ModeBinding(GatewayModeBindingErrorV1::Mismatch);
-
-    #[test]
-    fn a_rotation_is_followed_after_a_stale_refusal() -> TestResult {
-        let fixture = installed(true)?;
-        let mut store = fixture.open()?;
-        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Current);
-        change_mode(&mut store, "rotate")?;
-        assert!(matches!(
-            commit_check(&mut store),
-            Ok(Err(pos_core::error::CoreError::ModeBindingStale))
-        ));
-        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Reattached);
-        assert!(!store.mode_refused());
-        assert!(matches!(commit_check(&mut store), Ok(Ok(()))));
-        store.close()?;
-        Ok(())
-    }
-
-    /// Make `changes` to the persisted binding and require the handle to stay
-    /// refused.
-    fn assert_mode_refused(changes: &[&str]) -> TestResult {
-        let fixture = installed(true)?;
-        let mut store = fixture.open()?;
-        changes
-            .iter()
-            .try_for_each(|change| change_mode(&mut store, change))?;
-        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
-        assert!(store.mode_refused());
-        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
-        assert!(matches!(commit_check(&mut store), Err(REFUSED)));
-        assert!(matches!(store.begin_span(), Err(REFUSED)));
-        store.close()?;
-        Ok(())
-    }
-
-    #[test]
-    fn a_profile_change_refuses_the_handle() -> TestResult {
-        assert_mode_refused(&["migrate"])
-    }
-
-    #[test]
-    fn a_return_to_the_attached_profile_still_refuses() -> TestResult {
-        assert_mode_refused(&["migrate", "migrate-back"])
-    }
-
-    #[test]
-    fn a_removed_binding_refuses_the_handle() -> TestResult {
-        assert_mode_refused(&["DELETE FROM gateway_mode_binding"])
-    }
-
-    #[test]
-    fn an_epoch_behind_the_attached_one_refuses_the_handle() -> TestResult {
-        let fixture = installed(true)?;
-        let mut store = fixture.open()?;
-        change_mode(&mut store, "rotate")?;
-        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Reattached);
-        change_mode(
-            &mut store,
-            "UPDATE gateway_mode_binding SET binding_epoch = 1",
-        )?;
-        assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
-        assert!(store.mode_refused());
-        store.close()?;
-        Ok(())
-    }
-
-    #[test]
-    fn a_history_rewritten_to_another_profile_refuses_the_handle() -> TestResult {
-        assert_mode_refused(&["UPDATE gateway_mode_binding SET profile_id = 'rewritten';
-             UPDATE gateway_mode_binding_history SET profile_id = 'rewritten'"])
-    }
-
-    #[test]
-    fn an_unreadable_history_refuses_the_handle() -> TestResult {
-        assert_mode_refused(&["DROP TABLE gateway_mode_binding_history"])
     }
 
     #[test]
