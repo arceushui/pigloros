@@ -114,6 +114,16 @@ DIFF_COVERAGE_BASE=<pull-request-base-sha> ./scripts/ci.sh
 `covgate` resolves the supplied base against the current worktree, so local
 staged and unstaged tracked production-Rust edits use the same scope as CI.
 
+## Integration-test programs
+
+Cargo builds every file in `tests/` as its own program and links each one with
+the crate and its dependencies. A crate with many test files instead sets
+`autotests = false` and builds them as modules of one program, `tests/suite.rs`.
+Add a new test file of such a crate to `suite.rs`, and put `#[cfg(feature = "…")]`
+on the module when it needs a feature. A file keeps its own `[[test]]` entry only
+when it needs its own process setup or when CI runs it by name.
+`scripts/check_test_suites.py` fails when a test file is in neither.
+
 ## Change-risk policy
 
 For Rust-affecting changes, the hosted coverage job publishes its completed

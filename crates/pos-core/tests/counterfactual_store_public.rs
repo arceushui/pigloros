@@ -950,7 +950,7 @@ impl FakeStore {
 
     fn basis(&self, fork: TimelineId) -> Result<CounterfactualBasisV1, StoreError> {
         match self.published {
-            Some((generation, facts)) if fork == crate::fork() => Ok(CounterfactualBasisV1 {
+            Some((generation, facts)) if fork == self::fork() => Ok(CounterfactualBasisV1 {
                 fork_logical_head: self.head,
                 generation,
                 facts,
@@ -985,7 +985,7 @@ impl CounterfactualStorePortV1 for FakeStore {
         fork: TimelineId,
         facts: CounterfactualFactsV1,
     ) -> Result<ForkGenerationV1, StoreError> {
-        if fork != crate::fork() {
+        if fork != self::fork() {
             return Err(StoreError::ForkNotFound);
         }
         let generation = self.published.map_or(0, |(generation, _)| generation);

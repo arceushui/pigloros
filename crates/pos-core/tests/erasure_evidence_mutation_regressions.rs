@@ -1,10 +1,9 @@
 //! Evidence codec mutation regressions for the direct V1 records.
 
-#[path = "support/erasure.rs"]
-pub mod erasure_support;
-
+use crate::erasure_support::{
+    reference, replay_target, request as fixture_request, RequestFixtureInput,
+};
 use ciborium::value::Value;
-use erasure_support::{reference, replay_target, request as fixture_request, RequestFixtureInput};
 use pos_core::{
     ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementProvenanceInputV1,
     ErasureAcknowledgementProvenanceV1, ErasureAdministrativeResolutionActionV1,
