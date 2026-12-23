@@ -68,6 +68,8 @@ pub mod local_fork_service;
 pub mod local_principal;
 pub mod mode_profile;
 pub mod operation;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod owner_mode_migration;
 pub mod owntracks;
 pub mod owntracks_http;
 pub mod problem;
