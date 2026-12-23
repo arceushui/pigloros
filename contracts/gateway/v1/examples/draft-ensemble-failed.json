@@ -54,7 +54,11 @@
           "failure": {
             "code": "incompatible-profile",
             "retryable": false
-          }
+          },
+          "counterfactual_claim": "profile-recomputation",
+          "condition_index": 0,
+          "replicate_index": 0,
+          "control_check": false
         },
         {
           "ordinal": 1,
@@ -68,10 +72,17 @@
           "failure": {
             "code": "incompatible-profile",
             "retryable": false
-          }
+          },
+          "counterfactual_claim": "profile-recomputation",
+          "condition_index": 1,
+          "replicate_index": 0,
+          "control_check": false
         }
       ],
-      "replay_claim": "incompatible-profile"
+      "replay_claim": "incompatible-profile",
+      "tier": "strict",
+      "counterfactual_claim": "profile-recomputation",
+      "people_after_cut": "absent"
     }
   }
 }

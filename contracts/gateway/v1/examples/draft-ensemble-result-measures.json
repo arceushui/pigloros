@@ -1,0 +1,346 @@
+{
+  "name": "draft-ensemble-result-measures",
+  "operation_id": "getEnsembleResult",
+  "request": {
+    "path": {
+      "ensemble_id": "01JC0GATEWAYW90ENSEMB1E002"
+    },
+    "headers": {}
+  },
+  "request_valid": true,
+  "response": {
+    "status": 200,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:ensemble-result",
+      "id": "01JC0GATEWAYW90ENSEMB1E002",
+      "generation": 2,
+      "provenance": {
+        "digest": "0303030303030303030303030303030303030303030303030303030303030303",
+        "origin": "host-derived"
+      },
+      "mode_profile": {
+        "profile_kind": "gateway-mode-v1",
+        "mode_profile_id": "gateway-mode-local-v1",
+        "mode": "local",
+        "mode_profile_digest": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
+        "binding_epoch": 1
+      },
+      "execution_profile": {
+        "profile_kind": "epf1",
+        "state": "installed",
+        "profile_id": "deterministic-local-v1",
+        "profile_digest": "0101010101010101010101010101010101010101010101010101010101010101"
+      },
+      "availability": {
+        "state": "available",
+        "withheld": []
+      },
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001",
+      "tier": "strict",
+      "control_check_recorded": true,
+      "people_after_cut": "absent",
+      "people_withheld": null,
+      "control_check": {
+        "through_tick": 123,
+        "outcomes": [
+          {
+            "outcome_type": "decision",
+            "slots": 3
+          }
+        ],
+        "first_non_hit": null,
+        "tainted_residents": 0
+      },
+      "conditions": [
+        {
+          "condition_index": 0,
+          "label": "Control",
+          "condition": "ordinary",
+          "common_random_numbers": false,
+          "provider_change": null,
+          "complete_members": 3,
+          "excluded_members": 0,
+          "exclusion_rate_differs_from_control": false,
+          "mixed_models": false,
+          "measures": [
+            {
+              "measure_index": 0,
+              "status": "computed",
+              "exclusion_rate_differs_from_control": false,
+              "distributions": [
+                {
+                  "label": "strict",
+                  "model_key": null,
+                  "count": 2,
+                  "excluded": {
+                    "out_of_range": 0,
+                    "entity_absent": 0
+                  },
+                  "min": 1100000,
+                  "max": 1200000,
+                  "sum": 2300000,
+                  "quantiles": {
+                    "ppm_100000": 1100000,
+                    "ppm_250000": 1100000,
+                    "ppm_500000": 1100000,
+                    "ppm_750000": 1200000,
+                    "ppm_900000": 1200000
+                  }
+                },
+                {
+                  "label": "recorded",
+                  "model_key": null,
+                  "count": 1,
+                  "excluded": {
+                    "out_of_range": 0,
+                    "entity_absent": 0
+                  },
+                  "min": 1000000,
+                  "max": 1000000,
+                  "sum": 1000000,
+                  "quantiles": {
+                    "ppm_100000": 1000000,
+                    "ppm_250000": 1000000,
+                    "ppm_500000": 1000000,
+                    "ppm_750000": 1000000,
+                    "ppm_900000": 1000000
+                  }
+                }
+              ],
+              "paired_differences": []
+            }
+          ]
+        },
+        {
+          "condition_index": 1,
+          "label": "Adversarial trust shock",
+          "condition": "adversarial",
+          "common_random_numbers": false,
+          "provider_change": null,
+          "complete_members": 3,
+          "excluded_members": 0,
+          "exclusion_rate_differs_from_control": false,
+          "mixed_models": false,
+          "measures": [
+            {
+              "measure_index": 0,
+              "status": "computed",
+              "exclusion_rate_differs_from_control": true,
+              "distributions": [
+                {
+                  "label": "strict",
+                  "model_key": null,
+                  "count": 2,
+                  "excluded": {
+                    "out_of_range": 1,
+                    "entity_absent": 0
+                  },
+                  "min": 1500000,
+                  "max": 1800000,
+                  "sum": 3300000,
+                  "quantiles": {
+                    "ppm_100000": 1500000,
+                    "ppm_250000": 1500000,
+                    "ppm_500000": 1500000,
+                    "ppm_750000": 1800000,
+                    "ppm_900000": 1800000
+                  }
+                }
+              ],
+              "paired_differences": [
+                {
+                  "label": "strict",
+                  "model_keys": null,
+                  "differences": [
+                    {
+                      "replicate_index": 1,
+                      "difference_micro": 700000
+                    }
+                  ],
+                  "count": 1,
+                  "excluded": {
+                    "out_of_range": 1,
+                    "entity_absent": 0
+                  },
+                  "min": 700000,
+                  "max": 700000,
+                  "sum": 700000,
+                  "quantiles": {
+                    "ppm_100000": 700000,
+                    "ppm_250000": 700000,
+                    "ppm_500000": 700000,
+                    "ppm_750000": 700000,
+                    "ppm_900000": 700000
+                  }
+                },
+                {
+                  "label": "recorded",
+                  "model_keys": null,
+                  "differences": [
+                    {
+                      "replicate_index": 0,
+                      "difference_micro": 500000
+                    }
+                  ],
+                  "count": 1,
+                  "excluded": {
+                    "out_of_range": 0,
+                    "entity_absent": 0
+                  },
+                  "min": 500000,
+                  "max": 500000,
+                  "sum": 500000,
+                  "quantiles": {
+                    "ppm_100000": 500000,
+                    "ppm_250000": 500000,
+                    "ppm_500000": 500000,
+                    "ppm_750000": 500000,
+                    "ppm_900000": 500000
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "members": [
+        {
+          "ordinal": 0,
+          "condition_index": 0,
+          "replicate_index": 0,
+          "counterfactual_claim": "recorded-counterfactual",
+          "control_check": true,
+          "state": "complete",
+          "reached_tick": 123,
+          "failure": null,
+          "stop_reason": null,
+          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
+          "served_models": [],
+          "horizon_bound_ticks": null,
+          "measures": [
+            {
+              "value_micro": 1000000,
+              "observed_seq": 40,
+              "observed_in_horizon_tick": true
+            }
+          ]
+        },
+        {
+          "ordinal": 1,
+          "condition_index": 0,
+          "replicate_index": 1,
+          "counterfactual_claim": "profile-recomputation",
+          "control_check": false,
+          "state": "complete",
+          "reached_tick": 123,
+          "failure": null,
+          "stop_reason": null,
+          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
+          "served_models": [],
+          "horizon_bound_ticks": null,
+          "measures": [
+            {
+              "value_micro": 1100000,
+              "observed_seq": 41,
+              "observed_in_horizon_tick": true
+            }
+          ]
+        },
+        {
+          "ordinal": 2,
+          "condition_index": 0,
+          "replicate_index": 2,
+          "counterfactual_claim": "profile-recomputation",
+          "control_check": false,
+          "state": "complete",
+          "reached_tick": 123,
+          "failure": null,
+          "stop_reason": null,
+          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
+          "served_models": [],
+          "horizon_bound_ticks": null,
+          "measures": [
+            {
+              "value_micro": 1200000,
+              "observed_seq": 42,
+              "observed_in_horizon_tick": true
+            }
+          ]
+        },
+        {
+          "ordinal": 3,
+          "condition_index": 1,
+          "replicate_index": 0,
+          "counterfactual_claim": "profile-recomputation",
+          "control_check": false,
+          "state": "complete",
+          "reached_tick": 123,
+          "failure": null,
+          "stop_reason": null,
+          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
+          "served_models": [],
+          "horizon_bound_ticks": null,
+          "measures": [
+            {
+              "value_micro": 1500000,
+              "observed_seq": 43,
+              "observed_in_horizon_tick": true
+            }
+          ]
+        },
+        {
+          "ordinal": 4,
+          "condition_index": 1,
+          "replicate_index": 1,
+          "counterfactual_claim": "profile-recomputation",
+          "control_check": false,
+          "state": "complete",
+          "reached_tick": 123,
+          "failure": null,
+          "stop_reason": null,
+          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
+          "served_models": [],
+          "horizon_bound_ticks": null,
+          "measures": [
+            {
+              "value_micro": 1800000,
+              "observed_seq": 44,
+              "observed_in_horizon_tick": true
+            }
+          ]
+        },
+        {
+          "ordinal": 5,
+          "condition_index": 1,
+          "replicate_index": 2,
+          "counterfactual_claim": "profile-recomputation",
+          "control_check": false,
+          "state": "complete",
+          "reached_tick": 123,
+          "failure": null,
+          "stop_reason": null,
+          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
+          "served_models": [],
+          "horizon_bound_ticks": null,
+          "measures": [
+            {
+              "unavailable": "out-of-range"
+            }
+          ]
+        }
+      ],
+      "measures": [
+        {
+          "state_schema_id": "world.body.v1",
+          "entity_id": "01JC0GATEWAYW90B0DY0000001",
+          "field": "pos_x",
+          "unit": "micrometre",
+          "conversion": "measure-micro-v1"
+        }
+      ],
+      "measures_outcome": {
+        "state": "complete"
+      }
+    }
+  }
+}
