@@ -18,13 +18,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = re.compile(r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\(\w+\))? )?mod (\w+);$", re.MULTILINE)
 MODULE_PATH = re.compile(r'#\[path = "([^"]+)"\]')
-BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+LINE_COMMENT = re.compile(r"^\s*//.*\n", re.MULTILINE)
+INNERMOST_BLOCK_COMMENT = re.compile(r"/\*(?:(?!/\*|\*/).)*\*/", re.DOTALL)
 SKIPPED = {"target", "node_modules"}
 
 
 def modules(program: Path) -> set[Path]:
     """Return the files that a program declares as top-level modules."""
-    source = BLOCK_COMMENT.sub("", program.read_text(encoding="utf-8"))
+    source = LINE_COMMENT.sub("", program.read_text(encoding="utf-8"))
+    nested = 1
+    while nested:
+        source, nested = INNERMOST_BLOCK_COMMENT.subn("", source)
     found: set[Path] = set()
     for attributes, name in MODULE.findall(source):
         path = MODULE_PATH.search(attributes)
