@@ -23,6 +23,7 @@ jobs:
         guest: [non-interference, plugin-conformance]
     env:
       GUEST: ${{ matrix.guest }}
+      EVIDENCE_PR_HEAD_SHA: ${{ github.sha }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
@@ -40,7 +41,7 @@ jobs:
           start="${SECONDS}"
           bash "scripts/qemu-${GUEST}.sh" build x86_64 "${RUNNER_TEMP}/out"
           echo "RESULT ${GUEST} build $((SECONDS - start)) s"
-          nix config show 2>/dev/null | grep -E '^(max-jobs|cores|sandbox) ' | sed 's/^/RESULT nix /'
+          nix config show 2>/dev/null | grep -E '^(max-jobs|cores|sandbox) ' | sed 's/^/RESULT nix /' || true
       - name: Boot the guest with KVM
         run: |
           sudo chmod 0666 /dev/kvm
