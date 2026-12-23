@@ -2,9 +2,6 @@
 //! (slice #663, conformance case 7 at store level), plus restart retention.
 #![cfg(feature = "sqlite")]
 
-#[path = "support/composition_fallback_fixtures.rs"]
-pub mod fixtures;
-
 mod vectors {
     type Store = pos_store::sqlite::SqliteStore;
     include!("support/composition_fallback_registry_vectors.rs");
@@ -12,7 +9,7 @@ mod vectors {
 
 use std::sync::Arc;
 
-use fixtures::{policy, Harness, TestResult, SCOPE};
+use crate::composition_fallback_fixtures::{policy, Harness, TestResult, SCOPE};
 use pos_core::{store::EventStore, ErasureContainmentGateV1};
 use pos_store::composition_fallback_registry::{
     CompositionFallbackRegistryV1, FallbackCommitOutcomeV1, FallbackProvisionOutcomeV1,

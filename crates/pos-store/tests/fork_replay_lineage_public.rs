@@ -1,4 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![cfg(feature = "sqlite")]
 
 //! Independent ADR-117 native-work oracles through the actual public bridge.
