@@ -572,7 +572,7 @@ fn restart_reconciliation_probes_the_port_attempts_use() -> TestResult {
         "{probed:?}"
     );
     assert!(entries(&journal).installed.is_empty());
-    let timed = runtime.block_on(tokio::task::spawn_blocking(crate::timing::take_steps))?;
+    let timed = runtime.block_on(runtime.spawn_blocking(crate::timing::take_steps))?;
     assert_eq!(timed, [("egress probe", false)]);
     Ok(())
 }
