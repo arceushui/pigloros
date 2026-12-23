@@ -46,6 +46,8 @@ const POLICY: &str = "schema_version = 1\nconsent_identity = \"0123456789abcdef0
 struct Fixture {
     directory: tempfile::TempDir,
     timeline: String,
+    /// The deployment trust state, which lives outside `directory`.
+    deployment: Deployment,
 }
 
 impl Fixture {
@@ -56,6 +58,7 @@ impl Fixture {
         Ok(Self {
             directory,
             timeline,
+            deployment: Deployment::new(&[])?,
         })
     }
 
@@ -96,25 +99,39 @@ impl Fixture {
         Ok(())
     }
 
-    /// Every table definition and row of the store's main database.
+    /// The whole schema, the two header versions and every table row of the
+    /// store's main database.
     fn rows(&self) -> TestResult<Vec<String>> {
         let connection = rusqlite::Connection::open(self.database())?;
         let mut snapshot = Vec::new();
-        for (table, sql) in tables(&connection)? {
-            snapshot.push(sql);
-            snapshot.append(&mut table_rows(&connection, &table)?);
+        for (label, query) in [
+            (
+                "sqlite_master",
+                "SELECT type, name, tbl_name, sql FROM sqlite_master",
+            ),
+            ("user_version", "PRAGMA user_version"),
+            ("application_id", "PRAGMA application_id"),
+        ] {
+            snapshot.append(&mut query_rows(&connection, label, query)?);
+        }
+        for table in tables(&connection)? {
+            let query = format!("SELECT * FROM \"{table}\"");
+            snapshot.append(&mut query_rows(&connection, &table, &query)?);
         }
         Ok(snapshot)
     }
 
-    /// Every other file of the fixture: all but the main database, whose rows
-    /// are compared, and the credentials a command step writes itself.
+    /// Every other file of the fixture, all but the main database, whose rows
+    /// are compared, and the credentials a command step writes itself; and
+    /// every file of the deployment trust state.
     fn other_files(&self) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
         let database =
             ["gateway.db", "gateway.db-wal", "gateway.db-shm"].map(|name| self.file(name));
         let credentials = self.file("credentials");
         let mut found = files(self.directory.path())?;
         found.retain(|path, _| !database.contains(path) && !path.starts_with(&credentials));
+        let trust_state = self.deployment.state.parent().ok_or("no trust directory")?;
+        found.append(&mut files(trust_state)?);
         Ok(found)
     }
 
@@ -181,16 +198,18 @@ impl Fixture {
     }
 
     fn provision_local_erasure(&self) -> TestResult {
-        let deployment = Deployment::new(&[])?;
         let credentials = credential_directory(
             &self.file("credentials"),
             &[
                 (LOCAL_ERASURE_SIGNER_CREDENTIAL_NAME, SIGNER_SEED.as_slice()),
-                (RELEASE_TRUST_CREDENTIAL_NAME, deployment.release.as_bytes()),
+                (
+                    RELEASE_TRUST_CREDENTIAL_NAME,
+                    self.deployment.release.as_bytes(),
+                ),
             ],
         )?;
         let request = self.erasure_request()?;
-        provision_local_erasure_from_credentials(&request, &credentials, &deployment.state)?;
+        provision_local_erasure_from_credentials(&request, &credentials, &self.deployment.state)?;
         Ok(())
     }
 
@@ -230,17 +249,22 @@ fn bound_store(path: &str) -> TestResult<String> {
     Ok(store.create_timeline("fixture")?.id().to_string())
 }
 
-fn tables(connection: &rusqlite::Connection) -> TestResult<Vec<(String, String)>> {
-    let mut statement = connection
-        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
+fn tables(connection: &rusqlite::Connection) -> TestResult<Vec<String>> {
+    let mut statement =
+        connection.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
     let tables = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([], |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(tables)
 }
 
-fn table_rows(connection: &rusqlite::Connection, table: &str) -> TestResult<Vec<String>> {
-    let mut statement = connection.prepare(&format!("SELECT * FROM \"{table}\""))?;
+/// The rows `query` returns, in a stable order.
+fn query_rows(
+    connection: &rusqlite::Connection,
+    label: &str,
+    query: &str,
+) -> TestResult<Vec<String>> {
+    let mut statement = connection.prepare(query)?;
     let columns = statement.column_count();
     let mut rows = statement
         .query_map([], |row| {
@@ -248,7 +272,7 @@ fn table_rows(connection: &rusqlite::Connection, table: &str) -> TestResult<Vec<
                 .map(|column| row.get::<_, rusqlite::types::Value>(column))
                 .collect::<Result<Vec<_>, _>>()
         })?
-        .map(|row| row.map(|values| format!("{table}: {values:?}")))
+        .map(|row| row.map(|values| format!("{label}: {values:?}")))
         .collect::<Result<Vec<_>, _>>()?;
     rows.sort_unstable();
     Ok(rows)
