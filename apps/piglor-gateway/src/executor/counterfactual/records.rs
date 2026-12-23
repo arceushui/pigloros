@@ -478,10 +478,7 @@ const fn is_lower_alphanumeric(byte: u8) -> bool {
 }
 
 fn is_label(text: &str) -> bool {
-    (1..=MAX_LABEL_BYTES).contains(&text.len())
-        && !text
-            .chars()
-            .any(|ch| matches!(ch, '\u{0}'..='\u{1f}' | '\u{7f}'))
+    (1..=MAX_LABEL_BYTES).contains(&text.len()) && !text.chars().any(char::is_control)
 }
 
 fn is_domain_key(text: &str) -> bool {

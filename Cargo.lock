@@ -408,7 +408,7 @@ dependencies = [
  "futures-lite",
  "parking",
  "polling",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "slab",
  "windows-sys 0.101.0",
 ]
@@ -2412,9 +2412,9 @@ dependencies = [
 
 [[package]]
 name = "cipher"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+checksum = "45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
 dependencies = [
  "block-buffer 0.12.3",
  "crypto-common 0.2.2",
@@ -3632,7 +3632,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
 dependencies = [
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-link 0.2.1",
 ]
 
@@ -4752,7 +4752,7 @@ version = "0.6.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57804b2c9b69967f1536a56f86297e367a33b19e98852ed624b84551cdbc0d90"
 dependencies = [
- "rustix 1.1.6",
+ "rustix 1.1.7",
 ]
 
 [[package]]
@@ -5465,9 +5465,9 @@ dependencies = [
 
 [[package]]
 name = "ordered-stream"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
+checksum = "7e27344bab6bd370563c941d3bc338c1af8c6b93245abbe4a9a75f7c03a8c41f"
 dependencies = [
  "futures-core",
  "pin-project-lite",
@@ -5609,7 +5609,7 @@ dependencies = [
  "pos-time",
  "rand",
  "rusqlite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -5637,7 +5637,7 @@ dependencies = [
  "pos-runtime",
  "pos-store",
  "rusqlite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "tempfile",
@@ -5661,7 +5661,7 @@ dependencies = [
  "pos-owner-ctap",
  "pos-store",
  "rusqlite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "sha2 0.11.3",
  "tempfile",
@@ -5761,7 +5761,7 @@ dependencies = [
  "concurrent-queue",
  "hermit-abi",
  "pin-project-lite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-sys 0.101.0",
 ]
 
@@ -5842,7 +5842,7 @@ dependencies = [
  "pos-runtime",
  "pos-state",
  "pos-store",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -5969,7 +5969,7 @@ dependencies = [
  "pos-runtime",
  "pos-store",
  "rusqlite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -6003,7 +6003,7 @@ dependencies = [
  "pos-store",
  "rand",
  "rusqlite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
@@ -6019,7 +6019,7 @@ dependencies = [
  "p256",
  "pos-crypto",
  "pos-owner-bridge-codec",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "zeroize",
@@ -6057,7 +6057,7 @@ dependencies = [
  "p256",
  "pos-owner-bridge",
  "pos-owner-bridge-codec",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "sha2 0.11.3",
  "unicode-normalization",
  "zeroize",
@@ -6216,7 +6216,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "log",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "rustls",
  "serde_json",
  "sha2 0.11.3",
@@ -6261,7 +6261,7 @@ dependencies = [
  "pos-plugin-release",
  "pos-runtime",
  "pos-store",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "thiserror 2.0.21",
  "ulid",
  "zeroize",
@@ -6337,7 +6337,7 @@ dependencies = [
  "libc",
  "rand",
  "ring",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
@@ -6390,7 +6390,7 @@ dependencies = [
  "blake3",
  "ctrlc",
  "pos-reference",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -6409,7 +6409,7 @@ dependencies = [
  "nix",
  "pos-conformance",
  "pos-reference",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "sd-listen-fds",
  "serde",
  "serde_json",
@@ -6448,7 +6448,7 @@ dependencies = [
  "pos-plugin-release",
  "rand",
  "rusqlite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -6963,15 +6963,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -7536,7 +7536,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.4",
  "once_cell",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-sys 0.61.2",
 ]
 
@@ -7638,9 +7638,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -7650,7 +7650,7 @@ dependencies = [
  "socket2",
  "tokio-macros",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -8309,7 +8309,7 @@ dependencies = [
  "once_cell",
  "postcard",
  "pulley-interpreter",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "semver",
  "serde",
  "serde_derive",
@@ -8425,7 +8425,7 @@ checksum = "98e4b3044447d281eee7c7525622b8ab0c8ca5e26dcd412238c3c3c5811ba782"
 dependencies = [
  "cc",
  "libc",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "wasmtime-environ",
  "wasmtime-internal-versioned-export-macros",
  "windows-sys 0.61.2",
@@ -9333,7 +9333,7 @@ dependencies = [
  "libc",
  "libloading",
  "once_cell",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "x11rb-protocol",
 ]
 
@@ -9433,7 +9433,7 @@ dependencies = [
  "hex",
  "libc",
  "ordered-stream",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "serde_repr",
  "socket2",
