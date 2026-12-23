@@ -32,6 +32,7 @@ mod tests {
     use piglor_owner::test_support::{open_attached, Installed, SoftEnv, TestResult, MAIN};
     use pos_core::{EntityId, Event, EventStore, Seq, SeqRange};
     use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
+    use pos_owner_bridge::encryptor_lock::state_dir::OwnerStateBase;
     use pos_store::owner_store_binding::{release_claimed_identity_for_test, OwnerStoreContextV1};
     use pos_store::owner_store_composition::{
         reclaim_retained_connections_for_test, release_retired_roots_in, OwnerStoreRootGuardV1,
@@ -252,8 +253,8 @@ mod tests {
             self.env.write_stderr(bytes);
         }
 
-        fn state_directory(&self) -> Result<PathBuf, CliError> {
-            self.env.state_directory()
+        fn state_base(&self) -> Result<OwnerStateBase, CliError> {
+            self.env.state_base()
         }
 
         fn authenticator(&mut self) -> Result<Self::Port, CliError> {
@@ -270,6 +271,10 @@ mod tests {
 
         fn random(&mut self) -> Self::Random {
             self.env.random()
+        }
+
+        fn require_terminal(&mut self) -> Result<(), CliError> {
+            self.env.require_terminal()
         }
 
         fn terminal(&mut self) -> Result<Self::Terminal, CliError> {
