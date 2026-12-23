@@ -116,10 +116,45 @@ fn run_main(args: &[String]) -> Result<(), RunError> {
 }
 
 fn run_with_args(args: &[String]) -> Result<(), RunError> {
-    run_with_args_and_shutdown(
-        args,
-        Box::pin(shutdown_signal_from(tokio::signal::ctrl_c())),
-    )
+    run_with_args_and_shutdown(args, Box::pin(std::future::pending()))
+}
+
+/// Registers the signals that stop `serve`: `SIGINT` and, on Unix, the
+/// `SIGTERM` that `systemctl stop` sends. They are caught from this call on,
+/// inside a runtime; the returned future completes on the first.
+fn process_stop_signals() -> std::io::Result<impl Future<Output = ()> + Send> {
+    #[cfg(unix)]
+    {
+        interrupt_or(tokio::signal::unix::SignalKind::terminate())
+    }
+    #[cfg(not(unix))]
+    tokio::signal::windows::ctrl_c().map(|mut interrupt| async move {
+        interrupt.recv().await;
+    })
+}
+
+/// Registers `SIGINT` and `other`.
+#[cfg(unix)]
+fn interrupt_or(
+    other: tokio::signal::unix::SignalKind,
+) -> std::io::Result<impl Future<Output = ()> + Send> {
+    use tokio::signal::unix::{signal, SignalKind};
+    signal(SignalKind::interrupt())
+        .and_then(|interrupt| signal(other).map(|other| (interrupt, other)))
+        .map(|(mut interrupt, mut other)| async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = other.recv() => {}
+            }
+        })
+}
+
+/// Completes when `shutdown` does or a stop signal arrives.
+async fn first_stop(shutdown: ShutdownFuture, signals: impl Future<Output = ()>) {
+    tokio::select! {
+        () = shutdown => {}
+        () = signals => {}
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -182,12 +217,19 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(serve_request(
-                &request,
-                credentials.as_deref(),
-                shutdown,
-                environment,
-            ))
+            // The signals are caught before the store is opened, so none
+            // ends the process without the managed close.
+            let _context = rt.enter();
+            process_stop_signals()
+                .map_err(RunError::from)
+                .and_then(|signals| {
+                    rt.block_on(serve_request(
+                        &request,
+                        credentials.as_deref(),
+                        first_stop(shutdown, signals),
+                        environment,
+                    ))
+                })
         }
         Some(
             command @ ("provision-local-fork-authority"
@@ -737,13 +779,6 @@ fn load_ledger_with_environment(
         environment.write_enabled,
     )
     .load(&piglor_ledger::today_utc())
-}
-
-async fn shutdown_signal_from<F>(signal: F)
-where
-    F: std::future::Future<Output = Result<(), std::io::Error>>,
-{
-    drop(signal.await);
 }
 
 /// ADR-134 §4 composition order: predicates 1 to 4 (pure configuration),
@@ -2592,9 +2627,31 @@ mod tests {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod shutdown_signal_tests {
+    #[cfg(unix)]
     #[tokio::test]
-    async fn completed_signal_is_observed_without_process_signals() {
-        super::shutdown_signal_from(async { Ok(()) }).await;
+    async fn a_signal_that_cannot_be_caught_is_reported() {
+        let kill = tokio::signal::unix::SignalKind::from_raw(9);
+        assert!(super::interrupt_or(kill).is_err());
+    }
+
+    /// Polls `stop` once, so the outcome depends on no clock and never hangs.
+    fn polled_once(stop: impl std::future::Future<Output = ()>) -> std::task::Poll<()> {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        std::future::Future::poll(std::pin::pin!(stop), &mut context)
+    }
+
+    #[test]
+    fn serve_stops_only_when_a_source_completes() {
+        let waiting = super::first_stop(Box::pin(std::future::pending()), std::future::pending());
+        assert_eq!(
+            polled_once(waiting),
+            std::task::Poll::Pending,
+            "serve stopped without a shutdown or a signal"
+        );
+        let shut_down = super::first_stop(Box::pin(async {}), std::future::pending());
+        assert_eq!(polled_once(shut_down), std::task::Poll::Ready(()));
+        let signalled = super::first_stop(Box::pin(std::future::pending()), async {});
+        assert_eq!(polled_once(signalled), std::task::Poll::Ready(()));
     }
 }
 
