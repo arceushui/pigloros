@@ -6,8 +6,9 @@ packages=()
 for crate in "${crates[@]}"; do packages+=(-p "$crate"); done
 common=("${packages[@]}" --all-features --locked)
 build_flags=()
+export RUSTFLAGS="--cap-lints warn"
 if [[ "$FLAVOUR" == asan ]]; then
-  export RUSTFLAGS="-Z sanitizer=address"
+  export RUSTFLAGS="--cap-lints warn -Z sanitizer=address"
   export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$GITHUB_WORKSPACE/scripts/asan/serial-link.sh"
   build_flags=(-Z build-std --target x86_64-unknown-linux-gnu)
 fi
@@ -26,14 +27,21 @@ run_tests() {
   [[ "$FLAVOUR" == plain ]] || return 0
   cargo nextest run "${common[@]}" --tests --run-ignored all --no-fail-fast 2>&1 | grep -E 'Summary|FAIL|SIG' | head -n 40 | sed "s/^/RESULT $1 /" || true
 }
-build 2>&1 | tail -n 40
-timed separate-1
-run_tests separate
-cp -r crates "$RUNNER_TEMP/crates-separate"
+build 2>&1 | tail -n 2
+cp -r crates "$RUNNER_TEMP/separate"
 python3 diag/merge_tests.py "${crates[@]/#/crates/}"
+cp -r crates "$RUNNER_TEMP/merged"
+use() {
+  for crate in "${crates[@]}"; do
+    rm -rf "crates/$crate"
+    cp -r "$RUNNER_TEMP/$1/$crate" "crates/$crate"
+  done
+}
 timed merged-1
 run_tests merged
-for crate in "${crates[@]}"; do cp "crates/$crate/Cargo.toml" "$RUNNER_TEMP/$crate.merged.toml"; cp "$RUNNER_TEMP/crates-separate/$crate/Cargo.toml" "crates/$crate/Cargo.toml"; mv "crates/$crate/tests/merged_suite.rs" "$RUNNER_TEMP/$crate.suite.rs"; done
-timed separate-2
-for crate in "${crates[@]}"; do cp "$RUNNER_TEMP/$crate.merged.toml" "crates/$crate/Cargo.toml"; cp "$RUNNER_TEMP/$crate.suite.rs" "crates/$crate/tests/merged_suite.rs"; done
+use separate
+timed separate-1
+use merged
 timed merged-2
+use separate
+timed separate-2

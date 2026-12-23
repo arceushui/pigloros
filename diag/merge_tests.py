@@ -36,7 +36,7 @@ for crate in map(pathlib.Path, sys.argv[1:]):
         if source.stem in explicit:
             continue
         (kept if needs_own_program(source, set()) else merged).append(source.stem)
-    lines = [f'#[path = "{name}.rs"]\nmod {name};\n' for name in merged]
+    lines = [f'#[path = "{name}.rs"]\npub mod {name};\n' for name in merged]
     (crate / "tests" / "merged_suite.rs").write_text("".join(lines))
     text = re.sub(r"(?m)^\[package\]$", "[package]\nautotests = false", text, count=1)
     for name in ["merged_suite", *kept]:
