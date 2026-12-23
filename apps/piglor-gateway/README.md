@@ -67,6 +67,15 @@ composition-verified: they are not installed EPF1 profiles and claim no reproduc
     --from gateway-mode-local-v1 --to gateway-mode-air-gapped-v1
   ```
 
+  An installed owner store (served with `--owner-store`) needs the owner-store form, which only
+  `test-support` builds on Linux have. It is selected by the flag alone, takes the store's in-child
+  mode lock exclusively and no consent lease, and needs an absolute path:
+
+  ```bash
+  piglor-gateway migrate-mode --owner-store /var/lib/pigloros/gateway.db \
+    --from gateway-mode-local-v1 --to gateway-mode-air-gapped-v1
+  ```
+
   Air-Gapped mode has no network, so it refuses a Local Principal that holds the network
   capability `gateway.network.v1`: `provision-local-principal` refuses such a document on an
   Air-Gapped store, `serve` refuses to compose over one, and `migrate-mode` to Air-Gapped refuses a
