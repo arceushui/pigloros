@@ -1458,6 +1458,7 @@ fn a_handover_moves_the_signer_to_the_named_key() -> TestResult {
 fn epochs_before_the_anchor_are_accepted_by_links() -> TestResult {
     let mut unknown = base()?;
     unknown.history_signing_roots.clear();
+    unknown.next_operator_public_key = Some(public(NEW_OPERATOR));
     let first = signed_by(unknown, OLD_OPERATOR)?;
     let second = successor(&first, 2, |_| {})?;
     assert_eq!(
@@ -1684,6 +1685,11 @@ fn trust_pins_must_name_an_ancestor_their_key_signs() -> TestResult {
     assert_eq!(
         check_conformance_trust_pins_v1(&[&first, &wrong], &old, pinned(&first)?),
         Err(PinError::Signer(AdmissionError::OperatorSignature))
+    );
+    // Pinned at that record, the pinned key is its signer whatever was announced before it.
+    assert_eq!(
+        check_conformance_trust_pins_v1(&[&first, &wrong], &old, pinned(&wrong)?),
+        Ok(())
     );
     let rooted = successor_by(&first, 2, NEW_OPERATOR, |p| {
         p.next_operator_public_key = None;
