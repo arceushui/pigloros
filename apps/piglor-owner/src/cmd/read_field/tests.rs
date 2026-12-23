@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use pos_core::{
     CanonicalBytes, EventDraft, EventStore, KeyIdentityV1, KeyRoleV1, Kind, OwnerIdV1, Timeline,
 };
-use pos_crypto::subject_data::SUBJECT_DATA_EVENT_TYPE;
+use pos_crypto::subject_data::{SubjectDataV1, SUBJECT_DATA_EVENT_TYPE};
 use pos_crypto::subject_key::subject_owner_id;
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
 use pos_store::sqlite::owner_key_destruction_support::record_key_destruction;
@@ -336,5 +336,44 @@ fn a_value_under_a_destroyed_epoch_is_refused_before_any_ceremony() -> TestResul
 fn a_destruction_of_an_unregistered_epoch_is_refused() -> TestResult {
     let fixture = seeded()?;
     assert!(record_destruction(&fixture, 9, false).is_err());
+    Ok(())
+}
+
+/// Rewrite only the epoch in the clear header of the one stored value.
+fn rename_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult {
+    let connection = rusqlite::Connection::open(fixture.store_path())?;
+    let payload: Vec<u8> = connection.query_row(
+        "SELECT payload FROM events WHERE event_type = ?1",
+        [SUBJECT_DATA_EVENT_TYPE],
+        |row| row.get(0),
+    )?;
+    let renamed = (0..payload.len())
+        .filter(|index| payload[*index] == from)
+        .map(|index| {
+            let mut candidate = payload.clone();
+            candidate[index] = to;
+            candidate
+        })
+        .find(|candidate| {
+            SubjectDataV1::from_bytes(candidate)
+                .is_ok_and(|data| data.ciphertext().epoch() == u64::from(to))
+        })
+        .ok_or("no header epoch")?;
+    connection.execute(
+        "UPDATE events SET payload = ?1 WHERE event_type = ?2",
+        rusqlite::params![renamed, SUBJECT_DATA_EVENT_TYPE],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_header_epoch_that_is_not_the_values_key_is_refused_by_the_read() -> TestResult {
+    let (fixture, _) = rotated()?;
+    rename_header_epoch(&fixture, 1, 2)?;
+    let before = requests(&fixture);
+    let mut env = fixture.env();
+    let asked = request(&fixture);
+    assert_refused(&mut env, &fixture, &asked, CliError::ReadRefused);
+    assert!(requests(&fixture) > before);
     Ok(())
 }
