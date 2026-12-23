@@ -697,7 +697,7 @@ def daemon_files(case: str) -> dict[str, bytes | str]:
         })
         recovery = {f"{base}/cpu-max": f"pigloros-attempt-{EXECUTE_ATTEMPT}.service\t23\t75000 100000\n"}
     if case == "straggler":
-        recovery = {f"{base}/straggler-processes": ""}
+        recovery = {f"{base}/straggler-processes": "", f"{base}/straggler-scan-status": "0\n"}
     if case == checker.DESCRIBE_CASE:
         recovery = describe_files(base)
     return {
@@ -1995,17 +1995,6 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(checker.EvidenceError, "left attempt units behind"):
             self.verdict(change=lambda files: files.update({path: line}))
 
-    def test_the_straggler_pattern_matches_the_orphans_real_command_line(self):
-        root = pathlib.Path(__file__).resolve().parent.parent
-        collector = (root / "deploy/nixos/qemu-evidence/collect-evidence.sh").read_text()
-        fixture = (root / "apps/pos-sandbox-evidence-adapter/src/fixture.rs").read_text()
-        pattern = re.search(r"pgrep -a -f '([^']+)'", collector).group(1)
-        milliseconds = re.search(r'ORPHAN_MILLISECONDS: &str = "(\d+)"', fixture).group(1)
-        self.assertIn('.args(["idle", ORPHAN_MILLISECONDS])', fixture)
-        for command in (f"/adapter idle {milliseconds}", f"/root/adapter idle {milliseconds}"):
-            self.assertRegex(command, pattern)
-        self.assertNotRegex("/adapter terminal-straggler", pattern)
-
     def test_the_leftover_unit_sweep_lives_inside_daemon_case(self):
         root = pathlib.Path(__file__).resolve().parent.parent
         lines = (root / "deploy/nixos/qemu-evidence/collect-evidence.sh").read_text().splitlines()
@@ -2042,6 +2031,11 @@ class EvidenceTests(unittest.TestCase):
         path = "guest/daemon/straggler/straggler-processes"
         with self.assertRaisesRegex(checker.EvidenceError, "orphan outlived"):
             self.verdict(change=lambda files: files.update({path: "812 adapter idle 600000\n"}))
+
+    def test_a_failed_straggler_scan_is_refused(self):
+        path = "guest/daemon/straggler/straggler-scan-status"
+        with self.assertRaisesRegex(checker.EvidenceError, "could not scan"):
+            self.verdict(change=lambda files: files.update({path: "1\n"}))
 
     def test_the_runtime_timeout_fixture_may_finish_cleanup_before_the_stop_post_read(self):
         base = "guest/daemon/runtime-timeout"

@@ -41,6 +41,7 @@ mod conformance_waiver;
 mod conformance_withdrawal;
 pub mod counterfactual;
 mod execution_profile;
+mod execution_profile_rules;
 mod non_interference;
 mod non_interference_report;
 mod plugin_trust_bridge;
@@ -154,6 +155,17 @@ pub use execution_profile::{
     ExecutionProfileCapabilitiesV1, ExecutionProfileCompatibilityV1,
     ExecutionProfileContractErrorV1, ExecutionProfileV1, EXECUTION_PROFILE_MAGIC_V1,
     MAX_EXECUTION_PROFILE_BYTES_V1,
+};
+pub use execution_profile_rules::{
+    budget_digest_v1, check_deterministic_pairing_v1, check_execution_profile_v1,
+    check_failure_policy_dossier_item_v1, evaluator_identity_digest_v1, numeric_profile_digest_v1,
+    scheduler_digest_v1, validate_artifact_rules_v1, validate_release_table_v1,
+    ArtifactRuleValuesV1, CheckedExecutionProfileV1, DeploymentAnchorV1, DeploymentScopeV1,
+    DeploymentTupleV1, ExecutionProfileRowV1, ExecutionProfileRuleErrorV1,
+    FailurePolicyDossierItemV1, ReleaseFailurePolicyV1, ReviewedTreeFileV1,
+    AIR_GAPPED_CLOSURE_PREFIX_V1, BUDGET_DIGEST_DOMAIN_V1, CLASSIFICATION_BUNDLE_PREFIX_V1,
+    EVALUATOR_IDENTITY_DOMAIN_V1, EVALUATOR_IDENTITY_PREFIX_V1, FAILURE_POLICY_PREFIX_V1,
+    NUMERIC_DIGEST_DOMAIN_V1, SCHEDULER_DIGEST_DOMAIN_V1, UNKNOWN_EDGE_POLICY_PREFIX_V1,
 };
 pub use non_interference::{
     execute_non_interference_pair, execute_wave8_non_interference_matrix,

@@ -1411,6 +1411,20 @@ impl GatewayAuthorization {
             })
     }
 
+    /// The actors the leaf grant of the pinned authority acts as.
+    #[must_use]
+    pub fn granted_actors(&self) -> Vec<EntityId> {
+        self.pinned()
+            .view
+            .authority()
+            .chain()
+            .grants()
+            .last()
+            .into_iter()
+            .flat_map(|leaf| leaf.scope().actor_entity_ids().iter().copied())
+            .collect()
+    }
+
     /// The current pinned authority; replacement only swaps a complete
     /// snapshot, so a poisoned lock still holds a whole one.
     fn pinned(&self) -> Arc<GatewayPinnedAuthorityV1> {
