@@ -1,5 +1,6 @@
-//! The `OwnTracks` and local Fork provisioning offline commands have no
-//! owner-store form: on an installed store each refuses before writing a row.
+//! The `OwnTracks`, local Fork provisioning, world-bodies provisioning and
+//! erasure-admissions writing commands have no owner-store form: on an
+//! installed store each refuses before writing a row.
 
 use std::{
     fs,
@@ -9,16 +10,21 @@ use std::{
 
 use pos_core::{EntityId, EventStore};
 use pos_crypto::key_roles::SigningKeyMaterial;
+use pos_local_erasure_loader::WORLD_BODIES_CREDENTIAL_NAME;
 use pos_store::sqlite::SqliteStore;
 
 use crate::{
+    erasure_admissions,
     local_fork_service::{provision_local_fork_admission_authority, tests as fork_fixtures},
     mode_profile::{bind_test_store, GatewayModeProfileIdV1},
     owntracks,
     store_installation::{install_gateway_store_v1, OwnerStoreInstallationV1},
+    world_bodies::provision_world_bodies_from_credentials,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const WORLD_BODIES: &str = "schema_version = 1\nbodies = [\"01ARZ3NDEKTSV4RRFFQ69G5FAV\"]\n";
 
 const POLICY: &str = "schema_version = 1\nconsent_identity = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nconsent_revision = 1\npolicy_version = 1\nbinding_revision = 1\nwithdrawn = false\npurpose = \"local_pairing\"\nprecision = \"exact\"\nsource_time_bucket = \"minute\"\nvisibility = \"paired_devices_only\"\n";
 
@@ -119,6 +125,26 @@ impl Fixture {
         provision_local_fork_admission_authority(&self.database(), &credentials)?;
         Ok(())
     }
+
+    fn provision_world_bodies(&self) -> TestResult {
+        let credentials = self.file("credentials");
+        fs::create_dir(&credentials)?;
+        fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700))?;
+        write_credential(
+            &credentials.join(WORLD_BODIES_CREDENTIAL_NAME),
+            WORLD_BODIES.as_bytes(),
+        )?;
+        provision_world_bodies_from_credentials(&self.database(), &credentials)?;
+        Ok(())
+    }
+
+    fn close_admissions(&self) -> TestResult {
+        admissions(&["close", &self.database()])
+    }
+
+    fn open_admissions(&self) -> TestResult {
+        admissions(&["open", &self.database()])
+    }
 }
 
 fn private_directory() -> TestResult<tempfile::TempDir> {
@@ -179,6 +205,12 @@ fn write_credential(path: &Path, bytes: &[u8]) -> TestResult {
 fn owntracks(arguments: &[&str]) -> TestResult {
     let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
     owntracks::execute(&arguments)?;
+    Ok(())
+}
+
+fn admissions(arguments: &[&str]) -> TestResult {
+    let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+    erasure_admissions::execute(&arguments)?;
     Ok(())
 }
 
@@ -245,6 +277,34 @@ fn local_fork_provisioning_refuses_an_installed_store_before_writing() -> TestRe
         None,
         Fixture::provision_fork_authority,
         "protected namespace",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn world_bodies_provisioning_refuses_an_installed_store_before_writing() -> TestResult {
+    refused_once_installed(
+        None,
+        Fixture::provision_world_bodies,
+        "the local erasure store cannot be read",
+    )?;
+    Ok(())
+}
+
+const ADMISSIONS_REFUSAL: &str = "erasure admissions record is unavailable";
+
+#[test]
+fn erasure_admissions_close_refuses_an_installed_store_before_writing() -> TestResult {
+    refused_once_installed(None, Fixture::close_admissions, ADMISSIONS_REFUSAL)?;
+    Ok(())
+}
+
+#[test]
+fn erasure_admissions_open_refuses_an_installed_store_before_writing() -> TestResult {
+    refused_once_installed(
+        Some(Fixture::close_admissions),
+        Fixture::open_admissions,
+        ADMISSIONS_REFUSAL,
     )?;
     Ok(())
 }
