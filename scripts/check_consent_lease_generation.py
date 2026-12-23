@@ -75,7 +75,7 @@ LEAF_CODE = """
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ConsentLeaseGenerationV1 {
     number: NonZeroU64,
     instance: [u8; 16],
