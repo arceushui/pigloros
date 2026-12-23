@@ -1614,10 +1614,6 @@ jobs:
         with:
           tool: cargo-nextest@0.9.146
           fallback: none
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: asan-nightly-2026-07-01
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo nextest archive with ASan
         env:
           RUSTC_BOOTSTRAP: "1"
@@ -1673,7 +1669,7 @@ jobs:
           compression-level: 0
 
   # Shards do not compile: they run tests from the asan-build archive, so
-  # rust-src and rust-cache are intentionally absent.
+  # rust-src is intentionally absent.
   asan:
     name: asan shard (${{ matrix.shard }})
     needs: &standard-stage-needs
