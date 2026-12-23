@@ -229,7 +229,8 @@ pub trait ConformancePublicationStorePortV1 {
         bytes: &[u8],
     ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1>;
 
-    /// Delete an object or a report index. Every other entry is permanent.
+    /// Delete a report index or a removable object. Trust policies, TPS1 snapshots, build
+    /// provenance and every other entry are permanent.
     ///
     /// # Errors
     /// Returns `RemovalForbidden` for a permanent entry and `ObjectMissing` for an absent one.
