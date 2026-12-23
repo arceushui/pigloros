@@ -997,7 +997,7 @@ fn an_owner_store_refuses_an_unshared_authority_everywhere() -> TestResult {
         .bind_consent_authority(permit)
         .err()
         .ok_or("an unshared permit was bound")?;
-    assert!(refused.to_string().contains("only a leased consent permit"));
+    assert!(refused.to_string().contains(crate::UNLEASED_PERMIT_REFUSAL));
     assert!(view
         .append_unshared_consent_revocation(
             TimelineId::new(),

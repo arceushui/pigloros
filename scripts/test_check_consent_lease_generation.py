@@ -180,7 +180,7 @@ class ConsentLeaseGenerationPolicyTests(unittest.TestCase):
             f"pub fn second(v: NonZeroU64) -> {TY} {{ {TY}(v) }}",
         ]:
             self.assert_refused(LEAF_SOURCE, LEAF_CODE + extra)
-        derived = LEAF_CODE.replace("PartialOrd)]", "PartialOrd, serde::Deserialize)]")
+        derived = LEAF_CODE.replace("PartialEq)]", "PartialEq, serde::Deserialize)]")
         self.assert_refused(LEAF_SOURCE, derived)
         self.assert_refused(f"{HOME}/src/extra.rs", "")
         self.assert_refused(f"{HOME}/build.rs", "fn main() {}")

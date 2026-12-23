@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -20,7 +20,7 @@ use pos_store::{
 };
 
 use crate::{
-    executor::ForkAdmissionSlotV1,
+    executor::{counterfactual::timelines::CounterfactualTimelinesV1, ForkAdmissionSlotV1},
     local_erasure_composition::{
         LocalErasureDriverTaskV1, LocalErasureServeInputsV1, LocalErasureServeV1,
         LocalErasureStartV1, LOCAL_ERASURE_SERVE_CREDENTIAL_NAMES,
@@ -31,6 +31,7 @@ use crate::{
     local_fork_classifier_profile::ForkClassifierProfileV1,
     local_fork_coordinator::{
         open_fork_admission_session, reconcile_startup, LocalForkAdmissionCoordinatorV1,
+        SharedCounterfactualTimelinesV1,
     },
     local_fork_listener::bind_pathname_listener,
     mode_profile::{
@@ -43,7 +44,7 @@ use crate::{
         announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
         stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
     },
-    AppState, Gateway, LedgerConfig, LedgerWriteMode, OwnTracksOwnerKey,
+    AppState, Gateway, GatewayAuthorization, LedgerConfig, LedgerWriteMode, OwnTracksOwnerKey,
 };
 
 type ServeError = Box<dyn std::error::Error + Send + Sync>;
@@ -359,16 +360,20 @@ fn open_with_credentials(
         credentials.policy().clone(),
         profile.into_sources(),
     );
-    let (gateway, submitter) = crate::local_principal::load_host_local_principal(&mut host, mode)
-        .and_then(|authorization| {
-        Gateway::new_with_fork_admission_erasure_host(
-            host,
-            owntracks_owner_key,
-            slot,
-            authorization,
-        )
-        .map_err(io::Error::other)
-    })?;
+    let (counterfactual_timelines, (gateway, submitter)) =
+        crate::local_principal::load_host_local_principal(&mut host, mode).and_then(
+            |authorization| {
+                let timelines = seeded_counterfactual_timelines(authorization.as_ref());
+                Gateway::new_with_fork_admission_erasure_host(
+                    host,
+                    owntracks_owner_key,
+                    slot,
+                    authorization,
+                )
+                .map(|gateway| (timelines, gateway))
+                .map_err(io::Error::other)
+            },
+        )?;
     let coordinator = LocalForkAdmissionCoordinatorV1::new(
         credentials,
         record,
@@ -376,8 +381,24 @@ fn open_with_credentials(
         Box::new(submitter),
         mode.stale_signal(),
         gateway.host_timelines(),
+        counterfactual_timelines,
     );
     Ok((gateway, coordinator))
+}
+
+/// The counterfactual set holding the results root of every granted actor,
+/// which may exist before any claim records it.
+fn seeded_counterfactual_timelines(
+    authorization: Option<&GatewayAuthorization>,
+) -> SharedCounterfactualTimelinesV1 {
+    let mut timelines = CounterfactualTimelinesV1::default();
+    for actor in authorization
+        .into_iter()
+        .flat_map(GatewayAuthorization::granted_actors)
+    {
+        timelines.insert_actor(actor.inner());
+    }
+    Arc::new(RwLock::new(timelines))
 }
 
 /// Run the read-only FCP1 preflight on the host adapter before the FAO1 open
@@ -520,6 +541,7 @@ fn managed_credentials(
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests {
     use super::*;
+    use crate::executor::counterfactual::timelines::actor_results_root;
     use pos_runtime::ErasureCoordinatorCompositionV1;
     use std::net::SocketAddr;
 
@@ -1703,6 +1725,107 @@ pub mod tests {
             assert_eq!(request(&world.socket, &payload, false)?, rejected(4));
         }
         stop(&world, gateway, listener).await?;
+        Ok(())
+    }
+
+    fn serving_world_with_results_roots(
+        roots: [TimelineId; 2],
+    ) -> TestResult<(World, Gateway, LocalForkAdmissionListenerV1)> {
+        let (world, _) = provisioned_world(&[])?;
+        create_results_roots(&world, roots)?;
+        let (gateway, listener) = start(&world, &ErasureCoordinatorCompositionV1::closed())?;
+        Ok((world, gateway, listener))
+    }
+
+    fn open_closed_host(world: &World) -> TestResult<ErasureExecutionHostV1> {
+        Ok(crate::startup::open_recovered_erasure_host(
+            pos_store::StoreConfig::Sqlite {
+                path: world.path()?.to_owned(),
+            },
+            crate::startup::GatewayHostStoreV1::Standard,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )?)
+    }
+
+    fn create_results_roots(world: &World, roots: [TimelineId; 2]) -> TestResult {
+        let mut host = open_closed_host(world)?;
+        for root in roots {
+            host.command_sender()?
+                .open_root_timeline(root, "counterfactual-results")?;
+        }
+        Ok(())
+    }
+
+    fn fork_of(world: &World, operation: u8, parent: TimelineId) -> TestResult<Vec<u8>> {
+        let payload = fork_payload(operation, parent)?;
+        Ok(request(&world.socket, &payload, false)?)
+    }
+
+    /// Bind, then ask to Fork each parent in turn and return both responses.
+    fn bind_and_fork(world: &World, parents: [TimelineId; 2]) -> TestResult<[Vec<u8>; 2]> {
+        assert_eq!(
+            &request(&world.socket, &bind_payload(50), false)?[..10],
+            &BIND_OK
+        );
+        let first = fork_of(world, 51, parents[0])?;
+        let second = fork_of(world, 52, parents[1])?;
+        Ok([first, second])
+    }
+
+    #[tokio::test]
+    async fn listener_refuses_a_granted_actors_results_root_as_a_fork_parent() -> TestResult {
+        let granted = actor_results_root(fork_test_actor().inner());
+        let ungranted = actor_results_root(ulid::Ulid::from_bytes([9; 16]));
+        let (world, gateway, listener) = serving_world_with_results_roots([granted, ungranted])?;
+        let [refused, admitted] = bind_and_fork(&world, [granted, ungranted])?;
+        assert_eq!(refused, rejected(4));
+        assert_ne!(fork_result(&admitted)?.0, ungranted);
+        stop(&world, gateway, listener).await?;
+        Ok(())
+    }
+
+    fn provisioned_actors_store(
+        actors: [pos_core::EntityId; 2],
+    ) -> TestResult<pos_store::memory::MemoryStore> {
+        let mut store = pos_store::memory::MemoryStore::new();
+        crate::local_principal::provision_local_principal(
+            &mut store,
+            &crate::local_principal::LocalPrincipalProvisionV1::try_new(
+                &pos_core::PrincipalRefV1::try_new([7; 16], "local")?,
+                actors,
+                [crate::GatewayOperationV1::READ_EVENTS],
+            )?,
+        )?;
+        Ok(store)
+    }
+
+    #[test]
+    fn every_granted_actors_results_root_is_seeded() -> TestResult {
+        let actors = [fork_test_actor(), pos_core::EntityId::new()];
+        let store = provisioned_actors_store(actors)?;
+        let authorization = crate::local_principal::load_local_principal(&store)?;
+        let seeded = seeded_counterfactual_timelines(authorization.as_ref());
+        let mut expected = CounterfactualTimelinesV1::default();
+        for actor in actors {
+            expected.insert_actor(actor.inner());
+        }
+        assert_eq!(
+            *seeded.read().map_err(|_| "poisoned counterfactual set")?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_mode_the_store_does_not_record_composes_no_gateway() -> TestResult {
+        let (world, _) = provisioned_world(&[])?;
+        let host = crate::mode_profile::test_attach_host(open_closed_host(&world)?, &test_mode());
+        let other = crate::mode_profile::test_binding(GatewayModeProfileIdV1::AirGapped, []);
+        let refused = open_with_credentials(host, current_peer_managed()?, None, &other);
+        assert_eq!(
+            refused.err().map(|error| error.to_string()),
+            Some(crate::mode_profile::GatewayModeErrorV1::ModeMismatch.to_string())
+        );
         Ok(())
     }
 

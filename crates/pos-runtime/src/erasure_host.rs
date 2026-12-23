@@ -2964,6 +2964,7 @@ impl ErasureExecutionHostV1 {
         }
         self.state = HostStateV1::Closed;
         self.inventory = None;
+        self.fence_readiness = None;
         let Ok(inventory) = query
             .verified_inventory_with_limits(limits)
             .and_then(|inventory| self.verify_ready_inventory(inventory, limits))

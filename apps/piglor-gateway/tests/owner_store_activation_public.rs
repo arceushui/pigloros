@@ -1,6 +1,7 @@
 //! Activation of the owner store on Linux, through the public seams of the
-//! Gateway and without its `test-support` feature: the binary binds and
-//! installs the store, and the Gateway starts over it under its lease.
+//! Gateway and without its `test-support` feature: the binary binds the store,
+//! the installation command installs it, and the Gateway starts over it under
+//! its lease.
 #![cfg(target_os = "linux")]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
@@ -23,6 +24,7 @@ mod tests {
     use piglor_gateway::profile_serve::{
         start_owner_store_gateway, ProfileServeErrorV1, ProfileServeInputsV1, ProfileServedV1,
     };
+    use piglor_gateway::store_installation::execute;
     use piglor_gateway::{router_for_addr, AppState, LedgerConfig};
     use pos_core::EntityId;
     use rustix::process::{kill_process, Pid, Signal};
@@ -99,11 +101,12 @@ mod tests {
                 provision_local_principal_from_credentials(&path, principal.path())?;
             }
             let signer = credential(SIGNER, &[7; 32])?;
-            let installed = Command::new(GATEWAY)
-                .args(["install-owner-store", &path])
-                .env("CREDENTIALS_DIRECTORY", signer.path())
-                .output()?;
-            assert!(installed.status.success(), "{installed:?}");
+            // The command of the installer unit: the binary accepts only that
+            // unit's credential directory.
+            assert_eq!(
+                execute(std::slice::from_ref(&path), Some(signer.path()))?,
+                "Owner store installed"
+            );
             Ok(Self {
                 _directory: directory,
                 signer,

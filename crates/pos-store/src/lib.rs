@@ -1510,6 +1510,11 @@ fn resolve_import_event_key(
     Ok(*public_key)
 }
 
+/// The refusal of a permit without a lease generation where only the profile
+/// composition binds.
+pub(crate) const UNLEASED_PERMIT_REFUSAL: &str =
+    "profile composition binds only a leased consent permit";
+
 /// The consent permit bound to one store adapter (ADR-137 L8). A store
 /// carries the Gateway's [`pos_core::ConsentAppendPermit`] or the owner's
 /// [`pos_core::OwnerConsentPermitV1`], never both, and each binding accepts
@@ -1552,7 +1557,7 @@ impl ConsentPermitBinding {
     ) -> Result<(), pos_core::CoreError> {
         if !self.accepts(permit.origin()) {
             return Err(pos_core::CoreError::Storage(
-                "an owner store binds only a leased consent permit".to_owned(),
+                UNLEASED_PERMIT_REFUSAL.to_owned(),
             ));
         }
         bind_consent_permit_once(
