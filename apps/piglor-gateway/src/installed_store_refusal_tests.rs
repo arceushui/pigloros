@@ -103,21 +103,8 @@ impl Fixture {
     /// store's main database.
     fn rows(&self) -> TestResult<Vec<String>> {
         let connection = rusqlite::Connection::open(self.database())?;
-        let mut snapshot = Vec::new();
-        for (label, query) in [
-            (
-                "sqlite_master",
-                "SELECT type, name, tbl_name, sql FROM sqlite_master",
-            ),
-            ("user_version", "PRAGMA user_version"),
-            ("application_id", "PRAGMA application_id"),
-        ] {
-            snapshot.append(&mut query_rows(&connection, label, query)?);
-        }
-        for table in tables(&connection)? {
-            let query = format!("SELECT * FROM \"{table}\"");
-            snapshot.append(&mut query_rows(&connection, &table, &query)?);
-        }
+        let mut snapshot = schema_and_versions(&connection)?;
+        snapshot.append(&mut every_table_row(&connection)?);
         Ok(snapshot)
     }
 
@@ -247,6 +234,32 @@ fn bound_store(path: &str) -> TestResult<String> {
     let mut store = SqliteStore::open(path)?;
     bind_test_store(&mut store, GatewayModeProfileIdV1::Local)?;
     Ok(store.create_timeline("fixture")?.id().to_string())
+}
+
+/// The whole schema, then the two header versions.
+fn schema_and_versions(connection: &rusqlite::Connection) -> TestResult<Vec<String>> {
+    let mut snapshot = Vec::new();
+    for (label, query) in [
+        (
+            "sqlite_master",
+            "SELECT type, name, tbl_name, sql FROM sqlite_master",
+        ),
+        ("user_version", "PRAGMA user_version"),
+        ("application_id", "PRAGMA application_id"),
+    ] {
+        snapshot.append(&mut query_rows(connection, label, query)?);
+    }
+    Ok(snapshot)
+}
+
+/// Every row of every table, table by table.
+fn every_table_row(connection: &rusqlite::Connection) -> TestResult<Vec<String>> {
+    let mut snapshot = Vec::new();
+    for table in tables(connection)? {
+        let query = format!("SELECT * FROM \"{table}\"");
+        snapshot.append(&mut query_rows(connection, &table, &query)?);
+    }
+    Ok(snapshot)
 }
 
 fn tables(connection: &rusqlite::Connection) -> TestResult<Vec<String>> {
