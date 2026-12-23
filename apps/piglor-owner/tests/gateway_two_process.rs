@@ -1,8 +1,12 @@
 #![cfg(any(test, feature = "test-support"))]
 #![cfg(all(target_os = "linux", feature = "test-support"))]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-//! An owner command whose append meets a Gateway, in a second process, that
-//! holds its `BEGIN IMMEDIATE` on the same installed store.
+//! An owner command that meets a Gateway, in a second process, holding a
+//! guarded `BEGIN IMMEDIATE` on the same installed store.
+//!
+//! The command finds the transaction at its first store access after the
+//! grant's ceremony opens, the key registry read of the write API, and is
+//! refused there.
 //!
 //! The Gateway is the test binary itself, re-executed with the store directory
 //! in its environment and an exact filter for `child_entry`. It takes the
@@ -17,10 +21,10 @@ mod tests {
     use std::io::{self, BufRead, BufReader, Write as _};
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::mpsc::{self, Receiver};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use piglor_owner::app::execute;
     use piglor_owner::env::Env;
@@ -36,8 +40,10 @@ mod tests {
     const DIRECTORY: &str = "PIGLOROS_GATEWAY_PEER_DIRECTORY";
     const HELD: &str = "PEER-HELD";
     const DONE: &str = "PEER-DONE";
-    /// The bound on the wait for one line of a healthy peer, which answers at once.
+    /// The total wait for one line of the peer, and for its exit.
     const BOUND: Duration = Duration::from_mins(2);
+    /// The pause between two checks of a peer that is about to exit.
+    const POLL: Duration = Duration::from_millis(5);
 
     /// A Gateway peer process, killed and reaped when dropped.
     struct Peer {
@@ -70,10 +76,13 @@ mod tests {
             Ok(Self { child, lines })
         }
 
-        /// The next line that starts with `prefix`; a peer that ends first fails.
+        /// The first line that starts with `prefix`, within `BOUND` in total; a
+        /// peer that ends first fails.
         fn line_with(&self, prefix: &str) -> TestResult<String> {
+            let deadline = Instant::now() + BOUND;
             loop {
-                let line = self.lines.recv_timeout(BOUND)?;
+                let left = deadline.saturating_duration_since(Instant::now());
+                let line = self.lines.recv_timeout(left)?;
                 if line.starts_with(prefix) {
                     return Ok(line);
                 }
@@ -89,8 +98,25 @@ mod tests {
         /// Wait for the peer's last line and its successful exit.
         fn finish(mut self) -> TestResult {
             self.line_with(DONE)?;
-            assert!(self.child.wait()?.success());
-            Ok(())
+            let deadline = Instant::now() + BOUND;
+            loop {
+                if let Some(status) = self.poll(deadline)? {
+                    assert!(status.success(), "the Gateway peer failed: {status}");
+                    return Ok(());
+                }
+                std::thread::sleep(POLL);
+            }
+        }
+
+        /// The exit status if the peer has exited; kill it once `deadline` has
+        /// passed.
+        fn poll(&mut self, deadline: Instant) -> TestResult<Option<ExitStatus>> {
+            let status = self.child.try_wait()?;
+            if status.is_none() && Instant::now() >= deadline {
+                self.child.kill()?;
+                return Err("the Gateway peer did not exit within the bound".into());
+            }
+            Ok(status)
         }
     }
 
@@ -142,14 +168,15 @@ mod tests {
     struct HoldAtCeremony {
         env: SoftEnv,
         directory: PathBuf,
-        gateway: Option<Peer>,
+        gateway: Option<(Peer, Vec<String>)>,
     }
 
     impl HoldAtCeremony {
-        fn hold(&self) -> TestResult<Peer> {
+        /// The held peer and every row of the store while it holds.
+        fn hold(&self) -> TestResult<(Peer, Vec<String>)> {
             let peer = Peer::spawn(&self.directory)?;
             peer.line_with(HELD)?;
-            Ok(peer)
+            Ok((peer, all_rows(&self.directory)?))
         }
     }
 
@@ -188,10 +215,10 @@ mod tests {
         }
 
         fn authenticator(&mut self) -> Result<Self::Port, CliError> {
-            let peer = self
+            let held = self
                 .hold()
                 .map_err(|_| CliError::AuthenticatorUnavailable)?;
-            self.gateway = Some(peer);
+            self.gateway = Some(held);
             self.env.authenticator()
         }
 
@@ -268,19 +295,57 @@ mod tests {
         Ok(store.read(local_principal_consent_timeline(), range)?)
     }
 
-    /// Release what a refused command keeps until its process exits.
-    fn end_owner_process(fixture: &Installed) -> TestResult {
-        let directory = store_directory(fixture)?;
-        reclaim_retained_connections_for_test();
-        release_retired_roots_in(&directory);
-        let metadata = fs::metadata(fixture.store_path())?;
-        release_claimed_identity_for_test([metadata.dev(), metadata.ino()]);
-        Ok(())
+    /// Releases what a refused command keeps until its process exits, when run
+    /// and again when dropped, so a failed test keeps no claim.
+    struct Release(PathBuf);
+
+    impl Release {
+        fn run(&self) {
+            reclaim_retained_connections_for_test();
+            if let Some(directory) = self.0.parent() {
+                release_retired_roots_in(directory);
+            }
+            if let Ok(metadata) = fs::metadata(&self.0) {
+                release_claimed_identity_for_test([metadata.dev(), metadata.ino()]);
+            }
+        }
+    }
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.run();
+        }
+    }
+
+    /// Every row of every table of the store's main database.
+    fn all_rows(directory: &Path) -> TestResult<Vec<String>> {
+        let connection = rusqlite::Connection::open(directory.join(MAIN))?;
+        let tables = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut snapshot = Vec::new();
+        for table in tables {
+            let mut statement = connection.prepare(&format!("SELECT * FROM \"{table}\""))?;
+            let columns = statement.column_count();
+            let mut rows = statement
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                        .collect::<Result<Vec<_>, _>>()
+                })?
+                .map(|row| row.map(|values| format!("{table}: {values:?}")))
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.sort_unstable();
+            snapshot.append(&mut rows);
+        }
+        Ok(snapshot)
     }
 
     #[test]
-    fn an_owner_append_against_a_held_gateway_transaction_refuses_without_effect() -> TestResult {
+    fn a_grant_command_meeting_a_held_gateway_transaction_writes_nothing() -> TestResult {
         let fixture = Installed::enrolled()?;
+        let release = Release(fixture.store_path());
         let grantee = EntityId::new();
         let mut env = HoldAtCeremony {
             env: grant_environment(&fixture, grantee),
@@ -290,7 +355,7 @@ mod tests {
 
         let code = execute(&mut env, grant_arguments(&fixture));
 
-        let mut gateway = env.gateway.take().ok_or("the Gateway never held")?;
+        let (mut gateway, before) = env.gateway.take().ok_or("the Gateway never held")?;
         let writer = rusqlite::Connection::open(fixture.store_path())?;
         writer.busy_timeout(Duration::ZERO)?;
         assert!(writer.execute_batch("BEGIN IMMEDIATE").is_err());
@@ -299,9 +364,10 @@ mod tests {
         assert_eq!(env.env.stderr, CliError::WriteRefused.line().into_bytes());
         gateway.resume()?;
         gateway.finish()?;
+        assert_eq!(all_rows(&store_directory(&fixture)?)?, before);
         assert!(consent_events(&fixture)?.is_empty());
 
-        end_owner_process(&fixture)?;
+        release.run();
         assert_eq!(grant(&fixture, grantee), 0);
         assert_eq!(consent_events(&fixture)?.len(), 1);
         Ok(())

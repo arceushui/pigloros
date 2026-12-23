@@ -1,14 +1,20 @@
 #![cfg(any(test, feature = "test-support"))]
-//! A Gateway revocation on the installed store, with an owner grant committed
-//! by a second process between its intent and its append.
+//! The owner and the Gateway in two processes on one installed store: a
+//! revocation racing an owner grant, and an owner append meeting a Gateway
+//! write transaction.
 //!
-//! The second process is this test binary, re-executed with a grantee in its
-//! environment and an exact filter for `child_entry`. It appends one grant
-//! through the owner's consent write API, closes its store and exits.
+//! The second process is this test binary, re-executed with the store
+//! directory in its environment and an exact filter for `child_entry`. With a
+//! grantee it appends one grant through the owner's consent write API and
+//! exits; without one it is a Gateway that keeps a guarded transaction open
+//! until a line arrives on stdin.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::io::{self, BufRead, BufReader, Write as _};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pos_core::owner_consent_permit::mint_owner_consent_permit;
 use pos_core::{
@@ -23,7 +29,8 @@ use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
     SubjectRootKeyV1,
 };
-use pos_store::owner_store_binding::QualifiedSqliteStoreV1;
+use pos_store::owner_store_binding::{OwnerStoreContextV1, QualifiedSqliteStoreV1};
+use pos_store::owner_store_composition::OwnerStoreRootGuardV1;
 use pos_store::sqlite::consent_revocation_types::{
     ConsentRevocationAppendV1, ConsentRevocationIntentV1, ConsentRevocationOperationIdV1,
     ConsentRevocationPublishedStateV1, ConsentRevocationReceiptV1, ConsentRevocationRequestV1,
@@ -41,12 +48,17 @@ use pos_store::subject_data_consumer::{
 use ulid::Ulid;
 
 use super::second_writer::{derived, open_store, refused};
-use super::{no_sleep, open, private_directory, Fixture, TestResult};
+use super::{no_sleep, open, private_directory, Fixture, TestResult, MAIN};
 use crate::erasure_host::ErasureExecutionHostV1;
 use crate::{ConsentRevocationJournalV1, GatewayRevocationSignerV1};
 
-const GRANTEE: &str = "PIGLOROS_REVOCATION_RACE_GRANTEE";
-const DIRECTORY: &str = "PIGLOROS_REVOCATION_RACE_DIRECTORY";
+const GRANTEE: &str = "PIGLOROS_TWO_PROCESS_GRANTEE";
+const DIRECTORY: &str = "PIGLOROS_TWO_PROCESS_DIRECTORY";
+const HELD: &str = "PEER-HELD";
+/// The total wait for one line of the second process, and for its exit.
+const BOUND: Duration = Duration::from_mins(2);
+/// The pause between two checks of a process that is about to exit.
+const POLL: Duration = Duration::from_millis(5);
 
 const fn subject() -> EntityId {
     EntityId::from_ulid(Ulid::from_bytes([0x22; 16]))
@@ -201,14 +213,18 @@ fn owner_store(directory: &Path) -> TestResult<(QualifiedSqliteStoreV1, OwnerCon
 
 fn write_grant(
     (store, permit): (&mut QualifiedSqliteStoreV1, OwnerConsentPermitV1),
+    (keys, nonces): (
+        &mut SubjectKeyringV1,
+        &mut dyn SubjectNonceReservationPortV1,
+    ),
     mac_key: &SubjectAppendMacKeyV1,
     grantee: EntityId,
-) -> TestResult {
+) -> Result<(), SubjectDataConsumerErrorV1> {
     let document = grantee.inner().to_bytes();
     append_owner_consent_grant(
         store,
-        &mut unlocked_keyring()?,
-        &mut Counters(0),
+        keys,
+        nonces,
         mac_key,
         &OwnerConsentGrantAppendV1 {
             timeline_id: consent_timeline(),
@@ -228,8 +244,8 @@ fn write_grant(
             permit,
             signing: &owner_signing(),
         },
-    )?;
-    Ok(())
+    )
+    .map(|_| ())
 }
 
 /// The owner's receipt MAC key, in a private directory that lives with it.
@@ -242,41 +258,269 @@ fn receipt_key() -> TestResult<(tempfile::TempDir, SubjectAppendMacKeyV1)> {
 fn append_grant(directory: &Path, grantee: EntityId) -> TestResult {
     let (mut store, permit) = owner_store(directory)?;
     let (_state, mac_key) = receipt_key()?;
-    write_grant((&mut store, permit), &mac_key, grantee)?;
+    write_grant(
+        (&mut store, permit),
+        (&mut unlocked_keyring()?, &mut Counters(0)),
+        &mac_key,
+        grantee,
+    )?;
     store.close().map_err(refused)?;
     Ok(())
 }
 
-/// The child half: a normal run of the test binary has no grantee and passes
+/// The child half: a normal run of the test binary has no directory and passes
 /// at once.
 #[test]
 fn child_entry() -> TestResult {
-    let Ok(grantee) = std::env::var(GRANTEE) else {
+    let Ok(directory) = std::env::var(DIRECTORY) else {
         return Ok(());
     };
-    append_grant(
-        &PathBuf::from(std::env::var(DIRECTORY)?),
-        EntityId::from_ulid(Ulid::from_string(&grantee)?),
-    )
+    child_role(Path::new(&directory))
 }
 
-fn grant_in_second_process(directory: &Path, grantee: EntityId) -> TestResult {
-    let status = Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "erasure_host::qualified_store::tests::revocation_race::child_entry",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(GRANTEE, grantee.inner().to_string())
-        .env(DIRECTORY, directory)
-        .stdin(Stdio::null())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("the second process grant failed: {status}").into())
+fn child_role(directory: &Path) -> TestResult {
+    match std::env::var(GRANTEE) {
+        Ok(grantee) => append_grant(directory, EntityId::from_ulid(Ulid::from_string(&grantee)?)),
+        Err(_) => hold_a_write_transaction(directory),
     }
+}
+
+/// The Gateway's leased composition of the store.
+fn leased_store(directory: &Path) -> TestResult<QualifiedSqliteStoreV1> {
+    Ok(OwnerStoreRootGuardV1::lock_leased(directory, MAIN)?
+        .open(Arc::new(OwnerStoreContextV1::default()))?
+        .store)
+}
+
+fn report_and_wait() -> io::Result<()> {
+    writeln!(io::stdout(), "\n{HELD}")?;
+    io::stdin().lock().read_line(&mut String::new())?;
+    Ok(())
+}
+
+/// Keep one guarded `BEGIN IMMEDIATE` open until the parent resumes.
+fn hold_a_write_transaction(directory: &Path) -> TestResult {
+    let mut store = leased_store(directory)?;
+    store.guarded(|_| report_and_wait()).map_err(refused)??;
+    store.close().map_err(refused)?;
+    Ok(())
+}
+
+/// Forward the lines of the process's stdout to the returned channel from a
+/// thread that ends with the pipe.
+fn forward_lines(child: &mut Child) -> TestResult<Receiver<String>> {
+    let stdout = child.stdout.take().ok_or("child stdout is not piped")?;
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(lines)
+}
+
+/// A second process: killed and reaped when dropped.
+struct Peer {
+    child: Child,
+    lines: Receiver<String>,
+}
+
+impl Peer {
+    fn spawn(directory: &Path, grantee: Option<EntityId>) -> TestResult<Self> {
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "erasure_host::qualified_store::tests::two_process::child_entry",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(DIRECTORY, directory)
+            .envs(grantee.map(|grantee| (GRANTEE, grantee.inner().to_string())))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let lines = forward_lines(&mut child)?;
+        Ok(Self { child, lines })
+    }
+
+    /// The first line that starts with `prefix`, within `BOUND` in total.
+    fn line_with(&self, prefix: &str) -> TestResult<String> {
+        let deadline = Instant::now() + BOUND;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(left)?;
+            if line.starts_with(prefix) {
+                return Ok(line);
+            }
+        }
+    }
+
+    /// End the process's stdin and wait for it to succeed, within `BOUND`.
+    fn finish(mut self) -> TestResult {
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + BOUND;
+        loop {
+            if let Some(status) = self.poll(deadline)? {
+                assert!(status.success(), "the second process failed: {status}");
+                return Ok(());
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// The exit status if the process has exited; kill it once `deadline` has
+    /// passed.
+    fn poll(&mut self, deadline: Instant) -> TestResult<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_none() && Instant::now() >= deadline {
+            self.child.kill()?;
+            return Err("the second process did not exit within the bound".into());
+        }
+        Ok(status)
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+fn tables(connection: &rusqlite::Connection) -> TestResult<Vec<String>> {
+    let mut statement =
+        connection.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
+    let tables = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(tables)
+}
+
+fn table_rows(connection: &rusqlite::Connection, table: &str) -> TestResult<Vec<String>> {
+    let mut statement = connection.prepare(&format!("SELECT * FROM \"{table}\""))?;
+    let columns = statement.column_count();
+    let mut rows = statement
+        .query_map([], |row| {
+            (0..columns)
+                .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                .collect::<Result<Vec<_>, _>>()
+        })?
+        .map(|row| row.map(|values| format!("{table}: {values:?}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.sort_unstable();
+    Ok(rows)
+}
+
+/// Every row of every table of the store's main database.
+fn all_rows(directory: &Path) -> TestResult<Vec<String>> {
+    let connection = rusqlite::Connection::open(directory.join(MAIN))?;
+    let mut snapshot = Vec::new();
+    for table in tables(&connection)? {
+        snapshot.append(&mut table_rows(&connection, &table)?);
+    }
+    Ok(snapshot)
+}
+
+/// Nonce reservations that start the Gateway's write transaction on the first
+/// one, so it is taken after the owner's last read and before its append.
+struct ContendingNonces<'a> {
+    counters: Counters,
+    directory: &'a Path,
+    held: Option<(Peer, Vec<String>)>,
+}
+
+impl ContendingNonces<'_> {
+    fn hold(&self) -> TestResult<(Peer, Vec<String>)> {
+        let peer = Peer::spawn(self.directory, None)?;
+        peer.line_with(HELD)?;
+        Ok((peer, all_rows(self.directory)?))
+    }
+}
+
+impl SubjectNonceReservationPortV1 for ContendingNonces<'_> {
+    fn reserve_data_counter(
+        &mut self,
+        identity: KeyIdentityV1,
+        digest: Hash,
+    ) -> Result<u64, SubjectDataConsumerErrorV1> {
+        self.counters.reserve_data_counter(identity, digest)
+    }
+
+    fn reserve_bootstrap_counter(
+        &mut self,
+        identity: KeyIdentityV1,
+        digest: Hash,
+    ) -> Result<u64, SubjectDataConsumerErrorV1> {
+        if self.held.is_none() {
+            self.held = Some(
+                self.hold()
+                    .map_err(|_| SubjectDataConsumerErrorV1::NonceReservationRefused)?,
+            );
+        }
+        self.counters.reserve_bootstrap_counter(identity, digest)
+    }
+}
+
+/// The append that meets the Gateway's transaction is refused and leaves every
+/// row as it was. Returns those rows.
+fn refused_while_held(
+    directory: &Path,
+    (store, permit): (&mut QualifiedSqliteStoreV1, OwnerConsentPermitV1),
+    (keys, mac_key): (&mut SubjectKeyringV1, &SubjectAppendMacKeyV1),
+    grantee: EntityId,
+) -> TestResult<Vec<String>> {
+    let mut nonces = ContendingNonces {
+        counters: Counters(0),
+        directory,
+        held: None,
+    };
+    let refusal = write_grant((store, permit), (keys, &mut nonces), mac_key, grantee);
+    assert_eq!(refusal, Err(SubjectDataConsumerErrorV1::AppendRefused));
+    let (peer, before) = nonces.held.take().ok_or("the Gateway never held")?;
+    peer.finish()?;
+    assert_eq!(all_rows(directory)?, before);
+    Ok(before)
+}
+
+/// Append while the Gateway holds its transaction, then again once it has
+/// released it, on the same owner store.
+fn append_around_a_held_transaction(
+    directory: &Path,
+    (store, permit): (&mut QualifiedSqliteStoreV1, OwnerConsentPermitV1),
+    mac_key: &SubjectAppendMacKeyV1,
+) -> TestResult {
+    let mut keys = unlocked_keyring()?;
+    let grantee = EntityId::new();
+    let before = refused_while_held(
+        directory,
+        (&mut *store, permit),
+        (&mut keys, mac_key),
+        grantee,
+    )?;
+    write_grant(
+        (store, permit),
+        (&mut keys, &mut Counters(1)),
+        mac_key,
+        grantee,
+    )?;
+    assert_ne!(all_rows(directory)?, before);
+    Ok(())
+}
+
+fn owner_appends_around_a_held_transaction(directory: &Path) -> TestResult {
+    let (mut store, permit) = owner_store(directory)?;
+    let (_state, mac_key) = receipt_key()?;
+    append_around_a_held_transaction(directory, (&mut store, permit), &mac_key)?;
+    store.close().map_err(refused)?;
+    Ok(())
+}
+
+#[test]
+fn an_owner_append_meeting_a_held_gateway_transaction_writes_nothing() -> TestResult {
+    let fixture = Fixture::build(plant_consent_store)?;
+    owner_appends_around_a_held_transaction(fixture.directory.path())
 }
 
 /// What every journal write of the Gateway shares.
@@ -387,7 +631,7 @@ impl Gateway {
     }
 
     fn grant(&self, grantee: EntityId) -> TestResult {
-        grant_in_second_process(self.fixture.directory.path(), grantee)
+        Peer::spawn(self.fixture.directory.path(), Some(grantee))?.finish()
     }
 
     /// Commit the first grant in the second process and record the intent to

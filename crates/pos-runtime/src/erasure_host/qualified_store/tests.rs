@@ -41,8 +41,8 @@ use super::super::{
 };
 use super::QualifiedStorePortV1;
 
-mod revocation_race;
 mod second_writer;
+mod two_process;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
