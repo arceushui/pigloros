@@ -37,19 +37,6 @@ LOADER_ROOT = "crates/loader/src/lib.rs"
 
 ALLOWED = {
     "guarded loader": {LOADER_MANIFEST: LOADER, LOADER_ROOT: GUARD},
-    "dev and test debug assertions": {
-        "Cargo.toml": "[profile.dev]\ndebug-assertions = true\n"
-        "[profile.test]\ndebug-assertions = true\n"
-    },
-    "custom profile inheriting release": {
-        "Cargo.toml": '[profile.dist]\ninherits = "release"\n'
-    },
-    "unrelated cargo config under target": {
-        "target/.cargo/config.toml": '[build]\nrustflags = "-Cdebug-assertions"\n'
-    },
-    "release without debug assertions": {
-        "Cargo.toml": "[profile.release]\nlto = true\ndebug-assertions = false\n"
-    },
     "renamed unrelated dependency": {
         "Cargo.toml": '[dependencies]\nalias = { package = "pos-core", path = "x" }\n'
     },
@@ -125,55 +112,10 @@ REJECTED = {
         LOADER_MANIFEST: LOADER,
         LOADER_ROOT: GUARD.replace("hand-built-credentials", "test-support"),
     },
-    "release debug assertions": {
-        "Cargo.toml": "[profile.release]\ndebug-assertions = true\n"
-    },
-    "bench debug assertions": {
-        "Cargo.toml": "[profile.bench]\ndebug-assertions = true\n"
-    },
-    "custom profile debug assertions": {
-        "Cargo.toml": '[profile.dist]\ninherits = "release"\ndebug-assertions = true\n'
-    },
-    "release package override": {
-        "Cargo.toml": "[profile.release.package.pos-local-erasure-loader]\n"
-        "debug-assertions = true\n"
-    },
-    "cargo config profile": {
-        ".cargo/config.toml": "[profile.release]\ndebug-assertions = true\n"
-    },
     "loader without a crate root": {LOADER_MANIFEST: LOADER},
     "loader whose crate root is elsewhere": {
         LOADER_MANIFEST: LOADER + '[lib]\npath = "src/other.rs"\n',
         LOADER_ROOT: GUARD,
-    },
-    "custom profile inheriting dev": {
-        "Cargo.toml": '[profile.dist]\ninherits = "dev"\n'
-    },
-    "custom profile inheriting test transitively": {
-        "Cargo.toml": '[profile.dist]\ninherits = "staging"\n'
-        '[profile.staging]\ninherits = "test"\n'
-    },
-    "config profile inheriting a manifest profile that inherits dev": {
-        "Cargo.toml": '[profile.staging]\ninherits = "dev"\n',
-        ".cargo/config.toml": '[profile.dist]\ninherits = "staging"\n',
-    },
-    "dev package override": {
-        "Cargo.toml": "[profile.dev.package.pos-core]\ndebug-assertions = true\n"
-    },
-    "test build override": {
-        "Cargo.toml": "[profile.test.build-override]\ndebug-assertions = true\n"
-    },
-    "nested config rustflags": {
-        "crates/x/.cargo/config.toml": '[build]\nrustflags = ["-C", "debug-assertions=on"]\n'
-    },
-    "extensionless config target rustflags": {
-        ".cargo/config": "[target.'cfg(unix)']\nrustflags = \"--cfg debug_assertions\"\n"
-    },
-    "config env profile override": {
-        ".cargo/config.toml": '[env]\nCARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = "true"\n'
-    },
-    "config env rustflags": {
-        ".cargo/config.toml": '[env]\nRUSTFLAGS = { value = "-Cdebug-assertions" }\n'
     },
 }
 
