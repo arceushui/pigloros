@@ -80,7 +80,9 @@ composition-verified: they are not installed EPF1 profiles and claim no reproduc
   shared non-blocking lock on
   `<sqlite-path>.gateway-mode.lock`; `migrate-mode`, `erasure-admissions close|open` and, in `test-support` builds only,
   `install-owner-store <sqlite-path>` (which installs the owner coordination child of an existing
-  WAL store and never creates the main file) hold it exclusively. Offline writers need a
+  WAL store and never creates the main file) hold it exclusively. `install-owner-store` runs only
+  with the credential directory of its own unit,
+  `/run/credentials/piglor-gateway-owner-store-install.service`. Offline writers need a
   store a first `serve` has bound, and never bind one. An Air-Gapped store refuses `owntracks pair`
   and `rotate`. Only Gateway processes write a bound store; other hosts, such as `pos-experiment`,
   are refused.
@@ -440,6 +442,53 @@ Bind `127.0.0.1` to use the complete local Gateway API. The Compose default
 publishes the container only on the host loopback interface; an intentional
 public Ledger deployment may publish the container port because its
 non-loopback listener is spectator-only.
+
+## Owner store deployment
+
+A deployment with subject-data encryption runs the Gateway and `piglor-owner` as one OS user, the
+one who holds the active local seat: the owner store admits only its owner's user, and the security
+key is reachable only from that seat. A headless host with no such user is not supported, and no
+udev rule is shipped.
+
+These units do not work yet. `install-owner-store` and `serve --owner-store` exist only in
+`test-support` builds on Linux; a deployable build prints the usage for `install-owner-store` and
+exits 0. And the credential checks require a directory with mode `0700` owned by the service user,
+which systemd does not create, so a unit that loads a credential is refused.
+
+The units are in [`deploy/systemd/owner-store`](../../deploy/systemd/owner-store):
+
+| Order | Unit | Does |
+| --- | --- | --- |
+| 1 | [`piglor-gateway-owner-store-bootstrap.service`](../../deploy/systemd/owner-store/piglor-gateway-owner-store-bootstrap.service) | An ordinary `serve`, which creates the store and binds its [execution mode](#execution-mode) |
+| 2 | [`piglor-gateway-local-principal-provision.service`](../../deploy/systemd/owner-store/piglor-gateway-local-principal-provision.service) | Provisions the Local Principal |
+| 3 | [`piglor-gateway-owner-store-install.service`](../../deploy/systemd/owner-store/piglor-gateway-owner-store-install.service) | Installs the owner store |
+| 4 | [`piglor-gateway.service`](../../deploy/systemd/owner-store/piglor-gateway.service) | Serves the owner store |
+
+The second and fourth keep the names of the units in `deploy/systemd`, because each command accepts
+only the credential directory of its unit's name. A host installs one set, never both.
+
+Replace `<operator>` and `<operator group>` with the user and group, install the four units in
+`/etc/systemd/system`, and encrypt the two credentials, `pigloros.local-principal` (see
+[Local Principal](#local-principal)) and `pigloros.gateway-revocation-signer` (32 random bytes, an
+Ed25519 seed), into `/etc/credstore.encrypted` as shown there. Then, in this order, because an
+installed store refuses an ordinary open:
+
+1. `systemctl start piglor-gateway-owner-store-bootstrap.service`, then wait until
+   `curl http://127.0.0.1:8080/health` answers `200`: the unit counts as started before `serve` has
+   created and bound the store.
+2. `systemctl start piglor-gateway-local-principal-provision.service`, which stops the bootstrap
+   unit.
+3. Start the bootstrap unit again, wait for `/health` again and, as the subject, create the
+   subject's one root Timeline with `POST /v1/timelines`; the owner commands need exactly one, and only a provisioned store accepts
+   the request.
+4. `systemctl start piglor-gateway-owner-store-install.service`, which stops the bootstrap unit.
+5. `systemctl enable --now piglor-gateway.service`
+
+`piglor-owner` then runs in the operator's own login session, from a terminal, with the store path
+as its argument. The store and the credentials are not isolated from the operator's other
+processes: every process of that user, the rest of the desktop session included, can read the store
+files and, while a unit runs, its credentials, the revocation signer seed among them. The
+deployment trusts all of them.
 
 ## HTTP API
 
