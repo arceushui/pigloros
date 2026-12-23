@@ -598,7 +598,12 @@ mod tests {
         /// proof refuses a second connection in this one.
         fn second_writer(world: &World, change: &str) -> TestResult {
             let mut peer = Peer::spawn(MODE_WRITER, change, world.path(), MAIN, Stdio::null())?;
-            assert!(peer.reap()?.success());
+            let status = peer.reap()?;
+            assert!(
+                status.success(),
+                "mode writer failed:\n{}",
+                peer.lines.iter().collect::<Vec<_>>().join("\n")
+            );
             Ok(())
         }
 

@@ -307,6 +307,8 @@ static SPAWN_GATE: RwLock<()> = RwLock::new(());
 thread_local! {
     /// The shared fixtures this thread holds.
     static SHARED_HERE: Cell<usize> = const { Cell::new(0) };
+    /// Whether this thread holds an exclusive fixture.
+    static ALONE_HERE: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Beside {
@@ -319,7 +321,21 @@ impl Drop for Beside {
     }
 }
 
+struct Alone {
+    _gate: RwLockWriteGuard<'static, ()>,
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        ALONE_HERE.set(false);
+    }
+}
+
 fn beside_others() -> Box<dyn std::any::Any> {
+    assert!(
+        !ALONE_HERE.get(),
+        "a shared fixture would wait for the exclusive one this test holds"
+    );
     let gate = SPAWN_GATE.read().unwrap_or_else(PoisonError::into_inner);
     SHARED_HERE.set(SHARED_HERE.get() + 1);
     Box::new(Beside { _gate: gate })
@@ -329,16 +345,18 @@ fn beside_others() -> Box<dyn std::any::Any> {
 /// shared fixture.
 fn alone() -> Box<dyn std::any::Any> {
     assert!(
-        SHARED_HERE.get() == 0,
-        "an exclusive fixture would wait for the shared one this test holds"
+        SHARED_HERE.get() == 0 && !ALONE_HERE.get(),
+        "an exclusive fixture would wait for the one this test holds"
     );
-    loop {
+    let gate = loop {
         match SPAWN_GATE.try_write() {
-            Ok(guard) => return Box::new(guard),
-            Err(TryLockError::Poisoned(poisoned)) => return Box::new(poisoned.into_inner()),
+            Ok(guard) => break guard,
+            Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
         }
-    }
+    };
+    ALONE_HERE.set(true);
+    Box::new(Alone { _gate: gate })
 }
 
 impl Drop for Installed {
@@ -469,6 +487,10 @@ impl Installed {
     ///
     /// # Errors
     /// Returns the failure of creating the directories or the store.
+    ///
+    /// # Panics
+    /// When this thread already holds an exclusive fixture, as every other
+    /// constructor of a shared fixture does.
     pub fn new() -> TestResult<Self> {
         Self::build(true, 1, true)
     }
@@ -556,7 +578,7 @@ impl Installed {
     /// Returns the failure of creating the directories or the store.
     ///
     /// # Panics
-    /// When this thread already holds a fixture that others run beside.
+    /// When this thread already holds a fixture.
     pub fn new_alone() -> TestResult<Self> {
         let fixture = Self::empty_behind(alone())?;
         fixture.provision(true, 1, true)?;
@@ -570,7 +592,7 @@ impl Installed {
     /// Returns the failure of the fixture or of the enrollment.
     ///
     /// # Panics
-    /// When this thread already holds a fixture that others run beside.
+    /// When this thread already holds a fixture.
     pub fn enrolled_alone() -> TestResult<Self> {
         let fixture = Self::new_alone()?;
         fixture.enroll()?;
@@ -580,7 +602,7 @@ impl Installed {
     /// Whether no other fixture exists beside this one.
     #[must_use]
     pub fn runs_alone(&self) -> bool {
-        self.gate.is::<RwLockWriteGuard<'static, ()>>()
+        self.gate.is::<Alone>()
     }
 
     fn build(installed: bool, roots: usize, consent_timeline: bool) -> TestResult<Self> {
@@ -845,12 +867,17 @@ pub mod mode_writer {
     }
 
     #[test]
-    fn a_shared_fixture_does_not_run_alone_and_refuses_an_exclusive_one() -> TestResult {
+    fn a_fixture_that_would_wait_for_this_threads_own_panics() -> TestResult {
         let shared = Installed::new()?;
         assert!(!shared.runs_alone());
         assert!(std::panic::catch_unwind(Installed::new_alone).is_err());
         drop(shared);
-        assert!(Installed::new_alone()?.runs_alone());
+        let exclusive = Installed::new_alone()?;
+        assert!(exclusive.runs_alone());
+        assert!(std::panic::catch_unwind(Installed::new).is_err());
+        assert!(std::panic::catch_unwind(Installed::new_alone).is_err());
+        drop(exclusive);
+        assert!(!Installed::new()?.runs_alone());
         Ok(())
     }
 
