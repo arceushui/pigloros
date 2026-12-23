@@ -2,7 +2,7 @@
 // rustfmt style by hand.
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::fixtures::{
+use crate::composition_fallback_fixtures::{
     policy, Backend, Harness, OffsetHasher, Registry, RegistryError, TestResult, ALPHA, BETA, SCOPE,
 };
 use pos_core::{
@@ -480,7 +480,7 @@ fn a_rebase_promotes_the_candidate_and_restarts_its_chain() -> TestResult {
     let (mut h, first) = activated()?;
     let (b, c) = (h.world.b.clone(), h.world.c.clone());
     let mode = pos_core::FallbackActivationModeV1::Automatic;
-    let promoted = crate::fixtures::World::entry(ALPHA, &b, &[&c], mode)?;
+    let promoted = crate::composition_fallback_fixtures::World::entry(ALPHA, &b, &[&c], mode)?;
     let rebase = policy(vec![promoted, h.world.beta()?], Some(first.policy_digest()))?;
     h.declare(&rebase)??;
     let pair = FallbackRebasedEntryV1::new(ALPHA.to_owned(), b.digest())?;
@@ -524,7 +524,7 @@ fn a_withdrawal_freezes_the_entry_and_names_the_next_predecessor() -> TestResult
     let refused = h.declare(&stale_primary)?;
     assert_refused(&h, &before, refused, RegistryError::PrimaryNotEffective)?;
     let mode = pos_core::FallbackActivationModeV1::Manual;
-    let frozen = crate::fixtures::World::entry(ALPHA, &b, &[&c], mode)?;
+    let frozen = crate::composition_fallback_fixtures::World::entry(ALPHA, &b, &[&c], mode)?;
     let next = policy(vec![frozen], previous)?;
     let receipt = h.declare(&next)??;
     assert_eq!(receipt.row().state_revision(), 4);
@@ -631,7 +631,7 @@ fn a_fork_row_is_initialised_from_its_inherited_events() -> TestResult {
     assert_eq!(h.store.registry_row(SCOPE, fork)?, None);
     let (b, c) = (h.world.b.clone(), h.world.c.clone());
     let mode = pos_core::FallbackActivationModeV1::Automatic;
-    let promoted = crate::fixtures::World::entry(ALPHA, &b, &[&c], mode)?;
+    let promoted = crate::composition_fallback_fixtures::World::entry(ALPHA, &b, &[&c], mode)?;
     let own = policy(vec![promoted], Some(first.policy_digest()))?;
     let mut request = h.declaration(&own)?;
     request.target.timeline = fork;
