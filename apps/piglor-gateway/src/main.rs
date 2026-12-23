@@ -2473,16 +2473,24 @@ mod shutdown_signal_tests {
         assert!(super::interrupt_or(kill).is_err());
     }
 
-    #[tokio::test]
-    async fn serve_stops_only_when_a_source_completes() {
+    /// Polls `stop` once, so the outcome depends on no clock and never hangs.
+    fn polled_once(stop: impl std::future::Future<Output = ()>) -> std::task::Poll<()> {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        std::future::Future::poll(std::pin::pin!(stop), &mut context)
+    }
+
+    #[test]
+    fn serve_stops_only_when_a_source_completes() {
         let waiting = super::first_stop(Box::pin(std::future::pending()), std::future::pending());
-        let early = tokio::time::timeout(std::time::Duration::from_millis(50), waiting).await;
-        assert!(
-            early.is_err(),
+        assert_eq!(
+            polled_once(waiting),
+            std::task::Poll::Pending,
             "serve stopped without a shutdown or a signal"
         );
-        super::first_stop(Box::pin(async {}), std::future::pending()).await;
-        super::first_stop(Box::pin(std::future::pending()), async {}).await;
+        let shut_down = super::first_stop(Box::pin(async {}), std::future::pending());
+        assert_eq!(polled_once(shut_down), std::task::Poll::Ready(()));
+        let signalled = super::first_stop(Box::pin(std::future::pending()), async {});
+        assert_eq!(polled_once(signalled), std::task::Poll::Ready(()));
     }
 }
 
