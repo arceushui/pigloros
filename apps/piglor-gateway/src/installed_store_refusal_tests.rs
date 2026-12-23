@@ -46,6 +46,13 @@ impl Fixture {
         Ok(fixture)
     }
 
+    /// A prepared fixture whose store is then installed.
+    fn installed(prepare: Option<Step>) -> TestResult<Self> {
+        let fixture = Self::prepared(prepare)?;
+        fixture.install()?;
+        Ok(fixture)
+    }
+
     fn file(&self, name: &str) -> PathBuf {
         self.directory.path().join(name)
     }
@@ -190,8 +197,7 @@ fn refused_once_installed(
     refusal: &str,
 ) -> TestResult<Fixture> {
     command(&Fixture::prepared(prepare)?)?;
-    let installed = Fixture::prepared(prepare)?;
-    installed.install()?;
+    let installed = Fixture::installed(prepare)?;
     assert_refused_without_writing(&installed, command, refusal)?;
     Ok(installed)
 }
