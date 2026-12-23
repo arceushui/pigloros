@@ -73,7 +73,7 @@ LEAF_SOURCE = f"{HOME}/src/lib.rs"
 LEAF_CODE = """
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 use std::num::NonZeroU64;
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ConsentLeaseGenerationV1(NonZeroU64);
 impl ConsentLeaseGenerationV1 {
     #[cfg(any(test, feature = "test-support"))]

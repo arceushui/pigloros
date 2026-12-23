@@ -29,7 +29,7 @@
 use std::num::NonZeroU64;
 
 /// A non-zero consent lease generation.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ConsentLeaseGenerationV1(NonZeroU64);
 
 impl ConsentLeaseGenerationV1 {
