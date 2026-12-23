@@ -158,6 +158,10 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// A report's subject artifact, limitations text and evaluator release have no retention of
     /// their own: they go with the last report that names them.
     ///
+    /// A removal that stopped before its checkpoint is completed by calling this again: a stored
+    /// tombstone of the same artifact, CRT1 and profile is committed as it is, with the date and
+    /// stable major it records.
+    ///
     /// A removal that stopped after its checkpoint is completed by calling this again with that
     /// checkpoint's anchor: the existing tombstone is returned and every entry already gone
     /// counts as removed. Once a report's tombstone is checkpointed the report no longer
@@ -170,8 +174,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// `RemovalTooEarly` governance error before both bounds, `ReportNotPublished` for a report
     /// the manifest does not hold, `StillReferenced` for an object a published report names, and
     /// `DigestConflict` when the stored CRT1 has another digest than the requested one or when
-    /// the stored tombstone disagrees with the CRT1 or the request in its artifact kind,
-    /// artifact digest, retention record digest or profile digest.
+    /// the stored tombstone, checkpointed or not, disagrees with the CRT1 or the request in its
+    /// artifact kind, artifact digest, retention record digest or profile digest.
     ///
     /// A CRT1 belongs to the profile whose history names it and whose tombstone records that
     /// profile, so a removal resumed through another profile is refused.
@@ -212,7 +216,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                 listed,
             }
         } else {
-            let removal = tombstone_record(request, &retention);
+            let removal = self.uncommitted_tombstone(request, &retention)?;
             self.bind_removal(&writing, request, &target, removal, signer)?
         };
         let entries = match target {
@@ -228,6 +232,27 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             }
         }
         Ok((bound.removal, bound.anchor))
+    }
+
+    /// The tombstone to commit for a removal the manifest does not hold: the one a stopped
+    /// removal left in the store, or else a new one.
+    fn uncommitted_tombstone(
+        &self,
+        request: &RemovalRequestV1<'_>,
+        retention: &ConformanceRetentionV1,
+    ) -> Result<ConformanceRemovalV1, ConformancePublicationErrorV1> {
+        let entry = StoreEntryV1::Removal {
+            artifact_kind: retention.retired_artifact_kind,
+            artifact_digest: retention.retired_artifact_digest,
+        };
+        let stored = self
+            .store
+            .read(&entry, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
+            .and_then(|bytes| ConformanceRemovalV1::from_canonical_cbor(&bytes).ok());
+        let Some(removal) = stored else {
+            return Ok(tombstone_record(request, retention));
+        };
+        check_tombstone(&removal, request, retention).map(|()| removal)
     }
 
     /// Commit a first removal under a new checkpoint.

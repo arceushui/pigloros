@@ -28,12 +28,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, DirBuilderExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use support::publication_fixture::{
     copy_tree, forge_checkpoint, forge_publish, hex, init_store, manifest_key, other_signer, pins,
-    policy_bytes, signer_key_id, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS,
-    TRUSTED_UTC_SECOND,
+    policy_bytes, signer_key_id, sweep, tree_snapshot, with_signer, Inputs, Sandbox, HISTORY_SEED,
+    LIMITATIONS, TRUSTED_UTC_SECOND, VALID_THROUGH,
 };
 use support::revocations::revoke;
 use support::TestResult;
@@ -412,6 +412,66 @@ fn a_second_key_over_the_same_report_conflicts_at_the_index() -> TestResult {
         )))
     );
     assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+    Ok(())
+}
+
+/// Publish `inputs` and drop the checkpoint that commits them, as a stop before it would leave
+/// the store.
+fn stop_before_the_checkpoint(
+    sandbox: &Sandbox,
+    publisher: &mut Publisher,
+    inputs: &Inputs,
+) -> TestResult {
+    publish(sandbox, publisher, inputs)??;
+    let newest = sandbox.anchor()?.sequence.to_string();
+    fs::remove_dir_all(sandbox.path("store").join("checkpoints").join(newest))?;
+    Ok(())
+}
+
+#[test]
+fn an_unlisted_index_of_an_older_policy_is_replaced_and_a_listed_one_conflicts() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    stop_before_the_checkpoint(&sandbox, &mut publisher, &inputs)?;
+    let digest = inputs.report.report_digest;
+    let stale = fs::read(index_path(&sandbox, &digest))?;
+
+    let newer = with_newer_policy(&inputs, |_| {})?;
+    let anchor = sandbox.anchor()?;
+    newer.with_bundle(|trust| {
+        with_signer(HISTORY_SEED, |signer| {
+            publisher.renew_history_checkpoint_v1(anchor, trust, VALID_THROUGH, signer)
+        })
+    })??;
+    let receipt = publish(&sandbox, &mut publisher, &newer)??;
+    assert_eq!(receipt.outcome, PublicationOutcomeV1::Published);
+    assert_ne!(fs::read(index_path(&sandbox, &digest))?, stale);
+    let verified = verify(&sandbox, &publisher, &inputs)??;
+    assert_eq!(verified.index.record_digest, receipt.index_digest);
+
+    let mut second_signer = Inputs::build(LIMITATIONS, 8, |_| {})?;
+    second_signer.chain = newer.chain;
+    let before = tree_snapshot(&sandbox.path("store"))?;
+    assert_eq!(
+        publish(&sandbox, &mut publisher, &second_signer)?.err(),
+        Some(Error::DigestConflict(StoreEntryV1::ReportIndex(digest)))
+    );
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+    Ok(())
+}
+
+#[test]
+fn an_unlisted_index_equal_to_the_published_one_is_kept() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    stop_before_the_checkpoint(&sandbox, &mut publisher, &inputs)?;
+    let digest = inputs.report.report_digest;
+    let inode = fs::metadata(index_path(&sandbox, &digest))?.ino();
+    let receipt = publish(&sandbox, &mut publisher, &inputs)??;
+    assert_eq!(receipt.outcome, PublicationOutcomeV1::Published);
+    assert_eq!(fs::metadata(index_path(&sandbox, &digest))?.ino(), inode);
     Ok(())
 }
 

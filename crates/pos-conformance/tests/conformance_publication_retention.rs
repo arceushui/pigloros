@@ -684,6 +684,91 @@ fn a_tombstone_that_disagrees_with_its_retention_record_is_refused_before_deleti
 }
 
 #[test]
+fn a_removal_stopped_before_its_checkpoint_commits_the_stored_tombstone_later() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = failing(&sandbox, 0)?;
+    let inputs = Inputs::new()?;
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let (record, _) = retire(
+        &sandbox,
+        &mut publisher,
+        &inputs,
+        PROFILE,
+        ArtifactKind::FixtureBundle,
+        name,
+    )?;
+    assert_eq!(
+        remove(&sandbox, &mut publisher, &record, PROFILE, "2027-01-01", 2)?.err(),
+        Some(Error::StoreRead)
+    );
+    // Dropping the newest checkpoint leaves the tombstone file unbound.
+    let newest = sandbox.anchor()?.sequence;
+    fs::remove_dir_all(
+        sandbox
+            .path("store")
+            .join("checkpoints")
+            .join(newest.to_string()),
+    )?;
+
+    let mut resumed = resume_publisher(&sandbox)?;
+    let removal = remove(&sandbox, &mut resumed, &record, PROFILE, "2028-03-04", 3)??;
+    assert_eq!(removal.removal_date, "2027-01-01");
+    assert_eq!(removal.current_stable_major, 2);
+    assert_eq!(sandbox.anchor()?.sequence, newest);
+    assert_eq!(
+        manifest_value(&sandbox.path("store"), newest, &manifest_key(2, 6, &name))?,
+        Some(removal.record_digest)
+    );
+    assert!(!object_dir(&sandbox, "fixture-bundle", &name).exists());
+    Ok(())
+}
+
+#[test]
+fn an_unbound_tombstone_that_fails_its_check_is_a_conflict() -> TestResult {
+    for readable in [true, false] {
+        let (sandbox, mut publisher, inputs, mut store) = empty()?;
+        let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+        let (record, _) = retire(
+            &sandbox,
+            &mut publisher,
+            &inputs,
+            PROFILE,
+            ArtifactKind::FixtureBundle,
+            name,
+        )?;
+        let mut other = ConformanceRemovalV1 {
+            artifact_kind: ArtifactKind::FixtureBundle,
+            artifact_digest: name,
+            retention_record_digest: record.record_digest,
+            profile_digest: [6; 32],
+            removal_date: "2027-01-01".to_owned(),
+            current_stable_major: 2,
+            record_digest: [0; 32],
+        };
+        other.record_digest = other.computed_record_digest();
+        let bytes = if readable {
+            other.to_canonical_cbor()?
+        } else {
+            b"garbage".to_vec()
+        };
+        let tombstone = StoreEntryV1::Removal {
+            artifact_kind: ArtifactKind::FixtureBundle,
+            artifact_digest: name,
+        };
+        store.create(&tombstone, &bytes)?;
+        let before = sandbox.anchor()?;
+        assert_eq!(
+            remove(&sandbox, &mut publisher, &record, PROFILE, "2027-01-01", 2)?.err(),
+            Some(Error::DigestConflict(tombstone))
+        );
+        assert_eq!(sandbox.anchor()?, before);
+        assert!(object_dir(&sandbox, "fixture-bundle", &name).exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_leftover_staging_directory_is_cleaned_by_the_next_removal() -> TestResult {
     let (sandbox, _publisher, _inputs, mut store) = empty()?;
     let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;

@@ -6,8 +6,9 @@
 //! point of every change: it is written last, and a reader accepts nothing the newest checkpoint
 //! does not bind. The caller pins a checkpoint, so a store cannot be rolled back behind it.
 //! Nothing is rewritten: a correction or withdrawal is a new record, and the only way to delete
-//! anything is [`ConformancePublisherV1::remove_retired_v1`], which first checks the CRT1
-//! retention bounds. Every report is Local-relaxation engineering evidence, at most Candidate,
+//! anything published is [`ConformancePublisherV1::remove_retired_v1`], which first checks the
+//! CRT1 retention bounds. An index a stopped publication left, which no checkpoint lists, is
+//! replaced by the next publication of its report. Every report is Local-relaxation engineering evidence, at most Candidate,
 //! and never organizationally independent. A report is published only with the signed release
 //! statement of its evaluator binary, stored as an object beside the binary; the statement must
 //! be admitted by the trust policy, repeat the evaluator digests of the report and carry a
@@ -521,6 +522,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         if self.is_published(&writing, &index)? {
             return Ok(published(PublicationOutcomeV1::AlreadyPublished, anchor));
         }
+        self.drop_unlisted_index(index.report_digest, &index_bytes)?;
         let mut content = object_content(input, &index);
         content.push((
             StoreEntryV1::ReportIndex(index.report_digest),
@@ -570,6 +572,23 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             }
         }
         Ok(false)
+    }
+
+    /// Delete the index a stopped publication left for a report the manifest does not list, when
+    /// it is not the one being published.
+    fn drop_unlisted_index(
+        &mut self,
+        report_digest: [u8; 32],
+        index_bytes: &[u8],
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        let entry = StoreEntryV1::ReportIndex(report_digest);
+        match self
+            .store
+            .read(&entry, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
+        {
+            Some(stored) if stored != index_bytes => self.store.remove(&entry),
+            _ => Ok(()),
+        }
     }
 
     /// Publish new history segments and the records and list segments they add, in append-only

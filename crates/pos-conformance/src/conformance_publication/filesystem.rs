@@ -12,7 +12,7 @@ use super::checkpoint::{admit_history_signer, checkpoint_error, trust_content, C
 use super::{
     admission, ConformanceHistoryAnchorV1, ConformancePublicationErrorV1,
     ConformancePublicationStorePortV1, ConformanceTrustBundleV1, CreateOutcomeV1,
-    PublishedObjectKindV1, StoreEntryV1, StoreRecordKindV1,
+    PublishedObjectKindV1, PublishedObjectV1, StoreEntryV1, StoreRecordKindV1,
     CONFORMANCE_PUBLICATION_STORE_MARKER_V1,
 };
 use crate::atomic_tree_publication::{
@@ -21,7 +21,8 @@ use crate::atomic_tree_publication::{
 use crate::{
     hex_digest, sign_history_checkpoint_v1, ConformanceGovernanceErrorV1,
     ConformanceHistoryCheckpointRequestV1, ConformanceHistoryCheckpointV1,
-    ConformanceHistoryPredecessorV1, ConformanceHistoryRecordKindV1 as Kind, HistorySignerV1,
+    ConformanceHistoryPredecessorV1, ConformanceHistoryRecordKindV1 as Kind,
+    ConformanceTrustPolicyV1, HistorySignerV1,
 };
 use pos_core::KeyRegistrySigningPortV1;
 use std::borrow::Cow;
@@ -104,8 +105,9 @@ impl FilesystemPublicationStoreV1 {
     ///
     /// # Errors
     /// Returns `StoreIdReserved` for an owner-local store with a project store id, a refused
-    /// store id, trust bundle, history signer or validity window, or the refusal of the atomic
-    /// writer, including `DestinationExists`. Nothing is written unless everything is.
+    /// store id, trust bundle, history signer or validity window, `ObjectMissing` for a CTP1
+    /// chain that starts after its first policy, or the refusal of the atomic writer, including
+    /// `DestinationExists`. Nothing is written unless everything is.
     pub fn init_v1<R: KeyRegistrySigningPortV1>(
         root: &Path,
         input: &ConformanceStoreInitV1<'_>,
@@ -113,6 +115,7 @@ impl FilesystemPublicationStoreV1 {
     ) -> Result<ConformanceHistoryAnchorV1, ConformancePublicationErrorV1> {
         check_store_id(input.instance, input.store_id)?;
         let admission = admission(&input.trust)?;
+        check_chain_start(input.trust.policy_chain)?;
         let trusted_second = input.trust.pins.trusted_utc_second;
         admit_history_signer(&admission, trusted_second, signer)?;
         let request = ConformanceHistoryCheckpointRequestV1 {
@@ -415,6 +418,21 @@ fn check_store_id(
         return Err(ConformancePublicationErrorV1::StoreIdReserved);
     }
     Ok(())
+}
+
+/// Refuse a CTP1 chain whose oldest policy has a predecessor: a new store would lack it, and
+/// readers follow the stored policies back to the first one.
+fn check_chain_start(chain: &[&[u8]]) -> Result<(), ConformancePublicationErrorV1> {
+    chain
+        .first()
+        .and_then(|bytes| ConformanceTrustPolicyV1::from_canonical_cbor(bytes).ok())
+        .and_then(|policy| policy.previous_policy_digest)
+        .map_or(Ok(()), |name| {
+            let kind = PublishedObjectKindV1::TrustPolicy;
+            Err(ConformancePublicationErrorV1::ObjectMissing(
+                StoreEntryV1::Object(PublishedObjectV1 { kind, name }),
+            ))
+        })
 }
 
 /// Publish the whole tree of a new store: the marker, every category and `entries`.

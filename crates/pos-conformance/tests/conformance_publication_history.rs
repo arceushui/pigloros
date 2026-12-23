@@ -10,7 +10,8 @@ use pos_conformance::conformance_publication::{
     ConformanceHistoryAnchorV1, ConformancePublicationErrorV1 as Error,
     ConformancePublicationStorePortV1, ConformancePublisherV1, ConformanceStoreInitV1,
     ConformanceStoreInstanceV1, CreateOutcomeV1, FilesystemPublicationStoreV1,
-    GovernancePublicationV1, RemovalRequestV1, StoreEntryV1,
+    GovernancePublicationV1, PublishedObjectKindV1, PublishedObjectV1, RemovalRequestV1,
+    StoreEntryV1,
 };
 use pos_conformance::{
     ConformanceArtifactKindV1, ConformanceGovernanceErrorV1, ConformanceHistoryCheckpointV1,
@@ -26,9 +27,9 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use support::publication_fixture::{
     anchor_at, checkpoint_at, checkpoint_path, chs1, forge_checkpoint, hex, history_signer,
-    manifest_key, manifest_value, policy_bytes, registered, sweep, tree_snapshot, with_signer,
-    Inputs, Sandbox, HISTORY_SEED, LATER_VALID_THROUGH, LIMITATIONS, STORE_ID, STORE_NONCE,
-    TRUSTED_UTC_SECOND, VALID_THROUGH,
+    manifest_key, manifest_value, pins, policy_bytes, registered, sweep, tree_snapshot,
+    with_signer, Inputs, Sandbox, HISTORY_SEED, LATER_VALID_THROUGH, LIMITATIONS, STORE_ID,
+    STORE_NONCE, TRUSTED_UTC_SECOND, VALID_THROUGH,
 };
 use support::revocations::revoke;
 use support::TestResult;
@@ -490,6 +491,38 @@ fn an_owner_local_store_cannot_take_a_project_store_id() -> TestResult {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_store_is_not_created_from_a_chain_that_lacks_its_first_policy() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut inputs = with_epoch(&Inputs::new()?, |_| {})?;
+    let first = inputs.chain.remove(0);
+    inputs.pins = pins(&inputs.chain[0], TRUSTED_UTC_SECOND)?;
+    let root = sandbox.path("refused");
+    let refused = inputs.with_bundle(|trust| {
+        let input = ConformanceStoreInitV1 {
+            instance: ConformanceStoreInstanceV1::Project,
+            store_id: STORE_ID,
+            store_nonce: STORE_NONCE,
+            trust: *trust,
+            valid_through: VALID_THROUGH,
+        };
+        with_signer(HISTORY_SEED, |signer| {
+            FilesystemPublicationStoreV1::init_v1(&root, &input, signer).err()
+        })
+    })?;
+    assert_eq!(
+        refused,
+        Some(Error::ObjectMissing(StoreEntryV1::Object(
+            PublishedObjectV1 {
+                kind: PublishedObjectKindV1::TrustPolicy,
+                name: *blake3::hash(&first).as_bytes(),
+            }
+        )))
+    );
+    assert!(!root.exists());
     Ok(())
 }
 
