@@ -1,7 +1,6 @@
 //! Activation of the owner store on Linux, through the public seams of the
-//! Gateway and the owner and without the Gateway's `test-support` feature: the
-//! binary binds and installs the store, the Gateway starts over it under its
-//! lease, and the owner acts on a Timeline the Gateway created.
+//! Gateway and without its `test-support` feature: the binary binds and
+//! installs the store, and the Gateway starts over it under its lease.
 #![cfg(target_os = "linux")]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
@@ -25,11 +24,7 @@ mod tests {
         start_owner_store_gateway, ProfileServeErrorV1, ProfileServeInputsV1, ProfileServedV1,
     };
     use piglor_gateway::{router_for_addr, AppState, LedgerConfig};
-    use piglor_owner::command::{Command as OwnerCommand, Request as OwnerRequest};
-    use piglor_owner::error::CliError;
-    use piglor_owner::linux_env::LinuxEnv;
     use pos_core::EntityId;
-    use pos_store::owner_store_composition::release_retired_roots_in;
     use rustix::process::{kill_process, Pid, Signal};
     use tower::ServiceExt as _;
 
@@ -75,7 +70,8 @@ mod tests {
     /// An installed store, with `actor` as the Local Principal's actor when one
     /// is given.
     struct Installed {
-        directory: tempfile::TempDir,
+        /// Keeps the store's directory until the test ends.
+        _directory: tempfile::TempDir,
         signer: tempfile::TempDir,
         path: String,
     }
@@ -109,7 +105,7 @@ mod tests {
                 .output()?;
             assert!(installed.status.success(), "{installed:?}");
             Ok(Self {
-                directory,
+                _directory: directory,
                 signer,
                 path,
             })
@@ -132,19 +128,8 @@ mod tests {
         }
     }
 
-    /// The owner's real Linux environment with no authenticator attached.
-    fn owner_without_authenticator(state: &Path) -> LinuxEnv {
-        LinuxEnv::new(
-            state.join("no-hidraw"),
-            state.join("no-dev"),
-            state.join("no-tty"),
-            Some(state.as_os_str().to_owned()),
-            None,
-        )
-    }
-
     #[tokio::test]
-    async fn the_gateway_serves_the_installed_store_and_the_owner_acts_on_it() -> TestResult {
+    async fn the_gateway_serves_the_installed_store() -> TestResult {
         let actor = EntityId::new();
         let store = Installed::new(Some(actor))?;
 
@@ -172,30 +157,6 @@ mod tests {
             .await?;
         assert_eq!(response.status(), StatusCode::CREATED);
         served.gateway.shutdown().await?;
-        drop(served);
-        // The Gateway and the owner are two processes in a deployment; this
-        // gives the second one the store the first one released.
-        release_retired_roots_in(store.directory.path());
-
-        let state = private_directory()?;
-        let mut owner = owner_without_authenticator(state.path());
-        let enroll = |subject| OwnerRequest {
-            command: OwnerCommand::Enroll,
-            subject,
-            store: store.path.clone().into(),
-            tag: None,
-        };
-        // A subject with no Timeline is refused before any ceremony.
-        assert_eq!(
-            piglor_owner::cmd::run(&mut owner, &enroll(EntityId::new())),
-            Err(CliError::SubjectUnavailable)
-        );
-        // The Timeline the Gateway created is the subject's: enrollment gets as
-        // far as the security key, which this host does not have.
-        assert_eq!(
-            piglor_owner::cmd::run(&mut owner, &enroll(actor)),
-            Err(CliError::AuthenticatorUnavailable)
-        );
         Ok(())
     }
 

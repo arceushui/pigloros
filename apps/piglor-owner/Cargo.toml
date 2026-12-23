@@ -65,7 +65,12 @@ ulid = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+axum = { workspace = true }
+piglor-gateway = { path = "../piglor-gateway" }
+piglor-ledger = { path = "../piglor-ledger" }
 rustix = { workspace = true, features = ["termios", "process", "pty"] }
+tokio = { workspace = true }
+tower = { workspace = true }
 
 [lints]
 workspace = true
