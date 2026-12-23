@@ -14,15 +14,16 @@ use pos_core::owner_consent_permit::mint_owner_consent_permit;
 use pos_core::{
     AppendDedupScope, CanonicalBytes, ConsentAppendPermit, ConsentAuthority,
     ConsentAuthorityOriginV1, ConsentLeaseGenerationV1, ConsentRevokedV1, EntityId,
-    ErasureContainmentGateV1, Event, EventDraft, EventStore, Hash, KeyIdentityV1,
-    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, OwnerIdV1, Seq, SeqRange, TimelineId,
-    TimelineMeta, TimelineMode, EVENT_TYPE_CONSENT_REVOKED_V1,
+    ErasureContainmentGateV1, Event, EventDraft, EventId, EventStore, Hash, KeyIdentityV1,
+    KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, OwnerConsentPermitV1, OwnerIdV1, Seq,
+    SeqRange, TimelineId, TimelineMeta, TimelineMode, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::subject_key::{
     subject_owner_id, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1,
     SubjectRootKeyV1,
 };
+use pos_store::owner_store_binding::QualifiedSqliteStoreV1;
 use pos_store::sqlite::consent_revocation_types::{
     ConsentRevocationAppendV1, ConsentRevocationIntentV1, ConsentRevocationOperationIdV1,
     ConsentRevocationPublishedStateV1, ConsentRevocationReceiptV1, ConsentRevocationRequestV1,
@@ -42,7 +43,7 @@ use ulid::Ulid;
 use super::second_writer::{derived, open_store, refused};
 use super::{no_sleep, open, private_directory, Fixture, TestResult};
 use crate::erasure_host::ErasureExecutionHostV1;
-use crate::GatewayRevocationSignerV1;
+use crate::{ConsentRevocationJournalV1, GatewayRevocationSignerV1};
 
 const GRANTEE: &str = "PIGLOROS_REVOCATION_RACE_GRANTEE";
 const DIRECTORY: &str = "PIGLOROS_REVOCATION_RACE_DIRECTORY";
@@ -83,30 +84,35 @@ fn signer_registration(identity: KeyIdentityV1, key: &SigningKeyMaterial) -> Key
     )
 }
 
-fn registry() -> TestResult<KeyRegistryStateV1> {
-    let mut registry = KeyRegistryStateV1::new();
+fn encryption_identity() -> TestResult<KeyIdentityV1> {
+    Ok(KeyIdentityV1::from_parts(
+        OwnerIdV1::new(subject_owner_id(subject())?)?,
+        KeyRoleV1::SubjectDataEncryption,
+        1,
+    ))
+}
+
+fn register_signers(registry: &mut KeyRegistryStateV1) -> TestResult {
     registry.register_owner_process_key(signer_registration(owner_identity(), &owner_signing()))?;
     registry.register_key(signer_registration(
         gateway_identity(),
         &signing("race-gateway-signer"),
     ))?;
-    let encryption = KeyIdentityV1::from_parts(
-        OwnerIdV1::new(subject_owner_id(subject())?)?,
-        KeyRoleV1::SubjectDataEncryption,
-        1,
-    );
+    Ok(())
+}
+
+fn registry() -> TestResult<KeyRegistryStateV1> {
+    let mut registry = KeyRegistryStateV1::new();
+    register_signers(&mut registry)?;
     registry.register_key(KeyRegistrationV1::new(
-        encryption,
+        encryption_identity()?,
         subject_root().material_digest(),
         None,
     ))?;
     Ok(registry)
 }
 
-/// The consent Timeline and the keys of both processes, planted before the
-/// store is installed.
-fn plant_consent_store(path: &Path) -> TestResult {
-    let mut store = SqliteStore::open(path.to_str().ok_or("path")?)?;
+fn create_consent_timeline(store: &mut SqliteStore) -> TestResult {
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     store.create_timeline_with_meta(TimelineMeta {
         id: consent_timeline(),
@@ -115,6 +121,18 @@ fn plant_consent_store(path: &Path) -> TestResult {
         owner: None,
         fork_point: None,
     })?;
+    Ok(())
+}
+
+fn ordinary_store(path: &Path) -> TestResult<SqliteStore> {
+    Ok(SqliteStore::open(path.to_str().ok_or("path")?)?)
+}
+
+/// The consent Timeline and the keys of both processes, planted before the
+/// store is installed.
+fn plant_consent_store(path: &Path) -> TestResult {
+    let mut store = ordinary_store(path)?;
+    create_consent_timeline(&mut store)?;
     store.save_key_registry(&registry()?)?;
     Ok(())
 }
@@ -173,18 +191,25 @@ fn unlocked_keyring() -> TestResult<SubjectKeyringV1> {
     Ok(keys)
 }
 
-fn append_grant(directory: &Path, grantee: EntityId) -> TestResult {
+/// The owner process's composition of the store, with its consent permit bound.
+fn owner_store(directory: &Path) -> TestResult<(QualifiedSqliteStoreV1, OwnerConsentPermitV1)> {
     let mut store = open_store(directory)?;
     let permit = mint_owner_consent_permit()?;
     bind_owner_consent_permit(&mut store, permit).map_err(refused)?;
-    let state = private_directory()?;
-    let mac_key = SubjectAppendMacKeyV1::load_or_create(state.path())?;
+    Ok((store, permit))
+}
+
+fn write_grant(
+    (store, permit): (&mut QualifiedSqliteStoreV1, OwnerConsentPermitV1),
+    mac_key: &SubjectAppendMacKeyV1,
+    grantee: EntityId,
+) -> TestResult {
     let document = grantee.inner().to_bytes();
     append_owner_consent_grant(
-        &mut store,
+        store,
         &mut unlocked_keyring()?,
         &mut Counters(0),
-        &mac_key,
+        mac_key,
         &OwnerConsentGrantAppendV1 {
             timeline_id: consent_timeline(),
             epoch: 1,
@@ -204,6 +229,20 @@ fn append_grant(directory: &Path, grantee: EntityId) -> TestResult {
             signing: &owner_signing(),
         },
     )?;
+    Ok(())
+}
+
+/// The owner's receipt MAC key, in a private directory that lives with it.
+fn receipt_key() -> TestResult<(tempfile::TempDir, SubjectAppendMacKeyV1)> {
+    let state = private_directory()?;
+    let mac_key = SubjectAppendMacKeyV1::load_or_create(state.path())?;
+    Ok((state, mac_key))
+}
+
+fn append_grant(directory: &Path, grantee: EntityId) -> TestResult {
+    let (mut store, permit) = owner_store(directory)?;
+    let (_state, mac_key) = receipt_key()?;
+    write_grant((&mut store, permit), &mac_key, grantee)?;
     store.close().map_err(refused)?;
     Ok(())
 }
@@ -248,6 +287,13 @@ struct SessionV1 {
     generation: ConsentLeaseGenerationV1,
 }
 
+fn journal(host: &mut ErasureExecutionHostV1) -> TestResult<ConsentRevocationJournalV1<'_>> {
+    Ok(host
+        .command_sender()?
+        .consent_revocation_journal()?
+        .ok_or("the view carries a journal")?)
+}
+
 /// Append the session's revocation at `fence` for one journal operation.
 fn append_revocation(
     host: &mut ErasureExecutionHostV1,
@@ -266,11 +312,7 @@ fn append_revocation(
         cleanup_scope: AppendDedupScope::from_keyed_hash(derived("race-cleanup")),
         operation_id,
     };
-    let journal = host
-        .command_sender()?
-        .consent_revocation_journal()?
-        .ok_or("the view carries a journal")?;
-    Ok(journal
+    Ok(journal(host)?
         .append(&append, session.generation, &mut no_sleep)
         .map_err(refused)?)
 }
@@ -285,105 +327,170 @@ fn revocation(request: &ConsentRevocationRequestV1, fence: u64) -> TestResult<Ca
     .encode()?)
 }
 
-/// The session's consent Timeline, read through the host.
-fn consent_events(
-    host: &mut ErasureExecutionHostV1,
-    authority: &ConsentAuthority,
-) -> TestResult<Vec<Event>> {
-    let range = SeqRange {
-        from: Seq::ZERO,
-        to: None,
-    };
-    Ok(host
-        .read_sender()?
-        .read_in_consent_snapshot(authority, &mut no_sleep, |store| {
-            store.read(consent_timeline(), range)
-        })
-        .map_err(refused)?)
+/// The Gateway host over the installed store. The fixture is last, so the host
+/// is dropped before it.
+struct Gateway {
+    host: ErasureExecutionHostV1,
+    authority: ConsentAuthority,
+    session: SessionV1,
+    fixture: Fixture,
 }
 
-#[test]
-fn a_revocation_racing_a_second_process_grant_commits_on_the_successor_fence() -> TestResult {
-    let fixture = Fixture::build(plant_consent_store)?;
-    let directory = fixture.directory.path();
+fn open_host(fixture: &Fixture) -> TestResult<(ErasureExecutionHostV1, ConsentLeaseGenerationV1)> {
     let (view, generation) = fixture.view()?;
     let generation = generation.ok_or("a leased composition carries a generation")?;
-    let mut host = open(view)?;
+    Ok((open(view)?, generation))
+}
+
+fn install_signer(host: &mut ErasureExecutionHostV1) -> TestResult {
     host.install_consent_revocation_signer(GatewayRevocationSignerV1::from_registered_seed(
         gateway_identity(),
         &derived::<32>("race-gateway-signer"),
         &registry()?,
     )?);
+    Ok(())
+}
+
+fn authorize(
+    host: &mut ErasureExecutionHostV1,
+    generation: ConsentLeaseGenerationV1,
+) -> TestResult<(ConsentAuthority, ConsentAppendPermit)> {
+    install_signer(host)?;
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Leased(generation));
     let permit = authority.serving_append_permit()?;
     host.bind_consent_authority(permit)?;
+    Ok((authority, permit))
+}
 
-    let grantee = EntityId::new();
-    grant_in_second_process(directory, grantee)?;
-    let session = SessionV1 {
-        request: ConsentRevocationRequestV1 {
+impl Gateway {
+    fn set_up() -> TestResult<Self> {
+        let fixture = Fixture::build(plant_consent_store)?;
+        let (mut host, generation) = open_host(&fixture)?;
+        let (authority, permit) = authorize(&mut host, generation)?;
+        let request = ConsentRevocationRequestV1 {
             timeline: consent_timeline(),
             subject_id: subject(),
-            grantee_id: grantee,
+            grantee_id: EntityId::new(),
             grant_seq: 1,
-        },
-        permit,
-        generation,
-    };
-    let intent = host
-        .command_sender()?
-        .consent_revocation_journal()?
-        .ok_or("the view carries a journal")?
-        .begin_intent(
-            &session.request,
+        };
+        let session = SessionV1 {
+            request,
+            permit,
             generation,
-            ConsentRevocationPublishedStateV1::Active,
-            &mut no_sleep,
-        )
-        .map_err(refused)?;
-    let ConsentRevocationIntentV1::Recorded {
-        operation_id,
-        requested_fence,
-    } = intent
-    else {
-        return Err(format!("expected a recorded intent, got {intent:?}").into());
-    };
-    assert_eq!(requested_fence, 2);
+        };
+        Ok(Self {
+            host,
+            authority,
+            session,
+            fixture,
+        })
+    }
 
-    grant_in_second_process(directory, EntityId::new())?;
-    let moved = append_revocation(&mut host, session, (operation_id, requested_fence))?;
-    let ConsentRevocationAppendV1::CoordinateChanged {
-        successor,
-        requested_fence: successor_fence,
-    } = moved
-    else {
-        return Err(format!("expected a moved coordinate, got {moved:?}").into());
-    };
-    assert_eq!(successor_fence, 3);
-    assert_ne!(successor, operation_id);
+    fn grant(&self, grantee: EntityId) -> TestResult {
+        grant_in_second_process(self.fixture.directory.path(), grantee)
+    }
 
-    let committed = append_revocation(&mut host, session, (successor, successor_fence))?;
-    let ConsentRevocationAppendV1::Receipt(ConsentRevocationReceiptV1::Committed { event_id }) =
-        committed
-    else {
-        return Err(format!("expected a committed revocation, got {committed:?}").into());
-    };
+    /// Commit the first grant in the second process and record the intent to
+    /// revoke it.
+    fn intend(&mut self) -> TestResult<(ConsentRevocationOperationIdV1, u64)> {
+        let session = self.session;
+        self.grant(session.request.grantee_id)?;
+        let intent = journal(&mut self.host)?
+            .begin_intent(
+                &session.request,
+                session.generation,
+                ConsentRevocationPublishedStateV1::Active,
+                &mut no_sleep,
+            )
+            .map_err(refused)?;
+        let ConsentRevocationIntentV1::Recorded {
+            operation_id,
+            requested_fence,
+        } = intent
+        else {
+            return Err(format!("expected a recorded intent, got {intent:?}").into());
+        };
+        Ok((operation_id, requested_fence))
+    }
 
-    let events = consent_events(&mut host, &authority)?;
-    let sequences: Vec<u64> = events.iter().map(|event| event.seq.as_u64()).collect();
-    assert_eq!(sequences, [1, 2, successor_fence]);
-    let revoked = events.last().ok_or("no revocation")?;
-    assert_eq!(revoked.id, event_id);
-    assert_eq!(revoked.event_type, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1));
-    assert_eq!(
-        revoked.payload,
-        revocation(&session.request, successor_fence)?
-    );
-    let journal = host
-        .command_sender()?
-        .consent_revocation_journal()?
-        .ok_or("the view carries a journal")?;
-    assert_eq!(journal.verify(generation, &mut no_sleep), Ok(()));
-    host.close().map_err(|_| "close")?;
-    Ok(())
+    /// Commit another grant behind the recorded intent, then append: the
+    /// coordinate has moved to a successor.
+    fn race(
+        &mut self,
+        intent: (ConsentRevocationOperationIdV1, u64),
+    ) -> TestResult<(ConsentRevocationOperationIdV1, u64)> {
+        self.grant(EntityId::new())?;
+        let moved = append_revocation(&mut self.host, self.session, intent)?;
+        let ConsentRevocationAppendV1::CoordinateChanged {
+            successor,
+            requested_fence,
+        } = moved
+        else {
+            return Err(format!("expected a moved coordinate, got {moved:?}").into());
+        };
+        assert_ne!(successor, intent.0);
+        Ok((successor, requested_fence))
+    }
+
+    fn commit(&mut self, operation: (ConsentRevocationOperationIdV1, u64)) -> TestResult<EventId> {
+        let committed = append_revocation(&mut self.host, self.session, operation)?;
+        let ConsentRevocationAppendV1::Receipt(ConsentRevocationReceiptV1::Committed { event_id }) =
+            committed
+        else {
+            return Err(format!("expected a committed revocation, got {committed:?}").into());
+        };
+        Ok(event_id)
+    }
+
+    /// Run the race and return the successor fence and the committed Event.
+    fn revoke_around_a_grant(&mut self) -> TestResult<(u64, EventId)> {
+        let intent = self.intend()?;
+        assert_eq!(intent.1, 2);
+        let successor = self.race(intent)?;
+        let event_id = self.commit(successor)?;
+        Ok((successor.1, event_id))
+    }
+
+    /// The consent Timeline, read through the host.
+    fn consent_events(&mut self) -> TestResult<Vec<Event>> {
+        let range = SeqRange {
+            from: Seq::ZERO,
+            to: None,
+        };
+        Ok(self
+            .host
+            .read_sender()?
+            .read_in_consent_snapshot(&self.authority, &mut no_sleep, |store| {
+                store.read(consent_timeline(), range)
+            })
+            .map_err(refused)?)
+    }
+
+    fn assert_committed_at(&mut self, fence: u64, event_id: EventId) -> TestResult {
+        let events = self.consent_events()?;
+        let sequences: Vec<u64> = events.iter().map(|event| event.seq.as_u64()).collect();
+        assert_eq!(sequences, [1, 2, fence]);
+        let revoked = events.last().ok_or("no revocation")?;
+        assert_eq!(revoked.id, event_id);
+        assert_eq!(revoked.event_type, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1));
+        assert_eq!(revoked.payload, revocation(&self.session.request, fence)?);
+        Ok(())
+    }
+
+    fn verify_and_close(mut self) -> TestResult {
+        let generation = self.session.generation;
+        let verified = journal(&mut self.host)?.verify(generation, &mut no_sleep);
+        assert_eq!(verified, Ok(()));
+        self.host.close().map_err(|_| "close")?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_revocation_racing_a_second_process_grant_commits_on_the_successor_fence() -> TestResult {
+    let mut gateway = Gateway::set_up()?;
+    let (fence, event_id) = gateway.revoke_around_a_grant()?;
+    assert_eq!(fence, 3);
+    gateway.assert_committed_at(fence, event_id)?;
+    gateway.verify_and_close()
 }
