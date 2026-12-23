@@ -52,7 +52,11 @@
           "state": "complete",
           "suffix_digest": "1414141414141414141414141414141414141414141414141414141414141414",
           "recomputed_through_tick": 123,
-          "failure": null
+          "failure": null,
+          "counterfactual_claim": "profile-recomputation",
+          "condition_index": 0,
+          "replicate_index": 0,
+          "control_check": false
         },
         {
           "ordinal": 1,
@@ -63,10 +67,17 @@
           "state": "complete",
           "suffix_digest": "1515151515151515151515151515151515151515151515151515151515151515",
           "recomputed_through_tick": 123,
-          "failure": null
+          "failure": null,
+          "counterfactual_claim": "profile-recomputation",
+          "condition_index": 1,
+          "replicate_index": 0,
+          "control_check": false
         }
       ],
-      "replay_claim": "exact"
+      "replay_claim": "exact",
+      "tier": "strict",
+      "counterfactual_claim": "profile-recomputation",
+      "people_after_cut": "absent"
     }
   }
 }
