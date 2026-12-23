@@ -69,8 +69,9 @@ pub enum HeldMemberV1 {
         /// The last committed Tick.
         committed_through_tick: u64,
     },
-    /// The member committed a generation and a record of it is missing, corrupt
-    /// or not of the claim's plan, which ends the claim.
+    /// A record of the member is missing, corrupt or not of the claim's plan,
+    /// which ends the claim. That is a record of its committed generation, or
+    /// a Fork state that does not decode, where a commit is unknown.
     Lost,
 }
 

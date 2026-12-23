@@ -346,8 +346,8 @@ fn a_committed_member_without_its_content_is_lost() {
     assert_eq!(fixture.held(0), Ok(HeldMemberV1::Lost));
 }
 
-/// Commit member 0 in a `SQLite` file, run `sql` on it, then read the member.
-fn held_after(sql: &str) -> (TimelineId, Result<HeldMemberV1, WriteRefusalV1>) {
+/// Member 0 committed in a `SQLite` file that `sql` then changed.
+fn changed(sql: &str) -> (tempfile::TempDir, Fixture, TimelineId) {
     let directory = must(tempfile::tempdir());
     let path = directory.path().join("held.db");
     let text = must(path.to_str().ok_or("temporary path is not UTF-8")).to_owned();
@@ -358,7 +358,24 @@ fn held_after(sql: &str) -> (TimelineId, Result<HeldMemberV1, WriteRefusalV1>) {
     let statements = format!("PRAGMA ignore_check_constraints = ON; {sql};");
     must(rusqlite::Connection::open(&path).and_then(|file| file.execute_batch(&statements)));
     fixture.sources.host = open_host(StoreConfig::Sqlite { path: text });
-    (child, fixture.held(0))
+    (directory, fixture, child)
+}
+
+fn held_after(sql: &str) -> Result<HeldMemberV1, WriteRefusalV1> {
+    let (_directory, mut fixture, _) = changed(sql);
+    fixture.held(0)
+}
+
+#[test]
+fn an_erased_parent_is_asked_before_the_records() {
+    let (_directory, mut fixture, _) = changed(
+        "DROP TRIGGER counterfactual_artifacts_immutable;
+         UPDATE counterfactual_artifacts SET artifact_bytes = x'00'",
+    );
+    fixture.record.scenario_room.provenance_digest = [9; 32];
+    assert_eq!(fixture.held(0), Ok(HeldMemberV1::Lost));
+    fixture.sources.host.freeze_timeline_for_test(parent());
+    assert_eq!(fixture.held(0), Err(WriteRefusalV1::Erased));
 }
 
 #[test]
@@ -379,7 +396,7 @@ fn a_lost_record_of_a_committed_generation_is_lost() {
          UPDATE counterfactual_artifacts SET artifact_bytes = x'00'",
     ];
     for sql in statements {
-        assert_eq!(held_after(sql).1, Ok(HeldMemberV1::Lost), "{sql}");
+        assert_eq!(held_after(sql), Ok(HeldMemberV1::Lost), "{sql}");
     }
 }
 
@@ -387,7 +404,7 @@ fn a_lost_record_of_a_committed_generation_is_lost() {
 fn a_read_that_may_pass_is_refused() {
     let sql = "DROP TRIGGER counterfactual_artifacts_immutable;
                UPDATE counterfactual_artifacts SET artifact_bytes = 7";
-    assert_eq!(held_after(sql).1, Err(WriteRefusalV1::Refused));
+    assert_eq!(held_after(sql), Err(WriteRefusalV1::Refused));
 }
 
 #[test]
