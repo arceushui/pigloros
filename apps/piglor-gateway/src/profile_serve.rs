@@ -340,6 +340,24 @@ fn read_document(
         .map_err(ProfileServeErrorV1::Document)
 }
 
+/// Take the store of `sqlite_path` and recover the host the provisioning runs
+/// over, with what its startup needs.
+fn prepare_provisioning(
+    sqlite_path: &str,
+    credentials: &ExactCredentialsV1,
+    authorization: GatewayAuthorization,
+) -> Result<(ErasureExecutionHostV1, ProfileStartupInputsV1), ProfileServeErrorV1> {
+    let (view, generation, signer) = open_signed_store(sqlite_path, credentials)?;
+    open_host(view).map(|host| {
+        let startup = ProfileStartupInputsV1 {
+            signer,
+            authority: leased_consent_authority(generation),
+            authorization: Arc::new(authorization),
+        };
+        (host, startup)
+    })
+}
+
 /// Provision the Local Principal of the provisioning unit's credentials into
 /// the installed owner store at `sqlite_path`.
 ///
@@ -365,12 +383,7 @@ pub async fn provision_owner_store_local_principal(
         rustix::process::geteuid().as_raw(),
     )?;
     let (provision, authorization) = read_document(&credentials)?;
-    let (view, generation, signer) = open_signed_store(sqlite_path, &credentials)?;
-    let startup = ProfileStartupInputsV1 {
-        signer,
-        authority: leased_consent_authority(generation),
-        authorization: Arc::new(authorization),
-    };
-    provision_local_principal_under_profile(open_host(view)?, startup, provision).await?;
+    let (host, startup) = prepare_provisioning(sqlite_path, &credentials, authorization)?;
+    provision_local_principal_under_profile(host, startup, provision).await?;
     Ok(())
 }

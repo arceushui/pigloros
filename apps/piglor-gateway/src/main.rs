@@ -326,16 +326,21 @@ fn provision_owner_store_principal(
             "provision-local-principal --owner-store accepts exactly an SQLite path".into(),
         );
     };
-    let directory =
-        credential_directory_from(credential_directory, LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY)?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(provision_owner_store_local_principal(
-        sqlite_path,
-        &directory,
-    ))
-    .map_err(Into::into)
+    credential_directory_from(credential_directory, LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY).and_then(
+        |directory| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(RunError::from)
+                .and_then(|rt| {
+                    rt.block_on(provision_owner_store_local_principal(
+                        sqlite_path,
+                        &directory,
+                    ))
+                    .map_err(Into::into)
+                })
+        },
+    )
 }
 
 /// `provision-local-fork-authority <sqlite-path>`, `provision-local-principal
