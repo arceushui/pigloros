@@ -11,12 +11,13 @@
 #   import ARCH DIR  copy every kernel output from DIR into the store
 #   fetch ARCH DIR   download ARCH's published cache into DIR; print hit=true,
 #                    or hit=false when nothing is published for this kernel
-#   publish ARCH DIR (main only) upload DIR as ARCH's release asset
-#   prune ARCH       (main only) delete ARCH's assets for other kernel
+#   publish ARCH DIR (main only) publish DIR as a new release for ARCH's kernel
+#   prune ARCH       (main only) delete ARCH's releases of the current kernel
+#                    an hour after a newer one supersedes them, its releases for other kernel
 #                    derivations once they are a week old, keeping the newest
-#                    of them (so one stale asset per architecture stays until
-#                    a newer kernel replaces it); does nothing unless this run
-#                    is main's tip
+#                    of them (so one stale release per architecture stays until
+#                    a newer kernel replaces it), and its drafts once they are
+#                    a day old; does nothing unless this run is main's tip
 #   selftest DIR     (pull requests; needs jq, which the hosted Ubuntu runners
 #                    ship) run the same signing, verifying and import
 #                    code on a throwaway input-addressed path with a throwaway
@@ -32,14 +33,17 @@
 # depends only on deploy/nixos and the pinned nixpkgs, so the same derivation
 # hash names the same build.
 #
-# Storage: one asset per kernel derivation on the qemu-kernel-cache release
-# (a prerelease, never "latest"), named after the cache key. Release assets are
-# not evicted; the Actions cache, always near its 10 GB limit, evicted the
-# kernel within hours of saving it. Fetching needs only read access; only the
-# main-only kernel cache job publishes. Where the files live is not part of
-# the trust: every path must still carry the main-only signature. The release
-# must stay mutable: the repository's immutable-releases setting is off
-# (2026-11-20), and turning it on would stop publish and prune.
+# Storage: one release per kernel derivation (a prerelease, never "latest"),
+# holding one asset named after the cache key. Release assets are not evicted;
+# the Actions cache, always near its 10 GB limit, evicted the kernel within
+# hours of saving it. Fetching needs only read access; only the main-only
+# kernel cache job publishes. Where the files live is not part of the trust:
+# every path must still carry the main-only signature. No release is changed
+# after publication, so the repository may enable immutable releases: the asset
+# is uploaded while the release is a draft, and old releases are deleted whole.
+# An immutable release's tag name cannot be used again, even after deletion, so
+# each tag is the cache key followed by the run id and attempt that published
+# it. A kernel published twice is fetched from its newest release.
 #
 # Trust: the Nix daemon keeps require-sigs = true (scripts/install-pinned-nix.sh).
 # export signs every path it writes with the secret key in
@@ -61,7 +65,6 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 flake="${root}/deploy/nixos"
 key_file=""
 signing_key_name=piglor-qemu-kernel-1
-release_tag=qemu-kernel-cache
 # GitHub refuses release assets of 2 GiB or more.
 asset_limit=$((2 * 1024 * 1024 * 1024))
 
@@ -221,34 +224,36 @@ import_cache() {
   import_paths "$2" "${paths[@]}"
 }
 
-# The release's fully uploaded assets, one "NAME<TAB>CREATED" line each;
-# nothing when the release does not exist yet. An upload that never finished
-# is not listed, so the next main run replaces it.
-release_assets() {
-  local listing errors status=0
-  errors="$(mktemp)"
-  listing="$(gh release view "${release_tag}" --json assets \
-    --jq '.assets[] | select(.state == "uploaded") | [.name, .createdAt] | @tsv' 2>"${errors}")" || status=$?
-  if ((status != 0)); then
-    if [[ $(<"${errors}") == 'release not found' ]]; then
-      rm -f -- "${errors}"
-      return 0
-    fi
-    cat -- "${errors}" >&2
-    rm -f -- "${errors}"
-    exit "${status}"
-  fi
-  rm -f -- "${errors}"
-  printf '%s\n' "${listing}"
-}
-
-asset_names() {
-  local name created
-  while IFS=$'\t' read -r name created; do
-    if [[ -n ${name} ]]; then
-      printf '%s\n' "${name}"
-    fi
-  done <<<"$1"
+# Every kernel cache release of every architecture and key, newest first, one
+# "TAG<TAB>STATE<TAB>TIME<TAB>ID<TAB>RUN<TAB>ATTEMPT" line each: a published
+# release holding its fully uploaded asset, timed by its publication, or a draft,
+# whose upload never finished, timed by its last change. The run id and attempt
+# order releases of the same second. A release without a tag name, a positive
+# integer id, a list of assets or a real timestamp gets no line, so no field is
+# ever empty and the fields cannot shift.
+kernel_releases() {
+  gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '
+    def timestamp: strings
+      | select(test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z"))
+      | select(. as $text | try (fromdateiso8601 | todateiso8601 == $text) catch false);
+    .[]
+    | (.tag_name | strings) as $tag
+    | select($tag | test("\\Aqemu-kernel-.+-[0-9a-z]{32}[.][0-9]+[.][0-9]+\\z"))
+    | ($tag | split(".")) as $parts
+    | (.id | numbers | select(. > 0 and . == floor) | floor | tostring
+        | select(test("\\A[1-9][0-9]*\\z"))) as $id
+    | if .draft then
+        ((.updated_at | timestamp) // (.created_at | timestamp)) as $time
+        | [$tag, "draft", $time, $id, $parts[-2], $parts[-1]]
+      else
+        (.published_at | timestamp) as $time
+        | (.assets | arrays)[]
+        | objects
+        | select(.state == "uploaded" and .name == ($parts[:-2] | join(".")) + ".tar")
+        | [$tag, "published", $time, $id, $parts[-2], $parts[-1]]
+      end
+    | @tsv' |
+    LC_ALL=C sort -t $'\t' -k3,3r -k5,5nr -k6,6nr
 }
 
 # The archive holds only the binary cache's regular files and directories,
@@ -272,27 +277,33 @@ require_cache_archive() {
 }
 
 fetch_cache() {
-  local name assets downloads
+  local name releases tag state rest newest="" downloads
   # The directory is emptied before unpacking, so refuse anything but a plain
   # absolute path at least two levels deep, even when nothing is fetched.
   if ! [[ $2 =~ ^(/[A-Za-z0-9._+-]+){2,}$ ]] || [[ /$2/ == */../* || /$2/ == */./* ]]; then
     printf 'the kernel cache directory %s must be a plain absolute path two levels deep\n' "$2" >&2
     exit 2
   fi
-  name="$(cache_key "$1").tar"
-  # Assigned first: a failure inside an argument's $(...) would not stop the script.
-  assets="$(release_assets)"
-  assets="$(asset_names "${assets}")"
-  if ! in_list "${name}" "${assets}"; then
+  name="$(cache_key "$1")"
+  releases="$(kernel_releases)"
+  while IFS=$'\t' read -r tag state rest; do
+    # The tag without its run id and attempt is exactly the key.
+    if [[ ${state} == published && ${tag%.*.*} == "${name}" ]]; then
+      newest="${tag}"
+      break
+    fi
+  done <<<"${releases}"
+  name+=.tar
+  if [[ -z ${newest} ]]; then
     printf 'no published kernel cache %s\n' "${name}" >&2
     printf 'hit=false\n'
     return 0
   fi
   downloads="$(mktemp -d)"
-  # A download that fails is a miss: main then rebuilds and replaces the
-  # asset. An archive that downloads but is malformed, or fails the
+  # A download that fails is a miss: main then rebuilds and publishes a newer
+  # release. An archive that downloads but is malformed, or fails the
   # signature check afterwards, is an error.
-  if ! gh release download "${release_tag}" --pattern "${name}" --dir "${downloads}"; then
+  if ! gh release download "${newest}" --pattern "${name}" --dir "${downloads}"; then
     rm -rf -- "${downloads}"
     printf 'the kernel cache %s could not be downloaded\n' "${name}" >&2
     printf 'hit=false\n'
@@ -318,29 +329,32 @@ publish_cache() {
     printf 'the kernel cache archive %s is 2 GiB or larger\n' "${name}" >&2
     exit 1
   fi
-  # The two architectures publish at once: whichever creates the release
-  # first wins, and the other must then find it.
-  if ! gh release view "${release_tag}" >/dev/null 2>&1; then
-    gh release create "${release_tag}" --prerelease --latest=false \
-      --title 'QEMU evidence kernel cache' \
-      --notes 'Signed Nix binary caches of the QEMU evidence guest kernel, one asset per kernel derivation (scripts/qemu-kernel-cache.sh).' ||
-      gh release view "${release_tag}" >/dev/null
-  fi
-  # --clobber replaces an asset whose earlier upload never finished.
-  gh release upload "${release_tag}" "${archive}" --clobber
+  # With an asset, gh creates a draft, uploads and only then publishes, and it
+  # deletes the draft when the upload fails.
+  gh release create "${name%.tar}.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}" "${archive}" \
+    --prerelease --latest=false \
+    --title "QEMU evidence kernel cache ${name%.tar}" \
+    --notes 'Signed Nix binary cache of the QEMU evidence guest kernel (scripts/qemu-kernel-cache.sh).'
   rm -rf -- "${uploads}"
 }
 
-# Runs on every main run, so a failed deletion is retried. Assets of every
+# Runs on every main run, so a failed deletion is retried. Releases of every
 # key name are pruned, including a rotated one. A run that is not main's tip
 # prunes nothing, so a rerun of an older commit cannot delete the kernel that
 # pull requests fetch. When a push that touches none of the workflow's paths
 # lands after a kernel-touching one, the earlier run is no longer the tip and
-# pruning waits for the next kernel-touching push. An asset goes only when it
-# is more than a week old and is not the newest asset besides the current one;
-# that guards a push landing between the tip check and the listing.
+# pruning waits for the next kernel-touching push.
+#
+# Of the current kernel the newest release stays, and each older one goes once
+# the release that replaced it has been published for an hour: a fetch that
+# listed before that may still be downloading it. A release of another kernel goes only when it is
+# more than a week old and is not the newest of those; that guards a push
+# landing between the tip check and the listing. A draft was never fetchable and
+# goes after a day, longer than any publish.
 prune() {
-  local name current assets created cutoff others tip
+  local LC_ALL=C
+  local current releases tag state created id rest cutoff draft_cutoff superseded_cutoff tip
+  local newer="" superseded other_kept=false seen=" "
   # A rerun of an older main commit must not prune: the kernel pull requests
   # fetch belongs to main's tip.
   tip="$(gh api "repos/${GH_REPO}/commits/main" --jq .sha)"
@@ -348,25 +362,43 @@ prune() {
     printf 'not pruning: %s is not main'"'"'s tip %s\n' "${GITHUB_SHA}" "${tip}"
     return 0
   fi
-  current="$(cache_key "$1").tar"
+  current="$(cache_key "$1")"
   cutoff="$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)"
-  assets="$(release_assets)"
-  others=""
-  while IFS=$'\t' read -r name created; do
-    if [[ ${name} == qemu-kernel-*-"$1"-*.tar && ${name} != "${current}" ]]; then
-      others+="${name}"$'\t'"${created}"$'\n'
+  draft_cutoff="$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)"
+  superseded_cutoff="$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)"
+  releases="$(kernel_releases)"
+  while IFS=$'\t' read -r tag state created id rest; do
+    # The architecture is the field right before the derivation hash.
+    if ! [[ ${tag} =~ ^qemu-kernel-.+-$1-[0-9a-z]{32}[.][0-9]+[.][0-9]+$ ]]; then
+      continue
     fi
-  done <<<"${assets}"
-  if [[ -z ${others} ]]; then
-    return 0
-  fi
-  others="$(printf '%s' "${others}" | sort -t $'\t' -k2,2r)"
-  # The first line is the newest other asset, which is kept.
-  while IFS=$'\t' read -r name created; do
-    if [[ ${created} < "${cutoff}" ]]; then
-      gh release delete-asset "${release_tag}" "${name}" --yes
+    if [[ ${state} == draft ]]; then
+      # By id: a draft's tag name need not be unique.
+      if [[ ${created} < "${draft_cutoff}" ]]; then
+        gh api -X DELETE "repos/${GH_REPO}/releases/${id}"
+      fi
+      continue
     fi
-  done < <(printf '%s\n' "${others}" | tail -n +2)
+    # One decision a release: a second line would supersede it with itself.
+    if [[ ${seen} == *" ${tag} "* ]]; then
+      continue
+    fi
+    seen+="${tag} "
+    if [[ ${tag%.*.*} == "${current}" ]]; then
+      # Newest first, so the line before is the release that replaced this one.
+      superseded="${newer}"
+      newer="${created}"
+      if [[ -z ${superseded} ]] || ! [[ ${superseded} < "${superseded_cutoff}" ]]; then
+        continue
+      fi
+    elif [[ ${other_kept} == false ]]; then
+      other_kept=true
+      continue
+    elif ! [[ ${created} < "${cutoff}" ]]; then
+      continue
+    fi
+    gh release delete "${tag}" --cleanup-tag --yes
+  done <<<"${releases}"
 }
 
 # A path the store did not build or substitute from a trusted cache: built
