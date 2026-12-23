@@ -751,6 +751,7 @@ fn the_issue_instant_is_the_trusted_second_in_utc() -> TestResult {
     let mut trust = Trust {
         chain: Vec::new(),
         snapshot: snapshot.to_canonical_cbor()?,
+        bound: Vec::new(),
         nodes: Vec::new(),
         bound: Vec::new(),
     };
