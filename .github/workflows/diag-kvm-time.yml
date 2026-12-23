@@ -1,0 +1,51 @@
+# Diagnostics only, never evidence: guest run time with hardware acceleration.
+name: diag-kvm-time
+
+on:
+  push:
+    branches: [diag/kvm-time]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diag-kvm-time
+  cancel-in-progress: true
+
+jobs:
+  time:
+    name: time (${{ matrix.guest }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: [non-interference, plugin-conformance]
+    env:
+      GUEST: ${{ matrix.guest }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the hash-pinned Nix release
+        run: bash scripts/install-pinned-nix.sh
+      - name: Import the signed kernel
+        run: |
+          bash scripts/qemu-kernel-cache.sh fetch x86_64 "${RUNNER_TEMP}/qemu-kernel-cache"
+          bash scripts/qemu-kernel-cache.sh import x86_64 "${RUNNER_TEMP}/qemu-kernel-cache"
+      - name: Build the guest
+        run: |
+          start="${SECONDS}"
+          bash "scripts/qemu-${GUEST}.sh" build x86_64 "${RUNNER_TEMP}/out"
+          echo "RESULT ${GUEST} build $((SECONDS - start)) s"
+          nix config show 2>/dev/null | grep -E '^(max-jobs|cores|sandbox) ' | sed 's/^/RESULT nix /'
+      - name: Boot the guest with KVM
+        run: |
+          sudo chmod 0666 /dev/kvm
+          start="${SECONDS}"
+          status=0
+          bash "scripts/qemu-${GUEST}.sh" boot x86_64 "${RUNNER_TEMP}/out" || status=$?
+          echo "RESULT ${GUEST} boot $((SECONDS - start)) s exit ${status} guest $(cat "${RUNNER_TEMP}/out/guest/status" 2>/dev/null || echo none) $(tr -d '\n' <"${RUNNER_TEMP}/out/host/qemu-query-kvm.json")"
+          find "${RUNNER_TEMP}/out/guest" -name '*.stderr' -size +0 -exec tail -n 5 {} +

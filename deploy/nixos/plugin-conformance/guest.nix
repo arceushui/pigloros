@@ -144,7 +144,7 @@ let
     else
       {
         from = "-machine accel=kvm:tcg";
-        to = "-accel tcg";
+        to = "-accel kvm";
       };
   tcgVm = pkgs.runCommand "piglor-plugin-conformance-vm-tcg" { } ''
     mkdir -p "$out/bin"

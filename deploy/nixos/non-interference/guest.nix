@@ -112,7 +112,7 @@ let
     else
       {
         from = "-machine accel=kvm:tcg";
-        to = "-accel tcg";
+        to = "-accel kvm";
       };
   tcgVm = pkgs.runCommand "piglor-non-interference-vm-tcg" { } ''
     mkdir -p "$out/bin"
